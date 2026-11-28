@@ -20,6 +20,8 @@ WASM_LINK = ["-mexec-model=reactor", "-lsetjmp", "-Wl,--export=__stack_pointer",
 WASM_MT_FLAGS = ["--target=wasm32-wasip1-threads", "-pthread", *WASM_FLAGS[1:]]
 WASM_MT_LINK = [*WASM_LINK, "-Wl,--import-memory,--shared-memory,--max-memory=4294967296", "-Wl,--initial-memory=805306368"]
 NATIVE_ONLY, WASM_ONLY = {"main.cpp", "jit.cpp", "lsp.cpp", "sys.cpp"}, {"wasm.cpp", "interp.cpp"}
+# too slow interpreted for every run (over 2 s each, ui_test and lists_test over 14): FUT_INTERP=1 runs them
+INTERP_SLOW = {"ui_test.fut", "lists_test.fut", "strings_test.fut", "clashes.fut", "gc.fut", "codes.fut", "gpu_fns.fut", "syntax2.fut", "measure.fut"}
 NATIVE_SPECS = {"gpu_test.fut", "gpu_particles.fut", "gpu_shader.fut", "ui_native.fut"}  # specs only the native build runs (std/gpu: Dawn, as a C library; ui_native: std/ui's DOM stubs)
 GPU_SPECS = {"gpu_test.fut", "gpu_particles.fut", "gpu_shader.fut"}  # these need build/libfutgpu.dylib (python3 build.py gpu)
 WASM_SPECS = {"hello_ui.fut", "ui_test.fut", "views.fut", "garden.fut", "dashboard.fut", "templates.fut", "components.fut", "keep.fut", "inspect.fut"}  # std/ui is the DOM's (a JavaScript module): the wasm build only
@@ -98,6 +100,11 @@ def stamp_build(path):
     path.write_bytes(b + b"\0" + leb(len(body)) + body)
 
 
+class Interp(type(Path())):
+    """fut.wasm, interpreting (FUT_INTERP, web/fut.js): it compiles, then runs the bodies in src/interp.cpp."""
+    interp = True
+
+
 class Split(type(Path())):
     """fut.wasm, run split (FUT_SPLIT, web/fut.js): one instance compiles each change into a patch, and the program's
     instance only applies patches, as a client without sources does (tools/wasm-reloc)."""
@@ -108,7 +115,36 @@ def runner(exe):
     """The command that runs a fut program: the native binary, or the WebAssembly build under Node."""
     if exe.suffix != ".wasm":
         return [str(exe)]
-    return ["env", f"FUT_WASM={exe}", *(["FUT_SPLIT=1"] if getattr(exe, "split", False) else []), "node", str(ROOT / "web" / "run.mjs")]
+    return ["env", f"FUT_WASM={exe}", *(["FUT_SPLIT=1"] if getattr(exe, "split", False) else []),
+            *(["FUT_INTERP=1"] if getattr(exe, "interp", False) else []), "node", str(ROOT / "web" / "run.mjs")]
+
+
+def run_job(cmd, timeout=60):
+    """subprocess.run for a test job, except that one running past timeout fails alone (status -9, its stderr says
+    so) rather than stopping the whole run, and leaves where it was in build/hang/: Node's diagnostic report (its JS
+    stack and what its event loop waits on) and, on macOS, a sample of its threads. For a rare hang."""
+    hang = ROOT / "build" / "hang"
+    node = "node" in cmd
+    env = dict(os.environ, NODE_OPTIONS=(os.environ.get("NODE_OPTIONS", "") + f" --report-on-signal --report-signal=SIGUSR2 --report-directory={hang}").strip()) if node else None
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    try:
+        out, err = p.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+    except subprocess.TimeoutExpired:
+        left = []
+        hang.mkdir(parents=True, exist_ok=True)
+        if node:
+            before = set(hang.glob("report.*.json"))
+            p.send_signal(__import__("signal").SIGUSR2)
+            time.sleep(2)
+            left += sorted(set(hang.glob("report.*.json")) - before)
+        if shutil.which("sample"):
+            f = hang / f"sample-{p.pid}.txt"
+            subprocess.run(["sample", str(p.pid), "2", "-file", str(f)], capture_output=True, timeout=30)
+            left += [f] if f.exists() else []
+        p.kill()
+        out, err = p.communicate()
+        return subprocess.CompletedProcess(cmd, -9, out, err + f"\ntimed out after {timeout} s" + (f"; where it was: {', '.join(map(str, left))}" if left else "") + "\n")
 
 
 def test(exe, only=()):
@@ -125,7 +161,7 @@ def test(exe, only=()):
             return t.name + " (native only)", True, ""
         want = re.findall(r"// expect: ?(.*)", src)
         err = re.findall(r"// error: ?(.*)", src)
-        r = subprocess.run([*runner(exe), str(t)], capture_output=True, text=True, timeout=60)
+        r = run_job([*runner(exe), str(t)])
         exact = t.with_suffix(".stderr")
         if exact.exists():
             want_err = exact.read_text()
@@ -139,7 +175,7 @@ def test(exe, only=()):
     def spec(t, where="specs", exe=exe):  # specs written with test blocks (and the standard library's tests)
         if t.name in GPU_SPECS and not (ROOT / "build" / "libfutgpu.dylib").exists():
             return f"{where}/{t.name} (skipped: python3 build.py gpu builds std/gpu's library)", True, ""
-        r = subprocess.run([*runner(exe), "test", str(t)], capture_output=True, text=True, timeout=60)
+        r = run_job([*runner(exe), "test", str(t)])
         last = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "no output"
         return f"{where}/{t.name} ({last})", r.returncode == 0, (r.stdout + r.stderr).strip().replace("\n", "\n  ")
 
@@ -148,6 +184,9 @@ def test(exe, only=()):
         return name, ok, detail
 
     split = Split(exe) if exe.name == "fut.wasm" else None  # programs, hot reloads and specs again, through patches
+    # the specs and std's tests interpreted too (src/interp.cpp, the interpreting Worker's; not the slowest), unless all of it is already
+    # (FUT_INTERP=1): nothing else runs the interpreter, which a new helper or instruction can break
+    interp = Interp(exe) if exe.name == "fut.wasm" and not os.environ.get("FUT_INTERP") else None
 
     jobs = ([("hot reload: " + n, lambda n=n, f=f: check("hot reload: " + n, f)) for n, f in HOT_TESTS]  # the slowest (they sleep) start first
             + [(t.name, lambda t=t: program(t)) for t in sorted((ROOT / "tests").glob("*.fut"))]
@@ -165,9 +204,19 @@ def test(exe, only=()):
                   for t in sorted((ROOT / "tests" / "specs").glob("*.fut")) if t.name not in NATIVE_SPECS]
                + [("split: std/" + t.name, lambda t=t: ("split: " + (r := spec(t, "std", split))[0], *r[1:]))
                   for t in sorted((ROOT / "std").glob("*/*_test.fut")) if t.name not in NATIVE_SPECS]
-               if split else []))  # the plain native build: wasm runs one isolate (docs/isolates.md,
+               if split else [])
+            + ([("interpreted: specs/" + t.name, lambda t=t: ("interpreted: " + (r := spec(t, "specs", interp))[0], *r[1:]))
+                for t in sorted((ROOT / "tests" / "specs").glob("*.fut")) if t.name not in NATIVE_SPECS | INTERP_SLOW]
+               + [("interpreted: std/" + t.name, lambda t=t: ("interpreted: " + (r := spec(t, "std", interp))[0], *r[1:]))
+                  for t in sorted((ROOT / "std").glob("*/*_test.fut")) if t.name not in NATIVE_SPECS | INTERP_SLOW]
+               if interp else []))  # the plain native build: wasm runs one isolate (docs/isolates.md,
     # phase 5), and the sanitizer builds are slow enough that more load makes timed tests (expect grows) flaky
-    jobs = [job for name, job in jobs if not only or any(w in name for w in only)]
+    def safe(name, job):  # a job that raises (a runner's own timeout, say) fails alone, with what it raised
+        try:
+            return job()
+        except Exception as e:
+            return name, False, f"{type(e).__name__}: {e}"
+    jobs = [lambda name=name, job=job: safe(name, job) for name, job in jobs if not only or any(w in name for w in only)]
     start = time.time()
     with ThreadPoolExecutor(os.cpu_count() or 8) as ex:
         results = list(ex.map(lambda job: job(), jobs))
