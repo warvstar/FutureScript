@@ -4,9 +4,15 @@
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { setFlagsFromString } from "node:v8";
 import { Worker } from "node:worker_threads";
 import { createFut } from "./fut.js";
 import { nodeOptions } from "./node.mjs";
+
+// Node 26 can hang in process.exit(): it joins V8's worker threads, and one compiling baseline code in the background
+// may be waiting for a garbage collection that only this thread, now exiting, would run (1 run in about 160 of a busy
+// suite's; build.py's hang sample). Baseline code compiled on this thread instead can't wait on it.
+setFlagsFromString("--no-concurrent-sparkplug");
 
 let file = "", watch = false, verbose = false, json = false, filter = "", check = false, pub = false, only = "", effects = false, budget = 64000;
 const testFiles = [];
