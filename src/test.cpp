@@ -281,6 +281,20 @@ int propSite(PropSite p) {
   Locked l(propsMu);
   return props.push_back(std::move(p)), (int)props.size() - 1;
 }
+void propsState(StateIO& io) {  // (tools/wasm-reloc) the property tests' sites, in order
+  io.section("props");
+  Locked l(propsMu);
+  u32 n = (u32)props.size();
+  io.raw(n);
+  for (u32 i = 0; i < n; i++) {
+    PropSite fresh;
+    PropSite& p = io.loading ? fresh : props[i];
+    io.str(p.file), io.str(p.text), io.str(p.discard), io.raw(p.line), io.raw(p.expect), io.raw(p.cls);
+    io.each(p.names, [&](std::string& x) { io.str(x); }), io.each(p.types, [&](std::vector<uint64_t>& t) { io.pods(t); });
+    io.pods(p.nums), io.each(p.shape, [&](std::pair<std::string, int>& x) { io.str(x.first), io.raw(x.second); });
+    if (io.loading && i >= props.size()) props.push_back(std::move(fresh));
+  }
+}
 namespace {
 TLS uint64_t prng = 1;  // per isolate: each runs its property tests from the same seed
 ISO_LOCAL(prng);

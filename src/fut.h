@@ -485,7 +485,7 @@ struct StateIO {
 };
 [[noreturn]] void stateFail(const std::string& what);  // a client's state isn't the one the patch was made from
 void symbolsState(StateIO&), globalsState(StateIO&), imageState(StateIO&), typesState(StateIO&),
-    effectsState(StateIO&), expectsState(StateIO&), sharedState(StateIO&), gpuState(StateIO&);
+    effectsState(StateIO&), expectsState(StateIO&), propsState(StateIO&), sharedState(StateIO&), gpuState(StateIO&);
 
 // ---- JIT ----
 #if __wasm__

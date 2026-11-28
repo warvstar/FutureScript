@@ -147,10 +147,10 @@ function memoryImport(bytes) {
 export async function createFut(opts) {
   const enc = new TextEncoder(), dec = new TextDecoder();
   // opts.split: the instance that compiles (its stderr, apart from [fut] lines, comes out with its patch)
-  let compiler = null, compilerErr = [];
+  let compiler = null, compilerErr = [], compilerOut = [];
   if (opts.split) {
-    compiler = await createFut({ ...opts, split: false, noTier: true, verbose: false, dump: undefined, exit: undefined,
-      write: (fd, b) => fd == 2 && compilerErr.push(dec.decode(b)) });
+    compiler = await createFut({ ...opts, split: false, noTier: true, verbose: false, dump: undefined, exit: undefined, standIns: false,
+      write: (fd, b) => (fd == 2 ? compilerErr : compilerOut).push(dec.decode(b)) });
     opts = { ...opts, noTier: true, revertPatch: () => compiler.revertPatch() };
   }
   const tag = new WebAssembly.Tag({ parameters: ["i64"] });
@@ -291,12 +291,13 @@ export async function createFut(opts) {
   };
   // An instance that makes patches (tools/wasm-reloc) runs none of the code: an extern its host lacks, or a module's
   // that it can't load, binds to a stand-in, at the index a client's host would give it (which binds it by name).
+  // Not opts.split's compiler (opts.standIns false): its host is the program's.
   const standIn = () => { throw new Error("an extern called on an instance that makes patches"); };
   async function loadModule(lib) {
     const at = lib.indexOf(":"), kind = lib.slice(0, at), file = lib.slice(at + 1), stamp = opts.stamp?.(file), old = modules.get(lib);
     try {
       let exports;
-      if (patching) exports = new Proxy({}, { get: () => standIn });
+      if (patching && opts.standIns !== false) exports = new Proxy({}, { get: () => standIn });
       else if (proxied(lib)) {  // the page loads it; here, a stand-in for each function it exports
         exports = {};
         const got = mainCall({ op: "load", lib, stamp });
@@ -304,7 +305,7 @@ export async function createFut(opts) {
       } else if (kind.startsWith("js")) {
         if (!opts.importModule) throw new Error("this host cannot load JavaScript modules");
         exports = await opts.importModule(file, stamp);
-        giveHost(exports, { memory: mem, screen });
+        if (!patching) giveHost(exports, { memory: mem, screen });  // (opts.split's compiler: the program's instance does)
       } else {
         const bytes = opts.read(file);
         if (!bytes) throw new Error("cannot read it");
@@ -361,7 +362,7 @@ export async function createFut(opts) {
       const has = mainCall({ op: "has", lib, name });
       if (has) return put({ lib, name });
     }
-    const f = lookupGlobal(lib, name) ?? (patching && standIn);
+    const f = lookupGlobal(lib, name) ?? (patching && opts.standIns !== false && standIn);
     return f ? put(f) : lib && !libObject(lib) ? -2 : -1;
   }
   // A host function another thread's host bound (its compile ran there): bound here at the same index, by name.
@@ -588,6 +589,16 @@ export async function createFut(opts) {
       if (stopped && s > 0) ex.fut_isolates_sync();
       return s;
     } finally { if (stopped) ex.fut_isolates_verdict(1); }
+  }
+  // opts.split: what the compiler printed (its [fut] lines aside), then v
+  const flushCompiler = (v) => {
+    const out = compilerOut.join(""), err = compilerErr.join("").replace(/^\[fut\].*\n/gm, "");
+    return (compilerOut.length = compilerErr.length = 0), out && write(1, out), err && write(2, err), v;
+  };
+  async function applyFrom({ bytes }) {  // opts.split: a patch from the compiler, applied here: its top level's slot (0: none)
+    flushCompiler();
+    const full = (lastPatch = patchDecode(bytes, lastPatch)), c = withBytes(full, (b) => ex.fut_patch_apply(b, full.length));
+    return (patched = true), await loadPatchModules(), c;
   }
   async function evalRepl(more) {  // compile and run replBuf, unless it is unfinished and `more` may follow
     let s, unfinished = () => cstr(ex.fut_info(2));
@@ -958,6 +969,16 @@ export async function createFut(opts) {
       if (st > 0) ex.fut_retire(st);
       return (patching = full), { bytes, status: st, error: st == -1 ? cstr(ex.fut_info(2)) : "" };
     },
+    // opts.split's compiler: compile a test file (as test() does) and make a patch of it: {bytes, status}
+    async testPatch(file, json) {
+      if (!patching) ex.fut_patch_record(), (patching = new Uint8Array());
+      withStr("", (p) => ex.fut_tests_begin(json ? 1 : 0, p));
+      const st = await compileWith(() => withStr((path = file), (p) => ex.fut_compile(p, 0, 0, 0, 1)));
+      const lp = ex.fut_alloc(4), full = takeBytes(ex.fut_patch(lp, st > 0 ? st : 0), lp), bytes = patchEncode(patching, full);
+      if (st > 0) ex.fut_retire(st);
+      return (patching = full), { bytes, status: st };
+    },
+    apiCheck: (json) => withStr(path, (p) => ex.fut_api(json ? 1 : 0, p)),  // (opts.split's compiler, after testPatch)
     // The client's reload failed (after patch()): the patch that brings back the code it replaced
     revertPatch() {
       const lp = ex.fut_alloc(4), full = takeBytes(ex.fut_revert_patch(lp), lp), bytes = patchEncode(patching, full);
@@ -1047,13 +1068,14 @@ export async function createFut(opts) {
         // The filter is set after the compile: nothing before it may depend on the filter, so the code a test file
         // compiles to doesn't either (a Cloudflare Worker runs it as compiled ahead of time, whatever the filter).
         withStr("", (p) => ex.fut_tests_begin(json ? 1 : 0, p));
-        const c = await compileWith(() => withStr(path, (p) => ex.fut_compile(p, 0, 0, 0, 1)));
+        const c = compiler ? await applyFrom(await compiler.testPatch(path, json)) : await compileWith(() => withStr(path, (p) => ex.fut_compile(p, 0, 0, 0, 1)));
         if (!c) return 2;
         if (filter) withStr(filter, (p) => ex.fut_tests_begin(json ? 1 : 0, p));
         const top = await errorOf(c);
         ex.fut_retire(c);
         // a public interface out of date fails the run too (reported last, by the status)
-        const api = (st) => (withStr(path, (p) => ex.fut_api(json ? 1 : 0, p)) ? Math.max(st, 1) : st);
+        const apiOf = () => (compiler ? (compilerOut.length = compilerErr.length = 0, flushCompiler(compiler.apiCheck(json))) : withStr(path, (p) => ex.fut_api(json ? 1 : 0, p)));
+        const api = (st) => (apiOf() ? Math.max(st, 1) : st);
         if (top != null) return withStr(top, (p) => ex.fut_test_top_error(p)), api(1);
         for (let i = 0, n = ex.fut_test_count(); i < n; i++) {
           const s = ex.fut_test_start(i);

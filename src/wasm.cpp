@@ -709,7 +709,7 @@ static void jitState(StateIO& io) {  // the function table's bookkeeping: its si
   io.each(externNames, [&](std::string& n) { io.str(n); });
 }
 static void stateWalk(StateIO& io) {
-  symbolsState(io), globalsState(io), imageState(io), typesState(io), effectsState(io), expectsState(io);
+  symbolsState(io), globalsState(io), imageState(io), typesState(io), effectsState(io), expectsState(io), propsState(io);
   sharedState(io), gpuState(io), jitState(io);
 }
 static Compiled last;  // the last compile (or patch applied)
@@ -728,19 +728,20 @@ EXPORT(fut_state_sections) const char* futStateSections() {
 }
 // A patch: what a compile changed, for a client that has no sources (and doesn't compile) to apply. The state
 // after the compile, the modules it installed, and what fut_compile returns and the host then reads.
-struct PatchInfo { u32 chunk; bool mainChanged; std::string log; std::vector<int> newVars; };
+struct PatchInfo { u32 chunk; bool mainChanged; std::string log; std::vector<int> newVars; std::vector<TestCase> tests; };
 static void patchWalk(StateIO& io, PatchInfo& c) {
   stateWalk(io);
   io.section("install");
   io.each(installs, [&](Install& x) { io.bytes(x.mod), io.pods(x.ops), io.pods(x.relocs), io.raw(x.bodies); });
   io.section("compiled");
   io.raw(c.chunk), io.raw(c.mainChanged), io.str(c.log), io.pods(c.newVars);
+  io.each(c.tests, [&](TestCase& t) { io.str(t.name), io.str(t.file), io.str(t.pending), io.raw(t.line), io.raw(t.code), io.raw(t.hash); });
 }
 EXPORT(fut_patch_record) void futPatchRecord() { recordInstalls = true, installs.clear(); }  // a server, from now on
 // After fut_compile (chunk: what it returned, 0 after an error, which changes state too): the patch, as bytes
 EXPORT(fut_patch) const uint8_t* futPatch(u32* len, u32 chunk) {
   Locked code(codeMu);
-  PatchInfo c{chunk, chunk && last.mainChanged, chunk ? last.log : "", chunk ? last.newVars : std::vector<int>{}};
+  PatchInfo c{chunk, chunk && last.mainChanged, chunk ? last.log : "", chunk ? last.newVars : std::vector<int>{}, chunk ? last.tests : std::vector<TestCase>{}};
   saved = {}, patchWalk(saved, c), installs.clear(), *len = (u32)saved.b.size();
   return saved.b.data();
 }
@@ -788,6 +789,8 @@ EXPORT(fut_patch_apply) u32 futPatchApply(const uint8_t* p, u32 len) {
   if (chunk) chunkSlots.insert(chunk);
   last = {};
   last.chunk = (void*)(uintptr_t)chunk, last.mainChanged = c.mainChanged, last.log = c.log, last.newVars = c.newVars;
+  for (auto& t : c.tests) t.code = (void*)codeIn((uintptr_t)t.code);  // (fut test, compiled by the server)
+  last.tests = std::move(c.tests);
   return chunk;
 }
 

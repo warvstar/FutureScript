@@ -77,11 +77,14 @@ base, and applies the delta to it. A patch is then mostly the new module: 1.6 KB
 ## In-process: compile, patch, apply (split mode)
 
 `createFut({split: true})` (`FUT_SPLIT=1 node web/run.mjs ...`) makes code reach the program only through patches,
-in one process: a second instance compiles each load, reload and REPL input (`fut.patch`, `fut.replPatch`) and the
-program's instance applies the patch, as a client without sources does, with the compiler's errors and the revert
-patch for a failed reload. JavaScript modules a patch binds load (and reload, when their files change) in the
-program's instance. `python3 build.py test --wasm` runs the test programs and the hot reload tests again this way
-(the `split:` jobs). Not yet split: `fut test`, api and map (they compile in the instance), and tier 2, which is off.
+in one process: a second instance compiles each load, reload, REPL input and test file (`fut.patch`,
+`fut.replPatch`, `fut.testPatch`) and the program's instance applies the patch, as a client without sources does,
+with the compiler's output and errors, and the revert patch for a failed reload. A patch carries a test file's test
+cases, and the state its property tests' sites. JavaScript modules a patch binds load (and reload, when their files
+change) in the program's instance. That compiler shares the program's host, so it binds externs for real (a missing
+one is a compile error, as without split), not to stand-ins. `python3 build.py test --wasm` runs the test programs,
+hot reload tests, specs and std's tests again this way (the `split:` jobs). Not split: `fut api` and `fut map`,
+which only compile, and tier 2, which is off.
 
 ## Step 4, first part: the function table is the client's
 

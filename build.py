@@ -122,7 +122,7 @@ def test(exe, only=()):
         ok = r.stdout.splitlines() == want and (all(e in r.stderr for e in err) and r.returncode != 0 if err else r.returncode == 0)
         return t.name, ok, f"want: {want}\n  got:  {r.stdout.splitlines()}\n  stderr: {r.stderr.strip()}"
 
-    def spec(t, where="specs"):  # specs written with test blocks (and the standard library's tests)
+    def spec(t, where="specs", exe=exe):  # specs written with test blocks (and the standard library's tests)
         if t.name in GPU_SPECS and not (ROOT / "build" / "libfutgpu.dylib").exists():
             return f"{where}/{t.name} (skipped: python3 build.py gpu builds std/gpu's library)", True, ""
         r = subprocess.run([*runner(exe), "test", str(t)], capture_output=True, text=True, timeout=60)
@@ -133,7 +133,7 @@ def test(exe, only=()):
         ok, detail = fn(exe)
         return name, ok, detail
 
-    split = Split(exe) if exe.name == "fut.wasm" else None  # the test programs and hot reloads again, through patches
+    split = Split(exe) if exe.name == "fut.wasm" else None  # programs, hot reloads and specs again, through patches
 
     jobs = ([("hot reload: " + n, lambda n=n, f=f: check("hot reload: " + n, f)) for n, f in HOT_TESTS]  # the slowest (they sleep) start first
             + [(t.name, lambda t=t: program(t)) for t in sorted((ROOT / "tests").glob("*.fut"))]
@@ -147,6 +147,10 @@ def test(exe, only=()):
             + (isolateJobs(exe, 4) if exe == OUT else [])
             + ([("split: hot reload: " + n, lambda n=n, f=f: check("split: hot reload: " + n, f, split)) for n, f in HOT_TESTS]
                + [("split: " + t.name, lambda t=t: ("split: " + t.name, *program(t, split)[1:])) for t in sorted((ROOT / "tests").glob("*.fut"))]
+               + [("split: specs/" + t.name, lambda t=t: ("split: " + (r := spec(t, "specs", split))[0], *r[1:]))
+                  for t in sorted((ROOT / "tests" / "specs").glob("*.fut")) if t.name not in NATIVE_SPECS]
+               + [("split: std/" + t.name, lambda t=t: ("split: " + (r := spec(t, "std", split))[0], *r[1:]))
+                  for t in sorted((ROOT / "std").glob("*/*_test.fut")) if t.name not in NATIVE_SPECS]
                if split else []))  # the plain native build: wasm runs one isolate (docs/isolates.md,
     # phase 5), and the sanitizer builds are slow enough that more load makes timed tests (expect grows) flaky
     jobs = [job for name, job in jobs if not only or any(w in name for w in only)]
