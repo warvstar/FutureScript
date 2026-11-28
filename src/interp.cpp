@@ -120,7 +120,7 @@ template <class R, class... P, size_t... N> L invoke(u32 slot, const L* a, std::
 template <class R, class... P> L call(u32 slot, const L* a) { return invoke<R, P...>(slot, a, std::index_sequence_for<P...>{}); }
 struct Sig { const char* s; L (*f)(u32, const L*); };
 const Sig sigs[] = {
-    {":", call<void>}, {"l:", call<void, L>}, {"li:", call<void, L, I>}, {"iii:", call<void, I, I, I>},
+    {":", call<void>}, {"i:", call<void, I>}, {"l:", call<void, L>}, {"li:", call<void, L, I>}, {"iii:", call<void, I, I, I>},
     {"i:l", call<L, I>}, {"l:l", call<L, L>}, {"ll:l", call<L, L, L>}, {"il:l", call<L, I, L>}, {"li:l", call<L, L, I>},
     {"ii:l", call<L, I, I>}, {"lll:l", call<L, L, L, L>}, {"lli:l", call<L, L, L, I>}, {"lil:l", call<L, L, I, L>},
     {"llli:l", call<L, L, L, L, I>}, {"illli:i", call<I, I, L, L, L, I>}, {"iillll:l", call<L, I, I, L, L, L, L>},
@@ -280,6 +280,7 @@ int run(Frame& fr, u32 pc, int base) {
             switch (op) {
               case 0x36: st<I>(a, (I)v); break;
               case 0x37: case 0x39: st<L>(a, v); break;
+              case 0x38: st<uint32_t>(a, (uint32_t)v); break;  // f32.store (an f32 is its bits, in the low half)
               case 0x3a: case 0x3c: st<uint8_t>(a, (uint8_t)v); break;
               case 0x3b: case 0x3d: st<uint16_t>(a, (uint16_t)v); break;
               case 0x3e: st<I>(a, (I)v); break;
@@ -290,6 +291,7 @@ int run(Frame& fr, u32 pc, int base) {
             switch (op) {
               case 0x28: PUSH(ld<I>(a)); break;
               case 0x29: case 0x2b: PUSH(ld<L>(a)); break;
+              case 0x2a: PUSH((L)ld<uint32_t>(a)); break;  // f32.load
               case 0x2c: PUSH((I)(int32_t)ld<int8_t>(a)); break;
               case 0x2d: PUSH(ld<uint8_t>(a)); break;
               case 0x2e: PUSH((I)(int32_t)ld<int16_t>(a)); break;
@@ -320,6 +322,12 @@ int run(Frame& fr, u32 pc, int base) {
           int64_t x = (int64_t)a, y = (int64_t)b;
           bool r = op == 0x51 ? a == b : op == 0x52 ? a != b : op == 0x53 ? x < y : op == 0x54 ? a < b : op == 0x55 ? x > y
                  : op == 0x56 ? a > b : op == 0x57 ? x <= y : op == 0x58 ? a <= b : op == 0x59 ? x >= y : a >= b;
+          PUSH(r);
+          break;
+        }
+        if (op >= 0x5b && op <= 0x60) {  // f32 comparisons
+          float b = std::bit_cast<float>((uint32_t)POP()), a = std::bit_cast<float>((uint32_t)POP());
+          bool r = op == 0x5b ? a == b : op == 0x5c ? a != b : op == 0x5d ? a < b : op == 0x5e ? a > b : op == 0x5f ? a <= b : a >= b;
           PUSH(r);
           break;
         }
@@ -399,6 +407,8 @@ int run(Frame& fr, u32 pc, int base) {
           case 0xb8: TOP = df((double)(I)TOP); break;                      // f64.convert_i32_u
           case 0xb9: TOP = df((double)(int64_t)TOP); break;                // f64.convert_i64_s
           case 0xba: TOP = df((double)TOP); break;                         // f64.convert_i64_u
+          case 0xb6: TOP = (L)std::bit_cast<uint32_t>((float)fd(TOP)); break;  // f32.demote_f64
+          case 0xbb: TOP = df((double)std::bit_cast<float>((uint32_t)TOP)); break;  // f64.promote_f32
           case 0xbd: case 0xbf: break;                                     // reinterpret: the same bits
           default: bad("instruction", op);
         }
