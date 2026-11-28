@@ -13,7 +13,7 @@ the same:
 node tools/wasm-reloc/twoheap.mjs tools/wasm-reloc/cases/step*.fut   # also in python3 build.py test --wasm
 ```
 
-Two things made the client's code depend on what it had run, and both are fixed:
+Three things made the client's code depend on what it had run, and all are fixed:
 
 - **The image's pages.** Compiled code points at objects the compiler makes (string constants, functions, classes),
   which live in the image heap. It took its pages from the same pool as the program's heap, so a new page's address
@@ -22,6 +22,10 @@ Two things made the client's code depend on what it had run, and both are fixed:
 - **The try_call table slot.** fut.js grew the function table by one slot the first time an isolate's error had to be
   caught, outside the compiler's slot accounting, which shifted every slot after the next 64-slot growth. It is now
   made at startup (`web/fut.js`).
+- **Addresses from malloc.** A replaced body's cell (`src/wasm.cpp`, `newCell`) and an extern's call record
+  (`src/rt.cpp`, `ffiThunk`) are written into the code. Both came from malloc, which the running program shares, and
+  now come from static arenas. The test's last step adds 4300 bodies, more than the old 4096-cell block held. Externs
+  aren't tested, since that needs a JS module behind them.
 
 The server must retire the top-level code of each step as the client does (`fut.step(file, run)` does both): free
 slots are reused, last freed first.

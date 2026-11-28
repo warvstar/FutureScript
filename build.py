@@ -1161,7 +1161,10 @@ def runner_twoheap(exe):
     if exe.name != "fut.wasm":
         return True, "fut.wasm only"
     cases = sorted((ROOT / "tools" / "wasm-reloc" / "cases").glob("step*.fut"))
-    r = subprocess.run(["node", str(ROOT / "tools" / "wasm-reloc" / "twoheap.mjs"), *map(str, cases)], capture_output=True, text=True, timeout=120)
+    # and a last step with more new bodies than a 4096-byte block of cells holds, made after the client has run
+    big = ROOT / "build" / "twoheap-many.fut"
+    big.write_text(cases[-1].read_text() + "".join(f"fn many{i}(x) {{ return x * {i} }}\n" for i in range(4300)))
+    r = subprocess.run(["node", str(ROOT / "tools" / "wasm-reloc" / "twoheap.mjs"), *map(str, cases), str(big)], capture_output=True, text=True, timeout=300)
     return r.returncode == 0, (r.stdout + r.stderr).strip()
 
 

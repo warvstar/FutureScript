@@ -799,7 +799,11 @@ u32* ffiThunk(void* fn, const std::string& sig, char ret, int sym, const std::st
   static std::unordered_map<std::string, u32*> made;  // one per function and signature, kept across reloads
   u32*& t = made[sig + ret + symName(sym) + std::to_string((uintptr_t)fn) + stub];
   if (t) return t;
-  Ext* e = new Ext{fn, (int)sig.size(), sym, ret, {}, stub.empty() ? nullptr : strdup(stub.c_str())};
+  // From a static arena: the thunk's code holds e's address, which may depend only on what was compiled (tools/wasm-reloc)
+  static Ext arena[4096];
+  static size_t used;
+  Ext* e = used < std::size(arena) ? &arena[used++] : new Ext;
+  *e = Ext{fn, (int)sig.size(), sym, ret, {}, stub.empty() ? nullptr : strdup(stub.c_str())};
   memcpy(e->sig, sig.data(), sig.size());
   return t = ffiCode(e);
 }

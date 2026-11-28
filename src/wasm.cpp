@@ -215,10 +215,11 @@ size_t jitLive() {
 // elsewhere or it is retired; a body whose cell is set sends a direct call on through its stub (Gen::finish).
 static std::map<u32, u32> stubTo;           // stub slot -> the body it leads to
 static std::map<u32, uint8_t*> cells;       // body slot -> its cell
-static uint8_t* newCell() {
-  static uint8_t* p;
-  static size_t left;
-  if (!left) p = (uint8_t*)calloc(4096, 1), left = 4096;
+static uint8_t* newCell() {  // from a static arena: its address goes into the code, so it may depend only on what
+  static uint8_t arena[1 << 20];  // was compiled, not on what malloc handed the running program (tools/wasm-reloc)
+  static uint8_t* p = arena;
+  static size_t left = sizeof arena;
+  if (!left) p = (uint8_t*)calloc(4096, 1), left = 4096;  // (a million bodies later: no longer the same on a server)
   return left--, p++;
 }
 static void replaced(u32 body) {
