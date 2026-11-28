@@ -489,13 +489,80 @@ static void refill(Heap& h, int c) {  // runs[c] has no room: the next free run,
   pages[i].type = 1, pages[i].cls = (uint8_t)c, pages[i].n = 0, h.inUse++;
   startRun(h, c, i, 0, PAGE / sizeClasses[c] * (sizeClasses[c] / GRAN));
 }
+static std::vector<Obj*> imageObjs;  // everything allocated in the image, in order (imageState)
 void* gcAlloc(size_t bytes) {
   Heap& h = H();
-  if (bytes > sizeClasses[NCLS - 1]) return allocLarge(h, bytes);
-  int c = classOf[(bytes + 15) / 16];
-  Run& r = h.runs[c];
-  if (r.end - r.cur < sizeClasses[c]) refill(h, c);
-  return (void*)std::exchange(r.cur, r.cur + sizeClasses[c]);
+  void* p;
+  if (bytes > sizeClasses[NCLS - 1]) p = allocLarge(h, bytes);
+  else {
+    int c = classOf[(bytes + 15) / 16];
+    Run& r = h.runs[c];
+    if (r.end - r.cur < sizeClasses[c]) refill(h, c);
+    p = (void*)std::exchange(r.cur, r.cur + sizeClasses[c]);
+  }
+  if (&h == imageHeap) imageObjs.push_back((Obj*)p);
+  return p;
+}
+// The image: where its next objects go, and what each object holds that the compile wrote. Not what the program
+// writes at run time: a class's cached init, or its layout (and instance size), which rt_setf grows for an open
+// class. Compiled code never reads a layout (field slots come from inline caches), and a commit only adds the
+// declared fields to it, which `fields` has.
+void imageState(StateIO& io) {
+  io.section("image");
+  if (io.loading) fputs("fut: imageState: loading is not done yet\n", stderr), exit(1);
+  auto off = [](const void* p) { return (uint64_t)((uintptr_t)p - (uintptr_t)base); };
+  auto val = [&](V v) { io.put(v); };  // (the region is at the same address in both instances)
+  io.put((uint64_t)imageLow), io.put((uint64_t)imageObjs.size());
+  for (int c = 0; c <= NCLS; c++) io.put(imageHeap->runs[c].cur ? off((void*)imageHeap->runs[c].cur) : 0), io.put(imageHeap->runs[c].end ? off((void*)imageHeap->runs[c].end) : 0);
+  for (Obj* o : imageObjs) {
+    io.put(off(o)), io.put(o->kind), io.put(o->typed), io.put(o->nslots), io.put(o->cid);
+    switch (o->kind) {
+      case K::Str: {
+        Str* s = (Str*)o;
+        io.put(s->len), io.put(s->hash), io.b.insert(io.b.end(), s->s(), s->s() + s->len);
+        break;
+      }
+      case K::Fn: {
+        Fn* f = (Fn*)o;
+        io.put((uint64_t)(uintptr_t)f->code), io.put(f->arity), io.put(f->name), io.put(f->op);
+        break;
+      }
+      case K::List: {
+        List* l = (List*)o;
+        io.put((u32)l->v.size());
+        for (V v : l->v) val(v);
+        io.put(l->etype), io.put(l->esite);
+        break;
+      }
+      case K::Map: {
+        Map* m = (Map*)o;
+        io.put((u32)m->e.size());
+        for (auto [k, v] : m->e) val(k), val(v);
+        io.put(m->used), io.put(m->etype), io.put(m->esite);
+        break;
+      }
+      case K::Class: {
+        Class* c = (Class*)o;
+        io.put(c->name), io.put(c->id), io.put(c->sum), io.put(c->super ? off(c->super) : 0);
+        io.put((u32)c->methods.size());
+        for (auto [m, f] : c->methods) io.put(m), io.put(off(f));
+        io.put((u32)c->fields.size());
+        for (auto [f, d] : c->fields) io.put(f), val(d);
+        io.put((u32)c->collectionInits.size());
+        for (auto [f, k] : c->collectionInits) io.put(f), io.put(k);
+        io.put((u32)c->ftypes.size());
+        for (auto& t : c->ftypes) io.put(t.sym), io.put(t.type), io.put(t.site);
+        break;
+      }
+      case K::Clo: {
+        Clo* c = (Clo*)o;
+        io.put(off(c->fn)), io.put(c->n);
+        for (u32 i = 0; i < c->n; i++) val(c->env()[i]);
+        break;
+      }
+      default: break;
+    }
+  }
 }
 
 Str* newStr(std::string_view a, std::string_view b) {  // a + b; the caller keeps a's and b's owners alive

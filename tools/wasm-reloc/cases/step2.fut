@@ -21,3 +21,41 @@ fn twice(f) { return fn(x) { return f(f(x)) } }
 fn adder(n: num) { return fn(x) { return x + n } }
 fn go(): str { box.add(Item("fresh")) return describe(Shape.Circle(2)) + box.names() + "{adder(3)(4)}" + "another constant string of some length" }
 fn last(): str { return "third revision {twice(adder(1))(1)}" }
+class Bag { }
+var bags = []
+for k in 0..50 { var b = Bag() b.x = k b.y = "y{k}" if k % 2 == 0 { b.z = [k] } bags.push(b) }
+type User = {name: str, age: num?}
+fn greet(u: User): str { return "hi {u.name}" }
+var g1 = greet({name: "ann", age: 3})
+effect Log {
+  fn log(msg: str)
+  fn level(): num
+}
+fn work() ! Log {
+  Log.log("start")
+  if Log.level() > 1 { Log.log("detail") }
+  return "done"
+}
+fn runWork() ! {
+  var lines = []
+  var r = nil
+  handle { r = work() } with Log.log(m) { lines.push(m) } with Log.level() { return 2 }
+  return lines.join(",")
+}
+var w = runWork()
+shared var hits = 0
+atomic { hits = hits + 1 }
+class Acct {
+  var bal = 0
+  fn take(n: num): num
+    requires n > 0
+    ensures result == old(self.bal) - n
+  { self.bal = self.bal - n return self.bal }
+}
+var a = Acct()
+a.bal = 10
+var left = a.take(3)
+var m = {}
+for k in 0..200 { m["k{k}"] = k }
+fn setq(o) { o.qq = 1 }
+for b in bags { setq(b) }

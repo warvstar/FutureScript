@@ -600,6 +600,41 @@ void platformInit() {
   pollHook = safepoint;
 }
 
+// ---------------- the state compiling writes (tools/wasm-reloc) ----------------
+static void jitState(StateIO& io) {  // the function table's bookkeeping: free slots, line tables, stubs, cells
+  io.section("jit");
+  io.put((u32)batch.size()), io.put((u32)ops.size()), io.put(undefSlot);
+  io.pods(freeSlots), io.pods(retired);
+  io.put((u32)mods.size());
+  for (auto& m : mods) io.put((uint64_t)m.bytes), io.put(m.refs);
+  io.put((u32)lineTabs.size());
+  for (auto& [s, t] : lineTabs) {
+    io.put(s), io.str(t.name), io.str(t.file), io.put(t.mod), io.put((u32)t.lines.size());
+    for (auto [o, l] : t.lines) io.put(o), io.put(l);
+  }
+  io.put((u32)stubTo.size());
+  for (auto [s, b] : stubTo) io.put(s), io.put(b);
+  io.put((u32)cells.size());
+  for (auto [s, c] : cells) io.put(s), io.put((u32)(uintptr_t)c), io.put(*c);
+}
+static void stateWalk(StateIO& io) {
+  symbolsState(io), globalsState(io), imageState(io), typesState(io), effectsState(io), expectsState(io);
+  sharedState(io), gpuState(io), jitState(io);
+}
+static StateIO saved;
+// The state as bytes, then fut_state_sections: "name offset" lines (twoheap.mjs compares two instances')
+EXPORT(fut_state) const uint8_t* futState(u32* len) {
+  Locked code(codeMu);
+  saved = {}, stateWalk(saved), *len = (u32)saved.b.size();
+  return saved.b.data();
+}
+EXPORT(fut_state_sections) const char* futStateSections() {
+  static std::string t;
+  t.clear();
+  for (auto& [n, at] : saved.sections) t += n + " " + std::to_string(at) + "\n";
+  return t.c_str();
+}
+
 // ---------------- the host's entry points ----------------
 static TLS std::string text;  // what the last string-returning export returned
 static Compiled last;

@@ -7,7 +7,9 @@ has them compiles each change and sends the client what to install.
 
 `twoheap.mjs` runs the same sequence of compiles in two fut.wasm instances. The client runs each step's top level, so
 its heap, caches and collections differ. The server only compiles. At every step their modules must be byte for byte
-the same:
+the same, and so must the runtime state the compiles wrote (`fut_state`: symbols, globals, constants, inline caches,
+the image's objects, type and effect tables, expect sites, shared cells, GPU translations, the function table's
+bookkeeping). Each table has a walk (`symbolsState` and so on) that saves it as bytes; step 2 will load from them.
 
 ```
 node tools/wasm-reloc/twoheap.mjs tools/wasm-reloc/cases/step*.fut   # also in python3 build.py test --wasm
@@ -29,6 +31,10 @@ Three things made the client's code depend on what it had run, and all are fixed
 
 The server must retire the top-level code of each step as the client does (`fut.step(file, run)` does both): free
 slots are reused, last freed first.
+
+What the program writes into those tables at run time is left out: inline cache contents, a class's cached init,
+and its layout, which `rt_setf` grows for an open class. Compiled code never reads a layout (field slots come from the
+inline caches), so a patch has to add the declared fields to the client's layout, not replace it.
 
 Still off on a patched client: tier 2, which compiles while the program runs, into the image (it would need its own
 area), and the live REPL.

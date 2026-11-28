@@ -946,6 +946,20 @@ void gpuInfoSet(int sym, GpuInfo i) {
   std::lock_guard g(gpuMu);
   gpuInfos[sym] = std::move(i);
 }
+void gpuState(StateIO& io) {
+  io.section("gpu");
+  std::lock_guard g(gpuMu);
+  std::vector<int> syms;
+  for (auto& [s, i] : gpuInfos) syms.push_back(s);
+  std::sort(syms.begin(), syms.end());
+  io.put((u32)syms.size());
+  for (int s : syms) {
+    GpuInfo& i = gpuInfos[s];
+    io.put(s), io.str(i.wgsl), io.str(i.entry), io.str(i.name), io.str(i.result);
+    io.each(i.names, [&](std::string& x) { io.str(x); }), io.each(i.types, [&](std::string& x) { io.str(x); });
+    io.each(i.decls, [&](auto& d) { io.str(d.first), io.str(d.second); });
+  }
+}
 static GpuInfo gpuInfoOf(V f) {
   if (!is(f, K::Fn)) ERR("@argument wgsl() expects a gpu fn, or a list of them, got %s", typeName(f));
   GpuInfo i;

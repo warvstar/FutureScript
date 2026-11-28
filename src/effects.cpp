@@ -18,6 +18,7 @@
 // that were in force where it was installed, so a handler for print may itself print (to the real output, or to an
 // outer handler).
 #include "fut.h"
+#include <algorithm>
 #include <cmath>
 #include <unordered_map>
 
@@ -98,6 +99,19 @@ void effDefine(int sym, const std::string& name, const std::vector<EffOpDef>& de
     if (o.fn) o.fn->arity = d.arity;
     effOps[i].push_back(d.op);
   }
+}
+void effectsState(StateIO& io) {
+  io.section("effects");
+  io.each(sites, [&](Site& s) { io.str(s.fn), io.str(s.text), io.raw(s.mask); });
+  io.each(ops, [&](OpInfo& o) {
+    io.str(o.name), io.raw(o.effect), io.raw(o.arity), io.raw(o.user), io.pods(o.ptypes), io.pods(o.psites), io.raw(o.rtype), io.raw(o.rsite);
+    io.put((uint64_t)(uintptr_t)o.fn);
+  });
+  std::vector<std::pair<int, uint64_t>> bits(userBits.begin(), userBits.end());
+  std::sort(bits.begin(), bits.end());
+  io.pods(bits);
+  for (int i = 0; i < EFF_LEVEL; i++) io.str(effName[i]), io.pods(effOps[i]);
+  io.raw(nextBit), io.raw(printOp);
 }
 int effOpArity(int op) { return op > 0 && op < (int)ops.size() ? ops[op].arity : -1; }
 uint64_t effOpEffect(int op) { return ops[op].effect; }

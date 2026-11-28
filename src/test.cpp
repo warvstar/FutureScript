@@ -7,6 +7,13 @@
 static std::deque<ExpectSite> sites;
 static Mutex sitesMu;
 int expectSite(ExpectSite s) { Locked l(sitesMu); return sites.push_back(std::move(s)), (int)sites.size() - 1; }
+void expectsState(StateIO& io) {
+  io.section("expects");
+  Locked l(sitesMu);
+  u32 n = (u32)sites.size();
+  io.raw(n);
+  for (auto& s : sites) io.str(s.file), io.str(s.text), io.str(s.left), io.str(s.right), io.raw(s.line), io.raw(s.op), io.raw(s.throws), io.str(s.contract);
+}
 static const ExpectSite& siteAt(size_t i) { Locked l(sitesMu); return sites.at(i); }
 
 // The first expect that failed in the running test. Kept even if the test catches the error expect throws.

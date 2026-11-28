@@ -51,6 +51,16 @@ uint64_t typeResolve(uint64_t t) {
   }
   return t;
 }
+void typesState(StateIO& io) {  // type sites and compound types, in order (the maps are built from them)
+  io.section("types");
+  io.each(sites, [&](TypeSite& t) { io.str(t.what), io.str(t.type); });
+  u32 n = ndesc.load();
+  io.raw(n);
+  for (u32 i = 0; i < n; i++) {
+    TypeDesc& d = *descs[i];
+    io.put(d.k), io.put(d.lit), io.pods(d.alts), io.str(d.s), io.put(d.n), io.put(d.v), io.pods(d.fields), io.put(d.key), io.put(d.elem);
+  }
+}
 const TypeDesc* typeDesc(uint64_t t) {
   t = typeResolve(t);
   if ((t & 15) != TY_EXT) return nullptr;

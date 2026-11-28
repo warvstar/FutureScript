@@ -125,6 +125,40 @@ void clearICs() {  // a reload: every isolate is stopped
   icEpoch++;
   for (VM* v : vms) for (int i = 0; i < nics; i++) v->ics[i].key = EMPTY;
 }
+void StateIO::section(const char* name) {
+  std::string n = name;
+  if (!loading) return sections.push_back({n, b.size()}), str(n);
+  std::string got;
+  str(got);
+  if (got != n) fprintf(stderr, "fut: state: expected section %s, got %s\n", name, got.c_str()), exit(1);
+}
+void symbolsState(StateIO& io) {  // names in id order (a client interns the new ones, which get the same ids)
+  io.section("symbols");
+  u32 n = (u32)nnames.load();
+  io.raw(n);
+  for (u32 i = 0; i < n; i++) {
+    std::string s = symName((int)i);
+    io.str(s);
+  }
+}
+extern bool stepsOn;
+size_t ffiThunks();
+void globalsState(StateIO& io) {  // globals (and each Fn or class one's value), constants, inline caches, ...
+  io.section("globals");
+  io.put((u32)globals.size()), io.put(nextGlobal);
+  for (size_t i = 0; i < globals.size(); i++) {
+    Global& g = globals[i];
+    io.put(g.slot), io.put(g.cell), io.put(g.kind), io.put((uint64_t)(uintptr_t)g.stub), io.put((uint64_t)(uintptr_t)g.o);
+    io.put(g.inited), io.put(g.type), io.put(g.typeSite);
+    if (g.slot >= 0 && g.o && (g.kind == 'f' || g.kind == 'c')) io.put(vm->globals[g.slot]);
+  }
+  io.section("consts");
+  io.pods(consts);
+  io.section("ics");
+  io.put(nics), io.put(icEpoch), io.pods(setICs);
+  io.section("misc");
+  io.put(classCount), io.str(mainFile), io.put(stepsOn), io.put((uint64_t)ffiThunks());
+}
 VM* vmNew() {
 #if __wasm__
   VM* v = (VM*)calloc(1, sizeof(VM));
@@ -795,14 +829,15 @@ char ffiCheck(Ext* e, int i, V v) {
   return t;
 }
 void ffiStub(Ext* e) { ERR("@host %s", e->stub); }
+static Ext extArena[4096];
+static size_t extUsed;
+size_t ffiThunks() { return extUsed; }
 u32* ffiThunk(void* fn, const std::string& sig, char ret, int sym, const std::string& stub) {
   static std::unordered_map<std::string, u32*> made;  // one per function and signature, kept across reloads
   u32*& t = made[sig + ret + symName(sym) + std::to_string((uintptr_t)fn) + stub];
   if (t) return t;
   // From a static arena: the thunk's code holds e's address, which may depend only on what was compiled (tools/wasm-reloc)
-  static Ext arena[4096];
-  static size_t used;
-  Ext* e = used < std::size(arena) ? &arena[used++] : new Ext;
+  Ext* e = extUsed < std::size(extArena) ? &extArena[extUsed++] : new Ext;
   *e = Ext{fn, (int)sig.size(), sym, ret, {}, stub.empty() ? nullptr : strdup(stub.c_str())};
   memcpy(e->sig, sig.data(), sig.size());
   return t = ffiCode(e);

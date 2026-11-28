@@ -445,6 +445,40 @@ Global* findGlobal(int sym);
 Global* fnNamed(int sym);
 template <class C> auto& growAt(C& v, size_t i) { return v.size() <= i ? v.resize(i + 1), v[i] : v[i]; }  // v[i], growing v to fit
 
+// ---- the runtime state that compiling writes (tools/wasm-reloc) ----
+// One walk per table, which saves it as bytes or loads it from them, so that a server that has the sources can
+// send a client that has none what a compile changed. Two instances that compiled the same things must save the
+// same bytes, whatever their programs did meanwhile. A section's name comes first, so a difference can be named.
+struct StateIO {
+  bool loading = false;
+  std::vector<uint8_t> b;
+  size_t at = 0;
+  template <class T> void raw(T& v) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    if (loading) memcpy(&v, b.data() + at, sizeof v), at += sizeof v;
+    else b.insert(b.end(), (const uint8_t*)&v, (const uint8_t*)&v + sizeof v);
+  }
+  template <class A, class B> void raw(std::pair<A, B>& p) { raw(p.first), raw(p.second); }
+  template <class T> void put(T v) { raw(v); }  // save only
+  void str(std::string& s) {
+    u32 n = (u32)s.size();
+    raw(n);
+    if (loading) s.assign((const char*)b.data() + at, n), at += n;
+    else b.insert(b.end(), s.begin(), s.end());
+  }
+  template <class T, class F> void each(std::vector<T>& v, F f) {
+    u32 n = (u32)v.size();
+    raw(n);
+    if (loading) v.resize(n);
+    for (auto& x : v) f(x);
+  }
+  template <class T> void pods(std::vector<T>& v) { each(v, [&](T& x) { raw(x); }); }
+  void section(const char* name);  // (save: written, with where it starts; load: checked)
+  std::vector<std::pair<std::string, size_t>> sections;
+};
+void symbolsState(StateIO&), globalsState(StateIO&), imageState(StateIO&), typesState(StateIO&),
+    effectsState(StateIO&), expectsState(StateIO&), sharedState(StateIO&), gpuState(StateIO&);
+
 // ---- JIT ----
 #if __wasm__
 using Word = uint8_t;
