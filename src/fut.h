@@ -503,6 +503,7 @@ void jitForked();  // in a child after fork(): put this thread's view of JIT mem
 size_t jitLive();  // bytes of machine code currently allocated
 void jitShiftLines(u32* body, int delta);
 u32* newStub();
+uintptr_t codeIn(uintptr_t);  // a client applying a patch: its code address (wasm: table slot) for the server's
 void discardStub(u32*);  // a stub whose code was never published
 void patchStub(u32* stub, void* target);
 u32* staleThunk(int sym);

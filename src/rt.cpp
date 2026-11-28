@@ -164,6 +164,7 @@ void globalsState(StateIO& io) {  // globals (and the value of each that holds i
   for (u32 i = 0; i < n; i++) {
     Global& g = globals[i];
     io.raw(g.slot), io.raw(g.cell), io.raw(g.kind), io.raw(g.stub), io.raw(g.o), io.raw(g.inited), io.raw(g.type), io.raw(g.typeSite);
+    if (io.loading && g.stub) g.stub = (u32*)codeIn((uintptr_t)g.stub);
     bool bound = g.slot >= 0 && g.o && vm->globals[g.slot] == box(g.o);  // a fn's, extern's or class's (globalObj)
     io.raw(bound);
     if (bound && io.loading) vm->globals[g.slot] = box(g.o);

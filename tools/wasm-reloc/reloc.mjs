@@ -6,7 +6,10 @@
 // - a server only compiles, and makes a patch of each step (fut.patch);
 // - a patched client has no sources: it applies the server's patches (fut.applyPatch) and runs each top level.
 // At each step the server's modules and runtime state (fut_state) must be the client's, so the code doesn't depend on
-// what the program did. And the patched client's must be the client's too, and so must its output. A step that
+// what the program did. And the patched client's must be the client's too, and so must its output.
+// - a skewed client is a patched client whose function table is not the server's: it has code of its own (slots it
+//   takes before each step), so it gives the patches' functions other slots (and rewrites their modules). Its output
+//   must be the client's. A step that
 // doesn't compile fails on both clients; one whose top level fails is rolled back on both (the patched client with
 // the server's revert patch).
 import { readFileSync, writeFileSync } from "node:fs";
@@ -26,7 +29,7 @@ function state(fut) {  // [the state's bytes, [[section, start, end]]]
   return ex.fut_free(lp), [bytes, secs.map(([n, a], i) => [n, a, i + 1 < secs.length ? secs[i + 1][1] : len])];
 }
 
-// kind: "client", "server" (given the client's steps) or "patched" (given the server's). Each step's {ok, mods,
+// kind: "client", "server" (given the client's steps), "patched" or "skewed" (given the server's). Each step's {ok, mods,
 // state, out, err}, and the server's patch (and revert, where the client's reload failed).
 async function side(kind, other) {
   const files = new Map(), result = [];
@@ -34,7 +37,7 @@ async function side(kind, other) {
   const fut = await createFut({
     wasm, noTier: true, verbose: false, heapMB: 32, std: "/std",
     importModule: (f) => import(new URL("../../std/" + f.slice(5), import.meta.url)),  // (std's JS modules)
-    read: (p) => (kind == "patched" ? null : files.has(p) ? enc.encode(files.get(p)) : p.startsWith("/std/") ? readStd(p) : null),
+    read: (p) => (kind == "patched" || kind == "skewed" ? null : files.has(p) ? enc.encode(files.get(p)) : p.startsWith("/std/") ? readStd(p) : null),
     write: (fd, b) => (fd == 1 ? (cur.out += dec.decode(b)) : (cur.err += dec.decode(b))),
     dump: (b) => cur.mods.push(b),
   });
@@ -46,6 +49,7 @@ async function side(kind, other) {
       ({ bytes: cur.patch, ok: cur.ok } = await fut.patch(file));
       if (cur.ok && !other[i].ok) cur.revert = fut.revertPatch();  // it compiled, and failed when the client ran it
     } else {
+      if (kind == "skewed") fut.exports.fut_slots_take(i ? 3 : 70);
       try { cur.ok = await fut.applyPatch(other[i].patch, true, () => other[i].revert ?? Promise.reject(new Error("no revert patch: the client's reload didn't fail"))); }
       catch (e) { cur.ok = false, (cur.err += `${e.message}\n`), (cur.state = state(fut)); break; }
     }
@@ -53,11 +57,12 @@ async function side(kind, other) {
   }
   return result;
 }
-function stateDiff([a, as], [b, bs]) {  // "" if the same, else the sections that differ
+function stateDiff([a, as], [b, bs], skip) {  // "" if the same, else the sections that differ (but skip)
   const out = [];
   for (let i = 0; i < Math.max(as.length, bs.length); i++) {
     const [n, s, e] = as[i] ?? ["?", 0, 0], [n2, s2, e2] = bs[i] ?? ["?", 0, 0];
     if (n != n2) return out.push(`sections ${n} / ${n2}`), out.join(", ");
+    if (n == skip) continue;
     let j = 0;
     while (s + j < e && s2 + j < e2 && a[s + j] == b[s2 + j]) j++;
     if (s + j < e || s2 + j < e2) out.push(`${n} (${e - s} / ${e2 - s2} bytes, first difference at ${j})`);
@@ -73,16 +78,21 @@ const client = await side("client");
 delete globalThis.clientTriple;
 const server = await side("server", client);
 globalThis.clientTriple = clientTriple;
-const patched = await side("patched", server);
+const patched = await side("patched", server), skewed = await side("skewed", server);
 let same = true;
 for (let s = 0; s < steps.length; s++) {
   const c = client[s], problems = [];
   for (const [name, o] of [["server", server[s]], ["patched", patched[s] ?? { ok: false, mods: [], out: "", err: "", state: [new Uint8Array(), []] }]]) {
     if (name == "patched" && o.ok != c.ok) problems.push(`${name} ${o.ok ? "ran" : "failed"}, the client ${c.ok ? "ran" : "failed"}`);
     if (!sameMods(o.mods, c.mods)) problems.push(`${name}'s modules differ`);
-    const d = stateDiff(o.state, c.state);
+    const d = stateDiff(o.state, c.state, name == "patched" && "slots");  // (its function table is its own)
     if (d) problems.push(`${name}'s state differs: ${d}`);
   }
+  const k = skewed[s] ?? { ok: false, out: "", mods: [] };
+  if (k.ok != c.ok || k.out != c.out) problems.push(`the skewed client ${k.ok ? "ran" : "failed"} and printed ${JSON.stringify(k.out.slice(0, 200))}${k.err ? ` (stderr ${JSON.stringify(k.err.slice(0, 300))})` : ""}`);
+  const frames = (e) => (e ?? "").match(/^ *at .*\)$/gm)?.join("\n") ?? "";  // stack traces: its slots' line tables
+  if (frames(k.err) != frames(c.err)) problems.push(`the skewed client's stack trace: ${JSON.stringify(frames(k.err))}, the client's ${JSON.stringify(frames(c.err))}`);
+  if (s == 0 && sameMods(k.mods, c.mods)) problems.push("the skewed client's modules are the client's: its slots are the server's");
   if (patched[s] && patched[s].out != c.out) problems.push(`the patched client printed ${JSON.stringify(patched[s].out.slice(0, 200))}, the client ${JSON.stringify(c.out.slice(0, 200))}`);
   const bytes = c.mods.reduce((n, m) => n + m.length, 0);
   console.log(`step ${s}: ${c.ok ? "ran" : "failed"}, ${c.mods.length} modules (${bytes} bytes), state ${c.state[0].length} bytes, patch ${server[s].patch.length} bytes${server[s].revert ? `, revert ${server[s].revert.length}` : ""}: ${problems.length ? "DIFFERENT" : "same"}`);

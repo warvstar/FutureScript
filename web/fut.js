@@ -607,7 +607,7 @@ export async function createFut(opts) {
   }
   const takeBytes = (p, lp) => { const b = u8().slice(p, p + new Uint32Array(mem.buffer, lp, 1)[0]); return ex.fut_free(lp), b; };
   const stateNow = () => { const lp = ex.fut_alloc(4); return takeBytes(ex.fut_state(lp), lp); };  // (tools/wasm-reloc)
-  // A patch on the wire: the state part as a delta from the state the client has (which it saves, checks against
+  // A patch on the wire: the state part as a delta from the patch before it (which the client keeps, checks against
   // the patch's hash of it, and applies the delta to), then the rest (the modules, what the compile returned).
   function patchEncode(base, full) {
     const at = +cstr(ex.fut_state_sections()).match(/^install (\d+)$/m)[1], b = full.subarray(0, at), out = [];
@@ -633,7 +633,7 @@ export async function createFut(opts) {
     let i = 0;
     const num = () => { let n = 0; for (let m = 1; ; m *= 128) { const c = wire[i++]; n += (c & 127) * m; if (c < 128) return n; } };
     const len = num(), h = num(), b = new Uint8Array(num());
-    if (len != base.length || h != fnv32(base)) throw new Error("this patch was made from another state than this client's: apply every patch, in order");
+    if (len != base.length || h != fnv32(base)) throw new Error("this patch follows another than the one this client applied last: apply every patch, in order");
     for (let o = 0, op; (op = wire[i++]); ) {
       if (op == 1) { const j = num(), n = num(); b.set(base.subarray(j, j + n), o), (o += n); }
       else { const n = num(); b.set(wire.subarray(i, i + n), o), (o += n), (i += n); }
@@ -647,12 +647,13 @@ export async function createFut(opts) {
   // of a compile, in order. The server compiled it for this client: a failed compile's patch says what failed, and
   // a failed reload is undone with the patch opts.revertPatch() gets from the server.
   const patchInbox = [];
+  let lastPatch = new Uint8Array();  // the last patch applied, which the server made the next one a delta from
   let patchedMode = false;
   function applyNext() {  // as fut_compile: the top level's slot, 0
     const p = patchInbox.shift();
     if (!p) return 0;
     fileChanged = patchInbox.length > 0;  // (more came meanwhile: the next safepoint reloads them too)
-    const full = patchDecode(p.bytes, stateNow()), s = withBytes(full, (b) => ex.fut_patch_apply(b, full.length));
+    const full = (lastPatch = patchDecode(p.bytes, lastPatch)), s = withBytes(full, (b) => ex.fut_patch_apply(b, full.length));
     patched = true;
     if (!s && p.error) write(2, p.error.endsWith("\n") ? p.error : p.error + "\n");
     return s;
@@ -698,7 +699,7 @@ export async function createFut(opts) {
     ex.fut_txn_begin();
     const undo = patchedMode ? async () => {
       ex.fut_retire(c);
-      const b = patchDecode(await opts.revertPatch(), stateNow());
+      const b = (lastPatch = patchDecode(await opts.revertPatch(), lastPatch));
       withBytes(b, (p) => ex.fut_patch_revert(p, b.length));
     } : () => (ex.fut_retire(c), ex.fut_reload_failed(), stopped && (ex.fut_isolates_sync(), ex.fut_isolates_verdict(0)));
     try {
@@ -913,28 +914,28 @@ export async function createFut(opts) {
     // A server for clients that have no sources (tools/wasm-reloc): compile as step(file, false) does, and return the
     // patch a client applies instead ({bytes, ok}; a failed compile changes state too, so it has a patch as well).
     async patch(file) {
-      if (!patching) ex.fut_patch_record(), (patching = stateNow());  // (a client starts where this one does)
+      if (!patching) ex.fut_patch_record(), (patching = new Uint8Array());
       if (file) path = file;
-      const c = await load(!file), lp = ex.fut_alloc(4), bytes = patchEncode(patching, takeBytes(ex.fut_patch(lp, c), lp));
+      const c = await load(!file), lp = ex.fut_alloc(4), full = takeBytes(ex.fut_patch(lp, c), lp), bytes = patchEncode(patching, full);
       if (c) ex.fut_retire(c);
-      return (patching = stateNow()), { bytes, ok: !!c };
+      return (patching = full), { bytes, ok: !!c };
     },
     // The modules the code binds externs from ("js:/std/ui/dom.js", ...): a client loads them as it applies a patch
     externModules,
     // The client's reload failed (after patch()): the patch that brings back the code it replaced
     revertPatch() {
-      const lp = ex.fut_alloc(4), bytes = patchEncode(patching, takeBytes(ex.fut_revert_patch(lp), lp));
-      return (patching = stateNow()), bytes;
+      const lp = ex.fut_alloc(4), full = takeBytes(ex.fut_revert_patch(lp), lp), bytes = patchEncode(patching, full);
+      return (patching = full), bytes;
     },
     // A client: apply a patch from patch() and run its top level if run, as step() does: did it run? If a reload
     // fails, revert() gives the server's revertPatch(), which it applies once it has put back the data.
     async applyPatch(bytes, run, revert) {
-      const full = patchDecode(bytes, stateNow()), c = withBytes(full, (p) => ex.fut_patch_apply(p, full.length)), reload = patched;
+      const full = (lastPatch = patchDecode(bytes, lastPatch)), c = withBytes(full, (p) => ex.fut_patch_apply(p, full.length)), reload = patched;
       patched = true;
       if (!c) return false;
       await loadPatchModules();
       if (run && reload) return reloadRun(c, async () => {
-        const b = patchDecode(await revert(), stateNow());  // (the data isn't in the state: fut_patch_revert puts it back)
+        const b = (lastPatch = patchDecode(await revert(), lastPatch));  // (the data isn't in the state: fut_patch_revert puts it back)
         withBytes(b, (p) => ex.fut_patch_revert(p, b.length));
       });
       const st = run ? await runCode(c) : 0;

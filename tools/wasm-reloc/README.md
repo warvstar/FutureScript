@@ -46,7 +46,7 @@ modules the compile installed and what `fut_compile` returned (the top level's s
 client applies it (`fut.applyPatch(bytes, run)`, `fut_patch_apply`): each walk loads, then the modules are installed,
 then it runs the top level as if it had compiled it. Loading checks that the client was where the server was: each
 new symbol gets the server's id, each new image object lands at the server's address (the client allocates the
-objects it lacks, by kind), the function table grows to the same size. Otherwise it stops (`stateFail`).
+objects it lacks, by kind). Otherwise it stops (`stateFail`). The function table is the client's own (below).
 
 Loading does what the compile did to state the program shares: new globals start nil in every isolate's block, and
 each that holds its own fn, extern or class object gets it; new inline caches start empty, and all are emptied when the server's
@@ -68,11 +68,32 @@ the data, and compiling the previous sources again puts back the code. A patched
 way, and gets the code from the server (`fut.revertPatch`, `fut_revert_patch`, which compiles the previous sources
 again as `rollbackReload` does), applied with `fut_patch_revert`.
 
-On the wire (`fut.js`, `patchEncode`/`patchDecode`) the state part is a delta from the state the client has: before
-applying, the client saves its own state, checks it against the patch's length and hash of the state it was made
-from, and applies the delta to it. The client's saved state is the server's, as the test checks at every step, so no
-table needs delta code of its own. A patch is then mostly the new module: 1.5 KB for the step that doesn't compile,
-16 to 65 KB for the others (the whole state is 26 to 72 KB).
+On the wire (`fut.js`, `patchEncode`/`patchDecode`) the state part is a delta from the patch before it (the first,
+from nothing): the client keeps the last patch it applied, checks it against the patch's length and hash of its
+base, and applies the delta to it. A patch is then mostly the new module: 1.6 KB for the step that doesn't compile,
+17 to 68 KB for the others (the whole state is 26 to 72 KB). (A stopgap: a patch should say what changed itself.)
+
+## Step 4, first part: the function table is the client's
+
+A patch names table slots by the server's numbers, and the client gives each its own (`slotIn`, `src/wasm.cpp`): the
+same number where that one is free there, else another. Where a module holds a slot is in the patch (`Install`'s
+relocs: each call through a stub's slot in code, as a 5-byte LEB128, and each export's and function name's slot, as
+10 digits), and a client whose slots differ rewrites those before it installs the module. Loading maps the slots in
+globals' stubs, functions' code, line tables, stubs' targets and cells. A client that has applied only patches has
+the server's numbers, so its modules are the server's, byte for byte: a Cloudflare Worker, which can't compile a
+rewritten module, relies on it. The slots fut_init made are the same everywhere.
+
+So the server no longer mirrors the client's retires: the client frees a slot when the server's patch retires it,
+and a top level once it has also run it there (a client may still be running it). Its free list, retired list and
+module counts are its own (state section `slots`, which `reloc.mjs` compares between compiling twins only).
+
+`reloc.mjs` checks a fourth instance, a skewed client: a patched client with code of its own (slots it takes before
+each step, `fut_slots_take`), whose modules are rewritten, and whose output and stack traces must be the client's.
+
+Still the server's numbers, which a client must have the same of: symbols, globals' slots, image objects'
+addresses, inline caches, type, effect and expect sites, cells and extern records. Only compiling allocates these,
+and a client doesn't compile, so a client that applied every patch has them; one that compiles too (the REPL, tier 2)
+would need them mapped like slots.
 
 **Extern fns.** An extern's index is the host's (fut.js binds it as the compiler asks), and its thunk's code points at
 a record (`Ext`) of it. The records and what each index names are state, in the patch. A patched client's host binds

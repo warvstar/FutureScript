@@ -554,6 +554,7 @@ void imageState(StateIO& io) {
       case K::Fn: {
         Fn* f = (Fn*)o;
         io.raw(f->code), io.raw(f->arity), io.raw(f->name), io.raw(f->op);
+        if (io.loading) f->code = (void*)codeIn((uintptr_t)f->code);
         break;
       }
       case K::List: {

@@ -290,6 +290,7 @@ void patchStub(u32* s, void* target) {
 }
 static std::vector<u32*> unusedStubs;
 void discardStub(u32* stub) { unusedStubs.push_back(stub); }
+uintptr_t codeIn(uintptr_t a) { return a; }  // (patches are wasm only)
 u32* newStub() {  // stubs are packed 4 bytes apart; only unpublished stubs can be reused
   if (!unusedStubs.empty()) {
     u32* stub = unusedStubs.back();

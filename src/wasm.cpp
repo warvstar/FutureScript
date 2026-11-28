@@ -7,10 +7,12 @@
 //  - Fibers: each has its own shadow stack; the host suspends and resumes their wasm stacks with JSPI.
 //  - Compile errors longjmp back to fut_compile (this libc++ has no C++ exceptions).
 #include "wasm.h"
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 
 #define HOST(name) __attribute__((import_module("host"), import_name(#name)))
 #define EXPORT(name) extern "C" __attribute__((export_name(#name)))
@@ -146,7 +148,12 @@ static u32 tableTryCall() { return logged({2, {}, {}, 0, 0}); }
 #endif
 struct Func { Code k; u32 slot; };
 static bool recordInstalls;  // a server: what each jitCollect installed, for the next patch
-static std::vector<std::pair<std::vector<uint8_t>, std::vector<int32_t>>> installs;
+// A patch names table slots by the server's numbers, and a client gives each its own (slotIn). relocs: where a module
+// holds a slot, as offset * 2 + kind (0: a 5-byte LEB128 in code, 1: 10 decimal digits, in an export's or a
+// function's name), so that a client whose slots differ can rewrite it.
+struct Install { std::vector<uint8_t> mod; std::vector<int32_t> ops; std::vector<u32> relocs; u32 bodies = 0; };
+static std::vector<Install> installs;
+static std::string slotName(u32 s) { char b[11]; snprintf(b, sizeof b, "%010u", s); return b; }
 static std::vector<Func> batch;            // installed by the next jitCollect
 static std::vector<int32_t> ops;           // table copies to make after it
 static std::vector<u32> freeSlots, retired;
@@ -156,12 +163,18 @@ static std::vector<Mod> mods;
 struct LineTab { std::string name, file; std::vector<std::pair<int, int>> lines; int mod; };  // lines: (module offset, line)
 static std::map<u32, LineTab> lineTabs;    // by body slot
 static u32 tableGrown;  // times the table grew by 64 slots
+static u32 tableEnd;    // its size, as far as slots go (the host's try_call slot may come before)
+// A client's slots for a server's (slotIn, below)
+static std::unordered_map<u32, u32> slotMap, slotBack;  // server -> client, client -> server
+static std::unordered_set<u32> initFree, chunkSlots;   // free when fut_init ended; top levels not yet retired here
+static u32 initEnd;
+static void grow64() {
+  u32 first = tableGrow(64, undefSlot);
+  tableGrown++, tableEnd = first + 64;
+  for (u32 i = 64; i-- > 0;) freeSlots.push_back(first + i);
+}
 static u32 slot() {
-  if (freeSlots.empty()) {
-    u32 first = tableGrow(64, undefSlot);
-    tableGrown++;
-    for (u32 i = 64; i-- > 0;) freeSlots.push_back(first + i);
-  }
+  if (freeSlots.empty()) grow64();
   u32 s = freeSlots.back();
   return freeSlots.pop_back(), s;
 }
@@ -249,6 +262,8 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
   std::vector<uint8_t*> fresh;       // the batch's cells (they go live after the queued changes)
   for (size_t i = 0; i < batch.size(); i++) fresh.push_back(newCell());
   std::vector<uint8_t> m{0, 'a', 's', 'm', 1, 0, 0, 0}, s;
+  std::vector<u32> relocs;
+  u32 nbodies = 0;
   std::vector<std::vector<uint8_t>> interpBodies;  // interpMode: each body (locals, then code)
   if (!batch.empty()) {
     wa::uleb(s, 2 + NH), funcType(s, FUT_SIG);
@@ -266,15 +281,20 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
     wa::uleb(s, batch.size());
     for (size_t i = 0; i < batch.size(); i++) s.push_back(0);
     section(m, 3, s), s.clear();
+    std::vector<u32> at;  // (each: where in s or sub; then in m)
     wa::uleb(s, batch.size());
-    for (size_t i = 0; i < batch.size(); i++) name(s, std::to_string(batch[i].slot)), s.push_back(0), wa::uleb(s, i);
-    section(m, 7, s), s.clear();
+    for (size_t i = 0; i < batch.size(); i++) at.push_back((u32)s.size() + 1), name(s, slotName(batch[i].slot)), s.push_back(0), wa::uleb(s, i);
+    section(m, 7, s);
+    for (u32 a : at) relocs.push_back(u32(m.size() - s.size() + a) * 2 + 1);
+    s.clear(), at.clear();
     // Code: each body is its locals (fp; r0..r17; four temporaries; cached locals) and its instructions. Line tables record module offsets.
     // Branch hints (a custom section that must precede the code): by function, offsets within its body.
     std::vector<uint8_t> code, hints, hs;
     u32 hinted = 0;
     wa::uleb(code, batch.size());
     int mod = (int)mods.size();
+    std::vector<std::pair<size_t, int>> codeRel;  // (body, offset in it) of each slot in code
+    std::vector<size_t> bodyAt;                    // where each body's instructions are in `code`
     for (size_t fi = 0; fi < batch.size(); fi++) {
       auto& f = batch[fi];
       for (size_t r = 0; r < f.k.rel.size(); r++) {  // calls to known functions (see RelKind), as padded LEB128
@@ -284,11 +304,11 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
         auto j = body == next.end() ? inBatch.end() : inBatch.find(body->second);
         auto leb = [&](int o, u32 v) { for (int i = 0; i < 5; i++) f.k.c[o + i] = uint8_t((v >> (7 * i) & 0x7f) | (i < 4 ? 0x80 : 0)); };
         switch (r < f.k.relKind.size() ? f.k.relKind[r] : REL_SLOT) {
-          case REL_SLOT: leb(at, stub); break;
+          case REL_SLOT: leb(at, stub), codeRel.push_back({fi, at}); break;
           case REL_OWN: leb(at, slotOf(fresh[fi])); break;
           case REL_CALL:
             if (j != inBatch.end()) f.k.c[at] = CALL, leb(at + 1, j->second), f.k.c[at + 6] = f.k.c[at + 7] = f.k.c[at + 8] = NOP;
-            else f.k.c[at] = I32_CONST, leb(at + 1, stub), f.k.c[at + 6] = CALL_INDIRECT, f.k.c[at + 7] = f.k.c[at + 8] = 0;
+            else f.k.c[at] = I32_CONST, leb(at + 1, stub), f.k.c[at + 6] = CALL_INDIRECT, f.k.c[at + 7] = f.k.c[at + 8] = 0, codeRel.push_back({fi, at + 1});
             break;
         }
       }
@@ -306,6 +326,7 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
       }
       wa::uleb(code, locals.size() + f.k.c.size());
       code.insert(code.end(), locals.begin(), locals.end());
+      bodyAt.push_back(code.size());
       LineTab& t = lineTabs[f.slot] = {std::move(f.k.name), std::move(f.k.file), {}, mod};
       for (auto [at, line] : f.k.lines) t.lines.push_back({int((interpMode ? locals.size() : code.size()) + at), line});  // + where `code` lands, below
                                                                                                     // (interpMode: offsets in the body)
@@ -321,11 +342,19 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
     m.push_back(10);
     for (int i = 0; i < 5; i++) m.push_back(uint8_t((code.size() >> (7 * i) & 0x7f) | (i < 4 ? 0x80 : 0)));
     m.insert(m.end(), code.begin(), code.end());
+    for (auto [fi, o] : codeRel) relocs.push_back(u32(base + bodyAt[fi] + o) * 2);
     std::vector<uint8_t> names, sub;  // function names, for stack traces: name@slot
     name(names, "name"), wa::uleb(sub, batch.size());
-    for (size_t i = 0; i < batch.size(); i++) wa::uleb(sub, i), name(sub, lineTabs[batch[i].slot].name + "@" + std::to_string(batch[i].slot));
-    names.push_back(1), wa::uleb(names, sub.size()), names.insert(names.end(), sub.begin(), sub.end());
+    for (size_t i = 0; i < batch.size(); i++) {
+      std::string n = lineTabs[batch[i].slot].name + "@" + slotName(batch[i].slot);
+      wa::uleb(sub, i), wa::uleb(sub, n.size()), at.push_back(u32(sub.size() + n.size() - 10)), sub.insert(sub.end(), n.begin(), n.end());
+    }
+    names.push_back(1), wa::uleb(names, sub.size());
+    size_t subAt = names.size();
+    names.insert(names.end(), sub.begin(), sub.end());
     section(m, 0, names);
+    for (u32 a : at) relocs.push_back(u32(m.size() - names.size() + subAt + a) * 2 + 1);
+    nbodies = (u32)batch.size();
     mods.push_back({m.size(), (int)batch.size()});
     batch.clear();
   }
@@ -336,7 +365,7 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
     tableInstall(nullptr, 0, all.data(), (u32)all.size() / 2);
   } else if (m.size() > 8 || !ops.empty()) {
     tableInstall(m.size() > 8 ? m.data() : nullptr, (u32)m.size(), ops.data(), (u32)ops.size() / 2);
-    if (recordInstalls) installs.push_back({m.size() > 8 ? m : std::vector<uint8_t>{}, ops});
+    if (recordInstalls) installs.push_back({m.size() > 8 ? m : std::vector<uint8_t>{}, ops, relocs, nbodies});
   }
   for (size_t i = 0; i < fresh.size(); i++) cells[bodies[i]] = fresh[i];
   for (size_t i = 0; i < ops.size(); i += 2) {
@@ -606,41 +635,72 @@ void platformInit() {
 }
 
 // ---------------- the state compiling writes (tools/wasm-reloc) ----------------
+// The function table is the client's. A patch names slots by the server's numbers; slotIn gives each the client's
+// own, the same number where that one is free (so a client that applied only patches has the server's: its modules
+// need no rewriting, which a Cloudflare Worker, which can't compile them, relies on). The slots fut_init made are the
+// same everywhere. A slot the server retired is the client's to free, except a top level's, which the client frees
+// once it has run (fut_retire).
+static bool initSlot(u32 s) { return s < initEnd && !initFree.count(s); }
+static u32 slotIn(u32 s) {
+  if (!s || initSlot(s)) return s;
+  if (auto it = slotMap.find(s); it != slotMap.end()) return it->second;
+  while (tableEnd <= s) grow64();
+  u32 c;
+  if (auto f = std::find(freeSlots.begin(), freeSlots.end(), s); f != freeSlots.end()) c = s, freeSlots.erase(f);
+  else c = slot();
+  return slotMap[s] = c, slotBack[c] = s, c;
+}
+uintptr_t codeIn(uintptr_t s) { return slotIn((u32)s); }
+static void freeSlot(u32 c, std::vector<int32_t>& out) {  // the client's slot c: its code is gone
+  out.push_back((int32_t)c), out.push_back(-1), freeSlots.push_back(c), chunkSlots.erase(c);
+  if (auto it = lineTabs.find(c); it != lineTabs.end()) mods[it->second.mod].refs--, lineTabs.erase(it);
+  replaced(c), stubTo.erase(c);
+  if (auto b = slotBack.find(c); b != slotBack.end()) slotMap.erase(b->second), slotBack.erase(b);
+}
 static void jitState(StateIO& io) {  // the function table's bookkeeping: its size, free slots, line tables, stubs, cells
   io.section("jit");
-  u32 nb = (u32)batch.size(), no = (u32)ops.size(), grown = tableGrown;
-  io.raw(nb), io.raw(no), io.raw(undefSlot), io.raw(grown);
+  u32 nb = (u32)batch.size(), no = (u32)ops.size(), grown = tableGrown, undef = undefSlot;
+  io.raw(nb), io.raw(no), io.raw(undef);
   if (io.loading && (nb || no || !batch.empty() || !ops.empty())) stateFail("code waits to be installed");
-  if (io.loading) while (tableGrown < grown) tableGrow(64, undefSlot), tableGrown++;
-  if (tableGrown != grown) stateFail("the client's function table is larger");
-  io.pods(freeSlots), io.pods(retired);
-  io.each(mods, [&](Mod& m) {
+  if (undef != undefSlot) stateFail("the server's fut.wasm is another build");
+  // The client's own, as the server's are the server's (tools/wasm-reloc compares them between compiling twins
+  // only: a client frees a top level when the server's patch does, which may be later than it did itself)
+  io.section("slots");
+  std::vector<u32> free = freeSlots, ret = retired;
+  std::sort(free.begin(), free.end()), std::sort(ret.begin(), ret.end());
+  io.raw(grown), io.pods(free), io.pods(ret);
+  std::vector<Mod> ms = mods;
+  io.each(ms, [&](Mod& m) {
     uint64_t n = m.bytes;
     io.raw(n), io.raw(m.refs), m.bytes = n;
   });
+  io.section("lines");
   u32 n = (u32)lineTabs.size();
   io.raw(n);
-  std::map<u32, LineTab> tabs;
   auto it = lineTabs.begin();
   for (u32 i = 0; i < n; i++) {
     u32 s = io.loading ? 0 : it->first;
     LineTab fresh;
     LineTab& t = io.loading ? fresh : it->second;
     io.raw(s), io.str(t.name), io.str(t.file), io.raw(t.mod), io.pods(t.lines);
-    if (io.loading) tabs[s] = std::move(fresh);
+    if (io.loading) lineTabs[slotIn(s)] = std::move(fresh);
     else ++it;
   }
-  if (io.loading) lineTabs = std::move(tabs);
   std::vector<std::pair<u32, u32>> to(stubTo.begin(), stubTo.end());
   io.pods(to);
-  if (io.loading) stubTo = {to.begin(), to.end()};
+  if (io.loading) {
+    stubTo.clear();
+    for (auto [a, b] : to) stubTo[slotIn(a)] = slotIn(b);
+  }
   // cells: a body's that is no longer live was replaced (set to 1), as jitCollect does
   std::vector<std::pair<u32, uint8_t*>> live(cells.begin(), cells.end());
   io.pods(live);
   for (auto& [s, c] : live) io.raw(*c);
   if (io.loading) {
-    std::map<u32, uint8_t*> next(live.begin(), live.end());
-    for (auto [s, c] : cells) if (auto f = next.find(s); f == next.end() || f->second != c) *c = 1;
+    std::map<u32, uint8_t*> next;
+    for (auto [s, c] : live) next[slotIn(s)] = c;
+    for (auto [s, c] : cells) if (auto f = next.find(s); (f == next.end() && !chunkSlots.count(s)) || (f != next.end() && f->second != c)) *c = 1;
+    for (auto [s, c] : cells) if (!next.count(s) && chunkSlots.count(s)) next[s] = c;
     cells = std::move(next);
   }
   uint64_t made = cellsMade;
@@ -672,7 +732,7 @@ struct PatchInfo { u32 chunk; bool mainChanged; std::string log; std::vector<int
 static void patchWalk(StateIO& io, PatchInfo& c) {
   stateWalk(io);
   io.section("install");
-  io.each(installs, [&](auto& x) { io.bytes(x.first), io.pods(x.second); });
+  io.each(installs, [&](Install& x) { io.bytes(x.mod), io.pods(x.ops), io.pods(x.relocs), io.raw(x.bodies); });
   io.section("compiled");
   io.raw(c.chunk), io.raw(c.mainChanged), io.str(c.log), io.pods(c.newVars);
 }
@@ -693,11 +753,42 @@ EXPORT(fut_patch_apply) u32 futPatchApply(const uint8_t* p, u32 len) {
   PatchInfo c;
   patchWalk(io, c);
   if (io.at != len) stateFail("bytes left over");
-  for (auto& [m, o] : installs) tableInstall(m.empty() ? nullptr : m.data(), (u32)m.size(), o.data(), (u32)o.size() / 2);
+  for (auto& in : installs) {
+    std::vector<int32_t> o;
+    for (size_t i = 0; i < in.ops.size(); i += 2) {
+      u32 dst = (u32)in.ops[i];
+      if (in.ops[i + 1] >= 0) { o.push_back((int32_t)slotIn(dst)), o.push_back((int32_t)slotIn((u32)in.ops[i + 1])); continue; }
+      auto f = slotMap.find(dst);  // retired on the server
+      if (f == slotMap.end()) continue;
+      u32 cs = f->second;
+      auto r = std::find(retired.begin(), retired.end(), cs);
+      if (!chunkSlots.count(cs)) freeSlot(cs, o);
+      else if (r != retired.end()) retired.erase(r), freeSlot(cs, o);  // a top level this client has run
+      else slotMap.erase(f), slotBack.erase(cs);                       // one still running: freed once it has run
+    }
+    for (u32 r : in.relocs) {  // the client's slot numbers, where they differ
+      u32 at = r / 2, s = 0;
+      if (r & 1) for (int i = 0; i < 10; i++) s = s * 10 + (in.mod[at + i] - '0');
+      else for (int i = 0; i < 5; i++) s |= u32(in.mod[at + i] & 0x7f) << (7 * i);
+      u32 cs = slotIn(s);
+      if (cs == s) continue;
+      if (r & 1) { std::string d = slotName(cs); memcpy(&in.mod[at], d.data(), 10); }
+      else for (int i = 0; i < 5; i++) in.mod[at + i] = uint8_t((cs >> (7 * i) & 0x7f) | (i < 4 ? 0x80 : 0));
+    }
+    if (!in.mod.empty()) mods.push_back({in.mod.size(), (int)in.bodies});
+    tableInstall(in.mod.empty() ? nullptr : in.mod.data(), (u32)in.mod.size(), o.data(), (u32)o.size() / 2);
+  }
+  if (!installs.empty()) {  // (as the server frees what it retired: when it installs code)
+    std::vector<int32_t> o;
+    for (u32 cs : std::vector<u32>(retired)) if (!slotBack.count(cs)) std::erase(retired, cs), freeSlot(cs, o);
+    if (!o.empty()) tableInstall(nullptr, 0, o.data(), (u32)o.size() / 2);
+  }
   installs.clear();
+  u32 chunk = slotIn(c.chunk);
+  if (chunk) chunkSlots.insert(chunk);
   last = {};
-  last.chunk = (void*)(uintptr_t)c.chunk, last.mainChanged = c.mainChanged, last.log = c.log, last.newVars = c.newVars;
-  return c.chunk;
+  last.chunk = (void*)(uintptr_t)chunk, last.mainChanged = c.mainChanged, last.log = c.log, last.newVars = c.newVars;
+  return chunk;
 }
 
 // A server: the client's reload failed (its top level or reload() raised). The patch that brings the old code back,
@@ -727,6 +818,7 @@ EXPORT(fut_init) void futInit(int flags) {  // installs the natives' adapters
   stepsOn = flags & 8;  // count steps in all code, budget() or not (fuel.cpp)
   if (interpMode) interpInit();
   rtInit(), jitCollect(), refRelease = host_ref_gone;
+  initEnd = tableEnd, initFree = {freeSlots.begin(), freeSlots.end()};  // (slotIn: these are the same everywhere)
 }
 EXPORT(fut_extern_name) const char* futExternName(int i) {  // "lib\nname" of host function i, or ""
   Locked code(codeMu);
@@ -783,6 +875,9 @@ EXPORT(fut_pin_fn) int futPinFn(const char* nm) {  // a top-level fn, pinned for
 }
 EXPORT(fut_call) V futCall(int slot) { return vmCall((void*)(uintptr_t)slot); }
 EXPORT(fut_retire) void futRetire(int slot) { jitRetire((u32*)(uintptr_t)slot); }
+// n slots for a client's own code, which a server's patches know nothing of (tools/wasm-reloc: a client whose
+// function table differs from the server's)
+EXPORT(fut_slots_take) void futSlotsTake(int n) { Locked code(codeMu); while (n-- > 0) tableInstall(nullptr, 0, std::vector<int32_t>{(int32_t)slot(), (int32_t)undefSlot}.data(), 1); }
 EXPORT(fut_replay_begin) void futReplayBegin(const char* log, int record) { replayBegin(log, record); }  // see replay.cpp
 EXPORT(fut_replay_log) const char* futReplayLog() { return (text = replayLog()).c_str(); }
 EXPORT(fut_str) const char* futStr(V v) { return (text = toStr(v)).c_str(); }
