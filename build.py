@@ -1176,6 +1176,10 @@ def runner_reloc(exe):
         r = subprocess.run(["node", tool, str(ROOT / "examples" / f"{ex}.fut"), str(edited), str(ROOT / "examples" / f"{ex}.fut")], capture_output=True, text=True, timeout=300)
         if r.returncode:
             return False, f"{ex}: " + (r.stdout + r.stderr).strip()
+    # web/site.mjs --patches: a site without sources shows what the one with them shows
+    r = subprocess.run(["node", str(ROOT / "tools" / "wasm-reloc" / "site-check.mjs"), str(ROOT / "examples" / "hello-ui.fut")], capture_output=True, text=True, timeout=300)
+    if r.returncode:
+        return False, "site --patches: " + (r.stdout + r.stderr).strip()
     # web/patch-serve.mjs: a client with no sources, its edits, a rollback and a compile error, over HTTP
     r = subprocess.run(["node", str(ROOT / "tools" / "wasm-reloc" / "serve-test.mjs")], capture_output=True, text=True, timeout=120)
     return r.returncode == 0, "patch-serve: " + (r.stdout + r.stderr).strip()

@@ -103,6 +103,13 @@ the first one, and the rest reload at safepoints, as edits to files do. A failed
 server's error text. `serve-test.mjs` runs a client without sources against it: an edit, a reload that fails and is
 rolled back, a compile error, and its fix (in `python3 build.py test --wasm`).
 
+## A site without sources
+
+`node web/site.mjs --patches app.fut outdir` builds a static site whose page has no sources: in place of
+`files.json` it has `patch.bin`, the program compiled ahead of time by an instance that starts as the page's will
+(build/fut.wasm, no tier 2), which the page applies and runs. `site-check.mjs` builds a site both ways and checks that
+their pages are the same (`examples/hello-ui.fut`, in the build's test). For hello-ui, `patch.bin` is 489 KB.
+
 Not yet in patches:
 
 - Threads (fut-mt.wasm), the interpreter (`interp`), tier 2, the live REPL, and `fut test`.
