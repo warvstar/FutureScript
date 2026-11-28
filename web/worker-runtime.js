@@ -4,18 +4,23 @@
 // The compile is deterministic (same files, same steps, same heap), so it emits the same bytes; tier 2, which
 // compiles while the program runs, is off. A module that doesn't match fails loudly.
 //
-// A program that serves requests, or a library (worker.mjs build, --library, --durable: openWorkerProgram), has no
-// sources and doesn't compile: the build made a patch (tools/wasm-reloc), which a fresh instance applies
-// (bundle.patch, which names its modules by key: the uploaded ones). Test files still compile, from their sources (bundle.files).
+// No bundle has sources, and nothing in one compiles: the build made patches (tools/wasm-reloc), which fresh instances
+// apply, and which name their modules by key (the uploaded ones). A program that serves requests, or a library
+// (worker.mjs build, --library, --durable: openWorkerProgram) has one (bundle.patch). So has each test file, and each
+// program its tests start (run()), with what its compile printed, which a stand-in for the compiler replays
+// (replayCompiler: createFut's opts.compiler).
 //
 // createWorker(bundle) -> the Worker's { fetch }. bundle (written by web/worker.mjs):
 //   wasm: fut.wasm (a WebAssembly.Module)       modules: { key: WebAssembly.Module }  (moduleKey of its bytes)
-//   files: { "/app/path": text }                the sources the tests' compiles read (nothing else is readable)
-//   serve: { main, keys } | null                the program whose fn serve(req) answers requests; keys: its modules
+//   files: { "/app/path": text }                the files the tests read as they ran at build time (readFile)
+//   serve: { main } | null                      the program whose fn serve(req) answers requests
 //   patch: Uint8Array                           the serve program (or library) compiled, as a patch
 //   jsModules: { "/std/...js": module }         the JavaScript modules its externs come from
-//   tests: [{ main, keys, names }]              test files: POST or GET /__fut/test runs them (see runTests)
-//   children: { id: { keys } }                  the programs the tests start with run() (see runChild)
+//   patches: { key: Uint8Array }                the tests' and their programs' patches (moduleKey of the bytes)
+//   tests: [{ main, names, ...compiled }]       test files: POST or GET /__fut/test runs them (see runTests)
+//   children: { id: compiled }                  the programs the tests start with run() (see runChild)
+// compiled: { patch: key, ok, out, err, api: { n, out, err } }: the compile's patch, did it compile, what it printed,
+// and (a test file's) what checking its interfaces found and printed.
 import { createFut, FutError } from "./fut.js";
 
 export const ROOT = "/app";  // where fut sees the bundle's files (the same path at build time)
@@ -38,8 +43,8 @@ export function futOptions({ wasm, read, module, write, fetch, run, interp, tryM
 
 // run(): a child program, in a fresh instance. A Worker has no processes, and can't compile, so the build runs the
 // tests that call run() and compiles each child they start ahead of time, by id: its args, and its file or source.
-// ctx: { wasm, read(path), module(id, path): createFut's module() hook for that child, or null if it has none;
-// interp, tryModule: for the interpreting Worker, which compiles nothing and so needs no module() at all }.
+// ctx: { wasm, read(path), program(id, {path, source, test, json}): createFut's options for that child (the
+// compiled program it applies), or null if it has none; interp, tryModule: for the interpreting Worker }.
 const sourceKey = (s) => moduleKey(enc.encode(s));
 export const childId = (args, file, source) => JSON.stringify([args, source != null ? "source " + sourceKey(source) : file]);
 export async function runChild(ctx, args, file, source) {
@@ -53,30 +58,39 @@ export async function runChild(ctx, args, file, source) {
   });
   try {
     if (args.length && args[0] != "test") throw new Error(`run() with args ${JSON.stringify(args)}: a Worker runs a program, or its tests (args: ["test", ...])`);
-    const module = ctx.module(id, path);
-    if (!module) throw new Error(`run(${source != null ? "a source" : file}): not compiled ahead of time. The build runs the tests to find the programs they run(); one that changes from run to run can't be known`);
-    const fut = await createFut({ ...futOptions({ wasm: ctx.wasm, read, module, write, run: (a, f, s) => runChild(ctx, a, f, s), interp: ctx.interp, tryModule: ctx.tryModule }), seed });
+    const how = await ctx.program(id, { path, source, test: args[0] == "test", json: args.includes("--json") });
+    if (!how) throw new Error(`run(${source != null ? "a source" : file}): not compiled ahead of time. The build runs the tests to find the programs they run(); one that changes from run to run can't be known`);
+    const fut = await createFut({ ...futOptions({ wasm: ctx.wasm, read, write, run: (a, f, s) => runChild(ctx, a, f, s), interp: ctx.interp, tryModule: ctx.tryModule }), ...how, seed });
     const fi = args.indexOf("--filter");
     code = args[0] == "test" ? await fut.test(path, args.includes("--json"), fi > 0 ? args[fi + 1] : "") : await fut.run(path, false);
   } catch (e) { err.push(`fut: ${e?.message ?? e}\n`); }
   return { code, out: out.join(""), err: err.join(""), timedOut: false };
 }
-const bundleCtx = (bundle, read) => ({  // a bundle compiled ahead of time
-  wasm: bundle.wasm, read, tryModule: bundle.tryModule,
-  module: (id, path) => (bundle.children?.[id] ? aheadOfTime(bundle.modules, bundle.children[id].keys, path) : null),
+const bundleCtx = (bundle) => ({  // a bundle compiled ahead of time
+  wasm: bundle.wasm, tryModule: bundle.tryModule, read: (p) => (p in bundle.files ? enc.encode(bundle.files[p]) : null),
+  program: (id) => (bundle.children?.[id] ? compiledProgram(bundle, bundle.children[id]) : null),
 });
+// createFut's options for a program compiled ahead of time (a test file, or a program one runs): fut_init's modules
+// and the patch's, the uploaded ones, and a compiler that replays its compile.
+export const compiledProgram = (bundle, c) => ({
+  module: uploadedModule(bundle.modules), moduleByKey: (k) => bundle.modules[k] ?? missing(k),
+  compiler: replayCompiler({ ...c, patch: bundle.patches[c.patch] ?? missing(`patch ${c.patch}`) }),
+});
+const uploadedModule = (modules) => (b) => modules[moduleKey(b)] ?? missing(moduleKey(b));
+const missing = (k) => { throw new Error(`${/^patch /.test(k) ? k : `module ${k}`} is not in the bundle: rebuild it with web/worker.mjs (did fut.wasm or fut.js change?)`); };
 
-// A module() hook that serves a program's compile from the uploaded modules, checking each against keys (in order).
-export function aheadOfTime(modules, keys, what) {
-  let next = 0;
-  return (bytes) => {
-    const k = moduleKey(bytes), want = keys[next];
-    if (k !== want || !modules[k])
-      throw new Error(`${what}: module ${next} (${k}) is not one compiled ahead of time (expected ${want ?? "no more modules"}). ` +
-        "A Worker can't compile code: rebuild the bundle with web/worker.mjs (did the program, fut.wasm or fut.js change?)");
-    return next++, modules[k];
+// A compiler for createFut (opts.compiler) that replays one compile done at build time (c: compiled, with its patch's
+// bytes): the patch, and what it printed. A program compiled ahead of time doesn't reload, and has no REPL.
+export const replayCompiler = (c) => (write) => {
+  const say = (o) => { if (o?.out) write(1, o.out); if (o?.err) write(2, o.err); };
+  const no = (what) => () => { throw new Error(`${what}: a program compiled ahead of time doesn't compile`); };
+  return {
+    patch: async () => (say(c), { bytes: c.patch, ok: !!c.ok }),
+    testPatch: async () => (say(c), { bytes: c.patch, status: c.ok ? 1 : 0 }),
+    apiCheck: () => (say(c.api), c.api?.n ?? 0),
+    replPatch: no("the REPL"), revertPatch: no("a reload"),
   };
-}
+};
 
 function lineWriter(log) {  // write(fd, bytes) -> console, a line at a time
   const part = ["", "", ""];
@@ -95,7 +109,7 @@ const logLine = (fd, l) => (fd == 2 ? console.error(l) : console.log(l));
 export async function openWorkerProgram(bundle, log = logLine) {
   const errors = [];
   const fut = await createFut({
-    ...futOptions({ wasm: bundle.wasm, read: () => null, module: (b) => bundle.modules[moduleKey(b)] ?? missing(moduleKey(b)), tryModule: bundle.tryModule,
+    ...futOptions({ wasm: bundle.wasm, read: () => null, module: uploadedModule(bundle.modules), tryModule: bundle.tryModule,
       write: lineWriter((fd, line) => { if (fd === 2) errors.push(line); log(fd, line); }) }),
     moduleByKey: (k) => bundle.modules[k] ?? missing(k),  // (startup's modules have bytes; the patch names its own)
     heapMB: bundle.heapMB, std: "/std", importModule: async p => {
@@ -106,7 +120,6 @@ export async function openWorkerProgram(bundle, log = logLine) {
   if (!await fut.applyPatch(bundle.patch, true)) throw new Error(`${bundle.serve.main} did not start:\n${errors.join("\n")}`);
   return fut;
 }
-const missing = (k) => { throw new Error(`module ${k} is not in the bundle: rebuild it with web/worker.mjs (did fut.wasm or fut.js change?)`); };
 
 export async function readProgramBundle(base, bytes) {
   const read = path => bytes(new URL(path, base));
@@ -184,16 +197,15 @@ export function createWorker(bundle) {
 
 // One test file in a fresh instance: its `fut test --json` lines and exit status (2: did not compile).
 export function runTestFile(bundle, t, filter) {
-  const read = (p) => (p in bundle.files ? enc.encode(bundle.files[p]) : null);
-  return testIn(bundleCtx(bundle, read), aheadOfTime(bundle.modules, t.keys, t.main), t.main, filter);
+  return testIn(bundleCtx(bundle), compiledProgram(bundle, t), t.main, filter);
 }
-async function testIn(ctx, module, main, filter) {
+async function testIn(ctx, how, main, filter) {  // how: createFut's options for the compiled test file
   const out = [], errs = [], write = (fd, b) => (fd == 1 ? out.push(dec.decode(b)) : errs.push(dec.decode(b)));
   const t = { main };
   let status;
   try {
     const run = (a, f, s) => runChild(ctx, a, f, s);
-    const fut = await createFut(futOptions({ wasm: ctx.wasm, read: ctx.read, module, write, run, interp: ctx.interp, tryModule: ctx.tryModule }));
+    const fut = await createFut({ ...futOptions({ wasm: ctx.wasm, read: ctx.read, write, run, interp: ctx.interp, tryModule: ctx.tryModule }), ...how });
     status = await fut.test(t.main, true, filter || "");
   } catch (e) {
     out.push(JSON.stringify({ type: "error", file: t.main, message: "internal error: " + (e?.message ?? e), trace: "" }) + "\n"), (status = 1);
@@ -236,12 +248,12 @@ export function createInterpWorker({ wasm, tryModule }) {
       const b = await request.json().catch(() => null);
       if (!b?.files || !(b.tests || b.main)) return new Response("expected {files, tests | main}\n", { status: 400 });
       const files = Object.fromEntries(Object.entries(b.files).map(([p, t]) => [ROOT + "/" + p.replace(/^\/+/, ""), t]));
-      const ctx = { wasm, tryModule, interp: true, read: (p) => (p in files ? enc.encode(files[p]) : null), module: () => (bytes) => { throw new Error("the interpreter compiled a module"); } };
+      const ctx = { wasm, tryModule, interp: true, read: (p) => (p in files ? enc.encode(files[p]) : null), program: () => ({ module: (bytes) => { throw new Error("the interpreter compiled a module"); } }) };
       if (b.main) return Response.json(await runChild(ctx, [], ROOT + "/" + b.main, null));
       const t0 = Date.now(), total = { type: "summary", files: b.tests.length, passed: 0, failed: 0, errors: 0, pending: 0, ms: 0 };
       let body = "", status = 0;
       for (const f of b.tests) {
-        const main = ROOT + "/" + f, r = await testIn(ctx, undefined, main, b.filter);
+        const main = ROOT + "/" + f, r = await testIn(ctx, {}, main, b.filter);
         body += summarize(r.lines, main, total), (status = Math.max(status, r.status));
       }
       total.ms = Date.now() - t0, total.status = status;

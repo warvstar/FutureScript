@@ -9,8 +9,11 @@
 //   noTier: bool -- no tier 2, so nothing compiles once the program has loaded
 //   split: bool -- compile in a second instance, which makes a patch of each compile (tools/wasm-reloc), and only
 //     apply patches in this one, as a client without sources does: one way for code to change, local or remote.
-//     Programs and reloads (run, start, compile, step); the REPL, `fut test`, api and map still compile here. No
-//     tier 2 (it would compile here). Not with threads.
+//     Programs, reloads, the REPL and `fut test`; api and map still compile here. No tier 2 (it would compile here).
+//     Not with threads.
+//   compiler(write): what split's second instance is, made some other way: an object with its patch(file),
+//     testPatch(file, json), apiCheck(json) (and replPatch, revertPatch, for those), whose output goes to
+//     write(fd, text). A Cloudflare Worker's replays the patches web/worker.mjs made (worker-runtime.js).
 //   interp: bool -- compile nothing at all: fut.wasm interprets the code it compiles (src/interp.cpp), for one static
 //     Worker that runs any program; tryModule: tryCallBytes() as a WebAssembly.Module (compiled from them if absent)
 //   fetch(url, init): the platform's fetch, for fut's fetch() and fetchAll() (default: globalThis.fetch)
@@ -148,9 +151,10 @@ export async function createFut(opts) {
   const enc = new TextEncoder(), dec = new TextDecoder();
   // opts.split: the instance that compiles (its stderr, apart from [fut] lines, comes out with its patch)
   let compiler = null, compilerErr = [], compilerOut = [];
-  if (opts.split) {
-    compiler = await createFut({ ...opts, split: false, noTier: true, verbose: false, dump: undefined, exit: undefined, standIns: false,
-      write: (fd, b) => (fd == 2 ? compilerErr : compilerOut).push(dec.decode(b)) });
+  const makeCompiler = opts.compiler ?? (opts.split && ((w) => createFut({ ...opts, split: false, noTier: true, verbose: false, dump: undefined,
+    exit: undefined, standIns: false, write: (fd, b) => w(fd, dec.decode(b)) })));
+  if (makeCompiler) {
+    compiler = await makeCompiler((fd, s) => (fd == 2 ? compilerErr : compilerOut).push(s));
     opts = { ...opts, noTier: true, revertPatch: () => compiler.revertPatch() };
   }
   const tag = new WebAssembly.Tag({ parameters: ["i64"] });
@@ -663,7 +667,7 @@ export async function createFut(opts) {
     let i = 0;
     const num = () => { let n = 0; for (let m = 1; ; m *= 128) { const c = wire[i++]; n += (c & 127) * m; if (c < 128) return n; } };
     const len = num(), h = num(), b = new Uint8Array(num());
-    if (len != base.length || h != fnv32(base)) throw new Error("this patch follows another than the one this client applied last: apply every patch, in order");
+    if (len != base.length || h != fnv32(base)) throw new Error("this patch follows another than the one this client applied last: apply every patch, in order (and start as the server did: the same fut.wasm and options)");
     for (let o = 0, op; (op = wire[i++]); ) {
       if (op == 1) { const j = num(), n = num(); b.set(base.subarray(j, j + n), o), (o += n); }
       else { const n = num(); b.set(wire.subarray(i, i + n), o), (o += n), (i += n); }
@@ -677,7 +681,9 @@ export async function createFut(opts) {
   // of a compile, in order. The server compiled it for this client: a failed compile's patch says what failed, and
   // a failed reload is undone with the patch opts.revertPatch() gets from the server.
   const patchInbox = [];
-  let lastPatch = new Uint8Array();  // the last patch applied, which the server made the next one a delta from
+  // The last patch applied, which the server made the next one a delta from; before the first, the state this
+  // instance started with (startState), which a server's started the same, so its first patch is small too.
+  let lastPatch = new Uint8Array(), startState = lastPatch;
   let patchedMode = false;
   function applyNext() {  // as fut_compile: the top level's slot, 0
     const p = patchInbox.shift();
@@ -922,6 +928,7 @@ export async function createFut(opts) {
   if (opts.std) withStr(opts.std, (p) => ex.fut_std(p));
   if (opts.poolSize) ex.fut_threads(opts.poolSize);  // fut-mt.wasm: at most this many threads run isolates (default cores)
   if (opts.seed || (shared && !opts.threads)) ex.fut_seed(opts.seed || 1);  // (no threads: seeded, on this one)  // how a program's isolates interleave (default 1)  // where the standard library's packages are
+  lastPatch = startState = stateNow();  // (fut_state is fut_patch's first part: what a patch is a delta of)
 
   const pinned = new Map();  // name -> id, for apply()
   let applying = Promise.resolve();  // one apply at a time: they share the main shadow stack
@@ -960,7 +967,7 @@ export async function createFut(opts) {
     // A server for clients that have no sources (tools/wasm-reloc): compile as step(file, false) does, and return the
     // patch a client applies instead ({bytes, ok}; a failed compile changes state too, so it has a patch as well).
     async patch(file, modules = true) {  // modules false: patches name modules by key only (opts.moduleByKey)
-      if (!patching) ex.fut_patch_record(modules ? 1 : 0), (patching = new Uint8Array());
+      if (!patching) ex.fut_patch_record(modules ? 1 : 0), (patching = startState);
       if (file) path = file;
       const c = await load(!file), lp = ex.fut_alloc(4), full = takeBytes(ex.fut_patch(lp, c), lp), bytes = patchEncode(patching, full);
       if (c) ex.fut_retire(c);
@@ -971,15 +978,15 @@ export async function createFut(opts) {
     // opts.split's compiler: compile REPL input (as evalRepl does) and make a patch of it: {bytes, status: what
     // fut_compile returned (-1: the input is unfinished, and error says why)}
     async replPatch(src) {
-      if (!patching) ex.fut_patch_record(1), (patching = new Uint8Array());
+      if (!patching) ex.fut_patch_record(1), (patching = startState);
       const st = await compileWith(() => withStr(src, (p) => withStr("<repl>", (n) => ex.fut_compile(n, 0, 1, p))));
       const lp = ex.fut_alloc(4), full = takeBytes(ex.fut_patch(lp, st > 0 ? st : 0), lp), bytes = patchEncode(patching, full);
       if (st > 0) ex.fut_retire(st);
       return (patching = full), { bytes, status: st, error: st == -1 ? cstr(ex.fut_info(2)) : "" };
     },
     // opts.split's compiler: compile a test file (as test() does) and make a patch of it: {bytes, status}
-    async testPatch(file, json) {
-      if (!patching) ex.fut_patch_record(1), (patching = new Uint8Array());
+    async testPatch(file, json, modules = true) {
+      if (!patching) ex.fut_patch_record(modules ? 1 : 0), (patching = startState);
       withStr("", (p) => ex.fut_tests_begin(json ? 1 : 0, p));
       const st = await compileWith(() => withStr((path = file), (p) => ex.fut_compile(p, 0, 0, 0, 1)));
       const lp = ex.fut_alloc(4), full = takeBytes(ex.fut_patch(lp, st > 0 ? st : 0), lp), bytes = patchEncode(patching, full);

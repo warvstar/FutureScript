@@ -70,9 +70,10 @@ way, and gets the code from the server (`fut.revertPatch`, `fut_revert_patch`, w
 again as `rollbackReload` does), applied with `fut_patch_revert`.
 
 On the wire (`fut.js`, `patchEncode`/`patchDecode`) the state part is a delta from the patch before it (the first,
-from nothing): the client keeps the last patch it applied, checks it against the patch's length and hash of its
+from the state the instance started with, `fut_state` at the end of createFut, which a server's and a client's
+share: 20 KB): the client keeps the last patch it applied, checks it against the patch's length and hash of its
 base, and applies the delta to it. A patch is then mostly the new module: 1.6 KB for the step that doesn't compile,
-17 to 68 KB for the others (the whole state is 26 to 72 KB). (A stopgap: a patch should say what changed itself.)
+17 to 70 KB for the others (the whole state is 26 to 74 KB). (A stopgap: a patch should say what changed itself.)
 
 ## In-process: compile, patch, apply (split mode)
 
@@ -84,7 +85,8 @@ cases, and the state its property tests' sites. JavaScript modules a patch binds
 change) in the program's instance. That compiler shares the program's host, so it binds externs for real (a missing
 one is a compile error, as without split), not to stand-ins. `python3 build.py test --wasm` runs the test programs,
 hot reload tests, specs and std's tests again this way (the `split:` jobs). Not split: `fut api` and `fut map`,
-which only compile, and tier 2, which is off.
+which only compile, and tier 2, which is off. `opts.compiler` puts something else in the second instance's place:
+a Worker's replays the patches its build made (below).
 
 ## Step 4, first part: the function table is the client's
 
@@ -151,15 +153,20 @@ no longer ship the sources (`bundle.files`) or recompile them at each cold start
 (the same heap, no tier 2), and keeps the modules it installs. Its patch names each module by key (`fut.patch(file,
 false)`: length and FNV-1a of its bytes, as `moduleKey`) and leaves out the bytes, which are uploaded once, in `m/`.
 `openWorkerProgram` applies the patch to a fresh instance, whose `moduleByKey` hook hands back the uploaded module (a
-Worker can't compile; fut.js's `install_key`), and runs the top level. A module named that way can't be rewritten, so
+Worker can't compile; fut.js's `install_key`), and runs the top level. Test bundles (`--tests`) too: each test file
+is a patch (`fut.testPatch`, in `p/`), with what its compile printed and what checking its interfaces found, and so
+is each program its tests start with `run()`, which the build runs them to find. In the Worker, `fut.test` runs as
+in split mode, with a stand-in compiler that hands back the patch and replays the output (`replayCompiler`). The
+build compiles with the host's externs (not stand-ins), so a missing one is a compile error, as it was. A module named that way can't be rewritten, so
 the instance must have the server's slots, which a fresh one does. The JavaScript modules a patch's externs come from load as it's applied (`fut.externModules()`), since
 a synchronous call (`applySync`) can't wait for one. `tests/worker-program.mjs` checks a library and the durable
-example with code generation off, and the Workers runner a serve bundle, and that a bundle missing a module fails
-with its key (both in `python3 build.py test --wasm`).
+example with code generation off, and the Workers runner a serve bundle, test shards (five specs, with `run()`
+children) that have no sources, and that a bundle missing a module fails with its key (both in `python3 build.py test
+--wasm`). All of tests/specs passes in shards as it did with sources (one syntax2 test fails in Workers both ways).
 
 Not yet in patches:
 
 - Threads (fut-mt.wasm), the interpreter (`interp`), tier 2, the live REPL, and `fut test`.
-- Worker test bundles (`--tests` and their `run()` children) and native window apps, which still ship their sources
-  and compile them at start (`aheadOfTime`), and the live source relay, which streams source edits.
+- Native window apps, which still ship their sources and compile them at start, and the live source relay, which
+  streams source edits. (The interpreting Worker, `--interp`, compiles what it is sent, by design.)
 - The client is fut.wasm, which has the compiler, though it never runs it. A runtime without it is a separate build.
