@@ -195,6 +195,7 @@ static std::unordered_map<u32, u32> slotMap, slotBack;  // server -> client, cli
 static std::unordered_set<u32> initFree, chunkSlots;   // free when fut_init ended; top levels not yet retired here
 static u32 initEnd;
 static size_t initMods;  // modules fut_init installed: their code holds C++ functions' table indices, the build's own
+static bool lateAdapter;  // a native was bound after fut_init: its adapter, in a patch, would call this build's C++ index
 // fut's slots start at SLOTS_FROM, past the C++ functions the linker put in the table (about 4600, fewer in
 // fut-run.wasm, which has no compiler): so a patch's slot numbers are the same in every build (tools/wasm-reloc).
 static constexpr u32 SLOTS_FROM = 8192;
@@ -469,6 +470,7 @@ u32* ffiCode(Ext* e) {  // rt_ffi(window, e)
 // A C++ function V f(V* window) callable from fut code: a wasm adapter with the fut signature tells C++ where the
 // fut stack is (the caller's sp) and passes the window on.
 void* futAdapter(void* cpp) {
+  lateAdapter |= initMods > 0;  // (a patch couldn't carry it: patchWalk refuses)
   using namespace wa;
   Code k = thunk({LOCAL_GET, SP, GLOBAL_SET, 0, LOCAL_GET, W}, "<native>");
   // (the C++ function's index, padded: another build's differs, and its line tables' offsets mustn't)
@@ -859,6 +861,7 @@ struct PatchInfo { u32 chunk; bool mainChanged; std::string log; std::vector<int
 static void patchWalk(StateIO& io, PatchInfo& c) {
   stateWalk(io);
   io.section("install");
+  if (!io.loading && lateAdapter) stateFail("a native was bound after fut_init, and its adapter's code calls a C++ function by this build's index: bind natives at fut_init");
   whereState(io);
   io.each(installs, [&](Install& x) {
     bool has = io.loading || patchModules ? !x.mod.empty() : false;
