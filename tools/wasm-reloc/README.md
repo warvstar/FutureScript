@@ -26,8 +26,9 @@ Three things made the client's code depend on what it had run, and all are fixed
   made at startup (`web/fut.js`).
 - **Addresses from malloc.** A replaced body's cell (`src/wasm.cpp`, `newCell`) and an extern's call record
   (`src/rt.cpp`, `ffiThunk`) are written into the code. Both came from malloc, which the running program shares, and
-  now come from static arenas. The test's last step adds 4300 bodies, more than the old 4096-cell block held. Externs
-  aren't tested, since that needs a JS module behind them.
+  now come from static arenas. The test's last step adds 4300 bodies, more than the old 4096-cell block held. Extern fns
+  are in the cases (a libc stand-in, a global only the clients have, one added in a reload), and a JS module's in
+  std/ui's examples and the Worker libraries' test (std/cloudflare).
 
 The server must retire the top-level code of each step as the client does (`fut.step(file, run)` does both): free
 slots are reused, last freed first.
