@@ -4,13 +4,16 @@
 // The compile is deterministic (same files, same steps, same heap), so it emits the same bytes; tier 2, which
 // compiles while the program runs, is off. A module that doesn't match fails loudly.
 //
-// A library (worker.mjs build --library or --durable: openWorkerProgram) has no sources and doesn't compile: the
-// build made a patch (tools/wasm-reloc), which a fresh instance applies (bundle.patch, and modules by key).
+// A program that serves requests, or a library (worker.mjs build, --library, --durable: openWorkerProgram), has no
+// sources and doesn't compile: the build made a patch (tools/wasm-reloc), which a fresh instance applies
+// (bundle.patch, and its modules by key). Test files still compile, from their sources (bundle.files).
 //
 // createWorker(bundle) -> the Worker's { fetch }. bundle (written by web/worker.mjs):
 //   wasm: fut.wasm (a WebAssembly.Module)       modules: { key: WebAssembly.Module }  (moduleKey of its bytes)
-//   files: { "/app/path": text }                the sources the compiles read (nothing else is readable)
+//   files: { "/app/path": text }                the sources the tests' compiles read (nothing else is readable)
 //   serve: { main, keys } | null                the program whose fn serve(req) answers requests; keys: its modules
+//   patch: Uint8Array                           the serve program (or library) compiled, as a patch
+//   jsModules: { "/std/...js": module }         the JavaScript modules its externs come from
 //   tests: [{ main, keys, names }]              test files: POST or GET /__fut/test runs them (see runTests)
 //   children: { id: { keys } }                  the programs the tests start with run() (see runChild)
 import { createFut, FutError } from "./fut.js";
@@ -89,11 +92,11 @@ const logLine = (fd, l) => (fd == 2 ? console.error(l) : console.log(l));
 // a fresh instance applies its patch (web/worker.mjs: what its compile changed), whose modules are the uploaded ones,
 // and runs its top level. Worker imports are already-compiled modules; readProgramBundle compiles the same files where
 // that is allowed (Node and browsers).
-export async function openWorkerProgram(bundle) {
+export async function openWorkerProgram(bundle, log = logLine) {
   const errors = [];
   const fut = await createFut({
     ...futOptions({ wasm: bundle.wasm, read: () => null, module: uploaded(bundle.modules), tryModule: bundle.tryModule,
-      write: lineWriter((fd, line) => { if (fd === 2) errors.push(line); logLine(fd, line); }) }),
+      write: lineWriter((fd, line) => { if (fd === 2) errors.push(line); log(fd, line); }) }),
     heapMB: bundle.heapMB, std: "/std", importModule: async p => {
       if (!Object.hasOwn(bundle.jsModules, p)) throw new Error(`foreign module absent from Worker bundle: ${p}`);
       return bundle.jsModules[p];
@@ -125,19 +128,11 @@ export async function readProgramBundle(base, bytes) {
 
 export function createWorker(bundle) {
   setHeapMB(bundle.heapMB);
-  const read = (p) => (p in bundle.files ? enc.encode(bundle.files[p]) : null);
   let served = null;  // the serve program's instance, created by the first request: { fut, failed }
 
-  async function bootServe() {
-    const { main, keys } = bundle.serve, err = [];
-    const write = lineWriter((fd, l) => (fd == 2 && err.push(l), logLine(fd, l)));
-    try {
-      const fut = await createFut(futOptions({ wasm: bundle.wasm, read, module: aheadOfTime(bundle.modules, keys, main), write, tryModule: bundle.tryModule }));
-      const st = await fut.start(main);
-      if (st) return { failed: `${main} did not ${st == 2 ? "compile" : "load"}:\n${err.join("\n")}` };
-      if (!fut.has("serve")) return { failed: `${main} defines no fn serve(req)` };
-      return { fut };
-    } catch (e) { return { failed: `${main} did not load: ${e?.message ?? e}` }; }
+  async function bootServe() {  // from its patch, as a library (the build checked it defines serve)
+    try { return { fut: await openWorkerProgram(bundle) }; }
+    catch (e) { return { failed: e?.message ?? String(e) }; }
   }
 
   async function serve(request) {

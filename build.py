@@ -862,9 +862,9 @@ def runner_codes(exe):
 
 
 def runner_worker(exe):
-    """Cloudflare Workers (web/worker.mjs): a serve bundle answers requests, test bundles (in shards, with run()
-    children) pass, and libraries boot from a patch with no sources, all under Node with code generation off as in a
-    Worker; a module that doesn't match fails loudly.
+    """Cloudflare Workers (web/worker.mjs): a serve bundle and libraries boot from a patch, with no sources, and answer
+    requests; test bundles (in shards, with run() children) pass; all under Node with code generation off as in a
+    Worker. A module the patch installs that the bundle lacks fails loudly.
     With wrangler on PATH, the serve bundle also answers a request in workerd (wrangler dev)."""
     if exe.suffix != ".wasm" or exe.name == "fut-mt.wasm":
         return True, "the single-thread wasm build only"
@@ -887,16 +887,18 @@ def runner_worker(exe):
     lib = subprocess.run(["node", "--test", str(ROOT / "tests" / "worker-program.mjs")], capture_output=True, text=True, timeout=120)
     if lib.returncode:  # libraries (--library, --durable): no sources, booted from a patch
         return False, "library: " + (lib.stdout + lib.stderr)[-1500:]
-    bj = d / "serve" / "bundle.json"  # a compile that doesn't match what was compiled ahead of time: a clear 500
+    if [f for f in (d / "serve").rglob("*") if f.suffix in (".fut", ".txt")] or not (d / "serve" / "patch.bin").exists():
+        return False, "serve: the bundle has sources, or no patch"
+    bj = d / "serve" / "bundle.json"  # a patch whose module isn't in the bundle: a clear 500
     bundle = json.loads(bj.read_text())
-    bundle["serve"]["keys"].reverse()
+    gone = bundle["modules"].pop()
     bj.write_text(json.dumps(bundle))
     bad = node("run", str(d / "serve"), "/")
-    if not bad.stdout.startswith("500") or "not one compiled ahead of time" not in bad.stdout:
+    if not bad.stdout.startswith("500") or f"module {gone} is not in the bundle" not in bad.stdout:
         return False, f"mismatch: {bad.stdout!r} {bad.stderr!r}"
     if not shutil.which("wrangler"):
         return True, ""
-    bundle["serve"]["keys"].reverse()
+    bundle["modules"].append(gone)
     bj.write_text(json.dumps(bundle))
     import socket
     with socket.socket() as so:
@@ -1217,7 +1219,7 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut test --changed: reruns what an edit affects", runner_changed),
                 ("std: imports without dep, names, property tests, pure externs", runner_std),
                 ("web/site.mjs: a page as a static site that runs from its own files", runner_site),
-                ("Cloudflare Workers: serve, test shards, libraries from a patch", runner_worker)]
+                ("Cloudflare Workers: serve and libraries from a patch, test shards", runner_worker)]
 
 
 def fuzz(exe, n=300, seed=None):

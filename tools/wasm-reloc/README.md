@@ -110,20 +110,20 @@ rolled back, a compile error, and its fix (in `python3 build.py test --wasm`).
 (build/fut.wasm, no tier 2), which the page applies and runs. `site-check.mjs` builds a site both ways and checks that
 their pages are the same (`examples/hello-ui.fut`, in the build's test). For hello-ui, `patch.bin` is 489 KB.
 
-## Worker libraries without sources
+## Workers without sources
 
-`node web/worker.mjs build --library fn` (and `--durable`, which is one) no longer ships the sources (`bundle.files`)
-or recompiles them at each cold start. The build makes `patch.bin` with an instance whose options are the Worker's
+`node web/worker.mjs build prog.fut` (a Worker whose `fn serve(req)` answers requests), `--library fn` and `--durable`
+no longer ship the sources (`bundle.files`) or recompile them at each cold start. The build makes `patch.bin` with an instance whose options are the Worker's
 (the same heap, no tier 2), and keeps the modules it installs. `openWorkerProgram` applies the patch to a fresh
 instance, whose `module()` hook hands back the uploaded module with the same bytes (a Worker can't compile), and runs
 the top level. The JavaScript modules a patch's externs come from load as it's applied (`fut.externModules()`), since
 a synchronous call (`applySync`) can't wait for one. `tests/worker-program.mjs` checks a library and the durable
-example with code generation off (in `python3 build.py test --wasm`, the Workers runner). The patch still carries the
+example with code generation off, and the Workers runner a serve bundle (both in `python3 build.py test --wasm`). The patch still carries the
 modules' bytes, beside `m/*.wasm`.
 
 Not yet in patches:
 
 - Threads (fut-mt.wasm), the interpreter (`interp`), tier 2, the live REPL, and `fut test`.
-- The other Worker bundles (`serve`, `--tests` and their `run()` children) and native window apps, which still ship
-  their sources and compile them at start (`aheadOfTime`), and the live source relay, which streams source edits.
+- Worker test bundles (`--tests` and their `run()` children) and native window apps, which still ship their sources
+  and compile them at start (`aheadOfTime`), and the live source relay, which streams source edits.
 - The client is fut.wasm, which has the compiler, though it never runs it. A runtime without it is a separate build.
