@@ -20,7 +20,8 @@ WASM_LINK = ["-mexec-model=reactor", "-lsetjmp", "-Wl,--export=__stack_pointer",
 WASM_MT_FLAGS = ["--target=wasm32-wasip1-threads", "-pthread", *WASM_FLAGS[1:]]
 WASM_MT_LINK = [*WASM_LINK, "-Wl,--import-memory,--shared-memory,--max-memory=4294967296", "-Wl,--initial-memory=805306368"]
 NATIVE_ONLY, WASM_ONLY = {"main.cpp", "jit.cpp", "lsp.cpp", "sys.cpp"}, {"wasm.cpp", "interp.cpp"}
-COMPILER = {"compile", "api", "pkg", "testcache"}  # what fut-run.wasm leaves out (client.cpp stands in for it)
+COMPILER = {"compile", "api", "pkg", "testcache"}  # the compiler's files: not in "fut-abi" (stamp_build)
+NOT_RUN = COMPILER | {"interp"}  # what fut-run.wasm leaves out (client.cpp stands in for it): it neither compiles nor interprets
 # too slow interpreted for every run (over 2 s each, ui_test and lists_test over 14): FUT_INTERP=1 runs them
 THREAD_SPECS = {"buffers.fut", "codes_isolates.fut", "frozen.fut", "isolates.fut", "shared.fut", "parallel.fut"}  # (they start isolates)
 INTERP_SLOW = {"ui_test.fut", "lists_test.fut", "strings_test.fut", "clashes.fut", "gc.fut", "codes.fut", "gpu_fns.fut", "syntax2.fut", "measure.fut"}
@@ -65,13 +66,13 @@ def build(debug=False, wasm=False, tsan=False, threads=False):
 
 
 def client(objs, cc, objdir, opt):
-    """fut-run.wasm: fut.wasm without its compiler, for a client that only applies a server's patches (tools/wasm-reloc).
-    The same objects, but the compiler's files, and src/client.cpp in their place."""
+    """fut-run.wasm: fut.wasm without its compiler or interpreter, for a client that only applies a server's patches and
+    runs their modules (tools/wasm-reloc). The same objects, but those files, and src/client.cpp in their place."""
     src, obj, out = ROOT / "src" / "client.cpp", objdir / "client.o", ROOT / "build" / "fut-run.wasm"
     if not obj.exists() or obj.stat().st_mtime < max([src.stat().st_mtime] + [p.stat().st_mtime for p in (ROOT / "src").glob("*.h")]):
         if cc((src, obj)):
             sys.exit(1)
-    keep = [o for c, o in objs if c.stem not in COMPILER] + [obj]
+    keep = [o for c, o in objs if c.stem not in NOT_RUN] + [obj]
     if out.exists() and out.stat().st_mtime >= max(o.stat().st_mtime for o in keep):
         return
     subprocess.run([str(LLVM), *(o for o in opt if o not in ("-mllvm", "-wasm-enable-sjlj")), *(str(o) for o in keep), *WASM_LINK, "-o", str(out)], check=True)

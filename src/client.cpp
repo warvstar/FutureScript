@@ -1,6 +1,7 @@
-// fut-run.wasm: fut.wasm without its compiler (compile.cpp, api.cpp, pkg.cpp, testcache.cpp), for a client that
-// only applies patches a server made (tools/wasm-reloc): a Cloudflare Worker, a page. What the runtime calls of
-// those files, where a compile would have happened: each says there is no compiler, or does nothing.
+// fut-run.wasm: fut.wasm without its compiler (compile.cpp, api.cpp, pkg.cpp, testcache.cpp) or its interpreter
+// (interp.cpp), for a client that only applies patches a server made (tools/wasm-reloc) and runs their modules: a
+// Cloudflare Worker, a page. What the runtime calls of those files, where a compile would have happened: each says
+// there is no compiler, or does nothing. (The interpreting Worker, which compiles what it is sent, runs fut.wasm.)
 #include "fut.h"
 
 std::string stdRoot;
@@ -25,3 +26,13 @@ void traceStart(const TestCase&) {}
 std::string traceReport(const TestCase&) { return ""; }
 void traceResult(char, const std::string&) {}
 void traceEnd() {}
+// the interpreter (interp.cpp): never on (fut_init's flag 4 says it's missing)
+bool interpMode;
+void* interpTop;
+u32 tryCallSlot;
+void interpInit() { fprintf(stderr, "fut: this fut.wasm (fut-run.wasm) doesn't interpret: interpret with build/fut.wasm\n"), abort(); }
+void interpSetTryCall(u32 slot) { tryCallSlot = slot; }
+void interpAdd(const std::vector<u32>&, std::vector<std::vector<uint8_t>>&, std::vector<int32_t>&) { interpInit(); }
+void interpRetire(u32) {}
+size_t interpRoom(const std::vector<u32>&) { return SIZE_MAX; }
+std::string interpTrace_(const char* (*)(int, int)) { return ""; }

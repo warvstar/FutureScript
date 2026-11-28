@@ -166,7 +166,7 @@ function writeBundle(dir, name, progs, serve, library) {
     for (const [k, b] of p.patches) patches.set(k, b);
     for (const [f, file] of p.jsFiles) jsFiles.set(f, file);
   }
-  // fut-run.wasm, as fut.wasm: the bundle applies patches and never compiles (830 KB, not 1.86 MB; its heap and arenas
+  // fut-run.wasm, as fut.wasm: the bundle applies patches and never compiles or interprets (683 KB, not 1.86 MB; its heap and arenas
   // are where fut.wasm's are, so the modules compiled here are its own: tools/wasm-reloc)
   copyFileSync(join(repo, "build", "fut-run.wasm"), join(dir, "fut.wasm"));
   copyFileSync(join(here, "fut.js"), join(dir, "fut.js")), copyFileSync(join(here, "worker-runtime.js"), join(dir, "runtime.js"));

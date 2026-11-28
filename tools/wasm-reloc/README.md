@@ -147,8 +147,10 @@ client a symbol the server lacks.
 ## Step 4, second part: addresses and builds are the client's (done)
 
 A patch no longer needs the server's build, only its runtime: `build/fut-run.wasm`, fut.wasm without the compiler
-(830 KB of 1.86 MB, 306 KB gzipped of 671 KB; `src/client.cpp` stands in for compile.cpp, api.cpp, pkg.cpp and
-testcache.cpp), applies fut.wasm's patches. Code and state held absolute addresses, and fut's own table numbers,
+or the interpreter (683 KB of 1.86 MB, 264 KB gzipped of 671 KB; `src/client.cpp` stands in for compile.cpp,
+api.cpp, pkg.cpp, testcache.cpp and interp.cpp), applies fut.wasm's patches. It runs their modules as compiled, so a
+patch made interpreting (FUT_INTERP, whose tag says so) is for fut.wasm; the interpreter stays in "fut-abi", so the two
+builds still share it. Code and state held absolute addresses, and fut's own table numbers,
 which matched only because both instances were the same build and placed everything at the same bytes.
 
 - **State holds an address as its area and an offset** (`addrOut`, `addrIn` in `StateIO::raw` for pointers and
@@ -173,7 +175,7 @@ which matched only because both instances were the same build and placed everyth
   sources share it; the build is still in the tag, but not checked.
 
 `reloc.mjs` runs three more clients: a moved one (`fut_move`: its areas start further in), whose modules are rewritten,
-and one on fut-run.wasm, whose modules must be fut.wasm's. Each one's output and state must match the client's at
+and one on fut-run.wasm, whose modules must be fut.wasm's (not under FUT_INTERP: it has no interpreter). Each one's output and state must match the client's at
 every step, and so must a third's, with a 48 MB heap where the server's is 32 MB: the image hangs from the region's
 top, and state holds its addresses as how far below the top (so the heap's size isn't in the tag's check). Worker
 bundles carry fut-run.wasm and its own startup modules (whose code calls its C++ functions); all of tests/specs the

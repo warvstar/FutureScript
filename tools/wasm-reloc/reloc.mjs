@@ -16,7 +16,7 @@
 //   their area) and output must be the client's.
 // - a runtime client is a patched client on build/fut-run.wasm, which has no compiler: another build, with fewer C++
 //   functions, whose heap and arenas are where fut.wasm's are (src/wasm.cpp, layout): its output, state and modules
-//   must be the client's.
+//   must be the client's. (Not under FUT_INTERP: fut-run.wasm has no interpreter either.)
 // - a big-heap client is a patched client with a 48 MB heap (the others' is 32): the image hangs from the region's top,
 //   so its addresses move with it, and its output and state must be the client's. A step that
 // doesn't compile fails on both clients; one whose top level fails is rolled back on both (the patched client with
@@ -99,12 +99,12 @@ const client = await side("client");
 delete globalThis.clientTriple;
 const server = await side("server", client);
 globalThis.clientTriple = clientTriple;
-const patched = await side("patched", server), skewed = await side("skewed", server), moved = await side("moved", server), runtime = await side("runtime", server), heap = await side("heap", server);
+const patched = await side("patched", server), skewed = await side("skewed", server), moved = await side("moved", server), runtime = process.env.FUT_INTERP ? [] : await side("runtime", server), heap = await side("heap", server);
 let same = true;
 for (let s = 0; s < steps.length; s++) {
   const c = client[s], problems = [];
   const none = { ok: false, mods: [], out: "", err: "", state: [new Uint8Array(), []] };
-  for (const [name, o] of [["server", server[s]], ["patched", patched[s] ?? none], ["moved", moved[s] ?? none], ["runtime", runtime[s] ?? none], ["heap", heap[s] ?? none]]) {
+  for (const [name, o] of [["server", server[s]], ["patched", patched[s] ?? none], ["moved", moved[s] ?? none], ...(process.env.FUT_INTERP ? [] : [["runtime", runtime[s] ?? none]]), ["heap", heap[s] ?? none]]) {
     if (name == "moved" || name == "runtime" || name == "heap") {  // (its modules hold its own addresses)
       if (o.ok != c.ok || o.out != c.out) problems.push(`the ${name} client ${o.ok ? "ran" : "failed"} and printed ${JSON.stringify(o.out.slice(0, 200))}${o.err ? ` (stderr ${JSON.stringify(o.err.slice(0, 300))})` : ""}`);
       // (the moved client's are rewritten; fut-run.wasm puts its areas where fut.wasm does, so its are fut.wasm's,

@@ -11,7 +11,7 @@
 // The page's first view is prerendered into index.html (--no-prerender: not), so it shows before fut.wasm has loaded.
 // --patches: the site has no sources. In place of files.json it has patch.bin, the program compiled here
 // (tools/wasm-reloc), which the page applies and runs; fut.wasm is then build/fut-run.wasm, the runtime without the
-// compiler (830 KB), which applies what build/fut.wasm compiled.
+// compiler or the interpreter (683 KB), which applies what build/fut.wasm compiled.
 import { copyFileSync, cpSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
