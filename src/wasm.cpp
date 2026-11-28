@@ -862,6 +862,10 @@ static void patchWalk(StateIO& io, PatchInfo& c) {
   stateWalk(io);
   io.section("install");
   if (!io.loading && lateAdapter) stateFail("a native was bound after fut_init, and its adapter's code calls a C++ function by this build's index: bind natives at fut_init");
+  if (!io.loading)
+    for (auto& x : installs)
+      for (size_t i = 1; i < x.ops.size(); i += 2)
+        if (x.ops[i] > 0 && (u32)x.ops[i] < SLOTS_FROM) stateFail("a stub leads to a C++ function, by this build's table index: a patch can't carry that");
   whereState(io);
   io.each(installs, [&](Install& x) {
     bool has = io.loading || patchModules ? !x.mod.empty() : false;
