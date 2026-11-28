@@ -1165,8 +1165,18 @@ def runner_reloc(exe):
     # and a last step with more new bodies than a 4096-byte block of cells holds, made after the client has run
     big = ROOT / "build" / "reloc-many.fut"
     big.write_text(cases[-1].read_text() + "".join(f"fn many{i}(x) {{ return x * {i} }}\n" for i in range(4300)))
-    r = subprocess.run(["node", str(ROOT / "tools" / "wasm-reloc" / "reloc.mjs"), *map(str, cases), str(big)], capture_output=True, text=True, timeout=300)
-    return r.returncode == 0, (r.stdout + r.stderr).strip()
+    tool = str(ROOT / "tools" / "wasm-reloc" / "reloc.mjs")
+    r = subprocess.run(["node", tool, *map(str, cases), str(big)], capture_output=True, text=True, timeout=300)
+    if r.returncode:
+        return False, (r.stdout + r.stderr).strip()
+    for ex in ("hello-ui", "views"):  # real programs (std's ui, its DOM externs): load, add a function, take it out
+        src = (ROOT / "examples" / f"{ex}.fut").read_text()
+        edited = ROOT / "build" / f"reloc-{ex}.fut"
+        edited.write_text(src + "\nfn relocExtra(x) { return x * 7 }\nvar relocV = print(\"extra {relocExtra(6)}\")\n")
+        r = subprocess.run(["node", tool, str(ROOT / "examples" / f"{ex}.fut"), str(edited), str(ROOT / "examples" / f"{ex}.fut")], capture_output=True, text=True, timeout=300)
+        if r.returncode:
+            return False, f"{ex}: " + (r.stdout + r.stderr).strip()
+    return True, ""
 
 
 def runner_lsp(exe):

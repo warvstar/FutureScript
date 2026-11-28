@@ -58,7 +58,9 @@ and what it prints must be the compiling client's. The cases add and patch funct
 enum, an effect and its handler, a named type, a shared var, contracts and maps, and have a step that doesn't compile
 (it changes state too: symbols, type and site tables and image objects aren't undone, so its patch carries that), one
 whose new top level fails after changing data and code, and one after each. The build's test adds a step with 4300
-new bodies.
+new bodies, and runs `examples/hello-ui.fut` and `examples/views.fut` (std's ui, with its DOM externs) through a
+load, an added function and its removal. By hand, every other example matches too (`bench` prints its timings, which
+differ; `live` runs forever).
 
 A reload runs as `hostPoll` runs one: the new top level and `reload()` in a transaction, undone if either fails
 (`fut.step` and `fut.applyPatch` do this). A client with sources undoes it with `rollbackReload`: `txnAbort` puts back

@@ -15,6 +15,7 @@ import { createFut } from "../../web/fut.js";
 const steps = process.argv.slice(2).map((f) => readFileSync(f, "utf8"));
 const wasm = await WebAssembly.compile(readFileSync(new URL("../../build/fut.wasm", import.meta.url)));
 const enc = new TextEncoder(), dec = new TextDecoder();
+const readStd = (p) => { try { return readFileSync(new URL("../../std/" + p.slice(5), import.meta.url)); } catch { return null; } };
 
 function state(fut) {  // [the state's bytes, [[section, start, end]]]
   const ex = fut.exports, lp = ex.fut_alloc(4), p = ex.fut_state(lp), len = new Uint32Array(fut.memory.buffer, lp, 1)[0];
@@ -31,8 +32,9 @@ async function side(kind, other) {
   const files = new Map(), result = [];
   let cur = { mods: [], out: "", err: "" };  // (startup's)
   const fut = await createFut({
-    wasm, noTier: true, verbose: false, heapMB: 32,
-    read: (p) => (kind != "patched" && files.has(p) ? enc.encode(files.get(p)) : null),
+    wasm, noTier: true, verbose: false, heapMB: 32, std: "/std",
+    importModule: (f) => import(new URL("../../std/" + f.slice(5), import.meta.url)),  // (std's JS modules)
+    read: (p) => (kind == "patched" ? null : files.has(p) ? enc.encode(files.get(p)) : p.startsWith("/std/") ? readStd(p) : null),
     write: (fd, b) => (fd == 1 ? (cur.out += dec.decode(b)) : (cur.err += dec.decode(b))),
     dump: (b) => cur.mods.push(b),
   });
