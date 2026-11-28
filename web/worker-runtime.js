@@ -6,7 +6,7 @@
 //
 // A program that serves requests, or a library (worker.mjs build, --library, --durable: openWorkerProgram), has no
 // sources and doesn't compile: the build made a patch (tools/wasm-reloc), which a fresh instance applies
-// (bundle.patch, and its modules by key). Test files still compile, from their sources (bundle.files).
+// (bundle.patch, which names its modules by key: the uploaded ones). Test files still compile, from their sources (bundle.files).
 //
 // createWorker(bundle) -> the Worker's { fetch }. bundle (written by web/worker.mjs):
 //   wasm: fut.wasm (a WebAssembly.Module)       modules: { key: WebAssembly.Module }  (moduleKey of its bytes)
@@ -95,8 +95,9 @@ const logLine = (fd, l) => (fd == 2 ? console.error(l) : console.log(l));
 export async function openWorkerProgram(bundle, log = logLine) {
   const errors = [];
   const fut = await createFut({
-    ...futOptions({ wasm: bundle.wasm, read: () => null, module: uploaded(bundle.modules), tryModule: bundle.tryModule,
+    ...futOptions({ wasm: bundle.wasm, read: () => null, module: (b) => bundle.modules[moduleKey(b)] ?? missing(moduleKey(b)), tryModule: bundle.tryModule,
       write: lineWriter((fd, line) => { if (fd === 2) errors.push(line); log(fd, line); }) }),
+    moduleByKey: (k) => bundle.modules[k] ?? missing(k),  // (startup's modules have bytes; the patch names its own)
     heapMB: bundle.heapMB, std: "/std", importModule: async p => {
       if (!Object.hasOwn(bundle.jsModules, p)) throw new Error(`foreign module absent from Worker bundle: ${p}`);
       return bundle.jsModules[p];
@@ -105,12 +106,7 @@ export async function openWorkerProgram(bundle, log = logLine) {
   if (!await fut.applyPatch(bundle.patch, true)) throw new Error(`${bundle.serve.main} did not start:\n${errors.join("\n")}`);
   return fut;
 }
-// A module() hook for a patch's modules: the uploaded one with the same bytes
-const uploaded = (modules) => (bytes) => {
-  const k = moduleKey(bytes);
-  if (!modules[k]) throw new Error(`module ${k} is not in the bundle: rebuild it with web/worker.mjs (did fut.wasm or fut.js change?)`);
-  return modules[k];
-};
+const missing = (k) => { throw new Error(`module ${k} is not in the bundle: rebuild it with web/worker.mjs (did fut.wasm or fut.js change?)`); };
 
 export async function readProgramBundle(base, bytes) {
   const read = path => bytes(new URL(path, base));

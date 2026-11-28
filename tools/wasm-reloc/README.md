@@ -148,12 +148,14 @@ their pages are the same (`examples/hello-ui.fut`, in the build's test). For hel
 
 `node web/worker.mjs build prog.fut` (a Worker whose `fn serve(req)` answers requests), `--library fn` and `--durable`
 no longer ship the sources (`bundle.files`) or recompile them at each cold start. The build makes `patch.bin` with an instance whose options are the Worker's
-(the same heap, no tier 2), and keeps the modules it installs. `openWorkerProgram` applies the patch to a fresh
-instance, whose `module()` hook hands back the uploaded module with the same bytes (a Worker can't compile), and runs
-the top level. The JavaScript modules a patch's externs come from load as it's applied (`fut.externModules()`), since
+(the same heap, no tier 2), and keeps the modules it installs. Its patch names each module by key (`fut.patch(file,
+false)`: length and FNV-1a of its bytes, as `moduleKey`) and leaves out the bytes, which are uploaded once, in `m/`.
+`openWorkerProgram` applies the patch to a fresh instance, whose `moduleByKey` hook hands back the uploaded module (a
+Worker can't compile; fut.js's `install_key`), and runs the top level. A module named that way can't be rewritten, so
+the instance must have the server's slots, which a fresh one does. The JavaScript modules a patch's externs come from load as it's applied (`fut.externModules()`), since
 a synchronous call (`applySync`) can't wait for one. `tests/worker-program.mjs` checks a library and the durable
-example with code generation off, and the Workers runner a serve bundle (both in `python3 build.py test --wasm`). The patch still carries the
-modules' bytes, beside `m/*.wasm`.
+example with code generation off, and the Workers runner a serve bundle, and that a bundle missing a module fails
+with its key (both in `python3 build.py test --wasm`).
 
 Not yet in patches:
 

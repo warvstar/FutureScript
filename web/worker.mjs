@@ -81,7 +81,7 @@ async function patchProgram(root, file, library) {
   const read = (p) => { const path = local(p); try { return path && readFileSync(path); } catch { return null; } };
   const module = (b) => { const k = moduleKey(b); return keys.push(k), modules.set(k, b.slice()), new WebAssembly.Module(b); };
   const fut = await createFut({ ...futOptions({ wasm: futModule, read, module, write: (fd, b) => err.push(Buffer.from(b).toString()) }), std: "/std" });
-  const { bytes, ok } = await fut.patch(main);
+  const { bytes, ok } = await fut.patch(main, false);  // (the modules go in the bundle, by key)
   if (!ok) throw new Error(`${relative(process.cwd(), file)} did not compile:\n${err.join("")}`);
   if (!fut.has(library)) throw new Error(`${relative(process.cwd(), file)} defines no fn ${library}`);
   const jsFiles = new Map();

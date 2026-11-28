@@ -811,6 +811,11 @@ export async function createFut(opts) {
     } finally { clearTimeout(timer); }
   }
 
+  const installModule = (m) => { for (const [k, f] of Object.entries(new WebAssembly.Instance(m, { env }).exports)) table.set(+k, f); };
+  const tableOps = (ops, nops) => {  // table[dst] = table[src] (src -1: null)
+    const o = new Int32Array(mem.buffer, ops, nops * 2).slice();
+    for (let i = 0; i < o.length; i += 2) table.set(o[i], o[i + 1] < 0 ? null : table.get(o[i + 1]));
+  };
   // ---- instantiate ----
   const S = (f) => new WebAssembly.Suspending(f);
   const env = {}, vmG = new WebAssembly.Global({ value: "i32", mutable: true }, 0);  // the running isolate's VM block
@@ -820,11 +825,14 @@ export async function createFut(opts) {
       if (mod) {
         const bytes = u8().slice(mod, mod + len);
         opts.dump?.(bytes);
-        const inst = new WebAssembly.Instance(opts.module ? opts.module(bytes) : new WebAssembly.Module(bytes), { env });
-        for (const [k, f] of Object.entries(inst.exports)) table.set(+k, f);
+        installModule(opts.module ? opts.module(bytes) : new WebAssembly.Module(bytes));
       }
-      const o = new Int32Array(mem.buffer, ops, nops * 2).slice();
-      for (let i = 0; i < o.length; i += 2) table.set(o[i], o[i + 1] < 0 ? null : table.get(o[i + 1]));
+      tableOps(ops, nops);
+    },
+    install_key(k, ops, nops) {  // a patch named the module (moduleKey) without its bytes: the host has it
+      const key = cstr(k), m = opts.moduleByKey?.(key);
+      if (!m) throw new Error(`module ${key}: the patch has only its name, and this host has no module of that name (opts.moduleByKey)`);
+      installModule(m), tableOps(ops, nops);
     },
     grow: (n, fill) => table.grow(n, table.get(fill)),
     throw(v) {
@@ -951,8 +959,8 @@ export async function createFut(opts) {
     },
     // A server for clients that have no sources (tools/wasm-reloc): compile as step(file, false) does, and return the
     // patch a client applies instead ({bytes, ok}; a failed compile changes state too, so it has a patch as well).
-    async patch(file) {
-      if (!patching) ex.fut_patch_record(), (patching = new Uint8Array());
+    async patch(file, modules = true) {  // modules false: patches name modules by key only (opts.moduleByKey)
+      if (!patching) ex.fut_patch_record(modules ? 1 : 0), (patching = new Uint8Array());
       if (file) path = file;
       const c = await load(!file), lp = ex.fut_alloc(4), full = takeBytes(ex.fut_patch(lp, c), lp), bytes = patchEncode(patching, full);
       if (c) ex.fut_retire(c);
@@ -963,7 +971,7 @@ export async function createFut(opts) {
     // opts.split's compiler: compile REPL input (as evalRepl does) and make a patch of it: {bytes, status: what
     // fut_compile returned (-1: the input is unfinished, and error says why)}
     async replPatch(src) {
-      if (!patching) ex.fut_patch_record(), (patching = new Uint8Array());
+      if (!patching) ex.fut_patch_record(1), (patching = new Uint8Array());
       const st = await compileWith(() => withStr(src, (p) => withStr("<repl>", (n) => ex.fut_compile(n, 0, 1, p))));
       const lp = ex.fut_alloc(4), full = takeBytes(ex.fut_patch(lp, st > 0 ? st : 0), lp), bytes = patchEncode(patching, full);
       if (st > 0) ex.fut_retire(st);
@@ -971,7 +979,7 @@ export async function createFut(opts) {
     },
     // opts.split's compiler: compile a test file (as test() does) and make a patch of it: {bytes, status}
     async testPatch(file, json) {
-      if (!patching) ex.fut_patch_record(), (patching = new Uint8Array());
+      if (!patching) ex.fut_patch_record(1), (patching = new Uint8Array());
       withStr("", (p) => ex.fut_tests_begin(json ? 1 : 0, p));
       const st = await compileWith(() => withStr((path = file), (p) => ex.fut_compile(p, 0, 0, 0, 1)));
       const lp = ex.fut_alloc(4), full = takeBytes(ex.fut_patch(lp, st > 0 ? st : 0), lp), bytes = patchEncode(patching, full);

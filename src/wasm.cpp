@@ -18,6 +18,8 @@
 #define EXPORT(name) extern "C" __attribute__((export_name(#name)))
 extern "C" {
 HOST(install) void host_install(const uint8_t* mod, u32 len, const int32_t* ops, u32 nops);  // ops: table[dst] = table[src] (src -1: null)
+HOST(install_key) void host_install_key(const char* key, const int32_t* ops, u32 nops);  // install the module named key
+                                                                 // (moduleKey: a patch without its bytes), then ops
 HOST(grow) u32 host_grow(u32 n, u32 fill);                     // grow the table by n slots holding table[fill]
 HOST(throw) [[noreturn]] void host_throw(V v);
 HOST(restart) [[noreturn]] void host_restart();                // unwind to the host, which reruns main()
@@ -151,8 +153,19 @@ static bool recordInstalls;  // a server: what each jitCollect installed, for th
 // A patch names table slots by the server's numbers, and a client gives each its own (slotIn). relocs: where a module
 // holds a slot, as offset * 2 + kind (0: a 5-byte LEB128 in code, 1: 10 decimal digits, in an export's or a
 // function's name), so that a client whose slots differ can rewrite it.
-struct Install { std::vector<uint8_t> mod; std::vector<int32_t> ops; std::vector<u32> relocs; u32 bodies = 0; };
+// key: the module's (moduleKey); a patch made without modules' bytes names it by that alone, and the client's host
+// finds the module (a Cloudflare Worker: the one uploaded).
+// relocSlots: the slot at each reloc.
+struct Install { std::vector<uint8_t> mod; std::vector<int32_t> ops; std::vector<u32> relocs, relocSlots; u32 bodies = 0; std::string key; };
 static std::vector<Install> installs;
+static bool patchModules = true;  // a patch has the modules' bytes (fut_patch_record)
+static std::string moduleKey(const std::vector<uint8_t>& b) {  // its length and FNV-1a (web/worker-runtime.js too)
+  uint32_t h = 0x811c9dc5;
+  for (uint8_t c : b) h = (h ^ c) * 0x01000193;
+  char x[9];
+  snprintf(x, sizeof x, "%08x", h);
+  return std::to_string(b.size()) + "-" + x;
+}
 static std::string slotName(u32 s) { char b[11]; snprintf(b, sizeof b, "%010u", s); return b; }
 static std::vector<Func> batch;            // installed by the next jitCollect
 static std::vector<int32_t> ops;           // table copies to make after it
@@ -262,7 +275,7 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
   std::vector<uint8_t*> fresh;       // the batch's cells (they go live after the queued changes)
   for (size_t i = 0; i < batch.size(); i++) fresh.push_back(newCell());
   std::vector<uint8_t> m{0, 'a', 's', 'm', 1, 0, 0, 0}, s;
-  std::vector<u32> relocs;
+  std::vector<u32> relocs, relocSlots;  // (Install's)
   u32 nbodies = 0;
   std::vector<std::vector<uint8_t>> interpBodies;  // interpMode: each body (locals, then code)
   if (!batch.empty()) {
@@ -285,7 +298,7 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
     wa::uleb(s, batch.size());
     for (size_t i = 0; i < batch.size(); i++) at.push_back((u32)s.size() + 1), name(s, slotName(batch[i].slot)), s.push_back(0), wa::uleb(s, i);
     section(m, 7, s);
-    for (u32 a : at) relocs.push_back(u32(m.size() - s.size() + a) * 2 + 1);
+    for (size_t i = 0; i < at.size(); i++) relocs.push_back(u32(m.size() - s.size() + at[i]) * 2 + 1), relocSlots.push_back(batch[i].slot);
     s.clear(), at.clear();
     // Code: each body is its locals (fp; r0..r17; four temporaries; cached locals) and its instructions. Line tables record module offsets.
     // Branch hints (a custom section that must precede the code): by function, offsets within its body.
@@ -293,7 +306,7 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
     u32 hinted = 0;
     wa::uleb(code, batch.size());
     int mod = (int)mods.size();
-    std::vector<std::pair<size_t, int>> codeRel;  // (body, offset in it) of each slot in code
+    std::vector<std::tuple<size_t, int, u32>> codeRel;  // (body, offset in it, slot) of each slot in code
     std::vector<size_t> bodyAt;                    // where each body's instructions are in `code`
     for (size_t fi = 0; fi < batch.size(); fi++) {
       auto& f = batch[fi];
@@ -304,11 +317,11 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
         auto j = body == next.end() ? inBatch.end() : inBatch.find(body->second);
         auto leb = [&](int o, u32 v) { for (int i = 0; i < 5; i++) f.k.c[o + i] = uint8_t((v >> (7 * i) & 0x7f) | (i < 4 ? 0x80 : 0)); };
         switch (r < f.k.relKind.size() ? f.k.relKind[r] : REL_SLOT) {
-          case REL_SLOT: leb(at, stub), codeRel.push_back({fi, at}); break;
+          case REL_SLOT: leb(at, stub), codeRel.push_back({fi, at, stub}); break;
           case REL_OWN: leb(at, slotOf(fresh[fi])); break;
           case REL_CALL:
             if (j != inBatch.end()) f.k.c[at] = CALL, leb(at + 1, j->second), f.k.c[at + 6] = f.k.c[at + 7] = f.k.c[at + 8] = NOP;
-            else f.k.c[at] = I32_CONST, leb(at + 1, stub), f.k.c[at + 6] = CALL_INDIRECT, f.k.c[at + 7] = f.k.c[at + 8] = 0, codeRel.push_back({fi, at + 1});
+            else f.k.c[at] = I32_CONST, leb(at + 1, stub), f.k.c[at + 6] = CALL_INDIRECT, f.k.c[at + 7] = f.k.c[at + 8] = 0, codeRel.push_back({fi, at + 1, stub});
             break;
         }
       }
@@ -342,7 +355,7 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
     m.push_back(10);
     for (int i = 0; i < 5; i++) m.push_back(uint8_t((code.size() >> (7 * i) & 0x7f) | (i < 4 ? 0x80 : 0)));
     m.insert(m.end(), code.begin(), code.end());
-    for (auto [fi, o] : codeRel) relocs.push_back(u32(base + bodyAt[fi] + o) * 2);
+    for (auto [fi, o, slot] : codeRel) relocs.push_back(u32(base + bodyAt[fi] + o) * 2), relocSlots.push_back(slot);
     std::vector<uint8_t> names, sub;  // function names, for stack traces: name@slot
     name(names, "name"), wa::uleb(sub, batch.size());
     for (size_t i = 0; i < batch.size(); i++) {
@@ -353,7 +366,7 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
     size_t subAt = names.size();
     names.insert(names.end(), sub.begin(), sub.end());
     section(m, 0, names);
-    for (u32 a : at) relocs.push_back(u32(m.size() - names.size() + subAt + a) * 2 + 1);
+    for (size_t i = 0; i < at.size(); i++) relocs.push_back(u32(m.size() - names.size() + subAt + at[i]) * 2 + 1), relocSlots.push_back(batch[i].slot);
     nbodies = (u32)batch.size();
     mods.push_back({m.size(), (int)batch.size()});
     batch.clear();
@@ -365,7 +378,7 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
     tableInstall(nullptr, 0, all.data(), (u32)all.size() / 2);
   } else if (m.size() > 8 || !ops.empty()) {
     tableInstall(m.size() > 8 ? m.data() : nullptr, (u32)m.size(), ops.data(), (u32)ops.size() / 2);
-    if (recordInstalls) installs.push_back({m.size() > 8 ? m : std::vector<uint8_t>{}, ops, relocs, nbodies});
+    if (recordInstalls) installs.push_back({m.size() > 8 ? m : std::vector<uint8_t>{}, ops, relocs, relocSlots, nbodies, m.size() > 8 ? moduleKey(m) : ""});
   }
   for (size_t i = 0; i < fresh.size(); i++) cells[bodies[i]] = fresh[i];
   for (size_t i = 0; i < ops.size(); i += 2) {
@@ -732,12 +745,18 @@ struct PatchInfo { u32 chunk; bool mainChanged; std::string log; std::vector<int
 static void patchWalk(StateIO& io, PatchInfo& c) {
   stateWalk(io);
   io.section("install");
-  io.each(installs, [&](Install& x) { io.bytes(x.mod), io.pods(x.ops), io.pods(x.relocs), io.raw(x.bodies); });
+  io.each(installs, [&](Install& x) {
+    bool has = io.loading || patchModules ? !x.mod.empty() : false;
+    io.str(x.key), io.raw(has);
+    if (has) io.bytes(x.mod);
+    io.pods(x.ops), io.pods(x.relocs), io.pods(x.relocSlots), io.raw(x.bodies);
+  });
   io.section("compiled");
   io.raw(c.chunk), io.raw(c.mainChanged), io.str(c.log), io.pods(c.newVars);
   io.each(c.tests, [&](TestCase& t) { io.str(t.name), io.str(t.file), io.str(t.pending), io.raw(t.line), io.raw(t.code), io.raw(t.hash); });
 }
-EXPORT(fut_patch_record) void futPatchRecord() { recordInstalls = true, installs.clear(); }  // a server, from now on
+// a server, from now on; modules: whether its patches carry the modules' bytes (else only their keys)
+EXPORT(fut_patch_record) void futPatchRecord(int modules) { recordInstalls = true, patchModules = modules, installs.clear(); }
 // After fut_compile (chunk: what it returned, 0 after an error, which changes state too): the patch, as bytes
 EXPORT(fut_patch) const uint8_t* futPatch(u32* len, u32 chunk) {
   Locked code(codeMu);
@@ -767,17 +786,21 @@ EXPORT(fut_patch_apply) u32 futPatchApply(const uint8_t* p, u32 len) {
       else if (r != retired.end()) retired.erase(r), freeSlot(cs, o);  // a top level this client has run
       else slotMap.erase(f), slotBack.erase(cs);                       // one still running: freed once it has run
     }
-    for (u32 r : in.relocs) {  // the client's slot numbers, where they differ
-      u32 at = r / 2, s = 0;
-      if (r & 1) for (int i = 0; i < 10; i++) s = s * 10 + (in.mod[at + i] - '0');
-      else for (int i = 0; i < 5; i++) s |= u32(in.mod[at + i] & 0x7f) << (7 * i);
-      u32 cs = slotIn(s);
+    for (size_t i = 0; i < in.relocs.size(); i++) {  // the client's slot numbers, where they differ
+      u32 r = in.relocs[i], at = r / 2, s = in.relocSlots[i], cs = slotIn(s);
       if (cs == s) continue;
+      if (in.mod.empty()) stateFail("module " + in.key + " came without its bytes, and this client's function table isn't the server's: it needs them, to give the module its own slots");
       if (r & 1) { std::string d = slotName(cs); memcpy(&in.mod[at], d.data(), 10); }
       else for (int i = 0; i < 5; i++) in.mod[at + i] = uint8_t((cs >> (7 * i) & 0x7f) | (i < 4 ? 0x80 : 0));
     }
-    if (!in.mod.empty()) mods.push_back({in.mod.size(), (int)in.bodies});
-    tableInstall(in.mod.empty() ? nullptr : in.mod.data(), (u32)in.mod.size(), o.data(), (u32)o.size() / 2);
+    if (!in.key.empty()) mods.push_back({(size_t)std::stoull(in.key), (int)in.bodies});  // (the key starts with its size)
+    if (in.mod.empty() && !in.key.empty()) {
+#if ONE_THREAD
+      host_install_key(in.key.c_str(), o.data(), (u32)o.size() / 2);
+#else
+      stateFail("a patch without its modules' bytes, in the threads build");
+#endif
+    } else tableInstall(in.mod.empty() ? nullptr : in.mod.data(), (u32)in.mod.size(), o.data(), (u32)o.size() / 2);
   }
   if (!installs.empty()) {  // (as the server frees what it retired: when it installs code)
     std::vector<int32_t> o;
