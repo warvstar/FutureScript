@@ -59,7 +59,7 @@ void typesState(StateIO& io) {  // type sites and compound types, in order (a cl
   for (u32 i = 0; i < n; i++) {
     TypeDesc fresh;
     TypeDesc& d = io.loading ? fresh : *descs[i];
-    io.raw(d.k), io.raw(d.lit), io.pods(d.alts), io.str(d.s), io.raw(d.n), io.raw(d.v), io.pods(d.fields), io.raw(d.key), io.raw(d.elem);
+    io.raw(d.k), io.raw(d.lit), io.pods(d.alts), io.str(d.s), io.raw(d.n), io.val(d.v), io.pods(d.fields), io.raw(d.key), io.raw(d.elem);
     if (io.loading && i >= ndesc.load()) descs[i] = new TypeDesc(std::move(fresh)), ndesc.store(i + 1);
   }
 }

@@ -375,6 +375,7 @@ bool due(Heap& h, size_t needed = 1) {  // over the limit: collect now (natively
 }
 }  // namespace
 
+std::pair<uintptr_t, size_t> heapRegion() { return {(uintptr_t)base, REGION}; }  // (wasm.cpp: where a patch's image was)
 void gcRegion(size_t bytes) { REGION = bytes / PAGE * PAGE, NPAGES = REGION / PAGE; }  // before gcInit
 void gcInit() {
 #if __wasm__
@@ -553,24 +554,24 @@ void imageState(StateIO& io) {
       }
       case K::Fn: {
         Fn* f = (Fn*)o;
-        io.raw(f->code), io.raw(f->arity), io.raw(f->name), io.raw(f->op);
+        io.bits(f->code), io.raw(f->arity), io.raw(f->name), io.raw(f->op);
         if (io.loading) f->code = (void*)codeIn((uintptr_t)f->code);
         break;
       }
       case K::List: {
         List* l = (List*)o;
-        io.pods(l->v), io.raw(l->etype), io.raw(l->esite);
+        io.vals(l->v), io.raw(l->etype), io.raw(l->esite);
         break;
       }
       case K::Map: {
         Map* m = (Map*)o;
-        io.pods(m->e), io.pods(m->idx), io.raw(m->used), io.raw(m->etype), io.raw(m->esite);
+        io.each(m->e, [&](std::pair<V, V>& e) { io.val(e.first), io.val(e.second); }), io.pods(m->idx), io.raw(m->used), io.raw(m->etype), io.raw(m->esite);
         break;
       }
       case K::Class: {
         Class* c = (Class*)o;
         io.raw(c->name), io.raw(c->id), io.raw(c->sum), io.raw(c->super);
-        io.pods(c->methods), io.pods(c->fields), io.pods(c->collectionInits);
+        io.pods(c->methods), io.each(c->fields, [&](std::pair<int, V>& f) { io.raw(f.first), io.val(f.second); }), io.pods(c->collectionInits);
         io.each(c->ftypes, [&](Class::FieldType& t) { io.raw(t.sym), io.raw(t.type), io.raw(t.site); });
         if (io.loading) {
           Locked g(layoutMu);
@@ -583,7 +584,7 @@ void imageState(StateIO& io) {
       case K::Clo: {
         Clo* c = (Clo*)o;
         io.raw(c->fn), io.raw(c->n);
-        for (u32 k = 0; k < c->n; k++) io.raw(c->env()[k]);
+        for (u32 k = 0; k < c->n; k++) io.val(c->env()[k]);
         break;
       }
       default: break;

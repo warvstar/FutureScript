@@ -157,7 +157,18 @@ static bool recordInstalls;  // a server: what each jitCollect installed, for th
 // key: the module's (moduleKey); a patch made without modules' bytes names it by that alone, and the client's host
 // finds the module (a Cloudflare Worker: the one uploaded).
 // relocSlots: the slot at each reloc.
-struct Install { std::vector<uint8_t> mod; std::vector<int32_t> ops; std::vector<u32> relocs, relocSlots; u32 bodies = 0; std::string key; };
+// addrs: where it holds an address of the image or an arena (a relocated RelKind: REL_OWN, REL_BOX, REL_ADDR), as
+// offset * 2 + 1 for a 10-byte i64.const, offset * 2 for a 5-byte i32.const: a client where they sit elsewhere
+// rewrites those (movedHere).
+struct Install { std::vector<uint8_t> mod; std::vector<int32_t> ops; std::vector<u32> relocs, relocSlots; u32 bodies = 0; std::string key; std::vector<u32> addrs; };
+// A padded signed LEB128 constant in code, 5 bytes (i32.const) or 10 (i64.const), written and read
+static void putLeb(uint8_t* c, int64_t v, int n) { for (int i = 0; i < n; i++) c[i] = uint8_t((v >> (7 * i) & 0x7f) | (i < n - 1 ? 0x80 : 0)); }
+static int64_t getLeb(const uint8_t* c, int n) {
+  uint64_t v = 0;
+  for (int i = 0; i < n; i++) v |= uint64_t(c[i] & 0x7f) << (7 * i);
+  int bits = 7 * n;
+  return bits < 64 && (v >> (bits - 1) & 1) ? int64_t(v | ~uint64_t(0) << bits) : (int64_t)v;
+}
 static std::vector<Install> installs;
 static bool patchModules = true;  // a patch has the modules' bytes (fut_patch_record)
 static std::string moduleKey(const std::vector<uint8_t>& b) {  // its length and FNV-1a (web/worker-runtime.js too)
@@ -248,9 +259,11 @@ static std::map<u32, u32> stubTo;           // stub slot -> the body it leads to
 static std::map<u32, uint8_t*> cells;       // body slot -> its cell
 // From a static arena: a cell's address goes into the code, so it may depend only on what was compiled, not on what
 // malloc handed the running program (tools/wasm-reloc). A million bodies later: no longer the same on a server.
-static uint8_t cellArena[1 << 20];
+// (fut_move may start it further in, as another build's would sit elsewhere)
+static constexpr size_t NCELLS = 1 << 20;
+static uint8_t cellStore[NCELLS + 4096], *cellArena = cellStore;
 static size_t cellsMade;
-static uint8_t* newCell() { return cellsMade < sizeof cellArena ? &cellArena[cellsMade++] : (uint8_t*)calloc(1, 1); }
+static uint8_t* newCell() { return cellsMade < NCELLS ? &cellArena[cellsMade++] : (uint8_t*)calloc(1, 1); }
 static void replaced(u32 body) {
   if (auto it = cells.find(body); it != cells.end()) *it->second = 1, cells.erase(it);
 }
@@ -277,7 +290,7 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
   std::vector<uint8_t*> fresh;       // the batch's cells (they go live after the queued changes)
   for (size_t i = 0; i < batch.size(); i++) fresh.push_back(newCell());
   std::vector<uint8_t> m{0, 'a', 's', 'm', 1, 0, 0, 0}, s;
-  std::vector<u32> relocs, relocSlots;  // (Install's)
+  std::vector<u32> relocs, relocSlots, addrs;  // (Install's)
   u32 nbodies = 0;
   std::vector<std::vector<uint8_t>> interpBodies;  // interpMode: each body (locals, then code)
   if (!batch.empty()) {
@@ -309,18 +322,23 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
     wa::uleb(code, batch.size());
     int mod = (int)mods.size();
     std::vector<std::tuple<size_t, int, u32>> codeRel;  // (body, offset in it, slot) of each slot in code
+    std::vector<std::tuple<size_t, int, bool>> codeAddr;  // (body, offset in it, 64-bit) of each address in code
     std::vector<size_t> bodyAt;                    // where each body's instructions are in `code`
     for (size_t fi = 0; fi < batch.size(); fi++) {
       auto& f = batch[fi];
       for (size_t r = 0; r < f.k.rel.size(); r++) {  // calls to known functions (see RelKind), as padded LEB128
         auto [at, target] = f.k.rel[r];
+        RelKind kind = r < f.k.relKind.size() ? (RelKind)f.k.relKind[r] : REL_SLOT;
+        if (kind == REL_BOX) { putLeb(&f.k.c[at], int64_t(PTR | (uintptr_t)target), 10), codeAddr.push_back({fi, at, true}); continue; }
+        if (kind == REL_ADDR) { putLeb(&f.k.c[at], (int32_t)(uintptr_t)target, 5), codeAddr.push_back({fi, at, false}); continue; }
         u32 stub = slotOf(target);
         auto body = next.find(stub);
         auto j = body == next.end() ? inBatch.end() : inBatch.find(body->second);
         auto leb = [&](int o, u32 v) { for (int i = 0; i < 5; i++) f.k.c[o + i] = uint8_t((v >> (7 * i) & 0x7f) | (i < 4 ? 0x80 : 0)); };
-        switch (r < f.k.relKind.size() ? f.k.relKind[r] : REL_SLOT) {
+        switch (kind) {
+          default:
           case REL_SLOT: leb(at, stub), codeRel.push_back({fi, at, stub}); break;
-          case REL_OWN: leb(at, slotOf(fresh[fi])); break;
+          case REL_OWN: putLeb(&f.k.c[at], (int32_t)slotOf(fresh[fi]), 5), codeAddr.push_back({fi, at, false}); break;
           case REL_CALL:
             if (j != inBatch.end()) f.k.c[at] = CALL, leb(at + 1, j->second), f.k.c[at + 6] = f.k.c[at + 7] = f.k.c[at + 8] = NOP;
             else f.k.c[at] = I32_CONST, leb(at + 1, stub), f.k.c[at + 6] = CALL_INDIRECT, f.k.c[at + 7] = f.k.c[at + 8] = 0, codeRel.push_back({fi, at + 1, stub});
@@ -358,6 +376,7 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
     for (int i = 0; i < 5; i++) m.push_back(uint8_t((code.size() >> (7 * i) & 0x7f) | (i < 4 ? 0x80 : 0)));
     m.insert(m.end(), code.begin(), code.end());
     for (auto [fi, o, slot] : codeRel) relocs.push_back(u32(base + bodyAt[fi] + o) * 2), relocSlots.push_back(slot);
+    for (auto [fi, o, wide] : codeAddr) addrs.push_back(u32(base + bodyAt[fi] + o) * 2 + wide);
     std::vector<uint8_t> names, sub;  // function names, for stack traces: name@slot
     name(names, "name"), wa::uleb(sub, batch.size());
     for (size_t i = 0; i < batch.size(); i++) {
@@ -378,10 +397,10 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
     interpAdd(bodies, interpBodies, all);
     all.insert(all.end(), ops.begin(), ops.end());
     tableInstall(nullptr, 0, all.data(), (u32)all.size() / 2);
-    if (recordInstalls) installs.push_back({m, ops, relocs, relocSlots, nbodies, moduleKey(m)});  // (a client interprets its bodies)
+    if (recordInstalls) installs.push_back({m, ops, relocs, relocSlots, nbodies, moduleKey(m), addrs});  // (a client interprets its bodies)
   } else if (m.size() > 8 || !ops.empty()) {
     tableInstall(m.size() > 8 ? m.data() : nullptr, (u32)m.size(), ops.data(), (u32)ops.size() / 2);
-    if (recordInstalls) installs.push_back({m.size() > 8 ? m : std::vector<uint8_t>{}, ops, relocs, relocSlots, nbodies, m.size() > 8 ? moduleKey(m) : ""});
+    if (recordInstalls) installs.push_back({m.size() > 8 ? m : std::vector<uint8_t>{}, ops, relocs, relocSlots, nbodies, m.size() > 8 ? moduleKey(m) : "", addrs});
   }
   for (size_t i = 0; i < fresh.size(); i++) cells[bodies[i]] = fresh[i];
   for (size_t i = 0; i < ops.size(); i += 2) {
@@ -432,7 +451,8 @@ static V rt_ffi(V* w, Ext* e) {
 u32* ffiCode(Ext* e) {  // rt_ffi(window, e)
   using namespace wa;
   Code k = thunk({LOCAL_GET, SP, GLOBAL_SET, 0, LOCAL_GET, W}, "<extern>");
-  i32(k, (int32_t)slotOf(e)), i32(k, (int32_t)slotOf(vm->helpers[H_FFI]));
+  k.c.push_back(I32_CONST), k.relKind.resize(k.rel.size()), k.rel.push_back({(int)k.c.size(), e}), k.relKind.push_back(REL_ADDR);  // (relocated: an arena's)
+  k.c.insert(k.c.end(), 5, 0), i32(k, (int32_t)slotOf(vm->helpers[H_FFI]));
   k.c.insert(k.c.end(), {CALL_INDIRECT, 1 + H_FFI, 0, ENDOP});
   return jitInstall(k);
 }
@@ -725,6 +745,60 @@ static void jitState(StateIO& io) {  // the function table's bookkeeping: its si
   // what each host function index names: a client's host binds it when it is first called (fut.js, externResolve)
   io.each(externNames, [&](std::string& n) { io.str(n); });
 }
+// Where the image and the arenas are (tools/wasm-reloc): addrOut and addrIn, for state; for code, a patch says where
+// the server's were (whereState, in its install part), and a client where one sits elsewhere rewrites each address
+// in the patch's modules (Install's addrs) by as much as that area moved (movedHere). The image hangs from the top
+// of the heap's region, so the regions must be the same size.
+std::pair<uintptr_t, size_t> heapRegion();  // gc.cpp
+std::pair<uintptr_t, size_t> extArenaAt();  // rt.cpp
+void extArenaMove(size_t n);
+static void areas(uintptr_t lo[3], size_t n[3]) {
+  auto [hlo, hn] = heapRegion();
+  auto [elo, en] = extArenaAt();
+  lo[0] = hlo, n[0] = hn, lo[1] = (uintptr_t)cellArena, n[1] = NCELLS, lo[2] = elo, n[2] = en;
+}
+uint64_t addrOut(uintptr_t a) {
+  uintptr_t lo[3];
+  size_t n[3];
+  areas(lo, n);
+  for (int i = 0; i < 3; i++) if (a - lo[i] < n[i]) return uint64_t(i + 1) << 40 | (a - lo[i]);
+  return a;
+}
+uintptr_t addrIn(uint64_t a) {
+  int i = int(a >> 40 & 7);
+  if (!i || i > 3) return (uintptr_t)a;
+  uintptr_t lo[3];
+  size_t n[3];
+  areas(lo, n);
+  return lo[i - 1] + uintptr_t(a & ((uint64_t(1) << 40) - 1));
+}
+struct Move { uintptr_t lo, n; intptr_t d; };
+static std::vector<Move> moves;  // (as a patch loads: the areas that moved)
+static uintptr_t movedHere(uintptr_t a) {
+  for (auto& m : moves) if (a - m.lo < m.n) return a + m.d;
+  char t[96];
+  snprintf(t, sizeof t, "address %#lx in code is in neither the image nor an arena", (unsigned long)a);
+  stateFail(t);
+}
+static void whereState(StateIO& io) {
+  uintptr_t lo[3];
+  size_t n[3];
+  areas(lo, n);
+  uint64_t was[6] = {lo[0], n[0], lo[1], n[1], lo[2], n[2]};
+  for (auto& x : was) io.raw(x);
+  if (!io.loading) return;
+  moves.clear();
+  if (was[1] != n[0]) stateFail("the heap's region is another size here");
+  for (int i = 0; i < 3; i++) moves.push_back({(uintptr_t)was[2 * i], (uintptr_t)was[2 * i + 1], (intptr_t)(lo[i] - was[2 * i])});
+  if (std::all_of(moves.begin(), moves.end(), [](const Move& m) { return !m.d; })) moves.clear();
+}
+// Before fut_init, for tools/wasm-reloc: the heap's region and the arenas start further in (a pad of `pages` heap
+// pages before it; `cells` bytes and `exts` records in), as another build's would sit elsewhere.
+EXPORT(fut_move) void futMove(u32 pages, u32 cells, u32 exts) {
+  if (pages) (void)malloc(size_t(pages) << 16);
+  cellArena = cellStore + std::min<size_t>(cells, sizeof cellStore - NCELLS);
+  extArenaMove(exts);
+}
 static void stateWalk(StateIO& io) {
   symbolsState(io), globalsState(io), imageState(io), typesState(io), effectsState(io), expectsState(io), propsState(io);
   sharedState(io), gpuState(io), jitState(io);
@@ -749,15 +823,16 @@ struct PatchInfo { u32 chunk; bool mainChanged; std::string log; std::vector<int
 static void patchWalk(StateIO& io, PatchInfo& c) {
   stateWalk(io);
   io.section("install");
+  whereState(io);
   io.each(installs, [&](Install& x) {
     bool has = io.loading || patchModules ? !x.mod.empty() : false;
     io.str(x.key), io.raw(has);
     if (has) io.bytes(x.mod);
-    io.pods(x.ops), io.pods(x.relocs), io.pods(x.relocSlots), io.raw(x.bodies);
+    io.pods(x.ops), io.pods(x.relocs), io.pods(x.relocSlots), io.raw(x.bodies), io.pods(x.addrs);
   });
   io.section("compiled");
   io.raw(c.chunk), io.raw(c.mainChanged), io.str(c.log), io.pods(c.newVars);
-  io.each(c.tests, [&](TestCase& t) { io.str(t.name), io.str(t.file), io.str(t.pending), io.raw(t.line), io.raw(t.code), io.raw(t.hash); });
+  io.each(c.tests, [&](TestCase& t) { io.str(t.name), io.str(t.file), io.str(t.pending), io.raw(t.line), io.bits(t.code), io.raw(t.hash); });
 }
 // a server, from now on; modules: whether its patches carry the modules' bytes (else only their keys)
 EXPORT(fut_patch_record) void futPatchRecord(int modules) { recordInstalls = true, patchModules = modules, installs.clear(); }
@@ -812,6 +887,14 @@ EXPORT(fut_patch_apply) u32 futPatchApply(const uint8_t* p, u32 len) {
       if (in.mod.empty()) stateFail("module " + in.key + " came without its bytes, and this client's function table isn't the server's: it needs them, to give the module its own slots");
       if (r & 1) { std::string d = slotName(cs); memcpy(&in.mod[at], d.data(), 10); }
       else for (int i = 0; i < 5; i++) in.mod[at + i] = uint8_t((cs >> (7 * i) & 0x7f) | (i < 4 ? 0x80 : 0));
+    }
+    if (!moves.empty() && !in.addrs.empty()) {  // the client's addresses, where its image or arenas sit elsewhere
+      if (in.mod.empty()) stateFail("module " + in.key + " came without its bytes, and this client's image or arenas aren't where the server's are: it needs them, to rewrite their addresses");
+      for (u32 r : in.addrs) {
+        uint8_t* c = &in.mod[r / 2];
+        if (r & 1) { V v = (V)getLeb(c, 10); putLeb(c, int64_t((v & ~ADDR) | movedHere(v & ADDR)), 10); }
+        else putLeb(c, (int32_t)movedHere((u32)getLeb(c, 5)), 5);
+      }
     }
     if (!in.key.empty()) mods.push_back({(size_t)std::stoull(in.key), (int)in.bodies});  // (the key starts with its size)
     if (interpMode && !in.mod.empty()) {  // the interpreter runs the module's bodies (its code section), at their slots

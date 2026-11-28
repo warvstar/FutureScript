@@ -10,7 +10,10 @@
 // what the program did. And the patched client's must be the client's too, and so must its output.
 // - a skewed client is a patched client whose function table is not the server's: it has code of its own (slots it
 //   takes before each step), so it gives the patches' functions other slots (and rewrites their modules). Its output
-//   must be the client's. A step that
+//   must be the client's.
+// - a moved client is a patched client whose heap and arenas start elsewhere (fut_move), as another build's would:
+//   the patches' addresses in code are rewritten for it, and its state (which holds addresses as where they are in
+//   their area) and output must be the client's. A step that
 // doesn't compile fails on both clients; one whose top level fails is rolled back on both (the patched client with
 // the server's revert patch).
 import { readFileSync, writeFileSync } from "node:fs";
@@ -37,8 +40,9 @@ async function side(kind, other) {
   let cur = { mods: [], out: "", err: "" };  // (startup's)
   const fut = await createFut({
     wasm, noTier: true, verbose: false, heapMB: 32, std: "/std", interp: !!process.env.FUT_INTERP,  // (FUT_INTERP=1: interpreting twins)
+    move: kind == "moved" ? [3, 1000, 5] : undefined,
     importModule: (f) => import(new URL("../../std/" + f.slice(5), import.meta.url)),  // (std's JS modules)
-    read: (p) => (kind == "patched" || kind == "skewed" ? null : files.has(p) ? enc.encode(files.get(p)) : p.startsWith("/std/") ? readStd(p) : null),
+    read: (p) => (kind == "patched" || kind == "skewed" || kind == "moved" ? null : files.has(p) ? enc.encode(files.get(p)) : p.startsWith("/std/") ? readStd(p) : null),
     write: (fd, b) => (fd == 1 ? (cur.out += dec.decode(b)) : (cur.err += dec.decode(b))),
     dump: (b) => cur.mods.push(b),
   });
@@ -89,11 +93,19 @@ const client = await side("client");
 delete globalThis.clientTriple;
 const server = await side("server", client);
 globalThis.clientTriple = clientTriple;
-const patched = await side("patched", server), skewed = await side("skewed", server);
+const patched = await side("patched", server), skewed = await side("skewed", server), moved = await side("moved", server);
 let same = true;
 for (let s = 0; s < steps.length; s++) {
   const c = client[s], problems = [];
-  for (const [name, o] of [["server", server[s]], ["patched", patched[s] ?? { ok: false, mods: [], out: "", err: "", state: [new Uint8Array(), []] }]]) {
+  const none = { ok: false, mods: [], out: "", err: "", state: [new Uint8Array(), []] };
+  for (const [name, o] of [["server", server[s]], ["patched", patched[s] ?? none], ["moved", moved[s] ?? none]]) {
+    if (name == "moved") {  // (its modules hold its own addresses)
+      if (o.ok != c.ok || o.out != c.out) problems.push(`the moved client ${o.ok ? "ran" : "failed"} and printed ${JSON.stringify(o.out.slice(0, 200))}${o.err ? ` (stderr ${JSON.stringify(o.err.slice(0, 300))})` : ""}`);
+      if (s == 0 && o.ok && !process.env.FUT_INTERP && sameMods(o.mods, c.mods)) problems.push("the moved client's modules are the client's: nothing moved");
+      const d = stateDiff(o.state, c.state, "slots");
+      if (d) problems.push(`moved's state differs: ${d}`);
+      continue;
+    }
     if (name == "patched" && o.ok != c.ok) problems.push(`${name} ${o.ok ? "ran" : "failed"}, the client ${c.ok ? "ran" : "failed"}`);
     if (!sameMods(o.mods, c.mods)) problems.push(`${name}'s modules differ`);
     const d = stateDiff(o.state, c.state, name == "patched" && "slots");  // (its function table is its own)

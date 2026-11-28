@@ -163,14 +163,14 @@ void globalsState(StateIO& io) {  // globals (and the value of each that holds i
   }
   for (u32 i = 0; i < n; i++) {
     Global& g = globals[i];
-    io.raw(g.slot), io.raw(g.cell), io.raw(g.kind), io.raw(g.stub), io.raw(g.o), io.raw(g.inited), io.raw(g.type), io.raw(g.typeSite);
+    io.raw(g.slot), io.raw(g.cell), io.raw(g.kind), io.bits(g.stub), io.raw(g.o), io.raw(g.inited), io.raw(g.type), io.raw(g.typeSite);
     if (io.loading && g.stub) g.stub = (u32*)codeIn((uintptr_t)g.stub);
     bool bound = g.slot >= 0 && g.o && vm->globals[g.slot] == box(g.o);  // a fn's, extern's or class's (globalObj)
     io.raw(bound);
     if (bound && io.loading) vm->globals[g.slot] = box(g.o);
   }
   io.section("consts");
-  io.pods(consts);
+  io.vals(consts);
   io.section("ics");
   int k = nics;
   u32 epoch = icEpoch;
@@ -859,18 +859,21 @@ char ffiCheck(Ext* e, int i, V v) {
   return t;
 }
 void ffiStub(Ext* e) { ERR("@host %s", e->stub); }
-static Ext extArena[4096];
+static constexpr size_t NEXT = 4096;
+static Ext extStore[NEXT + 64], *extArena = extStore;  // (wasm.cpp's fut_move may start it further in)
 static size_t extUsed;
+std::pair<uintptr_t, size_t> extArenaAt() { return {(uintptr_t)extArena, NEXT * sizeof(Ext)}; }
+void extArenaMove(size_t n) { extArena = extStore + std::min<size_t>(n, 64); }
 static void externsState(StateIO& io) {  // each extern fn's record, which its thunk's code points at
   io.section("externs");
   uint64_t n = extUsed;
   io.raw(n);
-  if (n > std::size(extArena)) stateFail("too many extern fns for a patch");
+  if (n > NEXT) stateFail("too many extern fns for a patch");
   for (size_t i = 0; i < n; i++) {
     Ext& e = extArena[i];
     std::string stub = e.stub ? e.stub : "";
     bool has = e.stub;
-    io.raw(e.fn), io.raw(e.n), io.raw(e.sym), io.raw(e.ret), io.raw(e.sig), io.raw(has), io.str(stub);
+    io.bits(e.fn), io.raw(e.n), io.raw(e.sym), io.raw(e.ret), io.raw(e.sig), io.raw(has), io.str(stub);
     if (io.loading && i >= extUsed) e.stub = has ? strdup(stub.c_str()) : nullptr;
   }
   extUsed = n;
@@ -880,7 +883,7 @@ u32* ffiThunk(void* fn, const std::string& sig, char ret, int sym, const std::st
   u32*& t = made[sig + ret + symName(sym) + std::to_string((uintptr_t)fn) + stub];
   if (t) return t;
   // From a static arena: the thunk's code holds e's address, which may depend only on what was compiled (tools/wasm-reloc)
-  Ext* e = extUsed < std::size(extArena) ? &extArena[extUsed++] : new Ext;
+  Ext* e = extUsed < NEXT ? &extArena[extUsed++] : new Ext;
   *e = Ext{fn, (int)sig.size(), sym, ret, {}, stub.empty() ? nullptr : strdup(stub.c_str())};
   memcpy(e->sig, sig.data(), sig.size());
   return t = ffiCode(e);

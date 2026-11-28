@@ -292,6 +292,8 @@ static std::vector<u32*> unusedStubs;
 void discardStub(u32* stub) { unusedStubs.push_back(stub); }
 uintptr_t codeIn(uintptr_t a) { return a; }  // (patches are wasm only)
 size_t jitRoom() { return SIZE_MAX; }
+uint64_t addrOut(uintptr_t a) { return a; }  // (patches are wasm's)
+uintptr_t addrIn(uint64_t a) { return (uintptr_t)a; }
 u32* newStub() {  // stubs are packed 4 bytes apart; only unpublished stubs can be reused
   if (!unusedStubs.empty()) {
     u32* stub = unusedStubs.back();

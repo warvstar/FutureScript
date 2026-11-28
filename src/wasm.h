@@ -49,6 +49,9 @@ inline void funcType(std::vector<uint8_t>& o, const char* sig) {  // "il:l" -> (
 // What a field in code (Code::rel) gets once its stub's target is known. REL_SLOT (5 bytes): the stub's table slot.
 // REL_OWN (5 bytes): the address of this body's own "replaced" cell. REL_CALL (9 bytes): a call, direct if the body
 // the stub leads to is in the same module (call f; three nops), else through the stub (i32.const stub; call_indirect).
-enum RelKind : uint8_t { REL_SLOT, REL_OWN, REL_CALL };
+// REL_BOX (10 bytes, an i64.const's): a boxed image object, PTR | its address (the field's pointer). REL_ADDR (5
+// bytes, an i32.const's): an image object's or an extern record's address. Those three a client whose image or
+// arenas sit elsewhere relocates (Install's addrs).
+enum RelKind : uint8_t { REL_SLOT, REL_OWN, REL_CALL, REL_BOX, REL_ADDR };
 inline u32 slotOf(const void* p) { return (u32)(uintptr_t)p; }  // a function pointer or stub: its table index
 }

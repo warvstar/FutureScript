@@ -450,6 +450,14 @@ template <class C> auto& growAt(C& v, size_t i) { return v.size() <= i ? v.resiz
 // One walk per table, which saves it as bytes or loads it from them, so that a server that has the sources can
 // send a client that has none what a compile changed. Two instances that compiled the same things must save the
 // same bytes, whatever their programs did meanwhile. A section's name comes first, so a difference can be named.
+// State holds an address as where it is in its area: the image (in the heap's region) or a static arena (cells,
+// extern records), which sit elsewhere in another build, or with a heap that starts elsewhere (addrOut: the area in
+// bits 40-42, then the offset; anything else as it is). Loading puts it back where that area is here (addrIn). So
+// the state is the same wherever an instance's areas are, and a patch's delta of it applies (tools/wasm-reloc).
+uint64_t addrOut(uintptr_t a);
+uintptr_t addrIn(uint64_t a);
+inline V valOut(V v) { return isObj(v) ? (v & ~ADDR) | addrOut(v & ADDR) : v; }
+inline V valIn(V v) { return isObj(v) ? (v & ~ADDR) | addrIn(v & ADDR) : v; }
 struct StateIO {
   bool loading = false;
   std::vector<uint8_t> b;
@@ -459,6 +467,10 @@ struct StateIO {
     if (loading) memcpy(&v, b.data() + at, sizeof v), at += sizeof v;
     else b.insert(b.end(), (const uint8_t*)&v, (const uint8_t*)&v + sizeof v);
   }
+  template <class T> void raw(T*& p) { uint64_t a = loading ? 0 : addrOut((uintptr_t)p); raw(a); if (loading) p = (T*)addrIn(a); }  // (addrOut)
+  template <class T> void bits(T& v) { uint64_t u = (uintptr_t)v; raw(u), v = (T)(uintptr_t)u; }  // a pointer that is no address (a slot)
+  void val(V& v) { V a = loading ? 0 : valOut(v); raw(a); if (loading) v = valIn(a); }  // a value, which may point into the image
+  void vals(std::vector<V>& v) { each(v, [&](V& x) { val(x); }); }
   template <class A, class B> void raw(std::pair<A, B>& p) { raw(p.first), raw(p.second); }
   template <class T> void put(T v) { raw(v); }  // save only
   void str(std::string& s) {

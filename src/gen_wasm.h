@@ -66,6 +66,7 @@ struct Gen : CState {
   struct Arg { char k = 0; int64_t v = 0; };
   Arg pa[5];
   void karg(u32 r, int64_t v) { pa[r] = {'k', v}; }  // a constant
+  void barg(u32 r, V v) { pa[r] = {'b', (int64_t)v}; }  // a constant value, which may be an image object's (relocated)
   void varg(u32 r, u32 o) { pa[r] = {'v', o}; }       // an address in the VM block, by its offset
   void warg(u32 r, int s) { pa[r] = {'w', s}; }       // the address of slot s
   void helper(int h) {  // result in r0
@@ -74,6 +75,7 @@ struct Gen : CState {
     for (u32 i = 0; s[i] != ':'; i++) {
       bool w = s[i] == 'i';
       if (pa[i].k == 'k') w ? i32c((int32_t)pa[i].v) : i64c(pa[i].v);
+      else if (pa[i].k == 'b') vconst((V)pa[i].v), w ? op(I32_WRAP) : void();
       else if (pa[i].k == 'v') vmb(), i32c((int32_t)pa[i].v), op(I32_ADD), w ? void() : op(I64_EXTEND_U);
       else if (pa[i].k == 'w') window((int)pa[i].v), w ? void() : op(I64_EXTEND_U);
       else get(R0 + i), w ? op(I32_WRAP) : void();
@@ -82,7 +84,9 @@ struct Gen : CState {
     i32c(slotOf(vm->helpers[h])), callTable(1 + h);
     if (char r = strchr(s, ':')[1]) r == 'i' ? (op(I64_EXTEND_U), set(R0)) : set(R0);
   }
-  void imm(u32 r, V v) { i64c((int64_t)v), set(R0 + r); }
+  // A constant value: an object's (in the image) is a field wasm.cpp fills in and a client may relocate (REL_BOX)
+  void vconst(V v) { isObj(v) ? (op(I64_CONST), rel((u32*)(uintptr_t)(v & ADDR), REL_BOX)) : i64c((int64_t)v); }
+  void imm(u32 r, V v) { vconst(v), set(R0 + r); }
   void mv(u32 d, u32 s) { get(R0 + s), set(R0 + d); }
   void addImm(u32 r, u32 k) { get(R0 + r), i64c(k), op(I64_ADD), set(R0 + r); }
   void gmem(u32 r, int g, bool store = false) {
@@ -214,7 +218,7 @@ struct Gen : CState {
 
   // ---- operators: r0 = left, r1 = right (or the literal `lit`). Two numbers: inline; anything else: rt_binop ----
   void slowOp(int op) {
-    if (hasLit) karg(1, (int64_t)box(lit));
+    if (hasLit) barg(1, box(lit));
     karg(2, op), helper(H_BINOP);
   }
   bool checks(bool lnum, bool rnum) {  // leaves "both are numbers" (i32) if that needs checking
@@ -495,7 +499,7 @@ struct Gen : CState {
   void rel(u32* stub, RelKind kind) {  // a field wasm.cpp fills in (see RelKind)
     auto& k = F->k;
     k.relKind.resize(k.rel.size()), k.rel.push_back({(int)k.c.size(), stub}), k.relKind.push_back(kind);
-    for (int i = 0; i < (kind == REL_CALL ? 9 : 5); i++) b(0);
+    for (int i = 0; i < (kind == REL_CALL ? 9 : kind == REL_BOX ? 10 : 5); i++) b(0);
   }
   // A known top-level function: if its body is in this module, a direct call (V8 runs it faster than one through
   // the table, and can inline it), else through its stub. A body the stub no longer leads to sends a direct call
@@ -515,11 +519,11 @@ struct Gen : CState {
       vmb(), mem(I32_LOAD, 2, run + 4), op(I32_GT_U), br(BR_IF, F->blocks, UNLIKELY);
       vmb(), get(T), mem(I32_STORE, 2, run);
       get(T4), i64c((int64_t)K::Clo), mem(I64_STORE, 3, 0);
-      get(T4), i32c((int32_t)slotOf(fn)), mem(I32_STORE, 2, offsetof(Clo, fn)), get(T4), i32c(n), mem(I32_STORE, 2, offsetof(Clo, n));
+      get(T4), op(I32_CONST), rel((u32*)fn, REL_ADDR), mem(I32_STORE, 2, offsetof(Clo, fn)), get(T4), i32c(n), mem(I32_STORE, 2, offsetof(Clo, n));
       for (int i = 0; i < n; i++) get(T4), this->base(base + i), mem(I64_LOAD, 3, off(base + i)), mem(I64_STORE, 3, CLO_ENV + 8 * i);
       get(T4), op(I64_EXTEND_U), i64c(PTR), op(I64_OR), set(R0), br(BR, F->blocks - 1), close();
     }
-    karg(0, (int64_t)box(fn)), karg(1, n), warg(2, base), helper(H_CLOSURE), F->depth = base;
+    barg(0, box((Obj*)fn)), karg(1, n), warg(2, base), helper(H_CLOSURE), F->depth = base;
     if (inl) close();
   }
   void traceTouch(uint64_t*) {}  // fut test --changed records traces natively only
