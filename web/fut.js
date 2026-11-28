@@ -643,8 +643,22 @@ export async function createFut(opts) {
   }
   const fnv32 = (x) => { let h = 2166136261; for (const c of x) h = Math.imul(h ^ c, 16777619); return h >>> 0; };
   const withBytes = (b, f) => { const p = ex.fut_alloc(b.length); u8().set(b, p); try { return f(p); } finally { ex.fut_free(p); } };
+  // A client without sources (tools/wasm-reloc): what it runs comes as patches (fut.patchArrived), each in the place
+  // of a compile, in order. The server compiled it for this client: a failed compile's patch says what failed, and
+  // a failed reload is undone with the patch opts.revertPatch() gets from the server.
+  const patchInbox = [];
+  let patchedMode = false;
+  function applyNext() {  // as fut_compile: the top level's slot, 0
+    const p = patchInbox.shift();
+    if (!p) return 0;
+    fileChanged = patchInbox.length > 0;  // (more came meanwhile: the next safepoint reloads them too)
+    const full = patchDecode(p.bytes, stateNow()), s = withBytes(full, (b) => ex.fut_patch_apply(b, full.length));
+    patched = true;
+    if (!s && p.error) write(2, p.error.endsWith("\n") ? p.error : p.error + "\n");
+    return s;
+  }
   async function load(reload) {
-    const t0 = performance.now(), s = await compileWith(() => withStr(path, (p) => ex.fut_compile(p, reload, 0, 0)));
+    const t0 = performance.now(), s = patchedMode ? applyNext() : await compileWith(() => withStr(path, (p) => ex.fut_compile(p, reload, 0, 0)));
     if (!s) return 0;
     mainChanged = !!ex.fut_main_changed();
     opts.files?.(cstr(ex.fut_info(1)).split("\n").filter(Boolean));
@@ -674,7 +688,11 @@ export async function createFut(opts) {
     // reload is undone: the data they changed, then the code. The program goes on as if the file had not changed.
     // With isolates, each runs them in a transaction of its own, and all commit or all roll back.
     ex.fut_txn_begin();
-    const undo = () => (ex.fut_retire(c), ex.fut_reload_failed(), stopped && (ex.fut_isolates_sync(), ex.fut_isolates_verdict(0)));
+    const undo = patchedMode ? async () => {
+      ex.fut_retire(c);
+      const b = patchDecode(await opts.revertPatch(), stateNow());
+      withBytes(b, (p) => ex.fut_patch_revert(p, b.length));
+    } : () => (ex.fut_retire(c), ex.fut_reload_failed(), stopped && (ex.fut_isolates_sync(), ex.fut_isolates_verdict(0)));
     try {
       await call(c);
       const r = withStr("reload", (p) => ex.fut_fn(p));
@@ -946,6 +964,9 @@ export async function createFut(opts) {
       } finally { ex.fut_sync(-1); ex.fut_eff_leave(eff); }
     },
     changed() { (fileChanged = true), poke(); },   // a watched file changed
+    // A client without sources: the next patch from the server, which run() (file null) starts from, and which
+    // later ones reload, at a safepoint. error: what the server's compile said, when it failed.
+    patchArrived(bytes, error) { patchedMode = true, patchInbox.push({ bytes, error }), (fileChanged = true), poke(); },
     type(line) { inbox.push(line), poke(); },      // a line typed into the running program
     async run(file, watch) {  // exit status
       path = file;

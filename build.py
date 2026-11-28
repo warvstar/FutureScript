@@ -1176,7 +1176,9 @@ def runner_reloc(exe):
         r = subprocess.run(["node", tool, str(ROOT / "examples" / f"{ex}.fut"), str(edited), str(ROOT / "examples" / f"{ex}.fut")], capture_output=True, text=True, timeout=300)
         if r.returncode:
             return False, f"{ex}: " + (r.stdout + r.stderr).strip()
-    return True, ""
+    # web/patch-serve.mjs: a client with no sources, its edits, a rollback and a compile error, over HTTP
+    r = subprocess.run(["node", str(ROOT / "tools" / "wasm-reloc" / "serve-test.mjs")], capture_output=True, text=True, timeout=120)
+    return r.returncode == 0, "patch-serve: " + (r.stdout + r.stderr).strip()
 
 
 def runner_lsp(exe):

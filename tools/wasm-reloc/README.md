@@ -87,6 +87,22 @@ and, when the client says a reload failed, make the revert patch before the next
 The host asking for a function by name (`fut_fn`, `fut_pin_fn`) no longer interns the name, which would give the
 client a symbol the server lacks.
 
+## A dev server for pages without sources
+
+```
+node web/patch-serve.mjs app.fut [port]     # then open http://localhost:8000/
+```
+
+The page gets fut.js and fut.wasm, the files the program reads as it runs (data, std's JavaScript modules), and
+patches, but no `.fut` file (asking for one gets 403). For each page that connects, the server keeps a fut instance
+that mirrors it. That instance compiles the program and sends the page a patch (server-sent events), then compiles
+again and sends another whenever a source changes. A page whose reload fails asks its instance for the revert patch
+(`POST /revert`). Each page needs an instance of its own because its history is its own: which reloads failed there
+depends on its data. In fut.js, `fut.patchArrived(bytes, error)` hands a patch over, `fut.run(null, true)` starts from
+the first one, and the rest reload at safepoints, as edits to files do. A failed compile's patch carries the
+server's error text. `serve-test.mjs` runs a client without sources against it: an edit, a reload that fails and is
+rolled back, a compile error, and its fix (in `python3 build.py test --wasm`).
+
 Not yet in patches:
 
 - Threads (fut-mt.wasm), the interpreter (`interp`), tier 2, the live REPL, and `fut test`.
