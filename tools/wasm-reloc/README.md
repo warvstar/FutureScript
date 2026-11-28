@@ -102,6 +102,12 @@ interpret (the tag says). `FUT_INTERP=1 python3 build.py test --wasm` runs every
 `reloc.mjs` (interpreting twins) included. The interpreter has 4096 trampolines, one per live body: a compile that
 needs more than are free now fails with `[limit]` before it changes anything, where it crashed the host.
 
+**Threads.** fut-mt.wasm runs split as well: memory is shared, and applying a patch installs its modules through
+the table log (`tableInstall`, `logged`) that every thread catches up with, as a compile does. A reload with isolates running stops them first, as without split. A failed reload's revert
+patch then has to let them go too (undone, `fut_isolates_verdict(0)`), or they stay stopped and the next reload
+waits forever. `python3 build.py test --wasm-mt` runs split jobs for the hot reloads and the specs that start
+isolates.
+
 ## Step 4, first part: the function table is the client's
 
 A patch names table slots by the server's numbers, and the client gives each its own (`slotIn`, `src/wasm.cpp`): the
@@ -184,7 +190,7 @@ JavaScript module), and a syntax2 test failed.
 
 Not yet in patches:
 
-- Threads (fut-mt.wasm), the interpreter (`interp`), tier 2, the live REPL, and `fut test`.
+- Tier 2, which gains 0 to 2% on wasm (V8 optimizes the module), so split runs without it.
 - Native window apps, which still ship their sources and compile them at start, and the live source relay, which
   streams source edits. (The interpreting Worker, `--interp`, compiles what it is sent, by design.)
 - The client is fut.wasm, which has the compiler, though it never runs it. A runtime without it is a separate build.

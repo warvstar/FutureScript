@@ -21,6 +21,7 @@ WASM_MT_FLAGS = ["--target=wasm32-wasip1-threads", "-pthread", *WASM_FLAGS[1:]]
 WASM_MT_LINK = [*WASM_LINK, "-Wl,--import-memory,--shared-memory,--max-memory=4294967296", "-Wl,--initial-memory=805306368"]
 NATIVE_ONLY, WASM_ONLY = {"main.cpp", "jit.cpp", "lsp.cpp", "sys.cpp"}, {"wasm.cpp", "interp.cpp"}
 # too slow interpreted for every run (over 2 s each, ui_test and lists_test over 14): FUT_INTERP=1 runs them
+THREAD_SPECS = {"buffers.fut", "codes_isolates.fut", "frozen.fut", "isolates.fut", "shared.fut", "parallel.fut"}  # (they start isolates)
 INTERP_SLOW = {"ui_test.fut", "lists_test.fut", "strings_test.fut", "clashes.fut", "gc.fut", "codes.fut", "gpu_fns.fut", "syntax2.fut", "measure.fut"}
 NATIVE_SPECS = {"gpu_test.fut", "gpu_particles.fut", "gpu_shader.fut", "ui_native.fut"}  # specs only the native build runs (std/gpu: Dawn, as a C library; ui_native: std/ui's DOM stubs)
 GPU_SPECS = {"gpu_test.fut", "gpu_particles.fut", "gpu_shader.fut"}  # these need build/libfutgpu.dylib (python3 build.py gpu)
@@ -106,7 +107,7 @@ class Interp(type(Path())):
 
 
 class Split(type(Path())):
-    """fut.wasm, run split (FUT_SPLIT, web/fut.js): one instance compiles each change into a patch, and the program's
+    """fut.wasm (or fut-mt.wasm), run split (FUT_SPLIT, web/fut.js): one instance compiles each change into a patch, and the program's
     instance only applies patches, as a client without sources does (tools/wasm-reloc)."""
     split = True
 
@@ -183,7 +184,10 @@ def test(exe, only=()):
         ok, detail = fn(exe)
         return name, ok, detail
 
-    split = Split(exe) if exe.name == "fut.wasm" else None  # programs, hot reloads and specs again, through patches
+    # programs, hot reloads and specs again, through patches; in fut-mt.wasm (whose reloads stop isolates on other
+    # threads), the hot reloads and the specs that start isolates
+    split = Split(exe) if exe.name in ("fut.wasm", "fut-mt.wasm") else None
+    threaded = lambda t: exe.name != "fut-mt.wasm" or t.name in THREAD_SPECS
     # the specs and std's tests interpreted too (src/interp.cpp, the interpreting Worker's; not the slowest), unless all of it is already
     # (FUT_INTERP=1): nothing else runs the interpreter, which a new helper or instruction can break
     interp = Interp(exe) if exe.name == "fut.wasm" and not os.environ.get("FUT_INTERP") else None
@@ -199,11 +203,11 @@ def test(exe, only=()):
             + [(n, lambda n=n, f=f: check(n, f)) for n, f in RUNNER_TESTS if exe.suffix != ".wasm" or f not in (runner_lsp, runner_refs)]
             + (isolateJobs(exe, 4) if exe == OUT else [])
             + ([("split: hot reload: " + n, lambda n=n, f=f: check("split: hot reload: " + n, f, split)) for n, f in HOT_TESTS]
-               + [("split: " + t.name, lambda t=t: ("split: " + t.name, *program(t, split)[1:])) for t in sorted((ROOT / "tests").glob("*.fut"))]
+               + [("split: " + t.name, lambda t=t: ("split: " + t.name, *program(t, split)[1:])) for t in sorted((ROOT / "tests").glob("*.fut")) if threaded(t)]
                + [("split: specs/" + t.name, lambda t=t: ("split: " + (r := spec(t, "specs", split))[0], *r[1:]))
-                  for t in sorted((ROOT / "tests" / "specs").glob("*.fut")) if t.name not in NATIVE_SPECS]
+                  for t in sorted((ROOT / "tests" / "specs").glob("*.fut")) if t.name not in NATIVE_SPECS and threaded(t)]
                + [("split: std/" + t.name, lambda t=t: ("split: " + (r := spec(t, "std", split))[0], *r[1:]))
-                  for t in sorted((ROOT / "std").glob("*/*_test.fut")) if t.name not in NATIVE_SPECS]
+                  for t in sorted((ROOT / "std").glob("*/*_test.fut")) if t.name not in NATIVE_SPECS and threaded(t)]
                if split else [])
             + ([("interpreted: specs/" + t.name, lambda t=t: ("interpreted: " + (r := spec(t, "specs", interp))[0], *r[1:]))
                 for t in sorted((ROOT / "tests" / "specs").glob("*.fut")) if t.name not in NATIVE_SPECS | INTERP_SLOW]

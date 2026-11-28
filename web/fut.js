@@ -10,7 +10,7 @@
 //   split: bool -- compile in a second instance, which makes a patch of each compile (tools/wasm-reloc), and only
 //     apply patches in this one, as a client without sources does: one way for code to change, local or remote.
 //     Programs, reloads, the REPL and `fut test`; api and map still compile here. No tier 2 (it would compile here).
-//     Not with threads.
+//     fut-mt.wasm too: the other threads install a patch's modules from the table log, as a compile's.
 //   compiler(write): what split's second instance is, made some other way: an object with its patch(file),
 //     testPatch(file, json), apiCheck(json) (and replPatch, revertPatch, for those), whose output goes to
 //     write(fd, text). A Cloudflare Worker's replays the patches web/worker.mjs made (worker-runtime.js).
@@ -777,6 +777,7 @@ export async function createFut(opts) {
       ex.fut_retire(c);
       const b = (lastPatch = patchDecode(await opts.revertPatch(), lastPatch));
       withBytes(b, (p) => ex.fut_patch_revert(p, b.length));
+      if (stopped) ex.fut_isolates_sync(), ex.fut_isolates_verdict(0);  // (the isolates, stopped: undone too, and go on)
     } : () => (ex.fut_retire(c), ex.fut_reload_failed(), stopped && (ex.fut_isolates_sync(), ex.fut_isolates_verdict(0)));
     try {
       await call(c);
