@@ -3869,6 +3869,12 @@ struct Compiler : Gen, Namespaces {
     if (inferEffectsWanted && reports.empty()) inferEffects();
     for (auto& [sym, v] : varTypes) attempt([&] { globalType(sym); });
     if (editorCheck || !reports.empty()) return {};
+    // The interpreter gives each live body one of a fixed number of trampolines: a compile that needs more than are
+    // free fails here, before it changes anything (the bodies it replaces keep theirs: they may still be running)
+    size_t need = pend.size() + 1;  // its bodies, the top level, and a stale thunk for each fn whose arity changed
+    for (auto [s, a] : fnDefs) if (Global& g = global(s); g.o && g.o->kind == K::Fn && ((Fn*)g.o)->arity != a) need++;
+    if (size_t room = jitRoom(); need > room)
+      failAt(srcStart, 1, "@limit the interpreter runs at most 4096 functions at once: this compile adds up to %zu, and %zu are free", need, room);
     Code chunk = finish();
     return commit(chunk);
   }

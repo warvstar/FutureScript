@@ -61,6 +61,7 @@ void interpInit();
 void interpSetTryCall(u32 slot);
 void interpAdd(const std::vector<u32>& slots, std::vector<std::vector<uint8_t>>& bodies, std::vector<int32_t>& ops);
 void interpRetire(u32 slot);
+size_t interpRoom(const std::vector<u32>& retiring);
 extern void* interpTop;
 std::string interpTrace_(const char* (*where)(int slot, int off));
 
@@ -253,6 +254,7 @@ static uint8_t* newCell() { return cellsMade < sizeof cellArena ? &cellArena[cel
 static void replaced(u32 body) {
   if (auto it = cells.find(body); it != cells.end()) *it->second = 1, cells.erase(it);
 }
+size_t jitRoom() { return !interpMode ? SIZE_MAX : interpRoom(isolates > 1 ? std::vector<u32>{} : retired); }  // (as jitCollect frees them)
 static void section(std::vector<uint8_t>& m, uint8_t id, const std::vector<uint8_t>& body) {
   m.push_back(id), wa::uleb(m, body.size()), m.insert(m.end(), body.begin(), body.end());
 }
@@ -376,6 +378,7 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
     interpAdd(bodies, interpBodies, all);
     all.insert(all.end(), ops.begin(), ops.end());
     tableInstall(nullptr, 0, all.data(), (u32)all.size() / 2);
+    if (recordInstalls) installs.push_back({m, ops, relocs, relocSlots, nbodies, moduleKey(m)});  // (a client interprets its bodies)
   } else if (m.size() > 8 || !ops.empty()) {
     tableInstall(m.size() > 8 ? m.data() : nullptr, (u32)m.size(), ops.data(), (u32)ops.size() / 2);
     if (recordInstalls) installs.push_back({m.size() > 8 ? m : std::vector<uint8_t>{}, ops, relocs, relocSlots, nbodies, m.size() > 8 ? moduleKey(m) : ""});
@@ -666,6 +669,7 @@ static u32 slotIn(u32 s) {
 uintptr_t codeIn(uintptr_t s) { return slotIn((u32)s); }
 static void freeSlot(u32 c, std::vector<int32_t>& out) {  // the client's slot c: its code is gone
   out.push_back((int32_t)c), out.push_back(-1), freeSlots.push_back(c), chunkSlots.erase(c);
+  if (interpMode) interpRetire(c);
   if (auto it = lineTabs.find(c); it != lineTabs.end()) mods[it->second.mod].refs--, lineTabs.erase(it);
   replaced(c), stubTo.erase(c);
   if (auto b = slotBack.find(c); b != slotBack.end()) slotMap.erase(b->second), slotBack.erase(b);
@@ -764,6 +768,22 @@ EXPORT(fut_patch) const uint8_t* futPatch(u32* len, u32 chunk) {
   saved = {}, patchWalk(saved, c), installs.clear(), *len = (u32)saved.b.size();
   return saved.b.data();
 }
+// A module's bodies (each one's locals, then its code), as the interpreter takes them: its code section's entries
+static std::vector<std::vector<uint8_t>> codeBodies(const std::vector<uint8_t>& m) {
+  std::vector<std::vector<uint8_t>> out;
+  auto leb = [&](size_t& at) { u32 v = 0; for (int sh = 0;; sh += 7) { uint8_t b = m[at++]; v |= u32(b & 0x7f) << sh; if (!(b & 0x80)) return v; } };
+  for (size_t at = 8; at < m.size();) {
+    uint8_t id = m[at++];
+    u32 n = leb(at);
+    size_t end = at + n;
+    if (id == 10) {
+      for (u32 k = leb(at); k--;) { u32 len = leb(at); out.emplace_back(m.begin() + at, m.begin() + at + len), at += len; }
+      return out;
+    }
+    at = end;
+  }
+  return out;
+}
 // A client: apply a patch, made by a server that compiled the same things this one applied before. Returns what
 // fut_compile would have: the new top level's slot, 0 if that compile failed.
 EXPORT(fut_patch_apply) u32 futPatchApply(const uint8_t* p, u32 len) {
@@ -794,7 +814,17 @@ EXPORT(fut_patch_apply) u32 futPatchApply(const uint8_t* p, u32 len) {
       else for (int i = 0; i < 5; i++) in.mod[at + i] = uint8_t((cs >> (7 * i) & 0x7f) | (i < 4 ? 0x80 : 0));
     }
     if (!in.key.empty()) mods.push_back({(size_t)std::stoull(in.key), (int)in.bodies});  // (the key starts with its size)
-    if (in.mod.empty() && !in.key.empty()) {
+    if (interpMode && !in.mod.empty()) {  // the interpreter runs the module's bodies (its code section), at their slots
+      std::vector<u32> slots;  // (each export's: the first relocs)
+      for (u32 i = 0; i < in.bodies; i++) slots.push_back(slotIn(in.relocSlots[i]));
+      std::vector<std::vector<uint8_t>> bodies = codeBodies(in.mod);
+      if (bodies.size() != slots.size()) stateFail("module " + in.key + ": its bodies aren't its exports");
+      std::vector<int32_t> all;
+      interpAdd(slots, bodies, all);
+      all.insert(all.end(), o.begin(), o.end());
+      tableInstall(nullptr, 0, all.data(), (u32)all.size() / 2);
+    } else if (in.mod.empty() && !in.key.empty()) {
+      if (interpMode) stateFail("module " + in.key + " came without its bytes: the interpreter needs them, to run its bodies");
 #if ONE_THREAD
       host_install_key(in.key.c_str(), o.data(), (u32)o.size() / 2);
 #else

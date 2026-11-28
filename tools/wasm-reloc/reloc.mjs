@@ -1,6 +1,7 @@
 // Reloads compiled by a server: does a client that has no sources, applying a server's patches, end up as one that
 // compiled them?
-//   node tools/wasm-reloc/reloc.mjs P0.fut P1.fut [P2.fut ...]   (DUMP=dir: write differing modules there)
+//   node tools/wasm-reloc/reloc.mjs P0.fut P1.fut [P2.fut ...]   (DUMP=dir: write differing modules there; FUT_INTERP=1:
+//   every instance interprets the code, as the interpreting Worker does)
 // Three fut.wasm instances go through the same steps (P0, then a reload to P1, and so on):
 // - a client compiles each step and runs its top level, which changes its heap, caches and collections;
 // - a server only compiles, and makes a patch of each step (fut.patch);
@@ -35,7 +36,7 @@ async function side(kind, other) {
   const files = new Map(), result = [];
   let cur = { mods: [], out: "", err: "" };  // (startup's)
   const fut = await createFut({
-    wasm, noTier: true, verbose: false, heapMB: 32, std: "/std",
+    wasm, noTier: true, verbose: false, heapMB: 32, std: "/std", interp: !!process.env.FUT_INTERP,  // (FUT_INTERP=1: interpreting twins)
     importModule: (f) => import(new URL("../../std/" + f.slice(5), import.meta.url)),  // (std's JS modules)
     read: (p) => (kind == "patched" || kind == "skewed" ? null : files.has(p) ? enc.encode(files.get(p)) : p.startsWith("/std/") ? readStd(p) : null),
     write: (fd, b) => (fd == 1 ? (cur.out += dec.decode(b)) : (cur.err += dec.decode(b))),
@@ -102,7 +103,7 @@ for (let s = 0; s < steps.length; s++) {
   if (k.ok != c.ok || k.out != c.out) problems.push(`the skewed client ${k.ok ? "ran" : "failed"} and printed ${JSON.stringify(k.out.slice(0, 200))}${k.err ? ` (stderr ${JSON.stringify(k.err.slice(0, 300))})` : ""}`);
   const frames = (e) => (e ?? "").match(/^ *at .*\)$/gm)?.join("\n") ?? "";  // stack traces: its slots' line tables
   if (frames(k.err) != frames(c.err)) problems.push(`the skewed client's stack trace: ${JSON.stringify(frames(k.err))}, the client's ${JSON.stringify(frames(c.err))}`);
-  if (s == 0 && sameMods(k.mods, c.mods)) problems.push("the skewed client's modules are the client's: its slots are the server's");
+  if (s == 0 && !process.env.FUT_INTERP && sameMods(k.mods, c.mods)) problems.push("the skewed client's modules are the client's: its slots are the server's");
   problems.push(...tagProblems(s));
   if (patched[s] && patched[s].out != c.out) problems.push(`the patched client printed ${JSON.stringify(patched[s].out.slice(0, 200))}, the client ${JSON.stringify(c.out.slice(0, 200))}`);
   const bytes = c.mods.reduce((n, m) => n + m.length, 0);
@@ -113,7 +114,7 @@ for (let s = 0; s < steps.length; s++) {
   same &&= !problems.length;
 }
 {
-  const other = await createFut({ wasm, noTier: true, verbose: false, heapMB: 48, read: () => null, write: () => {} });
+  const other = await createFut({ wasm, noTier: true, verbose: false, heapMB: 48, interp: !!process.env.FUT_INTERP, read: () => null, write: () => {} });
   const why = await other.applyPatch(server[0].patch, false).then(() => "it applied", (e) => e.message);
   if (!/heapMB differ/.test(why)) console.log(`an instance with another heap: ${why}`), (same = false);
 }

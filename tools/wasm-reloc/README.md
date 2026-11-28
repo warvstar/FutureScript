@@ -95,6 +95,13 @@ hot reload tests, specs and std's tests again this way (the `split:` jobs). Not 
 which only compile, and tier 2, which is off. `opts.compiler` puts something else in the second instance's place:
 a Worker's replays the patches its build made (below).
 
+**The interpreter.** An instance that interprets (`interp`: it compiles, then runs the bodies in src/interp.cpp
+instead of installing a module) makes patches too, and applies them: the patch carries the module, and the client
+hands its code section's bodies to the interpreter, at its own slots (`codeBodies`). Server and client must both
+interpret (the tag says). `FUT_INTERP=1 python3 build.py test --wasm` runs everything interpreted, split jobs and
+`reloc.mjs` (interpreting twins) included. The interpreter has 4096 trampolines, one per live body: a compile that
+needs more than are free now fails with `[limit]` before it changes anything, where it crashed the host.
+
 ## Step 4, first part: the function table is the client's
 
 A patch names table slots by the server's numbers, and the client gives each its own (`slotIn`, `src/wasm.cpp`): the

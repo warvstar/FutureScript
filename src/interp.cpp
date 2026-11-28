@@ -461,6 +461,11 @@ void interpAdd(const std::vector<u32>& slots, std::vector<std::vector<uint8_t>>&
     ops.push_back((int32_t)slots[i]), ops.push_back((int32_t)tramps[k]);
   }
 }
+size_t interpRoom(const std::vector<u32>& retiring) {  // free trampolines, once retiring's bodies give theirs back
+  size_t n = freeK.size();
+  for (u32 s : retiring) n += kOfSlot.count(s);
+  return n;
+}
 void interpRetire(u32 slot) {
   auto it = kOfSlot.find(slot);
   if (it == kOfSlot.end()) return;

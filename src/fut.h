@@ -501,6 +501,7 @@ void jitRetire(u32* body);     // body was replaced; free it once no frame retur
 void jitCollect();
 void jitForked();  // in a child after fork(): put this thread's view of JIT memory back in execute mode
 size_t jitLive();  // bytes of machine code currently allocated
+size_t jitRoom();  // how many more bodies the next install can take (the interpreter's trampolines), else SIZE_MAX
 void jitShiftLines(u32* body, int delta);
 u32* newStub();
 uintptr_t codeIn(uintptr_t);  // a client applying a patch: its code address (wasm: table slot) for the server's
