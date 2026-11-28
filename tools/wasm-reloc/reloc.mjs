@@ -13,7 +13,7 @@
 // doesn't compile fails on both clients; one whose top level fails is rolled back on both (the patched client with
 // the server's revert patch).
 import { readFileSync, writeFileSync } from "node:fs";
-import { createFut } from "../../web/fut.js";
+import { createFut, patchTag, sourcesFresh } from "../../web/fut.js";
 
 const steps = process.argv.slice(2).map((f) => readFileSync(f, "utf8"));
 const wasm = await WebAssembly.compile(readFileSync(new URL("../../build/fut.wasm", import.meta.url)));
@@ -69,6 +69,16 @@ function stateDiff([a, as], [b, bs], skip) {  // "" if the same, else the sectio
   }
   return out.join(", ");
 }
+// Each patch's tag: the files it was compiled from, which are fresh at its step and not at the next one that changes
+// them; and an instance started otherwise (another heap) refuses the first patch, by name.
+function tagProblems(s) {
+  const t = patchTag(server[s].patch), at = (i) => (p) => (p == "/app/main.fut" ? enc.encode(steps[i]) : p.startsWith("/std/") ? readStd(p) : null);
+  if (!t || t.build === undefined) return ["the patch has no tag"];
+  if (!server[s].ok) return t.sources ? ["a failed compile's patch names sources"] : [];
+  const out = sourcesFresh(t, at(s)) ? [] : [`its tag's sources (${t.files.join(", ")}) aren't the step's`];
+  if (s + 1 < steps.length && steps[s + 1] != steps[s] && sourcesFresh(t, at(s + 1))) out.push("its tag's sources are the next step's too");
+  return out;
+}
 const sameMods = (a, b) => a.length == b.length && a.every((m, i) => m.length == b[i].length && m.every((x, j) => x == b[i][j]));
 
 // An extern only the clients' host has (the server binds a stand-in, and the patched client binds it by name)
@@ -93,6 +103,7 @@ for (let s = 0; s < steps.length; s++) {
   const frames = (e) => (e ?? "").match(/^ *at .*\)$/gm)?.join("\n") ?? "";  // stack traces: its slots' line tables
   if (frames(k.err) != frames(c.err)) problems.push(`the skewed client's stack trace: ${JSON.stringify(frames(k.err))}, the client's ${JSON.stringify(frames(c.err))}`);
   if (s == 0 && sameMods(k.mods, c.mods)) problems.push("the skewed client's modules are the client's: its slots are the server's");
+  problems.push(...tagProblems(s));
   if (patched[s] && patched[s].out != c.out) problems.push(`the patched client printed ${JSON.stringify(patched[s].out.slice(0, 200))}, the client ${JSON.stringify(c.out.slice(0, 200))}`);
   const bytes = c.mods.reduce((n, m) => n + m.length, 0);
   console.log(`step ${s}: ${c.ok ? "ran" : "failed"}, ${c.mods.length} modules (${bytes} bytes), state ${c.state[0].length} bytes, patch ${server[s].patch.length} bytes${server[s].revert ? `, revert ${server[s].revert.length}` : ""}: ${problems.length ? "DIFFERENT" : "same"}`);
@@ -100,6 +111,11 @@ for (let s = 0; s < steps.length; s++) {
   if (problems.length) for (const [n, o] of [["client", c], ["patched", patched[s] ?? patched.at(-1)]]) if (o.err.replace(/^\[fut\].*\n/gm, "")) console.log(`  ${n} stderr: ${o.err.trim().slice(0, 600)}`);
   if (problems.length && process.env.DUMP) c.mods.forEach((m, i) => (writeFileSync(`${process.env.DUMP}/s${s}-client${i}.wasm`, m), server[s].mods[i] && writeFileSync(`${process.env.DUMP}/s${s}-server${i}.wasm`, server[s].mods[i])));
   same &&= !problems.length;
+}
+{
+  const other = await createFut({ wasm, noTier: true, verbose: false, heapMB: 48, read: () => null, write: () => {} });
+  const why = await other.applyPatch(server[0].patch, false).then(() => "it applied", (e) => e.message);
+  if (!/heapMB differ/.test(why)) console.log(`an instance with another heap: ${why}`), (same = false);
 }
 console.log(same ? "SAME" : "DIFFERENT");
 process.exit(same ? 0 : 1);

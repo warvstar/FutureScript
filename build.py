@@ -52,6 +52,8 @@ def build(debug=False, wasm=False, tsan=False, threads=False):
     if stale or not out.exists():
         link = (WASM_MT_LINK if threads else WASM_LINK) if wasm else ["-lobjc", "-lcurl"]
         subprocess.run([cxx, *(o for o in opt if o not in ("-mllvm", "-wasm-enable-sjlj")), *(str(o) for _, o in objs), *link, "-o", str(out)], check=True)
+        if wasm:
+            stamp_build(out)
     if kind == "wasm":
         small(objs, cc, shared)
     return out
@@ -82,6 +84,18 @@ def small(objs, cc, shared):
         return
     subprocess.run([str(LLVM), "-O2", *(o for o in WASM_FLAGS if o not in ("-mllvm", "-wasm-enable-sjlj")),
                     *(str(o) for o in hot + [o for _, o in cold]), *WASM_LINK, "-o", str(out)], check=True)
+    stamp_build(out)
+
+
+def stamp_build(path):
+    """A custom section "fut-build": a hash of the module as linked. A patch is tagged with the build that made it, and
+    one made by another build is refused by name (web/fut.js), rather than failing somewhere in its state."""
+    import hashlib
+    b = path.read_bytes()
+    leb = lambda n: bytes([(n >> 7 * i & 0x7f) | (0x80 if n >> 7 * (i + 1) else 0) for i in range(max(1, (n.bit_length() + 6) // 7))])
+    name, text = b"fut-build", hashlib.sha256(b).hexdigest()[:16].encode()
+    body = leb(len(name)) + name + text
+    path.write_bytes(b + b"\0" + leb(len(body)) + body)
 
 
 class Split(type(Path())):

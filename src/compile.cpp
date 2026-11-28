@@ -4747,6 +4747,16 @@ static bool compileInput(CompileJob& j, std::string& err, bool& atEnd) {
   }
   return ok;
 }
+std::string sourcesHash() {  // FNV-1a, 64 bits, over each file's path and text (a patch's tag: what it was compiled from)
+  uint64_t h = 0xcbf29ce484222325ull;
+  auto add = [&](const std::string& s) { for (unsigned char c : s) h = (h ^ c) * 0x100000001b3ull; h = (h ^ 0xff) * 0x100000001b3ull; };
+  for (auto& [f, text] : installed) add(f), add(text);
+  char hex[17];
+  snprintf(hex, sizeof hex, "%016llx", (unsigned long long)h);
+  std::string out = hex;
+  for (auto& [f, text] : installed) out += "\n" + f;
+  return out;
+}
 Compiled compile(const std::string& path, bool reload, bool echo, const std::string* text, bool tests) {
   Locked code(codeMu);  // one compile at a time, whichever isolate asks (tierUp too)
   ImageScope image;     // what it makes, compiled code points at, in every isolate

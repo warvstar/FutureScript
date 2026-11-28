@@ -75,6 +75,13 @@ share: 20 KB): the client keeps the last patch it applied, checks it against the
 base, and applies the delta to it. A patch is then mostly the new module: 1.6 KB for the step that doesn't compile,
 17 to 70 KB for the others (the whole state is 26 to 74 KB). (A stopgap: a patch should say what changed itself.)
 
+**Tags.** A patch is a cached compile: each starts with a tag (`patchTag`, a JSON line) that says what made it: the
+fut.wasm build (a hash of the module, which build.py stamps in a custom section, `fut-build`), the heap size, and tier
+2 and the interpreter being off or on, and what it was compiled from: the paths of its files and a hash of their
+paths and texts (`fut_sources_hash`; none for a compile that failed). An instance whose build or options differ
+refuses the patch, naming what differs, rather than failing somewhere in its state. `sourcesFresh(tag, read)` tells
+a cache whether the files are still those, without compiling. `reloc.mjs` checks both.
+
 ## In-process: compile, patch, apply (split mode)
 
 `createFut({split: true})` (`FUT_SPLIT=1 node web/run.mjs ...`) makes code reach the program only through patches,

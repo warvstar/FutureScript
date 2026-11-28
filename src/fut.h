@@ -555,6 +555,7 @@ struct CompileError : std::runtime_error {  // atEnd: the source ended too early
 };
 // tests: compile `test` blocks into Compiled::tests (otherwise they are skipped)
 Compiled compile(const std::string& path, bool reload, bool echo, const std::string* text = nullptr, bool tests = false);
+std::string sourcesHash();  // the sources of the code running now: 16 hex digits (of each path and text), then each path, a line each
 bool guardCompile(void (*f)(void*), void* ctx, std::string* err = nullptr, bool* atEnd = nullptr);  // f(ctx); false if it failed with a compile error (*err)
 // Undo a failed reload's transaction and restore the previous code.
 void rollbackReload(const std::vector<int>& newVars);

@@ -117,6 +117,28 @@ export function chanPut(ch, state, msg) {
 }
 export const chanGet = (ch) => JSON.parse(new TextDecoder().decode(new Uint8Array(ch.data, 0, Atomics.load(ch.ctl, 1)).slice()));
 
+// A patch's tag (tools/wasm-reloc): what made it, which an instance that applies it must match: { build: fut.wasm's
+// "fut-build" section, heapMB, noTier, interp }, and sources: a hash of the files it was compiled from, and files,
+// their paths ("" and [] if it didn't compile). null if bytes isn't a patch. sourcesFresh(tag, read) tells a cache of
+// patches whether the files still are what it was compiled from (read(path): bytes, or null).
+export function patchTag(bytes) { return readTag(bytes)?.tag ?? null; }
+export function sourcesFresh(tag, read) {
+  if (!tag?.sources) return false;
+  let h = 0xcbf29ce484222325n;  // as src/compile.cpp, sourcesHash: FNV-1a, 64 bits, each byte string then 0xff
+  const add = (b) => { for (const c of [...b, 0xff]) h = ((h ^ BigInt(c)) * 0x100000001b3n) & 0xffffffffffffffffn; };
+  for (const f of tag.files) {
+    const b = read(f);
+    if (!b) return false;
+    add(new TextEncoder().encode(f)), add(b);
+  }
+  return h.toString(16).padStart(16, "0") == tag.sources;
+}
+const TAG = "FUTP1 ";
+function readTag(b) {
+  for (let i = 0; i < TAG.length; i++) if (b[i] != TAG.charCodeAt(i)) return null;
+  const end = b.indexOf(10);
+  return end < 0 ? null : { tag: JSON.parse(new TextDecoder().decode(b.subarray(TAG.length, end))), at: end + 1 };
+}
 export class Restart extends Error {}  // unwinds to the driver, which reruns main()
 export class Exit extends Error { constructor(code) { super("exit " + code), (this.code = code); } }
 export class FutError extends Error { constructor(text) { super(text.split("\n")[0]), (this.text = text); } }  // from apply()
@@ -643,7 +665,7 @@ export async function createFut(opts) {
   const stateNow = () => { const lp = ex.fut_alloc(4); return takeBytes(ex.fut_state(lp), lp); };  // (tools/wasm-reloc)
   // A patch on the wire: the state part as a delta from the patch before it (which the client keeps, checks against
   // the patch's hash of it, and applies the delta to), then the rest (the modules, what the compile returned).
-  function patchEncode(base, full) {
+  function patchEncode(base, full, compiled) {  // compiled: did the compile succeed (its sources go in the tag)
     const at = +cstr(ex.fut_state_sections()).match(/^install (\d+)$/m)[1], b = full.subarray(0, at), out = [];
     const num = (n) => { for (; n >= 128; n = Math.floor(n / 128)) out.push((n & 127) | 128); out.push(n); };
     num(base.length), num(fnv32(base)), num(b.length);
@@ -660,11 +682,17 @@ export async function createFut(opts) {
       literal(i), out.push(1), num(j), num(n), (lit = i += n);
     }
     literal(b.length), out.push(0);
-    const head = Uint8Array.from(out), wire = new Uint8Array(head.length + full.length - at);
-    return wire.set(head), wire.set(full.subarray(at), head.length), wire;
+    const [sources, ...files] = compiled ? cstr(ex.fut_sources_hash()).split("\n") : ["", ""];
+    const tag = enc.encode(TAG + JSON.stringify({ ...ownTag(), sources, files: files.filter(Boolean) }) + "\n");
+    const head = Uint8Array.from(out), wire = new Uint8Array(tag.length + head.length + full.length - at);
+    return wire.set(tag), wire.set(head, tag.length), wire.set(full.subarray(at), tag.length + head.length), wire;
   }
   function patchDecode(wire, base) {
-    let i = 0;
+    const t = readTag(wire);
+    if (!t) throw new Error("not a fut patch, or one an older fut made: make it again");
+    const own = ownTag(), diff = Object.keys(own).filter((k) => t.tag[k] !== own[k] && !(k == "build" && (!t.tag.build || !own.build)));
+    if (diff.length) throw new Error(`this patch was made by ${tagText(t.tag)}, and this instance is ${tagText(own)} (${diff.join(", ")} differ): make it again with this fut.wasm and these options`);
+    let i = t.at;
     const num = () => { let n = 0; for (let m = 1; ; m *= 128) { const c = wire[i++]; n += (c & 127) * m; if (c < 128) return n; } };
     const len = num(), h = num(), b = new Uint8Array(num());
     if (len != base.length || h != fnv32(base)) throw new Error("this patch follows another than the one this client applied last: apply every patch, in order (and start as the server did: the same fut.wasm and options)");
@@ -675,6 +703,10 @@ export async function createFut(opts) {
     const full = new Uint8Array(b.length + wire.length - i);
     return full.set(b), full.set(wire.subarray(i), b.length), full;
   }
+  // What a patch's tag says of the instance that made it (patchTag), and of this one
+  let buildId = "";
+  const ownTag = () => ({ build: buildId, heapMB: opts.heapMB || 0, noTier: !!opts.noTier, interp: !!opts.interp });
+  const tagText = (t) => `fut.wasm ${t.build || "(unstamped)"} with ${t.heapMB ? "a " + t.heapMB + " MB" : "the default"} heap${t.noTier ? ", no tier 2" : ", tier 2"}${t.interp ? ", interpreting" : ""}`;
   const fnv32 = (x) => { let h = 2166136261; for (const c of x) h = Math.imul(h ^ c, 16777619); return h >>> 0; };
   const withBytes = (b, f) => { const p = ex.fut_alloc(b.length); u8().set(b, p); try { return f(p); } finally { ex.fut_free(p); } };
   // A client without sources (tools/wasm-reloc): what it runs comes as patches (fut.patchArrived), each in the place
@@ -896,6 +928,7 @@ export async function createFut(opts) {
     }),
   };
   const wasmMod = opts.wasm instanceof WebAssembly.Module ? opts.wasm : await WebAssembly.compile(opts.wasm);
+  buildId = dec.decode(WebAssembly.Module.customSections(wasmMod, "fut-build")[0] ?? new ArrayBuffer(0));  // (build.py stamps it)
   // fut-mt.wasm: one memory, shared by every thread's instance; a thread asks for another (wasi thread-spawn)
   const memImp = opts.thread ? null : opts.wasm instanceof WebAssembly.Module ? opts.memoryLimits : memoryImport(opts.wasm);
   if (opts.thread) mem = opts.thread.memory, (shared = true);
@@ -969,7 +1002,7 @@ export async function createFut(opts) {
     async patch(file, modules = true) {  // modules false: patches name modules by key only (opts.moduleByKey)
       if (!patching) ex.fut_patch_record(modules ? 1 : 0), (patching = startState);
       if (file) path = file;
-      const c = await load(!file), lp = ex.fut_alloc(4), full = takeBytes(ex.fut_patch(lp, c), lp), bytes = patchEncode(patching, full);
+      const c = await load(!file), lp = ex.fut_alloc(4), full = takeBytes(ex.fut_patch(lp, c), lp), bytes = patchEncode(patching, full, !!c);
       if (c) ex.fut_retire(c);
       return (patching = full), { bytes, ok: !!c };
     },
@@ -980,7 +1013,7 @@ export async function createFut(opts) {
     async replPatch(src) {
       if (!patching) ex.fut_patch_record(1), (patching = startState);
       const st = await compileWith(() => withStr(src, (p) => withStr("<repl>", (n) => ex.fut_compile(n, 0, 1, p))));
-      const lp = ex.fut_alloc(4), full = takeBytes(ex.fut_patch(lp, st > 0 ? st : 0), lp), bytes = patchEncode(patching, full);
+      const lp = ex.fut_alloc(4), full = takeBytes(ex.fut_patch(lp, st > 0 ? st : 0), lp), bytes = patchEncode(patching, full, false);
       if (st > 0) ex.fut_retire(st);
       return (patching = full), { bytes, status: st, error: st == -1 ? cstr(ex.fut_info(2)) : "" };
     },
@@ -989,14 +1022,14 @@ export async function createFut(opts) {
       if (!patching) ex.fut_patch_record(modules ? 1 : 0), (patching = startState);
       withStr("", (p) => ex.fut_tests_begin(json ? 1 : 0, p));
       const st = await compileWith(() => withStr((path = file), (p) => ex.fut_compile(p, 0, 0, 0, 1)));
-      const lp = ex.fut_alloc(4), full = takeBytes(ex.fut_patch(lp, st > 0 ? st : 0), lp), bytes = patchEncode(patching, full);
+      const lp = ex.fut_alloc(4), full = takeBytes(ex.fut_patch(lp, st > 0 ? st : 0), lp), bytes = patchEncode(patching, full, st > 0);
       if (st > 0) ex.fut_retire(st);
       return (patching = full), { bytes, status: st };
     },
     apiCheck: (json) => withStr(path, (p) => ex.fut_api(json ? 1 : 0, p)),  // (opts.split's compiler, after testPatch)
     // The client's reload failed (after patch()): the patch that brings back the code it replaced
     revertPatch() {
-      const lp = ex.fut_alloc(4), full = takeBytes(ex.fut_revert_patch(lp), lp), bytes = patchEncode(patching, full);
+      const lp = ex.fut_alloc(4), full = takeBytes(ex.fut_revert_patch(lp), lp), bytes = patchEncode(patching, full, true);
       return (patching = full), bytes;
     },
     // A client: apply a patch from patch() and run its top level if run, as step() does: did it run? If a reload

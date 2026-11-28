@@ -889,6 +889,7 @@ EXPORT(fut_info) const char* futInfo(int what) {
   return text.c_str();
 }
 EXPORT(fut_main_changed) int futMainChanged() { return last.mainChanged; }
+EXPORT(fut_sources_hash) const char* futSourcesHash() { static std::string h; Locked code(codeMu); return (h = sourcesHash()).c_str(); }
 EXPORT(fut_fn) int futFn(const char* nm) {  // a top-level fn of no arguments: its stub, else 0
   int s = symFind(nm);
   Global* g = s < 0 ? nullptr : fnNamed(s);
