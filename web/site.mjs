@@ -10,7 +10,8 @@
 // to the same path. In the page, the root is /app and std is /std: ui.load("data/x.json") stays relative to the page.
 // The page's first view is prerendered into index.html (--no-prerender: not), so it shows before fut.wasm has loaded.
 // --patches: the site has no sources. In place of files.json it has patch.bin, the program compiled here
-// (tools/wasm-reloc), which the page applies and runs; fut.wasm is then build/fut.wasm, the build that made it.
+// (tools/wasm-reloc), which the page applies and runs; fut.wasm is then build/fut-run.wasm, the runtime without the
+// compiler (830 KB), which applies what build/fut.wasm compiled.
 import { copyFileSync, cpSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -95,7 +96,8 @@ if (patches) {  // the program compiled by an instance as the page's will start 
   });
   const { bytes, ok } = await server.patch(main);
   if (!ok) die(`${rest[0]} did not compile:\n${errs.join("")}`);
-  copyFileSync(shipped, join(out, "fut.wasm")), writeFileSync(join(out, "patch.bin"), bytes);
+  // the page applies the patch and compiles nothing: fut-run.wasm, fut.wasm without the compiler (tools/wasm-reloc)
+  copyFileSync(join(repo, "build", "fut-run.wasm"), join(out, "fut.wasm")), writeFileSync(join(out, "patch.bin"), bytes);
 } else copyFileSync(wasmFile, join(out, "fut.wasm")), writeFileSync(join(out, "files.json"), JSON.stringify(files));
 for (const m of modules) {
   const at = local(m);

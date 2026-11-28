@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Hot reload for a page that has no sources: node web/patch-serve.mjs app.fut [port]  then open http://localhost:8000/
 //
-// The page gets fut.js and fut.wasm, but never a .fut file. For each page that connects, the server keeps an
-// instance of fut that mirrors it: that instance compiles the program and sends the page a patch (what the compile
+// The page gets fut.js and fut.wasm (build/fut-run.wasm, which has no compiler), but never a .fut file. For each page
+// that connects, the server keeps an instance of fut that mirrors it: that instance compiles the program and sends the page a patch (what the compile
 // changed: tools/wasm-reloc), and compiles again and sends the next patch whenever a source changes. The page
 // applies each in place of a compile, and reloads as if it had compiled it. When a reload fails on the page, it asks
 // for the patch that brings back the old code (/revert). Each page has an instance of its own, as each page's
@@ -28,8 +28,9 @@ const local = (p) => {  // where a page path (/app/..., /std/...) is here
   return at && (inside(at, root) || inside(at, std)) ? at : null;
 };
 const source = (p) => /(\.fut|(^|\/)fut\.pkg)$/.test(p);
-// The page and the server must run the same build: the patches' addresses and indices are its
-const wasmFile = join(repo, "build", "fut.wasm"), wasm = await WebAssembly.compile(readFileSync(wasmFile));
+// The server compiles with fut.wasm; the page, which only applies patches, gets fut-run.wasm (fut.wasm without the
+// compiler: the same runtime, which is what a patch depends on: tools/wasm-reloc)
+const wasm = await WebAssembly.compile(readFileSync(join(repo, "build", "fut.wasm"))), wasmFile = join(repo, "build", "fut-run.wasm");
 const dec = new TextDecoder();
 
 const sessions = new Map();
