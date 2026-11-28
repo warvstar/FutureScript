@@ -7,6 +7,10 @@
 //   module(bytes): the WebAssembly.Module for a module the compiler emitted (default: compile it; a Cloudflare Worker,
 //     which can't compile code, finds the one compiled ahead of time -- web/worker.mjs)
 //   noTier: bool -- no tier 2, so nothing compiles once the program has loaded
+//   split: bool -- compile in a second instance, which makes a patch of each compile (tools/wasm-reloc), and only
+//     apply patches in this one, as a client without sources does: one way for code to change, local or remote.
+//     Programs and reloads (run, start, compile, step); the REPL, `fut test`, api and map still compile here. No
+//     tier 2 (it would compile here). Not with threads.
 //   interp: bool -- compile nothing at all: fut.wasm interprets the code it compiles (src/interp.cpp), for one static
 //     Worker that runs any program; tryModule: tryCallBytes() as a WebAssembly.Module (compiled from them if absent)
 //   fetch(url, init): the platform's fetch, for fut's fetch() and fetchAll() (default: globalThis.fetch)
@@ -142,6 +146,13 @@ function memoryImport(bytes) {
 
 export async function createFut(opts) {
   const enc = new TextEncoder(), dec = new TextDecoder();
+  // opts.split: the instance that compiles (its stderr, apart from [fut] lines, comes out with its patch)
+  let compiler = null, compilerErr = [];
+  if (opts.split) {
+    compiler = await createFut({ ...opts, split: false, noTier: true, verbose: false, dump: undefined, exit: undefined,
+      write: (fd, b) => fd == 2 && compilerErr.push(dec.decode(b)) });
+    opts = { ...opts, noTier: true, revertPatch: () => compiler.revertPatch() };
+  }
   const tag = new WebAssembly.Tag({ parameters: ["i64"] });
   let ex, mem, table, spG, held = new Uint8Array(0);
   let u8v, dvv;  // views of the memory, made again when it grows (a new buffer)
@@ -579,9 +590,17 @@ export async function createFut(opts) {
     } finally { if (stopped) ex.fut_isolates_verdict(1); }
   }
   async function evalRepl(more) {  // compile and run replBuf, unless it is unfinished and `more` may follow
-    const s = await compileStopped(() => withStr(replBuf, (p) => withStr("<repl>", (n) => ex.fut_compile(n, 0, 1, p))));
+    let s, unfinished = () => cstr(ex.fut_info(2));
+    if (compiler) {  // opts.split: the compiler's patch (its status: as fut_compile's), applied here
+      compilerErr.length = 0;
+      const r = await compiler.replPatch(replBuf), text = compilerErr.join("").replace(/^\[fut\].*\n/gm, "");
+      const full = (lastPatch = patchDecode(r.bytes, lastPatch)), c = withBytes(full, (b) => ex.fut_patch_apply(b, full.length));
+      patched = true, await loadPatchModules();
+      if (text) write(2, text);
+      (s = r.status > 0 ? c : r.status), (unfinished = () => r.error);
+    } else s = await compileStopped(() => withStr(replBuf, (p) => withStr("<repl>", (n) => ex.fut_compile(n, 0, 1, p))));
     if (s == -1 && more) return;
-    if (s == -1) write(2, cstr(ex.fut_info(2)) + "\n");
+    if (s == -1) write(2, unfinished() + "\n");
     if (s > 0) {
       try { await call(s); } catch (e) { if (e instanceof Restart || e instanceof Exit) throw e; report(e); }
       ex.fut_retire(s);
@@ -666,11 +685,19 @@ export async function createFut(opts) {
   }).filter(isModule))];
   async function loadPatchModules() { for (const lib of externModules()) if (!modules.has(lib)) await loadModule(lib); }
   async function load(reload) {
-    const t0 = performance.now(), s = patchedMode ? applyNext() : await compileWith(() => withStr(path, (p) => ex.fut_compile(p, reload, 0, 0)));
+    const t0 = performance.now();
+    if (compiler) {  // opts.split: the compiler's patch, as if it had come from a server
+      compilerErr.length = 0;
+      const { bytes, ok } = await compiler.patch(reload ? null : path), text = compilerErr.join("").replace(/^\[fut\].*\n/gm, "");
+      if (ok && text) write(2, text);
+      patchedMode = true, patchInbox.push({ bytes, error: ok ? "" : text.trim() || "the program doesn't compile" });
+    }
+    if (patchedMode) await refreshModules();  // (JavaScript modules whose files changed)
+    const s = patchedMode ? applyNext() : await compileWith(() => withStr(path, (p) => ex.fut_compile(p, reload, 0, 0)));
     if (!s) return 0;
     if (patchedMode) await loadPatchModules();
     mainChanged = !!ex.fut_main_changed();
-    opts.files?.(cstr(ex.fut_info(1)).split("\n").filter(Boolean));
+    if (!patchedMode) opts.files?.(cstr(ex.fut_info(1)).split("\n").filter(Boolean));  // (opts.split: the compiler says)
     if (reload) write(2, `[fut] ${cstr(ex.fut_info(0))} (${(performance.now() - t0).toFixed(2)} ms, ${ex.fut_live() >> 10} KB code)\n`);
     return s;
   }
@@ -922,6 +949,15 @@ export async function createFut(opts) {
     },
     // The modules the code binds externs from ("js:/std/ui/dom.js", ...): a client loads them as it applies a patch
     externModules,
+    // opts.split's compiler: compile REPL input (as evalRepl does) and make a patch of it: {bytes, status: what
+    // fut_compile returned (-1: the input is unfinished, and error says why)}
+    async replPatch(src) {
+      if (!patching) ex.fut_patch_record(), (patching = new Uint8Array());
+      const st = await compileWith(() => withStr(src, (p) => withStr("<repl>", (n) => ex.fut_compile(n, 0, 1, p))));
+      const lp = ex.fut_alloc(4), full = takeBytes(ex.fut_patch(lp, st > 0 ? st : 0), lp), bytes = patchEncode(patching, full);
+      if (st > 0) ex.fut_retire(st);
+      return (patching = full), { bytes, status: st, error: st == -1 ? cstr(ex.fut_info(2)) : "" };
+    },
     // The client's reload failed (after patch()): the patch that brings back the code it replaced
     revertPatch() {
       const lp = ex.fut_alloc(4), full = takeBytes(ex.fut_revert_patch(lp), lp), bytes = patchEncode(patching, full);

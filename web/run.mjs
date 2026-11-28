@@ -54,6 +54,7 @@ const fut = await createFut({
     interp: !!process.env.FUT_INTERP,  // FUT_INTERP=1: interpret the compiled code (as a static Cloudflare Worker would)
   }),
   wasm: readFileSync(wasmPath),
+  split: !!process.env.FUT_SPLIT,  // FUT_SPLIT=1: a second instance compiles, and this one applies its patches (fut.js)
   exit: (code) => process.exit(code),
   files: (f) => ((watched = f), rewatch()),
   pending,

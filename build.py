@@ -84,11 +84,17 @@ def small(objs, cc, shared):
                     *(str(o) for o in hot + [o for _, o in cold]), *WASM_LINK, "-o", str(out)], check=True)
 
 
+class Split(type(Path())):
+    """fut.wasm, run split (FUT_SPLIT, web/fut.js): one instance compiles each change into a patch, and the program's
+    instance only applies patches, as a client without sources does (tools/wasm-reloc)."""
+    split = True
+
+
 def runner(exe):
     """The command that runs a fut program: the native binary, or the WebAssembly build under Node."""
     if exe.suffix != ".wasm":
         return [str(exe)]
-    return ["env", f"FUT_WASM={exe}", "node", str(ROOT / "web" / "run.mjs")]
+    return ["env", f"FUT_WASM={exe}", *(["FUT_SPLIT=1"] if getattr(exe, "split", False) else []), "node", str(ROOT / "web" / "run.mjs")]
 
 
 def test(exe, only=()):
@@ -99,7 +105,7 @@ def test(exe, only=()):
     `only` keeps the jobs whose name contains any of its words."""
     shutil.rmtree(ROOT / "build" / "hot", ignore_errors=True)
 
-    def program(t):
+    def program(t, exe=exe):
         src = t.read_text()
         if exe.suffix == ".wasm" and "// native only" in src:  # e.g. the host builtins (exec, files), which wasm lacks yet
             return t.name + " (native only)", True, ""
@@ -123,9 +129,11 @@ def test(exe, only=()):
         last = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "no output"
         return f"{where}/{t.name} ({last})", r.returncode == 0, (r.stdout + r.stderr).strip().replace("\n", "\n  ")
 
-    def check(name, fn):
+    def check(name, fn, exe=exe):
         ok, detail = fn(exe)
         return name, ok, detail
+
+    split = Split(exe) if exe.name == "fut.wasm" else None  # the test programs and hot reloads again, through patches
 
     jobs = ([("hot reload: " + n, lambda n=n, f=f: check("hot reload: " + n, f)) for n, f in HOT_TESTS]  # the slowest (they sleep) start first
             + [(t.name, lambda t=t: program(t)) for t in sorted((ROOT / "tests").glob("*.fut"))]
@@ -136,15 +144,18 @@ def test(exe, only=()):
             + [("examples/" + t.name, lambda t=t: spec(t, "examples")) for t in sorted((ROOT / "examples").glob("*.fut"))
                if 'test "' in t.read_text() and not (exe.suffix == ".wasm" and t.name in NATIVE_SPECS)]  # examples with test blocks
             + [(n, lambda n=n, f=f: check(n, f)) for n, f in RUNNER_TESTS if exe.suffix != ".wasm" or f not in (runner_lsp, runner_refs)]
-            + (isolateJobs(exe, 4) if exe == OUT else []))  # the plain native build: wasm runs one isolate (docs/isolates.md,
+            + (isolateJobs(exe, 4) if exe == OUT else [])
+            + ([("split: hot reload: " + n, lambda n=n, f=f: check("split: hot reload: " + n, f, split)) for n, f in HOT_TESTS]
+               + [("split: " + t.name, lambda t=t: ("split: " + t.name, *program(t, split)[1:])) for t in sorted((ROOT / "tests").glob("*.fut"))]
+               if split else []))  # the plain native build: wasm runs one isolate (docs/isolates.md,
     # phase 5), and the sanitizer builds are slow enough that more load makes timed tests (expect grows) flaky
     jobs = [job for name, job in jobs if not only or any(w in name for w in only)]
     start = time.time()
     with ThreadPoolExecutor(os.cpu_count() or 8) as ex:
         results = list(ex.map(lambda job: job(), jobs))
-    hot = {"hot reload: " + n: f for n, f in HOT_TESTS}
+    hot = {"hot reload: " + n: (f, exe) for n, f in HOT_TESTS} | ({"split: hot reload: " + n: (f, split) for n, f in HOT_TESTS} if split else {})
     retried = [name for name, ok, _ in results if not ok and name in hot]
-    results = [check(name, hot[name]) if name in retried else (name, ok, detail) for name, ok, detail in results]
+    results = [check(name, *hot[name]) if name in retried else (name, ok, detail) for name, ok, detail in results]
     failed = 0
     for name, ok, detail in results:
         print(f"{'ok  ' if ok else 'FAIL'} {name}")

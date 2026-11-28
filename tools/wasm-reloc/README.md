@@ -74,6 +74,15 @@ from nothing): the client keeps the last patch it applied, checks it against the
 base, and applies the delta to it. A patch is then mostly the new module: 1.6 KB for the step that doesn't compile,
 17 to 68 KB for the others (the whole state is 26 to 72 KB). (A stopgap: a patch should say what changed itself.)
 
+## In-process: compile, patch, apply (split mode)
+
+`createFut({split: true})` (`FUT_SPLIT=1 node web/run.mjs ...`) makes code reach the program only through patches,
+in one process: a second instance compiles each load, reload and REPL input (`fut.patch`, `fut.replPatch`) and the
+program's instance applies the patch, as a client without sources does, with the compiler's errors and the revert
+patch for a failed reload. JavaScript modules a patch binds load (and reload, when their files change) in the
+program's instance. `python3 build.py test --wasm` runs the test programs and the hot reload tests again this way
+(the `split:` jobs). Not yet split: `fut test`, api and map (they compile in the instance), and tier 2, which is off.
+
 ## Step 4, first part: the function table is the client's
 
 A patch names table slots by the server's numbers, and the client gives each its own (`slotIn`, `src/wasm.cpp`): the
