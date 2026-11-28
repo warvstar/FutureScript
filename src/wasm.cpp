@@ -645,6 +645,8 @@ static void jitState(StateIO& io) {  // the function table's bookkeeping: its si
   }
   uint64_t made = cellsMade;
   io.raw(made), cellsMade = made;
+  // what each host function index names: a client's host binds it when it is first called (fut.js, externResolve)
+  io.each(externNames, [&](std::string& n) { io.str(n); });
 }
 static void stateWalk(StateIO& io) {
   symbolsState(io), globalsState(io), imageState(io), typesState(io), effectsState(io), expectsState(io);

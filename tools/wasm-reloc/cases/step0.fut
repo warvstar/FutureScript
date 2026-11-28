@@ -1,3 +1,5 @@
+extern fn hypot(num, num): num
+extern fn clientTriple(num): num
 enum Shape { Circle(r: num), Square(s: num) }
 class Item {
   var name: str
@@ -49,4 +51,4 @@ for k in 0..200 { m["k{k}"] = k }
 fn setq(o) { o.qq = 1 }
 for b in bags { setq(b) }
 fn report(s) { print(s) return s }
-var v0 = report("s0 {area(Shape.Circle(1))} {g1} {w} {left} {len(bags)}")
+var v0 = report("s0 {hypot(3, 4)} {clientTriple(5)} {area(Shape.Circle(1))} {g1} {w} {left} {len(bags)}")

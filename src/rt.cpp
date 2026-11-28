@@ -151,8 +151,8 @@ void symbolsState(StateIO& io) {  // names in id order (a client interns the new
   if (io.loading && (u32)nnames.load() != n) stateFail("the client has symbols the server lacks");
 }
 extern bool stepsOn;
-size_t ffiThunks();
-void globalsState(StateIO& io) {  // globals (and each Fn or class one's value), constants, inline caches, ...
+static void externsState(StateIO& io);
+void globalsState(StateIO& io) {  // globals (and the value of each that holds its fn or class), constants, inline caches, ...
   io.section("globals");
   u32 n = (u32)globals.size();
   int next = nextGlobal;
@@ -164,7 +164,9 @@ void globalsState(StateIO& io) {  // globals (and each Fn or class one's value),
   for (u32 i = 0; i < n; i++) {
     Global& g = globals[i];
     io.raw(g.slot), io.raw(g.cell), io.raw(g.kind), io.raw(g.stub), io.raw(g.o), io.raw(g.inited), io.raw(g.type), io.raw(g.typeSite);
-    if (g.slot >= 0 && g.o && (g.kind == 'f' || g.kind == 'c')) io.raw(vm->globals[g.slot]);
+    bool bound = g.slot >= 0 && g.o && vm->globals[g.slot] == box(g.o);  // a fn's, extern's or class's (globalObj)
+    io.raw(bound);
+    if (bound && io.loading) vm->globals[g.slot] = box(g.o);
   }
   io.section("consts");
   io.pods(consts);
@@ -183,9 +185,8 @@ void globalsState(StateIO& io) {  // globals (and each Fn or class one's value),
     }
   }
   io.section("misc");
-  uint64_t ext = ffiThunks();
-  io.raw(classCount), io.str(mainFile), io.raw(stepsOn), io.raw(ext);
-  if (io.loading && ext != ffiThunks()) stateFail("extern fns are not in patches yet");
+  io.raw(classCount), io.str(mainFile), io.raw(stepsOn);
+  externsState(io);
 }
 VM* vmNew() {
 #if __wasm__
@@ -859,7 +860,20 @@ char ffiCheck(Ext* e, int i, V v) {
 void ffiStub(Ext* e) { ERR("@host %s", e->stub); }
 static Ext extArena[4096];
 static size_t extUsed;
-size_t ffiThunks() { return extUsed; }
+static void externsState(StateIO& io) {  // each extern fn's record, which its thunk's code points at
+  io.section("externs");
+  uint64_t n = extUsed;
+  io.raw(n);
+  if (n > std::size(extArena)) stateFail("too many extern fns for a patch");
+  for (size_t i = 0; i < n; i++) {
+    Ext& e = extArena[i];
+    std::string stub = e.stub ? e.stub : "";
+    bool has = e.stub;
+    io.raw(e.fn), io.raw(e.n), io.raw(e.sym), io.raw(e.ret), io.raw(e.sig), io.raw(has), io.str(stub);
+    if (io.loading && i >= extUsed) e.stub = has ? strdup(stub.c_str()) : nullptr;
+  }
+  extUsed = n;
+}
 u32* ffiThunk(void* fn, const std::string& sig, char ret, int sym, const std::string& stub) {
   static std::unordered_map<std::string, u32*> made;  // one per function and signature, kept across reloads
   u32*& t = made[sig + ret + symName(sym) + std::to_string((uintptr_t)fn) + stub];

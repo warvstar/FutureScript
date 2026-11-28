@@ -278,11 +278,15 @@ export async function createFut(opts) {
     const o = lib ? libObject(lib) : globalThis, f = lib ? o?.[name]?.bind?.(o) : o[name];
     return typeof f == "function" ? f : null;
   };
+  // An instance that makes patches (tools/wasm-reloc) runs none of the code: an extern its host lacks, or a module's
+  // that it can't load, binds to a stand-in, at the index a client's host would give it (which binds it by name).
+  const standIn = () => { throw new Error("an extern called on an instance that makes patches"); };
   async function loadModule(lib) {
     const at = lib.indexOf(":"), kind = lib.slice(0, at), file = lib.slice(at + 1), stamp = opts.stamp?.(file), old = modules.get(lib);
     try {
       let exports;
-      if (proxied(lib)) {  // the page loads it; here, a stand-in for each function it exports
+      if (patching) exports = new Proxy({}, { get: () => standIn });
+      else if (proxied(lib)) {  // the page loads it; here, a stand-in for each function it exports
         exports = {};
         const got = mainCall({ op: "load", lib, stamp });
         for (const name of got.names) exports[name] = { lib, name, fresh: got.fresh.includes(name), freshList: got.lists.includes(name) };
@@ -342,11 +346,11 @@ export async function createFut(opts) {
     const builtin = !lib && (libc[name] ?? Math[name]);
     if (builtin) return put(builtin);
     // the main thread's: what proxy says goes there, and what only it has (document, alert)
-    if (proxyMode == "all" || (proxyMode == "declared" && !lookupGlobal(lib, name))) {
+    if (!patching && (proxyMode == "all" || (proxyMode == "declared" && !lookupGlobal(lib, name)))) {
       const has = mainCall({ op: "has", lib, name });
       if (has) return put({ lib, name });
     }
-    const f = lookupGlobal(lib, name);
+    const f = lookupGlobal(lib, name) ?? (patching && standIn);
     return f ? put(f) : lib && !libObject(lib) ? -2 : -1;
   }
   // A host function another thread's host bound (its compile ran there): bound here at the same index, by name.

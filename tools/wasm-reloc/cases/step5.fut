@@ -1,3 +1,6 @@
+extern fn hypot(num, num): num
+extern fn clientTriple(num): num
+extern fn atoi(str): int
 enum Shape { Circle(r: num), Square(s: num) }
 class Item {
   var name: str
@@ -210,9 +213,9 @@ for k in 0..200 { m["k{k}"] = k }
 fn setq(o) { o.qq = 1 }
 for b in bags { setq(b) }
 fn report(s) { print(s) return s }
-var v0 = report("s0 {area(Shape.Circle(1))} {g1} {w} {left} {len(bags)}")
+var v0 = report("s0 {hypot(3, 4)} {clientTriple(5)} {area(Shape.Circle(1))} {g1} {w} {left} {len(bags)}")
 var v1 = report("s1 {go()}")
 var v2 = report("s2 {go()} {last}")
 var v3 = report("s3 {f149(2)} {go()}")
-var v4 = report("s4 {greet({name: "bo", age: nil})} {runWork()} {go()} {m["k7"]}")
+var v4 = report("s4 {atoi("12") + 1} {greet({name: "bo", age: nil})} {runWork()} {go()} {m["k7"]}")
 fn broken( { return 1 }

@@ -43,7 +43,10 @@ async function side(kind, other) {
     else if (kind == "server") {
       ({ bytes: cur.patch, ok: cur.ok } = await fut.patch(file));
       if (cur.ok && !other[i].ok) cur.revert = fut.revertPatch();  // it compiled, and failed when the client ran it
-    } else cur.ok = await fut.applyPatch(other[i].patch, true, () => other[i].revert ?? Promise.reject(new Error("no revert patch")));
+    } else {
+      try { cur.ok = await fut.applyPatch(other[i].patch, true, () => other[i].revert ?? Promise.reject(new Error("no revert patch: the client's reload didn't fail"))); }
+      catch (e) { cur.ok = false, (cur.err += `${e.message}\n`), (cur.state = state(fut)); break; }
+    }
     cur.state = state(fut);
   }
   return result;
@@ -61,21 +64,28 @@ function stateDiff([a, as], [b, bs]) {  // "" if the same, else the sections tha
 }
 const sameMods = (a, b) => a.length == b.length && a.every((m, i) => m.length == b[i].length && m.every((x, j) => x == b[i][j]));
 
-const client = await side("client"), server = await side("server", client), patched = await side("patched", server);
+// An extern only the clients' host has (the server binds a stand-in, and the patched client binds it by name)
+const clientTriple = (x) => x * 3;
+globalThis.clientTriple = clientTriple;
+const client = await side("client");
+delete globalThis.clientTriple;
+const server = await side("server", client);
+globalThis.clientTriple = clientTriple;
+const patched = await side("patched", server);
 let same = true;
 for (let s = 0; s < steps.length; s++) {
   const c = client[s], problems = [];
-  for (const [name, o] of [["server", server[s]], ["patched", patched[s]]]) {
+  for (const [name, o] of [["server", server[s]], ["patched", patched[s] ?? { ok: false, mods: [], out: "", err: "", state: [new Uint8Array(), []] }]]) {
     if (name == "patched" && o.ok != c.ok) problems.push(`${name} ${o.ok ? "ran" : "failed"}, the client ${c.ok ? "ran" : "failed"}`);
     if (!sameMods(o.mods, c.mods)) problems.push(`${name}'s modules differ`);
     const d = stateDiff(o.state, c.state);
     if (d) problems.push(`${name}'s state differs: ${d}`);
   }
-  if (patched[s].out != c.out) problems.push(`the patched client printed ${JSON.stringify(patched[s].out.slice(0, 200))}, the client ${JSON.stringify(c.out.slice(0, 200))}`);
+  if (patched[s] && patched[s].out != c.out) problems.push(`the patched client printed ${JSON.stringify(patched[s].out.slice(0, 200))}, the client ${JSON.stringify(c.out.slice(0, 200))}`);
   const bytes = c.mods.reduce((n, m) => n + m.length, 0);
   console.log(`step ${s}: ${c.ok ? "ran" : "failed"}, ${c.mods.length} modules (${bytes} bytes), state ${c.state[0].length} bytes, patch ${server[s].patch.length} bytes${server[s].revert ? `, revert ${server[s].revert.length}` : ""}: ${problems.length ? "DIFFERENT" : "same"}`);
   for (const p of problems) console.log("  " + p);
-  if (problems.length) for (const [n, o] of [["client", c], ["patched", patched[s]]]) if (o.err.replace(/^\[fut\].*\n/gm, "")) console.log(`  ${n} stderr: ${o.err.trim().slice(0, 600)}`);
+  if (problems.length) for (const [n, o] of [["client", c], ["patched", patched[s] ?? patched.at(-1)]]) if (o.err.replace(/^\[fut\].*\n/gm, "")) console.log(`  ${n} stderr: ${o.err.trim().slice(0, 600)}`);
   if (problems.length && process.env.DUMP) c.mods.forEach((m, i) => (writeFileSync(`${process.env.DUMP}/s${s}-client${i}.wasm`, m), server[s].mods[i] && writeFileSync(`${process.env.DUMP}/s${s}-server${i}.wasm`, server[s].mods[i])));
   same &&= !problems.length;
 }

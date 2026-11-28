@@ -49,7 +49,7 @@ new symbol gets the server's id, each new image object lands at the server's add
 objects it lacks, by kind), the function table grows to the same size. Otherwise it stops (`stateFail`).
 
 Loading does what the compile did to state the program shares: new globals start nil in every isolate's block, and
-each fn or class global gets its value; new inline caches start empty, and all are emptied when the server's
+each that holds its own fn, extern or class object gets it; new inline caches start empty, and all are emptied when the server's
 `clearICs` ran; a class gets the server's methods and declared fields, and its layout gets those fields added (not
 replaced); cells of bodies the server replaced are set.
 
@@ -72,6 +72,13 @@ from, and applies the delta to it. The client's saved state is the server's, as 
 table needs delta code of its own. A patch is then mostly the new module: 1.5 KB for the step that doesn't compile,
 16 to 65 KB for the others (the whole state is 26 to 72 KB).
 
+**Extern fns.** An extern's index is the host's (fut.js binds it as the compiler asks), and its thunk's code points at
+a record (`Ext`) of it. The records and what each index names are state, in the patch. A patched client's host binds
+an index by name when it is first called, as a thread whose host didn't compile does (`externResolve`). An instance
+that makes patches runs none of the code, so an extern its host lacks (a DOM function, on a server), or a module's it
+can't load, binds to a stand-in, at the index a client's host would give it. The cases call a C library stand-in
+(`hypot`), a function only the clients' host has, and one added in a reload.
+
 Patches form a chain: each is made from the state after the one before, and a client must apply them all, in order.
 The server must also do what the client does to state between compiles: retire each top level (`fut.patch` does),
 and, when the client says a reload failed, make the revert patch before the next one.
@@ -80,7 +87,5 @@ client a symbol the server lacks.
 
 Not yet in patches:
 
-- **Extern fns**: their indices come from the host's module list as the compiler binds them. Applying a patch with
-  externs stops.
 - Threads (fut-mt.wasm), the interpreter (`interp`), tier 2, the live REPL, and `fut test`.
 - The client is fut.wasm, which has the compiler, though it never runs it. A runtime without it is a separate build.
