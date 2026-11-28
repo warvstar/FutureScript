@@ -4827,7 +4827,7 @@ std::vector<CompileDiagnostic> compileDiagnostics(const std::string& path, Compi
   }
   return out;
 }
-static bool revertReload(const std::vector<int>& newVars, std::string* err) {
+bool revertReload(const std::vector<int>& newVars, std::string* err) {
   for (int v : newVars) global(v).inited = false;  // if they come back, they are initialized then
   Sources to = replaced;
   if (to.empty()) return *err = "nothing to go back to", false;

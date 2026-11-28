@@ -698,6 +698,23 @@ EXPORT(fut_patch_apply) u32 futPatchApply(const uint8_t* p, u32 len) {
   return c.chunk;
 }
 
+// A server: the client's reload failed (its top level or reload() raised). The patch that brings the old code back,
+// made as rollbackReload does, by compiling the previous sources again; the client puts back the data itself.
+EXPORT(fut_revert_patch) const uint8_t* futRevertPatch(u32* len) {
+  Locked code(codeMu);
+  std::string err;
+  if (!revertReload(last.newVars, &err)) fprintf(stderr, "[fut] the previous code did not compile again: %s\n", err.c_str());
+  PatchInfo c{0, false, "", {}};
+  saved = {}, patchWalk(saved, c), installs.clear(), *len = (u32)saved.b.size();
+  return saved.b.data();
+}
+// A client: its reload failed. The data as it was before (txnAbort), then the old code (the server's revert patch).
+EXPORT(fut_patch_revert) void futPatchRevert(const uint8_t* p, u32 len) {
+  txnAbort();
+  futPatchApply(p, len);
+  fputs("[fut] reload rolled back: the program's data and code are as they were before it\n", stderr);
+}
+
 // ---------------- the host's entry points ----------------
 static TLS std::string text;  // what the last string-returning export returned
 EXPORT(fut_std) void futStd(const char* dir) { stdRoot = canonicalPath(dir); }  // the host says where std/ is

@@ -56,21 +56,27 @@ replaced); cells of bodies the server replaced are set.
 `reloc.mjs` checks a third instance, the patched client, which has no sources: at every step its state, its modules
 and what it prints must be the compiling client's. The cases add and patch functions, methods, closures, classes, an
 enum, an effect and its handler, a named type, a shared var, contracts and maps, and have a step that doesn't compile
-(it changes state too: symbols, type and site tables and image objects aren't undone, so its patch carries that) and
-one that follows it. The build's test adds a step with 4300 new bodies.
+(it changes state too: symbols, type and site tables and image objects aren't undone, so its patch carries that), one
+whose new top level fails after changing data and code, and one after each. The build's test adds a step with 4300
+new bodies.
+
+A reload runs as `hostPoll` runs one: the new top level and `reload()` in a transaction, undone if either fails
+(`fut.step` and `fut.applyPatch` do this). A client with sources undoes it with `rollbackReload`: `txnAbort` puts back
+the data, and compiling the previous sources again puts back the code. A patched client puts back the data the same
+way, and gets the code from the server (`fut.revertPatch`, `fut_revert_patch`, which compiles the previous sources
+again as `rollbackReload` does), applied with `fut_patch_revert`.
 
 Each patch has the whole state (40 to 100 KB here). Most tables only grow and image strings never change, so a patch
 could have only what is new since the last one; it is not done yet.
 
 Patches form a chain: each is made from the state after the one before, and a client must apply them all, in order.
-The server must also do what the client does to state between compiles: retire each top level (`fut.patch` does).
+The server must also do what the client does to state between compiles: retire each top level (`fut.patch` does),
+and, when the client says a reload failed, make the revert patch before the next one.
 The host asking for a function by name (`fut_fn`, `fut_pin_fn`) no longer interns the name, which would give the
 client a symbol the server lacks.
 
 Not yet in patches:
 
-- **A failed reload's rollback.** The client undoes the data (`txnAbort`), but the old code comes back by compiling
-  the previous sources again (`revertReload`). The server would make that patch, once the client says it failed.
 - **Extern fns**: their indices come from the host's module list as the compiler binds them. Applying a patch with
   externs stops.
 - Threads (fut-mt.wasm), the interpreter (`interp`), tier 2, the live REPL, and `fut test`.

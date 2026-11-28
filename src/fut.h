@@ -557,6 +557,7 @@ Compiled compile(const std::string& path, bool reload, bool echo, const std::str
 bool guardCompile(void (*f)(void*), void* ctx, std::string* err = nullptr, bool* atEnd = nullptr);  // f(ctx); false if it failed with a compile error (*err)
 // Undo a failed reload's transaction and restore the previous code.
 void rollbackReload(const std::vector<int>& newVars);
+bool revertReload(const std::vector<int>& newVars, std::string* err);  // its code half: compile the previous sources again
 [[noreturn]] void compileFail(const std::string& msg, bool atEnd);  // natively throws CompileError; in wasm, longjmps
 bool readFile(const std::string& path, std::string& out);
 bool saveFile(const std::string& path, const std::string* text);  // null text: remove the file

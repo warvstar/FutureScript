@@ -216,4 +216,5 @@ var v2 = report("s2 {go()} {last}")
 var v3 = report("s3 {f149(2)} {go()}")
 var v4 = report("s4 {greet({name: "bo", age: nil})} {runWork()} {go()} {m["k7"]}")
 fn mended(x) { return x + 1 }
+var hits2 = 0
 var v6 = report("s6 {mended(41)}")

@@ -548,7 +548,7 @@ export async function createFut(opts) {
   const report = (e) => (write(2, "runtime error: " + errorText(e)), problem("runtime error: " + errorText(e)));
 
   // ---- the program's events: changed files and typed lines, handled at the next safepoint ----
-  let fileChanged = false, inbox = [], replBuf = "", inMain = false, wake = null, path = "", mainChanged = false, patching = false;
+  let fileChanged = false, inbox = [], replBuf = "", inMain = false, wake = null, path = "", mainChanged = false, patching = false, patched = false;
   const poke = () => { if (ex) Atomics.or(new Uint32Array(mem.buffer), pollAt >> 2, 1); wake?.(), (wake = null); };  // (threads set bits too)
   let pollAt = 0;
   async function enter(f) {  // Keep the interrupted program's stack, effects, and transactions.
@@ -587,6 +587,22 @@ export async function createFut(opts) {
   async function evalInbox() {
     for (const l of inbox.splice(0)) (replBuf += l), await evalRepl(l.length > 1);  // an empty line gives up on unfinished input
   }
+  // A reload's new top level, then reload() if the program has one, as one transaction (hostPoll, with one isolate).
+  // If either fails, undo() puts back the data and the code. Did it commit?
+  async function reloadRun(c, undo) {
+    ex.fut_txn_begin();
+    try {
+      await call(c);
+      const r = withStr("reload", (p) => ex.fut_fn(p));
+      if (r) await call(r);
+    } catch (e) {
+      if (e instanceof Restart || e instanceof Exit) throw e;
+      return report(e), ex.fut_retire(c), await undo(), false;
+    }
+    return ex.fut_retire(c), ex.fut_txn_commit(), true;
+  }
+  const takeBytes = (p, lp) => { const b = u8().slice(p, p + new Uint32Array(mem.buffer, lp, 1)[0]); return ex.fut_free(lp), b; };
+  const withBytes = (b, f) => { const p = ex.fut_alloc(b.length); u8().set(b, p); try { return f(p); } finally { ex.fut_free(p); } };
   async function load(reload) {
     const t0 = performance.now(), s = await compileWith(() => withStr(path, (p) => ex.fut_compile(p, reload, 0, 0)));
     if (!s) return 0;
@@ -817,12 +833,14 @@ export async function createFut(opts) {
       withStr("", (p) => ex.fut_tests_begin(1, p));
       return !!(await compileWith(() => withStr((path = file), (p) => ex.fut_compile(p, 0, 0, 0, 1))));
     },
-    // Compile file (or, without one, the changed files, as a reload would), run its top level if run, and retire it:
-    // did it compile and run? Without run, the compiler's state ends as a run's would (tools/wasm-reloc).
+    // Compile file, or without one reload the changed files, and run the top level if run (a reload's as hostPoll
+    // does, with reload(), undone if either fails): did it compile and run? Without run, the compiler's state ends as
+    // a run's would (tools/wasm-reloc).
     async step(file, run) {
       if (file) path = file;
       const c = await load(!file);
       if (!c) return false;
+      if (run && !file) return reloadRun(c, () => ex.fut_reload_failed());
       const st = run ? await runCode(c) : 0;
       return ex.fut_retire(c), st == 0;
     },
@@ -832,18 +850,22 @@ export async function createFut(opts) {
       if (!patching) ex.fut_patch_record(), (patching = true);
       if (file) path = file;
       const c = await load(!file), lp = ex.fut_alloc(4), p = ex.fut_patch(lp, c);
-      const bytes = u8().slice(p, p + new Uint32Array(mem.buffer, lp, 1)[0]);
-      ex.fut_free(lp);
+      const bytes = takeBytes(p, lp);
       if (c) ex.fut_retire(c);
       return { bytes, ok: !!c };
     },
-    // A client: apply a patch from patch(), run its top level if run, and retire it, as step() does: did it run?
-    async applyPatch(bytes, run) {
-      const p = ex.fut_alloc(bytes.length);
-      u8().set(bytes, p);
-      const c = ex.fut_patch_apply(p, bytes.length);
-      ex.fut_free(p);
+    // The client's reload failed (after patch()): the patch that brings back the code it replaced
+    revertPatch() {
+      const lp = ex.fut_alloc(4);
+      return takeBytes(ex.fut_revert_patch(lp), lp);
+    },
+    // A client: apply a patch from patch() and run its top level if run, as step() does: did it run? If a reload
+    // fails, revert() gives the server's revertPatch(), which it applies once it has put back the data.
+    async applyPatch(bytes, run, revert) {
+      const c = withBytes(bytes, (p) => ex.fut_patch_apply(p, bytes.length)), reload = patched;
+      patched = true;
       if (!c) return false;
+      if (run && reload) return reloadRun(c, async () => { const b = await revert(); withBytes(b, (p) => ex.fut_patch_revert(p, b.length)); });
       const st = run ? await runCode(c) : 0;
       return ex.fut_retire(c), st == 0;
     },
