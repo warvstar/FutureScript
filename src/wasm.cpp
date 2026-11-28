@@ -193,7 +193,16 @@ static u32 tableEnd;    // its size, as far as slots go (the host's try_call slo
 static std::unordered_map<u32, u32> slotMap, slotBack;  // server -> client, client -> server
 static std::unordered_set<u32> initFree, chunkSlots;   // free when fut_init ended; top levels not yet retired here
 static u32 initEnd;
+static size_t initMods;  // modules fut_init installed: their code holds C++ functions' table indices, the build's own
+// fut's slots start at SLOTS_FROM, past the C++ functions the linker put in the table (about 4600, fewer in
+// fut-run.wasm, which has no compiler): so a patch's slot numbers are the same in every build (tools/wasm-reloc).
+static constexpr u32 SLOTS_FROM = 8192;
 static void grow64() {
+  if (!tableGrown) {
+    u32 at = tableGrow(0, 0);
+    if (at > SLOTS_FROM) fputs("fut: the table holds more C++ functions than fit below SLOTS_FROM (src/wasm.cpp)\n", stderr), abort();
+    if (at < SLOTS_FROM) tableGrow(SLOTS_FROM - at, undefSlot);
+  }
   u32 first = tableGrow(64, undefSlot);
   tableGrown++, tableEnd = first + 64;
   for (u32 i = 64; i-- > 0;) freeSlots.push_back(first + i);
@@ -461,7 +470,9 @@ u32* ffiCode(Ext* e) {  // rt_ffi(window, e)
 void* futAdapter(void* cpp) {
   using namespace wa;
   Code k = thunk({LOCAL_GET, SP, GLOBAL_SET, 0, LOCAL_GET, W}, "<native>");
-  i32(k, (int32_t)slotOf(cpp)), k.c.insert(k.c.end(), {CALL_INDIRECT, 1 + NH, 0, ENDOP});
+  // (the C++ function's index, padded: another build's differs, and its line tables' offsets mustn't)
+  k.c.push_back(I32_CONST), k.c.resize(k.c.size() + 5), putLeb(&k.c[k.c.size() - 5], (int32_t)slotOf(cpp), 5);
+  k.c.insert(k.c.end(), {CALL_INDIRECT, 1 + NH, 0, ENDOP});
   return jitInstall(k);
 }
 // What each host function index names (lib, a newline, the name): a thread whose host didn't bind it (only the
@@ -706,16 +717,18 @@ static void jitState(StateIO& io) {  // the function table's bookkeeping: its si
   std::vector<u32> free = freeSlots, ret = retired;
   std::sort(free.begin(), free.end()), std::sort(ret.begin(), ret.end());
   io.raw(grown), io.pods(free), io.pods(ret);
-  std::vector<Mod> ms = mods;
+  std::vector<Mod> ms(mods.begin() + std::min(initMods, mods.size()), mods.end());  // (not fut_init's: initMods)
   io.each(ms, [&](Mod& m) {
     uint64_t n = m.bytes;
     io.raw(n), io.raw(m.refs), m.bytes = n;
   });
-  io.section("lines");
-  u32 n = (u32)lineTabs.size();
+  io.section("lines");  // (not fut_init's modules' bodies': each build's own, as initMods)
+  auto own = [](const LineTab& t) { return (size_t)t.mod < initMods; };
+  u32 n = (u32)std::count_if(lineTabs.begin(), lineTabs.end(), [&](auto& e) { return !own(e.second); });
   io.raw(n);
   auto it = lineTabs.begin();
   for (u32 i = 0; i < n; i++) {
+    while (!io.loading && own(it->second)) ++it;
     u32 s = io.loading ? 0 : it->first;
     LineTab fresh;
     LineTab& t = io.loading ? fresh : it->second;
@@ -723,10 +736,14 @@ static void jitState(StateIO& io) {  // the function table's bookkeeping: its si
     if (io.loading) lineTabs[slotIn(s)] = std::move(fresh);
     else ++it;
   }
-  std::vector<std::pair<u32, u32>> to(stubTo.begin(), stubTo.end());
+  // stubs and what they lead to; not those leading to a C++ function (a native's, bound by fut_init): its index is
+  // the linker's, each build's own (SLOTS_FROM)
+  auto cpp = [](u32 b) { return b && b < SLOTS_FROM; };
+  std::vector<std::pair<u32, u32>> to;
+  for (auto [a, b] : stubTo) if (!cpp(b)) to.push_back({a, b});
   io.pods(to);
   if (io.loading) {
-    stubTo.clear();
+    std::erase_if(stubTo, [&](auto& e) { return !cpp(e.second); });
     for (auto [a, b] : to) stubTo[slotIn(a)] = slotIn(b);
   }
   // cells: a body's that is no longer live was replaced (set to 1), as jitCollect does
@@ -956,8 +973,13 @@ EXPORT(fut_init) void futInit(int flags) {  // installs the natives' adapters
   verbose = flags & 1, noTier = flags & 6, interpMode = flags & 4;
   stepsOn = flags & 8;  // count steps in all code, budget() or not (fuel.cpp)
   if (interpMode) interpInit();
-  rtInit(), jitCollect(), refRelease = host_ref_gone;
-  initEnd = tableEnd, initFree = {freeSlots.begin(), freeSlots.end()};  // (slotIn: these are the same everywhere)
+  rtInit();
+  // Code calls helpers through the table. A C++ function's index there is the linker's, which another build
+  // (fut-run.wasm) numbers otherwise, so each gets a slot of fut's own (copied into it), the same in every build.
+  for (int h = 0; h < NH; h++)
+    if (vm->helpers[h]) ops.push_back((int32_t)slot()), ops.push_back((int32_t)wa::slotOf(vm->helpers[h])), vm->helpers[h] = (void*)(uintptr_t)ops[ops.size() - 2];
+  jitCollect(), refRelease = host_ref_gone;
+  initEnd = tableEnd, initFree = {freeSlots.begin(), freeSlots.end()}, initMods = mods.size();  // (slotIn: these are the same everywhere)
 }
 EXPORT(fut_extern_name) const char* futExternName(int i) {  // "lib\nname" of host function i, or ""
   Locked code(codeMu);

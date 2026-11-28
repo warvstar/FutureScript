@@ -20,6 +20,7 @@ WASM_LINK = ["-mexec-model=reactor", "-lsetjmp", "-Wl,--export=__stack_pointer",
 WASM_MT_FLAGS = ["--target=wasm32-wasip1-threads", "-pthread", *WASM_FLAGS[1:]]
 WASM_MT_LINK = [*WASM_LINK, "-Wl,--import-memory,--shared-memory,--max-memory=4294967296", "-Wl,--initial-memory=805306368"]
 NATIVE_ONLY, WASM_ONLY = {"main.cpp", "jit.cpp", "lsp.cpp", "sys.cpp"}, {"wasm.cpp", "interp.cpp"}
+COMPILER = {"compile", "api", "pkg", "testcache"}  # what fut-run.wasm leaves out (client.cpp stands in for it)
 # too slow interpreted for every run (over 2 s each, ui_test and lists_test over 14): FUT_INTERP=1 runs them
 THREAD_SPECS = {"buffers.fut", "codes_isolates.fut", "frozen.fut", "isolates.fut", "shared.fut", "parallel.fut"}  # (they start isolates)
 INTERP_SLOW = {"ui_test.fut", "lists_test.fut", "strings_test.fut", "clashes.fut", "gc.fut", "codes.fut", "gpu_fns.fut", "syntax2.fut", "measure.fut"}
@@ -42,7 +43,7 @@ def build(debug=False, wasm=False, tsan=False, threads=False):
     stamp, flags = objdir / "flags", " ".join([cxx, *FLAGS, *opt])  # a change of flags rebuilds; an edit to this script does not
     shared = max(p.stat().st_mtime for p in (ROOT / "src").glob("*.h"))
     fresh = stamp.exists() and stamp.read_text() == flags
-    objs = [(c, objdir / (c.stem + ".o")) for c in sorted((ROOT / "src").glob("*.cpp")) if c.name not in skip]
+    objs = [(c, objdir / (c.stem + ".o")) for c in sorted((ROOT / "src").glob("*.cpp")) if c.name not in skip | {"client.cpp"}]
     stale = [(c, o) for c, o in objs if not fresh or not o.exists() or o.stat().st_mtime < max(shared, c.stat().st_mtime)]
 
     def cc(job):
@@ -56,10 +57,25 @@ def build(debug=False, wasm=False, tsan=False, threads=False):
         link = (WASM_MT_LINK if threads else WASM_LINK) if wasm else ["-lobjc", "-lcurl"]
         subprocess.run([cxx, *(o for o in opt if o not in ("-mllvm", "-wasm-enable-sjlj")), *(str(o) for _, o in objs), *link, "-o", str(out)], check=True)
         if wasm:
-            stamp_build(out)
+            stamp_build(out, threads)
     if kind == "wasm":
         small(objs, cc, shared)
+        client(objs, cc, objdir, opt)
     return out
+
+
+def client(objs, cc, objdir, opt):
+    """fut-run.wasm: fut.wasm without its compiler, for a client that only applies a server's patches (tools/wasm-reloc).
+    The same objects, but the compiler's files, and src/client.cpp in their place."""
+    src, obj, out = ROOT / "src" / "client.cpp", objdir / "client.o", ROOT / "build" / "fut-run.wasm"
+    if not obj.exists() or obj.stat().st_mtime < max([src.stat().st_mtime] + [p.stat().st_mtime for p in (ROOT / "src").glob("*.h")]):
+        if cc((src, obj)):
+            sys.exit(1)
+    keep = [o for c, o in objs if c.stem not in COMPILER] + [obj]
+    if out.exists() and out.stat().st_mtime >= max(o.stat().st_mtime for o in keep):
+        return
+    subprocess.run([str(LLVM), *(o for o in opt if o not in ("-mllvm", "-wasm-enable-sjlj")), *(str(o) for o in keep), *WASM_LINK, "-o", str(out)], check=True)
+    stamp_build(out)
 
 
 # fut-small.wasm (web/site.mjs's): the compiler's files for size (-Oz), the runtime's as fut.wasm has them. A third
@@ -90,15 +106,23 @@ def small(objs, cc, shared):
     stamp_build(out)
 
 
-def stamp_build(path):
-    """A custom section "fut-build": a hash of the module as linked. A patch is tagged with the build that made it, and
-    one made by another build is refused by name (web/fut.js), rather than failing somewhere in its state."""
+def stamp_build(path, threads=False):
+    """Custom sections: "fut-build", a hash of the module as linked, and "fut-abi", a hash of what a patch depends on:
+    the runtime's sources (headers, and every file but the compiler's) and whether memory is shared. fut.wasm and
+    fut-run.wasm from the same sources share it, so one's patches apply in the other; a patch made under another is
+    refused by name (web/fut.js), rather than failing somewhere in its state."""
     import hashlib
     b = path.read_bytes()
     leb = lambda n: bytes([(n >> 7 * i & 0x7f) | (0x80 if n >> 7 * (i + 1) else 0) for i in range(max(1, (n.bit_length() + 6) // 7))])
-    name, text = b"fut-build", hashlib.sha256(b).hexdigest()[:16].encode()
-    body = leb(len(name)) + name + text
-    path.write_bytes(b + b"\0" + leb(len(body)) + body)
+    abi = hashlib.sha256(b"threads" if threads else b"one thread")
+    for f in sorted((ROOT / "src").iterdir()):
+        if f.suffix == ".h" or (f.suffix == ".cpp" and f.stem not in COMPILER and f.name not in NATIVE_ONLY | {"client.cpp"}):
+            abi.update(f.name.encode() + b"\0" + f.read_bytes())
+    out = b
+    for name, text in ((b"fut-build", hashlib.sha256(b).hexdigest()[:16].encode()), (b"fut-abi", abi.hexdigest()[:16].encode())):
+        body = leb(len(name)) + name + text
+        out += b"\0" + leb(len(body)) + body
+    path.write_bytes(out)
 
 
 class Interp(type(Path())):

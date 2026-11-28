@@ -690,7 +690,8 @@ export async function createFut(opts) {
   function patchDecode(wire, base) {
     const t = readTag(wire);
     if (!t) throw new Error("not a fut patch, or one an older fut made: make it again");
-    const own = ownTag(), diff = Object.keys(own).filter((k) => t.tag[k] !== own[k] && !(k == "build" && (!t.tag.build || !own.build)));
+    // (the build may differ, fut-run.wasm applying fut.wasm's patches: the abi may not; an unstamped one is not checked)
+    const own = ownTag(), diff = Object.keys(own).filter((k) => k != "build" && t.tag[k] !== own[k] && !(k == "abi" && (!t.tag.abi || !own.abi)));
     if (diff.length) throw new Error(`this patch was made by ${tagText(t.tag)}, and this instance is ${tagText(own)} (${diff.join(", ")} differ): make it again with this fut.wasm and these options`);
     let i = t.at;
     const num = () => { let n = 0; for (let m = 1; ; m *= 128) { const c = wire[i++]; n += (c & 127) * m; if (c < 128) return n; } };
@@ -704,9 +705,9 @@ export async function createFut(opts) {
     return full.set(b), full.set(wire.subarray(i), b.length), full;
   }
   // What a patch's tag says of the instance that made it (patchTag), and of this one
-  let buildId = "";
-  const ownTag = () => ({ build: buildId, heapMB: opts.heapMB || 0, noTier: !!opts.noTier, interp: !!opts.interp });
-  const tagText = (t) => `fut.wasm ${t.build || "(unstamped)"} with ${t.heapMB ? "a " + t.heapMB + " MB" : "the default"} heap${t.noTier ? ", no tier 2" : ", tier 2"}${t.interp ? ", interpreting" : ""}`;
+  let buildId = "", abiId = "";  // (build.py stamps them: the module's hash, and that of what a patch depends on)
+  const ownTag = () => ({ build: buildId, abi: abiId, heapMB: opts.heapMB || 0, noTier: !!opts.noTier, interp: !!opts.interp });
+  const tagText = (t) => `fut.wasm ${t.build || "(unstamped)"}${t.abi ? ` (abi ${t.abi})` : ""} with ${t.heapMB ? "a " + t.heapMB + " MB" : "the default"} heap${t.noTier ? ", no tier 2" : ", tier 2"}${t.interp ? ", interpreting" : ""}`;
   const fnv32 = (x) => { let h = 2166136261; for (const c of x) h = Math.imul(h ^ c, 16777619); return h >>> 0; };
   const withBytes = (b, f) => { const p = ex.fut_alloc(b.length); u8().set(b, p); try { return f(p); } finally { ex.fut_free(p); } };
   // A client without sources (tools/wasm-reloc): what it runs comes as patches (fut.patchArrived), each in the place
@@ -929,7 +930,8 @@ export async function createFut(opts) {
     }),
   };
   const wasmMod = opts.wasm instanceof WebAssembly.Module ? opts.wasm : await WebAssembly.compile(opts.wasm);
-  buildId = dec.decode(WebAssembly.Module.customSections(wasmMod, "fut-build")[0] ?? new ArrayBuffer(0));  // (build.py stamps it)
+  const stamp = (name) => dec.decode(WebAssembly.Module.customSections(wasmMod, name)[0] ?? new ArrayBuffer(0));
+  (buildId = stamp("fut-build")), (abiId = stamp("fut-abi"));
   // fut-mt.wasm: one memory, shared by every thread's instance; a thread asks for another (wasi thread-spawn)
   const memImp = opts.thread ? null : opts.wasm instanceof WebAssembly.Module ? opts.memoryLimits : memoryImport(opts.wasm);
   if (opts.thread) mem = opts.thread.memory, (shared = true);

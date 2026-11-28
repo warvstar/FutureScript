@@ -13,7 +13,9 @@
 //   must be the client's.
 // - a moved client is a patched client whose heap and arenas start elsewhere (fut_move), as another build's would:
 //   the patches' addresses in code are rewritten for it, and its state (which holds addresses as where they are in
-//   their area) and output must be the client's. A step that
+//   their area) and output must be the client's.
+// - a runtime client is a patched client on build/fut-run.wasm, which has no compiler: another build, whose arenas
+//   sit elsewhere and whose C++ functions are fewer; its output and state must be the client's too. A step that
 // doesn't compile fails on both clients; one whose top level fails is rolled back on both (the patched client with
 // the server's revert patch).
 import { readFileSync, writeFileSync } from "node:fs";
@@ -21,6 +23,7 @@ import { createFut, patchTag, sourcesFresh } from "../../web/fut.js";
 
 const steps = process.argv.slice(2).map((f) => readFileSync(f, "utf8"));
 const wasm = await WebAssembly.compile(readFileSync(new URL("../../build/fut.wasm", import.meta.url)));
+const runWasm = await WebAssembly.compile(readFileSync(new URL("../../build/fut-run.wasm", import.meta.url)));
 const enc = new TextEncoder(), dec = new TextDecoder();
 const readStd = (p) => { try { return readFileSync(new URL("../../std/" + p.slice(5), import.meta.url)); } catch { return null; } };
 
@@ -39,10 +42,10 @@ async function side(kind, other) {
   const files = new Map(), result = [];
   let cur = { mods: [], out: "", err: "" };  // (startup's)
   const fut = await createFut({
-    wasm, noTier: true, verbose: false, heapMB: 32, std: "/std", interp: !!process.env.FUT_INTERP,  // (FUT_INTERP=1: interpreting twins)
+    wasm: kind == "runtime" ? runWasm : wasm, noTier: true, verbose: false, heapMB: 32, std: "/std", interp: !!process.env.FUT_INTERP,  // (FUT_INTERP=1: interpreting twins)
     move: kind == "moved" ? [3, 1000, 5] : undefined,
     importModule: (f) => import(new URL("../../std/" + f.slice(5), import.meta.url)),  // (std's JS modules)
-    read: (p) => (kind == "patched" || kind == "skewed" || kind == "moved" ? null : files.has(p) ? enc.encode(files.get(p)) : p.startsWith("/std/") ? readStd(p) : null),
+    read: (p) => (kind == "patched" || kind == "skewed" || kind == "moved" || kind == "runtime" ? null : files.has(p) ? enc.encode(files.get(p)) : p.startsWith("/std/") ? readStd(p) : null),
     write: (fd, b) => (fd == 1 ? (cur.out += dec.decode(b)) : (cur.err += dec.decode(b))),
     dump: (b) => cur.mods.push(b),
   });
@@ -93,17 +96,17 @@ const client = await side("client");
 delete globalThis.clientTriple;
 const server = await side("server", client);
 globalThis.clientTriple = clientTriple;
-const patched = await side("patched", server), skewed = await side("skewed", server), moved = await side("moved", server);
+const patched = await side("patched", server), skewed = await side("skewed", server), moved = await side("moved", server), runtime = await side("runtime", server);
 let same = true;
 for (let s = 0; s < steps.length; s++) {
   const c = client[s], problems = [];
   const none = { ok: false, mods: [], out: "", err: "", state: [new Uint8Array(), []] };
-  for (const [name, o] of [["server", server[s]], ["patched", patched[s] ?? none], ["moved", moved[s] ?? none]]) {
-    if (name == "moved") {  // (its modules hold its own addresses)
-      if (o.ok != c.ok || o.out != c.out) problems.push(`the moved client ${o.ok ? "ran" : "failed"} and printed ${JSON.stringify(o.out.slice(0, 200))}${o.err ? ` (stderr ${JSON.stringify(o.err.slice(0, 300))})` : ""}`);
-      if (s == 0 && o.ok && !process.env.FUT_INTERP && sameMods(o.mods, c.mods)) problems.push("the moved client's modules are the client's: nothing moved");
+  for (const [name, o] of [["server", server[s]], ["patched", patched[s] ?? none], ["moved", moved[s] ?? none], ["runtime", runtime[s] ?? none]]) {
+    if (name == "moved" || name == "runtime") {  // (its modules hold its own addresses)
+      if (o.ok != c.ok || o.out != c.out) problems.push(`the ${name} client ${o.ok ? "ran" : "failed"} and printed ${JSON.stringify(o.out.slice(0, 200))}${o.err ? ` (stderr ${JSON.stringify(o.err.slice(0, 300))})` : ""}`);
+      if (s == 0 && o.ok && !process.env.FUT_INTERP && sameMods(o.mods, c.mods)) problems.push(`the ${name} client's modules are the client's: nothing moved`);
       const d = stateDiff(o.state, c.state, "slots");
-      if (d) problems.push(`moved's state differs: ${d}`);
+      if (d) problems.push(`${name}'s state differs: ${d}`);
       continue;
     }
     if (name == "patched" && o.ok != c.ok) problems.push(`${name} ${o.ok ? "ran" : "failed"}, the client ${c.ok ? "ran" : "failed"}`);
