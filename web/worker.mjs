@@ -51,20 +51,26 @@ async function compileProgram(root, file) {
     const path = resolve(base, p.slice(5));
     return path.startsWith(base + sep) ? path : null;
   };
-  const source = (p) => { const path = local(p); try { return path && readFileSync(path); } catch { return null; } };
+  const read = (p) => { const path = local(p); try { return path && readFileSync(path); } catch { return null; } };
+  const fileOf = (p) => {  // a path a compile reads, on disk: the program's, or std's
+    if (!p.startsWith("/std/")) return local(p);
+    const path = resolve(repo, "std", p.slice(5));
+    return path.startsWith(join(repo, "std") + sep) ? path : null;
+  };
+  const source = (p) => { const path = fileOf(p); try { return path && readFileSync(path); } catch { return null; } };  // (not in the bundle)
   const data = (p) => {  // a file the program reads as it runs: in the bundle
-    const b = source(p);
+    const b = read(p);
     if (!b) return null;
     const text = b.toString("utf8");
     if (!Buffer.from(text, "utf8").equals(b)) throw new Error(`${p}: not UTF-8 text (a Worker bundle carries only text files)`);
     return files.set(p, text), b;
   };
-  const prog = { main, modules, files, patches, jsFiles: new Map(), children: new Map() };
+  const prog = { main, modules, files, patches, jsFiles: new Map(), children: new Map(), source, fileOf };
   const c = await compileOne(prog, main, true, true, (p) => { const b = source(p); if (b) sources.push(b.toString("utf8")); return b; });
   if (!c.ok) throw new Error(`${relative(process.cwd(), file)} did not compile:\n${c.out}${c.err}`);
   prog.test = c, (prog.names = c.names), delete c.names;
   if (sources.some((t) => /\brun\s*\(/.test(t))) await findChildren(prog, source, data);
-  return prog;
+  return delete prog.source, delete prog.fileOf, prog;
 }
 // Compile one program (or a test file, test) in a fresh instance, as a patch that names its modules: compiled (see
 // worker-runtime.js), with the patch's key (its bytes in prog.patches, its modules in prog.modules).
@@ -73,7 +79,7 @@ async function compileOne(prog, path, test, json, read) {
   const write = (fd, b) => (fd == 2 ? err : out).push(Buffer.from(b).toString());
   const module = (b) => (prog.modules.set(moduleKey(b), b.slice()), new WebAssembly.Module(b));
   // (externs bind for real, so one the host lacks is a compile error, as when a test file compiled in the Worker)
-  const fut = await createFut({ ...futOptions({ wasm: futModule, read, module, write }), standIns: false });
+  const fut = await createFut({ ...futOptions({ wasm: futModule, read, module, write }), std: "/std", standIns: false, importModule: jsImporter(prog) });
   const r = test ? await fut.testPatch(path, json, false) : await fut.patch(path, false), key = moduleKey(r.bytes);
   prog.patches.set(key, r.bytes);
   const c = { patch: key, ok: test ? r.status > 0 : r.ok, out: out.join(""), err: err.join("") };
@@ -108,12 +114,21 @@ async function patchProgram(root, file, library) {
   }
   return { main, keys, modules, files: new Map(), patches: new Map(), jsFiles, children: new Map(), patch: bytes };
 }
+// The JavaScript modules a program's externs come from (std/ui's dom.js, say), from the program's root or std: loaded
+// here as the compile binds them, and in the bundle, for the Worker's instance (bundle.jsModules).
+const jsImporter = (prog) => async (f) => {
+  const file = prog.fileOf(f);
+  if (!file || !existsSync(file)) throw new Error(`${f}: a Worker bundle carries only JavaScript modules from the program's root or std`);
+  return prog.jsFiles.set(f, file), import(pathToFileURL(file));
+};
 // The programs a test file's tests start with run(): run its tests (here, under Node) from its patch, as the Worker
 // will (runChild), compiling each child as it starts.
 async function findChildren(prog, source, data) {
+  const jsModules = {};  // (each module the compiles loaded, for the runs: as the Worker has them)
+  for (const [f, file] of prog.jsFiles) jsModules[f] = await import(pathToFileURL(file));
   const compiled = {}, bundle = () => {  // (the modules so far, compiled once each)
     for (const [k, b] of prog.modules) compiled[k] ??= new WebAssembly.Module(b);
-    return { modules: compiled, patches: Object.fromEntries(prog.patches) };
+    return { modules: compiled, patches: Object.fromEntries(prog.patches), jsModules };
   };
   const ctx = {
     wasm: futModule, read: data,
@@ -132,12 +147,13 @@ async function findChildren(prog, source, data) {
 // ---- writing a bundle ----
 function writeBundle(dir, name, progs, serve, library) {
   rmSync(dir, { recursive: true, force: true }), mkdirSync(join(dir, "m"), { recursive: true });
-  const modules = new Map(), files = new Map(), patches = new Map(), children = {};
+  const modules = new Map(), files = new Map(), patches = new Map(), jsFiles = new Map(), children = {};
   for (const p of progs) {
     for (const [id, c] of p.children) children[id] = c;
     for (const [k, b] of p.modules) modules.set(k, b);
     for (const [f, t] of p.files) files.set(f, t);
     for (const [k, b] of p.patches) patches.set(k, b);
+    for (const [f, file] of p.jsFiles) jsFiles.set(f, file);
   }
   copyFileSync(join(repo, "build", "fut.wasm"), join(dir, "fut.wasm"));
   copyFileSync(join(here, "fut.js"), join(dir, "fut.js")), copyFileSync(join(here, "worker-runtime.js"), join(dir, "runtime.js"));
@@ -151,13 +167,12 @@ function writeBundle(dir, name, progs, serve, library) {
   const keys = [...modules.keys()], paths = [...files.keys()];
   const entry = (p) => ({ main: p.main, ...(p.test ? { names: p.names, ...p.test } : {}) });
   const pkeys = [...patches.keys()];
-  const jsFiles = progs[0].jsFiles;
   for (const [file, source] of jsFiles) {
     const dest = join(dir, file);
     mkdirSync(dirname(dest), { recursive: true });
     copyFileSync(source, dest);
   }
-  const bundle = { ...(library ? { library } : {}), ...(patch ? { jsFiles: [...jsFiles.keys()] } : {}), serve: serve ? entry(progs[0]) : null, tests: serve ? [] : progs.map(entry), children, modules: keys, patches: pkeys, files: paths, heapMB: HEAP_MB };
+  const bundle = { ...(library ? { library } : {}), jsFiles: [...jsFiles.keys()], serve: serve ? entry(progs[0]) : null, tests: serve ? [] : progs.map(entry), children, modules: keys, patches: pkeys, files: paths, heapMB: HEAP_MB };
   writeFileSync(join(dir, "bundle.json"), JSON.stringify(bundle, null, 1));
   const js = [
     "// Generated by web/worker.mjs: the fut programs of this bundle, compiled ahead of time (see runtime.js).",
@@ -168,7 +183,7 @@ function writeBundle(dir, name, progs, serve, library) {
     ...pkeys.map((k, i) => `import p${i} from "./p/${k}.bin";`),
     ...[...jsFiles.keys()].map((f, i) => `import * as j${i} from ${JSON.stringify("." + f)};`),
     `const bundle = ${JSON.stringify({ serve: bundle.serve, tests: bundle.tests, children, heapMB: HEAP_MB, library })};`,
-    ...(patch ? [`bundle.jsModules = { ${[...jsFiles.keys()].map((f,i)=>`${JSON.stringify(f)}: j${i}`).join(", ")} };`] : []),
+    `bundle.jsModules = { ${[...jsFiles.keys()].map((f, i) => `${JSON.stringify(f)}: j${i}`).join(", ")} };`,
     `bundle.wasm = wasm, bundle.tryModule = tryModule;`,
     `bundle.modules = { ${keys.map((k, i) => `"${k}": m${i}`).join(", ")} };`,
     patch ? "bundle.patch = new Uint8Array(patch);" : `bundle.files = { ${paths.map((f, i) => `${JSON.stringify(f)}: f${i}`).join(", ")} };`,

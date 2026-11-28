@@ -892,8 +892,8 @@ def runner_codes(exe):
 
 def runner_worker(exe):
     """Cloudflare Workers (web/worker.mjs): a serve bundle and libraries boot from a patch, with no sources, and answer
-    requests; test bundles (in shards, with run() children) boot each file and child from a patch, with no sources,
-    and pass; all under Node with code generation off as in a Worker. A module the patch installs that the bundle lacks fails loudly.
+    requests; test bundles (in shards, with run() children, std imports and std/ui's JavaScript module) boot each file
+    and child from a patch, with no sources, and pass; all under Node with code generation off as in a Worker. A module the patch installs that the bundle lacks fails loudly.
     With wrangler on PATH, the serve bundle also answers a request in workerd (wrangler dev)."""
     if exe.suffix != ".wasm" or exe.name == "fut-mt.wasm":
         return True, "the single-thread wasm build only"
@@ -906,15 +906,17 @@ def runner_worker(exe):
     r1, r2 = node("run", str(d / "serve"), "/"), node("run", str(d / "serve"), "/echo", "--method", "POST", "--body", "hi")
     if r1.stdout != '200 application/json\n{"hello":"from fut","hits":1}\n' or '"method":"POST"' not in r2.stdout or '"body":"hi"' not in r2.stdout:
         return False, f"serve: {r1.stdout!r} {r1.stderr!r}\n  {r2.stdout!r} {r2.stderr!r}"
-    specs = [str(ROOT / "tests" / "specs" / f) for f in ("bits.fut", "try.fut", "err_arity.fut", "imports.fut", "isolates.fut")]
+    specs = [str(ROOT / "tests" / "specs" / f) for f in ("bits.fut", "try.fut", "err_arity.fut", "imports.fut", "isolates.fut", "keep.fut", "syntax2.fut")]
     t = node("build", "--tests", "--shards", "2", "--root", str(ROOT / "tests"), str(d / "tests"), *specs)
     m = json.loads((d / "tests" / "manifest.json").read_text()) if not t.returncode else {}
     r = node("test", str(d / "tests"), "--json")
     last = json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else {}
-    if t.returncode or len(m.get("shards", [])) != 2 or r.returncode or last.get("failed") or last.get("errors") or last.get("passed", 0) < 33:
+    if t.returncode or len(m.get("shards", [])) != 2 or r.returncode or last.get("failed") or last.get("errors") or last.get("passed", 0) < 44:
         return False, f"tests: {t.stdout}{t.stderr}\n  {r.stdout[-800:]}{r.stderr[-800:]}"
     if [f for f in (d / "tests").rglob("*") if f.suffix in (".fut", ".txt")] or not list((d / "tests").glob("shard-*/p/*.bin")):
         return False, "tests: a shard has sources, or no patches"
+    if not list((d / "tests").glob("shard-*/std/ui/dom.js")):  # keep.fut's std/ui externs: its JavaScript module goes in
+        return False, "tests: no shard has std/ui's dom.js"
     lib = subprocess.run(["node", "--test", str(ROOT / "tests" / "worker-program.mjs")], capture_output=True, text=True, timeout=120)
     if lib.returncode:  # libraries (--library, --durable): no sources, booted from a patch
         return False, "library: " + (lib.stdout + lib.stderr)[-1500:]

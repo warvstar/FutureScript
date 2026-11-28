@@ -164,12 +164,16 @@ Worker can't compile; fut.js's `install_key`), and runs the top level. Test bund
 is a patch (`fut.testPatch`, in `p/`), with what its compile printed and what checking its interfaces found, and so
 is each program its tests start with `run()`, which the build runs them to find. In the Worker, `fut.test` runs as
 in split mode, with a stand-in compiler that hands back the patch and replays the output (`replayCompiler`). The
-build compiles with the host's externs (not stand-ins), so a missing one is a compile error, as it was. A module named that way can't be rewritten, so
+build compiles with the host's externs (not stand-ins), so a missing one is a compile error, as it was, and reads
+std, which a test bundle never carried (a child importing `std/lists` failed in Workers): the patches don't need it.
+JavaScript modules externs come from (std/ui's `dom.js`) go in test bundles as in libraries. A module named that way can't be rewritten, so
 the instance must have the server's slots, which a fresh one does. The JavaScript modules a patch's externs come from load as it's applied (`fut.externModules()`), since
 a synchronous call (`applySync`) can't wait for one. `tests/worker-program.mjs` checks a library and the durable
 example with code generation off, and the Workers runner a serve bundle, test shards (five specs, with `run()`
 children) that have no sources, and that a bundle missing a module fails with its key (both in `python3 build.py test
---wasm`). All of tests/specs passes in shards as it did with sources (one syntax2 test fails in Workers both ways).
+--wasm`). All of tests/specs that the wasm build runs passes in shards (`--root .`, for the four that import
+examples): 53 files, 322 tests. With sources, 44 of them built (none that imported std or used std/ui's
+JavaScript module), and a syntax2 test failed.
 
 Not yet in patches:
 

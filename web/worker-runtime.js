@@ -15,7 +15,7 @@
 //   files: { "/app/path": text }                the files the tests read as they ran at build time (readFile)
 //   serve: { main } | null                      the program whose fn serve(req) answers requests
 //   patch: Uint8Array                           the serve program (or library) compiled, as a patch
-//   jsModules: { "/std/...js": module }         the JavaScript modules its externs come from
+//   jsModules: { "/std/...js": module }         the JavaScript modules externs come from (its, and the tests')
 //   patches: { key: Uint8Array }                the tests' and their programs' patches (moduleKey of the bytes)
 //   tests: [{ main, names, ...compiled }]       test files: POST or GET /__fut/test runs them (see runTests)
 //   children: { id: compiled }                  the programs the tests start with run() (see runChild)
@@ -73,9 +73,13 @@ const bundleCtx = (bundle) => ({  // a bundle compiled ahead of time
 // createFut's options for a program compiled ahead of time (a test file, or a program one runs): fut_init's modules
 // and the patch's, the uploaded ones, and a compiler that replays its compile.
 export const compiledProgram = (bundle, c) => ({
-  module: uploadedModule(bundle.modules), moduleByKey: (k) => bundle.modules[k] ?? missing(k),
+  module: uploadedModule(bundle.modules), moduleByKey: (k) => bundle.modules[k] ?? missing(k), importModule: jsModule(bundle),
   compiler: replayCompiler({ ...c, patch: bundle.patches[c.patch] ?? missing(`patch ${c.patch}`) }),
 });
+const jsModule = (bundle) => async (p) => {  // a JavaScript module an extern comes from: imported by worker.js
+  if (!Object.hasOwn(bundle.jsModules ?? {}, p)) throw new Error(`foreign module absent from Worker bundle: ${p}`);
+  return bundle.jsModules[p];
+};
 const uploadedModule = (modules) => (b) => modules[moduleKey(b)] ?? missing(moduleKey(b));
 const missing = (k) => { throw new Error(`${/^patch /.test(k) ? k : `module ${k}`} is not in the bundle: rebuild it with web/worker.mjs (did fut.wasm or fut.js change?)`); };
 
@@ -112,10 +116,7 @@ export async function openWorkerProgram(bundle, log = logLine) {
     ...futOptions({ wasm: bundle.wasm, read: () => null, module: uploadedModule(bundle.modules), tryModule: bundle.tryModule,
       write: lineWriter((fd, line) => { if (fd === 2) errors.push(line); log(fd, line); }) }),
     moduleByKey: (k) => bundle.modules[k] ?? missing(k),  // (startup's modules have bytes; the patch names its own)
-    heapMB: bundle.heapMB, std: "/std", importModule: async p => {
-      if (!Object.hasOwn(bundle.jsModules, p)) throw new Error(`foreign module absent from Worker bundle: ${p}`);
-      return bundle.jsModules[p];
-    },
+    heapMB: bundle.heapMB, std: "/std", importModule: jsModule(bundle),
   });
   if (!await fut.applyPatch(bundle.patch, true)) throw new Error(`${bundle.serve.main} did not start:\n${errors.join("\n")}`);
   return fut;
