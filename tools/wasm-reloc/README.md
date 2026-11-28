@@ -66,8 +66,11 @@ the data, and compiling the previous sources again puts back the code. A patched
 way, and gets the code from the server (`fut.revertPatch`, `fut_revert_patch`, which compiles the previous sources
 again as `rollbackReload` does), applied with `fut_patch_revert`.
 
-Each patch has the whole state (40 to 100 KB here). Most tables only grow and image strings never change, so a patch
-could have only what is new since the last one; it is not done yet.
+On the wire (`fut.js`, `patchEncode`/`patchDecode`) the state part is a delta from the state the client has: before
+applying, the client saves its own state, checks it against the patch's length and hash of the state it was made
+from, and applies the delta to it. The client's saved state is the server's, as the test checks at every step, so no
+table needs delta code of its own. A patch is then mostly the new module: 1.5 KB for the step that doesn't compile,
+16 to 65 KB for the others (the whole state is 26 to 72 KB).
 
 Patches form a chain: each is made from the state after the one before, and a client must apply them all, in order.
 The server must also do what the client does to state between compiles: retire each top level (`fut.patch` does),

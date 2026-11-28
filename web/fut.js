@@ -548,7 +548,7 @@ export async function createFut(opts) {
   const report = (e) => (write(2, "runtime error: " + errorText(e)), problem("runtime error: " + errorText(e)));
 
   // ---- the program's events: changed files and typed lines, handled at the next safepoint ----
-  let fileChanged = false, inbox = [], replBuf = "", inMain = false, wake = null, path = "", mainChanged = false, patching = false, patched = false;
+  let fileChanged = false, inbox = [], replBuf = "", inMain = false, wake = null, path = "", mainChanged = false, patching = null, patched = false;
   const poke = () => { if (ex) Atomics.or(new Uint32Array(mem.buffer), pollAt >> 2, 1); wake?.(), (wake = null); };  // (threads set bits too)
   let pollAt = 0;
   async function enter(f) {  // Keep the interrupted program's stack, effects, and transactions.
@@ -602,6 +602,42 @@ export async function createFut(opts) {
     return ex.fut_retire(c), ex.fut_txn_commit(), true;
   }
   const takeBytes = (p, lp) => { const b = u8().slice(p, p + new Uint32Array(mem.buffer, lp, 1)[0]); return ex.fut_free(lp), b; };
+  const stateNow = () => { const lp = ex.fut_alloc(4); return takeBytes(ex.fut_state(lp), lp); };  // (tools/wasm-reloc)
+  // A patch on the wire: the state part as a delta from the state the client has (which it saves, checks against
+  // the patch's hash of it, and applies the delta to), then the rest (the modules, what the compile returned).
+  function patchEncode(base, full) {
+    const at = +cstr(ex.fut_state_sections()).match(/^install (\d+)$/m)[1], b = full.subarray(0, at), out = [];
+    const num = (n) => { for (; n >= 128; n = Math.floor(n / 128)) out.push((n & 127) | 128); out.push(n); };
+    num(base.length), num(fnv32(base)), num(b.length);
+    const K = 32, hash = (x, i) => { let h = 0; for (let j = 0; j < K; j++) h = (Math.imul(h, 31) + x[i + j]) | 0; return h; };
+    const blocks = new Map();
+    for (let i = 0; i + K <= base.length; i += K) { const h = hash(base, i); if (!blocks.has(h)) blocks.set(h, i); }
+    let i = 0, lit = 0;
+    const literal = (end) => { if (end > lit) { out.push(2), num(end - lit); for (let k = lit; k < end; k++) out.push(b[k]); } };
+    while (i + K <= b.length) {
+      let j = blocks.get(hash(b, i)), n = 0;
+      if (j !== undefined) while (i + n < b.length && j + n < base.length && b[i + n] == base[j + n]) n++;
+      if (n < K) { i++; continue; }
+      while (i > lit && j > 0 && b[i - 1] == base[j - 1]) i--, j--, n++;  // (the match may start before the block)
+      literal(i), out.push(1), num(j), num(n), (lit = i += n);
+    }
+    literal(b.length), out.push(0);
+    const head = Uint8Array.from(out), wire = new Uint8Array(head.length + full.length - at);
+    return wire.set(head), wire.set(full.subarray(at), head.length), wire;
+  }
+  function patchDecode(wire, base) {
+    let i = 0;
+    const num = () => { let n = 0; for (let m = 1; ; m *= 128) { const c = wire[i++]; n += (c & 127) * m; if (c < 128) return n; } };
+    const len = num(), h = num(), b = new Uint8Array(num());
+    if (len != base.length || h != fnv32(base)) throw new Error("this patch was made from another state than this client's: apply every patch, in order");
+    for (let o = 0, op; (op = wire[i++]); ) {
+      if (op == 1) { const j = num(), n = num(); b.set(base.subarray(j, j + n), o), (o += n); }
+      else { const n = num(); b.set(wire.subarray(i, i + n), o), (o += n), (i += n); }
+    }
+    const full = new Uint8Array(b.length + wire.length - i);
+    return full.set(b), full.set(wire.subarray(i), b.length), full;
+  }
+  const fnv32 = (x) => { let h = 2166136261; for (const c of x) h = Math.imul(h ^ c, 16777619); return h >>> 0; };
   const withBytes = (b, f) => { const p = ex.fut_alloc(b.length); u8().set(b, p); try { return f(p); } finally { ex.fut_free(p); } };
   async function load(reload) {
     const t0 = performance.now(), s = await compileWith(() => withStr(path, (p) => ex.fut_compile(p, reload, 0, 0)));
@@ -847,25 +883,27 @@ export async function createFut(opts) {
     // A server for clients that have no sources (tools/wasm-reloc): compile as step(file, false) does, and return the
     // patch a client applies instead ({bytes, ok}; a failed compile changes state too, so it has a patch as well).
     async patch(file) {
-      if (!patching) ex.fut_patch_record(), (patching = true);
+      if (!patching) ex.fut_patch_record(), (patching = stateNow());  // (a client starts where this one does)
       if (file) path = file;
-      const c = await load(!file), lp = ex.fut_alloc(4), p = ex.fut_patch(lp, c);
-      const bytes = takeBytes(p, lp);
+      const c = await load(!file), lp = ex.fut_alloc(4), bytes = patchEncode(patching, takeBytes(ex.fut_patch(lp, c), lp));
       if (c) ex.fut_retire(c);
-      return { bytes, ok: !!c };
+      return (patching = stateNow()), { bytes, ok: !!c };
     },
     // The client's reload failed (after patch()): the patch that brings back the code it replaced
     revertPatch() {
-      const lp = ex.fut_alloc(4);
-      return takeBytes(ex.fut_revert_patch(lp), lp);
+      const lp = ex.fut_alloc(4), bytes = patchEncode(patching, takeBytes(ex.fut_revert_patch(lp), lp));
+      return (patching = stateNow()), bytes;
     },
     // A client: apply a patch from patch() and run its top level if run, as step() does: did it run? If a reload
     // fails, revert() gives the server's revertPatch(), which it applies once it has put back the data.
     async applyPatch(bytes, run, revert) {
-      const c = withBytes(bytes, (p) => ex.fut_patch_apply(p, bytes.length)), reload = patched;
+      const full = patchDecode(bytes, stateNow()), c = withBytes(full, (p) => ex.fut_patch_apply(p, full.length)), reload = patched;
       patched = true;
       if (!c) return false;
-      if (run && reload) return reloadRun(c, async () => { const b = await revert(); withBytes(b, (p) => ex.fut_patch_revert(p, b.length)); });
+      if (run && reload) return reloadRun(c, async () => {
+        const b = patchDecode(await revert(), stateNow());  // (the data isn't in the state: fut_patch_revert puts it back)
+        withBytes(b, (p) => ex.fut_patch_revert(p, b.length));
+      });
       const st = run ? await runCode(c) : 0;
       return ex.fut_retire(c), st == 0;
     },
