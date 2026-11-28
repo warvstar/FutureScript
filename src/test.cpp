@@ -554,7 +554,9 @@ static V captureEnd() { return box(newStr(popCapture())); }
 static V captureAbort(V e) { popCapture(), throwValue(e, RA()); }  // the block threw: stop capturing, rethrow
 
 // run(file) or run({file, source, args, timeout}): run fut as a child process; {code, out, err, timedOut}.
-// A relative file is found next to the program being run; source is written to a temporary file.
+// A relative file is found next to the program being run; source is written to a temporary file. The timeout is
+// there to catch a hang, so under FUT_UNTIMED (build.py tsan: the sanitizer and N isolates per core, each child too)
+// it's 10 times longer: a child that takes 12 s there isn't hung.
 static V n_run(V o) {
   std::string file, src;
   bool hasSrc = false;
@@ -578,6 +580,9 @@ static V n_run(V o) {
   if (hasSrc == !file.empty()) ERR("@argument run(): give exactly one of file and source");
   if (!file.empty() && file[0] != '/') file = canonicalPath(mainFile.substr(0, mainFile.rfind('/') + 1) + file);
   ProcResult r;
+#if !__wasm__
+  if (getenv("FUT_UNTIMED")) timeout *= 10;
+#endif
   if (!runProcess(args, file, hasSrc ? &src : nullptr, timeout, r)) ERR("@host run(): could not start fut");
   Map* m = make<Map>();
   volatile V keep = box(m);  // on the stack while the strings below allocate
