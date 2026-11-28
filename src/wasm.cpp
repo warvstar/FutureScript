@@ -732,6 +732,7 @@ EXPORT(fut_extern_name) const char* futExternName(int i) {  // "lib\nname" of ho
   Locked code(codeMu);
   return (text = i >= 0 && (size_t)i < externNames.size() ? externNames[i] : ""), text.c_str();
 }
+EXPORT(fut_extern_count) int futExternCount() { Locked code(codeMu); return (int)externNames.size(); }  // host functions named
 EXPORT(fut_set_trycall) void futSetTryCall(u32 slot) { interpSetTryCall(slot); }  // the host's try_call (see interp.cpp)
 EXPORT(fut_isolates) int futIsolates() { return isolates; }  // running now: the program's first, and those it spawned
 EXPORT(fut_seed) void futSeed(double seed) { isolateSeed = (uint64_t)seed; }  // --seed n

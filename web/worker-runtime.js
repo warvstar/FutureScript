@@ -4,6 +4,9 @@
 // The compile is deterministic (same files, same steps, same heap), so it emits the same bytes; tier 2, which
 // compiles while the program runs, is off. A module that doesn't match fails loudly.
 //
+// A library (worker.mjs build --library or --durable: openWorkerProgram) has no sources and doesn't compile: the
+// build made a patch (tools/wasm-reloc), which a fresh instance applies (bundle.patch, and modules by key).
+//
 // createWorker(bundle) -> the Worker's { fetch }. bundle (written by web/worker.mjs):
 //   wasm: fut.wasm (a WebAssembly.Module)       modules: { key: WebAssembly.Module }  (moduleKey of its bytes)
 //   files: { "/app/path": text }                the sources the compiles read (nothing else is readable)
@@ -82,37 +85,42 @@ function lineWriter(log) {  // write(fd, bytes) -> console, a line at a time
 }
 const logLine = (fd, l) => (fd == 2 ? console.error(l) : console.log(l));
 
-// Boot a library once per stateful caller, or share one instance for stateless functions.
-// Worker imports are already-compiled modules. The portable loader below compiles the same assets
-// in environments where that is allowed (Node and browsers).
+// Boot a library once per stateful caller, or share one instance for stateless functions. A library has no sources:
+// a fresh instance applies its patch (web/worker.mjs: what its compile changed), whose modules are the uploaded ones,
+// and runs its top level. Worker imports are already-compiled modules; readProgramBundle compiles the same files where
+// that is allowed (Node and browsers).
 export async function openWorkerProgram(bundle) {
-  const { main, keys } = bundle.serve;
   const errors = [];
   const fut = await createFut({
-    ...futOptions({ wasm: bundle.wasm, read: p => Object.hasOwn(bundle.files, p) ? enc.encode(bundle.files[p]) : null,
-      module: aheadOfTime(bundle.modules, keys, main), tryModule: bundle.tryModule,
+    ...futOptions({ wasm: bundle.wasm, read: () => null, module: uploaded(bundle.modules), tryModule: bundle.tryModule,
       write: lineWriter((fd, line) => { if (fd === 2) errors.push(line); logLine(fd, line); }) }),
     heapMB: bundle.heapMB, std: "/std", importModule: async p => {
       if (!Object.hasOwn(bundle.jsModules, p)) throw new Error(`foreign module absent from Worker bundle: ${p}`);
       return bundle.jsModules[p];
     },
   });
-  if (await fut.start(main)) throw new Error(`${main} did not start:\n${errors.join("\n")}`);
+  if (!await fut.applyPatch(bundle.patch, true)) throw new Error(`${bundle.serve.main} did not start:\n${errors.join("\n")}`);
   return fut;
 }
+// A module() hook for a patch's modules: the uploaded one with the same bytes
+const uploaded = (modules) => (bytes) => {
+  const k = moduleKey(bytes);
+  if (!modules[k]) throw new Error(`module ${k} is not in the bundle: rebuild it with web/worker.mjs (did fut.wasm or fut.js change?)`);
+  return modules[k];
+};
 
 export async function readProgramBundle(base, bytes) {
   const read = path => bytes(new URL(path, base));
   const b = JSON.parse(dec.decode(await read("bundle.json")));
   if (!b.library) throw new Error("expected a Fut library bundle");
   const compile = async path => WebAssembly.compile(await read(path));
-  const [wasm, tryModule, modules, files, jsModules] = await Promise.all([
+  const [wasm, tryModule, modules, patch, jsModules] = await Promise.all([
     compile("fut.wasm"), compile("try.wasm"),
     Promise.all(b.modules.map(async key => [key, await compile(`m/${key}.wasm`)])),
-    Promise.all(b.files.map(async path => [path, dec.decode(await read(path.slice(1) + ".txt"))])),
+    read("patch.bin"),
     Promise.all(b.jsFiles.map(async path => [path, await import(new URL(path.slice(1), base))])),
   ]);
-  return { ...b, wasm, tryModule, modules: Object.fromEntries(modules), files: Object.fromEntries(files), jsModules: Object.fromEntries(jsModules) };
+  return { ...b, wasm, tryModule, modules: Object.fromEntries(modules), patch: new Uint8Array(patch), jsModules: Object.fromEntries(jsModules) };
 }
 
 export function createWorker(bundle) {

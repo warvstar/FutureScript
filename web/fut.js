@@ -657,9 +657,17 @@ export async function createFut(opts) {
     if (!s && p.error) write(2, p.error.endsWith("\n") ? p.error : p.error + "\n");
     return s;
   }
+  // The modules a patch's externs come from, loaded now: a call binds its extern by name, and one JavaScript makes
+  // synchronously (applySync) can't wait for a module to load.
+  const externModules = () => [...new Set(Array.from({ length: ex.fut_extern_count() }, (_, i) => {
+    const nm = cstr(ex.fut_extern_name(i));
+    return nm.slice(0, Math.max(0, nm.indexOf("\n")));
+  }).filter(isModule))];
+  async function loadPatchModules() { for (const lib of externModules()) if (!modules.has(lib)) await loadModule(lib); }
   async function load(reload) {
     const t0 = performance.now(), s = patchedMode ? applyNext() : await compileWith(() => withStr(path, (p) => ex.fut_compile(p, reload, 0, 0)));
     if (!s) return 0;
+    if (patchedMode) await loadPatchModules();
     mainChanged = !!ex.fut_main_changed();
     opts.files?.(cstr(ex.fut_info(1)).split("\n").filter(Boolean));
     if (reload) write(2, `[fut] ${cstr(ex.fut_info(0))} (${(performance.now() - t0).toFixed(2)} ms, ${ex.fut_live() >> 10} KB code)\n`);
@@ -911,6 +919,8 @@ export async function createFut(opts) {
       if (c) ex.fut_retire(c);
       return (patching = stateNow()), { bytes, ok: !!c };
     },
+    // The modules the code binds externs from ("js:/std/ui/dom.js", ...): a client loads them as it applies a patch
+    externModules,
     // The client's reload failed (after patch()): the patch that brings back the code it replaced
     revertPatch() {
       const lp = ex.fut_alloc(4), bytes = patchEncode(patching, takeBytes(ex.fut_revert_patch(lp), lp));
@@ -922,6 +932,7 @@ export async function createFut(opts) {
       const full = patchDecode(bytes, stateNow()), c = withBytes(full, (p) => ex.fut_patch_apply(p, full.length)), reload = patched;
       patched = true;
       if (!c) return false;
+      await loadPatchModules();
       if (run && reload) return reloadRun(c, async () => {
         const b = patchDecode(await revert(), stateNow());  // (the data isn't in the state: fut_patch_revert puts it back)
         withBytes(b, (p) => ex.fut_patch_revert(p, b.length));

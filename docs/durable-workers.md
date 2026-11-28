@@ -29,7 +29,7 @@ Import `std/cloudflare` for SQL queries, synchronous KV storage, transactions, W
 
 `fut worker build --library evaluate --root . src/policy.fut build/policy` builds a module exporting `openProgram()`. The build checks that the entry file defines `evaluate`. Each call to `openProgram()` creates an initialized, independent VM. Call a named top-level function through `program.applySync("evaluate",[argument])` for a synchronous decision, or `await program.apply("evaluate",[argument])` when Fut may wait for I/O. Synchronous calls can run inside a storage transaction and must finish before yielding. Choose a heap size with `--heap-mb`.
 
-The generated `worker.js` imports precompiled Wasm modules for workerd. A browser or Node host can read the same artifacts with `readProgramBundle(baseURL, readBytes)` from the generated `runtime.js`. Cache the bundle, then call `openWorkerProgram(bundle)` for each independent stateful program.
+The bundle has no Fut sources. The build compiles the program once and writes `patch.bin`, the compiled program as a patch, and each `openProgram()` applies it to a fresh VM instead of compiling. The generated `worker.js` imports precompiled Wasm modules for workerd. A browser or Node host can read the same artifacts with `readProgramBundle(baseURL, readBytes)` from the generated `runtime.js`. Cache the bundle, then call `openWorkerProgram(bundle)` for each independent stateful program.
 
 
 ## Serving concurrent requests

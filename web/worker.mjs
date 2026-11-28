@@ -20,10 +20,10 @@
 //   node web/worker.mjs test outdir|bundle [--filter text] [--json]
 //                                                     every shard's tests, under Node, as in Workers
 // Each bundle is a directory `npx wrangler dev` (or `deploy`) runs: worker.js, fut.wasm, the modules its programs
-// compile to (m/*.wasm), their sources (app/, each as <file>.txt), wrangler.toml, and bundle.json (what worker.js imports, for Node).
+// compile to (m/*.wasm), their sources (app/, each as <file>.txt) or for a library its patch (patch.bin) instead,
+// wrangler.toml, and bundle.json (what worker.js imports, for Node).
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { createFut, tryCallBytes } from "./fut.js";
 import { ROOT, createInterpWorker, createWorker, futOptions, moduleKey, runChild, setHeapMB } from "./worker-runtime.js";
@@ -36,12 +36,11 @@ const die = (m, code = 2) => (process.stderr.write(m.endsWith("\n") ? m : m + "\
 // ---- compiling ahead of time: each program in a fresh instance, as the Worker will ----
 const futWasm = readFileSync(join(repo, "build", "fut.wasm"));
 let futModule, HEAP_MB = 32;  // the wasm heap the bundle's code is compiled for (--heap-mb)
-async function compileProgram(root, file, tests, library) {
+async function compileProgram(root, file, tests) {
   futModule ??= await WebAssembly.compile(futWasm);
   const main = ROOT + "/" + relative(root, file).split(sep).join("/"), keys = [], modules = new Map(), files = new Map(), err = [];
-  const jsFiles = new Map();
   const local = (p) => {
-    const base = p.startsWith(ROOT + "/") ? root : library && p.startsWith("/std/") ? join(repo, "std") : null;
+    const base = p.startsWith(ROOT + "/") ? root : null;
     if (!base) return null;
     const path = resolve(base, p.slice(5));
     return path.startsWith(base + sep) ? path : null;
@@ -60,21 +59,38 @@ async function compileProgram(root, file, tests, library) {
     return keys.push(k), modules.set(k, b.slice()), new WebAssembly.Module(b);
   };
   const write = (fd, b) => err.push(Buffer.from(b).toString());
-  const options = futOptions({ wasm: futModule, read, module, write });
-  if (library) Object.assign(options, { std: "/std", importModule: async path => {
-    const source = local(path);
-    if (!source) throw new Error(`cannot import ${path}`);
-    jsFiles.set(path, source);
-    return import(pathToFileURL(source));
-  } });
-  const fut = await createFut(options);
+  const fut = await createFut(futOptions({ wasm: futModule, read, module, write }));
   const ok = await fut.compile(main, tests);
   if (!ok) throw new Error(`${relative(process.cwd(), file)} did not compile:\n${err.join("")}`);
-  if (!tests && !fut.has(library ?? "serve")) throw new Error(`${relative(process.cwd(), file)} defines no fn ${library ?? "serve"}`);
+  if (!tests && !fut.has("serve")) throw new Error(`${relative(process.cwd(), file)} defines no fn serve`);
   if (tests) fut.checkApi();  // it reads the interface files (.api) fut test checks: they go in the bundle too
-  const prog = { main, keys, modules, files, jsFiles, children: new Map(), names: tests ? fut.tests() : undefined };
+  const prog = { main, keys, modules, files, jsFiles: new Map(), children: new Map(), names: tests ? fut.tests() : undefined };
   if (tests && [...files.values()].some((t) => /\brun\s*\(/.test(t))) await findChildren(prog, read, module);
   return prog;
+}
+// A library boots from a patch (tools/wasm-reloc): what its compile changed, which a fresh instance with the same
+// fut.wasm and options applies in place of compiling. Its bundle has the patch and the modules it installs (a
+// Worker can't compile them), but no sources.
+async function patchProgram(root, file, library) {
+  futModule ??= await WebAssembly.compile(futWasm);
+  const main = ROOT + "/" + relative(root, file).split(sep).join("/"), keys = [], modules = new Map(), err = [];
+  const local = (p) => {
+    const base = p.startsWith(ROOT + "/") ? root : p.startsWith("/std/") ? join(repo, "std") : null, path = base && resolve(base, p.slice(5));
+    return path?.startsWith(base + sep) ? path : null;
+  };
+  const read = (p) => { const path = local(p); try { return path && readFileSync(path); } catch { return null; } };
+  const module = (b) => { const k = moduleKey(b); return keys.push(k), modules.set(k, b.slice()), new WebAssembly.Module(b); };
+  const fut = await createFut({ ...futOptions({ wasm: futModule, read, module, write: (fd, b) => err.push(Buffer.from(b).toString()) }), std: "/std" });
+  const { bytes, ok } = await fut.patch(main);
+  if (!ok) throw new Error(`${relative(process.cwd(), file)} did not compile:\n${err.join("")}`);
+  if (!fut.has(library)) throw new Error(`${relative(process.cwd(), file)} defines no fn ${library}`);
+  const jsFiles = new Map();
+  for (const lib of fut.externModules()) {
+    const f = lib.slice(lib.indexOf(":") + 1), source = local(f);
+    if (!lib.startsWith("js") || !source) throw new Error(`${f}: a Worker bundle carries only JavaScript modules, from the program's root or std`);
+    jsFiles.set(f, source);
+  }
+  return { main, keys, modules, files: new Map(), jsFiles, children: new Map(), patch: bytes };
 }
 // The programs a test file's tests start with run(): run its tests (here, under Node) and compile each child as the
 // Worker will (runChild), keeping their modules too.
@@ -104,6 +120,8 @@ function writeBundle(dir, name, progs, serve, library) {
   copyFileSync(join(here, "fut.js"), join(dir, "fut.js")), copyFileSync(join(here, "worker-runtime.js"), join(dir, "runtime.js"));
   for (const [k, b] of modules) writeFileSync(join(dir, "m", k + ".wasm"), b);
   writeFileSync(join(dir, "try.wasm"), tryCallBytes());  // what catches an isolate's error (spawn)
+  const patch = library && progs[0].patch;
+  if (patch) writeFileSync(join(dir, "patch.bin"), patch);
   for (const [f, t] of files) mkdirSync(dirname(join(dir, f)), { recursive: true }), writeFileSync(join(dir, f + ".txt"), t);
   const keys = [...modules.keys()], paths = [...files.keys()];
   const entry = (p) => ({ main: p.main, keys: p.keys, ...(p.names ? { names: p.names } : {}) });
@@ -120,12 +138,13 @@ function writeBundle(dir, name, progs, serve, library) {
     'import { createWorker, openWorkerProgram } from "./runtime.js";', 'import wasm from "./fut.wasm";', 'import tryModule from "./try.wasm";',
     ...keys.map((k, i) => `import m${i} from "./m/${k}.wasm";`),
     ...paths.map((f, i) => `import f${i} from ".${f}.txt";`),
+    ...(patch ? ['import patch from "./patch.bin";'] : []),
     ...[...jsFiles.keys()].map((f, i) => `import * as j${i} from ${JSON.stringify("." + f)};`),
     `const bundle = ${JSON.stringify({ serve: bundle.serve, tests: bundle.tests, children, heapMB: HEAP_MB, library })};`,
     ...(library ? [`bundle.jsModules = { ${[...jsFiles.keys()].map((f,i)=>`${JSON.stringify(f)}: j${i}`).join(", ")} };`] : []),
     `bundle.wasm = wasm, bundle.tryModule = tryModule;`,
     `bundle.modules = { ${keys.map((k, i) => `"${k}": m${i}`).join(", ")} };`,
-    `bundle.files = { ${paths.map((f, i) => `${JSON.stringify(f)}: f${i}`).join(", ")} };`,
+    patch ? "bundle.patch = new Uint8Array(patch);" : `bundle.files = { ${paths.map((f, i) => `${JSON.stringify(f)}: f${i}`).join(", ")} };`,
     ...(library ? ["export const openProgram = () => openWorkerProgram(bundle);"] : ["export default createWorker(bundle);"]), "",
   ];
   writeFileSync(join(dir, "worker.js"), js.join("\n"));
@@ -156,7 +175,7 @@ async function buildServe(file, out, root, library, durable) {
   file = resolve(file);
   root = resolve(root ?? dirname(file));
   if (!file.startsWith(root + sep)) throw new Error("the program must be inside --root");
-  const p = await compileProgram(root, file, false, library), size = writeBundle(resolve(out), workerName(basename(file, ".fut")), [p], true, library);
+  const p = await (library ? patchProgram(root, file, library) : compileProgram(root, file, false)), size = writeBundle(resolve(out), workerName(basename(file, ".fut")), [p], true, library);
   console.log(`${out}: ${p.keys.length} modules, ${(size.bytes / 1024).toFixed(0)} KB (${(size.gzip / 1024).toFixed(0)} KB gzipped)`);
   if (durable) {
     copyFileSync(join(here, "durable-runtime.js"), join(out, "durable-runtime.js"));

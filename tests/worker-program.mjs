@@ -7,21 +7,42 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+const worker = fileURLToPath(new URL("../web/worker.mjs", import.meta.url));
+// As workerd: once the bundle's modules are compiled, no code generation (a library boots from its patch)
+function forbidCodegen() {
+  const no = () => { throw new WebAssembly.CompileError("Wasm code generation disallowed by embedder"); };
+  WebAssembly.Module = new Proxy(WebAssembly.Module, { construct: no });
+  WebAssembly.compile = async () => no();
+}
+async function sources(dir) {  // the bundle's files that are fut sources (none: it has a patch instead)
+  const { readdir } = await import("node:fs/promises");
+  return (await readdir(dir, { recursive: true })).filter(f => /\.(fut|txt)$/.test(f));
+}
+
 test("compiled libraries preserve per-instance state and reject reserved reference keys", async t => {
   const dir = await mkdtemp(join(tmpdir(), "fut-library-"));
   t.after(() => rm(dir, {recursive:true, force:true}));
-  const main = join(dir, "counter.fut"), out = join(dir, "bundle");
+  const main = join(dir, "counter.fut"), out = join(dir, "bundle"), room = join(dir, "room");
   await writeFile(main, `var count=0
 fn dispatch(arg) {
   if arg=="next" { count+=1 return count }
   if typeOf(arg)=="string" { return parseJson(arg) }
   return arg
 }`);
-  execFileSync(process.execPath, [fileURLToPath(new URL("../web/worker.mjs",import.meta.url)), "build",
-    "--library", "dispatch", "--heap-mb", "8", main, out]);
+  execFileSync(process.execPath, [worker, "build", "--library", "dispatch", "--heap-mb", "8", main, out]);
+  execFileSync(process.execPath, [worker, "build", "--durable", "Room", "--binding", "ROOMS",
+    fileURLToPath(new URL("../examples/worker/room.fut", import.meta.url)), room]);
+  assert.deepEqual([...await sources(out), ...await sources(room)], []);
   const base = pathToFileURL(out + "/");
   const {readProgramBundle, openWorkerProgram} = await import(new URL("runtime.js",base));
-  const bundle = await readProgramBundle(base, readFile);
+  const bundle = await readProgramBundle(base, readFile), roomBundle = await readProgramBundle(pathToFileURL(room + "/"), readFile);
+  forbidCodegen();
+  // a durable object: its first event calls std/cloudflare's JavaScript synchronously (its module loaded with the patch)
+  const store = new Map([["messages", 4]]);
+  class Host { ctx = { storage: { kv: { get: k => store.get(k), put: (k, v) => store.set(k, v) } } }; }
+  const r = await openWorkerProgram(roomBundle);
+  assert.deepEqual(r.applySync("durable", [{ type: "fetch", headers: {} }, new Host()]), { body: { messages: 4 } });
+  assert.equal(r.applySync("route", [{ url: "https://x.example/lobby?x=1" }]), "/lobby");
   const a = await openWorkerProgram(bundle), b = await openWorkerProgram(bundle);
   assert.equal(a.applySync("dispatch", ["next"]), 1);
   assert.equal(await a.apply("dispatch", ["next"]), 2);

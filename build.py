@@ -862,8 +862,9 @@ def runner_codes(exe):
 
 
 def runner_worker(exe):
-    """Cloudflare Workers (web/worker.mjs): a serve bundle answers requests and test bundles (in shards, with run()
-    children) pass, all under Node with code generation off as in a Worker; a module that doesn't match fails loudly.
+    """Cloudflare Workers (web/worker.mjs): a serve bundle answers requests, test bundles (in shards, with run()
+    children) pass, and libraries boot from a patch with no sources, all under Node with code generation off as in a
+    Worker; a module that doesn't match fails loudly.
     With wrangler on PATH, the serve bundle also answers a request in workerd (wrangler dev)."""
     if exe.suffix != ".wasm" or exe.name == "fut-mt.wasm":
         return True, "the single-thread wasm build only"
@@ -883,6 +884,9 @@ def runner_worker(exe):
     last = json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else {}
     if t.returncode or len(m.get("shards", [])) != 2 or r.returncode or last.get("failed") or last.get("errors") or last.get("passed", 0) < 33:
         return False, f"tests: {t.stdout}{t.stderr}\n  {r.stdout[-800:]}{r.stderr[-800:]}"
+    lib = subprocess.run(["node", "--test", str(ROOT / "tests" / "worker-program.mjs")], capture_output=True, text=True, timeout=120)
+    if lib.returncode:  # libraries (--library, --durable): no sources, booted from a patch
+        return False, "library: " + (lib.stdout + lib.stderr)[-1500:]
     bj = d / "serve" / "bundle.json"  # a compile that doesn't match what was compiled ahead of time: a clear 500
     bundle = json.loads(bj.read_text())
     bundle["serve"]["keys"].reverse()
@@ -1213,7 +1217,7 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut test --changed: reruns what an edit affects", runner_changed),
                 ("std: imports without dep, names, property tests, pure externs", runner_std),
                 ("web/site.mjs: a page as a static site that runs from its own files", runner_site),
-                ("Cloudflare Workers: serve, test shards, compiled ahead of time", runner_worker)]
+                ("Cloudflare Workers: serve, test shards, libraries from a patch", runner_worker)]
 
 
 def fuzz(exe, n=300, seed=None):
