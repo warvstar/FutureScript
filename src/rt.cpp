@@ -55,6 +55,12 @@ int intern(std::string_view s) {
     for (auto& e : std::exchange(tab, std::vector<SymSlot>(tab.size() * 2))) if (e.id >= 0) symSlot(e.s, e.h) = e;
   return id;
 }
+int symFind(std::string_view s) {  // its id, -1 if no name s was interned (and none is)
+  uint32_t h = 2166136261u;
+  for (char c : s) h = (h ^ (uint8_t)c) * 16777619u;
+  Locked g(symMu);
+  return symSlot(s, h).id;
+}
 const std::string& symName(int s) { return nameBlocks[s / NB].load(std::memory_order_acquire)[s % NB]; }
 
 static int nextGlobal;
@@ -132,32 +138,54 @@ void StateIO::section(const char* name) {
   str(got);
   if (got != n) fprintf(stderr, "fut: state: expected section %s, got %s\n", name, got.c_str()), exit(1);
 }
+void stateFail(const std::string& what) { fprintf(stderr, "fut: patch: %s\n", what.c_str()), abort(); }
 void symbolsState(StateIO& io) {  // names in id order (a client interns the new ones, which get the same ids)
   io.section("symbols");
   u32 n = (u32)nnames.load();
   io.raw(n);
   for (u32 i = 0; i < n; i++) {
-    std::string s = symName((int)i);
+    std::string s = io.loading ? "" : symName((int)i);
     io.str(s);
+    if (io.loading && (i < (u32)nnames.load() ? symName((int)i) != s : intern(s) != (int)i)) stateFail("symbol " + std::to_string(i) + " is not " + s);
   }
+  if (io.loading && (u32)nnames.load() != n) stateFail("the client has symbols the server lacks");
 }
 extern bool stepsOn;
 size_t ffiThunks();
 void globalsState(StateIO& io) {  // globals (and each Fn or class one's value), constants, inline caches, ...
   io.section("globals");
-  io.put((u32)globals.size()), io.put(nextGlobal);
-  for (size_t i = 0; i < globals.size(); i++) {
+  u32 n = (u32)globals.size();
+  int next = nextGlobal;
+  io.raw(n), io.raw(next);
+  if (io.loading) {
+    globals.resize(n);
+    for (int s = nextGlobal; s < next; s++) newGlobalSlot(s);
+  }
+  for (u32 i = 0; i < n; i++) {
     Global& g = globals[i];
-    io.put(g.slot), io.put(g.cell), io.put(g.kind), io.put((uint64_t)(uintptr_t)g.stub), io.put((uint64_t)(uintptr_t)g.o);
-    io.put(g.inited), io.put(g.type), io.put(g.typeSite);
-    if (g.slot >= 0 && g.o && (g.kind == 'f' || g.kind == 'c')) io.put(vm->globals[g.slot]);
+    io.raw(g.slot), io.raw(g.cell), io.raw(g.kind), io.raw(g.stub), io.raw(g.o), io.raw(g.inited), io.raw(g.type), io.raw(g.typeSite);
+    if (g.slot >= 0 && g.o && (g.kind == 'f' || g.kind == 'c')) io.raw(vm->globals[g.slot]);
   }
   io.section("consts");
   io.pods(consts);
   io.section("ics");
-  io.put(nics), io.put(icEpoch), io.pods(setICs);
+  int k = nics;
+  u32 epoch = icEpoch;
+  std::vector<int> set = setICs;
+  io.raw(k), io.raw(epoch), io.pods(set);
+  if (io.loading) {
+    Locked g(icMu);
+    for (VM* v : vms) for (int i = nics; i < k; i++) v->ics[i].key = EMPTY;
+    nics = k, setICs = std::move(set);
+    if (epoch != icEpoch) {
+      icEpoch = epoch;
+      for (VM* v : vms) for (int i = 0; i < nics; i++) v->ics[i].key = EMPTY;
+    }
+  }
   io.section("misc");
-  io.put(classCount), io.str(mainFile), io.put(stepsOn), io.put((uint64_t)ffiThunks());
+  uint64_t ext = ffiThunks();
+  io.raw(classCount), io.str(mainFile), io.raw(stepsOn), io.raw(ext);
+  if (io.loading && ext != ffiThunks()) stateFail("extern fns are not in patches yet");
 }
 VM* vmNew() {
 #if __wasm__

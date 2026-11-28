@@ -489,7 +489,7 @@ static void refill(Heap& h, int c) {  // runs[c] has no room: the next free run,
   pages[i].type = 1, pages[i].cls = (uint8_t)c, pages[i].n = 0, h.inUse++;
   startRun(h, c, i, 0, PAGE / sizeClasses[c] * (sizeClasses[c] / GRAN));
 }
-static std::vector<Obj*> imageObjs;  // everything allocated in the image, in order (imageState)
+static std::vector<std::pair<Obj*, u32>> imageObjs;  // everything allocated in the image, in order, and its size (imageState)
 void* gcAlloc(size_t bytes) {
   Heap& h = H();
   void* p;
@@ -500,68 +500,103 @@ void* gcAlloc(size_t bytes) {
     if (r.end - r.cur < sizeClasses[c]) refill(h, c);
     p = (void*)std::exchange(r.cur, r.cur + sizeClasses[c]);
   }
-  if (&h == imageHeap) imageObjs.push_back((Obj*)p);
+  if (&h == imageHeap) imageObjs.push_back({(Obj*)p, (u32)bytes});
   return p;
 }
-// The image: where its next objects go, and what each object holds that the compile wrote. Not what the program
-// writes at run time: a class's cached init, or its layout (and instance size), which rt_setf grows for an open
-// class. Compiled code never reads a layout (field slots come from inline caches), and a commit only adds the
-// declared fields to it, which `fields` has.
+void reshape(Class* c);
+template <class T> static void construct(Obj* o) {  // as make<T> does, at o (in the image)
+  new (o) T();
+  o->kind = T::KIND;
+  if constexpr (T::KIND == K::List || T::KIND == K::Map || T::KIND == K::Class) imageHeap->owners.push_back(o);
+}
+// The image: each object, where it is and what it holds that the compile wrote. A client allocates the objects it
+// lacks, which land where the server's did, as the image allocator depends only on what was compiled before.
+// Not what the program writes at run time: a class's cached init, or its layout (and instance size), which rt_setf
+// grows for an open class. Compiled code never reads a layout (field slots come from inline caches), and a commit
+// only adds the declared fields to it, which `fields` has: loading adds them too, as the commit did.
 void imageState(StateIO& io) {
   io.section("image");
-  if (io.loading) fputs("fut: imageState: loading is not done yet\n", stderr), exit(1);
-  auto off = [](const void* p) { return (uint64_t)((uintptr_t)p - (uintptr_t)base); };
-  auto val = [&](V v) { io.put(v); };  // (the region is at the same address in both instances)
-  io.put((uint64_t)imageLow), io.put((uint64_t)imageObjs.size());
-  for (int c = 0; c <= NCLS; c++) io.put(imageHeap->runs[c].cur ? off((void*)imageHeap->runs[c].cur) : 0), io.put(imageHeap->runs[c].end ? off((void*)imageHeap->runs[c].end) : 0);
-  for (Obj* o : imageObjs) {
-    io.put(off(o)), io.put(o->kind), io.put(o->typed), io.put(o->nslots), io.put(o->cid);
-    switch (o->kind) {
+  auto off = [](const void* p) { return (u32)((uintptr_t)p - (uintptr_t)base); };
+  uint64_t n = imageObjs.size();
+  size_t had = n;
+  io.raw(n);
+  if (io.loading && n < had) stateFail("the client's image has objects the server's lacks");
+  for (uint64_t i = 0; i < n; i++) {
+    Obj* o = i < had ? imageObjs[i].first : nullptr;
+    u32 at = o ? off(o) : 0, bytes = o ? imageObjs[i].second : 0;
+    K kind = o ? o->kind : K::Free;
+    io.raw(at), io.raw(bytes), io.raw(kind);
+    if (!o) {  // (loading)
+      ImageScope image;
+      o = (Obj*)gcAlloc(bytes);
+      if (off(o) != at) stateFail("an image object landed at " + std::to_string(off(o)) + ", not " + std::to_string(at));
+      u32 classes = classCount;  // (a Class's constructor numbers it: the patch says what its id is)
+      switch (kind) {
+        case K::Str: o->kind = K::Str; break;
+        case K::Fn: construct<Fn>(o); break;
+        case K::List: construct<List>(o); break;
+        case K::Map: construct<Map>(o); break;
+        case K::Class: construct<Class>(o); break;
+        case K::Clo: construct<Clo>(o); break;
+        default: stateFail("an image object of kind " + std::to_string((int)kind));
+      }
+      classCount = classes;
+    } else if (o->kind != kind) stateFail("image object " + std::to_string(i) + " is of another kind");
+    io.raw(o->typed), io.raw(o->nslots), io.raw(o->cid);
+    switch (kind) {
       case K::Str: {
         Str* s = (Str*)o;
-        io.put(s->len), io.put(s->hash), io.b.insert(io.b.end(), s->s(), s->s() + s->len);
+        io.raw(s->len), io.raw(s->hash);
+        if (io.loading) memcpy(s->s(), io.b.data() + io.at, s->len), s->s()[s->len] = 0, io.at += s->len;
+        else io.b.insert(io.b.end(), s->s(), s->s() + s->len);
         break;
       }
       case K::Fn: {
         Fn* f = (Fn*)o;
-        io.put((uint64_t)(uintptr_t)f->code), io.put(f->arity), io.put(f->name), io.put(f->op);
+        io.raw(f->code), io.raw(f->arity), io.raw(f->name), io.raw(f->op);
         break;
       }
       case K::List: {
         List* l = (List*)o;
-        io.put((u32)l->v.size());
-        for (V v : l->v) val(v);
-        io.put(l->etype), io.put(l->esite);
+        io.pods(l->v), io.raw(l->etype), io.raw(l->esite);
         break;
       }
       case K::Map: {
         Map* m = (Map*)o;
-        io.put((u32)m->e.size());
-        for (auto [k, v] : m->e) val(k), val(v);
-        io.put(m->used), io.put(m->etype), io.put(m->esite);
+        io.pods(m->e), io.pods(m->idx), io.raw(m->used), io.raw(m->etype), io.raw(m->esite);
         break;
       }
       case K::Class: {
         Class* c = (Class*)o;
-        io.put(c->name), io.put(c->id), io.put(c->sum), io.put(c->super ? off(c->super) : 0);
-        io.put((u32)c->methods.size());
-        for (auto [m, f] : c->methods) io.put(m), io.put(off(f));
-        io.put((u32)c->fields.size());
-        for (auto [f, d] : c->fields) io.put(f), val(d);
-        io.put((u32)c->collectionInits.size());
-        for (auto [f, k] : c->collectionInits) io.put(f), io.put(k);
-        io.put((u32)c->ftypes.size());
-        for (auto& t : c->ftypes) io.put(t.sym), io.put(t.type), io.put(t.site);
+        io.raw(c->name), io.raw(c->id), io.raw(c->sum), io.raw(c->super);
+        io.pods(c->methods), io.pods(c->fields), io.pods(c->collectionInits);
+        io.each(c->ftypes, [&](Class::FieldType& t) { io.raw(t.sym), io.raw(t.type), io.raw(t.site); });
+        if (io.loading) {
+          Locked g(layoutMu);
+          size_t was = c->layout.size();
+          for (auto& [f, d] : c->fields) c->layout.add(f);
+          if (c->layout.size() != was) reshape(c);
+        }
         break;
       }
       case K::Clo: {
         Clo* c = (Clo*)o;
-        io.put(off(c->fn)), io.put(c->n);
-        for (u32 i = 0; i < c->n; i++) val(c->env()[i]);
+        io.raw(c->fn), io.raw(c->n);
+        for (u32 k = 0; k < c->n; k++) io.raw(c->env()[k]);
         break;
       }
       default: break;
     }
+  }
+  // where the next image objects go: the same, once the client has made the same ones
+  uint64_t low = imageLow;
+  io.raw(low);
+  if (io.loading && low != imageLow) stateFail("the image's pages differ");
+  for (int c = 0; c <= NCLS; c++) {
+    Run& r = imageHeap->runs[c];
+    u32 cur = r.cur ? off((void*)r.cur) : 0, end = r.end ? off((void*)r.end) : 0, c2 = cur, e2 = end;
+    io.raw(c2), io.raw(e2);
+    if (io.loading && (c2 != cur || e2 != end)) stateFail("the image's allocation runs differ");
   }
 }
 

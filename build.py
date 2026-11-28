@@ -1155,16 +1155,17 @@ def runner_refs(exe):
         return ok, f"{check!r}\n{writes!r}\n{missing!r}\n{bad!r}"
 
 
-def runner_twoheap(exe):
-    """A reload compiles the same bytes, and writes the same runtime state, whatever the program did meanwhile
-    (tools/wasm-reloc): what lets a server compile for a client that has no sources."""
+def runner_reloc(exe):
+    """Reloads compiled by a server (tools/wasm-reloc): a client that has no sources applies the server's patches and
+    ends up as a client that compiled them, in state and output; and the server's code and state are the compiling
+    client's, whatever its program did meanwhile."""
     if exe.name != "fut.wasm":
         return True, "fut.wasm only"
     cases = sorted((ROOT / "tools" / "wasm-reloc" / "cases").glob("step*.fut"))
     # and a last step with more new bodies than a 4096-byte block of cells holds, made after the client has run
-    big = ROOT / "build" / "twoheap-many.fut"
+    big = ROOT / "build" / "reloc-many.fut"
     big.write_text(cases[-1].read_text() + "".join(f"fn many{i}(x) {{ return x * {i} }}\n" for i in range(4300)))
-    r = subprocess.run(["node", str(ROOT / "tools" / "wasm-reloc" / "twoheap.mjs"), *map(str, cases), str(big)], capture_output=True, text=True, timeout=300)
+    r = subprocess.run(["node", str(ROOT / "tools" / "wasm-reloc" / "reloc.mjs"), *map(str, cases), str(big)], capture_output=True, text=True, timeout=300)
     return r.returncode == 0, (r.stdout + r.stderr).strip()
 
 
@@ -1175,7 +1176,7 @@ def runner_lsp(exe):
 
 
 RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fmath),
-                ("wasm reloads compile the same bytes and state on a client and a server", runner_twoheap),
+                ("wasm reloads: a client without sources applies a server's patches", runner_reloc),
                 ("fetch idleTimeout: a silent server fails fast, a trickling one doesn't", runner_fetch_idle),
                 ("fut --record / --replay: the same run again, sleeps skipped", runner_replay),
                 ("fut test --json: statuses, details, output", runner_json),

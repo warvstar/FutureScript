@@ -57,3 +57,6 @@ var m = {}
 for k in 0..200 { m["k{k}"] = k }
 fn setq(o) { o.qq = 1 }
 for b in bags { setq(b) }
+fn report(s) { print(s) return s }
+var v0 = report("s0 {area(Shape.Circle(1))} {g1} {w} {left} {len(bags)}")
+var v1 = report("s1 {go()}")

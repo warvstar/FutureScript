@@ -97,8 +97,14 @@ V n_init(V i, V v) {  // shared@init(cell, value): its declaration. Only the fir
 
 void sharedState(StateIO& io) {  // the cells' names (their values are the program's)
   io.section("shared");
-  io.raw(ncells);
-  for (int i = 0; i < ncells; i++) io.str(cells[i]->name);
+  int n = ncells;
+  io.raw(n);
+  for (int i = 0; i < n; i++) {
+    std::string name = io.loading ? "" : cells[i]->name;
+    io.str(name);
+    if (io.loading && i >= ncells) cells[i] = new Cell{name, false, {{0, NIL}}}, byName[name] = i;
+  }
+  ncells = n;
 }
 int sharedCell(const std::string& name) {
   FrozenLock l;

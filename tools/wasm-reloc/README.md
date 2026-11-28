@@ -5,14 +5,14 @@ has them compiles each change and sends the client what to install.
 
 ## Step 1: the same compile gives the same bytes (done)
 
-`twoheap.mjs` runs the same sequence of compiles in two fut.wasm instances. The client runs each step's top level, so
-its heap, caches and collections differ. The server only compiles. At every step their modules must be byte for byte
-the same, and so must the runtime state the compiles wrote (`fut_state`: symbols, globals, constants, inline caches,
+`reloc.mjs` runs the same sequence of compiles in fut.wasm instances. The client runs each step's top level, so its
+heap, caches and collections differ. The server only compiles. At every step their modules must be byte for byte the
+same, and so must the runtime state the compiles wrote (`fut_state`: symbols, globals, constants, inline caches,
 the image's objects, type and effect tables, expect sites, shared cells, GPU translations, the function table's
-bookkeeping). Each table has a walk (`symbolsState` and so on) that saves it as bytes; step 2 will load from them.
+bookkeeping). Each table has a walk (`symbolsState` and so on) that saves it as bytes, or loads it (step 2).
 
 ```
-node tools/wasm-reloc/twoheap.mjs tools/wasm-reloc/cases/step*.fut   # also in python3 build.py test --wasm
+node tools/wasm-reloc/reloc.mjs tools/wasm-reloc/cases/step*.fut   # also in python3 build.py test --wasm
 ```
 
 Three things made the client's code depend on what it had run, and all are fixed:
@@ -39,10 +39,39 @@ inline caches), so a patch has to add the declared fields to the client's layout
 Still off on a patched client: tier 2, which compiles while the program runs, into the image (it would need its own
 area), and the live REPL.
 
-## Step 2: what a patch carries (next)
+## Step 2: a client without sources applies the server's patches (done, for the cases below)
 
-Module bytes are not enough. A compile also changes runtime state that the code relies on: the image's new objects
-(their bytes), symbols, globals, classes and their method tables, inline caches, type descriptions, the stubs to
-repoint, and the reload's bookkeeping (what changed, which var initializers run, `reload()`). Step 2 records those
-changes as data, so a client without the compiler can apply them, and checks a patched client against one that
-compiled the sources.
+After each compile the server makes a patch (`fut.patch(file)`, `fut_patch`): every table's walk, saved, then the
+modules the compile installed and what `fut_compile` returned (the top level's slot, the reload log, the new vars). A
+client applies it (`fut.applyPatch(bytes, run)`, `fut_patch_apply`): each walk loads, then the modules are installed,
+then it runs the top level as if it had compiled it. Loading checks that the client was where the server was: each
+new symbol gets the server's id, each new image object lands at the server's address (the client allocates the
+objects it lacks, by kind), the function table grows to the same size. Otherwise it stops (`stateFail`).
+
+Loading does what the compile did to state the program shares: new globals start nil in every isolate's block, and
+each fn or class global gets its value; new inline caches start empty, and all are emptied when the server's
+`clearICs` ran; a class gets the server's methods and declared fields, and its layout gets those fields added (not
+replaced); cells of bodies the server replaced are set.
+
+`reloc.mjs` checks a third instance, the patched client, which has no sources: at every step its state, its modules
+and what it prints must be the compiling client's. The cases add and patch functions, methods, closures, classes, an
+enum, an effect and its handler, a named type, a shared var, contracts and maps, and have a step that doesn't compile
+(it changes state too: symbols, type and site tables and image objects aren't undone, so its patch carries that) and
+one that follows it. The build's test adds a step with 4300 new bodies.
+
+Each patch has the whole state (40 to 100 KB here). Most tables only grow and image strings never change, so a patch
+could have only what is new since the last one; it is not done yet.
+
+Patches form a chain: each is made from the state after the one before, and a client must apply them all, in order.
+The server must also do what the client does to state between compiles: retire each top level (`fut.patch` does).
+The host asking for a function by name (`fut_fn`, `fut_pin_fn`) no longer interns the name, which would give the
+client a symbol the server lacks.
+
+Not yet in patches:
+
+- **A failed reload's rollback.** The client undoes the data (`txnAbort`), but the old code comes back by compiling
+  the previous sources again (`revertReload`). The server would make that patch, once the client says it failed.
+- **Extern fns**: their indices come from the host's module list as the compiler binds them. Applying a patch with
+  externs stops.
+- Threads (fut-mt.wasm), the interpreter (`interp`), tier 2, the live REPL, and `fut test`.
+- The client is fut.wasm, which has the compiler, though it never runs it. A runtime without it is a separate build.

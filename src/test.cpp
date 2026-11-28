@@ -12,7 +12,12 @@ void expectsState(StateIO& io) {
   Locked l(sitesMu);
   u32 n = (u32)sites.size();
   io.raw(n);
-  for (auto& s : sites) io.str(s.file), io.str(s.text), io.str(s.left), io.str(s.right), io.raw(s.line), io.raw(s.op), io.raw(s.throws), io.str(s.contract);
+  for (u32 i = 0; i < n; i++) {
+    ExpectSite fresh;
+    ExpectSite& s = io.loading ? fresh : sites[i];
+    io.str(s.file), io.str(s.text), io.str(s.left), io.str(s.right), io.raw(s.line), io.raw(s.op), io.raw(s.throws), io.str(s.contract);
+    if (io.loading && i >= sites.size()) sites.push_back(std::move(fresh));
+  }
 }
 static const ExpectSite& siteAt(size_t i) { Locked l(sitesMu); return sites.at(i); }
 

@@ -105,11 +105,12 @@ void effectsState(StateIO& io) {
   io.each(sites, [&](Site& s) { io.str(s.fn), io.str(s.text), io.raw(s.mask); });
   io.each(ops, [&](OpInfo& o) {
     io.str(o.name), io.raw(o.effect), io.raw(o.arity), io.raw(o.user), io.pods(o.ptypes), io.pods(o.psites), io.raw(o.rtype), io.raw(o.rsite);
-    io.put((uint64_t)(uintptr_t)o.fn);
+    io.raw(o.fn);
   });
   std::vector<std::pair<int, uint64_t>> bits(userBits.begin(), userBits.end());
   std::sort(bits.begin(), bits.end());
   io.pods(bits);
+  if (io.loading) userBits = {bits.begin(), bits.end()};
   for (int i = 0; i < EFF_LEVEL; i++) io.str(effName[i]), io.pods(effOps[i]);
   io.raw(nextBit), io.raw(printOp);
 }

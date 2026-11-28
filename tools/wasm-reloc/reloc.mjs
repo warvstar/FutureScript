@@ -1,0 +1,80 @@
+// Reloads compiled by a server: does a client that has no sources, applying a server's patches, end up as one that
+// compiled them?
+//   node tools/wasm-reloc/reloc.mjs P0.fut P1.fut [P2.fut ...]   (DUMP=dir: write differing modules there)
+// Three fut.wasm instances go through the same steps (P0, then a reload to P1, and so on):
+// - a client compiles each step and runs its top level, which changes its heap, caches and collections;
+// - a server only compiles, and makes a patch of each step (fut.patch);
+// - a patched client has no sources: it applies the server's patches (fut.applyPatch) and runs each top level.
+// At each step the server's modules and runtime state (fut_state) must be the client's, so the code doesn't depend on
+// what the program did. And the patched client's must be the client's too, and so must its output. A step that
+// doesn't compile must fail on all three.
+import { readFileSync, writeFileSync } from "node:fs";
+import { createFut } from "../../web/fut.js";
+
+const steps = process.argv.slice(2).map((f) => readFileSync(f, "utf8"));
+const wasm = await WebAssembly.compile(readFileSync(new URL("../../build/fut.wasm", import.meta.url)));
+const enc = new TextEncoder(), dec = new TextDecoder();
+
+function state(fut) {  // [the state's bytes, [[section, start, end]]]
+  const ex = fut.exports, lp = ex.fut_alloc(4), p = ex.fut_state(lp), len = new Uint32Array(fut.memory.buffer, lp, 1)[0];
+  const bytes = new Uint8Array(fut.memory.buffer, p, len).slice(), m = new Uint8Array(fut.memory.buffer);
+  let q = ex.fut_state_sections(), t = "";
+  while (m[q]) t += String.fromCharCode(m[q++]);
+  const secs = t.trim().split("\n").map((l) => l.split(" ")).map(([n, a]) => [n, +a]);
+  return ex.fut_free(lp), [bytes, secs.map(([n, a], i) => [n, a, i + 1 < secs.length ? secs[i + 1][1] : len])];
+}
+
+// kind: "client", "server" or "patched" (patches: the server's). Each step's {ok, mods, state, out, err}.
+async function side(kind, patches) {
+  const files = new Map(), result = [];
+  let cur = { mods: [], out: "", err: "" };  // (startup's)
+  const fut = await createFut({
+    wasm, noTier: true, verbose: false, heapMB: 32,
+    read: (p) => (kind != "patched" && files.has(p) ? enc.encode(files.get(p)) : null),
+    write: (fd, b) => (fd == 1 ? (cur.out += dec.decode(b)) : (cur.err += dec.decode(b))),
+    dump: (b) => cur.mods.push(b),
+  });
+  for (let i = 0; i < steps.length; i++) {
+    files.set("/app/main.fut", steps[i]), result.push((cur = { mods: [], out: "", err: "" }));
+    const file = i == 0 ? "/app/main.fut" : null;
+    if (kind == "client") cur.ok = await fut.step(file, true);
+    else if (kind == "server") ({ bytes: cur.patch, ok: cur.ok } = await fut.patch(file));
+    else cur.ok = await fut.applyPatch(patches[i], true);
+    cur.state = state(fut);
+  }
+  return result;
+}
+function stateDiff([a, as], [b, bs]) {  // "" if the same, else the sections that differ
+  const out = [];
+  for (let i = 0; i < Math.max(as.length, bs.length); i++) {
+    const [n, s, e] = as[i] ?? ["?", 0, 0], [n2, s2, e2] = bs[i] ?? ["?", 0, 0];
+    if (n != n2) return out.push(`sections ${n} / ${n2}`), out.join(", ");
+    let j = 0;
+    while (s + j < e && s2 + j < e2 && a[s + j] == b[s2 + j]) j++;
+    if (s + j < e || s2 + j < e2) out.push(`${n} (${e - s} / ${e2 - s2} bytes, first difference at ${j})`);
+  }
+  return out.join(", ");
+}
+const sameMods = (a, b) => a.length == b.length && a.every((m, i) => m.length == b[i].length && m.every((x, j) => x == b[i][j]));
+
+const client = await side("client"), server = await side("server");
+const patched = await side("patched", server.map((s) => s.patch));
+let same = true;
+for (let s = 0; s < steps.length; s++) {
+  const c = client[s], problems = [];
+  for (const [name, o] of [["server", server[s]], ["patched", patched[s]]]) {
+    if (o.ok != c.ok) problems.push(`${name} ${o.ok ? "ran" : "failed"}, the client ${c.ok ? "ran" : "failed"}`);
+    if (!sameMods(o.mods, c.mods)) problems.push(`${name}'s modules differ`);
+    const d = stateDiff(o.state, c.state);
+    if (d) problems.push(`${name}'s state differs: ${d}`);
+  }
+  if (patched[s].out != c.out) problems.push(`the patched client printed ${JSON.stringify(patched[s].out.slice(0, 200))}, the client ${JSON.stringify(c.out.slice(0, 200))}`);
+  const bytes = c.mods.reduce((n, m) => n + m.length, 0);
+  console.log(`step ${s}: ${c.ok ? "ran" : "failed"}, ${c.mods.length} modules (${bytes} bytes), state ${c.state[0].length} bytes, patch ${server[s].patch.length} bytes: ${problems.length ? "DIFFERENT" : "same"}`);
+  for (const p of problems) console.log("  " + p);
+  if (problems.length) for (const [n, o] of [["client", c], ["patched", patched[s]]]) if (o.err.replace(/^\[fut\].*\n/gm, "")) console.log(`  ${n} stderr: ${o.err.trim().slice(0, 600)}`);
+  if (problems.length && process.env.DUMP) c.mods.forEach((m, i) => (writeFileSync(`${process.env.DUMP}/s${s}-client${i}.wasm`, m), server[s].mods[i] && writeFileSync(`${process.env.DUMP}/s${s}-server${i}.wasm`, server[s].mods[i])));
+  same &&= !problems.length;
+}
+console.log(same ? "SAME" : "DIFFERENT");
+process.exit(same ? 0 : 1);

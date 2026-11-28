@@ -369,6 +369,7 @@ inline TLS uintptr_t* stackTop;
 #define SYM_S(k) S_##k,
 enum { KEYWORDS(SYM_ENUM) NKW, S_FIRST = NKW - 1, EXTRA_SYMS(SYM_S) };
 int intern(std::string_view);
+int symFind(std::string_view);  // -1: not interned (the host asking for a name must not add one: tools/wasm-reloc)
 const std::string& symName(int);
 
 // ---- the VM block pinned in x28; JIT code reaches helpers and globals with one ldr ----
@@ -473,9 +474,16 @@ struct StateIO {
     for (auto& x : v) f(x);
   }
   template <class T> void pods(std::vector<T>& v) { each(v, [&](T& x) { raw(x); }); }
+  void bytes(std::vector<uint8_t>& v) {
+    u32 n = (u32)v.size();
+    raw(n);
+    if (loading) v.assign(b.begin() + at, b.begin() + at + n), at += n;
+    else b.insert(b.end(), v.begin(), v.end());
+  }
   void section(const char* name);  // (save: written, with where it starts; load: checked)
   std::vector<std::pair<std::string, size_t>> sections;
 };
+[[noreturn]] void stateFail(const std::string& what);  // a client's state isn't the one the patch was made from
 void symbolsState(StateIO&), globalsState(StateIO&), imageState(StateIO&), typesState(StateIO&),
     effectsState(StateIO&), expectsState(StateIO&), sharedState(StateIO&), gpuState(StateIO&);
 

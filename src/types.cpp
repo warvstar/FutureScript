@@ -51,14 +51,16 @@ uint64_t typeResolve(uint64_t t) {
   }
   return t;
 }
-void typesState(StateIO& io) {  // type sites and compound types, in order (the maps are built from them)
+void typesState(StateIO& io) {  // type sites and compound types, in order (a client doesn't compile: no maps)
   io.section("types");
   io.each(sites, [&](TypeSite& t) { io.str(t.what), io.str(t.type); });
   u32 n = ndesc.load();
   io.raw(n);
   for (u32 i = 0; i < n; i++) {
-    TypeDesc& d = *descs[i];
-    io.put(d.k), io.put(d.lit), io.pods(d.alts), io.str(d.s), io.put(d.n), io.put(d.v), io.pods(d.fields), io.put(d.key), io.put(d.elem);
+    TypeDesc fresh;
+    TypeDesc& d = io.loading ? fresh : *descs[i];
+    io.raw(d.k), io.raw(d.lit), io.pods(d.alts), io.str(d.s), io.raw(d.n), io.raw(d.v), io.pods(d.fields), io.raw(d.key), io.raw(d.elem);
+    if (io.loading && i >= ndesc.load()) descs[i] = new TypeDesc(std::move(fresh)), ndesc.store(i + 1);
   }
 }
 const TypeDesc* typeDesc(uint64_t t) {

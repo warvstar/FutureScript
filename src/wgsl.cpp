@@ -952,10 +952,13 @@ void gpuState(StateIO& io) {
   std::vector<int> syms;
   for (auto& [s, i] : gpuInfos) syms.push_back(s);
   std::sort(syms.begin(), syms.end());
-  io.put((u32)syms.size());
-  for (int s : syms) {
+  u32 n = (u32)syms.size();
+  io.raw(n);
+  if (io.loading) gpuInfos.clear(), syms.resize(n);
+  for (int& s : syms) {
+    io.raw(s);
     GpuInfo& i = gpuInfos[s];
-    io.put(s), io.str(i.wgsl), io.str(i.entry), io.str(i.name), io.str(i.result);
+    io.str(i.wgsl), io.str(i.entry), io.str(i.name), io.str(i.result);
     io.each(i.names, [&](std::string& x) { io.str(x); }), io.each(i.types, [&](std::string& x) { io.str(x); });
     io.each(i.decls, [&](auto& d) { io.str(d.first), io.str(d.second); });
   }

@@ -548,7 +548,7 @@ export async function createFut(opts) {
   const report = (e) => (write(2, "runtime error: " + errorText(e)), problem("runtime error: " + errorText(e)));
 
   // ---- the program's events: changed files and typed lines, handled at the next safepoint ----
-  let fileChanged = false, inbox = [], replBuf = "", inMain = false, wake = null, path = "", mainChanged = false;
+  let fileChanged = false, inbox = [], replBuf = "", inMain = false, wake = null, path = "", mainChanged = false, patching = false;
   const poke = () => { if (ex) Atomics.or(new Uint32Array(mem.buffer), pollAt >> 2, 1); wake?.(), (wake = null); };  // (threads set bits too)
   let pollAt = 0;
   async function enter(f) {  // Keep the interrupted program's stack, effects, and transactions.
@@ -822,6 +822,27 @@ export async function createFut(opts) {
     async step(file, run) {
       if (file) path = file;
       const c = await load(!file);
+      if (!c) return false;
+      const st = run ? await runCode(c) : 0;
+      return ex.fut_retire(c), st == 0;
+    },
+    // A server for clients that have no sources (tools/wasm-reloc): compile as step(file, false) does, and return the
+    // patch a client applies instead ({bytes, ok}; a failed compile changes state too, so it has a patch as well).
+    async patch(file) {
+      if (!patching) ex.fut_patch_record(), (patching = true);
+      if (file) path = file;
+      const c = await load(!file), lp = ex.fut_alloc(4), p = ex.fut_patch(lp, c);
+      const bytes = u8().slice(p, p + new Uint32Array(mem.buffer, lp, 1)[0]);
+      ex.fut_free(lp);
+      if (c) ex.fut_retire(c);
+      return { bytes, ok: !!c };
+    },
+    // A client: apply a patch from patch(), run its top level if run, and retire it, as step() does: did it run?
+    async applyPatch(bytes, run) {
+      const p = ex.fut_alloc(bytes.length);
+      u8().set(bytes, p);
+      const c = ex.fut_patch_apply(p, bytes.length);
+      ex.fut_free(p);
       if (!c) return false;
       const st = run ? await runCode(c) : 0;
       return ex.fut_retire(c), st == 0;

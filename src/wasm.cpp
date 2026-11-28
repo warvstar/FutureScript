@@ -145,6 +145,8 @@ static u32 tableGrow(u32 n, u32 fill) { return logged({1, {}, {}, n, fill}); }
 static u32 tableTryCall() { return logged({2, {}, {}, 0, 0}); }
 #endif
 struct Func { Code k; u32 slot; };
+static bool recordInstalls;  // a server: what each jitCollect installed, for the next patch
+static std::vector<std::pair<std::vector<uint8_t>, std::vector<int32_t>>> installs;
 static std::vector<Func> batch;            // installed by the next jitCollect
 static std::vector<int32_t> ops;           // table copies to make after it
 static std::vector<u32> freeSlots, retired;
@@ -153,9 +155,11 @@ struct Mod { size_t bytes; int refs; };
 static std::vector<Mod> mods;
 struct LineTab { std::string name, file; std::vector<std::pair<int, int>> lines; int mod; };  // lines: (module offset, line)
 static std::map<u32, LineTab> lineTabs;    // by body slot
+static u32 tableGrown;  // times the table grew by 64 slots
 static u32 slot() {
   if (freeSlots.empty()) {
     u32 first = tableGrow(64, undefSlot);
+    tableGrown++;
     for (u32 i = 64; i-- > 0;) freeSlots.push_back(first + i);
   }
   u32 s = freeSlots.back();
@@ -215,13 +219,11 @@ size_t jitLive() {
 // elsewhere or it is retired; a body whose cell is set sends a direct call on through its stub (Gen::finish).
 static std::map<u32, u32> stubTo;           // stub slot -> the body it leads to
 static std::map<u32, uint8_t*> cells;       // body slot -> its cell
-static uint8_t* newCell() {  // from a static arena: its address goes into the code, so it may depend only on what
-  static uint8_t arena[1 << 20];  // was compiled, not on what malloc handed the running program (tools/wasm-reloc)
-  static uint8_t* p = arena;
-  static size_t left = sizeof arena;
-  if (!left) p = (uint8_t*)calloc(4096, 1), left = 4096;  // (a million bodies later: no longer the same on a server)
-  return left--, p++;
-}
+// From a static arena: a cell's address goes into the code, so it may depend only on what was compiled, not on what
+// malloc handed the running program (tools/wasm-reloc). A million bodies later: no longer the same on a server.
+static uint8_t cellArena[1 << 20];
+static size_t cellsMade;
+static uint8_t* newCell() { return cellsMade < sizeof cellArena ? &cellArena[cellsMade++] : (uint8_t*)calloc(1, 1); }
 static void replaced(u32 body) {
   if (auto it = cells.find(body); it != cells.end()) *it->second = 1, cells.erase(it);
 }
@@ -332,7 +334,10 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
     interpAdd(bodies, interpBodies, all);
     all.insert(all.end(), ops.begin(), ops.end());
     tableInstall(nullptr, 0, all.data(), (u32)all.size() / 2);
-  } else if (m.size() > 8 || !ops.empty()) tableInstall(m.size() > 8 ? m.data() : nullptr, (u32)m.size(), ops.data(), (u32)ops.size() / 2);
+  } else if (m.size() > 8 || !ops.empty()) {
+    tableInstall(m.size() > 8 ? m.data() : nullptr, (u32)m.size(), ops.data(), (u32)ops.size() / 2);
+    if (recordInstalls) installs.push_back({m.size() > 8 ? m : std::vector<uint8_t>{}, ops});
+  }
   for (size_t i = 0; i < fresh.size(); i++) cells[bodies[i]] = fresh[i];
   for (size_t i = 0; i < ops.size(); i += 2) {
     u32 dst = ops[i];
@@ -601,28 +606,53 @@ void platformInit() {
 }
 
 // ---------------- the state compiling writes (tools/wasm-reloc) ----------------
-static void jitState(StateIO& io) {  // the function table's bookkeeping: free slots, line tables, stubs, cells
+static void jitState(StateIO& io) {  // the function table's bookkeeping: its size, free slots, line tables, stubs, cells
   io.section("jit");
-  io.put((u32)batch.size()), io.put((u32)ops.size()), io.put(undefSlot);
+  u32 nb = (u32)batch.size(), no = (u32)ops.size(), grown = tableGrown;
+  io.raw(nb), io.raw(no), io.raw(undefSlot), io.raw(grown);
+  if (io.loading && (nb || no || !batch.empty() || !ops.empty())) stateFail("code waits to be installed");
+  if (io.loading) while (tableGrown < grown) tableGrow(64, undefSlot), tableGrown++;
+  if (tableGrown != grown) stateFail("the client's function table is larger");
   io.pods(freeSlots), io.pods(retired);
-  io.put((u32)mods.size());
-  for (auto& m : mods) io.put((uint64_t)m.bytes), io.put(m.refs);
-  io.put((u32)lineTabs.size());
-  for (auto& [s, t] : lineTabs) {
-    io.put(s), io.str(t.name), io.str(t.file), io.put(t.mod), io.put((u32)t.lines.size());
-    for (auto [o, l] : t.lines) io.put(o), io.put(l);
+  io.each(mods, [&](Mod& m) {
+    uint64_t n = m.bytes;
+    io.raw(n), io.raw(m.refs), m.bytes = n;
+  });
+  u32 n = (u32)lineTabs.size();
+  io.raw(n);
+  std::map<u32, LineTab> tabs;
+  auto it = lineTabs.begin();
+  for (u32 i = 0; i < n; i++) {
+    u32 s = io.loading ? 0 : it->first;
+    LineTab fresh;
+    LineTab& t = io.loading ? fresh : it->second;
+    io.raw(s), io.str(t.name), io.str(t.file), io.raw(t.mod), io.pods(t.lines);
+    if (io.loading) tabs[s] = std::move(fresh);
+    else ++it;
   }
-  io.put((u32)stubTo.size());
-  for (auto [s, b] : stubTo) io.put(s), io.put(b);
-  io.put((u32)cells.size());
-  for (auto [s, c] : cells) io.put(s), io.put((u32)(uintptr_t)c), io.put(*c);
+  if (io.loading) lineTabs = std::move(tabs);
+  std::vector<std::pair<u32, u32>> to(stubTo.begin(), stubTo.end());
+  io.pods(to);
+  if (io.loading) stubTo = {to.begin(), to.end()};
+  // cells: a body's that is no longer live was replaced (set to 1), as jitCollect does
+  std::vector<std::pair<u32, uint8_t*>> live(cells.begin(), cells.end());
+  io.pods(live);
+  for (auto& [s, c] : live) io.raw(*c);
+  if (io.loading) {
+    std::map<u32, uint8_t*> next(live.begin(), live.end());
+    for (auto [s, c] : cells) if (auto f = next.find(s); f == next.end() || f->second != c) *c = 1;
+    cells = std::move(next);
+  }
+  uint64_t made = cellsMade;
+  io.raw(made), cellsMade = made;
 }
 static void stateWalk(StateIO& io) {
   symbolsState(io), globalsState(io), imageState(io), typesState(io), effectsState(io), expectsState(io);
   sharedState(io), gpuState(io), jitState(io);
 }
+static Compiled last;  // the last compile (or patch applied)
 static StateIO saved;
-// The state as bytes, then fut_state_sections: "name offset" lines (twoheap.mjs compares two instances')
+// The state as bytes, then fut_state_sections: "name offset" lines (tools/wasm-reloc/reloc.mjs compares instances')
 EXPORT(fut_state) const uint8_t* futState(u32* len) {
   Locked code(codeMu);
   saved = {}, stateWalk(saved), *len = (u32)saved.b.size();
@@ -634,10 +664,42 @@ EXPORT(fut_state_sections) const char* futStateSections() {
   for (auto& [n, at] : saved.sections) t += n + " " + std::to_string(at) + "\n";
   return t.c_str();
 }
+// A patch: what a compile changed, for a client that has no sources (and doesn't compile) to apply. The state
+// after the compile, the modules it installed, and what fut_compile returns and the host then reads.
+struct PatchInfo { u32 chunk; bool mainChanged; std::string log; std::vector<int> newVars; };
+static void patchWalk(StateIO& io, PatchInfo& c) {
+  stateWalk(io);
+  io.section("install");
+  io.each(installs, [&](auto& x) { io.bytes(x.first), io.pods(x.second); });
+  io.section("compiled");
+  io.raw(c.chunk), io.raw(c.mainChanged), io.str(c.log), io.pods(c.newVars);
+}
+EXPORT(fut_patch_record) void futPatchRecord() { recordInstalls = true, installs.clear(); }  // a server, from now on
+// After fut_compile (chunk: what it returned, 0 after an error, which changes state too): the patch, as bytes
+EXPORT(fut_patch) const uint8_t* futPatch(u32* len, u32 chunk) {
+  Locked code(codeMu);
+  PatchInfo c{chunk, chunk && last.mainChanged, chunk ? last.log : "", chunk ? last.newVars : std::vector<int>{}};
+  saved = {}, patchWalk(saved, c), installs.clear(), *len = (u32)saved.b.size();
+  return saved.b.data();
+}
+// A client: apply a patch, made by a server that compiled the same things this one applied before. Returns what
+// fut_compile would have: the new top level's slot, 0 if that compile failed.
+EXPORT(fut_patch_apply) u32 futPatchApply(const uint8_t* p, u32 len) {
+  Locked code(codeMu);
+  StateIO io;
+  io.loading = true, io.b.assign(p, p + len);
+  PatchInfo c;
+  patchWalk(io, c);
+  if (io.at != len) stateFail("bytes left over");
+  for (auto& [m, o] : installs) tableInstall(m.empty() ? nullptr : m.data(), (u32)m.size(), o.data(), (u32)o.size() / 2);
+  installs.clear();
+  last = {};
+  last.chunk = (void*)(uintptr_t)c.chunk, last.mainChanged = c.mainChanged, last.log = c.log, last.newVars = c.newVars;
+  return c.chunk;
+}
 
 // ---------------- the host's entry points ----------------
 static TLS std::string text;  // what the last string-returning export returned
-static Compiled last;
 EXPORT(fut_std) void futStd(const char* dir) { stdRoot = canonicalPath(dir); }  // the host says where std/ is
 // flags: 1 verbose, 2 no tier 2 (nothing compiles after a program loads: a Cloudflare Worker can't compile code)
 // 4 interpret the compiled code (interp.cpp) instead of installing it: a host that can't compile at all), 8 count steps
@@ -690,11 +752,13 @@ EXPORT(fut_info) const char* futInfo(int what) {
 }
 EXPORT(fut_main_changed) int futMainChanged() { return last.mainChanged; }
 EXPORT(fut_fn) int futFn(const char* nm) {  // a top-level fn of no arguments: its stub, else 0
-  Global* g = fnNamed(intern(nm));
+  int s = symFind(nm);
+  Global* g = s < 0 ? nullptr : fnNamed(s);
   return g && ((Fn*)g->o)->arity == 0 ? (int)wa::slotOf(g->stub) : 0;
 }
 EXPORT(fut_pin_fn) int futPinFn(const char* nm) {  // a top-level fn, pinned for fut_apply: its id, else -1
-  Global* g = fnNamed(intern(nm));
+  int s = symFind(nm);
+  Global* g = s < 0 ? nullptr : fnNamed(s);
   return g ? jsPin(box(g->o)) : -1;
 }
 EXPORT(fut_call) V futCall(int slot) { return vmCall((void*)(uintptr_t)slot); }
