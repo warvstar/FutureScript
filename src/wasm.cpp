@@ -768,7 +768,7 @@ static void jitState(StateIO& io) {  // the function table's bookkeeping: its si
 // Where the image and the arenas are (tools/wasm-reloc): addrOut and addrIn, for state; for code, a patch says where
 // the server's were (whereState, in its install part), and a client where one sits elsewhere rewrites each address
 // in the patch's modules (Install's addrs) by as much as that area moved (movedHere). The image hangs from the top
-// of the heap's region, so the regions must be the same size.
+// of the heap's region, so it moves with the top: the heap's size may differ.
 std::pair<uintptr_t, size_t> heapRegion();  // gc.cpp
 std::pair<uintptr_t, size_t> extArenaAt();  // rt.cpp
 size_t extArenaBytes();
@@ -802,7 +802,8 @@ uint64_t addrOut(uintptr_t a) {
   uintptr_t lo[3];
   size_t n[3];
   areas(lo, n);
-  for (int i = 0; i < 3; i++) if (a - lo[i] < n[i]) return uint64_t(i + 1) << 40 | (a - lo[i]);
+  if (a - lo[0] < n[0]) return uint64_t(1) << 40 | (lo[0] + n[0] - a);  // (the image: below the region's top)
+  for (int i = 1; i < 3; i++) if (a - lo[i] < n[i]) return uint64_t(i + 1) << 40 | (a - lo[i]);
   return a;
 }
 uintptr_t addrIn(uint64_t a) {
@@ -811,7 +812,8 @@ uintptr_t addrIn(uint64_t a) {
   uintptr_t lo[3];
   size_t n[3];
   areas(lo, n);
-  return lo[i - 1] + uintptr_t(a & ((uint64_t(1) << 40) - 1));
+  uintptr_t off = uintptr_t(a & ((uint64_t(1) << 40) - 1));
+  return i == 1 ? lo[0] + n[0] - off : lo[i - 1] + off;
 }
 struct Move { uintptr_t lo, n; intptr_t d; };
 static std::vector<Move> moves;  // (as a patch loads: the areas that moved)
@@ -828,9 +830,9 @@ static void whereState(StateIO& io) {
   uint64_t was[6] = {lo[0], n[0], lo[1], n[1], lo[2], n[2]};
   for (auto& x : was) io.raw(x);
   if (!io.loading) return;
-  moves.clear();
-  if (was[1] != n[0]) stateFail("the heap's region is another size here");
-  for (int i = 0; i < 3; i++) moves.push_back({(uintptr_t)was[2 * i], (uintptr_t)was[2 * i + 1], (intptr_t)(lo[i] - was[2 * i])});
+  moves.clear();  // (the image by its top: the heap's size may differ)
+  moves.push_back({(uintptr_t)was[0], (uintptr_t)was[1], (intptr_t)((lo[0] + n[0]) - (was[0] + was[1]))});
+  for (int i = 1; i < 3; i++) moves.push_back({(uintptr_t)was[2 * i], (uintptr_t)was[2 * i + 1], (intptr_t)(lo[i] - was[2 * i])});
   if (std::all_of(moves.begin(), moves.end(), [](const Move& m) { return !m.d; })) moves.clear();
 }
 // Before fut_init, for tools/wasm-reloc: the arenas and the heap's region start further in (`pages` 64 KB pages past

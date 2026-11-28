@@ -690,8 +690,9 @@ export async function createFut(opts) {
   function patchDecode(wire, base) {
     const t = readTag(wire);
     if (!t) throw new Error("not a fut patch, or one an older fut made: make it again");
-    // (the build may differ, fut-run.wasm applying fut.wasm's patches: the abi may not; an unstamped one is not checked)
-    const own = ownTag(), diff = Object.keys(own).filter((k) => k != "build" && t.tag[k] !== own[k] && !(k == "abi" && (!t.tag.abi || !own.abi)));
+    // (the build may differ, fut-run.wasm applying fut.wasm's patches, and so may the heap's size: the abi may not; an
+    // unstamped one is not checked)
+    const own = ownTag(), diff = Object.keys(own).filter((k) => k != "build" && k != "heapMB" && t.tag[k] !== own[k] && !(k == "abi" && (!t.tag.abi || !own.abi)));
     if (diff.length) throw new Error(`this patch was made by ${tagText(t.tag)}, and this instance is ${tagText(own)} (${diff.join(", ")} differ): make it again with this fut.wasm and these options`);
     let i = t.at;
     const num = () => { let n = 0; for (let m = 1; ; m *= 128) { const c = wire[i++]; n += (c & 127) * m; if (c < 128) return n; } };

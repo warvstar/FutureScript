@@ -16,7 +16,9 @@
 //   their area) and output must be the client's.
 // - a runtime client is a patched client on build/fut-run.wasm, which has no compiler: another build, with fewer C++
 //   functions, whose heap and arenas are where fut.wasm's are (src/wasm.cpp, layout): its output, state and modules
-//   must be the client's. A step that
+//   must be the client's.
+// - a big-heap client is a patched client with a 48 MB heap (the others' is 32): the image hangs from the region's top,
+//   so its addresses move with it, and its output and state must be the client's. A step that
 // doesn't compile fails on both clients; one whose top level fails is rolled back on both (the patched client with
 // the server's revert patch).
 import { readFileSync, writeFileSync } from "node:fs";
@@ -43,10 +45,10 @@ async function side(kind, other) {
   const files = new Map(), result = [];
   let cur = { mods: [], out: "", err: "" };  // (startup's)
   const fut = await createFut({
-    wasm: kind == "runtime" ? runWasm : wasm, noTier: true, verbose: false, heapMB: 32, std: "/std", interp: !!process.env.FUT_INTERP,  // (FUT_INTERP=1: interpreting twins)
+    wasm: kind == "runtime" ? runWasm : wasm, noTier: true, verbose: false, heapMB: kind == "heap" ? 48 : 32, std: "/std", interp: !!process.env.FUT_INTERP,  // (FUT_INTERP=1: interpreting twins)
     move: kind == "moved" ? [3, 1000, 5] : undefined,
     importModule: (f) => import(new URL("../../std/" + f.slice(5), import.meta.url)),  // (std's JS modules)
-    read: (p) => (kind == "patched" || kind == "skewed" || kind == "moved" || kind == "runtime" ? null : files.has(p) ? enc.encode(files.get(p)) : p.startsWith("/std/") ? readStd(p) : null),
+    read: (p) => (kind == "patched" || kind == "skewed" || kind == "moved" || kind == "runtime" || kind == "heap" ? null : files.has(p) ? enc.encode(files.get(p)) : p.startsWith("/std/") ? readStd(p) : null),
     write: (fd, b) => (fd == 1 ? (cur.out += dec.decode(b)) : (cur.err += dec.decode(b))),
     dump: (b) => cur.mods.push(b),
   });
@@ -97,13 +99,13 @@ const client = await side("client");
 delete globalThis.clientTriple;
 const server = await side("server", client);
 globalThis.clientTriple = clientTriple;
-const patched = await side("patched", server), skewed = await side("skewed", server), moved = await side("moved", server), runtime = await side("runtime", server);
+const patched = await side("patched", server), skewed = await side("skewed", server), moved = await side("moved", server), runtime = await side("runtime", server), heap = await side("heap", server);
 let same = true;
 for (let s = 0; s < steps.length; s++) {
   const c = client[s], problems = [];
   const none = { ok: false, mods: [], out: "", err: "", state: [new Uint8Array(), []] };
-  for (const [name, o] of [["server", server[s]], ["patched", patched[s] ?? none], ["moved", moved[s] ?? none], ["runtime", runtime[s] ?? none]]) {
-    if (name == "moved" || name == "runtime") {  // (its modules hold its own addresses)
+  for (const [name, o] of [["server", server[s]], ["patched", patched[s] ?? none], ["moved", moved[s] ?? none], ["runtime", runtime[s] ?? none], ["heap", heap[s] ?? none]]) {
+    if (name == "moved" || name == "runtime" || name == "heap") {  // (its modules hold its own addresses)
       if (o.ok != c.ok || o.out != c.out) problems.push(`the ${name} client ${o.ok ? "ran" : "failed"} and printed ${JSON.stringify(o.out.slice(0, 200))}${o.err ? ` (stderr ${JSON.stringify(o.err.slice(0, 300))})` : ""}`);
       // (the moved client's are rewritten; fut-run.wasm puts its areas where fut.wasm does, so its are fut.wasm's,
       // byte for byte, which a Cloudflare Worker, which can't compile a rewritten module, relies on)
@@ -133,9 +135,9 @@ for (let s = 0; s < steps.length; s++) {
   same &&= !problems.length;
 }
 {
-  const other = await createFut({ wasm, noTier: true, verbose: false, heapMB: 48, interp: !!process.env.FUT_INTERP, read: () => null, write: () => {} });
+  const other = await createFut({ wasm, noTier: false, verbose: false, heapMB: 32, interp: !!process.env.FUT_INTERP, read: () => null, write: () => {} });
   const why = await other.applyPatch(server[0].patch, false).then(() => "it applied", (e) => e.message);
-  if (!/heapMB differ/.test(why)) console.log(`an instance with another heap: ${why}`), (same = false);
+  if (!/noTier differ/.test(why)) console.log(`an instance with tier 2 on: ${why}`), (same = false);
 }
 console.log(same ? "SAME" : "DIFFERENT");
 process.exit(same ? 0 : 1);

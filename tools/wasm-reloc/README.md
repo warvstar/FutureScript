@@ -79,8 +79,8 @@ base, and applies the delta to it. A patch is then mostly the new module: 1.6 KB
 fut.wasm build (a hash of the module, which build.py stamps in a custom section, `fut-build`) and its runtime's
 (`fut-abi`: below), the heap size, and tier 2 and the interpreter being off or on, and what it was compiled from:
 the paths of its files and a hash of their paths and texts (`fut_sources_hash`; none for a compile that failed). An
-instance whose runtime or options differ refuses the patch, naming what differs, rather than failing somewhere in
-its state. `sourcesFresh(tag, read)` tells
+instance whose runtime or options (tier 2, the interpreter) differ refuses the patch, naming what differs, rather
+than failing somewhere in its state; the heap's size may differ. `sourcesFresh(tag, read)` tells
 a cache whether the files are still those, without compiling. `reloc.mjs` checks both.
 
 ## In-process: compile, patch, apply (split mode)
@@ -172,12 +172,13 @@ which matched only because both instances were the same build and placed everyth
   file but the compiler's, and whether memory is shared). fut.wasm, fut-small.wasm and fut-run.wasm from the same
   sources share it; the build is still in the tag, but not checked.
 
-`reloc.mjs` runs two more clients: a moved one (`fut_move`: its areas start further in), whose modules are rewritten,
+`reloc.mjs` runs three more clients: a moved one (`fut_move`: its areas start further in), whose modules are rewritten,
 and one on fut-run.wasm, whose modules must be fut.wasm's. Each one's output and state must match the client's at
-every step. Worker bundles carry fut-run.wasm and its own startup modules (whose code calls its C++ functions); all
-of tests/specs the wasm build runs passes in shards on it (56 files, 322 tests). The heap's size must still match
-the server's (the tag says): the image hangs from the region's top, but its offsets are from the bottom. Tier 2 and
-the REPL on a client (which compile, so they allocate ids too) would need ids mapped, as slots are.
+every step, and so must a third's, with a 48 MB heap where the server's is 32 MB: the image hangs from the region's
+top, and state holds its addresses as how far below the top (so the heap's size isn't in the tag's check). Worker
+bundles carry fut-run.wasm and its own startup modules (whose code calls its C++ functions); all of tests/specs the
+wasm build runs passes in shards on it (56 files, 322 tests). Tier 2 and the REPL on a client (which compile, so
+they allocate ids too) would need ids mapped, as slots are.
 
 ## A dev server for pages without sources
 

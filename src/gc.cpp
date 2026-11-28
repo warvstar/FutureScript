@@ -513,13 +513,14 @@ template <class T> static void construct(Obj* o) {  // as make<T> does, at o (in
   if constexpr (T::KIND == K::List || T::KIND == K::Map || T::KIND == K::Class) imageHeap->owners.push_back(o);
 }
 // The image: each object, where it is and what it holds that the compile wrote. A client allocates the objects it
-// lacks, which land where the server's did, as the image allocator depends only on what was compiled before.
+// lacks, which land where the server's did, as the image allocator depends only on what was compiled before. Where is
+// how far below the region's top: the image hangs from there, whatever the heap's size.
 // Not what the program writes at run time: a class's cached init, or its layout (and instance size), which rt_setf
 // grows for an open class. Compiled code never reads a layout (field slots come from inline caches), and a commit
 // only adds the declared fields to it, which `fields` has: loading adds them too, as the commit did.
 void imageState(StateIO& io) {
   io.section("image");
-  auto off = [](const void* p) { return (u32)((uintptr_t)p - (uintptr_t)base); };
+  auto off = [](const void* p) { return (u32)((uintptr_t)base + REGION - (uintptr_t)p); };
   uint64_t n = imageObjs.size();
   size_t had = n;
   io.raw(n);
@@ -593,9 +594,9 @@ void imageState(StateIO& io) {
     }
   }
   // where the next image objects go: the same, once the client has made the same ones
-  uint64_t low = imageLow;
-  io.raw(low);
-  if (io.loading && low != imageLow) stateFail("the image's pages differ");
+  uint64_t used = NPAGES - imageLow, here = used;
+  io.raw(used);
+  if (io.loading && used != here) stateFail("the image's pages differ");
   for (int c = 0; c <= NCLS; c++) {
     Run& r = imageHeap->runs[c];
     u32 cur = r.cur ? off((void*)r.cur) : 0, end = r.end ? off((void*)r.end) : 0, c2 = cur, e2 = end;
