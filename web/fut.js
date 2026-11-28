@@ -779,11 +779,13 @@ export async function createFut(opts) {
   fiberStart = WebAssembly.promising(ex.fut_fiber_start), ctxStart = WebAssembly.promising(ex.fut_ctx_start);
   const finishP = WebAssembly.promising(ex.fut_isolates_finish);
   if (opts.thread) {  // one of fut-mt.wasm's threads: it runs (wasi_thread_start) until the process ends
-    if (opts.interp) tryCallSlot();  // the slot the main thread's table grew for it, before anything was logged
+    tryCallSlot();  // the slot the main thread's table grew for it, before anything was logged
     WebAssembly.promising(ex.wasi_thread_start)(opts.thread.tid, opts.thread.arg).catch(hostFailed);
     return null;
   }
-  if (opts.interp) ex.fut_set_trycall(tryCallSlot());
+  // try_call's slot, made now rather than when first needed: the table grows only as the compiler asks, so its slots,
+  // and the code that names them, depend on what was compiled, not on what the program did (tools/wasm-reloc)
+  ex.fut_set_trycall(tryCallSlot());
   ex._initialize();
   if (opts.untimed) ex.fut_untimed(1);  // a Worker's clock moves only across I/O: expect grows can't time code there
   if (opts.heapMB) ex.fut_heap(opts.heapMB);  // the heap's size (default 256 MB): a Cloudflare Worker has 128 MB in all
@@ -814,6 +816,15 @@ export async function createFut(opts) {
       if (!tests) return (path = file), !!(await load(false));
       withStr("", (p) => ex.fut_tests_begin(1, p));
       return !!(await compileWith(() => withStr((path = file), (p) => ex.fut_compile(p, 0, 0, 0, 1))));
+    },
+    // Compile file (or, without one, the changed files, as a reload would), run its top level if run, and retire it:
+    // did it compile and run? Without run, the compiler's state ends as a run's would (tools/wasm-reloc).
+    async step(file, run) {
+      if (file) path = file;
+      const c = await load(!file);
+      if (!c) return false;
+      const st = run ? await runCode(c) : 0;
+      return ex.fut_retire(c), st == 0;
     },
     async start(file) {  // compile, then run the top level (not main()): 0 ok, 1 runtime error, 2 compile error
       path = file;

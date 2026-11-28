@@ -43,7 +43,11 @@ uint16_t owner(size_t i) { return __atomic_load_n(&pages[i].owner, __ATOMIC_RELA
 void setOwner(size_t i, uint16_t o) { __atomic_store_n(&pages[i].owner, o, __ATOMIC_RELAXED); }
 std::vector<u32> pool;   // free pages, most recently freed last (still warm)
 size_t bump;
-Mutex pageMu;            // pool, bump, and pages[] entries changing owner
+// The image's pages are [imageLow, NPAGES), taken from the top down and never freed, so where a compile puts its
+// constants, functions and classes depends only on what was compiled before, not on what the program allocated:
+// another instance that compiled the same things puts them at the same addresses (and so emits the same code).
+size_t imageLow;
+Mutex pageMu;            // pool, bump, imageLow, and pages[] entries changing owner
 struct Scan { u32 page = NONE, at = 0; };
 }  // namespace
 
@@ -95,9 +99,12 @@ size_t nextSet(const uint64_t* b, size_t from, size_t lim) {  // first set bit i
 size_t takePages(Heap& h, size_t n) {  // n pages for h; the caller sets their type
   Locked g(pageMu);
   size_t i;
-  if (n == 1 && !pool.empty()) i = pool.back(), pool.pop_back();
+  if (&h == imageHeap) {
+    if (bump + n > imageLow) fputs("fut: out of memory\n", stderr), exit(1);
+    i = imageLow -= n;
+  } else if (n == 1 && !pool.empty()) i = pool.back(), pool.pop_back();
   else {
-    if (bump + n > NPAGES) fputs("fut: out of memory\n", stderr), exit(1);
+    if (bump + n > imageLow) fputs("fut: out of memory\n", stderr), exit(1);
     i = (bump += n) - n;
   }
   for (size_t j = i; j < i + n; j++) setOwner(j, h.id), pages[j].cold = false;
@@ -349,7 +356,7 @@ void collect(Heap& h) {
   for (auto& a : h.avail) std::sort(a.rbegin(), a.rend());  // allocate from low addresses up
   {
     Locked lock(pageMu);
-    size_t available = NPAGES - bump + pool.size();
+    size_t available = imageLow - bump + pool.size();
     size_t target = std::max(initialLimit(), 2 * h.inUse);
     h.limit = h.inUse + std::min(target - h.inUse, available / 2);
   }
@@ -379,7 +386,7 @@ void gcInit() {
   if (base == MAP_FAILED || live == MAP_FAILED) perror("mmap"), exit(1);
 #endif
   marks = live + REGION / GRAN / 64;
-  pages.resize(NPAGES);
+  pages.resize(NPAGES), imageLow = NPAGES;
   imageHeap = new Heap{nextId++};
   imageHeap->image = true, imageHeap->runs = imageHeap->own;
   frozenHeap = new Heap{nextId++};

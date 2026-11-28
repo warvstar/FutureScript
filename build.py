@@ -1155,6 +1155,16 @@ def runner_refs(exe):
         return ok, f"{check!r}\n{writes!r}\n{missing!r}\n{bad!r}"
 
 
+def runner_twoheap(exe):
+    """A reload compiles the same bytes whatever the program did meanwhile (tools/wasm-reloc): what lets a server
+    compile for a client that has no sources."""
+    if exe.name != "fut.wasm":
+        return True, "fut.wasm only"
+    cases = sorted((ROOT / "tools" / "wasm-reloc" / "cases").glob("step*.fut"))
+    r = subprocess.run(["node", str(ROOT / "tools" / "wasm-reloc" / "twoheap.mjs"), *map(str, cases)], capture_output=True, text=True, timeout=120)
+    return r.returncode == 0, (r.stdout + r.stderr).strip()
+
+
 def runner_lsp(exe):
     r = subprocess.run([sys.executable, str(ROOT / "tests" / "lsp_test.py"), str(exe)],
                        capture_output=True, text=True, timeout=60)
@@ -1162,6 +1172,7 @@ def runner_lsp(exe):
 
 
 RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fmath),
+                ("wasm reloads compile the same bytes on a client and a server", runner_twoheap),
                 ("fetch idleTimeout: a silent server fails fast, a trickling one doesn't", runner_fetch_idle),
                 ("fut --record / --replay: the same run again, sleeps skipped", runner_replay),
                 ("fut test --json: statuses, details, output", runner_json),
