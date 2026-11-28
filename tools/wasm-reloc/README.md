@@ -76,10 +76,11 @@ base, and applies the delta to it. A patch is then mostly the new module: 1.6 KB
 17 to 70 KB for the others (the whole state is 26 to 74 KB). (A stopgap: a patch should say what changed itself.)
 
 **Tags.** A patch is a cached compile: each starts with a tag (`patchTag`, a JSON line) that says what made it: the
-fut.wasm build (a hash of the module, which build.py stamps in a custom section, `fut-build`), the heap size, and tier
-2 and the interpreter being off or on, and what it was compiled from: the paths of its files and a hash of their
-paths and texts (`fut_sources_hash`; none for a compile that failed). An instance whose build or options differ
-refuses the patch, naming what differs, rather than failing somewhere in its state. `sourcesFresh(tag, read)` tells
+fut.wasm build (a hash of the module, which build.py stamps in a custom section, `fut-build`) and its runtime's
+(`fut-abi`: below), the heap size, and tier 2 and the interpreter being off or on, and what it was compiled from:
+the paths of its files and a hash of their paths and texts (`fut_sources_hash`; none for a compile that failed). An
+instance whose runtime or options differ refuses the patch, naming what differs, rather than failing somewhere in
+its state. `sourcesFresh(tag, read)` tells
 a cache whether the files are still those, without compiling. `reloc.mjs` checks both.
 
 ## In-process: compile, patch, apply (split mode)
@@ -143,46 +144,40 @@ and, when the client says a reload failed, make the revert patch before the next
 The host asking for a function by name (`fut_fn`, `fut_pin_fn`) no longer interns the name, which would give the
 client a symbol the server lacks.
 
-## Step 4, second part: addresses are the client's (design, not started)
+## Step 4, second part: addresses and builds are the client's (done)
 
-Today a client must be the server's build, with the server's heap size: the tag refuses anything else. Code and
-state hold absolute addresses, and those match only because both instances placed everything at the same bytes. A
-client without the compiler (a smaller fut.wasm for Workers and pages) is another build, so its addresses differ.
+A patch no longer needs the server's build, only its runtime: `build/fut-run.wasm`, fut.wasm without the compiler
+(830 KB of 1.86 MB, 306 KB gzipped of 671 KB; `src/client.cpp` stands in for compile.cpp, api.cpp, pkg.cpp and
+testcache.cpp), applies fut.wasm's patches. Code and state held absolute addresses, and fut's own table numbers,
+which matched only because both instances were the same build and placed everything at the same bytes.
 
-Where addresses differ, and by how much:
+- **State holds an address as its area and an offset** (`addrOut`, `addrIn` in `StateIO::raw` for pointers and
+  `StateIO::val` for values): the image (in the heap's region), the cell arena or the extern records'. A field that
+  holds a slot, not an address, says so (`StateIO::bits`). So the state is the same wherever an instance's areas
+  are, and the patches' byte deltas of it apply.
+- **Code's addresses are recorded** where the generator writes them (`RelKind`: `REL_BOX`, a boxed image object;
+  `REL_ADDR`, a closure's fn or an extern's record; `REL_OWN`, a body's cell), padded to full width. A patch lists
+  them (`Install::addrs`) and says where the server's areas were (`whereState`, in its install part), and a client
+  whose areas sit elsewhere rewrites them (`movedHere`).
+- **The areas sit at one address** in every build where they can (`layout`, at fut_init): the cell arena, the extern
+  records' and the heap's region from 12 MB, past the stack and data (malloc is at 9.2 MB in fut.wasm and
+  fut-run.wasm). So fut-run.wasm's modules are fut.wasm's, byte for byte, and a Cloudflare Worker (which can't
+  compile a rewritten module) runs the ones compiled with fut.wasm. fut-mt.wasm's memory starts higher, so its areas
+  go where malloc puts them and its patches are rewritten.
+- **fut's table slots start at 8192** (`SLOTS_FROM`), past the C++ functions the linker numbers (about 4600, fewer
+  without the compiler), and each helper gets a slot of fut's own at fut_init (code called C++ functions by the
+  linker's index). What fut_init made (its modules, their line tables, natives' stubs that lead to C++ functions) is
+  each instance's own and stays out of the state, and adapters pad the C++ index they call.
+- **The tag names the runtime, not the build:** `abi`, which build.py stamps (a hash of the headers, every source
+  file but the compiler's, and whether memory is shared). fut.wasm, fut-small.wasm and fut-run.wasm from the same
+  sources share it; the build is still in the tag, but not checked.
 
-- **The image.** Its objects (strings, functions, classes, literals) sit at fixed offsets below the heap region's top
-  (`imageLow`), and the region comes from `aligned_alloc` at startup (`gcInit`). Another build's startup mallocs
-  differently, so every image address moves by one amount: the region's top here less the server's.
-- **The static arenas.** Cells (`newCell`) and extern records (`ffiThunk`) are arrays in fut.wasm's data, which moves
-  with the build: each arena by its own amount.
-- **The same everywhere:** offsets into the VM block (inline caches, `vo`), which the shared headers fix; fut_init's
-  slots (helpers), as long as both builds register the same helpers in the same order; symbol, global, site and type
-  ids, which only compiling allocates.
-
-So relocation is by base, as a linker's: two kinds of address (image and arena), each moved by one delta, and no
-per-object mapping. The plan:
-
-1. **Code.** Every place the generator writes an image or arena address (`imm` and `karg` of a boxed object,
-   `box(lit)` in binops, `box(fn)` in closures, a cell's or record's address) goes through one call that pads the
-   constant to its full LEB128 width and records `(offset, kind)` in the Install, next to `relocs`. The client adds
-   its delta to each before it installs the module. A module whose deltas are all zero is the server's, byte for
-   byte, so a Cloudflare Worker (which can't compile a rewritten module) still loads the precompiled one; a Worker
-   is always a known build, so its deltas are known when the bundle is made, and the build can rewrite then.
-2. **State.** Each walk already knows its fields' types. A walk that saves a pointer saves it relative to its base
-   (image: from the region's top; arena: an index), and loading adds the client's. Boxed values in globals and in
-   image objects are found by their tag (`PTR`), and only those inside the image's pages move. The byte delta
-   between patches still works: offsets are the same in both.
-3. **The tag.** It names the format instead of the build: the patch format version and the VM block's layout (a hash
-   of `offsetof` for the fields code reads), not a hash of the whole module. The heap size may then differ too, since
-   the image hangs from the region's top.
-4. **The runtime-only build.** fut.wasm without compile.cpp, types.cpp and the generators (fut-run.wasm): what
-   `jitCollect`, `futPatchApply` and the natives need, and stubs for the compiler's entry points.
-
-Tested as `reloc.mjs` tests slots: a fifth instance that mallocs before fut_init (its region moves) and has cells of
-its own first (its arenas move), whose output and traces must be the client's at every step; then a fut-run.wasm
-client in the same run. Tier 2 and the REPL on a client (which compile, so they allocate ids too) still need ids
-mapped, as slots are, and stay out of scope.
+`reloc.mjs` runs two more clients: a moved one (`fut_move`: its areas start further in), whose modules are rewritten,
+and one on fut-run.wasm, whose modules must be fut.wasm's. Each one's output and state must match the client's at
+every step. Worker bundles carry fut-run.wasm and its own startup modules (whose code calls its C++ functions); all
+of tests/specs the wasm build runs passes in shards on it (56 files, 322 tests). The heap's size must still match
+the server's (the tag says): the image hangs from the region's top, but its offsets are from the bottom. Tier 2 and
+the REPL on a client (which compile, so they allocate ids too) would need ids mapped, as slots are.
 
 ## A dev server for pages without sources
 
@@ -234,4 +229,3 @@ Not yet in patches:
 - Tier 2, which gains 0 to 2% on wasm (V8 optimizes the module), so split runs without it.
 - Native window apps, which still ship their sources and compile them at start, and the live source relay, which
   streams source edits. (The interpreting Worker, `--interp`, compiles what it is sent, by design.)
-- The client is fut.wasm, which has the compiler, though it never runs it. A runtime without it is a separate build.
