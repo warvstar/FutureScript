@@ -143,6 +143,47 @@ and, when the client says a reload failed, make the revert patch before the next
 The host asking for a function by name (`fut_fn`, `fut_pin_fn`) no longer interns the name, which would give the
 client a symbol the server lacks.
 
+## Step 4, second part: addresses are the client's (design, not started)
+
+Today a client must be the server's build, with the server's heap size: the tag refuses anything else. Code and
+state hold absolute addresses, and those match only because both instances placed everything at the same bytes. A
+client without the compiler (a smaller fut.wasm for Workers and pages) is another build, so its addresses differ.
+
+Where addresses differ, and by how much:
+
+- **The image.** Its objects (strings, functions, classes, literals) sit at fixed offsets below the heap region's top
+  (`imageLow`), and the region comes from `aligned_alloc` at startup (`gcInit`). Another build's startup mallocs
+  differently, so every image address moves by one amount: the region's top here less the server's.
+- **The static arenas.** Cells (`newCell`) and extern records (`ffiThunk`) are arrays in fut.wasm's data, which moves
+  with the build: each arena by its own amount.
+- **The same everywhere:** offsets into the VM block (inline caches, `vo`), which the shared headers fix; fut_init's
+  slots (helpers), as long as both builds register the same helpers in the same order; symbol, global, site and type
+  ids, which only compiling allocates.
+
+So relocation is by base, as a linker's: two kinds of address (image and arena), each moved by one delta, and no
+per-object mapping. The plan:
+
+1. **Code.** Every place the generator writes an image or arena address (`imm` and `karg` of a boxed object,
+   `box(lit)` in binops, `box(fn)` in closures, a cell's or record's address) goes through one call that pads the
+   constant to its full LEB128 width and records `(offset, kind)` in the Install, next to `relocs`. The client adds
+   its delta to each before it installs the module. A module whose deltas are all zero is the server's, byte for
+   byte, so a Cloudflare Worker (which can't compile a rewritten module) still loads the precompiled one; a Worker
+   is always a known build, so its deltas are known when the bundle is made, and the build can rewrite then.
+2. **State.** Each walk already knows its fields' types. A walk that saves a pointer saves it relative to its base
+   (image: from the region's top; arena: an index), and loading adds the client's. Boxed values in globals and in
+   image objects are found by their tag (`PTR`), and only those inside the image's pages move. The byte delta
+   between patches still works: offsets are the same in both.
+3. **The tag.** It names the format instead of the build: the patch format version and the VM block's layout (a hash
+   of `offsetof` for the fields code reads), not a hash of the whole module. The heap size may then differ too, since
+   the image hangs from the region's top.
+4. **The runtime-only build.** fut.wasm without compile.cpp, types.cpp and the generators (fut-run.wasm): what
+   `jitCollect`, `futPatchApply` and the natives need, and stubs for the compiler's entry points.
+
+Tested as `reloc.mjs` tests slots: a fifth instance that mallocs before fut_init (its region moves) and has cells of
+its own first (its arenas move), whose output and traces must be the client's at every step; then a fut-run.wasm
+client in the same run. Tier 2 and the REPL on a client (which compile, so they allocate ids too) still need ids
+mapped, as slots are, and stay out of scope.
+
 ## A dev server for pages without sources
 
 ```
