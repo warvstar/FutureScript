@@ -14,8 +14,9 @@
 // - a moved client is a patched client whose heap and arenas start elsewhere (fut_move), as another build's would:
 //   the patches' addresses in code are rewritten for it, and its state (which holds addresses as where they are in
 //   their area) and output must be the client's.
-// - a runtime client is a patched client on build/fut-run.wasm, which has no compiler: another build, whose arenas
-//   sit elsewhere and whose C++ functions are fewer; its output and state must be the client's too. A step that
+// - a runtime client is a patched client on build/fut-run.wasm, which has no compiler: another build, with fewer C++
+//   functions, whose heap and arenas are where fut.wasm's are (src/wasm.cpp, layout): its output, state and modules
+//   must be the client's. A step that
 // doesn't compile fails on both clients; one whose top level fails is rolled back on both (the patched client with
 // the server's revert patch).
 import { readFileSync, writeFileSync } from "node:fs";
@@ -104,7 +105,10 @@ for (let s = 0; s < steps.length; s++) {
   for (const [name, o] of [["server", server[s]], ["patched", patched[s] ?? none], ["moved", moved[s] ?? none], ["runtime", runtime[s] ?? none]]) {
     if (name == "moved" || name == "runtime") {  // (its modules hold its own addresses)
       if (o.ok != c.ok || o.out != c.out) problems.push(`the ${name} client ${o.ok ? "ran" : "failed"} and printed ${JSON.stringify(o.out.slice(0, 200))}${o.err ? ` (stderr ${JSON.stringify(o.err.slice(0, 300))})` : ""}`);
-      if (s == 0 && o.ok && !process.env.FUT_INTERP && sameMods(o.mods, c.mods)) problems.push(`the ${name} client's modules are the client's: nothing moved`);
+      // (the moved client's are rewritten; fut-run.wasm puts its areas where fut.wasm does, so its are fut.wasm's,
+      // byte for byte, which a Cloudflare Worker, which can't compile a rewritten module, relies on)
+      if (!process.env.FUT_INTERP && o.ok && name == "moved" && s == 0 && sameMods(o.mods, c.mods)) problems.push("the moved client's modules are the client's: nothing moved");
+      if (!process.env.FUT_INTERP && o.ok && name == "runtime" && !sameMods(o.mods, c.mods)) problems.push("the runtime client's modules aren't the client's: fut-run.wasm's areas aren't where fut.wasm's are");
       const d = stateDiff(o.state, c.state, "slots");
       if (d) problems.push(`${name}'s state differs: ${d}`);
       continue;

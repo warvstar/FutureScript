@@ -376,10 +376,12 @@ bool due(Heap& h, size_t needed = 1) {  // over the limit: collect now (natively
 }  // namespace
 
 std::pair<uintptr_t, size_t> heapRegion() { return {(uintptr_t)base, REGION}; }  // (wasm.cpp: where a patch's image was)
+size_t heapRegionBytes() { return REGION; }
+uint8_t* fixedRegion;  // wasm.cpp's layout: the region, where it put it (else gcInit allocates it)
 void gcRegion(size_t bytes) { REGION = bytes / PAGE * PAGE, NPAGES = REGION / PAGE; }  // before gcInit
 void gcInit() {
 #if __wasm__
-  base = (uint8_t*)aligned_alloc(PAGE, REGION), live = (uint64_t*)calloc(2 * REGION / GRAN / 8, 1);
+  base = fixedRegion ? fixedRegion : (uint8_t*)aligned_alloc(PAGE, REGION), live = (uint64_t*)calloc(2 * REGION / GRAN / 8, 1);
   if (!base || !live) fputs("fut: out of memory\n", stderr), exit(1);
 #else
   base = (uint8_t*)mmap(nullptr, REGION, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);

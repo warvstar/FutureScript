@@ -7,6 +7,7 @@
 //  - Fibers: each has its own shadow stack; the host suspends and resumes their wasm stacks with JSPI.
 //  - Compile errors longjmp back to fut_compile (this libc++ has no C++ exceptions).
 #include "wasm.h"
+#include <unistd.h>
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -268,9 +269,9 @@ static std::map<u32, u32> stubTo;           // stub slot -> the body it leads to
 static std::map<u32, uint8_t*> cells;       // body slot -> its cell
 // From a static arena: a cell's address goes into the code, so it may depend only on what was compiled, not on what
 // malloc handed the running program (tools/wasm-reloc). A million bodies later: no longer the same on a server.
-// (fut_move may start it further in, as another build's would sit elsewhere)
+// (where layout puts it)
 static constexpr size_t NCELLS = 1 << 20;
-static uint8_t cellStore[NCELLS + 4096], *cellArena = cellStore;
+static uint8_t* cellArena;
 static size_t cellsMade;
 static uint8_t* newCell() { return cellsMade < NCELLS ? &cellArena[cellsMade++] : (uint8_t*)calloc(1, 1); }
 static void replaced(u32 body) {
@@ -768,7 +769,28 @@ static void jitState(StateIO& io) {  // the function table's bookkeeping: its si
 // of the heap's region, so the regions must be the same size.
 std::pair<uintptr_t, size_t> heapRegion();  // gc.cpp
 std::pair<uintptr_t, size_t> extArenaAt();  // rt.cpp
-void extArenaMove(size_t n);
+size_t extArenaBytes();
+void extArenaPlace(void* at);
+size_t heapRegionBytes();  // gc.cpp
+extern uint8_t* fixedRegion;
+// The address space: the cell arena, the extern records' and the heap's region (the image hangs from its top) at
+// one address in every build (FIXED_AT, past the stack and data: malloc is at 9.2 MB here in fut.wasm and
+// fut-run.wasm), so a patch's addresses in code
+// are the same in fut.wasm and fut-run.wasm and its modules need no rewriting (a Cloudflare Worker can't compile a
+// rewritten one). Memory past it is malloc's again. Where malloc is already past FIXED_AT (fut-mt.wasm, whose memory
+// starts at 768 MB), they go where malloc puts them, and a patch's addresses are rewritten (movedHere).
+static constexpr uintptr_t FIXED_AT = 12 << 20, WASM_PAGE = 1 << 16;
+static u32 movePages, moveCells, moveExts;  // fut_move's
+static void layout() {
+  auto up = [](size_t n) { return (n + WASM_PAGE - 1) / WASM_PAGE * WASM_PAGE; };
+  size_t cells = up(NCELLS + 4096), exts = up(extArenaBytes() + 64 * 64), region = heapRegionBytes();
+  uintptr_t at = FIXED_AT + uintptr_t(movePages) * WASM_PAGE, cur = (uintptr_t)sbrk(0);
+  uint8_t* p;
+  if (cur <= at && sbrk(at - cur) != (void*)-1 && (p = (uint8_t*)sbrk(cells + exts + region)) == (uint8_t*)at)
+    cellArena = p, extArenaPlace(p + cells), fixedRegion = p + cells + exts;
+  else cellArena = (uint8_t*)calloc(1, cells), extArenaPlace(calloc(1, exts));
+  cellArena += std::min<size_t>(moveCells, 4096), extArenaPlace((uint8_t*)extArenaAt().first + std::min<size_t>(moveExts, 64) * 64);
+}
 static void areas(uintptr_t lo[3], size_t n[3]) {
   auto [hlo, hn] = heapRegion();
   auto [elo, en] = extArenaAt();
@@ -809,13 +831,10 @@ static void whereState(StateIO& io) {
   for (int i = 0; i < 3; i++) moves.push_back({(uintptr_t)was[2 * i], (uintptr_t)was[2 * i + 1], (intptr_t)(lo[i] - was[2 * i])});
   if (std::all_of(moves.begin(), moves.end(), [](const Move& m) { return !m.d; })) moves.clear();
 }
-// Before fut_init, for tools/wasm-reloc: the heap's region and the arenas start further in (a pad of `pages` heap
-// pages before it; `cells` bytes and `exts` records in), as another build's would sit elsewhere.
-EXPORT(fut_move) void futMove(u32 pages, u32 cells, u32 exts) {
-  if (pages) (void)malloc(size_t(pages) << 16);
-  cellArena = cellStore + std::min<size_t>(cells, sizeof cellStore - NCELLS);
-  extArenaMove(exts);
-}
+// Before fut_init, for tools/wasm-reloc: the arenas and the heap's region start further in (`pages` 64 KB pages past
+// FIXED_AT; the cells `cells` bytes and the extern records `exts` times 64 bytes into their arenas), as they would
+// where malloc had them.
+EXPORT(fut_move) void futMove(u32 pages, u32 cells, u32 exts) { movePages = pages, moveCells = cells, moveExts = exts; }
 static void stateWalk(StateIO& io) {
   symbolsState(io), globalsState(io), imageState(io), typesState(io), effectsState(io), expectsState(io), propsState(io);
   sharedState(io), gpuState(io), jitState(io);
@@ -972,6 +991,7 @@ EXPORT(fut_std) void futStd(const char* dir) { stdRoot = canonicalPath(dir); }  
 EXPORT(fut_init) void futInit(int flags) {  // installs the natives' adapters
   verbose = flags & 1, noTier = flags & 6, interpMode = flags & 4;
   stepsOn = flags & 8;  // count steps in all code, budget() or not (fuel.cpp)
+  layout();
   if (interpMode) interpInit();
   rtInit();
   // Code calls helpers through the table. A C++ function's index there is the linker's, which another build

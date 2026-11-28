@@ -860,10 +860,11 @@ char ffiCheck(Ext* e, int i, V v) {
 }
 void ffiStub(Ext* e) { ERR("@host %s", e->stub); }
 static constexpr size_t NEXT = 4096;
-static Ext extStore[NEXT + 64], *extArena = extStore;  // (wasm.cpp's fut_move may start it further in)
+static Ext extStore[WASM ? 1 : NEXT], *extArena = extStore;  // (wasm: where wasm.cpp's layout puts it, extArenaPlace)
 static size_t extUsed;
 std::pair<uintptr_t, size_t> extArenaAt() { return {(uintptr_t)extArena, NEXT * sizeof(Ext)}; }
-void extArenaMove(size_t n) { extArena = extStore + std::min<size_t>(n, 64); }
+size_t extArenaBytes() { return NEXT * sizeof(Ext); }
+void extArenaPlace(void* at) { extArena = (Ext*)at; }
 static void externsState(StateIO& io) {  // each extern fn's record, which its thunk's code points at
   io.section("externs");
   uint64_t n = extUsed;

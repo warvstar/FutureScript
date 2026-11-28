@@ -38,6 +38,15 @@ const die = (m, code = 2) => (process.stderr.write(m.endsWith("\n") ? m : m + "\
 // ---- compiling ahead of time: each program in a fresh instance, as the Worker will ----
 const futWasm = readFileSync(join(repo, "build", "fut.wasm"));
 let futModule, HEAP_MB = 32;  // the wasm heap the bundle's code is compiled for (--heap-mb)
+// The modules fut-run.wasm (what a bundle runs) installs as it starts: its own, as their code calls its C++
+// functions, whose table indices are its build's. A Worker can't compile them either.
+let runStartup;
+const startupModules = () => (runStartup ??= (async () => {
+  const modules = new Map(), module = (b) => (modules.set(moduleKey(b), b.slice()), new WebAssembly.Module(b));
+  const wasm = await WebAssembly.compile(readFileSync(join(repo, "build", "fut-run.wasm")));
+  await createFut({ ...futOptions({ wasm, read: () => null, module, write: () => {} }), std: "/std" });
+  return modules;
+})());
 // A test file boots from a patch too (tools/wasm-reloc): a fresh instance compiles it as `fut test` does
 // (fut.testPatch) and checks its interfaces, and the Worker's instance applies the patch and replays what that printed
 // (worker-runtime.js, compiledProgram). Its bundle has the patch and the modules, but no sources. A file whose tests
@@ -65,6 +74,7 @@ async function compileProgram(root, file) {
     if (!Buffer.from(text, "utf8").equals(b)) throw new Error(`${p}: not UTF-8 text (a Worker bundle carries only text files)`);
     return files.set(p, text), b;
   };
+  for (const [k, b] of await startupModules()) modules.set(k, b);
   const prog = { main, modules, files, patches, jsFiles: new Map(), children: new Map(), source, fileOf };
   const c = await compileOne(prog, main, true, true, (p) => { const b = source(p); if (b) sources.push(b.toString("utf8")); return b; });
   if (!c.ok) throw new Error(`${relative(process.cwd(), file)} did not compile:\n${c.out}${c.err}`);
@@ -102,6 +112,7 @@ async function patchProgram(root, file, library) {
   };
   const read = (p) => { const path = local(p); try { return path && readFileSync(path); } catch { return null; } };
   const module = (b) => { const k = moduleKey(b); return keys.push(k), modules.set(k, b.slice()), new WebAssembly.Module(b); };
+  for (const [k, b] of await startupModules()) modules.set(k, b);
   const fut = await createFut({ ...futOptions({ wasm: futModule, read, module, write: (fd, b) => err.push(Buffer.from(b).toString()) }), std: "/std" });
   const { bytes, ok } = await fut.patch(main, false);  // (the modules go in the bundle, by key)
   if (!ok) throw new Error(`${relative(process.cwd(), file)} did not compile:\n${err.join("")}`);
@@ -155,7 +166,9 @@ function writeBundle(dir, name, progs, serve, library) {
     for (const [k, b] of p.patches) patches.set(k, b);
     for (const [f, file] of p.jsFiles) jsFiles.set(f, file);
   }
-  copyFileSync(join(repo, "build", "fut.wasm"), join(dir, "fut.wasm"));
+  // fut-run.wasm, as fut.wasm: the bundle applies patches and never compiles (830 KB, not 1.86 MB; its heap and arenas
+  // are where fut.wasm's are, so the modules compiled here are its own: tools/wasm-reloc)
+  copyFileSync(join(repo, "build", "fut-run.wasm"), join(dir, "fut.wasm"));
   copyFileSync(join(here, "fut.js"), join(dir, "fut.js")), copyFileSync(join(here, "worker-runtime.js"), join(dir, "runtime.js"));
   for (const [k, b] of modules) writeFileSync(join(dir, "m", k + ".wasm"), b);
   writeFileSync(join(dir, "try.wasm"), tryCallBytes());  // what catches an isolate's error (spawn)
