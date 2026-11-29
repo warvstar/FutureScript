@@ -28,6 +28,7 @@ expect "{a + b}\{\n" == "3\{\n"     // "{expr}" interpolates (strings inside too
 expect "{3.14159:.2}|{7:>3}|{255:x}|{a=}" == "3.14|  7|ff|a = 1"  // {expr[=][:spec]}, spec: [fill][< > ^][+][0][width][,][.precision][f e x X b o]
 expect 0 && ""                     // only nil, false are falsy: "" || "x" is "", so test s != "" for text
 expect (nil || 2) == 2             // && || return an operand
+expect (false ?? 2) == false && (nil ?? 2) == 2   // ?? takes the right side only for nil
 expect (1 > 0 ? "y" : "n") == "y" && 2 ** 3 == 8 && nil?.x == nil && "abc"[1:] == "bc"
 expect -7 % 3 == 2 && 7 / 2 == 3.5 // all numbers f64
 expect 2 + 3 & 6 == 4              // Python precedence; bitwise needs whole numbers

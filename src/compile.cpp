@@ -2133,6 +2133,18 @@ struct Compiler : Gen, Namespaces {
         ifEnd(end);
         F->facts &= thenFacts, F->live |= thenLive;
         num = yes && otherwise;
+      } else if (t == T_NULLISH) {  // a ?? b: a unless it is nil (false stays false, unlike ||)
+        Cond no = nonNilCond();
+        thenBegin(no);
+        auto facts = F->facts;
+        bool live = F->live;
+        int end = elseBegin(no, true);
+        auto thenFacts = F->facts;
+        bool thenLive = F->live;
+        F->facts = facts, F->live = live;
+        expr(p + 1);
+        ifEnd(end);
+        F->facts &= thenFacts, F->live |= thenLive;  // num stays: a number is never nil, so then the result is a
       } else if (t == T_AND || t == T_OR) {
         int j = shortBegin(t == T_AND);
         auto f = F->facts;  // the right side may not run
@@ -2228,7 +2240,7 @@ struct Compiler : Gen, Namespaces {
       if (p.t == '{' && d == 0 && ends) return false;
       if (p.t == '(' || p.t == '[' || p.t == '{') d++;
       else if ((p.t == ')' || p.t == ']' || p.t == '}') && --d < 0) return false;
-      else if (p.t == '?' && d == 0) return true;
+      else if ((p.t == '?' || p.t == T_NULLISH) && d == 0) return true;
       ends = p.t == T_NUM || p.t == T_STR || p.t == ')' || p.t == ']' || p.t == '}' ||
              (p.t == T_ID && (p.sym >= NKW || p.sym == K_true || p.sym == K_false || p.sym == K_nil || p.sym == K_self));
     }
@@ -2548,7 +2560,7 @@ struct Compiler : Gen, Namespaces {
       if (t.t == T_EOF || t.t == T_ERR || (d == 0 && (t.t == ';' || (t.nl && !prec(t.t))))) break;
       if (t.t == '(' || t.t == '[' || t.t == '{') d++;
       else if (t.t == ')' || t.t == ']' || t.t == '}') { if (--d < 0) break; }
-      else if (d == 0 && (t.t == T_OR || t.t == '?')) return false;
+      else if (d == 0 && (t.t == T_OR || t.t == T_NULLISH || t.t == '?')) return false;
       else if (d == 0 && t.t == T_AND) any = true;
     }
     return any;
@@ -2951,7 +2963,7 @@ struct Compiler : Gen, Namespaces {
     Lexer s = lx;
     Tok p, t = cur;
     for (int d = 0; t.t != T_EOF && t.t != T_ERR && !clauseEnds(d, p, t); p = t, t = s.next(), d += nesting(p))
-      if (d == 0 && (t.t == T_OR || t.t == '?')) return true;
+      if (d == 0 && (t.t == T_OR || t.t == T_NULLISH || t.t == '?')) return true;
     return false;
   }
   // The names a contract's clauses see: self, the function's parameters and, in ensures, result. Code is attributed to
