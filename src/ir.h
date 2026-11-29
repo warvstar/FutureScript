@@ -59,6 +59,9 @@ enum Op : uint8_t {
   CAPLOAD,    // capture k of closure a (a lambda's own closure)
   CAPSTORE,   // capture k of closure a = b (in a transaction, rt_capset saves the closure first)
   EFFIN,      // a function's declared effects k (site k2) in force, as tier 1's effectsIn; the old vm->allowed
+  INVENTER,   // links invariant record k (two words in the frame: the previous record, a) into vm->inv, as tier 1's
+              // invEnter: true if no call on a was running (an outside call)
+  INVLEAVE,   // unlinks invariant record k (vm->inv = its previous)
   JMP,     // succ[0]
   BRANCH,  // sub: Cond; true: succ[0], false: succ[1]
   RET,     // a

@@ -435,6 +435,21 @@ def hot_inlined(exe):
     return ok, f"stdout: {out!r}\n  stderr: {err!r}"
 
 
+def hot_invariant(exe):
+    """A class gains an invariant while its methods run optimized: the next outside call that breaks it raises."""
+    prog = ("class Acct {{\n  var n = 0\n{inv}  fn take() {{ self.n -= 1  return self.n }}\n}}\n"
+            "fn main() {{ var a = Acct()\n"
+            "  while true {{ var v = \"ok\"\n"
+            "    for i in 0..2000 {{ a.n = 0  try {{ a.take() }} catch e {{ v = \"caught\" }} }}\n"
+            "    print(v)\n"
+            "    if v == \"caught\" {{ return }}\n"
+            "    sleep(0.01) }} }}\n")
+    out, err = live(exe, {"acct.fut": prog.format(inv="")}, [("acct.fut", prog.format(inv="  invariant self.n >= 0\n"))])
+    lines = out.split()
+    ok = lines and lines[-1] == "caught" and set(lines) <= {"ok", "caught"}
+    return ok, f"stdout: {out!r}\n  stderr: {err!r}"
+
+
 def hot_collection_notice(exe):
     initial = "class State { var ready = false }\nvar existing = State()\nfn main() { while !existing.ready { sleep(0.01) } }\n"
     updated = initial.replace("var ready", "var items = [] var ready") + (
@@ -539,6 +554,7 @@ HOT_TESTS = [("new collection fields on existing instances", hot_collection_noti
              ("a changed effect declaration takes effect", hot_effects),
              ("a changed result type recompiles callers", hot_result_type),
              ("a function inlined into running optimized code changes", hot_inlined),
+             ("a class with optimized methods gains an invariant", hot_invariant),
              ("a var's type, from the REPL and changed", hot_var_type),
              ("a failed reload rolls back", hot_reload_rollback),
              ("imports, no-op, hook, stale arity", hot_imports_stale_hook),

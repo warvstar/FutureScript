@@ -2782,6 +2782,11 @@ struct Compiler : Gen, Namespaces {
           auto& d = nav->out.declarations[id];
           d.signature = (d.kind == "view" ? "view " : "fn ") + squashed(nameTok.p, prevEnd);
         }
+      if (tiering && !f.lambda && !f.test && (atKw(S_requires) || atKw(S_ensures))) {  // (no prescan here: from its text)
+        Lexer s{cur.p, cur.line};
+        declScan(s, nm, nameTok, cls, nameTok.sym);
+        if (auto it = specFns.find(nm); it != specFns.end()) spec = &it->second;
+      }
       while (atKw(S_requires) || atKw(S_ensures)) {  // its contract (the prescan has it): compiled below
         next();
         for (int d = 0; !(d == 0 && (at('{') || at('}') || cur.nl)); next()) {
@@ -2818,10 +2823,10 @@ struct Compiler : Gen, Namespaces {
     }
     if (edecl) effectsIn(emask, effSite(display(nm), emask, etext)), f.effDecl = true, f.effMask = emask, f.effWho = display(nm), f.effText = etext;
     if (spec || inv) contract(f, nm, nameTok.line, spec, inv, ptys, homes, first);
-    Tier* tier = nullptr;  // (tier 2 compiles a function again without its contract: one with a contract stays in tier 1)
+    Tier* tier = nullptr;
     std::string tierKey = f.lambda ? "fn@" + std::to_string((uintptr_t)stub) : nm;  // (a lambda's: each compile's its own)
     bool lamTier = f.parVar < 0 && !owner.ends_with(".inv@") && !lx.internal && *textAt == (f.arrow ? '{' : '(');  // (not a contract's)
-    if ((!f.lambda || lamTier) && !f.test && !tiering && !spec && !inv && !noTier && !editorCheck)
+    if ((!f.lambda || lamTier) && !f.test && !tiering && !noTier && !editorCheck)
       hotCounter(tier = tierFor(tierKey), first, homes);
     if (!f.arrow) block();
     else scope([&] { while (!accept('}')) at(T_EOF) ? fail("@syntax expected '}'") : item(Statement, [&] { stmt(); }); });
@@ -2840,7 +2845,8 @@ struct Compiler : Gen, Namespaces {
         if (s.startAt < 0 || s.lxAt > sp.end - sp.start) s.fn = nullptr;
         nt.lambdas.push_back(std::move(s));
       }
-      if (!f.lambda && cls < 0 && !init && !f.noRegs && !edecl && nt.loopSigs.empty() && f.lambdaSites.empty() && sp.end - sp.start < 600) {
+      nt.inv = inv;
+      if (!f.lambda && cls < 0 && !init && !f.noRegs && !edecl && !spec && nt.loopSigs.empty() && f.lambdaSites.empty() && sp.end - sp.start < 600) {
         auto word = [&](const char* w) {  // (a whole word anywhere in it: forms inlining leaves out)
           for (size_t at = nt.text.find(w), n = strlen(w); at != std::string::npos; at = nt.text.find(w, at + 1))
             if ((at == 0 || !idc(nt.text[at - 1])) && (at + n >= nt.text.size() || !idc(nt.text[at + n]))) return true;
@@ -4580,6 +4586,7 @@ struct Compiler : Gen, Namespaces {
   // Tier 2: compile t's source again with its numeric parameters proven (behind an entry guard that falls
   // back to the tier-1 body) and, if `assume`, its recursive calls returning numbers. False if that failed.
   bool tier2(Tier& t, u32 spec, bool assume, const std::set<int>& nonNumbers) {
+    if (t.inv) invClasses.insert(t.cls);  // (its class's invariants are checked when an outside call ends)
     notNum = nonNumbers, tiering = true, file = owner = t.file, fieldFeedback = &t.fieldSites, indexFeedback = &t.indexSites, lambdaFeedback = &t.lambdas;
     std::deque<Fun> passes;  // (the optimizing tier may parse twice: gen_ir.h's again())
     for (;;) {

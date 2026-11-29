@@ -7,7 +7,7 @@ phase 4 that sieve needed, OSR, and inlining of direct calls (phase 3); the wasm
 What exists:
 - `src/opt.cpp` compiles `compile.cpp` a second time in `namespace opt`, over `src/gen_ir.h` (`FUT_OPT_TU`). The
   translation-unit-wide state moved to `src/compile_state.h`, shared by both. `tierUp` tries `optTierUp` first; a
-  function it can't compile (invariants, a few rare forms) goes to tier 2.
+  function it can't compile (a few rare forms) goes to tier 2.
 - `src/ir.h`: the IR and on-the-fly SSA (Braun et al.) over tier 1's locations. `src/lower_a64.h`: the passes below,
   block order with cold code last, critical-edge splitting, types (a number in a d-register, or boxed in an
   x-register), live ranges with holes, allocation with phi hints and spill-slot reuse, emission.
@@ -27,6 +27,12 @@ What exists:
   an old closure may still call), with its text from its parameters and its captures as the locals of a stand-in for
   the function it was made in (their declared types, a captured `self`'s class); captures are `CAPLOAD`/`CAPSTORE`
   on the closure (`tests/opt_lambdas.fut`).
+- **Contracts** (tier 2 too): a function's `requires`/`ensures` and a method that checks its class's invariants tier
+  up like any other. The tiering parse has no prescan, so it scans the clauses from the function's own text
+  (`declScan`) and compiles them as tier 1 does; the Tier records whether a method checks invariants
+  (`Tier::inv`). The invariant record (the previous one, self) is two words in the frame, linked by `INVENTER` and
+  unlinked by `INVLEAVE` (`tests/opt_contracts.fut`, the reload test "a class with optimized methods gains an
+  invariant"). A function with a contract isn't inlined.
 - **Inlining.** A direct call to a function tier 1 marked inlinable (no loops, lambdas, declared effects,
   initializer or class; nothing that suspends or opens a transaction; under 600 characters of text) is parsed in
   place (`Gen::inlineBegin`, `Compiler::inlineCall`), at most two levels deep and each function at most once in the

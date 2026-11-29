@@ -463,8 +463,8 @@ struct Gen : CState {
     int old = add({.op = ir::EFFIN, .k = (int64_t)mask, .k2 = site});
     fn.write(1000 + s, old), fn.write(1000 + s + 1, who);
   }
-  void invEnter(int) { no("invariants"); }
-  void invLeave(int) { no("invariants"); }
+  void invEnter(int rec) { fn.line = line(), wr(0, add({.op = ir::INVENTER, .a = rd(0), .k = rec})); }
+  void invLeave(int rec) { fn.line = line(), add({.op = ir::INVLEAVE, .k = rec}); }
   // After a store from outside an object: x1 = vm->invObj (whose invariants must hold now), cleared; none: skip
   int invPendingBegin() {
     fn.line = line();

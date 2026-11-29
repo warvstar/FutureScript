@@ -428,7 +428,7 @@ struct Lower {
   static bool killsFacts(const Ins& i) {
     switch (i.op) {
       case ir::CALL: case ir::CALLW: case ir::CONSTRUCT: case ir::HELPER: case ir::POLL: case ir::FIELD: case ir::INDEX:
-      case ir::LISTPUSH: case ir::COLLECT: case ir::NEG: case ir::EFFIN: case ir::CAPSTORE: return true;
+      case ir::LISTPUSH: case ir::COLLECT: case ir::NEG: case ir::EFFIN: case ir::CAPSTORE: case ir::INVENTER: return true;
       case ir::BIN: return i.flags != 3;
       case ir::BRANCH: return i.sub == ir::C_CMP && i.flags != 3;
       default: return false;
@@ -628,7 +628,7 @@ struct Lower {
     if (v <= 0 || isConst(v) || f.fwd[v] >= 0) return false;
     ir::Op o = f.ins[v].op;
     return !ir::isTerm(o) && o != ir::GSTORE && o != ir::POLL && o != ir::TYPECHK && o != ir::VMSTORE && o != ir::SETSLOT && o != ir::SETELEM &&
-           o != ir::TRYBEGIN && o != ir::TRYEND && o != ir::TSTORE && o != ir::FUEL && o != ir::CAPSTORE;
+           o != ir::TRYBEGIN && o != ir::TRYEND && o != ir::TSTORE && o != ir::FUEL && o != ir::CAPSTORE && o != ir::INVLEAVE;
   }
   void intervals() {
     size_t n = f.ins.size();
@@ -1180,6 +1180,16 @@ struct Lower {
         return;
       }
       case ir::TRYEND: E(ldr(9, SP, recOff((int)i.k))), E(str(9, 28, VM_HANDLER)); return;
+      case ir::INVENTER: {  // rt_inventer(self, the record)
+        auto live = saveLive();
+        args({i.a});
+        u32 off = slotOff(invBase + 2 * invAt.at(i.k));
+        E(addi(1, SP, off & 0xfff));
+        if (off >> 12) E(addhi(1, 1, off >> 12));
+        call(H_INVENTER), restoreLive(live);
+        return putX(v, 0);
+      }
+      case ir::INVLEAVE: E(ldr(9, SP, slotOff(invBase + 2 * invAt.at(i.k)))), E(str(9, 28, EOFF + 24)); return;
       case ir::TSTORE: E(str(getX(i.a, 9), SP, copyOff(i.k))); return;
       case ir::TLOAD: { if (dead) return; u32 d = dstX(v); E(ldr(d, SP, copyOff(i.k))), putX(v, d); return; }
       case ir::CAUGHT: if (!dead) putX(v, 0); return;
@@ -1450,8 +1460,9 @@ struct Lower {
     E(addi(SP, 29, 0)), E(ldp_post(29, 30));
   }
   // try: each record's ten words (as tier 1's), then each location's copy for the landings (TSTORE, TLOAD), in the frame
-  int tryBase = 0, copyBase = 0;
+  int tryBase = 0, copyBase = 0, invBase = 0;
   std::map<int64_t, int> copyAt;  // location -> its copy's index past copyBase
+  std::map<int64_t, int> invAt;   // an invariant record (tier 1's slot) -> its two words' index past invBase, over 2
   bool anyTry = false;
   void tryFrame() {
     int n = 0;
@@ -1461,8 +1472,9 @@ struct Lower {
         if (f.fwd[v] >= 0) continue;
         if (i.op == ir::TRYBEGIN || i.op == ir::TRYEND) n = std::max(n, (int)i.k + 1), anyTry |= i.op == ir::TRYBEGIN;
         if (i.op == ir::TSTORE || i.op == ir::TLOAD) copyAt.try_emplace(i.k, (int)copyAt.size());
+        if (i.op == ir::INVENTER || i.op == ir::INVLEAVE) invAt.try_emplace(i.k, (int)invAt.size());
       }
-    tryBase = spills, copyBase = spills + 10 * n, spills = copyBase + (int)copyAt.size();
+    tryBase = spills, copyBase = spills + 10 * n, invBase = copyBase + (int)copyAt.size(), spills = invBase + 2 * (int)invAt.size();
     if (anyTry) maxX = 7, maxD = 8;  // a throw leaves callee-saved registers as the code it left had them: all saved
   }
   u32 recOff(int k) { return slotOff(tryBase + 10 * k); }
@@ -1507,7 +1519,7 @@ struct Lower {
 
   void dump() {
     static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "bin", "neg", "not", "addi", "gload", "gstore", "call", "helper", "poll",
-                                  "field", "index", "callw", "construct", "listpush", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "trybegin", "tryend", "tstore", "tload", "caught", "fuel", "capload", "capstore", "effin", "jmp", "branch", "ret"};
+                                  "field", "index", "callw", "construct", "listpush", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "trybegin", "tryend", "tstore", "tload", "caught", "fuel", "capload", "capstore", "effin", "inventer", "invleave", "jmp", "branch", "ret"};
     for (int b : order) {
       fprintf(stderr, "b%d [%d..%d] preds", b, bstart[b], bend[b]);
       for (int p : f.blocks[b].preds) fprintf(stderr, " b%d", p);
