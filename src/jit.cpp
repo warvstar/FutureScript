@@ -187,6 +187,7 @@ static std::vector<u32*> retired;
 static u32* trap;
 static V (*enter)(void* code, const V* args, VM* vm);
 static uint8_t* fixedJit;  // where the JIT's area goes, for a patch (patchLayout)
+static bool keepRetired;   // retired code stays (patches: jitFixedAt)
 
 static TLS int writeDepth;  // write mode is per thread (pthread_jit_write_protect_np)
 static TLS uint8_t *dirtyLo, *dirtyHi;
@@ -271,7 +272,7 @@ void jitCollect() {  // free retired code that no frame on the stack will return
   for (Fiber* f : fibers)
     if (f != fiberCur && f->stack && f->state != FIB_NEW) eachReturnAddress(keep, (uintptr_t*)((uintptr_t*)f->sp)[10], f->top);
   std::erase_if(retired, [&](u32* b) {
-    if (isolates > 1) return false;  // only this isolate's stacks were looked at: keep it until it is alone
+    if (isolates > 1 || keepRetired) return false;  // only this isolate's stacks were looked at: keep it until it is alone
     auto it = lineTabs.find(b);
     if (it == lineTabs.end()) return true;
     for (uintptr_t r : ras) if ((u32*)r > b && (u32*)r <= it->second.hi) return false;
@@ -385,21 +386,28 @@ void platformInit() {
 }
 
 // ---------------- patches (patch.cpp): the code as it is, and its tables ----------------
-void jitFixedAt(void* at) { fixedJit = (uint8_t*)at; }  // before platformInit
+// A patch's code is the publisher's as it is, and a client of a chain of them may still run any body a later patch
+// retired (its frames, which the publisher, that runs nothing, doesn't have): so in a chain's processes retired code
+// is never freed (keepRetired), and none of it is reused or overwritten. A new chain starts with a new process.
+void jitFixedAt(void* at) { fixedJit = (uint8_t*)at, keepRetired = true; }  // before platformInit
 static size_t initUsed;  // what rtInit wrote: the same in every run of the binary
+static bool applied;     // a patch was: what follows is a reload
 void patchBegin() { initUsed = jitUsed; }  // after rtInit
 void jitPatchState(StateIO& io) {  // the code, as it is, and its tables
   io.section("jit");
   uint64_t init = initUsed;
   io.raw(init);
-  if (io.loading && (init != initUsed || jitUsed != initUsed)) stateFail("this binary's runtime starts otherwise");
+  if (io.loading && (init != initUsed || (!applied && jitUsed != initUsed))) stateFail("this binary's runtime starts otherwise");
   std::vector<uint8_t> code(jit, jit + jitUsed);
   io.bytes(code);
-  if (io.loading) {
-    if (code.size() > JIT_SIZE) stateFail("more code than the JIT's area holds");
+  if (io.loading) {  // only the words that differ, each a single aligned store: code still runs (stubs, call sites)
+    if (code.size() > JIT_SIZE || code.size() < jitUsed || code.size() % 4) stateFail("code that isn't the last patch's and more");
     JitBatch b;
-    memcpy(jit, code.data(), code.size()), jitUsed = code.size();
-    dirtyLo = std::min(dirtyLo, jit), dirtyHi = std::max(dirtyHi, jit + jitUsed);
+    u32 *to = (u32*)jit, *from = (u32*)code.data();
+    for (size_t i = 0, n = code.size() / 4; i < n; i++)
+      if (to[i] != from[i]) __atomic_store_n(&to[i], from[i], __ATOMIC_RELAXED), dirtyLo = std::min(dirtyLo, (uint8_t*)&to[i]), dirtyHi = std::max(dirtyHi, (uint8_t*)&to[i + 1]);
+    jitUsed = code.size(), applied = true;
+    if (isolates > 1) sys_icache_invalidate(jit, jitUsed);
   }
   std::vector<std::pair<u32*, size_t>> fb(freeBlocks.begin(), freeBlocks.end());
   std::vector<std::pair<u32*, u32*>> cs(callSites.begin(), callSites.end());

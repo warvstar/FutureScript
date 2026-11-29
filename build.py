@@ -1350,6 +1350,61 @@ def runner_bundle(exe):
         return ok, f"{b!r}\n{r!r}\n{has}\n{other!r}"
 
 
+def runner_publish(exe):
+    """fut --publish: a chain of patches, which fut-run follows as the program runs. A new function, a reload() that
+    moves the data, a compile error (skipped), a reload() that fails (its data back, its code kept), the publisher
+    restarting (the client starts again, on the new chain), then the program's end."""
+    if exe.suffix == ".wasm":
+        return True, "native only"
+    runner = exe.with_name(exe.name.replace("fut", "fut-run", 1))
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        src, chain, out, err = d / "app.fut", d / "chain", d / "out", d / "err"
+        src.write_text('var count = 0\nfn step() { return 1 }\nfn label() { return "a" }\n'
+                       'fn main() {\n  var last = ""\n  while label() != "end" {\n'
+                       '    if label() != last { last = label() print(last, count) }\n    count += step()\n    sleep(0.005)\n  }\n}\n')
+        log = []
+        def wait(f, text, timeout=30):
+            end = time.time() + timeout
+            while time.time() < end:
+                if f.exists() and text in f.read_text(errors="replace"):
+                    return True
+                time.sleep(0.02)
+            log.append(f"no {text!r} in {f.name}: {f.read_text() if f.exists() else '(none)'}")
+            return False
+        def edit(old, new):
+            time.sleep(0.05)  # (a change within the publisher's mtime check)
+            src.write_text(src.read_text().replace(old, new))
+        pub = subprocess.Popen([str(exe), "--publish", str(chain), str(src)], stderr=open(d / "pub", "w"))
+        client = None
+        try:
+            ok = wait(chain / "0.patch", "")
+            client = subprocess.Popen([str(runner), str(chain)], stdout=open(out, "w"), stderr=open(err, "w"))
+            ok = ok and wait(out, "a 0")
+            edit('return "a"', 'return "b"')
+            ok = ok and wait(out, "\nb ")
+            edit('fn step()', 'var extra = 1000000\nfn reload() { count += extra }\nfn step()'), edit('return "b"', 'return "c"')
+            ok = ok and wait(out, "\nc 1")
+            edit('fn step()', 'fn broken( {\nfn step()')
+            ok = ok and wait(d / "pub", "a failed compile's state")
+            edit('fn broken( {\n', ''), edit('count += extra', 'count += 5000000 throw "no"'), edit('return "c"', 'return "d"')
+            ok = ok and wait(err, "reload failed: its data is as it was") and wait(out, "\nd 1")
+            pub.terminate(), pub.wait()
+            edit('return "d"', 'return "z"')
+            pub = subprocess.Popen([str(exe), "--publish", str(chain), str(src)], stderr=open(d / "pub", "w"))
+            ok = ok and wait(err, "a new chain: starting again") and wait(out, "z 0")
+            edit('return "z"', 'return "end"')
+            ok = ok and client.wait(timeout=30) == 0
+            lines = out.read_text().split()
+            d1 = int(lines[lines.index("d") + 1]) if "d" in lines else -1
+            ok = ok and 1000000 <= d1 < 5000000  # (the failed reload's data went back)
+        finally:
+            pub.kill()
+            if client and client.poll() is None:
+                client.kill()
+        return ok, "\n".join(log) + f"\nout: {out.read_text() if out.exists() else ''}\nerr: {err.read_text() if err.exists() else ''}"
+
+
 def runner_reloc(exe):
     """Reloads compiled by a server (tools/wasm-reloc): a client that has no sources applies the server's patches and
     ends up as a client that compiled them, in state and output; and the server's code and state are the compiling
@@ -1422,7 +1477,8 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("std: imports without dep, names, property tests, pure externs", runner_std),
                 ("web/site.mjs: a page as a static site that runs from its own files", runner_site),
                 ("Cloudflare Workers: serve, libraries and test shards from patches", runner_worker),
-                ("fut bundle: a macOS app runs its program from a patch, on its own libraries", runner_bundle)]
+                ("fut bundle: a macOS app runs its program from a patch, on its own libraries", runner_bundle),
+                ("fut --publish: fut-run follows a chain of patches as its program runs", runner_publish)]
 
 
 def fuzz(exe, n=300, seed=None):

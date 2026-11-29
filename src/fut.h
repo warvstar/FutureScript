@@ -577,11 +577,12 @@ struct CompileError : std::runtime_error {  // atEnd: the source ended too early
 // tests: compile `test` blocks into Compiled::tests (otherwise they are skipped)
 Compiled compile(const std::string& path, bool reload, bool echo, const std::string* text = nullptr, bool tests = false);
 // Natively (patch.cpp): a compile as a patch, which a fut built from the same sources runs without them. Making one:
-// patchLayout before rtInit, patchBegin after it, then compile and patchSave. patchRun: all of running one.
+// patchLayout before rtInit, patchBegin after it, then compile and patchSave. patchRun: all of running one, or a
+// chain of them (file: a directory, fut --publish's; argv: to start again, for a new chain).
 void patchLayout();
 void patchBegin();
 bool patchSave(const std::string& file, Compiled& c);
-int patchRun(const std::string& file);
+int patchRun(const std::string& file, char** argv);
 std::string sourcesHash();  // the sources of the code running now: 16 hex digits (of each path and text), then each path, a line each
 bool guardCompile(void (*f)(void*), void* ctx, std::string* err = nullptr, bool* atEnd = nullptr);  // f(ctx); false if it failed with a compile error (*err)
 // Undo a failed reload's transaction and restore the previous code.

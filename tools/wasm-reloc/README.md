@@ -285,9 +285,31 @@ which is malloc's, and fut-run has no compiler.
 and bundles an app whose extern library and its companion are then deleted from where they were built, which it
 runs from its own (`fut bundle: ...`). Every program and example gives its source run's output through a patch;
 paddle and the std/gpu examples open their windows, from a bundle too (on the bundle's copies of libfutgpu and
-Dawn), also when opened from the Finder. A native patch is one compile: no reloads follow it yet.
+Dawn), also when opened from the Finder.
+
+### Reloads: a chain of native patches
+
+`fut --publish dir app.fut` writes a chain: `dir/chain`, its id (new each time the publisher starts), `dir/0.patch`,
+and another patch each time the program's files change, a failed compile's too (it changes state; the client runs
+nothing of it). Each lands whole: written beside, then renamed. `fut-run dir` (or `fut --patch dir`, or an app's
+binary, `App.app/Contents/MacOS/app dir`) runs 0's program and follows the chain: a watcher thread sees the next
+patch, and at a safepoint the client applies it, as `fut -w` applies a compile: the new top level and `reload()` in
+a transaction (with isolates: in each, all or none commit), and `main()` restarts if it changed. A reload that fails
+puts the data back and keeps the code, as a wasm client without a revert does: there is no compiler to make the old
+code again, and the next patch replaces it. A new chain (the publisher restarted) starts the client again (it execs
+itself). If the first compile fails, the publisher starts again from nothing once the files change.
+
+A patch's code is the publisher's as it is, and the client may still run any body a later patch retired (its frames,
+which the publisher, that runs nothing, doesn't have). So in a chain's processes retired code is never freed: none
+of it is reused or overwritten, and the code area only grows, until a new chain. A reload writes only the words of
+code that differ, each a single aligned store (a stub, a direct call's site), as fut -w patches a stub.
+
+`python3 build.py test` follows a chain through a new function, a `reload()` that moves the data, a compile error, a
+`reload()` that fails, a publisher restart and the program's end (`fut --publish: ...`). paddle and the std/gpu
+triangle reload as they run (a new `draw`, a reset `gravity`, a shader).
 
 Not yet in patches:
 
-- Reloads of a native app (a chain of native patches, as the wasm ones). (The interpreting Worker, `--interp`,
-  compiles what it is sent, by design.)
+- A native chain over the network: it is files in a directory (a relay's chain is the wasm build's), each patch
+  whole (no FUTP2 delta), and with tier 2 off (a hot function's counter holds its Tier's address). (The
+  interpreting Worker, `--interp`, compiles what it is sent, by design.)

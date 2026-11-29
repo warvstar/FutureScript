@@ -582,6 +582,43 @@ static void onCrash() {
   for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) sigaction(sig, &sa, nullptr);
 }
 
+// fut --publish dir file.fut: compile the program into a chain of patches in dir, which fut-run dir (or fut --patch
+// dir, or an app's fut-run) follows (patch.cpp): dir/chain, a new id each time this starts, then 0.patch, and another
+// patch each time the program's files change (a failed compile's too: it changes state; the client runs nothing of
+// it). Each lands whole (written beside, then renamed). If the first compile fails, this starts again, from nothing,
+// once the files change: a chain starts from a program that compiled.
+static int publish(const std::string& dir, char** argv) {
+  namespace fs = std::filesystem;
+  char self[PATH_MAX], exe[4096];
+  uint32_t n = sizeof exe;
+  if (_NSGetExecutablePath(exe, &n) || !realpath(exe, self)) return fputs("fut --publish: where is this binary?\n", stderr), 1;
+  patchLayout(), rtInit(), patchBegin();
+  watched = {path};
+  auto changed = [] { for (long long t = stamp(); stamp() == t;) usleep(100000); usleep(30000); };
+  Compiled c = load(false);
+  if (!c.chunk) return fputs("[fut] waiting for changes...\n", stderr), changed(), execv(self, argv), perror("fut: execv"), 1;
+  std::error_code ec;
+  fs::create_directories(dir, ec);
+  for (auto& e : fs::directory_iterator(dir, ec)) if (e.path().extension() == ".patch") fs::remove(e.path(), ec);
+  auto land = [&](const std::string& name, const std::string& text) {  // whole, or not at all
+    std::string at = dir + "/" + name, tmp = at + ".part";
+    if (!saveFile(tmp, &text) || rename(tmp.c_str(), at.c_str())) fprintf(stderr, "fut --publish: cannot write %s\n", at.c_str()), exit(1);
+  };
+  uint8_t r[12];
+  arc4random_buf(r, sizeof r);
+  std::string id;
+  for (uint8_t b : r) id += "0123456789abcdef"[b >> 4], id += "0123456789abcdef"[b & 15];
+  land("chain", id);
+  for (int k = 0;; k++) {
+    std::string tmp = dir + "/" + std::to_string(k) + ".patch.part", text;
+    if (!patchSave(tmp, c) || !readFile(tmp, text)) return fprintf(stderr, "fut --publish: cannot write %s\n", tmp.c_str()), 1;
+    land(std::to_string(k) + ".patch", text);
+    fprintf(stderr, "[fut] %s/%d.patch (%zu KB)%s\n", dir.c_str(), k, text.size() >> 10, c.chunk ? "" : ": a failed compile's state");
+    changed();
+    c = load(true);
+  }
+}
+
 // fut bundle [-o App.app] file.fut: a macOS app that runs the program without its sources. Contents/MacOS has
 // build/fut-run (as the app's name) and the libraries the program's externs use, each with its companions beside it
 // (name_*.dylib, which a library may load itself: libfutgpu.dylib's libfutgpu_dawn.dylib); Contents/Resources has
@@ -706,11 +743,12 @@ int main(int argc, char** argv) {
   long mapBudget = 64000;  // tokens: past it, fut map shows less (top-level declarations, files, packages)
   TestRun topts;
   std::vector<std::string> testFiles;
-  std::string replayLog, savePatch, runPatch;
+  std::string replayLog, savePatch, runPatch, publishDir;
   bool record = false;
   const char* usage = "usage: fut [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log] [file.fut]   (no file: REPL)\n"
                       "       fut --save-patch out file.fut   (the program compiled: this binary runs it with fut --patch out)\n"
                       "       fut bundle [-o App.app] file.fut   (a macOS app that runs it without its sources)\n"
+                      "       fut --publish dir file.fut   (a patch in dir each time it changes: fut-run dir follows them)\n"
                       "       fut test [--changed] [--json] [--filter text] [--timeout s] [--jobs n] [--isolates n] [--seed n] file.fut...\n"
                       "       fut check file.fut\n       fut refs file.fut Class.field [--writes]\n       fut init [dir]   (a new package)\n       fut api [--check] file.fut\n       fut map [--pub] [--json] [--effects] [--budget n] file.fut [name...]\n       fut explain [code]\n"
                       "       fut fmt [--check] [--stdin] [file.fut | dir ...]\n"
@@ -748,6 +786,7 @@ int main(int argc, char** argv) {
     else if (testMode && a == "--timeout" && i + 1 < argc && atof(argv[i + 1]) > 0) topts.timeout = atof(argv[++i]);
     else if (a == "--save-patch" && i + 1 < argc && !testMode && !WASM) savePatch = argv[++i];
     else if (a == "--patch" && i + 1 < argc && !testMode && !WASM) runPatch = argv[++i];
+    else if (a == "--publish" && i + 1 < argc && !testMode && !WASM) publishDir = argv[++i];
     else if ((a == "--record" || a == "--replay") && i + 1 < argc && !testMode) record = a == "--record", replayLog = argv[++i];
     else if (a == "-w" && !testMode) watch = verbose = true;
     else if (a == "-v") verbose = true;
@@ -779,11 +818,16 @@ int main(int argc, char** argv) {
     }
     return result;
   }
+  if (!publishDir.empty()) {
+    if (path.empty() || watch || asmMode || topts.isolates || !replayLog.empty() || !savePatch.empty() || !runPatch.empty())
+      return fputs("fut: --publish dir file.fut (alone)\n", stderr), 2;
+    return publish(publishDir, argv);
+  }
   // --save-patch out: compile the program into a patch, which --patch runs without its sources (this binary only)
   if ((!savePatch.empty() || !runPatch.empty()) && (watch || asmMode || topts.isolates || !replayLog.empty() || (savePatch.empty() ? !path.empty() : path.empty() || !runPatch.empty())))
     return fputs("fut: --save-patch out file.fut, or --patch file (no -w, --asm, --isolates, --record or --replay)\n", stderr), 2;
   if (!savePatch.empty() || !runPatch.empty()) {
-    if (!runPatch.empty()) return patchRun(runPatch);
+    if (!runPatch.empty()) return patchRun(runPatch, argv);
     patchLayout(), rtInit(), patchBegin();
     watched = {path};
     Compiled c = load(false);

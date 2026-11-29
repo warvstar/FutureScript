@@ -854,7 +854,7 @@ expect sky(vec2f(0.5, 0.3), vec2f(0.5, 0.3), 0) == vec4f(1, 0.6, 0.3, 1)   // th
 - **Changed parameter counts.** The function gets a new stub, and the old stub is pointed at a trap. Old code that is still running and calls the function gets a clean "stale call" error rather than reading garbage arguments.
 - **Memory reclamation.** Replaced bodies are freed once no frame's return address points into them, found by walking the frame-pointer chain. Each reload prints the live code size.
 
-`fut bundle app.fut` makes `app.app`, a macOS app that runs the program without its sources: `build/fut-run` (fut without its compiler, 1.0 MB) with the program compiled (a patch) and the libraries its externs use. `fut --save-patch app.patch app.fut` writes the patch alone, which `build/fut-run app.patch` (or `fut --patch app.patch`) runs. See tools/wasm-reloc.
+`fut bundle app.fut` makes `app.app`, a macOS app that runs the program without its sources: `build/fut-run` (fut without its compiler, 1.0 MB) with the program compiled (a patch) and the libraries its externs use. `fut --save-patch app.patch app.fut` writes the patch alone, which `build/fut-run app.patch` (or `fut --patch app.patch`) runs. `fut --publish dir app.fut` writes a patch into `dir` each time the program changes, and `fut-run dir` (an app's binary too) follows them, reloading as `-w` does. See tools/wasm-reloc.
 
 ## WebAssembly
 

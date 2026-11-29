@@ -14,7 +14,9 @@
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <pthread.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <set>
 #include <unordered_map>
@@ -119,10 +121,9 @@ bool patchSave(const std::string& file, Compiled& c) {
   out.append((const char*)io.b.data(), io.b.size());
   return saveFile(file, &out);
 }
-Compiled patchLoad(const std::string& file) {  // after patchLayout, rtInit and patchBegin
+static Compiled patchApply(const std::string& in, const std::string& file) {  // after patchLayout, rtInit and patchBegin
   Locked code(codeMu);
-  std::string in, head = patchHead();
-  if (!readFile(file, in)) fprintf(stderr, "fut: cannot read %s\n", file.c_str()), exit(1);
+  std::string head = patchHead();
   if (in.compare(0, 6, "FUTN2 ")) fprintf(stderr, "fut: %s is no patch of a native fut\n", file.c_str()), exit(1);
   if (in.compare(0, head.size(), head)) fprintf(stderr, "fut: %s was made by a fut built from other sources (or with another heap size)\n", file.c_str()), exit(1);
   StateIO io;
@@ -132,23 +133,95 @@ Compiled patchLoad(const std::string& file) {  // after patchLayout, rtInit and 
   if (io.at != io.b.size()) stateFail("bytes left over");
   return c;
 }
-static int runCode(void* code) {  // 0 ok, 1 runtime error (as main.cpp's run)
+static int runCode(void* code) {  // 0 ok, 1 runtime error, 2 main() restarts (as main.cpp's run)
   jmp_buf jb, *outer = errJmp;
+  void* handler = vm->handler;
   u32 txn = vm->txn, eff = effEnter();
   int st = 0;
   errJmp = &jb, vm->handler = nullptr;
   if (int r = setjmp(jb)) st = r, txnUnwind(txn);
   else vmCall(code);
-  errJmp = outer, effLeave(eff);
+  errJmp = outer, vm->handler = handler, effLeave(eff);
   return st;
 }
-int patchRun(const std::string& file) {  // the program in the patch: its top level, then main()
+// A chain (fut --publish dir file.fut): dir/chain, its id, and dir/0.patch, 1.patch, ..., each what a compile of the
+// program as it was saved wrote (a failed one's too: it changes state). A client runs 0's program, and applies each
+// patch after at a safepoint, as fut -w applies a compile: the new top level and reload() in a transaction, which
+// puts the data back if either fails, and keeps the code (there is no compiler here to make the old code again: the
+// next patch replaces it); main() restarts if it changed. A new chain (the publisher restarted) restarts the client.
+static std::string chainDir, chainId;
+static int nextSeq, chainNews;  // (nextSeq: the main thread's; chainNews: the watcher's flag)
+static VM* chainVM;
+static char** chainArgv;
+static bool inMain;
+static std::string chainPatch(int n) { return chainDir + "/" + std::to_string(n) + ".patch"; }
+static std::string chainNow() { std::string id; return readFile(chainDir + "/chain", id), id; }
+static void chainPoll() {  // pollHook
+  if (vm != chainVM || !(__atomic_fetch_and(&vm->poll, ~1u, __ATOMIC_ACQUIRE) & 1)) return;
+  if (vm->txn) return void(txnPollLater = true);
+  if (!__atomic_exchange_n(&chainNews, 0, __ATOMIC_ACQUIRE)) return;
+  if (chainNow() != chainId) {
+    char exe[4096];
+    fflush(stdout), fputs("[fut] the publisher started a new chain: starting again\n", stderr);
+    if (realpath(_dyld_get_image_name(0), exe)) execv(exe, chainArgv);
+    perror("fut: execv"), exit(1);
+  }
+  for (std::string b; readFile(chainPatch(nextSeq), b);) {
+    Compiled c = patchApply(b, chainPatch(nextSeq++));
+    if (!c.chunk) continue;  // (a compile that failed: its state, and no code)
+    fprintf(stderr, "[fut] %s\n", c.log.c_str());
+    bool stopped = isolatesStop();
+    if (stopped) isolatesSync();
+    txnBegin();
+    int st = runCode(c.chunk);
+    Global* r = fnNamed(S_reload);
+    void* hook = r && ((Fn*)r->o)->arity == 0 ? r->stub : nullptr;
+    if (!st && hook) st = runCode(hook);
+    std::string failed;
+    if (!st && stopped) failed = isolatesParts(c.chunk, hook);
+    jitRetire((u32*)c.chunk);
+    if (st || !failed.empty()) {
+      if (!failed.empty()) fprintf(stderr, "[fut] reload failed in %s\n", failed.c_str());
+      txnAbort(), fputs("[fut] reload failed: its data is as it was, and its code stays\n", stderr);
+      if (stopped) isolatesSync(), isolatesVerdict(false);
+      continue;
+    }
+    txnCommit();
+    if (stopped) isolatesVerdict(true);
+    if (c.mainChanged && inMain) longjmp(*errJmp, 2);  // unwind and rerun main()
+  }
+}
+// The program in a patch (file), or a chain's (a directory): its top level, then main()
+int patchRun(const std::string& file, char** argv) {
   patchLayout(), rtInit(), patchBegin();
-  Compiled c = patchLoad(file);
-  int st = c.chunk ? runCode(c.chunk) : 1;
+  struct stat st;
+  bool chain = !stat(file.c_str(), &st) && S_ISDIR(st.st_mode);
+  std::string first = file;
+  if (chain) {
+    chainDir = file, chainArgv = argv;
+    for (bool said = false; (chainId = chainNow()).empty() || stat(chainPatch(0).c_str(), &st); usleep(100000))
+      if (!said) said = true, fprintf(stderr, "[fut] waiting for the first patch in %s (fut --publish %s file.fut)\n", file.c_str(), file.c_str());
+    first = chainPatch(nextSeq++);
+  }
+  std::string in;
+  if (!readFile(first, in)) fprintf(stderr, "fut: cannot read %s\n", first.c_str()), exit(1);
+  Compiled c = patchApply(in, first);
+  if (chain) {
+    chainVM = vm, pollHook = chainPoll;
+    pthread_t th;
+    pthread_create(&th, nullptr, [](void*) -> void* {
+      for (struct stat s;; usleep(100000))
+        if (!stat(chainPatch(__atomic_load_n(&nextSeq, __ATOMIC_RELAXED)).c_str(), &s) || chainNow() != chainId)
+          __atomic_store_n(&chainNews, 1, __ATOMIC_RELEASE), __atomic_fetch_or(&chainVM->poll, 1u, __ATOMIC_RELEASE), isolateNudge();
+    }, nullptr);
+    pthread_detach(th);
+  }
+  int r = c.chunk ? runCode(c.chunk) : 1;
   if (c.chunk) jitRetire((u32*)c.chunk);
-  if (Global* m; !st && (m = fnNamed(S_main))) st = runCode(m->stub);
-  std::string r = isolatesFinish(st != 0);
-  if (!r.empty() && !st) fflush(stdout), fprintf(stderr, "runtime error: %s\n", r.c_str()), st = 1;
-  return fflush(stdout), st ? 1 : 0;
+  inMain = true;
+  for (Global* m; !r && (m = fnNamed(S_main)) && (r = runCode(m->stub)) == 2; r = 0) fputs("[fut] main() changed: restarting it\n", stderr);
+  inMain = false;
+  std::string e = isolatesFinish(r != 0);
+  if (!e.empty() && !r) fflush(stdout), fprintf(stderr, "runtime error: %s\n", e.c_str()), r = 1;
+  return fflush(stdout), r ? 1 : 0;
 }
