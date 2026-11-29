@@ -169,13 +169,36 @@ struct Lower : Passes {
     for (int hw = 0; hw < 4; hw++) parts += (bits >> (16 * hw) & 0xffff) != 0;
     return parts <= 1;
   }
+  std::vector<char> loops() {  // the blocks in a loop: back-edges by a depth-first walk, each loop's blocks back from them
+    size_t n = f.blocks.size();
+    std::vector<char> state(n, 0), in(n, 0);
+    std::vector<std::pair<int, int>> stack{{0, 0}}, back;
+    state[0] = 1;
+    while (!stack.empty()) {
+      auto& [b, i] = stack.back();
+      if (i == 2) { state[b] = 2, stack.pop_back(); continue; }
+      int s2 = f.blocks[b].succ[i++];
+      if (s2 < 0 || at[s2] < 0) continue;
+      if (state[s2] == 1) back.push_back({b, s2});
+      else if (!state[s2]) state[s2] = 1, stack.push_back({s2, 0});
+    }
+    for (auto [l, h] : back) {
+      std::vector<int> work{l};
+      std::vector<char> seen(n, 0);
+      seen[h] = 1, in[h] = 1;
+      while (!work.empty()) {
+        int x = work.back();
+        work.pop_back();
+        if (seen[x]) continue;
+        seen[x] = 1, in[x] = 1;
+        for (int p : f.blocks[x].preds) if (p >= 0 && at[p] >= 0 && !seen[p]) work.push_back(p);
+      }
+    }
+    return in;
+  }
   void hoistConsts() {
     if (!f.landings.empty()) return;  // (a landing has nothing in registers: a constant there is made where it's used)
-    std::vector<char> loopy(f.blocks.size(), 0);
-    for (int b : order)
-      for (int sc : f.blocks[b].succ)
-        if (sc >= 0 && at[sc] >= 0 && at[sc] <= at[b])
-          for (int i = at[sc]; i <= at[b]; i++) loopy[order[i]] = 1;
+    std::vector<char> loopy = loops();
     std::vector<int> hoist;
     for (int b : order) {
       if (!loopy[b] || f.blocks[b].cold) continue;
@@ -255,9 +278,9 @@ struct Lower : Passes {
     tryFrame();
   }
   // A value in a frame slot (it lives across a call) is also kept in a scratch register from where it's made up to
-  // the first call after: its uses there read the register, not the slot (fib: n, n - 1). Positions run in layout
-  // order, so the copy holds only while no block it covers is entered from later in the order (a loop) or from
-  // before the value is made. rng[n + v]: the copy's ranges.
+  // the first call after: its uses there read the register, not the slot (fib: n, n - 1). The copy holds over
+  // positions (layout order) from the value to the call, so only while every block there is entered from there:
+  // a path from the value to a use then never passes the call, or code before the value. rng[n + v]: the copy's ranges.
   std::vector<int> copyReg;
   void copies(const std::vector<int>& vs, std::vector<std::vector<int>>& inX, std::vector<std::vector<int>>& inD, const int* xs, size_t nx, const int* ds, size_t nd) {
     size_t n = f.ins.size();
@@ -276,7 +299,7 @@ struct Lower : Passes {
       for (int b : order) {
         if (bstart[b] <= from[v]) continue;
         if (bstart[b] >= c) break;
-        for (int p : f.blocks[b].preds) if (bend[p] < from[v] || bstart[p] >= bstart[b]) c = bstart[b];
+        for (int p : f.blocks[b].preds) if (bend[p] < from[v] || bend[p] >= c) c = bstart[b];
       }
       auto& cr = rng[n + v];
       cr.clear();
@@ -548,6 +571,12 @@ struct Lower : Passes {
         E(fcvtzs(d, a)), putX(v, d);
         return;
       }
+      case ir::FOFI: {
+        if (dead) return;
+        u32 a = getX(i.a, 9), d = dstD(v);
+        E(scvtf(d, a)), putD(v, d);
+        return;
+      }
       case ir::GLOAD: case ir::GSTORE: {
         u32 off = GOFF((int)i.k), base = 28, r = i.op == ir::GSTORE ? getX(i.a, 9) : dstX(v);
         if (off >= 32760) E(addhi(10, 28, off >> 12)), base = 10, off &= 0xfff;
@@ -748,10 +777,15 @@ struct Lower : Passes {
         later([this, go, back] { patchHere(go), helper(H_POLL), patchTo(E(B), back); });
         return;
       }
-      case ir::JMP:
-        phiMoves(i.block, i.block == -1 ? -1 : f.blocks[i.block].succ[0]);
-        if (f.blocks[i.block].succ[0] != next) branchTo(B, f.blocks[i.block].succ[0]);
+      case ir::JMP: {
+        int s = i.block == -1 ? -1 : f.blocks[i.block].succ[0];
+        phiMoves(i.block, s);
+        if (int tb = s != next && s >= 0 && s != i.block && at[s] < at[i.block] && !::optSwitch("FUT_OPT_NOCHAIN") ? testOnly(s) : -1;
+            tb >= 0 && tb != i.block)
+          return branch(f.ins[f.blocks[tb].code.back()], next);  // (the head's test, here: `here` stays this jump's)
+        if (s != next) branchTo(B, s);
         return;
+      }
       case ir::RET:
         args({i.a}), epilogue();
         return;
@@ -939,6 +973,14 @@ struct Lower : Passes {
     int t = f.blocks[i.block].succ[0], fl = f.blocks[i.block].succ[1];
     u32 cc;
     switch (i.sub) {
+      case ir::C_ICMP: {
+        static constexpr u32 ICC[] = {EQ, NE, LT, LE, GT, GE};
+        u32 a = getX(i.a, 9);
+        if (int c = R(i.b); isConst(c) && (uint64_t)(c ? f.ins[c].k : 0) < 4096) E(cmpi(a, u32(c ? f.ins[c].k : 0)));
+        else E(cmp(a, getX(i.b, 10)));
+        cc = ICC[i.k - O_EQ];
+        break;
+      }
       case ir::C_CMP:
         if (i.flags == 3) { u32 a = getD(i.a, 0), b = getD(i.b, 1); E(fcmp(a, b)), cc = CC[i.k - O_EQ]; break; }
         {  // tier 1's compareCond: inline when both are numbers, else rt_binop and a truth test
@@ -956,6 +998,7 @@ struct Lower : Passes {
         if (int a = R(i.a); !isConst(a) && loc[a].k == Loc::D) {  // (a slot read into a d-register: types())
           // a number is ordered with itself; a NaN may be one too (not tagged), which the bits tell, out of line
           u32 d = (u32)loc[a].n;
+          if (getenv("X_NOCHK")) { if (t != next) branchTo(B, t); return; }
           E(fcmp(d, d));
           int nan = E(bcond(VS)), back = (int)k.c.size();
           later([this, nan, back, d, fl] {
@@ -972,6 +1015,7 @@ struct Lower : Passes {
         if (int a = R(i.a); !isConst(a) && loc[a].k == Loc::D && !isNum((V)i.k)) {  // (ABSENT, of a slot read: types())
           // a number is ordered with itself, so not k's bits; a NaN is compared out of line
           u32 d = (u32)loc[a].n;
+          if (getenv("X_NOCHK")) { if (t != next) branchTo(B, t); return; }
           E(fcmp(d, d));
           int nan = E(bcond(VS)), back = (int)k.c.size();
           later([this, nan, back, d, fl, bits = (uint64_t)i.k] {
@@ -1156,7 +1200,7 @@ struct Lower : Passes {
   }
 
   void dump() {
-    static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "bin", "neg", "not", "addi", "iadd", "intof", "gload", "gstore", "call", "helper", "poll",
+    static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "bin", "neg", "not", "addi", "iadd", "intof", "fofi", "gload", "gstore", "call", "helper", "poll",
                                   "field", "index", "callw", "construct", "listpush", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "trybegin", "tryend", "tstore", "tload", "caught", "fuel", "capload", "capstore", "effin", "inventer", "invleave", "reenter", "jmp", "branch", "ret"};
     for (int b : order) {
       fprintf(stderr, "b%d [%d..%d] preds", b, bstart[b], bend[b]);
@@ -1171,8 +1215,42 @@ struct Lower : Passes {
       }
     }
   }
+  // Where two ways meet goes right after the likely one when the other is marked unlikely (an element read's bytes
+  // and values), which then jumps back; a branch whose false way is cold runs on into its true way. (Native only:
+  // wasm's structure wants the reverse postorder.)
+  void chain() {
+    std::vector<int> out;
+    std::vector<char> done(f.blocks.size(), 0);
+    for (int b : order)
+      for (int c = b; c >= 0 && !done[c];) {
+        out.push_back(c), done[c] = 1;
+        int s = f.blocks[c].succ[0], fl = f.blocks[c].succ[1];
+        bool go = s >= 0 && at[s] >= 0 && !done[s] && f.blocks[s].cold == f.blocks[c].cold && !f.blocks[s].landing;
+        if (go && fl >= 0) go = f.blocks[fl].cold && !f.blocks[c].cold;
+        else if (go) for (int p : f.blocks[s].preds) go = go && (p == c || (f.blocks[p].unlikely && !f.blocks[c].unlikely));
+        c = go ? s : -1;
+      }
+    order = out;
+    for (int i = 0; i < (int)order.size(); i++) at[order[i]] = i;
+  }
+  // A block that is only a test of values it has (a loop's head: its phis, then the bound): a jump to it from
+  // elsewhere makes the phi moves and the test itself, so the back-edge is the loop's one branch.
+  int testOnly(int s) {  // the test's block (s, or one s jumps to that only s enters, with no phis), or -1
+    for (int steps = 0; steps < 4; steps++) {
+      auto& c = f.blocks[s].code;
+      for (size_t j = 0; j + 1 < c.size(); j++) if (f.fwd[c[j]] < 0 && (f.ins[c[j]].op != ir::PHI || steps)) return -1;
+      Ins& t = f.ins[c.back()];
+      if (t.op == ir::BRANCH && (t.sub == ir::C_ICMP || (t.sub == ir::C_CMP && t.flags == 3)) && f.blocks[s].succ[1] >= 0) return s;
+      int nx = f.blocks[s].succ[0];
+      if (t.op != ir::JMP || nx < 0 || f.blocks[nx].preds.size() != 1 || !phis(nx).empty()) return -1;
+      s = nx;
+    }
+    return -1;
+  }
   Code run() {
-    prepare(), hoistConsts(), windows(), intervals(), allocate();
+    prepare();
+    if (!::optSwitch("FUT_OPT_NOCHAIN")) chain();
+    hoistConsts(), windows(), intervals(), allocate();
     if (getenv("FUT_OPT_IR")) dump();
     line = f.ins.size() > 1 ? f.ins[1].line : 0;
     if (f.osrBlock >= 0) osrStub();

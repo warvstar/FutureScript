@@ -554,6 +554,7 @@ struct LowerWasm : Passes {
       case ir::ADDI: if (!live) return; push(i.a, I64), i64c(i.k), op(I64_ADD); return def(v);
       case ir::IADD: if (!live) return; push(i.a, I64), push(i.b, I64), op(i.flags & 1 ? I64_SUB : I64_ADD); return def(v);
       case ir::INTOF: if (!live) return; push(i.a, F64), op(I64_TRUNC_F64_S); return def(v);  // (C_WHOLE checked it)
+      case ir::FOFI: if (!live) return; push(i.a, I64), op(F64_CONVERT_I64_S); return def(v);
       case ir::GLOAD: if (!live) return; vmb(), mem(I64_LOAD, 3, vo(&vm->globals[i.k])); return def(v);
       case ir::GSTORE: vmb(), push(i.a, I64), mem(I64_STORE, 3, vo(&vm->globals[i.k])); return;
       case ir::CALL: {
@@ -712,6 +713,10 @@ struct LowerWasm : Passes {
   void cond(int v) {
     Ins& i = f.ins[v];
     switch (i.sub) {
+      case ir::C_ICMP: {
+        static constexpr uint8_t ICMP[] = {I64_EQ, I64_NE, I64_LT_S, I64_LE_S, I64_GT_S, I64_GE_S};
+        return push(i.a, I64), push(i.b, I64), op(ICMP[i.k - O_EQ]);
+      }
       case ir::C_CMP:
         if (i.flags == 3) return push(i.a, F64), push(i.b, F64), op(CMP[i.k - O_EQ]);
         push(i.a, I64), set(R0), push(i.b, I64), set(R0 + 1);

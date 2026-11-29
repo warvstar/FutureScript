@@ -29,3 +29,12 @@ try { print(down(xs, 3)) } catch e { print(e) }  // expect: index -1 out of rang
 fn fill(n) { var ys = [] for i in 0..n { ys.push(nil) } var i = 0 while i < n { ys[i] = i * i i += 1 } return [ys, i] }
 for r in 0..300 { fill(5) }
 print(fill(5))  // expect: [[0, 1, 4, 9, 16], 5]
+// compares of the counter with its bound are of whole numbers, and the counter itself is made from its copy where
+// used: a bound with a fraction, a NaN bound, `<=`, the counter on the right, a step that goes the other way
+fn upToBound(xs, n) { var s = 0 var j = 0 while j < n { s += xs[j] * j j += 1 } return [s, j] }
+fn upToIncl(xs, n) { var s = 0 var j = 0 while j <= n { s += xs[j] j += 1 } return s }
+fn rightSide(xs, n, step) { var s = 0 var j = 0 while n > j { s += xs[j] j += step } return [s, j] }
+for r in 0..300 { upToBound(xs, 10) upToIncl(xs, 9) rightSide(xs, 10, 3) }
+print("{upToBound(xs, 10)} {upToBound(xs, 4.5)} {upToBound(xs, 0 / 0)} {upToIncl(xs, 9)} {upToIncl(xs, 3.5)}")  // expect: [285, 10] [30, 5] [0, 0] 45 6
+print("{rightSide(xs, 10, 3)} {rightSide(xs, 9.5, 3)}")  // expect: [18, 12] [18, 12]
+try { print(rightSide(xs, 10, -2)) } catch e { print(e) }  // expect: index -2 out of range (len 10); use l[l.len() - 1] for the last element

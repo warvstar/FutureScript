@@ -143,7 +143,8 @@ struct Passes {
   void fold(int b, int keep) {  // b's branch always goes to succ[keep]
     ir::Block& Bk = f.blocks[b];
     int live = Bk.succ[keep], dead = Bk.succ[1 - keep];
-    f.ins[Bk.code.back()].op = ir::JMP, Bk.succ[0] = live, Bk.succ[1] = -1;
+    Ins& j = f.ins[Bk.code.back()];
+    j.op = ir::JMP, j.a = j.b = -1, j.args.clear(), Bk.succ[0] = live, Bk.succ[1] = -1;  // (its operands no longer used)
     if (dead < 0 || dead == live) return;
     auto& ps = f.blocks[dead].preds;
     int idx = int(std::find(ps.begin(), ps.end(), b) - ps.begin());
@@ -197,7 +198,7 @@ struct Passes {
   static bool pure(const Ins& i) {
     switch (i.op) {
       case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::NUMOF: case ir::GETSLOT:
-      case ir::SLOTS: case ir::ADDI: case ir::IADD: case ir::INTOF: case ir::GLOAD: case ir::NOT: case ir::JMP: case ir::LISTBASE: case ir::LISTLEN:
+      case ir::SLOTS: case ir::ADDI: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::GLOAD: case ir::NOT: case ir::JMP: case ir::LISTBASE: case ir::LISTLEN:
       case ir::ELEM: return true;
       case ir::BIN: return i.flags == 3;
       case ir::BRANCH: return (i.sub != ir::C_CMP || i.flags == 3) && i.sub != ir::C_POLL && i.sub != ir::C_ENTRY && i.sub != ir::C_EPOCH;
@@ -434,6 +435,8 @@ struct Passes {
     };
     std::vector<char> none(f.ins.size(), 0);
     bool any = false;
+    struct Drop { int p, rp, H; std::map<int, int> rawAdd; };
+    std::vector<Drop> drops;  // counters bounded by their loop's test: made from the raw copy where used
     for (int e : rpo) {
       Loop L;
       if (!loopAt(e, L)) continue;
@@ -463,27 +466,79 @@ struct Passes {
         // (a start or step that is a constant but not whole: the check would always fail)
         auto fraction = [&](int v) { return isConst(v) && !whole(v); };
         if (!ok || init < 0 || step < 0 || !invariant(L, init, none) || fraction(init) || fraction(step)) continue;
-        // the start and step as raw integers, made (and checked whole, where not known) between P and the head
-        for (int v : {init, step}) {
-          if (whole(v) || raw.count(v) || (v == step && step == init)) continue;
+        none.resize(f.ins.size(), 0);
+        auto num = [&](int v) { return v ? std::bit_cast<double>((uint64_t)f.ins[v].k) : 0.0; };
+        // compares of the counter with what the loop doesn't change: of the raw copies (C_ICMP)
+        std::vector<int> cmps, bounds;
+        for (int b2 = 0; b2 < (int)L.in.size(); b2++) {
+          if (!L.in[b2] || !reachable[b2] || f.blocks[b2].code.empty()) continue;
+          int tv = f.blocks[b2].code.back();
+          Ins& t = f.ins[tv];
+          if (t.op != ir::BRANCH || t.sub != ir::C_CMP || t.flags != 3 || t.k < O_EQ || t.k > O_GE) continue;
+          int x = R(t.a), y = R(t.b), m = x == p ? y : y == p ? x : -1;
+          if (m < 0 || m == p || !invariant(L, m, none) || fraction(m)) continue;
+          cmps.push_back(tv), bounds.push_back(m);
+        }
+        // The head's own test bounding the counter the way it goes: the number is then made from the raw copy where
+        // it's used, and is no longer counted (a step that is not above 0 is checked: the counter goes the other way,
+        // past 2^53, and the number's sums round)
+        int tb = L.H;  // (the test may be in a block the head jumps to)
+        for (int steps = 0; steps < 8 && f.ins[f.blocks[tb].code.back()].op == ir::JMP; steps++) {
+          int nx = f.blocks[tb].succ[0];
+          if (nx < 0 || nx >= (int)L.in.size() || !L.in[nx] || nx == L.H) break;
+          tb = nx;
+        }
+        int ht = f.blocks[tb].code.back(), hs0 = f.blocks[tb].succ[0], hs1 = f.blocks[tb].succ[1];
+        bool drop = false;
+        if (size_t at = std::find(cmps.begin(), cmps.end(), ht) - cmps.begin(); at < cmps.size() && hs0 >= 0 && hs1 >= 0 &&
+            hs0 < (int)L.in.size() && hs1 < (int)L.in.size() && L.in[hs0] && !L.in[hs1]) {
+          int o = (int)f.ins[ht].k;
+          if (R(f.ins[ht].b) == p) o = o == O_LT ? O_GT : o == O_LE ? O_GE : o == O_GT ? O_LT : o == O_GE ? O_LE : o;
+          drop = (down ? o == O_GT || o == O_GE : o == O_LT || o == O_LE) && (!isConst(step) || num(step) > 0);
+        }
+        auto guard = [&](Ins g) {  // a check between P and the head, failing to the resume point
           int n = f.newBlock(true, true);
           f.blocks[n].cold = f.blocks[n].generic = false, f.cur = n, f.line = f.ins[p].line;
-          f.add({.op = ir::BRANCH, .sub = ir::C_WHOLE, .a = v});
+          if (g.op == ir::CONST) g = {.op = ir::BRANCH, .sub = ir::C_CMP, .flags = 3, .k = O_GT, .a = (int)g.k, .b = f.add({.op = ir::CONST, .ty = ir::NUM, .k = 0})};
+          f.add(std::move(g));
           between(n), f.blocks[n].succ[1] = L.T;
           auto& tp = f.blocks[L.T].preds;
           int ie = int(std::find(tp.begin(), tp.end(), e) - tp.begin());
           tp.push_back(n);
           for (int u : f.blocks[L.T].code)
             if (f.ins[u].op == ir::PHI && ie < (int)f.ins[u].args.size()) f.ins[u].args.push_back(f.ins[u].args[ie]);
+        };
+        auto lenOf = [&](int v) { return f.ins[v].op == ir::LISTLEN && !(f.ins[v].sub & 4); };
+        // the start, step and bounds as raw integers, made (and checked whole, where not known) between P and the head
+        std::vector<int> made;
+        for (int v : {init, step}) made.push_back(v);
+        for (int m : bounds) if (std::find(made.begin(), made.end(), m) == made.end()) made.push_back(m);
+        for (int v : made)
+          if (!whole(v) && !raw.count(v) && !lenOf(v)) guard({.op = ir::BRANCH, .sub = ir::C_WHOLE, .a = v});
+        if (drop && !isConst(step)) {
+          if (raw.count(step)) guard({.op = ir::BRANCH, .sub = ir::C_ICMP, .k = O_GT, .a = raw[step], .b = f.add({.op = ir::CONST, .ty = ir::ANY, .k = 0})});
+          else guard({.op = ir::CONST, .k = step});
         }
         int n = f.newBlock(true, true);
         f.blocks[n].cold = f.blocks[n].generic = false, f.cur = n, f.line = f.ins[p].line;
+        std::map<int, int> rawOf;
         auto make = [&](int v) {
-          if (raw.count(v)) return raw[v];
-          if (whole(v)) return f.add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)(v ? std::bit_cast<double>((uint64_t)f.ins[v].k) : 0)});
-          return f.add({.op = ir::INTOF, .a = v});
+          if (rawOf.count(v)) return rawOf[v];
+          int r;
+          if (raw.count(v)) r = raw[v];
+          else if (whole(v)) r = f.add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)num(v)});
+          else if (lenOf(v)) {
+            if (!rawLen.count(v)) {
+              Ins l = f.ins[v];
+              l.sub |= 4, l.ty = ir::ANY;
+              rawLen[v] = put(l, f.ins[v].block, v);
+            }
+            r = rawLen[v];
+          } else r = f.add({.op = ir::INTOF, .a = v});
+          return rawOf[v] = r;
         };
-        int r0 = make(init), rs = step == init ? r0 : make(step);
+        for (int v : made) make(v);
+        int r0 = make(init), rs = make(step);
         f.add({.op = ir::JMP}), between(n);
         // the raw phi, and its adds next to the number's
         Ins phi{.op = ir::PHI};
@@ -501,7 +556,7 @@ struct Passes {
           Ins& i = f.ins[u];
           if (i.op != ir::BRANCH) { i.flags |= 1, i.b = rp; continue; }
           int len = R(i.b);
-          if (f.ins[len].op != ir::LISTLEN || (f.ins[len].sub & 4)) continue;
+          if (!lenOf(len)) continue;
           if (!rawLen.count(len)) {
             Ins l = f.ins[len];
             l.sub |= 4, l.ty = ir::ANY;
@@ -509,7 +564,77 @@ struct Passes {
           }
           f.ins[u].flags |= 1, f.ins[u].a = rp, f.ins[u].b = rawLen[len];
         }
+        for (size_t c = 0; c < cmps.size(); c++) {
+          Ins& t = f.ins[cmps[c]];
+          bool left = R(t.a) == p;
+          t.sub = ir::C_ICMP, t.flags = 0, t.a = left ? rp : rawOf[bounds[c]], t.b = left ? rawOf[bounds[c]] : rp;
+        }
+        if (drop) drops.push_back({p, rp, L.H, rawAdd});
       }
+    }
+    // (after every loop is found: the edges this makes would hide an inner loop's entry)
+    for (size_t jd = drops.size(); jd-- > 0;) {
+      auto& [p, rp, H, rawAdd] = drops[jd];
+      {  // the number made from the raw copy where it's used (on a cold edge, there); the counter goes
+          std::map<int, int> src{{p, rp}};
+          for (auto [a, ra] : rawAdd) src[a] = ra;
+          std::map<int, int> hot;
+          std::map<std::pair<int, int>, int> there, edge;  // (value, block) -> its number there; (from, to) -> edge block
+          auto hotOf = [&](int v) {
+            if (!hot.count(v)) hot[v] = v == p ? put({.op = ir::FOFI, .ty = ir::NUM, .a = rp}, H, -1)
+                                               : put({.op = ir::FOFI, .ty = ir::NUM, .a = src[v]}, f.ins[src[v]].block, src[v]);
+            return hot[v];
+          };
+          auto in = [&](int v, int b) {
+            auto key = std::make_pair(v, b);
+            if (!there.count(key)) there[key] = put({.op = ir::FOFI, .ty = ir::NUM, .a = src[v]}, b, -1);
+            return there[key];
+          };
+          auto cold = [&](int b) { return f.blocks[b].cold || f.blocks[b].generic; };
+          size_t nIns = f.ins.size(), nBlocks = f.blocks.size();
+          for (size_t b = 0; b < nBlocks; b++) {
+            std::vector<int> code = f.blocks[b].code;
+            for (int u : code) {  // (f.ins and f.blocks grow here: no references held across)
+              if ((size_t)u >= nIns || f.fwd[u] >= 0 || src.count(u)) continue;
+              if (f.ins[u].op == ir::PHI) {
+                for (size_t k = 0; k < f.ins[u].args.size(); k++) {
+                  int a = R(f.ins[u].args[k]);
+                  if (!src.count(a) || k >= f.blocks[b].preds.size()) continue;
+                  int q = f.blocks[b].preds[k], r;
+                  bool both = f.blocks[q].succ[0] == (int)b && f.blocks[q].succ[1] == (int)b;
+                  if (!cold((int)b) || both) r = hotOf(a);
+                  else if (cold(q)) r = in(a, q);
+                  else {
+                    auto key = std::make_pair(q, (int)b);
+                    if (!edge.count(key)) {  // the edge gets a block of its own
+                      int x = f.newBlock(true, true);
+                      f.blocks[x].cold = true, f.blocks[x].generic = f.blocks[b].generic, f.cur = x, f.line = f.ins[u].line;
+                      f.add({.op = ir::JMP});
+                      f.blocks[x].preds = {q}, f.blocks[x].succ[0] = (int)b;
+                      (f.blocks[q].succ[0] == (int)b ? f.blocks[q].succ[0] : f.blocks[q].succ[1]) = x;
+                      edge[key] = x;
+                    }
+                    r = in(a, edge[key]);
+                    f.blocks[b].preds[k] = edge[key];  // (the other phis' arguments on that edge come the new way too)
+                  }
+                  f.ins[u].args[k] = r;
+                }
+              } else {
+                auto fix = [&](int o) { return o > 0 && src.count(R(o)) ? (cold((int)b) ? in(R(o), (int)b) : hotOf(R(o))) : o; };
+                int na = fix(f.ins[u].a);
+                f.ins[u].a = na;
+                int nb = fix(f.ins[u].b);
+                f.ins[u].b = nb;
+                for (size_t k = 0; k < f.ins[u].args.size(); k++) {
+                  int nk = fix(f.ins[u].args[k]);
+                  f.ins[u].args[k] = nk;
+                }
+              }
+            }
+          }
+          f.fwd[p] = 0;  // (nothing reads them now)
+          for (auto [a, ra] : rawAdd) f.fwd[a] = 0;
+        }
     }
     if (any) reach();
     return any;
@@ -601,11 +726,11 @@ struct Passes {
           if (f.fwd[v] >= 0) continue;
           Ins& i = f.ins[v];
           switch (i.op) {
-            case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::IADD: case ir::INTOF: case ir::NOT:
+            case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::NOT:
             case ir::JMP: case ir::RET: break;
             case ir::NUMOF: ok = ok && (i.flags & 1); break;  // (proven: no check, no way out)
             case ir::BIN: ok = ok && i.flags == 3; break;
-            case ir::BRANCH: ok = ok && i.sub == ir::C_CMP && i.flags == 3; break;
+            case ir::BRANCH: ok = ok && ((i.sub == ir::C_CMP && i.flags == 3) || i.sub == ir::C_ICMP); break;
             default: ok = false;
           }
         }
@@ -668,7 +793,7 @@ struct Passes {
         checks.push_back(f.ins[f.blocks[x].code.back()]), fails.push_back(f.blocks[x].succ[1]);
         if (x != last) {
           Ins& t = f.ins[f.blocks[x].code.back()];
-          t.op = ir::JMP, f.blocks[x].succ[1] = -1;
+          t.op = ir::JMP, t.a = t.b = -1, f.blocks[x].succ[1] = -1;
         }
       }
       // the checks one by one, cold
@@ -885,7 +1010,7 @@ struct Passes {
     }
     for (size_t v = 0; v < f.ins.size(); v++) {
       Ins& i = f.ins[v];
-      if (i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::PHI || i.op == ir::NUMOF || (i.op == ir::LISTLEN && !(i.sub & 4))) ty[v] = ir::NUM;
+      if (i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::PHI || i.op == ir::NUMOF || i.op == ir::FOFI || (i.op == ir::LISTLEN && !(i.sub & 4))) ty[v] = ir::NUM;
       else if (i.op == ir::CONST || i.op == ir::OSRLOAD) ty[v] = i.ty;
       else if (i.op == ir::GETSLOT && slotNum.count((int)v)) ty[v] = ir::NUM;
       else if (i.op == ir::PARAM) ty[v] = std::find(f.guard.begin(), f.guard.end(), (u32)i.k) != f.guard.end() ? ir::NUM : ir::ANY;

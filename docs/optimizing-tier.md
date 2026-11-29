@@ -91,6 +91,21 @@ What exists:
   sign never changes) neither comes back into any list's range (`tests/opt_int_index.fut`; `FUT_OPT_NOINTS=1`
   turns it off). With the safepoint's call and its epoch check out of line, sieve's loop went 48 -> 37 ms (best
   77 -> 57 natively, 82 -> 63 on wasm).
+  Its compares in the loop with what the loop doesn't change are of raw integers too (`C_ICMP`; the bound checked
+  whole at the entry, or a list's length, or a constant). Where the loop's own test (the head, or a block it jumps
+  to) bounds the counter the way it goes (`<`/`<=` going up, `>`/`>=` down, a step not a constant checked above 0),
+  the number itself goes: each use reads `FOFI` of the copy, made in the head for hot uses and on the edge into
+  pass 2 for its resume points (an edge block of its own), so the loop carries no floating-point add. The counter
+  stays under the bound, which is under 2^53, and its one step past it rounds as the add would. (Applied after
+  every loop is found, inner ones first: the edge blocks would hide an inner loop's entry.) A store of `true` or
+  `false` into a list tier 1 never saw as bytes tries the bytes first.
+- arm64 layout (`chain()`, `FUT_OPT_NOCHAIN=1`): a jump to a loop's test (its head, or a test-only block the head
+  jumps to) makes the phi moves and the test itself, so the back-edge is the loop's one branch; where an element
+  read's two ways meet goes right after the likely way (the other is marked `unlikely` and jumps back); a branch
+  whose false way is cold runs on into its true way. Loops for constant hoisting are found by back-edges, and a
+  register copy's region by its blocks' predecessors, not by the order. sieve's loop: 42 -> 35 ms; the bench's
+  kernel (OSR, no tier-1 feedback for the loop after the first) 70 -> 63.
+- A check folded into a jump drops its operands (they kept values alive).
 - **`x.push(v)`** takes tier 1's call site for it (tier 1 records the push's method call; skipping it had cut off
   method-inlining feedback after any push). Where that cache saw only untyped lists, the list's kind and the
   transaction state are guards (the kind goes out of loops) and the append is inline, to the bytes first when v is

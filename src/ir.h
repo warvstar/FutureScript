@@ -31,6 +31,7 @@ enum Op : uint8_t {
   ADDI,    // a + k, as raw integers (an iteration index)
   IADD,    // a + b, as raw integers (a loop counter's whole-number copy: Passes::intIndices); flags 1: a - b
   INTOF,   // number a (a whole one, checked: C_WHOLE) as a raw integer
+  FOFI,    // raw integer a as a number (a loop counter's number, made from its raw copy: Passes::intIndices)
   GLOAD,   // k: global slot
   GSTORE,  // k: global slot; a
   CALL,    // k: the callee's stub; args (at most 8)
@@ -102,6 +103,7 @@ enum Cond : uint8_t {
   C_WHOLE,   // number a is a whole number, -2^53 <= a < 2^53
   C_ORDERED, // none of args (numbers' bits, slot reads: types()) is a NaN: checks of each, made at once (Passes::
              // batchChecks); the false edge goes to them, one by one
+  C_ICMP,    // k: O_EQ..O_GE; a, b raw integers (a loop counter's copy and its bound: Passes::intIndices)
 };
 struct Ins {
   Op op;
@@ -120,6 +122,7 @@ struct Block {
   bool cold = false;  // rarely run: a call here saves registers around itself rather than making values spill
   bool landing = false;  // a try's catch, entered by a throw (TRYBEGIN)
   bool generic = false;  // pass 2's generic copy (gen_ir.h), or an edge into it: guards enter it anywhere
+  bool unlikely = false; // the less likely way of two that meet (laid out after where they meet: lower_a64.h chain())
   std::unordered_map<int, int> defs, incomplete;    // variable -> value (incomplete: phis awaiting the seal)
 };
 inline bool isTerm(Op o) { return o == JMP || o == BRANCH || o == RET; }

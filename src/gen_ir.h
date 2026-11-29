@@ -513,7 +513,8 @@ struct Gen : CState {
       }
       // A list of values, or one of bytes (List::bits, not null just when it is compact): which one, then the index
       // in range of it. Both inline, bytes first if tier 1 saw them here (its cache's val).
-      bool bytesFirst = vm->ics[ic].val != 0;
+      // (a site tier 1 never ran, storing true or false, likely stores into a list of them: bytes first too)
+      bool bytesFirst = vm->ics[ic].val != 0 || (set && !boolChk);
       auto way = [&](bool bytes) {
         int base = add({.op = ir::LISTBASE, .sub = bytes, .a = l}), n = add({.op = ir::LISTLEN, .ty = ir::NUM, .sub = uint8_t(1 + bytes), .a = l});
         fail({.sub = ir::C_INBOUNDS, .a = x, .b = n});
@@ -526,7 +527,11 @@ struct Gen : CState {
       way(bytesFirst);
       int done = fn.jumpFwd();
       fn.label(std::array<int, 1>{other});
+      int first = fn.cur;
+      size_t made = fn.blocks.size();
       way(!bytesFirst);
+      fn.blocks[first].unlikely = true;
+      for (size_t b = made; b < fn.blocks.size(); b++) fn.blocks[b].unlikely = true;
       fn.label(std::array<int, 1>{done});
       return wr(0, set ? v : fn.read(ELEMV));
     }
