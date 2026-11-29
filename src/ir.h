@@ -100,6 +100,8 @@ enum Cond : uint8_t {
   C_EPOCH,   // no poll has run code since the compile (pollEpoch is still k): after a call, in code that inlined
   C_BOOL,    // a is true or false
   C_WHOLE,   // number a is a whole number, -2^53 <= a < 2^53
+  C_ORDERED, // none of args (numbers' bits, slot reads: types()) is a NaN: checks of each, made at once (Passes::
+             // batchChecks); the false edge goes to them, one by one
 };
 struct Ins {
   Op op;

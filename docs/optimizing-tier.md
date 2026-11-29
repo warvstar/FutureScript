@@ -112,6 +112,12 @@ What exists:
   ordered, and a NaN goes out of line to the bit test, since a NaN may be a number. The last `types()` makes them
   (`Passes::numSlots`; strengthen()'s earlier ones must not, or they take the checks as made); `FUT_OPT_NONUMSLOTS=1`
   turns it off on arm64. nbody: 19 -> 17.5 ms natively, 27 -> 22.7 on wasm.
+- **Checks batched** (`Passes::batchChecks`, `FUT_OPT_NOBATCH=1`): such checks in a stretch with no effects and no
+  other way out are made at once at its end (`C_ORDERED`: `fcmp a, b; fccmp c, d, #V, vc; ...; b.vs`), the false
+  edge going to the checks one by one, out of line, each to its own resume point; until then a value not yet
+  checked meets only arithmetic, which a NaN passes through (`tests/opt_checks_batched.fut`). Before this pass,
+  edges from code speculation left unreachable go (`prune()` again), and arm64 allocates d24..d31 too. nbody:
+  17.5 -> 16.3 ms natively (without any of these checks: 14).
 - A sampler thread marks the running function every millisecond (`vm->poll` bit 128); two samples tier it up, so a
   long loop in a function called once gets its next call optimized (`FUT_NO_SAMPLER` turns it off).
 - **OSR (on-stack replacement).** A later sample that finds the frame still in a tier-1 loop moves it into

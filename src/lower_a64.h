@@ -42,7 +42,7 @@ struct Lower : Passes {
   // the spill slots, then the callee-saved registers below x29.
   int spills = 0, maxX = 0, maxD = 0;  // frame slots for spills; callee-saved x19.. and d8.. used
   int wslots = 0;
-  static constexpr int NSAVE = 19;     // x3..x7, x13..x15, d2..d7, d19..d23
+  static constexpr int NSAVE = 27;     // x3..x7, x13..x15, d2..d7, d19..d31
   u32 slotOff(int n) const { return u32(8 * (wslots + NSAVE + n)); }
   bool anyCall = false;
   std::vector<std::pair<int, int>> fix;  // (instruction, block) branches to patch
@@ -216,7 +216,7 @@ struct Lower : Passes {
     for (int v = 1; v < (int)f.ins.size(); v++) if (from[v] >= 0 && tracked(v) && !dead(v)) vs.push_back(v);
     std::sort(vs.begin(), vs.end(), [&](int a, int b) { return from[a] != from[b] ? from[a] < from[b] : a < b; });
     static const int xs[] = {3, 4, 5, 6, 7, 13, 14, 15}, xc[] = {19, 20, 21, 22, 23, 24, 25};
-    static const int ds[] = {2, 3, 4, 5, 6, 7, 19, 20, 21, 22, 23}, dc[] = {8, 9, 10, 11, 12, 13, 14, 15};
+    static const int ds[] = {2, 3, 4, 5, 6, 7, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}, dc[] = {8, 9, 10, 11, 12, 13, 14, 15};
     std::vector<std::vector<int>> inX(32), inD(32), inSlot;  // the values given each register, each frame slot
     std::vector<int> hint(f.ins.size(), -1);  // a phi's operand: the phi (in its register, no move)
     for (int b : order)
@@ -932,6 +932,15 @@ struct Lower : Passes {
         else if (fl == next) branchTo(cb(nz), t);
         else branchTo(cb(nz), t), branchTo(B, fl);
         return;
+      }
+      case ir::C_ORDERED: {  // two at a time: unordered (V) if either is a NaN, and once V, it stays
+        size_t n = i.args.size();
+        for (size_t j = 0; j < n; j += 2) {
+          u32 a = getD(i.args[j], 16), b = j + 1 < n ? getD(i.args[j + 1], 17) : a;
+          E(j == 0 ? fcmp(a, b) : fccmp(a, b, 1, VC));
+        }
+        cc = VC;
+        break;
       }
       case ir::C_WHOLE: {  // converts back to itself (not a NaN, no fraction), and its top 11 bits are all one sign
         u32 x = getD(i.a, 16);

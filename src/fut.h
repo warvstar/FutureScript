@@ -927,7 +927,7 @@ std::string errorExplanation(std::string_view code);
 
 // ---- arm64 encoders (checked against the system assembler) ----
 namespace a64 {
-constexpr u32 SP = 31, EQ = 0, NE = 1, HS = 2, LO = 3, MI = 4, PL = 5, VS = 6, HI = 8, LS = 9, GE = 10, LT = 11, GT = 12;
+constexpr u32 SP = 31, EQ = 0, NE = 1, HS = 2, LO = 3, MI = 4, PL = 5, VS = 6, VC = 7, HI = 8, LS = 9, GE = 10, LT = 11, GT = 12;
 constexpr u32 ldr(u32 t, u32 n, u32 off) { return 0xf9400000 | (off / 8) << 10 | n << 5 | t; }
 constexpr u32 str(u32 t, u32 n, u32 off) { return 0xf9000000 | (off / 8) << 10 | n << 5 | t; }
 constexpr u32 ldrw(u32 t, u32 n, u32 off) { return 0xb9400000 | (off / 4) << 10 | n << 5 | t; }
@@ -985,6 +985,7 @@ constexpr u32 cinc(u32 d, u32 n, u32 c) { return 0x9a800400 | n << 16 | (c ^ 1) 
 constexpr u32 fmovdx(u32 d, u32 n) { return 0x9e670000 | n << 5 | d; }
 constexpr u32 fmovxd(u32 d, u32 n) { return 0x9e660000 | n << 5 | d; }
 constexpr u32 fcmp(u32 n, u32 m) { return 0x1e602000 | m << 16 | n << 5; }
+constexpr u32 fccmp(u32 n, u32 m, u32 nzcv, u32 c) { return 0x1e600400 | m << 16 | c << 12 | n << 5 | nzcv; }  // c ? fcmp n, m : flags = nzcv
 constexpr u32 fcmpz(u32 n) { return 0x1e602008 | n << 5; }                            // fcmp d, #0.0
 constexpr u32 fcvtzu(u32 d, u32 n) { return 0x9e790000 | n << 5 | d; }                // x = (uint64) d, truncating
 constexpr u32 scvtf(u32 d, u32 n) { return 0x9e620000 | n << 5 | d; }                 // d = (double) x, signed

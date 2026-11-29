@@ -581,6 +581,93 @@ struct Passes {
     }
     return true;
   }
+  // Checks of slot reads made as numbers (types(): compared with themselves) in a stretch of code with no effects
+  // and no other way out: one test of them all (C_ORDERED: no NaN among them), at the last; the false edge goes to
+  // the checks themselves, one by one, out of line (a NaN may be a number), each failing to its own resume point.
+  // Until then a value not yet checked meets only arithmetic, which a NaN goes through.
+  bool batchChecks() {
+    reach();
+    auto dcheck = [&](int b) {
+      if (b < 0 || !reachable[b] || f.blocks[b].cold || f.blocks[b].landing || f.blocks[b].succ[1] < 0) return false;
+      Ins& t = f.ins[f.blocks[b].code.back()];
+      if (t.op != ir::BRANCH || !(t.sub == ir::C_ISNUM || (t.sub == ir::C_NEBITS && !isNum((V)t.k)))) return false;
+      int a = R(t.a);
+      return !isConst(a) && f.ins[a].op == ir::GETSLOT && slotNum.count(a);
+    };
+    auto quiet = [&](int b) {  // b's code before its end has no effects
+      auto& c = f.blocks[b].code;
+      for (size_t j = 0; j + 1 < c.size(); j++) {
+        Ins& i = f.ins[c[j]];
+        if (f.fwd[c[j]] >= 0) continue;
+        if (i.op == ir::PHI || !pure(i) || i.op == ir::BRANCH || i.op == ir::JMP) return false;
+      }
+      return true;
+    };
+    auto movePred = [&](int s, int from, int to) {  // s's edge from `from` comes from `to` (its phi arguments too)
+      auto& ps = f.blocks[s].preds;
+      int at = int(std::find(ps.begin(), ps.end(), from) - ps.begin());
+      if (at == (int)ps.size()) return;
+      ps.erase(ps.begin() + at), ps.push_back(to);
+      for (int u : f.blocks[s].code)
+        if (f.ins[u].op == ir::PHI && at < (int)f.ins[u].args.size()) {
+          int a = f.ins[u].args[at];
+          f.ins[u].args.erase(f.ins[u].args.begin() + at), f.ins[u].args.push_back(a);
+        }
+    };
+    std::vector<char> done(f.blocks.size(), 0);
+    bool any = false;
+    for (int b : std::vector<int>(rpo)) {
+      if (done[b] || !dcheck(b)) continue;
+      std::vector<int> g{b};  // (through blocks that just go on: a check folded away leaves a jump)
+      for (int n = f.blocks[b].succ[0], steps = 0; n >= 0 && n != b && steps < 256 && f.blocks[n].preds.size() == 1 && !done[n] && quiet(n); n = f.blocks[n].succ[0], steps++) {
+        bool on = f.blocks[n].succ[1] < 0 && f.ins[f.blocks[n].code.back()].op == ir::JMP;
+        if (!on && !dcheck(n)) break;
+        if (!on) g.push_back(n);
+      }
+      for (int x : g) done[x] = 1;
+      if (g.size() < 2) continue;
+      int last = g.back(), T = f.blocks[last].succ[0];
+      std::vector<Ins> checks;
+      std::vector<int> fails;
+      for (int x : g) {
+        checks.push_back(f.ins[f.blocks[x].code.back()]), fails.push_back(f.blocks[x].succ[1]);
+        if (x != last) {
+          Ins& t = f.ins[f.blocks[x].code.back()];
+          t.op = ir::JMP, f.blocks[x].succ[1] = -1;
+        }
+      }
+      // the checks one by one, cold
+      std::vector<int> D;
+      for (size_t j = 0; j < g.size(); j++) {
+        int n = f.newBlock(true, true);
+        f.blocks[n].cold = true, f.blocks[n].generic = false;
+        D.push_back(n);
+      }
+      for (size_t j = 0; j < g.size(); j++) {
+        f.cur = D[j], f.line = checks[j].line;
+        Ins c = checks[j];
+        f.add({.op = ir::BRANCH, .sub = c.sub, .flags = c.flags, .a = c.a, .k = c.k});
+        int next = j + 1 < g.size() ? D[j + 1] : T;
+        f.blocks[D[j]].succ[0] = next, f.blocks[D[j]].succ[1] = fails[j];
+        if (j + 1 < g.size()) f.blocks[next].preds.push_back(D[j]);
+        movePred(fails[j], g[j], D[j]);
+      }
+      {  // the last one's edge to T: one more (from the last check), with T's phi arguments for `last`
+        auto& ps = f.blocks[T].preds;
+        int at = int(std::find(ps.begin(), ps.end(), last) - ps.begin());
+        ps.push_back(D.back());
+        for (int u : f.blocks[T].code)
+          if (f.ins[u].op == ir::PHI && at < (int)f.ins[u].args.size()) f.ins[u].args.push_back(f.ins[u].args[at]);
+      }
+      Ins& t = f.ins[f.blocks[last].code.back()];
+      t.sub = ir::C_ORDERED, t.flags = 0, t.a = -1, t.b = -1, t.k = 0, t.args.clear();
+      for (auto& c : checks) t.args.push_back(R(c.a));
+      f.blocks[last].succ[1] = D[0], f.blocks[D[0]].preds = {last};
+      any = true;
+    }
+    if (any) reach();
+    return any;
+  }
   static bool killsFacts(const Ins& i) {
     switch (i.op) {
       case ir::CALL: case ir::CALLW: case ir::CONSTRUCT: case ir::HELPER: case ir::POLL: case ir::FIELD: case ir::INDEX:
@@ -821,8 +908,10 @@ struct Passes {
       if (l) speculated();
       if (!g && !l) break;
     }
+    reach(), prune();  // (edges from code speculation left unreachable, and the phis they kept)
     if (!::optSwitch("FUT_OPT_NOINTS")) intIndices();
     if (!::optSwitch("FUT_OPT_NOTHREAD")) threadBranches();
+    if (numSlots && !::optSwitch("FUT_OPT_NOBATCH")) types(true), batchChecks();
     split(), layout(), types(true);
   }
 };

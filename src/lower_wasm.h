@@ -730,6 +730,12 @@ struct LowerWasm : Passes {
         return;
       }
       case ir::C_NONZERO: return push(i.a, I64), i64c(0), op(i.flags & 1 ? I64_EQ : I64_NE);
+      case ir::C_ORDERED:  // each equal to itself
+        for (size_t j = 0; j < i.args.size(); j++) {
+          push(i.args[j], F64), push(i.args[j], F64), op(F64_EQ);
+          if (j) op(I32_AND);
+        }
+        return;
       case ir::C_WHOLE:  // no fraction (nor a NaN), and |a| < 2^53
         return push(i.a, F64), op(F64_TRUNC), push(i.a, F64), op(F64_EQ), push(i.a, F64), op(F64_ABS), f64c(0x4340000000000000), op(F64_LT), op(I32_AND);
       case ir::C_BOOL: return push(i.a, I64), i64c((int64_t)FALSE_), op(I64_SUB), i64c(2), op(I64_LT_U);
