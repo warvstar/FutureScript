@@ -63,7 +63,7 @@ struct Lower : Passes {
     if (v <= 0 || isConst(v) || f.fwd[v] >= 0) return false;
     ir::Op o = f.ins[v].op;
     return !ir::isTerm(o) && o != ir::GSTORE && o != ir::POLL && o != ir::TYPECHK && o != ir::VMSTORE && o != ir::SETSLOT && o != ir::SETELEM &&
-           o != ir::TRYBEGIN && o != ir::TRYEND && o != ir::TSTORE && o != ir::FUEL && o != ir::CAPSTORE && o != ir::INVLEAVE;
+           o != ir::TRYBEGIN && o != ir::TRYEND && o != ir::TSTORE && o != ir::FUEL && o != ir::CAPSTORE && o != ir::INVLEAVE && o != ir::REENTER;
   }
   void intervals() {
     size_t n = f.ins.size();
@@ -954,7 +954,7 @@ struct Lower : Passes {
 
   void dump() {
     static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "bin", "neg", "not", "addi", "gload", "gstore", "call", "helper", "poll",
-                                  "field", "index", "callw", "construct", "listpush", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "trybegin", "tryend", "tstore", "tload", "caught", "fuel", "capload", "capstore", "effin", "inventer", "invleave", "jmp", "branch", "ret"};
+                                  "field", "index", "callw", "construct", "listpush", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "trybegin", "tryend", "tstore", "tload", "caught", "fuel", "capload", "capstore", "effin", "inventer", "invleave", "reenter", "jmp", "branch", "ret"};
     for (int b : order) {
       fprintf(stderr, "b%d [%d..%d] preds", b, bstart[b], bend[b]);
       for (int p : f.blocks[b].preds) fprintf(stderr, " b%d", p);

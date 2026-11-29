@@ -398,7 +398,11 @@ struct CState {
     return it == declarations.end() ? ::findGlobal(sym) : &it->second;
   }
   Global& global(int sym);
-  int slot() { F->maxd = std::max(F->maxd, F->depth + 1); return F->depth++; }
+  int slot() {  // (unmarked: not a number-caching home until mark() says so, gen_wasm.h)
+    F->maxd = std::max(F->maxd, F->depth + 1);
+    if ((int)F->wnum.size() > F->depth) F->wnum[F->depth] = false;
+    return F->depth++;
+  }
   // ---- locals proven to be numbers: rt_binop raises unless the operands of -, *, /, % are numbers (and of
   // <, <=, >, >= when the other side is one), so once such an operation has run, a local operand stays a
   // number until it is assigned. Facts survive straight-line code and if/else joins; loop heads clear them.

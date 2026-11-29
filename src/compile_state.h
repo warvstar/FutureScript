@@ -30,9 +30,7 @@ struct Tier { std::string name, text, file; int line = 0, cls = -1, sym = -1; bo
              bool lam = false, arrow = false; int lambdaName = -1, capCls = -1, capSelf = 0; std::string key, owner;
              std::vector<std::pair<int, LV>> caps; std::vector<Fun::Local> capLocals; };
 bool optTierUp(Tier& t, u32 numArgs);  // opt.cpp: the optimizing tier (unless FUT_OPT=0; wasm: optWasm)
-#if !__wasm__
 u32* optOSR(Tier& t, int loop);        // opt.cpp: t optimized, entered at loop `loop` from a tier-1 frame (or nullptr)
-#endif
 extern std::unordered_map<std::string, Tier> tiers;  // by owner; nodes are stable, so tier-1 code embeds their address
 struct Pend { u32* stub; Fn* fn; int arity; Code k; std::string owner; bool lambda; Tier tier; uint64_t env = 0; };  // body to install + stub to repoint
 struct At { const char* p; int line; std::string file; const char* src; };  // a place in the source, for errors found later

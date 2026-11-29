@@ -123,7 +123,7 @@ const Sig sigs[] = {
     {":", call<void>}, {"i:", call<void, I>}, {"l:", call<void, L>}, {"li:", call<void, L, I>}, {"iii:", call<void, I, I, I>},
     {"i:l", call<L, I>}, {"l:l", call<L, L>}, {"ll:l", call<L, L, L>}, {"il:l", call<L, I, L>}, {"li:l", call<L, L, I>},
     {"ii:l", call<L, I, I>}, {"lll:l", call<L, L, L, L>}, {"lli:l", call<L, L, L, I>}, {"lil:l", call<L, L, I, L>},
-    {"llli:l", call<L, L, L, L, I>}, {"illli:i", call<I, I, L, L, L, I>}, {"iillll:l", call<L, I, I, L, L, L, L>},
+    {"llli:l", call<L, L, L, L, I>}, {"illli:i", call<I, I, L, L, L, I>}, {"ii:i", call<I, I, I>}, {"iillll:l", call<L, I, I, L, L, L, L>},
 };
 struct TypeCall { L (*f)(u32, const L*); int n; bool ret; };
 TypeCall types[2 + NH];

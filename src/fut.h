@@ -374,7 +374,7 @@ const std::string& symName(int);
 
 // ---- the VM block pinned in x28; JIT code reaches helpers and globals with one ldr ----
 enum Helper { H_POLL, H_STACK, H_BINOP, H_GETF, H_SETF, H_GETI, H_SETI, H_PREP, H_LIST, H_ITER, H_NUMCHK, H_UNDEF,
-              H_MAP, H_CLOSURE, H_STALE, H_ECHO, H_FFI, H_YIELD, H_HOT, H_THROW, H_CAPSET, H_TXUNWIND, H_TYPECHK, H_EFFECT, H_INVENTER, H_PRINTARGS, H_FORMAT, H_FUEL, H_BUDGET, NH };
+              H_MAP, H_CLOSURE, H_STALE, H_ECHO, H_FFI, H_YIELD, H_HOT, H_THROW, H_CAPSET, H_TXUNWIND, H_TYPECHK, H_EFFECT, H_INVENTER, H_PRINTARGS, H_FORMAT, H_FUEL, H_BUDGET, H_OSR, NH };
 struct FormatSpec {
   static constexpr uint16_t noPrecision = UINT16_MAX, maxPrecision = 1000;
   enum { Sign = 1, Zero = 2, Group = 4 };
@@ -533,6 +533,7 @@ void discardStub(u32*);  // a stub whose code was never published
 void patchStub(u32* stub, void* target);
 u32* staleThunk(int sym);
 void tierUp(void* tier, u32 numArgs);  // compile a hot function again (numArgs: which arguments were numbers)
+u32* tierOSR(void* tier, int loop);    // wasm: the optimized code a tier-1 frame in that loop carries on in, or nullptr
 void tierUpSampled(void* ra);          // a loop in the tier-1 code at ra was running when the sampler ticked
 u32* codeStartOf(void* pc);            // the compiled code holding pc (codeMu held)
 // Code a server compiled (tools/wasm-reloc) names its tiers by the server's address: a client that has no such tier
@@ -543,7 +544,7 @@ u32 tierUpFor(void* tier, u32 numArgs);
 extern bool verbose;
 extern bool noTier;  // no tier 2: no code compiled while the program runs (a Cloudflare Worker can't compile any)
 extern u32 hotAt;     // calls before a function tiers up (compile.h HOT; fut_init's flag 32 makes it 2, for tests)
-extern bool optWasm;  // wasm: tiering tries the optimizing tier first (fut_init's flag 16: fut.js sets it unless opts.opt is false; natively it is on unless FUT_OPT=0)
+extern bool optWasm, osrWasm;  // osrWasm: and OSR (flag 64 turns it off: fut.js opts.osr = false, FUT_NO_OSR in web/run.mjs); optWasm: tiering tries the optimizing tier first (fut_init's flag 16: fut.js sets it unless opts.opt is false; natively it is on unless FUT_OPT=0)
 // an extern fn. sig/ret: d(ouble) i(nt) l(ong) p(ointer) s(tring) v(oid); stub: set for a module this build doesn't load
 // (a js module natively): calling it raises this ([host]) instead
 struct Ext { void* fn; int n, sym; char ret, sig[8]; const char* stub; };

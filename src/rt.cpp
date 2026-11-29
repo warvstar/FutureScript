@@ -22,7 +22,7 @@ void (*pollHook)();
 u32 pollEpoch;
 std::string* asmListing;
 bool inferEffectsWanted;
-bool verbose, noTier, optWasm;
+bool verbose, noTier, optWasm, osrWasm = true;
 u32 hotAt = 1000;  // (compile.h HOT)
 static_assert(offsetof(Obj, cid) == 4 && sizeof(Str) == 16 && sizeof(Obj) == 8 && offsetof(Class, isize) == CLS_IRUN + 4);
 

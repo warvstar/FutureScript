@@ -70,6 +70,9 @@ enum Op : uint8_t {
   INVENTER,   // links invariant record k (two words in the frame: the previous record, a) into vm->inv, as tier 1's
               // invEnter: true if no call on a was running (an outside call)
   INVLEAVE,   // unlinks invariant record k (vm->inv = its previous)
+  REENTER,    // wasm, at a back-edge of loop k2 (Loop::ord) of tier k: now and then, the code compiled to be entered at
+              // that loop's top (OSR), given args, the frame slots' values as tier 1 keeps them: so that code V8
+              // compiled again (optimized) is entered while this call goes on (lower_wasm.h)
   JMP,     // succ[0]
   BRANCH,  // sub: Cond; true: succ[0], false: succ[1]
   RET,     // a
@@ -122,6 +125,8 @@ struct Func {
   // OSR (on-stack replacement): the entry block (0) is a loop's way in from a tier-1 frame, whose callee-saved pairs
   // the stub restores; reading a location there gives what that frame holds (OSRLOAD). -1: an ordinary function.
   int osrBlock = -1, osrPairs = 0, osrFpairs = 0;
+  int reSlots = 0;  // wasm: the frame slots tier 1 keeps past the argument window (REENTER writes them)
+  int npar = 0;  // wasm: frame slots below this are the argument window's (OSRLOAD reads tier 1's frame above them)
   std::vector<int> landings;  // try's catches (blocks entered by a throw: TRYBEGIN), roots of the graph as block 0 is
   int tryLimit = 0;           // while a try is open: frame slots below this are kept for its catch too (write())
   bool inlined = false;       // calls were inlined (else C_EPOCH checks go: lower_a64.h)

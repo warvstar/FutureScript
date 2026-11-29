@@ -188,7 +188,7 @@ struct LowerWasm : Passes {
     switch (f.ins[v].op) {
       case ir::GSTORE: case ir::POLL: case ir::TYPECHK: case ir::VMSTORE: case ir::SETSLOT: case ir::SETELEM: case ir::TRYBEGIN:
       case ir::TRYEND: case ir::TSTORE: case ir::FUEL: case ir::CAPSTORE: case ir::INVLEAVE: case ir::JMP: case ir::BRANCH:
-      case ir::RET: case ir::UNDEF: return false;
+      case ir::RET: case ir::UNDEF: case ir::REENTER: return false;
       default: return true;
     }
   }
@@ -203,13 +203,14 @@ struct LowerWasm : Passes {
     switch (i.op) {
       case ir::CALL: case ir::CALLW: case ir::CONSTRUCT: case ir::HELPER: case ir::POLL: case ir::FIELD: case ir::INDEX:
       case ir::LISTPUSH: case ir::COLLECT: case ir::NEG: case ir::TYPECHK: case ir::FUEL: case ir::EFFIN: case ir::CAPSTORE:
-      case ir::INVENTER: return true;
+      case ir::INVENTER: case ir::REENTER: return true;
       case ir::BIN: return !(i.flags == 3 && i.sub != O_MOD && i.sub < O_BAND);
       case ir::BRANCH: return (i.sub == ir::C_CMP && i.flags != 3) || i.sub == ir::C_POLL;
       default: return false;
     }
   }
-  static bool rare(const Ins& i) { return i.op == ir::POLL || i.op == ir::FUEL || (i.op == ir::BRANCH && i.sub == ir::C_POLL); }
+  static bool rare(const Ins& i) { return i.op == ir::POLL || i.op == ir::FUEL || i.op == ir::REENTER || (i.op == ir::BRANCH && i.sub == ir::C_POLL); }
+  std::map<int, u32> reL;  // each REENTER's counter
   std::vector<char> spillDef, needSlot;
   std::vector<int> slot;
   std::map<int, std::vector<int>> rareLive;  // a poll (or fuel) -> the boxed values live across it
@@ -268,6 +269,8 @@ struct LowerWasm : Passes {
               else if (rare(f.ins[v])) rareLive[v].push_back(x), needSlot[x] = 1;
               else spillDef[x] = needSlot[x] = 1;
             }
+        if (f.ins[v].op == ir::REENTER)  // (its arguments, past the call it makes)
+          for (int a : f.ins[v].args) if (a > 0 && boxed(R(a)) && !(sOnly(f.ins[R(a)].block) && !inS[b])) rareLive[v].push_back(R(a)), needSlot[R(a)] = 1;
         uses(f.ins[v], [&](int a) { if (tracked(a)) on(live, a); });
       }
     }
@@ -312,6 +315,7 @@ struct LowerWasm : Passes {
         if (i.op == ir::INVENTER || i.op == ir::INVLEAVE) invAt.try_emplace(i.k, (int)invAt.size());
         if (i.op == ir::TRYBEGIN || i.op == ir::TRYEND) tries = std::max(tries, (int)i.k + 1), anyTry |= i.op == ir::TRYBEGIN;
         if (i.op == ir::TSTORE || i.op == ir::TLOAD) copyAt.try_emplace(i.k, (int)copyAt.size());
+        if (i.op == ir::REENTER && f.osrBlock < 0) wslots = std::max(wslots, f.reSlots);  // (the window: free between calls)
       }
     invBase = nslots, tryBase = invBase + 2 * (int)invAt.size(), copyBase = tryBase + 6 * tries;
     int words = wslots + copyBase + (int)copyAt.size();
@@ -609,7 +613,26 @@ struct LowerWasm : Passes {
         if (i.op == ir::SETELEM) return push(i.args[0], I64), mem(I64_STORE, 3, 0);
         mem(I64_LOAD, 3, 0);
         return def(v);
-      case ir::OSRLOAD: no("OSR");
+      case ir::REENTER: {  // every 64K times round: tier 1's frame as OSR's entry reads it (OSRLOAD), then that code
+        // OSR's code itself writes tier 1's frame again (its sp: the stack stays put); other code its window (FP).
+        u32 c = reL.at(v), base = f.osrBlock >= 0 ? SP : FP;
+        get(c), i32c(1), op(I32_ADD), op(LOCAL_TEE), u(c), i32c(0xffff), op(I32_AND), op(I32_EQZ), open(IF, VOID, UNLIKELY);
+        // (the code first: it compiled only if this loop's frame is tier 1's, which then has room for what goes there)
+        rareStores(v), i32c((int32_t)(uintptr_t)i.k), i32c((int32_t)i.k2), callH(H_OSR), op(LOCAL_TEE), u(T), open(IF, VOID, UNLIKELY);
+        for (int s = 0; s < (int)i.args.size(); s++)
+          s < f.npar ? get(W) : get(base), push(i.args[s], I64), mem(I64_STORE, 3, u32(8 * (s < f.npar ? s : s - f.npar)));
+        get(W), get(base);
+        for (u32 a = 0; a < NA; a++) i64c(0);
+        get(T), op(RETURN_CALL_INDIRECT), u(0), u(0), close(), close();
+        return;
+      }
+      case ir::OSRLOAD: {  // a home in tier 1's frame (its FP: this code's SP) or the argument window (gen_wasm.h base)
+        if (!live) return;
+        int sl = (int)i.k - 1000;
+        sl < f.npar ? (get(W), mem(I64_LOAD, 3, 8 * sl)) : (get(SP), mem(I64_LOAD, 3, 8 * (sl - f.npar)));
+        if (wty(v) == F64) op(F64_REINTERPRET);
+        return def(v);
+      }
       case ir::TRYBEGIN: {  // the record (tier 1's tryBegin, and the try open around it); a throw lands at k2
         u32 r = recOff(i.k);
         get(FP), vmb(), mem(I32_LOAD, 2, vo(&vm->txn)), op(I64_EXTEND_U), mem(I64_STORE, 3, r);
@@ -721,6 +744,11 @@ struct LowerWasm : Passes {
     if (i.op == ir::JMP) return phiMoves(x, t), go(x, t);
     if (always(v)) return noMoves(t), go(x, t);
     noMoves(t), noMoves(fl);
+    if (i.sub == ir::C_POLL && t != fl && (!inS[fl] || f.blocks[fl].cold)) {  // (one load and branch, the usual way)
+      vmb(), mem(I32_LOAD, 2, vo(&vm->poll)), open(IF, VOID, UNLIKELY), rareStores(v), callH(H_POLL), epochIs(i.k);
+      op(I32_EQZ), open(IF, VOID, UNLIKELY), go(x, fl), close(), close();
+      return go(x, t);
+    }
     cond(v);
     if (t == fl) return op(DROP), go(x, t);
     if (isBr(x, t) && inS[t]) return hint(coldHint(t)), op(BR_IF), u(brDepth(x, t)), go(x, fl);
@@ -783,7 +811,8 @@ struct LowerWasm : Passes {
   void prologue() {
     // Replaced (reloaded): a direct call continues through the stub; except a failed guard of this code, which
     // enters the tier-1 body with the window's low bit set: it runs that body (gen_wasm.h finish).
-    if (f.stub) {
+    // (OSR's entry, from a tier-1 frame in its loop, has neither: gen_wasm.h loopCount)
+    if (f.stub && f.osrBlock < 0) {
       op(I32_CONST), rel(f.stub, REL_OWN), mem(I32_LOAD8_U, 0, 0), open(IF, VOID, UNLIKELY);
       get(W), i32c(1), op(I32_AND), open(IF, VOID), get(W), i32c(1), op(I32_XOR), set(W), op(ELSE);
 #if __wasm__ && !ONE_THREAD
@@ -827,6 +856,9 @@ struct LowerWasm : Passes {
       for (int v : f.blocks[b].code)
         if (tracked(v) && use[v]) loc[v] = (int)newLocal(wty(v));
     vmL = newLocal(I32), lblL = newLocal(I32);
+    for (int b : rpo)
+      for (int v : f.blocks[b].code)
+        if (f.fwd[v] < 0 && f.ins[v].op == ir::REENTER) reL[v] = newLocal(I32);
     if (anyTry) actL = newLocal(I32), excL = newLocal(I64), resumeL = newLocal(I32);
     line = f.ins.size() > 1 ? f.ins[1].line : 0;
     k.lines.push_back({0, line});

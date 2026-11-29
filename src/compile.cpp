@@ -4672,6 +4672,9 @@ struct Compiler : Gen, Namespaces {
   // back to the tier-1 body) and, if `assume`, its recursive calls returning numbers. False if that failed.
   bool tier2(Tier& t, u32 spec, bool assume, const std::set<int>& nonNumbers) {
     if (t.inv) invClasses.insert(t.cls);  // (its class's invariants are checked when an outside call ends)
+#if FUT_OPT_TU
+    osrTier = &t;
+#endif
     notNum = nonNumbers, tiering = true, file = owner = t.file, fieldFeedback = &t.fieldSites, indexFeedback = &t.indexSites, callFeedback = &t.callSites, lambdaFeedback = &t.lambdas;
     std::deque<Fun> passes;  // (the optimizing tier may parse twice: gen_ir.h's again())
     for (;;) {
@@ -4915,6 +4918,23 @@ void tierUp(void* p, u32 numArgs) {
     }
   t.failed = true;
 }
+#if __wasm__
+// OSR on wasm: a tier-1 frame of tier p, going round loop `loop` (Loop::ord) after p tiered up, asks for the code
+// to carry on in (gen_wasm.h loopCount): it, or nullptr (no optimized code, or it didn't compile for that loop)
+u32* tierOSR(void* p, int loop) {
+  Locked code(codeMu);
+  if (!osrWasm || !optWasm || !tierKnown(p)) return nullptr;
+  Tier& t = *(Tier*)p;
+  if (t.failed || !t.fast || t.inv) return nullptr;  // (an invariant's record is in the frame that entered it)
+  auto it = std::find_if(t.osr.begin(), t.osr.end(), [&](auto& o) { return o.first == loop; });
+  if (it == t.osr.end()) {
+    ImageScope image;
+    JitBatch writable;
+    t.osr.push_back({loop, optOSR(t, loop)}), it = t.osr.end() - 1;
+  }
+  return it->second;
+}
+#endif
 #if !__wasm__
 #include <thread>
 #include <unistd.h>

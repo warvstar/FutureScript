@@ -679,10 +679,15 @@ static void rt_hot(void* t, V* args, int n) {  // a tier-1 body reached its call
   for (int i = 0; i < n; i++) m |= u32(isNum(args[i])) << i;
   tierUp(t, m);
 }
+static u32 rt_osr(void* t, int loop) {  // (gen_wasm.h loopCount)
+  u32* c = tierOSR(t, loop);
+  if (c) codeSync();  // (threads: another thread may have compiled it, and this thread's table not have it yet)
+  return c ? wa::slotOf(c) : 0;
+}
 void vmSwitched() { host_vm(vm), codeSync(); }
 void platformInit() {
   stackTop = (uintptr_t*)&__stack_high, vm->limit = &__stack_low + (64 << 10), vmSwitched();
-  vm->helpers[H_FFI] = (void*)rt_ffi, vm->helpers[H_HOT] = (void*)rt_hot;
+  vm->helpers[H_FFI] = (void*)rt_ffi, vm->helpers[H_HOT] = (void*)rt_hot, vm->helpers[H_OSR] = (void*)rt_osr;
   undefSlot = wa::slotOf(callable<undefFn>());
   jitCollect();
   for (u32 s : freeSlots) ops.push_back((int32_t)s), ops.push_back((int32_t)undefSlot);  // grown before undefFn existed
@@ -1015,6 +1020,7 @@ EXPORT(fut_init) void futInit(int flags) {  // installs the natives' adapters
   verbose = flags & 1, noTier = flags & 6, interpMode = flags & 4;
   stepsOn = flags & 8;  // count steps in all code, budget() or not (fuel.cpp)
   optWasm = flags & 16;
+  osrWasm = !(flags & 64);
   if (flags & 32) hotAt = 2;  // (testing the tiers: FUT_HOT in web/run.mjs)
   layout();
   if (interpMode) interpInit();

@@ -61,7 +61,8 @@ const fut = await createFut({
   }),
   wasm: readFileSync(wasmPath),
   opt: process.env.FUT_OPT !== "0",  // the optimizing tier (src/lower_wasm.h) before tier 2, unless FUT_OPT=0 (as natively)
-  hotTest: !!process.env.FUT_HOT,  // FUT_HOT=1: functions tier up after 2 calls (testing the tiers)
+  hotTest: !!process.env.FUT_HOT,
+  osr: !process.env.FUT_NO_OSR,  // FUT_NO_OSR=1: a tier-1 frame doesn't carry on in optimized code  // FUT_HOT=1: functions tier up after 2 calls (testing the tiers)
   split: !!process.env.FUT_SPLIT,  // FUT_SPLIT=1: a second instance compiles, and this one applies its patches (fut.js)
   exit: (code) => process.exit(code),
   files: (f) => ((watched = f), rewatch()),

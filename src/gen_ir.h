@@ -123,7 +123,7 @@ struct Gen : CState {
     if (building) no("a nested function");
     fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear(), fieldN = 0, specStores = false, indexN = 0, callN = 0, pollFails.clear(), entryFails.clear();
     inls.clear(), inlSites.clear(), inlinedNames.clear();
-    tryN = 0, tryOrd.clear(), tryLimits.clear();
+    tryN = 0, tryOrd.clear(), tryLimits.clear(), loopDepth.clear();
     if (osrLoop >= 0)  // OSR: the entry waits for that loop (loopBegin); the code before it runs in tier 1, not here
       fn.osrBlock = 0, fn.osrPairs = osrPairs, fn.osrFpairs = osrFpairs, fn.cur = fn.newBlock(true, false), osrIn = false;
     else if (stepsOn) fuel();  // the entry's step (OSR: tier 1 took it)
@@ -132,6 +132,8 @@ struct Gen : CState {
   int osrLoop = -1, osrPairs = 0, osrFpairs = 0;  // the loop (Loop::ord); tier 1's callee-saved pairs
   uint64_t osrSig = 0;                            // where tier 1 keeps its locals there (Fun::loopSigs)
   bool osrIn = false;
+  void* osrTier = nullptr;            // the tier compiled (wasm: REENTER's)
+  std::map<int, int> loopDepth;       // each loop's (Loop::ord) frame depth at its top (wasm: REENTER's)
   u32* osrCode = nullptr;  // the code (tier2())
   void imm(u32 r, V v) { fn.line = line(), wr(r, fn.konst(v)); }
   void mv(u32 d, u32 s) { wr(d, rd(s)); }
@@ -146,6 +148,18 @@ struct Gen : CState {
     if (r) no("a slot's address");
     window = s;
   }
+#if __wasm__
+  // Homes as tier 1's (gen_wasm.h): each a frame slot, marked if it caches a number (Fun::wnum), so a loop's
+  // locals are where tier 1 keeps them and OSR can take its frame (Fun::loopSigs)
+  int mark(int h, bool num) {
+    if ((int)F->wnum.size() <= h) F->wnum.resize(h + 1);
+    return F->wnum[h] = num, h;
+  }
+  int home() { return mark(slot(), false); }
+  int fhome() { return mark(slot(), true); }
+  int numHome() { return fhome(); }
+  bool isFReg(int h) { return h >= 0 && h < (int)F->wnum.size() && F->wnum[h]; }
+#else
   int home() {
     if (F->nreg < 7 && !F->noRegs) return F->maxreg = std::max(F->maxreg, ++F->nreg), -F->nreg;
     return slot();
@@ -157,11 +171,15 @@ struct Gen : CState {
   }
   int numHome() { return home(); }
   bool isFReg(int h) { return isF(h); }
+#endif
   void ldl(u32 r, int h) { wr(r, fn.read(hv(h))); }
   void unload(u32, int) {}
   void stl(u32 r, int h) { unprove(h), fn.write(hv(h), rd(r)); }
   void stn(u32 r, int h) { stl(r, h); }
-  void param(int i, int h) { fn.write(hv(h), F->inl ? inls.back().args.at(i) : fn.param(i)); }
+  void param(int i, int h) {
+    if (!F->inl) F->npar = std::max(F->npar, i + 1);  // (wasm: the argument window's slots, as gen_wasm.h's)
+    fn.write(hv(h), F->inl ? inls.back().args.at(i) : fn.param(i));
+  }
   void gmem(u32 r, int g, bool store = false) {
     if (store) add({.op = ir::GSTORE, .a = rd(r), .k = g});
     else wr(r, add({.op = ir::GLOAD, .k = g}));
@@ -231,7 +249,7 @@ struct Gen : CState {
       return pass = 2, Code{};
     }  // building stays: tier2() parses again (again())
     fn.guard = F->guard, fn.calls = fn.calls || F->calls, fn.inlined = !inlinedNames.empty(), building = false, pass = 1, generic = false;
-    fn.stub = F->stub, fn.deopt = deopt;
+    fn.stub = F->stub, fn.deopt = deopt, fn.npar = F->npar, fn.reSlots = F->maxd - F->npar;
 #if __wasm__
     Code k = lowerWasm(fn);
 #else
@@ -336,10 +354,18 @@ struct Gen : CState {
       if (F->loopSigs[lp.ord] != osrSig) no("OSR: the loop's locals live elsewhere than in tier 1");
       std::vector<int> in;  // (and the way in from before: an outer loop's next iteration comes that way)
       if (!fn.blocks[fn.cur].ended) in.push_back(fn.jumpFwd());
-      fn.cur = 0, in.push_back(fn.jumpFwd()), fn.label(in), osrIn = true;
+      fn.cur = 0;
+#if __wasm__
+      // What this code takes to be numbers at the loop's top, checked once here (a failure: pass 2 at the loop), so
+      // its phis are numbers too, not boxed values (lower_wasm.h: i64 locals, and moves to f64 each time round)
+      for (int s = 0; s < F->depth && s + 128 < (int)F->facts.size(); s++)
+        if (F->facts[s + 128] || isFReg(s)) fn.write(1000 + s, guardNum(fn.read(1000 + s)));
+#endif
+      in.push_back(fn.jumpFwd()), fn.label(in), osrIn = true;
     }
     if (pass == 1 && speculate) entryFails[seq - 1].push_back(fn.branch({.sub = ir::C_ENTRY}));
     lp.top = fn.label(std::array<int, 0>{}, false);
+    if (lp.ord >= 0) loopDepth[lp.ord] = F->depth;
   }
   void loopExit(Loop& lp, Cond& c) { for (int j : c) lp.exit.push_back(j); }
   void exitIfEnd(Loop& lp) { lp.exit.push_back(fn.branch({.sub = ir::C_NEBITS, .a = rd(0), .k = (int64_t)END})); }
@@ -347,6 +373,15 @@ struct Gen : CState {
   void contHere(Loop& lp) { lp.contAt = fn.label(lp.cont), lp.cont.clear(); }
   void loopBack(Loop& lp) {
     if (stepsOn) fn.line = line(), fuel();
+#if __wasm__
+    // V8 runs new code unoptimized at first, and only a later call of it gets its optimized code: a long loop in one
+    // call (this, or OSR's) would never get there. So now and then it carries on in OSR's code for this loop, a call.
+    if (pass == 1 && !generic && osrTier && !((Tier*)osrTier)->inv && inls.empty() && lp.ord >= 0 && !lp.tries && !lp.atomics && !lp.handles) {
+      ir::Ins r{.op = ir::REENTER, .k = (int64_t)(uintptr_t)osrTier, .k2 = lp.ord};
+      for (int s = 0; s < loopDepth.at(lp.ord); s++) r.args.push_back(fn.read(1000 + s));
+      fn.line = line(), add(std::move(r));
+    }
+#endif
     poll(), fn.jumpTo(lp.top), fn.seal(lp.top);
   }
   void loopEnd(Loop& lp) {

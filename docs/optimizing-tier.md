@@ -3,7 +3,7 @@
 Status: on by default, natively (arm64) and on wasm; `FUT_OPT=0` turns it off (on wasm: `opts.opt = false` in
 `web/fut.js`, which `web/run.mjs` sets for `FUT_OPT=0`). Natively, phases 1 and 2 are done, with the pieces of
 phase 4 that sieve needed, OSR, contracts, and inlining (phase 3: direct calls and monomorphic methods). On wasm
-(`src/lower_wasm.h`) it has no OSR yet (see Lowering). Read this before changing
+(`src/lower_wasm.h`) it has all of that too (see Lowering). Read this before changing
 `tierUp`, the inline caches, or the frame layout.
 
 What exists:
@@ -272,7 +272,25 @@ Each pass is short, and each is tested against tier 1 by running the specs.
   - Inlining is arm64's: wasm line tables keep `Code::inl`, and `fut_where` gives a frame per inlined call, one
     per line. A stub that leads back to a body (tier 2 retired: tier 1 again) clears that body's replaced cell, or
     its prologue would send each call on through the stub, to itself.
-  - Not yet: OSR (an entry that takes tier 1's frame).
+  - OSR. On wasm the optimizing compile homes each local in a frame slot, as tier 1 does (`gen_ir.h` home()), so
+    a loop's locals are where tier 1 keeps them (`Fun::loopSigs`). A tier-1 frame whose loop counter reaches
+    10 x HOT, once its function has tiered up, asks for the code compiled to be entered at that loop's top
+    (`H_OSR`, `compile.cpp` tierOSR, `opt.cpp` optOSR), writes the homes that cache numbers to their frame slots
+    (the rest are there already) and tail-calls it, with its own frame as that code's stack pointer: `OSRLOAD`
+    reads a home from there (or the argument window). The entry checks once that what the code takes to be numbers
+    at the loop's top are numbers, so its loop phis are f64 locals; a failure resumes pass 2 at the loop. Not in a
+    loop inside a try, an atomic block or a handler (wasm's structured try would be left), nor in a method that
+    checks invariants (its record is in the frame that entered it). `FUT_NO_OSR=1` (`opts.osr = false`) turns it
+    off.
+  - V8 runs a new function's code unoptimized (Liftoff) until it has run a while, then compiles it optimized, but
+    only the next call gets that code: a running frame never changes. So a long loop that runs in one call, in OSR's
+    code or in the optimized code's first calls, would stay in Liftoff code to the end. Each optimized back-edge
+    (pass 1, where OSR could enter) carries a `REENTER`: every 64K times round it asks for that loop's OSR code and,
+    if there is some, writes the frame slots' values as tier 1's frame holds them (OSR's code: into the frame it
+    was entered with, so the stack stays put; other code: into its window, free between calls) and tail-calls it, a
+    new call, which V8 sends to the optimized code once there is some. leibniz's first run went from 445 ms to 59
+    (best 46 to 50: the OSR loop's bound is a value read at its entry, not a constant), sieve's from 301 to 135.
+  - A `C_POLL` branch whose failure is cold is one load and branch, the call and the epoch check inside it.
   - Tier 1 on wasm records the feedback pass 1 speculates from (field, index and call sites), as on arm64.
   - First numbers (wasm, best of 5, tier 2 against this): leibniz 194 ms to 45 (C: 45), nbody 162 to 26, sieve 243
     to 100, mandelbrot 139 to 118; fib, binarytrees and maps about the same. First runs need OSR.

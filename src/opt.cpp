@@ -47,7 +47,6 @@ bool optTierUp(Tier& t, u32 numArgs) {
   return false;
 }
 
-#if !__wasm__
 // t compiled again to be entered at loop `loop` from a tier-1 frame running it (Loop::ord): its stub, or nullptr.
 // No entry guard (the frame's values are whatever they are): each loop's speculation checks what it assumes.
 u32* optOSR(Tier& t, int loop) {
@@ -80,4 +79,3 @@ u32* optOSR(Tier& t, int loop) {
     }
   return nullptr;
 }
-#endif
