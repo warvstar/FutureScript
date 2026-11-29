@@ -257,8 +257,13 @@ async function buildServe(file, out, root, library, durable) {
 }
 
 const commonDir = (paths) => paths.map(dirname).reduce((a, b) => { while (!(b + sep).startsWith(a + sep) && a != dirname(a)) a = dirname(a); return a; });
+// The specs only the native build runs (build.py's NATIVE_SPECS, by file name): a bundle runs the wasm build, where
+// they fail by design (ui_native checks that DOM calls fail natively), so a glob like tests/specs/*.fut leaves them out.
+const nativeSpecs = new Set(readFileSync(join(repo, "build.py"), "utf8").match(/^NATIVE_SPECS = \{([^}]*)\}/m)?.[1].match(/[\w.-]+\.fut/g) ?? []);
 async function buildTests(files, out, { shards, maxKb, root, name }) {
-  files = files.map((f) => resolve(f));
+  const native = files.filter((f) => nativeSpecs.has(basename(f)));
+  if (native.length) console.log(`left out, native only (build.py's NATIVE_SPECS): ${native.map((f) => basename(f)).join(", ")}`);
+  files = files.filter((f) => !nativeSpecs.has(basename(f))).map((f) => resolve(f));
   root = resolve(root ?? commonDir(files));
   const progs = [];
   let failed = 0;
