@@ -48,7 +48,7 @@ struct Lower : Passes {
   std::vector<std::pair<int, int>> fix;  // (instruction, block) branches to patch
   std::vector<int> deopts;               // guard branches to the deopt jump
 
-  explicit Lower(ir::Func& fn) : Passes(fn) {}
+  explicit Lower(ir::Func& fn) : Passes(fn) { numSlots = !::optSwitch("FUT_OPT_NONUMSLOTS"); }
 
   // ---- 3. liveness and intervals ----
   // Only calls to compiled code clobber the allocated registers: a helper (a safepoint, a generic operation's slow
@@ -856,8 +856,38 @@ struct Lower : Passes {
         break;
       case ir::C_TRUTHY: { u32 a = getX(i.a, 9); E(andnot1(9, a)), E(cmp(9, 27)), cc = NE; break; }
       case ir::C_NONNIL: { u32 a = getX(i.a, 9); E(cmp(a, 27)), cc = NE; break; }
-      case ir::C_ISNUM: { u32 a = getX(i.a, 9); E(bicsz(27, a)), cc = NE; break; }
-      case ir::C_NEBITS: { u32 a = getX(i.a, 9); imm(10, (uint64_t)i.k), E(cmp(a, 10)), cc = NE; break; }
+      case ir::C_ISNUM:
+        if (int a = R(i.a); !isConst(a) && loc[a].k == Loc::D) {  // (a slot read into a d-register: types())
+          // a number is ordered with itself; a NaN may be one too (not tagged), which the bits tell, out of line
+          u32 d = (u32)loc[a].n;
+          E(fcmp(d, d));
+          int nan = E(bcond(VS)), back = (int)k.c.size();
+          later([this, nan, back, d, fl] {
+            patchHere(nan), E(fmovxd(9, d)), E(bicsz(27, 9)), branchTo(bcond(EQ), fl), patchTo(E(B), back);
+          });
+          if (t != next) branchTo(B, t);
+          return;
+        } else {
+          u32 x = getX(i.a, 9);
+          E(bicsz(27, x)), cc = NE;
+        }
+        break;
+      case ir::C_NEBITS:
+        if (int a = R(i.a); !isConst(a) && loc[a].k == Loc::D && !isNum((V)i.k)) {  // (ABSENT, of a slot read: types())
+          // a number is ordered with itself, so not k's bits; a NaN is compared out of line
+          u32 d = (u32)loc[a].n;
+          E(fcmp(d, d));
+          int nan = E(bcond(VS)), back = (int)k.c.size();
+          later([this, nan, back, d, fl, bits = (uint64_t)i.k] {
+            patchHere(nan), E(fmovxd(9, d)), imm(10, bits), E(cmp(9, 10)), branchTo(bcond(EQ), fl), patchTo(E(B), back);
+          });
+          if (t != next) branchTo(B, t);
+          return;
+        } else {
+          u32 x = getX(i.a, 9);
+          imm(10, (uint64_t)i.k), E(cmp(x, 10)), cc = NE;
+        }
+        break;
       case ir::C_NONZERO: { u32 a = getX(i.a, 9); E(cmpi(a, 0)), cc = NE; break; }
       case ir::C_BOOL: { u32 a = getX(i.a, 9); E(sub(9, a, 27)), E(subi(9, 9, 1)), E(cmpi(9, 1)), cc = LS; break; }
       case ir::C_HDR: {

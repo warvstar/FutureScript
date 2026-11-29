@@ -504,7 +504,21 @@ static V rt_binop(V a, V b, uint64_t op) {
     return box((double)(op == O_BAND ? x & y : op == O_BOR ? x | y : op == O_BXOR ? x ^ y
                        : op == O_SHL ? (in ? int64_t(uint64_t(x) << y) : 0) : x >> (in ? y : 63)));
   }
-  if (isNum(a) && isNum(b) && op == O_MOD) return box(num(a) - num(b) * std::floor(num(a) / num(b)));  // the rest ran inline
+  if (isNum(a) && isNum(b)) {  // (mostly inline; a NaN may come here: wasm's op= takes a number to be equal to itself)
+    double x = num(a), y = num(b);
+    switch (op) {
+      case O_ADD: return box(x + y);
+      case O_SUB: return box(x - y);
+      case O_MUL: return box(x * y);
+      case O_DIV: return box(x / y);
+      case O_MOD: return box(x - y * std::floor(x / y));
+      case O_LT: return boxb(x < y);
+      case O_LE: return boxb(x <= y);
+      case O_GT: return boxb(x > y);
+      case O_GE: return boxb(x >= y);
+      default: break;
+    }
+  }
   if (op == O_EQ || op == O_NE) return boxb(sameValue(a, b) == (op == O_EQ));
   if (op == O_ADD && (is(a, K::Str) || is(b, K::Str))) {
     std::string x, y;

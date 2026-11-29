@@ -90,6 +90,11 @@ What exists:
 - arm64: constants a loop uses are made once at the entry, numbers too (an `fmov` immediate per use takes an FP
   pipe each time round: leibniz 55 -> 47 ms, C 45; nbody 22 -> 20). A back-edge safepoint's call goes after the
   function's blocks (`Lower::later`), so the loop's way round is a load and an untaken `cbnz`.
+- A slot read that is used as a number is read as one, straight into a d-register (wasm: an f64 load), and its
+  checks (the number check, or only the ABSENT one where the number is proven) compare it with itself: a number is
+  ordered, and a NaN goes out of line to the bit test, since a NaN may be a number. The last `types()` makes them
+  (`Passes::numSlots`; strengthen()'s earlier ones must not, or they take the checks as made); `FUT_OPT_NONUMSLOTS=1`
+  turns it off on arm64. nbody: 19 -> 17.5 ms natively, 27 -> 22.7 on wasm.
 - A sampler thread marks the running function every millisecond (`vm->poll` bit 128); two samples tier it up, so a
   long loop in a function called once gets its next call optimized (`FUT_NO_SAMPLER` turns it off).
 - **OSR (on-stack replacement).** A later sample that finds the frame still in a tier-1 loop moves it into

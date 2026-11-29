@@ -19,6 +19,7 @@ struct Passes {
   int R(int v) { return f.R(v); }
   bool isConst(int v) { return v == 0 || (f.ins[v].op == ir::CONST && !(f.ins[v].flags & 1)); }  // (1: hoisted)
   explicit Passes(ir::Func& fn) : f(fn) {}
+  bool numSlots = false;  // the lowering reads a slot that is checked to be a number into a d-register (types())
 
   // ---- 0. speculation's clean-up: a checked value replaces its operand wherever the check dominates; operations
   // whose operands are now numbers become their number forms; a check of a number goes ----
@@ -433,6 +434,7 @@ struct Passes {
     } vals;
     bool operator==(const Facts&) const = default;
   };
+  std::set<int> slotNum;  // (types())
   std::vector<Facts> factsOut;  // what available() found at each block's end (its last run)
   Key factOf(const Ins& i) {
     switch (i.sub) {
@@ -559,12 +561,22 @@ struct Passes {
   }
 
   // ---- 2. types ----
-  void types() {
+  void types(bool last = false) {
     ty.assign(f.ins.size(), ir::ANY);
+    // (last: the lowering's; strengthen()'s earlier ones must not take these to be checked already)
+    if (numSlots && last) {  // a slot read a NUMOF says is a number: read as one (its check, if any, made on the d-register)
+      for (size_t v = 0; v < f.ins.size(); v++)
+        if (f.ins[v].op == ir::NUMOF && f.fwd[v] < 0 && f.ins[R(f.ins[v].a)].op == ir::GETSLOT) {
+          int s = R(f.ins[v].a);
+          f.fwd[v] = s, slotNum.insert(s);
+        }
+      resolve();
+    }
     for (size_t v = 0; v < f.ins.size(); v++) {
       Ins& i = f.ins[v];
       if (i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::PHI || i.op == ir::NUMOF || i.op == ir::LISTLEN) ty[v] = ir::NUM;
       else if (i.op == ir::CONST || i.op == ir::OSRLOAD) ty[v] = i.ty;
+      else if (i.op == ir::GETSLOT && slotNum.count((int)v)) ty[v] = ir::NUM;
       else if (i.op == ir::PARAM) ty[v] = std::find(f.guard.begin(), f.guard.end(), (u32)i.k) != f.guard.end() ? ir::NUM : ir::ANY;
     }
     ty[0] = ir::NUM;  // UNDEF: anything
@@ -620,7 +632,7 @@ struct Passes {
       if (l) speculated();
       if (!g && !l) break;
     }
-    split(), layout(), types();
+    split(), layout(), types(true);
   }
 };
 }  // namespace lower

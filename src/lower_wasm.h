@@ -22,7 +22,7 @@ using namespace wa;
 struct LowerWasm : Passes {
   Code k;
   int line = 0;
-  explicit LowerWasm(ir::Func& fn) : Passes(fn) {}
+  explicit LowerWasm(ir::Func& fn) : Passes(fn) { numSlots = true; }
   enum : uint8_t { RETURN_ = 0x0f, DROP = 0x1a, BR_TABLE = 0x0e, F64_SQRT = 0x9f, THROW = 0x08, I32_MUL = 0x6c };
   enum { NOHINT = -1, UNLIKELY = 0, LIKELY = 1 };
 
@@ -618,8 +618,14 @@ struct LowerWasm : Passes {
         return def(v);
       case ir::INVLEAVE: vmb(), get(FP), mem(I64_LOAD, 3, slotOff(invBase + 2 * invAt.at(i.k))), mem(I64_STORE, 3, vo(&vm->inv)); return;
       case ir::SLOTS: if (!live) return; push(i.a, I32), mem(I32_LOAD, 2, INST_SLOTS); return def(v);
-      case ir::GETSLOT: if (!live) return; push(i.a, I32), mem(I64_LOAD, 3, u32(8 * i.k)); return def(v);
-      case ir::SETSLOT: push(i.a, I32), push(i.b, I64), mem(I64_STORE, 3, u32(8 * i.k)); return;
+      case ir::GETSLOT:  // (a number's an f64: types())
+        if (!live) return;
+        push(i.a, I32), mem(wty(v) == F64 ? F64_LOAD : I64_LOAD, 3, u32(8 * i.k));
+        return def(v);
+      case ir::SETSLOT:
+        if (int b = R(i.b); !isConst(b) && wty(b) == F64) return push(i.a, I32), push(b, F64), mem(F64_STORE, 3, u32(8 * i.k));
+        push(i.a, I32), push(i.b, I64), mem(I64_STORE, 3, u32(8 * i.k));
+        return;
       case ir::LISTBASE: if (!live) return; push(i.a, I32), mem(I32_LOAD, 2, i.sub ? LIST_B : LIST_V); return def(v);
       case ir::LISTLEN: {  // (sub 0: the values' length plus the bytes', one of them 0)
         if (!live) return;
@@ -703,8 +709,17 @@ struct LowerWasm : Passes {
         return;
       case ir::C_TRUTHY: return push(i.a, I64), truthyTop();
       case ir::C_NONNIL: return push(i.a, I64), i64c((int64_t)NIL), op(I64_NE);
-      case ir::C_ISNUM: return push(i.a, I64), isNumTop();
-      case ir::C_NEBITS: return push(i.a, I64), vconst((uint64_t)i.k), op(I64_NE);
+      case ir::C_ISNUM: case ir::C_NEBITS: {
+        // an f64 (a slot read: types()) ordered with itself is a number; a NaN's bits tell
+        int a = R(i.a);
+        bool f = !isConst(a) && wty(a) == F64 && (i.sub == ir::C_ISNUM || !isNum((V)i.k));
+        if (f) push(a, F64), push(a, F64), op(F64_EQ), open(IF, I32, LIKELY), i32c(1), op(ELSE);
+        push(a, I64);
+        if (i.sub == ir::C_ISNUM) isNumTop();
+        else vconst((uint64_t)i.k), op(I64_NE);
+        if (f) close();
+        return;
+      }
       case ir::C_NONZERO: return push(i.a, I64), i64c(0), op(I64_NE);
       case ir::C_BOOL: return push(i.a, I64), i64c((int64_t)FALSE_), op(I64_SUB), i64c(2), op(I64_LT_U);
       case ir::C_HDR: {
