@@ -13,6 +13,7 @@ namespace opt {
 
 // t optimized, as tier 2 would compile it (the same entry guard and loop assumptions). False: it stays for tier 2.
 bool optTierUp(Tier& t, u32 numArgs) {
+  if (stepsOn) return false;  // (counting steps: not here yet)
   static opt::Compiler* c;
   std::set<int> notNum;
   for (bool assume : {true, false})
@@ -42,7 +43,7 @@ bool optTierUp(Tier& t, u32 numArgs) {
 // No entry guard (the frame's values are whatever they are): each loop's speculation checks what it assumes.
 u32* optOSR(Tier& t, int loop) {
   static opt::Compiler* c;
-  if (loop < 0 || loop >= (int)t.loopSigs.size()) return nullptr;
+  if (stepsOn || loop < 0 || loop >= (int)t.loopSigs.size()) return nullptr;
   std::set<int> notNum;
   for (bool assume : {true, false})
     for (int again = 0;; again++) {

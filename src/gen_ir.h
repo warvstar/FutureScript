@@ -116,7 +116,7 @@ struct Gen : CState {
       window = -1;
       return wr(0, add(std::move(c)));
     }
-    if (h != H_THROW && h != H_NUMCHK && h != H_ITER) no("a helper");
+    if (h != H_THROW && h != H_NUMCHK && h != H_ITER && h != H_YIELD) no("a helper");  // (H_YIELD: x0 is sent, x0 comes back)
     ir::Ins c{.op = ir::HELPER, .sub = (uint8_t)h, .args = {rd(0)}};
     if (h == H_ITER) c.args.push_back(rd(1));  // (the others read x0 alone)
     wr(0, add(std::move(c)));
@@ -131,7 +131,11 @@ struct Gen : CState {
     add({.op = ir::POLL});
   }
   void fuel() { no("steps"); }
-  void traceTouch(uint64_t*) { no("fut test --changed"); }
+  void traceTouch(uint64_t* mark) {  // fut test: *mark = mark (it ran), as tier 1
+    fn.line = line();
+    int m = add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)(uintptr_t)mark});
+    add({.op = ir::SETSLOT, .a = m, .b = m, .k = 0});
+  }
   void hotCounter(void*, int, const std::vector<int>&) { no("a hot counter"); }
   std::vector<int> rets;  // with a result type or exit checks, returns go to one exit that runs them (finish)
   void ret() {

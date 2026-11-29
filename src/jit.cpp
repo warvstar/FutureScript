@@ -55,6 +55,9 @@ struct Handler { Handler* prev; void *sp, *fp, *limit, *pc; uint64_t txn, allowe
 // container annotations can't see that, so they would report the vector's next reallocation.
 extern "C" const char* __asan_default_options() { return "detect_container_overflow=0"; }
 extern "C" void __asan_handle_no_return();  // the frames we jump past must not stay poisoned
+extern "C" void __sanitizer_start_switch_fiber(void** fakeStackSave, const void* bottom, size_t size);
+extern "C" void __sanitizer_finish_switch_fiber(void* fakeStackSave, const void** bottomOld, size_t* sizeOld);
+#define FIBER_ASAN 1
 #else
 static void __asan_handle_no_return() {}
 #endif
@@ -141,15 +144,40 @@ ISO_LOCAL(mainLimit);
 ISO_LOCAL(mainErr);
 ISO_LOCAL(mainHandler);
 ISO_LOCAL(fibers);
+#if FIBER_ASAN  // ASan is told which stack runs (else an exception unwinding on a fiber's stack looks like an overflow)
+static TLS const void* mainBottom;  // the main stack, as ASan saw it when a fiber was first switched to from it
+static TLS size_t mainSize;
+static TLS bool leftMain;
+ISO_LOCAL(mainBottom);
+ISO_LOCAL(mainSize);
+static void asanArrived(void* fake) {
+  const void* b;
+  size_t n;
+  __sanitizer_finish_switch_fiber(fake, &b, &n);
+  if (leftMain) mainBottom = b, mainSize = n, leftMain = false;
+}
+#endif
 static void switchTo(Fiber* to) {   // from the running context to `to` (null: the main stack)
   Fiber* from = fiberCur;
   if (from) from->err = errJmp, from->handler = vm->handler;
   else fiberMainTop = stackTop, mainLimit = (char*)vm->limit, mainErr = errJmp, mainHandler = vm->handler;
   fiberCur = to, stackTop = to ? to->top : fiberMainTop, vm->limit = to ? to->limit : mainLimit, errJmp = to ? to->err : mainErr;
   vm->handler = to ? to->handler : mainHandler;
+#if FIBER_ASAN
+  void* fake = nullptr;
+  leftMain = !from;
+  __sanitizer_start_switch_fiber(from && from->state == FIB_DONE ? nullptr : &fake, to ? to->stack + (16 << 10) : mainBottom,
+                                 to ? FIBER_STACK - (16 << 10) : mainSize);
+#endif
   fiberSwap(from ? &from->sp : &fiberMainSp, to ? to->sp : fiberMainSp);
+#if FIBER_ASAN
+  asanArrived(fake);
+#endif
 }
 static void fiberStart() {  // the bottom frame of every fiber
+#if FIBER_ASAN
+  asanArrived(nullptr);
+#endif
   Fiber* f = fiberCur;
   jmp_buf jb;
   errJmp = &jb;
