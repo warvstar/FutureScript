@@ -174,6 +174,7 @@ struct Lower {
           if (i.op == ir::BIN && fl == 3 && i.sub <= O_DIV) i.op = ir::FBIN, i.ty = ir::NUM, changed = true;
         }
         if (i.op == ir::BRANCH && i.sub == ir::C_ISNUM && num(i.a)) fold(b, 0), changed = true;
+        else if (i.op == ir::BRANCH && i.sub == ir::C_NONZERO && isConst(i.a)) fold(b, i.a && f.ins[i.a].k ? 0 : 1), changed = true;
       }
     return changed;
   }
@@ -204,7 +205,8 @@ struct Lower {
   }
   struct Facts {
     std::set<std::tuple<int, int, int64_t>> conds;  // (cond, a, k: C_HDR's header bits)
-    std::map<std::pair<int, int64_t>, int> slots;  // (object, slot) -> its value
+    std::map<std::pair<int, int64_t>, int> slots;  // (slots, slot) -> its value
+    std::map<int, int> bases;                      // object -> its slots
   };
   std::tuple<int, int, int64_t> factOf(const Ins& i) {
     if (i.sub == ir::C_HDR) return {i.sub, R(i.a), f.ins[R(i.b)].k};
@@ -231,10 +233,16 @@ struct Lower {
         if (first) { in = std::move(from), first = false; continue; }
         std::erase_if(in.conds, [&](auto& c) { return !from.conds.count(c); });
         std::erase_if(in.slots, [&](auto& e) { auto it = from.slots.find(e.first); return it == from.slots.end() || it->second != e.second; });
+        std::erase_if(in.bases, [&](auto& e) { auto it = from.bases.find(e.first); return it == from.bases.end() || it->second != e.second; });
       }
       for (int u : f.blocks[b].code) {
         if (f.fwd[u] >= 0) continue;
         Ins& i = f.ins[u];
+        if (i.op == ir::SLOTS) {
+          if (auto it = in.bases.find(R(i.a)); it != in.bases.end()) f.fwd[u] = it->second, changed = true;
+          else in.bases[R(i.a)] = u;
+          continue;
+        }
         if (i.op == ir::GETSLOT) {
           auto key = std::pair{R(i.a), i.k};
           if (auto it = in.slots.find(key); it != in.slots.end()) f.fwd[u] = it->second, changed = true;
@@ -252,7 +260,7 @@ struct Lower {
         }
         if (killsFacts(i)) {
           std::erase_if(in.conds, [](auto& c) { return std::get<0>(c) != ir::C_NEBITS; });
-          in.slots.clear();
+          in.slots.clear(), in.bases.clear();
         }
       }
       out[b] = std::move(in), done[b] = 1;
@@ -793,19 +801,23 @@ struct Lower {
       }
       case ir::VMLOAD: { u32 d = dstX(v); E(ldr(d, 28, (u32)i.k)), putX(v, d); return; }
       case ir::VMSTORE: E(str(i.a >= 0 ? getX(i.a, 9) : 31, 28, (u32)i.k)); return;
+      case ir::SLOTS: {
+        if (dead) return;
+        u32 a = getX(i.a, 9), d = dstX(v);
+        E(andaddr(9, a)), E(ldr(d, 9, INST_SLOTS)), putX(v, d);
+        return;
+      }
       case ir::GETSLOT: {
         if (dead) return;
-        u32 a = getX(i.a, 9);
-        E(andaddr(9, a)), E(ldr(10, 9, INST_SLOTS));
-        if (loc[v].k == Loc::D) E(ldrdi(loc[v].n, 10, 8 * (u32)i.k));
-        else { u32 d = dstX(v); E(ldr(d, 10, 8 * (u32)i.k)), putX(v, d); }
+        u32 s = getX(i.a, 10);
+        if (loc[v].k == Loc::D) E(ldrdi(loc[v].n, s, 8 * (u32)i.k));
+        else { u32 d = dstX(v); E(ldr(d, s, 8 * (u32)i.k)), putX(v, d); }
         return;
       }
       case ir::SETSLOT: {
-        u32 a = getX(i.a, 9);
-        E(andaddr(9, a)), E(ldr(10, 9, INST_SLOTS));
-        if (!isConst(i.b) && loc[i.b].k == Loc::D) E(strdi(loc[i.b].n, 10, 8 * (u32)i.k));
-        else E(str(getX(i.b, 11), 10, 8 * (u32)i.k));
+        u32 s = getX(i.a, 10);
+        if (!isConst(i.b) && loc[i.b].k == Loc::D) E(strdi(loc[i.b].n, s, 8 * (u32)i.k));
+        else E(str(getX(i.b, 11), s, 8 * (u32)i.k));
         return;
       }
       case ir::FIELD: field(i); return putX(v, 0);
@@ -1071,7 +1083,7 @@ struct Lower {
 
   void dump() {
     static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "bin", "neg", "not", "addi", "gload", "gstore", "call", "helper", "poll",
-                                  "field", "index", "callw", "construct", "listpush", "typechk", "collect", "numof", "vmload", "vmstore", "getslot", "setslot", "jmp", "branch", "ret"};
+                                  "field", "index", "callw", "construct", "listpush", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "jmp", "branch", "ret"};
     for (int b : order) {
       fprintf(stderr, "b%d [%d..%d] preds", b, bstart[b], bend[b]);
       for (int p : f.blocks[b].preds) fprintf(stderr, " b%d", p);

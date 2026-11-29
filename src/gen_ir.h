@@ -275,6 +275,7 @@ struct Gen : CState {
   // fails resumes pass 2 at this field, generically.
   size_t fieldN = 0;   // field accesses so far in this pass (the index into tier 1's: the same parse)
   bool specStores = false;
+  int specStoreAt = -1;  // the tick after the last store made straight to a slot (no invariants: see invPendingBegin)
   bool fieldCache(int64_t sym, bool set, IC& c) {
     size_t n = fieldN++;
     if (pass != 1 || !speculate || !fieldFeedback || n >= fieldFeedback->size()) return false;
@@ -298,8 +299,9 @@ struct Gen : CState {
       if (set) fail({.sub = ir::C_NOTXN}), specStores = true;
       int h = add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)c.key});
       fail({.sub = ir::C_HDR, .a = o, .b = h});
-      if (set) add({.op = ir::SETSLOT, .a = o, .b = v, .k = slotK});
-      else v = add({.op = ir::GETSLOT, .a = o, .k = slotK}), fail({.sub = ir::C_NEBITS, .a = v, .k = (int64_t)ABSENT});
+      int sl = add({.op = ir::SLOTS, .a = o});
+      if (set) add({.op = ir::SETSLOT, .a = sl, .b = v, .k = slotK}), specStoreAt = seq;
+      else v = add({.op = ir::GETSLOT, .a = sl, .k = slotK}), fail({.sub = ir::C_NEBITS, .a = v, .k = (int64_t)ABSENT});
       return wr(0, v);
     }
     wr(0, add({.op = ir::FIELD, .sub = set, .a = rd(0), .b = set ? rd(2) : -1, .k = sym, .ic = cache(set)}));
@@ -329,7 +331,8 @@ struct Gen : CState {
   // After a store from outside an object: x1 = vm->invObj (whose invariants must hold now), cleared; none: skip
   int invPendingBegin() {
     fn.line = line();
-    int o = add({.op = ir::VMLOAD, .k = EOFF + 32});
+    // (right after a store straight to a slot of a class without invariants, vm->invObj is still 0: the check goes)
+    int o = specStoreAt == seq && pass == 1 ? fn.konst(0) : add({.op = ir::VMLOAD, .k = EOFF + 32});
     wr(1, o);
     int skip = fn.branch({.sub = ir::C_NONZERO, .a = o});
     fn.blocks[fn.cur].cold = true;

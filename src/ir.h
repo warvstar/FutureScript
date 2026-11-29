@@ -38,8 +38,9 @@ enum Op : uint8_t {
   NUMOF,      // a, which a C_ISNUM branch dominating it found to be a number (no code: a number's register)
   VMLOAD,     // the word at x28 + k (the VM block)
   VMSTORE,    // the word at x28 + k = a (-1: zero)
-  GETSLOT,    // slot k of instance a (a C_HDR branch dominating it checked a's class)
-  SETSLOT,    // slot k of instance a = b
+  SLOTS,      // instance a's slots (a raw address; a C_HDR branch dominating it checked a's class)
+  GETSLOT,    // slot k of slots a
+  SETSLOT,    // slot k of slots a = b
   JMP,     // succ[0]
   BRANCH,  // sub: Cond; true: succ[0], false: succ[1]
   RET,     // a
