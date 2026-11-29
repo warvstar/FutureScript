@@ -62,8 +62,8 @@ type Material = {
   checks this with WGSL's own uniformity rules, so the error points at the fut call and the branch that makes it
   non-uniform. Until that check exists, the WGSL compiler's error is mapped back to the fut line (as other WGSL
   compile errors are now).
-- `dpdx`, `dpdy` and `fwidth` (as `math.dpdx(v)` and so on) come with textures. They are fragment-only and follow the
-  same uniformity rule.
+- `dpdx`, `dpdy` and `fwidth` (`math.dpdx(v)` and so on, and `gpuQuad` to run a fragment fn on a quad on the CPU)
+  exist already. They are fragment-only and follow the same uniformity rule.
 
 ## On the CPU
 

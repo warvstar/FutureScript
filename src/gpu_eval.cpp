@@ -13,6 +13,7 @@
 #pragma clang fp contract(off)
 #include "compile.h"
 #include <cmath>
+#include <array>
 #include <cstring>
 
 namespace fmath {
@@ -58,6 +59,15 @@ struct Run {
   Frame* fr = nullptr;
   int depth = 0;
   bool discarded = false;  // a fragment's discard ran: nothing after it matters (a gpu fn changes nothing outside it)
+  // A quad's lane (gpuQuad): one of the 4 pixels a fragment runs beside, (x, y) (x+1, y) (x, y+1) (x+1, y+1). Its
+  // derivatives' arguments go in trace (with each one's node), and the first known.size() have their results there; at
+  // one not known yet, the run stops. A discard makes the lane a helper, which runs on (its neighbours' derivatives read it)
+  // and sets nothing; quiet: a run whose stores don't count either. lane < 0: a pixel alone, whose derivatives are 0.
+  struct Trace { std::vector<int> nodes; std::vector<std::vector<W>> args; };
+  int lane = -1;
+  Trace* trace = nullptr;
+  const std::vector<std::array<std::vector<W>, 4>>* known = nullptr;
+  bool helper = false, quiet = false;
 
   int words(int t) {
     if (isArray(t)) return words(u.arrays[t - ARRAY].elem) * (int)u.arrays[t - ARRAY].n;
@@ -608,6 +618,15 @@ struct Run {
       *out = count(l, resource(l));
       return;
     }
+    if (isDerivative(n.a)) {
+      eval(kid(n, 0), out);
+      if (lane < 0) { memset(out, 0, 4 * k); return; }
+      size_t i = trace->nodes.size();
+      trace->nodes.push_back(int(&n - u.nodes.data())), trace->args.emplace_back(out, out + k);
+      if (i < known->size()) memcpy(out, (*known)[i][lane].data(), 4 * k);
+      else memset(out, 0, 4 * k), discarded = true;  // not known yet: what follows can't be, so this run stops here
+      return;
+    }
     if (n.a == B_UNPACK) {
       W x = evalU(kid(n, 0));
       for (int i = 0; i < 4; i++) out[i] = B((float)((x >> (8 * i)) & 255) / 255.0f);
@@ -667,7 +686,7 @@ struct Run {
         if (stored(kid(n, 0))) {
           std::vector<W> w(words(t.ty));
           eval(kid(n, 1), w.data());
-          store(kid(n, 0), w.data());
+          if (!helper && !quiet) store(kid(n, 0), w.data());
           return NEXT;
         }
         if (t.op == LOCAL) {  // the whole value first, then the slot: the value may read what it replaces (v = vec2f(v.y, v.x))
@@ -725,7 +744,10 @@ struct Run {
         if (n.nk) eval(kid(n, 0), fr->ret);
         return RET;
       case BREAK: return BRK;
-      case DISCARD: discarded = true; return RET;
+      case DISCARD:  // a lane of a quad runs on, as a helper
+        if (lane >= 0) { helper = true; return NEXT; }
+        discarded = true;
+        return RET;
       case CONTINUE: return CONT;
       case SWITCH: {
         W v = evalU(kid(n, 0));
@@ -838,13 +860,10 @@ V valueOf(const Unit& u, Run& r, int t, const W* w) {
 }
 
 // gpu@call(sym, args): the gpu fn sym's unit run on args
-V n_gpuCall(V sym, V args) {
-  std::shared_ptr<const Unit> p = gpuUnitOf((int)num(sym));
-  if (!p) ERR("@gpu %s has no translation: the program's gpu fns failed to compile", symName((int)num(sym)).c_str());
-  const Unit& u = *p;
-  Run r{u};
+// a call's arguments as words (its groups, r's)
+std::vector<W> argsOf(Run& r, const std::vector<V>& a) {
+  const Unit& u = r.u;
   const Fn& fn = u.fns.back();
-  const std::vector<V>& a = as<List>(args)->v();
   std::vector<W> in;
   for (size_t i = 0; i < fn.types.size(); i++) {
     size_t at = in.size();
@@ -857,9 +876,79 @@ V n_gpuCall(V sym, V args) {
     }
     wordsOf(u, r, a[i], fn.types[i], in.data() + at, "argument " + fn.params[i] + " of " + fn.name);
   }
+  return in;
+}
+V n_gpuCall(V sym, V args) {
+  std::shared_ptr<const Unit> p = gpuUnitOf((int)num(sym));
+  if (!p) ERR("@gpu %s has no translation: the program's gpu fns failed to compile", symName((int)num(sym)).c_str());
+  const Unit& u = *p;
+  Run r{u};
+  const Fn& fn = u.fns.back();
+  std::vector<W> in = argsOf(r, as<List>(args)->v());
   std::vector<W> out(std::max(1, r.words(fn.result)));
   r.call((int)u.fns.size() - 1, in.data(), out.data());
   return fn.result == VOID || r.discarded ? NIL : valueOf(u, r, fn.result, out.data());  // (a discarded fragment: nil)
+}
+
+// gpuQuad(f, [args, args, args, args]): the gpu fn f run on a quad of 4 pixels, (x, y) (x+1, y) (x, y+1) (x+1, y+1),
+// each given its arguments, as a GPU runs a fragment: its derivatives (math.dpdx, ...) are the differences between them.
+// Its results, each nil where that pixel discarded. Each lane runs alone, again and again, each run up to the first
+// derivative not yet known, which the 4 lanes' arguments to it then give, until a run knows all of them; WGSL calls derivatives only in
+// uniform control flow, so every lane calls the same ones in the same order. The last run (all known) sets storage.
+V n_gpuQuad(V f, V lanes) {
+  if (!is(f, K::Fn)) ERR("@argument gpuQuad(f, lanes): f is a gpu fn, got %s", typeName(f));
+  std::shared_ptr<const Unit> p = gpuUnitOf(as<::Fn>(f)->name);
+  if (!p) ERR("@argument gpuQuad(): %s is not a gpu fn", symName(as<::Fn>(f)->name).c_str());
+  const Unit& u = *p;
+  const Fn& fn = u.fns.back();
+  if (!is(lanes, K::List) || as<List>(lanes)->size() != 4)
+    ERR("@argument gpuQuad(f, lanes): lanes is a list of 4 pixels' arguments, each a list, got %s", typeName(lanes));
+  for (V a : as<List>(lanes)->v())
+    if (!is(a, K::List) || as<List>(a)->size() != fn.types.size())
+      ERR("@argument gpuQuad(): each lane is a list of %s's %ld arguments, got %s", fn.name.c_str(), (long)fn.types.size(), toStr(a, true).c_str());
+  std::vector<std::array<std::vector<W>, 4>> known;
+  auto where = [&](int x) { return fn.file + ":" + std::to_string(u.nodes[x].line); };
+  for (bool last = false;; ) {
+    Run::Trace traces[4];
+    std::array<V, 4> results{NIL, NIL, NIL, NIL};
+    for (int l = 0; l < 4; l++) {
+      Run r{u};
+      r.lane = l, r.trace = &traces[l], r.known = &known, r.quiet = !last;
+      std::vector<W> in = argsOf(r, as<List>(as<List>(lanes)->v()[l])->v());
+      std::vector<W> out(std::max(1, r.words(fn.result)));
+      r.call((int)u.fns.size() - 1, in.data(), out.data());
+      if (last && fn.result != VOID && !r.helper) results[l] = valueOf(u, r, fn.result, out.data());
+    }
+    size_t i = known.size(), most = 0;
+    for (auto& t : traces) most = std::max(most, t.nodes.size());
+    for (int l = 1; l < 4; l++)  // the lanes agree on the derivatives they've called so far (those known exactly)
+      for (size_t j = 0; j <= i && j < most; j++) {
+        int a = j < traces[0].nodes.size() ? traces[0].nodes[j] : -1, b = j < traces[l].nodes.size() ? traces[l].nodes[j] : -1;
+        if (a != b) {
+          int x = a >= 0 ? a : b;
+          ERR("@gpu %s: the derivative at %s runs in some of a quad's pixels and not others (WGSL calls derivatives only in uniform control flow)", fn.name.c_str(), where(x).c_str());
+        }
+      }
+    if (last) {
+      List* l = make<List>();
+      volatile V keep = box(l);
+      (void)keep;
+      for (V v : results) l->v().push_back(v);
+      return box(l);
+    }
+    if (most <= i) { last = true; continue; }  // every derivative this run called was known: once more, for real
+    const Node& n = u.nodes[traces[0].nodes[i]];
+    int k = (int)traces[0].args[i].size(), op = n.a, how = n.b;
+    auto d = [&](int l, int c, bool y) {  // dpdx or dpdy of component c at lane l
+      int a = y ? (how == 2 ? 0 : l & 1) : (how == 2 ? 0 : l & 2), b = y ? a + 2 : a + 1;
+      return F(traces[b].args[i][c]) - F(traces[a].args[i][c]);
+    };
+    std::array<std::vector<W>, 4> got;
+    for (int l = 0; l < 4; l++)
+      for (int c = 0; c < k; c++)
+        got[l].push_back(B(op == B_DPDX ? d(l, c, false) : op == B_DPDY ? d(l, c, true) : std::fabs(d(l, c, false)) + std::fabs(d(l, c, true))));
+    known.push_back(got);
+  }
 }
 
 // gpuPack(f, "G.r", value): the bytes a GPU reads for resource r of group type G (a type of f's file, or one it
@@ -932,4 +1021,7 @@ V n_gpuUnpack(V f, V name, V buf) {
 }  // namespace
 }  // namespace gpu
 
-void gpuEvalInit() { native<gpu::n_gpuCall>("gpu@call"), native<gpu::n_gpuPack>("gpuPack"), native<gpu::n_gpuUnpack>("gpuUnpack"); }
+void gpuEvalInit() {
+  native<gpu::n_gpuCall>("gpu@call"), native<gpu::n_gpuPack>("gpuPack"), native<gpu::n_gpuUnpack>("gpuUnpack");
+  native<gpu::n_gpuQuad>("gpuQuad");
+}

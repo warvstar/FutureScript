@@ -90,3 +90,19 @@ pub fn round(n: num): num !
 pub fn isNaN(n: num): bool ! {
   return n != n
 }
+
+// How fast v (a number or a vector) changes from one pixel to the next: across (dpdx), down (dpdy), and
+// abs(dpdx(v)) + abs(dpdy(v)) (fwidth), as WGSL's. These are a gpu fragment fn's: the GPU runs it on quads of 4
+// pixels and compares them; gpuQuad(f, lanes) runs one so on the CPU. Fine: each pixel's own row or column of the quad,
+// the same on the CPU and the GPU. Coarse: the CPU's is the quad's first row's or column's, and a GPU's that or Fine
+// (WebGPU lets it choose); plain: either, as the GPU likes (the CPU's is Fine). Anywhere else (fut, or a gpu fn run one
+// pixel at a time) there is no next pixel, and v doesn't change: 0.
+pub fn dpdx(v) ! { return v * 0 }
+pub fn dpdy(v) ! { return v * 0 }
+pub fn fwidth(v) ! { return v * 0 }
+pub fn dpdxFine(v) ! { return v * 0 }
+pub fn dpdyFine(v) ! { return v * 0 }
+pub fn fwidthFine(v) ! { return v * 0 }
+pub fn dpdxCoarse(v) ! { return v * 0 }
+pub fn dpdyCoarse(v) ! { return v * 0 }
+pub fn fwidthCoarse(v) ! { return v * 0 }

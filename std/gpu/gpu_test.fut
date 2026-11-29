@@ -412,6 +412,38 @@ test "const parameters: a pipeline for each set of values, as the CPU runs them"
   expect w.lines.len() == w.wgsl.split("\n").len() - 1 && w.lines[w.lines.len() - 2] == nil  // (its wrapper's)
 }
 
+// Derivatives: the GPU's quads of 4 pixels, and gpuQuad's on the CPU, compute the same. Fine ones are exact; a coarse
+// one is the quad's first row's or column's, or (WebGPU lets it be) the fine one.
+type Full = {position: vec4f, k: num}
+gpu vertex fn fullVs(v: VertexIn): Full {
+  var pts = [vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3)]
+  return {position: vec4f(pts[v.index], 0, 1), k: 0.5}
+}
+gpu fragment fn slopeFs(o: Full, f: FragmentIn): vec4f {
+  var v = f.coord.x * f.coord.y / 256
+  if f.coord.x > 61 { discard }  // the quad at 60 still has its derivatives, from its helpers
+  return vec4f(math.dpdxFine(v), math.dpdyFine(v), math.fwidthFine(v) * o.k, math.dpdxCoarse(v))
+}
+
+test "derivatives: a fragment's from its quad of pixels, on the GPU as on the CPU" {
+  g.frame(0).draw(g.render({vertex: fullVs, fragment: slopeFs}), nil, 3)
+  var px = g.pixels()
+  var bad = []
+  for q in [[10, 20], [32, 40], [0, 62], [60, 6]] {
+    var lanes = []
+    for i in 0..4 { lanes.push([{position: vec4f(0), k: 0.5}, {coord: vec4f(q[0] + i % 2 + 0.5, q[1] + floor(i / 2) + 0.5, 0, 1), front: true}]) }
+    var cpu = gpuQuad(slopeFs, lanes)
+    for i in 0..4 {
+      var at = ((q[1] + floor(i / 2)) * 64 + q[0] + i % 2) * 4
+      var c = cpu[i] == nil ? vec4f(0, 0, 0, 1) : cpu[i]
+      for j in 0..3 { if px[at + j] != math.round(c[j] * 255) { bad.push("{q} {i} {j}: {px[at + j]}, {c[j] * 255}") } }
+      if cpu[i] != nil && px[at + 3] != math.round(c[3] * 255) && px[at + 3] != math.round(c[0] * 255) { bad.push("{q} {i} coarse: {px[at + 3]}") }
+    }
+    expect (q[0] == 60) == (cpu[1] == nil && cpu[3] == nil)
+  }
+  expect bad == []
+}
+
 test "map and paint say what is wrong with a gpu fn's shape or args" {
   expect err(fn() { g.map(bands, f32s(4), []) }).has("bands takes and returns num, vec2f or vec4f")
   expect err(fn() { g.map(scale, f32s(4), [1]) }).has("scale takes 2 args after its first parameter, got 1")

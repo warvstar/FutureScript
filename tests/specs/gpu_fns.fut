@@ -636,3 +636,36 @@ test "wgsl([f, g]): several gpu fns in one shader, what they share declared once
   expect w.wgsl.find("struct Light") < w.wgsl.find("fn ")  // structs and consts first
   expect err(fn() { wgsl([glowOf, 3]) }).has("expects a gpu fn, or a list of them")
 }
+
+// Derivatives: how a fragment's value changes to the next pixel, from the quad of 4 pixels the GPU runs it on
+// (gpuQuad(f, lanes) on the CPU: (x, y), (x+1, y), (x, y+1), (x+1, y+1)). A pixel that discards still runs, as a helper,
+// for its neighbours' derivatives.
+type Ramp = {position: vec4f, t: num}
+gpu fragment fn rampFs(r: Ramp, f: FragmentIn): vec4f {
+  var v = f.coord.x * f.coord.y
+  if r.t > 1 { discard }
+  return vec4f(math.dpdxFine(v), math.dpdyFine(v), math.fwidthCoarse(v), math.dpdx(r.t))
+}
+gpu fragment fn splitFs(r: Ramp): vec4f {
+  if r.t > 0.5 { return vec4f(math.dpdy(r.t)) }
+  return vec4f(0)
+}
+gpu fn slope(x: num): num { return math.fwidth(x * x) }
+
+test "derivatives: a fragment's, from its quad of pixels; elsewhere 0" {
+  var lane = fn(x, y, t) { return [{position: vec4f(0), t: t}, {coord: vec4f(x + 0.5, y + 0.5, 0, 1), front: true}] }
+  var q = gpuQuad(rampFs, [lane(4, 2, 0), lane(5, 2, 0.25), lane(4, 3, 2), lane(5, 3, 0.5)])
+  expect q[0] == vec4f(2.5, 4.5, 7, 0.25) && q[1] == vec4f(2.5, 5.5, 7, 0.25) && q[3] == vec4f(3.5, 5.5, 7, -1.5)
+  expect q[2] == nil  // discarded: a helper, whose t still counts for q[3]'s dpdx
+  expect rampFs({position: vec4f(0), t: 0}, {coord: vec4f(4.5, 2.5, 0, 1), front: true}) == vec4f(0)  // a pixel alone
+  expect slope(3) == 0 && math.dpdx(vec2f(1, 2)) == vec2f(0) && math.fwidth(5) == 0
+  var at = fn(t) { return [{position: vec4f(0), t: t}] }
+  var even = gpuQuad(splitFs, [at(1), at(1), at(3), at(3)])
+  expect even[0] == vec4f(2) && even[3] == vec4f(2)
+  expect err(fn() { gpuQuad(splitFs, [at(0), at(1), at(0), at(1)]) }).has("the derivative at ") && err(fn() { gpuQuad(splitFs, [at(0), at(1), at(0), at(1)]) }).has("runs in some of a quad's pixels and not others")
+  expect err(fn() { gpuQuad(splitFs, [at(0)]) }).has("lanes is a list of 4 pixels' arguments")
+  expect err(fn() { gpuQuad(splitFs, [at(0), at(0), at(0), lane(0, 0, 0)]) }).has("each lane is a list of splitFs's 1 arguments")
+  var w = wgsl(rampFs).wgsl
+  expect w.has("dpdxFine(") && w.has("fwidthCoarse(") && w.has("dpdx(")
+  expect compileErr("import \"std/math\" as math\ngpu compute(64) fn f(c: ComputeIn) \{ var k = math.fwidth(c.x * 1.5) }").has("math.fwidth() is a fragment's (it compares neighbouring pixels): this is a gpu compute fn")
+}

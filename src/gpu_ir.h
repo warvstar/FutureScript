@@ -59,7 +59,9 @@ enum Builtin : int {
   B_VEC, B_MAT, B_UNPACK, B_SQRT, B_FLOOR, B_TRUNC, B_POW, B_MIX, B_SMOOTHSTEP,
   B_ACOS, B_ASIN, B_ATAN, B_ATAN2, B_CEIL, B_COS, B_EXP, B_LOG, B_LOG2, B_SIN, B_TAN, B_ABS, B_MIN, B_MAX, B_CLAMP,
   B_SIGN, B_FRACT, B_LENGTH,  // B_LENGTH: a storage list's length (WGSL's arrayLength)
+  B_DPDX, B_DPDY, B_FWIDTH,   // a fragment's derivatives; b: 0 as the GPU likes, 1 fine, 2 coarse (s: dpdxFine, ...)
 };
+inline bool isDerivative(int b) { return b >= B_DPDX && b <= B_FWIDTH; }
 
 struct Node {
   uint8_t op = 0;

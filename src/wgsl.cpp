@@ -1013,6 +1013,15 @@ struct Tr {
             }
             return builtin(B_SMOOTHSTEP, "smoothstep", F32, xs);
           }
+          for (int d = 0; d < 9; d++) {  // dpdx dpdy fwidth, each plain, Fine and Coarse: a fragment's derivatives
+            std::string dn = std::string(d / 3 == 0 ? "dpdx" : d / 3 == 1 ? "dpdy" : "fwidth") + (d % 3 == 1 ? "Fine" : d % 3 == 2 ? "Coarse" : "");
+            if (fn != dn) continue;
+            if (sh.stage == GPU_VERTEX || sh.stage == GPU_COMPUTE)
+              fail(f, "math." + fn + "() is a fragment's (it compares neighbouring pixels): this is a gpu " + (sh.stage == GPU_VERTEX ? "vertex" : "compute") + " fn");
+            arity(f, fn, a.size(), 1);
+            auto [xs, ty] = numeric(fn, a);
+            return {sh.node(BUILTIN, ty, xs, ln(), B_DPDX + d / 3, d % 3, 0, fn), ty};
+          }
           for (size_t i = 0; i < sizeof MATH / sizeof *MATH; i++)
             if (fn == MATH[i]) {
               arity(f, fn, a.size(), (size_t)MATH_ARITY[i]);
@@ -1020,7 +1029,7 @@ struct Tr {
               return builtin(MATH_OP[i], fn, ty, xs);
             }
         }
-        fail(f, "a gpu fn calls std/math's " + std::string("acos asin atan atan2 ceil cos exp log log2 pow sin tan trunc abs min max clamp sign fract mix smoothstep") +
+        fail(f, "a gpu fn calls std/math's " + std::string("acos asin atan atan2 ceil cos exp log log2 pow sin tan trunc abs min max clamp sign fract mix smoothstep, and in a fragment's dpdx dpdy fwidth (each also Fine and Coarse)") +
                     " and reads math.pi and math.e, not " + *m + "." + fn);
       }
     }
@@ -1567,7 +1576,7 @@ void folds(Unit& u) {
       case NEG: r = all(0) && n.ty == F32; break;
       case BIN: r = all(0) && f32s() && (n.ty == F32 || (n.ty == BOOL && n.a != T_AND && n.a != T_OR)); break;
       case SELECT: r = all(0) && n.ty == F32; break;
-      case BUILTIN: r = all(0) && n.ty == F32 && f32s() && n.a != B_VEC && n.a != B_MAT && n.a != B_UNPACK; break;
+      case BUILTIN: r = all(0) && n.ty == F32 && f32s() && n.a != B_VEC && n.a != B_MAT && n.a != B_UNPACK && !isDerivative(n.a); break;
       default: all(0);
     }
     return u.folds[x] = r;
