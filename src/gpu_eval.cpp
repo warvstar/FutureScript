@@ -1,11 +1,12 @@
-// A gpu fn on the CPU: its unit (gpu_ir.h) run as the GPU runs its WGSL, in f32 and u32. Each + - * / rounds to f32 as
-// the GPU's does, u32 arithmetic wraps past 2^32, and u32() of an f32 drops its fraction and stays within 0 .. 2^32 - 1,
+// A gpu fn on the CPU: its unit (gpu_ir.h) run as the GPU runs its WGSL, in f32, u32 and i32. Each + - * / rounds to f32
+// as the GPU's does, u32 and i32 arithmetic wraps, and u32() or i32() of an f32 drops its fraction and stays in range,
 // so a gpu fn computes the same bits on both wherever WGSL fixes them. WGSL leaves some results to the GPU: / and
 // sqrt within a few ulps, and sin, exp, pow and the rest (computed here as std/math's, rounded to f32) within its own
 // bounds; there the two agree that closely rather than exactly.
 //
 // A gpu fn's compiled body calls gpu@call(its symbol, [its arguments]) (compile.cpp), which runs it here. Values are
-// 32-bit words: a number, a u32 or a bool one, a vector one per component, a matrix its columns, a struct its fields.
+// 32-bit words: a number, a u32, an i32 or a bool one, a vector one per component, a matrix its columns, a struct its
+// fields, a list its elements.
 #pragma clang fp contract(off)
 #include "compile.h"
 #include <cmath>
@@ -29,6 +30,12 @@ double litD(double n) {  // a literal as its WGSL reads it: written to 9 digits 
 float lit(double n) { return (float)litD(n); }  // and as an f32
 // WGSL's pow(x, y) is exp2(y * log2(x)): with x < 0 (or 0 and y <= 0) there is no result, and GPUs give NaN
 double pow(double x, double y) { return x < 0 || (x == 0 && y <= 0) ? NAN : fmath::pow(x, y); }
+W toI32(float f) {  // WGSL's i32(f): toward zero, within -2^31 .. the largest f32 below 2^31
+  if (f != f) return 0;
+  if (f <= -2147483648.0f) return 0x80000000u;
+  if (f >= 2147483520.0f) return 2147483520u;
+  return (W)(int32_t)f;
+}
 W toU32(float f) {  // WGSL's u32(f): toward zero, within 0 .. the largest f32 below 2^32
   if (!(f > 0)) return 0;
   if (f >= 4294967040.0f) return 4294967040u;
@@ -44,6 +51,7 @@ struct Run {
   int depth = 0;
 
   int words(int t) {
+    if (isArray(t)) return words(u.arrays[t - ARRAY].elem) * (int)u.arrays[t - ARRAY].n;
     if (t >= STRUCT) {
       int n = 0;
       for (auto& [_, ft] : u.structs[t - STRUCT].fields) n += words(ft);
@@ -73,11 +81,11 @@ struct Run {
     const Node& n = at(x);
     if (n.op != LIT && u.folds[x]) { *out = n.ty == BOOL ? (W)(fold(x) != 0) : B((float)fold(x)); return; }
     switch (n.op) {
-      case LIT: *out = n.ty == BOOL || n.ty == U32 ? (W)n.n : B(lit(n.n)); return;
+      case LIT: *out = n.ty == BOOL || isInt(n.ty) ? (W)(int64_t)n.n : B(lit(n.n)); return;
       case LOCAL: memcpy(out, fr->w.data() + (*fr->at)[n.a], 4 * words(n.ty)); return;
       case GVAR: {  // a gpu var that is a number (a table is read by INDEX)
         const Table& t = u.tables[n.a];
-        *out = t.elem == U32 ? (W)t.vals[0] : B(lit(t.vals[0]));
+        *out = isInt(t.elem) ? (W)(int64_t)t.vals[0] : B(lit(t.vals[0]));
         return;
       }
       case INDEX: return index(n, out);
@@ -101,15 +109,18 @@ struct Run {
       case NEG: {
         int k = words(n.ty);
         eval(kid(n, 0), out);
-        for (int i = 0; i < k; i++) out[i] = B(-F(out[i]));
+        for (int i = 0; i < k; i++) out[i] = n.ty == I32 ? 0u - out[i] : B(-F(out[i]));  // (an i32 wraps)
         return;
       }
       case NOT: *out = !evalU(kid(n, 0)); return;
       case BIN: return binary(n, out);
       case SELECT: return eval(kid(n, evalU(kid(n, 0)) ? 1 : 2), out);
-      case CONV: {
+      case CONV: {  // between f32 and u32 or i32 as WGSL converts; between u32 and i32, the same bits
         W w = evalU(kid(n, 0));
-        *out = n.ty == U32 ? toU32(F(w)) : B((float)w);
+        int from = at(kid(n, 0)).ty;
+        if (n.ty == F32) *out = B(from == I32 ? (float)(int32_t)w : (float)w);
+        else if (from != F32) *out = w;
+        else *out = n.ty == U32 ? toU32(F(w)) : toI32(F(w));
         return;
       }
       case CALL: {
@@ -123,6 +134,12 @@ struct Run {
         return call(n.a, args.data(), out);
       }
       case BUILTIN: return builtin(n, out);
+      case ARRAY_: {
+        if (!n.nk) { memset(out, 0, 4 * words(n.ty)); return; }
+        int k = words(u.arrays[n.ty - ARRAY].elem);
+        for (int i = 0; i < n.nk; i++) eval(kid(n, i), out + i * k);
+        return;
+      }
       case STRUCT_: {
         int o = 0;
         for (int i = 0; i < n.nk; i++) eval(kid(n, i), out + o), o += words(u.structs[n.a].fields[i].second);
@@ -196,10 +213,15 @@ struct Run {
     if (at(kid(n, 0)).ty == TABLE) {
       size_t flat = 0;
       const Table& t = u.tables[tableAt(n, flat)];
-      *out = t.elem == U32 ? (W)t.vals[flat] : B(lit(t.vals[flat]));
+      *out = isInt(t.elem) ? (W)(int64_t)t.vals[flat] : B(lit(t.vals[flat]));
       return;
     }
     const Node& b = at(kid(n, 0));
+    if (isArray(b.ty)) {  // a local list's element, read where it is
+      W* e = element(n);
+      memcpy(out, e, 4 * words(n.ty));
+      return;
+    }
     W v[16];
     eval(kid(n, 0), v);
     W i = evalU(kid(n, 1));
@@ -207,6 +229,13 @@ struct Run {
     if (i >= (W)k) fail(n, isMat(b.ty) ? "index %ld of a matrix of %ld columns" : "index %ld of a vector of %ld", (long)i, (long)k);
     if (isMat(b.ty)) memcpy(out, v + i * k, 4 * k);
     else *out = v[i];
+  }
+  W* element(const Node& n) {  // n: a local list (a LOCAL) indexed
+    const Node& b = at(kid(n, 0));
+    const Array& a = u.arrays[b.ty - ARRAY];
+    W i = evalU(kid(n, 1));
+    if (i >= a.n) fail(n, "index %ld of a list of %ld", (long)i, (long)a.n);
+    return slot(b.a) + i * words(a.elem);
   }
   int tableAt(const Node& n, size_t& flat) {  // n indexes a table, or a table's list: which table, and where in its numbers
     const Node& b = at(kid(n, 0));
@@ -269,10 +298,17 @@ struct Run {
     eval(kid(n, 0), a), eval(kid(n, 1), b);
     if (n.ty == BOOL) {  // a comparison
       bool lt, eq;
-      if (l.ty == F32) lt = F(a[0]) < F(b[0]), eq = F(a[0]) == F(b[0]);
-      else lt = a[0] < b[0], eq = a[0] == b[0];
-      bool ge = l.ty == F32 ? F(a[0]) >= F(b[0]) : a[0] >= b[0], gt = l.ty == F32 ? F(a[0]) > F(b[0]) : a[0] > b[0];
-      bool le = l.ty == F32 ? F(a[0]) <= F(b[0]) : a[0] <= b[0];
+      bool ge, gt, le;
+      if (l.ty == F32) {
+        float x = F(a[0]), y = F(b[0]);
+        lt = x < y, eq = x == y, ge = x >= y, gt = x > y, le = x <= y;
+      } else if (l.ty == I32) {
+        int32_t x = (int32_t)a[0], y = (int32_t)b[0];
+        lt = x < y, eq = x == y, ge = x >= y, gt = x > y, le = x <= y;
+      } else {
+        W x = a[0], y = b[0];
+        lt = x < y, eq = x == y, ge = x >= y, gt = x > y, le = x <= y;
+      }
       *out = op == T_EQ ? eq : op == T_NE ? !eq : op == '<' ? lt : op == T_LE ? le : op == '>' ? gt : ge;
       return;
     }
@@ -287,6 +323,25 @@ struct Run {
         case '^': *out = x ^ y; return;
         case T_SHL: *out = x << (y & 31); return;
         case T_SHR: *out = x >> (y & 31); return;
+      }
+    }
+    if (n.ty == I32) {  // two's complement, wrapping; % floored (fut's), and 0 by 0 (WGSL's)
+      W x = a[0], y = b[0];
+      int32_t sx = (int32_t)x, sy = (int32_t)y;
+      switch (op) {
+        case '+': *out = x + y; return;
+        case '-': *out = x - y; return;
+        case '*': *out = x * y; return;
+        case '%': {
+          int32_t r = sy == 0 || sy == -1 ? 0 : sx % sy;
+          *out = (W)(r != 0 && (r < 0) != (sy < 0) ? r + sy : r);
+          return;
+        }
+        case '&': *out = x & y; return;
+        case '|': *out = x | y; return;
+        case '^': *out = x ^ y; return;
+        case T_SHL: *out = x << (y & 31); return;
+        case T_SHR: *out = (W)(sx >> (y & 31)); return;
       }
     }
     if (isMat(l.ty) || isMat(r.ty)) return matrix(l.ty, r.ty, a, b, out);
@@ -369,6 +424,16 @@ struct Run {
     eval(kid(n, 0), a);
     if (n.nk > 1) eval(kid(n, 1), b);
     if (n.nk > 2) eval(kid(n, 2), c);
+    if (n.ty == I32) {  // abs min max clamp sign of i32s
+      int32_t x = (int32_t)a[0], y = (int32_t)b[0], z = (int32_t)c[0];
+      switch (n.a) {
+        case B_ABS: *out = x < 0 ? 0u - a[0] : a[0]; return;
+        case B_MIN: *out = (W)std::min(x, y); return;
+        case B_MAX: *out = (W)std::max(x, y); return;
+        case B_CLAMP: *out = (W)std::min(std::max(x, y), z); return;
+        case B_SIGN: *out = (W)(x > 0 ? 1 : x < 0 ? -1 : 0); return;
+      }
+    }
     auto arg = [&](const W* w, int i, int which) { return F(words(at(kid(n, which)).ty) == 1 ? w[0] : w[i]); };
     for (int i = 0; i < k; i++) {
       float x = arg(a, i, 0);
@@ -410,7 +475,14 @@ struct Run {
           memcpy(slot(t.a), w, 4 * k);
           return NEXT;
         }
-        const Node& v = at(kid(t, 0));  // the local vector
+        const Node& v = at(kid(t, 0));  // the local vector, or list
+        if (isArray(v.ty)) {
+          int k = words(t.ty);
+          std::vector<W> w(k);
+          eval(kid(n, 1), w.data());
+          memcpy(element(t), w.data(), 4 * k);
+          return NEXT;
+        }
         W c;
         if (t.op == SWIZZLE) {
           const char* p = strchr("xyzw", t.s[0]);
@@ -457,7 +529,7 @@ struct Run {
           const Node& arm = at(kid(n, i));
           if (arm.b < 0) { otherwise = kid(arm, 0); continue; }
           for (int j = 0; j < arm.b; j++)
-            if ((W)u.vals[arm.a + j] == v) return block(kid(arm, 0));
+            if ((W)(int64_t)u.vals[arm.a + j] == v) return block(kid(arm, 0));
         }
         return otherwise >= 0 ? block(otherwise) : NEXT;
       }
@@ -487,11 +559,12 @@ struct Run {
 // ---- between fut's values and words ----
 void wordsOf(const Unit& u, Run& r, V v, int t, W* out, const std::string& what) {
   auto bad = [&](const char* want) { ERR("@argument %s is %s, got %s", what.c_str(), want, typeName(v)); };
-  if (t == F32 || t == U32) {
-    if (!isNum(v)) bad(t == F32 ? "a number" : "a u32");
+  if (t == F32 || isInt(t)) {
+    if (!isNum(v)) bad(t == F32 ? "a number" : t == U32 ? "a u32" : "an i32");
     double d = num(v);
     if (t == U32 && !(d >= 0 && d <= 4294967295.0 && d == std::floor(d))) bad("a u32 (a whole number from 0 to 4294967295)");
-    *out = t == F32 ? B((float)d) : (W)d;
+    if (t == I32 && !(d >= -2147483648.0 && d <= 2147483647.0 && d == std::floor(d))) bad("an i32 (a whole number from -2147483648 to 2147483647)");
+    *out = t == F32 ? B((float)d) : (W)(int64_t)d;
     return;
   }
   if (t == BOOL) {
@@ -528,6 +601,7 @@ void wordsOf(const Unit& u, Run& r, V v, int t, W* out, const std::string& what)
 V valueOf(const Unit& u, Run& r, int t, const W* w) {
   if (t == F32) return box((double)F(*w));
   if (t == U32) return box((double)*w);
+  if (t == I32) return box((double)(int32_t)*w);
   if (t == BOOL) return boxb(*w);
   if (isVec(t)) {
     Buf* b = newBuf('f', size(t));

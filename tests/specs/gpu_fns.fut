@@ -124,7 +124,7 @@ test "u32s and gpu vars: what doesn't mean the same on both is a compile error" 
   expect compileErr("gpu var T = [[1, 2], 3]\ngpu fn f(i: u32): num \{ return T[i][0] }").has("numbers or lists, the same at every depth")
   expect compileErr("gpu var T: list<u32> = [1, 0.5]\ngpu fn f(i: u32): u32 \{ return T[i] }").has("0.5 is not a u32")
   expect compileErr("gpu var T: list<u32> = [1, 2]\ngpu fn f(i: u32): u32 \{ return T }").has("T is a table: index it (T[i])")
-  expect compileErr("gpu var T = [1, 2]\ngpu fn f(i: u32): num \{ return T[i][0] }").has("indexes its gpu vars, vectors and matrices, not f32")
+  expect compileErr("gpu var T = [1, 2]\ngpu fn f(i: u32): num \{ return T[i][0] }").has("indexes its gpu vars, lists, vectors and matrices, not f32")
   expect compileErr("gpu var T = len([1])\ngpu fn f(): num \{ return T }").has("written out")
   expect compileErr("gpu fn f(i: u32): u32 \{ var k = i  k = 0.5  return k }").has("k holds a u32")
   expect compileErr("gpu fn f(i: u32): u32 \{ return -1 }").has("-1.0 is not a u32")
@@ -224,7 +224,7 @@ test "match, vector shorthands, unpack4x8unorm, mix and smoothstep: the same on 
 
 test "match and the shorthands: what doesn't mean the same on both is a compile error" {
   var m = "import \"std/math\" as math\n"
-  expect compileErr("gpu fn f(x: num): num \{ match x \{ 1 \{ return 1 } } return 0 }").has("matches a u32 (WGSL's switch), not f32: declare it u32")
+  expect compileErr("gpu fn f(x: num): num \{ match x \{ 1 \{ return 1 } } return 0 }").has("matches a u32 or an i32 (WGSL's switch), not f32: declare it u32")
   expect compileErr("gpu fn f(k: u32): num \{ match k \{ 1.5 \{ return 1 } } return 0 }").has("matches whole numbers from 0 to 4294967295")
   expect compileErr("gpu fn f(k: u32): num \{ match k \{ 0..1000 \{ return 1 } } return 0 }").has("at most 256 numbers")
   expect compileErr("gpu fn f(k: u32): num \{ while true \{ match k \{ 1 \{ break } } } return 0 }").has("match arm doesn't break its loop")
@@ -294,6 +294,68 @@ test "gpu fns on the CPU: f32 arithmetic and u32s that wrap" {
   expect compileErr("gpu fn f(x: num): num \{ if x > 0 \{ return 1 } }").has("can reach its end without returning")
   expect compileErr("gpu fn f(x: num): num \{ while true \{ return 1 } }").has("can reach its end without returning")
   expect compileErr("gpu fn f(k: u32): u32 \{ return k << 32 }").has("shifts by 0 to 31, not 32")
+}
+
+// i32: whole numbers from -2^31 to 2^31 - 1, wrapping through + - * and unary -, as WGSL's i32
+gpu fn steps(a: i32, b: i32): i32 { return a - b * 3 }
+gpu fn half(x: num): i32 {
+  var k: i32 = x  // i32(x): toward zero
+  return -k >> 1  // >> keeps the sign
+}
+gpu fn spread(k: i32): num { return math.abs(k) + math.min(k, 2) + math.clamp(k, -1, 1) }
+gpu fn rings(k: i32): num {
+  match k {
+    -1 { return 10 }
+    0, 1 { return 20 }
+    else { return 30 }
+  }
+}
+
+test "i32: signed whole numbers, the same on the CPU as in WGSL" {
+  expect steps(1, 2) == -5 && steps(-2147483648, 1) == 2147483645  // wraps
+  expect half(-7.9) == 3 && half(9.5) == -5
+  expect spread(-4) == 4 - 4 - 1 && spread(5) == 5 + 2 + 1
+  expect rings(-1) == 10 && rings(1) == 20 && rings(7) == 30
+  var w = wgsl(steps).wgsl
+  expect w.has("fn gpu_fns_steps(p_a: i32, p_b: i32) -> i32") && w.has("return (l_a - (l_b * 3i));")
+  expect wgsl(half).wgsl.has("var l_k: i32 = i32(l_x);")
+  expect wgsl(rings).wgsl.has("case -1i:")
+  expect compileErr("gpu fn f(a: i32, b: u32): i32 \{ return a + b }").has("an i32 and a u32 don't mix")
+  expect compileErr("gpu fn f(): i32 \{ var k: i32 = 3000000000; return k }").has("3000000000 is not an i32")
+}
+
+// f32s(n), u32s(n) and i32s(n): a local list of n zeros; [a, b, c]: one of those values (WGSL's array<T, n>)
+gpu fn histogram(x: num): num {
+  var counts = u32s(4)
+  for i in 0..10 {
+    var j: u32 = i * x
+    counts[j % 4] += 1
+  }
+  var weights = [0.5, 1, 2, 4]
+  var s = 0
+  for i in 0..counts.len() { s += counts[i] * weights[i] }
+  return s
+}
+gpu fn pick(i: u32): num {
+  var a = [1, 2, 3]
+  return a[i]
+}
+gpu fn corners(): vec3f {
+  var c = [vec3f(0), vec3f(1, 0, 0), vec3f(0, 1, 0)]
+  c[1] += c[2]
+  return c[1] + c[0]
+}
+
+test "local lists: f32s(n), u32s(n), i32s(n) and [a, b], indexed and set" {
+  expect histogram(1) == 3 * 0.5 + 3 * 1 + 2 * 2 + 2 * 4  // counts [3, 3, 2, 2]
+  expect corners() == vec3f(1, 1, 0)
+  var w = wgsl(histogram).wgsl
+  expect w.has("var l_counts: array<u32, 4> = array<u32, 4>();") && w.has("var l_weights: array<f32, 4> = array<f32, 4>(0.5, 1.0, 2.0, 4.0);")
+  expect compileErr("gpu fn f(): num \{ var a = [1, 2]; var b = a; return b[0] }").has("a is a list: a gpu fn reads its elements (a[i]) and its len(), and doesn't copy, pass or return it")
+  expect compileErr("gpu fn f(): num \{ var a = f32s(0); return a[0] }").has("f32s() in a gpu fn takes how many, a whole number from 1 to 65536")
+  expect compileErr("gpu fn f(): u32 \{ var a: list<u32> = f32s(2); return a[0] }").has("this var is a list<u32>, and f32s() makes f32s")
+  expect compileErr("gpu fn f(): num \{ var a = [vec2f(0)]; a[0].x = 1; return a[0].y }").has("sets a vector's component or a list's whole element")
+  expect pick(2) == 3 && err(fn() { pick(3) }).has("index 3 of a list of 3 (") && err(fn() { pick(3) }).has("gpu_fns.fut:341, in gpu fn pick)")
 }
 
 // v[i] = e sets a local vector's component by index (on the CPU, v becomes a copy with it changed).

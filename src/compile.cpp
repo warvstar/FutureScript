@@ -682,6 +682,11 @@ struct Compiler : Gen, Namespaces {
         d.k = 'w';
         ty.code = typeIntern("w", d);
       }
+      if (symName(prev.sym) == "i32") {  // a whole number -2^31 <= n < 2^31: a gpu fn's i32
+        TypeDesc d;
+        d.k = 'j';
+        ty.code = typeIntern("j", d);
+      }
       for (int n = 2; n <= 4; n++)  // mat2x2f ...: a list of n columns, each a vecNf
         if (symName(prev.sym) == "mat" + std::to_string(n) + "x" + std::to_string(n) + "f") {
           TypeDesc d;
@@ -2337,7 +2342,7 @@ struct Compiler : Gen, Namespaces {
         expr(), st(0, b);
         expect(']');
         int op = cur.t;
-        if (op != '=' && (op < T_ADDEQ || op > T_DIVEQ)) fail("@gpu expected '=': a gpu fn's statement v[i] sets a component (v[i] = e)");
+        if (op != '=' && (op < T_ADDEQ || op > T_DIVEQ)) fail("@gpu expected '=': a gpu fn's statement v[i] sets a vector's component or a list's whole element (v[i] = e)");
         next();
         expr(), st(0, e);
         imm(0, box((double)(op == '=' ? -1 : O_ADD + (op - T_ADDEQ)))), st(0, c);

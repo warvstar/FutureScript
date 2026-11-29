@@ -9,41 +9,45 @@
 
 namespace gpu {
 // A value's type. WHOLE: a whole-number literal, f32 or u32 by where it goes. TABLE: a gpu var list, until indexed.
-// STRUCT + i: the unit's i-th struct.
-enum Ty : int { F32, U32, BOOL, V2, V3, V4, M2, M3, M4, WHOLE, TABLE, VOID, STRUCT = 32 };
+// I32: a signed whole number. STRUCT + i: the unit's i-th struct. ARRAY + i: its i-th array type (a local's).
+enum Ty : int { F32, U32, BOOL, V2, V3, V4, M2, M3, M4, WHOLE, TABLE, VOID, I32, STRUCT = 32, ARRAY = 1 << 16 };
+inline bool isStruct(int t) { return t >= STRUCT && t < ARRAY; }
+inline bool isArray(int t) { return t >= ARRAY; }
 inline bool isVec(int t) { return t >= V2 && t <= V4; }
 inline bool isMat(int t) { return t >= M2 && t <= M4; }
-inline bool isScalar(int t) { return t == F32 || t == U32 || t == WHOLE; }
+inline bool isScalar(int t) { return t == F32 || t == U32 || t == I32 || t == WHOLE; }
+inline bool isInt(int t) { return t == U32 || t == I32; }
 inline int size(int t) { return isVec(t) ? t - V2 + 2 : t - M2 + 2; }  // a vector's components, a matrix's columns
 
 enum Op : uint8_t {
   // expressions
-  LIT,      // n, of type ty (F32 U32 BOOL WHOLE); a: 1 if written in parentheses (a negated literal)
+  LIT,      // n, of type ty (F32 U32 I32 BOOL WHOLE); a: 1 if written in parentheses (a negated literal)
   LOCAL,    // a: its slot
   GVAR,     // a: the unit's table; ty TABLE until indexed, or its number's type
-  INDEX,    // kids: base, index (a table's, a vector's component, a matrix's column)
+  INDEX,    // kids: base, index (a table's, a local array's element, a vector's component, a matrix's column)
   FIELD,    // kids: a struct; a: the field; s: its name
   SWIZZLE,  // kids: a vector; s: the components as written (x y z w or r g b a)
   METHOD,   // s: length normalize dot cross distance; kids: the vector, then its argument if any
   NEG,      // kids: a number or a vector
   NOT,      // kids: a bool
-  BIN,      // a: the operator's token; s: its text; kids: l, r (converted already); b: 1 for f32 % (floored)
+  BIN,      // a: the operator's token; s: its text; kids: l, r (converted already); b: 1 for f32 or i32 % (floored)
   SELECT,   // kids: the condition, the value if true, the value if false
-  CONV,     // to ty (F32 or U32); kids: the value
+  CONV,     // to ty (F32, U32 or I32); kids: the value (between u32 and i32: the same bits)
   CALL,     // s: the callee's WGSL name; a: its fn in the unit; kids: the arguments
   BUILTIN,  // s: the WGSL function; a: a Builtin; kids: the arguments
   STRUCT_,  // a: the struct; kids: its fields, in order
+  ARRAY_,   // of type ty (an array); kids: its elements, or none for zeros
   // statements
   BLOCK,     // kids: its statements
   VAR,       // a: the slot; ty its type; kids: its value
-  ASSIGN,    // kids: the target (LOCAL, SWIZZLE of one component of a LOCAL, INDEX of a LOCAL), the value
+  ASSIGN,    // kids: the target (LOCAL, SWIZZLE of one component of a LOCAL, INDEX of a LOCAL vector or array), the value
   IF,        // kids: cond, block, (cond, block)..., then the else block if b
   WHILE,     // kids: cond, block
   FOR,       // a: the slot of i; b: its end's temporary (t_b); kids: from, to, block
   RETURN,    // kids: the value, if any
   BREAK,
   CONTINUE,
-  SWITCH,    // kids: the value, then its arms; b: 1 if one is the else arm
+  SWITCH,    // kids: the value (u32 or i32), then its arms; b: 1 if one is the else arm
   ARM,       // kids: its block; a, b: its cases, vals[a .. a + b) (b < 0: the else arm)
 };
 
@@ -63,6 +67,7 @@ struct Node {
   std::string s;
 };
 struct Struct { std::string name; std::vector<std::pair<std::string, int>> fields; };
+struct Array { int elem; uint32_t n; std::string name; };  // name: its WGSL type, array<elem, n>
 struct Table { std::string name, id; int elem = F32; std::vector<uint32_t> dims; std::vector<double> vals; };  // id: its WGSL name
 struct Slot { std::string name; int ty; };  // a parameter or local: name is its WGSL name (l_x)
 struct Fn {
@@ -78,6 +83,7 @@ struct Unit {
   std::vector<int> kids;
   std::vector<double> vals;
   std::vector<Struct> structs;  // in the order WGSL declares them (one after those it holds)
+  std::vector<Array> arrays;
   std::vector<Table> tables;    // as first used
   std::vector<Fn> fns;          // a callee before its callers; the last is the gpu fn itself
   std::vector<uint8_t> folds;   // each node: 1 if it is f32 literals alone, which WGSL computes as abstract floats

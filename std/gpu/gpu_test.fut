@@ -140,6 +140,36 @@ gpu fn sorted(x: num): num {  // match (a switch), vector shorthands, unpack4x8u
   return vec3f(r, 1).x + r.y
 }
 
+gpu var OFFS: list<i32> = [-3, 4]
+gpu fn ints(x: num): num {  // i32s: floored %, >> keeping the sign, i32 abs/min/clamp/sign, & |, match and a table
+  var k: i32 = x - 8
+  var a = k % 3
+  var b = (k * -7) >> 1
+  var c = math.abs(k) + math.min(k, -2) + math.clamp(k, -3, 3) + math.sign(k)
+  var d = (k & 5) | 2
+  var e = 0
+  match k {
+    -8, -7 { e = 1 }
+    0 { e = 2 }
+    else { e = 3 }
+  }
+  return a + b * 10 + c * 100 + d * 1000 + OFFS[1] * k + e * 10000
+}
+
+gpu fn sieve(x: num): num {  // local lists: of zeros, of numbers and of structs, read and set by index
+  var hits = i32s(8)
+  var steps: list<Spin> = [{p: vec3f(1, 0, 0), w: 2}, {p: vec3f(0, 1, 0), w: -1}]
+  var k: u32 = x
+  for i in 0..hits.len() {
+    var j: u32 = i
+    hits[(j * k) % 8] += 1
+  }
+  var s = 0
+  for i in 0..8 { s += hits[i] * (i + 1) }
+  steps[1] = {p: steps[0].p * 3, w: steps[1].w + s}
+  return steps[1].p.x + steps[1].w
+}
+
 test "map: a gpu fn over each element, on the GPU, as on the CPU" {
   var xs = f32s([1, 2, 3, 4])
   g.map(scale, xs, [3, 0.5])
@@ -171,6 +201,16 @@ test "map: a gpu fn over each element, on the GPU, as on the CPU" {
   for i in 0..12 { expect math.abs(ks[i] - sorted(i)) < 1e-5 }
   expect sorted(0) == 1 && sorted(2) == 4
   expect math.abs(sorted(9) - (math.smoothstep(0, 20, 9) - 1)) < 1e-6  // r holds f32s
+  var is = f32s(16)
+  for i in 0..16 { is[i] = i }
+  g.map(ints, is, [])
+  for i in 0..16 { expect is[i] == ints(i) }
+  var sv = f32s(8)
+  for i in 0..8 { sv[i] = i }
+  g.map(sieve, sv, [])
+  for i in 0..8 { expect sv[i] == sieve(i) }
+  expect sieve(0) == 3 - 1 + 8 && sieve(1) == 3 - 1 + 36  // all 8 in hits[0]; then one in each
+  expect ints(0) == 1 + 28 * 10 + (8 - 8 - 3 - 1) * 100 + 2 * 1000 - 32 + 10000  // k = -8
 }
 
 test "paint: a gpu fn colors each pixel" {
