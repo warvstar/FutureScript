@@ -59,7 +59,7 @@ test "wgsl(f): its WGSL, with the gpu fns it calls, and its signature" {
   expect w.types == ["vec2f", "f32"]
   expect w.wgsl.has("fn gpu_fns_shade(p_uv: vec2f, p_t: f32) -> vec4f \{")
   expect w.wgsl.has("fn gpu_fns_wave(p_x: f32, p_t: f32) -> f32 \{")
-  expect w.wgsl.has("pow(sin(((l_x * 2.0) + l_t)), 2.0)")                  // ** is pow; numbers are f32
+  expect w.wgsl.has("(sin(((l_x * 2.0) + l_t)) * sin(((l_x * 2.0) + l_t)))")  // x ** 2 is x * x; numbers are f32
   expect w.wgsl.has("select((-l_y), l_y, (l_x > 0.0))")                   // ?: is select
   expect w.wgsl.has("(l_i - 2.0 * floor(l_i / 2.0))")                     // % keeps the divisor's sign, as fut's does
   expect w.wgsl.has("normalize(l_c)") && w.wgsl.has("length(l_c)")       // vector methods are WGSL's builtins
@@ -261,8 +261,39 @@ test "math.fract, floor of a vector and v.distance(w): the same on the CPU as in
   expect wgsl(cellOf).wgsl.has("return fract((floor((l_p * 4.0)) * 0.37));")
   expect vec2f(3, 4).distance(vec2f(0, 0)) == 5 && vec3f(1, 2, 3).distance(vec3f(1, 2, 3)) == 0
   expect err(fn() { vec2f(0, 0).distance(vec3f(0, 0, 0)) }).has("different lengths")
-  expect ripple(vec2f(3, 4), vec2f(0, 0.5)) == math.fract(vec2f(3, 3.5).length() * 2)
+  expect ripple(vec2f(3, 4), vec2f(0, 0.5)) == 0.2195444107055664  // in f32, as the GPU has it (in doubles, 0.2195444572...)
   expect wgsl(ripple).wgsl.has("return fract((distance(l_p, l_center) * 2.0));")
+}
+
+// On the CPU a gpu fn runs as the GPU would: in f32, with u32 + and * that wrap and u32(x) that drops x's fraction.
+gpu fn third(x: num): num { return x / 3 }
+gpu fn wrapped(a: u32, b: u32, x: num): u32 {
+  var k: u32 = x  // u32(x): the fraction dropped
+  return a * b + k
+}
+gpu fn spare(x: num): num { return (x + 100000000) - 100000000 }
+
+gpu fn swap(v: vec2f): vec2f {
+  var p = v
+  p = vec2f(p.y, p.x)  // the whole value, then the assignment, as in WGSL
+  return p
+}
+gpu fn exact(): num { return (16777216 + 1) - 16777216 }  // literals alone: computed in double, as WGSL's abstract floats
+gpu fn exactBy(x: num): num { return (x + 1) - x }
+gpu fn square(x: num, y: num): num { return x ** 2 + x ** y }
+
+test "gpu fns on the CPU: f32 arithmetic and u32s that wrap" {
+  expect third(1) == 0.3333333432674408 && third(1) != 1 / 3
+  expect spare(1) == 0 && spare(8) == 8  // 100000001 rounds to 100000000 in f32
+  expect wrapped(5, 1, 2.75) == 7 && wrapped(65536, 65536, 3.5) == 3 && wrapped(65535, 65537, 1) == 0  // 2^32 wraps to 0
+  expect wgsl(wrapped).wgsl.has("var l_k: u32 = u32(l_x);")
+  expect swap(vec2f(1, 2)) == vec2f(2, 1)
+  expect exact() == 1 && exactBy(16777216) == 0
+  expect square(3, 1) == 12 && square(-3, 2) != square(-3, 2)  // x ** 2 is x * x; x ** y of a negative x is NaN, as GPUs give
+  expect wgsl(square).wgsl.has("return ((l_x * l_x) + pow(l_x, l_y));")
+  expect compileErr("gpu fn f(x: num): num \{ if x > 0 \{ return 1 } }").has("can reach its end without returning")
+  expect compileErr("gpu fn f(x: num): num \{ while true \{ return 1 } }").has("can reach its end without returning")
+  expect compileErr("gpu fn f(k: u32): u32 \{ return k << 32 }").has("shifts by 0 to 31, not 32")
 }
 
 // v[i] = e sets a local vector's component by index (on the CPU, v becomes a copy with it changed).

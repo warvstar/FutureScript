@@ -8,7 +8,9 @@
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <memory>
 #include <unordered_map>
+#include "gpu_ir.h"
 
 struct CompileDiagnostic {
   std::string file, message, code;
@@ -150,6 +152,7 @@ struct GpuInfo {  // name: as fut calls it. decls: each struct, const and fn of 
   std::string wgsl, entry, name, result;
   std::vector<std::string> names, types;
   std::vector<std::pair<std::string, std::string>> decls;
+  std::shared_ptr<const gpu::Unit> unit;  // its typed form, which the CPU runs (gpu_eval.cpp)
 };
 // fail(file, p, line, message) reports what the GPU can't do, and does not return (a compile error)
 struct GpuFile;

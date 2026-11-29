@@ -464,3 +464,18 @@ void fmathInit() {
   native<+[](V x) { return box(std::trunc(NUM(x, "trunc"))); }>("fut@trunc");
 }
 #endif
+
+// The same functions, for the GPU's f32 math on the CPU (gpu_eval.cpp), which rounds their results to f32.
+namespace fmath {
+double sin(double x) { return fsin(x); }
+double cos(double x) { return fcos(x); }
+double tan(double x) { return ftan(x); }
+double asin(double x) { return fasin(x); }
+double acos(double x) { return facos(x); }
+double atan(double x) { return fatan(x); }
+double atan2(double y, double x) { return fatan2(y, x); }
+double exp(double x) { return fexp(x); }
+double log(double x) { return flog(x); }
+double log2(double x) { return flog2(x); }
+double pow(double x, double y) { return fpow(x, y); }
+}  // namespace fmath

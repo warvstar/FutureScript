@@ -1,0 +1,582 @@
+// A gpu fn on the CPU: its unit (gpu_ir.h) run as the GPU runs its WGSL, in f32 and u32. Each + - * / rounds to f32 as
+// the GPU's does, u32 arithmetic wraps past 2^32, and u32() of an f32 drops its fraction and stays within 0 .. 2^32 - 1,
+// so a gpu fn computes the same bits on both wherever WGSL fixes them. WGSL leaves some results to the GPU: / and
+// sqrt within a few ulps, and sin, exp, pow and the rest (computed here as std/math's, rounded to f32) within its own
+// bounds; there the two agree that closely rather than exactly.
+//
+// A gpu fn's compiled body calls gpu@call(its symbol, [its arguments]) (compile.cpp), which runs it here. Values are
+// 32-bit words: a number, a u32 or a bool one, a vector one per component, a matrix its columns, a struct its fields.
+#pragma clang fp contract(off)
+#include "compile.h"
+#include <cmath>
+#include <cstring>
+
+namespace fmath {
+double sin(double), cos(double), tan(double), asin(double), acos(double), atan(double), atan2(double, double);
+double exp(double), log(double), log2(double), pow(double, double);
+}  // namespace fmath
+
+namespace gpu {
+namespace {
+using W = uint32_t;
+float F(W w) { float f; memcpy(&f, &w, 4); return f; }
+W B(float f) { W w; memcpy(&w, &f, 4); return w; }
+double litD(double n) {  // a literal as its WGSL reads it: written to 9 digits (wgsl.cpp)
+  char b[40];
+  snprintf(b, sizeof b, "%.9g", n);
+  return strtod(b, nullptr);
+}
+float lit(double n) { return (float)litD(n); }  // and as an f32
+// WGSL's pow(x, y) is exp2(y * log2(x)): with x < 0 (or 0 and y <= 0) there is no result, and GPUs give NaN
+double pow(double x, double y) { return x < 0 || (x == 0 && y <= 0) ? NAN : fmath::pow(x, y); }
+W toU32(float f) {  // WGSL's u32(f): toward zero, within 0 .. the largest f32 below 2^32
+  if (!(f > 0)) return 0;
+  if (f >= 4294967040.0f) return 4294967040u;
+  return (W)f;
+}
+
+struct Run {
+  const Unit& u;
+  std::vector<std::vector<int>> offsets;  // each fn's slots' words in its frame (and the frame's size last)
+  enum Flow { NEXT, RET, BRK, CONT };
+  struct Frame { const Fn* fn; std::vector<W> w; const std::vector<int>* at; W* ret; };
+  Frame* fr = nullptr;
+  int depth = 0;
+
+  int words(int t) {
+    if (t >= STRUCT) {
+      int n = 0;
+      for (auto& [_, ft] : u.structs[t - STRUCT].fields) n += words(ft);
+      return n;
+    }
+    if (isVec(t)) return size(t);
+    if (isMat(t)) return size(t) * size(t);
+    return t == VOID ? 0 : 1;
+  }
+  int fieldAt(int st, int i) {
+    int n = 0;
+    for (int k = 0; k < i; k++) n += words(u.structs[st].fields[k].second);
+    return n;
+  }
+  const Node& at(int x) { return u.nodes[x]; }
+  int kid(const Node& n, int i) { return u.kid(n, i); }
+  [[noreturn]] void fail(const Node& n, const char* fmt, long a = 0, long b = 0) {
+    char m[256];
+    snprintf(m, sizeof m, fmt, a, b);
+    ERR("@index %s (%s:%d, in gpu fn %s)", m, fr->fn->file.c_str(), n.line, fr->fn->name.c_str());
+  }
+
+  // ---- expressions: x's value into out ----
+  W evalU(int x) { W w; eval(x, &w); return w; }
+  float evalF(int x) { W w; eval(x, &w); return F(w); }
+  void eval(int x, W* out) {
+    const Node& n = at(x);
+    if (n.op != LIT && u.folds[x]) { *out = n.ty == BOOL ? (W)(fold(x) != 0) : B((float)fold(x)); return; }
+    switch (n.op) {
+      case LIT: *out = n.ty == BOOL || n.ty == U32 ? (W)n.n : B(lit(n.n)); return;
+      case LOCAL: memcpy(out, fr->w.data() + (*fr->at)[n.a], 4 * words(n.ty)); return;
+      case GVAR: {  // a gpu var that is a number (a table is read by INDEX)
+        const Table& t = u.tables[n.a];
+        *out = t.elem == U32 ? (W)t.vals[0] : B(lit(t.vals[0]));
+        return;
+      }
+      case INDEX: return index(n, out);
+      case FIELD: {
+        const Node& b = at(kid(n, 0));
+        std::vector<W> s(words(b.ty));
+        eval(kid(n, 0), s.data());
+        memcpy(out, s.data() + fieldAt(b.ty - STRUCT, n.a), 4 * words(n.ty));
+        return;
+      }
+      case SWIZZLE: {
+        W v[4];
+        eval(kid(n, 0), v);
+        for (size_t i = 0; i < n.s.size(); i++) {
+          const char* c = strchr("xyzw", n.s[i]);
+          out[i] = v[c ? c - "xyzw" : strchr("rgba", n.s[i]) - "rgba"];
+        }
+        return;
+      }
+      case METHOD: return method(n, out);
+      case NEG: {
+        int k = words(n.ty);
+        eval(kid(n, 0), out);
+        for (int i = 0; i < k; i++) out[i] = B(-F(out[i]));
+        return;
+      }
+      case NOT: *out = !evalU(kid(n, 0)); return;
+      case BIN: return binary(n, out);
+      case SELECT: return eval(kid(n, evalU(kid(n, 0)) ? 1 : 2), out);
+      case CONV: {
+        W w = evalU(kid(n, 0));
+        *out = n.ty == U32 ? toU32(F(w)) : B((float)w);
+        return;
+      }
+      case CALL: {
+        const Fn& f = u.fns[n.a];
+        std::vector<W> args;
+        for (int i = 0; i < n.nk; i++) {
+          size_t at = args.size();
+          args.resize(at + words(f.types[i]));
+          eval(kid(n, i), args.data() + at);
+        }
+        return call(n.a, args.data(), out);
+      }
+      case BUILTIN: return builtin(n, out);
+      case STRUCT_: {
+        int o = 0;
+        for (int i = 0; i < n.nk; i++) eval(kid(n, i), out + o), o += words(u.structs[n.a].fields[i].second);
+        return;
+      }
+    }
+  }
+  // An expression of f32 literals alone (u.folds) is, in WGSL, of abstract floats: computed in double when the shader is
+  // made, and rounded to f32 once, where it is used.
+  double fold(int x) {
+    const Node& n = at(x);
+    auto k = [&](int i) { return fold(kid(n, i)); };
+    switch (n.op) {
+      case LIT: return n.ty == BOOL ? n.n : litD(n.n);
+      case NEG: return -k(0);
+      case SELECT: return k(0) ? k(1) : k(2);
+      case BIN: {
+        double a = k(0), b = k(1);
+        switch (n.a) {
+          case '+': return a + b;
+          case '-': return a - b;
+          case '*': return a * b;
+          case '/': return a / b;
+          case '%': return n.b ? a - b * std::floor(a / b) : std::fmod(a, b);
+          case T_EQ: return a == b;
+          case T_NE: return a != b;
+          case '<': return a < b;
+          case T_LE: return a <= b;
+          case '>': return a > b;
+          case T_GE: return a >= b;
+        }
+        break;
+      }
+      case BUILTIN: {
+        double a = k(0), b = n.nk > 1 ? k(1) : 0, c = n.nk > 2 ? k(2) : 0;
+        switch (n.a) {
+          case B_SQRT: return std::sqrt(a);
+          case B_FLOOR: return std::floor(a);
+          case B_TRUNC: return std::trunc(a);
+          case B_CEIL: return std::ceil(a);
+          case B_ABS: return std::fabs(a);
+          case B_SIGN: return a > 0 ? 1 : a < 0 ? -1 : 0;
+          case B_FRACT: return a - std::floor(a);
+          case B_ACOS: return fmath::acos(a);
+          case B_ASIN: return fmath::asin(a);
+          case B_ATAN: return fmath::atan(a);
+          case B_COS: return fmath::cos(a);
+          case B_SIN: return fmath::sin(a);
+          case B_TAN: return fmath::tan(a);
+          case B_EXP: return fmath::exp(a);
+          case B_LOG: return fmath::log(a);
+          case B_LOG2: return fmath::log2(a);
+          case B_ATAN2: return fmath::atan2(a, b);
+          case B_POW: return pow(a, b);
+          case B_MIN: return std::fmin(a, b);
+          case B_MAX: return std::fmax(a, b);
+          case B_CLAMP: return std::fmin(std::fmax(a, b), c);
+          case B_MIX: return a * (1 - c) + b * c;
+          case B_SMOOTHSTEP: {
+            double t = std::fmin(std::fmax((c - a) / (b - a), 0.0), 1.0);
+            return t * t * (3 - 2 * t);
+          }
+        }
+        break;
+      }
+    }
+    return 0;  // (wgsl.cpp folds nothing else)
+  }
+  // a table's element, a vector's component or a matrix's column
+  void index(const Node& n, W* out) {
+    if (at(kid(n, 0)).ty == TABLE) {
+      size_t flat = 0;
+      const Table& t = u.tables[tableAt(n, flat)];
+      *out = t.elem == U32 ? (W)t.vals[flat] : B(lit(t.vals[flat]));
+      return;
+    }
+    const Node& b = at(kid(n, 0));
+    W v[16];
+    eval(kid(n, 0), v);
+    W i = evalU(kid(n, 1));
+    int k = size(b.ty);
+    if (i >= (W)k) fail(n, isMat(b.ty) ? "index %ld of a matrix of %ld columns" : "index %ld of a vector of %ld", (long)i, (long)k);
+    if (isMat(b.ty)) memcpy(out, v + i * k, 4 * k);
+    else *out = v[i];
+  }
+  int tableAt(const Node& n, size_t& flat) {  // n indexes a table, or a table's list: which table, and where in its numbers
+    const Node& b = at(kid(n, 0));
+    int t;
+    size_t depth;
+    if (b.op == GVAR) t = b.a, depth = 0, flat = 0;
+    else {
+      t = tableAt(b, flat);
+      depth = 0;
+      for (const Node* x = &b; x->op == INDEX; x = &at(kid(*x, 0))) depth++;
+    }
+    const Table& g = u.tables[t];
+    W i = evalU(kid(n, 1));
+    if (i >= g.dims[depth]) fail(n, "index %ld of a list of %ld (a gpu var's)", (long)i, (long)g.dims[depth]);
+    flat = flat * g.dims[depth] + i;
+    return t;
+  }
+  void method(const Node& n, W* out) {
+    W a[4], b[4];
+    int vt = at(kid(n, 0)).ty, k = size(vt);
+    eval(kid(n, 0), a);
+    if (n.nk > 1) eval(kid(n, 1), b);
+    auto dot = [&](const W* x, const W* y) {
+      float d = F(x[0]) * F(y[0]);
+      for (int i = 1; i < k; i++) d = d + F(x[i]) * F(y[i]);
+      return d;
+    };
+    if (n.s == "dot") { *out = B(dot(a, b)); return; }
+    if (n.s == "length") { *out = B(std::sqrt(dot(a, a))); return; }
+    if (n.s == "distance") {
+      W d[4];
+      for (int i = 0; i < k; i++) d[i] = B(F(a[i]) - F(b[i]));
+      *out = B(std::sqrt(dot(d, d)));
+      return;
+    }
+    if (n.s == "normalize") {
+      float l = std::sqrt(dot(a, a));
+      for (int i = 0; i < k; i++) out[i] = B(F(a[i]) / l);
+      return;
+    }
+    // cross
+    float x0 = F(a[0]), x1 = F(a[1]), x2 = F(a[2]), y0 = F(b[0]), y1 = F(b[1]), y2 = F(b[2]);
+    out[0] = B(x1 * y2 - x2 * y1), out[1] = B(x2 * y0 - x0 * y2), out[2] = B(x0 * y1 - x1 * y0);
+  }
+  static float arith(int op, bool floored, float a, float b) {
+    switch (op) {
+      case '+': return a + b;
+      case '-': return a - b;
+      case '*': return a * b;
+      case '/': return a / b;
+      default: return floored ? a - b * std::floor(a / b) : std::fmod(a, b);
+    }
+  }
+  void binary(const Node& n, W* out) {
+    int op = n.a;
+    const Node &l = at(kid(n, 0)), &r = at(kid(n, 1));
+    if (op == T_AND) { *out = evalU(kid(n, 0)) && evalU(kid(n, 1)); return; }
+    if (op == T_OR) { *out = evalU(kid(n, 0)) || evalU(kid(n, 1)); return; }
+    W a[16], b[16];
+    eval(kid(n, 0), a), eval(kid(n, 1), b);
+    if (n.ty == BOOL) {  // a comparison
+      bool lt, eq;
+      if (l.ty == F32) lt = F(a[0]) < F(b[0]), eq = F(a[0]) == F(b[0]);
+      else lt = a[0] < b[0], eq = a[0] == b[0];
+      bool ge = l.ty == F32 ? F(a[0]) >= F(b[0]) : a[0] >= b[0], gt = l.ty == F32 ? F(a[0]) > F(b[0]) : a[0] > b[0];
+      bool le = l.ty == F32 ? F(a[0]) <= F(b[0]) : a[0] <= b[0];
+      *out = op == T_EQ ? eq : op == T_NE ? !eq : op == '<' ? lt : op == T_LE ? le : op == '>' ? gt : ge;
+      return;
+    }
+    if (n.ty == U32) {
+      W x = a[0], y = b[0];
+      switch (op) {
+        case '+': *out = x + y; return;
+        case '*': *out = x * y; return;
+        case '%': *out = y ? x % y : 0; return;
+        case '&': *out = x & y; return;
+        case '|': *out = x | y; return;
+        case '^': *out = x ^ y; return;
+        case T_SHL: *out = x << (y & 31); return;
+        case T_SHR: *out = x >> (y & 31); return;
+      }
+    }
+    if (isMat(l.ty) || isMat(r.ty)) return matrix(l.ty, r.ty, a, b, out);
+    int k = words(n.ty);
+    bool sa = words(l.ty) == 1, sb = words(r.ty) == 1;
+    for (int i = 0; i < k; i++) out[i] = B(arith(op, n.b, F(a[sa ? 0 : i]), F(b[sb ? 0 : i])));
+  }
+  void matrix(int lt, int rt, const W* a, const W* b, W* out) {  // m * v, v * m, m * m, m * k (columns)
+    if (isMat(lt) && isMat(rt)) {
+      int k = size(lt);
+      for (int c = 0; c < k; c++) mulMV(k, a, b + c * k, out + c * k);
+      return;
+    }
+    if (isMat(lt) && isVec(rt)) return mulMV(size(lt), a, b, out);
+    if (isVec(lt) && isMat(rt)) {
+      int k = size(rt);
+      for (int c = 0; c < k; c++) {
+        float s = F(a[0]) * F(b[c * k]);
+        for (int i = 1; i < k; i++) s = s + F(a[i]) * F(b[c * k + i]);
+        out[c] = B(s);
+      }
+      return;
+    }
+    const W* m = isMat(lt) ? a : b;
+    float s = F(isMat(lt) ? b[0] : a[0]);
+    int k = size(isMat(lt) ? lt : rt);
+    for (int i = 0; i < k * k; i++) out[i] = B(F(m[i]) * s);
+  }
+  static void mulMV(int k, const W* m, const W* v, W* out) {
+    for (int row = 0; row < k; row++) {
+      float s = F(m[row]) * F(v[0]);
+      for (int c = 1; c < k; c++) s = s + F(m[c * k + row]) * F(v[c]);
+      out[row] = B(s);
+    }
+  }
+  static float math1(int b, float x) {
+    switch (b) {
+      case B_SQRT: return std::sqrt(x);
+      case B_FLOOR: return std::floor(x);
+      case B_TRUNC: return std::trunc(x);
+      case B_CEIL: return std::ceil(x);
+      case B_ABS: return std::fabs(x);
+      case B_SIGN: return x > 0 ? 1.0f : x < 0 ? -1.0f : 0.0f;
+      case B_FRACT: return x - std::floor(x);
+      case B_ACOS: return (float)fmath::acos(x);
+      case B_ASIN: return (float)fmath::asin(x);
+      case B_ATAN: return (float)fmath::atan(x);
+      case B_COS: return (float)fmath::cos(x);
+      case B_SIN: return (float)fmath::sin(x);
+      case B_TAN: return (float)fmath::tan(x);
+      case B_EXP: return (float)fmath::exp(x);
+      case B_LOG: return (float)fmath::log(x);
+      case B_LOG2: return (float)fmath::log2(x);
+    }
+    return x;
+  }
+  static float math2(int b, float x, float y) {
+    switch (b) {
+      case B_ATAN2: return (float)fmath::atan2(x, y);
+      case B_POW: return (float)pow(x, y);
+      case B_MIN: return std::fmin(x, y);
+      case B_MAX: return std::fmax(x, y);
+    }
+    return x;
+  }
+  void builtin(const Node& n, W* out) {
+    int k = words(n.ty);
+    if (n.a == B_VEC || n.a == B_MAT) {  // components (or columns) one after another; vecN(x): x in each
+      int o = 0;
+      for (int i = 0; i < n.nk; i++) eval(kid(n, i), out + o), o += words(at(kid(n, i)).ty);
+      for (; o < k; o++) out[o] = out[0];
+      return;
+    }
+    if (n.a == B_UNPACK) {
+      W x = evalU(kid(n, 0));
+      for (int i = 0; i < 4; i++) out[i] = B((float)((x >> (8 * i)) & 255) / 255.0f);
+      return;
+    }
+    W a[4], b[4], c[4];
+    eval(kid(n, 0), a);
+    if (n.nk > 1) eval(kid(n, 1), b);
+    if (n.nk > 2) eval(kid(n, 2), c);
+    auto arg = [&](const W* w, int i, int which) { return F(words(at(kid(n, which)).ty) == 1 ? w[0] : w[i]); };
+    for (int i = 0; i < k; i++) {
+      float x = arg(a, i, 0);
+      switch (n.a) {
+        case B_MIX: { float y = arg(b, i, 1), t = arg(c, i, 2); out[i] = B(x * (1.0f - t) + y * t); break; }
+        case B_SMOOTHSTEP: {
+          float lo = x, hi = arg(b, i, 1), v = arg(c, i, 2);
+          float t = std::fmin(std::fmax((v - lo) / (hi - lo), 0.0f), 1.0f);
+          out[i] = B(t * t * (3.0f - 2.0f * t));
+          break;
+        }
+        case B_CLAMP: out[i] = B(std::fmin(std::fmax(x, arg(b, i, 1)), arg(c, i, 2))); break;
+        case B_ATAN2: case B_POW: case B_MIN: case B_MAX: out[i] = B(math2(n.a, x, arg(b, i, 1))); break;
+        default: out[i] = B(math1(n.a, x));
+      }
+    }
+  }
+
+  // ---- statements ----
+  Flow block(int x) {
+    const Node& b = at(x);
+    for (int i = 0; i < b.nk; i++)
+      if (Flow f = exec(kid(b, i)); f != NEXT) return f;
+    return NEXT;
+  }
+  W* slot(int s) { return fr->w.data() + (*fr->at)[s]; }
+  Flow exec(int x) {
+    const Node& n = at(x);
+    switch (n.op) {
+      case VAR: eval(kid(n, 0), slot(n.a)); return NEXT;
+      case ASSIGN: {
+        const Node& t = at(kid(n, 0));
+        if (t.op == LOCAL) {  // the whole value first, then the slot: the value may read what it replaces (v = vec2f(v.y, v.x))
+          int k = words(t.ty);
+          W tmp[64];
+          std::vector<W> big(k > 64 ? k : 0);
+          W* w = k > 64 ? big.data() : tmp;
+          eval(kid(n, 1), w);
+          memcpy(slot(t.a), w, 4 * k);
+          return NEXT;
+        }
+        const Node& v = at(kid(t, 0));  // the local vector
+        W c;
+        if (t.op == SWIZZLE) {
+          const char* p = strchr("xyzw", t.s[0]);
+          c = W(p - "xyzw");
+        } else {
+          c = evalU(kid(t, 1));
+          if (c >= (W)size(v.ty)) fail(t, "index %ld of a vector of %ld", (long)c, (long)size(v.ty));
+        }
+        W val = evalU(kid(n, 1));
+        slot(v.a)[c] = val;
+        return NEXT;
+      }
+      case IF: {
+        int conds = (n.nk - n.b) / 2;
+        for (int i = 0; i < conds; i++)
+          if (evalU(kid(n, 2 * i))) return block(kid(n, 2 * i + 1));
+        return n.b ? block(kid(n, n.nk - 1)) : NEXT;
+      }
+      case WHILE:
+        while (evalU(kid(n, 0))) {
+          Flow f = block(kid(n, 1));
+          if (f == BRK) break;
+          if (f == RET) return f;
+        }
+        return NEXT;
+      case FOR: {
+        float end = evalF(kid(n, 1));
+        for (*slot(n.a) = B(evalF(kid(n, 0))); F(*slot(n.a)) < end; *slot(n.a) = B(F(*slot(n.a)) + 1.0f)) {
+          Flow f = block(kid(n, 2));
+          if (f == BRK) break;
+          if (f == RET) return f;
+        }
+        return NEXT;
+      }
+      case RETURN:
+        if (n.nk) eval(kid(n, 0), fr->ret);
+        return RET;
+      case BREAK: return BRK;
+      case CONTINUE: return CONT;
+      case SWITCH: {
+        W v = evalU(kid(n, 0));
+        int otherwise = -1;
+        for (int i = 1; i < n.nk; i++) {
+          const Node& arm = at(kid(n, i));
+          if (arm.b < 0) { otherwise = kid(arm, 0); continue; }
+          for (int j = 0; j < arm.b; j++)
+            if ((W)u.vals[arm.a + j] == v) return block(kid(arm, 0));
+        }
+        return otherwise >= 0 ? block(otherwise) : NEXT;
+      }
+    }
+    return NEXT;
+  }
+  void call(int f, const W* args, W* out) {
+    if (offsets.empty()) offsets.resize(u.fns.size());
+    std::vector<int>& at = offsets[f];
+    const Fn& fn = u.fns[f];
+    if (at.empty()) {
+      int o = 0;
+      for (auto& s : fn.slots) at.push_back(o), o += words(s.ty);
+      at.push_back(o);
+    }
+    Frame me{&fn, std::vector<W>(at.back()), &at, out};
+    int argWords = 0;
+    for (int t : fn.types) argWords += words(t);
+    memcpy(me.w.data(), args, 4 * argWords);
+    Frame* outer = fr;
+    fr = &me;
+    block(fn.body);
+    fr = outer;
+  }
+};
+
+// ---- between fut's values and words ----
+void wordsOf(const Unit& u, Run& r, V v, int t, W* out, const std::string& what) {
+  auto bad = [&](const char* want) { ERR("@argument %s is %s, got %s", what.c_str(), want, typeName(v)); };
+  if (t == F32 || t == U32) {
+    if (!isNum(v)) bad(t == F32 ? "a number" : "a u32");
+    double d = num(v);
+    if (t == U32 && !(d >= 0 && d <= 4294967295.0 && d == std::floor(d))) bad("a u32 (a whole number from 0 to 4294967295)");
+    *out = t == F32 ? B((float)d) : (W)d;
+    return;
+  }
+  if (t == BOOL) {
+    if (v != TRUE_ && v != FALSE_) bad("a bool");
+    *out = v == TRUE_;
+    return;
+  }
+  if (isVec(t)) {
+    int k = size(t);
+    if (!is(v, K::Buf) || as<Buf>(v)->et != 'f' || as<Buf>(v)->n != (size_t)k) bad(tyName(u, t));
+    memcpy(out, as<Buf>(v)->p, 4 * k);
+    return;
+  }
+  if (isMat(t)) {
+    int k = size(t);
+    if (!is(v, K::List) || as<List>(v)->v.size() != (size_t)k) bad(tyName(u, t));
+    for (int c = 0; c < k; c++) {
+      V col = as<List>(v)->v[c];
+      if (!is(col, K::Buf) || as<Buf>(col)->et != 'f' || as<Buf>(col)->n != (size_t)k) bad(tyName(u, t));
+      memcpy(out + c * k, as<Buf>(col)->p, 4 * k);
+    }
+    return;
+  }
+  const Struct& st = u.structs[t - STRUCT];
+  int o = 0;
+  for (auto& [name, ft] : st.fields) {
+    V f;
+    bool method = false;
+    if (!fieldOf(v, intern(name), &f, &method) || method) ERR("@argument %s is a %s, which has a field %s: got %s", what.c_str(), st.name.c_str(), name.c_str(), toStr(v, true).c_str());
+    wordsOf(u, r, f, ft, out + o, what + "." + name);
+    o += r.words(ft);
+  }
+}
+V valueOf(const Unit& u, Run& r, int t, const W* w) {
+  if (t == F32) return box((double)F(*w));
+  if (t == U32) return box((double)*w);
+  if (t == BOOL) return boxb(*w);
+  if (isVec(t)) {
+    Buf* b = newBuf('f', size(t));
+    memcpy(b->p, w, 4 * size(t));
+    return box(b);
+  }
+  if (isMat(t)) {
+    int k = size(t);
+    List* l = make<List>();
+    volatile V keep = box(l);
+    (void)keep;
+    for (int c = 0; c < k; c++) {
+      volatile V col = valueOf(u, r, V2 + k - 2, w + c * k);
+      l->v.push_back((V)col);
+    }
+    return box(l);
+  }
+  const Struct& st = u.structs[t - STRUCT];
+  Map* m = make<Map>();
+  volatile V keep = box(m);
+  (void)keep;
+  int o = 0;
+  for (auto& [name, ft] : st.fields) {
+    volatile V f = valueOf(u, r, ft, w + o);
+    mapPut(m, name, (V)f);
+    o += r.words(ft);
+  }
+  return box(m);
+}
+
+// gpu@call(sym, args): the gpu fn sym's unit run on args
+V n_gpuCall(V sym, V args) {
+  std::shared_ptr<const Unit> p = gpuUnitOf((int)num(sym));
+  if (!p) ERR("@gpu %s has no translation: the program's gpu fns failed to compile", symName((int)num(sym)).c_str());
+  const Unit& u = *p;
+  Run r{u};
+  const Fn& fn = u.fns.back();
+  const std::vector<V>& a = as<List>(args)->v;
+  std::vector<W> in;
+  for (size_t i = 0; i < fn.types.size(); i++) {
+    size_t at = in.size();
+    in.resize(at + r.words(fn.types[i]));
+    wordsOf(u, r, a[i], fn.types[i], in.data() + at, "argument " + fn.params[i] + " of " + fn.name);
+  }
+  std::vector<W> out(std::max(1, r.words(fn.result)));
+  r.call((int)u.fns.size() - 1, in.data(), out.data());
+  return fn.result == VOID ? NIL : valueOf(u, r, fn.result, out.data());
+}
+}  // namespace
+}  // namespace gpu
+
+void gpuEvalInit() { native<gpu::n_gpuCall>("gpu@call"); }

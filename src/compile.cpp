@@ -2852,8 +2852,10 @@ struct Compiler : Gen, Namespaces {
     Tier* tier = nullptr;
     std::string tierKey = f.lambda ? "fn@" + std::to_string((uintptr_t)stub) : nm;  // (a lambda's: each compile's its own)
     bool lamTier = f.parVar < 0 && !owner.ends_with(".inv@") && !lx.internal && *textAt == (f.arrow ? '{' : '(');  // (not a contract's)
-    if ((!f.lambda || lamTier) && !f.test && !tiering && !noTier && !editorCheck)
+    bool gpuRun = gpuBody && cls < 0 && !f.lambda && !f.test && !tiering && !nav && !editorCheck;
+    if ((!f.lambda || lamTier) && !f.test && !tiering && !noTier && !editorCheck && !gpuRun)
       hotCounter(tier = tierFor(tierKey), first, homes);
+    if (gpuRun) gpuCall(nm, ptys);
     if (!f.arrow) block();
     else scope([&] { while (!accept('}')) at(T_EOF) ? fail("@syntax expected '}'") : item(Statement, [&] { stmt(); }); });
     if (f.live) f.retNum = false;  // can end without a return: returns nil
@@ -3779,6 +3781,20 @@ struct Compiler : Gen, Namespaces {
     return it->second;
   }
   bool gpuBody = false;                              // compiling a gpu fn: v.x = e makes v a new vector; its result's checks are wgsl.cpp's ([gpu])
+  // A gpu fn runs on the CPU as the GPU runs it, in f32 (gpu_eval.cpp): its code begins `return gpu@call(its symbol,
+  // [its parameters])`, and its body, compiled after that for its checks, never runs.
+  std::deque<std::string> gpuCalls;
+  void gpuCall(const std::string& nm, const std::vector<std::pair<int, Ty>>& ptys) {
+    std::string args;
+    for (auto& [s, ty] : ptys) args += (args.empty() ? "" : ", ") + symName(s);
+    const std::string& src = gpuCalls.emplace_back("return gpu@call(" + std::to_string(intern(nm)) + ", [" + args + "])\n");
+    Lexer outer = lx;
+    Tok c = cur, p = prev;
+    const char* pe = prevEnd;
+    lx = Lexer{src.c_str(), cur.line, true}, next();
+    stmt();
+    lx = outer, cur = c, prev = p, prevEnd = pe;
+  }
   std::vector<GpuDecl> gpuDecls;
   std::vector<std::pair<int, GpuInfo>> gpuInfos;
   void gpuDecl() {  // at `fn`

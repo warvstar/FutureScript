@@ -1,21 +1,19 @@
-// gpu fn: a top-level function compiled for the CPU like any other, and also translated to WGSL, which std/gpu runs on
-// the GPU. The translation re-reads the function's source. It takes the part of fut that means the same on both: f32
-// numbers, u32 whole numbers, bools, vectors (vec2f, vec3f, vec4f), matrices (mat2x2f, mat3x3f, mat4x4f), structs (a
-// `type Name = {field: type, ...}` of the file), locals, if / while / for over a range / match on a u32 (a switch),
-// calls of other gpu fns of its file and of files it imports (x.name), sqrt, floor, int, unpack4x8unorm, std/math's
-// functions (mix and smoothstep too), the vector methods, and gpu vars (constant numbers and tables of them) of its file
-// and its imports. An import's types (x.Name) are structs too. Anything else is a compile error naming what to write instead, so a gpu fn that compiles runs the
-// same on the GPU as on the CPU (up to f32 rounding, and u32 + * << wrapping past 2^32).
+// gpu fn: a top-level function the CPU and the GPU both run. Its source is read here into its typed form (gpu_ir.h),
+// from which come both its WGSL, which std/gpu runs on the GPU, and its run on the CPU (gpu_eval.cpp), in f32 as the
+// GPU computes. The translation takes the part of fut that means the same on both: f32 numbers, u32 whole numbers,
+// bools, vectors (vec2f, vec3f, vec4f), matrices (mat2x2f, mat3x3f, mat4x4f), structs (a `type Name = {field: type,
+// ...}` of the file), locals, if / while / for over a range / match on a u32 (a switch), calls of other gpu fns of its
+// file and of files it imports (x.name), sqrt, floor, int, unpack4x8unorm, std/math's functions (mix and smoothstep
+// too), the vector methods, and gpu vars (constant numbers and tables of them) of its file and its imports. An import's
+// types (x.Name) are structs too. Anything else is a compile error naming what to write instead.
 //
 // Each expression has a type here, as in WGSL. A whole-number literal takes the type of what it meets (2 is 2.0 beside
-// an f32, 2u beside a u32). u32s stay u32 through & | ^ << >> + * %; - / ** and anything mixed with an f32 compute in
-// f32, as fut computes every number. Where a u32 is wanted (a u32 parameter, var, result, bitwise operand or index) an
-// f32 is converted with u32(): on the CPU the same value fails the u32 type check or the bitwise operator unless it is
-// whole, so the two agree wherever both run.
+// an f32, 2u beside a u32). u32s stay u32 through & | ^ << >> + * % (wrapping past 2^32); - / ** and anything mixed
+// with an f32 compute in f32. Where a u32 is wanted (a u32 parameter, var, result, bitwise operand or index) an f32 is
+// converted with u32(), which drops its fraction and stays within 0 .. 2^32 - 1.
 //
-// Vectors, matrices and structs are values on the GPU. On the CPU they are objects, so a gpu fn never changes one in
-// place except v.x = e and v[i] = e on a local vector, which the CPU compiles as v = a copy with that changed (vec@set,
-// vec@at). A file's functions and gpu vars are named stem_name in WGSL (its file's name), so two files' translations go
+// Vectors, matrices and structs are values. A gpu fn changes a vector in place only by v.x = e and v[i] = e on a local
+// one. A file's functions and gpu vars are named stem_name in WGSL (its file's name), so two files' translations go
 // in one shader; structs keep their names, so hand-written WGSL beside them can use them. wgsl([f, g]) joins several
 // translations, declaring once what they share.
 #include "compile.h"
@@ -23,10 +21,13 @@
 #include <map>
 #include <mutex>
 
+namespace gpu {
 namespace {
 const char* const MATH[] = {"acos", "asin", "atan", "atan2", "ceil", "cos", "exp", "log", "log2", "pow", "sin", "tan",
                             "trunc", "abs", "min", "max", "clamp", "sign", "fract"};
 const int MATH_ARITY[] = {1, 1, 1, 2, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 2, 2, 3, 1, 1};
+const Builtin MATH_OP[] = {B_ACOS, B_ASIN, B_ATAN, B_ATAN2, B_CEIL, B_COS, B_EXP, B_LOG, B_LOG2, B_POW, B_SIN, B_TAN,
+                           B_TRUNC, B_ABS, B_MIN, B_MAX, B_CLAMP, B_SIGN, B_FRACT};
 
 std::string lit(double n) {
   char b[40];
@@ -43,34 +44,36 @@ std::string u32Lit(double n) {
   return b;
 }
 
-// A value's type. WHOLE: a whole-number literal, f32 or u32 by where it goes. TABLE: a gpu var list, until indexed.
-// STRUCT + i: the file's i-th struct (GpuCtx::structs).
-enum Ty { F32, U32, BOOL, V2, V3, V4, M2, M3, M4, WHOLE, TABLE, VOID, STRUCT = 32 };
 const char* const TY_NAMES[] = {"f32", "u32", "bool", "vec2f", "vec3f", "vec4f", "mat2x2f", "mat3x3f", "mat4x4f", "f32", "a table", "nothing"};
-bool isVec(int t) { return t >= V2 && t <= V4; }
-bool isMat(int t) { return t >= M2 && t <= M4; }
-bool isScalar(int t) { return t == F32 || t == U32 || t == WHOLE; }
-int size(int t) { return isVec(t) ? t - V2 + 2 : t - M2 + 2; }
 
-// A gpu var: its WGSL constant, and its shape (no dims: a number).
-struct Table { std::string name, id, wgsl; int elem = F32; std::vector<size_t> dims; };  // id: its WGSL name
-struct Struct { std::string name, wgsl; std::vector<std::pair<std::string, int>> fields; };
-struct E { std::string s; int t = F32; double n = 0; const Table* tab = nullptr; size_t depth = 0; };
+// A gpu var as its translation reads it: its place among the unit's tables, and its shape (no dims: a number).
+struct TableRef { std::string name; int index = 0, elem = F32; std::vector<uint32_t> dims; };
+struct E { int x = -1; int t = F32; double n = 0; const TableRef* tab = nullptr; size_t depth = 0; };  // x: its node
 struct Sig { std::vector<int> params; std::vector<std::string> names; int result = VOID; };
 
 using Key = std::pair<const GpuFile*, size_t>;  // a file's i-th gpu fn, gpu var or type
 struct GpuCtx {  // what one translation (a gpu fn and what it uses, from its file and the files it imports) works from
   const GpuModule& module;
   const GpuFail& failed;
+  Unit u;
   std::map<Key, Sig> sigs;
-  std::map<Key, Table> tables;
-  std::vector<Key> tableOrder;  // as first used
+  std::map<Key, TableRef> tables;
   std::map<Key, int> structOf;  // a type decl -> its struct
-  std::vector<Struct> structs;  // in the order they are declared to WGSL (a struct after those it holds)
   std::vector<Key> busy;        // the types being read, so a struct can't hold itself
   const Sig& sig(Key k);
-  const Table& table(Key k);
+  const TableRef& table(Key k);
   int strukt(Key k, const GpuFile& at, const Tok& from);
+  int node(uint8_t op, int ty, std::initializer_list<int> kids, int line, int a = 0, int b = 0, double n = 0, std::string s = {}) {
+    return node(op, ty, std::vector<int>(kids), line, a, b, n, std::move(s));
+  }
+  int node(uint8_t op, int ty, const std::vector<int>& kids, int line, int a = 0, int b = 0, double n = 0, std::string s = {}) {
+    Node d;
+    d.op = op, d.ty = ty, d.a = a, d.b = b, d.n = n, d.s = std::move(s), d.line = line;
+    d.k = (int)u.kids.size(), d.nk = (int)kids.size();
+    u.kids.insert(u.kids.end(), kids.begin(), kids.end());
+    u.nodes.push_back(std::move(d));
+    return (int)u.nodes.size() - 1;
+  }
 };
 std::string wgslName(const GpuFile& f, int sym) { return f.stem + "_" + symName(sym); }
 
@@ -79,11 +82,11 @@ struct Tr {
   const GpuFile& home;  // the file whose source this reads
   Lexer lx;
   Tok cur, prev;
-  struct Local { int sym, t; bool typed; };
+  struct Local { int sym, t; bool typed; int slot; };
   std::vector<std::vector<Local>> scopes;
   std::vector<std::pair<Key, Tok>> deps;  // the gpu fns it calls, and where it first does
-  std::string out;
-  int result = VOID, indent = 1, tmp = 0;
+  std::vector<Slot> slots;
+  int result = VOID, tmp = 0;
   int arms = 0;  // match arms open inside the innermost loop: WGSL's break there would leave only the switch
 
   [[noreturn]] void fail(const Tok& t, const std::string& m) { sh.failed(home, t.p, t.line, m), abort(); }
@@ -103,14 +106,18 @@ struct Tr {
     if (!at(T_ID) || cur.sym < NKW) fail(cur, "expected a name");
     return next(), prev.sym;
   }
-  void line(const std::string& s) { out += std::string(2 * indent, ' ') + s + "\n"; }
   Local* local(int s) {
     for (auto sc = scopes.rbegin(); sc != scopes.rend(); ++sc)
       for (auto& l : *sc) if (l.sym == s) return &l;
     return nullptr;
   }
   static std::string L(int s) { return "l_" + symName(s); }
-  std::string tyName(int t) { return t >= STRUCT ? sh.structs[t - STRUCT].name : TY_NAMES[t]; }
+  std::string tyName(int t) { return gpu::tyName(sh.u, t); }
+  int slot(int s, int t) { return slots.push_back({L(s), t}), (int)slots.size() - 1; }
+  int ln() { return prev.line; }
+  template <class... A> int mk(uint8_t op, int ty, std::initializer_list<int> kids, A... a) { return sh.node(op, ty, kids, ln(), a...); }
+  int mkLit(double n, int ty, bool paren = false) { return sh.node(LIT, ty, {}, ln(), paren, 0, n); }
+  int mkLocal(const Local& l) { return sh.node(LOCAL, l.t, {}, ln(), l.slot); }
 
   // The file an import names (import "./x.fut" as x), if it has gpu fns, gpu vars or types.
   const std::string* alias(int s) {
@@ -149,15 +156,15 @@ struct Tr {
   }
 
   // e as a want: a whole literal becomes either kind of number, a u32 an f32, and an f32 a u32 (see the top)
-  std::string to(const E& e, int want, const Tok& t) {
-    if (e.t == want && want != TABLE) return e.s;
-    if (want == F32 && e.t == WHOLE) return lit(e.n);
-    if (want == F32 && e.t == U32) return "f32(" + e.s + ")";
+  int to(const E& e, int want, const Tok& t) {
+    if (e.t == want && want != TABLE) return e.x;
+    if (want == F32 && e.t == WHOLE) return mkLit(e.n, F32);
+    if (want == F32 && e.t == U32) return mk(CONV, F32, {e.x});
     if (want == U32 && e.t == WHOLE) {
       if (!isU32(e.n)) fail(t, lit(e.n) + " is not a u32 (a whole number from 0 to 4294967295)");
-      return u32Lit(e.n);
+      return mkLit(e.n, U32);
     }
-    if (want == U32 && e.t == F32) return "u32(" + e.s + ")";
+    if (want == U32 && e.t == F32) return mk(CONV, U32, {e.x});
     if (e.t == TABLE) fail(t, e.tab->name + " is a table: index it (" + e.tab->name + "[i])");
     fail(t, "expected " + (want == WHOLE ? std::string("a number") : tyName(want)) + ", got " + tyName(e.t));
   }
@@ -166,45 +173,52 @@ struct Tr {
   }
 
   // ---- statements ----
-  void block() {
+  int block() {
     expect('{');
     scopes.emplace_back();
+    std::vector<int> ss;
     while (!accept('}')) {
       if (at(T_EOF)) fail(cur, "expected '}'");
-      stmt();
+      if (int s = stmt(); s >= 0) ss.push_back(s);
     }
     scopes.pop_back();
+    return sh.node(BLOCK, VOID, ss, ln());
   }
-  void body() { indent++, block(), indent--; }
-  void loopBody() {
+  int loopBody() {
     int outer = arms;
-    arms = 0, body(), arms = outer;
+    arms = 0;
+    int b = block();
+    arms = outer;
+    return b;
   }
-  std::string cond() {
+  int cond() {
     Tok t = cur;
     E c = expr();
     if (c.t != BOOL) fail(t, "a gpu fn's conditions are bools, not " + tyName(c.t) + ": compare (x != 0)");
-    return c.s;
+    return c.x;
   }
   // match k { 0 { } 1, 2 { } 4..8 { } else { } }: WGSL's switch, on a u32, each range listed out as its cases
-  void match() {
+  int match() {
     next();
     Tok st = cur;
     E v = expr();
     if (v.t != U32 && v.t != WHOLE)
       fail(st, "a gpu fn matches a u32 (WGSL's switch), not " + tyName(v.t) + (v.t == F32 ? ": declare it u32 (var k: u32 = ...)" : ""));
-    line("switch (" + to(v, U32, st) + ") {"), indent++;
+    std::vector<int> kids{to(v, U32, st)};
     expect('{');
     std::vector<double> seen;
     bool otherwise = false;
     while (!accept('}')) {
       if (at(T_EOF)) fail(cur, "expected '}'");
       if (atKw(K_else)) {
-        next(), line("default: {"), arms++, body(), arms--, line("}"), otherwise = true;
+        next(), arms++;
+        int b = block();
+        arms--, otherwise = true;
+        kids.push_back(sh.node(ARM, VOID, {b}, ln(), 0, -1));
         if (!accept('}')) fail(cur, "the else arm is the last arm of a match: expected '}'");
         break;
       }
-      std::string cases;
+      int first = (int)sh.u.vals.size();
       do {
         Tok vt = cur;
         auto number = [&] {
@@ -220,18 +234,21 @@ struct Tr {
         if (b - a > 256) fail(vt, "a range in a gpu fn's match holds at most 256 numbers: WGSL lists each as a case");
         for (double x = a; x < b; x++) {
           if (std::find(seen.begin(), seen.end(), x) != seen.end()) fail(vt, "an earlier arm of this match already holds " + u32Lit(x));
-          seen.push_back(x), cases += (cases.empty() ? "" : ", ") + u32Lit(x);
+          seen.push_back(x), sh.u.vals.push_back(x);
         }
       } while (accept(','));
-      line("case " + cases + ": {"), arms++, body(), arms--, line("}");
+      int count = (int)sh.u.vals.size() - first;
+      arms++;
+      int b = block();
+      arms--;
+      kids.push_back(sh.node(ARM, VOID, {b}, ln(), first, count));
     }
-    if (!otherwise) line("default: {}");
-    indent--, line("}");
+    return sh.node(SWITCH, VOID, kids, st.line, 0, otherwise);
   }
   static int compound(int op) { return op == T_ADDEQ ? '+' : op == T_SUBEQ ? '-' : op == T_MULEQ ? '*' : '/'; }
-  void stmt() {
+  int stmt() {
     Tok t = cur;
-    if (accept(';')) return;  // as on the CPU, a ; separates statements on one line
+    if (accept(';')) return -1;  // as on the CPU, a ; separates statements on one line
     if (atKw(K_var)) {
       next();
       Tok n = cur;
@@ -244,25 +261,29 @@ struct Tr {
       if (!typed) ty = e.t == WHOLE ? F32 : e.t;
       if (ty == TABLE) fail(vt, e.tab->name + " is a table: a local holds one of its numbers (" + e.tab->name + "[i])");
       if (ty == VOID) fail(vt, "this gpu fn returns nothing: a var needs a value");
-      std::string v = to(e, ty, vt);
-      scopes.back().push_back({s, ty, typed});
-      return line("var " + L(s) + ": " + tyName(ty) + " = " + v + ";");
+      int v = to(e, ty, vt);
+      int sl = slot(s, ty);
+      scopes.back().push_back({s, ty, typed, sl});
+      return sh.node(VAR, ty, {v}, t.line, sl);
     }
     if (atKw(K_if)) {
       next();
-      line("if (" + cond() + ") {"), body();
+      std::vector<int> kids{cond()};
+      kids.push_back(block());
+      bool otherwise = false;
       while (atKw(K_else)) {
         next();
-        if (!atKw(K_if)) { line("} else {"), body(); break; }
+        if (!atKw(K_if)) { kids.push_back(block()), otherwise = true; break; }
         next();
-        line("} else if (" + cond() + ") {"), body();
+        kids.push_back(cond());
+        kids.push_back(block());
       }
-      return line("}");
+      return sh.node(IF, VOID, kids, t.line, 0, otherwise);
     }
     if (atKw(K_while)) {
       next();
-      line("while (" + cond() + ") {"), loopBody();
-      return line("}");
+      int c = cond();
+      return sh.node(WHILE, VOID, {c, loopBody()}, t.line);
     }
     if (atKw(K_for)) {
       next();
@@ -270,30 +291,31 @@ struct Tr {
       if (!atKw(K_in)) fail(cur, "expected 'in'");
       next();
       Tok at0 = cur;
-      std::string a = to(expr(), F32, at0);
+      int a = to(expr(), F32, at0);
       if (!accept(T_DOTDOT)) fail(cur, "a gpu fn loops over a range: for i in a..b");
       Tok at1 = cur;
-      std::string b = to(expr(), F32, at1), end = "t_" + std::to_string(tmp++);
-      line("{"), indent++;
-      line("let " + end + " = " + b + ";");
-      line("for (var " + L(s) + " = " + a + "; " + L(s) + " < " + end + "; " + L(s) + " += 1.0) {");
-      scopes.push_back({{s, F32, true}}), loopBody(), scopes.pop_back();
-      line("}"), indent--;
-      return line("}");
+      int b = to(expr(), F32, at1), end = tmp++;
+      int sl = slot(s, F32);
+      scopes.push_back({{s, F32, true, sl}});
+      int body = loopBody();
+      scopes.pop_back();
+      return sh.node(FOR, VOID, {a, b, body}, t.line, sl, end);
     }
     if (atKw(K_return)) {
       next();
       bool value = !(at('}') || cur.nl || at(T_EOF));
       if (value && result == VOID) fail(t, "this gpu fn returns nothing: give it a result type to return a value");
       if (!value && result != VOID) fail(t, "this gpu fn returns " + tyName(result) + ": return a value");
-      if (!value) return line("return;");
+      if (!value) return sh.node(RETURN, VOID, {}, t.line);
       Tok vt = cur;
-      return line("return " + to(this->value(result), result, vt) + ";");
+      int v = to(this->value(result), result, vt);
+      return sh.node(RETURN, VOID, {v}, t.line);
     }
     if (atKw(K_break) || atKw(K_continue)) {
       if (arms) fail(t, std::string("a gpu fn's match arm doesn't ") + (cur.sym == K_break ? "break" : "continue") +
                             " its loop (in WGSL's switch it would leave the match): set a flag, and test it after the match");
-      return next(), line(prev.sym == K_break ? "break;" : "continue;");
+      next();
+      return sh.node(prev.sym == K_break ? BREAK : CONTINUE, VOID, {}, t.line);
     }
     if (at(T_ID) && cur.sym >= NKW && symName(cur.sym) == "match" && !local(cur.sym)) {
       Tok n = peek();
@@ -310,17 +332,17 @@ struct Tr {
           for (auto& v : home.vars) if (v.sym == s) fail(t, symName(s) + " is a gpu var: it never changes");
           fail(t, "a gpu fn assigns only its parameters and locals, not " + symName(s));
         }
-        int lt = l->t;
-        bool typed = l->typed;
+        Local lv = *l;
         Tok o = cur;
         next();
         Tok vt = cur;
-        E v = value(op == '=' ? lt : -1);
-        if (op != '=') v = binop(compound(op), {L(s), lt}, v, o);
-        if (lt == U32 && !typed && v.t == F32)
+        E v = value(op == '=' ? lv.t : -1);
+        if (op != '=') v = binop(compound(op), {mkLocal(lv), lv.t}, v, o);
+        if (lv.t == U32 && !lv.typed && v.t == F32)
           fail(vt, symName(s) + " holds a u32 (its first value was one), and this is an f32: declare it var " + symName(s) +
                        ": num to hold fractions, or var " + symName(s) + ": u32 to keep whole numbers");
-        return line(L(s) + " = " + to(v, lt, vt) + ";");
+        int x = to(v, lv.t, vt);
+        return sh.node(ASSIGN, VOID, {mkLocal(lv), x}, t.line);
       }
       if (n.t == '.') {  // v.x = e: one component of a local vector
         Lexer s = lx;
@@ -332,19 +354,21 @@ struct Tr {
           if (!l) fail(t, "a gpu fn changes components only of its own vectors: " + symName(vs) + " isn't a parameter or local");
           if (l->t >= STRUCT) fail(t, "a gpu fn's structs don't change in place: make a new one (" + symName(vs) + " = {...})");
           if (!isVec(l->t)) fail(t, symName(vs) + " is " + tyName(l->t) + ": only a vector's components can be set");
+          Local lv = *l;
           next();
           int fs = ident();
           const std::string& fn = symName(fs);
-          if (fn.size() != 1 || std::string("xyzw").find(fn[0]) >= (size_t)size(l->t))
-            fail(f, "a " + tyName(l->t) + " sets one of its components, " + std::string("xyzw").substr(0, size(l->t)) + ", not " + fn);
+          if (fn.size() != 1 || std::string("xyzw").find(fn[0]) >= (size_t)size(lv.t))
+            fail(f, "a " + tyName(lv.t) + " sets one of its components, " + std::string("xyzw").substr(0, size(lv.t)) + ", not " + fn);
           Tok o = cur;
           next();
           Tok vt = cur;
           E v = expr();
-          std::string c = L(vs) + "." + fn;
-          if (a.t != '=') v = binop(compound(a.t), {c, F32}, v, o);
+          auto comp = [&] { return mk(SWIZZLE, F32, {mkLocal(lv)}, 0, 0, 0.0, fn); };
+          if (a.t != '=') v = binop(compound(a.t), {comp(), F32}, v, o);
           if (isVec(v.t)) fail(vt, "a component is a number, not " + tyName(v.t));
-          return line(c + " = " + to(v, F32, vt) + ";");
+          int x = to(v, F32, vt);
+          return sh.node(ASSIGN, VOID, {comp(), x}, t.line);
         }
       }
       if (n.t == '[') {  // v[i] = e: one component of a local vector, by index
@@ -353,6 +377,7 @@ struct Tr {
         Local* l = local(vs);
         if (!l) fail(t, "a gpu fn changes components only of its own vectors: " + symName(vs) + " isn't a parameter or local");
         if (!isVec(l->t)) fail(t, "a gpu fn sets by index only a vector's components, and " + symName(vs) + " is " + tyName(l->t) + (isMat(l->t) ? ": make a new matrix" : ""));
+        Local lv = *l;
         next();
         Tok it = cur;
         E i = expr();
@@ -362,75 +387,80 @@ struct Tr {
         next();
         Tok vt = cur;
         E v = expr();
-        std::string c = L(vs) + "[" + to(i, U32, it) + "]";
-        if (o.t != '=') v = binop(compound(o.t), {c, F32}, v, o);
+        int ix = to(i, U32, it);
+        auto comp = [&] { return mk(INDEX, F32, {mkLocal(lv), ix}); };
+        if (o.t != '=') v = binop(compound(o.t), {comp(), F32}, v, o);
         if (isVec(v.t)) fail(vt, "a component is a number, not " + tyName(v.t));
-        return line(c + " = " + to(v, F32, vt) + ";");
+        int x = to(v, F32, vt);
+        return sh.node(ASSIGN, VOID, {comp(), x}, t.line);
       }
     }
     fail(t, "a gpu fn's statements are var, assignment, if, match, while, for, return, break and continue");
   }
 
-  // ---- expressions: fut's precedence, fully parenthesized ----
+  // ---- expressions: fut's precedence ----
   E binop(int t, const E& l, const E& r, const Tok& op) {
     auto o = [&] { return t < 256 ? std::string(1, (char)t) : std::string(two[t - T_EQ]); };
+    auto bin = [&](int ty, int a, int b, bool floored = false) { return E{mk(BIN, ty, {a, b}, t, (int)floored, 0.0, o()), ty}; };
     if (t == T_AND || t == T_OR) {
       if (l.t != BOOL || r.t != BOOL) fail(op, o() + " in a gpu fn joins bools, got " + tyName(l.t) + " and " + tyName(r.t));
-      return {"(" + l.s + " " + o() + " " + r.s + ")", BOOL};
+      return bin(BOOL, l.x, r.x);
     }
     if (t == T_EQ || t == T_NE || t == '<' || t == T_LE || t == '>' || t == T_GE) {
       if (l.t == BOOL || r.t == BOOL) {
         if (l.t != r.t || (t != T_EQ && t != T_NE)) fail(op, "a bool compares only with == and != to a bool");
-        return {"(" + l.s + " " + o() + " " + r.s + ")", BOOL};
+        return bin(BOOL, l.x, r.x);
       }
       if (isVec(l.t) || isVec(r.t)) fail(op, "a gpu fn compares numbers, not vectors: compare their fields (v.x " + o() + " w.x)");
       num(l, op), num(r, op);
       bool u = (l.t == U32 || r.t == U32) && l.t != F32 && r.t != F32;
       int ty = u ? U32 : F32;
-      return {"(" + to(l, ty, op) + " " + o() + " " + to(r, ty, op) + ")", BOOL};
+      int a = to(l, ty, op), b = to(r, ty, op);
+      return bin(BOOL, a, b);
     }
     if (t == '|' || t == '^' || t == '&' || t == T_SHL || t == T_SHR) {
       if (!isScalar(l.t) || !isScalar(r.t)) fail(op, o() + " in a gpu fn takes u32s, not " + tyName(isScalar(l.t) ? r.t : l.t));
-      return {"(" + to(l, U32, op) + " " + o() + " " + to(r, U32, op) + ")", U32};
+      if ((t == T_SHL || t == T_SHR) && r.t == WHOLE && !(r.n >= 0 && r.n < 32)) fail(op, "a u32 shifts by 0 to 31, not " + std::to_string((long long)r.n));
+      int a = to(l, U32, op), b = to(r, U32, op);
+      return bin(U32, a, b);
     }
     if (isMat(l.t) || isMat(r.t)) {  // m * v, v * m, m * m, m * k
       if (t != '*') fail(op, "a gpu fn multiplies matrices (m * v, v * m, m * m, m * k), and doesn't " + o() + " them");
       int n = size(isMat(l.t) ? l.t : r.t);
       if (isMat(l.t) && isMat(r.t)) {
         if (l.t != r.t) fail(op, "* on matrices of different sizes: " + tyName(l.t) + " and " + tyName(r.t));
-        return {"(" + l.s + " * " + r.s + ")", l.t};
+        return bin(l.t, l.x, r.x);
       }
       const E& o2 = isMat(l.t) ? r : l;
       if (isVec(o2.t)) {
         if (size(o2.t) != n) fail(op, "* on a " + tyName(isMat(l.t) ? l.t : r.t) + " and a " + tyName(o2.t) + ": a vector of " + std::to_string(n));
-        return {"(" + l.s + " * " + r.s + ")", V2 + n - 2};
+        return bin(V2 + n - 2, l.x, r.x);
       }
       num(o2, op);
-      return {"(" + (isMat(l.t) ? l.s : to(l, F32, op)) + " * " + (isMat(r.t) ? r.s : to(r, F32, op)) + ")", M2 + n - 2};
+      int a = isMat(l.t) ? l.x : to(l, F32, op), b = isMat(r.t) ? r.x : to(r, F32, op);
+      return bin(M2 + n - 2, a, b);
     }
-    auto mod = [](const std::string& a, const std::string& b) { return "(" + a + " - " + b + " * floor(" + a + " / " + b + "))"; };  // fut's %: the sign of the divisor
     if (isVec(l.t) || isVec(r.t)) {
       if (isVec(l.t) && isVec(r.t) && l.t != r.t) fail(op, o() + " on vectors of different sizes: " + tyName(l.t) + " and " + tyName(r.t));
       if (!isVec(l.t)) num(l, op);
       if (!isVec(r.t)) num(r, op);
       int vt = isVec(l.t) ? l.t : r.t;
-      std::string a = isVec(l.t) ? l.s : to(l, F32, op), b = isVec(r.t) ? r.s : to(r, F32, op);
-      return {t == '%' ? mod(a, b) : "(" + a + " " + o() + " " + b + ")", vt};
+      int a = isVec(l.t) ? l.x : to(l, F32, op), b = isVec(r.t) ? r.x : to(r, F32, op);
+      return bin(vt, a, b, t == '%');  // fut's %: the sign of the divisor
     }
     num(l, op), num(r, op);
     bool u = (t == '+' || t == '*' || t == '%') && (l.t == U32 || r.t == U32) && l.t != F32 && r.t != F32;
     int ty = u ? U32 : F32;
-    std::string a = to(l, ty, op), b = to(r, ty, op);
-    return {t == '%' && !u ? mod(a, b) : "(" + a + " " + o() + " " + b + ")", ty};
+    int a = to(l, ty, op), b = to(r, ty, op);
+    return bin(ty, a, b, t == '%' && !u);
   }
   // An expression where a want is expected: a struct's {field: value, ...} needs to know which struct it makes.
   E value(int want) { return want >= STRUCT && at('{') ? structLit(want) : expr(); }
   E structLit(int ty) {
-    const Struct& st = sh.structs[ty - STRUCT];
+    const Struct st = sh.u.structs[ty - STRUCT];
     Tok t = cur;
     expect('{');
-    std::vector<std::string> vals(st.fields.size());
-    std::vector<char> given(st.fields.size(), 0);
+    std::vector<int> vals(st.fields.size(), -1);
     while (!accept('}')) {
       if (at(T_EOF)) fail(cur, "expected '}'");
       Tok k = cur;
@@ -440,18 +470,15 @@ struct Tr {
       size_t i = 0;
       while (i < st.fields.size() && st.fields[i].first != kn) i++;
       if (i == st.fields.size()) fail(k, st.name + " has no field " + kn);
-      if (given[i]) fail(k, kn + " is given twice");
+      if (vals[i] >= 0) fail(k, kn + " is given twice");
       expect(':');
       Tok vt = cur;
-      vals[i] = to(value(st.fields[i].second), st.fields[i].second, vt), given[i] = 1;
+      vals[i] = to(value(st.fields[i].second), st.fields[i].second, vt);
       accept(',');
     }
-    std::string s = st.name + "(";
-    for (size_t i = 0; i < vals.size(); i++) {
-      if (!given[i]) fail(t, st.name + " needs every field: " + st.fields[i].first + " is missing");
-      s += (i ? ", " : "") + vals[i];
-    }
-    return {s + ")", ty};
+    for (size_t i = 0; i < vals.size(); i++)
+      if (vals[i] < 0) fail(t, st.name + " needs every field: " + st.fields[i].first + " is missing");
+    return {sh.node(STRUCT_, ty, vals, t.line, ty - STRUCT), ty};
   }
   E expr(int minp = 1) {
     E l = unary();
@@ -472,7 +499,8 @@ struct Tr {
           num(a, at), num(b, at);
           ty = (a.t == U32 || b.t == U32) && a.t != F32 && b.t != F32 ? U32 : F32;
         }
-        l = {"select(" + to(b, ty, at) + ", " + to(a, ty, at) + ", " + l.s + ")", ty};
+        int bx = to(b, ty, at), ax = to(a, ty, at);
+        l = {mk(SELECT, ty, {l.x, ax, bx}), ty};
         continue;
       }
       E r = expr(p == 3 || p == 4 ? 5 : p + 1);
@@ -486,18 +514,18 @@ struct Tr {
       if (at(T_NUM) && peek().t != T_POW) {
         next();
         double n = -prev.n;
-        return whole(n) ? E{"(" + lit(n) + ")", WHOLE, n} : E{"(" + lit(n) + ")", F32};
+        return whole(n) ? E{mkLit(n, WHOLE, true), WHOLE, n} : E{mkLit(n, F32, true), F32};
       }
       E u = unary();
-      if (u.t == WHOLE) return {"(" + lit(-u.n) + ")", WHOLE, -u.n};
-      if (isVec(u.t)) return {"(-" + u.s + ")", u.t};
+      if (u.t == WHOLE) return {mkLit(-u.n, WHOLE, true), WHOLE, -u.n};
+      if (isVec(u.t)) return {mk(NEG, u.t, {u.x}), u.t};
       num(u, t);
-      return {"(-" + to(u, F32, t) + ")", F32};
+      return {mk(NEG, F32, {to(u, F32, t)}), F32};
     }
     if (accept('!')) {
       E u = unary();
       if (u.t != BOOL) fail(t, "! in a gpu fn takes a bool, not " + tyName(u.t));
-      return {"(!" + u.s + ")", BOOL};
+      return {mk(NOT, BOOL, {u.x}), BOOL};
     }
     E v = postfix();
     if (!accept(T_POW)) return v;
@@ -505,10 +533,17 @@ struct Tr {
     E e = unary();
     if (isVec(v.t) || isVec(e.t)) {
       if (v.t != e.t) fail(o, "** on a vector takes a vector of its size");
-      return {"pow(" + v.s + ", " + e.s + ")", v.t};
+      return {mk(BUILTIN, v.t, {v.x, e.x}, (int)B_POW, 0, 0.0, "pow"), v.t};
     }
     num(v, o), num(e, o);
-    return {"pow(" + to(v, F32, o) + ", " + to(e, F32, o) + ")", F32};
+    int a = to(v, F32, o);
+    if (e.t == WHOLE && e.n >= 2 && e.n <= 4) {  // x ** 2: x * x, defined for a negative x too (WGSL's pow isn't)
+      int p = a;
+      for (int i = 1; i < e.n; i++) p = mk(BIN, F32, {p, a}, (int)'*', 0, 0.0, std::string("*"));
+      return {p, F32};
+    }
+    int b = to(e, F32, o);
+    return {mk(BUILTIN, F32, {a, b}, (int)B_POW, 0, 0.0, "pow"), F32};
   }
   std::vector<std::pair<E, Tok>> args() {  // after '('
     std::vector<std::pair<E, Tok>> a;
@@ -524,23 +559,24 @@ struct Tr {
     if (got != n) fail(t, f + "() takes " + std::to_string(n) + (n == 1 ? " argument" : " arguments") + ", got " + std::to_string(got));
   }
   // numbers to f32, or vectors of one size: what sqrt, floor and std/math take (a vector elementwise)
-  std::pair<std::string, int> numeric(const std::string& n, const std::vector<std::pair<E, Tok>>& a) {
+  std::pair<std::vector<int>, int> numeric(const std::string& n, const std::vector<std::pair<E, Tok>>& a) {
     int vt = -1;
     for (auto& [e, t] : a) if (isVec(e.t)) vt = e.t;
-    std::string s;
+    std::vector<int> xs;
     for (auto& [e, t] : a) {
       if (vt >= 0 && e.t != vt) fail(t, n + "() on vectors takes vectors of one size, got " + tyName(vt) + " and " + tyName(e.t));
       if (vt < 0) num(e, t);
-      s += (s.empty() ? "" : ", ") + (vt >= 0 ? e.s : to(e, F32, t));
+      xs.push_back(vt >= 0 ? e.x : to(e, F32, t));
     }
-    return {s, vt >= 0 ? vt : F32};
+    return {xs, vt >= 0 ? vt : F32};
   }
+  E builtin(Builtin b, const std::string& name, int ty, const std::vector<int>& xs) { return {sh.node(BUILTIN, ty, xs, ln(), (int)b, 0, 0, name), ty}; }
   E postfix() {
     Tok t = cur;
     E v;
-    if (accept(T_NUM)) v = whole(prev.n) ? E{lit(prev.n), WHOLE, prev.n} : E{lit(prev.n), F32};
-    else if (accept('(')) v = expr(), expect(')');  // (every operator's WGSL is parenthesized already)
-    else if (atKw(K_true) || atKw(K_false)) next(), v = {prev.sym == K_true ? "true" : "false", BOOL};
+    if (accept(T_NUM)) v = whole(prev.n) ? E{mkLit(prev.n, WHOLE), WHOLE, prev.n} : E{mkLit(prev.n, F32), F32};
+    else if (accept('(')) v = expr(), expect(')');
+    else if (atKw(K_true) || atKw(K_false)) next(), v = {mkLit(prev.sym == K_true, BOOL), BOOL};
     else if (at(T_ID) && cur.sym >= NKW) next(), v = named(t);
     else if (at(T_STR)) fail(t, "a gpu fn has no strings");
     else if (at('[')) fail(t, "a gpu fn has no lists: use vec2f, vec3f or vec4f, or a gpu var for a table");
@@ -557,10 +593,15 @@ struct Tr {
         Tok it = cur;
         E i = expr();
         expect(']');
-        v.s += "[" + to(i, U32, it) + "]";
+        int ix = to(i, U32, it);
         if (v.t == TABLE) {
+          int ty = v.depth + 1 == v.tab->dims.size() ? v.tab->elem : TABLE;
+          v.x = mk(INDEX, ty, {v.x, ix});
           if (++v.depth == v.tab->dims.size()) v.t = v.tab->elem, v.tab = nullptr;
-        } else v = {v.s, isMat(v.t) ? V2 + size(v.t) - 2 : F32};
+        } else {
+          int ty = isMat(v.t) ? V2 + size(v.t) - 2 : F32;
+          v = {mk(INDEX, ty, {v.x, ix}), ty};
+        }
         continue;
       }
       if (!at('.')) break;
@@ -569,12 +610,13 @@ struct Tr {
       int s = ident();
       const std::string& n = symName(s);
       if (v.t >= STRUCT) {
-        const Struct& st = sh.structs[v.t - STRUCT];
+        const Struct& st = sh.u.structs[v.t - STRUCT];
         size_t i = 0;
         while (i < st.fields.size() && st.fields[i].first != n) i++;
         if (i == st.fields.size()) fail(f, st.name + " has no field " + n);
         if (at('(') && !cur.nl) fail(f, "a gpu fn's struct has fields, not methods");
-        v = {v.s + "." + n, st.fields[i].second};
+        int ty = st.fields[i].second;
+        v = {mk(FIELD, ty, {v.x}, (int)i, 0, 0.0, n), ty};
         continue;
       }
       if (!isVec(v.t)) fail(f, "a gpu fn's " + tyName(v.t) + " has no ." + n + (isMat(v.t) ? ": index a matrix's columns, m[i]" : ": only vectors and structs have fields"));
@@ -586,7 +628,8 @@ struct Tr {
         arity(f, n, a.size(), want);
         if (want == 1 && a[0].first.t != v.t) fail(a[0].second, n + "() takes a " + tyName(v.t) + ", got " + tyName(a[0].first.t));
         if (n == "cross" && v.t != V3) fail(f, "cross() is for vec3f");
-        v = {n + "(" + v.s + (want ? ", " + a[0].first.s : "") + ")", n == "normalize" || n == "cross" ? v.t : F32};
+        int ty = n == "normalize" || n == "cross" ? v.t : F32;
+        v = {want ? mk(METHOD, ty, {v.x, a[0].first.x}, 0, 0, 0.0, n) : mk(METHOD, ty, {v.x}, 0, 0, 0.0, n), ty};
         continue;
       }
       if (n.size() > 4 || n.find_first_not_of("xyzw") != std::string::npos) {
@@ -597,7 +640,8 @@ struct Tr {
         if (k == std::string::npos) k = std::string("rgba").find(c);
         if ((int)k >= size(v.t)) fail(f, "a " + tyName(v.t) + " has no ." + std::string(1, c));
       }
-      v = {v.s + "." + n, n.size() == 1 ? F32 : int(V2 + n.size() - 2)};
+      int ty = n.size() == 1 ? F32 : int(V2 + n.size() - 2);
+      v = {mk(SWIZZLE, ty, {v.x}, 0, 0, 0.0, n), ty};
     }
     if (at('(') && !cur.nl) fail(cur, "a gpu fn calls functions by name");
     return v;
@@ -606,18 +650,18 @@ struct Tr {
   E callGpu(Key k, const Tok& t, const std::string& n) {
     if (std::none_of(deps.begin(), deps.end(), [&](auto& d) { return d.first == k; })) deps.push_back({k, t});
     const Sig g = sh.sig(k);
-    std::string a;
+    std::vector<int> a;
     size_t i = 0;
     if (!accept(')')) {
       do {
         Tok at = cur;
         if (i >= g.params.size()) arity(t, n, i + 1, g.params.size());
-        a += (i ? ", " : "") + to(value(g.params[i]), g.params[i], at), i++;
+        a.push_back(to(value(g.params[i]), g.params[i], at)), i++;
       } while (accept(','));
       expect(')');
     }
     arity(t, n, i, g.params.size());
-    return {wgslName(*k.first, k.first->fns[k.second].sym) + "(" + a + ")", g.result};
+    return {sh.node(CALL, g.result, a, t.line, 0, 0, 0, wgslName(*k.first, k.first->fns[k.second].sym)), g.result};
   }
   E named(const Tok& t) {  // a name, just read
     int s = t.sym;
@@ -625,7 +669,7 @@ struct Tr {
     bool call = at('(') && !cur.nl;
     if (Local* l = local(s)) {
       if (call) fail(t, n + " is a local: a gpu fn calls functions by name");
-      return {L(s), l->t};
+      return {mkLocal(*l), l->t};
     }
     if (call) {
       next();
@@ -634,33 +678,33 @@ struct Tr {
       auto a = args();
       if (n == "vec2f" || n == "vec3f" || n == "vec4f") {  // a number for each component, one for all, or numbers and vectors
         int k = n[3] - '0', got = 0;
-        std::string s;
+        std::vector<int> xs;
         for (auto& [e, at] : a) {
-          if (isVec(e.t)) s += (s.empty() ? "" : ", ") + e.s, got += size(e.t);
-          else num(e, at), s += (s.empty() ? "" : ", ") + to(e, F32, at), got++;
+          if (isVec(e.t)) xs.push_back(e.x), got += size(e.t);
+          else num(e, at), xs.push_back(to(e, F32, at)), got++;
         }
         if (got != k && !(a.size() == 1 && got == 1))
           fail(t, n + "() takes one number for every component, or numbers and vectors of " + std::to_string(k) + " components in all, got " + std::to_string(got));
-        return {n + "(" + s + ")", V2 + (k - 2)};
+        return builtin(B_VEC, n, V2 + (k - 2), xs);
       }
       if (n == "unpack4x8unorm") {
         arity(t, n, a.size(), 1);
-        return {"unpack4x8unorm(" + to(a[0].first, U32, a[0].second) + ")", V4};
+        return builtin(B_UNPACK, n, V4, {to(a[0].first, U32, a[0].second)});
       }
       if (n == "mat2x2f" || n == "mat3x3f" || n == "mat4x4f") {
         int k = n[3] - '0';
         arity(t, n, a.size(), (size_t)k);
-        std::string s;
+        std::vector<int> xs;
         for (auto& [e, at] : a) {
           if (e.t != V2 + k - 2) fail(at, n + "() takes its columns, each a vec" + std::to_string(k) + "f, not " + tyName(e.t));
-          s += (s.empty() ? "" : ", ") + e.s;
+          xs.push_back(e.x);
         }
-        return {n + "(" + s + ")", M2 + k - 2};
+        return builtin(B_MAT, n, M2 + k - 2, xs);
       }
       if (n == "sqrt" || n == "floor" || n == "int") {
         arity(t, n, a.size(), 1);
-        auto [s, ty] = numeric(n, a);
-        return {(n == "int" ? "trunc" : n) + "(" + s + ")", ty};
+        auto [xs, ty] = numeric(n, a);
+        return builtin(n == "sqrt" ? B_SQRT : n == "floor" ? B_FLOOR : B_TRUNC, n == "int" ? "trunc" : n, ty, xs);
       }
       fail(t, n + " is not a gpu fn of this file: a gpu fn calls gpu fns (its file's, or x.name of an import), sqrt, floor, int, vec2f/3f/4f, mat2x2f/3x3f/4x4f, unpack4x8unorm and std/math's functions");
     }
@@ -679,16 +723,13 @@ struct Tr {
             fail(f, n + "." + fn + " is not a gpu fn: a gpu fn calls only gpu fns, of its file and of files it imports");
           }
           for (size_t i = 0; i < g->vars.size(); i++)
-            if (g->vars[i].sym == fs) {
-              const Table& v = sh.table({g, i});
-              return {wgslName(*g, fs), v.dims.empty() ? v.elem : TABLE, 0, v.dims.empty() ? nullptr : &v};
-            }
+            if (g->vars[i].sym == fs) return gvar({g, i});
           fail(f, n + "." + fn + " is not a gpu var: a gpu fn reads only its parameters, locals and gpu vars");
         }
         if (*m != "math") fail(t, n + " has no gpu fns or gpu vars: a gpu fn calls gpu fns of its file, of files it imports and std/math's functions");
         if (*m == "math" && !(at('(') && !cur.nl)) {
-          if (fn == "pi") return {lit(M_PI), F32};
-          if (fn == "e") return {lit(M_E), F32};
+          if (fn == "pi") return {mkLit(M_PI, F32), F32};
+          if (fn == "e") return {mkLit(M_E, F32), F32};
         }
         if (*m == "math" && at('(') && !cur.nl) {
           next();
@@ -701,23 +742,24 @@ struct Tr {
             int ty = isVec(x.t) ? x.t : F32;
             if ((isVec(x.t) || isVec(y.t)) && x.t != y.t) fail(yt, "mix() blends values of one type, got " + tyName(x.t) + " and " + tyName(y.t));
             if (isVec(k.t) && k.t != ty) fail(kt, "mix()'s t is a number or a " + tyName(ty) + ", got " + tyName(k.t));
-            auto arg = [&](const E& e, const Tok& at) { return isVec(e.t) ? e.s : (num(e, at), to(e, F32, at)); };
-            return {"mix(" + arg(x, xt) + ", " + arg(y, yt) + ", " + arg(k, kt) + ")", ty};
+            auto arg = [&](const E& e, const Tok& at) { return isVec(e.t) ? e.x : (num(e, at), to(e, F32, at)); };
+            int ax = arg(x, xt), bx = arg(y, yt), kx = arg(k, kt);
+            return builtin(B_MIX, "mix", ty, {ax, bx, kx});
           }
           if (fn == "smoothstep") {
             arity(f, fn, a.size(), 3);
-            std::string s;
+            std::vector<int> xs;
             for (auto& [e, at] : a) {
               if (!isScalar(e.t)) fail(at, "smoothstep() takes numbers, got " + tyName(e.t));
-              s += (s.empty() ? "" : ", ") + to(e, F32, at);
+              xs.push_back(to(e, F32, at));
             }
-            return {"smoothstep(" + s + ")", F32};
+            return builtin(B_SMOOTHSTEP, "smoothstep", F32, xs);
           }
           for (size_t i = 0; i < sizeof MATH / sizeof *MATH; i++)
             if (fn == MATH[i]) {
               arity(f, fn, a.size(), (size_t)MATH_ARITY[i]);
-              auto [s, ty] = numeric(fn, a);
-              return {fn + "(" + s + ")", ty};
+              auto [xs, ty] = numeric(fn, a);
+              return builtin(MATH_OP[i], fn, ty, xs);
             }
         }
         fail(f, "a gpu fn calls std/math's " + std::string("acos asin atan atan2 ceil cos exp log log2 pow sin tan trunc abs min max clamp sign fract mix smoothstep") +
@@ -725,15 +767,16 @@ struct Tr {
       }
     }
     for (size_t i = 0; i < home.vars.size(); i++)
-      if (home.vars[i].sym == s) {
-        const Table& g = sh.table({&home, i});
-        if (g.dims.empty()) return {wgslName(home, s), g.elem};
-        return {wgslName(home, s), TABLE, 0, &g};
-      }
+      if (home.vars[i].sym == s) return gvar({&home, i});
     fail(t, "a gpu fn reads only its parameters, locals and gpu vars: pass " + n + " in as a parameter, or declare it gpu var");
   }
+  E gvar(Key k) {
+    const TableRef& g = sh.table(k);
+    if (g.dims.empty()) return {mk(GVAR, g.elem, {}, g.index), g.elem};
+    return {mk(GVAR, TABLE, {}, g.index), TABLE, 0, &g};
+  }
 
-  // ---- a function's header, and the whole function: its WGSL, named stem_name, its parameters copied into locals ----
+  // ---- a function's header, and the whole function, its parameters its first slots ----
   Sig header(std::vector<int>* syms = nullptr) {
     expect(T_ID);  // fn
     ident();
@@ -752,7 +795,7 @@ struct Tr {
     if (accept(':')) g.result = type();
     return g;
   }
-  GpuInfo function(const GpuFnSrc& f) {
+  Fn function(const GpuFnSrc& f) {
     start(f);
     std::vector<int> ps;
     Sig g = header(&ps);
@@ -761,20 +804,39 @@ struct Tr {
       if (at(T_EOF)) fail(cur, "expected '{'");
       d += nesting(cur);
     }
-    GpuInfo info;
-    info.names = g.names;
-    for (int p : g.params) info.types.push_back(tyName(p));
-    info.result = result == VOID ? "" : tyName(result);
-    info.name = symName(f.sym), info.entry = wgslName(home, f.sym);
-    std::string head = "fn " + info.entry + "(";
-    for (size_t i = 0; i < ps.size(); i++) head += (i ? ", " : "") + std::string("p_") + symName(ps[i]) + ": " + info.types[i];
-    out = head + ")" + (info.result.empty() ? "" : " -> " + info.result) + " {\n";
+    Fn fn;
+    fn.name = symName(f.sym), fn.entry = wgslName(home, f.sym), fn.file = home.path;
+    fn.params = g.names, fn.types = g.params, fn.result = result;
     scopes.emplace_back();
-    for (size_t i = 0; i < ps.size(); i++) line("var " + L(ps[i]) + " = p_" + symName(ps[i]) + ";"), scopes.back().push_back({ps[i], g.params[i], true});
-    block();
-    out += "}\n";
-    info.wgsl = out;
-    return info;
+    for (size_t i = 0; i < ps.size(); i++) scopes.back().push_back({ps[i], g.params[i], true, slot(ps[i], g.params[i])});
+    fn.body = block();
+    if (result != VOID && !returns(fn.body))
+      fail(prev, "this gpu fn returns " + tyName(result) + ", and can reach its end without returning: WGSL needs a return on every path");
+    fn.slots = std::move(slots);
+    return fn;
+  }
+
+  // Whether statement x always returns, as WGSL judges it: a loop may always end (its condition fails, or it breaks).
+  bool returns(int x) {
+    const Node& n = sh.u.nodes[x];
+    auto k = [&](int i) { return sh.u.kid(n, i); };
+    switch (n.op) {
+      case RETURN: return true;
+      case BLOCK:
+        for (int i = 0; i < n.nk; i++) if (returns(k(i))) return true;
+        return false;
+      case IF: {
+        if (!n.b) return false;
+        int conds = (n.nk - 1) / 2;
+        for (int i = 0; i < conds; i++) if (!returns(k(2 * i + 1))) return false;
+        return returns(k(n.nk - 1));
+      }
+      case SWITCH:
+        if (!n.b) return false;
+        for (int i = 1; i < n.nk; i++) if (!returns(sh.u.kid(sh.u.nodes[k(i)], 0))) return false;
+        return true;
+    }
+    return false;
   }
 
   // ---- a struct: type Name = {field: type, ...} ----
@@ -798,9 +860,6 @@ struct Tr {
       accept(',');
     }
     if (st.fields.empty()) fail(t, "a struct has fields");
-    st.wgsl = "struct " + st.name + " {\n";
-    for (auto& [n, ft] : st.fields) st.wgsl += "  " + n + ": " + tyName(ft) + ",\n";
-    st.wgsl += "}\n";
     return st;
   }
 
@@ -833,34 +892,21 @@ struct Tr {
       if (closes != (int)want) fail(prev, "expected '>'");
     }
     if (!accept('=')) fail(cur, "a gpu var needs a value: gpu var " + g.name + " = ...");
-    std::vector<double> vals;
     std::vector<Tok> where;
     Tok t = cur;
-    leaves(vals, g.dims, 0, where);
+    leaves(g.vals, g.dims, 0, where);
     if (typed && g.dims.size() != want) fail(t, "gpu var " + g.name + " is " + (want ? "a list" : "a number") + " nested " + std::to_string(want) + " deep, but its value is nested " + std::to_string(g.dims.size()));
     if (!cur.nl && !at(T_EOF)) fail(cur, "a gpu var's value is a number, or a list of them (or of such lists), written out");
-    for (size_t i = 0; i < vals.size(); i++)
-      if (g.elem == U32 && !isU32(vals[i])) fail(where[i], lit(vals[i]) + " is not a u32 (a whole number from 0 to 4294967295)");
-    std::string et = tyName(g.elem);
-    std::vector<std::string> types(g.dims.size() + 1);
-    types[g.dims.size()] = et;
-    for (size_t d = g.dims.size(); d-- > 0;) types[d] = "array<" + types[d + 1] + ", " + std::to_string(g.dims[d]) + ">";
-    size_t k = 0;
-    std::function<std::string(size_t)> emit = [&](size_t d) -> std::string {
-      if (d == g.dims.size()) { double x = vals[k++]; return g.elem == U32 ? u32Lit(x) : lit(x); }
-      std::string s = types[d] + "(";
-      for (size_t i = 0; i < g.dims[d]; i++) s += (i ? ", " : "") + emit(d + 1);
-      return s + ")";
-    };
+    for (size_t i = 0; i < g.vals.size(); i++)
+      if (g.elem == U32 && !isU32(g.vals[i])) fail(where[i], lit(g.vals[i]) + " is not a u32 (a whole number from 0 to 4294967295)");
     g.id = wgslName(home, name);
-    g.wgsl = "const " + g.id + ": " + types[0] + " = " + emit(0) + ";\n";
     return g;
   }
   // A number, or a list of these, all lists at one depth of one length: vals in order, dims each depth's length.
-  void leaves(std::vector<double>& vals, std::vector<size_t>& dims, size_t depth, std::vector<Tok>& where) {
+  void leaves(std::vector<double>& vals, std::vector<uint32_t>& dims, size_t depth, std::vector<Tok>& where) {
     Tok t = cur;
     if (accept('[')) {
-      size_t n = 0;
+      uint32_t n = 0;
       while (!accept(']')) {
         if (at(T_EOF)) fail(cur, "expected ']'");
         leaves(vals, dims, depth + 1, where), n++;
@@ -888,12 +934,13 @@ const Sig& GpuCtx::sig(Key k) {
   Sig g = t.header();
   return sigs[k] = g;
 }
-const Table& GpuCtx::table(Key k) {
+const TableRef& GpuCtx::table(Key k) {
   if (auto it = tables.find(k); it != tables.end()) return it->second;
   Tr t{*this, *k.first};
   Table g = t.table(k.first->vars[k.second]);
-  tableOrder.push_back(k);
-  return tables[k] = std::move(g);
+  TableRef r{g.name, (int)u.tables.size(), g.elem, g.dims};
+  u.tables.push_back(std::move(g));
+  return tables[k] = std::move(r);
 }
 int GpuCtx::strukt(Key k, const GpuFile& at, const Tok& from) {
   if (auto it = structOf.find(k); it != structOf.end()) return it->second;
@@ -903,41 +950,202 @@ int GpuCtx::strukt(Key k, const GpuFile& at, const Tok& from) {
   Tr t{*this, *k.first};
   Struct st = t.strukt(k.first->types[k.second]);
   busy.pop_back();
-  for (auto& o : structs)  // WGSL has one struct of a name, and structs keep theirs
+  for (auto& o : u.structs)  // WGSL has one struct of a name, and structs keep theirs
     if (o.name == st.name)
       failed(at, from.p, from.line, "two files' structs are named " + st.name + ", and a shader holds one struct of a name: rename one"), abort();
-  structs.push_back(std::move(st));
-  return structOf[k] = (int)structs.size() - 1;
+  u.structs.push_back(std::move(st));
+  return structOf[k] = (int)u.structs.size() - 1;
 }
+
+// ---- WGSL, from a unit ----
+struct Wgsl {
+  const Unit& u;
+  std::string out;
+  const Node& at(int x) { return u.nodes[x]; }
+  std::string ty(int t) { return gpu::tyName(u, t); }
+  std::string list(const Node& n, int from = 0) {
+    std::string s;
+    for (int i = from; i < n.nk; i++) s += (i > from ? ", " : "") + ex(u.kid(n, i));
+    return s;
+  }
+  std::string ex(int x) {
+    const Node& n = at(x);
+    auto k = [&](int i) { return ex(u.kid(n, i)); };
+    switch (n.op) {
+      case LIT:
+        if (n.ty == BOOL) return n.n ? "true" : "false";
+        if (n.ty == U32) return u32Lit(n.n);
+        return n.a ? "(" + lit(n.n) + ")" : lit(n.n);
+      case LOCAL: return slotName(n.a);
+      case GVAR: return u.tables[n.a].id;
+      case INDEX: return k(0) + "[" + k(1) + "]";
+      case FIELD: case SWIZZLE: return k(0) + "." + n.s;
+      case METHOD: return n.s + "(" + list(n) + ")";
+      case NEG: return "(-" + k(0) + ")";
+      case NOT: return "(!" + k(0) + ")";
+      case BIN: {
+        std::string a = k(0), b = k(1);
+        if (n.b) return "(" + a + " - " + b + " * floor(" + a + " / " + b + "))";
+        return "(" + a + " " + n.s + " " + b + ")";
+      }
+      case SELECT: return "select(" + k(2) + ", " + k(1) + ", " + k(0) + ")";
+      case CONV: return std::string(n.ty == U32 ? "u32(" : "f32(") + k(0) + ")";
+      case CALL: case BUILTIN: return n.s + "(" + list(n) + ")";
+      case STRUCT_: return u.structs[n.a].name + "(" + list(n) + ")";
+    }
+    return "?";
+  }
+  const Fn* fn = nullptr;
+  std::string slotName(int s) { return fn->slots[s].name; }
+  void line(int ind, const std::string& s) { out += std::string(2 * ind, ' ') + s + "\n"; }
+  void block(int x, int ind) {
+    const Node& b = at(x);
+    for (int i = 0; i < b.nk; i++) st(u.kid(b, i), ind);
+  }
+  void st(int x, int ind) {
+    const Node& n = at(x);
+    auto k = [&](int i) { return u.kid(n, i); };
+    switch (n.op) {
+      case VAR: return line(ind, "var " + slotName(n.a) + ": " + ty(n.ty) + " = " + ex(k(0)) + ";");
+      case ASSIGN: return line(ind, ex(k(0)) + " = " + ex(k(1)) + ";");
+      case IF: {
+        int conds = (n.nk - n.b) / 2;
+        for (int i = 0; i < conds; i++) line(ind, (i ? "} else if (" : "if (") + ex(k(2 * i)) + ") {"), block(k(2 * i + 1), ind + 1);
+        if (n.b) line(ind, "} else {"), block(k(n.nk - 1), ind + 1);
+        return line(ind, "}");
+      }
+      case WHILE: line(ind, "while (" + ex(k(0)) + ") {"), block(k(1), ind + 1); return line(ind, "}");
+      case FOR: {
+        std::string i = slotName(n.a), end = "t_" + std::to_string(n.b);
+        line(ind, "{");
+        line(ind + 1, "let " + end + " = " + ex(k(1)) + ";");
+        line(ind + 1, "for (var " + i + " = " + ex(k(0)) + "; " + i + " < " + end + "; " + i + " += 1.0) {");
+        block(k(2), ind + 2);
+        line(ind + 1, "}");
+        return line(ind, "}");
+      }
+      case RETURN: return line(ind, n.nk ? "return " + ex(k(0)) + ";" : "return;");
+      case BREAK: return line(ind, "break;");
+      case CONTINUE: return line(ind, "continue;");
+      case SWITCH: {
+        line(ind, "switch (" + ex(k(0)) + ") {");
+        for (int i = 1; i < n.nk; i++) {
+          const Node& arm = at(k(i));
+          if (arm.b < 0) line(ind + 1, "default: {");
+          else {
+            std::string cases;
+            for (int j = 0; j < arm.b; j++) cases += (j ? ", " : "") + u32Lit(u.vals[arm.a + j]);
+            line(ind + 1, "case " + cases + ": {");
+          }
+          block(u.kid(arm, 0), ind + 2), line(ind + 1, "}");
+        }
+        if (!n.b) line(ind + 1, "default: {}");
+        return line(ind, "}");
+      }
+    }
+  }
+  std::string function(const Fn& f) {
+    fn = &f, out = "fn " + f.entry + "(";
+    for (size_t i = 0; i < f.params.size(); i++) out += (i ? ", " : "") + std::string("p_") + f.params[i] + ": " + ty(f.types[i]);
+    out += ")" + (f.result == VOID ? std::string() : " -> " + ty(f.result)) + " {\n";
+    for (size_t i = 0; i < f.params.size(); i++) line(1, "var l_" + f.params[i] + " = p_" + f.params[i] + ";");
+    block(f.body, 1);
+    return out + "}\n";
+  }
+  std::string strukt(const Struct& st) {
+    std::string s = "struct " + st.name + " {\n";
+    for (auto& [n, ft] : st.fields) s += "  " + n + ": " + ty(ft) + ",\n";
+    return s + "}\n";
+  }
+  std::string table(const Table& g) {
+    std::string et = ty(g.elem);
+    std::vector<std::string> types(g.dims.size() + 1);
+    types[g.dims.size()] = et;
+    for (size_t d = g.dims.size(); d-- > 0;) types[d] = "array<" + types[d + 1] + ", " + std::to_string(g.dims[d]) + ">";
+    size_t k = 0;
+    std::function<std::string(size_t)> emit = [&](size_t d) -> std::string {
+      if (d == g.dims.size()) { double x = g.vals[k++]; return g.elem == U32 ? u32Lit(x) : lit(x); }
+      std::string s = types[d] + "(";
+      for (size_t i = 0; i < g.dims[d]; i++) s += (i ? ", " : "") + emit(d + 1);
+      return s + ")";
+    };
+    return "const " + g.id + ": " + types[0] + " = " + emit(0) + ";\n";
+  }
+};
 }  // namespace
 
-GpuInfo wgslOf(const GpuFile& file, size_t i, const GpuModule& module, const GpuFail& fail) {
+const char* tyName(const Unit& u, int t) { return t >= STRUCT ? u.structs[t - STRUCT].name.c_str() : TY_NAMES[t]; }
+
+// Which nodes are f32 literals alone, or arithmetic, comparisons, ?: and std/math's functions of only those: WGSL reads an
+// unsuffixed literal as an abstract float, and computes such an expression in double when the shader is made, rounding
+// it to f32 where it is used (16777216.0 + 1.0 is 16777217.0 there). The CPU does the same (gpu_eval.cpp).
+void folds(Unit& u) {
+  u.folds.assign(u.nodes.size(), 2);  // 2: not yet known
+  std::function<bool(int)> f = [&](int x) -> bool {
+    if (u.folds[x] != 2) return u.folds[x];
+    const Node& n = u.nodes[x];
+    auto all = [&](int from) {
+      bool ok = true;
+      for (int i = from; i < n.nk; i++) ok = f(u.kid(n, i)) && ok;  // (each kid's known after)
+      return ok;
+    };
+    auto f32s = [&] {
+      for (int i = 0; i < n.nk; i++) if (u.nodes[u.kid(n, i)].ty != F32) return false;
+      return true;
+    };
+    bool r = false;
+    switch (n.op) {
+      case LIT: r = n.ty == F32 || n.ty == BOOL; break;
+      case NEG: r = all(0) && n.ty == F32; break;
+      case BIN: r = all(0) && f32s() && (n.ty == F32 || (n.ty == BOOL && n.a != T_AND && n.a != T_OR)); break;
+      case SELECT: r = all(0) && n.ty == F32; break;
+      case BUILTIN: r = all(0) && n.ty == F32 && f32s() && n.a != B_VEC && n.a != B_MAT && n.a != B_UNPACK; break;
+      default: all(0);
+    }
+    return u.folds[x] = r;
+  };
+  for (int x = 0; x < (int)u.nodes.size(); x++) f(x);
+}
+
+GpuInfo translate(const GpuFile& file, size_t i, const GpuModule& module, const GpuFail& fail) {
+  auto unit = std::make_shared<Unit>();
   GpuCtx sh{module, fail};
-  std::map<Key, GpuInfo> done;
   std::map<Key, char> state;  // 1 translating, 2 translated
-  std::string all;
-  std::vector<std::pair<std::string, std::string>> fnDecls;
   std::function<void(Key, const GpuFile*, const Tok*)> visit = [&](Key k, const GpuFile* in, const Tok* from) {
     const GpuFnSrc& f = k.first->fns[k.second];
     if (state[k] == 2) return;
     if (state[k] == 1) fail(from ? *in : *k.first, from ? from->p : f.p, from ? from->line : f.line, "a gpu fn can't call itself, directly or through others: the GPU has no stack"), abort();
     state[k] = 1;
     Tr t{sh, *k.first};
-    done[k] = t.function(f);
+    Fn fn = t.function(f);
     for (auto& [d, at] : t.deps) visit(d, k.first, &at);
-    all += done[k].wgsl + "\n";
-    fnDecls.push_back({done[k].entry, done[k].wgsl});
+    sh.u.fns.push_back(std::move(fn));
     state[k] = 2;
   };
   visit({&file, i}, nullptr, nullptr);
-  std::string decls;
-  GpuInfo r = done[{&file, i}];
-  for (auto& st : sh.structs) decls += st.wgsl, r.decls.push_back({st.name, st.wgsl});
-  for (Key k : sh.tableOrder) decls += sh.tables[k].wgsl, r.decls.push_back({sh.tables[k].id, sh.tables[k].wgsl});
-  r.decls.insert(r.decls.end(), fnDecls.begin(), fnDecls.end());
+  Unit& u = sh.u;
+  std::map<std::string, int> fnAt;
+  for (size_t f = 0; f < u.fns.size(); f++) fnAt[u.fns[f].entry] = (int)f;
+  for (auto& n : u.nodes) if (n.op == CALL) n.a = fnAt[n.s];
+  folds(u);
+  Wgsl w{u};
+  GpuInfo r;
+  const Fn& top = u.fns.back();
+  r.names = top.params, r.name = top.name, r.entry = top.entry;
+  for (int p : top.types) r.types.push_back(gpu::tyName(u, p));
+  r.result = top.result == VOID ? "" : gpu::tyName(u, top.result);
+  std::string decls, all;
+  for (auto& st : u.structs) { std::string s = w.strukt(st); decls += s, r.decls.push_back({st.name, s}); }
+  for (auto& g : u.tables) { std::string s = w.table(g); decls += s, r.decls.push_back({g.id, s}); }
+  for (auto& f : u.fns) { std::string s = w.function(f); all += s + "\n", r.decls.push_back({f.entry, s}); }
   r.wgsl = decls + (decls.empty() ? "" : "\n") + all;
+  *unit = std::move(u);
+  r.unit = std::move(unit);
   return r;
 }
+}  // namespace gpu
+
+GpuInfo wgslOf(const GpuFile& file, size_t i, const GpuModule& module, const GpuFail& fail) { return gpu::translate(file, i, module, fail); }
 
 // ---- what the runtime keeps: each gpu fn's translation, by its function's name ----
 static Mutex gpuMu;
@@ -945,6 +1153,26 @@ static std::unordered_map<int, GpuInfo> gpuInfos;
 void gpuInfoSet(int sym, GpuInfo i) {
   std::lock_guard g(gpuMu);
   gpuInfos[sym] = std::move(i);
+}
+std::shared_ptr<const gpu::Unit> gpuUnitOf(int sym) {
+  std::lock_guard g(gpuMu);
+  auto it = gpuInfos.find(sym);
+  return it == gpuInfos.end() ? nullptr : it->second.unit;
+}
+static void unitState(StateIO& io, std::shared_ptr<const gpu::Unit>& p) {
+  uint8_t has = p != nullptr;
+  io.raw(has);
+  if (!has) return;
+  gpu::Unit u = io.loading ? gpu::Unit{} : *p;
+  io.each(u.nodes, [&](gpu::Node& n) { io.raw(n.op), io.raw(n.ty), io.raw(n.a), io.raw(n.b), io.raw(n.k), io.raw(n.nk), io.raw(n.line), io.raw(n.n), io.str(n.s); });
+  io.pods(u.kids), io.pods(u.vals), io.pods(u.folds);
+  io.each(u.structs, [&](gpu::Struct& s) { io.str(s.name), io.each(s.fields, [&](auto& f) { io.str(f.first), io.raw(f.second); }); });
+  io.each(u.tables, [&](gpu::Table& t) { io.str(t.name), io.str(t.id), io.raw(t.elem), io.pods(t.dims), io.pods(t.vals); });
+  io.each(u.fns, [&](gpu::Fn& f) {
+    io.str(f.name), io.str(f.entry), io.str(f.file), io.each(f.params, [&](std::string& x) { io.str(x); }), io.pods(f.types);
+    io.raw(f.result), io.raw(f.body), io.each(f.slots, [&](gpu::Slot& s) { io.str(s.name), io.raw(s.ty); });
+  });
+  if (io.loading) p = std::make_shared<const gpu::Unit>(std::move(u));
 }
 void gpuState(StateIO& io) {
   io.section("gpu");
@@ -961,6 +1189,7 @@ void gpuState(StateIO& io) {
     io.str(i.wgsl), io.str(i.entry), io.str(i.name), io.str(i.result);
     io.each(i.names, [&](std::string& x) { io.str(x); }), io.each(i.types, [&](std::string& x) { io.str(x); });
     io.each(i.decls, [&](auto& d) { io.str(d.first), io.str(d.second); });
+    unitState(io, i.unit);
   }
 }
 static GpuInfo gpuInfoOf(V f) {
@@ -1017,4 +1246,5 @@ static V n_wgsl(V f) {
   mapPut(m, "names", box(names)), mapPut(m, "types", box(types));
   return box(m);
 }
-void gpuInit() { native<n_wgsl>("wgsl"); }
+void gpuEvalInit();
+void gpuInit() { native<n_wgsl>("wgsl"), gpuEvalInit(); }
