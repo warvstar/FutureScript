@@ -79,6 +79,7 @@ module.exports = grammar({
     [$.test_declaration, $.identifier],
     [$.shared_declaration, $.identifier],
     [$._variable_declaration, $.identifier],
+    [$.while_statement, $.for_statement, $._primary, $.map_key],
   ],
 
   rules: {
@@ -266,11 +267,11 @@ module.exports = grammar({
     ),
 
     while_statement: $ => seq(
-      'while', field('condition', $._expression), field('body', $.block),
+      optional(seq(field('label', $.identifier), ':')), 'while', field('condition', $._expression), field('body', $.block),
     ),
 
     for_statement: $ => seq(
-      'for', field('name', $.identifier), 'in',
+      optional(seq(field('label', $.identifier), ':')), 'for', field('name', $.identifier), 'in',
       field('iterable', choice($._expression, $.range)), field('body', $.block),
     ),
 
@@ -292,8 +293,8 @@ module.exports = grammar({
       'return', optional(seq($._inline_value, field('value', $._expression))),
     )),
 
-    break_statement: _ => 'break',
-    continue_statement: _ => 'continue',
+    break_statement: $ => prec.right(seq('break', optional(seq($._inline_value, field('label', $.identifier))))),
+    continue_statement: $ => prec.right(seq('continue', optional(seq($._inline_value, field('label', $.identifier))))),
 
     atomic_statement: $ => seq('atomic', field('body', alias($._inline_block, $.block))),
 

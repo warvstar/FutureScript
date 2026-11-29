@@ -46,6 +46,8 @@ expect throws { l[1] }             // index 0..len-1 only, read or write
 var s = 0
 for i in 0..4 { s += i }           // also: list, map keys, str chars, fiber
 expect s == 6
+rows: for i in 0..3 { for j in 0..3 { if j > i { continue rows } if i == 2 { break rows } s += 1 } }
+expect s == 9                      // name: for / name: while; break name, continue name
 ```
 
 ## Builtins

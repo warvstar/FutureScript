@@ -986,6 +986,7 @@ struct Compiler : Gen, Namespaces {
     mix(F->nreg), mix(F->nfreg), mix(F->depth);
     for (auto& l : F->locals) mix(l.sym), mix(l.home);
     lp.ord = (int)F->loopSigs.size(), F->loopSigs.push_back(sig);
+    lp.outer = F->loop, lp.label = F->loopLabel, F->loopLabel = -1;
     lp.tries = F->tries.size(), lp.atomics = F->atomics, lp.handles = F->handles, loopBegin(lp);
   }
   void assumeHeld(Loop& lp) {  // at a back-edge or a continue
@@ -2267,6 +2268,17 @@ struct Compiler : Gen, Namespaces {
     if (at('{')) return block(), false;
     if (at(T_ID) && cur.sym == S_parallel && peek().t == T_ID && peek().sym == K_for) return next(), parallelFor(), false;
     if (at(T_ID) && cur.sym == S_shared && peek().t == T_ID && peek().sym == K_var && !peek().nl) return next(), sharedVar(), false;
+    if (at(T_ID) && cur.sym >= NKW && peek().t == ':') {  // outer: for x in xs { ... break outer }
+      Lexer s = lx;
+      s.next();
+      if (Tok k = s.next(); k.t == T_ID && !k.nl && (k.sym == K_for || k.sym == K_while)) {
+        Tok name = cur;
+        for (Loop* l = F->loop; l; l = l->outer)
+          if (l->label == name.sym) failAt(name.p, name.line, "@duplicate a loop inside the loop labeled '%s' can't be labeled '%s' too", symName(name.sym).c_str(), symName(name.sym).c_str());
+        next(), next(), F->loopLabel = name.sym;
+        return stmt();
+      }
+    }
     if (at(T_ID)) switch (cur.sym) {
         case K_var: {
           next();
@@ -2353,12 +2365,21 @@ struct Compiler : Gen, Namespaces {
           next();
           if (!F->loop && F->parVar >= 0) failAt(prev.p, prev.line, "@parallel a parallel for's body can't %s: every iteration runs", name(prev.sym));
           if (!F->loop) failAt(prev.p, prev.line, "@misplaced '%s' outside a loop", name(prev.sym));
-          for (int i = F->atomics; i > F->loop->atomics; i--)
-            i == 1 && F->retry ? commitOrRetry(false) : callNative("atomic@end", true);
-          for (int i = F->handles; i > F->loop->handles; i--) callNative("handle@end", true);
-          if (prev.sym == K_break) F->loop->out &= F->facts;
-          else assumeHeld(*F->loop);
-          leaveTries(F->loop->tries), jump(*F->loop, prev.sym == K_break), F->live = false;
+          {
+            bool brk = prev.sym == K_break;
+            Loop* to = F->loop;  // break outer / continue outer: the enclosing loop labeled outer
+            if (at(T_ID) && !cur.nl && cur.sym >= NKW) {
+              Loop* l = F->loop;
+              while (l && l->label != cur.sym) l = l->outer;
+              if (l) to = l, next();
+            }
+            for (int i = F->atomics; i > to->atomics; i--)
+              i == 1 && F->retry ? commitOrRetry(false) : callNative("atomic@end", true);
+            for (int i = F->handles; i > to->handles; i--) callNative("handle@end", true);
+            if (brk) to->out &= F->facts;
+            else assumeHeld(*to);
+            leaveTries(to->tries), jump(*to, brk), F->live = false;
+          }
           return false;
         case K_class: case K_import: fail("@misplaced '%s' is only allowed at top level", name(cur.sym));
         case K_fn:

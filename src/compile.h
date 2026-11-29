@@ -262,6 +262,7 @@ struct Jumps {  // a few forward branches to patch to one place (no heap allocat
 // at, out: the locals proven numbers at its top, and where it exits (its top's, and each break's); assumed: those it
 // assigns that tier 2 took to stay numbers (loopTop), which every back-edge must show again (assumeHeld)
 struct Loop { std::vector<int> brk, cont; Jumps exit; size_t tries = 0; int top = 0, contAt = 0, depth = 0, atomics = 0, handles = 0, ord = -1;
+              Loop* outer = nullptr; int label = -1;  // the loop around it; `name: for`: name
               std::bitset<1024> at, out; std::vector<std::pair<int, int>> assumed; };
 constexpr int HOT = 1000;  // calls before a function is compiled again (tier 2)
 struct TryAt { int r = 0, pc = 0, done = 0; };  // a try being compiled: its record's first slot, branches to patch
@@ -302,6 +303,7 @@ struct Fun {  // per-function emission state
   std::bitset<1024> facts;  // locals proven to hold numbers here, by home + 128 (see proveOperands)
   bool live = true;        // false after return/break/continue, until the next join point
   Loop* loop = nullptr;
+  int loopLabel = -1;  // `name: for`/`name: while`: the loop about to start takes it
   Loop* retry = nullptr;  // the outermost atomic { } being compiled: its exits commit, or run it again (atomicStmt)
   // Tier 2 (a recompile of a hot function): spec = parameters it speculates are numbers (bit i: the i-th
   // declared one); self = the function's own name if its recursive calls are assumed to return numbers,
