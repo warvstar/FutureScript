@@ -745,27 +745,36 @@ std::string memberHint(K k, const std::string& name, bool call, const std::strin
   }
   return "";
 }
-// A call that leaves some of f's optional parameters out: its window holds `have` values (with the receiver or
-// closure), f takes f->arity. Natively the code returned (a padStub) sets the rest to nil, then jumps to f's code
-// (vm->padTo); past 8 parameters f reads all of them from vm->padBuf. In wasm the caller passes nil for the
-// parameters it lacks, as far as the four passed as arguments; past those, f reads the window, padded here.
+// A call whose arguments f doesn't take as they are: it leaves some of f's optional parameters out, or f collects
+// the rest in a list (...xs). The window holds `have` values (with the receiver or closure); f takes f->arity (its
+// last the list, if it has one). Natively they go to vm->padBuf, and the code returned (a padStub) loads them, then
+// jumps to f's code (vm->padTo). In wasm the callee's parameters are its caller's window (the callers of rt_prep pass
+// the first four from there too): they are written in place.
 [[noreturn]] static void arityError(Fn* f, int n, int self) {
-  int most = f->arity - self, least = most - f->opt;
+  int most = f->arity - self - f->rest, least = most - f->opt;
+  if (f->rest) ERR("@arity %s expects at least %d argument%s, got %d", symName(f->name).c_str(), least, least == 1 ? "" : "s", n);
   if (f->opt) ERR("@arity %s expects %d to %d arguments, got %d", symName(f->name).c_str(), least, most, n);
   ERR("@arity %s expects %d arguments, got %d", symName(f->name).c_str(), most, n);
 }
 static void* padded(Fn* f, V* w, int have) {
-  if (have >= f->arity) return f->code;
+  if (!f->rest && have >= f->arity) return f->code;
+  int named = f->arity - f->rest;
+  V rest = NIL;
+  if (f->rest) {
+    List* l = make<List>();
+    if (have > named) l->v().assign(w + named, w + have);
+    rest = box(l), have = std::min(have, named);
+  }
 #if __wasm__
-  for (int i = have; i < f->arity; i++) w[i] = NIL;  // (the callee's frame starts at the window: these are its homes)
+  for (int i = have; i < named; i++) w[i] = NIL;
+  if (f->rest) w[named] = rest;
   return f->code;
 #else
+  for (int i = 0; i < have; i++) vm->padBuf[i] = w[i];
+  for (int i = have; i < named; i++) vm->padBuf[i] = NIL;
+  if (f->rest) vm->padBuf[named] = rest;
   vm->padTo = f->code;
-  if (f->arity > 8) {
-    for (int i = 0; i < have; i++) vm->padBuf[i] = w[i];
-    for (int i = have; i < f->arity; i++) vm->padBuf[i] = NIL;
-  }
-  return padStub(have, f->arity);
+  return padStub(f->arity);
 #endif
 }
 static void* rt_prep(V* w, uint64_t n, uint64_t sym, V sup, IC* ic) {
@@ -791,7 +800,7 @@ static void* rt_prep(V* w, uint64_t n, uint64_t sym, V sup, IC* ic) {
       std::string hint = is(r, K::List) || is(r, K::Str) ? memberHint(obj(r)->kind, method, true, is(r, K::List) ? "l" : "s") : "";
       ERR("@no-method %s has no method '%s'%s", typeName(r), method.c_str(), hint.c_str());
     }
-    if (ic && is(r, K::Inst) && f->arity == (int)n + 1) *ic = {header(obj(r)), (uint64_t)f->code};
+    if (ic && is(r, K::Inst) && f->arity == (int)n + 1 && !f->rest) *ic = {header(obj(r)), (uint64_t)f->code};
   } else if (is(r, K::Fn)) {
     f = as<Fn>(r);
     if (f->op) return effPrep(f, w, n);  // an effect's operation: a handler, the builtin, or an error
@@ -800,7 +809,6 @@ static void* rt_prep(V* w, uint64_t n, uint64_t sym, V sup, IC* ic) {
       arityError(f, (int)n, 0);
     }
     memmove(w, w + 1, n * 8);
-    if ((int)n < f->arity) w[n] = NIL;  // (the caller passes it too: nil for the first one left out)
     return padded(f, w, (int)n);
   } else if (is(r, K::Clo)) f = as<Clo>(r)->fn;
   else if (is(r, K::Class)) {
@@ -831,11 +839,24 @@ static void* rt_prep(V* w, uint64_t n, uint64_t sym, V sup, IC* ic) {
       return identCode;
     }
     if (!arityFits(f, (int)n + 1)) arityError(f, (int)n, 1);
-    if (ctor && f->arity == (int)n + 1) *ctor = {r, (uint64_t)f->code};  // the site allocates inline from now on (until the next reload)
+    if (ctor && f->arity == (int)n + 1 && !f->rest) *ctor = {r, (uint64_t)f->code};  // the site allocates inline from now on (until the next reload)
     return padded(f, w, (int)n + 1);
   } else ERR("@not-callable cannot call %s", typeName(r));
   if (!arityFits(f, (int)n + 1)) arityError(f, (int)n, 1);
   return padded(f, w, (int)n + 1);
+}
+// f(...xs), o.m(a, ...xs), C(...xs): the arguments, gathered in a list, go to the window rt_prep reads (sym: 0, or
+// the method's), then to the callee. (A C++ frame between: a fiber may still yield in it, as in an effect handler.)
+static V n_spreadCall(V target, V sym, V args) {
+  const std::vector<V>& v = as<List>(args)->v();
+  if (v.size() > 64) ERR("@limit a call passes at most 64 arguments, got %zu", v.size());
+  V w[72] = {};  // (room for the receiver, 64 arguments and what padded writes past them)
+  w[0] = target;
+  std::copy(v.begin(), v.end(), w + 1);
+  volatile V keep = args;
+  (void)keep;
+  void* code = rt_prep(w, v.size(), (uint64_t)num(sym), 0, nullptr);
+  return vmEnter(code, w);
 }
 static V rt_numchk(V v) { return isNum(v) ? v : (ERR("@operand expected a number, got %s", typeName(v)), v); }
 static void rt_poll();
@@ -1001,6 +1022,16 @@ static V rt_printArgs(V* w, uint64_t n) {
   return box(newStr(out));
 }
 V binopValue(V a, V b, int op) { return rt_binop(a, b, op); }
+// [a, ...xs, b] and f(a, ...xs, b) gather their values in a list: one value, or all of a list's (compile.cpp exprList)
+static V n_spreadAdd(V l, V v, V all) {
+  std::vector<V>& out = as<List>(l)->v();
+  if (all == FALSE_) return out.push_back(v), l;
+  if (!is(v, K::List)) ERR("@type ... spreads a list, got %s", typeName(v));
+  std::vector<V> in = as<List>(v)->v();  // (a copy: v may be l)
+  out.insert(out.end(), in.begin(), in.end());
+  return l;
+}
+static V n_spreadPrint(V l) { return rt_printArgs(as<List>(l)->v().data(), as<List>(l)->v().size()); }
 static V n_str(V v) { return is(v, K::Str) ? v : box(newStr(toStr(v))); }
 static V n_len(V v) {
   if (is(v, K::Str)) return box((double)as<Str>(v)->len);
@@ -1388,12 +1419,12 @@ static V n_listDir(V path) {  // a directory's entries, sorted; nil if it isn't 
   std::vector<std::string> names;
   return listDir(std::string(svArg(path, "listDir()")), names) ? strList(names) : NIL;
 }
-static V n_arity(V f) {  // [least, most]: how many arguments f takes (its optional parameters make the two differ)
+static V n_arity(V f) {  // [least, most]: how many arguments f takes (optional parameters make them differ; ...rest: most is nil)
   Fn* fn = is(f, K::Clo) ? as<Clo>(f)->fn : is(f, K::Fn) ? as<Fn>(f) : nullptr;
   if (!fn) ERR("@argument arity() expects a function, got %s", typeName(f));
-  int most = fn->arity - is(f, K::Clo);
+  int most = fn->arity - is(f, K::Clo) - fn->rest;
   List* l = make<List>();
-  l->v().push_back(box((double)(most - fn->opt))), l->v().push_back(box((double)most));
+  l->v().push_back(box((double)(most - fn->opt))), l->v().push_back(fn->rest ? NIL : box((double)most));
   return box(l);
 }
 static V n_time() {  // seconds since 1970
@@ -1515,7 +1546,7 @@ void rtInit() {
   native<n_slice>("slice@"), native<n_pow>("pow@");
   native<n_floor>("floor"), native<n_sqrt>("sqrt"), native<newFiber>("fiber");
   native<n_time>("time"), native<n_json>("json"), native<n_parseJson>("parseJson");
-  native<n_args>("args"), native<n_listDir>("listDir"); native<n_arity>("arity");
+  native<n_args>("args"), native<n_listDir>("listDir"); native<n_arity>("arity"), native<n_spreadCall>("call@spread"), native<n_spreadAdd>("spread@add"), native<n_spreadPrint>("spread@print");
   method<+[](V f) { return fiberResume(f, NIL); }>(K::Fiber, S_resume), method<fiberResume>(K::Fiber, S_send);
   method<+[](V f) { return boxb(as<Fiber>(f)->state == FIB_DONE); }>(K::Fiber, S_done);
   method<l_push>(K::List, S_push), method<l_pop>(K::List, S_pop), method<n_len>(K::List, S_len);

@@ -1,4 +1,4 @@
-// Optional parameters: fn f(a, b?) / b?: T. Errors the compiler can see.
+// Optional parameters (fn f(a, b?), b?: T), ...rest and spreading: errors the compiler can see.
 
 fn compileErr(src) { return run({source: src}).err }
 
@@ -31,4 +31,25 @@ test "an override keeps which parameters are optional" {
 test "arity" {
   expect arity(fn(a, b?, c?) { return a }) == [1, 3]
   expect throws { arity("f") }
+}
+test "...rest is last, never optional" {
+  expect compileErr("fn g(...a, b) \{ }").has("must be the last parameter")
+  expect compileErr("fn g(...a?) \{ }").has("drop the '?'")
+}
+test "a call of a function with ...rest passes at least the others" {
+  expect compileErr("fn g(a, ...r) \{ }\nfn f() \{ g() }").has("'g' expects at least 1 argument, got 0 [arity]")
+  expect compileErr("fn g(a, ...r) \{ }\nfn f() \{ g(1) g(1, 2, 3) }") == ""
+  expect compileErr("class C \{ fn m(a, ...r) \{ } }\nfn f() \{ var c = C() c.m() }").has("expects at least 1 argument (a, ...r), got 0")
+}
+test "an override keeps ...rest" {
+  expect compileErr("class A \{ fn m(a, ...r) \{ } }\nclass B : A \{ override fn m(a, b) \{ } }").has("must both end in ...rest or neither")
+}
+test "spreading" {
+  expect compileErr("print(len(...[1]))").has("...xs spreads a list into a call's arguments or a list's items, not here")
+  fn two(a, b) { return a + b }
+  var xs = [1, 2]
+  expect two(...xs) == 3 && [0, ...xs, ...xs] == [0, 1, 2, 1, 2]
+  expect throws { two(...[1, 2, 3]) }
+  expect throws { two(...nil) }
+  expect arity(fn(a, ...r) { return a }) == [1, nil]
 }

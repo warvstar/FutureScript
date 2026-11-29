@@ -206,7 +206,7 @@ std::string_view gapBefore(std::string_view src, const Piece& left, const Piece&
   }
   if (a == '{' && b == '}') return left.space == Spacing::Block && !gap.empty() ? " " : "";
   if (b == ')' || b == ']' || b == ',' || b == ';' || b == '.' || b == T_OPT_DOT || b == T_DOTDOT) return "";
-  if (a == '(' || a == '[' || a == '.' || a == T_OPT_DOT || a == T_DOTDOT) return "";
+  if (a == '(' || a == '[' || a == '.' || a == T_OPT_DOT || a == T_DOTDOT || a == T_SPREAD) return "";
   if (b == ':' && (right.space == Spacing::Normal || right.space == Spacing::Slice)) return "";
   if ((a == ':' && left.space == Spacing::Slice) || right.space == Spacing::Optional) return "";
   if (b == '{' || b == '}' || a == '{') {

@@ -50,7 +50,7 @@ std::vector<CompileDiagnostic> compileDiagnostics(const std::string& path, Compi
 Compiled programFromSource(const std::string& path);
 
 // ---------------- lexer ----------------
-enum { T_EOF = 256, T_NUM, T_STR, T_ID, T_EQ, T_NE, T_LE, T_GE, T_DOTDOT, T_AND, T_OR, T_NULLISH, T_ADDEQ, T_SUBEQ, T_MULEQ, T_DIVEQ, T_SHL, T_SHR, T_POW, T_OPT_DOT, T_ERR };
+enum { T_EOF = 256, T_NUM, T_STR, T_ID, T_EQ, T_NE, T_LE, T_GE, T_DOTDOT, T_AND, T_OR, T_NULLISH, T_ADDEQ, T_SUBEQ, T_MULEQ, T_DIVEQ, T_SHL, T_SHR, T_POW, T_OPT_DOT, T_ERR, T_SPREAD };
 inline const char two[][3] = {"==", "!=", "<=", ">=", "..", "&&", "||", "??", "+=", "-=", "*=", "/=", "<<", ">>", "**", "?."};
 struct Tok { int t = 0, line = 0, sym = -1, len = 0; bool nl = false; double n = 0; const char* p = ""; };
 inline bool idc(char c) { return ((c | 32) >= 'a' && (c | 32) <= 'z') || c == '_'; }
@@ -124,6 +124,7 @@ struct Lexer {
       err = *p == '=' ? "write a lambda as fn(x) { return x }" : "use '+= 1' to increment";
       return p += 2, k.t = T_ERR, k;
     }
+    if (p[0] == '.' && p[1] == '.' && p[2] == '.') return p += 3, k.t = T_SPREAD, k;  // ...xs: rest parameter, spread
     for (int i = 0; i < int(sizeof two / sizeof *two); i++)
       if (p[0] == two[i][0] && p[1] == two[i][1]) return p += 2, k.t = T_EQ + i, k;
     if ((unsigned char)*p >= 0x80) {  // (a token is ASCII: past it, the compiler would index its tables with it)

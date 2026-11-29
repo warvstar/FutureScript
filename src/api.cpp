@@ -389,7 +389,7 @@ static std::vector<std::string> entries(const std::string& text) {
 // ensures or invariant gone (they may have relied on it), or a variant added (a match without else no longer covers
 // the enum). An edited clause is one gone and one added. Adding an ensures or invariant, or dropping a requires, is
 // compatible.
-// A function that only gained optional parameters at the end (fn f(a) -> fn f(a, b?)) still takes every call it did.
+// A function that only gained optional parameters at the end (fn f(a) -> fn f(a, b?), or ...rest) still takes every call it did.
 static bool widened(const std::string& was, const std::string& now) {
   auto split = [](const std::string& d, std::string& head, std::vector<std::string>& ps, std::string& tail) {
     size_t open = d.find('(');
@@ -415,7 +415,8 @@ static bool widened(const std::string& was, const std::string& now) {
   std::vector<std::string> p1, p2;
   if (!split(was, h1, p1, t1) || !split(now, h2, p2, t2) || h1 != h2 || t1 != t2 || p2.size() <= p1.size()) return false;
   for (size_t i = 0; i < p2.size(); i++) {
-    if (i < p1.size() ? p1[i] != p2[i] : p2[i].find_first_of("?:") == std::string::npos || p2[i][p2[i].find_first_of("?:")] != '?') return false;
+    auto optional = [](const std::string& p) { size_t q = p.find_first_of("?:"); return p.starts_with("...") || (q != std::string::npos && p[q] == '?'); };
+    if (i < p1.size() ? p1[i] != p2[i] : !optional(p2[i])) return false;
   }
   return true;
 }

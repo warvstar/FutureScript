@@ -854,12 +854,22 @@ V n_spawn(V f, V args) {
   size_t n = as<List>(args)->v().size();
   int want = fn->arity - is(f, K::Clo);
   if (!arityFits(fn, (int)n + is(f, K::Clo))) {
+    int named = want - fn->rest;
+    if (fn->rest) rtError(ra, "@arity %s expects at least %d arguments, got %d", symName(fn->name).c_str(), named - fn->opt, (int)n);
     if (fn->opt) rtError(ra, "@arity %s expects %d to %d arguments, got %d", symName(fn->name).c_str(), want - fn->opt, want, (int)n);
     rtError(ra, "@arity %s expects %d arguments, got %d", symName(fn->name).c_str(), want, (int)n);
   }
-  if ((int)n < want) {  // the optional ones left out: nil
+  if ((int)n < want || fn->rest) {  // the optional ones left out: nil; ...rest: the ones past the others, in a list
+    const std::vector<V>& v = as<List>(args)->v();
+    int named = want - fn->rest;
     List* l = make<List>();
-    l->v() = as<List>(args)->v(), l->v().resize(want, NIL), args = box(l), n = want;
+    l->v().assign(v.begin(), v.begin() + std::min((int)n, named)), l->v().resize(named, NIL);
+    if (fn->rest) {
+      List* r = make<List>();
+      if ((int)n > named) r->v().assign(v.begin() + named, v.end());
+      l->v().push_back(box(r));
+    }
+    args = box(l), n = want;
   }
   if (n > 7) rtError(ra, "@limit spawn passes at most 7 arguments (put more in a list)");
   Writer w;  // one message, so values the arguments and globals share stay shared

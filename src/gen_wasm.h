@@ -537,7 +537,7 @@ struct Gen : CState {
       vmb(), mem(I32_LOAD, 2, ic + 8), set(T), br(BR, F->blocks - 1), close();  // the method (low half)
       prep(base, n, sym, -1, ic), close();
     } else prep(base, n, sym, super ? global(F->cls).slot : -1, 0);
-    callCode(base, n + 1);  // (calling a plain function, rt_prep shifted the window down: one value is junk)
+    callCode(base, std::max(n + 1, (int)NA));  // (a plain function: rt_prep shifted the window down; past n, what rt_prep wrote: see padded)
   }
   // C(args) for a top-level class C: allocated inline on an inline-cache hit, as in gen_a64.h.
   void ld32(u32 addr, u32 off = 0) { get(addr), mem(I32_LOAD, 2, off); }
@@ -559,7 +559,7 @@ struct Gen : CState {
     get(T4), op(I64_EXTEND_U), i64c(PTR), op(I64_OR), set(R0), st(0, base);
     vmb(), mem(I64_LOAD, 3, ic + 8), op(I32_WRAP), set(T), br(BR, F->blocks - 1), close();
     prep(base, n, 0, -1, ic), close();
-    callCode(base, n + 1);
+    callCode(base, std::max(n + 1, (int)NA));
   }
   void rel(u32* stub, RelKind kind) {  // a field wasm.cpp fills in (see RelKind)
     auto& k = F->k;

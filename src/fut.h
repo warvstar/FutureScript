@@ -154,9 +154,11 @@ struct List : Obj {
     std::vector<uint8_t>().swap(bits);
   }
 };
-struct Fn : Obj { static constexpr K KIND = K::Fn; void* code; int arity, name, op = 0, opt = 0; };  // op: an effect operation (effects.cpp); opt: how many of its last parameters are optional (`b?`)
-void* padStub(int have, int arity);  // jit.cpp: sets x(have)..x(arity-1) to nil (x8 = vm->padBuf past 8), then vm->padTo
-inline bool arityFits(const Fn* f, int n) { return n <= f->arity && n >= f->arity - f->opt; }  // n arguments (closures, methods: with the first)
+struct Fn : Obj { static constexpr K KIND = K::Fn; void* code; int arity, name, op = 0, opt = 0; bool rest = false; };  // op: an effect operation (effects.cpp); opt: how many of its last parameters are optional (`b?`); rest: the last is ...xs (counted in arity)
+void* padStub(int arity);  // jit.cpp: loads x0.. (and x8 past 8) from vm->padBuf, then jumps to vm->padTo
+inline int shapeOf(const Fn* f) { return f->arity | f->opt << 16 | f->rest << 24; }  // as the compiler compares them (Span::shape)
+inline void setShape(Fn* f, int s) { f->arity = s & 0xffff, f->opt = s >> 16 & 0xff, f->rest = s >> 24 & 1; }
+inline bool arityFits(const Fn* f, int n) { return (f->rest || n <= f->arity) && n >= f->arity - f->rest - f->opt; }  // n arguments (closures, methods: with the first)
 inline u32 classCount;
 // A class's field layout: field syms, the index being the slot. Every isolate shares it. It only grows, under
 // layoutMu, so a field's slot never changes (each isolate's caches stay right) and readers need no lock.

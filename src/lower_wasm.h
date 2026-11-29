@@ -353,7 +353,7 @@ struct LowerWasm : Passes {
       vmb(), mem(I32_LOAD, 2, io + 8), set(T), brA(BR, nest() - 1), close();  // the method
       prep(n, sym, -1, ic), close();
     } else prep(n, sym, super ? superSlot : -1, -1);
-    callCode(n + 1);  // (calling a plain function, rt_prep shifted the window down)
+    callCode(std::max(n + 1, (int)NA));  // (a plain function: rt_prep shifted the window down; past n, what rt_prep wrote)
   }
   void construct(int n, int ic) {  // C(args): allocated inline on an inline cache hit (gen_wasm.h constructCall)
     u32 io = vo(&vm->ics[ic]);
@@ -374,7 +374,7 @@ struct LowerWasm : Passes {
     get(FP), get(T4), op(I64_EXTEND_U), i64c((int64_t)PTR), op(I64_OR), mem(I64_STORE, 3, 0);
     vmb(), mem(I64_LOAD, 3, io + 8), op(I32_WRAP), set(T), brA(BR, nest() - 1), close();
     prep(n, 0, -1, ic), close();
-    callCode(n + 1);
+    callCode(std::max(n + 1, (int)NA));
   }
   void field(Ins& i) {  // the result in R0 (gen_wasm.h field)
     bool st = i.sub;

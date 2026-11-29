@@ -1159,11 +1159,20 @@ EXPORT(fut_apply) const char* futApply(int id, const char* args) {
   V f = jsPinned(id);
   if (f == NIL) ERR("@js a fut function called from JavaScript after it was released");
   V a = fromJs(args);
+  volatile V hold = a;  // (rest below allocates)
+  (void)hold;
   std::vector<V>& v = as<List>(a)->v();
   Fn* fn = is(f, K::Clo) ? as<Clo>(f)->fn : as<Fn>(f);
-  int want = fn->arity - is(f, K::Clo);
-  if ((int)v.size() > want) v.resize(want);  // JavaScript passes extra arguments freely (index, array, ...)
-  while ((int)v.size() < want) v.push_back(NIL);
+  int want = fn->arity - is(f, K::Clo), named = want - fn->rest;
+  V rest = NIL;
+  if (fn->rest) {  // ...rest: the ones past the others
+    List* r = make<List>();
+    if ((int)v.size() > named) r->v().assign(v.begin() + named, v.end());
+    rest = box(r);
+  }
+  if ((int)v.size() > named) v.resize(named);  // JavaScript passes extra arguments freely (index, array, ...)
+  while ((int)v.size() < named) v.push_back(NIL);
+  if (fn->rest) v.push_back(rest);
   if (want > 7) ERR("@js a function called from JavaScript takes at most 7 parameters");
   V args8[8] = {};
   int k = 0;

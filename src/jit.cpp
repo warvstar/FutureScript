@@ -370,18 +370,16 @@ u32* staleThunk(int sym) {  // x1 = caller's return address (b from the stub lea
 }
 V vmEnter(void* code, V* args) { return enter(code, args, vm); }
 static_assert(offsetof(VM, padTo) == PADOFF && offsetof(VM, padBuf) == PADOFF + 8);
-void* padStub(int have, int arity) {  // one per (have, arity), shared by every function: what to call is in vm->padTo
+void* padStub(int arity) {  // one per arity, shared by every function: what to call is in vm->padTo
   using namespace a64;
   static Mutex mu;
-  static std::map<int, void*> made;
+  static void* made[66];
   Locked l(mu);
-  void*& s = made[have << 8 | arity];
+  void*& s = made[arity];
   if (s) return s;
-  Code k{{}, {}, {}, "<optional parameters>", ""};
-  for (int i = have; i < arity && i < 8; i++) k.c.push_back(mov(i, 27));  // nil
-  k.c.push_back(addi(16, 28, PADOFF & 0xfff)), k.c.push_back(addhi(16, 16, PADOFF >> 12));
-  if (arity > 8) k.c.push_back(addi(8, 16, 8));  // the parameters past the 8th: vm->padBuf
-  k.c.push_back(ldr(16, 16, 0)), k.c.push_back(br(16));
+  Code k{{addi(8, 28, PADOFF & 0xfff), addhi(8, 8, PADOFF >> 12), ldr(16, 8, 0), addi(8, 8, 8)}, {}, {}, "<arguments>", ""};  // x8 = vm->padBuf
+  for (int i = 0; i < arity && i < 8; i++) k.c.push_back(ldr(i, 8, 8 * i));
+  k.c.push_back(br(16));
   return s = jitInstall(k);
 }
 bool readFile(const std::string& path, std::string& out) {
@@ -450,11 +448,11 @@ void platformInit() {
   using namespace a64;
   Code t{{ldr(16, 28, HOFF(H_UNDEF)), blr(16)}, {}, {}, "<undefined>", ""};
   trap = jitInstall(t);
-  // enter(code, args[8], vm): save the callee-saved regs we pin (x26 stack limit, x27 QNAN, x28 VM), load args, call.
+  // enter(code, args, vm): x8 = args, read past the 8th (vmEnter: 8 values, or as many as the callee takes); save the callee-saved regs we pin (x26 stack limit, x27 QNAN, x28 VM), load args, call.
   Code e{{stp_pre(29, 30), addi(29, SP, 0), stp_pre(26, 27), stp_pre(28, 19), mov(9, 0), mov(28, 2), ldr(26, 28, 8),
           movz(27, 0x7ffc, 3), mov(10, 1)}, {}, {}, "<enter>", ""};
   for (u32 i = 0; i < 8; i++) e.c.push_back(ldr(i, 10, i * 8));
-  for (u32 i : {blr(9), ldp_post(28, 19), ldp_post(26, 27), ldp_post(29, 30), RET}) e.c.push_back(i);
+  for (u32 i : {mov(8, 10), blr(9), ldp_post(28, 19), ldp_post(26, 27), ldp_post(29, 30), RET}) e.c.push_back(i);
   enter = (V(*)(void*, const V*, VM*))jitInstall(e);
 }
 

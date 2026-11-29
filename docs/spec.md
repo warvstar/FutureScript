@@ -67,6 +67,7 @@ channel(n)  cores()      see Isolates
 run(path)  run({source, args, timeout})   fut in a child process -> {code, out, err, timedOut}
 isa(v, C)                is v an instance of class C (by name: one made before a reload counts)
 typeOf(v)                "nil" "bool" "number" "string" "list" "map" "function" "class" "instance" "js value" ...
+arity(f) -> [least, most]   how many arguments f takes (optional parameters: a range; ...rest: most is nil)
 todo()                   placeholder body: throws "f() is not implemented yet"
 time()                   seconds since 1970
 json(v)  parseJson(s)    data <-> JSON text (nil is null)
@@ -105,6 +106,8 @@ fn f() { var x = 0 var g = fn() { x += 1 } g() return x }
 expect f() == 0                    // closures copy locals; share via list/map or globals
 fn greet(name, greeting?: str) { return "{greeting ?? "hello"} {name}" }   // b? optional (trailing): nil when left out
 expect greet("ann") == "hello ann" && greet("bo", "hi") == "hi bo" && arity(greet) == [1, 2]   // no defaults: ?? at the use
+fn sum(...xs) { var s = 0 for x in xs { s += x } return s }   // ...xs (last): the arguments past the others, in a list
+expect sum() == 0 && sum(1, 2) == 3 && sum(...[1, 2, 3]) == 6 && [0, ...[1, 2]] == [0, 1, 2]   // ... spreads a list in a call or list
 class Shape { fn init(n) { self.n = n } fn area() { return 0 } }   // undeclared fields: made by assignment
 class Sq : Shape {
   var n

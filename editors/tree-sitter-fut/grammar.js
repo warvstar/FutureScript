@@ -152,6 +152,7 @@ module.exports = grammar({
     parameters: $ => seq('(', optional(commaSeparated($.parameter)), ')'),
 
     parameter: $ => seq(
+      optional(field('rest', '...')),
       field('name', $.identifier),
       optional(field('optional', '?')),
       optional(seq(':', field('type', $._type))),
@@ -415,12 +416,14 @@ module.exports = grammar({
     )),
 
     arguments: $ => seq(
-      alias($._inline_paren, '('), optional(commaSeparated($._expression)), ')',
+      alias($._inline_paren, '('), optional(commaSeparated(choice($._expression, $.spread_element))), ')',
     ),
+
+    spread_element: $ => seq('...', $._expression),
 
     parenthesized_expression: $ => seq(choice('(', alias($._inline_paren, '(')), $._expression, ')'),
 
-    list: $ => seq(choice('[', alias($._inline_bracket, '[')), optional(commaSeparated($._expression)), ']'),
+    list: $ => seq(choice('[', alias($._inline_bracket, '[')), optional(commaSeparated(choice($._expression, $.spread_element))), ']'),
 
     map: $ => seq('{', optional(commaSeparated($.pair)), '}'),
 
