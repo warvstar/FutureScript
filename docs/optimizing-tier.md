@@ -1,7 +1,7 @@
 # An optimizing tier for fut
 
 Status: on by default natively (arm64); `FUT_OPT=0` turns it off. Phases 1 and 2 are done there, with the pieces of
-phase 4 that sieve needed; inlining (phase 3), the wasm lowering and OSR are not started. Read this before changing
+phase 4 that sieve needed, and OSR; inlining (phase 3) and the wasm lowering are not started. Read this before changing
 `tierUp`, the inline caches, or the frame layout.
 
 What exists:
@@ -33,12 +33,21 @@ What exists:
   slower); helpers save live scratch registers themselves; calls in cold code save around themselves.
 - A sampler thread marks the running function every millisecond (`vm->poll` bit 128); two samples tier it up, so a
   long loop in a function called once gets its next call optimized (`FUT_NO_SAMPLER` turns it off).
+- **OSR (on-stack replacement).** A later sample that finds the frame still in a tier-1 loop moves it into
+  optimized code (`FUT_NO_OSR` turns it off). Tier 1's back-edge safepoint, after its poll call, jumps to
+  `vm->osr` if set (only that slow path pays). The OSR compile is the same parse with pass 1's entry at that loop
+  (`Gen::osrLoop`): block 0 reads each location live at the loop's top from `vm->osrBuf` (`OSRLOAD`), merged with
+  the way in from before the loop (an outer loop's next iteration); the code before it is dead and pruned. Its stub
+  copies tier 1's homes and frame slots into the buffer, puts back the callee-saved registers tier 1 saved, drops
+  tier 1's frame and falls into the prologue. The parse puts locals where tier 1 did, which each loop's signature
+  (its homes, `Fun::loopSigs`) checks.
 - Testing: `FUT_HOT=2 python3 build.py test` (and `--debug`) tiers nearly everything up at its second call;
   `tests/tiers.fut` makes each guard fail. `FUT_TIER_ASM=1` disassembles what tiering compiles, `FUT_OPT_IR=1`
   prints the IR, `FUT_OPT_NOSPEC=1` and `FUT_OPT_NOHOIST=1` turn those parts off.
-- Against tier 2 (bench/results.md): nbody 137 -> 21 ms (2.9x C), leibniz 70 -> 56 (1.24x), sieve 113 -> 89,
-  binarytrees 319 -> 271 (0.85x C), mandelbrot 128 -> 120, fib 12.2 -> 11.2. First runs still run tier 1 until the
-  next call (no OSR).
+- Against tier 2 (bench/results.md): nbody 137 -> 21 ms (3.0x C), leibniz 70 -> 56 (1.24x), sieve 113 -> 89,
+  binarytrees 319 -> 264 (0.84x C), mandelbrot 128 -> 118, fib 12.2 -> 11.1. With OSR, first runs: leibniz
+  91 -> 59, nbody 60 -> 30, sieve 137 -> 106. What remains of nbody's is compile time (about 9 ms for `advance`,
+  on the running thread).
 
 Since this was written, tier 2 itself has closed part of the gap on loops over locals (bench/results.md): it takes a
 loop's assigned locals to stay numbers, checks that at each back-edge and compiles again without the ones that

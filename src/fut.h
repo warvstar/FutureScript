@@ -402,7 +402,10 @@ struct Run { uintptr_t cur, end; };
 #ifdef __wasm__  // limit, then poll: one i64 load at &limit tests both on a function's entry (gen_wasm.h)
 struct VM { void* limit; u32 poll; void* handler; u32 txn; Run runs[NCLS + 1]; void* helpers[NH]; uint64_t allowed; V hstack; u32 who, budgets; uint64_t inv; V invObj; int64_t fuel; V globals[MAXG]; IC ics[MAXIC]; };
 #else
-struct VM { u32 poll, txn; void* limit; void* handler; Run runs[NCLS + 1]; void* helpers[NH]; uint64_t allowed; V hstack; u32 who, budgets; uint64_t inv; V invObj; int64_t fuel; V globals[MAXG]; IC ics[MAXIC]; };
+// osr, osrBuf: on-stack replacement (compile.cpp tierUpSampled): the code a tier-1 loop's safepoint jumps to (then 0),
+// and the values its stub carries over from the tier-1 frame, which the optimized code's entry reads.
+constexpr int OSRMAX = 64;
+struct VM { u32 poll, txn; void* limit; void* handler; Run runs[NCLS + 1]; void* helpers[NH]; uint64_t allowed; V hstack; u32 who, budgets; uint64_t inv; V invObj; int64_t fuel; V globals[MAXG]; IC ics[MAXIC]; void* osr; V osrBuf[OSRMAX]; };
 #endif
 // The running isolate's VM block (JIT code has it in x28). Each isolate has its own: its globals, inline caches,
 // allocation runs and handler chain. vmNew makes one for a new isolate (helpers set, caches empty, globals nil).
@@ -432,6 +435,7 @@ constexpr int FOFF = EOFF + 40;  // vm->fuel
 constexpr int GOFF(int g) { return EOFF + 48 + 8 * g; }
 constexpr u32 VM_HANDLER = 16;
 constexpr u32 IOFF(int i) { return (GOFF(MAXG) + 15) / 16 * 16 + 16 * i; }
+constexpr u32 OSROFF = IOFF(MAXIC);  // (native) vm->osr; vm->osrBuf just after it
 int newIC(bool set = false);  // set: a field store's, which must miss while a transaction is open
 void discardICs(int first);  // an unpublished compile's slots, under codeMu
 extern u32 icEpoch;  // bumped whenever method tables may have changed

@@ -60,7 +60,14 @@ struct Gen : CState {
     }
     if (building) no("a nested function");
     fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear(), fieldN = 0, specStores = false, indexN = 0, pollFails.clear(), entryFails.clear();
+    if (osrLoop >= 0)  // OSR: the entry waits for that loop (loopBegin); the code before it runs in tier 1, not here
+      fn.osrBlock = 0, fn.osrPairs = osrPairs, fn.osrFpairs = osrFpairs, fn.cur = fn.newBlock(true, false), osrIn = false;
   }
+  // ---- on-stack replacement: a compile entered at one loop's top from a running tier-1 frame (opt.cpp optOSR) ----
+  int osrLoop = -1, osrPairs = 0, osrFpairs = 0;  // the loop (Loop::ord); tier 1's callee-saved pairs
+  uint64_t osrSig = 0;                            // where tier 1 keeps its locals there (Fun::loopSigs)
+  bool osrIn = false;
+  u32* osrCode = nullptr;  // the code (tier2())
   void imm(u32 r, V v) { fn.line = line(), wr(r, fn.konst(v)); }
   void mv(u32 d, u32 s) { wr(d, rd(s)); }
   void addImm(u32 r, u32 k) { wr(r, add({.op = ir::ADDI, .a = rd(r), .k = k})); }
@@ -129,7 +136,10 @@ struct Gen : CState {
     F->live = false;
   }
   Code finish() {
+    if (F->self >= 0 && !F->retNum)  // (tier2() then compiles it again without assuming its calls to itself give numbers)
+      return building = false, pass = 1, generic = false, Code{};
     if (stepsOn) no("steps");  // (tier 1 counts one at each entry, in its prologue)
+    if (pass == 1 && osrLoop >= 0 && !osrIn) no("OSR: no such loop");
     if (F->effHome >= 0) no("declared effects");
     if (F->noRegs) no("try");
     if (!fn.blocks[fn.cur].ended) wr(0, F->init ? fn.read(hv(F->selfHome)) : fn.konst(NIL));
@@ -230,6 +240,12 @@ struct Gen : CState {
   void loopBegin(Loop& lp) {
     fn.line = line();
     tick();
+    if (pass == 1 && osrLoop >= 0 && lp.ord == osrLoop) {  // the entry comes in here, reading what tier 1's frame holds (ir.h osrLoad)
+      if (F->loopSigs[lp.ord] != osrSig) no("OSR: the loop's locals live elsewhere than in tier 1");
+      std::vector<int> in;  // (and the way in from before: an outer loop's next iteration comes that way)
+      if (!fn.blocks[fn.cur].ended) in.push_back(fn.jumpFwd());
+      fn.cur = 0, in.push_back(fn.jumpFwd()), fn.label(in), osrIn = true;
+    }
     if (pass == 1 && speculate) entryFails[seq - 1].push_back(fn.branch({.sub = ir::C_ENTRY}));
     lp.top = fn.label(std::array<int, 0>{}, false);
   }

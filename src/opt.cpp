@@ -37,4 +37,34 @@ bool optTierUp(Tier& t, u32 numArgs) {
     }
   return false;
 }
+
+// t compiled again to be entered at loop `loop` from a tier-1 frame running it (Loop::ord): its stub, or nullptr.
+// No entry guard (the frame's values are whatever they are): each loop's speculation checks what it assumes.
+u32* optOSR(Tier& t, int loop) {
+  static opt::Compiler* c;
+  if (loop < 0 || loop >= (int)t.loopSigs.size()) return nullptr;
+  std::set<int> notNum;
+  for (bool assume : {true, false})
+    for (int again = 0;; again++) {
+      struct { Tier* t; int loop; bool assume, ok; std::set<int>* notNum; } job{&t, loop, assume, false, &notNum};
+      std::string err;
+      bool done = guardCompile([](void* v) {
+        auto& j = *(decltype(job)*)v;
+        delete c, c = new opt::Compiler;
+        c->osrLoop = j.loop, c->osrSig = j.t->loopSigs[j.loop], c->osrPairs = j.t->pairs, c->osrFpairs = j.t->fpairs;
+        j.ok = c->tier2(*j.t, 0, j.assume, *j.notNum);
+      }, &job, &err);
+      if (!done && c->violated >= 0 && again < 32) { notNum.insert(c->violated); continue; }
+      if (!done) {
+        if (verbose) fprintf(stderr, "[fut] opt: no OSR into %s (%s)\n", t.name.c_str(), err.c_str());
+        return nullptr;
+      }
+      if (job.ok) {
+        if (verbose) fprintf(stderr, "[fut] opt: OSR into %s, loop %d\n", t.name.c_str(), loop);
+        return c->osrCode;
+      }
+      break;
+    }
+  return nullptr;
+}
 #endif

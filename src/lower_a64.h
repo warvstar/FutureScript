@@ -156,7 +156,10 @@ struct Lower {
     if (idx == (int)ps.size()) return;
     ps.erase(ps.begin() + idx);
     for (int v : f.blocks[dead].code)
-      if (f.ins[v].op == ir::PHI && idx < (int)f.ins[v].args.size()) f.ins[v].args.erase(f.ins[v].args.begin() + idx);
+      if (f.ins[v].op == ir::PHI && idx < (int)f.ins[v].args.size()) {
+        f.ins[v].args.erase(f.ins[v].args.begin() + idx);
+        if (ps.size() == 1 && f.fwd[v] < 0 && R(f.ins[v].args[0]) != v) f.fwd[v] = R(f.ins[v].args[0]);  // (as prune())
+      }
   }
   bool strengthen() {
     types();
@@ -408,8 +411,32 @@ struct Lower {
   // something that may run code. A fact about a value defined in a loop dies where the value is defined again.
   using Key = std::tuple<int, int, int64_t>;
   struct Facts {
-    std::set<Key> conds;
-    std::map<Key, int> vals;
+    struct Conds {  // (sorted vectors: these are copied and compared a lot)
+      std::vector<Key> v;
+      bool count(const Key& k) const { return std::binary_search(v.begin(), v.end(), k); }
+      void insert(const Key& k) { auto it = std::lower_bound(v.begin(), v.end(), k); if (it == v.end() || *it != k) v.insert(it, k); }
+      bool empty() const { return v.empty(); }
+      std::vector<Key>::const_iterator begin() const { return v.begin(); }
+      std::vector<Key>::const_iterator end() const { return v.end(); }
+      bool operator==(const Conds&) const = default;
+    } conds;
+    struct Vals {
+      std::vector<std::pair<Key, int>> v;
+      using It = std::vector<std::pair<Key, int>>::iterator;
+      It find(const Key& k) {
+        auto it = std::lower_bound(v.begin(), v.end(), k, [](auto& e, const Key& x) { return e.first < x; });
+        return it != v.end() && it->first == k ? it : v.end();
+      }
+      It end() { return v.end(); }
+      int& operator[](const Key& k) {
+        auto it = std::lower_bound(v.begin(), v.end(), k, [](auto& e, const Key& x) { return e.first < x; });
+        if (it == v.end() || it->first != k) it = v.insert(it, {k, 0});
+        return it->second;
+      }
+      bool empty() const { return v.empty(); }
+      void clear() { v.clear(); }
+      bool operator==(const Vals&) const = default;
+    } vals;
     bool operator==(const Facts&) const = default;
   };
   std::vector<Facts> factsOut;  // what available() found at each block's end (its last run)
@@ -425,14 +452,16 @@ struct Lower {
   }
   static bool lasting(int cond) { return cond == ir::C_NEBITS || cond == ir::C_KIND || cond == ir::C_INBOUNDS || cond == ir::C_ISNUM; }
   // Runs block b's code over s; with apply, also drops what s already knows. Returns whether anything changed.
+  std::vector<char> mentioned;  // values some fact has named (in this run of available()): only they need forgetting
+  void mention(int v) { if (v >= 0 && v < (int)mentioned.size()) mentioned[v] = 1; }
   bool transfer(int b, Facts& s, bool apply) {
     bool changed = false;
     for (int u : f.blocks[b].code) {
       if (f.fwd[u] >= 0) continue;
       Ins& i = f.ins[u];
-      if (!s.conds.empty() || !s.vals.empty()) {  // u is defined here: what was known about an earlier u goes
-        std::erase_if(s.conds, [&](const Key& c) { return std::get<1>(c) == u || (std::get<0>(c) == ir::C_INBOUNDS && std::get<2>(c) == u); });
-        std::erase_if(s.vals, [&](auto& e) { auto& [op, a, k] = e.first; return a == u || e.second == u || (op == ir::ELEM && k == u); });
+      if (mentioned[u] && (!s.conds.empty() || !s.vals.empty())) {  // u is defined here: what was known about an earlier u goes
+        std::erase_if(s.conds.v, [&](const Key& c) { return std::get<1>(c) == u || (std::get<0>(c) == ir::C_INBOUNDS && std::get<2>(c) == u); });
+        std::erase_if(s.vals.v, [&](auto& e) { auto& [op, a, k] = e.first; return a == u || e.second == u || (op == ir::ELEM && k == u); });
       }
       int64_t k = i.op == ir::GETSLOT ? i.k : i.op == ir::ELEM ? R(i.b) : 0;
       switch (i.op) {
@@ -440,14 +469,15 @@ struct Lower {
           Key key{i.op, R(i.a), k};
           if (auto it = s.vals.find(key); it != s.vals.end()) {
             if (apply) f.fwd[u] = it->second, changed = true;
-          } else s.vals[key] = u;
+          } else s.vals[key] = u, mention(R(i.a)), mention(u), mention(i.op == ir::ELEM ? (int)k : -1);
           continue;
         }
         case ir::SETSLOT: case ir::SETELEM: {
           int load = i.op == ir::SETSLOT ? ir::GETSLOT : ir::ELEM;
           int64_t at = i.op == ir::SETSLOT ? i.k : R(i.b);
-          std::erase_if(s.vals, [&](auto& e) { return std::get<0>(e.first) == load && (load == ir::ELEM || std::get<2>(e.first) == at); });
-          s.vals[{load, R(i.a), at}] = R(i.op == ir::SETSLOT ? i.b : i.args[0]);
+          std::erase_if(s.vals.v, [&](auto& e) { return std::get<0>(e.first) == load && (load == ir::ELEM || std::get<2>(e.first) == at); });
+          int v = R(i.op == ir::SETSLOT ? i.b : i.args[0]);
+          s.vals[{load, R(i.a), at}] = v, mention(R(i.a)), mention(v), mention(load == ir::ELEM ? (int)at : -1);
           continue;
         }
         default: break;
@@ -456,7 +486,7 @@ struct Lower {
         Key c = factOf(i);
         if (std::get<0>(c) >= 0 && s.conds.count(c)) { fold(b, 0), changed = true; continue; }
       }
-      if (killsFacts(i)) std::erase_if(s.conds, [](const Key& c) { return !lasting(std::get<0>(c)); }), s.vals.clear();
+      if (killsFacts(i)) std::erase_if(s.conds.v, [](const Key& c) { return !lasting(std::get<0>(c)); }), s.vals.clear();
     }
     return changed;
   }
@@ -464,6 +494,7 @@ struct Lower {
     size_t nb = f.blocks.size();
     std::vector<Facts> out(nb);
     std::vector<char> known(nb, 0);  // out[b] computed (until then it is everything: the meet ignores it)
+    mentioned.assign(f.ins.size(), 0);
     auto meet = [&](int b) {
       Facts in;
       bool first = true;
@@ -472,10 +503,11 @@ struct Lower {
         Facts from = out[p];
         Ins& t = f.ins[f.blocks[p].code.back()];
         if (t.op == ir::BRANCH && f.blocks[p].succ[0] == b && f.blocks[p].succ[1] != b)
-          if (Key c = factOf(t); std::get<0>(c) >= 0) from.conds.insert(c);
+          if (Key c = factOf(t); std::get<0>(c) >= 0)
+            from.conds.insert(c), mention(std::get<1>(c)), mention(std::get<0>(c) == ir::C_INBOUNDS ? (int)std::get<2>(c) : -1);
         if (first) { in = std::move(from), first = false; continue; }
-        std::erase_if(in.conds, [&](const Key& c) { return !from.conds.count(c); });
-        std::erase_if(in.vals, [&](auto& e) { auto it = from.vals.find(e.first); return it == from.vals.end() || it->second != e.second; });
+        std::erase_if(in.conds.v, [&](const Key& c) { return !from.conds.count(c); });
+        std::erase_if(in.vals.v, [&](auto& e) { auto it = from.vals.find(e.first); return it == from.vals.end() || it->second != e.second; });
       }
       return in;
     };
@@ -549,7 +581,7 @@ struct Lower {
     for (size_t v = 0; v < f.ins.size(); v++) {
       Ins& i = f.ins[v];
       if (i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::PHI || i.op == ir::NUMOF || i.op == ir::LISTLEN) ty[v] = ir::NUM;
-      else if (i.op == ir::CONST) ty[v] = i.ty;
+      else if (i.op == ir::CONST || i.op == ir::OSRLOAD) ty[v] = i.ty;
       else if (i.op == ir::PARAM) ty[v] = std::find(f.guard.begin(), f.guard.end(), (u32)i.k) != f.guard.end() ? ir::NUM : ir::ANY;
     }
     ty[0] = ir::NUM;  // UNDEF: anything
@@ -1072,6 +1104,14 @@ struct Lower {
         E(ldrreg(d, base, 11)), putX(v, d);
         return;
       }
+      case ir::OSRLOAD: {  // (in the entry, after the prologue: the stub before it filled vm->osrBuf)
+        if (dead) return;
+        u32 j = 8 * u32(std::find(osrVals.begin(), osrVals.end(), v) - osrVals.begin());
+        E(addi(9, 28, (OSROFF + 8) & 0xfff)), E(addhi(9, 9, (OSROFF + 8) >> 12));
+        if (loc[v].k == Loc::D) E(ldrdi(loc[v].n, 9, j));
+        else { u32 d = dstX(v); E(ldr(d, 9, j)), putX(v, d); }
+        return;
+      }
       case ir::FIELD: field(i); return putX(v, 0);
       case ir::INDEX: index(i); return putX(v, 0);
       case ir::LISTPUSH: listPush(i); return putX(v, 0);
@@ -1315,6 +1355,25 @@ struct Lower {
     for (int i = 0; i < fpairs; i++) E(ldpd(8 + 2 * i, 9 + 2 * i, 29, -16 * (pairs + i + 1)));
     E(addi(SP, 29, 0)), E(ldp_post(29, 30)), E(RET);
   }
+  // OSR's stub, ahead of the prologue, run in place of the rest of a tier-1 frame's loop safepoint (gen_a64.h
+  // loopBack): what the entry reads (OSRLOAD) from tier 1's homes and frame slots to vm->osrBuf, then tier 1's
+  // caller's registers back, and its frame gone. The prologue then makes this code's frame in its place.
+  std::vector<int> osrVals;
+  void osrStub() {
+    for (int v : f.blocks[0].code) if (f.ins[v].op == ir::OSRLOAD && f.fwd[v] < 0) osrVals.push_back(v);
+    if (osrVals.size() > OSRMAX) no("OSR: too many values live at the loop's top");
+    E(addi(16, 28, OSROFF & 0xfff)), E(addhi(16, 16, OSROFF >> 12)), E(str(31, 16, 0));  // vm->osr = 0: taken
+    for (size_t j = 0; j < osrVals.size(); j++) {
+      int var = (int)f.ins[osrVals[j]].k;
+      u32 at = u32(8 + 8 * j);
+      if (var >= 1000) E(ldr(17, SP, 8 * u32(var - 1000))), E(str(17, 16, at));
+      else if (var >= 200) E(strdi(u32(var - 200), 16, at));
+      else E(str((u32)var, 16, at));
+    }
+    for (int i = 0; i < f.osrPairs; i++) E(ldp_off(19 + 2 * i, 20 + 2 * i, 29, -16 * (i + 1)));
+    for (int i = 0; i < f.osrFpairs; i++) E(ldpd(8 + 2 * i, 9 + 2 * i, 29, -16 * (f.osrPairs + i + 1)));
+    E(addi(SP, 29, 0)), E(ldp_post(29, 30));
+  }
   void prologue() {
     for (u32 g : f.guard) E(bicsz(27, g)), deopts.push_back(E(bcond(EQ)));
     int bytes = frame(), pairs = (maxX + 1) / 2, fpairs = (maxD + 1) / 2;
@@ -1354,7 +1413,7 @@ struct Lower {
 
   void dump() {
     static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "bin", "neg", "not", "addi", "gload", "gstore", "call", "helper", "poll",
-                                  "field", "index", "callw", "construct", "listpush", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "jmp", "branch", "ret"};
+                                  "field", "index", "callw", "construct", "listpush", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "jmp", "branch", "ret"};
     for (int b : order) {
       fprintf(stderr, "b%d [%d..%d] preds", b, bstart[b], bend[b]);
       for (int p : f.blocks[b].preds) fprintf(stderr, " b%d", p);
@@ -1374,8 +1433,25 @@ struct Lower {
       if (f.ins[v].op == ir::CONST && f.fwd[v] < 0)
         if (auto [it, fresh] = first.try_emplace({f.ins[v].k, f.ins[v].ty}, v); !fresh) f.fwd[v] = it->second;
   }
+  void prune() {  // edges from blocks nothing reaches go, and their phi arguments (OSR: the code before the loop)
+    for (size_t b = 0; b < f.blocks.size(); b++) {
+      if (!reachable[b]) { f.blocks[b].succ[0] = f.blocks[b].succ[1] = -1; continue; }
+      auto& ps = f.blocks[b].preds;
+      for (int k = (int)ps.size(); k-- > 0;) {
+        if (reachable[ps[k]]) continue;
+        for (int v : f.blocks[b].code)
+          if (f.ins[v].op == ir::PHI && k < (int)f.ins[v].args.size()) f.ins[v].args.erase(f.ins[v].args.begin() + k);
+        ps.erase(ps.begin() + k);
+      }
+      for (int v : f.blocks[b].code)  // a phi left with one value is that value (split() expects phis only where edges meet)
+        if (f.ins[v].op == ir::PHI && f.fwd[v] < 0 && !f.ins[v].args.empty() &&
+            std::all_of(f.ins[v].args.begin(), f.ins[v].args.end(), [&](int a) { return R(a) == R(f.ins[v].args[0]) && R(a) != v; }))
+          f.fwd[v] = R(f.ins[v].args[0]);
+    }
+    resolve();
+  }
   Code run() {
-    sameConsts(), resolve(), speculated();
+    sameConsts(), resolve(), reach(), prune(), speculated();
     for (int round = 0; round < 4 && !getenv("FUT_OPT_NOHOIST"); round++) {
       bool g = hoistGuards();
       if (g) speculated();
@@ -1386,6 +1462,7 @@ struct Lower {
     split(), layout(), types(), hoistConsts(), windows(), intervals(), allocate();
     if (getenv("FUT_OPT_IR")) dump();
     line = f.ins.size() > 1 ? f.ins[1].line : 0;
+    if (f.osrBlock >= 0) osrStub();
     prologue();
     std::vector<int> start(f.blocks.size(), -1);
     for (size_t oi = 0; oi < order.size(); oi++) {

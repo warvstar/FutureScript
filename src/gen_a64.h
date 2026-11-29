@@ -191,6 +191,7 @@ struct Gen : CState {
     k.c.insert(k.c.begin(), pro.begin(), pro.end());
     for (auto& r : k.rel) r.first += n;
     for (auto& l : k.lines) l.first += n;
+    for (auto& p : F->pollSites) p.first += n;
     k.lines.insert(k.lines.begin(), {0, k.lines.empty() ? prev.line : k.lines[0].second});
     if (!F->guard.empty()) {  // the deopt branch (to the tier-1 body) goes last; tierUp fills in its target
       for (size_t i = 0; i < F->guard.size(); i++) k.c[3 * i + 2] |= u32((k.c.size() - (3 * i + 2)) & 0x7ffff) << 5;
@@ -315,7 +316,16 @@ struct Gen : CState {
   void exitIfEnd(Loop& lp) { E(addi(9, 27, 3)), E(cmp(0, 9)), lp.exit.push_back(E(bcond(EQ))); }  // x0 == END
   void bodyBegin(Loop&) {}
   void contHere(Loop& lp) { lp.contAt = here(); }
-  void loopBack(Loop& lp) { if (stepsOn) fuel(); poll(), patch(E(B), lp.top); }
+  // A back-edge's safepoint, in tier 1, also takes the way into the optimized code (OSR) if the sampler put one at
+  // vm->osr (tierUpSampled): its stub carries this frame over.
+  void loopBack(Loop& lp) {
+    if (stepsOn) fuel();
+    if (F->tier2 || lp.ord < 0) return poll(), void(patch(E(B), lp.top));
+    E(ldrw(16, 28, 0)), E(cbzw(16) | 8 << 5), helper(H_POLL);
+    F->pollSites.push_back({(u32)F->k.c.size(), lp.ord});
+    E(addi(16, 28, OSROFF & 0xfff)), E(addhi(16, 16, OSROFF >> 12)), E(ldr(16, 16, 0)), E(cbzx(16) | 2 << 5), E(br(16));
+    here(), patch(E(B), lp.top);
+  }
   void loopEnd(Loop& lp) {
     for (int e : lp.exit) patch(e);
     for (int b : lp.brk) patch(b);

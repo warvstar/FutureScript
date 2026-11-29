@@ -935,6 +935,11 @@ struct Compiler : Gen, Namespaces {
           else if (!notNum.count(l.sym)) prove(l.home), lp.assumed.push_back({l.home, l.sym});
         }
     lp.at = lp.out = F->facts;
+    uint64_t sig = 0xcbf29ce484222325ull;  // where its locals live (OSR: the optimized code must agree with tier 1)
+    auto mix = [&](int64_t x) { sig = (sig ^ (uint64_t)x) * 0x100000001b3ull; };
+    mix(F->nreg), mix(F->nfreg), mix(F->depth);
+    for (auto& l : F->locals) mix(l.sym), mix(l.home);
+    lp.ord = (int)F->loopSigs.size(), F->loopSigs.push_back(sig);
     lp.tries = F->tries.size(), lp.atomics = F->atomics, lp.handles = F->handles, loopBegin(lp);
   }
   void assumeHeld(Loop& lp) {  // at a back-edge or a continue
@@ -2753,6 +2758,8 @@ struct Compiler : Gen, Namespaces {
       Span& sp = spans[nm];
       pend.back().tier = {nm, std::string(sp.start, sp.end), file, sp.line, cls, cls < 0 ? intern(nm) : -1, init, stub, nullptr, nullptr, fn, false};
       pend.back().tier.fieldSites = std::move(f.fieldSites), pend.back().tier.indexSites = std::move(f.indexSites);
+      Tier& nt = pend.back().tier;
+      nt.pollSites = std::move(f.pollSites), nt.loopSigs = std::move(f.loopSigs), nt.pairs = (f.maxreg + 1) / 2, nt.fpairs = (f.maxfreg + 1) / 2;
     }
     F = outer;
     return arity;
@@ -4492,6 +4499,9 @@ struct Compiler : Gen, Namespaces {
     bool guarded = !f.guard.empty();
     size_t last = k.c.size() - 1;
     u32* body = jitInstall(k);
+#if FUT_OPT_TU
+    if (osrLoop >= 0) return osrCode = body, jitCollect(), true;  // (entered only by OSR: tierUpSampled)
+#endif
     if (!WASM && guarded) patchStub(body + last, t.body);  // deopt: the branch to the tier-1 body (wasm: in the code)
     patchStub(t.stub, t.fast = body), jitCollect();       // jitCollect relinks direct calls
     if (verbose) fprintf(stderr, "[fut] tier 2: %s\n", t.name.c_str());
@@ -4557,6 +4567,7 @@ struct Compiler : Gen, Namespaces {
       if (!p.lambda) {  // a new tier-1 body: any tier-2 version of the old one goes
         Tier& t = tiers[p.owner];
         if (t.fast) jitRetire(t.fast);
+        for (auto [l, c] : t.osr) if (c) jitRetire(c);
         t = std::move(p.tier), t.stub = p.stub, t.body = body;
       }
       if (p.fn) p.fn->arity = p.arity;
@@ -4621,8 +4632,11 @@ struct Compiler : Gen, Namespaces {
     for (int s : inits) if (!global(s).inited) global(s).inited = true, out.newVars.push_back(s);
     for (auto& [sym, v] : varTypes) global(sym).type = v.code, global(sym).typeSite = v.site;
     clearICs();  // method tables or arities may have changed
-    for (auto& [o, t] : tiers)  // optimized code that stores to a cached slot: a field may have got a type (or invariants)
+    for (auto& [o, t] : tiers) {  // optimized code that stores to a cached slot: a field may have got a type (or invariants)
       if (t.fast && t.specStores) patchStub(t.stub, t.body), jitRetire(t.fast), t.fast = nullptr, t.specStores = false, t.samples = 0;
+      for (auto [l, c] : t.osr) if (c) jitRetire(c);  // (OSR code: compiled again if wanted)
+      t.osr.clear();
+    }
     fix(chunk);
     out.chunk = jitInstall(chunk);
     jitCollect();
@@ -4696,7 +4710,9 @@ void tierUp(void* p, u32 numArgs) {
 #include <unistd.h>
 // A loop that runs long in a function called rarely never reaches HOT calls: a ticker samples which function is
 // running (vm->poll bit 128, seen at the next back-edge's safepoint), and two samples tier it up, so its next call
-// runs the faster code. Only the main isolate's VM is sampled.
+// runs the faster code; and the frame sampled moves into optimized code compiled to enter at that loop (on-stack
+// replacement: vm->osr, which the safepoint jumps to on its way back: gen_a64.h loopBack). Only the main isolate's
+// VM is sampled.
 static void startSampler() {
   static bool started;
   if (started || getenv("FUT_NO_SAMPLER")) return;
@@ -4706,16 +4722,29 @@ static void startSampler() {
   }).detach();
 }
 void tierUpSampled(void* ra) {
+  Locked code(codeMu);
+  u32* start = codeStartOf(ra);
+  if (!start) return;
   Tier* hit = nullptr;
-  {
-    Locked code(codeMu);
-    u32* start = codeStartOf(ra);
-    if (!start) return;
-    for (auto& [owner, t] : tiers)
-      if (t.body == start) { hit = &t; break; }
-    if (!hit || hit->fast || hit->failed || ++hit->samples < 2) return;
+  for (auto& [owner, t] : tiers)
+    if (t.body == start) { hit = &t; break; }
+  if (!hit || hit->failed || ++hit->samples < 2) return;
+  if (!hit->fast) return tierUp(hit, 0);  // (and if a later sample finds this frame still in the loop, OSR)
+#if !__wasm__
+  static const char* optEnv = getenv("FUT_OPT");
+  static bool osrOn = (!optEnv || strcmp(optEnv, "0") != 0) && !getenv("FUT_NO_OSR");
+  if (!osrOn || hit->failed || !hit->fast) return;
+  int loop = -1;
+  for (auto [at, l] : hit->pollSites) if (start + at == (u32*)ra) loop = l;
+  if (loop < 0) return;
+  auto it = std::find_if(hit->osr.begin(), hit->osr.end(), [&](auto& o) { return o.first == loop; });
+  if (it == hit->osr.end()) {
+    ImageScope image;
+    JitBatch writable;
+    hit->osr.push_back({loop, optOSR(*hit, loop)}), it = hit->osr.end() - 1;
   }
-  tierUp(hit, 0);
+  vm->osr = it->second;  // (nullptr: it didn't compile)
+#endif
 }
 #endif
 // Keep the compile on the heap, so it can be destroyed after a WASM longjmp past its working stack.

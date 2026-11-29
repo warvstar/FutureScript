@@ -45,6 +45,7 @@ enum Op : uint8_t {
   LISTLEN,    // list a's length, a number
   ELEM,       // element b (a number C_INBOUNDS checked) of elements a
   SETELEM,    // element b of elements a = args[0]
+  OSRLOAD,    // OSR's entry (Func::osrBlock): what tier 1's frame held in location k (vm->osrBuf, filled by the stub)
   JMP,     // succ[0]
   BRANCH,  // sub: Cond; true: succ[0], false: succ[1]
   RET,     // a
@@ -91,6 +92,9 @@ struct Func {
   bool coldBlocks = false;  // new blocks are cold (the generic copy: see gen_ir.h)
   std::vector<u32> guard;  // arguments checked to be numbers on entry (a failed check runs the tier-1 body)
   bool calls = false;      // calls compiled code (the entry checks the stack)
+  // OSR (on-stack replacement): the entry block (0) is a loop's way in from a tier-1 frame, whose callee-saved pairs
+  // the stub restores; reading a location there gives what that frame holds (OSRLOAD). -1: an ordinary function.
+  int osrBlock = -1, osrPairs = 0, osrFpairs = 0;
   Func() { ins.push_back({.op = UNDEF}), fwd.push_back(-1), newBlock(true, true); }  // value 0: UNDEF (in no block)
 
   int R(int v) const { while (v >= 0 && fwd[v] >= 0) v = fwd[v]; return v; }
@@ -103,7 +107,7 @@ struct Func {
     ins.push_back(std::move(i)), fwd.push_back(-1);
     int v = (int)ins.size() - 1;
     auto& c = blocks[b].code;
-    if (ins[v].op == PARAM) c.insert(c.begin(), v);  // (made when first read, maybe after the entry block ended)
+    if (ins[v].op == PARAM || ins[v].op == OSRLOAD) c.insert(c.begin(), v);  // (made when first read, maybe after the entry block ended)
     else if (ins[v].op == PHI) {
       size_t at = 0;
       while (at < c.size() && ins[c[at]].op == PHI) at++;
@@ -127,7 +131,7 @@ struct Func {
     int v;
     Block& B = blocks[b];
     if (!B.sealed) v = make({.op = PHI}, b), blocks[b].incomplete[var] = v;
-    else if (B.preds.empty()) v = b == 0 && var < 8 ? param(var) : 0;
+    else if (B.preds.empty()) v = b == osrBlock ? osrLoad(var, b) : b == 0 && var < 8 ? param(var) : 0;
     else if (B.preds.size() == 1) v = readIn(var, B.preds[0]);
     else {
       v = make({.op = PHI}, b);
@@ -140,6 +144,11 @@ struct Func {
   int param(int i) {  // argument i, as it arrives (in the entry block)
     for (int v : blocks[0].code) if (ins[v].op == PARAM && ins[v].k == i) return v;
     return make({.op = PARAM, .k = i}, 0);
+  }
+  int osrLoad(int var, int b) {  // a home (x19..x25, d8..d15) or a frame slot; anything else isn't live at a loop's top
+    bool d = var >= 208 && var < 216;
+    if (!(var >= 19 && var <= 25) && !d && var < 1000) return 0;
+    return make({.op = OSRLOAD, .ty = d ? NUM : ANY, .k = var}, b);
   }
   int phiOperands(int var, int phi) {
     int b = ins[phi].block;

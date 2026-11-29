@@ -229,7 +229,7 @@ struct Jumps {  // a few forward branches to patch to one place (no heap allocat
 // A loop being compiled. brk/cont/exit: branches to patch (arm64); depth: its blocks' nesting (wasm).
 // at, out: the locals proven numbers at its top, and where it exits (its top's, and each break's); assumed: those it
 // assigns that tier 2 took to stay numbers (loopTop), which every back-edge must show again (assumeHeld)
-struct Loop { std::vector<int> brk, cont; Jumps exit; size_t tries = 0; int top = 0, contAt = 0, depth = 0, atomics = 0, handles = 0;
+struct Loop { std::vector<int> brk, cont; Jumps exit; size_t tries = 0; int top = 0, contAt = 0, depth = 0, atomics = 0, handles = 0, ord = -1;
               std::bitset<1024> at, out; std::vector<std::pair<int, int>> assumed; };
 constexpr int HOT = 1000;  // calls before a function is compiled again (tier 2)
 struct TryAt { int r = 0, pc = 0, done = 0; };  // a try being compiled: its record's first slot, branches to patch
@@ -251,6 +251,8 @@ struct Fun {  // per-function emission state
   std::vector<int> rets;  // `b` to the shared epilogue
   std::vector<FieldSite> fieldSites;  // tier 1: its field accesses, in order (the optimizing tier reads their caches)
   std::vector<int> indexSites;        // tier 1: its indexing, in order: each one's cache (zeroed: not always a list)
+  std::vector<uint64_t> loopSigs;     // each loop's (Loop::ord) homes at its top: an OSR compile checks it puts them where tier 1 did
+  std::vector<std::pair<u32, int>> pollSites;  // tier 1: (where a back-edge's safepoint call returns, its loop's ord)
   bool init = false, top = false, lambda = false, calls = false, test = false;  // test: a `test` block's body (no parameters)
   bool arrow = false;  // a lambda written `{ n -> body }` (expect grows): one parameter, inside its braces
   std::bitset<1024> facts;  // locals proven to hold numbers here, by home + 128 (see proveOperands)
