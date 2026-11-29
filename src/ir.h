@@ -26,6 +26,15 @@ enum Op : uint8_t {
   CALL,    // k: the callee's stub; args (at most 8)
   HELPER,  // sub: the helper; args: x0..x3 (-1: not set); the result in x0
   POLL,    // the safepoint at a back-edge
+  // tier 1's sequences, inline cache and all (ic: its index); a slow path's helper saves what is live around it
+  FIELD,      // k: the field's symbol (and flags); sub: 1 a store; a: the object; b: the value (a store)
+  INDEX,      // sub: 1 a store; a: the list; b: the index; args: {the value} (a store)
+  CALLW,      // a call through the window: args = window[0..n] (the callee or receiver first); k: the method's
+              // symbol (0: a call); flags: 1 super (k2: the class's global slot)
+  CONSTRUCT,  // C(args): args = window[0..n], the class first
+  LISTPUSH,   // a.push(b), inline when it can be; else the method (ic: that call's)
+  TYPECHK,    // a must have type k (site: k2); flags: 1 no call for a number
+  COLLECT,    // sub: the helper (H_LIST, H_MAP, H_PRINTARGS), over args = the slots it reads
   JMP,     // succ[0]
   BRANCH,  // sub: Cond; true: succ[0], false: succ[1]
   RET,     // a
@@ -42,7 +51,8 @@ struct Ins {
   Ty ty = ANY;
   uint8_t sub = 0, flags = 0;
   int a = -1, b = -1, block = -1, line = 0;
-  int64_t k = 0;
+  int64_t k = 0, k2 = 0;
+  int ic = 0;
   std::vector<int> args;
 };
 struct Block {
@@ -60,6 +70,7 @@ struct Func {
   std::vector<int> fwd;  // a value replaced by another (a trivial phi): resolve through R()
   int cur = 0, line = 0;
   std::vector<u32> guard;  // arguments checked to be numbers on entry (a failed check runs the tier-1 body)
+  bool calls = false;      // calls compiled code (the entry checks the stack)
   Func() { ins.push_back({.op = UNDEF}), fwd.push_back(-1), newBlock(true, true); }  // value 0: UNDEF (in no block)
 
   int R(int v) const { while (v >= 0 && fwd[v] >= 0) v = fwd[v]; return v; }

@@ -24,7 +24,7 @@ struct Gen : CState {
 
   void beginFun() {
     if (building) no("a nested function");
-    fn = ir::Func(), building = true;
+    fn = ir::Func(), building = true, rets.clear(), window = -1;
   }
   void imm(u32 r, V v) { fn.line = line(), wr(r, fn.konst(v)); }
   void mv(u32 d, u32 s) { wr(d, rd(s)); }
@@ -34,7 +34,11 @@ struct Gen : CState {
   struct Saved { int s; };
   Saved saveLeft(int s) { return st(0, s), Saved{s}; }
   void loadLeft(Saved v) { ld(0, v.s); }
-  void addsp(u32, int) { no("a slot's address"); }
+  int window = -1;  // addsp(0, s) before a helper that reads slots s.. (collect)
+  void addsp(u32 r, int s) {
+    if (r) no("a slot's address");
+    window = s;
+  }
   int home() {
     if (F->nreg < 7 && !F->noRegs) return F->maxreg = std::max(F->maxreg, ++F->nreg), -F->nreg;
     return slot();
@@ -56,6 +60,15 @@ struct Gen : CState {
     else wr(r, add({.op = ir::GLOAD, .k = g}));
   }
   void helper(int h) {
+    if (window >= 0) {  // collect(base, n, h): x0 = &slot[base], x1 = n
+      int n = fn.R(rd(1));
+      if (h != H_LIST && h != H_MAP && h != H_PRINTARGS) no("a helper over slots");
+      if (fn.ins[n].op != ir::CONST || fn.ins[n].k > 64) no("a long list");
+      ir::Ins c{.op = ir::COLLECT, .sub = (uint8_t)h, .k = fn.ins[n].k};  // (a map's n: pairs)
+      for (int i = 0; i < (int)fn.ins[n].k * (h == H_MAP ? 2 : 1); i++) c.args.push_back(fn.read(1000 + window + i));
+      window = -1;
+      return wr(0, add(std::move(c)));
+    }
     if (h != H_THROW && h != H_NUMCHK && h != H_ITER) no("a helper");
     wr(0, add({.op = ir::HELPER, .sub = (uint8_t)h, .args = {rd(0), rd(1), rd(2), rd(3)}}));
   }
@@ -63,21 +76,25 @@ struct Gen : CState {
   void fuel() { no("steps"); }
   void traceTouch(uint64_t*) { no("fut test --changed"); }
   void hotCounter(void*, int, const std::vector<int>&) { no("a hot counter"); }
+  std::vector<int> rets;  // with a result type or exit checks, returns go to one exit that runs them (finish)
   void ret() {
     if (F->init) ldl(0, F->selfHome);
-    add({.op = ir::RET, .a = rd(0)}), F->live = false;
+    if (F->retTy || F->exit) rets.push_back(fn.jumpFwd());
+    else add({.op = ir::RET, .a = rd(0)});
+    F->live = false;
   }
   Code finish() {
     if (stepsOn) no("steps");  // (tier 1 counts one at each entry, in its prologue)
-    if (F->retTy) no("a result type");
-    if (F->exit) no("a contract");
     if (F->effHome >= 0) no("declared effects");
     if (F->noRegs) no("try");
-    if (!fn.blocks[fn.cur].ended) {
-      int v = F->init ? fn.read(hv(F->selfHome)) : fn.konst(NIL);
-      add({.op = ir::RET, .a = v});
+    if (!fn.blocks[fn.cur].ended) wr(0, F->init ? fn.read(hv(F->selfHome)) : fn.konst(NIL));
+    if (F->retTy || F->exit) {
+      fn.label(rets), rets.clear();
+      if (F->retTy) typeCheck(F->retTy, F->retSite, F->retTy == TY_NUM);
+      if (F->exit) F->live = true, F->facts.reset(), F->exit();
     }
-    fn.guard = F->guard, building = false;
+    if (!fn.blocks[fn.cur].ended) add({.op = ir::RET, .a = rd(0)});
+    fn.guard = F->guard, fn.calls = F->calls, building = false;
     Code k = lowerA64(fn);
     k.name = F->k.name, k.file = F->k.file;
     return k;
@@ -180,29 +197,57 @@ struct Gen : CState {
   }
 
   // ---- calls ----
-  void callDirect(int base, int n, u32* stub) {
-    if (n > 8) no("more than 8 arguments");
+  void callDirect(int base, int n, u32* stub) {  // (more than 8: lower_a64.h passes them in the window)
     ir::Ins c{.op = ir::CALL, .k = (int64_t)(uintptr_t)stub};
     for (int i = 0; i < n - 1; i++) c.args.push_back(fn.read(1000 + base + i));
     if (n) c.args.push_back(rd(0));
     wr(0, add(std::move(c))), F->depth = base, F->calls = true;
   }
 
+  std::vector<int> slots(int base, int n) {
+    std::vector<int> out;
+    for (int i = 0; i < n; i++) out.push_back(fn.read(1000 + base + i));
+    return out;
+  }
+  void callWindow(int base, int n, int sym, bool super) {
+    fn.line = line();
+    ir::Ins c{.op = ir::CALLW, .flags = (uint8_t)super, .k = sym, .args = slots(base, n + 1)};
+    if (sym && !super) c.ic = cache();
+    if (super) c.k2 = global(F->cls).slot;
+    wr(0, add(std::move(c))), F->depth = base, F->calls = true;
+  }
+  void constructCall(int base, int n) {
+    fn.line = line();
+    wr(0, add({.op = ir::CONSTRUCT, .ic = cache(), .args = slots(base, n + 1)})), F->depth = base, F->calls = true;
+  }
+  void field(int64_t sym, bool set) {
+    fn.line = line();
+    wr(0, add({.op = ir::FIELD, .sub = set, .a = rd(0), .b = set ? rd(2) : -1, .k = sym, .ic = cache(set)}));
+  }
+  void index(bool set) {
+    fn.line = line();
+    ir::Ins i{.op = ir::INDEX, .sub = set, .a = rd(0), .b = rd(1)};
+    if (set) i.args.push_back(rd(2));
+    wr(0, add(std::move(i)));
+  }
+  void listPush(int base) {
+    fn.line = line();
+    wr(0, add({.op = ir::LISTPUSH, .a = fn.read(1000 + base), .b = rd(0), .ic = cache()})), F->calls = true;
+  }
+  void typeCheck(uint64_t t, int site, bool numFast) {
+    fn.line = line();
+    add({.op = ir::TYPECHK, .flags = numFast, .a = rd(0), .k = (int64_t)t, .k2 = site});
+  }
+
   // ---- not yet: these keep the function in tier 2 ----
-  void callWindow(int, int, int, bool) { no("a call through a window"); }
-  void constructCall(int, int) { no("a constructor"); }
   void closure(Fn*, int, int) { no("a closure"); }
   void capLoad(int) { no("a capture"); }
   void capStore(int) { no("a capture"); }
-  void field(int64_t, bool) { no("a field"); }
-  void index(bool) { no("an index"); }
-  void listPush(int) { no("a push"); }
   void effectsIn(uint64_t, int) { no("declared effects"); }
   void invEnter(int) { no("invariants"); }
   void invLeave(int) { no("invariants"); }
   int invPendingBegin() { no("invariants"); }
   void invPendingEnd(int) { no("invariants"); }
-  void typeCheck(uint64_t, int, bool) { no("a type check"); }
   TryAt tryBegin() { no("try"); }
   void tryCatch(TryAt&) { no("try"); }
   void tryEnd(TryAt&) { no("try"); }

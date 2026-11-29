@@ -38,7 +38,12 @@ struct Lower {
   std::vector<Loc> loc;
   std::vector<int> from, to;        // each value's interval (-1: none)
   std::vector<int> pos, bstart, bend;
+  // The frame, from sp up: the argument window (wslots), the save area (scratch registers live across a helper),
+  // the spill slots, then the callee-saved registers below x29.
   int spills = 0, maxX = 0, maxD = 0;  // frame slots for spills; callee-saved x19.. and d8.. used
+  int wslots = 0;
+  static constexpr int NSAVE = 19;     // x3..x7, x13..x15, d2..d7, d19..d23
+  u32 slotOff(int n) const { return u32(8 * (wslots + NSAVE + n)); }
   bool anyCall = false;
   std::vector<std::pair<int, int>> fix;  // (instruction, block) branches to patch
   std::vector<int> deopts;               // guard branches to the deopt jump
@@ -114,7 +119,7 @@ struct Lower {
   // ---- 3. liveness and intervals ----
   // Only calls to compiled code clobber the allocated registers: a helper (a safepoint, a generic operation's slow
   // path) saves what is live around it (helper()).
-  static bool callsOut(const Ins& i) { return i.op == ir::CALL; }
+  static bool callsOut(const Ins& i) { return i.op == ir::CALL || i.op == ir::CALLW || i.op == ir::CONSTRUCT; }
   template <class F> void uses(const Ins& i, F fn) {
     if (i.op == ir::PHI) return;
     if (i.a >= 0) fn(i.a);
@@ -124,7 +129,7 @@ struct Lower {
   bool tracked(int v) {  // a value that needs a place
     if (v <= 0 || isConst(v) || f.fwd[v] >= 0) return false;
     ir::Op o = f.ins[v].op;
-    return !ir::isTerm(o) && o != ir::GSTORE && o != ir::POLL;
+    return !ir::isTerm(o) && o != ir::GSTORE && o != ir::POLL && o != ir::TYPECHK;
   }
   void intervals() {
     size_t n = f.ins.size();
@@ -139,7 +144,7 @@ struct Lower {
     }
     for (int b : order)
       for (int v : f.blocks[b].code)
-        if (callsOut(f.ins[v])) calls_.push_back(pos[v]), anyCall |= f.ins[v].op == ir::CALL;
+        if (callsOut(f.ins[v])) calls_.push_back(pos[v]);
     std::sort(calls_.begin(), calls_.end());
     std::vector<std::vector<bool>> in(f.blocks.size(), std::vector<bool>(n)), out = in;
     for (bool again = true; again;) {
@@ -197,6 +202,16 @@ struct Lower {
   }
 
   // ---- 4. linear scan ----
+  void windows() {  // the largest window an instruction passes in memory
+    anyCall = f.calls;
+    for (auto& i : f.ins) {
+      if (i.op == ir::CALLW || i.op == ir::CONSTRUCT || i.op == ir::COLLECT || (i.op == ir::CALL && i.args.size() > 8))
+        wslots = std::max(wslots, (int)i.args.size());
+      if (i.op == ir::LISTPUSH) wslots = std::max(wslots, 2);
+    }
+    wslots = (wslots + 1) & ~1;
+    if (wslots + NSAVE > 4000) no("a window that large");
+  }
   void allocate() {
     loc.assign(f.ins.size(), Loc{});
     std::vector<int> vs;
@@ -257,7 +272,7 @@ struct Lower {
     Loc l = loc[v];
     if (l.k == Loc::X) return l.n;
     if (l.k == Loc::D) return E(fmovxd(t, l.n)), t;
-    if (l.k == Loc::MEM) return E(ldr(t, SP, 8 * l.n)), t;
+    if (l.k == Loc::MEM) return E(ldr(t, SP, slotOff(l.n))), t;
     return t;
   }
   u32 getD(int v, u32 t) {
@@ -265,7 +280,7 @@ struct Lower {
     Loc l = loc[v];
     if (l.k == Loc::D) return l.n;
     if (l.k == Loc::X) return E(fmovdx(t, l.n)), t;
-    if (l.k == Loc::MEM) return E(ldrdi(t, SP, 8 * l.n)), t;
+    if (l.k == Loc::MEM) return E(ldrdi(t, SP, slotOff(l.n))), t;
     return t;
   }
   u32 dstX(int v) { return loc[v].k == Loc::X ? loc[v].n : 16; }
@@ -274,13 +289,13 @@ struct Lower {
     Loc l = loc[v];
     if (l.k == Loc::X && (u32)l.n != r) E(mov(l.n, r));
     else if (l.k == Loc::D) E(fmovdx(l.n, r));
-    else if (l.k == Loc::MEM) E(str(r, SP, 8 * l.n));
+    else if (l.k == Loc::MEM) E(str(r, SP, slotOff(l.n)));
   }
   void putD(int v, u32 d) {
     Loc l = loc[v];
     if (l.k == Loc::D && (u32)l.n != d) E(fmovdd(l.n, d));
     else if (l.k == Loc::X) E(fmovxd(l.n, d));
-    else if (l.k == Loc::MEM) E(strdi(d, SP, 8 * l.n));
+    else if (l.k == Loc::MEM) E(strdi(d, SP, slotOff(l.n)));
   }
 
   // Parallel moves: values into locations, all at once (a cycle goes through x17).
@@ -290,22 +305,22 @@ struct Lower {
     if (d.k == Loc::X) {
       if (s.k == Loc::X) E(mov(d.n, s.n));
       else if (s.k == Loc::D) E(fmovxd(d.n, s.n));
-      else E(ldr(d.n, SP, 8 * s.n));
+      else E(ldr(d.n, SP, slotOff(s.n)));
     } else if (d.k == Loc::D) {
       if (s.k == Loc::X) E(fmovdx(d.n, s.n));
       else if (s.k == Loc::D) E(fmovdd(d.n, s.n));
-      else E(ldrdi(d.n, SP, 8 * s.n));
+      else E(ldrdi(d.n, SP, slotOff(s.n)));
     } else {
-      if (s.k == Loc::X) E(str(s.n, SP, 8 * d.n));
-      else if (s.k == Loc::D) E(strdi(s.n, SP, 8 * d.n));
-      else E(ldr(16, SP, 8 * s.n)), E(str(16, SP, 8 * d.n));
+      if (s.k == Loc::X) E(str(s.n, SP, slotOff(d.n)));
+      else if (s.k == Loc::D) E(strdi(s.n, SP, slotOff(d.n)));
+      else E(ldr(16, SP, slotOff(s.n))), E(str(16, SP, slotOff(d.n)));
     }
   }
   void moveConst(Loc d, int v) {
     uint64_t bits = v ? f.ins[v].k : 0;
     if (d.k == Loc::X) imm(d.n, bits);
     else if (d.k == Loc::D) dimm(d.n, bits);
-    else imm(16, bits), E(str(16, SP, 8 * d.n));
+    else imm(16, bits), E(str(16, SP, slotOff(d.n)));
   }
   void parallel(std::vector<Move> ms) {
     std::vector<Move> consts;
@@ -340,14 +355,60 @@ struct Lower {
     parallel(ms);
   }
   int here = 0;  // the instruction being emitted's position
-  void helper(int h) {  // the scratch registers live across it, saved on the stack around the call (x0..x2 aside)
+  // The scratch registers live across `here` (not x0..x2, which carry operands), stored in the save area: a helper
+  // call doesn't make them spill.
+  std::vector<Loc> saveLive() {
     std::vector<Loc> live;
     for (size_t v = 1; v < loc.size(); v++)
       if ((loc[v].k == Loc::X || loc[v].k == Loc::D) && from[v] < here && to[v] > here && (loc[v].k == Loc::D ? loc[v].n < 8 || loc[v].n > 15 : loc[v].n < 19))
         live.push_back(loc[v]);
-    for (Loc l : live) E((l.k == Loc::X ? 0xf81f0fe0u : 0xfc1f0fe0u) | l.n);  // str [sp, #-16]!
-    E(ldr(16, 28, HOFF(h))), E(blr(16));
-    for (auto l = live.rbegin(); l != live.rend(); l++) E((l->k == Loc::X ? 0xf84107e0u : 0xfc4107e0u) | l->n);  // ldr [sp], #16
+    for (size_t i = 0; i < live.size(); i++) E(live[i].k == Loc::X ? str(live[i].n, SP, u32(8 * (wslots + i))) : strdi(live[i].n, SP, u32(8 * (wslots + i))));
+    return live;
+  }
+  void restoreLive(const std::vector<Loc>& live) {
+    for (size_t i = 0; i < live.size(); i++) E(live[i].k == Loc::X ? ldr(live[i].n, SP, u32(8 * (wslots + i))) : ldrdi(live[i].n, SP, u32(8 * (wslots + i))));
+  }
+  void call(int h) { E(ldr(16, 28, HOFF(h))), E(blr(16)); }
+  void helper(int h) { auto live = saveLive(); call(h), restoreLive(live); }
+  void toWindow(int i, int v) {  // window[i] = v
+    u32 off = u32(8 * i);
+    if (isConst(v)) imm(16, v ? f.ins[v].k : 0), E(str(16, SP, off));
+    else if (loc[v].k == Loc::X) E(str(loc[v].n, SP, off));
+    else if (loc[v].k == Loc::D) E(strdi(loc[v].n, SP, off));
+    else if (loc[v].k == Loc::MEM) E(ldr(16, SP, slotOff(loc[v].n))), E(str(16, SP, off));
+  }
+  void fromWindow(int n) {  // x0..x7 = window[0..], x8 = the window (read past the 8th)
+    if (n > 8) E(addi(8, SP, 0));
+    for (int i = 0; i < n && i < 8; i++) E(ldr(i, SP, u32(8 * i)));
+  }
+  u32 icPage(u32 r, int ic) {  // r = the inline cache's 4 KB page; its offset there
+    u32 off = IOFF(ic);
+    E(addhi(r, 28, off >> 12));
+    return off & 0xfff;
+  }
+  void isObject(std::vector<int>& miss) { E(mvn(9, 0)), E(tstptr(9)), miss.push_back(E(bcond(NE))), E(andaddr(9, 0)); }
+  // window[0..n] (the receiver or callee first) through rt_prep (x4: the inline cache, or 0), then the call; tier
+  // 1's callWindow. The registers it uses are free: this is a call, or (a push's slow path) they were saved.
+  void callWindow(int n, int sym, bool super, int ic, int64_t superSlot) {
+    std::vector<int> miss;
+    int have = -1;
+    if (sym && !super) {
+      u32 lo = icPage(4, ic);
+      E(ldr(0, SP, 0)), isObject(miss);
+      E(ldrw(10, 9, 4)), E(ldrw(11, 4, lo + 4)), E(cmpw(10, 11)), miss.push_back(E(bcond(NE)));
+      E(ldr(9, 4, lo + 8)), have = E(B);
+      for (int m : miss) patchHere(m);
+      if (lo) E(addi(4, 4, lo));
+    } else imm(4, 0);
+    E(addi(0, SP, 0)), imm(1, (uint64_t)n), imm(2, (uint64_t)sym);
+    if (super) {
+      u32 off = GOFF((int)superSlot), base = 28;
+      if (off >= 32760) E(addhi(10, 28, off >> 12)), base = 10, off &= 0xfff;
+      E(ldr(3, base, off));
+    } else imm(3, 0);
+    call(H_PREP), E(mov(9, 0));
+    if (have >= 0) patchHere(have);
+    fromWindow(n + 1), E(blr(9));
   }
   void branchTo(u32 ins, int b) { fix.push_back({E(ins), b}); }
 
@@ -407,8 +468,37 @@ struct Lower {
         return;
       }
       case ir::CALL:
-        args(i.args), k.rel.push_back({(int)k.c.size(), (void*)(uintptr_t)i.k}), E(BL);
+        if (i.args.size() > 8) {
+          for (size_t j = 0; j < i.args.size(); j++) toWindow((int)j, i.args[j]);
+          fromWindow((int)i.args.size());
+        } else args(i.args);
+        k.rel.push_back({(int)k.c.size(), (void*)(uintptr_t)i.k}), E(BL);
         return putX(v, 0);
+      case ir::CALLW:
+        for (size_t j = 0; j < i.args.size(); j++) toWindow((int)j, i.args[j]);
+        callWindow((int)i.args.size() - 1, (int)i.k, i.flags & 1, i.ic, i.k2);
+        return putX(v, 0);
+      case ir::CONSTRUCT:
+        for (size_t j = 0; j < i.args.size(); j++) toWindow((int)j, i.args[j]);
+        construct((int)i.args.size() - 1, i.ic);
+        return putX(v, 0);
+      case ir::COLLECT: {
+        for (size_t j = 0; j < i.args.size(); j++) toWindow((int)j, i.args[j]);
+        auto live = saveLive();
+        E(addi(0, SP, 0)), imm(1, (uint64_t)i.k), call(i.sub), restoreLive(live);
+        return putX(v, 0);
+      }
+      case ir::FIELD: field(i); return putX(v, 0);
+      case ir::INDEX: index(i); return putX(v, 0);
+      case ir::LISTPUSH: listPush(i); return putX(v, 0);
+      case ir::TYPECHK: {
+        args({i.a});
+        int skip = i.flags & 1 ? (E(mvn(9, 0)), E(tstq(9)), E(bcond(NE))) : -1;
+        auto live = saveLive();
+        imm(1, (uint64_t)i.k), imm(2, (uint64_t)i.k2), call(H_TYPECHK), restoreLive(live);
+        if (skip >= 0) patchHere(skip);
+        return;
+      }
       case ir::HELPER:
         args(i.args), helper(i.sub);
         return putX(v, 0);
@@ -428,6 +518,128 @@ struct Lower {
         return;
       case ir::BRANCH: return branch(i, next);
     }
+  }
+  // C(args): tier 1's constructCall. On an inline cache hit the instance is allocated here (see gen_a64.h).
+  void construct(int n, int ic) {
+    std::vector<int> miss;
+    u32 lo = icPage(4, ic);
+    E(ldr(0, SP, 0)), E(ldr(9, 4, lo)), E(cmp(0, 9)), miss.push_back(E(bcond(NE)));
+    E(andaddr(9, 0)), E(addi(17, 9, CLS_IHDR)), E(ldar(17, 17));
+    E(ldr(10, 9, CLS_IRUN));
+    E(addxw(11, 28, 10)), E(ldp_off(12, 13, 11, 0));
+    E(addlsr(14, 12, 10, 32)), E(cmp(14, 13)), miss.push_back(E(bcond(HI)));
+    E(str(14, 11, 0)), E(addi(15, 12, 24));
+    E(str(17, 12, 0)), E(stp_off(9, 15, 12, 8)), E(addi(16, 27, 4));
+    int fill = (int)k.c.size();
+    E(strpost(16, 15, 8)), E(cmp(15, 14)), patchTo(E(bcond(LO)), fill);
+    E(orrptr(0, 12)), E(str(0, SP, 0)), E(ldr(9, 4, lo + 8));
+    int have = E(B);
+    for (int m : miss) patchHere(m);
+    if (lo) E(addi(4, 4, lo));
+    E(addi(0, SP, 0)), imm(1, (uint64_t)n), imm(2, 0), imm(3, 0), call(H_PREP), E(mov(9, 0));
+    patchHere(have);
+    fromWindow(n + 1), E(blr(9));
+  }
+  // x0 = the object (x2 = the value to store): tier 1's field, the inline cache's page in x17
+  void field(Ins& i) {
+    bool set = i.sub;
+    args({i.a, -1, set ? i.b : -1});
+    std::vector<int> miss;
+    u32 lo = icPage(17, i.ic);
+    isObject(miss);
+    E(ldr(10, 9, 0)), E(ldr(11, 17, lo)), E(cmp(10, 11)), miss.push_back(E(bcond(NE)));
+    E(ldr(11, 17, lo + 8)), E(ldr(10, 9, INST_SLOTS));
+    if (set) {
+      E(tbz32(11, 4)), E(mvn(12, 2)), E(tstq(12)), miss.push_back(E(bcond(EQ)));
+      E(tbz33(11, 2)), E(str(0, 28, EOFF + 32));
+      E(strregw(2, 10, 11)), E(mov(0, 2));
+    } else E(ldrreg(10, 10, 11)), E(addi(12, 27, 4)), E(cmp(10, 12)), miss.push_back(E(bcond(EQ))), E(mov(0, 10));
+    int done = E(B);
+    for (int m : miss) patchHere(m);
+    auto live = saveLive();
+    E(addi(set ? 3 : 2, 17, lo)), imm(1, (uint64_t)i.k), call(set ? H_SETF : H_GETF), restoreLive(live);
+    patchHere(done);
+  }
+  // x0[x1] (= x2): tier 1's index, with x16 and x17 for its x13 and x14
+  void index(Ins& i) {
+    bool set = i.sub;
+    args({i.a, i.b, set ? i.args[0] : -1});
+    std::vector<int> miss;
+    isObject(miss);
+    E(set ? ldrh(10, 9) : ldrb(10, 9)), E(cmpwi(10, (u32)K::List));
+    int notList = E(bcond(NE));
+    if (set) E(ldrw(10, 28, 4)), E(cmpwi(10, 0)), miss.push_back(E(bcond(NE)));
+    E(fmovdx(16, 1)), E(fcmpz(16)), miss.push_back(E(bcond(LT)));
+    E(ldr(11, 9, LIST_V)), E(ldr(12, 9, LIST_V + 8));
+    if (!vecCount) E(sub(12, 12, 11)), E(lsri(12, 12, 3));
+    E(ucvtf(17, 12));
+    E(fcmp(16, 17)), miss.push_back(E(bcond(PL)));
+    E(fcvtzu(10, 16));
+    if (set) E(strreg(2, 11, 10)), E(mov(0, 2));
+    else E(ldrreg(0, 11, 10));
+    int done = E(B);
+    patchHere(notList);
+    E(cmpwi(10, (u32)K::Buf)), miss.push_back(E(bcond(NE)));
+    if (set) E(ldrw(10, 28, 4)), E(cmpwi(10, 0)), miss.push_back(E(bcond(NE)));
+    if (set) E(mvn(12, 2)), E(tstq(12)), miss.push_back(E(bcond(EQ)));
+    E(fmovdx(16, 1)), E(fcmpz(16)), miss.push_back(E(bcond(LT)));
+    E(ldr(12, 9, BUF_N)), E(ucvtf(17, 12)), E(fcmp(16, 17)), miss.push_back(E(bcond(PL)));
+    E(fcvtzu(10, 16)), E(ldr(11, 9, BUF_P)), E(ldrbo(12, 9, BUF_ET));
+    if (set) E(fmovdx(18, 2));
+    std::vector<int> typeMiss, typeDone;
+    for (char et : {'d', 'f', 'i', 'b', 'u'}) {
+      E(cmpwi(12, (u32)et));
+      int next = E(bcond(NE));
+      switch (et) {
+        case 'd':
+          if (set) E(strreg(2, 11, 10)), E(mov(0, 2));
+          else E(ldrreg(0, 11, 10));
+          break;
+        case 'f':
+          if (set) E(fcvtsd(18, 18)), E(strsreg(18, 11, 10)), E(mov(0, 2));
+          else E(ldrsreg(16, 11, 10)), E(fcvtds(16, 16)), E(fcmp(16, 16)), typeMiss.push_back(E(bcond(VS))), E(fmovxd(0, 16));
+          break;
+        case 'i': case 'b':
+          if (set) {
+            E(fcvtzs(16, 18));
+            if (et == 'i') E(cmpsxtw(16, 16)), typeMiss.push_back(E(bcond(NE)));
+            else E(cmpi(16, 255)), typeMiss.push_back(E(bcond(HI)));
+            E(scvtf(17, 16)), E(fcmp(18, 17)), typeMiss.push_back(E(bcond(NE)));
+            E(et == 'i' ? strwreg(16, 11, 10) : strbreg(16, 11, 10)), E(mov(0, 2));
+          } else E(et == 'i' ? ldrswreg(16, 11, 10) : ldrbreg(16, 11, 10)), E(scvtf(17, 16)), E(fmovxd(0, 17));
+          break;
+        case 'u':
+          if (set) {
+            E(fcvtzu(16, 18)), E(lsri(17, 16, 32)), E(cmpi(17, 0)), typeMiss.push_back(E(bcond(NE)));
+            E(ucvtf(17, 16)), E(fcmp(18, 17)), typeMiss.push_back(E(bcond(NE)));
+            E(strwreg(16, 11, 10)), E(mov(0, 2));
+          } else E(ldrwreg(16, 11, 10)), E(ucvtf(17, 16)), E(fmovxd(0, 17));
+          break;
+      }
+      typeDone.push_back(E(B));
+      patchHere(next);
+    }
+    for (int m : miss) patchHere(m);
+    for (int m : typeMiss) patchHere(m);
+    helper(set ? H_SETI : H_GETI), patchHere(done);
+    for (int d : typeDone) patchHere(d);
+  }
+  // x.push(v): appended inline to an untyped list with room, outside a transaction; else the method
+  void listPush(Ins& i) {
+    args({i.b, i.a});
+    std::vector<int> miss;
+    E(mvn(9, 1)), E(tstptr(9)), miss.push_back(E(bcond(NE))), E(andaddr(9, 1));
+    E(ldrh(10, 9)), E(cmpwi(10, (u32)K::List)), miss.push_back(E(bcond(NE)));
+    E(ldrw(10, 28, 4)), E(cmpwi(10, 0)), miss.push_back(E(bcond(NE)));
+    E(ldr(11, 9, LIST_V + 8)), E(ldr(12, 9, LIST_V + 16)), E(cmp(11, 12)), miss.push_back(E(bcond(HS)));
+    if (vecCount) E(ldr(12, 9, LIST_V)), E(strreg(0, 12, 11)), E(addi(11, 11, 1));
+    else E(strpost(0, 11, 8));
+    E(str(11, 9, LIST_V + 8)), E(mov(0, 1));
+    int done = E(B);
+    for (int m : miss) patchHere(m);
+    auto live = saveLive();
+    E(str(1, SP, 0)), E(str(0, SP, 8)), callWindow(1, S_push, false, i.ic, 0), restoreLive(live);
+    patchHere(done);
   }
   void patchHere(int at) { patchTo(at, (int)k.c.size()); }
   void patchTo(int at, int to) {
@@ -482,7 +694,7 @@ struct Lower {
     for (int ph : ps) if (loc[ph].k != Loc::NONE) ms.push_back({loc[ph], R(f.ins[ph].args[idx]), {}});
     parallel(ms);
   }
-  int frame() { return ((spills * 8 + 15) & ~15) + 16 * ((maxX + 1) / 2 + (maxD + 1) / 2); }
+  int frame() { return (((wslots + NSAVE + spills) * 8 + 15) & ~15) + 16 * ((maxX + 1) / 2 + (maxD + 1) / 2); }
   void epilogue() {
     int pairs = (maxX + 1) / 2, fpairs = (maxD + 1) / 2;
     for (int i = 0; i < pairs; i++) E(ldp_off(19 + 2 * i, 20 + 2 * i, 29, -16 * (i + 1)));
@@ -498,7 +710,7 @@ struct Lower {
     if (bytes >> 12) E(subhi(SP, SP, bytes >> 12));
     for (int i = 0; i < pairs; i++) E(stp_off(19 + 2 * i, 20 + 2 * i, 29, -16 * (i + 1)));
     for (int i = 0; i < fpairs; i++) E(stpd(8 + 2 * i, 9 + 2 * i, 29, -16 * (pairs + i + 1)));
-    if (anyCall) E(cmpsp(26)), E(bcond(HS) | 3 << 5), helper(H_STACK);
+    if (anyCall) E(cmpsp(26)), E(bcond(HS) | 3 << 5), call(H_STACK);
     std::vector<Move> ms;  // the arguments, from x0..x7 (and the window) into their places
     std::vector<std::pair<int, int>> window;
     for (int v : f.blocks[0].code)
@@ -527,7 +739,8 @@ struct Lower {
   }
 
   void dump() {
-    static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "bin", "neg", "not", "addi", "gload", "gstore", "call", "helper", "poll", "jmp", "branch", "ret"};
+    static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "bin", "neg", "not", "addi", "gload", "gstore", "call", "helper", "poll",
+                                  "field", "index", "callw", "construct", "listpush", "typechk", "collect", "jmp", "branch", "ret"};
     for (int b : order) {
       fprintf(stderr, "b%d [%d..%d] preds", b, bstart[b], bend[b]);
       for (int p : f.blocks[b].preds) fprintf(stderr, " b%d", p);
@@ -542,7 +755,7 @@ struct Lower {
     }
   }
   Code run() {
-    resolve(), split(), layout(), types(), intervals(), allocate();
+    resolve(), split(), layout(), types(), windows(), intervals(), allocate();
     if (getenv("FUT_OPT_IR")) dump();
     line = f.ins.size() > 1 ? f.ins[1].line : 0;
     prologue();
