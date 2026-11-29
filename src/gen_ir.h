@@ -219,7 +219,8 @@ struct Gen : CState {
     return one(fn.branch({.sub = ir::C_CMP, .flags = uint8_t(lnum | rnum << 1), .a = a, .b = b, .k = op}));
   }
   Cond numberCond() { return one(fn.branch({.sub = ir::C_ISNUM, .a = rd(0)})); }
-  Cond listCond() { return one(fn.branch({.sub = ir::C_KIND, .a = rd(0), .k = (int64_t)K::List})); }
+  bool coldElse = false;  // the else side of the condition just made is rarely run (len of a non-list)
+  Cond listCond() { return coldElse = true, one(fn.branch({.sub = ir::C_KIND, .a = rd(0), .k = (int64_t)K::List})); }
   void listLen() { wr(0, add({.op = ir::LISTLEN, .ty = ir::NUM, .a = rd(0)})); }
   Cond nonNilCond() { return one(fn.branch({.sub = ir::C_NONNIL, .a = rd(0)})); }
   Cond truthyCond() { return one(fn.branch({.sub = ir::C_TRUTHY, .a = rd(0)})); }
@@ -247,6 +248,7 @@ struct Gen : CState {
   int elseBegin(Cond& no, bool hasElse) {
     int e = hasElse ? fn.jumpFwd() : -1;
     fn.label(no);
+    if (coldElse) fn.blocks[fn.cur].cold = true, coldElse = false;
     return e;
   }
   void ifEnd(int e) { if (e >= 0) fn.label(std::array<int, 1>{e}); }
