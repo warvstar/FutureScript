@@ -1,0 +1,771 @@
+// The optimizing tier's wasm lowering: an ir::Func (gen_ir.h) to a wasm function body with tier 1's conventions
+// (gen_wasm.h: (window, sp, a0..a3) -> value; the VM block from global 1; helpers through the table).
+//
+//   1. The shared passes (opt_passes.h), then two parts: the speculative code (S: everything but pass 2's generic
+//      copy) and the generic copy (D), which a failed guard enters anywhere, so it isn't structured.
+//   2. Each SSA value is a wasm local: f64 for a number, i64 for anything boxed (i32 for a raw address). Phi moves are
+//      parallel copies through the operand stack. Constants are made at each use.
+//   3. S is structured as Ramsey's "Beyond Relooper" (ICFP 2022) has it, over its reverse postorder and dominator
+//      tree: a loop header is a `loop`; a dominator-tree child more than one edge goes forward into is placed after
+//      a `block` its edges leave; any other edge's target is placed right where the edge is. S must be reducible.
+//   4. D is one `loop` around a `br_table` on a label local (the dispatcher); an edge from S into D sets the label
+//      and leaves S's outermost block, which the dispatcher follows. A D block falls into the next where it can.
+//   5. The collector scans the shadow stack, not wasm locals: a boxed value live across a call or a helper goes to a
+//      frame slot of its own when made (a phi: where its block starts); across a poll (or fuel), only when the
+//      safepoint runs code; one made in S that D needs across a call, where D is entered.
+#pragma once
+#include "opt_passes.h"
+#include "wasm.h"
+
+namespace lower {
+using namespace wa;
+struct LowerWasm : Passes {
+  Code k;
+  int line = 0;
+  explicit LowerWasm(ir::Func& fn) : Passes(fn) {}
+  enum : uint8_t { RETURN_ = 0x0f, DROP = 0x1a, BR_TABLE = 0x0e, F64_SQRT = 0x9f };
+  enum { NOHINT = -1, UNLIKELY = 0, LIKELY = 1 };
+
+  // ---- emission ----
+  void b(uint8_t x) { k.c.push_back(x); }
+  void op(uint8_t o) {
+    auto& ln = k.lines;
+    if (ln.empty() || ln.back().second != line) ln.push_back({(int)k.c.size(), line});
+    b(o);
+  }
+  void u(uint64_t v) { uleb(k.c, v); }
+  void get(u32 l) { op(LOCAL_GET), u(l); }
+  void set(u32 l) { op(LOCAL_SET), u(l); }
+  void tee(u32 l) { op(LOCAL_TEE), u(l); }
+  void i32c(int32_t v) { op(I32_CONST), sleb(k.c, v); }
+  void i64c(int64_t v) { op(I64_CONST), sleb(k.c, v); }
+  void f64c(uint64_t bits) { op(F64_CONST); for (int i = 0; i < 8; i++) b(uint8_t(bits >> (8 * i))); }
+  void mem(uint8_t o, u32 align, u32 off) { op(o), u(align), u(off); }
+  void hint(int h) { if (h >= 0) k.hints.push_back({(int)k.c.size(), (uint8_t)h}); }
+  void rel(void* target, RelKind kind) {  // a field wasm.cpp fills in (see RelKind)
+    k.relKind.resize(k.rel.size()), k.rel.push_back({(int)k.c.size(), target}), k.relKind.push_back(kind);
+    for (int i = 0; i < (kind == REL_CALL ? 9 : kind == REL_BOX ? 10 : 5); i++) b(0);
+  }
+  void vconst(uint64_t v) { isObj(v) ? (op(I64_CONST), rel((void*)(uintptr_t)(v & ADDR), REL_BOX)) : i64c((int64_t)v); }
+  static u32 vo(const void* p) { return (u32)((const char*)p - (const char*)vm); }
+  u32 vmL = 0, lblL = 0;
+  void vmb() { get(vmL); }
+
+  // Labels: what each open block, loop or if is (its kind, and the block it leads to), for branches to name it.
+  enum LabKind { FOLLOW, LOOPHEAD, OTHER, TOD, DISP };
+  struct Lab { LabKind kind; int b; };
+  std::vector<Lab> labs;
+  void open(uint8_t kind, uint8_t type = VOID, int h = NOHINT, Lab l = {OTHER, -1}) { hint(h), op(kind), b(type), labs.push_back(l); }
+  void close() { op(ENDOP), labs.pop_back(); }
+  int nest() { return (int)labs.size(); }
+  void brA(uint8_t o, int d, int h = NOHINT) { hint(h), op(o), u(nest() - d); }  // to the d-th open label (as gen_wasm.h's br)
+  u32 depthOf(LabKind kind, int blk) {
+    for (int i = (int)labs.size() - 1; i >= 0; i--)
+      if (labs[i].kind == kind && labs[i].b == blk) return u32(labs.size() - 1 - i);
+    no("a branch target out of reach (an irreducible loop?)");
+  }
+
+  // ---- values ----
+  std::vector<int> loc;  // value -> its local (-1: none)
+  uint8_t wty(int v) {
+    ir::Op o = f.ins[v].op;
+    if (o == ir::SLOTS || o == ir::LISTBASE) return I32;
+    return ty[v] == ir::NUM ? F64 : I64;
+  }
+  u32 newLocal(uint8_t t) { k.wlocals.push_back(t); return L0 + (u32)k.wlocals.size() - 1; }
+  void push(int v, uint8_t want) {  // v's bits, as want
+    v = v < 0 ? 0 : R(v);
+    if (isConst(v)) {
+      uint64_t bits = v ? (uint64_t)f.ins[v].k : 0;
+      if (want == F64) return f64c(bits);
+      if (want == I32) return i32c((int32_t)bits);
+      return vconst(bits);
+    }
+    if (loc[v] < 0) no("a value with no place");
+    get((u32)loc[v]);
+    uint8_t have = wty(v);
+    if (have == want) return;
+    if (have == F64 && want == I64) op(I64_REINTERPRET);
+    else if (have == I64 && want == F64) op(F64_REINTERPRET);
+    else if (have == I64 && want == I32) op(I32_WRAP);
+    else if (have == I32 && want == I64) op(I64_EXTEND_U);
+    else if (have == F64 && want == I32) op(I64_REINTERPRET), op(I32_WRAP);
+    else if (have == I32 && want == F64) op(I64_EXTEND_U), op(F64_REINTERPRET);
+  }
+  void def(int v) {  // the value on the operand stack is v's
+    if (loc[v] < 0) return void(op(DROP));
+    set((u32)loc[v]);
+    if (spillDef[v]) spill(v);
+  }
+  void spill(int v) { get(FP), push(v, I64), mem(I64_STORE, 3, slotOff(slot[v])); }
+
+  // ---- tag tests (gen_wasm.h): bits 50..62 all set = not a number; bits 50..63 all set = a pointer ----
+  void isNumTop() { i64c(1), op(I64_SHL), i64c(51), op(I64_SHR_U), i64c(0x1fff), op(I64_NE); }  // (the i64 on the stack)
+  void isNumber(u32 l) { get(l), isNumTop(); }
+  void isPtr(u32 l, bool eq) { get(l), i64c(50), op(I64_SHR_U), i64c(0x3fff), op(eq ? I64_EQ : I64_NE); }
+  void addr(u32 l) { get(l), op(I32_WRAP); }
+  void truthyTop() { i64c(1), op(I64_OR), i64c((int64_t)FALSE_), op(I64_NE); }
+  void callH(int h) {  // the arguments are on the stack (as HSIG[h]); the result too, after
+    get(FP), op(GLOBAL_SET), u(0);  // (C++ frames go below this one)
+    i32c((int32_t)slotOf(vm->helpers[h])), op(CALL_INDIRECT), u(1 + h), u(0);
+  }
+  static constexpr uint8_t CMP[] = {F64_EQ, F64_NE, F64_LT, F64_LE, F64_GT, F64_GE};
+
+  // ---- the parts, the structure, liveness ----
+  std::vector<char> inD, merge, loopHead;
+  std::vector<int> dIdx, dOrder;
+  std::vector<std::vector<int>> kids;  // S's dominator tree
+  void parts() {
+    if (!f.landings.empty()) no("try");
+    size_t nb = f.blocks.size();
+    inD.assign(nb, 0), merge.assign(nb, 0), loopHead.assign(nb, 0), dIdx.assign(nb, -1), kids.assign(nb, {});
+    for (int b : rpo) inD[b] = f.blocks[b].generic;
+    for (int b : rpo)
+      for (int s : f.blocks[b].succ)
+        if (s >= 0 && inD[b] && !inD[s]) no("an edge from the generic copy back into speculated code");
+    std::vector<int> fwd(nb, 0);
+    for (int b : rpo) {
+      if (inD[b]) continue;
+      for (int p : f.blocks[b].preds) {
+        if (p >= (int)nb || rpoAt[p] < 0) continue;
+        if (rpoAt[p] >= rpoAt[b]) {
+          if (!dominates(b, p)) no("an irreducible loop");
+          loopHead[b] = 1;
+        } else fwd[b]++;
+      }
+      merge[b] = fwd[b] > 1;
+      if (b != 0) {
+        if (idom[b] < 0 || idom[b] >= (int)nb || inD[idom[b]]) no("a block with no dominator");
+        kids[idom[b]].push_back(b);
+      }
+    }
+    for (int b : order) if (inD[b]) dIdx[b] = (int)dOrder.size(), dOrder.push_back(b);
+    for (int b : rpo) if (inD[b] && dIdx[b] < 0) dIdx[b] = (int)dOrder.size(), dOrder.push_back(b);
+  }
+  bool tracked(int v) {  // a value that needs a place
+    if (v <= 0 || isConst(v) || f.fwd[v] >= 0) return false;
+    switch (f.ins[v].op) {
+      case ir::GSTORE: case ir::POLL: case ir::TYPECHK: case ir::VMSTORE: case ir::SETSLOT: case ir::SETELEM: case ir::TRYBEGIN:
+      case ir::TRYEND: case ir::TSTORE: case ir::FUEL: case ir::CAPSTORE: case ir::INVLEAVE: case ir::JMP: case ir::BRANCH:
+      case ir::RET: case ir::UNDEF: return false;
+      default: return true;
+    }
+  }
+  template <class Fn> void uses(const Ins& i, Fn fn) {
+    if (i.op == ir::PHI) return;
+    if (i.a > 0) fn(R(i.a));
+    if (i.b > 0) fn(R(i.b));
+    for (int a : i.args) if (a > 0) fn(R(a));
+  }
+  // Safepoints: where the collector may run (a call, a helper, the slow path of a generic operation)
+  static bool gcPoint(const Ins& i) {
+    switch (i.op) {
+      case ir::CALL: case ir::CALLW: case ir::CONSTRUCT: case ir::HELPER: case ir::POLL: case ir::FIELD: case ir::INDEX:
+      case ir::LISTPUSH: case ir::COLLECT: case ir::NEG: case ir::TYPECHK: case ir::FUEL: case ir::EFFIN: case ir::CAPSTORE:
+      case ir::INVENTER: return true;
+      case ir::BIN: return !(i.flags == 3 && i.sub != O_MOD && i.sub < O_BAND);
+      case ir::BRANCH: return (i.sub == ir::C_CMP && i.flags != 3) || i.sub == ir::C_POLL;
+      default: return false;
+    }
+  }
+  static bool rare(const Ins& i) { return i.op == ir::POLL || i.op == ir::FUEL || (i.op == ir::BRANCH && i.sub == ir::C_POLL); }
+  std::vector<char> spillDef, needSlot;
+  std::vector<int> slot;
+  std::map<int, std::vector<int>> rareLive;  // a poll (or fuel) -> the boxed values live across it
+  std::map<int, std::vector<int>> dEntry;    // a D block entered from S -> the values made in S it stores
+  int nslots = 0;
+  void liveness() {
+    size_t n = f.ins.size(), nw = (n + 63) / 64, nb = f.blocks.size();
+    using Set = std::vector<uint64_t>;
+    auto on = [](Set& s, int v) { s[v >> 6] |= 1ull << (v & 63); };
+    auto off = [](Set& s, int v) { s[v >> 6] &= ~(1ull << (v & 63)); };
+    std::vector<Set> in(nb, Set(nw)), out(nb, Set(nw));
+    auto liveOut = [&](int b) {
+      Set live(nw);
+      for (int s : f.blocks[b].succ) {
+        if (s < 0) continue;
+        for (size_t w = 0; w < nw; w++) live[w] |= in[s][w];
+        int idx = int(std::find(f.blocks[s].preds.begin(), f.blocks[s].preds.end(), b) - f.blocks[s].preds.begin());
+        for (int ph : phis(s)) {
+          off(live, ph);
+          if (idx < (int)f.ins[ph].args.size()) if (int a = R(f.ins[ph].args[idx]); tracked(a)) on(live, a);
+        }
+      }
+      return live;
+    };
+    for (bool again = true; again;) {
+      again = false;
+      for (int i = (int)rpo.size() - 1; i >= 0; i--) {
+        int b = rpo[i];
+        Set live = liveOut(b);
+        if (live != out[b]) out[b] = live, again = true;
+        auto& code = f.blocks[b].code;
+        for (int j = (int)code.size() - 1; j >= 0; j--) {
+          int v = code[j];
+          if (f.fwd[v] >= 0) continue;
+          off(live, v);
+          uses(f.ins[v], [&](int a) { if (tracked(a)) on(live, a); });
+        }
+        if (live != in[b]) in[b] = live, again = true;
+      }
+    }
+    spillDef.assign(n, 0), needSlot.assign(n, 0), slot.assign(n, -1);
+    auto boxed = [&](int v) { return tracked(v) && ty[v] == ir::ANY && f.ins[v].op != ir::PARAM && wty(v) == I64; };  // (an argument: the caller's window holds it)
+    for (int b : rpo) {
+      Set live = out[b];
+      auto& code = f.blocks[b].code;
+      for (int j = (int)code.size() - 1; j >= 0; j--) {
+        int v = code[j];
+        if (f.fwd[v] >= 0) continue;
+        off(live, v);
+        if (gcPoint(f.ins[v]))
+          for (size_t w = 0; w < nw; w++)
+            for (uint64_t bits = live[w]; bits; bits &= bits - 1) {
+              int x = int(w * 64 + __builtin_ctzll(bits));
+              if (!boxed(x)) continue;
+              bool here = inD[f.ins[x].block] == inD[b];
+              if (!here) needSlot[x] = 1;
+              else if (rare(f.ins[v])) rareLive[v].push_back(x), needSlot[x] = 1;
+              else spillDef[x] = needSlot[x] = 1;
+            }
+        uses(f.ins[v], [&](int a) { if (tracked(a)) on(live, a); });
+      }
+    }
+    for (size_t v = 1; v < n; v++) if (needSlot[v]) slot[v] = nslots++;
+    for (int t : dOrder) {  // D entered from S: what it needs made in S, stored on the way in
+      bool fromS = false;
+      for (int p : f.blocks[t].preds) if (p < (int)nb && rpoAt[p] >= 0 && !inD[p]) fromS = true;
+      if (!fromS) continue;
+      for (size_t w = 0; w < nw; w++)
+        for (uint64_t bits = in[t][w]; bits; bits &= bits - 1) {
+          int x = int(w * 64 + __builtin_ctzll(bits));
+          if (needSlot[x] && !spillDef[x] && !inD[f.ins[x].block]) dEntry[t].push_back(x);
+        }
+    }
+    use.assign(n, 0);
+    for (int b : rpo)
+      for (int v : f.blocks[b].code)
+        if (f.fwd[v] < 0) {
+          if (f.ins[v].op == ir::PHI) { for (int a : f.ins[v].args) if (a > 0) use[R(a)] = 1; }
+          else uses(f.ins[v], [&](int a) { use[a] = 1; });
+        }
+  }
+  std::vector<char> use;  // used anywhere
+
+  // ---- the frame: FP = sp - size; from FP up, the argument window, the collector's slots, invariant records ----
+  int wslots = 0, invBase = 0, size = 0;
+  std::map<int64_t, int> invAt;
+  u32 slotOff(int s) const { return u32(8 * (wslots + s)); }
+  void frame() {
+    for (int b : rpo)
+      for (int v : f.blocks[b].code) {
+        Ins& i = f.ins[v];
+        if (f.fwd[v] >= 0) continue;
+        if (i.op == ir::CALLW || i.op == ir::CONSTRUCT || i.op == ir::COLLECT || i.op == ir::CALL) wslots = std::max(wslots, (int)i.args.size());
+        if (i.op == ir::LISTPUSH) wslots = std::max(wslots, 2);
+        if (i.op == ir::INVENTER || i.op == ir::INVLEAVE) invAt.try_emplace(i.k, (int)invAt.size());
+      }
+    invBase = nslots;
+    int words = wslots + nslots + 2 * (int)invAt.size();
+    if (words > 4000) no("a frame that large");
+    size = (words * 8 + 15) & ~15;
+    if (!size && f.calls) size = 16;  // (keeps the stack check, for recursion)
+  }
+
+  // ---- calls: the window at FP; the callee gets its address, this frame as its sp, and the first NA values ----
+  void toWindow(const std::vector<int>& args) {
+    for (size_t j = 0; j < args.size(); j++) get(FP), push(args[j], I64), mem(I64_STORE, 3, u32(8 * j));
+  }
+  void callCode(int n) {  // T = the callee's table index; window[0..n] its arguments
+    get(FP), get(FP);
+    for (int i = 0; i < (int)NA; i++)
+      if (i < n) get(FP), mem(I64_LOAD, 3, u32(8 * i));
+      else i64c(0);
+    get(T), op(CALL_INDIRECT), u(0), u(0);
+  }
+  void prep(int n, int sym, int64_t superSlot, int ic) {  // T = rt_prep(window, n, sym, super class or 0, ic or 0)
+    get(FP), i64c(n), i64c(sym);
+    if (superSlot >= 0) vmb(), mem(I64_LOAD, 3, vo(&vm->globals[superSlot]));
+    else i64c(0);
+    if (ic >= 0) vmb(), i32c((int32_t)vo(&vm->ics[ic])), op(I32_ADD);
+    else i32c(0);
+    callH(H_PREP), set(T);
+  }
+  void callWindow(int n, int sym, bool super, int ic, int64_t superSlot) {  // window[0..n], the receiver first
+    if (sym && !super) {
+      u32 io = vo(&vm->ics[ic]);
+      get(FP), mem(I64_LOAD, 3, 0), set(R0);
+      open(BLOCK), open(BLOCK);  // $done, $miss
+      isPtr(R0, false), brA(BR_IF, nest(), UNLIKELY);
+      addr(R0), mem(I32_LOAD, 2, 4), vmb(), mem(I32_LOAD, 2, io + 4), op(I32_NE), brA(BR_IF, nest(), UNLIKELY);
+      vmb(), mem(I32_LOAD, 2, io + 8), set(T), brA(BR, nest() - 1), close();  // the method
+      prep(n, sym, -1, ic), close();
+    } else prep(n, sym, super ? superSlot : -1, -1);
+    callCode(n + 1);  // (calling a plain function, rt_prep shifted the window down)
+  }
+  void construct(int n, int ic) {  // C(args): allocated inline on an inline cache hit (gen_wasm.h constructCall)
+    u32 io = vo(&vm->ics[ic]);
+    auto ld32 = [&](u32 a, u32 o) { get(a), mem(I32_LOAD, 2, o); };
+    open(BLOCK), open(BLOCK);  // $done, $miss
+    get(FP), mem(I64_LOAD, 3, 0), tee(R0), vmb(), mem(I64_LOAD, 3, io), op(I64_NE), brA(BR_IF, nest(), UNLIKELY);
+    addr(R0), set(T2);
+    vmb(), ld32(T2, CLS_IRUN), op(I32_ADD), set(T3);
+    ld32(T3, 0), set(T4), get(T4), ld32(T2, CLS_IRUN + 4), op(I32_ADD), set(T);
+    get(T), ld32(T3, 4), op(I32_GT_U), brA(BR_IF, nest(), UNLIKELY);
+    get(T3), get(T), mem(I32_STORE, 2, 0);
+    get(T4), get(T2), mem(I64_LOAD, 3, CLS_IHDR), mem(I64_STORE, 3, 0);
+    get(T4), get(T2), mem(I32_STORE, 2, offsetof(Inst, cls));
+    get(T4), get(T4), i32c(sizeof(Inst)), op(I32_ADD), tee(T2), mem(I32_STORE, 2, INST_SLOTS);
+    open(BLOCK), open(LOOP);  // every slot = ABSENT
+    get(T2), get(T), op(I32_GE_U), brA(BR_IF, nest() - 1);
+    get(T2), i64c((int64_t)ABSENT), mem(I64_STORE, 3, 0), get(T2), i32c(8), op(I32_ADD), set(T2), brA(BR, nest()), close(), close();
+    get(FP), get(T4), op(I64_EXTEND_U), i64c((int64_t)PTR), op(I64_OR), mem(I64_STORE, 3, 0);
+    vmb(), mem(I64_LOAD, 3, io + 8), op(I32_WRAP), set(T), brA(BR, nest() - 1), close();
+    prep(n, 0, -1, ic), close();
+    callCode(n + 1);
+  }
+  void field(Ins& i) {  // the result in R0 (gen_wasm.h field)
+    bool st = i.sub;
+    u32 io = vo(&vm->ics[i.ic]);
+    push(i.a, I64), set(R0);
+    if (st) push(i.b, I64), set(R0 + 2);
+    open(BLOCK), open(BLOCK);  // $done, $miss
+    isPtr(R0, false), brA(BR_IF, nest(), UNLIKELY);
+    addr(R0), mem(I64_LOAD, 3, 0), vmb(), mem(I64_LOAD, 3, io), op(I64_NE), brA(BR_IF, nest(), UNLIKELY);
+    if (st) {
+      vmb(), mem(I32_LOAD, 2, io + 12), i32c(1), op(I32_AND), isNumber(R0 + 2), op(I32_EQZ), op(I32_AND), brA(BR_IF, nest(), UNLIKELY);
+      vmb(), mem(I32_LOAD, 2, io + 12), i32c(2), op(I32_AND), open(IF, VOID, UNLIKELY), vmb(), get(R0), mem(I64_STORE, 3, vo(&vm->invObj)), close();
+    }
+    addr(R0), mem(I32_LOAD, 2, INST_SLOTS), vmb(), mem(I32_LOAD, 2, io + 8), i32c(3), op(I32_SHL), op(I32_ADD), set(T);
+    if (st) get(T), get(R0 + 2), mem(I64_STORE, 3, 0), get(R0 + 2), set(R0);
+    else get(T), mem(I64_LOAD, 3, 0), tee(R0 + 3), i64c((int64_t)ABSENT), op(I64_EQ), brA(BR_IF, nest(), UNLIKELY), get(R0 + 3), set(R0);
+    brA(BR, nest() - 1), close();
+    get(R0), i64c(i.k);
+    if (st) get(R0 + 2);
+    vmb(), i32c((int32_t)io), op(I32_ADD), callH(st ? H_SETF : H_GETF), set(R0), close();
+  }
+  void index(Ins& i) {  // the result in R0 (gen_wasm.h index)
+    bool store = i.sub;
+    push(i.a, I64), set(R0), push(i.b, I64), set(R0 + 1);
+    if (store) push(i.args[0], I64), set(R0 + 2);
+    auto idx = [&] { get(R0 + 1), op(F64_REINTERPRET); };
+    auto val = [&] { get(R0 + 2), op(F64_REINTERPRET); };
+    open(BLOCK), open(BLOCK);  // $done, $miss
+    int done = nest() - 1, miss = nest();
+    isPtr(R0, false), brA(BR_IF, miss, UNLIKELY);
+    if (store) vmb(), mem(I32_LOAD, 2, vo(&vm->txn)), brA(BR_IF, miss, UNLIKELY);
+    idx(), f64c(0), op(F64_GE), op(I32_EQZ), brA(BR_IF, miss, UNLIKELY);
+    addr(R0), mem(store ? I32_LOAD16_U : I32_LOAD8_U, 0, 0), set(T3);
+    open(BLOCK);  // $notList
+    get(T3), i32c((int)K::List), op(I32_NE), brA(BR_IF, nest());
+    addr(R0), mem(I32_LOAD, 2, LIST_V), set(T2);
+    idx(), addr(R0), mem(I32_LOAD, 2, LIST_V + 4);
+    if (!vecCount) get(T2), op(I32_SUB), i32c(3), op(I32_SHR_U);
+    op(F64_CONVERT_I32_U), op(F64_LT), op(I32_EQZ), brA(BR_IF, miss, UNLIKELY);
+    get(T2), idx(), op(I32_TRUNC_F64_U), i32c(3), op(I32_SHL), op(I32_ADD), set(T);
+    if (store) get(T), get(R0 + 2), mem(I64_STORE, 3, 0), get(R0 + 2), set(R0);
+    else get(T), mem(I64_LOAD, 3, 0), set(R0);
+    brA(BR, done), close();
+    get(T3), i32c((int)K::Buf), op(I32_NE), brA(BR_IF, miss, UNLIKELY);
+    if (store) isNumber(R0 + 2), op(I32_EQZ), brA(BR_IF, miss, UNLIKELY);
+    idx(), addr(R0), mem(I32_LOAD, 2, BUF_N), op(F64_CONVERT_I32_U), op(F64_LT), op(I32_EQZ), brA(BR_IF, miss, UNLIKELY);
+    addr(R0), mem(I32_LOAD8_U, 0, BUF_ET), set(T3);
+    addr(R0), mem(I32_LOAD, 2, BUF_P), set(T);
+    idx(), op(I32_TRUNC_F64_U), set(T2);
+    for (char et : {'d', 'f', 'i', 'b', 'u'}) {
+      int sh = et == 'd' ? 3 : et == 'b' ? 0 : 2;
+      auto at = [&] { get(T), get(T2); if (sh) i32c(sh), op(I32_SHL); op(I32_ADD); };
+      get(T3), i32c(et), op(I32_EQ), open(IF, VOID);
+      if (et == 'd') {
+        if (store) at(), get(R0 + 2), mem(I64_STORE, 3, 0), get(R0 + 2), set(R0);
+        else at(), mem(I64_LOAD, 3, 0), set(R0);
+      } else if (et == 'f') {
+        if (store) at(), val(), op(F32_DEMOTE_F64), mem(F32_STORE, 2, 0), get(R0 + 2), set(R0);
+        else {
+          at(), mem(F32_LOAD, 2, 0), at(), mem(F32_LOAD, 2, 0), op(F32_EQ), op(I32_EQZ), brA(BR_IF, miss, UNLIKELY);
+          at(), mem(F32_LOAD, 2, 0), op(F64_PROMOTE_F32), op(I64_REINTERPRET), set(R0);
+        }
+      } else if (store) {
+        double lo = et == 'i' ? -2147483648.0 : 0, hi = et == 'i' ? 2147483647.0 : et == 'u' ? 4294967295.0 : 255;
+        val(), val(), op(F64_TRUNC), op(F64_NE), brA(BR_IF, miss, UNLIKELY);
+        val(), f64c(std::bit_cast<uint64_t>(lo)), op(F64_LT), brA(BR_IF, miss, UNLIKELY);
+        val(), f64c(std::bit_cast<uint64_t>(hi)), op(F64_GT), brA(BR_IF, miss, UNLIKELY);
+        at(), val(), op(et == 'i' ? I32_TRUNC_F64_S : I32_TRUNC_F64_U), mem(et == 'b' ? I32_STORE8 : I32_STORE, sh, 0), get(R0 + 2), set(R0);
+      } else
+        at(), mem(et == 'b' ? I32_LOAD8_U : I32_LOAD, sh, 0), op(et == 'i' ? F64_CONVERT_I32_S : F64_CONVERT_I32_U), op(I64_REINTERPRET), set(R0);
+      brA(BR, done), close();
+    }
+    close();
+    get(R0), get(R0 + 1);
+    if (store) get(R0 + 2);
+    callH(store ? H_SETI : H_GETI), set(R0), close();
+  }
+  void listPush(Ins& i) {  // a.push(b): inline into an untyped list with room, outside a transaction; else the method
+    push(i.a, I64), set(R0 + 1), push(i.b, I64), set(R0);
+    open(BLOCK), open(BLOCK);  // $done, $miss
+    isPtr(R0 + 1, false), brA(BR_IF, nest(), UNLIKELY);
+    addr(R0 + 1), mem(I32_LOAD16_U, 1, 0), i32c((int)K::List), op(I32_NE), brA(BR_IF, nest(), UNLIKELY);
+    vmb(), mem(I32_LOAD, 2, vo(&vm->txn)), brA(BR_IF, nest(), UNLIKELY);
+    addr(R0 + 1), mem(I32_LOAD, 2, LIST_V + 4), set(T);
+    get(T), addr(R0 + 1), mem(I32_LOAD, 2, LIST_V + 8), op(I32_GE_U), brA(BR_IF, nest(), UNLIKELY);
+    if (vecCount) addr(R0 + 1), mem(I32_LOAD, 2, LIST_V), get(T), i32c(3), op(I32_SHL), op(I32_ADD);
+    else get(T);
+    get(R0), mem(I64_STORE, 3, 0);
+    addr(R0 + 1), get(T), i32c(vecCount ? 1 : 8), op(I32_ADD), mem(I32_STORE, 2, LIST_V + 4), get(R0 + 1), set(R0);
+    brA(BR, nest() - 1), close();
+    get(FP), get(R0 + 1), mem(I64_STORE, 3, 0), get(FP), get(R0), mem(I64_STORE, 3, 8);
+    callWindow(1, S_push, false, i.ic, 0), set(R0), close();
+  }
+  // ---- operators ----
+  void fast(int o) {  // R0 op R1, two numbers, as a value
+    auto operands = [&] { get(R0), op(F64_REINTERPRET), get(R0 + 1), op(F64_REINTERPRET); };
+    if (o <= O_DIV) operands(), op(F64_ADD + o), op(I64_REINTERPRET);
+    else i64c((int64_t)TRUE_), i64c((int64_t)FALSE_), operands(), op(CMP[o - O_EQ]), op(SELECT);
+  }
+  bool checks(int flags) {  // i32 "both are numbers" on the stack, if that needs checking
+    bool l = !(flags & 1), r = !(flags & 2);
+    if (l) isNumber(R0);
+    if (r) isNumber(R0 + 1);
+    if (l && r) op(I32_AND);
+    return l || r;
+  }
+  void binop(Ins& i) {  // a generic operator, as tier 1's: inline when both are numbers, else rt_binop
+    push(i.a, I64), set(R0), push(i.b, I64), set(R0 + 1);
+    auto slow = [&] { get(R0), get(R0 + 1), i64c(i.sub), callH(H_BINOP); };
+    if (i.sub >= O_BAND || i.sub == O_MOD) return slow();
+    if (checks(i.flags)) open(IF, I64, LIKELY), fast(i.sub), op(ELSE), slow(), close();
+    else fast(i.sub);
+  }
+
+  // ---- instructions ----
+  u32 vmOff(int64_t o) {  // a word gen_ir.h names by its arm64 offset (fut.h EOFF): the wasm VM block's
+    if (o == EOFF) return vo(&vm->allowed);
+    if (o == EOFF + 8) return vo(&vm->hstack);
+    if (o == EOFF + 16) return vo(&vm->who);
+    if (o == EOFF + 24) return vo(&vm->inv);
+    if (o == EOFF + 32) return vo(&vm->invObj);
+    if (o == FOFF) return vo(&vm->fuel);
+    no("a VM word");
+  }
+  void rareStores(int v) {  // a safepoint about to run code: what lives across it, for the collector
+    if (auto it = rareLive.find(v); it != rareLive.end()) for (int x : it->second) if (!spillDef[x]) spill(x);
+  }
+  void pollIf(int v) { vmb(), mem(I32_LOAD, 2, vo(&vm->poll)), open(IF, VOID, UNLIKELY), rareStores(v), callH(H_POLL), close(); }
+  void epochIs(int64_t e) { vmb(), mem(I32_LOAD, 2, vo(&vm->epoch)), mem(I32_LOAD, 2, 0), i32c((int32_t)(u32)e), op(I32_EQ); }
+  void emit(int v) {
+    Ins& i = f.ins[v];
+    bool live = loc[v] >= 0;
+    switch (i.op) {
+      case ir::UNDEF: case ir::CONST: case ir::PARAM: case ir::PHI: return;
+      case ir::FBIN: if (!live) return; push(i.a, F64), push(i.b, F64), op(F64_ADD + i.sub); return def(v);
+      case ir::FNEG: if (!live) return; push(i.a, F64), op(F64_NEG); return def(v);
+      case ir::FSQRT: if (!live) return; push(i.a, F64), op(F64_SQRT); return def(v);
+      case ir::NUMOF: if (!live) return; push(i.a, F64); return def(v);
+      case ir::BIN:
+        if (i.flags == 3 && i.sub >= O_EQ && i.sub <= O_GE) {
+          if (!live) return;
+          i64c((int64_t)TRUE_), i64c((int64_t)FALSE_), push(i.a, F64), push(i.b, F64), op(CMP[i.sub - O_EQ]), op(SELECT);
+          return def(v);
+        }
+        binop(i);
+        return def(v);
+      case ir::NEG:
+        push(i.a, I64), tee(R0), isNumTop(), open(IF, I64, LIKELY);
+        get(R0), op(F64_REINTERPRET), op(F64_NEG), op(I64_REINTERPRET);
+        op(ELSE), i64c(0), get(R0), i64c(O_SUB), callH(H_BINOP), close();
+        return def(v);
+      case ir::NOT: if (!live) return; i64c((int64_t)FALSE_), i64c((int64_t)TRUE_), push(i.a, I64), truthyTop(), op(SELECT); return def(v);
+      case ir::ADDI: if (!live) return; push(i.a, I64), i64c(i.k), op(I64_ADD); return def(v);
+      case ir::GLOAD: if (!live) return; vmb(), mem(I64_LOAD, 3, vo(&vm->globals[i.k])); return def(v);
+      case ir::GSTORE: vmb(), push(i.a, I64), mem(I64_STORE, 3, vo(&vm->globals[i.k])); return;
+      case ir::CALL: {
+        toWindow(i.args);
+        get(FP), get(FP);
+        for (int j = 0; j < (int)NA; j++) j < (int)i.args.size() ? push(i.args[j], I64) : i64c(0);
+        rel((void*)(uintptr_t)i.k, REL_CALL);
+        return def(v);
+      }
+      case ir::CALLW: toWindow(i.args), callWindow((int)i.args.size() - 1, (int)i.k, i.flags & 1, i.ic, i.k2); return def(v);
+      case ir::CONSTRUCT: toWindow(i.args), construct((int)i.args.size() - 1, i.ic); return def(v);
+      case ir::COLLECT:
+        toWindow(i.args);
+        if (i.sub == H_CLOSURE) vconst((uint64_t)i.k2), i64c(i.k), get(FP);  // rt_closure(fn, n, w)
+        else get(FP), i64c(i.k);
+        callH(i.sub);
+        return def(v);
+      case ir::HELPER: {
+        const char* s = HSIG[i.sub];
+        for (int j = 0; s[j] != ':'; j++) j < (int)i.args.size() ? push(i.args[j], s[j] == 'i' ? I32 : I64) : (void)(s[j] == 'i' ? i32c(0) : i64c(0));
+        callH(i.sub);
+        char r = strchr(s, ':')[1];
+        if (!r) i64c(0);
+        else if (r == 'i') op(I64_EXTEND_U);
+        return def(v);
+      }
+      case ir::POLL: return pollIf(v);
+      case ir::FUEL: {
+        u32 at = vo(&vm->fuel);
+        vmb(), vmb(), mem(I64_LOAD, 3, at), i64c(1), op(I64_SUB), tee(R0), mem(I64_STORE, 3, at);
+        get(R0), i64c(0), op(I64_LT_S), open(IF, VOID, UNLIKELY), rareStores(v), callH(H_FUEL), close();
+        return;
+      }
+      case ir::FIELD: field(i), get(R0); return def(v);
+      case ir::INDEX: index(i), get(R0); return def(v);
+      case ir::LISTPUSH: listPush(i), get(R0); return def(v);
+      case ir::TYPECHK:
+        if (i.flags & 1) push(i.a, I64), isNumTop(), op(I32_EQZ), open(IF, VOID, UNLIKELY);
+        push(i.a, I64), i64c(i.k), i64c(i.k2), callH(H_TYPECHK), op(DROP);
+        if (i.flags & 1) close();
+        return;
+      case ir::VMLOAD:
+        if (!live) return;
+        vmb(), i.flags & 2 ? (mem(I32_LOAD, 2, vmOff(i.k)), op(I64_EXTEND_U)) : mem(I64_LOAD, 3, vmOff(i.k));
+        return def(v);
+      case ir::VMSTORE:
+        vmb();
+        if (i.flags & 2) i.a > 0 ? push(i.a, I32) : i32c(0), mem(I32_STORE, 2, vmOff(i.k));
+        else i.a > 0 ? push(i.a, I64) : i64c(0), mem(I64_STORE, 3, vmOff(i.k));
+        return;
+      case ir::EFFIN: {  // any declared effect the caller may not do raises; then only they, a level deeper
+        vmb(), mem(I64_LOAD, 3, vo(&vm->allowed)), set(R0);
+        i64c(i.k), get(R0), i64c(-1), op(I64_XOR), op(I64_AND), i64c(0), op(I64_NE);
+        open(IF, VOID, UNLIKELY), i64c(i.k2), callH(H_EFFECT), close();
+        vmb(), get(R0), i64c(EFF_LEVEL), op(I64_SHR_U), i64c(1), op(I64_ADD), i64c(EFF_LEVEL), op(I64_SHL), i64c(i.k), op(I64_OR);
+        mem(I64_STORE, 3, vo(&vm->allowed)), vmb(), i32c((int32_t)i.k2), mem(I32_STORE, 2, vo(&vm->who));
+        get(R0);
+        return def(v);
+      }
+      case ir::CAPLOAD: if (!live) return; push(i.a, I32), mem(I64_LOAD, 3, u32(CLO_ENV + 8 * i.k)); return def(v);
+      case ir::CAPSTORE:  // inside a transaction, rt_capset saves the closure first
+        vmb(), mem(I32_LOAD, 2, vo(&vm->txn)), open(IF, VOID, UNLIKELY);
+        push(i.b, I64), push(i.a, I32), i64c(i.k), callH(H_CAPSET), op(DROP);
+        op(ELSE), push(i.a, I32), push(i.b, I64), mem(I64_STORE, 3, u32(CLO_ENV + 8 * i.k)), close();
+        return;
+      case ir::INVENTER:  // rt_inventer(self, the record)
+        push(i.a, I64), get(FP), i32c((int32_t)slotOff(invBase + 2 * invAt.at(i.k))), op(I32_ADD), callH(H_INVENTER);
+        return def(v);
+      case ir::INVLEAVE: vmb(), get(FP), mem(I64_LOAD, 3, slotOff(invBase + 2 * invAt.at(i.k))), mem(I64_STORE, 3, vo(&vm->inv)); return;
+      case ir::SLOTS: if (!live) return; push(i.a, I32), mem(I32_LOAD, 2, INST_SLOTS); return def(v);
+      case ir::GETSLOT: if (!live) return; push(i.a, I32), mem(I64_LOAD, 3, u32(8 * i.k)); return def(v);
+      case ir::SETSLOT: push(i.a, I32), push(i.b, I64), mem(I64_STORE, 3, u32(8 * i.k)); return;
+      case ir::LISTBASE: if (!live) return; push(i.a, I32), mem(I32_LOAD, 2, LIST_V); return def(v);
+      case ir::LISTLEN:
+        if (!live) return;
+        push(i.a, I32), tee(T), mem(I32_LOAD, 2, LIST_V + 4);
+        if (!vecCount) get(T), mem(I32_LOAD, 2, LIST_V), op(I32_SUB), i32c(3), op(I32_SHR_U);
+        op(F64_CONVERT_I32_U);
+        return def(v);
+      case ir::ELEM: case ir::SETELEM:
+        if (i.op == ir::ELEM && !live) return;
+        push(i.a, I32), push(i.b, F64), op(I32_TRUNC_F64_U), i32c(3), op(I32_SHL), op(I32_ADD);
+        if (i.op == ir::SETELEM) return push(i.args[0], I64), mem(I64_STORE, 3, 0);
+        mem(I64_LOAD, 3, 0);
+        return def(v);
+      case ir::OSRLOAD: no("OSR");
+      case ir::TRYBEGIN: case ir::TRYEND: case ir::TSTORE: case ir::TLOAD: case ir::CAUGHT: no("try");
+      default: no("an instruction");
+    }
+  }
+  // The condition of a branch, as an i32 (true: succ[0])
+  void cond(int v) {
+    Ins& i = f.ins[v];
+    switch (i.sub) {
+      case ir::C_CMP:
+        if (i.flags == 3) return push(i.a, F64), push(i.b, F64), op(CMP[i.k - O_EQ]);
+        push(i.a, I64), set(R0), push(i.b, I64), set(R0 + 1);
+        if (checks(i.flags)) {
+          open(IF, I32, LIKELY), get(R0), op(F64_REINTERPRET), get(R0 + 1), op(F64_REINTERPRET), op(CMP[i.k - O_EQ]);
+          op(ELSE), get(R0), get(R0 + 1), i64c(i.k), callH(H_BINOP), truthyTop(), close();
+        } else get(R0), op(F64_REINTERPRET), get(R0 + 1), op(F64_REINTERPRET), op(CMP[i.k - O_EQ]);
+        return;
+      case ir::C_TRUTHY: return push(i.a, I64), truthyTop();
+      case ir::C_NONNIL: return push(i.a, I64), i64c((int64_t)NIL), op(I64_NE);
+      case ir::C_ISNUM: return push(i.a, I64), isNumTop();
+      case ir::C_NEBITS: return push(i.a, I64), vconst((uint64_t)i.k), op(I64_NE);
+      case ir::C_NONZERO: return push(i.a, I64), i64c(0), op(I64_NE);
+      case ir::C_HDR: {
+        push(i.a, I64), set(R0), isPtr(R0, true), open(IF, I32);
+        int h = R(i.b);
+        addr(R0), mem(I64_LOAD, 3, 0), i64c(h > 0 ? f.ins[h].k : 0), op(I64_EQ);
+        op(ELSE), i32c(0), close();
+        return;
+      }
+      case ir::C_NOTXN: return vmb(), mem(I32_LOAD, 2, vo(&vm->txn)), op(I32_EQZ);
+      case ir::C_KIND:
+        push(i.a, I64), set(R0), isPtr(R0, true), open(IF, I32);
+        addr(R0), mem(i.flags & 1 ? I32_LOAD16_U : I32_LOAD8_U, i.flags & 1 ? 1 : 0, 0), i32c((int32_t)i.k), op(I32_EQ);
+        op(ELSE), i32c(0), close();
+        return;
+      case ir::C_INBOUNDS: return push(i.a, F64), f64c(0), op(F64_GE), push(i.a, F64), push(i.b, F64), op(F64_LT), op(I32_AND);
+      case ir::C_EPOCH: return epochIs(i.k);
+      case ir::C_POLL:  // the safepoint, then (if it ran) whether it ran code
+        vmb(), mem(I32_LOAD, 2, vo(&vm->poll)), open(IF, I32, UNLIKELY), rareStores(v), callH(H_POLL), epochIs(i.k);
+        op(ELSE), i32c(1), close();
+        return;
+      default: no("a condition");
+    }
+  }
+  // A branch whose condition holds without a test: C_ENTRY, and C_EPOCH and C_POLL with no false edge
+  bool always(int v) {
+    Ins& i = f.ins[v];
+    int fl = f.blocks[i.block].succ[1];
+    if (i.sub == ir::C_ENTRY || ((i.sub == ir::C_EPOCH || i.sub == ir::C_POLL) && fl < 0)) {
+      if (i.sub == ir::C_POLL) pollIf(v);
+      return true;
+    }
+    return false;
+  }
+  void phiMoves(int b, int s) {  // all at once, through the operand stack
+    auto ps = phis(s);
+    if (ps.empty()) return;
+    int idx = int(std::find(f.blocks[s].preds.begin(), f.blocks[s].preds.end(), b) - f.blocks[s].preds.begin());
+    std::vector<std::pair<int, int>> ms;
+    for (int ph : ps)
+      if (loc[ph] >= 0 && idx < (int)f.ins[ph].args.size())
+        if (int a = R(f.ins[ph].args[idx]); a != ph) ms.push_back({ph, a});
+    for (auto [ph, a] : ms) push(a, wty(ph));
+    for (size_t j = ms.size(); j-- > 0;) set((u32)loc[ms[j].first]);
+  }
+  void blockStart(int b) {  // phis that the collector must see; S's values D needs, on the way in from S
+    for (int ph : phis(b)) if (spillDef[ph]) spill(ph);
+    if (auto it = dEntry.find(b); it != dEntry.end()) for (int x : it->second) spill(x);
+  }
+  void body(int b) {  // b's instructions; then its terminator, by term
+    blockStart(b);
+    for (int v : f.blocks[b].code) {
+      if (f.fwd[v] >= 0) continue;
+      line = f.ins[v].line;
+      if (ir::isTerm(f.ins[v].op)) return inD[b] ? termD(b, v) : termS(b, v);
+      emit(v);
+    }
+    no("a block with no end");
+  }
+  void noMoves(int t) { if (!phis(t).empty()) no("phis on a branch's edge"); }
+  int coldHint(int t) { return f.blocks[t].cold || inD[t] ? UNLIKELY : NOHINT; }
+
+  // ---- S: structured ----
+  bool isBr(int x, int t) { return inD[t] || rpoAt[t] <= rpoAt[x] || merge[t]; }
+  void go(int x, int t) {  // control from x to t (its moves made)
+    if (inD[t]) return i32c(dIdx[t]), set(lblL), op(BR), u(depthOf(TOD, -1));
+    if (rpoAt[t] <= rpoAt[x]) return op(BR), u(depthOf(LOOPHEAD, t));
+    if (merge[t]) return op(BR), u(depthOf(FOLLOW, t));
+    doTree(t);
+  }
+  u32 brDepth(int x, int t) { return rpoAt[t] <= rpoAt[x] ? depthOf(LOOPHEAD, t) : depthOf(FOLLOW, t); }
+  void termS(int x, int v) {
+    Ins& i = f.ins[v];
+    if (i.op == ir::RET) return push(i.a, I64), op(RETURN_);
+    int t = f.blocks[x].succ[0], fl = f.blocks[x].succ[1];
+    if (i.op == ir::JMP) return phiMoves(x, t), go(x, t);
+    if (always(v)) return noMoves(t), go(x, t);
+    noMoves(t), noMoves(fl);
+    cond(v);
+    if (t == fl) return op(DROP), go(x, t);
+    if (isBr(x, t) && !inD[t]) return hint(coldHint(t)), op(BR_IF), u(brDepth(x, t)), go(x, fl);
+    if (isBr(x, fl) && !inD[fl]) return op(I32_EQZ), hint(coldHint(fl)), op(BR_IF), u(brDepth(x, fl)), go(x, t);
+    if (inD[fl] || f.blocks[fl].cold) return op(I32_EQZ), open(IF, VOID, UNLIKELY), go(x, fl), close(), go(x, t);
+    if (inD[t] || f.blocks[t].cold) return open(IF, VOID, UNLIKELY), go(x, t), close(), go(x, fl);
+    open(IF), go(x, t), op(ELSE), go(x, fl), close();
+  }
+  void doTree(int x) {
+    std::vector<int> ys;  // x's children in the dominator tree that edges merge into, the last in RPO first
+    for (int y : kids[x]) if (merge[y]) ys.push_back(y);
+    std::sort(ys.begin(), ys.end(), [&](int a, int c) { return rpoAt[a] > rpoAt[c]; });
+    if (loopHead[x]) open(LOOP, VOID, NOHINT, {LOOPHEAD, x}), within(x, ys, 0), close();
+    else within(x, ys, 0);
+  }
+  void within(int x, const std::vector<int>& ys, size_t j) {
+    if (j == ys.size()) return body(x);
+    open(BLOCK, VOID, NOHINT, {FOLLOW, ys[j]}), within(x, ys, j + 1), close();
+    doTree(ys[j]);
+  }
+
+  // ---- D: the dispatcher ----
+  void jumpD(int x, int t) {  // from D block x (its moves made) to t: the next case falls in
+    if (dIdx[t] == dIdx[x] + 1) return;
+    i32c(dIdx[t]), set(lblL), op(BR), u(depthOf(DISP, -1));
+  }
+  void termD(int x, int v) {
+    Ins& i = f.ins[v];
+    if (i.op == ir::RET) return push(i.a, I64), op(RETURN_);
+    int t = f.blocks[x].succ[0], fl = f.blocks[x].succ[1];
+    if (i.op == ir::JMP) return phiMoves(x, t), jumpD(x, t);
+    if (always(v)) return noMoves(t), jumpD(x, t);
+    noMoves(t), noMoves(fl);
+    cond(v);
+    if (t == fl) return op(DROP), jumpD(x, t);
+    if (dIdx[t] == dIdx[x] + 1) return op(I32_EQZ), open(IF), jumpD(x, fl), close();
+    open(IF), i32c(dIdx[t]), set(lblL), op(BR), u(depthOf(DISP, -1)), close(), jumpD(x, fl);
+  }
+
+  // ---- the function ----
+  void prologue() {
+    // Replaced (reloaded): a direct call continues through the stub; except a failed guard of this code, which
+    // enters the tier-1 body with the window's low bit set: it runs that body (gen_wasm.h finish).
+    if (f.stub) {
+      op(I32_CONST), rel(f.stub, REL_OWN), mem(I32_LOAD8_U, 0, 0), open(IF, VOID, UNLIKELY);
+      get(W), i32c(1), op(I32_AND), open(IF, VOID), get(W), i32c(1), op(I32_XOR), set(W), op(ELSE);
+#if __wasm__ && !ONE_THREAD
+      get(SP), op(GLOBAL_SET), u(0), i32c((int32_t)slotOf(vm->helpers[H_POLL])), op(CALL_INDIRECT), u(1 + H_POLL), u(0);
+#endif
+      for (u32 p = 0; p < A0 + NA; p++) get(p);
+      op(I32_CONST), rel(f.stub, REL_SLOT), op(RETURN_CALL_INDIRECT), u(0), u(0), close(), close();
+    }
+    for (u32 g : f.guard) {  // a speculated argument that is not a number: the tier-1 body
+      g < NA ? get(A0 + g) : (get(W), mem(I64_LOAD, 3, 8 * g));
+      isNumTop(), op(I32_EQZ), open(IF, VOID, UNLIKELY);
+      get(W);
+      if (f.stub) i32c(1), op(I32_OR);
+      for (u32 p = SP; p < A0 + NA; p++) get(p);
+      i32c((int32_t)slotOf(f.deopt)), op(RETURN_CALL_INDIRECT), u(0), u(0), close();
+    }
+    op(GLOBAL_GET), u(1), set(vmL);
+    get(SP);
+    if (size) i32c(size), op(I32_SUB);
+    set(FP);
+    if (size) {  // FP < limit, or a safepoint wanted: one load and compare (see rt_stack)
+      get(FP), op(I64_EXTEND_U), vmb(), mem(I64_LOAD, 3, vo(&vm->limit)), op(I64_LT_U);
+      open(IF, VOID, UNLIKELY), get(FP), op(GLOBAL_SET), u(0), i32c((int32_t)slotOf(vm->helpers[H_STACK])), op(CALL_INDIRECT), u(1 + H_STACK), u(0), close();
+    }
+    for (int v : f.blocks[0].code)
+      if (f.ins[v].op == ir::PARAM && f.fwd[v] < 0 && loc[v] >= 0) {
+        u32 a = (u32)f.ins[v].k;
+        a < NA ? get(A0 + a) : (get(W), mem(I64_LOAD, 3, 8 * a));
+        if (wty(v) == F64) op(F64_REINTERPRET);
+        set((u32)loc[v]);
+      }
+  }
+  Code run() {
+    prepare();
+    reach();  // (after split(): its blocks too)
+    parts();
+    liveness();
+    frame();
+    loc.assign(f.ins.size(), -1);
+    for (int b : rpo)
+      for (int v : f.blocks[b].code)
+        if (tracked(v) && use[v]) loc[v] = (int)newLocal(wty(v));
+    vmL = newLocal(I32), lblL = newLocal(I32);
+    line = f.ins.size() > 1 ? f.ins[1].line : 0;
+    k.lines.push_back({0, line});
+    prologue();
+    if (!dOrder.empty()) open(BLOCK, VOID, NOHINT, {TOD, -1});
+    doTree(0);
+    if (!dOrder.empty()) {
+      close();
+      int n = (int)dOrder.size();
+      open(LOOP, VOID, NOHINT, {DISP, -1});
+      for (int j = n - 1; j >= 0; j--) open(BLOCK);
+      get(lblL), op(BR_TABLE), u(n);
+      for (int j = 0; j < n; j++) u(j);
+      u(0);
+      for (int j = 0; j < n; j++) close(), body(dOrder[j]);
+      close();
+    }
+    op(UNREACHABLE), op(ENDOP);
+    return std::move(k);
+  }
+};
+}  // namespace lower
+
+inline Code lowerWasm(ir::Func& f) { return lower::LowerWasm(f).run(); }

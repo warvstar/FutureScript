@@ -25,7 +25,8 @@ struct Gen : CState {
   std::vector<std::string> inlinedNames; // the functions inlined (a reload of one retires this code)
   int line() const { return (pinLine ? pinLine : prev.line) | (inls.empty() ? 0 : inls.back().tag); }
   bool canInline(const std::string& nm) const {
-    static const bool off = getenv("FUT_OPT_NOINLINE");
+    static const bool off = ::optSwitch("FUT_OPT_NOINLINE");
+    if (WASM) return false;  // (wasm: not yet; its line tables have no inlined frames)
     if (off || pass != 1 || generic || !(inls.empty() ? speculate : inls.front().speculate) || inls.size() >= 2) return false;
     for (auto& i : inls) if (i.name == nm) return false;  // (a function inlines itself at most once)
     return true;
@@ -84,7 +85,7 @@ struct Gen : CState {
   int pass = 1, seq = 0;
   bool generic = false;  // pass 2 has begun
   std::map<int, std::vector<int>> targets;  // tick -> the guards' failing edges that resume there
-  bool speculate = !getenv("FUT_OPT_NOSPEC");
+  bool speculate = !::optSwitch("FUT_OPT_NOSPEC");
   void tick() {
     if (!inls.empty()) return;  // (inlined code has none: pass 2 calls it)
     int k = seq++;
@@ -231,7 +232,12 @@ struct Gen : CState {
       return pass = 2, Code{};
     }  // building stays: tier2() parses again (again())
     fn.guard = F->guard, fn.calls = fn.calls || F->calls, fn.inlined = !inlinedNames.empty(), building = false, pass = 1, generic = false;
+    fn.stub = F->stub, fn.deopt = deopt;
+#if __wasm__
+    Code k = lowerWasm(fn);
+#else
     Code k = lowerA64(fn);
+#endif
     k.name = F->k.name, k.file = F->k.file, k.inl = inlSites;
     return k;
   }

@@ -1,8 +1,9 @@
 # An optimizing tier for fut
 
 Status: on by default natively (arm64); `FUT_OPT=0` turns it off. Phases 1 and 2 are done there, with the pieces of
-phase 4 that sieve needed, OSR, contracts, and inlining (phase 3: direct calls and monomorphic methods); the wasm
-lowering is not started (its plan is under Lowering). Read this before changing
+phase 4 that sieve needed, OSR, contracts, and inlining (phase 3: direct calls and monomorphic methods). On wasm
+(`src/lower_wasm.h`) it is behind a flag (`fut_init`'s 16: `FUT_OPT_WASM=1 node web/run.mjs`), without try, OSR or
+inlining yet (see Lowering). Read this before changing
 `tierUp`, the inline caches, or the frame layout.
 
 What exists:
@@ -248,20 +249,23 @@ Each pass is short, and each is tested against tier 1 by running the specs.
   (where the GC looks) at every safepoint and call. Unboxed `f64`/`i32` values need not be, which is most of the
   win.
 
-  Plan, from what the arm64 lowering turned out to need (not started):
-  - Share passes 0-2 of `lower_a64.h` (clean-up, hoisting, order, types) as a base both lowerings derive from;
-    `lower_wasm.h` replaces 3-5 (no allocation: each value a wasm local, `f64` for NUM and `i64` for ANY).
-  - Control flow: pass 1's graph is reducible, so it is stackified (blocks, loops and `br` from the dominator tree,
-    as LLVM's CFGStackify). Pass 2 is entered at any resume point, so its graph isn't: it goes in one
-    `loop { br_table }` dispatcher on a resume-label local, which is cold code and needs no speed. A failed guard
-    sets the label and branches out to it.
-  - GC: an ANY value live across anything that may collect (a call, a helper, a safepoint) is also stored to a
-    shadow-stack slot where it is defined, as `gen_wasm.h` keeps locals in the frame. NUM values never are.
-  - The operations with inline caches (fields, indexing, calls, construction, push) reuse `gen_wasm.h`'s sequences;
-    try is wasm exception handling, as tier 1's. OSR needs an entry that takes tier 1's frame, since wasm can't jump
-    into another function; until then wasm gets the optimizing tier at a function's next call only.
-  - Measured first in tier 2 on wasm (leibniz, 4x C there against 1.23x natively): the loop checks that its
-    assigned locals are numbers and stores them to the frame every iteration, which pass 1's hoisting removes.
+  How `lower_wasm.h` does it (behind `FUT_OPT_WASM=1` for now):
+  - Passes 0-2 are shared (`opt_passes.h`); each SSA value is a wasm local (`f64` for NUM, `i64` for ANY, `i32` for
+    a raw address), phi moves are parallel copies through the operand stack, constants are made at each use.
+  - Control flow: the speculated code (everything but pass 2's generic copy, `Block::generic`) is reducible and is
+    structured as Ramsey's "Beyond Relooper" (ICFP 2022) has it, from its dominator tree in reverse postorder: a loop
+    header is a `loop`, a block more than one forward edge reaches goes after a `block` those edges leave, any other
+    is placed where its one edge is. Pass 2 is entered at any resume point, so it goes in one `loop { br_table }`
+    dispatcher on a label local: a failed guard sets the label and leaves the speculated code's outermost block.
+  - GC: an ANY value live across a call or a helper is stored to a frame slot of its own where it is made (a phi:
+    where its block starts); across a safepoint, only when the safepoint runs code; one made in the speculated code
+    that pass 2 needs, where pass 2 is entered. Arguments are the caller's window's. NUM values never are.
+  - The inline-cache sequences (fields, indexing, calls, construction, push) are `gen_wasm.h`'s. `vm->epoch`
+    points at `pollEpoch` (code compiled elsewhere, a patch, can't name its address).
+  - Not yet: try (wasm exception handling), OSR (an entry that takes tier 1's frame), inlining (wasm line tables
+    have no inlined frames), and a hot counter for functions with no parameters (wasm has no sampler): until then
+    such a function, leibniz's kernel, never leaves tier 1.
+  - First numbers (wasm, tier 2 against this): nbody 162 ms to 89; fib, binarytrees, maps, mandelbrot about the same.
 
 ## Deoptimization
 

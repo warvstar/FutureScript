@@ -22,7 +22,8 @@ void (*pollHook)();
 u32 pollEpoch;
 std::string* asmListing;
 bool inferEffectsWanted;
-bool verbose, noTier;
+bool verbose, noTier, optWasm;
+u32 hotAt = 1000;  // (compile.h HOT)
 static_assert(offsetof(Obj, cid) == 4 && sizeof(Str) == 16 && sizeof(Obj) == 8 && offsetof(Class, isize) == CLS_IRUN + 4);
 
 // ---------------- symbols ----------------
@@ -203,6 +204,9 @@ VM* vmNew() {
   for (int i = 0; i < nics; i++) v->ics[i].key = EMPTY;
   v->allowed = EFF_BITS, v->hstack = NIL;  // unchecked, no handlers (as effectsInit)
   v->fuel = int64_t(1) << 62;              // no budget (fuel.cpp)
+#if __wasm__
+  v->epoch = &pollEpoch;
+#endif
   vms.push_back(v);
   return v;
 }

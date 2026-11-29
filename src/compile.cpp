@@ -1276,7 +1276,7 @@ struct Compiler : Gen, Namespaces {
       explicit LoopMark(Loop* l) : loop(l), brk(l ? l->brk.size() : 0), cont(l ? l->cont.size() : 0) {}
       void restore() { if (loop) loop->brk.resize(brk), loop->cont.resize(cont); }
     } loop(fun->loop), retry(fun->retry);
-#if __wasm__
+#if __wasm__ && !FUT_OPT_TU
     size_t tee = setF == fun && setAt < nc ? setAt : SIZE_MAX;
     Word oldOp = tee != SIZE_MAX ? k.c[tee] : 0;
 #endif
@@ -1291,7 +1291,7 @@ struct Compiler : Gen, Namespaces {
     if (srcStart == start.srcStart && lx.end == start.lx.end)
       reached = errorPos == prev.p ? tokStart(prev) : tokStart(cur);
     k.c.resize(nc), k.rel.resize(nr), k.lines.resize(nl), k.wlocals.resize(nw), k.relKind.resize(nk), k.hints.resize(nh);
-#if __wasm__
+#if __wasm__ && !FUT_OPT_TU
     if (tee != SIZE_MAX) k.c[tee] = oldOp;
     setAt = SIZE_MAX, setF = nullptr;
     std::fill(std::begin(pa), std::end(pa), Arg{});
@@ -4838,6 +4838,8 @@ void tierUp(void* p, u32 numArgs) {
     return;
   }
   if (optOn && optTierUp(t, numArgs)) return;
+#else
+  if (optWasm && optTierUp(t, numArgs)) return;
 #endif
   static Compiler* c;  // on the heap, like `active` below
   std::set<int> notNum;  // a loop's locals that turned out not to be numbers on every iteration (loopTop)

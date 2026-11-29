@@ -8,6 +8,14 @@
 #include <unordered_map>
 #include <vector>
 
+// The optimizing tier's testing switches (FUT_OPT_NOSPEC and the like): natively only (wasm hosts give no environment)
+inline const char* optSwitch(const char* name) {
+#if __wasm__
+  return (void)name, nullptr;
+#else
+  return getenv(name);
+#endif
+}
 namespace ir {
 enum Ty : uint8_t { ANY, NUM };  // a boxed value in an x-register / a number, the same bits, in a d-register
 enum Op : uint8_t {
@@ -98,6 +106,7 @@ struct Block {
   bool sealed = true, live = false, ended = false;  // live: reachable when made (the entry, or it has predecessors)
   bool cold = false;  // rarely run: a call here saves registers around itself rather than making values spill
   bool landing = false;  // a try's catch, entered by a throw (TRYBEGIN)
+  bool generic = false;  // pass 2's generic copy (gen_ir.h), or an edge into it: guards enter it anywhere
   std::unordered_map<int, int> defs, incomplete;    // variable -> value (incomplete: phis awaiting the seal)
 };
 inline bool isTerm(Op o) { return o == JMP || o == BRANCH || o == RET; }
@@ -116,11 +125,13 @@ struct Func {
   std::vector<int> landings;  // try's catches (blocks entered by a throw: TRYBEGIN), roots of the graph as block 0 is
   int tryLimit = 0;           // while a try is open: frame slots below this are kept for its catch too (write())
   bool inlined = false;       // calls were inlined (else C_EPOCH checks go: lower_a64.h)
+  u32* stub = nullptr;        // the function's stub, and its tier-1 body (wasm: the entry guard's way out)
+  u32* deopt = nullptr;
   Func() { ins.push_back({.op = UNDEF}), fwd.push_back(-1), newBlock(true, true); }  // value 0: UNDEF (in no block)
 
   int R(int v) const { while (v >= 0 && fwd[v] >= 0) v = fwd[v]; return v; }
   int newBlock(bool sealed, bool live) {
-    blocks.push_back({}), blocks.back().sealed = sealed, blocks.back().live = live, blocks.back().cold = coldBlocks;
+    blocks.push_back({}), blocks.back().sealed = sealed, blocks.back().live = live, blocks.back().cold = blocks.back().generic = coldBlocks;
     return (int)blocks.size() - 1;
   }
   int make(Ins i, int b) {  // a value in block b (phis go first)

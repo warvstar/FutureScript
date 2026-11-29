@@ -400,7 +400,8 @@ struct Run { uintptr_t cur, end; };
 // fuel: the steps left (fuel.cpp): every loop back-edge and function entry takes one, and below zero raises. budgets:
 // how many budget() calls are open; it shares a word with who, so try records save both and a catch puts back both.
 #ifdef __wasm__  // limit, then poll: one i64 load at &limit tests both on a function's entry (gen_wasm.h)
-struct VM { void* limit; u32 poll; void* handler; u32 txn; Run runs[NCLS + 1]; void* helpers[NH]; uint64_t allowed; V hstack; u32 who, budgets; uint64_t inv; V invObj; int64_t fuel; V globals[MAXG]; IC ics[MAXIC]; };
+// epoch: &pollEpoch, for the optimizing tier's code (whose builds may differ from this one: a patch)
+struct VM { void* limit; u32 poll; void* handler; u32 txn; Run runs[NCLS + 1]; void* helpers[NH]; uint64_t allowed; V hstack; u32 who, budgets; uint64_t inv; V invObj; int64_t fuel; V globals[MAXG]; IC ics[MAXIC]; u32* epoch; };
 #else
 // osr, osrBuf: on-stack replacement (compile.cpp tierUpSampled): the code a tier-1 loop's safepoint jumps to (then 0),
 // and the values its stub carries over from the tier-1 frame, which the optimized code's entry reads.
@@ -541,6 +542,8 @@ void tierElsewhere(void* tier, u32 numArgs);
 u32 tierUpFor(void* tier, u32 numArgs);
 extern bool verbose;
 extern bool noTier;  // no tier 2: no code compiled while the program runs (a Cloudflare Worker can't compile any)
+extern u32 hotAt;     // calls before a function tiers up (compile.h HOT; fut_init's flag 32 makes it 2, for tests)
+extern bool optWasm;  // wasm: tiering tries the optimizing tier first (fut_init's flag 16; natively it is on unless FUT_OPT=0)
 // an extern fn. sig/ret: d(ouble) i(nt) l(ong) p(ointer) s(tring) v(oid); stub: set for a module this build doesn't load
 // (a js module natively): calling it raises this ([host]) instead
 struct Ext { void* fn; int n, sym; char ret, sig[8]; const char* stub; };

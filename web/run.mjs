@@ -60,6 +60,8 @@ const fut = await createFut({
     interp: !!process.env.FUT_INTERP,  // FUT_INTERP=1: interpret the compiled code (as a static Cloudflare Worker would)
   }),
   wasm: readFileSync(wasmPath),
+  opt: !!process.env.FUT_OPT_WASM,  // FUT_OPT_WASM=1: the optimizing tier (src/lower_wasm.h) before tier 2
+  hotTest: !!process.env.FUT_HOT,  // FUT_HOT=1: functions tier up after 2 calls (testing the tiers)
   split: !!process.env.FUT_SPLIT,  // FUT_SPLIT=1: a second instance compiles, and this one applies its patches (fut.js)
   exit: (code) => process.exit(code),
   files: (f) => ((watched = f), rewatch()),

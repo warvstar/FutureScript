@@ -1,10 +1,13 @@
 // The optimizing tier: compile.cpp's parser again, over gen_ir.h, in a namespace of its own (docs/optimizing-tier.md).
 // tierUp tries it first (unless FUT_OPT=0); a function it can't compile yet goes to tier 2 as before.
 #include "compile_state.h"
-#if !__wasm__
 #include <csetjmp>
 #include "ir.h"
+#if __wasm__
+#include "lower_wasm.h"
+#else
 #include "lower_a64.h"
+#endif
 namespace opt {
 #define FUT_OPT_TU 1
 #include "compile.cpp"
@@ -44,6 +47,7 @@ bool optTierUp(Tier& t, u32 numArgs) {
   return false;
 }
 
+#if !__wasm__
 // t compiled again to be entered at loop `loop` from a tier-1 frame running it (Loop::ord): its stub, or nullptr.
 // No entry guard (the frame's values are whatever they are): each loop's speculation checks what it assumes.
 u32* optOSR(Tier& t, int loop) {

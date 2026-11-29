@@ -1003,10 +1003,13 @@ EXPORT(fut_patch_revert) void futPatchRevert(const uint8_t* p, u32 len) {
 static TLS std::string text;  // what the last string-returning export returned
 EXPORT(fut_std) void futStd(const char* dir) { stdRoot = canonicalPath(dir); }  // the host says where std/ is
 // flags: 1 verbose, 2 no tier 2 (nothing compiles after a program loads: a Cloudflare Worker can't compile code)
-// 4 interpret the compiled code (interp.cpp) instead of installing it: a host that can't compile at all), 8 count steps
+// 4 interpret the compiled code (interp.cpp) instead of installing it: a host that can't compile at all), 8 count steps,
+// 16 the optimizing tier (opt.cpp, lower_wasm.h) before tier 2
 EXPORT(fut_init) void futInit(int flags) {  // installs the natives' adapters
   verbose = flags & 1, noTier = flags & 6, interpMode = flags & 4;
   stepsOn = flags & 8;  // count steps in all code, budget() or not (fuel.cpp)
+  optWasm = flags & 16;
+  if (flags & 32) hotAt = 2;  // (testing the tiers: FUT_HOT in web/run.mjs)
   layout();
   if (interpMode) interpInit();
   rtInit();
