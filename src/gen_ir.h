@@ -59,7 +59,7 @@ struct Gen : CState {
       return;
     }
     if (building) no("a nested function");
-    fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear(), fieldN = 0, specStores = false, indexN = 0, pollFails.clear();
+    fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear(), fieldN = 0, specStores = false, indexN = 0, pollFails.clear(), entryFails.clear();
   }
   void imm(u32 r, V v) { fn.line = line(), wr(r, fn.konst(v)); }
   void mv(u32 d, u32 s) { wr(d, rd(s)); }
@@ -140,7 +140,8 @@ struct Gen : CState {
     }
     if (!fn.blocks[fn.cur].ended) add({.op = ir::RET, .a = rd(0)});
     if (pass == 1 && !targets.empty()) {
-      for (auto& [t, es] : pollFails) targets[t].insert(targets[t].end(), es.begin(), es.end());
+      for (auto* m : {&pollFails, &entryFails})
+        for (auto& [t, es] : *m) targets[t].insert(targets[t].end(), es.begin(), es.end());
       return pass = 2, Code{};
     }  // building stays: tier2() parses again (again())
     fn.guard = F->guard, fn.calls = fn.calls || F->calls, building = false, pass = 1, generic = false;
@@ -225,7 +226,13 @@ struct Gen : CState {
     return e;
   }
   void ifEnd(int e) { if (e >= 0) fn.label(std::array<int, 1>{e}); }
-  void loopBegin(Loop& lp) { lp.top = fn.label(std::array<int, 0>{}, false); }
+  std::map<int, std::vector<int>> entryFails;  // (as pollFails: kept if there is a pass 2)
+  void loopBegin(Loop& lp) {
+    fn.line = line();
+    tick();
+    if (pass == 1 && speculate) entryFails[seq - 1].push_back(fn.branch({.sub = ir::C_ENTRY}));
+    lp.top = fn.label(std::array<int, 0>{}, false);
+  }
   void loopExit(Loop& lp, Cond& c) { for (int j : c) lp.exit.push_back(j); }
   void exitIfEnd(Loop& lp) { lp.exit.push_back(fn.branch({.sub = ir::C_NEBITS, .a = rd(0), .k = (int64_t)END})); }
   void bodyBegin(Loop&) {}

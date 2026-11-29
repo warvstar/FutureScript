@@ -60,6 +60,8 @@ enum Cond : uint8_t {
   C_NOTXN,   // no transaction is open
   C_KIND,    // a is an object of kind k (flags 1: and its byte of flags is 0: an untyped list)
   C_INBOUNDS,// 0 <= a < b, numbers
+  C_ENTRY,   // always true: a loop's entry, whose false edge resumes the generic copy there (guards hoisted
+             // out of the loop go before it: lower_a64.h)
   C_POLL,    // the safepoint: true unless one ran code (pollEpoch is no longer k); no false edge: just the safepoint
 };
 struct Ins {

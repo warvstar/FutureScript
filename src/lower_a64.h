@@ -203,7 +203,7 @@ struct Lower {
       case ir::SLOTS: case ir::ADDI: case ir::GLOAD: case ir::NOT: case ir::JMP: case ir::LISTBASE: case ir::LISTLEN:
       case ir::ELEM: return true;
       case ir::BIN: return i.flags == 3;
-      case ir::BRANCH: return (i.sub != ir::C_CMP || i.flags == 3) && i.sub != ir::C_POLL;
+      case ir::BRANCH: return (i.sub != ir::C_CMP || i.flags == 3) && i.sub != ir::C_POLL && i.sub != ir::C_ENTRY;
       default: return false;
     }
   }
@@ -240,6 +240,69 @@ struct Lower {
       fold(A, 0), changed = true;
     }
     return changed;
+  }
+  // Guards out of loops: a check in a loop of values from before it, made on every iteration, that nothing in the loop
+  // can make false, is made once before the loop as well (at its C_ENTRY, failing to where the loop starts in the
+  // generic copy); available() then drops the one inside.
+  bool hoistGuards() {
+    reach();
+    bool any = false;
+    size_t nb0 = f.blocks.size();
+    for (size_t e = 0; e < nb0; e++) {
+      if (!reachable[e] || f.blocks[e].cold) continue;
+      Ins& t = f.ins[f.blocks[e].code.back()];
+      int P = f.blocks[e].succ[0], T = f.blocks[e].succ[1];
+      if (t.op != ir::BRANCH || t.sub != ir::C_ENTRY || T < 0 || P < 0 || f.blocks[P].succ[1] >= 0) continue;
+      int H = f.blocks[P].succ[0];
+      if (H < 0 || !reachable[H]) continue;
+      std::vector<int> latches;
+      for (int p : f.blocks[H].preds) if (p < (int)nb0 && reachable[p] && p != P && dominates(H, p)) latches.push_back(p);
+      if (latches.empty()) continue;
+      std::vector<char> in(f.blocks.size(), 0);
+      std::vector<int> work = latches;
+      in[H] = 1;
+      while (!work.empty()) {
+        int b = work.back();
+        work.pop_back();
+        if (in[b]) continue;
+        in[b] = 1;
+        for (int p : f.blocks[b].preds) if (p < (int)nb0 && reachable[p] && !in[p]) work.push_back(p);
+      }
+      bool kills = false;
+      for (size_t b = 0; b < nb0; b++)
+        if (in[b]) for (int u : f.blocks[b].code) if (f.fwd[u] < 0 && killsFacts(f.ins[u])) kills = true;
+      auto outside = [&](int v) {
+        if (v < 0) return true;
+        v = R(v);
+        if (v == 0 || f.ins[v].op == ir::CONST) return true;
+        int b = f.ins[v].block;
+        return b >= 0 && b < (int)nb0 && !in[b] && b != P && dominates(b, (int)e);
+      };
+      std::set<Key> done;
+      int last = (int)e;  // the guards go between it and P
+      for (int b : rpo) {
+        if (!in[b] || f.blocks[b].cold) continue;
+        Ins g = f.ins[f.blocks[b].code.back()];
+        if (g.op != ir::BRANCH) continue;
+        bool holds = g.sub == ir::C_KIND || g.sub == ir::C_NEBITS || ((g.sub == ir::C_HDR || g.sub == ir::C_NOTXN) && !kills);
+        if (!holds || !outside(g.a) || !outside(g.b)) continue;
+        bool every = true;
+        for (int l : latches) every = every && dominates(b, l);
+        if (!every || !done.insert(factOf(g)).second) continue;
+        int n = f.newBlock(true, true);
+        f.blocks[n].cold = false, f.cur = n, f.line = g.line;
+        f.add({.op = ir::BRANCH, .sub = g.sub, .flags = g.flags, .a = g.a, .b = g.b, .k = g.k});
+        f.blocks[last].succ[0] = n, f.blocks[n].succ[0] = P, f.blocks[n].succ[1] = T, f.blocks[n].preds = {last};
+        for (int& p : f.blocks[P].preds) if (p == last) p = n;
+        auto& tp = f.blocks[T].preds;
+        int ie = int(std::find(tp.begin(), tp.end(), (int)e) - tp.begin());
+        tp.push_back(n);
+        for (int u : f.blocks[T].code)
+          if (f.ins[u].op == ir::PHI && ie < (int)f.ins[u].args.size()) f.ins[u].args.push_back(f.ins[u].args[ie]);
+        last = n, any = true;
+      }
+    }
+    return any;
   }
   static bool killsFacts(const Ins& i) {
     switch (i.op) {
@@ -1129,6 +1192,7 @@ struct Lower {
         E(fcmpz(x)), branchTo(bcond(LT), fl), E(fcmp(x, n)), cc = MI;  // (unordered: neither)
         break;
       }
+      case ir::C_ENTRY: if (t != next) branchTo(B, t); return;
       case ir::C_POLL: {  // the safepoint, then (if it ran) whether it ran code
         E(ldrw(16, 28, 0)), branchTo(cbzw(16), t);
         helper(H_POLL);
@@ -1218,7 +1282,9 @@ struct Lower {
         if (auto [it, fresh] = first.try_emplace({f.ins[v].k, f.ins[v].ty}, v); !fresh) f.fwd[v] = it->second;
   }
   Code run() {
-    sameConsts(), resolve(), speculated(), split(), layout(), types(), hoistConsts(), windows(), intervals(), allocate();
+    sameConsts(), resolve(), speculated();
+    if (!getenv("FUT_OPT_NOHOIST") && hoistGuards()) speculated();
+    split(), layout(), types(), hoistConsts(), windows(), intervals(), allocate();
     if (getenv("FUT_OPT_IR")) dump();
     line = f.ins.size() > 1 ? f.ins[1].line : 0;
     prologue();

@@ -105,3 +105,11 @@ fn mark(n) {  // sieve's loops
 }
 for s in 0..50 { mark(100) }
 print(mark(1000)) // expect: 168
+fn sumy(o, n) {  // o's checks made once before the loop; then o of another class: the loop runs generically
+  var t = 0
+  for i in 0..n { t += o.y }
+  return t
+}
+for s in 0..300 { sumy(A(), 10) }
+print(sumy(A(), 10)) // expect: 20
+print(sumy(B(), 10)) // expect: 200
