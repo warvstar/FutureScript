@@ -178,6 +178,8 @@ struct GpuInfo {  // name: as fut calls it. decls: each struct, const and fn of 
   int size = 1;                           // a compute entry's workgroup: how many invocations
   std::vector<std::string> attributes;    // a vertex entry's vertex buffer: each value's format (float32x3, uint32, ...)
   std::vector<std::string> colors;        // a fragment entry's colors, a target each: their names ("" for a lone vec4f)
+  std::string immediate;                  // an entry point's immediate<T>: T's name ("" if none), and its size in bytes
+  int immediateSize = 0;
   std::vector<std::string> consts;        // an entry point's const parameters, unbound: wgslFor(f, {name: value}) binds them
   std::shared_ptr<const gpu::Unit> emitted;  // what wgsl is made from: unit with its fns specialized for their consts (null: unit)
   std::vector<std::string> lines;         // each line of wgsl: the fut source it came from ("path:line, in gpu fn f"), or ""

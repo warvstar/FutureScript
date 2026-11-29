@@ -596,6 +596,33 @@ test "const parameters: plain ones on the CPU, each set of values its own WGSL" 
   expect bad("gpu fn f(k: const<num>): num \{ return k }\ngpu fn g(x: const<num>): num \{ return f(x / 2) }").has("f's k is const")
 }
 
+// Immediates: immediate<T>, an entry point's parameter each draw sets (std/gpu's p.immediates), read by every stage of
+// its pipeline. In WGSL a var<immediate>; on the CPU a plain T.
+type Push = {offset: vec2f, tint: vec4f, id: u32}
+type Pushed = {position: vec4f, c: vec4f}
+gpu vertex fn pushVs(v: VertexIn, p: immediate<Push>): Pushed {
+  return {position: vec4f(p.offset + vec2f(v.index, 0), 0, 1), c: p.tint}
+}
+gpu fragment fn pushFs(o: Pushed, p: immediate<Push>): vec4f { return o.c + vec4f(0, 0, 0, p.id) }
+gpu compute(4) fn pushRun(c: ComputeIn, s: Cache, k: immediate<num>) { s.parts[c.x] = vec4f(k) }
+
+test "immediates: a var<immediate> in WGSL, a plain value on the CPU" {
+  var push = {offset: vec2f(1, 2), tint: vec4f(0.5), id: 3}
+  expect pushVs({index: 1, instance: 0}, push) == {position: vec4f(2, 2, 0, 1), c: vec4f(0.5)}
+  expect pushFs({position: vec4f(0), c: vec4f(1)}, push) == vec4f(1, 1, 1, 4)
+  var w = wgsl([pushVs, pushFs])
+  expect w.wgsl.has("var<immediate> fut_immediate: Push;\n") && w.wgsl.split("var<immediate>").len() == 2
+  expect w.wgsl.has("let r = gpu_fns_pushVs(VertexIn(vi, ii), fut_immediate);") && w.wgsl.has("return gpu_fns_pushFs(Pushed(io.position, io.c), fut_immediate);")
+  expect w.fns[0].immediate == "Push" && w.fns[0].immediateSize == 48 && w.fns[1].immediate == "Push"
+  expect wgsl(pushRun).immediate == "f32" && wgsl(pushRun).immediateSize == 4 && wgsl(pushRun).wgsl.has("gpu_fns_pushRun(ComputeIn(gid.x, gid.y, gid.z, li), fut_immediate);")
+  expect wgsl(twice).immediate == nil
+  expect gpuPack(pushVs, "immediate", push).bytes() == 48 && gpuUnpack(pushFs, "immediate", gpuPack(pushVs, "immediate", push)) == push
+  var bad = fn(src) { return compileErr(src) }
+  expect bad("gpu fn f(k: immediate<num>): num \{ return k }").has("immediate<T> is an entry point's parameter (a gpu vertex, fragment or compute fn's): a gpu fn it calls takes a T")
+  expect bad("gpu compute(1) fn f(c: ComputeIn, a: immediate<num>, b: immediate<num>) \{}").has("a gpu fn takes one immediate<T>: put its values in one struct")
+  expect bad("gpu compute(1) fn f(c: ComputeIn, a: immediate<bool>) \{}").has("an immediate<T> is a number, vector or matrix, or a struct of them, not bool")
+}
+
 gpu fn quot(a: u32, b: u32): u32 { return a / b }
 gpu fn row(v: u32): u32 { var k: u32 = v / 36 return k }
 gpu fn squot(a: i32, b: i32): i32 { return a / b }

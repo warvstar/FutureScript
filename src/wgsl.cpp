@@ -72,7 +72,7 @@ const char* const TY_NAMES[] = {"f32", "u32", "bool", "vec2f", "vec3f", "vec4f",
 // A gpu var as its translation reads it: its place among the unit's tables, and its shape (no dims: a number).
 struct TableRef { std::string name; int index = 0, elem = F32; std::vector<uint32_t> dims; };
 struct E { int x = -1; int t = F32; double n = 0; const TableRef* tab = nullptr; size_t depth = 0; };  // x: its node
-struct Sig { std::vector<int> params; std::vector<std::string> names; std::vector<uint8_t> consts; int result = VOID; };
+struct Sig { std::vector<int> params; std::vector<std::string> names; std::vector<uint8_t> consts; int result = VOID, imm = -1; Tok immAt{}; };
 
 using Key = std::pair<const GpuFile*, size_t>;  // a file's i-th gpu fn, gpu var or type
 struct GpuCtx {  // what one translation (a gpu fn and what it uses, from its file and the files it imports) works from
@@ -1101,9 +1101,20 @@ struct Tr {
         if (!accept(':')) fail(p, "give each parameter of a gpu fn a type: " + symName(x) + ": num");
         Tok pt = cur;
         bool cst = at(T_ID) && symName(cur.sym) == "const" && peek().t == '<';  // const<T>: fixed when the shader is made
-        if (cst) next(), next();
+        bool imm = at(T_ID) && symName(cur.sym) == "immediate" && peek().t == '<';  // immediate<T>: set with each draw
+        if (cst || imm) next(), next();
         Tok tt = cur;
         g.params.push_back(type()), g.names.push_back(symName(x)), g.consts.push_back(cst);
+        if (imm) {
+          closeAngle();
+          if (g.imm >= 0) fail(pt, "a gpu fn takes one immediate<T>: put its values in one struct");
+          g.imm = (int)g.params.size() - 1, g.immAt = pt;
+          int it = g.params.back();
+          bool ok = it == F32 || it == U32 || it == I32 || isVec(it) || isMat(it) || isStruct(it);
+          if (isStruct(it))
+            for (auto& [_, ft] : sh.u.structs[it - STRUCT].fields) ok = ok && (ft == F32 || ft == U32 || ft == I32 || isVec(ft) || isMat(ft));
+          if (!ok) fail(tt, "an immediate<T> is a number, vector or matrix, or a struct of them, not " + tyName(it));
+        }
         if (cst) {
           closeAngle();
           int ct = g.params.back();
@@ -1133,8 +1144,9 @@ struct Tr {
     }
     Fn fn;
     fn.name = symName(f.sym), fn.entry = wgslName(home, f.sym), fn.file = home.path;
-    fn.params = g.names, fn.types = g.params, fn.consts = g.consts, fn.result = result;
+    fn.params = g.names, fn.types = g.params, fn.consts = g.consts, fn.result = result, fn.immediate = g.imm;
     fn.stage = entry = f.stage, fn.line = f.line;
+    if (g.imm >= 0 && !entry) fail(g.immAt, "immediate<T> is an entry point's parameter (a gpu vertex, fragment or compute fn's): a gpu fn it calls takes a T");
     for (int i = 0; i < 3; i++) fn.size[i] = f.size[i];
     if (entry) checkEntry(fn);
     scopes.emplace_back();
@@ -1168,7 +1180,7 @@ struct Tr {
     for (size_t i = 0; i < f.types.size(); i++) {
       int t = f.types[i];
       const std::string& p = f.params[i];
-      if (isGroup(t) || f.consts[i]) continue;  // its resources (a pipeline's group); a value wgslFor binds
+      if (isGroup(t) || f.consts[i] || (int)i == f.immediate) continue;  // its resources (a pipeline's group); a value wgslFor binds; immediates
       bool attrs = entry == GPU_VERTEX && attributes(t);  // a vertex's values from vertex buffers
       bool ok = entry == GPU_VERTEX ? input(t, "VertexIn") || attrs : entry == GPU_COMPUTE ? input(t, "ComputeIn")
               : input(t, "FragmentIn") || varyings(t);
@@ -1659,8 +1671,8 @@ void folds(Unit& u) {
 // those structs, then the function.
 std::vector<std::pair<std::string, std::string>> entryPoint(const Unit& u, const Fn& f, GpuInfo& r) {
   std::vector<std::pair<std::string, std::string>> out;
-  std::vector<int> types;  // what it takes from the GPU: not its const parameters (specialized), nor its groups
-  for (size_t i = 0; i < f.types.size(); i++) if (!f.consts[i]) types.push_back(f.types[i]);
+  std::vector<int> types;  // what it takes from the GPU: not its const parameters (specialized), nor its groups (-1: its immediates)
+  for (size_t i = 0; i < f.types.size(); i++) if (!f.consts[i]) types.push_back((int)i == f.immediate ? -1 : f.types[i]);
   auto name = [&](int t) { return std::string(tyName(u, t)); };
   auto fields = [&](int t) -> const std::vector<std::pair<std::string, int>>& { return u.structs[t - STRUCT].fields; };
   // a vertex's result as the stage between: position, then each value at the next location
@@ -1685,10 +1697,16 @@ std::vector<std::pair<std::string, std::string>> entryPoint(const Unit& u, const
   r.main = f.entry + "_main";
   std::string params, args, body;
   auto arg = [&](const std::string& a) { args += (args.empty() ? "" : ", ") + a; };
+  if (f.immediate >= 0) {  // what each draw sets, read by every stage of its pipeline
+    int t = f.types[f.immediate];
+    r.immediate = name(t), r.immediateSize = byteSize(u, t);
+    out.push_back({"fut_immediate", "var<immediate> fut_immediate: " + name(t) + ";\n"});
+  }
   if (f.stage == GPU_VERTEX) {
     r.stage = "vertex", r.varyings = name(f.result);
     params = "@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32";
     for (int t : types) {
+      if (t < 0) { arg("fut_immediate"); continue; }
       if (isGroup(t)) continue;
       if (name(t) == "VertexIn") { arg("VertexIn(vi, ii)"); continue; }
       // its vertex's values, at locations, from one vertex buffer packed tight
@@ -1708,12 +1726,13 @@ std::vector<std::pair<std::string, std::string>> entryPoint(const Unit& u, const
   } else if (f.stage == GPU_FRAGMENT) {
     r.stage = "fragment";
     int vt = -1;
-    for (int t : types) if (name(t) != "FragmentIn" && !isGroup(t)) vt = t;
+    for (int t : types) if (t >= 0 && name(t) != "FragmentIn" && !isGroup(t)) vt = t;
     std::string coord = vt >= 0 ? "io.position" : "coord";
     params = (vt >= 0 ? "io: " + io(vt) : std::string("@builtin(position) coord: vec4f")) + ", @builtin(front_facing) front: bool";
     if (vt >= 0) r.varyings = name(vt);
     for (int t : types)
-      if (!isGroup(t)) arg(t == vt ? name(t) + "(" + each(t, "io") + ")" : "FragmentIn(" + coord + ", front)");
+      if (t < 0) arg("fut_immediate");
+      else if (!isGroup(t)) arg(t == vt ? name(t) + "(" + each(t, "io") + ")" : "FragmentIn(" + coord + ", front)");
     std::string call = f.entry + "(" + args + ")", ret;
     if (f.result == V4) ret = "@location(0) vec4f", body = "  return " + call + ";\n", r.colors = {""};
     else {
@@ -1729,7 +1748,7 @@ std::vector<std::pair<std::string, std::string>> entryPoint(const Unit& u, const
     out.push_back({r.main, "@" "fragment fn " + r.main + "(" + params + ") -> " + ret + " {\n" + body + "}\n"});
   } else {
     r.stage = "compute", r.size = f.size[0] * f.size[1] * f.size[2];
-    for (int t : types) if (!isGroup(t)) arg("ComputeIn(gid.x, gid.y, gid.z, li)");
+    for (int t : types) if (t < 0) arg("fut_immediate"); else if (!isGroup(t)) arg("ComputeIn(gid.x, gid.y, gid.z, li)");
     std::string size = std::to_string(f.size[0]) + ", " + std::to_string(f.size[1]) + ", " + std::to_string(f.size[2]);
     out.push_back({r.main, "@" "compute @workgroup_size(" + size + ") fn " + r.main +
                                "(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) li: u32) {\n  " + f.entry + "(" + args + ");\n}\n"});
@@ -2112,7 +2131,7 @@ static void unitState(StateIO& io, std::shared_ptr<const gpu::Unit>& p) {
   io.each(u.tables, [&](gpu::Table& t) { io.str(t.name), io.str(t.id), io.raw(t.elem), io.pods(t.dims), io.pods(t.vals); });
   io.each(u.fns, [&](gpu::Fn& f) {
     io.str(f.name), io.str(f.entry), io.str(f.file), io.each(f.params, [&](std::string& x) { io.str(x); }), io.pods(f.types);
-    io.pods(f.consts), io.pods(f.bound);
+    io.pods(f.consts), io.pods(f.bound), io.raw(f.immediate);
     io.raw(f.stage), io.raw(f.line), io.raw(f.size[0]), io.raw(f.size[1]), io.raw(f.size[2]);
     io.raw(f.result), io.raw(f.body), io.each(f.slots, [&](gpu::Slot& s) { io.str(s.name), io.raw(s.ty); });
   });
@@ -2134,7 +2153,7 @@ void gpuState(StateIO& io) {
     io.each(i.names, [&](std::string& x) { io.str(x); }), io.each(i.types, [&](std::string& x) { io.str(x); });
     io.each(i.decls, [&](auto& d) { io.str(d.first), io.str(d.second); });
     io.str(i.stage), io.str(i.main), io.str(i.varyings), io.raw(i.size), io.each(i.attributes, [&](std::string& x) { io.str(x); });
-    io.each(i.colors, [&](std::string& x) { io.str(x); });
+    io.each(i.colors, [&](std::string& x) { io.str(x); }), io.str(i.immediate), io.raw(i.immediateSize);
     io.each(i.consts, [&](std::string& x) { io.str(x); }), io.each(i.lines, [&](std::string& x) { io.str(x); });
     io.each(i.where, [&](auto& w) { io.str(w.first), io.each(w.second, [&](std::string& x) { io.str(x); }); });
     unitState(io, i.unit), unitState(io, i.emitted);
@@ -2200,6 +2219,10 @@ static V linesValue(const std::vector<std::string>& lines) {  // each WGSL line'
 }
 static V wgslOfAll(const std::vector<GpuInfo>& infos) {
   for (auto& i : infos) bound(i);
+  for (auto& a : infos)  // a pipeline's stages read one immediate<T>
+    for (auto& b : infos)
+      if (!a.immediate.empty() && !b.immediate.empty() && a.immediate != b.immediate)
+        ERR("@argument wgsl(): %s takes immediate<%s>, and %s immediate<%s>: a pipeline's stages share one", a.name.c_str(), a.immediate.c_str(), b.name.c_str(), b.immediate.c_str());
   std::map<std::string, std::string> seen;
   std::string types, fns, clash;
   std::vector<std::string> fnsAt;  // fns' lines' sources
@@ -2260,6 +2283,8 @@ static V wgslOf1(const GpuInfo& i) {
   mapPut(m, "names", box(names)), mapPut(m, "types", box(types)), mapPut(m, "lines", linesValue(i.lines));
   if (!i.stage.empty())  // an entry point's: its stage, its WGSL entry point, the struct between the stages, its workgroup
     mapPut(m, "stage", box(newStr(i.stage))), mapPut(m, "main", box(newStr(i.main))), mapPut(m, "varyings", box(newStr(i.varyings))), mapPut(m, "size", box((double)i.size));
+  if (!i.immediate.empty())  // its immediate<T>: T, and its size in bytes
+    mapPut(m, "immediate", box(newStr(i.immediate))), mapPut(m, "immediateSize", box((double)i.immediateSize));
   if (i.stage == "fragment") {  // its colors' names, a target each ("" for a lone vec4f)
     List* cs = make<List>();
     mapPut(m, "colors", box(cs));

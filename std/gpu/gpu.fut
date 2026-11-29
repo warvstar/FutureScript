@@ -57,6 +57,8 @@ extern gpu fn fg_texture(long, int, int, str, int): long
 extern gpu fn fg_texwrite(long, long, int, ptr, long)
 extern gpu fn fg_texread(long, long, int, ptr, long): long
 extern gpu fn fg_sampler(long, str): long
+extern gpu fn fg_features(long): str
+extern gpu fn fg_immediates(long, ptr, long)
 
 fn check(h, what) {
   if h == 0 || h == -1 { throw "{what}: {fg_error()}" }
@@ -370,6 +372,10 @@ pub class Pipeline {
   var made     // a render pipeline's fg_render args, to make it again for a pass's targets: [shader, vs, fs, attrs, flags, layouts, bind list]
   var cpu      // a gpu fns' render pipeline's: what gpuDraw takes to draw as it does ({vertex, fragment, consts, depth, blend, draw})
   var variants // a pass's targets' formats -> [its pipeline for them, and bind group]
+  var immediates   // what its fns' immediate<T> is for the next draws or runs (a T): p.immediates = value sets it
+  var immediate    // T's name (nil: its fns take none), the gpu fn that takes it, its size in bytes
+  var immFn
+  var immSize = 0
   fn binds(): str { return self.bindsWith(self.bind) }
   fn bindsWith(bind: num): str {
     if self.layouts == nil { return "{bind}" }
@@ -438,6 +444,7 @@ pub class Frame {
     self.latest("draw")
     if self.g.recording && self.formats == "" { self.g.recorded(p, buf, count) }
     var v = p.on(self)
+    setImmediates(p, "draw")
     fg_draw(self.g.h, v[0], p.bindsWith(v[1]), buf == nil ? 0 : buf.h, count)
     checked("gpu draw")
     return self
@@ -456,6 +463,7 @@ pub class Gpu {
   var recording = false  // g.record(true): the frame's draws, which replay() draws again on the CPU
   var draws
   var clear = 0
+  var immMax = 0  // the most bytes of immediates the device takes (0: none, so a uniform stands in for them)
   // record(true): from now on keep the contents of what it makes and the draws of each frame (into the frame, not a
   // pass's textures), so replay() can draw the frame again on the CPU (gpuDraw) to set beside g.pixels()
   fn record(on: bool): Gpu {
@@ -474,6 +482,7 @@ pub class Gpu {
       o.vertices = buf.cpu
     }
     o.count = count
+    if p.immSize > 0 { o.immediates = p.immediates }
     self.draws.push(o)
   }
   // the frame's draws so far, drawn again on the CPU (gpuDraw): {width, height, colors: [image], depth}
@@ -497,6 +506,8 @@ pub class Gpu {
     self.width = o.width || 256
     self.height = o.height || 256
     self.h = check(fg_open(self.width, self.height, self.headless ? 1 : 0), "gpu.open()")
+    var fs = fg_features(self.h).split(" ")
+    for i in 0..fs.len() - 1 { if fs[i] == "immediates" && o.immediates != false { self.immMax = parseNum(fs[i + 1]) } }
   }
   fn shader(wgsl: str): num {
     if !self.shaders.has(wgsl) { self.shaders[wgsl] = check(fg_shader(self.h, wgsl), "gpu shader") }
@@ -558,6 +569,9 @@ pub class Gpu {
       p.size = info.size
       layouts = self.layoutsOf(p, info.groups)
       p.groups = o.groups
+      var im = immediatesOf(self, p, [info], info.groups.len(), src, o.entry)
+      src = im[0]
+      layouts += im[1]
     }
     p.h = check(fg_compute(self.h, shaderAt(self, src, o.shader, lines), entry, layouts), "gpu compute pipeline")
     p.bind = bindings(self, p.h, o.bind)
@@ -600,6 +614,10 @@ pub class Gpu {
       } else if o.layout != nil { throw "gpu render pipeline: {v.name} takes no vertex buffer (a struct of its vertex's values), and layout is one" }
       layouts = self.layoutsOf(p, both.groups)
       p.groups = o.groups
+      var im = immediatesOf(self, p, [v, f], both.groups.len(), src, nil)
+      if im[2] == 1 { p.immFn = o.fragment } else if im[2] == 0 { p.immFn = o.vertex }
+      src = im[0]
+      layouts += im[1]
       p.colors = f.colors
       p.cpu = {vertex: o.vertex, fragment: o.fragment, consts: o.consts, depth: o.depth == true, blend: o.blend == true, draw: top}
     }
@@ -614,6 +632,7 @@ pub class Gpu {
   fn run(p: Pipeline, n: num) {
     var groups = int((n + p.size - 1) / p.size)
     if groups > 65535 { throw "gpu run(): {n} items is {groups} workgroups, more than 65535 (a bigger @workgroup_size?)" }
+    setImmediates(p, "run")
     fg_dispatch(self.h, p.h, p.binds(), groups, 1, 1)
     checked("gpu run")
   }
@@ -792,6 +811,34 @@ fn stageOf(info, stage, what) {
   return info
 }
 
+// the bytes of its immediates, set for the draw or run about to go
+fn setImmediates(p: Pipeline, what: str) {
+  if p.immSize == 0 { return }
+  if p.immediates == nil { throw "gpu {what}: this pipeline's fns take an immediate<{p.immediate}>: set p.immediates = \{...} first" }
+  var b
+  try { b = gpuPack(p.immFn, "immediate", p.immediates) } catch e { throw "gpu {what}: immediates: {e}" }
+  fg_immediates(p.g.h, b, b.bytes())
+}
+// the immediate<T> of a pipeline's entry points (infos, wgsl's): [its WGSL, its layouts' "i<bytes>" (the device's
+// immediates) or "u<bytes>" (a uniform after its groups, ngroups, standing in for them), which info takes it (-1: none)]
+fn immediatesOf(g, p: Pipeline, infos: list, ngroups: num, src: str, f): list {
+  var at = -1
+  for i in 0..infos.len() {
+    var t = infos[i].immediate
+    if t == nil { continue }
+    if at >= 0 && t != infos[at].immediate { throw "gpu pipeline: {infos[at].name} takes immediate<{infos[at].immediate}>, and {infos[i].name} immediate<{t}>: its stages share one" }
+    if at < 0 { at = i }
+  }
+  if at < 0 { return [src, "", -1] }
+  p.immediate = infos[at].immediate
+  p.immSize = infos[at].immediateSize
+  if f != nil { p.immFn = f }
+  if p.immSize <= g.immMax { return [src, " i{p.immSize}", at] }
+  if p.immSize > 256 { throw "gpu pipeline: immediate<{p.immediate}> is {p.immSize} bytes, and immediates are at most 256" }
+  var decl = "var<immediate> fut_immediate: "
+  var k = src.find(decl)
+  return [src.slice(0, k) + "@group({ngroups}) @binding(0) var<uniform> fut_immediate: " + src.slice(k + decl.len(), src.len()), " u{p.immSize}", at]
+}
 fn bindings(g, pipeline: num, list) {
   if list == nil || list.len() == 0 { return 0 }
   if list.len() > 5 { throw "gpu: at most 5 bindings (got {list.len()})" }
@@ -802,10 +849,11 @@ fn bindings(g, pipeline: num, list) {
 
 var opened = {}
 // the GPU: on the window (open it with window(w, h) first), or {headless: true, width, height} (256 x 256 by
-// default). Opening it again, as a reloaded program does, gives the same one.
+// default); immediates: false to have a uniform stand in for immediates where the device has them. Opening it again,
+// as a reloaded program does, gives the same one.
 pub fn open(opts): Gpu {
   var o = opts || {}
-  var key = "{o.headless == true} {o.width} {o.height}"
+  var key = "{o.headless == true} {o.width} {o.height} {o.immediates != false}"
   if !opened.has(key) { opened[key] = Gpu(o) }
   return opened[key]
 }

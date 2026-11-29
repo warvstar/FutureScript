@@ -723,6 +723,73 @@ test "record and replay: a frame's draws, drawn again on the CPU" {
   h.record(false)
 }
 
+// Immediates: a few values each draw or run sets, read by every stage of its pipeline. The device's own where it has
+// them, else a uniform the draw binds after its groups; on the CPU a plain value.
+type Badge = {color: vec4f, at: vec2f, size: num, id: u32}
+type Lamp = {position: vec4f, tint: vec4f}
+type Gain = {gain: uniform<vec4f>}
+gpu vertex fn badgeVs(v: VertexIn, s: immediate<Badge>): Lamp {
+  var corners = [vec2f(-1, -1), vec2f(1, -1), vec2f(-1, 1), vec2f(1, 1)]
+  return {position: vec4f(s.at + corners[v.index] * s.size, 0.5, 1), tint: s.color}
+}
+gpu fragment fn badgeFs(o: Lamp, k: Gain, s: immediate<Badge>): vec4f { return o.tint * k.gain + vec4f(0, 0, s.id * 0.125, 0) }
+gpu vertex fn quadVs(v: VertexIn): Lamp {
+  var corners = [vec2f(-1, -1), vec2f(1, -1), vec2f(-1, 1), vec2f(1, 1)]
+  return {position: vec4f(corners[v.index], 0.5, 1), tint: vec4f(1)}
+}
+gpu fragment fn plainFs(o: Lamp, k: immediate<vec4f>): vec4f { return k }
+gpu compute(4) fn scaleBy(c: ComputeIn, o: Out, k: immediate<vec2f>) {
+  if c.x >= o.vals.len() { return }
+  o.vals[c.x] = o.vals[c.x] * k.x + k.y
+}
+
+test "immediates: each draw's own values, the device's or a uniform in their place, as on the CPU" {
+  var badges = [{color: vec4f(1, 0, 0, 1), at: vec2f(-0.5, -0.5), size: 0.4, id: 1},
+               {color: vec4f(0, 1, 0, 1), at: vec2f(0.5, 0.25), size: 0.3, id: 3},
+               {color: vec4f(0.5, 0.5, 1, 1), at: vec2f(0, 0), size: 0.2, id: 7}]
+  var pics = []
+  for own in [true, false] {
+    var h = gpu.open({headless: true, width: 32, height: 32, immediates: own}).record(true)
+    expect own || h.immMax == 0
+    var gain = h.uniformOf(f32s([0.5, 1, 1, 1]))
+    var p = h.render({vertex: badgeVs, fragment: badgeFs, groups: [h.group({gain: gain})], draw: "strip"})
+    expect p.immediate == "Badge" && p.immSize == 32
+    var f = h.frame(0x101010)
+    for s in badges { p.immediates = s  f.draw(p, nil, 4) }
+    var px = h.pixels()
+    expect differ(px, h.replay().colors[0].levels[0]).most <= 1
+    pics.push(px)
+    h.record(false)
+    // a compute pipeline's, between its runs
+    var out = h.storage(f32s([1, 2, 3, 4, 5]))
+    var k = h.compute({entry: scaleBy, groups: [h.group({vals: out})]})
+    k.immediates = vec2f(2, 1)
+    h.run(k, 5)
+    k.immediates = vec2f(10, 0)
+    h.run(k, 5)
+    var cpu = {vals: f32s([1, 2, 3, 4, 5])}
+    for i in 0..8 { scaleBy({x: i, y: 0, z: 0, local: i % 4}, cpu, vec2f(2, 1)) }
+    for i in 0..8 { scaleBy({x: i, y: 0, z: 0, local: i % 4}, cpu, vec2f(10, 0)) }
+    var back = out.read(nil)
+    for i in 0..5 { expect back[i] == cpu.vals[i] }
+    expect back[4] == 110
+    // a fragment fn's alone, with no groups
+    var solid = h.render({vertex: quadVs, fragment: plainFs, draw: "strip"})
+    expect err(fn() { h.frame(0).draw(solid, nil, 4) }).has("this pipeline's fns take an immediate<vec4f>: set p.immediates")
+    solid.immediates = vec4f(0.25, 0.5, 0.75, 1)
+    h.frame(0).draw(solid, nil, 4)
+    var one = h.pixels()
+    expect one[0] == 64 && one[1] == 128 && one[2] == 191
+    solid.immediates = "blue"
+    expect err(fn() { h.frame(0).draw(solid, nil, 4) }).has("gpu draw: immediates: ")
+  }
+  expect pics[0] == pics[1]
+  expect gpuPack(badgeVs, "immediate", badges[1]).bytes() == 32 && gpuUnpack(badgeFs, "immediate", gpuPack(badgeVs, "immediate", badges[1])).id == 3
+  expect err(fn() { g.render({vertex: badgeVs, fragment: plainFs}) }).has("badgeVs takes immediate<Badge>, and plainFs immediate<vec4f>")
+  expect err(fn() { gpuPack(perspVs, "immediate", 1) }).has("perspVs takes no immediate<T>")
+  expect err(fn() { gpuDraw({vertex: badgeVs, fragment: badgeFs, count: 4, width: 4, height: 4, groups: [{gain: vec4f(1)}]}) }).has("badgeVs's s is an immediate<Badge>: give its value in immediates")
+}
+
 test "map and paint say what is wrong with a gpu fn's shape or args" {
   expect err(fn() { g.map(bands, f32s(4), []) }).has("bands takes and returns num, vec2f or vec4f")
   expect err(fn() { g.map(scale, f32s(4), [1]) }).has("scale takes 2 args after its first parameter, got 1")

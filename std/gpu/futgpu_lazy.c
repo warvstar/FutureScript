@@ -68,6 +68,8 @@ FORWARD(int64_t, 0, fg_group, (int64_t g, int64_t layout, const char* buffers), 
 FORWARD(int64_t, 0, fg_bind, (int64_t g, int64_t p, int64_t b0, int64_t b1, int64_t b2, int64_t b3, int64_t b4), (g, p, b0, b1, b2, b3, b4))
 FORWARD_VOID(fg_dispatch, (int64_t g, int64_t p, const char* binds, int x, int y, int z), (g, p, binds, x, y, z))
 FORWARD(int, 0, fg_frame, (int64_t g, int rgb), (g, rgb))
+FORWARD(const char*, "", fg_features, (int64_t g), (g))
+FORWARD_VOID(fg_immediates, (int64_t g, const void* data, int64_t bytes), (g, data, bytes))
 FORWARD_VOID(fg_draw, (int64_t g, int64_t p, const char* binds, int64_t vbuf, int count), (g, p, binds, vbuf, count))
 FORWARD_VOID(fg_present, (int64_t g), (g))
 FORWARD(int64_t, -1, fg_pixels, (int64_t g, void* out), (g, out))

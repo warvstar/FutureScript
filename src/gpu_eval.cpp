@@ -1375,6 +1375,10 @@ V n_gpuDraw(V o) {
         V g = groupOf(u, fn.types[i]);
         if (!is(g, K::Map)) ERR("@argument gpuDraw(): a group (%s) is a map of its resources, got %s", tyName(u, fn.types[i]), typeName(g));
         in[at.back()] = (W)r.groups.size(), r.groups.push_back(g);
+      } else if ((int)i == fn.immediate) {
+        V c = opt(o, "immediates");
+        if (c == NIL) ERR("@argument gpuDraw(): %s's %s is an immediate<%s>: give its value in immediates", fn.name.c_str(), fn.params[i].c_str(), tyName(u, fn.types[i]));
+        wordsOf(u, r, c, fn.types[i], in.data() + at.back(), "immediates");
       } else if (fn.consts[i]) {
         V c = is(consts, K::Map) ? opt(consts, fn.params[i].c_str()) : NIL;
         if (c == NIL) ERR("@argument gpuDraw(): %s's %s is const: give its value in consts", fn.name.c_str(), fn.params[i].c_str());
@@ -1391,7 +1395,7 @@ V n_gpuDraw(V o) {
   V verts = opt(o, "vertices");
   int vertexIn = -1, vertexOf = -1;
   for (size_t i = 0; i < vf.types.size(); i++) {
-    if (isGroup(vf.types[i]) || vf.consts[i]) continue;
+    if (isGroup(vf.types[i]) || vf.consts[i] || (int)i == vf.immediate) continue;
     if (std::string(tyName(vu, vf.types[i])) == "VertexIn") vertexIn = (int)i;
     else vertexOf = (int)i;
   }
@@ -1414,7 +1418,7 @@ V n_gpuDraw(V o) {
   argsFor(fu, fr0, fin, fat);
   int varyIn = -1, fragIn = -1, colorsN = 0, depthAt = -1;
   for (size_t i = 0; i < ff.types.size(); i++) {
-    if (isGroup(ff.types[i]) || ff.consts[i]) continue;
+    if (isGroup(ff.types[i]) || ff.consts[i] || (int)i == ff.immediate) continue;
     if (std::string(tyName(fu, ff.types[i])) == "FragmentIn") fragIn = (int)i;
     else varyIn = (int)i;
   }
@@ -1596,7 +1600,7 @@ V n_gpuDraw(V o) {
 
 // gpuPack(f, "G.r", value): the bytes a GPU reads for resource r of group type G (a type of f's file, or one it
 // imports), which f takes or a gpu fn it calls does: value laid out as WGSL lays out r's type (a storage list: a list of
-// its elements). gpuUnpack(f, "G.r", bytes): the value back.
+// its elements). gpuUnpack(f, "G.r", bytes): the value back. "immediate" in place of G.r: f's immediate<T>, a T.
 struct Res { std::shared_ptr<const Unit> unit; int ty; bool list; };
 Res resOf(V f, V name, const char* who) {
   if (!is(f, K::Fn)) ERR("@argument %s(f, \"G.r\", ...): f is a gpu fn, got %s", who, typeName(f));
@@ -1604,6 +1608,12 @@ Res resOf(V f, V name, const char* who) {
   Res r{gpuUnitOf(as<::Fn>(f)->name), VOID, false};
   if (!r.unit) ERR("@argument %s(): %s is not a gpu fn", who, symName(as<::Fn>(f)->name).c_str());
   std::string s = toStr(name);
+  if (s == "immediate") {  // its immediate<T>: a T
+    const Fn& top = r.unit->fns.back();
+    if (top.immediate < 0) ERR("@argument %s(): %s takes no immediate<T>", who, symName(as<::Fn>(f)->name).c_str());
+    r.ty = top.types[top.immediate];
+    return r;
+  }
   size_t dot = s.find('.');
   std::string g = dot == std::string::npos ? "" : s.substr(0, dot), b = dot == std::string::npos ? s : s.substr(dot + 1);
   std::string have;
@@ -1662,6 +1672,7 @@ V n_gpuUnpack(V f, V name, V buf) {
   return box(l);
 }
 }  // namespace
+int byteSize(const Unit& u, int t) { return Run{u}.sizeB(t); }
 }  // namespace gpu
 
 void gpuEvalInit() {

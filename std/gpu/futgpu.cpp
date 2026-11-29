@@ -80,12 +80,22 @@ struct Ctx {
   WGPUTexture ownDepth = nullptr;  // the depth24plus buffer of texture passes given no depth texture, their size
   WGPUTextureView ownDepthView = nullptr;
   uint32_t odw = 0, odh = 0;
+  // immediates: the most a pipeline may take (0: the device has none), and the bytes the next draw or dispatch sets;
+  // a pipeline whose immediates are a uniform instead reads them from immBuf, bound after its groups (immBind)
+  uint32_t immMax = 0;
+  std::vector<uint8_t> imm;
+  WGPUBindGroupLayout immLayout = nullptr;
+  WGPUBuffer immBuf = nullptr;
+  WGPUBindGroup immBind = nullptr;
 };
 struct Obj {
   Kind kind;
   int64_t g;  // the context it belongs to (itself for a context)
   void* p;
   uint64_t size = 0;  // buffers
+  uint32_t imm = 0;   // pipelines: the bytes of immediates each draw or dispatch sets
+  bool immUniform = false;  // and whether they are a uniform (bound after its groups, as group immGroup) rather than the device's
+  uint32_t immGroup = 0;
 };
 struct Tex {  // a texture, the view a group binds, and the view a pass draws into (level 0)
   WGPUTexture t = nullptr;
@@ -214,15 +224,52 @@ static bool handles(int64_t g, const char* s, Kind k, std::vector<void*>& out, c
   return true;
 }
 // a pipeline's layout of its groups' layouts (handles), or null for "auto" (none given)
-static bool pipelineLayout(Ctx* c, int64_t g, const char* layouts, WGPUPipelineLayout& pl, const char* what) {
+// The uniform buffer standing in for immediates (a pipeline's "u<bytes>"): 256 bytes, bound at a dynamic offset
+static const uint32_t IMM_UNIFORM = 256;
+static bool immUniform(Ctx* c) {
+  if (c->immBind) return true;
+  return scoped(c, [&] {
+    WGPUBindGroupLayoutEntry e = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    e.binding = 0, e.visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment | WGPUShaderStage_Compute;
+    e.buffer.type = WGPUBufferBindingType_Uniform, e.buffer.hasDynamicOffset = true;
+    WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    ld.entryCount = 1, ld.entries = &e;
+    c->immLayout = wgpuDeviceCreateBindGroupLayout(c->dev, &ld);
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, bd.size = IMM_UNIFORM;
+    c->immBuf = wgpuDeviceCreateBuffer(c->dev, &bd);
+    WGPUBindGroupEntry be = WGPU_BIND_GROUP_ENTRY_INIT;
+    be.binding = 0, be.buffer = c->immBuf, be.offset = 0, be.size = IMM_UNIFORM;
+    WGPUBindGroupDescriptor gd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    gd.layout = c->immLayout, gd.entryCount = 1, gd.entries = &be;
+    c->immBind = wgpuDeviceCreateBindGroup(c->dev, &gd);
+    return c->immBind != nullptr;
+  });
+}
+// A pipeline's layout: its groups' layouts (handles), then "i<bytes>" for immediates the device's, or "u<bytes>" for
+// immediates in a uniform bound after them; null for "auto" (none given)
+static bool pipelineLayout(Ctx* c, int64_t g, const char* layouts, WGPUPipelineLayout& pl, const char* what, uint32_t& imm, bool& uniform, uint32_t& group) {
   std::vector<void*> ls;
-  pl = nullptr;
-  if (!handles(g, layouts, LAYOUT, ls, what)) return false;
-  if (ls.empty()) return true;
+  pl = nullptr, imm = 0, uniform = false;
+  std::string hs = layouts ? layouts : "";
+  if (size_t at = hs.find_first_of("iu"); at != std::string::npos) {
+    uniform = hs[at] == 'u';
+    long n = strtol(hs.c_str() + at + 1, nullptr, 10);
+    if (n <= 0 || n % 4 || n > (uniform ? (long)IMM_UNIFORM : (long)c->immMax))
+      return fail(std::string(what) + ": immediates of " + std::to_string(n) + " bytes: a multiple of 4, at most " +
+                  std::to_string(uniform ? IMM_UNIFORM : c->immMax));
+    imm = (uint32_t)n, hs.resize(at);
+    if (uniform && !immUniform(c)) return false;
+  }
+  if (!handles(g, hs.c_str(), LAYOUT, ls, what)) return false;
+  if (ls.empty() && !imm) return true;
   for (size_t i = 0; i < ls.size(); i++)
     if (!ls[i]) return fail(std::string(what) + ": group " + std::to_string(i) + " has no layout");
+  group = (uint32_t)ls.size();
+  if (uniform) ls.push_back(c->immLayout);
   WGPUPipelineLayoutDescriptor d = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
   d.bindGroupLayoutCount = ls.size(), d.bindGroupLayouts = (const WGPUBindGroupLayout*)ls.data();
+  if (!uniform) d.immediateSize = imm;
   bool ok = scoped(c, [&] { return (pl = wgpuDeviceCreatePipelineLayout(c->dev, &d)) != nullptr; });
   if (!ok && pl) wgpuPipelineLayoutRelease(pl), pl = nullptr;
   return ok;
@@ -254,8 +301,15 @@ static void ensureDepth(Ctx* c) {  // a depth buffer the size of the frame
   c->depthView = wgpuTextureCreateView(c->depth, nullptr);
   c->dw = c->w, c->dh = c->h;
 }
+// a pipeline's immediates for the draw or dispatch about to be encoded: false (and why) if fg_immediates gave too few
+static bool immFor(Ctx* c, const Obj* p, const char* what) {
+  if (!p->imm) return true;
+  if (c->imm.size() < p->imm) return fail(std::string(what) + ": this pipeline takes " + std::to_string(p->imm) + " bytes of immediates, and fg_immediates gave " + std::to_string(c->imm.size()));
+  if (p->immUniform) wgpuQueueWriteBuffer(c->queue, c->immBuf, 0, c->imm.data(), p->imm);  // (before the pass it goes with)
+  return true;
+}
 // one render pass, submitted: into the frame, or the textures fg_frameto chose (the first pass of either clears them)
-static bool pass(Ctx* c, WGPURenderPipeline pipe, const std::vector<WGPUBindGroup>& binds, WGPUBuffer vbuf, uint32_t count) {
+static bool pass(Ctx* c, WGPURenderPipeline pipe, const std::vector<WGPUBindGroup>& binds, WGPUBuffer vbuf, uint32_t count, const Obj* po = nullptr) {
   bool cleared = c->onTex ? c->texCleared : c->cleared;
   std::vector<WGPURenderPassColorAttachment> as;
   for (WGPUTextureView v : c->onTex ? c->texColors : std::vector<WGPUTextureView>{c->texView}) {
@@ -275,6 +329,11 @@ static bool pass(Ctx* c, WGPURenderPipeline pipe, const std::vector<WGPUBindGrou
     wgpuRenderPassEncoderSetPipeline(p, pipe);
     for (size_t i = 0; i < binds.size(); i++)
       if (binds[i]) wgpuRenderPassEncoderSetBindGroup(p, (uint32_t)i, binds[i], 0, nullptr);
+    if (po && po->imm) {
+      uint32_t zero = 0;
+      if (po->immUniform) wgpuRenderPassEncoderSetBindGroup(p, po->immGroup, c->immBind, 1, &zero);
+      else wgpuRenderPassEncoderSetImmediates(p, 0, c->imm.data(), po->imm);
+    }
     if (vbuf) wgpuRenderPassEncoderSetVertexBuffer(p, 0, vbuf, 0, WGPU_WHOLE_SIZE);
     wgpuRenderPassEncoderDraw(p, count, 1, 0, 0);
   }
@@ -317,6 +376,9 @@ static void closeCtx(Ctx* c) {
   if (c->depth) wgpuTextureRelease(c->depth);
   if (c->ownDepthView) wgpuTextureViewRelease(c->ownDepthView);
   if (c->ownDepth) wgpuTextureRelease(c->ownDepth);
+  if (c->immBind) wgpuBindGroupRelease(c->immBind);
+  if (c->immBuf) wgpuBufferRelease(c->immBuf);
+  if (c->immLayout) wgpuBindGroupLayoutRelease(c->immLayout);
   if (c->surface) {
     if (c->w) wgpuSurfaceUnconfigure(c->surface);
     wgpuSurfaceRelease(c->surface);
@@ -406,6 +468,10 @@ static bool openDevice(Ctx* c) {
   if (!wait(c, wgpuAdapterRequestDevice(c->adapter, &dd, dcb))) return false;
   if (!c->dev) return fail("could not open the GPU device" + (m.empty() ? "" : ": " + m));
   c->queue = wgpuDeviceGetQueue(c->dev);
+  if (wgpuInstanceHasWGSLLanguageFeature(c->inst, WGPUWGSLLanguageFeatureName_ImmediateAddressSpace)) {
+    WGPULimits l = WGPU_LIMITS_INIT;
+    if (wgpuDeviceGetLimits(c->dev, &l) == WGPUStatus_Success && l.maxImmediateSize != WGPU_LIMIT_U32_UNDEFINED) c->immMax = l.maxImmediateSize;
+  }
 
   if (c->headless) {
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
@@ -574,12 +640,16 @@ API int64_t fg_compute(int64_t g, int64_t shader, const char* entry, const char*
   if (!s) return 0;
   WGPUComputePipelineDescriptor d = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
   d.compute.module = (WGPUShaderModule)s->p, d.compute.entryPoint = sv(entry);
-  if (!pipelineLayout(c, g, layouts, d.layout, "fg_compute: layouts")) return 0;
+  uint32_t imm, group = 0;
+  bool uniform;
+  if (!pipelineLayout(c, g, layouts, d.layout, "fg_compute: layouts", imm, uniform, group)) return 0;
   WGPUComputePipeline p = nullptr;
   bool ok = scoped(c, [&] { return (p = wgpuDeviceCreateComputePipeline(c->dev, &d)) != nullptr; });
   if (d.layout) wgpuPipelineLayoutRelease(d.layout);
   if (!ok) return p ? wgpuComputePipelineRelease(p) : void(), 0;
-  return add(COMPUTE, g, p);
+  int64_t h = add(COMPUTE, g, p);
+  objs[h].imm = imm, objs[h].immUniform = uniform, objs[h].immGroup = group;
+  return h;
 }
 
 static bool textureFormat(const std::string& n, WGPUTextureFormat& f, uint32_t& texel, const char* what);
@@ -676,12 +746,16 @@ API int64_t fg_render(int64_t g, int64_t shader, const char* vs, const char* fs,
   ds.format = depthFormat, ds.depthWriteEnabled = depth ? WGPUOptionalBool_True : WGPUOptionalBool_False;
   ds.depthCompare = depth ? WGPUCompareFunction_Less : WGPUCompareFunction_Always;
   d.depthStencil = &ds;
-  if (!pipelineLayout(c, g, layouts, d.layout, "fg_render: layouts")) return 0;
+  uint32_t imm, group = 0;
+  bool uniform;
+  if (!pipelineLayout(c, g, layouts, d.layout, "fg_render: layouts", imm, uniform, group)) return 0;
   WGPURenderPipeline p = nullptr;
   bool ok = scoped(c, [&] { return (p = wgpuDeviceCreateRenderPipeline(c->dev, &d)) != nullptr; });
   if (d.layout) wgpuPipelineLayoutRelease(d.layout);
   if (!ok) return p ? wgpuRenderPipelineRelease(p) : void(), 0;
-  return add(RENDER, g, p);
+  int64_t h = add(RENDER, g, p);
+  objs[h].imm = imm, objs[h].immUniform = uniform, objs[h].immGroup = group;
+  return h;
 }
 
 // A group's layout: its resources' binding types in order, "uniform", "read-only-storage" or "storage" (read_write),
@@ -919,16 +993,40 @@ API void fg_dispatch(int64_t g, int64_t pipeline, const char* binds, int x, int 
   std::vector<void*> bs;
   if (!p || !handles(g, binds, BIND, bs, "fg_dispatch: group")) return;
   if (x < 0 || y < 0 || z < 0) return (void)fail("fg_dispatch: negative workgroup counts");
+  if (!immFor(c, p, "fg_dispatch")) return;
   scoped(c, [&] {
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(c->dev, nullptr);
     WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(enc, nullptr);
     wgpuComputePassEncoderSetPipeline(pass, (WGPUComputePipeline)p->p);
     for (size_t i = 0; i < bs.size(); i++)
       if (bs[i]) wgpuComputePassEncoderSetBindGroup(pass, (uint32_t)i, (WGPUBindGroup)bs[i], 0, nullptr);
+    if (p->imm) {
+      uint32_t zero = 0;
+      if (p->immUniform) wgpuComputePassEncoderSetBindGroup(pass, p->immGroup, c->immBind, 1, &zero);
+      else wgpuComputePassEncoderSetImmediates(pass, 0, c->imm.data(), p->imm);
+    }
     wgpuComputePassEncoderDispatchWorkgroups(pass, x, y, z);
     wgpuComputePassEncoderEnd(pass), wgpuComputePassEncoderRelease(pass);
     return submit(c, enc);
   });
+}
+
+// What the device has beyond WebGPU's core, as words: "immediates <the most bytes a pipeline's may be>"
+API const char* fg_features(int64_t g) {
+  LOCK;
+  static thread_local std::string out;
+  Ctx* c = ctx(g);
+  out.clear();
+  if (c && c->immMax) out += "immediates " + std::to_string(c->immMax);
+  return out.c_str();
+}
+// The immediates the next draws and dispatches set (each pipeline takes as many bytes as it reads), until changed
+API void fg_immediates(int64_t g, const void* data, int64_t bytes) {
+  LOCK;
+  Ctx* c = ctx(g);
+  if (!c) return;
+  if (bytes < 0 || bytes > IMM_UNIFORM) return (void)fail("fg_immediates: at most " + std::to_string(IMM_UNIFORM) + " bytes");
+  c->imm.assign((const uint8_t*)data, (const uint8_t*)data + bytes);
 }
 
 API int fg_frame(int64_t g, int rgb) {
@@ -973,7 +1071,8 @@ API void fg_draw(int64_t g, int64_t pipeline, const char* binds, int64_t vbuf, i
   if (count < 0) return (void)fail("fg_draw: a negative vertex count");
   std::vector<WGPUBindGroup> groups;
   for (void* b : bs) groups.push_back((WGPUBindGroup)b);
-  if (scoped(c, [&] { return pass(c, (WGPURenderPipeline)p->p, groups, v ? (WGPUBuffer)v->p : nullptr, count); }))
+  if (!immFor(c, p, "fg_draw")) return;
+  if (scoped(c, [&] { return pass(c, (WGPURenderPipeline)p->p, groups, v ? (WGPUBuffer)v->p : nullptr, count, p); }))
     (c->onTex ? c->texCleared : c->cleared) = true;
 }
 

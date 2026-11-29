@@ -36,6 +36,7 @@ pub class Gpu {
   var h = 0
   var headless = false
   var height = 0
+  var immMax = 0
   var kernels
   var layouts
   var recording = false
@@ -135,7 +136,8 @@ pub class Layout {
 pub fn layout(spec: map): Layout
 
 // the GPU: on the window (open it with window(w, h) first), or {headless: true, width, height} (256 x 256 by
-// default). Opening it again, as a reloaded program does, gives the same one.
+// default); immediates: false to have a uniform stand in for immediates where the device has them. Opening it again,
+// as a reloaded program does, gives the same one.
 pub fn open(opts): Gpu
 
 pub class Pipeline {
@@ -145,6 +147,10 @@ pub class Pipeline {
   var g
   var groups
   var h = 0
+  var immediate
+  var immediates
+  var immFn
+  var immSize = 0
   var layouts
   var made
   var size = 64

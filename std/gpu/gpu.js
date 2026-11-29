@@ -67,13 +67,36 @@ function handles(g, s, k, what) {
   return out;
 }
 // a pipeline's layout of its groups' layouts (handles), or "auto" (none given); null and the error if one is wrong
-function pipelineLayout(c, g, layouts, what) {
-  const ls = handles(g, layouts, LAYOUT, what);
+// The uniform buffer standing in for immediates (a pipeline's "u<bytes>"): a slot of 256 bytes for each draw of a pass,
+// bound at its slot's dynamic offset
+const IMM_UNIFORM = 256;
+function immRing(c, slots) {
+  c.immLayout ??= c.dev.createBindGroupLayout({ entries: [{ binding: 0, visibility: 1 | 2 | 4, buffer: { type: "uniform", hasDynamicOffset: true } }] });
+  if (c.immSlots >= slots) return;
+  c.immSlots = Math.max(slots, 2 * (c.immSlots || 32));
+  c.immBuf = c.dev.createBuffer({ size: c.immSlots * IMM_UNIFORM, usage: UNIFORM | COPY_DST });
+  c.immBind = c.dev.createBindGroup({ layout: c.immLayout, entries: [{ binding: 0, resource: { buffer: c.immBuf, size: IMM_UNIFORM } }] });
+}
+// A pipeline's layout: its groups' layouts (handles), then "i<bytes>" for immediates the device's, or "u<bytes>" for
+// immediates in a uniform bound after them; "auto" if none given. o gets its immediates (imm, immUniform).
+function pipelineLayout(c, g, layouts, what, o) {
+  let hs = layouts ?? "", imm = 0, uniform = false;
+  const at = hs.search(/[iu]/);
+  if (at >= 0) {
+    uniform = hs[at] == "u", (imm = parseInt(hs.slice(at + 1), 10)), (hs = hs.slice(0, at));
+    const most = uniform ? IMM_UNIFORM : c.immMax;
+    if (!(imm > 0 && imm % 4 == 0 && imm <= most)) return fail(`${what}: immediates of ${imm} bytes: a multiple of 4, at most ${most}`), null;
+    if (uniform) immRing(c, 1);
+  }
+  o.imm = imm, (o.immUniform = uniform);
+  const ls = handles(g, hs, LAYOUT, what);
   if (!ls) return null;
-  if (!ls.length) return "auto";
+  if (!ls.length && !imm) return "auto";
   const i = ls.indexOf(null);
   if (i >= 0) return fail(`${what}: group ${i} has no layout`), null;
-  return c.dev.createPipelineLayout({ bindGroupLayouts: ls });
+  o.immGroup = ls.length;
+  if (uniform) ls.push(c.immLayout);
+  return c.dev.createPipelineLayout(uniform || !imm ? { bindGroupLayouts: ls } : { bindGroupLayouts: ls, immediateSize: imm });
 }
 
 // ---- fut's memory: a ptr is an address in it, good for the call
@@ -120,14 +143,23 @@ function target(c, w, h) {  // the texture frames are drawn into: headless, the 
 }
 // one render pass of draws ([pipeline, bind, vertices, count]), submitted: into the frame, or t (fg_frameto's textures)
 function pass(c, draws, load, t = null) {
+  const slots = draws.filter((d) => d[4]?.immUniform).length;  // the immediates of those whose are a uniform: a slot each
+  let slot = 0, ring = null;
+  if (slots) {
+    immRing(c, slots), (ring = new Uint8Array(slots * IMM_UNIFORM));
+    for (const d of draws) if (d[4]?.immUniform) ring.set(d[5], slot++ * IMM_UNIFORM);
+    c.queue.writeBuffer(c.immBuf, 0, ring), (slot = 0);
+  }
   const enc = c.dev.createCommandEncoder();
   const p = enc.beginRenderPass({
     colorAttachments: (t ? t.colors : [c.view]).map((view) => ({ view, loadOp: load, storeOp: "store", clearValue: t ? t.clear : c.clear })),
     depthStencilAttachment: { view: t ? t.depth : c.depthView, depthLoadOp: load, depthStoreOp: "store", depthClearValue: 1 },
   });
-  for (const [pipe, binds, vbuf, count] of draws) {
+  for (const [pipe, binds, vbuf, count, o, imm] of draws) {
     p.setPipeline(pipe);
     binds.forEach((b, i) => b && p.setBindGroup(i, b));
+    if (o?.immUniform) p.setBindGroup(o.immGroup, c.immBind, [slot++ * IMM_UNIFORM]);
+    else if (o?.imm) p.setImmediates(0, imm);
     if (vbuf) p.setVertexBuffer(0, vbuf);
     p.draw(count);
   }
@@ -189,6 +221,7 @@ async function openDevice(c) {
   if (!dev) dev = await adapter.requestDevice().catch((e) => fail("could not open the GPU device: " + message(e)) && null);
   if (!dev) return false;
   c.dev = dev, c.queue = dev.queue;
+  if (gpu.wgslLanguageFeatures?.has("immediate_address_space") && dev.limits.maxImmediateSize > 0) c.immMax = dev.limits.maxImmediateSize;
   dev.lost.then((i) => !c.closed && i.reason != "destroyed" && note("GPU device lost: " + message(i.message)));
   dev.addEventListener("uncapturederror", (e) => note(message(e.error?.message ?? e)));
   if (c.headless) return scoped(c, () => target(c, c.w, c.h));
@@ -318,11 +351,12 @@ export async function fg_shader(g, wgsl) {
 export async function fg_compute(g, shader, entry, layouts) {
   const c = ctx(g), s = c ? get(g, shader, SHADER) : null;
   if (!s) return 0;
-  let p = null, layout = null;
+  let p = null, layout = null, h = 0;
+  const imm = {};
   const ok = await scoped(c, () => {
-    if ((layout = pipelineLayout(c, g, layouts, "fg_compute: layouts"))) p = c.dev.createComputePipeline({ layout, compute: { module: s.p, entryPoint: entry || undefined } });
+    if ((layout = pipelineLayout(c, g, layouts, "fg_compute: layouts", imm))) p = c.dev.createComputePipeline({ layout, compute: { module: s.p, entryPoint: entry || undefined } });
   });
-  return ok && layout ? add(COMPUTE, g, p) : 0;
+  return ok && layout ? (h = add(COMPUTE, g, p), Object.assign(objs.get(h), imm), h) : 0;
 }
 
 const SIZES = {  // vertex formats, and their sizes in bytes
@@ -368,11 +402,12 @@ export async function fg_render(g, shader, vs, fs, attrs, topology, layouts) {
     primitive: { topology: TOPOLOGIES[topology] },
     depthStencil: { format: depthFormat, depthWriteEnabled: depth, depthCompare: depth ? "less" : "always" },
   };
-  let p = null;
+  let p = null, h = 0;
+  const imm = {};
   const ok = await scoped(c, () => {
-    if ((d.layout = pipelineLayout(c, g, layouts, "fg_render: layouts"))) p = c.dev.createRenderPipeline(d);
+    if ((d.layout = pipelineLayout(c, g, layouts, "fg_render: layouts", imm))) p = c.dev.createRenderPipeline(d);
   });
-  return ok && d.layout ? add(RENDER, g, p) : 0;
+  return ok && d.layout ? (h = add(RENDER, g, p), Object.assign(objs.get(h), imm), h) : 0;
 }
 
 // A group's layout: its resources' binding types in order, "uniform", "read-only-storage" or "storage" (read_write),
@@ -509,11 +544,16 @@ export function fg_dispatch(g, pipeline, binds, x, y, z) {
   const c = ctx(g), p = c ? get(g, pipeline, COMPUTE) : null, bs = p ? handles(g, binds, BIND, "fg_dispatch: group") : null;
   if (!p || !bs) return;
   if (x < 0 || y < 0 || z < 0) return void fail("fg_dispatch: negative workgroup counts");
+  const imm = immFor(c, p, "fg_dispatch");
+  if (p.imm && !imm) return;
   flush(c);
   later(c, () => {
+    if (p.immUniform) c.queue.writeBuffer(c.immBuf, 0, imm);
     const enc = c.dev.createCommandEncoder(), pass = enc.beginComputePass();
     pass.setPipeline(p.p);
     bs.forEach((b, i) => b && pass.setBindGroup(i, b));
+    if (p.immUniform) pass.setBindGroup(p.immGroup, c.immBind, [0]);
+    else if (p.imm) pass.setImmediates(0, imm);
     pass.dispatchWorkgroups(x, y, z), pass.end(), submit(c, enc);
   });
 }
@@ -541,7 +581,28 @@ export function fg_draw(g, pipeline, binds, vbuf, count) {
   if (!p || !bs || (vbuf && !v)) return;
   if (!c.frame && !c.onTex) return void fail("fg_draw: no frame (call fg_frame first)");
   if (count < 0) return void fail("fg_draw: a negative vertex count");
-  (c.batch ??= []).push([p.p, bs, v?.p, count]);  // (sent by flush)
+  const imm = immFor(c, p, "fg_draw");
+  if (p.imm && !imm) return;
+  (c.batch ??= []).push([p.p, bs, v?.p, count, p, imm]);  // (sent by flush)
+}
+
+// a pipeline's immediates for a draw or dispatch: a copy of its bytes of fg_immediates's, or null (and why) if too few
+function immFor(c, p, what) {
+  if (!p.imm) return null;
+  if ((c.imm?.length ?? 0) < p.imm) return fail(`${what}: this pipeline takes ${p.imm} bytes of immediates, and fg_immediates gave ${c.imm?.length ?? 0}`), null;
+  return c.imm.slice(0, p.imm);
+}
+// What the device has beyond WebGPU's core, as words: "immediates <the most bytes a pipeline's may be>"
+export function fg_features(g) {
+  const c = ctx(g);
+  return c?.immMax ? `immediates ${c.immMax}` : "";
+}
+// The immediates the next draws and dispatches set (each pipeline takes as many bytes as it reads), until changed
+export function fg_immediates(g, data, bytes) {
+  const c = ctx(g);
+  if (!c) return;
+  if (bytes < 0 || bytes > IMM_UNIFORM) return void fail(`fg_immediates: at most ${IMM_UNIFORM} bytes`);
+  c.imm = new Uint8Array(memory("fg_immediates"), data, bytes).slice();
 }
 
 // Draw into textures until the next fg_frame: colors (texture handles, a pass's targets in order; their level 0) and

@@ -100,6 +100,7 @@ struct Fn {
   std::vector<int> types;           // and their types (also its first slots)
   std::vector<uint8_t> consts;      // each parameter: 1 if const<T>, its value fixed when the shader is made
   std::vector<double> bound;        // a specialization's (wgsl.cpp): each const parameter's value; empty: none bound
+  int immediate = -1;               // an entry point's immediate<T> parameter (on the CPU a T), or -1
   int result = VOID;
   int body = -1;  // a BLOCK
   std::vector<Slot> slots;
@@ -118,6 +119,7 @@ struct Unit {
 };
 
 const char* tyName(const Unit& u, int t);
+int byteSize(const Unit& u, int t);  // its size in a buffer, as WGSL lays it out (gpu_eval.cpp)
 }  // namespace gpu
 
 // The unit of a gpu fn (by its qualified symbol) the program has, or null (wgsl.cpp).
