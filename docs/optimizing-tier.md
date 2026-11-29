@@ -1,9 +1,9 @@
 # An optimizing tier for fut
 
-Status: on by default natively (arm64); `FUT_OPT=0` turns it off. Phases 1 and 2 are done there, with the pieces of
+Status: on by default, natively (arm64) and on wasm; `FUT_OPT=0` turns it off (on wasm: `opts.opt = false` in
+`web/fut.js`, which `web/run.mjs` sets for `FUT_OPT=0`). Natively, phases 1 and 2 are done, with the pieces of
 phase 4 that sieve needed, OSR, contracts, and inlining (phase 3: direct calls and monomorphic methods). On wasm
-(`src/lower_wasm.h`) it is behind a flag (`fut_init`'s 16: `FUT_OPT_WASM=1 node web/run.mjs`), without OSR or
-inlining yet (see Lowering). Read this before changing
+(`src/lower_wasm.h`) it has no OSR or inlining yet (see Lowering). Read this before changing
 `tierUp`, the inline caches, or the frame layout.
 
 What exists:
@@ -249,7 +249,7 @@ Each pass is short, and each is tested against tier 1 by running the specs.
   (where the GC looks) at every safepoint and call. Unboxed `f64`/`i32` values need not be, which is most of the
   win.
 
-  How `lower_wasm.h` does it (behind `FUT_OPT_WASM=1` for now):
+  How `lower_wasm.h` does it:
   - Passes 0-2 are shared (`opt_passes.h`); each SSA value is a wasm local (`f64` for NUM, `i64` for ANY, `i32` for
     a raw address), phi moves are parallel copies through the operand stack, constants are made at each use.
   - Control flow: the speculated code (everything but pass 2's generic copy, `Block::generic`) is reducible and is

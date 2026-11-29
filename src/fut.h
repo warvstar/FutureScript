@@ -543,7 +543,7 @@ u32 tierUpFor(void* tier, u32 numArgs);
 extern bool verbose;
 extern bool noTier;  // no tier 2: no code compiled while the program runs (a Cloudflare Worker can't compile any)
 extern u32 hotAt;     // calls before a function tiers up (compile.h HOT; fut_init's flag 32 makes it 2, for tests)
-extern bool optWasm;  // wasm: tiering tries the optimizing tier first (fut_init's flag 16; natively it is on unless FUT_OPT=0)
+extern bool optWasm;  // wasm: tiering tries the optimizing tier first (fut_init's flag 16: fut.js sets it unless opts.opt is false; natively it is on unless FUT_OPT=0)
 // an extern fn. sig/ret: d(ouble) i(nt) l(ong) p(ointer) s(tring) v(oid); stub: set for a module this build doesn't load
 // (a js module natively): calling it raises this ([host]) instead
 struct Ext { void* fn; int n, sym; char ret, sig[8]; const char* stub; };

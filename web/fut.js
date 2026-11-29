@@ -994,7 +994,7 @@ export async function createFut(opts) {
   if (opts.untimed) ex.fut_untimed(1);  // a Worker's clock moves only across I/O: expect grows can't time code there
   if (opts.move) ex.fut_move(...opts.move);  // (tools/wasm-reloc: [pages, cells, externs] further in, as another build's)
   if (opts.heapMB) ex.fut_heap(opts.heapMB);  // the heap's size (default 256 MB): a Cloudflare Worker has 128 MB in all
-  ex.fut_init((opts.verbose ? 1 : 0) | (opts.noTier ? 2 : 0) | (opts.interp ? 4 : 0) | (opts.opt ? 16 : 0) | (opts.hotTest ? 32 : 0)), (pollAt = ex.fut_poll());
+  ex.fut_init((opts.verbose ? 1 : 0) | (opts.noTier ? 2 : 0) | (opts.interp ? 4 : 0) | (opts.opt ?? true ? 16 : 0) | (opts.hotTest ? 32 : 0)), (pollAt = ex.fut_poll());
   if (opts.std) withStr(opts.std, (p) => ex.fut_std(p));
   if (opts.poolSize) ex.fut_threads(opts.poolSize);  // fut-mt.wasm: at most this many threads run isolates (default cores)
   if (opts.seed || (shared && !opts.threads)) ex.fut_seed(opts.seed || 1);  // (no threads: seeded, on this one)  // how a program's isolates interleave (default 1)  // where the standard library's packages are
