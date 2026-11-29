@@ -351,6 +351,34 @@ test "groups: entry points read and set a pipeline's groups, as on the CPU" {
   expect err(fn() { k.groups = [g.group({spots: sbuf, seen: seen, more: seen})] g.run(k, 2) }).has("a group for Grow has spots, seen, not more")
 }
 
+// The bytes the GPU reads: gpuPack lays values out as WGSL does, and a gpu fn on the CPU reads and sets them in place
+type Cell = {n: u32, a: vec3f, m: mat3x3f}
+type Cells = {cells: storage<list<Cell>>, scale: uniform<vec4f>}
+gpu compute(4) fn stir(c: ComputeIn, s: Cells) {
+  if c.x >= s.cells.len() { return }
+  s.cells[c.x].a.y += s.scale.x
+  s.cells[c.x].n = s.cells[c.x].n * 3 + c.x
+  s.cells[c.x].m[1] = s.cells[c.x].a * s.cells[c.x].m[2].z
+}
+
+test "packed resources: gpuPack's bytes, set on the GPU as on the CPU" {
+  var cells = []
+  for i in 0..5 { cells.push({n: 0xfffffff0 + i, a: vec3f(i, 0.5, -i), m: mat3x3f(vec3f(1), vec3f(2), vec3f(i / 3))}) }
+  var bytes = gpuPack(stir, "Cells.cells", cells)
+  var scale = gpuPack(stir, "Cells.scale", vec4f(0.1, 0, 0, 0))
+  var sbuf = g.storage(bytes)
+  var u = g.uniformOf(scale)
+  var k = g.compute({entry: stir, groups: [g.group({cells: sbuf, scale: u})]})
+  g.run(k, 5)
+  var cpu = {cells: gpuPack(stir, "Cells.cells", cells), scale: scale}
+  for i in 0..8 { stir({x: i, y: 0, z: 0, local: i % 4}, cpu) }
+  var back = sbuf.read(u8s(bytes.len()))
+  var same = true
+  for i in 0..back.len() { if back[i] != cpu.cells[i] { same = false } }
+  expect same && back.len() == 5 * 80  // n at 0, a at 16, m at 32: 80 each
+  expect gpuUnpack(stir, "Cells.cells", back)[4].n == (0xfffffff4 * 3 + 4) % 0x100000000
+}
+
 test "map and paint say what is wrong with a gpu fn's shape or args" {
   expect err(fn() { g.map(bands, f32s(4), []) }).has("bands takes and returns num, vec2f or vec4f")
   expect err(fn() { g.map(scale, f32s(4), [1]) }).has("scale takes 2 args after its first parameter, got 1")

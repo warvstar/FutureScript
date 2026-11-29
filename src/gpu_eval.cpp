@@ -8,7 +8,8 @@
 // 32-bit words: a number, a u32, an i32 or a bool one, a vector one per component, a matrix its columns, a struct its
 // fields, a list its elements. A group is one: which of the call's groups (fut maps of its resources) it is; a resource
 // is read from its fut value (a storage list an element at a time) and set in place, so the caller sees what the gpu fn
-// set, as it would read back a storage buffer.
+// set, as it would read back a storage buffer. A resource's value is its fut value (a map, a list of them, ...) or the
+// bytes the GPU reads (an f32s, u32s, i32s or u8s), laid out as WGSL lays it out (gpuPack makes them).
 #pragma clang fp contract(off)
 #include "compile.h"
 #include <cmath>
@@ -70,6 +71,49 @@ struct Run {
     if (isMat(t)) return size(t) * size(t);
     return t == VOID ? 0 : 1;
   }
+  // WGSL's layout of a type in a buffer (uniform and storage alike for the types a resource can hold): its alignment,
+  // its size, and its words to and from its bytes (padding left as it is)
+  static int roundUp(int a, int n) { return (n + a - 1) / a * a; }
+  int alignB(int t) {
+    if (isArray(t)) return alignB(u.arrays[t - ARRAY].elem);
+    if (isStruct(t)) {
+      int a = 4;
+      for (auto& [_, ft] : u.structs[t - STRUCT].fields) a = std::max(a, alignB(ft));
+      return a;
+    }
+    if (isVec(t)) return size(t) == 2 ? 8 : 16;
+    if (isMat(t)) return alignB(V2 + size(t) - 2);
+    return 4;
+  }
+  int strideB(int t) { return roundUp(alignB(t), sizeB(t)); }  // an array's element's
+  int sizeB(int t) {
+    if (isArray(t)) return strideB(u.arrays[t - ARRAY].elem) * (int)u.arrays[t - ARRAY].n;
+    if (isStruct(t)) {
+      int o = 0;
+      for (auto& [_, ft] : u.structs[t - STRUCT].fields) o = roundUp(alignB(ft), o) + sizeB(ft);
+      return roundUp(alignB(t), o);
+    }
+    if (isVec(t)) return 4 * size(t);
+    if (isMat(t)) return size(t) * roundUp(alignB(V2 + size(t) - 2), 4 * size(t));
+    return 4;
+  }
+  void bytes(int t, uint8_t* p, W* w, bool load) {  // load: p's bytes into w; else w into p
+    auto move = [&](uint8_t* b, W* x, int n) { load ? memcpy(x, b, 4 * n) : memcpy(b, x, 4 * n); };
+    if (isArray(t)) {
+      int e = u.arrays[t - ARRAY].elem, st = strideB(e), k = words(e);
+      for (uint32_t i = 0; i < u.arrays[t - ARRAY].n; i++) bytes(e, p + i * st, w + i * k, load);
+    } else if (isStruct(t)) {
+      int o = 0, at = 0;
+      for (auto& [_, ft] : u.structs[t - STRUCT].fields) {
+        o = roundUp(alignB(ft), o);
+        bytes(ft, p + o, w + at, load);
+        o += sizeB(ft), at += words(ft);
+      }
+    } else if (isMat(t)) {
+      int k = size(t), st = roundUp(alignB(V2 + k - 2), 4 * k);
+      for (int c = 0; c < k; c++) move(p + c * st, w + c * k, k);
+    } else move(p, w, words(t));
+  }
   int fieldAt(int st, int i) {
     int n = 0;
     for (int k = 0; k < i; k++) n += words(u.structs[st].fields[k].second);
@@ -101,7 +145,11 @@ struct Run {
       case INDEX: return index(n, out);
       case FIELD: {
         const Node& b = at(kid(n, 0));
-        if (isGroup(b.ty)) return wordsOf(u, *this, resource(n), n.ty, out, what(n));
+        if (isGroup(b.ty)) {
+          V v = resource(n);
+          if (uint8_t* p = whole(n, v)) return bytes(n.ty, p, out, true);
+          return wordsOf(u, *this, v, n.ty, out, what(n));
+        }
         std::vector<W> s(words(b.ty));
         eval(kid(n, 0), s.data());
         memcpy(out, s.data() + fieldAt(b.ty - STRUCT, n.a), 4 * words(n.ty));
@@ -230,15 +278,43 @@ struct Run {
       ERR("@argument %s: the group has no %s (in gpu fn %s)", what(n).c_str(), n.s.c_str(), fr->fn->name.c_str());
     return v;
   }
-  List* storage(const Node& n) {  // a storage list: a fut list
-    V v = resource(n);
-    if (!is(v, K::List)) ERR("@argument %s is a list (a storage list<%s>), got %s", what(n).c_str(), tyName(u, u.arrays[n.ty - ARRAY].elem), typeName(v));
-    return as<List>(v);
+  // a resource's bytes, if its value is a buffer of them: (p, n) set
+  bool packed(const Node& n, V v, uint8_t*& p, size_t& bytes) {
+    if (!is(v, K::Buf)) return false;
+    Buf* b = bufLive(v);
+    if (b->et == 'd') ERR("@argument %s is the bytes a GPU reads: an f32s, u32s, i32s or u8s, not an f64s", what(n).c_str());
+    p = b->p, bytes = b->n * bufElem(b->et);
+    return true;
   }
-  W storageIndex(const Node& n, List* l) {  // n indexes a storage list
+  // a storage list's element: its fut value (a list's element), or where its bytes are (p, null fut value)
+  struct Elem { List* l = nullptr; W i = 0; uint8_t* p = nullptr; };
+  W count(const Node& n, V v) {  // a storage list's length
+    uint8_t* p;
+    size_t bytes;
+    if (packed(n, v, p, bytes)) return (W)(bytes / strideB(u.arrays[n.ty - ARRAY].elem));
+    if (!is(v, K::List)) ERR("@argument %s is a list (a storage list<%s>) or its bytes, got %s", what(n).c_str(), tyName(u, u.arrays[n.ty - ARRAY].elem), typeName(v));
+    return (W)as<List>(v)->size();
+  }
+  Elem storageAt(const Node& n) {  // n indexes a storage list
+    const Node& b = at(kid(n, 0));
+    V v = resource(b);
+    W len = count(b, v);
     W i = evalU(kid(n, 1));
-    if (i >= l->v().size()) fail(n, "index %ld of a storage list of %ld", (long)i, (long)l->v().size());
-    return i;
+    if (i >= len) fail(n, "index %ld of a storage list of %ld", (long)i, (long)len);
+    Elem e;
+    e.i = i;
+    uint8_t* p;
+    size_t bytes;
+    if (packed(b, v, p, bytes)) e.p = p + (size_t)i * strideB(n.ty);
+    else e.l = as<List>(v);
+    return e;
+  }
+  uint8_t* whole(const Node& n, V v) {  // a resource's bytes, if they are its value (and hold it)
+    uint8_t* p;
+    size_t bytes;
+    if (!packed(n, v, p, bytes)) return nullptr;
+    if (bytes < (size_t)sizeB(n.ty)) ERR("@argument %s is %ld bytes: a %s is %d", what(n).c_str(), (long)bytes, tyName(u, n.ty), sizeB(n.ty));
+    return p;
   }
   // old, a fut value of type t, set to w where it is (a struct's fields, a vector's or matrix's numbers), so whatever else
   // holds it sees it set, as it would see a storage buffer; what can't be (a number) is a new value, which the caller puts
@@ -278,15 +354,16 @@ struct Run {
       V g = groups[evalU(kid(n, 0))];
       if (!is(g, K::Map)) ERR("@argument %s is set: the group is a map, got %s", what(n).c_str(), typeName(g));
       V old = resource(n);
+      if (uint8_t* p = whole(n, old)) return bytes(n.ty, p, const_cast<W*>(w), false);
       volatile V v = update(old, n.ty, w);
       if ((V)v != old) mapPut(as<Map>(g), n.s, (V)v);
       return;
     }
     if (n.op == INDEX && b.op == FIELD && storageList(b.ty)) {
-      List* l = storage(b);
-      W i = storageIndex(n, l);
-      V nv = update(l->v()[i], n.ty, w);
-      l->v()[i] = nv;
+      Elem e = storageAt(n);
+      if (e.p) return bytes(n.ty, e.p, const_cast<W*>(w), false);
+      V nv = update(e.l->v()[e.i], n.ty, w);
+      e.l->v()[e.i] = nv;
       return;
     }
     std::vector<W> whole(words(b.ty));
@@ -321,9 +398,10 @@ struct Run {
       return;
     }
     const Node& b = at(kid(n, 0));
-    if (storageList(b.ty)) {  // a storage list's element, from its fut value
-      List* l = storage(b);
-      return wordsOf(u, *this, l->v()[storageIndex(n, l)], n.ty, out, what(b) + "[i]");
+    if (storageList(b.ty)) {  // a storage list's element, from its fut value or its bytes
+      Elem e = storageAt(n);
+      if (e.p) return bytes(n.ty, e.p, out, true);
+      return wordsOf(u, *this, e.l->v()[e.i], n.ty, out, what(b) + "[i]");
     }
     if (isArray(b.ty)) {  // a local list's element, read where it is
       W* e = element(n);
@@ -524,7 +602,8 @@ struct Run {
       return;
     }
     if (n.a == B_LENGTH) {
-      *out = (W)storage(at(kid(n, 0)))->v().size();
+      const Node& l = at(kid(n, 0));
+      *out = count(l, resource(l));
       return;
     }
     if (n.a == B_UNPACK) {
@@ -780,7 +859,75 @@ V n_gpuCall(V sym, V args) {
   r.call((int)u.fns.size() - 1, in.data(), out.data());
   return fn.result == VOID || r.discarded ? NIL : valueOf(u, r, fn.result, out.data());  // (a discarded fragment: nil)
 }
+
+// gpuPack(f, "G.r", value): the bytes a GPU reads for resource r of group type G (a type of f's file, or one it
+// imports), which f takes or a gpu fn it calls does: value laid out as WGSL lays out r's type (a storage list: a list of
+// its elements). gpuUnpack(f, "G.r", bytes): the value back.
+struct Res { std::shared_ptr<const Unit> unit; int ty; bool list; };
+Res resOf(V f, V name, const char* who) {
+  if (!is(f, K::Fn)) ERR("@argument %s(f, \"G.r\", ...): f is a gpu fn, got %s", who, typeName(f));
+  if (!is(name, K::Str)) ERR("@argument %s(f, \"G.r\", ...): G.r names a group type's resource, got %s", who, typeName(name));
+  Res r{gpuUnitOf(as<::Fn>(f)->name), VOID, false};
+  if (!r.unit) ERR("@argument %s(): %s is not a gpu fn", who, symName(as<::Fn>(f)->name).c_str());
+  std::string s = toStr(name);
+  size_t dot = s.find('.');
+  std::string g = dot == std::string::npos ? "" : s.substr(0, dot), b = dot == std::string::npos ? s : s.substr(dot + 1);
+  std::string have;
+  for (const Group& gr : r.unit->groups) {
+    for (const Binding& x : gr.bindings) {
+      have += (have.empty() ? "" : ", ") + gr.name + "." + x.name;
+      if (gr.name == g && x.name == b) {
+        r.ty = x.ty, r.list = isArray(x.ty) && r.unit->arrays[x.ty - ARRAY].n == 0;
+        return r;
+      }
+    }
+  }
+  ERR("@argument %s(): %s takes no %s (it takes %s)", who, symName(as<::Fn>(f)->name).c_str(), s.c_str(), have.empty() ? "no groups" : have.c_str());
+}
+V n_gpuPack(V f, V name, V value) {
+  Res res = resOf(f, name, "gpuPack");
+  const Unit& u = *res.unit;
+  Run r{u};
+  int t = res.list ? u.arrays[res.ty - ARRAY].elem : res.ty;
+  std::string what = toStr(name);
+  size_t n = 1;
+  if (res.list) {
+    if (!is(value, K::List)) ERR("@argument gpuPack(): %s is a list of %s, got %s", what.c_str(), tyName(u, t), typeName(value));
+    n = as<List>(value)->size();
+  }
+  size_t each = res.list ? r.strideB(t) : r.sizeB(t);
+  Buf* out = newBuf('b', n * each);
+  volatile V keep = box(out);
+  (void)keep;
+  std::vector<W> w(r.words(t));
+  for (size_t i = 0; i < n; i++) {
+    wordsOf(u, r, res.list ? as<List>(value)->v()[i] : value, t, w.data(), res.list ? what + "[" + std::to_string(i) + "]" : what);
+    r.bytes(t, out->p + i * each, w.data(), false);
+  }
+  return box(out);
+}
+V n_gpuUnpack(V f, V name, V buf) {
+  Res res = resOf(f, name, "gpuUnpack");
+  const Unit& u = *res.unit;
+  Run r{u};
+  int t = res.list ? u.arrays[res.ty - ARRAY].elem : res.ty;
+  if (!is(buf, K::Buf) || as<Buf>(buf)->et == 'd') ERR("@argument gpuUnpack(): its bytes are an f32s, u32s, i32s or u8s, got %s", typeName(buf));
+  Buf* b = bufLive(buf);
+  size_t bytes = b->n * bufElem(b->et), each = res.list ? r.strideB(t) : r.sizeB(t);
+  if (!res.list && bytes < each) ERR("@argument gpuUnpack(): %s is %ld bytes, and these are %ld", toStr(name).c_str(), (long)each, (long)bytes);
+  std::vector<W> w(r.words(t));
+  if (!res.list) return r.bytes(t, b->p, w.data(), true), valueOf(u, r, t, w.data());
+  List* l = make<List>();
+  volatile V keep = box(l);
+  (void)keep;
+  for (size_t i = 0; i < bytes / each; i++) {
+    r.bytes(t, b->p + i * each, w.data(), true);
+    volatile V v = valueOf(u, r, t, w.data());
+    l->v().push_back((V)v);
+  }
+  return box(l);
+}
 }  // namespace
 }  // namespace gpu
 
-void gpuEvalInit() { native<gpu::n_gpuCall>("gpu@call"); }
+void gpuEvalInit() { native<gpu::n_gpuCall>("gpu@call"), native<gpu::n_gpuPack>("gpuPack"), native<gpu::n_gpuUnpack>("gpuUnpack"); }

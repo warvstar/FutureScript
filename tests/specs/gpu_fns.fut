@@ -510,6 +510,37 @@ test "groups: resources an entry point reads and sets, on the CPU a map of their
   expect bad("gpu fn f(g: G) \{ g.s = 1 }").has("g.s is a list")
 }
 
+// A resource's value can be the bytes the GPU reads, laid out as WGSL lays out its type: gpuPack(f, "G.r", value)
+// makes them, gpuUnpack(f, "G.r", bytes) reads them back, and a gpu fn reads and sets them where they are.
+type Pad = {b: num, a: vec3f, m: mat3x3f, k: u32}
+type Pads = {pads: storage<list<Pad>>, one: uniform<Pad>}
+gpu fn padSum(p: Pads, i: u32): num { return p.pads[i].a.z + p.pads[i].m[2].y + p.one.b + p.pads.len() }
+gpu fn padSet(p: Pads, i: u32) { p.pads[i].k += 1; p.pads[i].m[1].x = 9 }
+
+test "packed resources: the bytes a GPU reads, laid out as WGSL lays them out, read and set on the CPU" {
+  var m = fn() { return mat3x3f(vec3f(1, 2, 3), vec3f(4, 5, 6), vec3f(7, 8, 9)) }
+  var pads = [{b: 1, a: vec3f(2, 3, 4), m: m(), k: 5}, {b: -1, a: vec3f(0, 0, 0.5), m: m(), k: 0xffffffff}]
+  var bytes = gpuPack(padSum, "Pads.pads", pads)
+  expect bytes.len() == 2 * 96  // b at 0, a at 16, m at 32 (columns 16 apart), k at 80: 96 each (a multiple of 16)
+  var one = gpuPack(padSum, "Pads.one", pads[0])
+  expect one.len() == 96 && gpuUnpack(padSum, "Pads.one", one) == pads[0]
+  expect gpuUnpack(padSum, "Pads.pads", bytes) == pads
+  var g = {pads: bytes, one: one}
+  expect padSum(g, 1) == padSum({pads: pads, one: pads[0]}, 1) && padSum(g, 1) == 0.5 + 8 + 1 + 2
+  padSet(g, 1)
+  padSet({pads: pads, one: pads[0]}, 1)
+  expect gpuUnpack(padSum, "Pads.pads", bytes) == pads && pads[1].k == 0 && pads[1].m[1] == vec3f(9, 5, 6)
+  var f = {light: gpuPack(dotVs, "Field.light", {color: vec4f(1), gain: 2}), motes: gpuPack(dotVs, "Field.motes", [{at: vec2f(0.5, 0.5), size: 1, hits: 0}]), total: u32s(1)}
+  settle({x: 0, y: 0, z: 0, local: 0}, f)
+  expect gpuUnpack(dotVs, "Field.motes", f.motes) == [{at: vec2f(0.5, -1), size: 2, hits: 1}] && f.total[0] == 1
+  expect err(fn() { padSum({pads: bytes, one: f32s(3)}, 0) }).has("Pads.one is 12 bytes: a Pad is 96")
+  expect err(fn() { padSum(g, 2) }).has("index 2 of a storage list of 2")
+  expect err(fn() { padSum({pads: f64s(20), one: one}, 0) }).has(".pads must be list<Pad> | f32s | u32s | i32s | u8s, got a f64s")
+  expect err(fn() { gpuPack(padSum, "Pads.nope", 1) }).has("padSum takes no Pads.nope (it takes Pads.pads, Pads.one)")
+  expect err(fn() { gpuPack(padSum, "Pads.pads", pads[0]) }).has("Pads.pads is a list of Pad, got map")
+  expect err(fn() { gpuPack(padSum, "Pads.one", {b: 1}) }).has("Pad, which has a field a")
+}
+
 // v[i] = e sets a local vector's component by index (on the CPU, v becomes a copy with it changed).
 gpu fn corner(face: u32, k: u32): vec3f {
   var axis = face >> 1

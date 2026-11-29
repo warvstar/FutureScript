@@ -144,7 +144,10 @@ pub class Buffer {
 // a uniform buffer holding one struct of its layout: set({field: value, ...}) writes it
 pub class Uniform : Buffer {
   var layout
-  fn set(values: map) { self.write(self.layout.pack([values], true)) }
+  fn set(values: map) {
+    if self.layout == nil { throw "gpu uniform set(): this one holds bytes (write() replaces them), not a layout's struct" }
+    self.write(self.layout.pack([values], true))
+  }
 }
 
 // A group of resources: buffers by name, as a gpu fn's group type has them (uniform<T>: a uniform buffer, storage<T>: a
@@ -284,6 +287,8 @@ pub class Gpu {
     u.layout = layout
     return u
   }
+  // a uniform buffer holding these bytes (gpuPack(f, "G.r", value)); write() replaces them
+  fn uniformOf(data: f32s | u32s | i32s | u8s): Uniform { return Uniform(self, data, 4) }
   // {shader: wgsl, entry: "main", bind: [buffers, in binding order], size: its @workgroup_size (64)}; or entry: a
   // gpu compute fn, whose WGSL comes along (after shader's, if given) and whose workgroup is its own, and groups: a
   // g.group for each group it takes, in order

@@ -64,6 +64,8 @@ pub class Gpu {
   fn storage(data: f32s | u32s | i32s | u8s): Buffer
   // a uniform buffer holding one struct of layout
   fn uniform(layout: Layout): Uniform
+  // a uniform buffer holding these bytes (gpuPack(f, "G.r", value)); write() replaces them
+  fn uniformOf(data: f32s | u32s | i32s | u8s): Uniform
   // a vertex buffer: layout.pack(items, false), or numbers of your own
   fn vertices(data: f32s | u32s | i32s | u8s): Buffer
 }

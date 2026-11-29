@@ -707,9 +707,20 @@ struct Compiler : Gen, Namespaces {
         d.k = list ? 'L' : 'M', d.key = b.code ? a.code : TY_ANY, d.elem = b.code ? b.code : a.code;
         ty.code = typeIntern(std::string(list ? "L" : "M") + codeKey(d.key) + "," + codeKey(d.elem), d);
       } else if (!ty.code && gpuWrapper(symName(prev.sym)) && at('<') && !cur.nl && !findGlobal(prev.sym)) {
-        next();  // uniform<T>, storage<T>: a gpu group's resource; linear<T> ...: how a value passes between stages; on the CPU a T
+        // uniform<T>, storage<T>: a gpu group's resource, on the CPU a T or the bytes the GPU reads (f32s u32s i32s u8s);
+        // linear<T> ...: how a value passes between stages, on the CPU a T
+        bool res = symName(prev.sym) == "uniform" || symName(prev.sym) == "storage";
+        next();
         ty.code = type().code;
         closeAngle();
+        if (res) {
+          TypeDesc d;
+          d.k = 'u';
+          std::string key = "u," + codeKey(ty.code);
+          d.alts.push_back(ty.code);
+          for (char et : {'f', 'u', 'i', 'b'}) d.alts.push_back(TY_BUF | uint64_t(et) << 8), key += "," + codeKey(d.alts.back());
+          ty.code = typeIntern(key, d);
+        }
       } else if (!ty.code) {
         Tok n = topName(prev);
         Global* g = findGlobal(n.sym);
