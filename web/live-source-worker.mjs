@@ -1,6 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
 import { apply } from "./source-delta.mjs";
 // Shared hot-reload service. The application chooses its binding names, entry point and placement.
+// Sources are the truth: /live/stream sends a snapshot of them and then each save's edits, which a page compiles.
+// A publisher that compiles (publishLiveSources({patches: true})) sends each save's patch too: a chain of them,
+// numbered from 0, each a delta of the one before (tools/wasm-reloc), which the relay keeps, and /live/patches sends:
+// where the chain is ({chain, seq}), then every patch in it, then each new one. A page that has no compiler
+// (fut-run.wasm, web/live-patch-client.mjs) applies them all, in order. A publisher starts a new chain (seq 0) when
+// it starts, or when the chain has grown long; the relay then drops the old one.
 export function liveSourceService(config) {
   const subscriberTag = config.subscriberTag ?? "subscriber";
   const publicRelay = env => env[config.namespace].getByName(config.name, config.locationHint ? { locationHint: config.locationHint } : {});
@@ -11,6 +17,8 @@ export function liveSourceService(config) {
       this.previous = config.previous && ctx.id.equals(env[config.namespace].idFromName(config.previous));
       this.sql = ctx.storage.sql;
       this.sql.exec("CREATE TABLE IF NOT EXISTS source(path TEXT PRIMARY KEY, text TEXT NOT NULL)");
+      this.sql.exec("CREATE TABLE IF NOT EXISTS patch(seq INTEGER PRIMARY KEY, bytes TEXT NOT NULL)");  // (base64)
+      this.chain = ctx.storage.kv.get("chain") ?? null, this.seq = ctx.storage.kv.get("seq") ?? -1;
       ctx.blockConcurrencyWhile(async () => {
         this.revision = ctx.storage.kv.get("revision");
         if (this.revision) {
@@ -38,6 +46,14 @@ export function liveSourceService(config) {
       this.revision = revision;
     }
 
+    // A patch of the chain (fut: {chain, seq, bytes}), in the transaction that commits its save
+    persistPatch({ chain, seq, bytes }) {
+      if (chain !== this.chain) this.sql.exec("DELETE FROM patch"), this.ctx.storage.kv.put("chain", chain);
+      this.sql.exec("INSERT OR REPLACE INTO patch VALUES (?, ?)", seq, bytes);
+      this.ctx.storage.kv.put("seq", seq);
+      this.chain = chain, this.seq = seq;
+    }
+
     handoff() {
       for (const ws of this.ctx.getWebSockets()) ws.close(1012, "Relay moved");
       return this.files;
@@ -54,8 +70,15 @@ export function liveSourceService(config) {
       }
       if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return new Response(null, { status: 426 });
       const [client, server] = Object.values(new WebSocketPair());
+      const where = this.chain ? { chain: this.chain, seq: this.seq } : null;
+      if (path === "/live/patches") {
+        this.ctx.acceptWebSocket(server, ["patches"]);
+        server.send(JSON.stringify({ revision: this.revision, fut: where }));
+        for (const [seq, bytes] of this.sql.exec("SELECT seq,bytes FROM patch ORDER BY seq").raw()) server.send(JSON.stringify({ fut: { chain: this.chain, seq, bytes } }));
+        return new Response(null, { status: 101, webSocket: client });
+      }
       this.ctx.acceptWebSocket(server, [path === "/live/publish" ? "publisher" : subscriberTag]);
-      server.send(JSON.stringify({ files: this.files, revision: this.revision }));
+      server.send(JSON.stringify({ files: this.files, revision: this.revision, ...(path === "/live/publish" ? { fut: where } : {}) }));
       return new Response(null, { status: 101, webSocket: client });
     }
 
@@ -63,9 +86,12 @@ export function liveSourceService(config) {
       if (this.previous) return ws.close(1012, "Relay moved");
       if (!this.ctx.getTags(ws).includes("publisher")) return ws.close(1008, "Read only");
       if (typeof message !== "string" || message.length > 1_000_000) return ws.close(1009, "Invalid update");
-      const { base, patch, revision = crypto.randomUUID() } = JSON.parse(message);
+      const { base, patch, revision = crypto.randomUUID(), fut } = JSON.parse(message);
       if (typeof revision !== "string" || revision === base || !/^[0-9a-f-]{36}$/.test(revision)) return ws.close(1008, "Invalid revision");
       if (base !== this.revision) return ws.close(1008, "Reconnect for current revision");
+      // The chain's next patch, or the first of a new chain
+      if (fut !== undefined && (typeof fut?.chain !== "string" || !/^[0-9a-f-]{36}$/.test(fut.chain) || typeof fut.bytes !== "string" ||
+          fut.seq !== (fut.chain === this.chain ? this.seq + 1 : 0))) return ws.close(1008, "Invalid patch: reconnect for the chain's place");
       const next = { ...this.files };
       apply(next, patch);
       if (!next[config.entry]) return ws.close(1008, "Missing entry point");
@@ -76,8 +102,14 @@ export function liveSourceService(config) {
       for (const subscriber of this.ctx.getWebSockets(subscriberTag)) {
         try { subscriber.send(update); } catch { subscriber.close(); }
       }
+      if (fut) {
+        const compiled = JSON.stringify({ revision, fut });
+        for (const subscriber of this.ctx.getWebSockets("patches")) {
+          try { subscriber.send(compiled); } catch { subscriber.close(); }
+        }
+      }
       try {
-        this.ctx.storage.transactionSync(() => this.persist(next, patch, revision));
+        this.ctx.storage.transactionSync(() => (this.persist(next, patch, revision), fut && this.persistPatch(fut)));
         this.files = next;
       } catch {
         this.ctx.abort("Live source commit failed");
@@ -91,7 +123,7 @@ export function liveSourceService(config) {
   function fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
-    if (!["/live/sources.json", "/live/stream", "/live/publish"].includes(path)) return null;
+    if (!["/live/sources.json", "/live/stream", "/live/patches", "/live/publish"].includes(path)) return null;
     if (request.method !== "GET") return new Response(null, { status: 405, headers: { Allow: "GET" } });
     if (path === "/live/publish") {
       const auth = request.headers.get("Authorization") || "";

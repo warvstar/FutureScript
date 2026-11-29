@@ -58,3 +58,36 @@ export async function sourceCompiler(here, MAIN) {
     } finally { cache = new Map(); }
   };
 }
+
+// A compiler that makes patches (tools/wasm-reloc): each call compiles the sources as they are now, a reload of the
+// last after the first that compiled, and returns {ok, bytes: the patch, files: the sources it read, error}. Every
+// call makes a patch, a failed compile's too (it changes the compiler's state, which the next patch is a delta of):
+// a client applies all of them, in order. Pages apply them with fut-run.wasm built from the same sources (the
+// patch's tag names its abi), with this heap size, and tier 2 off.
+export async function patchCompiler(here, MAIN, { heapMB = 32 } = {}) {
+  const ROOT = "/app", STD = "/std";
+  const local = (p) => p.startsWith(ROOT + "/") ? join(here, p.slice(ROOT.length + 1)) : p.startsWith(STD + "/") ? join(std, p.slice(STD.length + 1)) : null;
+  let files = {}, cache = new Map(), loaded = false;
+  const err = [];
+  const fut = await createFut({
+    wasm, std: STD, verbose: false, noTier: true, heapMB,
+    read(p) {
+      if (cache.has(p)) return cache.get(p);
+      const at = local(p);
+      if (!at) return null;
+      let b;
+      try { b = readFileSync(at); } catch { return null; }
+      if (!p.endsWith(".js")) files[p] = b.toString("utf8");
+      cache.set(p, b);
+      return b;
+    },
+    importModule: (p) => import(pathToFileURL(local(p) ?? p).href),
+    write: (fd, b) => fd == 2 && err.push(Buffer.from(b).toString()),
+  });
+  return async () => {
+    files = {}, cache = new Map(), (err.length = 0);
+    const { bytes, ok } = await fut.patch(loaded ? null : MAIN);
+    loaded ||= ok;
+    return { ok, bytes, files, error: err.join("").replace(/^\[fut\].*\n/gm, "") };
+  };
+}

@@ -1048,16 +1048,19 @@ export async function createFut(opts) {
       return (patching = full), bytes;
     },
     // A client: apply a patch from patch() and run its top level if run, as step() does: did it run? If a reload
-    // fails, revert() gives the server's revertPatch(), which it applies once it has put back the data.
+    // fails, revert() gives the server's revertPatch(), which it applies once it has put back the data. Without
+    // revert (a page following a relay's patches, which every page applies alike: web/live-patch-client.mjs) only
+    // the data goes back: the code stays the patch's, so the next patch, made from it, applies.
     async applyPatch(bytes, run, revert) {
       const full = (lastPatch = patchDecode(bytes, lastPatch)), c = withBytes(full, (p) => ex.fut_patch_apply(p, full.length)), reload = patched;
       patched = true;
       if (!c) return false;
       await loadPatchModules();
-      if (run && reload) return reloadRun(c, async () => {
+      const depth = ex.fut_txn_depth();
+      if (run && reload) return reloadRun(c, revert ? async () => {
         const b = (lastPatch = patchDecode(await revert(), lastPatch));  // (the data isn't in the state: fut_patch_revert puts it back)
         withBytes(b, (p) => ex.fut_patch_revert(p, b.length));
-      });
+      } : () => (ex.fut_txn_unwind(depth), write(2, "[fut] reload failed: its data is as it was, and its code stays\n")));
       const st = run ? await runCode(c) : 0;
       return ex.fut_retire(c), st == 0;
     },

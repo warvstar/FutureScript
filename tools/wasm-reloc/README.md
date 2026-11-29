@@ -180,6 +180,16 @@ which matched only because both instances were the same build and placed everyth
   file but the compiler's, and whether memory is shared). fut.wasm, fut-small.wasm and fut-run.wasm from the same
   sources share it; the build is still in the tag, but not checked.
 
+**The live relay streams patches** (`web/live-source-worker.mjs`, `docs/durable-workers.md`): a publisher with
+`patches: true` compiles each save into a patch and sends it with the save's edits; the relay keeps the chain (from
+seq 0, the publisher's first compile) and sends it on `/live/patches`; a page with fut-run.wasm
+(`web/live-patch-client.mjs`) replays it, then applies each patch as it comes. A page that joins late runs every
+step's top level as the others did, so it ends as they are. A reload that fails at a page puts its data back but
+keeps the code (`applyPatch` without a revert): every page has the same code, the chain's, and no server reverts
+for one of them. `relay-check.mjs` runs it in Node (the Durable Object over a stand-in for workerd): two pages, one
+joining at the end, must print what a client compiling the sources prints and end with the same state, through a
+compile error, a failed reload and a new chain.
+
 `reloc.mjs` runs three more clients: a moved one (`fut_move`: its areas start further in), whose modules are rewritten,
 and one on fut-run.wasm, whose modules must be fut.wasm's (not under FUT_INTERP: it has no interpreter). Each one's output and state must match the client's at
 every step, and so must a third's, with a 48 MB heap where the server's is 32 MB: the image hangs from the region's

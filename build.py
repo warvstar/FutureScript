@@ -1303,6 +1303,10 @@ def runner_reloc(exe):
     r = subprocess.run(["node", tool, "--loose", *map(str, runs)], capture_output=True, text=True, timeout=300)
     if r.returncode:
         return False, "runs: " + (r.stdout + r.stderr).strip()
+    # the live relay streaming patches: a publisher's chain, a page following it, one that joins late, a new chain
+    r = subprocess.run(["node", str(ROOT / "tools" / "wasm-reloc" / "relay-check.mjs")], capture_output=True, text=True, timeout=300)
+    if r.returncode:
+        return False, "relay: " + (r.stdout + r.stderr).strip()
     # web/site.mjs --patches: a site without sources shows what the one with them shows
     r = subprocess.run(["node", str(ROOT / "tools" / "wasm-reloc" / "site-check.mjs"), str(ROOT / "examples" / "hello-ui.fut")], capture_output=True, text=True, timeout=300)
     if r.returncode:
