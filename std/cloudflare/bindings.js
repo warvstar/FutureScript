@@ -1,4 +1,6 @@
 // Values from the platform stay opaque in Fut. Only these operations use a Durable Object's capabilities.
+// A program that runs as a facet of a supervising Durable Object (web/durable-runtime.js) has host.supervisor: the
+// supervisor owns the sockets and the alarm, so they outlast the program's code.
 export function sql(host, statement, params) {
   return host.ctx.storage.sql.exec(statement, ...(params ?? [])).toArray();
 }
@@ -7,12 +9,15 @@ export function get(host, key) { return host.ctx.storage.kv.get(key) ?? null; }
 export function put(host, key, value) { host.ctx.storage.kv.put(key, value); }
 export function remove(host, key) { return host.ctx.storage.kv.delete(key); }
 export function upgrade(host, tags, attachment) {
+  if (host.supervisor) return host.supervisor.upgrade(tags ?? [], attachment);
   const [client, server] = Object.values(new WebSocketPair());
   host.ctx.acceptWebSocket(server, tags ?? []);
   if (attachment != null) server.serializeAttachment(attachment);
   return new Response(null, { status: 101, webSocket: client });
 }
-export function sockets(host, tag) { return host.ctx.getWebSockets(tag ?? undefined).filter(socket => socket.readyState === WebSocket.OPEN); }
+export function sockets(host, tag) {
+  if (host.supervisor) return host.supervisor.sockets(tag ?? null);
+  return host.ctx.getWebSockets(tag ?? undefined).filter(socket => socket.readyState === WebSocket.OPEN); }
 export function attachment(socket) { return socket.deserializeAttachment(); }
 export function attach(socket, value) { socket.serializeAttachment(value); }
 export function send(socket, message) { socket.send(Array.isArray(message) ? Uint8Array.from(message) : message); }
@@ -24,6 +29,7 @@ export function schedule(host, ms, tag) {
   setTimeout(() => host.deliver({ type: "timer", tag }), ms);
 }
 export function autoReply(host, request, response) {
+  if (host.supervisor) return host.supervisor.autoReply(request, response);
   host.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(request, response));
 }
 export function uuid() { return crypto.randomUUID(); }
@@ -62,7 +68,10 @@ export async function hmacVerify(host, keyName, text, signature) {
   const bytes = unpack(signature);
   return bytes.length === 32 && crypto.subtle.verify("HMAC", await key(host, keyName), bytes, utf8.encode(text));
 }
-export async function alarmAt(host, at) { await host.ctx.storage.setAlarm(at); }
+export async function alarmAt(host, at) {
+  if (host.supervisor) return host.supervisor.alarmAt(at);
+  await host.ctx.storage.setAlarm(at);
+}
 export function forward(host, binding, name, url, headers) {
   return host.env[binding].getByName(name).fetch(new Request(url, { headers }));
 }

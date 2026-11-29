@@ -9,9 +9,16 @@ import { apply } from "./source-delta.mjs";
 // it starts, or when the chain has grown long; the relay then drops the old one. With tier 2 on, a page says which
 // functions run hot ({hot: [tier, numArgs]}, once each: the relay passes each on once a chain); the publisher
 // compiles each one's tier 2 into the chain's next patch (tier: true), so every page runs the same code.
+//
+// A live server (config.server: {loader, bucket, compatibilityDate}): the Worker's own Durable Objects and route run
+// the code of its current version (durable-runtime.js liveDurableClass, liveWorkerHandler), which the Worker Loader
+// starts. A publisher uploads a version's files (PUT /live/server/files/<sha256>, into the bucket, by content) and
+// then its manifest (POST /live/server: {main, compatibilityDate, modules: {path: {hash, type: js|wasm|data}}}): the
+// relay keeps the version and tells each supervisor that registered (liveServer(version)).
 export function liveSourceService(config) {
   const subscriberTag = config.subscriberTag ?? "subscriber";
   const publicRelay = env => env[config.namespace].getByName(config.name, config.locationHint ? { locationHint: config.locationHint } : {});
+  const bucketOf = env => env[config.server?.bucket ?? config.seedBucket];
   class LiveSource extends DurableObject {
     constructor(ctx, env) {
       super(ctx, env);
@@ -20,6 +27,7 @@ export function liveSourceService(config) {
       this.sql = ctx.storage.sql;
       this.sql.exec("CREATE TABLE IF NOT EXISTS source(path TEXT PRIMARY KEY, text TEXT NOT NULL)");
       this.sql.exec("CREATE TABLE IF NOT EXISTS patch(seq INTEGER PRIMARY KEY, bytes TEXT NOT NULL)");  // (base64)
+      this.sql.exec("CREATE TABLE IF NOT EXISTS supervisor(binding TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (binding, id))");
       for (const c of ["tier INTEGER NOT NULL DEFAULT 0", "error TEXT NOT NULL DEFAULT ''"]) try { this.sql.exec("ALTER TABLE patch ADD COLUMN " + c); } catch {}  // (a relay made before them)
       this.hot = new Set();  // the hot functions passed on to the publisher, this chain
       this.chain = ctx.storage.kv.get("chain") ?? null, this.seq = ctx.storage.kv.get("seq") ?? -1;
@@ -56,6 +64,21 @@ export function liveSourceService(config) {
       this.sql.exec("INSERT OR REPLACE INTO patch (seq, bytes, tier, error) VALUES (?, ?, ?, ?)", seq, bytes, tier ? 1 : 0, typeof error === "string" ? error.slice(0, 4000) : "");
       this.ctx.storage.kv.put("seq", seq);
       this.chain = chain, this.seq = seq;
+    }
+
+    // The live server's version, and the supervisors to tell when it changes
+    serverVersion() { return this.ctx.storage.kv.get("server") ?? null; }
+    register(binding, id) {
+      if (typeof binding !== "string" || typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id)) throw new Error("Invalid supervisor");
+      this.sql.exec("INSERT OR IGNORE INTO supervisor VALUES (?, ?)", binding, id);
+    }
+    setServer(version) {
+      this.ctx.storage.kv.put("server", version);
+      for (const [binding, id] of this.sql.exec("SELECT binding, id FROM supervisor").raw()) {
+        const ns = this.env[binding];
+        if (ns) this.ctx.waitUntil(ns.get(ns.idFromString(id)).liveServer(version)
+          .catch(e => console.error(`live server ${version}: ${binding} ${id}: ${e?.message ?? e}`)));
+      }
     }
 
     handoff() {
@@ -134,21 +157,72 @@ export function liveSourceService(config) {
     webSocketClose(ws) { ws.close(); }
   }
 
+  function publisher(request, env) {
+    const enc = new TextEncoder();
+    const expected = enc.encode("Bearer " + env[config.secret]);
+    const got = enc.encode(request.headers.get("Authorization") || "");
+    return !!env[config.secret] && got.length === expected.length && crypto.subtle.timingSafeEqual(got, expected);
+  }
   function fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
+    if (config.server && (path === "/live/server" || path.startsWith("/live/server/"))) {
+      return publisher(request, env) ? serverRequest(request, env, path) : new Response(null, { status: 403 });
+    }
     if (!["/live/sources.json", "/live/stream", "/live/patches", "/live/publish"].includes(path)) return null;
     if (request.method !== "GET") return new Response(null, { status: 405, headers: { Allow: "GET" } });
-    if (path === "/live/publish") {
-      const auth = request.headers.get("Authorization") || "";
-      const enc = new TextEncoder();
-      const expected = enc.encode("Bearer " + env[config.secret]);
-      const got = enc.encode(auth);
-      if (!env[config.secret] || got.length !== expected.length || !crypto.subtle.timingSafeEqual(got, expected)) {
-        return new Response(null, { status: 403 });
-      }
-    }
+    if (path === "/live/publish" && !publisher(request, env)) return new Response(null, { status: 403 });
     return publicRelay(env).fetch(request);
   }
-  return { Durable: LiveSource, fetch };
+
+  const hex = bytes => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("");
+  const sha256 = async bytes => hex(await crypto.subtle.digest("SHA-256", bytes));
+  async function serverRequest(request, env, path) {
+    const bucket = bucketOf(env), file = path.match(/^\/live\/server\/files\/([0-9a-f]{64})$/);
+    if (file && request.method === "HEAD") return new Response(null, { status: await bucket.head("server/files/" + file[1]) ? 204 : 404 });
+    if (file && request.method === "PUT") {
+      const bytes = await request.arrayBuffer();
+      if (await sha256(bytes) !== file[1]) return new Response("The file's hash differs", { status: 400 });
+      await bucket.put("server/files/" + file[1], bytes);
+      return new Response(null, { status: 204 });
+    }
+    if (path !== "/live/server") return new Response(null, { status: 404 });
+    if (request.method === "GET") return Response.json({ version: await publicRelay(env).serverVersion() });
+    if (request.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "GET, POST" } });
+    const text = await request.text();
+    let manifest;
+    try { manifest = JSON.parse(text); } catch { return new Response("The manifest isn't JSON", { status: 400 }); }
+    const modules = Object.entries(manifest?.modules ?? {});
+    if (typeof manifest.main !== "string" || !manifest.modules?.[manifest.main] || !modules.every(([, m]) =>
+      /^[0-9a-f]{64}$/.test(m?.hash) && ["js", "wasm", "data"].includes(m?.type))) return new Response("Invalid manifest", { status: 400 });
+    const missing = (await Promise.all(modules.map(async ([name, m]) => await bucket.head("server/files/" + m.hash) ? null : name))).filter(Boolean);
+    if (missing.length) return Response.json({ missing }, { status: 409 });
+    const version = (await sha256(new TextEncoder().encode(text))).slice(0, 32);
+    await bucket.put(`server/${version}.json`, text);
+    await publicRelay(env).setServer(version);
+    return Response.json({ version });
+  }
+
+  // For the Worker's supervisors and route (durable-runtime.js)
+  let cached = { at: 0, version: null };
+  const server = config.server && {
+    version: env => publicRelay(env).serverVersion(),
+    register: (env, binding, id) => publicRelay(env).register(binding, id),
+    async current(env) {  // (the route's: at most a few seconds old)
+      if (Date.now() - cached.at > 3000) cached = { at: Date.now(), version: await publicRelay(env).serverVersion() };
+      return cached.version;
+    },
+    worker: (env, version) => env[config.server.loader].get("fut-server:" + version, async () => {
+      const bucket = bucketOf(env), manifest = await (await bucket.get(`server/${version}.json`))?.json();
+      if (!manifest) throw new Error(`live server ${version} has no manifest`);
+      const modules = Object.fromEntries(await Promise.all(Object.entries(manifest.modules).map(async ([name, { hash, type }]) => {
+        const object = await bucket.get("server/files/" + hash);
+        if (!object) throw new Error(`live server ${version}: ${name} is missing`);
+        return [name, type === "js" ? { js: await object.text() } : { [type]: await object.arrayBuffer() }];
+      })));
+      return { compatibilityDate: manifest.compatibilityDate ?? config.server.compatibilityDate, compatibilityFlags: manifest.compatibilityFlags ?? [],
+        mainModule: manifest.main, modules };
+    }),
+  };
+  return { Durable: LiveSource, fetch, server };
 }

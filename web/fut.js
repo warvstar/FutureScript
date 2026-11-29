@@ -30,6 +30,8 @@
 //   seed: the seed that picks how a program's isolates take turns (they share the one thread; default 1)
 //   serve: bool -- run(file, true) keeps going after the program finishes: events call the fut functions it gave
 //     JavaScript (a page std/ui built), and edits reload it, until the page closes
+//   fallback: () => bool -- run()'s first compile failed: true if read() now gives other files to try once (a page
+//     whose live sources need a newer compiler goes back to its deployed ones)
 //   threads: (fut-mt.wasm, the threads build) {start(thread)}: start a worker that runs createFut({...options,
 //     thread}) with this thread's {module, memory, tid, arg} (web/thread.mjs). Without it, fut-mt.wasm runs every
 //     isolate on this thread, seeded.
@@ -1136,7 +1138,9 @@ export async function createFut(opts) {
     async run(file, watch) {  // exit status
       path = file;
       try {
-        let c = await load(false), loaded = !!c, st = loaded ? await start(c) : 1;
+        let c = await load(false);
+        if (!c && opts.fallback?.()) c = await load(false);  // (a page's live sources don't compile here: its own)
+        let loaded = !!c, st = loaded ? await start(c) : 1;
         for (;;) {
           while (st && watch) {  // after an error: wait for a fix, patch it in, rerun main()
             write(2, "[fut] waiting for changes...\n"), await waitChange();

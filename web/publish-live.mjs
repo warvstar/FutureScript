@@ -3,11 +3,28 @@
 // edits, for pages without a compiler (web/live-patch-client.mjs, /live/patches). heapMB: theirs (32). tier: tier 2
 // on (the pages' too): a function a page says is hot gets its tier 2 compiled here, once, into the chain. A chain
 // starts with the publisher, and again once its patches pass chainLimit bytes (a page that joins replays them).
+// server: the program's live server too (live-source-worker.mjs): on each save, build it and publish it when it
+// changed (liveServerPublisher, below).
 import { watch } from "node:fs";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { changes, isSource } from "./source-delta.mjs";
 import { patchCompiler, sourceCompiler } from "./source-compiler.mjs";
+import { writeServerProgram } from "./worker-site.mjs";
 
-export async function publishLiveSources({ root, entry, token, url, patches = false, heapMB = 32, tier = false, chainLimit = 8 << 20 }) {
+export async function publishLiveSources({ root, entry, token, url, patches = false, heapMB = 32, tier = false, chainLimit = 8 << 20, server }) {
+  const live = server && liveServerPublisher({ root, token, url, server });
+  if (live) {
+    watch(root, { recursive: true }, (_event, path) => {
+      if (!path || path.endsWith(".fut") && !path.split("/").some(p => p.startsWith(".") || p === "dist" || p === "node_modules")) live.changed();
+    });
+    live.changed();
+  }
   if (patches) return publishLivePatches({ root, entry, token, url, heapMB, tier, chainLimit });
   let socket, revision, sent, latest;
   // Bound unacknowledged saves. If the link backs up, diff the newest good
@@ -176,4 +193,67 @@ async function publishLivePatches({ root, entry, token, url, heapMB, tier, chain
   });
   connect();
   await refresh();
+}
+
+// A live server's publisher. server: {main (the program's fut file, under root), args (web/worker.mjs build's, as
+// for the deployed Worker: --library dispatch ...), program (the Worker's descriptor: objects, handler,
+// requestActions), compatibilityDate}. Each build is a library bundle with the live server's entry (program.js); the
+// files the relay lacks go up by content, then the manifest, which makes it the current version. A build that
+// doesn't compile, or doesn't change, publishes nothing. changed(): build again (after this one, if one is running).
+export function liveServerPublisher({ root, token, url, server, log = console.error }) {
+  const base = url.replace(/^ws/, "http").replace(/\/live\/publish$/, "");
+  const worker = fileURLToPath(new URL("worker.mjs", import.meta.url));
+  const headers = { Authorization: "Bearer " + token };
+  const uploaded = new Set();
+  let last = null, running = null, again = false;
+  async function build() {
+    const out = await mkdtemp(join(tmpdir(), "fut-live-server-"));
+    try {
+      await promisify(execFile)(process.execPath, [worker, "build", ...(server.args ?? []), "--root", root, join(root, server.main), out]);
+      writeServerProgram(out, server.program);
+      const modules = {}, files = new Map();
+      for (const f of (await readdir(out, { recursive: true })).sort()) {
+        const type = f.endsWith(".js") ? "js" : f.endsWith(".wasm") ? "wasm" : f.endsWith(".bin") ? "data" : null;
+        if (!type) continue;
+        const bytes = await readFile(join(out, f)), hash = createHash("sha256").update(bytes).digest("hex");
+        modules[f.split(sep).join("/")] = { hash, type }, files.set(hash, bytes);
+      }
+      return { manifest: { main: "program.js", compatibilityDate: server.compatibilityDate, modules }, files };
+    } finally { await rm(out, { recursive: true, force: true }); }
+  }
+  async function request(path, init) {
+    const r = await fetch(base + path, { ...init, headers: { ...headers, ...init?.headers } });
+    if (!r.ok && !(init?.method === "HEAD" && r.status === 404)) throw new Error(`${init?.method ?? "GET"} ${path}: ${r.status} ${await r.text()}`);
+    return r;
+  }
+  async function publish() {
+    let built;
+    try { built = await build(); } catch (e) {
+      return log("Waiting for a valid server save: " + (e.stderr || e.message).trim());
+    }
+    const text = JSON.stringify(built.manifest);
+    if (text === last) return;
+    for (const [hash, bytes] of built.files) {
+      if (uploaded.has(hash)) continue;
+      if ((await request("/live/server/files/" + hash, { method: "HEAD" })).status === 404)
+        await request("/live/server/files/" + hash, { method: "PUT", body: bytes });
+      uploaded.add(hash);
+    }
+    const { version } = await (await request("/live/server", { method: "POST", body: text, headers: { "Content-Type": "application/json" } })).json();
+    last = text;
+    log(`${new Date().toISOString()} live server ${version}`);
+    return version;
+  }
+  function changed() {
+    if (running) return void (again = true);
+    running = (async () => {
+      do {
+        again = false;
+        try { await publish(); } catch (e) { log("Live server: " + e.message); }
+      } while (again);
+      running = null;
+    })();
+    return running;
+  }
+  return { changed, publish };
 }

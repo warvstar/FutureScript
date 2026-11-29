@@ -132,11 +132,18 @@ export async function runWindowSite({version, main, client, follow, sources: sou
     WebAssembly.compileStreaming(fetch(wasmURL)).catch(async () => WebAssembly.compile(await (await fetch(wasmURL)).arrayBuffer())),
   ]);
   let sources = {...files};
+  const deployed = {...files};  // (the live sources follow from these; if they don't compile with this page's compiler, these run)
   const fut = await createFut({
     ...host, wasm,
     problem(text) { problem.textContent = text || ""; problem.hidden = !text; },
     read(path) { const value = get(path); return value == null ? null : enc.encode(value); },
     save: put, importModule: p => load("." + p),
+    fallback() {
+      if (!follow || Object.keys(deployed).every(p => sources[p] === deployed[p]) && Object.keys(sources).every(p => p in deployed)) return false;
+      console.warn("The live sources don't compile with this page's compiler: running the deployed ones until a live edit does");
+      sources = {...deployed};
+      return true;
+    },
   });
   let running = false;
   if (follow) {
