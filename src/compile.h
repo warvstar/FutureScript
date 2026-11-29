@@ -177,6 +177,8 @@ struct GpuInfo {  // name: as fut calls it. decls: each struct, const and fn of 
   std::string varyings;                   // a vertex entry's result, or a fragment entry's input: the struct's name
   int size = 1;                           // a compute entry's workgroup: how many invocations
   std::vector<std::string> attributes;    // a vertex entry's vertex buffer: each value's format (float32x3, uint32, ...)
+  std::vector<std::string> consts;        // an entry point's const parameters, unbound: wgslFor(f, {name: value}) binds them
+  std::shared_ptr<const gpu::Unit> emitted;  // what wgsl is made from: unit with its fns specialized for their consts (null: unit)
 };
 // fail(file, p, line, message) reports what the GPU can't do, and does not return (a compile error)
 struct GpuFile;

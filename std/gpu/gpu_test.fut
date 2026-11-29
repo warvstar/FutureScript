@@ -379,6 +379,34 @@ test "packed resources: gpuPack's bytes, set on the GPU as on the CPU" {
   expect gpuUnpack(stir, "Cells.cells", back)[4].n == (0xfffffff4 * 3 + 4) % 0x100000000
 }
 
+// Const parameters: each set of values its own pipeline, without the resources the values rule out
+type Out = {vals: storage<list<num>>}
+type Extra = {bias: storage<list<num>>}
+gpu compute(4) fn fill(c: ComputeIn, o: Out, e: Extra, add: const<bool>, k: const<u32>) {
+  if c.x >= o.vals.len() { return }
+  var v: num = c.x * (k + 1)
+  if add { o.vals[c.x] = v + e.bias[c.x] } else { o.vals[c.x] = v * 0.5 }
+}
+
+test "const parameters: a pipeline for each set of values, as the CPU runs them" {
+  var bias = f32s(6)
+  for i in 0..6 { bias[i] = i * i }
+  for add in [false, true] {
+    var out = g.storage(f32s(6))
+    var groups = [g.group({vals: out})]
+    if add { groups.push(g.group({bias: g.storage(bias)})) }
+    var k = g.compute({entry: fill, consts: {add: add, k: 2}, groups: groups})
+    g.run(k, 6)
+    var cpu = {vals: f32s(6)}
+    for i in 0..8 { fill({x: i, y: 0, z: 0, local: i % 4}, cpu, {bias: bias}, add, 2) }
+    var back = out.read(nil)
+    for i in 0..6 { expect back[i] == cpu.vals[i] }
+    expect back[5] == (add ? 15 + 25 : 7.5)
+  }
+  expect wgslFor(fill, {add: false, k: 2}).groups.len() == 1 && wgslFor(fill, {add: true, k: 2}).groups.len() == 2
+  expect err(fn() { g.compute({entry: fill}) }).has("fill takes const add, k")
+}
+
 test "map and paint say what is wrong with a gpu fn's shape or args" {
   expect err(fn() { g.map(bands, f32s(4), []) }).has("bands takes and returns num, vec2f or vec4f")
   expect err(fn() { g.map(scale, f32s(4), [1]) }).has("scale takes 2 args after its first parameter, got 1")

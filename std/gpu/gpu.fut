@@ -291,7 +291,7 @@ pub class Gpu {
   fn uniformOf(data: f32s | u32s | i32s | u8s): Uniform { return Uniform(self, data, 4) }
   // {shader: wgsl, entry: "main", bind: [buffers, in binding order], size: its @workgroup_size (64)}; or entry: a
   // gpu compute fn, whose WGSL comes along (after shader's, if given) and whose workgroup is its own, and groups: a
-  // g.group for each group it takes, in order
+  // g.group for each group it takes, in order, and consts: its const parameters' values ({name: value}, wgslFor's)
   fn compute(o: map): Pipeline {
     var p = Pipeline()
     p.g = self
@@ -300,7 +300,7 @@ pub class Gpu {
     var entry = o.entry || "main"
     var layouts = ""
     if typeOf(o.entry) == "function" {
-      var info = stageOf(o.entry, "compute", "compute pipeline: entry")
+      var info = stageOf(o.consts == nil ? wgsl(o.entry) : wgslFor(o.entry, o.consts), "compute", "compute pipeline: entry")
       src = (o.shader || "") + info.wgsl
       entry = info.main
       p.size = info.size
@@ -316,7 +316,8 @@ pub class Gpu {
   //  depth: true (test z from 0 to 1), blend: true (source-over, straight alpha)}; or vertex: a gpu vertex fn and
   //  fragment: a gpu fragment fn, whose WGSL comes along (after shader's, if given), and groups: a g.group for each
   //  group they take (the vertex fn's, then the fragment fn's others); a vertex fn taking a struct of numbers and
-  //  vectors gets each vertex's from the buffer draw() is given, packed tight in its fields' order
+  //  vectors gets each vertex's from the buffer draw() is given, packed tight in its fields' order; consts: their const
+  //  parameters' values ({name: value}: each takes those it has; wgslFor's)
   fn render(o: map): Pipeline {
     var tops = {triangles: 0, points: 1, lines: 2, strip: 3, linestrip: 4}
     var top = o.draw || "triangles"
@@ -329,10 +330,12 @@ pub class Gpu {
     var fs = o.fragment || "fs"
     var layouts = ""
     if typeOf(o.vertex) == "function" || typeOf(o.fragment) == "function" {
-      var v = stageOf(o.vertex, "vertex", "render pipeline: vertex")
-      var f = stageOf(o.fragment, "fragment", "render pipeline: fragment")
+      isFn(o.vertex, "vertex", "render pipeline: vertex")
+      isFn(o.fragment, "fragment", "render pipeline: fragment")
+      var both = o.consts == nil ? wgsl([o.vertex, o.fragment]) : wgslFor([o.vertex, o.fragment], o.consts)
+      var v = stageOf(both.fns[0], "vertex", "render pipeline: vertex")
+      var f = stageOf(both.fns[1], "fragment", "render pipeline: fragment")
       if f.varyings != "" && f.varyings != v.varyings { throw "gpu render pipeline: {f.name} takes {f.varyings}, and {v.name} returns {v.varyings}" }
-      var both = wgsl([o.vertex, o.fragment])
       src = (o.shader || "") + both.wgsl
       vs = v.main
       fs = f.main
@@ -474,10 +477,11 @@ class Kernel {
   }
 }
 
-// wgsl(f) of an entry point of the stage a pipeline wants
-fn stageOf(f, stage, what) {
+fn isFn(f, stage, what) {
   if typeOf(f) != "function" { throw "gpu {what} is a gpu {stage} fn, got {typeOf(f)}" }
-  var info = wgsl(f)
+}
+// info, wgsl(f) of an entry point, of the stage a pipeline wants
+fn stageOf(info, stage, what) {
   if info.stage != stage { throw "gpu {what}: {info.name} is {info.stage == nil ? "a plain gpu fn" : "a gpu " + info.stage + " fn"}, not a gpu {stage} fn" }
   return info
 }

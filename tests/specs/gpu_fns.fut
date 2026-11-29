@@ -541,6 +541,61 @@ test "packed resources: the bytes a GPU reads, laid out as WGSL lays them out, r
   expect err(fn() { gpuPack(padSum, "Pads.one", {b: 1}) }).has("Pad, which has a field a")
 }
 
+// Const parameters: const<T> (a bool, u32, i32 or num) is fixed when the shader is made. On the CPU it is a plain
+// parameter; wgslFor(f, {name: value}) makes f's WGSL for those values: a copy of each fn for each set it is given,
+// what they rule out (an if's branch, a ?:'s side, a match's other arms) dropped, and with it the resources only that used.
+type Shade = {tint: uniform<vec4f>}
+type Cache = {parts: storage<list<vec4f>>}
+gpu fn tone(c: vec4f, mode: const<u32>, gain: const<num>): vec4f {
+  var r = vec4f(1)
+  match mode {
+    0 { r = c * gain }
+    1 { r = c.zyxw }
+    else { r = c + gain }
+  }
+  return r
+}
+type Fx = {position: vec4f, k: num}
+gpu vertex fn fxVs(v: VertexIn, ca: Cache, cached: const<bool>): Fx {
+  var p = vec4f(0)
+  if cached { p = ca.parts[v.index] } else if v.index > 2 { p = vec4f(1) }
+  return {position: p, k: cached ? 1 : 0}
+}
+gpu fragment fn fxFs(o: Fx, s: Shade, lit: const<bool>, mode: const<u32>): vec4f {
+  var c = vec4f(o.k)
+  if lit && mode < 2 { c = s.tint.x * tone(c, mode, 2) }
+  return tone(c, mode + 1, 0.5)
+}
+gpu fn twice(x: num): num { return tone(vec4f(x), 0, 2).x }
+
+test "const parameters: plain ones on the CPU, each set of values its own WGSL" {
+  var shade = {tint: vec4f(3)}
+  expect fxFs({position: vec4f(0), k: 1}, shade, true, 0) == vec4f(6) * 1 && fxFs({position: vec4f(0), k: 1}, shade, false, 1) == vec4f(1.5)
+  expect fxVs({index: 0, instance: 0}, {parts: [vec4f(7)]}, true) == {position: vec4f(7), k: 1} && twice(3) == 6
+  var on = wgslFor(fxFs, {lit: true, mode: 0})
+  expect on.main == "gpu_fns_fxFs__t_0_main" && on.groups == [{name: "Shade", resources: [{name: "tint", type: "uniform"}]}]
+  expect on.wgsl.has("fn gpu_fns_tone__0_x40000000(p_c: vec4f) -> vec4f \{\n  var l_c = p_c;\n  var l_mode: u32 = 0u;\n  var l_gain: f32 = 2.0;\n  var l_r: vec4f = vec4f(1.0);\n  \{\n    l_r = (l_c * l_gain);\n  }\n  return l_r;\n}")
+  expect on.wgsl.has("fn gpu_fns_tone__1_x3f000000(") && on.wgsl.has("  if (true) \{") == false
+  expect on.wgsl.has("  \{\n    l_c = (Shade_tint.x * gpu_fns_tone__0_x40000000(l_c));\n  }\n  return gpu_fns_tone__1_x3f000000(l_c);")
+  var off = wgslFor([fxVs, fxFs], {lit: false, mode: 2, cached: false})
+  expect off.groups == [] && !off.wgsl.has("Shade_tint") && !off.wgsl.has("Cache_parts") && off.wgsl.has("if ((l_v.index > 2u)) \{")
+  expect off.wgsl.has("fn gpu_fns_fxVs__f_main(") && off.wgsl.has("return Fx(l_p, 0.0);")
+  var cached = wgslFor(fxVs, {cached: true})
+  expect cached.groups == [{name: "Cache", resources: [{name: "parts", type: "read-only-storage"}]}] && cached.wgsl.has("  \{\n    l_p = Cache_parts[l_v.index];\n  }\n")
+  expect wgslFor(fxFs, {mode: 0, lit: true}).wgsl == on.wgsl && wgsl(twice).wgsl.has("fn gpu_fns_twice(p_x: f32) -> f32 \{\n  var l_x = p_x;\n  return gpu_fns_tone__0_x40000000(vec4f(l_x)).x;")
+  expect wgsl(tone).wgsl.has("fn gpu_fns_tone(p_c: vec4f, p_mode: u32, p_gain: f32) -> vec4f")
+  expect err(fn() { wgsl(fxFs) }).has("fxFs takes const lit, mode: wgslFor(fxFs, \{lit: ...}) makes its WGSL for their values")
+  expect err(fn() { wgslFor(fxFs, {lit: true}) }).has("fxFs takes const mode: give its value (mode: ...)")
+  expect err(fn() { wgslFor(fxFs, {lit: true, mode: -1}) }).has("fxFs's mode is a u32, a whole number from 0 to 2^32 - 1, got -1")
+  expect err(fn() { wgslFor(fxFs, {lit: 1, mode: 0}) }).has("fxFs's lit is a bool, got number")
+  expect err(fn() { wgslFor(fxFs, {lit: true, mode: 0, more: 1}) }).has("none of these gpu fns takes const more")
+  var bad = fn(src) { return compileErr(src) }
+  expect bad("gpu fn f(k: const<vec2f>): num \{ return 1 }").has("a const parameter is a bool, u32, i32 or num, not vec2f")
+  expect bad("gpu fn f(k: const<u32>): u32 \{ k = 2 return k }").has("k is const: its value is fixed when the shader is made")
+  expect bad("gpu fn f(k: const<u32>): u32 \{ return k }\ngpu fn g(x: u32): u32 \{ return f(x) }").has("f's k is const: pass a value known when the shader is made")
+  expect bad("gpu fn f(k: const<num>): num \{ return k }\ngpu fn g(x: const<num>): num \{ return f(x / 2) }").has("f's k is const")
+}
+
 // v[i] = e sets a local vector's component by index (on the CPU, v becomes a copy with it changed).
 gpu fn corner(face: u32, k: u32): vec3f {
   var axis = face >> 1

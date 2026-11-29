@@ -86,6 +86,8 @@ struct Fn {
   int size[3] = {1, 1, 1};        // a compute entry's workgroup
   std::vector<std::string> params;  // the parameters' names, as written
   std::vector<int> types;           // and their types (also its first slots)
+  std::vector<uint8_t> consts;      // each parameter: 1 if const<T>, its value fixed when the shader is made
+  std::vector<double> bound;        // a specialization's (wgsl.cpp): each const parameter's value; empty: none bound
   int result = VOID;
   int body = -1;  // a BLOCK
   std::vector<Slot> slots;

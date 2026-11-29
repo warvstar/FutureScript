@@ -631,7 +631,7 @@ struct Compiler : Gen, Namespaces {
     return {typeIntern(key, d), text};
   }
   static bool gpuWrapper(const std::string& n) {
-    for (const char* w : {"uniform", "storage", "linear", "flat", "perspective", "centroid", "sample", "invariant"}) if (n == w) return true;
+    for (const char* w : {"uniform", "storage", "const", "linear", "flat", "perspective", "centroid", "sample", "invariant"}) if (n == w) return true;
     return false;
   }
   void closeAngle() {  // the '>' ending list<...> or map<...>; in list<list<num>>, '>>' is two of them
@@ -708,7 +708,7 @@ struct Compiler : Gen, Namespaces {
         ty.code = typeIntern(std::string(list ? "L" : "M") + codeKey(d.key) + "," + codeKey(d.elem), d);
       } else if (!ty.code && gpuWrapper(symName(prev.sym)) && at('<') && !cur.nl && !findGlobal(prev.sym)) {
         // uniform<T>, storage<T>: a gpu group's resource, on the CPU a T or the bytes the GPU reads (f32s u32s i32s u8s);
-        // linear<T> ...: how a value passes between stages, on the CPU a T
+        // linear<T> ...: how a value passes between stages; const<T>: a gpu fn parameter fixed when its shader is made; on the CPU a T
         bool res = symName(prev.sym) == "uniform" || symName(prev.sym) == "storage";
         next();
         ty.code = type().code;
