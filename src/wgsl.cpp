@@ -67,7 +67,7 @@ std::string intLit(double n, int ty) { return ty == I32 ? i32Lit(n) : u32Lit(n);
 // fut's % takes the sign of the divisor; WGSL's on i32s, the dividend's
 const char* const IMOD = "fn fut_imod(a: i32, b: i32) -> i32 {\n  let r = a % b;\n  return select(r, r + b, r != 0i && ((r < 0i) != (b < 0i)));\n}\n";
 
-const char* const TY_NAMES[] = {"f32", "u32", "bool", "vec2f", "vec3f", "vec4f", "mat2x2f", "mat3x3f", "mat4x4f", "f32", "a table", "nothing", "i32", "texture_2d<f32>", "sampler"};
+const char* const TY_NAMES[] = {"f32", "u32", "bool", "vec2f", "vec3f", "vec4f", "mat2x2f", "mat3x3f", "mat4x4f", "f32", "a table", "nothing", "i32", "texture_2d<f32>", "sampler", "a table of textures"};
 
 // A gpu var as its translation reads it: its place among the unit's tables, and its shape (no dims: a number).
 struct TableRef { std::string name; int index = 0, elem = F32; std::vector<uint32_t> dims; };
@@ -568,6 +568,7 @@ struct Tr {
   std::string resourceUse(int x) {
     const Node& n = sh.u.nodes[x];
     std::string what = n.op == FIELD ? n.s : "it";
+    if (n.ty == TEXTURES) return what + " is a table of textures: a gpu fn reads one by its index with its methods (" + what + "[i].sample(s, uv), ...), and doesn't copy it";
     return n.ty == TEXTURE ? what + " is a texture: a gpu fn reads it with its methods (" + what + ".sample(s, uv), " + what + ".load(x, y, level), ...), and doesn't copy it"
                            : what + " is a sampler: a texture's sample methods take it (t.sample(" + what + ", uv)), and nothing else does";
   }
@@ -806,13 +807,18 @@ struct Tr {
     for (;;) {
       if (at('[') && !cur.nl) {
         Tok bt = cur;
-        if (v.t != TABLE && !isVec(v.t) && !isMat(v.t) && !isArray(v.t))
+        if (v.t != TABLE && v.t != TEXTURES && !isVec(v.t) && !isMat(v.t) && !isArray(v.t))
           fail(bt, "a gpu fn indexes its gpu vars, lists, vectors and matrices, not " + tyName(v.t));
         next();
         Tok it = cur;
         E i = expr();
         expect(']');
         int ix = to(i, U32, it);
+        if (v.t == TEXTURES) {  // a table's texture: its index, a u32
+          if (!at('.')) fail(bt, "a table's texture is read with its methods: " + sh.u.nodes[v.x].s + "[i].sample(s, uv), [i].load(x, y, level), ...");
+          v = {mk(INDEX, TEXTURE, {v.x, ix}), TEXTURE};
+          continue;
+        }
         if (v.t == TABLE) {
           int ty = v.depth + 1 == v.tab->dims.size() ? v.tab->elem : TABLE;
           v.x = mk(INDEX, ty, {v.x, ix});
@@ -1293,10 +1299,39 @@ struct Tr {
       for (auto& [n, _] : st.fields) if (n == symName(s)) fail(f, symName(s) + " is listed twice");
       expect(':');
       bool image = at(T_ID) && (symName(cur.sym) == "texture2d" || symName(cur.sym) == "sampler");
-      bool res = image || (at(T_ID) && (symName(cur.sym) == "uniform" || symName(cur.sym) == "storage") && peek().t == '<');
+      bool table = at(T_ID) && symName(cur.sym) == "table" && peek().t == '<';
+      bool res = image || table || (at(T_ID) && (symName(cur.sym) == "uniform" || symName(cur.sym) == "storage") && peek().t == '<');
       if (st.fields.empty()) first = f;
       else if (res != !group.bindings.empty())
-        fail(res ? f : first, "a type is a struct of values or a group of resources (uniform<T>, storage<T>, texture2d, sampler): " + st.name + " has both");
+        fail(res ? f : first, "a type is a struct of values or a group of resources (uniform<T>, storage<T>, texture2d, sampler, table<texture2d, n>): " + st.name + " has both");
+      if (table) {  // table<texture2d, n>, table<texture2d<unfilterable>, n>: n textures, read by index
+        Binding b;
+        next(), next();
+        Tok tt = cur;
+        if (!at(T_ID) || symName(cur.sym) != "texture2d") fail(tt, "a table holds textures: table<texture2d, n> or table<texture2d<unfilterable>, n>");
+        next();
+        b.name = symName(s), b.ty = TEXTURES, b.space = TABLE_FLOAT;
+        if (at('<') && !cur.nl) {
+          next();
+          if (!at(T_ID) || symName(cur.sym) != "unfilterable") fail(cur, "a table's textures are texture2d, or texture2d<unfilterable>");
+          next();
+          if (at(T_SHR)) fail(cur, "a table has a size: table<texture2d<unfilterable>, n>");
+          expect('>');
+          b.space = TABLE_UNFILTERABLE;
+        }
+        if (!accept(',') || !at(T_NUM) || !whole(cur.n) || cur.n < 1 || cur.n > 1024)
+          fail(cur, "a table has a size, the most textures it holds, from 1 to 1024: table<texture2d, 16>");
+        b.n = (uint32_t)cur.n;
+        next();
+        closeAngle();
+        for (auto& o : group.bindings)
+          if (o.ty == TEXTURES) fail(f, "a group has one table of textures (a pipeline's is the device's one table): " + st.name + " has " + o.name);
+        b.id = st.name + "_" + b.name;
+        group.bindings.push_back(b);
+        st.fields.push_back({b.name, b.ty});
+        accept(',');
+        continue;
+      }
       if (image) {  // texture2d, texture2d<unfilterable>; sampler, sampler<nonfiltering>
         Binding b;
         bool tex = symName(cur.sym) == "texture2d";
@@ -1479,6 +1514,17 @@ int GpuCtx::strukt(Key k, const GpuFile& at, const Tok& from) {
 }
 
 // ---- WGSL, from a unit ----
+// a texture method on a table's texture, as its helper has it: its name, and a sample's sampler (sample Pics_smooth: the
+// helper fut_table_sample__Pics_smooth(i, uv), the sampler the module's, as Dawn's resource tables want it)
+std::string tableOp(const Unit& u, const Node& n) {
+  static const char* const ops[] = {"sample", "sampleLevel", "sampleBias", "sampleGrad", "load", "width", "levels"};
+  std::string op = n.a == B_TSIZE && n.b ? "height" : ops[n.a - B_TSAMPLE];
+  if (n.a <= B_TSAMPLE_GRAD) {
+    const Node& sm = u.nodes[u.kid(n, 1)];
+    op += " " + u.groups[u.nodes[u.kid(sm, 0)].ty - GROUP].bindings[sm.a].id;
+  }
+  return op;
+}
 struct Wgsl {
   const Unit& u;
   std::string out;
@@ -1523,6 +1569,13 @@ struct Wgsl {
         return n.s + "(" + s + ")";
       }
       case BUILTIN:
+        if (isTextureOp(n.a) && at(u.kid(n, 0)).op == INDEX) {  // a table's texture: std/gpu's helper for the device's tables
+          std::string op = tableOp(u, n);
+          if (size_t sp = op.find(' '); sp != std::string::npos) op.replace(sp, 1, "__");
+          std::string s = "fut_table_" + op + "(" + ex(u.kid(at(u.kid(n, 0)), 1));
+          for (int i = n.a <= B_TSAMPLE_GRAD ? 2 : 1; i < n.nk; i++) s += ", " + k(i);  // (its sampler in its name)
+          return s + ")";
+        }
         if (n.a == B_LENGTH) return "arrayLength(&" + k(0) + ")";
         if (n.a == B_TLOAD) return "textureLoad(" + k(0) + ", vec2u(" + k(1) + ", " + k(2) + "), " + k(3) + ")";
         if (n.a == B_TSIZE) return "textureDimensions(" + k(0) + ", " + k(1) + ")." + (n.b ? "y" : "x");
@@ -1774,7 +1827,7 @@ std::string bindGroups(const std::vector<const Unit*>& us, std::vector<Bound>& o
       if (!b) {
         out.push_back({g.name});
         b = &out.back();
-        for (auto& r : g.bindings) b->res.push_back({r.name, r.id, tyName(*u, r.ty), r.space, false, ""});
+        for (auto& r : g.bindings) b->res.push_back({r.name, r.id, tyName(*u, r.ty), r.space, false, "", "", r.n});
       }
       if (b->res.size() != g.bindings.size()) { err = "two groups named " + g.name + " differ: rename one"; return ""; }
       for (size_t i = 0; i < g.bindings.size(); i++) {
@@ -1787,16 +1840,23 @@ std::string bindGroups(const std::vector<const Unit*>& us, std::vector<Bound>& o
       }
     }
   }
-  std::string s;
+  std::string s, table;
+  for (auto& g : out)
+    for (auto& r : g.res)
+      if (r.space == TABLE_FLOAT || r.space == TABLE_UNFILTERABLE) {
+        if (!table.empty()) { err = "a pipeline's fns read one table of textures (the device's one resource table), and these read " + table + " and " + g.name + "." + r.name; return ""; }
+        table = g.name + "." + r.name;
+      }
   for (size_t gi = 0; gi < out.size(); gi++)
-    for (size_t bi = 0; bi < out[gi].res.size(); bi++) {
+    for (size_t bi = 0, at = 0; bi < out[gi].res.size(); bi++) {
       auto& r = out[gi].res[bi];
+      if (r.space == TABLE_FLOAT || r.space == TABLE_UNFILTERABLE) continue;  // (no binding: std/gpu's helpers read it)
       if (r.written && !r.vertex.empty()) {
         err = out[gi].name + "." + r.name + ": " + r.setter + " sets it, and " + r.vertex + ", a vertex fn, reads it: a vertex fn reads only storage nothing in its pipeline sets (WebGPU's rule)";
         return "";
       }
       std::string space = r.space == UNIFORM ? "<uniform>" : r.space == STORAGE ? r.written ? "<storage, read_write>" : "<storage, read>" : "";
-      s += "@group(" + std::to_string(gi) + ") @binding(" + std::to_string(bi) + ") var" + space + " " + r.id + ": " + r.type + ";\n";
+      s += "@group(" + std::to_string(gi) + ") @binding(" + std::to_string(at++) + ") var" + space + " " + r.id + ": " + r.type + ";\n";
     }
   return s;
 }
@@ -2037,6 +2097,10 @@ void emit(const Unit& u, GpuInfo& r, bool open) {
     all += s + "\n", r.decls.push_back({f.entry, s}), r.where.push_back({f.entry, w.srcs});
     sources(allAt, s + "\n", &w.srcs);
   }
+  for (auto& n : u.nodes)  // what its fns call on a table's textures
+    if (n.op == BUILTIN && isTextureOp(n.a) && u.nodes[u.kid(n, 0)].op == INDEX && std::find(r.tableOps.begin(), r.tableOps.end(), tableOp(u, n)) == r.tableOps.end())
+      r.tableOps.push_back(tableOp(u, n));
+  std::sort(r.tableOps.begin(), r.tableOps.end());
   if (top.stage) {
     auto eps = entryPoint(u, top, r);
     if (open) {
@@ -2126,7 +2190,7 @@ static void unitState(StateIO& io, std::shared_ptr<const gpu::Unit>& p) {
   io.each(u.arrays, [&](gpu::Array& a) { io.raw(a.elem), io.raw(a.n), io.str(a.name); });
   io.each(u.groups, [&](gpu::Group& g) {
     io.str(g.name);
-    io.each(g.bindings, [&](gpu::Binding& b) { io.str(b.name), io.str(b.id), io.raw(b.space), io.raw(b.ty), io.raw(b.written), io.raw(b.used); });
+    io.each(g.bindings, [&](gpu::Binding& b) { io.str(b.name), io.str(b.id), io.raw(b.space), io.raw(b.ty), io.raw(b.written), io.raw(b.used), io.raw(b.n); });
   });
   io.each(u.tables, [&](gpu::Table& t) { io.str(t.name), io.str(t.id), io.raw(t.elem), io.pods(t.dims), io.pods(t.vals); });
   io.each(u.fns, [&](gpu::Fn& f) {
@@ -2153,7 +2217,7 @@ void gpuState(StateIO& io) {
     io.each(i.names, [&](std::string& x) { io.str(x); }), io.each(i.types, [&](std::string& x) { io.str(x); });
     io.each(i.decls, [&](auto& d) { io.str(d.first), io.str(d.second); });
     io.str(i.stage), io.str(i.main), io.str(i.varyings), io.raw(i.size), io.each(i.attributes, [&](std::string& x) { io.str(x); });
-    io.each(i.colors, [&](std::string& x) { io.str(x); }), io.str(i.immediate), io.raw(i.immediateSize);
+    io.each(i.colors, [&](std::string& x) { io.str(x); }), io.str(i.immediate), io.raw(i.immediateSize), io.each(i.tableOps, [&](std::string& x) { io.str(x); });
     io.each(i.consts, [&](std::string& x) { io.str(x); }), io.each(i.lines, [&](std::string& x) { io.str(x); });
     io.each(i.where, [&](auto& w) { io.str(w.first), io.each(w.second, [&](std::string& x) { io.str(x); }); });
     unitState(io, i.unit), unitState(io, i.emitted);
@@ -2200,8 +2264,9 @@ static V groupsValue(const std::vector<Bound>& bound) {
       keep[3] = box(m);
       rs->v().push_back(box(m));
       mapPut(m, "name", box(newStr(x.name)));
-      static const char* const kinds[] = {"uniform", "storage", "texture-float", "texture-unfilterable", "sampler-filtering", "sampler-nonfiltering"};
+      static const char* const kinds[] = {"uniform", "storage", "texture-float", "texture-unfilterable", "sampler-filtering", "sampler-nonfiltering", "table-float", "table-unfilterable"};
       mapPut(m, "type", box(newStr(x.space == gpu::STORAGE && !x.written ? "read-only-storage" : kinds[x.space])));
+      if (x.space == gpu::TABLE_FLOAT || x.space == gpu::TABLE_UNFILTERABLE) mapPut(m, "size", box((double)x.n));
     }
   }
   return box(gs);
@@ -2283,6 +2348,11 @@ static V wgslOf1(const GpuInfo& i) {
   mapPut(m, "names", box(names)), mapPut(m, "types", box(types)), mapPut(m, "lines", linesValue(i.lines));
   if (!i.stage.empty())  // an entry point's: its stage, its WGSL entry point, the struct between the stages, its workgroup
     mapPut(m, "stage", box(newStr(i.stage))), mapPut(m, "main", box(newStr(i.main))), mapPut(m, "varyings", box(newStr(i.varyings))), mapPut(m, "size", box((double)i.size));
+  if (!i.tableOps.empty()) {  // the texture methods it calls on a table's textures: fut_table_<method>, std/gpu's
+    List* ops = make<List>();
+    mapPut(m, "tableOps", box(ops));
+    for (auto& o : i.tableOps) ops->v().push_back(box(newStr(o)));
+  }
   if (!i.immediate.empty())  // its immediate<T>: T, and its size in bytes
     mapPut(m, "immediate", box(newStr(i.immediate))), mapPut(m, "immediateSize", box((double)i.immediateSize));
   if (i.stage == "fragment") {  // its colors' names, a target each ("" for a lone vec4f)

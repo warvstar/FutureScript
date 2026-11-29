@@ -790,6 +790,73 @@ test "immediates: each draw's own values, the device's or a uniform in their pla
   expect err(fn() { gpuDraw({vertex: badgeVs, fragment: badgeFs, count: 4, width: 4, height: 4, groups: [{gain: vec4f(1)}]}) }).has("badgeVs's s is an immediate<Badge>: give its value in immediates")
 }
 
+// Tables of textures: a group's table<texture2d, n>, read by index (bindless). The device's resource table where it has
+// them (gpu.open's bindless), else a group of the n textures after the pipeline's groups. Past its textures, a table
+// reads as an opaque black 1 x 1 texture, on the CPU too.
+type Album = {pics: table<texture2d, 4>, smooth: sampler}
+type Leaf = {position: vec4f, uv: vec2f}
+gpu vertex fn leafVs(v: VertexIn): Leaf {
+  var corners = [vec2f(-1, -1), vec2f(1, -1), vec2f(-1, 1), vec2f(1, 1)]
+  var c = corners[v.index]
+  return {position: vec4f(c, 0.5, 1), uv: vec2f(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5)}
+}
+gpu fragment fn leafFs(o: Leaf, a: Album, f: FragmentIn): vec4f {
+  var k: u32 = f.coord.x / 7  // 0 to 4: three textures, an empty slot, and one past the table
+  var c = a.pics[k].sample(a.smooth, o.uv)
+  return vec4f(c.x, c.y, a.pics[k].load(0, 0, 0).z, a.pics[k].width(0) / 8)
+}
+gpu fragment fn pickFs(o: Leaf, a: Album, k: immediate<u32>): vec4f { return a.pics[k].sampleLevel(a.smooth, o.uv, 0) }
+type Album2 = {pics: table<texture2d, 4>}
+gpu fragment fn twoTablesFs(o: Leaf, a: Album, b: Album2): vec4f { return a.pics[0].load(0, 0, 0) + b.pics[0].load(0, 0, 0) }
+type Rows = {pics: table<texture2d<unfilterable>, 3>}
+gpu compute(1) fn peek(c: ComputeIn, r: Rows, o: Out) { o.vals[c.x] = r.pics[c.x].load(0, 0, 0).x + r.pics[c.x].levels() }
+
+test "tables: a texture by its index, the device's resource table or a group in its place, as on the CPU" {
+  var imgs = []
+  for i in 0..3 {
+    var n = 4 + i * 2
+    var px = checker(n, n)
+    for t in 0..n * n { px[t * 4] = (px[t * 4] + i * 70) % 256 px[t * 4 + 2] = 40 + i * 90 }
+    imgs.push(gpu.image({width: n, height: n, data: px}))
+  }
+  var nearest = {filter: "nearest", address: "clamp"}
+  var pics = []
+  for bindless in [false, true] {
+    var h = gpu.open({headless: true, width: 35, height: 8, bindless: bindless}).record(true)
+    var album = h.group({pics: [h.texture(imgs[0]), h.texture(imgs[1]), h.texture(imgs[2])], smooth: h.sampler(nearest)})
+    var p = h.render({vertex: leafVs, fragment: leafFs, groups: [album], draw: "strip"})
+    expect p.table.native == h.tables && (bindless || !h.tables)  // (natively Dawn's, behind allow_unsafe_apis; none in browsers yet)
+    h.frame(0).draw(p, nil, 4)
+    var px = h.pixels()
+    expect differ(px, h.replay().colors[0].levels[0]).most == 0
+    expect px[(4 * 35 + 30) * 4] == 0 && px[(4 * 35 + 30) * 4 + 3] == 32 && px[(4 * 35 + 23) * 4 + 3] == 32  // (blank: black, 1 wide)
+    pics.push(px)
+    // and immediates beside it: its table's group, then theirs
+    for own in [true, false] {
+      var hi = gpu.open({headless: true, width: 8, height: 8, bindless: bindless, immediates: own}).record(true)
+      var q = hi.render({vertex: leafVs, fragment: pickFs, groups: [hi.group({pics: [hi.texture(imgs[0]), hi.texture(imgs[2])], smooth: hi.sampler(nearest)})], draw: "strip"})
+      var f = hi.frame(0)
+      q.immediates = 1
+      f.draw(q, nil, 4)
+      expect differ(hi.pixels(), hi.replay().colors[0].levels[0]).most == 0 && hi.pixels()[2] == 220
+      hi.record(false)
+    }
+    h.record(false)
+    // a compute pipeline's (a group, even where render pipelines have the device's table)
+    var rows = h.group({pics: [h.texture(gpu.image({width: 1, height: 1, format: "r32float", data: f32s([5])})), h.texture({width: 2, height: 2, format: "r32float", mips: 2})]})
+    var out = h.storage(f32s(3))
+    h.run(h.compute({entry: peek, groups: [rows, h.group({vals: out})]}), 3)
+    expect out.read(nil) == f32s([6, 2, 1])
+    expect err(fn() { h.render({vertex: leafVs, fragment: leafFs, groups: [h.group({pics: [h.texture(imgs[0]), 5], smooth: h.sampler(nearest)})], draw: "strip"}).binds() }).has("a group's pics[1] is a texture (g.texture), got number")
+    var five = []
+    for i in 0..5 { five.push(h.texture(imgs[0])) }
+    expect err(fn() { h.render({vertex: leafVs, fragment: leafFs, groups: [h.group({pics: five, smooth: h.sampler(nearest)})], draw: "strip"}).binds() }).has("a group's pics holds at most 4 textures, got 5")
+    expect err(fn() { h.render({vertex: leafVs, fragment: leafFs, groups: [h.group({pics: [h.texture({width: 1, height: 1, format: "r32float"})], smooth: h.sampler(nearest)})], draw: "strip"}).binds() }).has("which filter, and pics[0] is r32float")
+  }
+  expect pics[0] == pics[1]
+  expect err(fn() { wgsl([leafVs, twoTablesFs]) }).has("a pipeline's fns read one table of textures (the device's one resource table), and these read Album.pics and Album2.pics")
+}
+
 test "map and paint say what is wrong with a gpu fn's shape or args" {
   expect err(fn() { g.map(bands, f32s(4), []) }).has("bands takes and returns num, vec2f or vec4f")
   expect err(fn() { g.map(scale, f32s(4), [1]) }).has("scale takes 2 args after its first parameter, got 1")

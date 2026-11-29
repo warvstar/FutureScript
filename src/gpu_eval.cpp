@@ -704,9 +704,23 @@ struct Run {
     bool method = false;
     return fieldOf(m, intern(name), &f, &method) && !method ? f : NIL;
   }
-  Image image(const Node& t) {  // t: a group's texture
-    V v = resource(t);
-    std::string w = what(t);
+  Image image(const Node& t) {  // t: a group's texture, or a table's (an INDEX of the table)
+    V v;
+    std::string w;
+    if (t.op == INDEX) {  // a table's: past its end, or an empty slot, opaque black (as a resource table's empty slot reads)
+      const Node& tb = at(kid(t, 0));
+      V l = resource(tb);
+      W i = evalU(kid(t, 1));
+      w = what(tb) + "[" + std::to_string(i) + "]";
+      if (!is(l, K::List)) ERR("@argument %s is a table of textures: on the CPU a list of images, got %s", what(tb).c_str(), typeName(l));
+      v = i < as<List>(l)->size() ? as<List>(l)->v()[i] : NIL;
+      if (v == NIL) {
+        static uint8_t black[4] = {0, 0, 0, 255};
+        Image im;
+        im.w = im.h = 1, im.fmt = RGBA8, im.texel = 4, im.levels.push_back(black);
+        return im;
+      }
+    } else v = resource(t), w = what(t);
     if (!is(v, K::Map)) ERR("@argument %s is a texture: on the CPU an image (gpu.image({width, height, format, data})), got %s", w.c_str(), typeName(v));
     Image im;
     V wv = field(v, "width"), hv = field(v, "height"), fv = field(v, "format"), lv = field(v, "levels");

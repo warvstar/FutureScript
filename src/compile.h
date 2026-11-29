@@ -164,7 +164,7 @@ inline int gpuStageNamed(const Tok& t) {
 // A shader's resource group, as wgsl.cpp binds it: each resource's name, WGSL name, type, space (gpu::Space), whether one of
 // the shader's fns sets it (setter: which), and which vertex fn reads it, if one does.
 struct Bound {
-  struct Res { std::string name, id, type; int space; bool written; std::string vertex, setter; };
+  struct Res { std::string name, id, type; int space; bool written; std::string vertex, setter; uint32_t n = 0; };
   std::string name;
   std::vector<Res> res;
 };
@@ -180,6 +180,7 @@ struct GpuInfo {  // name: as fut calls it. decls: each struct, const and fn of 
   std::vector<std::string> colors;        // a fragment entry's colors, a target each: their names ("" for a lone vec4f)
   std::string immediate;                  // an entry point's immediate<T>: T's name ("" if none), and its size in bytes
   int immediateSize = 0;
+  std::vector<std::string> tableOps;      // the texture methods its fns call on a table's textures (sample, load, ...)
   std::vector<std::string> consts;        // an entry point's const parameters, unbound: wgslFor(f, {name: value}) binds them
   std::shared_ptr<const gpu::Unit> emitted;  // what wgsl is made from: unit with its fns specialized for their consts (null: unit)
   std::vector<std::string> lines;         // each line of wgsl: the fut source it came from ("path:line, in gpu fn f"), or ""

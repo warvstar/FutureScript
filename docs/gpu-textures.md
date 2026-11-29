@@ -4,7 +4,10 @@ Status: 2D float textures and samplers are built: `texture2d`, `texture2d<unfilt
 `sampler<nonfiltering>`; `sample`, `sampleLevel`, `sampleBias`, `sampleGrad`, `load`, and `width(level)`,
 `height(level)` and `levels()` in place of `size` until gpu fns have `vec2u`. `load` takes `x, y` as u32s for the same
 reason. Render to texture is built as `g.pass({target | targets, depth, clear | keep})` rather than `g.frame(rgb, {...})`
-(fut has no optional parameters), and a `depth32float` texture is read as a `texture2d<unfilterable>`. The rest of
+(fut has no optional parameters), and a `depth32float` texture is read as a `texture2d<unfilterable>`. Bindless is
+built as a group's `table<texture2d, n>`, indexed by a u32 (`t[i].sample(s, uv)`): the device's resource table where
+`gpu.open({bindless: true})` finds one (Dawn's, experimental, render pipelines), else a group of the n textures and a
+switch; past its textures a table reads an opaque black 1 x 1 texture, on the CPU (a list of images) as on the GPU. The rest of
 this document (integer, cube, array, 3D, depth and storage textures, comparison samplers, gather) is the design the gpu fn translator (`src/wgsl.cpp`), its CPU run (`src/gpu_eval.cpp`) and
 `std/gpu` will follow.
 
@@ -122,7 +125,4 @@ Parity tests on images report how many pixels differ and by how much, not a pass
 
 ## Later
 
-- Bindless: a `handle<texture2d>` is a u32 index into a table, so it can be stored in buffers and structs.
-  It lowers to WebGPU's resource tables where the device has them, and to a texture array where it doesn't. On the
-  CPU a handle indexes a list of images.
 - Multisampled textures (`texture2dMs`) and `loadSample` come with multisampled targets.

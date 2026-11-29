@@ -623,6 +623,36 @@ test "immediates: a var<immediate> in WGSL, a plain value on the CPU" {
   expect bad("gpu compute(1) fn f(c: ComputeIn, a: immediate<bool>) \{}").has("an immediate<T> is a number, vector or matrix, or a struct of them, not bool")
 }
 
+// Tables: a group's table<texture2d, n> holds n textures, read by index (bindless); on the CPU a list of images, an
+// index past them an opaque black 1 x 1. Its WGSL calls fut_table_<method>(index, ...), which std/gpu makes for the
+// device (wgsl's tableOps: which), a sample's sampler in the helper's name.
+type Shelf = {books: table<texture2d, 8>, nearest: sampler}
+type Spine = {position: vec4f, uv: vec2f, k: u32}
+gpu fragment fn shelfFs(o: Spine, s: Shelf): vec4f {
+  return s.books[o.k].sample(s.nearest, o.uv) + s.books[o.k + 1].load(0, 0, 0) * s.books[o.k].width(0)
+}
+gpu fn spineLevels(s: Shelf, k: u32): u32 { return s.books[k].levels() + s.books[k].height(0) }
+
+test "tables: textures by index, a list of images on the CPU, std/gpu's helpers in WGSL" {
+  var red = {width: 2, height: 1, format: "rgba8unorm", levels: [u8s([255, 0, 0, 255, 255, 0, 0, 255]), u8s([255, 0, 0, 255])]}
+  var shelf = {books: [red], nearest: {filter: "nearest"}}
+  expect shelfFs({position: vec4f(0), uv: vec2f(0.5), k: 0}, shelf) == vec4f(1, 0, 0, 3)  // red, and the blank (opaque black) past it times its width, 2
+  expect shelfFs({position: vec4f(0), uv: vec2f(0.5), k: 1}, shelf) == vec4f(0, 0, 0, 2)
+  expect spineLevels(shelf, 0) == 3 && spineLevels(shelf, 5) == 2
+  var w = wgsl(shelfFs)
+  expect w.wgsl.has("return (fut_table_sample__Shelf_nearest(l_o.k, l_o.uv) + (fut_table_load((l_o.k + 1u), 0u, 0u, 0u) * f32(fut_table_width(l_o.k, 0u))));")
+  expect w.tableOps == ["load", "sample Shelf_nearest", "width"] && w.groups == [{name: "Shelf", resources: [{name: "books", type: "table-float", size: 8}, {name: "nearest", type: "sampler-filtering"}]}]
+  expect w.wgsl.has("@group(0) @binding(0) var Shelf_nearest: sampler;")  // (the table takes no binding)
+  expect wgsl(spineLevels).tableOps == ["height", "levels"]
+  expect err(fn() { shelfFs({position: vec4f(0), uv: vec2f(0.5), k: 0}, {books: red, nearest: {}}) }).has(".books must be list, got a map")
+  var bad = fn(src) { return compileErr(src) }
+  expect bad("type T = \{t: table<sampler, 4>}\ngpu fn f(g: T): num \{ return 1 }").has("a table holds textures: table<texture2d, n> or table<texture2d<unfilterable>, n>")
+  expect bad("type T = \{t: table<texture2d>}\ngpu fn f(g: T): num \{ return 1 }").has("a table has a size, the most textures it holds, from 1 to 1024")
+  expect bad("type T = \{t: table<texture2d, 2>, u: table<texture2d, 2>}\ngpu fn f(g: T): num \{ return 1 }").has("a group has one table of textures")
+  expect bad("type T = \{t: table<texture2d, 2>}\ngpu fn f(g: T): vec4f \{ var x = g.t return vec4f(0) }").has("t is a table of textures: a gpu fn reads one by its index")
+  expect bad("type T = \{t: table<texture2d, 2>}\ngpu fn f(g: T): u32 \{ var x = g.t[0] return 0 }").has("a table's texture is read with its methods")
+}
+
 gpu fn quot(a: u32, b: u32): u32 { return a / b }
 gpu fn row(v: u32): u32 { var k: u32 = v / 36 return k }
 gpu fn squot(a: i32, b: i32): i32 { return a / b }

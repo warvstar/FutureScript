@@ -11,8 +11,9 @@ namespace gpu {
 // A value's type. WHOLE: a whole-number literal, f32 or u32 by where it goes. TABLE: a gpu var list, until indexed.
 // I32: a signed whole number. STRUCT + i: the unit's i-th struct. GROUP + i: its i-th resource group. ARRAY + i: its
 // i-th array type (a local's, or a storage buffer's, of no fixed size).
-// TEXTURE, SAMPLER: a group's texture or sampler, read with its methods (never a value).
-enum Ty : int { F32, U32, BOOL, V2, V3, V4, M2, M3, M4, WHOLE, TABLE, VOID, I32, TEXTURE, SAMPLER, STRUCT = 32, GROUP = 1 << 14, ARRAY = 1 << 16 };
+// TEXTURE, SAMPLER: a group's texture or sampler, read with its methods (never a value). TEXTURES: a group's table of
+// textures, indexed (t[i], a TEXTURE).
+enum Ty : int { F32, U32, BOOL, V2, V3, V4, M2, M3, M4, WHOLE, TABLE, VOID, I32, TEXTURE, SAMPLER, TEXTURES, STRUCT = 32, GROUP = 1 << 14, ARRAY = 1 << 16 };
 inline bool isStruct(int t) { return t >= STRUCT && t < GROUP; }
 inline bool isGroup(int t) { return t >= GROUP && t < ARRAY; }
 inline bool isArray(int t) { return t >= ARRAY; }
@@ -20,7 +21,7 @@ inline bool isVec(int t) { return t >= V2 && t <= V4; }
 inline bool isMat(int t) { return t >= M2 && t <= M4; }
 inline bool isScalar(int t) { return t == F32 || t == U32 || t == I32 || t == WHOLE; }
 inline bool isInt(int t) { return t == U32 || t == I32; }
-inline bool isResource(int t) { return t == TEXTURE || t == SAMPLER; }
+inline bool isResource(int t) { return t == TEXTURE || t == SAMPLER || t == TEXTURES; }
 inline int size(int t) { return isVec(t) ? t - V2 + 2 : t - M2 + 2; }  // a vector's components, a matrix's columns
 
 enum Op : uint8_t {
@@ -84,10 +85,12 @@ struct Node {
 struct Struct { std::string name; std::vector<std::pair<std::string, int>> fields; std::vector<std::string> attrs; };
 struct Array { int elem; uint32_t n; std::string name; };  // name: its WGSL type, array<elem, n> (n 0: array<elem>)
 // A group's resource: a uniform (one value) or storage (a value, or a list of no fixed size), named id in WGSL; or a
-// texture (ty TEXTURE: a filterable one, or unfilterable) or a sampler (ty SAMPLER: filtering, or not). written: a fn of
-// the unit sets it (then it is read_write); used: one reads or sets it.
-enum Space { UNIFORM, STORAGE, TEX_FLOAT, TEX_UNFILTERABLE, SAMPLER_FILTERING, SAMPLER_NONFILTERING };
-struct Binding { std::string name, id; int space = UNIFORM, ty = F32; bool written = false, used = false; };
+// texture (ty TEXTURE: a filterable one, or unfilterable) or a sampler (ty SAMPLER: filtering, or not); or a table of n
+// textures (ty TEXTURES), which takes no binding of its group: a pipeline's one table is the device's resource table, or
+// a group of its own after its groups (std/gpu). written: a fn of the unit sets it (then it is read_write); used: one
+// reads or sets it.
+enum Space { UNIFORM, STORAGE, TEX_FLOAT, TEX_UNFILTERABLE, SAMPLER_FILTERING, SAMPLER_NONFILTERING, TABLE_FLOAT, TABLE_UNFILTERABLE };
+struct Binding { std::string name, id; int space = UNIFORM, ty = F32; bool written = false, used = false; uint32_t n = 0; };
 struct Group { std::string name; std::vector<Binding> bindings; };
 struct Table { std::string name, id; int elem = F32; std::vector<uint32_t> dims; std::vector<double> vals; };  // id: its WGSL name
 struct Slot { std::string name; int ty; };  // a parameter or local: name is its WGSL name (l_x)

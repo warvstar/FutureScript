@@ -249,7 +249,9 @@ export function fg_error() {
   return shown;
 }
 
-export async function fg_open(w, h, headless) {
+// flags: 1 headless (a w x h picture, not the window), 2 the device's resource tables if it has them (none here)
+export async function fg_open(w, h, flags) {
+  const headless = flags & 1;
   if (headless && (w <= 0 || h <= 0 || w > 16384 || h > 16384)) return fail("fg_open: the size must be 1..16384 by 1..16384"), 0;
   if (!headless && windowCtx) return fail("the window already has a GPU context: release it first"), 0;
   const c = { headless: !!headless, w: 0, h: 0, format: "rgba8unorm", frame: false, cleared: false, clear: { r: 0, g: 0, b: 0, a: 1 } };
@@ -597,6 +599,8 @@ export function fg_features(g) {
   const c = ctx(g);
   return c?.immMax ? `immediates ${c.immMax}` : "";
 }
+// A resource table: none here (WebGPU has no resource tables yet; a table of textures is a group of them)
+export function fg_table(g, size, textures) { return fail("fg_table: this device has no resource tables"), 0; }
 // The immediates the next draws and dispatches set (each pipeline takes as many bytes as it reads), until changed
 export function fg_immediates(g, data, bytes) {
   const c = ctx(g);

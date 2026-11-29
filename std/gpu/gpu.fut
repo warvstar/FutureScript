@@ -59,6 +59,7 @@ extern gpu fn fg_texread(long, long, int, ptr, long): long
 extern gpu fn fg_sampler(long, str): long
 extern gpu fn fg_features(long): str
 extern gpu fn fg_immediates(long, ptr, long)
+extern gpu fn fg_table(long, int, str): long
 
 fn check(h, what) {
   if h == 0 || h == -1 { throw "{what}: {fg_error()}" }
@@ -334,9 +335,9 @@ pub class Group {
         } else if !isa(r, Buffer) && !isa(r, Uniform) { throw "gpu: a group's {n} is a gpu buffer (g.uniform, g.storage), got {typeOf(r)}" }
         hs += (hs == "" ? "" : " ") + "{r.h}"
       }
-      if self.res.len() != l.names.len() {
+      if self.res.len() != l.names.len() + (l.table == nil ? 0 : 1) {
         for n in self.res {
-          var known = false
+          var known = n == l.table
           for m in l.names { if m == n { known = true } }
           if !known { throw "gpu: a group for {l.name} has {l.names.join(", ")}, not {n}" }
         }
@@ -345,15 +346,48 @@ pub class Group {
     }
     return self.binds[key]
   }
+  // its table of textures for pipeline p (p.table): a draw's binds' " t<the device's resource table>", or " <a bind
+  // group of its textures>" (and the blank texture in each slot past them), group p.groups.len() of p
+  fn tableFor(p: Pipeline): str {
+    var t = p.table
+    var key = t.native ? "table" : "table {t.layout}"
+    if !self.binds.has(key) {
+      var list = self.res[t.name]
+      if typeOf(list) != "list" { throw "gpu: a group's {t.name} is a table of textures: a list of them (g.texture), got {typeOf(list)}" }
+      if list.len() > t.size { throw "gpu: a group's {t.name} holds at most {t.size} textures, got {list.len()}" }
+      var hs = ""
+      for i in 0..list.len() {
+        var x = list[i]
+        if !isa(x, Texture) { throw "gpu: a group's {t.name}[{i}] is a texture (g.texture), got {typeOf(x)}" }
+        if t.float && x.format.has("32float") { throw "gpu: a group's {t.name} holds texture2ds, which filter, and {t.name}[{i}] is {x.format}, which can't: table<texture2d<unfilterable>, n>" }
+        hs += "{x.h} "
+      }
+      if t.native { self.binds[key] = check(fg_table(self.g.h, t.size, hs), "gpu table {t.name}") }
+      else {
+        for i in list.len()..t.size + 1 { hs += "{self.g.blank().h} " }
+        self.binds[key] = check(fg_group(self.g.h, t.layout, hs), "gpu table {t.name}")
+      }
+    }
+    return t.native ? " t{self.binds[key]}" : " {self.binds[key]}"
+  }
   fn free() {
     for k in self.binds { fg_release(self.binds[k]) }
     self.binds = {}
   }
-  // its resources' values on the CPU, as g recorded them: a buffer's numbers, a texture's image, a sampler's map
+  // its resources' values on the CPU, as g recorded them: a buffer's numbers, a texture's image, a sampler's map, a
+  // table's images
   fn cpu(): map {
     var out = {}
     for n in self.res {
       var r = self.res[n]
+      if typeOf(r) == "list" {
+        out[n] = []
+        for x in r {
+          if x.cpu == nil { throw "gpu replay: the group's {n} holds a texture made before g.record(true), so the CPU hasn't its image" }
+          out[n].push(x.cpu)
+        }
+        continue
+      }
       out[n] = isa(r, Sampler) ? r.desc : r.cpu
       if out[n] == nil { throw "gpu replay: the group's {n} was made before g.record(true), so the CPU hasn't its contents" }
     }
@@ -376,6 +410,7 @@ pub class Pipeline {
   var immediate    // T's name (nil: its fns take none), the gpu fn that takes it, its size in bytes
   var immFn
   var immSize = 0
+  var table  // its table of textures: {group, name, float, size, native: the device's resource table, layout: else its group's}
   fn binds(): str { return self.bindsWith(self.bind) }
   fn bindsWith(bind: num): str {
     if self.layouts == nil { return "{bind}" }
@@ -390,6 +425,7 @@ pub class Pipeline {
       if !isa(self.groups[i], Group) { throw "gpu: a pipeline's groups are g.group(\{...})s, got {typeOf(self.groups[i])}" }
       s += (i == 0 ? "" : " ") + "{self.groups[i].bindFor(self.layouts[i])}"
     }
+    if self.table != nil { s += self.groups[self.table.group].tableFor(self) }
     return s
   }
   // the pipeline and its bind group for what f draws into: made for a pass's targets the first time they're drawn
@@ -464,6 +500,13 @@ pub class Gpu {
   var draws
   var clear = 0
   var immMax = 0  // the most bytes of immediates the device takes (0: none, so a uniform stands in for them)
+  var tables = false  // a render pipeline's table of textures is the device's resource table (gpu.open's bindless)
+  var blankTex
+  // the 1 x 1 opaque black texture in a table's empty slots, as the device's resource table's read
+  fn blank(): Texture {
+    if self.blankTex == nil { self.blankTex = Texture(self, {width: 1, height: 1, data: u8s([0, 0, 0, 255])}) }
+    return self.blankTex
+  }
   // record(true): from now on keep the contents of what it makes and the draws of each frame (into the frame, not a
   // pass's textures), so replay() can draw the frame again on the CPU (gpuDraw) to set beside g.pixels()
   fn record(on: bool): Gpu {
@@ -505,9 +548,12 @@ pub class Gpu {
     self.headless = o.headless == true
     self.width = o.width || 256
     self.height = o.height || 256
-    self.h = check(fg_open(self.width, self.height, self.headless ? 1 : 0), "gpu.open()")
+    self.h = check(fg_open(self.width, self.height, (self.headless ? 1 : 0) + (o.bindless == true ? 2 : 0)), "gpu.open()")
     var fs = fg_features(self.h).split(" ")
-    for i in 0..fs.len() - 1 { if fs[i] == "immediates" && o.immediates != false { self.immMax = parseNum(fs[i + 1]) } }
+    for i in 0..fs.len() {
+      if fs[i] == "immediates" && o.immediates != false { self.immMax = parseNum(fs[i + 1]) }
+      if fs[i] == "tables" { self.tables = true }
+    }
   }
   fn shader(wgsl: str): num {
     if !self.shaders.has(wgsl) { self.shaders[wgsl] = check(fg_shader(self.h, wgsl), "gpu shader") }
@@ -532,12 +578,14 @@ pub class Gpu {
     for gr in groups {
       var types = ""
       var names = []
+      var table = nil  // (a table takes no binding of its group: tableFor's)
       for r in gr.resources {
+        if r.type.slice(0, 6) == "table-" { table = r.name continue }
         types += (types == "" ? "" : " ") + r.type
         names.push(r.name)
       }
       if !self.layouts.has(types) { self.layouts[types] = check(fg_layout(self.h, types), "gpu layout of {gr.name}") }
-      p.layouts.push({name: gr.name, names: names, types: types.split(" "), h: self.layouts[types]})
+      p.layouts.push({name: gr.name, names: names, types: types.split(" "), h: self.layouts[types], table: table})
       hs += (hs == "" ? "" : " ") + "{self.layouts[types]}"
     }
     return hs
@@ -569,7 +617,10 @@ pub class Gpu {
       p.size = info.size
       layouts = self.layoutsOf(p, info.groups)
       p.groups = o.groups
-      var im = immediatesOf(self, p, [info], info.groups.len(), src, o.entry)
+      var tb = tableOf(self, p, info.groups, [info], src, false)
+      src = tb[0]
+      layouts += tb[1]
+      var im = immediatesOf(self, p, [info], info.groups.len() + (p.table == nil ? 0 : 1), src, o.entry)
       src = im[0]
       layouts += im[1]
     }
@@ -592,6 +643,7 @@ pub class Gpu {
     p.g = self
     var attrs = o.layout == nil ? "" : o.layout.attrs
     var src = o.shader
+    var before = o.shader  // what comes before the gpu fns' WGSL
     var vs = o.vertex || "vs"
     var fs = o.fragment || "fs"
     var layouts = ""
@@ -614,14 +666,18 @@ pub class Gpu {
       } else if o.layout != nil { throw "gpu render pipeline: {v.name} takes no vertex buffer (a struct of its vertex's values), and layout is one" }
       layouts = self.layoutsOf(p, both.groups)
       p.groups = o.groups
-      var im = immediatesOf(self, p, [v, f], both.groups.len(), src, nil)
+      var tb = tableOf(self, p, both.groups, [v, f], src, true)
+      src = tb[0]
+      layouts += tb[1]
+      if p.table != nil && p.table.native { before = TABLES + (o.shader || "") }
+      var im = immediatesOf(self, p, [v, f], both.groups.len() + (p.table == nil || p.table.native ? 0 : 1), src, nil)
       if im[2] == 1 { p.immFn = o.fragment } else if im[2] == 0 { p.immFn = o.vertex }
       src = im[0]
       layouts += im[1]
       p.colors = f.colors
       p.cpu = {vertex: o.vertex, fragment: o.fragment, consts: o.consts, depth: o.depth == true, blend: o.blend == true, draw: top}
     }
-    var shader = shaderAt(self, src, o.shader, lines)
+    var shader = shaderAt(self, src, before, lines)
     var flags = tops[top] + (o.depth == true ? 8 : 0) + (o.blend == true ? 16 : 0)
     p.made = [shader, vs, fs, attrs, flags, layouts, o.bind]
     p.h = check(fg_render(self.h, shader, vs, fs, attrs, flags, layouts), "gpu render pipeline")
@@ -839,6 +895,63 @@ fn immediatesOf(g, p: Pipeline, infos: list, ngroups: num, src: str, f): list {
   var k = src.find(decl)
   return [src.slice(0, k) + "@group({ngroups}) @binding(0) var<uniform> fut_immediate: " + src.slice(k + decl.len(), src.len()), " u{p.immSize}", at]
 }
+// A pipeline's table of textures (wgsl's groups' resource of type table-*), whose texture methods its fns call as
+// fut_table_<method>(index, ...): [its WGSL with those helpers, its layouts' "r" (the device's resource table, a render
+// pipeline's where it has them) or " <the layout of a group of its textures>" (after its groups)]
+var TABLES = "enable chromium_experimental_resource_table;\n"
+fn tableOf(g, p: Pipeline, groups: list, infos: list, src: str, render: bool): list {
+  for gi in 0..groups.len() {
+    for r in groups[gi].resources {
+      if r.type.slice(0, 6) != "table-" { continue }
+      var ops = {}
+      for info in infos { if info.tableOps != nil { for o in info.tableOps { ops[o] = true } } }
+      p.table = {group: gi, name: r.name, float: r.type == "table-float", size: r.size, native: g.tables && render}
+      if p.table.native { return [TABLES + src + tableWgsl(p.table, ops, 0), " r"] }
+      var types = ""
+      for i in 0..r.size + 1 { types += (i == 0 ? "" : " ") + (p.table.float ? "texture-float" : "texture-unfilterable") }
+      if !g.layouts.has(types) { g.layouts[types] = check(fg_layout(g.h, types), "gpu layout of table {r.name}") }
+      p.table.layout = g.layouts[types]
+      return [src + tableWgsl(p.table, ops, groups.len()), " {p.table.layout}"]
+    }
+  }
+  return [src, ""]
+}
+// the helpers a table's texture methods are (ops: wgsl's tableOps, "sample Pics_smooth": fut_table_sample__Pics_smooth,
+// reading that sampler): each reads the index's texture, from the device's resource table (getResource), or by a switch
+// over the table's group's textures (group), the slots past them a blank one; there a sample's level comes from its
+// uv's derivatives, taken before the switch, as a sample's would be
+fn tableWgsl(t: map, ops: map, group: num): str {
+  var heads = {sample: "uv: vec2f) -> vec4f", sampleLevel: "uv: vec2f, l: f32) -> vec4f",
+               sampleBias: "uv: vec2f, b: f32) -> vec4f", sampleGrad: "uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f",
+               load: "x: u32, y: u32, l: u32) -> vec4f", width: "l: u32) -> u32", height: "l: u32) -> u32", levels: ") -> u32"}
+  var out = ""
+  if !t.native {
+    for k in 0..t.size { out += "@group({group}) @binding({k}) var fut_table_{k}: texture_2d<f32>;\n" }
+    out += "@group({group}) @binding({t.size}) var fut_table_none: texture_2d<f32>;\n"
+  }
+  for key in ops {
+    var parts = key.split(" ")
+    var op = parts[0]
+    var s = parts.len() > 1 ? parts[1] : ""
+    out += "fn fut_table_{op}{s == "" ? "" : "__" + s}(i: u32{heads[op] == ") -> u32" ? "" : ", "}{heads[op]} \{\n"
+    if t.native { out += "  return {tableCall(op, "getResource<texture_2d<f32>>(i)", s, true)};\n}\n" continue }
+    if op == "sample" || op == "sampleBias" { out += "  let gx = dpdx(uv);\n  let gy = dpdy(uv);\n" }
+    out += "  switch i \{\n"
+    for k in 0..t.size { out += "    case {k}u: \{ return {tableCall(op, "fut_table_{k}", s, false)}; }\n" }
+    out += "    default: \{ return {tableCall(op, "fut_table_none", s, false)}; }\n  }\n}\n"
+  }
+  return out
+}
+fn tableCall(op: str, x: str, s: str, native: bool): str {
+  if op == "sample" { return native ? "textureSample({x}, {s}, uv)" : "textureSampleGrad({x}, {s}, uv, gx, gy)" }
+  if op == "sampleBias" { return native ? "textureSampleBias({x}, {s}, uv, b)" : "textureSampleGrad({x}, {s}, uv, gx * exp2(b), gy * exp2(b))" }
+  if op == "sampleLevel" { return "textureSampleLevel({x}, {s}, uv, l)" }
+  if op == "sampleGrad" { return "textureSampleGrad({x}, {s}, uv, dx, dy)" }
+  if op == "load" { return "textureLoad({x}, vec2u(x, y), l)" }
+  if op == "width" { return "textureDimensions({x}, l).x" }
+  if op == "height" { return "textureDimensions({x}, l).y" }
+  return "textureNumLevels({x})"
+}
 fn bindings(g, pipeline: num, list) {
   if list == nil || list.len() == 0 { return 0 }
   if list.len() > 5 { throw "gpu: at most 5 bindings (got {list.len()})" }
@@ -849,11 +962,12 @@ fn bindings(g, pipeline: num, list) {
 
 var opened = {}
 // the GPU: on the window (open it with window(w, h) first), or {headless: true, width, height} (256 x 256 by
-// default); immediates: false to have a uniform stand in for immediates where the device has them. Opening it again,
-// as a reloaded program does, gives the same one.
+// default); immediates: false to have a uniform stand in for immediates where the device has them; bindless: true for
+// the device's resource tables where it has them (Dawn's, experimental), for a render pipeline's table of textures.
+// Opening it again, as a reloaded program does, gives the same one.
 pub fn open(opts): Gpu {
   var o = opts || {}
-  var key = "{o.headless == true} {o.width} {o.height} {o.immediates != false}"
+  var key = "{o.headless == true} {o.width} {o.height} {o.immediates != false} {o.bindless == true}"
   if !opened.has(key) { opened[key] = Gpu(o) }
   return opened[key]
 }

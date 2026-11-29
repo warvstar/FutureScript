@@ -50,7 +50,7 @@ API const char* fg_error(void) {
   }
   return f();
 }
-FORWARD(int64_t, 0, fg_open, (int w, int h, int headless), (w, h, headless))
+FORWARD(int64_t, 0, fg_open, (int w, int h, int flags), (w, h, flags))
 FORWARD(int64_t, 0, fg_buffer, (int64_t g, const void* data, int64_t bytes, int usage), (g, data, bytes, usage))
 FORWARD_VOID(fg_write, (int64_t g, int64_t buf, const void* data, int64_t bytes), (g, buf, data, bytes))
 FORWARD(int64_t, -1, fg_read, (int64_t g, int64_t buf, void* out, int64_t bytes), (g, buf, out, bytes))
@@ -69,6 +69,7 @@ FORWARD(int64_t, 0, fg_bind, (int64_t g, int64_t p, int64_t b0, int64_t b1, int6
 FORWARD_VOID(fg_dispatch, (int64_t g, int64_t p, const char* binds, int x, int y, int z), (g, p, binds, x, y, z))
 FORWARD(int, 0, fg_frame, (int64_t g, int rgb), (g, rgb))
 FORWARD(const char*, "", fg_features, (int64_t g), (g))
+FORWARD(int64_t, 0, fg_table, (int64_t g, int size, const char* textures), (g, size, textures))
 FORWARD_VOID(fg_immediates, (int64_t g, const void* data, int64_t bytes), (g, data, bytes))
 FORWARD_VOID(fg_draw, (int64_t g, int64_t p, const char* binds, int64_t vbuf, int count), (g, p, binds, vbuf, count))
 FORWARD_VOID(fg_present, (int64_t g), (g))

@@ -51,7 +51,7 @@ struct Pool {
 };
 
 // ---- the registry
-enum Kind { CTX = 1, BUF, SHADER, COMPUTE, RENDER, BIND, LAYOUT, TEX, SAMPLER };
+enum Kind { CTX = 1, BUF, SHADER, COMPUTE, RENDER, BIND, LAYOUT, TEX, SAMPLER, TABLE };
 struct Ctx {
   WGPUInstance inst = nullptr;
   WGPUAdapter adapter = nullptr;
@@ -83,6 +83,7 @@ struct Ctx {
   // immediates: the most a pipeline may take (0: the device has none), and the bytes the next draw or dispatch sets;
   // a pipeline whose immediates are a uniform instead reads them from immBuf, bound after its groups (immBind)
   uint32_t immMax = 0;
+  bool wantTables = false, tables = false;  // fg_open asked for resource tables (Dawn's, experimental); the device has them
   std::vector<uint8_t> imm;
   WGPUBindGroupLayout immLayout = nullptr;
   WGPUBuffer immBuf = nullptr;
@@ -97,9 +98,9 @@ struct Obj {
   bool immUniform = false;  // and whether they are a uniform (bound after its groups, as group immGroup) rather than the device's
   uint32_t immGroup = 0;
 };
-struct Tex {  // a texture, the view a group binds, and the view a pass draws into (level 0)
+struct Tex {  // a texture, the view a group binds, the view a pass draws into (level 0), and a resource table's (made when one wants it)
   WGPUTexture t = nullptr;
-  WGPUTextureView v = nullptr, rv = nullptr;
+  WGPUTextureView v = nullptr, rv = nullptr, tv = nullptr;
   WGPUTextureFormat format;
   uint32_t w, h, levels, texel;
 };
@@ -119,7 +120,7 @@ static Ctx* ctx(int64_t g) {
   return (Ctx*)it->second.p;
 }
 static const char* kindName(Kind k) {
-  static const char* names[] = {"", "context", "buffer", "shader", "compute pipeline", "render pipeline", "bind group", "bind group layout", "texture", "sampler"};
+  static const char* names[] = {"", "context", "buffer", "shader", "compute pipeline", "render pipeline", "bind group", "bind group layout", "texture", "sampler", "resource table"};
   return names[k];
 }
 static Obj* get(int64_t g, int64_t h, Kind k, Kind k2 = (Kind)0) {  // h must be a live k (or k2) of context g
@@ -141,10 +142,12 @@ static void releaseObj(const Obj& o) {
     case TEX: {
       Tex* t = (Tex*)o.p;
       wgpuTextureViewRelease(t->v), wgpuTextureViewRelease(t->rv), wgpuTextureRelease(t->t);
+      if (t->tv) wgpuTextureViewRelease(t->tv);
       delete t;
       break;
     }
     case SAMPLER: wgpuSamplerRelease((WGPUSampler)o.p); break;
+    case TABLE: wgpuResourceTableDestroy((WGPUResourceTable)o.p), wgpuResourceTableRelease((WGPUResourceTable)o.p); break;
     case CTX: break;
   }
 }
@@ -246,23 +249,35 @@ static bool immUniform(Ctx* c) {
     return c->immBind != nullptr;
   });
 }
-// A pipeline's layout: its groups' layouts (handles), then "i<bytes>" for immediates the device's, or "u<bytes>" for
-// immediates in a uniform bound after them; null for "auto" (none given)
+// A pipeline's layout: its groups' layouts (handles), then "r" if it reads the device's resource table, and "i<bytes>"
+// for immediates the device's, or "u<bytes>" for immediates in a uniform bound after them; null for "auto" (none given)
 static bool pipelineLayout(Ctx* c, int64_t g, const char* layouts, WGPUPipelineLayout& pl, const char* what, uint32_t& imm, bool& uniform, uint32_t& group) {
   std::vector<void*> ls;
   pl = nullptr, imm = 0, uniform = false;
-  std::string hs = layouts ? layouts : "";
-  if (size_t at = hs.find_first_of("iu"); at != std::string::npos) {
-    uniform = hs[at] == 'u';
-    long n = strtol(hs.c_str() + at + 1, nullptr, 10);
-    if (n <= 0 || n % 4 || n > (uniform ? (long)IMM_UNIFORM : (long)c->immMax))
-      return fail(std::string(what) + ": immediates of " + std::to_string(n) + " bytes: a multiple of 4, at most " +
-                  std::to_string(uniform ? IMM_UNIFORM : c->immMax));
-    imm = (uint32_t)n, hs.resize(at);
-    if (uniform && !immUniform(c)) return false;
+  std::string hs;
+  bool table = false;
+  for (const char* p = layouts ? layouts : ""; *p;) {
+    while (*p == ' ') p++;
+    const char* q = p;
+    while (*q && *q != ' ') q++;
+    std::string t(p, q);
+    p = q;
+    if (t.empty()) break;
+    if (t == "r") {
+      if (!c->tables) return fail(std::string(what) + ": this device has no resource tables (gpu.open's bindless)");
+      table = true;
+    } else if (t[0] == 'i' || t[0] == 'u') {
+      uniform = t[0] == 'u';
+      long n = strtol(t.c_str() + 1, nullptr, 10);
+      if (n <= 0 || n % 4 || n > (uniform ? (long)IMM_UNIFORM : (long)c->immMax))
+        return fail(std::string(what) + ": immediates of " + std::to_string(n) + " bytes: a multiple of 4, at most " +
+                    std::to_string(uniform ? IMM_UNIFORM : c->immMax));
+      imm = (uint32_t)n;
+      if (uniform && !immUniform(c)) return false;
+    } else hs += t + " ";
   }
   if (!handles(g, hs.c_str(), LAYOUT, ls, what)) return false;
-  if (ls.empty() && !imm) return true;
+  if (ls.empty() && !imm && !table) return true;
   for (size_t i = 0; i < ls.size(); i++)
     if (!ls[i]) return fail(std::string(what) + ": group " + std::to_string(i) + " has no layout");
   group = (uint32_t)ls.size();
@@ -270,6 +285,9 @@ static bool pipelineLayout(Ctx* c, int64_t g, const char* layouts, WGPUPipelineL
   WGPUPipelineLayoutDescriptor d = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
   d.bindGroupLayoutCount = ls.size(), d.bindGroupLayouts = (const WGPUBindGroupLayout*)ls.data();
   if (!uniform) d.immediateSize = imm;
+  WGPUPipelineLayoutResourceTable rt = WGPU_PIPELINE_LAYOUT_RESOURCE_TABLE_INIT;
+  rt.usesResourceTable = table;
+  if (table) d.nextInChain = &rt.chain;
   bool ok = scoped(c, [&] { return (pl = wgpuDeviceCreatePipelineLayout(c->dev, &d)) != nullptr; });
   if (!ok && pl) wgpuPipelineLayoutRelease(pl), pl = nullptr;
   return ok;
@@ -309,7 +327,7 @@ static bool immFor(Ctx* c, const Obj* p, const char* what) {
   return true;
 }
 // one render pass, submitted: into the frame, or the textures fg_frameto chose (the first pass of either clears them)
-static bool pass(Ctx* c, WGPURenderPipeline pipe, const std::vector<WGPUBindGroup>& binds, WGPUBuffer vbuf, uint32_t count, const Obj* po = nullptr) {
+static bool pass(Ctx* c, WGPURenderPipeline pipe, const std::vector<WGPUBindGroup>& binds, WGPUBuffer vbuf, uint32_t count, const Obj* po = nullptr, WGPUResourceTable table = nullptr) {
   bool cleared = c->onTex ? c->texCleared : c->cleared;
   std::vector<WGPURenderPassColorAttachment> as;
   for (WGPUTextureView v : c->onTex ? c->texColors : std::vector<WGPUTextureView>{c->texView}) {
@@ -329,6 +347,7 @@ static bool pass(Ctx* c, WGPURenderPipeline pipe, const std::vector<WGPUBindGrou
     wgpuRenderPassEncoderSetPipeline(p, pipe);
     for (size_t i = 0; i < binds.size(); i++)
       if (binds[i]) wgpuRenderPassEncoderSetBindGroup(p, (uint32_t)i, binds[i], 0, nullptr);
+    if (table) wgpuRenderPassEncoderSetResourceTable(p, table);
     if (po && po->imm) {
       uint32_t zero = 0;
       if (po->immUniform) wgpuRenderPassEncoderSetBindGroup(p, po->immGroup, c->immBind, 1, &zero);
@@ -459,6 +478,11 @@ static bool openDevice(Ctx* c) {
   dd.uncapturedErrorCallbackInfo = {nullptr, [](WGPUDevice const*, WGPUErrorType, WGPUStringView msg, void*, void*) { note(str(msg)); },
                                     nullptr, nullptr};
   m.clear();
+  WGPUFeatureName tableFeature = WGPUFeatureName_ChromiumExperimentalSamplingResourceTable;
+  const char* unsafe[] = {"allow_unsafe_apis"};
+  WGPUDawnTogglesDescriptor toggles = WGPU_DAWN_TOGGLES_DESCRIPTOR_INIT;
+  toggles.enabledToggleCount = 1, toggles.enabledToggles = unsafe;
+  if (c->wantTables) dd.requiredFeatureCount = 1, dd.requiredFeatures = &tableFeature, dd.nextInChain = &toggles.chain;
   WGPURequestDeviceCallbackInfo dcb{nullptr, WGPUCallbackMode_WaitAnyOnly,
                                     [](WGPURequestDeviceStatus s, WGPUDevice d, WGPUStringView msg, void* u1, void* u2) {
                                       if (s == WGPURequestDeviceStatus_Success) *(WGPUDevice*)u1 = d;
@@ -466,8 +490,13 @@ static bool openDevice(Ctx* c) {
                                     },
                                     &c->dev, &m};
   if (!wait(c, wgpuAdapterRequestDevice(c->adapter, &dd, dcb))) return false;
+  if (!c->dev && c->wantTables) {  // no resource tables here: the device without them
+    dd.requiredFeatureCount = 0, dd.requiredFeatures = nullptr, dd.nextInChain = nullptr, m.clear();
+    if (!wait(c, wgpuAdapterRequestDevice(c->adapter, &dd, dcb))) return false;
+  }
   if (!c->dev) return fail("could not open the GPU device" + (m.empty() ? "" : ": " + m));
   c->queue = wgpuDeviceGetQueue(c->dev);
+  c->tables = wgpuDeviceHasFeature(c->dev, tableFeature);
   if (wgpuInstanceHasWGSLLanguageFeature(c->inst, WGPUWGSLLanguageFeatureName_ImmediateAddressSpace)) {
     WGPULimits l = WGPU_LIMITS_INIT;
     if (wgpuDeviceGetLimits(c->dev, &l) == WGPUStatus_Success && l.maxImmediateSize != WGPU_LIMIT_U32_UNDEFINED) c->immMax = l.maxImmediateSize;
@@ -498,13 +527,16 @@ API const char* fg_error(void) {
   return shown.c_str();
 }
 
-API int64_t fg_open(int w, int h, int headless) {
+// flags: 1 headless (a w x h picture, not the window), 2 the device's resource tables if it has them (Dawn's,
+// experimental: the device allows unsafe APIs)
+API int64_t fg_open(int w, int h, int flags) {
   LOCK;
+  int headless = flags & 1;
   if (headless && (w <= 0 || h <= 0 || w > 16384 || h > 16384)) return fail("fg_open: the size must be 1..16384 by 1..16384"), 0;
   if (!headless && !pthread_main_np()) return fail("gpu.open() on the window must run on the main thread (the main isolate)"), 0;
   if (!headless && windowCtx) return fail("the window already has a GPU context: release it first"), 0;
   Ctx* c = new Ctx;
-  c->headless = headless != 0, c->w = headless ? w : 0, c->h = headless ? h : 0;
+  c->headless = headless != 0, c->w = headless ? w : 0, c->h = headless ? h : 0, c->wantTables = (flags & 2) != 0;
   if (!openDevice(c)) {
     std::string m = err;
     closeCtx(c);
@@ -1018,7 +1050,39 @@ API const char* fg_features(int64_t g) {
   Ctx* c = ctx(g);
   out.clear();
   if (c && c->immMax) out += "immediates " + std::to_string(c->immMax);
+  if (c && c->tables) out += std::string(out.empty() ? "" : " ") + "tables";
   return out.c_str();
+}
+// A resource table of size slots, its first ones these textures (handles, "h0 h1 ..."); the rest empty, which read as
+// an opaque black texture
+API int64_t fg_table(int64_t g, int size, const char* textures) {
+  LOCK;
+  Ctx* c = ctx(g);
+  if (!c) return 0;
+  if (!c->tables) return fail("fg_table: this device has no resource tables"), 0;
+  std::vector<void*> ts;
+  if (!handles(g, textures, TEX, ts, "fg_table: texture")) return 0;
+  if (size < 1 || ts.size() > (size_t)size) return fail("fg_table: " + std::to_string(ts.size()) + " textures in a table of " + std::to_string(size)), 0;
+  WGPUResourceTable t = nullptr;
+  bool ok = scoped(c, [&] {
+    WGPUResourceTableDescriptor d = WGPU_RESOURCE_TABLE_DESCRIPTOR_INIT;
+    d.size = (uint32_t)size;
+    if (!(t = wgpuDeviceCreateResourceTable(c->dev, &d))) return false;
+    for (size_t i = 0; i < ts.size(); i++) {
+      Tex* x = (Tex*)ts[i];
+      if (!x->tv) {  // (a table's views may only be bound)
+        WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+        vd.usage = WGPUTextureUsage_TextureBinding;
+        if (!(x->tv = wgpuTextureCreateView(x->t, &vd))) return false;
+      }
+      WGPUBindingResource r = WGPU_BINDING_RESOURCE_INIT;
+      r.textureView = x->tv;
+      if (wgpuResourceTableUpdate(t, (uint32_t)i, &r) != WGPUStatus_Success) return fail("fg_table: slot " + std::to_string(i));
+    }
+    return true;
+  });
+  if (!ok) return t ? wgpuResourceTableDestroy(t), wgpuResourceTableRelease(t), 0 : 0;
+  return add(TABLE, g, t);
 }
 // The immediates the next draws and dispatches set (each pipeline takes as many bytes as it reads), until changed
 API void fg_immediates(int64_t g, const void* data, int64_t bytes) {
@@ -1064,7 +1128,14 @@ API void fg_draw(int64_t g, int64_t pipeline, const char* binds, int64_t vbuf, i
   Ctx* c = ctx(g);
   Obj* p = c ? get(g, pipeline, RENDER) : nullptr;
   std::vector<void*> bs;
-  if (!p || !handles(g, binds, BIND, bs, "fg_draw: group")) return;
+  std::string hs = binds ? binds : "";
+  WGPUResourceTable table = nullptr;  // "t<handle>": the resource table it reads
+  if (size_t at = hs.find('t'); at != std::string::npos) {
+    Obj* t = c ? get(g, strtoll(hs.c_str() + at + 1, nullptr, 10), TABLE) : nullptr;
+    if (!t) return (void)fail("fg_draw: table: " + err);
+    table = (WGPUResourceTable)t->p, hs.resize(at);
+  }
+  if (!p || !handles(g, hs.c_str(), BIND, bs, "fg_draw: group")) return;
   Obj* v = vbuf ? get(g, vbuf, BUF) : nullptr;
   if (vbuf && !v) return;
   if (!c->frame && !c->onTex) return (void)fail("fg_draw: no frame (call fg_frame first)");
@@ -1072,7 +1143,7 @@ API void fg_draw(int64_t g, int64_t pipeline, const char* binds, int64_t vbuf, i
   std::vector<WGPUBindGroup> groups;
   for (void* b : bs) groups.push_back((WGPUBindGroup)b);
   if (!immFor(c, p, "fg_draw")) return;
-  if (scoped(c, [&] { return pass(c, (WGPURenderPipeline)p->p, groups, v ? (WGPUBuffer)v->p : nullptr, count, p); }))
+  if (scoped(c, [&] { return pass(c, (WGPURenderPipeline)p->p, groups, v ? (WGPUBuffer)v->p : nullptr, count, p, table); }))
     (c->onTex ? c->texCleared : c->cleared) = true;
 }
 
