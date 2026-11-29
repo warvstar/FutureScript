@@ -745,6 +745,29 @@ std::string memberHint(K k, const std::string& name, bool call, const std::strin
   }
   return "";
 }
+// A call that leaves some of f's optional parameters out: its window holds `have` values (with the receiver or
+// closure), f takes f->arity. Natively the code returned (a padStub) sets the rest to nil, then jumps to f's code
+// (vm->padTo); past 8 parameters f reads all of them from vm->padBuf. In wasm the caller passes nil for the
+// parameters it lacks, as far as the four passed as arguments; past those, f reads the window, padded here.
+[[noreturn]] static void arityError(Fn* f, int n, int self) {
+  int most = f->arity - self, least = most - f->opt;
+  if (f->opt) ERR("@arity %s expects %d to %d arguments, got %d", symName(f->name).c_str(), least, most, n);
+  ERR("@arity %s expects %d arguments, got %d", symName(f->name).c_str(), most, n);
+}
+static void* padded(Fn* f, V* w, int have) {
+  if (have >= f->arity) return f->code;
+#if __wasm__
+  for (int i = have; i < f->arity; i++) w[i] = NIL;  // (the callee's frame starts at the window: these are its homes)
+  return f->code;
+#else
+  vm->padTo = f->code;
+  if (f->arity > 8) {
+    for (int i = 0; i < have; i++) vm->padBuf[i] = w[i];
+    for (int i = have; i < f->arity; i++) vm->padBuf[i] = NIL;
+  }
+  return padStub(have, f->arity);
+#endif
+}
 static void* rt_prep(V* w, uint64_t n, uint64_t sym, V sup, IC* ic) {
   V r = w[0];
   Fn* f = nullptr;
@@ -772,12 +795,13 @@ static void* rt_prep(V* w, uint64_t n, uint64_t sym, V sup, IC* ic) {
   } else if (is(r, K::Fn)) {
     f = as<Fn>(r);
     if (f->op) return effPrep(f, w, n);  // an effect's operation: a handler, the builtin, or an error
-    if (f->arity != (int)n) {
+    if (!arityFits(f, (int)n)) {
       if (traceOn) traceCalled(f->name);
-      ERR("@arity %s expects %d arguments, got %d", symName(f->name).c_str(), f->arity, (int)n);
+      arityError(f, (int)n, 0);
     }
     memmove(w, w + 1, n * 8);
-    return f->code;
+    if ((int)n < f->arity) w[n] = NIL;  // (the caller passes it too: nil for the first one left out)
+    return padded(f, w, (int)n);
   } else if (is(r, K::Clo)) f = as<Clo>(r)->fn;
   else if (is(r, K::Class)) {
     Class* c = as<Class>(r);
@@ -806,12 +830,12 @@ static void* rt_prep(V* w, uint64_t n, uint64_t sym, V sup, IC* ic) {
       if (ctor) *ctor = {r, (uint64_t)identCode};
       return identCode;
     }
-    if (f->arity != (int)n + 1) ERR("@arity %s expects %d arguments, got %d", symName(f->name).c_str(), f->arity - 1, (int)n);
-    if (ctor) *ctor = {r, (uint64_t)f->code};  // the site allocates inline from now on (until the next reload)
-    return f->code;
+    if (!arityFits(f, (int)n + 1)) arityError(f, (int)n, 1);
+    if (ctor && f->arity == (int)n + 1) *ctor = {r, (uint64_t)f->code};  // the site allocates inline from now on (until the next reload)
+    return padded(f, w, (int)n + 1);
   } else ERR("@not-callable cannot call %s", typeName(r));
-  if (f->arity != (int)n + 1) ERR("@arity %s expects %d arguments, got %d", symName(f->name).c_str(), f->arity - 1, (int)n);
-  return f->code;
+  if (!arityFits(f, (int)n + 1)) arityError(f, (int)n, 1);
+  return padded(f, w, (int)n + 1);
 }
 static V rt_numchk(V v) { return isNum(v) ? v : (ERR("@operand expected a number, got %s", typeName(v)), v); }
 static void rt_poll();
@@ -1364,6 +1388,14 @@ static V n_listDir(V path) {  // a directory's entries, sorted; nil if it isn't 
   std::vector<std::string> names;
   return listDir(std::string(svArg(path, "listDir()")), names) ? strList(names) : NIL;
 }
+static V n_arity(V f) {  // [least, most]: how many arguments f takes (its optional parameters make the two differ)
+  Fn* fn = is(f, K::Clo) ? as<Clo>(f)->fn : is(f, K::Fn) ? as<Fn>(f) : nullptr;
+  if (!fn) ERR("@argument arity() expects a function, got %s", typeName(f));
+  int most = fn->arity - is(f, K::Clo);
+  List* l = make<List>();
+  l->v().push_back(box((double)(most - fn->opt))), l->v().push_back(box((double)most));
+  return box(l);
+}
 static V n_time() {  // seconds since 1970
   timespec t;
   clock_gettime(CLOCK_REALTIME, &t);
@@ -1483,7 +1515,7 @@ void rtInit() {
   native<n_slice>("slice@"), native<n_pow>("pow@");
   native<n_floor>("floor"), native<n_sqrt>("sqrt"), native<newFiber>("fiber");
   native<n_time>("time"), native<n_json>("json"), native<n_parseJson>("parseJson");
-  native<n_args>("args"), native<n_listDir>("listDir");
+  native<n_args>("args"), native<n_listDir>("listDir"); native<n_arity>("arity");
   method<+[](V f) { return fiberResume(f, NIL); }>(K::Fiber, S_resume), method<fiberResume>(K::Fiber, S_send);
   method<+[](V f) { return boxb(as<Fiber>(f)->state == FIB_DONE); }>(K::Fiber, S_done);
   method<l_push>(K::List, S_push), method<l_pop>(K::List, S_pop), method<n_len>(K::List, S_len);

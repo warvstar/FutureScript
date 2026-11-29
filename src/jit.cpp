@@ -369,6 +369,21 @@ u32* staleThunk(int sym) {  // x1 = caller's return address (b from the stub lea
   return jitInstall(k);
 }
 V vmEnter(void* code, V* args) { return enter(code, args, vm); }
+static_assert(offsetof(VM, padTo) == PADOFF && offsetof(VM, padBuf) == PADOFF + 8);
+void* padStub(int have, int arity) {  // one per (have, arity), shared by every function: what to call is in vm->padTo
+  using namespace a64;
+  static Mutex mu;
+  static std::map<int, void*> made;
+  Locked l(mu);
+  void*& s = made[have << 8 | arity];
+  if (s) return s;
+  Code k{{}, {}, {}, "<optional parameters>", ""};
+  for (int i = have; i < arity && i < 8; i++) k.c.push_back(mov(i, 27));  // nil
+  k.c.push_back(addi(16, 28, PADOFF & 0xfff)), k.c.push_back(addhi(16, 16, PADOFF >> 12));
+  if (arity > 8) k.c.push_back(addi(8, 16, 8));  // the parameters past the 8th: vm->padBuf
+  k.c.push_back(ldr(16, 16, 0)), k.c.push_back(br(16));
+  return s = jitInstall(k);
+}
 bool readFile(const std::string& path, std::string& out) {
   FILE* f = fopen(path.c_str(), "rb");
   if (!f) return false;

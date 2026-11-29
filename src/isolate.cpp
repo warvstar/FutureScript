@@ -853,7 +853,14 @@ V n_spawn(V f, V args) {
   if (fn->op || !fn->code) rtError(ra, "@spawn spawn: %s is a builtin; spawn a function that calls it", symName(fn->name).c_str());
   size_t n = as<List>(args)->v().size();
   int want = fn->arity - is(f, K::Clo);
-  if (want != (int)n) rtError(ra, "@arity %s expects %d arguments, got %d", symName(fn->name).c_str(), want, (int)n);
+  if (!arityFits(fn, (int)n + is(f, K::Clo))) {
+    if (fn->opt) rtError(ra, "@arity %s expects %d to %d arguments, got %d", symName(fn->name).c_str(), want - fn->opt, want, (int)n);
+    rtError(ra, "@arity %s expects %d arguments, got %d", symName(fn->name).c_str(), want, (int)n);
+  }
+  if ((int)n < want) {  // the optional ones left out: nil
+    List* l = make<List>();
+    l->v() = as<List>(args)->v(), l->v().resize(want, NIL), args = box(l), n = want;
+  }
   if (n > 7) rtError(ra, "@limit spawn passes at most 7 arguments (put more in a list)");
   Writer w;  // one message, so values the arguments and globals share stay shared
   w.put(f), w.put(args);

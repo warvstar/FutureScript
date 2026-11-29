@@ -332,7 +332,7 @@ struct LowerWasm : Passes {
     get(FP), get(FP);
     for (int i = 0; i < (int)NA; i++)
       if (i < n) get(FP), mem(I64_LOAD, 3, u32(8 * i));
-      else i64c(0);
+      else i64c((int64_t)NIL);  // (an optional parameter left out: nil)
     get(T), op(CALL_INDIRECT), u(0), u(0);
   }
   void prep(int n, int sym, int64_t superSlot, int ic) {  // T = rt_prep(window, n, sym, super class or 0, ic or 0)
@@ -555,7 +555,7 @@ struct LowerWasm : Passes {
       case ir::CALL: {
         toWindow(i.args);
         get(FP), get(FP);
-        for (int j = 0; j < (int)NA; j++) j < (int)i.args.size() ? push(i.args[j], I64) : i64c(0);
+        for (int j = 0; j < (int)NA; j++) j < (int)i.args.size() ? push(i.args[j], I64) : i64c((int64_t)NIL);
         rel((void*)(uintptr_t)i.k, REL_CALL);
         return def(v);
       }

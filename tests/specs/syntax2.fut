@@ -99,7 +99,7 @@ test "comparison and default-argument errors give rewrites" {
   expect syntaxErr("var x = 1 >= 2 != 3").has("chained comparison")
   expect syntaxErr("if 1 <= 2 > 3 \{ }").has("chained comparison")
   expect syntaxErr("expect 1 > 2 == 3").has("chained comparison")
-  expect syntaxErr("fn f(a, b = 1) \{ }").has("fut has no default arguments; pass a map of options")
+  expect syntaxErr("fn f(a, b = 1) \{ }").has("fut has no default arguments; mark the parameter optional")
   expect syntaxErr("fn f() \{ fn g(a: num = 1) \{ } }").has("fut has no default arguments")
   expect (1 < 2) == true
   expect (1 == 2) != true

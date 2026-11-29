@@ -153,6 +153,7 @@ module.exports = grammar({
 
     parameter: $ => seq(
       field('name', $.identifier),
+      optional(field('optional', '?')),
       optional(seq(':', field('type', $._type))),
     ),
 

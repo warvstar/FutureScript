@@ -385,13 +385,46 @@ static std::vector<std::string> entries(const std::string& text) {
   }
   return std::sort(e.begin(), e.end()), e;
 }
-// A change callers may notice: a declaration gone (or changed), a requires added (callers must now meet it), an
+// A change callers may notice: a declaration gone (or changed, except by optional parameters added at its end), a requires added (callers must now meet it), an
 // ensures or invariant gone (they may have relied on it), or a variant added (a match without else no longer covers
 // the enum). An edited clause is one gone and one added. Adding an ensures or invariant, or dropping a requires, is
 // compatible.
+// A function that only gained optional parameters at the end (fn f(a) -> fn f(a, b?)) still takes every call it did.
+static bool widened(const std::string& was, const std::string& now) {
+  auto split = [](const std::string& d, std::string& head, std::vector<std::string>& ps, std::string& tail) {
+    size_t open = d.find('(');
+    if (open == std::string::npos || d.find("fn ") == std::string::npos) return false;
+    head = d.substr(0, open);
+    int depth = 0;
+    std::string cur;
+    for (size_t i = open + 1; i < d.size(); i++) {
+      char c = d[i];
+      if (depth == 0 && (c == ',' || c == ')')) {
+        if (size_t a = cur.find_first_not_of(' '); a != std::string::npos) ps.push_back(cur.substr(a, cur.find_last_not_of(' ') - a + 1));
+        cur.clear();
+        if (c == ')') return tail = d.substr(i + 1), true;
+        continue;
+      }
+      depth += c == '(' || c == '<' || c == '[' || c == '{';
+      depth -= c == ')' || c == '>' || c == ']' || c == '}';
+      cur += c;
+    }
+    return false;
+  };
+  std::string h1, t1, h2, t2;
+  std::vector<std::string> p1, p2;
+  if (!split(was, h1, p1, t1) || !split(now, h2, p2, t2) || h1 != h2 || t1 != t2 || p2.size() <= p1.size()) return false;
+  for (size_t i = 0; i < p2.size(); i++) {
+    if (i < p1.size() ? p1[i] != p2[i] : p2[i].find_first_of("?:") == std::string::npos || p2[i][p2[i].find_first_of("?:")] != '?') return false;
+  }
+  return true;
+}
 static bool breaks(const std::vector<std::string>& removed, const std::vector<std::string>& added) {
   auto has = [](const std::string& e, const char* w) { return e.find(w) != std::string::npos; };
-  for (auto& r : removed) if (!has(r, "() requires ")) return true;  // a declaration, an ensures or an invariant
+  for (auto& r : removed) {
+    if (has(r, "() requires ")) continue;
+    if (!std::any_of(added.begin(), added.end(), [&](const std::string& a) { return widened(r, a); })) return true;  // a declaration, an ensures or an invariant
+  }
   for (auto& a : added) if (has(a, "() requires ") || has(a, " variant ")) return true;
   return false;
 }

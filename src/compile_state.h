@@ -69,7 +69,7 @@ inline int editDistance(const std::string& a, const std::string& b) {  // for "d
 struct TypedUse { int path, sym; At at; bool call; std::string var; };
 constexpr uint64_t TY_NILLIT = TY_OPT;  // a static type (never a declared one): the value nil, as written
 // A fn/method in the source. retNum: it declares `: num`, so a direct call's result is known to be a number.
-struct Span { const char *start = nullptr, *end = nullptr; int line = 0, endLine = 0, arity = 0; bool retNum = false; };
+struct Span { const char *start = nullptr, *end = nullptr; int line = 0, endLine = 0, arity = 0, opt = 0; bool retNum = false; };  // opt: its optional parameters
 // A contract's clause: where its condition starts, and whether it calls anything (then the checks run in a
 // transaction that always rolls back, with no effects allowed: checking a contract changes nothing).
 struct Clause { At at; bool calls = false; };
@@ -81,7 +81,7 @@ struct SpecFn { At fn; std::string name; std::vector<Clause> pre, post; std::vec
 struct ClassSpec { At at; std::string name; std::vector<Clause> invariants; std::vector<int> methods; };
 // Each fn/method's parameter and result types (0: none), as last compiled: an override must declare the same.
 // eff: it declares effects (effMask, as written: effText), so an override must declare a subset.
-struct Sig { std::vector<uint64_t> types; std::string text; bool eff = false; uint64_t effMask = 0; std::string effText; std::vector<int> params; };
+struct Sig { int opt = 0; std::vector<uint64_t> types; std::string text; bool eff = false; uint64_t effMask = 0; std::string effText; std::vector<int> params; };
 // Each effect's operations (qualified effect symbol -> (operation symbol, arity)), as last compiled: what performs
 // and handlers compile against when the effect is not in the files being compiled (the REPL).
 using EffOps = std::unordered_map<int, std::vector<std::pair<int, int>>>;

@@ -103,6 +103,8 @@ vec2f(x, y)  vec3f  vec4f   an f32s of 2/3/4, also types; vec3f(0) every compone
 ```fut
 fn f() { var x = 0 var g = fn() { x += 1 } g() return x }
 expect f() == 0                    // closures copy locals; share via list/map or globals
+fn greet(name, greeting?: str) { return "{greeting ?? "hello"} {name}" }   // b? optional (trailing): nil when left out
+expect greet("ann") == "hello ann" && greet("bo", "hi") == "hi bo" && arity(greet) == [1, 2]   // no defaults: ?? at the use
 class Shape { fn init(n) { self.n = n } fn area() { return 0 } }   // undeclared fields: made by assignment
 class Sq : Shape {
   var n

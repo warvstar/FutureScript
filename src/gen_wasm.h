@@ -514,7 +514,7 @@ struct Gen : CState {
   void callArgs(int base, int n, bool lastInR0) {
     window(base), get(FP);
     for (int i = 0; i < (int)NA; i++)
-      if (i >= n) i64c(0);
+      if (i >= n) i64c((int64_t)NIL);  // (an optional parameter left out: nil)
       else if (lastInR0 && i == n - 1) get(R0);
       else get(FP), mem(I64_LOAD, 3, off(base + i));
   }

@@ -419,6 +419,23 @@ def hot_result_type(exe):
     return ok, f"stdout: {out!r}\n  stderr: {err!r}"
 
 
+def hot_optional(exe):
+    """A function gains an optional parameter: its callers recompile and keep passing one argument (the other is
+    nil), including the copy inlined into running optimized code. (Old code still running that calls it directly
+    traps as a stale call, as for any change to a function's parameters.)"""
+    prog = ("fn tag(x{p}) {{ return {body} }}\n"
+            "fn show(i) {{ return tag(1) }}\n"
+            "fn main() {{ var last = \"\"\n"
+            "  while true {{ var v = \"\"\n"
+            "    for i in 0..2000 {{ v = show(i) }}\n"
+            "    if v != last {{ print(v) last = v }}\n"
+            "    if v == \"b1nil\" {{ return }}\n"
+            "    sleep(0.01) }} }}\n")
+    out, err = live(exe, {"o.fut": prog.format(p="", body="\"a{x}\"")}, [("o.fut", prog.format(p=", y?", body="\"b{x}{y}\""))])
+    ok = out.split() == ["a1", "b1nil"]
+    return ok, f"stdout: {out!r}\n  stderr: {err!r}"
+
+
 def hot_inlined(exe):
     """A function the optimizing tier inlined into hot callers (and into a loop running in optimized code) changes:
     the next calls, and the running loop's next iteration, see the new body."""
@@ -568,6 +585,7 @@ HOT_TESTS = [("new collection fields on existing instances", hot_collection_noti
              ("a changed effect declaration takes effect", hot_effects),
              ("a changed result type recompiles callers", hot_result_type),
              ("a function inlined into running optimized code changes", hot_inlined),
+             ("a function gains an optional parameter", hot_optional),
              ("a class with optimized methods gains an invariant", hot_invariant),
              ("a method inlined into running optimized code changes", hot_inlined_method),
              ("a var's type, from the REPL and changed", hot_var_type),
@@ -766,6 +784,9 @@ def runner_packages(exe):
     ensApi = (d / "geom" / "geom.api").read_text()
     (d / "geom" / "geom.fut").write_text(geom.replace("pub fn area(r) {", "pub fn area(r)\n  requires r >= 0\n  ensures result >= 0\n{"))
     req = run("test", main)
+    # a function gaining optional parameters at its end takes every call it did: compatible
+    (d / "geom" / "geom.fut").write_text(geom.replace("pub fn area(r) {", "pub fn area(r, scale?)\n  ensures result >= 0\n{"))
+    wide = run("api", main)
     ok = (r.stdout.splitlines() == ["5", "12", "1"] and all(x in y for x, y in zip(want, errs))
           and a.returncode == 0 and "package geom 0.3.0" in api and "pub fn unit()" in api and "pub class Vec {" in api
           and "sq" not in api and "hidden" not in api and not (d / "app" / "main.api").exists() and t.returncode == 0
@@ -773,9 +794,10 @@ def runner_packages(exe):
           and w.returncode == 0 and "package geom 0.4.0" in (d / "geom" / "geom.api").read_text()
           and ens.returncode == 0 and "+ area() ensures result >= 0" in ens.stdout and "pub fn area(r)\n  ensures result >= 0\n" in ensApi
           and req.returncode == 1 and "strengthened a contract" in req.stdout and "set 'version 0.5.0'" in req.stdout
-          and "  + area() requires r >= 0" in req.stdout)
+          and "  + area() requires r >= 0" in req.stdout
+          and wide.returncode == 0 and "pub fn area(r, scale?)" in (d / "geom" / "geom.api").read_text())
     return ok, (f"run: {r.stdout!r} {r.stderr!r}\n  errors: {errs!r}\n  api: {a.stdout!r} {api!r}\n  breaking: {b.stdout!r} {held.stdout!r}\n  bumped: {w.stdout!r}"
-                f"\n  ensures added: {ens.stdout!r} {ensApi!r}\n  requires added: {req.stdout!r}")
+                f"\n  ensures added: {ens.stdout!r} {ensApi!r}\n  requires added: {req.stdout!r}\n  optional added: {wide.stdout!r}")
 
 
 def runner_map(exe):

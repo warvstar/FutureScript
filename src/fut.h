@@ -154,7 +154,9 @@ struct List : Obj {
     std::vector<uint8_t>().swap(bits);
   }
 };
-struct Fn : Obj { static constexpr K KIND = K::Fn; void* code; int arity, name, op = 0; };  // op: an effect operation (effects.cpp)
+struct Fn : Obj { static constexpr K KIND = K::Fn; void* code; int arity, name, op = 0, opt = 0; };  // op: an effect operation (effects.cpp); opt: how many of its last parameters are optional (`b?`)
+void* padStub(int have, int arity);  // jit.cpp: sets x(have)..x(arity-1) to nil (x8 = vm->padBuf past 8), then vm->padTo
+inline bool arityFits(const Fn* f, int n) { return n <= f->arity && n >= f->arity - f->opt; }  // n arguments (closures, methods: with the first)
 inline u32 classCount;
 // A class's field layout: field syms, the index being the slot. Every isolate shares it. It only grows, under
 // layoutMu, so a field's slot never changes (each isolate's caches stay right) and readers need no lock.
@@ -423,7 +425,7 @@ struct VM { void* limit; u32 poll; void* handler; u32 txn; Run runs[NCLS + 1]; v
 // osr, osrBuf: on-stack replacement (compile.cpp tierUpSampled): the code a tier-1 loop's safepoint jumps to (then 0),
 // and the values its stub carries over from the tier-1 frame, which the optimized code's entry reads.
 constexpr int OSRMAX = 64;
-struct VM { u32 poll, txn; void* limit; void* handler; Run runs[NCLS + 1]; void* helpers[NH]; uint64_t allowed; V hstack; u32 who, budgets; uint64_t inv; V invObj; int64_t fuel; V globals[MAXG]; IC ics[MAXIC]; void* osr; V osrBuf[OSRMAX]; };
+struct VM { u32 poll, txn; void* limit; void* handler; Run runs[NCLS + 1]; void* helpers[NH]; uint64_t allowed; V hstack; u32 who, budgets; uint64_t inv; V invObj; int64_t fuel; V globals[MAXG]; IC ics[MAXIC]; void* osr; V osrBuf[OSRMAX]; void* padTo; V padBuf[64]; };  // pad*: a call that leaves optional parameters out (rt_prep, padStub)
 #endif
 // The running isolate's VM block (JIT code has it in x28). Each isolate has its own: its globals, inline caches,
 // allocation runs and handler chain. vmNew makes one for a new isolate (helpers set, caches empty, globals nil).
@@ -454,6 +456,7 @@ constexpr int GOFF(int g) { return EOFF + 48 + 8 * g; }
 constexpr u32 VM_HANDLER = 16;
 constexpr u32 IOFF(int i) { return (GOFF(MAXG) + 15) / 16 * 16 + 16 * i; }
 constexpr u32 OSROFF = IOFF(MAXIC);  // (native) vm->osr; vm->osrBuf just after it
+constexpr u32 PADOFF = OSROFF + 8 + 8 * 64;  // (native) vm->padTo; vm->padBuf just after it
 int newIC(bool set = false);  // set: a field store's, which must miss while a transaction is open
 void discardICs(int first);  // an unpublished compile's slots, under codeMu
 extern u32 icEpoch;  // bumped whenever method tables may have changed
