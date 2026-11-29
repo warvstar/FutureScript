@@ -78,6 +78,9 @@ What exists:
   `len(x)` of a list is inline in every tier.
 - Calls: values live across a call to compiled code go in frame slots (callee-saved registers made fib 1.7x
   slower); helpers save live scratch registers themselves; calls in cold code save around themselves.
+- arm64: constants a loop uses are made once at the entry, numbers too (an `fmov` immediate per use takes an FP
+  pipe each time round: leibniz 55 -> 47 ms, C 45; nbody 22 -> 20). A back-edge safepoint's call goes after the
+  function's blocks (`Lower::later`), so the loop's way round is a load and an untaken `cbnz`.
 - A sampler thread marks the running function every millisecond (`vm->poll` bit 128); two samples tier it up, so a
   long loop in a function called once gets its next call optimized (`FUT_NO_SAMPLER` turns it off).
 - **OSR (on-stack replacement).** A later sample that finds the frame still in a tier-1 loop moves it into

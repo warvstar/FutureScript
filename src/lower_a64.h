@@ -14,6 +14,7 @@
 #pragma once
 #include "opt_passes.h"
 #include <algorithm>
+#include <functional>
 #include <map>
 #include <set>
 #include <tuple>
@@ -181,7 +182,7 @@ struct Lower : Passes {
       for (int v : f.blocks[b].code)
         if (f.fwd[v] < 0) {
           auto use = [&](int a) {
-            if (a > 0 && f.ins[a].op == ir::CONST && !(f.ins[a].flags & 1) && !cheapConst((uint64_t)f.ins[a].k, f.ins[a].ty == ir::NUM))
+            if (a > 0 && f.ins[a].op == ir::CONST && !(f.ins[a].flags & 1) && (f.ins[a].ty == ir::NUM || !cheapConst((uint64_t)f.ins[a].k, false)))
               f.ins[a].flags |= 1, hoist.push_back(a);
           };
           if (f.ins[v].op == ir::PHI) for (int a : f.ins[v].args) use(R(a));
@@ -363,6 +364,10 @@ struct Lower : Passes {
     parallel(ms);
   }
   int here = 0;  // the instruction being emitted's position
+  // Slow paths emitted after the function's blocks, as if where they were made (here, line)
+  struct Later { int here, line; std::function<void()> f; };
+  std::vector<Later> laters;
+  void later(std::function<void()> f) { laters.push_back({here, line, std::move(f)}); }
   // The scratch registers live across `here` (not x0..x2, which carry operands), stored in the save area: a helper
   // call doesn't make them spill.
   std::vector<Loc> saveLive() {
@@ -644,11 +649,10 @@ struct Lower : Passes {
         args(i.args), call(i.sub), restoreLive(live);
         return putX(v, 0);
       }
-      case ir::POLL:
-      {
+      case ir::POLL: {  // (the call out of line, after the function: the loop goes on with no branch taken)
         E(ldrw(16, 28, 0));
-        int skip = E(cbzw(16));
-        helper(H_POLL), patchHere(skip);
+        int go = E(cbzw(16) | 1 << 24), back = (int)k.c.size();  // cbnz
+        later([this, go, back] { patchHere(go), helper(H_POLL), patchTo(E(B), back); });
         return;
       }
       case ir::JMP:
@@ -847,6 +851,13 @@ struct Lower : Passes {
         imm(10, (uint64_t)&pollEpoch), E(ldrw(10, 10, 0)), imm(11, (uint64_t)(u32)i.k), E(cmpw(10, 11)), cc = EQ;
         break;
       case ir::C_POLL: {  // the safepoint, then (if it ran) whether it ran code
+        if (fl < 0) {  // (just the safepoint: its call out of line, as POLL's)
+          E(ldrw(16, 28, 0));
+          int go = E(cbzw(16) | 1 << 24), back = (int)k.c.size();
+          later([this, go, back] { patchHere(go), helper(H_POLL), patchTo(E(B), back); });
+          if (t != next) branchTo(B, t);
+          return;
+        }
         E(ldrw(16, 28, 0)), branchTo(cbzw(16), t);
         helper(H_POLL);
         if (fl < 0) { if (t != next) branchTo(B, t); return; }
@@ -980,6 +991,7 @@ struct Lower : Passes {
       start[b] = (int)k.c.size();
       for (int v : f.blocks[b].code) if (f.fwd[v] < 0) emit(v, next);
     }
+    for (size_t j = 0; j < laters.size(); j++) here = laters[j].here, line = laters[j].line, laters[j].f();
     for (auto [i, b] : fix) patchTo(i, start[b]);
     if (!f.guard.empty()) {  // the deopt branch (to the tier-1 body) goes last; tier2() fills in its target
       for (int d : deopts) patchTo(d, (int)k.c.size());
