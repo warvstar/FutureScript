@@ -490,6 +490,7 @@ struct Compiler : Gen, Namespaces {
           if (findGlobal(g) && g < (int)pubSym.size() && pubSym[g]) return n.sym = g, n;
         }
     bool declared = declKind.empty() ? findGlobal(n.sym) != nullptr : (size_t)n.sym < declKind.size() && declKind[n.sym];  // tier 2, the REPL: as installed
+    if (tiering && declared) return n;  // (tier 1 checked it may use it; who is pub is this compile's alone to know)
     if (pkg) {
       if (surface != surfaceOf.end() && surface->second.count(raw) && declared) return n;
       std::string rf = root != pkgRootOf.end() ? ::base(root->second) : "its root file";
@@ -2778,7 +2779,8 @@ struct Compiler : Gen, Namespaces {
     if (spec || inv) contract(f, nm, nameTok.line, spec, inv, ptys, homes, first);
     Tier* tier = nullptr;  // (tier 2 compiles a function again without its contract: one with a contract stays in tier 1)
     std::string tierKey = f.lambda ? "fn@" + std::to_string((uintptr_t)stub) : nm;  // (a lambda's: each compile's its own)
-    if ((!f.lambda || (f.parVar < 0 && !owner.ends_with(".inv@"))) && !f.test && !tiering && !spec && !inv && !noTier && !editorCheck)
+    bool lamTier = f.parVar < 0 && !owner.ends_with(".inv@") && !lx.internal && *textAt == (f.arrow ? '{' : '(');  // (not a contract's)
+    if ((!f.lambda || lamTier) && !f.test && !tiering && !spec && !inv && !noTier && !editorCheck)
       hotCounter(tier = tierFor(tierKey), first, homes);
     if (!f.arrow) block();
     else scope([&] { while (!accept('}')) at(T_EOF) ? fail("@syntax expected '}'") : item(Statement, [&] { stmt(); }); });
