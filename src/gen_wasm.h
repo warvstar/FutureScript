@@ -348,6 +348,9 @@ struct Gen : CState {
   // which a NaN (any non-number) fails; a fraction truncates, as in rt_geti. A buffer of any type too (buffer.cpp).
   // Else, and for stores inside a transaction (which save the list or buffer first), the helper.
   void index(bool store) {
+    int ic = cache();  // its key is zeroed when the index isn't a list's fast path (the optimizing tier's feedback)
+    F->indexSites.push_back(ic);
+    auto missed = [&] { vmb(), i64c(0), mem(I64_STORE, 3, vo(&vm->ics[ic])); };
     auto idx = [&] { get(R0 + 1), op(F64_REINTERPRET); };
     auto val = [&] { get(R0 + 2), op(F64_REINTERPRET); };
     open(BLOCK), open(BLOCK);  // $done, $miss
@@ -366,7 +369,7 @@ struct Gen : CState {
     get(T2), idx(), op(I32_TRUNC_F64_U), i32c(3), op(I32_SHL), op(I32_ADD), set(T);
     if (store) get(T), get(R0 + 2), mem(I64_STORE, 3, 0), mv(0, 2);
     else get(T), mem(I64_LOAD, 3, 0), set(R0);
-    br(BR, done), close();
+    br(BR, done), close(), missed();
     // A buffer: below n (a dead handle's is 0); T = its numbers, T2 = the index, T3 = its element type. A load widens
     // to a double (an f32 NaN goes to the helper, which boxes it); a store of a whole-number type checks the value is
     // whole and in range (else the helper raises).
@@ -400,7 +403,7 @@ struct Gen : CState {
       br(BR, done), close();
     }
     close();
-    helper(store ? H_SETI : H_GETI), close();
+    missed(), helper(store ? H_SETI : H_GETI), close();
   }
   // x.push(v), x in slot base, v in r0: appended inline when x is an untyped list with spare capacity and no transaction
   // is open (l_push saves the list first); the result is x. Else the method call.
@@ -420,6 +423,7 @@ struct Gen : CState {
   }
   void field(int64_t sym, bool store) {  // r0 = object (r2 = value to store); result in r0
     u32 ic = vo(&vm->ics[cache(store)]);
+    F->fieldSites.push_back({sym, lastIC, store});  // (the optimizing tier's feedback)
     open(BLOCK), open(BLOCK);  // $done, $miss
     isPtr(0, false), br(BR_IF, F->blocks, UNLIKELY);
     addr(0), mem(I64_LOAD, 3, 0), vmb(), mem(I64_LOAD, 3, ic), op(I64_NE), br(BR_IF, F->blocks, UNLIKELY);
@@ -489,6 +493,7 @@ struct Gen : CState {
   void callWindow(int base, int n, int sym, bool super) {
     if (sym && !super) {
       u32 ic = vo(&vm->ics[cache()]);
+      F->callSites.push_back({sym, lastIC, false});
       if (n) ld(0, base);  // the receiver (with no arguments, r0 still holds it: see Compiler::call)
       open(BLOCK), open(BLOCK);  // $done, $miss
       isPtr(0, false), br(BR_IF, F->blocks, UNLIKELY);

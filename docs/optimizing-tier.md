@@ -270,8 +270,9 @@ Each pass is short, and each is tested against tier 1 by running the specs.
     saved (tier 1's tryCatch) and re-enters the body at the landing, through D. What a landing reaches is in D, so
     the code after a try, which both the try's end and its catch reach, is emitted in both parts.
   - Not yet: OSR (an entry that takes tier 1's frame), inlining (wasm line tables have no inlined frames).
-  - First numbers (wasm, best of 5, tier 2 against this): leibniz 194 ms to 45 (C: 45), nbody 162 to 81, sieve 243
-    to 138, mandelbrot 139 to 119; fib, binarytrees and maps about the same. First runs need OSR.
+  - Tier 1 on wasm records the feedback pass 1 speculates from (field, index and call sites), as on arm64.
+  - First numbers (wasm, best of 5, tier 2 against this): leibniz 194 ms to 45 (C: 45), nbody 162 to 26, sieve 243
+    to 100, mandelbrot 139 to 118; fib, binarytrees and maps about the same. First runs need OSR.
 
 ## Deoptimization
 
