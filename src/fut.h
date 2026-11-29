@@ -636,6 +636,9 @@ std::string toStr(V, bool quote = false);
 V variantField(Inst* in, int sym);  // an enum variant's field (nil if unset)
 const char* typeName(V);
 extern void (*pollHook)();
+// Counts safepoints that may have run code (a reload, a typed line, a patch): optimized code assumes what it checked
+// before a safepoint still holds after one that didn't (lower_a64.h, C_POLL).
+extern u32 pollEpoch;
 inline TLS jmp_buf* errJmp;
 inline TLS std::string* outSink;  // when set, print() appends here instead of writing to stdout (a test's output)
 inline TLS std::string* errSink;  // when set, an uncaught error's message and trace go here instead of to stderr

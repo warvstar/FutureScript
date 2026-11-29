@@ -250,6 +250,7 @@ struct Fun {  // per-function emission state
   size_t scopeAt = 0;  // first local of the innermost block
   std::vector<int> rets;  // `b` to the shared epilogue
   std::vector<FieldSite> fieldSites;  // tier 1: its field accesses, in order (the optimizing tier reads their caches)
+  std::vector<int> indexSites;        // tier 1: its indexing, in order: each one's cache (zeroed: not always a list)
   bool init = false, top = false, lambda = false, calls = false, test = false;  // test: a `test` block's body (no parameters)
   bool arrow = false;  // a lambda written `{ n -> body }` (expect grows): one parameter, inside its braces
   std::bitset<1024> facts;  // locals proven to hold numbers here, by home + 128 (see proveOperands)
@@ -335,6 +336,7 @@ struct CState {
   [[noreturn]] void reportFailure();
   int firstIC = -1, lastIC = 0;
   const std::vector<FieldSite>* fieldFeedback = nullptr;  // tiering: what tier 1's field caches saw (gen_ir.h)
+  const std::vector<int>* indexFeedback = nullptr;
   int cache(bool store = false) {
     if (editorCheck || !reports.empty()) return lastIC = 0;
     int ic = newIC(store);

@@ -2752,7 +2752,7 @@ struct Compiler : Gen, Namespaces {
     if (tier && spans[nm].end) {
       Span& sp = spans[nm];
       pend.back().tier = {nm, std::string(sp.start, sp.end), file, sp.line, cls, cls < 0 ? intern(nm) : -1, init, stub, nullptr, nullptr, fn, false};
-      pend.back().tier.fieldSites = std::move(f.fieldSites);
+      pend.back().tier.fieldSites = std::move(f.fieldSites), pend.back().tier.indexSites = std::move(f.indexSites);
     }
     F = outer;
     return arity;
@@ -4473,7 +4473,7 @@ struct Compiler : Gen, Namespaces {
   // Tier 2: compile t's source again with its numeric parameters proven (behind an entry guard that falls
   // back to the tier-1 body) and, if `assume`, its recursive calls returning numbers. False if that failed.
   bool tier2(Tier& t, u32 spec, bool assume, const std::set<int>& nonNumbers) {
-    notNum = nonNumbers, tiering = true, file = owner = t.file, fieldFeedback = &t.fieldSites;
+    notNum = nonNumbers, tiering = true, file = owner = t.file, fieldFeedback = &t.fieldSites, indexFeedback = &t.indexSites;
     std::deque<Fun> passes;  // (the optimizing tier may parse twice: gen_ir.h's again())
     for (;;) {
       srcStart = t.text.c_str(), lx = Lexer{srcStart, t.line};

@@ -378,6 +378,9 @@ struct Gen : CState {
   // Else, and for stores inside a transaction (which save the list or buffer first), the helper.
   void index(bool set) {
     Jumps miss;
+    int ic = cache();  // its key is zeroed when the index isn't a list's fast path (the optimizing tier's feedback)
+    F->indexSites.push_back(ic);
+    auto missed = [&] { E(addhi(12, 28, IOFF(ic) >> 12)), E(str(31, 12, IOFF(ic) & 0xfff)); };
     isObject(miss);
     E(set ? ldrh(10, 9) : ldrb(10, 9)), E(cmpwi(10, (u32)K::List));  // a store: not typed
     int notList = E(bcond(NE));
@@ -391,7 +394,7 @@ struct Gen : CState {
     if (set) E(strreg(2, 11, 10)), E(mov(0, 2));
     else E(ldrreg(0, 11, 10));
     int done = E(B);
-    patch(notList);
+    patch(notList), missed();
     // A buffer (a store: not FROZEN, a number): x10 = the index, below n (a dead handle's is 0); x11 = its numbers.
     E(cmpwi(10, (u32)K::Buf)), miss.push_back(E(bcond(NE)));
     if (set) E(ldrw(10, 28, 4)), E(cmpwi(10, 0)), miss.push_back(E(bcond(NE)));
@@ -437,7 +440,7 @@ struct Gen : CState {
     }
     for (int m : miss) patch(m);
     for (int m : typeMiss) patch(m);
-    helper(set ? H_SETI : H_GETI), patch(done);
+    missed(), helper(set ? H_SETI : H_GETI), patch(done);
     for (int d : typeDone) patch(d);
   }
   // x.push(v), x in slot base, v in x0: appended inline when x is an untyped list with spare capacity and no transaction

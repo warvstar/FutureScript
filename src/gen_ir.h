@@ -54,12 +54,12 @@ struct Gen : CState {
 
   void beginFun() {
     if (pass == 2 && !generic) {  // the generic copy: from a block nothing reaches but its guards
-      generic = true, rets.clear(), window = -1, seq = 0, fieldN = 0;
+      generic = true, rets.clear(), window = -1, seq = 0, fieldN = 0, indexN = 0;
       fn.coldBlocks = true, fn.cur = fn.newBlock(true, false);
       return;
     }
     if (building) no("a nested function");
-    fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear(), fieldN = 0, specStores = false;
+    fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear(), fieldN = 0, specStores = false, indexN = 0, pollFails.clear();
   }
   void imm(u32 r, V v) { fn.line = line(), wr(r, fn.konst(v)); }
   void mv(u32 d, u32 s) { wr(d, rd(s)); }
@@ -109,7 +109,15 @@ struct Gen : CState {
     if (h == H_ITER) c.args.push_back(rd(1));  // (the others read x0 alone)
     wr(0, add(std::move(c)));
   }
-  void poll() { add({.op = ir::POLL}); }
+  // Pass 1's safepoint is a check too: one that ran code (a reload: anything may have changed) resumes pass 2 here,
+  // if there is a pass 2 (finish); else it is just the safepoint.
+  std::map<int, std::vector<int>> pollFails;
+  void poll() {
+    fn.line = line();
+    tick();
+    if (pass == 1 && speculate) return void(pollFails[seq - 1].push_back(fn.branch({.sub = ir::C_POLL, .k = pollEpoch})));
+    add({.op = ir::POLL});
+  }
   void fuel() { no("steps"); }
   void traceTouch(uint64_t*) { no("fut test --changed"); }
   void hotCounter(void*, int, const std::vector<int>&) { no("a hot counter"); }
@@ -131,7 +139,10 @@ struct Gen : CState {
       if (F->exit) F->live = true, F->facts.reset(), F->exit();
     }
     if (!fn.blocks[fn.cur].ended) add({.op = ir::RET, .a = rd(0)});
-    if (pass == 1 && !targets.empty()) return pass = 2, Code{};  // building stays: tier2() parses again (again())
+    if (pass == 1 && !targets.empty()) {
+      for (auto& [t, es] : pollFails) targets[t].insert(targets[t].end(), es.begin(), es.end());
+      return pass = 2, Code{};
+    }  // building stays: tier2() parses again (again())
     fn.guard = F->guard, fn.calls = fn.calls || F->calls, building = false, pass = 1, generic = false;
     Code k = lowerA64(fn);
     k.name = F->k.name, k.file = F->k.file;
@@ -306,8 +317,29 @@ struct Gen : CState {
     }
     wr(0, add({.op = ir::FIELD, .sub = set, .a = rd(0), .b = set ? rd(2) : -1, .k = sym, .ic = cache(set)}));
   }
+  // A list indexed by a number: its element, behind checks that it is a list and the index in range (that the site's
+  // cache in tier 1 says it never saw anything else); a failure resumes pass 2 here.
+  size_t indexN = 0;
+  bool listSite() {
+    size_t n = indexN++;
+    if (pass != 1 || !speculate || !indexFeedback || n >= indexFeedback->size()) return false;
+    int ic = (*indexFeedback)[n];
+    return ic && vm->ics[ic].key != 0;
+  }
   void index(bool set) {
     fn.line = line();
+    tick();
+    if (listSite()) {
+      auto fail = [&](ir::Ins b) { targets[seq - 1].push_back(fn.branch(b)); };
+      int l = rd(0), x = guardNum(rd(1)), v = set ? rd(2) : -1;
+      fail({.sub = ir::C_KIND, .flags = set, .a = l, .k = (int64_t)K::List});
+      if (set) fail({.sub = ir::C_NOTXN});
+      int base = add({.op = ir::LISTBASE, .a = l}), n = add({.op = ir::LISTLEN, .ty = ir::NUM, .a = l});
+      fail({.sub = ir::C_INBOUNDS, .a = x, .b = n});
+      if (set) add({.op = ir::SETELEM, .a = base, .b = x, .args = {v}});
+      else v = add({.op = ir::ELEM, .a = base, .b = x});
+      return wr(0, v);
+    }
     ir::Ins i{.op = ir::INDEX, .sub = set, .a = rd(0), .b = rd(1)};
     if (set) i.args.push_back(rd(2));
     wr(0, add(std::move(i)));

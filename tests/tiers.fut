@@ -86,3 +86,22 @@ fn catxy(o) { return o.x + o.y }
 for s in 0..3000 { catxy(A()) }
 sa.x = "a"
 print(catxy(sa)) // expect: as
+fn at(xs, i) { return xs[i] }  // a list while hot; then a map, a string index, an index out of range
+var xs = [1, 2, 3]
+for s in 0..3000 { at(xs, s % 3) }
+print(at(xs, 2)) // expect: 3
+print(at({a: 5}, "a")) // expect: 5
+try { at(xs, 3) } catch e { print("range") } // expect: range
+fn put(xs, i, v) { xs[i] = v return xs }  // stores, then inside a transaction (which saves the list first)
+for s in 0..3000 { put(xs, s % 3, s) }
+try { atomic { put(xs, 0, 99) throw "undo" } } catch e { print(e) } // expect: undo
+print(xs) // expect: [2997, 2998, 2999]
+fn mark(n) {  // sieve's loops
+  var f = []
+  for i in 0..n { f.push(true) }
+  var c = 0
+  for i in 2..n { if f[i] { c += 1 var j = i * i while j < n { f[j] = false j += i } } }
+  return c
+}
+for s in 0..50 { mark(100) }
+print(mark(1000)) // expect: 168

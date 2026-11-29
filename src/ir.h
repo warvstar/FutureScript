@@ -41,6 +41,10 @@ enum Op : uint8_t {
   SLOTS,      // instance a's slots (a raw address; a C_HDR branch dominating it checked a's class)
   GETSLOT,    // slot k of slots a
   SETSLOT,    // slot k of slots a = b
+  LISTBASE,   // list a's elements (a raw address; a C_KIND branch dominating it checked a is a list)
+  LISTLEN,    // list a's length, a number
+  ELEM,       // element b (a number C_INBOUNDS checked) of elements a
+  SETELEM,    // element b of elements a = args[0]
   JMP,     // succ[0]
   BRANCH,  // sub: Cond; true: succ[0], false: succ[1]
   RET,     // a
@@ -54,6 +58,9 @@ enum Cond : uint8_t {
   C_NONZERO, // a's bits are not 0
   C_HDR,     // a is an object whose header word is b's bits (a CONST): an instance of one class and slot count
   C_NOTXN,   // no transaction is open
+  C_KIND,    // a is an object of kind k (flags 1: and its byte of flags is 0: an untyped list)
+  C_INBOUNDS,// 0 <= a < b, numbers
+  C_POLL,    // the safepoint: true unless one ran code (pollEpoch is no longer k); no false edge: just the safepoint
 };
 struct Ins {
   Op op;

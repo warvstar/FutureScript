@@ -19,6 +19,7 @@ static std::vector<Fn*> builtins[16];  // by object kind, then method sym
 std::vector<V> consts;
 std::string mainFile;
 void (*pollHook)();
+u32 pollEpoch;
 std::string* asmListing;
 bool inferEffectsWanted;
 bool verbose, noTier;
@@ -908,6 +909,7 @@ static void rt_poll() {
   // (atomic: another thread sets bits, the ticker for one)
   if (isolateStopped()) __atomic_store_n(&vm->poll, 0, __ATOMIC_RELAXED), ERR("@isolate stopped: the isolate that started this one ended with an error");
   u32 bits = __atomic_load_n(&vm->poll, __ATOMIC_RELAXED);
+  if (bits & ~(8u | 128u)) __atomic_fetch_add(&pollEpoch, 1u, __ATOMIC_RELAXED);  // code may run here (see fut.h)
   if (bits & 16) isolateReloadPoint();  // a reload stops this isolate
   if (bits & 8) isolateYield();         // a pool isolate's turn is up
   if (bits & 64) isolateExitPoint();     // (wasm threads) a worker thread asked the main one to end the process
