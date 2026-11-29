@@ -21,6 +21,7 @@ struct Passes {
   int R(int v) { return f.R(v); }
   bool isConst(int v) { return v == 0 || (f.ins[v].op == ir::CONST && !(f.ins[v].flags & 1)); }  // (1: hoisted)
   explicit Passes(ir::Func& fn) : f(fn) {}
+  bool carryEnds = false;  // the lowering carries a list's end through a loop that pushes onto it (pushEnds())
   bool numSlots = false;  // the lowering reads a slot that is checked to be a number into a d-register (types())
 
   // ---- 0. speculation's clean-up: a checked value replaces its operand wherever the check dominates; operations
@@ -165,6 +166,8 @@ struct Passes {
         Ins& i = f.ins[u];
         auto num = [&](int v) { return v >= 0 && ty[R(v)] == ir::NUM; };
         if (i.op == ir::NUMOF && num(i.a)) { f.fwd[u] = R(i.a), changed = true; continue; }
+        if (i.op == ir::NUMOF && !(i.flags & 1) && f.ins[R(i.a)].op == ir::HELPER && f.ins[R(i.a)].sub == H_NUMCHK)
+          i.flags |= 1, changed = true;  // (the helper returns only a number)
         if (i.op == ir::NEG && num(i.a)) { i.op = ir::FNEG, i.ty = ir::NUM, changed = true; continue; }
         if (i.op == ir::BIN || (i.op == ir::BRANCH && i.sub == ir::C_CMP)) {
           uint8_t fl = uint8_t(num(i.a) | num(i.b) << 1);
@@ -247,7 +250,8 @@ struct Passes {
     int last = -1;                       // the block before P (e, or the last guard hoisted)
     std::vector<int> latches;
     std::vector<char> in;  // the loop's blocks
-    bool kills = false;    // something in it may run code
+    bool kills = false;    // something in it may run code (or change what loads read: a push)
+    bool runs = false;     // something in it may run code (a checked list's push only appends: its method is built in)
   };
   bool loopAt(int e, Loop& L) {  // e ends in a C_ENTRY with a resume point: its loop
     if (!reachable[e] || f.blocks[e].cold) return false;
@@ -285,7 +289,10 @@ struct Passes {
     }
     for (size_t b = 0; b < nb; b++) if (L.in[b] && !dominates(L.H, (int)b)) return false;  // (a try's landing in it)
     for (size_t b = 0; b < nb; b++)
-      if (L.in[b]) for (int u : f.blocks[b].code) if (f.fwd[u] < 0 && killsFacts(f.ins[u])) L.kills = true;
+      if (L.in[b])
+        for (int u : f.blocks[b].code)
+          if (f.fwd[u] < 0 && killsFacts(f.ins[u]))
+            L.kills = true, L.runs = L.runs || !(f.ins[u].op == ir::LISTPUSH && (f.ins[u].flags & 1));
     return true;
   }
   bool invariant(Loop& L, int v, const std::vector<char>& moved) {  // defined before L (or moved out of it)
@@ -322,7 +329,7 @@ struct Passes {
         if (!L.in[b] || f.blocks[b].cold) continue;
         Ins g = f.ins[f.blocks[b].code.back()];
         if (g.op != ir::BRANCH) continue;
-        bool holds = g.sub == ir::C_KIND || g.sub == ir::C_NEBITS || g.sub == ir::C_ISNUM || ((g.sub == ir::C_HDR || g.sub == ir::C_NOTXN) && !L.kills);
+        bool holds = g.sub == ir::C_KIND || g.sub == ir::C_NEBITS || g.sub == ir::C_ISNUM || ((g.sub == ir::C_HDR || g.sub == ir::C_NOTXN) && !L.runs);
         if (!holds || !invariant(L, g.a, none) || !invariant(L, g.b, none) || !everyIteration(L, b)) continue;
         if (!done.insert(factOf(g)).second) continue;
         int n = f.newBlock(true, true);
@@ -355,7 +362,7 @@ struct Passes {
     for (size_t e = 0; e < rpoAt.size(); e++) {
       Loop L;
       if (!loopAt((int)e, L)) continue;
-      if (L.kills) continue;
+      if (L.runs) continue;  // (a push: lists' lengths and bytes stay in)
       const Facts& at = factsOut[L.P];
       std::set<int64_t> stored;  // slots stored to in the loop
       for (size_t b = 0; b < rpoAt.size(); b++)
@@ -382,8 +389,8 @@ struct Passes {
               ok = h >= 0 && (h >> 16 & 0xffff) > i.k && !stored.count(i.k);
               break;
             }
-            case ir::LISTBASE: case ir::LISTLEN: ok = at.conds.count(Key{ir::C_KIND, R(i.a), (int64_t)K::List}) ||
-                                                      at.conds.count(Key{ir::C_KIND | 1 << 8, R(i.a), (int64_t)K::List}); break;  // (factOf)
+            case ir::LISTBASE: case ir::LISTLEN: ok = !L.kills && (at.conds.count(Key{ir::C_KIND, R(i.a), (int64_t)K::List}) ||
+                                                      at.conds.count(Key{ir::C_KIND | 1 << 8, R(i.a), (int64_t)K::List})); break;  // (factOf)
             default: ok = false;
           }
           if (!ok) { idx++; continue; }
@@ -414,6 +421,8 @@ struct Passes {
         int p = i.op == ir::BRANCH && i.sub == ir::C_INBOUNDS && !(i.flags & 1) ? R(i.a)
               : (i.op == ir::ELEM || i.op == ir::SETELEM) && !(i.flags & 1) ? R(i.b) : -1;
         if (p > 0 && f.ins[p].op == ir::PHI && ty[p] == ir::NUM) uses[p].push_back(u);
+        if (i.op == ir::BRANCH && i.sub == ir::C_CMP && i.flags == 3)  // (a counter only compared: a candidate too)
+          for (int o : {R(i.a), R(i.b)}) if (o > 0 && f.ins[o].op == ir::PHI && ty[o] == ir::NUM) uses[o];
       }
     if (uses.empty()) return false;
     std::map<int, int> raw;     // phi -> its raw copy
@@ -637,6 +646,67 @@ struct Passes {
         }
     }
     if (any) reach();
+    return any;
+  }
+  // A loop whose one push (flags 1, bytes first, its value unused) is onto a list from before the loop, with
+  // nothing else in it that could change the list (no call; only stores, pure operations, tests, safepoints): the
+  // bytes' end is loaded before the loop (LISTEND) and carried in a phi, each push taking it and making the next.
+  // Each push still stores the end, so the list is as it was at any way out; this only drops the reload, which
+  // waits on the last iteration's store (sieve's fill).
+  bool pushEnds() {
+    reach();
+    std::vector<int> uses(f.ins.size(), 0);
+    for (size_t v = 1; v < f.ins.size(); v++) {
+      if (f.fwd[v] >= 0) continue;
+      Ins& i = f.ins[v];
+      if (i.a > 0) uses[R(i.a)]++;
+      if (i.b > 0) uses[R(i.b)]++;
+      for (int a : i.args) if (a > 0) uses[R(a)]++;
+    }
+    bool any = false;
+    for (int e : rpo) {
+      Loop L;
+      if (!loopAt(e, L)) continue;
+      int push = -1;
+      bool ok = true;
+      for (size_t b = 0; b < L.in.size() && ok; b++) {
+        if (!L.in[b]) continue;
+        for (int v : f.blocks[b].code) {
+          if (f.fwd[v] >= 0) continue;
+          Ins& i = f.ins[v];
+          if (i.op == ir::LISTPUSH) { ok = ok && push < 0, push = v; continue; }
+          bool fine = pure(i) || i.op == ir::SETELEM || i.op == ir::SETSLOT || i.op == ir::GSTORE || i.op == ir::JMP ||
+                      (i.op == ir::BRANCH && (i.sub != ir::C_CMP || i.flags == 3));
+          if (!fine) { ok = false; break; }
+        }
+      }
+      if (!ok || push < 0) continue;
+      Ins& p = f.ins[push];
+      int l = R(p.a), pb = p.block;
+      if (!(p.flags & 1) || !p.sub || !p.args.empty() || uses[push] || isConst(l) || !everyIteration(L, pb)) continue;
+      int lb = f.ins[l].block;
+      if (lb < 0 || lb >= (int)rpoAt.size() || L.in[lb] || !dominates(lb, L.H)) continue;
+      auto& hp = f.blocks[L.H].preds;
+      int q = -1, outside = 0;
+      for (int pr : hp) if (std::find(L.latches.begin(), L.latches.end(), pr) == L.latches.end()) q = pr, outside++;
+      if (outside != 1 || q < 0 || f.ins[f.blocks[q].code.back()].op != ir::JMP) continue;
+      // the end before the loop, in q before its jump
+      Ins le{.op = ir::LISTEND, .a = l};
+      le.block = q, le.line = p.line;
+      f.ins.push_back(le), f.fwd.push_back(-1);
+      int e0 = (int)f.ins.size() - 1;
+      auto& qc = f.blocks[q].code;
+      qc.insert(qc.end() - 1, e0);
+      Ins ph{.op = ir::PHI};
+      ph.block = L.H, ph.line = p.line;
+      for (int pr : hp) ph.args.push_back(pr == q ? e0 : push);
+      f.ins.push_back(ph), f.fwd.push_back(-1);
+      int phv = (int)f.ins.size() - 1;
+      auto& hc = f.blocks[L.H].code;
+      hc.insert(hc.begin(), phv);
+      f.ins[push].args = {phv};
+      any = true;
+    }
     return any;
   }
   // A branch on a phi, alone in its block (an element read's two ways meeting, then a test of it): each way that
@@ -918,7 +988,9 @@ struct Passes {
         Key c = factOf(i);
         if (std::get<0>(c) >= 0 && s.conds.count(c)) { fold(b, 0), changed = true; continue; }
       }
-      if (killsFacts(i)) std::erase_if(s.conds.v, [](const Key& c) { return !lasting(std::get<0>(c)); }), s.vals.clear();
+      if (i.op == ir::LISTPUSH && (i.flags & 1))  // (a checked list's push runs no code: lists' lengths and bytes change)
+        std::erase_if(s.vals.v, [](auto& e) { int op = std::get<0>(e.first); return op == ir::LISTBASE || op == ir::LISTLEN; });
+      else if (killsFacts(i)) std::erase_if(s.conds.v, [](const Key& c) { return !lasting(std::get<0>(c)); }), s.vals.clear();
     }
     return changed;
   }
@@ -1072,6 +1144,7 @@ struct Passes {
     if (!::optSwitch("FUT_OPT_NOINTS")) intIndices();
     if (!::optSwitch("FUT_OPT_NOTHREAD")) threadBranches();
     if (!::optSwitch("FUT_OPT_NOQUIET")) quietEpochs();
+    if (carryEnds && !::optSwitch("FUT_OPT_NOPUSHEND")) pushEnds();
     if (numSlots && !::optSwitch("FUT_OPT_NOBATCH")) types(true), batchChecks();
     split(), layout(), types(true);
   }

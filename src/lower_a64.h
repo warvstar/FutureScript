@@ -48,7 +48,7 @@ struct Lower : Passes {
   std::vector<std::pair<int, int>> fix;  // (instruction, block) branches to patch
   std::vector<int> deopts;               // guard branches to the deopt jump
 
-  explicit Lower(ir::Func& fn) : Passes(fn) { numSlots = !::optSwitch("FUT_OPT_NONUMSLOTS"); }
+  explicit Lower(ir::Func& fn) : Passes(fn) { numSlots = !::optSwitch("FUT_OPT_NONUMSLOTS"), carryEnds = true; }
 
   // ---- 3. liveness and intervals ----
   // Only calls to compiled code clobber the allocated registers: a helper (a safepoint, a generic operation's slow
@@ -757,7 +757,22 @@ struct Lower : Passes {
       case ir::CAUGHT: if (!dead) putX(v, 0); return;
       case ir::FIELD: field(i); return putX(v, 0);
       case ir::INDEX: index(i); return putX(v, 0);
-      case ir::LISTPUSH: listPush(i); return putX(v, 0);
+      case ir::LISTPUSH:
+        if (!i.args.empty()) return pushEnd(i, v);
+        listPush(i);
+        return putX(v, 0);
+      case ir::LISTEND: {  // a list's bytes' end, or 0
+        if (dead) return;
+        u32 a = getX(i.a, 9), d = dstX(v);
+        E(mvn(9, a)), E(tstptr(9));
+        int np = E(bcond(NE));
+        E(andaddr(9, a)), E(ldrh(10, 9)), E(cmpwi(10, (u32)K::List));
+        int nl = E(bcond(NE));
+        E(ldr(d, 9, LIST_B + 8));
+        int done = E(B);
+        patchHere(np), patchHere(nl), E(movz(d, 0, 0)), patchHere(done);
+        return putX(v, d);
+      }
       case ir::TYPECHK: {
         args({i.a});
         int skip = i.flags & 1 ? (E(bicsz(27, 0)), E(bcond(NE))) : -1;
@@ -945,6 +960,33 @@ struct Lower : Passes {
       patchTo(E(B), back);
     });
   }
+  // A push whose bytes' end is carried (Passes::pushEnds): no reload of it; the new end is v's. Out of line: the
+  // values' way, or the method, then the end read again.
+  void pushEnd(Ins& i, int v) {
+    E(andaddr(9, getX(i.a, 9)));
+    u32 e = getX(i.args[0], 11), d = dstX(v);
+    int c = R(i.b);
+    E(ldr(12, 9, LIST_B + 16)), E(cmp(e, 12));
+    int full = E(bcond(HS));
+    E(movz(12, isConst(c) && (V)f.ins[c].k == TRUE_ ? 1 : 0, 0)), E(strbreg(12, e, 31));
+    E(addi(d, e, 1)), E(str(d, 9, LIST_B + 8));
+    putX(v, d);
+    int back = (int)k.c.size();
+    later([this, full, back, v, list = i.a, val = i.b, ic = i.ic] {
+      patchHere(full);
+      args({val, list}), E(andaddr(9, 1));
+      std::vector<int> slow;
+      pushWay(false, true, slow);
+      int again = E(B);
+      for (int j : slow) patchHere(j);
+      auto live = saveLive();
+      E(str(1, SP, 0)), E(str(0, SP, 8)), callWindow(1, S_push, false, ic, 0), restoreLive(live);
+      patchHere(again);
+      u32 d2 = dstX(v), lr = getX(list, 9);
+      E(andaddr(9, lr)), E(ldr(d2, 9, LIST_B + 8)), putX(v, d2);
+      patchTo(E(B), back);
+    });
+  }
   void patchHere(int at) { patchTo(at, (int)k.c.size()); }
   void patchTo(int at, int to) {
     u32& c = k.c[at];
@@ -998,7 +1040,6 @@ struct Lower : Passes {
         if (int a = R(i.a); !isConst(a) && loc[a].k == Loc::D) {  // (a slot read into a d-register: types())
           // a number is ordered with itself; a NaN may be one too (not tagged), which the bits tell, out of line
           u32 d = (u32)loc[a].n;
-          if (getenv("X_NOCHK")) { if (t != next) branchTo(B, t); return; }
           E(fcmp(d, d));
           int nan = E(bcond(VS)), back = (int)k.c.size();
           later([this, nan, back, d, fl] {
@@ -1015,7 +1056,6 @@ struct Lower : Passes {
         if (int a = R(i.a); !isConst(a) && loc[a].k == Loc::D && !isNum((V)i.k)) {  // (ABSENT, of a slot read: types())
           // a number is ordered with itself, so not k's bits; a NaN is compared out of line
           u32 d = (u32)loc[a].n;
-          if (getenv("X_NOCHK")) { if (t != next) branchTo(B, t); return; }
           E(fcmp(d, d));
           int nan = E(bcond(VS)), back = (int)k.c.size();
           later([this, nan, back, d, fl, bits = (uint64_t)i.k] {
@@ -1201,7 +1241,7 @@ struct Lower : Passes {
 
   void dump() {
     static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "bin", "neg", "not", "addi", "iadd", "intof", "fofi", "gload", "gstore", "call", "helper", "poll",
-                                  "field", "index", "callw", "construct", "listpush", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "trybegin", "tryend", "tstore", "tload", "caught", "fuel", "capload", "capstore", "effin", "inventer", "invleave", "reenter", "jmp", "branch", "ret"};
+                                  "field", "index", "callw", "construct", "listpush", "listend", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "trybegin", "tryend", "tstore", "tload", "caught", "fuel", "capload", "capstore", "effin", "inventer", "invleave", "reenter", "jmp", "branch", "ret"};
     for (int b : order) {
       fprintf(stderr, "b%d [%d..%d] preds", b, bstart[b], bend[b]);
       for (int p : f.blocks[b].preds) fprintf(stderr, " b%d", p);

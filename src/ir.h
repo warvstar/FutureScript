@@ -44,7 +44,9 @@ enum Op : uint8_t {
               // symbol (0: a call); flags: 1 super (k2: the class's global slot)
   CONSTRUCT,  // C(args): args = window[0..n], the class first
   LISTPUSH,   // a.push(b), inline when it can be; else the method (ic: that call's); flags 1: a is checked to be an
-              // untyped list and no transaction open; sub 1: the bytes' way first (b is true or false)
+              // untyped list and no transaction open; sub 1: the bytes' way first (b is true or false); args {e}:
+              // the bytes' end is e (raw: LISTEND, or the last push's) and this is the new end (Passes::pushEnds)
+  LISTEND,    // the end of a's bytes (raw, 0 when a is no list or has none), loaded before a loop that pushes
   TYPECHK,    // a must have type k (site: k2); flags: 1 no call for a number
   COLLECT,    // sub: the helper (H_LIST, H_MAP, H_PRINTARGS), over args = the slots it reads
   NUMOF,      // a, which a C_ISNUM branch dominating it found to be a number (flags 1: the parser proved it); no
