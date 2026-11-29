@@ -1293,6 +1293,15 @@ def runner_reloc(exe):
         r = subprocess.run(["node", tool, str(ROOT / "examples" / f"{ex}.fut"), str(edited), str(ROOT / "examples" / f"{ex}.fut")], capture_output=True, text=True, timeout=300)
         if r.returncode:
             return False, f"{ex}: " + (r.stdout + r.stderr).strip()
+    # what a run alone does, a server doesn't: a first run that fails isn't undone, and a missing method's call (caught)
+    # interns no symbol, so the next compile numbers its names as the client's runtime does (src/rt.cpp, rtInit)
+    runs = [ROOT / "build" / f"reloc-run{i}.fut" for i in range(3)]
+    runs[0].write_text('var z = nil\nprint("first")\nz.foo()\n')
+    runs[1].write_text('var z = nil\ntry { z.foo() } catch e { print("caught") }\n')
+    runs[2].write_text(runs[1].read_text() + 'fn brandNew(q) { return q + 1 }\nprint(brandNew(41))\n')
+    r = subprocess.run(["node", tool, "--loose", *map(str, runs)], capture_output=True, text=True, timeout=300)
+    if r.returncode:
+        return False, "runs: " + (r.stdout + r.stderr).strip()
     # web/site.mjs --patches: a site without sources shows what the one with them shows
     r = subprocess.run(["node", str(ROOT / "tools" / "wasm-reloc" / "site-check.mjs"), str(ROOT / "examples" / "hello-ui.fut")], capture_output=True, text=True, timeout=300)
     if r.returncode:

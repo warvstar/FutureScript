@@ -1379,6 +1379,9 @@ void rtInit() {
   }
   static const char* syms[] = {KEYWORDS(SYM_STR) EXTRA_SYMS(SYM_STR)};
   for (const char* s : syms) intern(s);
+  // and now, not where a run first asks for it (an unknown method's call does): a symbol a run interns isn't the
+  // compiler's, so a server, which only compiles, would give its number to another name (tools/wasm-reloc)
+  invariantSym();
   vm = vmNew();  // the main isolate's
   gcInit();
   heapUse(heapNew(vm->runs));

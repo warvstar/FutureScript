@@ -1,7 +1,10 @@
 // Reloads compiled by a server: does a client that has no sources, applying a server's patches, end up as one that
 // compiled them?
-//   node tools/wasm-reloc/reloc.mjs P0.fut P1.fut [P2.fut ...]   (DUMP=dir: write differing modules there; FUT_INTERP=1:
-//   every instance interprets the code, as the interpreting Worker does)
+//   node tools/wasm-reloc/reloc.mjs [--root dir] [--loose] P0.fut P1.fut [P2.fut ...]   (DUMP=dir: write differing modules
+//   there; FUT_INTERP=1: every instance interprets the code, as the interpreting Worker does)
+// --root dir: the program is at its path below dir (P0's), so its imports are read from there (by the client and
+// server; the patched clients read nothing). --loose: any program, not one made to move: it may hold no addresses or
+// slots in code, so the moved and skewed clients' modules may be the client's.
 // Three fut.wasm instances go through the same steps (P0, then a reload to P1, and so on):
 // - a client compiles each step and runs its top level, which changes its heap, caches and collections;
 // - a server only compiles, and makes a patch of each step (fut.patch);
@@ -21,10 +24,15 @@
 //   so its addresses move with it, and its output and state must be the client's. A step that
 // doesn't compile fails on both clients; one whose top level fails is rolled back on both (the patched client with
 // the server's revert patch).
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
 import { createFut, patchTag, sourcesFresh } from "../../web/fut.js";
 
-const steps = process.argv.slice(2).map((f) => readFileSync(f, "utf8"));
+const argv = process.argv.slice(2), flag = (f) => (argv.includes(f) ? (argv.splice(argv.indexOf(f), 1), true) : false);
+const rootAt = argv.indexOf("--root"), root = rootAt >= 0 ? resolve(argv.splice(rootAt, 2)[1]) : null, loose = flag("--loose");
+const steps = argv.map((f) => readFileSync(f, "utf8"));
+const main = root ? "/" + relative(root, resolve(argv[0])) : "/app/main.fut";
+const readRoot = (p) => (root && existsSync(join(root, p)) && statSync(join(root, p)).isFile() ? readFileSync(join(root, p)) : null);
 const wasm = await WebAssembly.compile(readFileSync(new URL("../../build/fut.wasm", import.meta.url)));
 const runWasm = await WebAssembly.compile(readFileSync(new URL("../../build/fut-run.wasm", import.meta.url)));
 const enc = new TextEncoder(), dec = new TextDecoder();
@@ -48,17 +56,17 @@ async function side(kind, other) {
     wasm: kind == "runtime" ? runWasm : wasm, noTier: true, verbose: false, heapMB: kind == "heap" ? 48 : 32, std: "/std", interp: !!process.env.FUT_INTERP,  // (FUT_INTERP=1: interpreting twins)
     move: kind == "moved" ? [3, 1000, 5] : undefined,
     importModule: (f) => import(new URL("../../std/" + f.slice(5), import.meta.url)),  // (std's JS modules)
-    read: (p) => (kind == "patched" || kind == "skewed" || kind == "moved" || kind == "runtime" || kind == "heap" ? null : files.has(p) ? enc.encode(files.get(p)) : p.startsWith("/std/") ? readStd(p) : null),
+    read: (p) => (kind == "patched" || kind == "skewed" || kind == "moved" || kind == "runtime" || kind == "heap" ? null : files.has(p) ? enc.encode(files.get(p)) : p.startsWith("/std/") ? readStd(p) : readRoot(p)),
     write: (fd, b) => (fd == 1 ? (cur.out += dec.decode(b)) : (cur.err += dec.decode(b))),
     dump: (b) => cur.mods.push(b),
   });
   for (let i = 0; i < steps.length; i++) {
-    files.set("/app/main.fut", steps[i]), result.push((cur = { mods: [], out: "", err: "" }));
-    const file = i == 0 ? "/app/main.fut" : null;
+    files.set(main, steps[i]), result.push((cur = { mods: [], out: "", err: "" }));
+    const file = i == 0 ? main : null;
     if (kind == "client") cur.ok = await fut.step(file, true);
     else if (kind == "server") {
       ({ bytes: cur.patch, ok: cur.ok } = await fut.patch(file));
-      if (cur.ok && !other[i].ok) cur.revert = fut.revertPatch();  // it compiled, and failed when the client ran it
+      if (cur.ok && !other[i].ok && i) cur.revert = fut.revertPatch();  // a reload that compiled, and failed when the client ran it (a first run that fails isn't undone)
     } else {
       if (kind == "skewed") fut.exports.fut_slots_take(i ? 3 : 70);
       try { cur.ok = await fut.applyPatch(other[i].patch, true, () => other[i].revert ?? Promise.reject(new Error("no revert patch: the client's reload didn't fail"))); }
@@ -83,7 +91,7 @@ function stateDiff([a, as], [b, bs], skip) {  // "" if the same, else the sectio
 // Each patch's tag: the files it was compiled from, which are fresh at its step and not at the next one that changes
 // them; and an instance started otherwise (another heap) refuses the first patch, by name.
 function tagProblems(s) {
-  const t = patchTag(server[s].patch), at = (i) => (p) => (p == "/app/main.fut" ? enc.encode(steps[i]) : p.startsWith("/std/") ? readStd(p) : null);
+  const t = patchTag(server[s].patch), at = (i) => (p) => (p == main ? enc.encode(steps[i]) : p.startsWith("/std/") ? readStd(p) : readRoot(p));
   if (!t || t.build === undefined) return ["the patch has no tag"];
   if (!server[s].ok) return t.sources ? ["a failed compile's patch names sources"] : [];
   const out = sourcesFresh(t, at(s)) ? [] : [`its tag's sources (${t.files.join(", ")}) aren't the step's`];
@@ -109,7 +117,7 @@ for (let s = 0; s < steps.length; s++) {
       if (o.ok != c.ok || o.out != c.out) problems.push(`the ${name} client ${o.ok ? "ran" : "failed"} and printed ${JSON.stringify(o.out.slice(0, 200))}${o.err ? ` (stderr ${JSON.stringify(o.err.slice(0, 300))})` : ""}`);
       // (the moved client's are rewritten; fut-run.wasm puts its areas where fut.wasm does, so its are fut.wasm's,
       // byte for byte, which a Cloudflare Worker, which can't compile a rewritten module, relies on)
-      if (!process.env.FUT_INTERP && o.ok && name == "moved" && s == 0 && sameMods(o.mods, c.mods)) problems.push("the moved client's modules are the client's: nothing moved");
+      if (!process.env.FUT_INTERP && !loose && o.ok && name == "moved" && s == 0 && sameMods(o.mods, c.mods)) problems.push("the moved client's modules are the client's: nothing moved");
       if (!process.env.FUT_INTERP && o.ok && name == "runtime" && !sameMods(o.mods, c.mods)) problems.push("the runtime client's modules aren't the client's: fut-run.wasm's areas aren't where fut.wasm's are");
       const d = stateDiff(o.state, c.state, "slots");
       if (d) problems.push(`${name}'s state differs: ${d}`);
@@ -124,7 +132,7 @@ for (let s = 0; s < steps.length; s++) {
   if (k.ok != c.ok || k.out != c.out) problems.push(`the skewed client ${k.ok ? "ran" : "failed"} and printed ${JSON.stringify(k.out.slice(0, 200))}${k.err ? ` (stderr ${JSON.stringify(k.err.slice(0, 300))})` : ""}`);
   const frames = (e) => (e ?? "").match(/^ *at .*\)$/gm)?.join("\n") ?? "";  // stack traces: its slots' line tables
   if (frames(k.err) != frames(c.err)) problems.push(`the skewed client's stack trace: ${JSON.stringify(frames(k.err))}, the client's ${JSON.stringify(frames(c.err))}`);
-  if (s == 0 && !process.env.FUT_INTERP && sameMods(k.mods, c.mods)) problems.push("the skewed client's modules are the client's: its slots are the server's");
+  if (s == 0 && !process.env.FUT_INTERP && !loose && sameMods(k.mods, c.mods)) problems.push("the skewed client's modules are the client's: its slots are the server's");
   problems.push(...tagProblems(s));
   if (patched[s] && patched[s].out != c.out) problems.push(`the patched client printed ${JSON.stringify(patched[s].out.slice(0, 200))}, the client ${JSON.stringify(c.out.slice(0, 200))}`);
   const bytes = c.mods.reduce((n, m) => n + m.length, 0);
