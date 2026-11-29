@@ -3,8 +3,9 @@
 Status: 2D float textures and samplers are built: `texture2d`, `texture2d<unfilterable>`, `sampler`,
 `sampler<nonfiltering>`; `sample`, `sampleLevel`, `sampleBias`, `sampleGrad`, `load`, and `width(level)`,
 `height(level)` and `levels()` in place of `size` until gpu fns have `vec2u`. `load` takes `x, y` as u32s for the same
-reason. The rest of this document (integer, cube, array, 3D, depth and storage textures, comparison samplers, gather,
-render to texture) is the design the gpu fn translator (`src/wgsl.cpp`), its CPU run (`src/gpu_eval.cpp`) and
+reason. Render to texture is built as `g.pass({target | targets, depth, clear | keep})` rather than `g.frame(rgb, {...})`
+(fut has no optional parameters), and a `depth32float` texture is read as a `texture2d<unfilterable>`. The rest of
+this document (integer, cube, array, 3D, depth and storage textures, comparison samplers, gather) is the design the gpu fn translator (`src/wgsl.cpp`), its CPU run (`src/gpu_eval.cpp`) and
 `std/gpu` will follow.
 
 The rule is the same as for every other gpu fn feature: a gpu fn that uses a texture runs on the CPU too, and computes

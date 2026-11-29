@@ -118,11 +118,12 @@ function target(c, w, h) {  // the texture frames are drawn into: headless, the 
   c.depth = c.dev.createTexture({ size: [w, h], format: "depth24plus", usage: RENDER_ATTACHMENT });  // pipelines made with depth test it
   c.depthView = c.depth.createView();
 }
-function pass(c, draws, load) {  // one render pass of draws ([pipeline, bind, vertices, count]), submitted
+// one render pass of draws ([pipeline, bind, vertices, count]), submitted: into the frame, or t (fg_frameto's textures)
+function pass(c, draws, load, t = null) {
   const enc = c.dev.createCommandEncoder();
   const p = enc.beginRenderPass({
-    colorAttachments: [{ view: c.view, loadOp: load, storeOp: "store", clearValue: c.clear }],
-    depthStencilAttachment: { view: c.depthView, depthLoadOp: load, depthStoreOp: "store", depthClearValue: 1 },
+    colorAttachments: (t ? t.colors : [c.view]).map((view) => ({ view, loadOp: load, storeOp: "store", clearValue: t ? t.clear : c.clear })),
+    depthStencilAttachment: { view: t ? t.depth : c.depthView, depthLoadOp: load, depthStoreOp: "store", depthClearValue: 1 },
   });
   for (const [pipe, binds, vbuf, count] of draws) {
     p.setPipeline(pipe);
@@ -137,19 +138,26 @@ function pass(c, draws, load) {  // one render pass of draws ([pipeline, bind, v
 // error scopes, costs a phone much of its frame.
 function flush(c) {  // a Promise of the pass's error, or null if no draws were waiting
   if (!c?.batch?.length) return null;
+  if (c.onTex) {  // (fg_frameto cleared them)
+    const draws = c.batch, t = c.onTex;
+    return (c.batch = []), later(c, () => pass(c, draws, "load", t));
+  }
   const draws = c.batch, first = !c.cleared;
   c.batch = [], (c.cleared = true);
   return later(c, () => pass(c, draws, first ? "clear" : "load"), () => first && c.frame && (c.cleared = false));  // (it didn't clear)
 }
 function clearFrame(c) {  // the frame's waiting draws; a frame with none still clears. A Promise of the error, if it drew
-  if (!c.frame) return null;
+  const tex = c.onTex ? flush(c) : null;  // (draws into textures waiting: the frame's went before them)
+  if (!c.frame) return tex;
   if (c.batch?.length) return flush(c);
-  if (c.cleared) return null;
+  if (c.cleared) return tex;
   const p = later(c, () => pass(c, [], "clear"));
-  return (c.cleared = true), p;
+  c.cleared = true;
+  return tex ? Promise.all([tex, p]).then(([a, b]) => a || b) : p;
 }
 function endFrame(c) {  // a window's: the frame to its canvas, which the page shows at its next rendering
   if (!c.frame || c.headless) return;
+  flush(c), (c.onTex = null);  // (draws into textures go first)
   clearFrame(c);
   later(c, () => {
     const tex = c.context.getCurrentTexture(), enc = c.dev.createCommandEncoder();
@@ -336,18 +344,29 @@ export async function fg_render(g, shader, vs, fs, attrs, topology, layouts) {
   } : undefined;
   topology &= ~24;
   if (!(topology >= 0 && topology <= 4)) return fail("fg_render: topology is 0 triangle-list, 1 point-list, 2 line-list, 3 triangle-strip, 4 line-strip"), 0;
+  // attrs: the vertex buffer's formats, then after a '|' what it draws into: color formats and a depth one (the frame's
+  // format and depth24plus if none)
+  const [vertex, targets = ""] = (attrs ?? "").split("|");
+  const colors = [];
+  let depthFormat = "depth24plus";
+  for (const f of targets.split(" ").filter(Boolean)) {
+    if (f == "depth24plus" || f == "depth32float") depthFormat = f;
+    else if (!Object.hasOwn(TEXELS, f)) return fail(`fg_render: unknown format "${f}" (rgba8unorm, rgba8unorm-srgb, r8unorm, rgba16float, r32float, depth32float, ...)`), 0;
+    else colors.push({ format: f, blend });
+  }
+  if (!colors.length) colors.push({ format: c.format, blend });
   const va = [];
   let stride = 0;
-  for (const f of (attrs ?? "").split(" ").filter(Boolean)) {
+  for (const f of vertex.split(" ").filter(Boolean)) {
     if (!Object.hasOwn(SIZES, f)) return fail(`fg_render: unknown vertex format "${f}" (float32, float32x2, uint32x4, unorm8x4, ...)`), 0;
     va.push({ format: f, offset: stride, shaderLocation: va.length }), (stride += SIZES[f]);
   }
   const d = {
     layout: null,
     vertex: { module: s.p, entryPoint: vs || undefined, buffers: va.length ? [{ arrayStride: stride, stepMode: "vertex", attributes: va }] : [] },
-    fragment: { module: s.p, entryPoint: fs || undefined, targets: [{ format: c.format, blend }] },
+    fragment: { module: s.p, entryPoint: fs || undefined, targets: colors },
     primitive: { topology: TOPOLOGIES[topology] },
-    depthStencil: { format: "depth24plus", depthWriteEnabled: depth, depthCompare: depth ? "less" : "always" },
+    depthStencil: { format: depthFormat, depthWriteEnabled: depth, depthCompare: depth ? "less" : "always" },
   };
   let p = null;
   const ok = await scoped(c, () => {
@@ -398,7 +417,7 @@ export async function fg_group(g, layout, resources) {
 
 // ---- textures and samplers
 const TEXELS = { rgba8unorm: 4, "rgba8unorm-srgb": 4, bgra8unorm: 4, "bgra8unorm-srgb": 4, r8unorm: 1, rg8unorm: 2, rgba16float: 8,
-  r16float: 2, rg16float: 4, r32float: 4, rg32float: 8, rgba32float: 16 };
+  r16float: 2, rg16float: 4, r32float: 4, rg32float: 8, rgba32float: 16, depth32float: 4 };
 // A 2D texture of w x h texels with levels mip levels: sampled, copied to and from, and drawn into
 export async function fg_texture(g, w, h, format, levels) {
   const c = ctx(g);
@@ -407,12 +426,14 @@ export async function fg_texture(g, w, h, format, levels) {
   const most = Math.floor(Math.log2(Math.max(w, h))) + 1;
   if (!(levels >= 1 && levels <= most)) return fail(`fg_texture: a ${w}x${h} texture has 1 to ${most} levels, not ${levels}`), 0;
   if (!Object.hasOwn(TEXELS, format)) return fail(`fg_texture: unknown format "${format}" (rgba8unorm, rgba8unorm-srgb, r8unorm, rgba16float, r32float, ...)`), 0;
-  let t = null;
+  let t = null, v = null, rv = null;
+  const usage = TEXTURE_BINDING | TEX_COPY_SRC | RENDER_ATTACHMENT | (format == "depth32float" ? 0 : TEX_COPY_DST);  // (a depth texture is drawn, not written)
   const ok = await scoped(c, () => {
-    t = c.dev.createTexture({ size: [w, h], format, mipLevelCount: levels, usage: TEXTURE_BINDING | TEX_COPY_DST | TEX_COPY_SRC | RENDER_ATTACHMENT });
+    t = c.dev.createTexture({ size: [w, h], format, mipLevelCount: levels, usage });
+    (v = t.createView()), (rv = t.createView({ mipLevelCount: 1 }));
   });
   if (!ok) return t?.destroy(), 0;
-  return add(TEXTURE, g, { t, v: t.createView(), w, h, levels, texel: TEXELS[format] });
+  return add(TEXTURE, g, { t, v, rv, w, h, levels, format, texel: TEXELS[format] });
 }
 function texLevel(g, tex, lv, what) {
   const o = get(g, tex, TEXTURE);
@@ -425,6 +446,7 @@ export function fg_texwrite(g, tex, lv, data, bytes) {
   const c = ctx(g), l = c ? texLevel(g, tex, lv, "fg_texwrite") : null;
   if (!l) return;
   const want = l.w * l.h * l.t.texel;
+  if (l.t.format == "depth32float") return void fail("fg_texwrite: a depth32float texture is drawn into (as a frame's depth), not written");
   if (!data || bytes < want) return void fail(`fg_texwrite: level ${lv} is ${want} bytes, got ${bytes}`);
   flush(c);  // the frame's draws so far see the texture as it was
   later(c, () => c.queue.writeTexture({ texture: l.t.t, mipLevel: lv }, bytesAt(data, want, "fg_texwrite"), { bytesPerRow: l.w * l.t.texel, rowsPerImage: l.h }, [l.w, l.h]));
@@ -499,6 +521,7 @@ export function fg_dispatch(g, pipeline, binds, x, y, z) {
 export function fg_frame(g, rgb) {
   const c = ctx(g);
   if (!c) return 0;
+  if (c.onTex) flush(c), (c.onTex = null);
   if (!c.headless && inflight.size) return Promise.all(inflight).then(() => fg_frame(g, rgb));  // (see fg_error)
   c.clear = { r: ((rgb >> 16) & 255) / 255, g: ((rgb >> 8) & 255) / 255, b: (rgb & 255) / 255, a: 1 };
   if (!c.headless) {
@@ -516,9 +539,44 @@ export function fg_draw(g, pipeline, binds, vbuf, count) {
   const c = ctx(g), p = c ? get(g, pipeline, RENDER) : null;
   const bs = p ? handles(g, binds, BIND, "fg_draw: group") : null, v = bs && vbuf ? get(g, vbuf, BUFFER) : null;
   if (!p || !bs || (vbuf && !v)) return;
-  if (!c.frame) return void fail("fg_draw: no frame (call fg_frame first)");
+  if (!c.frame && !c.onTex) return void fail("fg_draw: no frame (call fg_frame first)");
   if (count < 0) return void fail("fg_draw: a negative vertex count");
   (c.batch ??= []).push([p.p, bs, v?.p, count]);  // (sent by flush)
+}
+
+// Draw into textures until the next fg_frame: colors (texture handles, a pass's targets in order; their level 0) and
+// depth (a depth32float texture, or 0 for a depth24plus buffer of ours), all one size. rgb >= 0 clears them to it (and
+// depth to 1) now; -1 keeps what they hold.
+export function fg_frameto(g, colors, depth, rgb) {
+  const c = ctx(g);
+  if (!c) return 0;
+  const ts = handles(g, colors, TEXTURE, "fg_frameto: target");
+  if (!ts) return 0;
+  if (ts.length < 1 || ts.length > 8) return fail(`fg_frameto: 1 to 8 color targets, not ${ts.length}`), 0;
+  let d = null;
+  if (depth) {
+    const o = get(g, depth, TEXTURE);
+    if (!o) return fail(`fg_frameto: depth: ${err}`), 0;
+    if ((d = o.p).format != "depth32float") return fail("fg_frameto: depth is a depth32float texture"), 0;
+  }
+  const first = ts[0];
+  for (let i = 0; i < ts.length; i++) {
+    const t = ts[i];
+    if (!t) return fail(`fg_frameto: target ${i} has no texture`), 0;
+    if (t.format == "depth32float") return fail(`fg_frameto: target ${i} is a depth texture: it goes in depth`), 0;
+    if (t.w != first.w || t.h != first.h) return fail(`fg_frameto: target ${i} is ${t.w}x${t.h}, and target 0 ${first.w}x${first.h}`), 0;
+  }
+  if (d && (d.w != first.w || d.h != first.h)) return fail(`fg_frameto: depth is ${d.w}x${d.h}, and the targets ${first.w}x${first.h}`), 0;
+  flush(c);  // (the frame's draws, or other textures')
+  if (!d && (!c.ownDepth || c.odw != first.w || c.odh != first.h)) {
+    c.ownDepth?.destroy();
+    c.ownDepth = c.dev.createTexture({ size: [first.w, first.h], format: "depth24plus", usage: RENDER_ATTACHMENT });
+    (c.ownDepthView = c.ownDepth.createView()), (c.odw = first.w), (c.odh = first.h);
+  }
+  const clear = { r: ((rgb >> 16) & 255) / 255, g: ((rgb >> 8) & 255) / 255, b: (rgb & 255) / 255, a: 1 };
+  c.onTex = { colors: ts.map((t) => t.rv), depth: d ? d.rv : c.ownDepthView, clear };
+  if (rgb >= 0) { const t = c.onTex; later(c, () => pass(c, [], "clear", t)); }
+  return 1;
 }
 
 export function fg_present(g) {

@@ -72,6 +72,14 @@ struct Ctx {
   WGPUTexture depth = nullptr;  // every pass's depth buffer, the frame's size (pipelines made with depth test it)
   WGPUTextureView depthView = nullptr;
   uint32_t dw = 0, dh = 0;
+  // drawing into textures (fg_frameto) instead of the frame: their views, and a depth texture of theirs or one of ours
+  bool onTex = false, texCleared = false;
+  WGPUColor texClear{0, 0, 0, 1};
+  std::vector<WGPUTextureView> texColors;
+  WGPUTextureView texDepth = nullptr;
+  WGPUTexture ownDepth = nullptr;  // the depth24plus buffer of texture passes given no depth texture, their size
+  WGPUTextureView ownDepthView = nullptr;
+  uint32_t odw = 0, odh = 0;
 };
 struct Obj {
   Kind kind;
@@ -79,9 +87,9 @@ struct Obj {
   void* p;
   uint64_t size = 0;  // buffers
 };
-struct Tex {  // a texture, and the view a group binds
+struct Tex {  // a texture, the view a group binds, and the view a pass draws into (level 0)
   WGPUTexture t = nullptr;
-  WGPUTextureView v = nullptr;
+  WGPUTextureView v = nullptr, rv = nullptr;
   WGPUTextureFormat format;
   uint32_t w, h, levels, texel;
 };
@@ -122,7 +130,7 @@ static void releaseObj(const Obj& o) {
     case LAYOUT: wgpuBindGroupLayoutRelease((WGPUBindGroupLayout)o.p); break;
     case TEX: {
       Tex* t = (Tex*)o.p;
-      wgpuTextureViewRelease(t->v), wgpuTextureRelease(t->t);
+      wgpuTextureViewRelease(t->v), wgpuTextureViewRelease(t->rv), wgpuTextureRelease(t->t);
       delete t;
       break;
     }
@@ -246,16 +254,22 @@ static void ensureDepth(Ctx* c) {  // a depth buffer the size of the frame
   c->depthView = wgpuTextureCreateView(c->depth, nullptr);
   c->dw = c->w, c->dh = c->h;
 }
-static bool pass(Ctx* c, WGPURenderPipeline pipe, const std::vector<WGPUBindGroup>& binds, WGPUBuffer vbuf, uint32_t count) {  // one render pass, submitted
-  ensureDepth(c);
+// one render pass, submitted: into the frame, or the textures fg_frameto chose (the first pass of either clears them)
+static bool pass(Ctx* c, WGPURenderPipeline pipe, const std::vector<WGPUBindGroup>& binds, WGPUBuffer vbuf, uint32_t count) {
+  bool cleared = c->onTex ? c->texCleared : c->cleared;
+  std::vector<WGPURenderPassColorAttachment> as;
+  for (WGPUTextureView v : c->onTex ? c->texColors : std::vector<WGPUTextureView>{c->texView}) {
+    WGPURenderPassColorAttachment a = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    a.view = v, a.loadOp = cleared ? WGPULoadOp_Load : WGPULoadOp_Clear, a.storeOp = WGPUStoreOp_Store, a.clearValue = c->onTex ? c->texClear : c->clear;
+    as.push_back(a);
+  }
+  if (!c->onTex) ensureDepth(c);
   WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(c->dev, nullptr);
-  WGPURenderPassColorAttachment a = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-  a.view = c->texView, a.loadOp = c->cleared ? WGPULoadOp_Load : WGPULoadOp_Clear, a.storeOp = WGPUStoreOp_Store, a.clearValue = c->clear;
   WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
-  da.view = c->depthView, da.depthLoadOp = c->cleared ? WGPULoadOp_Load : WGPULoadOp_Clear, da.depthStoreOp = WGPUStoreOp_Store;
+  da.view = c->onTex ? c->texDepth : c->depthView, da.depthLoadOp = cleared ? WGPULoadOp_Load : WGPULoadOp_Clear, da.depthStoreOp = WGPUStoreOp_Store;
   da.depthClearValue = 1;
   WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-  rp.colorAttachmentCount = 1, rp.colorAttachments = &a, rp.depthStencilAttachment = &da;
+  rp.colorAttachmentCount = as.size(), rp.colorAttachments = as.data(), rp.depthStencilAttachment = &da;
   WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(enc, &rp);
   if (pipe) {
     wgpuRenderPassEncoderSetPipeline(p, pipe);
@@ -269,7 +283,10 @@ static bool pass(Ctx* c, WGPURenderPipeline pipe, const std::vector<WGPUBindGrou
 }
 static bool clearFrame(Ctx* c) {  // a frame with no draws still clears
   if (!c->frame || c->cleared) return true;
+  bool on = c->onTex;  // (the frame's, while drawing into textures)
+  c->onTex = false;
   bool ok = scoped(c, [&] { return pass(c, nullptr, {}, nullptr, 0); });
+  c->onTex = on;
   return c->cleared = ok, ok;
 }
 static void endFrame(Ctx* c) {  // window: present and give the texture back
@@ -298,6 +315,8 @@ static void closeCtx(Ctx* c) {
   if (c->target) wgpuTextureRelease(c->target);
   if (c->depthView) wgpuTextureViewRelease(c->depthView);
   if (c->depth) wgpuTextureRelease(c->depth);
+  if (c->ownDepthView) wgpuTextureViewRelease(c->ownDepthView);
+  if (c->ownDepth) wgpuTextureRelease(c->ownDepth);
   if (c->surface) {
     if (c->w) wgpuSurfaceUnconfigure(c->surface);
     wgpuSurfaceRelease(c->surface);
@@ -563,6 +582,7 @@ API int64_t fg_compute(int64_t g, int64_t shader, const char* entry, const char*
   return add(COMPUTE, g, p);
 }
 
+static bool textureFormat(const std::string& n, WGPUTextureFormat& f, uint32_t& texel, const char* what);
 static bool vertexFormat(const std::string& name, WGPUVertexFormat& f, uint64_t& size) {
   static const struct { const char* n; WGPUVertexFormat f; uint64_t size; } formats[] = {
       {"uint8", WGPUVertexFormat_Uint8, 1}, {"uint8x2", WGPUVertexFormat_Uint8x2, 2}, {"uint8x4", WGPUVertexFormat_Uint8x4, 4},
@@ -599,9 +619,13 @@ API int64_t fg_render(int64_t g, int64_t shader, const char* vs, const char* fs,
   bool blend = topology & 16;
   topology &= ~24;
   if (topology < 0 || topology > 4) return fail("fg_render: topology is 0 triangle-list, 1 point-list, 2 line-list, 3 triangle-strip, 4 line-strip"), 0;
+  // attrs: the vertex buffer's formats, then after a '|' what it draws into: color formats and a depth one (the frame's
+  // format and depth24plus if none)
+  std::string all = attrs ? attrs : "", targets;
+  if (size_t bar = all.find('|'); bar != std::string::npos) targets = all.substr(bar + 1), all.resize(bar);
   std::vector<WGPUVertexAttribute> va;
   uint64_t stride = 0;
-  for (const char* p = attrs ? attrs : ""; *p;) {
+  for (const char* p = all.c_str(); *p;) {
     while (*p == ' ') p++;
     const char* q = p;
     while (*q && *q != ' ') q++;
@@ -614,21 +638,42 @@ API int64_t fg_render(int64_t g, int64_t shader, const char* vs, const char* fs,
   }
   WGPUVertexBufferLayout vb = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
   vb.stepMode = WGPUVertexStepMode_Vertex, vb.arrayStride = stride, vb.attributeCount = va.size(), vb.attributes = va.data();
-  WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
-  target.format = c->format;
   WGPUBlendState sourceOver = WGPU_BLEND_STATE_INIT;
   sourceOver.color = {WGPUBlendOperation_Add, WGPUBlendFactor_SrcAlpha, WGPUBlendFactor_OneMinusSrcAlpha};
   sourceOver.alpha = {WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrcAlpha};
-  if (blend) target.blend = &sourceOver;
+  std::vector<WGPUColorTargetState> ts;
+  WGPUTextureFormat depthFormat = WGPUTextureFormat_Depth24Plus;
+  for (const char* p = targets.c_str(); *p;) {
+    while (*p == ' ') p++;
+    const char* q = p;
+    while (*q && *q != ' ') q++;
+    if (q == p) break;
+    std::string n(p, q);
+    p = q;
+    WGPUTextureFormat f;
+    uint32_t texel;
+    if (n == "depth24plus") { depthFormat = WGPUTextureFormat_Depth24Plus; continue; }
+    if (!textureFormat(n, f, texel, "fg_render")) return 0;
+    if (f == WGPUTextureFormat_Depth32Float) { depthFormat = f; continue; }
+    WGPUColorTargetState t = WGPU_COLOR_TARGET_STATE_INIT;
+    t.format = f;
+    ts.push_back(t);
+  }
+  if (targets.empty()) {
+    WGPUColorTargetState t = WGPU_COLOR_TARGET_STATE_INIT;
+    t.format = c->format;
+    ts.push_back(t);
+  }
+  for (auto& t : ts) if (blend) t.blend = &sourceOver;
   WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
-  frag.module = (WGPUShaderModule)s->p, frag.entryPoint = sv(fs), frag.targetCount = 1, frag.targets = &target;
+  frag.module = (WGPUShaderModule)s->p, frag.entryPoint = sv(fs), frag.targetCount = ts.size(), frag.targets = ts.data();
   WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
   d.vertex.module = (WGPUShaderModule)s->p, d.vertex.entryPoint = sv(vs);
   d.vertex.bufferCount = va.empty() ? 0 : 1, d.vertex.buffers = &vb;
   d.primitive.topology = topologies[topology];
   d.fragment = &frag;
   WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
-  ds.format = WGPUTextureFormat_Depth24Plus, ds.depthWriteEnabled = depth ? WGPUOptionalBool_True : WGPUOptionalBool_False;
+  ds.format = depthFormat, ds.depthWriteEnabled = depth ? WGPUOptionalBool_True : WGPUOptionalBool_False;
   ds.depthCompare = depth ? WGPUCompareFunction_Less : WGPUCompareFunction_Always;
   d.depthStencil = &ds;
   if (!pipelineLayout(c, g, layouts, d.layout, "fg_render: layouts")) return 0;
@@ -711,16 +756,17 @@ API int64_t fg_group(int64_t g, int64_t layout, const char* resources) {
 }
 
 // ---- textures and samplers
-static bool textureFormat(const std::string& n, WGPUTextureFormat& f, uint32_t& texel) {
+static bool textureFormat(const std::string& n, WGPUTextureFormat& f, uint32_t& texel, const char* what) {
   static const struct { const char* n; WGPUTextureFormat f; uint32_t texel; } formats[] = {
       {"rgba8unorm", WGPUTextureFormat_RGBA8Unorm, 4}, {"rgba8unorm-srgb", WGPUTextureFormat_RGBA8UnormSrgb, 4},
       {"bgra8unorm", WGPUTextureFormat_BGRA8Unorm, 4}, {"bgra8unorm-srgb", WGPUTextureFormat_BGRA8UnormSrgb, 4},
       {"r8unorm", WGPUTextureFormat_R8Unorm, 1}, {"rg8unorm", WGPUTextureFormat_RG8Unorm, 2},
       {"rgba16float", WGPUTextureFormat_RGBA16Float, 8}, {"r16float", WGPUTextureFormat_R16Float, 2}, {"rg16float", WGPUTextureFormat_RG16Float, 4},
-      {"r32float", WGPUTextureFormat_R32Float, 4}, {"rg32float", WGPUTextureFormat_RG32Float, 8}, {"rgba32float", WGPUTextureFormat_RGBA32Float, 16}};
+      {"r32float", WGPUTextureFormat_R32Float, 4}, {"rg32float", WGPUTextureFormat_RG32Float, 8}, {"rgba32float", WGPUTextureFormat_RGBA32Float, 16},
+      {"depth32float", WGPUTextureFormat_Depth32Float, 4}};
   for (auto& e : formats)
     if (n == e.n) return f = e.f, texel = e.texel, true;
-  return fail("fg_texture: unknown format \"" + n + "\" (rgba8unorm, rgba8unorm-srgb, r8unorm, rgba16float, r32float, ...)");
+  return fail(std::string(what) + ": unknown format \"" + n + "\" (rgba8unorm, rgba8unorm-srgb, r8unorm, rgba16float, r32float, depth32float, ...)");
 }
 // A 2D texture of w x h texels with levels mip levels: sampled, copied to and from, and drawn into
 API int64_t fg_texture(int64_t g, int w, int h, const char* format, int levels) {
@@ -732,17 +778,22 @@ API int64_t fg_texture(int64_t g, int w, int h, const char* format, int levels) 
   while ((std::max(w, h) >> most) > 0) most++;
   if (levels < 1 || levels > most) return fail("fg_texture: a " + std::to_string(w) + "x" + std::to_string(h) + " texture has 1 to " + std::to_string(most) + " levels, not " + std::to_string(levels)), 0;
   Tex* t = new Tex;
-  if (!textureFormat(format ? format : "", t->format, t->texel)) return delete t, 0;
+  if (!textureFormat(format ? format : "", t->format, t->texel, "fg_texture")) return delete t, 0;
   t->w = w, t->h = h, t->levels = levels;
   WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
   d.size = {(uint32_t)w, (uint32_t)h, 1}, d.format = t->format, d.mipLevelCount = levels;
-  d.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc | WGPUTextureUsage_RenderAttachment;
+  d.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopySrc | WGPUTextureUsage_RenderAttachment;
+  if (t->format != WGPUTextureFormat_Depth32Float) d.usage |= WGPUTextureUsage_CopyDst;  // (a depth texture is drawn, not written)
   bool ok = scoped(c, [&] {
     t->t = wgpuDeviceCreateTexture(c->dev, &d);
     t->v = t->t ? wgpuTextureCreateView(t->t, nullptr) : nullptr;
-    return t->v != nullptr;
+    WGPUTextureViewDescriptor rd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+    rd.mipLevelCount = 1;
+    t->rv = t->t ? wgpuTextureCreateView(t->t, &rd) : nullptr;
+    return t->v && t->rv;
   });
   if (!ok) {
+    if (t->rv) wgpuTextureViewRelease(t->rv);
     if (t->v) wgpuTextureViewRelease(t->v);
     if (t->t) wgpuTextureRelease(t->t);
     return delete t, 0;
@@ -765,6 +816,7 @@ API void fg_texwrite(int64_t g, int64_t tex, int lv, const void* data, int64_t b
   Tex* t = c ? level(g, tex, lv, w, h, "fg_texwrite") : nullptr;
   if (!t) return;
   uint64_t want = (uint64_t)w * h * t->texel;
+  if (t->format == WGPUTextureFormat_Depth32Float) return (void)fail("fg_texwrite: a depth32float texture is drawn into (as a frame's depth), not written");
   if (!data || (uint64_t)bytes < want) return (void)fail("fg_texwrite: level " + std::to_string(lv) + " is " + std::to_string(want) + " bytes, got " + std::to_string(bytes));
   scoped(c, [&] {
     WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
@@ -884,6 +936,7 @@ API int fg_frame(int64_t g, int rgb) {
   Ctx* c = ctx(g);
   if (!c) return 0;
   c->clear = {((rgb >> 16) & 255) / 255.0, ((rgb >> 8) & 255) / 255.0, (rgb & 255) / 255.0, 1};
+  c->onTex = false;
   if (c->headless) return c->tex = c->target, c->texView = c->targetView, c->frame = true, c->cleared = false, 1;
   if (!pthread_main_np()) return fail("fg_frame: the window's frames must be drawn on the main thread"), 0;
   endFrame(c);  // a frame left open is shown first
@@ -916,12 +969,59 @@ API void fg_draw(int64_t g, int64_t pipeline, const char* binds, int64_t vbuf, i
   if (!p || !handles(g, binds, BIND, bs, "fg_draw: group")) return;
   Obj* v = vbuf ? get(g, vbuf, BUF) : nullptr;
   if (vbuf && !v) return;
-  if (!c->frame) return (void)fail("fg_draw: no frame (call fg_frame first)");
+  if (!c->frame && !c->onTex) return (void)fail("fg_draw: no frame (call fg_frame first)");
   if (count < 0) return (void)fail("fg_draw: a negative vertex count");
   std::vector<WGPUBindGroup> groups;
   for (void* b : bs) groups.push_back((WGPUBindGroup)b);
   if (scoped(c, [&] { return pass(c, (WGPURenderPipeline)p->p, groups, v ? (WGPUBuffer)v->p : nullptr, count); }))
-    c->cleared = true;
+    (c->onTex ? c->texCleared : c->cleared) = true;
+}
+
+// Draw into textures until the next fg_frame: colors (texture handles, a pass's targets in order; their level 0) and
+// depth (a depth32float texture, or 0 for a depth24plus buffer of ours), all one size. rgb >= 0 clears them to it (and
+// depth to 1) now; -1 keeps what they hold.
+API int fg_frameto(int64_t g, const char* colors, int64_t depth, int rgb) {
+  LOCK;
+  Ctx* c = ctx(g);
+  if (!c) return 0;
+  std::vector<void*> ts;
+  if (!handles(g, colors, TEX, ts, "fg_frameto: target")) return 0;
+  if (ts.empty() || ts.size() > 8) return fail("fg_frameto: 1 to 8 color targets, not " + std::to_string(ts.size())), 0;
+  Tex* d = nullptr;
+  if (depth) {
+    Obj* o = get(g, depth, TEX);
+    if (!o) return fail(std::string("fg_frameto: depth: ") + err), 0;
+    d = (Tex*)o->p;
+    if (d->format != WGPUTextureFormat_Depth32Float) return fail("fg_frameto: depth is a depth32float texture"), 0;
+  }
+  Tex* first = nullptr;
+  std::vector<WGPUTextureView> views;
+  for (size_t i = 0; i < ts.size(); i++) {
+    Tex* t = (Tex*)ts[i];
+    if (!t) return fail("fg_frameto: target " + std::to_string(i) + " has no texture"), 0;
+    if (t->format == WGPUTextureFormat_Depth32Float) return fail("fg_frameto: target " + std::to_string(i) + " is a depth texture: it goes in depth"), 0;
+    if (!first) first = t;
+    if (t->w != first->w || t->h != first->h) return fail("fg_frameto: target " + std::to_string(i) + " is " + std::to_string(t->w) + "x" + std::to_string(t->h) + ", and target 0 " + std::to_string(first->w) + "x" + std::to_string(first->h)), 0;
+    views.push_back(t->rv);
+  }
+  if (d && (d->w != first->w || d->h != first->h)) return fail("fg_frameto: depth is " + std::to_string(d->w) + "x" + std::to_string(d->h) + ", and the targets " + std::to_string(first->w) + "x" + std::to_string(first->h)), 0;
+  if (!d && (!c->ownDepth || c->odw != first->w || c->odh != first->h)) {
+    if (c->ownDepthView) wgpuTextureViewRelease(c->ownDepthView);
+    if (c->ownDepth) wgpuTextureRelease(c->ownDepth);
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.size = {first->w, first->h, 1}, td.format = WGPUTextureFormat_Depth24Plus, td.usage = WGPUTextureUsage_RenderAttachment;
+    c->ownDepth = wgpuDeviceCreateTexture(c->dev, &td);
+    c->ownDepthView = wgpuTextureCreateView(c->ownDepth, nullptr);
+    c->odw = first->w, c->odh = first->h;
+  }
+  c->onTex = true, c->texColors = views, c->texDepth = d ? d->rv : c->ownDepthView;
+  c->texCleared = rgb < 0;
+  if (rgb >= 0) {
+    c->texClear = {((rgb >> 16) & 255) / 255.0, ((rgb >> 8) & 255) / 255.0, (rgb & 255) / 255.0, 1};
+    if (!scoped(c, [&] { return pass(c, nullptr, {}, nullptr, 0); })) return 0;
+    c->texCleared = true;
+  }
+  return 1;
 }
 
 API void fg_present(int64_t g) {

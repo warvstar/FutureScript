@@ -48,10 +48,10 @@ W toU32(float f) {  // WGSL's u32(f): toward zero, within 0 .. the largest f32 b
 
 // ---- textures on the CPU: an image (gpu.image's map: width, height, format, levels, each level's bytes) and a sampler
 // (a map of WebGPU's sampler fields), read and filtered as WebGPU says (textures.md) ----
-enum Fmt { RGBA8, RGBA8_SRGB, BGRA8, BGRA8_SRGB, R8, RG8, RGBA16F, R16F, RG16F, R32F, RG32F, RGBA32F };
+enum Fmt { RGBA8, RGBA8_SRGB, BGRA8, BGRA8_SRGB, R8, RG8, RGBA16F, R16F, RG16F, R32F, RG32F, RGBA32F, DEPTH32F };
 struct FmtInfo { const char* name; int bytes; };
 const FmtInfo FORMATS[] = {{"rgba8unorm", 4}, {"rgba8unorm-srgb", 4}, {"bgra8unorm", 4}, {"bgra8unorm-srgb", 4}, {"r8unorm", 1},
-                           {"rg8unorm", 2}, {"rgba16float", 8}, {"r16float", 2}, {"rg16float", 4}, {"r32float", 4}, {"rg32float", 8}, {"rgba32float", 16}};
+                           {"rg8unorm", 2}, {"rgba16float", 8}, {"r16float", 2}, {"rg16float", 4}, {"r32float", 4}, {"rg32float", 8}, {"rgba32float", 16}, {"depth32float", 4}};
 struct Image {
   int w = 0, h = 0, fmt = RGBA8, texel = 4;
   std::vector<const uint8_t*> levels;
@@ -714,7 +714,7 @@ struct Run {
     std::string f = is(fv, K::Str) ? toStr(fv) : "";
     im.fmt = -1;
     for (int i = 0; i < (int)(sizeof FORMATS / sizeof *FORMATS); i++) if (f == FORMATS[i].name) im.fmt = i, im.texel = FORMATS[i].bytes;
-    if (im.fmt < 0) ERR("@argument %s: an image's format is rgba8unorm, rgba8unorm-srgb, bgra8unorm, r8unorm, rg8unorm, rgba16float, r32float, rgba32float, ..., got %s", w.c_str(), toStr(fv, true).c_str());
+    if (im.fmt < 0) ERR("@argument %s: an image's format is rgba8unorm, rgba8unorm-srgb, bgra8unorm, r8unorm, rg8unorm, rgba16float, r32float, rgba32float, depth32float, ..., got %s", w.c_str(), toStr(fv, true).c_str());
     if (!is(lv, K::List) || !as<List>(lv)->size()) ERR("@argument %s: an image has levels, a list of each mip level's bytes", w.c_str());
     for (size_t l = 0; l < as<List>(lv)->size(); l++) {
       V b = as<List>(lv)->v()[l];

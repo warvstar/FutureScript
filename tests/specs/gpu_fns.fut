@@ -716,3 +716,18 @@ test "textures: load, sample, filter and address as WebGPU does, on the CPU" {
   expect compileErr(T + "gpu fn f(m: T): vec4f \{ return m.t.sample(vec2f(0), vec2f(0)) }").has("sample() takes a sampler first")
   expect compileErr(T + "gpu fn f(m: T): vec4f \{ return m.t.blur(1) }").has("a texture's methods are sample(s, uv)")
 }
+
+// A fragment fn's colors, a pass's target each (g.pass({targets: [...]})), and its depth
+type Gbuf = {albedo: vec4f, normal: vec4f, depth: num}
+gpu fragment fn gbufFs(f: FragmentIn): Gbuf { return {albedo: vec4f(1), normal: vec4f(0, 0, 1, 0), depth: f.coord.z} }
+gpu fragment fn plainFs(f: FragmentIn): vec4f { return f.coord }
+
+test "fragment colors: a target each, named in wgsl()'s colors" {
+  expect wgsl(gbufFs).colors == ["albedo", "normal"] && wgsl(plainFs).colors == [""]
+  var w = wgsl(gbufFs).wgsl
+  expect w.has("@location(0) albedo: vec4f") && w.has("@location(1) normal: vec4f") && w.has("@builtin(frag_depth) depth: f32")
+  var depth = {width: 1, height: 1, format: "depth32float", levels: [f32s([0.25])]}
+  expect readDepth({t: depth}) == 0.25
+}
+type DepthTex = {t: texture2d<unfilterable>}
+gpu fn readDepth(d: DepthTex): num { return d.t.load(0, 0, 0).x }

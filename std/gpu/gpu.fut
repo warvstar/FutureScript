@@ -48,6 +48,7 @@ extern gpu fn fg_layout(long, str): long
 extern gpu fn fg_group(long, long, str): long
 extern gpu fn fg_dispatch(long, long, str, int, int, int)
 extern gpu fn fg_frame(long, int): int
+extern gpu fn fg_frameto(long, str, long, int): int
 extern gpu fn fg_draw(long, long, str, long, int)
 extern gpu fn fg_present(long)
 extern gpu fn fg_pixels(long, ptr): long
@@ -135,9 +136,9 @@ fn texelBytes(format): num {
   if format == "r8unorm" { return 1 }
   if format == "rg8unorm" || format == "r16float" { return 2 }
   if format == "rgba16float" || format == "rg32float" { return 8 }
-  if format == "rg16float" || format == "r32float" { return 4 }
+  if format == "rg16float" || format == "r32float" || format == "depth32float" { return 4 }
   if format == "rgba32float" { return 16 }
-  throw "gpu: an image's format is rgba8unorm, rgba8unorm-srgb, bgra8unorm, bgra8unorm-srgb, r8unorm, rg8unorm, rgba16float, r16float, rg16float, r32float, rg32float or rgba32float, not {format}"
+  throw "gpu: an image's format is rgba8unorm, rgba8unorm-srgb, bgra8unorm, bgra8unorm-srgb, r8unorm, rg8unorm, rgba16float, r16float, rg16float, r32float, rg32float rgba32float or depth32float, not {format}"
 }
 fn levelSize(n: num, level: num): num {
   var s = n
@@ -341,8 +342,12 @@ pub class Pipeline {
   var size = 64
   var layouts  // a gpu fn's groups: [{name, names, h}], group i the i-th (nil: bind's, the shader's own layout)
   var groups   // the Groups it draws or runs with, one for each of its layouts: p.groups = [...] changes them
-  fn binds(): str {
-    if self.layouts == nil { return "{self.bind}" }
+  var colors   // a render pipeline's fragment fn's colors, a target each (nil: a WGSL one's, not known)
+  var made     // a render pipeline's fg_render args, to make it again for a pass's targets: [shader, vs, fs, attrs, flags, layouts, bind list]
+  var variants // a pass's targets' formats -> [its pipeline for them, and bind group]
+  fn binds(): str { return self.bindsWith(self.bind) }
+  fn bindsWith(bind: num): str {
+    if self.layouts == nil { return "{bind}" }
     var n = self.groups == nil ? 0 : self.groups.len()
     if n != self.layouts.len() {
       var want = ""
@@ -356,27 +361,57 @@ pub class Pipeline {
     }
     return s
   }
+  // the pipeline and its bind group for what f draws into: made for a pass's targets the first time they're drawn
+  fn on(f: Frame): list {
+    if f.formats == "" { return [self.h, self.bind] }
+    if self.colors != nil && self.colors.len() != f.targets {
+      var names = self.colors.join(", ")
+      throw "gpu draw: this pipeline's fragment fn returns {self.colors.len()} color{self.colors.len() == 1 ? "" : "s ({names})"}, and the pass has {f.targets} target{f.targets == 1 ? "" : "s"}"
+    }
+    if self.variants == nil { self.variants = {} }
+    if !self.variants.has(f.formats) {
+      var m = self.made
+      var h = check(fg_render(self.g.h, m[0], m[1], m[2], m[3] + "|" + f.formats, m[4], m[5]), "gpu render pipeline for {f.formats}")
+      self.variants[f.formats] = [h, bindings(self.g, h, m[6])]
+    }
+    return self.variants[f.formats]
+  }
   fn free() {
     if self.bind != 0 { fg_release(self.bind) self.bind = 0 }
     if self.h != 0 { fg_release(self.h) self.h = 0 }
+    if self.variants != nil {
+      for k in self.variants { var v = self.variants[k] if v[1] != 0 { fg_release(v[1]) } fg_release(v[0]) }
+      self.variants = nil
+    }
   }
 }
 
+// What draws go into: the frame (g.frame), or textures (g.pass). Draws go into the latest one begun.
 pub class Frame {
   var g
+  var n = 0         // which of g's frames and passes it is
+  var formats = ""  // a pass's: its targets' formats, then its depth's ("" for the frame)
+  var targets = 1   // its color targets
+  fn latest(what: str) {
+    if self.n != self.g.frames { throw "gpu {what}: this frame is over: g.frame() and g.pass() begin another, and draws go into the latest" }
+  }
   // fill the frame with f, a gpu fn (uv: vec2f, ...): vec4f run for each pixel: uv is (0, 0) at the top left and
   // (1, 1) at the bottom right, the result (r, g, b, a) from 0 to 1. f's other parameters get args. A frame's
   // paints all see the args of its last paint of f.
   fn paint(f, args: list): Frame {
+    self.latest("paint")
     var k = self.g.kernel(f, "paint")
     k.setArgs(args, 1)
-    fg_draw(self.g.h, k.p.h, k.p.binds(), 0, 3)
+    var p = k.p.on(self)
+    fg_draw(self.g.h, p[0], k.p.bindsWith(p[1]), 0, 3)
     checked("gpu paint")
     return self
   }
   // draw count vertices from buf (nil: the vertex shader makes them from its vertex_index)
   fn draw(p: Pipeline, buf, count: num): Frame {
-    fg_draw(self.g.h, p.h, p.binds(), buf == nil ? 0 : buf.h, count)
+    self.latest("draw")
+    var v = p.on(self)
+    fg_draw(self.g.h, v[0], p.bindsWith(v[1]), buf == nil ? 0 : buf.h, count)
     checked("gpu draw")
     return self
   }
@@ -390,6 +425,7 @@ pub class Gpu {
   var shaders  // WGSL text -> its module, so a reloaded program asking again gets the same one
   var kernels  // the pipelines made for gpu fns
   var layouts  // a group's binding types -> its layout
+  var frames = 0  // the frames and passes begun
   fn init(o: map) {
     self.shaders = {}
     self.kernels = {}
@@ -461,7 +497,7 @@ pub class Gpu {
       p.groups = o.groups
     }
     p.h = check(fg_compute(self.h, shaderAt(self, src, o.shader, lines), entry, layouts), "gpu compute pipeline")
-    p.bind = bindings(self, p, o.bind)
+    p.bind = bindings(self, p.h, o.bind)
     return p
   }
   // {shader: wgsl, vertex: "vs", fragment: "fs", layout: its vertices' Layout (nil: no vertex buffer),
@@ -501,9 +537,13 @@ pub class Gpu {
       } else if o.layout != nil { throw "gpu render pipeline: {v.name} takes no vertex buffer (a struct of its vertex's values), and layout is one" }
       layouts = self.layoutsOf(p, both.groups)
       p.groups = o.groups
+      p.colors = f.colors
     }
-    p.h = check(fg_render(self.h, shaderAt(self, src, o.shader, lines), vs, fs, attrs, tops[top] + (o.depth == true ? 8 : 0) + (o.blend == true ? 16 : 0), layouts), "gpu render pipeline")
-    p.bind = bindings(self, p, o.bind)
+    var shader = shaderAt(self, src, o.shader, lines)
+    var flags = tops[top] + (o.depth == true ? 8 : 0) + (o.blend == true ? 16 : 0)
+    p.made = [shader, vs, fs, attrs, flags, layouts, o.bind]
+    p.h = check(fg_render(self.h, shader, vs, fs, attrs, flags, layouts), "gpu render pipeline")
+    p.bind = bindings(self, p.h, o.bind)
     return p
   }
   // run a compute pipeline over n items: ceil(n / size) workgroups
@@ -516,8 +556,37 @@ pub class Gpu {
   // begin a frame cleared to 0xRRGGBB; present() shows it (or pixels(), headless)
   fn frame(rgb: num): Frame {
     check(fg_frame(self.h, rgb), "gpu frame")
+    self.frames += 1
     var f = Frame()
     f.g = self
+    f.n = self.frames
+    return f
+  }
+  // begin a pass that draws into textures instead of the frame, until the next g.frame() or g.pass(): {target: a
+  // texture, or targets: [textures] for a fragment fn returning a struct of colors (a target each, in order), depth: a
+  // depth32float texture (nil: a depth buffer of its own), clear: 0xRRGGBB (0 if nil), or keep: true to draw over what
+  // they hold}. Their level 0, all one size. Then a group can sample them.
+  fn pass(o: map): Frame {
+    if o.target != nil && o.targets != nil { throw "gpu pass(): target or targets, not both" }
+    var ts = o.targets != nil ? o.targets : o.target != nil ? [o.target] : []
+    if typeOf(ts) != "list" || ts.len() == 0 { throw "gpu pass(): give it target: a texture, or targets: [textures]" }
+    var hs = ""
+    var formats = ""
+    for i in 0..ts.len() {
+      if !isa(ts[i], Texture) { throw "gpu pass(): target {i} is a texture (g.texture), got {typeOf(ts[i])}" }
+      hs += (i == 0 ? "" : " ") + "{ts[i].h}"
+      formats += "{ts[i].format} "
+    }
+    if o.depth != nil && !isa(o.depth, Texture) { throw "gpu pass(): depth is a depth32float texture (g.texture), got {typeOf(o.depth)}" }
+    formats += o.depth == nil ? "depth24plus" : o.depth.format
+    var rgb = o.keep == true ? -1 : o.clear == nil ? 0 : o.clear
+    check(fg_frameto(self.h, hs, o.depth == nil ? 0 : o.depth.h, rgb), "gpu pass")
+    self.frames += 1
+    var f = Frame()
+    f.g = self
+    f.n = self.frames
+    f.formats = formats
+    f.targets = ts.len()
     return f
   }
   // f, a gpu fn (x: T, ...): T, applied to each element of data on the GPU, in place. T is num, vec2f or vec4f (an
@@ -626,7 +695,7 @@ class Kernel {
   fn map(buf: Buffer, args: list) {
     self.setArgs(args, 1)
     var key = "{buf.h}"
-    if !self.binds.has(key) { self.binds[key] = bindings(self.g, self.p, self.u == nil ? [buf] : [buf, self.u]) }
+    if !self.binds.has(key) { self.binds[key] = bindings(self.g, self.p.h, self.u == nil ? [buf] : [buf, self.u]) }
     self.p.bind = self.binds[key]
     self.g.run(self.p, buf.bytes / 4 / self.each)
   }
@@ -658,12 +727,12 @@ fn stageOf(info, stage, what) {
   return info
 }
 
-fn bindings(g, p, list) {
+fn bindings(g, pipeline: num, list) {
   if list == nil || list.len() == 0 { return 0 }
   if list.len() > 5 { throw "gpu: at most 5 bindings (got {list.len()})" }
   var h = [0, 0, 0, 0, 0]
   for i in 0..list.len() { h[i] = list[i].h }
-  return check(fg_bind(g.h, p.h, h[0], h[1], h[2], h[3], h[4]), "gpu bind group")
+  return check(fg_bind(g.h, pipeline, h[0], h[1], h[2], h[3], h[4]), "gpu bind group")
 }
 
 var opened = {}

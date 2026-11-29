@@ -540,6 +540,83 @@ test "textures: sample() picks mip levels from the quad's derivatives, as gpuQua
   expect math.abs(px[0] - 72) <= 1 && math.abs(px[40 * 64 * 4] - (36 + 0.585 * 36)) <= 3
 }
 
+// Passes: draws into textures (g.pass), which a later draw samples. A fragment fn's struct of colors goes to the
+// targets in order, and its depth to a depth32float texture.
+type Layers = {base: vec4f, glow: vec4f, depth: num}
+gpu fragment fn layersFs(o: Full, f: FragmentIn): Layers {
+  var d = f.coord.x / 64
+  return {base: vec4f(f.coord.x / 16, f.coord.y / 16, 0.25, 1), glow: vec4f(-f.coord.x / 4, f.coord.y * 3.5, d, 1), depth: d}
+}
+type Far = {color: vec4f, depth: num}
+gpu fragment fn farFs(o: Full, f: FragmentIn): Far { return {color: vec4f(1, 0, 0, 1), depth: 0.99} }
+gpu fragment fn baseFs(o: Full, f: FragmentIn): vec4f { return vec4f(f.coord.x / 16, f.coord.y / 16, 0.25, 1) }
+type Seen = {base: texture2d<unfilterable>}
+gpu fragment fn seenFs(o: Full, s: Seen, f: FragmentIn): vec4f {
+  var x: u32 = f.coord.x / 4
+  var y: u32 = f.coord.y / 4
+  return s.base.load(x, y, 0).zyxw
+}
+type Readback = {t: texture2d<unfilterable>}
+gpu fn readback(r: Readback, x: u32, y: u32): vec4f { return r.t.load(x, y, 0) }
+
+test "passes: a draw into a texture, sampled by the next" {
+  var base = g.texture({width: 16, height: 16, format: "rgba8unorm"})
+  g.pass({target: base, clear: 0xff0000}).draw(g.render({vertex: fullVs, fragment: baseFs}), nil, 3)
+  var drawn = gpu.image({width: 16, height: 16, data: base.read(0, nil)})
+  var gap = 0
+  for y in 0..16 { for x in 0..16 {
+    var cpu = baseFs({position: vec4f(0), k: 0.5}, {coord: vec4f(x + 0.5, y + 0.5, 0, 1), front: true})
+    var gpuPx = readback({t: drawn}, x, y)
+    for c in 0..4 { gap = math.max(gap, math.abs(gpuPx[c] - cpu[c]) * 255) }
+  } }
+  expect gap <= 0.6
+  g.frame(0).draw(g.render({vertex: fullVs, fragment: seenFs, groups: [g.group({base: base})]}), nil, 3)
+  var px = g.pixels()
+  var at = (37 * 64 + 21) * 4  // pixel (21, 37): texel (5, 9)
+  var want = seenFs({position: vec4f(0), k: 0.5}, {base: drawn}, {coord: vec4f(21.5, 37.5, 0, 1), front: true})
+  for c in 0..4 { expect math.abs(px[at + c] - want[c] * 255) <= 0.6 }
+}
+
+test "passes: a struct of colors to its targets in order, and depth to a depth32float texture" {
+  var a = g.texture({width: 16, height: 16, format: "rgba8unorm"})
+  var b = g.texture({width: 16, height: 16, format: "rgba16float"})
+  var d = g.texture({width: 16, height: 16, format: "depth32float"})
+  var p = g.render({vertex: fullVs, fragment: layersFs, depth: true})
+  g.pass({targets: [a, b], depth: d}).draw(p, nil, 3)
+  var ia = gpu.image({width: 16, height: 16, data: a.read(0, nil)})
+  var ib = gpu.image({width: 16, height: 16, format: "rgba16float", data: b.read(0, nil)})
+  var depths = d.read(0, f32s(256))
+  var bad = []
+  for y in 0..16 { for x in 0..16 {
+    var cpu = layersFs({position: vec4f(0), k: 0.5}, {coord: vec4f(x + 0.5, y + 0.5, 0, 1), front: true})
+    var ga = readback({t: ia}, x, y)
+    var gb = readback({t: ib}, x, y)
+    for c in 0..4 { if math.abs(ga[c] - cpu.base[c]) * 255 > 0.6 { bad.push("base {x} {y} {c}") } }
+    for c in 0..4 { if math.abs(gb[c] - cpu.glow[c]) > math.abs(cpu.glow[c]) / 1024 { bad.push("glow {x} {y} {c}: {gb[c]} {cpu.glow[c]}") } }
+    if depths[y * 16 + x] != cpu.depth { bad.push("depth {x} {y}: {depths[y * 16 + x]} {cpu.depth}") }
+  } }
+  expect bad == []
+  // keep: true draws over what they hold, its depth too: farFs's 0.99 loses to every pixel's, and a new pass's 1
+  var far = g.render({vertex: fullVs, fragment: farFs, depth: true})
+  g.pass({target: a, depth: d, keep: true}).draw(far, nil, 3)
+  expect a.read(0, nil) == ia.levels[0]
+  g.pass({target: a, depth: d}).draw(far, nil, 3)
+  expect readback({t: gpu.image({width: 16, height: 16, data: a.read(0, nil)})}, 3, 3) == vec4f(1, 0, 0, 1)
+  var near = g.render({vertex: fullVs, fragment: baseFs, depth: true})
+  g.pass({target: b, clear: 0x000000}).draw(g.render({vertex: fullVs, fragment: baseFs}), nil, 3)  // other formats: their own pipelines
+  expect readback({t: gpu.image({width: 16, height: 16, format: "rgba16float", data: b.read(0, nil)})}, 8, 4) == vec4f(8.5 / 16, 4.5 / 16, 0.25, 1)
+  // what it says is wrong
+  var f = g.pass({target: a})
+  expect err(fn() { f.draw(p, nil, 3) }).has("this pipeline's fragment fn returns 2 colors (base, glow), and the pass has 1 target")
+  g.frame(0)
+  expect err(fn() { f.draw(near, nil, 3) }).has("this frame is over: g.frame() and g.pass() begin another")
+  expect err(fn() { g.pass({target: d}) }).has("target 0 is a depth texture: it goes in depth")
+  expect err(fn() { g.pass({target: a, depth: b}) }).has("depth is a depth32float texture")
+  expect err(fn() { g.pass({targets: [a, g.texture({width: 8, height: 8, format: "rgba8unorm"})]}) }).has("target 1 is 8x8, and target 0 16x16")
+  expect err(fn() { g.pass({}) }).has("give it target: a texture, or targets: [textures]")
+  expect err(fn() { d.write(f32s(256), 0) }).has("a depth32float texture is drawn into (as a frame's depth), not written")
+}
+
 test "map and paint say what is wrong with a gpu fn's shape or args" {
   expect err(fn() { g.map(bands, f32s(4), []) }).has("bands takes and returns num, vec2f or vec4f")
   expect err(fn() { g.map(scale, f32s(4), [1]) }).has("scale takes 2 args after its first parameter, got 1")

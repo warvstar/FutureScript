@@ -13,10 +13,15 @@ pub class Buffer {
   fn write(data: f32s | u32s | i32s | u8s)
 }
 
+// What draws go into: the frame (g.frame), or textures (g.pass). Draws go into the latest one begun.
 pub class Frame {
+  var formats = ""
   var g
+  var n = 0
+  var targets = 1
   // draw count vertices from buf (nil: the vertex shader makes them from its vertex_index)
   fn draw(p: Pipeline, buf, count: num): Frame
+  fn latest(what: str)
   // fill the frame with f, a gpu fn (uv: vec2f, ...): vec4f run for each pixel: uv is (0, 0) at the top left and
   // (1, 1) at the bottom right, the result (r, g, b, a) from 0 to 1. f's other parameters get args. A frame's
   // paints all see the args of its last paint of f.
@@ -24,6 +29,7 @@ pub class Frame {
 }
 
 pub class Gpu {
+  var frames = 0
   var h = 0
   var headless = false
   var height = 0
@@ -48,6 +54,11 @@ pub class Gpu {
   // element is that many numbers of data); f's other parameters get args, the same for every element. data is a
   // storage Buffer, which stays on the GPU, or an f32s, which goes there and back.
   fn map(f, data, args: list)
+  // begin a pass that draws into textures instead of the frame, until the next g.frame() or g.pass(): {target: a
+  // texture, or targets: [textures] for a fragment fn returning a struct of colors (a target each, in order), depth: a
+  // depth32float texture (nil: a depth buffer of its own), clear: 0xRRGGBB (0 if nil), or keep: true to draw over what
+  // they hold}. Their level 0, all one size. Then a group can sample them.
+  fn pass(o: map): Frame
   // headless: the frame as u8s, 4 per pixel (r, g, b, a), rows top first
   fn pixels(): u8s
   // {shader: wgsl, vertex: "vs", fragment: "fs", layout: its vertices' Layout (nil: no vertex buffer),
@@ -117,13 +128,19 @@ pub fn open(opts): Gpu
 
 pub class Pipeline {
   var bind = 0
+  var colors
   var g
   var groups
   var h = 0
   var layouts
+  var made
   var size = 64
+  var variants
   fn binds(): str
+  fn bindsWith(bind: num): str
   fn free()
+  // the pipeline and its bind group for what f draws into: made for a pass's targets the first time they're drawn
+  fn on(f: Frame): list
 }
 
 // A sampler on the GPU, a group's sampler: made from the map that is the sampler on the CPU

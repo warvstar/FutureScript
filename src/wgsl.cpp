@@ -1715,12 +1715,13 @@ std::vector<std::pair<std::string, std::string>> entryPoint(const Unit& u, const
     for (int t : types)
       if (!isGroup(t)) arg(t == vt ? name(t) + "(" + each(t, "io") + ")" : "FragmentIn(" + coord + ", front)");
     std::string call = f.entry + "(" + args + ")", ret;
-    if (f.result == V4) ret = "@location(0) vec4f", body = "  return " + call + ";\n";
+    if (f.result == V4) ret = "@location(0) vec4f", body = "  return " + call + ";\n", r.colors = {""};
     else {
       std::string s = "struct " + name(f.result) + "_out {\n";
       int at = 0;
       for (auto& [n, ft] : fields(f.result))
-        s += n == "depth" ? "  @builtin(frag_depth) depth: f32,\n" : "  @location(" + std::to_string(at++) + ") " + n + ": vec4f,\n";
+        if (n == "depth") s += "  @builtin(frag_depth) depth: f32,\n";
+        else s += "  @location(" + std::to_string(at++) + ") " + n + ": vec4f,\n", r.colors.push_back(n);
       out.push_back({name(f.result) + "_out", s + "}\n"});
       ret = name(f.result) + "_out";
       body = "  let r = " + call + ";\n  return " + ret + "(" + each(f.result, "r") + ");\n";
@@ -2133,6 +2134,7 @@ void gpuState(StateIO& io) {
     io.each(i.names, [&](std::string& x) { io.str(x); }), io.each(i.types, [&](std::string& x) { io.str(x); });
     io.each(i.decls, [&](auto& d) { io.str(d.first), io.str(d.second); });
     io.str(i.stage), io.str(i.main), io.str(i.varyings), io.raw(i.size), io.each(i.attributes, [&](std::string& x) { io.str(x); });
+    io.each(i.colors, [&](std::string& x) { io.str(x); });
     io.each(i.consts, [&](std::string& x) { io.str(x); }), io.each(i.lines, [&](std::string& x) { io.str(x); });
     io.each(i.where, [&](auto& w) { io.str(w.first), io.each(w.second, [&](std::string& x) { io.str(x); }); });
     unitState(io, i.unit), unitState(io, i.emitted);
@@ -2258,6 +2260,11 @@ static V wgslOf1(const GpuInfo& i) {
   mapPut(m, "names", box(names)), mapPut(m, "types", box(types)), mapPut(m, "lines", linesValue(i.lines));
   if (!i.stage.empty())  // an entry point's: its stage, its WGSL entry point, the struct between the stages, its workgroup
     mapPut(m, "stage", box(newStr(i.stage))), mapPut(m, "main", box(newStr(i.main))), mapPut(m, "varyings", box(newStr(i.varyings))), mapPut(m, "size", box((double)i.size));
+  if (i.stage == "fragment") {  // its colors' names, a target each ("" for a lone vec4f)
+    List* cs = make<List>();
+    mapPut(m, "colors", box(cs));
+    for (auto& c : i.colors) cs->v().push_back(box(newStr(c)));
+  }
   if (i.stage == "vertex") {  // its vertex buffer's formats, one for each value of its vertex (none: it has no buffer)
     List* as = make<List>();
     mapPut(m, "attributes", box(as));
