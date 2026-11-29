@@ -244,62 +244,152 @@ struct Lower {
   // Guards out of loops: a check in a loop of values from before it, made on every iteration, that nothing in the loop
   // can make false, is made once before the loop as well (at its C_ENTRY, failing to where the loop starts in the
   // generic copy); available() then drops the one inside.
+  struct Loop {
+    int e = -1, P = -1, H = -1, T = -1;  // the C_ENTRY's block, the block into the head, the head, the resume point
+    int last = -1;                       // the block before P (e, or the last guard hoisted)
+    std::vector<int> latches;
+    std::vector<char> in;  // the loop's blocks
+    bool kills = false;    // something in it may run code
+  };
+  bool loopAt(int e, Loop& L) {  // e ends in a C_ENTRY with a resume point: its loop
+    if (!reachable[e] || f.blocks[e].cold) return false;
+    Ins& t = f.ins[f.blocks[e].code.back()];
+    L.e = e, L.P = f.blocks[e].succ[0], L.T = f.blocks[e].succ[1];
+    if (t.op != ir::BRANCH || t.sub != ir::C_ENTRY || L.T < 0 || L.P < 0) return false;
+    // e, then guards hoisted before (failing to T, or folded since), then P (a jump), then the head (with a back-edge)
+    size_t nb = rpoAt.size();
+    auto head = [&](int b, int from) {
+      for (int p : f.blocks[b].preds) if (p != from && p < (int)nb && reachable[p] && b < (int)nb && dominates(b, p)) return true;
+      return false;
+    };
+    int prev = e, cur = L.P;
+    for (int steps = 0; cur >= 0 && !head(cur, prev); steps++) {
+      if (steps > 64 || (f.blocks[cur].succ[1] >= 0 && f.blocks[cur].succ[1] != L.T)) return false;
+      prev = cur, cur = f.blocks[cur].succ[0];
+    }
+    if (cur < 0 || prev == e) return false;
+    L.H = cur, L.P = prev;
+    if (f.blocks[L.P].succ[1] >= 0 || f.ins[f.blocks[L.P].code.back()].op != ir::JMP) return false;
+    L.last = -1;
+    for (int b = e; b != L.P; b = f.blocks[b].succ[0]) L.last = b;
+    if (!reachable[L.H]) return false;
+    for (int p : f.blocks[L.H].preds) if (p < (int)nb && reachable[p] && p != L.P && dominates(L.H, p)) L.latches.push_back(p);
+    if (L.latches.empty()) return false;
+    L.in.assign(f.blocks.size(), 0);
+    std::vector<int> work = L.latches;
+    L.in[L.H] = 1;
+    while (!work.empty()) {
+      int b = work.back();
+      work.pop_back();
+      if (L.in[b]) continue;
+      L.in[b] = 1;
+      for (int p : f.blocks[b].preds) if (p < (int)nb && reachable[p] && !L.in[p]) work.push_back(p);
+    }
+    for (size_t b = 0; b < nb; b++)
+      if (L.in[b]) for (int u : f.blocks[b].code) if (f.fwd[u] < 0 && killsFacts(f.ins[u])) L.kills = true;
+    return true;
+  }
+  bool invariant(Loop& L, int v, const std::vector<char>& moved) {  // defined before L (or moved out of it)
+    if (v < 0) return true;
+    v = R(v);
+    if (v == 0 || f.ins[v].op == ir::CONST || moved[v]) return true;
+    int b = f.ins[v].block;
+    return b >= 0 && b < (int)rpoAt.size() && !L.in[b] && dominates(b, L.P);
+  }
+  bool everyIteration(Loop& L, int b) {
+    for (int l : L.latches) if (!dominates(b, l)) return false;
+    return true;
+  }
+  // Guards out of loops: a check in a loop of values from before it, made on every iteration, that nothing in the loop
+  // can make false, is made once before the loop as well (at its C_ENTRY, failing to where the loop starts in the
+  // generic copy); available() then drops the one inside.
   bool hoistGuards() {
     reach();
     bool any = false;
     size_t nb0 = f.blocks.size();
+    std::vector<char> none(f.ins.size(), 0);
     for (size_t e = 0; e < nb0; e++) {
-      if (!reachable[e] || f.blocks[e].cold) continue;
-      Ins& t = f.ins[f.blocks[e].code.back()];
-      int P = f.blocks[e].succ[0], T = f.blocks[e].succ[1];
-      if (t.op != ir::BRANCH || t.sub != ir::C_ENTRY || T < 0 || P < 0 || f.blocks[P].succ[1] >= 0) continue;
-      int H = f.blocks[P].succ[0];
-      if (H < 0 || !reachable[H]) continue;
-      std::vector<int> latches;
-      for (int p : f.blocks[H].preds) if (p < (int)nb0 && reachable[p] && p != P && dominates(H, p)) latches.push_back(p);
-      if (latches.empty()) continue;
-      std::vector<char> in(f.blocks.size(), 0);
-      std::vector<int> work = latches;
-      in[H] = 1;
-      while (!work.empty()) {
-        int b = work.back();
-        work.pop_back();
-        if (in[b]) continue;
-        in[b] = 1;
-        for (int p : f.blocks[b].preds) if (p < (int)nb0 && reachable[p] && !in[p]) work.push_back(p);
-      }
-      bool kills = false;
-      for (size_t b = 0; b < nb0; b++)
-        if (in[b]) for (int u : f.blocks[b].code) if (f.fwd[u] < 0 && killsFacts(f.ins[u])) kills = true;
-      auto outside = [&](int v) {
-        if (v < 0) return true;
-        v = R(v);
-        if (v == 0 || f.ins[v].op == ir::CONST) return true;
-        int b = f.ins[v].block;
-        return b >= 0 && b < (int)nb0 && !in[b] && b != P && dominates(b, (int)e);
-      };
+      Loop L;
+      if (!loopAt((int)e, L)) continue;
       std::set<Key> done;
-      int last = (int)e;  // the guards go between it and P
+      bool grew = false;
+      int last = L.P;  // the guards go between it and the head (then a new P, for loads that need them)
+      auto between = [&](int n) {  // n between last and the head
+        f.blocks[last].succ[0] = n, f.blocks[n].succ[0] = L.H, f.blocks[n].preds = {last};
+        for (int& p : f.blocks[L.H].preds) if (p == last) p = n;
+        last = n;
+      };
       for (int b : rpo) {
-        if (!in[b] || f.blocks[b].cold) continue;
+        if (!L.in[b] || f.blocks[b].cold) continue;
         Ins g = f.ins[f.blocks[b].code.back()];
         if (g.op != ir::BRANCH) continue;
-        bool holds = g.sub == ir::C_KIND || g.sub == ir::C_NEBITS || ((g.sub == ir::C_HDR || g.sub == ir::C_NOTXN) && !kills);
-        if (!holds || !outside(g.a) || !outside(g.b)) continue;
-        bool every = true;
-        for (int l : latches) every = every && dominates(b, l);
-        if (!every || !done.insert(factOf(g)).second) continue;
+        bool holds = g.sub == ir::C_KIND || g.sub == ir::C_NEBITS || g.sub == ir::C_ISNUM || ((g.sub == ir::C_HDR || g.sub == ir::C_NOTXN) && !L.kills);
+        if (!holds || !invariant(L, g.a, none) || !invariant(L, g.b, none) || !everyIteration(L, b)) continue;
+        if (!done.insert(factOf(g)).second) continue;
         int n = f.newBlock(true, true);
         f.blocks[n].cold = false, f.cur = n, f.line = g.line;
         f.add({.op = ir::BRANCH, .sub = g.sub, .flags = g.flags, .a = g.a, .b = g.b, .k = g.k});
-        f.blocks[last].succ[0] = n, f.blocks[n].succ[0] = P, f.blocks[n].succ[1] = T, f.blocks[n].preds = {last};
-        for (int& p : f.blocks[P].preds) if (p == last) p = n;
-        auto& tp = f.blocks[T].preds;
+        between(n), f.blocks[n].succ[1] = L.T;
+        auto& tp = f.blocks[L.T].preds;
         int ie = int(std::find(tp.begin(), tp.end(), (int)e) - tp.begin());
         tp.push_back(n);
-        for (int u : f.blocks[T].code)
+        for (int u : f.blocks[L.T].code)
           if (f.ins[u].op == ir::PHI && ie < (int)f.ins[u].args.size()) f.ins[u].args.push_back(f.ins[u].args[ie]);
-        last = n, any = true;
+        any = true, grew = true;
+      }
+      if (grew) {
+        int n = f.newBlock(true, true);
+        f.blocks[n].cold = false, f.cur = n, f.add({.op = ir::JMP}), between(n);
+        reach();
+      }  // (the next loop's analysis sees these blocks)
+    }
+    return any;
+  }
+  // Loads out of loops: an instance's slots, a slot, a list's elements and length, of values from before the loop, on
+  // every iteration of a loop that calls nothing (nor stores to that slot), move to the block before its head, if the
+  // checks they need hold there.
+  bool hoistLoads() {
+    reach();
+    if (factsOut.size() != f.blocks.size()) return false;
+    bool any = false;
+    std::vector<char> moved(f.ins.size(), 0);
+    for (size_t e = 0; e < rpoAt.size(); e++) {
+      Loop L;
+      if (!loopAt((int)e, L)) continue;
+      if (L.kills) continue;
+      const Facts& at = factsOut[L.P];
+      std::set<int64_t> stored;  // slots stored to in the loop
+      for (size_t b = 0; b < rpoAt.size(); b++)
+        if (L.in[b]) for (int u : f.blocks[b].code) if (f.fwd[u] < 0 && f.ins[u].op == ir::SETSLOT) stored.insert(f.ins[u].k);
+      auto headerOf = [&](int obj) -> int64_t {  // the header a check made sure of, or -1
+        for (auto& [c, a, k] : at.conds) if (c == ir::C_HDR && a == obj) return k;
+        return -1;
+      };
+      for (int b : rpo) {
+        if (!L.in[b] || f.blocks[b].cold || !everyIteration(L, b)) continue;
+        auto& code = f.blocks[b].code;
+        for (size_t idx = 0; idx < code.size();) {
+          int u = code[idx];
+          Ins& i = f.ins[u];
+          bool ok = f.fwd[u] < 0 && invariant(L, i.a, moved);
+          if (ok) switch (i.op) {
+            case ir::SLOTS: ok = headerOf(R(i.a)) >= 0; break;
+            case ir::NUMOF: ok = at.conds.count(Key{ir::C_ISNUM, R(i.a), 0}); break;
+            case ir::GETSLOT: {
+              int s = R(i.a);  // its slots, of an object whose header (so its slot count) a check made sure of
+              int64_t h = f.ins[s].op == ir::SLOTS ? headerOf(R(f.ins[s].a)) : -1;
+              ok = h >= 0 && (h >> 16 & 0xffff) > i.k && !stored.count(i.k);
+              break;
+            }
+            case ir::LISTBASE: case ir::LISTLEN: ok = at.conds.count(Key{ir::C_KIND, R(i.a), (int64_t)K::List * 2}) ||
+                                                      at.conds.count(Key{ir::C_KIND, R(i.a), (int64_t)K::List * 2 + 1}); break;
+            default: ok = false;
+          }
+          if (!ok) { idx++; continue; }
+          code.erase(code.begin() + idx);
+          auto& pc = f.blocks[L.P].code;
+          pc.insert(pc.end() - 1, u), i.block = L.P, moved[u] = 1, any = true;
+        }
       }
     }
     return any;
@@ -322,16 +412,18 @@ struct Lower {
     std::map<Key, int> vals;
     bool operator==(const Facts&) const = default;
   };
+  std::vector<Facts> factsOut;  // what available() found at each block's end (its last run)
   Key factOf(const Ins& i) {
     switch (i.sub) {
       case ir::C_HDR: return {i.sub, R(i.a), f.ins[R(i.b)].k};
       case ir::C_NEBITS: case ir::C_KIND: return {i.sub, R(i.a), i.k * 2 + (i.flags & 1)};
       case ir::C_NOTXN: return {i.sub, -1, 0};
+      case ir::C_ISNUM: return {i.sub, R(i.a), 0};
       case ir::C_INBOUNDS: return {i.sub, R(i.a), R(i.b)};
       default: return {-1, 0, 0};
     }
   }
-  static bool lasting(int cond) { return cond == ir::C_NEBITS || cond == ir::C_KIND || cond == ir::C_INBOUNDS; }
+  static bool lasting(int cond) { return cond == ir::C_NEBITS || cond == ir::C_KIND || cond == ir::C_INBOUNDS || cond == ir::C_ISNUM; }
   // Runs block b's code over s; with apply, also drops what s already knows. Returns whether anything changed.
   bool transfer(int b, Facts& s, bool apply) {
     bool changed = false;
@@ -396,6 +488,7 @@ struct Lower {
       }
       if (!again) break;
     }
+    factsOut = out;
     bool changed = false;
     for (int b : rpo) {
       Facts s = meet(b);
@@ -1283,7 +1376,13 @@ struct Lower {
   }
   Code run() {
     sameConsts(), resolve(), speculated();
-    if (!getenv("FUT_OPT_NOHOIST") && hoistGuards()) speculated();
+    for (int round = 0; round < 4 && !getenv("FUT_OPT_NOHOIST"); round++) {
+      bool g = hoistGuards();
+      if (g) speculated();
+      bool l = hoistLoads();
+      if (l) speculated();
+      if (!g && !l) break;
+    }
     split(), layout(), types(), hoistConsts(), windows(), intervals(), allocate();
     if (getenv("FUT_OPT_IR")) dump();
     line = f.ins.size() > 1 ? f.ins[1].line : 0;
