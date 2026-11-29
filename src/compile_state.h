@@ -15,7 +15,7 @@ inline uint64_t fnv(const char* a, const char* b) {
   return h;
 }
 // A function's source and where it is installed, so it can be compiled again once it is hot.
-struct Tier { std::string name, text, file; int line = 0, cls = -1, sym = -1; bool init = false; u32 *stub = nullptr, *body = nullptr, *fast = nullptr; Fn* fn = nullptr; bool failed = false; };
+struct Tier { std::string name, text, file; int line = 0, cls = -1, sym = -1; bool init = false; u32 *stub = nullptr, *body = nullptr, *fast = nullptr; Fn* fn = nullptr; bool failed = false; int samples = 0; };
 #if !__wasm__
 bool optTierUp(Tier& t, u32 numArgs);  // opt.cpp: the optimizing tier, when FUT_OPT is set
 #endif

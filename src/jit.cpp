@@ -30,6 +30,11 @@ static std::string frameDesc(uintptr_t ra) {
   for (auto [i, l] : it->second.lines) if (it->first + i <= pc) line = l;
   return "  at " + it->second.name + " (" + it->second.file + ":" + std::to_string(line) + ")\n";
 }
+u32* codeStartOf(void* pc) {  // the start of the compiled code holding pc, or nullptr (codeMu held)
+  auto it = lineTabs.upper_bound((u32*)pc);
+  if (it == lineTabs.begin() || (u32*)pc >= (--it)->second.hi) return nullptr;
+  return it->first;
+}
 std::string codeWhere(void* ra) {  // frameDesc's "  at f (file:line)\n", as "f (file:line)"
   Locked code(codeMu);
   std::string d = frameDesc((uintptr_t)ra);

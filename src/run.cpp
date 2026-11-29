@@ -11,6 +11,7 @@ std::string stdRoot;
 // What the runtime calls of the compiler's files, which a patch's run never reaches: tier 2 is off (patchLayout),
 // and fut test (its traces) is the compiler's.
 void tierUp(void*, u32) { fputs("fut-run: tier 2 needs the compiler\n", stderr), abort(); }
+void tierUpSampled(void*) {}  // (no sampler runs without the compiler)
 void traceLookup(int64_t, int) {}
 void traceImpure() {}
 void traceCalled(int) {}

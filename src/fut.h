@@ -524,6 +524,8 @@ void discardStub(u32*);  // a stub whose code was never published
 void patchStub(u32* stub, void* target);
 u32* staleThunk(int sym);
 void tierUp(void* tier, u32 numArgs);  // compile a hot function again (numArgs: which arguments were numbers)
+void tierUpSampled(void* ra);          // a loop in the tier-1 code at ra was running when the sampler ticked
+u32* codeStartOf(void* pc);            // the compiled code holding pc (codeMu held)
 // Code a server compiled (tools/wasm-reloc) names its tiers by the server's address: a client that has no such tier
 // (fut-run.wasm, or fut.wasm applying patches) tells its host (tierElsewhere, fut.js opts.hot), whose server compiles
 // it (tierUpFor, fut_tier_up: 1 if it did; 0 for anything not its tier, since a client sent it) into a patch.

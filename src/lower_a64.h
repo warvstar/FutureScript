@@ -51,7 +51,7 @@ struct Lower {
   explicit Lower(ir::Func& fn) : f(fn) {}
   [[noreturn]] void no(const char* what) { compileFail(std::string("opt: ") + what, false); }
   int R(int v) { return f.R(v); }
-  bool isConst(int v) { return v == 0 || f.ins[v].op == ir::CONST; }
+  bool isConst(int v) { return v == 0 || (f.ins[v].op == ir::CONST && !(f.ins[v].flags & 1)); }  // (1: hoisted)
 
   // ---- 0. speculation's clean-up: a checked value replaces its operand wherever the check dominates; operations
   // whose operands are now numbers become their number forms; a check of a number goes ----
@@ -309,33 +309,95 @@ struct Lower {
         if (live != in[b]) in[b] = live, again = true;
       }
     }
-    from.assign(n, -1), to.assign(n, -1);
-    auto extend = [&](int v, int lo, int hi) {
-      if (from[v] < 0 || lo < from[v]) from[v] = lo;
-      if (hi > to[v]) to[v] = hi;
-    };
+    // Each value's live ranges, block by block (lifetime holes: a loop's phi and the value it takes next can share
+    // a register although the phi is used after the loop).
+    rng.assign(n, {});
+    std::vector<int> last(n, -1);
     for (int b : order) {
-      for (size_t v = 0; v < n; v++) {
-        if (in[b][v]) extend((int)v, bstart[b], bstart[b]);
-        if (out[b][v]) extend((int)v, f.ins[v].block == b && pos[v] >= 0 ? pos[v] : bstart[b], bend[b] + 1);
+      for (int v : f.blocks[b].code)
+        if (f.fwd[v] < 0) uses(f.ins[v], [&](int a) { if (tracked(a)) last[a] = pos[v]; });
+      for (size_t v = 1; v < n; v++) {
+        if (!tracked((int)v)) continue;
+        bool def = f.ins[v].block == b && pos[v] >= 0;
+        if (!in[b][v] && !def) continue;
+        int s = in[b][v] ? bstart[b] : f.ins[v].op == ir::PARAM ? 0 : pos[v];
+        int e = out[b][v] ? bend[b] + 1 : std::max(s, f.ins[v].block == b || in[b][v] ? last[v] : s);
+        if (last[v] < s && !out[b][v]) e = s;
+        rng[v].push_back({s, e});
       }
-      for (int v : f.blocks[b].code) {
-        if (f.fwd[v] >= 0) continue;
-        if (tracked(v)) extend(v, pos[v], pos[v]);
-        uses(f.ins[v], [&](int a) { if (tracked(a)) extend(a, pos[v], pos[v]); });
-      }
-      for (int s : f.blocks[b].succ) {  // phi operands are used at the end of the predecessor
-        if (s < 0) continue;
-        int idx = int(std::find(f.blocks[s].preds.begin(), f.blocks[s].preds.end(), b) - f.blocks[s].preds.begin());
-        for (int ph : phis(s)) if (int a = R(f.ins[ph].args[idx]); tracked(a)) extend(a, pos[a] < 0 ? bend[b] : std::min(from[a], bend[b]), bend[b] + 1);
-      }
+      for (int v : f.blocks[b].code) if (f.fwd[v] < 0) uses(f.ins[v], [&](int a) { if (tracked(a)) last[a] = -1; });
     }
-    for (int v = 0; v < (int)n; v++) if (from[v] >= 0 && f.ins[v].op == ir::PARAM) from[v] = -1 + 0, extend(v, 0, to[v]);
+    from.assign(n, -1), to.assign(n, -1);
+    for (size_t v = 0; v < n; v++) {
+      auto& r = rng[v];
+      if (r.empty()) continue;
+      std::sort(r.begin(), r.end());
+      std::vector<std::pair<int, int>> m;
+      for (auto x : r)
+        if (!m.empty() && x.first <= m.back().second) m.back().second = std::max(m.back().second, x.second);
+        else m.push_back(x);
+      r = m, from[v] = r.front().first, to[v] = r.back().second;
+    }
   }
+  std::vector<std::vector<std::pair<int, int>>> rng;
   std::vector<int> calls_;
+  bool liveAt(int v, int p) {  // live across position p (not just used or defined there)
+    for (auto [s, e] : rng[v]) if (s < p && p < e) return true;
+    return false;
+  }
   bool spansCall(int v) {
-    auto it = std::upper_bound(calls_.begin(), calls_.end(), from[v]);
-    return it != calls_.end() && *it < to[v];
+    for (auto [s, e] : rng[v]) {
+      auto it = std::upper_bound(calls_.begin(), calls_.end(), s);
+      if (it != calls_.end() && *it < e) return true;
+    }
+    return false;
+  }
+  bool overlap(int a, int b) {
+    auto &x = rng[a], &y = rng[b];
+    for (size_t i = 0, j = 0; i < x.size() && j < y.size();) {
+      if (x[i].first < y[j].second && y[j].first < x[i].second) return true;
+      x[i].second <= y[j].second ? i++ : j++;
+    }
+    return false;
+  }
+  bool dead(int v) { for (auto [s, e] : rng[v]) if (e > s) return false; return true; }
+
+  // Constants that take more than one instruction, used inside a loop, get a place of their own (in the entry block)
+  // rather than being made again at each use.
+  static bool cheapConst(uint64_t bits, bool num) {
+    if (num) return !bits || fimm8(std::bit_cast<double>(bits)) >= 0;
+    if (bits >= QNAN && bits <= ABSENT) return true;
+    int parts = 0;
+    for (int hw = 0; hw < 4; hw++) parts += (bits >> (16 * hw) & 0xffff) != 0;
+    return parts <= 1;
+  }
+  void hoistConsts() {
+    std::vector<char> loopy(f.blocks.size(), 0);
+    for (int b : order)
+      for (int sc : f.blocks[b].succ)
+        if (sc >= 0 && at[sc] >= 0 && at[sc] <= at[b])
+          for (int i = at[sc]; i <= at[b]; i++) loopy[order[i]] = 1;
+    std::vector<int> hoist;
+    for (int b : order) {
+      if (!loopy[b] || f.blocks[b].cold) continue;
+      for (int v : f.blocks[b].code)
+        if (f.fwd[v] < 0) {
+          auto use = [&](int a) {
+            if (a > 0 && f.ins[a].op == ir::CONST && !(f.ins[a].flags & 1) && !cheapConst((uint64_t)f.ins[a].k, f.ins[a].ty == ir::NUM))
+              f.ins[a].flags |= 1, hoist.push_back(a);
+          };
+          if (f.ins[v].op == ir::PHI) for (int a : f.ins[v].args) use(R(a));
+          else uses(f.ins[v], use);
+        }
+    }
+    for (int c : hoist) {
+      auto& from = f.blocks[f.ins[c].block].code;
+      from.erase(std::find(from.begin(), from.end(), c));
+      auto& c0 = f.blocks[0].code;
+      size_t at0 = 0;
+      while (at0 < c0.size() && (f.ins[c0[at0]].op == ir::PARAM || f.ins[c0[at0]].op == ir::PHI)) at0++;
+      c0.insert(c0.begin() + at0, c), f.ins[c].block = 0;
+    }
   }
 
   // ---- 4. linear scan ----
@@ -352,34 +414,44 @@ struct Lower {
   void allocate() {
     loc.assign(f.ins.size(), Loc{});
     std::vector<int> vs;
-    for (int v = 1; v < (int)f.ins.size(); v++) if (from[v] >= 0 && tracked(v)) vs.push_back(v);
+    for (int v = 1; v < (int)f.ins.size(); v++) if (from[v] >= 0 && tracked(v) && !dead(v)) vs.push_back(v);
     std::sort(vs.begin(), vs.end(), [&](int a, int b) { return from[a] != from[b] ? from[a] < from[b] : a < b; });
     static const int xs[] = {3, 4, 5, 6, 7, 13, 14, 15}, xc[] = {19, 20, 21, 22, 23, 24, 25};
     static const int ds[] = {2, 3, 4, 5, 6, 7, 19, 20, 21, 22, 23}, dc[] = {8, 9, 10, 11, 12, 13, 14, 15};
-    std::vector<int> busyX(32, -1), busyD(32, -1);  // the value holding each register
-    std::vector<int> hint(f.ins.size(), -1);        // a phi's operand: the phi (in its register, no move)
+    std::vector<std::vector<int>> inX(32), inD(32), inSlot;  // the values given each register, each frame slot
+    std::vector<int> hint(f.ins.size(), -1);  // a phi's operand: the phi (in its register, no move)
     for (int b : order)
       for (int ph : phis(b))
         for (int a : f.ins[ph].args) if (int r = R(a); tracked(r) && hint[r] < 0) hint[r] = ph;
+    auto fits = [&](const std::vector<int>& holders, int v) {
+      for (int u : holders) if (overlap(u, v)) return false;
+      return true;
+    };
     for (int v : vs) {
-      for (auto* busy : {&busyX, &busyD})
-        for (int& h : *busy) if (h >= 0 && to[h] <= from[v]) h = -1;
       bool num = ty[v] == ir::NUM, crosses = spansCall(v);
-      auto& busy = num ? busyD : busyX;
+      auto& in = num ? inD : inX;
       int got = -1;
-      auto take = [&](const int* r, size_t n) { for (size_t i = 0; i < n && got < 0; i++) if (busy[r[i]] < 0) got = r[i]; };
-      if (int h = hint[v]; h >= 0 && (loc[h].k == Loc::D) == num && (loc[h].k == Loc::X || loc[h].k == Loc::D) && !crosses && busy[loc[h].n] < 0)
-        got = loc[h].n;
-      if (!crosses) num ? take(ds, std::size(ds)) : take(xs, std::size(xs));
+      auto take = [&](const int* r, size_t n) { for (size_t i = 0; i < n && got < 0; i++) if (fits(in[r[i]], v)) got = r[i]; };
       // A value live across a call goes in a frame slot, not a callee-saved register: in a recursive function the
       // callee saving and restoring it is slower (fib: 19.5 ms against 11.3), as tier 2 found.
-      if (crosses) { loc[v] = {Loc::MEM, spills++}; continue; }
-      num ? take(dc, std::size(dc)) : take(xc, std::size(xc));
-      if (got < 0) { loc[v] = {Loc::MEM, spills++}; continue; }
-      busy[got] = v, loc[v] = {num ? Loc::D : Loc::X, got};
+      if (!crosses) {
+        if (int h = hint[v]; h >= 0 && (loc[h].k == Loc::X || loc[h].k == Loc::D) && (loc[h].k == Loc::D) == num && fits(in[loc[h].n], v))
+          got = loc[h].n;
+        num ? take(ds, std::size(ds)) : take(xs, std::size(xs));
+        num ? take(dc, std::size(dc)) : take(xc, std::size(xc));
+      }
+      if (got < 0) {
+        int sl = -1;
+        for (int i = 0; i < (int)inSlot.size() && sl < 0; i++) if (fits(inSlot[i], v)) sl = i;
+        if (sl < 0) sl = (int)inSlot.size(), inSlot.emplace_back();
+        inSlot[sl].push_back(v), loc[v] = {Loc::MEM, sl};
+        continue;
+      }
+      in[got].push_back(v), loc[v] = {num ? Loc::D : Loc::X, got};
       if (num && got >= 8 && got <= 15) maxD = std::max(maxD, got - 7);
       if (!num && got >= 19) maxX = std::max(maxX, got - 18);
     }
+    spills = (int)inSlot.size();
   }
 
   // ---- 5. emission ----
@@ -497,7 +569,7 @@ struct Lower {
   std::vector<Loc> saveLive() {
     std::vector<Loc> live;
     for (size_t v = 1; v < loc.size(); v++)
-      if ((loc[v].k == Loc::X || loc[v].k == Loc::D) && from[v] < here && to[v] > here && (loc[v].k == Loc::D ? loc[v].n < 8 || loc[v].n > 15 : loc[v].n < 19))
+      if ((loc[v].k == Loc::X || loc[v].k == Loc::D) && liveAt((int)v, here) && (loc[v].k == Loc::D ? loc[v].n < 8 || loc[v].n > 15 : loc[v].n < 19))
         live.push_back(loc[v]);
     for (size_t i = 0; i < live.size(); i++) E(live[i].k == Loc::X ? str(live[i].n, SP, u32(8 * (wslots + i))) : strdi(live[i].n, SP, u32(8 * (wslots + i))));
     return live;
@@ -552,9 +624,12 @@ struct Lower {
   void emit(int v, int next) {
     Ins& i = f.ins[v];
     line = i.line, here = pos[v];
-    bool dead = to[v] < 0 || to[v] <= pos[v];
+    bool dead = loc[v].k == Loc::NONE;  // (a pure operation whose result nothing uses)
     switch (i.op) {
-      case ir::UNDEF: case ir::CONST: case ir::PARAM: case ir::PHI: return;
+      case ir::CONST:
+        if (!isConst(v) && loc[v].k != Loc::NONE) moveConst(loc[v], v);  // a hoisted constant
+        return;
+      case ir::UNDEF: case ir::PARAM: case ir::PHI: return;
       case ir::FBIN: {
         if (dead) return;
         u32 a = getD(i.a, 0), b = getD(i.b, 1), d = dstD(v);
@@ -913,7 +988,7 @@ struct Lower {
     }
   }
   Code run() {
-    resolve(), speculated(), split(), layout(), types(), windows(), intervals(), allocate();
+    resolve(), speculated(), split(), layout(), types(), hoistConsts(), windows(), intervals(), allocate();
     if (getenv("FUT_OPT_IR")) dump();
     line = f.ins.size() > 1 ? f.ins[1].line : 0;
     prologue();

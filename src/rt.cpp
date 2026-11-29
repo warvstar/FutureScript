@@ -911,6 +911,9 @@ static void rt_poll() {
   if (bits & 16) isolateReloadPoint();  // a reload stops this isolate
   if (bits & 8) isolateYield();         // a pool isolate's turn is up
   if (bits & 64) isolateExitPoint();     // (wasm threads) a worker thread asked the main one to end the process
+#if !__wasm__
+  if (bits & 128) __atomic_fetch_and(&vm->poll, ~128u, __ATOMIC_RELAXED), tierUpSampled(__builtin_return_address(0));
+#endif
   if (pollHook) pollHook();
 }
 

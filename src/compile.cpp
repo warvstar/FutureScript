@@ -4687,6 +4687,33 @@ void tierUp(void* p, u32 numArgs) {
     }
   t.failed = true;
 }
+#if !__wasm__
+#include <thread>
+#include <unistd.h>
+// A loop that runs long in a function called rarely never reaches HOT calls: a ticker samples which function is
+// running (vm->poll bit 128, seen at the next back-edge's safepoint), and two samples tier it up, so its next call
+// runs the faster code. Only the main isolate's VM is sampled.
+static void startSampler() {
+  static bool started;
+  if (started || getenv("FUT_NO_SAMPLER")) return;
+  started = true;
+  std::thread([v = vm] {
+    for (;;) usleep(1000), __atomic_fetch_or(&v->poll, 128u, __ATOMIC_RELAXED);
+  }).detach();
+}
+void tierUpSampled(void* ra) {
+  Tier* hit = nullptr;
+  {
+    Locked code(codeMu);
+    u32* start = codeStartOf(ra);
+    if (!start) return;
+    for (auto& [owner, t] : tiers)
+      if (t.body == start) { hit = &t; break; }
+    if (!hit || hit->fast || hit->failed || ++hit->samples < 2) return;
+  }
+  tierUp(hit, 0);
+}
+#endif
 // Keep the compile on the heap, so it can be destroyed after a WASM longjmp past its working stack.
 struct CompileJob {
   Compiler& c;
@@ -4730,6 +4757,9 @@ std::string sourcesHash() {  // FNV-1a, 64 bits, over each file's path and text 
 }
 Compiled compile(const std::string& path, bool reload, bool echo, const std::string* text, bool tests) {
   Locked code(codeMu);  // one compile at a time, whichever isolate asks (tierUp too)
+#if !__wasm__
+  startSampler();
+#endif
   ImageScope image;     // what it makes, compiled code points at, in every isolate
   JitBatch writable;
   auto c = std::make_unique<Compiler>();
