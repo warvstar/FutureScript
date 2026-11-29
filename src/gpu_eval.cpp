@@ -21,6 +21,7 @@ double sin(double), cos(double), tan(double), asin(double), acos(double), atan(d
 double exp(double), log(double), log2(double), pow(double, double);
 }  // namespace fmath
 
+std::vector<std::string> gpuGroupNames(V fs, V consts);  // (wgsl.cpp)
 namespace gpu {
 namespace {
 using W = uint32_t;
@@ -1086,35 +1087,34 @@ V n_gpuCall(V sym, V args) {
   return fn.result == VOID || r.discarded ? NIL : valueOf(u, r, fn.result, out.data());  // (a discarded fragment: nil)
 }
 
-// gpuQuad(f, [args, args, args, args]): the gpu fn f run on a quad of 4 pixels, (x, y) (x+1, y) (x, y+1) (x+1, y+1),
-// each given its arguments, as a GPU runs a fragment: its derivatives (math.dpdx, ...) are the differences between them.
-// Its results, each nil where that pixel discarded. Each lane runs alone, again and again, each run up to the first
-// derivative not yet known, which the 4 lanes' arguments to it then give, until a run knows all of them; WGSL calls derivatives only in
-// uniform control flow, so every lane calls the same ones in the same order. The last run (all known) sets storage.
-V n_gpuQuad(V f, V lanes) {
-  if (!is(f, K::Fn)) ERR("@argument gpuQuad(f, lanes): f is a gpu fn, got %s", typeName(f));
-  std::shared_ptr<const Unit> p = gpuUnitOf(as<::Fn>(f)->name);
-  if (!p) ERR("@argument gpuQuad(): %s is not a gpu fn", symName(as<::Fn>(f)->name).c_str());
-  const Unit& u = *p;
+// A quad of 4 pixels, (x, y) (x+1, y) (x, y+1) (x+1, y+1), running f (u.fns.back()) as a GPU runs a fragment: its
+// derivatives (math.dpdx, ...) are the differences between them. Each lane runs alone, again and again, each run up to
+// the first derivative not yet known, which the 4 lanes' arguments to it then give, until a run knows all of them; WGSL
+// calls derivatives only in uniform control flow, so every lane calls the same ones in the same order. The last run
+// (all known) sets storage. A lane not live (a pixel outside the triangle) runs as a helper throughout: its
+// neighbours' derivatives read it, and it sets nothing.
+struct Lane {
+  std::vector<W> in;      // its arguments' words
+  std::vector<V> groups;  // the groups (maps) its group words index
+  bool live = true;
+  std::vector<W> out;     // its result's words
+  bool ran = false;       // it ran to a result: live, and didn't discard
+};
+void quad(const Unit& u, std::array<Lane, 4>& lanes) {
   const Fn& fn = u.fns.back();
-  if (!is(lanes, K::List) || as<List>(lanes)->size() != 4)
-    ERR("@argument gpuQuad(f, lanes): lanes is a list of 4 pixels' arguments, each a list, got %s", typeName(lanes));
-  for (V a : as<List>(lanes)->v())
-    if (!is(a, K::List) || as<List>(a)->size() != fn.types.size())
-      ERR("@argument gpuQuad(): each lane is a list of %s's %ld arguments, got %s", fn.name.c_str(), (long)fn.types.size(), toStr(a, true).c_str());
   std::vector<std::array<std::vector<W>, 4>> known;
   auto where = [&](int x) { return fn.file + ":" + std::to_string(u.nodes[x].line); };
   for (bool last = false;; ) {
     Run::Trace traces[4];
-    std::array<V, 4> results{NIL, NIL, NIL, NIL};
     for (int l = 0; l < 4; l++) {
       Run r{u};
-      r.lane = l, r.trace = &traces[l], r.known = &known, r.quiet = !last;
-      std::vector<W> in = argsOf(r, as<List>(as<List>(lanes)->v()[l])->v());
-      std::vector<W> out(std::max(1, r.words(fn.result)));
-      r.call((int)u.fns.size() - 1, in.data(), out.data());
-      if (last && fn.result != VOID && !r.helper) results[l] = valueOf(u, r, fn.result, out.data());
+      r.groups = lanes[l].groups;
+      r.lane = l, r.trace = &traces[l], r.known = &known, r.quiet = !last, r.helper = !lanes[l].live;
+      lanes[l].out.assign(std::max(1, r.words(fn.result)), 0);
+      r.call((int)u.fns.size() - 1, lanes[l].in.data(), lanes[l].out.data());
+      lanes[l].ran = last && !r.helper;
     }
+    if (last) return;
     size_t i = known.size(), most = 0;
     for (auto& t : traces) most = std::max(most, t.nodes.size());
     for (int l = 1; l < 4; l++)  // the lanes agree on the derivatives they've called so far (those known exactly)
@@ -1125,13 +1125,6 @@ V n_gpuQuad(V f, V lanes) {
           ERR("@gpu %s: the derivative at %s runs in some of a quad's pixels and not others (WGSL calls derivatives only in uniform control flow)", fn.name.c_str(), where(x).c_str());
         }
       }
-    if (last) {
-      List* l = make<List>();
-      volatile V keep = box(l);
-      (void)keep;
-      for (V v : results) l->v().push_back(v);
-      return box(l);
-    }
     if (most <= i) { last = true; continue; }  // every derivative this run called was known: once more, for real
     const Node& n = u.nodes[traces[0].nodes[i]];
     int k = (int)traces[0].args[i].size(), op = n.a, how = n.b;
@@ -1152,6 +1145,453 @@ V n_gpuQuad(V f, V lanes) {
     }
     known.push_back(got);
   }
+}
+bool derivatives(const Unit& u) {  // whether any of its fns takes a derivative (then its fragments run in quads)
+  for (const Node& n : u.nodes)
+    if (n.op == BUILTIN && (isDerivative(n.a) || implicitLod(n.a))) return true;
+  return false;
+}
+
+// gpuQuad(f, [args, args, args, args]): the gpu fn f run on a quad of 4 pixels (quad above), each given its arguments.
+// Its results, each nil where that pixel discarded.
+V n_gpuQuad(V f, V lanes) {
+  if (!is(f, K::Fn)) ERR("@argument gpuQuad(f, lanes): f is a gpu fn, got %s", typeName(f));
+  std::shared_ptr<const Unit> p = gpuUnitOf(as<::Fn>(f)->name);
+  if (!p) ERR("@argument gpuQuad(): %s is not a gpu fn", symName(as<::Fn>(f)->name).c_str());
+  const Unit& u = *p;
+  const Fn& fn = u.fns.back();
+  if (!is(lanes, K::List) || as<List>(lanes)->size() != 4)
+    ERR("@argument gpuQuad(f, lanes): lanes is a list of 4 pixels' arguments, each a list, got %s", typeName(lanes));
+  for (V a : as<List>(lanes)->v())
+    if (!is(a, K::List) || as<List>(a)->size() != fn.types.size())
+      ERR("@argument gpuQuad(): each lane is a list of %s's %ld arguments, got %s", fn.name.c_str(), (long)fn.types.size(), toStr(a, true).c_str());
+  std::array<Lane, 4> ls;
+  for (int l = 0; l < 4; l++) {
+    Run r{u};
+    ls[l].in = argsOf(r, as<List>(as<List>(lanes)->v()[l])->v());
+    ls[l].groups = r.groups;
+  }
+  quad(u, ls);
+  List* l = make<List>();
+  volatile V keep = box(l);
+  (void)keep;
+  for (int i = 0; i < 4; i++) {
+    Run r{u};
+    r.groups = ls[i].groups;
+    l->v().push_back(fn.result != VOID && ls[i].ran ? valueOf(u, r, fn.result, ls[i].out.data()) : NIL);
+  }
+  return box(l);
+}
+
+// ---- gpuDraw: a draw on the CPU, rasterized as a GPU rasterizes it ----
+// The vertex fn runs for each vertex; each triangle is clipped to 0 <= z <= w, snapped to 1/256 of a pixel, and covers
+// the pixels whose centers it holds (an edge's, by the top-left rule); each pixel's varyings are interpolated
+// perspective-correct (linear<T> linearly, flat<T> and whole numbers from the first vertex), and the fragment fn runs on
+// it, in quads of 4 pixels if it takes derivatives. Depth (with depth: true, nearer wins) and source-over blending
+// follow; each target keeps its format's bytes, as a texture would.
+V opt(V m, const char* k) {
+  V v;
+  bool method = false;
+  return fieldOf(m, intern(k), &v, &method) && !method ? v : NIL;
+}
+uint16_t halfOf(float f) {  // an f32 as a float16, rounded to nearest even
+  uint32_t x;
+  memcpy(&x, &f, 4);
+  uint32_t sign = (x >> 16) & 0x8000, m = x & 0x7fffff;
+  int fe = (x >> 23) & 0xff, e = fe - 127 + 15;
+  if (fe == 0xff) return sign | 0x7c00 | (m ? 0x200 : 0);
+  if (e >= 31) return sign | 0x7c00;
+  if (e <= 0) {
+    if (e < -10) return sign;
+    m |= 0x800000;
+    int shift = 14 - e;
+    uint32_t h = m >> shift, rem = m & ((1u << shift) - 1), half = 1u << (shift - 1);
+    if (rem > half || (rem == half && (h & 1))) h++;
+    return sign | h;
+  }
+  uint32_t h = ((uint32_t)e << 10) | (m >> 13), rem = m & 0x1fff;
+  if (rem > 0x1000 || (rem == 0x1000 && (h & 1))) h++;
+  return sign | h;
+}
+uint8_t unorm8(float v) { return v != v ? 0 : (uint8_t)std::lround(std::fmin(std::fmax(v, 0.0f), 1.0f) * 255.0f); }
+uint8_t srgb8(float v) {  // linear to an sRGB byte
+  v = v != v ? 0 : std::fmin(std::fmax(v, 0.0f), 1.0f);
+  return unorm8(v <= 0.0031308f ? v * 12.92f : (float)(1.055 * std::pow((double)v, 1 / 2.4) - 0.055));
+}
+void encode(int fmt, const float* v, uint8_t* p) {  // a texel of fmt, from its channels (r, g, b, a)
+  switch (fmt) {
+    case RGBA8: for (int i = 0; i < 4; i++) p[i] = unorm8(v[i]); break;
+    case BGRA8: p[0] = unorm8(v[2]), p[1] = unorm8(v[1]), p[2] = unorm8(v[0]), p[3] = unorm8(v[3]); break;
+    case RGBA8_SRGB: for (int i = 0; i < 3; i++) p[i] = srgb8(v[i]); p[3] = unorm8(v[3]); break;
+    case BGRA8_SRGB: p[0] = srgb8(v[2]), p[1] = srgb8(v[1]), p[2] = srgb8(v[0]), p[3] = unorm8(v[3]); break;
+    case R8: p[0] = unorm8(v[0]); break;
+    case RG8: p[0] = unorm8(v[0]), p[1] = unorm8(v[1]); break;
+    case RGBA16F: case R16F: case RG16F: {
+      int n = fmt == RGBA16F ? 4 : fmt == RG16F ? 2 : 1;
+      for (int i = 0; i < n; i++) { uint16_t h = halfOf(v[i]); memcpy(p + 2 * i, &h, 2); }
+      break;
+    }
+    default: memcpy(p, v, 4 * (fmt == RGBA32F ? 4 : fmt == RG32F ? 2 : 1));
+  }
+}
+struct Target { int fmt, texel; std::vector<uint8_t> bytes; };
+struct Vert { float clip[4]; std::vector<W> w; };  // a vertex: its position, and its result's words
+
+V n_gpuDraw(V o) {
+  if (!is(o, K::Map)) ERR("@argument gpuDraw(o): o is a map ({vertex, fragment, count, width, height, ...}), got %s", typeName(o));
+  auto whole = [&](const char* k, double d, double lo, double hi) {
+    V v = opt(o, k);
+    if (v == NIL) return d;
+    if (!isNum(v) || num(v) != std::floor(num(v)) || num(v) < lo || num(v) > hi) ERR("@argument gpuDraw(): %s is a whole number from %g to %g, got %s", k, lo, hi, toStr(v, true).c_str());
+    return num(v);
+  };
+  auto flag = [&](const char* k) { return opt(o, k) == TRUE_; };
+  // what it draws into: a new picture (width, height, targets: formats, clear: 0xRRGGBB), or into: an earlier one's
+  int W_ = 0, H_ = 0;
+  std::vector<Target> targets;
+  std::vector<float> depth;
+  V into = opt(o, "into");
+  if (into != NIL) {
+    if (!is(into, K::Map)) ERR("@argument gpuDraw(): into is what an earlier gpuDraw returned, got %s", typeName(into));
+    V cs = opt(into, "colors"), d = opt(into, "depth");
+    if (!is(cs, K::List) || !as<List>(cs)->size()) ERR("@argument gpuDraw(): into has colors, a list of images");
+    for (V im : as<List>(cs)->v()) {
+      V wv = opt(im, "width"), hv = opt(im, "height"), fv = opt(im, "format"), lv = opt(im, "levels");
+      if (!isNum(wv) || !isNum(hv) || !is(lv, K::List) || !as<List>(lv)->size()) ERR("@argument gpuDraw(): into's colors are images ({width, height, format, levels})");
+      if (!W_) W_ = (int)num(wv), H_ = (int)num(hv);
+      if ((int)num(wv) != W_ || (int)num(hv) != H_) ERR("@argument gpuDraw(): into's colors are all one size");
+      Target t{-1, 0, {}};
+      std::string f = is(fv, K::Str) ? toStr(fv) : "";
+      for (int i = 0; i < DEPTH32F; i++) if (f == FORMATS[i].name) t.fmt = i, t.texel = FORMATS[i].bytes;
+      if (t.fmt < 0) ERR("@argument gpuDraw(): into's color format %s isn't one a draw writes", f.c_str());
+      V b = as<List>(lv)->v()[0];
+      size_t want = (size_t)W_ * H_ * t.texel;
+      if (!is(b, K::Buf) || bufLive(b)->n * bufElem(bufLive(b)->et) < want) ERR("@argument gpuDraw(): into's %s image is %ld bytes", f.c_str(), (long)want);
+      t.bytes.assign(bufLive(b)->p, bufLive(b)->p + want);
+      targets.push_back(std::move(t));
+    }
+    depth.assign((size_t)W_ * H_, 1.0f);
+    if (d != NIL) {
+      if (!is(d, K::Buf) || bufLive(d)->et != 'f' || bufLive(d)->n < depth.size()) ERR("@argument gpuDraw(): into's depth is an f32s of its pixels");
+      memcpy(depth.data(), bufLive(d)->p, 4 * depth.size());
+    }
+  } else {
+    W_ = (int)whole("width", 0, 1, 16384), H_ = (int)whole("height", 0, 1, 16384);
+    if (!W_ || !H_) ERR("@argument gpuDraw(): width and height are the picture's size, or into: an earlier draw's");
+    V ts = opt(o, "targets");
+    std::vector<std::string> fs;
+    if (ts == NIL) fs.push_back("rgba8unorm");
+    else if (is(ts, K::List)) for (V t : as<List>(ts)->v()) fs.push_back(is(t, K::Str) ? toStr(t) : "?");
+    else ERR("@argument gpuDraw(): targets is a list of formats ([\"rgba8unorm\", ...]), got %s", typeName(ts));
+    double rgb = whole("clear", 0, 0, 0xffffff);
+    int c = (int)rgb;
+    float clear[4] = {((c >> 16) & 255) / 255.0f, ((c >> 8) & 255) / 255.0f, (c & 255) / 255.0f, 1};
+    for (auto& f : fs) {
+      Target t{-1, 0, {}};
+      for (int i = 0; i < DEPTH32F; i++) if (f == FORMATS[i].name) t.fmt = i, t.texel = FORMATS[i].bytes;
+      if (t.fmt < 0) ERR("@argument gpuDraw(): a target's format is rgba8unorm, rgba8unorm-srgb, bgra8unorm, r8unorm, rgba16float, r32float, ..., got %s", f.c_str());
+      t.bytes.resize((size_t)W_ * H_ * t.texel);
+      for (size_t i = 0; i < (size_t)W_ * H_; i++) encode(t.fmt, clear, t.bytes.data() + i * t.texel);
+      targets.push_back(std::move(t));
+    }
+    depth.assign((size_t)W_ * H_, 1.0f);
+  }
+
+  auto result = [&]() -> V {
+    // ---- {width, height, colors: [images], depth: f32s}
+    Map* m = make<Map>();
+    volatile V keep[3] = {box(m)};
+    (void)keep;
+    List* cs = make<List>();
+    keep[1] = box(cs);
+    mapPut(m, "width", box((double)W_)), mapPut(m, "height", box((double)H_)), mapPut(m, "colors", box(cs));
+    for (auto& t : targets) {
+      Map* im = make<Map>();
+      keep[2] = box(im);
+      cs->v().push_back(box(im));
+      List* lv = make<List>();
+      mapPut(im, "width", box((double)W_)), mapPut(im, "height", box((double)H_)), mapPut(im, "format", box(newStr(FORMATS[t.fmt].name))), mapPut(im, "levels", box(lv));
+      Buf* b = newBuf('b', t.bytes.size());
+      lv->v().push_back(box(b));
+      memcpy(b->p, t.bytes.data(), t.bytes.size());
+    }
+    Buf* d = newBuf('f', depth.size());
+    mapPut(m, "depth", box(d));
+    memcpy(d->p, depth.data(), 4 * depth.size());
+    return box(m);
+  };
+  auto unitOf = [&](const char* k, int stage, const char* what) {
+    V f = opt(o, k);
+    std::shared_ptr<const Unit> p = is(f, K::Fn) ? gpuUnitOf(as<::Fn>(f)->name) : nullptr;
+    if (!p || p->fns.back().stage != stage) ERR("@argument gpuDraw(): %s is a gpu %s fn, got %s", k, what, is(f, K::Fn) ? symName(as<::Fn>(f)->name).c_str() : typeName(f));
+    return p;
+  };
+  if (opt(o, "vertex") == NIL && opt(o, "fragment") == NIL) return result();  // no draw: the picture, cleared
+  std::shared_ptr<const Unit> vp = unitOf("vertex", GPU_VERTEX, "vertex"), fp = unitOf("fragment", GPU_FRAGMENT, "fragment");
+  const Unit &vu = *vp, &fu = *fp;
+  const Fn &vf = vu.fns.back(), &ff = fu.fns.back();
+  int count = (int)whole("count", -1, 0, 1 << 24), instances = (int)whole("instances", 1, 0, 1 << 20);
+  if (count < 0) ERR("@argument gpuDraw(): count is how many vertices it draws");
+  bool strip = false;
+  if (V d = opt(o, "draw"); d != NIL) {
+    std::string t = is(d, K::Str) ? toStr(d) : "";
+    if (t == "strip") strip = true;
+    else if (t != "triangles") ERR("@argument gpuDraw(): draw is \"triangles\" or \"strip\" (points and lines aren't drawn on the CPU yet), got %s", toStr(d, true).c_str());
+  }
+  bool depthTest = flag("depth"), blend = flag("blend");
+
+  // the groups, in the pipeline's order (a list, as g.render's groups) or by their type's name (a map)
+  V groups = opt(o, "groups"), consts = opt(o, "consts");
+  std::vector<std::string> bound;
+  if (!is(groups, K::Map)) {
+    List* fs = make<List>();
+    volatile V keepFs = box(fs);
+    (void)keepFs;
+    fs->v().push_back(opt(o, "vertex")), fs->v().push_back(opt(o, "fragment"));
+    bound = gpuGroupNames(box(fs), consts);
+  }
+  auto groupOf = [&](const Unit& u, int t) -> V {
+    std::string name = tyName(u, t);
+    if (is(groups, K::Map)) {
+      V g = opt(groups, name.c_str());
+      if (g == NIL) ERR("@argument gpuDraw(): groups has no %s", name.c_str());
+      return g;
+    }
+    for (size_t i = 0; i < bound.size(); i++)
+      if (bound[i] == name) {
+        if (!is(groups, K::List) || i >= as<List>(groups)->size()) ERR("@argument gpuDraw(): groups is a list of %ld groups (as g.render's), got %s", (long)bound.size(), toStr(groups, true).c_str());
+        return as<List>(groups)->v()[i];
+      }
+    return box(make<Map>());  // (a group none of them uses)
+  };
+  // a fn's arguments' words: its groups, consts and built-ins; fill(i, at) sets the rest (VertexIn, a vertex, varyings)
+  auto argsFor = [&](const Unit& u, Run& r, std::vector<W>& in, std::vector<int>& at) {
+    const Fn& fn = u.fns.back();
+    in.clear(), at.clear();
+    for (size_t i = 0; i < fn.types.size(); i++) {
+      at.push_back((int)in.size());
+      in.resize(in.size() + r.words(fn.types[i]));
+      if (isGroup(fn.types[i])) {
+        V g = groupOf(u, fn.types[i]);
+        if (!is(g, K::Map)) ERR("@argument gpuDraw(): a group (%s) is a map of its resources, got %s", tyName(u, fn.types[i]), typeName(g));
+        in[at.back()] = (W)r.groups.size(), r.groups.push_back(g);
+      } else if (fn.consts[i]) {
+        V c = is(consts, K::Map) ? opt(consts, fn.params[i].c_str()) : NIL;
+        if (c == NIL) ERR("@argument gpuDraw(): %s's %s is const: give its value in consts", fn.name.c_str(), fn.params[i].c_str());
+        wordsOf(u, r, c, fn.types[i], in.data() + at.back(), "consts." + fn.params[i]);
+      }
+    }
+  };
+
+  // ---- the vertices
+  Run vr{vu};
+  std::vector<W> vin;
+  std::vector<int> vat;
+  argsFor(vu, vr, vin, vat);
+  V verts = opt(o, "vertices");
+  int vertexIn = -1, vertexOf = -1;
+  for (size_t i = 0; i < vf.types.size(); i++) {
+    if (isGroup(vf.types[i]) || vf.consts[i]) continue;
+    if (std::string(tyName(vu, vf.types[i])) == "VertexIn") vertexIn = (int)i;
+    else vertexOf = (int)i;
+  }
+  int vertexWords = vertexOf >= 0 ? vr.words(vf.types[vertexOf]) : 0;
+  bool packedVerts = vertexOf >= 0 && is(verts, K::Buf) && bufLive(verts)->et != 'd';  // a vertex buffer's bytes, packed tight
+  if (packedVerts && bufLive(verts)->n * bufElem(bufLive(verts)->et) < (size_t)count * vertexWords * 4)
+    ERR("@argument gpuDraw(): vertices holds %ld bytes, and %d of %s are %ld", (long)(bufLive(verts)->n * bufElem(bufLive(verts)->et)), count, tyName(vu, vf.types[vertexOf]), (long)count * vertexWords * 4);
+  if (vertexOf >= 0 && !packedVerts && (!is(verts, K::List) || (int)as<List>(verts)->size() < count))
+    ERR("@argument gpuDraw(): %s takes a vertex (%s): vertices is a list of at least count (%d) of them, or their bytes", vf.name.c_str(), tyName(vu, vf.types[vertexOf]), count);
+  const Struct& vs = vu.structs[vf.result - STRUCT];
+  int posAt = -1, words = 0;
+  for (auto& [n, t] : vs.fields) {
+    if (n == "position") posAt = words;
+    words += vr.words(t);
+  }
+  // the fragment's varyings: each word's interpolation (0 perspective, 1 linear, 2 flat)
+  Run fr0{fu};
+  std::vector<W> fin;
+  std::vector<int> fat;
+  argsFor(fu, fr0, fin, fat);
+  int varyIn = -1, fragIn = -1, colorsN = 0, depthAt = -1;
+  for (size_t i = 0; i < ff.types.size(); i++) {
+    if (isGroup(ff.types[i]) || ff.consts[i]) continue;
+    if (std::string(tyName(fu, ff.types[i])) == "FragmentIn") fragIn = (int)i;
+    else varyIn = (int)i;
+  }
+  std::vector<int> mode;
+  for (size_t i = 0; i < vs.fields.size(); i++) {
+    auto& [n, t] = vs.fields[i];
+    const std::string& a = i < vs.attrs.size() ? vs.attrs[i] : "";
+    int m = isInt(t) || a.find("flat") != std::string::npos ? 2 : a.find("linear") != std::string::npos ? 1 : 0;
+    for (int k = 0; k < vr.words(t); k++) mode.push_back(m);
+  }
+  if (varyIn >= 0 && fr0.words(ff.types[varyIn]) != words)
+    ERR("@argument gpuDraw(): %s takes %s, and %s returns %s", ff.name.c_str(), tyName(fu, ff.types[varyIn]), vf.name.c_str(), tyName(vu, vf.result));
+  std::vector<int> colorAt;  // the fragment's result: each color's word, and its depth's
+  if (ff.result == V4) colorAt.push_back(0);
+  else {
+    int w = 0;
+    for (auto& [n, t] : fu.structs[ff.result - STRUCT].fields) {
+      if (n == "depth") depthAt = w;
+      else colorAt.push_back(w);
+      w += fr0.words(t);
+    }
+  }
+  colorsN = (int)colorAt.size();
+  if (colorsN != (int)targets.size())
+    ERR("@argument gpuDraw(): %s returns %d color%s, and it draws into %ld target%s", ff.name.c_str(), colorsN, colorsN == 1 ? "" : "s", (long)targets.size(), targets.size() == 1 ? "" : "s");
+  bool quads = derivatives(fu);
+
+  // one fragment's result, at pixel (x, y) of depth z (its own, if it writes one): tested, blended and written
+  auto write = [&](int x, int y, float z, const W* out) {
+    size_t p = (size_t)y * W_ + x;
+    if (depthAt >= 0) z = std::fmin(std::fmax(F(out[depthAt]), 0.0f), 1.0f);
+    if (depthTest) {
+      if (!(z < depth[p])) return;
+      depth[p] = z;
+    }
+    for (int t = 0; t < colorsN; t++) {
+      Target& tg = targets[t];
+      float c[4];
+      for (int i = 0; i < 4; i++) c[i] = F(out[colorAt[t] + i]);
+      if (tg.fmt <= RG8)  // a unorm target's color is clamped to 0..1 before it blends
+        for (float& x : c) x = x != x ? 0 : std::fmin(std::fmax(x, 0.0f), 1.0f);
+      if (blend) {
+        Image im;
+        im.w = W_, im.h = H_, im.fmt = tg.fmt, im.texel = tg.texel, im.levels = {tg.bytes.data()};
+        float d[4];
+        Run::texel(im, 0, x, y, d);
+        float a = c[3];
+        for (int i = 0; i < 3; i++) c[i] = c[i] * a + d[i] * (1.0f - a);
+        c[3] = a + d[3] * (1.0f - a);
+      }
+      encode(tg.fmt, c, tg.bytes.data() + p * tg.texel);
+    }
+  };
+
+  // ---- each instance's vertices, then its triangles
+  std::vector<Vert> vx(count);
+  for (int inst = 0; inst < instances; inst++) {
+    for (int i = 0; i < count; i++) {
+      Run r{vu};
+      r.groups = vr.groups;
+      std::vector<W> in = vin;
+      if (vertexIn >= 0) in[vat[vertexIn]] = (W)i, in[vat[vertexIn] + 1] = (W)inst;
+      if (packedVerts) memcpy(in.data() + vat[vertexOf], bufLive(verts)->p + (size_t)i * vertexWords * 4, 4 * vertexWords);
+      else if (vertexOf >= 0) wordsOf(vu, r, as<List>(verts)->v()[i], vf.types[vertexOf], in.data() + vat[vertexOf], "vertices[" + std::to_string(i) + "]");
+      vx[i].w.assign(std::max(1, words), 0);
+      r.call((int)vu.fns.size() - 1, in.data(), vx[i].w.data());
+      for (int k = 0; k < 4; k++) vx[i].clip[k] = F(vx[i].w[posAt + k]);
+    }
+    int tris = strip ? std::max(0, count - 2) : count / 3;
+    for (int t = 0; t < tris; t++) {
+      int a = strip ? t : 3 * t, b = a + 1, c = a + 2;
+      if (strip && (t & 1)) std::swap(a, b);  // (a strip's odd triangles keep its winding)
+      // clipped to 0 <= z <= w: a polygon, its flat words the first vertex's
+      std::vector<Vert> poly = {vx[a], vx[b], vx[c]};
+      for (int plane = 0; plane < 2 && !poly.empty(); plane++) {
+        auto dist = [&](const Vert& v) { return plane == 0 ? (double)v.clip[2] : (double)v.clip[3] - v.clip[2]; };
+        std::vector<Vert> out;
+        for (size_t i = 0; i < poly.size(); i++) {
+          const Vert &p = poly[i], &q = poly[(i + 1) % poly.size()];
+          double dp = dist(p), dq = dist(q);
+          if (dp >= 0) out.push_back(p);
+          if ((dp >= 0) != (dq >= 0)) {
+            double s = dp / (dp - dq);
+            Vert m = p;
+            for (int k = 0; k < 4; k++) m.clip[k] = (float)(p.clip[k] + s * ((double)q.clip[k] - p.clip[k]));
+            for (size_t k = 0; k < m.w.size(); k++)
+              if (mode[k] != 2) m.w[k] = B((float)(F(p.w[k]) + s * ((double)F(q.w[k]) - F(p.w[k]))));
+            for (int k = 0; k < 4; k++) m.w[posAt + k] = B(m.clip[k]);
+            out.push_back(m);
+          }
+        }
+        poly = std::move(out);
+      }
+      for (auto& v : poly) for (size_t k = 0; k < v.w.size(); k++) if (mode[k] == 2) v.w[k] = vx[a].w[k];
+      for (size_t f = 1; f + 1 < poly.size(); f++) {
+        const Vert* v[3] = {&poly[0], &poly[f], &poly[f + 1]};
+        // the viewport: x and y snapped to 1/256 of a pixel, y down; z as it is
+        long long X[3], Y[3];
+        double Z[3], IW[3];
+        for (int i = 0; i < 3; i++) {
+          float w = v[i]->clip[3], nx = v[i]->clip[0] / w, ny = v[i]->clip[1] / w;
+          X[i] = std::llround(((double)nx * 0.5 + 0.5) * W_ * 256), Y[i] = std::llround((0.5 - (double)ny * 0.5) * H_ * 256);
+          Z[i] = (double)(v[i]->clip[2] / w), IW[i] = 1.0 / (double)w;
+        }
+        auto edge = [&](int i, int j, long long px, long long py) { return (X[j] - X[i]) * (py - Y[i]) - (Y[j] - Y[i]) * (px - X[i]); };
+        long long area = edge(0, 1, X[2], Y[2]);
+        if (area == 0) continue;
+        bool front = area < 0;  // counter-clockwise as the GPU sees it (y up)
+        int o0 = 0, o1 = 1, o2 = 2;
+        if (area < 0) std::swap(o1, o2), area = -area;
+        auto in = [&](int i, int j, long long px, long long py) {  // inside edge i -> j, or on it and it's a top or left edge
+          long long e = edge(i, j, px, py), dx = X[j] - X[i], dy = Y[j] - Y[i];
+          return e > 0 || (e == 0 && (dy < 0 || (dy == 0 && dx > 0)));
+        };
+        long long minX = std::min({X[0], X[1], X[2]}), maxX = std::max({X[0], X[1], X[2]});
+        long long minY = std::min({Y[0], Y[1], Y[2]}), maxY = std::max({Y[0], Y[1], Y[2]});
+        int x0 = (int)std::max(0LL, (minX - 128) / 256), x1 = (int)std::min((long long)W_ - 1, (maxX - 128 + 255) / 256);
+        int y0 = (int)std::max(0LL, (minY - 128) / 256), y1 = (int)std::min((long long)H_ - 1, (maxY - 128 + 255) / 256);
+        if (x0 > x1 || y0 > y1) continue;
+        // a pixel's fragment arguments: its varyings and FragmentIn, from its barycentrics (helpers' too, outside)
+        auto lane = [&](int x, int y, Lane& l, float& z) {
+          long long px = (long long)x * 256 + 128, py = (long long)y * 256 + 128;
+          double b[3];
+          b[o0] = (double)edge(o1, o2, px, py) / area, b[o1] = (double)edge(o2, o0, px, py) / area, b[o2] = (double)edge(o0, o1, px, py) / area;
+          double pw[3], sum = 0;
+          for (int i = 0; i < 3; i++) pw[i] = b[i] * IW[i], sum += pw[i];
+          l.in = fin;
+          l.groups = fr0.groups;
+          z = (float)(b[0] * Z[0] + b[1] * Z[1] + b[2] * Z[2]);
+          if (varyIn >= 0)
+            for (int k = 0; k < words; k++) {
+              W* w = l.in.data() + fat[varyIn] + k;
+              if (mode[k] == 2) *w = v[0]->w[k];
+              else {
+                double s = 0;
+                for (int i = 0; i < 3; i++) s += (mode[k] == 1 ? b[i] : pw[i] / sum) * F(v[i]->w[k]);
+                *w = B((float)s);
+              }
+            }
+          if (fragIn >= 0) {
+            W* w = l.in.data() + fat[fragIn];
+            w[0] = B(x + 0.5f), w[1] = B(y + 0.5f), w[2] = B(z), w[3] = B((float)(b[0] * IW[0] + b[1] * IW[1] + b[2] * IW[2])), w[4] = front;
+          }
+        };
+        auto covers = [&](int x, int y) {
+          if (x < 0 || y < 0 || x >= W_ || y >= H_) return false;
+          long long px = (long long)x * 256 + 128, py = (long long)y * 256 + 128;
+          return in(o0, o1, px, py) && in(o1, o2, px, py) && in(o2, o0, px, py);
+        };
+        for (int qy = y0 & ~1; qy <= y1; qy += 2)
+          for (int qx = x0 & ~1; qx <= x1; qx += 2) {
+            std::array<Lane, 4> ls;
+            float zs[4];
+            bool any = false;
+            for (int l = 0; l < 4; l++) ls[l].live = covers(qx + (l & 1), qy + (l >> 1)), any = any || ls[l].live;
+            if (!any) continue;
+            if (quads) {
+              for (int l = 0; l < 4; l++) lane(qx + (l & 1), qy + (l >> 1), ls[l], zs[l]);
+              quad(fu, ls);
+              for (int l = 0; l < 4; l++) if (ls[l].ran) write(qx + (l & 1), qy + (l >> 1), zs[l], ls[l].out.data());
+              continue;
+            }
+            for (int l = 0; l < 4; l++) {
+              if (!ls[l].live) continue;
+              lane(qx + (l & 1), qy + (l >> 1), ls[l], zs[l]);
+              Run r{fu};
+              r.groups = ls[l].groups;
+              ls[l].out.assign(std::max(1, r.words(ff.result)), 0);
+              r.call((int)fu.fns.size() - 1, ls[l].in.data(), ls[l].out.data());
+              if (!r.discarded) write(qx + (l & 1), qy + (l >> 1), zs[l], ls[l].out.data());
+            }
+          }
+      }
+    }
+  }
+
+  return result();
 }
 
 // gpuPack(f, "G.r", value): the bytes a GPU reads for resource r of group type G (a type of f's file, or one it
@@ -1226,5 +1666,5 @@ V n_gpuUnpack(V f, V name, V buf) {
 
 void gpuEvalInit() {
   native<gpu::n_gpuCall>("gpu@call"), native<gpu::n_gpuPack>("gpuPack"), native<gpu::n_gpuUnpack>("gpuUnpack");
-  native<gpu::n_gpuQuad>("gpuQuad");
+  native<gpu::n_gpuQuad>("gpuQuad"), native<gpu::n_gpuDraw>("gpuDraw");
 }

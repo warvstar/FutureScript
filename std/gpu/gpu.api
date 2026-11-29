@@ -1,12 +1,13 @@
 // The public interface of package gpu 0.1.0 (gpu.fut), written by `fut api`. `fut test` fails while it is out of date.
 
-// ---- buffers, pipelines, frames ----
 pub class Buffer {
   var bytes = 0
+  var cpu
   var g
   var h = 0
   fn free()
   fn init(g, data: f32s | u32s | i32s | u8s, usage: num)
+  fn keep(data)
   // its contents, back from the GPU: into a new f32s, or into `into` (a buffer no bigger than this one)
   fn read(into)
   // replace its contents, from the start (no more than it holds)
@@ -29,12 +30,15 @@ pub class Frame {
 }
 
 pub class Gpu {
+  var clear = 0
+  var draws
   var frames = 0
   var h = 0
   var headless = false
   var height = 0
   var kernels
   var layouts
+  var recording = false
   var shaders
   var width = 0
   // {shader: wgsl, entry: "main", bind: [buffers, in binding order], size: its @workgroup_size (64)}; or entry: a
@@ -61,6 +65,10 @@ pub class Gpu {
   fn pass(o: map): Frame
   // headless: the frame as u8s, 4 per pixel (r, g, b, a), rows top first
   fn pixels(): u8s
+  // record(true): from now on keep the contents of what it makes and the draws of each frame (into the frame, not a
+  // pass's textures), so replay() can draw the frame again on the CPU (gpuDraw) to set beside g.pixels()
+  fn record(on: bool): Gpu
+  fn recorded(p: Pipeline, buf, count: num)
   // {shader: wgsl, vertex: "vs", fragment: "fs", layout: its vertices' Layout (nil: no vertex buffer),
   //  bind: [buffers, in binding order], draw: "triangles" | "points" | "lines" | "strip" | "linestrip",
   //  depth: true (test z from 0 to 1), blend: true (source-over, straight alpha)}; or vertex: a gpu vertex fn and
@@ -69,6 +77,8 @@ pub class Gpu {
   //  vectors gets each vertex's from the buffer draw() is given, packed tight in its fields' order; consts: their const
   //  parameters' values ({name: value}: each takes those it has; wgslFor's)
   fn render(o: map): Pipeline
+  // the frame's draws so far, drawn again on the CPU (gpuDraw): {width, height, colors: [image], depth}
+  fn replay(): map
   // run a compute pipeline over n items: ceil(n / size) workgroups
   fn run(p: Pipeline, n: num)
   // a sampler, from the map that is one on the CPU: {filter: "nearest" | "linear" (or mag and min apart), mipmap,
@@ -94,6 +104,8 @@ pub class Group {
   var g
   var res
   fn bindFor(l: map): num
+  // its resources' values on the CPU, as g recorded them: a buffer's numbers, a texture's image, a sampler's map
+  fn cpu(): map
   fn free()
   fn init(g, res: map)
 }
@@ -129,6 +141,7 @@ pub fn open(opts): Gpu
 pub class Pipeline {
   var bind = 0
   var colors
+  var cpu
   var g
   var groups
   var h = 0
@@ -155,6 +168,7 @@ pub class Sampler {
 
 // A texture on the GPU, a group's texture2d. Its texels go up with write() and come back with read() or image().
 pub class Texture {
+  var cpu
   var format = ""
   var g
   var h = 0

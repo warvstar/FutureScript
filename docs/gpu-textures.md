@@ -98,8 +98,11 @@ var lit = shade(v, {albedo: albedo, smooth: smooth, ...})                       
 - **Linear sampling and `gather`:** within 2^-8 of the texel range per channel (2/255 for 8-bit formats, the GPU's
   interpolation weights having 8 bits).
 - **Mip selection (`sample`, `sampleBias`):** the CPU computes the level from the derivatives of its quad of 4
-  pixels, as the GPU does. The GPU may choose the level within 1/16 of the CPU's, so a test of a
-  mipmapped texture compares within the tolerance between the two levels. A gpu fn called on the CPU one pixel at a
+  pixels, as the GPU does, as `log2` of the longer of the steps across and down (in texels). Where the footprint is
+  even (a plane in perspective, its texture laid on it), the GPU's level is within 1/16 of the CPU's, so a test of a
+  mipmapped texture compares within the tolerance between the two levels. Where it is skewed (the step across and the
+  step down far from square), GPUs measure the footprint their own ways, and may choose a level up to half a level
+  away. A gpu fn called on the CPU one pixel at a
   time has no quad: `sample` there uses level 0 and says so in its docs.
 - **Compare sampling:** exact with a nearest sampler; within 2^-8 with a linear one (the GPU's PCF weights).
 - **Anisotropic filtering:** not checked. The CPU samples as the same sampler would without anisotropy.

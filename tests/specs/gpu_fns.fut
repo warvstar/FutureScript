@@ -731,3 +731,43 @@ test "fragment colors: a target each, named in wgsl()'s colors" {
 }
 type DepthTex = {t: texture2d<unfilterable>}
 gpu fn readDepth(d: DepthTex): num { return d.t.load(0, 0, 0).x }
+
+// gpuDraw: a draw on the CPU. The triangles of a quad cover each pixel once (the top-left rule takes a shared edge's
+// pixels for one of them), and its picture is the pixels' fragments, depth-tested and blended.
+type Hits = {hits: storage<list<u32>>}
+type Spot = {position: vec4f, tint: vec4f}
+gpu vertex fn spotVs(v: VertexIn): Spot {
+  var corners = [vec2f(-1, -1), vec2f(1, -1), vec2f(1, 1), vec2f(-1, -1), vec2f(1, 1), vec2f(-1, 1)]
+  var p = corners[v.index % 6] * (0.5 + v.instance * 0.25)
+  return {position: vec4f(p, 0.5 - v.instance * 0.25, 1), tint: vec4f(v.instance, 0.5, 1 - v.instance, 0.5)}
+}
+gpu fragment fn countFs(s: Spot, h: Hits, f: FragmentIn): vec4f {
+  var x: u32 = f.coord.x
+  var y: u32 = f.coord.y
+  h.hits[y * 8 + x] += 1
+  return s.tint
+}
+
+test "gpuDraw: each pixel of a quad once; depth, blending and what it says is wrong" {
+  var hits = []
+  for i in 0..64 { hits.push(0) }
+  var pic = gpuDraw({vertex: spotVs, fragment: countFs, count: 6, width: 8, height: 8, groups: [{hits: hits}], clear: 0x000000})
+  var inside = 0
+  for i in 0..64 { expect hits[i] <= 1 inside += hits[i] }
+  expect inside == 16  // the middle 4 x 4
+  var px = pic.colors[0].levels[0]
+  expect px[(3 * 8 + 3) * 4 + 1] == 128 && px[(3 * 8 + 3) * 4 + 2] == 255 && px[(3 * 8 + 3) * 4 + 3] == 128
+  var over = gpuDraw({vertex: spotVs, fragment: countFs, count: 6, width: 8, height: 8, groups: [{hits: hits}], blend: true})
+  var o = over.colors[0].levels[0]
+  expect o[(3 * 8 + 3) * 4] == 0 && o[(3 * 8 + 3) * 4 + 1] == 64 && o[(3 * 8 + 3) * 4 + 2] == 128 && o[(3 * 8 + 3) * 4 + 3] == 255  // half over black
+  expect px[0] == 0 && px[3] == 255 && pic.depth[3 * 8 + 3] == 1  // no depth test: the depth stays as it was
+  // two instances, the second bigger and nearer: with depth it covers the first
+  for i in 0..64 { hits[i] = 0 }
+  var two = gpuDraw({vertex: spotVs, fragment: countFs, count: 6, instances: 2, width: 8, height: 8, groups: {Hits: {hits: hits}}, depth: true})
+  expect two.depth[3 * 8 + 3] == 0.25 && two.depth[0] == 1 && two.colors[0].levels[0][(3 * 8 + 3) * 4] == 255
+  expect gpuDraw({width: 2, height: 2, clear: 0xff8000}).colors[0].levels[0] == u8s([255, 128, 0, 255, 255, 128, 0, 255, 255, 128, 0, 255, 255, 128, 0, 255])
+  expect err(fn() { gpuDraw({vertex: spotVs, fragment: countFs, count: 6, width: 8, height: 8}) }).has("groups is a list of 1 groups")
+  expect err(fn() { gpuDraw({vertex: spotVs, fragment: countFs, width: 8, height: 8, groups: [{hits: hits}]}) }).has("count is how many vertices it draws")
+  expect err(fn() { gpuDraw({vertex: spotVs, fragment: countFs, count: 3, groups: [{hits: hits}]}) }).has("width and height are the picture's size")
+  expect err(fn() { gpuDraw({vertex: spotVs, fragment: countFs, count: 3, width: 2, height: 2, targets: ["depth32float"], groups: [{hits: hits}]}) }).has("a target's format is rgba8unorm")
+}

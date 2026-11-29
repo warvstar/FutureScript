@@ -2339,5 +2339,19 @@ static V n_wgslFor(V f, V consts) {
     if (x != ABSENT && !taken.count(toStr(k))) ERR("@argument wgslFor(): none of these gpu fns takes const %s", toStr(k).c_str());
   return is(f, K::List) ? wgslOfAll(infos) : wgslOf1(infos[0]);
 }
+// The groups a pipeline of fs (a list of gpu fns) takes, by their types' names, in order: wgsl(fs)'s, or with consts
+// (nil for none) wgslFor(fs, consts)'s, whose specializations leave out the groups only what they drop used
+std::vector<std::string> gpuGroupNames(V fs, V consts) {
+  volatile V w = consts == NIL ? n_wgsl(fs) : n_wgslFor(fs, consts);
+  V gs;
+  bool method = false;
+  std::vector<std::string> out;
+  if (!fieldOf((V)w, intern("groups"), &gs, &method) || !is(gs, K::List)) return out;
+  for (V g : as<List>(gs)->v()) {
+    V n;
+    if (fieldOf(g, intern("name"), &n, &method) && is(n, K::Str)) out.push_back(toStr(n));
+  }
+  return out;
+}
 void gpuEvalInit();
 void gpuInit() { native<n_wgsl>("wgsl"), native<n_wgslFor>("wgslFor"), gpuEvalInit(); }

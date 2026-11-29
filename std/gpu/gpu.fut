@@ -187,7 +187,9 @@ pub class Texture {
     self.levels = img != nil ? img.levels.len() : o.mips || 1
     self.h = check(fg_texture(g.h, self.width, self.height, self.format, self.levels), "gpu texture")
     if img != nil { for l in 0..self.levels { self.write(img.levels[l], l) } }
+    if img != nil && g.recording { self.cpu = img }
   }
+  var cpu  // while g records: its image, as the CPU replays it (if it was made from one)
   fn bytesAt(level: num): num { return levelSize(self.width, level) * levelSize(self.height, level) * self.texel }
   // replace a level's texels (rows top first, packed tight)
   fn write(data, level: num) {
@@ -255,20 +257,32 @@ pub class Sampler {
 }
 
 // ---- buffers, pipelines, frames ----
+
 pub class Buffer {
   var g
   var h = 0
   var bytes = 0
+  var cpu  // while g records: what it holds, as the CPU replays it (each write over the ones before)
   fn init(g, data: f32s | u32s | i32s | u8s, usage: num) {
     self.g = g
     self.bytes = data.bytes()
     self.h = check(fg_buffer(g.h, data, self.bytes, usage), "gpu buffer")
+    self.keep(data)
   }
   // replace its contents, from the start (no more than it holds)
   fn write(data: f32s | u32s | i32s | u8s) {
     if data.bytes() > self.bytes { throw "gpu: writing {data.bytes()} bytes into a buffer of {self.bytes}" }
     fg_write(self.g.h, self.h, data, data.bytes())
     checked("gpu write")
+    self.keep(data)
+  }
+  fn keep(data) {
+    if !self.g.recording { return }
+    if self.cpu != nil && typeOf(self.cpu) == typeOf(data) && self.cpu.len() > data.len() {
+      var c = self.cpu.slice(0, self.cpu.len())
+      for i in 0..data.len() { c[i] = data[i] }
+      self.cpu = c
+    } else { self.cpu = data.slice(0, data.len()) }
   }
   // its contents, back from the GPU: into a new f32s, or into `into` (a buffer no bigger than this one)
   fn read(into) {
@@ -333,6 +347,16 @@ pub class Group {
     for k in self.binds { fg_release(self.binds[k]) }
     self.binds = {}
   }
+  // its resources' values on the CPU, as g recorded them: a buffer's numbers, a texture's image, a sampler's map
+  fn cpu(): map {
+    var out = {}
+    for n in self.res {
+      var r = self.res[n]
+      out[n] = isa(r, Sampler) ? r.desc : r.cpu
+      if out[n] == nil { throw "gpu replay: the group's {n} was made before g.record(true), so the CPU hasn't its contents" }
+    }
+    return out
+  }
 }
 
 pub class Pipeline {
@@ -344,6 +368,7 @@ pub class Pipeline {
   var groups   // the Groups it draws or runs with, one for each of its layouts: p.groups = [...] changes them
   var colors   // a render pipeline's fragment fn's colors, a target each (nil: a WGSL one's, not known)
   var made     // a render pipeline's fg_render args, to make it again for a pass's targets: [shader, vs, fs, attrs, flags, layouts, bind list]
+  var cpu      // a gpu fns' render pipeline's: what gpuDraw takes to draw as it does ({vertex, fragment, consts, depth, blend, draw})
   var variants // a pass's targets' formats -> [its pipeline for them, and bind group]
   fn binds(): str { return self.bindsWith(self.bind) }
   fn bindsWith(bind: num): str {
@@ -400,6 +425,7 @@ pub class Frame {
   // paints all see the args of its last paint of f.
   fn paint(f, args: list): Frame {
     self.latest("paint")
+    if self.g.recording { self.g.draws.push({error: "paint() isn't replayed"}) }
     var k = self.g.kernel(f, "paint")
     k.setArgs(args, 1)
     var p = k.p.on(self)
@@ -410,6 +436,7 @@ pub class Frame {
   // draw count vertices from buf (nil: the vertex shader makes them from its vertex_index)
   fn draw(p: Pipeline, buf, count: num): Frame {
     self.latest("draw")
+    if self.g.recording && self.formats == "" { self.g.recorded(p, buf, count) }
     var v = p.on(self)
     fg_draw(self.g.h, v[0], p.bindsWith(v[1]), buf == nil ? 0 : buf.h, count)
     checked("gpu draw")
@@ -426,6 +453,42 @@ pub class Gpu {
   var kernels  // the pipelines made for gpu fns
   var layouts  // a group's binding types -> its layout
   var frames = 0  // the frames and passes begun
+  var recording = false  // g.record(true): the frame's draws, which replay() draws again on the CPU
+  var draws
+  var clear = 0
+  // record(true): from now on keep the contents of what it makes and the draws of each frame (into the frame, not a
+  // pass's textures), so replay() can draw the frame again on the CPU (gpuDraw) to set beside g.pixels()
+  fn record(on: bool): Gpu {
+    self.recording = on
+    self.draws = []
+    return self
+  }
+  fn recorded(p: Pipeline, buf, count: num) {
+    if p.cpu == nil { self.draws.push({error: "a WGSL pipeline isn't replayed (only gpu fns' are)"}) return }
+    var o = {}
+    for k in p.cpu { o[k] = p.cpu[k] }
+    o.groups = []
+    if p.groups != nil { for gr in p.groups { o.groups.push(gr.cpu()) } }
+    if buf != nil {
+      if buf.cpu == nil { throw "gpu replay: a vertex buffer made before g.record(true)" }
+      o.vertices = buf.cpu
+    }
+    o.count = count
+    self.draws.push(o)
+  }
+  // the frame's draws so far, drawn again on the CPU (gpuDraw): {width, height, colors: [image], depth}
+  fn replay(): map {
+    if !self.recording { throw "gpu replay(): call g.record(true) before the frame" }
+    var pic = gpuDraw({width: self.width, height: self.height, clear: self.clear})
+    for d in self.draws {
+      if d.error != nil { throw "gpu replay(): {d.error}" }
+      var o = {}
+      for k in d { o[k] = d[k] }
+      o.into = pic
+      pic = gpuDraw(o)
+    }
+    return pic
+  }
   fn init(o: map) {
     self.shaders = {}
     self.kernels = {}
@@ -538,6 +601,7 @@ pub class Gpu {
       layouts = self.layoutsOf(p, both.groups)
       p.groups = o.groups
       p.colors = f.colors
+      p.cpu = {vertex: o.vertex, fragment: o.fragment, consts: o.consts, depth: o.depth == true, blend: o.blend == true, draw: top}
     }
     var shader = shaderAt(self, src, o.shader, lines)
     var flags = tops[top] + (o.depth == true ? 8 : 0) + (o.blend == true ? 16 : 0)
@@ -557,6 +621,7 @@ pub class Gpu {
   fn frame(rgb: num): Frame {
     check(fg_frame(self.h, rgb), "gpu frame")
     self.frames += 1
+    if self.recording { self.draws = [] self.clear = rgb }
     var f = Frame()
     f.g = self
     f.n = self.frames

@@ -617,6 +617,112 @@ test "passes: a struct of colors to its targets in order, and depth to a depth32
   expect err(fn() { d.write(f32s(256), 0) }).has("a depth32float texture is drawn into (as a frame's depth), not written")
 }
 
+// gpuDraw: a draw rasterized on the CPU as the GPU rasterizes it: which pixels a triangle covers, its varyings
+// there, depth and blending. Its picture, set beside the GPU's, differs only where WebGPU lets GPUs differ.
+fn differ(a: u8s, b: u8s): map {  // how many pixels differ, and by how much at most
+  var px = 0
+  var most = 0
+  for i in 0..a.len() / 4 {
+    var d = 0
+    for c in 0..4 { d = math.max(d, math.abs(a[i * 4 + c] - b[i * 4 + c])) }
+    if d > 0 { px += 1 }
+    most = math.max(most, d)
+  }
+  return {pixels: px, most: most}
+}
+type Persp = {position: vec4f, shade: num, uv: vec2f, corner: u32, flatShade: flat<num>, straight: linear<num>}
+gpu vertex fn perspVs(v: VertexIn): Persp {
+  var pts = [vec2f(-0.8, -0.7), vec2f(0.9, -0.3), vec2f(-0.2, 0.85), vec2f(-1.2, 0.9), vec2f(1.1, 1.2), vec2f(0.3, -1.4)]
+  var p = pts[v.index]
+  var w = 1 + v.index * 0.5
+  var z = 0.2 + 0.1 * v.index + 0.3 * v.instance
+  return {position: vec4f(p * w, z * w, w), shade: p.x * 0.25 + 0.25, uv: p * 2, corner: v.index, flatShade: p.y, straight: p.x}
+}
+gpu fragment fn perspFs(o: Persp, f: FragmentIn): vec4f {
+  if f.coord.x < 8 { discard }
+  return vec4f(o.shade, f.coord.y / 64 + o.straight * 0.25, o.corner * 0.125 + 0.25, f.front ? 0.75 : 0.5)
+}
+type Ground = {position: vec4f, uv: vec2f}
+gpu vertex fn groundVs(v: VertexIn): Ground {
+  var xs = [vec2f(-4, 1.2), vec2f(4, 1.2), vec2f(-4, 14), vec2f(4, 14)]
+  var p = xs[v.index]  // the ground, 1.5 below the eye, from 1.2 to 14 ahead: its texels shrink up the picture
+  return {position: vec4f(p.x * 1.5, -1.5 + p.y * 0.6, 0.5 * p.y, p.y), uv: p * 0.5}
+}
+gpu fragment fn groundFs(o: Ground, m: Mat, f: FragmentIn): vec4f { return m.albedo.sample(m.smooth, o.uv) }
+gpu fragment fn twoFs(o: Persp, f: FragmentIn): Layers { return {base: vec4f(o.shade, 0, 0, 1), glow: vec4f(o.uv, f.coord.z, 1), depth: f.coord.z * 0.5} }
+
+test "gpuDraw: triangles in perspective, discards, flat and linear varyings and facing, as the GPU draws them" {
+  var p = g.render({vertex: perspVs, fragment: perspFs})
+  g.frame(0x102030).draw(p, nil, 6)
+  var cpu = gpuDraw({vertex: perspVs, fragment: perspFs, count: 6, width: 64, height: 64, clear: 0x102030})
+  var d = differ(g.pixels(), cpu.colors[0].levels[0])
+  expect d.most <= 1 && d.pixels <= 8  // (the GPU's interpolation may round a byte the other way)
+  // depth and blending, over two instances
+  var both = g.render({vertex: perspVs, fragment: perspFs, depth: true, blend: true})
+  g.frame(0).draw(both, nil, 6)
+  var depthDrawn = gpuDraw({vertex: perspVs, fragment: perspFs, count: 6, instances: 2, width: 64, height: 64, depth: true, blend: true})
+  var one = gpuDraw({vertex: perspVs, fragment: perspFs, count: 6, width: 64, height: 64, depth: true, blend: true})
+  expect differ(g.pixels(), one.colors[0].levels[0]).most <= 1
+  expect depthDrawn.depth.len() == 4096 && depthDrawn.colors[0].levels[0] == one.colors[0].levels[0]  // the second instance is behind
+  var again = gpuDraw({vertex: perspVs, fragment: perspFs, count: 6, into: one, depth: true, blend: true})
+  expect again.colors[0].levels[0] == one.colors[0].levels[0]  // into: the same depth, so nothing passes
+}
+
+test "gpuDraw: a textured plane going away, its mip levels from each quad's derivatives, as the GPU picks them" {
+  var levels = []
+  for l in 0..5 {
+    var n = math.pow(2, 4 - l)
+    var px = u8s(n * n * 4)
+    for i in 0..n * n { px[i * 4] = l * 50 px[i * 4 + 1] = 255 - l * 50 px[i * 4 + 2] = ((i + floor(i / n)) % 2) * 80 + 80 px[i * 4 + 3] = 255 }
+    levels.push(px)
+  }
+  var img = gpu.image({width: 16, height: 16, levels: levels})
+  var s = {filter: "linear", mipmap: "linear", address: "repeat"}
+  var p = g.render({vertex: groundVs, fragment: groundFs, groups: [g.group({albedo: g.texture(img), smooth: g.sampler(s)})], draw: "strip"})
+  g.frame(0).draw(p, nil, 4)
+  var cpu = gpuDraw({vertex: groundVs, fragment: groundFs, count: 4, draw: "strip", width: 64, height: 64, groups: [{albedo: img, smooth: s}]})
+  var d = differ(g.pixels(), cpu.colors[0].levels[0])
+  expect d.most <= 4  // (its level within 1/16, and linear filtering within 2/255)
+  expect gpuDraw({vertex: groundVs, fragment: groundFs, count: 4, draw: "strip", width: 64, height: 64, groups: {Mat: {albedo: img, smooth: s}}}).colors[0].levels[0] == cpu.colors[0].levels[0]
+}
+
+test "gpuDraw: a struct of colors to its targets, and depth, as a pass draws them" {
+  var a = g.texture({width: 16, height: 16, format: "rgba8unorm"})
+  var b = g.texture({width: 16, height: 16, format: "rgba16float"})
+  var d = g.texture({width: 16, height: 16, format: "depth32float"})
+  g.pass({targets: [a, b], depth: d}).draw(g.render({vertex: perspVs, fragment: twoFs, depth: true}), nil, 6)
+  var cpu = gpuDraw({vertex: perspVs, fragment: twoFs, count: 6, width: 16, height: 16, targets: ["rgba8unorm", "rgba16float"], depth: true})
+  expect differ(a.read(0, nil), cpu.colors[0].levels[0]).most <= 1
+  var gb = gpu.image({width: 16, height: 16, format: "rgba16float", data: b.read(0, nil)})
+  var worst = 0
+  for y in 0..16 { for x in 0..16 { var u = readback({t: gb}, x, y) var v = readback({t: cpu.colors[1]}, x, y) for c in 0..4 { worst = math.max(worst, math.abs(u[c] - v[c])) } } }
+  expect worst < 0.002
+  var gd = d.read(0, f32s(256))
+  var most = 0
+  for i in 0..256 { most = math.max(most, math.abs(gd[i] - cpu.depth[i])) }
+  expect most < 1e-6
+  expect err(fn() { gpuDraw({vertex: perspVs, fragment: twoFs, count: 3, width: 4, height: 4}) }).has("twoFs returns 2 colors, and it draws into 1 target")
+  expect err(fn() { gpuDraw({vertex: perspVs, fragment: perspFs, count: 3, width: 4, height: 4, draw: "points"}) }).has("draw is \"triangles\" or \"strip\"")
+  expect err(fn() { gpuDraw({vertex: perspFs, fragment: perspFs, count: 3, width: 4, height: 4}) }).has("vertex is a gpu vertex fn, got perspFs")
+  expect err(fn() { gpuDraw({vertex: groundVs, fragment: groundFs, count: 4, width: 4, height: 4, groups: {}}) }).has("groups has no Mat")
+}
+
+test "record and replay: a frame's draws, drawn again on the CPU" {
+  var h = gpu.open({headless: true, width: 32, height: 32}).record(true)
+  var levels = []
+  for l in 0..5 { var n = math.pow(2, 4 - l) var px = u8s(n * n * 4) for i in 0..n * n { px[i * 4] = l * 50 px[i * 4 + 1] = 255 - l * 50 px[i * 4 + 3] = 255 } levels.push(px) }
+  var mat = h.group({albedo: h.texture(gpu.image({width: 16, height: 16, levels: levels})), smooth: h.sampler({filter: "linear", mipmap: "linear", address: "repeat"})})
+  var f = h.frame(0x203040)
+  f.draw(h.render({vertex: groundVs, fragment: groundFs, groups: [mat], draw: "strip"}), nil, 4)
+  f.draw(h.render({vertex: perspVs, fragment: perspFs, depth: true, blend: true}), nil, 6)
+  var d = differ(h.pixels(), h.replay().colors[0].levels[0])
+  expect d.most <= 4
+  h.frame(0).draw(h.render({shader: "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f \{ return vec4f(0.0); }
+@fragment fn fs() -> @location(0) vec4f \{ return vec4f(1.0); }"}), nil, 3)
+  expect err(fn() { h.replay() }).has("a WGSL pipeline isn't replayed")
+  h.record(false)
+}
+
 test "map and paint say what is wrong with a gpu fn's shape or args" {
   expect err(fn() { g.map(bands, f32s(4), []) }).has("bands takes and returns num, vec2f or vec4f")
   expect err(fn() { g.map(scale, f32s(4), [1]) }).has("scale takes 2 args after its first parameter, got 1")
