@@ -657,7 +657,8 @@ struct LowerWasm : Passes {
             else push(c, I64), op(I32_WRAP), i32c((int32_t)(u32)FALSE_), op(I32_SUB);
             return mem(I32_STORE8, 0, 0);
           }
-          mem(I32_LOAD8_U, 0, 0), op(I64_EXTEND_U), i64c((int64_t)FALSE_), op(I64_ADD);
+          mem(I32_LOAD8_U, 0, 0), op(I64_EXTEND_U);
+          if (!(i.flags & 2)) i64c((int64_t)FALSE_), op(I64_ADD);  // (flags 2: the byte itself)
           return def(v);
         }
         push(i.a, I32), at(), i32c(3), op(I32_SHL), op(I32_ADD);

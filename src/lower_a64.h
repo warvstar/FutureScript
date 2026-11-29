@@ -632,7 +632,8 @@ struct Lower : Passes {
         }
         if (i.op == ir::SETELEM) return void(E(strreg(getX(i.args[0], 12), base, x)));
         u32 d = dstX(v);
-        if (i.sub) E(ldrbreg(11, base, x)), E(addlsr(d, 27, 11, 0)), E(addi(d, d, 1));
+        if (i.sub && (i.flags & 2)) E(ldrbreg(d, base, x));
+        else if (i.sub) E(ldrbreg(11, base, x)), E(addlsr(d, 27, 11, 0)), E(addi(d, d, 1));
         else E(ldrreg(d, base, x));
         putX(v, d);
         return;
@@ -817,29 +818,43 @@ struct Lower : Passes {
     for (int d : typeDone) patchHere(d);
   }
   // x.push(v): appended inline to an untyped list with room, outside a transaction; else the method
+  // a.push(b): x0 = the value, x1 = the list. Unchecked (flags 0): a list, untyped, with no transaction open, as tier
+  // 1's. Then the values' way and the bytes' (sub 1: the bytes' first); the other, and the method, out of line.
+  void pushWay(bool bytes, bool isBool, std::vector<int>& next) {  // x9: the list's address; x0 = x1 after
+    u32 at = bytes ? LIST_B : LIST_V;
+    E(ldr(11, 9, at + 8)), E(ldr(12, 9, at + 16)), E(cmp(11, 12)), next.push_back(E(bcond(HS)));
+    if (bytes) {
+      E(sub(12, 0, 27)), E(subi(12, 12, 1));
+      if (!isBool) E(cmpi(12, 1)), next.push_back(E(bcond(HI)));
+      if (vecCount) E(ldr(10, 9, LIST_B)), E(strbreg(12, 10, 11));
+      else E(strbreg(12, 11, 31));
+      E(addi(11, 11, 1));
+    } else if (vecCount) E(ldr(12, 9, LIST_V)), E(strreg(0, 12, 11)), E(addi(11, 11, 1));
+    else E(strpost(0, 11, 8));
+    E(str(11, 9, at + 8)), E(mov(0, 1));
+  }
   void listPush(Ins& i) {
     args({i.b, i.a});
-    std::vector<int> miss;
-    E(mvn(9, 1)), E(tstptr(9)), miss.push_back(E(bcond(NE))), E(andaddr(9, 1));
-    E(ldrh(10, 9)), E(cmpwi(10, (u32)K::List)), miss.push_back(E(bcond(NE)));
-    E(ldrw(10, 28, 4)), E(cmpwi(10, 0)), miss.push_back(E(bcond(NE)));
-    E(ldr(11, 9, LIST_V + 8)), E(ldr(12, 9, LIST_V + 16)), E(cmp(11, 12));
-    int full = E(bcond(HS));  // (or a list of bytes: as gen_a64.h's pushByte)
-    if (vecCount) E(ldr(12, 9, LIST_V)), E(strreg(0, 12, 11)), E(addi(11, 11, 1));
-    else E(strpost(0, 11, 8));
-    E(str(11, 9, LIST_V + 8)), E(mov(0, 1));
-    int done = E(B);
-    patchHere(full);
-    E(ldr(11, 9, LIST_B + 8)), E(ldr(12, 9, LIST_B + 16)), E(cmp(11, 12)), miss.push_back(E(bcond(HS)));
-    E(sub(12, 0, 27)), E(subi(12, 12, 1)), E(cmpi(12, 1)), miss.push_back(E(bcond(HI)));
-    if (vecCount) E(ldr(10, 9, LIST_B)), E(strbreg(12, 10, 11));
-    else E(strbreg(12, 11, 31));
-    E(addi(11, 11, 1)), E(str(11, 9, LIST_B + 8)), E(mov(0, 1));
-    int done2 = E(B);
-    for (int m : miss) patchHere(m);
-    auto live = saveLive();
-    E(str(1, SP, 0)), E(str(0, SP, 8)), callWindow(1, S_push, false, i.ic, 0), restoreLive(live);
-    patchHere(done), patchHere(done2);
+    std::vector<int> miss, second;
+    if (!(i.flags & 1)) {
+      E(mvn(9, 1)), E(tstptr(9)), miss.push_back(E(bcond(NE))), E(andaddr(9, 1));
+      E(ldrh(10, 9)), E(cmpwi(10, (u32)K::List)), miss.push_back(E(bcond(NE)));
+      E(ldrw(10, 28, 4)), E(cmpwi(10, 0)), miss.push_back(E(bcond(NE)));
+    } else E(andaddr(9, 1));
+    int c = R(i.b);
+    bool first = i.sub, isBool = isConst(c) && ((V)f.ins[c].k == TRUE_ || (V)f.ins[c].k == FALSE_);
+    pushWay(first, isBool, second);
+    int back = (int)k.c.size();
+    later([this, miss, second, first, isBool, back, ic = i.ic] {
+      for (int j : second) patchHere(j);
+      std::vector<int> slow = miss;
+      pushWay(!first, isBool, slow);
+      patchTo(E(B), back);
+      for (int j : slow) patchHere(j);
+      auto live = saveLive();
+      E(str(1, SP, 0)), E(str(0, SP, 8)), callWindow(1, S_push, false, ic, 0), restoreLive(live);
+      patchTo(E(B), back);
+    });
   }
   void patchHere(int at) { patchTo(at, (int)k.c.size()); }
   void patchTo(int at, int to) {

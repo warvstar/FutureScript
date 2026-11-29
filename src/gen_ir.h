@@ -534,9 +534,29 @@ struct Gen : CState {
     if (set) i.args.push_back(rd(2));
     wr(0, add(std::move(i)));
   }
+  // x.push(v): tier 1 records it as a method call (its miss calls the method), so it takes a call site here too. One
+  // whose cache saw only untyped lists (or nothing: it never missed) checks that x is one and no transaction is open
+  // (the first may go out of loops), then appends inline (LISTPUSH flags 1), to the bytes first if v is true or false.
   void listPush(int base) {
     fn.line = line();
-    wr(0, add({.op = ir::LISTPUSH, .a = fn.read(1000 + base), .b = rd(0), .ic = cache()})), F->calls = true;
+    tick();
+    bool spec = false;
+    if (pass == 1 && speculate && callFeedback && callN < callFeedback->size()) {
+      const FieldSite& s = (*callFeedback)[callN];
+      if (s.sym != S_push) callFeedback = nullptr;  // (the parses differ: no more feedback)
+      else if (s.ic) spec = vm->ics[s.ic].key == ~0ull || (vm->ics[s.ic].key & 0xffff) == (uint64_t)K::List;
+    }
+    callN++;
+    int l = fn.read(1000 + base), v = rd(0);
+    ir::Ins p{.op = ir::LISTPUSH, .a = l, .b = v, .ic = cache()};
+    if (spec) {
+      auto fail = [&](ir::Ins b) { targets[seq - 1].push_back(fn.branch(b)); };
+      fail({.sub = ir::C_KIND, .flags = 1, .a = l, .k = (int64_t)K::List});
+      fail({.sub = ir::C_NOTXN});
+      int c = fn.R(v);
+      p.flags = 1, p.sub = fn.ins[c].op == ir::CONST && ((V)fn.ins[c].k == TRUE_ || (V)fn.ins[c].k == FALSE_);
+    }
+    wr(0, add(std::move(p))), F->calls = true;
   }
   void typeCheck(uint64_t t, int site, bool numFast) {
     fn.line = line();

@@ -514,6 +514,73 @@ struct Passes {
     if (any) reach();
     return any;
   }
+  // A branch on a phi, alone in its block (an element read's two ways meeting, then a test of it): each way that
+  // jumps there tests its own value instead, and goes straight on. A test of a byte read (true or false) for truth
+  // is then a test of the byte (ELEM flags 2: the byte itself).
+  bool threadBranches() {
+    reach();
+    std::vector<int> uses(f.ins.size(), 0);
+    for (size_t v = 1; v < f.ins.size(); v++) {
+      if (f.fwd[v] >= 0) continue;
+      Ins& i = f.ins[v];
+      if (i.a > 0) uses[R(i.a)]++;
+      if (i.b > 0) uses[R(i.b)]++;
+      for (int a : i.args) if (a > 0) uses[R(a)]++;
+    }
+    bool any = false;
+    for (size_t b = 0; b < f.blocks.size(); b++) {
+      if (!reachable[b] || f.blocks[b].landing) continue;
+      auto& code = f.blocks[b].code;
+      std::vector<int> live;
+      for (int u : code) if (f.fwd[u] < 0) live.push_back(u);
+      if (live.size() != 2) continue;
+      int p = live[0], t = live[1];
+      Ins& br = f.ins[t];
+      if (f.ins[p].op != ir::PHI || br.op != ir::BRANCH || R(br.a) != p || br.b >= 0 || uses[p] != 1) continue;
+      if (br.sub != ir::C_TRUTHY && br.sub != ir::C_NONNIL && br.sub != ir::C_NONZERO) continue;
+      auto& B = f.blocks[b];
+      int s0 = B.succ[0], s1 = B.succ[1];
+      if (s0 < 0 || s1 < 0 || s0 == s1 || f.ins[p].args.size() != B.preds.size()) continue;
+      bool ok = true;
+      for (int q : B.preds)
+        ok = ok && reachable[q] && f.blocks[q].succ[1] < 0 && f.blocks[q].succ[0] == (int)b && f.ins[f.blocks[q].code.back()].op == ir::JMP &&
+             std::count(B.preds.begin(), B.preds.end(), q) == 1;
+      if (!ok) continue;
+      for (size_t k = 0; k < B.preds.size(); k++) {
+        int q = B.preds[k];
+        Ins& j = f.ins[f.blocks[q].code.back()];
+        j.op = ir::BRANCH, j.sub = br.sub, j.flags = br.flags, j.a = R(f.ins[p].args[k]), j.b = -1, j.k = br.k;
+        f.blocks[q].succ[0] = s0, f.blocks[q].succ[1] = s1;
+        for (int s : {s0, s1}) {
+          auto& ps = f.blocks[s].preds;
+          int at = int(std::find(ps.begin(), ps.end(), (int)b) - ps.begin());
+          ps.push_back(q);
+          for (int u : f.blocks[s].code)
+            if (f.ins[u].op == ir::PHI && at < (int)f.ins[u].args.size()) f.ins[u].args.push_back(f.ins[u].args[at]);
+        }
+      }
+      for (int s : {s0, s1}) {  // b goes
+        auto& ps = f.blocks[s].preds;
+        int at = int(std::find(ps.begin(), ps.end(), (int)b) - ps.begin());
+        ps.erase(ps.begin() + at);
+        for (int u : f.blocks[s].code)
+          if (f.ins[u].op == ir::PHI && at < (int)f.ins[u].args.size()) f.ins[u].args.erase(f.ins[u].args.begin() + at);
+      }
+      B.preds.clear(), B.succ[0] = B.succ[1] = -1;  // (unreachable now: layout leaves it out)
+      any = true;
+    }
+    if (!any) return false;
+    reach();
+    for (int b : rpo) {  // a byte's truth
+      Ins& t = f.ins[f.blocks[b].code.back()];
+      if (t.op != ir::BRANCH || t.sub != ir::C_TRUTHY) continue;
+      int e = R(t.a);
+      Ins& el = f.ins[e];
+      if (el.op != ir::ELEM || el.sub != 1 || uses[e] != 1) continue;  // (its one use was the phi's: now this)
+      el.flags |= 2, t.sub = ir::C_NONZERO, t.flags = 0;
+    }
+    return true;
+  }
   static bool killsFacts(const Ins& i) {
     switch (i.op) {
       case ir::CALL: case ir::CALLW: case ir::CONSTRUCT: case ir::HELPER: case ir::POLL: case ir::FIELD: case ir::INDEX:
@@ -755,6 +822,7 @@ struct Passes {
       if (!g && !l) break;
     }
     if (!::optSwitch("FUT_OPT_NOINTS")) intIndices();
+    if (!::optSwitch("FUT_OPT_NOTHREAD")) threadBranches();
     split(), layout(), types(true);
   }
 };

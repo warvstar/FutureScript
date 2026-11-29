@@ -91,6 +91,14 @@ What exists:
   sign never changes) neither comes back into any list's range (`tests/opt_int_index.fut`; `FUT_OPT_NOINTS=1`
   turns it off). With the safepoint's call and its epoch check out of line, sieve's loop went 48 -> 37 ms (best
   77 -> 57 natively, 82 -> 63 on wasm).
+- **`x.push(v)`** takes tier 1's call site for it (tier 1 records the push's method call; skipping it had cut off
+  method-inlining feedback after any push). Where that cache saw only untyped lists, the list's kind and the
+  transaction state are guards (the kind goes out of loops) and the append is inline, to the bytes first when v is
+  `true` or `false`; the other way and the method call are out of line. sieve's fill stays at about 20 ms: each
+  push reloads the end pointer the last one stored.
+- **Branches threaded** (`Passes::threadBranches`, `FUT_OPT_NOTHREAD=1`): a block of just a phi and a branch on it
+  (an element read's two ways meeting, then `if xs[i]`) has each way test its own value, and a byte read tested for
+  truth tests the byte (`ELEM` flags 2): `ldrb; cbnz`. sieve's loop: 37 -> 35 ms.
 - The parser's proofs that a value is a number hold in the IR too (a `NUMOF` without a check), so a number the IR
   can't see is one (say `len(xs)`'s, a phi of the inline length and the builtin's result) stays one.
   `len(x)` of a list is inline in every tier.

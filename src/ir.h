@@ -42,7 +42,8 @@ enum Op : uint8_t {
   CALLW,      // a call through the window: args = window[0..n] (the callee or receiver first); k: the method's
               // symbol (0: a call); flags: 1 super (k2: the class's global slot)
   CONSTRUCT,  // C(args): args = window[0..n], the class first
-  LISTPUSH,   // a.push(b), inline when it can be; else the method (ic: that call's)
+  LISTPUSH,   // a.push(b), inline when it can be; else the method (ic: that call's); flags 1: a is checked to be an
+              // untyped list and no transaction open; sub 1: the bytes' way first (b is true or false)
   TYPECHK,    // a must have type k (site: k2); flags: 1 no call for a number
   COLLECT,    // sub: the helper (H_LIST, H_MAP, H_PRINTARGS), over args = the slots it reads
   NUMOF,      // a, which a C_ISNUM branch dominating it found to be a number (flags 1: the parser proved it); no
@@ -57,7 +58,7 @@ enum Op : uint8_t {
   LISTLEN,    // list a's length, a number; sub 1: its values' (0 if it is compact), 2: its bytes' (0 if it isn't);
               // sub | 4: as a raw integer
   ELEM,       // element b (a number C_INBOUNDS checked) of elements a; sub 1: of bytes a (true or false); flags 1: b
-              // is a raw integer
+              // is a raw integer; flags 2 (bytes): the byte itself, 0 or 1
   SETELEM,    // element b of elements a = args[0]; sub 1: of bytes a (args[0] true or false); flags 1 as ELEM's
   OSRLOAD,    // OSR's entry (Func::osrBlock): what tier 1's frame held in location k (vm->osrBuf, filled by the stub)
   // try { } catch: the catch is entered from wherever a throw inside happens (a landing: a block of its own with no
