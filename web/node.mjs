@@ -2,7 +2,7 @@
 // build) gives it too, on a worker of its own (web/thread.mjs): the same files, output and child processes. cfg is
 // plain data (it crosses to workers): {verbose, seed, threads, interp, std}.
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -24,6 +24,8 @@ export function nodeOptions(cfg) {
     interp: cfg.interp,
     cores: availableParallelism(),
     read(p) { try { return readFileSync(p); } catch { return null; } },
+    list(p) { try { return readdirSync(p); } catch { return null; } },
+    args: cfg.args,
     save(p, text) { try { return text == null ? rmSync(p) : (mkdirSync(dirname(p), { recursive: true }), writeFileSync(p, text)), true; } catch { return false; } },
     write: writeAll,
     getenv: (n) => process.env[n],

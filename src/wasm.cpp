@@ -26,6 +26,7 @@ HOST(throw) [[noreturn]] void host_throw(V v);
 HOST(restart) [[noreturn]] void host_restart();                // unwind to the host, which reruns main()
 HOST(read) int host_read(const char* path);                    // a file's size (the host holds it), or -1
 HOST(take) void host_take(char* dst);                          // copy out what the host holds
+HOST(list) int host_list(const char* path);                    // a directory's entries, each ended by \0 (in take), or -1
 HOST(save) int host_save(const char* path, const char* text);  // write a file (text null: remove it); 0 if it failed
 HOST(extern) int host_extern(const char* lib, const char* name);  // a host function's index, -1: none, -2: no such library
 HOST(ffi) double host_ffi(int fn, const char* sig, const double* args, int ret, int* failed);  // a string or any result:
@@ -637,6 +638,14 @@ bool readFile(const std::string& path, std::string& out) {
   out.resize(n), host_take(out.data());
   return true;
 }
+bool listDir(const std::string& path, std::vector<std::string>& out) {
+  int n = host_list(path.c_str());
+  if (n < 0) return false;
+  std::string all(n, '\0');
+  host_take(all.data());
+  for (size_t b = 0, e; b < all.size(); b = e + 1) e = all.find('\0', b), out.push_back(all.substr(b, e - b));
+  return std::sort(out.begin(), out.end()), true;
+}
 bool saveFile(const std::string& path, const std::string* text) { return host_save(path.c_str(), text ? text->c_str() : nullptr); }
 std::string canonicalPath(const std::string& p) {  // resolve . and .. (the host gives absolute paths)
   std::vector<std::string> parts;
@@ -1040,6 +1049,7 @@ EXPORT(fut_extern_count) int futExternCount() { Locked code(codeMu); return (int
 EXPORT(fut_set_trycall) void futSetTryCall(u32 slot) { interpSetTryCall(slot); }  // the host's try_call (see interp.cpp)
 EXPORT(fut_isolates) int futIsolates() { return isolates; }  // running now: the program's first, and those it spawned
 EXPORT(fut_seed) void futSeed(double seed) { isolateSeed = (uint64_t)seed; }  // --seed n
+EXPORT(fut_arg) void futArg(const char* a) { programArgs.push_back(a); }  // what follows the file: args()
 EXPORT(fut_threads) void futThreads(int n) { isolateThreads = n; }               // --threads n
 #if !ONE_THREAD
 EXPORT(fut_exit_request) void futExitRequest(int code) { unwindLocks(nullptr), isolatesExit(code); }  // a worker thread's exit (or trap)

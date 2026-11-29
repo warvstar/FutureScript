@@ -1351,6 +1351,19 @@ FetchRequest fetchRequest(V v, const char* fn) {
   if (r.url.empty()) ERR("@argument %s(): no url", fn);
   return r;
 }
+std::vector<std::string> programArgs;
+static V strList(const std::vector<std::string>& ss) {
+  List* l = make<List>();
+  volatile V keep = box(l);
+  (void)keep;
+  for (auto& s : ss) l->v().push_back(box(newStr(s)));
+  return box(l);
+}
+static V n_args() { return strList(programArgs); }  // the command line after the program's file
+static V n_listDir(V path) {  // a directory's entries, sorted; nil if it isn't one
+  std::vector<std::string> names;
+  return listDir(std::string(svArg(path, "listDir()")), names) ? strList(names) : NIL;
+}
 static V n_time() {  // seconds since 1970
   timespec t;
   clock_gettime(CLOCK_REALTIME, &t);
@@ -1470,6 +1483,7 @@ void rtInit() {
   native<n_slice>("slice@"), native<n_pow>("pow@");
   native<n_floor>("floor"), native<n_sqrt>("sqrt"), native<newFiber>("fiber");
   native<n_time>("time"), native<n_json>("json"), native<n_parseJson>("parseJson");
+  native<n_args>("args"), native<n_listDir>("listDir");
   method<+[](V f) { return fiberResume(f, NIL); }>(K::Fiber, S_resume), method<fiberResume>(K::Fiber, S_send);
   method<+[](V f) { return boxb(as<Fiber>(f)->state == FIB_DONE); }>(K::Fiber, S_done);
   method<l_push>(K::List, S_push), method<l_pop>(K::List, S_pop), method<n_len>(K::List, S_len);

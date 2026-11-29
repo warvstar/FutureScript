@@ -622,6 +622,8 @@ bool revertReload(const std::vector<int>& newVars, std::string* err);  // its co
 [[noreturn]] void compileFail(const std::string& msg, bool atEnd);  // natively throws CompileError; in wasm, longjmps
 bool readFile(const std::string& path, std::string& out);
 bool saveFile(const std::string& path, const std::string* text);  // null text: remove the file
+bool listDir(const std::string& path, std::vector<std::string>& out);  // a directory's entries, sorted (false: not one)
+extern std::vector<std::string> programArgs;  // what follows the program's file on the command line: args()
 std::string canonicalPath(const std::string& path);
 #if !__wasm__
 extern bool deferTestLibraries, hasTestLibraries;

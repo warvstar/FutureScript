@@ -71,13 +71,14 @@ todo()                   placeholder body: throws "f() is not implemented yet"
 time()                   seconds since 1970
 json(v)  parseJson(s)    data <-> JSON text (nil is null)
 env(name) -> str | nil
+args() -> [str]   listDir(path) -> [str] | nil   the command line after the file (fut f.fut a b: ["a", "b"]; after --, flags too); a directory's entries, sorted
 readFile(path) -> str | nil    writeFile(path, text)   (makes parent dirs)
 exec([argv...])  exec({cmd: [argv...], cwd, input, timeout}) -> {code, out, err, timedOut}
 fetch(url)  fetch({url, method, headers, body, timeout, idleTimeout}) -> {status, body, headers}; failure: {status: 0, error}, no throw
                          timeout: s for the whole request (default 60); idleTimeout: fail after s with no bytes moving
                          (a server that answers only when done is idle while it works); native: TCP keepalive drops dead peers
 execAll([cmd, ...])  fetchAll([req, ...])   run at once, results in order
-                         time/json/parseJson/fetch/fetchAll also in wasm; the other host builtins are native only
+                         time/json/parseJson/fetch/fetchAll/args/listDir also in wasm; the other host builtins are native only
 l.push(v) -> l   l.pop() -> v   l.len()   l.slice(a, b)   l.join(sep) -> str
 m.has(k)   m.remove(k) -> v   m.keys()   m.values()   m.len()
 s.len()    s.has(sub)   s[i] -> 1-char str   s.find(sub) -> i | -1   s.slice(a, b)   s.split(sep)   s.trim()

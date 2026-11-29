@@ -2,6 +2,7 @@
 #include "fut.h"
 #include <algorithm>
 #include <cmath>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <poll.h>
 #include <signal.h>
@@ -373,6 +374,14 @@ bool readFile(const std::string& path, std::string& out) {
   if (!f) return false;
   fseek(f, 0, SEEK_END), out.resize(ftell(f)), rewind(f);
   out.resize(fread(out.data(), 1, out.size(), f)), fclose(f);
+  return true;
+}
+bool listDir(const std::string& path, std::vector<std::string>& out) {
+  DIR* d = opendir(path.c_str());
+  if (!d) return false;
+  while (dirent* e = readdir(d))
+    if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) out.push_back(e->d_name);
+  closedir(d), std::sort(out.begin(), out.end());
   return true;
 }
 bool saveFile(const std::string& path, const std::string* text) {

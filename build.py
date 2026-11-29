@@ -967,6 +967,21 @@ def runner_std(exe):
     return ok, f"loose: {a.stdout!r} {a.stderr!r}\n  app: {b.stdout!r} {b.stderr!r}\n  test: {t.stdout!r}\n  bad: {bad.stderr!r}\n  io: {io.stderr!r}"
 
 
+def runner_args(exe):
+    """args(): what follows the program's file (after --, flags too); listDir(): a directory's entries, sorted."""
+    d = ROOT / "build" / "argstest"
+    (d / "dir" / "sub").mkdir(parents=True, exist_ok=True)
+    for n in ("b.txt", "a.fut"):
+        (d / "dir" / n).write_text("")
+    f = d / "main.fut"
+    f.write_text(f'print(args())\nprint(listDir("{d / "dir"}"))\nprint(listDir("{d / "none"}"))\n')
+    got = [subprocess.run([*runner(exe), str(f), *a], capture_output=True, text=True, timeout=60) for a in
+           (["x", "--y", "z w"], ["--", "-v"], [])]
+    want = ['["x", "--y", "z w"]\n["a.fut", "b.txt", "sub"]\nnil\n', '["-v"]\n', '[]\n']
+    bad = [f"{r.args[-3:]}: {r.stdout + r.stderr!r}" for r, w in zip(got, want) if r.returncode or not r.stdout.startswith(w)]
+    return not bad, "\n  ".join(bad)
+
+
 def runner_spec(exe):
     """docs/spec.md is executable: each ```fut block must pass `fut test` (its top-level expects are assertions)."""
     bad, d = [], ROOT / "build" / "specdoc"  # (runner_text has build/spec; they run at once)
@@ -1521,6 +1536,7 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut api: interfaces written, checked by fut test", runner_api),
                 ("fut init: a new package that runs and passes its test", runner_init),
                 ("fut fmt: tokens, idempotence, file and stdin modes", runner_fmt),
+                ("args() and listDir(): the command line after the file, a directory", runner_args),
                 ("docs/spec.md: every fut block passes", runner_spec),
                 ("error codes: registered, used, raised, explained", runner_codes),
                 ("fut test --changed: reruns what an edit affects", runner_changed),
