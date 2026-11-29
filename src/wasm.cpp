@@ -1025,6 +1025,19 @@ EXPORT(fut_std) void futStd(const char* dir) { stdRoot = canonicalPath(dir); }  
 // flags: 1 verbose, 2 no tier 2 (nothing compiles after a program loads: a Cloudflare Worker can't compile code)
 // 4 interpret the compiled code (interp.cpp) instead of installing it: a host that can't compile at all), 8 count steps,
 // 16 the optimizing tier (opt.cpp, lower_wasm.h) before tier 2
+// o.m as a value (rt.cpp boundMethod): a0 = the closure over [o, m]; m's code, with o as the first argument and in
+// the window's first slot (a parameter's home)
+static u32* boundThunk() {
+  using namespace wa;
+  Code k = thunk({LOCAL_GET, W}, "<method value>");
+  auto envAt = [&](int i) { k.c.insert(k.c.end(), {LOCAL_GET, A0, I32_WRAP, I64_LOAD, 3}), uleb(k.c, CLO_ENV + 8 * i); };
+  envAt(0), k.c.insert(k.c.end(), {I64_STORE, 3, 0});
+  k.c.insert(k.c.end(), {LOCAL_GET, W, LOCAL_GET, SP}), envAt(0);
+  for (u32 a = A0 + 1; a < A0 + NA; a++) k.c.insert(k.c.end(), {LOCAL_GET, (uint8_t)a});
+  envAt(1), k.c.insert(k.c.end(), {I32_WRAP, I32_LOAD, 2}), uleb(k.c, offsetof(Fn, code));
+  k.c.insert(k.c.end(), {CALL_INDIRECT, 0, 0, ENDOP});
+  return jitInstall(k);
+}
 EXPORT(fut_init) void futInit(int flags) {  // installs the natives' adapters
   verbose = flags & 1, noTier = flags & 6, interpMode = flags & 4;
   stepsOn = flags & 8;  // count steps in all code, budget() or not (fuel.cpp)
@@ -1034,6 +1047,7 @@ EXPORT(fut_init) void futInit(int flags) {  // installs the natives' adapters
   layout();
   if (interpMode) interpInit();
   rtInit();
+  boundCode = boundThunk();
   // Code calls helpers through the table. A C++ function's index there is the linker's, which another build
   // (fut-run.wasm) numbers otherwise, so each gets a slot of fut's own (copied into it), the same in every build.
   for (int h = 0; h < NH; h++)

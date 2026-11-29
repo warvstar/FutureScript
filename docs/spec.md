@@ -117,6 +117,8 @@ class Sq : Shape {
   override fn area() { return self.side * self.side }  // override required iff replacing
 }
 expect Sq(3).area() == 9
+var area = Sq(2).area              // a method without a call: a function bound to its object (a new one each time)
+expect area() == 4
 var sq = Sq(1)
 expect throws { sq.sid = 2 }      // in a fn, p: Sq or var p = Sq(1) makes p.sid a compile error
 ```

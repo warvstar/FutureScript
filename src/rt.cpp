@@ -568,6 +568,18 @@ void isolateMark(void (*mark)(V)) {
 }
 static V rt_geti(V a, V i);
 static V rt_seti(V a, V i, V v);
+void* boundCode;
+// o.m as a value: a closure over [o, m] whose function takes what m does (less self) and runs boundCode, which calls
+// m's code with o as self. A new one each time (m's parameters may change on a reload).
+static V boundMethod(V o, Fn* m) {
+  Fn* b = make<Fn>();
+  volatile V keep = box(b);
+  (void)keep;
+  b->code = boundCode, setShape(b, shapeOf(m)), b->name = m->name;
+  Clo* c = make<Clo>(2 * 8);
+  c->fn = b, c->n = 2, c->env()[0] = o, c->env()[1] = box(m);
+  return box(c);
+}
 static V rt_getf(V o, uint64_t s, IC* ic) {
   if (is(o, K::Map)) return rt_geti(o, mapKey(s));
   if (is(o, K::Inst)) {
@@ -577,9 +589,12 @@ static V rt_getf(V o, uint64_t s, IC* ic) {
       return in->slots[i];
     }
     if (const V* d = in->cls->declared((int)s)) return *d;  // never assigned (or declared since it was made): the default
+    if (Fn* m = in->cls->find((int)s); m && (int)s != invariantSym()) return boundMethod(o, m);  // a method, as a value
     if (in->cls->closed()) ERR("@no-field %s has no field '%s'", symName(in->cls->name).c_str(), symName(s).c_str());
   }
   if (is(o, K::Buf)) return vecField(o, s);
+  if (isObj(o) && !is(o, K::Inst))
+    if (Fn* m = builtin(obj(o)->kind, s)) return boundMethod(o, m);  // xs.push as a value
   std::string hint = is(o, K::List) || is(o, K::Str) ? memberHint(obj(o)->kind, symName(s), false, is(o, K::List) ? "l" : "s") : "";
   ERR("@no-field %s has no field '%s'%s", typeName(o), symName(s).c_str(), hint.c_str());
 }

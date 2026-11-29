@@ -156,6 +156,7 @@ struct List : Obj {
 };
 struct Fn : Obj { static constexpr K KIND = K::Fn; void* code; int arity, name, op = 0, opt = 0; bool rest = false; };  // op: an effect operation (effects.cpp); opt: how many of its last parameters are optional (`b?`); rest: the last is ...xs (counted in arity)
 void* padStub(int arity);  // jit.cpp: loads x0.. (and x8 past 8) from vm->padBuf, then jumps to vm->padTo
+extern void* boundCode;  // the code of o.m as a value (jit.cpp, wasm.cpp: made at init): a closure over [o, m] calls m with o as self
 inline int shapeOf(const Fn* f) { return f->arity | f->opt << 16 | f->rest << 24; }  // as the compiler compares them (Span::shape)
 inline void setShape(Fn* f, int s) { f->arity = s & 0xffff, f->opt = s >> 16 & 0xff, f->rest = s >> 24 & 1; }
 inline bool arityFits(const Fn* f, int n) { return (f->rest || n <= f->arity) && n >= f->arity - f->rest - f->opt; }  // n arguments (closures, methods: with the first)

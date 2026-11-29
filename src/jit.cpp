@@ -454,6 +454,10 @@ void platformInit() {
   for (u32 i = 0; i < 8; i++) e.c.push_back(ldr(i, 10, i * 8));
   for (u32 i : {mov(8, 10), blr(9), ldp_post(28, 19), ldp_post(26, 27), ldp_post(29, 30), RET}) e.c.push_back(i);
   enter = (V(*)(void*, const V*, VM*))jitInstall(e);
+  // o.m as a value (rt.cpp boundMethod): x0 = the closure over [o, m]; m's code, with x0 = o (the window, x8, has
+  // the closure first: never read there)
+  Code b{{andaddr(9, 0), ldr(0, 9, CLO_ENV), ldr(16, 9, CLO_ENV + 8), andaddr(16, 16), ldr(16, 16, offsetof(Fn, code)), br(16)}, {}, {}, "<method value>", ""};
+  boundCode = jitInstall(b);
 }
 
 // ---------------- patches (patch.cpp): the code as it is, and its tables ----------------
