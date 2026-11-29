@@ -76,3 +76,13 @@ var a = A()
 for s in 0..3000 { bump(a, s) }
 try { atomic { bump(a, 7) throw "undo" } } catch e { print(e) } // expect: undo
 print(a.y) // expect: 2999
+fn sumxy(o) { return o.x * 2 - o.y }  // fields read as numbers while hot; then one holds a string (rt_binop raises)
+for s in 0..3000 { sumxy(A()) }
+print(sumxy(A())) // expect: 0
+var sa = A()
+sa.y = "s"
+try { sumxy(sa) } catch e { print("raised") } // expect: raised
+fn catxy(o) { return o.x + o.y }
+for s in 0..3000 { catxy(A()) }
+sa.x = "a"
+print(catxy(sa)) // expect: as

@@ -188,12 +188,58 @@ struct Lower {
       reach();
       bool a = available();
       resolve();
-      if (!p && !s && !a) break;
+      bool m = mergeChecks();
+      if (!p && !s && !a && !m) break;
     }
   }
   // Checks and slot reads already made on every path here: a branch on a condition known true goes, a slot read again
   // (or just written) is the value it had. A header holds until something that may run arbitrary code (or grow an
   // instance's slots: rt_setf) runs; a slot, until then or a store to that slot of maybe the same object.
+  // A slot read checked not to be ABSENT, then checked to be a number with only pure work between: the number check
+  // alone (no number is ABSENT), its failure resuming at the read as the first check's did (the pure work runs again).
+  static bool pure(const Ins& i) {
+    switch (i.op) {
+      case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::NUMOF: case ir::GETSLOT:
+      case ir::SLOTS: case ir::ADDI: case ir::GLOAD: case ir::NOT: case ir::JMP: return true;
+      case ir::BIN: return i.flags == 3;
+      case ir::BRANCH: return i.sub != ir::C_CMP || i.flags == 3;
+      default: return false;
+    }
+  }
+  bool mergeChecks() {
+    bool changed = false;
+    for (int b : rpo) {
+      Ins& t = f.ins[f.blocks[b].code.back()];
+      if (t.op != ir::BRANCH || t.sub != ir::C_ISNUM || f.ins[R(t.a)].op != ir::GETSLOT) continue;
+      int v = R(t.a), cur = b, A = -1;
+      for (int steps = 0; steps < 64; steps++) {
+        auto& code = f.blocks[cur].code;
+        bool ok = true;
+        for (int k = (int)code.size() - (cur == b ? 2 : 1); k >= 0 && ok; k--) ok = f.fwd[code[k]] >= 0 || pure(f.ins[code[k]]);
+        if (!ok || f.blocks[cur].preds.size() != 1) break;
+        int p = f.blocks[cur].preds[0];
+        Ins& pt = f.ins[f.blocks[p].code.back()];
+        if (pt.op == ir::BRANCH && pt.sub == ir::C_NEBITS && R(pt.a) == v && pt.k == (int64_t)ABSENT && f.blocks[p].succ[0] == cur) { A = p; break; }
+        cur = p;
+      }
+      int ta = A >= 0 ? f.blocks[A].succ[1] : -1, tn = f.blocks[b].succ[1];
+      if (ta < 0 || tn < 0 || ta == tn || ta == b) continue;
+      auto& np = f.blocks[tn].preds;
+      int in = int(std::find(np.begin(), np.end(), b) - np.begin());
+      if (in == (int)np.size()) continue;
+      np.erase(np.begin() + in);
+      for (int u : f.blocks[tn].code)
+        if (f.ins[u].op == ir::PHI && in < (int)f.ins[u].args.size()) f.ins[u].args.erase(f.ins[u].args.begin() + in);
+      auto& ap = f.blocks[ta].preds;
+      int ia = int(std::find(ap.begin(), ap.end(), A) - ap.begin());
+      ap.push_back(b);
+      for (int u : f.blocks[ta].code)
+        if (f.ins[u].op == ir::PHI && ia < (int)f.ins[u].args.size()) f.ins[u].args.push_back(f.ins[u].args[ia]);
+      f.blocks[b].succ[1] = ta;
+      fold(A, 0), changed = true;
+    }
+    return changed;
+  }
   static bool killsFacts(const Ins& i) {
     switch (i.op) {
       case ir::CALL: case ir::CALLW: case ir::CONSTRUCT: case ir::HELPER: case ir::POLL: case ir::FIELD: case ir::INDEX:
@@ -738,7 +784,7 @@ struct Lower {
       }
       case ir::NEG: {
         args({i.a});
-        int skip = (E(mvn(9, 0)), E(tstq(9)), E(bcond(EQ)));
+        int skip = (E(bicsz(27, 0)), E(bcond(EQ)));
         E(fmovdx(0, 0)), E(fneg(0, 0)), E(fmovxd(0, 0));
         int done = E(B);
         patchHere(skip), E(mov(1, 0)), E(movz(0, 0, 0)), E(movz(2, O_SUB, 0)), helper(H_BINOP), patchHere(done);
@@ -825,7 +871,7 @@ struct Lower {
       case ir::LISTPUSH: listPush(i); return putX(v, 0);
       case ir::TYPECHK: {
         args({i.a});
-        int skip = i.flags & 1 ? (E(mvn(9, 0)), E(tstq(9)), E(bcond(NE))) : -1;
+        int skip = i.flags & 1 ? (E(bicsz(27, 0)), E(bcond(NE))) : -1;
         auto live = saveLive();
         imm(1, (uint64_t)i.k), imm(2, (uint64_t)i.k2), call(H_TYPECHK), restoreLive(live);
         if (skip >= 0) patchHere(skip);
@@ -985,7 +1031,7 @@ struct Lower {
   void binop(int op, int known) {
     if (op >= O_BAND || op == O_MOD) return (void)(E(movz(2, op, 0)), helper(H_BINOP));
     std::vector<int> slow;
-    for (u32 r = 0; r < 2; r++) if (!(known >> r & 1)) E(mvn(9, r)), E(tstq(9)), slow.push_back(E(bcond(EQ)));
+    for (u32 r = 0; r < 2; r++) if (!(known >> r & 1)) E(bicsz(27, r)), slow.push_back(E(bcond(EQ)));
     E(fmovdx(0, 0)), E(fmovdx(1, 1));
     if (op <= O_DIV) E(farith(op, 0, 0, 1)), E(fmovxd(0, 0));
     else E(fcmp(0, 1)), E(addi(10, 27, 1)), E(cinc(0, 10, CC[op - O_EQ]));
@@ -1003,7 +1049,7 @@ struct Lower {
         {  // tier 1's compareCond: inline when both are numbers, else rt_binop and a truth test
           args({i.a, i.b});
           std::vector<int> slow;
-          for (u32 r = 0; r < 2; r++) if (!(i.flags >> r & 1)) E(mvn(9, r)), E(tstq(9)), slow.push_back(E(bcond(EQ)));
+          for (u32 r = 0; r < 2; r++) if (!(i.flags >> r & 1)) E(bicsz(27, r)), slow.push_back(E(bcond(EQ)));
           E(fmovdx(0, 0)), E(fmovdx(1, 1)), E(fcmp(0, 1)), branchTo(bcond(CC[i.k - O_EQ] ^ 1), fl), branchTo(B, t);
           for (int s : slow) patchHere(s);
           E(movz(2, (u32)i.k, 0)), helper(H_BINOP), E(andnot1(9, 0)), E(cmp(9, 27)), cc = NE;
@@ -1011,7 +1057,7 @@ struct Lower {
         break;
       case ir::C_TRUTHY: { u32 a = getX(i.a, 9); E(andnot1(9, a)), E(cmp(9, 27)), cc = NE; break; }
       case ir::C_NONNIL: { u32 a = getX(i.a, 9); E(cmp(a, 27)), cc = NE; break; }
-      case ir::C_ISNUM: { u32 a = getX(i.a, 9); E(mvn(9, a)), E(tstq(9)), cc = NE; break; }
+      case ir::C_ISNUM: { u32 a = getX(i.a, 9); E(bicsz(27, a)), cc = NE; break; }
       case ir::C_NEBITS: { u32 a = getX(i.a, 9); imm(10, (uint64_t)i.k), E(cmp(a, 10)), cc = NE; break; }
       case ir::C_NONZERO: { u32 a = getX(i.a, 9); E(cmpi(a, 0)), cc = NE; break; }
       case ir::C_HDR: {
@@ -1045,7 +1091,7 @@ struct Lower {
     E(addi(SP, 29, 0)), E(ldp_post(29, 30)), E(RET);
   }
   void prologue() {
-    for (u32 g : f.guard) E(mvn(9, g)), E(tstq(9)), deopts.push_back(E(bcond(EQ)));
+    for (u32 g : f.guard) E(bicsz(27, g)), deopts.push_back(E(bcond(EQ)));
     int bytes = frame(), pairs = (maxX + 1) / 2, fpairs = (maxD + 1) / 2;
     if (bytes >= (1 << 24)) no("a frame that large");
     E(stp_pre(29, 30)), E(addi(29, SP, 0));
@@ -1097,8 +1143,14 @@ struct Lower {
       }
     }
   }
+  void sameConsts() {  // one value per constant (they're made at each use, or hoisted to the entry: either dominates)
+    std::map<std::pair<int64_t, int>, int> first;
+    for (int v = 1; v < (int)f.ins.size(); v++)
+      if (f.ins[v].op == ir::CONST && f.fwd[v] < 0)
+        if (auto [it, fresh] = first.try_emplace({f.ins[v].k, f.ins[v].ty}, v); !fresh) f.fwd[v] = it->second;
+  }
   Code run() {
-    resolve(), speculated(), split(), layout(), types(), hoistConsts(), windows(), intervals(), allocate();
+    sameConsts(), resolve(), speculated(), split(), layout(), types(), hoistConsts(), windows(), intervals(), allocate();
     if (getenv("FUT_OPT_IR")) dump();
     line = f.ins.size() > 1 ? f.ins[1].line : 0;
     prologue();
