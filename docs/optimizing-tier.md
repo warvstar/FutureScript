@@ -262,10 +262,13 @@ Each pass is short, and each is tested against tier 1 by running the specs.
     that pass 2 needs, where pass 2 is entered. Arguments are the caller's window's. NUM values never are.
   - The inline-cache sequences (fields, indexing, calls, construction, push) are `gen_wasm.h`'s. `vm->epoch`
     points at `pollEpoch` (code compiled elsewhere, a patch, can't name its address).
+  - Wasm has no sampler, and a function with no parameters no call counter: with the tier on, tier 1's loops count
+    their iterations in a local (`gen_wasm.h` loopCount), and 10 x HOT of them in one frame tier the function up
+    for its next call.
   - Not yet: try (wasm exception handling), OSR (an entry that takes tier 1's frame), inlining (wasm line tables
-    have no inlined frames), and a hot counter for functions with no parameters (wasm has no sampler): until then
-    such a function, leibniz's kernel, never leaves tier 1.
-  - First numbers (wasm, tier 2 against this): nbody 162 ms to 89; fib, binarytrees, maps, mandelbrot about the same.
+    have no inlined frames).
+  - First numbers (wasm, best of 5, tier 2 against this): leibniz 194 ms to 45 (C: 45), nbody 162 to 81, sieve 243
+    to 138, mandelbrot 139 to 119; fib, binarytrees and maps about the same. First runs need OSR.
 
 ## Deoptimization
 

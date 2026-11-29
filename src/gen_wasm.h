@@ -284,7 +284,16 @@ struct Gen : CState {
   void exitIfEnd(Loop& lp) { get(R0), i64c(END), op(I64_EQ), br(BR_IF, lp.depth, UNLIKELY); }
   void bodyBegin(Loop&) { open(BLOCK); }
   void contHere(Loop&) { close(); }
-  void loopBack(Loop& lp) { if (stepsOn) fuel(); poll(), br(BR, lp.depth + 1); }
+  void loopBack(Loop& lp) { if (stepsOn) fuel(); loopCount(), poll(), br(BR, lp.depth + 1); }
+  // With the optimizing tier: a frame that goes round its loops LOOPHOT times tiers its function up (wasm has no
+  // sampler; and a function with no parameters has no call counter), for its next call.
+  void loopCount() {
+    if (!optWasm || !F->hotTier) return;
+    if (F->loopL < 0) F->loopL = L0 + (int)F->k.wlocals.size(), F->k.wlocals.push_back(I32);
+    get(F->loopL), i32c(1), op(I32_ADD), op(LOCAL_TEE), u(F->loopL), i32c(hotAt * 10), op(I32_EQ), open(IF, VOID, UNLIKELY);
+    get(W), i32c(8 * F->hotFirst), op(I32_ADD), op(I64_EXTEND_U), set(R0 + 1);
+    karg(0, slotOf(F->hotTier)), karg(2, F->hotN), helper(H_HOT), close();
+  }
   void loopEnd(Loop&) { close(), close(); }
   void jump(Loop& lp, bool brk) { br(BR, brk ? lp.depth : lp.depth + 2); }
   void continueUnless(Loop& lp, Cond&) { op(I32_EQZ), br(BR_IF, lp.depth + 2, UNLIKELY); }  // to the continue target if c is false
@@ -546,6 +555,7 @@ struct Gen : CState {
   void hotCounter(void* tier, int first, const std::vector<int>& homes) {
     // No declared parameters, nothing to speculate on: tier 2 would only move the body to a module of its own,
     // where V8 can no longer inline it into its callers; and the counter makes it bigger.
+    F->hotTier = tier, F->hotFirst = first, F->hotN = std::min((int)homes.size() - first, 7);
     if ((int)homes.size() == first) return;
     u32 ic = vo(&vm->ics[cache()]);
     vmb(), vmb(), mem(I64_LOAD, 3, ic + 8), i64c(1), op(I64_ADD), op(LOCAL_TEE), u(R0), mem(I64_STORE, 3, ic + 8);
