@@ -1,0 +1,31 @@
+// A loop counter that indexes a list is kept as a whole number too (Passes::intIndices): starting and stepping by
+// whole numbers it indexes as any number does; a start or step with a fraction, or none at all, runs as before.
+fn sum(xs) { var s = 0 for i in 0..len(xs) { s += xs[i] } return s }
+fn back(xs) { var s = 0 var j = len(xs) - 1 while j >= 0 { s = s * 2 + xs[j] j -= 1 } return s }
+fn stride(xs, from, step) { var s = 0 var j = from while j < len(xs) { s += xs[j] j += step } return s }
+fn mark(fs, from, step) { var j = from while j < len(fs) { fs[j] = false j += step } return fs }
+fn count(fs) { var c = 0 for i in 0..len(fs) { if fs[i] { c += 1 } } return c }
+fn trues(n) { var fs = [] for i in 0..n { fs.push(true) } return fs }
+fn upTo(xs, n) { var s = 0 var j = 0 while j < n { s += xs[j] j += 1 } return s }
+
+var xs = [] for i in 0..10 { xs.push(i) }
+var h = 0
+for r in 0..300 { h += sum(xs) + back([1, 0, 1]) + stride(xs, 1, 3) + count(mark(trues(20), 4, 2)) }
+print(h)  // expect: 22200
+print("{sum(xs)} {back([1, 0, 1, 1])} {stride(xs, 2, 4)} {count(mark(trues(20), 0, 3))}")  // expect: 45 13 8 13
+// a fraction: the index is truncated, as anywhere
+print(stride(xs, 0.5, 2))  // expect: 20
+print(stride(xs, 1, 2.5))  // expect: 18
+print(count(mark(trues(10), 1.5, 3)))  // expect: 7
+// a start too large for any list
+print(stride(xs, 9007199254740990, 1))  // expect: 0
+// a NaN start or step
+print("{stride(xs, 0 / 0, 1)} {stride(xs, 3, 0 / 0)}")  // expect: 0 3
+// out of range, either way: the error as before
+try { print(upTo(xs, 11)) } catch e { print(e) }  // expect: index 10 out of range (len 10)
+fn down(xs, from) { var s = 0 var j = from while j > -3 { s += xs[j] j -= 1 } return s }
+try { print(down(xs, 3)) } catch e { print(e) }  // expect: index -1 out of range (len 10); use l[l.len() - 1] for the last element
+// the counter's value after the loop, and a list of values written through it
+fn fill(n) { var ys = [] for i in 0..n { ys.push(nil) } var i = 0 while i < n { ys[i] = i * i i += 1 } return [ys, i] }
+for r in 0..300 { fill(5) }
+print(fill(5))  // expect: [[0, 1, 4, 9, 16], 5]

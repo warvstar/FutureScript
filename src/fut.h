@@ -975,6 +975,7 @@ constexpr u32 andnot1(u32 d, u32 n) { return 0x927ff800 | n << 5 | d; }  // and 
 constexpr u32 andaddr(u32 d, u32 n) { return 0x9240bc00 | n << 5 | d; } // and d, n, #0xffffffffffff
 constexpr u32 strw(u32 t, u32 n, u32 off) { return 0xb9000000 | (off / 4) << 10 | n << 5 | t; }
 constexpr u32 bicsz(u32 n, u32 m) { return 0xea20001f | m << 16 | n << 5; }                      // bics xzr, n, m (n & ~m)
+constexpr u32 asri(u32 d, u32 n, u32 sh) { return 0x9340fc00 | sh << 16 | n << 5 | d; }          // asr d, n, #sh
 constexpr u32 lsri(u32 d, u32 n, u32 sh) { return 0xd340fc00 | sh << 16 | n << 5 | d; }          // lsr d, n, #sh
 constexpr u32 orrlsl(u32 d, u32 n, u32 m, u32 sh) { return 0xaa000000 | m << 16 | sh << 10 | n << 5 | d; }  // orr d, n, m, lsl #sh
 constexpr u32 mvn(u32 d, u32 m) { return 0xaa2003e0 | m << 16 | d; }

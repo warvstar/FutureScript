@@ -476,6 +476,23 @@ struct Lower : Passes {
         E(addi(d, a, (u32)i.k)), putX(v, d);
         return;
       }
+      case ir::IADD: {
+        if (dead) return;
+        u32 a = getX(i.a, 9), d;
+        bool minus = i.flags & 1;
+        if (int c = R(i.b); isConst(c) && (uint64_t)(c ? f.ins[c].k : 0) < 4096) {
+          u32 n = u32(c ? f.ins[c].k : 0);
+          d = dstX(v), E(minus ? subi(d, a, n) : addi(d, a, n));
+        } else { u32 b = getX(i.b, 10); d = dstX(v), E(minus ? sub(d, a, b) : addlsr(d, a, b, 0)); }
+        putX(v, d);
+        return;
+      }
+      case ir::INTOF: {
+        if (dead) return;
+        u32 a = getD(i.a, 16), d = dstX(v);
+        E(fcvtzs(d, a)), putX(v, d);
+        return;
+      }
       case ir::GLOAD: case ir::GSTORE: {
         u32 off = GOFF((int)i.k), base = 28, r = i.op == ir::GSTORE ? getX(i.a, 9) : dstX(v);
         if (off >= 32760) E(addhi(10, 28, off >> 12)), base = 10, off &= 0xfff;
@@ -583,36 +600,40 @@ struct Lower : Passes {
         E(andaddr(9, a)), E(ldr(d, 9, i.sub ? LIST_B : LIST_V)), putX(v, d);
         return;
       }
-      case ir::LISTLEN: {  // (sub 0: the values' length plus the bytes', one of them 0)
+      case ir::LISTLEN: {  // (sub 0: the values' length plus the bytes', one of them 0; sub | 4: a raw integer)
         if (dead) return;
-        u32 a = getX(i.a, 9), d = dstD(v);
+        int which = i.sub & 3;
+        bool raw = i.sub & 4;
+        u32 a = getX(i.a, 9), d = raw ? dstX(v) : dstD(v);
         E(andaddr(9, a));
         auto len = [&](u32 r, int at, u32 sh) {
           E(ldr(r, 9, (u32)at + 8));
           if (!vecCount) { E(ldr(11, 9, (u32)at)), E(sub(r, r, 11)); if (sh) E(lsri(r, r, sh)); }
         };
-        if (i.sub != 2) len(12, LIST_V, 3);
-        if (i.sub != 1) len(10, LIST_B, 0);
-        if (i.sub == 0) E(addlsr(12, 12, 10, 0));
-        E(ucvtf(d, i.sub == 2 ? 10 : 12)), putD(v, d);
+        if (which != 2) len(12, LIST_V, 3);
+        if (which != 1) len(10, LIST_B, 0);
+        if (which == 0) E(addlsr(12, 12, 10, 0));
+        if (raw) E(mov(d, which == 2 ? 10 : 12)), putX(v, d);
+        else E(ucvtf(d, which == 2 ? 10 : 12)), putD(v, d);
         return;
       }
       case ir::ELEM: case ir::SETELEM: {
         if (dead && i.op == ir::ELEM) return;
-        u32 base = getX(i.a, 10), x = getD(i.b, 16);
-        E(fcvtzu(11, x));
+        u32 base = getX(i.a, 10), x = 11;  // the index (flags 1: a raw integer already)
+        if (i.flags & 1) x = getX(i.b, 11);
+        else E(fcvtzu(11, getD(i.b, 16)));
         if (i.op == ir::SETELEM && i.sub) {  // a byte: 0 false, 1 true
           int c = R(i.args[0]);
           if (isConst(c)) {
-            if ((V)f.ins[c].k == TRUE_) E(movz(12, 1, 0)), E(strbreg(12, base, 11));
-            else E(strbreg(31, base, 11));
-          } else E(sub(12, getX(c, 12), 27)), E(subi(12, 12, 1)), E(strbreg(12, base, 11));
+            if ((V)f.ins[c].k == TRUE_) E(movz(12, 1, 0)), E(strbreg(12, base, x));
+            else E(strbreg(31, base, x));
+          } else E(sub(12, getX(c, 12), 27)), E(subi(12, 12, 1)), E(strbreg(12, base, x));
           return;
         }
-        if (i.op == ir::SETELEM) return void(E(strreg(getX(i.args[0], 12), base, 11)));
+        if (i.op == ir::SETELEM) return void(E(strreg(getX(i.args[0], 12), base, x)));
         u32 d = dstX(v);
-        if (i.sub) E(ldrbreg(11, base, 11)), E(addlsr(d, 27, 11, 0)), E(addi(d, d, 1));
-        else E(ldrreg(d, base, 11));
+        if (i.sub) E(ldrbreg(11, base, x)), E(addlsr(d, 27, 11, 0)), E(addi(d, d, 1));
+        else E(ldrreg(d, base, x));
         putX(v, d);
         return;
       }
@@ -888,7 +909,21 @@ struct Lower : Passes {
           imm(10, (uint64_t)i.k), E(cmp(x, 10)), cc = NE;
         }
         break;
-      case ir::C_NONZERO: { u32 a = getX(i.a, 9); E(cmpi(a, 0)), cc = NE; break; }
+      case ir::C_NONZERO: {  // cbnz (flags 1: cbz) to t
+        u32 a = getX(i.a, 9);
+        auto cb = [&](bool nonzero) { return cbzx(a) | (nonzero ? 1u << 24 : 0); };
+        bool nz = !(i.flags & 1);
+        if (t == next) branchTo(cb(!nz), fl);
+        else if (fl == next) branchTo(cb(nz), t);
+        else branchTo(cb(nz), t), branchTo(B, fl);
+        return;
+      }
+      case ir::C_WHOLE: {  // converts back to itself (not a NaN, no fraction), and its top 11 bits are all one sign
+        u32 x = getD(i.a, 16);
+        E(fcvtzs(9, x)), E(scvtf(17, 9)), E(fcmp(x, 17)), branchTo(bcond(NE), fl);
+        E(asri(9, 9, 53)), E(addi(9, 9, 1)), E(cmpi(9, 1)), cc = LS;
+        break;
+      }
       case ir::C_BOOL: { u32 a = getX(i.a, 9); E(sub(9, a, 27)), E(subi(9, 9, 1)), E(cmpi(9, 1)), cc = LS; break; }
       case ir::C_HDR: {
         u32 a = getX(i.a, 12);
@@ -905,6 +940,7 @@ struct Lower : Passes {
         break;
       }
       case ir::C_INBOUNDS: {
+        if (i.flags & 1) { u32 x = getX(i.a, 9), n = getX(i.b, 10); E(cmp(x, n)), cc = LO; break; }  // (unsigned: no negatives)
         u32 x = getD(i.a, 16), n = getD(i.b, 17);
         E(fcmpz(x)), branchTo(bcond(LT), fl), E(fcmp(x, n)), cc = MI;  // (unordered: neither)
         break;
@@ -922,11 +958,16 @@ struct Lower : Passes {
           if (t != next) branchTo(B, t);
           return;
         }
-        E(ldrw(16, 28, 0)), branchTo(cbzw(16), t);
-        helper(H_POLL);
-        if (fl < 0) { if (t != next) branchTo(B, t); return; }
-        imm(10, (uint64_t)&pollEpoch), E(ldrw(10, 10, 0)), imm(11, (uint64_t)(u32)i.k), E(cmpw(10, 11)), cc = EQ;
-        break;
+        // (the call, and whether it ran code, out of line too: the way round is a load and an untaken cbnz)
+        E(ldrw(16, 28, 0));
+        int go = E(cbzw(16) | 1 << 24), back = (int)k.c.size();
+        later([this, go, back, fl, epoch = (uint64_t)(u32)i.k] {
+          patchHere(go), helper(H_POLL);
+          imm(10, (uint64_t)&pollEpoch), E(ldrw(10, 10, 0)), imm(11, epoch), E(cmpw(10, 11)), branchTo(bcond(NE), fl);
+          patchTo(E(B), back);
+        });
+        if (t != next) branchTo(B, t);
+        return;
       }
       default: no("a condition");
     }
@@ -1028,7 +1069,7 @@ struct Lower : Passes {
   }
 
   void dump() {
-    static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "bin", "neg", "not", "addi", "gload", "gstore", "call", "helper", "poll",
+    static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "bin", "neg", "not", "addi", "iadd", "intof", "gload", "gstore", "call", "helper", "poll",
                                   "field", "index", "callw", "construct", "listpush", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "trybegin", "tryend", "tstore", "tload", "caught", "fuel", "capload", "capstore", "effin", "inventer", "invleave", "reenter", "jmp", "branch", "ret"};
     for (int b : order) {
       fprintf(stderr, "b%d [%d..%d] preds", b, bstart[b], bend[b]);

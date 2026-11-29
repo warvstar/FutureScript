@@ -5,6 +5,8 @@
 #include "ir.h"
 #include "compile.h"
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <map>
 #include <set>
 #include <tuple>
@@ -169,7 +171,7 @@ struct Passes {
           if (i.op == ir::BIN && fl == 3 && i.sub <= O_DIV) i.op = ir::FBIN, i.ty = ir::NUM, changed = true;
         }
         if (i.op == ir::BRANCH && i.sub == ir::C_ISNUM && num(i.a)) fold(b, 0), changed = true;
-        else if (i.op == ir::BRANCH && i.sub == ir::C_NONZERO && isConst(i.a)) fold(b, i.a && f.ins[i.a].k ? 0 : 1), changed = true;
+        else if (i.op == ir::BRANCH && i.sub == ir::C_NONZERO && isConst(i.a)) fold(b, (i.a && f.ins[i.a].k) != (i.flags & 1) ? 0 : 1), changed = true;
       }
     return changed;
   }
@@ -195,7 +197,7 @@ struct Passes {
   static bool pure(const Ins& i) {
     switch (i.op) {
       case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::NUMOF: case ir::GETSLOT:
-      case ir::SLOTS: case ir::ADDI: case ir::GLOAD: case ir::NOT: case ir::JMP: case ir::LISTBASE: case ir::LISTLEN:
+      case ir::SLOTS: case ir::ADDI: case ir::IADD: case ir::INTOF: case ir::GLOAD: case ir::NOT: case ir::JMP: case ir::LISTBASE: case ir::LISTLEN:
       case ir::ELEM: return true;
       case ir::BIN: return i.flags == 3;
       case ir::BRANCH: return (i.sub != ir::C_CMP || i.flags == 3) && i.sub != ir::C_POLL && i.sub != ir::C_ENTRY && i.sub != ir::C_EPOCH;
@@ -392,6 +394,126 @@ struct Passes {
     }
     return any;
   }
+  // Whole-number loop counters, for the indices they make: a phi at a loop's head that starts at a whole number and
+  // goes up or down by the same whole number on every way round, and indexes a list, gets a copy as a raw integer
+  // (a phi of INTOF of its start, then IADD of the step), which the index's bounds check (against the length as a
+  // raw integer, unsigned) and the element's address use, with no conversion. Starting and stepping by whole numbers
+  // under 2^53 keeps the number whole and exactly the copy until it passes 2^53, after which it never comes back (the
+  // step's sign is the same every time) and both are out of any list's range; the copy's wrapping past 2^63 is too.
+  // A start or step not known whole is checked at the loop's entry (C_WHOLE, failing to where the loop starts in
+  // the generic copy, as hoisted guards do).
+  bool intIndices() {
+    reach();
+    types();
+    std::map<int, std::vector<int>> uses;  // phi -> what indexes with it
+    for (int b : rpo)
+      for (int u : f.blocks[b].code) {
+        if (f.fwd[u] >= 0) continue;
+        Ins& i = f.ins[u];
+        int p = i.op == ir::BRANCH && i.sub == ir::C_INBOUNDS && !(i.flags & 1) ? R(i.a)
+              : (i.op == ir::ELEM || i.op == ir::SETELEM) && !(i.flags & 1) ? R(i.b) : -1;
+        if (p > 0 && f.ins[p].op == ir::PHI && ty[p] == ir::NUM) uses[p].push_back(u);
+      }
+    if (uses.empty()) return false;
+    std::map<int, int> raw;     // phi -> its raw copy
+    std::map<int, int> rawLen;  // a LISTLEN -> the same as a raw integer
+    auto whole = [&](int v) {   // a constant whole number, |v| < 2^53
+      if (!isConst(v) || (v && f.ins[v].ty != ir::NUM)) return false;
+      double d = v ? std::bit_cast<double>((uint64_t)f.ins[v].k) : 0;
+      return d > -9007199254740992.0 && d < 9007199254740992.0 && d == std::trunc(d);
+    };
+    auto put = [&](Ins i, int b, int after) {  // a new value in block b, just after value after (-1: after the phis)
+      i.block = b, i.line = after >= 0 ? f.ins[after].line : f.line;
+      f.ins.push_back(std::move(i)), f.fwd.push_back(-1);
+      int v = (int)f.ins.size() - 1;
+      auto& c = f.blocks[b].code;
+      auto it = after >= 0 ? std::find(c.begin(), c.end(), after) + 1 : c.begin();
+      while (after < 0 && it != c.end() && f.ins[*it].op == ir::PHI) ++it;
+      c.insert(it, v);
+      return v;
+    };
+    std::vector<char> none(f.ins.size(), 0);
+    bool any = false;
+    for (int e : rpo) {
+      Loop L;
+      if (!loopAt(e, L)) continue;
+      int last = L.P;  // the blocks made here go between it and the head
+      auto between = [&](int n) {
+        f.blocks[last].succ[0] = n, f.blocks[n].succ[0] = L.H, f.blocks[n].preds = {last};
+        for (int& q : f.blocks[L.H].preds) if (q == last) q = n;
+        last = n;
+      };
+      for (int p : phis(L.H)) {
+        int nPreds = (int)f.blocks[L.H].preds.size();
+        if (!uses.count(p) || (int)f.ins[p].args.size() != nPreds) continue;
+        int init = -1, step = -1, inAt = -1, down = -1;  // down: the step is subtracted
+        std::vector<int> adds(nPreds, -1);  // per predecessor: the add making the next value
+        bool ok = true;
+        for (int k = 0; k < nPreds && ok; k++) {
+          int pr = f.blocks[L.H].preds[k], a = R(f.ins[p].args[k]);
+          if (pr == last) { init = a, inAt = k; continue; }
+          if (std::find(L.latches.begin(), L.latches.end(), pr) == L.latches.end()) { ok = false; break; }
+          Ins& d = f.ins[a];
+          int s = -1, dn = d.sub == O_SUB;
+          if (d.op == ir::FBIN && d.sub == O_ADD) s = R(d.a) == p ? R(d.b) : R(d.b) == p ? R(d.a) : -1;
+          else if (d.op == ir::FBIN && d.sub == O_SUB && R(d.a) == p) s = R(d.b);
+          if (s < 0 || !invariant(L, s, none) || (step >= 0 && (s != step || dn != down))) ok = false;
+          else step = s, down = dn, adds[k] = a;
+        }
+        // (a start or step that is a constant but not whole: the check would always fail)
+        auto fraction = [&](int v) { return isConst(v) && !whole(v); };
+        if (!ok || init < 0 || step < 0 || !invariant(L, init, none) || fraction(init) || fraction(step)) continue;
+        // the start and step as raw integers, made (and checked whole, where not known) between P and the head
+        for (int v : {init, step}) {
+          if (whole(v) || raw.count(v) || (v == step && step == init)) continue;
+          int n = f.newBlock(true, true);
+          f.blocks[n].cold = f.blocks[n].generic = false, f.cur = n, f.line = f.ins[p].line;
+          f.add({.op = ir::BRANCH, .sub = ir::C_WHOLE, .a = v});
+          between(n), f.blocks[n].succ[1] = L.T;
+          auto& tp = f.blocks[L.T].preds;
+          int ie = int(std::find(tp.begin(), tp.end(), e) - tp.begin());
+          tp.push_back(n);
+          for (int u : f.blocks[L.T].code)
+            if (f.ins[u].op == ir::PHI && ie < (int)f.ins[u].args.size()) f.ins[u].args.push_back(f.ins[u].args[ie]);
+        }
+        int n = f.newBlock(true, true);
+        f.blocks[n].cold = f.blocks[n].generic = false, f.cur = n, f.line = f.ins[p].line;
+        auto make = [&](int v) {
+          if (raw.count(v)) return raw[v];
+          if (whole(v)) return f.add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)(v ? std::bit_cast<double>((uint64_t)f.ins[v].k) : 0)});
+          return f.add({.op = ir::INTOF, .a = v});
+        };
+        int r0 = make(init), rs = step == init ? r0 : make(step);
+        f.add({.op = ir::JMP}), between(n);
+        // the raw phi, and its adds next to the number's
+        Ins phi{.op = ir::PHI};
+        phi.args.assign(nPreds, 0);
+        int rp = put(phi, L.H, -1);
+        std::map<int, int> rawAdd;
+        for (int k = 0; k < nPreds; k++) {
+          if (k == inAt) { f.ins[rp].args[k] = r0; continue; }
+          int a = adds[k];
+          if (!rawAdd.count(a)) rawAdd[a] = put({.op = ir::IADD, .flags = uint8_t(down), .a = rp, .b = rs}, f.ins[a].block, a);
+          f.ins[rp].args[k] = rawAdd[a];
+        }
+        raw[p] = rp, any = true;
+        for (int u : uses[p]) {
+          Ins& i = f.ins[u];
+          if (i.op != ir::BRANCH) { i.flags |= 1, i.b = rp; continue; }
+          int len = R(i.b);
+          if (f.ins[len].op != ir::LISTLEN || (f.ins[len].sub & 4)) continue;
+          if (!rawLen.count(len)) {
+            Ins l = f.ins[len];
+            l.sub |= 4, l.ty = ir::ANY;
+            rawLen[len] = put(l, f.ins[len].block, len);
+          }
+          f.ins[u].flags |= 1, f.ins[u].a = rp, f.ins[u].b = rawLen[len];
+        }
+      }
+    }
+    if (any) reach();
+    return any;
+  }
   static bool killsFacts(const Ins& i) {
     switch (i.op) {
       case ir::CALL: case ir::CALLW: case ir::CONSTRUCT: case ir::HELPER: case ir::POLL: case ir::FIELD: case ir::INDEX:
@@ -574,7 +696,7 @@ struct Passes {
     }
     for (size_t v = 0; v < f.ins.size(); v++) {
       Ins& i = f.ins[v];
-      if (i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::PHI || i.op == ir::NUMOF || i.op == ir::LISTLEN) ty[v] = ir::NUM;
+      if (i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::PHI || i.op == ir::NUMOF || (i.op == ir::LISTLEN && !(i.sub & 4))) ty[v] = ir::NUM;
       else if (i.op == ir::CONST || i.op == ir::OSRLOAD) ty[v] = i.ty;
       else if (i.op == ir::GETSLOT && slotNum.count((int)v)) ty[v] = ir::NUM;
       else if (i.op == ir::PARAM) ty[v] = std::find(f.guard.begin(), f.guard.end(), (u32)i.k) != f.guard.end() ? ir::NUM : ir::ANY;
@@ -632,6 +754,7 @@ struct Passes {
       if (l) speculated();
       if (!g && !l) break;
     }
+    if (!::optSwitch("FUT_OPT_NOINTS")) intIndices();
     split(), layout(), types(true);
   }
 };

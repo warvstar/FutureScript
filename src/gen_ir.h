@@ -511,20 +511,20 @@ struct Gen : CState {
         int c = fn.R(v);
         boolChk = fn.ins[c].op != ir::CONST || ((V)fn.ins[c].k != TRUE_ && (V)fn.ins[c].k != FALSE_);
       }
-      // A list of values, or one of bytes (List::bits): the index is in range of one (the other's length is 0). Both
-      // inline, bytes first if tier 1 saw them here (its cache's val).
+      // A list of values, or one of bytes (List::bits, not null just when it is compact): which one, then the index
+      // in range of it. Both inline, bytes first if tier 1 saw them here (its cache's val).
       bool bytesFirst = vm->ics[ic].val != 0;
       auto way = [&](bool bytes) {
         int base = add({.op = ir::LISTBASE, .sub = bytes, .a = l}), n = add({.op = ir::LISTLEN, .ty = ir::NUM, .sub = uint8_t(1 + bytes), .a = l});
-        int other = -1;
-        if (bytes == bytesFirst) other = fn.branch({.sub = ir::C_INBOUNDS, .a = x, .b = n});
-        else fail({.sub = ir::C_INBOUNDS, .a = x, .b = n});
+        fail({.sub = ir::C_INBOUNDS, .a = x, .b = n});
         if (bytes && boolChk) fail({.sub = ir::C_BOOL, .a = v});
         if (set) add({.op = ir::SETELEM, .sub = bytes, .a = base, .b = x, .args = {v}});
         else fn.write(ELEMV, add({.op = ir::ELEM, .sub = bytes, .a = base, .b = x}));
-        return other;
       };
-      int other = way(bytesFirst), done = fn.jumpFwd();
+      int bits = add({.op = ir::LISTBASE, .sub = 1, .a = l});
+      int other = fn.branch({.sub = ir::C_NONZERO, .flags = !bytesFirst, .a = bits});
+      way(bytesFirst);
+      int done = fn.jumpFwd();
       fn.label(std::array<int, 1>{other});
       way(!bytesFirst);
       fn.label(std::array<int, 1>{done});

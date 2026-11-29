@@ -548,6 +548,8 @@ struct LowerWasm : Passes {
         return def(v);
       case ir::NOT: if (!live) return; i64c((int64_t)FALSE_), i64c((int64_t)TRUE_), push(i.a, I64), truthyTop(), op(SELECT); return def(v);
       case ir::ADDI: if (!live) return; push(i.a, I64), i64c(i.k), op(I64_ADD); return def(v);
+      case ir::IADD: if (!live) return; push(i.a, I64), push(i.b, I64), op(i.flags & 1 ? I64_SUB : I64_ADD); return def(v);
+      case ir::INTOF: if (!live) return; push(i.a, F64), op(I64_TRUNC_F64_S); return def(v);  // (C_WHOLE checked it)
       case ir::GLOAD: if (!live) return; vmb(), mem(I64_LOAD, 3, vo(&vm->globals[i.k])); return def(v);
       case ir::GSTORE: vmb(), push(i.a, I64), mem(I64_STORE, 3, vo(&vm->globals[i.k])); return;
       case ir::CALL: {
@@ -627,23 +629,28 @@ struct LowerWasm : Passes {
         push(i.a, I32), push(i.b, I64), mem(I64_STORE, 3, u32(8 * i.k));
         return;
       case ir::LISTBASE: if (!live) return; push(i.a, I32), mem(I32_LOAD, 2, i.sub ? LIST_B : LIST_V); return def(v);
-      case ir::LISTLEN: {  // (sub 0: the values' length plus the bytes', one of them 0)
+      case ir::LISTLEN: {  // (sub 0: the values' length plus the bytes', one of them 0; sub | 4: a raw integer)
         if (!live) return;
+        int which = i.sub & 3;
         push(i.a, I32), set(T);
         auto len = [&](int at, int sh) {
           get(T), mem(I32_LOAD, 2, u32(at + 4));
           if (!vecCount) { get(T), mem(I32_LOAD, 2, u32(at)), op(I32_SUB); if (sh) i32c(sh), op(I32_SHR_U); }
         };
-        if (i.sub != 2) len(LIST_V, 3);
-        if (i.sub != 1) len(LIST_B, 0);
-        if (i.sub == 0) op(I32_ADD);
-        op(F64_CONVERT_I32_U);
+        if (which != 2) len(LIST_V, 3);
+        if (which != 1) len(LIST_B, 0);
+        if (which == 0) op(I32_ADD);
+        op(i.sub & 4 ? I64_EXTEND_U : F64_CONVERT_I32_U);
         return def(v);
       }
-      case ir::ELEM: case ir::SETELEM:
+      case ir::ELEM: case ir::SETELEM: {
         if (i.op == ir::ELEM && !live) return;
+        auto at = [&] {  // the index (flags 1: a raw integer already)
+          if (i.flags & 1) push(i.b, I64), op(I32_WRAP);
+          else push(i.b, F64), op(I32_TRUNC_F64_U);
+        };
         if (i.sub) {  // a byte: 0 false, 1 true
-          push(i.a, I32), push(i.b, F64), op(I32_TRUNC_F64_U), op(I32_ADD);
+          push(i.a, I32), at(), op(I32_ADD);
           if (i.op == ir::SETELEM) {
             int c = R(i.args[0]);
             if (isConst(c)) i32c((V)f.ins[c].k == TRUE_);
@@ -653,10 +660,11 @@ struct LowerWasm : Passes {
           mem(I32_LOAD8_U, 0, 0), op(I64_EXTEND_U), i64c((int64_t)FALSE_), op(I64_ADD);
           return def(v);
         }
-        push(i.a, I32), push(i.b, F64), op(I32_TRUNC_F64_U), i32c(3), op(I32_SHL), op(I32_ADD);
+        push(i.a, I32), at(), i32c(3), op(I32_SHL), op(I32_ADD);
         if (i.op == ir::SETELEM) return push(i.args[0], I64), mem(I64_STORE, 3, 0);
         mem(I64_LOAD, 3, 0);
         return def(v);
+      }
       case ir::REENTER: {  // every 64K times round: tier 1's frame as OSR's entry reads it (OSRLOAD), then that code
         // OSR's code itself writes tier 1's frame again (its sp: the stack stays put); other code its window (FP).
         u32 c = reL.at(v), base = f.osrBlock >= 0 ? SP : FP;
@@ -720,7 +728,9 @@ struct LowerWasm : Passes {
         if (f) close();
         return;
       }
-      case ir::C_NONZERO: return push(i.a, I64), i64c(0), op(I64_NE);
+      case ir::C_NONZERO: return push(i.a, I64), i64c(0), op(i.flags & 1 ? I64_EQ : I64_NE);
+      case ir::C_WHOLE:  // no fraction (nor a NaN), and |a| < 2^53
+        return push(i.a, F64), op(F64_TRUNC), push(i.a, F64), op(F64_EQ), push(i.a, F64), op(F64_ABS), f64c(0x4340000000000000), op(F64_LT), op(I32_AND);
       case ir::C_BOOL: return push(i.a, I64), i64c((int64_t)FALSE_), op(I64_SUB), i64c(2), op(I64_LT_U);
       case ir::C_HDR: {
         push(i.a, I64), set(R0), isPtr(R0, true), open(IF, I32);
@@ -735,7 +745,9 @@ struct LowerWasm : Passes {
         addr(R0), mem(i.flags & 1 ? I32_LOAD16_U : I32_LOAD8_U, i.flags & 1 ? 1 : 0, 0), i32c((int32_t)i.k), op(I32_EQ);
         op(ELSE), i32c(0), close();
         return;
-      case ir::C_INBOUNDS: return push(i.a, F64), f64c(0), op(F64_GE), push(i.a, F64), push(i.b, F64), op(F64_LT), op(I32_AND);
+      case ir::C_INBOUNDS:
+        if (i.flags & 1) return push(i.a, I64), push(i.b, I64), op(I64_LT_U);  // (raw integers: unsigned, no negatives)
+        return push(i.a, F64), f64c(0), op(F64_GE), push(i.a, F64), push(i.b, F64), op(F64_LT), op(I32_AND);
       case ir::C_EPOCH: return epochIs(i.k);
       case ir::C_POLL:  // the safepoint, then (if it ran) whether it ran code
         vmb(), mem(I32_LOAD, 2, vo(&vm->poll)), open(IF, I32, UNLIKELY), rareStores(v), callH(H_POLL), epochIs(i.k);

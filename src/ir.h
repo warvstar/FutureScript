@@ -29,6 +29,8 @@ enum Op : uint8_t {
   NEG,     // -a, a maybe not a number (rt_binop raises)
   NOT,     // !a
   ADDI,    // a + k, as raw integers (an iteration index)
+  IADD,    // a + b, as raw integers (a loop counter's whole-number copy: Passes::intIndices); flags 1: a - b
+  INTOF,   // number a (a whole one, checked: C_WHOLE) as a raw integer
   GLOAD,   // k: global slot
   GSTORE,  // k: global slot; a
   CALL,    // k: the callee's stub; args (at most 8)
@@ -52,9 +54,11 @@ enum Op : uint8_t {
   SETSLOT,    // slot k of slots a = b
   LISTBASE,   // list a's elements (a raw address; a C_KIND branch dominating it checked a is a list); sub 1: its bytes
               // (List::bits, null unless it is compact)
-  LISTLEN,    // list a's length, a number; sub 1: its values' (0 if it is compact), 2: its bytes' (0 if it isn't)
-  ELEM,       // element b (a number C_INBOUNDS checked) of elements a; sub 1: of bytes a (true or false)
-  SETELEM,    // element b of elements a = args[0]; sub 1: of bytes a (args[0] true or false)
+  LISTLEN,    // list a's length, a number; sub 1: its values' (0 if it is compact), 2: its bytes' (0 if it isn't);
+              // sub | 4: as a raw integer
+  ELEM,       // element b (a number C_INBOUNDS checked) of elements a; sub 1: of bytes a (true or false); flags 1: b
+              // is a raw integer
+  SETELEM,    // element b of elements a = args[0]; sub 1: of bytes a (args[0] true or false); flags 1 as ELEM's
   OSRLOAD,    // OSR's entry (Func::osrBlock): what tier 1's frame held in location k (vm->osrBuf, filled by the stub)
   // try { } catch: the catch is entered from wherever a throw inside happens (a landing: a block of its own with no
   // predecessors, Func::landings), with nothing in registers but x0, the value thrown. So while a try is open each
@@ -84,16 +88,17 @@ enum Cond : uint8_t {
   C_NONNIL,  // a is not nil
   C_ISNUM,   // a is a number
   C_NEBITS,  // a's bits differ from k's
-  C_NONZERO, // a's bits are not 0
+  C_NONZERO, // a's bits are not 0 (flags 1: are 0)
   C_HDR,     // a is an object whose header word is b's bits (a CONST): an instance of one class and slot count
   C_NOTXN,   // no transaction is open
   C_KIND,    // a is an object of kind k (flags 1: and its byte of flags is 0: an untyped list)
-  C_INBOUNDS,// 0 <= a < b, numbers
+  C_INBOUNDS,// 0 <= a < b, numbers (flags 1: raw integers)
   C_ENTRY,   // always true: a loop's entry, whose false edge resumes the generic copy there (guards hoisted
              // out of the loop go before it: lower_a64.h)
   C_POLL,    // the safepoint: true unless one ran code (pollEpoch is no longer k); no false edge: just the safepoint
   C_EPOCH,   // no poll has run code since the compile (pollEpoch is still k): after a call, in code that inlined
   C_BOOL,    // a is true or false
+  C_WHOLE,   // number a is a whole number, -2^53 <= a < 2^53
 };
 struct Ins {
   Op op;

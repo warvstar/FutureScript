@@ -81,7 +81,16 @@ What exists:
   fast path on the values misses into the bytes' own (tier 1's index and push, inline on both targets; `len` adds
   the two lengths). Anything else stored or pushed makes it values for good (`List::v()`, which all other runtime
   code reads through). sieve: fill 73 -> 21 ms, the loop 55 -> 48, best 100 -> 77 natively (C: 21) and 105 -> 82
-  on wasm. What remains is the double index: a compare, a conversion and two bound checks per access.
+  on wasm. Which of the two a list is goes by its bytes' pointer (a `cbz`), not a failed bounds check.
+- **Whole-number loop counters** (`Passes::intIndices`): a phi at a loop's head that starts at a whole number and
+  goes up or down by the same loop-invariant whole number, and indexes a list, gets a copy as a raw integer (a phi
+  of `INTOF` of the start, `IADD` of the step), which the index's bounds check (one unsigned compare with the
+  length as a raw integer) and the element's address use, with no conversion. A start or step that isn't a
+  constant is checked whole (`C_WHOLE`, |x| < 2^53) at the loop's entry, failing to its resume point. Whole steps
+  from a whole start under 2^53 keep the number exactly the copy until it passes 2^53, after which (the step's
+  sign never changes) neither comes back into any list's range (`tests/opt_int_index.fut`; `FUT_OPT_NOINTS=1`
+  turns it off). With the safepoint's call and its epoch check out of line, sieve's loop went 48 -> 37 ms (best
+  77 -> 57 natively, 82 -> 63 on wasm).
 - The parser's proofs that a value is a number hold in the IR too (a `NUMOF` without a check), so a number the IR
   can't see is one (say `len(xs)`'s, a phi of the inline length and the builtin's result) stays one.
   `len(x)` of a list is inline in every tier.
