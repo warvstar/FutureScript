@@ -2752,6 +2752,7 @@ struct Compiler : Gen, Namespaces {
     if (tier && spans[nm].end) {
       Span& sp = spans[nm];
       pend.back().tier = {nm, std::string(sp.start, sp.end), file, sp.line, cls, cls < 0 ? intern(nm) : -1, init, stub, nullptr, nullptr, fn, false};
+      pend.back().tier.fieldSites = std::move(f.fieldSites);
     }
     F = outer;
     return arity;
@@ -4472,7 +4473,7 @@ struct Compiler : Gen, Namespaces {
   // Tier 2: compile t's source again with its numeric parameters proven (behind an entry guard that falls
   // back to the tier-1 body) and, if `assume`, its recursive calls returning numbers. False if that failed.
   bool tier2(Tier& t, u32 spec, bool assume, const std::set<int>& nonNumbers) {
-    notNum = nonNumbers, tiering = true, file = owner = t.file;
+    notNum = nonNumbers, tiering = true, file = owner = t.file, fieldFeedback = &t.fieldSites;
     std::deque<Fun> passes;  // (the optimizing tier may parse twice: gen_ir.h's again())
     for (;;) {
       srcStart = t.text.c_str(), lx = Lexer{srcStart, t.line};
@@ -4620,6 +4621,8 @@ struct Compiler : Gen, Namespaces {
     for (int s : inits) if (!global(s).inited) global(s).inited = true, out.newVars.push_back(s);
     for (auto& [sym, v] : varTypes) global(sym).type = v.code, global(sym).typeSite = v.site;
     clearICs();  // method tables or arities may have changed
+    for (auto& [o, t] : tiers)  // optimized code that stores to a cached slot: a field may have got a type (or invariants)
+      if (t.fast && t.specStores) patchStub(t.stub, t.body), jitRetire(t.fast), t.fast = nullptr, t.specStores = false, t.samples = 0;
     fix(chunk);
     out.chunk = jitInstall(chunk);
     jitCollect();

@@ -15,6 +15,9 @@
 #include "ir.h"
 #include "compile.h"
 #include <algorithm>
+#include <map>
+#include <set>
+#include <tuple>
 
 namespace lower {
 using namespace a64;
@@ -181,8 +184,80 @@ struct Lower {
       resolve();
       bool s = strengthen();
       resolve();
-      if (!p && !s) break;
+      reach();
+      bool a = available();
+      resolve();
+      if (!p && !s && !a) break;
     }
+  }
+  // Checks and slot reads already made on every path here: a branch on a condition known true goes, a slot read again
+  // (or just written) is the value it had. A header holds until something that may run arbitrary code (or grow an
+  // instance's slots: rt_setf) runs; a slot, until then or a store to that slot of maybe the same object.
+  static bool killsFacts(const Ins& i) {
+    switch (i.op) {
+      case ir::CALL: case ir::CALLW: case ir::CONSTRUCT: case ir::HELPER: case ir::POLL: case ir::FIELD: case ir::INDEX:
+      case ir::LISTPUSH: case ir::COLLECT: case ir::NEG: return true;
+      case ir::BIN: return i.flags != 3;
+      case ir::BRANCH: return i.sub == ir::C_CMP && i.flags != 3;
+      default: return false;
+    }
+  }
+  struct Facts {
+    std::set<std::tuple<int, int, int64_t>> conds;  // (cond, a, k: C_HDR's header bits)
+    std::map<std::pair<int, int64_t>, int> slots;  // (object, slot) -> its value
+  };
+  std::tuple<int, int, int64_t> factOf(const Ins& i) {
+    if (i.sub == ir::C_HDR) return {i.sub, R(i.a), f.ins[R(i.b)].k};
+    if (i.sub == ir::C_NEBITS) return {i.sub, R(i.a), i.k};
+    if (i.sub == ir::C_NOTXN) return {i.sub, -1, 0};
+    return {-1, 0, 0};
+  }
+  bool available() {
+    std::vector<Facts> out(f.blocks.size());
+    std::vector<char> done(f.blocks.size(), 0);
+    bool changed = false;
+    for (int b : rpo) {
+      Facts in;
+      bool first = true;
+      for (int p : f.blocks[b].preds) {
+        if (!reachable[p]) continue;
+        if (!done[p]) { in = {}, first = false; break; }  // a back-edge: nothing known
+        Facts from = out[p];
+        Ins& t = f.ins[f.blocks[p].code.back()];
+        if (t.op == ir::BRANCH && f.blocks[p].succ[0] == b && f.blocks[p].succ[1] != b) {
+          auto c = factOf(t);
+          if (std::get<0>(c) >= 0) from.conds.insert(c);
+        }
+        if (first) { in = std::move(from), first = false; continue; }
+        std::erase_if(in.conds, [&](auto& c) { return !from.conds.count(c); });
+        std::erase_if(in.slots, [&](auto& e) { auto it = from.slots.find(e.first); return it == from.slots.end() || it->second != e.second; });
+      }
+      for (int u : f.blocks[b].code) {
+        if (f.fwd[u] >= 0) continue;
+        Ins& i = f.ins[u];
+        if (i.op == ir::GETSLOT) {
+          auto key = std::pair{R(i.a), i.k};
+          if (auto it = in.slots.find(key); it != in.slots.end()) f.fwd[u] = it->second, changed = true;
+          else in.slots[key] = u;
+          continue;
+        }
+        if (i.op == ir::SETSLOT) {
+          std::erase_if(in.slots, [&](auto& e) { return e.first.second == i.k; });
+          in.slots[{R(i.a), i.k}] = R(i.b);
+          continue;
+        }
+        if (i.op == ir::BRANCH) {
+          auto c = factOf(i);
+          if (std::get<0>(c) >= 0 && in.conds.count(c)) { fold(b, 0), changed = true; continue; }
+        }
+        if (killsFacts(i)) {
+          std::erase_if(in.conds, [](auto& c) { return std::get<0>(c) != ir::C_NEBITS; });
+          in.slots.clear();
+        }
+      }
+      out[b] = std::move(in), done[b] = 1;
+    }
+    return changed;
   }
 
   // ---- 1. order ----
@@ -266,7 +341,7 @@ struct Lower {
   bool tracked(int v) {  // a value that needs a place
     if (v <= 0 || isConst(v) || f.fwd[v] >= 0) return false;
     ir::Op o = f.ins[v].op;
-    return !ir::isTerm(o) && o != ir::GSTORE && o != ir::POLL && o != ir::TYPECHK && o != ir::VMSTORE;
+    return !ir::isTerm(o) && o != ir::GSTORE && o != ir::POLL && o != ir::TYPECHK && o != ir::VMSTORE && o != ir::SETSLOT;
   }
   void intervals() {
     size_t n = f.ins.size();
@@ -718,6 +793,21 @@ struct Lower {
       }
       case ir::VMLOAD: { u32 d = dstX(v); E(ldr(d, 28, (u32)i.k)), putX(v, d); return; }
       case ir::VMSTORE: E(str(i.a >= 0 ? getX(i.a, 9) : 31, 28, (u32)i.k)); return;
+      case ir::GETSLOT: {
+        if (dead) return;
+        u32 a = getX(i.a, 9);
+        E(andaddr(9, a)), E(ldr(10, 9, INST_SLOTS));
+        if (loc[v].k == Loc::D) E(ldrdi(loc[v].n, 10, 8 * (u32)i.k));
+        else { u32 d = dstX(v); E(ldr(d, 10, 8 * (u32)i.k)), putX(v, d); }
+        return;
+      }
+      case ir::SETSLOT: {
+        u32 a = getX(i.a, 9);
+        E(andaddr(9, a)), E(ldr(10, 9, INST_SLOTS));
+        if (!isConst(i.b) && loc[i.b].k == Loc::D) E(strdi(loc[i.b].n, 10, 8 * (u32)i.k));
+        else E(str(getX(i.b, 11), 10, 8 * (u32)i.k));
+        return;
+      }
       case ir::FIELD: field(i); return putX(v, 0);
       case ir::INDEX: index(i); return putX(v, 0);
       case ir::LISTPUSH: listPush(i); return putX(v, 0);
@@ -912,6 +1002,14 @@ struct Lower {
       case ir::C_ISNUM: { u32 a = getX(i.a, 9); E(mvn(9, a)), E(tstq(9)), cc = NE; break; }
       case ir::C_NEBITS: { u32 a = getX(i.a, 9); imm(10, (uint64_t)i.k), E(cmp(a, 10)), cc = NE; break; }
       case ir::C_NONZERO: { u32 a = getX(i.a, 9); E(cmpi(a, 0)), cc = NE; break; }
+      case ir::C_HDR: {
+        u32 a = getX(i.a, 12);
+        E(mvn(9, a)), E(tstptr(9)), branchTo(bcond(NE), fl), E(andaddr(9, a)), E(ldr(10, 9, 0));
+        u32 h = getX(i.b, 11);
+        E(cmp(10, h)), cc = EQ;
+        break;
+      }
+      case ir::C_NOTXN: E(ldrw(10, 28, 4)), E(cmpwi(10, 0)), cc = EQ; break;
       default: no("a condition");
     }
     if (t == next) branchTo(bcond(cc ^ 1), fl);
@@ -973,7 +1071,7 @@ struct Lower {
 
   void dump() {
     static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "bin", "neg", "not", "addi", "gload", "gstore", "call", "helper", "poll",
-                                  "field", "index", "callw", "construct", "listpush", "typechk", "collect", "numof", "vmload", "vmstore", "jmp", "branch", "ret"};
+                                  "field", "index", "callw", "construct", "listpush", "typechk", "collect", "numof", "vmload", "vmstore", "getslot", "setslot", "jmp", "branch", "ret"};
     for (int b : order) {
       fprintf(stderr, "b%d [%d..%d] preds", b, bstart[b], bend[b]);
       for (int p : f.blocks[b].preds) fprintf(stderr, " b%d", p);

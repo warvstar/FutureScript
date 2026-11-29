@@ -29,6 +29,7 @@ bool optTierUp(Tier& t, u32 numArgs) {
         return false;
       }
       if (job.ok) {
+        t.specStores = c->specStores;
         if (verbose) fprintf(stderr, "[fut] opt: %s\n", t.name.c_str());
         return true;
       }

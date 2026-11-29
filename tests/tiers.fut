@@ -65,3 +65,14 @@ for s in 0..3000 { l = lits(s) }
 print(l) // expect: [2999, 3000, {k: 2999}]
 fn fib(n) { if n < 2 { return n } return fib(n - 1) + fib(n - 2) }
 print(fib(25)) // expect: 75025
+class A { fn init() { self.x = 1 self.y = 2 } }
+class B { fn init() { self.y = 20 self.x = 10 } }
+fn gety(o) { return o.y + o.y }  // a field read from one class's slot while hot, then another class: the guard fails
+for s in 0..3000 { gety(A()) }
+print(gety(A())) // expect: 4
+print(gety(B())) // expect: 40
+fn bump(o, n) { o.y = n return o.y }  // a store to a cached slot, then inside a transaction (which saves o first)
+var a = A()
+for s in 0..3000 { bump(a, s) }
+try { atomic { bump(a, 7) throw "undo" } } catch e { print(e) } // expect: undo
+print(a.y) // expect: 2999

@@ -233,6 +233,7 @@ struct Loop { std::vector<int> brk, cont; Jumps exit; size_t tries = 0; int top 
               std::bitset<1024> at, out; std::vector<std::pair<int, int>> assumed; };
 constexpr int HOT = 1000;  // calls before a function is compiled again (tier 2)
 struct TryAt { int r = 0, pc = 0, done = 0; };  // a try being compiled: its record's first slot, branches to patch
+struct FieldSite { int64_t sym; int ic; bool set; };  // a field access tier 1 compiled, and its inline cache (opt's feedback)
 struct Fun {  // per-function emission state
   Code k;
   struct Local { int sym, home; bool num = false; uint64_t ty = 0; int site = -1, symbol = -1, path = 0; bool made = false; };  // home: frame slot (>= 0) or arm64 register; symbol: editor declaration; made: holds a lambda made here (inferred effects)
@@ -248,6 +249,7 @@ struct Fun {  // per-function emission state
   std::vector<bool> wnum;         // wasm: homes of locals that start as numbers: cached in f64 locals
   size_t scopeAt = 0;  // first local of the innermost block
   std::vector<int> rets;  // `b` to the shared epilogue
+  std::vector<FieldSite> fieldSites;  // tier 1: its field accesses, in order (the optimizing tier reads their caches)
   bool init = false, top = false, lambda = false, calls = false, test = false;  // test: a `test` block's body (no parameters)
   bool arrow = false;  // a lambda written `{ n -> body }` (expect grows): one parameter, inside its braces
   std::bitset<1024> facts;  // locals proven to hold numbers here, by home + 128 (see proveOperands)
@@ -331,12 +333,13 @@ struct CState {
   void sortReports();
   std::string diagnosticText();
   [[noreturn]] void reportFailure();
-  int firstIC = -1;
+  int firstIC = -1, lastIC = 0;
+  const std::vector<FieldSite>* fieldFeedback = nullptr;  // tiering: what tier 1's field caches saw (gen_ir.h)
   int cache(bool store = false) {
-    if (editorCheck || !reports.empty()) return 0;
+    if (editorCheck || !reports.empty()) return lastIC = 0;
     int ic = newIC(store);
     if (firstIC < 0) firstIC = ic;
-    return ic;
+    return lastIC = ic;
   }
   std::map<int, Global> declarations;
   std::vector<int> newGlobals;

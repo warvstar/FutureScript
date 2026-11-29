@@ -54,12 +54,12 @@ struct Gen : CState {
 
   void beginFun() {
     if (pass == 2 && !generic) {  // the generic copy: from a block nothing reaches but its guards
-      generic = true, rets.clear(), window = -1, seq = 0;
+      generic = true, rets.clear(), window = -1, seq = 0, fieldN = 0;
       fn.coldBlocks = true, fn.cur = fn.newBlock(true, false);
       return;
     }
     if (building) no("a nested function");
-    fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear();
+    fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear(), fieldN = 0, specStores = false;
   }
   void imm(u32 r, V v) { fn.line = line(), wr(r, fn.konst(v)); }
   void mv(u32 d, u32 s) { wr(d, rd(s)); }
@@ -270,8 +270,38 @@ struct Gen : CState {
     fn.line = line();
     wr(0, add({.op = ir::CONSTRUCT, .ic = cache(), .args = slots(base, n + 1)})), F->depth = base, F->calls = true;
   }
+  // A field whose cache in tier 1 holds one class: that class's slot, read or written straight, behind a check of the
+  // object's header (and, for a store, that no transaction is open: rt_setf saves the object first). A check that
+  // fails resumes pass 2 at this field, generically.
+  size_t fieldN = 0;   // field accesses so far in this pass (the index into tier 1's: the same parse)
+  bool specStores = false;
+  bool fieldCache(int64_t sym, bool set, IC& c) {
+    size_t n = fieldN++;
+    if (pass != 1 || !speculate || !fieldFeedback || n >= fieldFeedback->size()) return false;
+    const FieldSite& s = (*fieldFeedback)[n];
+    if (s.sym != sym || s.set != set) return fieldFeedback = nullptr, false;  // (the parses differ: no more feedback)
+    if (!s.ic) return false;
+    c = vm->ics[s.ic];
+    if ((c.key & 0xffff) != (uint64_t)K::Inst || (c.key >> 16 & 0xffff) == 0xffff) return false;  // (EMPTY: all ones)
+    if ((uint32_t)c.val >= 4096 || (set && (c.val >> 33 & 1))) return false;  // bit 33: invariants to check
+    return true;
+  }
   void field(int64_t sym, bool set) {
     fn.line = line();
+    tick();
+    IC c;
+    if (fieldCache(sym, set, c)) {
+      auto fail = [&](ir::Ins b) { targets[seq - 1].push_back(fn.branch(b)); };
+      int o = rd(0), slotK = (int)(uint32_t)c.val;
+      int v = set ? rd(2) : -1;
+      if (set && (c.val >> 32 & 1)) v = guardNum(v);  // a `num` field
+      if (set) fail({.sub = ir::C_NOTXN}), specStores = true;
+      int h = add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)c.key});
+      fail({.sub = ir::C_HDR, .a = o, .b = h});
+      if (set) add({.op = ir::SETSLOT, .a = o, .b = v, .k = slotK});
+      else v = add({.op = ir::GETSLOT, .a = o, .k = slotK}), fail({.sub = ir::C_NEBITS, .a = v, .k = (int64_t)ABSENT});
+      return wr(0, v);
+    }
     wr(0, add({.op = ir::FIELD, .sub = set, .a = rd(0), .b = set ? rd(2) : -1, .k = sym, .ic = cache(set)}));
   }
   void index(bool set) {

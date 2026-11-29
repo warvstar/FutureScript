@@ -38,6 +38,8 @@ enum Op : uint8_t {
   NUMOF,      // a, which a C_ISNUM branch dominating it found to be a number (no code: a number's register)
   VMLOAD,     // the word at x28 + k (the VM block)
   VMSTORE,    // the word at x28 + k = a (-1: zero)
+  GETSLOT,    // slot k of instance a (a C_HDR branch dominating it checked a's class)
+  SETSLOT,    // slot k of instance a = b
   JMP,     // succ[0]
   BRANCH,  // sub: Cond; true: succ[0], false: succ[1]
   RET,     // a
@@ -49,6 +51,8 @@ enum Cond : uint8_t {
   C_ISNUM,   // a is a number
   C_NEBITS,  // a's bits differ from k's
   C_NONZERO, // a's bits are not 0
+  C_HDR,     // a is an object whose header word is b's bits (a CONST): an instance of one class and slot count
+  C_NOTXN,   // no transaction is open
 };
 struct Ins {
   Op op;

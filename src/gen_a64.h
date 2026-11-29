@@ -458,6 +458,7 @@ struct Gen : CState {
   void field(int64_t sym, bool set) {  // x0 = object (x2 = value to store); result in x0
     Jumps miss;
     u32 ic = set ? 3 : 2, lo = icAt(ic, set);
+    F->fieldSites.push_back({sym, lastIC, set});
     isObject(miss);
     E(ldr(10, 9, 0)), E(ldr(11, ic, lo)), E(cmp(10, 11)), miss.push_back(E(bcond(NE)));  // same class and slot count
     E(ldr(11, ic, lo + 8)), E(ldr(10, 9, INST_SLOTS));
