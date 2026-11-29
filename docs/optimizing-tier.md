@@ -7,7 +7,7 @@ phase 4 that sieve needed, and OSR; inlining (phase 3) and the wasm lowering are
 What exists:
 - `src/opt.cpp` compiles `compile.cpp` a second time in `namespace opt`, over `src/gen_ir.h` (`FUT_OPT_TU`). The
   translation-unit-wide state moved to `src/compile_state.h`, shared by both. `tierUp` tries `optTierUp` first; a
-  function it can't compile (closures and captures, invariants, declared effects, steps) goes to tier 2.
+  function it can't compile (closures and captures, invariants) goes to tier 2.
 - `src/ir.h`: the IR and on-the-fly SSA (Braun et al.) over tier 1's locations. `src/lower_a64.h`: the passes below,
   block order with cold code last, critical-edge splitting, types (a number in a d-register, or boxed in an
   x-register), live ranges with holes, allocation with phi hints and spill-slot reuse, emission.
@@ -17,6 +17,9 @@ What exists:
   location written is also stored to a copy in the frame (`TSTORE`) that the landing reads (`TLOAD`). The record is
   tier 1's ten words, in this code's frame; a function with a try saves every callee-saved register, since a throw
   leaves them as the code it unwound left them. Loops holding a landing get no hoisting (`tests/opt_try.fut`).
+- **Declared effects** (`EFFIN`, as tier 1's `effectsIn`: the caller's allowed effects and who in two locations, given
+  back at the one exit every return goes to) and **steps** (`FUEL` at the entry and each back-edge, rt_fuel with live
+  registers saved; counts match tier 1's exactly, OSR included: `tests/opt_effects.fut`, `tests/opt_steps.fut`).
 - **Speculation without frame states.** Pass 1 compiles the function with guards; if it placed any, the function is
   parsed again into the same IR as pass 2, generically and cold. A guard that fails jumps into pass 2 at the same
   generator call (its "tick"), and SSA construction carries every location's value across that edge, so nothing

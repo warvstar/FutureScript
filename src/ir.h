@@ -37,8 +37,8 @@ enum Op : uint8_t {
   COLLECT,    // sub: the helper (H_LIST, H_MAP, H_PRINTARGS), over args = the slots it reads
   NUMOF,      // a, which a C_ISNUM branch dominating it found to be a number (flags 1: the parser proved it); no
               // code: a number's register
-  VMLOAD,     // the word at x28 + k (the VM block)
-  VMSTORE,    // the word at x28 + k = a (-1: zero)
+  VMLOAD,     // the word at x28 + k (the VM block; flags 2: the 32-bit word)
+  VMSTORE,    // the word at x28 + k = a (-1: zero; flags 2: the 32-bit word)
   SLOTS,      // instance a's slots (a raw address; a C_HDR branch dominating it checked a's class)
   GETSLOT,    // slot k of slots a
   SETSLOT,    // slot k of slots a = b
@@ -55,6 +55,8 @@ enum Op : uint8_t {
   TSTORE,     // location k's copy for the landings = a
   TLOAD,      // in a landing: location k's copy
   CAUGHT,     // in a landing: the value thrown (x0)
+  FUEL,       // a step (fuel.cpp): vm->fuel - 1, and rt_fuel when it goes below zero (it may raise [budget])
+  EFFIN,      // a function's declared effects k (site k2) in force, as tier 1's effectsIn; the old vm->allowed
   JMP,     // succ[0]
   BRANCH,  // sub: Cond; true: succ[0], false: succ[1]
   RET,     // a

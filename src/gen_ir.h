@@ -68,6 +68,7 @@ struct Gen : CState {
     tryN = 0, tryOrd.clear(), tryLimits.clear();
     if (osrLoop >= 0)  // OSR: the entry waits for that loop (loopBegin); the code before it runs in tier 1, not here
       fn.osrBlock = 0, fn.osrPairs = osrPairs, fn.osrFpairs = osrFpairs, fn.cur = fn.newBlock(true, false), osrIn = false;
+    else if (stepsOn) fuel();  // the entry's step (OSR: tier 1 took it)
   }
   // ---- on-stack replacement: a compile entered at one loop's top from a running tier-1 frame (opt.cpp optOSR) ----
   int osrLoop = -1, osrPairs = 0, osrFpairs = 0;  // the loop (Loop::ord); tier 1's callee-saved pairs
@@ -131,7 +132,7 @@ struct Gen : CState {
     if (pass == 1 && speculate) return void(pollFails[seq - 1].push_back(fn.branch({.sub = ir::C_POLL, .k = pollEpoch})));
     add({.op = ir::POLL});
   }
-  void fuel() { no("steps"); }
+  void fuel() { add({.op = ir::FUEL}); }  // (only loopBack and the entry: tier 1 counts in its prologue)
   void traceTouch(uint64_t* mark) {  // fut test: *mark = mark (it ran), as tier 1
     fn.line = line();
     int m = add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)(uintptr_t)mark});
@@ -141,21 +142,22 @@ struct Gen : CState {
   std::vector<int> rets;  // with a result type or exit checks, returns go to one exit that runs them (finish)
   void ret() {
     if (F->init) ldl(0, F->selfHome);
-    if (F->retTy || F->exit) rets.push_back(fn.jumpFwd());
+    if (F->retTy || F->exit || F->effHome >= 0) rets.push_back(fn.jumpFwd());
     else add({.op = ir::RET, .a = rd(0)});
     F->live = false;
   }
   Code finish() {
     if (F->self >= 0 && !F->retNum)  // (tier2() then compiles it again without assuming its calls to itself give numbers)
       return building = false, pass = 1, generic = false, Code{};
-    if (stepsOn) no("steps");  // (tier 1 counts one at each entry, in its prologue)
     if (pass == 1 && osrLoop >= 0 && !osrIn) no("OSR: no such loop");
-    if (F->effHome >= 0) no("declared effects");
     if (!fn.blocks[fn.cur].ended) wr(0, F->init ? fn.read(hv(F->selfHome)) : fn.konst(NIL));
-    if (F->retTy || F->exit) {
+    if (F->retTy || F->exit || F->effHome >= 0) {
       fn.label(rets), rets.clear();
       if (F->retTy) typeCheck(F->retTy, F->retSite, F->retTy == TY_NUM);
       if (F->exit) F->live = true, F->facts.reset(), F->exit();
+      if (F->effHome >= 0)  // the caller's effects back
+        add({.op = ir::VMSTORE, .a = fn.read(1000 + F->effHome), .k = EOFF}),
+        add({.op = ir::VMSTORE, .flags = 2, .a = fn.read(1000 + F->effHome + 1), .k = EOFF + 16});
     }
     if (!fn.blocks[fn.cur].ended) add({.op = ir::RET, .a = rd(0)});
     if (pass == 1 && !targets.empty()) {
@@ -274,7 +276,7 @@ struct Gen : CState {
   void bodyBegin(Loop&) {}
   void contHere(Loop& lp) { lp.contAt = fn.label(lp.cont), lp.cont.clear(); }
   void loopBack(Loop& lp) {
-    if (stepsOn) no("steps");
+    if (stepsOn) fn.line = line(), fuel();
     poll(), fn.jumpTo(lp.top), fn.seal(lp.top);
   }
   void loopEnd(Loop& lp) {
@@ -400,7 +402,14 @@ struct Gen : CState {
   void closure(Fn*, int, int) { no("a closure"); }
   void capLoad(int) { no("a capture"); }
   void capStore(int) { no("a capture"); }
-  void effectsIn(uint64_t, int) { no("declared effects"); }
+  void effectsIn(uint64_t mask, int site) {  // (the old allowed effects and who in two slots, as tier 1's)
+    int s = F->effHome = slot();
+    slot();
+    fn.line = line();
+    int who = add({.op = ir::VMLOAD, .flags = 2, .k = EOFF + 16});
+    int old = add({.op = ir::EFFIN, .k = (int64_t)mask, .k2 = site});
+    fn.write(1000 + s, old), fn.write(1000 + s + 1, who);
+  }
   void invEnter(int) { no("invariants"); }
   void invLeave(int) { no("invariants"); }
   // After a store from outside an object: x1 = vm->invObj (whose invariants must hold now), cleared; none: skip

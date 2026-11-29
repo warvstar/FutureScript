@@ -428,7 +428,7 @@ struct Lower {
   static bool killsFacts(const Ins& i) {
     switch (i.op) {
       case ir::CALL: case ir::CALLW: case ir::CONSTRUCT: case ir::HELPER: case ir::POLL: case ir::FIELD: case ir::INDEX:
-      case ir::LISTPUSH: case ir::COLLECT: case ir::NEG: return true;
+      case ir::LISTPUSH: case ir::COLLECT: case ir::NEG: case ir::EFFIN: return true;
       case ir::BIN: return i.flags != 3;
       case ir::BRANCH: return i.sub == ir::C_CMP && i.flags != 3;
       default: return false;
@@ -628,7 +628,7 @@ struct Lower {
     if (v <= 0 || isConst(v) || f.fwd[v] >= 0) return false;
     ir::Op o = f.ins[v].op;
     return !ir::isTerm(o) && o != ir::GSTORE && o != ir::POLL && o != ir::TYPECHK && o != ir::VMSTORE && o != ir::SETSLOT && o != ir::SETELEM &&
-           o != ir::TRYBEGIN && o != ir::TRYEND && o != ir::TSTORE;
+           o != ir::TRYBEGIN && o != ir::TRYEND && o != ir::TSTORE && o != ir::FUEL;
   }
   void intervals() {
     size_t n = f.ins.size();
@@ -1080,8 +1080,23 @@ struct Lower {
         u32 d = dstD(v), a = getD(i.a, d);
         return putD(v, a);
       }
-      case ir::VMLOAD: { u32 d = dstX(v); E(ldr(d, 28, (u32)i.k)), putX(v, d); return; }
-      case ir::VMSTORE: E(str(i.a >= 0 ? getX(i.a, 9) : 31, 28, (u32)i.k)); return;
+      case ir::VMLOAD: { u32 d = dstX(v); E(i.flags & 2 ? ldrw(d, 28, (u32)i.k) : ldr(d, 28, (u32)i.k)), putX(v, d); return; }
+      case ir::VMSTORE: { u32 r = i.a >= 0 ? getX(i.a, 9) : 31; E(i.flags & 2 ? strw(r, 28, (u32)i.k) : str(r, 28, (u32)i.k)); return; }
+      case ir::FUEL: {  // a step, as tier 1's FUEL (gen_a64.h), with what is live saved around rt_fuel
+        E(ldr(16, 28, FOFF)), E(subsi(16, 16, 1)), E(str(16, 28, FOFF));
+        int ok = E(bcond(PL));
+        helper(H_FUEL), patchHere(ok);
+        return;
+      }
+      case ir::EFFIN: {  // any declared effect the caller may not do raises; then only they, a level deeper
+        E(ldr(9, 28, EOFF)), imm(10, (uint64_t)i.k), E(bicsz(10, 9));
+        int ok = E(bcond(EQ));
+        imm(0, (uint64_t)i.k2), helper(H_EFFECT), patchHere(ok);
+        E(ldr(9, 28, EOFF)), imm(10, (uint64_t)i.k);
+        E(lsri(11, 9, EFF_LEVEL)), E(addi(11, 11, 1)), E(orrlsl(10, 10, 11, EFF_LEVEL)), E(str(10, 28, EOFF));
+        imm(11, (uint64_t)i.k2), E(strw(11, 28, EOFF + 16));
+        return putX(v, 9);
+      }
       case ir::SLOTS: {
         if (dead) return;
         u32 a = getX(i.a, 9), d = dstX(v);
@@ -1467,7 +1482,7 @@ struct Lower {
 
   void dump() {
     static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "bin", "neg", "not", "addi", "gload", "gstore", "call", "helper", "poll",
-                                  "field", "index", "callw", "construct", "listpush", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "trybegin", "tryend", "tstore", "tload", "caught", "jmp", "branch", "ret"};
+                                  "field", "index", "callw", "construct", "listpush", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "trybegin", "tryend", "tstore", "tload", "caught", "fuel", "effin", "jmp", "branch", "ret"};
     for (int b : order) {
       fprintf(stderr, "b%d [%d..%d] preds", b, bstart[b], bend[b]);
       for (int p : f.blocks[b].preds) fprintf(stderr, " b%d", p);
