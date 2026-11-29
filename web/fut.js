@@ -133,7 +133,7 @@ export function sourcesFresh(tag, read) {
   }
   return h.toString(16).padStart(16, "0") == tag.sources;
 }
-const TAG = "FUTP1 ";
+const TAG = "FUTP2 ";  // (FUTP1: only the state part was a delta)
 function readTag(b) {
   for (let i = 0; i < TAG.length; i++) if (b[i] != TAG.charCodeAt(i)) return null;
   const end = b.indexOf(10);
@@ -663,29 +663,36 @@ export async function createFut(opts) {
   }
   const takeBytes = (p, lp) => { const b = u8().slice(p, p + new Uint32Array(mem.buffer, lp, 1)[0]); return ex.fut_free(lp), b; };
   const stateNow = () => { const lp = ex.fut_alloc(4); return takeBytes(ex.fut_state(lp), lp); };  // (tools/wasm-reloc)
-  // A patch on the wire: the state part as a delta from the patch before it (which the client keeps, checks against
-  // the patch's hash of it, and applies the delta to), then the rest (the modules, what the compile returned).
+  // A patch on the wire: a delta from the patch before it (which the client keeps, checks against the patch's hash of
+  // it, and applies the delta to), all of it: the state, and the modules, which a reload of a file compiles again
+  // (whole, and mostly as they were: the delta keeps what changed). It copies from the patch before that one too, so a
+  // reload after a compile error (whose patch has no modules) copies the modules of the last that compiled.
+  // dict: the bytes a delta copies from, base then the patch before it (both checked by length and hash). Each side
+  // keeps the one before base as base changes (encoding and decoding apart: an instance may do both).
+  const history = () => { let last = null, older = new Uint8Array(0); return (base) => (base !== last && ((older = last ?? older), (last = base)), older); };
+  const encOlder = history(), decOlder = history();
+  const dictOf = (base, older) => { const d = new Uint8Array(base.length + older.length); return d.set(base), d.set(older, base.length), d; };
   function patchEncode(base, full, compiled) {  // compiled: did the compile succeed (its sources go in the tag)
-    const at = +cstr(ex.fut_state_sections()).match(/^install (\d+)$/m)[1], b = full.subarray(0, at), out = [];
+    const older = encOlder(base), dict = dictOf(base, older), b = full, out = [];
     const num = (n) => { for (; n >= 128; n = Math.floor(n / 128)) out.push((n & 127) | 128); out.push(n); };
-    num(base.length), num(fnv32(base)), num(b.length);
-    const K = 32, hash = (x, i) => { let h = 0; for (let j = 0; j < K; j++) h = (Math.imul(h, 31) + x[i + j]) | 0; return h; };
+    num(base.length), num(fnv32(base)), num(older.length), num(fnv32(older)), num(b.length);
+    const K = 16, hash = (x, i) => { let h = 0; for (let j = 0; j < K; j++) h = (Math.imul(h, 31) + x[i + j]) | 0; return h; };
     const blocks = new Map();
-    for (let i = 0; i + K <= base.length; i += K) { const h = hash(base, i); if (!blocks.has(h)) blocks.set(h, i); }
+    for (let i = 0; i + K <= dict.length; i += K) { const h = hash(dict, i); if (!blocks.has(h)) blocks.set(h, i); }
     let i = 0, lit = 0;
     const literal = (end) => { if (end > lit) { out.push(2), num(end - lit); for (let k = lit; k < end; k++) out.push(b[k]); } };
     while (i + K <= b.length) {
       let j = blocks.get(hash(b, i)), n = 0;
-      if (j !== undefined) while (i + n < b.length && j + n < base.length && b[i + n] == base[j + n]) n++;
+      if (j !== undefined) while (i + n < b.length && j + n < dict.length && b[i + n] == dict[j + n]) n++;
       if (n < K) { i++; continue; }
-      while (i > lit && j > 0 && b[i - 1] == base[j - 1]) i--, j--, n++;  // (the match may start before the block)
+      while (i > lit && j > 0 && b[i - 1] == dict[j - 1]) i--, j--, n++;  // (the match may start before the block)
       literal(i), out.push(1), num(j), num(n), (lit = i += n);
     }
     literal(b.length), out.push(0);
     const [sources, ...files] = compiled ? cstr(ex.fut_sources_hash()).split("\n") : ["", ""];
     const tag = enc.encode(TAG + JSON.stringify({ ...ownTag(), sources, files: files.filter(Boolean) }) + "\n");
-    const head = Uint8Array.from(out), wire = new Uint8Array(tag.length + head.length + full.length - at);
-    return wire.set(tag), wire.set(head, tag.length), wire.set(full.subarray(at), tag.length + head.length), wire;
+    const head = Uint8Array.from(out), wire = new Uint8Array(tag.length + head.length);
+    return wire.set(tag), wire.set(head, tag.length), wire;
   }
   function patchDecode(wire, base) {
     const t = readTag(wire);
@@ -696,14 +703,17 @@ export async function createFut(opts) {
     if (diff.length) throw new Error(`this patch was made by ${tagText(t.tag)}, and this instance is ${tagText(own)} (${diff.join(", ")} differ): make it again with this fut.wasm and these options`);
     let i = t.at;
     const num = () => { let n = 0; for (let m = 1; ; m *= 128) { const c = wire[i++]; n += (c & 127) * m; if (c < 128) return n; } };
-    const len = num(), h = num(), b = new Uint8Array(num());
+    const len = num(), h = num(), olen = num(), oh = num(), b = new Uint8Array(num());
     if (len != base.length || h != fnv32(base)) throw new Error("this patch follows another than the one this client applied last: apply every patch, in order (and start as the server did: the same fut.wasm and options)");
+    const older = decOlder(base);
+    if (olen != older.length || oh != fnv32(older)) throw new Error("this patch follows others than the two this client applied last: apply every patch, in order");
+    const dict = dictOf(base, older);
     for (let o = 0, op; (op = wire[i++]); ) {
-      if (op == 1) { const j = num(), n = num(); b.set(base.subarray(j, j + n), o), (o += n); }
+      if (op == 1) { const j = num(), n = num(); b.set(dict.subarray(j, j + n), o), (o += n); }
       else { const n = num(); b.set(wire.subarray(i, i + n), o), (o += n), (i += n); }
     }
-    const full = new Uint8Array(b.length + wire.length - i);
-    return full.set(b), full.set(wire.subarray(i), b.length), full;
+    if (i != wire.length) throw new Error("a fut patch with bytes after its end: it was cut or joined to another");
+    return b;
   }
   // What a patch's tag says of the instance that made it (patchTag), and of this one
   let buildId = "", abiId = "";  // (build.py stamps them: the module's hash, and that of what a patch depends on)

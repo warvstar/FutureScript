@@ -69,11 +69,15 @@ the data, and compiling the previous sources again puts back the code. A patched
 way, and gets the code from the server (`fut.revertPatch`, `fut_revert_patch`, which compiles the previous sources
 again as `rollbackReload` does), applied with `fut_patch_revert`.
 
-On the wire (`fut.js`, `patchEncode`/`patchDecode`) the state part is a delta from the patch before it (the first,
-from the state the instance started with, `fut_state` at the end of createFut, which a server's and a client's
-share: 20 KB): the client keeps the last patch it applied, checks it against the patch's length and hash of its
-base, and applies the delta to it. A patch is then mostly the new module: 1.6 KB for the step that doesn't compile,
-17 to 70 KB for the others (the whole state is 26 to 74 KB). (A stopgap: a patch should say what changed itself.)
+On the wire (`fut.js`, `patchEncode`/`patchDecode`, tag `FUTP2`) a patch is a delta, all of it (state and modules),
+from the patch before it and the one before that (the first, from the state the instance started with, `fut_state`
+at the end of createFut, which a server's and a client's share: 20 KB): the client keeps the last two patches it
+applied, checks them against the patch's lengths and hashes of its bases, and copies from them. A reload compiles
+its file's module again, mostly as it was, so the delta keeps what changed; and a reload after a compile error
+(whose patch has no modules) copies the modules of the one before. The cases' patches are 1.1 KB for the step that
+doesn't compile and 7 to 50 KB for the others, 4 to 17 KB gzipped (a whole patch is 41 to 122 KB; with only the
+state part a delta, as in `FUTP1`, they were 17 to 74 KB, 6 to 20 KB gzipped). (A stopgap: a patch should say what
+changed itself.)
 
 **Tags.** A patch is a cached compile: each starts with a tag (`patchTag`, a JSON line) that says what made it: the
 fut.wasm build (a hash of the module, which build.py stamps in a custom section, `fut-build`) and its runtime's
