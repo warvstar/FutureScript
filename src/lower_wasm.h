@@ -253,7 +253,10 @@ struct LowerWasm : Passes {
       }
     }
     spillDef.assign(n, 0), needSlot.assign(n, 0), slot.assign(n, -1);
-    auto boxed = [&](int v) { return tracked(v) && ty[v] == ir::ANY && f.ins[v].op != ir::PARAM && wty(v) == I64; };  // (an argument: the caller's window holds it)
+    std::vector<char> proven(n, 0);  // a number the parser proved one (a call to a function that returns numbers)
+    for (size_t v = 0; v < n; v++) if (f.ins[v].op == ir::NUMOF && (f.ins[v].flags & 1) && f.fwd[v] < 0) proven[R(f.ins[v].a)] = 1;
+    // (an argument: the caller's window holds it; a proven number holds nothing)
+    auto boxed = [&](int v) { return tracked(v) && ty[v] == ir::ANY && f.ins[v].op != ir::PARAM && wty(v) == I64 && !proven[v]; };
     for (int b : rpo) {
       Set live = out[b];
       auto& code = f.blocks[b].code;

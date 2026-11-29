@@ -581,6 +581,41 @@ struct Passes {
     }
     return true;
   }
+  // An epoch check (after a call, in code that inlined) whose way on does only arithmetic on values it has (no read,
+  // no call, nothing inlined) until it returns: nothing there depends on what the call may have changed, so it goes
+  // (fib: `fib(n - 1) + fib(n - 2)`, the check after the second call).
+  bool quietEpochs() {
+    reach();
+    bool any = false;
+    for (int b : rpo) {
+      Ins& t = f.ins[f.blocks[b].code.back()];
+      if (t.op != ir::BRANCH || t.sub != ir::C_EPOCH || f.blocks[b].succ[0] < 0) continue;
+      std::vector<int> work{f.blocks[b].succ[0]};
+      std::set<int> seen{work[0]};
+      bool ok = true;
+      while (ok && !work.empty()) {
+        int c = work.back();
+        work.pop_back();
+        if (f.blocks[c].landing) { ok = false; break; }
+        for (int v : f.blocks[c].code) {
+          if (f.fwd[v] >= 0) continue;
+          Ins& i = f.ins[v];
+          switch (i.op) {
+            case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::IADD: case ir::INTOF: case ir::NOT:
+            case ir::JMP: case ir::RET: break;
+            case ir::NUMOF: ok = ok && (i.flags & 1); break;  // (proven: no check, no way out)
+            case ir::BIN: ok = ok && i.flags == 3; break;
+            case ir::BRANCH: ok = ok && i.sub == ir::C_CMP && i.flags == 3; break;
+            default: ok = false;
+          }
+        }
+        for (int s2 : f.blocks[c].succ) if (s2 >= 0 && seen.insert(s2).second) work.push_back(s2);
+      }
+      if (ok) fold(b, 0), any = true;
+    }
+    if (any) reach(), prune();
+    return any;
+  }
   // Checks of slot reads made as numbers (types(): compared with themselves) in a stretch of code with no effects
   // and no other way out: one test of them all (C_ORDERED: no NaN among them), at the last; the false edge goes to
   // the checks themselves, one by one, out of line (a NaN may be a number), each failing to its own resume point.
@@ -911,6 +946,7 @@ struct Passes {
     reach(), prune();  // (edges from code speculation left unreachable, and the phis they kept)
     if (!::optSwitch("FUT_OPT_NOINTS")) intIndices();
     if (!::optSwitch("FUT_OPT_NOTHREAD")) threadBranches();
+    if (!::optSwitch("FUT_OPT_NOQUIET")) quietEpochs();
     if (numSlots && !::optSwitch("FUT_OPT_NOBATCH")) types(true), batchChecks();
     split(), layout(), types(true);
   }

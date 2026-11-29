@@ -109,6 +109,10 @@ What exists:
   in layout order, so it stops at a block entered from later in the order (a loop) or from before the value.
 - arm64: an epoch check (after an inlined call) loads `vm->epoch`, the epoch's address, from x28 rather than
   building it.
+- An epoch check whose way on does only arithmetic on values it already has, then returns, goes
+  (`quietEpochs()`): nothing there depends on what the call changed (fib's check after its second call: native
+  7.0 -> 6.8 ms, wasm 9.4 -> 8.8). On wasm a call's result the parser proved a number gets no frame slot for the
+  collector.
 - `FUT_OPT_IR=1` prints each optimized function's IR and its machine code, block starts marked.
 - arm64: constants a loop uses are made once at the entry, numbers too (an `fmov` immediate per use takes an FP
   pipe each time round: leibniz 55 -> 47 ms, C 45; nbody 22 -> 20). A back-edge safepoint's call goes after the
