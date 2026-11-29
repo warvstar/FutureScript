@@ -105,8 +105,8 @@ extern "C" void exit(int code) {
 }
 // malloc's memory (the C library's sbrk, replaced). A thread that grows the memory sees the new size at once, but
 // V8 tells the other threads' instances (and their JavaScript) asynchronously, and until they hear, memory past the
-// old end is out of bounds to them. So grow well ahead of use: what malloc hands out was grown long before. (The
-// linked initial memory is large too, and malloc starts with that: most programs never grow it.)
+// old end is out of bounds to them. So grow well ahead of use: what malloc hands out was grown long before. (And
+// fut_init grows it to 768 MB, before any thread runs, in layout: most programs never grow it again.)
 extern "C" void* sbrk(intptr_t inc) {
   constexpr size_t PAGE = 65536, AHEAD = 64 << 20;
   static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -776,11 +776,11 @@ void extArenaPlace(void* at);
 size_t heapRegionBytes();  // gc.cpp
 extern uint8_t* fixedRegion;
 // The address space: the cell arena, the extern records' and the heap's region (the image hangs from its top) at
-// one address in every build (FIXED_AT, past the stack and data: malloc is at 9.2 MB here in fut.wasm and
-// fut-run.wasm), so a patch's addresses in code
-// are the same in fut.wasm and fut-run.wasm and its modules need no rewriting (a Cloudflare Worker can't compile a
-// rewritten one). Memory past it is malloc's again. Where malloc is already past FIXED_AT (fut-mt.wasm, whose memory
-// starts at 768 MB), they go where malloc puts them, and a patch's addresses are rewritten (movedHere).
+// one address in every build (FIXED_AT, past the stack and data: malloc is at 9.2 MB here in fut.wasm, fut-run.wasm
+// and fut-mt.wasm), so a patch's addresses in code are the same in each and its modules need no rewriting (a
+// Cloudflare Worker can't compile a rewritten one). Memory past it is malloc's again. Where malloc is already past
+// FIXED_AT (a build linked with a larger initial memory), they go where malloc puts them, and a patch's addresses
+// are rewritten (movedHere). fut-mt.wasm then grows its memory to 768 MB, before any thread runs: see sbrk.
 static constexpr uintptr_t FIXED_AT = 12 << 20, WASM_PAGE = 1 << 16;
 static u32 movePages, moveCells, moveExts;  // fut_move's
 static void layout() {
@@ -792,6 +792,10 @@ static void layout() {
     cellArena = p, extArenaPlace(p + cells), fixedRegion = p + cells + exts;
   else cellArena = (uint8_t*)calloc(1, cells), extArenaPlace(calloc(1, exts));
   cellArena += std::min<size_t>(moveCells, 4096), extArenaPlace((uint8_t*)extArenaAt().first + std::min<size_t>(moveExts, 64) * 64);
+#if _REENTRANT
+  constexpr size_t RESERVE = size_t(768) << 20;  // (sbrk hands it out from where it is: growing it later is slow)
+  if (size_t have = __builtin_wasm_memory_size(0) * WASM_PAGE; have < RESERVE) __builtin_wasm_memory_grow(0, (RESERVE - have) / WASM_PAGE);
+#endif
 }
 static void areas(uintptr_t lo[3], size_t n[3]) {
   auto [hlo, hn] = heapRegion();

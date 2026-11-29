@@ -15,10 +15,11 @@ WASM_FLAGS = ["--target=wasm32-wasip1", "--sysroot=/opt/homebrew/share/wasi-sysr
               "-mllvm", "-wasm-enable-sjlj"]
 WASM_LINK = ["-mexec-model=reactor", "-lsetjmp", "-Wl,--export=__stack_pointer", "-Wl,--export-table", "-Wl,--growable-table",
              "-Wl,-z,stack-size=8388608", "-Wl,--stack-first"]
-# The threads build: memory imported and shared (each thread's instance has the same), up to 4 GB. It starts at
-# 768 MB (reserved, touched as used): growing it while threads run is slow to reach the others (wasm.cpp's sbrk)
+# The threads build: memory imported and shared (each thread's instance has the same), up to 4 GB. It starts as
+# fut.wasm's does, so its areas are where fut.wasm's are (wasm.cpp's layout), and fut_init grows it to 768 MB before
+# any thread runs (reserved, touched as used): growing it while threads run is slow to reach the others (sbrk)
 WASM_MT_FLAGS = ["--target=wasm32-wasip1-threads", "-pthread", *WASM_FLAGS[1:]]
-WASM_MT_LINK = [*WASM_LINK, "-Wl,--import-memory,--shared-memory,--max-memory=4294967296", "-Wl,--initial-memory=805306368"]
+WASM_MT_LINK = [*WASM_LINK, "-Wl,--import-memory,--shared-memory,--max-memory=4294967296"]
 NATIVE_ONLY, WASM_ONLY = {"main.cpp", "jit.cpp", "lsp.cpp", "sys.cpp"}, {"wasm.cpp", "interp.cpp"}
 COMPILER = {"compile", "api", "pkg", "testcache"}  # the compiler's files: not in "fut-abi" (stamp_build)
 NOT_RUN = COMPILER | {"interp"}  # what fut-run.wasm leaves out (client.cpp stands in for it): it neither compiles nor interprets

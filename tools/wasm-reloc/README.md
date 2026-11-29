@@ -166,10 +166,12 @@ which matched only because both instances were the same build and placed everyth
   them (`Install::addrs`) and says where the server's areas were (`whereState`, in its install part), and a client
   whose areas sit elsewhere rewrites them (`movedHere`).
 - **The areas sit at one address** in every build where they can (`layout`, at fut_init): the cell arena, the extern
-  records' and the heap's region from 12 MB, past the stack and data (malloc is at 9.2 MB in fut.wasm and
-  fut-run.wasm). So fut-run.wasm's modules are fut.wasm's, byte for byte, and a Cloudflare Worker (which can't
-  compile a rewritten module) runs the ones compiled with fut.wasm. fut-mt.wasm's memory starts higher, so its areas
-  go where malloc puts them and its patches are rewritten.
+  records' and the heap's region from 12 MB, past the stack and data (malloc is at 9.2 MB in fut.wasm, fut-run.wasm
+  and fut-mt.wasm). So fut-run.wasm's modules are fut.wasm's, byte for byte, and a Cloudflare Worker (which can't
+  compile a rewritten module) runs the ones compiled with fut.wasm. fut-mt.wasm, whose memory is shared, is linked
+  with fut.wasm's initial memory too, and grows it to 768 MB at fut_init, after `layout` and before any thread runs
+  (growing it while threads run is slow to reach them), so its areas are at 12 MB as well. (Where malloc is already
+  past 12 MB, the areas go where it puts them, and patches' addresses are rewritten.)
 - **fut's table slots start at 8192** (`SLOTS_FROM`), past the C++ functions the linker numbers (about 4600, fewer
   without the compiler), and each helper gets a slot of fut's own at fut_init (code called C++ functions by the
   linker's index). What fut_init made (its modules, their line tables, natives' stubs that lead to C++ functions) is
