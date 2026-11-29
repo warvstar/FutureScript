@@ -145,10 +145,10 @@ struct Func {
   int konst(V bits) { return add({.op = CONST, .ty = isNum(bits) ? NUM : ANY, .k = (int64_t)bits}); }
 
   // ---- variables (Braun et al.) ----
-  // Inlined code's locations are its own: past INL_VARS (x0..x2, which carry values across a call, are shared).
+  // Inlined code's locations are its own: past INL_VARS, one range per inlining level.
   static constexpr int INL_VARS = 1 << 20;
   int varOff = 0;
-  int mapVar(int var) const { return varOff && var >= 3 ? var + varOff : var; }
+  int mapVar(int var) const { return var + varOff; }
   void write(int var, int v) {
     var = mapVar(var);
     blocks[cur].defs[var] = v;

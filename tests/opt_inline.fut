@@ -43,3 +43,13 @@ fn tries(n) {
 var tr = 0
 for k in 0..1100 { tr = tries(30) }
 print(tr) // expect: 98580
+// guards inside inlined code: one that fails resumes before the call (nothing it did yet is done twice)
+class Q { fn init(x) { self.x = x } }
+class R { fn init(y, x) { self.y = y  self.x = x } }
+fn twice(o) { return o.x * 2 }
+var hits = 0
+fn countThen(o) { hits += 1  return o.x * 2 }      // a side effect first: no speculation after it
+fn useBoth(o, n) { var s = 0  for i in 0..n { s += twice(o) + countThen(o) } return s }
+var q = Q(3)
+for k in 0..1100 { useBoth(q, 3) }
+print(useBoth(R(0, 5), 2), hits) // expect: 40 3302

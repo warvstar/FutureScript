@@ -1095,6 +1095,7 @@ struct Compiler : Gen, Namespaces {
   // its text, as tier 2 would parse it. One whose compile fails here is called instead (opt.cpp: noInline).
   const std::set<std::string>* noInline = nullptr;
   bool inlineCall(int sym, int base, int n) {
+    tick();  // (both passes: where a guard in the inlined code resumes, pass 2 then making the call)
     std::string nm = symName(sym);
     auto it = tiers.find(nm);
     if (stepsOn || it == tiers.end() || !it->second.inlinable || !it->second.body || (noInline && noInline->count(nm)) || !canInline(nm)) return false;
@@ -1114,7 +1115,7 @@ struct Compiler : Gen, Namespaces {
     int sPin = pinLine;
     inlineBegin(nm, t.file, std::move(args));
     srcStart = t.text.c_str(), lx = Lexer{srcStart, t.line}, file = t.file, pinLine = 0, hasLit = false;
-    fieldFeedback = nullptr, indexFeedback = nullptr, lambdaFeedback = nullptr;
+    fieldFeedback = &t.fieldSites, indexFeedback = &t.indexSites, lambdaFeedback = nullptr;
     next(), next(), next();  // fn name (
     Fun g;
     g.inl = true, g.self = F->self;
@@ -1123,7 +1124,7 @@ struct Compiler : Gen, Namespaces {
     lx = sLx, prev = sPrev, cur = sCur, prevEnd = sEnd, srcStart = sSrc, file = sFile, pinLine = sPin, hasLit = sLit, lit = sLitV;
     fieldFeedback = sFF, indexFeedback = sIF, lambdaFeedback = sLF, lambdaN = sLN;
     F->calls = F->calls || calls;
-    afterCall();
+    afterCall(calls);  // (one that called nothing can't have reloaded)
     return true;
   }
 #endif

@@ -12,17 +12,21 @@ struct Gen : CState {
   bool building = false;
   [[noreturn]] void no(const char* what) { compileFail(std::string("opt: ") + what, false); }
 
-  // ---- inlining (compile.cpp inlineCall): a callee's body compiled into this code, with its locations its own and
-  // its arguments the caller's values. It speculates nothing itself (what it knows of its arguments' types flows in
-  // through SSA): so it makes no resume points, and pass 2 calls it instead. A reload may change the callee, so after
-  // each call that may have run code pass 1 checks the poll epoch, and a change resumes pass 2 there. ----
-  struct Inl { std::string name; std::vector<int> args, rets; int tag, off; bool speculate; size_t fieldN, indexN; };
+  // ---- inlining (compile.cpp inlineCall): a callee's body compiled into this code, with its locations its own (x0..x2
+  // too) and its arguments the caller's values; pass 2 calls it instead. It has no resume points of its own: it
+  // speculates from its own tier-1 feedback until its first side effect (inlEffect), and a guard that fails resumes
+  // pass 2 at the tick just before the call (the caller's locations as they were there), which makes the call. A
+  // reload may change the callee, so after an inlined callee that called something pass 1 checks the poll epoch,
+  // and a change resumes pass 2 there. ----
+  struct Inl { std::string name; std::vector<int> args, rets; int tag, off; bool speculate; size_t fieldN, indexN; int result = 0; };
+  bool inlEffect = false;  // since the outermost inlined call began: something a resume before it would do again
   std::vector<Inl> inls;                 // the inlined calls being compiled, outermost first
   std::vector<InlineSite> inlSites;      // every one this pass, for stack traces (Code::inl)
   std::vector<std::string> inlinedNames; // the functions inlined (a reload of one retires this code)
   int line() const { return (pinLine ? pinLine : prev.line) | (inls.empty() ? 0 : inls.back().tag); }
   bool canInline(const std::string& nm) const {
-    if (pass != 1 || generic || !(inls.empty() ? speculate : inls.front().speculate) || inls.size() >= 2) return false;
+    static const bool off = getenv("FUT_OPT_NOINLINE");
+    if (off || pass != 1 || generic || !(inls.empty() ? speculate : inls.front().speculate) || inls.size() >= 2) return false;
     for (auto& i : inls) if (i.name == nm) return false;  // (a function inlines itself at most once)
     return true;
   }
@@ -34,18 +38,20 @@ struct Gen : CState {
   }
   void inlineBegin(const std::string& nm, const std::string& file, std::vector<int> args) {
     inlSites.push_back({nm, file, line()});
+    if (inls.empty()) inlEffect = false;
     inls.push_back({nm, std::move(args), {}, int(inlSites.size()) << INL_SHIFT, fn.varOff, speculate, fieldN, indexN});
-    fn.varOff = int(inls.size()) * ir::Func::INL_VARS, speculate = false;
+    fn.varOff = int(inls.size()) * ir::Func::INL_VARS, fieldN = indexN = 0;
     if (std::find(inlinedNames.begin(), inlinedNames.end(), nm) == inlinedNames.end()) inlinedNames.push_back(nm);
   }
   void inlineEnd() {  // (finish() joined its returns, the result in x0)
-    Inl& i = inls.back();
-    fn.varOff = i.off, speculate = i.speculate, fieldN = i.fieldN, indexN = i.indexN;
+    Inl i = std::move(inls.back());
     inls.pop_back();
+    fn.varOff = i.off, speculate = i.speculate && (inls.empty() || !inlEffect), fieldN = i.fieldN, indexN = i.indexN;
+    wr(0, i.result);
   }
-  void afterCall() {  // a resume point; pass 1 goes on only if no poll ran code meanwhile (a reload: see above)
+  void afterCall(bool ran = true) {  // a resume point; pass 1 goes on only if no poll ran code meanwhile (a reload: see above)
     tick();
-    if (pass == 1 && speculate && inls.empty()) pollFails[seq - 1].push_back(fn.branch({.sub = ir::C_EPOCH, .k = pollEpoch}));
+    if (ran && pass == 1 && speculate && inls.empty()) pollFails[seq - 1].push_back(fn.branch({.sub = ir::C_EPOCH, .k = pollEpoch}));
   }
 
   // ---- locations: x registers, d-register homes, frame slots ----
@@ -55,7 +61,20 @@ struct Gen : CState {
   static int hv(int h) { return isF(h) ? 200 + (int)dOf(h) : h >= 0 ? 1000 + h : (int)regOf(h); }  // its variable
   int rd(u32 r) { fn.line = line(); return fn.read((int)r); }
   void wr(u32 r, int v) { fn.write((int)r, v); }
-  int add(ir::Ins i) { fn.line = line(); return fn.add(std::move(i)); }
+  int add(ir::Ins i) {
+    fn.line = line();
+    if (!inls.empty() && effect(i)) inlEffect = true, speculate = false;
+    return fn.add(std::move(i));
+  }
+  static bool effect(const ir::Ins& i) {  // (inlined code: what a resume before the call would do twice)
+    switch (i.op) {
+      case ir::FIELD: case ir::INDEX: return i.sub == 1;
+      case ir::GSTORE: case ir::CALL: case ir::CALLW: case ir::CONSTRUCT: case ir::HELPER: case ir::LISTPUSH:
+      case ir::SETSLOT: case ir::SETELEM: case ir::CAPSTORE: case ir::VMSTORE: case ir::EFFIN: case ir::INVENTER:
+      case ir::INVLEAVE: case ir::TRYBEGIN: case ir::TRYEND: case ir::POLL: case ir::FUEL: return true;
+      default: return false;
+    }
+  }
   int lit1() { int v = hasLit ? (fn.line = line(), fn.konst(box(lit))) : rd(1); hasLit = false; return v; }
 
   // ---- speculation: two passes over the same source ----
@@ -190,6 +209,7 @@ struct Gen : CState {
       if (!fn.blocks[fn.cur].ended) wr(0, fn.konst(NIL));
       fn.label(rets), rets.clear(), rets.swap(inls.back().rets);
       if (F->retTy) typeCheck(F->retTy, F->retSite, F->retTy == TY_NUM);
+      inls.back().result = rd(0);
       return Code{};
     }
     if (F->self >= 0 && !F->retNum)  // (tier2() then compiles it again without assuming its calls to itself give numbers)

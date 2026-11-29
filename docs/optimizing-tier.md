@@ -36,12 +36,14 @@ What exists:
 - **Inlining.** A direct call to a function tier 1 marked inlinable (no loops, lambdas, declared effects,
   initializer or class; nothing that suspends or opens a transaction; under 600 characters of text) is parsed in
   place (`Gen::inlineBegin`, `Compiler::inlineCall`), at most two levels deep and each function at most once in the
-  chain. The callee's locals are its own SSA variables (`Func::varOff`, `INL_VARS` apart); its arguments are the
-  values the call would pass; its returns join at one block, where its declared result type is checked as the call's
-  would be. Inlined code doesn't speculate and places no ticks: a guard there would have no tier-1 point to resume
-  at. A function that inlined anything is always compiled with pass 2, and each call or poll in it is followed by an
-  epoch check (`C_EPOCH`, folded away where nothing was inlined) that resumes pass 2 if a reload ran, since pass 2
-  calls what pass 1 inlined. A reload that changes or moves an inlined function retires the code that inlined it
+  chain. The callee's locations are its own SSA variables, x0..x2 included (`Func::varOff`, `INL_VARS` apart); its
+  arguments are the values the call would pass; its returns join at one block, where its declared result type is
+  checked as the call's would be. Inlined code places no ticks of its own, but it speculates from the callee's own
+  tier-1 feedback until its first side effect (a store, a call: `Gen::effect`): a guard there resumes pass 2 at a
+  tick just before the call, where the caller's locations are still as they were, and pass 2 makes the call. So
+  nothing runs twice. A function that inlined anything is always compiled with pass 2, and each call or poll in it,
+  and each inlined callee that called something, is followed by an epoch check (`C_EPOCH`, folded away where nothing
+  was inlined) that resumes pass 2 if a reload ran, since pass 2 calls what pass 1 inlined. A reload that changes or moves an inlined function retires the code that inlined it
   (`Tier::inlined`). An error inside inlined code reports a frame per inlined call: each line in its line table
   carries the inline site (`(site + 1) << INL_SHIFT`, `Code::inl`), which the stack walk expands
   (`tests/opt_inline.fut`, `tests/opt_inline_trace.fut`, the reload test "a function inlined into running optimized
@@ -81,7 +83,7 @@ What exists:
   (its homes, `Fun::loopSigs`) checks.
 - Testing: `FUT_HOT=2 python3 build.py test` (and `--debug`) tiers nearly everything up at its second call;
   `tests/tiers.fut` makes each guard fail. `FUT_TIER_ASM=1` disassembles what tiering compiles, `FUT_OPT_IR=1`
-  prints the IR, `FUT_OPT_NOSPEC=1` and `FUT_OPT_NOHOIST=1` turn those parts off.
+  prints the IR, `FUT_OPT_NOSPEC=1`, `FUT_OPT_NOHOIST=1` and `FUT_OPT_NOINLINE=1` turn those parts off.
 - Against tier 2 (bench/results.md): nbody 137 -> 21 ms (3.0x C), leibniz 70 -> 56 (1.24x), sieve 113 -> 89,
   binarytrees 319 -> 264 (0.84x C), mandelbrot 128 -> 118, fib 12.2 -> 11.1. With OSR, first runs: leibniz
   91 -> 59, nbody 60 -> 30, sieve 137 -> 106. What remains of nbody's is compile time (about 9 ms for `advance`,
@@ -317,10 +319,11 @@ Each phase lands on its own and keeps every suite passing on native, wasm and de
 3. **Inlining with multi-frame deoptimization, and epoch invalidation (about 1k).**
    - Exit: nbody within 2x of C (`advance` inlines no calls, but `energy` calls `sqrt`). The hot-reload suite passes
      under `--opt-all`.
-   - Done without multi-frame deoptimization: inlined code places no guards, so a guard only ever resumes the
-     outermost frame. Speculating inside inlined callees (a tick per inlining level, the callee's tier-1 frame built
-     on resume) is what remains, and with it inlining callees that loop. Methods (calls through an inline cache) are
-     not inlined yet.
+   - Done without multi-frame deoptimization: a guard in inlined code resumes before the outermost inlined call,
+     which is sound while the inlined code has had no side effect (after one it is generic). Resuming inside a callee
+     (its tier-1 frame built on resume) is what remains, and with it inlining callees that loop. Methods (calls
+     through an inline cache) are not inlined yet. On a loop of small calls (`sqrt(sq(x) + sq(y))`, a lerp, a dot
+     product of two instances' fields), inlining took 47 ms to 9.7 ms.
 4. **Integer representation and bounds-check elimination.**
    - Exit: sieve within 2x of C. Measured since: this is the wrong lever for sieve. Its loop is bound by memory, and
      fut's list holds 8-byte values where C's holds bytes: clang -O2 on the same loop over 8-byte NaN-boxed
