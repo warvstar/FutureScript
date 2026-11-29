@@ -12,6 +12,42 @@ struct Gen : CState {
   bool building = false;
   [[noreturn]] void no(const char* what) { compileFail(std::string("opt: ") + what, false); }
 
+  // ---- inlining (compile.cpp inlineCall): a callee's body compiled into this code, with its locations its own and
+  // its arguments the caller's values. It speculates nothing itself (what it knows of its arguments' types flows in
+  // through SSA): so it makes no resume points, and pass 2 calls it instead. A reload may change the callee, so after
+  // each call that may have run code pass 1 checks the poll epoch, and a change resumes pass 2 there. ----
+  struct Inl { std::string name; std::vector<int> args, rets; int tag, off; bool speculate; size_t fieldN, indexN; };
+  std::vector<Inl> inls;                 // the inlined calls being compiled, outermost first
+  std::vector<InlineSite> inlSites;      // every one this pass, for stack traces (Code::inl)
+  std::vector<std::string> inlinedNames; // the functions inlined (a reload of one retires this code)
+  int line() const { return (pinLine ? pinLine : prev.line) | (inls.empty() ? 0 : inls.back().tag); }
+  bool canInline(const std::string& nm) const {
+    if (pass != 1 || generic || !(inls.empty() ? speculate : inls.front().speculate) || inls.size() >= 2) return false;
+    for (auto& i : inls) if (i.name == nm) return false;  // (a function inlines itself at most once)
+    return true;
+  }
+  std::vector<int> inlineArgs(int base, int n) {  // as callDirect passes them: slots base.., the last in x0
+    std::vector<int> a;
+    for (int i = 0; i < n - 1; i++) a.push_back(fn.read(1000 + base + i));
+    if (n) a.push_back(rd(0));
+    return a;
+  }
+  void inlineBegin(const std::string& nm, const std::string& file, std::vector<int> args) {
+    inlSites.push_back({nm, file, line()});
+    inls.push_back({nm, std::move(args), {}, int(inlSites.size()) << INL_SHIFT, fn.varOff, speculate, fieldN, indexN});
+    fn.varOff = int(inls.size()) * ir::Func::INL_VARS, speculate = false;
+    if (std::find(inlinedNames.begin(), inlinedNames.end(), nm) == inlinedNames.end()) inlinedNames.push_back(nm);
+  }
+  void inlineEnd() {  // (finish() joined its returns, the result in x0)
+    Inl& i = inls.back();
+    fn.varOff = i.off, speculate = i.speculate, fieldN = i.fieldN, indexN = i.indexN;
+    inls.pop_back();
+  }
+  void afterCall() {  // a resume point; pass 1 goes on only if no poll ran code meanwhile (a reload: see above)
+    tick();
+    if (pass == 1 && speculate && inls.empty()) pollFails[seq - 1].push_back(fn.branch({.sub = ir::C_EPOCH, .k = pollEpoch}));
+  }
+
   // ---- locations: x registers, d-register homes, frame slots ----
   static bool isF(int h) { return h <= -100; }
   static u32 dOf(int h) { return u32(-h - 100); }
@@ -31,6 +67,7 @@ struct Gen : CState {
   std::map<int, std::vector<int>> targets;  // tick -> the guards' failing edges that resume there
   bool speculate = !getenv("FUT_OPT_NOSPEC");
   void tick() {
+    if (!inls.empty()) return;  // (inlined code has none: pass 2 calls it)
     int k = seq++;
     if (pass == 2)
       if (auto it = targets.find(k); it != targets.end()) fn.label(it->second);
@@ -58,6 +95,7 @@ struct Gen : CState {
   }
 
   void beginFun() {
+    if (F->inl) return void(rets.swap(inls.back().rets));  // (its returns join at its end: finish())
     if (pass == 2 && !generic) {  // the generic copy: from a block nothing reaches but its guards
       generic = true, rets.clear(), window = -1, seq = 0, fieldN = 0, indexN = 0, tryN = 0, tryOrd.clear(), tryLimits.clear(), fn.tryLimit = 0;
       fn.coldBlocks = true, fn.cur = fn.newBlock(true, false);
@@ -65,6 +103,7 @@ struct Gen : CState {
     }
     if (building) no("a nested function");
     fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear(), fieldN = 0, specStores = false, indexN = 0, pollFails.clear(), entryFails.clear();
+    inls.clear(), inlSites.clear(), inlinedNames.clear();
     tryN = 0, tryOrd.clear(), tryLimits.clear();
     if (osrLoop >= 0)  // OSR: the entry waits for that loop (loopBegin); the code before it runs in tier 1, not here
       fn.osrBlock = 0, fn.osrPairs = osrPairs, fn.osrFpairs = osrFpairs, fn.cur = fn.newBlock(true, false), osrIn = false;
@@ -103,7 +142,7 @@ struct Gen : CState {
   void unload(u32, int) {}
   void stl(u32 r, int h) { unprove(h), fn.write(hv(h), rd(r)); }
   void stn(u32 r, int h) { stl(r, h); }
-  void param(int i, int h) { fn.write(hv(h), fn.param(i)); }
+  void param(int i, int h) { fn.write(hv(h), F->inl ? inls.back().args.at(i) : fn.param(i)); }
   void gmem(u32 r, int g, bool store = false) {
     if (store) add({.op = ir::GSTORE, .a = rd(r), .k = g});
     else wr(r, add({.op = ir::GLOAD, .k = g}));
@@ -142,11 +181,17 @@ struct Gen : CState {
   std::vector<int> rets;  // with a result type or exit checks, returns go to one exit that runs them (finish)
   void ret() {
     if (F->init) ldl(0, F->selfHome);
-    if (F->retTy || F->exit || F->effHome >= 0) rets.push_back(fn.jumpFwd());
+    if (F->retTy || F->exit || F->effHome >= 0 || F->inl) rets.push_back(fn.jumpFwd());
     else add({.op = ir::RET, .a = rd(0)});
     F->live = false;
   }
   Code finish() {
+    if (F->inl) {  // an inlined callee's end: its returns join, the result in x0
+      if (!fn.blocks[fn.cur].ended) wr(0, fn.konst(NIL));
+      fn.label(rets), rets.clear(), rets.swap(inls.back().rets);
+      if (F->retTy) typeCheck(F->retTy, F->retSite, F->retTy == TY_NUM);
+      return Code{};
+    }
     if (F->self >= 0 && !F->retNum)  // (tier2() then compiles it again without assuming its calls to itself give numbers)
       return building = false, pass = 1, generic = false, Code{};
     if (pass == 1 && osrLoop >= 0 && !osrIn) no("OSR: no such loop");
@@ -160,14 +205,14 @@ struct Gen : CState {
         add({.op = ir::VMSTORE, .flags = 2, .a = fn.read(1000 + F->effHome + 1), .k = EOFF + 16});
     }
     if (!fn.blocks[fn.cur].ended) add({.op = ir::RET, .a = rd(0)});
-    if (pass == 1 && !targets.empty()) {
+    if (pass == 1 && (!targets.empty() || !inlinedNames.empty())) {  // (inlined: the epoch checks need pass 2)
       for (auto* m : {&pollFails, &entryFails})
         for (auto& [t, es] : *m) targets[t].insert(targets[t].end(), es.begin(), es.end());
       return pass = 2, Code{};
     }  // building stays: tier2() parses again (again())
-    fn.guard = F->guard, fn.calls = fn.calls || F->calls, building = false, pass = 1, generic = false;
+    fn.guard = F->guard, fn.calls = fn.calls || F->calls, fn.inlined = !inlinedNames.empty(), building = false, pass = 1, generic = false;
     Code k = lowerA64(fn);
-    k.name = F->k.name, k.file = F->k.file;
+    k.name = F->k.name, k.file = F->k.file, k.inl = inlSites;
     return k;
   }
 
@@ -308,6 +353,7 @@ struct Gen : CState {
     for (int i = 0; i < n - 1; i++) c.args.push_back(fn.read(1000 + base + i));
     if (n) c.args.push_back(rd(0));
     wr(0, add(std::move(c))), F->depth = base, F->calls = true;
+    afterCall();
   }
 
   std::vector<int> slots(int base, int n) {
@@ -321,10 +367,12 @@ struct Gen : CState {
     if (sym && !super) c.ic = cache();
     if (super) c.k2 = global(F->cls).slot;
     wr(0, add(std::move(c))), F->depth = base, F->calls = true;
+    afterCall();
   }
   void constructCall(int base, int n) {
     fn.line = line();
     wr(0, add({.op = ir::CONSTRUCT, .ic = cache(), .args = slots(base, n + 1)})), F->depth = base, F->calls = true;
+    afterCall();
   }
   // A field whose cache in tier 1 holds one class: that class's slot, read or written straight, behind a check of the
   // object's header (and, for a store, that no transaction is open: rt_setf saves the object first). A check that

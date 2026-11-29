@@ -20,8 +20,10 @@ static_assert(offsetof(VM, allowed) == EOFF && offsetof(VM, hstack) == EOFF + 8 
 static_assert(INST_SLOTS == 16 && sizeof(Inst) == 24 && CLO_ENV == 24 && CLS_IHDR == 8 && CLS_IRUN == 16);  // as JIT code assumes
 
 // ---------------- line tables, stack traces, errors ----------------
-struct LineTab { u32* hi; std::string name, file; std::vector<std::pair<int, int>> lines; };
+struct LineTab { u32* hi; std::string name, file; std::vector<std::pair<int, int>> lines; std::vector<InlineSite> inl; };
 static std::map<u32*, LineTab> lineTabs;  // keyed by code start
+// "  at f (file:line)\n" for the code holding return address ra; code inlined there gives a frame per function, the
+// innermost first (as the calls it stands for would have)
 static std::string frameDesc(uintptr_t ra) {
   if (ra < 4096) return "";
   u32* pc = (u32*)ra - 1;  // the call instruction
@@ -29,7 +31,16 @@ static std::string frameDesc(uintptr_t ra) {
   if (it == lineTabs.begin() || pc >= (--it)->second.hi || it->second.file.empty()) return "";
   int line = 0;
   for (auto [i, l] : it->second.lines) if (it->first + i <= pc) line = l;
-  return "  at " + it->second.name + " (" + it->second.file + ":" + std::to_string(line) + ")\n";
+  std::string out;
+  for (int n = 0; line >> INL_SHIFT && n < 64; n++) {
+    const InlineSite& s = it->second.inl.at(size_t(line >> INL_SHIFT) - 1);
+    out += "  at " + s.name + " (" + s.file + ":" + std::to_string(line & ((1 << INL_SHIFT) - 1)) + ")\n";
+    line = s.callLine;
+  }
+  return out + "  at " + it->second.name + " (" + it->second.file + ":" + std::to_string(line) + ")\n";
+}
+static void eachFrame(const std::string& d, std::vector<std::string>& fr) {  // (frameDesc's lines, one per frame)
+  for (size_t at = 0, nl; at < d.size(); at = nl + 1) nl = d.find('\n', at), fr.push_back(d.substr(at, nl + 1 - at));
 }
 u32* codeStartOf(void* pc) {  // the start of the compiled code holding pc, or nullptr (codeMu held)
   auto it = lineTabs.upper_bound((u32*)pc);
@@ -39,6 +50,7 @@ u32* codeStartOf(void* pc) {  // the start of the compiled code holding pc, or n
 std::string codeWhere(void* ra) {  // frameDesc's "  at f (file:line)\n", as "f (file:line)"
   Locked code(codeMu);
   std::string d = frameDesc((uintptr_t)ra);
+  d = d.substr(0, d.find('\n') + 1);  // (the innermost frame)
   return d.size() > 6 ? d.substr(5, d.size() - 6) : d;
 }
 template <class F> static void eachReturnAddress(F f, uintptr_t* fp = (uintptr_t*)__builtin_frame_address(0), uintptr_t* top = stackTop) {
@@ -75,11 +87,11 @@ void traceAdd(const std::string& frames) { fiberTrace += frames; }
   std::vector<std::string> fr;
   {
     Locked code(codeMu);  // the line tables, which another isolate's compile may be adding to (and no longjmp inside)
-    if (auto d = frameDesc((uintptr_t)ra); !d.empty()) fr.push_back(d);
+    if (auto d = frameDesc((uintptr_t)ra); !d.empty()) eachFrame(d, fr);
     bool seen = fr.empty();
     eachReturnAddress([&](uintptr_t r) {
       if (!seen && r == (uintptr_t)ra) seen = true;
-      else if (auto d = frameDesc(r); !d.empty()) fr.push_back(d);
+      else if (auto d = frameDesc(r); !d.empty()) eachFrame(d, fr);
     });
   }
   std::string trace;
@@ -289,7 +301,7 @@ u32* jitInstall(Code& k) {
   for (auto [i, t] : k.rel) callSites[p + i] = (u32*)t, k.c[i] |= u32(through((u32*)t) - (p + i)) & 0x3ffffff;
   jitWrite(p, k.c.data(), k.c.size());
   if (asmListing) listing(k);
-  lineTabs[p] = {p + k.c.size(), std::move(k.name), std::move(k.file), std::move(k.lines)};
+  lineTabs[p] = {p + k.c.size(), std::move(k.name), std::move(k.file), std::move(k.lines), std::move(k.inl)};
   return p;
 }
 void jitRetire(u32* body) { retired.push_back(body); }
@@ -318,7 +330,10 @@ void jitCollect() {  // free retired code that no frame on the stack will return
     if (u32 bl = a64::BL | (u32(through(stub) - site) & 0x3ffffff); *site != bl) jitWrite(site, &bl, 1);
 }
 void jitShiftLines(u32* body, int delta) {
-  if (auto it = lineTabs.find(body); it != lineTabs.end()) for (auto& l : it->second.lines) l.second += delta;
+  if (auto it = lineTabs.find(body); it != lineTabs.end()) {  // (inlined code's lines are other functions')
+    for (auto& l : it->second.lines) if (!(l.second >> INL_SHIFT)) l.second += delta;
+    for (auto& s : it->second.inl) if (!(s.callLine >> INL_SHIFT)) s.callLine += delta;
+  }
 }
 // The hot-reload primitive: rewrite one `b target` instruction in place (single aligned 4-byte store).
 void patchStub(u32* s, void* target) {
@@ -454,6 +469,7 @@ void jitPatchState(StateIO& io) {  // the code, as it is, and its tables
     io.raw(p);
     LineTab& t = lineTabs[p];
     io.raw(t.hi), io.str(t.name), io.str(t.file), io.pods(t.lines);
+    io.each(t.inl, [&](InlineSite& s) { io.str(s.name), io.str(s.file), io.raw(s.callLine); });
   });
   if (io.loading) std::erase_if(lineTabs, [&](auto& e) { return !std::binary_search(at.begin(), at.end(), e.first); });
 }

@@ -245,6 +245,7 @@ struct Compiler : Gen, Namespaces {
   struct Extern { int sym; void* fn; std::string sig; char ret; bool pure, rt = false; std::string stub; };  // pure: declared `!`, performs nothing; rt: fn is the runtime's Fn; stub: what a call raises (a module this build doesn't load)
   std::vector<Extern> externs;
   std::string patched, added, removed, reset;  // for the reload log
+  std::vector<std::string> changedBodies;      // functions whose body this compile replaced or moved
   std::unordered_map<std::string, std::vector<int>> pubs;  // file -> its top-level names marked `pub`
   std::vector<char> pubSym;                                 // by (prefixed) symbol: declared `pub`
   std::unordered_map<int, std::string> privateIn;           // a private name (as written) -> a file declaring it
@@ -1084,8 +1085,48 @@ struct Compiler : Gen, Namespaces {
     else if (a != n) diagnose(t.p, t.line, "@arity '%s' expects %d arguments, got %d", name(t.sym), a, n);
     if (a != n) return F->depth = base, imm(0, NIL);
     if (n && !tiering) callSites.push_back({t.sym, std::move(args), file, srcStart});
+#if FUT_OPT_TU
+    if (inlineCall(t.sym, base, n)) return;
+#endif
     callDirect(base, n, g.stub);
   }
+#if FUT_OPT_TU
+  // The optimizing tier: a small top-level function's body compiled here instead of a call to it (gen_ir.h), from
+  // its text, as tier 2 would parse it. One whose compile fails here is called instead (opt.cpp: noInline).
+  const std::set<std::string>* noInline = nullptr;
+  bool inlineCall(int sym, int base, int n) {
+    std::string nm = symName(sym);
+    auto it = tiers.find(nm);
+    if (stepsOn || it == tiers.end() || !it->second.inlinable || !it->second.body || (noInline && noInline->count(nm)) || !canInline(nm)) return false;
+    Tier& t = it->second;
+    std::vector<int> args = inlineArgs(base, n);
+    F->depth = base;
+    Lexer sLx = lx;
+    Tok sPrev = prev, sCur = cur;
+    const char *sEnd = prevEnd, *sSrc = srcStart;
+    std::string sFile = file;
+    auto sFF = fieldFeedback;
+    auto sIF = indexFeedback;
+    auto sLF = lambdaFeedback;
+    size_t sLN = lambdaN;
+    bool sLit = hasLit;
+    double sLitV = lit;
+    int sPin = pinLine;
+    inlineBegin(nm, t.file, std::move(args));
+    srcStart = t.text.c_str(), lx = Lexer{srcStart, t.line}, file = t.file, pinLine = 0, hasLit = false;
+    fieldFeedback = nullptr, indexFeedback = nullptr, lambdaFeedback = nullptr;
+    next(), next(), next();  // fn name (
+    Fun g;
+    g.inl = true, g.self = F->self;
+    bool calls = (function(g, -1, false, nm, t.stub, t.fn), g.calls);
+    inlineEnd();
+    lx = sLx, prev = sPrev, cur = sCur, prevEnd = sEnd, srcStart = sSrc, file = sFile, pinLine = sPin, hasLit = sLit, lit = sLitV;
+    fieldFeedback = sFF, indexFeedback = sIF, lambdaFeedback = sLF, lambdaN = sLN;
+    F->calls = F->calls || calls;
+    afterCall();
+    return true;
+  }
+#endif
 
   // ---- literals ----
   // The escape after a backslash (p is at the character after it): appends what it stands for to out and returns its
@@ -2785,6 +2826,7 @@ struct Compiler : Gen, Namespaces {
     if (!f.arrow) block();
     else scope([&] { while (!accept('}')) at(T_EOF) ? fail("@syntax expected '}'") : item(Statement, [&] { stmt(); }); });
     if (f.live) f.retNum = false;  // can end without a return: returns nil
+    if (f.inl) return finish(), F = outer, arity;  // (inlined: its code is in the caller's)
     pend.push_back({stub, fn, arity, finish(), owner, f.lambda || f.test, {}, envFor(file)});  // a test body is installed like a lambda
     if (tier && (f.lambda || spans[nm].end)) {
       Span sp = f.lambda ? Span{textAt, prevEnd, textLine} : spans[nm];
@@ -2797,6 +2839,15 @@ struct Compiler : Gen, Namespaces {
         s.lxAt = off(s.lxAt), s.prevAt = off(s.prevAt), s.curAt = off(s.curAt), s.prevEndAt = off(s.prevEndAt), s.startAt = off(s.startAt);
         if (s.startAt < 0 || s.lxAt > sp.end - sp.start) s.fn = nullptr;
         nt.lambdas.push_back(std::move(s));
+      }
+      if (!f.lambda && cls < 0 && !init && !f.noRegs && !edecl && nt.loopSigs.empty() && f.lambdaSites.empty() && sp.end - sp.start < 600) {
+        auto word = [&](const char* w) {  // (a whole word anywhere in it: forms inlining leaves out)
+          for (size_t at = nt.text.find(w), n = strlen(w); at != std::string::npos; at = nt.text.find(w, at + 1))
+            if ((at == 0 || !idc(nt.text[at - 1])) && (at + n >= nt.text.size() || !idc(nt.text[at + n]))) return true;
+          return false;
+        };
+        nt.inlinable = true;
+        for (const char* w : {"atomic", "yield", "handle", "spawn", "parallel", "perform", "resume", "with"}) nt.inlinable &= !word(w);
       }
       if (f.lambda) {  // its captures, as the stand-in's locals (homes past any real one)
         nt.lam = true, nt.arrow = f.arrow, nt.lambdaName = f.lambdaName, nt.key = tierKey, nt.owner = owner;
@@ -4640,11 +4691,18 @@ struct Compiler : Gen, Namespaces {
       uint64_t text = fnv(sp.start, sp.end);
       auto old = recs.find(p.owner);
       if (old != recs.end()) {
-        jitRetire(old->second.body), add(patched, p.owner);
+        jitRetire(old->second.body), add(patched, p.owner), changedBodies.push_back(p.owner);
         if (p.owner == "main" && reload && old->second.text != text) out.mainChanged = true;
       } else if (reload) add(added, p.owner);
       recs[p.owner] = {text, p.env, sp.line, p.arity, body, std::move(lambdas[p.owner]), echo};
     }
+    for (auto& [q, d] : shifts) changedBodies.push_back(q);  // (inlined code has its lines)
+    for (auto& [owner, t] : tiers)  // optimized code that inlined a function whose body changed goes: calls take tier 1
+      if (t.fast && std::any_of(t.inlined.begin(), t.inlined.end(), [&](auto& n) { return std::find(changedBodies.begin(), changedBodies.end(), n) != changedBodies.end(); })) {
+        patchStub(t.stub, t.body), jitRetire(t.fast), t.fast = nullptr, t.samples = 0, t.inlined.clear();
+        for (auto [l, c] : t.osr) if (c) jitRetire(c);
+        t.osr.clear();
+      }
     for (auto& [q, d] : shifts) {
       Rec& r = recs[q];
       r.line += d, jitShiftLines(r.body, d);

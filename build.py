@@ -419,6 +419,22 @@ def hot_result_type(exe):
     return ok, f"stdout: {out!r}\n  stderr: {err!r}"
 
 
+def hot_inlined(exe):
+    """A function the optimizing tier inlined into hot callers (and into a loop running in optimized code) changes:
+    the next calls, and the running loop's next iteration, see the new body."""
+    prog = ("fn val(x) {{ return x * 0 + {k} }}\n"
+            "fn show(x) {{ return val(x) + val(x + 1) }}\n"
+            "fn main() {{ var last = 0\n"
+            "  while true {{ var v = 0\n"
+            "    for i in 0..2000 {{ v = show(i) + val(i) }}\n"
+            "    if v != last {{ print(v) last = v }}\n"
+            "    if v == 21 {{ return }}\n"
+            "    sleep(0.01) }} }}\n")
+    out, err = live(exe, {"inl.fut": prog.format(k=1)}, [("inl.fut", prog.format(k=7))])
+    ok = out.split() == ["3", "21"]
+    return ok, f"stdout: {out!r}\n  stderr: {err!r}"
+
+
 def hot_collection_notice(exe):
     initial = "class State { var ready = false }\nvar existing = State()\nfn main() { while !existing.ready { sleep(0.01) } }\n"
     updated = initial.replace("var ready", "var items = [] var ready") + (
@@ -522,6 +538,7 @@ HOT_TESTS = [("new collection fields on existing instances", hot_collection_noti
              ("packages: per-package recompiles, JS modules", hot_packages),
              ("a changed effect declaration takes effect", hot_effects),
              ("a changed result type recompiles callers", hot_result_type),
+             ("a function inlined into running optimized code changes", hot_inlined),
              ("a var's type, from the REPL and changed", hot_var_type),
              ("a failed reload rolls back", hot_reload_rollback),
              ("imports, no-op, hook, stale arity", hot_imports_stale_hook),

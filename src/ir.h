@@ -77,6 +77,7 @@ enum Cond : uint8_t {
   C_ENTRY,   // always true: a loop's entry, whose false edge resumes the generic copy there (guards hoisted
              // out of the loop go before it: lower_a64.h)
   C_POLL,    // the safepoint: true unless one ran code (pollEpoch is no longer k); no false edge: just the safepoint
+  C_EPOCH,   // no poll has run code since the compile (pollEpoch is still k): after a call, in code that inlined
 };
 struct Ins {
   Op op;
@@ -111,6 +112,7 @@ struct Func {
   int osrBlock = -1, osrPairs = 0, osrFpairs = 0;
   std::vector<int> landings;  // try's catches (blocks entered by a throw: TRYBEGIN), roots of the graph as block 0 is
   int tryLimit = 0;           // while a try is open: frame slots below this are kept for its catch too (write())
+  bool inlined = false;       // calls were inlined (else C_EPOCH checks go: lower_a64.h)
   Func() { ins.push_back({.op = UNDEF}), fwd.push_back(-1), newBlock(true, true); }  // value 0: UNDEF (in no block)
 
   int R(int v) const { while (v >= 0 && fwd[v] >= 0) v = fwd[v]; return v; }
@@ -140,17 +142,22 @@ struct Func {
   int konst(V bits) { return add({.op = CONST, .ty = isNum(bits) ? NUM : ANY, .k = (int64_t)bits}); }
 
   // ---- variables (Braun et al.) ----
+  // Inlined code's locations are its own: past INL_VARS (x0..x2, which carry values across a call, are shared).
+  static constexpr int INL_VARS = 1 << 20;
+  int varOff = 0;
+  int mapVar(int var) const { return varOff && var >= 3 ? var + varOff : var; }
   void write(int var, int v) {
+    var = mapVar(var);
     blocks[cur].defs[var] = v;
     if (var >= 1000 && var - 1000 < tryLimit && R(v) > 0) add({.op = TSTORE, .a = v, .k = var});
   }
-  int read(int var) { return readIn(var, cur); }
+  int read(int var) { return readIn(mapVar(var), cur); }
   int readIn(int var, int b) {
     if (auto it = blocks[b].defs.find(var); it != blocks[b].defs.end()) return R(it->second);
     int v;
     Block& B = blocks[b];
     if (!B.sealed) v = make({.op = PHI}, b), blocks[b].incomplete[var] = v;
-    else if (B.preds.empty()) v = b == osrBlock ? osrLoad(var, b) : B.landing ? landingLoad(var, b) : b == 0 && var < 8 ? param(var) : 0;
+    else if (B.preds.empty()) v = var >= INL_VARS ? 0 : b == osrBlock ? osrLoad(var, b) : B.landing ? landingLoad(var, b) : b == 0 && var < 8 ? param(var) : 0;
     else if (B.preds.size() == 1) v = readIn(var, B.preds[0]);
     else {
       v = make({.op = PHI}, b);

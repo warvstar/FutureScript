@@ -233,7 +233,7 @@ struct Lower {
       case ir::SLOTS: case ir::ADDI: case ir::GLOAD: case ir::NOT: case ir::JMP: case ir::LISTBASE: case ir::LISTLEN:
       case ir::ELEM: return true;
       case ir::BIN: return i.flags == 3;
-      case ir::BRANCH: return (i.sub != ir::C_CMP || i.flags == 3) && i.sub != ir::C_POLL && i.sub != ir::C_ENTRY;
+      case ir::BRANCH: return (i.sub != ir::C_CMP || i.flags == 3) && i.sub != ir::C_POLL && i.sub != ir::C_ENTRY && i.sub != ir::C_EPOCH;
       default: return false;
     }
   }
@@ -1397,6 +1397,10 @@ struct Lower {
         break;
       }
       case ir::C_ENTRY: if (t != next) branchTo(B, t); return;
+      case ir::C_EPOCH:  // (no way to pass 2: nothing to check)
+        if (fl < 0) { if (t != next) branchTo(B, t); return; }
+        imm(10, (uint64_t)&pollEpoch), E(ldrw(10, 10, 0)), imm(11, (uint64_t)(u32)i.k), E(cmpw(10, 11)), cc = EQ;
+        break;
       case ir::C_POLL: {  // the safepoint, then (if it ran) whether it ran code
         E(ldrw(16, 28, 0)), branchTo(cbzw(16), t);
         helper(H_POLL);
@@ -1541,6 +1545,12 @@ struct Lower {
     resolve();
   }
   Code run() {
+    if (!f.inlined)  // the checks after calls guard inlined code alone
+      for (size_t b = 0; b < f.blocks.size(); b++)
+        if (!f.blocks[b].code.empty()) {
+          Ins& t = f.ins[f.blocks[b].code.back()];
+          if (t.op == ir::BRANCH && t.sub == ir::C_EPOCH) fold((int)b, 0);
+        }
     sameConsts(), resolve(), reach(), prune(), speculated();
     for (int round = 0; round < 4 && !getenv("FUT_OPT_NOHOIST"); round++) {
       bool g = hoistGuards();

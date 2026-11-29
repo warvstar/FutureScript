@@ -1,7 +1,7 @@
 # An optimizing tier for fut
 
 Status: on by default natively (arm64); `FUT_OPT=0` turns it off. Phases 1 and 2 are done there, with the pieces of
-phase 4 that sieve needed, and OSR; inlining (phase 3) and the wasm lowering are not started. Read this before changing
+phase 4 that sieve needed, OSR, and inlining of direct calls (phase 3); the wasm lowering is not started. Read this before changing
 `tierUp`, the inline caches, or the frame layout.
 
 What exists:
@@ -27,6 +27,19 @@ What exists:
   an old closure may still call), with its text from its parameters and its captures as the locals of a stand-in for
   the function it was made in (their declared types, a captured `self`'s class); captures are `CAPLOAD`/`CAPSTORE`
   on the closure (`tests/opt_lambdas.fut`).
+- **Inlining.** A direct call to a function tier 1 marked inlinable (no loops, lambdas, declared effects,
+  initializer or class; nothing that suspends or opens a transaction; under 600 characters of text) is parsed in
+  place (`Gen::inlineBegin`, `Compiler::inlineCall`), at most two levels deep and each function at most once in the
+  chain. The callee's locals are its own SSA variables (`Func::varOff`, `INL_VARS` apart); its arguments are the
+  values the call would pass; its returns join at one block, where its declared result type is checked as the call's
+  would be. Inlined code doesn't speculate and places no ticks: a guard there would have no tier-1 point to resume
+  at. A function that inlined anything is always compiled with pass 2, and each call or poll in it is followed by an
+  epoch check (`C_EPOCH`, folded away where nothing was inlined) that resumes pass 2 if a reload ran, since pass 2
+  calls what pass 1 inlined. A reload that changes or moves an inlined function retires the code that inlined it
+  (`Tier::inlined`). An error inside inlined code reports a frame per inlined call: each line in its line table
+  carries the inline site (`(site + 1) << INL_SHIFT`, `Code::inl`), which the stack walk expands
+  (`tests/opt_inline.fut`, `tests/opt_inline_trace.fut`, the reload test "a function inlined into running optimized
+  code changes"). A callee whose inlining fails to compile is called instead on the next try.
 - **Speculation without frame states.** Pass 1 compiles the function with guards; if it placed any, the function is
   parsed again into the same IR as pass 2, generically and cold. A guard that fails jumps into pass 2 at the same
   generator call (its "tick"), and SSA construction carries every location's value across that edge, so nothing
@@ -298,8 +311,15 @@ Each phase lands on its own and keeps every suite passing on native, wasm and de
 3. **Inlining with multi-frame deoptimization, and epoch invalidation (about 1k).**
    - Exit: nbody within 2x of C (`advance` inlines no calls, but `energy` calls `sqrt`). The hot-reload suite passes
      under `--opt-all`.
+   - Done without multi-frame deoptimization: inlined code places no guards, so a guard only ever resumes the
+     outermost frame. Speculating inside inlined callees (a tick per inlining level, the callee's tier-1 frame built
+     on resume) is what remains, and with it inlining callees that loop. Methods (calls through an inline cache) are
+     not inlined yet.
 4. **Integer representation and bounds-check elimination.**
-   - Exit: sieve within 2x of C.
+   - Exit: sieve within 2x of C. Measured since: this is the wrong lever for sieve. Its loop is bound by memory, and
+     fut's list holds 8-byte values where C's holds bytes: clang -O2 on the same loop over 8-byte NaN-boxed
+     elements takes ~60 ms (double or integer index alike), fut ~75 ms, C on bytes ~20 ms. What would close it is a
+     compact representation for lists of booleans or small numbers (a runtime change), and a faster fill.
 5. **Later:**
    - store fields inline in the instance for classes with declared fields (one load instead of two);
    - polymorphic inline caches (2-4 classes) with matching speculation;

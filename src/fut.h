@@ -512,8 +512,12 @@ using Word = uint8_t;
 #else
 using Word = u32;
 #endif
+// A function the optimizing tier inlined into a body: its frame, for stack traces. A line in Code::lines at or past
+// 1 << 24 is inlined code's: (site + 1) << 24 | its line in that function; callLine is the caller's (inlined too, maybe).
+struct InlineSite { std::string name, file; int callLine; };
+constexpr int INL_SHIFT = 24;
 struct Code { std::vector<Word> c; std::vector<std::pair<int, void*>> rel; std::vector<std::pair<int, int>> lines; std::string name, file;
-             std::vector<uint8_t> wlocals, relKind; std::vector<std::pair<int, uint8_t>> hints; };  // wasm: extra locals, rel kinds, branch hints
+             std::vector<uint8_t> wlocals, relKind; std::vector<std::pair<int, uint8_t>> hints; std::vector<InlineSite> inl; };  // wasm: extra locals, rel kinds, branch hints
 u32* jitInstall(Code&);
 struct JitBatch { JitBatch(); ~JitBatch(); };  // hold code writable across many writes; one icache flush at the end
 void jitRetire(u32* body);     // body was replaced; free it once no frame returns into it

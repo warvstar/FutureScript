@@ -274,6 +274,7 @@ struct Fun {  // per-function emission state
   // declared one); self = the function's own name if its recursive calls are assumed to return numbers,
   // which holds if every return is a proven number (retNum).
   bool tier2 = false, retNum = true;
+  bool inl = false;  // the optimizing tier: a callee compiled into its caller's code (compile.cpp inlineCall)
   int npar = 0;
   std::vector<int> paramHomes;  // a named function's declared parameters' homes, in order (inferred effects)
   u32 spec = 0;

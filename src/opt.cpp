@@ -15,22 +15,28 @@ namespace opt {
 bool optTierUp(Tier& t, u32 numArgs) {
   static opt::Compiler* c;
   std::set<int> notNum;
+  std::set<std::string> noInline;  // callees whose inlining failed: called instead
   for (bool assume : {true, false})
     for (int again = 0;; again++) {
-      struct { Tier* t; u32 m; bool assume, ok; std::set<int>* notNum; } job{&t, numArgs, assume, false, &notNum};
+      struct { Tier* t; u32 m; bool assume, ok; std::set<int>* notNum; std::set<std::string>* noInline; } job{&t, numArgs, assume, false, &notNum, &noInline};
       std::string err;
       bool done = guardCompile([](void* v) {
         auto& j = *(decltype(job)*)v;
-        delete c, c = new opt::Compiler, j.ok = c->tier2(*j.t, j.m, j.assume, *j.notNum);
+        delete c, c = new opt::Compiler, c->noInline = j.noInline, j.ok = c->tier2(*j.t, j.m, j.assume, *j.notNum);
       }, &job, &err);
       if (!done && c->violated >= 0 && again < 32) { notNum.insert(c->violated); continue; }
+      if (!done && !c->inls.empty() && again < 32) { noInline.insert(c->inls.front().name); continue; }
       if (!done) {
         if (verbose) fprintf(stderr, "[fut] opt: %s stays in tier 2 (%s)\n", t.name.c_str(), err.c_str());
         return false;
       }
       if (job.ok) {
-        t.specStores = c->specStores;
-        if (verbose) fprintf(stderr, "[fut] opt: %s\n", t.name.c_str());
+        t.specStores = c->specStores, t.inlined = c->inlinedNames;
+        if (verbose) {
+          std::string inl;
+          for (auto& n : t.inlined) inl += (inl.empty() ? " (inlined " : ", ") + n;
+          fprintf(stderr, "[fut] opt: %s%s\n", t.name.c_str(), (inl + (inl.empty() ? "" : ")")).c_str());
+        }
         return true;
       }
       break;
@@ -44,22 +50,25 @@ u32* optOSR(Tier& t, int loop) {
   static opt::Compiler* c;
   if (loop < 0 || loop >= (int)t.loopSigs.size()) return nullptr;
   std::set<int> notNum;
+  std::set<std::string> noInline;
   for (bool assume : {true, false})
     for (int again = 0;; again++) {
-      struct { Tier* t; int loop; bool assume, ok; std::set<int>* notNum; } job{&t, loop, assume, false, &notNum};
+      struct { Tier* t; int loop; bool assume, ok; std::set<int>* notNum; std::set<std::string>* noInline; } job{&t, loop, assume, false, &notNum, &noInline};
       std::string err;
       bool done = guardCompile([](void* v) {
         auto& j = *(decltype(job)*)v;
-        delete c, c = new opt::Compiler;
+        delete c, c = new opt::Compiler, c->noInline = j.noInline;
         c->osrLoop = j.loop, c->osrSig = j.t->loopSigs[j.loop], c->osrPairs = j.t->pairs, c->osrFpairs = j.t->fpairs;
         j.ok = c->tier2(*j.t, 0, j.assume, *j.notNum);
       }, &job, &err);
       if (!done && c->violated >= 0 && again < 32) { notNum.insert(c->violated); continue; }
+      if (!done && !c->inls.empty() && again < 32) { noInline.insert(c->inls.front().name); continue; }
       if (!done) {
         if (verbose) fprintf(stderr, "[fut] opt: no OSR into %s (%s)\n", t.name.c_str(), err.c_str());
         return nullptr;
       }
       if (job.ok) {
+        for (auto& n : c->inlinedNames) if (std::find(t.inlined.begin(), t.inlined.end(), n) == t.inlined.end()) t.inlined.push_back(n);
         if (verbose) fprintf(stderr, "[fut] opt: OSR into %s, loop %d\n", t.name.c_str(), loop);
         return c->osrCode;
       }
