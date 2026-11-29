@@ -47,6 +47,11 @@ struct Gen : CState {
     targets[seq - 1].push_back(fail);
     return add({.op = ir::NUMOF, .ty = ir::NUM, .a = v});
   }
+  int provenNum(int v) {  // v, which the parser proved a number (no check: tier 1 relies on it too), as one
+    if (numVal(v)) return v;
+    fn.line = line();
+    return add({.op = ir::NUMOF, .ty = ir::NUM, .flags = 1, .a = v});
+  }
   bool specOk(int op) { return pass == 1 && speculate && (op <= O_DIV || (op >= O_LT && op <= O_GE)); }
   bool again() {  // after pass 1: a second pass wanted
     return pass == 2 && building;
@@ -164,6 +169,8 @@ struct Gen : CState {
   void binop(int op, bool lnum = false, bool rnum = false) {
     tick();
     int a = rd(0), b = lit1();
+    if (lnum) a = provenNum(a);
+    if (rnum) b = provenNum(b);
     if (specOk(op)) a = lnum ? a : guardNum(a), b = rnum ? b : guardNum(b), lnum = rnum = true;
     if (op >= O_LT && op <= O_GE && lnum && rnum) return wr(0, add({.op = ir::BIN, .sub = (uint8_t)op, .flags = 3, .a = a, .b = b}));
     if (op <= O_DIV && lnum && rnum) return wr(0, add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)op, .a = a, .b = b}));
@@ -173,6 +180,7 @@ struct Gen : CState {
   void neg(bool num) {
     tick();
     int a = rd(0);
+    if (num) a = provenNum(a);
     if (!num && pass == 1 && speculate) a = guardNum(a), num = true;
     wr(0, add({.op = num ? ir::FNEG : ir::NEG, .ty = num ? ir::NUM : ir::ANY, .a = a}));
   }
@@ -181,6 +189,8 @@ struct Gen : CState {
   void fpAssign(int h, int op, bool rnum, bool lnum) {  // local h op= x1 (or the literal)
     tick();
     int a = fn.read(hv(h)), b = lit1();
+    if (lnum) a = provenNum(a);
+    if (rnum) b = provenNum(b);
     if (specOk(op)) a = lnum ? a : guardNum(a), b = rnum ? b : guardNum(b), lnum = rnum = true;
     if (lnum && rnum) return fn.write(hv(h), add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)op, .a = a, .b = b}));
     fn.write(hv(h), add({.op = ir::BIN, .sub = (uint8_t)op, .flags = uint8_t(lnum | rnum << 1), .a = a, .b = b}));
@@ -203,10 +213,14 @@ struct Gen : CState {
   Cond compareCond(int op, bool lnum, bool rnum) {
     tick();
     int a = rd(0), b = lit1();
+    if (lnum) a = provenNum(a);
+    if (rnum) b = provenNum(b);
     if (specOk(op)) a = lnum ? a : guardNum(a), b = rnum ? b : guardNum(b), lnum = rnum = true;
     return one(fn.branch({.sub = ir::C_CMP, .flags = uint8_t(lnum | rnum << 1), .a = a, .b = b, .k = op}));
   }
   Cond numberCond() { return one(fn.branch({.sub = ir::C_ISNUM, .a = rd(0)})); }
+  Cond listCond() { return one(fn.branch({.sub = ir::C_KIND, .a = rd(0), .k = (int64_t)K::List})); }
+  void listLen() { wr(0, add({.op = ir::LISTLEN, .ty = ir::NUM, .a = rd(0)})); }
   Cond nonNilCond() { return one(fn.branch({.sub = ir::C_NONNIL, .a = rd(0)})); }
   Cond truthyCond() { return one(fn.branch({.sub = ir::C_TRUTHY, .a = rd(0)})); }
   int via(const Jumps& es) {  // many edges into one: a block that only jumps on
@@ -267,7 +281,7 @@ struct Gen : CState {
   void continueUnless(Loop& lp, Cond& c) { for (int j : c) lp.cont.push_back(j); }
   void leaveTries(size_t k) { if (F->tries.size() > k) no("try"); }
   void rangeTest(Loop& lp, int a, int b, int v) {  // for v in a..b: exit unless a < b; v = a
-    int va = fn.read(hv(a)), vb = fn.read(hv(b));
+    int va = provenNum(fn.read(hv(a))), vb = provenNum(fn.read(hv(b)));  // (checked when stored: forStmt)
     fn.line = line();
     lp.exit.push_back(fn.branch({.sub = ir::C_CMP, .flags = 3, .a = va, .b = vb, .k = O_LT}));
     fn.write(hv(v), va);

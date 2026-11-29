@@ -1729,6 +1729,16 @@ struct Compiler : Gen, Namespaces {
       callNative("sqrt", true), ifEnd(e);
       return LV{};
     }
+    if (static const int lenSym = intern("len"); g->kind == 'n' && t.sym == lenSym && at('(') && !cur.nl && oneArg()) {
+      next();  // len(x): a list's length inline; anything else's, the builtin's
+      expr();
+      expect(')');
+      Cond c = listCond();
+      thenBegin(c), listLen();
+      int e = elseBegin(c, true);
+      callNative("len", true), ifEnd(e);
+      return NUM;
+    }
     if (g->kind == 'f' && at('(') && !cur.nl && effectsChecked())
       effCalls.push_back({t.sym, F->effMask, F->effWho, F->effText, At{t.p, t.line, file, srcStart}});
     if (g->kind == 'f' && at('(') && !cur.nl) return next(), directCall(t, *g), t.sym == F->self || returnsNum(t.sym) ? NUM : resultOf(t.sym);

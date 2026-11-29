@@ -29,6 +29,9 @@ What exists:
   are hoisted there (list kinds, number checks, and in loops that call nothing headers and the transaction state),
   then the loads they make safe (an instance's slots, slots nothing in the loop stores to, a list's elements and
   length); the two alternate until neither moves.
+- The parser's proofs that a value is a number hold in the IR too (a `NUMOF` without a check), so a number the IR
+  can't see is one (say `len(xs)`'s, a phi of the inline length and the builtin's result) stays one.
+  `len(x)` of a list is inline in every tier.
 - Calls: values live across a call to compiled code go in frame slots (callee-saved registers made fib 1.7x
   slower); helpers save live scratch registers themselves; calls in cold code save around themselves.
 - A sampler thread marks the running function every millisecond (`vm->poll` bit 128); two samples tier it up, so a

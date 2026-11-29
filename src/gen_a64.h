@@ -382,6 +382,16 @@ struct Gen : CState {
     E(addhi(r, 28, off >> 12));
     return off & 0xfff;
   }
+  Cond listCond() {  // x0 a list?
+    Jumps no;
+    isObject(no), E(ldrb(10, 9)), E(cmpwi(10, (u32)K::List)), no.push_back(E(bcond(NE)));
+    return no;
+  }
+  void listLen() {  // x0 = the length of the list in x0 (listCond)
+    E(andaddr(9, 0)), E(ldr(12, 9, LIST_V + 8));
+    if (!vecCount) E(ldr(11, 9, LIST_V)), E(sub(12, 12, 11)), E(lsri(12, 12, 3));
+    E(ucvtf(16, 12)), E(fmovxd(0, 16));
+  }
   void isObject(Jumps& miss) { E(mvn(9, 0)), E(tstptr(9)), miss.push_back(E(bcond(NE))), E(andaddr(9, 0)); }  // x9 = address
   // list[i] (x0 = the list, x1 = the index; x2 = the value to store): inline when x0 is a list and 0 <= i < len,
   // which a NaN (any non-number) fails; a fraction truncates, as in rt_geti. A buffer of any type too (buffer.cpp).

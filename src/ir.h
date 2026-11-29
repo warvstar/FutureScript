@@ -35,7 +35,8 @@ enum Op : uint8_t {
   LISTPUSH,   // a.push(b), inline when it can be; else the method (ic: that call's)
   TYPECHK,    // a must have type k (site: k2); flags: 1 no call for a number
   COLLECT,    // sub: the helper (H_LIST, H_MAP, H_PRINTARGS), over args = the slots it reads
-  NUMOF,      // a, which a C_ISNUM branch dominating it found to be a number (no code: a number's register)
+  NUMOF,      // a, which a C_ISNUM branch dominating it found to be a number (flags 1: the parser proved it); no
+              // code: a number's register
   VMLOAD,     // the word at x28 + k (the VM block)
   VMSTORE,    // the word at x28 + k = a (-1: zero)
   SLOTS,      // instance a's slots (a raw address; a C_HDR branch dominating it checked a's class)

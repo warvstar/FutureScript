@@ -377,7 +377,7 @@ struct Lower {
           bool ok = f.fwd[u] < 0 && invariant(L, i.a, moved);
           if (ok) switch (i.op) {
             case ir::SLOTS: ok = headerOf(R(i.a)) >= 0; break;
-            case ir::NUMOF: ok = at.conds.count(Key{ir::C_ISNUM, R(i.a), 0}); break;
+            case ir::NUMOF: ok = (i.flags & 1) || at.conds.count(Key{ir::C_ISNUM, R(i.a), 0}); break;  // (1: proven)
             case ir::GETSLOT: {
               int s = R(i.a);  // its slots, of an object whose header (so its slot count) a check made sure of
               int64_t h = f.ins[s].op == ir::SLOTS ? headerOf(R(f.ins[s].a)) : -1;
