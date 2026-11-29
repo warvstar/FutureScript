@@ -47,6 +47,14 @@ enum Op : uint8_t {
   ELEM,       // element b (a number C_INBOUNDS checked) of elements a
   SETELEM,    // element b of elements a = args[0]
   OSRLOAD,    // OSR's entry (Func::osrBlock): what tier 1's frame held in location k (vm->osrBuf, filled by the stub)
+  // try { } catch: the catch is entered from wherever a throw inside happens (a landing: a block of its own with no
+  // predecessors, Func::landings), with nothing in registers but x0, the value thrown. So while a try is open each
+  // location written (a frame slot below Func::tryLimit) is also kept in the frame (TSTORE), and read back there.
+  TRYBEGIN,   // links try k's record (prev, sp, fp, x26, the landing (block k2), txn, the effect state) into vm->handler
+  TRYEND,     // unlinks try k's record (vm->handler = its prev)
+  TSTORE,     // location k's copy for the landings = a
+  TLOAD,      // in a landing: location k's copy
+  CAUGHT,     // in a landing: the value thrown (x0)
   JMP,     // succ[0]
   BRANCH,  // sub: Cond; true: succ[0], false: succ[1]
   RET,     // a
@@ -81,6 +89,7 @@ struct Block {
   int succ[2] = {-1, -1};
   bool sealed = true, live = false, ended = false;  // live: reachable when made (the entry, or it has predecessors)
   bool cold = false;  // rarely run: a call here saves registers around itself rather than making values spill
+  bool landing = false;  // a try's catch, entered by a throw (TRYBEGIN)
   std::unordered_map<int, int> defs, incomplete;    // variable -> value (incomplete: phis awaiting the seal)
 };
 inline bool isTerm(Op o) { return o == JMP || o == BRANCH || o == RET; }
@@ -96,6 +105,8 @@ struct Func {
   // OSR (on-stack replacement): the entry block (0) is a loop's way in from a tier-1 frame, whose callee-saved pairs
   // the stub restores; reading a location there gives what that frame holds (OSRLOAD). -1: an ordinary function.
   int osrBlock = -1, osrPairs = 0, osrFpairs = 0;
+  std::vector<int> landings;  // try's catches (blocks entered by a throw: TRYBEGIN), roots of the graph as block 0 is
+  int tryLimit = 0;           // while a try is open: frame slots below this are kept for its catch too (write())
   Func() { ins.push_back({.op = UNDEF}), fwd.push_back(-1), newBlock(true, true); }  // value 0: UNDEF (in no block)
 
   int R(int v) const { while (v >= 0 && fwd[v] >= 0) v = fwd[v]; return v; }
@@ -108,7 +119,7 @@ struct Func {
     ins.push_back(std::move(i)), fwd.push_back(-1);
     int v = (int)ins.size() - 1;
     auto& c = blocks[b].code;
-    if (ins[v].op == PARAM || ins[v].op == OSRLOAD) c.insert(c.begin(), v);  // (made when first read, maybe after the entry block ended)
+    if (ins[v].op == PARAM || ins[v].op == OSRLOAD || ins[v].op == TLOAD || ins[v].op == CAUGHT) c.insert(c.begin(), v);  // (made when first read, maybe after the entry block ended)
     else if (ins[v].op == PHI) {
       size_t at = 0;
       while (at < c.size() && ins[c[at]].op == PHI) at++;
@@ -125,14 +136,17 @@ struct Func {
   int konst(V bits) { return add({.op = CONST, .ty = isNum(bits) ? NUM : ANY, .k = (int64_t)bits}); }
 
   // ---- variables (Braun et al.) ----
-  void write(int var, int v) { blocks[cur].defs[var] = v; }
+  void write(int var, int v) {
+    blocks[cur].defs[var] = v;
+    if (var >= 1000 && var - 1000 < tryLimit && R(v) > 0) add({.op = TSTORE, .a = v, .k = var});
+  }
   int read(int var) { return readIn(var, cur); }
   int readIn(int var, int b) {
     if (auto it = blocks[b].defs.find(var); it != blocks[b].defs.end()) return R(it->second);
     int v;
     Block& B = blocks[b];
     if (!B.sealed) v = make({.op = PHI}, b), blocks[b].incomplete[var] = v;
-    else if (B.preds.empty()) v = b == osrBlock ? osrLoad(var, b) : b == 0 && var < 8 ? param(var) : 0;
+    else if (B.preds.empty()) v = b == osrBlock ? osrLoad(var, b) : B.landing ? landingLoad(var, b) : b == 0 && var < 8 ? param(var) : 0;
     else if (B.preds.size() == 1) v = readIn(var, B.preds[0]);
     else {
       v = make({.op = PHI}, b);
@@ -150,6 +164,10 @@ struct Func {
     bool d = var >= 208 && var < 216;
     if (!(var >= 19 && var <= 25) && !d && var < 1000) return 0;
     return make({.op = OSRLOAD, .ty = d ? NUM : ANY, .k = var}, b);
+  }
+  int landingLoad(int var, int b) {  // x0: the value thrown; a frame slot: its copy (TSTORE); else nothing
+    if (var == 0) return make({.op = CAUGHT}, b);
+    return var >= 1000 ? make({.op = TLOAD, .k = var}, b) : 0;
   }
   int phiOperands(int var, int phi) {
     int b = ins[phi].block;

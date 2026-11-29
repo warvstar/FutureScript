@@ -60,35 +60,62 @@ struct Lower {
   // whose operands are now numbers become their number forms; a check of a number goes ----
   std::vector<int> rpo, rpoAt, idom;
   std::vector<char> reachable;
+  int vroot = 0;  // the virtual root above block 0 and the landings (a block index past the last)
+  // The graph's roots: block 0, then each try's landing whose TRYBEGIN is reached (a throw enters it: no edge does).
+  // Nothing dominates a landing, so nothing computed before it is taken to be in a register there.
+  template <class Succ> std::vector<int> walk(Succ succ, std::vector<int>& state) {
+    size_t nb = f.blocks.size();
+    std::vector<int> roots{0};
+    state.assign(nb, 0);
+    auto dfs = [&](int r, std::vector<int>* post) {
+      std::vector<std::pair<int, int>> stack{{r, 0}};
+      state[r] = 1;
+      while (!stack.empty()) {
+        auto& [b, i] = stack.back();
+        if (i < 2) {
+          int s = succ(b, i++);
+          if (s >= 0 && !state[s]) state[s] = 1, stack.push_back({s, 0});
+          continue;
+        }
+        if (post) post->push_back(b);
+        stack.pop_back();
+      }
+    };
+    dfs(0, nullptr);
+    for (bool more = !f.landings.empty(); more;) {
+      more = false;
+      for (size_t v = 1; v < f.ins.size(); v++)
+        if (f.ins[v].op == ir::TRYBEGIN && f.fwd[v] < 0 && f.ins[v].block >= 0 && state[f.ins[v].block])
+          if (int L = (int)f.ins[v].k2; !state[L]) roots.push_back(L), dfs(L, nullptr), more = true;
+    }
+    std::vector<int> post;  // again, landings first, so that block 0 comes first in the reverse
+    state.assign(nb, 0);
+    for (size_t r = roots.size(); r-- > 0;) dfs(roots[r], &post);
+    std::reverse(post.begin(), post.end());
+    return post;
+  }
+  bool isRoot(int b) { return b == 0 || f.blocks[b].landing; }
   void reach() {
     size_t nb = f.blocks.size();
-    std::vector<int> post, state(nb, 0);
-    std::vector<std::pair<int, int>> stack{{0, 0}};
-    state[0] = 1;
-    while (!stack.empty()) {
-      auto& [b, i] = stack.back();
-      if (i < 2) {
-        int s = f.blocks[b].succ[i++];
-        if (s >= 0 && !state[s]) state[s] = 1, stack.push_back({s, 0});
-        continue;
-      }
-      post.push_back(b), stack.pop_back();
-    }
-    rpo.assign(post.rbegin(), post.rend());
+    std::vector<int> state;
+    rpo = walk([&](int b, int i) { return f.blocks[b].succ[i]; }, state);
+    vroot = (int)nb;
     rpoAt.assign(nb, -1), reachable.assign(nb, 0);
     for (int i = 0; i < (int)rpo.size(); i++) rpoAt[rpo[i]] = i, reachable[rpo[i]] = 1;
-    idom.assign(nb, -1), idom[0] = 0;
+    idom.assign(nb, -1);
+    for (int b : rpo) if (isRoot(b)) idom[b] = vroot;
+    auto order = [&](int a) { return a == vroot ? -1 : rpoAt[a]; };
     auto meet = [&](int a, int b) {
       while (a != b) {
-        while (rpoAt[a] > rpoAt[b]) a = idom[a];
-        while (rpoAt[b] > rpoAt[a]) b = idom[b];
+        while (order(a) > order(b)) a = idom[a];
+        while (order(b) > order(a)) b = idom[b];
       }
       return a;
     };
     for (bool again = true; again;) {
       again = false;
       for (int b : rpo) {
-        if (b == 0) continue;
+        if (isRoot(b)) continue;
         int d = -1;
         for (int p : f.blocks[b].preds) if (reachable[p] && idom[p] >= 0) d = d < 0 ? p : meet(p, d);
         if (d != idom[b]) idom[b] = d, again = true;
@@ -98,7 +125,7 @@ struct Lower {
   bool dominates(int a, int b) {
     for (;;) {
       if (a == b) return true;
-      if (b == 0 || idom[b] < 0) return false;
+      if (b == vroot || idom[b] < 0) return false;
       b = idom[b];
     }
   }
@@ -288,6 +315,7 @@ struct Lower {
       L.in[b] = 1;
       for (int p : f.blocks[b].preds) if (p < (int)nb && reachable[p] && !L.in[p]) work.push_back(p);
     }
+    for (size_t b = 0; b < nb; b++) if (L.in[b] && !dominates(L.H, (int)b)) return false;  // (a try's landing in it)
     for (size_t b = 0; b < nb; b++)
       if (L.in[b]) for (int u : f.blocks[b].code) if (f.fwd[u] < 0 && killsFacts(f.ins[u])) L.kills = true;
     return true;
@@ -557,19 +585,8 @@ struct Lower {
   }
   void layout() {
     at.assign(f.blocks.size(), -1);
-    std::vector<int> post, state(f.blocks.size(), 0);
-    std::vector<std::pair<int, int>> stack{{0, 0}};
-    state[0] = 1;
-    while (!stack.empty()) {  // DFS, the false side first, so the true side comes right after a branch in reverse
-      auto& [b, i] = stack.back();
-      if (i < 2) {
-        int s = f.blocks[b].succ[1 - i++];
-        if (s >= 0 && !state[s]) state[s] = 1, stack.push_back({s, 0});
-        continue;
-      }
-      post.push_back(b), stack.pop_back();
-    }
-    order.assign(post.rbegin(), post.rend());
+    std::vector<int> state;  // DFS, the false side first, so the true side comes right after a branch in reverse
+    order = walk([&](int b, int i) { return f.blocks[b].succ[1 - i]; }, state);
     std::stable_partition(order.begin(), order.end(), [&](int b) { return !f.blocks[b].cold; });  // cold code last
     reachable.assign(f.blocks.size(), 0);
     for (int i = 0; i < (int)order.size(); i++) at[order[i]] = i, reachable[order[i]] = 1;
@@ -610,7 +627,8 @@ struct Lower {
   bool tracked(int v) {  // a value that needs a place
     if (v <= 0 || isConst(v) || f.fwd[v] >= 0) return false;
     ir::Op o = f.ins[v].op;
-    return !ir::isTerm(o) && o != ir::GSTORE && o != ir::POLL && o != ir::TYPECHK && o != ir::VMSTORE && o != ir::SETSLOT && o != ir::SETELEM;
+    return !ir::isTerm(o) && o != ir::GSTORE && o != ir::POLL && o != ir::TYPECHK && o != ir::VMSTORE && o != ir::SETSLOT && o != ir::SETELEM &&
+           o != ir::TRYBEGIN && o != ir::TRYEND && o != ir::TSTORE;
   }
   void intervals() {
     size_t n = f.ins.size();
@@ -716,6 +734,7 @@ struct Lower {
     return parts <= 1;
   }
   void hoistConsts() {
+    if (!f.landings.empty()) return;  // (a landing has nothing in registers: a constant there is made where it's used)
     std::vector<char> loopy(f.blocks.size(), 0);
     for (int b : order)
       for (int sc : f.blocks[b].succ)
@@ -796,6 +815,7 @@ struct Lower {
       if (!num && got >= 19) maxX = std::max(maxX, got - 18);
     }
     spills = (int)inSlot.size();
+    tryFrame();
   }
 
   // ---- 5. emission ----
@@ -1112,6 +1132,21 @@ struct Lower {
         else { u32 d = dstX(v); E(ldr(d, 9, j)), putX(v, d); }
         return;
       }
+      case ir::TRYBEGIN: {  // the record, as tier 1's tryBegin (gen_a64.h); a throw resumes at the landing
+        u32 off = recOff((int)i.k);
+        E(addi(9, SP, off & 0xfff));
+        if (off >> 12) E(addhi(9, 9, off >> 12));
+        E(ldr(10, 28, VM_HANDLER)), E(str(10, 9, 0)), E(addi(10, SP, 0)), E(str(10, 9, 8));
+        E(str(29, 9, 16)), E(str(26, 9, 24)), E(ldrw(10, 28, 4)), E(str(10, 9, 40));
+        for (u32 w = 0; w < 4; w++) E(ldr(10, 28, EOFF + 8 * w)), E(str(10, 9, 48 + 8 * w));
+        fix.push_back({E(ADR | 10), (int)i.k2});
+        E(str(10, 9, 32)), E(str(9, 28, VM_HANDLER));
+        return;
+      }
+      case ir::TRYEND: E(ldr(9, SP, recOff((int)i.k))), E(str(9, 28, VM_HANDLER)); return;
+      case ir::TSTORE: E(str(getX(i.a, 9), SP, copyOff(i.k))); return;
+      case ir::TLOAD: { if (dead) return; u32 d = dstX(v); E(ldr(d, SP, copyOff(i.k))), putX(v, d); return; }
+      case ir::CAUGHT: if (!dead) putX(v, 0); return;
       case ir::FIELD: field(i); return putX(v, 0);
       case ir::INDEX: index(i); return putX(v, 0);
       case ir::LISTPUSH: listPush(i); return putX(v, 0);
@@ -1374,6 +1409,24 @@ struct Lower {
     for (int i = 0; i < f.osrFpairs; i++) E(ldpd(8 + 2 * i, 9 + 2 * i, 29, -16 * (f.osrPairs + i + 1)));
     E(addi(SP, 29, 0)), E(ldp_post(29, 30));
   }
+  // try: each record's ten words (as tier 1's), then each location's copy for the landings (TSTORE, TLOAD), in the frame
+  int tryBase = 0, copyBase = 0;
+  std::map<int64_t, int> copyAt;  // location -> its copy's index past copyBase
+  bool anyTry = false;
+  void tryFrame() {
+    int n = 0;
+    for (int b : order)
+      for (int v : f.blocks[b].code) {
+        Ins& i = f.ins[v];
+        if (f.fwd[v] >= 0) continue;
+        if (i.op == ir::TRYBEGIN || i.op == ir::TRYEND) n = std::max(n, (int)i.k + 1), anyTry |= i.op == ir::TRYBEGIN;
+        if (i.op == ir::TSTORE || i.op == ir::TLOAD) copyAt.try_emplace(i.k, (int)copyAt.size());
+      }
+    tryBase = spills, copyBase = spills + 10 * n, spills = copyBase + (int)copyAt.size();
+    if (anyTry) maxX = 7, maxD = 8;  // a throw leaves callee-saved registers as the code it left had them: all saved
+  }
+  u32 recOff(int k) { return slotOff(tryBase + 10 * k); }
+  u32 copyOff(int64_t var) { return slotOff(copyBase + copyAt.at(var)); }
   void prologue() {
     for (u32 g : f.guard) E(bicsz(27, g)), deopts.push_back(E(bcond(EQ)));
     int bytes = frame(), pairs = (maxX + 1) / 2, fpairs = (maxD + 1) / 2;
@@ -1393,6 +1446,7 @@ struct Lower {
       }
     paramMoves(ms);  // then the window's (x8 is never allocated; its destinations may be x3..x7)
     for (auto& [v, n] : window) E(ldr(16, 8, 8 * n)), putX(v, 16);
+    if (anyTry) for (auto& [var, j] : copyAt) E(str(31, SP, slotOff(copyBase + j)));  // (a copy not made yet: 0)
   }
   void paramMoves(std::vector<Move> ms) {  // like parallel(), with sources given as locations
     while (!ms.empty()) {
@@ -1413,7 +1467,7 @@ struct Lower {
 
   void dump() {
     static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "bin", "neg", "not", "addi", "gload", "gstore", "call", "helper", "poll",
-                                  "field", "index", "callw", "construct", "listpush", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "jmp", "branch", "ret"};
+                                  "field", "index", "callw", "construct", "listpush", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "trybegin", "tryend", "tstore", "tload", "caught", "jmp", "branch", "ret"};
     for (int b : order) {
       fprintf(stderr, "b%d [%d..%d] preds", b, bstart[b], bend[b]);
       for (int p : f.blocks[b].preds) fprintf(stderr, " b%d", p);

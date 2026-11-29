@@ -320,7 +320,7 @@ struct Gen : CState {
   // vm->osr (tierUpSampled): its stub carries this frame over.
   void loopBack(Loop& lp) {
     if (stepsOn) fuel();
-    if (F->tier2 || lp.ord < 0) return poll(), void(patch(E(B), lp.top));
+    if (F->tier2 || lp.ord < 0 || !F->tries.empty()) return poll(), void(patch(E(B), lp.top));  // (a try's record is in the frame)
     E(ldrw(16, 28, 0)), E(cbzw(16) | 8 << 5), helper(H_POLL);
     F->pollSites.push_back({(u32)F->k.c.size(), lp.ord});
     E(addi(16, 28, OSROFF & 0xfff)), E(addhi(16, 16, OSROFF >> 12)), E(ldr(16, 16, 0)), E(cbzx(16) | 2 << 5), E(br(16));

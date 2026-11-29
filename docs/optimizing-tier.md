@@ -7,10 +7,16 @@ phase 4 that sieve needed, and OSR; inlining (phase 3) and the wasm lowering are
 What exists:
 - `src/opt.cpp` compiles `compile.cpp` a second time in `namespace opt`, over `src/gen_ir.h` (`FUT_OPT_TU`). The
   translation-unit-wide state moved to `src/compile_state.h`, shared by both. `tierUp` tries `optTierUp` first; a
-  function it can't compile (`try`, closures and captures, invariants, declared effects, steps) goes to tier 2.
+  function it can't compile (closures and captures, invariants, declared effects, steps) goes to tier 2.
 - `src/ir.h`: the IR and on-the-fly SSA (Braun et al.) over tier 1's locations. `src/lower_a64.h`: the passes below,
   block order with cold code last, critical-edge splitting, types (a number in a d-register, or boxed in an
   x-register), live ranges with holes, allocation with phi hints and spill-slot reuse, emission.
+- **`try`.** A catch is a landing: a block with no predecessors that a throw enters with only the value thrown
+  (x0), a root of the graph as the entry is (a virtual root sits above both, so nothing before a try dominates its
+  catch or what follows it, and no value is assumed to be in a register there). While a try is open, each frame
+  location written is also stored to a copy in the frame (`TSTORE`) that the landing reads (`TLOAD`). The record is
+  tier 1's ten words, in this code's frame; a function with a try saves every callee-saved register, since a throw
+  leaves them as the code it unwound left them. Loops holding a landing get no hoisting (`tests/opt_try.fut`).
 - **Speculation without frame states.** Pass 1 compiles the function with guards; if it placed any, the function is
   parsed again into the same IR as pass 2, generically and cold. A guard that fails jumps into pass 2 at the same
   generator call (its "tick"), and SSA construction carries every location's value across that edge, so nothing
@@ -287,7 +293,7 @@ Each phase lands on its own and keeps every suite passing on native, wasm and de
 5. **Later:**
    - store fields inline in the instance for classes with declared fields (one load instead of two);
    - polymorphic inline caches (2-4 classes) with matching speculation;
-   - optimizing inside `atomic` and `try`.
+   - optimizing inside `atomic`.
 
 ## Risks
 

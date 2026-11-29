@@ -59,12 +59,13 @@ struct Gen : CState {
 
   void beginFun() {
     if (pass == 2 && !generic) {  // the generic copy: from a block nothing reaches but its guards
-      generic = true, rets.clear(), window = -1, seq = 0, fieldN = 0, indexN = 0;
+      generic = true, rets.clear(), window = -1, seq = 0, fieldN = 0, indexN = 0, tryN = 0, tryOrd.clear(), tryLimits.clear(), fn.tryLimit = 0;
       fn.coldBlocks = true, fn.cur = fn.newBlock(true, false);
       return;
     }
     if (building) no("a nested function");
     fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear(), fieldN = 0, specStores = false, indexN = 0, pollFails.clear(), entryFails.clear();
+    tryN = 0, tryOrd.clear(), tryLimits.clear();
     if (osrLoop >= 0)  // OSR: the entry waits for that loop (loopBegin); the code before it runs in tier 1, not here
       fn.osrBlock = 0, fn.osrPairs = osrPairs, fn.osrFpairs = osrFpairs, fn.cur = fn.newBlock(true, false), osrIn = false;
   }
@@ -150,7 +151,6 @@ struct Gen : CState {
     if (stepsOn) no("steps");  // (tier 1 counts one at each entry, in its prologue)
     if (pass == 1 && osrLoop >= 0 && !osrIn) no("OSR: no such loop");
     if (F->effHome >= 0) no("declared effects");
-    if (F->noRegs) no("try");
     if (!fn.blocks[fn.cur].ended) wr(0, F->init ? fn.read(hv(F->selfHome)) : fn.konst(NIL));
     if (F->retTy || F->exit) {
       fn.label(rets), rets.clear();
@@ -285,7 +285,7 @@ struct Gen : CState {
   }
   void jump(Loop& lp, bool brk) { (brk ? lp.brk : lp.cont).push_back(fn.jumpFwd()); }
   void continueUnless(Loop& lp, Cond& c) { for (int j : c) lp.cont.push_back(j); }
-  void leaveTries(size_t k) { if (F->tries.size() > k) no("try"); }
+  void leaveTries(size_t k) { if (F->tries.size() > k) add({.op = ir::TRYEND, .k = tryOrd.at(F->tries[k])}); }  // (k.. unlinked)
   void rangeTest(Loop& lp, int a, int b, int v) {  // for v in a..b: exit unless a < b; v = a
     int va = provenNum(fn.read(hv(a))), vb = provenNum(fn.read(hv(b)));  // (checked when stored: forStmt)
     fn.line = line();
@@ -415,7 +415,31 @@ struct Gen : CState {
     return skip;
   }
   void invPendingEnd(int j) { fn.label(std::array<int, 1>{j}); }
-  TryAt tryBegin() { no("try"); }
-  void tryCatch(TryAt&) { no("try"); }
-  void tryEnd(TryAt&) { no("try"); }
+  // try: its record in ten frame slots, as tier 1 (they keep the slots the same); what the landing needs kept (ir.h)
+  std::map<int, int> tryOrd;  // a record's first slot -> the try's ordinal (the same in both passes: one record each)
+  std::vector<int> tryLimits;
+  int tryN = 0;
+  TryAt tryBegin() {
+    TryAt t{F->depth};
+    for (int i = 0; i < 10; i++) slot();
+    int k = tryN++;
+    tryOrd[t.r] = k;
+    fn.line = line();
+    for (int s = 0; s < t.r; s++)  // what the frame's locations hold now, for the landing
+      if (int v = fn.read(1000 + s); v > 0) add({.op = ir::TSTORE, .a = v, .k = 1000 + s});
+    int L = fn.newBlock(true, true);
+    fn.blocks[L].landing = fn.blocks[L].cold = true, fn.landings.push_back(L);
+    add({.op = ir::TRYBEGIN, .k = k, .k2 = L});
+    tryLimits.push_back(fn.tryLimit), fn.tryLimit = std::max(fn.tryLimit, t.r);
+    t.pc = L;
+    return t;
+  }
+  void tryCatch(TryAt& t) {  // the body's end unlinks the record; the catch is the landing (x0: the value thrown)
+    fn.line = line();
+    add({.op = ir::TRYEND, .k = tryOrd.at(t.r)});
+    t.done = fn.jumpFwd();
+    fn.tryLimit = tryLimits.back(), tryLimits.pop_back();
+    fn.cur = t.pc;
+  }
+  void tryEnd(TryAt& t) { fn.label(std::array<int, 1>{t.done}); }
 };
