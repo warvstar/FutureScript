@@ -444,6 +444,102 @@ test "derivatives: a fragment's from its quad of pixels, on the GPU as on the CP
   expect bad == []
 }
 
+// Textures and samplers: an image (gpu.image) is a texture on the CPU, and g.texture(image) the same on the GPU. load
+// is exact, nearest sampling exact away from texels' edges, linear within 2/255; the level sample() picks comes from
+// the quad's derivatives, as gpuQuad's on the CPU.
+type Raw = {color: texture2d<unfilterable>, depth: texture2d<unfilterable>}
+gpu fragment fn rawFs(o: Full, r: Raw, f: FragmentIn): vec4f {
+  var x: u32 = f.coord.x / 8
+  var y: u32 = f.coord.y / 8
+  return vec4f(r.color.load(x, y, 0).xyz, r.depth.load(x % 4, y % 4, 0).x)
+}
+type Mat = {albedo: texture2d, smooth: sampler}
+gpu fragment fn sampledFs(o: Full, m: Mat, f: FragmentIn): vec4f { return m.albedo.sampleLevel(m.smooth, f.coord.xy / 48, 0) }
+gpu fragment fn mipFs(o: Full, m: Mat, f: FragmentIn): vec4f {
+  var scale = 4.0
+  if f.coord.y >= 32 { scale = 3 }  // level 2, and 0.585 of the way from level 1 to 2
+  return m.albedo.sample(m.smooth, f.coord.xy * scale / 64)
+}
+fn checker(w: num, h: num): u8s {
+  var px = u8s(w * h * 4)
+  for i in 0..w * h { px[i * 4] = (i * 53) % 256 px[i * 4 + 1] = (i * 101 + 7) % 256 px[i * 4 + 2] = (i * 29) % 256 px[i * 4 + 3] = 255 }
+  return px
+}
+fn texelGap(px: u8s, lanes: list, cpu: list): num {  // the largest difference, in 255ths, between drawn and computed pixels
+  var worst = 0
+  for i in 0..lanes.len() {
+    var c = lanes[i][lanes[i].len() - 1].coord
+    var at = (floor(c.y) * 64 + floor(c.x)) * 4
+    for j in 0..4 { worst = math.max(worst, math.abs(px[at + j] - cpu[i][j] * 255)) }
+  }
+  return worst
+}
+fn pixel(x, y): list { return [{position: vec4f(0), k: 0.5}, {coord: vec4f(x + 0.5, y + 0.5, 0, 1), front: true}] }
+
+test "textures: an image goes up, comes back, and loads as on the CPU" {
+  var color = gpu.image({width: 8, height: 8, format: "rgba8unorm-srgb", data: checker(8, 8)})
+  var depths = f32s(16)
+  for i in 0..16 { depths[i] = i / 15 }
+  var depth = gpu.image({width: 4, height: 4, format: "r32float", data: depths})
+  var tc = g.texture(color)
+  var td = g.texture(depth)
+  expect tc.read(0, nil) == color.levels[0] && td.read(0, f32s(16)) == depths && td.image().levels[0].len() == 64
+  var r = g.group({color: tc, depth: td})
+  g.frame(0).draw(g.render({vertex: fullVs, fragment: rawFs, groups: [r]}), nil, 3)
+  var px = g.pixels()
+  var lanes = []
+  for y in 0..64 { for x in 0..64 { lanes.push(pixel(x, y)) } }
+  var cpu = []
+  for l in lanes { cpu.push(rawFs(l[0], {color: color, depth: depth}, l[1])) }
+  expect texelGap(px, lanes, cpu) <= 0.6  // the same, in the frame's bytes (whose rounding may be 0.6 of a byte off)
+  expect math.abs(cpu[8 * 64 + 8][0] - math.pow((221 / 255 + 0.055) / 1.055, 2.4)) < 1e-6  // texel (1, 1), from sRGB
+  tc.write(u8s(256), 0)
+  expect tc.read(0, nil) == u8s(256)
+  expect err(fn() { g.texture({width: 4, height: 4, format: "rgb8unorm"}) }).has("format is rgba8unorm, rgba8unorm-srgb")
+  expect err(fn() { gpu.image({width: 4, height: 4, data: u8s(60)}) }).has("level 0 of a 4x4 rgba8unorm image is 64 bytes, got 60")
+  expect err(fn() { tc.write(u8s(16), 0) }).has("level 0 is 256 bytes, got 16")
+  expect err(fn() { g.group({albedo: td, smooth: g.sampler({})}).bindFor({name: "Mat", names: ["albedo", "smooth"], types: ["texture-float", "sampler-filtering"]}) }).has("a r32float texture can't: texture2d<unfilterable>")
+  expect err(fn() { g.sampler({filter: "cubic"}) }).has("filter is \"nearest\" or \"linear\", not \"cubic\"")
+  tc.free()
+  td.free()
+}
+
+test "textures: nearest and linear sampling, and each address mode, as on the CPU" {
+  var img = gpu.image({width: 4, height: 4, data: checker(4, 4)})
+  var tex = g.texture(img)
+  var lanes = []
+  for y in 0..64 { for x in 0..64 { lanes.push(pixel(x, y)) } }
+  for s in [{filter: "nearest", address: "repeat"}, {filter: "linear", address: "repeat"}, {filter: "linear", address: "clamp"}, {filter: "linear", addressU: "mirror", addressV: "repeat"}] {
+    g.frame(0).draw(g.render({vertex: fullVs, fragment: sampledFs, groups: [g.group({albedo: tex, smooth: g.sampler(s)})]}), nil, 3)
+    var cpu = []
+    for l in lanes { cpu.push(sampledFs(l[0], {albedo: img, smooth: s}, l[1])) }
+    var gap = texelGap(g.pixels(), lanes, cpu)
+    if s.filter == "nearest" { expect gap <= 0.6 } else { expect gap <= 2 }
+  }
+}
+
+test "textures: sample() picks mip levels from the quad's derivatives, as gpuQuad does on the CPU" {
+  var levels = []
+  for l in 0..7 {
+    var n = math.pow(2, 6 - l)
+    var px = u8s(n * n * 4)
+    for i in 0..n * n { px[i * 4] = l * 36 px[i * 4 + 1] = 255 - l * 36 px[i * 4 + 2] = (l % 2) * 200 px[i * 4 + 3] = 255 }
+    levels.push(px)
+  }
+  var img = gpu.image({width: 64, height: 64, levels: levels})
+  var s = {filter: "nearest", mipmap: "linear", address: "repeat"}
+  g.frame(0).draw(g.render({vertex: fullVs, fragment: mipFs, groups: [g.group({albedo: g.texture(img), smooth: g.sampler(s)})]}), nil, 3)
+  var px = g.pixels()
+  var worst = 0
+  for qy in 0..32 { for qx in 0..32 {
+    var lanes = []
+    for i in 0..4 { lanes.push([{position: vec4f(0), k: 0.5}, {albedo: img, smooth: s}, pixel(qx * 2 + i % 2, qy * 2 + floor(i / 2))[1]]) }
+    worst = math.max(worst, texelGap(px, lanes, gpuQuad(mipFs, lanes)))
+  } }
+  expect worst <= 3  // (the GPU's level within 1/16 of the CPU's)
+  expect math.abs(px[0] - 72) <= 1 && math.abs(px[40 * 64 * 4] - (36 + 0.585 * 36)) <= 3
+}
+
 test "map and paint say what is wrong with a gpu fn's shape or args" {
   expect err(fn() { g.map(bands, f32s(4), []) }).has("bands takes and returns num, vec2f or vec4f")
   expect err(fn() { g.map(scale, f32s(4), [1]) }).has("scale takes 2 args after its first parameter, got 1")

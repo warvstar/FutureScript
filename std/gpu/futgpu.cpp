@@ -51,7 +51,7 @@ struct Pool {
 };
 
 // ---- the registry
-enum Kind { CTX = 1, BUF, SHADER, COMPUTE, RENDER, BIND, LAYOUT };
+enum Kind { CTX = 1, BUF, SHADER, COMPUTE, RENDER, BIND, LAYOUT, TEX, SAMPLER };
 struct Ctx {
   WGPUInstance inst = nullptr;
   WGPUAdapter adapter = nullptr;
@@ -79,6 +79,12 @@ struct Obj {
   void* p;
   uint64_t size = 0;  // buffers
 };
+struct Tex {  // a texture, and the view a group binds
+  WGPUTexture t = nullptr;
+  WGPUTextureView v = nullptr;
+  WGPUTextureFormat format;
+  uint32_t w, h, levels, texel;
+};
 static std::recursive_mutex mu;  // recursive: fut's present() calls back into us on the thread that may hold it
 static std::unordered_map<int64_t, Obj> objs;
 static int64_t nextId = 1;
@@ -95,7 +101,7 @@ static Ctx* ctx(int64_t g) {
   return (Ctx*)it->second.p;
 }
 static const char* kindName(Kind k) {
-  static const char* names[] = {"", "context", "buffer", "shader", "compute pipeline", "render pipeline", "bind group", "bind group layout"};
+  static const char* names[] = {"", "context", "buffer", "shader", "compute pipeline", "render pipeline", "bind group", "bind group layout", "texture", "sampler"};
   return names[k];
 }
 static Obj* get(int64_t g, int64_t h, Kind k, Kind k2 = (Kind)0) {  // h must be a live k (or k2) of context g
@@ -114,6 +120,13 @@ static void releaseObj(const Obj& o) {
     case RENDER: wgpuRenderPipelineRelease((WGPURenderPipeline)o.p); break;
     case BIND: wgpuBindGroupRelease((WGPUBindGroup)o.p); break;
     case LAYOUT: wgpuBindGroupLayoutRelease((WGPUBindGroupLayout)o.p); break;
+    case TEX: {
+      Tex* t = (Tex*)o.p;
+      wgpuTextureViewRelease(t->v), wgpuTextureRelease(t->t);
+      delete t;
+      break;
+    }
+    case SAMPLER: wgpuSamplerRelease((WGPUSampler)o.p); break;
     case CTX: break;
   }
 }
@@ -646,7 +659,12 @@ API int64_t fg_layout(int64_t g, const char* types) {
     if (t == "uniform") e.buffer.type = WGPUBufferBindingType_Uniform;
     else if (t == "read-only-storage") e.buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
     else if (t == "storage") e.buffer.type = WGPUBufferBindingType_Storage, e.visibility = WGPUShaderStage_Fragment | WGPUShaderStage_Compute;
-    else return fail("fg_layout: a binding is uniform, read-only-storage or storage, not " + t), 0;
+    else if (t == "texture-float" || t == "texture-unfilterable") {
+      e.texture.sampleType = t == "texture-float" ? WGPUTextureSampleType_Float : WGPUTextureSampleType_UnfilterableFloat;
+      e.texture.viewDimension = WGPUTextureViewDimension_2D;
+    } else if (t == "sampler-filtering") e.sampler.type = WGPUSamplerBindingType_Filtering;
+    else if (t == "sampler-nonfiltering") e.sampler.type = WGPUSamplerBindingType_NonFiltering;
+    else return fail("fg_layout: a binding is uniform, read-only-storage, storage, texture-float, texture-unfilterable, sampler-filtering or sampler-nonfiltering, not " + t), 0;
     es.push_back(e);
   }
   WGPUBindGroupLayoutDescriptor d = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
@@ -657,19 +675,31 @@ API int64_t fg_layout(int64_t g, const char* types) {
   return add(LAYOUT, g, l);
 }
 
-// A bind group of a layout: buffers (handles, in binding order)
-API int64_t fg_group(int64_t g, int64_t layout, const char* buffers) {
+// A bind group of a layout: its resources (handles of buffers, textures and samplers, in binding order)
+API int64_t fg_group(int64_t g, int64_t layout, const char* resources) {
   LOCK;
   Ctx* c = ctx(g);
   Obj* l = c ? get(g, layout, LAYOUT) : nullptr;
   if (!l) return 0;
-  std::vector<void*> bs;
-  if (!handles(g, buffers, BUF, bs, "fg_group: binding")) return 0;
   std::vector<WGPUBindGroupEntry> entries;
-  for (size_t i = 0; i < bs.size(); i++) {
-    if (!bs[i]) return fail("fg_group: binding " + std::to_string(i) + " has no buffer"), 0;
+  for (const char* p = resources ? resources : ""; *p;) {
+    while (*p == ' ') p++;
+    if (!*p) break;
+    char* end;
+    long long h = strtoll(p, &end, 10);
+    if (end == p) return fail(std::string("fg_group: \"") + resources + "\" is not a list of handles"), 0;
+    p = end;
+    std::string at = "fg_group: binding " + std::to_string(entries.size());
+    auto it = objs.find(h);
+    if (!h || it == objs.end()) return fail(at + " has no buffer, texture or sampler"), 0;
+    Obj& o = it->second;
+    if (o.g != g) return fail(at + ": it belongs to another GPU context"), 0;
     WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
-    e.binding = (uint32_t)i, e.buffer = (WGPUBuffer)bs[i], e.offset = 0, e.size = WGPU_WHOLE_SIZE;
+    e.binding = (uint32_t)entries.size();
+    if (o.kind == BUF) e.buffer = (WGPUBuffer)o.p, e.offset = 0, e.size = WGPU_WHOLE_SIZE;
+    else if (o.kind == TEX) e.textureView = ((Tex*)o.p)->v;
+    else if (o.kind == SAMPLER) e.sampler = (WGPUSampler)o.p;
+    else return fail(at + ": a " + kindName(o.kind) + " isn't a buffer, texture or sampler"), 0;
     entries.push_back(e);
   }
   WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
@@ -678,6 +708,127 @@ API int64_t fg_group(int64_t g, int64_t layout, const char* buffers) {
   if (!scoped(c, [&] { return (bg = wgpuDeviceCreateBindGroup(c->dev, &d)) != nullptr; }))
     return bg ? wgpuBindGroupRelease(bg) : void(), 0;
   return add(BIND, g, bg);
+}
+
+// ---- textures and samplers
+static bool textureFormat(const std::string& n, WGPUTextureFormat& f, uint32_t& texel) {
+  static const struct { const char* n; WGPUTextureFormat f; uint32_t texel; } formats[] = {
+      {"rgba8unorm", WGPUTextureFormat_RGBA8Unorm, 4}, {"rgba8unorm-srgb", WGPUTextureFormat_RGBA8UnormSrgb, 4},
+      {"bgra8unorm", WGPUTextureFormat_BGRA8Unorm, 4}, {"bgra8unorm-srgb", WGPUTextureFormat_BGRA8UnormSrgb, 4},
+      {"r8unorm", WGPUTextureFormat_R8Unorm, 1}, {"rg8unorm", WGPUTextureFormat_RG8Unorm, 2},
+      {"rgba16float", WGPUTextureFormat_RGBA16Float, 8}, {"r16float", WGPUTextureFormat_R16Float, 2}, {"rg16float", WGPUTextureFormat_RG16Float, 4},
+      {"r32float", WGPUTextureFormat_R32Float, 4}, {"rg32float", WGPUTextureFormat_RG32Float, 8}, {"rgba32float", WGPUTextureFormat_RGBA32Float, 16}};
+  for (auto& e : formats)
+    if (n == e.n) return f = e.f, texel = e.texel, true;
+  return fail("fg_texture: unknown format \"" + n + "\" (rgba8unorm, rgba8unorm-srgb, r8unorm, rgba16float, r32float, ...)");
+}
+// A 2D texture of w x h texels with levels mip levels: sampled, copied to and from, and drawn into
+API int64_t fg_texture(int64_t g, int w, int h, const char* format, int levels) {
+  LOCK;
+  Ctx* c = ctx(g);
+  if (!c) return 0;
+  if (w < 1 || h < 1 || w > 16384 || h > 16384) return fail("fg_texture: the size must be 1..16384 by 1..16384"), 0;
+  int most = 1;
+  while ((std::max(w, h) >> most) > 0) most++;
+  if (levels < 1 || levels > most) return fail("fg_texture: a " + std::to_string(w) + "x" + std::to_string(h) + " texture has 1 to " + std::to_string(most) + " levels, not " + std::to_string(levels)), 0;
+  Tex* t = new Tex;
+  if (!textureFormat(format ? format : "", t->format, t->texel)) return delete t, 0;
+  t->w = w, t->h = h, t->levels = levels;
+  WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
+  d.size = {(uint32_t)w, (uint32_t)h, 1}, d.format = t->format, d.mipLevelCount = levels;
+  d.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc | WGPUTextureUsage_RenderAttachment;
+  bool ok = scoped(c, [&] {
+    t->t = wgpuDeviceCreateTexture(c->dev, &d);
+    t->v = t->t ? wgpuTextureCreateView(t->t, nullptr) : nullptr;
+    return t->v != nullptr;
+  });
+  if (!ok) {
+    if (t->v) wgpuTextureViewRelease(t->v);
+    if (t->t) wgpuTextureRelease(t->t);
+    return delete t, 0;
+  }
+  return add(TEX, g, t);
+}
+static Tex* level(int64_t g, int64_t tex, int lv, uint32_t& w, uint32_t& h, const char* what) {
+  Obj* o = get(g, tex, TEX);
+  if (!o) return nullptr;
+  Tex* t = (Tex*)o->p;
+  if (lv < 0 || (uint32_t)lv >= t->levels) return fail(std::string(what) + ": level " + std::to_string(lv) + " of a texture of " + std::to_string(t->levels)), nullptr;
+  w = std::max(1u, t->w >> lv), h = std::max(1u, t->h >> lv);
+  return t;
+}
+// level lv's texels, rows top first, packed tight
+API void fg_texwrite(int64_t g, int64_t tex, int lv, const void* data, int64_t bytes) {
+  LOCK;
+  Ctx* c = ctx(g);
+  uint32_t w, h;
+  Tex* t = c ? level(g, tex, lv, w, h, "fg_texwrite") : nullptr;
+  if (!t) return;
+  uint64_t want = (uint64_t)w * h * t->texel;
+  if (!data || (uint64_t)bytes < want) return (void)fail("fg_texwrite: level " + std::to_string(lv) + " is " + std::to_string(want) + " bytes, got " + std::to_string(bytes));
+  scoped(c, [&] {
+    WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    dst.texture = t->t, dst.mipLevel = lv;
+    WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+    layout.bytesPerRow = w * t->texel, layout.rowsPerImage = h;
+    WGPUExtent3D ext{w, h, 1};
+    wgpuQueueWriteTexture(c->queue, &dst, data, want, &layout, &ext);
+    return true;
+  });
+}
+API int64_t fg_texread(int64_t g, int64_t tex, int lv, void* out, int64_t bytes) {
+  LOCK;
+  Ctx* c = ctx(g);
+  uint32_t w, h;
+  Tex* t = c ? level(g, tex, lv, w, h, "fg_texread") : nullptr;
+  if (!t) return -1;
+  uint32_t row = w * t->texel, stride = (row + 255) / 256 * 256;
+  if (!out || (uint64_t)bytes < (uint64_t)row * h) return fail("fg_texread: level " + std::to_string(lv) + " is " + std::to_string((uint64_t)row * h) + " bytes"), -1;
+  uint64_t size = (uint64_t)stride * h;
+  WGPUBuffer st = nullptr;
+  bool ok = scoped(c, [&] {
+    st = staging(c, size);
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(c->dev, nullptr);
+    WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    src.texture = t->t, src.mipLevel = lv;
+    WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+    dst.buffer = st, dst.layout.bytesPerRow = stride, dst.layout.rowsPerImage = h;
+    WGPUExtent3D ext{w, h, 1};
+    wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &ext);
+    return submit(c, enc);
+  });
+  ok = ok && mapRead(c, st, size);
+  if (ok) {
+    auto* p = (const uint8_t*)wgpuBufferGetConstMappedRange(st, 0, size);
+    if (p)
+      for (uint32_t y = 0; y < h; y++) memcpy((uint8_t*)out + (size_t)y * row, p + (size_t)y * stride, row);
+    else ok = fail("fg_texread: the mapped buffer has no memory");
+    wgpuBufferUnmap(st);
+  }
+  if (st) wgpuBufferRelease(st);
+  return ok ? (int64_t)row * h : -1;
+}
+// desc: "mag min mipmap addressU addressV lodMin lodMax": filters 0 nearest, 1 linear; addresses 0 clamp-to-edge,
+// 1 repeat, 2 mirror-repeat
+API int64_t fg_sampler(int64_t g, const char* desc) {
+  LOCK;
+  Ctx* c = ctx(g);
+  if (!c) return 0;
+  int mag, min, mip, u, v;
+  float lo, hi;
+  if (!desc || sscanf(desc, "%d %d %d %d %d %f %f", &mag, &min, &mip, &u, &v, &lo, &hi) != 7 || mag < 0 || mag > 1 || min < 0 ||
+      min > 1 || mip < 0 || mip > 1 || u < 0 || u > 2 || v < 0 || v > 2)
+    return fail(std::string("fg_sampler: \"") + (desc ? desc : "") + "\" is not mag min mipmap addressU addressV lodMin lodMax"), 0;
+  static const WGPUAddressMode modes[] = {WGPUAddressMode_ClampToEdge, WGPUAddressMode_Repeat, WGPUAddressMode_MirrorRepeat};
+  WGPUSamplerDescriptor d = WGPU_SAMPLER_DESCRIPTOR_INIT;
+  d.magFilter = mag ? WGPUFilterMode_Linear : WGPUFilterMode_Nearest, d.minFilter = min ? WGPUFilterMode_Linear : WGPUFilterMode_Nearest;
+  d.mipmapFilter = mip ? WGPUMipmapFilterMode_Linear : WGPUMipmapFilterMode_Nearest;
+  d.addressModeU = modes[u], d.addressModeV = modes[v], d.addressModeW = WGPUAddressMode_ClampToEdge;
+  d.lodMinClamp = lo, d.lodMaxClamp = hi;
+  WGPUSampler sm = nullptr;
+  if (!scoped(c, [&] { return (sm = wgpuDeviceCreateSampler(c->dev, &d)) != nullptr; }))
+    return sm ? wgpuSamplerRelease(sm) : void(), 0;
+  return add(SAMPLER, g, sm);
 }
 
 API int64_t fg_bind(int64_t g, int64_t pipeline, int64_t b0, int64_t b1, int64_t b2, int64_t b3, int64_t b4) {

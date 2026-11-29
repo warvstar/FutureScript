@@ -28,8 +28,8 @@ const note = (m) => (notes += (notes ? "\n" : "") + m);
 const message = (e) => String(e?.message ?? e).replace(/[\n ]+$/, "");
 
 // ---- the registry
-const CTX = 1, BUFFER = 2, SHADER = 3, COMPUTE = 4, RENDER = 5, BIND = 6, LAYOUT = 7;
-const kindNames = ["", "context", "buffer", "shader", "compute pipeline", "render pipeline", "bind group", "bind group layout"];
+const CTX = 1, BUFFER = 2, SHADER = 3, COMPUTE = 4, RENDER = 5, BIND = 6, LAYOUT = 7, TEXTURE = 8, SAMPLER = 9;
+const kindNames = ["", "context", "buffer", "shader", "compute pipeline", "render pipeline", "bind group", "bind group layout", "texture", "sampler"];
 const objs = new Map();  // handle -> {kind, g (its context's handle), p (the WebGPU object, or a context), size}
 let nextId = 1, windowCtx = 0;
 function add(kind, g, p, size = 0) {
@@ -51,6 +51,7 @@ function get(g, h, k, k2 = 0) {  // h must be a live k (or k2) of context g
 }
 function releaseObj(o) {
   if (o.kind == BUFFER) o.p.destroy();
+  if (o.kind == TEXTURE) o.p.t.destroy();
 }
 // "12 0 15": handles (0: none), each a live k of context g; their objects (null for none), or null and the error
 function handles(g, s, k, what) {
@@ -363,25 +364,108 @@ export async function fg_layout(g, types) {
   if (!c) return 0;
   const entries = [];
   for (const t of (types ?? "").split(" ").filter(Boolean)) {
-    if (t != "uniform" && t != "read-only-storage" && t != "storage") return fail(`fg_layout: a binding is uniform, read-only-storage or storage, not ${t}`), 0;
-    entries.push({ binding: entries.length, visibility: t == "storage" ? FRAGMENT_COMPUTE : ALL, buffer: { type: t } });
+    const e = { binding: entries.length, visibility: t == "storage" ? FRAGMENT_COMPUTE : ALL };
+    if (t == "uniform" || t == "read-only-storage" || t == "storage") e.buffer = { type: t };
+    else if (t == "texture-float" || t == "texture-unfilterable") e.texture = { sampleType: t == "texture-float" ? "float" : "unfilterable-float" };
+    else if (t == "sampler-filtering" || t == "sampler-nonfiltering") e.sampler = { type: t == "sampler-filtering" ? "filtering" : "non-filtering" };
+    else return fail(`fg_layout: a binding is uniform, read-only-storage, storage, texture-float, texture-unfilterable, sampler-filtering or sampler-nonfiltering, not ${t}`), 0;
+    entries.push(e);
   }
   let l = null;
   const ok = await scoped(c, () => void (l = c.dev.createBindGroupLayout({ entries })));
   return ok ? add(LAYOUT, g, l) : 0;
 }
 
-// A bind group of a layout: buffers (handles, in binding order)
-export async function fg_group(g, layout, buffers) {
+// A bind group of a layout: its resources (handles of buffers, textures and samplers, in binding order)
+export async function fg_group(g, layout, resources) {
   const c = ctx(g), l = c ? get(g, layout, LAYOUT) : null;
   if (!l) return 0;
-  const bs = handles(g, buffers, BUFFER, "fg_group: binding");
-  if (!bs) return 0;
-  const i = bs.indexOf(null);
-  if (i >= 0) return fail(`fg_group: binding ${i} has no buffer`), 0;
+  const entries = [];
+  for (const w of (resources ?? "").split(" ").filter(Boolean)) {
+    const h = Number(w), at = `fg_group: binding ${entries.length}`;
+    if (!Number.isInteger(h)) return fail(`fg_group: "${resources}" is not a list of handles`), 0;
+    const o = objs.get(h);
+    if (!h || !o) return fail(`${at} has no buffer, texture or sampler`), 0;
+    if (o.g != g) return fail(`${at}: it belongs to another GPU context`), 0;
+    const resource = o.kind == BUFFER ? { buffer: o.p } : o.kind == TEXTURE ? o.p.v : o.kind == SAMPLER ? o.p : null;
+    if (!resource) return fail(`${at}: a ${kindNames[o.kind]} isn't a buffer, texture or sampler`), 0;
+    entries.push({ binding: entries.length, resource });
+  }
   let bg = null;
-  const ok = await scoped(c, () => void (bg = c.dev.createBindGroup({ layout: l.p, entries: bs.map((b, i) => ({ binding: i, resource: { buffer: b } })) })));
+  const ok = await scoped(c, () => void (bg = c.dev.createBindGroup({ layout: l.p, entries })));
   return ok ? add(BIND, g, bg) : 0;
+}
+
+// ---- textures and samplers
+const TEXELS = { rgba8unorm: 4, "rgba8unorm-srgb": 4, bgra8unorm: 4, "bgra8unorm-srgb": 4, r8unorm: 1, rg8unorm: 2, rgba16float: 8,
+  r16float: 2, rg16float: 4, r32float: 4, rg32float: 8, rgba32float: 16 };
+// A 2D texture of w x h texels with levels mip levels: sampled, copied to and from, and drawn into
+export async function fg_texture(g, w, h, format, levels) {
+  const c = ctx(g);
+  if (!c) return 0;
+  if (!(w >= 1 && h >= 1 && w <= 16384 && h <= 16384)) return fail("fg_texture: the size must be 1..16384 by 1..16384"), 0;
+  const most = Math.floor(Math.log2(Math.max(w, h))) + 1;
+  if (!(levels >= 1 && levels <= most)) return fail(`fg_texture: a ${w}x${h} texture has 1 to ${most} levels, not ${levels}`), 0;
+  if (!Object.hasOwn(TEXELS, format)) return fail(`fg_texture: unknown format "${format}" (rgba8unorm, rgba8unorm-srgb, r8unorm, rgba16float, r32float, ...)`), 0;
+  let t = null;
+  const ok = await scoped(c, () => {
+    t = c.dev.createTexture({ size: [w, h], format, mipLevelCount: levels, usage: TEXTURE_BINDING | TEX_COPY_DST | TEX_COPY_SRC | RENDER_ATTACHMENT });
+  });
+  if (!ok) return t?.destroy(), 0;
+  return add(TEXTURE, g, { t, v: t.createView(), w, h, levels, texel: TEXELS[format] });
+}
+function texLevel(g, tex, lv, what) {
+  const o = get(g, tex, TEXTURE);
+  if (!o) return null;
+  if (!(lv >= 0 && lv < o.p.levels)) return fail(`${what}: level ${lv} of a texture of ${o.p.levels}`), null;
+  return { t: o.p, w: Math.max(1, o.p.w >> lv), h: Math.max(1, o.p.h >> lv) };
+}
+// level lv's texels, rows top first, packed tight
+export function fg_texwrite(g, tex, lv, data, bytes) {
+  const c = ctx(g), l = c ? texLevel(g, tex, lv, "fg_texwrite") : null;
+  if (!l) return;
+  const want = l.w * l.h * l.t.texel;
+  if (!data || bytes < want) return void fail(`fg_texwrite: level ${lv} is ${want} bytes, got ${bytes}`);
+  flush(c);  // the frame's draws so far see the texture as it was
+  later(c, () => c.queue.writeTexture({ texture: l.t.t, mipLevel: lv }, bytesAt(data, want, "fg_texwrite"), { bytesPerRow: l.w * l.t.texel, rowsPerImage: l.h }, [l.w, l.h]));
+}
+export async function fg_texread(g, tex, lv, out, bytes) {
+  const c = ctx(g), l = c ? texLevel(g, tex, lv, "fg_texread") : null;
+  if (!l) return -1;
+  const row = l.w * l.t.texel, stride = Math.ceil(row / 256) * 256, size = stride * l.h;
+  if (!out || bytes < row * l.h) return fail(`fg_texread: level ${lv} is ${row * l.h} bytes`), -1;
+  flush(c);
+  let st = null;
+  let ok = await scoped(c, () => {
+    st = staging(c, size);
+    const enc = c.dev.createCommandEncoder();
+    enc.copyTextureToBuffer({ texture: l.t.t, mipLevel: lv }, { buffer: st, bytesPerRow: stride, rowsPerImage: l.h }, [l.w, l.h]);
+    submit(c, enc);
+  });
+  ok = ok && (await mapRead(st));
+  if (ok) {
+    try {
+      const src = new Uint8Array(st.getMappedRange(0, size)), dst = new Uint8Array(memory("fg_texread"), out, row * l.h);
+      for (let y = 0; y < l.h; y++) dst.set(src.subarray(y * stride, y * stride + row), y * row);
+    } catch (e) { ok = fail("fg_texread: " + message(e)); }
+  }
+  st?.destroy();
+  return ok ? row * l.h : -1;
+}
+// desc: "mag min mipmap addressU addressV lodMin lodMax": filters 0 nearest, 1 linear; addresses 0 clamp-to-edge,
+// 1 repeat, 2 mirror-repeat
+export async function fg_sampler(g, desc) {
+  const c = ctx(g);
+  if (!c) return 0;
+  const n = (desc ?? "").split(" ").filter(Boolean).map(Number);
+  const [mag, min, mip, u, v, lo, hi] = n, f = ["nearest", "linear"], a = ["clamp-to-edge", "repeat", "mirror-repeat"];
+  if (n.length != 7 || n.some(isNaN) || !f[mag] || !f[min] || !f[mip] || !a[u] || !a[v])
+    return fail(`fg_sampler: "${desc ?? ""}" is not mag min mipmap addressU addressV lodMin lodMax`), 0;
+  let s = null;
+  const ok = await scoped(c, () => {
+    s = c.dev.createSampler({ magFilter: f[mag], minFilter: f[min], mipmapFilter: f[mip], addressModeU: a[u], addressModeV: a[v], lodMinClamp: lo, lodMaxClamp: hi });
+  });
+  return ok ? add(SAMPLER, g, s) : 0;
 }
 
 export async function fg_bind(g, pipeline, ...bs) {

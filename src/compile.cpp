@@ -721,6 +721,15 @@ struct Compiler : Gen, Namespaces {
           for (char et : {'f', 'u', 'i', 'b'}) d.alts.push_back(TY_BUF | uint64_t(et) << 8), key += "," + codeKey(d.alts.back());
           ty.code = typeIntern(key, d);
         }
+      } else if (!ty.code && (symName(prev.sym) == "texture2d" || symName(prev.sym) == "sampler") && !findGlobal(prev.sym)) {
+        // texture2d, sampler (texture2d<unfilterable>, sampler<nonfiltering>): a gpu group's texture and sampler, on the
+        // CPU an image (gpu.image's map) and a sampler's map
+        if (at('<') && !cur.nl) {
+          next();
+          if (at(T_ID)) next();
+          closeAngle();
+        }
+        ty.code = TY_MAP;
       } else if (!ty.code) {
         Tok n = topName(prev);
         Global* g = findGlobal(n.sym);

@@ -37,7 +37,7 @@ pub class Gpu {
   fn compute(o: map): Pipeline
   // begin a frame cleared to 0xRRGGBB; present() shows it (or pixels(), headless)
   fn frame(rgb: num): Frame
-  // a group of resources for a gpu fn's group type: {name: buffer, ...}, a buffer for each of its resources
+  // a group of resources for a gpu fn's group type: {name: buffer | texture | sampler, ...}, one for each of its resources
   fn group(res: map): Group
   fn init(o: map)
   // the pipeline for a gpu fn, made once: "map" (see map) or "paint" (see Frame.paint)
@@ -60,9 +60,14 @@ pub class Gpu {
   fn render(o: map): Pipeline
   // run a compute pipeline over n items: ceil(n / size) workgroups
   fn run(p: Pipeline, n: num)
+  // a sampler, from the map that is one on the CPU: {filter: "nearest" | "linear" (or mag and min apart), mipmap,
+  // address: "clamp" | "repeat" | "mirror" (or addressU and addressV apart), lodMin, lodMax}
+  fn sampler(d: map): Sampler
   fn shader(wgsl: str): num
   // a storage buffer, which a draw can also read as vertices: layout.pack(items, true), or numbers of your own
   fn storage(data: f32s | u32s | i32s | u8s): Buffer
+  // a texture: an image (gpu.image's, its texels going up), or {width, height, format, mips: its number of levels}
+  fn texture(o: map): Texture
   // a uniform buffer holding one struct of layout
   fn uniform(layout: Layout): Uniform
   // a uniform buffer holding these bytes (gpuPack(f, "G.r", value)); write() replaces them
@@ -81,6 +86,12 @@ pub class Group {
   fn free()
   fn init(g, res: map)
 }
+
+// An image: what a gpu fn's texture is on the CPU, and what g.texture uploads and Texture.image() downloads.
+// {width, height, format: "rgba8unorm" (the default) | "rgba8unorm-srgb" | "r8unorm" | "rgba16float" | "r32float" | ...,
+// data: level 0's texels (u8s, or any packed numbers: rows top first, packed tight), or levels: [each mip level's]}.
+// Without data or levels its texels are 0.
+pub fn image(o: map): map
 
 // {pos: "vec2f", color: "vec3f"}: field names in the shader's order, each an f32, vec2f, vec3f, vec4f or mat4x4f.
 // As a vertex the fields are packed tight (stride floats each); as a struct in a uniform or storage buffer they
@@ -113,6 +124,36 @@ pub class Pipeline {
   var size = 64
   fn binds(): str
   fn free()
+}
+
+// A sampler on the GPU, a group's sampler: made from the map that is the sampler on the CPU
+pub class Sampler {
+  var desc
+  var filtering = false
+  var g
+  var h = 0
+  fn free()
+  fn init(g, d: map)
+}
+
+// A texture on the GPU, a group's texture2d. Its texels go up with write() and come back with read() or image().
+pub class Texture {
+  var format = ""
+  var g
+  var h = 0
+  var height = 0
+  var levels = 1
+  var texel = 4
+  var width = 0
+  fn bytesAt(level: num): num
+  fn free()
+  // all of it, back from the GPU, as an image
+  fn image(): map
+  fn init(g, o: map)
+  // a level's texels, back from the GPU: into a new u8s, or into `into` (packed numbers of the level's size)
+  fn read(level: num, into)
+  // replace a level's texels (rows top first, packed tight)
+  fn write(data, level: num)
 }
 
 // a uniform buffer holding one struct of its layout: set({field: value, ...}) writes it

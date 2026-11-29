@@ -25,6 +25,15 @@
 //   var p = g.compute({entry: step, groups: [g.group({frame: g.uniform(F), parts: g.storage(data)})]})
 //
 // On the CPU the group is a map of the resources' values ({frame: {...}, parts: [...]}), its storage set in place.
+//
+// A group can hold textures and samplers too: a texture2d (or texture2d<unfilterable>) is g.texture(image), a sampler
+// (or sampler<nonfiltering>) g.sampler({filter: "linear", ...}). On the CPU the texture is the image itself (gpu.image)
+// and the sampler its map.
+//
+//   type Mat = {albedo: texture2d, smooth: sampler}
+//   gpu fragment fn shade(m: Mat, f: FragmentIn): vec4f { return m.albedo.sample(m.smooth, f.coord.xy / 64) }
+//   var img = gpu.image({width: 64, height: 64, format: "rgba8unorm", data: pixels})
+//   var mat = g.group({albedo: g.texture(img), smooth: g.sampler({filter: "linear", address: "repeat"})})
 
 extern gpu fn fg_error(): str
 extern gpu fn fg_open(int, int, int): long
@@ -43,6 +52,10 @@ extern gpu fn fg_draw(long, long, str, long, int)
 extern gpu fn fg_present(long)
 extern gpu fn fg_pixels(long, ptr): long
 extern gpu fn fg_release(long)
+extern gpu fn fg_texture(long, int, int, str, int): long
+extern gpu fn fg_texwrite(long, long, int, ptr, long)
+extern gpu fn fg_texread(long, long, int, ptr, long): long
+extern gpu fn fg_sampler(long, str): long
 
 fn check(h, what) {
   if h == 0 || h == -1 { throw "{what}: {fg_error()}" }
@@ -116,6 +129,130 @@ pub class Layout {
 }
 pub fn layout(spec: map): Layout { return Layout(spec) }
 
+// ---- images, textures and samplers ----
+fn texelBytes(format): num {
+  if format == "rgba8unorm" || format == "rgba8unorm-srgb" || format == "bgra8unorm" || format == "bgra8unorm-srgb" { return 4 }
+  if format == "r8unorm" { return 1 }
+  if format == "rg8unorm" || format == "r16float" { return 2 }
+  if format == "rgba16float" || format == "rg32float" { return 8 }
+  if format == "rg16float" || format == "r32float" { return 4 }
+  if format == "rgba32float" { return 16 }
+  throw "gpu: an image's format is rgba8unorm, rgba8unorm-srgb, bgra8unorm, bgra8unorm-srgb, r8unorm, rg8unorm, rgba16float, r16float, rg16float, r32float, rg32float or rgba32float, not {format}"
+}
+fn levelSize(n: num, level: num): num {
+  var s = n
+  for i in 0..level { s = s > 1 ? int(s / 2) : 1 }
+  return s
+}
+// An image: what a gpu fn's texture is on the CPU, and what g.texture uploads and Texture.image() downloads.
+// {width, height, format: "rgba8unorm" (the default) | "rgba8unorm-srgb" | "r8unorm" | "rgba16float" | "r32float" | ...,
+// data: level 0's texels (u8s, or any packed numbers: rows top first, packed tight), or levels: [each mip level's]}.
+// Without data or levels its texels are 0.
+pub fn image(o: map): map {
+  var w = o.width
+  var h = o.height
+  if typeOf(w) != "number" || typeOf(h) != "number" || w < 1 || h < 1 || w != int(w) || h != int(h) { throw "gpu.image(): width and height are whole numbers from 1, got {w} by {h}" }
+  var format = o.format || "rgba8unorm"
+  var texel = texelBytes(format)
+  var levels = o.levels
+  if levels == nil { levels = [o.data == nil ? u8s(w * h * texel) : o.data] }
+  else if o.data != nil { throw "gpu.image(): data is level 0, levels all of them: give one" }
+  if typeOf(levels) != "list" || levels.len() == 0 { throw "gpu.image(): levels is a list of each mip level's texels" }
+  for l in 0..levels.len() {
+    var want = levelSize(w, l) * levelSize(h, l) * texel
+    var got = -1
+    try { got = levels[l].bytes() } catch e { }
+    if got < want { throw "gpu.image(): level {l} of a {w}x{h} {format} image is {want} bytes, got {got < 0 ? typeOf(levels[l]) : "{got}"}" }
+  }
+  return {width: w, height: h, format: format, levels: levels}
+}
+
+// A texture on the GPU, a group's texture2d. Its texels go up with write() and come back with read() or image().
+pub class Texture {
+  var g
+  var h = 0
+  var width = 0
+  var height = 0
+  var format = ""
+  var levels = 1
+  var texel = 4
+  fn init(g, o: map) {
+    self.g = g
+    var img = o.levels != nil || o.data != nil ? image(o) : nil
+    self.width = o.width
+    self.height = o.height
+    self.format = o.format || "rgba8unorm"
+    self.texel = texelBytes(self.format)
+    self.levels = img != nil ? img.levels.len() : o.mips || 1
+    self.h = check(fg_texture(g.h, self.width, self.height, self.format, self.levels), "gpu texture")
+    if img != nil { for l in 0..self.levels { self.write(img.levels[l], l) } }
+  }
+  fn bytesAt(level: num): num { return levelSize(self.width, level) * levelSize(self.height, level) * self.texel }
+  // replace a level's texels (rows top first, packed tight)
+  fn write(data, level: num) {
+    if level < 0 || level >= self.levels { throw "gpu texture write(): level {level} of a texture of {self.levels}" }
+    var bytes = data.bytes()
+    if bytes < self.bytesAt(level) { throw "gpu texture write(): level {level} is {self.bytesAt(level)} bytes, got {bytes}" }
+    fg_texwrite(self.g.h, self.h, level, data, bytes)
+    checked("gpu texture write")
+  }
+  // a level's texels, back from the GPU: into a new u8s, or into `into` (packed numbers of the level's size)
+  fn read(level: num, into) {
+    if level < 0 || level >= self.levels { throw "gpu texture read(): level {level} of a texture of {self.levels}" }
+    var out = into == nil ? u8s(self.bytesAt(level)) : into
+    if out.bytes() != self.bytesAt(level) { throw "gpu texture read(): level {level} is {self.bytesAt(level)} bytes, into {out.bytes()}" }
+    check(fg_texread(self.g.h, self.h, level, out, out.bytes()), "gpu texture read")
+    return out
+  }
+  // all of it, back from the GPU, as an image
+  fn image(): map {
+    var levels = []
+    for l in 0..self.levels { levels.push(self.read(l, nil)) }
+    return {width: self.width, height: self.height, format: self.format, levels: levels}
+  }
+  fn free() { if self.h != 0 { fg_release(self.h) self.h = 0 } }
+}
+
+fn samplerStr(d: map, k: str, dflt: str): str {
+  var x = d[k]
+  if x == nil { return dflt }
+  if typeOf(x) != "string" { throw "gpu sampler: {k} is a string, got {typeOf(x)}" }
+  return x
+}
+fn samplerFilter(d: map, k: str, dflt: str): num {
+  var x = samplerStr(d, k, dflt)
+  if x != "nearest" && x != "linear" { throw "gpu sampler: {k} is \"nearest\" or \"linear\", not \"{x}\"" }
+  return x == "linear" ? 1 : 0
+}
+fn samplerAddress(d: map, k: str, dflt: str): num {
+  var x = samplerStr(d, k, dflt)
+  if x == "clamp" || x == "clamp-to-edge" { return 0 }
+  if x == "repeat" { return 1 }
+  if x == "mirror" || x == "mirror-repeat" { return 2 }
+  throw "gpu sampler: {k} is \"clamp\", \"repeat\" or \"mirror\", not \"{x}\""
+}
+// A sampler on the GPU, a group's sampler: made from the map that is the sampler on the CPU
+pub class Sampler {
+  var g
+  var h = 0
+  var desc
+  var filtering = false  // whether it filters (any linear filter): a sampler<nonfiltering> can't
+  fn init(g, d: map) {
+    self.g = g
+    self.desc = d
+    var all = samplerFilter(d, "filter", "nearest") == 1 ? "linear" : "nearest"
+    var mag = samplerFilter(d, "mag", all)
+    var min = samplerFilter(d, "min", all)
+    var mip = samplerFilter(d, "mipmap", "nearest")
+    var a = samplerStr(d, "address", "clamp")
+    self.filtering = mag + min + mip > 0
+    var lo = d.lodMin == nil ? 0 : d.lodMin
+    var hi = d.lodMax == nil ? 32 : d.lodMax
+    self.h = check(fg_sampler(g.h, "{mag} {min} {mip} {samplerAddress(d, "addressU", a)} {samplerAddress(d, "addressV", a)} {lo} {hi}"), "gpu sampler")
+  }
+  fn free() { if self.h != 0 { fg_release(self.h) self.h = 0 } }
+}
+
 // ---- buffers, pipelines, frames ----
 pub class Buffer {
   var g
@@ -166,10 +303,19 @@ pub class Group {
     var key = "{l.h} {l.names.join(" ")}"  // (two groups' layouts may be one, their resources in other orders)
     if !self.binds.has(key) {
       var hs = ""
-      for n in l.names {
+      for i in 0..l.names.len() {
+        var n = l.names[i]
         if !self.res.has(n) { throw "gpu: a group for {l.name} needs {l.names.join(", ")}, and this has no {n}" }
-        if !isa(self.res[n], Buffer) && !isa(self.res[n], Uniform) { throw "gpu: a group's {n} is a gpu buffer (g.uniform, g.storage), got {typeOf(self.res[n])}" }
-        hs += (hs == "" ? "" : " ") + "{self.res[n].h}"
+        var r = self.res[n]
+        var t = l.types[i]
+        if t.slice(0, 7) == "texture" {
+          if !isa(r, Texture) { throw "gpu: a group's {n} is a texture (g.texture), got {typeOf(r)}" }
+          if t == "texture-float" && r.format.has("32float") { throw "gpu: a group's {n} is a texture2d, which filters, and a {r.format} texture can't: texture2d<unfilterable>" }
+        } else if t.slice(0, 7) == "sampler" {
+          if !isa(r, Sampler) { throw "gpu: a group's {n} is a sampler (g.sampler), got {typeOf(r)}" }
+          if t == "sampler-nonfiltering" && r.filtering { throw "gpu: a group's {n} is a sampler<nonfiltering>, and this one has a linear filter" }
+        } else if !isa(r, Buffer) && !isa(r, Uniform) { throw "gpu: a group's {n} is a gpu buffer (g.uniform, g.storage), got {typeOf(r)}" }
+        hs += (hs == "" ? "" : " ") + "{r.h}"
       }
       if self.res.len() != l.names.len() {
         for n in self.res {
@@ -261,8 +407,13 @@ pub class Gpu {
   fn vertices(data: f32s | u32s | i32s | u8s): Buffer { return Buffer(self, data, 1) }
   // a storage buffer, which a draw can also read as vertices: layout.pack(items, true), or numbers of your own
   fn storage(data: f32s | u32s | i32s | u8s): Buffer { return Buffer(self, data, 9) }
-  // a group of resources for a gpu fn's group type: {name: buffer, ...}, a buffer for each of its resources
+  // a group of resources for a gpu fn's group type: {name: buffer | texture | sampler, ...}, one for each of its resources
   fn group(res: map): Group { return Group(self, res) }
+  // a texture: an image (gpu.image's, its texels going up), or {width, height, format, mips: its number of levels}
+  fn texture(o: map): Texture { return Texture(self, o) }
+  // a sampler, from the map that is one on the CPU: {filter: "nearest" | "linear" (or mag and min apart), mipmap,
+  // address: "clamp" | "repeat" | "mirror" (or addressU and addressV apart), lodMin, lodMax}
+  fn sampler(d: map): Sampler { return Sampler(self, d) }
   // the layouts of a shader's groups (wgsl(f).groups): "" for none, and p's layouts
   fn layoutsOf(p: Pipeline, groups: list): str {
     if groups.len() == 0 { return "" }
@@ -276,7 +427,7 @@ pub class Gpu {
         names.push(r.name)
       }
       if !self.layouts.has(types) { self.layouts[types] = check(fg_layout(self.h, types), "gpu layout of {gr.name}") }
-      p.layouts.push({name: gr.name, names: names, h: self.layouts[types]})
+      p.layouts.push({name: gr.name, names: names, types: types.split(" "), h: self.layouts[types]})
       hs += (hs == "" ? "" : " ") + "{self.layouts[types]}"
     }
     return hs

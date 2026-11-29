@@ -46,6 +46,41 @@ W toU32(float f) {  // WGSL's u32(f): toward zero, within 0 .. the largest f32 b
   return (W)f;
 }
 
+// ---- textures on the CPU: an image (gpu.image's map: width, height, format, levels, each level's bytes) and a sampler
+// (a map of WebGPU's sampler fields), read and filtered as WebGPU says (textures.md) ----
+enum Fmt { RGBA8, RGBA8_SRGB, BGRA8, BGRA8_SRGB, R8, RG8, RGBA16F, R16F, RG16F, R32F, RG32F, RGBA32F };
+struct FmtInfo { const char* name; int bytes; };
+const FmtInfo FORMATS[] = {{"rgba8unorm", 4}, {"rgba8unorm-srgb", 4}, {"bgra8unorm", 4}, {"bgra8unorm-srgb", 4}, {"r8unorm", 1},
+                           {"rg8unorm", 2}, {"rgba16float", 8}, {"r16float", 2}, {"rg16float", 4}, {"r32float", 4}, {"rg32float", 8}, {"rgba32float", 16}};
+struct Image {
+  int w = 0, h = 0, fmt = RGBA8, texel = 4;
+  std::vector<const uint8_t*> levels;
+  int width(int l) const { return std::max(1, w >> l); }
+  int height(int l) const { return std::max(1, h >> l); }
+};
+float half(uint16_t x) {  // a float16, widened exactly
+  int e = (x >> 10) & 31, m = x & 1023;
+  float v = e == 0 ? std::ldexp((float)m, -24) : e == 31 ? (m ? NAN : INFINITY) : std::ldexp((float)(m | 1024), e - 25);
+  return x & 0x8000 ? -v : v;
+}
+float srgb(int c) {  // an sRGB byte, decoded to linear
+  static float table[256];
+  static bool made = false;
+  if (!made) {
+    for (int i = 0; i < 256; i++) {
+      double v = i / 255.0;
+      table[i] = (float)(v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4));
+    }
+    made = true;
+  }
+  return table[c];
+}
+struct Sampler {
+  bool magLinear = false, minLinear = false, mipLinear = false;
+  int address[2] = {0, 0};  // 0 clamp-to-edge, 1 repeat, 2 mirror-repeat
+  float lodMin = 0, lodMax = 32;
+};
+
 struct Run;
 void wordsOf(const Unit& u, Run& r, V v, int t, W* out, const std::string& what);
 V valueOf(const Unit& u, Run& r, int t, const W* w);
@@ -619,14 +654,12 @@ struct Run {
       return;
     }
     if (isDerivative(n.a)) {
-      eval(kid(n, 0), out);
-      if (lane < 0) { memset(out, 0, 4 * k); return; }
-      size_t i = trace->nodes.size();
-      trace->nodes.push_back(int(&n - u.nodes.data())), trace->args.emplace_back(out, out + k);
-      if (i < known->size()) memcpy(out, (*known)[i][lane].data(), 4 * k);
-      else memset(out, 0, 4 * k), discarded = true;  // not known yet: what follows can't be, so this run stops here
+      W a[4];
+      eval(kid(n, 0), a);
+      derivative(n, a, k, out, k);
       return;
     }
+    if (isTextureOp(n.a)) return texture(n, out);
     if (n.a == B_UNPACK) {
       W x = evalU(kid(n, 0));
       for (int i = 0; i < 4; i++) out[i] = B((float)((x >> (8 * i)) & 255) / 255.0f);
@@ -662,6 +695,169 @@ struct Run {
         default: out[i] = B(math1(n.a, x));
       }
     }
+  }
+
+  // ---- textures ----
+  V field(V m, const char* name) {
+    V f;
+    bool method = false;
+    return fieldOf(m, intern(name), &f, &method) && !method ? f : NIL;
+  }
+  Image image(const Node& t) {  // t: a group's texture
+    V v = resource(t);
+    std::string w = what(t);
+    if (!is(v, K::Map)) ERR("@argument %s is a texture: on the CPU an image (gpu.image({width, height, format, data})), got %s", w.c_str(), typeName(v));
+    Image im;
+    V wv = field(v, "width"), hv = field(v, "height"), fv = field(v, "format"), lv = field(v, "levels");
+    if (!isNum(wv) || !isNum(hv) || num(wv) < 1 || num(hv) < 1) ERR("@argument %s: an image has a width and a height (whole numbers from 1)", w.c_str());
+    im.w = (int)num(wv), im.h = (int)num(hv);
+    std::string f = is(fv, K::Str) ? toStr(fv) : "";
+    im.fmt = -1;
+    for (int i = 0; i < (int)(sizeof FORMATS / sizeof *FORMATS); i++) if (f == FORMATS[i].name) im.fmt = i, im.texel = FORMATS[i].bytes;
+    if (im.fmt < 0) ERR("@argument %s: an image's format is rgba8unorm, rgba8unorm-srgb, bgra8unorm, r8unorm, rg8unorm, rgba16float, r32float, rgba32float, ..., got %s", w.c_str(), toStr(fv, true).c_str());
+    if (!is(lv, K::List) || !as<List>(lv)->size()) ERR("@argument %s: an image has levels, a list of each mip level's bytes", w.c_str());
+    for (size_t l = 0; l < as<List>(lv)->size(); l++) {
+      V b = as<List>(lv)->v()[l];
+      size_t want = (size_t)im.width((int)l) * im.height((int)l) * im.texel;
+      if (!is(b, K::Buf) || bufLive(b)->n * bufElem(bufLive(b)->et) < want)
+        ERR("@argument %s: level %ld of a %dx%d %s image is %ld bytes", w.c_str(), (long)l, im.w, im.h, FORMATS[im.fmt].name, (long)want);
+      im.levels.push_back(bufLive(b)->p);
+    }
+    return im;
+  }
+  Sampler sampler(const Node& s) {
+    V v = resource(s);
+    std::string w = what(s);
+    if (!is(v, K::Map)) ERR("@argument %s is a sampler: on the CPU a map of its fields ({filter: \"linear\", address: \"repeat\", ...}), got %s", w.c_str(), typeName(v));
+    Sampler sm;
+    auto str = [&](const char* k, const char* d) {
+      V x = field(v, k);
+      if (x == NIL) return std::string(d);
+      if (!is(x, K::Str)) ERR("@argument %s.%s is a string, got %s", w.c_str(), k, typeName(x));
+      return toStr(x);
+    };
+    auto filter = [&](const char* k, const char* d) {
+      std::string x = str(k, d);
+      if (x != "nearest" && x != "linear") ERR("@argument %s.%s is \"nearest\" or \"linear\", not \"%s\"", w.c_str(), k, x.c_str());
+      return x == "linear";
+    };
+    auto address = [&](const char* k, const char* d) {
+      std::string x = str(k, d);
+      if (x == "clamp" || x == "clamp-to-edge") return 0;
+      if (x == "repeat") return 1;
+      if (x == "mirror" || x == "mirror-repeat") return 2;
+      ERR("@argument %s.%s is \"clamp\", \"repeat\" or \"mirror\", not \"%s\"", w.c_str(), k, x.c_str());
+    };
+    std::string all = filter("filter", "nearest") ? "linear" : "nearest";
+    sm.magLinear = filter("mag", all.c_str()), sm.minLinear = filter("min", all.c_str()), sm.mipLinear = filter("mipmap", "nearest");
+    std::string a = str("address", "clamp");
+    sm.address[0] = address("addressU", a.c_str()), sm.address[1] = address("addressV", a.c_str());
+    V lo = field(v, "lodMin"), hi = field(v, "lodMax");
+    if (lo != NIL) sm.lodMin = (float)num(lo);
+    if (hi != NIL) sm.lodMax = (float)num(hi);
+    return sm;
+  }
+  static void texel(const Image& im, int l, int x, int y, float* o) {  // decoded, missing channels 0 (alpha 1)
+    const uint8_t* p = im.levels[l] + ((size_t)y * im.width(l) + x) * im.texel;
+    o[0] = o[1] = o[2] = 0, o[3] = 1;
+    switch (im.fmt) {
+      case RGBA8: case BGRA8: for (int i = 0; i < 4; i++) o[i] = (float)p[i] / 255.0f; break;
+      case RGBA8_SRGB: case BGRA8_SRGB: for (int i = 0; i < 3; i++) o[i] = srgb(p[i]); o[3] = (float)p[3] / 255.0f; break;
+      case R8: o[0] = (float)p[0] / 255.0f; break;
+      case RG8: o[0] = (float)p[0] / 255.0f, o[1] = (float)p[1] / 255.0f; break;
+      case RGBA16F: case R16F: case RG16F: {
+        int n = im.fmt == RGBA16F ? 4 : im.fmt == RG16F ? 2 : 1;
+        for (int i = 0; i < n; i++) { uint16_t hx; memcpy(&hx, p + 2 * i, 2); o[i] = half(hx); }
+        break;
+      }
+      default: {
+        int n = im.fmt == RGBA32F ? 4 : im.fmt == RG32F ? 2 : 1;
+        memcpy(o, p, 4 * n);
+      }
+    }
+    if (im.fmt == BGRA8 || im.fmt == BGRA8_SRGB) std::swap(o[0], o[2]);
+  }
+  static int wrap(int mode, int i, int n) {
+    if (mode == 1) return ((i % n) + n) % n;
+    if (mode == 2) {
+      int t = ((i % (2 * n)) + 2 * n) % (2 * n);
+      return t >= n ? 2 * n - 1 - t : t;
+    }
+    return std::min(std::max(i, 0), n - 1);
+  }
+  static void filtered(const Image& im, const Sampler& s, int l, bool linear, float u, float v, float* o) {
+    int w = im.width(l), h = im.height(l);
+    if (!linear) return texel(im, l, wrap(s.address[0], (int)std::floor(u * (float)w), w), wrap(s.address[1], (int)std::floor(v * (float)h), h), o);
+    float x = u * (float)w - 0.5f, y = v * (float)h - 0.5f;
+    float fx = std::floor(x), fy = std::floor(y), a = x - fx, b = y - fy;
+    int x0 = wrap(s.address[0], (int)fx, w), x1 = wrap(s.address[0], (int)fx + 1, w);
+    int y0 = wrap(s.address[1], (int)fy, h), y1 = wrap(s.address[1], (int)fy + 1, h);
+    float t00[4], t10[4], t01[4], t11[4];
+    texel(im, l, x0, y0, t00), texel(im, l, x1, y0, t10), texel(im, l, x0, y1, t01), texel(im, l, x1, y1, t11);
+    for (int i = 0; i < 4; i++) o[i] = (1 - a) * (1 - b) * t00[i] + a * (1 - b) * t10[i] + (1 - a) * b * t01[i] + a * b * t11[i];
+  }
+  // at level of detail lambda (log2 of texels per pixel): the mag filter at or below 0, else the min filter, on the
+  // nearest level (half rounding down) or between the two around it
+  static void sampled(const Image& im, const Sampler& s, float u, float v, float lambda, float* o) {
+    lambda = std::fmin(std::fmax(lambda, s.lodMin), s.lodMax);
+    bool linear = lambda <= 0 ? s.magLinear : s.minLinear;
+    float q = (float)(im.levels.size() - 1), d = std::fmin(std::fmax(lambda, 0.0f), q);
+    if (!s.mipLinear) return filtered(im, s, d <= 0.5f ? 0 : (int)std::ceil(d + 0.5f) - 1, linear, u, v, o);
+    int lo = (int)std::floor(d), hi = std::min(lo + 1, (int)q);
+    float t = d - (float)lo, a[4], b[4];
+    filtered(im, s, lo, linear, u, v, a), filtered(im, s, hi, linear, u, v, b);
+    for (int i = 0; i < 4; i++) o[i] = a[i] * (1 - t) + b[i] * t;
+  }
+  static float lod(const Image& im, float dux, float dvx, float duy, float dvy) {  // from uv's change across and down
+    float w = (float)im.w, h = (float)im.h;
+    float x = std::sqrt(dux * w * dux * w + dvx * h * dvx * h), y = std::sqrt(duy * w * duy * w + dvy * h * dvy * h);
+    return std::log2(std::fmax(x, y));
+  }
+  void texture(const Node& n, W* out) {
+    const Node& t = at(kid(n, 0));
+    Image im = image(t);
+    auto u32At = [&](int i) { return evalU(kid(n, i)); };
+    if (n.a == B_TLEVELS) { *out = (W)im.levels.size(); return; }
+    if (n.a == B_TSIZE) {
+      W l = u32At(1);
+      if (l >= im.levels.size()) fail(n, "level %ld of a texture of %ld", (long)l, (long)im.levels.size());
+      *out = (W)(n.b ? im.height((int)l) : im.width((int)l));
+      return;
+    }
+    float o[4];
+    if (n.a == B_TLOAD) {
+      W x = u32At(1), y = u32At(2), l = u32At(3);
+      if (l >= im.levels.size()) fail(n, "level %ld of a texture of %ld", (long)l, (long)im.levels.size());
+      if (x >= (W)im.width((int)l) || y >= (W)im.height((int)l)) fail(n, "texel (%ld, %ld) of a texture whose level is smaller", (long)x, (long)y);
+      texel(im, (int)l, (int)x, (int)y, o);
+    } else {
+      Sampler s = sampler(at(kid(n, 1)));
+      W uv[2];
+      eval(kid(n, 2), uv);
+      float lambda = 0;
+      if (n.a == B_TSAMPLE_LEVEL) lambda = evalF(kid(n, 3));
+      else if (n.a == B_TSAMPLE_GRAD) {
+        W dx[2], dy[2];
+        eval(kid(n, 3), dx), eval(kid(n, 4), dy);
+        lambda = lod(im, F(dx[0]), F(dx[1]), F(dy[0]), F(dy[1]));
+      } else {  // its quad's derivatives of uv (a pixel alone has none: level 0)
+        W d[4] = {0, 0, 0, 0};
+        if (!derivative(n, uv, 2, d, 4)) { memset(out, 0, 16); return; }
+        lambda = lod(im, F(d[0]), F(d[1]), F(d[2]), F(d[3])) + (n.a == B_TSAMPLE_BIAS ? evalF(kid(n, 3)) : 0.0f);
+      }
+      sampled(im, s, F(uv[0]), F(uv[1]), lambda, o);
+    }
+    for (int i = 0; i < 4; i++) out[i] = B(o[i]);
+  }
+  // In a quad's lane, a derivative's arguments (k words) noted in the trace, and its result (m words) if known: false if
+  // not yet (the run stops here). A pixel alone: zeros.
+  bool derivative(const Node& n, const W* args, int k, W* out, int m) {
+    if (lane < 0) { memset(out, 0, 4 * m); return true; }
+    size_t i = trace->nodes.size();
+    trace->nodes.push_back(int(&n - u.nodes.data())), trace->args.emplace_back(args, args + k);
+    if (i < known->size()) { memcpy(out, (*known)[i][lane].data(), 4 * m); return true; }
+    memset(out, 0, 4 * m), discarded = true;  // not known yet: what follows can't be, so this run stops here
+    return false;
   }
 
   // ---- statements ----
@@ -944,9 +1140,16 @@ V n_gpuQuad(V f, V lanes) {
       return F(traces[b].args[i][c]) - F(traces[a].args[i][c]);
     };
     std::array<std::vector<W>, 4> got;
-    for (int l = 0; l < 4; l++)
+    for (int l = 0; l < 4; l++) {
+      if (implicitLod(op)) {  // a texture's sample: uv's change across, then down (fine)
+        how = 1;
+        for (int c = 0; c < k; c++) got[l].push_back(B(d(l, c, false)));
+        for (int c = 0; c < k; c++) got[l].push_back(B(d(l, c, true)));
+        continue;
+      }
       for (int c = 0; c < k; c++)
         got[l].push_back(B(op == B_DPDX ? d(l, c, false) : op == B_DPDY ? d(l, c, true) : std::fabs(d(l, c, false)) + std::fabs(d(l, c, true))));
+    }
     known.push_back(got);
   }
 }

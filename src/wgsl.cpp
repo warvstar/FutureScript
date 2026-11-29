@@ -67,7 +67,7 @@ std::string intLit(double n, int ty) { return ty == I32 ? i32Lit(n) : u32Lit(n);
 // fut's % takes the sign of the divisor; WGSL's on i32s, the dividend's
 const char* const IMOD = "fn fut_imod(a: i32, b: i32) -> i32 {\n  let r = a % b;\n  return select(r, r + b, r != 0i && ((r < 0i) != (b < 0i)));\n}\n";
 
-const char* const TY_NAMES[] = {"f32", "u32", "bool", "vec2f", "vec3f", "vec4f", "mat2x2f", "mat3x3f", "mat4x4f", "f32", "a table", "nothing", "i32"};
+const char* const TY_NAMES[] = {"f32", "u32", "bool", "vec2f", "vec3f", "vec4f", "mat2x2f", "mat3x3f", "mat4x4f", "f32", "a table", "nothing", "i32", "texture_2d<f32>", "sampler"};
 
 // A gpu var as its translation reads it: its place among the unit's tables, and its shape (no dims: a number).
 struct TableRef { std::string name; int index = 0, elem = F32; std::vector<uint32_t> dims; };
@@ -385,6 +385,7 @@ struct Tr {
       if (ty == TABLE) fail(vt, e.tab->name + " is a table: a local holds one of its numbers (" + e.tab->name + "[i])");
       if (ty == VOID) fail(vt, "this gpu fn returns nothing: a var needs a value");
       if (isGroup(ty)) fail(vt, groupUse(ty));
+      if (isResource(ty)) fail(vt, resourceUse(e.x));
       int v = to(e, ty, vt);
       int sl = slot(s, ty);
       scopes.back().push_back({s, ty, typed, sl});
@@ -563,6 +564,12 @@ struct Tr {
   }
   void pureIndex(int x, const Tok& t) {  // an assignment's place is found once, as WGSL's is: no calls in finding it
     if (calls(x)) fail(t, "an assignment's index calls no gpu fn (it may set storage, and the place is found once): put it in a var first (var i = f(...))");
+  }
+  std::string resourceUse(int x) {
+    const Node& n = sh.u.nodes[x];
+    std::string what = n.op == FIELD ? n.s : "it";
+    return n.ty == TEXTURE ? what + " is a texture: a gpu fn reads it with its methods (" + what + ".sample(s, uv), " + what + ".load(x, y, level), ...), and doesn't copy it"
+                           : what + " is a sampler: a texture's sample methods take it (t.sample(" + what + ", uv)), and nothing else does";
   }
   std::string groupUse(int t) {
     return tyName(t) + " is a group of resources: a gpu fn reads them (g.name) and passes the group on, and doesn't copy it";
@@ -832,6 +839,11 @@ struct Tr {
         v = {mk(FIELD, ty, {v.x}, (int)i, 0, 0.0, n), ty};
         continue;
       }
+      if (v.t == TEXTURE) {
+        v = textureCall(v, f, n);
+        continue;
+      }
+      if (v.t == SAMPLER) fail(f, resourceUse(v.x));
       if (isArray(v.t)) {
         const Array& ar = sh.u.arrays[v.t - ARRAY];
         if (n != "len" || !at('(') || cur.nl) fail(f, "a gpu fn's list has len(), and elements by index (a[i]), not ." + n);
@@ -883,6 +895,39 @@ struct Tr {
       fail(t, a + " is a list: a gpu fn reads " + (sh.u.nodes[v.x].op == FIELD ? "and sets " : "") + "its elements (" + a + "[i]) and its len(), and doesn't copy, pass or return it");
     }
     return v;
+  }
+  // t.name(...), a texture's method: what it reads (textures.md)
+  E textureCall(const E& t, const Tok& f, const std::string& n) {
+    static const char* const names[] = {"sample", "sampleLevel", "sampleBias", "sampleGrad", "load", "width", "height", "levels"};
+    int m = 0;
+    while (m < 8 && n != names[m]) m++;
+    if (m == 8 || !at('(') || cur.nl)
+      fail(f, "a texture's methods are sample(s, uv), sampleLevel(s, uv, level), sampleBias(s, uv, bias), sampleGrad(s, uv, ddx, ddy), load(x, y, level), width(level), height(level) and levels(), not " + n);
+    next();
+    auto a = args();
+    static const size_t want[] = {2, 3, 3, 4, 3, 1, 1, 0};
+    arity(f, n, a.size(), want[m]);
+    if ((m == 0 || m == 2) && (sh.stage == GPU_VERTEX || sh.stage == GPU_COMPUTE))
+      fail(f, n + "() picks its level from neighbouring pixels, which only a fragment has: use sampleLevel(s, uv, 0)");
+    std::vector<int> xs{t.x};
+    if (m < 4) {
+      if (a[0].first.t != SAMPLER) fail(a[0].second, n + "() takes a sampler first (a group's), got " + tyName(a[0].first.t));
+      xs.push_back(a[0].first.x);
+      for (size_t i = 1; i < a.size(); i++) {
+        auto& [e, at] = a[i];
+        bool vec = i == 1 || m == 3;
+        if (vec && e.t != V2) fail(at, n + "()'s " + (i == 1 ? "uv" : i == 2 ? "ddx" : "ddy") + " is a vec2f, got " + tyName(e.t));
+        if (!vec) num(e, at);
+        xs.push_back(vec ? e.x : to(e, F32, at));
+      }
+      static const Builtin ops[] = {B_TSAMPLE, B_TSAMPLE_LEVEL, B_TSAMPLE_BIAS, B_TSAMPLE_GRAD};
+      static const char* const wgsl[] = {"textureSample", "textureSampleLevel", "textureSampleBias", "textureSampleGrad"};
+      return {sh.node(BUILTIN, V4, xs, ln(), ops[m], 0, 0, wgsl[m]), V4};
+    }
+    for (auto& [e, at] : a) num(e, at), xs.push_back(to(e, U32, at));
+    if (m == 4) return {sh.node(BUILTIN, V4, xs, ln(), B_TLOAD, 0, 0, "textureLoad"), V4};
+    if (m == 7) return {sh.node(BUILTIN, U32, xs, ln(), B_TLEVELS, 0, 0, "textureNumLevels"), U32};
+    return {sh.node(BUILTIN, U32, xs, ln(), B_TSIZE, m - 5, 0, "textureDimensions"), U32};
   }
   // A call of a gpu fn (k), past its '('. n: its name as written.
   E callGpu(Key k, const Tok& t, const std::string& n) {
@@ -1235,10 +1280,32 @@ struct Tr {
       int s = ident();
       for (auto& [n, _] : st.fields) if (n == symName(s)) fail(f, symName(s) + " is listed twice");
       expect(':');
-      bool res = at(T_ID) && (symName(cur.sym) == "uniform" || symName(cur.sym) == "storage") && peek().t == '<';
+      bool image = at(T_ID) && (symName(cur.sym) == "texture2d" || symName(cur.sym) == "sampler");
+      bool res = image || (at(T_ID) && (symName(cur.sym) == "uniform" || symName(cur.sym) == "storage") && peek().t == '<');
       if (st.fields.empty()) first = f;
       else if (res != !group.bindings.empty())
-        fail(res ? f : first, "a type is a struct of values or a group of resources (uniform<T>, storage<T>): " + st.name + " has both");
+        fail(res ? f : first, "a type is a struct of values or a group of resources (uniform<T>, storage<T>, texture2d, sampler): " + st.name + " has both");
+      if (image) {  // texture2d, texture2d<unfilterable>; sampler, sampler<nonfiltering>
+        Binding b;
+        bool tex = symName(cur.sym) == "texture2d";
+        next();
+        b.name = symName(s), b.ty = tex ? TEXTURE : SAMPLER, b.space = tex ? TEX_FLOAT : SAMPLER_FILTERING;
+        if (at('<') && !cur.nl) {
+          next();
+          Tok kt = cur;
+          std::string k = at(T_ID) ? symName(cur.sym) : "";
+          if (tex && k == "unfilterable") b.space = TEX_UNFILTERABLE;
+          else if (!tex && k == "nonfiltering") b.space = SAMPLER_NONFILTERING;
+          else fail(kt, tex ? "a texture2d is filterable, or texture2d<unfilterable> (read with load() or a nonfiltering sampler)" : "a sampler filters, or is sampler<nonfiltering>");
+          next();
+          closeAngle();
+        }
+        b.id = st.name + "_" + b.name;
+        group.bindings.push_back(b);
+        st.fields.push_back({b.name, b.ty});
+        accept(',');
+        continue;
+      }
       if (res) {
         bool storage = symName(cur.sym) == "storage";
         next(), next();
@@ -1445,6 +1512,8 @@ struct Wgsl {
       }
       case BUILTIN:
         if (n.a == B_LENGTH) return "arrayLength(&" + k(0) + ")";
+        if (n.a == B_TLOAD) return "textureLoad(" + k(0) + ", vec2u(" + k(1) + ", " + k(2) + "), " + k(3) + ")";
+        if (n.a == B_TSIZE) return "textureDimensions(" + k(0) + ", " + k(1) + ")." + (n.b ? "y" : "x");
         return n.s + "(" + list(n) + ")";
       case STRUCT_: return u.structs[n.a].name + "(" + list(n) + ")";
       case ARRAY_: return ty(n.ty) + "(" + list(n) + ")";
@@ -1706,8 +1775,8 @@ std::string bindGroups(const std::vector<const Unit*>& us, std::vector<Bound>& o
         err = out[gi].name + "." + r.name + ": " + r.setter + " sets it, and " + r.vertex + ", a vertex fn, reads it: a vertex fn reads only storage nothing in its pipeline sets (WebGPU's rule)";
         return "";
       }
-      s += "@group(" + std::to_string(gi) + ") @binding(" + std::to_string(bi) + ") var<" +
-           (r.space == UNIFORM ? "uniform" : r.written ? "storage, read_write" : "storage, read") + "> " + r.id + ": " + r.type + ";\n";
+      std::string space = r.space == UNIFORM ? "<uniform>" : r.space == STORAGE ? r.written ? "<storage, read_write>" : "<storage, read>" : "";
+      s += "@group(" + std::to_string(gi) + ") @binding(" + std::to_string(bi) + ") var" + space + " " + r.id + ": " + r.type + ";\n";
     }
   return s;
 }
@@ -2110,7 +2179,8 @@ static V groupsValue(const std::vector<Bound>& bound) {
       keep[3] = box(m);
       rs->v().push_back(box(m));
       mapPut(m, "name", box(newStr(x.name)));
-      mapPut(m, "type", box(newStr(x.space == gpu::UNIFORM ? "uniform" : x.written ? "storage" : "read-only-storage")));
+      static const char* const kinds[] = {"uniform", "storage", "texture-float", "texture-unfilterable", "sampler-filtering", "sampler-nonfiltering"};
+      mapPut(m, "type", box(newStr(x.space == gpu::STORAGE && !x.written ? "read-only-storage" : kinds[x.space])));
     }
   }
   return box(gs);

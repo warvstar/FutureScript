@@ -669,3 +669,50 @@ test "derivatives: a fragment's, from its quad of pixels; elsewhere 0" {
   expect w.has("dpdxFine(") && w.has("fwidthCoarse(") && w.has("dpdx(")
   expect compileErr("import \"std/math\" as math\ngpu compute(64) fn f(c: ComputeIn) \{ var k = math.fwidth(c.x * 1.5) }").has("math.fwidth() is a fragment's (it compares neighbouring pixels): this is a gpu compute fn")
 }
+
+// Textures and samplers: on the CPU a texture is an image ({width, height, format, levels: [each level's bytes]}) and a
+// sampler a map of its fields, read and filtered as WebGPU says.
+type Tex = {albedo: texture2d, smooth: sampler}
+gpu fn texAt(m: Tex, uv: vec2f, level: num): vec4f { return m.albedo.sampleLevel(m.smooth, uv, level) }
+gpu fn texGrad(m: Tex, uv: vec2f, d: num): vec4f { return m.albedo.sampleGrad(m.smooth, uv, vec2f(d, 0), vec2f(0, d)) }
+gpu fn texel(m: Tex, x: u32, y: u32, level: u32): vec4f { return m.albedo.load(x, y, level) }
+gpu fn texSize(m: Tex, level: u32): u32 { return m.albedo.width(level) * 100 + m.albedo.height(level) * 10 + m.albedo.levels() }
+gpu fragment fn texFs(m: Tex, f: FragmentIn): vec4f { return m.albedo.sampleBias(m.smooth, f.coord.xy / 4, -1) }
+
+test "textures: load, sample, filter and address as WebGPU does, on the CPU" {
+  var px = u8s(16)
+  for i in 0..4 { px[i * 4] = i * 80 px[i * 4 + 3] = 255 }  // a 2x2 of reds 0, 80, 160, 240
+  var img = {width: 2, height: 2, format: "rgba8unorm", levels: [px, u8s([30, 60, 90, 255])]}
+  var at = fn(s, uv, level) { return texAt({albedo: img, smooth: s}, uv, level) }
+  var red = fn(n) { return vec4f(n / 255, 0, 0, 1) }
+  expect texel({albedo: img, smooth: {}}, 1, 1, 0) == red(240) && texel({albedo: img, smooth: {}}, 0, 0, 1) == vec4f(30 / 255, 60 / 255, 90 / 255, 1)
+  expect texSize({albedo: img, smooth: {}}, 0) == 222 && texSize({albedo: img, smooth: {}}, 1) == 112
+  expect at({}, vec2f(0.75, 0.25), 0) == red(80) && at({}, vec2f(1.25, 0.25), 0) == red(80)  // nearest, clamped
+  expect at({address: "repeat"}, vec2f(1.25, 0.25), 0) == red(0) && at({address: "mirror"}, vec2f(1.25, 0.25), 0) == red(80)
+  expect math.abs(at({filter: "linear"}, vec2f(0.5, 0.5), 0).x - 120 / 255) < 1e-6  // the 4 texels' mean
+  expect math.abs(at({filter: "linear"}, vec2f(0.5, 0.5), 0.5).x - (120 / 255 + 30 / 255) / 2) > 0.1  // mipmap nearest: 0.5 rounds down
+  expect math.abs(at({filter: "linear", mipmap: "linear"}, vec2f(0.5, 0.5), 0.5).x - (120 + 30) / 2 / 255) < 1e-6
+  expect at({filter: "linear", lodMax: 0}, vec2f(0.5, 0.5), 1) == at({filter: "linear"}, vec2f(0.5, 0.5), 0)
+  expect texGrad({albedo: img, smooth: {}}, vec2f(0.25), 1) == vec4f(30 / 255, 60 / 255, 90 / 255, 1)  // 2 texels a step: level 1
+  var srgb = {width: 1, height: 1, format: "rgba8unorm-srgb", levels: [u8s([255, 128, 0, 128])]}
+  var c = texel({albedo: srgb, smooth: {}}, 0, 0, 0)
+  expect c.x == 1 && math.abs(c.y - 0.2158605) < 1e-6 && c.z == 0 && math.abs(c.w - 128 / 255) < 1e-7  // alpha stays linear
+  var halfs = {width: 1, height: 1, format: "r16float", levels: [u8s([0x00, 0x3e])]}  // 1.5
+  expect texel({albedo: halfs, smooth: {}}, 0, 0, 0) == vec4f(1.5, 0, 0, 1)
+  var q = []
+  for i in 0..4 { q.push([{albedo: img, smooth: {}}, {coord: vec4f(i % 2 + 0.5, floor(i / 2) + 0.5, 0, 1), front: true}]) }
+  expect gpuQuad(texFs, q)[0] == red(0)  // 1/2 texel a pixel, biased -1: level 0
+  expect texFs({albedo: img, smooth: {}}, {coord: vec4f(0.5, 0.5, 0, 1), front: true}) == red(0)  // a pixel alone: level 0
+  var w = wgsl([texAt, texel, texSize, texFs]).wgsl
+  expect w.has("var Tex_albedo: texture_2d<f32>;") && w.has("var Tex_smooth: sampler;")
+  expect w.has("textureSampleLevel(") && w.has("textureLoad(") && w.has("textureNumLevels(") && w.has("textureSampleBias(")
+  expect err(fn() { texel({albedo: {width: 2, height: 2, format: "rgba8unorm", levels: [u8s(8)]}, smooth: {}}, 0, 0, 0) }).has("level 0 of a 2x2 rgba8unorm image is 16 bytes")
+  expect err(fn() { texel({albedo: {width: 2, height: 2, format: "rgb8", levels: [px]}, smooth: {}}, 0, 0, 0) }).has("an image's format is rgba8unorm")
+  expect err(fn() { texel({albedo: img, smooth: {}}, 0, 0, 2) }).has("level 2 of a texture of 2")
+  expect err(fn() { at({filter: "cubic"}, vec2f(0), 0) }).has("is \"nearest\" or \"linear\", not \"cubic\"")
+  var T = "type T = \{t: texture2d, s: sampler}\ntype P = \{position: vec4f}\n"
+  expect compileErr(T + "gpu vertex fn f(m: T, v: VertexIn): P \{ return \{position: m.t.sample(m.s, vec2f(0))} }").has("sample() picks its level from neighbouring pixels, which only a fragment has: use sampleLevel(s, uv, 0)")
+  expect compileErr(T + "gpu fn f(m: T): vec4f \{ var t = m.t\n return vec4f(0) }").has("t is a texture: a gpu fn reads it with its methods")
+  expect compileErr(T + "gpu fn f(m: T): vec4f \{ return m.t.sample(vec2f(0), vec2f(0)) }").has("sample() takes a sampler first")
+  expect compileErr(T + "gpu fn f(m: T): vec4f \{ return m.t.blur(1) }").has("a texture's methods are sample(s, uv)")
+}
