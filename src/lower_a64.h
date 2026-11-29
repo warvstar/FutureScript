@@ -251,7 +251,52 @@ struct Lower : Passes {
       if (!num && got >= 19) maxX = std::max(maxX, got - 18);
     }
     spills = (int)inSlot.size();
+    copies(vs, inX, inD, xs, std::size(xs), ds, std::size(ds));
     tryFrame();
+  }
+  // A value in a frame slot (it lives across a call) is also kept in a scratch register from where it's made up to
+  // the first call after: its uses there read the register, not the slot (fib: n, n - 1). Positions run in layout
+  // order, so the copy holds only while no block it covers is entered from later in the order (a loop) or from
+  // before the value is made. rng[n + v]: the copy's ranges.
+  std::vector<int> copyReg;
+  void copies(const std::vector<int>& vs, std::vector<std::vector<int>>& inX, std::vector<std::vector<int>>& inD, const int* xs, size_t nx, const int* ds, size_t nd) {
+    size_t n = f.ins.size();
+    copyReg.assign(n, -1);
+    if (f.osrBlock >= 0 || !f.landings.empty()) return;
+    for (int b : order) for (int v : f.blocks[b].code) if (f.fwd[v] < 0 && f.ins[v].op == ir::TRYBEGIN) return;
+    std::vector<int> outs;  // every call, cold ones too (cold calls save only what's in registers)
+    for (int b : order) for (int v : f.blocks[b].code) if (f.fwd[v] < 0 && callsOut(f.ins[v])) outs.push_back(pos[v]);
+    std::sort(outs.begin(), outs.end());
+    rng.resize(2 * n);
+    for (int v : vs) {
+      ir::Op o = f.ins[v].op;
+      if (loc[v].k != Loc::MEM || o == ir::PHI || o == ir::CONST || o == ir::UNDEF) continue;
+      auto it = std::upper_bound(outs.begin(), outs.end(), from[v]);
+      int c = it == outs.end() ? INT_MAX : *it;
+      for (int b : order) {
+        if (bstart[b] <= from[v]) continue;
+        if (bstart[b] >= c) break;
+        for (int p : f.blocks[b].preds) if (bend[p] < from[v] || bstart[p] >= bstart[b]) c = bstart[b];
+      }
+      auto& cr = rng[n + v];
+      cr.clear();
+      for (auto [s0, e0] : rng[v]) if (s0 < c) cr.push_back({s0, std::min(e0, c - 1)});
+      if (cr.empty() || cr.back().second <= from[v]) { cr.clear(); continue; }
+      bool num = ty[v] == ir::NUM;
+      auto& in = num ? inD : inX;
+      const int* pool = num ? ds : xs;
+      for (size_t i = 0; i < (num ? nd : nx); i++) {
+        bool fits = true;
+        for (int u : in[pool[i]]) if (overlap(u, (int)n + v)) { fits = false; break; }
+        if (fits) { in[pool[i]].push_back((int)n + v), copyReg[v] = pool[i]; break; }
+      }
+      if (copyReg[v] < 0) cr.clear();
+    }
+  }
+  bool copied(int v) {  // v's register copy holds at `here`
+    if (v <= 0 || (size_t)v >= copyReg.size() || copyReg[v] < 0) return false;
+    for (auto [s0, e0] : rng[copyReg.size() + v]) if (s0 <= here && here <= e0) return true;
+    return false;
   }
 
   // ---- 5. emission ----
@@ -281,6 +326,7 @@ struct Lower : Passes {
     Loc l = loc[v];
     if (l.k == Loc::X) return l.n;
     if (l.k == Loc::D) return E(fmovxd(t, l.n)), t;
+    if (l.k == Loc::MEM && copied(v)) return ty[v] == ir::NUM ? (E(fmovxd(t, copyReg[v])), t) : (u32)copyReg[v];
     if (l.k == Loc::MEM) return E(ldr(t, SP, slotOff(l.n))), t;
     return t;
   }
@@ -289,22 +335,29 @@ struct Lower : Passes {
     Loc l = loc[v];
     if (l.k == Loc::D) return l.n;
     if (l.k == Loc::X) return E(fmovdx(t, l.n)), t;
+    if (l.k == Loc::MEM && copied(v)) return ty[v] == ir::NUM ? (u32)copyReg[v] : (E(fmovdx(t, copyReg[v])), t);
     if (l.k == Loc::MEM) return E(ldrdi(t, SP, slotOff(l.n))), t;
     return t;
   }
-  u32 dstX(int v) { return loc[v].k == Loc::X ? loc[v].n : 16; }
-  u32 dstD(int v) { return loc[v].k == Loc::D ? loc[v].n : 16; }
+  u32 dstX(int v) { return loc[v].k == Loc::X ? loc[v].n : loc[v].k == Loc::MEM && ty[v] != ir::NUM && copied(v) ? copyReg[v] : 16; }
+  u32 dstD(int v) { return loc[v].k == Loc::D ? loc[v].n : loc[v].k == Loc::MEM && ty[v] == ir::NUM && copied(v) ? copyReg[v] : 16; }
   void putX(int v, u32 r) {  // v was computed into x register r
     Loc l = loc[v];
     if (l.k == Loc::X && (u32)l.n != r) E(mov(l.n, r));
     else if (l.k == Loc::D) E(fmovdx(l.n, r));
-    else if (l.k == Loc::MEM) E(str(r, SP, slotOff(l.n)));
+    else if (l.k == Loc::MEM) {
+      E(str(r, SP, slotOff(l.n)));
+      if (copied(v)) ty[v] == ir::NUM ? (void)E(fmovdx(copyReg[v], r)) : r != (u32)copyReg[v] ? (void)E(mov(copyReg[v], r)) : (void)0;
+    }
   }
   void putD(int v, u32 d) {
     Loc l = loc[v];
     if (l.k == Loc::D && (u32)l.n != d) E(fmovdd(l.n, d));
     else if (l.k == Loc::X) E(fmovxd(l.n, d));
-    else if (l.k == Loc::MEM) E(strdi(d, SP, slotOff(l.n)));
+    else if (l.k == Loc::MEM) {
+      E(strdi(d, SP, slotOff(l.n)));
+      if (copied(v)) ty[v] != ir::NUM ? (void)E(fmovxd(copyReg[v], d)) : d != (u32)copyReg[v] ? (void)E(fmovdd(copyReg[v], d)) : (void)0;
+    }
   }
 
   // Parallel moves: values into locations, all at once (a cycle goes through x17).
@@ -375,6 +428,8 @@ struct Lower : Passes {
     for (size_t v = 1; v < loc.size(); v++)
       if ((loc[v].k == Loc::X || loc[v].k == Loc::D) && liveAt((int)v, here) && (loc[v].k == Loc::D ? loc[v].n < 8 || loc[v].n > 15 : loc[v].n < 19))
         live.push_back(loc[v]);
+    for (size_t v = 1; v < copyReg.size(); v++)
+      if (copyReg[v] >= 0 && liveAt(int(copyReg.size() + v), here)) live.push_back({ty[v] == ir::NUM ? Loc::D : Loc::X, copyReg[v]});
     for (size_t i = 0; i < live.size(); i++) E(live[i].k == Loc::X ? str(live[i].n, SP, u32(8 * (wslots + i))) : strdi(live[i].n, SP, u32(8 * (wslots + i))));
     return live;
   }
@@ -875,6 +930,11 @@ struct Lower : Passes {
     for (int s : slow) patchHere(s);
     E(movz(2, op, 0)), helper(H_BINOP), patchHere(done);
   }
+  void epochIs(u32 e) {  // flags: EQ if no poll has run code since epoch e (pollEpoch, through vm->epoch)
+    E(ldr(10, 28, POFF)), E(ldrw(10, 10, 0));
+    if (e < 4096) E(cmpwi(10, e));
+    else imm(11, e), E(cmpw(10, 11));
+  }
   void branch(Ins& i, int next) {
     int t = f.blocks[i.block].succ[0], fl = f.blocks[i.block].succ[1];
     u32 cc;
@@ -972,7 +1032,7 @@ struct Lower : Passes {
       case ir::C_ENTRY: if (t != next) branchTo(B, t); return;
       case ir::C_EPOCH:  // (no way to pass 2: nothing to check)
         if (fl < 0) { if (t != next) branchTo(B, t); return; }
-        imm(10, (uint64_t)&pollEpoch), E(ldrw(10, 10, 0)), imm(11, (uint64_t)(u32)i.k), E(cmpw(10, 11)), cc = EQ;
+        epochIs((u32)i.k), cc = EQ;
         break;
       case ir::C_POLL: {  // the safepoint, then (if it ran) whether it ran code
         if (fl < 0) {  // (just the safepoint: its call out of line, as POLL's)
@@ -987,7 +1047,7 @@ struct Lower : Passes {
         int go = E(cbzw(16) | 1 << 24), back = (int)k.c.size();
         later([this, go, back, fl, epoch = (uint64_t)(u32)i.k] {
           patchHere(go), helper(H_POLL);
-          imm(10, (uint64_t)&pollEpoch), E(ldrw(10, 10, 0)), imm(11, epoch), E(cmpw(10, 11)), branchTo(bcond(NE), fl);
+          epochIs((u32)epoch), branchTo(bcond(NE), fl);
           patchTo(E(B), back);
         });
         if (t != next) branchTo(B, t);
@@ -1055,6 +1115,7 @@ struct Lower : Passes {
   u32 recOff(int k) { return slotOff(tryBase + 10 * k); }
   u32 copyOff(int64_t var) { return slotOff(copyBase + copyAt.at(var)); }
   void prologue() {
+    here = 0;  // (the parameters' copies: copied())
     for (u32 g : f.guard) E(bicsz(27, g)), deopts.push_back(E(bcond(EQ)));
     int bytes = frame(), pairs = (maxX + 1) / 2, fpairs = (maxD + 1) / 2;
     if (bytes >= (1 << 24)) no("a frame that large");
@@ -1068,8 +1129,10 @@ struct Lower : Passes {
     std::vector<std::pair<int, int>> window;
     for (int v : f.blocks[0].code)
       if (f.ins[v].op == ir::PARAM && loc[v].k != Loc::NONE) {
-        if (f.ins[v].k < 8) ms.push_back({loc[v], -1, {Loc::X, (int)f.ins[v].k}});
-        else window.push_back({v, (int)f.ins[v].k});
+        if (f.ins[v].k < 8) {
+          ms.push_back({loc[v], -1, {Loc::X, (int)f.ins[v].k}});
+          if (copyReg[v] >= 0) ms.push_back({{ty[v] == ir::NUM ? Loc::D : Loc::X, copyReg[v]}, -1, {Loc::X, (int)f.ins[v].k}});
+        } else window.push_back({v, (int)f.ins[v].k});
       }
     paramMoves(ms);  // then the window's (x8 is never allocated; its destinations may be x3..x7)
     for (auto& [v, n] : window) E(ldr(16, 8, 8 * n)), putX(v, 16);
@@ -1125,6 +1188,18 @@ struct Lower : Passes {
     if (!f.guard.empty()) {  // the deopt branch (to the tier-1 body) goes last; tier2() fills in its target
       for (int d : deopts) patchTo(d, (int)k.c.size());
       k.c.push_back(B);
+    }
+    if (getenv("FUT_OPT_IR")) {  // the machine code too, each block's start marked
+      std::string tmp = "/tmp/fut-opt-" + std::to_string((uintptr_t)this), body = ".text\n";
+      for (size_t w = 0; w < k.c.size(); w++) {
+        for (size_t b = 0; b < start.size(); b++)
+          if (start[b] == (int)w) body += "b" + std::to_string(b) + "_:\n";
+        char x[32];
+        snprintf(x, sizeof x, ".inst 0x%08x\n", (unsigned)k.c[w]), body += x;
+      }
+      if (FILE* o = fopen((tmp + ".s").c_str(), "w")) fputs(body.c_str(), o), fclose(o);
+      std::string cmd = "clang -c -arch arm64 " + tmp + ".s -o " + tmp + ".o && otool -tV " + tmp + ".o | tail -n +2 >&2; rm -f " + tmp + ".s " + tmp + ".o";
+      if (system(cmd.c_str())) {}
     }
     return std::move(k);
   }

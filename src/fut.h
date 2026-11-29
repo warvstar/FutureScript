@@ -423,7 +423,8 @@ struct VM { void* limit; u32 poll; void* handler; u32 txn; Run runs[NCLS + 1]; v
 // osr, osrBuf: on-stack replacement (compile.cpp tierUpSampled): the code a tier-1 loop's safepoint jumps to (then 0),
 // and the values its stub carries over from the tier-1 frame, which the optimized code's entry reads.
 constexpr int OSRMAX = 64;
-struct VM { u32 poll, txn; void* limit; void* handler; Run runs[NCLS + 1]; void* helpers[NH]; uint64_t allowed; V hstack; u32 who, budgets; uint64_t inv; V invObj; int64_t fuel; V globals[MAXG]; IC ics[MAXIC]; void* osr; V osrBuf[OSRMAX]; };
+// epoch: &pollEpoch (the optimizing tier's epoch checks: one load from x28, not an address built)
+struct VM { u32 poll, txn; void* limit; void* handler; Run runs[NCLS + 1]; void* helpers[NH]; uint64_t allowed; V hstack; u32 who, budgets; uint64_t inv; V invObj; int64_t fuel; u32* epoch; V globals[MAXG]; IC ics[MAXIC]; void* osr; V osrBuf[OSRMAX]; };
 #endif
 // The running isolate's VM block (JIT code has it in x28). Each isolate has its own: its globals, inline caches,
 // allocation runs and handler chain. vmNew makes one for a new isolate (helpers set, caches empty, globals nil).
@@ -450,7 +451,12 @@ constexpr int ROFF(int c) { return 24 + 16 * c; }  // first, so ldp reaches ever
 constexpr int HOFF(int h) { return ROFF(NCLS + 1) + 8 * h; }
 constexpr int EOFF = HOFF(NH);  // vm->allowed; vm->hstack at +8, vm->who at +16, vm->inv at +24, vm->invObj at +32
 constexpr int FOFF = EOFF + 40;  // vm->fuel
+#if __wasm__
 constexpr int GOFF(int g) { return EOFF + 48 + 8 * g; }
+#else
+constexpr int POFF = EOFF + 48;  // vm->epoch
+constexpr int GOFF(int g) { return EOFF + 56 + 8 * g; }
+#endif
 constexpr u32 VM_HANDLER = 16;
 constexpr u32 IOFF(int i) { return (GOFF(MAXG) + 15) / 16 * 16 + 16 * i; }
 constexpr u32 OSROFF = IOFF(MAXIC);  // (native) vm->osr; vm->osrBuf just after it

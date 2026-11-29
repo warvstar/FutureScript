@@ -72,6 +72,7 @@ struct LowerWasm : Passes {
     if (o == ir::SLOTS || o == ir::LISTBASE) return I32;
     return ty[v] == ir::NUM ? F64 : I64;
   }
+  u32 sumL = 0;  // an f64 (C_ORDERED)
   u32 newLocal(uint8_t t) { k.wlocals.push_back(t); return L0 + (u32)k.wlocals.size() - 1; }
   void push(int v, uint8_t want) {  // v's bits, as want
     v = v < 0 ? 0 : R(v);
@@ -730,12 +731,13 @@ struct LowerWasm : Passes {
         return;
       }
       case ir::C_NONZERO: return push(i.a, I64), i64c(0), op(i.flags & 1 ? I64_EQ : I64_NE);
-      case ir::C_ORDERED:  // each equal to itself
+      case ir::C_ORDERED:  // their sum equal to itself: a NaN goes through (as does inf - inf: then the checks find none)
         for (size_t j = 0; j < i.args.size(); j++) {
-          push(i.args[j], F64), push(i.args[j], F64), op(F64_EQ);
-          if (j) op(I32_AND);
+          push(i.args[j], F64);
+          if (j) op(F64_ADD);
         }
-        return;
+        if (!sumL) sumL = newLocal(F64);
+        return set(sumL), get(sumL), get(sumL), op(F64_EQ);
       case ir::C_WHOLE:  // no fraction (nor a NaN), and |a| < 2^53
         return push(i.a, F64), op(F64_TRUNC), push(i.a, F64), op(F64_EQ), push(i.a, F64), op(F64_ABS), f64c(0x4340000000000000), op(F64_LT), op(I32_AND);
       case ir::C_BOOL: return push(i.a, I64), i64c((int64_t)FALSE_), op(I64_SUB), i64c(2), op(I64_LT_U);

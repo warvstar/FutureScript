@@ -103,7 +103,13 @@ What exists:
   can't see is one (say `len(xs)`'s, a phi of the inline length and the builtin's result) stays one.
   `len(x)` of a list is inline in every tier.
 - Calls: values live across a call to compiled code go in frame slots (callee-saved registers made fib 1.7x
-  slower); helpers save live scratch registers themselves; calls in cold code save around themselves.
+  slower); helpers save live scratch registers themselves; calls in cold code save around themselves. Such a value
+  is also kept in a scratch register from where it's made up to the first call (`copies()`): uses there read the
+  register, the slot is written once (fib's `n` and `n - 1`: 9.1 -> 7.0 ms, C 6.1). The copy holds over positions
+  in layout order, so it stops at a block entered from later in the order (a loop) or from before the value.
+- arm64: an epoch check (after an inlined call) loads `vm->epoch`, the epoch's address, from x28 rather than
+  building it.
+- `FUT_OPT_IR=1` prints each optimized function's IR and its machine code, block starts marked.
 - arm64: constants a loop uses are made once at the entry, numbers too (an `fmov` immediate per use takes an FP
   pipe each time round: leibniz 55 -> 47 ms, C 45; nbody 22 -> 20). A back-edge safepoint's call goes after the
   function's blocks (`Lower::later`), so the loop's way round is a load and an untaken `cbnz`.

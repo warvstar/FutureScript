@@ -16,7 +16,7 @@ static_assert(offsetof(VM, helpers) == HOFF(0) && offsetof(VM, globals) == GOFF(
 static_assert(offsetof(VM, ics) == IOFF(0) && IOFF(MAXIC) < (1 << 24) && IOFF(0) % 16 == 0);
 static_assert(offsetof(VM, osr) == OSROFF && offsetof(VM, osrBuf) == OSROFF + 8);
 static_assert(offsetof(VM, runs) == ROFF(0) && ROFF(NCLS + 1) <= 504);  // ldp reaches every run from x28
-static_assert(offsetof(VM, allowed) == EOFF && offsetof(VM, hstack) == EOFF + 8 && offsetof(VM, who) == EOFF + 16 && offsetof(VM, inv) == EOFF + 24 && offsetof(VM, invObj) == EOFF + 32 && offsetof(VM, budgets) == EOFF + 20 && offsetof(VM, fuel) == FOFF);
+static_assert(offsetof(VM, allowed) == EOFF && offsetof(VM, hstack) == EOFF + 8 && offsetof(VM, who) == EOFF + 16 && offsetof(VM, inv) == EOFF + 24 && offsetof(VM, invObj) == EOFF + 32 && offsetof(VM, budgets) == EOFF + 20 && offsetof(VM, fuel) == FOFF && offsetof(VM, epoch) == POFF);
 static_assert(INST_SLOTS == 16 && sizeof(Inst) == 24 && CLO_ENV == 24 && CLS_IHDR == 8 && CLS_IRUN == 16);  // as JIT code assumes
 
 // ---------------- line tables, stack traces, errors ----------------

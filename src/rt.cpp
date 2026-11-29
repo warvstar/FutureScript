@@ -204,9 +204,7 @@ VM* vmNew() {
   for (int i = 0; i < nics; i++) v->ics[i].key = EMPTY;
   v->allowed = EFF_BITS, v->hstack = NIL;  // unchecked, no handlers (as effectsInit)
   v->fuel = int64_t(1) << 62;              // no budget (fuel.cpp)
-#if __wasm__
   v->epoch = &pollEpoch;
-#endif
   vms.push_back(v);
   return v;
 }
