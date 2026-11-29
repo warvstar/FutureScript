@@ -1,0 +1,209 @@
+// The optimizing tier's code generator (opt.cpp compiles compile.cpp's parser over it): the calls gen_a64.h gets,
+// building SSA (ir.h) over the locations tier 1 would use, so the same parse gives the same machine state at each
+// call. finish() lowers the function to arm64 (lower_a64.h). What it doesn't handle yet fails the compile, and the
+// function stays in tier 2 (see docs/optimizing-tier.md, phase 1).
+#pragma once
+#include "compile.h"
+#include "ir.h"
+
+struct Gen : CState {
+  using Cond = Jumps;  // the edges (ir::Func::branch) taken when a condition is false
+  ir::Func fn;
+  bool building = false;
+  [[noreturn]] void no(const char* what) { compileFail(std::string("opt: ") + what, false); }
+
+  // ---- locations: x registers, d-register homes, frame slots ----
+  static bool isF(int h) { return h <= -100; }
+  static u32 dOf(int h) { return u32(-h - 100); }
+  static u32 regOf(int h) { return u32(18 - h); }
+  static int hv(int h) { return isF(h) ? 200 + (int)dOf(h) : h >= 0 ? 1000 + h : (int)regOf(h); }  // its variable
+  int rd(u32 r) { fn.line = line(); return fn.read((int)r); }
+  void wr(u32 r, int v) { fn.write((int)r, v); }
+  int add(ir::Ins i) { fn.line = line(); return fn.add(std::move(i)); }
+  int lit1() { int v = hasLit ? (fn.line = line(), fn.konst(box(lit))) : rd(1); hasLit = false; return v; }
+
+  void beginFun() {
+    if (building) no("a nested function");
+    fn = ir::Func(), building = true;
+  }
+  void imm(u32 r, V v) { fn.line = line(), wr(r, fn.konst(v)); }
+  void mv(u32 d, u32 s) { wr(d, rd(s)); }
+  void addImm(u32 r, u32 k) { wr(r, add({.op = ir::ADDI, .a = rd(r), .k = k})); }
+  void ld(u32 r, int s) { wr(r, fn.read(1000 + s)); }
+  void st(u32 r, int s) { fn.write(1000 + s, rd(r)); }
+  struct Saved { int s; };
+  Saved saveLeft(int s) { return st(0, s), Saved{s}; }
+  void loadLeft(Saved v) { ld(0, v.s); }
+  void addsp(u32, int) { no("a slot's address"); }
+  int home() {
+    if (F->nreg < 7 && !F->noRegs) return F->maxreg = std::max(F->maxreg, ++F->nreg), -F->nreg;
+    return slot();
+  }
+  int fhome() {
+    if (F->nfreg == 8 || F->noRegs) return home();
+    F->maxfreg = std::max(F->maxfreg, F->nfreg + 1);
+    return -(108 + F->nfreg++);
+  }
+  int numHome() { return home(); }
+  bool isFReg(int h) { return isF(h); }
+  void ldl(u32 r, int h) { wr(r, fn.read(hv(h))); }
+  void unload(u32, int) {}
+  void stl(u32 r, int h) { unprove(h), fn.write(hv(h), rd(r)); }
+  void stn(u32 r, int h) { stl(r, h); }
+  void param(int i, int h) { fn.write(hv(h), fn.param(i)); }
+  void gmem(u32 r, int g, bool store = false) {
+    if (store) add({.op = ir::GSTORE, .a = rd(r), .k = g});
+    else wr(r, add({.op = ir::GLOAD, .k = g}));
+  }
+  void helper(int h) {
+    if (h != H_THROW && h != H_NUMCHK && h != H_ITER) no("a helper");
+    wr(0, add({.op = ir::HELPER, .sub = (uint8_t)h, .args = {rd(0), rd(1), rd(2), rd(3)}}));
+  }
+  void poll() { add({.op = ir::POLL}); }
+  void fuel() { no("steps"); }
+  void traceTouch(uint64_t*) { no("fut test --changed"); }
+  void hotCounter(void*, int, const std::vector<int>&) { no("a hot counter"); }
+  void ret() {
+    if (F->init) ldl(0, F->selfHome);
+    add({.op = ir::RET, .a = rd(0)}), F->live = false;
+  }
+  Code finish() {
+    if (stepsOn) no("steps");  // (tier 1 counts one at each entry, in its prologue)
+    if (F->retTy) no("a result type");
+    if (F->exit) no("a contract");
+    if (F->effHome >= 0) no("declared effects");
+    if (F->noRegs) no("try");
+    if (!fn.blocks[fn.cur].ended) {
+      int v = F->init ? fn.read(hv(F->selfHome)) : fn.konst(NIL);
+      add({.op = ir::RET, .a = v});
+    }
+    fn.guard = F->guard, building = false;
+    Code k = lowerA64(fn);
+    k.name = F->k.name, k.file = F->k.file;
+    return k;
+  }
+
+  // ---- operators ----
+  void binop(int op, bool lnum = false, bool rnum = false) {
+    int a = rd(0), b = lit1();
+    if (op <= O_DIV && lnum && rnum) return wr(0, add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)op, .a = a, .b = b}));
+    wr(0, add({.op = ir::BIN, .sub = (uint8_t)op, .flags = uint8_t(lnum | rnum << 1), .a = a, .b = b}));
+  }
+  void slowOp(const Jumps&, int) { no("a slow path"); }
+  void neg(bool num) { wr(0, add({.op = num ? ir::FNEG : ir::NEG, .ty = num ? ir::NUM : ir::ANY, .a = rd(0)})); }
+  void notOp() { wr(0, add({.op = ir::NOT, .a = rd(0)})); }
+  void sqrtNum() { wr(0, add({.op = ir::FSQRT, .ty = ir::NUM, .a = rd(0)})); }
+  void fpAssign(int h, int op, bool rnum, bool lnum) {  // local h op= x1 (or the literal)
+    int a = fn.read(hv(h)), b = lit1();
+    if (lnum && rnum) return fn.write(hv(h), add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)op, .a = a, .b = b}));
+    fn.write(hv(h), add({.op = ir::BIN, .sub = (uint8_t)op, .flags = uint8_t(lnum | rnum << 1), .a = a, .b = b}));
+  }
+  int shortBegin(bool isAnd) {  // && / || as a value: skip the right side, keeping x0
+    fn.line = line();
+    Cond c;
+    int skip = fn.branch({.sub = ir::C_TRUTHY, .a = rd(0)});  // the false edge
+    if (isAnd) return skip;
+    // ||: skip when true. The branch's true side is the new block; send it on, and continue on the false side.
+    int t = fn.jumpFwd();
+    int f = fn.label(std::array<int, 1>{skip});
+    (void)f;
+    return t;
+  }
+  void shortEnd(int j) { fn.label(std::array<int, 1>{j}); }
+
+  // ---- conditions and control flow ----
+  Cond one(int e) { Cond c; c.push_back(e); return c; }
+  Cond compareCond(int op, bool lnum, bool rnum) {
+    int a = rd(0), b = lit1();
+    return one(fn.branch({.sub = ir::C_CMP, .flags = uint8_t(lnum | rnum << 1), .a = a, .b = b, .k = op}));
+  }
+  Cond numberCond() { return one(fn.branch({.sub = ir::C_ISNUM, .a = rd(0)})); }
+  Cond nonNilCond() { return one(fn.branch({.sub = ir::C_NONNIL, .a = rd(0)})); }
+  Cond truthyCond() { return one(fn.branch({.sub = ir::C_TRUTHY, .a = rd(0)})); }
+  int via(const Jumps& es) {  // many edges into one: a block that only jumps on
+    int keep = fn.cur, b = fn.newBlock(false, false);
+    for (int e : es) fn.link(e, b);
+    fn.seal(b), fn.cur = b;
+    int e = fn.jumpFwd();
+    fn.cur = keep;
+    return e;
+  }
+  void andBegin() {}
+  void andEnd(Cond& no, Cond& t) {
+    if (no.n + t.n > 12) { int e = via(no); no = {}, no.push_back(e); }
+    for (int j : t) no.push_back(j);
+  }
+  void orBegin(Cond& no, Jumps& yes) {
+    if (yes.n == 12) { int e = via(yes); yes = {}, yes.push_back(e); }
+    yes.push_back(fn.jumpFwd());
+    fn.label(no), no = {};
+  }
+  void orEnd() {}
+  void condDone(Jumps& yes) { if (yes.n) fn.label(yes); }
+  void thenBegin(Cond&) {}
+  int elseBegin(Cond& no, bool hasElse) {
+    int e = hasElse ? fn.jumpFwd() : -1;
+    fn.label(no);
+    return e;
+  }
+  void ifEnd(int e) { if (e >= 0) fn.label(std::array<int, 1>{e}); }
+  void loopBegin(Loop& lp) { lp.top = fn.label(std::array<int, 0>{}, false); }
+  void loopExit(Loop& lp, Cond& c) { for (int j : c) lp.exit.push_back(j); }
+  void exitIfEnd(Loop& lp) { lp.exit.push_back(fn.branch({.sub = ir::C_NEBITS, .a = rd(0), .k = (int64_t)END})); }
+  void bodyBegin(Loop&) {}
+  void contHere(Loop& lp) { lp.contAt = fn.label(lp.cont), lp.cont.clear(); }
+  void loopBack(Loop& lp) {
+    if (stepsOn) no("steps");
+    poll(), fn.jumpTo(lp.top), fn.seal(lp.top);
+  }
+  void loopEnd(Loop& lp) {
+    if (!lp.cont.empty()) no("a continue after the loop's step");
+    std::vector<int> out(lp.exit.begin(), lp.exit.end());
+    out.insert(out.end(), lp.brk.begin(), lp.brk.end());
+    fn.label(out);
+  }
+  void jump(Loop& lp, bool brk) { (brk ? lp.brk : lp.cont).push_back(fn.jumpFwd()); }
+  void continueUnless(Loop& lp, Cond& c) { for (int j : c) lp.cont.push_back(j); }
+  void leaveTries(size_t k) { if (F->tries.size() > k) no("try"); }
+  void rangeTest(Loop& lp, int a, int b, int v) {  // for v in a..b: exit unless a < b; v = a
+    int va = fn.read(hv(a)), vb = fn.read(hv(b));
+    fn.line = line();
+    lp.exit.push_back(fn.branch({.sub = ir::C_CMP, .flags = 3, .a = va, .b = vb, .k = O_LT}));
+    fn.write(hv(v), va);
+    if (v >= 0) wr(0, va);
+  }
+  void rangeStep(int a) {
+    fn.line = line();
+    int v = add({.op = ir::FBIN, .ty = ir::NUM, .sub = O_ADD, .a = fn.read(hv(a)), .b = fn.konst(box(1.0))});
+    fn.write(hv(a), v);
+    if (!isF(a)) wr(0, v);
+  }
+
+  // ---- calls ----
+  void callDirect(int base, int n, u32* stub) {
+    if (n > 8) no("more than 8 arguments");
+    ir::Ins c{.op = ir::CALL, .k = (int64_t)(uintptr_t)stub};
+    for (int i = 0; i < n - 1; i++) c.args.push_back(fn.read(1000 + base + i));
+    if (n) c.args.push_back(rd(0));
+    wr(0, add(std::move(c))), F->depth = base, F->calls = true;
+  }
+
+  // ---- not yet: these keep the function in tier 2 ----
+  void callWindow(int, int, int, bool) { no("a call through a window"); }
+  void constructCall(int, int) { no("a constructor"); }
+  void closure(Fn*, int, int) { no("a closure"); }
+  void capLoad(int) { no("a capture"); }
+  void capStore(int) { no("a capture"); }
+  void field(int64_t, bool) { no("a field"); }
+  void index(bool) { no("an index"); }
+  void listPush(int) { no("a push"); }
+  void effectsIn(uint64_t, int) { no("declared effects"); }
+  void invEnter(int) { no("invariants"); }
+  void invLeave(int) { no("invariants"); }
+  int invPendingBegin() { no("invariants"); }
+  void invPendingEnd(int) { no("invariants"); }
+  void typeCheck(uint64_t, int, bool) { no("a type check"); }
+  TryAt tryBegin() { no("try"); }
+  void tryCatch(TryAt&) { no("try"); }
+  void tryEnd(TryAt&) { no("try"); }
+};

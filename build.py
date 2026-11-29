@@ -21,7 +21,7 @@ WASM_LINK = ["-mexec-model=reactor", "-lsetjmp", "-Wl,--export=__stack_pointer",
 WASM_MT_FLAGS = ["--target=wasm32-wasip1-threads", "-pthread", *WASM_FLAGS[1:]]
 WASM_MT_LINK = [*WASM_LINK, "-Wl,--import-memory,--shared-memory,--max-memory=4294967296"]
 NATIVE_ONLY, WASM_ONLY = {"main.cpp", "jit.cpp", "lsp.cpp", "sys.cpp", "patch.cpp", "run.cpp"}, {"wasm.cpp", "interp.cpp"}
-COMPILER = {"compile", "api", "pkg", "testcache"}  # the compiler's files: not in "fut-abi" (stamp_build)
+COMPILER = {"compile", "opt", "api", "pkg", "testcache"}  # the compiler's files: not in "fut-abi" (stamp_build)
 NOT_NATIVE_RUN = COMPILER | {"main", "lsp"}  # what build/fut-run leaves out (src/run.cpp stands in for it): it neither compiles nor drives
 NOT_RUN = COMPILER | {"interp"}  # what fut-run.wasm leaves out (client.cpp stands in for it): it neither compiles nor interprets
 # too slow interpreted for every run (over 2 s each, ui_test and lists_test over 14): FUT_INTERP=1 runs them
@@ -49,7 +49,9 @@ def build(debug=False, wasm=False, tsan=False, threads=False):
     objs = [(c, objdir / (c.stem + ".o")) for c in sorted((ROOT / "src").glob("*.cpp")) if c.name not in skip | {"client.cpp", "run.cpp"}]
     if not wasm:  # the sources' stamp, which a native patch carries (src/patch.cpp): fut and fut-run take each other's
         objs.append(native_stamp(objdir, kind))
-    stale = [(c, o) for c, o in objs if not fresh or not o.exists() or o.stat().st_mtime < max(shared, c.stat().st_mtime)]
+    deps = {"opt": ROOT / "src" / "compile.cpp"}  # opt.cpp includes compile.cpp
+    newest = lambda c: max(c.stat().st_mtime, deps[c.stem].stat().st_mtime if c.stem in deps else 0)
+    stale = [(c, o) for c, o in objs if not fresh or not o.exists() or o.stat().st_mtime < max(shared, newest(c))]
 
     def cc(job):
         print(("wasm " if wasm else "") + "clang++", job[0].name, flush=True)

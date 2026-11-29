@@ -1,0 +1,565 @@
+// The optimizing tier's arm64 lowering: an ir::Func (gen_ir.h) to machine code that tier 1's conventions can call
+// and be called from (arguments in x0..x7 and the window x8; x26 the stack limit, x27 the tag, x28 the VM block;
+// x19..x25 and d8..d15 callee-saved).
+//
+//   1. Blocks in reverse postorder (a branch's true side right after it), critical edges split for phi moves.
+//   2. Types: a value is a number (NUM: it lives in a d-register) if it is an fadd and the like, a number constant,
+//      a parameter the entry guard checks, or a phi of numbers. Everything else is boxed (ANY: an x-register).
+//   3. Liveness, then one interval per value over the linear order: from its first to its last position live.
+//   4. Linear scan (Poletto and Sarkar): an interval that spans a call gets a callee-saved register; others take a
+//      scratch one first. With none free, the value lives in a frame slot. Constants take no register: each use
+//      materializes them.
+//   5. Emission. x0..x2 carry operands into calls, helpers and generic operations; x9..x12, x16, x17, d0, d1 and
+//      d16..d18 are temporaries; none of them is ever allocated.
+#pragma once
+#include "ir.h"
+#include "compile.h"
+#include <algorithm>
+
+namespace lower {
+using namespace a64;
+using ir::Ins;
+constexpr u32 ldrdi(u32 t, u32 n, u32 off) { return 0xfd400000 | (off / 8) << 10 | n << 5 | t; }  // ldr d, [n, #off]
+constexpr u32 strdi(u32 t, u32 n, u32 off) { return 0xfd000000 | (off / 8) << 10 | n << 5 | t; }
+constexpr u32 fsqrt(u32 d, u32 n) { return 0x1e61c000 | n << 5 | d; }
+constexpr u32 CC[] = {EQ, NE, MI, LS, GT, GE};  // O_EQ..O_GE after fcmp (false when unordered), as gen_a64.h
+inline int fimm8(double v) {
+  uint64_t b = std::bit_cast<uint64_t>(v), e = b >> 52 & 0x7ff;
+  if ((b & 0xffffffffffff) || e < 0x3fc || e > 0x403) return -1;
+  return int((b >> 63) << 7 | uint64_t(e < 0x400) << 6 | (e & 3) << 4 | (b >> 48 & 15));
+}
+struct Loc { enum K : uint8_t { NONE, X, D, MEM } k = NONE; int n = 0; bool operator==(const Loc&) const = default; };
+
+struct Lower {
+  ir::Func& f;
+  Code k;
+  std::vector<int> order, at;       // blocks in layout order; each block's index there (-1: unreachable)
+  std::vector<ir::Ty> ty;
+  std::vector<Loc> loc;
+  std::vector<int> from, to;        // each value's interval (-1: none)
+  std::vector<int> pos, bstart, bend;
+  int spills = 0, maxX = 0, maxD = 0;  // frame slots for spills; callee-saved x19.. and d8.. used
+  bool anyCall = false;
+  std::vector<std::pair<int, int>> fix;  // (instruction, block) branches to patch
+  std::vector<int> deopts;               // guard branches to the deopt jump
+
+  explicit Lower(ir::Func& fn) : f(fn) {}
+  [[noreturn]] void no(const char* what) { compileFail(std::string("opt: ") + what, false); }
+  int R(int v) { return f.R(v); }
+  bool isConst(int v) { return v == 0 || f.ins[v].op == ir::CONST; }
+
+  // ---- 1. order ----
+  void resolve() {
+    for (auto& i : f.ins) {
+      if (i.a >= 0) i.a = R(i.a);
+      if (i.b >= 0) i.b = R(i.b);
+      for (int& a : i.args) if (a >= 0) a = R(a);
+    }
+  }
+  std::vector<int> phis(int b) {
+    std::vector<int> out;
+    for (int v : f.blocks[b].code) if (f.ins[v].op == ir::PHI && f.fwd[v] < 0) out.push_back(v);
+    return out;
+  }
+  void split() {  // an edge from a branch into a block with phis gets a block of its own (the moves go there)
+    for (int b = 0; b < (int)f.blocks.size(); b++) {
+      if (f.blocks[b].succ[1] < 0) continue;
+      for (int s = 0; s < 2; s++) {
+        int t = f.blocks[b].succ[s];
+        if (t < 0 || f.blocks[t].preds.size() < 2 || phis(t).empty()) continue;
+        int n = f.newBlock(true, true);
+        f.cur = n, f.add({.op = ir::JMP});
+        f.blocks[n].succ[0] = t, f.blocks[n].preds = {b}, f.blocks[b].succ[s] = n;
+        for (int& p : f.blocks[t].preds) if (p == b) { p = n; break; }
+      }
+    }
+  }
+  void layout() {
+    at.assign(f.blocks.size(), -1);
+    std::vector<int> post, state(f.blocks.size(), 0);
+    std::vector<std::pair<int, int>> stack{{0, 0}};
+    state[0] = 1;
+    while (!stack.empty()) {  // DFS, the false side first, so the true side comes right after a branch in reverse
+      auto& [b, i] = stack.back();
+      if (i < 2) {
+        int s = f.blocks[b].succ[1 - i++];
+        if (s >= 0 && !state[s]) state[s] = 1, stack.push_back({s, 0});
+        continue;
+      }
+      post.push_back(b), stack.pop_back();
+    }
+    order.assign(post.rbegin(), post.rend());
+    for (int i = 0; i < (int)order.size(); i++) at[order[i]] = i;
+  }
+
+  // ---- 2. types ----
+  void types() {
+    ty.assign(f.ins.size(), ir::ANY);
+    for (size_t v = 0; v < f.ins.size(); v++) {
+      Ins& i = f.ins[v];
+      if (i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::PHI) ty[v] = ir::NUM;
+      else if (i.op == ir::CONST) ty[v] = i.ty;
+      else if (i.op == ir::PARAM) ty[v] = std::find(f.guard.begin(), f.guard.end(), (u32)i.k) != f.guard.end() ? ir::NUM : ir::ANY;
+    }
+    ty[0] = ir::NUM;  // UNDEF: anything
+    for (bool again = true; again;) {  // a phi of anything boxed is boxed
+      again = false;
+      for (size_t v = 0; v < f.ins.size(); v++)
+        if (f.ins[v].op == ir::PHI && f.fwd[v] < 0 && ty[v] == ir::NUM)
+          for (int a : f.ins[v].args)
+            if (ty[R(a)] == ir::ANY) { ty[v] = ir::ANY, again = true; break; }
+    }
+  }
+
+  // ---- 3. liveness and intervals ----
+  // Only calls to compiled code clobber the allocated registers: a helper (a safepoint, a generic operation's slow
+  // path) saves what is live around it (helper()).
+  static bool callsOut(const Ins& i) { return i.op == ir::CALL; }
+  template <class F> void uses(const Ins& i, F fn) {
+    if (i.op == ir::PHI) return;
+    if (i.a >= 0) fn(i.a);
+    if (i.b >= 0) fn(i.b);
+    for (int a : i.args) if (a >= 0) fn(a);
+  }
+  bool tracked(int v) {  // a value that needs a place
+    if (v <= 0 || isConst(v) || f.fwd[v] >= 0) return false;
+    ir::Op o = f.ins[v].op;
+    return !ir::isTerm(o) && o != ir::GSTORE && o != ir::POLL;
+  }
+  void intervals() {
+    size_t n = f.ins.size();
+    pos.assign(n, -1), bstart.assign(f.blocks.size(), 0), bend.assign(f.blocks.size(), 0);
+    int p = 0;
+    for (int b : order) {
+      bstart[b] = p, p += 2;
+      for (int v : f.blocks[b].code)
+        if (f.ins[v].op != ir::PHI) pos[v] = p, p += 2;
+        else pos[v] = bstart[b];
+      bend[b] = p - 2;
+    }
+    for (int b : order)
+      for (int v : f.blocks[b].code)
+        if (callsOut(f.ins[v])) calls_.push_back(pos[v]), anyCall |= f.ins[v].op == ir::CALL;
+    std::sort(calls_.begin(), calls_.end());
+    std::vector<std::vector<bool>> in(f.blocks.size(), std::vector<bool>(n)), out = in;
+    for (bool again = true; again;) {
+      again = false;
+      for (int oi = (int)order.size() - 1; oi >= 0; oi--) {
+        int b = order[oi];
+        std::vector<bool> live(n);
+        for (int s : f.blocks[b].succ) {
+          if (s < 0) continue;
+          for (size_t v = 0; v < n; v++) if (in[s][v]) live[v] = true;
+          int idx = int(std::find(f.blocks[s].preds.begin(), f.blocks[s].preds.end(), b) - f.blocks[s].preds.begin());
+          for (int ph : phis(s)) {
+            live[ph] = false;
+            if (int a = R(f.ins[ph].args[idx]); tracked(a)) live[a] = true;
+          }
+        }
+        if (live != out[b]) out[b] = live, again = true;
+        auto& code = f.blocks[b].code;
+        for (int i = (int)code.size() - 1; i >= 0; i--) {
+          int v = code[i];
+          if (f.fwd[v] >= 0) continue;
+          live[v] = false;
+          uses(f.ins[v], [&](int a) { if (tracked(a)) live[a] = true; });
+        }
+        if (live != in[b]) in[b] = live, again = true;
+      }
+    }
+    from.assign(n, -1), to.assign(n, -1);
+    auto extend = [&](int v, int lo, int hi) {
+      if (from[v] < 0 || lo < from[v]) from[v] = lo;
+      if (hi > to[v]) to[v] = hi;
+    };
+    for (int b : order) {
+      for (size_t v = 0; v < n; v++) {
+        if (in[b][v]) extend((int)v, bstart[b], bstart[b]);
+        if (out[b][v]) extend((int)v, f.ins[v].block == b && pos[v] >= 0 ? pos[v] : bstart[b], bend[b] + 1);
+      }
+      for (int v : f.blocks[b].code) {
+        if (f.fwd[v] >= 0) continue;
+        if (tracked(v)) extend(v, pos[v], pos[v]);
+        uses(f.ins[v], [&](int a) { if (tracked(a)) extend(a, pos[v], pos[v]); });
+      }
+      for (int s : f.blocks[b].succ) {  // phi operands are used at the end of the predecessor
+        if (s < 0) continue;
+        int idx = int(std::find(f.blocks[s].preds.begin(), f.blocks[s].preds.end(), b) - f.blocks[s].preds.begin());
+        for (int ph : phis(s)) if (int a = R(f.ins[ph].args[idx]); tracked(a)) extend(a, pos[a] < 0 ? bend[b] : std::min(from[a], bend[b]), bend[b] + 1);
+      }
+    }
+    for (int v = 0; v < (int)n; v++) if (from[v] >= 0 && f.ins[v].op == ir::PARAM) from[v] = -1 + 0, extend(v, 0, to[v]);
+  }
+  std::vector<int> calls_;
+  bool spansCall(int v) {
+    auto it = std::upper_bound(calls_.begin(), calls_.end(), from[v]);
+    return it != calls_.end() && *it < to[v];
+  }
+
+  // ---- 4. linear scan ----
+  void allocate() {
+    loc.assign(f.ins.size(), Loc{});
+    std::vector<int> vs;
+    for (int v = 1; v < (int)f.ins.size(); v++) if (from[v] >= 0 && tracked(v)) vs.push_back(v);
+    std::sort(vs.begin(), vs.end(), [&](int a, int b) { return from[a] != from[b] ? from[a] < from[b] : a < b; });
+    static const int xs[] = {3, 4, 5, 6, 7, 13, 14, 15}, xc[] = {19, 20, 21, 22, 23, 24, 25};
+    static const int ds[] = {2, 3, 4, 5, 6, 7, 19, 20, 21, 22, 23}, dc[] = {8, 9, 10, 11, 12, 13, 14, 15};
+    std::vector<int> busyX(32, -1), busyD(32, -1);  // the value holding each register
+    std::vector<int> hint(f.ins.size(), -1);        // a phi's operand: the phi (in its register, no move)
+    for (int b : order)
+      for (int ph : phis(b))
+        for (int a : f.ins[ph].args) if (int r = R(a); tracked(r) && hint[r] < 0) hint[r] = ph;
+    for (int v : vs) {
+      for (auto* busy : {&busyX, &busyD})
+        for (int& h : *busy) if (h >= 0 && to[h] <= from[v]) h = -1;
+      bool num = ty[v] == ir::NUM, crosses = spansCall(v);
+      auto& busy = num ? busyD : busyX;
+      int got = -1;
+      auto take = [&](const int* r, size_t n) { for (size_t i = 0; i < n && got < 0; i++) if (busy[r[i]] < 0) got = r[i]; };
+      if (int h = hint[v]; h >= 0 && (loc[h].k == Loc::D) == num && (loc[h].k == Loc::X || loc[h].k == Loc::D) && !crosses && busy[loc[h].n] < 0)
+        got = loc[h].n;
+      if (!crosses) num ? take(ds, std::size(ds)) : take(xs, std::size(xs));
+      // A value live across a call goes in a frame slot, not a callee-saved register: in a recursive function the
+      // callee saving and restoring it is slower (fib: 19.5 ms against 11.3), as tier 2 found.
+      if (crosses) { loc[v] = {Loc::MEM, spills++}; continue; }
+      num ? take(dc, std::size(dc)) : take(xc, std::size(xc));
+      if (got < 0) { loc[v] = {Loc::MEM, spills++}; continue; }
+      busy[got] = v, loc[v] = {num ? Loc::D : Loc::X, got};
+      if (num && got >= 8 && got <= 15) maxD = std::max(maxD, got - 7);
+      if (!num && got >= 19) maxX = std::max(maxX, got - 18);
+    }
+  }
+
+  // ---- 5. emission ----
+  int E(u32 i) {
+    auto& ln = k.lines;
+    if (ln.empty() || ln.back().second != line) ln.push_back({(int)k.c.size(), line});
+    k.c.push_back(i);
+    return (int)k.c.size() - 1;
+  }
+  int line = 0;
+  void imm(u32 r, uint64_t v) {
+    if (v >= QNAN && v <= ABSENT) return (void)E(v == QNAN ? mov(r, 27) : addi(r, 27, u32(v - QNAN)));
+    bool first = true;
+    for (u32 hw = 0; hw < 4; hw++)
+      if (u32 part = (v >> (16 * hw)) & 0xffff) E(first ? movz(r, part, hw) : movk(r, part, hw)), first = false;
+    if (first) E(movz(r, 0, 0));
+  }
+  void dimm(u32 d, uint64_t v) {
+    int k8 = fimm8(std::bit_cast<double>(v));
+    if (k8 >= 0) E(fmovi(d, k8));
+    else if (!v) E(fmovdx(d, 31));
+    else imm(16, v), E(fmovdx(d, 16));
+  }
+  // a value into a register of a class: where it is, or the temporary
+  u32 getX(int v, u32 t) {
+    if (isConst(v)) return imm(t, v ? f.ins[v].k : 0), t;
+    Loc l = loc[v];
+    if (l.k == Loc::X) return l.n;
+    if (l.k == Loc::D) return E(fmovxd(t, l.n)), t;
+    if (l.k == Loc::MEM) return E(ldr(t, SP, 8 * l.n)), t;
+    return t;
+  }
+  u32 getD(int v, u32 t) {
+    if (isConst(v)) return dimm(t, v ? f.ins[v].k : 0), t;
+    Loc l = loc[v];
+    if (l.k == Loc::D) return l.n;
+    if (l.k == Loc::X) return E(fmovdx(t, l.n)), t;
+    if (l.k == Loc::MEM) return E(ldrdi(t, SP, 8 * l.n)), t;
+    return t;
+  }
+  u32 dstX(int v) { return loc[v].k == Loc::X ? loc[v].n : 16; }
+  u32 dstD(int v) { return loc[v].k == Loc::D ? loc[v].n : 16; }
+  void putX(int v, u32 r) {  // v was computed into x register r
+    Loc l = loc[v];
+    if (l.k == Loc::X && (u32)l.n != r) E(mov(l.n, r));
+    else if (l.k == Loc::D) E(fmovdx(l.n, r));
+    else if (l.k == Loc::MEM) E(str(r, SP, 8 * l.n));
+  }
+  void putD(int v, u32 d) {
+    Loc l = loc[v];
+    if (l.k == Loc::D && (u32)l.n != d) E(fmovdd(l.n, d));
+    else if (l.k == Loc::X) E(fmovxd(l.n, d));
+    else if (l.k == Loc::MEM) E(strdi(d, SP, 8 * l.n));
+  }
+
+  // Parallel moves: values into locations, all at once (a cycle goes through x17).
+  struct Move { Loc dst; int v; Loc src; };
+  void move1(Loc d, Loc s) {
+    if (d == s) return;
+    if (d.k == Loc::X) {
+      if (s.k == Loc::X) E(mov(d.n, s.n));
+      else if (s.k == Loc::D) E(fmovxd(d.n, s.n));
+      else E(ldr(d.n, SP, 8 * s.n));
+    } else if (d.k == Loc::D) {
+      if (s.k == Loc::X) E(fmovdx(d.n, s.n));
+      else if (s.k == Loc::D) E(fmovdd(d.n, s.n));
+      else E(ldrdi(d.n, SP, 8 * s.n));
+    } else {
+      if (s.k == Loc::X) E(str(s.n, SP, 8 * d.n));
+      else if (s.k == Loc::D) E(strdi(s.n, SP, 8 * d.n));
+      else E(ldr(16, SP, 8 * s.n)), E(str(16, SP, 8 * d.n));
+    }
+  }
+  void moveConst(Loc d, int v) {
+    uint64_t bits = v ? f.ins[v].k : 0;
+    if (d.k == Loc::X) imm(d.n, bits);
+    else if (d.k == Loc::D) dimm(d.n, bits);
+    else imm(16, bits), E(str(16, SP, 8 * d.n));
+  }
+  void parallel(std::vector<Move> ms) {
+    std::vector<Move> consts;
+    for (size_t i = 0; i < ms.size();) {
+      Move& m = ms[i];
+      if (m.v == 0 || m.dst.k == Loc::NONE) { ms.erase(ms.begin() + i); continue; }
+      if (isConst(m.v)) { consts.push_back(m), ms.erase(ms.begin() + i); continue; }
+      m.src = loc[m.v];
+      if (m.src == m.dst || m.src.k == Loc::NONE) { ms.erase(ms.begin() + i); continue; }
+      i++;
+    }
+    while (!ms.empty()) {
+      bool progress = false;
+      for (size_t i = 0; i < ms.size(); i++) {
+        bool blocked = false;
+        for (size_t j = 0; j < ms.size(); j++) if (j != i && ms[j].src == ms[i].dst) blocked = true;
+        if (blocked) continue;
+        move1(ms[i].dst, ms[i].src), ms.erase(ms.begin() + i), progress = true;
+        break;
+      }
+      if (progress) continue;
+      Loc t{Loc::X, 17};  // a cycle: park one source
+      move1(t, ms[0].src);
+      Loc was = ms[0].src;
+      for (auto& m : ms) if (m.src == was) m.src = t;
+    }
+    for (auto& m : consts) moveConst(m.dst, m.v);
+  }
+  void args(const std::vector<int>& vs) {  // into x0..
+    std::vector<Move> ms;
+    for (size_t i = 0; i < vs.size(); i++) if (vs[i] >= 0) ms.push_back({{Loc::X, (int)i}, vs[i], {}});
+    parallel(ms);
+  }
+  int here = 0;  // the instruction being emitted's position
+  void helper(int h) {  // the scratch registers live across it, saved on the stack around the call (x0..x2 aside)
+    std::vector<Loc> live;
+    for (size_t v = 1; v < loc.size(); v++)
+      if ((loc[v].k == Loc::X || loc[v].k == Loc::D) && from[v] < here && to[v] > here && (loc[v].k == Loc::D ? loc[v].n < 8 || loc[v].n > 15 : loc[v].n < 19))
+        live.push_back(loc[v]);
+    for (Loc l : live) E((l.k == Loc::X ? 0xf81f0fe0u : 0xfc1f0fe0u) | l.n);  // str [sp, #-16]!
+    E(ldr(16, 28, HOFF(h))), E(blr(16));
+    for (auto l = live.rbegin(); l != live.rend(); l++) E((l->k == Loc::X ? 0xf84107e0u : 0xfc4107e0u) | l->n);  // ldr [sp], #16
+  }
+  void branchTo(u32 ins, int b) { fix.push_back({E(ins), b}); }
+
+  void emit(int v, int next) {
+    Ins& i = f.ins[v];
+    line = i.line, here = pos[v];
+    bool dead = to[v] < 0 || to[v] <= pos[v];
+    switch (i.op) {
+      case ir::UNDEF: case ir::CONST: case ir::PARAM: case ir::PHI: return;
+      case ir::FBIN: {
+        if (dead) return;
+        u32 a = getD(i.a, 0), b = getD(i.b, 1), d = dstD(v);
+        E(farith(i.sub, d, a, b)), putD(v, d);
+        return;
+      }
+      case ir::FNEG: case ir::FSQRT: {
+        if (dead) return;
+        u32 a = getD(i.a, 0), d = dstD(v);
+        E(i.op == ir::FNEG ? fneg(d, a) : fsqrt(d, a)), putD(v, d);
+        return;
+      }
+      case ir::BIN: {
+        if (i.flags == 3 && i.sub >= O_EQ && i.sub <= O_GE) {
+          if (dead) return;
+          u32 a = getD(i.a, 0), b = getD(i.b, 1), d = dstX(v);
+          E(fcmp(a, b)), E(addi(10, 27, 1)), E(cinc(d, 10, CC[i.sub - O_EQ])), putX(v, d);
+          return;
+        }
+        args({i.a, i.b});
+        binop(i.sub, i.flags);
+        return putX(v, 0);
+      }
+      case ir::NEG: {
+        args({i.a});
+        int skip = (E(mvn(9, 0)), E(tstq(9)), E(bcond(EQ)));
+        E(fmovdx(0, 0)), E(fneg(0, 0)), E(fmovxd(0, 0));
+        int done = E(B);
+        patchHere(skip), E(mov(1, 0)), E(movz(0, 0, 0)), E(movz(2, O_SUB, 0)), helper(H_BINOP), patchHere(done);
+        return putX(v, 0);
+      }
+      case ir::NOT: {
+        u32 a = getX(i.a, 9), d = dstX(v);
+        E(andnot1(9, a)), E(cmp(9, 27)), E(addi(10, 27, 1)), E(cinc(d, 10, EQ)), putX(v, d);
+        return;
+      }
+      case ir::ADDI: {
+        if (i.k >= 4096) no("a large raw add");
+        u32 a = getX(i.a, 9), d = dstX(v);
+        E(addi(d, a, (u32)i.k)), putX(v, d);
+        return;
+      }
+      case ir::GLOAD: case ir::GSTORE: {
+        u32 off = GOFF((int)i.k), base = 28, r = i.op == ir::GSTORE ? getX(i.a, 9) : dstX(v);
+        if (off >= 32760) E(addhi(10, 28, off >> 12)), base = 10, off &= 0xfff;
+        E(i.op == ir::GSTORE ? str(r, base, off) : ldr(r, base, off));
+        if (i.op == ir::GLOAD) putX(v, r);
+        return;
+      }
+      case ir::CALL:
+        args(i.args), k.rel.push_back({(int)k.c.size(), (void*)(uintptr_t)i.k}), E(BL);
+        return putX(v, 0);
+      case ir::HELPER:
+        args(i.args), helper(i.sub);
+        return putX(v, 0);
+      case ir::POLL:
+      {
+        E(ldrw(16, 28, 0));
+        int skip = E(cbzw(16));
+        helper(H_POLL), patchHere(skip);
+        return;
+      }
+      case ir::JMP:
+        phiMoves(i.block, i.block == -1 ? -1 : f.blocks[i.block].succ[0]);
+        if (f.blocks[i.block].succ[0] != next) branchTo(B, f.blocks[i.block].succ[0]);
+        return;
+      case ir::RET:
+        args({i.a}), epilogue();
+        return;
+      case ir::BRANCH: return branch(i, next);
+    }
+  }
+  void patchHere(int at) { patchTo(at, (int)k.c.size()); }
+  void patchTo(int at, int to) {
+    u32& c = k.c[at];
+    u32 d = u32(to - at);
+    c |= (c >> 26) == 5 ? d & 0x3ffffff : (d & 0x7ffff) << 5;
+  }
+  // x0 op x1 into x0, as tier 1's binop: inline when both are numbers, else rt_binop
+  void binop(int op, int known) {
+    if (op >= O_BAND || op == O_MOD) return (void)(E(movz(2, op, 0)), helper(H_BINOP));
+    std::vector<int> slow;
+    for (u32 r = 0; r < 2; r++) if (!(known >> r & 1)) E(mvn(9, r)), E(tstq(9)), slow.push_back(E(bcond(EQ)));
+    E(fmovdx(0, 0)), E(fmovdx(1, 1));
+    if (op <= O_DIV) E(farith(op, 0, 0, 1)), E(fmovxd(0, 0));
+    else E(fcmp(0, 1)), E(addi(10, 27, 1)), E(cinc(0, 10, CC[op - O_EQ]));
+    if (slow.empty()) return;
+    int done = E(B);
+    for (int s : slow) patchHere(s);
+    E(movz(2, op, 0)), helper(H_BINOP), patchHere(done);
+  }
+  void branch(Ins& i, int next) {
+    int t = f.blocks[i.block].succ[0], fl = f.blocks[i.block].succ[1];
+    u32 cc;
+    switch (i.sub) {
+      case ir::C_CMP:
+        if (i.flags == 3) { u32 a = getD(i.a, 0), b = getD(i.b, 1); E(fcmp(a, b)), cc = CC[i.k - O_EQ]; break; }
+        {  // tier 1's compareCond: inline when both are numbers, else rt_binop and a truth test
+          args({i.a, i.b});
+          std::vector<int> slow;
+          for (u32 r = 0; r < 2; r++) if (!(i.flags >> r & 1)) E(mvn(9, r)), E(tstq(9)), slow.push_back(E(bcond(EQ)));
+          E(fmovdx(0, 0)), E(fmovdx(1, 1)), E(fcmp(0, 1)), branchTo(bcond(CC[i.k - O_EQ] ^ 1), fl), branchTo(B, t);
+          for (int s : slow) patchHere(s);
+          E(movz(2, (u32)i.k, 0)), helper(H_BINOP), E(andnot1(9, 0)), E(cmp(9, 27)), cc = NE;
+        }
+        break;
+      case ir::C_TRUTHY: { u32 a = getX(i.a, 9); E(andnot1(9, a)), E(cmp(9, 27)), cc = NE; break; }
+      case ir::C_NONNIL: { u32 a = getX(i.a, 9); E(cmp(a, 27)), cc = NE; break; }
+      case ir::C_ISNUM: { u32 a = getX(i.a, 9); E(mvn(9, a)), E(tstq(9)), cc = NE; break; }
+      case ir::C_NEBITS: { u32 a = getX(i.a, 9); imm(10, (uint64_t)i.k), E(cmp(a, 10)), cc = NE; break; }
+      default: no("a condition");
+    }
+    if (t == next) branchTo(bcond(cc ^ 1), fl);
+    else if (fl == next) branchTo(bcond(cc), t);
+    else branchTo(bcond(cc), t), branchTo(B, fl);
+  }
+  void phiMoves(int b, int s) {
+    if (s < 0) return;
+    auto ps = phis(s);
+    if (ps.empty()) return;
+    int idx = int(std::find(f.blocks[s].preds.begin(), f.blocks[s].preds.end(), b) - f.blocks[s].preds.begin());
+    std::vector<Move> ms;
+    for (int ph : ps) if (loc[ph].k != Loc::NONE) ms.push_back({loc[ph], R(f.ins[ph].args[idx]), {}});
+    parallel(ms);
+  }
+  int frame() { return ((spills * 8 + 15) & ~15) + 16 * ((maxX + 1) / 2 + (maxD + 1) / 2); }
+  void epilogue() {
+    int pairs = (maxX + 1) / 2, fpairs = (maxD + 1) / 2;
+    for (int i = 0; i < pairs; i++) E(ldp_off(19 + 2 * i, 20 + 2 * i, 29, -16 * (i + 1)));
+    for (int i = 0; i < fpairs; i++) E(ldpd(8 + 2 * i, 9 + 2 * i, 29, -16 * (pairs + i + 1)));
+    E(addi(SP, 29, 0)), E(ldp_post(29, 30)), E(RET);
+  }
+  void prologue() {
+    for (u32 g : f.guard) E(mvn(9, g)), E(tstq(9)), deopts.push_back(E(bcond(EQ)));
+    int bytes = frame(), pairs = (maxX + 1) / 2, fpairs = (maxD + 1) / 2;
+    if (bytes >= (1 << 24)) no("a frame that large");
+    E(stp_pre(29, 30)), E(addi(29, SP, 0));
+    if (bytes & 0xfff) E(subi(SP, SP, bytes & 0xfff));
+    if (bytes >> 12) E(subhi(SP, SP, bytes >> 12));
+    for (int i = 0; i < pairs; i++) E(stp_off(19 + 2 * i, 20 + 2 * i, 29, -16 * (i + 1)));
+    for (int i = 0; i < fpairs; i++) E(stpd(8 + 2 * i, 9 + 2 * i, 29, -16 * (pairs + i + 1)));
+    if (anyCall) E(cmpsp(26)), E(bcond(HS) | 3 << 5), helper(H_STACK);
+    std::vector<Move> ms;  // the arguments, from x0..x7 (and the window) into their places
+    std::vector<std::pair<int, int>> window;
+    for (int v : f.blocks[0].code)
+      if (f.ins[v].op == ir::PARAM && loc[v].k != Loc::NONE) {
+        if (f.ins[v].k < 8) ms.push_back({loc[v], -1, {Loc::X, (int)f.ins[v].k}});
+        else window.push_back({v, (int)f.ins[v].k});
+      }
+    paramMoves(ms);  // then the window's (x8 is never allocated; its destinations may be x3..x7)
+    for (auto& [v, n] : window) E(ldr(16, 8, 8 * n)), putX(v, 16);
+  }
+  void paramMoves(std::vector<Move> ms) {  // like parallel(), with sources given as locations
+    while (!ms.empty()) {
+      bool progress = false;
+      for (size_t i = 0; i < ms.size(); i++) {
+        bool blocked = false;
+        for (size_t j = 0; j < ms.size(); j++) if (j != i && ms[j].src == ms[i].dst) blocked = true;
+        if (blocked) continue;
+        move1(ms[i].dst, ms[i].src), ms.erase(ms.begin() + i), progress = true;
+        break;
+      }
+      if (progress) continue;
+      Loc t{Loc::X, 17}, was = ms[0].src;
+      move1(t, was);
+      for (auto& m : ms) if (m.src == was) m.src = t;
+    }
+  }
+
+  void dump() {
+    static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "bin", "neg", "not", "addi", "gload", "gstore", "call", "helper", "poll", "jmp", "branch", "ret"};
+    for (int b : order) {
+      fprintf(stderr, "b%d [%d..%d] preds", b, bstart[b], bend[b]);
+      for (int p : f.blocks[b].preds) fprintf(stderr, " b%d", p);
+      fprintf(stderr, " succ b%d b%d\n", f.blocks[b].succ[0], f.blocks[b].succ[1]);
+      for (int v : f.blocks[b].code) {
+        if (f.fwd[v] >= 0) continue;
+        Ins& i = f.ins[v];
+        fprintf(stderr, "  v%d = %s.%d a=v%d b=v%d k=%lld args", v, names[i.op], i.sub, i.a, i.b, (long long)i.k);
+        for (int a : i.args) fprintf(stderr, " v%d", a);
+        fprintf(stderr, "  %s [%d,%d] loc %d:%d\n", ty[v] == ir::NUM ? "num" : "any", from[v], to[v], (int)loc[v].k, loc[v].n);
+      }
+    }
+  }
+  Code run() {
+    resolve(), split(), layout(), types(), intervals(), allocate();
+    if (getenv("FUT_OPT_IR")) dump();
+    line = f.ins.size() > 1 ? f.ins[1].line : 0;
+    prologue();
+    std::vector<int> start(f.blocks.size(), -1);
+    for (size_t oi = 0; oi < order.size(); oi++) {
+      int b = order[oi], next = oi + 1 < order.size() ? order[oi + 1] : -1;
+      start[b] = (int)k.c.size();
+      for (int v : f.blocks[b].code) if (f.fwd[v] < 0) emit(v, next);
+    }
+    for (auto [i, b] : fix) patchTo(i, start[b]);
+    if (!f.guard.empty()) {  // the deopt branch (to the tier-1 body) goes last; tier2() fills in its target
+      for (int d : deopts) patchTo(d, (int)k.c.size());
+      k.c.push_back(B);
+    }
+    return std::move(k);
+  }
+};
+}  // namespace lower
+
+inline Code lowerA64(ir::Func& f) { return lower::Lower(f).run(); }

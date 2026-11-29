@@ -1,7 +1,23 @@
 # An optimizing tier for fut
 
-Status: design, not started. This is the plan for closing the gap to C on numeric code. Read this before changing
-`tierUp`, the inline caches, or the frame layout.
+Status: phase 1 in progress, opt-in (`FUT_OPT=1`). This is the plan for closing the gap to C on numeric code. Read
+this before changing `tierUp`, the inline caches, or the frame layout.
+
+What exists (arm64 only so far):
+- `src/opt.cpp` compiles `compile.cpp` a second time in `namespace opt`, over `src/gen_ir.h` (`FUT_OPT_TU`). The
+  translation-unit-wide state moved to `src/compile_state.h`, shared by both.
+- `src/ir.h`: the IR and on-the-fly SSA (Braun et al.). `src/lower_a64.h`: block order, critical-edge splitting, types
+  (a value is a number in a d-register or boxed in an x-register), liveness, linear scan with phi hints, emission.
+- `tierUp` tries `optTierUp` first when `FUT_OPT` is set. Generator calls it doesn't handle yet (fields, indexing,
+  calls through a window, constructors, type checks, `try`, closures, steps) fail the compile and the function goes
+  to tier 2 as before. `FUT_OPT=1 FUT_HOT=2 python3 build.py test` is the stand-in for `--opt-all`: every suite
+  passes; 30 of the 92 functions the tests tier up go through opt, and most of the rest stop on a field.
+- Two findings that set the allocator's rules: a value live across a call goes in a frame slot, because keeping it in
+  a callee-saved register made recursive fib 1.7x slower (the callee saves and restores it); and helpers (the
+  back-edge safepoint, a generic operation's slow path) save the live scratch registers themselves, so only calls to
+  compiled code force spills.
+- Against tier 2: fib 11.3 ms against 12.2, mandelbrot 121 against 129. `FUT_TIER_ASM=1` disassembles what tiering
+  compiles; `FUT_OPT_IR=1` prints the IR with intervals and locations.
 
 Since this was written, tier 2 itself has closed part of the gap on loops over locals (bench/results.md): it takes a
 loop's assigned locals to stay numbers, checks that at each back-edge and compiles again without the ones that

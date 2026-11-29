@@ -1,0 +1,171 @@
+// The optimizing tier's IR: SSA over tier 1's machine locations (x0..x7, the frame slots, the locals' homes), built
+// as gen_ir.h receives the same generator calls gen_a64.h does (see docs/optimizing-tier.md). Blocks hold instruction
+// indices; operands are indices; a block ends in JMP, BRANCH or RET. SSA is built on the fly (Braun et al., "Simple
+// and Efficient Construction of SSA Form"): a variable read walks back through the predecessors, and a block whose
+// predecessors aren't all known yet (a loop's head, until its back-edge) gets incomplete phis, completed when sealed.
+#pragma once
+#include "fut.h"
+#include <unordered_map>
+#include <vector>
+
+namespace ir {
+enum Ty : uint8_t { ANY, NUM };  // a boxed value in an x-register / a number, the same bits, in a d-register
+enum Op : uint8_t {
+  UNDEF,   // a location read before anything was written to it
+  CONST,   // k: the bits (a value, or a raw integer)
+  PARAM,   // k: which argument
+  PHI,     // args: one per predecessor, in order
+  FBIN,    // sub: O_ADD..O_DIV; a, b numbers
+  FNEG, FSQRT,
+  BIN,     // sub: any operator, as rt_binop; flags: 1 a is a number, 2 b is; a number fast path inline
+  NEG,     // -a, a maybe not a number (rt_binop raises)
+  NOT,     // !a
+  ADDI,    // a + k, as raw integers (an iteration index)
+  GLOAD,   // k: global slot
+  GSTORE,  // k: global slot; a
+  CALL,    // k: the callee's stub; args (at most 8)
+  HELPER,  // sub: the helper; args: x0..x3 (-1: not set); the result in x0
+  POLL,    // the safepoint at a back-edge
+  JMP,     // succ[0]
+  BRANCH,  // sub: Cond; true: succ[0], false: succ[1]
+  RET,     // a
+};
+enum Cond : uint8_t {
+  C_CMP,     // k: O_EQ..O_GE; a, b; flags as BIN's
+  C_TRUTHY,  // a is not nil or false
+  C_NONNIL,  // a is not nil
+  C_ISNUM,   // a is a number
+  C_NEBITS,  // a's bits differ from k's
+};
+struct Ins {
+  Op op;
+  Ty ty = ANY;
+  uint8_t sub = 0, flags = 0;
+  int a = -1, b = -1, block = -1, line = 0;
+  int64_t k = 0;
+  std::vector<int> args;
+};
+struct Block {
+  std::vector<int> code;  // phis first, then instructions, the terminator last
+  std::vector<int> preds;
+  int succ[2] = {-1, -1};
+  bool sealed = true, live = false, ended = false;  // live: reachable when made (the entry, or it has predecessors)
+  std::unordered_map<int, int> defs, incomplete;    // variable -> value (incomplete: phis awaiting the seal)
+};
+inline bool isTerm(Op o) { return o == JMP || o == BRANCH || o == RET; }
+
+struct Func {
+  std::vector<Ins> ins;
+  std::vector<Block> blocks;
+  std::vector<int> fwd;  // a value replaced by another (a trivial phi): resolve through R()
+  int cur = 0, line = 0;
+  std::vector<u32> guard;  // arguments checked to be numbers on entry (a failed check runs the tier-1 body)
+  Func() { ins.push_back({.op = UNDEF}), fwd.push_back(-1), newBlock(true, true); }  // value 0: UNDEF (in no block)
+
+  int R(int v) const { while (v >= 0 && fwd[v] >= 0) v = fwd[v]; return v; }
+  int newBlock(bool sealed, bool live) { blocks.push_back({}), blocks.back().sealed = sealed, blocks.back().live = live; return (int)blocks.size() - 1; }
+  int make(Ins i, int b) {  // a value in block b (phis go first)
+    i.block = b, i.line = line;
+    ins.push_back(std::move(i)), fwd.push_back(-1);
+    int v = (int)ins.size() - 1;
+    auto& c = blocks[b].code;
+    if (ins[v].op == PARAM) c.insert(c.begin(), v);  // (made when first read, maybe after the entry block ended)
+    else if (ins[v].op == PHI) {
+      size_t at = 0;
+      while (at < c.size() && ins[c[at]].op == PHI) at++;
+      c.insert(c.begin() + at, v);
+    } else c.push_back(v);
+    return v;
+  }
+  int add(Ins i) {  // in the current block; after a terminator, the code is unreachable: it goes in a dead block
+    if (blocks[cur].ended) cur = newBlock(true, false);
+    int v = make(std::move(i), cur);
+    if (isTerm(ins[v].op)) blocks[cur].ended = true;
+    return v;
+  }
+  int konst(V bits) { return add({.op = CONST, .ty = isNum(bits) ? NUM : ANY, .k = (int64_t)bits}); }
+
+  // ---- variables (Braun et al.) ----
+  void write(int var, int v) { blocks[cur].defs[var] = v; }
+  int read(int var) { return readIn(var, cur); }
+  int readIn(int var, int b) {
+    if (auto it = blocks[b].defs.find(var); it != blocks[b].defs.end()) return R(it->second);
+    int v;
+    Block& B = blocks[b];
+    if (!B.sealed) v = make({.op = PHI}, b), blocks[b].incomplete[var] = v;
+    else if (B.preds.empty()) v = b == 0 && var < 8 ? param(var) : 0;
+    else if (B.preds.size() == 1) v = readIn(var, B.preds[0]);
+    else {
+      v = make({.op = PHI}, b);
+      blocks[b].defs[var] = v;
+      v = phiOperands(var, v);
+    }
+    blocks[b].defs[var] = v;
+    return v;
+  }
+  int param(int i) {  // argument i, as it arrives (in the entry block)
+    for (int v : blocks[0].code) if (ins[v].op == PARAM && ins[v].k == i) return v;
+    return make({.op = PARAM, .k = i}, 0);
+  }
+  int phiOperands(int var, int phi) {
+    int b = ins[phi].block;
+    for (int p : std::vector<int>(blocks[b].preds)) {
+      int v = readIn(var, p);
+      ins[phi].args.push_back(v);
+    }
+    return trivial(phi);
+  }
+  int trivial(int phi) {  // a phi of one value (and itself) is that value
+    int same = -1;
+    for (int a : ins[phi].args) {
+      a = R(a);
+      if (a == same || a == phi) continue;
+      if (same >= 0) return phi;
+      same = a;
+    }
+    if (same < 0) same = 0;
+    fwd[phi] = same;
+    return same;
+  }
+  void seal(int b) {
+    for (auto [var, phi] : std::unordered_map<int, int>(blocks[b].incomplete)) phiOperands(var, phi);
+    blocks[b].incomplete.clear(), blocks[b].sealed = true;
+  }
+
+  // ---- edges: (block, successor) pairs, encoded block * 2 + which, made before their target exists ----
+  void link(int e, int to) {
+    int from = e >> 1;
+    blocks[from].succ[e & 1] = to;
+    blocks[to].preds.push_back(from);
+    blocks[to].live = true;
+  }
+  // A branch target here: a new block, which the current one falls into (unless it ended) and the edges reach.
+  template <class Edges> int label(const Edges& edges, bool sealed = true) {
+    bool fall = !blocks[cur].ended && blocks[cur].live;
+    int from = cur, b = newBlock(false, false);
+    if (fall) add({.op = JMP}), link(from * 2, b);
+    for (int e : edges) link(e, b);
+    cur = b;
+    if (sealed) seal(b);
+    return b;
+  }
+  int jumpFwd() {  // b <somewhere later>: the edge; the code after it is unreachable
+    int from = cur;
+    add({.op = JMP});
+    return from * 2;
+  }
+  void jumpTo(int b) {  // b <an earlier block> (a loop's back-edge)
+    int from = cur;
+    add({.op = JMP}), link(from * 2, b);
+  }
+  // A conditional branch: true falls through into a new block; returns the false edge.
+  int branch(Ins t) {
+    t.op = BRANCH;
+    int from = cur;
+    add(std::move(t));
+    int b = newBlock(false, false);
+    link(from * 2, b), seal(b), cur = b;
+    return from * 2 + 1;
+  }
+};
+}  // namespace ir
