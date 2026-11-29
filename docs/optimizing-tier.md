@@ -1,7 +1,8 @@
 # An optimizing tier for fut
 
 Status: on by default natively (arm64); `FUT_OPT=0` turns it off. Phases 1 and 2 are done there, with the pieces of
-phase 4 that sieve needed, OSR, and inlining of direct calls (phase 3); the wasm lowering is not started. Read this before changing
+phase 4 that sieve needed, OSR, contracts, and inlining (phase 3: direct calls and monomorphic methods); the wasm
+lowering is not started (its plan is under Lowering). Read this before changing
 `tierUp`, the inline caches, or the frame layout.
 
 What exists:
@@ -246,6 +247,21 @@ Each pass is short, and each is tested against tier 1 by running the specs.
   fewer checks, inlining and unboxed loops. On wasm, values that are boxed pointers must be in the shadow stack
   (where the GC looks) at every safepoint and call. Unboxed `f64`/`i32` values need not be, which is most of the
   win.
+
+  Plan, from what the arm64 lowering turned out to need (not started):
+  - Share passes 0-2 of `lower_a64.h` (clean-up, hoisting, order, types) as a base both lowerings derive from;
+    `lower_wasm.h` replaces 3-5 (no allocation: each value a wasm local, `f64` for NUM and `i64` for ANY).
+  - Control flow: pass 1's graph is reducible, so it is stackified (blocks, loops and `br` from the dominator tree,
+    as LLVM's CFGStackify). Pass 2 is entered at any resume point, so its graph isn't: it goes in one
+    `loop { br_table }` dispatcher on a resume-label local, which is cold code and needs no speed. A failed guard
+    sets the label and branches out to it.
+  - GC: an ANY value live across anything that may collect (a call, a helper, a safepoint) is also stored to a
+    shadow-stack slot where it is defined, as `gen_wasm.h` keeps locals in the frame. NUM values never are.
+  - The operations with inline caches (fields, indexing, calls, construction, push) reuse `gen_wasm.h`'s sequences;
+    try is wasm exception handling, as tier 1's. OSR needs an entry that takes tier 1's frame, since wasm can't jump
+    into another function; until then wasm gets the optimizing tier at a function's next call only.
+  - Measured first in tier 2 on wasm (leibniz, 4x C there against 1.23x natively): the loop checks that its
+    assigned locals are numbers and stores them to the frame every iteration, which pass 1's hoisting removes.
 
 ## Deoptimization
 
