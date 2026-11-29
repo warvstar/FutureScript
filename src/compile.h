@@ -234,6 +234,16 @@ struct Loop { std::vector<int> brk, cont; Jumps exit; size_t tries = 0; int top 
 constexpr int HOT = 1000;  // calls before a function is compiled again (tier 2)
 struct TryAt { int r = 0, pc = 0, done = 0; };  // a try being compiled: its record's first slot, branches to patch
 struct FieldSite { int64_t sym; int ic; bool set; };  // a field access tier 1 compiled, and its inline cache (opt's feedback)
+// A lambda tier 1 compiled in a function, for compiling that function again (tiering): its Fn, its captures (by name:
+// a tiering parse may keep a local elsewhere), and the parser's state just past its body, which a tiering parse resumes from rather
+// than compile the body again (positions: offsets into the function's text; fn nullptr: it can't).
+struct LambdaSite {
+  Fn* fn = nullptr;
+  std::vector<std::pair<int, LV>> caps;
+  std::vector<std::pair<int, std::string>> parWrites;
+  Lexer lx; Tok prev, cur;
+  ptrdiff_t lxAt = 0, prevAt = 0, curAt = 0, prevEndAt = 0, startAt = 0;
+};
 struct Fun {  // per-function emission state
   Code k;
   struct Local { int sym, home; bool num = false; uint64_t ty = 0; int site = -1, symbol = -1, path = 0; bool made = false; };  // home: frame slot (>= 0) or arm64 register; symbol: editor declaration; made: holds a lambda made here (inferred effects)
@@ -253,6 +263,7 @@ struct Fun {  // per-function emission state
   std::vector<int> indexSites;        // tier 1: its indexing, in order: each one's cache (zeroed: not always a list)
   std::vector<uint64_t> loopSigs;     // each loop's (Loop::ord) homes at its top: an OSR compile checks it puts them where tier 1 did
   std::vector<std::pair<u32, int>> pollSites;  // tier 1: (where a back-edge's safepoint call returns, its loop's ord)
+  std::vector<LambdaSite> lambdaSites;          // tier 1: the lambdas made directly in it, in order (positions: pointers)
   bool init = false, top = false, lambda = false, calls = false, test = false;  // test: a `test` block's body (no parameters)
   bool arrow = false;  // a lambda written `{ n -> body }` (expect grows): one parameter, inside its braces
   std::bitset<1024> facts;  // locals proven to hold numbers here, by home + 128 (see proveOperands)
@@ -339,6 +350,8 @@ struct CState {
   int firstIC = -1, lastIC = 0;
   const std::vector<FieldSite>* fieldFeedback = nullptr;  // tiering: what tier 1's field caches saw (gen_ir.h)
   const std::vector<int>* indexFeedback = nullptr;
+  const std::vector<LambdaSite>* lambdaFeedback = nullptr;  // tiering: tier 1's lambdas in the function (lambda())
+  size_t lambdaN = 0;
   int cache(bool store = false) {
     if (editorCheck || !reports.empty()) return lastIC = 0;
     int ic = newIC(store);

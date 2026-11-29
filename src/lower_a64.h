@@ -1072,7 +1072,9 @@ struct Lower {
       case ir::COLLECT: {
         for (size_t j = 0; j < i.args.size(); j++) toWindow((int)j, i.args[j]);
         auto live = saveLive();
-        E(addi(0, SP, 0)), imm(1, (uint64_t)i.k), call(i.sub), restoreLive(live);
+        if (i.sub == H_CLOSURE) E(addi(2, SP, 0)), imm(1, (uint64_t)i.k), imm(0, (uint64_t)i.k2);  // rt_closure(fn, n, w)
+        else E(addi(0, SP, 0)), imm(1, (uint64_t)i.k);
+        call(i.sub), restoreLive(live);
         return putX(v, 0);
       }
       case ir::NUMOF: {

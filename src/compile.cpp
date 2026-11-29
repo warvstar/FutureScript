@@ -1344,7 +1344,22 @@ struct Compiler : Gen, Namespaces {
     collect(base, n, H_MAP);
   }
   Fn* lambda(const Tok& t, bool arrow = false, int sym = -1, int parVar = -1, int binding = -1) {  // fn(params) { body }: captures enclosing locals by value into the closure
-    if (tiering) compileFail("tier 2 does not handle lambdas", false);
+    if (tiering) {  // tier 1 compiled it: the same closure of its Fn, and the parse goes on past its body
+      if (!lambdaFeedback || lambdaN >= lambdaFeedback->size() || !(*lambdaFeedback)[lambdaN].fn) compileFail("tier 2 does not handle lambdas", false);
+      const LambdaSite& s = (*lambdaFeedback)[lambdaN++];
+      if (s.startAt != t.p - srcStart) compileFail("tiering: the lambdas differ", false);
+      lx = s.lx, lx.p = srcStart + s.lxAt, prev = s.prev, prev.p = srcStart + s.prevAt, cur = s.cur, cur.p = srcStart + s.curAt;
+      prevEnd = srcStart + s.prevEndAt, parWrites = s.parWrites;
+      int base = F->depth, n = (int)s.caps.size();
+      for (auto& [sym, src] : s.caps) {  // (by name: this parse may keep a local elsewhere than tier 1 did)
+        LV v = resolve(F, sym);
+        if (v.k == LV_NONE || v.k != src.k) compileFail("tiering: a lambda's capture", false);
+        load(v), st(0, slot());
+      }
+      closure(s.fn, base, n);
+      lamStart = t.p, lamEnd = prevEnd;
+      return s.fn;
+    }
     Fun f;
     f.parent = F, f.lambda = true, f.arrow = arrow, f.lambdaName = sym, f.parVar = parVar;
     if (nav) f.lambdaSymbol = binding;
@@ -1353,6 +1368,7 @@ struct Compiler : Gen, Namespaces {
     fn->code = parserStub(), fn->name = sym >= 0 ? sym : intern((parVar >= 0 ? "parallel@" : "fn@") + std::to_string(t.line));
     fn->arity = function(f, -1, false, symName(fn->name), (u32*)fn->code, fn);
     parWrites = std::move(f.parWrites);
+    if (!lx.end) F->lambdaSites.push_back({fn, f.caps, parWrites, lx, prev, cur, (ptrdiff_t)lx.p, (ptrdiff_t)prev.p, (ptrdiff_t)cur.p, (ptrdiff_t)prevEnd, (ptrdiff_t)t.p});  // (lx.end: inside a string)
     int base = F->depth, n = (int)f.caps.size();
     for (auto& [s, src] : f.caps) { LV v = src; load(v), st(0, slot()); }
     closure(fn, base, n);
@@ -2770,6 +2786,12 @@ struct Compiler : Gen, Namespaces {
       pend.back().tier.fieldSites = std::move(f.fieldSites), pend.back().tier.indexSites = std::move(f.indexSites);
       Tier& nt = pend.back().tier;
       nt.pollSites = std::move(f.pollSites), nt.loopSigs = std::move(f.loopSigs), nt.pairs = (f.maxreg + 1) / 2, nt.fpairs = (f.maxfreg + 1) / 2;
+      for (LambdaSite s : f.lambdaSites) {  // (pointers into this source to offsets into the text)
+        auto off = [&](ptrdiff_t p) { return p - (ptrdiff_t)sp.start; };
+        s.lxAt = off(s.lxAt), s.prevAt = off(s.prevAt), s.curAt = off(s.curAt), s.prevEndAt = off(s.prevEndAt), s.startAt = off(s.startAt);
+        if (s.startAt < 0 || s.lxAt > sp.end - sp.start) s.fn = nullptr;
+        nt.lambdas.push_back(std::move(s));
+      }
     }
     F = outer;
     return arity;
@@ -4490,12 +4512,13 @@ struct Compiler : Gen, Namespaces {
   // Tier 2: compile t's source again with its numeric parameters proven (behind an entry guard that falls
   // back to the tier-1 body) and, if `assume`, its recursive calls returning numbers. False if that failed.
   bool tier2(Tier& t, u32 spec, bool assume, const std::set<int>& nonNumbers) {
-    notNum = nonNumbers, tiering = true, file = owner = t.file, fieldFeedback = &t.fieldSites, indexFeedback = &t.indexSites;
+    notNum = nonNumbers, tiering = true, file = owner = t.file, fieldFeedback = &t.fieldSites, indexFeedback = &t.indexSites, lambdaFeedback = &t.lambdas;
     std::deque<Fun> passes;  // (the optimizing tier may parse twice: gen_ir.h's again())
     for (;;) {
       srcStart = t.text.c_str(), lx = Lexer{srcStart, t.line};
       next(), next(), next();  // fn name (
       Fun& f = passes.emplace_back();
+      lambdaN = 0;
       f.tier2 = true, f.spec = spec, f.self = assume && t.cls < 0 ? t.sym : -1, deopt = t.body;
       function(f, t.cls, t.init, t.name, t.stub, t.fn);
 #if FUT_OPT_TU

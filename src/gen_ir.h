@@ -399,7 +399,12 @@ struct Gen : CState {
   }
 
   // ---- not yet: these keep the function in tier 2 ----
-  void closure(Fn*, int, int) { no("a closure"); }
+  void closure(Fn* f, int base, int n) {  // rt_closure(fn, n, the n values): as COLLECT, the values in the window
+    fn.line = line();
+    ir::Ins c{.op = ir::COLLECT, .sub = (uint8_t)H_CLOSURE, .k = n, .k2 = (int64_t)box(f)};
+    for (int i = 0; i < n; i++) c.args.push_back(fn.read(1000 + base + i));
+    wr(0, add(std::move(c))), F->depth = base;
+  }
   void capLoad(int) { no("a capture"); }
   void capStore(int) { no("a capture"); }
   void effectsIn(uint64_t mask, int site) {  // (the old allowed effects and who in two slots, as tier 1's)
