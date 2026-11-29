@@ -227,7 +227,10 @@ struct Jumps {  // a few forward branches to patch to one place (no heap allocat
   const int* end() const { return v + n; }
 };
 // A loop being compiled. brk/cont/exit: branches to patch (arm64); depth: its blocks' nesting (wasm).
-struct Loop { std::vector<int> brk, cont; Jumps exit; size_t tries = 0; int top = 0, contAt = 0, depth = 0, atomics = 0, handles = 0; };
+// at, out: the locals proven numbers at its top, and where it exits (its top's, and each break's); assumed: those it
+// assigns that tier 2 took to stay numbers (loopTop), which every back-edge must show again (assumeHeld)
+struct Loop { std::vector<int> brk, cont; Jumps exit; size_t tries = 0; int top = 0, contAt = 0, depth = 0, atomics = 0, handles = 0;
+              std::bitset<1024> at, out; std::vector<std::pair<int, int>> assumed; };
 constexpr int HOT = 1000;  // calls before a function is compiled again (tier 2)
 struct TryAt { int r = 0, pc = 0, done = 0; };  // a try being compiled: its record's first slot, branches to patch
 struct Fun {  // per-function emission state
@@ -237,6 +240,7 @@ struct Fun {  // per-function emission state
   std::vector<std::pair<int, LV>> caps;     // lambda captures: (sym, where it lives in the parent)
   Fun* parent = nullptr;
   int depth = 0, maxd = 0, label = 0, nreg = 0, maxreg = 0, nfreg = 0, maxfreg = 0, scope = 0, cls = -1, selfHome = 0, cloHome = 0;
+  int fsaves = 0;  // arm64: right() operands kept in d24.. (Gen::saveLeft)
   int blocks = 0;      // wasm: structured blocks open at this point
   u32* stub = nullptr; // wasm: a top-level function's stub (direct calls reach its body; see Gen::finish)
   int vmLocal = -1;    // wasm: the i32 local holding the VM block's address (read from global 1 on entry), once used

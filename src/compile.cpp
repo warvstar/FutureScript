@@ -1089,12 +1089,28 @@ struct Compiler : Gen, Namespaces {
     if (op >= O_BAND || rnum) prove(lh);
     if (op >= O_BAND || lnum) prove(rh);
   }
-  void loopTop(Loop& lp) {  // facts must hold on every back-edge: tier 2 keeps those of locals the loop never assigns
+  // Facts must hold on every back-edge. Tier 2 keeps those of locals the loop never assigns, and takes those it does
+  // assign to stay numbers, unless a compile before found one doesn't (notNum): every back-edge and continue checks
+  // that they still are (assumeHeld), and if one isn't, tier 2 compiles the function again without it (tierUp).
+  // By induction, then, each is a number on every iteration. After the loop: what held at its top and at each break.
+  void loopTop(Loop& lp) {
     auto had = F->facts;
     F->facts.reset();
-    if (F->tier2) for (auto& l : F->locals) if (tracked(l.home) && had[l.home + 128] && !assignedIn(l.sym)) prove(l.home);
+    if (F->tier2)
+      for (auto& l : F->locals)
+        if (tracked(l.home) && had[l.home + 128]) {
+          if (!assignedIn(l.sym)) prove(l.home);
+          else if (!notNum.count(l.sym)) prove(l.home), lp.assumed.push_back({l.home, l.sym});
+        }
+    lp.at = lp.out = F->facts;
     lp.tries = F->tries.size(), lp.atomics = F->atomics, lp.handles = F->handles, loopBegin(lp);
   }
+  void assumeHeld(Loop& lp) {  // at a back-edge or a continue
+    for (auto [h, sym] : lp.assumed)
+      if (F->live && !F->facts[h + 128]) violated = sym, compileFail("tier 2: a loop's local isn't always a number", false);
+  }
+  std::set<int> notNum;  // tier 2: locals a loop assigns that aren't always numbers (a compile before found)
+  int violated = -1;     // the one this compile found
 
   void combine(int s, int op) { mv(1, 0), ld(0, s), F->depth--, binop(op); }  // left in slot s, right in x0
   // x0 = x0 op <operand binding tighter than p>; returns whether the result is known to be a number
@@ -1113,14 +1129,15 @@ struct Compiler : Gen, Namespaces {
     rHome = NOH;
     if (int k = simpleOperand(p)) return k == 2;
     int s = slot();
+    Saved saved{s};
     if (keep && lh != NOH) unload(0, lh);
-    else if (keep) st(0, s);
+    else if (keep) saved = saveLeft(s);
     Tok first = cur;
     bool literal = at('[') || at('{');
     bool num = expr(p + 1);
     if ((op == O_EQ || op == O_NE) && literal && literalEnd == prevEnd) freshCompare(op, first);
     mv(1, 0), F->depth--, rHome = NOH;
-    if (keep) lh != NOH ? ldl(0, lh) : ld(0, s);
+    if (keep) lh != NOH ? ldl(0, lh) : loadLeft(saved);
     return num;
   }
 
@@ -1864,6 +1881,17 @@ struct Compiler : Gen, Namespaces {
     if (g->kind == 'n' && at('(') && !cur.nl && symName(t.sym) == "print") return next(), printCall(t, *g), LV{};
     if (g->kind == 'n' && at('(') && !cur.nl)
       if (int size = vecSize(t.sym)) return next(), vecCall(*g, size), LV{};
+    if (static const int sqrtSym = intern("sqrt"); g->kind == 'n' && t.sym == sqrtSym && at('(') && !cur.nl && oneArg()) {
+      next();  // sqrt(x): a square root instruction when x is a number; else (a list, a vector: each element's) the builtin's
+      bool num = expr();
+      expect(')');
+      if (num) return sqrtNum(), NUM;
+      Cond c = numberCond();
+      thenBegin(c), sqrtNum();
+      int e = elseBegin(c, true);
+      callNative("sqrt", true), ifEnd(e);
+      return LV{};
+    }
     if (g->kind == 'f' && at('(') && !cur.nl && effectsChecked())
       effCalls.push_back({t.sym, F->effMask, F->effWho, F->effText, At{t.p, t.line, file, srcStart}});
     if (g->kind == 'f' && at('(') && !cur.nl) return next(), directCall(t, *g), t.sym == F->self || returnsNum(t.sym) ? NUM : resultOf(t.sym);
@@ -2154,8 +2182,37 @@ struct Compiler : Gen, Namespaces {
     if (nav) nav->use(indexSite(cur), binding(v));
     return ldl(1, v.a), next(), rHome = v.a, v.num ? 2 : 1;
   }
-  // An if/while condition. `a < b {` compiles to a compare and branch instead of building a boolean.
+  // An if/while condition. Its comparisons compile to compares and branches, and && and || between its terms to
+  // more branches (true falls through), so no boolean is built: unless a ternary at its own level makes it a value
+  // (`a || b ? c : d {`), when it's compiled as one and tested. elseFacts: what holds where it's false.
+  std::bitset<1024> elseFacts;
   Cond cond() {
+    if (ternaryAhead()) {
+      int lh;
+      bool lnum = operand(&lh);
+      binRest(1, lnum, lh);
+      return elseFacts = F->facts, truthyCond();
+    }
+    Cond no;
+    Jumps yes;
+    std::bitset<1024> whenTrue;  // what holds where it's true: at each branch to the body, and falling through
+    for (bool firstGroup = true;; firstGroup = false) {  // terms joined by &&, in groups joined by ||
+      std::bitset<1024> whenFalse;  // what holds at this group's branches out
+      for (bool first = true;; first = false) {
+        if (!first) andBegin();
+        Cond t = condTerm();
+        first ? (void)(no = t) : andEnd(no, t);
+        whenFalse = first ? F->facts : whenFalse & F->facts;
+        if (!accept(T_AND)) break;
+      }
+      if (!firstGroup) orEnd();
+      whenTrue = firstGroup ? F->facts : whenTrue & F->facts;
+      if (!accept(T_OR)) { elseFacts = whenFalse, F->facts = whenTrue; break; }
+      orBegin(no, yes), F->facts = whenFalse;
+    }
+    return condDone(yes), no;
+  }
+  Cond condTerm() {  // a comparison, or a value tested for truth: what binds tighter than &&
     int lh;
     bool lnum = operand(&lh);
     binRest(5, lnum, lh);
@@ -2164,7 +2221,7 @@ struct Compiler : Gen, Namespaces {
       int op = opOf(t);
       bool rnum = right(4, true, lh, op);
       singleComparison();
-      if (at('{')) {
+      if (at('{') || at(T_AND) || at(T_OR)) {
         int rh = rHome;
         Cond c = compareCond(op, lnum, rnum);
         return proveOperands(op, lnum, rnum, lh, rh), c;
@@ -2172,8 +2229,35 @@ struct Compiler : Gen, Namespaces {
       binop(op, lnum, rnum), proveOperands(op, lnum, rnum, lh, rHome);
       lnum = false, lh = NOH;
     }
-    binRest(1, lnum, lh);
+    binRest(prec(T_AND) + 1, lnum, lh);
     return truthyCond();
+  }
+  bool oneArg() {  // at '(': does one argument follow?
+    Lexer s = lx;
+    if (peek().t == ')') return false;
+    int d = 0;
+    for (Tok p = cur; p.t != T_EOF && p.t != T_ERR; p = s.next()) {
+      if (p.t == '(' || p.t == '[' || p.t == '{') d++;
+      else if ((p.t == ')' || p.t == ']' || p.t == '}') && --d == 0) return true;
+      else if (p.t == ',' && d == 1) return false;
+    }
+    return false;
+  }
+  // Is there a `?` (a ternary) at the condition's own level, before its body? Its body's `{` follows a token that
+  // ends an operand; one after an operator (or a keyword like `in`) opens a map.
+  bool ternaryAhead() {
+    Lexer s = lx;
+    int d = 0;
+    bool ends = false;
+    for (Tok p = cur; p.t != T_EOF && p.t != T_ERR; p = s.next()) {
+      if (p.t == '{' && d == 0 && ends) return false;
+      if (p.t == '(' || p.t == '[' || p.t == '{') d++;
+      else if ((p.t == ')' || p.t == ']' || p.t == '}') && --d < 0) return false;
+      else if (p.t == '?' && d == 0) return true;
+      ends = p.t == T_NUM || p.t == T_STR || p.t == ')' || p.t == ']' || p.t == '}' ||
+             (p.t == T_ID && (p.sym >= NKW || p.sym == K_true || p.sym == K_false || p.sym == K_nil || p.sym == K_self));
+    }
+    return false;
   }
 
   // ---- statements ----
@@ -2283,6 +2367,8 @@ struct Compiler : Gen, Namespaces {
           for (int i = F->atomics; i > F->loop->atomics; i--)
             i == 1 && F->retry ? commitOrRetry(false) : callNative("atomic@end", true);
           for (int i = F->handles; i > F->loop->handles; i--) callNative("handle@end", true);
+          if (prev.sym == K_break) F->loop->out &= F->facts;
+          else assumeHeld(*F->loop);
           leaveTries(F->loop->tries), jump(*F->loop, prev.sym == K_break), F->live = false;
           return false;
         case K_class: case K_import: fail("@misplaced '%s' is only allowed at top level", name(cur.sym));
@@ -2351,8 +2437,8 @@ struct Compiler : Gen, Namespaces {
     Loop* outer = F->loop;
     bodyBegin(lp);
     F->loop = &lp, block(), F->loop = outer;
-    contHere(lp), step(), loopBack(lp);
-    F->facts.reset(), F->live = true;
+    contHere(lp), step(), assumeHeld(lp), loopBack(lp);
+    F->facts = lp.out, F->live = true;
     loopEnd(lp);
   }
   // try { } catch e { }: a throw (or runtime error) inside, at any call depth, continues at the catch with e = the value.
@@ -2556,8 +2642,8 @@ struct Compiler : Gen, Namespaces {
   }
   void ifStmt() {
     Cond no = cond();
+    auto f0 = elseFacts;
     thenBegin(no);
-    auto f0 = F->facts;
     block();
     auto f1 = F->facts;
     bool l1 = F->live, hasElse = atKw(K_else);
@@ -2634,9 +2720,14 @@ struct Compiler : Gen, Namespaces {
     }
     auto ty = varType(F, v);
     if (v.k == LV_LOCAL && isFReg(v.a) && op >= 0 && op <= O_DIV) {
+      bool lnum = v.num;
       unprove(v.a);
       bool rnum = right(0, false);  // the left side is the local itself
-      if (!ty.first || rnum) return fpAssign(v.a, op, rnum);  // a number op= a number: a number
+      if (!ty.first || rnum) {  // a number op= a number: a number
+        fpAssign(v.a, op, rnum, lnum);
+        if (lnum && rnum) prove(v.a);
+        return;
+      }
       ldl(0, v.a), binop(op, v.num, false), storeCheck(ty, false), stl(0, v.a);
       if (v.num) prove(v.a);
       return;
@@ -4548,8 +4639,8 @@ struct Compiler : Gen, Namespaces {
 
   // Tier 2: compile t's source again with its numeric parameters proven (behind an entry guard that falls
   // back to the tier-1 body) and, if `assume`, its recursive calls returning numbers. False if that failed.
-  bool tier2(Tier& t, u32 spec, bool assume) {
-    tiering = true, file = owner = t.file, srcStart = t.text.c_str(), lx = Lexer{srcStart, t.line};
+  bool tier2(Tier& t, u32 spec, bool assume, const std::set<int>& nonNumbers) {
+    notNum = nonNumbers, tiering = true, file = owner = t.file, srcStart = t.text.c_str(), lx = Lexer{srcStart, t.line};
     next(), next(), next();  // fn name (
     Fun f;
     f.tier2 = true, f.spec = spec, f.self = assume && t.cls < 0 ? t.sym : -1, deopt = t.body;
@@ -4724,15 +4815,19 @@ void tierUp(void* p, u32 numArgs) {
   ImageScope image;
   JitBatch writable;
   static Compiler* c;  // on the heap, like `active` below
-  for (bool assume : {true, false}) {
-    struct { Tier* t; u32 m; bool assume, ok; } job{&t, numArgs, assume, false};
-    bool done = guardCompile([](void* v) {
-      auto& j = *(decltype(job)*)v;
-      delete c, c = new Compiler, j.ok = c->tier2(*j.t, j.m, j.assume);
-    }, &job);
-    if (!done) break;  // something tier 2 does not handle (a lambda)
-    if (job.ok) return;
-  }
+  std::set<int> notNum;  // a loop's locals that turned out not to be numbers on every iteration (loopTop)
+  for (bool assume : {true, false})
+    for (int again = 0;; again++) {
+      struct { Tier* t; u32 m; bool assume, ok; std::set<int>* notNum; } job{&t, numArgs, assume, false, &notNum};
+      bool done = guardCompile([](void* v) {
+        auto& j = *(decltype(job)*)v;
+        delete c, c = new Compiler, j.ok = c->tier2(*j.t, j.m, j.assume, *j.notNum);
+      }, &job);
+      if (!done && c->violated >= 0 && again < 32) { notNum.insert(c->violated); continue; }
+      if (!done) return void(t.failed = true);  // something tier 2 does not handle (a lambda)
+      if (job.ok) return;
+      break;
+    }
   t.failed = true;
 }
 // Keep the compile on the heap, so it can be destroyed after a WASM longjmp past its working stack.

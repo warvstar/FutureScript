@@ -928,7 +928,7 @@ constexpr u32 ldp_post(u32 a, u32 b) { return 0xa8c10000 | b << 10 | SP << 5 | a
 constexpr u32 ADR = 0x10000000;  // adr x, label (patched like a conditional branch)
 constexpr u32 blr(u32 n) { return 0xd63f0000 | n << 5; }
 constexpr u32 br(u32 n) { return 0xd61f0000 | n << 5; }
-constexpr u32 RET = 0xd65f03c0, B = 0x14000000, BL = 0x94000000, BRK = 0xd4200000;
+constexpr u32 RET = 0xd65f03c0, B = 0x14000000, BL = 0x94000000, BRK = 0xd4200000, NOP = 0xd503201f;
 constexpr u32 bcond(u32 c) { return 0x54000000 | c; }
 constexpr u32 cbzw(u32 t) { return 0x34000000 | t; }
 constexpr u32 cbzx(u32 t) { return 0xb4000000 | t; }

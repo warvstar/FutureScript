@@ -247,6 +247,9 @@ struct Gen : CState {
     else isNumber(0), open(IF, I64, LIKELY), fneg(), op(ELSE), mv(1, 0), imm(0, 0), slowOp(O_SUB), get(R0), close();
     set(R0);
   }
+  struct Saved { int s; };  // (the arm64 generator's right() operand, in a scratch register: V8 allocates them)
+  Saved saveLeft(int s) { return st(0, s), Saved{s}; }
+  void loadLeft(Saved v) { ld(0, v.s); }
   void unload(u32, int) {}  // see the arm64 generator: V8 drops the dead load
   void beginFun() {}
   void notOp() { i64c(FALSE_), i64c(TRUE_), truthy(), op(SELECT), set(R0); }
@@ -260,6 +263,14 @@ struct Gen : CState {
     else cmp();
     return hasLit = false, Cond{};
   }
+  // && and || in a condition: if (result i32) on the i32s so far, the next term or group inside
+  void andBegin() { open(IF, I32); }
+  void andEnd(Cond&, Cond&) { op(ELSE), i32c(0), close(); }
+  void orBegin(Cond&, Jumps&) { open(IF, I32), i32c(1), op(ELSE); }
+  void orEnd() { close(); }
+  void condDone(Jumps&) {}
+  Cond numberCond() { return isNumber(0), Cond{}; }
+  void sqrtNum() { get(R0), op(F64_REINTERPRET), op(0x9f), op(I64_REINTERPRET), set(R0); }  // f64.sqrt
   Cond nonNilCond() { return get(R0), i64c(NIL), op(I64_NE), Cond{}; }
   Cond truthyCond() { return truthy(), Cond{}; }
   void thenBegin(Cond&) { open(IF); }
@@ -309,8 +320,10 @@ struct Gen : CState {
   }
   void rangeStep(int a) { get(wl(a)), op(F64_CONST), f64(1), op(F64_ADD), set(wl(a)); }
   bool isFReg(int h) { return h >= 0 && h < (int)F->wnum.size() && F->wnum[h]; }
-  void fpAssign(int h, int o, bool rnum) {  // local h op= r1 (or the literal): two numbers stay in the f64 local
+  void fpAssign(int h, int o, bool rnum, bool lnum) {  // local h op= r1 (or the literal): two numbers stay in the f64 local
     u32 L = wl(h);
+    auto right = [&] { hasLit ? (op(F64_CONST), f64(lit)) : (get(R0 + 1), op(F64_REINTERPRET)); };
+    if (lnum && rnum) return get(L), right(), op(F64_ADD + o), set(L), void(hasLit = false);  // (known numbers: no check)
     get(L), get(L), op(F64_EQ);  // a number (a NaN takes the slow path, which handles it too)
     if (!rnum && !hasLit) isNumber(1), op(I32_AND);
     open(IF, VOID, LIKELY), get(L), hasLit ? (op(F64_CONST), f64(lit)) : (get(R0 + 1), op(F64_REINTERPRET)), op(F64_ADD + o), set(L);

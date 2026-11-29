@@ -59,6 +59,30 @@ struct Gen : CState {
     if (off >= 32760) E(addhi(16, 28, off >> 12)), base = 16, off &= 0xfff;
     E(store ? str(r, base, off) : ldr(r, base, off));
   }
+  // right(): the left operand, kept while the right one is computed: in its slot, and when x0 mirrors a d-register,
+  // in a scratch one too (d24 + nesting), read back from there if nothing between called out (which may clobber it:
+  // the code between is scanned for bl and blr). So two numbers don't cross the GPRs and the stack on a loop's chain.
+  // (Its store then isn't needed: a nop.)
+  struct Saved { int s, d, st, at; };
+  Saved saveLeft(int s) {
+    int m = mir(0);
+    if (m < 0 || F->fsaves == 8) return st(0, s), Saved{s, -1, 0, 0};
+    int d = 24 + F->fsaves++;
+    bool made = m == 0 && retarget(d);
+    int at = (int)F->k.c.size();
+    st(0, s);
+    if (!made) E(fmovdd(d, m));
+    return {s, d, at, (int)F->k.c.size()};
+  }
+  void loadLeft(Saved v) {
+    if (v.d < 0) return ld(0, v.s);
+    F->fsaves--;
+    for (size_t i = v.at; i < F->k.c.size(); i++)
+      if (u32 c = F->k.c[i]; (c & 0xfffffc1f) == 0xd63f0000 || (c & 0xfc000000) == 0x94000000) return ld(0, v.s);
+    F->k.c[v.st] = NOP;
+    Mirror m = mirrored();
+    E(fmovxd(0, v.d)), m.d[0] = v.d, noteMirror(m);
+  }
   void ld(u32 r, int s) { E(ldr(r, SP, s * 8)); }
   void st(u32 r, int s) { E(str(r, SP, s * 8)); }
   void addsp(u32 d, int s) {  // d = address of slot s
@@ -83,29 +107,45 @@ struct Gen : CState {
   static bool isF(int h) { return h <= -100; }
   static u32 dOf(int h) { return u32(-h - 100); }
   static u32 regOf(int h) { return u32(18 - h); }
-  void ldl(u32 r, int h) {
-    if (isF(h)) {
-      Mirror m = mirrored();
-      E(fmovxd(r, dOf(h)));
-      if (r < 2) m.d[r] = (int)dOf(h), noteMirror(m);
-    } else if (h >= 0) ld(r, h);
+  void ldl(u32 r, int h) {  // (the other register keeps its mirror: `x * x + cx` stays on the FP side)
+    Mirror m = mirrored();
+    if (isF(h)) E(fmovxd(r, dOf(h)));
+    else if (h >= 0) ld(r, h);
     else if (r != regOf(h)) E(mov(r, regOf(h)));
+    if (r < 2) m.d[r] = isF(h) ? (int)dOf(h) : -1;
+    noteMirror(m);
   }
   // A load that right() makes again after the right operand (see Compiler::right): drop it if it was the last
   // instruction emitted.
   void unload(u32 r, int h) {
+    if (h < 0 && !isF(h) && r == regOf(h)) return;
+    dropLast(isF(h) ? fmovxd(r, dOf(h)) : h >= 0 ? ldr(r, SP, h * 8) : mov(r, regOf(h)));
+  }
+  // When the last two instructions made d0 with an fadd/fsub/fmul/fdiv and copied it to x0 (and no branch lands
+  // between): make them use d instead, so a store of the value into d needs no move on the chain
+  bool retarget(u32 d) {
     auto& c = F->k.c;
-    u32 i = isF(h) ? fmovxd(r, dOf(h)) : h >= 0 ? ldr(r, SP, h * 8) : mov(r, regOf(h));
-    if ((int)c.size() <= F->label + 1 || c.back() != i || (h < 0 && !isF(h) && r == regOf(h))) return;
+    size_t n = c.size();
+    if ((int)n <= F->label + 1 || n < 2 || c[n - 1] != fmovxd(0, 0)) return false;
+    u32 a = c[n - 2], k = a & 0xffe0fc00;
+    if ((a & 31) || (k != 0x1e600800 && k != 0x1e601800 && k != 0x1e602800 && k != 0x1e603800)) return false;
+    c[n - 2] = a | d, c[n - 1] = fmovxd(0, d);
+    return true;
+  }
+  bool dropLast(u32 i) {  // drop the last instruction emitted if it is i, and no branch lands after it
+    auto& c = F->k.c;
+    if ((int)c.size() <= F->label + 1 || c.back() != i) return false;
     c.pop_back(), emitted++;
     if (!F->k.lines.empty() && F->k.lines.back().first == (int)c.size()) F->k.lines.pop_back();
+    return true;
   }
   void stl(u32 r, int h) {
     unprove(h);
     if (isF(h)) {
       Mirror m = mirrored();
       int s = mir(r);
-      if (s != (int)dOf(h)) E(s >= 0 ? fmovdd(dOf(h), s) : fmovdx(dOf(h), r));  // from the FP side when it has it
+      if (s == 0 && r == 0 && retarget(dOf(h))) m.d[1] = m.d[1] == 0 ? -1 : m.d[1];
+      else if (s != (int)dOf(h)) E(s >= 0 ? fmovdd(dOf(h), s) : fmovdx(dOf(h), r));  // from the FP side when it has it
       for (int& d : m.d) if (d == (int)dOf(h)) d = -1;
       if (r < 2) m.d[r] = (int)dOf(h);
       noteMirror(m);
@@ -176,6 +216,10 @@ struct Gen : CState {
     Mirror m = mirrored();
     for (u32 r = 0; r < 2; r++) if (!(r ? rnum : lnum)) E(mvn(9, r)), E(tstq(9)), slow.push_back(E(bcond(EQ)));
     int l = m.d[0], rd = hasLit ? -1 : m.d[1];
+    if (lnum && rnum) {  // read from the d-registers they mirror, and nothing else reads them: their loads go
+      if (rd >= 0) dropLast(fmovxd(1, rd));
+      if (l >= 0) dropLast(fmovxd(0, l));
+    }
     if (l < 0) l = rd == 0 ? 2 : 0, E(fmovdx(l, 0));
     return {(u32)l, d1Right(rd)};
   }
@@ -224,6 +268,37 @@ struct Gen : CState {
       slowOp(slow, op), falsy(), no.push_back(E(bcond(EQ))), patch(yes);
     }
     return hasLit = false, no;
+  }
+  // && and || in a condition: a term's branches out join the ones before it; before the next group after ||, the
+  // group so far branches to the body (patched where the condition ends) and its branches out land here
+  void andBegin() {}
+  void andEnd(Cond& no, Cond& t) {
+    if (no.n + t.n > 12) {  // more than Jumps holds: the ones so far go through one branch
+      int over = E(B), via = E(B);
+      patch(over);
+      for (int j : no) patch(j, via);
+      no = {}, no.push_back(via);
+    }
+    for (int j : t) no.push_back(j);
+  }
+  void orBegin(Cond& no, Jumps& yes) {
+    if (yes.n == 12) {
+      int over = E(B), via = E(B);
+      patch(over);
+      for (int j : yes) patch(j, via);
+      yes = {}, yes.push_back(via);
+    }
+    yes.push_back(E(B));
+    for (int j : no) patch(j);
+    no = {};
+  }
+  void orEnd() {}
+  void condDone(Jumps& yes) { for (int j : yes) patch(j); }
+  Cond numberCond() { Jumps no; E(mvn(9, 0)), E(tstq(9)), no.push_back(E(bcond(EQ))); return no; }  // x0 a number?
+  void sqrtNum() {  // x0 = sqrt(x0), a number
+    int d = mir(0);
+    if (d < 0) E(fmovdx(0, 0)), d = 0;
+    E(0x1e61c000 | u32(d) << 5), E(fmovxd(0, 0)), noteMirror({.d = {0, -1}});  // fsqrt d0, d
   }
   Cond nonNilCond() { Jumps no; E(cmp(0, 27)), no.push_back(E(bcond(EQ))); return no; }
   Cond truthyCond() { Jumps no; falsy(), no.push_back(E(bcond(EQ))); return no; }
@@ -277,9 +352,10 @@ struct Gen : CState {
     if (!isF(a)) E(fmovxd(0, c)), stl(0, a);
   }
   bool isFReg(int h) { return isF(h); }
-  void fpAssign(int h, int op, bool rnum) {  // local in d-register h op= x1
+  void fpAssign(int h, int op, bool rnum, bool lnum) {  // local in d-register h op= x1 (lnum, rnum: known numbers)
     u32 d = dOf(h);
     int rd = mir(1);
+    if (lnum && rnum) return (void)E(farith(op, d, d, d1Right(rd))), void(hasLit = false);
     Jumps slow;
     E(fmovxd(9, d)), E(mvn(9, 9)), E(tstq(9)), slow.push_back(E(bcond(EQ)));  // off the d -> d dependency chain
     if (!rnum) E(mvn(9, 1)), E(tstq(9)), slow.push_back(E(bcond(EQ)));

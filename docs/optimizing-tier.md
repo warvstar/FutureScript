@@ -3,6 +3,12 @@
 Status: design, not started. This is the plan for closing the gap to C on numeric code. Read this before changing
 `tierUp`, the inline caches, or the frame layout.
 
+Since this was written, tier 2 itself has closed part of the gap on loops over locals (bench/results.md): it takes a
+loop's assigned locals to stay numbers, checks that at each back-edge and compiles again without the ones that
+don't; `&&` and `||` in conditions are branches; a left operand waits in a scratch d-register; and `sqrt` is an
+instruction. mandelbrot went from 3.5x to 1.3x of C, natively and in wasm. The rest of this table (nbody, sieve,
+fib) is what that can't reach: it needs speculation on fields and elements, and inlining, as below.
+
 ## Why
 
 `bench/run.py`, best of 5, M2 Max, against clang -O2:

@@ -22,3 +22,8 @@ print("tab\tq\"\\")       // expect: tab	q"\
 var y = x
   - 1                     // a leading '-' starts a new statement, it is not subtraction
 print(y)                  // expect: 30
+// sqrt(x): an instruction when x is a number (checked, or proven in tier 2); the builtin's otherwise
+fn hyp(x) { return sqrt(x * x + 9) }
+var hs = 0
+for i in 0..1500 { hs += hyp(4) }
+print(sqrt(16), hs, hyp(-4)) // expect: 4 7500 5
