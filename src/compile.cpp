@@ -117,6 +117,7 @@ std::unordered_map<std::string, u32*> invBodies;
 
 struct Compiler : Gen, Namespaces {
   Compiler() : Namespaces(installedNames) {}
+  Fun lamOuter;  // tiering a lambda: the stand-in for the function it was made in (Tier::capLocals)
   bool reload = false, echo = false, tiering = false, topTry = false, testing = false;  // testing: compile `test` blocks
   std::vector<TestCase> tests;
   std::string owner;
@@ -2676,6 +2677,8 @@ struct Compiler : Gen, Namespaces {
       if (auto it = specFns.find(nm); it != specFns.end()) spec = &it->second;
     bool inv = cls >= 0 && !f.lambda && !f.test && invClasses.count(cls);  // an outside call checks invariants when it ends
     Fun* outer = F;
+    const char* textAt = cur.p;  // (a lambda's text, for its tier: from its parameters)
+    int textLine = cur.line;
     F = &f, f.noRegs = hasTry(), beginFun();
     if (cls < 0 && !f.lambda && !f.test) f.stub = stub;
     std::vector<int> homes;
@@ -2774,15 +2777,16 @@ struct Compiler : Gen, Namespaces {
     if (edecl) effectsIn(emask, effSite(display(nm), emask, etext)), f.effDecl = true, f.effMask = emask, f.effWho = display(nm), f.effText = etext;
     if (spec || inv) contract(f, nm, nameTok.line, spec, inv, ptys, homes, first);
     Tier* tier = nullptr;  // (tier 2 compiles a function again without its contract: one with a contract stays in tier 1)
-    if (!f.lambda && !f.test && !tiering && !spec && !inv && !noTier && !editorCheck)
-      hotCounter(tier = tierFor(nm), first, homes);
+    std::string tierKey = f.lambda ? "fn@" + std::to_string((uintptr_t)stub) : nm;  // (a lambda's: each compile's its own)
+    if ((!f.lambda || (f.parVar < 0 && !owner.ends_with(".inv@"))) && !f.test && !tiering && !spec && !inv && !noTier && !editorCheck)
+      hotCounter(tier = tierFor(tierKey), first, homes);
     if (!f.arrow) block();
     else scope([&] { while (!accept('}')) at(T_EOF) ? fail("@syntax expected '}'") : item(Statement, [&] { stmt(); }); });
     if (f.live) f.retNum = false;  // can end without a return: returns nil
     pend.push_back({stub, fn, arity, finish(), owner, f.lambda || f.test, {}, envFor(file)});  // a test body is installed like a lambda
-    if (tier && spans[nm].end) {
-      Span& sp = spans[nm];
-      pend.back().tier = {nm, std::string(sp.start, sp.end), file, sp.line, cls, cls < 0 ? intern(nm) : -1, init, stub, nullptr, nullptr, fn, false};
+    if (tier && (f.lambda || spans[nm].end)) {
+      Span sp = f.lambda ? Span{textAt, prevEnd, textLine} : spans[nm];
+      pend.back().tier = {nm, std::string(sp.start, sp.end), file, sp.line, cls, cls < 0 && !f.lambda ? intern(nm) : -1, init, stub, nullptr, nullptr, fn, false};
       pend.back().tier.fieldSites = std::move(f.fieldSites), pend.back().tier.indexSites = std::move(f.indexSites);
       Tier& nt = pend.back().tier;
       nt.pollSites = std::move(f.pollSites), nt.loopSigs = std::move(f.loopSigs), nt.pairs = (f.maxreg + 1) / 2, nt.fpairs = (f.maxfreg + 1) / 2;
@@ -2791,6 +2795,17 @@ struct Compiler : Gen, Namespaces {
         s.lxAt = off(s.lxAt), s.prevAt = off(s.prevAt), s.curAt = off(s.curAt), s.prevEndAt = off(s.prevEndAt), s.startAt = off(s.startAt);
         if (s.startAt < 0 || s.lxAt > sp.end - sp.start) s.fn = nullptr;
         nt.lambdas.push_back(std::move(s));
+      }
+      if (f.lambda) {  // its captures, as the stand-in's locals (homes past any real one)
+        nt.lam = true, nt.arrow = f.arrow, nt.lambdaName = f.lambdaName, nt.key = tierKey, nt.owner = owner;
+        for (size_t i = 0; i < f.caps.size(); i++) {
+          auto [sym, v] = f.caps[i];
+          int h = 1 << 20 | (int)i;
+          auto [ty, site] = varType(f.parent, v);
+          nt.capLocals.push_back({sym, h, v.num, ty, site});
+          if (selfClass(f.parent, v) >= 0) nt.capCls = selfClass(f.parent, v), nt.capSelf = h;
+          nt.caps.push_back({sym, LV{LV_LOCAL, h, 0, v.ro, v.num}});
+        }
       }
     }
     F = outer;
@@ -4516,9 +4531,14 @@ struct Compiler : Gen, Namespaces {
     std::deque<Fun> passes;  // (the optimizing tier may parse twice: gen_ir.h's again())
     for (;;) {
       srcStart = t.text.c_str(), lx = Lexer{srcStart, t.line};
-      next(), next(), next();  // fn name (
+      next();
+      if (!t.lam) next(), next();  // fn name ( (a lambda's text starts at its parameters)
       Fun& f = passes.emplace_back();
       lambdaN = 0;
+      if (t.lam) {  // its captures are the stand-in's locals
+        lamOuter = Fun{}, lamOuter.locals = t.capLocals, lamOuter.cls = t.capCls, lamOuter.selfHome = t.capSelf, owner = t.owner;
+        f.lambda = true, f.arrow = t.arrow, f.lambdaName = t.lambdaName, f.caps = t.caps, f.parent = &lamOuter;
+      }
       f.tier2 = true, f.spec = spec, f.self = assume && t.cls < 0 ? t.sym : -1, deopt = t.body;
       function(f, t.cls, t.init, t.name, t.stub, t.fn);
 #if FUT_OPT_TU
@@ -4597,7 +4617,10 @@ struct Compiler : Gen, Namespaces {
       fix(p.k);
       u32* body = jitInstall(p.k);
       patchStub(p.stub, body);
-      if (!p.lambda) {  // a new tier-1 body: any tier-2 version of the old one goes
+      if (p.tier.lam) {  // a lambda's tier (its key is this compile's own)
+        Tier& t = tiers[p.tier.key];
+        t = std::move(p.tier), t.stub = p.stub, t.body = body;
+      } else if (!p.lambda) {  // a new tier-1 body: any tier-2 version of the old one goes
         Tier& t = tiers[p.owner];
         if (t.fast) jitRetire(t.fast);
         for (auto [l, c] : t.osr) if (c) jitRetire(c);

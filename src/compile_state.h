@@ -21,7 +21,11 @@ struct Tier { std::string name, text, file; int line = 0, cls = -1, sym = -1; bo
              // callee-saved pairs, and each loop's OSR code (nullptr: it failed to compile)
              std::vector<std::pair<u32, int>> pollSites; std::vector<uint64_t> loopSigs; int pairs = 0, fpairs = 0;
              std::vector<std::pair<int, u32*>> osr;
-             std::vector<LambdaSite> lambdas; };  // (Fun::lambdaSites, positions from text's start)
+             std::vector<LambdaSite> lambdas;  // (Fun::lambdaSites, positions from text's start)
+             // a lambda's own (key: its map key; text from its parameters): its captures, as locals of a stand-in
+             // for the function it was made in, with what tier 1 knew of them (declared types; a captured self's class)
+             bool lam = false, arrow = false; int lambdaName = -1, capCls = -1, capSelf = 0; std::string key, owner;
+             std::vector<std::pair<int, LV>> caps; std::vector<Fun::Local> capLocals; };
 #if !__wasm__
 bool optTierUp(Tier& t, u32 numArgs);  // opt.cpp: the optimizing tier (unless FUT_OPT=0)
 u32* optOSR(Tier& t, int loop);        // opt.cpp: t optimized, entered at loop `loop` from a tier-1 frame (or nullptr)

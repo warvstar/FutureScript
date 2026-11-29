@@ -7,7 +7,7 @@ phase 4 that sieve needed, and OSR; inlining (phase 3) and the wasm lowering are
 What exists:
 - `src/opt.cpp` compiles `compile.cpp` a second time in `namespace opt`, over `src/gen_ir.h` (`FUT_OPT_TU`). The
   translation-unit-wide state moved to `src/compile_state.h`, shared by both. `tierUp` tries `optTierUp` first; a
-  function it can't compile (a lambda's own body, invariants) goes to tier 2.
+  function it can't compile (invariants, a few rare forms) goes to tier 2.
 - `src/ir.h`: the IR and on-the-fly SSA (Braun et al.) over tier 1's locations. `src/lower_a64.h`: the passes below,
   block order with cold code last, critical-edge splitting, types (a number in a d-register, or boxed in an
   x-register), live ranges with holes, allocation with phi hints and spill-slot reuse, emission.
@@ -22,7 +22,11 @@ What exists:
   registers saved; counts match tier 1's exactly, OSR included: `tests/opt_effects.fut`, `tests/opt_steps.fut`).
 - **Functions that make lambdas** (tier 2 too): tier 1 records each lambda it compiles in a function (`LambdaSite`:
   its `Fn`, its captures, the parser's state past its body); tiering makes the same closure, its captures found again
-  by name (this parse may keep a local in another register), and parses on from there (`tests/opt_lambdas.fut`).
+  by name (this parse may keep a local in another register), and parses on from there. A hot lambda tiers up
+  itself: tier 1 gives each lambda it compiles a `Tier` of its own (keyed by its stub, so a reload never retires code
+  an old closure may still call), with its text from its parameters and its captures as the locals of a stand-in for
+  the function it was made in (their declared types, a captured `self`'s class); captures are `CAPLOAD`/`CAPSTORE`
+  on the closure (`tests/opt_lambdas.fut`).
 - **Speculation without frame states.** Pass 1 compiles the function with guards; if it placed any, the function is
   parsed again into the same IR as pass 2, generically and cold. A guard that fails jumps into pass 2 at the same
   generator call (its "tick"), and SSA construction carries every location's value across that edge, so nothing

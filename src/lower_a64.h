@@ -428,7 +428,7 @@ struct Lower {
   static bool killsFacts(const Ins& i) {
     switch (i.op) {
       case ir::CALL: case ir::CALLW: case ir::CONSTRUCT: case ir::HELPER: case ir::POLL: case ir::FIELD: case ir::INDEX:
-      case ir::LISTPUSH: case ir::COLLECT: case ir::NEG: case ir::EFFIN: return true;
+      case ir::LISTPUSH: case ir::COLLECT: case ir::NEG: case ir::EFFIN: case ir::CAPSTORE: return true;
       case ir::BIN: return i.flags != 3;
       case ir::BRANCH: return i.sub == ir::C_CMP && i.flags != 3;
       default: return false;
@@ -471,14 +471,14 @@ struct Lower {
   Key factOf(const Ins& i) {
     switch (i.sub) {
       case ir::C_HDR: return {i.sub, R(i.a), f.ins[R(i.b)].k};
-      case ir::C_NEBITS: case ir::C_KIND: return {i.sub, R(i.a), i.k * 2 + (i.flags & 1)};
+      case ir::C_NEBITS: case ir::C_KIND: return {i.sub | (i.flags & 1) << 8, R(i.a), i.k};  // (flags 1 a fact of its own)
       case ir::C_NOTXN: return {i.sub, -1, 0};
       case ir::C_ISNUM: return {i.sub, R(i.a), 0};
       case ir::C_INBOUNDS: return {i.sub, R(i.a), R(i.b)};
       default: return {-1, 0, 0};
     }
   }
-  static bool lasting(int cond) { return cond == ir::C_NEBITS || cond == ir::C_KIND || cond == ir::C_INBOUNDS || cond == ir::C_ISNUM; }
+  static bool lasting(int cond) { cond &= 255; return cond == ir::C_NEBITS || cond == ir::C_KIND || cond == ir::C_INBOUNDS || cond == ir::C_ISNUM; }
   // Runs block b's code over s; with apply, also drops what s already knows. Returns whether anything changed.
   std::vector<char> mentioned;  // values some fact has named (in this run of available()): only they need forgetting
   void mention(int v) { if (v >= 0 && v < (int)mentioned.size()) mentioned[v] = 1; }
@@ -628,7 +628,7 @@ struct Lower {
     if (v <= 0 || isConst(v) || f.fwd[v] >= 0) return false;
     ir::Op o = f.ins[v].op;
     return !ir::isTerm(o) && o != ir::GSTORE && o != ir::POLL && o != ir::TYPECHK && o != ir::VMSTORE && o != ir::SETSLOT && o != ir::SETELEM &&
-           o != ir::TRYBEGIN && o != ir::TRYEND && o != ir::TSTORE && o != ir::FUEL;
+           o != ir::TRYBEGIN && o != ir::TRYEND && o != ir::TSTORE && o != ir::FUEL && o != ir::CAPSTORE;
   }
   void intervals() {
     size_t n = f.ins.size();
@@ -1084,6 +1084,25 @@ struct Lower {
       }
       case ir::VMLOAD: { u32 d = dstX(v); E(i.flags & 2 ? ldrw(d, 28, (u32)i.k) : ldr(d, 28, (u32)i.k)), putX(v, d); return; }
       case ir::VMSTORE: { u32 r = i.a >= 0 ? getX(i.a, 9) : 31; E(i.flags & 2 ? strw(r, 28, (u32)i.k) : str(r, 28, (u32)i.k)); return; }
+      case ir::CAPLOAD: {
+        if (dead) return;
+        E(andaddr(10, getX(i.a, 10)));
+        u32 d = dstX(v);
+        E(ldr(d, 10, u32(CLO_ENV + 8 * i.k))), putX(v, d);
+        return;
+      }
+      case ir::CAPSTORE: {  // as tier 1's capStore: straight in, unless a transaction is open
+        E(andaddr(9, getX(i.a, 9)));
+        u32 val = getX(i.b, 11);
+        E(ldrw(16, 28, 4));
+        int fast = E(cbzw(16));
+        E(mov(0, val)), E(mov(1, 9)), E(movz(2, (u32)i.k, 0));
+        auto live = saveLive();
+        call(H_CAPSET), restoreLive(live);
+        int done = E(B);
+        patchHere(fast), E(str(val, 9, u32(CLO_ENV + 8 * i.k))), patchHere(done);
+        return;
+      }
       case ir::FUEL: {  // a step, as tier 1's FUEL (gen_a64.h), with what is live saved around rt_fuel
         E(ldr(16, 28, FOFF)), E(subsi(16, 16, 1)), E(str(16, 28, FOFF));
         int ok = E(bcond(PL));
@@ -1484,7 +1503,7 @@ struct Lower {
 
   void dump() {
     static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "bin", "neg", "not", "addi", "gload", "gstore", "call", "helper", "poll",
-                                  "field", "index", "callw", "construct", "listpush", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "trybegin", "tryend", "tstore", "tload", "caught", "fuel", "effin", "jmp", "branch", "ret"};
+                                  "field", "index", "callw", "construct", "listpush", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "trybegin", "tryend", "tstore", "tload", "caught", "fuel", "capload", "capstore", "effin", "jmp", "branch", "ret"};
     for (int b : order) {
       fprintf(stderr, "b%d [%d..%d] preds", b, bstart[b], bend[b]);
       for (int p : f.blocks[b].preds) fprintf(stderr, " b%d", p);

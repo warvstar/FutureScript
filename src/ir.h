@@ -56,6 +56,8 @@ enum Op : uint8_t {
   TLOAD,      // in a landing: location k's copy
   CAUGHT,     // in a landing: the value thrown (x0)
   FUEL,       // a step (fuel.cpp): vm->fuel - 1, and rt_fuel when it goes below zero (it may raise [budget])
+  CAPLOAD,    // capture k of closure a (a lambda's own closure)
+  CAPSTORE,   // capture k of closure a = b (in a transaction, rt_capset saves the closure first)
   EFFIN,      // a function's declared effects k (site k2) in force, as tier 1's effectsIn; the old vm->allowed
   JMP,     // succ[0]
   BRANCH,  // sub: Cond; true: succ[0], false: succ[1]

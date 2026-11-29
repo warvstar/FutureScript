@@ -405,8 +405,8 @@ struct Gen : CState {
     for (int i = 0; i < n; i++) c.args.push_back(fn.read(1000 + base + i));
     wr(0, add(std::move(c))), F->depth = base;
   }
-  void capLoad(int) { no("a capture"); }
-  void capStore(int) { no("a capture"); }
+  void capLoad(int i) { fn.line = line(), wr(0, add({.op = ir::CAPLOAD, .a = fn.read(hv(F->cloHome)), .k = i})); }
+  void capStore(int i) { fn.line = line(), add({.op = ir::CAPSTORE, .a = fn.read(hv(F->cloHome)), .b = rd(0), .k = i}); }
   void effectsIn(uint64_t mask, int site) {  // (the old allowed effects and who in two slots, as tier 1's)
     int s = F->effHome = slot();
     slot();
