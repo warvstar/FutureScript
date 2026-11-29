@@ -23,7 +23,7 @@ struct LowerWasm : Passes {
   Code k;
   int line = 0;
   explicit LowerWasm(ir::Func& fn) : Passes(fn) {}
-  enum : uint8_t { RETURN_ = 0x0f, DROP = 0x1a, BR_TABLE = 0x0e, F64_SQRT = 0x9f };
+  enum : uint8_t { RETURN_ = 0x0f, DROP = 0x1a, BR_TABLE = 0x0e, F64_SQRT = 0x9f, THROW = 0x08, I32_MUL = 0x6c };
   enum { NOHINT = -1, UNLIKELY = 0, LIKELY = 1 };
 
   // ---- emission ----
@@ -48,7 +48,7 @@ struct LowerWasm : Passes {
   }
   void vconst(uint64_t v) { isObj(v) ? (op(I64_CONST), rel((void*)(uintptr_t)(v & ADDR), REL_BOX)) : i64c((int64_t)v); }
   static u32 vo(const void* p) { return (u32)((const char*)p - (const char*)vm); }
-  u32 vmL = 0, lblL = 0;
+  u32 vmL = 0, lblL = 0, actL = 0, excL = 0, resumeL = 0;  // (try: the one open, the value thrown, a catch re-entering)
   void vmb() { get(vmL); }
 
   // Labels: what each open block, loop or if is (its kind, and the block it leads to), for branches to name it.
@@ -112,32 +112,73 @@ struct LowerWasm : Passes {
   static constexpr uint8_t CMP[] = {F64_EQ, F64_NE, F64_LT, F64_LE, F64_GT, F64_GE};
 
   // ---- the parts, the structure, liveness ----
-  std::vector<char> inD, merge, loopHead;
-  std::vector<int> dIdx, dOrder;
-  std::vector<std::vector<int>> kids;  // S's dominator tree
+  // S: what block 0 reaches without entering pass 2's copy. D: pass 2's copy and try's landings, and all they reach.
+  // A block in both (the code after a try, which its catch reaches too) is emitted twice, once in each.
+  std::vector<char> inS, inD, merge, loopHead;
+  std::vector<int> dIdx, dOrder, sAt, sIdom;  // D's cases; S's reverse postorder and dominators (its own: no landings)
+  std::vector<std::vector<int>> kids;        // S's dominator tree
+  bool sOnly(int b) { return inS[b] && !inD[b]; }
+  bool sDominates(int a, int b) {
+    for (;;) {
+      if (a == b) return true;
+      if (b == 0 || sIdom[b] < 0) return false;
+      b = sIdom[b];
+    }
+  }
   void parts() {
-    if (!f.landings.empty()) no("try");
     size_t nb = f.blocks.size();
-    inD.assign(nb, 0), merge.assign(nb, 0), loopHead.assign(nb, 0), dIdx.assign(nb, -1), kids.assign(nb, {});
-    for (int b : rpo) inD[b] = f.blocks[b].generic;
-    for (int b : rpo)
-      for (int s : f.blocks[b].succ)
-        if (s >= 0 && inD[b] && !inD[s]) no("an edge from the generic copy back into speculated code");
-    std::vector<int> fwd(nb, 0);
-    for (int b : rpo) {
-      if (inD[b]) continue;
-      for (int p : f.blocks[b].preds) {
-        if (p >= (int)nb || rpoAt[p] < 0) continue;
-        if (rpoAt[p] >= rpoAt[b]) {
-          if (!dominates(b, p)) no("an irreducible loop");
+    inS.assign(nb, 0), inD.assign(nb, 0), merge.assign(nb, 0), loopHead.assign(nb, 0), dIdx.assign(nb, -1), kids.assign(nb, {});
+    std::vector<int> work;
+    for (int b : rpo) if (f.blocks[b].generic || f.blocks[b].landing) inD[b] = 1, work.push_back(b);
+    while (!work.empty()) {
+      int b = work.back();
+      work.pop_back();
+      for (int s : f.blocks[b].succ) if (s >= 0 && !inD[s]) inD[s] = 1, work.push_back(s);
+    }
+    // S in reverse postorder, by a DFS from block 0 that stays out of pass 2's copy
+    std::vector<int> post, state(nb, 0);
+    std::vector<std::pair<int, int>> stack{{0, 0}};
+    state[0] = 1;
+    while (!stack.empty()) {
+      auto& [b, i] = stack.back();
+      if (i < 2) {
+        int s = f.blocks[b].succ[i++];
+        if (s >= 0 && !state[s] && !f.blocks[s].generic) state[s] = 1, stack.push_back({s, 0});
+        continue;
+      }
+      post.push_back(b), stack.pop_back();
+    }
+    std::vector<int> srpo(post.rbegin(), post.rend());
+    sAt.assign(nb, -1);
+    for (int i = 0; i < (int)srpo.size(); i++) sAt[srpo[i]] = i, inS[srpo[i]] = 1;
+    std::vector<std::vector<int>> sp(nb);  // S's edges, by target
+    for (int b : srpo) for (int s : f.blocks[b].succ) if (s >= 0 && inS[s]) sp[s].push_back(b);
+    sIdom.assign(nb, -1), sIdom[0] = 0;  // (Cooper, Harvey and Kennedy)
+    auto meet = [&](int a, int c) {
+      while (a != c) {
+        while (sAt[a] > sAt[c]) a = sIdom[a];
+        while (sAt[c] > sAt[a]) c = sIdom[c];
+      }
+      return a;
+    };
+    for (bool again = true; again;) {
+      again = false;
+      for (int b : srpo) {
+        if (b == 0) continue;
+        int d = -1;
+        for (int p : sp[b]) if (sIdom[p] >= 0) d = d < 0 ? p : meet(p, d);
+        if (d != sIdom[b]) sIdom[b] = d, again = true;
+      }
+    }
+    for (int b : srpo) {
+      int fwd = 0;
+      for (int p : sp[b])
+        if (sAt[p] >= sAt[b]) {
+          if (!sDominates(b, p)) no("an irreducible loop");
           loopHead[b] = 1;
-        } else fwd[b]++;
-      }
-      merge[b] = fwd[b] > 1;
-      if (b != 0) {
-        if (idom[b] < 0 || idom[b] >= (int)nb || inD[idom[b]]) no("a block with no dominator");
-        kids[idom[b]].push_back(b);
-      }
+        } else fwd++;
+      merge[b] = fwd > 1;
+      if (b != 0) kids[sIdom[b]].push_back(b);
     }
     for (int b : order) if (inD[b]) dIdx[b] = (int)dOrder.size(), dOrder.push_back(b);
     for (int b : rpo) if (inD[b] && dIdx[b] < 0) dIdx[b] = (int)dOrder.size(), dOrder.push_back(b);
@@ -223,8 +264,7 @@ struct LowerWasm : Passes {
             for (uint64_t bits = live[w]; bits; bits &= bits - 1) {
               int x = int(w * 64 + __builtin_ctzll(bits));
               if (!boxed(x)) continue;
-              bool here = inD[f.ins[x].block] == inD[b];
-              if (!here) needSlot[x] = 1;
+              if (sOnly(f.ins[x].block) && !inS[b]) needSlot[x] = 1;  // (stored where D is entered: dEntry)
               else if (rare(f.ins[v])) rareLive[v].push_back(x), needSlot[x] = 1;
               else spillDef[x] = needSlot[x] = 1;
             }
@@ -234,12 +274,12 @@ struct LowerWasm : Passes {
     for (size_t v = 1; v < n; v++) if (needSlot[v]) slot[v] = nslots++;
     for (int t : dOrder) {  // D entered from S: what it needs made in S, stored on the way in
       bool fromS = false;
-      for (int p : f.blocks[t].preds) if (p < (int)nb && rpoAt[p] >= 0 && !inD[p]) fromS = true;
+      for (int p : f.blocks[t].preds) if (!inS[t] && p < (int)nb && inS[p]) fromS = true;
       if (!fromS) continue;
       for (size_t w = 0; w < nw; w++)
         for (uint64_t bits = in[t][w]; bits; bits &= bits - 1) {
           int x = int(w * 64 + __builtin_ctzll(bits));
-          if (needSlot[x] && !spillDef[x] && !inD[f.ins[x].block]) dEntry[t].push_back(x);
+          if (needSlot[x] && !spillDef[x] && sOnly(f.ins[x].block)) dEntry[t].push_back(x);
         }
     }
     use.assign(n, 0);
@@ -253,9 +293,15 @@ struct LowerWasm : Passes {
   std::vector<char> use;  // used anywhere
 
   // ---- the frame: FP = sp - size; from FP up, the argument window, the collector's slots, invariant records ----
-  int wslots = 0, invBase = 0, size = 0;
-  std::map<int64_t, int> invAt;
+  int wslots = 0, invBase = 0, tryBase = 0, copyBase = 0, size = 0;
+  std::map<int64_t, int> invAt, copyAt;  // an invariant record (tier 1's slot); a location's copy for try's catches
+  bool anyTry = false;
+  // A try's record, six words: vm->txn, vm->allowed, vm->hstack, vm->who (and budgets), vm->inv as it began; the
+  // try open around it (its index + 1) and its landing (D's case), two i32s.
+  u32 recOff(int64_t t) const { return slotOff(tryBase + 6 * (int)t); }
+  u32 copyOff(int64_t var) const { return slotOff(copyBase + copyAt.at(var)); }
   u32 slotOff(int s) const { return u32(8 * (wslots + s)); }
+  int tries = 0;
   void frame() {
     for (int b : rpo)
       for (int v : f.blocks[b].code) {
@@ -264,9 +310,11 @@ struct LowerWasm : Passes {
         if (i.op == ir::CALLW || i.op == ir::CONSTRUCT || i.op == ir::COLLECT || i.op == ir::CALL) wslots = std::max(wslots, (int)i.args.size());
         if (i.op == ir::LISTPUSH) wslots = std::max(wslots, 2);
         if (i.op == ir::INVENTER || i.op == ir::INVLEAVE) invAt.try_emplace(i.k, (int)invAt.size());
+        if (i.op == ir::TRYBEGIN || i.op == ir::TRYEND) tries = std::max(tries, (int)i.k + 1), anyTry |= i.op == ir::TRYBEGIN;
+        if (i.op == ir::TSTORE || i.op == ir::TLOAD) copyAt.try_emplace(i.k, (int)copyAt.size());
       }
-    invBase = nslots;
-    int words = wslots + nslots + 2 * (int)invAt.size();
+    invBase = nslots, tryBase = invBase + 2 * (int)invAt.size(), copyBase = tryBase + 6 * tries;
+    int words = wslots + copyBase + (int)copyAt.size();
     if (words > 4000) no("a frame that large");
     size = (words * 8 + 15) & ~15;
     if (!size && f.calls) size = 16;  // (keeps the stack check, for recursion)
@@ -562,7 +610,21 @@ struct LowerWasm : Passes {
         mem(I64_LOAD, 3, 0);
         return def(v);
       case ir::OSRLOAD: no("OSR");
-      case ir::TRYBEGIN: case ir::TRYEND: case ir::TSTORE: case ir::TLOAD: case ir::CAUGHT: no("try");
+      case ir::TRYBEGIN: {  // the record (tier 1's tryBegin, and the try open around it); a throw lands at k2
+        u32 r = recOff(i.k);
+        get(FP), vmb(), mem(I32_LOAD, 2, vo(&vm->txn)), op(I64_EXTEND_U), mem(I64_STORE, 3, r);
+        get(FP), vmb(), mem(I64_LOAD, 3, vo(&vm->allowed)), mem(I64_STORE, 3, r + 8);
+        get(FP), vmb(), mem(I64_LOAD, 3, vo(&vm->hstack)), mem(I64_STORE, 3, r + 16);
+        get(FP), vmb(), mem(I64_LOAD, 3, vo(&vm->who)), mem(I64_STORE, 3, r + 24);  // (and vm->budgets)
+        get(FP), vmb(), mem(I64_LOAD, 3, vo(&vm->inv)), mem(I64_STORE, 3, r + 32);
+        get(FP), get(actL), mem(I32_STORE, 2, r + 40), get(FP), i32c(dIdx.at(i.k2)), mem(I32_STORE, 2, r + 44);
+        i32c((int32_t)i.k + 1), set(actL);
+        return;
+      }
+      case ir::TRYEND: get(FP), mem(I32_LOAD, 2, recOff(i.k) + 40), set(actL); return;
+      case ir::TSTORE: get(FP), push(i.a, I64), mem(I64_STORE, 3, copyOff(i.k)); return;
+      case ir::TLOAD: if (!live) return; get(FP), mem(I64_LOAD, 3, copyOff(i.k)); return def(v);
+      case ir::CAUGHT: if (!live) return; get(excL); return def(v);
       default: no("an instruction");
     }
   }
@@ -626,32 +688,32 @@ struct LowerWasm : Passes {
     for (auto [ph, a] : ms) push(a, wty(ph));
     for (size_t j = ms.size(); j-- > 0;) set((u32)loc[ms[j].first]);
   }
-  void blockStart(int b) {  // phis that the collector must see; S's values D needs, on the way in from S
+  void blockStart(int b, bool d) {  // phis that the collector must see; S's values D needs, on the way in from S
     for (int ph : phis(b)) if (spillDef[ph]) spill(ph);
-    if (auto it = dEntry.find(b); it != dEntry.end()) for (int x : it->second) spill(x);
+    if (auto it = dEntry.find(b); d && it != dEntry.end()) for (int x : it->second) spill(x);
   }
-  void body(int b) {  // b's instructions; then its terminator, by term
-    blockStart(b);
+  void body(int b, bool d) {  // b's instructions (as in S, or in D); then its terminator
+    blockStart(b, d);
     for (int v : f.blocks[b].code) {
       if (f.fwd[v] >= 0) continue;
       line = f.ins[v].line;
-      if (ir::isTerm(f.ins[v].op)) return inD[b] ? termD(b, v) : termS(b, v);
+      if (ir::isTerm(f.ins[v].op)) return d ? termD(b, v) : termS(b, v);
       emit(v);
     }
     no("a block with no end");
   }
   void noMoves(int t) { if (!phis(t).empty()) no("phis on a branch's edge"); }
-  int coldHint(int t) { return f.blocks[t].cold || inD[t] ? UNLIKELY : NOHINT; }
+  int coldHint(int t) { return f.blocks[t].cold || !inS[t] ? UNLIKELY : NOHINT; }
 
   // ---- S: structured ----
-  bool isBr(int x, int t) { return inD[t] || rpoAt[t] <= rpoAt[x] || merge[t]; }
+  bool isBr(int x, int t) { return !inS[t] || sAt[t] <= sAt[x] || merge[t]; }
   void go(int x, int t) {  // control from x to t (its moves made)
-    if (inD[t]) return i32c(dIdx[t]), set(lblL), op(BR), u(depthOf(TOD, -1));
-    if (rpoAt[t] <= rpoAt[x]) return op(BR), u(depthOf(LOOPHEAD, t));
+    if (!inS[t]) return i32c(dIdx[t]), set(lblL), op(BR), u(depthOf(TOD, -1));
+    if (sAt[t] <= sAt[x]) return op(BR), u(depthOf(LOOPHEAD, t));
     if (merge[t]) return op(BR), u(depthOf(FOLLOW, t));
     doTree(t);
   }
-  u32 brDepth(int x, int t) { return rpoAt[t] <= rpoAt[x] ? depthOf(LOOPHEAD, t) : depthOf(FOLLOW, t); }
+  u32 brDepth(int x, int t) { return sAt[t] <= sAt[x] ? depthOf(LOOPHEAD, t) : depthOf(FOLLOW, t); }
   void termS(int x, int v) {
     Ins& i = f.ins[v];
     if (i.op == ir::RET) return push(i.a, I64), op(RETURN_);
@@ -661,21 +723,21 @@ struct LowerWasm : Passes {
     noMoves(t), noMoves(fl);
     cond(v);
     if (t == fl) return op(DROP), go(x, t);
-    if (isBr(x, t) && !inD[t]) return hint(coldHint(t)), op(BR_IF), u(brDepth(x, t)), go(x, fl);
-    if (isBr(x, fl) && !inD[fl]) return op(I32_EQZ), hint(coldHint(fl)), op(BR_IF), u(brDepth(x, fl)), go(x, t);
-    if (inD[fl] || f.blocks[fl].cold) return op(I32_EQZ), open(IF, VOID, UNLIKELY), go(x, fl), close(), go(x, t);
-    if (inD[t] || f.blocks[t].cold) return open(IF, VOID, UNLIKELY), go(x, t), close(), go(x, fl);
+    if (isBr(x, t) && inS[t]) return hint(coldHint(t)), op(BR_IF), u(brDepth(x, t)), go(x, fl);
+    if (isBr(x, fl) && inS[fl]) return op(I32_EQZ), hint(coldHint(fl)), op(BR_IF), u(brDepth(x, fl)), go(x, t);
+    if (!inS[fl] || f.blocks[fl].cold) return op(I32_EQZ), open(IF, VOID, UNLIKELY), go(x, fl), close(), go(x, t);
+    if (!inS[t] || f.blocks[t].cold) return open(IF, VOID, UNLIKELY), go(x, t), close(), go(x, fl);
     open(IF), go(x, t), op(ELSE), go(x, fl), close();
   }
   void doTree(int x) {
     std::vector<int> ys;  // x's children in the dominator tree that edges merge into, the last in RPO first
     for (int y : kids[x]) if (merge[y]) ys.push_back(y);
-    std::sort(ys.begin(), ys.end(), [&](int a, int c) { return rpoAt[a] > rpoAt[c]; });
+    std::sort(ys.begin(), ys.end(), [&](int a, int c) { return sAt[a] > sAt[c]; });
     if (loopHead[x]) open(LOOP, VOID, NOHINT, {LOOPHEAD, x}), within(x, ys, 0), close();
     else within(x, ys, 0);
   }
   void within(int x, const std::vector<int>& ys, size_t j) {
-    if (j == ys.size()) return body(x);
+    if (j == ys.size()) return body(x, false);
     open(BLOCK, VOID, NOHINT, {FOLLOW, ys[j]}), within(x, ys, j + 1), close();
     doTree(ys[j]);
   }
@@ -696,6 +758,25 @@ struct LowerWasm : Passes {
     if (t == fl) return op(DROP), jumpD(x, t);
     if (dIdx[t] == dIdx[x] + 1) return op(I32_EQZ), open(IF), jumpD(x, fl), close();
     open(IF), i32c(dIdx[t]), set(lblL), op(BR), u(depthOf(DISP, -1)), close(), jumpD(x, fl);
+  }
+
+  // A throw out of the body: with no try open here, on to the caller (the host's lastThrown keeps its trace); else
+  // the state back as the try's record has it (tier 1's tryCatch), and its landing, through D.
+  void catchAll() {
+    set(excL);
+    get(actL), op(I32_EQZ), open(IF, VOID, UNLIKELY), get(excL), op(THROW), u(0), close();
+    get(FP), get(actL), i32c(1), op(I32_SUB), i32c(48), op(I32_MUL), op(I32_ADD), set(T);  // T = its record - tryBase
+    u32 r = slotOff(tryBase);
+    vmb(), mem(I32_LOAD, 2, vo(&vm->budgets)), get(T), mem(I32_LOAD, 2, r + 28), op(I32_NE), open(IF, VOID, UNLIKELY);
+    get(T), mem(I32_LOAD, 2, r + 28), callH(H_BUDGET), close();  // (budget() calls in it give back their steps)
+    vmb(), get(T), mem(I64_LOAD, 3, r + 8), mem(I64_STORE, 3, vo(&vm->allowed));
+    vmb(), get(T), mem(I64_LOAD, 3, r + 16), mem(I64_STORE, 3, vo(&vm->hstack));
+    vmb(), get(T), mem(I64_LOAD, 3, r + 24), mem(I64_STORE, 3, vo(&vm->who));
+    vmb(), get(T), mem(I64_LOAD, 3, r + 32), mem(I64_STORE, 3, vo(&vm->inv));
+    vmb(), mem(I32_LOAD, 2, vo(&vm->txn)), get(T), mem(I64_LOAD, 3, r), op(I32_WRAP), op(I32_GT_U), open(IF, VOID, UNLIKELY);
+    get(excL), get(T), mem(I64_LOAD, 3, r), callH(H_TXUNWIND), set(excL), close();
+    get(T), mem(I32_LOAD, 2, r + 44), set(lblL), get(T), mem(I32_LOAD, 2, r + 40), set(actL), i32c(1), set(resumeL);
+    op(BR), u(0);  // (the loop: into the body again)
   }
 
   // ---- the function ----
@@ -746,10 +827,16 @@ struct LowerWasm : Passes {
       for (int v : f.blocks[b].code)
         if (tracked(v) && use[v]) loc[v] = (int)newLocal(wty(v));
     vmL = newLocal(I32), lblL = newLocal(I32);
+    if (anyTry) actL = newLocal(I32), excL = newLocal(I64), resumeL = newLocal(I32);
     line = f.ins.size() > 1 ? f.ins[1].line : 0;
     k.lines.push_back({0, line});
     prologue();
+    if (anyTry) {  // the body in a try_table: a throw while a try is open goes to its landing, through D
+      for (auto& [var, j] : copyAt) get(FP), i64c(0), mem(I64_STORE, 3, slotOff(copyBase + j));  // (a copy not made yet)
+      open(LOOP), open(BLOCK, I64), open(TRY_TABLE), u(1), b(0), u(0), u(0);  // one catch: tag 0, to the block
+    }
     if (!dOrder.empty()) open(BLOCK, VOID, NOHINT, {TOD, -1});
+    if (anyTry) get(resumeL), op(BR_IF), u(0);  // (a catch: to its landing)
     doTree(0);
     if (!dOrder.empty()) {
       close();
@@ -759,10 +846,12 @@ struct LowerWasm : Passes {
       get(lblL), op(BR_TABLE), u(n);
       for (int j = 0; j < n; j++) u(j);
       u(0);
-      for (int j = 0; j < n; j++) close(), body(dOrder[j]);
+      for (int j = 0; j < n; j++) close(), body(dOrder[j], true);
       close();
     }
-    op(UNREACHABLE), op(ENDOP);
+    op(UNREACHABLE);
+    if (anyTry) close(), op(UNREACHABLE), close(), catchAll(), close(), op(UNREACHABLE);
+    op(ENDOP);
     return std::move(k);
   }
 };

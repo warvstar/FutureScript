@@ -2,7 +2,7 @@
 
 Status: on by default natively (arm64); `FUT_OPT=0` turns it off. Phases 1 and 2 are done there, with the pieces of
 phase 4 that sieve needed, OSR, contracts, and inlining (phase 3: direct calls and monomorphic methods). On wasm
-(`src/lower_wasm.h`) it is behind a flag (`fut_init`'s 16: `FUT_OPT_WASM=1 node web/run.mjs`), without try, OSR or
+(`src/lower_wasm.h`) it is behind a flag (`fut_init`'s 16: `FUT_OPT_WASM=1 node web/run.mjs`), without OSR or
 inlining yet (see Lowering). Read this before changing
 `tierUp`, the inline caches, or the frame layout.
 
@@ -265,8 +265,11 @@ Each pass is short, and each is tested against tier 1 by running the specs.
   - Wasm has no sampler, and a function with no parameters no call counter: with the tier on, tier 1's loops count
     their iterations in a local (`gen_wasm.h` loopCount), and 10 x HOT of them in one frame tier the function up
     for its next call.
-  - Not yet: try (wasm exception handling), OSR (an entry that takes tier 1's frame), inlining (wasm line tables
-    have no inlined frames).
+  - try: a function with one runs its body in a `try_table`. A throw with no try open (a local holds which one is)
+    goes on to the caller (the host's `lastThrown` keeps its trace); else the catch puts back what the try's record
+    saved (tier 1's tryCatch) and re-enters the body at the landing, through D. What a landing reaches is in D, so
+    the code after a try, which both the try's end and its catch reach, is emitted in both parts.
+  - Not yet: OSR (an entry that takes tier 1's frame), inlining (wasm line tables have no inlined frames).
   - First numbers (wasm, best of 5, tier 2 against this): leibniz 194 ms to 45 (C: 45), nbody 162 to 81, sieve 243
     to 138, mandelbrot 139 to 119; fib, binarytrees and maps about the same. First runs need OSR.
 
