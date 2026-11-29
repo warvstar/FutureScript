@@ -573,7 +573,7 @@ export async function createFut(opts) {
     if (e?.futTrace == null) for (const l of String(e.stack ?? "").split("\n")) {
       const m = /@(\d+) \(.*:0x([0-9a-f]+)\)\s*$/.exec(l);
       const d = m && cstr(ex.fut_where(+m[1], parseInt(m[2], 16)));
-      if (d) fr.push("  at " + d + "\n");
+      if (d) for (const x of d.split("\n")) fr.push("  at " + x + "\n");  // (inlined code: a frame each)
     }
     if (fr.length > 16) fr.splice(10, fr.length - 15, "  ... more frames\n");
     return fr.join("");

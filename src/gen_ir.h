@@ -26,7 +26,6 @@ struct Gen : CState {
   int line() const { return (pinLine ? pinLine : prev.line) | (inls.empty() ? 0 : inls.back().tag); }
   bool canInline(const std::string& nm) const {
     static const bool off = ::optSwitch("FUT_OPT_NOINLINE");
-    if (WASM) return false;  // (wasm: not yet; its line tables have no inlined frames)
     if (off || pass != 1 || generic || !(inls.empty() ? speculate : inls.front().speculate) || inls.size() >= 2) return false;
     for (auto& i : inls) if (i.name == nm) return false;  // (a function inlines itself at most once)
     return true;

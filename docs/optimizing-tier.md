@@ -3,7 +3,7 @@
 Status: on by default, natively (arm64) and on wasm; `FUT_OPT=0` turns it off (on wasm: `opts.opt = false` in
 `web/fut.js`, which `web/run.mjs` sets for `FUT_OPT=0`). Natively, phases 1 and 2 are done, with the pieces of
 phase 4 that sieve needed, OSR, contracts, and inlining (phase 3: direct calls and monomorphic methods). On wasm
-(`src/lower_wasm.h`) it has no OSR or inlining yet (see Lowering). Read this before changing
+(`src/lower_wasm.h`) it has no OSR yet (see Lowering). Read this before changing
 `tierUp`, the inline caches, or the frame layout.
 
 What exists:
@@ -269,7 +269,10 @@ Each pass is short, and each is tested against tier 1 by running the specs.
     goes on to the caller (the host's `lastThrown` keeps its trace); else the catch puts back what the try's record
     saved (tier 1's tryCatch) and re-enters the body at the landing, through D. What a landing reaches is in D, so
     the code after a try, which both the try's end and its catch reach, is emitted in both parts.
-  - Not yet: OSR (an entry that takes tier 1's frame), inlining (wasm line tables have no inlined frames).
+  - Inlining is arm64's: wasm line tables keep `Code::inl`, and `fut_where` gives a frame per inlined call, one
+    per line. A stub that leads back to a body (tier 2 retired: tier 1 again) clears that body's replaced cell, or
+    its prologue would send each call on through the stub, to itself.
+  - Not yet: OSR (an entry that takes tier 1's frame).
   - Tier 1 on wasm records the feedback pass 1 speculates from (field, index and call sites), as on arm64.
   - First numbers (wasm, best of 5, tier 2 against this): leibniz 194 ms to 45 (C: 45), nbody 162 to 26, sieve 243
     to 100, mandelbrot 139 to 118; fib, binarytrees and maps about the same. First runs need OSR.

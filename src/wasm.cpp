@@ -187,7 +187,7 @@ static std::vector<u32> freeSlots, retired;
 static u32 undefSlot;
 struct Mod { size_t bytes; int refs; };
 static std::vector<Mod> mods;
-struct LineTab { std::string name, file; std::vector<std::pair<int, int>> lines; int mod; };  // lines: (module offset, line)
+struct LineTab { std::string name, file; std::vector<std::pair<int, int>> lines; int mod; std::vector<InlineSite> inl; };  // lines: (module offset, line)
 static std::map<u32, LineTab> lineTabs;    // by body slot
 static u32 tableGrown;  // times the table grew by 64 slots
 static u32 tableEnd;    // its size, as far as slots go (the host's try_call slot may come before)
@@ -258,7 +258,10 @@ void sysInit() {
 void patchStub(u32* stub, void* target) { ops.push_back((int32_t)wa::slotOf(stub)), ops.push_back((int32_t)wa::slotOf(target)); }
 void jitRetire(u32* body) { Locked code(codeMu); retired.push_back(wa::slotOf(body)); }  // (fut_retire: the host)
 void jitShiftLines(u32* body, int delta) {
-  if (auto it = lineTabs.find(wa::slotOf(body)); it != lineTabs.end()) for (auto& l : it->second.lines) l.second += delta;
+  if (auto it = lineTabs.find(wa::slotOf(body)); it != lineTabs.end()) {  // (not an inlined function's lines: its own file's)
+    for (auto& l : it->second.lines) if (!(l.second >> INL_SHIFT)) l.second += delta;
+    for (auto& s : it->second.inl) if (!(s.callLine >> INL_SHIFT)) s.callLine += delta;
+  }
 }
 size_t jitLive() {
   size_t n = 0;
@@ -266,7 +269,8 @@ size_t jitLive() {
   return n;
 }
 // Direct calls: each body has a "replaced" cell (never freed: old code keeps its address), set once its stub leads
-// elsewhere or it is retired; a body whose cell is set sends a direct call on through its stub (Gen::finish).
+// elsewhere or it is retired, and cleared if its stub leads back to it (tier 2 retired: tier 1 again); a body whose
+// cell is set sends a direct call on through its stub (Gen::finish).
 static std::map<u32, u32> stubTo;           // stub slot -> the body it leads to
 static std::map<u32, uint8_t*> cells;       // body slot -> its cell
 // From a static arena: a cell's address goes into the code, so it may depend only on what was compiled, not on what
@@ -277,7 +281,7 @@ static uint8_t* cellArena;
 static size_t cellsMade;
 static uint8_t* newCell() { return cellsMade < NCELLS ? &cellArena[cellsMade++] : (uint8_t*)calloc(1, 1); }
 static void replaced(u32 body) {
-  if (auto it = cells.find(body); it != cells.end()) *it->second = 1, cells.erase(it);
+  if (auto it = cells.find(body); it != cells.end()) *it->second = 1;
 }
 size_t jitRoom() { return !interpMode ? SIZE_MAX : interpRoom(isolates > 1 ? std::vector<u32>{} : retired); }  // (as jitCollect frees them)
 static void section(std::vector<uint8_t>& m, uint8_t id, const std::vector<uint8_t>& body) {
@@ -372,7 +376,7 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
       wa::uleb(code, locals.size() + f.k.c.size());
       code.insert(code.end(), locals.begin(), locals.end());
       bodyAt.push_back(code.size());
-      LineTab& t = lineTabs[f.slot] = {std::move(f.k.name), std::move(f.k.file), {}, mod};
+      LineTab& t = lineTabs[f.slot] = {std::move(f.k.name), std::move(f.k.file), {}, mod, std::move(f.k.inl)};
       for (auto [at, line] : f.k.lines) t.lines.push_back({int((interpMode ? locals.size() : code.size()) + at), line});  // + where `code` lands, below
                                                                                                     // (interpMode: offsets in the body)
       code.insert(code.end(), f.k.c.begin(), f.k.c.end());
@@ -417,9 +421,10 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
   for (size_t i = 0; i < fresh.size(); i++) cells[bodies[i]] = fresh[i];
   for (size_t i = 0; i < ops.size(); i += 2) {
     u32 dst = ops[i];
-    if (ops[i + 1] < 0) { replaced(dst), stubTo.erase(dst); continue; }  // a retired body
+    if (ops[i + 1] < 0) { replaced(dst), cells.erase(dst), stubTo.erase(dst); continue; }  // a retired body
     auto it = stubTo.find(dst);
     if (it != stubTo.end() && it->second != (u32)ops[i + 1]) replaced(it->second);
+    if (auto c = cells.find((u32)ops[i + 1]); c != cells.end()) *c->second = 0;  // (live again)
     stubTo[dst] = ops[i + 1];
   }
   ops.clear();
@@ -706,7 +711,7 @@ static void freeSlot(u32 c, std::vector<int32_t>& out) {  // the client's slot c
   out.push_back((int32_t)c), out.push_back(-1), freeSlots.push_back(c), chunkSlots.erase(c);
   if (interpMode) interpRetire(c);
   if (auto it = lineTabs.find(c); it != lineTabs.end()) mods[it->second.mod].refs--, lineTabs.erase(it);
-  replaced(c), stubTo.erase(c);
+  replaced(c), cells.erase(c), stubTo.erase(c);
   if (auto b = slotBack.find(c); b != slotBack.end()) slotMap.erase(b->second), slotBack.erase(b);
 }
 static void jitState(StateIO& io) {  // the function table's bookkeeping: its size, free slots, line tables, stubs, cells
@@ -737,6 +742,7 @@ static void jitState(StateIO& io) {  // the function table's bookkeeping: its si
     LineTab fresh;
     LineTab& t = io.loading ? fresh : it->second;
     io.raw(s), io.str(t.name), io.str(t.file), io.raw(t.mod), io.pods(t.lines);
+    io.each(t.inl, [&](InlineSite& x) { io.str(x.name), io.str(x.file), io.raw(x.callLine); });
     if (io.loading) lineTabs[slotIn(s)] = std::move(fresh);
     else ++it;
   }
@@ -1094,7 +1100,13 @@ EXPORT(fut_where) const char* futWhere(int slot, int off) {  // "name (file:line
   if (it == lineTabs.end() || it->second.file.empty()) return "";
   int line = 0;
   for (auto [at, l] : it->second.lines) if (at <= off) line = l;
-  return (text = it->second.name + " (" + it->second.file + ":" + std::to_string(line) + ")").c_str();
+  text.clear();  // code inlined there: a frame per function, the innermost first, one per line
+  for (int n = 0; line >> INL_SHIFT && n < 64; n++) {
+    const InlineSite& s = it->second.inl.at(size_t(line >> INL_SHIFT) - 1);
+    text += s.name + " (" + s.file + ":" + std::to_string(line & ((1 << INL_SHIFT) - 1)) + ")\n";
+    line = s.callLine;
+  }
+  return (text += it->second.name + " (" + it->second.file + ":" + std::to_string(line) + ")").c_str();
 }
 // interpMode: the interpreted frames' trace (as fut_where gives them) when a fut exception is thrown; reset: the
 // host caught one, so no interpreted frame is active
