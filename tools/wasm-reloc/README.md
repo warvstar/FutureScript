@@ -257,25 +257,35 @@ JavaScript module), and a syntax2 test failed.
 
 ## Native apps from a patch
 
-`fut --save-patch app.patch app.fut` compiles a program into a patch, and `fut --patch app.patch` runs it, with the
-same binary and no sources (jit.cpp: patchSave, patchLoad). A window app ships as the binary, the libraries its
-externs use and the patch. The patch is the state sections a wasm patch carries (symbols through gpu), then the JIT's
-code as it is (from its start: what fut's runtime wrote at start is the same in every run of a binary) and its tables
-(free blocks, direct-call sites, retired bodies, stubs, line tables), then what the compile returned. Its header
-names the binary (its LC_UUID) and the heap's size.
+`fut --save-patch app.patch app.fut` compiles a program into a patch, and `build/fut-run app.patch` runs it (or
+`fut --patch app.patch`) without the sources (src/patch.cpp). fut-run is fut without its compiler and driver (1.0 MB
+against 2.15 MB; src/run.cpp stands in for them), as fut-run.wasm is fut.wasm's. `fut bundle [-o App.app] app.fut`
+makes a macOS app of it: Contents/MacOS has fut-run (as the app's name) and the libraries the program's externs use,
+each with its companions (`name_*.dylib` beside it, which a library may load itself: libfutgpu.dylib's
+libfutgpu_dawn.dylib); Contents/Resources has app.patch, which fut-run finds there (or beside itself, as
+`<binary>.patch`). System libraries, and those the binary loads itself, stay out.
 
-Code holds addresses: of image objects (in the heap's region), of extern records and of other code. ASLR puts each run's
-mappings elsewhere, so a run that makes or runs a patch maps those three areas at fixed addresses (patchLayout:
-0x3000_0000_0000 and up), and a run that can't have them stops there. What does move with the binary, its C++
-functions, code reaches through the helpers at x28, or state holds: a native's `Fn::code` and an extern's C
-function go through `StateIO::bits`, which keeps an address in the binary as where it is in the binary (bit 62
-set, then the offset). An extern's C function in a library is found again by the library's path and the
-function's name (dladdr, then dlopen and dlsym), or in a library of that name beside the binary. Tier 2 is off:
-a hot function's counter holds its Tier's address, which is malloc's, and nothing compiles in the patch's run.
+The patch is the state sections a wasm patch carries (symbols through gpu), then the JIT's code as it is (from its
+start: what the runtime wrote at start is the same in every run) and its tables (free blocks, direct-call sites,
+retired bodies, stubs, line tables), then what the compile returned. Its header is the sources' stamp (build.py: a
+hash of every source file and the build's kind, linked into both binaries), so fut and fut-run take each other's
+patches, and a binary from other sources refuses one.
 
-`python3 build.py test` runs each of tests/*.fut that should succeed through a patch too (`patch:`). Every one of
-them gives the source run's output; so do the examples, and paddle and the std/gpu examples (Dawn, through
-libfutgpu.dylib) open their windows. A native patch is one compile: no reloads follow it yet.
+Code holds addresses: of image objects (in the heap's region), of extern records and of other code. ASLR puts each
+run's mappings elsewhere, so a run that makes or runs a patch maps those three areas at fixed addresses (patchLayout:
+0x3000_0000_0000 and up), and a run that can't have them stops there. C++ functions, which are elsewhere in each
+binary and each run, code reaches through the helpers at x28, or state holds: a native's `Fn::code` goes through
+`StateIO::bits`, as which native it is (bit 62, then its index: rtInit binds every native, in the same order in both
+binaries), and an extern's C function by its library's path (dladdr) and the extern's name: dlopen and dlsym, from a
+library of that name beside the binary first. One in a system library, or in one the binary loads itself (ASan's
+runtime, in fut-debug), is looked up by name, as the compile did. Tier 2 is off: a hot function's counter holds its Tier's address,
+which is malloc's, and fut-run has no compiler.
+
+`python3 build.py test` runs each of tests/*.fut that should succeed through a patch, run by fut-run (`patch:`),
+and bundles an app whose extern library and its companion are then deleted from where they were built, which it
+runs from its own (`fut bundle: ...`). Every program and example gives its source run's output through a patch;
+paddle and the std/gpu examples open their windows, from a bundle too (on the bundle's copies of libfutgpu and
+Dawn), also when opened from the Finder. A native patch is one compile: no reloads follow it yet.
 
 Not yet in patches:
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Build and test fut.   python3 build.py [build | debug | wasm [--threads] | test [--debug | --wasm | --wasm-mt] [NAME...] | tsan [N] [NAME...] | fuzz [N] | gpu [--check] | clean]"""
-import json, os, random, re, shutil, subprocess, sys, tempfile, time
+import hashlib, json, os, random, re, shutil, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -20,8 +20,9 @@ WASM_LINK = ["-mexec-model=reactor", "-lsetjmp", "-Wl,--export=__stack_pointer",
 # any thread runs (reserved, touched as used): growing it while threads run is slow to reach the others (sbrk)
 WASM_MT_FLAGS = ["--target=wasm32-wasip1-threads", "-pthread", *WASM_FLAGS[1:]]
 WASM_MT_LINK = [*WASM_LINK, "-Wl,--import-memory,--shared-memory,--max-memory=4294967296"]
-NATIVE_ONLY, WASM_ONLY = {"main.cpp", "jit.cpp", "lsp.cpp", "sys.cpp"}, {"wasm.cpp", "interp.cpp"}
+NATIVE_ONLY, WASM_ONLY = {"main.cpp", "jit.cpp", "lsp.cpp", "sys.cpp", "patch.cpp", "run.cpp"}, {"wasm.cpp", "interp.cpp"}
 COMPILER = {"compile", "api", "pkg", "testcache"}  # the compiler's files: not in "fut-abi" (stamp_build)
+NOT_NATIVE_RUN = COMPILER | {"main", "lsp"}  # what build/fut-run leaves out (src/run.cpp stands in for it): it neither compiles nor drives
 NOT_RUN = COMPILER | {"interp"}  # what fut-run.wasm leaves out (client.cpp stands in for it): it neither compiles nor interprets
 # too slow interpreted for every run (over 2 s each, ui_test and lists_test over 14): FUT_INTERP=1 runs them
 THREAD_SPECS = {"buffers.fut", "codes_isolates.fut", "frozen.fut", "isolates.fut", "shared.fut", "parallel.fut"}  # (they start isolates)
@@ -45,7 +46,9 @@ def build(debug=False, wasm=False, tsan=False, threads=False):
     stamp, flags = objdir / "flags", " ".join([cxx, *FLAGS, *opt])  # a change of flags rebuilds; an edit to this script does not
     shared = max(p.stat().st_mtime for p in (ROOT / "src").glob("*.h"))
     fresh = stamp.exists() and stamp.read_text() == flags
-    objs = [(c, objdir / (c.stem + ".o")) for c in sorted((ROOT / "src").glob("*.cpp")) if c.name not in skip | {"client.cpp"}]
+    objs = [(c, objdir / (c.stem + ".o")) for c in sorted((ROOT / "src").glob("*.cpp")) if c.name not in skip | {"client.cpp", "run.cpp"}]
+    if not wasm:  # the sources' stamp, which a native patch carries (src/patch.cpp): fut and fut-run take each other's
+        objs.append(native_stamp(objdir, kind))
     stale = [(c, o) for c, o in objs if not fresh or not o.exists() or o.stat().st_mtime < max(shared, c.stat().st_mtime)]
 
     def cc(job):
@@ -63,7 +66,36 @@ def build(debug=False, wasm=False, tsan=False, threads=False):
     if kind == "wasm":
         small(objs, cc, shared)
         client(objs, cc, objdir, opt)
+    if not wasm:
+        native_run(objs, cc, objdir, opt, out)
     return out
+
+
+def native_stamp(objdir, kind):
+    """objdir/stamp.cpp: futStamp, a hash of every source file and the build's kind. A native patch says which it was
+    made by, and a binary runs only its own stamp's (fut and fut-run, linked from the same objects)."""
+    h = hashlib.sha256(kind.encode())
+    for f in sorted((ROOT / "src").iterdir()):
+        if f.suffix in (".h", ".cpp"):
+            h.update(f.name.encode() + b"\0" + f.read_bytes())
+    src = objdir / "stamp.cpp"
+    text = f'extern const char futStamp[] = "{h.hexdigest()[:24]}";\n'
+    if not src.exists() or src.read_text() != text:
+        src.write_text(text)
+    return src, objdir / "stamp.o"
+
+
+def native_run(objs, cc, objdir, opt, out):
+    """build/fut-run (fut-run-debug, ...): the native fut without its compiler or driver, which runs a patch (src/run.cpp,
+    src/patch.cpp): an app's binary (fut bundle)."""
+    src, obj, run = ROOT / "src" / "run.cpp", objdir / "run.o", out.with_name(out.name.replace("fut", "fut-run", 1))
+    if not obj.exists() or obj.stat().st_mtime < max([src.stat().st_mtime] + [p.stat().st_mtime for p in (ROOT / "src").glob("*.h")]):
+        if cc((src, obj)):
+            sys.exit(1)
+    keep = [o for c, o in objs if c.stem not in NOT_NATIVE_RUN] + [obj]
+    if run.exists() and run.stat().st_mtime >= max(o.stat().st_mtime for o in keep):
+        return
+    subprocess.run(["clang++", *opt, *(str(o) for o in keep), "-lobjc", "-lcurl", "-o", str(run)], check=True)
 
 
 def client(objs, cc, objdir, opt):
@@ -199,13 +231,13 @@ def test(exe, only=()):
         ok = r.stdout.splitlines() == want and (all(e in r.stderr for e in err) and r.returncode != 0 if err else r.returncode == 0)
         return t.name, ok, f"want: {want}\n  got:  {r.stdout.splitlines()}\n  stderr: {r.stderr.strip()}"
 
-    def patched(t):  # natively: the program compiled into a patch (fut --save-patch), which runs without its source (fut --patch)
+    def patched(t):  # natively: the program compiled into a patch (fut --save-patch), which fut-run runs without its source
         want = re.findall(r"// expect: ?(.*)", t.read_text())
         out = ROOT / "build" / "patch" / (t.stem + ".patch")
         out.parent.mkdir(parents=True, exist_ok=True)
         r = run_job([str(exe), "--save-patch", str(out), str(t)])
-        if r.returncode == 0:
-            r = run_job([str(exe), "--patch", str(out)])
+        if r.returncode == 0:  # by fut-run (src/run.cpp), which has no compiler
+            r = run_job([str(exe.with_name(exe.name.replace("fut", "fut-run", 1))), str(out)])
         return "patch: " + t.name, r.stdout.splitlines() == want and r.returncode == 0, f"want: {want}\n  got:  {r.stdout.splitlines()}\n  stderr: {r.stderr.strip()}"
 
     def spec(t, where="specs", exe=exe):  # specs written with test blocks (and the standard library's tests)
@@ -1284,6 +1316,40 @@ def runner_refs(exe):
         return ok, f"{check!r}\n{writes!r}\n{missing!r}\n{bad!r}"
 
 
+def runner_bundle(exe):
+    """fut bundle: a macOS app that runs its program from a patch, without the sources, on the libraries in it (each
+    extern's, and its companions), after the originals are gone. A patch from other sources is refused."""
+    if exe.suffix == ".wasm":
+        return True, "native only"
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        (d / "lib").mkdir()
+        (d / "twice.c").write_text("double twice(double x) { return 2 * x; }\ndouble thrice(double x) { return 3 * x; }\n")
+        (d / "tw").mkdir()  # a package's externs (extern tw fn: their names are qualified, tw/tw.twice)
+        (d / "fut.pkg").write_text("name app\nversion 0.1.0\ndep tw tw\n")
+        (d / "tw" / "fut.pkg").write_text("name tw\nversion 0.1.0\nc tw ../lib/libtwice.dylib\n")
+        (d / "extra.c").write_text("int extra(void) { return 1; }\n")
+        for c, lib in (("twice.c", "libtwice.dylib"), ("extra.c", "libtwice_extra.dylib")):
+            subprocess.run(["clang", "-shared", "-o", str(d / "lib" / lib), str(d / c)], check=True)
+        src = d / "app.fut"
+        (d / "tw" / "tw.fut").write_text("extern tw fn twice(num): num\npub fn doubled(n) { return twice(n) }\n")
+        src.write_text(f'import "tw" as tw\nextern "{d / "lib" / "libtwice.dylib"}" fn thrice(num): num\nextern fn strlen(str): long\n'
+                       'class Box { fn init(v) { self.v = v } fn get() { return self.v } }\n'
+                       'import "std/lists"\nvar boxes = lists.map([1, 2, 3], fn(n) { return Box(tw.doubled(n)) })\n'
+                       'fn main() { print(lists.map(boxes, fn(b) { return b.get() }), strlen("four"), thrice(2)) }\n')
+        b = subprocess.run([str(exe), "bundle", "-o", str(d / "App.app"), str(src)], text=True, capture_output=True)
+        shutil.rmtree(d / "lib")
+        src.unlink()
+        r = subprocess.run([str(d / "App.app" / "Contents" / "MacOS" / "app")], text=True, capture_output=True)
+        has = sorted(p.name for p in (d / "App.app" / "Contents" / "MacOS").iterdir())
+        patch = d / "App.app" / "Contents" / "Resources" / "app.patch"
+        patch.write_bytes(patch.read_bytes().replace(b"FUTN2 ", b"FUTN2 0", 1))
+        other = subprocess.run([str(d / "App.app" / "Contents" / "MacOS" / "app")], text=True, capture_output=True)
+        ok = (b.returncode == 0 and r.returncode == 0 and r.stdout == "[2, 4, 6] 4 6\n" and has == ["app", "libtwice.dylib", "libtwice_extra.dylib"]
+              and other.returncode == 1 and "other sources" in other.stderr)
+        return ok, f"{b!r}\n{r!r}\n{has}\n{other!r}"
+
+
 def runner_reloc(exe):
     """Reloads compiled by a server (tools/wasm-reloc): a client that has no sources applies the server's patches and
     ends up as a client that compiled them, in state and output; and the server's code and state are the compiling
@@ -1355,7 +1421,8 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut test --changed: reruns what an edit affects", runner_changed),
                 ("std: imports without dep, names, property tests, pure externs", runner_std),
                 ("web/site.mjs: a page as a static site that runs from its own files", runner_site),
-                ("Cloudflare Workers: serve, libraries and test shards from patches", runner_worker)]
+                ("Cloudflare Workers: serve, libraries and test shards from patches", runner_worker),
+                ("fut bundle: a macOS app runs its program from a patch, on its own libraries", runner_bundle)]
 
 
 def fuzz(exe, n=300, seed=None):

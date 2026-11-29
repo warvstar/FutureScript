@@ -11,6 +11,8 @@
 #include <mach-o/dyld.h>
 #include <fcntl.h>
 #include <spawn.h>
+#include <filesystem>
+#include <set>
 #include <sstream>
 extern char** environ;
 int lspCommand();
@@ -580,6 +582,65 @@ static void onCrash() {
   for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) sigaction(sig, &sa, nullptr);
 }
 
+// fut bundle [-o App.app] file.fut: a macOS app that runs the program without its sources. Contents/MacOS has
+// build/fut-run (as the app's name) and the libraries the program's externs use, each with its companions beside it
+// (name_*.dylib, which a library may load itself: libfutgpu.dylib's libfutgpu_dawn.dylib); Contents/Resources has
+// the program, compiled (app.patch: see patch.cpp). System libraries, and those the binary loads itself, stay out.
+std::vector<std::string> patchLibraries();  // patch.cpp
+static int bundleCommand(int argc, char** argv) {
+  namespace fs = std::filesystem;
+  std::string out;
+  for (int i = 2; i < argc; i++) {
+    std::string a = argv[i];
+    if (a == "-o" && i + 1 < argc) out = argv[++i];
+    else if (a[0] == '-' || !path.empty()) return fputs("usage: fut bundle [-o App.app] file.fut\n", stderr), 2;
+    else path = a;
+  }
+  if (path.empty()) return fputs("usage: fut bundle [-o App.app] file.fut\n", stderr), 2;
+  char self[PATH_MAX], exe[4096];
+  uint32_t n = sizeof exe;
+  if (_NSGetExecutablePath(exe, &n) || !realpath(exe, self)) return fputs("fut bundle: where is this binary?\n", stderr), 1;
+  fs::path me = self, runner = me.parent_path() / ("fut-run" + me.filename().string().substr(3));  // (fut-debug: fut-run-debug)
+  if (!fs::exists(runner)) return fprintf(stderr, "fut bundle: no %s (python3 build.py builds it)\n", runner.c_str()), 1;
+  std::string name = fs::path(path).stem().string();
+  fs::path app = out.empty() ? fs::path(name + ".app") : fs::path(out);
+  if (fs::exists(app) && !fs::exists(app / "Contents" / "Info.plist")) return fprintf(stderr, "fut bundle: %s exists and is no app\n", app.c_str()), 1;
+  patchLayout(), rtInit(), patchBegin();
+  watched = {path};
+  Compiled c = load(false);
+  if (!c.chunk) return 1;
+  fs::path bin = app / "Contents" / "MacOS", res = app / "Contents" / "Resources";
+  std::error_code ec;
+  fs::create_directories(bin, ec), fs::create_directories(res, ec);
+  if (ec) return fprintf(stderr, "fut bundle: %s: %s\n", app.c_str(), ec.message().c_str()), 1;
+  if (!patchSave(res / "app.patch", c)) return fprintf(stderr, "fut bundle: cannot write %s\n", (res / "app.patch").c_str()), 1;
+  auto copy = [&](const fs::path& from, const fs::path& to) {
+    fs::copy_file(from, to, fs::copy_options::overwrite_existing, ec);
+    if (!ec) fs::permissions(to, fs::status(from).permissions(), ec);
+    if (ec) fprintf(stderr, "fut bundle: %s: %s\n", from.c_str(), ec.message().c_str());
+    return !ec;
+  };
+  if (!copy(runner, bin / name)) return 1;
+  std::set<std::string> libs;
+  for (auto& lib : patchLibraries()) {  // each, and its companions
+    libs.insert(lib);
+    fs::path l = lib;
+    for (auto& e : fs::directory_iterator(l.parent_path(), ec))
+      if (std::string f = e.path().filename().string(); f.starts_with(l.stem().string() + "_") && f.ends_with(".dylib")) libs.insert(e.path().string());
+  }
+  for (auto& l : libs) if (!copy(l, bin / fs::path(l).filename())) return 1;
+  std::string id;
+  for (char ch : name) id += isalnum((unsigned char)ch) || ch == '-' ? ch : '-';
+  std::string plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                      "<plist version=\"1.0\"><dict>\n  <key>CFBundleExecutable</key><string>" + name + "</string>\n  <key>CFBundleIdentifier</key><string>dev.fut." + id +
+                      "</string>\n  <key>CFBundleName</key><string>" + name + "</string>\n  <key>CFBundlePackageType</key><string>APPL</string>\n"
+                      "  <key>CFBundleShortVersionString</key><string>1.0</string>\n  <key>NSHighResolutionCapable</key><true/>\n</dict></plist>\n";
+  if (!saveFile(app / "Contents" / "Info.plist", &plist)) return fprintf(stderr, "fut bundle: cannot write Info.plist\n"), 1;
+  printf("%s: %s, its patch (%ju KB)%s\n", app.c_str(), name.c_str(), (uintmax_t)fs::file_size(res / "app.patch") >> 10, libs.empty() ? "" : " and its libraries:");
+  for (auto& l : libs) printf("  %s\n", fs::path(l).filename().c_str());
+  return 0;
+}
+
 // Both commands analyze the entry and its imports without executing the program.
 static int inspectCommand(int argc, char** argv, bool refs) {
   bool writes = false;
@@ -637,6 +698,7 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "explain") return explain(argc > 2 ? argv[2] : nullptr);  // an error code's rule and fix
   if (argc > 1 && std::string(argv[1]) == "worker") return workerCommand(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "init") return initCommand(argc, argv);
+  if (argc > 1 && std::string(argv[1]) == "bundle") return bundleCommand(argc, argv);
   bool watch = false, asmMode = false, testMode = argc > 1 && std::string(argv[1]) == "test";
   bool apiMode = argc > 1 && std::string(argv[1]) == "api", apiCheck = false;
   bool mapMode = argc > 1 && std::string(argv[1]) == "map", mapPub = false, mapJson = false, mapEffects = false;
@@ -648,6 +710,7 @@ int main(int argc, char** argv) {
   bool record = false;
   const char* usage = "usage: fut [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log] [file.fut]   (no file: REPL)\n"
                       "       fut --save-patch out file.fut   (the program compiled: this binary runs it with fut --patch out)\n"
+                      "       fut bundle [-o App.app] file.fut   (a macOS app that runs it without its sources)\n"
                       "       fut test [--changed] [--json] [--filter text] [--timeout s] [--jobs n] [--isolates n] [--seed n] file.fut...\n"
                       "       fut check file.fut\n       fut refs file.fut Class.field [--writes]\n       fut init [dir]   (a new package)\n       fut api [--check] file.fut\n       fut map [--pub] [--json] [--effects] [--budget n] file.fut [name...]\n       fut explain [code]\n"
                       "       fut fmt [--check] [--stdin] [file.fut | dir ...]\n"
@@ -720,12 +783,8 @@ int main(int argc, char** argv) {
   if ((!savePatch.empty() || !runPatch.empty()) && (watch || asmMode || topts.isolates || !replayLog.empty() || (savePatch.empty() ? !path.empty() : path.empty() || !runPatch.empty())))
     return fputs("fut: --save-patch out file.fut, or --patch file (no -w, --asm, --isolates, --record or --replay)\n", stderr), 2;
   if (!savePatch.empty() || !runPatch.empty()) {
+    if (!runPatch.empty()) return patchRun(runPatch);
     patchLayout(), rtInit(), patchBegin();
-    if (!runPatch.empty()) {
-      Compiled c = patchLoad(runPatch);
-      int st = c.chunk ? start(c) : 1;
-      return fflush(stdout), st ? 1 : 0;
-    }
     watched = {path};
     Compiled c = load(false);
     if (!c.chunk) return 1;

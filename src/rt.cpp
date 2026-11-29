@@ -865,7 +865,7 @@ static size_t extUsed;
 std::pair<uintptr_t, size_t> extArenaAt() { return {(uintptr_t)extArena, NEXT * sizeof(Ext)}; }
 size_t extArenaBytes() { return NEXT * sizeof(Ext); }
 void extArenaPlace(void* at) { extArena = (Ext*)at; }
-std::string externWhere(void* fn);  // jit.cpp
+std::string externWhere(void* fn, const std::string& name);  // patch.cpp
 void* externAt(const std::string& where);
 static void externsState(StateIO& io) {  // each extern fn's record, which its thunk's code points at
   io.section("externs");
@@ -876,15 +876,23 @@ static void externsState(StateIO& io) {  // each extern fn's record, which its t
     Ext& e = extArena[i];
     std::string stub = e.stub ? e.stub : "";
     bool has = e.stub;
-    io.bits(e.fn), io.raw(e.n), io.raw(e.sym), io.raw(e.ret), io.raw(e.sig), io.raw(has), io.str(stub);
-    if (io.loading && i >= extUsed) e.stub = has ? strdup(stub.c_str()) : nullptr;
-#if !__wasm__  // (a library's C function: by its library and name, which ASLR doesn't move)
-    std::string where = io.loading ? "" : externWhere(e.fn);
-    io.str(where);
-    if (io.loading && !where.empty()) e.fn = externAt(where);
+#if __wasm__
+    io.bits(e.fn);
+#else  // (a C function: by its library and name, which neither ASLR nor another binary moves; else bits)
+    std::string where = io.loading ? "" : externWhere(e.fn, symName(e.sym));
+    void* fn = where.empty() ? e.fn : nullptr;
+    io.str(where), io.bits(fn);
+    if (io.loading) e.fn = where.empty() ? fn : externAt(where);
 #endif
+    io.raw(e.n), io.raw(e.sym), io.raw(e.ret), io.raw(e.sig), io.raw(has), io.str(stub);
+    if (io.loading && i >= extUsed) e.stub = has ? strdup(stub.c_str()) : nullptr;
   }
   extUsed = n;
+}
+std::vector<std::pair<void*, int>> externFns() {  // each extern fn's C function and name (fut bundle: the libraries an app needs)
+  std::vector<std::pair<void*, int>> r;
+  for (size_t i = 0; i < extUsed; i++) r.push_back({extArena[i].fn, extArena[i].sym});
+  return r;
 }
 u32* ffiThunk(void* fn, const std::string& sig, char ret, int sym, const std::string& stub) {
   static std::unordered_map<std::string, u32*> made;  // one per function and signature, kept across reloads
@@ -1362,7 +1370,9 @@ static V mapList(V m, bool keys) {
   return box(l);
 }
 
+std::vector<void*> nativeCodes;  // each native's C++ function, in the order bound (patch.cpp: a patch names one so)
 static Fn* nativeFn(const char* name, void* f, int arity) {
+  nativeCodes.push_back(f);
   Fn* o = make<Fn>();
   o->code = f, o->arity = arity, o->name = intern(name);
   return o;
