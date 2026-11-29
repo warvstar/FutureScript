@@ -16,6 +16,9 @@
 //
 //   gpu fn sky(uv: vec2f, t: num): vec4f { return vec4f(uv.x, uv.y, 0.5 + 0.5 * math.sin(t), 1) }
 //   while present() { g.frame(0).paint(sky, [clock()]) }
+//
+// Or a pipeline's stages: gpu vertex fn and gpu fragment fn (g.render({vertex: vs, fragment: fs})), gpu compute(64) fn
+// (g.compute({entry: f})).
 
 extern gpu fn fg_error(): str
 extern gpu fn fg_open(int, int, int): long
@@ -196,18 +199,28 @@ pub class Gpu {
     u.layout = layout
     return u
   }
-  // {shader: wgsl, entry: "main", bind: [buffers, in binding order], size: its @workgroup_size (64)}
+  // {shader: wgsl, entry: "main", bind: [buffers, in binding order], size: its @workgroup_size (64)}; or entry: a
+  // gpu compute fn, whose WGSL comes along (after shader's, if given) and whose workgroup is its own
   fn compute(o: map): Pipeline {
     var p = Pipeline()
     p.g = self
     p.size = o.size || 64
-    p.h = check(fg_compute(self.h, self.shader(o.shader), o.entry || "main"), "gpu compute pipeline")
+    var src = o.shader
+    var entry = o.entry || "main"
+    if typeOf(o.entry) == "function" {
+      var info = stageOf(o.entry, "compute", "compute pipeline: entry")
+      src = (o.shader || "") + wgsl(o.entry).wgsl
+      entry = info.main
+      p.size = info.size
+    }
+    p.h = check(fg_compute(self.h, self.shader(src), entry), "gpu compute pipeline")
     p.bind = bindings(self, p, o.bind)
     return p
   }
   // {shader: wgsl, vertex: "vs", fragment: "fs", layout: its vertices' Layout (nil: no vertex buffer),
   //  bind: [buffers, in binding order], draw: "triangles" | "points" | "lines" | "strip" | "linestrip",
-  //  depth: true (test z from 0 to 1), blend: true (source-over, straight alpha)}
+  //  depth: true (test z from 0 to 1), blend: true (source-over, straight alpha)}; or vertex: a gpu vertex fn and
+  //  fragment: a gpu fragment fn, whose WGSL comes along (after shader's, if given)
   fn render(o: map): Pipeline {
     var tops = {triangles: 0, points: 1, lines: 2, strip: 3, linestrip: 4}
     var top = o.draw || "triangles"
@@ -215,7 +228,18 @@ pub class Gpu {
     var p = Pipeline()
     p.g = self
     var attrs = o.layout == nil ? "" : o.layout.attrs
-    p.h = check(fg_render(self.h, self.shader(o.shader), o.vertex || "vs", o.fragment || "fs", attrs, tops[top] + (o.depth == true ? 8 : 0) + (o.blend == true ? 16 : 0)), "gpu render pipeline")
+    var src = o.shader
+    var vs = o.vertex || "vs"
+    var fs = o.fragment || "fs"
+    if typeOf(o.vertex) == "function" || typeOf(o.fragment) == "function" {
+      var v = stageOf(o.vertex, "vertex", "render pipeline: vertex")
+      var f = stageOf(o.fragment, "fragment", "render pipeline: fragment")
+      if f.varyings != "" && f.varyings != v.varyings { throw "gpu render pipeline: {f.name} takes {f.varyings}, and {v.name} returns {v.varyings}" }
+      src = (o.shader || "") + wgsl([o.vertex, o.fragment]).wgsl
+      vs = v.main
+      fs = f.main
+    }
+    p.h = check(fg_render(self.h, self.shader(src), vs, fs, attrs, tops[top] + (o.depth == true ? 8 : 0) + (o.blend == true ? 16 : 0)), "gpu render pipeline")
     p.bind = bindings(self, p, o.bind)
     return p
   }
@@ -343,6 +367,14 @@ class Kernel {
     self.p.bind = self.binds[key]
     self.g.run(self.p, buf.bytes / 4 / self.each)
   }
+}
+
+// wgsl(f) of an entry point of the stage a pipeline wants
+fn stageOf(f, stage, what) {
+  if typeOf(f) != "function" { throw "gpu {what} is a gpu {stage} fn, got {typeOf(f)}" }
+  var info = wgsl(f)
+  if info.stage != stage { throw "gpu {what}: {info.name} is {info.stage == nil ? "a plain gpu fn" : "a gpu " + info.stage + " fn"}, not a gpu {stage} fn" }
+  return info
 }
 
 fn bindings(g, p, list) {

@@ -224,6 +224,38 @@ test "paint: a gpu fn colors each pixel" {
   expect c == vec4f(255, 127.5, 0, 255)   // the CPU agrees (the GPU rounds 127.5 to 128)
 }
 
+// Entry points: a gpu vertex fn and a gpu fragment fn are a render pipeline, a gpu compute fn a compute one
+type Tri = {position: vec4f, shade: num, corner: u32}
+gpu vertex fn triVs(v: VertexIn): Tri {
+  var pts = [vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3)]
+  var p = pts[v.index]
+  return {position: vec4f(p, 0, 1), shade: p.x * 0.25 + 0.25, corner: v.index}
+}
+gpu fragment fn triFs(o: Tri, f: FragmentIn): vec4f {
+  if f.coord.x < 8 { discard }  // the left strip keeps the clear color
+  return vec4f(o.shade, f.coord.y / 64, o.corner * 0.25 + 0.25, 1)
+}
+gpu compute(64) fn idle(c: ComputeIn) { var k = c.x * 2 }
+
+test "entry points: a gpu vertex fn and fragment fn draw, as they compute on the CPU" {
+  expect triVs({index: 1, instance: 0}) == {position: vec4f(3, -1, 0, 1), shade: 1, corner: 1}
+  var p = g.render({vertex: triVs, fragment: triFs})
+  g.frame(0x102030).draw(p, nil, 3)
+  var px = g.pixels()
+  var at = fn(x, y) { var i = (y * 64 + x) * 4 return [px[i], px[i + 1], px[i + 2], px[i + 3]] }
+  expect at(2, 10) == [16, 32, 48, 255]  // discarded
+  expect triFs({position: vec4f(0), shade: 0.5, corner: 0}, {coord: vec4f(2.5, 10.5, 0, 1), front: true}) == nil
+  // pixel (40, 20): its center is x = 40.5 / 32 - 1 in clip space; corner is the first vertex's (flat)
+  var c = triFs({position: vec4f(0), shade: (40.5 / 32 - 1) * 0.25 + 0.25, corner: 0}, {coord: vec4f(40.5, 20.5, 0, 1), front: true}) * 255
+  var got = at(40, 20)
+  for i in 0..3 { expect math.abs(got[i] - math.round(c[i])) <= 1 }  // (the GPU interpolates in its own way)
+  expect got[3] == 255
+  var k = g.compute({entry: idle})
+  g.run(k, 64)
+  expect err(fn() { g.render({vertex: triFs, fragment: triFs}) }).has("triFs is a gpu fragment fn, not a gpu vertex fn")
+  expect err(fn() { g.compute({entry: scale}) }).has("scale is a plain gpu fn, not a gpu compute fn")
+}
+
 test "map and paint say what is wrong with a gpu fn's shape or args" {
   expect err(fn() { g.map(bands, f32s(4), []) }).has("bands takes and returns num, vec2f or vec4f")
   expect err(fn() { g.map(scale, f32s(4), [1]) }).has("scale takes 2 args after its first parameter, got 1")

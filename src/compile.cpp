@@ -705,6 +705,15 @@ struct Compiler : Gen, Namespaces {
       } else if (!ty.code) {
         Tok n = topName(prev);
         Global* g = findGlobal(n.sym);
+        if (const char* shape = !g ? gpuInputShape(symName(n.sym)) : nullptr) {  // VertexIn ...: a gpu entry's inputs
+          Lexer outer = lx;
+          Tok c = cur, p = prev;
+          const char* pe = prevEnd;
+          lx = Lexer{shape, t.line, true}, next();
+          Ty s = type();
+          lx = outer, cur = c, prev = p, prevEnd = pe;
+          ty.code = s.code, ty.text = symName(n.sym);
+        } else {
         if (!g || (g->kind != 'c' && g->kind != 't')) {
           diagnose(t.p, t.line, "@unknown-type unknown type '%s' (num, str, bool, list, map, fn, any, a class, or a named type)", std::string(t.p, prevEnd).c_str());
           if (at('?') && !cur.nl) next();
@@ -718,6 +727,7 @@ struct Compiler : Gen, Namespaces {
           next();
         }
         ty.code = g->kind == 'c' ? tyClass(n.sym) : TY_NAMED | uint64_t(n.sym) << 8;
+        }
       }
     }
     ty.text = (ty.code & 15) == TY_CLS ? symName(int(ty.code >> 8)) : ty.text.empty() ? squashed(t.p, prevEnd) : ty.text;  // a module's class: bank.Account
@@ -2212,6 +2222,8 @@ struct Compiler : Gen, Namespaces {
   }
   bool stmt() {  // returns true for a bare expression statement (the REPL echoes those)
     if (accept(';')) return false;
+    static const int S_discard = intern("discard");
+    if (gpuBody && at(T_ID) && cur.sym == S_discard && resolve(F, cur.sym).k == LV_NONE) return next(), false;  // (a fragment's: wgsl.cpp)
     if (at('{')) return block(), false;
     if (at(T_ID) && cur.sym == S_parallel && peek().t == T_ID && peek().sym == K_for) return next(), parallelFor(), false;
     if (at(T_ID) && cur.sym == S_shared && peek().t == T_ID && peek().sym == K_var && !peek().nl) return next(), sharedVar(), false;
@@ -2800,6 +2812,7 @@ struct Compiler : Gen, Namespaces {
         Tok c = cur;
         next(), r = type();
         if (init) failAt(c.p, c.line, "@class init can't declare a result type: it returns the new instance");
+        if (gpuBody && gpuStage == GPU_FRAGMENT && !(r.code & TY_OPT)) r.code |= TY_OPT, r.text += "?";  // (nil: discarded)
         f.retTy = r.code, f.retSite = typeSite("the result of " + display(nm), r.text);
       }
       if (at('!')) {  // declared effects: ! io, clock (an empty set: performs nothing)
@@ -3763,10 +3776,11 @@ struct Compiler : Gen, Namespaces {
     Tok n2 = s.next();
     return pubDecl(n) || gpuFn(n, n2) || gpuVar(n, n2);
   }
-  // gpu fn: also translated to WGSL (wgsl.cpp), after the whole program is compiled
+  // gpu fn: also translated to WGSL (wgsl.cpp), after the whole program is compiled. gpu vertex fn, gpu fragment fn,
+  // gpu compute(64) fn: an entry point of a GPU pipeline, of that stage.
   static bool gpuFn(const Tok& a, const Tok& b) {
     static const int gpu = intern("gpu");
-    return a.t == T_ID && a.sym == gpu && b.t == T_ID && b.sym == K_fn && !b.nl;
+    return a.t == T_ID && a.sym == gpu && b.t == T_ID && (b.sym == K_fn || gpuStageNamed(b)) && !b.nl;
   }
   // gpu var: a constant the file's gpu fns read (a number, or a list of them, or of such lists). It never changes:
   // assigning it is a compile error and its value is frozen, so the CPU and the GPU see the same one.
@@ -3785,6 +3799,7 @@ struct Compiler : Gen, Namespaces {
     it->second.src = srcStart;
     return it->second;
   }
+  int gpuStage = 0;                                  // and its stage (compile.h's GpuStage)
   bool gpuBody = false;                              // compiling a gpu fn: v.x = e makes v a new vector; its result's checks are wgsl.cpp's ([gpu])
   // A gpu fn runs on the CPU as the GPU runs it, in f32 (gpu_eval.cpp): its code begins `return gpu@call(its symbol,
   // [its parameters])`, and its body, compiled after that for its checks, never runs.
@@ -3802,16 +3817,30 @@ struct Compiler : Gen, Namespaces {
   }
   std::vector<GpuDecl> gpuDecls;
   std::vector<std::pair<int, GpuInfo>> gpuInfos;
-  void gpuDecl() {  // at `fn`
-    const char* p = cur.p;
-    int line = cur.line;
+  void gpuDecl() {  // at `fn`, or the stage before it
+    GpuFnSrc d;
+    if ((d.stage = gpuStageNamed(cur))) {
+      next();
+      if (d.stage == GPU_COMPUTE) {  // compute(x), compute(x, y), compute(x, y, z): its workgroup's size
+        if (!accept('(')) fail("@gpu a gpu compute fn says its workgroup's size: gpu compute(64) fn");
+        for (int i = 0;; i++) {
+          if (i == 3 || !at(T_NUM) || cur.n < 1 || cur.n > 1024 || cur.n != (double)(int)cur.n) fail("@gpu a workgroup's size is 1 to 3 whole numbers, each 1 to 1024: compute(64) or compute(8, 8)");
+          d.size[i] = (int)cur.n, next();
+          if (accept(')')) break;
+          expect(',');
+        }
+      }
+      if (!atKw(K_fn) || cur.nl) fail("@gpu expected fn: gpu %s fn", d.stage == GPU_VERTEX ? "vertex" : d.stage == GPU_FRAGMENT ? "fragment" : "compute(64)");
+    }
+    d.p = cur.p, d.line = cur.line;
     next();
     Tok n = cur;
+    d.sym = n.sym;
     struct Back { bool& b; ~Back() { b = false; } } back{gpuBody};  // also when the body fails
-    gpuBody = true;
+    gpuBody = true, gpuStage = d.stage;
     fnDecl();
     auto& fs = gpuFile().fns;
-    fs.push_back({n.sym, p, line});
+    fs.push_back(d);
     gpuDecls.push_back({file, srcStart, fs.size() - 1, qualify(n.sym)});
   }
   void checkGpu() {

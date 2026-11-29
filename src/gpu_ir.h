@@ -47,6 +47,7 @@ enum Op : uint8_t {
   RETURN,    // kids: the value, if any
   BREAK,
   CONTINUE,
+  DISCARD,   // a fragment's: no pixel
   SWITCH,    // kids: the value (u32 or i32), then its arms; b: 1 if one is the else arm
   ARM,       // kids: its block; a, b: its cases, vals[a .. a + b) (b < 0: the else arm)
 };
@@ -72,6 +73,8 @@ struct Table { std::string name, id; int elem = F32; std::vector<uint32_t> dims;
 struct Slot { std::string name; int ty; };  // a parameter or local: name is its WGSL name (l_x)
 struct Fn {
   std::string name, entry, file;  // name: as fut calls it; entry: its WGSL name; file: its source's path
+  int stage = 0;                  // a GpuStage (compile.h): 0 a plain gpu fn, else an entry point's
+  int size[3] = {1, 1, 1};        // a compute entry's workgroup
   std::vector<std::string> params;  // the parameters' names, as written
   std::vector<int> types;           // and their types (also its first slots)
   int result = VOID;

@@ -49,6 +49,7 @@ struct Run {
   struct Frame { const Fn* fn; std::vector<W> w; const std::vector<int>* at; W* ret; };
   Frame* fr = nullptr;
   int depth = 0;
+  bool discarded = false;  // a fragment's discard ran: nothing after it matters (a gpu fn changes nothing outside it)
 
   int words(int t) {
     if (isArray(t)) return words(u.arrays[t - ARRAY].elem) * (int)u.arrays[t - ARRAY].n;
@@ -79,6 +80,7 @@ struct Run {
   float evalF(int x) { W w; eval(x, &w); return F(w); }
   void eval(int x, W* out) {
     const Node& n = at(x);
+    if (discarded) { memset(out, 0, 4 * words(n.ty)); return; }
     if (n.op != LIT && u.folds[x]) { *out = n.ty == BOOL ? (W)(fold(x) != 0) : B((float)fold(x)); return; }
     switch (n.op) {
       case LIT: *out = n.ty == BOOL || isInt(n.ty) ? (W)(int64_t)n.n : B(lit(n.n)); return;
@@ -456,7 +458,7 @@ struct Run {
   Flow block(int x) {
     const Node& b = at(x);
     for (int i = 0; i < b.nk; i++)
-      if (Flow f = exec(kid(b, i)); f != NEXT) return f;
+      if (Flow f = exec(kid(b, i)); f != NEXT || discarded) return discarded ? RET : f;
     return NEXT;
   }
   W* slot(int s) { return fr->w.data() + (*fr->at)[s]; }
@@ -502,7 +504,7 @@ struct Run {
         return n.b ? block(kid(n, n.nk - 1)) : NEXT;
       }
       case WHILE:
-        while (evalU(kid(n, 0))) {
+        while (evalU(kid(n, 0)) && !discarded) {
           Flow f = block(kid(n, 1));
           if (f == BRK) break;
           if (f == RET) return f;
@@ -521,6 +523,7 @@ struct Run {
         if (n.nk) eval(kid(n, 0), fr->ret);
         return RET;
       case BREAK: return BRK;
+      case DISCARD: discarded = true; return RET;
       case CONTINUE: return CONT;
       case SWITCH: {
         W v = evalU(kid(n, 0));
@@ -648,7 +651,7 @@ V n_gpuCall(V sym, V args) {
   }
   std::vector<W> out(std::max(1, r.words(fn.result)));
   r.call((int)u.fns.size() - 1, in.data(), out.data());
-  return fn.result == VOID ? NIL : valueOf(u, r, fn.result, out.data());
+  return fn.result == VOID || r.discarded ? NIL : valueOf(u, r, fn.result, out.data());  // (a discarded fragment: nil)
 }
 }  // namespace
 }  // namespace gpu

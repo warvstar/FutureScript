@@ -358,6 +358,48 @@ test "local lists: f32s(n), u32s(n), i32s(n) and [a, b], indexed and set" {
   expect pick(2) == 3 && err(fn() { pick(3) }).has("index 3 of a list of 3 (") && err(fn() { pick(3) }).has("gpu_fns.fut:341, in gpu fn pick)")
 }
 
+// Entry points: gpu vertex fn, gpu fragment fn and gpu compute(x, y, z) fn take the GPU's built-ins (VertexIn,
+// FragmentIn, ComputeIn) and, between vertex and fragment, a struct with position: vec4f. Each runs on the CPU too.
+type Sky = {position: vec4f, h: num, tag: u32}
+type Two = {color: vec4f, glow: vec4f, depth: num}
+gpu vertex fn skyVs(v: VertexIn): Sky {
+  var pts = [vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3)]
+  var p = pts[v.index]
+  return {position: vec4f(p, 0.99, 1), h: p.y * 0.5 + 0.5, tag: v.instance}
+}
+gpu fragment fn skyFs(o: Sky, f: FragmentIn): vec4f {
+  if o.h > 0.9 { discard }
+  return vec4f(o.h, f.coord.x / 100, 0, 1)
+}
+gpu fragment fn twoFs(f: FragmentIn): Two { return {color: f.coord, glow: vec4f(1), depth: 0.5} }
+gpu compute(8, 8) fn tile(c: ComputeIn) { var k = c.x + c.y }
+
+test "entry points: stages, their built-ins and what passes between them" {
+  expect skyVs({index: 1, instance: 7}) == {position: vec4f(3, -1, 0.99, 1), h: 0, tag: 7}
+  expect skyFs({position: vec4f(0), h: 0.5, tag: 0}, {coord: vec4f(50, 0, 0, 1), front: true}) == vec4f(0.5, 0.5, 0, 1)
+  expect skyFs({position: vec4f(0), h: 0.95, tag: 0}, {coord: vec4f(50, 0, 0, 1), front: true}) == nil  // discarded
+  var w = wgsl([skyVs, skyFs, twoFs, tile]).wgsl
+  expect w.has("struct Sky_io \{\n  @builtin(position) position: vec4f,\n  @location(0) h: f32,\n  @location(1) @interpolate(flat) tag: u32,\n}")
+  expect w.has("@vertex fn gpu_fns_skyVs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> Sky_io \{\n  let r = gpu_fns_skyVs(VertexIn(vi, ii));\n  return Sky_io(r.position, r.h, r.tag);\n}")
+  expect w.has("@fragment fn gpu_fns_skyFs_main(io: Sky_io, @builtin(front_facing) front: bool) -> @location(0) vec4f \{\n  return gpu_fns_skyFs(Sky(io.position, io.h, io.tag), FragmentIn(io.position, front));\n}")
+  expect w.has("  @builtin(frag_depth) depth: f32,") && w.has("@compute @workgroup_size(8, 8, 1) fn gpu_fns_tile_main(")
+  expect w.has("    discard;")
+  var i = wgsl(tile)
+  expect i.stage == "compute" && i.main == "gpu_fns_tile_main" && i.size == 64
+  expect wgsl(skyFs).varyings == "Sky" && wgsl(skyVs).varyings == "Sky" && wgsl(twoFs).varyings == ""
+  expect wgsl(ripple).stage == nil
+  var bad = fn(src) { return compileErr("type V = \{position: vec4f, h: num}\n" + src) }
+  expect bad("gpu vertex fn f(v: VertexIn): V \{ if v.index > 0 \{ discard } return \{position: vec4f(0), h: 0} }").has("discard is a fragment's: this is a gpu vertex fn")
+  expect bad("gpu fragment fn f(o: V): vec4f \{ return o.position }").has("read FragmentIn's coord")
+  expect bad("gpu vertex fn f(i: u32): V \{ return \{position: vec4f(0), h: 0} }").has("a gpu vertex fn takes VertexIn, not i: u32")
+  expect bad("gpu vertex fn f(v: VertexIn): vec4f \{ return vec4f(0) }").has("returns a struct with position: vec4f")
+  expect bad("type B = \{position: vec4f, on: bool}\ngpu vertex fn f(v: VertexIn): B \{ return \{position: vec4f(0), on: true} }").has("on is a bool (make it a u32)")
+  expect bad("gpu fragment fn f(o: V): num \{ return 1 }").has("returns its pixel's color, a vec4f")
+  expect bad("gpu compute(64) fn f(c: ComputeIn): num \{ return 1 }").has("returns nothing")
+  expect bad("gpu compute fn f(c: ComputeIn) \{ }").has("says its workgroup's size: gpu compute(64) fn")
+  expect bad("gpu compute(0) fn f(c: ComputeIn) \{ }").has("each 1 to 1024")
+}
+
 // v[i] = e sets a local vector's component by index (on the CPU, v becomes a copy with it changed).
 gpu fn corner(face: u32, k: u32): vec3f {
   var axis = face >> 1

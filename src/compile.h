@@ -147,12 +147,28 @@ bool lowerViews(const std::string& source, const std::string& path, LoweredView&
 
 // gpu fn (wgsl.cpp): a top-level function also translated to WGSL. Each file's gpu fns, from their `fn`; a gpu fn
 // calls others of its file by name, and those of a file it imports as x.name.
-struct GpuFnSrc { int sym; const char* p; int line; };
+// stage: 0 a plain gpu fn, else a GPU entry point (gpu vertex fn, gpu fragment fn, gpu compute(x, y, z) fn); p: at `fn`
+enum GpuStage { GPU_PLAIN, GPU_VERTEX, GPU_FRAGMENT, GPU_COMPUTE };
+struct GpuFnSrc { int sym; const char* p; int line; int stage = GPU_PLAIN; int size[3] = {1, 1, 1}; };
+// What a gpu entry point is given (the GPU's built-in values), as fut shapes: VertexIn, FragmentIn, ComputeIn. Their
+// fields are the same structs' in a gpu fn (wgsl.cpp).
+inline const char* gpuInputShape(const std::string& n) {
+  return n == "VertexIn" ? "{index: u32, instance: u32}" : n == "FragmentIn" ? "{coord: vec4f, front: bool}"
+       : n == "ComputeIn" ? "{x: u32, y: u32, z: u32, local: u32}" : nullptr;
+}
+// the stage a word after `gpu` names (vertex, fragment, compute), or GPU_PLAIN
+inline int gpuStageNamed(const Tok& t) {
+  static const int v = intern("vertex"), f = intern("fragment"), c = intern("compute");
+  return t.t != T_ID ? GPU_PLAIN : t.sym == v ? GPU_VERTEX : t.sym == f ? GPU_FRAGMENT : t.sym == c ? GPU_COMPUTE : GPU_PLAIN;
+}
 struct GpuInfo {  // name: as fut calls it. decls: each struct, const and fn of wgsl, by its WGSL name, for wgsl([f, g])
   std::string wgsl, entry, name, result;
   std::vector<std::string> names, types;
   std::vector<std::pair<std::string, std::string>> decls;
   std::shared_ptr<const gpu::Unit> unit;  // its typed form, which the CPU runs (gpu_eval.cpp)
+  std::string stage, main;                // an entry point's: vertex, fragment or compute, and its WGSL entry point
+  std::string varyings;                   // a vertex entry's result, or a fragment entry's input: the struct's name
+  int size = 1;                           // a compute entry's workgroup: how many invocations
 };
 // fail(file, p, line, message) reports what the GPU can't do, and does not return (a compile error)
 struct GpuFile;

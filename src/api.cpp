@@ -135,14 +135,20 @@ std::vector<Decl> declsOf(const std::string& text) {
     if (isKw(t, S_pub)) {
       Lexer save = L;
       Tok n = S.next();
-      bool gpu = [&] { Lexer s = L; Tok f = s.next(); return isGpu(n) && (isKw(f, K_fn) || isKw(f, K_var)); }();
+      bool gpu = [&] { Lexer s = L; Tok f = s.next(); return isGpu(n) && (isKw(f, K_fn) || isKw(f, K_var) || gpuStageNamed(f)); }();
       if (!pubDecl(n) && !gpu) { L = save; continue; }
       pub = true, k = n;
     }
     const char* from = pub ? t.p : k.p;
-    if (isGpu(k)) {  // gpu fn, gpu var: a fn or var, which says so
+    if (isGpu(k)) {  // gpu fn, gpu var: a fn or var, which says so (gpu vertex fn, gpu compute(64) fn: an entry point)
       Lexer save = L;
-      if (Tok f = S.next(); (isKw(f, K_fn) || isKw(f, K_var)) && !f.nl) k = f;
+      Tok f = S.next();
+      if (gpuStageNamed(f) && !f.nl) {
+        Lexer at = L;
+        if (S.next().t == '(') { for (Tok x = S.next(); x.t != ')' && x.t != T_EOF; x = S.next()) {} } else L = at;
+        f = S.next();
+      }
+      if ((isKw(f, K_fn) || isKw(f, K_var)) && !f.nl) k = f;
       else L = save;
     }
     std::string doc = docs(src, t.p, "");

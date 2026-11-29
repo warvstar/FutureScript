@@ -20,6 +20,10 @@
 // or returned: only indexed and measured (a.len()). A file's functions and gpu vars are named stem_name in WGSL (its file's name), so two files' translations go
 // in one shader; structs keep their names, so hand-written WGSL beside them can use them. wgsl([f, g]) joins several
 // translations, declaring once what they share.
+//
+// An entry point (gpu vertex fn, gpu fragment fn, gpu compute(n) fn) is translated as any gpu fn, and beside it goes
+// a wrapper, stem_name_main, with the stage's attribute: it takes the WGSL built-ins (and a vertex fn's varyings, as
+// Name_io with @location fields), builds the built-in struct (VertexIn, FragmentIn, ComputeIn) and calls it.
 #include "compile.h"
 #include <cmath>
 #include <map>
@@ -73,6 +77,17 @@ struct GpuCtx {  // what one translation (a gpu fn and what it uses, from its fi
   std::map<Key, TableRef> tables;
   std::map<Key, int> structOf;  // a type decl -> its struct
   std::vector<Key> busy;        // the types being read, so a struct can't hold itself
+  int stage = 0;                // the gpu fn being translated: its stage (compile.h's GpuStage)
+  // VertexIn, FragmentIn, ComputeIn: what an entry point is given (compile.h's gpuInputShape, as structs)
+  int input(const std::string& name) {
+    for (size_t i = 0; i < u.structs.size(); i++) if (u.structs[i].name == name) return STRUCT + (int)i;
+    Struct st{name, {}};
+    if (name == "VertexIn") st.fields = {{"index", U32}, {"instance", U32}};
+    else if (name == "FragmentIn") st.fields = {{"coord", V4}, {"front", BOOL}};
+    else st.fields = {{"x", U32}, {"y", U32}, {"z", U32}, {"local", U32}};
+    u.structs.push_back(std::move(st));
+    return STRUCT + (int)u.structs.size() - 1;
+  }
   const Sig& sig(Key k);
   const TableRef& table(Key k);
   int strukt(Key k, const GpuFile& at, const Tok& from);
@@ -166,6 +181,7 @@ struct Tr {
     if (n == "mat2x2f" || n == "mat3x3f" || n == "mat4x4f") return M2 + (n[3] - '2');
     for (size_t i = 0; i < home.types.size(); i++)
       if (home.types[i].sym == s) return STRUCT + sh.strukt({&home, i}, home, t);
+    if (gpuInputShape(n)) return sh.input(n);
     fail(t, "a gpu fn's types are num, u32, i32, bool, vec2f/3f/4f, mat2x2f/3x3f/4x4f and types of {fields} (the file's, or x.Name of an import), not " + n);
   }
 
@@ -398,6 +414,12 @@ struct Tr {
       Tok vt = cur;
       int v = to(this->value(result), result, vt);
       return sh.node(RETURN, VOID, {v}, t.line);
+    }
+    if (at(T_ID) && symName(cur.sym) == "discard" && !local(cur.sym)) {  // no pixel: a fragment's, as in WGSL
+      if (sh.stage == GPU_VERTEX || sh.stage == GPU_COMPUTE)
+        fail(t, std::string("discard is a fragment's: this is a gpu ") + (sh.stage == GPU_VERTEX ? "vertex" : "compute") + " fn");
+      next();
+      return sh.node(DISCARD, VOID, {}, t.line);
     }
     if (atKw(K_break) || atKw(K_continue)) {
       if (arms) fail(t, std::string("a gpu fn's match arm doesn't ") + (cur.sym == K_break ? "break" : "continue") +
@@ -742,6 +764,8 @@ struct Tr {
         while (i < st.fields.size() && st.fields[i].first != n) i++;
         if (i == st.fields.size()) fail(f, st.name + " has no field " + n);
         if (at('(') && !cur.nl) fail(f, "a gpu fn's struct has fields, not methods");
+        if (entry == GPU_FRAGMENT && n == "position" && varyings(v.t))
+          fail(f, "a fragment's position isn't the vertex's (the GPU gives it the pixel's): read FragmentIn's coord");
         int ty = st.fields[i].second;
         v = {mk(FIELD, ty, {v.x}, (int)i, 0, 0.0, n), ty};
         continue;
@@ -936,6 +960,9 @@ struct Tr {
     Fn fn;
     fn.name = symName(f.sym), fn.entry = wgslName(home, f.sym), fn.file = home.path;
     fn.params = g.names, fn.types = g.params, fn.result = result;
+    fn.stage = entry = f.stage;
+    for (int i = 0; i < 3; i++) fn.size[i] = f.size[i];
+    if (entry) checkEntry(fn);
     scopes.emplace_back();
     for (size_t i = 0; i < ps.size(); i++) scopes.back().push_back({ps[i], g.params[i], true, slot(ps[i], g.params[i])});
     fn.body = block();
@@ -943,6 +970,55 @@ struct Tr {
       fail(prev, "this gpu fn returns " + tyName(result) + ", and can reach its end without returning: WGSL needs a return on every path");
     fn.slots = std::move(slots);
     return fn;
+  }
+
+  // ---- an entry point: what it takes and returns, each a stage's ----
+  int entry = 0;  // the fn being read is an entry point of this stage
+  bool varyings(int t) {  // a struct with position: vec4f, which a vertex entry returns and a fragment entry takes
+    if (!isStruct(t)) return false;
+    for (auto& [n, ft] : sh.u.structs[t - STRUCT].fields) if (n == "position" && ft == V4) return true;
+    return false;
+  }
+  bool input(int t, const char* name) { return isStruct(t) && sh.u.structs[t - STRUCT].name == name; }
+  void checkEntry(const Fn& f) {
+    Tok at0 = cur;
+    const char* stage = entry == GPU_VERTEX ? "vertex" : entry == GPU_FRAGMENT ? "fragment" : "compute";
+    auto bad = [&](const std::string& m) { fail(at0, std::string("a gpu ") + stage + " fn " + m); };
+    int seen = 0;
+    for (size_t i = 0; i < f.types.size(); i++) {
+      int t = f.types[i];
+      const std::string& p = f.params[i];
+      bool ok = entry == GPU_VERTEX ? input(t, "VertexIn") : entry == GPU_COMPUTE ? input(t, "ComputeIn")
+              : input(t, "FragmentIn") || varyings(t);
+      if (!ok) bad("takes " + std::string(entry == GPU_VERTEX ? "VertexIn" : entry == GPU_COMPUTE ? "ComputeIn" : "FragmentIn and the vertex's result, a struct with position: vec4f") + ", not " + p + ": " + tyName(t));
+      if (seen & (1 << (varyings(t) ? 1 : 0))) bad("takes " + std::string(varyings(t) ? "the vertex's result" : tyName(t)) + " once");
+      seen |= 1 << (varyings(t) ? 1 : 0);
+    }
+    if (entry == GPU_COMPUTE && f.result != VOID) bad("returns nothing: it writes what it computes to a buffer");
+    if (entry == GPU_VERTEX) {
+      if (!varyings(f.result)) bad("returns a struct with position: vec4f (where the vertex goes) and what the fragments get, not " + tyName(f.result));
+      int n = 0;
+      for (auto& [fn, ft] : sh.u.structs[f.result - STRUCT].fields) {
+        if (fn == "position") continue;
+        if (ft == BOOL) bad("returns what its fragments get, numbers and vectors: " + fn + " is a bool (make it a u32)");
+        if (!isScalar(ft) && !isVec(ft)) bad("returns what its fragments get, numbers and vectors: " + fn + " is " + tyName(ft));
+        n++;
+      }
+      if (n > 15) bad("passes its fragments at most 15 values besides position");
+    }
+    if (entry == GPU_FRAGMENT) {
+      int r = f.result;
+      if (r != V4 && !isStruct(r)) bad("returns its pixel's color, a vec4f, or a struct of colors (and depth: num), not " + tyName(r));
+      if (isStruct(r)) {
+        int colors = 0;
+        for (auto& [fn, ft] : sh.u.structs[r - STRUCT].fields) {
+          if (fn == "depth" && ft == F32) continue;
+          if (ft != V4) bad("returns colors, each a vec4f (and depth: num): " + fn + " is " + tyName(ft));
+          colors++;
+        }
+        if (colors > 8) bad("returns at most 8 colors");
+      }
+    }
   }
 
   // Whether statement x always returns, as WGSL judges it: a loop may always end (its condition fails, or it breaks).
@@ -1160,6 +1236,7 @@ struct Wgsl {
       }
       case RETURN: return line(ind, n.nk ? "return " + ex(k(0)) + ";" : "return;");
       case BREAK: return line(ind, "break;");
+      case DISCARD: return line(ind, "discard;");
       case CONTINUE: return line(ind, "continue;");
       case SWITCH: {
         line(ind, "switch (" + ex(k(0)) + ") {");
@@ -1243,9 +1320,73 @@ void folds(Unit& u) {
   for (int x = 0; x < (int)u.nodes.size(); x++) f(x);
 }
 
+// An entry point's WGSL: a function of its stage, given the GPU's built-ins, that calls the gpu fn with them (as its
+// VertexIn, FragmentIn, ComputeIn and the vertex's result) and hands back its result, a vertex's as a struct of
+// position and locations (name_io), a fragment's as colors at locations and frag_depth (name_out). Its declarations:
+// those structs, then the function.
+std::vector<std::pair<std::string, std::string>> entryPoint(const Unit& u, const Fn& f, GpuInfo& r) {
+  std::vector<std::pair<std::string, std::string>> out;
+  auto name = [&](int t) { return std::string(tyName(u, t)); };
+  auto fields = [&](int t) -> const std::vector<std::pair<std::string, int>>& { return u.structs[t - STRUCT].fields; };
+  // a vertex's result as the stage between: position, then each value at the next location
+  auto io = [&](int t) {
+    std::string s = "struct " + name(t) + "_io {\n";
+    int at = 0;
+    for (auto& [n, ft] : fields(t))
+      s += n == "position" ? "  @builtin(position) position: vec4f,\n"
+                           : "  @location(" + std::to_string(at++) + ")" + (isInt(ft) ? " @interpolate(flat)" : "") + " " + n + ": " + name(ft) + ",\n";
+    out.push_back({name(t) + "_io", s + "}\n"});
+    return name(t) + "_io";
+  };
+  auto each = [&](int t, const std::string& from) {  // T(from.a, from.b, ...)
+    std::string s;
+    for (auto& [n, ft] : fields(t)) s += (s.empty() ? "" : ", ") + from + "." + n;
+    return s;
+  };
+  r.main = f.entry + "_main";
+  std::string params, args, body;
+  auto arg = [&](const std::string& a) { args += (args.empty() ? "" : ", ") + a; };
+  if (f.stage == GPU_VERTEX) {
+    r.stage = "vertex", r.varyings = name(f.result);
+    params = "@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32";
+    for (size_t i = 0; i < f.types.size(); i++) arg("VertexIn(vi, ii)");
+    std::string t = io(f.result);
+    body = "  let r = " + f.entry + "(" + args + ");\n  return " + t + "(" + each(f.result, "r") + ");\n";
+    out.push_back({r.main, "@" "vertex fn " + r.main + "(" + params + ") -> " + t + " {\n" + body + "}\n"});
+  } else if (f.stage == GPU_FRAGMENT) {
+    r.stage = "fragment";
+    int vt = -1;
+    for (int t : f.types) if (name(t) != "FragmentIn") vt = t;
+    std::string coord = vt >= 0 ? "io.position" : "coord";
+    params = (vt >= 0 ? "io: " + io(vt) : std::string("@builtin(position) coord: vec4f")) + ", @builtin(front_facing) front: bool";
+    if (vt >= 0) r.varyings = name(vt);
+    for (int t : f.types) arg(t == vt ? name(t) + "(" + each(t, "io") + ")" : "FragmentIn(" + coord + ", front)");
+    std::string call = f.entry + "(" + args + ")", ret;
+    if (f.result == V4) ret = "@location(0) vec4f", body = "  return " + call + ";\n";
+    else {
+      std::string s = "struct " + name(f.result) + "_out {\n";
+      int at = 0;
+      for (auto& [n, ft] : fields(f.result))
+        s += n == "depth" ? "  @builtin(frag_depth) depth: f32,\n" : "  @location(" + std::to_string(at++) + ") " + n + ": vec4f,\n";
+      out.push_back({name(f.result) + "_out", s + "}\n"});
+      ret = name(f.result) + "_out";
+      body = "  let r = " + call + ";\n  return " + ret + "(" + each(f.result, "r") + ");\n";
+    }
+    out.push_back({r.main, "@" "fragment fn " + r.main + "(" + params + ") -> " + ret + " {\n" + body + "}\n"});
+  } else {
+    r.stage = "compute", r.size = f.size[0] * f.size[1] * f.size[2];
+    for (size_t i = 0; i < f.types.size(); i++) arg("ComputeIn(gid.x, gid.y, gid.z, li)");
+    std::string size = std::to_string(f.size[0]) + ", " + std::to_string(f.size[1]) + ", " + std::to_string(f.size[2]);
+    out.push_back({r.main, "@" "compute @workgroup_size(" + size + ") fn " + r.main +
+                               "(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) li: u32) {\n  " + f.entry + "(" + args + ");\n}\n"});
+  }
+  return out;
+}
+
 GpuInfo translate(const GpuFile& file, size_t i, const GpuModule& module, const GpuFail& fail) {
   auto unit = std::make_shared<Unit>();
   GpuCtx sh{module, fail};
+  sh.stage = file.fns[i].stage;
   std::map<Key, char> state;  // 1 translating, 2 translated
   std::function<void(Key, const GpuFile*, const Tok*)> visit = [&](Key k, const GpuFile* in, const Tok* from) {
     const GpuFnSrc& f = k.first->fns[k.second];
@@ -1276,6 +1417,12 @@ GpuInfo translate(const GpuFile& file, size_t i, const GpuModule& module, const 
   if (std::any_of(u.nodes.begin(), u.nodes.end(), [](const Node& n) { return n.op == BIN && n.b && n.ty == I32; }))
     decls += IMOD, r.decls.push_back({"fut_imod", IMOD});
   for (auto& f : u.fns) { std::string s = w.function(f); all += s + "\n", r.decls.push_back({f.entry, s}); }
+  if (top.stage) {
+    for (auto& [name, text] : entryPoint(u, top, r)) {
+      bool fn = text.compare(0, 1, "@") == 0;
+      (fn ? all : decls) += text + (fn ? "\n" : ""), r.decls.push_back({name, text});
+    }
+  }
   r.wgsl = decls + (decls.empty() ? "" : "\n") + all;
   *unit = std::move(u);
   r.unit = std::move(unit);
@@ -1309,6 +1456,7 @@ static void unitState(StateIO& io, std::shared_ptr<const gpu::Unit>& p) {
   io.each(u.tables, [&](gpu::Table& t) { io.str(t.name), io.str(t.id), io.raw(t.elem), io.pods(t.dims), io.pods(t.vals); });
   io.each(u.fns, [&](gpu::Fn& f) {
     io.str(f.name), io.str(f.entry), io.str(f.file), io.each(f.params, [&](std::string& x) { io.str(x); }), io.pods(f.types);
+    io.raw(f.stage), io.raw(f.size[0]), io.raw(f.size[1]), io.raw(f.size[2]);
     io.raw(f.result), io.raw(f.body), io.each(f.slots, [&](gpu::Slot& s) { io.str(s.name), io.raw(s.ty); });
   });
   if (io.loading) p = std::make_shared<const gpu::Unit>(std::move(u));
@@ -1328,6 +1476,7 @@ void gpuState(StateIO& io) {
     io.str(i.wgsl), io.str(i.entry), io.str(i.name), io.str(i.result);
     io.each(i.names, [&](std::string& x) { io.str(x); }), io.each(i.types, [&](std::string& x) { io.str(x); });
     io.each(i.decls, [&](auto& d) { io.str(d.first), io.str(d.second); });
+    io.str(i.stage), io.str(i.main), io.str(i.varyings), io.raw(i.size);
     unitState(io, i.unit);
   }
 }
@@ -1383,6 +1532,8 @@ static V n_wgsl(V f) {
   for (auto& t : i.types) types->v.push_back(box(newStr(t)));
   mapPut(m, "wgsl", box(newStr(i.wgsl))), mapPut(m, "entry", box(newStr(i.entry))), mapPut(m, "name", box(newStr(i.name))), mapPut(m, "result", box(newStr(i.result)));
   mapPut(m, "names", box(names)), mapPut(m, "types", box(types));
+  if (!i.stage.empty())  // an entry point's: its stage, its WGSL entry point, the struct between the stages, its workgroup
+    mapPut(m, "stage", box(newStr(i.stage))), mapPut(m, "main", box(newStr(i.main))), mapPut(m, "varyings", box(newStr(i.varyings))), mapPut(m, "size", box((double)i.size));
   return box(m);
 }
 void gpuEvalInit();
