@@ -4660,7 +4660,8 @@ void tierUp(void* p, u32 numArgs) {
   ImageScope image;
   JitBatch writable;
 #if !__wasm__
-  static bool optOn = getenv("FUT_OPT") != nullptr, dump = getenv("FUT_TIER_ASM") != nullptr;
+  static const char* optEnv = getenv("FUT_OPT");  // the optimizing tier: on unless FUT_OPT=0
+  static bool optOn = !optEnv || strcmp(optEnv, "0") != 0, dump = getenv("FUT_TIER_ASM") != nullptr;
   if (dump && !asmListing) {  // FUT_TIER_ASM: disassemble what tiering compiles (to stderr)
     std::string listing = ".text\n";
     asmListing = &listing;

@@ -1,5 +1,5 @@
 // The optimizing tier: compile.cpp's parser again, over gen_ir.h, in a namespace of its own (docs/optimizing-tier.md).
-// tierUp tries it first when FUT_OPT is set; a function it can't compile yet goes to tier 2 as before.
+// tierUp tries it first (unless FUT_OPT=0); a function it can't compile yet goes to tier 2 as before.
 #include "compile_state.h"
 #if !__wasm__
 #include <csetjmp>

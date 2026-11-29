@@ -2,26 +2,26 @@ Measured on Apple M2 Max; C is clang -O2. Best of 5 runs in one process.
 
 | Benchmark | Implementation | Best (ms) | First run (ms) | vs C |
 |---|---|---:|---:|---:|
-| fib | C | 6.1 | 6.3 | 1.00x |
-| fib | fut | 12.2 | 12.5 | 2.00x |
-| fib | fut wasm | 16.7 | 17.5 | 2.74x |
-| leibniz | C | 45.7 | 45.7 | 1.00x |
-| leibniz | fut | 90.3 | 93.3 | 1.98x |
-| leibniz | fut wasm | 183.2 | 444.3 | 4.01x |
-| nbody | C | 7.2 | 7.2 | 1.00x |
-| nbody | fut | 137.9 | 138.9 | 19.19x |
-| nbody | fut wasm | 144.7 | 155.8 | 20.13x |
-| binarytrees | C | 317.5 | 323.6 | 1.00x |
-| binarytrees | fut | 317.7 | 322.1 | 1.00x |
-| binarytrees | fut wasm | 410.0 | 415.2 | 1.29x |
-| sieve | C | 21.3 | 22.3 | 1.00x |
-| sieve | fut | 122.2 | 139.8 | 5.73x |
-| sieve | fut wasm | 187.7 | 284.2 | 8.80x |
-| maps | C | 201.4 | 214.1 | 1.00x |
-| maps | fut | 235.8 | 240.6 | 1.17x |
-| maps | fut wasm | 280.5 | 349.5 | 1.39x |
-| mandelbrot | C | 99.7 | 99.7 | 1.00x |
-| mandelbrot | C x8 threads | 15.2 | 15.3 | 0.15x |
-| mandelbrot | fut | 127.9 | 129.6 | 1.28x |
-| mandelbrot | fut wasm | 128.4 | 136.8 | 1.29x |
-| mandelbrot | fut x8 isolates | 17.9 | 18.5 | 0.18x |
+| fib | C | 6.2 | 6.3 | 1.00x |
+| fib | fut | 11.2 | 11.9 | 1.81x |
+| fib | fut wasm | 16.2 | 17.6 | 2.62x |
+| leibniz | C | 44.8 | 44.9 | 1.00x |
+| leibniz | fut | 55.8 | 91.3 | 1.24x |
+| leibniz | fut wasm | 182.7 | 438.9 | 4.08x |
+| nbody | C | 7.0 | 7.2 | 1.00x |
+| nbody | fut | 20.7 | 59.9 | 2.95x |
+| nbody | fut wasm | 143.0 | 151.4 | 20.37x |
+| binarytrees | C | 317.5 | 317.5 | 1.00x |
+| binarytrees | fut | 270.5 | 273.8 | 0.85x |
+| binarytrees | fut wasm | 409.4 | 417.8 | 1.29x |
+| sieve | C | 20.9 | 23.0 | 1.00x |
+| sieve | fut | 88.8 | 137.3 | 4.25x |
+| sieve | fut wasm | 179.5 | 284.0 | 8.59x |
+| maps | C | 221.0 | 221.0 | 1.00x |
+| maps | fut | 237.4 | 243.8 | 1.07x |
+| maps | fut wasm | 284.3 | 342.0 | 1.29x |
+| mandelbrot | C | 104.3 | 105.8 | 1.00x |
+| mandelbrot | C x8 threads | 14.9 | 16.8 | 0.14x |
+| mandelbrot | fut | 119.7 | 120.1 | 1.15x |
+| mandelbrot | fut wasm | 129.4 | 138.4 | 1.24x |
+| mandelbrot | fut x8 isolates | 17.9 | 18.1 | 0.17x |

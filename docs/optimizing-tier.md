@@ -1,23 +1,44 @@
 # An optimizing tier for fut
 
-Status: phase 1 in progress, opt-in (`FUT_OPT=1`). This is the plan for closing the gap to C on numeric code. Read
-this before changing `tierUp`, the inline caches, or the frame layout.
+Status: on by default natively (arm64); `FUT_OPT=0` turns it off. Phases 1 and 2 are done there, with the pieces of
+phase 4 that sieve needed; inlining (phase 3), the wasm lowering and OSR are not started. Read this before changing
+`tierUp`, the inline caches, or the frame layout.
 
-What exists (arm64 only so far):
+What exists:
 - `src/opt.cpp` compiles `compile.cpp` a second time in `namespace opt`, over `src/gen_ir.h` (`FUT_OPT_TU`). The
-  translation-unit-wide state moved to `src/compile_state.h`, shared by both.
-- `src/ir.h`: the IR and on-the-fly SSA (Braun et al.). `src/lower_a64.h`: block order, critical-edge splitting, types
-  (a value is a number in a d-register or boxed in an x-register), liveness, linear scan with phi hints, emission.
-- `tierUp` tries `optTierUp` first when `FUT_OPT` is set. Generator calls it doesn't handle yet (fields, indexing,
-  calls through a window, constructors, type checks, `try`, closures, steps) fail the compile and the function goes
-  to tier 2 as before. `FUT_OPT=1 FUT_HOT=2 python3 build.py test` is the stand-in for `--opt-all`: every suite
-  passes; 30 of the 92 functions the tests tier up go through opt, and most of the rest stop on a field.
-- Two findings that set the allocator's rules: a value live across a call goes in a frame slot, because keeping it in
-  a callee-saved register made recursive fib 1.7x slower (the callee saves and restores it); and helpers (the
-  back-edge safepoint, a generic operation's slow path) save the live scratch registers themselves, so only calls to
-  compiled code force spills.
-- Against tier 2: fib 11.3 ms against 12.2, mandelbrot 121 against 129. `FUT_TIER_ASM=1` disassembles what tiering
-  compiles; `FUT_OPT_IR=1` prints the IR with intervals and locations.
+  translation-unit-wide state moved to `src/compile_state.h`, shared by both. `tierUp` tries `optTierUp` first; a
+  function it can't compile (`try`, closures and captures, invariants, declared effects, steps) goes to tier 2.
+- `src/ir.h`: the IR and on-the-fly SSA (Braun et al.) over tier 1's locations. `src/lower_a64.h`: the passes below,
+  block order with cold code last, critical-edge splitting, types (a number in a d-register, or boxed in an
+  x-register), live ranges with holes, allocation with phi hints and spill-slot reuse, emission.
+- **Speculation without frame states.** Pass 1 compiles the function with guards; if it placed any, the function is
+  parsed again into the same IR as pass 2, generically and cold. A guard that fails jumps into pass 2 at the same
+  generator call (its "tick"), and SSA construction carries every location's value across that edge, so nothing
+  is rebuilt and nothing runs twice. What is speculated:
+  - operands of arithmetic and comparisons are numbers;
+  - a field whose tier-1 inline cache holds one class: a header check, then the slot read or written straight
+    (stores also check no transaction is open; a `num` field checks the value; a class with invariants is left
+    generic). Code that speculated on stores is retired by a reload, since a field may have got a type;
+  - an index whose tier-1 site only ever took the list fast path (its cache word, zeroed by the other paths):
+    kind, transaction and bounds checks, then the element;
+  - safepoints: one that may have run code (`pollEpoch`: a reload, a typed line, a patch) resumes pass 2.
+- **Clean-up**, iterated: checks propagate along dominance; operations on numbers take their number forms; available
+  checks and loads (a fixpoint over loops) drop repeats and forward stored values; a slot read's ABSENT check merges
+  into the number check after it; equal constants are one value.
+- **Loops:** each has a resume point at its entry. Checks of values from before the loop that every iteration makes
+  are hoisted there (list kinds, number checks, and in loops that call nothing headers and the transaction state),
+  then the loads they make safe (an instance's slots, slots nothing in the loop stores to, a list's elements and
+  length); the two alternate until neither moves.
+- Calls: values live across a call to compiled code go in frame slots (callee-saved registers made fib 1.7x
+  slower); helpers save live scratch registers themselves; calls in cold code save around themselves.
+- A sampler thread marks the running function every millisecond (`vm->poll` bit 128); two samples tier it up, so a
+  long loop in a function called once gets its next call optimized (`FUT_NO_SAMPLER` turns it off).
+- Testing: `FUT_HOT=2 python3 build.py test` (and `--debug`) tiers nearly everything up at its second call;
+  `tests/tiers.fut` makes each guard fail. `FUT_TIER_ASM=1` disassembles what tiering compiles, `FUT_OPT_IR=1`
+  prints the IR, `FUT_OPT_NOSPEC=1` and `FUT_OPT_NOHOIST=1` turn those parts off.
+- Against tier 2 (bench/results.md): nbody 137 -> 21 ms (2.9x C), leibniz 70 -> 56 (1.24x), sieve 113 -> 89,
+  binarytrees 319 -> 271 (0.85x C), mandelbrot 128 -> 120, fib 12.2 -> 11.2. First runs still run tier 1 until the
+  next call (no OSR).
 
 Since this was written, tier 2 itself has closed part of the gap on loops over locals (bench/results.md): it takes a
 loop's assigned locals to stay numbers, checks that at each back-edge and compiles again without the ones that

@@ -18,7 +18,7 @@ inline uint64_t fnv(const char* a, const char* b) {
 struct Tier { std::string name, text, file; int line = 0, cls = -1, sym = -1; bool init = false; u32 *stub = nullptr, *body = nullptr, *fast = nullptr; Fn* fn = nullptr; bool failed = false; int samples = 0;
              std::vector<FieldSite> fieldSites; std::vector<int> indexSites; bool specStores = false; };  // specStores: opt code assumes stores' caches (reload retires it)
 #if !__wasm__
-bool optTierUp(Tier& t, u32 numArgs);  // opt.cpp: the optimizing tier, when FUT_OPT is set
+bool optTierUp(Tier& t, u32 numArgs);  // opt.cpp: the optimizing tier (unless FUT_OPT=0)
 #endif
 extern std::unordered_map<std::string, Tier> tiers;  // by owner; nodes are stable, so tier-1 code embeds their address
 struct Pend { u32* stub; Fn* fn; int arity; Code k; std::string owner; bool lambda; Tier tier; uint64_t env = 0; };  // body to install + stub to repoint
