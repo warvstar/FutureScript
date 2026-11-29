@@ -142,7 +142,7 @@ static V n_touches() {  // [{id, x, y}], in the window's pixels
   (void)keep;
   for (const Touch& t : fingers) {
     Map* m = make<Map>();
-    l->v.push_back(box(m));
+    l->v().push_back(box(m));
     mapPut(m, "id", box(t.id)), mapPut(m, "x", box(t.x)), mapPut(m, "y", box(t.y));
   }
   return box(l);
@@ -150,7 +150,7 @@ static V n_touches() {  // [{id, x, y}], in the window's pixels
 static V n_screensize() {
   Pt s = screenSize();
   List* l = make<List>();
-  return l->v = {box(s.x), box(s.y)}, box(l);
+  return l->v() = {box(s.x), box(s.y)}, box(l);
 }
 
 void gfxInit() {

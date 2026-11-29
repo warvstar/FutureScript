@@ -33,7 +33,7 @@ ISO_LOCAL(levels);
 static Saved save(Obj* o) {
   Saved s{o};
   switch (o->kind) {
-    case K::List: s.v = ((List*)o)->v; break;
+    case K::List: s.v = ((List*)o)->v(); break;
     case K::Map: {
       Map* m = (Map*)o;
       for (auto& [k, v] : m->e) s.v.push_back(k), s.v.push_back(v);
@@ -49,7 +49,7 @@ static Saved save(Obj* o) {
 }
 static void restore(Saved& s) {
   switch (s.o->kind) {
-    case K::List: ((List*)s.o)->v = std::move(s.v); break;
+    case K::List: std::vector<uint8_t>().swap(((List*)s.o)->bits), ((List*)s.o)->vals = std::move(s.v); break;
     case K::Buf: memcpy(((Buf*)s.o)->p, s.raw.data(), s.raw.size()); break;
     case K::Map: {
       Map* m = (Map*)s.o;

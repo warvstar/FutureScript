@@ -375,14 +375,26 @@ struct Gen : CState {
     addr(0), mem(store ? I32_LOAD16_U : I32_LOAD8_U, 0, 0), set(T3);  // the kind (a store: and typed, so not typed or FROZEN)
     open(BLOCK);  // $notList
     get(T3), i32c((int)K::List), op(I32_NE), br(BR_IF, F->blocks);
+    open(BLOCK);  // $bytes: a list of bytes (List::bits), whose values' length is 0
     addr(0), mem(I32_LOAD, 2, LIST_V), set(T2);  // T2 = begin
     idx(), addr(0), mem(I32_LOAD, 2, LIST_V + 4);  // the end or the length
     if (!vecCount) get(T2), op(I32_SUB), i32c(3), op(I32_SHR_U);
     op(F64_CONVERT_I32_U);
-    op(F64_LT), op(I32_EQZ), br(BR_IF, miss, UNLIKELY);
+    op(F64_LT), op(I32_EQZ), br(BR_IF, F->blocks);
     get(T2), idx(), op(I32_TRUNC_F64_U), i32c(3), op(I32_SHL), op(I32_ADD), set(T);
     if (store) get(T), get(R0 + 2), mem(I64_STORE, 3, 0), mv(0, 2);
     else get(T), mem(I64_LOAD, 3, 0), set(R0);
+    br(BR, done), close();
+    // (its cache's val goes nonzero: the optimizing tier tries bytes first there)
+    addr(0), mem(I32_LOAD, 2, LIST_B), op(I32_EQZ), br(BR_IF, miss, UNLIKELY), vmb(), i64c(1), mem(I64_STORE, 3, vo(&vm->ics[ic]) + 8);
+    idx(), addr(0), mem(I32_LOAD, 2, LIST_B + 4);
+    if (!vecCount) addr(0), mem(I32_LOAD, 2, LIST_B), op(I32_SUB);
+    op(F64_CONVERT_I32_U), op(F64_LT), op(I32_EQZ), br(BR_IF, miss, UNLIKELY);
+    addr(0), mem(I32_LOAD, 2, LIST_B), idx(), op(I32_TRUNC_F64_U), op(I32_ADD), set(T);
+    if (store) {
+      get(R0 + 2), i64c((int64_t)FALSE_), op(I64_SUB), i64c(2), op(I64_LT_U), op(I32_EQZ), br(BR_IF, miss, UNLIKELY);
+      get(T), get(R0 + 2), op(I32_WRAP), i32c((int32_t)(u32)FALSE_), op(I32_SUB), mem(I32_STORE8, 0, 0), mv(0, 2);
+    } else get(T), mem(I32_LOAD8_U, 0, 0), op(I64_EXTEND_U), i64c((int64_t)FALSE_), op(I64_ADD), set(R0);
     br(BR, done), close(), missed();
     // A buffer: below n (a dead handle's is 0); T = its numbers, T2 = the index, T3 = its element type. A load widens
     // to a double (an f32 NaN goes to the helper, which boxes it); a store of a whole-number type checks the value is
@@ -423,16 +435,26 @@ struct Gen : CState {
   // is open (l_push saves the list first); the result is x. Else the method call.
   void listPush(int base) {
     open(BLOCK), open(BLOCK);  // $done, $miss
-    ld(1, base), isPtr(1, false), br(BR_IF, F->blocks, UNLIKELY);
-    addr(1), mem(I32_LOAD16_U, 1, 0), i32c((int)K::List), op(I32_NE), br(BR_IF, F->blocks, UNLIKELY);  // a list, not typed
-    txnDepth(), br(BR_IF, F->blocks, UNLIKELY);
+    int done = F->blocks - 1, miss = F->blocks;
+    ld(1, base), isPtr(1, false), br(BR_IF, miss, UNLIKELY);
+    addr(1), mem(I32_LOAD16_U, 1, 0), i32c((int)K::List), op(I32_NE), br(BR_IF, miss, UNLIKELY);  // a list, not typed
+    txnDepth(), br(BR_IF, miss, UNLIKELY);
+    open(BLOCK);  // $full (or a list of bytes, List::bits, whose values have no room)
     addr(1), mem(I32_LOAD, 2, LIST_V + 4), set(T);  // the end, or the count
-    get(T), addr(1), mem(I32_LOAD, 2, LIST_V + 8), op(I32_GE_U), br(BR_IF, F->blocks, UNLIKELY);  // full
+    get(T), addr(1), mem(I32_LOAD, 2, LIST_V + 8), op(I32_GE_U), br(BR_IF, F->blocks);
     if (vecCount) addr(1), mem(I32_LOAD, 2, LIST_V), get(T), i32c(3), op(I32_SHL), op(I32_ADD);
     else get(T);
     get(R0), mem(I64_STORE, 3, 0);
     addr(1), get(T), i32c(vecCount ? 1 : 8), op(I32_ADD), mem(I32_STORE, 2, LIST_V + 4), mv(0, 1);
-    br(BR, F->blocks - 1), close();
+    br(BR, done), close();
+    addr(1), mem(I32_LOAD, 2, LIST_B + 4), set(T);
+    get(T), addr(1), mem(I32_LOAD, 2, LIST_B + 8), op(I32_GE_U), br(BR_IF, miss, UNLIKELY);
+    get(R0), i64c((int64_t)FALSE_), op(I64_SUB), i64c(2), op(I64_LT_U), op(I32_EQZ), br(BR_IF, miss, UNLIKELY);
+    if (vecCount) addr(1), mem(I32_LOAD, 2, LIST_B), get(T), op(I32_ADD);
+    else get(T);
+    get(R0), op(I32_WRAP), i32c((int32_t)(u32)FALSE_), op(I32_SUB), mem(I32_STORE8, 0, 0);
+    addr(1), get(T), i32c(1), op(I32_ADD), mem(I32_STORE, 2, LIST_B + 4), mv(0, 1);
+    br(BR, done), close();
     st(0, slot()), callWindow(base, 1, S_push, false), close();
   }
   void field(int64_t sym, bool store) {  // r0 = object (r2 = value to store); result in r0

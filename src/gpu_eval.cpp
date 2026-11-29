@@ -237,7 +237,7 @@ struct Run {
   }
   W storageIndex(const Node& n, List* l) {  // n indexes a storage list
     W i = evalU(kid(n, 1));
-    if (i >= l->v.size()) fail(n, "index %ld of a storage list of %ld", (long)i, (long)l->v.size());
+    if (i >= l->v().size()) fail(n, "index %ld of a storage list of %ld", (long)i, (long)l->v().size());
     return i;
   }
   // old, a fut value of type t, set to w where it is (a struct's fields, a vector's or matrix's numbers), so whatever else
@@ -259,12 +259,12 @@ struct Run {
       memcpy(as<Buf>(old)->p, w, 4 * size(t));
       return old;
     }
-    if (isMat(t) && is(old, K::List) && as<List>(old)->v.size() == (size_t)size(t)) {
+    if (isMat(t) && is(old, K::List) && as<List>(old)->v().size() == (size_t)size(t)) {
       int k = size(t);
       for (int c = 0; c < k; c++) {
-        V col = as<List>(old)->v[c];
+        V col = as<List>(old)->v()[c];
         volatile V nc = update(col, V2 + k - 2, w + c * k);
-        as<List>(old)->v[c] = nc;
+        as<List>(old)->v()[c] = nc;
       }
       return old;
     }
@@ -285,8 +285,8 @@ struct Run {
     if (n.op == INDEX && b.op == FIELD && storageList(b.ty)) {
       List* l = storage(b);
       W i = storageIndex(n, l);
-      V nv = update(l->v[i], n.ty, w);
-      l->v[i] = nv;
+      V nv = update(l->v()[i], n.ty, w);
+      l->v()[i] = nv;
       return;
     }
     std::vector<W> whole(words(b.ty));
@@ -323,7 +323,7 @@ struct Run {
     const Node& b = at(kid(n, 0));
     if (storageList(b.ty)) {  // a storage list's element, from its fut value
       List* l = storage(b);
-      return wordsOf(u, *this, l->v[storageIndex(n, l)], n.ty, out, what(b) + "[i]");
+      return wordsOf(u, *this, l->v()[storageIndex(n, l)], n.ty, out, what(b) + "[i]");
     }
     if (isArray(b.ty)) {  // a local list's element, read where it is
       W* e = element(n);
@@ -524,7 +524,7 @@ struct Run {
       return;
     }
     if (n.a == B_LENGTH) {
-      *out = (W)storage(at(kid(n, 0)))->v.size();
+      *out = (W)storage(at(kid(n, 0)))->v().size();
       return;
     }
     if (n.a == B_UNPACK) {
@@ -704,9 +704,9 @@ void wordsOf(const Unit& u, Run& r, V v, int t, W* out, const std::string& what)
   }
   if (isMat(t)) {
     int k = size(t);
-    if (!is(v, K::List) || as<List>(v)->v.size() != (size_t)k) bad(tyName(u, t));
+    if (!is(v, K::List) || as<List>(v)->v().size() != (size_t)k) bad(tyName(u, t));
     for (int c = 0; c < k; c++) {
-      V col = as<List>(v)->v[c];
+      V col = as<List>(v)->v()[c];
       if (!is(col, K::Buf) || as<Buf>(col)->et != 'f' || as<Buf>(col)->n != (size_t)k) bad(tyName(u, t));
       memcpy(out + c * k, as<Buf>(col)->p, 4 * k);
     }
@@ -739,7 +739,7 @@ V valueOf(const Unit& u, Run& r, int t, const W* w) {
     (void)keep;
     for (int c = 0; c < k; c++) {
       volatile V col = valueOf(u, r, V2 + k - 2, w + c * k);
-      l->v.push_back((V)col);
+      l->v().push_back((V)col);
     }
     return box(l);
   }
@@ -763,7 +763,7 @@ V n_gpuCall(V sym, V args) {
   const Unit& u = *p;
   Run r{u};
   const Fn& fn = u.fns.back();
-  const std::vector<V>& a = as<List>(args)->v;
+  const std::vector<V>& a = as<List>(args)->v();
   std::vector<W> in;
   for (size_t i = 0; i < fn.types.size(); i++) {
     size_t at = in.size();

@@ -60,7 +60,7 @@ static bool same(V a, V b, std::string& at, std::string& what, Compared& active)
   active.push_back(pair);
   struct Pop { Compared& active; ~Pop() { active.pop_back(); } } pop{active};
   if (lists) {
-    auto &x = as<List>(a)->v, &y = as<List>(b)->v;
+    auto &x = as<List>(a)->v(), &y = as<List>(b)->v();
     for (size_t i = 0; i < x.size() && i < y.size(); i++)
       if (!same(x[i], y[i], at, what, active)) return differ("[" + std::to_string(i) + "]", x[i], y[i]);
     if (x.size() != y.size()) return what = "length " + std::to_string(x.size()) + " vs " + std::to_string(y.size()), false;
@@ -332,7 +332,7 @@ V gen(uint64_t t, int size, int depth = 0) {
     case TY_LIST: {
       List* l = make<List>();
       V lv = box(l);  // on the stack (scanned) while the elements allocate
-      for (int i = below(std::min(size, 8) + 1); i > 0; i--) { V e = gen(depth < 1 ? TY_ANY : TY_NUM, size, depth + 1); l->v.push_back(e); }
+      for (int i = below(std::min(size, 8) + 1); i > 0; i--) { V e = gen(depth < 1 ? TY_ANY : TY_NUM, size, depth + 1); l->v().push_back(e); }
       return lv;
     }
     case TY_MAP: {
@@ -351,15 +351,15 @@ V gen(uint64_t t, int size, int depth = 0) {
 }
 V listOf(const std::vector<V>& v) {  // (each of v must be reachable from elsewhere while this allocates)
   List* l = make<List>();
-  return l->v = v, box(l);
+  return l->v() = v, box(l);
 }
 V replaced(V list, size_t i, V v) {
   List* l = make<List>();
-  return l->v = as<List>(list)->v, l->v[i] = v, box(l);
+  return l->v() = as<List>(list)->v(), l->v()[i] = v, box(l);
 }
 // Smaller versions of v (a value of type t), biggest steps first, onto out (a list, so the GC sees them).
 void shrinks(V v, uint64_t t, List* out) {
-  auto add = [&](V c) { out->v.push_back(c); };
+  auto add = [&](V c) { out->v().push_back(c); };
   if (v == NIL) return;
   if ((t & TY_OPT) || (t & 15) == TY_ANY) add(NIL);
   if (isNum(v)) {
@@ -378,7 +378,7 @@ void shrinks(V v, uint64_t t, List* out) {
     for (size_t i = 0; i < str.size() && i < 16; i++) add(box(newStr(str.substr(0, i) + str.substr(i + 1))));
   } else if (v == TRUE_) add(FALSE_);
   else if (is(v, K::List)) {
-    auto& e = as<List>(v)->v;
+    auto& e = as<List>(v)->v();
     if (e.empty()) return;
     add(listOf({}));
     if (e.size() > 1) add(listOf({e.begin(), e.begin() + e.size() / 2}));
@@ -387,9 +387,9 @@ void shrinks(V v, uint64_t t, List* out) {
       w.erase(w.begin() + i), add(listOf(w));
     }
     for (size_t i = 0; i < e.size(); i++) {
-      size_t at = out->v.size();
+      size_t at = out->v().size();
       shrinks(e[i], TY_ANY, out);
-      for (size_t j = at; j < out->v.size(); j++) out->v[j] = replaced(v, i, out->v[j]);
+      for (size_t j = at; j < out->v().size(); j++) out->v()[j] = replaced(v, i, out->v()[j]);
     }
   } else if (is(v, K::Map)) {
     auto& e = as<Map>(v)->e;
@@ -401,27 +401,27 @@ void shrinks(V v, uint64_t t, List* out) {
       for (size_t j = 0; j < e.size(); j++) if (j != i) mapPut(m, as<Str>(e[j].first)->sv(), e[j].second);
     }
     for (size_t i = 0; i < e.size(); i++) {  // a value
-      size_t at = out->v.size();
+      size_t at = out->v().size();
       shrinks(e[i].second, TY_ANY, out);
-      for (size_t j = at; j < out->v.size(); j++) {
+      for (size_t j = at; j < out->v().size(); j++) {
         Map* m = make<Map>();
-        V c = out->v[j];
+        V c = out->v()[j];
         for (size_t k = 0; k < e.size(); k++) mapPut(m, as<Str>(e[k].first)->sv(), k == i ? c : e[k].second);
-        out->v[j] = box(m);
+        out->v()[j] = box(m);
       }
     }
   }
 }
 // Each argument's shrinks, as whole argument lists.
 void shrinkArgs(V args, const std::vector<uint64_t>& types, List* out) {
-  for (size_t i = 0; i < types.size() && i < as<List>(args)->v.size(); i++) {
-    size_t at = out->v.size();
-    shrinks(as<List>(args)->v[i], types[i], out);
-    for (size_t j = at; j < out->v.size(); j++) out->v[j] = replaced(args, i, out->v[j]);
+  for (size_t i = 0; i < types.size() && i < as<List>(args)->v().size(); i++) {
+    size_t at = out->v().size();
+    shrinks(as<List>(args)->v()[i], types[i], out);
+    for (size_t j = at; j < out->v().size(); j++) out->v()[j] = replaced(args, i, out->v()[j]);
   }
 }
 std::string showCall(const std::string& f, V args, const std::vector<std::pair<std::string, int>>& shape = {}) {
-  auto& v = as<List>(args)->v;
+  auto& v = as<List>(args)->v();
   if (shape.empty()) {
     std::string s = f + "(";
     for (size_t i = 0; i < v.size(); i++) s += (i ? ", " : "") + toStr(v[i], true);
@@ -456,19 +456,19 @@ static V propGen(V site, V n) {
   auto args = [&](const std::vector<uint64_t>& t) {
     List* a = make<List>();
     V av = box(a);
-    for (uint64_t x : t) { V v = gen(x, size); a->v.push_back(v); }
+    for (uint64_t x : t) { V v = gen(x, size); a->v().push_back(v); }
     return av;
   };
-  if (!p.cls) return as<List>(iv)->v = as<List>(args(p.types[0]))->v, iv;
-  in->v.push_back(args(p.types[0]));
+  if (!p.cls) return as<List>(iv)->v() = as<List>(args(p.types[0]))->v(), iv;
+  in->v().push_back(args(p.types[0]));
   List* calls = make<List>();
-  in->v.push_back(box(calls));
+  in->v().push_back(box(calls));
   for (int k = p.types.size() > 1 ? below(std::min(size, 20) + 1) : 0; k > 0; k--) {
     int m = below((int)p.types.size() - 1);
     List* c = make<List>();
-    calls->v.push_back(box(c));
-    c->v.push_back(box((double)m));
-    c->v.push_back(args(p.types[m + 1]));
+    calls->v().push_back(box(c));
+    c->v().push_back(box((double)m));
+    c->v().push_back(args(p.types[m + 1]));
   }
   return iv;
 }
@@ -479,29 +479,29 @@ static V propShrink(V site, V in, V k) {
   V keep = box(out);
   if (!p.cls) shrinkArgs(in, p.types[0], out);
   else {
-    V init = as<List>(in)->v[0], calls = as<List>(in)->v[1];
-    auto& c = as<List>(calls)->v;
-    size_t at = out->v.size();
-    if (c.size() > 1) out->v.push_back(listOf({}));
-    if (c.size() > 2) out->v.push_back(listOf({c.begin(), c.begin() + c.size() / 2}));
+    V init = as<List>(in)->v()[0], calls = as<List>(in)->v()[1];
+    auto& c = as<List>(calls)->v();
+    size_t at = out->v().size();
+    if (c.size() > 1) out->v().push_back(listOf({}));
+    if (c.size() > 2) out->v().push_back(listOf({c.begin(), c.begin() + c.size() / 2}));
     for (size_t i = 0; i < c.size(); i++) {
       std::vector<V> w = c;
-      w.erase(w.begin() + i), out->v.push_back(listOf(w));
+      w.erase(w.begin() + i), out->v().push_back(listOf(w));
     }
     for (size_t i = 0; i < c.size(); i++) {  // a call's arguments (not which method it calls)
       V call = c[i];
-      size_t b = out->v.size();
-      shrinkArgs(as<List>(call)->v[1], p.types[(size_t)num(as<List>(call)->v[0]) + 1], out);
-      for (size_t j = b; j < out->v.size(); j++) out->v[j] = replaced(calls, i, replaced(call, 1, out->v[j]));
+      size_t b = out->v().size();
+      shrinkArgs(as<List>(call)->v()[1], p.types[(size_t)num(as<List>(call)->v()[0]) + 1], out);
+      for (size_t j = b; j < out->v().size(); j++) out->v()[j] = replaced(calls, i, replaced(call, 1, out->v()[j]));
     }
-    for (size_t j = at; j < out->v.size(); j++) out->v[j] = replaced(in, 1, out->v[j]);
-    size_t b = out->v.size();
+    for (size_t j = at; j < out->v().size(); j++) out->v()[j] = replaced(in, 1, out->v()[j]);
+    size_t b = out->v().size();
     shrinkArgs(init, p.types[0], out);
-    for (size_t j = b; j < out->v.size(); j++) out->v[j] = replaced(in, 0, out->v[j]);
+    for (size_t j = b; j < out->v().size(); j++) out->v()[j] = replaced(in, 0, out->v()[j]);
   }
   size_t i = (size_t)num(k);
   (void)keep;
-  return i < out->v.size() ? out->v[i] : NIL;
+  return i < out->v().size() ? out->v()[i] : NIL;
 }
 static V propDiscard(V site, V e) {  // e says the input broke a requires of the function (or a method) under test
   if (is(e, K::Str) && as<Str>(e)->sv() == "prop@unbuilt") return unbuilt++, TRUE_;
@@ -520,8 +520,8 @@ static V propFail(V site, V in, V e, V n) {
   std::string why;
   if (!p.cls) why = showCall(p.names[0], in, p.shape);
   else {
-    why = "var o = " + showCall(p.names[0], as<List>(in)->v[0]);
-    for (V c : as<List>(as<List>(in)->v[1])->v) why += "\n    o." + showCall(p.names[(size_t)num(as<List>(c)->v[0]) + 1], as<List>(c)->v[1]);
+    why = "var o = " + showCall(p.names[0], as<List>(in)->v()[0]);
+    for (V c : as<List>(as<List>(in)->v()[1])->v()) why += "\n    o." + showCall(p.names[(size_t)num(as<List>(c)->v()[0]) + 1], as<List>(c)->v()[1]);
   }
   char b[64];
   snprintf(b, sizeof b, "(random input %d, shrunk)", (int)num(n));
@@ -573,7 +573,7 @@ static V n_run(V o) {
       if (key == "file") file = strOf(v, "file");
       else if (key == "source") src = strOf(v, "source"), hasSrc = true;
       else if (key == "timeout") timeout = isNum(v) && num(v) > 0 ? num(v) : (ERR("@argument run(): timeout must be a positive number"), 0.0);
-      else if (key == "args" && is(v, K::List)) for (V a : as<List>(v)->v) args.push_back(strOf(a, "each of args"));
+      else if (key == "args" && is(v, K::List)) for (V a : as<List>(v)->v()) args.push_back(strOf(a, "each of args"));
       else ERR("@argument run(): unknown option '%s' (file, source, args, timeout)", key.c_str());
     }
   } else ERR("@argument run() expects a file name or {file, source, args, timeout}, got %s", typeName(o));

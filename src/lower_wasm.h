@@ -410,13 +410,23 @@ struct LowerWasm : Passes {
     addr(R0), mem(store ? I32_LOAD16_U : I32_LOAD8_U, 0, 0), set(T3);
     open(BLOCK);  // $notList
     get(T3), i32c((int)K::List), op(I32_NE), brA(BR_IF, nest());
+    open(BLOCK);  // $bytes: a list of bytes (List::bits), whose values' length is 0 (gen_wasm.h's index)
     addr(R0), mem(I32_LOAD, 2, LIST_V), set(T2);
     idx(), addr(R0), mem(I32_LOAD, 2, LIST_V + 4);
     if (!vecCount) get(T2), op(I32_SUB), i32c(3), op(I32_SHR_U);
-    op(F64_CONVERT_I32_U), op(F64_LT), op(I32_EQZ), brA(BR_IF, miss, UNLIKELY);
+    op(F64_CONVERT_I32_U), op(F64_LT), op(I32_EQZ), brA(BR_IF, nest());
     get(T2), idx(), op(I32_TRUNC_F64_U), i32c(3), op(I32_SHL), op(I32_ADD), set(T);
     if (store) get(T), get(R0 + 2), mem(I64_STORE, 3, 0), get(R0 + 2), set(R0);
     else get(T), mem(I64_LOAD, 3, 0), set(R0);
+    brA(BR, done), close();
+    idx(), addr(R0), mem(I32_LOAD, 2, LIST_B + 4);
+    if (!vecCount) addr(R0), mem(I32_LOAD, 2, LIST_B), op(I32_SUB);
+    op(F64_CONVERT_I32_U), op(F64_LT), op(I32_EQZ), brA(BR_IF, miss, UNLIKELY);
+    addr(R0), mem(I32_LOAD, 2, LIST_B), idx(), op(I32_TRUNC_F64_U), op(I32_ADD), set(T);
+    if (store) {
+      get(R0 + 2), i64c((int64_t)FALSE_), op(I64_SUB), i64c(2), op(I64_LT_U), op(I32_EQZ), brA(BR_IF, miss, UNLIKELY);
+      get(T), get(R0 + 2), op(I32_WRAP), i32c((int32_t)(u32)FALSE_), op(I32_SUB), mem(I32_STORE8, 0, 0), get(R0 + 2), set(R0);
+    } else get(T), mem(I32_LOAD8_U, 0, 0), op(I64_EXTEND_U), i64c((int64_t)FALSE_), op(I64_ADD), set(R0);
     brA(BR, done), close();
     get(T3), i32c((int)K::Buf), op(I32_NE), brA(BR_IF, miss, UNLIKELY);
     if (store) isNumber(R0 + 2), op(I32_EQZ), brA(BR_IF, miss, UNLIKELY);
@@ -458,13 +468,23 @@ struct LowerWasm : Passes {
     isPtr(R0 + 1, false), brA(BR_IF, nest(), UNLIKELY);
     addr(R0 + 1), mem(I32_LOAD16_U, 1, 0), i32c((int)K::List), op(I32_NE), brA(BR_IF, nest(), UNLIKELY);
     vmb(), mem(I32_LOAD, 2, vo(&vm->txn)), brA(BR_IF, nest(), UNLIKELY);
+    int done = nest() - 1, miss = nest();
+    open(BLOCK);  // $full (or a list of bytes: as gen_wasm.h's)
     addr(R0 + 1), mem(I32_LOAD, 2, LIST_V + 4), set(T);
-    get(T), addr(R0 + 1), mem(I32_LOAD, 2, LIST_V + 8), op(I32_GE_U), brA(BR_IF, nest(), UNLIKELY);
+    get(T), addr(R0 + 1), mem(I32_LOAD, 2, LIST_V + 8), op(I32_GE_U), brA(BR_IF, nest());
     if (vecCount) addr(R0 + 1), mem(I32_LOAD, 2, LIST_V), get(T), i32c(3), op(I32_SHL), op(I32_ADD);
     else get(T);
     get(R0), mem(I64_STORE, 3, 0);
     addr(R0 + 1), get(T), i32c(vecCount ? 1 : 8), op(I32_ADD), mem(I32_STORE, 2, LIST_V + 4), get(R0 + 1), set(R0);
-    brA(BR, nest() - 1), close();
+    brA(BR, done), close();
+    addr(R0 + 1), mem(I32_LOAD, 2, LIST_B + 4), set(T);
+    get(T), addr(R0 + 1), mem(I32_LOAD, 2, LIST_B + 8), op(I32_GE_U), brA(BR_IF, miss, UNLIKELY);
+    get(R0), i64c((int64_t)FALSE_), op(I64_SUB), i64c(2), op(I64_LT_U), op(I32_EQZ), brA(BR_IF, miss, UNLIKELY);
+    if (vecCount) addr(R0 + 1), mem(I32_LOAD, 2, LIST_B), get(T), op(I32_ADD);
+    else get(T);
+    get(R0), op(I32_WRAP), i32c((int32_t)(u32)FALSE_), op(I32_SUB), mem(I32_STORE8, 0, 0);
+    addr(R0 + 1), get(T), i32c(1), op(I32_ADD), mem(I32_STORE, 2, LIST_B + 4), get(R0 + 1), set(R0);
+    brA(BR, done), close();
     get(FP), get(R0 + 1), mem(I64_STORE, 3, 0), get(FP), get(R0), mem(I64_STORE, 3, 8);
     callWindow(1, S_push, false, i.ic, 0), set(R0), close();
   }
@@ -600,15 +620,33 @@ struct LowerWasm : Passes {
       case ir::SLOTS: if (!live) return; push(i.a, I32), mem(I32_LOAD, 2, INST_SLOTS); return def(v);
       case ir::GETSLOT: if (!live) return; push(i.a, I32), mem(I64_LOAD, 3, u32(8 * i.k)); return def(v);
       case ir::SETSLOT: push(i.a, I32), push(i.b, I64), mem(I64_STORE, 3, u32(8 * i.k)); return;
-      case ir::LISTBASE: if (!live) return; push(i.a, I32), mem(I32_LOAD, 2, LIST_V); return def(v);
-      case ir::LISTLEN:
+      case ir::LISTBASE: if (!live) return; push(i.a, I32), mem(I32_LOAD, 2, i.sub ? LIST_B : LIST_V); return def(v);
+      case ir::LISTLEN: {  // (sub 0: the values' length plus the bytes', one of them 0)
         if (!live) return;
-        push(i.a, I32), tee(T), mem(I32_LOAD, 2, LIST_V + 4);
-        if (!vecCount) get(T), mem(I32_LOAD, 2, LIST_V), op(I32_SUB), i32c(3), op(I32_SHR_U);
+        push(i.a, I32), set(T);
+        auto len = [&](int at, int sh) {
+          get(T), mem(I32_LOAD, 2, u32(at + 4));
+          if (!vecCount) { get(T), mem(I32_LOAD, 2, u32(at)), op(I32_SUB); if (sh) i32c(sh), op(I32_SHR_U); }
+        };
+        if (i.sub != 2) len(LIST_V, 3);
+        if (i.sub != 1) len(LIST_B, 0);
+        if (i.sub == 0) op(I32_ADD);
         op(F64_CONVERT_I32_U);
         return def(v);
+      }
       case ir::ELEM: case ir::SETELEM:
         if (i.op == ir::ELEM && !live) return;
+        if (i.sub) {  // a byte: 0 false, 1 true
+          push(i.a, I32), push(i.b, F64), op(I32_TRUNC_F64_U), op(I32_ADD);
+          if (i.op == ir::SETELEM) {
+            int c = R(i.args[0]);
+            if (isConst(c)) i32c((V)f.ins[c].k == TRUE_);
+            else push(c, I64), op(I32_WRAP), i32c((int32_t)(u32)FALSE_), op(I32_SUB);
+            return mem(I32_STORE8, 0, 0);
+          }
+          mem(I32_LOAD8_U, 0, 0), op(I64_EXTEND_U), i64c((int64_t)FALSE_), op(I64_ADD);
+          return def(v);
+        }
         push(i.a, I32), push(i.b, F64), op(I32_TRUNC_F64_U), i32c(3), op(I32_SHL), op(I32_ADD);
         if (i.op == ir::SETELEM) return push(i.args[0], I64), mem(I64_STORE, 3, 0);
         mem(I64_LOAD, 3, 0);
@@ -668,6 +706,7 @@ struct LowerWasm : Passes {
       case ir::C_ISNUM: return push(i.a, I64), isNumTop();
       case ir::C_NEBITS: return push(i.a, I64), vconst((uint64_t)i.k), op(I64_NE);
       case ir::C_NONZERO: return push(i.a, I64), i64c(0), op(I64_NE);
+      case ir::C_BOOL: return push(i.a, I64), i64c((int64_t)FALSE_), op(I64_SUB), i64c(2), op(I64_LT_U);
       case ir::C_HDR: {
         push(i.a, I64), set(R0), isPtr(R0, true), open(IF, I32);
         int h = R(i.b);

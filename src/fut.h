@@ -136,7 +136,24 @@ struct Str : Obj {
   char* s() { return (char*)(this + 1); }  // bytes stored inline after the header
   std::string_view sv() { return {s(), len}; }
 };
-struct List : Obj { static constexpr K KIND = K::List; std::vector<V> v; uint64_t etype = 0; int esite = 0; };
+// A list's elements are vals; or, while it holds only true and false (pushed one by one onto an empty list), bits:
+// a byte each (0 false, 1 true), vals then empty with no room, so that JIT code's fast paths on vals miss (fut.h's
+// LIST_B). v() gives the elements as values, for good: anything but the few operations that know bits (rt.cpp) asks it.
+struct List : Obj {
+  static constexpr K KIND = K::List;
+  std::vector<V> vals;
+  uint64_t etype = 0;
+  int esite = 0;
+  std::vector<uint8_t> bits;
+  bool compact() const { return bits.data() != nullptr; }
+  size_t size() const { return vals.size() + bits.size(); }
+  std::vector<V>& v() { if (compact()) expand(); return vals; }
+  void expand() {
+    vals.reserve(bits.size() + 1);
+    for (uint8_t b : bits) vals.push_back(b ? TRUE_ : FALSE_);
+    std::vector<uint8_t>().swap(bits);
+  }
+};
 struct Fn : Obj { static constexpr K KIND = K::Fn; void* code; int arity, name, op = 0; };  // op: an effect operation (effects.cpp)
 inline u32 classCount;
 // A class's field layout: field syms, the index being the slot. Every isolate shares it. It only grows, under
@@ -291,9 +308,9 @@ V fiberResume(V f, V v);
 V rt_yield(V v);
 void sleepFor(double seconds);
 double now();  // seconds, monotonic
-// A list's std::vector, which JIT code reads and appends to: the elements, then the end and the capacity's end as
-// pointers (macOS's libc++) or as counts (wasm's). rtInit checks which.
-constexpr int LIST_V = offsetof(List, v);
+// A list's std::vectors, which JIT code reads and appends to: the elements, then the end and the capacity's end as
+// pointers (macOS's libc++) or as counts (wasm's). rtInit checks which. LIST_B: a compact list's bytes (List).
+constexpr int LIST_V = offsetof(List, vals), LIST_B = offsetof(List, bits);
 constexpr int BUF_ET = offsetof(Buf, et), BUF_N = offsetof(Buf, n), BUF_P = offsetof(Buf, p);
 inline bool vecCount;
 constexpr int INST_SLOTS = offsetof(Inst, slots), CLO_ENV = sizeof(Clo), CLS_IHDR = offsetof(Class, ihdr), CLS_IRUN = offsetof(Class, irun);

@@ -63,8 +63,11 @@ What exists:
   - a field whose tier-1 inline cache holds one class: a header check, then the slot read or written straight
     (stores also check no transaction is open; a `num` field checks the value; a class with invariants is left
     generic). Code that speculated on stores is retired by a reload, since a field may have got a type;
-  - an index whose tier-1 site only ever took the list fast path (its cache word, zeroed by the other paths):
-    kind, transaction and bounds checks, then the element;
+  - an index whose tier-1 site only ever took the list fast paths (its cache word, zeroed by the other paths):
+    kind, transaction and bounds checks, then the element. A list of booleans may hold a byte each (`List::bits`,
+    below), so the index is in range of the values or of the bytes (the other's length is 0); both ways are
+    inline, the bytes first where tier 1 saw them (the cache's second word). A byte store checks the value is
+    true or false unless it is a constant;
   - safepoints: one that may have run code (`pollEpoch`: a reload, a typed line, a patch) resumes pass 2.
 - **Clean-up**, iterated: checks propagate along dominance; operations on numbers take their number forms; available
   checks and loads (a fixpoint over loops) drop repeats and forward stored values; a slot read's ABSENT check merges
@@ -72,7 +75,13 @@ What exists:
 - **Loops:** each has a resume point at its entry. Checks of values from before the loop that every iteration makes
   are hoisted there (list kinds, number checks, and in loops that call nothing headers and the transaction state),
   then the loads they make safe (an instance's slots, slots nothing in the loop stores to, a list's elements and
-  length); the two alternate until neither moves.
+  length, these from any block of the loop: a list's can't fault); the two alternate until neither moves.
+- **Lists of booleans** (a runtime change, for sieve): a list that has only ever held `true` and `false`, pushed
+  onto it from empty, keeps a byte each in `List::bits`, its values (`vals`) empty with no room, so that every
+  fast path on the values misses into the bytes' own (tier 1's index and push, inline on both targets; `len` adds
+  the two lengths). Anything else stored or pushed makes it values for good (`List::v()`, which all other runtime
+  code reads through). sieve: fill 73 -> 21 ms, the loop 55 -> 48, best 100 -> 77 natively (C: 21) and 105 -> 82
+  on wasm. What remains is the double index: a compare, a conversion and two bound checks per access.
 - The parser's proofs that a value is a number hold in the IR too (a `NUMOF` without a check), so a number the IR
   can't see is one (say `len(xs)`'s, a phi of the inline length and the builtin's result) stays one.
   `len(x)` of a list is inline in every tier.
@@ -383,8 +392,8 @@ Each phase lands on its own and keeps every suite passing on native, wasm and de
 4. **Integer representation and bounds-check elimination.**
    - Exit: sieve within 2x of C. Measured since: this is the wrong lever for sieve. Its loop is bound by memory, and
      fut's list holds 8-byte values where C's holds bytes: clang -O2 on the same loop over 8-byte NaN-boxed
-     elements takes ~60 ms (double or integer index alike), fut ~75 ms, C on bytes ~20 ms. What would close it is a
-     compact representation for lists of booleans or small numbers (a runtime change), and a faster fill.
+     elements takes ~45-60 ms (double or integer index alike), fut ~75 ms, C on bytes ~20 ms. Lists of booleans
+     now hold bytes (above): 77 ms, 3.6x. The rest is this phase's: integer indices and fewer checks per access.
 5. **Later:**
    - store fields inline in the instance for classes with declared fields (one load instead of two);
    - polymorphic inline caches (2-4 classes) with matching speculation;

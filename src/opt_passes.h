@@ -342,7 +342,7 @@ struct Passes {
   }
   // Loads out of loops: an instance's slots, a slot, a list's elements and length, of values from before the loop, on
   // every iteration of a loop that calls nothing (nor stores to that slot), move to the block before its head, if the
-  // checks they need hold there.
+  // checks they need hold there. A list's elements and length move from any block of it.
   bool hoistLoads() {
     reach();
     if (factsOut.size() != f.blocks.size()) return false;
@@ -361,12 +361,14 @@ struct Passes {
         return -1;
       };
       for (int b : rpo) {
-        if (!L.in[b] || f.blocks[b].cold || !everyIteration(L, b)) continue;
+        if (!L.in[b] || f.blocks[b].cold) continue;
+        bool every = everyIteration(L, b);
         auto& code = f.blocks[b].code;
         for (size_t idx = 0; idx < code.size();) {
           int u = code[idx];
           Ins& i = f.ins[u];
-          bool ok = f.fwd[u] < 0 && invariant(L, i.a, moved);
+          // (a list's: a load from a list, which can't fault, so out of a block not run every time round too)
+          bool ok = f.fwd[u] < 0 && invariant(L, i.a, moved) && (every || i.op == ir::LISTBASE || i.op == ir::LISTLEN);
           if (ok) switch (i.op) {
             case ir::SLOTS: ok = headerOf(R(i.a)) >= 0; break;
             case ir::NUMOF: ok = (i.flags & 1) || at.conds.count(Key{ir::C_ISNUM, R(i.a), 0}); break;  // (1: proven)
@@ -376,8 +378,8 @@ struct Passes {
               ok = h >= 0 && (h >> 16 & 0xffff) > i.k && !stored.count(i.k);
               break;
             }
-            case ir::LISTBASE: case ir::LISTLEN: ok = at.conds.count(Key{ir::C_KIND, R(i.a), (int64_t)K::List * 2}) ||
-                                                      at.conds.count(Key{ir::C_KIND, R(i.a), (int64_t)K::List * 2 + 1}); break;
+            case ir::LISTBASE: case ir::LISTLEN: ok = at.conds.count(Key{ir::C_KIND, R(i.a), (int64_t)K::List}) ||
+                                                      at.conds.count(Key{ir::C_KIND | 1 << 8, R(i.a), (int64_t)K::List}); break;  // (factOf)
             default: ok = false;
           }
           if (!ok) { idx++; continue; }
@@ -437,12 +439,12 @@ struct Passes {
       case ir::C_HDR: return {i.sub, R(i.a), f.ins[R(i.b)].k};
       case ir::C_NEBITS: case ir::C_KIND: return {i.sub | (i.flags & 1) << 8, R(i.a), i.k};  // (flags 1 a fact of its own)
       case ir::C_NOTXN: return {i.sub, -1, 0};
-      case ir::C_ISNUM: return {i.sub, R(i.a), 0};
+      case ir::C_ISNUM: case ir::C_BOOL: return {i.sub, R(i.a), 0};
       case ir::C_INBOUNDS: return {i.sub, R(i.a), R(i.b)};
       default: return {-1, 0, 0};
     }
   }
-  static bool lasting(int cond) { cond &= 255; return cond == ir::C_NEBITS || cond == ir::C_KIND || cond == ir::C_INBOUNDS || cond == ir::C_ISNUM; }
+  static bool lasting(int cond) { cond &= 255; return cond == ir::C_NEBITS || cond == ir::C_KIND || cond == ir::C_INBOUNDS || cond == ir::C_ISNUM || cond == ir::C_BOOL; }
   // Runs block b's code over s; with apply, also drops what s already knows. Returns whether anything changed.
   std::vector<char> mentioned;  // values some fact has named (in this run of available()): only they need forgetting
   void mention(int v) { if (v >= 0 && v < (int)mentioned.size()) mentioned[v] = 1; }
@@ -455,7 +457,7 @@ struct Passes {
         std::erase_if(s.conds.v, [&](const Key& c) { return std::get<1>(c) == u || (std::get<0>(c) == ir::C_INBOUNDS && std::get<2>(c) == u); });
         std::erase_if(s.vals.v, [&](auto& e) { auto& [op, a, k] = e.first; return a == u || e.second == u || (op == ir::ELEM && k == u); });
       }
-      int64_t k = i.op == ir::GETSLOT ? i.k : i.op == ir::ELEM ? R(i.b) : 0;
+      int64_t k = i.op == ir::GETSLOT ? i.k : i.op == ir::ELEM ? R(i.b) : i.op == ir::LISTBASE || i.op == ir::LISTLEN ? i.sub : 0;
       switch (i.op) {
         case ir::SLOTS: case ir::GETSLOT: case ir::LISTBASE: case ir::LISTLEN: case ir::ELEM: {
           Key key{i.op, R(i.a), k};

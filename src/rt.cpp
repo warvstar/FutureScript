@@ -108,7 +108,7 @@ int newIC(bool set) {
   // TSan doesn't see that ordering, since what carries it is JIT code, which it doesn't instrument, so these writes
   // are hidden from it (and only these).
   TSAN_UNSEEN_BEGIN();
-  for (VM* v : vms) v->ics[nics].key = EMPTY;
+  for (VM* v : vms) v->ics[nics].key = EMPTY, v->ics[nics].val = 0;
   TSAN_UNSEEN_END();
   return nics++;
 }
@@ -329,7 +329,7 @@ static void render(std::string& out, V v, bool quote, std::unordered_set<Obj*>& 
   auto separator = [&] { if (!std::exchange(first, false)) out += ", "; };
   if (o->kind == K::List) {
     out += '[';
-    for (V x : as<List>(v)->v) {
+    for (V x : as<List>(v)->v()) {
       separator();
       render(out, x, true, active);
     }
@@ -513,8 +513,8 @@ static V rt_binop(V a, V b, uint64_t op) {
   }
   if (op == O_ADD && is(a, K::List) && is(b, K::List)) {
     List* l = make<List>();
-    l->v = as<List>(a)->v;
-    l->v.insert(l->v.end(), as<List>(b)->v.begin(), as<List>(b)->v.end());
+    l->v() = as<List>(a)->v();
+    l->v().insert(l->v().end(), as<List>(b)->v().begin(), as<List>(b)->v().end());
     return box(l);
   }
   if (op >= O_LT && op <= O_GE && is(a, K::Str) && is(b, K::Str)) {
@@ -638,7 +638,11 @@ static V rt_geti(V a, V i) {
     return e < 0 ? NIL : as<Map>(a)->e[e].second;
   }
   if (!is(a, K::List) && !is(a, K::Str)) ERR("@index cannot index %s", typeName(a));
-  if (is(a, K::List)) return as<List>(a)->v[INDEX(i, as<List>(a)->v.size())];
+  if (is(a, K::List)) {
+    List* l = as<List>(a);
+    if (l->compact()) return l->bits[INDEX(i, l->bits.size())] ? TRUE_ : FALSE_;
+    return l->vals[INDEX(i, l->vals.size())];
+  }
   return char1(a, INDEX(i, as<Str>(a)->len));
 }
 static V rt_seti(V a, V i, V v) {
@@ -648,13 +652,22 @@ static V rt_seti(V a, V i, V v) {
     return touch(obj(a)), mapSet(as<Map>(a), i, v), v;
   }
   if (!is(a, K::List)) ERR("@index cannot assign into %s", typeName(a));
-  auto& l = as<List>(a)->v;
+  if (List* c = as<List>(a); c->compact() && (v == TRUE_ || v == FALSE_)) {
+    size_t at = INDEX(i, c->bits.size());
+    touch(obj(a));  // (in a transaction, which saves it as values)
+    if (c->compact()) return c->bits[at] = v == TRUE_, v;
+  }
+  auto& l = as<List>(a)->v();
   size_t at = INDEX(i, l.size());
   if (obj(a)->typed & 1) typeWrite(obj(a), NIL, v, RA());
   return touch(obj(a)), l[at] = v;
 }
 static V rt_iter(V c, uint64_t i) {
-  if (is(c, K::List)) return i < as<List>(c)->v.size() ? as<List>(c)->v[i] : END;
+  if (is(c, K::List)) {
+    List* l = as<List>(c);
+    if (l->compact()) return i < l->bits.size() ? (l->bits[i] ? TRUE_ : FALSE_) : END;
+    return i < l->vals.size() ? l->vals[i] : END;
+  }
   if (is(c, K::Buf)) return i < bufLive(c)->n ? bufGet(as<Buf>(c), i) : END;
   if (is(c, K::Map)) return i < as<Map>(c)->e.size() ? as<Map>(c)->e[i].first : END;
   if (is(c, K::Chan)) return chanNext(c, RA());  // each value received, until it is closed and drained
@@ -667,7 +680,7 @@ static V rt_iter(V c, uint64_t i) {
 }
 static V rt_list(V* w, uint64_t n) {
   List* l = make<List>();
-  l->v.assign(w, w + n);
+  l->v().assign(w, w + n);
   return box(l);
 }
 static V rt_map(V* w, uint64_t n) {
@@ -953,7 +966,7 @@ V binopValue(V a, V b, int op) { return rt_binop(a, b, op); }
 static V n_str(V v) { return is(v, K::Str) ? v : box(newStr(toStr(v))); }
 static V n_len(V v) {
   if (is(v, K::Str)) return box((double)as<Str>(v)->len);
-  if (is(v, K::List)) return box((double)as<List>(v)->v.size());
+  if (is(v, K::List)) return box((double)as<List>(v)->size());
   if (is(v, K::Map)) return box((double)as<Map>(v)->e.size());
   if (is(v, K::Buf)) return box((double)bufLength(v));
   ERR("@argument len() of %s", typeName(v));
@@ -993,7 +1006,7 @@ static V s_split(V s, V sep) {
   for (size_t i = 0;;) {
     size_t j = v.find(d, i);
     V part = box(newStr(v.substr(i, j == std::string_view::npos ? std::string_view::npos : j - i)));
-    l->v.push_back(part);
+    l->v().push_back(part);
     if (j == std::string_view::npos) break;
     i = j + d.size();
   }
@@ -1014,7 +1027,7 @@ static V l_join(V l, V sep) {  // strings as they are, other values as str() sho
   std::string_view d = svArg(sep, "join()");
   std::string o;
   bool first = true;
-  for (V x : as<List>(l)->v) {
+  for (V x : as<List>(l)->v()) {
     if (!first) o += d;
     first = false;
     if (is(x, K::Str)) o += as<Str>(x)->sv();
@@ -1025,10 +1038,10 @@ static V l_join(V l, V sep) {  // strings as they are, other values as str() sho
 static V l_slice(V l, V a, V b) {
   volatile V held = l;
   (void)held;
-  auto& v = as<List>(l)->v;
+  auto& v = as<List>(l)->v();
   size_t i = clampIx(a, v.size(), "slice()"), j = clampIx(b, v.size(), "slice()");
   List* r = make<List>();
-  if (i < j) r->v.assign(as<List>(l)->v.begin() + i, as<List>(l)->v.begin() + j);
+  if (i < j) r->v().assign(as<List>(l)->v().begin() + i, as<List>(l)->v().begin() + j);
   return box(r);
 }
 // Vectors, as gpu fns use them: vec2f(x, y), vec3f, vec4f are f32s of 2, 3 or 4 numbers. v.x (also y z w, or r g b a)
@@ -1130,7 +1143,7 @@ static V n_vecOf(V args, V size) {
   int n = (int)num(size);
   char name[] = "vec?f";
   name[3] = char('0' + n);
-  const std::vector<V>& a = as<List>(args)->v;
+  const std::vector<V>& a = as<List>(args)->v();
   double d[4];
   if (a.size() == 1 && isNum(a[0])) {
     for (int i = 0; i < n; i++) d[i] = num(a[0]);
@@ -1194,20 +1207,20 @@ static V n_vecAt(V v, V i, V op, V x) {  // v[i] = e in a gpu fn: a copy of v wi
 // (m[i] is a column). m * v, v * m (v as a row), m * m and m * k multiply as WGSL does.
 static int matSize(V v) {
   if (!is(v, K::List)) return 0;
-  auto& c = as<List>(v)->v;
+  auto& c = as<List>(v)->v();
   size_t n = c.size();
   if (n < 2 || n > 4) return 0;
   for (V x : c) if (!isF32s(x) || as<Buf>(x)->n != n) return 0;
   return (int)n;
 }
-static double matAt(V m, int col, int row) { return ((float*)as<Buf>(as<List>(m)->v[(size_t)col])->p)[row]; }
+static double matAt(V m, int col, int row) { return ((float*)as<Buf>(as<List>(m)->v()[(size_t)col])->p)[row]; }
 static V matOf(const double* d, int n) {  // its columns, one after another
   List* l = make<List>();
   volatile V keep[] = {box(l)};
   (void)keep;
   for (int c = 0; c < n; c++) {
     V col = vecOf(d + c * n, (size_t)n);
-    l->v.push_back(col);
+    l->v().push_back(col);
   }
   return box(l);
 }
@@ -1244,7 +1257,7 @@ static V matMake(std::initializer_list<V> cols, const char* f) {
   for (V c : cols)
     if (!isF32s(c) || as<Buf>(c)->n != n) ERR("@argument %s() takes its %zu columns, each a vector of %zu, got %s", f, n, n, typeName(c));
   List* l = make<List>();
-  for (V c : cols) l->v.push_back(c);
+  for (V c : cols) l->v().push_back(c);
   return box(l);
 }
 static V n_mat2(V a, V b) { return matMake({a, b}, "mat2x2f"); }
@@ -1352,11 +1365,19 @@ static V n_floor(V v) { return eachOf<floorOf>(v, "floor"); }
 static V n_sqrt(V v) { return eachOf<sqrtOf>(v, "sqrt"); }
 static V l_push(V l, V v) {
   if (obj(l)->typed & 1) typeWrite(obj(l), NIL, v, RA());
-  touch(obj(l)), as<List>(l)->v.push_back(v);
+  touch(obj(l));
+  List* o = as<List>(l);
+  // true or false onto an empty list with no room: it holds bytes while it holds only those (List)
+  if ((v == TRUE_ || v == FALSE_) && !(obj(l)->typed & 1) && (o->compact() || o->vals.capacity() == 0)) o->bits.push_back(v == TRUE_);
+  else o->v().push_back(v);
   return l;
 }
 static V l_pop(V l) {
-  auto& v = as<List>(l)->v;
+  if (List* o = as<List>(l); o->compact() && !o->bits.empty() && (touch(obj(l)), o->compact())) {
+    V x = o->bits.back() ? TRUE_ : FALSE_;
+    return o->bits.pop_back(), x;
+  }
+  auto& v = as<List>(l)->v();
   if (v.empty()) ERR("@index pop() from empty list");
   touch(obj(l));
   V x = v.back();
@@ -1375,7 +1396,7 @@ static V m_remove(V m, V k) {  // the last entry moves into the hole
 }
 static V mapList(V m, bool keys) {
   List* l = make<List>();
-  for (auto& [k, v] : as<Map>(m)->e) l->v.push_back(keys ? k : v);
+  for (auto& [k, v] : as<Map>(m)->e) l->v().push_back(keys ? k : v);
   return box(l);
 }
 
@@ -1396,11 +1417,16 @@ void method(K k, int sym, void* f, int arity) { consts.push_back(box(growAt(buil
 void rtInit() {
   {  // the list fast paths in JIT code read a std::vector directly (see LIST_V)
     List l;
-    l.v.reserve(8), l.v.push_back(1), l.v.push_back(2);
+    l.vals.reserve(8), l.vals.push_back(1), l.vals.push_back(2);
     V* const* p = (V* const*)((char*)&l + LIST_V);
-    V* d = l.v.data();
+    V* d = l.vals.data();
     vecCount = (uintptr_t)p[1] == 2;
     if (p[0] != d || p[1] != (vecCount ? (V*)2 : d + 2) || p[2] != (vecCount ? (V*)8 : d + 8))
+      fputs("internal: unexpected std::vector layout\n", stderr), abort();
+    l.bits.reserve(8), l.bits.push_back(1), l.bits.push_back(0);
+    uint8_t* const* b = (uint8_t* const*)((char*)&l + LIST_B);
+    uint8_t* e = l.bits.data();
+    if (b[0] != e || b[1] != (vecCount ? (uint8_t*)2 : e + 2) || b[2] != (vecCount ? (uint8_t*)8 : e + 8))
       fputs("internal: unexpected std::vector layout\n", stderr), abort();
   }
   static const char* syms[] = {KEYWORDS(SYM_STR) EXTRA_SYMS(SYM_STR)};

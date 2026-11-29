@@ -491,25 +491,44 @@ struct Gen : CState {
   // A list indexed by a number: its element, behind checks that it is a list and the index in range (that the site's
   // cache in tier 1 says it never saw anything else); a failure resumes pass 2 here.
   size_t indexN = 0;
-  bool listSite() {
+  static constexpr int ELEMV = 990;  // the variable an element read's two ways (values, bytes) meet in
+  int listSite() {  // its cache, or 0
     size_t n = indexN++;
-    if (pass != 1 || !speculate || !indexFeedback || n >= indexFeedback->size()) return false;
+    if (pass != 1 || !speculate || !indexFeedback || n >= indexFeedback->size()) return 0;
     int ic = (*indexFeedback)[n];
-    return ic && vm->ics[ic].key != 0;
+    return ic && vm->ics[ic].key != 0 ? ic : 0;
   }
   void index(bool set) {
     fn.line = line();
     tick();
-    if (listSite()) {
+    if (int ic = listSite()) {
       auto fail = [&](ir::Ins b) { targets[seq - 1].push_back(fn.branch(b)); };
       int l = rd(0), x = guardNum(rd(1)), v = set ? rd(2) : -1;
       fail({.sub = ir::C_KIND, .flags = set, .a = l, .k = (int64_t)K::List});
       if (set) fail({.sub = ir::C_NOTXN});
-      int base = add({.op = ir::LISTBASE, .a = l}), n = add({.op = ir::LISTLEN, .ty = ir::NUM, .a = l});
-      fail({.sub = ir::C_INBOUNDS, .a = x, .b = n});
-      if (set) add({.op = ir::SETELEM, .a = base, .b = x, .args = {v}});
-      else v = add({.op = ir::ELEM, .a = base, .b = x});
-      return wr(0, v);
+      bool boolChk = false;  // (a byte holds only true or false)
+      if (set) {
+        int c = fn.R(v);
+        boolChk = fn.ins[c].op != ir::CONST || ((V)fn.ins[c].k != TRUE_ && (V)fn.ins[c].k != FALSE_);
+      }
+      // A list of values, or one of bytes (List::bits): the index is in range of one (the other's length is 0). Both
+      // inline, bytes first if tier 1 saw them here (its cache's val).
+      bool bytesFirst = vm->ics[ic].val != 0;
+      auto way = [&](bool bytes) {
+        int base = add({.op = ir::LISTBASE, .sub = bytes, .a = l}), n = add({.op = ir::LISTLEN, .ty = ir::NUM, .sub = uint8_t(1 + bytes), .a = l});
+        int other = -1;
+        if (bytes == bytesFirst) other = fn.branch({.sub = ir::C_INBOUNDS, .a = x, .b = n});
+        else fail({.sub = ir::C_INBOUNDS, .a = x, .b = n});
+        if (bytes && boolChk) fail({.sub = ir::C_BOOL, .a = v});
+        if (set) add({.op = ir::SETELEM, .sub = bytes, .a = base, .b = x, .args = {v}});
+        else fn.write(ELEMV, add({.op = ir::ELEM, .sub = bytes, .a = base, .b = x}));
+        return other;
+      };
+      int other = way(bytesFirst), done = fn.jumpFwd();
+      fn.label(std::array<int, 1>{other});
+      way(!bytesFirst);
+      fn.label(std::array<int, 1>{done});
+      return wr(0, set ? v : fn.read(ELEMV));
     }
     ir::Ins i{.op = ir::INDEX, .sub = set, .a = rd(0), .b = rd(1)};
     if (set) i.args.push_back(rd(2));

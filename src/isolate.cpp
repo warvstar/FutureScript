@@ -536,7 +536,7 @@ struct Writer {
     switch (o->kind) {
       case K::Str: m.b += 's', raw(((Str*)o)->len), m.b.append(((Str*)o)->sv()); break;
       case K::List: {
-        auto& l = ((List*)o)->v;
+        auto& l = ((List*)o)->v();
         m.b += 'l', raw((u32)l.size());
         for (size_t i = 0; i < l.size(); i++) put(l[i]);
         break;
@@ -605,8 +605,8 @@ struct Reader {
         u32 n = raw<u32>();
         List* l = make<List>();
         V r = keep(l);
-        l->v.reserve(n);
-        for (u32 i = 0; i < n; i++) { V x = get(); l->v.push_back(x); }
+        l->v().reserve(n);
+        for (u32 i = 0; i < n; i++) { V x = get(); l->v().push_back(x); }
         return r;
       }
       case 'm': {
@@ -763,7 +763,7 @@ void isoRun(void* p) {  // the spawned call: its globals and arguments rebuilt h
     V f = r.get(), args = r.get();
     u32 ng = r.raw<u32>();
     for (u32 i = 0; i < ng; i++) vm->globals[i] = r.get();
-    auto& l = as<List>(args)->v;
+    auto& l = as<List>(args)->v();
     clo = is(f, K::Clo), code = clo ? as<Clo>(f)->fn->code : as<Fn>(f)->code;
     a[0] = f;
     for (size_t i = 0; i < l.size(); i++) a[i + clo] = l[i];
@@ -851,7 +851,7 @@ V n_spawn(V f, V args) {
   Fn* fn = is(f, K::Clo) ? as<Clo>(f)->fn : is(f, K::Fn) ? as<Fn>(f) : nullptr;
   if (!fn) rtError(ra, "@spawn spawn expects a function to call, got %s", typeName(f));
   if (fn->op || !fn->code) rtError(ra, "@spawn spawn: %s is a builtin; spawn a function that calls it", symName(fn->name).c_str());
-  size_t n = as<List>(args)->v.size();
+  size_t n = as<List>(args)->v().size();
   int want = fn->arity - is(f, K::Clo);
   if (want != (int)n) rtError(ra, "@arity %s expects %d arguments, got %d", symName(fn->name).c_str(), want, (int)n);
   if (n > 7) rtError(ra, "@limit spawn passes at most 7 arguments (put more in a list)");
@@ -983,7 +983,7 @@ void parWork(ParJob* j) {  // a parallel for's isolate: blocks of iterations unt
   run.code = as<Clo>(run.f)->fn->code;
   List* start = make<List>();
   keep[1] = box(start);
-  start->v.assign(vm->globals, vm->globals + j->ng);
+  start->v().assign(vm->globals, vm->globals + j->ng);
   parBody = true;
   vm->allowed = ((vm->allowed >> EFF_LEVEL) + 1) << EFF_LEVEL, vm->who = WHO_PARALLEL;
   EffState eff = effSave();
@@ -1003,7 +1003,7 @@ void parWork(ParJob* j) {  // a parallel for's isolate: blocks of iterations unt
       parFail(j, run.k, errMsg(err), std::move(trace), raisedCode(err), true);
     }
     for (u32 g = 0; g < j->ng; g++)
-      if (vm->globals[g] != start->v[g]) {
+      if (vm->globals[g] != start->v()[g]) {
         std::string name = "?";
         for (size_t sym = 0; sym < globals.size(); sym++) if (globals[sym].slot == (int)g) name = symName((int)sym);
         bool one = run.end - k0 == 1;  // (else: one of the block's iterations)
@@ -1011,7 +1011,7 @@ void parWork(ParJob* j) {  // a parallel for's isolate: blocks of iterations unt
                            (one ? "" : " (in an iteration from i = " + toStr(box(j->lo + (double)k0)) + " to " + toStr(box(j->lo + (double)run.end - 1)) + ")") +
                            ": each iteration runs on its own, with its own copy (write each result to a buffer at [i])";
         parFail(j, k0, encode(box(newStr(text))), "", "parallel", one);
-        vm->globals[g] = start->v[g];
+        vm->globals[g] = start->v()[g];
       }
   }
   parBody = false;
@@ -1025,7 +1025,7 @@ V n_parallel(V lo, V hi, V f, V writes) {
     rtError(ra, "@argument parallel for runs over whole numbers, a..b: got %s..%s", toStr(lo).c_str(), toStr(hi).c_str());
   if (b <= a) return NIL;
   Clo* c = as<Clo>(f);
-  auto& w = as<List>(writes)->v;
+  auto& w = as<List>(writes)->v();
   std::vector<Obj*> written;
   for (size_t k = 0; k + 1 < w.size(); k += 2) {
     int at = (int)num(w[k]);

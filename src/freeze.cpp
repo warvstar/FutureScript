@@ -36,7 +36,7 @@ struct Check {
     if (depth > MAX_DEPTH) return fail("@frozen freeze() can't copy a value nested more than %d deep", MAX_DEPTH);
     o->typed |= PATH, seen.push_back(o);
     switch (o->kind) {
-      case K::List: for (V x : ((List*)o)->v) (*this)(x, depth + 1); break;
+      case K::List: for (V x : ((List*)o)->v()) (*this)(x, depth + 1); break;
       case K::Map: for (auto& [k, x] : ((Map*)o)->e) (*this)(k, depth + 1), (*this)(x, depth + 1); break;
       case K::Inst: for (u32 k = 0; k < o->nslots; k++) (*this)(((Inst*)o)->slots[k], depth + 1); break;
       case K::Clo:
@@ -72,10 +72,10 @@ struct Copy {  // (inside a FreezeScope: what it makes is frozen)
     switch (o->kind) {
       case K::Str: r = box(newStr(((Str*)o)->sv())); break;
       case K::List: {
-        auto& src = ((List*)o)->v;
+        auto& src = ((List*)o)->v();
         List* l = make<List>();
-        l->typed |= FROZEN, l->v.reserve(src.size()), r = box(l);
-        for (V x : src) l->v.push_back(child(x));
+        l->typed |= FROZEN, l->v().reserve(src.size()), r = box(l);
+        for (V x : src) l->v().push_back(child(x));
         break;
       }
       case K::Map: {
@@ -148,7 +148,7 @@ struct Thaw {
       case K::List: {
         List* l = make<List>();
         keep.push_back(r = made[o] = box(l));
-        for (V x : ((List*)o)->v) { V c = (*this)(x, depth + 1); l->v.push_back(c); }
+        for (V x : ((List*)o)->v()) { V c = (*this)(x, depth + 1); l->v().push_back(c); }
         return r;
       }
       case K::Map: {

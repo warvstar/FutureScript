@@ -91,7 +91,7 @@ static void enc(V v, std::string& o, int depth, bool references) {
     case K::List: {
       o += '[';
       bool first = true;
-      for (V e : ((List*)x)->v) o += first ? "" : ",", first = false, enc(e, o, depth + 1, references);
+      for (V e : ((List*)x)->v()) o += first ? "" : ",", first = false, enc(e, o, depth + 1, references);
       o += ']';
       return;
     }
@@ -193,7 +193,7 @@ struct Parser {
       ws();
       if (p < e && *p == ']') return p++, box(l);
       for (;;) {
-        l->v.push_back(value(depth + 1));
+        l->v().push_back(value(depth + 1));
         ws();
         if (p < e && *p == ',') { p++; continue; }
         if (p < e && *p == ']') return p++, box(l);

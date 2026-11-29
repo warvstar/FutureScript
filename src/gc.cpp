@@ -204,7 +204,7 @@ __attribute__((no_sanitize("address"))) void scan(Heap& g, uintptr_t* a, uintptr
 }
 void trace(Heap& g, Obj* o) {
   switch (o->kind) {
-    case K::List: for (V v : ((List*)o)->v) mark(g, v); break;
+    case K::List: for (V v : ((List*)o)->vals) mark(g, v); break;
     case K::Map: for (auto& [k, v] : ((Map*)o)->e) mark(g, k), mark(g, v); break;
     case K::Class:
       mark(g, ((Class*)o)->super);
@@ -260,7 +260,7 @@ bool frozenObject(Obj* o) {  // (frozenMu held) is o the start of a live object 
 template <class F> void frozenChildren(Obj* o, F f) {  // the frozen objects o points at
   auto v = [&](V x) { if (isObj(x) && gcFrozen(obj(x))) f(obj(x)); };
   switch (o->kind) {
-    case K::List: for (V x : ((List*)o)->v) v(x); break;
+    case K::List: for (V x : ((List*)o)->vals) v(x); break;
     case K::Map: for (auto& [k, x] : ((Map*)o)->e) v(k), v(x); break;
     case K::Inst: for (u32 k = 0; k < o->nslots; k++) v(((Inst*)o)->slots[k]); break;
     case K::Clo: for (u32 k = 0; k < ((Clo*)o)->n; k++) v(((Clo*)o)->env()[k]); break;
@@ -564,7 +564,7 @@ void imageState(StateIO& io) {
       }
       case K::List: {
         List* l = (List*)o;
-        io.vals(l->v), io.raw(l->etype), io.raw(l->esite);
+        io.vals(l->v()), io.raw(l->etype), io.raw(l->esite);
         break;
       }
       case K::Map: {

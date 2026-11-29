@@ -125,8 +125,8 @@ static bool accepts(uint64_t t, V v, int depth, Tags* tags = nullptr) {
         case 'w': return isNum(v) && num(v) >= 0 && num(v) < 4294967296.0 && num(v) == std::trunc(num(v));
         case 'j': return isNum(v) && num(v) >= -2147483648.0 && num(v) < 2147483648.0 && num(v) == std::trunc(num(v));
         case 'X': {  // a matrix: a list of its n columns, each an f32s of n
-          if (!is(v, K::List) || as<List>(v)->v.size() != (size_t)d->n) return false;
-          for (V c : as<List>(v)->v) if (!is(c, K::Buf) || as<Buf>(c)->et != 'f' || as<Buf>(c)->n != (size_t)d->n) return false;
+          if (!is(v, K::List) || as<List>(v)->v().size() != (size_t)d->n) return false;
+          for (V c : as<List>(v)->v()) if (!is(c, K::Buf) || as<Buf>(c)->et != 'f' || as<Buf>(c)->n != (size_t)d->n) return false;
           return true;
         }
         case 'L': {
@@ -134,7 +134,7 @@ static bool accepts(uint64_t t, V v, int depth, Tags* tags = nullptr) {
           List* l = as<List>(v);
           uint64_t code = typeResolve(t) & ~TY_OPT;
           if ((l->typed & 1) && l->etype == code) return true;
-          for (V x : l->v) if (!accepts(d->elem, x, depth + 1, tags)) return false;
+          for (V x : l->v()) if (!accepts(d->elem, x, depth + 1, tags)) return false;
           if (tags && !(l->typed & (1 | FROZEN))) tags->push_back({l, code});  // (a frozen one never changes: nothing to check)
           return true;
         }
@@ -251,7 +251,7 @@ static std::string why(uint64_t t, V v, int depth, const std::string& at) {
     }
   }
   if (d->k == 'L' && is(v, K::List)) {
-    auto& l = as<List>(v)->v;
+    auto& l = as<List>(v)->v();
     for (size_t i = 0; i < l.size(); i++)
       if (!accepts(d->elem, l[i], 0)) return inner(d->elem, l[i], at + "[" + std::to_string(i) + "]");
   }

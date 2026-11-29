@@ -387,10 +387,10 @@ struct Gen : CState {
     isObject(no), E(ldrb(10, 9)), E(cmpwi(10, (u32)K::List)), no.push_back(E(bcond(NE)));
     return no;
   }
-  void listLen() {  // x0 = the length of the list in x0 (listCond)
-    E(andaddr(9, 0)), E(ldr(12, 9, LIST_V + 8));
-    if (!vecCount) E(ldr(11, 9, LIST_V)), E(sub(12, 12, 11)), E(lsri(12, 12, 3));
-    E(ucvtf(16, 12)), E(fmovxd(0, 16));
+  void listLen() {  // x0 = the length of the list in x0 (listCond): its values' plus its bytes' (one is 0: List)
+    E(andaddr(9, 0)), E(ldr(12, 9, LIST_V + 8)), E(ldr(13, 9, LIST_B + 8));
+    if (!vecCount) E(ldr(11, 9, LIST_V)), E(sub(12, 12, 11)), E(lsri(12, 12, 3)), E(ldr(11, 9, LIST_B)), E(sub(13, 13, 11));
+    E(addlsr(12, 12, 13, 0)), E(ucvtf(16, 12)), E(fmovxd(0, 16));
   }
   void isObject(Jumps& miss) { E(mvn(9, 0)), E(tstptr(9)), miss.push_back(E(bcond(NE))), E(andaddr(9, 0)); }  // x9 = address
   // list[i] (x0 = the list, x1 = the index; x2 = the value to store): inline when x0 is a list and 0 <= i < len,
@@ -409,11 +409,14 @@ struct Gen : CState {
     E(ldr(11, 9, LIST_V)), E(ldr(12, 9, LIST_V + 8));  // the elements; the end or the length
     if (!vecCount) E(sub(12, 12, 11)), E(lsri(12, 12, 3));
     E(ucvtf(17, 12));
-    E(fcmp(16, 17)), miss.push_back(E(bcond(PL)));  // not below len (or unordered)
+    E(fcmp(16, 17));
+    int notVals = E(bcond(PL));  // not below len (or unordered)
     E(fcvtzu(10, 16));
     if (set) E(strreg(2, 11, 10)), E(mov(0, 2));
     else E(ldrreg(0, 11, 10));
     int done = E(B);
+    patch(notVals), bytesAt(set, miss, ic);
+    int done2 = E(B);
     patch(notList), missed();
     // A buffer (a store: not FROZEN, a number): x10 = the index, below n (a dead handle's is 0); x11 = its numbers.
     E(cmpwi(10, (u32)K::Buf)), miss.push_back(E(bcond(NE)));
@@ -460,8 +463,20 @@ struct Gen : CState {
     }
     for (int m : miss) patch(m);
     for (int m : typeMiss) patch(m);
-    missed(), helper(set ? H_SETI : H_GETI), patch(done);
+    missed(), helper(set ? H_SETI : H_GETI), patch(done), patch(done2);
     for (int d : typeDone) patch(d);
+  }
+  // Element d16 (not below 0) of a list of bytes (List::bits: x9 its address; a list of values has none): x0 = it
+  // (a store: = x2, if true or false). Its cache's val goes nonzero: the optimizing tier tries bytes first there.
+  void bytesAt(bool set, Jumps& miss, int ic) {
+    E(ldr(11, 9, LIST_B)), miss.push_back(E(cbzx(11)));
+    E(addhi(12, 28, IOFF(ic) >> 12)), E(str(9, 12, (IOFF(ic) & 0xfff) + 8));
+    E(ldr(12, 9, LIST_B + 8));
+    if (!vecCount) E(sub(12, 12, 11));
+    E(ucvtf(17, 12)), E(fcmp(16, 17)), miss.push_back(E(bcond(PL)));
+    E(fcvtzu(10, 16));
+    if (set) E(sub(12, 2, 27)), E(subi(12, 12, 1)), E(cmpi(12, 1)), miss.push_back(E(bcond(HI))), E(strbreg(12, 11, 10)), E(mov(0, 2));
+    else E(ldrbreg(10, 11, 10)), E(addlsr(0, 27, 10, 0)), E(addi(0, 0, 1));
   }
   // x.push(v), x in slot base, v in x0: appended inline when x is an untyped list with spare capacity and no transaction
   // is open (l_push saves the list first); the result is x. Else the method call.
@@ -470,13 +485,24 @@ struct Gen : CState {
     ld(1, base), E(mvn(9, 1)), E(tstptr(9)), miss.push_back(E(bcond(NE))), E(andaddr(9, 1));
     E(ldrh(10, 9)), E(cmpwi(10, (u32)K::List)), miss.push_back(E(bcond(NE)));  // a list, not typed
     E(ldrw(10, 28, 4)), E(cmpwi(10, 0)), miss.push_back(E(bcond(NE)));
-    E(ldr(11, 9, LIST_V + 8)), E(ldr(12, 9, LIST_V + 16)), E(cmp(11, 12)), miss.push_back(E(bcond(HS)));  // full
+    E(ldr(11, 9, LIST_V + 8)), E(ldr(12, 9, LIST_V + 16)), E(cmp(11, 12));
+    int full = E(bcond(HS));  // full (or a list of bytes, whose values have no room)
     if (vecCount) E(ldr(12, 9, LIST_V)), E(strreg(0, 12, 11)), E(addi(11, 11, 1));
     else E(strpost(0, 11, 8));
     E(str(11, 9, LIST_V + 8)), E(mov(0, 1));
     int done = E(B);
+    patch(full), pushByte(miss);
+    int done2 = E(B);
     for (int m : miss) patch(m);
-    st(0, slot()), callWindow(base, 1, S_push, false), patch(done);
+    st(0, slot()), callWindow(base, 1, S_push, false), patch(done), patch(done2);
+  }
+  // x0 (true or false) onto list x1 of bytes with room (List::bits; x9 its address): x0 = x1
+  void pushByte(Jumps& miss) {
+    E(ldr(11, 9, LIST_B + 8)), E(ldr(12, 9, LIST_B + 16)), E(cmp(11, 12)), miss.push_back(E(bcond(HS)));
+    E(sub(12, 0, 27)), E(subi(12, 12, 1)), E(cmpi(12, 1)), miss.push_back(E(bcond(HI)));
+    if (vecCount) E(ldr(10, 9, LIST_B)), E(strbreg(12, 10, 11));
+    else E(strbreg(12, 11, 31));
+    E(addi(11, 11, 1)), E(str(11, 9, LIST_B + 8)), E(mov(0, 1));
   }
   void field(int64_t sym, bool set) {  // x0 = object (x2 = value to store); result in x0
     Jumps miss;

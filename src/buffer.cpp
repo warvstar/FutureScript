@@ -95,7 +95,7 @@ template <char ET> V n_buf(V a) {
   volatile V held = a;
   (void)held;
   if (is(a, K::List)) {
-    auto& l = as<List>(a)->v;
+    auto& l = as<List>(a)->v();
     V h = handle(alloc(ET, l.size()));
     for (size_t i = 0; i < l.size(); i++) put(ET, as<Buf>(h)->p, i, l[i]);
     return h;
@@ -120,8 +120,8 @@ V b_toList(V b) {
   live(b);
   List* l = make<List>();
   Buf* h = as<Buf>(b);
-  l->v.resize(h->n);
-  for (size_t i = 0; i < h->n; i++) l->v[i] = bufGet(h, i);
+  l->v().resize(h->n);
+  for (size_t i = 0; i < h->n; i++) l->v()[i] = bufGet(h, i);
   return box(l);
 }
 V b_slice(V b, V a, V z) {  // a copy of b[a..z] (clamped), of b's type

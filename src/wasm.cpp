@@ -234,11 +234,11 @@ static V fetchList(const std::string& json, const char* fn) {  // -> the list of
 }
 static V n_fetch(V req) {
   fetchRequest(req, "fetch");
-  return as<List>(fetchList("[" + toJs(req) + "]", "fetch"))->v.at(0);
+  return as<List>(fetchList("[" + toJs(req) + "]", "fetch"))->v().at(0);
 }
 static V n_fetchAll(V reqs) {
   if (!is(reqs, K::List)) ERR("@argument fetchAll() expects a list, got %s", typeName(reqs));
-  for (V v : as<List>(reqs)->v) fetchRequest(v, "fetchAll");
+  for (V v : as<List>(reqs)->v()) fetchRequest(v, "fetchAll");
   return fetchList(toJs(reqs), "fetchAll");
 }
 static V n_readFile(V path) {
@@ -1149,7 +1149,7 @@ EXPORT(fut_apply) const char* futApply(int id, const char* args) {
   V f = jsPinned(id);
   if (f == NIL) ERR("@js a fut function called from JavaScript after it was released");
   V a = fromJs(args);
-  std::vector<V>& v = as<List>(a)->v;
+  std::vector<V>& v = as<List>(a)->v();
   Fn* fn = is(f, K::Clo) ? as<Clo>(f)->fn : as<Fn>(f);
   int want = fn->arity - is(f, K::Clo);
   if ((int)v.size() > want) v.resize(want);  // JavaScript passes extra arguments freely (index, array, ...)

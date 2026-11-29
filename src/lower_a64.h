@@ -580,24 +580,40 @@ struct Lower : Passes {
       case ir::LISTBASE: {
         if (dead) return;
         u32 a = getX(i.a, 9), d = dstX(v);
-        E(andaddr(9, a)), E(ldr(d, 9, LIST_V)), putX(v, d);
+        E(andaddr(9, a)), E(ldr(d, 9, i.sub ? LIST_B : LIST_V)), putX(v, d);
         return;
       }
-      case ir::LISTLEN: {
+      case ir::LISTLEN: {  // (sub 0: the values' length plus the bytes', one of them 0)
         if (dead) return;
         u32 a = getX(i.a, 9), d = dstD(v);
-        E(andaddr(9, a)), E(ldr(12, 9, LIST_V + 8));
-        if (!vecCount) E(ldr(11, 9, LIST_V)), E(sub(12, 12, 11)), E(lsri(12, 12, 3));
-        E(ucvtf(d, 12)), putD(v, d);
+        E(andaddr(9, a));
+        auto len = [&](u32 r, int at, u32 sh) {
+          E(ldr(r, 9, (u32)at + 8));
+          if (!vecCount) { E(ldr(11, 9, (u32)at)), E(sub(r, r, 11)); if (sh) E(lsri(r, r, sh)); }
+        };
+        if (i.sub != 2) len(12, LIST_V, 3);
+        if (i.sub != 1) len(10, LIST_B, 0);
+        if (i.sub == 0) E(addlsr(12, 12, 10, 0));
+        E(ucvtf(d, i.sub == 2 ? 10 : 12)), putD(v, d);
         return;
       }
       case ir::ELEM: case ir::SETELEM: {
         if (dead && i.op == ir::ELEM) return;
         u32 base = getX(i.a, 10), x = getD(i.b, 16);
         E(fcvtzu(11, x));
+        if (i.op == ir::SETELEM && i.sub) {  // a byte: 0 false, 1 true
+          int c = R(i.args[0]);
+          if (isConst(c)) {
+            if ((V)f.ins[c].k == TRUE_) E(movz(12, 1, 0)), E(strbreg(12, base, 11));
+            else E(strbreg(31, base, 11));
+          } else E(sub(12, getX(c, 12), 27)), E(subi(12, 12, 1)), E(strbreg(12, base, 11));
+          return;
+        }
         if (i.op == ir::SETELEM) return void(E(strreg(getX(i.args[0], 12), base, 11)));
         u32 d = dstX(v);
-        E(ldrreg(d, base, 11)), putX(v, d);
+        if (i.sub) E(ldrbreg(11, base, 11)), E(addlsr(d, 27, 11, 0)), E(addi(d, d, 1));
+        else E(ldrreg(d, base, 11));
+        putX(v, d);
         return;
       }
       case ir::OSRLOAD: {  // (in the entry, after the prologue: the stub before it filled vm->osrBuf)
@@ -719,11 +735,20 @@ struct Lower : Passes {
     E(ldr(11, 9, LIST_V)), E(ldr(12, 9, LIST_V + 8));
     if (!vecCount) E(sub(12, 12, 11)), E(lsri(12, 12, 3));
     E(ucvtf(17, 12));
-    E(fcmp(16, 17)), miss.push_back(E(bcond(PL)));
+    E(fcmp(16, 17));
+    int notVals = E(bcond(PL));
     E(fcvtzu(10, 16));
     if (set) E(strreg(2, 11, 10)), E(mov(0, 2));
     else E(ldrreg(0, 11, 10));
     int done = E(B);
+    patchHere(notVals);  // a list of bytes (List::bits), whose values' length is 0: as gen_a64.h's bytesAt
+    E(ldr(11, 9, LIST_B)), E(ldr(12, 9, LIST_B + 8));
+    if (!vecCount) E(sub(12, 12, 11));
+    E(ucvtf(17, 12)), E(fcmp(16, 17)), miss.push_back(E(bcond(PL)));
+    E(fcvtzu(10, 16));
+    if (set) E(sub(12, 2, 27)), E(subi(12, 12, 1)), E(cmpi(12, 1)), miss.push_back(E(bcond(HI))), E(strbreg(12, 11, 10)), E(mov(0, 2));
+    else E(ldrbreg(10, 11, 10)), E(addlsr(0, 27, 10, 0)), E(addi(0, 0, 1));
+    int done2 = E(B);
     patchHere(notList);
     E(cmpwi(10, (u32)K::Buf)), miss.push_back(E(bcond(NE)));
     if (set) E(ldrw(10, 28, 4)), E(cmpwi(10, 0)), miss.push_back(E(bcond(NE)));
@@ -767,7 +792,7 @@ struct Lower : Passes {
     }
     for (int m : miss) patchHere(m);
     for (int m : typeMiss) patchHere(m);
-    helper(set ? H_SETI : H_GETI), patchHere(done);
+    helper(set ? H_SETI : H_GETI), patchHere(done), patchHere(done2);
     for (int d : typeDone) patchHere(d);
   }
   // x.push(v): appended inline to an untyped list with room, outside a transaction; else the method
@@ -777,15 +802,23 @@ struct Lower : Passes {
     E(mvn(9, 1)), E(tstptr(9)), miss.push_back(E(bcond(NE))), E(andaddr(9, 1));
     E(ldrh(10, 9)), E(cmpwi(10, (u32)K::List)), miss.push_back(E(bcond(NE)));
     E(ldrw(10, 28, 4)), E(cmpwi(10, 0)), miss.push_back(E(bcond(NE)));
-    E(ldr(11, 9, LIST_V + 8)), E(ldr(12, 9, LIST_V + 16)), E(cmp(11, 12)), miss.push_back(E(bcond(HS)));
+    E(ldr(11, 9, LIST_V + 8)), E(ldr(12, 9, LIST_V + 16)), E(cmp(11, 12));
+    int full = E(bcond(HS));  // (or a list of bytes: as gen_a64.h's pushByte)
     if (vecCount) E(ldr(12, 9, LIST_V)), E(strreg(0, 12, 11)), E(addi(11, 11, 1));
     else E(strpost(0, 11, 8));
     E(str(11, 9, LIST_V + 8)), E(mov(0, 1));
     int done = E(B);
+    patchHere(full);
+    E(ldr(11, 9, LIST_B + 8)), E(ldr(12, 9, LIST_B + 16)), E(cmp(11, 12)), miss.push_back(E(bcond(HS)));
+    E(sub(12, 0, 27)), E(subi(12, 12, 1)), E(cmpi(12, 1)), miss.push_back(E(bcond(HI)));
+    if (vecCount) E(ldr(10, 9, LIST_B)), E(strbreg(12, 10, 11));
+    else E(strbreg(12, 11, 31));
+    E(addi(11, 11, 1)), E(str(11, 9, LIST_B + 8)), E(mov(0, 1));
+    int done2 = E(B);
     for (int m : miss) patchHere(m);
     auto live = saveLive();
     E(str(1, SP, 0)), E(str(0, SP, 8)), callWindow(1, S_push, false, i.ic, 0), restoreLive(live);
-    patchHere(done);
+    patchHere(done), patchHere(done2);
   }
   void patchHere(int at) { patchTo(at, (int)k.c.size()); }
   void patchTo(int at, int to) {
@@ -826,6 +859,7 @@ struct Lower : Passes {
       case ir::C_ISNUM: { u32 a = getX(i.a, 9); E(bicsz(27, a)), cc = NE; break; }
       case ir::C_NEBITS: { u32 a = getX(i.a, 9); imm(10, (uint64_t)i.k), E(cmp(a, 10)), cc = NE; break; }
       case ir::C_NONZERO: { u32 a = getX(i.a, 9); E(cmpi(a, 0)), cc = NE; break; }
+      case ir::C_BOOL: { u32 a = getX(i.a, 9); E(sub(9, a, 27)), E(subi(9, 9, 1)), E(cmpi(9, 1)), cc = LS; break; }
       case ir::C_HDR: {
         u32 a = getX(i.a, 12);
         E(mvn(9, a)), E(tstptr(9)), branchTo(bcond(NE), fl), E(andaddr(9, a)), E(ldr(10, 9, 0));

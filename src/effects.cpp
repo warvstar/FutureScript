@@ -164,10 +164,10 @@ static void rt_effect(uint64_t site) {  // entering a declaring function whose e
 void effRequire(uint64_t effect, const char* what, void* ra) { if (!(vm->allowed & effect)) forbidden(what, effect, ra); }
 
 // ---- handlers ----
-static uint64_t recAllowed(List* r) { return (uint64_t)num(r->v[1]) | (uint64_t)num(r->v[2]) << 32; }
+static uint64_t recAllowed(List* r) { return (uint64_t)num(r->v()[1]) | (uint64_t)num(r->v()[2]) << 32; }
 static bool findHandler(int op, V& clo, V& rec) {
-  for (V h = vm->hstack; h != NIL; h = as<List>(h)->v[0]) {
-    auto& v = as<List>(h)->v;
+  for (V h = vm->hstack; h != NIL; h = as<List>(h)->v()[0]) {
+    auto& v = as<List>(h)->v();
     for (size_t i = 4; i + 1 < v.size(); i += 2)
       if (num(v[i]) == op) return clo = v[i + 1], rec = h, true;
   }
@@ -182,7 +182,7 @@ static V callHandler(V clo, V rec, int op, const V* args, uint64_t n) {
   EffState mine = effSave();
   volatile V keep[3] = {mine.hstack, clo, rec};  // in memory, so the GC sees them while the handler runs
   (void)keep;
-  vm->allowed = recAllowed(r), vm->who = (u32)num(r->v[3]), vm->hstack = r->v[0];
+  vm->allowed = recAllowed(r), vm->who = (u32)num(r->v()[3]), vm->hstack = r->v()[0];
   V a[8] = {clo};
   for (uint64_t i = 0; i < n && i < 7; i++) a[i + 1] = args[i];
   Fn* f = is(clo, K::Clo) ? as<Clo>(clo)->fn : as<Fn>(clo);
@@ -248,26 +248,26 @@ V effYield(V v, bool* handled) {
 static V handleBegin(V list) {
   List* l = as<List>(list);
   uint64_t widen = 0;
-  for (size_t i = 0; i + 1 < l->v.size(); i += 2) {
-    uint64_t e = ops[(int)num(l->v[i])].effect;
+  for (size_t i = 0; i + 1 < l->v().size(); i += 2) {
+    uint64_t e = ops[(int)num(l->v()[i])].effect;
     if (!e || (widen & e)) continue;
     bool all = true;
     for (int op : effOps[bitIndex(e)]) {
       bool has = false;
-      for (size_t j = 0; j + 1 < l->v.size(); j += 2) has |= num(l->v[j]) == op;
+      for (size_t j = 0; j + 1 < l->v().size(); j += 2) has |= num(l->v()[j]) == op;
       all &= has;
     }
     if (all) widen |= e;
   }
   uint64_t a = vm->allowed;
-  l->v.insert(l->v.begin(), {vm->hstack, box((double)(a & 0xffffffff)), box((double)(a >> 32)), box((double)vm->who)});
+  l->v().insert(l->v().begin(), {vm->hstack, box((double)(a & 0xffffffff)), box((double)(a >> 32)), box((double)vm->who)});
   vm->hstack = list, vm->allowed = a | widen;
   return NIL;
 }
 static V handleEnd(V v) {
   if (vm->hstack != NIL) {
     List* r = as<List>(vm->hstack);
-    vm->allowed = recAllowed(r), vm->hstack = r->v[0];
+    vm->allowed = recAllowed(r), vm->hstack = r->v()[0];
   }
   return v;
 }

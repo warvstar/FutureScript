@@ -124,7 +124,7 @@ V batch(V list, const char* fn, Parse parse, Run run, Out out) {  // each at onc
   volatile V requests = list;  // parsed requests can borrow strings from the list
   (void)requests;
   std::vector<Q> qs;
-  for (V v : as<List>(list)->v) qs.push_back(parse(v, fn));
+  for (V v : as<List>(list)->v()) qs.push_back(parse(v, fn));
   std::vector<R> rs(qs.size());
   std::vector<std::thread> ts;
   for (size_t i = 0; i < qs.size(); i++) ts.emplace_back([&, i] { run(qs[i], rs[i]); });
@@ -132,7 +132,7 @@ V batch(V list, const char* fn, Parse parse, Run run, Out out) {  // each at onc
   List* l = make<List>();
   volatile V keep = box(l);
   (void)keep;
-  for (auto& r : rs) { V x = out(r); l->v.push_back(x); }
+  for (auto& r : rs) { V x = out(r); l->v().push_back(x); }
   return box(l);
 }
 V n_fetch(V req) {
@@ -148,8 +148,8 @@ struct Cmd { std::vector<std::string> argv; std::string cwd, input; double timeo
 Cmd cmdOf(V v, const char* fn) {
   Cmd c;
   auto argv = [&](V l) {
-    if (!is(l, K::List) || as<List>(l)->v.empty()) ERR("@argument %s(): the command must be a non-empty list of strings", fn);
-    for (V a : as<List>(l)->v) c.argv.push_back(strArg(a, fn, "each part of the command"));
+    if (!is(l, K::List) || as<List>(l)->v().empty()) ERR("@argument %s(): the command must be a non-empty list of strings", fn);
+    for (V a : as<List>(l)->v()) c.argv.push_back(strArg(a, fn, "each part of the command"));
   };
   if (is(v, K::List)) return argv(v), c;
   if (!is(v, K::Map)) ERR("@argument %s() expects [argv...] or {cmd, cwd, input, timeout}, got %s", fn, typeName(v));

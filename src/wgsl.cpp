@@ -1765,14 +1765,14 @@ static V groupsValue(const std::vector<Bound>& bound) {
   for (auto& b : bound) {
     Map* g = make<Map>();
     keep[1] = box(g);
-    gs->v.push_back(box(g));
+    gs->v().push_back(box(g));
     List* rs = make<List>();
     keep[2] = box(rs);
     mapPut(g, "name", box(newStr(b.name))), mapPut(g, "resources", box(rs));
     for (auto& x : b.res) {
       Map* m = make<Map>();
       keep[3] = box(m);
-      rs->v.push_back(box(m));
+      rs->v().push_back(box(m));
       mapPut(m, "name", box(newStr(x.name)));
       mapPut(m, "type", box(newStr(x.space == gpu::UNIFORM ? "uniform" : x.written ? "storage" : "read-only-storage")));
     }
@@ -1784,7 +1784,7 @@ static V groupsValue(const std::vector<Bound>& bound) {
 // from two files) are an error.
 static V wgslOfAll(V fs) {
   std::vector<GpuInfo> infos;
-  for (V f : as<List>(fs)->v) infos.push_back(gpuInfoOf(f));
+  for (V f : as<List>(fs)->v()) infos.push_back(gpuInfoOf(f));
   std::map<std::string, std::string> seen;
   std::string types, fns, clash;
   for (auto& i : infos)
@@ -1809,7 +1809,7 @@ static V wgslOfAll(V fs) {
   (void)keep;
   List* entries = make<List>();
   keep[1] = box(entries);
-  for (auto& i : infos) entries->v.push_back(box(newStr(i.entry)));
+  for (auto& i : infos) entries->v().push_back(box(newStr(i.entry)));
   mapPut(m, "wgsl", box(newStr(types + (types.empty() ? "" : "\n") + fns))), mapPut(m, "entries", box(entries));
   keep[2] = groupsValue(bound);
   mapPut(m, "groups", keep[2]);
@@ -1825,8 +1825,8 @@ static V n_wgsl(V f) {
   keep[1] = box(names);
   List* types = make<List>();
   keep[2] = box(types);
-  for (auto& n : i.names) names->v.push_back(box(newStr(n)));
-  for (auto& t : i.types) types->v.push_back(box(newStr(t)));
+  for (auto& n : i.names) names->v().push_back(box(newStr(n)));
+  for (auto& t : i.types) types->v().push_back(box(newStr(t)));
   mapPut(m, "wgsl", box(newStr(i.wgsl))), mapPut(m, "entry", box(newStr(i.entry))), mapPut(m, "name", box(newStr(i.name))), mapPut(m, "result", box(newStr(i.result)));
   mapPut(m, "names", box(names)), mapPut(m, "types", box(types));
   if (!i.stage.empty())  // an entry point's: its stage, its WGSL entry point, the struct between the stages, its workgroup
@@ -1834,7 +1834,7 @@ static V n_wgsl(V f) {
   if (i.stage == "vertex") {  // its vertex buffer's formats, one for each value of its vertex (none: it has no buffer)
     List* as = make<List>();
     mapPut(m, "attributes", box(as));
-    for (auto& a : i.attributes) as->v.push_back(box(newStr(a)));
+    for (auto& a : i.attributes) as->v().push_back(box(newStr(a)));
   }
   std::vector<Bound> bound;
   std::string err;
