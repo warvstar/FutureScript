@@ -4472,11 +4472,20 @@ struct Compiler : Gen, Namespaces {
   // Tier 2: compile t's source again with its numeric parameters proven (behind an entry guard that falls
   // back to the tier-1 body) and, if `assume`, its recursive calls returning numbers. False if that failed.
   bool tier2(Tier& t, u32 spec, bool assume, const std::set<int>& nonNumbers) {
-    notNum = nonNumbers, tiering = true, file = owner = t.file, srcStart = t.text.c_str(), lx = Lexer{srcStart, t.line};
-    next(), next(), next();  // fn name (
-    Fun f;
-    f.tier2 = true, f.spec = spec, f.self = assume && t.cls < 0 ? t.sym : -1, deopt = t.body;
-    function(f, t.cls, t.init, t.name, t.stub, t.fn);
+    notNum = nonNumbers, tiering = true, file = owner = t.file;
+    std::deque<Fun> passes;  // (the optimizing tier may parse twice: gen_ir.h's again())
+    for (;;) {
+      srcStart = t.text.c_str(), lx = Lexer{srcStart, t.line};
+      next(), next(), next();  // fn name (
+      Fun& f = passes.emplace_back();
+      f.tier2 = true, f.spec = spec, f.self = assume && t.cls < 0 ? t.sym : -1, deopt = t.body;
+      function(f, t.cls, t.init, t.name, t.stub, t.fn);
+#if FUT_OPT_TU
+      if (again()) { pend.clear(); continue; }
+#endif
+      break;
+    }
+    Fun& f = passes.back();
     if (f.self >= 0 && !f.retNum) return false;
     Code& k = pend[0].k;
     bool guarded = !f.guard.empty();

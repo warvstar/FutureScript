@@ -35,6 +35,9 @@ enum Op : uint8_t {
   LISTPUSH,   // a.push(b), inline when it can be; else the method (ic: that call's)
   TYPECHK,    // a must have type k (site: k2); flags: 1 no call for a number
   COLLECT,    // sub: the helper (H_LIST, H_MAP, H_PRINTARGS), over args = the slots it reads
+  NUMOF,      // a, which a C_ISNUM branch dominating it found to be a number (no code: a number's register)
+  VMLOAD,     // the word at x28 + k (the VM block)
+  VMSTORE,    // the word at x28 + k = a (-1: zero)
   JMP,     // succ[0]
   BRANCH,  // sub: Cond; true: succ[0], false: succ[1]
   RET,     // a
@@ -45,6 +48,7 @@ enum Cond : uint8_t {
   C_NONNIL,  // a is not nil
   C_ISNUM,   // a is a number
   C_NEBITS,  // a's bits differ from k's
+  C_NONZERO, // a's bits are not 0
 };
 struct Ins {
   Op op;
@@ -60,6 +64,7 @@ struct Block {
   std::vector<int> preds;
   int succ[2] = {-1, -1};
   bool sealed = true, live = false, ended = false;  // live: reachable when made (the entry, or it has predecessors)
+  bool cold = false;  // rarely run: a call here saves registers around itself rather than making values spill
   std::unordered_map<int, int> defs, incomplete;    // variable -> value (incomplete: phis awaiting the seal)
 };
 inline bool isTerm(Op o) { return o == JMP || o == BRANCH || o == RET; }
@@ -69,12 +74,16 @@ struct Func {
   std::vector<Block> blocks;
   std::vector<int> fwd;  // a value replaced by another (a trivial phi): resolve through R()
   int cur = 0, line = 0;
+  bool coldBlocks = false;  // new blocks are cold (the generic copy: see gen_ir.h)
   std::vector<u32> guard;  // arguments checked to be numbers on entry (a failed check runs the tier-1 body)
   bool calls = false;      // calls compiled code (the entry checks the stack)
   Func() { ins.push_back({.op = UNDEF}), fwd.push_back(-1), newBlock(true, true); }  // value 0: UNDEF (in no block)
 
   int R(int v) const { while (v >= 0 && fwd[v] >= 0) v = fwd[v]; return v; }
-  int newBlock(bool sealed, bool live) { blocks.push_back({}), blocks.back().sealed = sealed, blocks.back().live = live; return (int)blocks.size() - 1; }
+  int newBlock(bool sealed, bool live) {
+    blocks.push_back({}), blocks.back().sealed = sealed, blocks.back().live = live, blocks.back().cold = coldBlocks;
+    return (int)blocks.size() - 1;
+  }
   int make(Ins i, int b) {  // a value in block b (phis go first)
     i.block = b, i.line = line;
     ins.push_back(std::move(i)), fwd.push_back(-1);
@@ -130,7 +139,7 @@ struct Func {
     int same = -1;
     for (int a : ins[phi].args) {
       a = R(a);
-      if (a == same || a == phi) continue;
+      if (a == same || a == phi || a == 0) continue;  // (0: UNDEF, read on a path nothing runs, may be anything)
       if (same >= 0) return phi;
       same = a;
     }

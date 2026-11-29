@@ -22,9 +22,44 @@ struct Gen : CState {
   int add(ir::Ins i) { fn.line = line(); return fn.add(std::move(i)); }
   int lit1() { int v = hasLit ? (fn.line = line(), fn.konst(box(lit))) : rd(1); hasLit = false; return v; }
 
+  // ---- speculation: two passes over the same source ----
+  // Pass 1 takes operands of arithmetic and comparisons to be numbers, behind guards. Pass 2 (if pass 1 placed any)
+  // parses the function again into the same IR, generically and cold: a guard that fails jumps into it at the same
+  // generator call (the same tick), and SSA construction carries every location's value across that edge.
+  int pass = 1, seq = 0;
+  bool generic = false;  // pass 2 has begun
+  std::map<int, std::vector<int>> targets;  // tick -> the guards' failing edges that resume there
+  bool speculate = !getenv("FUT_OPT_NOSPEC");
+  void tick() {
+    int k = seq++;
+    if (pass == 2)
+      if (auto it = targets.find(k); it != targets.end()) fn.label(it->second);
+  }
+  bool numVal(int v) {
+    v = fn.R(v);
+    ir::Ins& i = fn.ins[v];
+    return i.ty == ir::NUM && (i.op == ir::CONST || i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::NUMOF);
+  }
+  int guardNum(int v) {  // v, checked to be a number (pass 1); a failure resumes pass 2 at this tick
+    if (numVal(v)) return v;
+    fn.line = line();
+    int fail = fn.branch({.sub = ir::C_ISNUM, .flags = 4, .a = v});
+    targets[seq - 1].push_back(fail);
+    return add({.op = ir::NUMOF, .ty = ir::NUM, .a = v});
+  }
+  bool specOk(int op) { return pass == 1 && speculate && (op <= O_DIV || (op >= O_LT && op <= O_GE)); }
+  bool again() {  // after pass 1: a second pass wanted
+    return pass == 2 && building;
+  }
+
   void beginFun() {
+    if (pass == 2 && !generic) {  // the generic copy: from a block nothing reaches but its guards
+      generic = true, rets.clear(), window = -1, seq = 0;
+      fn.coldBlocks = true, fn.cur = fn.newBlock(true, false);
+      return;
+    }
     if (building) no("a nested function");
-    fn = ir::Func(), building = true, rets.clear(), window = -1;
+    fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear();
   }
   void imm(u32 r, V v) { fn.line = line(), wr(r, fn.konst(v)); }
   void mv(u32 d, u32 s) { wr(d, rd(s)); }
@@ -70,7 +105,9 @@ struct Gen : CState {
       return wr(0, add(std::move(c)));
     }
     if (h != H_THROW && h != H_NUMCHK && h != H_ITER) no("a helper");
-    wr(0, add({.op = ir::HELPER, .sub = (uint8_t)h, .args = {rd(0), rd(1), rd(2), rd(3)}}));
+    ir::Ins c{.op = ir::HELPER, .sub = (uint8_t)h, .args = {rd(0)}};
+    if (h == H_ITER) c.args.push_back(rd(1));  // (the others read x0 alone)
+    wr(0, add(std::move(c)));
   }
   void poll() { add({.op = ir::POLL}); }
   void fuel() { no("steps"); }
@@ -94,7 +131,8 @@ struct Gen : CState {
       if (F->exit) F->live = true, F->facts.reset(), F->exit();
     }
     if (!fn.blocks[fn.cur].ended) add({.op = ir::RET, .a = rd(0)});
-    fn.guard = F->guard, fn.calls = F->calls, building = false;
+    if (pass == 1 && !targets.empty()) return pass = 2, Code{};  // building stays: tier2() parses again (again())
+    fn.guard = F->guard, fn.calls = fn.calls || F->calls, building = false, pass = 1, generic = false;
     Code k = lowerA64(fn);
     k.name = F->k.name, k.file = F->k.file;
     return k;
@@ -102,16 +140,26 @@ struct Gen : CState {
 
   // ---- operators ----
   void binop(int op, bool lnum = false, bool rnum = false) {
+    tick();
     int a = rd(0), b = lit1();
+    if (specOk(op)) a = lnum ? a : guardNum(a), b = rnum ? b : guardNum(b), lnum = rnum = true;
+    if (op >= O_LT && op <= O_GE && lnum && rnum) return wr(0, add({.op = ir::BIN, .sub = (uint8_t)op, .flags = 3, .a = a, .b = b}));
     if (op <= O_DIV && lnum && rnum) return wr(0, add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)op, .a = a, .b = b}));
     wr(0, add({.op = ir::BIN, .sub = (uint8_t)op, .flags = uint8_t(lnum | rnum << 1), .a = a, .b = b}));
   }
   void slowOp(const Jumps&, int) { no("a slow path"); }
-  void neg(bool num) { wr(0, add({.op = num ? ir::FNEG : ir::NEG, .ty = num ? ir::NUM : ir::ANY, .a = rd(0)})); }
+  void neg(bool num) {
+    tick();
+    int a = rd(0);
+    if (!num && pass == 1 && speculate) a = guardNum(a), num = true;
+    wr(0, add({.op = num ? ir::FNEG : ir::NEG, .ty = num ? ir::NUM : ir::ANY, .a = a}));
+  }
   void notOp() { wr(0, add({.op = ir::NOT, .a = rd(0)})); }
   void sqrtNum() { wr(0, add({.op = ir::FSQRT, .ty = ir::NUM, .a = rd(0)})); }
   void fpAssign(int h, int op, bool rnum, bool lnum) {  // local h op= x1 (or the literal)
+    tick();
     int a = fn.read(hv(h)), b = lit1();
+    if (specOk(op)) a = lnum ? a : guardNum(a), b = rnum ? b : guardNum(b), lnum = rnum = true;
     if (lnum && rnum) return fn.write(hv(h), add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)op, .a = a, .b = b}));
     fn.write(hv(h), add({.op = ir::BIN, .sub = (uint8_t)op, .flags = uint8_t(lnum | rnum << 1), .a = a, .b = b}));
   }
@@ -131,7 +179,9 @@ struct Gen : CState {
   // ---- conditions and control flow ----
   Cond one(int e) { Cond c; c.push_back(e); return c; }
   Cond compareCond(int op, bool lnum, bool rnum) {
+    tick();
     int a = rd(0), b = lit1();
+    if (specOk(op)) a = lnum ? a : guardNum(a), b = rnum ? b : guardNum(b), lnum = rnum = true;
     return one(fn.branch({.sub = ir::C_CMP, .flags = uint8_t(lnum | rnum << 1), .a = a, .b = b, .k = op}));
   }
   Cond numberCond() { return one(fn.branch({.sub = ir::C_ISNUM, .a = rd(0)})); }
@@ -246,8 +296,17 @@ struct Gen : CState {
   void effectsIn(uint64_t, int) { no("declared effects"); }
   void invEnter(int) { no("invariants"); }
   void invLeave(int) { no("invariants"); }
-  int invPendingBegin() { no("invariants"); }
-  void invPendingEnd(int) { no("invariants"); }
+  // After a store from outside an object: x1 = vm->invObj (whose invariants must hold now), cleared; none: skip
+  int invPendingBegin() {
+    fn.line = line();
+    int o = add({.op = ir::VMLOAD, .k = EOFF + 32});
+    wr(1, o);
+    int skip = fn.branch({.sub = ir::C_NONZERO, .a = o});
+    fn.blocks[fn.cur].cold = true;
+    add({.op = ir::VMSTORE, .k = EOFF + 32});
+    return skip;
+  }
+  void invPendingEnd(int j) { fn.label(std::array<int, 1>{j}); }
   TryAt tryBegin() { no("try"); }
   void tryCatch(TryAt&) { no("try"); }
   void tryEnd(TryAt&) { no("try"); }

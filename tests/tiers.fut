@@ -1,0 +1,67 @@
+// Hot functions compiled again (tier 2, or the optimizing tier under FUT_OPT=1): each runs past the tier-up
+// threshold, then must still give tier 1's answers, including when a value speculated to be a number isn't one.
+class P { fn init(x, v) { self.x = x self.v = v } }
+fn step(ps, dt) {  // nested loops over fields, as nbody
+  var n = len(ps)
+  for i in 0..n {
+    var p = ps[i]
+    var j = i + 1
+    while j < n {
+      var q = ps[j]
+      var d = p.x - q.x
+      p.v -= d * dt
+      q.v += d * dt
+      j += 1
+    }
+  }
+  for o in ps { o.x += dt * o.v }
+}
+var ps = [P(1, 0), P(2, 0.5), P(4, -1)]
+for s in 0..3000 { step(ps, 0.001) }
+var sum = 0
+for o in ps { sum += o.x * 1000 + o.v }
+print(sum > 0) // expect: true
+fn pairs(xs) {  // a helper's result live across another helper call
+  var n = len(xs)
+  var t = 0
+  for i in 0..n {
+    var j = i + 1
+    while j < n { t += xs[j] j += 1 }
+  }
+  return t
+}
+var t = 0
+for s in 0..3000 { t = pairs([1, 2, 4]) }
+print(t) // expect: 10
+fn add(a, b) { return a + b }  // numbers while it gets hot, then strings: the guard fails
+for s in 0..3000 { add(s, 1) }
+print(add(2, 3)) // expect: 5
+print(add("a", "b")) // expect: ab
+fn acc(xs) {  // a loop whose guard fails midway: the rest runs in the generic copy
+  var t = 0
+  for x in xs { t = t + x }
+  return t
+}
+for s in 0..3000 { acc([1, 2, 3]) }
+print(acc([1, 2, 3])) // expect: 6
+print(acc(["a", "b", "c"])) // expect: 0abc
+fn mixed(a, b) {  // a compare speculated on numbers, then given strings
+  if a < b { return "lt" }
+  return "ge"
+}
+for s in 0..3000 { mixed(s, 5) }
+print(mixed("a", "b")) // expect: lt
+print(mixed(9, 5)) // expect: ge
+fn neg(x) { return -x }
+for s in 0..3000 { neg(s) }
+print(neg(4)) // expect: -4
+fn many(a, b, c, d, e, f, g, h, i, j) { return a + b + c + d + e + f + g + h + i + j }  // past x7: the window
+var m = 0
+for s in 0..3000 { m = many(1, 2, 3, 4, 5, 6, 7, 8, 9, s) }
+print(m) // expect: 3044
+fn lits(n) { return [n, n + 1, {k: n}] }  // list and map literals
+var l = nil
+for s in 0..3000 { l = lits(s) }
+print(l) // expect: [2999, 3000, {k: 2999}]
+fn fib(n) { if n < 2 { return n } return fib(n - 1) + fib(n - 2) }
+print(fib(25)) // expect: 75025

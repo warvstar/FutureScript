@@ -53,6 +53,138 @@ struct Lower {
   int R(int v) { return f.R(v); }
   bool isConst(int v) { return v == 0 || f.ins[v].op == ir::CONST; }
 
+  // ---- 0. speculation's clean-up: a checked value replaces its operand wherever the check dominates; operations
+  // whose operands are now numbers become their number forms; a check of a number goes ----
+  std::vector<int> rpo, rpoAt, idom;
+  std::vector<char> reachable;
+  void reach() {
+    size_t nb = f.blocks.size();
+    std::vector<int> post, state(nb, 0);
+    std::vector<std::pair<int, int>> stack{{0, 0}};
+    state[0] = 1;
+    while (!stack.empty()) {
+      auto& [b, i] = stack.back();
+      if (i < 2) {
+        int s = f.blocks[b].succ[i++];
+        if (s >= 0 && !state[s]) state[s] = 1, stack.push_back({s, 0});
+        continue;
+      }
+      post.push_back(b), stack.pop_back();
+    }
+    rpo.assign(post.rbegin(), post.rend());
+    rpoAt.assign(nb, -1), reachable.assign(nb, 0);
+    for (int i = 0; i < (int)rpo.size(); i++) rpoAt[rpo[i]] = i, reachable[rpo[i]] = 1;
+    idom.assign(nb, -1), idom[0] = 0;
+    auto meet = [&](int a, int b) {
+      while (a != b) {
+        while (rpoAt[a] > rpoAt[b]) a = idom[a];
+        while (rpoAt[b] > rpoAt[a]) b = idom[b];
+      }
+      return a;
+    };
+    for (bool again = true; again;) {
+      again = false;
+      for (int b : rpo) {
+        if (b == 0) continue;
+        int d = -1;
+        for (int p : f.blocks[b].preds) if (reachable[p] && idom[p] >= 0) d = d < 0 ? p : meet(p, d);
+        if (d != idom[b]) idom[b] = d, again = true;
+      }
+    }
+  }
+  bool dominates(int a, int b) {
+    for (;;) {
+      if (a == b) return true;
+      if (b == 0 || idom[b] < 0) return false;
+      b = idom[b];
+    }
+  }
+  bool propagate() {
+    std::unordered_map<int, std::vector<int>> checks;
+    std::vector<int> at(f.ins.size(), 0);
+    for (int b : rpo)
+      for (int i = 0; i < (int)f.blocks[b].code.size(); i++) {
+        int v = f.blocks[b].code[i];
+        at[v] = i;
+        if (f.ins[v].op == ir::NUMOF && f.fwd[v] < 0) checks[R(f.ins[v].a)].push_back(v);
+      }
+    if (checks.empty()) return false;
+    auto best = [&](int v, int b, int pos) {  // a check of v that dominates position pos of block b
+      auto it = checks.find(v);
+      if (it == checks.end()) return -1;
+      for (int c : it->second) {
+        int cb = f.ins[c].block;
+        if (cb == b ? at[c] < pos : dominates(cb, b)) return c;
+      }
+      return -1;
+    };
+    bool changed = false;
+    for (int b : rpo)
+      for (int idx = 0; idx < (int)f.blocks[b].code.size(); idx++) {
+        int u = f.blocks[b].code[idx];
+        if (f.fwd[u] >= 0) continue;
+        Ins& i = f.ins[u];
+        if (i.op == ir::PHI) {
+          for (size_t k = 0; k < i.args.size(); k++) {
+            int p = f.blocks[b].preds[k];
+            if (!reachable[p]) continue;
+            int c = best(R(i.args[k]), p, 1 << 30);
+            if (c >= 0 && c != u && R(i.args[k]) != c) i.args[k] = c, changed = true;
+          }
+          continue;
+        }
+        auto fix = [&](int& slot) {
+          if (slot <= 0) return;
+          int c = best(R(slot), b, idx);
+          if (c >= 0 && c != u) slot = c, changed = true;
+        };
+        fix(i.a), fix(i.b);
+        for (int& a : i.args) fix(a);
+      }
+    return changed;
+  }
+  void fold(int b, int keep) {  // b's branch always goes to succ[keep]
+    ir::Block& Bk = f.blocks[b];
+    int live = Bk.succ[keep], dead = Bk.succ[1 - keep];
+    f.ins[Bk.code.back()].op = ir::JMP, Bk.succ[0] = live, Bk.succ[1] = -1;
+    if (dead < 0 || dead == live) return;
+    auto& ps = f.blocks[dead].preds;
+    int idx = int(std::find(ps.begin(), ps.end(), b) - ps.begin());
+    if (idx == (int)ps.size()) return;
+    ps.erase(ps.begin() + idx);
+    for (int v : f.blocks[dead].code)
+      if (f.ins[v].op == ir::PHI && idx < (int)f.ins[v].args.size()) f.ins[v].args.erase(f.ins[v].args.begin() + idx);
+  }
+  bool strengthen() {
+    types();
+    bool changed = false;
+    for (int b : rpo)
+      for (int u : f.blocks[b].code) {
+        if (f.fwd[u] >= 0) continue;
+        Ins& i = f.ins[u];
+        auto num = [&](int v) { return v >= 0 && ty[R(v)] == ir::NUM; };
+        if (i.op == ir::NUMOF && num(i.a)) { f.fwd[u] = R(i.a), changed = true; continue; }
+        if (i.op == ir::NEG && num(i.a)) { i.op = ir::FNEG, i.ty = ir::NUM, changed = true; continue; }
+        if (i.op == ir::BIN || (i.op == ir::BRANCH && i.sub == ir::C_CMP)) {
+          uint8_t fl = uint8_t(num(i.a) | num(i.b) << 1);
+          if ((i.flags & 3) != fl) i.flags = uint8_t((i.flags & ~3) | fl), changed = true;
+          if (i.op == ir::BIN && fl == 3 && i.sub <= O_DIV) i.op = ir::FBIN, i.ty = ir::NUM, changed = true;
+        }
+        if (i.op == ir::BRANCH && i.sub == ir::C_ISNUM && num(i.a)) fold(b, 0), changed = true;
+      }
+    return changed;
+  }
+  void speculated() {
+    for (int round = 0; round < 8; round++) {
+      reach();
+      bool p = propagate();
+      resolve();
+      bool s = strengthen();
+      resolve();
+      if (!p && !s) break;
+    }
+  }
+
   // ---- 1. order ----
   void resolve() {
     for (auto& i : f.ins) {
@@ -94,7 +226,9 @@ struct Lower {
       post.push_back(b), stack.pop_back();
     }
     order.assign(post.rbegin(), post.rend());
-    for (int i = 0; i < (int)order.size(); i++) at[order[i]] = i;
+    std::stable_partition(order.begin(), order.end(), [&](int b) { return !f.blocks[b].cold; });  // cold code last
+    reachable.assign(f.blocks.size(), 0);
+    for (int i = 0; i < (int)order.size(); i++) at[order[i]] = i, reachable[order[i]] = 1;
   }
 
   // ---- 2. types ----
@@ -102,7 +236,7 @@ struct Lower {
     ty.assign(f.ins.size(), ir::ANY);
     for (size_t v = 0; v < f.ins.size(); v++) {
       Ins& i = f.ins[v];
-      if (i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::PHI) ty[v] = ir::NUM;
+      if (i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::PHI || i.op == ir::NUMOF) ty[v] = ir::NUM;
       else if (i.op == ir::CONST) ty[v] = i.ty;
       else if (i.op == ir::PARAM) ty[v] = std::find(f.guard.begin(), f.guard.end(), (u32)i.k) != f.guard.end() ? ir::NUM : ir::ANY;
     }
@@ -111,8 +245,11 @@ struct Lower {
       again = false;
       for (size_t v = 0; v < f.ins.size(); v++)
         if (f.ins[v].op == ir::PHI && f.fwd[v] < 0 && ty[v] == ir::NUM)
-          for (int a : f.ins[v].args)
-            if (ty[R(a)] == ir::ANY) { ty[v] = ir::ANY, again = true; break; }
+          for (size_t k = 0; k < f.ins[v].args.size(); k++) {
+            int p = f.blocks[f.ins[v].block].preds[k];
+            if (p < (int)reachable.size() && !reachable[p]) continue;  // (an edge nothing takes)
+            if (ty[R(f.ins[v].args[k])] == ir::ANY) { ty[v] = ir::ANY, again = true; break; }
+          }
     }
   }
 
@@ -129,7 +266,7 @@ struct Lower {
   bool tracked(int v) {  // a value that needs a place
     if (v <= 0 || isConst(v) || f.fwd[v] >= 0) return false;
     ir::Op o = f.ins[v].op;
-    return !ir::isTerm(o) && o != ir::GSTORE && o != ir::POLL && o != ir::TYPECHK;
+    return !ir::isTerm(o) && o != ir::GSTORE && o != ir::POLL && o != ir::TYPECHK && o != ir::VMSTORE;
   }
   void intervals() {
     size_t n = f.ins.size();
@@ -144,7 +281,7 @@ struct Lower {
     }
     for (int b : order)
       for (int v : f.blocks[b].code)
-        if (callsOut(f.ins[v])) calls_.push_back(pos[v]);
+        if (callsOut(f.ins[v]) && !f.blocks[b].cold) calls_.push_back(pos[v]);
     std::sort(calls_.begin(), calls_.end());
     std::vector<std::vector<bool>> in(f.blocks.size(), std::vector<bool>(n)), out = in;
     for (bool again = true; again;) {
@@ -205,7 +342,7 @@ struct Lower {
   void windows() {  // the largest window an instruction passes in memory
     anyCall = f.calls;
     for (auto& i : f.ins) {
-      if (i.op == ir::CALLW || i.op == ir::CONSTRUCT || i.op == ir::COLLECT || (i.op == ir::CALL && i.args.size() > 8))
+      if (i.op == ir::CALLW || i.op == ir::CONSTRUCT || i.op == ir::COLLECT || i.op == ir::CALL)
         wslots = std::max(wslots, (int)i.args.size());
       if (i.op == ir::LISTPUSH) wslots = std::max(wslots, 2);
     }
@@ -467,20 +604,31 @@ struct Lower {
         if (i.op == ir::GLOAD) putX(v, r);
         return;
       }
-      case ir::CALL:
+      case ir::CALL: case ir::CALLW: case ir::CONSTRUCT:
+        if (f.blocks[i.block].cold) {  // live scratch registers saved around it (they don't spill: see intervals())
+          for (size_t j = 0; j < i.args.size(); j++) toWindow((int)j, i.args[j]);
+          auto live = saveLive();
+          if (i.op == ir::CALL) fromWindow((int)i.args.size()), k.rel.push_back({(int)k.c.size(), (void*)(uintptr_t)i.k}), E(BL);
+          else if (i.op == ir::CALLW) callWindow((int)i.args.size() - 1, (int)i.k, i.flags & 1, i.ic, i.k2);
+          else construct((int)i.args.size() - 1, i.ic);
+          restoreLive(live);
+          return putX(v, 0);
+        }
+        if (i.op == ir::CALLW) {
+          for (size_t j = 0; j < i.args.size(); j++) toWindow((int)j, i.args[j]);
+          callWindow((int)i.args.size() - 1, (int)i.k, i.flags & 1, i.ic, i.k2);
+          return putX(v, 0);
+        }
+        if (i.op == ir::CONSTRUCT) {
+          for (size_t j = 0; j < i.args.size(); j++) toWindow((int)j, i.args[j]);
+          construct((int)i.args.size() - 1, i.ic);
+          return putX(v, 0);
+        }
         if (i.args.size() > 8) {
           for (size_t j = 0; j < i.args.size(); j++) toWindow((int)j, i.args[j]);
           fromWindow((int)i.args.size());
         } else args(i.args);
         k.rel.push_back({(int)k.c.size(), (void*)(uintptr_t)i.k}), E(BL);
-        return putX(v, 0);
-      case ir::CALLW:
-        for (size_t j = 0; j < i.args.size(); j++) toWindow((int)j, i.args[j]);
-        callWindow((int)i.args.size() - 1, (int)i.k, i.flags & 1, i.ic, i.k2);
-        return putX(v, 0);
-      case ir::CONSTRUCT:
-        for (size_t j = 0; j < i.args.size(); j++) toWindow((int)j, i.args[j]);
-        construct((int)i.args.size() - 1, i.ic);
         return putX(v, 0);
       case ir::COLLECT: {
         for (size_t j = 0; j < i.args.size(); j++) toWindow((int)j, i.args[j]);
@@ -488,6 +636,13 @@ struct Lower {
         E(addi(0, SP, 0)), imm(1, (uint64_t)i.k), call(i.sub), restoreLive(live);
         return putX(v, 0);
       }
+      case ir::NUMOF: {
+        if (dead) return;
+        u32 d = dstD(v), a = getD(i.a, d);
+        return putD(v, a);
+      }
+      case ir::VMLOAD: { u32 d = dstX(v); E(ldr(d, 28, (u32)i.k)), putX(v, d); return; }
+      case ir::VMSTORE: E(str(i.a >= 0 ? getX(i.a, 9) : 31, 28, (u32)i.k)); return;
       case ir::FIELD: field(i); return putX(v, 0);
       case ir::INDEX: index(i); return putX(v, 0);
       case ir::LISTPUSH: listPush(i); return putX(v, 0);
@@ -499,9 +654,11 @@ struct Lower {
         if (skip >= 0) patchHere(skip);
         return;
       }
-      case ir::HELPER:
-        args(i.args), helper(i.sub);
+      case ir::HELPER: {  // (saved first: its arguments may go to registers that hold live values)
+        auto live = saveLive();
+        args(i.args), call(i.sub), restoreLive(live);
         return putX(v, 0);
+      }
       case ir::POLL:
       {
         E(ldrw(16, 28, 0));
@@ -679,6 +836,7 @@ struct Lower {
       case ir::C_NONNIL: { u32 a = getX(i.a, 9); E(cmp(a, 27)), cc = NE; break; }
       case ir::C_ISNUM: { u32 a = getX(i.a, 9); E(mvn(9, a)), E(tstq(9)), cc = NE; break; }
       case ir::C_NEBITS: { u32 a = getX(i.a, 9); imm(10, (uint64_t)i.k), E(cmp(a, 10)), cc = NE; break; }
+      case ir::C_NONZERO: { u32 a = getX(i.a, 9); E(cmpi(a, 0)), cc = NE; break; }
       default: no("a condition");
     }
     if (t == next) branchTo(bcond(cc ^ 1), fl);
@@ -740,7 +898,7 @@ struct Lower {
 
   void dump() {
     static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "bin", "neg", "not", "addi", "gload", "gstore", "call", "helper", "poll",
-                                  "field", "index", "callw", "construct", "listpush", "typechk", "collect", "jmp", "branch", "ret"};
+                                  "field", "index", "callw", "construct", "listpush", "typechk", "collect", "numof", "vmload", "vmstore", "jmp", "branch", "ret"};
     for (int b : order) {
       fprintf(stderr, "b%d [%d..%d] preds", b, bstart[b], bend[b]);
       for (int p : f.blocks[b].preds) fprintf(stderr, " b%d", p);
@@ -755,7 +913,7 @@ struct Lower {
     }
   }
   Code run() {
-    resolve(), split(), layout(), types(), windows(), intervals(), allocate();
+    resolve(), speculated(), split(), layout(), types(), windows(), intervals(), allocate();
     if (getenv("FUT_OPT_IR")) dump();
     line = f.ins.size() > 1 ? f.ins[1].line : 0;
     prologue();
