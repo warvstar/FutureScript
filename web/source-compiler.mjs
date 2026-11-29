@@ -63,14 +63,15 @@ export async function sourceCompiler(here, MAIN) {
 // last after the first that compiled, and returns {ok, bytes: the patch, files: the sources it read, error}. Every
 // call makes a patch, a failed compile's too (it changes the compiler's state, which the next patch is a delta of):
 // a client applies all of them, in order. Pages apply them with fut-run.wasm built from the same sources (the
-// patch's tag names its abi), with this heap size, and tier 2 off.
-export async function patchCompiler(here, MAIN, { heapMB = 32 } = {}) {
+// patch's tag names its abi), with this heap size, and tier 2 off (or on, with tier: then compile.tier(t, m) makes
+// a page's hot function's tier 2 patch: fut.js tierPatch).
+export async function patchCompiler(here, MAIN, { heapMB = 32, tier = false } = {}) {
   const ROOT = "/app", STD = "/std";
   const local = (p) => p.startsWith(ROOT + "/") ? join(here, p.slice(ROOT.length + 1)) : p.startsWith(STD + "/") ? join(std, p.slice(STD.length + 1)) : null;
   let files = {}, cache = new Map(), loaded = false;
   const err = [];
   const fut = await createFut({
-    wasm, std: STD, verbose: false, noTier: true, heapMB,
+    wasm, std: STD, verbose: false, noTier: !tier, heapMB,
     read(p) {
       if (cache.has(p)) return cache.get(p);
       const at = local(p);
@@ -84,10 +85,12 @@ export async function patchCompiler(here, MAIN, { heapMB = 32 } = {}) {
     importModule: (p) => import(pathToFileURL(local(p) ?? p).href),
     write: (fd, b) => fd == 2 && err.push(Buffer.from(b).toString()),
   });
-  return async () => {
+  const compile = async () => {
     files = {}, cache = new Map(), (err.length = 0);
     const { bytes, ok } = await fut.patch(loaded ? null : MAIN);
     loaded ||= ok;
     return { ok, bytes, files, error: err.join("").replace(/^\[fut\].*\n/gm, "") };
   };
+  compile.tier = (t, m) => fut.tierPatch(t, m);  // ({bytes, ok}; not while a compile is under way)
+  return compile;
 }

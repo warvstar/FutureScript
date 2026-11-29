@@ -4704,9 +4704,22 @@ struct Compiler : Gen, Namespaces {
   }
 };
 
+static bool tierKnown(void* p) {  // one of this compiler's tiers? (and not, say, a server's: tierElsewhere) (codeMu held)
+  for (auto& [owner, t] : tiers) if (&t == p) return true;
+  return false;
+}
+u32 tierUpFor(void* p, u32 numArgs) {
+  Locked code(codeMu);  // (recursive: tierUp takes it too)
+  if (!tierKnown(p)) return 0;
+  tierUp(p, numArgs);
+  return ((Tier*)p)->fast != nullptr;
+}
 void tierUp(void* p, u32 numArgs) {
-  Tier& t = *(Tier*)p;
   Locked code(codeMu);
+#if __wasm__
+  if (!tierKnown(p)) return tierElsewhere(p, numArgs);
+#endif
+  Tier& t = *(Tier*)p;
   if (t.fast || t.failed || !t.body) return;  // (another isolate may have just compiled it)
   ImageScope image;
   JitBatch writable;

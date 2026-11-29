@@ -48,6 +48,7 @@ HOST(where) int host_where();                                 // the innermost f
 HOST(cores) int host_cores();                                 // threads the host can run at once
 HOST(sleep) void host_sleep(double seconds);                   // suspending
 HOST(poll) void host_poll();                                   // suspending: run typed lines, reload changed files
+HOST(hot) void host_hot(u32 tier, u32 numArgs);                // a hot tier-1 body a server compiled: tierElsewhere
 HOST(run) int host_run(const char* args, const char* source, double timeout);  // suspending: run(): the result's length (in take), -1: none
 HOST(fetch) int host_fetch(const char* reqs);                  // suspending: HTTP requests (a JSON list), at once; their
                                                                // results' JSON length (in take), -1: the host has no fetch
@@ -1070,6 +1071,8 @@ EXPORT(fut_pin_fn) int futPinFn(const char* nm) {  // a top-level fn, pinned for
 }
 EXPORT(fut_call) V futCall(int slot) { return vmCall((void*)(uintptr_t)slot); }
 EXPORT(fut_retire) void futRetire(int slot) { jitRetire((u32*)(uintptr_t)slot); }
+void tierElsewhere(void* t, u32 m) { host_hot((u32)(uintptr_t)t, m); }
+EXPORT(fut_tier_up) u32 futTierUp(u32 t, u32 m) { return tierUpFor((void*)(uintptr_t)t, m & 127); }
 // n slots for a client's own code, which a server's patches know nothing of (tools/wasm-reloc: a client whose
 // function table differs from the server's)
 EXPORT(fut_slots_take) void futSlotsTake(int n) { Locked code(codeMu); while (n-- > 0) tableInstall(nullptr, 0, std::vector<int32_t>{(int32_t)slot(), (int32_t)undefSlot}.data(), 1); }

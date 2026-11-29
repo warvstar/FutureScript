@@ -521,6 +521,11 @@ void discardStub(u32*);  // a stub whose code was never published
 void patchStub(u32* stub, void* target);
 u32* staleThunk(int sym);
 void tierUp(void* tier, u32 numArgs);  // compile a hot function again (numArgs: which arguments were numbers)
+// Code a server compiled (tools/wasm-reloc) names its tiers by the server's address: a client that has no such tier
+// (fut-run.wasm, or fut.wasm applying patches) tells its host (tierElsewhere, fut.js opts.hot), whose server compiles
+// it (tierUpFor, fut_tier_up: 1 if it did; 0 for anything not its tier, since a client sent it) into a patch.
+void tierElsewhere(void* tier, u32 numArgs);
+u32 tierUpFor(void* tier, u32 numArgs);
 extern bool verbose;
 extern bool noTier;  // no tier 2: no code compiled while the program runs (a Cloudflare Worker can't compile any)
 // an extern fn. sig/ret: d(ouble) i(nt) l(ong) p(ointer) s(tring) v(oid); stub: set for a module this build doesn't load

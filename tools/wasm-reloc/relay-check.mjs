@@ -80,7 +80,8 @@ const steps = [
   'var count = 1\nfn f(x) { return x * 3 }\nvar s0 = print("s0 {f(count)}")\nvar s1 = print("s1 {f(count) + 1}")\n',
   'var count = 1\nfn f(x) { return x * 3 \nvar s0 = print("s0")\n',
   'var count = 1\nfn f(x) { return x * 3 }\nvar s0 = print("s0 {f(count)}")\nvar s1 = print("s1 {f(count) + 1}")\nvar s3 = print("s3")\nvar bad = nil.foo()\n',
-  'var count = 1\nfn f(x) { return x * 3 }\nvar s0 = print("s0 {f(count)}")\nvar s1 = print("s1 {f(count) + 1}")\nvar s4 = print("s4 {f(10)}")\n',
+  'var count = 1\nfn f(x) { return x * 3 }\nvar s0 = print("s0 {f(count)}")\nvar s1 = print("s1 {f(count) + 1}")\n' +
+    'fn sq(x: num, y: num) { return x * x + y }\nfn walk(n: num) { var s = 0  for i in 0..n { s = s + sq(i, 1) }  return s }\nvar s4 = print("s4 {f(10)} {walk(2000)}")\n',
 ];
 const root = mkdtempSync(join(tmpdir(), "fut-relay-")), main = join(root, "main.fut");
 const runWasm = await WebAssembly.compile(readFileSync(repo + "build/fut-run.wasm"));
@@ -90,7 +91,7 @@ function follow(name) {
   const p = { name, out: "", err: "", starts: 0, errors: [] };
   p.handle = followLivePatches({
     url: "ws://relay/live/patches",
-    start: async () => (p.starts++, (p.out += "--start\n"), createFut({ wasm: runWasm, noTier: true, heapMB: 32, std: "/std", verbose: false, read: () => null,
+    start: async (_, { hot: h }) => (p.starts++, (p.out += "--start\n"), createFut({ wasm: runWasm, noTier: false, hot: (t, m) => (process.env.TRACE && console.log("HOT", p.name, t, m), h(t, m)), serve: true, heapMB: 32, std: "/std", verbose: false, read: () => null,
       write: (fd, b) => (fd == 1 ? (p.out += dec.decode(b)) : (p.err += dec.decode(b))) })),
     onError: (e) => p.errors.push(e.message),
   });
@@ -106,14 +107,17 @@ const a = follow("a");
 globalThis.location = { href: "http://relay/" };  // (and a page that follows the sources, as before: /live/stream)
 const sources = {}, { followLiveSources } = await import(repo + "web/live-source-client.mjs");
 void followLiveSources(sources, () => {}, "/app/main.fut");
-void publishLiveSources({ root, entry: "/app/main.fut", token: "token", url: "ws://relay/live/publish", patches: true });
-const marks = ["s0 2", "s1 4", null, "s3", "s4 30"];
+void publishLiveSources({ root, entry: "/app/main.fut", token: "token", url: "ws://relay/live/publish", patches: true, tier: true });
+const marks = ["s0 2", "s1 4", null, "s3", "s4 30 2664669000"];
 for (let i = 0; i < steps.length; i++) {
   if (i) writeFileSync(main, steps[i]);
   if (marks[i]) await until(`step ${i} on page a`, () => a.out.includes(marks[i]));
   else await until(`step ${i}'s patch at the relay`, () => relay.seq >= i), await new Promise((r) => setTimeout(r, 100));
 }
 const b = follow("b");
+await until("sq's tier 2 in the chain", () => sql.exec("SELECT count(*) FROM patch WHERE tier = 1").raw()[0][0] > 0);
+const tiers = sql.exec("SELECT count(*) FROM patch WHERE tier = 1").raw()[0][0];
+await new Promise((r) => setTimeout(r, 200));
 await b.handle.ready, await until("page b to catch up", () => b.out.includes("s4 30"));
 await new Promise((r) => setTimeout(r, 200));
 
@@ -132,7 +136,8 @@ if (b.out != a.out) problems.push(`page b (joined late) printed ${JSON.stringify
 if (!same(state(a.handle.fut), state(b.handle.fut))) problems.push("pages a and b end with different states");
 if (!/reload failed: its data is as it was/.test(a.err)) problems.push(`page a's failed reload: ${JSON.stringify(a.err)}`);
 for (const p of [a, b]) if (p.errors.length || p.starts != 1) problems.push(`page ${p.name}: ${p.starts} starts, errors ${JSON.stringify(p.errors)}`);
-console.log(`chain of ${relay.seq + 1} patches (${sql.exec("SELECT sum(length(bytes)) FROM patch").raw()[0][0]} bytes in base64); pages a and b printed ${JSON.stringify(printed(a.out))}`);
+if (sql.exec("SELECT count(*) FROM patch WHERE tier = 1").raw()[0][0] != tiers) problems.push("page b's hot functions made tier 2 patches again");
+console.log(`chain of ${relay.seq + 1} patches, ${tiers} of them tier 2 (${sql.exec("SELECT sum(length(bytes)) FROM patch").raw()[0][0]} bytes in base64); pages a and b printed ${JSON.stringify(printed(a.out))}`);
 
 if (sources["/app/main.fut"] != steps[4]) problems.push(`the page following sources has ${JSON.stringify(sources)}`);
 
@@ -143,11 +148,11 @@ ctx.storage.transactionSync(() => (sql.exec("DELETE FROM patch"), kv.delete("cha
 relay.chain = null, (relay.seq = -1);
 for (const s of ctx.getWebSockets("publisher")) s.close(1012);
 await until("a new chain", () => relay.chain && relay.chain != was);
-writeFileSync(main, steps[4] + 'var s5 = print("s5")\n');
+writeFileSync(main, steps[4] + 'var s5 = print("s5 {walk(10)}")\n');
 await until("a new chain", () => relay.chain != was);
-await until("page a on the new chain", () => a.starts == 2 && a.out.endsWith("s5\n")), await until("page b on the new chain", () => b.starts == 2 && b.out.endsWith("s5\n"));
+await until("page a on the new chain", () => a.starts == 2 && a.out.endsWith("s5 295\n")), await until("page b on the new chain", () => b.starts == 2 && b.out.endsWith("s5 295\n"));
 const fresh = a.out.slice(a.out.lastIndexOf("--start\n") + 8);
-if (fresh != "s0 3\ns1 4\ns4 30\ns5\n") problems.push(`page a on the new chain printed ${JSON.stringify(fresh)}`);
+if (fresh != "s0 3\ns1 4\ns4 30 2664669000\ns5 295\n") problems.push(`page a on the new chain printed ${JSON.stringify(fresh)}`);
 const kept = sql.exec("SELECT count(*), min(seq) FROM patch").raw()[0];  // (the new chain's: a compile as it began, and the save's)
 if (kept[0] != relay.seq + 1 || kept[1] != 0 || relay.seq < 1) problems.push(`the relay kept ${kept[0]} patches from ${kept[1]}, at ${relay.seq}`);
 

@@ -1,6 +1,7 @@
 // web/patch-serve.mjs end to end: a client with no sources (fut.js under Node, as the page runs it) connects, and the
 // program's file is edited: a new function, a reload that fails after changing data (rolled back with the server's
-// revert patch), a compile error (reported from the server), and its fix.
+// revert patch), a compile error (reported from the server), and its fix; and a hot function, whose tier 2 the server
+// compiles when the page says (/hot), and sends as a patch.
 //   node tools/wasm-reloc/serve-test.mjs     exits 0 if each edit shows as it should
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -28,9 +29,10 @@ const done = (ok, why) => { if (!ok) console.log(`FAIL: ${why}\n  stdout: ${JSON
 try {
   done((await fetch(at("/app/app.fut"))).status == 403, "the server gave out a source");
   const wasm = await WebAssembly.compile(Buffer.from(await (await fetch(at("/fut.wasm"))).arrayBuffer()));
-  let session = null;
+  let session = null, tiers = 0;
   const fut = await createFut({
-    wasm, std: "/std", serve: true, noTier: true, verbose: false,
+    wasm, std: "/std", serve: true, verbose: false,
+    hot: (t, m) => fetch(at(`/hot?session=${session}&tier=${t}&args=${m}`), { method: "POST" }),
     read: () => null,
     write: (fd, b) => (fd == 1 ? (out += new TextDecoder().decode(b)) : (err += new TextDecoder().decode(b))),
     revertPatch: async () => new Uint8Array(await (await fetch(at(`/revert?session=${session}`), { method: "POST" })).arrayBuffer()),
@@ -46,7 +48,8 @@ try {
         if (/^event: session/m.test(ev)) session = data;
         else if (data) {
           const m = JSON.parse(data);
-          fut.patchArrived(Uint8Array.from(Buffer.from(m.bytes, "base64")), m.error);
+          const b = Uint8Array.from(Buffer.from(m.bytes, "base64"));
+          m.tier ? (tiers++, fut.tierArrived(b)) : fut.patchArrived(b, m.error);
           if (!running) (running = true), fut.run(null, true);
         }
       }
@@ -65,6 +68,12 @@ try {
   await until("the server's compile error", () => /app\.fut:\d+:\d+: error/.test(err));
   writeFileSync(app, base + `var v4 = print("v4 {twice(2)} {box.items}")\n`);
   await until("reload after the rollback and the error", () => out.includes('v4 4 ["a"]'));  // the old twice, and no "doomed"
+  const hot = base + `var v4 = print("v4 {twice(2)} {box.items}")\nfn sq(x: num, y: num) { return x * x + y }\nfn walk(n: num) { var s = 0  for i in 0..n { s = s + sq(i, 1) }  return s }\n`;
+  writeFileSync(app, hot + `var v5 = print("v5 {walk(2000)}")\n`);
+  await until("a hot function", () => out.includes("v5 2664669000"));
+  await until("its tier 2, from the server", () => tiers == 1);
+  writeFileSync(app, hot + `var v5 = print("v5 {walk(2000)}")\nvar v6 = print("v6 {walk(10)}")\n`);
+  await until("a reload after the tier 2 patch", () => out.includes("v6 295"));
 } catch (e) { done(false, e?.stack ?? e); }
 server.kill();
 console.log(failed ? "FAILED" : "ok");

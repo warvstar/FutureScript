@@ -173,11 +173,12 @@ export async function createFut(opts) {
   const enc = new TextEncoder(), dec = new TextDecoder();
   // opts.split: the instance that compiles (its stderr, apart from [fut] lines, comes out with its patch)
   let compiler = null, compilerErr = [], compilerOut = [];
-  const makeCompiler = opts.compiler ?? (opts.split && ((w) => createFut({ ...opts, split: false, noTier: true, verbose: false, dump: undefined,
+  // (tier 2 as the program asks: a hot function's goes from the compiler as a patch, opts.hot, tierPoll)
+  const makeCompiler = opts.compiler ?? (opts.split && ((w) => createFut({ ...opts, split: false, verbose: false, dump: undefined,
     exit: undefined, standIns: false, write: (fd, b) => w(fd, dec.decode(b)) })));
   if (makeCompiler) {
     compiler = await makeCompiler((fd, s) => (fd == 2 ? compilerErr : compilerOut).push(s));
-    opts = { ...opts, noTier: true, revertPatch: () => compiler.revertPatch() };
+    opts = { ...opts, noTier: !!opts.noTier || !compiler.tierPatch, revertPatch: () => compiler.revertPatch(), hot: (t, m) => (hotQueue.push([t, m]), poke()) };
   }
   const tag = new WebAssembly.Tag({ parameters: ["i64"] });
   let ex, mem, table, spG, held = new Uint8Array(0);
@@ -724,7 +725,9 @@ export async function createFut(opts) {
   // A client without sources (tools/wasm-reloc): what it runs comes as patches (fut.patchArrived), each in the place
   // of a compile, in order. The server compiled it for this client: a failed compile's patch says what failed, and
   // a failed reload is undone with the patch opts.revertPatch() gets from the server.
-  const patchInbox = [];
+  const patchInbox = [];  // {bytes, error, tier}: tier, a hot function's tier 2 (tierArrived), with no top level
+  // Hot functions whose tier 2 code a server compiled names (opts.hot gets them; opts.split: its compiler's, in tierPoll)
+  const hotQueue = [], tierAsked = new Set();
   // The last patch applied, which the server made the next one a delta from; before the first, the state this
   // instance started with (startState), which a server's started the same, so its first patch is small too.
   let lastPatch = new Uint8Array(), startState = lastPatch;
@@ -732,7 +735,8 @@ export async function createFut(opts) {
   function applyNext() {  // as fut_compile: the top level's slot, 0
     const p = patchInbox.shift();
     if (!p) return 0;
-    fileChanged = patchInbox.length > 0;  // (more came meanwhile: the next safepoint reloads them too)
+    fileChanged = patchInbox.some((q) => !q.tier);  // (more came meanwhile: the next safepoint reloads them too)
+    if (patchInbox.length) poke();
     const full = (lastPatch = patchDecode(p.bytes, lastPatch)), s = withBytes(full, (b) => ex.fut_patch_apply(b, full.length));
     patched = true;
     if (!s && p.error) write(2, p.error.endsWith("\n") ? p.error : p.error + "\n");
@@ -745,6 +749,17 @@ export async function createFut(opts) {
     return nm.slice(0, Math.max(0, nm.indexOf("\n")));
   }).filter(isModule))];
   async function loadPatchModules() { for (const lib of externModules()) if (!modules.has(lib)) await loadModule(lib); }
+  // At a safepoint, before a reload: hot functions' tier 2, as patches, in the order they came among the others
+  // (opts.split: the compiler makes them now). They install code and run nothing. Not while isolates run.
+  function tierPoll() {
+    if (compiler) for (const [t, m] of hotQueue.splice(0)) if (!tierAsked.has(t)) tierAsked.add(t), patchInbox.push({ bytes: compiler.tierPatch(t, m).bytes, tier: true });
+    if (!patchInbox[0]?.tier) return;
+    if (ex.fut_isolates() > 1) return void setTimeout(poke, 50);
+    while (patchInbox[0]?.tier) {
+      const full = (lastPatch = patchDecode(patchInbox.shift().bytes, lastPatch));
+      withBytes(full, (b) => ex.fut_patch_apply(b, full.length));
+    }
+  }
   async function load(reload) {
     const t0 = performance.now();
     if (compiler) {  // opts.split: the compiler's patch, as if it had come from a server
@@ -769,6 +784,7 @@ export async function createFut(opts) {
     if (!polling) while (opts.pending && Atomics.load(opts.pending, 0) > 0) await new Promise((r) => setTimeout(r));
     polling++;
     try { await evalInbox(), await runCallbacks(); } finally { polling--; }
+    if (!ffiDepth) tierPoll();
     if (!fileChanged) return;
     // Isolates the program started share its code, but not its globals. On the pool's threads a reload stops them,
     // and each runs the new top level and reload() too (see stopping); otherwise it waits until they have ended.
@@ -784,8 +800,11 @@ export async function createFut(opts) {
     // The new top level and the reload() hook (which migrates state) run as one transaction. If either fails, the
     // reload is undone: the data they changed, then the code. The program goes on as if the file had not changed.
     // With isolates, each runs them in a transaction of its own, and all commit or all roll back.
+    const depth = ex.fut_txn_depth();
     ex.fut_txn_begin();
-    const undo = patchedMode ? async () => {
+    // (patched, with no server to revert it: a relay's pages, which apply the same patches: only the data goes back)
+    const undo = patchedMode && !opts.revertPatch ? () => (ex.fut_retire(c), ex.fut_txn_unwind(depth), write(2, "[fut] reload failed: its data is as it was, and its code stays\n"),
+      stopped && (ex.fut_isolates_sync(), ex.fut_isolates_verdict(0))) : patchedMode ? async () => {
       ex.fut_retire(c);
       const b = (lastPatch = patchDecode(await opts.revertPatch(), lastPatch));
       withBytes(b, (p) => ex.fut_patch_revert(p, b.length));
@@ -916,6 +935,7 @@ export async function createFut(opts) {
     last_trace: () => ((held = enc.encode(lastThrown ? trace(lastThrown) : "")), held.length),
     sleep: S((s) => (flush(), new Promise((r) => setTimeout(r, Math.max(0, s * 1000))))),
     poll: S(() => (ffiDepth ? void (pollLater = true) : hostPoll())),  // not inside a callback: after the extern call
+    hot: (t, m) => opts.hot?.(t >>> 0, m),  // a hot function a server compiled: its tier 2 is the server's to compile
     run: S(async (argsP, srcP, timeout) => {  // run(): fut in a child process, if the host can (opts.run)
       const args = cstr(argsP).split("\n"), file = args.pop();
       const r = await opts.run?.(args, file, srcP ? cstr(srcP) : null, timeout);
@@ -1047,6 +1067,16 @@ export async function createFut(opts) {
       const lp = ex.fut_alloc(4), full = takeBytes(ex.fut_revert_patch(lp), lp), bytes = patchEncode(patching, full, true);
       return (patching = full), bytes;
     },
+    // A server: compile a client's hot function's tier 2 (opts.hot gave it tier, the server's name for it, and which
+    // arguments were numbers) into a patch that installs it: {bytes, ok: did it compile}. Every call makes one (the
+    // client applies it among the others, in order: tierArrived); a tier this compiler doesn't have compiles nothing.
+    tierPatch(tier, numArgs) {
+      if (!patching) ex.fut_patch_record(1), (patching = startState);
+      const ok = !!ex.fut_tier_up(tier, numArgs), lp = ex.fut_alloc(4), full = takeBytes(ex.fut_patch(lp, 0), lp), bytes = patchEncode(patching, full, false);
+      return (patching = full), { bytes, ok };
+    },
+    // A client without sources: a tier patch from its server (tierPatch), installed at a safepoint, in order
+    tierArrived(bytes) { patchedMode = true, patchInbox.push({ bytes, tier: true }), poke(); },
     // A client: apply a patch from patch() and run its top level if run, as step() does: did it run? If a reload
     // fails, revert() gives the server's revertPatch(), which it applies once it has put back the data. Without
     // revert (a page following a relay's patches, which every page applies alike: web/live-patch-client.mjs) only

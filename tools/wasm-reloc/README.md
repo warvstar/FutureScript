@@ -37,8 +37,7 @@ What the program writes into those tables at run time is left out: inline cache 
 and its layout, which `rt_setf` grows for an open class. Compiled code never reads a layout (field slots come from the
 inline caches), so a patch has to add the declared fields to the client's layout, not replace it.
 
-Still off on a patched client: tier 2, which compiles while the program runs, into the image (it would need its own
-area), and the live REPL.
+Still off on a patched client: the live REPL. (Tier 2 is the server's: below.)
 
 ## Step 2: a client without sources applies the server's patches (done, for the cases below)
 
@@ -97,7 +96,8 @@ cases, and the state its property tests' sites. JavaScript modules a patch binds
 change) in the program's instance. That compiler shares the program's host, so it binds externs for real (a missing
 one is a compile error, as without split), not to stand-ins. `python3 build.py test --wasm` runs the test programs,
 hot reload tests, specs and std's tests again this way (the `split:` jobs). Not split: `fut api` and `fut map`,
-which only compile, and tier 2, which is off. `opts.compiler` puts something else in the second instance's place:
+which only compile. Tier 2 is as without split: the compiler makes a hot function's (below). `opts.compiler` puts
+something else in the second instance's place (one without `tierPatch`, and the program runs without tier 2):
 a Worker's replays the patches its build made (below).
 
 **The interpreter.** An instance that interprets (`interp`: it compiles, then runs the bodies in src/interp.cpp
@@ -132,8 +132,8 @@ each step, `fut_slots_take`), whose modules are rewritten, and whose output and 
 
 Still the server's numbers, which a client must have the same of: symbols, globals' slots, image objects'
 addresses, inline caches, type, effect and expect sites, cells and extern records. Only compiling allocates these,
-and a client doesn't compile, so a client that applied every patch has them; one that compiles too (the REPL, tier 2)
-would need them mapped like slots.
+and a client doesn't compile, so a client that applied every patch has them; one that compiles too (the REPL) would
+need them mapped like slots. Tier 2 doesn't compile on a client: its server does (below).
 
 **Extern fns.** An extern's index is the host's (fut.js binds it as the compiler asks), and its thunk's code points at
 a record (`Ext`) of it. The records and what each index names are state, in the patch. A patched client's host binds
@@ -195,8 +195,20 @@ and one on fut-run.wasm, whose modules must be fut.wasm's (not under FUT_INTERP:
 every step, and so must a third's, with a 48 MB heap where the server's is 32 MB: the image hangs from the region's
 top, and state holds its addresses as how far below the top (so the heap's size isn't in the tag's check). Worker
 bundles carry fut-run.wasm and its own startup modules (whose code calls its C++ functions); all of tests/specs the
-wasm build runs passes in shards on it (56 files, 322 tests). Tier 2 and the REPL on a client (which compile, so
-they allocate ids too) would need ids mapped, as slots are.
+wasm build runs passes in shards on it (56 files, 322 tests). The REPL on a client (which compiles, so it allocates
+ids too) would need ids mapped, as slots are.
+
+**Tier 2 is the server's.** A tier-1 body counts its calls, and at the count it hands `rt_hot` its tier: the
+compiler's record of it, by address, which code a server compiled names by the server's address. A client that has
+no such tier (fut-run.wasm, or fut.wasm applying patches) passes it to its host (`tierElsewhere`, the `hot` import,
+fut.js `opts.hot`), and the server compiles that function's tier 2 (`fut_tier_up`, fut.js `tierPatch`: a patch that
+installs it, among the others in order; the client applies it at a safepoint, `tierArrived`). The server checks the
+tier is one of its own first (a client sent it), and compiles each once. Tier 2 compiles again from the function's
+text and which arguments were numbers, nothing the run left, so the server, which never ran it, compiles what the
+client would have. Split mode, `patch-serve.mjs` (`/hot`) and the relay (`tier: true`: a page tells the relay, the
+relay the publisher, once a chain, and every page gets the patch) do this; `relay-check.mjs` and `serve-test.mjs`
+check it. (On wasm tier 2 gains 0 to 2%, V8 optimizing the module anyway: this is so a patched client runs as one
+that compiled.)
 
 ## A dev server for pages without sources
 
@@ -245,6 +257,5 @@ JavaScript module), and a syntax2 test failed.
 
 Not yet in patches:
 
-- Tier 2, which gains 0 to 2% on wasm (V8 optimizes the module), so split runs without it.
-- Native window apps, which still ship their sources and compile them at start, and the live source relay, which
-  streams source edits. (The interpreting Worker, `--interp`, compiles what it is sent, by design.)
+- Native window apps, which still ship their sources and compile them at start. (The interpreting Worker,
+  `--interp`, compiles what it is sent, by design.)

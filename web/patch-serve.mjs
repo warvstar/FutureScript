@@ -6,10 +6,12 @@
 // changed: tools/wasm-reloc), and compiles again and sends the next patch whenever a source changes. The page
 // applies each in place of a compile, and reloads as if it had compiled it. When a reload fails on the page, it asks
 // for the patch that brings back the old code (/revert). Each page has an instance of its own, as each page's
-// history (which reloads failed there) is its own.
+// history (which reloads failed there) is its own. Tier 2 is on: a function that runs hot on the page (/hot) gets
+// its tier 2 compiled here, and sent as a patch (tier: true) among the others.
 //
 //   GET /            the page             GET /patches      its patches (server-sent events: "session", then data)
 //   GET /fut.js, /fut.wasm                POST /revert?session=n   the revert patch, after its reload failed
+//                                         POST /hot?session=n&tier=t&args=m   a hot function (fut.js opts.hot)
 //   GET /app/..., /std/...: files the program reads as it runs (data, std's JavaScript modules), but no source
 import { createServer } from "node:http";
 import { readFileSync, statSync, watch } from "node:fs";
@@ -38,11 +40,12 @@ let ids = 0;
 async function open(res) {
   const id = String(++ids), errors = [];
   const fut = await createFut({
-    wasm, std: STD, noTier: true, verbose: false,
+    wasm, std: STD, verbose: false,
     read(p) { const at = local(p); try { return at && readFileSync(at); } catch { return null; } },
     write: (fd, b) => fd == 2 && errors.push(dec.decode(b)),
   });
   let queue = Promise.resolve(), first = true;
+  const asked = new Set();
   const s = {
     // one compile at a time, in order (each patch is made from the state the one before left)
     then: (f) => (queue = queue.then(f).catch((e) => process.stderr.write(`patch-serve: ${e?.stack ?? e}\n`))),
@@ -54,6 +57,11 @@ async function open(res) {
       res.write(`data: ${JSON.stringify({ bytes: Buffer.from(bytes).toString("base64"), error })}\n\n`);
     },
     revert: () => fut.revertPatch(),
+    hot(t, m) {  // (once each: its tier 2, or nothing it can compile, either way a patch)
+      if (asked.has(t) || asked.size > 100000) return;
+      asked.add(t);
+      res.write(`data: ${JSON.stringify({ bytes: Buffer.from(fut.tierPatch(t, m).bytes).toString("base64"), tier: true })}\n\n`);
+    },
   };
   sessions.set(id, s);
   res.write(`event: session\ndata: ${id}\n\n`);
@@ -80,6 +88,11 @@ createServer(async (req, res) => {
     const s = sessions.get(url.searchParams.get("session"));
     if (!s) return res.writeHead(404).end();
     return s.then(async () => res.writeHead(200, { "content-type": "application/octet-stream" }).end(Buffer.from(s.revert())));
+  }
+  if (url.pathname == "/hot" && req.method == "POST") {
+    const s = sessions.get(url.searchParams.get("session")), t = +url.searchParams.get("tier"), m = +url.searchParams.get("args");
+    if (!s || !(t >>> 0 === t) || !(m >>> 0 === m)) return res.writeHead(400).end();
+    return s.then(() => (s.hot(t, m), res.writeHead(204).end()));
   }
   if (url.pathname == "/") return res.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" }).end(page);
   const p = decodeURIComponent(url.pathname);
@@ -116,7 +129,8 @@ function read(p) {  // a file the program reads as it runs (not a source: the se
 const wasm = await WebAssembly.compileStreaming(fetch("fut.wasm"));
 let session = null, running = false;
 const fut = await createFut({
-  wasm, std: "/std", serve: true, noTier: true, verbose: false, read,
+  wasm, std: "/std", serve: true, verbose: false, read,
+  hot: (t, m) => fetch(\`/hot?session=\${session}&tier=\${t}&args=\${m}\`, { method: "POST" }),
   importModule: (p) => import(p),
   write: (fd, b) => (fd == 2 ? console.error : console.log)(dec.decode(b).replace(/\\n$/, "")),
   revertPatch: async () => new Uint8Array(await (await fetch("/revert?session=" + session, { method: "POST" })).arrayBuffer()),
@@ -126,7 +140,8 @@ const events = new EventSource("/patches");
 events.addEventListener("session", (e) => (session ? location.reload() : (session = e.data)));
 events.onmessage = (e) => {
   const m = JSON.parse(e.data);
-  fut.patchArrived(Uint8Array.from(atob(m.bytes), (c) => c.charCodeAt(0)), m.error);
+  const b = Uint8Array.from(atob(m.bytes), (c) => c.charCodeAt(0));
+  m.tier ? fut.tierArrived(b) : fut.patchArrived(b, m.error);
   if (!running) (running = true), fut.run(null, true);
 };
 </script>

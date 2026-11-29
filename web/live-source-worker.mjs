@@ -6,7 +6,9 @@ import { apply } from "./source-delta.mjs";
 // numbered from 0, each a delta of the one before (tools/wasm-reloc), which the relay keeps, and /live/patches sends:
 // where the chain is ({chain, seq}), then every patch in it, then each new one. A page that has no compiler
 // (fut-run.wasm, web/live-patch-client.mjs) applies them all, in order. A publisher starts a new chain (seq 0) when
-// it starts, or when the chain has grown long; the relay then drops the old one.
+// it starts, or when the chain has grown long; the relay then drops the old one. With tier 2 on, a page says which
+// functions run hot ({hot: [tier, numArgs]}, once each: the relay passes each on once a chain); the publisher
+// compiles each one's tier 2 into the chain's next patch (tier: true), so every page runs the same code.
 export function liveSourceService(config) {
   const subscriberTag = config.subscriberTag ?? "subscriber";
   const publicRelay = env => env[config.namespace].getByName(config.name, config.locationHint ? { locationHint: config.locationHint } : {});
@@ -18,6 +20,8 @@ export function liveSourceService(config) {
       this.sql = ctx.storage.sql;
       this.sql.exec("CREATE TABLE IF NOT EXISTS source(path TEXT PRIMARY KEY, text TEXT NOT NULL)");
       this.sql.exec("CREATE TABLE IF NOT EXISTS patch(seq INTEGER PRIMARY KEY, bytes TEXT NOT NULL)");  // (base64)
+      for (const c of ["tier INTEGER NOT NULL DEFAULT 0", "error TEXT NOT NULL DEFAULT ''"]) try { this.sql.exec("ALTER TABLE patch ADD COLUMN " + c); } catch {}  // (a relay made before them)
+      this.hot = new Set();  // the hot functions passed on to the publisher, this chain
       this.chain = ctx.storage.kv.get("chain") ?? null, this.seq = ctx.storage.kv.get("seq") ?? -1;
       ctx.blockConcurrencyWhile(async () => {
         this.revision = ctx.storage.kv.get("revision");
@@ -47,9 +51,9 @@ export function liveSourceService(config) {
     }
 
     // A patch of the chain (fut: {chain, seq, bytes}), in the transaction that commits its save
-    persistPatch({ chain, seq, bytes }) {
-      if (chain !== this.chain) this.sql.exec("DELETE FROM patch"), this.ctx.storage.kv.put("chain", chain);
-      this.sql.exec("INSERT OR REPLACE INTO patch VALUES (?, ?)", seq, bytes);
+    persistPatch({ chain, seq, bytes, tier, error }) {
+      if (chain !== this.chain) this.sql.exec("DELETE FROM patch"), this.ctx.storage.kv.put("chain", chain), this.hot.clear();
+      this.sql.exec("INSERT OR REPLACE INTO patch (seq, bytes, tier, error) VALUES (?, ?, ?, ?)", seq, bytes, tier ? 1 : 0, typeof error === "string" ? error.slice(0, 4000) : "");
       this.ctx.storage.kv.put("seq", seq);
       this.chain = chain, this.seq = seq;
     }
@@ -74,7 +78,8 @@ export function liveSourceService(config) {
       if (path === "/live/patches") {
         this.ctx.acceptWebSocket(server, ["patches"]);
         server.send(JSON.stringify({ revision: this.revision, fut: where }));
-        for (const [seq, bytes] of this.sql.exec("SELECT seq,bytes FROM patch ORDER BY seq").raw()) server.send(JSON.stringify({ fut: { chain: this.chain, seq, bytes } }));
+        for (const [seq, bytes, tier, error] of this.sql.exec("SELECT seq,bytes,tier,error FROM patch ORDER BY seq").raw())
+          server.send(JSON.stringify({ fut: { chain: this.chain, seq, bytes, ...(tier ? { tier: true } : {}), ...(error ? { error } : {}) } }));
         return new Response(null, { status: 101, webSocket: client });
       }
       this.ctx.acceptWebSocket(server, [path === "/live/publish" ? "publisher" : subscriberTag]);
@@ -84,6 +89,15 @@ export function liveSourceService(config) {
 
     webSocketMessage(ws, message) {
       if (this.previous) return ws.close(1012, "Relay moved");
+      if (this.ctx.getTags(ws).includes("patches") && typeof message === "string" && message.length < 200) {  // a page's hot function
+        const { hot, chain } = JSON.parse(message);
+        if (!Array.isArray(hot) || hot.length !== 2 || !hot.every((n) => Number.isInteger(n) && n >= 0 && n < 2 ** 32)) return ws.close(1008, "Invalid hot function");
+        const key = hot.join(" ");
+        if (chain !== this.chain || this.hot.has(key) || this.hot.size >= 100000) return;
+        this.hot.add(key);
+        for (const p of this.ctx.getWebSockets("publisher")) try { p.send(JSON.stringify({ hot, chain })); } catch {}
+        return;
+      }
       if (!this.ctx.getTags(ws).includes("publisher")) return ws.close(1008, "Read only");
       if (typeof message !== "string" || message.length > 1_000_000) return ws.close(1009, "Invalid update");
       const { base, patch, revision = crypto.randomUUID(), fut } = JSON.parse(message);
