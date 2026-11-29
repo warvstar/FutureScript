@@ -106,14 +106,17 @@ What exists:
   register copy's region by its blocks' predecessors, not by the order. sieve's loop: 42 -> 35 ms; the bench's
   kernel (OSR, no tier-1 feedback for the loop after the first) 70 -> 63.
 - A check folded into a jump drops its operands (they kept values alive).
-- **Push ends carried** (`Passes::pushEnds`, arm64, `FUT_OPT_NOPUSHEND=1`): a loop whose one push (to a checked
+- **Push ends carried** (`Passes::pushEnds`, `FUT_OPT_NOPUSHEND=1` on arm64): a loop whose one push (to a checked
   list, bytes first, made every time round) is its only effect besides stores loads the bytes' end once before
   the loop (`LISTEND`, 0 for no bytes) and carries it in a phi: each push compares it with the capacity, stores
   the byte and the new end, with no reload. A full list, or one a store made values (its bytes freed: capacity 0),
   goes out of line and reads the end again (`tests/opt_push_end.fut`). Such a push runs no code, so the
   transaction check and a check's header facts hold across it and go out of the loop (`Loop::runs`; only lists'
   lengths and bases are forgotten), and an `H_NUMCHK` result (a range's end) is a proven number, so the loop's
-  bound goes out too and its counter is raw. sieve's fill: 25 -> 7 ms.
+  bound goes out too and its counter is raw. sieve's fill: 25 -> 7 ms. On wasm (where a back-edge's `REENTER` either
+  goes on untouched or leaves the frame) a checked push skips the list and transaction checks, takes the bytes
+  first when told to, and is a rare safepoint: what lives across it is stored for the collector only on its call.
+  fill: 27 -> 13 ms.
 - **`x.push(v)`** takes tier 1's call site for it (tier 1 records the push's method call; skipping it had cut off
   method-inlining feedback after any push). Where that cache saw only untyped lists, the list's kind and the
   transaction state are guards (the kind goes out of loops) and the append is inline, to the bytes first when v is

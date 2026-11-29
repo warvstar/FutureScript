@@ -22,7 +22,7 @@ using namespace wa;
 struct LowerWasm : Passes {
   Code k;
   int line = 0;
-  explicit LowerWasm(ir::Func& fn) : Passes(fn) { numSlots = true; }
+  explicit LowerWasm(ir::Func& fn) : Passes(fn) { numSlots = true, carryEnds = true; }
   enum : uint8_t { RETURN_ = 0x0f, DROP = 0x1a, BR_TABLE = 0x0e, F64_SQRT = 0x9f, THROW = 0x08, I32_MUL = 0x6c };
   enum { NOHINT = -1, UNLIKELY = 0, LIKELY = 1 };
 
@@ -210,7 +210,11 @@ struct LowerWasm : Passes {
       default: return false;
     }
   }
-  static bool rare(const Ins& i) { return i.op == ir::POLL || i.op == ir::FUEL || i.op == ir::REENTER || (i.op == ir::BRANCH && i.sub == ir::C_POLL); }
+  // (a checked list's push: the collector runs only in its out-of-line call)
+  static bool rare(const Ins& i) {
+    return i.op == ir::POLL || i.op == ir::FUEL || i.op == ir::REENTER || (i.op == ir::BRANCH && i.sub == ir::C_POLL) ||
+           (i.op == ir::LISTPUSH && (i.flags & 1));
+  }
   std::map<int, u32> reL;  // each REENTER's counter
   std::vector<char> spillDef, needSlot;
   std::vector<int> slot;
@@ -466,31 +470,65 @@ struct LowerWasm : Passes {
     if (store) get(R0 + 2);
     callH(store ? H_SETI : H_GETI), set(R0), close();
   }
-  void listPush(Ins& i) {  // a.push(b): inline into an untyped list with room, outside a transaction; else the method
+  // a.push(b): inline into an untyped list with room, outside a transaction; else the method. Checked (flags 1): the
+  // list and the transaction state are known. The bytes' way first with sub 1 (b is true or false).
+  void listPush(Ins& i, int v) {
+    bool chk = i.flags & 1;
+    int c = R(i.b);
+    bool isBool = isConst(c) && ((V)f.ins[c].k == TRUE_ || (V)f.ins[c].k == FALSE_);
     push(i.a, I64), set(R0 + 1), push(i.b, I64), set(R0);
     open(BLOCK), open(BLOCK);  // $done, $miss
-    isPtr(R0 + 1, false), brA(BR_IF, nest(), UNLIKELY);
-    addr(R0 + 1), mem(I32_LOAD16_U, 1, 0), i32c((int)K::List), op(I32_NE), brA(BR_IF, nest(), UNLIKELY);
-    vmb(), mem(I32_LOAD, 2, vo(&vm->txn)), brA(BR_IF, nest(), UNLIKELY);
+    if (!chk) {
+      isPtr(R0 + 1, false), brA(BR_IF, nest(), UNLIKELY);
+      addr(R0 + 1), mem(I32_LOAD16_U, 1, 0), i32c((int)K::List), op(I32_NE), brA(BR_IF, nest(), UNLIKELY);
+      vmb(), mem(I32_LOAD, 2, vo(&vm->txn)), brA(BR_IF, nest(), UNLIKELY);
+    }
     int done = nest() - 1, miss = nest();
-    open(BLOCK);  // $full (or a list of bytes: as gen_wasm.h's)
-    addr(R0 + 1), mem(I32_LOAD, 2, LIST_V + 4), set(T);
-    get(T), addr(R0 + 1), mem(I32_LOAD, 2, LIST_V + 8), op(I32_GE_U), brA(BR_IF, nest());
-    if (vecCount) addr(R0 + 1), mem(I32_LOAD, 2, LIST_V), get(T), i32c(3), op(I32_SHL), op(I32_ADD);
-    else get(T);
-    get(R0), mem(I64_STORE, 3, 0);
-    addr(R0 + 1), get(T), i32c(vecCount ? 1 : 8), op(I32_ADD), mem(I32_STORE, 2, LIST_V + 4), get(R0 + 1), set(R0);
-    brA(BR, done), close();
-    addr(R0 + 1), mem(I32_LOAD, 2, LIST_B + 4), set(T);
-    get(T), addr(R0 + 1), mem(I32_LOAD, 2, LIST_B + 8), op(I32_GE_U), brA(BR_IF, miss, UNLIKELY);
-    get(R0), i64c((int64_t)FALSE_), op(I64_SUB), i64c(2), op(I64_LT_U), op(I32_EQZ), brA(BR_IF, miss, UNLIKELY);
-    if (vecCount) addr(R0 + 1), mem(I32_LOAD, 2, LIST_B), get(T), op(I32_ADD);
-    else get(T);
-    get(R0), op(I32_WRAP), i32c((int32_t)(u32)FALSE_), op(I32_SUB), mem(I32_STORE8, 0, 0);
-    addr(R0 + 1), get(T), i32c(1), op(I32_ADD), mem(I32_STORE, 2, LIST_B + 4), get(R0 + 1), set(R0);
-    brA(BR, done), close();
+    auto values = [&](int fail, int h) {
+      addr(R0 + 1), mem(I32_LOAD, 2, LIST_V + 4), set(T);
+      get(T), addr(R0 + 1), mem(I32_LOAD, 2, LIST_V + 8), op(I32_GE_U), brA(BR_IF, fail, h);
+      if (vecCount) addr(R0 + 1), mem(I32_LOAD, 2, LIST_V), get(T), i32c(3), op(I32_SHL), op(I32_ADD);
+      else get(T);
+      get(R0), mem(I64_STORE, 3, 0);
+      addr(R0 + 1), get(T), i32c(vecCount ? 1 : 8), op(I32_ADD), mem(I32_STORE, 2, LIST_V + 4), get(R0 + 1), set(R0);
+      brA(BR, done);
+    };
+    auto bytes = [&](int fail, int h) {
+      addr(R0 + 1), mem(I32_LOAD, 2, LIST_B + 4), set(T);
+      get(T), addr(R0 + 1), mem(I32_LOAD, 2, LIST_B + 8), op(I32_GE_U), brA(BR_IF, fail, h);
+      if (!isBool) get(R0), i64c((int64_t)FALSE_), op(I64_SUB), i64c(2), op(I64_LT_U), op(I32_EQZ), brA(BR_IF, fail, h);
+      if (vecCount) addr(R0 + 1), mem(I32_LOAD, 2, LIST_B), get(T), op(I32_ADD);
+      else get(T);
+      get(R0), op(I32_WRAP), i32c((int32_t)(u32)FALSE_), op(I32_SUB), mem(I32_STORE8, 0, 0);
+      addr(R0 + 1), get(T), i32c(1), op(I32_ADD), mem(I32_STORE, 2, LIST_B + 4), get(R0 + 1), set(R0);
+      brA(BR, done);
+    };
+    open(BLOCK);  // $second
+    if (i.sub) bytes(nest(), UNLIKELY); else values(nest(), NOHINT);
+    close();
+    if (i.sub) values(miss, NOHINT); else bytes(miss, UNLIKELY);
+    close();
+    if (chk) rareStores(v);
     get(FP), get(R0 + 1), mem(I64_STORE, 3, 0), get(FP), get(R0), mem(I64_STORE, 3, 8);
     callWindow(1, S_push, false, i.ic, 0), set(R0), close();
+  }
+  // A push whose bytes' end is carried (Passes::pushEnds): args[0] the end (as LIST_B + 4 holds it: a count with
+  // vecCount, else the address), v the new one. A full list, or one with no bytes (no room), takes the push above,
+  // then reads the end again.
+  void pushEnd(Ins& i, int v) {
+    int e = R(i.args[0]), c = R(i.b);
+    push(i.a, I32), set(T);
+    open(BLOCK), open(BLOCK);  // $done, $full
+    push(e, I32), get(T), mem(I32_LOAD, 2, LIST_B + 8), op(I32_GE_U), brA(BR_IF, nest(), UNLIKELY);
+    if (vecCount) get(T), mem(I32_LOAD, 2, LIST_B), push(e, I32), op(I32_ADD);
+    else push(e, I32);
+    i32c(isConst(c) && (V)f.ins[c].k == TRUE_ ? 1 : 0), mem(I32_STORE8, 0, 0);
+    get(T), push(e, I32), i32c(1), op(I32_ADD), mem(I32_STORE, 2, LIST_B + 4);
+    push(e, I64), i64c(1), op(I64_ADD), def(v);
+    brA(BR, nest() - 1), close();
+    listPush(i, v);
+    push(i.a, I32), mem(I32_LOAD, 2, LIST_B + 4), op(I64_EXTEND_U), def(v);
+    close();
   }
   // ---- operators ----
   void fast(int o) {  // R0 op R1, two numbers, as a value
@@ -590,7 +628,18 @@ struct LowerWasm : Passes {
       }
       case ir::FIELD: field(i), get(R0); return def(v);
       case ir::INDEX: index(i), get(R0); return def(v);
-      case ir::LISTPUSH: listPush(i), get(R0); return def(v);
+      case ir::LISTPUSH:
+        if (!i.args.empty()) return pushEnd(i, v);
+        listPush(i, v), get(R0);
+        return def(v);
+      case ir::LISTEND:  // a list's bytes' end (as LIST_B + 4 holds it), or 0
+        push(i.a, I64), set(R0);
+        isPtr(R0, true), open(IF, I64);
+        addr(R0), mem(I32_LOAD16_U, 1, 0), i32c((int)K::List), op(I32_EQ), open(IF, I64);
+        addr(R0), mem(I32_LOAD, 2, LIST_B + 4), op(I64_EXTEND_U);
+        op(ELSE), i64c(0), close();
+        op(ELSE), i64c(0), close();
+        return def(v);
       case ir::TYPECHK:
         if (i.flags & 1) push(i.a, I64), isNumTop(), op(I32_EQZ), open(IF, VOID, UNLIKELY);
         push(i.a, I64), i64c(i.k), i64c(i.k2), callH(H_TYPECHK), op(DROP);

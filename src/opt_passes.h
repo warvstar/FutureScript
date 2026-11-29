@@ -675,7 +675,8 @@ struct Passes {
           if (f.fwd[v] >= 0) continue;
           Ins& i = f.ins[v];
           if (i.op == ir::LISTPUSH) { ok = ok && push < 0, push = v; continue; }
-          bool fine = pure(i) || i.op == ir::SETELEM || i.op == ir::SETSLOT || i.op == ir::GSTORE || i.op == ir::JMP ||
+          // (REENTER: wasm's way into OSR code goes on here untouched, or leaves the frame)
+          bool fine = pure(i) || i.op == ir::SETELEM || i.op == ir::SETSLOT || i.op == ir::GSTORE || i.op == ir::JMP || i.op == ir::REENTER ||
                       (i.op == ir::BRANCH && (i.sub != ir::C_CMP || i.flags == 3));
           if (!fine) { ok = false; break; }
         }
