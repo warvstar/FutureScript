@@ -18,7 +18,7 @@ struct Gen : CState {
   // pass 2 at the tick just before the call (the caller's locations as they were there), which makes the call. A
   // reload may change the callee, so after an inlined callee that called something pass 1 checks the poll epoch,
   // and a change resumes pass 2 there. ----
-  struct Inl { std::string name; std::vector<int> args, rets; int tag, off; bool speculate; size_t fieldN, indexN; int result = 0; };
+  struct Inl { std::string name; std::vector<int> args, rets; int tag, off; bool speculate; size_t fieldN, indexN, callN; int result = 0; };
   bool inlEffect = false;  // since the outermost inlined call began: something a resume before it would do again
   std::vector<Inl> inls;                 // the inlined calls being compiled, outermost first
   std::vector<InlineSite> inlSites;      // every one this pass, for stack traces (Code::inl)
@@ -39,14 +39,14 @@ struct Gen : CState {
   void inlineBegin(const std::string& nm, const std::string& file, std::vector<int> args) {
     inlSites.push_back({nm, file, line()});
     if (inls.empty()) inlEffect = false;
-    inls.push_back({nm, std::move(args), {}, int(inlSites.size()) << INL_SHIFT, fn.varOff, speculate, fieldN, indexN});
-    fn.varOff = int(inls.size()) * ir::Func::INL_VARS, fieldN = indexN = 0;
+    inls.push_back({nm, std::move(args), {}, int(inlSites.size()) << INL_SHIFT, fn.varOff, speculate, fieldN, indexN, callN});
+    fn.varOff = int(inls.size()) * ir::Func::INL_VARS, fieldN = indexN = callN = 0;
     if (std::find(inlinedNames.begin(), inlinedNames.end(), nm) == inlinedNames.end()) inlinedNames.push_back(nm);
   }
   void inlineEnd() {  // (finish() joined its returns, the result in x0)
     Inl i = std::move(inls.back());
     inls.pop_back();
-    fn.varOff = i.off, speculate = i.speculate && (inls.empty() || !inlEffect), fieldN = i.fieldN, indexN = i.indexN;
+    fn.varOff = i.off, speculate = i.speculate && (inls.empty() || !inlEffect), fieldN = i.fieldN, indexN = i.indexN, callN = i.callN;
     wr(0, i.result);
   }
   void afterCall(bool ran = true) {  // a resume point; pass 1 goes on only if no poll ran code meanwhile (a reload: see above)
@@ -116,12 +116,12 @@ struct Gen : CState {
   void beginFun() {
     if (F->inl) return void(rets.swap(inls.back().rets));  // (its returns join at its end: finish())
     if (pass == 2 && !generic) {  // the generic copy: from a block nothing reaches but its guards
-      generic = true, rets.clear(), window = -1, seq = 0, fieldN = 0, indexN = 0, tryN = 0, tryOrd.clear(), tryLimits.clear(), fn.tryLimit = 0;
+      generic = true, rets.clear(), window = -1, seq = 0, fieldN = 0, indexN = 0, callN = 0, tryN = 0, tryOrd.clear(), tryLimits.clear(), fn.tryLimit = 0;
       fn.coldBlocks = true, fn.cur = fn.newBlock(true, false);
       return;
     }
     if (building) no("a nested function");
-    fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear(), fieldN = 0, specStores = false, indexN = 0, pollFails.clear(), entryFails.clear();
+    fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear(), fieldN = 0, specStores = false, indexN = 0, callN = 0, pollFails.clear(), entryFails.clear();
     inls.clear(), inlSites.clear(), inlinedNames.clear();
     tryN = 0, tryOrd.clear(), tryLimits.clear();
     if (osrLoop >= 0)  // OSR: the entry waits for that loop (loopBegin); the code before it runs in tier 1, not here
@@ -381,7 +381,25 @@ struct Gen : CState {
     for (int i = 0; i < n; i++) out.push_back(fn.read(1000 + base + i));
     return out;
   }
+  // Method calls: the index into tier 1's (Fun::callSites); a site whose cache holds one class's method, which a
+  // check of the receiver's header makes this call's (compile.cpp inlineMethod).
+  size_t callN = 0;
+  const IC* methodSite(int sym) {
+    if (pass != 1 || !speculate || !callFeedback || callN >= callFeedback->size()) return nullptr;
+    const FieldSite& s = (*callFeedback)[callN];
+    if (s.sym != sym) return callFeedback = nullptr, nullptr;  // (the parses differ: no more feedback)
+    const IC& c = vm->ics[s.ic];
+    if (!s.ic || (c.key & 0xffff) != (uint64_t)K::Inst || (c.key >> 16 & 0xffff) == 0xffff || !c.val) return nullptr;
+    return &c;
+  }
+  void methodSiteTaken() { callN++; }
+  void guardHeader(int o, uint64_t hdr) {
+    fn.line = line();
+    int h = add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)hdr});
+    targets[seq - 1].push_back(fn.branch({.sub = ir::C_HDR, .a = o, .b = h}));
+  }
   void callWindow(int base, int n, int sym, bool super) {
+    if (sym && !super) callN++;
     fn.line = line();
     ir::Ins c{.op = ir::CALLW, .flags = (uint8_t)super, .k = sym, .args = slots(base, n + 1)};
     if (sym && !super) c.ic = cache();

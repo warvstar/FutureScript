@@ -435,6 +435,20 @@ def hot_inlined(exe):
     return ok, f"stdout: {out!r}\n  stderr: {err!r}"
 
 
+def hot_inlined_method(exe):
+    """A method the optimizing tier inlined (its receiver's class checked) changes: the running loop sees the new body."""
+    prog = ("class P {{\n  fn init(k) {{ self.k = k }}\n  fn val(x) {{ return x * 0 + self.k + {k} }}\n}}\n"
+            "fn main() {{ var last = 0  var p = P(0)\n"
+            "  while true {{ var v = 0\n"
+            "    for i in 0..2000 {{ v = p.val(i) + p.val(i + 1) }}\n"
+            "    if v != last {{ print(v) last = v }}\n"
+            "    if v == 14 {{ return }}\n"
+            "    sleep(0.01) }} }}\n")
+    out, err = live(exe, {"m.fut": prog.format(k=1)}, [("m.fut", prog.format(k=7))])
+    ok = out.split() == ["2", "14"]
+    return ok, f"stdout: {out!r}\n  stderr: {err!r}"
+
+
 def hot_invariant(exe):
     """A class gains an invariant while its methods run optimized: the next outside call that breaks it raises."""
     prog = ("class Acct {{\n  var n = 0\n{inv}  fn take() {{ self.n -= 1  return self.n }}\n}}\n"
@@ -555,6 +569,7 @@ HOT_TESTS = [("new collection fields on existing instances", hot_collection_noti
              ("a changed result type recompiles callers", hot_result_type),
              ("a function inlined into running optimized code changes", hot_inlined),
              ("a class with optimized methods gains an invariant", hot_invariant),
+             ("a method inlined into running optimized code changes", hot_inlined_method),
              ("a var's type, from the REPL and changed", hot_var_type),
              ("a failed reload rolls back", hot_reload_rollback),
              ("imports, no-op, hook, stale arity", hot_imports_stale_hook),

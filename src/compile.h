@@ -261,6 +261,7 @@ struct Fun {  // per-function emission state
   std::vector<int> rets;  // `b` to the shared epilogue
   std::vector<FieldSite> fieldSites;  // tier 1: its field accesses, in order (the optimizing tier reads their caches)
   std::vector<int> indexSites;        // tier 1: its indexing, in order: each one's cache (zeroed: not always a list)
+  std::vector<FieldSite> callSites;   // tier 1: its method calls (not super's), in order, and their caches
   std::vector<uint64_t> loopSigs;     // each loop's (Loop::ord) homes at its top: an OSR compile checks it puts them where tier 1 did
   std::vector<std::pair<u32, int>> pollSites;  // tier 1: (where a back-edge's safepoint call returns, its loop's ord)
   std::vector<LambdaSite> lambdaSites;          // tier 1: the lambdas made directly in it, in order (positions: pointers)
@@ -351,6 +352,7 @@ struct CState {
   int firstIC = -1, lastIC = 0;
   const std::vector<FieldSite>* fieldFeedback = nullptr;  // tiering: what tier 1's field caches saw (gen_ir.h)
   const std::vector<int>* indexFeedback = nullptr;
+  const std::vector<FieldSite>* callFeedback = nullptr;  // tiering: what tier 1's method call caches saw
   const std::vector<LambdaSite>* lambdaFeedback = nullptr;  // tiering: tier 1's lambdas in the function (lambda())
   size_t lambdaN = 0;
   int cache(bool store = false) {

@@ -48,6 +48,11 @@ What exists:
   carries the inline site (`(site + 1) << INL_SHIFT`, `Code::inl`), which the stack walk expands
   (`tests/opt_inline.fut`, `tests/opt_inline_trace.fut`, the reload test "a function inlined into running optimized
   code changes"). A callee whose inlining fails to compile is called instead on the next try.
+- **Method inlining.** Tier 1 records each method call's cache (`Fun::callSites`, in parse order, like field
+  accesses). Where it saw one class and that class's method is inlinable (methods qualify as functions do, less
+  invariant-checking ones and `init`), pass 1 checks the receiver's header (`C_HDR`, resuming pass 2 before the call)
+  and inlines the method with self the receiver; the check then makes the receiver's field reads inside it plain
+  slot loads. The reload test "a method inlined into running optimized code changes" covers retiring it.
 - **Speculation without frame states.** Pass 1 compiles the function with guards; if it placed any, the function is
   parsed again into the same IR as pass 2, generically and cold. A guard that fails jumps into pass 2 at the same
   generator call (its "tick"), and SSA construction carries every location's value across that edge, so nothing
@@ -321,9 +326,9 @@ Each phase lands on its own and keeps every suite passing on native, wasm and de
      under `--opt-all`.
    - Done without multi-frame deoptimization: a guard in inlined code resumes before the outermost inlined call,
      which is sound while the inlined code has had no side effect (after one it is generic). Resuming inside a callee
-     (its tier-1 frame built on resume) is what remains, and with it inlining callees that loop. Methods (calls
-     through an inline cache) are not inlined yet. On a loop of small calls (`sqrt(sq(x) + sq(y))`, a lerp, a dot
-     product of two instances' fields), inlining took 47 ms to 9.7 ms.
+     (its tier-1 frame built on resume) is what remains, and with it inlining callees that loop. On a loop of
+     small calls (`sqrt(sq(x) + sq(y))`, a lerp, a dot product of two instances' fields), inlining took 47 ms to
+     9.7 ms; on one of monomorphic method calls (`p.dot(q) + q.len2()`), 235 ms to 6 ms.
 4. **Integer representation and bounds-check elimination.**
    - Exit: sieve within 2x of C. Measured since: this is the wrong lever for sieve. Its loop is bound by memory, and
      fut's list holds 8-byte values where C's holds bytes: clang -O2 on the same loop over 8-byte NaN-boxed

@@ -541,6 +541,7 @@ struct Gen : CState {
     int have = -1;
     if (sym && !super) {  // method call: inline cache on the receiver's class id
       u32 lo = icAt(4);
+      F->callSites.push_back({sym, lastIC, false});
       ld(0, base), isObject(miss);
       E(ldrw(10, 9, 4)), E(ldrw(11, 4, lo + 4)), E(cmpw(10, 11)), miss.push_back(E(bcond(NE)));
       E(ldr(9, 4, lo + 8)), have = E(B);

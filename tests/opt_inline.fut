@@ -53,3 +53,21 @@ fn useBoth(o, n) { var s = 0  for i in 0..n { s += twice(o) + countThen(o) } ret
 var q = Q(3)
 for k in 0..1100 { useBoth(q, 3) }
 print(useBoth(R(0, 5), 2), hits) // expect: 40 3302
+// methods: where tier 1's cache saw one class, its method is inlined behind a check of the receiver's header
+class Vec {
+  fn init(x, y) { self.x = x  self.y = y }
+  fn dot(o) { return self.x * o.x + self.y * o.y }
+  fn len2() { return self.dot(self) }
+  fn bump() { self.x += 1  return self.x }
+}
+class Zero: Vec { override fn dot(o) { return 0 } }
+fn vk(n) { var s = 0  var p = Vec(1, 2)  var q = Vec(3, 4)  for i in 0..n { s += p.dot(q) + q.len2() } return s }
+for k in 0..1100 { vk(3) }
+print(vk(1000)) // expect: 36000
+fn mixed(a, b) { return a.dot(b) }
+for i in 0..1100 { mixed(Vec(1, 1), Vec(2, 2)) }
+print(mixed(Zero(1, 1), Vec(2, 2)), mixed(Vec(1, 1), Vec(2, 2)), mixed({dot: fn(o) { return 9 }}, 0)) // expect: 0 4 9
+fn bumps(v, n) { var s = 0  for i in 0..n { s += v.bump() } return s }
+var bv = Vec(0, 0)
+for i in 0..1100 { bumps(bv, 2) }
+print(bv.x, bumps(Zero(0, 0), 3)) // expect: 2200 6
