@@ -630,6 +630,10 @@ struct Compiler : Gen, Namespaces {
     for (auto& a : alts) d.alts.push_back(a.code), key += "," + codeKey(a.code), text += (text.empty() ? "" : " | ") + a.text;
     return {typeIntern(key, d), text};
   }
+  static bool gpuWrapper(const std::string& n) {
+    for (const char* w : {"uniform", "storage", "linear", "flat", "perspective", "centroid", "sample", "invariant"}) if (n == w) return true;
+    return false;
+  }
   void closeAngle() {  // the '>' ending list<...> or map<...>; in list<list<num>>, '>>' is two of them
     if (at(T_SHR)) cur.t = '>', cur.p++;
     else expect('>');
@@ -702,8 +706,8 @@ struct Compiler : Gen, Namespaces {
         closeAngle();
         d.k = list ? 'L' : 'M', d.key = b.code ? a.code : TY_ANY, d.elem = b.code ? b.code : a.code;
         ty.code = typeIntern(std::string(list ? "L" : "M") + codeKey(d.key) + "," + codeKey(d.elem), d);
-      } else if (!ty.code && (symName(prev.sym) == "uniform" || symName(prev.sym) == "storage") && at('<') && !cur.nl && !findGlobal(prev.sym)) {
-        next();  // uniform<T>, storage<T>: a gpu group's resource, on the CPU its value (a T)
+      } else if (!ty.code && gpuWrapper(symName(prev.sym)) && at('<') && !cur.nl && !findGlobal(prev.sym)) {
+        next();  // uniform<T>, storage<T>: a gpu group's resource; linear<T> ...: how a value passes between stages; on the CPU a T
         ty.code = type().code;
         closeAngle();
       } else if (!ty.code) {

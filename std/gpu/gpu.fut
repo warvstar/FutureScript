@@ -310,7 +310,8 @@ pub class Gpu {
   //  bind: [buffers, in binding order], draw: "triangles" | "points" | "lines" | "strip" | "linestrip",
   //  depth: true (test z from 0 to 1), blend: true (source-over, straight alpha)}; or vertex: a gpu vertex fn and
   //  fragment: a gpu fragment fn, whose WGSL comes along (after shader's, if given), and groups: a g.group for each
-  //  group they take (the vertex fn's, then the fragment fn's others)
+  //  group they take (the vertex fn's, then the fragment fn's others); a vertex fn taking a struct of numbers and
+  //  vectors gets each vertex's from the buffer draw() is given, packed tight in its fields' order
   fn render(o: map): Pipeline {
     var tops = {triangles: 0, points: 1, lines: 2, strip: 3, linestrip: 4}
     var top = o.draw || "triangles"
@@ -330,6 +331,11 @@ pub class Gpu {
       src = (o.shader || "") + both.wgsl
       vs = v.main
       fs = f.main
+      if v.attributes.len() > 0 {  // its vertex's values: a vertex buffer of their formats, packed tight
+        var want = v.attributes.join(" ")
+        if o.layout != nil && attrs != want { throw "gpu render pipeline: {v.name}'s vertex is {want}, and layout's is {attrs}" }
+        attrs = want
+      } else if o.layout != nil { throw "gpu render pipeline: {v.name} takes no vertex buffer (a struct of its vertex's values), and layout is one" }
       layouts = self.layoutsOf(p, both.groups)
       p.groups = o.groups
     }

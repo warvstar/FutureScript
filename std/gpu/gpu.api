@@ -54,7 +54,8 @@ pub class Gpu {
   //  bind: [buffers, in binding order], draw: "triangles" | "points" | "lines" | "strip" | "linestrip",
   //  depth: true (test z from 0 to 1), blend: true (source-over, straight alpha)}; or vertex: a gpu vertex fn and
   //  fragment: a gpu fragment fn, whose WGSL comes along (after shader's, if given), and groups: a g.group for each
-  //  group they take (the vertex fn's, then the fragment fn's others)
+  //  group they take (the vertex fn's, then the fragment fn's others); a vertex fn taking a struct of numbers and
+  //  vectors gets each vertex's from the buffer draw() is given, packed tight in its fields' order
   fn render(o: map): Pipeline
   // run a compute pipeline over n items: ceil(n / size) workgroups
   fn run(p: Pipeline, n: num)

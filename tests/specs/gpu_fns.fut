@@ -391,13 +391,41 @@ test "entry points: stages, their built-ins and what passes between them" {
   var bad = fn(src) { return compileErr("type V = \{position: vec4f, h: num}\n" + src) }
   expect bad("gpu vertex fn f(v: VertexIn): V \{ if v.index > 0 \{ discard } return \{position: vec4f(0), h: 0} }").has("discard is a fragment's: this is a gpu vertex fn")
   expect bad("gpu fragment fn f(o: V): vec4f \{ return o.position }").has("read FragmentIn's coord")
-  expect bad("gpu vertex fn f(i: u32): V \{ return \{position: vec4f(0), h: 0} }").has("a gpu vertex fn takes VertexIn and groups of resources, not i: u32")
+  expect bad("gpu vertex fn f(i: u32): V \{ return \{position: vec4f(0), h: 0} }").has("a gpu vertex fn takes VertexIn, a struct of its vertex's values, and groups of resources, not i: u32")
   expect bad("gpu vertex fn f(v: VertexIn): vec4f \{ return vec4f(0) }").has("returns a struct with position: vec4f")
   expect bad("type B = \{position: vec4f, on: bool}\ngpu vertex fn f(v: VertexIn): B \{ return \{position: vec4f(0), on: true} }").has("on is a bool (make it a u32)")
   expect bad("gpu fragment fn f(o: V): num \{ return 1 }").has("returns its pixel's color, a vec4f")
   expect bad("gpu compute(64) fn f(c: ComputeIn): num \{ return 1 }").has("returns nothing")
   expect bad("gpu compute fn f(c: ComputeIn) \{ }").has("says its workgroup's size: gpu compute(64) fn")
   expect bad("gpu compute(0) fn f(c: ComputeIn) \{ }").has("each 1 to 1024")
+}
+
+// A vertex's values from a vertex buffer: a vertex fn's struct of numbers and vectors. How a value passes between
+// stages: linear<T>, flat<T>, centroid<T>, sample<T> and invariant<vec4f> (position's), on the CPU a T.
+type Corner = {at: vec2f, shade: vec3f, id: u32}
+type Lit = {position: invariant<vec4f>, shade: linear<vec3f>, edge: linear<centroid<num>>, near: sample<num>, id: u32, k: flat<num>}
+gpu vertex fn cornerVs(c: Corner, v: VertexIn): Lit {
+  return {position: vec4f(c.at, 0, 1), shade: c.shade, edge: c.at.x, near: 1, id: c.id + v.instance, k: 2}
+}
+gpu fragment fn litFs(l: Lit): vec4f { return vec4f(l.shade * l.edge, l.k) }
+
+test "vertex buffers and interpolation: a vertex fn's struct of values, and how they pass between stages" {
+  var l: Lit = cornerVs({at: vec2f(0.5, 1), shade: vec3f(1, 0, 0), id: 3}, {index: 0, instance: 2})
+  expect l.id == 5 && l.edge == 0.5 && litFs(l) == vec4f(0.5, 0, 0, 2)
+  var w = wgsl([cornerVs, litFs])
+  expect w.wgsl.has("struct Lit_io \{\n  @builtin(position) @invariant position: vec4f,\n  @location(0) @interpolate(linear) shade: vec3f,\n  @location(1) @interpolate(linear, centroid) edge: f32,\n  @location(2) @interpolate(perspective, sample) near: f32,\n  @location(3) @interpolate(flat) id: u32,\n  @location(4) @interpolate(flat) k: f32,\n}")
+  expect w.wgsl.has("struct Corner_in \{\n  @location(0) at: vec2f,\n  @location(1) shade: vec3f,\n  @location(2) id: u32,\n}")
+  expect w.wgsl.has("fn gpu_fns_cornerVs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32, a: Corner_in) -> Lit_io \{\n  let r = gpu_fns_cornerVs(Corner(a.at, a.shade, a.id), VertexIn(vi, ii));")
+  expect wgsl(cornerVs).attributes == ["float32x2", "float32x3", "uint32"] && wgsl(skyVs).attributes == []
+  var bad = fn(src) { return compileErr("type V = \{position: vec4f, h: num}\n" + src) }
+  expect bad("type W = \{position: vec4f, n: linear<u32>}\ngpu fragment fn f(w: W): vec4f \{ return vec4f(0) }").has("a u32 isn't blended: it passes flat")
+  expect bad("type W = \{position: vec4f, n: flat<sample<num>>}\ngpu fragment fn f(w: W): vec4f \{ return vec4f(0) }").has("a flat value isn't sampled")
+  expect bad("type W = \{position: vec4f, n: invariant<num>}\ngpu fragment fn f(w: W): vec4f \{ return vec4f(0) }").has("invariant is position's")
+  expect bad("type W = \{position: linear<vec4f>}\ngpu fragment fn f(w: W): vec4f \{ return vec4f(0) }").has("position isn't blended")
+  expect bad("type W = \{position: vec4f, n: linear<flat<num>>}\ngpu fragment fn f(w: W): vec4f \{ return vec4f(0) }").has("n is linear already")
+  expect bad("type W = \{position: vec4f, n: linear<mat2x2f>}\ngpu fragment fn f(w: W): vec4f \{ return vec4f(0) }").has("not mat2x2f")
+  expect bad("type A = \{m: mat2x2f}\ngpu vertex fn f(a: A): V \{ return \{position: vec4f(0), h: 0} }").has("takes its vertex's values (from vertex buffers) as a struct of numbers and vectors")
+  expect bad("type A = \{x: num}\ngpu vertex fn f(a: A, b: A): V \{ return \{position: vec4f(0), h: 0} }").has("takes one struct of its vertex's values")
 }
 
 // Groups: resources an entry point reads and writes, a parameter's type. On the CPU a group is a map of its resources'

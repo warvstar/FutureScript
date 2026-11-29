@@ -1056,6 +1056,12 @@ struct Tr {
     return false;
   }
   bool input(int t, const char* name) { return isStruct(t) && sh.u.structs[t - STRUCT].name == name; }
+  bool attributes(int t) {  // a struct of numbers and vectors (not a built-in's): what vertex buffers give a vertex
+    if (!isStruct(t) || input(t, "VertexIn") || input(t, "FragmentIn") || input(t, "ComputeIn")) return false;
+    for (auto& [_, ft] : sh.u.structs[t - STRUCT].fields)
+      if (ft != F32 && ft != U32 && ft != I32 && !isVec(ft)) return false;
+    return true;
+  }
   void checkEntry(const Fn& f) {
     Tok at0 = cur;
     const char* stage = entry == GPU_VERTEX ? "vertex" : entry == GPU_FRAGMENT ? "fragment" : "compute";
@@ -1065,11 +1071,16 @@ struct Tr {
       int t = f.types[i];
       const std::string& p = f.params[i];
       if (isGroup(t)) continue;  // its resources (a pipeline's group)
-      bool ok = entry == GPU_VERTEX ? input(t, "VertexIn") : entry == GPU_COMPUTE ? input(t, "ComputeIn")
+      bool attrs = entry == GPU_VERTEX && attributes(t);  // a vertex's values from vertex buffers
+      bool ok = entry == GPU_VERTEX ? input(t, "VertexIn") || attrs : entry == GPU_COMPUTE ? input(t, "ComputeIn")
               : input(t, "FragmentIn") || varyings(t);
-      if (!ok) bad("takes " + std::string(entry == GPU_VERTEX ? "VertexIn" : entry == GPU_COMPUTE ? "ComputeIn" : "FragmentIn and the vertex's result, a struct with position: vec4f") + " and groups of resources, not " + p + ": " + tyName(t));
-      if (seen & (1 << (varyings(t) ? 1 : 0))) bad("takes " + std::string(varyings(t) ? "the vertex's result" : tyName(t)) + " once");
-      seen |= 1 << (varyings(t) ? 1 : 0);
+      if (!ok) {
+        if (entry == GPU_VERTEX && isStruct(t)) bad("takes its vertex's values (from vertex buffers) as a struct of numbers and vectors: " + p + ": " + tyName(t) + " isn't one");
+        bad("takes " + std::string(entry == GPU_VERTEX ? "VertexIn, a struct of its vertex's values," : entry == GPU_COMPUTE ? "ComputeIn" : "FragmentIn and the vertex's result, a struct with position: vec4f") + " and groups of resources, not " + p + ": " + tyName(t));
+      }
+      int kind = varyings(t) || attrs ? 1 : 0;
+      if (seen & (1 << kind)) bad("takes " + std::string(attrs ? "one struct of its vertex's values" : varyings(t) ? "the vertex's result" : tyName(t) + " once"));
+      seen |= 1 << kind;
     }
     if (entry == GPU_COMPUTE && f.result != VOID) bad("returns nothing: it writes what it computes to a buffer");
     if (entry == GPU_VERTEX) {
@@ -1186,12 +1197,47 @@ struct Tr {
         accept(',');
         continue;
       }
+      // linear<T>, flat<T>, centroid<T>, sample<T>, invariant<vec4f>: how it passes between stages (T on the CPU)
+      std::string interp, sampling;
+      bool invariant = false;
+      int wraps = 0;
+      for (;;) {
+        if (!at(T_ID) || peek().t != '<') break;
+        const std::string w = symName(cur.sym);
+        Tok wt = cur;
+        if (w == "linear" || w == "flat" || w == "perspective") {
+          if (!interp.empty()) fail(wt, symName(s) + " is " + interp + " already");
+          interp = w;
+        } else if (w == "centroid" || w == "sample") {
+          if (!sampling.empty()) fail(wt, symName(s) + " is " + sampling + " already");
+          sampling = w;
+        } else if (w == "invariant") invariant = true;
+        else break;
+        next(), next(), wraps++;
+      }
+      Tok ftk = cur;
       int ft = type();
+      for (int i = 0; i < wraps; i++) closeAngle();
       if (ft == VOID || ft == TABLE || isGroup(ft)) fail(f, "a struct's fields are numbers, bools, vectors, matrices and structs");
+      std::string attr;
+      if (wraps) {
+        if (!isScalar(ft) && !isVec(ft)) fail(ftk, "linear, flat, centroid, sample and invariant are for numbers and vectors passed between stages, not " + tyName(ft));
+        if (invariant && (symName(s) != "position" || ft != V4)) fail(f, "invariant is position's (a vec4f): the same computation gives the same position in each pipeline");
+        if (symName(s) == "position" && (!interp.empty() || !sampling.empty())) fail(ftk, "position isn't blended: the GPU puts each pixel's there (it can be invariant<vec4f>)");
+        if (isInt(ft) && !interp.empty() && interp != "flat") fail(ftk, "a " + tyName(ft) + " isn't blended: it passes flat");
+        if (interp == "flat" && !sampling.empty()) fail(ftk, "a flat value isn't sampled: " + sampling + " is for blended ones");
+        if (isInt(ft) && !sampling.empty()) fail(ftk, "a " + tyName(ft) + " isn't blended: " + sampling + " is for numbers and vectors of f32");
+        if (invariant) attr = "@invariant";
+        if (!interp.empty() || !sampling.empty())
+          attr += std::string(attr.empty() ? "" : " ") + "@interpolate(" + (interp.empty() ? "perspective" : interp) + (sampling.empty() ? "" : ", " + sampling) + ")";
+      }
       st.fields.push_back({symName(s), ft});
+      st.attrs.resize(st.fields.size());
+      st.attrs.back() = attr;
       accept(',');
     }
     if (st.fields.empty()) fail(t, "a struct has fields");
+    st.attrs.resize(st.fields.size());
     group.name = st.name;
     return st;
   }
@@ -1483,9 +1529,13 @@ std::vector<std::pair<std::string, std::string>> entryPoint(const Unit& u, const
   auto io = [&](int t) {
     std::string s = "struct " + name(t) + "_io {\n";
     int at = 0;
-    for (auto& [n, ft] : fields(t))
-      s += n == "position" ? "  @builtin(position) position: vec4f,\n"
-                           : "  @location(" + std::to_string(at++) + ")" + (isInt(ft) ? " @interpolate(flat)" : "") + " " + n + ": " + name(ft) + ",\n";
+    const Struct& st = u.structs[t - STRUCT];
+    for (size_t i = 0; i < st.fields.size(); i++) {
+      auto& [n, ft] = st.fields[i];
+      const std::string& a = i < st.attrs.size() ? st.attrs[i] : "";
+      if (n == "position") s += "  @builtin(position)" + (a.empty() ? "" : " " + a) + " position: vec4f,\n";
+      else s += "  @location(" + std::to_string(at++) + ")" + (!a.empty() ? " " + a : isInt(ft) ? " @interpolate(flat)" : "") + " " + n + ": " + name(ft) + ",\n";
+    }
     out.push_back({name(t) + "_io", s + "}\n"});
     return name(t) + "_io";
   };
@@ -1500,7 +1550,20 @@ std::vector<std::pair<std::string, std::string>> entryPoint(const Unit& u, const
   if (f.stage == GPU_VERTEX) {
     r.stage = "vertex", r.varyings = name(f.result);
     params = "@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32";
-    for (int t : f.types) if (!isGroup(t)) arg("VertexIn(vi, ii)");
+    for (int t : f.types) {
+      if (isGroup(t)) continue;
+      if (name(t) == "VertexIn") { arg("VertexIn(vi, ii)"); continue; }
+      // its vertex's values, at locations, from one vertex buffer packed tight
+      std::string s = "struct " + name(t) + "_in {\n";
+      int at = 0;
+      for (auto& [n, ft] : fields(t)) {
+        s += "  @location(" + std::to_string(at++) + ") " + n + ": " + name(ft) + ",\n";
+        r.attributes.push_back(ft == U32 ? "uint32" : ft == I32 ? "sint32" : isVec(ft) ? "float32x" + std::to_string(size(ft)) : "float32");
+      }
+      out.push_back({name(t) + "_in", s + "}\n"});
+      params += ", a: " + name(t) + "_in";
+      arg(name(t) + "(" + each(t, "a") + ")");
+    }
     std::string t = io(f.result);
     body = "  let r = " + f.entry + "(" + args + ");\n  return " + t + "(" + each(f.result, "r") + ");\n";
     out.push_back({r.main, "@" "vertex fn " + r.main + "(" + params + ") -> " + t + " {\n" + body + "}\n"});
@@ -1646,7 +1709,9 @@ static void unitState(StateIO& io, std::shared_ptr<const gpu::Unit>& p) {
   gpu::Unit u = io.loading ? gpu::Unit{} : *p;
   io.each(u.nodes, [&](gpu::Node& n) { io.raw(n.op), io.raw(n.ty), io.raw(n.a), io.raw(n.b), io.raw(n.k), io.raw(n.nk), io.raw(n.line), io.raw(n.n), io.str(n.s); });
   io.pods(u.kids), io.pods(u.vals), io.pods(u.folds);
-  io.each(u.structs, [&](gpu::Struct& s) { io.str(s.name), io.each(s.fields, [&](auto& f) { io.str(f.first), io.raw(f.second); }); });
+  io.each(u.structs, [&](gpu::Struct& s) {
+    io.str(s.name), io.each(s.fields, [&](auto& f) { io.str(f.first), io.raw(f.second); }), io.each(s.attrs, [&](std::string& a) { io.str(a); });
+  });
   io.each(u.arrays, [&](gpu::Array& a) { io.raw(a.elem), io.raw(a.n), io.str(a.name); });
   io.each(u.groups, [&](gpu::Group& g) {
     io.str(g.name);
@@ -1675,7 +1740,7 @@ void gpuState(StateIO& io) {
     io.str(i.wgsl), io.str(i.entry), io.str(i.name), io.str(i.result);
     io.each(i.names, [&](std::string& x) { io.str(x); }), io.each(i.types, [&](std::string& x) { io.str(x); });
     io.each(i.decls, [&](auto& d) { io.str(d.first), io.str(d.second); });
-    io.str(i.stage), io.str(i.main), io.str(i.varyings), io.raw(i.size);
+    io.str(i.stage), io.str(i.main), io.str(i.varyings), io.raw(i.size), io.each(i.attributes, [&](std::string& x) { io.str(x); });
     unitState(io, i.unit);
   }
 }
@@ -1766,6 +1831,11 @@ static V n_wgsl(V f) {
   mapPut(m, "names", box(names)), mapPut(m, "types", box(types));
   if (!i.stage.empty())  // an entry point's: its stage, its WGSL entry point, the struct between the stages, its workgroup
     mapPut(m, "stage", box(newStr(i.stage))), mapPut(m, "main", box(newStr(i.main))), mapPut(m, "varyings", box(newStr(i.varyings))), mapPut(m, "size", box((double)i.size));
+  if (i.stage == "vertex") {  // its vertex buffer's formats, one for each value of its vertex (none: it has no buffer)
+    List* as = make<List>();
+    mapPut(m, "attributes", box(as));
+    for (auto& a : i.attributes) as->v.push_back(box(newStr(a)));
+  }
   std::vector<Bound> bound;
   std::string err;
   gpu::bindGroups({i.unit.get()}, bound, err);

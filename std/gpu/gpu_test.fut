@@ -256,6 +256,30 @@ test "entry points: a gpu vertex fn and fragment fn draw, as they compute on the
   expect err(fn() { g.compute({entry: scale}) }).has("scale is a plain gpu fn, not a gpu compute fn")
 }
 
+// A vertex's values from the buffer draw() is given: a vertex fn's struct of numbers and vectors, packed tight
+type Pt = {at: vec2f, shade: num}
+type Blend = {position: vec4f, shade: linear<num>, first: flat<num>}
+gpu vertex fn ptVs(p: Pt): Blend { return {position: vec4f(p.at, 0, 1), shade: p.shade, first: p.shade} }
+gpu fragment fn ptFs(b: Blend): vec4f { return vec4f(b.shade, b.first, 0, 1) }
+
+test "vertex buffers: a vertex fn's struct of values, from draw()'s buffer, and how they pass between stages" {
+  var PtL = gpu.layout({at: "vec2f", shade: "f32"})
+  var pts = [{at: vec2f(-1, -1), shade: 0}, {at: vec2f(1, -1), shade: 1}, {at: vec2f(-1, 1), shade: 0},
+             {at: vec2f(1, -1), shade: 1}, {at: vec2f(1, 1), shade: 1}, {at: vec2f(-1, 1), shade: 0}]
+  var p = g.render({vertex: ptVs, fragment: ptFs})
+  g.frame(0).draw(p, g.vertices(PtL.pack(pts, false)), 6)
+  var px = g.pixels()
+  var at = fn(x, y) { var i = (y * 64 + x) * 4 return [px[i], px[i + 1], px[i + 2], px[i + 3]] }
+  for x in [8, 40] {
+    var c = ptFs({position: vec4f(0), shade: (x + 0.5) / 64, first: 0}) * 255  // the bottom left triangle's first is 0
+    var got = at(x, 60)
+    for k in 0..4 { expect math.abs(got[k] - c[k]) <= 1 }
+  }
+  expect at(60, 2)[1] == 255  // the other's first vertex has shade 1
+  expect err(fn() { g.render({vertex: triVs, fragment: triFs, layout: PtL}) }).has("triVs takes no vertex buffer")
+  expect err(fn() { g.render({vertex: ptVs, fragment: ptFs, layout: gpu.layout({at: "vec2f"})}) }).has("ptVs's vertex is float32x2 float32, and layout's is float32x2")
+}
+
 // Groups: what entry points read and set, a parameter's type: on the GPU a g.group of buffers, on the CPU a map of values
 type Tint = {color: vec4f, gain: num}
 type Spot = {at: vec2f, size: num, shade: num}

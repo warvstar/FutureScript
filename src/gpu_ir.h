@@ -70,7 +70,8 @@ struct Node {
   double n = 0;
   std::string s;
 };
-struct Struct { std::string name; std::vector<std::pair<std::string, int>> fields; };
+// attrs: each field's WGSL attributes where it passes between stages (@interpolate(linear), @invariant), or ""
+struct Struct { std::string name; std::vector<std::pair<std::string, int>> fields; std::vector<std::string> attrs; };
 struct Array { int elem; uint32_t n; std::string name; };  // name: its WGSL type, array<elem, n> (n 0: array<elem>)
 // A group's resource: a uniform (one value) or storage (a value, or a list of no fixed size), named id in WGSL. written:
 // a fn of the unit sets it (then it is read_write); used: one reads or sets it.
