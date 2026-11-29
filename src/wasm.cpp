@@ -820,6 +820,8 @@ uintptr_t addrIn(uint64_t a) {
   uintptr_t off = uintptr_t(a & ((uint64_t(1) << 40) - 1));
   return i == 1 ? lo[0] + n[0] - off : lo[i - 1] + off;
 }
+uint64_t bitsOut(uintptr_t a) { return a; }  // (a slot: slotIn, where it is a function's)
+uintptr_t bitsIn(uint64_t a) { return (uintptr_t)a; }
 struct Move { uintptr_t lo, n; intptr_t d; };
 static std::vector<Move> moves;  // (as a patch loads: the areas that moved)
 static uintptr_t movedHere(uintptr_t a) {

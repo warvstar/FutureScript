@@ -377,14 +377,15 @@ bool due(Heap& h, size_t needed = 1) {  // over the limit: collect now (natively
 
 std::pair<uintptr_t, size_t> heapRegion() { return {(uintptr_t)base, REGION}; }  // (wasm.cpp: where a patch's image was)
 size_t heapRegionBytes() { return REGION; }
-uint8_t* fixedRegion;  // wasm.cpp's layout: the region, where it put it (else gcInit allocates it)
+uint8_t* fixedRegion;  // where the region goes: wasm.cpp's layout put it there; natively, a patch's address (jit.cpp)
 void gcRegion(size_t bytes) { REGION = bytes / PAGE * PAGE, NPAGES = REGION / PAGE; }  // before gcInit
 void gcInit() {
 #if __wasm__
   base = fixedRegion ? fixedRegion : (uint8_t*)aligned_alloc(PAGE, REGION), live = (uint64_t*)calloc(2 * REGION / GRAN / 8, 1);
   if (!base || !live) fputs("fut: out of memory\n", stderr), exit(1);
 #else
-  base = (uint8_t*)mmap(nullptr, REGION, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+  base = (uint8_t*)mmap(fixedRegion, REGION, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+  if (fixedRegion && base != fixedRegion) fputs("fut: the heap's region isn't free at its fixed address\n", stderr), exit(1);
   live = (uint64_t*)mmap(nullptr, 2 * REGION / GRAN / 8, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
   if (base == MAP_FAILED || live == MAP_FAILED) perror("mmap"), exit(1);
 #endif

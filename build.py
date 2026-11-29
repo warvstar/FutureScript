@@ -199,6 +199,15 @@ def test(exe, only=()):
         ok = r.stdout.splitlines() == want and (all(e in r.stderr for e in err) and r.returncode != 0 if err else r.returncode == 0)
         return t.name, ok, f"want: {want}\n  got:  {r.stdout.splitlines()}\n  stderr: {r.stderr.strip()}"
 
+    def patched(t):  # natively: the program compiled into a patch (fut --save-patch), which runs without its source (fut --patch)
+        want = re.findall(r"// expect: ?(.*)", t.read_text())
+        out = ROOT / "build" / "patch" / (t.stem + ".patch")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        r = run_job([str(exe), "--save-patch", str(out), str(t)])
+        if r.returncode == 0:
+            r = run_job([str(exe), "--patch", str(out)])
+        return "patch: " + t.name, r.stdout.splitlines() == want and r.returncode == 0, f"want: {want}\n  got:  {r.stdout.splitlines()}\n  stderr: {r.stderr.strip()}"
+
     def spec(t, where="specs", exe=exe):  # specs written with test blocks (and the standard library's tests)
         if t.name in GPU_SPECS and not (ROOT / "build" / "libfutgpu.dylib").exists():
             return f"{where}/{t.name} (skipped: python3 build.py gpu builds std/gpu's library)", True, ""
@@ -228,6 +237,8 @@ def test(exe, only=()):
                if 'test "' in t.read_text() and not (exe.suffix == ".wasm" and t.name in NATIVE_SPECS)]  # examples with test blocks
             + [(n, lambda n=n, f=f: check(n, f)) for n, f in RUNNER_TESTS if exe.suffix != ".wasm" or f not in (runner_lsp, runner_refs)]
             + (isolateJobs(exe, 4) if exe == OUT else [])
+            + [("patch: " + t.name, lambda t=t: patched(t)) for t in sorted((ROOT / "tests").glob("*.fut"))
+               if exe.suffix != ".wasm" and not t.with_suffix(".stderr").exists() and "// error:" not in t.read_text()]
             + ([("split: hot reload: " + n, lambda n=n, f=f: check("split: hot reload: " + n, f, split)) for n, f in HOT_TESTS]
                + [("split: " + t.name, lambda t=t: ("split: " + t.name, *program(t, split)[1:])) for t in sorted((ROOT / "tests").glob("*.fut")) if threaded(t)]
                + [("split: specs/" + t.name, lambda t=t: ("split: " + (r := spec(t, "specs", split))[0], *r[1:]))

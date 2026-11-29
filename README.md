@@ -854,6 +854,8 @@ expect sky(vec2f(0.5, 0.3), vec2f(0.5, 0.3), 0) == vec4f(1, 0.6, 0.3, 1)   // th
 - **Changed parameter counts.** The function gets a new stub, and the old stub is pointed at a trap. Old code that is still running and calls the function gets a clean "stale call" error rather than reading garbage arguments.
 - **Memory reclamation.** Replaced bodies are freed once no frame's return address points into them, found by walking the frame-pointer chain. Each reload prints the live code size.
 
+`fut --save-patch app.patch app.fut` compiles a program into a patch, and `fut --patch app.patch` runs it with the same binary and no sources: a window app ships as the binary, the libraries its externs use and the patch (see tools/wasm-reloc).
+
 ## WebAssembly
 
 `python3 build.py wasm` compiles the compiler and runtime themselves to `build/fut.wasm` (Homebrew LLVM: `brew install llvm lld wasi-libc wasi-runtimes`). Node 25+ (tested on 26) or Chrome 137+ is needed for JSPI and wasm exceptions. Hosts:

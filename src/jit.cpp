@@ -1,5 +1,6 @@
 // The arm64 half of the runtime: executable memory, stack traces and try, fibers, C calls and process reaping.
 #include "fut.h"
+#include <algorithm>
 #include <cmath>
 #include <dlfcn.h>
 #include <poll.h>
@@ -8,6 +9,8 @@
 #include <unistd.h>
 #include <map>
 #include <libkern/OSCacheControl.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -185,6 +188,7 @@ static std::map<u32*, size_t> freeBlocks;  // reclaimed code: address -> bytes
 static std::vector<u32*> retired;
 static u32* trap;
 static V (*enter)(void* code, const V* args, VM* vm);
+static uint8_t* fixedJit;  // where the JIT's area goes, for a patch (patchLayout)
 
 static TLS int writeDepth;  // write mode is per thread (pthread_jit_write_protect_np)
 static TLS uint8_t *dirtyLo, *dirtyHi;
@@ -290,16 +294,16 @@ void patchStub(u32* s, void* target) {
 }
 static std::vector<u32*> unusedStubs;
 void discardStub(u32* stub) { unusedStubs.push_back(stub); }
-uintptr_t codeIn(uintptr_t a) { return a; }  // (patches are wasm only)
+uintptr_t codeIn(uintptr_t a) { return a; }  // (a patch's code is where it was: patchLayout)
 size_t jitRoom() { return SIZE_MAX; }
-uint64_t addrOut(uintptr_t a) { return a; }  // (patches are wasm's)
+uint64_t addrOut(uintptr_t a) { return a; }  // (as code: the areas are at fixed addresses, for a patch)
 uintptr_t addrIn(uint64_t a) { return (uintptr_t)a; }
+static u32 *pool, *poolEnd;  // stubs not yet handed out
 u32* newStub() {  // stubs are packed 4 bytes apart; only unpublished stubs can be reused
   if (!unusedStubs.empty()) {
     u32* stub = unusedStubs.back();
     return unusedStubs.pop_back(), stub;
   }
-  static u32 *pool, *poolEnd;
   if (pool == poolEnd) pool = jitAlloc(1024), poolEnd = pool + 1024;
   patchStub(pool, trap);
   return pool++;
@@ -368,8 +372,9 @@ void threadInit() {  // this thread's stack, for the GC and the JIT's overflow c
 void platformInit() {
   threadInit();
   vm->helpers[H_FFI] = (void*)rt_ffi, vm->helpers[H_HOT] = (void*)rt_hot;
-  jit = (uint8_t*)mmap(nullptr, JIT_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+  jit = (uint8_t*)mmap(fixedJit, JIT_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
   if (jit == MAP_FAILED) perror("mmap"), exit(1);
+  if (fixedJit && jit != fixedJit) fputs("fut: the JIT's area isn't free at its fixed address\n", stderr), exit(1);
   using namespace a64;
   Code t{{ldr(16, 28, HOFF(H_UNDEF)), blr(16)}, {}, {}, "<undefined>", ""};
   trap = jitInstall(t);
@@ -379,6 +384,132 @@ void platformInit() {
   for (u32 i = 0; i < 8; i++) e.c.push_back(ldr(i, 10, i * 8));
   for (u32 i : {blr(9), ldp_post(28, 19), ldp_post(26, 27), ldp_post(29, 30), RET}) e.c.push_back(i);
   enter = (V(*)(void*, const V*, VM*))jitInstall(e);
+}
+
+// ---------------- patches: a compile, run by this binary without its sources ----------------
+// A patch (fut --save-patch) is what a compile wrote: the state the wasm patches carry (symbols, globals, the image,
+// types, ...), then the JIT's code and its tables. The same binary (its LC_UUID) runs it (fut --patch), as fut-run.wasm
+// runs a wasm one. Code holds addresses: in the heap's region (the image), the extern records' arena and other code.
+// So, when a patch is made or run, those areas are at fixed addresses (patchLayout), the same in both. What moves
+// with the binary (ASLR) code reaches through x28's helpers, or state holds, as where it is in the binary (bitsOut);
+// an extern's C function in a library is found again by its library and name (where it was, else beside the
+// binary: an app ships the binary, its libraries and the patch). No tier 2: a hot function's counter
+// holds its Tier's address (malloc's), and nothing compiles in the patch's run.
+static constexpr uintptr_t FIXED_JIT = 0x300000000000, FIXED_HEAP = 0x310000000000, FIXED_EXT = 0x320000000000;
+static uintptr_t binLo, binHi;  // the binary's segments, where they are in this run
+static const mach_header_64* binary() { return (const mach_header_64*)_dyld_get_image_header(0); }
+template <class F> static void loadCommands(F f) {
+  auto* lc = (const load_command*)(binary() + 1);
+  for (u32 i = 0; i < binary()->ncmds; i++, lc = (const load_command*)((const char*)lc + lc->cmdsize)) f(lc);
+}
+static void binaryRange() {
+  if (binHi) return;
+  intptr_t slide = _dyld_get_image_vmaddr_slide(0);
+  binLo = UINTPTR_MAX;
+  loadCommands([&](const load_command* lc) {
+    auto* sg = (const segment_command_64*)lc;
+    if (lc->cmd == LC_SEGMENT_64 && sg->vmsize && strcmp(sg->segname, "__PAGEZERO"))
+      binLo = std::min<uintptr_t>(binLo, sg->vmaddr + slide), binHi = std::max<uintptr_t>(binHi, sg->vmaddr + slide + sg->vmsize);
+  });
+}
+static std::string binaryId() {
+  std::string id;
+  loadCommands([&](const load_command* lc) {
+    if (lc->cmd != LC_UUID) return;
+    char h[3];
+    for (uint8_t b : ((const uuid_command*)lc)->uuid) snprintf(h, 3, "%02x", b), id += h;
+  });
+  return id;
+}
+constexpr uint64_t IN_BINARY = uint64_t(1) << 62;  // (no address in an area has it)
+uint64_t bitsOut(uintptr_t a) { return binaryRange(), a - binLo < binHi - binLo ? IN_BINARY | (a - binLo) : a; }
+uintptr_t bitsIn(uint64_t a) { return binaryRange(), a & IN_BINARY ? binLo + uintptr_t(a & ~IN_BINARY) : (uintptr_t)a; }
+// An extern's C function: "library\nname" when it is in a library (dladdr), else "" (in the binary: bitsOut; or none)
+std::string externWhere(void* fn) {
+  binaryRange();
+  Dl_info d;
+  if ((uintptr_t)fn < 4096 || (uintptr_t)fn - binLo < binHi - binLo || !dladdr(fn, &d) || !d.dli_fbase || d.dli_fbase == binary()) return "";
+  if (!d.dli_sname || d.dli_saddr != fn) stateFail("an extern's C function has no name in " + std::string(d.dli_fname));
+  return std::string(d.dli_fname) + "\n" + d.dli_sname;
+}
+void* externAt(const std::string& where) {
+  size_t nl = where.find('\n');
+  std::string lib = where.substr(0, nl);
+  void* h = dlopen(lib.c_str(), RTLD_LAZY);
+  if (char exe[4096]; !h && lib.find('/') != std::string::npos && realpath(_dyld_get_image_name(0), exe)) {  // (else beside the binary)
+    std::string beside = exe;
+    h = dlopen((beside.substr(0, beside.rfind('/') + 1) + lib.substr(lib.rfind('/') + 1)).c_str(), RTLD_LAZY);
+  }
+  void* fn = h ? dlsym(h, where.c_str() + nl + 1) : nullptr;
+  if (!fn) stateFail("no C function " + where.substr(nl + 1) + " in " + lib + ", nor in a library of that name beside this binary");
+  return fn;
+}
+size_t extArenaBytes();
+void extArenaPlace(void* at);
+size_t heapRegionBytes();
+extern uint8_t* fixedRegion;
+void patchLayout() {  // before rtInit
+  fixedJit = (uint8_t*)FIXED_JIT, fixedRegion = (uint8_t*)FIXED_HEAP, noTier = true;
+  void* e = mmap((void*)FIXED_EXT, extArenaBytes(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (e != (void*)FIXED_EXT) fputs("fut: the extern records' area isn't free at its fixed address\n", stderr), exit(1);
+  extArenaPlace(e);
+}
+static size_t initUsed;  // what rtInit wrote: the same in every run of the binary
+void patchBegin() { initUsed = jitUsed; }  // after rtInit
+static void jitState(StateIO& io) {  // the code, as it is, and its tables
+  io.section("jit");
+  uint64_t init = initUsed;
+  io.raw(init);
+  if (io.loading && (init != initUsed || jitUsed != initUsed)) stateFail("this binary's runtime starts otherwise");
+  std::vector<uint8_t> code(jit, jit + jitUsed);
+  io.bytes(code);
+  if (io.loading) {
+    if (code.size() > JIT_SIZE) stateFail("more code than the JIT's area holds");
+    JitBatch b;
+    memcpy(jit, code.data(), code.size()), jitUsed = code.size();
+    dirtyLo = std::min(dirtyLo, jit), dirtyHi = std::max(dirtyHi, jit + jitUsed);
+  }
+  std::vector<std::pair<u32*, size_t>> fb(freeBlocks.begin(), freeBlocks.end());
+  std::vector<std::pair<u32*, u32*>> cs(callSites.begin(), callSites.end());
+  io.pods(fb), io.pods(cs), io.pods(retired), io.pods(unusedStubs), io.raw(pool), io.raw(poolEnd);
+  if (io.loading) freeBlocks = {fb.begin(), fb.end()}, callSites = {cs.begin(), cs.end()};
+  io.section("lines");
+  std::vector<u32*> at;
+  for (auto& [p, t] : lineTabs) at.push_back(p);
+  io.each(at, [&](u32*& p) {
+    io.raw(p);
+    LineTab& t = lineTabs[p];
+    io.raw(t.hi), io.str(t.name), io.str(t.file), io.pods(t.lines);
+  });
+  if (io.loading) std::erase_if(lineTabs, [&](auto& e) { return !std::binary_search(at.begin(), at.end(), e.first); });
+}
+static void patchWalk(StateIO& io, Compiled& c) {
+  symbolsState(io), globalsState(io), imageState(io), typesState(io), effectsState(io), expectsState(io), propsState(io);
+  sharedState(io), gpuState(io), jitState(io);
+  io.section("compiled");
+  io.raw(c.chunk), io.raw(c.mainChanged), io.str(c.log), io.pods(c.newVars);
+}
+static std::string patchHead() { return "FUTN1 " + binaryId() + " " + std::to_string(heapRegionBytes() >> 20) + "\n"; }
+bool patchSave(const std::string& file, Compiled& c) {
+  Locked code(codeMu);
+  StateIO io;
+  patchWalk(io, c);
+  std::string out = patchHead();
+  out.append((const char*)io.b.data(), io.b.size());
+  return saveFile(file, &out);
+}
+Compiled patchLoad(const std::string& file) {  // after patchLayout, rtInit and patchBegin
+  Locked code(codeMu);
+  std::string in, head = patchHead();
+  if (!readFile(file, in)) fprintf(stderr, "fut: cannot read %s\n", file.c_str()), exit(1);
+  if (in.compare(0, 6, "FUTN1 ")) fprintf(stderr, "fut: %s is no patch of a native fut\n", file.c_str()), exit(1);
+  if (in.compare(0, head.size(), head)) fprintf(stderr, "fut: %s is another fut binary's patch (or its heap's size differs)\n", file.c_str()), exit(1);
+  StateIO io;
+  io.loading = true, io.b.assign(in.begin() + head.size(), in.end());
+  Compiled c;
+  patchWalk(io, c);
+  if (io.at != io.b.size()) stateFail("bytes left over");
+  return c;
 }
 
 // ---------------- child processes: run(), isolated tests ----------------

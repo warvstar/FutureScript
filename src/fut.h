@@ -456,6 +456,8 @@ template <class C> auto& growAt(C& v, size_t i) { return v.size() <= i ? v.resiz
 // the state is the same wherever an instance's areas are, and a patch's delta of it applies (tools/wasm-reloc).
 uint64_t addrOut(uintptr_t a);
 uintptr_t addrIn(uint64_t a);
+uint64_t bitsOut(uintptr_t a);  // natively, an address in the binary as where it is in the binary (ASLR moves it); else a
+uintptr_t bitsIn(uint64_t a);
 inline V valOut(V v) { return isObj(v) ? (v & ~ADDR) | addrOut(v & ADDR) : v; }
 inline V valIn(V v) { return isObj(v) ? (v & ~ADDR) | addrIn(v & ADDR) : v; }
 struct StateIO {
@@ -468,7 +470,8 @@ struct StateIO {
     else b.insert(b.end(), (const uint8_t*)&v, (const uint8_t*)&v + sizeof v);
   }
   template <class T> void raw(T*& p) { uint64_t a = loading ? 0 : addrOut((uintptr_t)p); raw(a); if (loading) p = (T*)addrIn(a); }  // (addrOut)
-  template <class T> void bits(T& v) { uint64_t u = (uintptr_t)v; raw(u), v = (T)(uintptr_t)u; }  // a pointer that is no address (a slot)
+  // a pointer that is no address in an area: a slot (wasm), or natively a C++ function's, by where the binary is (bitsOut)
+  template <class T> void bits(T& v) { uint64_t u = loading ? 0 : bitsOut((uintptr_t)v); raw(u); if (loading) v = (T)bitsIn(u); }
   void val(V& v) { V a = loading ? 0 : valOut(v); raw(a); if (loading) v = valIn(a); }  // a value, which may point into the image
   void vals(std::vector<V>& v) { each(v, [&](V& x) { val(x); }); }
   template <class A, class B> void raw(std::pair<A, B>& p) { raw(p.first), raw(p.second); }
@@ -573,6 +576,12 @@ struct CompileError : std::runtime_error {  // atEnd: the source ended too early
 };
 // tests: compile `test` blocks into Compiled::tests (otherwise they are skipped)
 Compiled compile(const std::string& path, bool reload, bool echo, const std::string* text = nullptr, bool tests = false);
+// Natively (jit.cpp): a compile as a patch, which this binary runs without the sources. patchLayout before rtInit, in
+// both; patchBegin after it. patchLoad returns what compile did.
+void patchLayout();
+void patchBegin();
+bool patchSave(const std::string& file, Compiled& c);
+Compiled patchLoad(const std::string& file);
 std::string sourcesHash();  // the sources of the code running now: 16 hex digits (of each path and text), then each path, a line each
 bool guardCompile(void (*f)(void*), void* ctx, std::string* err = nullptr, bool* atEnd = nullptr);  // f(ctx); false if it failed with a compile error (*err)
 // Undo a failed reload's transaction and restore the previous code.

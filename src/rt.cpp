@@ -865,6 +865,8 @@ static size_t extUsed;
 std::pair<uintptr_t, size_t> extArenaAt() { return {(uintptr_t)extArena, NEXT * sizeof(Ext)}; }
 size_t extArenaBytes() { return NEXT * sizeof(Ext); }
 void extArenaPlace(void* at) { extArena = (Ext*)at; }
+std::string externWhere(void* fn);  // jit.cpp
+void* externAt(const std::string& where);
 static void externsState(StateIO& io) {  // each extern fn's record, which its thunk's code points at
   io.section("externs");
   uint64_t n = extUsed;
@@ -876,6 +878,11 @@ static void externsState(StateIO& io) {  // each extern fn's record, which its t
     bool has = e.stub;
     io.bits(e.fn), io.raw(e.n), io.raw(e.sym), io.raw(e.ret), io.raw(e.sig), io.raw(has), io.str(stub);
     if (io.loading && i >= extUsed) e.stub = has ? strdup(stub.c_str()) : nullptr;
+#if !__wasm__  // (a library's C function: by its library and name, which ASLR doesn't move)
+    std::string where = io.loading ? "" : externWhere(e.fn);
+    io.str(where);
+    if (io.loading && !where.empty()) e.fn = externAt(where);
+#endif
   }
   extUsed = n;
 }

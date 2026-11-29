@@ -255,7 +255,29 @@ children) that have no sources, and that a bundle missing a module fails with it
 examples): 53 files, 322 tests. With sources, 44 of them built (none that imported std or used std/ui's
 JavaScript module), and a syntax2 test failed.
 
+## Native apps from a patch
+
+`fut --save-patch app.patch app.fut` compiles a program into a patch, and `fut --patch app.patch` runs it, with the
+same binary and no sources (jit.cpp: patchSave, patchLoad). A window app ships as the binary, the libraries its
+externs use and the patch. The patch is the state sections a wasm patch carries (symbols through gpu), then the JIT's
+code as it is (from its start: what fut's runtime wrote at start is the same in every run of a binary) and its tables
+(free blocks, direct-call sites, retired bodies, stubs, line tables), then what the compile returned. Its header
+names the binary (its LC_UUID) and the heap's size.
+
+Code holds addresses: of image objects (in the heap's region), of extern records and of other code. ASLR puts each run's
+mappings elsewhere, so a run that makes or runs a patch maps those three areas at fixed addresses (patchLayout:
+0x3000_0000_0000 and up), and a run that can't have them stops there. What does move with the binary, its C++
+functions, code reaches through the helpers at x28, or state holds: a native's `Fn::code` and an extern's C
+function go through `StateIO::bits`, which keeps an address in the binary as where it is in the binary (bit 62
+set, then the offset). An extern's C function in a library is found again by the library's path and the
+function's name (dladdr, then dlopen and dlsym), or in a library of that name beside the binary. Tier 2 is off:
+a hot function's counter holds its Tier's address, which is malloc's, and nothing compiles in the patch's run.
+
+`python3 build.py test` runs each of tests/*.fut that should succeed through a patch too (`patch:`). Every one of
+them gives the source run's output; so do the examples, and paddle and the std/gpu examples (Dawn, through
+libfutgpu.dylib) open their windows. A native patch is one compile: no reloads follow it yet.
+
 Not yet in patches:
 
-- Native window apps, which still ship their sources and compile them at start. (The interpreting Worker,
-  `--interp`, compiles what it is sent, by design.)
+- Reloads of a native app (a chain of native patches, as the wasm ones). (The interpreting Worker, `--interp`,
+  compiles what it is sent, by design.)

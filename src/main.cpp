@@ -644,9 +644,10 @@ int main(int argc, char** argv) {
   long mapBudget = 64000;  // tokens: past it, fut map shows less (top-level declarations, files, packages)
   TestRun topts;
   std::vector<std::string> testFiles;
-  std::string replayLog;
+  std::string replayLog, savePatch, runPatch;
   bool record = false;
   const char* usage = "usage: fut [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log] [file.fut]   (no file: REPL)\n"
+                      "       fut --save-patch out file.fut   (the program compiled: this binary runs it with fut --patch out)\n"
                       "       fut test [--changed] [--json] [--filter text] [--timeout s] [--jobs n] [--isolates n] [--seed n] file.fut...\n"
                       "       fut check file.fut\n       fut refs file.fut Class.field [--writes]\n       fut init [dir]   (a new package)\n       fut api [--check] file.fut\n       fut map [--pub] [--json] [--effects] [--budget n] file.fut [name...]\n       fut explain [code]\n"
                       "       fut fmt [--check] [--stdin] [file.fut | dir ...]\n"
@@ -682,6 +683,8 @@ int main(int argc, char** argv) {
     else if (testMode && (a == "--test-top" || a == "--test-bind")) preflight = true, bindOnly = a == "--test-bind";
     else if (testMode && a == "--test-child" && i + 1 < argc && sscanf(argv[i + 1], "%d:%d", &childTest, &childFd) == 2) i++;
     else if (testMode && a == "--timeout" && i + 1 < argc && atof(argv[i + 1]) > 0) topts.timeout = atof(argv[++i]);
+    else if (a == "--save-patch" && i + 1 < argc && !testMode && !WASM) savePatch = argv[++i];
+    else if (a == "--patch" && i + 1 < argc && !testMode && !WASM) runPatch = argv[++i];
     else if ((a == "--record" || a == "--replay") && i + 1 < argc && !testMode) record = a == "--record", replayLog = argv[++i];
     else if (a == "-w" && !testMode) watch = verbose = true;
     else if (a == "-v") verbose = true;
@@ -712,6 +715,22 @@ int main(int argc, char** argv) {
       result = std::max(result, WIFEXITED(status) ? WEXITSTATUS(status) : 2);
     }
     return result;
+  }
+  // --save-patch out: compile the program into a patch, which --patch runs without its sources (this binary only)
+  if ((!savePatch.empty() || !runPatch.empty()) && (watch || asmMode || topts.isolates || !replayLog.empty() || (savePatch.empty() ? !path.empty() : path.empty() || !runPatch.empty())))
+    return fputs("fut: --save-patch out file.fut, or --patch file (no -w, --asm, --isolates, --record or --replay)\n", stderr), 2;
+  if (!savePatch.empty() || !runPatch.empty()) {
+    patchLayout(), rtInit(), patchBegin();
+    if (!runPatch.empty()) {
+      Compiled c = patchLoad(runPatch);
+      int st = c.chunk ? start(c) : 1;
+      return fflush(stdout), st ? 1 : 0;
+    }
+    watched = {path};
+    Compiled c = load(false);
+    if (!c.chunk) return 1;
+    if (!patchSave(savePatch, c)) return fprintf(stderr, "fut: cannot write %s\n", savePatch.c_str()), 1;
+    return 0;
   }
   if (watch) isolateSeed = 0;  // -w: a reload stops pool isolates at their polls (seeded ones share the main thread)  // a test's isolates interleave the same way every run
   rtInit();
