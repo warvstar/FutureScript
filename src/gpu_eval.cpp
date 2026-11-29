@@ -504,6 +504,7 @@ struct Run {
         case '+': *out = x + y; return;
         case '*': *out = x * y; return;
         case '%': *out = y ? x % y : 0; return;
+        case '/': *out = y ? x / y : x; return;  // (a whole division: WGSL's x / 0 is x)
         case '&': *out = x & y; return;
         case '|': *out = x | y; return;
         case '^': *out = x ^ y; return;
@@ -518,6 +519,7 @@ struct Run {
         case '+': *out = x + y; return;
         case '-': *out = x - y; return;
         case '*': *out = x * y; return;
+        case '/': *out = sy == 0 || (sy == -1 && sx == INT32_MIN) ? x : (W)(sx / sy); return;  // toward zero, as WGSL's
         case '%': {
           int32_t r = sy == 0 || sy == -1 ? 0 : sx % sy;
           *out = (W)(r != 0 && (r < 0) != (sy < 0) ? r + sy : r);

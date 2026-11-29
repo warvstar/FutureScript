@@ -203,6 +203,19 @@ struct Tr {
       if (!isI32(e.n)) fail(t, std::to_string((long long)e.n) + " is not an i32 (a whole number from -2147483648 to 2147483647)");
       return mkLit(e.n, I32);
     }
+    if (isInt(want)) {  // a quotient of whole numbers, wanted whole: their whole division (as u32(a / b) in fut), not an f32's
+      const Node& n = sh.u.nodes[e.x];
+      if (n.op == BIN && n.s == "/" && n.ty == F32) {
+        int k[2];
+        for (int i = 0; i < 2; i++) {
+          const Node& x = sh.u.nodes[sh.u.kid(n, i)];
+          if (x.op == CONV && sh.u.nodes[sh.u.kid(x, 0)].ty == want) k[i] = sh.u.kid(x, 0);
+          else if (x.op == LIT && x.ty == F32 && x.n == std::floor(x.n) && (want == U32 ? isU32(x.n) : isI32(x.n))) k[i] = mkLit(x.n, want);
+          else k[i] = -1;
+        }
+        if (k[0] >= 0 && k[1] >= 0 && sh.u.nodes[k[0]].op + sh.u.nodes[k[1]].op != 2 * LIT) return mk(BIN, want, {k[0], k[1]}, (int)'/', 0, 0.0, std::string("/"));
+      }
+    }
     if ((want == F32 || isInt(want)) && (e.t == F32 || isInt(e.t))) return mk(CONV, want, {e.x});
     if (e.t == TABLE) fail(t, e.tab->name + " is a table: index it (" + e.tab->name + "[i])");
     fail(t, "expected " + (want == WHOLE ? std::string("a number") : tyName(want)) + ", got " + tyName(e.t));

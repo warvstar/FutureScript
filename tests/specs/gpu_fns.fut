@@ -596,6 +596,18 @@ test "const parameters: plain ones on the CPU, each set of values its own WGSL" 
   expect bad("gpu fn f(k: const<num>): num \{ return k }\ngpu fn g(x: const<num>): num \{ return f(x / 2) }").has("f's k is const")
 }
 
+gpu fn quot(a: u32, b: u32): u32 { return a / b }
+gpu fn row(v: u32): u32 { var k: u32 = v / 36 return k }
+gpu fn squot(a: i32, b: i32): i32 { return a / b }
+gpu fn ratio(v: u32): num { return v / 36 }
+
+test "a quotient of whole numbers wanted whole is their whole division, as u32(a / b) is in fut" {
+  expect quot(4294967295, 3) == 1431655765 && quot(5, 0) == 5 && row(71) == 1 && row(72) == 2
+  expect squot(-7, 2) == -3 && squot(7, -2) == -3 && squot(-2147483648, -1) == -2147483648 && squot(3, 0) == 3
+  expect ratio(71) == 1.9722222089767456  // wanted as a number: in f32
+  expect wgsl(row).wgsl.has("var l_k: u32 = (l_v / 36u);") && wgsl(ratio).wgsl.has("(f32(l_v) / 36.0)") && wgsl(squot).wgsl.has("return (l_a / l_b);")
+}
+
 // v[i] = e sets a local vector's component by index (on the CPU, v becomes a copy with it changed).
 gpu fn corner(face: u32, k: u32): vec3f {
   var axis = face >> 1
