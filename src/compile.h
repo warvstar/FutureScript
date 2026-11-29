@@ -161,6 +161,13 @@ inline int gpuStageNamed(const Tok& t) {
   static const int v = intern("vertex"), f = intern("fragment"), c = intern("compute");
   return t.t != T_ID ? GPU_PLAIN : t.sym == v ? GPU_VERTEX : t.sym == f ? GPU_FRAGMENT : t.sym == c ? GPU_COMPUTE : GPU_PLAIN;
 }
+// A shader's resource group, as wgsl.cpp binds it: each resource's name, WGSL name, type, space (gpu::Space), whether one of
+// the shader's fns sets it (setter: which), and which vertex fn reads it, if one does.
+struct Bound {
+  struct Res { std::string name, id, type; int space; bool written; std::string vertex, setter; };
+  std::string name;
+  std::vector<Res> res;
+};
 struct GpuInfo {  // name: as fut calls it. decls: each struct, const and fn of wgsl, by its WGSL name, for wgsl([f, g])
   std::string wgsl, entry, name, result;
   std::vector<std::string> names, types;

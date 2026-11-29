@@ -21,6 +21,10 @@
 // in one shader; structs keep their names, so hand-written WGSL beside them can use them. wgsl([f, g]) joins several
 // translations, declaring once what they share.
 //
+// A group (type G = {u: uniform<T>, s: storage<list<T>>}) is a parameter's type: its resources are module-scope vars,
+// G_name, so a fn taking it drops the parameter and reads them, and a call passes nothing for it. bindGroups numbers
+// the groups of the fns in one shader and declares the vars, read_write where a fn of the shader sets them.
+//
 // An entry point (gpu vertex fn, gpu fragment fn, gpu compute(n) fn) is translated as any gpu fn, and beside it goes
 // a wrapper, stem_name_main, with the stage's attribute: it takes the WGSL built-ins (and a vertex fn's varyings, as
 // Name_io with @location fields), builds the built-in struct (VertexIn, FragmentIn, ComputeIn) and calls it.
@@ -75,7 +79,7 @@ struct GpuCtx {  // what one translation (a gpu fn and what it uses, from its fi
   Unit u;
   std::map<Key, Sig> sigs;
   std::map<Key, TableRef> tables;
-  std::map<Key, int> structOf;  // a type decl -> its struct
+  std::map<Key, int> structOf;  // a type decl -> its struct's (or group's) type
   std::vector<Key> busy;        // the types being read, so a struct can't hold itself
   int stage = 0;                // the gpu fn being translated: its stage (compile.h's GpuStage)
   // VertexIn, FragmentIn, ComputeIn: what an entry point is given (compile.h's gpuInputShape, as structs)
@@ -90,7 +94,7 @@ struct GpuCtx {  // what one translation (a gpu fn and what it uses, from its fi
   }
   const Sig& sig(Key k);
   const TableRef& table(Key k);
-  int strukt(Key k, const GpuFile& at, const Tok& from);
+  int strukt(Key k, const GpuFile& at, const Tok& from);  // its type: STRUCT + i, or GROUP + i
   int node(uint8_t op, int ty, std::initializer_list<int> kids, int line, int a = 0, int b = 0, double n = 0, std::string s = {}) {
     return node(op, ty, std::vector<int>(kids), line, a, b, n, std::move(s));
   }
@@ -169,7 +173,7 @@ struct Tr {
       Tok f = cur;
       int ts = ident();
       for (size_t i = 0; i < g->types.size(); i++)
-        if (g->types[i].sym == ts) return STRUCT + sh.strukt({g, i}, home, f);
+        if (g->types[i].sym == ts) return sh.strukt({g, i}, home, f);
       fail(f, n + " has no type " + symName(ts));
     }
     if (at('?') || at('|')) fail(cur, "a gpu fn's types are num, u32, i32, bool, vectors, matrices and the file's structs (no ? or |)");
@@ -180,7 +184,7 @@ struct Tr {
     if (n == "vec2f" || n == "vec3f" || n == "vec4f") return V2 + (n[3] - '2');
     if (n == "mat2x2f" || n == "mat3x3f" || n == "mat4x4f") return M2 + (n[3] - '2');
     for (size_t i = 0; i < home.types.size(); i++)
-      if (home.types[i].sym == s) return STRUCT + sh.strukt({&home, i}, home, t);
+      if (home.types[i].sym == s) return sh.strukt({&home, i}, home, t);
     if (gpuInputShape(n)) return sh.input(n);
     fail(t, "a gpu fn's types are num, u32, i32, bool, vec2f/3f/4f, mat2x2f/3x3f/4x4f and types of {fields} (the file's, or x.Name of an import), not " + n);
   }
@@ -297,7 +301,7 @@ struct Tr {
   int arrayOf(int elem, uint32_t n) {
     auto& as = sh.u.arrays;
     for (size_t i = 0; i < as.size(); i++) if (as[i].elem == elem && as[i].n == n) return ARRAY + (int)i;
-    as.push_back({elem, n, "array<" + tyName(elem) + ", " + std::to_string(n) + ">"});
+    as.push_back({elem, n, "array<" + tyName(elem) + (n ? ", " + std::to_string(n) : std::string()) + ">"});
     return ARRAY + (int)as.size() - 1;
   }
   // A local list: [a, b, c] (of elem, if given) or n zeros
@@ -330,7 +334,7 @@ struct Tr {
       et = es[0].first.t == WHOLE ? F32 : es[0].first.t;
       if (isScalar(et)) for (auto& [e, at0] : es) if (isScalar(e.t)) et = kind({-1, et}, e, at0);
     }
-    if (et == TABLE || et == VOID || isArray(et)) fail(es[0].second, "a gpu fn's list holds numbers, bools, vectors, matrices or structs");
+    if (et == TABLE || et == VOID || isArray(et) || isGroup(et)) fail(es[0].second, "a gpu fn's list holds numbers, bools, vectors, matrices or structs");
     std::vector<int> xs;
     for (auto& [e, at0] : es) xs.push_back(to(e, et, at0));
     int ty = arrayOf(et, (uint32_t)es.size());
@@ -365,6 +369,7 @@ struct Tr {
       if (!typed) ty = e.t == WHOLE ? F32 : e.t;
       if (ty == TABLE) fail(vt, e.tab->name + " is a table: a local holds one of its numbers (" + e.tab->name + "[i])");
       if (ty == VOID) fail(vt, "this gpu fn returns nothing: a var needs a value");
+      if (isGroup(ty)) fail(vt, groupUse(ty));
       int v = to(e, ty, vt);
       int sl = slot(s, ty);
       scopes.back().push_back({s, ty, typed, sl});
@@ -435,6 +440,7 @@ struct Tr {
       Tok n = peek();
       int op = n.t;
       auto assigns = [](int o) { return o == '=' || (o >= T_ADDEQ && o <= T_DIVEQ); };
+      if (Local* g = local(cur.sym); g && isGroup(g->t) && n.t == '.') return storageSet(t);
       if (assigns(op)) {
         int s = ident();
         Local* l = local(s);
@@ -442,6 +448,7 @@ struct Tr {
           for (auto& v : home.vars) if (v.sym == s) fail(t, symName(s) + " is a gpu var: it never changes");
           fail(t, "a gpu fn assigns only its parameters and locals, not " + symName(s));
         }
+        if (isGroup(l->t)) fail(t, groupUse(l->t));
         Local lv = *l;
         Tok o = cur;
         next();
@@ -492,6 +499,7 @@ struct Tr {
           next();
           Tok it = cur;
           E i = expr();
+          pureIndex(i.x, it);
           expect(']');
           Tok o = cur;
           if (at('.') || at('[')) fail(o, "a gpu fn sets a list's whole element (" + symName(vs) + "[i] = e), not a part of it");
@@ -510,6 +518,7 @@ struct Tr {
         next();
         Tok it = cur;
         E i = expr();
+        pureIndex(i.x, it);
         expect(']');
         Tok o = cur;
         if (!assigns(o.t)) fail(o, "expected '=': a gpu fn's statement v[i] sets a vector's component or a list's whole element (v[i] = e)");
@@ -524,7 +533,51 @@ struct Tr {
         return sh.node(ASSIGN, VOID, {comp(), x}, t.line);
       }
     }
-    fail(t, "a gpu fn's statements are var, assignment, if, match, while, for, return, break and continue");
+    if (at(T_ID) && cur.sym >= NKW && (peek().t == '(' || peek().t == '.')) {  // a gpu fn's call, its result (if any) unused
+      E e = postfix();
+      if (sh.u.nodes[e.x].op == CALL) return e.x;
+    }
+    fail(t, "a gpu fn's statements are var, assignment, a call, if, match, while, for, return, break and continue");
+  }
+  bool calls(int x) {  // does x call a gpu fn (which may set storage)?
+    const Node& n = sh.u.nodes[x];
+    if (n.op == CALL) return true;
+    for (int i = 0; i < n.nk; i++) if (calls(sh.u.kid(n, i))) return true;
+    return false;
+  }
+  void pureIndex(int x, const Tok& t) {  // an assignment's place is found once, as WGSL's is: no calls in finding it
+    if (calls(x)) fail(t, "an assignment's index calls no gpu fn (it may set storage, and the place is found once): put it in a var first (var i = f(...))");
+  }
+  std::string groupUse(int t) {
+    return tyName(t) + " is a group of resources: a gpu fn reads them (g.name) and passes the group on, and doesn't copy it";
+  }
+  // g.name[i].f = e: a part of a storage buffer, of a group the fn takes
+  int storageSet(const Tok& t) {
+    E target = postfix();
+    Tok o = cur;
+    if (!(o.t == '=' || (o.t >= T_ADDEQ && o.t <= T_DIVEQ)))
+      fail(o, "expected '=': a gpu fn's statement " + symName(t.sym) + ".name sets a storage buffer, or a part of one (g.name[i] = e)");
+    pureIndex(target.x, t);
+    int x = target.x;
+    for (;;) {  // down to the resource: through fields, indexes and one component
+      const Node& n = sh.u.nodes[x];
+      if (n.op == FIELD && isGroup(sh.u.nodes[sh.u.kid(n, 0)].ty)) break;
+      if (n.op == SWIZZLE && n.s.size() > 1) fail(t, "a gpu fn sets one component of a vector at a time (v.x = e), not ." + n.s);
+      if (n.op != FIELD && n.op != INDEX && n.op != SWIZZLE) fail(t, "a gpu fn sets a storage buffer, or a field, element or component of it");
+      x = sh.u.kid(n, 0);
+    }
+    const Node& res = sh.u.nodes[x];
+    Group& g = sh.u.groups[sh.u.nodes[sh.u.kid(res, 0)].ty - GROUP];
+    Binding& b = g.bindings[res.a];
+    if (b.space == UNIFORM) fail(t, g.name + "." + b.name + " is a uniform: the GPU only reads it (write it from the CPU, or make it storage<T>)");
+    if (sh.stage == GPU_VERTEX) fail(t, "a gpu vertex fn reads storage buffers, and doesn't set them (WebGPU's rule): this sets " + g.name + "." + b.name);
+    b.written = true;
+    next();
+    Tok vt = cur;
+    E v = value(o.t == '=' ? target.t : -1);
+    if (o.t != '=') v = binop(compound(o.t), target, v, o);
+    int val = to(v, target.t, vt);
+    return sh.node(ASSIGN, VOID, {target.x, val}, t.line);
   }
 
   // ---- expressions: fut's precedence ----
@@ -625,6 +678,7 @@ struct Tr {
         expect(':');
         E b = expr();
         int ty = a.t;
+        if (isGroup(a.t) || isGroup(b.t)) fail(at, groupUse(isGroup(a.t) ? a.t : b.t));
         if (isMat(a.t) || isMat(b.t) || isStruct(a.t) || isStruct(b.t))
           fail(at, "?: in a gpu fn chooses between numbers, bools and vectors (WGSL's select): use if for " + tyName(isMat(a.t) || isStruct(a.t) ? a.t : b.t));
         if (a.t != b.t || a.t == WHOLE) {
@@ -751,11 +805,23 @@ struct Tr {
       Tok f = cur;
       int s = ident();
       const std::string& n = symName(s);
+      if (isGroup(v.t)) {
+        Group& g = sh.u.groups[v.t - GROUP];
+        size_t i = 0;
+        while (i < g.bindings.size() && g.bindings[i].name != n) i++;
+        if (i == g.bindings.size()) fail(f, g.name + " has no resource " + n);
+        if (at('(') && !cur.nl) fail(f, "a group has resources, not methods");
+        int ty = g.bindings[i].ty;
+        g.bindings[i].used = true;
+        v = {mk(FIELD, ty, {v.x}, (int)i, 0, 0.0, n), ty};
+        continue;
+      }
       if (isArray(v.t)) {
         const Array& ar = sh.u.arrays[v.t - ARRAY];
         if (n != "len" || !at('(') || cur.nl) fail(f, "a gpu fn's list has len(), and elements by index (a[i]), not ." + n);
         next(), expect(')');
-        v = {mkLit(ar.n, WHOLE), WHOLE, (double)ar.n};
+        if (!ar.n) v = {mk(BUILTIN, U32, {v.x}, (int)B_LENGTH, 0, 0.0, std::string("arrayLength")), U32};  // a storage list's
+        else v = {mkLit(ar.n, WHOLE), WHOLE, (double)ar.n};
         continue;
       }
       if (isStruct(v.t)) {
@@ -795,8 +861,11 @@ struct Tr {
       v = {mk(SWIZZLE, ty, {v.x}, 0, 0, 0.0, n), ty};
     }
     if (at('(') && !cur.nl) fail(cur, "a gpu fn calls functions by name");
-    if (isArray(v.t))  // (WGSL copies an array where fut shares a list: neither happens)
-      fail(t, symName(t.sym) + " is a list: a gpu fn reads its elements (" + symName(t.sym) + "[i]) and its len(), and doesn't copy, pass or return it");
+    if (isArray(v.t)) {  // (WGSL copies an array where fut shares a list: neither happens)
+      std::string a = symName(t.sym);
+      if (sh.u.nodes[v.x].op == FIELD) a += "." + sh.u.nodes[v.x].s;
+      fail(t, a + " is a list: a gpu fn reads " + (sh.u.nodes[v.x].op == FIELD ? "and sets " : "") + "its elements (" + a + "[i]) and its len(), and doesn't copy, pass or return it");
+    }
     return v;
   }
   // A call of a gpu fn (k), past its '('. n: its name as written.
@@ -940,12 +1009,19 @@ struct Tr {
         Tok p = cur;
         int x = ident();
         if (!accept(':')) fail(p, "give each parameter of a gpu fn a type: " + symName(x) + ": num");
+        Tok pt = cur;
         g.params.push_back(type()), g.names.push_back(symName(x));
+        if (isGroup(g.params.back()) && std::count(g.params.begin(), g.params.end(), g.params.back()) > 1)
+          fail(pt, "a gpu fn takes a group once: both would be the shader's one " + tyName(g.params.back()));
         if (syms) syms->push_back(x);
       } while (accept(','));
       expect(')');
     }
-    if (accept(':')) g.result = type();
+    if (accept(':')) {
+      Tok rt = cur;
+      g.result = type();
+      if (isGroup(g.result)) fail(rt, groupUse(g.result));
+    }
     return g;
   }
   Fn function(const GpuFnSrc& f) {
@@ -988,9 +1064,10 @@ struct Tr {
     for (size_t i = 0; i < f.types.size(); i++) {
       int t = f.types[i];
       const std::string& p = f.params[i];
+      if (isGroup(t)) continue;  // its resources (a pipeline's group)
       bool ok = entry == GPU_VERTEX ? input(t, "VertexIn") : entry == GPU_COMPUTE ? input(t, "ComputeIn")
               : input(t, "FragmentIn") || varyings(t);
-      if (!ok) bad("takes " + std::string(entry == GPU_VERTEX ? "VertexIn" : entry == GPU_COMPUTE ? "ComputeIn" : "FragmentIn and the vertex's result, a struct with position: vec4f") + ", not " + p + ": " + tyName(t));
+      if (!ok) bad("takes " + std::string(entry == GPU_VERTEX ? "VertexIn" : entry == GPU_COMPUTE ? "ComputeIn" : "FragmentIn and the vertex's result, a struct with position: vec4f") + " and groups of resources, not " + p + ": " + tyName(t));
       if (seen & (1 << (varyings(t) ? 1 : 0))) bad("takes " + std::string(varyings(t) ? "the vertex's result" : tyName(t)) + " once");
       seen |= 1 << (varyings(t) ? 1 : 0);
     }
@@ -1044,8 +1121,42 @@ struct Tr {
     return false;
   }
 
-  // ---- a struct: type Name = {field: type, ...} ----
-  Struct strukt(const GpuFnSrc& d) {
+  // ---- a struct: type Name = {field: type, ...}; or a group of resources, {name: uniform<T> | storage<T>, ...} ----
+  void closeAngle() {  // the '>' ending storage<...>; in storage<list<T>>, '>>' is two of them
+    if (at(T_SHR)) cur.t = '>', cur.p++;
+    else if (!accept('>')) fail(cur, "expected '>'");
+  }
+  // what a uniform or storage buffer can't hold ("" if it can: numbers, vectors, matrices, and structs and lists of them)
+  std::string unshareable(int t) {
+    if (isStruct(t)) {
+      for (auto& [n, ft] : sh.u.structs[t - STRUCT].fields)
+        if (std::string m = unshareable(ft); !m.empty()) return tyName(t) + "'s " + n + (m[0] == 'a' ? " is " : ": ") + m;
+      return "";
+    }
+    if (isArray(t)) return unshareable(sh.u.arrays[t - ARRAY].elem);
+    if (t == BOOL) return "a bool (use a u32)";
+    return isGroup(t) || t == VOID || t == TABLE ? tyName(t) : "";
+  }
+  // A resource's type, past uniform< or storage<: T, or (storage) list<T>, a list of no fixed size
+  int resource(bool storage, const std::string& field) {
+    Tok t = cur;
+    int ty;
+    if (storage && at(T_ID) && symName(cur.sym) == "list" && peek().t == '<') {
+      next(), next();
+      int elem = type();
+      closeAngle();
+      if (isArray(elem)) fail(t, "a storage list holds numbers, vectors, matrices or structs");
+      ty = arrayOf(elem, 0);
+    } else ty = type();
+    closeAngle();
+    if (!storage && isStruct(ty))
+      for (auto& [n, ft] : sh.u.structs[ty - STRUCT].fields)
+        if (isStruct(ft)) fail(t, field + ": a uniform's struct holds numbers, vectors and matrices (WGSL aligns a struct in a uniform to 16 bytes, which its storage layout doesn't): " + tyName(ty) + "'s " + n + " is a struct");
+    if (std::string m = unshareable(ty); !m.empty())
+      fail(t, field + ": a " + (storage ? "storage buffer" : "uniform") + " holds numbers, vectors, matrices and structs of them: " + (m[0] == 'a' ? "this is " : "") + m);
+    return ty;
+  }
+  Struct strukt(const GpuFnSrc& d, Group& group) {
     start(d);
     next();  // type
     Struct st;
@@ -1053,18 +1164,35 @@ struct Tr {
     expect('=');
     Tok t = cur;
     if (!accept('{')) fail(t, "a gpu fn's struct is a type of {fields}: type " + st.name + " = {x: num, ...}");
+    Tok first;
     while (!accept('}')) {
       if (at(T_EOF)) fail(cur, "expected '}'");
       Tok f = cur;
       int s = ident();
       for (auto& [n, _] : st.fields) if (n == symName(s)) fail(f, symName(s) + " is listed twice");
       expect(':');
+      bool res = at(T_ID) && (symName(cur.sym) == "uniform" || symName(cur.sym) == "storage") && peek().t == '<';
+      if (st.fields.empty()) first = f;
+      else if (res != !group.bindings.empty())
+        fail(res ? f : first, "a type is a struct of values or a group of resources (uniform<T>, storage<T>): " + st.name + " has both");
+      if (res) {
+        bool storage = symName(cur.sym) == "storage";
+        next(), next();
+        Binding b;
+        b.name = symName(s), b.space = storage ? STORAGE : UNIFORM, b.ty = resource(storage, b.name);
+        b.id = st.name + "_" + b.name;
+        group.bindings.push_back(b);
+        st.fields.push_back({b.name, b.ty});
+        accept(',');
+        continue;
+      }
       int ft = type();
-      if (ft == VOID || ft == TABLE) fail(f, "a struct's fields are numbers, bools, vectors, matrices and structs");
+      if (ft == VOID || ft == TABLE || isGroup(ft)) fail(f, "a struct's fields are numbers, bools, vectors, matrices and structs");
       st.fields.push_back({symName(s), ft});
       accept(',');
     }
     if (st.fields.empty()) fail(t, "a struct has fields");
+    group.name = st.name;
     return st;
   }
 
@@ -1155,13 +1283,21 @@ int GpuCtx::strukt(Key k, const GpuFile& at, const Tok& from) {
     failed(at, from.p, from.line, "a struct can't hold itself, directly or through others"), abort();
   busy.push_back(k);
   Tr t{*this, *k.first};
-  Struct st = t.strukt(k.first->types[k.second]);
+  Group g;
+  Struct st = t.strukt(k.first->types[k.second], g);
   busy.pop_back();
   for (auto& o : u.structs)  // WGSL has one struct of a name, and structs keep theirs
     if (o.name == st.name)
       failed(at, from.p, from.line, "two files' structs are named " + st.name + ", and a shader holds one struct of a name: rename one"), abort();
+  for (auto& o : u.groups)
+    if (o.name == st.name)
+      failed(at, from.p, from.line, "two files' groups are named " + st.name + ", and a shader holds one group of a name: rename one"), abort();
+  if (!g.bindings.empty()) {  // a group: its resources are the shader's, named Group_name
+    u.groups.push_back(std::move(g));
+    return structOf[k] = GROUP + (int)u.groups.size() - 1;
+  }
   u.structs.push_back(std::move(st));
-  return structOf[k] = (int)u.structs.size() - 1;
+  return structOf[k] = STRUCT + (int)u.structs.size() - 1;
 }
 
 // ---- WGSL, from a unit ----
@@ -1187,7 +1323,10 @@ struct Wgsl {
       case LOCAL: return slotName(n.a);
       case GVAR: return u.tables[n.a].id;
       case INDEX: return k(0) + "[" + k(1) + "]";
-      case FIELD: case SWIZZLE: return k(0) + "." + n.s;
+      case FIELD:
+        if (isGroup(at(u.kid(n, 0)).ty)) return u.groups[at(u.kid(n, 0)).ty - GROUP].bindings[n.a].id;  // a resource
+        return k(0) + "." + n.s;
+      case SWIZZLE: return k(0) + "." + n.s;
       case METHOD: return n.s + "(" + list(n) + ")";
       case NEG: return "(-" + k(0) + ")";
       case NOT: return "(!" + k(0) + ")";
@@ -1199,7 +1338,15 @@ struct Wgsl {
       }
       case SELECT: return "select(" + k(2) + ", " + k(1) + ", " + k(0) + ")";
       case CONV: return ty(n.ty) + "(" + k(0) + ")";
-      case CALL: case BUILTIN: return n.s + "(" + list(n) + ")";
+      case CALL: {  // (a group isn't passed: its resources are the shader's)
+        std::string s;
+        for (int i = 0; i < n.nk; i++)
+          if (!isGroup(at(u.kid(n, i)).ty)) s += (s.empty() ? "" : ", ") + ex(u.kid(n, i));
+        return n.s + "(" + s + ")";
+      }
+      case BUILTIN:
+        if (n.a == B_LENGTH) return "arrayLength(&" + k(0) + ")";
+        return n.s + "(" + list(n) + ")";
       case STRUCT_: return u.structs[n.a].name + "(" + list(n) + ")";
       case ARRAY_: return ty(n.ty) + "(" + list(n) + ")";
     }
@@ -1237,6 +1384,7 @@ struct Wgsl {
       case RETURN: return line(ind, n.nk ? "return " + ex(k(0)) + ";" : "return;");
       case BREAK: return line(ind, "break;");
       case DISCARD: return line(ind, "discard;");
+      case CALL: return line(ind, ex(x) + ";");
       case CONTINUE: return line(ind, "continue;");
       case SWITCH: {
         line(ind, "switch (" + ex(k(0)) + ") {");
@@ -1257,9 +1405,12 @@ struct Wgsl {
   }
   std::string function(const Fn& f) {
     fn = &f, out = "fn " + f.entry + "(";
-    for (size_t i = 0; i < f.params.size(); i++) out += (i ? ", " : "") + std::string("p_") + f.params[i] + ": " + ty(f.types[i]);
+    bool first = true;
+    for (size_t i = 0; i < f.params.size(); i++)
+      if (!isGroup(f.types[i])) out += (first ? "" : ", ") + std::string("p_") + f.params[i] + ": " + ty(f.types[i]), first = false;
     out += ")" + (f.result == VOID ? std::string() : " -> " + ty(f.result)) + " {\n";
-    for (size_t i = 0; i < f.params.size(); i++) line(1, "var l_" + f.params[i] + " = p_" + f.params[i] + ";");
+    for (size_t i = 0; i < f.params.size(); i++)
+      if (!isGroup(f.types[i])) line(1, "var l_" + f.params[i] + " = p_" + f.params[i] + ";");
     block(f.body, 1);
     return out + "}\n";
   }
@@ -1286,7 +1437,7 @@ struct Wgsl {
 }  // namespace
 
 const char* tyName(const Unit& u, int t) {
-  return isArray(t) ? u.arrays[t - ARRAY].name.c_str() : t >= STRUCT ? u.structs[t - STRUCT].name.c_str() : TY_NAMES[t];
+  return isArray(t) ? u.arrays[t - ARRAY].name.c_str() : isGroup(t) ? u.groups[t - GROUP].name.c_str() : t >= STRUCT ? u.structs[t - STRUCT].name.c_str() : TY_NAMES[t];
 }
 
 // Which nodes are f32 literals alone, or arithmetic, comparisons, ?: and std/math's functions of only those: WGSL reads an
@@ -1349,18 +1500,19 @@ std::vector<std::pair<std::string, std::string>> entryPoint(const Unit& u, const
   if (f.stage == GPU_VERTEX) {
     r.stage = "vertex", r.varyings = name(f.result);
     params = "@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32";
-    for (size_t i = 0; i < f.types.size(); i++) arg("VertexIn(vi, ii)");
+    for (int t : f.types) if (!isGroup(t)) arg("VertexIn(vi, ii)");
     std::string t = io(f.result);
     body = "  let r = " + f.entry + "(" + args + ");\n  return " + t + "(" + each(f.result, "r") + ");\n";
     out.push_back({r.main, "@" "vertex fn " + r.main + "(" + params + ") -> " + t + " {\n" + body + "}\n"});
   } else if (f.stage == GPU_FRAGMENT) {
     r.stage = "fragment";
     int vt = -1;
-    for (int t : f.types) if (name(t) != "FragmentIn") vt = t;
+    for (int t : f.types) if (name(t) != "FragmentIn" && !isGroup(t)) vt = t;
     std::string coord = vt >= 0 ? "io.position" : "coord";
     params = (vt >= 0 ? "io: " + io(vt) : std::string("@builtin(position) coord: vec4f")) + ", @builtin(front_facing) front: bool";
     if (vt >= 0) r.varyings = name(vt);
-    for (int t : f.types) arg(t == vt ? name(t) + "(" + each(t, "io") + ")" : "FragmentIn(" + coord + ", front)");
+    for (int t : f.types)
+      if (!isGroup(t)) arg(t == vt ? name(t) + "(" + each(t, "io") + ")" : "FragmentIn(" + coord + ", front)");
     std::string call = f.entry + "(" + args + ")", ret;
     if (f.result == V4) ret = "@location(0) vec4f", body = "  return " + call + ";\n";
     else {
@@ -1375,12 +1527,52 @@ std::vector<std::pair<std::string, std::string>> entryPoint(const Unit& u, const
     out.push_back({r.main, "@" "fragment fn " + r.main + "(" + params + ") -> " + ret + " {\n" + body + "}\n"});
   } else {
     r.stage = "compute", r.size = f.size[0] * f.size[1] * f.size[2];
-    for (size_t i = 0; i < f.types.size(); i++) arg("ComputeIn(gid.x, gid.y, gid.z, li)");
+    for (int t : f.types) if (!isGroup(t)) arg("ComputeIn(gid.x, gid.y, gid.z, li)");
     std::string size = std::to_string(f.size[0]) + ", " + std::to_string(f.size[1]) + ", " + std::to_string(f.size[2]);
     out.push_back({r.main, "@" "compute @workgroup_size(" + size + ") fn " + r.main +
                                "(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) li: u32) {\n  " + f.entry + "(" + args + ");\n}\n"});
   }
   return out;
+}
+
+// The resource groups of the gpu fns going in one shader: each's in its parameters' order, a group seen before keeping its
+// place; @group(n) is the n-th. A resource any of them sets is read_write, and then no vertex fn may use it.
+std::string bindGroups(const std::vector<const Unit*>& us, std::vector<Bound>& out, std::string& err) {
+  for (const Unit* u : us) {
+    const Fn& root = u->fns.back();
+    for (int t : root.types) {
+      if (!isGroup(t)) continue;
+      const Group& g = u->groups[t - GROUP];
+      Bound* b = nullptr;
+      for (auto& o : out) if (o.name == g.name) b = &o;
+      if (!b) {
+        out.push_back({g.name});
+        b = &out.back();
+        for (auto& r : g.bindings) b->res.push_back({r.name, r.id, tyName(*u, r.ty), r.space, false, ""});
+      }
+      if (b->res.size() != g.bindings.size()) { err = "two groups named " + g.name + " differ: rename one"; return ""; }
+      for (size_t i = 0; i < g.bindings.size(); i++) {
+        auto& r = b->res[i];
+        const Binding& x = g.bindings[i];
+        if (r.name != x.name || r.type != tyName(*u, x.ty) || r.space != x.space) { err = "two groups named " + g.name + " differ: rename one"; return ""; }
+        r.written |= x.written;
+        if (root.stage == GPU_VERTEX && x.used && r.vertex.empty()) r.vertex = root.name;
+        if (x.written && r.setter.empty()) r.setter = root.name;
+      }
+    }
+  }
+  std::string s;
+  for (size_t gi = 0; gi < out.size(); gi++)
+    for (size_t bi = 0; bi < out[gi].res.size(); bi++) {
+      auto& r = out[gi].res[bi];
+      if (r.written && !r.vertex.empty()) {
+        err = out[gi].name + "." + r.name + ": " + r.setter + " sets it, and " + r.vertex + ", a vertex fn, reads it: a vertex fn reads only storage nothing in its pipeline sets (WebGPU's rule)";
+        return "";
+      }
+      s += "@group(" + std::to_string(gi) + ") @binding(" + std::to_string(bi) + ") var<" +
+           (r.space == UNIFORM ? "uniform" : r.written ? "storage, read_write" : "storage, read") + "> " + r.id + ": " + r.type + ";\n";
+    }
+  return s;
 }
 
 GpuInfo translate(const GpuFile& file, size_t i, const GpuModule& module, const GpuFail& fail) {
@@ -1416,6 +1608,9 @@ GpuInfo translate(const GpuFile& file, size_t i, const GpuModule& module, const 
   for (auto& g : u.tables) { std::string s = w.table(g); decls += s, r.decls.push_back({g.id, s}); }
   if (std::any_of(u.nodes.begin(), u.nodes.end(), [](const Node& n) { return n.op == BIN && n.b && n.ty == I32; }))
     decls += IMOD, r.decls.push_back({"fut_imod", IMOD});
+  std::vector<Bound> bound;
+  std::string err;
+  decls += bindGroups({&u}, bound, err);  // (not among decls: wgsl([f, g]) numbers the groups of all)
   for (auto& f : u.fns) { std::string s = w.function(f); all += s + "\n", r.decls.push_back({f.entry, s}); }
   if (top.stage) {
     for (auto& [name, text] : entryPoint(u, top, r)) {
@@ -1453,6 +1648,10 @@ static void unitState(StateIO& io, std::shared_ptr<const gpu::Unit>& p) {
   io.pods(u.kids), io.pods(u.vals), io.pods(u.folds);
   io.each(u.structs, [&](gpu::Struct& s) { io.str(s.name), io.each(s.fields, [&](auto& f) { io.str(f.first), io.raw(f.second); }); });
   io.each(u.arrays, [&](gpu::Array& a) { io.raw(a.elem), io.raw(a.n), io.str(a.name); });
+  io.each(u.groups, [&](gpu::Group& g) {
+    io.str(g.name);
+    io.each(g.bindings, [&](gpu::Binding& b) { io.str(b.name), io.str(b.id), io.raw(b.space), io.raw(b.ty), io.raw(b.written), io.raw(b.used); });
+  });
   io.each(u.tables, [&](gpu::Table& t) { io.str(t.name), io.str(t.id), io.raw(t.elem), io.pods(t.dims), io.pods(t.vals); });
   io.each(u.fns, [&](gpu::Fn& f) {
     io.str(f.name), io.str(f.entry), io.str(f.file), io.each(f.params, [&](std::string& x) { io.str(x); }), io.pods(f.types);
@@ -1492,8 +1691,32 @@ static GpuInfo gpuInfoOf(V f) {
   if (!found) ERR("@argument wgsl(): %s is not a gpu fn (declare it gpu fn %s(...))", symName(as<Fn>(f)->name).c_str(), symName(as<Fn>(f)->name).c_str());
   return i;
 }
-// wgsl([f, g, ...]): their translations in one, each struct, const and fn once (what they share, they share), and the
-// entries, in order. Two declarations of one name that differ (structs of one name from two files) are an error.
+// The groups of a shader, as std/gpu lays them out: [{name, resources: [{name, type}]}], type WebGPU's binding type
+// (uniform, read-only-storage, storage), group n the n-th
+static V groupsValue(const std::vector<Bound>& bound) {
+  List* gs = make<List>();
+  volatile V keep[4] = {box(gs)};
+  (void)keep;
+  for (auto& b : bound) {
+    Map* g = make<Map>();
+    keep[1] = box(g);
+    gs->v.push_back(box(g));
+    List* rs = make<List>();
+    keep[2] = box(rs);
+    mapPut(g, "name", box(newStr(b.name))), mapPut(g, "resources", box(rs));
+    for (auto& x : b.res) {
+      Map* m = make<Map>();
+      keep[3] = box(m);
+      rs->v.push_back(box(m));
+      mapPut(m, "name", box(newStr(x.name)));
+      mapPut(m, "type", box(newStr(x.space == gpu::UNIFORM ? "uniform" : x.written ? "storage" : "read-only-storage")));
+    }
+  }
+  return box(gs);
+}
+// wgsl([f, g, ...]): their translations in one, each struct, const and fn once (what they share, they share), their
+// groups bound (bindGroups), and the entries, in order. Two declarations of one name that differ (structs of one name
+// from two files) are an error.
 static V wgslOfAll(V fs) {
   std::vector<GpuInfo> infos;
   for (V f : as<List>(fs)->v) infos.push_back(gpuInfoOf(f));
@@ -1506,16 +1729,25 @@ static V wgslOfAll(V fs) {
         if (it->second != text && clash.empty()) clash = name;
         continue;
       }
-      (text.compare(0, 3, "fn ") == 0 ? fns : types) += text + (text.compare(0, 3, "fn ") == 0 ? "\n" : "");
+      bool fn = text.compare(0, 3, "fn ") == 0 || text.compare(0, 1, "@") == 0;  // (an entry point's wrapper too)
+      (fn ? fns : types) += text + (fn ? "\n" : "");
     }
   if (!clash.empty()) ERR("@argument wgsl(): these gpu fns use two different declarations named %s (structs of one name in two files?): rename one", clash.c_str());
+  std::vector<const gpu::Unit*> units;
+  for (auto& i : infos) units.push_back(i.unit.get());
+  std::vector<Bound> bound;
+  std::string err;
+  types += gpu::bindGroups(units, bound, err);
+  if (!err.empty()) ERR("@argument wgsl(): %s", err.c_str());
   Map* m = make<Map>();
-  volatile V keep[2] = {box(m)};
+  volatile V keep[3] = {box(m)};
   (void)keep;
   List* entries = make<List>();
   keep[1] = box(entries);
   for (auto& i : infos) entries->v.push_back(box(newStr(i.entry)));
   mapPut(m, "wgsl", box(newStr(types + (types.empty() ? "" : "\n") + fns))), mapPut(m, "entries", box(entries));
+  keep[2] = groupsValue(bound);
+  mapPut(m, "groups", keep[2]);
   return box(m);
 }
 static V n_wgsl(V f) {
@@ -1534,6 +1766,10 @@ static V n_wgsl(V f) {
   mapPut(m, "names", box(names)), mapPut(m, "types", box(types));
   if (!i.stage.empty())  // an entry point's: its stage, its WGSL entry point, the struct between the stages, its workgroup
     mapPut(m, "stage", box(newStr(i.stage))), mapPut(m, "main", box(newStr(i.main))), mapPut(m, "varyings", box(newStr(i.varyings))), mapPut(m, "size", box((double)i.size));
+  std::vector<Bound> bound;
+  std::string err;
+  gpu::bindGroups({i.unit.get()}, bound, err);
+  mapPut(m, "groups", groupsValue(bound));
   return box(m);
 }
 void gpuEvalInit();

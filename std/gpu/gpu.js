@@ -28,8 +28,8 @@ const note = (m) => (notes += (notes ? "\n" : "") + m);
 const message = (e) => String(e?.message ?? e).replace(/[\n ]+$/, "");
 
 // ---- the registry
-const CTX = 1, BUFFER = 2, SHADER = 3, COMPUTE = 4, RENDER = 5, BIND = 6;
-const kindNames = ["", "context", "buffer", "shader", "compute pipeline", "render pipeline", "bind group"];
+const CTX = 1, BUFFER = 2, SHADER = 3, COMPUTE = 4, RENDER = 5, BIND = 6, LAYOUT = 7;
+const kindNames = ["", "context", "buffer", "shader", "compute pipeline", "render pipeline", "bind group", "bind group layout"];
 const objs = new Map();  // handle -> {kind, g (its context's handle), p (the WebGPU object, or a context), size}
 let nextId = 1, windowCtx = 0;
 function add(kind, g, p, size = 0) {
@@ -51,6 +51,28 @@ function get(g, h, k, k2 = 0) {  // h must be a live k (or k2) of context g
 }
 function releaseObj(o) {
   if (o.kind == BUFFER) o.p.destroy();
+}
+// "12 0 15": handles (0: none), each a live k of context g; their objects (null for none), or null and the error
+function handles(g, s, k, what) {
+  const out = [];
+  for (const w of (s ?? "").split(" ").filter(Boolean)) {
+    const h = Number(w);
+    if (!Number.isInteger(h)) return fail(`${what}: "${s}" is not a list of handles`), null;
+    if (h == 0) { out.push(null); continue; }
+    const o = get(g, h, k);
+    if (!o) return fail(`${what}: ${out.length}: ${err}`), null;
+    out.push(o.p);
+  }
+  return out;
+}
+// a pipeline's layout of its groups' layouts (handles), or "auto" (none given); null and the error if one is wrong
+function pipelineLayout(c, g, layouts, what) {
+  const ls = handles(g, layouts, LAYOUT, what);
+  if (!ls) return null;
+  if (!ls.length) return "auto";
+  const i = ls.indexOf(null);
+  if (i >= 0) return fail(`${what}: group ${i} has no layout`), null;
+  return c.dev.createPipelineLayout({ bindGroupLayouts: ls });
 }
 
 // ---- fut's memory: a ptr is an address in it, good for the call
@@ -101,9 +123,9 @@ function pass(c, draws, load) {  // one render pass of draws ([pipeline, bind, v
     colorAttachments: [{ view: c.view, loadOp: load, storeOp: "store", clearValue: c.clear }],
     depthStencilAttachment: { view: c.depthView, depthLoadOp: load, depthStoreOp: "store", depthClearValue: 1 },
   });
-  for (const [pipe, bind, vbuf, count] of draws) {
+  for (const [pipe, binds, vbuf, count] of draws) {
     p.setPipeline(pipe);
-    if (bind) p.setBindGroup(0, bind);
+    binds.forEach((b, i) => b && p.setBindGroup(i, b));
     if (vbuf) p.setVertexBuffer(0, vbuf);
     p.draw(count);
   }
@@ -284,12 +306,14 @@ export async function fg_shader(g, wgsl) {
   return fail(msgs || scopeErr || "fg_shader: could not compile"), 0;
 }
 
-export async function fg_compute(g, shader, entry) {
+export async function fg_compute(g, shader, entry, layouts) {
   const c = ctx(g), s = c ? get(g, shader, SHADER) : null;
   if (!s) return 0;
-  let p = null;
-  const ok = await scoped(c, () => void (p = c.dev.createComputePipeline({ layout: "auto", compute: { module: s.p, entryPoint: entry || undefined } })));
-  return ok ? add(COMPUTE, g, p) : 0;
+  let p = null, layout = null;
+  const ok = await scoped(c, () => {
+    if ((layout = pipelineLayout(c, g, layouts, "fg_compute: layouts"))) p = c.dev.createComputePipeline({ layout, compute: { module: s.p, entryPoint: entry || undefined } });
+  });
+  return ok && layout ? add(COMPUTE, g, p) : 0;
 }
 
 const SIZES = {  // vertex formats, and their sizes in bytes
@@ -301,7 +325,7 @@ const SIZES = {  // vertex formats, and their sizes in bytes
 };
 const TOPOLOGIES = ["triangle-list", "point-list", "line-list", "triangle-strip", "line-strip"];
 
-export async function fg_render(g, shader, vs, fs, attrs, topology) {
+export async function fg_render(g, shader, vs, fs, attrs, topology, layouts) {
   const c = ctx(g), s = c ? get(g, shader, SHADER) : null;
   if (!s) return 0;
   const depth = (topology & 8) != 0;  // 8: test and write the depth buffer (nearer fragments win)
@@ -318,15 +342,46 @@ export async function fg_render(g, shader, vs, fs, attrs, topology) {
     va.push({ format: f, offset: stride, shaderLocation: va.length }), (stride += SIZES[f]);
   }
   const d = {
-    layout: "auto",
+    layout: null,
     vertex: { module: s.p, entryPoint: vs || undefined, buffers: va.length ? [{ arrayStride: stride, stepMode: "vertex", attributes: va }] : [] },
     fragment: { module: s.p, entryPoint: fs || undefined, targets: [{ format: c.format, blend }] },
     primitive: { topology: TOPOLOGIES[topology] },
     depthStencil: { format: "depth24plus", depthWriteEnabled: depth, depthCompare: depth ? "less" : "always" },
   };
   let p = null;
-  const ok = await scoped(c, () => void (p = c.dev.createRenderPipeline(d)));
-  return ok ? add(RENDER, g, p) : 0;
+  const ok = await scoped(c, () => {
+    if ((d.layout = pipelineLayout(c, g, layouts, "fg_render: layouts"))) p = c.dev.createRenderPipeline(d);
+  });
+  return ok && d.layout ? add(RENDER, g, p) : 0;
+}
+
+// A group's layout: its resources' binding types in order, "uniform", "read-only-storage" or "storage" (read_write),
+// each seen by every stage that may (a read_write one by fragment and compute: a vertex stage can't take one).
+const ALL = 1 | 2 | 4, FRAGMENT_COMPUTE = 2 | 4;  // GPUShaderStage: VERTEX 1, FRAGMENT 2, COMPUTE 4
+export async function fg_layout(g, types) {
+  const c = ctx(g);
+  if (!c) return 0;
+  const entries = [];
+  for (const t of (types ?? "").split(" ").filter(Boolean)) {
+    if (t != "uniform" && t != "read-only-storage" && t != "storage") return fail(`fg_layout: a binding is uniform, read-only-storage or storage, not ${t}`), 0;
+    entries.push({ binding: entries.length, visibility: t == "storage" ? FRAGMENT_COMPUTE : ALL, buffer: { type: t } });
+  }
+  let l = null;
+  const ok = await scoped(c, () => void (l = c.dev.createBindGroupLayout({ entries })));
+  return ok ? add(LAYOUT, g, l) : 0;
+}
+
+// A bind group of a layout: buffers (handles, in binding order)
+export async function fg_group(g, layout, buffers) {
+  const c = ctx(g), l = c ? get(g, layout, LAYOUT) : null;
+  if (!l) return 0;
+  const bs = handles(g, buffers, BUFFER, "fg_group: binding");
+  if (!bs) return 0;
+  const i = bs.indexOf(null);
+  if (i >= 0) return fail(`fg_group: binding ${i} has no buffer`), 0;
+  let bg = null;
+  const ok = await scoped(c, () => void (bg = c.dev.createBindGroup({ layout: l.p, entries: bs.map((b, i) => ({ binding: i, resource: { buffer: b } })) })));
+  return ok ? add(BIND, g, bg) : 0;
 }
 
 export async function fg_bind(g, pipeline, ...bs) {
@@ -343,15 +398,16 @@ export async function fg_bind(g, pipeline, ...bs) {
   return ok ? add(BIND, g, bg) : 0;
 }
 
-export function fg_dispatch(g, pipeline, bind, x, y, z) {
-  const c = ctx(g), p = c ? get(g, pipeline, COMPUTE) : null, b = p && bind ? get(g, bind, BIND) : null;
-  if (!p || (bind && !b)) return;
+// binds: the bind groups, "h0 h1 ...", group i the i-th (0: none)
+export function fg_dispatch(g, pipeline, binds, x, y, z) {
+  const c = ctx(g), p = c ? get(g, pipeline, COMPUTE) : null, bs = p ? handles(g, binds, BIND, "fg_dispatch: group") : null;
+  if (!p || !bs) return;
   if (x < 0 || y < 0 || z < 0) return void fail("fg_dispatch: negative workgroup counts");
   flush(c);
   later(c, () => {
     const enc = c.dev.createCommandEncoder(), pass = enc.beginComputePass();
     pass.setPipeline(p.p);
-    if (b) pass.setBindGroup(0, b.p);
+    bs.forEach((b, i) => b && pass.setBindGroup(i, b));
     pass.dispatchWorkgroups(x, y, z), pass.end(), submit(c, enc);
   });
 }
@@ -371,13 +427,14 @@ export function fg_frame(g, rgb) {
   return 1;
 }
 
-export function fg_draw(g, pipeline, bind, vbuf, count) {
+// binds: as fg_dispatch's
+export function fg_draw(g, pipeline, binds, vbuf, count) {
   const c = ctx(g), p = c ? get(g, pipeline, RENDER) : null;
-  const b = p && bind ? get(g, bind, BIND) : null, v = p && (!bind || b) && vbuf ? get(g, vbuf, BUFFER) : null;
-  if (!p || (bind && !b) || (vbuf && !v)) return;
+  const bs = p ? handles(g, binds, BIND, "fg_draw: group") : null, v = bs && vbuf ? get(g, vbuf, BUFFER) : null;
+  if (!p || !bs || (vbuf && !v)) return;
   if (!c.frame) return void fail("fg_draw: no frame (call fg_frame first)");
   if (count < 0) return void fail("fg_draw: a negative vertex count");
-  (c.batch ??= []).push([p.p, b?.p, v?.p, count]);  // (sent by flush)
+  (c.batch ??= []).push([p.p, bs, v?.p, count]);  // (sent by flush)
 }
 
 export function fg_present(g) {

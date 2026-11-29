@@ -256,6 +256,77 @@ test "entry points: a gpu vertex fn and fragment fn draw, as they compute on the
   expect err(fn() { g.compute({entry: scale}) }).has("scale is a plain gpu fn, not a gpu compute fn")
 }
 
+// Groups: what entry points read and set, a parameter's type: on the GPU a g.group of buffers, on the CPU a map of values
+type Tint = {color: vec4f, gain: num}
+type Spot = {at: vec2f, size: num, shade: num}
+type Spots = {spots: storage<list<Spot>>}
+type Paint = {tint: uniform<Tint>}
+type Lit = {position: vec4f, shade: num}
+gpu vertex fn spotVs(v: VertexIn, s: Spots): Lit {
+  var sp = s.spots[v.index / 6]
+  var corners = [vec2f(0, 0), vec2f(1, 0), vec2f(0, 1), vec2f(1, 0), vec2f(1, 1), vec2f(0, 1)]
+  return {position: vec4f(sp.at + corners[v.index % 6] * sp.size, 0, 1), shade: sp.shade}
+}
+gpu fragment fn spotFs(o: Lit, p: Paint): vec4f { return p.tint.color * (o.shade * p.tint.gain) }
+type Grow = {spots: storage<list<Spot>>, seen: storage<list<u32>>}
+gpu compute(8) fn grow(c: ComputeIn, k: Grow) {
+  if c.x >= k.spots.len() { return }
+  k.spots[c.x].size *= 2
+  k.seen[c.x] += c.x + 1
+}
+
+type XY = {x: uniform<vec4f>, y: uniform<vec4f>, out: storage<list<num>>}
+type YX = {y: uniform<vec4f>, x: uniform<vec4f>, out: storage<list<num>>}
+gpu compute(1) fn readX(c: ComputeIn, g: XY) { g.out[0] = g.x.x }
+gpu compute(1) fn readX2(c: ComputeIn, g: YX) { g.out[0] = g.x.x }
+
+test "groups: one group serves pipelines whose groups list its resources in other orders" {
+  var ux = g.storage(f32s(1))
+  var x = g.uniform(gpu.layout({v: "vec4f"}))
+  x.set({v: [1, 0, 0, 0]})
+  var y = g.uniform(gpu.layout({v: "vec4f"}))
+  y.set({v: [2, 0, 0, 0]})
+  var both = g.group({x: x, y: y, out: ux})
+  g.run(g.compute({entry: readX, groups: [both]}), 1)
+  expect ux.read(nil)[0] == 1
+  g.run(g.compute({entry: readX2, groups: [both]}), 1)
+  expect ux.read(nil)[0] == 1
+}
+
+test "groups: entry points read and set a pipeline's groups, as on the CPU" {
+  var SpotL = gpu.layout({at: "vec2f", size: "f32", shade: "f32"})
+  var spots = [{at: vec2f(-1, -1), size: 1, shade: 0.25}, {at: vec2f(0, 0), size: 1, shade: 0.5}]
+  var tint = {color: vec4f(1, 0.5, 0.25, 1), gain: 2}
+  var sbuf = g.storage(SpotL.pack(spots, true))
+  var u = g.uniform(gpu.layout({color: "vec4f", gain: "f32"}))
+  u.set(tint)
+  var p = g.render({vertex: spotVs, fragment: spotFs, groups: [g.group({spots: sbuf}), g.group({tint: u})]})
+  g.frame(0x102030).draw(p, nil, 12)
+  var px = g.pixels()
+  var at = fn(x, y) { var i = (y * 64 + x) * 4 return [px[i], px[i + 1], px[i + 2], px[i + 3]] }
+  var cpu = {spots: spots}
+  for t in [[16, 48, 0], [48, 16, 1]] {
+    var c = spotFs(spotVs({index: t[2] * 6, instance: 0}, cpu), {tint: tint}) * 255
+    var got = at(t[0], t[1])
+    for k in 0..4 { expect math.abs(got[k] - c[k]) <= 1 }
+  }
+  expect at(48, 48) == [16, 32, 48, 255]  // neither
+  var seen = g.storage(u32s(2))
+  var k = g.compute({entry: grow, groups: [g.group({spots: sbuf, seen: seen})]})
+  g.run(k, 2)
+  g.run(k, 2)
+  var back = sbuf.read(nil)
+  var cpuK = {spots: spots, seen: [0, 0]}
+  for i in 0..2 { grow({x: i, y: 0, z: 0, local: i}, cpuK); grow({x: i, y: 0, z: 0, local: i}, cpuK) }
+  expect back[2] == cpuK.spots[0].size && back[6] == cpuK.spots[1].size && back[2] == 4
+  var s = u32s(2)
+  seen.read(s)
+  expect s[0] == cpuK.seen[0] && s[1] == cpuK.seen[1] && s[1] == 4
+  expect err(fn() { g.frame(0).draw(g.render({vertex: spotVs, fragment: spotFs}), nil, 3) }).has("this pipeline takes 2 groups (Spots, Paint), and has 0")
+  expect err(fn() { k.groups = [g.group({spots: sbuf})] g.run(k, 2) }).has("a group for Grow needs spots, seen, and this has no seen")
+  expect err(fn() { k.groups = [g.group({spots: sbuf, seen: seen, more: seen})] g.run(k, 2) }).has("a group for Grow has spots, seen, not more")
+}
+
 test "map and paint say what is wrong with a gpu fn's shape or args" {
   expect err(fn() { g.map(bands, f32s(4), []) }).has("bands takes and returns num, vec2f or vec4f")
   expect err(fn() { g.map(scale, f32s(4), [1]) }).has("scale takes 2 args after its first parameter, got 1")

@@ -18,7 +18,13 @@
 //   while present() { g.frame(0).paint(sky, [clock()]) }
 //
 // Or a pipeline's stages: gpu vertex fn and gpu fragment fn (g.render({vertex: vs, fragment: fs})), gpu compute(64) fn
-// (g.compute({entry: f})).
+// (g.compute({entry: f})). What they read and write comes in groups of resources, a parameter's type:
+//
+//   type Scene = {frame: uniform<Frame>, parts: storage<list<Part>>}
+//   gpu compute(64) fn step(id: ComputeIn, s: Scene) { if id.x < s.parts.len() { s.parts[id.x].hp += 1 } }
+//   var p = g.compute({entry: step, groups: [g.group({frame: g.uniform(F), parts: g.storage(data)})]})
+//
+// On the CPU the group is a map of the resources' values ({frame: {...}, parts: [...]}), its storage set in place.
 
 extern gpu fn fg_error(): str
 extern gpu fn fg_open(int, int, int): long
@@ -26,12 +32,14 @@ extern gpu fn fg_buffer(long, ptr, long, int): long
 extern gpu fn fg_write(long, long, ptr, long)
 extern gpu fn fg_read(long, long, ptr, long): long
 extern gpu fn fg_shader(long, str): long
-extern gpu fn fg_compute(long, long, str): long
-extern gpu fn fg_render(long, long, str, str, str, int): long
+extern gpu fn fg_compute(long, long, str, str): long
+extern gpu fn fg_render(long, long, str, str, str, int, str): long
 extern gpu fn fg_bind(long, long, long, long, long, long, long): long
-extern gpu fn fg_dispatch(long, long, long, int, int, int)
+extern gpu fn fg_layout(long, str): long
+extern gpu fn fg_group(long, long, str): long
+extern gpu fn fg_dispatch(long, long, str, int, int, int)
 extern gpu fn fg_frame(long, int): int
-extern gpu fn fg_draw(long, long, long, long, int)
+extern gpu fn fg_draw(long, long, str, long, int)
 extern gpu fn fg_present(long)
 extern gpu fn fg_pixels(long, ptr): long
 extern gpu fn fg_release(long)
@@ -139,11 +147,66 @@ pub class Uniform : Buffer {
   fn set(values: map) { self.write(self.layout.pack([values], true)) }
 }
 
+// A group of resources: buffers by name, as a gpu fn's group type has them (uniform<T>: a uniform buffer, storage<T>: a
+// storage one). Its bind groups are made as pipelines need them, one for each layout; it keeps the buffers it was given.
+pub class Group {
+  var g
+  var res
+  var binds  // a layout's handle -> its bind group
+  fn init(g, res: map) {
+    self.g = g
+    self.res = {}
+    self.binds = {}
+    for k in res { self.res[k] = res[k] }
+  }
+  fn bindFor(l: map): num {
+    var key = "{l.h} {l.names.join(" ")}"  // (two groups' layouts may be one, their resources in other orders)
+    if !self.binds.has(key) {
+      var hs = ""
+      for n in l.names {
+        if !self.res.has(n) { throw "gpu: a group for {l.name} needs {l.names.join(", ")}, and this has no {n}" }
+        if !isa(self.res[n], Buffer) && !isa(self.res[n], Uniform) { throw "gpu: a group's {n} is a gpu buffer (g.uniform, g.storage), got {typeOf(self.res[n])}" }
+        hs += (hs == "" ? "" : " ") + "{self.res[n].h}"
+      }
+      if self.res.len() != l.names.len() {
+        for n in self.res {
+          var known = false
+          for m in l.names { if m == n { known = true } }
+          if !known { throw "gpu: a group for {l.name} has {l.names.join(", ")}, not {n}" }
+        }
+      }
+      self.binds[key] = check(fg_group(self.g.h, l.h, hs), "gpu group {l.name}")
+    }
+    return self.binds[key]
+  }
+  fn free() {
+    for k in self.binds { fg_release(self.binds[k]) }
+    self.binds = {}
+  }
+}
+
 pub class Pipeline {
   var g
   var h = 0
   var bind = 0
   var size = 64
+  var layouts  // a gpu fn's groups: [{name, names, h}], group i the i-th (nil: bind's, the shader's own layout)
+  var groups   // the Groups it draws or runs with, one for each of its layouts: p.groups = [...] changes them
+  fn binds(): str {
+    if self.layouts == nil { return "{self.bind}" }
+    var n = self.groups == nil ? 0 : self.groups.len()
+    if n != self.layouts.len() {
+      var want = ""
+      for l in self.layouts { want += (want == "" ? "" : ", ") + l.name }
+      throw "gpu: this pipeline takes {self.layouts.len()} groups ({want}), and has {n}: groups: [g.group(\{...}), ...]"
+    }
+    var s = ""
+    for i in 0..n {
+      if !isa(self.groups[i], Group) { throw "gpu: a pipeline's groups are g.group(\{...})s, got {typeOf(self.groups[i])}" }
+      s += (i == 0 ? "" : " ") + "{self.groups[i].bindFor(self.layouts[i])}"
+    }
+    return s
+  }
   fn free() {
     if self.bind != 0 { fg_release(self.bind) self.bind = 0 }
     if self.h != 0 { fg_release(self.h) self.h = 0 }
@@ -158,13 +221,13 @@ pub class Frame {
   fn paint(f, args: list): Frame {
     var k = self.g.kernel(f, "paint")
     k.setArgs(args, 1)
-    fg_draw(self.g.h, k.p.h, k.p.bind, 0, 3)
+    fg_draw(self.g.h, k.p.h, k.p.binds(), 0, 3)
     checked("gpu paint")
     return self
   }
   // draw count vertices from buf (nil: the vertex shader makes them from its vertex_index)
   fn draw(p: Pipeline, buf, count: num): Frame {
-    fg_draw(self.g.h, p.h, p.bind, buf == nil ? 0 : buf.h, count)
+    fg_draw(self.g.h, p.h, p.binds(), buf == nil ? 0 : buf.h, count)
     checked("gpu draw")
     return self
   }
@@ -177,9 +240,11 @@ pub class Gpu {
   var height = 0
   var shaders  // WGSL text -> its module, so a reloaded program asking again gets the same one
   var kernels  // the pipelines made for gpu fns
+  var layouts  // a group's binding types -> its layout
   fn init(o: map) {
     self.shaders = {}
     self.kernels = {}
+    self.layouts = {}
     self.headless = o.headless == true
     self.width = o.width || 256
     self.height = o.height || 256
@@ -193,6 +258,26 @@ pub class Gpu {
   fn vertices(data: f32s | u32s | i32s | u8s): Buffer { return Buffer(self, data, 1) }
   // a storage buffer, which a draw can also read as vertices: layout.pack(items, true), or numbers of your own
   fn storage(data: f32s | u32s | i32s | u8s): Buffer { return Buffer(self, data, 9) }
+  // a group of resources for a gpu fn's group type: {name: buffer, ...}, a buffer for each of its resources
+  fn group(res: map): Group { return Group(self, res) }
+  // the layouts of a shader's groups (wgsl(f).groups): "" for none, and p's layouts
+  fn layoutsOf(p: Pipeline, groups: list): str {
+    if groups.len() == 0 { return "" }
+    p.layouts = []
+    var hs = ""
+    for gr in groups {
+      var types = ""
+      var names = []
+      for r in gr.resources {
+        types += (types == "" ? "" : " ") + r.type
+        names.push(r.name)
+      }
+      if !self.layouts.has(types) { self.layouts[types] = check(fg_layout(self.h, types), "gpu layout of {gr.name}") }
+      p.layouts.push({name: gr.name, names: names, h: self.layouts[types]})
+      hs += (hs == "" ? "" : " ") + "{self.layouts[types]}"
+    }
+    return hs
+  }
   // a uniform buffer holding one struct of layout
   fn uniform(layout: Layout): Uniform {
     var u = Uniform(self, f32s(layout.size < 4 ? 4 : layout.size), 4)
@@ -200,27 +285,32 @@ pub class Gpu {
     return u
   }
   // {shader: wgsl, entry: "main", bind: [buffers, in binding order], size: its @workgroup_size (64)}; or entry: a
-  // gpu compute fn, whose WGSL comes along (after shader's, if given) and whose workgroup is its own
+  // gpu compute fn, whose WGSL comes along (after shader's, if given) and whose workgroup is its own, and groups: a
+  // g.group for each group it takes, in order
   fn compute(o: map): Pipeline {
     var p = Pipeline()
     p.g = self
     p.size = o.size || 64
     var src = o.shader
     var entry = o.entry || "main"
+    var layouts = ""
     if typeOf(o.entry) == "function" {
       var info = stageOf(o.entry, "compute", "compute pipeline: entry")
-      src = (o.shader || "") + wgsl(o.entry).wgsl
+      src = (o.shader || "") + info.wgsl
       entry = info.main
       p.size = info.size
+      layouts = self.layoutsOf(p, info.groups)
+      p.groups = o.groups
     }
-    p.h = check(fg_compute(self.h, self.shader(src), entry), "gpu compute pipeline")
+    p.h = check(fg_compute(self.h, self.shader(src), entry, layouts), "gpu compute pipeline")
     p.bind = bindings(self, p, o.bind)
     return p
   }
   // {shader: wgsl, vertex: "vs", fragment: "fs", layout: its vertices' Layout (nil: no vertex buffer),
   //  bind: [buffers, in binding order], draw: "triangles" | "points" | "lines" | "strip" | "linestrip",
   //  depth: true (test z from 0 to 1), blend: true (source-over, straight alpha)}; or vertex: a gpu vertex fn and
-  //  fragment: a gpu fragment fn, whose WGSL comes along (after shader's, if given)
+  //  fragment: a gpu fragment fn, whose WGSL comes along (after shader's, if given), and groups: a g.group for each
+  //  group they take (the vertex fn's, then the fragment fn's others)
   fn render(o: map): Pipeline {
     var tops = {triangles: 0, points: 1, lines: 2, strip: 3, linestrip: 4}
     var top = o.draw || "triangles"
@@ -231,15 +321,19 @@ pub class Gpu {
     var src = o.shader
     var vs = o.vertex || "vs"
     var fs = o.fragment || "fs"
+    var layouts = ""
     if typeOf(o.vertex) == "function" || typeOf(o.fragment) == "function" {
       var v = stageOf(o.vertex, "vertex", "render pipeline: vertex")
       var f = stageOf(o.fragment, "fragment", "render pipeline: fragment")
       if f.varyings != "" && f.varyings != v.varyings { throw "gpu render pipeline: {f.name} takes {f.varyings}, and {v.name} returns {v.varyings}" }
-      src = (o.shader || "") + wgsl([o.vertex, o.fragment]).wgsl
+      var both = wgsl([o.vertex, o.fragment])
+      src = (o.shader || "") + both.wgsl
       vs = v.main
       fs = f.main
+      layouts = self.layoutsOf(p, both.groups)
+      p.groups = o.groups
     }
-    p.h = check(fg_render(self.h, self.shader(src), vs, fs, attrs, tops[top] + (o.depth == true ? 8 : 0) + (o.blend == true ? 16 : 0)), "gpu render pipeline")
+    p.h = check(fg_render(self.h, self.shader(src), vs, fs, attrs, tops[top] + (o.depth == true ? 8 : 0) + (o.blend == true ? 16 : 0), layouts), "gpu render pipeline")
     p.bind = bindings(self, p, o.bind)
     return p
   }
@@ -247,7 +341,7 @@ pub class Gpu {
   fn run(p: Pipeline, n: num) {
     var groups = int((n + p.size - 1) / p.size)
     if groups > 65535 { throw "gpu run(): {n} items is {groups} workgroups, more than 65535 (a bigger @workgroup_size?)" }
-    fg_dispatch(self.h, p.h, p.bind, groups, 1, 1)
+    fg_dispatch(self.h, p.h, p.binds(), groups, 1, 1)
     checked("gpu run")
   }
   // begin a frame cleared to 0xRRGGBB; present() shows it (or pixels(), headless)

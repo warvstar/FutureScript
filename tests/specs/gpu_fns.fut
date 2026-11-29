@@ -69,7 +69,7 @@ test "wgsl(f): its WGSL, with the gpu fns it calls, and its signature" {
 test "what the GPU doesn't have is a compile error, saying what to write" {
   expect compileErr("gpu fn f(x): num \{ return x }").has("give each parameter of a gpu fn a type: x: num [gpu]")
   expect compileErr("var K = 2\ngpu fn f(x: num): num \{ return x * K }").has("pass K in as a parameter")
-  expect compileErr("gpu fn f(x: num): num \{ print(x) return x }").has("a gpu fn's statements are var, assignment, if")
+  expect compileErr("gpu fn f(x: num): num \{ print(x) return x }").has("print is not a gpu fn of this file")
   expect compileErr("gpu fn f(x: num): num \{ return f(x) }").has("can't call itself")
   expect compileErr("gpu fn f(v: vec2f): vec2f \{ v.x = v return v }").has("a component is a number, not vec2f")
   expect compileErr("gpu fn f(x: num): str \{ return \"\" }").has("not str")
@@ -391,13 +391,95 @@ test "entry points: stages, their built-ins and what passes between them" {
   var bad = fn(src) { return compileErr("type V = \{position: vec4f, h: num}\n" + src) }
   expect bad("gpu vertex fn f(v: VertexIn): V \{ if v.index > 0 \{ discard } return \{position: vec4f(0), h: 0} }").has("discard is a fragment's: this is a gpu vertex fn")
   expect bad("gpu fragment fn f(o: V): vec4f \{ return o.position }").has("read FragmentIn's coord")
-  expect bad("gpu vertex fn f(i: u32): V \{ return \{position: vec4f(0), h: 0} }").has("a gpu vertex fn takes VertexIn, not i: u32")
+  expect bad("gpu vertex fn f(i: u32): V \{ return \{position: vec4f(0), h: 0} }").has("a gpu vertex fn takes VertexIn and groups of resources, not i: u32")
   expect bad("gpu vertex fn f(v: VertexIn): vec4f \{ return vec4f(0) }").has("returns a struct with position: vec4f")
   expect bad("type B = \{position: vec4f, on: bool}\ngpu vertex fn f(v: VertexIn): B \{ return \{position: vec4f(0), on: true} }").has("on is a bool (make it a u32)")
   expect bad("gpu fragment fn f(o: V): num \{ return 1 }").has("returns its pixel's color, a vec4f")
   expect bad("gpu compute(64) fn f(c: ComputeIn): num \{ return 1 }").has("returns nothing")
   expect bad("gpu compute fn f(c: ComputeIn) \{ }").has("says its workgroup's size: gpu compute(64) fn")
   expect bad("gpu compute(0) fn f(c: ComputeIn) \{ }").has("each 1 to 1024")
+}
+
+// Groups: resources an entry point reads and writes, a parameter's type. On the CPU a group is a map of its resources'
+// values, a storage list set in place.
+type Light = {color: vec4f, gain: num}
+type Mote = {at: vec2f, size: num, hits: u32}
+type Field = {light: uniform<Light>, motes: storage<list<Mote>>, total: storage<list<u32>>}
+type Look = {light: uniform<Light>}
+type Dot = {position: vec4f, size: num}
+gpu fn moteOf(f: Field, i: u32): Mote { return f.motes[i] }
+gpu vertex fn dotVs(v: VertexIn, f: Field): Dot {
+  var m = moteOf(f, v.instance)
+  return {position: vec4f(m.at, 0, 1), size: m.size * f.light.gain}
+}
+gpu fragment fn dotFs(d: Dot, l: Look): vec4f { return l.light.color * d.size }
+type Tally = {count: u32, mean: vec2f}
+type Keep = {tally: storage<Tally>, n: storage<u32>, motes: storage<list<Mote>>}
+gpu fn take(k: Keep): u32 {
+  k.n += 1
+  return k.n
+}
+gpu fn note(k: Keep, i: u32) { k.motes[i].hits += 10 }
+gpu compute(1) fn keep(c: ComputeIn, k: Keep) {
+  var i = take(k)
+  k.tally.count += i
+  k.tally.mean.y = 3
+  note(k, 0)
+  take(k)
+}
+gpu compute(64) fn settle(c: ComputeIn, f: Field) {
+  if c.x >= f.motes.len() { return }
+  f.motes[c.x].size *= 2
+  f.motes[c.x].at.y = -1
+  f.motes[c.x].hits += 1
+  f.total[0] += f.motes[c.x].hits
+}
+
+test "groups: resources an entry point reads and sets, on the CPU a map of their values" {
+  var light = {color: vec4f(1, 0.5, 0, 1), gain: 2}
+  var f = {light: light, motes: [{at: vec2f(0.5, 0.5), size: 1, hits: 0}, {at: vec2f(-1, 0), size: 3, hits: 4}], total: [0]}
+  expect dotVs({index: 0, instance: 1}, f) == {position: vec4f(-1, 0, 0, 1), size: 6}
+  expect dotFs({position: vec4f(0), size: 0.5}, {light: light}) == vec4f(0.5, 0.25, 0, 0.5)
+  settle({x: 1, y: 0, z: 0, local: 1}, f)
+  settle({x: 2, y: 0, z: 0, local: 2}, f)  // past the end: returns
+  expect f.motes[1] == {at: vec2f(-1, -1), size: 6, hits: 5} && f.motes[0].size == 1 && f.total == [5]
+  expect err(fn() { moteOf(f, 7) }).has("index 7 of a storage list of 2")
+  var w = wgsl([dotVs, dotFs])
+  expect w.wgsl.has("@group(0) @binding(0) var<uniform> Field_light: Light;\n@group(0) @binding(1) var<storage, read> Field_motes: array<Mote>;\n@group(0) @binding(2) var<storage, read> Field_total: array<u32>;\n@group(1) @binding(0) var<uniform> Look_light: Light;")
+  expect w.wgsl.has("fn gpu_fns_moteOf(p_i: u32) -> Mote \{\n  var l_i = p_i;\n  return Field_motes[l_i];")
+  expect w.wgsl.has("gpu_fns_moteOf(l_v.instance)") && w.wgsl.has("let r = gpu_fns_dotVs(VertexIn(vi, ii));")
+  expect w.groups == [{name: "Field", resources: [{name: "light", type: "uniform"}, {name: "motes", type: "read-only-storage"}, {name: "total", type: "read-only-storage"}]},
+                      {name: "Look", resources: [{name: "light", type: "uniform"}]}]
+  var c = wgsl(settle)
+  expect c.wgsl.has("var<storage, read_write> Field_motes: array<Mote>;") && c.wgsl.has("if ((l_c.x >= arrayLength(&Field_motes))) \{")
+  expect c.wgsl.has("Field_motes[l_c.x].size = (Field_motes[l_c.x].size * 2.0);") && c.wgsl.has("Field_motes[l_c.x].at.y = -1.0;")
+  expect c.groups[0].resources[1].type == "storage"
+  expect err(fn() { wgsl([dotVs, settle]) }).has("Field.motes: settle sets it, and dotVs, a vertex fn, reads it")
+  var tally = {count: 1, mean: vec2f(0, 0)}
+  var mote = {at: vec2f(0, 0), size: 1, hits: 0}
+  var mean = tally.mean
+  var k = {tally: tally, n: 4, motes: [mote]}
+  keep({x: 0, y: 0, z: 0, local: 0}, k)
+  expect tally == {count: 6, mean: vec2f(0, 3)} && mean == vec2f(0, 3)  // set where they are
+  expect mote.hits == 10 && k.n == 6  // (a number is set in the group)
+  var kw = wgsl(keep).wgsl
+  expect kw.has("  gpu_fns_note(0u);\n  gpu_fns_take();\n") && kw.has("var<storage, read_write> Keep_n: u32;")
+  var bad = fn(src) { return compileErr("type L = \{c: vec4f}\ntype G = \{u: uniform<L>, s: storage<list<num>>}\n" + src) }
+  expect bad("gpu fn i(g: G): u32 \{ return 0 }\ngpu fn f(g: G) \{ g.s[i(g)] = 1 }").has("an assignment's index calls no gpu fn")
+  expect bad("gpu fn i(g: G): u32 \{ return 0 }\ngpu fn f(g: G) \{ var v = vec2f(0) v[i(g)] += 1 }").has("put it in a var first")
+  expect bad("type In = \{a: num}\ntype U = \{b: num, i: In}\ntype H = \{u: uniform<U>}\ngpu fn f(h: H) \{ }").has("u: a uniform's struct holds numbers, vectors and matrices")
+  expect bad("gpu fn f(g: G) \{ g.u }").has("expected '=': a gpu fn's statement g.name sets a storage buffer")
+  expect bad("gpu fn f(g: G) \{ 3 }").has("a gpu fn's statements are var, assignment, a call")
+  expect bad("gpu fn f(g: G) \{ g.u.c.x = 1 }").has("G.u is a uniform: the GPU only reads it")
+  expect bad("type D = \{position: vec4f}\ngpu vertex fn f(v: VertexIn, g: G): D \{ g.s[0] = 1 return \{position: vec4f(0)} }").has("a gpu vertex fn reads storage buffers, and doesn't set them")
+  expect bad("gpu fn f(g: G): num \{ var h = g return 1 }").has("G is a group of resources: a gpu fn reads them (g.name) and passes the group on")
+  expect bad("gpu fn f(g: G): G \{ return g }").has("G is a group of resources")
+  expect bad("gpu fn f(g: G, h: G) \{ }").has("a gpu fn takes a group once")
+  expect bad("gpu fn f(g: G): num \{ return g.t[0] }").has("'t' is not a field of G")
+  expect bad("gpu fn f(g: G): num \{ var a = g.s return 1 }").has("g.s is a list: a gpu fn reads and sets its elements (g.s[i])")
+  expect bad("type M = \{a: num, u: uniform<L>}\ngpu fn f(m: M) \{ }").has("M has both")
+  expect bad("type B = \{on: bool}\ntype H = \{u: uniform<B>}\ngpu fn f(h: H) \{ }").has("u: a uniform holds numbers, vectors, matrices and structs of them: B's on is a bool (use a u32)")
+  expect bad("gpu fn f(g: G) \{ g.s = 1 }").has("g.s is a list")
 }
 
 // v[i] = e sets a local vector's component by index (on the CPU, v becomes a copy with it changed).

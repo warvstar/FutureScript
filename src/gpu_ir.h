@@ -9,9 +9,11 @@
 
 namespace gpu {
 // A value's type. WHOLE: a whole-number literal, f32 or u32 by where it goes. TABLE: a gpu var list, until indexed.
-// I32: a signed whole number. STRUCT + i: the unit's i-th struct. ARRAY + i: its i-th array type (a local's).
-enum Ty : int { F32, U32, BOOL, V2, V3, V4, M2, M3, M4, WHOLE, TABLE, VOID, I32, STRUCT = 32, ARRAY = 1 << 16 };
-inline bool isStruct(int t) { return t >= STRUCT && t < ARRAY; }
+// I32: a signed whole number. STRUCT + i: the unit's i-th struct. GROUP + i: its i-th resource group. ARRAY + i: its
+// i-th array type (a local's, or a storage buffer's, of no fixed size).
+enum Ty : int { F32, U32, BOOL, V2, V3, V4, M2, M3, M4, WHOLE, TABLE, VOID, I32, STRUCT = 32, GROUP = 1 << 14, ARRAY = 1 << 16 };
+inline bool isStruct(int t) { return t >= STRUCT && t < GROUP; }
+inline bool isGroup(int t) { return t >= GROUP && t < ARRAY; }
 inline bool isArray(int t) { return t >= ARRAY; }
 inline bool isVec(int t) { return t >= V2 && t <= V4; }
 inline bool isMat(int t) { return t >= M2 && t <= M4; }
@@ -25,7 +27,7 @@ enum Op : uint8_t {
   LOCAL,    // a: its slot
   GVAR,     // a: the unit's table; ty TABLE until indexed, or its number's type
   INDEX,    // kids: base, index (a table's, a local array's element, a vector's component, a matrix's column)
-  FIELD,    // kids: a struct; a: the field; s: its name
+  FIELD,    // kids: a struct, or a group (a resource: its binding); a: the field; s: its name
   SWIZZLE,  // kids: a vector; s: the components as written (x y z w or r g b a)
   METHOD,   // s: length normalize dot cross distance; kids: the vector, then its argument if any
   NEG,      // kids: a number or a vector
@@ -38,9 +40,10 @@ enum Op : uint8_t {
   STRUCT_,  // a: the struct; kids: its fields, in order
   ARRAY_,   // of type ty (an array); kids: its elements, or none for zeros
   // statements
-  BLOCK,     // kids: its statements
+  BLOCK,     // kids: its statements (a CALL among them: its result unused)
   VAR,       // a: the slot; ty its type; kids: its value
-  ASSIGN,    // kids: the target (LOCAL, SWIZZLE of one component of a LOCAL, INDEX of a LOCAL vector or array), the value
+  ASSIGN,    // kids: the target (LOCAL, SWIZZLE of one component of a LOCAL, INDEX of a LOCAL vector or array; or in a
+             // storage buffer: its FIELD of a group, INDEX, FIELD and one-component SWIZZLE within it), the value
   IF,        // kids: cond, block, (cond, block)..., then the else block if b
   WHILE,     // kids: cond, block
   FOR,       // a: the slot of i; b: its end's temporary (t_b); kids: from, to, block
@@ -55,7 +58,7 @@ enum Op : uint8_t {
 enum Builtin : int {
   B_VEC, B_MAT, B_UNPACK, B_SQRT, B_FLOOR, B_TRUNC, B_POW, B_MIX, B_SMOOTHSTEP,
   B_ACOS, B_ASIN, B_ATAN, B_ATAN2, B_CEIL, B_COS, B_EXP, B_LOG, B_LOG2, B_SIN, B_TAN, B_ABS, B_MIN, B_MAX, B_CLAMP,
-  B_SIGN, B_FRACT,
+  B_SIGN, B_FRACT, B_LENGTH,  // B_LENGTH: a storage list's length (WGSL's arrayLength)
 };
 
 struct Node {
@@ -68,7 +71,12 @@ struct Node {
   std::string s;
 };
 struct Struct { std::string name; std::vector<std::pair<std::string, int>> fields; };
-struct Array { int elem; uint32_t n; std::string name; };  // name: its WGSL type, array<elem, n>
+struct Array { int elem; uint32_t n; std::string name; };  // name: its WGSL type, array<elem, n> (n 0: array<elem>)
+// A group's resource: a uniform (one value) or storage (a value, or a list of no fixed size), named id in WGSL. written:
+// a fn of the unit sets it (then it is read_write); used: one reads or sets it.
+enum Space { UNIFORM, STORAGE };
+struct Binding { std::string name, id; int space = UNIFORM, ty = F32; bool written = false, used = false; };
+struct Group { std::string name; std::vector<Binding> bindings; };
 struct Table { std::string name, id; int elem = F32; std::vector<uint32_t> dims; std::vector<double> vals; };  // id: its WGSL name
 struct Slot { std::string name; int ty; };  // a parameter or local: name is its WGSL name (l_x)
 struct Fn {
@@ -87,6 +95,7 @@ struct Unit {
   std::vector<double> vals;
   std::vector<Struct> structs;  // in the order WGSL declares them (one after those it holds)
   std::vector<Array> arrays;
+  std::vector<Group> groups;    // the resource groups its fns take
   std::vector<Table> tables;    // as first used
   std::vector<Fn> fns;          // a callee before its callers; the last is the gpu fn itself
   std::vector<uint8_t> folds;   // each node: 1 if it is f32 literals alone, which WGSL computes as abstract floats

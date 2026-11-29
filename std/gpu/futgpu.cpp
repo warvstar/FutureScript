@@ -51,7 +51,7 @@ struct Pool {
 };
 
 // ---- the registry
-enum Kind { CTX = 1, BUF, SHADER, COMPUTE, RENDER, BIND };
+enum Kind { CTX = 1, BUF, SHADER, COMPUTE, RENDER, BIND, LAYOUT };
 struct Ctx {
   WGPUInstance inst = nullptr;
   WGPUAdapter adapter = nullptr;
@@ -95,7 +95,7 @@ static Ctx* ctx(int64_t g) {
   return (Ctx*)it->second.p;
 }
 static const char* kindName(Kind k) {
-  static const char* names[] = {"", "context", "buffer", "shader", "compute pipeline", "render pipeline", "bind group"};
+  static const char* names[] = {"", "context", "buffer", "shader", "compute pipeline", "render pipeline", "bind group", "bind group layout"};
   return names[k];
 }
 static Obj* get(int64_t g, int64_t h, Kind k, Kind k2 = (Kind)0) {  // h must be a live k (or k2) of context g
@@ -113,6 +113,7 @@ static void releaseObj(const Obj& o) {
     case COMPUTE: wgpuComputePipelineRelease((WGPUComputePipeline)o.p); break;
     case RENDER: wgpuRenderPipelineRelease((WGPURenderPipeline)o.p); break;
     case BIND: wgpuBindGroupRelease((WGPUBindGroup)o.p); break;
+    case LAYOUT: wgpuBindGroupLayoutRelease((WGPUBindGroupLayout)o.p); break;
     case CTX: break;
   }
 }
@@ -175,6 +176,37 @@ static WGPUBuffer staging(Ctx* c, uint64_t size) {
   return wgpuDeviceCreateBuffer(c->dev, &d);
 }
 
+// "12 0 15": handles (0: none), each a live k of context g, into out
+static bool handles(int64_t g, const char* s, Kind k, std::vector<void*>& out, const char* what) {
+  for (const char* p = s ? s : ""; *p;) {
+    while (*p == ' ') p++;
+    if (!*p) break;
+    char* end;
+    long long h = strtoll(p, &end, 10);
+    if (end == p) return fail(std::string(what) + ": \"" + s + "\" is not a list of handles");
+    p = end;
+    if (h == 0) { out.push_back(nullptr); continue; }
+    Obj* o = get(g, h, k);
+    if (!o) return fail(std::string(what) + ": " + std::to_string(out.size()) + ": " + err);
+    out.push_back(o->p);
+  }
+  return true;
+}
+// a pipeline's layout of its groups' layouts (handles), or null for "auto" (none given)
+static bool pipelineLayout(Ctx* c, int64_t g, const char* layouts, WGPUPipelineLayout& pl, const char* what) {
+  std::vector<void*> ls;
+  pl = nullptr;
+  if (!handles(g, layouts, LAYOUT, ls, what)) return false;
+  if (ls.empty()) return true;
+  for (size_t i = 0; i < ls.size(); i++)
+    if (!ls[i]) return fail(std::string(what) + ": group " + std::to_string(i) + " has no layout");
+  WGPUPipelineLayoutDescriptor d = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+  d.bindGroupLayoutCount = ls.size(), d.bindGroupLayouts = (const WGPUBindGroupLayout*)ls.data();
+  bool ok = scoped(c, [&] { return (pl = wgpuDeviceCreatePipelineLayout(c->dev, &d)) != nullptr; });
+  if (!ok && pl) wgpuPipelineLayoutRelease(pl), pl = nullptr;
+  return ok;
+}
+
 // ---- frames
 static bool viewSize(Ctx* c, uint32_t& w, uint32_t& h) {  // the content view's size in pixels; updates the layer's scale
   Rect b = msg<Rect>(c->view, "bounds");
@@ -201,7 +233,7 @@ static void ensureDepth(Ctx* c) {  // a depth buffer the size of the frame
   c->depthView = wgpuTextureCreateView(c->depth, nullptr);
   c->dw = c->w, c->dh = c->h;
 }
-static bool pass(Ctx* c, WGPURenderPipeline pipe, WGPUBindGroup bind, WGPUBuffer vbuf, uint32_t count) {  // one render pass, submitted
+static bool pass(Ctx* c, WGPURenderPipeline pipe, const std::vector<WGPUBindGroup>& binds, WGPUBuffer vbuf, uint32_t count) {  // one render pass, submitted
   ensureDepth(c);
   WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(c->dev, nullptr);
   WGPURenderPassColorAttachment a = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
@@ -214,7 +246,8 @@ static bool pass(Ctx* c, WGPURenderPipeline pipe, WGPUBindGroup bind, WGPUBuffer
   WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(enc, &rp);
   if (pipe) {
     wgpuRenderPassEncoderSetPipeline(p, pipe);
-    if (bind) wgpuRenderPassEncoderSetBindGroup(p, 0, bind, 0, nullptr);
+    for (size_t i = 0; i < binds.size(); i++)
+      if (binds[i]) wgpuRenderPassEncoderSetBindGroup(p, (uint32_t)i, binds[i], 0, nullptr);
     if (vbuf) wgpuRenderPassEncoderSetVertexBuffer(p, 0, vbuf, 0, WGPU_WHOLE_SIZE);
     wgpuRenderPassEncoderDraw(p, count, 1, 0, 0);
   }
@@ -223,7 +256,7 @@ static bool pass(Ctx* c, WGPURenderPipeline pipe, WGPUBindGroup bind, WGPUBuffer
 }
 static bool clearFrame(Ctx* c) {  // a frame with no draws still clears
   if (!c->frame || c->cleared) return true;
-  bool ok = scoped(c, [&] { return pass(c, nullptr, nullptr, nullptr, 0); });
+  bool ok = scoped(c, [&] { return pass(c, nullptr, {}, nullptr, 0); });
   return c->cleared = ok, ok;
 }
 static void endFrame(Ctx* c) {  // window: present and give the texture back
@@ -502,16 +535,18 @@ API int64_t fg_shader(int64_t g, const char* wgsl) {
   return fail(!msgs.empty() ? msgs : !scopeErr.empty() ? scopeErr : "fg_shader: could not compile"), 0;
 }
 
-API int64_t fg_compute(int64_t g, int64_t shader, const char* entry) {
+API int64_t fg_compute(int64_t g, int64_t shader, const char* entry, const char* layouts) {
   LOCK;
   Ctx* c = ctx(g);
   Obj* s = c ? get(g, shader, SHADER) : nullptr;
   if (!s) return 0;
   WGPUComputePipelineDescriptor d = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
   d.compute.module = (WGPUShaderModule)s->p, d.compute.entryPoint = sv(entry);
+  if (!pipelineLayout(c, g, layouts, d.layout, "fg_compute: layouts")) return 0;
   WGPUComputePipeline p = nullptr;
-  if (!scoped(c, [&] { return (p = wgpuDeviceCreateComputePipeline(c->dev, &d)) != nullptr; }))
-    return p ? wgpuComputePipelineRelease(p) : void(), 0;
+  bool ok = scoped(c, [&] { return (p = wgpuDeviceCreateComputePipeline(c->dev, &d)) != nullptr; });
+  if (d.layout) wgpuPipelineLayoutRelease(d.layout);
+  if (!ok) return p ? wgpuComputePipelineRelease(p) : void(), 0;
   return add(COMPUTE, g, p);
 }
 
@@ -539,7 +574,7 @@ static bool vertexFormat(const std::string& name, WGPUVertexFormat& f, uint64_t&
   return fail("fg_render: unknown vertex format \"" + name + "\" (float32, float32x2, uint32x4, unorm8x4, ...)");
 }
 
-API int64_t fg_render(int64_t g, int64_t shader, const char* vs, const char* fs, const char* attrs, int topology) {
+API int64_t fg_render(int64_t g, int64_t shader, const char* vs, const char* fs, const char* attrs, int topology, const char* layouts) {
   LOCK;
   Ctx* c = ctx(g);
   Obj* s = c ? get(g, shader, SHADER) : nullptr;
@@ -583,10 +618,66 @@ API int64_t fg_render(int64_t g, int64_t shader, const char* vs, const char* fs,
   ds.format = WGPUTextureFormat_Depth24Plus, ds.depthWriteEnabled = depth ? WGPUOptionalBool_True : WGPUOptionalBool_False;
   ds.depthCompare = depth ? WGPUCompareFunction_Less : WGPUCompareFunction_Always;
   d.depthStencil = &ds;
+  if (!pipelineLayout(c, g, layouts, d.layout, "fg_render: layouts")) return 0;
   WGPURenderPipeline p = nullptr;
-  if (!scoped(c, [&] { return (p = wgpuDeviceCreateRenderPipeline(c->dev, &d)) != nullptr; }))
-    return p ? wgpuRenderPipelineRelease(p) : void(), 0;
+  bool ok = scoped(c, [&] { return (p = wgpuDeviceCreateRenderPipeline(c->dev, &d)) != nullptr; });
+  if (d.layout) wgpuPipelineLayoutRelease(d.layout);
+  if (!ok) return p ? wgpuRenderPipelineRelease(p) : void(), 0;
   return add(RENDER, g, p);
+}
+
+// A group's layout: its resources' binding types in order, "uniform", "read-only-storage" or "storage" (read_write),
+// each seen by every stage that may (a read_write one by fragment and compute: a vertex stage can't take one).
+API int64_t fg_layout(int64_t g, const char* types) {
+  LOCK;
+  Ctx* c = ctx(g);
+  if (!c) return 0;
+  std::vector<WGPUBindGroupLayoutEntry> es;
+  for (const char* p = types ? types : ""; *p;) {
+    while (*p == ' ') p++;
+    const char* q = p;
+    while (*q && *q != ' ') q++;
+    if (q == p) break;
+    std::string t(p, q);
+    p = q;
+    WGPUBindGroupLayoutEntry e = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    e.binding = (uint32_t)es.size();
+    e.visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment | WGPUShaderStage_Compute;
+    if (t == "uniform") e.buffer.type = WGPUBufferBindingType_Uniform;
+    else if (t == "read-only-storage") e.buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+    else if (t == "storage") e.buffer.type = WGPUBufferBindingType_Storage, e.visibility = WGPUShaderStage_Fragment | WGPUShaderStage_Compute;
+    else return fail("fg_layout: a binding is uniform, read-only-storage or storage, not " + t), 0;
+    es.push_back(e);
+  }
+  WGPUBindGroupLayoutDescriptor d = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+  d.entryCount = es.size(), d.entries = es.data();
+  WGPUBindGroupLayout l = nullptr;
+  if (!scoped(c, [&] { return (l = wgpuDeviceCreateBindGroupLayout(c->dev, &d)) != nullptr; }))
+    return l ? wgpuBindGroupLayoutRelease(l) : void(), 0;
+  return add(LAYOUT, g, l);
+}
+
+// A bind group of a layout: buffers (handles, in binding order)
+API int64_t fg_group(int64_t g, int64_t layout, const char* buffers) {
+  LOCK;
+  Ctx* c = ctx(g);
+  Obj* l = c ? get(g, layout, LAYOUT) : nullptr;
+  if (!l) return 0;
+  std::vector<void*> bs;
+  if (!handles(g, buffers, BUF, bs, "fg_group: binding")) return 0;
+  std::vector<WGPUBindGroupEntry> entries;
+  for (size_t i = 0; i < bs.size(); i++) {
+    if (!bs[i]) return fail("fg_group: binding " + std::to_string(i) + " has no buffer"), 0;
+    WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
+    e.binding = (uint32_t)i, e.buffer = (WGPUBuffer)bs[i], e.offset = 0, e.size = WGPU_WHOLE_SIZE;
+    entries.push_back(e);
+  }
+  WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+  d.layout = (WGPUBindGroupLayout)l->p, d.entryCount = entries.size(), d.entries = entries.data();
+  WGPUBindGroup bg = nullptr;
+  if (!scoped(c, [&] { return (bg = wgpuDeviceCreateBindGroup(c->dev, &d)) != nullptr; }))
+    return bg ? wgpuBindGroupRelease(bg) : void(), 0;
+  return add(BIND, g, bg);
 }
 
 API int64_t fg_bind(int64_t g, int64_t pipeline, int64_t b0, int64_t b1, int64_t b2, int64_t b3, int64_t b4) {
@@ -617,18 +708,20 @@ API int64_t fg_bind(int64_t g, int64_t pipeline, int64_t b0, int64_t b1, int64_t
   return add(BIND, g, bg);
 }
 
-API void fg_dispatch(int64_t g, int64_t pipeline, int64_t bind, int x, int y, int z) {
+// binds: the bind groups, "h0 h1 ...", group i the i-th (0: none)
+API void fg_dispatch(int64_t g, int64_t pipeline, const char* binds, int x, int y, int z) {
   LOCK;
   Ctx* c = ctx(g);
   Obj* p = c ? get(g, pipeline, COMPUTE) : nullptr;
-  Obj* b = p && bind ? get(g, bind, BIND) : nullptr;
-  if (!p || (bind && !b)) return;
+  std::vector<void*> bs;
+  if (!p || !handles(g, binds, BIND, bs, "fg_dispatch: group")) return;
   if (x < 0 || y < 0 || z < 0) return (void)fail("fg_dispatch: negative workgroup counts");
   scoped(c, [&] {
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(c->dev, nullptr);
     WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(enc, nullptr);
     wgpuComputePassEncoderSetPipeline(pass, (WGPUComputePipeline)p->p);
-    if (b) wgpuComputePassEncoderSetBindGroup(pass, 0, (WGPUBindGroup)b->p, 0, nullptr);
+    for (size_t i = 0; i < bs.size(); i++)
+      if (bs[i]) wgpuComputePassEncoderSetBindGroup(pass, (uint32_t)i, (WGPUBindGroup)bs[i], 0, nullptr);
     wgpuComputePassEncoderDispatchWorkgroups(pass, x, y, z);
     wgpuComputePassEncoderEnd(pass), wgpuComputePassEncoderRelease(pass);
     return submit(c, enc);
@@ -663,16 +756,20 @@ API int fg_frame(int64_t g, int rgb) {
   return 1;
 }
 
-API void fg_draw(int64_t g, int64_t pipeline, int64_t bind, int64_t vbuf, int count) {
+// binds: as fg_dispatch's
+API void fg_draw(int64_t g, int64_t pipeline, const char* binds, int64_t vbuf, int count) {
   LOCK;
   Ctx* c = ctx(g);
   Obj* p = c ? get(g, pipeline, RENDER) : nullptr;
-  Obj* b = p && bind ? get(g, bind, BIND) : nullptr;
-  Obj* v = p && (!bind || b) && vbuf ? get(g, vbuf, BUF) : nullptr;
-  if (!p || (bind && !b) || (vbuf && !v)) return;
+  std::vector<void*> bs;
+  if (!p || !handles(g, binds, BIND, bs, "fg_draw: group")) return;
+  Obj* v = vbuf ? get(g, vbuf, BUF) : nullptr;
+  if (vbuf && !v) return;
   if (!c->frame) return (void)fail("fg_draw: no frame (call fg_frame first)");
   if (count < 0) return (void)fail("fg_draw: a negative vertex count");
-  if (scoped(c, [&] { return pass(c, (WGPURenderPipeline)p->p, b ? (WGPUBindGroup)b->p : nullptr, v ? (WGPUBuffer)v->p : nullptr, count); }))
+  std::vector<WGPUBindGroup> groups;
+  for (void* b : bs) groups.push_back((WGPUBindGroup)b);
+  if (scoped(c, [&] { return pass(c, (WGPURenderPipeline)p->p, groups, v ? (WGPUBuffer)v->p : nullptr, count); }))
     c->cleared = true;
 }
 

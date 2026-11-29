@@ -6,7 +6,9 @@
 //
 // A gpu fn's compiled body calls gpu@call(its symbol, [its arguments]) (compile.cpp), which runs it here. Values are
 // 32-bit words: a number, a u32, an i32 or a bool one, a vector one per component, a matrix its columns, a struct its
-// fields, a list its elements.
+// fields, a list its elements. A group is one: which of the call's groups (fut maps of its resources) it is; a resource
+// is read from its fut value (a storage list an element at a time) and set in place, so the caller sees what the gpu fn
+// set, as it would read back a storage buffer.
 #pragma clang fp contract(off)
 #include "compile.h"
 #include <cmath>
@@ -42,8 +44,13 @@ W toU32(float f) {  // WGSL's u32(f): toward zero, within 0 .. the largest f32 b
   return (W)f;
 }
 
+struct Run;
+void wordsOf(const Unit& u, Run& r, V v, int t, W* out, const std::string& what);
+V valueOf(const Unit& u, Run& r, int t, const W* w);
+
 struct Run {
   const Unit& u;
+  std::vector<V> groups;  // the groups the call was given (each a map), which a group's word indexes
   std::vector<std::vector<int>> offsets;  // each fn's slots' words in its frame (and the frame's size last)
   enum Flow { NEXT, RET, BRK, CONT };
   struct Frame { const Fn* fn; std::vector<W> w; const std::vector<int>* at; W* ret; };
@@ -53,6 +60,7 @@ struct Run {
 
   int words(int t) {
     if (isArray(t)) return words(u.arrays[t - ARRAY].elem) * (int)u.arrays[t - ARRAY].n;
+    if (isGroup(t)) return 1;
     if (t >= STRUCT) {
       int n = 0;
       for (auto& [_, ft] : u.structs[t - STRUCT].fields) n += words(ft);
@@ -93,6 +101,7 @@ struct Run {
       case INDEX: return index(n, out);
       case FIELD: {
         const Node& b = at(kid(n, 0));
+        if (isGroup(b.ty)) return wordsOf(u, *this, resource(n), n.ty, out, what(n));
         std::vector<W> s(words(b.ty));
         eval(kid(n, 0), s.data());
         memcpy(out, s.data() + fieldAt(b.ty - STRUCT, n.a), 4 * words(n.ty));
@@ -210,6 +219,99 @@ struct Run {
     }
     return 0;  // (wgsl.cpp folds nothing else)
   }
+  // ---- resources: n a group's FIELD ----
+  bool storageList(int t) { return isArray(t) && u.arrays[t - ARRAY].n == 0; }
+  std::string what(const Node& n) { return u.groups[at(kid(n, 0)).ty - GROUP].name + "." + n.s; }
+  V resource(const Node& n) {
+    W g = evalU(kid(n, 0));
+    V v;
+    bool method = false;
+    if (!fieldOf(groups[g], intern(n.s), &v, &method) || method)
+      ERR("@argument %s: the group has no %s (in gpu fn %s)", what(n).c_str(), n.s.c_str(), fr->fn->name.c_str());
+    return v;
+  }
+  List* storage(const Node& n) {  // a storage list: a fut list
+    V v = resource(n);
+    if (!is(v, K::List)) ERR("@argument %s is a list (a storage list<%s>), got %s", what(n).c_str(), tyName(u, u.arrays[n.ty - ARRAY].elem), typeName(v));
+    return as<List>(v);
+  }
+  W storageIndex(const Node& n, List* l) {  // n indexes a storage list
+    W i = evalU(kid(n, 1));
+    if (i >= l->v.size()) fail(n, "index %ld of a storage list of %ld", (long)i, (long)l->v.size());
+    return i;
+  }
+  // old, a fut value of type t, set to w where it is (a struct's fields, a vector's or matrix's numbers), so whatever else
+  // holds it sees it set, as it would see a storage buffer; what can't be (a number) is a new value, which the caller puts
+  V update(V old, int t, const W* w) {
+    if (isStruct(t) && is(old, K::Map)) {
+      int o = 0;
+      for (auto& [name, ft] : u.structs[t - STRUCT].fields) {
+        V f;
+        bool method = false;
+        if (!fieldOf(old, intern(name), &f, &method) || method) f = NIL;
+        volatile V nf = update(f, ft, w + o);
+        if ((V)nf != f) mapPut(as<Map>(old), name, (V)nf);
+        o += words(ft);
+      }
+      return old;
+    }
+    if (isVec(t) && is(old, K::Buf) && as<Buf>(old)->et == 'f' && as<Buf>(old)->n == (size_t)size(t)) {
+      memcpy(as<Buf>(old)->p, w, 4 * size(t));
+      return old;
+    }
+    if (isMat(t) && is(old, K::List) && as<List>(old)->v.size() == (size_t)size(t)) {
+      int k = size(t);
+      for (int c = 0; c < k; c++) {
+        V col = as<List>(old)->v[c];
+        volatile V nc = update(col, V2 + k - 2, w + c * k);
+        as<List>(old)->v[c] = nc;
+      }
+      return old;
+    }
+    return valueOf(u, *this, t, w);
+  }
+  // x (a part of a storage resource) = w: what holds it read, changed and set, down to the resource
+  void store(int x, const W* w) {
+    const Node& n = at(x);
+    const Node& b = at(kid(n, 0));
+    if (n.op == FIELD && isGroup(b.ty)) {
+      V g = groups[evalU(kid(n, 0))];
+      if (!is(g, K::Map)) ERR("@argument %s is set: the group is a map, got %s", what(n).c_str(), typeName(g));
+      V old = resource(n);
+      volatile V v = update(old, n.ty, w);
+      if ((V)v != old) mapPut(as<Map>(g), n.s, (V)v);
+      return;
+    }
+    if (n.op == INDEX && b.op == FIELD && storageList(b.ty)) {
+      List* l = storage(b);
+      W i = storageIndex(n, l);
+      V nv = update(l->v[i], n.ty, w);
+      l->v[i] = nv;
+      return;
+    }
+    std::vector<W> whole(words(b.ty));
+    eval(kid(n, 0), whole.data());
+    int o;
+    if (n.op == FIELD) o = fieldAt(b.ty - STRUCT, n.a);
+    else if (n.op == SWIZZLE) o = int((strchr("xyzw", n.s[0]) ? strchr("xyzw", n.s[0]) - "xyzw" : strchr("rgba", n.s[0]) - "rgba"));
+    else {
+      W i = evalU(kid(n, 1));
+      int k = size(b.ty);
+      if (i >= (W)k) fail(n, isMat(b.ty) ? "index %ld of a matrix of %ld columns" : "index %ld of a vector of %ld", (long)i, (long)k);
+      o = isMat(b.ty) ? (int)i * k : (int)i;
+    }
+    memcpy(whole.data() + o, w, 4 * words(n.ty));
+    store(kid(n, 0), whole.data());
+  }
+  bool stored(int x) {  // does assigning x set a resource?
+    for (;;) {
+      const Node& n = at(x);
+      if (n.op == FIELD && isGroup(at(kid(n, 0)).ty)) return true;
+      if (n.op == LOCAL) return false;
+      x = kid(n, 0);
+    }
+  }
+
   // a table's element, a vector's component or a matrix's column
   void index(const Node& n, W* out) {
     if (at(kid(n, 0)).ty == TABLE) {
@@ -219,6 +321,10 @@ struct Run {
       return;
     }
     const Node& b = at(kid(n, 0));
+    if (storageList(b.ty)) {  // a storage list's element, from its fut value
+      List* l = storage(b);
+      return wordsOf(u, *this, l->v[storageIndex(n, l)], n.ty, out, what(b) + "[i]");
+    }
     if (isArray(b.ty)) {  // a local list's element, read where it is
       W* e = element(n);
       memcpy(out, e, 4 * words(n.ty));
@@ -417,6 +523,10 @@ struct Run {
       for (; o < k; o++) out[o] = out[0];
       return;
     }
+    if (n.a == B_LENGTH) {
+      *out = (W)storage(at(kid(n, 0)))->v.size();
+      return;
+    }
     if (n.a == B_UNPACK) {
       W x = evalU(kid(n, 0));
       for (int i = 0; i < 4; i++) out[i] = B((float)((x >> (8 * i)) & 255) / 255.0f);
@@ -466,8 +576,19 @@ struct Run {
     const Node& n = at(x);
     switch (n.op) {
       case VAR: eval(kid(n, 0), slot(n.a)); return NEXT;
+      case CALL: {  // its result unused
+        std::vector<W> w(std::max(1, words(n.ty)));
+        eval(x, w.data());
+        return NEXT;
+      }
       case ASSIGN: {
         const Node& t = at(kid(n, 0));
+        if (stored(kid(n, 0))) {
+          std::vector<W> w(words(t.ty));
+          eval(kid(n, 1), w.data());
+          store(kid(n, 0), w.data());
+          return NEXT;
+        }
         if (t.op == LOCAL) {  // the whole value first, then the slot: the value may read what it replaces (v = vec2f(v.y, v.x))
           int k = words(t.ty);
           W tmp[64];
@@ -647,6 +768,12 @@ V n_gpuCall(V sym, V args) {
   for (size_t i = 0; i < fn.types.size(); i++) {
     size_t at = in.size();
     in.resize(at + r.words(fn.types[i]));
+    if (isGroup(fn.types[i])) {  // a group: a map of its resources, read and set where they are
+      if (!is(a[i], K::Map)) ERR("@argument argument %s of %s is a %s, a map of its resources, got %s", fn.params[i].c_str(), fn.name.c_str(), tyName(u, fn.types[i]), typeName(a[i]));
+      in[at] = (W)r.groups.size();
+      r.groups.push_back(a[i]);
+      continue;
+    }
     wordsOf(u, r, a[i], fn.types[i], in.data() + at, "argument " + fn.params[i] + " of " + fn.name);
   }
   std::vector<W> out(std::max(1, r.words(fn.result)));

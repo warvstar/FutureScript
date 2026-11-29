@@ -28,16 +28,22 @@ pub class Gpu {
   var headless = false
   var height = 0
   var kernels
+  var layouts
   var shaders
   var width = 0
   // {shader: wgsl, entry: "main", bind: [buffers, in binding order], size: its @workgroup_size (64)}; or entry: a
-  // gpu compute fn, whose WGSL comes along (after shader's, if given) and whose workgroup is its own
+  // gpu compute fn, whose WGSL comes along (after shader's, if given) and whose workgroup is its own, and groups: a
+  // g.group for each group it takes, in order
   fn compute(o: map): Pipeline
   // begin a frame cleared to 0xRRGGBB; present() shows it (or pixels(), headless)
   fn frame(rgb: num): Frame
+  // a group of resources for a gpu fn's group type: {name: buffer, ...}, a buffer for each of its resources
+  fn group(res: map): Group
   fn init(o: map)
   // the pipeline for a gpu fn, made once: "map" (see map) or "paint" (see Frame.paint)
   fn kernel(f, how: str)
+  // the layouts of a shader's groups (wgsl(f).groups): "" for none, and p's layouts
+  fn layoutsOf(p: Pipeline, groups: list): str
   // f, a gpu fn (x: T, ...): T, applied to each element of data on the GPU, in place. T is num, vec2f or vec4f (an
   // element is that many numbers of data); f's other parameters get args, the same for every element. data is a
   // storage Buffer, which stays on the GPU, or an f32s, which goes there and back.
@@ -47,7 +53,8 @@ pub class Gpu {
   // {shader: wgsl, vertex: "vs", fragment: "fs", layout: its vertices' Layout (nil: no vertex buffer),
   //  bind: [buffers, in binding order], draw: "triangles" | "points" | "lines" | "strip" | "linestrip",
   //  depth: true (test z from 0 to 1), blend: true (source-over, straight alpha)}; or vertex: a gpu vertex fn and
-  //  fragment: a gpu fragment fn, whose WGSL comes along (after shader's, if given)
+  //  fragment: a gpu fragment fn, whose WGSL comes along (after shader's, if given), and groups: a g.group for each
+  //  group they take (the vertex fn's, then the fragment fn's others)
   fn render(o: map): Pipeline
   // run a compute pipeline over n items: ceil(n / size) workgroups
   fn run(p: Pipeline, n: num)
@@ -58,6 +65,17 @@ pub class Gpu {
   fn uniform(layout: Layout): Uniform
   // a vertex buffer: layout.pack(items, false), or numbers of your own
   fn vertices(data: f32s | u32s | i32s | u8s): Buffer
+}
+
+// A group of resources: buffers by name, as a gpu fn's group type has them (uniform<T>: a uniform buffer, storage<T>: a
+// storage one). Its bind groups are made as pipelines need them, one for each layout; it keeps the buffers it was given.
+pub class Group {
+  var binds
+  var g
+  var res
+  fn bindFor(l: map): num
+  fn free()
+  fn init(g, res: map)
 }
 
 // {pos: "vec2f", color: "vec3f"}: field names in the shader's order, each an f32, vec2f, vec3f, vec4f or mat4x4f.
@@ -85,8 +103,11 @@ pub fn open(opts): Gpu
 pub class Pipeline {
   var bind = 0
   var g
+  var groups
   var h = 0
+  var layouts
   var size = 64
+  fn binds(): str
   fn free()
 }
 

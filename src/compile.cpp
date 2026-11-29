@@ -702,6 +702,10 @@ struct Compiler : Gen, Namespaces {
         closeAngle();
         d.k = list ? 'L' : 'M', d.key = b.code ? a.code : TY_ANY, d.elem = b.code ? b.code : a.code;
         ty.code = typeIntern(std::string(list ? "L" : "M") + codeKey(d.key) + "," + codeKey(d.elem), d);
+      } else if (!ty.code && (symName(prev.sym) == "uniform" || symName(prev.sym) == "storage") && at('<') && !cur.nl && !findGlobal(prev.sym)) {
+        next();  // uniform<T>, storage<T>: a gpu group's resource, on the CPU its value (a T)
+        ty.code = type().code;
+        closeAngle();
       } else if (!ty.code) {
         Tok n = topName(prev);
         Global* g = findGlobal(n.sym);
