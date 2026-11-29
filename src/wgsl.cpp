@@ -1067,7 +1067,7 @@ struct Tr {
     Fn fn;
     fn.name = symName(f.sym), fn.entry = wgslName(home, f.sym), fn.file = home.path;
     fn.params = g.names, fn.types = g.params, fn.consts = g.consts, fn.result = result;
-    fn.stage = entry = f.stage;
+    fn.stage = entry = f.stage, fn.line = f.line;
     for (int i = 0; i < 3; i++) fn.size[i] = f.size[i];
     if (entry) checkEntry(fn);
     scopes.emplace_back();
@@ -1430,8 +1430,11 @@ struct Wgsl {
     return "?";
   }
   const Fn* fn = nullptr;
+  std::vector<std::string> srcs;  // a fn's lines: each's source (fn's file and line, and its name)
+  std::string src;
+  void from(int ln) { src = fn->file + ":" + std::to_string(ln) + ", in gpu fn " + fn->name; }
   std::string slotName(int s) { return fn->slots[s].name; }
-  void line(int ind, const std::string& s) { out += std::string(2 * ind, ' ') + s + "\n"; }
+  void line(int ind, const std::string& s) { out += std::string(2 * ind, ' ') + s + "\n", srcs.push_back(src); }
   void block(int x, int ind) {
     const Node& b = at(x);
     for (int i = 0; i < b.nk; i++) st(u.kid(b, i), ind);
@@ -1439,6 +1442,7 @@ struct Wgsl {
   void st(int x, int ind) {
     const Node& n = at(x);
     auto k = [&](int i) { return u.kid(n, i); };
+    from(n.line);
     switch (n.op) {
       case VAR: return line(ind, "var " + slotName(n.a) + ": " + ty(n.ty) + " = " + ex(k(0)) + ";");
       case ASSIGN: return line(ind, ex(k(0)) + " = " + ex(k(1)) + ";");
@@ -1484,7 +1488,7 @@ struct Wgsl {
     }
   }
   std::string function(const Fn& f) {
-    fn = &f, out = "fn " + f.entry + "(";
+    fn = &f, out = "fn " + f.entry + "(", srcs.clear(), from(f.line), srcs.push_back(src);
     bool first = true;
     auto bound = [&](size_t i) { return !f.bound.empty() && f.consts[i]; };  // a const parameter's value, specialized
     for (size_t i = 0; i < f.params.size(); i++)
@@ -1497,6 +1501,8 @@ struct Wgsl {
       else if (!isGroup(t)) line(1, "var l_" + f.params[i] + " = p_" + f.params[i] + ";");
     }
     block(f.body, 1);
+    from(at(f.body).line);  // (its closing brace)
+    srcs.push_back(src);
     return out + "}\n";
   }
   std::string strukt(const Struct& st) {
@@ -1893,6 +1899,12 @@ Unit specialize(const Unit& u, const std::vector<double>& vals) {
   folds(s.out);
   return std::move(s.out);
 }
+// text's lines' sources onto out: at's, or none ("")
+void sources(std::vector<std::string>& out, const std::string& text, const std::vector<std::string>* at) {
+  size_t k = 0;
+  for (char c : text)
+    if (c == '\n') out.push_back(at && k < at->size() ? (*at)[k] : std::string()), k++;
+}
 // a unit's WGSL and what it is (r's names, types and the rest); open: its const parameters unbound (no entry point)
 void emit(const Unit& u, GpuInfo& r, bool open) {
   Wgsl w{u};
@@ -1908,7 +1920,12 @@ void emit(const Unit& u, GpuInfo& r, bool open) {
   std::vector<Bound> bound;
   std::string err;
   decls += bindGroups({&u}, bound, err);  // (not among decls: wgsl([f, g]) numbers the groups of all)
-  for (auto& f : u.fns) { std::string s = w.function(f); all += s + "\n", r.decls.push_back({f.entry, s}); }
+  std::vector<std::string> allAt;  // all's lines' sources
+  for (auto& f : u.fns) {
+    std::string s = w.function(f);
+    all += s + "\n", r.decls.push_back({f.entry, s}), r.where.push_back({f.entry, w.srcs});
+    sources(allAt, s + "\n", &w.srcs);
+  }
   if (top.stage) {
     auto eps = entryPoint(u, top, r);
     if (open) {
@@ -1918,9 +1935,12 @@ void emit(const Unit& u, GpuInfo& r, bool open) {
       for (auto& [name, text] : eps) {
         bool fn = text.compare(0, 1, "@") == 0;
         (fn ? all : decls) += text + (fn ? "\n" : ""), r.decls.push_back({name, text});
+        if (fn) sources(allAt, text + "\n", nullptr);
       }
   }
   r.wgsl = decls + (decls.empty() ? "" : "\n") + all;
+  sources(r.lines, decls + (decls.empty() ? "" : "\n"), nullptr);
+  r.lines.insert(r.lines.end(), allAt.begin(), allAt.end());
 }
 
 GpuInfo translate(const GpuFile& file, size_t i, const GpuModule& module, const GpuFail& fail) {
@@ -2001,7 +2021,7 @@ static void unitState(StateIO& io, std::shared_ptr<const gpu::Unit>& p) {
   io.each(u.fns, [&](gpu::Fn& f) {
     io.str(f.name), io.str(f.entry), io.str(f.file), io.each(f.params, [&](std::string& x) { io.str(x); }), io.pods(f.types);
     io.pods(f.consts), io.pods(f.bound);
-    io.raw(f.stage), io.raw(f.size[0]), io.raw(f.size[1]), io.raw(f.size[2]);
+    io.raw(f.stage), io.raw(f.line), io.raw(f.size[0]), io.raw(f.size[1]), io.raw(f.size[2]);
     io.raw(f.result), io.raw(f.body), io.each(f.slots, [&](gpu::Slot& s) { io.str(s.name), io.raw(s.ty); });
   });
   if (io.loading) p = std::make_shared<const gpu::Unit>(std::move(u));
@@ -2022,7 +2042,8 @@ void gpuState(StateIO& io) {
     io.each(i.names, [&](std::string& x) { io.str(x); }), io.each(i.types, [&](std::string& x) { io.str(x); });
     io.each(i.decls, [&](auto& d) { io.str(d.first), io.str(d.second); });
     io.str(i.stage), io.str(i.main), io.str(i.varyings), io.raw(i.size), io.each(i.attributes, [&](std::string& x) { io.str(x); });
-    io.each(i.consts, [&](std::string& x) { io.str(x); });
+    io.each(i.consts, [&](std::string& x) { io.str(x); }), io.each(i.lines, [&](std::string& x) { io.str(x); });
+    io.each(i.where, [&](auto& w) { io.str(w.first), io.each(w.second, [&](std::string& x) { io.str(x); }); });
     unitState(io, i.unit), unitState(io, i.emitted);
   }
 }
@@ -2076,10 +2097,18 @@ static V groupsValue(const std::vector<Bound>& bound) {
 // groups bound (bindGroups), and the entries, in order. Two declarations of one name that differ (structs of one name
 // from two files) are an error.
 static V wgslOf1(const GpuInfo& i);
+static V linesValue(const std::vector<std::string>& lines) {  // each WGSL line's source, or nil
+  List* l = make<List>();
+  volatile V keep = box(l);
+  (void)keep;
+  for (auto& x : lines) l->v().push_back(x.empty() ? NIL : box(newStr(x)));
+  return box(l);
+}
 static V wgslOfAll(const std::vector<GpuInfo>& infos) {
   for (auto& i : infos) bound(i);
   std::map<std::string, std::string> seen;
   std::string types, fns, clash;
+  std::vector<std::string> fnsAt;  // fns' lines' sources
   for (auto& i : infos)
     for (auto& [name, text] : i.decls) {
       auto [it, fresh] = seen.emplace(name, text);
@@ -2089,6 +2118,10 @@ static V wgslOfAll(const std::vector<GpuInfo>& infos) {
       }
       bool fn = text.compare(0, 3, "fn ") == 0 || text.compare(0, 1, "@") == 0;  // (an entry point's wrapper too)
       (fn ? fns : types) += text + (fn ? "\n" : "");
+      if (!fn) continue;
+      const std::vector<std::string>* at = nullptr;
+      for (auto& [n, w] : i.where) if (n == name) at = &w;
+      gpu::sources(fnsAt, text + "\n", at);
     }
   if (!clash.empty()) ERR("@argument wgsl(): these gpu fns use two different declarations named %s (structs of one name in two files?): rename one", clash.c_str());
   std::vector<const gpu::Unit*> units;
@@ -2104,6 +2137,10 @@ static V wgslOfAll(const std::vector<GpuInfo>& infos) {
   keep[1] = box(entries);
   for (auto& i : infos) entries->v().push_back(box(newStr(i.entry)));
   mapPut(m, "wgsl", box(newStr(types + (types.empty() ? "" : "\n") + fns))), mapPut(m, "entries", box(entries));
+  std::vector<std::string> lines;
+  gpu::sources(lines, types + (types.empty() ? "" : "\n"), nullptr);
+  lines.insert(lines.end(), fnsAt.begin(), fnsAt.end());
+  mapPut(m, "lines", linesValue(lines));
   List* each = make<List>();  // each fn's wgsl(f) (its stage, its entry point, ...), as it is in this shader
   mapPut(m, "fns", box(each));
   for (auto& i : infos) {
@@ -2126,7 +2163,7 @@ static V wgslOf1(const GpuInfo& i) {
   for (auto& n : i.names) names->v().push_back(box(newStr(n)));
   for (auto& t : i.types) types->v().push_back(box(newStr(t)));
   mapPut(m, "wgsl", box(newStr(i.wgsl))), mapPut(m, "entry", box(newStr(i.entry))), mapPut(m, "name", box(newStr(i.name))), mapPut(m, "result", box(newStr(i.result)));
-  mapPut(m, "names", box(names)), mapPut(m, "types", box(types));
+  mapPut(m, "names", box(names)), mapPut(m, "types", box(types)), mapPut(m, "lines", linesValue(i.lines));
   if (!i.stage.empty())  // an entry point's: its stage, its WGSL entry point, the struct between the stages, its workgroup
     mapPut(m, "stage", box(newStr(i.stage))), mapPut(m, "main", box(newStr(i.main))), mapPut(m, "varyings", box(newStr(i.varyings))), mapPut(m, "size", box((double)i.size));
   if (i.stage == "vertex") {  // its vertex buffer's formats, one for each value of its vertex (none: it has no buffer)

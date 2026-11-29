@@ -179,6 +179,8 @@ struct GpuInfo {  // name: as fut calls it. decls: each struct, const and fn of 
   std::vector<std::string> attributes;    // a vertex entry's vertex buffer: each value's format (float32x3, uint32, ...)
   std::vector<std::string> consts;        // an entry point's const parameters, unbound: wgslFor(f, {name: value}) binds them
   std::shared_ptr<const gpu::Unit> emitted;  // what wgsl is made from: unit with its fns specialized for their consts (null: unit)
+  std::vector<std::string> lines;         // each line of wgsl: the fut source it came from ("path:line, in gpu fn f"), or ""
+  std::vector<std::pair<std::string, std::vector<std::string>>> where;  // each fn of decls: its lines' sources
 };
 // fail(file, p, line, message) reports what the GPU can't do, and does not return (a compile error)
 struct GpuFile;

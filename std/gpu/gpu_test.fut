@@ -405,6 +405,11 @@ test "const parameters: a pipeline for each set of values, as the CPU runs them"
   }
   expect wgslFor(fill, {add: false, k: 2}).groups.len() == 1 && wgslFor(fill, {add: true, k: 2}).groups.len() == 2
   expect err(fn() { g.compute({entry: fill}) }).has("fill takes const add, k")
+  // a compile error says where in the gpu fns its line came from
+  var e = err(fn() { g.compute({shader: "// mine\nfn gpu_test_idle() \{}\n", entry: idle}) })
+  expect e.has("gpu shader: ") && e.has(":1: ") && e.has("gpu_test.fut:238, in gpu fn idle)")
+  var w = wgsl(idle)
+  expect w.lines.len() == w.wgsl.split("\n").len() - 1 && w.lines[w.lines.len() - 2] == nil  // (its wrapper's)
 }
 
 test "map and paint say what is wrong with a gpu fn's shape or args" {

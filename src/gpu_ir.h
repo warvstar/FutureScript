@@ -83,6 +83,7 @@ struct Slot { std::string name; int ty; };  // a parameter or local: name is its
 struct Fn {
   std::string name, entry, file;  // name: as fut calls it; entry: its WGSL name; file: its source's path
   int stage = 0;                  // a GpuStage (compile.h): 0 a plain gpu fn, else an entry point's
+  int line = 0;                   // where it is declared, in file
   int size[3] = {1, 1, 1};        // a compute entry's workgroup
   std::vector<std::string> params;  // the parameters' names, as written
   std::vector<int> types;           // and their types (also its first slots)

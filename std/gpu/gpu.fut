@@ -299,15 +299,17 @@ pub class Gpu {
     var src = o.shader
     var entry = o.entry || "main"
     var layouts = ""
+    var lines = nil
     if typeOf(o.entry) == "function" {
       var info = stageOf(o.consts == nil ? wgsl(o.entry) : wgslFor(o.entry, o.consts), "compute", "compute pipeline: entry")
       src = (o.shader || "") + info.wgsl
+      lines = info.lines
       entry = info.main
       p.size = info.size
       layouts = self.layoutsOf(p, info.groups)
       p.groups = o.groups
     }
-    p.h = check(fg_compute(self.h, self.shader(src), entry, layouts), "gpu compute pipeline")
+    p.h = check(fg_compute(self.h, shaderAt(self, src, o.shader, lines), entry, layouts), "gpu compute pipeline")
     p.bind = bindings(self, p, o.bind)
     return p
   }
@@ -329,6 +331,7 @@ pub class Gpu {
     var vs = o.vertex || "vs"
     var fs = o.fragment || "fs"
     var layouts = ""
+    var lines = nil
     if typeOf(o.vertex) == "function" || typeOf(o.fragment) == "function" {
       isFn(o.vertex, "vertex", "render pipeline: vertex")
       isFn(o.fragment, "fragment", "render pipeline: fragment")
@@ -337,6 +340,7 @@ pub class Gpu {
       var f = stageOf(both.fns[1], "fragment", "render pipeline: fragment")
       if f.varyings != "" && f.varyings != v.varyings { throw "gpu render pipeline: {f.name} takes {f.varyings}, and {v.name} returns {v.varyings}" }
       src = (o.shader || "") + both.wgsl
+      lines = both.lines
       vs = v.main
       fs = f.main
       if v.attributes.len() > 0 {  // its vertex's values: a vertex buffer of their formats, packed tight
@@ -347,7 +351,7 @@ pub class Gpu {
       layouts = self.layoutsOf(p, both.groups)
       p.groups = o.groups
     }
-    p.h = check(fg_render(self.h, self.shader(src), vs, fs, attrs, tops[top] + (o.depth == true ? 8 : 0) + (o.blend == true ? 16 : 0), layouts), "gpu render pipeline")
+    p.h = check(fg_render(self.h, shaderAt(self, src, o.shader, lines), vs, fs, attrs, tops[top] + (o.depth == true ? 8 : 0) + (o.blend == true ? 16 : 0), layouts), "gpu render pipeline")
     p.bind = bindings(self, p, o.bind)
     return p
   }
@@ -477,6 +481,23 @@ class Kernel {
   }
 }
 
+// g.shader(src), a compile error's lines (L:C: ...) said also where in the gpu fns they came from: lines is wgsl's (its
+// lines' sources), after before's
+fn shaderAt(g, src, before, lines) {
+  if lines == nil { return g.shader(src) }
+  try { return g.shader(src) } catch e {
+    var skip = before == nil ? 0 : before.split("\n").len() - 1
+    var out = []
+    for l in "{e}".split("\n") {
+      var at = l.find("gpu shader: ") == 0 ? 12 : 0
+      var colon = l.slice(at, l.len()).find(":")
+      var n = colon > 0 ? parseNum(l.slice(at, at + colon)) : nil
+      var i = n == nil ? -1 : n - 1 - skip
+      out.push(i >= 0 && i < lines.len() && lines[i] != nil ? "{l} ({lines[i]})" : l)
+    }
+    throw out.join("\n")
+  }
+}
 fn isFn(f, stage, what) {
   if typeOf(f) != "function" { throw "gpu {what} is a gpu {stage} fn, got {typeOf(f)}" }
 }
