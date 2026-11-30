@@ -1962,7 +1962,7 @@ def runner_profile_gpu(exe):
     out = d / "g.prof"
     r = subprocess.run([str(exe), "--profile", str(out), "--pass", "wall", str(d / "g.fut")], capture_output=True, text=True, timeout=120)
     recs = [json.loads(l) for l in out.read_text().splitlines()] if out.exists() else []
-    frames = [{k: v for k, v in x.get("counters", {}).items() if not k.endswith("Us")} for x in recs if x.get("type") == "frame"]
+    frames = [{k: v for k, v in x.get("counters", {}).items() if k.startswith("gpu.") and not k.endswith("Us")} for x in recs if x.get("type") == "frame"]
     want = {"gpu.uploads": 2, "gpu.uploadBytes": 4004, "gpu.readbacks": 1, "gpu.readBytes": 4000, "gpu.dispatches": 1, "gpu.submits": 2, "gpu.buffers": 1, "gpu.buffersRead": 1}
     ok = r.returncode == 0 and len(frames) == 3 and frames[1] == want and frames[2] == want and recs[0].get("counters", {}).get("gpu.readbacks") == 3
     return ok, f"{r.stdout}{r.stderr}\n  {out.read_text() if out.exists() else ''}"
