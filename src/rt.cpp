@@ -23,6 +23,9 @@ void (*pollHook)();
 u32 pollEpoch;
 std::string* asmListing;
 bool inferEffectsWanted;
+bool gpuFitWanted;
+std::string evidenceName;  // fut --evidence f
+int evidenceAs;            // 0: f's own result (and the f32 one beside it); 1: the f32 one in its place
 bool verbose, noTier, optWasm, osrWasm = true;
 u32 hotAt = 1000;  // (compile.h HOT)
 static_assert(offsetof(Obj, cid) == 4 && sizeof(Str) == 16 && sizeof(Obj) == 8 && offsetof(Class, isize) == CLS_IRUN + 4);

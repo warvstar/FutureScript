@@ -2115,6 +2115,15 @@ V gpuCall(V sym, V* args) {
   return fn.result == VOID || r.discarded ? NIL : valueOf(u, r, fn.result, out.data());  // (a discarded fragment: nil)
 }
 V n_gpuCall(V sym, V args) { return gpuCall(sym, as<List>(args)->v().data()); }
+// fut --evidence f (compile.cpp's evidenceCall): the outer call of f, not the one it makes of itself
+thread_local bool evidenceInside;
+V n_evidenceIn() { return evidenceInside ? FALSE_ : (evidenceInside = true, TRUE_); }
+V n_evidence(V sym, V r64, V args) {  // f's result, and its f32 translation's on the same arguments
+  evidenceInside = false;
+  V r32 = gpuCall(sym, as<List>(args)->v().data());
+  if (isNum(r64) && isNum(r32)) profileEvidence(num(r64), num(r32));
+  return evidenceAs == 1 ? r32 : r64;
+}
 V n_gpuCall0(V s) { return gpuCall(s, nullptr); }
 V n_gpuCall1(V s, V a) { V v[] = {a}; return gpuCall(s, v); }
 V n_gpuCall2(V s, V a, V b) { V v[] = {a, b}; return gpuCall(s, v); }
@@ -3213,6 +3222,7 @@ void frames(Unit& u) {
 }  // namespace gpu
 
 void gpuEvalInit() {
+  native<gpu::n_evidenceIn>("gpu@evidenceIn"), native<gpu::n_evidence>("gpu@evidence");
   native<gpu::n_gpuCall>("gpu@call"), native<gpu::n_gpuCall0>("gpu@call0"), native<gpu::n_gpuCall1>("gpu@call1"),
       native<gpu::n_gpuCall2>("gpu@call2"), native<gpu::n_gpuCall3>("gpu@call3"), native<gpu::n_gpuCall4>("gpu@call4"),
       native<gpu::n_gpuCall5>("gpu@call5"), native<gpu::n_gpuCall6>("gpu@call6"), native<gpu::n_gpuCall7>("gpu@call7"), native<gpu::n_gpuPack>("gpuPack"), native<gpu::n_gpuUnpack>("gpuUnpack");

@@ -210,6 +210,8 @@ struct GpuFile {  // a file's gpu fns, gpu vars and type decls
 };
 using GpuModule = std::function<const GpuFile*(const std::string&)>;  // an import's module -> its file, if it has gpu decls
 GpuInfo wgslOf(const GpuFile& file, size_t i, const GpuModule& module, const GpuFail& fail);
+extern bool gpuGuessTypes;  // fut map --gpu: translating a plain fn, whose untyped parameters (and result) are nums
+int gpuExactness(const gpu::Unit& u, std::string& why, std::string& file, int& line);  // 0 exact, 1 within tolerance, 2 order-dependent
 void gpuInfoSet(int sym, GpuInfo);
 
 // A type's tokens (see type()), from L: atoms joined by |, each maybe followed by ?. Leaves L after it.

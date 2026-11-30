@@ -513,7 +513,8 @@ static int initCommand(int argc, char** argv) {
   return 0;
 }
 
-// fut map [--pub] [--json] [--effects] [--budget n] file.fut [name...]: the packages, files and declarations the program uses
+// fut map [--pub] [--json] [--effects] [--gpu] [--profile run.prof] [--budget n] file.fut [name...]: the packages, files
+// and declarations the program uses (--gpu: and which functions are, or could be, gpu fns; --profile: their counts)
 static int mapCommand(bool pubOnly, bool json, bool effects, long budget, const std::string& query) {
   Compiled c;
   inferEffectsWanted = effects || json, mapShowsEffects = effects;  // --effects: and what each function does (--json: for each one's deep hash)
@@ -799,6 +800,66 @@ std::string mergeSamples(const std::vector<std::string>& reports) {
 }
 }  // namespace
 static std::string profileTimeNames;  // --time f,g (the time pass of --passes)
+static bool evidenceChild;            // --evidence-as: a run of evidenceRuns's
+// this binary run with args, its profile (written to out + ".pass") read back; quiet: its output thrown away
+static int profileChild(const std::vector<std::string>& args, const std::string& out, bool quiet, std::string& text, const char* what) {
+  char exe[PATH_MAX];
+  uint32_t n = sizeof exe;
+  if (_NSGetExecutablePath(exe, &n)) return fprintf(stderr, "%s: where is this binary?\n", what), 2;
+  std::string tmp = out + ".pass";
+  std::vector<std::string> a = {exe, "--profile", tmp};
+  a.insert(a.end(), args.begin(), args.end());
+  std::vector<char*> av;
+  for (auto& x : a) av.push_back(x.data());
+  av.push_back(nullptr);
+  pid_t pid;
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  if (quiet) posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+  int e = posix_spawn(&pid, exe, &fa, nullptr, av.data(), environ);
+  posix_spawn_file_actions_destroy(&fa);
+  if (e) return errno = e, perror(what), 2;
+  int st;
+  while (waitpid(pid, &st, 0) < 0) if (errno != EINTR) return perror(what), 2;
+  std::ifstream in(tmp);
+  text.assign((std::istreambuf_iterator<char>(in)), {});
+  unlink(tmp.c_str());
+  if (text.empty()) return fprintf(stderr, "%s: a run wrote no profile (exit status %d)\n", what, WIFEXITED(st) ? WEXITSTATUS(st) : -1), 1;
+  return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+}
+// fut --replay log --profile out --evidence f file.fut: two runs of the replay, f's own results returned in one (each
+// call's f32 translation's beside it: the evidence record) and the f32 ones in the other; out gets the first's report,
+// then {"type":"parted","frame": the first frame whose end state differs between them, or -1}
+static int evidenceRuns(const std::string& out, const std::vector<std::string>& rest) {
+  std::string reports[2];
+  bool left = false;  // the f32 run left the recording (it asked for other input than the recording has)
+  for (int k = 0; k < 2; k++) {
+    std::vector<std::string> a = {"--pass", "wall", "--evidence", evidenceName, "--evidence-as", std::to_string(k)};
+    a.insert(a.end(), rest.begin(), rest.end());
+    int st = profileChild(a, out, k > 0, reports[k], "fut --evidence");
+    if (st && (!k || reports[k].empty())) return fprintf(stderr, "fut --evidence: the run with %s's %s results failed\n", evidenceName.c_str(), k ? "f32" : "own"), st;
+    left = k && st;
+  }
+  std::vector<std::string> states[2];
+  std::string ends[2], evidence32;
+  for (int k = 0; k < 2; k++) {
+    std::istringstream in(reports[k]);
+    for (std::string l; std::getline(in, l);) {
+      Flat f = flatJson(l);
+      std::string t = field(f, "type");
+      if (t == "\"frame\"") states[k].push_back(field(f, "state"));
+      else if (t == "\"profile\"") ends[k] = field(f, "state");
+      else if (t == "\"evidence\"" && k) evidence32 = l;
+    }
+  }
+  long parted = -1;
+  for (size_t i = 0; i < std::min(states[0].size(), states[1].size()) && parted < 0; i++) if (states[0][i] != states[1][i]) parted = (long)i;
+  if (parted < 0 && states[0].size() != states[1].size()) parted = (long)std::min(states[0].size(), states[1].size());
+  std::string o = reports[0] + "{\"type\":\"parted\",\"name\":\"" + evidenceName + "\",\"frame\":" + std::to_string(parted) + ",\"frames\":" + std::to_string(states[0].size()) +
+                  ",\"sameEnd\":" + (ends[0] == ends[1] && !left ? "true" : "false") + (left ? ",\"leftRecording\":true" : "") + "}\n";
+  if (!(std::ofstream(out) << o)) return fprintf(stderr, "fut: cannot write %s\n", out.c_str()), 2;
+  return 0;
+}
 static int profilePasses(const std::vector<std::string>& passes, int repeat, const std::string& out, const std::vector<std::string>& rest) {
   char exe[PATH_MAX];
   uint32_t n = sizeof exe;
@@ -867,7 +928,7 @@ int main(int argc, char** argv) {
                       "       fut bundle [-o App.app] file.fut   (a macOS app that runs it without its sources)\n"
                       "       fut --publish dir file.fut   (a patch in dir each time it changes: fut-run dir follows them)\n"
                       "       fut test [--changed] [--json] [--filter text] [--timeout s] [--jobs n] [--isolates n] [--seed n] file.fut...\n"
-                      "       fut check file.fut\n       fut refs file.fut Class.field [--writes]\n       fut init [dir]   (a new package)\n       fut api [--check] file.fut\n       fut map [--pub] [--json] [--effects] [--budget n] file.fut [name...]\n       fut explain [code]\n"
+                      "       fut check file.fut\n       fut refs file.fut Class.field [--writes]\n       fut init [dir]   (a new package)\n       fut api [--check] file.fut\n       fut map [--pub] [--json] [--effects] [--gpu] [--profile run.prof] [--budget n] file.fut [name...]\n       fut explain [code]\n"
                       "       fut fmt [--check] [--stdin] [file.fut | dir ...]\n"
                       "       fut lsp   (language server over stdio)\n       fut worker build ...   (Cloudflare Workers: node web/worker.mjs)\n";
   if (argc > 1 && std::string_view(argv[1]) == "fmt") return fmtCommand(argc - 2, argv + 2);
@@ -878,7 +939,10 @@ int main(int argc, char** argv) {
       if (a == "--pub") mapPub = true;
       else if (a == "--json") mapJson = true;
       else if (a == "--effects") mapEffects = true;
-      else if (a == "--budget" && i + 1 < argc) {  // tokens: 64000, 64k, or 0 (no limit)
+      else if (a == "--gpu") gpuFitWanted = true;
+      else if (a == "--profile" && i + 1 < argc) {
+        if (!mapProfile(argv[++i])) return fprintf(stderr, "fut map: can't read the profile %s\n", argv[i]), 2;
+      } else if (a == "--budget" && i + 1 < argc) {  // tokens: 64000, 64k, or 0 (no limit)
         char* end;
         mapBudget = strtol(argv[++i], &end, 10) * (*end == 'k' || *end == 'K' ? 1000 : 1);
         if (end == argv[i] || mapBudget < 0 || (*end && strcmp(end, "k") && strcmp(end, "K"))) return fputs(usage, stderr), 2;
@@ -913,7 +977,9 @@ int main(int argc, char** argv) {
       else if (p == "wall") profilePassWanted = PASS_WALL;
       else if (p == "time") profilePassWanted = PASS_TIME;
       else return fprintf(stderr, "fut: --pass counts, samples, wall or time, not %s\n", p.c_str()), 2;
-    } else if (a == "--time" && i + 1 < argc && !testMode) {  // --pass time: these functions
+    } else if (a == "--evidence" && i + 1 < argc && !testMode) evidenceName = argv[++i];
+    else if (a == "--evidence-as" && i + 1 < argc && !testMode) evidenceAs = atoi(argv[++i]), evidenceChild = noTier = true;  // (every call of f checked: tier 2 would inline it)
+    else if (a == "--time" && i + 1 < argc && !testMode) {  // --pass time: these functions
       profileTime(profileTimeNames = argv[++i]), profilePassWanted = PASS_TIME;
     } else if (a == "--passes" && i + 1 < argc && !testMode) {
       std::stringstream ps(argv[++i]);
@@ -933,6 +999,17 @@ int main(int argc, char** argv) {
     }
   }
   if (testMode && !isolateSeed) isolateSeed = 1;
+  if (!evidenceName.empty() && !evidenceChild) {  // two runs, f's results and f32's (evidenceRuns)
+    if (profilePath.empty() || replayLog.empty() || record)
+      return fputs("fut: --evidence f runs the program twice: give --profile out and --replay log (only a replay does the same work again)\n", stderr), 2;
+    std::vector<std::string> rest;
+    for (int i = 1; i < argc; i++) {
+      std::string a = argv[i];
+      if ((a == "--profile" || a == "--pass" || a == "--evidence") && i + 1 < argc) i++;
+      else rest.push_back(a);
+    }
+    return evidenceRuns(profilePath, rest);
+  }
   if (!profilePassList.empty()) {  // several passes, each a run of its own (profilePasses)
     if (std::count(profilePassList.begin(), profilePassList.end(), "time") && profileTimeNames.empty())
       return fputs("fut: --passes ...,time times the functions --time f,g names\n", stderr), 2;

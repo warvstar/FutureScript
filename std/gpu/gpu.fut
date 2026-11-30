@@ -42,6 +42,7 @@ extern gpu fn fg_write(long, long, ptr, long)
 extern gpu fn fg_writeAt(long, long, long, ptr, long)
 extern gpu fn fg_copy(long, long, long, long, long, long)
 extern gpu fn fg_read(long, long, ptr, long): long
+extern gpu fn fg_site(long, long, str)
 extern gpu fn fg_shader(long, str): long
 extern gpu fn fg_compute(long, long, str, str): long
 extern gpu fn fg_render(long, long, str, str, str, int, str): long
@@ -274,12 +275,18 @@ pub class Buffer {
     if typeOf(data) == "number" {
       self.bytes = data
       self.h = check(fg_buffer(g.h, nil, data, usage), "gpu buffer")
+      self.site()
       if g.recording { self.cpu = u8s(data) }
       return
     }
     self.bytes = data.bytes()
     self.h = check(fg_buffer(g.h, data, self.bytes, usage), "gpu buffer")
+    self.site()
     self.keep(data)
+  }
+  fn site() {  // when profiling: the code that made it, so a profile can say where its data goes
+    var s = profileSite()
+    if s != nil { fg_site(self.g.h, self.h, s) }
   }
   // replace its contents, from the start (no more than it holds)
   fn write(data: f32s | u32s | i32s | u8s) {
@@ -596,6 +603,9 @@ pub class Gpu {
   var sampledMax = 16  // the most textures a shader stage may bind (a table's fallback binds its size + 1)
   var blankTex
   var builder  // its runner (g.runner())
+  var parity = 0  // gpu.open({parity: n}): every nth map() also runs on the CPU, its bits compared with the GPU's
+  var parityRuns = 0
+  var parityLog  // by gpu fn: {file, line, checks, elements, differ, maxUlps}
   // the 1 x 1 opaque black texture in a table's empty slots, as the device's resource table's read
   fn blank(): Texture {
     if self.blankTex == nil { self.blankTex = Texture(self, {width: 1, height: 1, data: u8s([0, 0, 0, 255])}) }
@@ -639,6 +649,8 @@ pub class Gpu {
     self.shaders = {}
     self.kernels = {}
     self.layouts = {}
+    self.parity = o.parity || 0
+    self.parityLog = {}
     self.headless = o.headless == true
     self.width = o.width || 256
     self.height = o.height || 256
@@ -864,12 +876,55 @@ pub class Gpu {
   // storage Buffer, which stays on the GPU, or an f32s, which goes there and back.
   fn map(f, data, args: list) {
     var k = self.kernel(f, "map")
-    if isa(data, Buffer) { k.map(data, args) return }
+    var check = false
+    if self.parity > 0 {
+      check = self.parityRuns % self.parity == 0
+      self.parityRuns += 1
+    }
+    var before = nil
+    if check { before = isa(data, Buffer) ? data.read(nil) : data.slice(0, data.len()) }
+    if isa(data, Buffer) {
+      k.map(data, args)
+      if check { self.parityCheck(f, k, before, data.read(nil), args) }
+      return
+    }
     if typeOf(data) != "f32s" { throw "gpu map(): data is a storage Buffer or an f32s, got {typeOf(data)}" }
     var buf = self.storage(data)
     k.map(buf, args)
     buf.read(data)
     buf.free()
+    if check { self.parityCheck(f, k, before, data, args) }
+  }
+  // gpu.open({parity: n})'s check of a map(): f run on the CPU (exact f32, as gpuDispatch runs it) over before, each
+  // element's bits beside after's (the GPU's); parityLog[f's name] adds it up, and fut --profile gets a record of it
+  fn parityCheck(f, k: Kernel, before: f32s, after: f32s, args: list) {
+    var each = k.each
+    var n = floor(before.len() / each)
+    var differ = 0
+    var worst = 0
+    var far = 0  // the largest difference
+    for i in 0..n {
+      var x = each == 1 ? before[i] : each == 2 ? vec2f(before[2 * i], before[2 * i + 1]) : vec4f(before[4 * i], before[4 * i + 1], before[4 * i + 2], before[4 * i + 3])
+      var y = callWith(f, x, args)
+      for c in 0..each {
+        var want = each == 1 ? y : y[c]
+        var got = after[i * each + c]
+        var u = ulpsApart(want, got)
+        if u > 0 { differ += 1 }
+        if u > worst { worst = u }
+        var d = want > got ? want - got : got - want
+        if u > 0 && d == d && d > far { far = d }
+      }
+    }
+    var name = k.info.name
+    if !self.parityLog.has(name) { self.parityLog[name] = {file: k.info.file, line: k.info.line, checks: 0, elements: 0, differ: 0, maxUlps: 0, maxDiff: 0} }
+    var log = self.parityLog[name]
+    log.checks += 1
+    log.elements += n * each
+    log.differ += differ
+    if worst > log.maxUlps { log.maxUlps = worst }
+    if far > log.maxDiff { log.maxDiff = far }
+    profileRecord({type: "parity", file: k.info.file, name: name, line: k.info.line, elements: n * each, differ: differ, maxUlps: worst, maxDiff: far})
   }
   // the pipeline for a gpu fn, made once: "map" (see map) or "paint" (see Frame.paint)
   fn kernel(f, how: str) {
@@ -884,6 +939,28 @@ pub class Gpu {
     check(fg_pixels(self.h, out), "gpu pixels")
     return out
   }
+}
+
+// f(x, ...args) on the CPU
+fn callWith(f, x, a: list) {
+  var n = a.len()
+  if n == 0 { return f(x) }
+  if n == 1 { return f(x, a[0]) }
+  if n == 2 { return f(x, a[0], a[1]) }
+  if n == 3 { return f(x, a[0], a[1], a[2]) }
+  if n == 4 { return f(x, a[0], a[1], a[2], a[3]) }
+  if n == 5 { return f(x, a[0], a[1], a[2], a[3], a[4]) }
+  return f(x, a[0], a[1], a[2], a[3], a[4], a[5])
+}
+gpu fn bitsOf(x: num): u32 { return f32Bits(x) }
+// how many f32s apart a and b are (0: the same bits, or -0 and 0, or both NaN)
+fn ulpsApart(a, b) {
+  if a != a || b != b { return a != a && b != b ? 0 : 4294967296 }
+  var x = bitsOf(a)
+  var y = bitsOf(b)
+  var ox = x >= 2147483648 ? 4294967296 - x : x + 2147483648
+  var oy = y >= 2147483648 ? 4294967296 - y : y + 2147483648
+  return ox > oy ? ox - oy : oy - ox
 }
 
 // A gpu fn's pipeline: f's WGSL (wgsl(f)) inside a compute shader (map) or a fragment shader over the whole frame
@@ -1160,7 +1237,7 @@ var opened = {}
 // Opening it again, as a reloaded program does, gives the same one.
 pub fn open(opts): Gpu {
   var o = opts || {}
-  var key = "{o.headless == true} {o.width} {o.height} {o.immediates != false} {o.bindless == true} {o.subgroups != false}"
+  var key = "{o.headless == true} {o.width} {o.height} {o.immediates != false} {o.bindless == true} {o.subgroups != false} {o.parity || 0}"
   if !opened.has(key) { opened[key] = Gpu(o) }
   return opened[key]
 }

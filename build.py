@@ -1949,6 +1949,121 @@ def runner_profile_gpu(exe):
     return ok, f"{r.stdout}{r.stderr}\n  {out.read_text() if out.exists() else ''}"
 
 
+MAP_GPU_SRC = """import "std/math"
+var scale = 3
+gpu fn shade(x: num): num { return math.sin(x) * 0.5 }
+gpu fn tint(x: num, k: num): num { return x * k }
+fn add(a, b) { return a + b }
+fn lerp(a, b, t) { return a + (b - a) * t }
+fn wave(x) { return shade(x) + add(x, 1) }
+fn greet(name) { print("hi {name}") return 1 }
+fn fact(n) { if n <= 1 { return 1 } return n * fact(n - 1) }
+fn scaled(x) { return x * scale }
+for i in 0..3000 { var y = add(i, 2) }
+frameMark()
+print(lerp(0, 1, 0.5))
+"""
+
+
+def runner_map_gpu(exe):
+    """fut map --gpu: which functions are gpu fns, could be (and how exact: the same bits, within tolerance, or
+    order-dependent), or couldn't (and the line that stops them); with --profile, how hot each is."""
+    if exe.suffix == ".wasm":
+        return True, ""  # (natively: fut map is the CLI's)
+    d = ROOT / "build" / "profile" / ("map_gpu" + exe.suffix)
+    tree(d, {"c.fut": MAP_GPU_SRC})
+    src, prof = d / "c.fut", d / "c.prof"
+    p = subprocess.run([str(exe), "--profile", str(prof), str(src)], capture_output=True, text=True, timeout=60)
+    r = subprocess.run([str(exe), "map", "--gpu", "--json", "--profile", str(prof), str(src)], capture_output=True, text=True, timeout=60)
+    fns = {x["name"]: x for x in (json.loads(l) for l in r.stdout.splitlines()) if x.get("type") == "fn" and x.get("file", "").endswith("c.fut")}
+    g = lambda n, k: fns.get(n, {}).get(k)
+    ok = (p.returncode == 0 and r.returncode == 0 and g("tint", "gpu") == "fn" and g("tint", "exact") == "exact"
+          and g("shade", "exact") == "tolerance" and g("add", "gpu") == "could" and g("add", "exact") == "exact" and g("add", "calls") == 3000
+          and g("lerp", "exact") == "tolerance" and g("wave", "exact") == "tolerance" and g("wave", "exactLine") == 3
+          and g("greet", "gpu") == "no" and g("fact", "gpu") == "no" and g("scaled", "gpu") == "no" and g("scaled", "gpuWhyLine") == 10)
+    t = subprocess.run([str(exe), "map", "--gpu", "--profile", str(prof), str(src)], capture_output=True, text=True, timeout=60)
+    ok = ok and "fn add(a, b)" in t.stdout and "3000 a frame: a candidate" in t.stdout
+    return ok, f"{r.stdout}{r.stderr}\n  {t.stdout}"
+
+
+PARITY_SRC = """import "std/gpu"
+var g = gpu.open({headless: true, width: 8, height: 8, parity: 2})
+gpu fn twice(x: num, k: num): num { return x * k + 1 }
+var xs = f32s(256)
+for i in 0..256 { xs[i] = i * 0.731 }
+for f in 0..4 { g.map(twice, xs, [2]) }
+print(json(g.parityLog))
+"""
+
+BUFFERS_SRC = """import "std/gpu"
+gpu fn spin(x: num, k: num): num { return x * k }
+var g = gpu.open({headless: true, width: 8, height: 8})
+var kept = g.storage(f32s([1, 2, 3, 4]))
+var shown = g.vertices(f32s(64))
+for i in 0..3 {
+  g.map(spin, kept, [2])
+  shown.write(f32s(64))
+}
+print(kept.read(nil)[0])
+"""
+
+
+def runner_profile_parity(exe):
+    """std/gpu's parity check (gpu.open({parity: n})): every nth g.map also runs on the CPU, and the bits are
+    compared; a profile gets each check, fut map --gpu the result per gpu fn. And where std/gpu's buffers go."""
+    if exe.suffix == ".wasm" or not (ROOT / "build" / "libfutgpu.dylib").exists():
+        return True, ""  # (natively, with the GPU library: python3 build.py gpu)
+    d = ROOT / "build" / "profile" / ("profile_parity" + exe.suffix)
+    tree(d, {"p.fut": PARITY_SRC, "b.fut": BUFFERS_SRC})
+    prof = d / "p.prof"
+    r = subprocess.run([str(exe), "--profile", str(prof), str(d / "p.fut")], capture_output=True, text=True, timeout=120)
+    log = json.loads(r.stdout or "{}").get("twice", {})
+    recs = [json.loads(l) for l in prof.read_text().splitlines()] if prof.exists() else []
+    checks = [x for x in recs if x.get("type") == "parity"]
+    m = subprocess.run([str(exe), "map", "--gpu", "--profile", str(prof), str(d / "p.fut")], capture_output=True, text=True, timeout=60)
+    ok = (r.returncode == 0 and log.get("checks") == 2 and log.get("elements") == 512 and log.get("differ") == 0
+          and len(checks) == 2 and "the same bits on the profiled GPU (512 values checked)" in m.stdout)
+    bprof = d / "b.prof"
+    b = subprocess.run([str(exe), "--profile", str(bprof), str(d / "b.fut")], capture_output=True, text=True, timeout=120)
+    bufs = {x["site"].rsplit("/", 1)[-1]: x for x in (json.loads(l) for l in bprof.read_text().splitlines()) if x.get("type") == "buffer"} if bprof.exists() else {}
+    k, s = bufs.get("b.fut:4", {}), bufs.get("b.fut:5", {})
+    ok = (ok and b.returncode == 0 and b.stdout == "8\n" and k.get("dispatches") == 3 and k.get("cpuReads") == 1 and k.get("cpuWrites") == 1
+          and s.get("cpuWrites") == 4 and s.get("cpuWriteBytes") == 1024 and s.get("dispatches") == 0 and "b.fut:7" in bufs)
+    bm = subprocess.run([str(exe), "map", "--json", "--profile", str(bprof), str(d / "b.fut")], capture_output=True, text=True, timeout=60)
+    ok = ok and 'b.fut:4","flow":"read back"' in bm.stdout and 'b.fut:7","flow":"stays on the GPU"' in bm.stdout
+    return ok, f"{r.stdout}{r.stderr}\n  {m.stdout}\n  {b.stdout}{b.stderr}\n  {bufs}"
+
+
+EVIDENCE_SRC = """var pos = 0.1
+var vel = 1.0
+fn step(p, v, dt) { return p + v * dt }
+fn bounce(p) { return p > 10 ? 20 - p : p }
+for f in 0..20 {
+  for i in 0..100 { pos = bounce(step(pos, vel + random() * 0.001, 0.0137)) }
+  frameMark()
+}
+print(pos)
+"""
+
+
+def runner_profile_evidence(exe):
+    """fut --replay log --profile out --evidence f: f run in f64 and as a gpu fn would (f32) on the replay's inputs,
+    the largest difference, and the first frame where the program's state parts from the f64 run's."""
+    if exe.suffix == ".wasm":
+        return True, ""  # (natively: a run per side is a process per side)
+    d = ROOT / "build" / "profile" / ("profile_evidence" + exe.suffix)
+    tree(d, {"e.fut": EVIDENCE_SRC})
+    src, log, prof = d / "e.fut", d / "e.log", d / "e.prof"
+    rec = subprocess.run([str(exe), "--record", str(log), str(src)], capture_output=True, text=True, timeout=60)
+    r = subprocess.run([str(exe), "--replay", str(log), "--profile", str(prof), "--evidence", "step", str(src)], capture_output=True, text=True, timeout=120)
+    recs = [json.loads(l) for l in prof.read_text().splitlines()] if prof.exists() else []
+    ev = next((x for x in recs if x.get("type") == "evidence"), {})
+    pt = next((x for x in recs if x.get("type") == "parted"), {})
+    ok = (rec.returncode == 0 and r.returncode == 0 and ev.get("name") == "step" and ev.get("calls") == 2000
+          and 0 < ev.get("maxRel", 0) < 1e-6 and pt.get("frames") == 20 and pt.get("frame") == 0)
+    return ok, f"{r.stdout}{r.stderr}\n  {recs[-3:]!r}"
+
+
 PASSES_SRC = """var scores = []
 fn roll() { return floor(random() * 100) }
 fn sim(n) {
@@ -2035,6 +2150,9 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut --profile --time f,g: exact times for chosen functions", runner_profile_time),
                 ("fut --profile: counters per frame, and gpu fns run on the CPU", runner_profile_counters),
                 ("fut --profile: std/gpu's uploads, readbacks and dispatches per frame", runner_profile_gpu),
+                ("std/gpu parity checks, and where its buffers go", runner_profile_parity),
+                ("fut --evidence f: f in f64 and f32 on a replay, and where the runs part", runner_profile_evidence),
+                ("fut map --gpu: could each function be a gpu fn, how exact, how hot", runner_map_gpu),
                 ("fut --profile --passes: a replay per pass, all ending in the same state", runner_profile_passes),
                 ("fut test --json: statuses, details, output", runner_json),
                 ("fut test: parallel processes, native fallback, timeouts", runner_parallel),

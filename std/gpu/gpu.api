@@ -12,6 +12,7 @@ pub class Buffer {
   fn keep(data)
   // its contents, back from the GPU: into a new f32s, or into `into` (a buffer no bigger than this one)
   fn read(into)
+  fn site()
   // replace its contents, from the start (no more than it holds)
   fn write(data: f32s | u32s | i32s | u8s)
 }
@@ -47,6 +48,9 @@ pub class Gpu {
   var immMax = 0
   var kernels
   var layouts
+  var parity = 0
+  var parityLog
+  var parityRuns = 0
   var recording = false
   var sampledMax = 16
   var shaders
@@ -74,6 +78,9 @@ pub class Gpu {
   // element is that many numbers of data); f's other parameters get args, the same for every element. data is a
   // storage Buffer, which stays on the GPU, or an f32s, which goes there and back.
   fn map(f, data, args: list)
+  // gpu.open({parity: n})'s check of a map(): f run on the CPU (exact f32, as gpuDispatch runs it) over before, each
+  // element's bits beside after's (the GPU's); parityLog[f's name] adds it up, and fut --profile gets a record of it
+  fn parityCheck(f, k: Kernel, before: f32s, after: f32s, args: list)
   // begin a pass that draws into textures instead of the frame, until the next g.frame() or g.pass(): {target: a
   // texture, or targets: [textures] for a fragment fn returning a struct of colors (a target each, in order), depth: a
   // depth32float texture (nil: a depth buffer of its own), clear: 0xRRGGBB (0 if nil), or keep: true to draw over what

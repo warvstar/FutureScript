@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -100,6 +102,12 @@ struct Obj {
   void* p;
   uint64_t size = 0;  // buffers
   bool readBack = false;  // buffers: the CPU has read it (fg_read)
+  bool made = false;      // buffers: made with data (the CPU's first write)
+  // when fut is profiling, a buffer's flow (fg_site gave it its site): what the CPU wrote and read, the dispatches and
+  // draws that bound it; a bind group's buffers
+  struct Flow { std::string site; uint64_t cpuWrites = 0, cpuWriteBytes = 0, cpuReads = 0, dispatches = 0, draws = 0, frames = 0, lastFrame = 0; };
+  std::shared_ptr<Flow> flow;
+  std::vector<int64_t> bufs;
   uint32_t imm = 0;   // pipelines: the bytes of immediates each draw or dispatch sets
   bool immUniform = false;  // and whether they are a uniform (bound after its groups, as group immGroup) rather than the device's
   uint32_t immGroup = 0;
@@ -176,6 +184,64 @@ static void count(int k, int64_t n) {
     }
   }
   if (profileAdd) profileAdd(counters[k], n);
+}
+// a buffer's flow, as a profile record: {"type":"buffer","site":"file:line","bytes",...}
+static void (*profileRecordFn)(const char*);
+static uint64_t submitted;  // fg_frame's: the frames begun
+struct SiteFlow {  // the buffers one site made, summed
+  uint64_t buffers = 0, bytes = 0, cpuWrites = 0, cpuWriteBytes = 0, cpuReads = 0, dispatches = 0, draws = 0, framesMax = 0;
+};
+static std::map<std::string, SiteFlow>* siteFlows;
+static void flowRecord(const Obj& o) {  // a buffer done with (or at exit): into its site's sums
+  if (o.kind != BUF || !o.flow || !profileRecordFn) return;
+  const Obj::Flow& f = *o.flow;
+  if (!siteFlows) siteFlows = new std::map<std::string, SiteFlow>;
+  SiteFlow& s = (*siteFlows)[f.site];
+  s.buffers++, s.bytes += o.size, s.cpuWrites += f.cpuWrites, s.cpuWriteBytes += f.cpuWriteBytes, s.cpuReads += f.cpuReads;
+  s.dispatches += f.dispatches, s.draws += f.draws, s.framesMax = std::max(s.framesMax, f.frames);
+}
+static void flowUse(Obj& o, bool dispatch) {  // a buffer bound by a dispatch or a draw
+  if (!o.flow) return;
+  (dispatch ? o.flow->dispatches : o.flow->draws)++;
+  if (o.flow->lastFrame != submitted + 1) o.flow->lastFrame = submitted + 1, o.flow->frames++;
+}
+static void flowBinds(const char* binds, bool dispatch) {  // the buffers of these bind groups ("h0 h1 ...") bound
+  if (!profileRecordFn || !binds) return;
+  for (const char* p = binds; *p;) {
+    char* end;
+    long long h = strtoll(p, &end, 10);
+    if (end == p) break;
+    p = end;
+    auto it = objs.find(h);
+    if (it == objs.end()) continue;
+    for (int64_t b : it->second.bufs)
+      if (auto bi = objs.find(b); bi != objs.end()) flowUse(bi->second, dispatch);
+  }
+}
+static void flowExit() {  // as the program exits: the buffers still held
+  std::lock_guard<std::recursive_mutex> lock_(mu);
+  for (auto& [h, o] : objs) flowRecord(o);
+  if (!siteFlows) return;
+  for (auto& [site, f] : *siteFlows) {  // {"type":"buffer","site":"file:line",...}: what the buffers made there did
+    char b[600];
+    snprintf(b, sizeof b, "{\"type\":\"buffer\",\"site\":\"%s\",\"buffers\":%llu,\"bytes\":%llu,\"cpuWrites\":%llu,\"cpuWriteBytes\":%llu,\"cpuReads\":%llu,\"dispatches\":%llu,\"draws\":%llu,\"frames\":%llu}",
+             site.c_str(), (unsigned long long)f.buffers, (unsigned long long)f.bytes, (unsigned long long)f.cpuWrites, (unsigned long long)f.cpuWriteBytes,
+             (unsigned long long)f.cpuReads, (unsigned long long)f.dispatches, (unsigned long long)f.draws, (unsigned long long)f.framesMax);
+    profileRecordFn(b);
+  }
+}
+// a buffer's site (std/gpu's, from profileSite(): the code that made it), when fut is profiling
+API void fg_site(int64_t g, int64_t buf, const char* site) {
+  LOCK;
+  Obj* b = ctx(g) ? get(g, buf, BUF) : nullptr;
+  if (!b || !site || !*site) return;
+  if (!profileRecordFn) {
+    if (!(profileRecordFn = (void (*)(const char*))dlsym(RTLD_DEFAULT, "fut_profile_record"))) return;
+    atexit(flowExit);
+  }
+  b->flow = std::make_shared<Obj::Flow>();
+  b->flow->site = site;
+  if (b->made) b->flow->cpuWrites = 1, b->flow->cpuWriteBytes = b->size;
 }
 static int64_t nowUs() { return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -606,9 +672,9 @@ API void fg_release(int64_t hd) {
   if (it == objs.end()) return (void)fail(hd > 0 && hd < nextId ? "already released" : "not a GPU handle");
   Obj o = it->second;
   objs.erase(it);
-  if (o.kind != CTX) return releaseObj(o);
+  if (o.kind != CTX) return flowRecord(o), releaseObj(o);
   for (auto i = objs.begin(); i != objs.end();)  // everything it made goes with it
-    if (i->second.g == hd) releaseObj(i->second), i = objs.erase(i);
+    if (i->second.g == hd) flowRecord(i->second), releaseObj(i->second), i = objs.erase(i);
     else ++i;
   if (hd == windowCtx) {
     windowCtx = 0;
@@ -644,7 +710,9 @@ API int64_t fg_buffer(int64_t g, const void* data, int64_t bytes, int usage) {
   if (!ok) return b ? wgpuBufferRelease(b) : void(), 0;
   count(C_BUFFERS, 1);
   if (d.mappedAtCreation) count(C_UPLOADS, 1), count(C_UPLOAD_BYTES, bytes);
-  return add(BUF, g, b, d.size);
+  int64_t h = add(BUF, g, b, d.size);
+  objs[h].made = d.mappedAtCreation;
+  return h;
 }
 
 API void fg_write(int64_t g, int64_t buf, const void* data, int64_t bytes) {
@@ -655,6 +723,7 @@ API void fg_write(int64_t g, int64_t buf, const void* data, int64_t bytes) {
   if (!data) return (void)fail("fg_write: no data");
   if ((uint64_t)bytes > b->size) return (void)fail("fg_write: " + std::to_string(bytes) + " bytes into a buffer of " + std::to_string(b->size));
   count(C_UPLOADS, 1), count(C_UPLOAD_BYTES, bytes);
+  if (b->flow) b->flow->cpuWrites++, b->flow->cpuWriteBytes += bytes;
   scoped(c, [&] {
     if (bytes % 4 == 0) return wgpuQueueWriteBuffer(c->queue, (WGPUBuffer)b->p, 0, data, bytes), true;
     std::vector<uint8_t> padded((bytes + 3) / 4 * 4);  // writes are whole words: the last one's tail is zeroed
@@ -673,6 +742,7 @@ API void fg_writeAt(int64_t g, int64_t buf, int64_t offset, const void* data, in
   if (offset < 0 || offset % 4) return (void)fail("fg_writeAt: an offset is a multiple of 4, got " + std::to_string(offset));
   if ((uint64_t)(offset + bytes) > b->size) return (void)fail("fg_writeAt: " + std::to_string(bytes) + " bytes from " + std::to_string(offset) + " into a buffer of " + std::to_string(b->size));
   count(C_UPLOADS, 1), count(C_UPLOAD_BYTES, bytes);
+  if (b->flow) b->flow->cpuWrites++, b->flow->cpuWriteBytes += bytes;
   scoped(c, [&] {
     if (bytes % 4 == 0) return wgpuQueueWriteBuffer(c->queue, (WGPUBuffer)b->p, offset, data, bytes), true;
     std::vector<uint8_t> padded((bytes + 3) / 4 * 4);
@@ -709,6 +779,7 @@ API int64_t fg_read(int64_t g, int64_t buf, void* out, int64_t bytes) {
   if (!out) return fail("fg_read: nowhere to read into"), -1;
   count(C_READ_BYTES, bytes);
   if (!b->readBack) b->readBack = true, count(C_BUFFERS_READ, 1);
+  if (b->flow) b->flow->cpuReads++;
   uint64_t size = ((uint64_t)bytes + 3) / 4 * 4;
   WGPUBuffer st = nullptr;
   bool ok = scoped(c, [&] {
@@ -924,6 +995,7 @@ API int64_t fg_group(int64_t g, int64_t layout, const char* resources) {
   Obj* l = c ? get(g, layout, LAYOUT) : nullptr;
   if (!l) return 0;
   std::vector<WGPUBindGroupEntry> entries;
+  std::vector<int64_t> held;  // its buffers
   for (const char* p = resources ? resources : ""; *p;) {
     while (*p == ' ') p++;
     if (!*p) break;
@@ -938,7 +1010,7 @@ API int64_t fg_group(int64_t g, int64_t layout, const char* resources) {
     if (o.g != g) return fail(at + ": it belongs to another GPU context"), 0;
     WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
     e.binding = (uint32_t)entries.size();
-    if (o.kind == BUF) e.buffer = (WGPUBuffer)o.p, e.offset = 0, e.size = WGPU_WHOLE_SIZE;
+    if (o.kind == BUF) e.buffer = (WGPUBuffer)o.p, e.offset = 0, e.size = WGPU_WHOLE_SIZE, held.push_back(h);
     else if (o.kind == TEX) e.textureView = ((Tex*)o.p)->v;
     else if (o.kind == SAMPLER) e.sampler = (WGPUSampler)o.p;
     else return fail(at + ": a " + kindName(o.kind) + " isn't a buffer, texture or sampler"), 0;
@@ -949,7 +1021,9 @@ API int64_t fg_group(int64_t g, int64_t layout, const char* resources) {
   WGPUBindGroup bg = nullptr;
   if (!scoped(c, [&] { return (bg = wgpuDeviceCreateBindGroup(c->dev, &d)) != nullptr; }))
     return bg ? wgpuBindGroupRelease(bg) : void(), 0;
-  return add(BIND, g, bg);
+  int64_t h = add(BIND, g, bg);
+  objs[h].bufs = std::move(held);
+  return h;
 }
 
 // ---- textures and samplers
@@ -1108,7 +1182,9 @@ API int64_t fg_bind(int64_t g, int64_t pipeline, int64_t b0, int64_t b1, int64_t
     return bg != nullptr;
   });
   if (!ok) return bg ? wgpuBindGroupRelease(bg) : void(), 0;
-  return add(BIND, g, bg);
+  int64_t h = add(BIND, g, bg);
+  for (uint32_t i = 0; i < 5 && bs[i]; i++) objs[h].bufs.push_back(bs[i]);
+  return h;
 }
 
 // binds: the bind groups, "h0 h1 ...", group i the i-th (0: none)
@@ -1121,6 +1197,7 @@ API void fg_dispatch(int64_t g, int64_t pipeline, const char* binds, int x, int 
   if (x < 0 || y < 0 || z < 0) return (void)fail("fg_dispatch: negative workgroup counts");
   if (!immFor(c, p, "fg_dispatch")) return;
   count(C_DISPATCHES, 1);
+  flowBinds(binds, true);
   scoped(c, [&] {
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(c->dev, nullptr);
     WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(enc, nullptr);
@@ -1193,6 +1270,7 @@ API void fg_immediates(int64_t g, const void* data, int64_t bytes) {
 }
 
 API int fg_frame(int64_t g, int rgb) {
+  submitted++;
   LOCK;
   Ctx* c = ctx(g);
   if (!c) return 0;
@@ -1255,6 +1333,9 @@ static void drawWith(int64_t g, int64_t pipeline, const char* binds, int64_t vbu
   for (void* b : bs) groups.push_back((WGPUBindGroup)b);
   if (!immFor(c, p, what)) return;
   ::count(C_DRAWS, 1);
+  flowBinds(hs.c_str(), false);
+  if (v) flowUse(*v, false);
+  if (a) flowUse(*a, false);
   if (scoped(c, [&] { return pass(c, (WGPURenderPipeline)p->p, groups, v ? (WGPUBuffer)v->p : nullptr, count, p, table, a ? (WGPUBuffer)a->p : nullptr, (uint64_t)argsAt); }))
     (c->onTex ? c->texCleared : c->cleared) = true;
 }

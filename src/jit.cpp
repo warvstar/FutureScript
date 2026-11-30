@@ -97,6 +97,23 @@ __attribute__((naked)) static void enterHandler(Handler*, V, VM*) {
 static TLS std::string fiberTrace;  // frames of a fiber that ended with an error, printed if nothing catches it
 ISO_LOCAL(fiberTrace);
 void traceAdd(const std::string& frames) { fiberTrace += frames; }
+// profileSite(): the nearest fut frame in another file than the innermost one's (a library's caller), "file:line"
+std::string callSite() {
+  std::vector<std::string> fr;
+  {
+    Locked code(codeMu);
+    eachReturnAddress([&](uintptr_t r) { if (auto d = frameDesc(r); !d.empty()) eachFrame(d, fr); });
+  }
+  auto at = [](const std::string& l) {  // "  at f (file:line)\n" -> file:line
+    size_t a = l.rfind('('), b = l.rfind(')');
+    return a == std::string::npos || b == std::string::npos || b < a ? std::string() : l.substr(a + 1, b - a - 1);
+  };
+  auto fileOf = [](const std::string& fl) { return fl.substr(0, fl.rfind(':')); };
+  if (fr.empty()) return "";
+  std::string first = fileOf(at(fr[0]));
+  for (auto& l : fr) if (std::string fl = at(l); !fl.empty() && fileOf(fl) != first) return fl;
+  return "";
+}
 [[noreturn]] void throwValue(V v, void* ra) {
   if (auto* h = (Handler*)vm->handler)  // the transactions opened inside the try roll back before its handler runs
     vm->handler = h->prev, txnUnwind((u32)h->txn), budgetUnwind(u32(h->who >> 32)), effLoad({h->allowed, h->hstack, (u32)h->who, h->inv}), fiberTrace.clear(), __asan_handle_no_return(), enterHandler(h, v, vm);

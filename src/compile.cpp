@@ -3148,6 +3148,7 @@ struct Compiler : Gen, Namespaces {
     if ((!f.lambda || lamTier) && !f.test && !tiering && !noTier && !editorCheck && !gpuRun && profId < 0)  // (timed: stays tier 1, never inlined)
       hotCounter(tier = tierFor(tierKey), first, homes);
     if (gpuRun) gpuCall(nm, ptys);
+    if (!evidenceName.empty() && nm == evidenceName && cls < 0 && !f.lambda && !f.test && !tiering && !nav && !editorCheck && !gpuBody) evidenceCall(nm, ptys);
     if (!f.arrow) block();
     else scope([&] { while (!accept('}')) at(T_EOF) ? fail("@syntax expected '}'") : item(Statement, [&] { stmt(); }); });
     if (f.live) f.retNum = false;  // can end without a return: returns nil
@@ -4115,6 +4116,21 @@ struct Compiler : Gen, Namespaces {
     stmt();
     lx = outer, cur = c, prev = p, prevEnd = pe;
   }
+  // fut --evidence f: f's body begins `if gpu@evidenceIn() { var r = f(args); return gpu@evidence(f@f32, r, [args]) }`:
+  // the outer call runs f again (its own body this time), then the f32 translation (gpuFits registers it as f@f32)
+  std::deque<std::string> evidenceCalls;
+  void evidenceCall(const std::string& nm, const std::vector<std::pair<int, Ty>>& ptys) {
+    std::string args;
+    for (auto& [s, ty] : ptys) args += (args.empty() ? "" : ", ") + symName(s);
+    std::string base = nm.substr(nm.rfind('.') + 1), sym = std::to_string(intern(nm + "@f32"));
+    const std::string& src = evidenceCalls.emplace_back("if gpu@evidenceIn() { return gpu@evidence(" + sym + ", " + base + "(" + args + "), [" + args + "]) }\n");
+    Lexer outer = lx;
+    Tok c = cur, p = prev;
+    const char* pe = prevEnd;
+    lx = Lexer{src.c_str(), cur.line, true}, next();
+    stmt();
+    lx = outer, cur = c, prev = p, prevEnd = pe;
+  }
   std::vector<GpuDecl> gpuDecls;
   std::vector<std::pair<int, GpuInfo>> gpuInfos;
   void gpuDecl() {  // at `fn`, or the stage before it
@@ -4143,8 +4159,11 @@ struct Compiler : Gen, Namespaces {
     fs.push_back(d);
     gpuDecls.push_back({file, srcStart, fs.size() - 1, qualify(n.sym)});
   }
+  struct GpuCand { std::string file; const char* src; GpuFnSrc d; };
+  std::vector<GpuCand> gpuCands;  // fut map --gpu: the top-level plain fns
+  std::vector<GpuFit> gpuFitOut;
   void checkGpu() {
-    if (gpuDecls.empty()) return;
+    if (gpuDecls.empty() && gpuCands.empty()) return;
     std::unordered_set<std::string> stems;
     for (auto& path : gpuOrder) {  // each file's name as a WGSL identifier, made unique: its gpu fns are stem_name
       GpuFile& g = gpuFiles[path];
@@ -4193,6 +4212,92 @@ struct Compiler : Gen, Namespaces {
         }
       });
     }
+    if ((gpuFitWanted || !evidenceName.empty()) && reports.empty()) gpuFits(module);
+  }
+  // fut map --gpu: each gpu fn's exactness, and whether each plain top-level fn could be one: the translator's own
+  // verdict on it (its first error is why not), with its untyped parameters and result as nums
+  void gpuFits(const GpuModule& module) {
+    auto exactOf = [](GpuFit& g, const GpuInfo& r) {
+      if (r.unit) g.exact = gpuExactness(*r.unit, g.exactWhy, g.exactFile, g.exactLine);
+    };
+    for (size_t k = 0; k < gpuDecls.size() && k < gpuInfos.size(); k++) {
+      const GpuFnSrc& f = gpuFiles[gpuDecls[k].file].fns[gpuDecls[k].i];
+      GpuFit g{gpuDecls[k].file, symName(f.sym), f.line, 0};
+      exactOf(g, gpuInfos[k].second);
+      gpuFitOut.push_back(std::move(g));
+    }
+    std::unordered_map<std::string, GpuFile> cand;  // each file's gpu decls, and after its gpu fns, its plain fns
+    std::unordered_map<std::string, size_t> real;   // how many of a file's fns are gpu fns
+    for (auto& c : gpuCands) {
+      auto [it, fresh] = cand.try_emplace(c.file);
+      if (fresh) {
+        if (auto g = gpuFiles.find(c.file); g != gpuFiles.end()) it->second = g->second;
+        it->second.path = c.file, it->second.src = c.src;
+        if (auto a = aliases.find(c.file); a != aliases.end()) it->second.aliases = &a->second;
+        if (it->second.stem.empty()) it->second.stem = "p" + std::to_string(cand.size());
+        real[c.file] = it->second.fns.size();
+      }
+      it->second.fns.push_back(c.d);
+    }
+    GpuModule cmod = [&](const std::string& m) -> const GpuFile* {
+      if (m == "math") return module(m);  // (std/math's functions are the GPU's own)
+      for (auto& [ip, pre] : nsOf)
+        if (pre == m)
+          if (auto it = cand.find(ip); it != cand.end()) return &it->second;
+      if (auto root = pkgRootOf.find(m); root != pkgRootOf.end())
+        if (auto it = cand.find(root->second); it != cand.end()) return &it->second;
+      return module(m);
+    };
+    struct No { std::string file, msg; int line; };
+#if __wasm__  // (no exceptions: a longjmp, as a compile error's)
+    static No noErr;
+    static jmp_buf* noJmp;
+    GpuFail no = [](const GpuFile& in, const char*, int line, const std::string& m) {
+      noErr = No{in.path, m.size() > 1 && m[0] == '@' && m.find(' ') != std::string::npos ? m.substr(m.find(' ') + 1) : m, line};
+      longjmp(*noJmp, 1);
+    };
+#else
+    GpuFail no = [](const GpuFile& in, const char*, int line, const std::string& m) {
+      throw No{in.path, m.size() > 1 && m[0] == '@' && m.find(' ') != std::string::npos ? m.substr(m.find(' ') + 1) : m, line};
+    };
+#endif
+    gpuGuessTypes = true;
+    struct Back { ~Back() { gpuGuessTypes = false; } } back;
+    for (auto& c : gpuCands) {
+      GpuFile& f = cand[c.file];
+      size_t i = real[c.file];
+      while (i < f.fns.size() && f.fns[i].p != c.d.p) i++;
+      GpuFit g{c.file, symName(c.d.sym), c.d.line, 1};
+      std::string was = file;
+      file = c.file;
+      bool evidence = !evidenceName.empty() && qualify(c.d.sym) == intern(evidenceName);
+      file = was;
+      if (!gpuFitWanted && !evidence) continue;
+      auto couldnt = [&](const No& e) {
+        if (evidence) gpuGuessTypes = false, file = c.file, srcStart = c.src, failAt(c.d.p, c.d.line, "@gpu --evidence %s: it couldn't be a gpu fn: %s (%s:%d)", evidenceName.c_str(), e.msg.c_str(), e.file.c_str(), e.line);
+        g.kind = 2, g.why = e.msg, g.whyFile = e.file, g.whyLine = e.line;
+      };
+      auto fit = [&] {
+        GpuInfo info = wgslOf(f, i, cmod, no);
+        exactOf(g, info);
+        if (evidence) gpuInfos.emplace_back(intern(evidenceName + "@f32"), std::move(info));
+      };
+#if __wasm__
+      jmp_buf jb;
+      noJmp = &jb;
+      if (setjmp(jb)) couldnt(noErr);
+      else fit();
+#else
+      try {
+        fit();
+      } catch (No& e) {
+        couldnt(e);
+      } catch (std::exception& e) {
+        g.kind = 2, g.why = e.what(), g.whyFile = c.file, g.whyLine = c.d.line;
+      }
+#endif
+      gpuFitOut.push_back(std::move(g));
+    }
   }
   void topLevel() {
     while (!at(T_EOF)) item(Top, [&] {
@@ -4200,7 +4305,12 @@ struct Compiler : Gen, Namespaces {
       bool trace = traceOn && testing && !editorCheck;
       if (atPub()) next();
       if (skipInvalid(Top)) return;
-      if (atKw(K_fn)) { next(), fnDecl(); if (trace) traceFn(item); return; }
+      if (atKw(K_fn)) {
+        if ((gpuFitWanted || !evidenceName.empty()) && peek().t == T_ID) gpuCands.push_back({file, srcStart, {peek().sym, cur.p, cur.line}});
+        next(), fnDecl();
+        if (trace) traceFn(item);
+        return;
+      }
       if (at(T_ID) && [&] { Lexer s = lx; return gpuFn(cur, s.next()); }()) { next(); if (skipInvalid(Top)) return; gpuDecl(); if (trace) traceFn(item); return; }
       if (atKw(K_class)) { next(), classDecl(); if (trace) traceClassDecl(item); return; }
       if (atKw(K_extern)) { next(), externDecl(); return; }
@@ -5093,7 +5203,7 @@ struct Compiler : Gen, Namespaces {
     for (auto [s, h] : varText) ::varText[s] = h;
     for (auto& [q, info] : gpuInfos) gpuInfoSet(q, std::move(info));
     Compiled out;
-    out.files = files, out.tests = std::move(tests), out.effects = std::move(inferred), out.deep = std::move(deepHashes);
+    out.files = files, out.tests = std::move(tests), out.effects = std::move(inferred), out.deep = std::move(deepHashes), out.gpuFit = std::move(gpuFitOut);
     if (profilePass >= 0) profileDeep(out.deep);
     for (auto& f : files) out.sources.push_back({f, sources.at(f).code()});
     for (auto& f : files) {  // interfaces: a file's outside packages; a package's (its root's, with re-exports) inside

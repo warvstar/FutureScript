@@ -586,11 +586,108 @@ static std::string thousands(size_t n) { return n >= 1000 ? std::to_string((n + 
 static std::string counted(size_t n, const std::string& what) { return std::to_string(n) + " " + what + (n == 1 ? "" : "s"); }
 
 bool mapShowsEffects = true;
+
+// fut map --profile run.prof: a counts pass's numbers for each function (by file and name), and its frames
+namespace {
+struct Hot { uint64_t calls = 0, iters = 0; };
+struct Parity { uint64_t checks = 0, elements = 0, differ = 0; double maxUlps = 0, maxDiff = 0; };  // std/gpu's parity checks of a gpu fn
+std::map<std::pair<std::string, std::string>, Parity> parity;
+std::map<std::pair<std::string, std::string>, Hot> hot;
+uint64_t hotFrames;
+struct BufferFlow { std::string site; uint64_t buffers, bytes, cpuWrites, cpuWriteBytes, cpuReads, dispatches, draws, frames; };
+std::vector<BufferFlow> bufferFlows;  // std/gpu's buffers, by the code that made them
+std::string jsonField(const std::string& l, const std::string& k) {  // a top-level field's raw value ("" if none)
+  std::string key = "\"" + k + "\":";
+  size_t a = l.find(key);
+  if (a == std::string::npos) return "";
+  a += key.size();
+  if (l[a] == '"') {
+    size_t b = a + 1;
+    while (b < l.size() && l[b] != '"') b += l[b] == '\\' ? 2 : 1;
+    return l.substr(a + 1, b - a - 1);
+  }
+  size_t b = a;
+  while (b < l.size() && l[b] != ',' && l[b] != '}') b++;
+  return l.substr(a, b - a);
+}
+std::string shortCount(uint64_t n) {
+  char b[32];
+  if (n >= 10000000) snprintf(b, sizeof b, "%.0fM", n / 1e6);
+  else if (n >= 1000000) snprintf(b, sizeof b, "%.1fM", n / 1e6);
+  else if (n >= 10000) snprintf(b, sizeof b, "%.0fk", n / 1e3);
+  else snprintf(b, sizeof b, "%llu", (unsigned long long)n);
+  return b;
+}
+}  // namespace
+bool mapProfile(const std::string& path) {
+  std::string text, l;
+  if (!readFile(path, text)) return false;
+  for (char ch : text) {
+    if (ch != '\n') { l += ch; continue; }
+    std::string t = jsonField(l, "type");
+    if (t == "fn") {
+      Hot& h = hot[{jsonField(l, "file"), jsonField(l, "name")}];
+      h.calls += strtoull(jsonField(l, "calls").c_str(), nullptr, 10), h.iters += strtoull(jsonField(l, "iters").c_str(), nullptr, 10);
+    } else if (t == "frames" && !hotFrames) hotFrames = strtoull(jsonField(l, "n").c_str(), nullptr, 10);
+    else if (t == "buffer") {
+      auto n = [&](const char* k) { return strtoull(jsonField(l, k).c_str(), nullptr, 10); };
+      bufferFlows.push_back({jsonField(l, "site"), n("buffers"), n("bytes"), n("cpuWrites"), n("cpuWriteBytes"), n("cpuReads"), n("dispatches"), n("draws"), n("frames")});
+    } else if (t == "parity") {
+      Parity& p = parity[{jsonField(l, "file"), jsonField(l, "name")}];
+      p.checks++, p.elements += strtoull(jsonField(l, "elements").c_str(), nullptr, 10), p.differ += strtoull(jsonField(l, "differ").c_str(), nullptr, 10);
+      p.maxUlps = std::max(p.maxUlps, atof(jsonField(l, "maxUlps").c_str())), p.maxDiff = std::max(p.maxDiff, atof(jsonField(l, "maxDiff").c_str()));
+    }
+    l.clear();
+  }
+  return true;
+}
+
 int printMap(const Compiled& c, bool pubOnly, bool asJson, const std::string& query, const std::string& program, long budget) {
   std::map<std::pair<std::string, int>, const FnEffects*> does;  // by file and line
   if (mapShowsEffects) for (auto& e : c.effects) does[{e.file, e.line}] = &e;
   std::map<std::pair<std::string, int>, const FnDeep*> deepAt;  // by file and line
   for (auto& e : c.deep) deepAt[{e.file, e.line}] = &e;
+  std::map<std::pair<std::string, int>, const GpuFit*> gpuAt;  // fut map --gpu: by file and line
+  for (auto& g : c.gpuFit) gpuAt[{g.file, g.line}] = &g;
+  auto gpuOf = [&](const std::string& f, const Decl& d) -> const GpuFit* {
+    if (d.kind != "fn" || !d.owner.empty()) return nullptr;
+    auto it = gpuAt.find({f, d.line});
+    return it != gpuAt.end() && it->second->name == d.name ? it->second : nullptr;
+  };
+  auto hotOf = [&](const std::string& f, const Decl& d) -> const Hot* {  // its counts in the profile (by its file's path, or name)
+    if (hot.empty() || d.kind != "fn") return nullptr;
+    std::string name = d.owner.empty() ? d.name : d.owner + "." + d.name;
+    if (auto it = hot.find({f, name}); it != hot.end()) return &it->second;
+    std::string base = f.substr(f.rfind('/') + 1);
+    for (auto& [k, h] : hot) if (k.second == name && k.first.substr(k.first.rfind('/') + 1) == base) return &h;
+    return nullptr;
+  };
+  auto parityOf = [&](const std::string& f, const std::string& name) -> const Parity* {  // by its file's path, or name
+    if (auto it = parity.find({f, name}); it != parity.end()) return &it->second;
+    std::string base = f.substr(f.rfind('/') + 1);
+    for (auto& [k, p] : parity) if (k.second == name && k.first.substr(k.first.rfind('/') + 1) == base) return &p;
+    return nullptr;
+  };
+  auto parityText = [](const Parity& p) {
+    char b[200];
+    if (!p.differ) snprintf(b, sizeof b, "the same bits on the profiled GPU (%llu values checked)", (unsigned long long)p.elements);
+    else snprintf(b, sizeof b, "%llu of %llu values differ on the profiled GPU, by up to %.0f ulps (%g)", (unsigned long long)p.differ, (unsigned long long)p.elements, p.maxUlps, p.maxDiff);
+    return std::string(b);
+  };
+  static const char* exactNames[] = {"exact", "tolerance", "order"};
+  auto rel = [&](const std::string& file, const std::string& at) { return file == at || file.empty() ? "" : shown(file, program) + ":"; };
+  auto gpuText = [&](const std::string& f, const GpuFit& g, const Hot* h) {  // fut map --gpu's note on a function
+    std::string exact = g.exact == 0 ? "exact" : g.exact == 1 ? "within tolerance: " + g.exactWhy + " (" + rel(g.exactFile, f) + std::to_string(g.exactLine) + ")"
+                                                              : "order-dependent: " + g.exactWhy + " (" + rel(g.exactFile, f) + std::to_string(g.exactLine) + ")";
+    std::string s = g.kind == 0 ? "gpu fn, " + exact : g.kind == 1 ? "could be a gpu fn (numbers as f32s), " + exact
+                                                                   : "not a gpu fn: " + g.why + " (" + rel(g.whyFile, f) + std::to_string(g.whyLine) + ")";
+    if (const Parity* p = g.kind == 0 ? parityOf(f, g.name) : nullptr) s += "; " + parityText(*p);
+    if (h && h->calls) {
+      s += "; " + shortCount(h->calls) + (h->calls == 1 ? " call" : " calls") + (hotFrames ? ", " + shortCount((h->calls + hotFrames / 2) / hotFrames) + " a frame" : "");
+      if (g.kind == 1 && g.exact == 0 && hotFrames && h->calls / hotFrames >= 1024) s += ": a candidate";
+    }
+    return s;
+  };
   auto doesOf = [&](const std::string& f, const Decl& d) -> const FnEffects* {
     if (d.kind != "fn" && d.kind != "method") return nullptr;
     auto it = does.find({f, d.line});
@@ -757,6 +854,21 @@ int printMap(const Compiled& c, bool pubOnly, bool asJson, const std::string& qu
                  ",\"hash\":\"" + spanHash(*f->src, d->line, d->end) + "\"";
             if (auto it = deepAt.find({*f->path, d->line}); (d->kind == "fn" || d->kind == "method") && it != deepAt.end())
               o += ",\"deep\":\"" + it->second->deep + "\"" + (it->second->open ? ",\"deepOpen\":true" : "");
+            if (const GpuFit* g = gpuOf(*f->path, *d)) {
+              o += std::string(",\"gpu\":\"") + (g->kind == 0 ? "fn" : g->kind == 1 ? "could" : "no") + "\"";
+              if (g->kind == 2) o += ",\"gpuWhy\":" + quoteJson(g->why) + ",\"gpuWhyFile\":" + quoteJson(shown(g->whyFile, program)) + ",\"gpuWhyLine\":" + std::to_string(g->whyLine);
+              else {
+                o += std::string(",\"exact\":\"") + exactNames[g->exact] + "\"";
+                if (g->exact) o += ",\"exactWhy\":" + quoteJson(g->exactWhy) + ",\"exactFile\":" + quoteJson(shown(g->exactFile, program)) + ",\"exactLine\":" + std::to_string(g->exactLine);
+              }
+            }
+            if (const Parity* p = gpuOf(*f->path, *d) ? parityOf(*f->path, d->name) : nullptr) {
+              char b[160];
+              snprintf(b, sizeof b, ",\"parity\":{\"checks\":%llu,\"elements\":%llu,\"differ\":%llu,\"maxUlps\":%.0f,\"maxDiff\":%s}", (unsigned long long)p->checks,
+                       (unsigned long long)p->elements, (unsigned long long)p->differ, p->maxUlps, jsonNumber(p->maxDiff).c_str());
+              o += b;
+            }
+            if (const Hot* h = hotOf(*f->path, *d)) o += ",\"calls\":" + std::to_string(h->calls) + ",\"iters\":" + std::to_string(h->iters) + (hotFrames ? ",\"frames\":" + std::to_string(hotFrames) : "");
             if (const FnEffects* e = doesOf(*f->path, *d)) {  // what it does (it declares nothing)
               auto list = [&](const std::vector<std::string>& l) { std::string a; for (auto& x : l) a += (a.empty() ? "" : ",") + quoteJson(x); return "[" + a + "]"; };
               o += ",\"does\":" + list(e->does) + ",\"doesWhatParams\":" + list(e->params) + ",\"callsValues\":" + (e->unknown ? "true" : "false") +
@@ -790,6 +902,8 @@ int printMap(const Compiled& c, bool pubOnly, bool asJson, const std::string& qu
             for (auto& [kind, count] : kinds) l += ", " + counted(count, kind);
           }
           if (const FnEffects* e = doesOf(*f->path, *d)) l += ", " + doesText(*e);
+          if (const GpuFit* g = gpuOf(*f->path, *d)) l += ", " + gpuText(*f->path, *g, hotOf(*f->path, *d));
+          else if (const Hot* h = hotOf(*f->path, *d); h && h->calls) l += ", " + shortCount(h->calls) + " calls";
           o += l + "\n";
         }
       }
@@ -797,8 +911,31 @@ int printMap(const Compiled& c, bool pubOnly, bool asJson, const std::string& qu
     return o;
   };
   std::string out = render(3), head;
+  // where the GPU's data goes: per site, what the CPU writes, what the GPU uses, what comes back
+  auto flowOf = [](const BufferFlow& b) {
+    return b.cpuReads ? "read back" : b.dispatches && b.draws ? "computed and drawn on the GPU" : b.draws ? "drawn" : b.dispatches ? "stays on the GPU" : "unused";
+  };
+  std::string flows;
+  for (auto b : bufferFlows) {
+    if (size_t at = b.site.rfind(':'); at != std::string::npos) b.site = shown(b.site.substr(0, at), program) + b.site.substr(at);
+    if (asJson) {
+      flows += "{\"type\":\"buffer\",\"site\":\"" + b.site + "\",\"flow\":\"" + flowOf(b) + "\",\"buffers\":" + std::to_string(b.buffers) + ",\"bytes\":" + std::to_string(b.bytes) +
+               ",\"cpuWrites\":" + std::to_string(b.cpuWrites) + ",\"cpuWriteBytes\":" + std::to_string(b.cpuWriteBytes) + ",\"cpuReads\":" + std::to_string(b.cpuReads) +
+               ",\"dispatches\":" + std::to_string(b.dispatches) + ",\"draws\":" + std::to_string(b.draws) + ",\"frames\":" + std::to_string(b.frames) + "}\n";
+      continue;
+    }
+    std::string l = "  " + b.site + ": " + flowOf(b) + "; " + counted(b.buffers, "buffer") + ", " + shortCount(b.bytes) + " bytes";
+    if (b.cpuWrites) l += "; the CPU wrote " + shortCount(b.cpuWriteBytes) + " bytes in " + counted(b.cpuWrites, "write");
+    if (b.dispatches) l += "; " + shortCount(b.dispatches) + (b.dispatches == 1 ? " dispatch" : " dispatches");
+    if (b.draws) l += "; " + counted(b.draws, "draw");
+    if (b.cpuReads) l += "; read back " + std::string(b.cpuReads == 1 ? "once" : shortCount(b.cpuReads) + " times");
+    if (b.frames) l += "; used in " + counted(b.frames, "frame");
+    flows += l + "\n";
+  }
+  if (!flows.empty() && !asJson) flows = "// gpu buffers, by the line that made them (from the profile):\n" + flows;
   if (asJson) {  // all of it: the budget is for readers, and a program filters what it reads
     for (auto& s : notes) if (s.starts_with("nothing")) fprintf(stderr, "%s\n", s.c_str());
+    out += flows;
     return fflush(stdout), fwrite(out.data(), 1, out.size(), stdout), fflush(stdout), n;
   }
   size_t full = tokensAbout(out);
@@ -824,7 +961,7 @@ int printMap(const Compiled& c, bool pubOnly, bool asJson, const std::string& qu
             (tokensAbout(out) > (size_t)budget ? " (and still doesn't fit)" : "") + ".\n// For more, name packages, files or declarations (fut map " +
             (pubOnly ? "--pub " : "") + program + example + "; parts of names and globs work too) or set --budget (0: no limit).\n";
   }
-  out = head + out;
+  out = head + out + flows;
   fflush(stdout), fwrite(out.data(), 1, out.size(), stdout), fflush(stdout);
   return n;
 }

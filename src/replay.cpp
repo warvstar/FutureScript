@@ -45,7 +45,7 @@ V through(int i, V* a) {
     at++;
     if (print) {
       std::string now = quoted(textOf(a[0]));
-      if (now != rest) diverged("it prints " + now + ", the recording printed " + rest);
+      if (now != rest && evidenceAs != 1) diverged("it prints " + now + ", the recording printed " + rest);  // (--evidence's f32 run: its prints may differ)
     } else if (sleep) return NIL;
     else if (rest != "!") return fromJs(rest);
     return vmEnter(w.orig, a);  // print, or an operation that raised when recorded

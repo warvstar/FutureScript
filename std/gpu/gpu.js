@@ -311,6 +311,7 @@ export async function fg_buffer(g, data, bytes, usage) {
   return add(BUFFER, g, b, size);
 }
 
+export function fg_site(g, buf, site) {}  // buffer flow is profiled natively only
 export function fg_write(g, buf, data, bytes) {
   const c = ctx(g), b = c ? get(g, buf, BUFFER) : null;
   if (!b || bytes <= 0) return;

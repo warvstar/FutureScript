@@ -16,6 +16,7 @@
 #include "fut.h"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <tuple>
@@ -238,6 +239,7 @@ static double startedAt;
 namespace {
 struct FrameRec { double ms; uint64_t steps, allocs; };
 std::vector<FrameRec> frameRecs;
+std::vector<std::string> frameStates;  // with --evidence: each frame's end state
 // counters: what a library or program counts (profileCount, fut_profile_add): bytes uploaded to the GPU, readbacks,
 // draws. Each frame's (those it counted) and in all; a name ending in Us is a time in microseconds, so not exact.
 constexpr int NC = 64;
@@ -277,6 +279,7 @@ void profileFrame() {
   }
   for (int i = 0, n = nCounters.load(std::memory_order_acquire); i < n; i++)
     if (int64_t c = counterCur[i].exchange(0, std::memory_order_relaxed)) frameCounts.push_back({(u32)frameRecs.size(), (u32)i, c});
+  if (!evidenceName.empty()) frameStates.push_back(stateFingerprint());
   frameRecs.push_back(r);
 }
 int profileCounter(const char* name) {  // a counter's id (once: then profileAdd is an atomic add), or -1 when not profiling
@@ -344,7 +347,7 @@ static std::string framesReport() {  // the frames' summary, then each frame
     if (profilePass == PASS_COUNTS) o += ",\"steps\":" + std::to_string(frameRecs[i].steps) + ",\"allocs\":" + std::to_string(frameRecs[i].allocs);
     std::string cs;
     for (; c < frameCounts.size() && frameCounts[c].frame == i; c++) cs += (cs.empty() ? "" : ",") + jsonStr(counterNames[frameCounts[c].id]) + ":" + std::to_string(frameCounts[c].n);
-    o += (cs.empty() ? "" : ",\"counters\":{" + cs + "}") + "}\n";
+    o += (cs.empty() ? "" : ",\"counters\":{" + cs + "}") + (i < frameStates.size() ? ",\"state\":\"" + frameStates[i] + "\"" : "") + "}\n";
   }
   return o;
 }
@@ -397,9 +400,42 @@ static std::string gpuReport() {  // a record per gpu fn that ran on the CPU, it
   return o;
 }
 
+namespace {
+std::mutex recordsMu;
+std::string records;  // profileRecord's, a line each
+}  // namespace
+// fut --evidence f: f's results beside its f32 translation's
+namespace {
+std::mutex evidenceMu;
+uint64_t evidenceCalls, evidenceDiffer;
+double evidenceAbs, evidenceRel;
+}  // namespace
+void profileEvidence(double r64, double r32) {
+  std::lock_guard<std::mutex> lock(evidenceMu);
+  evidenceCalls++;
+  if (r64 == r32 || (r64 != r64 && r32 != r32)) return;
+  evidenceDiffer++;
+  double d = std::fabs(r64 - r32), m = std::max(std::fabs(r64), 1e-30);
+  if (d != d) d = INFINITY;
+  evidenceAbs = std::max(evidenceAbs, d), evidenceRel = std::max(evidenceRel, d / m);
+}
+static std::string evidenceReport() {
+  if (evidenceName.empty()) return "";
+  std::string fields;
+  for (auto& [k, d] : decls)
+    if (d.name == evidenceName) { fields = ",\"file\":" + jsonStr(d.file) + declFields(d.file, d.name); break; }
+  char b[200];
+  snprintf(b, sizeof b, ",\"as\":\"%s\",\"calls\":%llu,\"differ\":%llu,\"maxAbs\":%s,\"maxRel\":%s}\n", evidenceAs == 1 ? "f32" : "f64",
+           (unsigned long long)evidenceCalls, (unsigned long long)evidenceDiffer, jsonNumber(std::isinf(evidenceAbs) ? 1e308 : evidenceAbs).c_str(), jsonNumber(std::isinf(evidenceRel) ? 1e308 : evidenceRel).c_str());
+  return "{\"type\":\"evidence\",\"name\":" + jsonStr(evidenceName) + fields + b;
+}
 static std::string reportOf();
 // One JSON object per line: a header, then each function that ran, by file, line and name; gpu fns that ran on the CPU.
-std::string profileReport() { return reportOf() + gpuReport(); }
+std::string profileReport() {
+  std::string o = reportOf() + gpuReport() + evidenceReport();
+  std::lock_guard<std::mutex> lock(recordsMu);
+  return o + records;
+}
 static std::string reportOf() {
   if (profilePass == PASS_SAMPLES) return samplesReport();
   if (profilePass == PASS_TIME) return timeReport();
@@ -424,6 +460,29 @@ static std::string reportOf() {
 }
 
 static V n_frameMark() { return profileFrame(), NIL; }  // a frame ended, for a program that doesn't call present()
+#ifndef __wasm__
+std::string callSite();  // jit.cpp
+#endif
+static V n_profileSite() {  // profileSite(): where the code calling this library was called from (nil when not profiling)
+#ifndef __wasm__
+  if (profilePass >= 0)
+    if (std::string s = callSite(); !s.empty()) return box(newStr(s));
+#endif
+  return NIL;
+}
+PROFILE_EXPORT(fut_profile_record) void fut_profile_record(const char* json) {  // a library's record (futgpu.cpp's buffers)
+  if (profilePass < 0 || !json) return;
+  std::lock_guard<std::mutex> lock(recordsMu);
+  records += std::string(json) + "\n";
+}
+static V n_profileRecord(V m) {  // profileRecord({type: "parity", ...}): a record of the profile's, as JSON (nothing when not profiling)
+  if (profilePass < 0) return NIL;
+  if (!is(m, K::Map)) ERR("@argument profileRecord(record) expects a map, got %s", typeName(m));
+  std::string j = toJs(m, false);
+  std::lock_guard<std::mutex> lock(recordsMu);
+  records += j + "\n";
+  return NIL;
+}
 static V n_profileCount(V name, V n) {  // profileCount("hits", 3): adds to a counter of the profile's (none when not profiling)
   if (profilePass < 0) return NIL;
   if (!is(name, K::Str) || !isNum(n)) ERR("@argument profileCount(name, n) expects a string and a number, got %s and %s", typeName(name), typeName(n));
@@ -437,6 +496,8 @@ void profileInit() {
   vm->helpers[H_PROFIN] = (void*)rt_profIn, vm->helpers[H_PROFOUT] = (void*)rt_profOut, vm->helpers[H_PROFTO] = (void*)rt_profTo;
   native<n_frameMark>("frameMark");
   native<n_profileCount>("profileCount");
+  native<n_profileRecord>("profileRecord");
+  native<n_profileSite>("profileSite");
 }
 
 // ---- --pass samples: where time goes ----

@@ -641,6 +641,24 @@ struct FnEffects {
 // follows calls (a method call: each class's method of that name it may reach). open: it (or a function it reaches)
 // calls a value it can't follow or a parameter, so code the hash doesn't cover may run too. Numbers measured for it hold while its deep hash does.
 struct FnDeep { std::string file, name; int line = 0, end = 0; std::string hash, deep; bool open = false; };  // hash: fut map's
+// fut map --gpu: a top-level function as the GPU would take it. kind 0: a gpu fn; 1: a plain fn the GPU could run as
+// it is (its untyped numbers as f32s); 2: one it couldn't, for why (at whyFile:whyLine). exact (kinds 0 and 1):
+// gpuExactness's, for why exactWhy (at exactFile:exactLine).
+struct GpuFit {
+  std::string file, name;
+  int line = 0, kind = 0;
+  std::string why, whyFile;
+  int whyLine = 0, exact = 0;
+  std::string exactWhy, exactFile;
+  int exactLine = 0;
+};
+extern bool gpuFitWanted;  // fut map --gpu
+// fut --replay log --profile out --evidence f: each call of the plain fn f also runs as the gpu fn it could be (in f32,
+// gpu_eval.cpp), its result beside f's; evidenceAs 1: the f32 result in place of f's (a run to see where the state parts)
+extern std::string evidenceName;
+extern int evidenceAs;
+void profileEvidence(double r64, double r32);  // profile.cpp: a call's two results
+bool mapProfile(const std::string& path);  // fut map --profile run.prof: each function's counts beside it (api.cpp)
 struct Compiled {
   void* chunk = nullptr;
   bool mainChanged = false;
@@ -653,6 +671,7 @@ struct Compiled {
   std::vector<std::string> packages;  // directories of the packages it uses (fut map)
   std::vector<FnEffects> effects;     // what each function that declares no effects does (fut map)
   std::vector<FnDeep> deep;           // each named function's deep hash (fut map, fut --profile)
+  std::vector<GpuFit> gpuFit;         // fut map --gpu: each top-level function as the GPU would take it
 };
 struct CompileError : std::runtime_error {  // atEnd: the source ended too early (the REPL reads more)
   bool atEnd;

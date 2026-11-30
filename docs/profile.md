@@ -119,6 +119,52 @@ gives the format flamegraph.pl and speedscope read).
 
 Natively only: wasm can't be interrupted, and `node web/run.mjs --pass samples` says so.
 
+## fut map --gpu: what could run where
+
+```
+fut --profile run.prof game.fut
+fut map --gpu --profile run.prof game.fut
+```
+
+says, of each top-level function, `gpu fn`, `could be a gpu fn (numbers as f32s)`, or `not a gpu fn:` and why, with
+the line that stops it (a string, a closure, recursion, a global it reads, a call to something that isn't a gpu fn),
+and how exact it is (with the line that makes it so, which may be in a function it calls):
+
+- `exact`: the same bits on the CPU (fut runs gpu fns in exact f32) and on any GPU.
+- `within tolerance`: `sin`, `exp`, a division, `a * b + c` (a GPU may fuse it into one rounding): a few ulps apart.
+- `order-dependent`: float atomics, subgroup sums: the result depends on the order the GPU ran them in.
+
+Only an exact function can move between the CPU and the GPU without changing what the program does. With a profile,
+each function also shows its calls (and per frame); an exact one that could be a gpu fn and runs over a thousand times
+a frame is `a candidate`. `--json` gives the same as fields: `gpu` (`fn`, `could`, `no`), `gpuWhy`, `gpuWhyLine`,
+`exact`, `exactWhy`, `exactLine`, `calls`, `iters`, `frames`, `parity`.
+
+**Parity.** `gpu.open({parity: n})` runs every nth `g.map` on the CPU too and compares the bits: `g.parityLog` has
+each gpu fn's checks, values and differing values (and the largest difference, in ulps and absolutely), and a
+profile has a `{"type":"parity"}` record per check, which `fut map --gpu --profile` sums: "the same bits on the
+profiled GPU (8192 values checked)", or how many differed and by how much. It costs a readback and a CPU run per
+check, so it's for development.
+
+**Evidence.** For a function that could be a gpu fn, how much would it matter that its numbers become f32s?
+
+```
+fut --record play.log game.fut
+fut --replay play.log --profile out --evidence step game.fut
+```
+
+replays twice: once as the program is, once with `step` run as a gpu fn would run it (in exact f32), each call
+also run the other way to compare. `out` gets `{"type":"evidence","calls","differ","maxAbs","maxRel"}` (its calls'
+largest difference), then `{"type":"parted","frame","frames","sameEnd"}`: the first frame whose program state
+(the `state` hash, at each frame's end) differs between the two runs, and whether they end the same. A function
+whose difference never reaches the state is safe to move; one that parts the runs at frame 0 changes the game.
+
+**Where buffers go.** When profiling natively, std/gpu remembers the line of your code that made each buffer, and
+the profile gets a `{"type":"buffer","site"}` record per line: the buffers made there, their bytes, the CPU's writes
+(and bytes), the dispatches and draws that used them, the CPU's reads back, and the frames they were used in.
+`fut map --profile` lists them as `read back`, `stays on the GPU`, `drawn`, `computed and drawn on the GPU` or
+`unused`: a buffer that is read back every frame waits on the GPU every frame; one only drawn could be computed
+there.
+
 ## What a profile can't promise
 
 - Memory: collection is conservative (it scans stacks for anything that looks like a pointer), so what is retained,
