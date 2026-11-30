@@ -572,6 +572,22 @@ void tierUp(void* tier, u32 numArgs);  // compile a hot function again (numArgs:
 u32* tierOSR(void* tier, int loop);    // wasm: the optimized code a tier-1 frame in that loop carries on in, or nullptr
 void tierUpSampled(void* ra);          // a loop in the tier-1 code at ra was running when the sampler ticked
 u32* codeStartOf(void* pc);            // the compiled code holding pc (codeMu held)
+struct CodeFrame { const std::string *name, *file; int line; };
+int codeFrames(uintptr_t pc, CodeFrame* out, int max);  // the fut frames at instruction pc, innermost first (codeMu held)
+bool inJitCode(uintptr_t p);
+enum { PASS_COUNTS, PASS_SAMPLES };
+extern int profilePass;  // -1: not profiling
+bool profileStart(int pass, double every);  // before the program compiles; false: not on this platform
+// What a sampled thread is doing besides running code (--pass samples tells them apart): set for a scope.
+enum { ACT_RUN, ACT_COMPILE, ACT_GC };
+uint8_t* profileActivitySlot();  // this thread's, or null (not sampled)
+struct ProfActivity {
+  uint8_t* a;
+  uint8_t old = 0;
+  explicit ProfActivity(uint8_t what) : a(profileActivitySlot()) { if (a) old = *a, *a = what; }
+  ~ProfActivity() { if (a) *a = old; }
+};
+void profileThread();  // a thread that runs isolates: the sampler samples it (fut --profile --pass samples)
 // Code a server compiled (tools/wasm-reloc) names its tiers by the server's address: a client that has no such tier
 // (fut-run.wasm, or fut.wasm applying patches) tells its host (tierElsewhere, fut.js opts.hot), whose server compiles
 // it (tierUpFor, fut_tier_up: 1 if it did; 0 for anything not its tier, since a client sent it) into a patch.
@@ -612,7 +628,7 @@ struct FnEffects {
 // A function's deep hash: of its text and the text of every function it may call, followed as fut map --effects
 // follows calls (a method call: each class's method of that name it may reach). open: it (or a function it reaches)
 // calls a value it can't follow or a parameter, so code the hash doesn't cover may run too. Numbers measured for it hold while its deep hash does.
-struct FnDeep { std::string file, name; int line = 0; std::string deep; bool open = false; };
+struct FnDeep { std::string file, name; int line = 0, end = 0; std::string hash, deep; bool open = false; };  // hash: fut map's
 struct Compiled {
   void* chunk = nullptr;
   bool mainChanged = false;

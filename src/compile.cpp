@@ -4785,7 +4785,11 @@ struct Compiler : Gen, Namespaces {
       }
       char hex[17];
       snprintf(hex, sizeof hex, "%016llx", (unsigned long long)h);
-      deepHashes.push_back({e.file, k, e.line, std::string(hex, 12), open});
+      auto sp = spans.find(k);
+      auto src = sources.find(e.file);
+      bool known = sp != spans.end() && sp->second.end && src != sources.end();
+      int line = known ? sp->second.line : e.line, end = known ? sp->second.endLine : e.line;
+      deepHashes.push_back({e.file, k, line, end, known ? ::lineHash(src->second.code(), line, end) : "", std::string(hex, 12), open});
     }
   }
   void checkClasses() {
@@ -5090,7 +5094,7 @@ struct Compiler : Gen, Namespaces {
     for (auto& [q, info] : gpuInfos) gpuInfoSet(q, std::move(info));
     Compiled out;
     out.files = files, out.tests = std::move(tests), out.effects = std::move(inferred), out.deep = std::move(deepHashes);
-    if (profOn) profileDeep(out.deep);
+    if (profilePass >= 0) profileDeep(out.deep);
     for (auto& f : files) out.sources.push_back({f, sources.at(f).code()});
     for (auto& f : files) {  // interfaces: a file's outside packages; a package's (its root's, with re-exports) inside
       if (f.empty() || f[0] == '<') continue;
@@ -5266,6 +5270,7 @@ void tierDeopt(void* p, uint64_t tick) {
 }
 #endif
 void tierUp(void* p, u32 numArgs) {
+  ProfActivity act(ACT_COMPILE);
   Locked code(codeMu);
 #if __wasm__
   if (!tierKnown(p)) return tierElsewhere(p, numArgs);
@@ -5342,6 +5347,7 @@ static void startSampler() {
   }).detach();
 }
 void tierUpSampled(void* ra) {
+  ProfActivity act(ACT_COMPILE);
   Locked code(codeMu);
   u32* start = codeStartOf(ra);
   if (!start) return;
@@ -5409,6 +5415,7 @@ std::string sourcesHash() {  // FNV-1a, 64 bits, over each file's path and text 
   return out;
 }
 Compiled compile(const std::string& path, bool reload, bool echo, const std::string* text, bool tests) {
+  ProfActivity act(ACT_COMPILE);
   Locked code(codeMu);  // one compile at a time, whichever isolate asks (tierUp too)
 #if !__wasm__
   startSampler();

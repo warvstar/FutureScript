@@ -1045,7 +1045,7 @@ EXPORT(fut_init) void futInit(int flags) {  // installs the natives' adapters
   stepsOn = flags & 8;  // count steps in all code, budget() or not (fuel.cpp)
   optWasm = flags & 16;
   osrWasm = !(flags & 64);
-  if ((profOn = flags & 128)) noTier = inferEffectsWanted = true;  // fut --profile: exact counts per function (profile.cpp), all in tier 1
+  if (flags & 128) profileStart(PASS_COUNTS, 0);  // fut --profile: exact counts per function (profile.cpp), all in tier 1
   if (flags & 32) hotAt = 2;  // (testing the tiers: FUT_HOT in web/run.mjs)
   layout();
   if (interpMode) interpInit();

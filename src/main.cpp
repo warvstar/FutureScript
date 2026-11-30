@@ -749,8 +749,9 @@ int main(int argc, char** argv) {
   TestRun topts;
   std::vector<std::string> testFiles;
   std::string replayLog, savePatch, runPatch, publishDir, profilePath;
+  int profilePassWanted = PASS_COUNTS;
   bool record = false;
-  const char* usage = "usage: fut [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log | --profile out] [file.fut]   (no file: REPL)\n"
+  const char* usage = "usage: fut [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log | --profile out [--pass counts|samples]] [file.fut]   (no file: REPL)\n"
                       "       fut --save-patch out file.fut   (the program compiled: this binary runs it with fut --patch out)\n"
                       "       fut bundle [-o App.app] file.fut   (a macOS app that runs it without its sources)\n"
                       "       fut --publish dir file.fut   (a patch in dir each time it changes: fut-run dir follows them)\n"
@@ -794,6 +795,12 @@ int main(int argc, char** argv) {
     else if (a == "--publish" && i + 1 < argc && !testMode && !WASM) publishDir = argv[++i];
     else if ((a == "--record" || a == "--replay") && i + 1 < argc && !testMode) record = a == "--record", replayLog = argv[++i];
     else if (a == "--profile" && i + 1 < argc && !testMode) profilePath = argv[++i];
+    else if (a == "--pass" && i + 1 < argc && !testMode) {  // what --profile measures: counts (exact), samples (time)
+      std::string p = argv[++i];
+      if (p == "counts") profilePassWanted = PASS_COUNTS;
+      else if (p == "samples") profilePassWanted = PASS_SAMPLES;
+      else return fprintf(stderr, "fut: --pass counts or samples, not %s\n", p.c_str()), 2;
+    }
     else if (a == "-w" && !testMode) watch = verbose = true;
     else if (a == "-v") verbose = true;
     else if (a == "--asm") asmMode = true;
@@ -855,7 +862,7 @@ int main(int argc, char** argv) {
   if (!profilePath.empty()) {  // exact counts per function (profile.cpp), written as the program exits, however it exits
     static std::string out = profilePath;
     if (!std::ofstream(out)) return fprintf(stderr, "fut: cannot write %s\n", out.c_str()), 2;
-    profOn = noTier = inferEffectsWanted = true;  // (inferEffects: each function's deep hash)
+    profileStart(profilePassWanted, 0);
     atexit([] { std::ofstream(out) << profileReport(); });
   }
   if (asmMode) return dumpAsm();

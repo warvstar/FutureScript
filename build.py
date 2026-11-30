@@ -1827,6 +1827,41 @@ def runner_profile(exe):
     return ok, f"got: {got!r}\n  hashes: {named!r} vs map {hashes!r}\n  deep: {pdeep!r} vs map {deep!r}, open {opened!r}\n  out: {r.stdout!r} {r.stderr!r}"
 
 
+SAMPLES_SRC = """fn spin(n) {
+  var s = 0
+  for i in 0..n { s += i % 7 }
+  return s
+}
+fn work(k, n) {
+  var t = 0
+  for i in 0..k { t += spin(n) }
+  return t
+}
+fn main() { print(work(40, 2000000) > 0) }
+"""
+
+
+def runner_profile_samples(exe):
+    """fut --profile out --pass samples: where time goes, sampled on the threads running isolates (natively): each
+    function's own samples and its callers', lines, and stacks for flame graphs. wasm can't be interrupted, and says so."""
+    d = ROOT / "build" / "profile"
+    tree(d, {"s.fut": SAMPLES_SRC})
+    out = d / "s.prof"
+    r = subprocess.run([*runner(exe), "--profile", str(out), "--pass", "samples", str(d / "s.fut")], capture_output=True, text=True, timeout=120)
+    if exe.suffix == ".wasm":
+        return r.returncode == 2 and "can't be interrupted" in r.stderr, r.stderr
+    recs = [json.loads(l) for l in out.read_text().splitlines()] if out.exists() else []
+    head = recs[0] if recs else {}
+    fns = {x["name"]: x for x in recs if x.get("type") == "fn"}
+    stacks = {x["stack"]: x["n"] for x in recs if x.get("type") == "stack"}
+    spin, work = fns.get("spin", {}), fns.get("work", {})
+    ok = (r.returncode == 0 and head.get("pass") == "samples" and head.get("samples", 0) >= 50 and spin.get("self", 0) > head["samples"] / 2
+          and work.get("total") == head["samples"] - head["outside"] - fns.get("main", {}).get("self", 0) and stacks.get("main;work;spin", 0) > 0
+          and spin.get("line") == 1 and spin.get("end") == 5 and len(spin.get("hash", "")) == 12
+          and any(x.get("type") == "line" and x["line"] == 3 for x in recs))
+    return ok, f"{r.stderr}\n  {out.read_text() if out.exists() else ''}"
+
+
 def runner_lsp(exe):
     r = subprocess.run([sys.executable, str(ROOT / "tests" / "lsp_test.py"), str(exe)],
                        capture_output=True, text=True, timeout=60)
@@ -1839,6 +1874,7 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("background calls: spawn fetch/exec/sleep, waitAny, cancel", runner_background),
                 ("fut --record / --replay: the same run again, sleeps skipped", runner_replay),
                 ("fut --profile: exact counts per function, the same on every platform", runner_profile),
+                ("fut --profile --pass samples: time by function, line and stack", runner_profile_samples),
                 ("fut test --json: statuses, details, output", runner_json),
                 ("fut test: parallel processes, native fallback, timeouts", runner_parallel),
                 ("packages: names, interfaces, boundaries, versions", runner_packages),

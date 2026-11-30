@@ -1,0 +1,52 @@
+# Profiling
+
+`fut --profile out file.fut` runs a program and writes what it measured to `out`, one JSON object per line: a
+header (`"type":"profile"`, with the pass and its totals), then records. Every record about a function is keyed
+as `fut map --json` keys its declaration (`file`, `name`, `line`, `end`, `hash`, `deep`), so a tool can join a
+profile with the map, with another profile, or with an older run of the same code, and know when a number is
+stale: `hash` changes when the function's text does, `deep` when its text or that of anything it may call does.
+
+A pass measures one thing, so one instrument's overhead never shows up in another's numbers. `--pass` picks it.
+
+## counts (the default): exact, the same everywhere
+
+```
+fut --profile out game.fut
+node web/run.mjs --profile out game.fut      # the same numbers, in wasm
+```
+
+Each function that ran gets `calls`, `iters` (the iterations of its loops: each back-edge) and `allocs` (the
+objects allocated while it was the innermost fut function running, the builtins it called included). The header
+has the allocations in all, and `topAllocs`, those made while no fut function ran.
+
+These are counts, not times. They are the same natively and in wasm, with one isolate or many, on every run, so
+CI can check them without noise; `expect steps { ... } <= n` and `expect allocs { ... } <= n` check the same
+quantities in a test (a function's steps are its `calls` plus its `iters`). To count exactly, every function stays
+in tier 1 (nothing tiers up), and each call and return also calls into the runtime: a call-heavy loop runs 10-20x
+slower than optimized code. An entry outlives hot reloads: a reload that changes a function starts a new entry
+(its `hash` differs), and `deep` is the latest compile's.
+
+What it doesn't follow: a fiber's `yield` (the count goes on with whatever function ran last on that isolate), and
+an error a builtin catches (fut code's `catch` puts the count back where it was).
+
+A wasm host passes `profile: true` to `createFut` and reads `fut.profileReport()` when it wants the numbers.
+
+## samples: where the time goes
+
+```
+fut --profile out --pass samples game.fut
+```
+
+About once a millisecond (jittered, so it doesn't beat with 60 Hz frames), each thread running isolates that is on
+a core is interrupted and its stack recorded: the program runs as it does unprofiled (tier 2, inlining, on-stack
+replacement), and waiting isn't sampled. Each function gets `self` (samples whose innermost fut frame was its own:
+code inlined into another counts as its own function), `total` (samples with it anywhere on the stack), and, of
+its self samples, `native` (taken in the runtime on its behalf: a builtin, a helper such as `%`, the gpu runner),
+`compile` and `gc`. The header has the samples in all, `outside` (no fut frame: the runtime between calls),
+`compile`, `gc` and `dropped` (the recorder was full).
+
+`{"type":"line"}` records count self samples per source line; `{"type":"stack","stack":"main;draw;shade","n":12}`
+records are collapsed stacks, outermost first, ready for a flame graph (`jq -r 'select(.type=="stack") | "\(.stack) \(.n)"'`
+gives the format flamegraph.pl and speedscope read).
+
+Natively only: wasm can't be interrupted, and `node web/run.mjs --pass samples` says so.

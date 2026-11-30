@@ -16,7 +16,9 @@
 #include "fut.h"
 #include <algorithm>
 #include <atomic>
+#include <map>
 #include <mutex>
+#include <set>
 #include <unordered_map>
 
 bool profOn;
@@ -102,10 +104,13 @@ u32 profileEntry(const std::string& file, const std::string& name, int line, int
   entries.added();
   return (u32)(entries.size() - 1);
 }
+namespace {
+std::unordered_map<std::string, FnDeep> decls;  // file \0 name -> the latest compile's line range and hashes
+}
 void profileDeep(const std::vector<FnDeep>& deep) {  // the latest compile's: an entry keeps its function's latest
   std::lock_guard<std::mutex> lock(entriesMu);
   std::unordered_map<std::string, const FnDeep*> by;
-  for (auto& d : deep) by[d.file + '\0' + d.name] = &d;
+  for (auto& d : deep) by[d.file + '\0' + d.name] = &d, decls[d.file + '\0' + d.name] = d;
   for (size_t i = 0; i < entries.size(); i++)
     if (auto it = by.find(entries[i].file + '\0' + entries[i].name); it != by.end()) entries[i].deep = it->second->deep, entries[i].open = it->second->open;
 }
@@ -128,8 +133,18 @@ static std::string jsonStr(const std::string& s) {
   }
   return o + "\"";
 }
+static std::string declFields(const std::string& file, const std::string& name) {  // as fut map keys it, when known
+  auto it = decls.find(file + '\0' + name);
+  if (it == decls.end()) return "";
+  const FnDeep& d = it->second;
+  return ",\"line\":" + std::to_string(d.line) + ",\"end\":" + std::to_string(d.end) + ",\"hash\":" + jsonStr(d.hash) +
+         ",\"deep\":" + jsonStr(d.deep) + (d.open ? ",\"deepOpen\":true" : "");
+}
+int profilePass = -1;  // (none: not profiling)
+static std::string samplesReport();
 // One JSON object per line: a header, then each function that ran, by file, line and name.
 std::string profileReport() {
+  if (profilePass == PASS_SAMPLES) return samplesReport();
   credit();
   std::lock_guard<std::mutex> lock(entriesMu);
   std::vector<const Entry*> ran;
@@ -151,3 +166,162 @@ std::string profileReport() {
 void profileInit() {
   vm->helpers[H_PROFIN] = (void*)rt_profIn, vm->helpers[H_PROFOUT] = (void*)rt_profOut, vm->helpers[H_PROFTO] = (void*)rt_profTo;
 }
+
+// ---- --pass samples: where time goes ----
+// A ticker, every millisecond or so (jittered, so it doesn't beat with 60 Hz frames), signals each thread that runs
+// isolates and is on a core at that moment (so it samples CPU time, not waiting). The handler records the
+// interrupted pc and the return addresses up the frame-pointer chain into a ring, and does nothing else (no locks, no
+// allocation); the ticker names them later (codeFrames, under codeMu), before code a reload replaces can be freed.
+// A sample's function is its innermost fut frame (code inlined into another is its own); `native` counts the
+// samples taken in the runtime (a builtin, the collector, the gpu runner) on that function's behalf. Code runs
+// as it does unprofiled: tier 2, inlining and all. Natively only: wasm can't be interrupted.
+#if !__wasm__
+#include <mach/mach.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/ucontext.h>
+#include <thread>
+namespace {
+constexpr int DEPTH = 64;
+constexpr size_t RING = 1 << 13;
+struct Sample { std::atomic<uint64_t> ready{0}; uint32_t n; uint8_t act; uintptr_t lr, pc[DEPTH]; };  // pc[0]: where it was; then return addresses
+Sample* ring;
+std::atomic<uint64_t> head{0}, dropped{0};
+uint64_t tail;
+struct Th { pthread_t th; mach_port_t port; uint8_t activity; };
+Th threads[512];
+std::atomic<int> nthreads{0};
+double interval = 0.001;
+
+void onSample(int, siginfo_t*, void* uc) {
+  int saved = errno;
+  auto* mc = ((ucontext_t*)uc)->uc_mcontext;
+  uint64_t i = head.load(std::memory_order_relaxed);
+  do {
+    if (i - __atomic_load_n(&tail, __ATOMIC_ACQUIRE) >= RING) return dropped.fetch_add(1, std::memory_order_relaxed), void(errno = saved);
+  } while (!head.compare_exchange_weak(i, i + 1, std::memory_order_relaxed));
+  Sample& s = ring[i % RING];
+  uintptr_t sp = mc->__ss.__sp, *f = (uintptr_t*)mc->__ss.__fp;
+  s.pc[0] = mc->__ss.__pc, s.n = 1, s.act = ACT_RUN, s.lr = mc->__ss.__lr;
+  pthread_t me = pthread_self();
+  for (int k = 0, n = nthreads.load(std::memory_order_acquire); k < n; k++) if (threads[k].th == me) s.act = threads[k].activity;
+  for (; s.n < DEPTH && f && (uintptr_t)f >= sp && (uintptr_t)f < sp + (64u << 20) && !((uintptr_t)f & 7);) {
+    s.pc[s.n++] = f[1];
+    auto* up = (uintptr_t*)f[0];
+    if (up <= f) break;
+    f = up;
+  }
+  s.ready.store(i + 1, std::memory_order_release);
+  errno = saved;
+}
+
+struct Agg { uint64_t self = 0, native = 0, total = 0, compile = 0, gc = 0; };
+std::map<std::pair<std::string, std::string>, Agg> fns;  // (file, name)
+std::map<std::pair<std::string, int>, uint64_t> lines;   // (file, line): samples whose innermost fut frame is there
+std::map<std::string, uint64_t> stacks;                  // "outer;inner" (names), for flame graphs
+uint64_t taken, outside, compiling, collecting;
+TLS uint8_t* myActivity;
+std::mutex aggMu;
+
+void drain() {  // name what the ring holds (codeMu: no code is freed meanwhile)
+  Locked code(codeMu);
+  std::lock_guard<std::mutex> lock(aggMu);
+  CodeFrame fr[256];
+  for (;;) {
+    Sample& s = ring[tail % RING];
+    if (s.ready.load(std::memory_order_acquire) != tail + 1) break;
+    int n = 0;
+    // A function that hasn't saved its frame (a leaf: a runtime helper, optimized code that calls nothing) has its
+    // caller only in lr; one that has, has it in the chain too, and in lr perhaps the return from its last call.
+    bool lrCaller = inJitCode(s.lr) && (s.n < 2 || s.pc[1] != s.lr) && (!inJitCode(s.pc[0]) || codeStartOf((void*)(s.pc[0])) != codeStartOf((void*)(s.lr - 4)));
+    for (uint32_t k = 0; k < s.n && n < 200; k++) {
+      if (inJitCode(s.pc[k])) n += codeFrames(k ? s.pc[k] - 4 : s.pc[k], fr + n, 256 - n);  // (a return address: its call)
+      if (k == 0 && lrCaller && n < 200) n += codeFrames(s.lr - 4, fr + n, 256 - n);
+    }
+    taken++, compiling += s.act == ACT_COMPILE, collecting += s.act == ACT_GC;
+    if (!n) outside++;
+    else {
+      Agg& top = fns[{*fr[0].file, *fr[0].name}];
+      top.self++, top.native += !inJitCode(s.pc[0]), top.compile += s.act == ACT_COMPILE, top.gc += s.act == ACT_GC;
+      lines[{*fr[0].file, fr[0].line}]++;
+      std::string st;
+      std::set<std::pair<std::string, std::string>> seen;
+      for (int k = n; k-- > 0;) {
+        st += (st.empty() ? "" : ";") + *fr[k].name;
+        if (seen.insert({*fr[k].file, *fr[k].name}).second) fns[{*fr[k].file, *fr[k].name}].total++;
+      }
+      stacks[st]++;
+    }
+    __atomic_store_n(&tail, tail + 1, __ATOMIC_RELEASE);
+  }
+}
+void ticker() {
+  uint64_t rnd = 0x9e3779b97f4a7c15ull;
+  for (int tick = 0;; tick++) {
+    rnd ^= rnd << 13, rnd ^= rnd >> 7, rnd ^= rnd << 17;
+    double d = interval * (0.5 + double(rnd >> 11) / double(1ull << 53));  // 0.5x..1.5x
+    timespec t{(time_t)d, (long)((d - (time_t)d) * 1e9)};
+    while (nanosleep(&t, &t) == -1 && errno == EINTR) {}
+    for (int k = 0, n = nthreads.load(std::memory_order_acquire); k < n; k++) {
+      thread_basic_info_data_t info;
+      mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+      if (thread_info(threads[k].port, THREAD_BASIC_INFO, (thread_info_t)&info, &count) == KERN_SUCCESS && info.run_state == TH_STATE_RUNNING)
+        pthread_kill(threads[k].th, SIGPROF);
+    }
+    if (tick % 16 == 15) drain();
+  }
+}
+}  // namespace
+
+uint8_t* profileActivitySlot() { return myActivity; }
+void profileThread() {
+  if (profilePass != PASS_SAMPLES || !ring) return;
+  int k = nthreads.load();
+  if (k >= 512) return;
+  threads[k] = {pthread_self(), pthread_mach_thread_np(pthread_self()), ACT_RUN};
+  myActivity = &threads[k].activity;
+  nthreads.store(k + 1, std::memory_order_release);
+}
+bool profileStart(int pass, double every) {
+  profilePass = pass;
+  if (pass == PASS_COUNTS) return profOn = noTier = inferEffectsWanted = true;
+  inferEffectsWanted = true;  // (each function's line range and hashes, for the report)
+  if (pass == PASS_SAMPLES) {
+    if (every > 0) interval = every;
+    ring = new Sample[RING];
+    struct sigaction sa = {};
+    sa.sa_sigaction = onSample, sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask), sigaction(SIGPROF, &sa, nullptr);
+    profileThread();
+    std::thread(ticker).detach();
+  }
+  return true;
+}
+static std::string samplesReport() {
+  drain();
+  std::lock_guard<std::mutex> lock(aggMu);
+  std::lock_guard<std::mutex> lock2(entriesMu);
+  char head[256];
+  snprintf(head, sizeof head, "{\"type\":\"profile\",\"version\":1,\"pass\":\"samples\",\"interval\":%g,\"samples\":%llu,\"outside\":%llu,\"compile\":%llu,\"gc\":%llu,\"dropped\":%llu}\n",
+           interval, (unsigned long long)taken, (unsigned long long)outside, (unsigned long long)compiling, (unsigned long long)collecting, (unsigned long long)dropped.load());
+  std::string o = head;
+  std::vector<std::pair<std::pair<std::string, std::string>, Agg>> fs(fns.begin(), fns.end());
+  auto lineOf = [](const std::pair<std::string, std::string>& k) { auto it = decls.find(k.first + '\0' + k.second); return it == decls.end() ? 0 : it->second.line; };
+  std::sort(fs.begin(), fs.end(), [&](auto& a, auto& b) { return a.first.first != b.first.first ? a.first.first < b.first.first : lineOf(a.first) != lineOf(b.first) ? lineOf(a.first) < lineOf(b.first) : a.first.second < b.first.second; });
+  for (auto& [k, a] : fs)
+    o += "{\"type\":\"fn\",\"file\":" + jsonStr(k.first) + ",\"name\":" + jsonStr(k.second) + declFields(k.first, k.second) + ",\"self\":" + std::to_string(a.self) +
+         ",\"native\":" + std::to_string(a.native) + ",\"compile\":" + std::to_string(a.compile) + ",\"gc\":" + std::to_string(a.gc) + ",\"total\":" + std::to_string(a.total) + "}\n";
+  for (auto& [k, n] : lines) o += "{\"type\":\"line\",\"file\":" + jsonStr(k.first) + ",\"line\":" + std::to_string(k.second) + ",\"self\":" + std::to_string(n) + "}\n";
+  for (auto& [st, n] : stacks) o += "{\"type\":\"stack\",\"stack\":" + jsonStr(st) + ",\"n\":" + std::to_string(n) + "}\n";
+  return o;
+}
+#else
+uint8_t* profileActivitySlot() { return nullptr; }
+void profileThread() {}
+bool profileStart(int pass, double) {
+  profilePass = pass;
+  if (pass == PASS_COUNTS) return profOn = noTier = inferEffectsWanted = true;
+  return false;  // (samples: natively only)
+}
+static std::string samplesReport() { return ""; }
+#endif

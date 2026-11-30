@@ -310,6 +310,7 @@ void frozenReconcile(Heap& h) {
 }
 
 void collect(Heap& h) {
+  ProfActivity act(ACT_GC);
   Heap& g = h;
   G = &h;
   for (int c = 0; c < NCLS; c++) retire(h, c), h.scans[c] = {}, h.avail[c].clear();

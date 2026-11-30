@@ -351,6 +351,7 @@ void ready(Iso* i) {  // runnable: queue it (chanMu held)
 #if !ONE_THREAD
 void* worker(void* p) {  // a pool thread: runs the isolates given to it, each until it waits, yields or ends
   Sched* w = (Sched*)p;
+  profileThread();
 #ifdef FUT_TSAN
   loopTsan = __tsan_get_current_fiber();
 #endif

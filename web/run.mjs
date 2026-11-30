@@ -34,6 +34,9 @@ for (let i = testing || api || map ? 1 : 0; i < argv.length && !explain; i++) {
   else if (a == "--seed" && i + 1 < argv.length) seed = +argv[++i];
   else if (a == "--threads" && i + 1 < argv.length) threads = +argv[++i];
   else if (a == "--profile" && i + 1 < argv.length && !testing && !api && !map) profile = resolve(argv[++i]);
+  else if (a == "--pass" && i + 1 < argv.length && !testing) {  // what --profile measures: only counts here
+    if (argv[++i] != "counts") process.stderr.write(`--pass ${argv[i]}: wasm can't be interrupted to sample it; profile time natively (build/fut --profile out --pass samples)\n`), process.exit(2);
+  }
   else if (a == "-w" && !testing) watch = verbose = true;
   else if (a == "-v") verbose = true;
   else if (a == "--" && !testing && file) { args = argv.slice(i + 1); break; }

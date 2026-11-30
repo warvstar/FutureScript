@@ -1,5 +1,6 @@
 // The arm64 half of the runtime: executable memory, stack traces and try, fibers, C calls and process reaping.
 #include "fut.h"
+#include <errno.h>
 #include <algorithm>
 #include <cmath>
 #include <dirent.h>
@@ -42,6 +43,21 @@ static std::string frameDesc(uintptr_t ra) {
 }
 static void eachFrame(const std::string& d, std::vector<std::string>& fr) {  // (frameDesc's lines, one per frame)
   for (size_t at = 0, nl; at < d.size(); at = nl + 1) nl = d.find('\n', at), fr.push_back(d.substr(at, nl + 1 - at));
+}
+// The fut frames at instruction pc (codeMu held), innermost first (code inlined there gives one per function): how
+// many, up to max. For the sampler (profile.cpp), which records pcs in a signal handler and names them here later.
+int codeFrames(uintptr_t pc, CodeFrame* out, int max) {
+  auto it = lineTabs.upper_bound((u32*)pc);
+  if (it == lineTabs.begin() || (u32*)pc >= (--it)->second.hi || it->second.file.empty() || max <= 0) return 0;
+  int line = 0, n = 0;
+  for (auto [i, l] : it->second.lines) if (it->first + i <= (u32*)pc) line = l;
+  for (; line >> INL_SHIFT && n < 64 && n + 1 < max; n++) {
+    const InlineSite& s = it->second.inl.at(size_t(line >> INL_SHIFT) - 1);
+    out[n] = {&s.name, &s.file, line & ((1 << INL_SHIFT) - 1)};
+    line = s.callLine;
+  }
+  out[n++] = {&it->second.name, &it->second.file, line};
+  return n;
 }
 u32* codeStartOf(void* pc) {  // the start of the compiled code holding pc, or nullptr (codeMu held)
   auto it = lineTabs.upper_bound((u32*)pc);
@@ -229,6 +245,7 @@ void restartMain() { longjmp(*errJmp, 2); }
 static uint8_t* jit;
 static size_t jitUsed;
 constexpr size_t JIT_SIZE = 128 << 20;  // one region keeps every bl/b within reach (+-128MB)
+bool inJitCode(uintptr_t p) { return jit && p >= (uintptr_t)jit && p < (uintptr_t)jit + JIT_SIZE; }
 static std::map<u32*, size_t> freeBlocks;  // reclaimed code: address -> bytes
 static std::vector<u32*> retired;
 static u32* trap;
@@ -432,7 +449,7 @@ void* externLookup(const std::string& lib, const std::string& name, const char**
 void sleepFor(double s) {
   fflush(stdout);  // live loops sleep every frame; keep piped output flowing
   timespec t{(time_t)s, (long)((s - (time_t)s) * 1e9)};
-  nanosleep(&t, nullptr);
+  while (nanosleep(&t, &t) == -1 && errno == EINTR) {}  // (a signal: the profiler's sampler, say)
 }
 void threadInit() {  // this thread's stack, for the GC and the JIT's overflow checks
   pthread_t self = pthread_self();
