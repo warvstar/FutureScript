@@ -637,7 +637,7 @@ pub class Gpu {
   var parity = 0  // gpu.open({parity: n}): every nth map() also runs on the CPU, its bits compared with the GPU's
   var parityRuns = 0
   var parityLog  // by gpu fn: {file, line, checks, elements, differ, maxUlps}
-  var place = "gpu"  // gpu.open({place}): where map() runs f over an f32s (see onCpu)
+  var place = "auto"  // gpu.open({place}): where map() runs f over an f32s (see onCpu)
   var placeBelow = 65536
   var cpuMaps = 0  // the map()s it ran on the CPU
   // the 1 x 1 opaque black texture in a table's empty slots, as the device's resource table's read
@@ -668,7 +668,7 @@ pub class Gpu {
     self.layouts = {}
     self.parity = o.parity || 0
     self.parityLog = {}
-    self.place = o.place || "gpu"
+    self.place = o.place || (o.parity ? "gpu" : "auto")  // (a parity check compares the GPU's maps)
     if self.place != "gpu" && self.place != "cpu" && self.place != "auto" { throw "gpu.open(): place is \"gpu\", \"cpu\" or \"auto\", got {self.place}" }
     self.placeBelow = o.placeBelow || 65536
     self.headless = o.headless == true
@@ -939,11 +939,12 @@ pub class Gpu {
     if check { self.parityCheck(f, k, before, data, args) }
   }
   // whether map() runs f over an f32s of n numbers on the CPU (gpuMap: in gangs, on the cores) rather than sending
-  // it to the GPU and back: gpu.open({place: "cpu"}) always; {place: "auto"} where f is exact (wgsl(f).exact: the
-  // same bits on both) and n is below placeBelow (65536 by default), where the trip costs more than the work. A
-  // Buffer's map stays on the GPU. Not timing but f, n and the options decide, so a replay places it the same.
+  // it to the GPU and back: gpu.open({place: "cpu"}) always; {place: "auto"} (the default, but with parity: n) where f
+  // is exact (wgsl(f).exact: the same bits on both) and n is below placeBelow (65536 by default), where the trip
+  // costs more than the work, and no frame is being recorded (g.record); {place: "gpu"} never. A Buffer's map stays
+  // on the GPU. Not timing but f, n and the options decide, so a replay places it the same.
   fn onCpu(k: Kernel, n: num): bool {
-    return self.place == "cpu" || self.place == "auto" && k.info.exact == "exact" && n < self.placeBelow
+    return self.place == "cpu" || self.place == "auto" && !self.recording && k.info.exact == "exact" && n < self.placeBelow
   }
   // gpu.open({parity: n})'s check of a map(): f run on the CPU (exact f32, as gpuDispatch runs it) over before, each
   // element's bits beside after's (the GPU's); parityLog[f's name] adds it up, and fut --profile gets a record of it
@@ -1629,11 +1630,12 @@ var opened = {}
 // default); immediates: false to have a uniform stand in for immediates where the device has them; subgroups: false
 // to make a compute fn's subgroups of workgroup memory (as where it hasn't them); bindless: true for
 // the device's resource tables where it has them (Dawn's, experimental), for a render pipeline's table of textures;
-// place: "auto" to run map() over a small f32s on the CPU where its fn is exact, "cpu" always (Gpu.onCpu).
+// place: "auto" (the default) runs map() over a small f32s on the CPU where its fn is exact, "cpu" always, "gpu"
+// never (Gpu.onCpu).
 // Opening it again, as a reloaded program does, gives the same one.
 pub fn open(opts): Gpu {
   var o = opts || {}
-  var key = "{o.headless == true} {o.width} {o.height} {o.immediates != false} {o.bindless == true} {o.subgroups != false} {o.parity || 0} {o.place || "gpu"} {o.placeBelow || 65536}"
+  var key = "{o.headless == true} {o.width} {o.height} {o.immediates != false} {o.bindless == true} {o.subgroups != false} {o.parity || 0} {o.place || (o.parity ? "gpu" : "auto")} {o.placeBelow || 65536}"
   if !opened.has(key) { opened[key] = Gpu(o) }
   return opened[key]
 }

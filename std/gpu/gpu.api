@@ -1,4 +1,4 @@
-// The public interface of package gpu 0.11.0 (gpu.fut), written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of package gpu 0.12.0 (gpu.fut), written by `fut api`. `fut test` fails while it is out of date.
 
 pub class Buffer {
   var bytes = 0
@@ -55,7 +55,7 @@ pub class Gpu {
   var parity = 0
   var parityLog
   var parityRuns = 0
-  var place = "gpu"
+  var place = "auto"
   var placeBelow = 65536
   var rec
   var recording = false
@@ -87,9 +87,10 @@ pub class Gpu {
   // storage Buffer, which stays on the GPU, or an f32s, which goes there and back.
   fn map(f, data, args: list)
   // whether map() runs f over an f32s of n numbers on the CPU (gpuMap: in gangs, on the cores) rather than sending
-  // it to the GPU and back: gpu.open({place: "cpu"}) always; {place: "auto"} where f is exact (wgsl(f).exact: the
-  // same bits on both) and n is below placeBelow (65536 by default), where the trip costs more than the work. A
-  // Buffer's map stays on the GPU. Not timing but f, n and the options decide, so a replay places it the same.
+  // it to the GPU and back: gpu.open({place: "cpu"}) always; {place: "auto"} (the default, but with parity: n) where f
+  // is exact (wgsl(f).exact: the same bits on both) and n is below placeBelow (65536 by default), where the trip
+  // costs more than the work, and no frame is being recorded (g.record); {place: "gpu"} never. A Buffer's map stays
+  // on the GPU. Not timing but f, n and the options decide, so a replay places it the same.
   fn onCpu(k: Kernel, n: num): bool
   // gpu.open({parity: n})'s check of a map(): f run on the CPU (exact f32, as gpuDispatch runs it) over before, each
   // element's bits beside after's (the GPU's); parityLog[f's name] adds it up, and fut --profile gets a record of it
@@ -187,7 +188,8 @@ pub fn layout(spec: map): Layout
 // default); immediates: false to have a uniform stand in for immediates where the device has them; subgroups: false
 // to make a compute fn's subgroups of workgroup memory (as where it hasn't them); bindless: true for
 // the device's resource tables where it has them (Dawn's, experimental), for a render pipeline's table of textures;
-// place: "auto" to run map() over a small f32s on the CPU where its fn is exact, "cpu" always (Gpu.onCpu).
+// place: "auto" (the default) runs map() over a small f32s on the CPU where its fn is exact, "cpu" always, "gpu"
+// never (Gpu.onCpu).
 // Opening it again, as a reloaded program does, gives the same one.
 pub fn open(opts): Gpu
 

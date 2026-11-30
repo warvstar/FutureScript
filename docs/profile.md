@@ -194,9 +194,11 @@ there.
 ## Placing work
 
 `g.map(f, data, args)` over an f32s sends it to the GPU and reads it back: about 0.4 ms on an M-series Mac whatever
-its size, more than the CPU takes to do 65,536 numbers of a small fn itself. `gpu.open({place: "auto"})` runs such a
-map on the CPU instead (`gpuMap`: in gangs of 64 lanes, on the cores) where `f` is exact and the data is smaller
-than `placeBelow` (65536 numbers unless given); `{place: "cpu"}` runs every f32s map there. `g.cpuMaps` counts
+its size, more than the CPU takes to do 65,536 numbers of a small fn itself. `gpu.open()` (`place: "auto"`, the default) runs
+such a map on the CPU instead (`gpuMap`: in gangs of 64 lanes, on the cores) where `f` is exact and the data is smaller
+than `placeBelow` (65536 numbers unless given) and no frame is being recorded (`g.record`); `{place: "cpu"}` runs
+every f32s map there, `{place: "gpu"}` none (and `{parity: n}`, which compares the GPU's maps, means "gpu" unless
+place is given). `g.cpuMaps` counts
 them, and so does the profile's `gpu.mapsOnCpu`. A Buffer's map stays on the GPU, where its data is.
 
 Only exact fns move: `wgsl(f).exact` is `"exact"` where the CPU's f32 and a GPU's give the same bits, `"tolerance"`
@@ -204,7 +206,7 @@ where a GPU may differ by a few ulps (`sin`, a division, `a * b + c`, which it m
 where, and `"order"` where the result depends on the order invocations run in. `fut map --gpu` lists the same. One
 caveat: WGSL lets a GPU flush subnormal numbers (below 1.2e-38) to zero, which the CPU doesn't. The choice depends
 only on `f`, the data's size and the options, never on a timing, so a replay places each map where the recorded
-run did. `place` is off unless asked for.
+run did.
 
 ## The GPU, as the CPU models it
 
