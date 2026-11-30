@@ -373,7 +373,7 @@ pub fn index(proj: Project, path: str, tree: map): Module {
     if s.k == "Declare" { continue }
     if s.k == "ClassDecl" { proj.classes[s.name] = s s.module = path }
     if s.k == "Var" || s.k == "FnDecl" || s.k == "ClassDecl" || s.k == "Enum" { for n in declNames(s) { m.values[n] = true } }
-    if s.k == "Interface" { m.types[s.name] = s.body }
+    if s.k == "Interface" { m.types[s.name] = len(s.extends) == 0 ? s.body : {k: "TInter", types: s.extends + [s.body]} }
     if s.k == "TypeAlias" { m.types[s.name] = s.type }
     if exported {
       var names = declNames(s)
@@ -577,12 +577,13 @@ pub class Emitter {
     return false
   }
   fn importDecl(st: map): any {
-    if st.typeOnly { return nil }
+    if st.typeOnly { self.importTypes(st, true) return nil }
     if st.def == nil && st.ns == nil && len(st.specs) > 0 {
       var types = true
       for sp in st.specs { if !sp.typeOnly { types = false } }
-      if types { return nil }
+      if types { self.importTypes(st, true) return nil }
     }
+    self.importTypes(st, false)
     var m = self.modulePath(st.from, st.line)
     var a = self.alias(m.rel)
     var line = "import " + quote(m.rel + ".fut") + " as " + a
@@ -627,6 +628,20 @@ pub class Emitter {
       self.imports[sp.local] = via + "." + futName(name)
     }
     return lines.join("; ")
+  }
+  // The types an import names (all of them, or only the specs marked type), in scope here: so a parameter typed with
+  // an imported interface gives its fields' types.
+  fn importTypes(st: map, all: bool) {
+    var p = resolveRel(self.proj, self.mod.path, st.from)
+    if p == nil { return }  // (a package, a fut module, or a file not translated: its types stay unknown)
+    var target = self.proj.modules[p]
+    for sp in st.specs {
+      if !all && !sp.typeOnly { continue }
+      var o = origin(self.proj, target, sp.imported, 0)
+      var om = o == nil ? target : self.proj.modules[o.path]
+      var name = o == nil ? sp.imported : o.name
+      if om.types.has(name) { self.typesInScope[sp.local] = {k: "TScoped", node: om.types[name], types: om.types} }
+    }
   }
   // export {...} from: nothing here; importers import those names from where they're declared (see origin).
   fn reexport(st: map): any { return nil }
@@ -2403,7 +2418,15 @@ pub class Emitter {
   }
   fn memberType(t: map, name: str): map {
     if !t.has("members") { return ANY }
-    for m in t.members { if m.has("name") && m.name == name { return m.optional ? optional(self.tsType(m.type)) : self.tsType(m.type) } }
+    for m in t.members {
+      if m.has("name") && m.name == name {
+        var save = self.typesInScope
+        if t.has("scope") { self.typesInScope = t.scope }
+        var r = m.optional ? optional(self.tsType(m.type)) : self.tsType(m.type)
+        self.typesInScope = save
+        return r
+      }
+    }
     return ANY
   }
   // A TS type node as one of ours.
@@ -2426,7 +2449,7 @@ pub class Emitter {
     if k == "TObj" {
       var idx = nil
       for m in n.members { if m.has("index") && m.index { idx = self.tsType(m.type) } }
-      return idx != nil ? {t: "obj", members: n.members, index: idx} : {t: "obj", members: n.members}
+      return idx != nil ? {t: "obj", members: n.members, index: idx, scope: self.typesInScope} : {t: "obj", members: n.members, scope: self.typesInScope}
     }
     if k == "TRecord" { return {t: "obj", members: [], index: self.tsType(n.value)} }
     if k == "TUnion" {
@@ -2440,7 +2463,21 @@ pub class Emitter {
       if base == nil { return NIL }
       return opt ? optional(base) : base
     }
-    if k == "TInter" { return ANY }
+    if k == "TInter" {  // A & B: the fields each object part gives (the rest unknown)
+      var ms = []
+      for x in n.types {
+        var t = self.tsType(x)
+        if t.t == "obj" { for m in t.members { ms.push(t.has("scope") && !m.has("scope") ? {name: m.name, optional: m.optional, type: {k: "TScoped", node: m.type, types: t.scope}} : m) } }
+      }
+      return {t: "obj", members: ms}
+    }
+    if k == "TScoped" {  // a type named in another module: its names mean what they mean there
+      var save = self.typesInScope
+      self.typesInScope = n.types
+      var t = self.tsType(n.node)
+      self.typesInScope = save
+      return t
+    }
     if k == "TRef" {
       var name = n.name
       if name == "Array" || name == "ReadonlyArray" { return listOf(len(n.args) > 0 ? self.tsType(n.args[0]) : ANY) }
