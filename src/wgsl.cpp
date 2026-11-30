@@ -3041,6 +3041,12 @@ static V wgslOf1(const GpuInfo& i) {
     mapPut(m, "attributes", box(as));
     for (auto& a : i.attributes) as->v().push_back(box(newStr(a)));
   }
+  if (i.unit) {  // how alike its results are on the CPU and a GPU (gpuExactness): "exact", "tolerance" or "order", and why
+    std::string why, file;
+    int line = 0, k = gpuExactness(*i.unit, why, file, line);
+    mapPut(m, "exact", box(newStr(k == 0 ? "exact" : k == 1 ? "tolerance" : "order")));
+    if (k) mapPut(m, "exactWhy", box(newStr(why + " (line " + std::to_string(line) + ")")));
+  }
   // what the uniformity analysis says it may cost (fut check's warnings and notes): {line, code, message, severity, file}
   List* ns = make<List>();
   mapPut(m, "notes", box(ns));

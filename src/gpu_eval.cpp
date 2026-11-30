@@ -3021,6 +3021,40 @@ static bool crewRun(uint32_t n, FnRef<void(uint32_t)> job) {
 }
 #endif
 
+#if GPU_THREADS
+// run(0 .. n-1), each part on a thread (the caller's the first); an error in one stops them all at their next part's
+// start, and the first part's to fail is raised here
+static void crewParts(uint32_t n, FnRef<void(uint32_t)> run) {
+  std::vector<std::optional<GpuFailed>> failed(n);
+  auto part = [&](uint32_t t) {
+    scratchReset();
+#if __wasm__  // (no C++ exceptions: back by longjmp, past the gang's destructors, whose memory an error leaks)
+    jmp_buf back;
+    GpuFailed f;
+    crewBack = &back, crewFailed = &f;
+    rtErrorTrap = [](const char* code, const char* msg) { *crewFailed = GpuFailed{code ? code : "", msg}, longjmp(*crewBack, 1); };
+    if (!setjmp(back)) run(t);
+    else failed[t] = f;
+#else
+    rtErrorTrap = [](const char* code, const char* msg) { throw GpuFailed{code ? code : "", msg}; };
+    try {
+      run(t);
+    } catch (GpuFailed& f) {
+      failed[t] = f;
+    }
+#endif
+    rtErrorTrap = nullptr;
+  };
+  if (!crewRun(n, part))  // (the crew busy with another isolate's dispatch: these on this thread)
+    for (uint32_t t = 0; t < n; t++) part(t);
+  for (auto& f : failed)
+    if (f) {
+      std::string fmt = f->code.empty() ? "%s" : "@" + f->code + " %s";
+      rtError(RA(), fmt.c_str(), f->msg.c_str());
+    }
+}
+#endif
+
 // a dispatch's setup, a thread's: kept from dispatch to dispatch (cleared, not freed)
 struct DispatchOwn {  // what one of its threads runs with: its groups, and workgroup memory of its own (zeroed for each
                       // workgroup it runs); alone, each invocation's arguments and meetings
@@ -3303,37 +3337,84 @@ V n_gpuDispatch(V f, V o) {
     return profiling ? detailReport(*cdt) : NIL;
   }
 #if GPU_THREADS
-  // each thread a range of workgroups, in order; an error in one stops them all (at their next workgroup's start, so
-  // the one raised is the first range's to fail). The caller runs the first range, the crew's threads the others.
-  std::vector<std::optional<GpuFailed>> failed(threads);
-  auto part = [&](uint32_t t) {
-    uint64_t w0 = workgroups * t / threads, w1 = workgroups * (t + 1) / threads;
-    scratchReset();
-#if __wasm__  // (no C++ exceptions: back by longjmp, past the gang's destructors, whose memory an error leaks)
-    jmp_buf back;
-    GpuFailed f;
-    crewBack = &back, crewFailed = &f;
-    rtErrorTrap = [](const char* code, const char* msg) { *crewFailed = GpuFailed{code ? code : "", msg}, longjmp(*crewBack, 1); };
-    if (!setjmp(back)) runs(owns[t], w0, w1, true);
-    else failed[t] = f;
-#else
-    rtErrorTrap = [](const char* code, const char* msg) { throw GpuFailed{code ? code : "", msg}; };
-    try {
-      runs(owns[t], w0, w1, true);
-    } catch (GpuFailed& f) {
-      failed[t] = f;
-    }
+  // each thread a range of workgroups, in order
+  crewParts(threads, [&](uint32_t t) { runs(owns[t], workgroups * t / threads, workgroups * (t + 1) / threads, true); });
 #endif
-    rtErrorTrap = nullptr;
+  return NIL;
+}
+
+// gpuMap(f, data, args, o): f, a gpu fn (x: T, ...): T, over data (an f32s, T's numbers an element) in place, in
+// gangs on the CPU, and natively on the cores (o nil, or {threads: n}; by the work if not given); args are f's other
+// parameters, the same for every element. What g.map does on a GPU, where f is exact the same bits (std/gpu's placement runs it here).
+V n_gpuMap(V f, V data, V args, V o) {
+  V threadsV = is(o, K::Map) ? opt(o, "threads") : NIL;
+  if (!is(f, K::Fn)) ERR("@argument gpuMap(f, data, args): f is a gpu fn, got %s", typeName(f));
+  std::shared_ptr<const Unit> p = gpuUnitOf(as<::Fn>(f)->name);
+  if (!p || p->fns.back().stage != GPU_PLAIN) ERR("@argument gpuMap(): f is a gpu fn (not an entry), got %s", symName(as<::Fn>(f)->name).c_str());
+  if (!is(data, K::Buf) || bufLive(data)->et != 'f') ERR("@argument gpuMap(f, data, args): data is an f32s, got %s", typeName(data));
+  if (!is(args, K::List)) ERR("@argument gpuMap(f, data, args): args is a list, got %s", typeName(args));
+  const Unit& u = *p;
+  const Fn& fn = u.fns.back();
+  int last = (int)u.fns.size() - 1;
+  scratchReset();
+  Run r0{u};
+  int each = fn.types.empty() ? 0 : r0.words(fn.types[0]), aw = r0.argWords(last);
+  if ((fn.types.empty() || (fn.types[0] != F32 && fn.types[0] != V2 && fn.types[0] != V4)) || fn.result != fn.types[0])
+    ERR("@argument gpuMap(): f is a gpu fn (x: T, ...): T, T a num, vec2f or vec4f; %s isn't", fn.name.c_str());
+  List* a = as<List>(args);
+  if (a->size() + 1 != fn.types.size()) ERR("@argument gpuMap(): %s takes %ld arguments after x, got %ld", fn.name.c_str(), (long)fn.types.size() - 1, (long)a->size());
+  static TLS std::vector<W>* restOf;  // the other arguments' words, every lane's (kept: crewParts' threads reset scratch)
+  if (!restOf) restOf = new std::vector<W>;
+  std::vector<W>& rest = *restOf;
+  rest.assign(std::max(1, aw), 0);
+  for (size_t i = 1, at = each; i < fn.types.size(); at += r0.words(fn.types[i]), i++) {
+    if (isGroup(fn.types[i])) ERR("@argument gpuMap(): %s takes a group (%s): run it with gpuDispatch", fn.name.c_str(), fn.params[i].c_str());
+    wordsOf(u, r0, a->v()[i - 1], fn.types[i], rest.data() + at, [&] { return "argument " + fn.params[i] + " of " + fn.name; });
+  }
+  Buf* b = bufLive(data);
+  float* x = (float*)b->p;
+  uint64_t n = b->n / each, gangs = (n + 63) / 64;
+  GpuStats* prof = profilePass >= 0 ? profileGpu(&u, fn.file, fn.name, fn.line) : nullptr;
+  auto run = [&](uint64_t g0, uint64_t g1) {  // gangs g0 .. g1
+    Run r{u};
+    Tmp in((size_t)std::max(1, aw) * 64), out((size_t)each * 64);
+    for (uint64_t g = g0; g < g1; g++) {
+      uint64_t e0 = g * 64;
+      int L = (int)std::min<uint64_t>(64, n - e0);
+      for (int l = 0; l < L; l++) {
+        for (int c = 0; c < each; c++) in[(size_t)c * L + l] = B(x[(e0 + l) * each + c]);
+        for (int i = each; i < aw; i++) in[(size_t)i * L + l] = rest[i];
+      }
+      {
+        Gang gang(u, r, L, prof);
+        gang.call(last, in.data(), L == 64 ? ~Gang::M(0) : (Gang::M(1) << L) - 1, out.data());
+      }
+      for (int l = 0; l < L; l++)
+        for (int c = 0; c < each; c++) x[(e0 + l) * each + c] = F(out[(size_t)c * L + l]);
+    }
   };
-  if (!crewRun(threads, part))  // (the crew busy with another isolate's dispatch: this one on its own thread)
-    for (uint32_t t = 0; t < threads; t++) part(t);
-  for (auto& f : failed)
-    if (f) {
-      std::string fmt = f->code.empty() ? "%s" : "@" + f->code + " %s";
-      rtError(RA(), fmt.c_str(), f->msg.c_str());
-    }
+  uint32_t threads = 1;
+#if GPU_THREADS
+  if (threadsV != NIL) {
+    if (!isNum(threadsV) || num(threadsV) < 1 || num(threadsV) > 256 || num(threadsV) != std::floor(num(threadsV))) ERR("@argument gpuMap(): threads is a whole number from 1 to 256");
+    threads = (uint32_t)num(threadsV);
+  } else {
+#if __wasm__
+    long cores = hostCores();
+#else
+    long cores = sysconf(_SC_NPROCESSORS_ONLN);
 #endif
+    threads = (uint32_t)std::clamp<uint64_t>(n * each / 4096, 1, (uint64_t)std::clamp(cores, 1L, 64L));
+  }
+  threads = (uint32_t)std::min<uint64_t>(threads, std::max<uint64_t>(gangs, 1));
+  if (threads > 1) {
+    crewParts(threads, [&](uint32_t t) { run(gangs * t / threads, gangs * (t + 1) / threads); });
+    return NIL;
+  }
+#else
+  (void)threadsV;
+#endif
+  run(0, gangs);
   return NIL;
 }
 
@@ -3444,7 +3525,7 @@ void gpuEvalInit() {
   native<gpu::n_gpuCall>("gpu@call"), native<gpu::n_gpuCall0>("gpu@call0"), native<gpu::n_gpuCall1>("gpu@call1"),
       native<gpu::n_gpuCall2>("gpu@call2"), native<gpu::n_gpuCall3>("gpu@call3"), native<gpu::n_gpuCall4>("gpu@call4"),
       native<gpu::n_gpuCall5>("gpu@call5"), native<gpu::n_gpuCall6>("gpu@call6"), native<gpu::n_gpuCall7>("gpu@call7"), native<gpu::n_gpuPack>("gpuPack"), native<gpu::n_gpuUnpack>("gpuUnpack");
-  native<gpu::n_gpuQuad>("gpuQuad"), native<gpu::n_gpuDraw>("gpuDraw"), native<gpu::n_gpuDispatch>("gpuDispatch");
+  native<gpu::n_gpuQuad>("gpuQuad"), native<gpu::n_gpuDraw>("gpuDraw"), native<gpu::n_gpuDispatch>("gpuDispatch"), native<gpu::n_gpuMap>("gpuMap");
   native<gpu::n_barrier>("workgroupBarrier"), native<gpu::n_barrier>("storageBarrier"), native<gpu::n_elect>("subgroupElect");
   for (const char* n : {"subgroupAdd", "subgroupMul", "subgroupMin", "subgroupMax", "subgroupAnd", "subgroupOr", "subgroupXor",
                         "subgroupInclusiveAdd", "subgroupInclusiveMul", "subgroupAll", "subgroupAny", "subgroupBroadcastFirst"})

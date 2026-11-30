@@ -1669,6 +1669,41 @@ test "tables: a texture by its index, the device's resource table or a group in 
   expect err(fn() { wgsl([leafVs, twoTablesFs]) }).has("a pipeline's fns read one table of textures (the device's one resource table), and these read Album.pics and Album2.pics")
 }
 
+gpu fn hashed(x: num): num {  // u32s only: the same bits on every GPU
+  var u: u32 = x
+  return (u * 2654435761) >> 16
+}
+test "place: \"auto\" runs map() over a small f32s on the CPU where its fn is exact, the same bits" {
+  expect wgsl(bits).exact == "exact" && wgsl(hashed).exact == "exact"
+  expect wgsl(collatz).exact == "tolerance" && wgsl(collatz).exactWhy.has("fuse")
+  var a = gpu.open({headless: true, width: 64, height: 64, place: "auto", placeBelow: 64})
+  var gpuSide = f32s(48)
+  for i in 0..48 { gpuSide[i] = i * 977 }
+  var cpuSide = gpuSide.slice(0, 48)
+  g.map(hashed, gpuSide, [])
+  a.map(hashed, cpuSide, [])
+  expect a.cpuMaps == 1 && cpuSide == gpuSide
+  var bs = f32s([0, 1, 7, 200])
+  a.map(bits, bs, [1])
+  expect a.cpuMaps == 2 && bs == f32s([bits(0, 1), bits(1, 1), bits(7, 1), bits(200, 1)])
+  var ns = f32s(30)
+  for i in 0..30 { ns[i] = i + 1 }
+  a.map(collatz, ns, [])                          // within tolerance: the GPU's
+  var big = f32s(100)
+  a.map(hashed, big, [])                          // 100 numbers, not below 64: the GPU's
+  var buf = a.storage(f32s([1, 2, 3, 4]))
+  a.map(bits, buf, [0])                           // a Buffer stays on the GPU
+  buf.free()
+  expect a.cpuMaps == 2 && ns[26] == 111
+  var vs = f32s([1, 0, 0, 1])
+  gpuMap(spin, vs, [math.pi / 4], {threads: 2})   // gpuMap itself: vec2fs, on two threads
+  var c = spin(vec2f(0, 1), math.pi / 4)
+  expect vs[2] == c.x && vs[3] == c.y
+  expect err(fn() { gpuMap(hashed, vs, [1], nil) }).has("takes 0 arguments after x, got 1")
+  expect err(fn() { gpuMap(bands, vs, [vec3f(1, 1, 1), 2], nil) }).has("T a num, vec2f or vec4f")
+  expect err(fn() { gpu.open({headless: true, place: "tpu"}) }).has("place is")
+}
+
 test "map and paint say what is wrong with a gpu fn's shape or args" {
   expect err(fn() { g.map(bands, f32s(4), []) }).has("bands takes and returns num, vec2f or vec4f")
   expect err(fn() { g.map(scale, f32s(4), [1]) }).has("scale takes 2 args after its first parameter, got 1")
