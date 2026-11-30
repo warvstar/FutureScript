@@ -17,8 +17,8 @@ setFlagsFromString("--no-concurrent-sparkplug");
 let file = "", watch = false, verbose = false, json = false, filter = "", check = false, pub = false, only = "", effects = false, budget = 64000;
 const testFiles = [];
 const argv = process.argv.slice(2), testing = argv[0] == "test", api = argv[0] == "api", map = argv[0] == "map", explain = argv[0] == "explain";
-const usage = "usage: node web/run.mjs [-w | -v] [--seed n] [file.fut]   (no file: REPL)\n       node web/run.mjs test [--json] [--filter text] file.fut\n       node web/run.mjs api [--check] file.fut\n       node web/run.mjs map [--pub] [--json] [--effects] [--budget n] file.fut [name...]\n       node web/run.mjs explain [code]\n";
-let seed = 0, threads = 0, args = [];  // args: what follows the program's file (args()); --seed n: which interleaving of a program's isolates; --threads n: the pool's size (fut-mt.wasm)
+const usage = "usage: node web/run.mjs [-w | -v] [--seed n] [--profile out] [file.fut]   (no file: REPL)\n       node web/run.mjs test [--json] [--filter text] file.fut\n       node web/run.mjs api [--check] file.fut\n       node web/run.mjs map [--pub] [--json] [--effects] [--budget n] file.fut [name...]\n       node web/run.mjs explain [code]\n";
+let seed = 0, threads = 0, args = [], profile = "";  // profile: --profile out (src/profile.cpp)  // args: what follows the program's file (args()); --seed n: which interleaving of a program's isolates; --threads n: the pool's size (fut-mt.wasm)
 for (let i = testing || api || map ? 1 : 0; i < argv.length && !explain; i++) {
   const a = argv[i];
   if (map && a == "--pub") pub = true;
@@ -33,6 +33,7 @@ for (let i = testing || api || map ? 1 : 0; i < argv.length && !explain; i++) {
   else if (testing && a == "--changed") {}  // ... and no traces: every test runs
   else if (a == "--seed" && i + 1 < argv.length) seed = +argv[++i];
   else if (a == "--threads" && i + 1 < argv.length) threads = +argv[++i];
+  else if (a == "--profile" && i + 1 < argv.length && !testing && !api && !map) profile = resolve(argv[++i]);
   else if (a == "-w" && !testing) watch = verbose = true;
   else if (a == "-v") verbose = true;
   else if (a == "--" && !testing && file) { args = argv.slice(i + 1); break; }
@@ -40,6 +41,7 @@ for (let i = testing || api || map ? 1 : 0; i < argv.length && !explain; i++) {
   else if (!testing && !api && file) { args = argv.slice(i); break; }
   else { file = resolve(a); if (testing) testFiles.push(file); }
 }
+if (profile && process.env.FUT_SPLIT) process.stderr.write("--profile: the program's own instance must compile it (no FUT_SPLIT)\n"), process.exit(2);
 if (testFiles.length > 1) {
   let status = 0;
   for (const path of testFiles) {
@@ -63,6 +65,7 @@ const fut = await createFut({
     interp: !!process.env.FUT_INTERP,  // FUT_INTERP=1: interpret the compiled code (as a static Cloudflare Worker would)
   }),
   wasm: readFileSync(wasmPath),
+  profile: !!profile,
   opt: process.env.FUT_OPT !== "0",  // the optimizing tier (src/lower_wasm.h) before tier 2, unless FUT_OPT=0 (as natively)
   hotTest: !!process.env.FUT_HOT,
   osr: !process.env.FUT_NO_OSR,  // FUT_NO_OSR=1: a tier-1 frame doesn't carry on in optimized code  // FUT_HOT=1: functions tier up after 2 calls (testing the tiers)
@@ -125,5 +128,6 @@ if (watch) {
   (rewatch = () => w.postMessage(watched))();
   listen((l) => l != null && fut.type(l));
 }
+if (profile) writeFileSync(profile, ""), process.on("exit", () => writeFileSync(profile, fut.profileReport()));  // however it exits
 const st = await fut.run(file, watch);
 process.exit(st);

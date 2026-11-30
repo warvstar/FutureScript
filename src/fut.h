@@ -402,7 +402,7 @@ const std::string& symName(int);
 
 // ---- the VM block pinned in x28; JIT code reaches helpers and globals with one ldr ----
 enum Helper { H_POLL, H_STACK, H_BINOP, H_GETF, H_SETF, H_GETI, H_SETI, H_PREP, H_LIST, H_ITER, H_NUMCHK, H_UNDEF,
-              H_MAP, H_CLOSURE, H_STALE, H_ECHO, H_FFI, H_YIELD, H_HOT, H_THROW, H_CAPSET, H_TXUNWIND, H_TYPECHK, H_EFFECT, H_INVENTER, H_PRINTARGS, H_FORMAT, H_FUEL, H_BUDGET, H_OSR, H_FILL, H_STRESS, H_DEOPT, NH };
+              H_MAP, H_CLOSURE, H_STALE, H_ECHO, H_FFI, H_YIELD, H_HOT, H_THROW, H_CAPSET, H_TXUNWIND, H_TYPECHK, H_EFFECT, H_INVENTER, H_PRINTARGS, H_FORMAT, H_FUEL, H_BUDGET, H_OSR, H_FILL, H_STRESS, H_DEOPT, H_PROFIN, H_PROFOUT, H_PROFTO, NH };
 struct FormatSpec {
   static constexpr uint16_t noPrecision = UINT16_MAX, maxPrecision = 1000;
   enum { Sign = 1, Zero = 2, Group = 4 };
@@ -670,6 +670,15 @@ std::string replayLog();
 void fuelInit();   // fuel.cpp: steps, budget(n, f)
 extern bool stepsOn;  // compile step counting into code: once a program names budget or stepCount (or the host asks)
 u32 budgetDepth();
+// profile.cpp: fut --profile (natively; fut_init's flag 128 in wasm). With profOn, code counts its calls, loop
+// iterations and allocations per function, and nothing tiers up.
+extern bool profOn;
+void profileInit();
+u32 profileEntry(const std::string& file, const std::string& name, int line, int end, const std::string& hash);
+void profileSpan(u32 id, int end, const std::string& hash);
+uint64_t* profileIters(u32 id);  // the word each back-edge of the function adds 1 to
+std::string profileReport();     // JSON lines: a header, then each function that ran
+std::string lineHash(std::string_view src, int line, int end);  // fut map's "hash": FNV-1a over lines line..end
 void budgetUnwind(u32 depth);
 u32 budgetFiberEnter();
 void budgetFiberLeave(u32 outer);

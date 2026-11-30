@@ -14,6 +14,7 @@ fut map f.fut [--pub] [name...] where everything is: packages, files, declaratio
   --json                       one declaration per line, with a hash of its text
 fut explain [code]             an error code's rule and fix (no code: all codes)
 fut --record log f.fut         run, logging what clock/random/key/readFile/env/exec/fetch returned; --replay log: rerun from it (sleeps skipped, prints checked, [replay] where it differs)
+fut --profile out f.fut        run, then write each function's calls, loop iterations and allocations (exact; keyed as fut map --json)
 fut init [dir]                 new package in dir (default .): fut.pkg, <name>.fut, .api, .gitignore
 fut api f.fut                  rewrite the .api files after an interface change
 fut -w f.fut                   run, hot-reload on save; stdin lines run inside the program

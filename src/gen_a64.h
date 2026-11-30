@@ -170,6 +170,7 @@ struct Gen : CState {
     for (int r : F->rets) patch(r);
     if (F->retTy) typeCheck(F->retTy, F->retSite, F->retTy == TY_NUM);  // the result, outside every try: see Fun::retTy
     if (F->exit) F->live = true, F->facts.reset(), F->exit();          // its spec's exit checks (they may use the frame)
+    if (F->profHome >= 0) helper(H_PROFOUT);                            // fut --profile: off the shadow stack (x0: the result)
     if (F->maxd > 4000) fail("@limit function too large");
     if (F->noRegs) F->maxreg = 7, F->maxfreg = 8;
     int pairs = (F->maxreg + 1) / 2, fpairs = (F->maxfreg + 1) / 2;  // x19.. then d8.. pairs, just below x29
@@ -320,6 +321,7 @@ struct Gen : CState {
   // vm->osr (tierUpSampled): its stub carries this frame over.
   void loopBack(Loop& lp) {
     if (stepsOn) fuel();
+    if (F->profIters) imm(16, (V)(uintptr_t)F->profIters), E(movz(17, 1, 0)), E(0xF8200000 | 17 << 16 | 16 << 5 | 31);  // stadd x17, [x16]
     if (F->tier2 || lp.ord < 0 || !F->tries.empty()) return poll(), void(patch(E(B), lp.top));  // (a try's record is in the frame)
     E(ldrw(16, 28, 0)), E(cbzw(16) | 8 << 5), helper(H_POLL);
     F->pollSites.push_back({(u32)F->k.c.size(), lp.ord});
@@ -350,6 +352,10 @@ struct Gen : CState {
   }
   void tryCatch(TryAt& t) { ld(9, t.r), E(str(9, 28, VM_HANDLER)), t.done = E(B), patch(t.pc); }  // unlink; the handler
   void tryEnd(TryAt& t) { patch(t.done); }
+  // fut --profile (profile.cpp): the entry counts the call and pushes the function on the isolate's shadow stack, its
+  // depth then kept for a catch here to cut the stack back to (x0: the value caught); finish() pops it.
+  void profIn(u32 id) { F->profIters = profileIters(id), imm(0, (V)id), helper(H_PROFIN), st(0, F->profHome = slot()); }
+  void profCatch() { if (F->profHome >= 0) E(mov(1, 0)), ld(0, F->profHome), helper(H_PROFTO); }
   // for x in a..b: the counter and end live in d8..d15 while free, so the loop-carried chain is one fadd
   void rangeTest(Loop& lp, int a, int b, int v) {
     u32 c = fload(a, 0);

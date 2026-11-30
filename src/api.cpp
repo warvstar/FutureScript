@@ -473,18 +473,7 @@ static std::string shown(const std::string& file, const std::string& program) {
 }
 // A declaration's version: a hash of its lines (line..end) as written. An agent that read it can check, before
 // writing, that nobody changed it since (fut map --json: "hash").
-static std::string spanHash(const std::string& src, int line, int end) {
-  size_t a = 0;
-  for (int l = 1; l < line && a != std::string::npos; l++) a = src.find('\n', a), a = a == std::string::npos ? a : a + 1;
-  if (a == std::string::npos) a = src.size();
-  size_t b = a;
-  for (int l = line; l <= end && b < src.size(); l++) b = src.find('\n', b), b = b == std::string::npos ? src.size() : b + 1;
-  uint64_t h = 1469598103934665603ull;
-  for (size_t i = a; i < b; i++) h = (h ^ (unsigned char)src[i]) * 1099511628211ull;
-  char o[17];
-  snprintf(o, sizeof o, "%016llx", (unsigned long long)h);
-  return std::string(o, 12);
-}
+static std::string spanHash(const std::string& src, int line, int end) { return lineHash(src, line, end); }
 int reportInterfaces(const std::vector<ApiIssue>& issues, bool asJson, const std::string& program) {
   for (auto& is : issues) {
     std::string s;

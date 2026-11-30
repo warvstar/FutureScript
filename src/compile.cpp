@@ -2657,7 +2657,7 @@ struct Compiler : Gen, Namespaces {
   template <class After> TryAt tryBlock(After after) {
     TryAt t = tryBegin();
     F->tries.push_back(t.r), block(), F->tries.pop_back();
-    after(), tryCatch(t);
+    after(), tryCatch(t), profCatch();
     F->facts.reset(), F->live = true, F->depth = t.r;
     return t;
   }
@@ -3127,6 +3127,7 @@ struct Compiler : Gen, Namespaces {
     }
     for (int i = 0; i < arity; i++) param(i, homes[i]);
     if (traceOn && !editorCheck && !f.test && !(f.lambda && owner.empty())) traceTouch(traceMark(f.lambda ? owner : nm));  // fut test: it ran
+    int profId = profOn && !f.test && !tiering && !editorCheck && !nav ? profileFn(f.lambda, nm, textLine) : -1;
     for (int i = first; i < arity && i < 8; i++)
       if (f.spec >> (i - first) & 1) f.guard.push_back(i), prove(homes[i]);
     for (size_t i = 0; i < ptys.size(); i++) {  // tier 2: a number parameter its entry guard proved needs no check
@@ -3148,6 +3149,7 @@ struct Compiler : Gen, Namespaces {
     if (!f.arrow) block();
     else scope([&] { while (!accept('}')) at(T_EOF) ? fail("@syntax expected '}'") : item(Statement, [&] { stmt(); }); });
     if (f.live) f.retNum = false;  // can end without a return: returns nil
+    if (profId >= 0 && f.lambda) profileSpan(profId, textLine + (int)std::count(textAt, prevEnd, '\n'), lineHash(lineOf(textAt), prevEnd));
     lastOpt = opt | rest << 8;  // (after the body: a lambda in it sets its own)
     if (f.inl) return finish(), F = outer, arity;  // (inlined: its code is in the caller's)
     pend.push_back({stub, fn, arity | opt << 16 | rest << 24, finish(), owner, f.lambda || f.test, {}, envFor(file)});  // a test body is installed like a lambda; arity: as shapeOf
@@ -3349,6 +3351,22 @@ struct Compiler : Gen, Namespaces {
     }
     pend.push_back({(u32*)fn->code, fn, 2, finish(), q, true, {}, envFor(file)});
     F = outer;
+  }
+  // fut --profile: the function's entry in the profile (profile.cpp), counted from here. A named function's is
+  // keyed by its lines' hash, as fut map's; a lambda's, named owner@line, gets its hash once its body is compiled.
+  const char* lineOf(const char* p) { while (p > srcStart && p[-1] != '\n') p--; return p; }
+  static std::string lineHash(const char* a, const char* b) {  // lines a.. through the one b is on, as fut map hashes them
+    while (*b && *b != '\n') b++;
+    return ::lineHash(std::string_view(a, b - a + (*b == '\n')), 1, 1 << 30);
+  }
+  int profileFn(bool lambda, const std::string& nm, int line) {
+    u32 id;
+    if (lambda) id = profileEntry(file, (owner.empty() ? std::string("fn") : owner) + "@" + std::to_string(line), line, line, "");
+    else {
+      Span& sp = spans[nm];
+      id = sp.end ? profileEntry(file, nm, sp.line, sp.endLine, lineHash(lineOf(sp.start), sp.end - 1)) : profileEntry(file, nm, cur.line, cur.line, "");
+    }
+    return profIn(id), (int)id;
   }
   bool unchanged(const std::string& q) {  // incremental reload: skip a body whose text and environment match
     present.push_back(q);

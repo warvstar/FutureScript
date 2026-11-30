@@ -1667,6 +1667,7 @@ void rtInit() {
   h[H_FILL] = (void*)rt_fill, h[H_STRESS] = (void*)rt_stress;
   memcpy(vm->helpers, h, sizeof h);  // H_FFI and H_HOT: platformInit
   vm->helpers[H_FORMAT] = (void*)rt_format;
+  profileInit();
   identCode = callable<+[](V self) { return self; }>();
   platformInit();
   txnInit();

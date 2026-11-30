@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <spawn.h>
 #include <filesystem>
+#include <fstream>
 #include <set>
 #include <sstream>
 extern char** environ;
@@ -747,9 +748,9 @@ int main(int argc, char** argv) {
   long mapBudget = 64000;  // tokens: past it, fut map shows less (top-level declarations, files, packages)
   TestRun topts;
   std::vector<std::string> testFiles;
-  std::string replayLog, savePatch, runPatch, publishDir;
+  std::string replayLog, savePatch, runPatch, publishDir, profilePath;
   bool record = false;
-  const char* usage = "usage: fut [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log] [file.fut]   (no file: REPL)\n"
+  const char* usage = "usage: fut [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log | --profile out] [file.fut]   (no file: REPL)\n"
                       "       fut --save-patch out file.fut   (the program compiled: this binary runs it with fut --patch out)\n"
                       "       fut bundle [-o App.app] file.fut   (a macOS app that runs it without its sources)\n"
                       "       fut --publish dir file.fut   (a patch in dir each time it changes: fut-run dir follows them)\n"
@@ -792,6 +793,7 @@ int main(int argc, char** argv) {
     else if (a == "--patch" && i + 1 < argc && !testMode && !WASM) runPatch = argv[++i];
     else if (a == "--publish" && i + 1 < argc && !testMode && !WASM) publishDir = argv[++i];
     else if ((a == "--record" || a == "--replay") && i + 1 < argc && !testMode) record = a == "--record", replayLog = argv[++i];
+    else if (a == "--profile" && i + 1 < argc && !testMode) profilePath = argv[++i];
     else if (a == "-w" && !testMode) watch = verbose = true;
     else if (a == "-v") verbose = true;
     else if (a == "--asm") asmMode = true;
@@ -850,6 +852,12 @@ int main(int argc, char** argv) {
   if (path.empty()) return repl();
   if (!replayLog.empty() && (watch || topts.isolates)) return fputs("fut: --record and --replay run one isolate, without -w\n", stderr), 2;
   if (!replayLog.empty() && !replayStart(replayLog.c_str(), record)) return 2;
+  if (!profilePath.empty()) {  // exact counts per function (profile.cpp), written as the program exits, however it exits
+    static std::string out = profilePath;
+    if (!std::ofstream(out)) return fprintf(stderr, "fut: cannot write %s\n", out.c_str()), 2;
+    profOn = noTier = true;
+    atexit([] { std::ofstream(out) << profileReport(); });
+  }
   if (asmMode) return dumpAsm();
   watched = {path};
   Compiled c = load(false);

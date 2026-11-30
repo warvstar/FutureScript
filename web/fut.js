@@ -998,7 +998,7 @@ export async function createFut(opts) {
   if (opts.untimed) ex.fut_untimed(1);  // a Worker's clock moves only across I/O: expect grows can't time code there
   if (opts.move) ex.fut_move(...opts.move);  // (tools/wasm-reloc: [pages, cells, externs] further in, as another build's)
   if (opts.heapMB) ex.fut_heap(opts.heapMB);  // the heap's size (default 256 MB): a Cloudflare Worker has 128 MB in all
-  ex.fut_init((opts.verbose ? 1 : 0) | (opts.noTier ? 2 : 0) | (opts.interp ? 4 : 0) | (opts.opt ?? true ? 16 : 0) | (opts.hotTest ? 32 : 0) | (opts.osr === false ? 64 : 0)), (pollAt = ex.fut_poll());
+  ex.fut_init((opts.verbose ? 1 : 0) | (opts.noTier ? 2 : 0) | (opts.interp ? 4 : 0) | (opts.opt ?? true ? 16 : 0) | (opts.hotTest ? 32 : 0) | (opts.osr === false ? 64 : 0) | (opts.profile ? 128 : 0)), (pollAt = ex.fut_poll());  // profile: fut --profile
   if (opts.std) withStr(opts.std, (p) => ex.fut_std(p));
   for (const a of opts.args ?? []) withStr(a, (p) => ex.fut_arg(p));  // args(): what follows the program's file
   if (opts.poolSize) ex.fut_threads(opts.poolSize);  // fut-mt.wasm: at most this many threads run isolates (default cores)
@@ -1206,6 +1206,7 @@ export async function createFut(opts) {
       return !n && only ? 1 : 0;
     },
     explain(code) { return withStr(code ?? "", (c) => ex.fut_explain(c)); },  // fut explain [code]: an error code's rule and fix
+    profileReport() { return cstr(ex.fut_profile_report()); },  // opts.profile: the counts so far, as fut --profile writes them
     async line(l) {  // REPL without a program: returns the next prompt
       (replBuf += l), await evalRepl(l.length > 1);
       return replBuf ? ". " : "> ";

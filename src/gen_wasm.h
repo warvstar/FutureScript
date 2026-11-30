@@ -69,6 +69,7 @@ struct Gen : CState {
   void barg(u32 r, V v) { pa[r] = {'b', (int64_t)v}; }  // a constant value, which may be an image object's (relocated)
   void varg(u32 r, u32 o) { pa[r] = {'v', o}; }       // an address in the VM block, by its offset
   void warg(u32 r, int s) { pa[r] = {'w', s}; }       // the address of slot s
+  void larg(u32 r, u32 l) { pa[r] = {'l', l}; }       // an i64 local
   void helper(int h) {  // result in r0
     syncSp();
     const char* s = HSIG[h];
@@ -78,6 +79,7 @@ struct Gen : CState {
       else if (pa[i].k == 'b') vconst((V)pa[i].v), w ? op(I32_WRAP) : void();
       else if (pa[i].k == 'v') vmb(), i32c((int32_t)pa[i].v), op(I32_ADD), w ? void() : op(I64_EXTEND_U);
       else if (pa[i].k == 'w') window((int)pa[i].v), w ? void() : op(I64_EXTEND_U);
+      else if (pa[i].k == 'l') get((u32)pa[i].v), w ? op(I32_WRAP) : void();
       else get(R0 + i), w ? op(I32_WRAP) : void();
       pa[i] = {};
     }
@@ -160,6 +162,7 @@ struct Gen : CState {
       vmb(), get(F->effHome), mem(I64_STORE, 3, vo(&vm->allowed));
       vmb(), get(F->effHome + 1), op(I32_WRAP), mem(I32_STORE, 2, vo(&vm->who));
     }
+    if (F->profHome >= 0) helper(H_PROFOUT);  // fut --profile: off the shadow stack (r0: the result)
     get(R0), op(ENDOP);
     Code& k = F->k;
     std::vector<uint8_t> body = std::move(k.c);
@@ -284,7 +287,24 @@ struct Gen : CState {
   void exitIfEnd(Loop& lp) { get(R0), i64c(END), op(I64_EQ), br(BR_IF, lp.depth, UNLIKELY); }
   void bodyBegin(Loop&) { open(BLOCK); }
   void contHere(Loop&) { close(); }
-  void loopBack(Loop& lp) { if (stepsOn) fuel(); loopCount(lp), poll(), br(BR, lp.depth + 1); }
+  void loopBack(Loop& lp) { if (stepsOn) fuel(); profLoop(), loopCount(lp), poll(), br(BR, lp.depth + 1); }
+  // fut --profile (profile.cpp): a back-edge adds 1 to its function's iters (atomically where isolates share memory)
+  void profLoop() {
+    if (!F->profIters) return;
+    int32_t at = (int32_t)(uintptr_t)F->profIters;
+#if __wasm__ && !ONE_THREAD
+    i32c(at), i64c(1), op(ATOMIC), u(I64_ATOMIC_RMW_ADD), u(3), u(0), op(DROP);
+#else
+    i32c(at), i32c(at), mem(I64_LOAD, 3, 0), i64c(1), op(I64_ADD), mem(I64_STORE, 3, 0);
+#endif
+  }
+  // The entry counts the call and pushes the function on the isolate's shadow stack, its depth then kept in a local
+  // for a catch to cut the stack back to (r0: the value caught); finish() pops it.
+  void profIn(u32 id) {
+    F->profIters = profileIters(id), F->profHome = (int)(L0 + F->k.wlocals.size()), F->k.wlocals.push_back(I64);
+    karg(0, id), helper(H_PROFIN), get(R0), set((u32)F->profHome);
+  }
+  void profCatch() { if (F->profHome >= 0) mv(1, 0), larg(0, (u32)F->profHome), helper(H_PROFTO); }
   // With the optimizing tier: a frame that goes round its loops 10 x HOT times tiers its function up (wasm has no
   // sampler; and a function with no parameters has no call counter), for its next call; and then carries on in
   // that function's code compiled to be entered at this loop's top (OSR: compile.cpp tierOSR), if it compiled.
