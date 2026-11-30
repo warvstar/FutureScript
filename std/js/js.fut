@@ -1,0 +1,1073 @@
+// JavaScript's semantics over fut values: what code translated from TypeScript (tools/ts) calls where JS and fut
+// differ, and what anyone porting JS can use. The values are fut's own: undefined and null are both nil, an array a
+// list, an object a map or a class instance. Strings index by bytes (JS: UTF-16 units), the same for ASCII text.
+// Callbacks get as many of JS's arguments (value, index, list) as they take, as in JS.
+
+import "std/strings"
+
+var inf = 1 / 0
+
+// ---- operators
+
+// JS truthiness: nil, false, 0, NaN and "" are falsy (fut's: only nil and false).
+pub fn truthy(x: any): bool ! {
+  return !(x == nil || x == false || x == 0 || x == "" || x != x)
+}
+
+// JS a % b: the remainder takes a's sign (fut's % takes b's).
+pub fn rem(a: num, b: num): num ! {
+  if b == inf || b == -inf { return a == inf || a == -inf ? a - a : a }
+  var r = a % b
+  if r != 0 && (r < 0) != (a < 0) { r -= b }
+  return r
+}
+
+// JS ToInt32: x as a whole number wrapped into -2^31..2^31-1 (NaN and infinities: 0), as JS's bitwise ops take it.
+pub fn toInt32(x: num): num ! {
+  if x >= -2147483648 && x <= 2147483647 && x == int(x) { return x }
+  if x != x || x == inf || x == -inf { return 0 }
+  var n = int(x) % 4294967296
+  return n >= 2147483648 ? n - 4294967296 : n
+}
+
+// JS ToUint32: x as a whole number wrapped into 0..2^32-1, as >>> takes it.
+pub fn toUint32(x: num): num ! {
+  if x >= 0 && x <= 4294967295 && x == int(x) { return x }
+  if x != x || x == inf || x == -inf { return 0 }
+  return int(x) % 4294967296
+}
+
+// JS a & b.
+pub fn band(a: num, b: num): num ! { return toInt32(a) & toInt32(b) }
+// JS a | b (x | 0 is toInt32(x)).
+pub fn bor(a: num, b: num): num ! { return toInt32(a) | toInt32(b) }
+// JS a ^ b.
+pub fn bxor(a: num, b: num): num ! { return toInt32(a) ^ toInt32(b) }
+// JS ~a.
+pub fn bnot(a: num): num ! { return ~toInt32(a) }
+// JS a << b.
+pub fn shl(a: num, b: num): num ! { return toInt32(toInt32(a) << (toUint32(b) & 31)) }
+// JS a >> b.
+pub fn shr(a: num, b: num): num ! { return toInt32(a) >> (toUint32(b) & 31) }
+// JS a >>> b.
+pub fn ushr(a: num, b: num): num ! { return toUint32(a) >> (toUint32(b) & 31) }
+
+// JS a + b on values of any type: text if either is text or an object, else numbers.
+pub fn add(a: any, b: any): any ! {
+  var ta = typeOf(a)
+  var tb = typeOf(b)
+  if ta == "number" && tb == "number" { return a + b }
+  if ta == "string" && tb == "string" { return a + b }
+  if scalar(ta) && scalar(tb) { return toNumber(a) + toNumber(b) }
+  return string(a) + string(b)
+}
+fn scalar(t: str): bool ! { return t == "number" || t == "bool" || t == "nil" }
+
+// JS typeof x: "undefined" (nil, for null too), "boolean", "number", "string", "function" (classes too), "object".
+pub fn typeof(x: any): str ! {
+  var t = typeOf(x)
+  if t == "nil" { return "undefined" }
+  if t == "bool" { return "boolean" }
+  if t == "number" || t == "string" { return t }
+  if t == "function" || t == "class" { return "function" }
+  return "object"
+}
+
+// JS x.length: len() of a str or list, else x's length field.
+pub fn length(x: any): any {
+  var t = typeOf(x)
+  if t == "string" || t == "list" { return len(x) }
+  return x.length
+}
+
+// JS String(x): "undefined", "NaN", "1e+21", "1,2", "[object Object]", or an instance's toString().
+pub fn string(x: any): str {
+  var t = typeOf(x)
+  if t == "string" { return x }
+  if t == "number" { return numberText(x) }
+  if t == "nil" { return "undefined" }
+  if t == "bool" { return x ? "true" : "false" }
+  if t == "list" { return join(x, ",") }
+  if t == "instance" {
+    try { return x.toString() } catch e { return "[object Object]" }
+  }
+  if t == "function" || t == "class" { return "function" }
+  return "[object Object]"
+}
+
+// A number as JS writes it: NaN, Infinity, 0 for -0, 1e+21.
+pub fn numberText(n: num): str ! {
+  if n != n { return "NaN" }
+  if n == inf { return "Infinity" }
+  if n == -inf { return "-Infinity" }
+  if n == 0 { return "0" }
+  var s = str(n)
+  var e = s.find("e")
+  if e >= 0 && s[e + 1] != "-" { return s.slice(0, e + 1) + "+" + s.slice(e + 1, s.len()) }
+  return s
+}
+
+// JS Number(x): text parsed ("" and spaces: 0; not a number: NaN), true 1, false 0, nil NaN, a list by its text.
+pub fn toNumber(x: any): num ! {
+  var t = typeOf(x)
+  if t == "number" { return x }
+  if t == "bool" { return x ? 1 : 0 }
+  if t == "string" {
+    var s = x.trim()
+    if s == "" { return 0 }
+    if s == "Infinity" || s == "+Infinity" { return inf }
+    if s == "-Infinity" { return -inf }
+    var n = parseNum(s)
+    return n == nil ? inf - inf : n
+  }
+  if t == "list" { return toNumber(join(x, ",")) }
+  return inf - inf
+}
+
+// ---- errors
+
+// JS's Error: name, message, cause. A caught fut error (a str) becomes one through caught(e).
+pub class Error {
+  var name: str = "Error"
+  var message: str = ""
+  var stack: str = ""
+  var cause: any = nil
+  fn init(message?: any, options?: map) {
+    self.message = message == nil ? "" : string(message)
+    if options != nil { self.cause = options.cause }
+  }
+  fn toString(): str { return self.message == "" ? self.name : "{self.name}: {self.message}" }
+}
+pub class TypeError : Error {
+  fn init(message?: any, options?: map) { super.init(message, options) self.name = "TypeError" }
+}
+pub class RangeError : Error {
+  fn init(message?: any, options?: map) { super.init(message, options) self.name = "RangeError" }
+}
+pub class SyntaxError : Error {
+  fn init(message?: any, options?: map) { super.init(message, options) self.name = "SyntaxError" }
+}
+
+class Thrown {
+  var value: str = ""
+  fn init(v: str) { self.value = v }
+  fn toString(): str { return self.value }
+}
+
+// What JS `throw v` throws: v itself, but a str in a box, so caught() can tell it from a fut error.
+pub fn thrown(v: any): any ! { return typeOf(v) == "string" ? Thrown(v) : v }
+
+// What JS `catch (e)` binds: a thrown(v)'s v; a fut error (a str) as an Error (a TypeError for what JS raises one
+// for: a field of nil, a call of a non-function, an operator on the wrong types); anything else as it is.
+pub fn caught(e: any): any {
+  if isa(e, Thrown) { return e.value }
+  if typeOf(e) != "string" { return e }
+  if e.has("nil has no") || e.has("cannot call") || e.has("bad operand") || e.has("is not a function") { return TypeError(e) }
+  return Error(e)
+}
+
+// ---- callbacks
+
+fn most(f: fn): num ! {  // how many of up to 4 arguments to pass f
+  var a = arity(f)[1]
+  return a == nil || a > 4 ? 4 : a
+}
+fn call(f: fn, k: num, a: any, b: any, c: any, d: any): any {
+  if k >= 4 { return f(a, b, c, d) }
+  if k == 3 { return f(a, b, c) }
+  if k == 2 { return f(a, b) }
+  if k == 1 { return f(a) }
+  return f()
+}
+
+// ---- arrays (and the methods strings share with them)
+
+fn index(i: any, n: num, d: num): num ! {  // a slice-style index: nil is d, negative counts from the end, clamped to 0..n
+  if i == nil { return d }
+  i = int(i)
+  if i != i { return 0 }
+  if i < 0 { i = n + i  if i < 0 { return 0 } }
+  return i > n ? n : i
+}
+
+// JS x.slice(a, b) of a list or str: negative indexes count from the end.
+pub fn slice(x: any, a?: num, b?: num): any ! {
+  var n = len(x)
+  return x.slice(index(a, n, 0), index(b, n, n))
+}
+
+// JS x.at(i): negative counts from the end; out of range: nil.
+pub fn at(x: any, i: num): any ! {
+  var n = len(x)
+  i = int(i)
+  if i < 0 { i += n }
+  if i < 0 || i >= n || i != i { return nil }
+  return x[i]
+}
+
+// JS x.indexOf(v, from) of a list (===) or str (a part of it); -1 if none.
+pub fn indexOf(x: any, v: any, from?: num): num ! {
+  var n = len(x)
+  var i = index(from, n, 0)
+  if typeOf(x) == "string" {
+    var at = x.slice(i, n).find(v)
+    return at < 0 ? -1 : at + i
+  }
+  while i < n { if x[i] == v { return i } i += 1 }
+  return -1
+}
+
+// JS x.lastIndexOf(v, from) of a list or str; -1 if none.
+pub fn lastIndexOf(x: any, v: any, from?: num): num ! {
+  var n = len(x)
+  var i = from == nil ? n - 1 : index(from, n, 0)
+  if typeOf(x) == "string" {
+    var k = v.len()
+    if i > n - k { i = n - k }
+    while i >= 0 { if x.slice(i, i + k) == v { return i } i -= 1 }
+    return -1
+  }
+  if i >= n { i = n - 1 }
+  while i >= 0 { if x[i] == v { return i } i -= 1 }
+  return -1
+}
+
+// JS x.includes(v, from) of a list (NaN finds NaN) or str.
+pub fn includes(x: any, v: any, from?: num): bool ! {
+  if typeOf(x) == "string" { return indexOf(x, v, from) >= 0 }
+  var n = len(x)
+  var i = index(from, n, 0)
+  while i < n { if x[i] == v || (v != v && x[i] != x[i]) { return true } i += 1 }
+  return false
+}
+
+// JS x.concat(...more): a str joined with each one's text, or a new list with each list's items (other values as items).
+pub fn concat(x: any, ...more): any {
+  if typeOf(x) == "string" {
+    var parts = [x]
+    for m in more { parts.push(string(m)) }
+    return parts.join("")
+  }
+  var out = x.slice(0, len(x))
+  for m in more {
+    if typeOf(m) == "list" { for v in m { out.push(v) } } else { out.push(m) }
+  }
+  return out
+}
+
+// JS l.join(sep): each item's text (nil: ""), between them sep (default ",").
+pub fn join(l: list, sep?: str): str {
+  var parts = []
+  for x in l { parts.push(x == nil ? "" : string(x)) }
+  return parts.join(sep ?? ",")
+}
+
+// JS l.push(...xs): the new length.
+pub fn push(l: list, ...xs): num ! {
+  for x in xs { l.push(x) }
+  return len(l)
+}
+
+// JS l.pop(): the last item, nil if l is empty.
+pub fn pop(l: list): any ! { return len(l) == 0 ? nil : l.pop() }
+
+// JS l.shift(): the first item, removed (nil if l is empty).
+pub fn shift(l: list): any ! {
+  var n = len(l)
+  if n == 0 { return nil }
+  var first = l[0]
+  for i in 1..n { l[i - 1] = l[i] }
+  l.pop()
+  return first
+}
+
+// JS l.unshift(...xs): xs put in front; the new length.
+pub fn unshift(l: list, ...xs): num ! {
+  var n = len(l)
+  var k = len(xs)
+  for x in xs { l.push(nil) }
+  var i = n - 1
+  while i >= 0 { l[i + k] = l[i] i -= 1 }
+  for j in 0..k { l[j] = xs[j] }
+  return len(l)
+}
+
+// JS l.splice(start, count, ...items): removes count items at start (all to the end without count), puts items
+// there; the removed items.
+pub fn splice(l: list, start: num, ...rest): list ! {
+  var n = len(l)
+  var s = index(start, n, 0)
+  var count = n - s
+  if len(rest) > 0 {
+    count = rest[0] == nil ? 0 : int(rest[0])
+    if count != count || count < 0 { count = 0 }
+    if count > n - s { count = n - s }
+  }
+  var removed = l.slice(s, s + count)
+  var tail = l.slice(s + count, n)
+  while len(l) > s { l.pop() }
+  for i in 1..len(rest) { l.push(rest[i]) }
+  for x in tail { l.push(x) }
+  return removed
+}
+
+// JS l.reverse(): l, reversed in place.
+pub fn reverse(l: list): list ! {
+  var i = 0
+  var j = len(l) - 1
+  while i < j { var t = l[i] l[i] = l[j] l[j] = t i += 1 j -= 1 }
+  return l
+}
+
+// JS l.fill(v, a, b): l with v at a..b (default all), in place.
+pub fn fill(l: list, v: any, a?: num, b?: num): list ! {
+  var n = len(l)
+  for i in index(a, n, 0)..index(b, n, n) { l[i] = v }
+  return l
+}
+
+// JS l.sort(cmp): l sorted in place, stably; cmp(a, b) < 0 puts a first. Without cmp, by each item's text (so 10
+// before 9, as in JS). nil items go last either way.
+pub fn sort(l: list, cmp?: fn): list {
+  var items = []
+  var nils = 0
+  for x in l { if x == nil { nils += 1 } else { items.push(x) } }
+  var sorted = nil
+  if cmp == nil {
+    var keyed = []
+    for x in items { keyed.push([string(x), x]) }
+    keyed = mergeSort(keyed, fn(a, b) { return a[0] > b[0] })
+    sorted = []
+    for p in keyed { sorted.push(p[1]) }
+  } else {
+    var k = most(cmp)
+    sorted = mergeSort(items, fn(a, b) { return call(cmp, k, a, b, nil, nil) > 0 })
+  }
+  for i in 0..len(sorted) { l[i] = sorted[i] }
+  for i in len(sorted)..len(l) { l[i] = nil }
+  return l
+}
+fn mergeSort(xs: list, after: fn): list {  // stable: an item moves past another only when after(it, other)
+  var n = len(xs)
+  var a = xs
+  var b = xs.slice(0, n)
+  var w = 1
+  while w < n {
+    var lo = 0
+    while lo < n {
+      var mid = lo + w < n ? lo + w : n
+      var hi = lo + 2 * w < n ? lo + 2 * w : n
+      var i = lo
+      var j = mid
+      var k = lo
+      while k < hi {
+        if i < mid && (j >= hi || !after(a[i], a[j])) { b[k] = a[i] i += 1 } else { b[k] = a[j] j += 1 }
+        k += 1
+      }
+      lo = hi
+    }
+    var t = a
+    a = b
+    b = t
+    w *= 2
+  }
+  return a
+}
+
+// JS l.map(f): f(item, index, l) of each item.
+pub fn map(l: list, f: fn): list {
+  var k = most(f)
+  var out = []
+  for i in 0..len(l) { out.push(call(f, k, l[i], i, l, nil)) }
+  return out
+}
+
+// JS l.filter(f): the items f(item, index, l) is truthy for.
+pub fn filter(l: list, f: fn): list {
+  var k = most(f)
+  var out = []
+  for i in 0..len(l) { if truthy(call(f, k, l[i], i, l, nil)) { out.push(l[i]) } }
+  return out
+}
+
+// JS l.forEach(f).
+pub fn forEach(l: list, f: fn) {
+  var k = most(f)
+  for i in 0..len(l) { call(f, k, l[i], i, l, nil) }
+}
+
+// JS l.find(f): the first item f is truthy for, or nil.
+pub fn find(l: list, f: fn): any {
+  var i = findIndex(l, f)
+  return i < 0 ? nil : l[i]
+}
+
+// JS l.findIndex(f): the first index f is truthy for, or -1.
+pub fn findIndex(l: list, f: fn): num {
+  var k = most(f)
+  for i in 0..len(l) { if truthy(call(f, k, l[i], i, l, nil)) { return i } }
+  return -1
+}
+
+// JS l.findLast(f).
+pub fn findLast(l: list, f: fn): any {
+  var i = findLastIndex(l, f)
+  return i < 0 ? nil : l[i]
+}
+
+// JS l.findLastIndex(f).
+pub fn findLastIndex(l: list, f: fn): num {
+  var k = most(f)
+  var i = len(l) - 1
+  while i >= 0 { if truthy(call(f, k, l[i], i, l, nil)) { return i } i -= 1 }
+  return -1
+}
+
+// JS l.some(f).
+pub fn some(l: list, f: fn): bool { return findIndex(l, f) >= 0 }
+
+// JS l.every(f).
+pub fn every(l: list, f: fn): bool {
+  var k = most(f)
+  for i in 0..len(l) { if !truthy(call(f, k, l[i], i, l, nil)) { return false } }
+  return true
+}
+
+// JS l.reduce(f, start): f(acc, item, index, l) over the items; without start, the first item starts (an empty l
+// then throws a TypeError). reduce(l, f, nil) starts from nil.
+pub fn reduce(l: list, f: fn, ...start): any {
+  var k = most(f)
+  var i = 0
+  var acc = nil
+  if len(start) > 0 { acc = start[0] } else {
+    if len(l) == 0 { throw TypeError("Reduce of empty array with no initial value") }
+    acc = l[0]
+    i = 1
+  }
+  while i < len(l) { acc = call(f, k, acc, l[i], i, l) i += 1 }
+  return acc
+}
+
+// JS l.reduceRight(f, start).
+pub fn reduceRight(l: list, f: fn, ...start): any {
+  var k = most(f)
+  var i = len(l) - 1
+  var acc = nil
+  if len(start) > 0 { acc = start[0] } else {
+    if len(l) == 0 { throw TypeError("Reduce of empty array with no initial value") }
+    acc = l[i]
+    i -= 1
+  }
+  while i >= 0 { acc = call(f, k, acc, l[i], i, l) i -= 1 }
+  return acc
+}
+
+// JS l.flat(depth): lists inside l spread into it, depth levels deep (default 1).
+pub fn flat(l: list, depth?: num): list ! {
+  var out = []
+  flatInto(out, l, depth ?? 1)
+  return out
+}
+fn flatInto(out: list, l: list, depth: num) ! {
+  for x in l {
+    if depth >= 1 && typeOf(x) == "list" { flatInto(out, x, depth - 1) } else { out.push(x) }
+  }
+}
+
+// JS l.flatMap(f): map, then a list result spreads into the result.
+pub fn flatMap(l: list, f: fn): list {
+  var k = most(f)
+  var out = []
+  for i in 0..len(l) {
+    var r = call(f, k, l[i], i, l, nil)
+    if typeOf(r) == "list" { for x in r { out.push(x) } } else { out.push(r) }
+  }
+  return out
+}
+
+// JS Array.from(x, f): a new list of a list's items, a str's characters, a Map's [key, value]s, a Set's values, or
+// {length: n}'s n nils; then f(item, index) of each.
+pub fn from(x: any, f?: fn): list {
+  var t = typeOf(x)
+  var out = []
+  if t == "list" { out = x.slice(0, len(x)) }
+  else if t == "string" { out = chars(x) }
+  else if isa(x, Map) { out = x.entries() }
+  else if isa(x, Set) { out = x.values() }
+  else if t == "map" && x.length != nil { for i in 0..int(x.length) { out.push(nil) } }
+  else { throw TypeError("Array.from: can't make a list of a {typeOf(x)}") }
+  if f == nil { return out }
+  var k = most(f)
+  for i in 0..len(out) { out[i] = call(f, k, out[i], i, nil, nil) }
+  return out
+}
+
+// JS Array.isArray(x).
+pub fn isArray(x: any): bool ! { return typeOf(x) == "list" }
+
+// JS x.entries() of a list ([index, item]s) or Object.entries(x) of a map ([key, value]s).
+pub fn entries(x: any): list ! {
+  var out = []
+  if typeOf(x) == "list" { for i in 0..len(x) { out.push([i, x[i]]) } return out }
+  for k in x.keys() { out.push([k, x[k]]) }
+  return out
+}
+
+// ---- strings
+
+// s's characters, each a whole UTF-8 sequence (for ASCII text, its bytes).
+pub fn chars(s: str): list ! {
+  var out = []
+  var i = 0
+  var n = s.len()
+  while i < n {
+    var b = s.byte(i)
+    var k = b < 0xc0 ? 1 : b < 0xe0 ? 2 : b < 0xf0 ? 3 : 4
+    out.push(s.slice(i, i + k))
+    i += k
+  }
+  return out
+}
+
+// JS s.charAt(i): "" out of range.
+pub fn charAt(s: str, i?: num): str ! {
+  var k = int(i ?? 0)
+  return k >= 0 && k < s.len() ? s[k] : ""
+}
+
+// JS s.charCodeAt(i): the byte at i (a UTF-16 unit for ASCII), NaN out of range.
+pub fn charCodeAt(s: str, i?: num): num ! {
+  var k = int(i ?? 0)
+  return k >= 0 && k < s.len() ? s.byte(k) : inf - inf
+}
+
+// JS s.codePointAt(i): the character starting at byte i, nil out of range.
+pub fn codePointAt(s: str, i?: num): any ! {
+  var k = int(i ?? 0)
+  if k < 0 || k >= s.len() { return nil }
+  var b = s.byte(k)
+  if b < 0x80 || b >= 0xf8 { return b }
+  var n = b < 0xe0 ? 1 : b < 0xf0 ? 2 : 3
+  var c = b & (0x3f >> n)
+  for j in 1..n + 1 { if k + j < s.len() { c = c * 64 + (s.byte(k + j) & 0x3f) } }
+  return c
+}
+
+// JS String.fromCharCode(...codes) (and fromCodePoint): each code's character, UTF-8.
+pub fn fromCharCode(...codes): str ! {
+  var parts = []
+  for c in codes { parts.push(char(c)) }
+  return parts.join("")
+}
+
+// JS s.startsWith(part, at).
+pub fn startsWith(s: str, part: str, at?: num): bool ! {
+  var i = index(at, s.len(), 0)
+  if at != nil && at < 0 { i = 0 }
+  return s.slice(i, i + part.len()) == part
+}
+
+// JS s.endsWith(part, end).
+pub fn endsWith(s: str, part: str, end?: num): bool ! {
+  var e = end == nil ? s.len() : int(end)
+  if e > s.len() { e = s.len() }
+  if e < 0 || e != e { e = 0 }
+  return part.len() <= e && s.slice(e - part.len(), e) == part
+}
+
+// JS s.substring(a, b): indexes clamped to 0..len (NaN 0), swapped if a > b.
+pub fn substring(s: str, a: num, b?: num): str ! {
+  var n = s.len()
+  var i = clamp(a, n)
+  var j = b == nil ? n : clamp(b, n)
+  return i > j ? s.slice(j, i) : s.slice(i, j)
+}
+fn clamp(i: num, n: num): num ! {
+  i = int(i)
+  if i != i || i < 0 { return 0 }
+  return i > n ? n : i
+}
+
+// JS s.substr(start, count).
+pub fn substr(s: str, start: num, count?: num): str ! {
+  var i = index(start, s.len(), 0)
+  var c = count == nil ? s.len() - i : clamp(count, s.len())
+  return s.slice(i, i + c)
+}
+
+// JS s.toUpperCase() (ASCII letters).
+pub fn toUpperCase(s: str): str ! { return strings.upper(s) }
+// JS s.toLowerCase() (ASCII letters).
+pub fn toLowerCase(s: str): str ! { return strings.lower(s) }
+
+fn space(c: num): bool ! { return c == 32 || (c >= 9 && c <= 13) }
+
+// JS s.trim(): without leading and trailing spaces, tabs and newlines.
+pub fn trim(s: str): str ! { return trimEnd(trimStart(s)) }
+
+// JS s.trimStart().
+pub fn trimStart(s: str): str ! {
+  var i = 0
+  while i < s.len() && space(s.byte(i)) { i += 1 }
+  return s.slice(i, s.len())
+}
+
+// JS s.trimEnd().
+pub fn trimEnd(s: str): str ! {
+  var j = s.len()
+  while j > 0 && space(s.byte(j - 1)) { j -= 1 }
+  return s.slice(0, j)
+}
+
+// JS s.split(sep, limit): sep nil gives [s], "" each character.
+pub fn split(s: str, sep?: str, limit?: num): list ! {
+  var out = sep == nil ? [s] : sep == "" ? chars(s) : s.split(sep)
+  if limit != nil && limit < len(out) { return out.slice(0, toUint32(limit)) }
+  return out
+}
+
+// JS s.padStart(n, fill): fill (default " ") repeated and cut to make s n bytes long.
+pub fn padStart(s: str, n: num, fill?: str): str ! { return pad(s, n, fill ?? " ") + s }
+// JS s.padEnd(n, fill).
+pub fn padEnd(s: str, n: num, fill?: str): str ! { return s + pad(s, n, fill ?? " ") }
+fn pad(s: str, n: num, fill: str): str ! {
+  var k = int(n) - s.len()
+  if k <= 0 || fill == "" { return "" }
+  return strings.repeat(fill, int(k / fill.len()) + 1).slice(0, k)
+}
+
+// JS s.repeat(n).
+pub fn repeat(s: str, n: num): str {
+  if n < 0 || n == inf { throw RangeError("Invalid count value: {numberText(n)}") }
+  return strings.repeat(s, int(n))
+}
+
+// JS s.replace(part, with): the first part replaced; with is a str (its $&, $`, $', $$ as JS's) or a function
+// f(part, at, s) giving the text.
+pub fn replace(s: str, part: str, with: any): str {
+  var at = s.find(part)
+  if at < 0 { return s }
+  return s.slice(0, at) + replacement(s, part, at, with) + s.slice(at + part.len(), s.len())
+}
+
+// JS s.replaceAll(part, with): every part replaced.
+pub fn replaceAll(s: str, part: str, with: any): str {
+  if part == "" {
+    var out = []
+    var cs = chars(s)
+    for i in 0..len(cs) + 1 {
+      out.push(replacement(s, "", i, with))
+      if i < len(cs) { out.push(cs[i]) }
+    }
+    return out.join("")
+  }
+  var out = []
+  var from = 0
+  while true {
+    var at = indexOf(s, part, from)
+    if at < 0 { break }
+    out.push(s.slice(from, at))
+    out.push(replacement(s, part, at, with))
+    from = at + part.len()
+  }
+  out.push(s.slice(from, s.len()))
+  return out.join("")
+}
+fn replacement(s: str, part: str, at: num, with: any): str {
+  if typeOf(with) != "string" { return string(call(with, most(with), part, at, s, nil)) }
+  if !with.has("$") { return with }
+  var out = []
+  var i = 0
+  while i < with.len() {
+    var c = with[i]
+    var d = i + 1 < with.len() ? with[i + 1] : ""
+    if c == "$" && d == "$" { out.push("$") i += 2 }
+    else if c == "$" && d == "&" { out.push(part) i += 2 }
+    else if c == "$" && d == "`" { out.push(s.slice(0, at)) i += 2 }
+    else if c == "$" && d == "'" { out.push(s.slice(at + part.len(), s.len())) i += 2 }
+    else { out.push(c) i += 1 }
+  }
+  return out.join("")
+}
+
+// JS a.localeCompare(b), by bytes: -1, 0 or 1.
+pub fn localeCompare(a: str, b: str): num ! { return a < b ? -1 : a > b ? 1 : 0 }
+
+// ---- objects
+
+// JS Object.keys(m) of a map (a list: its indexes, as text).
+pub fn keys(m: any): list ! {
+  if typeOf(m) == "list" {
+    var out = []
+    for i in 0..len(m) { out.push(str(i)) }
+    return out
+  }
+  return m.keys()
+}
+
+// JS Object.values(m) of a map (a list: a copy).
+pub fn values(m: any): list ! { return typeOf(m) == "list" ? m.slice(0, len(m)) : m.values() }
+
+// JS Object.assign(target, ...sources): each source map's keys set on target; target.
+pub fn assign(target: map, ...sources): map ! {
+  for src in sources { if src != nil { for k in src.keys() { target[k] = src[k] } } }
+  return target
+}
+
+// JS Object.fromEntries(pairs): a map of [key, value] pairs.
+pub fn fromEntries(pairs: list): map ! {
+  var m = {}
+  for p in pairs { m[p[0]] = p[1] }
+  return m
+}
+
+// JS Object.hasOwn(m, k) / k in m, for a map.
+pub fn hasOwn(m: map, k: any): bool ! { return m.has(k) }
+
+// ---- numbers
+
+// JS Number.isInteger(x).
+pub fn isInteger(x: any): bool ! { return typeOf(x) == "number" && x == floor(x) && x != inf && x != -inf }
+// JS Number.isSafeInteger(x).
+pub fn isSafeInteger(x: any): bool ! { return isInteger(x) && x <= 9007199254740991 && x >= -9007199254740991 }
+// JS Number.isFinite(x).
+pub fn isFinite(x: any): bool ! { return typeOf(x) == "number" && x == x && x != inf && x != -inf }
+// JS Number.isNaN(x).
+pub fn isNaN(x: any): bool ! { return typeOf(x) == "number" && x != x }
+
+// JS parseFloat(s): the number s starts with (after spaces), NaN if none.
+pub fn parseFloat(s: any): num ! {
+  var t = trimStart(string(s))
+  var n = t.len()
+  var i = 0
+  var sign = ""
+  if i < n && (t[i] == "-" || t[i] == "+") { sign = t[i] i += 1 }
+  if t.slice(i, i + 8) == "Infinity" { return sign == "-" ? -inf : inf }
+  var a = i
+  while i < n && t.byte(i) >= 48 && t.byte(i) <= 57 { i += 1 }
+  var whole = t.slice(a, i)
+  var frac = ""
+  if i < n && t[i] == "." {
+    i += 1
+    a = i
+    while i < n && t.byte(i) >= 48 && t.byte(i) <= 57 { i += 1 }
+    frac = t.slice(a, i)
+  }
+  if whole == "" && frac == "" { return inf - inf }
+  var exp = ""
+  if i < n && (t[i] == "e" || t[i] == "E") {
+    var j = i + 1
+    if j < n && (t[j] == "-" || t[j] == "+") { j += 1 }
+    var k = j
+    while k < n && t.byte(k) >= 48 && t.byte(k) <= 57 { k += 1 }
+    if k > j { exp = "e" + t.slice(i + 1, k) }
+  }
+  return parseNum(sign + (whole == "" ? "0" : whole) + "." + (frac == "" ? "0" : frac) + exp) ?? inf - inf
+}
+
+// JS parseInt(s, radix): the whole number s starts with (after spaces) in radix 2..36 (default 10, or 16 after
+// 0x), NaN if none.
+pub fn parseInt(s: any, radix?: num): num ! {
+  var t = trim(string(s))
+  var i = 0
+  var sign = 1
+  if i < t.len() && (t[i] == "-" || t[i] == "+") { if t[i] == "-" { sign = -1 } i += 1 }
+  var r = radix == nil ? 0 : toInt32(radix)
+  if r != 0 && (r < 2 || r > 36) { return inf - inf }
+  if (r == 0 || r == 16) && (t.slice(i, i + 2) == "0x" || t.slice(i, i + 2) == "0X") { i += 2 r = 16 }
+  if r == 0 { r = 10 }
+  var v = 0
+  var start = i
+  while i < t.len() {
+    var d = digit(t.byte(i))
+    if d >= r { break }
+    v = v * r + d
+    i += 1
+  }
+  return i == start ? inf - inf : sign * v
+}
+fn digit(c: num): num ! {
+  if c >= 48 && c <= 57 { return c - 48 }
+  if c >= 97 && c <= 122 { return c - 87 }
+  if c >= 65 && c <= 90 { return c - 55 }
+  return 99
+}
+
+// JS n.toFixed(d): n with d (0..100) digits after the point, rounded half up from its exact value as JS does;
+// at 1e21 and past, its numberText.
+pub fn toFixed(n: num, d?: num): str {
+  var k = int(d ?? 0)
+  if k < 0 || k > 100 { throw RangeError("toFixed() digits argument must be between 0 and 100") }
+  if n != n { return "NaN" }
+  if n >= 1e21 || n <= -1e21 { return numberText(n) }
+  var neg = n < 0
+  var a = neg ? -n : n
+  var s = "{a:.120f}"
+  var dot = s.find(".")
+  var digits = s.slice(0, dot) + s.slice(dot + 1, dot + 1 + k)
+  var up = s.byte(dot + 1 + k) >= 53
+  var cs = []
+  for i in 0..digits.len() { cs.push(digits.byte(i) - 48) }
+  var i = len(cs) - 1
+  while up && i >= 0 {
+    if cs[i] == 9 { cs[i] = 0 i -= 1 } else { cs[i] += 1 up = false }
+  }
+  var out = []
+  if up { out.push("1") }
+  for c in cs { out.push(char(48 + c)) }
+  var whole = out.join("")
+  var w = whole.len() - k
+  var r = k == 0 ? whole : whole.slice(0, w) + "." + whole.slice(w, whole.len())
+  return neg ? "-" + r : r
+}
+
+// JS n.toString(radix): numberText(n) in radix 10, else n in radix 2..36 (a fraction to 52 digits).
+pub fn toString(n: num, radix?: num): str {
+  var r = radix ?? 10
+  if r == 10 { return numberText(n) }
+  if r < 2 || r > 36 || r != int(r) { throw RangeError("toString() radix must be between 2 and 36") }
+  if n != n || n == inf || n == -inf { return numberText(n) }
+  var neg = n < 0
+  var a = neg ? -n : n
+  var w = floor(a)
+  var f = a - w
+  var ds = "0123456789abcdefghijklmnopqrstuvwxyz"
+  var out = []
+  if w == 0 { out.push("0") }
+  while w > 0 { out.push(ds[int(w % r)]) w = floor(w / r) }
+  reverse(out)
+  if f > 0 {
+    out.push(".")
+    var k = 0
+    while f > 0 && k < 52 { f *= r var dg = floor(f) out.push(ds[int(dg)]) f -= dg k += 1 }
+  }
+  return (neg ? "-" : "") + out.join("")
+}
+
+// ---- Math (the functions that differ from fut's and std/math's)
+
+// JS Math.round(x): to the nearest whole number, halves up (-2.5 -> -2).
+pub fn round(x: num): num ! {
+  var r = floor(x)
+  return x - r >= 0.5 ? r + 1 : r
+}
+
+// JS Math.max(...xs): -Infinity for none, NaN if any is.
+pub fn max(...xs): num ! {
+  var m = -inf
+  for x in xs { if x != x { return x } if x > m { m = x } }
+  return m
+}
+
+// JS Math.min(...xs): Infinity for none, NaN if any is.
+pub fn min(...xs): num ! {
+  var m = inf
+  for x in xs { if x != x { return x } if x < m { m = x } }
+  return m
+}
+
+// ---- JSON
+
+// JS JSON.stringify(v, replacer, indent): nil (undefined) for nil, a function or a class at the top; in a map such
+// entries are left out, in a list they are null. NaN and infinities are null. An instance gives its toJSON() if it
+// has one, else its fields can't be listed: a TypeError. replacer: a list of the keys to keep, or f(key, value)
+// giving the value to write. indent: a number of spaces (up to 10) or a str (its first 10 bytes).
+pub fn stringify(v: any, replacer?: any, indent?: any): any {
+  var gap = ""
+  if typeOf(indent) == "number" { gap = strings.repeat(" ", min(10, max(0, int(indent)))) }
+  else if typeOf(indent) == "string" { gap = indent.slice(0, 10) }
+  var keep = typeOf(replacer) == "list" ? replacer : nil
+  var f = typeOf(replacer) == "function" ? replacer : nil
+  var out = []
+  if f != nil { v = f("", v) }
+  if !writes(v) { return nil }
+  jsonOf(out, v, f, keep, gap, "")
+  return out.join("")
+}
+fn writes(v: any): bool ! {
+  var t = typeOf(v)
+  return t != "nil" && t != "function" && t != "class"
+}
+fn jsonOf(out: list, v: any, f: any, keep: any, gap: str, at: str) {
+  var t = typeOf(v)
+  if t == "number" { out.push(v != v || v == inf || v == -inf ? "null" : numberText(v)) return }
+  if t == "string" { out.push(quote(v)) return }
+  if t == "bool" { out.push(v ? "true" : "false") return }
+  if t == "nil" || t == "function" || t == "class" { out.push("null") return }
+  if t == "instance" {
+    var j = nil
+    try { j = v.toJSON() } catch e { throw TypeError("JSON.stringify: an instance's fields can't be listed (give it a toJSON())") }
+    jsonOf(out, j, f, keep, gap, at)
+    return
+  }
+  var inner = at + gap
+  var nl = gap == "" ? "" : "\n"
+  if t == "list" {
+    if len(v) == 0 { out.push("[]") return }
+    out.push("[")
+    for i in 0..len(v) {
+      if i > 0 { out.push(",") }
+      out.push(nl + inner)
+      var x = f == nil ? v[i] : f(str(i), v[i])
+      jsonOf(out, x, f, keep, gap, inner)
+    }
+    out.push(nl + at + "]")
+    return
+  }
+  if t != "map" { throw TypeError("JSON.stringify: can't write a {t}") }
+  var first = true
+  out.push("\{")
+  for k in keep ?? v.keys() {
+    if !v.has(k) { continue }
+    var x = f == nil ? v[k] : f(string(k), v[k])
+    if !writes(x) { continue }
+    if !first { out.push(",") }
+    first = false
+    out.push(nl + inner + quote(string(k)) + (gap == "" ? ":" : ": "))
+    jsonOf(out, x, f, keep, gap, inner)
+  }
+  out.push(first ? "\}" : nl + at + "\}")
+}
+fn quote(s: str): str ! {
+  var ok = true
+  for i in 0..s.len() { var c = s.byte(i) if c < 32 || c == 34 || c == 92 { ok = false break } }
+  if ok { return "\"" + s + "\"" }
+  var out = ["\""]
+  for i in 0..s.len() {
+    var c = s.byte(i)
+    if c == 34 { out.push("\\\"") }
+    else if c == 92 { out.push("\\\\") }
+    else if c == 10 { out.push("\\n") }
+    else if c == 13 { out.push("\\r") }
+    else if c == 9 { out.push("\\t") }
+    else if c == 8 { out.push("\\b") }
+    else if c == 12 { out.push("\\f") }
+    else if c < 32 { out.push("\\u00" + (c < 16 ? "0" : "") + toString(c, 16)) }
+    else { out.push(s[i]) }
+  }
+  out.push("\"")
+  return out.join("")
+}
+
+// JS JSON.parse(s, reviver): bad text throws a SyntaxError; reviver(key, value) gives each value (innermost first;
+// nil leaves a map's key out).
+pub fn parse(s: str, reviver?: fn): any {
+  var v = nil
+  try { v = parseJson(s) } catch e { throw SyntaxError(e) }
+  if reviver == nil { return v }
+  return revive(v, "", reviver)
+}
+fn revive(v: any, key: str, f: fn): any {
+  var t = typeOf(v)
+  if t == "list" { for i in 0..len(v) { v[i] = revive(v[i], str(i), f) } }
+  if t == "map" {
+    for k in v.keys() {
+      var x = revive(v[k], k, f)
+      if x == nil { v.remove(k) } else { v[k] = x }
+    }
+  }
+  return f(key, v)
+}
+
+// ---- Map and Set
+
+var gone = ["gone"]  // a deleted entry's key, until the next compaction
+
+// JS's Map: any keys (a str and a number are different keys; lists, maps and instances by identity), in insertion
+// order, a deleted one's place left out. size is a field.
+pub class Map {
+  var at: map = {}     // key -> its index in ks and vs
+  var ks: list = []
+  var vs: list = []
+  var size: num = 0
+  fn init(pairs?: list) {
+    if pairs != nil { for p in pairs { self.set(p[0], p[1]) } }
+  }
+  fn get(k: any): any {
+    var i = self.at[k]
+    return i == nil ? nil : self.vs[i]
+  }
+  fn set(k: any, v: any): Map {
+    var i = self.at[k]
+    if i != nil { self.vs[i] = v return self }
+    self.at[k] = len(self.ks)
+    self.ks.push(k)
+    self.vs.push(v)
+    self.size += 1
+    return self
+  }
+  fn has(k: any): bool { return self.at.has(k) }
+  fn delete(k: any): bool {
+    var i = self.at[k]
+    if i == nil { return false }
+    self.at.remove(k)
+    self.ks[i] = gone
+    self.vs[i] = nil
+    self.size -= 1
+    if len(self.ks) > 8 && self.size * 2 < len(self.ks) { self.compact() }
+    return true
+  }
+  fn compact() {
+    var ks = []
+    var vs = []
+    for i in 0..len(self.ks) {
+      if self.ks[i] != gone { self.at[self.ks[i]] = len(ks) ks.push(self.ks[i]) vs.push(self.vs[i]) }
+    }
+    self.ks = ks
+    self.vs = vs
+  }
+  fn clear() { self.at = {} self.ks = [] self.vs = [] self.size = 0 }
+  fn keys(): list {
+    var out = []
+    for k in self.ks { if k != gone { out.push(k) } }
+    return out
+  }
+  fn values(): list {
+    var out = []
+    for i in 0..len(self.ks) { if self.ks[i] != gone { out.push(self.vs[i]) } }
+    return out
+  }
+  fn entries(): list {
+    var out = []
+    for i in 0..len(self.ks) { if self.ks[i] != gone { out.push([self.ks[i], self.vs[i]]) } }
+    return out
+  }
+  // f(value, key, map) for each entry, including ones set during the walk (as JS)
+  fn forEach(f: fn) {
+    var k = most(f)
+    var i = 0
+    while i < len(self.ks) {
+      if self.ks[i] != gone { call(f, k, self.vs[i], self.ks[i], self, nil) }
+      i += 1
+    }
+  }
+}
+
+// JS's Set: values in insertion order, each once (lists, maps and instances by identity). size is a field.
+pub class Set {
+  var m: any = nil
+  var size: num = 0
+  fn init(items?: list) {
+    self.m = Map()
+    if items != nil { for x in items { self.add(x) } }
+  }
+  fn add(x: any): Set {
+    self.m.set(x, x)
+    self.size = self.m.size
+    return self
+  }
+  fn has(x: any): bool { return self.m.has(x) }
+  fn delete(x: any): bool {
+    var had = self.m.delete(x)
+    self.size = self.m.size
+    return had
+  }
+  fn clear() { self.m.clear() self.size = 0 }
+  fn values(): list { return self.m.keys() }
+  fn keys(): list { return self.m.keys() }
+  fn entries(): list { return self.m.entries() }
+  fn forEach(f: fn) {
+    var k = most(f)
+    self.m.forEach(fn(v) { call(f, k, v, v, self, nil) })
+  }
+}
