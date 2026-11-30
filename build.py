@@ -1405,6 +1405,24 @@ def runner_bundle(exe):
         return ok, f"{b!r}\n{r!r}\n{has}\n{other!r}"
 
 
+def runner_stress(exe):
+    """FUT_DEOPT_STRESS: tests/opt_*.fut, every function optimized after two calls, give the same output with one check
+    in three failing at random as well (Passes::stressGuards), which takes every resume point they have."""
+    if exe.suffix == ".wasm":
+        return True, "native only"
+    bad = []
+    for t in sorted((ROOT / "tests").glob("opt_*.fut")):
+        if t.with_suffix(".stderr").exists():
+            continue
+        want = re.findall(r"// expect: ?(.*)", t.read_text())
+        for seed in (1, 2):
+            r = subprocess.run([str(exe), str(t)], capture_output=True, text=True, timeout=120,
+                               env=dict(os.environ, FUT_DEOPT_STRESS=f"3,{seed}", FUT_HOT="2"))
+            if r.stdout.splitlines() != want or r.returncode != 0:
+                bad.append(f"{t.name} (seed {seed}): want {want}\n  got {r.stdout.splitlines()}\n  {r.stderr.strip()}")
+    return not bad, "\n  ".join(bad)
+
+
 def runner_publish(exe):
     """fut --publish: a chain of patches, which fut-run follows as the program runs. A new function, a reload() that
     moves the data, a compile error (skipped), a reload() that fails (its data back, its code kept), the publisher
@@ -1533,7 +1551,8 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("web/site.mjs: a page as a static site that runs from its own files", runner_site),
                 ("Cloudflare Workers: serve, libraries and test shards from patches", runner_worker),
                 ("fut bundle: a macOS app runs its program from a patch, on its own libraries", runner_bundle),
-                ("fut --publish: fut-run follows a chain of patches as its program runs", runner_publish)]
+                ("fut --publish: fut-run follows a chain of patches as its program runs", runner_publish),
+                ("FUT_DEOPT_STRESS: the optimizing tier's tests, one check in three failing at random", runner_stress)]
 
 
 def fuzz(exe, n=300, seed=None):

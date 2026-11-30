@@ -825,6 +825,21 @@ static V rt_fill(V l, V v, int64_t i, int64_t n) {
   }
   return l;
 }
+// FUT_DEOPT_STRESS=N[,seed]: 0 one time in N, at random, which fails the guard it precedes (Passes::stressGuards)
+static V rt_stress() {
+#if __wasm__
+  return 1;
+#else
+  static thread_local uint64_t n, s;
+  if (!n) {
+    const char* e = getenv("FUT_DEOPT_STRESS");
+    const char* c = e ? strchr(e, ',') : nullptr;
+    n = e ? std::max(1L, atol(e)) : 1, s = (c ? (uint64_t)atoll(c + 1) : 0) * 2654435761u + 0x9e3779b97f4a7c15u;
+  }
+  s ^= s << 13, s ^= s >> 7, s ^= s << 17;
+  return s % n != 0;
+#endif
+}
 static V rt_numchk(V v) { return isNum(v) ? v : (ERR("@operand expected a number, got %s", typeName(v)), v); }
 static void rt_poll();
 static void rt_stack() {  // wasm: the entry check also fails while a safepoint is wanted (gen_wasm.h)
@@ -1502,7 +1517,7 @@ void rtInit() {
                  (void*)rt_seti, (void*)rt_prep, (void*)rt_list, (void*)rt_iter, (void*)rt_numchk, (void*)rt_undef,
                  (void*)rt_map, (void*)rt_closure, (void*)rt_stale, (void*)rt_echo, nullptr, (void*)rt_yield, nullptr, (void*)rt_throw};
   h[H_PRINTARGS] = (void*)rt_printArgs;
-  h[H_FILL] = (void*)rt_fill;
+  h[H_FILL] = (void*)rt_fill, h[H_STRESS] = (void*)rt_stress;
   memcpy(vm->helpers, h, sizeof h);  // H_FFI and H_HOT: platformInit
   vm->helpers[H_FORMAT] = (void*)rt_format;
   identCode = callable<+[](V self) { return self; }>();

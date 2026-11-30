@@ -470,7 +470,11 @@ Each phase lands on its own and keeps every suite passing on native, wasm and de
    - Exit: leibniz and mandelbrot within 1.5x of C. nbody within 4x, which needs field speculation and hoisted
      class checks.
    - Test: a deopt-stress mode where a seeded random choice fails 1 guard in N, so that every resume point is
-     exercised by the specs and the fuzzer.
+     exercised by the specs and the fuzzer. Done (natively): `FUT_DEOPT_STRESS=N[,seed]` puts an `H_STRESS` call and
+     a branch on each check whose failure resumes the generic copy (kind, header, number, bits, bounds, entry, poll
+     and epoch checks; not a branch of the program's own), on the way it goes on, failing to the same resume point
+     (`Passes::stressGuards`). The suite runs `tests/opt_*.fut` so, with two seeds (`runner_stress`); the whole
+     suite (`FUT_HOT=2`, N from 2 to 50), ASan's, and both fuzzers passed under it, thousands of resumes a test.
 3. **Inlining with multi-frame deoptimization, and epoch invalidation (about 1k).**
    - Exit: nbody within 2x of C (`advance` inlines no calls, but `energy` calls `sqrt`). The hot-reload suite passes
      under `--opt-all`.

@@ -1212,6 +1212,35 @@ struct Passes {
     for (int v : f.blocks[b].code) if (f.ins[v].op == ir::PHI && f.fwd[v] < 0) out.push_back(v);
     return out;
   }
+  // FUT_DEOPT_STRESS=N (natively): each check that resumes the generic copy when it fails also fails one time in N, at
+  // random (H_STRESS on the way it goes on), so the specs and the fuzzer reach every resume point.
+  void stressGuards() {
+    size_t nb0 = f.blocks.size();
+    for (size_t b = 0; b < nb0; b++) {
+      if (!reachable[b] || f.blocks[b].generic || f.blocks[b].code.empty()) continue;
+      Ins& g = f.ins[f.blocks[b].code.back()];
+      int t = f.blocks[b].succ[0], fl = f.blocks[b].succ[1];
+      if (g.op != ir::BRANCH || fl < 0 || t < 0 || t == fl || !f.blocks[fl].generic || f.blocks[t].generic) continue;
+      switch (g.sub) {
+        case ir::C_ISNUM: case ir::C_NEBITS: case ir::C_HDR: case ir::C_NOTXN: case ir::C_KIND: case ir::C_INBOUNDS:
+        case ir::C_ENTRY: case ir::C_POLL: case ir::C_EPOCH: case ir::C_BOOL: case ir::C_WHOLE: case ir::C_ICMP: break;
+        default: continue;
+      }
+      int line = g.line;
+      int n = f.newBlock(true, true);
+      f.blocks[n].cold = f.blocks[n].generic = false, f.cur = n, f.line = line;
+      int h = f.add({.op = ir::HELPER, .sub = H_STRESS});
+      f.add({.op = ir::BRANCH, .sub = ir::C_NONZERO, .a = h});
+      f.blocks[b].succ[0] = n, f.blocks[n].preds = {(int)b}, f.blocks[n].succ[0] = t, f.blocks[n].succ[1] = fl;
+      for (int& p : f.blocks[t].preds) if (p == (int)b) { p = n; break; }
+      auto& fp = f.blocks[fl].preds;
+      int ie = int(std::find(fp.begin(), fp.end(), (int)b) - fp.begin());
+      fp.push_back(n);
+      for (int u : f.blocks[fl].code)
+        if (f.ins[u].op == ir::PHI && ie < (int)f.ins[u].args.size()) f.ins[u].args.push_back(f.ins[u].args[ie]);
+    }
+    reach();
+  }
   void split() {  // an edge from a branch into a block with phis gets a block of its own (the moves go there)
     for (int b = 0; b < (int)f.blocks.size(); b++) {
       if (f.blocks[b].succ[1] < 0) continue;
@@ -1314,6 +1343,7 @@ struct Passes {
     if (!::optSwitch("FUT_OPT_NOQUIET")) quietEpochs();
     if (carryEnds && !::optSwitch("FUT_OPT_NOPUSHEND")) pushEnds();
     if (numSlots && !::optSwitch("FUT_OPT_NOBATCH")) types(true), batchChecks();
+    if (::optSwitch("FUT_DEOPT_STRESS")) reach(), stressGuards();
     split(), layout(), types(true);
   }
 };
