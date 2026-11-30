@@ -978,6 +978,17 @@ test "meshlets: culled on the GPU as on the CPU, drawn by drawIndirect as the wh
   var theirs = []
   for i in 0..kept { mine.push(cpu.drawn[i]) theirs.push(gl[i]) }
   expect gd[0] == cpu.draw[0] && gd[1] == 1 && lists.sort(mine) == lists.sort(theirs)
+  // and on a device without subgroups (its subgroups workgroup memory's): the same triangles kept
+  var pmg = plain.group({meshlets: plain.storage(m.meshlets), vertices: plain.storage(m.vertices), triangles: plain.storage(m.triangles), bounds: plain.storage(m.bounds)})
+  var pdraw = plain.storage(u32s([0, 1, 0, 0]))
+  var pdrawn = plain.zeros(4 * n)
+  var pculling = plain.compute({entry: mesh.cull, groups: [pmg, plain.group({draw: pdraw, drawn: pdrawn})]})
+  pculling.immediates = view
+  plain.run(pculling, m.count)
+  var pl = pdrawn.read(u32s(n))
+  var plains = []
+  for i in 0..kept { plains.push(pl[i]) }
+  expect pdraw.read(u32s(4))[0] == cpu.draw[0] && lists.sort(plains) == lists.sort(mine)
   // the whole mesh, and what the cull left: the same frame
   var shape = g.group({positions: g.storage(positions)})
   var whole = g.render({vertex: wholeVs, fragment: litFs, groups: [shape, g.group({indices: g.storage(indices)})], depth: true})

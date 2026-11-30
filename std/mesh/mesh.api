@@ -1,4 +1,4 @@
-// The public interface of package mesh 0.3.0 (mesh.fut), written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of package mesh 0.4.0 (mesh.fut), written by `fut api`. `fut test` fails while it is out of date.
 
 // whether every triangle of meshlet i faces away from eye (its corners clockwise seen from there), by its cone: never
 // true of a meshlet whose normals spread past a half sphere
@@ -25,6 +25,12 @@ pub gpu fn drawn(m: Meshlets, d: Drawn, i: u32): Corner
 
 // whether a sphere may be seen through clip (its planes, Gribb and Hartmann's, z from 0 to w as WebGPU's)
 pub gpu fn inView(clip: mat4x4f, s: vec4f): bool
+
+// meshlet i's first triangles (all of them, or 0 for one culled) onto o.drawn, its vertices onto the draw's count. A
+// cull's every invocation calls it once, with no return before (uniform control flow, as for its subgroup operations):
+// each subgroup's places are taken at once, by one atomic add (subgroups where the device has them, else workgroup
+// memory's), each meshlet's after those before it in its subgroup
+pub gpu fn keep(o: Culled, i: u32, triangles: u32)
 
 // a meshlet's place in the words
 pub type Meshlet = {vertexOffset: u32, triangleOffset: u32, vertexCount: u32, triangleCount: u32}

@@ -83,12 +83,25 @@ pub gpu fn visible(m: Meshlets, i: u32, v: View): bool {
 }
 // each meshlet (an invocation each) that may be seen: its triangles onto o.drawn, its vertices onto the draw's count
 pub gpu compute(64) fn cull(c: ComputeIn, m: Meshlets, o: Culled, v: immediate<View>) {
-  if c.x >= m.meshlets.len() / 4 { return }
-  var tc = m.meshlets[4 * c.x + 3]
-  if tc == 0 || !visible(m, c.x, v) { return }
-  var at = o.draw[0].add(3 * tc) / 3
-  for t in 0..tc {
-    if at + t < o.drawn.len() { o.drawn[at + t] = (c.x << 8) | t }
+  var tc: u32 = 0
+  if c.x < m.meshlets.len() / 4 {
+    tc = m.meshlets[4 * c.x + 3]
+    if tc > 0 && !visible(m, c.x, v) { tc = 0 }
+  }
+  keep(o, c.x, tc)
+}
+// meshlet i's first triangles (all of them, or 0 for one culled) onto o.drawn, its vertices onto the draw's count. A
+// cull's every invocation calls it once, with no return before (uniform control flow, as for its subgroup operations):
+// each subgroup's places are taken at once, by one atomic add (subgroups where the device has them, else workgroup
+// memory's), each meshlet's after those before it in its subgroup
+pub gpu fn keep(o: Culled, i: u32, triangles: u32) {
+  var before = subgroupExclusiveAdd(triangles)
+  var all = subgroupAdd(triangles)
+  var first: u32 = 0
+  if subgroupElect() && all > 0 { first = o.draw[0].add(3 * all) / 3 }
+  var at = subgroupBroadcastFirst(first) + before
+  for t in 0..triangles {
+    if at + t < o.drawn.len() { o.drawn[at + t] = (i << 8) | t }
   }
 }
 // vertex i (a vertex fn's index) of a draw of what cull left
