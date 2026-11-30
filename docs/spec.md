@@ -79,6 +79,7 @@ fetch(url)  fetch({url, method, headers, body, timeout, idleTimeout}) -> {status
                          timeout: s for the whole request (default 60); idleTimeout: fail after s with no bytes moving
                          (a server that answers only when done is idle while it works); native: TCP keepalive drops dead peers
 execAll([cmd, ...])  fetchAll([req, ...])   run at once, results in order
+spawn fetch(req)  (also fetchAll, exec, execAll, sleep) -> a task: the call on a thread of its own (see Isolates)
                          time/json/parseJson/fetch/fetchAll/args/listDir also in wasm; the other host builtins are native only
 l.push(v) -> l   l.pop() -> v   l.len()   l.slice(a, b)   l.join(sep) -> str
 m.has(k)   m.remove(k) -> v   m.keys()   m.values()   m.len()
@@ -217,10 +218,15 @@ expect fb.send(1) == 1 && fb.send(2) == 3 && !fb.done()  // send(v): v is yield'
 ```
 var t = spawn f(a, b)          // f (name, field or lambda) in a new isolate: own heap, copy of the globals
 t.join() -> f's result         // re-raises f's error; t.done() -> bool
+t.cancel()                     // stop it: join() then raises [cancelled]; an isolate raises at its next poll or wait
+waitAny([t1, t2], s) -> t | nil  // the first done (earliest in the list); nil after s seconds (0 looks, nil: no limit)
+var r = spawn fetch(req)       // a host builtin (fetch fetchAll exec execAll sleep): runs on a thread, no isolate
 var c = channel(8)             // capacity required; channel(0): send waits for a receiver
 c.send(v)  c.recv()  c.tryRecv() -> v | nil  c.close()  for v in c { }   // values are copied (sharing, cycles kept)
 ```
-No shared objects. All waiting on each other: a deadlock error naming each wait. `send` in `atomic` waits for the
+No shared objects. All waiting on each other: a deadlock error naming each wait (a wait on a background call, or one
+with a time limit, ends by itself, so it doesn't count). The program doesn't wait for background calls. Seeded,
+replayed or in wasm, a background call is made at `spawn`, and a time limit ends when nothing else can run. `send` in `atomic` waits for the
 commit; `recv`/`join`/`spawn` there raise. Unjoined failures fail the program. Pool of `cores()` threads (`--threads n`); `fut test`
 (and `--seed n`) runs them on one thread, interleaved by the seed (default 1): same seed, same run. Under `-w` a reload
 stops all isolates, then each runs the new top level and `reload()`; all commit or all roll back. Wasm: fut.wasm has one

@@ -2,6 +2,8 @@
 //   fetch(req)        HTTP: req is a url or {url, method, headers, body, timeout, idleTimeout}; -> {status, body,
 //                     headers}, or {status: 0, error} when nothing came back (a failed request doesn't throw)
 //   fetchAll(reqs)    the requests at once (one thread each); -> their results, in order
+// `spawn fetch(req)` (and fetchAll, exec, execAll, sleep) runs the call on a thread of its own: bgJob makes its
+// BgJob (isolate.cpp runs it; docs/isolates.md, "Background calls").
 //   exec(cmd)         a process: cmd is [argv...] or {cmd: [argv...], cwd, input, timeout}; -> {code, out, err, timedOut}
 //   execAll(cmds)     the processes at once; -> their results, in order
 //   readFile(path)    its text, or nil if there's no such file;  writeFile(path, text) makes the directories it needs
@@ -15,11 +17,12 @@
 #include <netinet/tcp.h>
 #include <spawn.h>
 #include <sys/stat.h>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 #include <unistd.h>
 
 extern char** environ;
-int reap(int pid, std::vector<std::pair<int, std::string*>> pipes, double timeout, bool& timedOut);
 
 namespace {
 std::string strArg(V v, const char* fn, const char* what) { return std::string(strViewArg(v, fn, what)); }
@@ -53,12 +56,13 @@ size_t onHeader(char* p, size_t n, size_t k, void* s) {
 // is ready looks idle meanwhile (that is what the option measures: pick a limit above its think time, or stream).
 // CURLOPT_LOW_SPEED_LIMIT/TIME measures much the same, but averages the speed over a few seconds and takes whole
 // seconds.
-struct Idle { Res* r; double limit; bool hit = false; };
+struct Idle { Res* r; double limit; bool hit = false; const std::atomic<bool>* cancel = nullptr; };
 int onProgress(void* p, curl_off_t, curl_off_t, curl_off_t, curl_off_t ulnow) {
   Idle& i = *(Idle*)p;
+  if (i.cancel && i.cancel->load()) return 1;
   double t = now();
   if (ulnow != i.r->up) i.r->up = ulnow, i.r->last = t;
-  return t - i.r->last > i.limit ? (i.hit = true, 1) : 0;
+  return i.limit > 0 && t - i.r->last > i.limit ? (i.hit = true, 1) : 0;
 }
 // Dead peers (a host gone, a NAT entry dropped): TCP keepalive on every connection. The peer's kernel answers the
 // probes however long its server takes, so this never cuts off a slow answer, only a connection nobody holds: idle
@@ -71,19 +75,28 @@ int onSocket(void*, curl_socket_t fd, curlsocktype) {
 #endif
   return CURL_SOCKOPT_OK;
 }
-void perform(const FetchRequest& q, Res& r) {  // on any thread: reads the calling isolate's request while it waits
+// A request with its own copies of the strings: a thread can make it after the fut values are gone.
+struct Req {
+  std::string url, method, body;
+  bool hasBody = false;
+  std::vector<std::pair<std::string, std::string>> headers;
+  double timeout = 60, idleTimeout = 0;
+};
+Req own(const FetchRequest& q) {
+  Req r{std::string(q.url), std::string(q.method), std::string(q.body), q.body.data() != nullptr, {}, q.timeout, q.idleTimeout};
+  if (q.headers) for (const auto& [k, v] : q.headers->e) r.headers.push_back({std::string(as<Str>(k)->sv()), std::string(as<Str>(v)->sv())});
+  return r;
+}
+Req ownRequest(V v, const char* fn) { return own(fetchRequest(v, fn)); }
+void perform(const Req& q, Res& r, const std::atomic<bool>* cancel = nullptr) {  // on any thread
   CURL* c = curl_easy_init();
   if (!c) return void(r.error = "could not start a request");
   curl_slist* hs = nullptr;
-  if (q.headers) for (const auto& [k, v] : q.headers->e) {
-    std::string h = std::string(as<Str>(k)->sv()) + ": ";
-    h += as<Str>(v)->sv();
-    hs = curl_slist_append(hs, h.c_str());
-  }
+  for (const auto& [k, v] : q.headers) hs = curl_slist_append(hs, (k + ": " + v).c_str());
   char err[CURL_ERROR_SIZE] = {0};
-  curl_easy_setopt(c, CURLOPT_URL, q.url.data());
-  curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, q.method.data());
-  if (q.body.data()) curl_easy_setopt(c, CURLOPT_POSTFIELDS, q.body.data()), curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)q.body.size());
+  curl_easy_setopt(c, CURLOPT_URL, q.url.c_str());
+  curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, q.method.c_str());
+  if (q.hasBody) curl_easy_setopt(c, CURLOPT_POSTFIELDS, q.body.data()), curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)q.body.size());
   if (q.method == "HEAD") curl_easy_setopt(c, CURLOPT_NOBODY, 1L);
   curl_easy_setopt(c, CURLOPT_HTTPHEADER, hs);
   curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, onBody), curl_easy_setopt(c, CURLOPT_WRITEDATA, &r);
@@ -93,14 +106,15 @@ void perform(const FetchRequest& q, Res& r) {  // on any thread: reads the calli
   curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
   curl_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L), curl_easy_setopt(c, CURLOPT_TCP_KEEPIDLE, 30L), curl_easy_setopt(c, CURLOPT_TCP_KEEPINTVL, 10L);
   curl_easy_setopt(c, CURLOPT_SOCKOPTFUNCTION, onSocket);
-  Idle idle{&r, q.idleTimeout};
-  if (q.idleTimeout > 0) {
+  Idle idle{&r, q.idleTimeout, false, cancel};
+  if (q.idleTimeout > 0 || cancel) {
     curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, onProgress), curl_easy_setopt(c, CURLOPT_XFERINFODATA, &idle);
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
   }
   r.last = now();
   if (CURLcode rc = curl_easy_perform(c); rc != CURLE_OK) {
     if (idle.hit) snprintf(err, sizeof err, "idle timeout: no data for %g s (idleTimeout)", q.idleTimeout);
+    else if (cancel && cancel->load()) snprintf(err, sizeof err, "cancelled");
     r.error = err[0] ? err : curl_easy_strerror(rc), r.headers.clear();
   }
   else curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &r.status);
@@ -137,10 +151,10 @@ V batch(V list, const char* fn, Parse parse, Run run, Out out) {  // each at onc
 }
 V n_fetch(V req) {
   Res r;
-  perform(fetchRequest(req, "fetch"), r);
+  perform(ownRequest(req, "fetch"), r);
   return resultOf(r);
 }
-V n_fetchAll(V reqs) { return batch<FetchRequest, Res>(reqs, "fetchAll", fetchRequest, perform, resultOf); }
+V n_fetchAll(V reqs) { return batch<Req, Res>(reqs, "fetchAll", ownRequest, [](const Req& q, Res& r) { perform(q, r); }, resultOf); }
 
 // ---- exec ----
 struct Cmd { std::vector<std::string> argv; std::string cwd, input; double timeout = 600; bool hasInput = false; };
@@ -164,7 +178,7 @@ Cmd cmdOf(V v, const char* fn) {
   if (c.argv.empty()) ERR("@argument %s(): no cmd", fn);
   return c;
 }
-bool spawnOne(const Cmd& c, ProcResult& o, bool searchPath = true) {  // on any thread
+bool spawnOne(const Cmd& c, ProcResult& o, bool searchPath = true, const std::atomic<bool>* cancel = nullptr) {  // on any thread
   o.code = -1;
   std::string in = "/dev/null", tmp;
   if (c.hasInput) {
@@ -201,7 +215,7 @@ bool spawnOne(const Cmd& c, ProcResult& o, bool searchPath = true) {  // on any 
   if (rc) {
     close(po[0]), close(pe[0]), o.code = 127, o.err = "could not start '" + c.argv[0] + "': " + strerror(rc);
   } else {
-    int st = reap(pid, {{po[0], &o.out}, {pe[0], &o.err}}, c.timeout, o.timedOut);
+    int st = reap(pid, {{po[0], &o.out}, {pe[0], &o.err}}, c.timeout, o.timedOut, cancel);
     o.code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
   }
   if (!tmp.empty()) unlink(tmp.c_str());
@@ -217,6 +231,83 @@ V outOf(const ProcResult& o) {
 }
 V n_exec(V cmd) { ProcResult o; spawnOne(cmdOf(cmd, "exec"), o); return outOf(o); }
 V n_execAll(V cmds) { return batch<Cmd, ProcResult>(cmds, "execAll", cmdOf, [](const Cmd& c, ProcResult& o) { spawnOne(c, o); }, outOf); }
+
+// ---- background calls: the work of `spawn fetch(...)` and the rest, on a thread of its own (isolate.cpp) ----
+// Arguments are checked and copied when the job is made; work() touches no fut value; result() runs on the joiner.
+template <class Q> void each(std::vector<Q>& qs, auto run) {  // each at once, on threads of their own
+  if (qs.size() == 1) return run(0);
+  std::vector<std::thread> ts;
+  for (size_t i = 0; i < qs.size(); i++) ts.emplace_back([&, i] { run(i); });
+  for (auto& t : ts) t.join();
+}
+struct FetchJob : BgJob {
+  std::vector<Req> qs;
+  std::vector<Res> rs;
+  bool all = false;
+  void work() override { rs.resize(qs.size()), each(qs, [&](size_t i) { perform(qs[i], rs[i], &cancel); }); }
+  V result() override {
+    if (!all) return resultOf(rs[0]);
+    List* l = make<List>();
+    volatile V keep = box(l);
+    (void)keep;
+    for (auto& r : rs) { V x = resultOf(r); l->v().push_back(x); }
+    return box(l);
+  }
+};
+struct ExecJob : BgJob {
+  std::vector<Cmd> cs;
+  std::vector<ProcResult> rs;
+  bool all = false;
+  void work() override { rs.resize(cs.size()), each(cs, [&](size_t i) { spawnOne(cs[i], rs[i], true, &cancel); }); }
+  V result() override {
+    if (!all) return outOf(rs[0]);
+    List* l = make<List>();
+    volatile V keep = box(l);
+    (void)keep;
+    for (auto& r : rs) { V x = outOf(r); l->v().push_back(x); }
+    return box(l);
+  }
+};
+struct SleepJob : BgJob {
+  double secs = 0;
+  std::mutex mu;
+  std::condition_variable cv;
+  void work() override {
+    std::unique_lock<std::mutex> l(mu);
+    cv.wait_for(l, std::chrono::duration<double>(secs), [&] { return cancel.load(); });
+  }
+  void stop() override { std::lock_guard<std::mutex> l(mu); cv.notify_all(); }
+  V result() override { return NIL; }
+};
+template <class Q, class Parse> void listArg(V v, const char* fn, std::vector<Q>& out, Parse parse) {
+  if (!is(v, K::List)) ERR("@argument %s() expects a list, got %s", fn, typeName(v));
+  for (V x : as<List>(v)->v()) out.push_back(parse(x, fn));
+}
+}  // namespace
+BgJob* bgJob(const std::string& name, const V* args) {
+  if (name == "fetch" || name == "fetchAll") {
+    auto j = std::make_unique<FetchJob>();
+    j->all = name == "fetchAll";
+    if (j->all) listArg(args[0], "fetchAll", j->qs, ownRequest);
+    else j->qs.push_back(ownRequest(args[0], "fetch"));
+    return j.release();
+  }
+  if (name == "exec" || name == "execAll") {
+    auto j = std::make_unique<ExecJob>();
+    j->all = name == "execAll";
+    if (j->all) listArg(args[0], "execAll", j->cs, cmdOf);
+    else j->cs.push_back(cmdOf(args[0], "exec"));
+    return j.release();
+  }
+  if (name == "sleep") {
+    if (!isNum(args[0])) ERR("@argument sleep() expects a number");
+    auto j = new SleepJob;
+    j->secs = num(args[0]) > 0 ? num(args[0]) : 0;
+    return j;
+  }
+  return nullptr;
+}
+namespace {
 
 // ---- files, environment ----
 V n_readFile(V path) {

@@ -107,3 +107,4 @@ bool replayStart(const char* path, bool record) {
   return true;
 }
 #endif
+bool replayActive() { return recording || replaying; }

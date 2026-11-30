@@ -694,6 +694,7 @@ void isolateRoot();          // this thread runs a program (main, a test run, on
 std::string isolatesFinish(bool failed);  // the root's program ended: wait for the isolates it started (stopping them
                                           // if it failed); what went wrong among them (a deadlock, an unjoined failure)
 void isolatesMark(void (*mark)(V));
+bool isolateCancelled();     // ... because its task was cancelled (t.cancel())
 bool isolateStopped();       // this isolate was asked to stop (rt_poll raises)
 void isolateYield();         // rt_poll: its turn on a pool thread is up (vm->poll bit 8), so others may run
 void isolatePoint();         // a seeded program may switch isolates here (each channel operation, print)
@@ -747,7 +748,22 @@ void mapSet(Map*, V key, V v);
 std::string* outBase();  // where print() goes outside any `expect prints { }` capture (an isolate's workers print there)
 struct ProcResult { int code = 0; std::string out, err; bool timedOut = false; };
 // Run this fut executable with args, then file (or a temporary file holding *source); false if it could not start.
-int reap(int pid, std::vector<std::pair<int, std::string*>> pipes, double timeout, bool& timedOut);  // native only
+int reap(int pid, std::vector<std::pair<int, std::string*>> pipes, double timeout, bool& timedOut,
+         const std::atomic<bool>* cancel = nullptr);  // native only; cancel: kill the process once it's set
+// A background call (`spawn fetch(req)`: docs/isolates.md, "Background calls"): the builtin's work, on a thread of
+// its own. bgJob checks and copies the arguments (raising as the builtin would) and returns nullptr for a builtin
+// that has no background form (or in a build without threads: the call runs at spawn).
+struct BgJob {
+  std::atomic<bool> cancel{false};
+  virtual ~BgJob() = default;
+  virtual void work() = 0;  // on its thread: C++ data only, no fut values
+  virtual V result() = 0;   // on the joiner's isolate: what the builtin returns
+  virtual void stop() {}    // cancel was just set: end work() early if waiting would take long
+};
+BgJob* bgJob(const std::string& name, const V* args);
+bool replayActive();      // fut --record / --replay: background calls run at spawn, so the log has them in order
+// spawn of a builtin operation: true if a handler answered (out: its result); else checks the call is allowed here
+int effSpawnOp(Fn* f, V* args, int n, V* out, void* ra);
 bool runProcess(const std::vector<std::string>& args, const std::string& file, const std::string* source, double timeout, ProcResult&);
 void testsBegin(const TestRun&);
 void* testStart(const TestCase&);                         // the code to call, or null (pending or filtered out: reported)

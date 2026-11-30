@@ -532,3 +532,46 @@ Each phase lands on its own, with every suite passing natively, in wasm and unde
   incrementing one var 1.6 µs per increment, none lost; a read outside `atomic` 29 ns.
 - **Not yet.** Per-cell locks or a lock-free read path (one global lock serializes shared operations, though
   briefly); `retry`-style waiting until a var changes; shared vars in a `parallel for` (refused: timing-dependent).
+
+## Background calls: `spawn` of a host builtin, `cancel`, `waitAny`
+
+A program that talks to the world often has several things outstanding at once: a long-poll, a timer, a second
+request. Before this, the ways to overlap them were `fetchAll`/`execAll` (all at once, then wait for all) and an
+isolate per call, which copies every global at `spawn` and can't copy a fiber that a global holds. Background calls
+use what fut already has, tasks, instead of a second kind of handle.
+
+```fut
+var t = spawn fetch({url: u, timeout: 60})   // a host builtin: runs on a thread of its own, no isolate
+var s = spawn sleep(5)
+var first = waitAny([t, s], nil)             // the first of them done (the earliest in the list, if several)
+if first == t { print(t.join().status) } else { t.cancel() }
+waitAny([t], 0.5)                            // at most 0.5 s: the task, or nil if it isn't done by then
+```
+
+- **`spawn b(args)`, b a host builtin that waits on the world** (`fetch fetchAll exec execAll sleep`): its
+  arguments are checked and copied at `spawn` (a bad one raises there, as a direct call would), the call runs on a
+  thread of its own, and the task's result is what `b` returns. A handler for b (`handle { } with fetch(r) { }`)
+  answers it at `spawn`, and the task is done already. No isolate, no copied globals, so it
+  works wherever `b(args)` itself would, a fiber included. Effects: `spawn` and b's own. Other builtins still
+  raise [spawn]: they're quick, or they work on the caller's heap.
+- **`t.join()` and `t.done()`** as for an isolate's task. A task handle can be sent to another isolate and joined
+  there.
+- **`t.cancel()`** asks the task to stop; `join()` then raises "cancelled" [cancelled], and `done()` is true.
+  `fetch` and `sleep` end at once, `exec` kills its process. An isolate's task raises "cancelled" in the isolate at
+  its next poll or wait; its program doesn't count that as a failure. Cancelling a finished task does nothing.
+- **`waitAny(tasks, s)`** waits until one of the tasks is done and returns it (the earliest in the list if several
+  are), or nil after `s` seconds (0 only looks). With `s` nil it waits as long as it takes: if every task in the
+  list is an isolate's and its whole program is waiting, that's a deadlock, as for `join`. An empty list is an
+  error: nothing could end the wait.
+- **Waits that end by themselves don't count toward a deadlock**: a `join` or `waitAny` on a background call, or
+  one with a time limit, ends whatever the other isolates do.
+- **The program doesn't wait for background calls.** When the root's program ends, one still running is dropped
+  (its thread stops with the process; a background `exec`'s process is left to finish on its own). A failed one nobody joined is not reported: a background call's failure is
+  its result (`{status: 0, error}`), or an error its joiner raises.
+- **Seeded runs** (`fut test`, `--seed n`) make a background call at `spawn`, so that the run stays the same every
+  time: the task is done before anything waits on it. A timed wait there ends when nothing else can run (time is
+  what passes while every isolate waits), not after `s` real seconds. `--record`/`--replay` also make the call at
+  `spawn`, so the log has it in order, and so do fut.wasm and fut-mt.wasm.
+
+The event loop JavaScript needs (std/js) is a loop over this: `spawn fetch(...)` for each request, then
+`waitAny(requests, untilNextTimer)`.

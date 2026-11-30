@@ -231,6 +231,26 @@ void* effPrep(Fn* f, V* w, uint64_t n) {
   memmove(w, w + 1, n * 8);
   return f->code;
 }
+// spawn b(args) of a builtin operation (isolate.cpp): a handler for b answers it now; else b must be allowed here,
+// and runs in the background (or at spawn).
+int effSpawnOp(Fn* f, V* args, int n, V* out, void* ra) {
+  int op = f->op;
+  OpInfo& o = ops[op];
+  V clo, rec;
+  if (findHandler(op, clo, rec)) {
+    if (!usable(rec, o.effect)) forbidden(o.name, o.effect, ra);
+    Fn* h = is(clo, K::Clo) ? as<Clo>(clo)->fn : is(clo, K::Fn) ? as<Fn>(clo) : nullptr;
+    if (!h || h->arity - is(clo, K::Clo) != n) rtError(ra, "@arity the handler for %s must take %d parameters", o.name.c_str(), n);
+    *out = callHandler(clo, rec, op, args, (uint64_t)n);
+    return 1;
+  }
+  if (!(vm->allowed & o.effect) || (o.effect == EFF_IO && txnAtomic())) forbidden(o.name, o.effect, ra);
+#if !__wasm__
+  if (enterNativeTest && (o.effect == EFF_IO || o.name == "sleep()")) enterNativeTest();
+#endif
+  if (traceOn && (o.effect & (EFF_IO | EFF_CLOCK | EFF_RANDOM))) traceImpure();
+  return 0;
+}
 V effYield(V v, bool* handled) {
   V clo, rec;
   *handled = false;

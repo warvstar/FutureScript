@@ -242,6 +242,8 @@ static V n_fetchAll(V reqs) {
   for (V v : as<List>(reqs)->v()) fetchRequest(v, "fetchAll");
   return fetchList(toJs(reqs), "fetchAll");
 }
+// Background calls (spawn fetch(...)): here the host makes the call at spawn (isolate.cpp runs it then).
+BgJob* bgJob(const std::string&, const V*) { return nullptr; }
 static V n_readFile(V path) {
   std::string s;
   return readFile(std::string(strViewArg(path, "readFile", "the path")), s) ? box(newStr(s)) : NIL;

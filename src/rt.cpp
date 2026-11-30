@@ -998,6 +998,7 @@ u32* ffiThunk(void* fn, const std::string& sig, char ret, int sym, const std::st
 }
 static void rt_poll() {
   // (atomic: another thread sets bits, the ticker for one)
+  if (isolateCancelled()) __atomic_store_n(&vm->poll, 0, __ATOMIC_RELAXED), ERR("@cancelled cancelled: this isolate's task was cancelled (t.cancel())");
   if (isolateStopped()) __atomic_store_n(&vm->poll, 0, __ATOMIC_RELAXED), ERR("@isolate stopped: the isolate that started this one ended with an error");
   u32 bits = __atomic_load_n(&vm->poll, __ATOMIC_RELAXED);
   if (bits & ~(8u | 128u)) __atomic_fetch_add(&pollEpoch, 1u, __ATOMIC_RELAXED);  // code may run here (see fut.h)

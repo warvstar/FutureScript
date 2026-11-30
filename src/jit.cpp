@@ -501,11 +501,13 @@ void jitPatchState(StateIO& io) {  // the code, as it is, and its tables
 }
 // ---------------- child processes: run(), isolated tests ----------------
 // Read the child's pipes until they all close, or kill it when the timeout passes; returns its wait status.
-int reap(int pid, std::vector<std::pair<int, std::string*>> pipes, double timeout, bool& timedOut) {
+int reap(int pid, std::vector<std::pair<int, std::string*>> pipes, double timeout, bool& timedOut, const std::atomic<bool>* cancel) {
   double end = now() + timeout;
   for (size_t open = pipes.size(); open;) {
     double left = end - now();
     if (left <= 0) { timedOut = true, kill(pid, SIGKILL); break; }
+    if (cancel && cancel->load()) { kill(pid, SIGKILL); break; }  // a cancelled background call (sys.cpp)
+    if (cancel && left > 0.05) left = 0.05;                       // so it looks again soon
     std::vector<pollfd> fds;
     for (auto& p : pipes) fds.push_back({p.first, POLLIN, 0});  // poll skips the closed ones (-1)
     if (poll(fds.data(), fds.size(), (int)(left * 1000) + 1) <= 0) continue;
