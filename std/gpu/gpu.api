@@ -33,6 +33,7 @@ pub class Gpu {
   var blankTex
   var clear = 0
   var draws
+  var f16 = false
   var frames = 0
   var h = 0
   var headless = false
@@ -42,6 +43,7 @@ pub class Gpu {
   var layouts
   var recording = false
   var shaders
+  var subgroups
   var tables = false
   var width = 0
   // the 1 x 1 opaque black texture in a table's empty slots, as the device's resource table's read

@@ -90,6 +90,7 @@ struct GpuCtx {  // what one translation (a gpu fn and what it uses, from its fi
     Struct st{name, {}};
     if (name == "VertexIn") st.fields = {{"index", U32}, {"instance", U32}};
     else if (name == "FragmentIn") st.fields = {{"coord", V4}, {"front", BOOL}};
+    else if (name == "SubgroupIn") st.fields = {{"id", U32}, {"size", U32}};
     else st.fields = {{"x", U32}, {"y", U32}, {"z", U32}, {"local", U32}};
     u.structs.push_back(std::move(st));
     return STRUCT + (int)u.structs.size() - 1;
@@ -193,7 +194,7 @@ struct Tr {
       fail(f, n + " has no type " + symName(ts));
     }
     if (at('?') || at('|')) fail(cur, "a gpu fn's types are num, u32, i32, bool, vectors, matrices and the file's structs (no ? or |)");
-    if (n == "atomic" && at('<') && !cur.nl) {  // atomic<u32>, atomic<i32>: a storage buffer's, set by its methods
+    if (n == "atomic" && at('<') && !cur.nl) {  // atomic<u32>, atomic<i32>: a storage buffer's or workgroup memory's, set by its methods
       next();
       Tok et = cur;
       int e = type();
@@ -402,7 +403,7 @@ struct Tr {
         scopes.back().push_back({s, e.t, true, sl});
         return sh.node(VAR, e.t, {e.x}, t.line, sl);
       }
-      if (ty >= 0 && sh.holdsAtomic(ty)) fail(vt, tyName(ty) + " holds atomics, which are a storage buffer's, never a local's");
+      if (ty >= 0 && sh.holdsAtomic(ty)) fail(vt, tyName(ty) + " holds atomics, which are a storage buffer's or workgroup memory's, never a local's");
       E e = value(ty);
       if (!exchanges.empty() && exchanges.back().first == e.x) exchanges.pop_back();
       bool typed = ty >= 0;
@@ -577,7 +578,8 @@ struct Tr {
     }
     if (at(T_ID) && cur.sym >= NKW && (peek().t == '(' || peek().t == '.')) {  // a gpu fn's call, its result (if any) unused
       E e = postfix();
-      if (sh.u.nodes[e.x].op == CALL || atomicCall(e.x)) return e.x;
+      const Node& c = sh.u.nodes[e.x];
+      if (c.op == CALL || atomicCall(e.x) || (c.op == BUILTIN && c.a == B_BARRIER)) return e.x;
     }
     fail(t, "a gpu fn's statements are var, assignment, a call, if, match, while, for, return, break and continue");
   }
@@ -699,7 +701,7 @@ struct Tr {
   E structLit(int ty) {
     const Struct st = sh.u.structs[ty - STRUCT];
     Tok t = cur;
-    if (sh.holdsAtomic(ty)) fail(t, st.name + " holds atomics, which are a storage buffer's: a gpu fn doesn't make one");
+    if (sh.holdsAtomic(ty)) fail(t, st.name + " holds atomics, which are a storage buffer's or workgroup memory's: a gpu fn doesn't make one");
     expect('{');
     std::vector<int> vals(st.fields.size(), -1);
     while (!accept('}')) {
@@ -976,7 +978,7 @@ struct Tr {
     if (m == 7) return {sh.node(BUILTIN, U32, xs, ln(), B_TLEVELS, 0, 0, "textureNumLevels"), U32};
     return {sh.node(BUILTIN, U32, xs, ln(), B_TSIZE, m - 5, 0, "textureDimensions"), U32};
   }
-  // a.name(...), an atomic's method: WGSL's atomicLoad, atomicAdd, ... on it, where it is (a storage buffer's)
+  // a.name(...), an atomic's method: WGSL's atomicLoad, atomicAdd, ... on it, where it is (a storage buffer's, or workgroup memory's)
   E atomicMethod(const E& a, const Tok& f, const std::string& n) {
     static const char* const names[] = {"load", "store", "add", "sub", "max", "min", "and", "or", "xor", "exchange", "compareExchange"};
     static const char* const wgsl[] = {"atomicLoad", "atomicStore", "atomicAdd", "atomicSub", "atomicMax", "atomicMin", "atomicAnd", "atomicOr", "atomicXor", "atomicExchange", "atomicCompareExchangeWeak"};
@@ -1005,6 +1007,34 @@ struct Tr {
     int x = sh.node(BUILTIN, ty, xs, ln(), B_ATOMIC, m, 0, wgsl[m]);
     if (m == A_COMPARE_EXCHANGE) exchanges.push_back({x, f});
     return {x, ty};
+  }
+  // subgroupAdd(x), ...: a subgroup's operation, across the invocations of a compute fn's subgroup that run it
+  E subgroup(const Tok& t, const std::string& n, std::vector<std::pair<E, Tok>>& a) {
+    static const char* const names[] = {"subgroupAdd", "subgroupMul", "subgroupMin", "subgroupMax", "subgroupAnd", "subgroupOr", "subgroupXor",
+                                        "subgroupExclusiveAdd", "subgroupInclusiveAdd", "subgroupExclusiveMul", "subgroupInclusiveMul", "subgroupAll",
+                                        "subgroupAny", "subgroupElect", "subgroupBroadcast", "subgroupBroadcastFirst", "subgroupShuffle",
+                                        "subgroupShuffleXor", "subgroupShuffleUp", "subgroupShuffleDown"};
+    int m = 0;
+    while (m < 20 && n != names[m]) m++;
+    if (m == 20) fail(t, n + " is not a subgroup's operation: subgroupAdd Mul Min Max And Or Xor, ExclusiveAdd InclusiveAdd ExclusiveMul InclusiveMul, All Any Elect, Broadcast BroadcastFirst, Shuffle ShuffleXor ShuffleUp ShuffleDown");
+    if (sh.stage == GPU_VERTEX || sh.stage == GPU_FRAGMENT)
+      fail(t, n + "() is a compute fn's here (the CPU runs a compute fn's subgroups together, and a fragment's quads alone): this is a gpu " + (sh.stage == GPU_VERTEX ? "vertex" : "fragment") + " fn");
+    arity(t, n, a.size(), m == S_ELECT ? 0 : m == S_BROADCAST || m >= S_SHUFFLE ? 2 : 1);
+    std::vector<int> xs;
+    int ty = BOOL;
+    if (m == S_ALL || m == S_ANY) {
+      if (a[0].first.t != BOOL) fail(a[0].second, n + "() takes a bool, got " + tyName(a[0].first.t));
+      xs.push_back(a[0].first.x);
+    } else if (m != S_ELECT) {
+      auto& [x, xt] = a[0];
+      bool bits = m == S_AND || m == S_OR || m == S_XOR;
+      ty = x.t == WHOLE ? (bits ? U32 : F32) : x.t;
+      if (bits ? !isInt(ty) : !(ty == F32 || isInt(ty) || isVec(ty)))
+        fail(xt, n + "() takes " + (bits ? "a u32 or an i32" : "a number or a vector") + ", got " + tyName(x.t));
+      xs.push_back(to(x, ty, xt));
+      if (a.size() > 1) num(a[1].first, a[1].second), xs.push_back(to(a[1].first, U32, a[1].second));
+    }
+    return {sh.node(BUILTIN, ty, xs, ln(), B_SUBGROUP, m, 0, n), ty};
   }
   // A call of a gpu fn (k), past its '('. n: its name as written.
   E callGpu(Key k, const Tok& t, const std::string& n) {
@@ -1081,6 +1111,13 @@ struct Tr {
         }
         return builtin(B_MAT, n, M2 + k - 2, xs);
       }
+      if (n == "workgroupBarrier" || n == "storageBarrier") {  // a compute fn's: its workgroup's invocations meet there
+        if (sh.stage == GPU_VERTEX || sh.stage == GPU_FRAGMENT)
+          fail(t, n + "() is a compute fn's (its workgroup's invocations wait for each other there): this is a gpu " + (sh.stage == GPU_VERTEX ? "vertex" : "fragment") + " fn");
+        arity(t, n, a.size(), 0);
+        return {sh.node(BUILTIN, VOID, {}, ln(), B_BARRIER, n == "storageBarrier", 0, n), VOID};
+      }
+      if (n.compare(0, 8, "subgroup") == 0) return subgroup(t, n, a);
       if (n == "sqrt" || n == "floor" || n == "int") {
         arity(t, n, a.size(), 1);
         auto [xs, ty] = numeric(n, a);
@@ -1197,7 +1234,7 @@ struct Tr {
           int ct = g.params.back();
           if (ct != BOOL && ct != U32 && ct != I32 && ct != F32) fail(tt, "a const parameter is a bool, u32, i32 or num, not " + tyName(ct));
         }
-        if (sh.holdsAtomic(g.params.back())) fail(tt, tyName(g.params.back()) + (isAtomic(g.params.back()) ? " is" : " holds atomics, which are") + " a storage buffer's, never a parameter (pass its group)");
+        if (sh.holdsAtomic(g.params.back())) fail(tt, tyName(g.params.back()) + (isAtomic(g.params.back()) ? " is" : " holds atomics, which are") + " a storage buffer's or workgroup memory's, never a parameter (pass its group)");
         if (isGroup(g.params.back()) && std::count(g.params.begin(), g.params.end(), g.params.back()) > 1)
           fail(pt, "a gpu fn takes a group once: both would be the shader's one " + tyName(g.params.back()));
         if (syms) syms->push_back(x);
@@ -1208,7 +1245,7 @@ struct Tr {
       Tok rt = cur;
       g.result = type();
       if (isGroup(g.result)) fail(rt, groupUse(g.result));
-      if (sh.holdsAtomic(g.result)) fail(rt, tyName(g.result) + " holds atomics, which are a storage buffer's: a gpu fn doesn't return one");
+      if (sh.holdsAtomic(g.result)) fail(rt, tyName(g.result) + " holds atomics, which are a storage buffer's or workgroup memory's: a gpu fn doesn't return one");
     }
     return g;
   }
@@ -1246,7 +1283,7 @@ struct Tr {
   }
   bool input(int t, const char* name) { return isStruct(t) && sh.u.structs[t - STRUCT].name == name; }
   bool attributes(int t) {  // a struct of numbers and vectors (not a built-in's): what vertex buffers give a vertex
-    if (!isStruct(t) || input(t, "VertexIn") || input(t, "FragmentIn") || input(t, "ComputeIn")) return false;
+    if (!isStruct(t) || input(t, "VertexIn") || input(t, "FragmentIn") || input(t, "ComputeIn") || input(t, "SubgroupIn")) return false;
     for (auto& [_, ft] : sh.u.structs[t - STRUCT].fields)
       if (ft != F32 && ft != U32 && ft != I32 && !isVec(ft)) return false;
     return true;
@@ -1259,15 +1296,17 @@ struct Tr {
     for (size_t i = 0; i < f.types.size(); i++) {
       int t = f.types[i];
       const std::string& p = f.params[i];
+      if (isGroup(t) && sh.u.groups[t - GROUP].workgroup() && entry != GPU_COMPUTE)
+        bad("doesn't take workgroup memory (" + p + ": " + tyName(t) + "): its invocations don't share it as a compute fn's workgroup does");
       if (isGroup(t) || f.consts[i] || (int)i == f.immediate) continue;  // its resources (a pipeline's group); a value wgslFor binds; immediates
       bool attrs = entry == GPU_VERTEX && attributes(t);  // a vertex's values from vertex buffers
-      bool ok = entry == GPU_VERTEX ? input(t, "VertexIn") || attrs : entry == GPU_COMPUTE ? input(t, "ComputeIn")
+      bool ok = entry == GPU_VERTEX ? input(t, "VertexIn") || attrs : entry == GPU_COMPUTE ? input(t, "ComputeIn") || input(t, "SubgroupIn")
               : input(t, "FragmentIn") || varyings(t);
       if (!ok) {
         if (entry == GPU_VERTEX && isStruct(t)) bad("takes its vertex's values (from vertex buffers) as a struct of numbers and vectors: " + p + ": " + tyName(t) + " isn't one");
-        bad("takes " + std::string(entry == GPU_VERTEX ? "VertexIn, a struct of its vertex's values," : entry == GPU_COMPUTE ? "ComputeIn" : "FragmentIn and the vertex's result, a struct with position: vec4f") + " and groups of resources, not " + p + ": " + tyName(t));
+        bad("takes " + std::string(entry == GPU_VERTEX ? "VertexIn, a struct of its vertex's values," : entry == GPU_COMPUTE ? "ComputeIn, SubgroupIn" : "FragmentIn and the vertex's result, a struct with position: vec4f") + " and groups of resources, not " + p + ": " + tyName(t));
       }
-      int kind = varyings(t) || attrs ? 1 : 0;
+      int kind = varyings(t) || attrs ? 1 : input(t, "SubgroupIn") ? 2 : 0;
       if (seen & (1 << kind)) bad("takes " + std::string(attrs ? "one struct of its vertex's values" : varyings(t) ? "the vertex's result" : tyName(t) + " once"));
       seen |= 1 << kind;
     }
@@ -1374,10 +1413,37 @@ struct Tr {
       expect(':');
       bool image = at(T_ID) && (symName(cur.sym) == "texture2d" || symName(cur.sym) == "sampler");
       bool table = at(T_ID) && symName(cur.sym) == "table" && peek().t == '<';
-      bool res = image || table || (at(T_ID) && (symName(cur.sym) == "uniform" || symName(cur.sym) == "storage") && peek().t == '<');
+      bool shared = at(T_ID) && symName(cur.sym) == "workgroup" && peek().t == '<';
+      bool res = image || table || shared || (at(T_ID) && (symName(cur.sym) == "uniform" || symName(cur.sym) == "storage") && peek().t == '<');
       if (st.fields.empty()) first = f;
       else if (res != !group.bindings.empty())
         fail(res ? f : first, "a type is a struct of values or a group of resources (uniform<T>, storage<T>, texture2d, sampler, table<texture2d, n>): " + st.name + " has both");
+      if (res && !group.bindings.empty() && shared != group.workgroup())
+        fail(f, "a group of workgroup memory holds only workgroup<T>s (a compute fn's, never bound): " + st.name + " has resources too");
+      if (shared) {  // workgroup<T>, workgroup<list<T>, n>: memory a compute fn's workgroup shares
+        Binding b;
+        next(), next();
+        Tok tt = cur;
+        b.name = symName(s), b.space = WORKGROUP;
+        if (at(T_ID) && symName(cur.sym) == "list" && peek().t == '<') {
+          next(), next();
+          int elem = type();
+          closeAngle();
+          if (isArray(elem)) fail(tt, "workgroup memory's list holds numbers, vectors, matrices or structs");
+          if (!accept(',') || !at(T_NUM) || !whole(cur.n) || cur.n < 1 || cur.n > 65536)
+            fail(cur, "workgroup memory's list has a size, written out: workgroup<list<num>, 64>");
+          b.ty = arrayOf(elem, (uint32_t)cur.n);
+          next();
+        } else b.ty = type();
+        closeAngle();
+        if (b.ty == VOID || b.ty == TABLE || isGroup(b.ty) || isResource(b.ty) || b.ty == BOOL)
+          fail(tt, "workgroup memory holds numbers, vectors, matrices, atomics and structs of them, or a list of those (workgroup<list<num>, 64>), not " + tyName(b.ty));
+        b.id = st.name + "_" + b.name;
+        group.bindings.push_back(b);
+        st.fields.push_back({b.name, b.ty});
+        accept(',');
+        continue;
+      }
       if (table) {  // table<texture2d, n>, table<texture2d<unfilterable>, n>: n textures, read by index
         Binding b;
         next(), next();
@@ -1793,7 +1859,7 @@ void folds(Unit& u) {
       case NEG: r = all(0) && n.ty == F32; break;
       case BIN: r = all(0) && f32s() && (n.ty == F32 || (n.ty == BOOL && n.a != T_AND && n.a != T_OR)); break;
       case SELECT: r = all(0) && n.ty == F32; break;
-      case BUILTIN: r = all(0) && n.ty == F32 && f32s() && n.a != B_VEC && n.a != B_MAT && n.a != B_UNPACK && !isDerivative(n.a); break;
+      case BUILTIN: r = all(0) && n.ty == F32 && f32s() && n.a != B_VEC && n.a != B_MAT && n.a != B_UNPACK && n.a != B_SUBGROUP && !isDerivative(n.a); break;
       default: all(0);
     }
     return u.folds[x] = r;
@@ -1884,10 +1950,15 @@ std::vector<std::pair<std::string, std::string>> entryPoint(const Unit& u, const
     out.push_back({r.main, "@" "fragment fn " + r.main + "(" + params + ") -> " + ret + " {\n" + body + "}\n"});
   } else {
     r.stage = "compute", r.size = f.size[0] * f.size[1] * f.size[2];
-    for (int t : types) if (t < 0) arg("fut_immediate"); else if (!isGroup(t)) arg("ComputeIn(gid.x, gid.y, gid.z, li)");
+    bool sub = false;
+    for (int t : types)
+      if (t < 0) arg("fut_immediate");
+      else if (isGroup(t)) continue;
+      else if (name(t) == "SubgroupIn") arg("SubgroupIn(sid, ssz)"), sub = true;
+      else arg("ComputeIn(gid.x, gid.y, gid.z, li)");
     std::string size = std::to_string(f.size[0]) + ", " + std::to_string(f.size[1]) + ", " + std::to_string(f.size[2]);
-    out.push_back({r.main, "@" "compute @workgroup_size(" + size + ") fn " + r.main +
-                               "(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) li: u32) {\n  " + f.entry + "(" + args + ");\n}\n"});
+    out.push_back({r.main, "@" "compute @workgroup_size(" + size + ") fn " + r.main + "(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) li: u32" +
+                               (sub ? ", @builtin(subgroup_invocation_id) sid: u32, @builtin(subgroup_size) ssz: u32" : "") + ") {\n  " + f.entry + "(" + args + ");\n}\n"});
   }
   return out;
 }
@@ -1899,12 +1970,20 @@ std::string bindGroups(const std::vector<const Unit*>& us, std::vector<Bound>& o
   for (const Unit* u : us)
     for (auto& g : u->groups)
       if (std::any_of(g.bindings.begin(), g.bindings.end(), [](const Binding& b) { return b.used || b.written; })) used.insert(g.name);
+  std::string shared;  // workgroup memory: declared once, never bound
+  std::set<std::string> declared;
+  for (const Unit* u : us)
+    for (int t : u->fns.back().types) {
+      if (!isGroup(t) || !u->groups[t - GROUP].workgroup()) continue;
+      for (auto& b : u->groups[t - GROUP].bindings)
+        if ((b.used || b.written) && declared.insert(b.id).second) shared += "var<workgroup> " + b.id + ": " + tyName(*u, b.ty) + ";\n";
+    }
   for (const Unit* u : us) {
     const Fn& root = u->fns.back();
     for (int t : root.types) {
       if (!isGroup(t)) continue;
       const Group& g = u->groups[t - GROUP];
-      if (!used.count(g.name)) continue;
+      if (!used.count(g.name) || g.workgroup()) continue;
       Bound* b = nullptr;
       for (auto& o : out) if (o.name == g.name) b = &o;
       if (!b) {
@@ -1941,7 +2020,7 @@ std::string bindGroups(const std::vector<const Unit*>& us, std::vector<Bound>& o
       std::string space = r.space == UNIFORM ? "<uniform>" : r.space == STORAGE ? r.written ? "<storage, read_write>" : "<storage, read>" : "";
       s += "@group(" + std::to_string(gi) + ") @binding(" + std::to_string(at++) + ") var" + space + " " + r.id + ": " + r.type + ";\n";
     }
-  return s;
+  return s + shared;
 }
 
 // ---- specialization: each fn copied for the values its const parameters are given (wgslFor's, or a caller's), and
@@ -2194,6 +2273,9 @@ void emit(const Unit& u, GpuInfo& r, bool open) {
     if (n.op == BUILTIN && isTextureOp(n.a) && u.nodes[u.kid(n, 0)].op == INDEX && std::find(r.tableOps.begin(), r.tableOps.end(), tableOp(u, n)) == r.tableOps.end())
       r.tableOps.push_back(tableOp(u, n));
   std::sort(r.tableOps.begin(), r.tableOps.end());
+  bool sub = std::any_of(u.nodes.begin(), u.nodes.end(), [](const Node& n) { return n.op == BUILTIN && n.a == B_SUBGROUP; }) ||
+             std::any_of(u.structs.begin(), u.structs.end(), [](const Struct& s) { return s.name == "SubgroupIn"; });
+  if (sub) r.enables += "enable subgroups;\n";
   if (top.stage) {
     auto eps = entryPoint(u, top, r);
     if (open) {
@@ -2311,6 +2393,7 @@ void gpuState(StateIO& io) {
     io.each(i.decls, [&](auto& d) { io.str(d.first), io.str(d.second); });
     io.str(i.stage), io.str(i.main), io.str(i.varyings), io.raw(i.size), io.each(i.attributes, [&](std::string& x) { io.str(x); });
     io.each(i.colors, [&](std::string& x) { io.str(x); }), io.str(i.immediate), io.raw(i.immediateSize), io.each(i.tableOps, [&](std::string& x) { io.str(x); });
+    io.str(i.enables);
     io.each(i.consts, [&](std::string& x) { io.str(x); }), io.each(i.lines, [&](std::string& x) { io.str(x); });
     io.each(i.where, [&](auto& w) { io.str(w.first), io.each(w.second, [&](std::string& x) { io.str(x); }); });
     unitState(io, i.unit), unitState(io, i.emitted);
@@ -2412,6 +2495,10 @@ static V wgslOfAll(const std::vector<GpuInfo>& infos) {
   keep[1] = box(entries);
   for (auto& i : infos) entries->v().push_back(box(newStr(i.entry)));
   mapPut(m, "wgsl", box(newStr(types + (types.empty() ? "" : "\n") + fns))), mapPut(m, "entries", box(entries));
+  std::string enables;  // each enable once, in a fixed order
+  for (const char* e : {"enable f16;\n", "enable subgroups;\n"})
+    for (auto& i : infos) if (i.enables.find(e) != std::string::npos) { enables += e; break; }
+  mapPut(m, "enables", box(newStr(enables)));
   std::vector<std::string> lines;
   gpu::sources(lines, types + (types.empty() ? "" : "\n"), nullptr);
   lines.insert(lines.end(), fnsAt.begin(), fnsAt.end());
@@ -2439,6 +2526,7 @@ static V wgslOf1(const GpuInfo& i) {
   for (auto& t : i.types) types->v().push_back(box(newStr(t)));
   mapPut(m, "wgsl", box(newStr(i.wgsl))), mapPut(m, "entry", box(newStr(i.entry))), mapPut(m, "name", box(newStr(i.name))), mapPut(m, "result", box(newStr(i.result)));
   mapPut(m, "names", box(names)), mapPut(m, "types", box(types)), mapPut(m, "lines", linesValue(i.lines));
+  mapPut(m, "enables", box(newStr(i.enables)));  // what its WGSL needs first, before any WGSL of yours
   if (!i.stage.empty())  // an entry point's: its stage, its WGSL entry point, the struct between the stages, its workgroup
     mapPut(m, "stage", box(newStr(i.stage))), mapPut(m, "main", box(newStr(i.main))), mapPut(m, "varyings", box(newStr(i.varyings))), mapPut(m, "size", box((double)i.size));
   if (!i.tableOps.empty()) {  // the texture methods it calls on a table's textures: fut_table_<method>, std/gpu's

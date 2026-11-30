@@ -73,7 +73,14 @@ enum Builtin : int {
   // an atomic's method, kids: the atomic (in a storage buffer), then its arguments; b: an AtomicOp; s: WGSL's function
   // (compareExchange: a var's value alone, its result a CompareExchangeU32 or CompareExchangeI32 {old, exchanged})
   B_ATOMIC,
+  // b: 0 workgroupBarrier, 1 storageBarrier: a compute fn's invocations of a workgroup wait for each other there
+  B_BARRIER,
+  // a subgroup's operation across its invocations (b: a SubgroupOp; s: WGSL's function), kids: its arguments
+  B_SUBGROUP,
 };
+enum SubgroupOp { S_ADD, S_MUL, S_MIN, S_MAX, S_AND, S_OR, S_XOR, S_EXCLUSIVE_ADD, S_INCLUSIVE_ADD, S_EXCLUSIVE_MUL,
+                  S_INCLUSIVE_MUL, S_ALL, S_ANY, S_ELECT, S_BROADCAST, S_BROADCAST_FIRST, S_SHUFFLE, S_SHUFFLE_XOR,
+                  S_SHUFFLE_UP, S_SHUFFLE_DOWN };
 enum AtomicOp { A_LOAD, A_STORE, A_ADD, A_SUB, A_MAX, A_MIN, A_AND, A_OR, A_XOR, A_EXCHANGE, A_COMPARE_EXCHANGE };
 inline bool isDerivative(int b) { return b >= B_DPDX && b <= B_FWIDTH; }
 inline bool isTextureOp(int b) { return b >= B_TSAMPLE && b <= B_TLEVELS; }
@@ -91,14 +98,19 @@ struct Node {
 // attrs: each field's WGSL attributes where it passes between stages (@interpolate(linear), @invariant), or ""
 struct Struct { std::string name; std::vector<std::pair<std::string, int>> fields; std::vector<std::string> attrs; };
 struct Array { int elem; uint32_t n; std::string name; };  // name: its WGSL type, array<elem, n> (n 0: array<elem>)
-// A group's resource: a uniform (one value) or storage (a value, or a list of no fixed size), named id in WGSL; or a
+// A group's resource: a uniform (one value) or storage (a value, or a list of no fixed size), named id in WGSL; or
+// workgroup memory (WORKGROUP: a value, or a list of n, ty its array; a group of these is a compute fn's, never bound); or a
 // texture (ty TEXTURE: a filterable one, or unfilterable) or a sampler (ty SAMPLER: filtering, or not); or a table of n
 // textures (ty TEXTURES), which takes no binding of its group: a pipeline's one table is the device's resource table, or
 // a group of its own after its groups (std/gpu). written: a fn of the unit sets it (then it is read_write); used: one
 // reads or sets it.
-enum Space { UNIFORM, STORAGE, TEX_FLOAT, TEX_UNFILTERABLE, SAMPLER_FILTERING, SAMPLER_NONFILTERING, TABLE_FLOAT, TABLE_UNFILTERABLE };
+enum Space { UNIFORM, STORAGE, TEX_FLOAT, TEX_UNFILTERABLE, SAMPLER_FILTERING, SAMPLER_NONFILTERING, TABLE_FLOAT, TABLE_UNFILTERABLE, WORKGROUP };
 struct Binding { std::string name, id; int space = UNIFORM, ty = F32; bool written = false, used = false; uint32_t n = 0; };
-struct Group { std::string name; std::vector<Binding> bindings; };
+struct Group {
+  std::string name;
+  std::vector<Binding> bindings;
+  bool workgroup() const { return !bindings.empty() && bindings[0].space == WORKGROUP; }  // workgroup memory, not resources
+};
 struct Table { std::string name, id; int elem = F32; std::vector<uint32_t> dims; std::vector<double> vals; };  // id: its WGSL name
 struct Slot { std::string name; int ty; };  // a parameter or local: name is its WGSL name (l_x)
 struct Fn {
@@ -128,6 +140,8 @@ struct Unit {
   int kid(const Node& n, int i) const { return kids[n.k + i]; }
 };
 
+// where invocations meet: a barrier, or a subgroup's operation (the CPU runs a workgroup's invocations together there)
+inline bool isSync(const Node& n) { return n.op == BUILTIN && (n.a == B_BARRIER || n.a == B_SUBGROUP); }
 const char* tyName(const Unit& u, int t);
 int byteSize(const Unit& u, int t);  // its size in a buffer, as WGSL lays it out (gpu_eval.cpp)
 }  // namespace gpu

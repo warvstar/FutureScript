@@ -217,10 +217,17 @@ async function openDevice(c) {
   if (!adapter) return fail("no GPU adapter");
   const limits = {};  // all the adapter offers (big storage buffers for compute)
   for (const k in adapter.limits) if (typeof adapter.limits[k] == "number") limits[k] = adapter.limits[k];
-  let dev = await adapter.requestDevice({ requiredLimits: limits }).catch(() => null);
+  const requiredFeatures = ["shader-f16", "subgroups"].filter((f) => adapter.features.has(f));  // what gpu fns may use
+  let dev = await adapter.requestDevice({ requiredLimits: limits, requiredFeatures }).catch(() => null);
+  if (!dev) dev = await adapter.requestDevice({ requiredFeatures }).catch(() => null);
   if (!dev) dev = await adapter.requestDevice().catch((e) => fail("could not open the GPU device: " + message(e)) && null);
   if (!dev) return false;
   c.dev = dev, c.queue = dev.queue;
+  c.f16 = dev.features.has("shader-f16");
+  if (dev.features.has("subgroups")) {
+    const i = adapter.info ?? {};
+    c.subgroups = [i.subgroupMinSize || 4, i.subgroupMaxSize || 128];
+  }
   if (gpu.wgslLanguageFeatures?.has("immediate_address_space") && dev.limits.maxImmediateSize > 0) c.immMax = dev.limits.maxImmediateSize;
   dev.lost.then((i) => !c.closed && i.reason != "destroyed" && note("GPU device lost: " + message(i.message)));
   dev.addEventListener("uncapturederror", (e) => note(message(e.error?.message ?? e)));
@@ -594,10 +601,15 @@ function immFor(c, p, what) {
   if ((c.imm?.length ?? 0) < p.imm) return fail(`${what}: this pipeline takes ${p.imm} bytes of immediates, and fg_immediates gave ${c.imm?.length ?? 0}`), null;
   return c.imm.slice(0, p.imm);
 }
-// What the device has beyond WebGPU's core, as words: "immediates <the most bytes a pipeline's may be>"
+// What the device has beyond WebGPU's core, as words: "immediates <the most bytes a pipeline's may be>", "f16",
+// "subgroups <smallest size> <largest>"
 export function fg_features(g) {
   const c = ctx(g);
-  return c?.immMax ? `immediates ${c.immMax}` : "";
+  const fs = [];
+  if (c?.immMax) fs.push(`immediates ${c.immMax}`);
+  if (c?.f16) fs.push("f16");
+  if (c?.subgroups) fs.push(`subgroups ${c.subgroups[0]} ${c.subgroups[1]}`);
+  return fs.join(" ");
 }
 // A resource table: none here (WebGPU has no resource tables yet; a table of textures is a group of them)
 export function fg_table(g, size, textures) { return fail("fg_table: this device has no resource tables"), 0; }

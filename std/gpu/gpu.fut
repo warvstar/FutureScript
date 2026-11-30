@@ -501,6 +501,8 @@ pub class Gpu {
   var clear = 0
   var immMax = 0  // the most bytes of immediates the device takes (0: none, so a uniform stands in for them)
   var tables = false  // a render pipeline's table of textures is the device's resource table (gpu.open's bindless)
+  var f16 = false  // the device has shader-f16: gpu fns may use f16 and its vectors
+  var subgroups  // the device has subgroups: [their smallest size, their largest] (nil: it hasn't)
   var blankTex
   // the 1 x 1 opaque black texture in a table's empty slots, as the device's resource table's read
   fn blank(): Texture {
@@ -553,6 +555,8 @@ pub class Gpu {
     for i in 0..fs.len() {
       if fs[i] == "immediates" && o.immediates != false { self.immMax = parseNum(fs[i + 1]) }
       if fs[i] == "tables" { self.tables = true }
+      if fs[i] == "f16" { self.f16 = true }
+      if fs[i] == "subgroups" { self.subgroups = [parseNum(fs[i + 1]), parseNum(fs[i + 2])] }
     }
   }
   fn shader(wgsl: str): num {
@@ -609,8 +613,9 @@ pub class Gpu {
     var entry = o.entry || "main"
     var layouts = ""
     var lines = nil
+    var info = nil
     if typeOf(o.entry) == "function" {
-      var info = stageOf(o.consts == nil ? wgsl(o.entry) : wgslFor(o.entry, o.consts), "compute", "compute pipeline: entry")
+      info = stageOf(o.consts == nil ? wgsl(o.entry) : wgslFor(o.entry, o.consts), "compute", "compute pipeline: entry")
       src = (o.shader || "") + info.wgsl
       lines = info.lines
       entry = info.main
@@ -624,7 +629,8 @@ pub class Gpu {
       src = im[0]
       layouts += im[1]
     }
-    p.h = check(fg_compute(self.h, shaderAt(self, src, o.shader, lines), entry, layouts), "gpu compute pipeline")
+    var first = info == nil ? "" : enables(self, info, "compute pipeline")  // (before everything)
+    p.h = check(fg_compute(self.h, shaderAt(self, first + src, first + (o.shader || ""), lines), entry, layouts), "gpu compute pipeline")
     p.bind = bindings(self, p.h, o.bind)
     return p
   }
@@ -648,10 +654,11 @@ pub class Gpu {
     var fs = o.fragment || "fs"
     var layouts = ""
     var lines = nil
+    var both = nil
     if typeOf(o.vertex) == "function" || typeOf(o.fragment) == "function" {
       isFn(o.vertex, "vertex", "render pipeline: vertex")
       isFn(o.fragment, "fragment", "render pipeline: fragment")
-      var both = o.consts == nil ? wgsl([o.vertex, o.fragment]) : wgslFor([o.vertex, o.fragment], o.consts)
+      both = o.consts == nil ? wgsl([o.vertex, o.fragment]) : wgslFor([o.vertex, o.fragment], o.consts)
       var v = stageOf(both.fns[0], "vertex", "render pipeline: vertex")
       var f = stageOf(both.fns[1], "fragment", "render pipeline: fragment")
       if f.varyings != "" && f.varyings != v.varyings { throw "gpu render pipeline: {f.name} takes {f.varyings}, and {v.name} returns {v.varyings}" }
@@ -677,7 +684,8 @@ pub class Gpu {
       p.colors = f.colors
       p.cpu = {vertex: o.vertex, fragment: o.fragment, consts: o.consts, depth: o.depth == true, blend: o.blend == true, draw: top}
     }
-    var shader = shaderAt(self, src, before, lines)
+    var first = both == nil ? "" : enables(self, both, "render pipeline")  // (before everything)
+    var shader = shaderAt(self, first + src, first + (before || ""), lines)
     var flags = tops[top] + (o.depth == true ? 8 : 0) + (o.blend == true ? 16 : 0)
     p.made = [shader, vs, fs, attrs, flags, layouts, o.bind]
     p.h = check(fg_render(self.h, shader, vs, fs, attrs, flags, layouts), "gpu render pipeline")
@@ -801,7 +809,7 @@ class Kernel {
       argsDecl += " }\n@group(0) @binding({how == "map" ? 1 : 0}) var<uniform> args: Args;\n"
       self.u = g.uniform(self.args)
     }
-    var wgsl = info.wgsl + argsDecl
+    var wgsl = enables(g, info, how + "()") + info.wgsl + argsDecl
     if how == "map" {
       var t = info.types[0]
       wgsl += "@group(0) @binding(0) var<storage, read_write> data: array<{t}>;
@@ -860,6 +868,13 @@ fn shaderAt(g, src, before, lines) {
 }
 fn isFn(f, stage, what) {
   if typeOf(f) != "function" { throw "gpu {what} is a gpu {stage} fn, got {typeOf(f)}" }
+}
+// the enable lines info's WGSL needs (wgsl(f).enables), which a shader has first, if the device has what they enable
+fn enables(g, info, what): str {
+  var e = info.enables || ""
+  if e.find("f16") >= 0 && !g.f16 { throw "gpu {what}: its gpu fns use f16, and this device hasn't shader-f16 (g.f16 is false)" }
+  if e.find("subgroups") >= 0 && g.subgroups == nil { throw "gpu {what}: its gpu fns use subgroups, and this device hasn't them (g.subgroups is nil)" }
+  return e
 }
 // info, wgsl(f) of an entry point, of the stage a pipeline wants
 fn stageOf(info, stage, what) {

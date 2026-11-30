@@ -84,6 +84,8 @@ struct Ctx {
   // a pipeline whose immediates are a uniform instead reads them from immBuf, bound after its groups (immBind)
   uint32_t immMax = 0;
   bool wantTables = false, tables = false;  // fg_open asked for resource tables (Dawn's, experimental); the device has them
+  bool f16 = false;                         // the device has shader-f16 (WGSL's enable f16)
+  uint32_t subMin = 0, subMax = 0;          // it has subgroups (enable subgroups): their sizes, from subMin to subMax
   std::vector<uint8_t> imm;
   WGPUBindGroupLayout immLayout = nullptr;
   WGPUBuffer immBuf = nullptr;
@@ -482,7 +484,12 @@ static bool openDevice(Ctx* c) {
   const char* unsafe[] = {"allow_unsafe_apis"};
   WGPUDawnTogglesDescriptor toggles = WGPU_DAWN_TOGGLES_DESCRIPTOR_INIT;
   toggles.enabledToggleCount = 1, toggles.enabledToggles = unsafe;
-  if (c->wantTables) dd.requiredFeatureCount = 1, dd.requiredFeatures = &tableFeature, dd.nextInChain = &toggles.chain;
+  std::vector<WGPUFeatureName> features;  // what the adapter has of those gpu fns may use (f16, subgroups)
+  for (WGPUFeatureName f : {WGPUFeatureName_ShaderF16, WGPUFeatureName_Subgroups})
+    if (wgpuAdapterHasFeature(c->adapter, f)) features.push_back(f);
+  size_t plain = features.size();
+  if (c->wantTables) features.push_back(tableFeature), dd.nextInChain = &toggles.chain;
+  dd.requiredFeatureCount = features.size(), dd.requiredFeatures = features.data();
   WGPURequestDeviceCallbackInfo dcb{nullptr, WGPUCallbackMode_WaitAnyOnly,
                                     [](WGPURequestDeviceStatus s, WGPUDevice d, WGPUStringView msg, void* u1, void* u2) {
                                       if (s == WGPURequestDeviceStatus_Success) *(WGPUDevice*)u1 = d;
@@ -491,12 +498,19 @@ static bool openDevice(Ctx* c) {
                                     &c->dev, &m};
   if (!wait(c, wgpuAdapterRequestDevice(c->adapter, &dd, dcb))) return false;
   if (!c->dev && c->wantTables) {  // no resource tables here: the device without them
-    dd.requiredFeatureCount = 0, dd.requiredFeatures = nullptr, dd.nextInChain = nullptr, m.clear();
+    dd.requiredFeatureCount = plain, dd.nextInChain = nullptr, m.clear();
     if (!wait(c, wgpuAdapterRequestDevice(c->adapter, &dd, dcb))) return false;
   }
   if (!c->dev) return fail("could not open the GPU device" + (m.empty() ? "" : ": " + m));
   c->queue = wgpuDeviceGetQueue(c->dev);
   c->tables = wgpuDeviceHasFeature(c->dev, tableFeature);
+  c->f16 = wgpuDeviceHasFeature(c->dev, WGPUFeatureName_ShaderF16);
+  if (wgpuDeviceHasFeature(c->dev, WGPUFeatureName_Subgroups)) {
+    WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
+    if (wgpuAdapterGetInfo(c->adapter, &info) == WGPUStatus_Success) c->subMin = info.subgroupMinSize, c->subMax = info.subgroupMaxSize;
+    wgpuAdapterInfoFreeMembers(info);
+    if (!c->subMin) c->subMin = 4, c->subMax = 128;  // (sizes unknown: WebGPU's bounds)
+  }
   if (wgpuInstanceHasWGSLLanguageFeature(c->inst, WGPUWGSLLanguageFeatureName_ImmediateAddressSpace)) {
     WGPULimits l = WGPU_LIMITS_INIT;
     if (wgpuDeviceGetLimits(c->dev, &l) == WGPUStatus_Success && l.maxImmediateSize != WGPU_LIMIT_U32_UNDEFINED) c->immMax = l.maxImmediateSize;
@@ -1043,7 +1057,8 @@ API void fg_dispatch(int64_t g, int64_t pipeline, const char* binds, int x, int 
   });
 }
 
-// What the device has beyond WebGPU's core, as words: "immediates <the most bytes a pipeline's may be>"
+// What the device has beyond WebGPU's core, as words: "immediates <the most bytes a pipeline's may be>", "tables",
+// "f16", "subgroups <smallest size> <largest>"
 API const char* fg_features(int64_t g) {
   LOCK;
   static thread_local std::string out;
@@ -1051,6 +1066,8 @@ API const char* fg_features(int64_t g) {
   out.clear();
   if (c && c->immMax) out += "immediates " + std::to_string(c->immMax);
   if (c && c->tables) out += std::string(out.empty() ? "" : " ") + "tables";
+  if (c && c->f16) out += std::string(out.empty() ? "" : " ") + "f16";
+  if (c && c->subMin) out += std::string(out.empty() ? "" : " ") + "subgroups " + std::to_string(c->subMin) + " " + std::to_string(c->subMax);
   return out.c_str();
 }
 // A resource table of size slots, its first ones these textures (handles, "h0 h1 ..."); the rest empty, which read as

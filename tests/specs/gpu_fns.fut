@@ -577,11 +577,58 @@ test "atomics: a storage buffer's, read and set at once by their methods" {
   expect bad("gpu fn f(t: T) \{ var c = t.c }").has("c is a C, which holds atomics: read its fields")
   expect bad("gpu fn f(t: T) \{ t.c.n.inc() }").has("an atomic's methods are load(), store(v), add(v)")
   expect bad("gpu fn f(t: T): bool \{ return t.l[0].compareExchange(1, 2).exchanged }").has("compareExchange() is a var's value: var r = a.compareExchange(cmp, v)")
-  expect bad("gpu fn f(t: T) \{ var x: atomic<u32> = 0 }").has("atomic<u32> holds atomics, which are a storage buffer's, never a local's")
-  expect bad("gpu fn f(c: C) \{ }").has("C holds atomics, which are a storage buffer's, never a parameter (pass its group)")
+  expect bad("gpu fn f(t: T) \{ var x: atomic<u32> = 0 }").has("atomic<u32> holds atomics, which are a storage buffer's or workgroup memory's, never a local's")
+  expect bad("gpu fn f(c: C) \{ }").has("C holds atomics, which are a storage buffer's or workgroup memory's, never a parameter (pass its group)")
   expect bad("type U = \{u: uniform<C>}\ngpu fn f(u: U) \{ }").has("u: a uniform holds no atomics (the GPU only reads it): make it storage<T>")
   expect bad("type D = \{position: vec4f}\ngpu vertex fn v(i: VertexIn, t: T): D \{ t.l[0].add(1) return \{position: vec4f(0)} }").has("a gpu vertex fn doesn't use atomics")
   expect bad("type A = \{n: storage<atomic<num>>}\ngpu fn f(a: A) \{ }").has("an atomic holds a u32 or an i32 (atomic<u32>), not f32")
+}
+
+// Workgroup memory, barriers and subgroups: a compute fn's workgroup runs together on the CPU (gpuDispatch), meeting
+// where the GPU's invocations meet
+type Scratch = {vals: workgroup<list<num>, 8>, count: workgroup<atomic<u32>>}
+type Spans = {ins: storage<list<num>>, outs: storage<list<num>>, ids: storage<list<u32>>}
+gpu fn neighbour(w: Scratch, i: u32): num {  // a helper reads workgroup memory, after its caller's barrier
+  return w.vals[(i + 1) % 8]
+}
+gpu compute(8) fn rotate(c: ComputeIn, s: SubgroupIn, w: Scratch, io: Spans) {
+  w.vals[c.local] = io.ins[c.x]
+  w.count.add(1)
+  workgroupBarrier()
+  var total = subgroupAdd(io.ins[c.x])
+  io.outs[c.x] = neighbour(w, c.local) + total * 100
+  io.ids[c.x] = s.id * 1000 + s.size * 10 + w.count.load()
+}
+gpu compute(4) fn split(c: ComputeIn, io: Spans) {
+  if c.local < 2 { workgroupBarrier() }
+}
+
+test "workgroup memory, barriers and subgroups: a workgroup's invocations run together on the CPU" {
+  var io = {ins: [1, 2, 3, 4, 5, 6, 7, 8, 10, 20, 30, 40, 50, 60, 70, 80], outs: f32s(16), ids: u32s(16)}
+  gpuDispatch(rotate, {workgroups: 2, groups: {Spans: io}, subgroupSize: 4})
+  expect io.outs.slice(0, 4) == f32s([1002, 1003, 1004, 1005]) && io.outs[7] == 2601 && io.outs[8] == 10020 && io.outs[15] == 26010
+  expect io.ids[0] == 48 && io.ids[5] == 1048 && io.ids[11] == 3048
+  var alone = {ins: [5, 6, 7, 8, 9, 10, 11, 12], outs: f32s(8), ids: u32s(8)}
+  rotate({x: 2, y: 0, z: 0, local: 2}, {id: 0, size: 1}, {vals: f32s(8), count: 0}, alone)  // alone: a workgroup and a subgroup of one
+  expect alone.outs[2] == 700 && alone.ids[2] == 11
+  expect err(fn() { gpuDispatch(split, {workgroups: 1, groups: {Spans: io}}) }).has("split: the workgroupBarrier() at ")
+  expect err(fn() { gpuDispatch(split, {workgroups: 1, groups: {Spans: io}}) }).has("runs in some of a workgroup's invocations and not others")
+  expect err(fn() { gpuDispatch(neighbour, {workgroups: 1}) }).has("f is a gpu compute fn, got neighbour")
+  expect err(fn() { gpuDispatch(rotate, {workgroups: 1, groups: {Spans: io}, subgroupSize: 3}) }).has("subgroupSize is a power of 2")
+  var w = wgsl(rotate)
+  expect w.enables == "enable subgroups;\n" && !w.wgsl.has("enable")
+  expect w.wgsl.has("var<workgroup> Scratch_vals: array<f32, 8>;\nvar<workgroup> Scratch_count: atomic<u32>;")
+  expect w.wgsl.has("workgroupBarrier();") && w.wgsl.has("subgroupAdd(Spans_ins[l_c.x])")
+  expect w.wgsl.has("@builtin(subgroup_invocation_id) sid: u32, @builtin(subgroup_size) ssz: u32")
+  expect w.groups.len() == 1 && wgsl(split).enables == ""
+  var bad = fn(src) { return compileErr("type W = \{t: workgroup<list<num>, 4>}\n" + src) }
+  expect bad("type D = \{position: vec4f}\ngpu vertex fn v(i: VertexIn, w: W): D \{ return \{position: vec4f(0)} }").has("doesn't take workgroup memory (w: W)")
+  expect bad("type D = \{position: vec4f}\ngpu fragment fn f(d: D): vec4f \{ workgroupBarrier() return vec4f(0) }").has("workgroupBarrier() is a compute fn's")
+  expect bad("type D = \{position: vec4f}\ngpu fragment fn f(d: D): vec4f \{ return vec4f(subgroupAdd(1)) }").has("subgroupAdd() is a compute fn's here")
+  expect bad("type M = \{t: workgroup<num>, u: uniform<num>}\ngpu fn f(m: M) \{ }").has("a group of workgroup memory holds only workgroup<T>s")
+  expect bad("type M = \{t: workgroup<list<num>>}\ngpu fn f(m: M) \{ }").has("workgroup memory's list has a size, written out")
+  expect bad("gpu fn f(): u32 \{ return subgroupShuffle(1) }").has("subgroupShuffle")
+  expect bad("gpu fn f(): u32 \{ return subgroupAnd(1.5) }").has("subgroupAnd() takes a u32 or an i32")
 }
 
 // Const parameters: const<T> (a bool, u32, i32 or num) is fixed when the shader is made. On the CPU it is a plain

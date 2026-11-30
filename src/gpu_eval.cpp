@@ -104,6 +104,34 @@ struct Run {
   Trace* trace = nullptr;
   const std::vector<std::array<std::vector<W>, 4>>* known = nullptr;
   bool helper = false, quiet = false;
+  // A workgroup's invocation (gpuDispatch) whose fns meet (isSync: a barrier, a subgroup's operation): like a quad's lane,
+  // it runs from its start again and again, each run up to the first meeting not yet met (where it stops, its arguments
+  // noted), until a run meets none. Up to the last meeting met, a run replays what ran before: its reads of groups are
+  // what they read then (reads), and it sets nothing; past it, it runs for real. met: each meeting's results, each
+  // invocation's (inv: this one's).
+  struct Meet {
+    std::vector<std::vector<W>> reads;  // its reads of groups (and atomics' results), in order, kept from run to run
+    size_t read = 0;                    // a run's place in them
+    int passed = 0;                     // the meetings a run has passed
+    int node = -1;                      // where a run stopped (-1: it ran to its end), and the arguments there
+    std::vector<W> args;
+  };
+  Meet* meet = nullptr;
+  const std::vector<std::vector<std::vector<W>>>* met = nullptr;
+  int inv = 0;
+  int storing = 0;  // in store(), whose reads (of what it sets) aren't the fn's
+  bool replaying() const { return meet && meet->passed < (int)met->size(); }
+  bool mute() const { return helper || quiet || discarded || replaying(); }  // its stores don't count (or it stopped)
+  // a read of a group's (k words into out, by get): a replay's, what it read before; else noted, for the replays to come
+  template <class Get> void readGroup(W* out, int k, Get&& get) {
+    if (replaying()) {
+      if (meet->read >= meet->reads.size()) ERR("@gpu %s: a replay of a workgroup's invocation read what it didn't before", fr->fn->name.c_str());
+      memcpy(out, meet->reads[meet->read++].data(), 4 * k);
+      return;
+    }
+    get();
+    if (meet && !storing && !discarded) meet->reads.emplace_back(out, out + k);
+  }
 
   int words(int t) {
     if (isArray(t)) return words(u.arrays[t - ARRAY].elem) * (int)u.arrays[t - ARRAY].n;
@@ -191,11 +219,12 @@ struct Run {
       case INDEX: return index(n, out);
       case FIELD: {
         const Node& b = at(kid(n, 0));
-        if (isGroup(b.ty)) {
-          V v = resource(n);
-          if (uint8_t* p = whole(n, v)) return bytes(n.ty, p, out, true);
-          return wordsOf(u, *this, v, n.ty, out, what(n));
-        }
+        if (isGroup(b.ty))
+          return readGroup(out, words(n.ty), [&] {
+            V v = resource(n);
+            if (uint8_t* p = whole(n, v)) return bytes(n.ty, p, out, true);
+            wordsOf(u, *this, v, n.ty, out, what(n));
+          });
         std::vector<W> s(words(b.ty));
         eval(kid(n, 0), s.data());
         memcpy(out, s.data() + fieldAt(b.ty - STRUCT, n.a), 4 * words(n.ty));
@@ -314,7 +343,8 @@ struct Run {
     return 0;  // (wgsl.cpp folds nothing else)
   }
   // ---- resources: n a group's FIELD ----
-  bool storageList(int t) { return isArray(t) && u.arrays[t - ARRAY].n == 0; }
+  // a group's list (a storage list, of no fixed size, or workgroup memory's of n), indexed where it is
+  bool groupList(const Node& b) { return b.op == FIELD && isArray(b.ty) && isGroup(at(kid(b, 0)).ty); }
   std::string what(const Node& n) { return u.groups[at(kid(n, 0)).ty - GROUP].name + "." + n.s; }
   V resource(const Node& n) {
     W g = evalU(kid(n, 0));
@@ -405,7 +435,7 @@ struct Run {
       if ((V)v != old) mapPut(as<Map>(g), n.s, (V)v);
       return;
     }
-    if (n.op == INDEX && b.op == FIELD && storageList(b.ty)) {
+    if (n.op == INDEX && groupList(b)) {
       Elem e = storageAt(n);
       if (e.p) return bytes(n.ty, e.p, const_cast<W*>(w), false);
       V nv = update(e.l->v()[e.i], n.ty, w);
@@ -413,7 +443,9 @@ struct Run {
       return;
     }
     std::vector<W> whole(words(b.ty));
+    storing++;
     eval(kid(n, 0), whole.data());
+    storing--;
     int o;
     if (n.op == FIELD) o = fieldAt(b.ty - STRUCT, n.a);
     else if (n.op == SWIZZLE) o = int((strchr("xyzw", n.s[0]) ? strchr("xyzw", n.s[0]) - "xyzw" : strchr("rgba", n.s[0]) - "rgba"));
@@ -444,11 +476,12 @@ struct Run {
       return;
     }
     const Node& b = at(kid(n, 0));
-    if (storageList(b.ty)) {  // a storage list's element, from its fut value or its bytes
-      Elem e = storageAt(n);
-      if (e.p) return bytes(n.ty, e.p, out, true);
-      return wordsOf(u, *this, e.l->v()[e.i], n.ty, out, what(b) + "[i]");
-    }
+    if (groupList(b))  // a group's list's element, from its fut value or its bytes
+      return readGroup(out, words(n.ty), [&] {
+        Elem e = storageAt(n);
+        if (e.p) return bytes(n.ty, e.p, out, true);
+        wordsOf(u, *this, e.l->v()[e.i], n.ty, out, what(b) + "[i]");
+      });
     if (isArray(b.ty)) {  // a local list's element, read where it is
       W* e = element(n);
       memcpy(out, e, 4 * words(n.ty));
@@ -662,6 +695,7 @@ struct Run {
     }
     if (isTextureOp(n.a)) return texture(n, out);
     if (n.a == B_ATOMIC) return atomic(n, out);
+    if (isSync(n)) return sync(n, out);
     if (n.a == B_UNPACK) {
       W x = evalU(kid(n, 0));
       for (int i = 0; i < 4; i++) out[i] = B((float)((x >> (8 * i)) & 255) / 255.0f);
@@ -704,9 +738,15 @@ struct Run {
     int place = kid(n, 0);
     bool i32 = at(place).ty == ATOMIC_I32;
     W old, a = 0, b = 0;
-    eval(place, &old);
     if (n.nk > 1) a = evalU(kid(n, 1));
     if (n.nk > 2) b = evalU(kid(n, 2));
+    W got[2];  // its result: one read of a group's, replayed as one
+    int k = n.b == A_COMPARE_EXCHANGE ? 2 : n.b == A_STORE ? 0 : 1;
+    if (replaying()) return readGroup(out, k, [] {});
+    storing++;
+    eval(place, &old);
+    storing--;
+    if (discarded) return;
     W v = old;
     bool set = true;
     switch (n.b) {
@@ -721,9 +761,79 @@ struct Run {
       case A_XOR: v = old ^ a; break;
       case A_COMPARE_EXCHANGE: set = old == a, v = b; break;  // (never failing as WGSL's weak one may)
     }
-    if (set && !helper && !quiet) store(place, &v);
-    if (n.b == A_COMPARE_EXCHANGE) out[0] = old, out[1] = old == a;
-    else if (n.b != A_STORE) out[0] = old;
+    if (set && !mute()) store(place, &v);
+    got[0] = old, got[1] = old == a;
+    readGroup(out, k, [&] { memcpy(out, got, 4 * k); });
+  }
+
+  // ---- where a workgroup's invocations meet: a barrier, a subgroup's operation ----
+  // Alone (a call, not a workgroup's dispatch), an invocation is a workgroup and a subgroup of one; in a dispatch, the
+  // meeting's result if met (met), or else the run stops here, its arguments noted.
+  void sync(const Node& n, W* out) {
+    int k = words(n.ty);
+    std::vector<W> args;
+    for (int i = 0; i < n.nk; i++) {
+      size_t o = args.size();
+      args.resize(o + words(at(kid(n, i)).ty));
+      eval(kid(n, i), args.data() + o);
+    }
+    memset(out, 0, 4 * k);
+    if (discarded) return;
+    if (!meet) {
+      if (n.a == B_SUBGROUP) subgroupOp(n, {args.data()}, 0, out);
+      return;
+    }
+    if (meet->passed < (int)met->size()) {
+      const std::vector<W>& r = (*met)[meet->passed++][inv];
+      memcpy(out, r.data(), 4 * k);
+      return;
+    }
+    meet->node = int(&n - u.nodes.data()), meet->args = std::move(args), discarded = true;
+  }
+  // a subgroup's operation (n), for invocation me of the subgroup's invocations, each one's arguments in args
+  void subgroupOp(const Node& n, const std::vector<const W*>& args, int me, W* out) {
+    int t = n.ty, k = words(t), m = (int)args.size();
+    int xk = n.nk ? words(at(kid(n, 0)).ty) : 0;  // the first argument's words (then its id, mask or delta)
+    switch (n.b) {
+      case S_ELECT: *out = me == 0; return;
+      case S_ALL: case S_ANY: {
+        bool all = true, any = false;
+        for (const W* a : args) all = all && a[0], any = any || a[0];
+        *out = n.b == S_ALL ? all : any;
+        return;
+      }
+      case S_BROADCAST_FIRST: memcpy(out, args[0], 4 * k); return;
+      case S_BROADCAST: case S_SHUFFLE: case S_SHUFFLE_XOR: case S_SHUFFLE_UP: case S_SHUFFLE_DOWN: {
+        int64_t d = args[me][xk];
+        int64_t from = n.b == S_SHUFFLE_XOR ? (me ^ d) : n.b == S_SHUFFLE_UP ? me - d : n.b == S_SHUFFLE_DOWN ? me + d : d;
+        if (from >= 0 && from < m) memcpy(out, args[from], 4 * k);  // (else none's: 0)
+        return;
+      }
+    }
+    // a reduction over all of them, or a scan over those before me (exclusive) or up to me (inclusive), in their order
+    int b = n.b, end = m;
+    if (b == S_EXCLUSIVE_ADD || b == S_EXCLUSIVE_MUL) end = me;
+    if (b == S_INCLUSIVE_ADD || b == S_INCLUSIVE_MUL) end = me + 1;
+    if (b == S_EXCLUSIVE_ADD || b == S_INCLUSIVE_ADD) b = S_ADD;
+    if (b == S_EXCLUSIVE_MUL || b == S_INCLUSIVE_MUL) b = S_MUL;
+    bool f = t == F32 || isVec(t), s = t == I32;
+    for (int c = 0; c < k; c++) {
+      W acc = b == S_ADD || b == S_OR || b == S_XOR ? (f ? B(0.0f) : 0u) : b == S_MUL ? (f ? B(1.0f) : 1u) : b == S_AND ? ~0u
+            : b == S_MIN ? (f ? B(INFINITY) : s ? (W)INT32_MAX : ~0u) : (f ? B(-INFINITY) : s ? (W)INT32_MIN : 0u);
+      for (int i = 0; i < end; i++) {
+        W v = args[i][c];
+        switch (b) {
+          case S_ADD: acc = f ? B(F(acc) + F(v)) : acc + v; break;
+          case S_MUL: acc = f ? B(F(acc) * F(v)) : acc * v; break;
+          case S_MIN: acc = f ? B(std::fmin(F(acc), F(v))) : s ? (W)std::min((int32_t)acc, (int32_t)v) : std::min(acc, v); break;
+          case S_MAX: acc = f ? B(std::fmax(F(acc), F(v))) : s ? (W)std::max((int32_t)acc, (int32_t)v) : std::max(acc, v); break;
+          case S_AND: acc &= v; break;
+          case S_OR: acc |= v; break;
+          case S_XOR: acc ^= v; break;
+        }
+      }
+      out[c] = acc;
+    }
   }
 
   // ---- textures ----
@@ -925,7 +1035,7 @@ struct Run {
         if (stored(kid(n, 0))) {
           std::vector<W> w(words(t.ty));
           eval(kid(n, 1), w.data());
-          if (!helper && !quiet) store(kid(n, 0), w.data());
+          if (!mute()) store(kid(n, 0), w.data());
           return NEXT;
         }
         if (t.op == LOCAL) {  // the whole value first, then the slot: the value may read what it replaces (v = vec2f(v.y, v.x))
@@ -1102,13 +1212,30 @@ V valueOf(const Unit& u, Run& r, int t, const W* w) {
 
 // gpu@call(sym, args): the gpu fn sym's unit run on args
 // a call's arguments as words (its groups, r's)
-std::vector<W> argsOf(Run& r, const std::vector<V>& a) {
+// A group of workgroup memory (g), each of its resources the zeroed bytes it is (into m, a map, where it lacks them; m
+// nil: a new map).
+V workgroupOf(Run& r, const Group& g, V m) {
+  if (m == NIL) m = box(make<Map>());
+  volatile V keep = m;
+  (void)keep;
+  for (const Binding& b : g.bindings) {
+    V have;
+    bool method = false;
+    if (fieldOf(m, intern(b.name), &have, &method) && !method) continue;
+    Buf* bytes = newBuf('b', r.sizeB(b.ty));
+    mapPut(as<Map>(m), b.name, box(bytes));
+  }
+  return m;
+}
+std::vector<W> argsOf(Run& r, std::vector<V>& a) {
   const Unit& u = r.u;
   const Fn& fn = u.fns.back();
   std::vector<W> in;
   for (size_t i = 0; i < fn.types.size(); i++) {
     size_t at = in.size();
     in.resize(at + r.words(fn.types[i]));
+    if (isGroup(fn.types[i]) && u.groups[fn.types[i] - GROUP].workgroup() && (a[i] == NIL || is(a[i], K::Map)))
+      a[i] = workgroupOf(r, u.groups[fn.types[i] - GROUP], a[i]);  // workgroup memory: zeroed, where it isn't given
     if (isGroup(fn.types[i])) {  // a group: a map of its resources, read and set where they are
       if (!is(a[i], K::Map)) ERR("@argument argument %s of %s is a %s, a map of its resources, got %s", fn.params[i].c_str(), fn.name.c_str(), tyName(u, fn.types[i]), typeName(a[i]));
       in[at] = (W)r.groups.size();
@@ -1642,6 +1769,151 @@ V n_gpuDraw(V o) {
   return result();
 }
 
+// ---- gpuDispatch: a compute fn's workgroups on the CPU, as the GPU runs them ----
+// gpuDispatch(f, {workgroups: n or [x, y, z], groups, consts, immediates, subgroupSize}): the gpu compute fn f run for
+// each invocation of each workgroup, given its ComputeIn (x, y, z: its place among them all; local: its index in its
+// workgroup) and SubgroupIn (its subgroup's invocations: subgroupSize of them, 32 unless given, in the order of their
+// local index). groups: its groups, in the pipeline's order (a list, as g.compute's groups) or by their type's name (a
+// map); each workgroup's memory is its own, zeroed. A workgroup whose fns meet (a barrier, a subgroup's operation) runs as
+// Run::Meet runs it; each meeting is in uniform control flow (WGSL's rule), so every invocation of a workgroup meets at
+// the same ones, in the same order.
+V n_gpuDispatch(V f, V o) {
+  if (!is(f, K::Fn)) ERR("@argument gpuDispatch(f, o): f is a gpu compute fn, got %s", typeName(f));
+  std::shared_ptr<const Unit> p = gpuUnitOf(as<::Fn>(f)->name);
+  if (!p || p->fns.back().stage != GPU_COMPUTE) ERR("@argument gpuDispatch(): f is a gpu compute fn, got %s", symName(as<::Fn>(f)->name).c_str());
+  if (!is(o, K::Map)) ERR("@argument gpuDispatch(f, o): o is a map ({workgroups, groups, ...}), got %s", typeName(o));
+  const Unit& u = *p;
+  const Fn& fn = u.fns.back();
+  auto whole = [&](V v, double lo, double hi, const char* what) {
+    if (!isNum(v) || num(v) != std::floor(num(v)) || num(v) < lo || num(v) > hi) ERR("@argument gpuDispatch(): %s is a whole number from %g to %g, got %s", what, lo, hi, toStr(v, true).c_str());
+    return (uint32_t)num(v);
+  };
+  uint32_t count[3] = {1, 1, 1};
+  V wg = opt(o, "workgroups");
+  if (is(wg, K::List)) {
+    if (as<List>(wg)->size() < 1 || as<List>(wg)->size() > 3) ERR("@argument gpuDispatch(): workgroups is a number, or a list of 1 to 3");
+    for (size_t i = 0; i < as<List>(wg)->size(); i++) count[i] = whole(as<List>(wg)->v()[i], 0, 65535, "each of workgroups");
+  } else count[0] = whole(wg, 0, 65535, "workgroups");
+  V sg = opt(o, "subgroupSize");
+  uint32_t subgroup = sg == NIL ? 32 : whole(sg, 1, 128, "subgroupSize");
+  if (subgroup & (subgroup - 1)) ERR("@argument gpuDispatch(): subgroupSize is a power of 2 (4 to 128 on a GPU), got %u", subgroup);
+
+  V groups = opt(o, "groups"), consts = opt(o, "consts");
+  std::vector<std::string> bound;
+  if (!is(groups, K::Map) && groups != NIL) {
+    List* fs = make<List>();
+    volatile V keepFs = box(fs);
+    (void)keepFs;
+    fs->v().push_back(f);
+    bound = gpuGroupNames(box(fs), consts);
+  }
+  auto groupOf = [&](int t) -> V {
+    std::string name = tyName(u, t);
+    if (is(groups, K::Map)) {
+      V g = opt(groups, name.c_str());
+      if (g == NIL) ERR("@argument gpuDispatch(): groups has no %s", name.c_str());
+      return g;
+    }
+    for (size_t i = 0; i < bound.size(); i++)
+      if (bound[i] == name) {
+        if (!is(groups, K::List) || i >= as<List>(groups)->size()) ERR("@argument gpuDispatch(): groups is a list of %ld groups (as g.compute's), got %s", (long)bound.size(), toStr(groups, true).c_str());
+        return as<List>(groups)->v()[i];
+      }
+    return box(make<Map>());  // (a group it doesn't use)
+  };
+
+  // its arguments' words, but for its workgroup memory and its built-ins (set for each workgroup, and invocation)
+  Run r0{u};
+  List* held = make<List>();  // the groups (r0.groups) the GC keeps
+  volatile V keepHeld = box(held);
+  (void)keepHeld;
+  std::vector<W> in;
+  int computeIn = -1, subgroupIn = -1;
+  std::vector<std::pair<int, int>> shared;  // each workgroup memory group: its word, its group
+  for (size_t i = 0; i < fn.types.size(); i++) {
+    int t = fn.types[i], at = (int)in.size();
+    in.resize(at + r0.words(t));
+    if (isGroup(t) && u.groups[t - GROUP].workgroup()) {
+      shared.push_back({at, t - GROUP});
+      in[at] = (W)r0.groups.size(), r0.groups.push_back(NIL), held->v().push_back(NIL);
+    } else if (isGroup(t)) {
+      V g = groupOf(t);
+      if (!is(g, K::Map)) ERR("@argument gpuDispatch(): a group (%s) is a map of its resources, got %s", tyName(u, t), typeName(g));
+      in[at] = (W)r0.groups.size(), r0.groups.push_back(g), held->v().push_back(g);
+    } else if ((int)i == fn.immediate) {
+      V c = opt(o, "immediates");
+      if (c == NIL) ERR("@argument gpuDispatch(): %s's %s is an immediate<%s>: give its value in immediates", fn.name.c_str(), fn.params[i].c_str(), tyName(u, t));
+      wordsOf(u, r0, c, t, in.data() + at, "immediates");
+    } else if (fn.consts[i]) {
+      V c = is(consts, K::Map) ? opt(consts, fn.params[i].c_str()) : NIL;
+      if (c == NIL) ERR("@argument gpuDispatch(): %s's %s is const: give its value in consts", fn.name.c_str(), fn.params[i].c_str());
+      wordsOf(u, r0, c, t, in.data() + at, "consts." + fn.params[i]);
+    } else if (std::string(tyName(u, t)) == "SubgroupIn") subgroupIn = at;
+    else computeIn = at;
+  }
+
+  bool meets = std::any_of(u.nodes.begin(), u.nodes.end(), [](const Node& n) { return isSync(n); });
+  uint32_t sx = fn.size[0], sy = fn.size[1], size = sx * sy * fn.size[2];
+  std::vector<std::vector<W>> ins(size, in);
+  for (uint32_t wz = 0; wz < count[2]; wz++)
+    for (uint32_t wy = 0; wy < count[1]; wy++)
+      for (uint32_t wx = 0; wx < count[0]; wx++) {
+        for (auto [at, g] : shared) {  // this workgroup's memory
+          V m = workgroupOf(r0, u.groups[g], NIL);
+          r0.groups[in[at]] = m, held->v()[in[at]] = m;
+        }
+        for (uint32_t l = 0; l < size; l++) {
+          W* w = ins[l].data();
+          if (computeIn >= 0) {
+            uint32_t lx = l % sx, ly = l / sx % sy, lz = l / (sx * sy);
+            w[computeIn] = wx * sx + lx, w[computeIn + 1] = wy * sy + ly, w[computeIn + 2] = wz * fn.size[2] + lz, w[computeIn + 3] = l;
+          }
+          if (subgroupIn >= 0) w[subgroupIn] = l % subgroup, w[subgroupIn + 1] = subgroup;
+        }
+        auto run = [&](uint32_t l, Run::Meet* m, const std::vector<std::vector<std::vector<W>>>* met) {
+          Run r{u};
+          r.groups = r0.groups, r.meet = m, r.met = met, r.inv = (int)l;
+          W out[1];
+          r.call((int)u.fns.size() - 1, ins[l].data(), out);
+        };
+        if (!meets) {  // none meet: one after another
+          for (uint32_t l = 0; l < size; l++) run(l, nullptr, nullptr);
+          continue;
+        }
+        std::vector<Run::Meet> lanes(size);
+        std::vector<std::vector<std::vector<W>>> met;
+        for (;;) {
+          for (uint32_t l = 0; l < size; l++) {
+            Run::Meet& m = lanes[l];
+            m.read = 0, m.passed = 0, m.node = -1, m.args.clear();
+            run(l, &m, &met);
+          }
+          int x = lanes[0].node;
+          for (uint32_t l = 1; l < size; l++)
+            if (lanes[l].node != x) {
+              int at = x >= 0 ? x : lanes[l].node;
+              ERR("@gpu %s: the %s() at %s:%d runs in some of a workgroup's invocations and not others (WGSL meets there only in uniform control flow)",
+                  fn.name.c_str(), u.nodes[at].s.c_str(), fn.file.c_str(), u.nodes[at].line);
+            }
+          if (x < 0) break;  // the last run met nothing new: it ran to the end, for real
+          const Node& n = u.nodes[x];
+          std::vector<std::vector<W>> got(size);
+          if (n.a == B_SUBGROUP)
+            for (uint32_t first = 0; first < size; first += subgroup) {
+              uint32_t m = std::min(subgroup, size - first);
+              std::vector<const W*> args;
+              for (uint32_t i = 0; i < m; i++) args.push_back(lanes[first + i].args.data());
+              for (uint32_t i = 0; i < m; i++) {
+                got[first + i].assign(std::max(1, r0.words(n.ty)), 0);
+                r0.subgroupOp(n, args, (int)i, got[first + i].data());
+              }
+            }
+          met.push_back(std::move(got));
+        }
+      }
+  return NIL;
+}
+
 // gpuPack(f, "G.r", value): the bytes a GPU reads for resource r of group type G (a type of f's file, or one it
 // imports), which f takes or a gpu fn it calls does: value laid out as WGSL lays out r's type (a storage list: a list of
 // its elements). gpuUnpack(f, "G.r", bytes): the value back. "immediate" in place of G.r: f's immediate<T>, a T.
@@ -1715,11 +1987,32 @@ V n_gpuUnpack(V f, V name, V buf) {
   }
   return box(l);
 }
+// workgroupBarrier(), storageBarrier(), subgroupAdd(x), ...: a gpu compute fn's (Run::sync runs them there). Called
+// anywhere else, an invocation is alone: a workgroup and a subgroup of one.
+V n_barrier() { return NIL; }
+V n_same(V x) { return x; }
+V n_same2(V x, V) { return x; }
+V n_elect() { return TRUE_; }
+V n_filled(V x, float v) {  // x's shape (a number, or a vector), each number v
+  if (!is(x, K::Buf)) return box((double)v);
+  Buf* b = newBuf('f', as<Buf>(x)->n);
+  for (size_t i = 0; i < b->n; i++) ((float*)b->p)[i] = v;
+  return box(b);
+}
+V n_none(V x) { return n_filled(x, 0); }  // an exclusive add's, of none before it
+V n_ones(V x) { return n_filled(x, 1); }  // an exclusive product's
 }  // namespace
 int byteSize(const Unit& u, int t) { return Run{u}.sizeB(t); }
 }  // namespace gpu
 
 void gpuEvalInit() {
   native<gpu::n_gpuCall>("gpu@call"), native<gpu::n_gpuPack>("gpuPack"), native<gpu::n_gpuUnpack>("gpuUnpack");
-  native<gpu::n_gpuQuad>("gpuQuad"), native<gpu::n_gpuDraw>("gpuDraw");
+  native<gpu::n_gpuQuad>("gpuQuad"), native<gpu::n_gpuDraw>("gpuDraw"), native<gpu::n_gpuDispatch>("gpuDispatch");
+  native<gpu::n_barrier>("workgroupBarrier"), native<gpu::n_barrier>("storageBarrier"), native<gpu::n_elect>("subgroupElect");
+  for (const char* n : {"subgroupAdd", "subgroupMul", "subgroupMin", "subgroupMax", "subgroupAnd", "subgroupOr", "subgroupXor",
+                        "subgroupInclusiveAdd", "subgroupInclusiveMul", "subgroupAll", "subgroupAny", "subgroupBroadcastFirst"})
+    native(n, callable<gpu::n_same>(), 1);
+  for (const char* n : {"subgroupBroadcast", "subgroupShuffle", "subgroupShuffleXor", "subgroupShuffleUp", "subgroupShuffleDown"})
+    native(n, callable<gpu::n_same2>(), 2);
+  native<gpu::n_none>("subgroupExclusiveAdd"), native<gpu::n_ones>("subgroupExclusiveMul");
 }

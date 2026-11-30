@@ -411,6 +411,83 @@ test "atomics: what many invocations add up to, on the GPU as on the CPU" {
   expect back.claims == 1 && cpu.stats.claims == 1 && back.first >= 1 && back.first <= 1000 && cpu.stats.first == 1
 }
 
+// Workgroup memory and barriers: each workgroup sums its 64 numbers in shared memory, halving at each barrier, and counts
+// its invocations with a shared atomic; gpuDispatch runs the workgroups on the CPU as the GPU does.
+type Tile = {sums: workgroup<list<num>, 64>, seen: workgroup<atomic<u32>>}
+type Sums = {vals: storage<list<num>>, sums: storage<list<num>>, seen: storage<list<u32>>}
+gpu compute(64) fn tileSum(c: ComputeIn, t: Tile, s: Sums) {
+  t.sums[c.local] = s.vals[c.x]
+  t.seen.add(1)
+  workgroupBarrier()
+  var step: u32 = 32
+  while step > 0 {
+    if c.local < step { t.sums[c.local] = t.sums[c.local] + t.sums[c.local + step] }
+    workgroupBarrier()
+    step = step / 2
+  }
+  if c.local == 0 { s.sums[c.x / 64] = t.sums[0] }
+  if c.local == 63 { s.seen[c.x / 64] = t.seen.load() }
+}
+
+test "workgroup memory: barriers between a workgroup's invocations, on the GPU as gpuDispatch runs them" {
+  var vals = f32s(256)
+  for i in 0..256 { vals[i] = (i * 37) % 101 }
+  var sums = g.storage(f32s(4))
+  var seen = g.storage(u32s(4))
+  var k = g.compute({entry: tileSum, groups: [g.group({vals: g.storage(vals), sums: sums, seen: seen})]})
+  g.run(k, 256)
+  var cpu = {vals: vals, sums: f32s(4), seen: u32s(4)}
+  gpuDispatch(tileSum, {workgroups: 4, groups: [cpu]})
+  var gs = sums.read(f32s(4))
+  var gn = seen.read(u32s(4))
+  var want = 0
+  for i in 0..64 { want += vals[i] }
+  var same = true
+  for i in 0..4 { if gs[i] != cpu.sums[i] || gn[i] != cpu.seen[i] || gn[i] != 64 { same = false } }
+  expect same && gs[0] == want
+  expect wgsl(tileSum).wgsl.has("var<workgroup> Tile_sums: array<f32, 64>;")
+}
+
+// Subgroups: a compute fn's operations across its subgroup's invocations, where the device has them. The CPU's
+// subgroups are as big as the GPU says its are.
+type Lanes = {size: storage<list<u32>>, ops: storage<list<u32>>, sums: storage<list<num>>}
+gpu compute(64) fn laneOps(c: ComputeIn, s: SubgroupIn, o: Lanes) {
+  var n: u32 = subgroupAdd(1)
+  var before: u32 = subgroupExclusiveAdd(1)
+  var flags: u32 = 0
+  if before == s.id { flags = flags | 1 }
+  if subgroupShuffleXor(s.id, 1) == (s.id ^ 1) || s.size == 1 { flags = flags | 2 }
+  if subgroupBroadcastFirst(s.id) == 0 { flags = flags | 4 }
+  if subgroupElect() == (s.id == 0) { flags = flags | 8 }
+  var all = subgroupAll(s.id < s.size)
+  var any = subgroupAny(s.id >= s.size)
+  if all && !any { flags = flags | 16 }
+  o.size[c.x] = s.size
+  o.ops[c.x] = n * 256 + flags
+  o.sums[c.x] = subgroupInclusiveAdd(c.local) + subgroupMax(c.local) * 1000
+}
+
+test "subgroups: their sums, scans, shuffles and votes, on the GPU as gpuDispatch runs them" {
+  expect wgsl(laneOps).enables == "enable subgroups;\n"
+  if g.subgroups == nil {
+    expect err(fn() { g.compute({entry: laneOps, groups: [g.group({size: g.storage(u32s(64)), ops: g.storage(u32s(64)), sums: g.storage(f32s(64))})]}) }).has("hasn't them")
+    return
+  }
+  var size = g.storage(u32s(128))
+  var ops = g.storage(u32s(128))
+  var sums = g.storage(f32s(128))
+  var k = g.compute({entry: laneOps, groups: [g.group({size: size, ops: ops, sums: sums})]})
+  g.run(k, 128)
+  var gsize = size.read(u32s(128))
+  var cpu = {size: u32s(128), ops: u32s(128), sums: f32s(128)}
+  gpuDispatch(laneOps, {workgroups: 2, groups: [cpu], subgroupSize: gsize[0]})
+  var gops = ops.read(u32s(128))
+  var gsums = sums.read(f32s(128))
+  var same = true
+  for i in 0..128 { if gsize[i] != cpu.size[i] || gops[i] != cpu.ops[i] || gsums[i] != cpu.sums[i] { same = false } }
+  expect same && gops[0] == gsize[0] * 256 + 31
+}
+
 // Const parameters: each set of values its own pipeline, without the resources the values rule out
 type Out = {vals: storage<list<num>>}
 type Extra = {bias: storage<list<num>>}

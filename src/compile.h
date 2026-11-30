@@ -150,11 +150,12 @@ bool lowerViews(const std::string& source, const std::string& path, LoweredView&
 // stage: 0 a plain gpu fn, else a GPU entry point (gpu vertex fn, gpu fragment fn, gpu compute(x, y, z) fn); p: at `fn`
 enum GpuStage { GPU_PLAIN, GPU_VERTEX, GPU_FRAGMENT, GPU_COMPUTE };
 struct GpuFnSrc { int sym; const char* p; int line; int stage = GPU_PLAIN; int size[3] = {1, 1, 1}; };
-// What a gpu entry point is given (the GPU's built-in values), as fut shapes: VertexIn, FragmentIn, ComputeIn. Their
+// What a gpu entry point is given (the GPU's built-in values), as fut shapes: VertexIn, FragmentIn, ComputeIn, SubgroupIn
+// (a compute invocation's place in its subgroup, and the subgroup's size). Their
 // fields are the same structs' in a gpu fn (wgsl.cpp).
 inline const char* gpuInputShape(const std::string& n) {
   return n == "VertexIn" ? "{index: u32, instance: u32}" : n == "FragmentIn" ? "{coord: vec4f, front: bool}"
-       : n == "ComputeIn" ? "{x: u32, y: u32, z: u32, local: u32}" : nullptr;
+       : n == "ComputeIn" ? "{x: u32, y: u32, z: u32, local: u32}" : n == "SubgroupIn" ? "{id: u32, size: u32}" : nullptr;
 }
 // the stage a word after `gpu` names (vertex, fragment, compute), or GPU_PLAIN
 inline int gpuStageNamed(const Tok& t) {
@@ -181,6 +182,7 @@ struct GpuInfo {  // name: as fut calls it. decls: each struct, const and fn of 
   std::string immediate;                  // an entry point's immediate<T>: T's name ("" if none), and its size in bytes
   int immediateSize = 0;
   std::vector<std::string> tableOps;      // the texture methods its fns call on a table's textures (sample, load, ...)
+  std::string enables;                    // the enable lines its WGSL needs before everything else ("enable subgroups;\n")
   std::vector<std::string> consts;        // an entry point's const parameters, unbound: wgslFor(f, {name: value}) binds them
   std::shared_ptr<const gpu::Unit> emitted;  // what wgsl is made from: unit with its fns specialized for their consts (null: unit)
   std::vector<std::string> lines;         // each line of wgsl: the fut source it came from ("path:line, in gpu fn f"), or ""
