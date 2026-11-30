@@ -764,7 +764,7 @@ struct Lower : Passes {
       case ir::LISTEND: {  // a list's bytes' end, or 0
         if (dead) return;
         u32 a = getX(i.a, 9), d = dstX(v);
-        E(mvn(9, a)), E(tstptr(9));
+        E(mvn(10, a)), E(tstptr(10));  // (not x9: a may be there)
         int np = E(bcond(NE));
         E(andaddr(9, a)), E(ldrh(10, 9)), E(cmpwi(10, (u32)K::List));
         int nl = E(bcond(NE));

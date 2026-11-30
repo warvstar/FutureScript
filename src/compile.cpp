@@ -1164,6 +1164,7 @@ struct Compiler : Gen, Namespaces {
   // pass 2 before the call, which makes it), m's body with self = r.
   bool inlineMethod(int sym, int base, int n) {
     tick();
+    if (!sym) return false;  // (a plain call: no method site, as callWindow counts them)
     const IC* c = methodSite(sym);
     if (!c || stepsOn) return false;
     Tier* t = nullptr;

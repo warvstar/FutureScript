@@ -13,3 +13,6 @@ var d = conv2(1000) print("{len(d)} {d[50]} {d[51]} {cnt(d)}")  // expect: 1000 
 print(fillF([1], 3))  // expect: [1, false, false, false]
 print("{cnt(fill(100000))} {len(fillF(fill(5), 70000))}")  // expect: 100000 70005
 try { print(fillF({}, 3)) } catch e { print(e) }  // expect: map has no key 'push' to call
+// a plain call before it (no method site: the push keeps its feedback), entered mid-loop with the list in a slot
+fn timed(n) { var t = clock() var fs = [] for i in 0..n { fs.push(true) } var t2 = clock() return len(fs) + (t2 >= t ? 0 : 1) }
+print(timed(2000000))  // expect: 2000000
