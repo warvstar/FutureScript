@@ -2,9 +2,19 @@
 
 pub gpu var ALL: u32
 
+// build(runner, d): a geometry as geometry(d) makes (of triangles or voxels; not clusters), built by gpu compute fns,
+// on the runner: g.runner() (std/gpu) on the GPU, where its words stay, or cpu() on the CPU, the same words. Its
+// triangles in a linear BVH (a leaf each), quick to build; its voxels in the octree geometry(d) builds, word for word.
+// {kind, structure, triangles | voxels, nodes, serial, header (its first 12 words), size (its words), buffer (the
+// runner's), words (cpu()'s)}; a scene's instance takes it as a geometry, g.scene copying a GPU one's words in there
+pub fn build(r, d): map
+
 // cluster(triangles | {triangles | positions, indices, prefer}): up to 256 triangles, built once, which
 // geometry({clusters}) gathers quickly (a CLAS)
 pub fn cluster(d): map
+
+// a runner of build's gpu compute fns on the CPU (by gpuDispatch), as the GPU runs them
+pub fn cpu()
 
 // geometry(triangles | {triangles | positions, indices | clusters: [cluster's], prefer: "trace" | "build", structure:
 // "bvh"} | {voxels: {size, cells | points}, structure: "svo"}): a bottom level, which a scene's instances place: {kind,

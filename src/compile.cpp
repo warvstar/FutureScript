@@ -744,8 +744,10 @@ struct Compiler : Gen, Namespaces {
         }
         ty.code = TY_MAP;
       } else if (!ty.code) {
+        int raw = moduleAlias(prev.sym) ? -1 : prev.sym;  // (a package's file's names get its prefix: not these)
         Tok n = topName(prev);
         Global* g = findGlobal(n.sym);
+        if (!g && raw >= 0 && gpuInputShape(symName(raw))) n.sym = raw;
         if (const char* shape = !g ? gpuInputShape(symName(n.sym)) : nullptr) {  // VertexIn ...: a gpu entry's inputs
           Lexer outer = lx;
           Tok c = cur, p = prev;

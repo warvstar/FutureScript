@@ -40,6 +40,7 @@ extern gpu fn fg_open(int, int, int): long
 extern gpu fn fg_buffer(long, ptr, long, int): long
 extern gpu fn fg_write(long, long, ptr, long)
 extern gpu fn fg_writeAt(long, long, long, ptr, long)
+extern gpu fn fg_copy(long, long, long, long, long, long)
 extern gpu fn fg_read(long, long, ptr, long): long
 extern gpu fn fg_shader(long, str): long
 extern gpu fn fg_compute(long, long, str, str): long
@@ -267,8 +268,14 @@ pub class Buffer {
   var h = 0
   var bytes = 0
   var cpu  // while g records: what it holds, as the CPU replays it (each write over the ones before)
-  fn init(g, data: f32s | u32s | i32s | u8s, usage: num) {
+  fn init(g, data, usage: num) {  // data: f32s, u32s, i32s or u8s; or a number of bytes, all 0
     self.g = g
+    if typeOf(data) == "number" {
+      self.bytes = data
+      self.h = check(fg_buffer(g.h, nil, data, usage), "gpu buffer")
+      if g.recording { self.cpu = u8s(data) }
+      return
+    }
     self.bytes = data.bytes()
     self.h = check(fg_buffer(g.h, data, self.bytes, usage), "gpu buffer")
     self.keep(data)
@@ -293,6 +300,12 @@ pub class Buffer {
     var out = into == nil ? f32s(self.bytes / 4) : into
     check(fg_read(self.g.h, self.h, out, out.bytes()), "gpu read")
     return out
+  }
+  // bytes of it from `from` into dst at `to` (each a multiple of 4), on the GPU
+  fn copyTo(dst: Buffer, from: num, to: num, bytes: num) {
+    if from + bytes > self.bytes || to + bytes > dst.bytes { throw "gpu copyTo(): {bytes} bytes from {from} of {self.bytes} into {to} of {dst.bytes}" }
+    fg_copy(self.g.h, self.h, from, dst.h, to, bytes)
+    checked("gpu copyTo")
   }
   fn free() { if self.h != 0 { fg_release(self.h) self.h = 0 } }
 }
@@ -410,18 +423,28 @@ pub class Scene : Group {
     if typeOf(s) != "map" || s.words == nil || s.key == nil { throw "gpu scene: a scene is rays.scene's (\{words, key, ...}), got {typeOf(s)}" }
     var buf = self.res.words
     var bytes = s.words.bytes()
-    if buf != nil && bytes <= buf.bytes {
-      if self.scene.key == s.key {
-        fg_writeAt(self.g.h, buf.h, 0, s.words, 16)
-        var tail = s.words.slice(s.top * 4, s.words.len())
-        fg_writeAt(self.g.h, buf.h, s.top * 16, tail, tail.bytes())
-      } else { fg_writeAt(self.g.h, buf.h, 0, s.words, bytes) }
-    } else {
+    if buf != nil && bytes <= buf.bytes && self.scene.key == s.key {
+      fg_writeAt(self.g.h, buf.h, 0, s.words, 16)
+      var tail = s.words.slice(s.top * 4, s.words.len())
+      fg_writeAt(self.g.h, buf.h, s.top * 16, tail, tail.bytes())
+      self.scene = s
+      return
+    }
+    if buf != nil && bytes <= buf.bytes { fg_writeAt(self.g.h, buf.h, 0, s.words, bytes) } else {
       if buf != nil {
         super.free()  // (its bind groups hold the old buffer)
         buf.free()
       }
-      self.res.words = Buffer(self.g, s.words, 9)
+      buf = Buffer(self.g, s.words, 9)
+      self.res.words = buf
+    }
+    // geometries built on the GPU (rays.build(g.runner(), ...)): their words copied in there
+    if s.fills != nil {
+      for f in s.fills {
+        var from = f.geometry.buffer
+        if !isa(from, Buffer) || from.g != self.g { throw "gpu scene: a geometry built on the GPU is built by this gpu's runner (g.runner())" }
+        from.copyTo(buf, 0, f.at * 16, f.geometry.size * 4)
+      }
     }
     self.scene = s
   }
@@ -541,6 +564,7 @@ pub class Gpu {
   var f16 = false  // the device has shader-f16: gpu fns may use f16 and its vectors
   var subgroups  // the device has subgroups: [their smallest size, their largest] (nil: it hasn't)
   var blankTex
+  var builder  // its runner (g.runner())
   // the 1 x 1 opaque black texture in a table's empty slots, as the device's resource table's read
   fn blank(): Texture {
     if self.blankTex == nil { self.blankTex = Texture(self, {width: 1, height: 1, data: u8s([0, 0, 0, 255])}) }
@@ -733,6 +757,23 @@ pub class Gpu {
     p.bind = bindings(self, p.h, o.bind)
     return p
   }
+  // run a compute pipeline's workgroups: [x, y, z] (each up to 65535)
+  fn dispatch(p: Pipeline, workgroups: list) {
+    if workgroups.len() < 1 || workgroups.len() > 3 { throw "gpu dispatch(): workgroups is [x, y, z], 1 to 3 of them" }
+    var w = [1, 1, 1]
+    for i in 0..workgroups.len() { w[i] = workgroups[i] }
+    for x in w { if typeOf(x) != "number" || x < 0 || x > 65535 || x != floor(x) { throw "gpu dispatch(): each of workgroups is a whole number to 65535, got {x}" } }
+    setImmediates(p, "dispatch")
+    fg_dispatch(self.h, p.h, p.binds(), w[0], w[1], w[2])
+    checked("gpu dispatch")
+  }
+  // a storage buffer of bytes, all 0
+  fn zeros(bytes: num): Buffer { return Buffer(self, bytes, 9) }
+  // the runner rays.build builds geometries on here: rays.build(g.runner(), d), their words staying on the GPU
+  fn runner(): Runner {
+    if self.builder == nil { self.builder = Runner(self) }
+    return self.builder
+  }
   // run a compute pipeline over n items: ceil(n / size) workgroups
   fn run(p: Pipeline, n: num) {
     var groups = int((n + p.size - 1) / p.size)
@@ -921,6 +962,50 @@ fn enables(g, info, what): str {
 fn stageOf(info, stage, what) {
   if info.stage != stage { throw "gpu {what}: {info.name} is {info.stage == nil ? "a plain gpu fn" : "a gpu " + info.stage + " fn"}, not a gpu {stage} fn" }
   return info
+}
+
+// std/rays' builders' way onto the GPU (rays.build(g.runner(), d)): buffers of words, and their gpu compute fns run as
+// pipelines made once each, over n invocations (a 2D grid of workgroups past 65535 of them; Args' stride the grid's
+// width)
+pub class Runner {
+  var g
+  var pipes
+  fn init(g) {
+    self.g = g
+    self.pipes = {}
+  }
+  fn zeros(words: num): Buffer { return self.g.zeros(4 * (words < 1 ? 1 : words)) }
+  fn upload(data): Buffer { return self.g.storage(data.len() == 0 ? u32s(1) : data) }
+  fn run(name: str, f, n: num, groups: list, args: map) {
+    if n == 0 { return }
+    if !self.pipes.has(name) { self.pipes[name] = self.g.compute({entry: f}) }
+    var p = self.pipes[name]
+    var size = p.size
+    var wgs = int((n + size - 1) / size)
+    var x = wgs < 65535 ? wgs : 65535
+    var im = {n: n, stride: size * x, a: 0, b: 0, c: 0, d: 0, e: 0, f: 0}
+    for k in args.keys() { im[k] = args[k] }
+    var gs = []
+    for m in groups { gs.push(self.g.group(m)) }
+    p.groups = gs
+    p.immediates = im
+    self.g.dispatch(p, [x, int((wgs + x - 1) / x), 1])
+    for gr in gs { gr.free() }
+  }
+  fn read(b: Buffer, at: num, words: num): u32s {
+    if at == 0 { return b.read(u32s(words)) }
+    var t = self.g.zeros(4 * words)
+    b.copyTo(t, 4 * at, 0, 4 * words)
+    var out = t.read(u32s(words))
+    t.free()
+    return out
+  }
+  fn write(b: Buffer, at: num, data: u32s) {
+    fg_writeAt(self.g.h, b.h, 4 * at, data, data.bytes())
+    checked("gpu write")
+  }
+  fn free(b: Buffer) { b.free() }
+  fn local(b) { return nil }
 }
 
 // the bytes of its immediates, set for the draw or run about to go

@@ -1,12 +1,14 @@
-// The public interface of package gpu 0.3.0 (gpu.fut), written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of package gpu 0.4.0 (gpu.fut), written by `fut api`. `fut test` fails while it is out of date.
 
 pub class Buffer {
   var bytes = 0
   var cpu
   var g
   var h = 0
+  // bytes of it from `from` into dst at `to` (each a multiple of 4), on the GPU
+  fn copyTo(dst: Buffer, from: num, to: num, bytes: num)
   fn free()
-  fn init(g, data: f32s | u32s | i32s | u8s, usage: num)
+  fn init(g, data, usage: num)
   fn keep(data)
   // its contents, back from the GPU: into a new f32s, or into `into` (a buffer no bigger than this one)
   fn read(into)
@@ -31,6 +33,7 @@ pub class Frame {
 
 pub class Gpu {
   var blankTex
+  var builder
   var clear = 0
   var draws
   var f16 = false
@@ -52,6 +55,8 @@ pub class Gpu {
   // gpu compute fn, whose WGSL comes along (after shader's, if given) and whose workgroup is its own, and groups: a
   // g.group for each group it takes, in order, and consts: its const parameters' values ({name: value}, wgslFor's)
   fn compute(o: map): Pipeline
+  // run a compute pipeline's workgroups: [x, y, z] (each up to 65535)
+  fn dispatch(p: Pipeline, workgroups: list)
   // begin a frame cleared to 0xRRGGBB; present() shows it (or pixels(), headless)
   fn frame(rgb: num): Frame
   // a group of resources for a gpu fn's group type: {name: buffer | texture | sampler, ...}, one for each of its resources
@@ -88,6 +93,8 @@ pub class Gpu {
   fn replay(): map
   // run a compute pipeline over n items: ceil(n / size) workgroups
   fn run(p: Pipeline, n: num)
+  // the runner rays.build builds geometries on here: rays.build(g.runner(), d), their words staying on the GPU
+  fn runner(): Runner
   // a sampler, from the map that is one on the CPU: {filter: "nearest" | "linear" (or mag and min apart), mipmap,
   // address: "clamp" | "repeat" | "mirror" (or addressU and addressV apart), lodMin, lodMax}
   fn sampler(d: map): Sampler
@@ -104,6 +111,8 @@ pub class Gpu {
   fn uniformOf(data: f32s | u32s | i32s | u8s): Uniform
   // a vertex buffer: layout.pack(items, false), or numbers of your own
   fn vertices(data: f32s | u32s | i32s | u8s): Buffer
+  // a storage buffer of bytes, all 0
+  fn zeros(bytes: num): Buffer
 }
 
 // A group of resources: buffers by name, as a gpu fn's group type has them (uniform<T>: a uniform buffer, storage<T>: a
@@ -174,6 +183,22 @@ pub class Pipeline {
   fn free()
   // the pipeline and its bind group for what f draws into: made for a pass's targets the first time they're drawn
   fn on(f: Frame): list
+}
+
+// std/rays' builders' way onto the GPU (rays.build(g.runner(), d)): buffers of words, and their gpu compute fns run as
+// pipelines made once each, over n invocations (a 2D grid of workgroups past 65535 of them; Args' stride the grid's
+// width)
+pub class Runner {
+  var g
+  var pipes
+  fn free(b: Buffer)
+  fn init(g)
+  fn local(b)
+  fn read(b: Buffer, at: num, words: num): u32s
+  fn run(name: str, f, n: num, groups: list, args: map)
+  fn upload(data): Buffer
+  fn write(b: Buffer, at: num, data: u32s)
+  fn zeros(words: num): Buffer
 }
 
 // A sampler on the GPU, a group's sampler: made from the map that is the sampler on the CPU

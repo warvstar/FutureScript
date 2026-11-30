@@ -23,6 +23,7 @@
 //    value (a voxel, or 8 the same gathered into one).
 // A walk reads only these, so a better structure changes its builder and its walk here, and nothing else.
 import "std/math" as math
+import "./build.fut" as builder
 
 // A ray from origin along dir (not normalized: t counts dirs), hitting things from max(tmin, 0) to tmax
 pub type Ray = {origin: vec3f, dir: vec3f, tmin: num, tmax: num}
@@ -715,20 +716,42 @@ fn sortedOrder(keys: u32s): u32s {
 // a geometry's words, its voxels in a sparse octree built from the bottom up, a level at a time: each node's place (its
 // Morton code at its level), whether it is one cube of one value, and its children's first in the level below; 8
 // octants of one value gathered into one; the levels then laid out from the top down
-fn buildVoxels(vx): map {
-  if typeOf(vx) != "map" { throw "rays.geometry: voxels is \{size, cells} or \{size, points}, got {typeOf(vx)}" }
+// voxels {size, cells | points}, checked: {size, levels, cells, points}
+fn voxelsOf(vx, fname: str): map {
+  if typeOf(vx) != "map" { throw "{fname}: voxels is \{size, cells} or \{size, points}, got {typeOf(vx)}" }
   var sz = vx.size
-  if typeOf(sz) != "number" { throw "rays.geometry: voxels' size is a number, got {typeOf(sz)}" }
+  if typeOf(sz) != "number" { throw "{fname}: voxels' size is a number, got {typeOf(sz)}" }
   var levels = 0
   while levels < MAX_LEVELS && (1 << levels) < sz { levels += 1 }
-  if (1 << levels) != sz { throw "rays.geometry: voxels' size is a power of 2 from 1 to 1024, got {sz}" }
+  if (1 << levels) != sz { throw "{fname}: voxels' size is a power of 2 from 1 to 1024, got {sz}" }
   var n = sz
-  var codes = []
-  var vals = []
   if vx.cells != nil {
     var cells = vx.cells
-    if typeOf(cells) != "u8s" && typeOf(cells) != "u32s" { throw "rays.geometry: voxels' cells are a u8s or u32s, got {typeOf(cells)}" }
-    if cells.len() != n * n * n { throw "rays.geometry: voxels' cells are size^3 ({n * n * n}), got {cells.len()}" }
+    if typeOf(cells) != "u8s" && typeOf(cells) != "u32s" { throw "{fname}: voxels' cells are a u8s or u32s, got {typeOf(cells)}" }
+    if cells.len() != n * n * n { throw "{fname}: voxels' cells are size^3 ({n * n * n}), got {cells.len()}" }
+    return {size: n, levels: levels, cells: cells}
+  }
+  if vx.points != nil {
+    var p = vx.points
+    if typeOf(p) != "u32s" || p.len() % 4 != 0 { throw "{fname}: voxels' points are a u32s, x, y, z and value each, got {typeOf(p)}" }
+    for i in 0..p.len() / 4 {
+      var x = p[4 * i]
+      var y = p[4 * i + 1]
+      var z = p[4 * i + 2]
+      if x >= n || y >= n || z >= n { throw "{fname}: voxel ({x}, {y}, {z}) is outside size {n}" }
+    }
+    return {size: n, levels: levels, points: p}
+  }
+  throw "{fname}: voxels is \{size, cells: u8s | u32s} or \{size, points: u32s}"
+}
+fn buildVoxels(vx): map {
+  var vo = voxelsOf(vx, "rays.geometry")
+  var levels = vo.levels
+  var n = vo.size
+  var codes = []
+  var vals = []
+  if vo.cells != nil {
+    var cells = vo.cells
     var i = 0
     for z in 0..n {
       for y in 0..n {
@@ -739,18 +762,13 @@ fn buildVoxels(vx): map {
         }
       }
     }
-  } else if vx.points != nil {
-    var p = vx.points
-    if typeOf(p) != "u32s" || p.len() % 4 != 0 { throw "rays.geometry: voxels' points are a u32s, x, y, z and value each, got {typeOf(p)}" }
+  } else {
+    var p = vo.points
     for i in 0..p.len() / 4 {
-      var x = p[4 * i]
-      var y = p[4 * i + 1]
-      var z = p[4 * i + 2]
-      if x >= n || y >= n || z >= n { throw "rays.geometry: voxel ({x}, {y}, {z}) is outside size {n}" }
-      codes.push(morton(x, y, z))
+      codes.push(morton(p[4 * i], p[4 * i + 1], p[4 * i + 2]))
       vals.push(p[4 * i + 3])
     }
-  } else { throw "rays.geometry: voxels is \{size, cells: u8s | u32s} or \{size, points: u32s}" }
+  }
   var keys = u32s(codes)
   var order = sortedOrder(keys)
   // the leaves, by place: the last of a place's wins, and an empty one (value 0) is none
@@ -878,8 +896,10 @@ fn buildVoxels(vx): map {
   }
   return {words: w, nodes: nodes, voxels: count}
 }
+// a geometry's words (or a built one's on the GPU: its header's), a cluster's words
 fn wordsOf(g, what: str, kind: str): u32s {
   var w = typeOf(g) == "map" ? g.words : nil
+  if w == nil && kind == "geometry" && typeOf(g) == "map" && typeOf(g.size) == "number" { w = g.header }
   var k = typeOf(g) == "map" ? g.kind : nil
   var ok = kind == "geometry" ? k == "triangles" || k == "voxels" : k == kind
   if typeOf(w) != "u32s" || w.len() < 4 * HEAD || !ok {
@@ -919,18 +939,62 @@ pub fn cluster(d): map {
   return geometryOf(r.words, "cluster", "bvh", t.len() / 9, r.nodes, 0)
 }
 
+// build(runner, d): a geometry as geometry(d) makes (of triangles or voxels; not clusters), built by gpu compute fns,
+// on the runner: g.runner() (std/gpu) on the GPU, where its words stay, or cpu() on the CPU, the same words. Its
+// triangles in a linear BVH (a leaf each), quick to build; its voxels in the octree geometry(d) builds, word for word.
+// {kind, structure, triangles | voxels, nodes, serial, header (its first 12 words), size (its words), buffer (the
+// runner's), words (cpu()'s)}; a scene's instance takes it as a geometry, g.scene copying a GPU one's words in there
+pub fn build(r, d): map {
+  var fname = "rays.build"
+  if typeOf(d) == "map" && d.voxels != nil {
+    if d.structure != nil && d.structure != "svo" { throw "{fname}: a geometry of voxels is an svo (its structure), not {d.structure}" }
+    var vo = voxelsOf(d.voxels, fname)
+    return built(r, builder.voxels(r, vo.size, vo.levels, vo.cells, vo.points), "voxels", "svo")
+  }
+  if typeOf(d) == "map" {
+    if d.clusters != nil { throw "{fname}: clusters are gathered by rays.geometry(\{clusters})" }
+    if d.structure != nil && d.structure != "bvh" { throw "{fname}: a geometry of triangles is a bvh (its structure), not {d.structure}" }
+  }
+  var m = typeOf(d) == "map" && d.triangles != nil ? d.triangles : d
+  var t = trianglesOf(m, fname)  // (checked)
+  var n = t.len() / 9
+  var pos
+  var idx = typeOf(m) == "map" ? m.indices : nil
+  if typeOf(m) == "map" {
+    pos = m.positions
+  } else {
+    pos = f32s(9 * n)
+    for i in 0..9 * n { pos[i] = t[i] }
+  }
+  if idx == nil {
+    idx = u32s(3 * n)
+    for i in 0..3 * n { idx[i] = i }
+  }
+  return built(r, builder.triangles(r, pos, idx, n), "triangles", "bvh")
+}
+fn built(r, v: map, kind: str, structure: str): map {
+  serial += 1
+  var g = {kind: kind, structure: structure, nodes: v.nodes, serial: serial, header: v.header, size: v.size, buffer: v.buffer}
+  if kind == "voxels" { g.voxels = v.count } else { g.triangles = v.count }
+  var w = r.local(v.buffer)
+  if w != nil { g.words = w }
+  return g
+}
+// a runner of build's gpu compute fns on the CPU (by gpuDispatch), as the GPU runs them
+pub fn cpu() { return builder.cpu() }
+
 // scene(triangles | {instances: [{geometry, transform, mask, id}], prefer}): the top level, rays' way into its
 // geometries: {words, instances, geometries, triangles, voxels, nodes, kinds, key, top}. An instance places a geometry
 // by transform (a mat4x4f, affine; left out: as it is), seen by rays whose mask shares a bit with its mask (0..255, 255
 // when left out), a hit on it giving id (below 2^24, its index when left out). key and top: the geometries (by their
 // serial numbers, and where they are), and where the instances begin, which a scene of the same geometries shares
 pub fn scene(d): map {
-  var insts = []  // each {g: its geometry's words, serial, mask, id, m: object-to-world rows (12 numbers)}
+  var insts = []  // each {g: its geometry's words (or header), geom: it, serial, mask, id, m: object-to-world rows (12 numbers)}
   var fast = false
   var identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]
   if typeOf(d) == "list" {
     var made = geometry(d)
-    insts.push({g: made.words, serial: made.serial, mask: 255, id: 0, m: identity})
+    insts.push({g: made.words, geom: made, serial: made.serial, mask: 255, id: 0, m: identity})
   } else if typeOf(d) == "map" {
     if d.prefer != nil && d.prefer != "trace" && d.prefer != "build" { throw "rays.scene: prefer is \"trace\" or \"build\", not {d.prefer}" }
     fast = d.prefer == "build"
@@ -941,7 +1005,7 @@ pub fn scene(d): map {
       if typeOf(x) != "map" { throw "rays.scene: an instance is \{geometry, transform, mask, id}, got {typeOf(x)}" }
       var gv = x.geometry
       if typeOf(gv) == "map" && gv.kind == "cluster" { throw "rays.scene: an instance's geometry is rays.geometry's, and this is a cluster: gather clusters with rays.geometry(\{clusters: [...]})" }
-      var inst = {g: wordsOf(gv, "rays.scene: an instance's geometry", "geometry"), serial: gv.serial, mask: 255, id: insts.len(), m: identity}
+      var inst = {g: wordsOf(gv, "rays.scene: an instance's geometry", "geometry"), geom: gv, serial: gv.serial, mask: 255, id: insts.len(), m: identity}
       if x.mask != nil {
         var v = x.mask
         if typeOf(v) != "number" || v < 0 || v > 255 || v != floor(v) { throw "rays.scene: an instance's mask is 0..255 (8 bits, as a GPU's), got {v}" }
@@ -970,8 +1034,9 @@ pub fn scene(d): map {
     }
   } else { throw "rays.scene: a scene is a list of triangles, or \{instances: [\{geometry, transform, mask, id}]}, got {typeOf(d)}" }
 
-  // its geometries, each once, in the order instances first use them
+  // its geometries, each once (by serial), in the order instances first use them
   var geoms = []
+  var serials = []
   var gAt = []
   var instGeom = []
   var key = ""
@@ -983,12 +1048,13 @@ pub fn scene(d): map {
   var hasVox = false
   for inst in insts {
     var g = 0
-    while g < geoms.len() && !(geoms[g] == inst.g) { g += 1 }
+    while g < geoms.len() && serials[g] != inst.serial { g += 1 }
     if g == geoms.len() {
-      geoms.push(inst.g)
+      geoms.push(inst.geom)
+      serials.push(inst.serial)
       gAt.push(at)
       key += "{inst.serial}@{at} "
-      at += inst.g.len() / 4
+      at += (inst.geom.words != nil ? inst.geom.words.len() : inst.geom.size) / 4
       var h = inst.g
       if h[0] == 3 { voxels += h[3] hasVox = true } else { tris += h[3] hasTris = true }
       nodes += h[7]
@@ -1032,8 +1098,13 @@ pub fn scene(d): map {
   w[1] = 2
   w[2] = topAt
   w[3] = ni
+  var fills = []  // built geometries' words on the GPU, which g.scene copies in: {geometry, at}
   for g in 0..geoms.len() {
-    var gw = geoms[g]
+    var gw = geoms[g].words
+    if gw == nil {
+      fills.push({geometry: geoms[g], at: gAt[g]})
+      continue
+    }
     var p = 4 * gAt[g]
     for k in 0..gw.len() { w[p + k] = gw[k] }
   }
@@ -1069,5 +1140,5 @@ pub fn scene(d): map {
     putNode(w, 4 * (topAt + 2 * i), top, i, top.count[i] > 0 ? instAt + 4 * f : topAt + 2 * f)
   }
   var kinds = hasTris && hasVox ? "triangles voxels" : hasTris ? "triangles" : hasVox ? "voxels" : ""
-  return {words: w, instances: insts.len(), geometries: geoms.len(), triangles: tris, voxels: voxels, nodes: nodes + top.nodes, kinds: kinds, key: key, top: instAt}
+  return {words: w, instances: insts.len(), geometries: geoms.len(), triangles: tris, voxels: voxels, nodes: nodes + top.nodes, kinds: kinds, key: key, top: instAt, fills: fills}
 }

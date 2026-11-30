@@ -567,6 +567,21 @@ export async function fg_bind(g, pipeline, ...bs) {
 }
 
 // binds: the bind groups, "h0 h1 ...", group i the i-th (0: none)
+// bytes of buffer src from srcOffset into buffer dst at dstOffset (each a multiple of 4), on the GPU, after what was
+// sent before
+export function fg_copy(g, src, srcOffset, dst, dstOffset, bytes) {
+  const c = ctx(g), s = c ? get(g, src, BUFFER) : null, d = c ? get(g, dst, BUFFER) : null;
+  if (!s || !d || bytes <= 0) return;
+  if (srcOffset < 0 || dstOffset < 0 || srcOffset % 4 || dstOffset % 4 || bytes % 4) return void fail("fg_copy: offsets and sizes are multiples of 4");
+  if (srcOffset + bytes > s.size || dstOffset + bytes > d.size) return void fail(`fg_copy: ${bytes} bytes from ${srcOffset} of ${s.size} into ${dstOffset} of ${d.size}`);
+  flush(c);
+  later(c, () => {
+    const enc = c.dev.createCommandEncoder();
+    enc.copyBufferToBuffer(s.p, srcOffset, d.p, dstOffset, bytes);
+    submit(c, enc);
+  });
+}
+
 export function fg_dispatch(g, pipeline, binds, x, y, z) {
   const c = ctx(g), p = c ? get(g, pipeline, COMPUTE) : null, bs = p ? handles(g, binds, BIND, "fg_dispatch: group") : null;
   if (!p || !bs) return;

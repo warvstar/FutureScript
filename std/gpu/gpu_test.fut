@@ -658,6 +658,63 @@ test "ray scenes: voxels in a sparse octree beside triangles, on the GPU as on t
   expect tris > 200 && !wgsl(shootTriangles).wgsl.has("voxels") && wgsl(shoot).wgsl.has("voxels")
 }
 
+// Geometries built on the GPU (rays.build(g.runner(), d): std/rays' gpu compute fns): the words the CPU builds them as,
+// staying there, and a scene of them, which g.scene copies them into on the GPU
+fn sameWords(a: u32s, b: u32s): bool {
+  if a.len() != b.len() { return false }
+  for i in 0..a.len() { if a[i] != b[i] { return false } }
+  return true
+}
+test "ray scenes: geometries built on the GPU, the CPU's words, traced there" {
+  var r = g.runner()
+  var cells = u8s(16 * 16 * 16)
+  for i in 0..cells.len() { var x = rnd() cells[i] = x < 0.5 ? 0 : x < 0.95 ? 7 : 9 }
+  for i in 0..8 { cells[(i & 1) + 16 * ((i >> 1) & 1) + 256 * (i >> 2)] = 4 }  // (8 the same: one node)
+  var vox = rays.build(r, {voxels: {size: 16, cells: cells}})
+  var want = rays.geometry({voxels: {size: 16, cells: cells}})
+  expect vox.words == nil && vox.kind == "voxels" && vox.voxels == want.voxels && vox.nodes == want.nodes
+  expect sameWords(vox.buffer.read(u32s(vox.size)), want.words) && sameWords(vox.header, want.words.slice(0, 12))
+  var pts = []
+  for i in 0..500 { pts.push(floor(rnd() * 32)) pts.push(floor(rnd() * 32)) pts.push(floor(rnd() * 32)) pts.push(rnd() < 0.1 ? 0 : 1 + floor(rnd() * 3)) }
+  for i in 0..8 { pts.push(pts[i]) }  // (a place twice: the last wins)
+  var byPoints = rays.build(r, {voxels: {size: 32, points: u32s(pts)}})
+  expect sameWords(byPoints.buffer.read(u32s(byPoints.size)), rays.geometry({voxels: {size: 32, points: u32s(pts)}}).words)
+  var tris = []
+  for i in 0..300 {
+    var p = vec3f(rnd() * 20 - 10, rnd() * 20 - 10, rnd() * 20 - 10)
+    tris.push([p, p + vec3f(rnd() * 4 - 2, rnd() * 4 - 2, rnd() * 4 - 2), p + vec3f(rnd() * 4 - 2, rnd() * 4 - 2, rnd() * 4 - 2)])
+  }
+  var bvh = rays.build(r, tris)
+  var onCpu = rays.build(rays.cpu(), tris)
+  expect bvh.triangles == 300 && bvh.nodes == 599 && sameWords(bvh.buffer.read(u32s(bvh.size)), onCpu.words)
+  // a scene of them: g.scene copies their words in on the GPU; the CPU traces the same scene of the CPU's
+  var m = mat4x4f(vec4f(0.5, 0, 0, 0), vec4f(0, 0.5, 0, 0), vec4f(0, 0, 0.5, 0), vec4f(-4, -4, 12, 1))
+  var scene = rays.scene({instances: [{geometry: bvh, mask: 1, id: 3}, {geometry: vox, transform: m, mask: 2, id: 5}]})
+  var cpuScene = rays.scene({instances: [{geometry: onCpu, mask: 1, id: 3}, {geometry: want, transform: m, mask: 2, id: 5}]})
+  expect scene.fills.len() == 2 && cpuScene.fills.len() == 0 && scene.words.len() == cpuScene.words.len()
+  var shots = []
+  for i in 0..256 { shots.push({origin: vec3f(rnd() * 8 - 4, rnd() * 8 - 4, -15), dir: vec3f(rnd() * 0.4 - 0.2, rnd() * 0.4 - 0.2, 1), tmin: 0, tmax: 1000}) }
+  var cpu = {rays: shots, ts: f32s(256), ids: u32s(256), seen: u32s(256), ns: f32s(1024)}
+  gpuDispatch(shoot, {workgroups: 4, groups: {RayScene: {words: cpuScene.words}, Shots: cpu}})
+  var ts = g.storage(f32s(256))
+  var ids = g.storage(u32s(256))
+  var io = g.group({rays: g.storage(gpuPack(shoot, "Shots.rays", shots)), ts: ts, ids: ids, seen: g.storage(u32s(256)), ns: g.storage(f32s(1024))})
+  var sc = g.scene(scene)
+  expect sameWords(sc.res.words.read(u32s(cpuScene.words.len())), cpuScene.words)
+  g.run(g.compute({entry: shoot, groups: [sc, io]}), 256)
+  var gt = ts.read(f32s(256))
+  var gi = ids.read(u32s(256))
+  var agree = 0
+  var kinds = 0
+  for i in 0..256 {
+    if (gt[i] < 0) == (cpu.ts[i] < 0) && gi[i] == cpu.ids[i] && math.abs(gt[i] - cpu.ts[i]) <= 0.0001 * math.abs(cpu.ts[i]) { agree += 1 }
+    if cpu.ts[i] >= 0 { kinds = kinds | (cpu.ids[i] >= 5 * 4096 ? 2 : 1) }
+  }
+  expect agree >= 254 && kinds == 3
+  expect err(fn() { rays.build(r, {clusters: []}) }).has("clusters are gathered by rays.geometry")
+  expect err(fn() { gpu.open({headless: true}).scene(scene) }).has("built by this gpu's runner")
+}
+
 // and a fragment fn's: a ray down from each pixel, shaded by what it hits
 type Sky = {position: vec4f}
 gpu vertex fn skyVs(v: VertexIn): Sky {

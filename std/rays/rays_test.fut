@@ -170,3 +170,59 @@ test "ray scenes: voxels in a sparse octree, beside triangles, as every voxel tr
   expect err(fn() { rays.geometry({voxels: {size: 4, points: u32s([4, 0, 0, 1])}}) }).has("is outside size 4")
   expect err(fn() { rays.geometry({voxels: {size: 4, cells: u8s(64)}, structure: "bvh"}) }).has("a geometry of voxels is an svo")
 }
+
+// rays.build: a geometry built by gpu compute fns (on the GPU by std/gpu's g.runner(), here by gpuDispatch): voxels
+// word for word as rays.geometry builds them; triangles in a linear BVH, each ray finding what every triangle tried does
+fn sameWords(a: u32s, b: u32s): bool {
+  if a.len() != b.len() { return false }
+  for i in 0..a.len() { if a[i] != b[i] { return false } }
+  return true
+}
+test "ray scenes: geometries built by gpu compute fns, voxels as rays.geometry's and triangles in a linear BVH" {
+  var r = rays.cpu()
+  for n in [1, 2, 8] {
+    var cells = u8s(n * n * n)
+    for i in 0..cells.len() { var x = sceneRnd() cells[i] = x < 0.4 ? 0 : x < 0.9 ? 3 : 5 }
+    if n == 8 { for i in 0..8 { cells[(i & 1) + 8 * ((i >> 1) & 1) + 64 * (i >> 2)] = 2 } }  // (8 the same: one node)
+    var want = rays.geometry({voxels: {size: n, cells: cells}})
+    var got = rays.build(r, {voxels: {size: n, cells: cells}})
+    expect sameWords(got.words, want.words) && got.voxels == want.voxels && got.nodes == want.nodes && got.size == want.words.len()
+    var wide = u32s(cells.len())
+    for i in 0..cells.len() { wide[i] = cells[i] * 1000 }
+    expect sameWords(rays.build(r, {voxels: {size: n, cells: wide}}).words, rays.geometry({voxels: {size: n, cells: wide}}).words)
+  }
+  var pts = []
+  for i in 0..120 { pts.push(floor(sceneRnd() * 8)) pts.push(floor(sceneRnd() * 8)) pts.push(floor(sceneRnd() * 8)) pts.push(sceneRnd() < 0.2 ? 0 : 1 + floor(sceneRnd() * 3)) }
+  var p = u32s(pts)
+  expect sameWords(rays.build(r, {voxels: {size: 8, points: p}}).words, rays.geometry({voxels: {size: 8, points: p}}).words)
+  expect sameWords(rays.build(r, {voxels: {size: 4, cells: u8s(64)}}).words, rays.geometry({voxels: {size: 4, cells: u8s(64)}}).words)
+  // triangles: every ray's nearest, as every triangle tried finds (two the same: their codes the same)
+  var tris = []
+  for i in 0..150 {
+    var q = vec3f(sceneRnd() * 20 - 10, sceneRnd() * 20 - 10, sceneRnd() * 20 - 10)
+    tris.push([q, q + vec3f(sceneRnd() * 4 - 2, sceneRnd() * 4 - 2, sceneRnd() * 4 - 2), q + vec3f(sceneRnd() * 4 - 2, sceneRnd() * 4 - 2, sceneRnd() * 4 - 2)])
+  }
+  tris.push(tris[3])
+  var bvh = rays.build(r, tris)
+  expect bvh.kind == "triangles" && bvh.triangles == 151 && bvh.nodes == 301 && bvh.words.len() == bvh.size
+  var w = W(rays.scene({instances: [{geometry: bvh}]}))
+  var same = true
+  var hits = 0
+  for i in 0..200 {
+    var ray = {origin: vec3f(sceneRnd(), sceneRnd(), -15), dir: vec3f(sceneRnd() * 0.8 - 0.4, sceneRnd() * 0.8 - 0.4, 1), tmin: 0, tmax: 1000}
+    var b = nearest(tris, ray)
+    var h = shoot(w, ray)
+    if b.hit { hits += 1 }
+    if h.hit != b.hit || (b.hit && math.abs(h.t - b.t) > 0.0001 * b.t) { same = false }
+  }
+  expect same && hits > 30
+  // by positions and indices; one triangle (a leaf at the root); none
+  var pos = f32s([0, 0, 0, 4, 0, 0, 0, 4, 0, 9, 9, 9])
+  var one = rays.build(r, {positions: pos, indices: u32s([0, 1, 2])})
+  expect one.nodes == 1 && shoot(W(rays.scene({instances: [{geometry: one}]})), {origin: vec3f(1, 1, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 10}).t == 5
+  var none = rays.build(r, [])
+  expect none.triangles == 0 && !shoot(W(rays.scene({instances: [{geometry: none}]})), {origin: vec3f(1, 1, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 10}).hit
+  expect err(fn() { rays.build(r, {positions: pos, indices: u32s([0, 1, 7])}) }).has("index 7 is past the 4 positions")
+  expect err(fn() { rays.build(r, {voxels: {size: 4, points: u32s([4, 0, 0, 1])}}) }).has("rays.build: voxel (4, 0, 0) is outside size 4")
+  expect err(fn() { rays.build(r, {clusters: []}) }).has("clusters are gathered by rays.geometry")
+}

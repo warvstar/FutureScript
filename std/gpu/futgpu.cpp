@@ -641,6 +641,24 @@ API void fg_writeAt(int64_t g, int64_t buf, int64_t offset, const void* data, in
   });
 }
 
+// bytes of buffer src from srcOffset into buffer dst at dstOffset (each a multiple of 4), on the GPU, after what was
+// sent before
+API void fg_copy(int64_t g, int64_t src, int64_t srcOffset, int64_t dst, int64_t dstOffset, int64_t bytes) {
+  LOCK;
+  Ctx* c = ctx(g);
+  Obj* s = c ? get(g, src, BUF) : nullptr;
+  Obj* d = c ? get(g, dst, BUF) : nullptr;
+  if (!s || !d || bytes <= 0) return;
+  if (srcOffset < 0 || dstOffset < 0 || srcOffset % 4 || dstOffset % 4 || bytes % 4) return (void)fail("fg_copy: offsets and sizes are multiples of 4");
+  if ((uint64_t)(srcOffset + bytes) > s->size || (uint64_t)(dstOffset + bytes) > d->size)
+    return (void)fail("fg_copy: " + std::to_string(bytes) + " bytes from " + std::to_string(srcOffset) + " of " + std::to_string(s->size) + " into " + std::to_string(dstOffset) + " of " + std::to_string(d->size));
+  scoped(c, [&] {
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(c->dev, nullptr);
+    wgpuCommandEncoderCopyBufferToBuffer(enc, (WGPUBuffer)s->p, srcOffset, (WGPUBuffer)d->p, dstOffset, bytes);
+    return submit(c, enc);
+  });
+}
+
 API int64_t fg_read(int64_t g, int64_t buf, void* out, int64_t bytes) {
   LOCK;
   Ctx* c = ctx(g);
