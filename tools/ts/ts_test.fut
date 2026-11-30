@@ -1,0 +1,127 @@
+// The translator's own tests: what it emits for a construct, the [ts-...] errors it gives, and that a runtime error
+// in translated code names the .ts line. tests/run/*.ts (diff.fut) check behavior against Node.
+
+import "std/strings"
+import "./parser.fut" as ps
+import "./emit.fut" as em
+
+// The fut text of one module made from src.
+fn fut(src: str): str {
+  var proj = em.Project()
+  var tree = ps.parse(src, "t.ts")
+  var m = em.index(proj, "t", tree)
+  return em.emit(proj, m, "t.ts")
+}
+// The error translating src gives ("" if none).
+fn err(src: str): str {
+  try { fut(src) } catch e { return e }
+  return ""
+}
+// Runs src translated; its output and error.
+fn runTs(src: str): map {
+  var d = "/tmp/fut-ts-test"
+  writeFile(d + "/t.fut", fut(src))
+  return run(d + "/t.fut")
+}
+
+test "lexer: numbers, strings, templates, comments, regex vs division" {
+  var t = ps.parse("const a = 0x1F + 0b101 + 0o17 + 1_000 + .5 + 5. + 1e3;\nconst s = 'a\\'\\u\{1F600\}\\x41';\nconst t = `x$\{a\}y$\{`z$\{1\}`\}`; // c\nconst d = a / 2 / 1;", "t.ts")
+  var init = t.body[0].decls[0].init
+  expect t.body[1].decls[0].init.v == "a'" + char(0x1F600) + "A"
+  expect t.body[2].decls[0].init.k == "Tpl" && t.body[2].decls[0].init.quasis == ["x", "y", ""]
+  expect t.comments == [{line: 3, text: "// c", block: false}]
+  expect t.body[3].decls[0].init.k == "Bin"
+  expect init.k == "Bin" && init.b.v == 1000
+}
+
+test "parser: TS syntax is read and set aside" {
+  var t = ps.parse("let x: Array<Map<string, number[]>> = [];\nfunction f<T extends object = \{\}>(a: T, b?: (x: T) => void): asserts a is T \{\}\ntype U = \{ [k: string]: number \} | [number, string?];\ninterface I extends J<K> \{ m(): void; readonly p?: string \}\nlet y = <number>z as unknown as I;\nabstract class C<T> implements I \{ abstract m(): void; private static readonly n = 1; declare d: number \}", "t.ts")
+  expect len(t.body) == 6
+  expect t.body[0].decls[0].type.k == "TRef" && t.body[0].decls[0].type.args[0].args[1].k == "TArr"
+  expect t.body[1].params[1].optional && t.body[1].params[1].type.k == "TFn"
+  expect t.body[4].decls[0].init.k == "As"
+  expect t.body[5].members[0].k == "Abstract" && len(t.body[5].members) == 2
+}
+
+test "parser: >> in types and in expressions" {
+  var t = ps.parse("let a: Array<Array<number>> = [];\nlet b = x >> 2, c = y >>> 1, d = z >= 3, e = q >>= 1;", "t.ts")
+  var ds = t.body[1].decls
+  expect [ds[0].init.op, ds[1].init.op, ds[2].init.op, ds[3].init.op] == [">>", ">>>", ">=", ">>="]
+}
+
+test "parser: arrows, generics calls and comparisons" {
+  var t = ps.parse("const f = async (a: number, \{b, c = 1\}: P, ...r: X[]): Promise<void> => \{\};\nconst g = x => x * 2;\nconst h = a < b, i = f<string>(1), j = (a) < (b);", "t.ts")
+  var f = t.body[0].decls[0].init
+  expect f.k == "Fn" && f.arrow && f.async && len(f.params) == 3 && f.params[2].rest
+  expect t.body[1].decls[0].init.body.expr
+  expect t.body[2].decls[0].init.k == "Bin" && t.body[2].decls[1].init.k == "Call" && t.body[2].decls[2].init.k == "Bin"
+}
+
+test "parser: ASI and restricted productions" {
+  var t = ps.parse("let a = 1\nlet b = a\n++b\nfunction f() \{ return\n  1 \}\nlet c = a\n(b)", "t.ts")
+  expect t.body[2].e.k == "Update" && t.body[2].e.prefix
+  expect t.body[3].body.body[0].e == nil
+  expect t.body[4].decls[0].init.k == "Call"   // as JS: a line starting ( continues the one before
+}
+
+test "parser: errors say where" {
+  expect throws { ps.parse("let x = ;", "t.ts") } == "t.ts:1: expected an expression, at ';' [ts-syntax]"
+  expect throws { ps.parse("let s = 'open", "t.ts") } == "t.ts:1: a string that doesn't end [ts-syntax]"
+  expect throws { ps.parse("const r = /a+/g;", "t.ts") } == "t.ts:1: regular expressions aren't supported yet, at '/a+/g' [ts-syntax]"
+  expect throws { ps.parse("@dec class A \{\}", "t.ts") } == "t.ts:1: decorators aren't supported, at '@' [ts-syntax]"
+}
+
+test "emit: line for line" {
+  var out = fut("// one\nconst a = 1;\n\nfunction f(x: number): number \{\n  return x + a;\n\}\nconsole.log(f(2));\n").split("\n")
+  expect out[1] == "var a = 1" && out[3] == "fn f(x) \{" && out[4] == "return x + a" && out[6] == "js.log(f(2))"
+}
+
+test "emit: operators by type" {
+  var s = fut("let a = 1, b = 2, s = 'x', u: any = 3;\nconst r = [a + b, s + s, s + a, u + a, a % b, a | 0, a >>> 0, a & b, !s, a ** b];")
+  expect s.has("a + b") && s.has("s + s") && s.has("s + js.numberText(a)") && s.has("js.add(u, a)")
+  expect s.has("js.rem(a, b)") && s.has("js.toInt32(a)") && s.has("js.toUint32(a)") && s.has("js.band(a, b)") && s.has("!js.truthy(s)") && s.has("a ** b")
+}
+
+test "emit: conditions use fut's truthiness only where it agrees" {
+  var s = fut("let n = 0, xs: number[] = [], b = true, o: \{a: number\} | undefined = undefined;\nif (n) \{\}\nif (xs) \{\}\nif (b && o) \{\}\nwhile (!n) \{ break \}")
+  expect s.has("if js.truthy(n)") && s.has("if xs") && s.has("if (b && o)") && s.has("while !js.truthy(n)")
+}
+
+test "emit: for loops" {
+  var s = fut("const xs = [1, 2];\nfor (let i = 0; i < xs.length; i++) \{ console.log(xs[i]); \}\nfor (let i = 0; i < 10; i += 2) \{\}\nfor (const x of xs) \{\}\nfor (const k in \{a: 1\}) \{\}")
+  expect s.has("for i in 0..len(xs) \{") && s.has("js.log(xs[i])")
+  expect s.has("while i < 10") && s.has("i += 2") && s.has("for x in xs") && s.has("for k in js.keys(")
+}
+
+test "emit: captured and changed locals live in a list" {
+  var s = fut("function f() \{\n  let n = 0;\n  const inc = () => \{ n++; \};\n  inc();\n  return n;\n\}")
+  expect s.has("var n = [0]") && s.has("n[0] += 1") && s.has("return n[0]")
+  var t = fut("function f() \{\n  const n = 0;\n  return () => n;\n\}")
+  expect t.has("var n = 0") && !t.has("[0]")
+}
+
+test "emit: classes" {
+  var s = fut("class A \{ x = 1; static n = 2; constructor(public y: number) \{ this.z = 3; \} get g() \{ return this.x; \} m() \{ return this.g; \} static s() \{ return A.n; \} \}\nclass B extends A \{ m() \{ return 5; \} \}")
+  expect s.has("class A \{ var x = 1 var y = nil var z = nil") && s.has("fn get_g()") && s.has("return self.get_g()")
+  expect s.has("var A_n = 2") && s.has("fn A_s()") && s.has("return A_n") && s.has("override fn m()")
+}
+
+test "emit: errors for what isn't supported" {
+  expect err("function f() \{ return this.x; \}").has("[ts-this]")
+  expect err("let a = 1; let b = a++ + 1;").has("[ts-update]")
+  expect err("import x from 'lodash';").has("[ts-import]")
+  expect err("function* g() \{ yield 1; \}").has("[ts-generator]")
+  expect err("let a = 1, b = (a = 2);").has("[ts-assign]")
+  expect err("switch (1) \{ case 1: f(); case 2: g(); \}").has("[ts-switch]")
+  expect err("const d = new Date();").has("[ts-global]")
+}
+
+test "runs: a runtime error names the .ts line" {
+  var r = runTs("function f(x: number) \{\n  const o: any = undefined;\n  return o.field;\n\}\nf(1);\n")
+  expect r.code != 0 && r.err.has("t.fut:3") && r.err.has("at f (")
+}
+
+test "runs: finally runs on return and on throw" {
+  var r = runTs("function f(t: boolean): string \{\n  try \{ if (t) throw new Error('boom'); return 'ok'; \}\n  catch (e: any) \{ return 'caught ' + e.message; \}\n  finally \{ console.log('fin'); \}\n\}\nconsole.log(f(false)); console.log(f(true));\n")
+  expect r.out == "fin\nok\nfin\ncaught boom\n"
+}

@@ -1,13 +1,27 @@
 // The public interface of package js 0.1.0 (js.fut), written by `fut api`. `fut test` fails while it is out of date.
 
+// ---- Math (std/math's, named as JS's)
+pub fn abs(x: num): num !
+
+pub fn acos(x: num): num !
+
 // JS a + b on values of any type: text if either is text or an object, else numbers.
 pub fn add(a: any, b: any): any !
+
+pub fn asin(x: num): num !
 
 // JS Object.assign(target, ...sources): each source map's keys set on target; target.
 pub fn assign(target: map, ...sources): map !
 
 // JS x.at(i): negative counts from the end; out of range: nil.
 pub fn at(x: any, i: num): any !
+
+// JS x[i] of a list or str: nil out of range (fut throws) or for an index that isn't a whole number.
+pub fn at0(x: any, i: any): any !
+
+pub fn atan(x: num): num !
+
+pub fn atan2(y: num, x: num): num !
 
 // JS a & b.
 pub fn band(a: num, b: num): num !
@@ -25,6 +39,10 @@ pub fn bxor(a: num, b: num): num !
 // for: a field of nil, a call of a non-function, an operator on the wrong types); anything else as it is.
 pub fn caught(e: any): any
 
+pub fn cbrt(x: num): num !
+
+pub fn ceil(x: num): num !
+
 // JS s.charAt(i): "" out of range.
 pub fn charAt(s: str, i?: num): str !
 
@@ -39,6 +57,8 @@ pub fn codePointAt(s: str, i?: num): any !
 
 // JS x.concat(...more): a str joined with each one's text, or a new list with each list's items (other values as items).
 pub fn concat(x: any, ...more): any
+
+pub fn cos(x: num): num !
 
 // JS s.endsWith(part, end).
 pub fn endsWith(s: str, part: str, end?: num): bool !
@@ -58,6 +78,8 @@ pub class Error {
 
 // JS l.every(f).
 pub fn every(l: list, f: fn): bool
+
+pub fn exp(x: num): num !
 
 // JS l.fill(v, a, b): l with v at a..b (default all), in place.
 pub fn fill(l: list, v: any, a?: num, b?: num): list !
@@ -96,14 +118,25 @@ pub fn fromCharCode(...codes): str !
 // JS Object.fromEntries(pairs): a map of [key, value] pairs.
 pub fn fromEntries(pairs: list): map !
 
+// JS o[k] on any value: a list's or str's item, a map's entry (a number key as text), nil if missing.
+pub fn get(o: any, k: any): any
+
+// JS k in o.
+pub fn has(o: any, k: any): bool
+
 // JS Object.hasOwn(m, k) / k in m, for a map.
 pub fn hasOwn(m: map, k: any): bool !
+
+pub fn hypot(...xs): num !
 
 // JS x.includes(v, from) of a list (NaN finds NaN) or str.
 pub fn includes(x: any, v: any, from?: num): bool !
 
 // JS x.indexOf(v, from) of a list (===) or str (a part of it); -1 if none.
 pub fn indexOf(x: any, v: any, from?: num): num !
+
+// v as Node's util.inspect writes it (one line; nesting past 2 levels as [Array] / [Object]).
+pub fn inspect(v: any, depth: num): str
 
 // JS Array.isArray(x).
 pub fn isArray(x: any): bool !
@@ -120,6 +153,9 @@ pub fn isNaN(x: any): bool !
 // JS Number.isSafeInteger(x).
 pub fn isSafeInteger(x: any): bool !
 
+// What JS for...of walks: a list itself, a str's characters, a Map's [key, value]s, a Set's values.
+pub fn iter(x: any): list
+
 // JS l.join(sep): each item's text (nil: ""), between them sep (default ",").
 pub fn join(l: list, sep?: str): str
 
@@ -134,6 +170,16 @@ pub fn length(x: any): any
 
 // JS a.localeCompare(b), by bytes: -1, 0 or 1.
 pub fn localeCompare(a: str, b: str): num !
+
+// JS console.log(...xs): each value as Node shows it (a str at the top as it is), between them a space.
+pub fn log(...xs)
+
+pub fn log10(x: num): num !
+
+pub fn log2(x: num): num !
+
+// JS Math.log (log is console.log's).
+pub fn log_(x: num): num !
 
 // JS's Map: any keys (a str and a number are different keys; lists, maps and instances by identity), in insertion
 // order, a deleted one's place left out. size is a field.
@@ -165,6 +211,12 @@ pub fn max(...xs): num !
 // JS Math.min(...xs): Infinity for none, NaN if any is.
 pub fn min(...xs): num !
 
+// JS new Array(n) (n nils) or new Array(a, b, ...) (those items).
+pub fn newArray(...xs): list !
+
+// JS s.normalize(): s (fut strs aren't normalized).
+pub fn normalize(s: str, form?: str): str !
+
 // A number as JS writes it: NaN, Infinity, 0 for -0, 1e+21.
 pub fn numberText(n: num): str !
 
@@ -188,8 +240,16 @@ pub fn parseInt(s: any, radix?: num): num !
 // JS l.pop(): the last item, nil if l is empty.
 pub fn pop(l: list): any !
 
+pub fn pow(x: num, y: num): num !
+
+// A JS object's key: a number used as one is its text.
+pub fn propKey(k: any): any !
+
 // JS l.push(...xs): the new length.
 pub fn push(l: list, ...xs): num !
+
+// JS o[k] = v: on a list, an index at or past the end grows it (nils between); on a map, a number key is text.
+pub fn put(o: any, k: any, v: any)
 
 pub class RangeError : Error {
   fn init(message?: any, options?: map)
@@ -204,6 +264,9 @@ pub fn reduceRight(l: list, f: fn, ...start): any
 
 // JS a % b: the remainder takes a's sign (fut's % takes b's).
 pub fn rem(a: num, b: num): num !
+
+// JS delete o[k] (a map's entry): true.
+pub fn remove(o: any, k: any): bool
 
 // JS s.repeat(n).
 pub fn repeat(s: str, n: num): str
@@ -236,6 +299,9 @@ pub class Set {
   fn values(): list
 }
 
+// JS l.length = n: l cut to n items, or grown with nils.
+pub fn setLength(l: list, n: num) !
+
 // JS l.shift(): the first item, removed (nil if l is empty).
 pub fn shift(l: list): any !
 
@@ -244,6 +310,10 @@ pub fn shl(a: num, b: num): num !
 
 // JS a >> b.
 pub fn shr(a: num, b: num): num !
+
+pub fn sign(x: num): num !
+
+pub fn sin(x: num): num !
 
 // JS x.slice(a, b) of a list or str: negative indexes count from the end.
 pub fn slice(x: any, a?: num, b?: num): any !
@@ -268,8 +338,9 @@ pub fn startsWith(s: str, part: str, at?: num): bool !
 // JS String(x): "undefined", "NaN", "1e+21", "1,2", "[object Object]", or an instance's toString().
 pub fn string(x: any): str
 
-// JS JSON.stringify(v, replacer, indent): nil (undefined) for nil, a function or a class at the top; in a map such
-// entries are left out, in a list they are null. NaN and infinities are null. An instance gives its toJSON() if it
+// JS JSON.stringify(v, replacer, indent): nil (undefined) for nil, a function or a class at the top; in a list such
+// items are null, in a map functions are left out and nil is null (JS leaves out undefined but writes null: nil is
+// both, and JSON's nulls must survive a parse and stringify). NaN and infinities are null. An instance gives its toJSON() if it
 // has one, else its fields can't be listed: a TypeError. replacer: a list of the keys to keep, or f(key, value)
 // giving the value to write. indent: a number of spaces (up to 10) or a str (its first 10 bytes).
 pub fn stringify(v: any, replacer?: any, indent?: any): any
@@ -283,6 +354,8 @@ pub fn substring(s: str, a: num, b?: num): str !
 pub class SyntaxError : Error {
   fn init(message?: any, options?: map)
 }
+
+pub fn tan(x: num): num !
 
 // What JS `throw v` throws: v itself, but a str in a box, so caught() can tell it from a fut error.
 pub fn thrown(v: any): any !
@@ -318,6 +391,8 @@ pub fn trimEnd(s: str): str !
 // JS s.trimStart().
 pub fn trimStart(s: str): str !
 
+pub fn trunc(x: num): num !
+
 // JS truthiness: nil, false, 0, NaN and "" are falsy (fut's: only nil and false).
 pub fn truthy(x: any): bool !
 
@@ -336,3 +411,6 @@ pub fn ushr(a: num, b: num): num !
 
 // JS Object.values(m) of a map (a list: a copy).
 pub fn values(m: any): list !
+
+// m without the given keys: what {a, ...rest} = m leaves in rest.
+pub fn without(m: map, ks: list): map !

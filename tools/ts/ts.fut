@@ -1,0 +1,107 @@
+// The TypeScript translator's command line.
+//   fut tools/ts/ts.fut build <src dir or .ts file> <out dir>   each .ts (not .d.ts) under src -> out/<same path>.fut
+//   fut tools/ts/ts.fut run <file.ts> [out dir]                  translate its directory, then run the file's fut
+//   fut tools/ts/ts.fut show <file.ts>                           print the fut text of one file (its directory translated)
+// Errors: file:line: message [ts-code], exit code 1.
+
+import "std/strings"
+import "./parser.fut" as ps
+import "./emit.fut" as em
+
+// The .ts files under dir (relative paths, sorted).
+fn tsFiles(dir: str, rel: str, out: list) {
+  var names = listDir(rel == "" ? dir : dir + "/" + rel)
+  if names == nil { return }
+  for n in names {
+    if n == "node_modules" || n[0] == "." { continue }
+    var r = rel == "" ? n : rel + "/" + n
+    if strings.endsWith(n, ".ts") && !strings.endsWith(n, ".d.ts") { out.push(r) }
+    else if listDir(dir + "/" + r) != nil { tsFiles(dir, r, out) }
+  }
+}
+
+// Translates src (a directory: every .ts under it; a .ts file: it and the modules it imports) into out; the paths
+// written.
+pub fn build(src: str, out: str): list {
+  var files = []
+  var root = src
+  if strings.endsWith(src, ".ts") {
+    var parts = src.split("/")
+    var name = parts.pop()
+    root = len(parts) == 0 ? "." : parts.join("/")
+    files.push(name)
+  } else { tsFiles(root, "", files) }
+  var proj = em.Project()
+  var mods = []
+  var seen = {}
+  var i = 0
+  while i < len(files) {
+    var f = files[i]
+    i += 1
+    if seen.has(f) { continue }
+    seen[f] = true
+    var text = readFile(root + "/" + f)
+    if text == nil { throw "{root}/{f}: no such file [ts-import]" }
+    var tree = ps.parse(text, root + "/" + f)
+    mods.push([f, em.index(proj, f.slice(0, f.len() - 3), tree)])
+    for dep in imported(tree, f) { if !seen.has(dep) { files.push(dep) } }
+  }
+  var written = []
+  for pair in mods {
+    var f = pair[0]
+    var fut = em.emit(proj, pair[1], root + "/" + f)
+    var path = out + "/" + f.slice(0, f.len() - 3) + ".fut"
+    writeFile(path, fut)
+    written.push(path)
+  }
+  return written
+}
+
+// The .ts files (relative to the root) that tree, the module at path f, imports.
+fn imported(tree: map, f: str): list {
+  var out = []
+  for st in tree.body {
+    var from = st.k == "Import" ? st.from : (st.k == "ExportNamed" || st.k == "ExportAll") && st.from != nil ? st.from : nil
+    if from == nil || !(strings.startsWith(from, "./") || strings.startsWith(from, "../")) || strings.endsWith(from, ".fut") { continue }
+    var p = from
+    for ext in [".ts", ".js", ".mjs"] { if strings.endsWith(p, ext) { p = p.slice(0, p.len() - ext.len()) } }
+    var dir = f.split("/")
+    dir.pop()
+    for part in p.split("/") {
+      if part == "." || part == "" { continue }
+      if part == ".." { if len(dir) > 0 { dir.pop() } } else { dir.push(part) }
+    }
+    out.push(dir.join("/") + ".ts")
+  }
+  return out
+}
+
+fn usage() {
+  print("usage: fut tools/ts/ts.fut build <src> <out> | run <file.ts> [out] | show <file.ts>")
+}
+
+fn main() {
+  var a = args()
+  if len(a) < 2 { usage() return }
+  var cmd = a[0]
+  try {
+    if cmd == "build" && len(a) == 3 {
+      var w = build(a[1], a[2])
+      print("wrote {len(w)} file{len(w) == 1 ? "" : "s"} to {a[2]}")
+    } else if cmd == "run" || cmd == "show" {
+      var file = a[1]
+      var out = len(a) > 2 ? a[2] : "/tmp/fut-ts-out"
+      build(file, out)
+      var parts = file.split("/")
+      var name = parts[len(parts) - 1]
+      var fut = out + "/" + name.slice(0, name.len() - 3) + ".fut"
+      if cmd == "show" { print(readFile(fut)) return }
+      var r = run(fut)
+      if r.out != "" { exec(["printf", "%s", r.out]) }
+      if r.err != "" { print(r.err) }
+    } else { usage() }
+  } catch e {
+    print(e)
+    exec(["sh", "-c", "exit 1"])
+  }
+}

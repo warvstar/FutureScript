@@ -1,0 +1,2312 @@
+// TypeScript tree -> fut source, line for line: each statement goes on its TS line, so fut's errors and stack
+// traces point at the .ts line. Where JS and fut semantics may differ and the types don't prove they don't, the
+// output calls std/js (imported as js). What fut can't express is an error ending in a [ts-...] code.
+
+import "./parser.fut" as ps
+import "std/strings"
+
+// ---- types: {t} with t one of num str bool nil any list map fn inst obj; opt: nil allowed too; el: a list's
+// items; name: an inst's class or an obj's interface; ret: a fn's result.
+var ANY = {t: "any"}
+var NUM = {t: "num"}
+var STR = {t: "str"}
+var BOOL = {t: "bool"}
+var NIL = {t: "nil"}
+var FN = {t: "fn"}
+var MAP = {t: "map"}
+fn listOf(el: map): map ! { return {t: "list", el: el} }
+fn instOf(name: str): map ! { return {t: "inst", name: name} }
+fn optional(t: map): map ! {
+  var r = {}
+  for k in t.keys() { r[k] = t[k] }
+  r.opt = true
+  return r
+}
+// Is a value of type t truthy exactly when fut thinks so (only nil and false falsy)?
+fn plainTruth(t: map): bool ! {
+  if t.t == "bool" { return !t.has("opt") }
+  return t.t == "list" || t.t == "map" || t.t == "fn" || t.t == "inst" || t.t == "obj" || t.t == "nil"
+}
+
+// Words fut reserves, and its builtins: a TS name that is one gets a _ after it.
+var futWords = {"fn": true, "nil": true, "self": true, "extern": true, "js": true, "main": true, "reload": true}
+var builtins = {"args": true, "arity": true, "channel": true, "char": true, "circle": true, "clear": true, "clock": true,
+  "cores": true, "env": true, "exec": true, "execAll": true, "fetch": true, "fetchAll": true, "fiber": true, "floor": true,
+  "json": true, "key": true, "len": true, "listDir": true, "mousedown": true, "mousex": true, "mousey": true,
+  "parseJson": true, "parseNum": true, "present": true, "print": true, "readFile": true, "rect": true, "screensize": true,
+  "sleep": true, "sqrt": true, "str": true, "time": true, "touches": true, "typeOf": true, "window": true, "writeFile": true,
+  "int": true, "isa": true, "random": true, "seed": true, "budget": true, "stepCount": true, "todo": true, "run": true,
+  "freeze": true, "thaw": true, "isFrozen": true, "frozenCount": true, "f64s": true, "f32s": true, "u32s": true,
+  "i32s": true, "u8s": true, "vec2f": true, "vec3f": true, "vec4f": true, "wgsl": true, "spawn": true}
+fn futName(n: str): str ! {
+  var s = n
+  if s[0] == "#" { s = "priv_" + s.slice(1, s.len()) }
+  if s.has("$") { s = strings.replace(s, "$", "_S") }
+  if futWords.has(s) || builtins.has(s) { s = s + "_" }
+  return s
+}
+
+// A string literal in fut's syntax.
+pub fn quote(s: str): str ! {
+  var out = ["\""]
+  var a = 0
+  for i in 0..s.len() {
+    var c = s.byte(i)
+    var e = c == 34 ? "\\\"" : c == 92 ? "\\\\" : c == 123 ? "\\\{" : c == 125 ? "\\\}" : c == 10 ? "\\n" : c == 9 ? "\\t" : c == 13 ? "\\r" : c == 0 ? "\\0" : c < 32 ? "\\u\{" + hex(c) + "\}" : ""
+    if e != "" { out.push(s.slice(a, i)) out.push(e) a = i + 1 }
+  }
+  out.push(s.slice(a, s.len()))
+  out.push("\"")
+  return out.join("")
+}
+fn hex(n: num): str ! {
+  var ds = "0123456789abcdef"
+  return n < 16 ? ds[n] : ds[int(n / 16)] + ds[n % 16]
+}
+fn numText(v: num): str ! {
+  if v != v { return "(0 / 0)" }
+  if v == 1 / 0 { return "(1 / 0)" }
+  return str(v)
+}
+
+// ---- scopes: which locals closures capture and change (those live in a one-item list, as fut closures copy)
+
+class Binding {
+  var name: str = ""      // in the fut output
+  var depth: num = 0      // its function's nesting (0: the module's top level, a fut global)
+  var captured: bool = false
+  var assigned: bool = false
+  var type: any = nil
+  var kind: str = ""      // var let const param fn class import
+  var hoisted: bool = false  // a var declared at its function's start (its declarations are assignments)
+  var over: any = nil        // a for-range counter over this list's indexes (its name)
+  fn init(name: str, depth: num, kind: str) { self.name = futName(name) self.depth = depth self.kind = kind }
+  fn boxed(): bool { return self.depth > 0 && self.captured && self.assigned }
+}
+
+class Scope {
+  var names: map = {}
+  var parent: any = nil
+  var depth: num = 0
+  var isFn: bool = false
+  fn init(parent: any, depth: num, isFn: bool) { self.parent = parent self.depth = depth self.isFn = isFn }
+  fn find(n: str): any {
+    var s = self
+    while s != nil {
+      if s.names.has(n) { return s.names[n] }
+      s = s.parent
+    }
+    return nil
+  }
+}
+
+// Walks a module's tree once before emitting: makes a Binding per declaration (node.binding) and points each
+// name use at its Binding (node.ref).
+class Resolver {
+  var scope: any = nil
+  fn init(top: Scope) { self.scope = top }
+  fn declare(n: str, kind: str): Binding {
+    var b = Binding(n, self.scope.depth, kind)
+    self.scope.names[n] = b
+    return b
+  }
+  fn push(isFn: bool) { self.scope = Scope(self.scope, self.scope.depth + (isFn ? 1 : 0), isFn) }
+  fn pop() { self.scope = self.scope.parent }
+  fn fnScope(): Scope {
+    var s = self.scope
+    while !s.isFn && s.parent != nil { s = s.parent }
+    return s
+  }
+  // let/const/class/function names of a block are visible in all of it; var names in all of the function.
+  fn hoist(body: list) {
+    for st in body {
+      var s = st.k == "Export" || st.k == "ExportDefault" ? st.d : st
+      if s.k == "Var" && s.kind != "var" { for d in s.decls { self.patternNames(d.target, s.kind) } }
+      if s.k == "FnDecl" { s.binding = self.declare(s.name, "fn") }
+      if s.k == "ClassDecl" { s.binding = self.declare(s.name, "class") }
+      if s.k == "Enum" { s.binding = self.declare(s.name, "const") }
+    }
+    var fs = self.fnScope()
+    var save = self.scope
+    self.scope = fs
+    for st in body { self.hoistVars(st) }
+    self.scope = save
+  }
+  fn hoistVars(s: any) {
+    if s == nil || typeOf(s) != "map" { return }
+    if s.k == "Export" { self.hoistVars(s.d) return }
+    if s.k == "Var" && s.kind == "var" { for d in s.decls { self.patternNames(d.target, "var") } return }
+    if s.k == "If" { self.hoistVars(s.then) self.hoistVars(s.else) }
+    if s.k == "Block" { for x in s.body { self.hoistVars(x) } }
+    if s.k == "For" { self.hoistVars(s.init) self.hoistVars(s.body) }
+    if s.k == "ForOf" || s.k == "ForIn" { self.hoistVars(s.left) self.hoistVars(s.body) }
+    if s.k == "While" || s.k == "DoWhile" || s.k == "Labeled" { self.hoistVars(s.body) }
+    if s.k == "Try" { self.hoistVars(s.body) self.hoistVars(s.handler) self.hoistVars(s.fin) }
+    if s.k == "Switch" { for c in s.cases { for x in c.body { self.hoistVars(x) } } }
+  }
+  fn patternNames(p: map, kind: str) {
+    if p.k == "Ident" { if !self.scope.names.has(p.name) || kind != "var" { p.binding = self.declare(p.name, kind) } else { p.binding = self.scope.names[p.name] } return }
+    if p.k == "Default" { self.patternNames(p.target, kind) return }
+    if p.k == "Rest" { self.patternNames(p.target, kind) return }
+    if p.k == "ArrPat" { for x in p.items { if x != nil { self.patternNames(x, kind) } } return }
+    if p.k == "ObjPat" { for pr in p.props { self.patternNames(pr.value, kind) } if p.rest != nil { self.patternNames(p.rest, kind) } }
+  }
+  fn ref(n: map, assigning: bool) {
+    var b = self.scope.find(n.name)
+    if b == nil { return }
+    n.ref = b
+    if b.depth < self.scope.depth { b.captured = true }
+    if assigning { b.assigned = true }
+  }
+  fn statements(body: list) {
+    self.hoist(body)
+    for s in body { self.stmt(s) }
+  }
+  fn stmt(s: any) {
+    if s == nil { return }
+    var k = s.k
+    if k == "Export" || k == "Declare" { self.stmt(s.d) return }
+    if k == "ExportDefault" { if s.d.k == "FnDecl" || s.d.k == "ClassDecl" { self.stmt(s.d) } else { self.expr(s.d) } return }
+    if k == "Var" {
+      for d in s.decls {
+        if d.init != nil { self.expr(d.init) }
+        self.patternUses(d.target)
+        if s.kind == "var" && d.init != nil { self.patternAssign(d.target) }
+      }
+      return
+    }
+    if k == "Expr" { self.expr(s.e) return }
+    if k == "Return" || k == "Throw" { if s.e != nil { self.expr(s.e) } return }
+    if k == "If" { self.expr(s.test) self.block(s.then) self.block(s.else) return }
+    if k == "Block" { self.push(false) self.statements(s.body) self.pop() return }
+    if k == "While" { self.expr(s.test) self.block(s.body) return }
+    if k == "DoWhile" { self.block(s.body) self.expr(s.test) return }
+    if k == "Labeled" { self.stmt(s.body) return }
+    if k == "For" {
+      self.push(false)
+      if s.init != nil {
+        if s.init.k == "Var" { self.hoist([s.init]) }
+        self.stmt(s.init)
+      }
+      if s.test != nil { self.expr(s.test) }
+      if s.update != nil { self.expr(s.update) }
+      self.block(s.body)
+      self.pop()
+      return
+    }
+    if k == "ForOf" || k == "ForIn" {
+      self.expr(s.right)
+      self.push(false)
+      if s.left.k == "Var" { self.hoist([s.left]) self.patternUses(s.left.decls[0].target) if s.left.kind == "var" { self.patternAssign(s.left.decls[0].target) } }
+      else { self.assignTarget(s.left.e) }
+      self.block(s.body)
+      self.pop()
+      return
+    }
+    if k == "Try" {
+      self.block(s.body)
+      if s.handler != nil {
+        self.push(false)
+        if s.param != nil { self.patternNames(s.param, "let") }
+        self.statements(s.handler.body)
+        self.pop()
+      }
+      self.block(s.fin)
+      return
+    }
+    if k == "Switch" {
+      self.expr(s.disc)
+      self.push(false)
+      var all = []
+      for c in s.cases { for x in c.body { all.push(x) } }
+      self.hoist(all)
+      for c in s.cases { if c.test != nil { self.expr(c.test) } for x in c.body { self.stmt(x) } }
+      self.pop()
+      return
+    }
+    if k == "FnDecl" { self.function(s) return }
+    if k == "ClassDecl" { self.classBody(s) return }
+    if k == "Enum" { for m in s.members { if m.init != nil { self.expr(m.init) } } return }
+  }
+  fn block(s: any) {
+    if s == nil { return }
+    if s.k == "Block" { self.push(false) self.statements(s.body) self.pop() } else { self.push(false) self.statements([s]) self.pop() }
+  }
+  fn patternUses(p: map) {  // defaults inside a pattern are expressions
+    if p.k == "Default" { self.expr(p.e) self.patternUses(p.target) return }
+    if p.k == "ArrPat" { for x in p.items { if x != nil { self.patternUses(x) } } return }
+    if p.k == "ObjPat" { for pr in p.props { if pr.key.k == "Computed" { self.expr(pr.key.e) } self.patternUses(pr.value) } return }
+    if p.k == "Rest" { self.patternUses(p.target) }
+  }
+  fn patternAssign(p: map) {
+    if p.k == "Ident" { self.ref(p, true) return }
+    if p.k == "Default" { self.patternAssign(p.target) return }
+    if p.k == "Rest" { self.patternAssign(p.target) return }
+    if p.k == "ArrPat" { for x in p.items { if x != nil { self.patternAssign(x) } } return }
+    if p.k == "ObjPat" { for pr in p.props { self.patternAssign(pr.value) } if p.rest != nil { self.patternAssign(p.rest) } }
+  }
+  fn assignTarget(t: map) {
+    if t.k == "Ident" { self.ref(t, true) return }
+    if t.k == "Member" { self.expr(t.e) return }
+    if t.k == "Index" { self.expr(t.e) self.expr(t.index) return }
+    if t.k == "Default" { self.expr(t.e) self.assignTarget(t.target) return }
+    if t.k == "ArrPat" || t.k == "ObjPat" || t.k == "Rest" { self.patternUses(t) self.patternAssign(t) }
+  }
+  fn function(f: map) {
+    self.push(true)
+    f.scope = self.scope
+    for p in f.params {
+      self.patternNames(p.target, "param")
+      if p.default != nil { self.expr(p.default) }
+      self.patternUses(p.target)
+    }
+    self.statements(f.body.body)
+    self.pop()
+  }
+  fn classBody(c: map) {
+    if c.super != nil { self.expr(c.super) }
+    for m in c.members {
+      if m.k == "Field" { if m.value != nil { self.push(true) self.expr(m.value) self.pop() } }
+      else if m.k != "Abstract" { self.function(m) }
+      if m.key.k == "Computed" { self.expr(m.key.e) }
+    }
+  }
+  fn expr(e: any) {
+    if e == nil { return }
+    var k = e.k
+    if k == "Ident" { self.ref(e, false) return }
+    if k == "Num" || k == "Str" || k == "Bool" || k == "Null" || k == "This" || k == "Super" { return }
+    if k == "Tpl" { for x in e.exprs { self.expr(x) } return }
+    if k == "Arr" { for x in e.items { if x != nil { self.expr(x) } } return }
+    if k == "Obj" { for pr in e.props { if pr.has("key") && pr.key.k == "Computed" { self.expr(pr.key.e) } self.expr(pr.value) } return }
+    if k == "Fn" { self.function(e) return }
+    if k == "ClassExpr" { self.classBody(e) return }
+    if k == "Assign" {
+      self.expr(e.e)
+      if e.op != "=" && e.target.k == "Ident" { self.ref(e.target, false) }
+      self.assignTarget(e.target)
+      return
+    }
+    if k == "Update" { self.assignTarget(e.e) return }
+    if k == "Member" { self.expr(e.e) return }
+    if k == "Index" { self.expr(e.e) self.expr(e.index) return }
+    if k == "Call" || k == "New" { self.expr(e.callee) for a in e.args { self.expr(a) } return }
+    if k == "Spread" || k == "Paren" || k == "Unary" || k == "Await" || k == "NonNull" || k == "As" || k == "Yield" { self.expr(e.e) return }
+    if k == "Bin" || k == "Logic" { self.expr(e.a) self.expr(e.b) return }
+    if k == "Cond" { self.expr(e.test) self.expr(e.then) self.expr(e.else) return }
+    if k == "Seq" { for x in e.items { self.expr(x) } return }
+  }
+}
+
+// ---- the project: every module's exports and classes, read before any is emitted
+
+pub class Project {
+  var modules: map = {}   // path (no extension) -> Module info
+  var classes: map = {}   // class name -> its declaration (a later one with the same name wins)
+  fn init() {}
+}
+
+pub class Module {
+  var path: str = ""       // relative, no extension: "a/b"
+  var tree: any = nil
+  var exports: map = {}    // exported name -> its local name
+  var defaultName: any = nil
+  var types: map = {}      // interface/alias name -> its TS type node
+  fn init(path: str, tree: map) { self.path = path self.tree = tree }
+}
+
+// Records what tree's module exports, and its classes, into the project.
+pub fn index(proj: Project, path: str, tree: map): Module {
+  var m = Module(path, tree)
+  for st in tree.body {
+    var s = st
+    var exported = false
+    if s.k == "Export" { s = s.d exported = true }
+    if s.k == "Declare" { continue }
+    if s.k == "ClassDecl" { proj.classes[s.name] = s s.module = path }
+    if s.k == "Interface" { m.types[s.name] = s.body }
+    if s.k == "TypeAlias" { m.types[s.name] = s.type }
+    if exported {
+      var names = declNames(s)
+      for n in names { m.exports[n] = n }
+    }
+    if st.k == "ExportDefault" {
+      var d = st.d
+      if (d.k == "FnDecl" || d.k == "ClassDecl") && d.name != nil { m.defaultName = d.name if d.k == "ClassDecl" { proj.classes[d.name] = d d.module = path } }
+      else if d.k == "Ident" { m.defaultName = d.name }
+      else { m.defaultName = "default_" }
+    }
+    if st.k == "ExportNamed" && st.from == nil {
+      for sp in st.specs {
+        if sp.exported == "default" { m.defaultName = sp.local } else { m.exports[sp.exported] = sp.local }
+      }
+    }
+  }
+  proj.modules[path] = m
+  return m
+}
+fn declNames(s: map): list {
+  if s.k == "FnDecl" || s.k == "ClassDecl" || s.k == "Enum" || s.k == "Interface" || s.k == "TypeAlias" { return [s.name] }
+  if s.k == "Var" {
+    var out = []
+    for d in s.decls { if d.target.k == "Ident" { out.push(d.target.name) } }
+    return out
+  }
+  return []
+}
+
+// ---- the emitter
+
+pub class Emitter {
+  var proj: any = nil
+  var mod: any = nil
+  var file: str = ""
+  var out: list = []
+  var cur: num = 1         // the output's current line
+  var fresh: bool = true   // at the start of a line or a block: no ; needed before a statement
+  var open: bool = false   // just after a {
+  var inClass: bool = false  // between a class body's members (no ; there)
+  var tmp: num = 0
+  var cls: any = nil       // the class whose method this is
+  var labels: list = []    // enclosing loops/switches: {label, kind, fut, cont}
+  var fnInfo: any = nil    // the function being emitted: {method, arrow, result}
+  var imports: map = {}    // local name -> fut text ("b.f")
+  var importLines: list = []
+  var typesInScope: map = {}
+  var warnings: list = []
+  fn init(proj: Project, mod: Module, file: str) {
+    self.proj = proj
+    self.mod = mod
+    self.file = file
+  }
+  fn fail(line: num, msg: str, code: str) { throw "{self.file}:{line}: {msg} [{code}]" }
+  // Writes s. Its line breaks were counted where they were made (at, brk), so s's aren't counted again.
+  fn w(s: str) {
+    if s == "" { return }
+    self.out.push(s)
+    var c = s[s.len() - 1]
+    self.fresh = c == "\n" || c == "\{"
+    self.open = c == "\{"
+  }
+  // What f writes, as text (not written).
+  fn capture(f: fn): str {
+    var save = self.out
+    var saveFresh = self.fresh
+    self.out = []
+    f()
+    var text = self.out.join("")
+    self.out = save
+    self.fresh = saveFresh
+    return text
+  }
+  // Moves the output to line (if it is behind), else separates the next statement with ;.
+  fn at(line: any) {
+    if line != nil && self.cur < line {
+      var parts = []
+      while self.cur < line { parts.push("\n") self.cur += 1 }
+      self.out.push(parts.join(""))
+      self.fresh = true
+      return
+    }
+    if !self.fresh { self.out.push(self.inClass ? " " : "; ") self.fresh = true }
+    else if self.open { self.out.push(" ") self.open = false }
+  }
+  // Inside brackets: newlines to reach line, as text to put before the next item.
+  fn brk(line: any): str {
+    if line == nil || self.cur >= line { return "" }
+    var parts = []
+    while self.cur < line { parts.push("\n") self.cur += 1 }
+    return parts.join("")
+  }
+  fn temp(): str { self.tmp += 1 return "_t{self.tmp}" }
+
+  // ---- the module
+  fn module(tree: map): str {
+    var top = Scope(nil, 0, true)
+    Resolver(top).statements(tree.body)
+    self.typesInScope = self.mod.types
+    var head = ["import \"std/js\""]
+    for st in tree.body {
+      if st.k == "Import" { var t = self.importDecl(st) if t != nil { head.push(t) } }
+      if st.k == "ExportNamed" && st.from != nil { var t = self.reexport(st) if t != nil { head.push(t) } }
+    }
+    self.w(head.join("; "))
+    self.fresh = false
+    for st in tree.body { self.stmt(st) }
+    self.out.push("\n")
+    return self.out.join("")
+  }
+  fn modulePath(from: str, line: num): any {
+    if !(from.slice(0, 2) == "./" || from.slice(0, 3) == "../") { self.fail(line, "only relative imports are supported (\"{from}\" is a package)", "ts-import") }
+    var p = from
+    for ext in [".ts", ".tsx", ".js", ".mjs"] { if strings.endsWith(p, ext) { p = p.slice(0, p.len() - ext.len()) } }
+    if strings.endsWith(p, ".fut") { return {fut: true, rel: p} }
+    // resolve against this module's directory
+    var dir = self.mod.path.split("/")
+    dir.pop()
+    for part in p.split("/") {
+      if part == "." || part == "" { continue }
+      if part == ".." { if len(dir) > 0 { dir.pop() } } else { dir.push(part) }
+    }
+    var path = dir.join("/")
+    if !self.proj.modules.has(path) && self.proj.modules.has(path + "/index") { path = path + "/index" p = p + "/index" }
+    if !self.proj.modules.has(path) { self.fail(line, "no module {from} among the files translated", "ts-import") }
+    return {fut: false, rel: p, path: path}
+  }
+  fn alias(rel: str): str {
+    var parts = rel.split("/")
+    var base = futName(parts[len(parts) - 1])
+    var name = strings.replace(strings.replace(base, "-", "_"), ".", "_")
+    var used = {}
+    for k in self.imports.keys() { used[self.imports[k]] = true }
+    var a = name
+    var n = 2
+    while self.aliasUsed(a) { a = name + str(n) n += 1 }
+    return a
+  }
+  fn aliasUsed(a: str): bool {
+    for l in self.importLines { if strings.endsWith(l, " as " + a) { return true } }
+    return false
+  }
+  fn importDecl(st: map): any {
+    if st.typeOnly { return nil }
+    var m = self.modulePath(st.from, st.line)
+    var a = self.alias(m.rel)
+    var line = "import " + quote(m.rel + ".fut") + " as " + a
+    self.importLines.push(line)
+    if st.ns != nil { self.imports[st.ns] = a }
+    if st.def != nil {
+      if m.fut { self.fail(st.line, "a fut module has no default export", "ts-import") }
+      var target = self.proj.modules[m.path]
+      if target.defaultName == nil { self.fail(st.line, "{st.from} has no default export", "ts-import") }
+      self.imports[st.def] = a + "." + futName(target.defaultName)
+    }
+    for sp in st.specs {
+      if sp.typeOnly { continue }
+      var name = sp.imported
+      if !m.fut {
+        var target = self.proj.modules[m.path]
+        if target.types.has(name) && !target.exports.has(name) { continue }
+        if target.types.has(name) { self.typesInScope[sp.local] = target.types[name] continue }
+        if !target.exports.has(name) { self.fail(sp.line, "{st.from} doesn't export {name}", "ts-import") }
+        name = target.exports[name]
+      }
+      self.imports[sp.local] = a + "." + futName(name)
+    }
+    if st.def == nil && st.ns == nil && len(st.specs) == 0 { return line }
+    return line
+  }
+  fn reexport(st: map): any {
+    self.fail(st.line, "export \{...\} from isn't supported yet (import, then export)", "ts-export")
+    return nil
+  }
+
+  // ---- statements
+  fn stmt(s: any) {
+    if s == nil { return }
+    var k = s.k
+    if k == "Import" || k == "Interface" || k == "TypeAlias" || k == "Declare" || k == "Empty" || k == "Overload" { return }
+    if k == "ExportNamed" || k == "ExportAll" {
+      if k == "ExportAll" { self.fail(s.line, "export * isn't supported yet", "ts-export") }
+      self.exportNamed(s)
+      return
+    }
+    if k == "Export" { self.decl(s.d, true) return }
+    if k == "ExportDefault" { self.exportDefault(s) return }
+    self.decl(s, false)
+  }
+  fn exportNamed(s: map) {
+    // export { a, b as c }: the names are made pub where they're declared (the module's top level)
+    for sp in s.specs {
+      if sp.local != sp.exported && sp.exported != "default" { self.fail(sp.line, "export {sp.local} as {sp.exported}: renaming an export isn't supported", "ts-export") }
+    }
+  }
+  fn exported(name: str): bool { return self.mod.exports.has(name) && self.mod.exports[name] == name }
+  fn exportDefault(s: map) {
+    var d = s.d
+    if d.k == "FnDecl" || d.k == "ClassDecl" { self.decl(d, true) return }
+    if d.k == "Ident" { return }
+    self.at(s.line)
+    self.w("pub var default_ = " + self.expr(d))
+  }
+  fn decl(s: map, pub: bool) {
+    var k = s.k
+    if k == "Interface" || k == "TypeAlias" || k == "Declare" { return }
+    self.at(s.line)
+    if k == "FnDecl" {
+      var isPub = pub || self.exported(s.name) || self.mod.defaultName == s.name
+      self.w((isPub ? "pub " : "") + "fn " + s.binding.name + self.function(s, false))
+      return
+    }
+    if k == "ClassDecl" { self.classDecl(s, pub || self.exported(s.name) || self.mod.defaultName == s.name) return }
+    if k == "Enum" { self.enumDecl(s, pub || self.exported(s.name)) return }
+    if k == "Var" { self.varDecl(s, pub) return }
+    self.statement(s)
+  }
+  fn statement(s: map) {
+    var k = s.k
+    if k == "Expr" {
+      self.exprStmt(s.e)
+      if s.has("after") { self.w("; " + s.after.join("; ")) }
+      return
+    }
+    if k == "Var" { self.varDecl(s, false) return }
+    if k == "Return" {
+      var info = self.fnInfo
+      if info == nil { self.fail(s.line, "return outside a function", "ts-syntax") }
+      if info.has("finally") && info.finally {
+        self.w(s.e == nil ? "_ret = [nil]; break _fin" : "_ret = [" + self.expr(s.e) + "]; break _fin")
+        return
+      }
+      self.w(s.e == nil ? "return" : "return " + self.expr(s.e))
+      return
+    }
+    if k == "If" {
+      self.w("if " + self.cond(s.test) + " ")
+      self.body(s.then)
+      if s.else != nil {
+        self.w(" else ")
+        if s.else.k == "If" { self.statement(s.else) } else { self.body(s.else) }
+      }
+      return
+    }
+    if k == "Block" { self.w("if true ") self.body(s) return }
+    if k == "While" { self.loop(s, nil) return }
+    if k == "DoWhile" { self.loop(s, nil) return }
+    if k == "For" { self.loop(s, nil) return }
+    if k == "ForOf" || k == "ForIn" { self.loop(s, nil) return }
+    if k == "Labeled" {
+      var b = s.body
+      if b.k == "While" || b.k == "DoWhile" || b.k == "For" || b.k == "ForOf" || b.k == "ForIn" { self.loop(b, s.label) return }
+      // a labeled block: a loop that runs once
+      var name = futName(s.label)
+      self.labels.push({label: s.label, kind: "block", fut: name})
+      self.w(name + ": for _ in 0..1 ")
+      self.body(b)
+      self.labels.pop()
+      return
+    }
+    if k == "Break" || k == "Continue" { self.jump(s) return }
+    if k == "Throw" { self.w("throw js.thrown(" + self.expr(s.e) + ")") return }
+    if k == "Try" { self.tryStmt(s) return }
+    if k == "Switch" { self.switchStmt(s) return }
+    if k == "FnDecl" { self.w("fn " + s.binding.name + self.function(s, false)) return }
+    if k == "ClassDecl" { self.fail(s.line, "a class inside a function isn't supported (move it to the top level)", "ts-class") }
+    if k == "Enum" { self.fail(s.line, "an enum inside a function isn't supported", "ts-enum") }
+    self.fail(s.line, "this statement isn't supported: " + k, "ts-unsupported")
+  }
+  // Statements each on its line; a nested function declaration used above it goes first (JS hoists them).
+  fn statements(body: list) {
+    var early = []
+    for i in 0..len(body) {
+      var st = body[i]
+      if st.k == "FnDecl" && usedBefore(body, i, st.name) { early.push(st) st.early = true }
+    }
+    for st in early { self.at(nil) self.statement(st) }
+    for x in body {
+      if x.has("early") { continue }
+      self.at(x.line)
+      self.statement(x)
+    }
+  }
+  // A block's statements in { }, each on its line; a single statement too.
+  fn body(s: map) {
+    self.w("\{")
+    if s.k == "Block" {
+      self.statements(s.body)
+      self.close(s.end)
+    } else {
+      self.at(s.line)
+      self.statement(s)
+      self.w(" \}")
+    }
+  }
+  fn close(end: any) {
+    if end != nil && self.cur < end { self.at(end) self.w("\}") }
+    else { self.w(self.fresh ? "\}" : " \}") }
+  }
+  fn jump(s: map) {
+    var brk = s.k == "Break"
+    // the target: the labeled one, or the innermost loop (or switch, for break)
+    var i = len(self.labels) - 1
+    while i >= 0 {
+      var l = self.labels[i]
+      if s.label != nil ? l.label == s.label : (l.kind == "loop" || (brk && l.kind == "switch")) { break }
+      i -= 1
+    }
+    if i < 0 { self.fail(s.line, "{brk ? "break" : "continue"} outside a loop", "ts-syntax") }
+    var t = self.labels[i]
+    var inner = i == len(self.labels) - 1
+    if self.fnInfo != nil && self.fnInfo.has("finally") && self.fnInfo.finally && self.fnInfo.finDepth > i {
+      self.fail(s.line, "break or continue out of a try with finally isn't supported yet", "ts-finally")
+    }
+    if brk {
+      if t.kind == "switch" && t.fut == nil { self.w("") return }  // a switch's last break: the if chain ends anyway
+      self.w(inner && t.kind == "loop" ? "break" : "break " + t.fut)
+      t.used = true
+      return
+    }
+    if t.cont != nil { self.w("break " + t.cont) t.contUsed = true return }
+    self.w(inner ? "continue" : "continue " + t.fut)
+    t.used = true
+  }
+
+  // ---- loops
+  // A loop whose continue must run an update first (for's, do-while's test) puts its body in a one-pass inner
+  // loop, `continue` becoming a break out of it.
+  fn needsInner(body: map, label: any): bool { return continues(body, label, 0) }
+  fn loop(s: map, label: any) {
+    var name = label != nil ? futName(label) : "_l" + str(self.tmp + 1)
+    if label == nil { self.tmp += 1 }
+    var entry = {label: label, kind: "loop", fut: name, cont: nil, used: false}
+    var startFresh = self.fresh
+    var text = self.capture(fn() { self.loopBody(s, entry) })
+    var head = entry.used ? name + ": " : ""
+    var at = text.find("@LABEL@")
+    self.w(text.slice(0, at) + head + text.slice(at + 7, text.len()))
+  }
+  fn loopBody(s: map, entry: map) {
+    var label = entry.label
+    var name = entry.fut
+    var k = s.k
+    if k == "While" {
+      self.w("@LABEL@while " + self.cond(s.test) + " ")
+      self.labels.push(entry)
+      self.body(s.body)
+      self.labels.pop()
+      return
+    }
+    if k == "ForOf" || k == "ForIn" {
+      var src = k == "ForOf" ? self.iterable(s.right) : "js.keys(" + self.expr(s.right) + ")"
+      var target = s.left.k == "Var" ? s.left.decls[0].target : s.left.e
+      var rt = self.ty(s.right)
+      if target.k == "Ident" && target.has("binding") {
+        if k == "ForIn" { target.binding.type = STR }
+        else if rt.t == "list" && rt.has("el") && !rt.has("opt") { target.binding.type = rt.el }
+        else if rt.t == "str" { target.binding.type = STR }
+      }
+      var simple = target.k == "Ident" && (s.left.k == "Var" ? !target.binding.boxed() : false)
+      var v = simple ? target.binding.name : self.temp()
+      self.w("@LABEL@for " + v + " in " + src + " ")
+      self.labels.push(entry)
+      self.w("\{")
+      if !simple {
+        if s.left.k == "Var" { self.w(" " + self.bindPattern(target, v, true) + ";") }
+        else { self.w(" " + self.assignPattern(target, v) + ";") }
+        self.fresh = false
+      }
+      self.inner(s.body, entry)
+      self.labels.pop()
+      return
+    }
+    if k == "DoWhile" {
+      self.w("@LABEL@while true ")
+      self.labels.push(entry)
+      self.w("\{")
+      var inner = self.needsInner(s.body, label)
+      if inner { entry.cont = name + "_c" self.w(" " + entry.cont + ": for _ in 0..1 \{") }
+      self.blockItems(s.body)
+      if inner { self.w(" \}") }
+      self.w(" if !(" + self.cond(s.test) + ") \{ break \}")
+      self.close(nil)
+      self.labels.pop()
+      return
+    }
+    // for (init; test; update)
+    var range = self.rangeFor(s)
+    if range != nil {
+      self.w("@LABEL@for " + range + " ")
+      self.labels.push(entry)
+      self.body(s.body)
+      self.labels.pop()
+      return
+    }
+    self.w("if true \{ ")
+    if s.init != nil {
+      if s.init.k == "Var" { self.varDecl(s.init, false) } else { self.exprStmt(s.init.e) }
+      self.w("; ")
+    }
+    self.fresh = true
+    self.w("@LABEL@while " + (s.test == nil ? "true" : self.cond(s.test)) + " \{")
+    self.labels.push(entry)
+    var inner = s.update != nil && self.needsInner(s.body, label)
+    if inner { entry.cont = name + "_c" self.w(" " + entry.cont + ": for _ in 0..1 \{") }
+    self.blockItems(s.body)
+    if inner { self.w(" \}") }
+    if s.update != nil {
+      self.at(nil)
+      self.exprStmt(s.update)
+    }
+    self.w(" \} \}")
+    self.labels.pop()
+  }
+  // for (let i = a; i < b; i++) with i and b unchanged in the body: for i in a..b
+  fn rangeFor(s: map): any {
+    if s.init == nil || s.init.k != "Var" || len(s.init.decls) != 1 || s.test == nil || s.update == nil { return nil }
+    var d = s.init.decls[0]
+    if d.target.k != "Ident" || d.init == nil || d.target.binding.captured { return nil }
+    var name = d.target.name
+    var t = s.test
+    if t.k != "Bin" || (t.op != "<" && t.op != "<=") || t.a.k != "Ident" || t.a.name != name { return nil }
+    var u = s.update
+    var step = (u.k == "Update" && u.op == "++" && u.e.k == "Ident" && u.e.name == name) ||
+      (u.k == "Assign" && u.op == "+=" && u.target.k == "Ident" && u.target.name == name && u.e.k == "Num" && u.e.v == 1)
+    if !step { return nil }
+    if assigns(s.body, name) { return nil }
+    if !self.isInt(d.init) { return nil }
+    var bound = t.b
+    var fixed = bound.k == "Num" || (bound.k == "Ident" && !assigns(s.body, bound.name) && bound.has("ref") && bound.ref.kind != "var" && !bound.ref.captured) ||
+      (bound.k == "Member" && bound.name == "length" && bound.e.k == "Ident" && !mutates(s.body, bound.e.name) && self.isListOrStr(bound.e))
+    if !fixed { return nil }
+    if bound.k != "Member" && !self.isInt(bound) { return nil }
+    d.target.binding.type = {t: "num", int: true}
+    if bound.k == "Member" && d.init.k == "Num" && d.init.v >= 0 { d.target.binding.over = bound.e.name }
+    var hi = self.expr(bound)
+    if t.op == "<=" { hi = "(" + hi + ") + 1" }
+    return d.target.binding.name + " in " + self.expr(d.init) + ".." + hi
+  }
+  fn isInt(e: map): bool {
+    if e.k == "Num" { return e.v == int(e.v) }
+    if e.k == "Member" && e.name == "length" { return true }
+    if e.k == "Ident" && e.has("ref") && e.ref.type != nil && e.ref.type.has("int") { return true }
+    return false
+  }
+  fn isListOrStr(e: map): bool { var t = self.ty(e) return (t.t == "list" || t.t == "str") && !t.has("opt") }
+  fn blockItems(s: map) {
+    if s.k == "Block" {
+      self.statements(s.body)
+      if s.end != nil && self.cur < s.end { self.at(s.end) }
+    } else { self.at(s.line) self.statement(s) }
+  }
+  fn inner(b: map, entry: map) {
+    self.blockItems(b)
+    self.close(b.has("end") ? b.end : nil)
+  }
+  fn iterable(e: map): str {
+    var t = self.ty(e)
+    if t.t == "list" && !t.has("opt") { return self.expr(e) }
+    return "js.iter(" + self.expr(e) + ")"
+  }
+
+  // ---- try, switch
+  fn tryStmt(s: map) {
+    if s.fin == nil {
+      self.w("try ")
+      self.body(s.body)
+      self.catchPart(s)
+      return
+    }
+    // try { body } catch { h } finally { f }: the body (and catch) in a one-pass loop; a return inside records
+    // its value and breaks out; then f; then the error (if any) is thrown again, or the value returned.
+    if self.fnInfo != nil && self.fnInfo.has("finally") && self.fnInfo.finally { self.fail(s.line, "a try with finally inside another one isn't supported yet", "ts-finally") }
+    var saveInfo = self.fnInfo
+    var info = {}
+    if saveInfo != nil { for k in saveInfo.keys() { info[k] = saveInfo[k] } }
+    info.finally = true
+    info.finDepth = len(self.labels)
+    var inFn = saveInfo != nil
+    self.fnInfo = info
+    self.w("if true \{ var _err = nil; " + (inFn ? "var _ret = nil; " : "") + "_fin: for _ in 0..1 \{ try ")
+    self.body(s.body)
+    if s.handler != nil {
+      self.w(" catch _e \{ try ")
+      self.w("\{ ")
+      self.fresh = true
+      self.catchBody(s, "_e")
+      self.w(" \} catch _e2 \{ _err = [_e2] \} \}")
+    } else {
+      self.w(" catch _e \{ _err = [_e] \}")
+    }
+    self.w(" \}")
+    self.fnInfo = saveInfo
+    self.fresh = false
+    self.at(s.fin.line)
+    self.w("if true ")
+    self.body(s.fin)
+    self.w("; if _err != nil \{ throw _err[0] \}" + (inFn ? "; if _ret != nil \{ return _ret[0] \}" : "") + " \}")
+  }
+  fn catchPart(s: map) {
+    var v = "_e"
+    self.w(" catch " + v + " ")
+    self.w("\{")
+    self.fresh = true
+    self.catchBody(s, v)
+    self.close(s.handler.end)
+  }
+  fn catchBody(s: map, v: str) {
+    if s.param != nil {
+      if s.param.k == "Ident" {
+        var b = s.param.binding
+        self.w(" var " + b.name + " = " + (b.boxed() ? "[js.caught(" + v + ")]" : "js.caught(" + v + ")") + ";")
+      } else { self.w(" " + self.bindPattern(s.param, "js.caught(" + v + ")", true) + ";") }
+      self.fresh = false
+    }
+    self.statements(s.handler.body)
+  }
+  fn switchStmt(s: map) {
+    // a chain of ifs over the value, in a one-pass loop when a break is nested inside a case
+    var name = "_s" + str(self.tmp + 1)
+    self.tmp += 1
+    var v = self.temp()
+    var nested = false
+    for c in s.cases {
+      var body = c.body
+      var n = len(body)
+      for i in 0..n {
+        var last = i == n - 1 && body[i].k == "Break" && body[i].label == nil
+        if !last && breaks(body[i], 0) { nested = true }
+      }
+    }
+    // fallthrough: a case with statements that doesn't end in break/return/throw/continue, before another case
+    for i in 0..len(s.cases) - 1 {
+      var b = s.cases[i].body
+      if len(b) > 0 && !ends(b[len(b) - 1]) { self.fail(s.cases[i].line, "a case that falls through into the next isn't supported", "ts-switch") }
+    }
+    var entry = {label: nil, kind: "switch", fut: nested ? name : nil}
+    self.w("if true \{ var " + v + " = " + self.expr(s.disc) + "; ")
+    if nested { self.w(name + ": for _ in 0..1 \{ ") }
+    self.labels.push(entry)
+    var first = true
+    var pending = []
+    var deflt = nil
+    var groups = []
+    for c in s.cases {
+      if c.test == nil { pending.push(nil) } else { pending.push(c.test) }
+      if len(c.body) == 0 { continue }
+      groups.push({tests: pending, body: c.body, line: c.line})
+      pending = []
+    }
+    var elseGroup = nil
+    var conds = []
+    for g in groups {
+      var isDefault = false
+      for t in g.tests { if t == nil { isDefault = true } }
+      if isDefault { elseGroup = g continue }
+      conds.push(g)
+    }
+    var i = 0
+    for g in conds {
+      var tests = []
+      for t in g.tests { tests.push(v + " == " + wrap(self.expr(t))) }
+      self.at(g.line)
+      self.w((i == 0 ? "if " : "else if ") + tests.join(" || ") + " \{")
+      self.caseBody(g.body)
+      self.w(" \} ")
+      i += 1
+    }
+    if elseGroup != nil {
+      self.at(elseGroup.line)
+      self.w(i == 0 ? "if true \{" : "else \{")
+      self.caseBody(elseGroup.body)
+      self.w(" \}")
+    }
+    self.labels.pop()
+    self.at(s.end)
+    self.w(nested ? "\} \}" : "\}")
+  }
+  fn caseBody(body: list) {
+    self.fresh = true
+    var n = len(body)
+    for i in 0..n {
+      var x = body[i]
+      if i == n - 1 && x.k == "Break" && x.label == nil { continue }
+      self.at(x.line)
+      self.statement(x)
+    }
+  }
+
+  // ---- declarations
+  fn varDecl(s: map, pub: bool) {
+    var parts = []
+    for d in s.decls {
+      var t = d.target
+      if t.k == "Ident" {
+        var b = t.binding
+        var isPub = (pub || self.exported(t.name)) && b.depth == 0
+        b.type = d.type != nil ? self.tsType(d.type) : d.init != nil ? self.ty(d.init) : ANY
+        if d.type == nil && d.init != nil && d.init.k == "Num" && d.init.v == int(d.init.v) && !b.assigned { b.type = {t: "num", int: true} }
+        var init = d.init == nil ? "nil" : self.expr(d.init)
+        if b.boxed() { init = "[" + init + "]" }
+        if s.kind == "var" && b.depth > 0 && b.hoisted { parts.push(b.name + " = " + init) }
+        else { parts.push((isPub ? "pub " : "") + "var " + b.name + " = " + init) }
+      } else {
+        if d.init == nil { self.fail(d.line, "a destructuring declaration needs a value", "ts-syntax") }
+        parts.push(self.bindPattern(t, self.expr(d.init), s.kind != "var"))
+      }
+    }
+    self.w(parts.join("; "))
+  }
+  // var declarations for a pattern's names, from the value text v (evaluated once).
+  fn bindPattern(p: map, v: str, declare: bool): str {
+    var parts = []
+    var src = v
+    if p.k != "Ident" && !simpleText(v) {
+      src = self.temp()
+      parts.push("var " + src + " = " + v)
+    }
+    self.patternParts(p, src, parts, declare)
+    return parts.join("; ")
+  }
+  fn patternParts(p: map, v: str, parts: list, declare: bool) {
+    if p.k == "Ident" {
+      var b = p.binding
+      var val = b.boxed() ? "[" + v + "]" : v
+      parts.push((declare ? "var " : "") + b.name + " = " + val)
+      return
+    }
+    if p.k == "Default" {
+      var t = self.temp()
+      parts.push("var " + t + " = " + v)
+      parts.push("if " + t + " == nil \{ " + t + " = " + self.expr(p.e) + " \}")
+      self.patternParts(p.target, t, parts, declare)
+      return
+    }
+    if p.k == "ArrPat" {
+      for i in 0..len(p.items) {
+        var x = p.items[i]
+        if x == nil { continue }
+        if x.k == "Rest" { self.patternParts(x.target, "js.slice(" + v + ", " + str(i) + ")", parts, declare) continue }
+        self.patternParts(x, "js.at(" + v + ", " + str(i) + ")", parts, declare)
+      }
+      return
+    }
+    if p.k == "ObjPat" {
+      var keys = []
+      for pr in p.props {
+        var key = pr.key
+        var acc = key.k == "Computed" ? v + "[" + self.expr(key.e) + "]" : self.member(v, str(key.v))
+        if key.k != "Computed" { keys.push(quote(str(key.v))) }
+        self.patternParts(pr.value, acc, parts, declare)
+      }
+      if p.rest != nil { self.patternParts(p.rest, "js.without(" + v + ", [" + keys.join(", ") + "])", parts, declare) }
+      return
+    }
+    self.fail(p.line, "this pattern isn't supported", "ts-pattern")
+  }
+  // Assignments (not declarations) to a pattern's targets.
+  fn assignPattern(p: map, v: str): str {
+    var parts = []
+    var src = v
+    if !simpleText(v) { src = self.temp() parts.push("var " + src + " = " + v) }
+    self.assignParts(p, src, parts)
+    return parts.join("; ")
+  }
+  fn assignParts(p: map, v: str, parts: list) {
+    if p.k == "Ident" || p.k == "Member" || p.k == "Index" { parts.push(self.store(p, v)) return }
+    if p.k == "Default" {
+      var t = self.temp()
+      parts.push("var " + t + " = " + v)
+      parts.push("if " + t + " == nil \{ " + t + " = " + self.expr(p.e) + " \}")
+      self.assignParts(p.target, t, parts)
+      return
+    }
+    if p.k == "ArrPat" {
+      var t = self.temp()
+      parts.push("var " + t + " = " + v)
+      for i in 0..len(p.items) {
+        var x = p.items[i]
+        if x == nil { continue }
+        if x.k == "Rest" { self.assignParts(x.target, "js.slice(" + t + ", " + str(i) + ")", parts) continue }
+        self.assignParts(x, "js.at(" + t + ", " + str(i) + ")", parts)
+      }
+      return
+    }
+    if p.k == "ObjPat" {
+      var keys = []
+      for pr in p.props {
+        var key = pr.key
+        if key.k != "Computed" { keys.push(quote(str(key.v))) }
+        self.assignParts(pr.value, key.k == "Computed" ? v + "[" + self.expr(key.e) + "]" : self.member(v, str(key.v)), parts)
+      }
+      if p.rest != nil { self.assignParts(p.rest, "js.without(" + v + ", [" + keys.join(", ") + "])", parts) }
+      return
+    }
+    self.fail(p.line, "can't assign to this", "ts-pattern")
+  }
+  fn enumDecl(s: map, pub: bool) {
+    var items = []
+    var next = 0
+    var reverse = []
+    for m in s.members {
+      var v = nil
+      if m.init == nil { v = numText(next) next += 1 }
+      else if m.init.k == "Num" { v = numText(m.init.v) next = m.init.v + 1 }
+      else if m.init.k == "Str" { v = quote(m.init.v) }
+      else if m.init.k == "Unary" && m.init.op == "-" && m.init.e.k == "Num" { v = numText(-m.init.e.v) next = -m.init.e.v + 1 }
+      else { v = self.expr(m.init) }
+      items.push(self.brk(m.line) + quote(m.name) + ": " + v)
+      if m.init == nil || m.init.k == "Num" || (m.init.k == "Unary" && m.init.e.k == "Num") { reverse.push(quote(v) + ": " + quote(m.name)) }
+    }
+    for r in reverse { items.push(r) }
+    self.w((pub ? "pub " : "") + "var " + s.binding.name + " = \{" + items.join(", ") + self.brk(s.end) + "\}")
+  }
+
+  // ---- functions
+  // A function's (params) and body, after its name: "(a, b?) { ... }".
+  fn function(f: map, method: bool): str {
+    var save = {cls: self.cls, labels: self.labels, fnInfo: self.fnInfo, out: self.out, fresh: self.fresh, inClass: self.inClass}
+    self.inClass = false
+    self.labels = []
+    self.fnInfo = {method: method, arrow: f.has("arrow") && f.arrow}
+    if f.has("gen") && f.gen { self.fail(f.line, "generators aren't supported yet", "ts-generator") }
+    var params = []
+    var prologue = []
+    var n = len(f.params)
+    // a parameter is optional (p?) if it, and every one after it, may be left out
+    var lastRequired = -1
+    for i in 0..n {
+      var p = f.params[i]
+      if !p.rest && !p.optional && p.default == nil { lastRequired = i }
+    }
+    for i in 0..n {
+      var p = f.params[i]
+      var name = nil
+      if p.target.k == "Ident" {
+        var b = p.target.binding
+        b.type = p.type != nil ? self.tsType(p.type) : p.default != nil ? self.ty(p.default) : ANY
+        if p.optional && p.type != nil { b.type = optional(b.type) }
+        name = b.name
+        if p.default != nil { prologue.push("if " + name + " == nil \{ " + name + " = " + self.expr(p.default) + " \}") }
+        if b.boxed() { prologue.push(name + " = [" + name + "]") }
+      } else {
+        name = self.temp()
+        if p.default != nil { prologue.push("if " + name + " == nil \{ " + name + " = " + self.expr(p.default) + " \}") }
+        prologue.push(self.bindPattern(p.target, name, true))
+      }
+      if p.rest { params.push("..." + name) }
+      else if i > lastRequired { params.push(name + "?") }
+      else { params.push(name) }
+
+    }
+    if f.has("ctorPrologue") { for x in f.ctorPrologue { prologue.push(x) } }
+    // var-declared names are the function's
+    var hoisted = []
+    if f.has("scope") {
+      for k in f.scope.names.keys() {
+        var b = f.scope.names[k]
+        if b.kind == "var" { hoisted.push("var " + b.name + " = " + (b.boxed() ? "[nil]" : "nil")) b.hoisted = true }
+      }
+    }
+    for x in prologue { hoisted.push(x) }
+    prologue = hoisted
+    self.out = []
+    self.w("(" + params.join(", ") + ") \{")
+    if len(prologue) > 0 { self.w(" " + prologue.join("; ")) self.fresh = false }
+    var body = f.body
+    self.statements(body.body)
+    self.close(body.has("end") ? body.end : nil)
+    var text = self.out.join("")
+    self.out = save.out
+    self.fresh = save.fresh
+    self.cls = save.cls
+    self.labels = save.labels
+    self.fnInfo = save.fnInfo
+    self.inClass = save.inClass
+    return text
+  }
+
+  // ---- classes
+  fn classDecl(c: map, pub: bool) {
+    var name = c.binding != nil ? c.binding.name : futName(c.name)
+    var sup = nil
+    if c.super != nil {
+      if c.super.k != "Ident" { self.fail(c.line, "a class can extend only a class named directly", "ts-class") }
+      sup = self.expr(c.super)
+      if sup == "js.Error" || c.super.name == "Error" { sup = "js.Error" }
+    }
+    var saveCls = self.cls
+    self.cls = c
+    // the fields: declared ones, constructor parameter properties, and this.x = assigned in any method
+    var fields = []
+    var seen = {}
+    var inits = []
+    var statics = []
+    for m in c.members {
+      if m.k == "Field" && !m.static {
+        var fname = memberName(m.key, m.line, self)
+        if !seen.has(fname) { seen[fname] = true fields.push({name: fname, value: m.value, line: m.line}) }
+      }
+      if m.k == "Ctor" { for p in m.params { if p.access != nil { var fname = p.target.name if !seen.has(fname) { seen[fname] = true fields.push({name: fname, value: nil, line: m.line}) } } } }
+    }
+    for m in c.members {
+      if m.k == "Ctor" || m.k == "Method" || m.k == "Getter" || m.k == "Setter" { for fname in thisAssigns(m.body) { if !seen.has(fname) && !self.inherited(c, fname) { seen[fname] = true fields.push({name: fname, value: nil, line: m.line}) } } }
+    }
+    self.w((pub ? "pub " : "") + "class " + name + (sup != nil ? " : " + sup : "") + " \{")
+    var hasCtor = false
+    for m in c.members { if m.k == "Ctor" { hasCtor = true } }
+    // field declarations go on the first member's line or the class's
+    var decls = []
+    for f in fields {
+      if self.inherited(c, f.name) { continue }
+      var lit = f.value == nil ? "nil" : literalDefault(f.value)
+      decls.push("var " + futName(f.name) + " = " + (lit ?? "nil"))
+      if f.value != nil && lit == nil { inits.push("self." + futName(f.name) + " = " + self.withSelf(f.value)) }
+    }
+    if len(decls) > 0 { self.w(" " + decls.join(" ")) self.fresh = false }
+    var saveIn = self.inClass
+    self.inClass = true
+    for m in c.members {
+      if m.k == "Abstract" { continue }
+      if m.k == "Field" {
+        if m.static { statics.push(m) }
+        continue
+      }
+      if m.static { statics.push(m) continue }
+      self.at(m.line)
+      if m.k == "Ctor" {
+        m.ctorPrologue = []
+        // field initializers run after super(...): put them right after it, else first
+        var superAt = -1
+        for i in 0..len(m.body.body) {
+          var st = m.body.body[i]
+          if st.k == "Expr" && st.e.k == "Call" && st.e.callee.k == "Super" { superAt = i break }
+        }
+        // JS's order: super(...), then parameter properties, then field initializers, then the rest
+        var first = []
+        for p in m.params { if p.access != nil { first.push("self." + futName(p.target.name) + " = " + futName(p.target.name)) } }
+        for x in inits { first.push(x) }
+        if superAt < 0 { for x in first { m.ctorPrologue.push(x) } }
+        else if len(first) > 0 { m.body.body[superAt].after = first }
+        self.w("fn init" + self.function(m, true))
+        continue
+      }
+      var mname = memberName(m.key, m.line, self)
+      var prefix = m.k == "Getter" ? "get_" : m.k == "Setter" ? "set_" : ""
+      var over = self.overrides(c, prefix + mname) ? "override " : ""
+      self.w(over + "fn " + futName(prefix + mname) + self.function(self.shaped(c, m, prefix + mname), true))
+    }
+    if !hasCtor && len(inits) > 0 {
+      var ps = self.parentParams(c)
+      var call = sup != nil ? "super.init(" + ps.names.join(", ") + "); " : ""
+      self.at(nil)
+      self.w("fn init(" + ps.decl.join(", ") + ") \{ " + call + inits.join("; ") + " \}")
+    }
+    self.close(c.end)
+    self.inClass = saveIn
+    for m in statics {
+      self.at(m.line)
+      var sname = name + "_" + memberName(m.key, m.line, self)
+      if m.k == "Field" { self.w((pub ? "pub " : "") + "var " + sname + " = " + (m.value == nil ? "nil" : self.expr(m.value))) }
+      else if m.k == "Method" { self.cls = nil self.w((pub ? "pub " : "") + "fn " + sname + self.function(m, false)) self.cls = c }
+      else { self.fail(m.line, "static getters and setters aren't supported", "ts-class") }
+    }
+    self.cls = saveCls
+  }
+  fn withSelf(e: map): str { return self.expr(e) }
+  fn inherited(c: map, fname: str): bool {
+    var p = self.parentOf(c)
+    while p != nil {
+      for m in p.members {
+        if m.k == "Field" && !m.static && m.key.k == "Name" && m.key.v == fname { return true }
+        if m.k == "Ctor" { for pa in m.params { if pa.access != nil && pa.target.name == fname { return true } } }
+        if (m.k == "Ctor" || m.k == "Method") && thisAssigns(m.body).has(fname) { return true }
+      }
+      p = self.parentOf(p)
+    }
+    return false
+  }
+  fn parentOf(c: map): any {
+    if c.super == nil || c.super.k != "Ident" { return nil }
+    var n = c.super.name
+    return self.proj.classes.has(n) ? self.proj.classes[n] : nil
+  }
+  fn overrides(c: map, mname: str): bool {
+    var p = self.parentOf(c)
+    while p != nil {
+      for m in p.members {
+        if m.k == "Method" && !m.static && m.key.k == "Name" && m.key.v == mname { return true }
+        if (m.k == "Getter" || m.k == "Setter") && m.key.k == "Name" && (m.k == "Getter" ? "get_" : "set_") + m.key.v == mname { return true }
+      }
+      p = self.parentOf(p)
+    }
+    if c.super != nil && c.super.k == "Ident" && c.super.name == "Error" && mname == "toString" { return true }
+    return false
+  }
+  // A method that overrides, or is overridden, takes as many parameters as the most any of them takes, those
+  // past the fewest any requires optional: fut wants overrides to keep their shape.
+  fn shaped(c: map, m: map, mname: str): map {
+    var family = self.family(c, mname)
+    if len(family) < 2 { return m }
+    var most = 0
+    var fewest = 1000
+    for f in family {
+      var req = 0
+      for p in f.params { if !p.optional && p.default == nil && !p.rest { req += 1 } }
+      if len(f.params) > most { most = len(f.params) }
+      if req < fewest { fewest = req }
+    }
+    var ps = []
+    for i in 0..most {
+      if i < len(m.params) {
+        var p = m.params[i]
+        var q = {}
+        for k in p.keys() { q[k] = p[k] }
+        if i >= fewest { q.optional = true }
+        ps.push(q)
+      } else {
+        ps.push({target: {k: "Ident", name: "_p" + str(i), line: m.line, binding: Binding("_p" + str(i), 1, "param")}, type: nil, default: nil, rest: false, optional: true, access: nil, line: m.line})
+      }
+    }
+    var r = {}
+    for k in m.keys() { r[k] = m[k] }
+    r.params = ps
+    return r
+  }
+  fn family(c: map, mname: str): list {
+    // the root of c's hierarchy, then every class under it with a method mname
+    var root = c
+    while self.parentOf(root) != nil { root = self.parentOf(root) }
+    var out = []
+    for k in self.proj.classes.keys() {
+      var k2 = self.proj.classes[k]
+      var r = k2
+      while self.parentOf(r) != nil { r = self.parentOf(r) }
+      if r != root { continue }
+      for m in k2.members {
+        if (m.k == "Method" || m.k == "Getter" || m.k == "Setter") && !m.static && m.key.k == "Name" {
+          var pre = m.k == "Getter" ? "get_" : m.k == "Setter" ? "set_" : ""
+          if pre + m.key.v == mname { out.push(m) }
+        }
+      }
+    }
+    return out
+  }
+  fn parentParams(c: map): map {
+    var p = self.parentOf(c)
+    while p != nil {
+      for m in p.members {
+        if m.k == "Ctor" {
+          var names = []
+          var decl = []
+          for i in 0..len(m.params) {
+            var pa = m.params[i]
+            var nm = "_a" + str(i)
+            if pa.rest { names.push("..." + nm) decl.push("..." + nm) }
+            else { names.push(nm) decl.push(nm + (pa.optional || pa.default != nil ? "?" : "")) }
+          }
+          return {names: names, decl: decl}
+        }
+      }
+      p = self.parentOf(p)
+    }
+    return {names: [], decl: []}
+  }
+  fn getterOf(clsName: str, name: str): any {
+    var c = self.proj.classes.has(clsName) ? self.proj.classes[clsName] : nil
+    while c != nil {
+      for m in c.members {
+        if (m.k == "Getter" || m.k == "Setter") && !m.static && m.key.k == "Name" && m.key.v == name { return c }
+      }
+      c = self.parentOf(c)
+    }
+    return nil
+  }
+
+  // ---- expressions as statements
+  fn exprStmt(e: map) {
+    var k = e.k
+    if k == "Assign" { self.w(self.assign(e)) return }
+    if k == "Update" {
+      var op = e.op == "++" ? " += 1" : " -= 1"
+      self.w(self.updateTarget(e.e, op))
+      return
+    }
+    if k == "Call" && e.callee.k == "Super" {
+      var args = self.args(e.args)
+      self.w("super.init(" + args + ")")
+      return
+    }
+    if k == "Call" && e.callee.k == "Member" && e.callee.name == "push" && len(e.args) >= 1 && !self.hasSpread(e.args) {
+      var t = self.ty(e.callee.e)
+      if t.t == "list" {
+        var recv = self.expr(e.callee.e)
+        var parts = []
+        for a in e.args { parts.push(recv + ".push(" + self.expr(a) + ")") }
+        self.w(parts.join("; "))
+        return
+      }
+    }
+    if k == "Seq" {
+      for i in 0..len(e.items) { if i > 0 { self.w("; ") } self.exprStmt(e.items[i]) }
+      return
+    }
+    if k == "Logic" && (e.op == "&&" || e.op == "||") {  // a && f(): an if
+      var c = self.cond(e.a)
+      self.w("if " + (e.op == "&&" ? c : "!(" + c + ")") + " \{ ")
+      self.fresh = true
+      self.exprStmt(e.b)
+      self.w(" \}")
+      return
+    }
+    if k == "Cond" {
+      self.w("if " + self.cond(e.test) + " \{ ")
+      self.fresh = true
+      self.exprStmt(e.then)
+      self.w(" \} else \{ ")
+      self.fresh = true
+      self.exprStmt(e.else)
+      self.w(" \}")
+      return
+    }
+    if k == "Unary" && e.op == "delete" {
+      var t = e.e
+      if t.k == "Member" { self.w("js.remove(" + self.expr(t.e) + ", " + quote(t.name) + ")") return }
+      if t.k == "Index" { self.w("js.remove(" + self.expr(t.e) + ", " + self.key(t.index) + ")") return }
+      self.fail(e.line, "delete of this isn't supported", "ts-unsupported")
+    }
+    if k == "Await" { self.exprStmt(e.e) return }
+    if k == "Paren" { self.exprStmt(e.e) return }
+    var text = self.expr(e)
+    if k == "Call" || k == "New" { self.w(text) return }
+    self.w("var " + self.temp() + " = " + text)
+  }
+  fn updateTarget(t: map, op: str): str {
+    if t.k == "Ident" { return self.name(t) + op }
+    if t.k == "Member" { return self.memberTarget(t) + op }
+    if t.k == "Index" {
+      var rt = self.ty(t.e)
+      if (rt.t == "list" && self.inBounds(t.e, t.index)) || ((rt.t == "map" || rt.t == "obj") && isStr(self.ty(t.index))) { return self.expr(t.e) + "[" + self.key(t.index) + "]" + op }
+      var r = self.expr(t.e)
+      var ix = self.expr(t.index)
+      if !simpleText(r) || !(simpleText(ix) || t.index.k == "Num" || t.index.k == "Str") { self.fail(t.line, "++ or -- on this element isn't supported (read it into a variable first)", "ts-update") }
+      return self.store(t, "js.toNumber(" + self.indexRead(t) + ")" + (op == " += 1" ? " + 1" : " - 1"))
+    }
+    self.fail(t.line, "can't change this", "ts-syntax")
+    return ""
+  }
+  fn assign(e: map): str {
+    var t = e.target
+    if t.k == "ArrPat" || t.k == "ObjPat" { return self.assignPattern(t, self.expr(e.e)) }
+    var op = e.op
+    if op == "=" { return self.store(t, self.expr(e.e)) }
+    if op == "&&=" || op == "||=" || op == "??=" {
+      var cur = self.expr(t)
+      var c = op == "??=" ? cur + " == nil" : op == "||=" ? "!(" + self.condOf(t, cur) + ")" : self.condOf(t, cur)
+      return "if " + c + " \{ " + self.store(t, self.expr(e.e)) + " \}"
+    }
+    var bop = op.slice(0, op.len() - 1)
+    if t.k == "Index" && !(simpleText(self.expr(t.e)) && (simpleText(self.expr(t.index)) || t.index.k == "Num" || t.index.k == "Str")) {
+      self.fail(e.line, "an operator-assignment on this element isn't supported (read it into a variable first)", "ts-assign")
+    }
+    var value = self.binop(bop, t, e.e, e.line)
+    // a += b on numbers or strs stays a += b
+    if (bop == "+" || bop == "-" || bop == "*" || bop == "/") && value.has("plain") { return self.storeTarget(t) + " " + op + " " + self.expr(e.e) }
+    return self.store(t, value.text)
+  }
+  fn store(t: map, v: str): str {
+    if t.k == "Ident" {
+      if t.has("ref") && t.ref.kind == "const" && t.ref.depth == 0 { }
+      return self.name(t) + " = " + v
+    }
+    if t.k == "Member" { return self.memberStore(t, v) }
+    if t.k == "Index" {
+      var rt = self.ty(t.e)
+      if (rt.t == "list" && self.inBounds(t.e, t.index)) || ((rt.t == "map" || rt.t == "obj") && isStr(self.ty(t.index))) { return self.expr(t.e) + "[" + self.key(t.index) + "] = " + v }
+      return "js.put(" + self.expr(t.e) + ", " + self.expr(t.index) + ", " + v + ")"
+    }
+    self.fail(t.line, "can't assign to this", "ts-syntax")
+    return ""
+  }
+  // Is ix a counter of a for (let i = 0; i < xs.length; i++) over this list xs?
+  fn inBounds(recv: map, ix: map): bool {
+    return recv.k == "Ident" && ix.k == "Ident" && ix.has("ref") && ix.ref.over == recv.name && recv.has("ref")
+  }
+  fn storeTarget(t: map): str {
+    if t.k == "Ident" { return self.name(t) }
+    if t.k == "Member" { return self.memberTarget(t) }
+    if t.k == "Index" { return self.expr(t.e) + "[" + self.key(t.index) + "]" }
+    self.fail(t.line, "can't assign to this", "ts-syntax")
+    return ""
+  }
+  fn memberTarget(t: map): str {
+    if t.e.k == "This" { return "self." + futName(t.name) }
+    if t.e.k == "Ident" && t.e.has("ref") && t.e.ref.kind == "class" { return t.e.ref.name + "_" + t.name }
+    if t.e.k == "Ident" && self.importedClass(t.e.name) { return self.imports[t.e.name] + "_" + t.name }
+    var rt = self.ty(t.e)
+    if rt.t == "inst" && self.getterOf(rt.name, t.name) != nil { self.fail(t.line, "changing a setter's property with an operator isn't supported", "ts-getter") }
+    return self.member(self.expr(t.e), t.name)
+  }
+  fn memberStore(t: map, v: str): str {
+    var recvT = t.e.k == "This" ? (self.cls != nil ? instOf(self.cls.name) : ANY) : self.ty(t.e)
+    if recvT.t == "inst" && self.getterOf(recvT.name, t.name) != nil {
+      return (t.e.k == "This" ? "self" : self.expr(t.e)) + ".set_" + futName(t.name) + "(" + v + ")"
+    }
+    if t.e.k == "Ident" && t.e.has("ref") && t.e.ref.kind == "class" { return t.e.ref.name + "_" + t.name + " = " + v }
+    if t.e.k == "Ident" && self.importedClass(t.e.name) { return self.imports[t.e.name] + "_" + t.name + " = " + v }
+    if t.name == "length" && (recvT.t == "list" || recvT.t == "any") { return "js.setLength(" + self.expr(t.e) + ", " + v + ")" }
+    return (t.e.k == "This" ? "self" : self.expr(t.e)) + "." + futName(t.name) + " = " + v
+  }
+
+  // ---- conditions: fut truthiness differs (0, NaN, "" are truthy in fut)
+  fn cond(e: map): str {
+    var k = e.k
+    if k == "Paren" { return self.cond(e.e) }
+    if k == "Logic" && (e.op == "&&" || e.op == "||") { return "(" + self.cond(e.a) + " " + e.op + " " + self.cond(e.b) + ")" }
+    if k == "Unary" && e.op == "!" { return "!" + wrap(self.cond(e.e)) }
+    return self.condOf(e, self.expr(e))
+  }
+  fn condOf(e: map, text: str): str {
+    var t = self.ty(e)
+    if plainTruth(t) { return text }
+    if (t.t == "list" || t.t == "map" || t.t == "inst" || t.t == "fn" || t.t == "obj") { return text }
+    return "js.truthy(" + text + ")"
+  }
+
+  // ---- expressions
+  fn expr(e: map): str {
+    var k = e.k
+    if k == "Num" { return numText(e.v) }
+    if k == "Str" { return quote(e.v) }
+    if k == "Bool" { return e.v ? "true" : "false" }
+    if k == "Null" { return "nil" }
+    if k == "Ident" { return self.ident(e) }
+    if k == "This" {
+      if self.cls == nil { self.fail(e.line, "this outside a class's methods isn't supported", "ts-this") }
+      return "self"
+    }
+    if k == "Paren" { return "(" + self.expr(e.e) + ")" }
+    if k == "Tpl" { return self.template(e) }
+    if k == "Arr" { return self.array(e) }
+    if k == "Obj" { return self.object(e) }
+    if k == "Fn" {
+      if !e.arrow && self.usesThis(e) { self.fail(e.line, "a function expression using this isn't supported (use an arrow)", "ts-this") }
+      return "fn" + self.function(e, self.fnInfo != nil && self.fnInfo.method)
+    }
+    if k == "Unary" { return self.unary(e) }
+    if k == "Update" { self.fail(e.line, "++ and -- inside an expression aren't supported (use a statement of its own)", "ts-update") }
+    if k == "Bin" { return self.binop(e.op, e.a, e.b, e.line).text }
+    if k == "Logic" { return self.logic(e) }
+    if k == "Cond" { return "(" + self.cond(e.test) + " ? " + self.expr(e.then) + " : " + self.expr(e.else) + ")" }
+    if k == "Assign" { self.fail(e.line, "an assignment inside an expression isn't supported (use a statement of its own)", "ts-assign") }
+    if k == "Member" { return self.memberRead(e) }
+    if k == "Index" { return self.indexRead(e) }
+    if k == "Call" { return self.call(e) }
+    if k == "New" { return self.newExpr(e) }
+    if k == "As" || k == "NonNull" { return self.expr(e.e) }
+    if k == "Await" { return self.expr(e.e) }
+    if k == "Seq" { self.fail(e.line, "the comma operator isn't supported", "ts-unsupported") }
+    if k == "Spread" { self.fail(e.line, "... here isn't supported", "ts-spread") }
+    if k == "Yield" { self.fail(e.line, "yield isn't supported yet", "ts-generator") }
+    if k == "ClassExpr" { self.fail(e.line, "class expressions aren't supported", "ts-class") }
+    if k == "Super" { self.fail(e.line, "super here isn't supported", "ts-class") }
+    self.fail(e.line, "this expression isn't supported: " + k, "ts-unsupported")
+    return ""
+  }
+  fn usesThis(f: map): bool { return mentionsThis(f.body) }
+  fn name(e: map): str {
+    if e.has("ref") {
+      var b = e.ref
+      return b.boxed() ? b.name + "[0]" : b.name
+    }
+    if self.imports.has(e.name) { return self.imports[e.name] }
+    return futName(e.name)
+  }
+  fn ident(e: map): str {
+    if !e.has("ref") && !self.imports.has(e.name) {
+      var n = e.name
+      if n == "undefined" { return "nil" }
+      if n == "NaN" { return "(0 / 0)" }
+      if n == "Infinity" { return "(1 / 0)" }
+      if n == "Math" || n == "JSON" || n == "Object" || n == "Array" || n == "Number" || n == "String" || n == "console" || n == "Promise" || n == "Symbol" || n == "Reflect" {
+        self.fail(e.line, n + " as a value isn't supported (call its methods)", "ts-global")
+      }
+      if n == "globalThis" || n == "window" || n == "document" || n == "process" || n == "require" || n == "module" || n == "exports" || n == "arguments" {
+        self.fail(e.line, n + " isn't supported", "ts-global")
+      }
+    }
+    return self.name(e)
+  }
+  fn template(e: map): str {
+    var out = ["\""]
+    for i in 0..len(e.quasis) {
+      var q = quote(e.quasis[i])
+      out.push(q.slice(1, q.len() - 1))
+      if i < len(e.exprs) {
+        var x = e.exprs[i]
+        var t = self.ty(x)
+        var text = t.t == "str" && !t.has("opt") ? self.expr(x) : "js.string(" + self.expr(x) + ")"
+        out.push("\{" + (simpleText(text) ? text : "(" + text + ")") + "\}")
+      }
+    }
+    out.push("\"")
+    return out.join("")
+  }
+  fn array(e: map): str {
+    var items = []
+    for x in e.items {
+      if x == nil { items.push("nil") continue }
+      items.push(self.brk(x.line) + (x.k == "Spread" ? "..." + self.spreadList(x.e) : self.expr(x)))
+    }
+    return "[" + items.join(", ") + self.brk(e.has("end") ? e.end : nil) + "]"
+  }
+  fn spreadList(e: map): str {
+    var t = self.ty(e)
+    return t.t == "list" && !t.has("opt") ? self.expr(e) : "js.from(" + self.expr(e) + ")"
+  }
+  fn object(e: map): str {
+    // a literal with spreads: js.assign({}, a, {b: 1}, c)
+    var hasSpread = false
+    for pr in e.props { if pr.kind == "spread" { hasSpread = true } }
+    var parts = []
+    var group = []
+    for pr in e.props {
+      if pr.kind == "spread" {
+        if len(group) > 0 { parts.push("\{" + group.join(", ") + "\}") group = [] }
+        parts.push(self.expr(pr.value))
+        continue
+      }
+      if pr.kind == "get" || pr.kind == "set" { self.fail(pr.line, "getters and setters in an object literal aren't supported", "ts-getter") }
+      var key = pr.key
+      var k = key.k == "Computed" ? "[" + self.key(key.e) + "]" : validKey(str(key.v)) && !key.has("number") ? str(key.v) : quote(str(key.v))
+      if key.k == "Computed" { self.fail(pr.line, "a computed key in an object literal isn't supported yet (set it after)", "ts-object") }
+      var v = pr.has("method") && pr.method ? "fn" + self.function(pr.value, false) : self.expr(pr.value)
+      group.push(self.brk(pr.line) + k + ": " + v)
+    }
+    var end = self.brk(e.has("end") ? e.end : nil)
+    if !hasSpread { return "\{" + group.join(", ") + end + "\}" }
+    if len(group) > 0 { parts.push("\{" + group.join(", ") + "\}") }
+    return "js.assign(\{\}, " + parts.join(", ") + end + ")"
+  }
+  fn key(e: map): str {
+    // an object's key: JS turns a number used on a map into text; on a list it is an index
+    return self.expr(e)
+  }
+  fn unary(e: map): str {
+    var op = e.op
+    if op == "!" { return "!" + wrap(self.cond(e.e)) }
+    if op == "-" {
+      if e.e.k == "Num" { return "-" + numText(e.e.v) }
+      var t = self.ty(e.e)
+      return t.t == "num" ? "-" + wrap(self.expr(e.e)) : "-js.toNumber(" + self.expr(e.e) + ")"
+    }
+    if op == "+" {
+      var t = self.ty(e.e)
+      return t.t == "num" && !t.has("opt") ? self.expr(e.e) : "js.toNumber(" + self.expr(e.e) + ")"
+    }
+    if op == "~" { return "js.bnot(" + self.expr(e.e) + ")" }
+    if op == "typeof" {
+      return "js.typeof(" + self.expr(e.e) + ")"
+    }
+    if op == "void" { return "nil" }
+    if op == "delete" { self.fail(e.line, "delete inside an expression isn't supported", "ts-unsupported") }
+    self.fail(e.line, "unary " + op + " isn't supported", "ts-unsupported")
+    return ""
+  }
+  // {text, plain: true when it is fut's own operator on proven types}
+  fn binop(op: str, a: map, b: map, line: num): map {
+    var ta = self.ty(a)
+    var tb = self.ty(b)
+    var x = self.expr(a)
+    var y = self.expr(b)
+    var num2 = isNum(ta) && isNum(tb)
+    if op == "+" {
+      if num2 || (isStr(ta) && isStr(tb)) { return {text: wrap(x) + " + " + wrap(y), plain: true} }
+      if isStr(ta) && isNum(tb) { return {text: wrap(x) + " + js.numberText(" + y + ")"} }
+      if isNum(ta) && isStr(tb) { return {text: "js.numberText(" + x + ") + " + wrap(y)} }
+      if isStr(ta) || isStr(tb) { return {text: (isStr(ta) ? wrap(x) : "js.string(" + x + ")") + " + " + (isStr(tb) ? wrap(y) : "js.string(" + y + ")")} }
+      return {text: "js.add(" + x + ", " + y + ")"}
+    }
+    if op == "-" || op == "*" || op == "/" || op == "**" {
+      if num2 { return {text: wrap(x) + " " + op + " " + wrap(y), plain: true} }
+      return {text: "js.toNumber(" + x + ") " + op + " js.toNumber(" + y + ")"}
+    }
+    if op == "%" {
+      if num2 && nonNegative(a, ta) && nonNegative(b, tb) { return {text: wrap(x) + " % " + wrap(y), plain: true} }
+      return {text: "js.rem(" + x + ", " + y + ")"}
+    }
+    if op == "===" || op == "==" { return {text: wrap(x) + " == " + wrap(y)} }
+    if op == "!==" || op == "!=" { return {text: wrap(x) + " != " + wrap(y)} }
+    if op == "<" || op == ">" || op == "<=" || op == ">=" { return {text: wrap(x) + " " + op + " " + wrap(y)} }
+    if op == "&" { return {text: "js.band(" + x + ", " + y + ")"} }
+    if op == "|" {
+      if b.k == "Num" && b.v == 0 { return {text: "js.toInt32(" + x + ")"} }
+      return {text: "js.bor(" + x + ", " + y + ")"}
+    }
+    if op == "^" { return {text: "js.bxor(" + x + ", " + y + ")"} }
+    if op == "<<" { return {text: "js.shl(" + x + ", " + y + ")"} }
+    if op == ">>" { return {text: "js.shr(" + x + ", " + y + ")"} }
+    if op == ">>>" {
+      if b.k == "Num" && b.v == 0 { return {text: "js.toUint32(" + x + ")"} }
+      return {text: "js.ushr(" + x + ", " + y + ")"}
+    }
+    if op == "instanceof" {
+      var cname = y
+      if b.k == "Ident" && (b.name == "Error" || b.name == "TypeError" || b.name == "RangeError" || b.name == "SyntaxError" || b.name == "Map" || b.name == "Set") && !b.has("ref") { cname = "js." + b.name }
+      if b.k == "Ident" && b.name == "Array" && !b.has("ref") { return {text: "js.isArray(" + x + ")"} }
+      return {text: "isa(" + x + ", " + cname + ")"}
+    }
+    if op == "in" { return {text: "js.has(" + y + ", " + x + ")"} }
+    self.fail(line, "operator " + op + " isn't supported", "ts-unsupported")
+    return {}
+  }
+  fn logic(e: map): str {
+    var op = e.op
+    var x = self.expr(e.a)
+    var y = self.expr(e.b)
+    if op == "??" { return "(" + wrap(x) + " ?? " + wrap(y) + ")" }
+    var ta = self.ty(e.a)
+    if plainTruth(ta) { return "(" + wrap(x) + " " + op + " " + wrap(y) + ")" }
+    // the value matters: a || b is a when a is truthy (JS's truthiness), else b
+    if simpleText(x) {
+      return op == "||" ? "(js.truthy(" + x + ") ? " + x + " : " + y + ")" : "(js.truthy(" + x + ") ? " + y + " : " + x + ")"
+    }
+    var t = self.temp()
+    return op == "||" ? "fn() \{ var " + t + " = " + x + " if js.truthy(" + t + ") \{ return " + t + " \} return " + y + " \}()"
+      : "fn() \{ var " + t + " = " + x + " if !js.truthy(" + t + ") \{ return " + t + " \} return " + y + " \}()"
+  }
+  fn member(recv: str, name: str): str {
+    return validKey(name) ? recv + "." + futName(name) : recv + "[" + quote(name) + "]"
+  }
+  fn memberRead(e: map): str {
+    var name = e.name
+    var o = e.e
+    if o.k == "Ident" && !o.has("ref") && !self.imports.has(o.name) {
+      var g = self.globalMember(o.name, name, e.line)
+      if g != nil { return g }
+    }
+    if o.k == "Ident" && o.has("ref") && o.ref.kind == "class" { return o.ref.name + "_" + name }
+    if o.k == "Ident" && self.importedClass(o.name) { return self.imports[o.name] + "_" + name }
+    if o.k == "Member" && o.e.k == "Ident" && self.imports.has(o.e.name) && self.isImportedClass(o) { return self.expr(o) + "_" + name }
+    if o.k == "This" {
+      if self.cls == nil { self.fail(e.line, "this outside a class's methods isn't supported", "ts-this") }
+      if self.getterOf(self.cls.name, name) != nil { return "self.get_" + futName(name) + "()" }
+      return "self." + futName(name)
+    }
+    var t = self.ty(o)
+    var recv = self.expr(o)
+    var q = e.optional ? "?." : "."
+    if name == "length" {
+      if (t.t == "list" || t.t == "str") && !t.has("opt") && !e.optional { return "len(" + recv + ")" }
+      return e.optional ? "(" + recv + " == nil ? nil : js.length(" + recv + "))" : "js.length(" + recv + ")"
+    }
+    if t.t == "inst" && self.getterOf(t.name, name) != nil {
+      return recv + q + "get_" + futName(name) + "()"
+    }
+    if t.t == "inst" && (t.name == "Map" || t.name == "Set") && name == "size" { return recv + q + "size" }
+    if !validKey(name) { return recv + "[" + quote(name) + "]" }
+    return recv + q + futName(name)
+  }
+  fn isImportedClass(e: map): bool { return self.proj.classes.has(e.name) }
+  fn importedClass(local: str): bool {
+    if !self.imports.has(local) || self.imports[local].find(".") < 0 { return false }
+    var text = self.imports[local]
+    return self.proj.classes.has(text.slice(text.find(".") + 1, text.len()))
+  }
+  fn indexRead(e: map): str {
+    var recv = self.expr(e.e)
+    var t = self.ty(e.e)
+    if e.optional { return "(" + recv + " == nil ? nil : js.get(" + recv + ", " + self.expr(e.index) + "))" }
+    if (t.t == "list" || t.t == "str") && self.inBounds(e.e, e.index) { return recv + "[" + self.expr(e.index) + "]" }
+    if t.t == "list" || t.t == "str" { return "js.at0(" + recv + ", " + self.expr(e.index) + ")" }
+    if (t.t == "map" || t.t == "obj") && isStr(self.ty(e.index)) { return recv + "[" + self.expr(e.index) + "]" }
+    return "js.get(" + recv + ", " + self.expr(e.index) + ")"
+  }
+  fn hasSpread(args: list): bool {
+    for a in args { if a.k == "Spread" { return true } }
+    return false
+  }
+  fn args(args: list): str {
+    var parts = []
+    for a in args { parts.push(self.brk(a.line) + (a.k == "Spread" ? "..." + self.spreadList(a.e) : self.expr(a))) }
+    return parts.join(", ")
+  }
+  fn newExpr(e: map): str {
+    var c = e.callee
+    var a = self.args(e.args)
+    if c.k == "Ident" && !c.has("ref") && !self.imports.has(c.name) {
+      var n = c.name
+      if n == "Error" || n == "TypeError" || n == "RangeError" || n == "SyntaxError" || n == "Map" || n == "Set" { return "js." + n + "(" + a + ")" }
+      if n == "Array" { return "js.newArray(" + a + ")" }
+      if n == "Date" || n == "Promise" || n == "RegExp" || n == "WeakMap" || n == "WeakSet" || n == "Proxy" { self.fail(e.line, "new " + n + " isn't supported", "ts-global") }
+    }
+    if c.k != "Ident" && c.k != "Member" { self.fail(e.line, "new of this isn't supported", "ts-class") }
+    return self.expr(c) + "(" + a + ")"
+  }
+  fn call(e: map): str {
+    var c = e.callee
+    if c.k == "Super" { self.fail(e.line, "super(...) is a statement of its own here", "ts-class") }
+    if c.k == "Member" && c.e.k == "Super" { return "super." + futName(c.name) + "(" + self.args(e.args) + ")" }
+    if c.k == "Member" && !c.optional {
+      var o = c.e
+      if o.k == "Ident" && !o.has("ref") && !self.imports.has(o.name) {
+        var g = self.globalCall(o.name, c.name, e.args, e.line)
+        if g != nil { return g }
+      }
+      if o.k == "Ident" && o.has("ref") && o.ref.kind == "class" { return o.ref.name + "_" + c.name + "(" + self.args(e.args) + ")" }
+      if o.k == "Ident" && self.importedClass(o.name) { return self.imports[o.name] + "_" + c.name + "(" + self.args(e.args) + ")" }
+      if o.k == "Member" && o.e.k == "Ident" && self.imports.has(o.e.name) && self.isImportedClass(o) { return self.expr(o) + "_" + c.name + "(" + self.args(e.args) + ")" }
+      var m = self.methodCall(c, e.args, e.line)
+      if m != nil { return m }
+    }
+    if c.k == "Ident" && !c.has("ref") && !self.imports.has(c.name) {
+      var g = self.globalFn(c.name, e.args, e.line)
+      if g != nil { return g }
+    }
+    var f = self.expr(c)
+    if e.optional { var t = simpleText(f) ? f : nil if t == nil { self.fail(e.line, "?.() on this isn't supported", "ts-unsupported") } return "(" + f + " == nil ? nil : " + f + "(" + self.args(e.args) + "))" }
+    if c.k == "Member" && c.optional {
+      var recv = self.expr(c.e)
+      if !simpleText(recv) { self.fail(e.line, "a?.m() on this isn't supported", "ts-unsupported") }
+      return "(" + recv + " == nil ? nil : " + recv + "." + futName(c.name) + "(" + self.args(e.args) + "))"
+    }
+    return f + "(" + self.args(e.args) + ")"
+  }
+  // Array and String methods by the receiver's type; on a class instance, the method itself.
+  fn methodCall(c: map, args: list, line: num): any {
+    var name = c.name
+    var t = self.ty(c.e)
+    if t.t == "inst" {
+      if (t.name == "Map" || t.name == "Set") { return nil }
+      if self.getterOf(t.name, name) != nil { return self.expr(c.e) + ".get_" + futName(name) + "()(" + self.args(args) + ")" }
+      return nil
+    }
+    if t.t == "obj" || t.t == "map" || t.t == "fn" { return nil }
+    var recv = self.expr(c.e)
+    var a = self.args(args)
+    var withArgs = a == "" ? "" : ", " + a
+    if t.t == "str" || t.t == "num" || t.t == "any" || t.t == "list" || t.t == "bool" {
+      if name == "toString" {
+        if t.t == "num" || len(args) > 0 { return "js.toString(" + recv + withArgs + ")" }
+        if t.t == "str" { return recv }
+        return "js.string(" + recv + ")"
+      }
+      if name == "toFixed" { return "js.toFixed(" + recv + withArgs + ")" }
+      if name == "valueOf" { return recv }
+    }
+    if t.t == "str" && strMethods.has(name) { return "js." + strMethods[name] + "(" + recv + withArgs + ")" }
+    if t.t == "list" && listMethods.has(name) {
+      if name == "push" && !self.hasSpread(args) { return "js.push(" + recv + withArgs + ")" }
+      return "js." + listMethods[name] + "(" + recv + withArgs + ")"
+    }
+    if t.t == "any" && (strMethods.has(name) || listMethods.has(name)) && !self.userMethod(name) {
+      var fname = listMethods.has(name) ? listMethods[name] : strMethods[name]
+      return "js." + fname + "(" + recv + withArgs + ")"
+    }
+    if name == "hasOwnProperty" { return "js.has(" + recv + withArgs + ")" }
+    return nil
+  }
+  // Does any class of the project have a method of this name (then an untyped receiver might be one)?
+  fn userMethod(name: str): bool {
+    for k in self.proj.classes.keys() {
+      for m in self.proj.classes[k].members { if (m.k == "Method" || m.k == "Getter") && m.key.k == "Name" && m.key.v == name { return true } }
+    }
+    return false
+  }
+  fn globalMember(obj: str, name: str, line: num): any {
+    if obj == "Math" {
+      if mathConsts.has(name) { return mathConsts[name] }
+      self.fail(line, "Math." + name + " isn't supported", "ts-global")
+    }
+    if obj == "Number" {
+      if name == "MAX_SAFE_INTEGER" { return "9007199254740991" }
+      if name == "MIN_SAFE_INTEGER" { return "-9007199254740991" }
+      if name == "EPSILON" { return "2.220446049250313e-16" }
+      if name == "MAX_VALUE" { return "1.7976931348623157e308" }
+      if name == "MIN_VALUE" { return "5e-324" }
+      if name == "POSITIVE_INFINITY" { return "(1 / 0)" }
+      if name == "NEGATIVE_INFINITY" { return "(-1 / 0)" }
+      if name == "NaN" { return "(0 / 0)" }
+    }
+    return nil
+  }
+  fn globalCall(obj: str, name: str, args: list, line: num): any {
+    var a = self.args(args)
+    if obj == "Math" {
+      if mathFns.has(name) { return mathFns[name] + "(" + a + ")" }
+      if name == "random" { return "random()" }
+      self.fail(line, "Math." + name + " isn't supported", "ts-global")
+    }
+    if obj == "console" {
+      if name == "log" || name == "info" || name == "debug" || name == "error" || name == "warn" { return "js.log(" + a + ")" }
+      self.fail(line, "console." + name + " isn't supported", "ts-global")
+    }
+    if obj == "JSON" {
+      if name == "stringify" { return "js.stringify(" + a + ")" }
+      if name == "parse" { return "js.parse(" + a + ")" }
+    }
+    if obj == "Object" {
+      if name == "keys" || name == "values" || name == "entries" || name == "assign" || name == "fromEntries" { return "js." + name + "(" + a + ")" }
+      if name == "freeze" || name == "seal" { return a }
+      if name == "hasOwn" { return "js.has(" + a + ")" }
+      self.fail(line, "Object." + name + " isn't supported", "ts-global")
+    }
+    if obj == "Array" {
+      if name == "isArray" { return "js.isArray(" + a + ")" }
+      if name == "from" { return "js.from(" + a + ")" }
+      if name == "of" { return "[" + a + "]" }
+    }
+    if obj == "Number" {
+      if name == "isInteger" || name == "isFinite" || name == "isNaN" || name == "isSafeInteger" || name == "parseFloat" || name == "parseInt" { return "js." + name + "(" + a + ")" }
+    }
+    if obj == "String" && name == "fromCharCode" { return "js.fromCharCode(" + a + ")" }
+    if obj == "String" && name == "fromCodePoint" { return "js.fromCharCode(" + a + ")" }
+    if obj == "Date" && name == "now" { return "floor(time() * 1000)" }
+    if obj == "performance" && name == "now" { return "(clock() * 1000)" }
+    if obj == "Promise" || obj == "Reflect" || obj == "Symbol" { self.fail(line, obj + "." + name + " isn't supported", "ts-global") }
+    return nil
+  }
+  fn globalFn(name: str, args: list, line: num): any {
+    var a = self.args(args)
+    if name == "String" { return "js.string(" + a + ")" }
+    if name == "Number" { return "js.toNumber(" + a + ")" }
+    if name == "Boolean" { return "js.truthy(" + a + ")" }
+    if name == "parseInt" || name == "parseFloat" { return "js." + name + "(" + a + ")" }
+    if name == "isNaN" { return "js.isNaN(js.toNumber(" + a + "))" }
+    if name == "isFinite" { return "js.isFinite(js.toNumber(" + a + "))" }
+    if name == "Array" { return "js.newArray(" + a + ")" }
+    if name == "require" || name == "eval" || name == "setTimeout" || name == "setInterval" || name == "queueMicrotask" { self.fail(line, name + "() isn't supported", "ts-global") }
+    return nil
+  }
+
+  // ---- static types (what TS says, else what the code shows)
+  fn ty(e: map): map {
+    if e.has("ty") { return e.ty }
+    var t = self.infer(e)
+    e.ty = t
+    return t
+  }
+  fn infer(e: map): map {
+    var k = e.k
+    if k == "Num" { return NUM }
+    if k == "Str" || k == "Tpl" { return STR }
+    if k == "Bool" { return BOOL }
+    if k == "Null" { return NIL }
+    if k == "Paren" || k == "NonNull" || k == "Await" { return self.ty(e.e) }
+    if k == "As" { return e.type != nil ? self.tsType(e.type) : self.ty(e.e) }
+    if k == "Arr" {
+      var el = nil
+      for x in e.items {
+        if x == nil || x.k == "Spread" { el = ANY break }
+        var t = self.ty(x)
+        if el == nil { el = t } else if el.t != t.t { el = ANY }
+      }
+      return listOf(el ?? ANY)
+    }
+    if k == "Obj" { return MAP }
+    if k == "Fn" { return {t: "fn", ret: e.ret != nil ? self.tsType(e.ret) : ANY} }
+    if k == "Ident" {
+      if e.has("ref") { var b = e.ref if b.type != nil { return b.type } if b.kind == "class" { return {t: "class", name: e.name} } if b.kind == "fn" { return FN } return ANY }
+      if e.name == "undefined" { return NIL }
+      if e.name == "NaN" || e.name == "Infinity" { return NUM }
+      return ANY
+    }
+    if k == "This" { return self.cls != nil ? instOf(self.cls.name) : ANY }
+    if k == "Unary" {
+      if e.op == "!" || e.op == "delete" { return BOOL }
+      if e.op == "typeof" { return STR }
+      if e.op == "void" { return NIL }
+      return NUM
+    }
+    if k == "Update" { return NUM }
+    if k == "Bin" {
+      var op = e.op
+      if op == "===" || op == "!==" || op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=" || op == "instanceof" || op == "in" { return BOOL }
+      if op == "+" {
+        var a = self.ty(e.a)
+        var b = self.ty(e.b)
+        if isNum(a) && isNum(b) { return NUM }
+        if isStr(a) || isStr(b) { return STR }
+        return ANY
+      }
+      return NUM
+    }
+    if k == "Logic" {
+      var a = self.ty(e.a)
+      var b = self.ty(e.b)
+      if e.op == "??" { if a.t == b.t { return b } return a.t == "nil" ? b : ANY }
+      if a.t == b.t && a.t == "bool" { return BOOL }
+      if e.op == "||" && a.t == b.t { return b }
+      return ANY
+    }
+    if k == "Cond" {
+      var a = self.ty(e.then)
+      var b = self.ty(e.else)
+      if a.t == b.t { return a }
+      if a.t == "nil" { return optional(b) }
+      if b.t == "nil" { return optional(a) }
+      return ANY
+    }
+    if k == "Member" {
+      var name = e.name
+      if e.e.k == "Ident" && !e.e.has("ref") && !self.imports.has(e.e.name) && (e.e.name == "Math" || e.e.name == "Number") { return NUM }
+      var t = self.ty(e.e)
+      if name == "length" && (t.t == "list" || t.t == "str" || t.t == "any") { return NUM }
+      if t.t == "inst" { return self.fieldType(t.name, name) }
+      if t.t == "obj" { return self.memberType(t, name) }
+      return ANY
+    }
+    if k == "Index" {
+      var t = self.ty(e.e)
+      if t.t == "list" && t.has("el") { return t.el }
+      if t.t == "str" { return STR }
+      if t.t == "obj" && t.has("index") { return t.index }
+      return ANY
+    }
+    if k == "New" {
+      var c = e.callee
+      if c.k == "Ident" {
+        if !c.has("ref") && !self.imports.has(c.name) {
+          if c.name == "Map" || c.name == "Set" || c.name == "Error" || c.name == "TypeError" || c.name == "RangeError" { return instOf(c.name) }
+          if c.name == "Array" { return listOf(ANY) }
+        }
+        return instOf(c.name)
+      }
+      if c.k == "Member" { return instOf(c.name) }
+      return ANY
+    }
+    if k == "Call" { return self.callType(e) }
+    return ANY
+  }
+  fn callType(e: map): map {
+    var c = e.callee
+    if c.k == "Ident" {
+      if !c.has("ref") && !self.imports.has(c.name) {
+        var n = c.name
+        if n == "String" { return STR }
+        if n == "Number" || n == "parseInt" || n == "parseFloat" { return NUM }
+        if n == "Boolean" || n == "isNaN" || n == "isFinite" { return BOOL }
+      }
+      if c.has("ref") && c.ref.kind == "fn" { return self.fnResult(c.name) }
+      return ANY
+    }
+    if c.k == "Member" {
+      var o = c.e
+      var name = c.name
+      if o.k == "Ident" && !o.has("ref") && !self.imports.has(o.name) {
+        if o.name == "Math" { return NUM }
+        if o.name == "JSON" { return name == "stringify" ? STR : ANY }
+        if o.name == "Object" { return name == "keys" || name == "values" || name == "entries" ? listOf(name == "keys" ? STR : ANY) : ANY }
+        if o.name == "Array" { return name == "isArray" ? BOOL : listOf(ANY) }
+        if o.name == "Number" { return name == "parseFloat" || name == "parseInt" ? NUM : BOOL }
+        if o.name == "String" { return STR }
+        if o.name == "Date" || o.name == "performance" { return NUM }
+      }
+      if o.k == "Ident" && o.has("ref") && o.ref.kind == "class" { return self.staticResult(o.name, name) }
+      if o.k == "Super" && self.cls != nil && self.parentOf(self.cls) != nil { return self.methodResult(self.parentOf(self.cls).name, name) }
+      if name == "toFixed" { return STR }
+      var t = self.ty(o)
+      if t.t == "str" {
+        if name == "length" || name == "indexOf" || name == "lastIndexOf" || name == "charCodeAt" || name == "codePointAt" || name == "localeCompare" || name == "search" { return NUM }
+        if name == "split" { return listOf(STR) }
+        if name == "includes" || name == "startsWith" || name == "endsWith" { return BOOL }
+        return STR
+      }
+      if t.t == "num" && (name == "toFixed" || name == "toString") { return STR }
+      if t.t == "list" {
+        if name == "map" || name == "flatMap" { return listOf(ANY) }
+        if name == "filter" || name == "slice" || name == "concat" || name == "reverse" || name == "sort" || name == "splice" || name == "fill" { return listOf(t.has("el") ? t.el : ANY) }
+        if name == "join" { return STR }
+        if name == "indexOf" || name == "lastIndexOf" || name == "findIndex" || name == "findLastIndex" || name == "push" || name == "unshift" { return NUM }
+        if name == "includes" || name == "some" || name == "every" { return BOOL }
+        if name == "find" || name == "findLast" || name == "pop" || name == "shift" || name == "at" { return t.has("el") ? optional(t.el) : ANY }
+        return ANY
+      }
+      if t.t == "inst" { return self.methodResult(t.name, name) }
+    }
+    return ANY
+  }
+  fn fnResult(name: str): map {
+    for st in self.mod.tree.body {
+      var s = st.k == "Export" ? st.d : st
+      if s.k == "FnDecl" && s.name == name { return s.ret != nil ? self.tsType(s.ret) : ANY }
+    }
+    return ANY
+  }
+  fn methodResult(cls: str, name: str): map {
+    if cls == "Map" { return name == "has" || name == "delete" ? BOOL : name == "keys" || name == "values" || name == "entries" ? listOf(ANY) : ANY }
+    if cls == "Set" { return name == "has" || name == "delete" ? BOOL : name == "values" || name == "keys" ? listOf(ANY) : ANY }
+    var c = self.proj.classes.has(cls) ? self.proj.classes[cls] : nil
+    while c != nil {
+      for m in c.members { if (m.k == "Method" || m.k == "Abstract") && !m.static && m.key.k == "Name" && m.key.v == name { return m.ret != nil ? self.tsType(m.ret) : ANY } }
+      c = self.parentOf(c)
+    }
+    return ANY
+  }
+  fn staticResult(cls: str, name: str): map {
+    var c = self.proj.classes.has(cls) ? self.proj.classes[cls] : nil
+    if c == nil { return ANY }
+    for m in c.members { if m.k == "Method" && m.static && m.key.k == "Name" && m.key.v == name { return m.ret != nil ? self.tsType(m.ret) : ANY } }
+    return ANY
+  }
+  fn fieldType(cls: str, name: str): map {
+    if (cls == "Map" || cls == "Set") && name == "size" { return NUM }
+    if (cls == "Error" || cls == "TypeError" || cls == "RangeError") && (name == "message" || name == "name") { return STR }
+    var c = self.proj.classes.has(cls) ? self.proj.classes[cls] : nil
+    while c != nil {
+      for m in c.members {
+        if m.k == "Field" && !m.static && m.key.k == "Name" && m.key.v == name { return m.type != nil ? (m.optional ? optional(self.tsType(m.type)) : self.tsType(m.type)) : m.value != nil ? self.ty(m.value) : ANY }
+        if m.k == "Getter" && m.key.k == "Name" && m.key.v == name { return m.ret != nil ? self.tsType(m.ret) : ANY }
+        if m.k == "Ctor" { for p in m.params { if p.access != nil && p.target.name == name && p.type != nil { return self.tsType(p.type) } } }
+      }
+      c = self.parentOf(c)
+    }
+    return ANY
+  }
+  fn memberType(t: map, name: str): map {
+    if !t.has("members") { return ANY }
+    for m in t.members { if m.has("name") && m.name == name { return m.optional ? optional(self.tsType(m.type)) : self.tsType(m.type) } }
+    return ANY
+  }
+  // A TS type node as one of ours.
+  fn tsType(n: any): map {
+    if n == nil { return ANY }
+    var k = n.k
+    if k == "TKey" {
+      var v = n.v
+      if v == "number" { return NUM }
+      if v == "string" { return STR }
+      if v == "boolean" { return BOOL }
+      if v == "undefined" || v == "null" || v == "void" { return NIL }
+      if v == "object" { return MAP }
+      return ANY
+    }
+    if k == "TLit" { var t = typeOf(n.v) return t == "number" ? NUM : t == "string" ? STR : BOOL }
+    if k == "TArr" { return listOf(self.tsType(n.el)) }
+    if k == "TTuple" { return listOf(ANY) }
+    if k == "TFn" { return {t: "fn", ret: self.tsType(n.ret)} }
+    if k == "TObj" {
+      var idx = nil
+      for m in n.members { if m.has("index") && m.index { idx = self.tsType(m.type) } }
+      return idx != nil ? {t: "obj", members: n.members, index: idx} : {t: "obj", members: n.members}
+    }
+    if k == "TRecord" { return {t: "obj", members: [], index: self.tsType(n.value)} }
+    if k == "TUnion" {
+      var base = nil
+      var opt = false
+      for x in n.types {
+        var t = self.tsType(x)
+        if t.t == "nil" { opt = true continue }
+        if base == nil { base = t } else if base.t != t.t { base = ANY }
+      }
+      if base == nil { return NIL }
+      return opt ? optional(base) : base
+    }
+    if k == "TInter" { return ANY }
+    if k == "TRef" {
+      var name = n.name
+      if name == "Array" || name == "ReadonlyArray" { return listOf(len(n.args) > 0 ? self.tsType(n.args[0]) : ANY) }
+      if name == "Record" { return {t: "obj", members: [], index: len(n.args) > 1 ? self.tsType(n.args[1]) : ANY} }
+      if name == "Map" || name == "Set" || name == "ReadonlyMap" || name == "ReadonlySet" { return instOf(name.has("Map") ? "Map" : "Set") }
+      if name == "Promise" { return len(n.args) > 0 ? self.tsType(n.args[0]) : ANY }
+      if name == "Partial" || name == "Readonly" || name == "Required" { return len(n.args) > 0 ? self.tsType(n.args[0]) : ANY }
+      if name == "Error" { return instOf("Error") }
+      if self.proj.classes.has(name) { return instOf(name) }
+      if self.typesInScope.has(name) {
+        var d = self.typesInScope[name]
+        if typeOf(d) == "map" && !d.has("resolving") {
+          d.resolving = true
+          var t = self.tsType(d)
+          d.remove("resolving")
+          return t
+        }
+      }
+      return ANY
+    }
+    return ANY
+  }
+}
+
+fn isNum(t: map): bool ! { return t.t == "num" && !t.has("opt") }
+fn isStr(t: map): bool ! { return t.t == "str" && !t.has("opt") }
+fn nonNegative(e: map, t: map): bool {
+  if e.k == "Num" { return e.v >= 0 }
+  if e.k == "Member" && e.name == "length" { return true }
+  return false
+}
+// Text that is a name or a chain of fields: safe to evaluate twice.
+fn simpleText(s: str): bool ! {
+  if s == "" { return false }
+  for i in 0..s.len() {
+    var c = s.byte(i)
+    if !((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 46) { return false }
+  }
+  return true
+}
+fn validKey(s: str): bool ! {
+  if s == "" { return false }
+  var c = s.byte(0)
+  if !((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95) { return false }
+  for i in 1..s.len() {
+    var d = s.byte(i)
+    if !((d >= 97 && d <= 122) || (d >= 65 && d <= 90) || (d >= 48 && d <= 57) || d == 95) { return false }
+  }
+  return true
+}
+fn wrap(s: str): str ! {
+  if simpleText(s) { return s }
+  var c = s[0]
+  if (c == "(" || c == "[" || c == "\"") && closesAtEnd(s) { return s }
+  // name(...) or name[...]: a call or index of a name or field chain binds tighter than any operator
+  var i = 0
+  while i < s.len() && s[i] != "(" && s[i] != "[" { i += 1 }
+  if i > 0 && i < s.len() && simpleText(s.slice(0, i)) && closesAtEnd(s.slice(i, s.len())) { return s }
+  return "(" + s + ")"
+}
+// Does the bracket (or quote) that opens s close at its last character?
+fn closesAtEnd(s: str): bool ! {
+  var depth = 0
+  var inStr = false
+  var i = 0
+  var n = s.len()
+  while i < n {
+    var c = s.byte(i)
+    if inStr {
+      if c == 92 { i += 2 continue }
+      if c == 34 { inStr = false if depth == 0 { return i == n - 1 } }
+    } else {
+      if c == 34 { inStr = true }
+      else if c == 40 || c == 91 || c == 123 { depth += 1 }
+      else if c == 41 || c == 93 || c == 125 { depth -= 1 if depth == 0 { return i == n - 1 } }
+    }
+    i += 1
+  }
+  return false
+}
+fn literalDefault(e: map): any {
+  if e.k == "Num" { return numText(e.v) }
+  if e.k == "Str" { return quote(e.v) }
+  if e.k == "Bool" { return e.v ? "true" : "false" }
+  if e.k == "Null" { return "nil" }
+  if e.k == "Ident" && e.name == "undefined" && !e.has("ref") { return "nil" }
+  if e.k == "Arr" && len(e.items) == 0 { return "[]" }
+  if e.k == "Obj" && len(e.props) == 0 { return "\{\}" }
+  if e.k == "Unary" && e.op == "-" && e.e.k == "Num" { return "-" + numText(e.e.v) }
+  return nil
+}
+fn memberName(key: map, line: num, em: Emitter): str {
+  if key.k == "Computed" { em.fail(line, "a computed member name isn't supported", "ts-class") }
+  return str(key.v)
+}
+// The names a method assigns as this.x = ...
+fn thisAssigns(n: any): map {
+  var out = {}
+  walk(n, fn(x) {
+    if x.k == "Assign" && x.target.k == "Member" && x.target.e.k == "This" { out[x.target.name] = true }
+    if x.k == "Update" && x.e.k == "Member" && x.e.e.k == "This" { out[x.e.name] = true }
+  })
+  return out
+}
+fn mentionsThis(n: any): bool {
+  var found = [false]
+  walk(n, fn(x) { if x.k == "This" { found[0] = true } }, true)
+  return found[0]
+}
+// Calls f on each node under n (stopping at non-arrow functions when skipFns).
+fn walk(n: any, f: fn, skipFns?: bool) {
+  if n == nil { return }
+  var t = typeOf(n)
+  if t == "list" { for x in n { walk(x, f, skipFns) } return }
+  if t != "map" { return }
+  if n.has("k") {
+    if skipFns && (n.k == "Fn" && !n.arrow || n.k == "FnDecl" || n.k == "ClassDecl" || n.k == "ClassExpr") { return }
+    f(n)
+  }
+  for k in n.keys() {
+    if k == "ty" || k == "ref" || k == "binding" || k == "scope" || k == "type" || k == "ret" { continue }
+    var v = n[k]
+    var vt = typeOf(v)
+    if vt == "map" || vt == "list" { walk(v, f, skipFns) }
+  }
+}
+// Is name assigned in n (not counting nested functions' own locals)?
+fn assigns(n: any, name: str): bool {
+  var found = [false]
+  walk(n, fn(x) {
+    if x.k == "Assign" && x.target.k == "Ident" && x.target.name == name { found[0] = true }
+    if x.k == "Update" && x.e.k == "Ident" && x.e.name == name { found[0] = true }
+  })
+  return found[0]
+}
+// Might n change the list named name's length (a call of a method on it, an assignment, or passing it on)?
+fn mutates(n: any, name: str): bool {
+  var found = [false]
+  walk(n, fn(x) {
+    if x.k == "Call" {
+      if x.callee.k == "Member" && x.callee.e.k == "Ident" && x.callee.e.name == name && !readOnly.has(x.callee.name) { found[0] = true }
+      for a in x.args { if a.k == "Ident" && a.name == name { found[0] = true } }
+    }
+    if x.k == "Assign" && x.target.k == "Ident" && x.target.name == name { found[0] = true }
+    if x.k == "Assign" && x.target.k == "Member" && x.target.e.k == "Ident" && x.target.e.name == name { found[0] = true }
+  })
+  return found[0]
+}
+var readOnly = {"indexOf": true, "includes": true, "slice": true, "join": true, "at": true, "map": true, "filter": true,
+  "forEach": true, "some": true, "every": true, "find": true, "findIndex": true, "reduce": true, "concat": true, "charAt": true,
+  "charCodeAt": true, "startsWith": true, "endsWith": true, "substring": true, "split": true, "trim": true}
+// Does the statement contain a continue for the loop being emitted (unlabeled at this depth, or labeled label)?
+fn continues(n: any, label: any, depth: num): bool {
+  if n == nil { return false }
+  var t = typeOf(n)
+  if t == "list" { for x in n { if continues(x, label, depth) { return true } } return false }
+  if t != "map" || !n.has("k") { return false }
+  var k = n.k
+  if k == "Continue" { return n.label == nil ? depth == 0 : n.label == label }
+  if k == "Fn" || k == "FnDecl" || k == "ClassDecl" { return false }
+  var loop = k == "While" || k == "DoWhile" || k == "For" || k == "ForOf" || k == "ForIn"
+  for key in ["body", "then", "else", "handler", "fin", "cases"] {
+    if n.has(key) {
+      var v = n[key]
+      if key == "cases" { for c in v { if continues(c.body, label, depth) { return true } } }
+      else if continues(v, label, loop ? depth + 1 : depth) { return true }
+    }
+  }
+  return false
+}
+// Does n contain a break that leaves the switch (unlabeled, outside any inner loop or switch)?
+fn breaks(n: any, depth: num): bool {
+  if n == nil { return false }
+  var t = typeOf(n)
+  if t == "list" { for x in n { if breaks(x, depth) { return true } } return false }
+  if t != "map" || !n.has("k") { return false }
+  var k = n.k
+  if k == "Break" { return n.label == nil && depth == 0 }
+  if k == "Fn" || k == "FnDecl" || k == "ClassDecl" { return false }
+  var inner = k == "While" || k == "DoWhile" || k == "For" || k == "ForOf" || k == "ForIn" || k == "Switch"
+  for key in ["body", "then", "else", "handler", "fin", "cases"] {
+    if n.has(key) {
+      var v = n[key]
+      if key == "cases" { for c in v { if breaks(c.body, depth + 1) { return true } } }
+      else if breaks(v, inner ? depth + 1 : depth) { return true }
+    }
+  }
+  return false
+}
+// Does a case's last statement leave it (so it can't fall through)?
+fn ends(s: map): bool {
+  var k = s.k
+  if k == "Break" || k == "Return" || k == "Throw" || k == "Continue" { return true }
+  if k == "Block" { return len(s.body) > 0 && ends(s.body[len(s.body) - 1]) }
+  if k == "If" { return s.else != nil && ends(s.then) && ends(s.else) }
+  return false
+}
+
+var mathConsts = {"PI": "3.141592653589793", "E": "2.718281828459045", "LN2": "0.6931471805599453", "LN10": "2.302585092994046",
+  "LOG2E": "1.4426950408889634", "LOG10E": "0.4342944819032518", "SQRT2": "1.4142135623730951", "SQRT1_2": "0.7071067811865476"}
+var mathFns = {"floor": "floor", "sqrt": "sqrt", "abs": "js.abs", "ceil": "js.ceil", "round": "js.round", "trunc": "js.trunc",
+  "sign": "js.sign", "max": "js.max", "min": "js.min", "pow": "js.pow", "sin": "js.sin", "cos": "js.cos", "tan": "js.tan",
+  "asin": "js.asin", "acos": "js.acos", "atan": "js.atan", "atan2": "js.atan2", "exp": "js.exp", "log": "js.log_",
+  "log2": "js.log2", "log10": "js.log10", "cbrt": "js.cbrt", "hypot": "js.hypot"}
+var strMethods = {"charAt": "charAt", "charCodeAt": "charCodeAt", "codePointAt": "codePointAt", "indexOf": "indexOf",
+  "lastIndexOf": "lastIndexOf", "includes": "includes", "startsWith": "startsWith", "endsWith": "endsWith", "slice": "slice",
+  "substring": "substring", "substr": "substr", "toUpperCase": "toUpperCase", "toLowerCase": "toLowerCase", "trim": "trim",
+  "trimStart": "trimStart", "trimEnd": "trimEnd", "split": "split", "padStart": "padStart", "padEnd": "padEnd",
+  "repeat": "repeat", "replace": "replace", "replaceAll": "replaceAll", "at": "at", "concat": "concat",
+  "localeCompare": "localeCompare", "toLocaleUpperCase": "toUpperCase", "toLocaleLowerCase": "toLowerCase", "normalize": "normalize"}
+var listMethods = {"push": "push", "pop": "pop", "shift": "shift", "unshift": "unshift", "splice": "splice", "slice": "slice",
+  "concat": "concat", "join": "join", "reverse": "reverse", "sort": "sort", "indexOf": "indexOf", "lastIndexOf": "lastIndexOf",
+  "includes": "includes", "map": "map", "filter": "filter", "forEach": "forEach", "find": "find", "findIndex": "findIndex",
+  "findLast": "findLast", "findLastIndex": "findLastIndex", "some": "some", "every": "every", "reduce": "reduce",
+  "reduceRight": "reduceRight", "flat": "flat", "flatMap": "flatMap", "fill": "fill", "at": "at", "entries": "entries",
+  "keys": "keys", "values": "values"}
+
+// The fut text of one module (tree, at path in proj).
+pub fn emit(proj: Project, mod: Module, file: str): str {
+  return Emitter(proj, mod, file).module(mod.tree)
+}
+
+// Is name used in body[0..i)?
+fn usedBefore(body: list, i: num, name: str): bool {
+  var found = [false]
+  for j in 0..i { walk(body[j], fn(x) { if x.k == "Ident" && x.name == name { found[0] = true } }) }
+  return found[0]
+}

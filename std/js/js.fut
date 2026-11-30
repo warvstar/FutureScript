@@ -4,6 +4,7 @@
 // Callbacks get as many of JS's arguments (value, index, list) as they take, as in JS.
 
 import "std/strings"
+import "std/math"
 
 var inf = 1 / 0
 
@@ -162,7 +163,7 @@ pub fn thrown(v: any): any ! { return typeOf(v) == "string" ? Thrown(v) : v }
 pub fn caught(e: any): any {
   if isa(e, Thrown) { return e.value }
   if typeOf(e) != "string" { return e }
-  if e.has("nil has no") || e.has("cannot call") || e.has("bad operand") || e.has("is not a function") { return TypeError(e) }
+  if e.has("nil has no") || e.has("on nil") || e.has("index nil") || e.has("cannot call") || e.has("bad operand") || e.has("has no method") || e.has("to call") { return TypeError(e) }
   return Error(e)
 }
 
@@ -868,8 +869,9 @@ pub fn min(...xs): num ! {
 
 // ---- JSON
 
-// JS JSON.stringify(v, replacer, indent): nil (undefined) for nil, a function or a class at the top; in a map such
-// entries are left out, in a list they are null. NaN and infinities are null. An instance gives its toJSON() if it
+// JS JSON.stringify(v, replacer, indent): nil (undefined) for nil, a function or a class at the top; in a list such
+// items are null, in a map functions are left out and nil is null (JS leaves out undefined but writes null: nil is
+// both, and JSON's nulls must survive a parse and stringify). NaN and infinities are null. An instance gives its toJSON() if it
 // has one, else its fields can't be listed: a TypeError. replacer: a list of the keys to keep, or f(key, value)
 // giving the value to write. indent: a number of spaces (up to 10) or a str (its first 10 bytes).
 pub fn stringify(v: any, replacer?: any, indent?: any): any {
@@ -920,7 +922,7 @@ fn jsonOf(out: list, v: any, f: any, keep: any, gap: str, at: str) {
   for k in keep ?? v.keys() {
     if !v.has(k) { continue }
     var x = f == nil ? v[k] : f(string(k), v[k])
-    if !writes(x) { continue }
+    if !writes(x) && x != nil { continue }
     if !first { out.push(",") }
     first = false
     out.push(nl + inner + quote(string(k)) + (gap == "" ? ":" : ": "))
@@ -967,6 +969,178 @@ fn revive(v: any, key: str, f: fn): any {
     }
   }
   return f(key, v)
+}
+
+// ---- what translated code calls for JS's element access, iteration and console
+
+// JS x[i] of a list or str: nil out of range (fut throws) or for an index that isn't a whole number.
+pub fn at0(x: any, i: any): any ! {
+  if typeOf(i) == "number" && i >= 0 && i < len(x) && i == int(i) { return x[i] }
+  return nil
+}
+
+// A JS object's key: a number used as one is its text.
+pub fn propKey(k: any): any ! { return typeOf(k) == "number" ? numberText(k) : k }
+
+// JS o[k] on any value: a list's or str's item, a map's entry (a number key as text), nil if missing.
+pub fn get(o: any, k: any): any {
+  var t = typeOf(o)
+  if t == "list" || t == "string" {
+    if typeOf(k) == "string" { if k == "length" { return len(o) } return nil }
+    return at0(o, k)
+  }
+  if t == "map" { return o[propKey(k)] }
+  if t == "nil" { throw TypeError("Cannot read properties of undefined (reading '{string(k)}')") }
+  if isa(o, Map) || isa(o, Set) { if k == "size" { return o.size } }
+  throw TypeError("can't read [{string(k)}] of a {typeOf(o)} (only lists, strs and maps)")
+}
+
+// JS o[k] = v: on a list, an index at or past the end grows it (nils between); on a map, a number key is text.
+pub fn put(o: any, k: any, v: any) {
+  var t = typeOf(o)
+  if t == "list" {
+    if typeOf(k) != "number" || k < 0 || k != int(k) { throw TypeError("a list's index must be a whole number 0 or more, got {string(k)}") }
+    while len(o) < k { o.push(nil) }
+    if len(o) == k { o.push(v) } else { o[k] = v }
+    return
+  }
+  if t == "map" { o[propKey(k)] = v return }
+  if t == "nil" { throw TypeError("Cannot set properties of undefined (setting '{string(k)}')") }
+  throw TypeError("can't set [{string(k)}] of a {typeOf(o)} (only lists and maps)")
+}
+
+// JS k in o.
+pub fn has(o: any, k: any): bool {
+  var t = typeOf(o)
+  if t == "map" { return o.has(propKey(k)) }
+  if t == "list" { return k == "length" || (typeOf(k) == "number" && k >= 0 && k < len(o) && k == int(k)) }
+  throw TypeError("can't use 'in' on a {typeOf(o)}")
+}
+
+// JS delete o[k] (a map's entry): true.
+pub fn remove(o: any, k: any): bool {
+  if typeOf(o) == "map" { var kk = propKey(k) if o.has(kk) { o.remove(kk) } return true }
+  throw TypeError("can't delete from a {typeOf(o)}")
+}
+
+// JS l.length = n: l cut to n items, or grown with nils.
+pub fn setLength(l: list, n: num) ! {
+  while len(l) > n { l.pop() }
+  while len(l) < n { l.push(nil) }
+}
+
+// JS new Array(n) (n nils) or new Array(a, b, ...) (those items).
+pub fn newArray(...xs): list ! {
+  if len(xs) == 1 && typeOf(xs[0]) == "number" {
+    var out = []
+    for i in 0..int(xs[0]) { out.push(nil) }
+    return out
+  }
+  return xs
+}
+
+// What JS for...of walks: a list itself, a str's characters, a Map's [key, value]s, a Set's values.
+pub fn iter(x: any): list {
+  var t = typeOf(x)
+  if t == "list" { return x }
+  if t == "string" { return chars(x) }
+  if isa(x, Map) { return x.entries() }
+  if isa(x, Set) { return x.values() }
+  if t == "nil" { throw TypeError("undefined is not iterable") }
+  throw TypeError("a {t} is not iterable")
+}
+
+// m without the given keys: what {a, ...rest} = m leaves in rest.
+pub fn without(m: map, ks: list): map ! {
+  var out = {}
+  for k in m.keys() { if !includes(ks, k) { out[k] = m[k] } }
+  return out
+}
+
+// JS s.normalize(): s (fut strs aren't normalized).
+pub fn normalize(s: str, form?: str): str ! { return s }
+
+// JS console.log(...xs): each value as Node shows it (a str at the top as it is), between them a space.
+pub fn log(...xs) {
+  var parts = []
+  for x in xs { parts.push(typeOf(x) == "string" ? x : inspect(x, 0)) }
+  print(parts.join(" "))
+}
+
+// v as Node's util.inspect writes it (one line; nesting past 2 levels as [Array] / [Object]).
+pub fn inspect(v: any, depth: num): str {
+  var t = typeOf(v)
+  if t == "string" { return depth == 0 ? v : "'" + strings.replace(strings.replace(v, "\\", "\\\\"), "'", "\\'") + "'" }
+  if t == "number" { return v == 0 && 1 / v < 0 ? "-0" : numberText(v) }
+  if t == "nil" { return "undefined" }
+  if t == "bool" { return v ? "true" : "false" }
+  if t == "function" { return "[Function (anonymous)]" }
+  if t == "list" {
+    if len(v) == 0 { return "[]" }
+    if depth > 2 { return "[Array]" }
+    var items = []
+    for x in v { items.push(inspect1(x, depth + 1)) }
+    return wrapItems("[", items, "]")
+  }
+  if t == "map" {
+    if len(v) == 0 { return "\{\}" }
+    if depth > 2 { return "[Object]" }
+    var items = []
+    for k in v.keys() { items.push(keyText(k) + ": " + inspect1(v[k], depth + 1)) }
+    return wrapItems("\{", items, "\}")
+  }
+  if isa(v, Map) {
+    var items = []
+    for e in v.entries() { items.push(inspect1(e[0], depth + 1) + " => " + inspect1(e[1], depth + 1)) }
+    return "Map(" + str(v.size) + ") " + (len(items) == 0 ? "\{\}" : wrapItems("\{", items, "\}"))
+  }
+  if isa(v, Set) {
+    var items = []
+    for x in v.values() { items.push(inspect1(x, depth + 1)) }
+    return "Set(" + str(v.size) + ") " + (len(items) == 0 ? "\{\}" : wrapItems("\{", items, "\}"))
+  }
+  if isa(v, Error) { return v.toString() }
+  return str(v)
+}
+fn inspect1(v: any, depth: num): str { return typeOf(v) == "string" ? inspect(v, 1) : inspect(v, depth) }
+fn keyText(k: any): str {
+  var s = string(k)
+  var ok = s != ""
+  for i in 0..s.len() {
+    var c = s.byte(i)
+    if !((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c == 36 || (i > 0 && c >= 48 && c <= 57)) { ok = false }
+  }
+  return ok ? s : inspect(s, 1)
+}
+fn wrapItems(open: str, items: list, close: str): str {
+  var one = open + " " + items.join(", ") + " " + close
+  if one.len() <= 72 { return one }
+  return open + "\n  " + items.join(",\n  ") + "\n" + close
+}
+
+// ---- Math (std/math's, named as JS's)
+pub fn abs(x: num): num ! { return math.abs(x) }
+pub fn ceil(x: num): num ! { return math.ceil(x) }
+pub fn trunc(x: num): num ! { return math.trunc(x) }
+pub fn sign(x: num): num ! { return math.sign(x) }
+pub fn pow(x: num, y: num): num ! { return x ** y }
+pub fn sin(x: num): num ! { return math.sin(x) }
+pub fn cos(x: num): num ! { return math.cos(x) }
+pub fn tan(x: num): num ! { return math.tan(x) }
+pub fn asin(x: num): num ! { return math.asin(x) }
+pub fn acos(x: num): num ! { return math.acos(x) }
+pub fn atan(x: num): num ! { return math.atan(x) }
+pub fn atan2(y: num, x: num): num ! { return math.atan2(y, x) }
+pub fn exp(x: num): num ! { return math.exp(x) }
+// JS Math.log (log is console.log's).
+pub fn log_(x: num): num ! { return math.log(x) }
+pub fn log2(x: num): num ! { return math.log2(x) }
+pub fn log10(x: num): num ! { return math.log10(x) }
+pub fn cbrt(x: num): num ! { return math.cbrt(x) }
+pub fn hypot(...xs): num ! {
+  var s = 0
+  for x in xs { if x == inf || x == -inf { return inf } s += x * x }
+  return sqrt(s)
 }
 
 // ---- Map and Set

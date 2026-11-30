@@ -1004,6 +1004,19 @@ def runner_args(exe):
     return not bad, "\n  ".join(bad)
 
 
+def runner_ts(exe):
+    """tools/ts, the TypeScript translator (fut code): its tests, then each tools/ts/tests/run/*.ts translated and run
+    prints what Node prints for it (a .out file stands in for Node where the TypeScript isn't erasable). Native only:
+    both run programs (run(), exec())."""
+    if exe.suffix == ".wasm":
+        return True, ""
+    t = subprocess.run([*runner(exe), "test", str(ROOT / "tools" / "ts" / "ts_test.fut")], capture_output=True, text=True, timeout=120)
+    d = subprocess.run([*runner(exe), str(ROOT / "tools" / "ts" / "diff.fut"), str(ROOT / "tools" / "ts" / "tests" / "run")],
+                       capture_output=True, text=True, timeout=300)
+    bad = [r.stdout + r.stderr for r in (t, d) if r.returncode]
+    return not bad, "\n  ".join(bad)
+
+
 def runner_spec(exe):
     """docs/spec.md is executable: each ```fut block must pass `fut test` (its top-level expects are assertions)."""
     bad, d = [], ROOT / "build" / "specdoc"  # (runner_text has build/spec; they run at once)
@@ -1559,6 +1572,7 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut init: a new package that runs and passes its test", runner_init),
                 ("fut fmt: tokens, idempotence, file and stdin modes", runner_fmt),
                 ("args() and listDir(): the command line after the file, a directory", runner_args),
+                ("tools/ts: the TypeScript translator's tests, and its output against Node's", runner_ts),
                 ("docs/spec.md: every fut block passes", runner_spec),
                 ("error codes: registered, used, raised, explained", runner_codes),
                 ("fut test --changed: reruns what an edit affects", runner_changed),
