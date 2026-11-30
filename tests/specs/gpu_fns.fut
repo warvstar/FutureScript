@@ -979,23 +979,30 @@ fn nearest(tris: list, r: map): map {
   return best
 }
 
-test "ray scenes: the nearest triangle a ray hits, a mesh's placed by its instance, as every triangle tried finds" {
+test "ray scenes: the nearest triangle a ray hits, a geometry's placed by its instance, as every triangle tried finds" {
   var tris = []
   for i in 0..400 {
     var p = vec3f(sceneRnd() * 20 - 10, sceneRnd() * 20 - 10, sceneRnd() * 20 - 10)
     tris.push([p, p + vec3f(sceneRnd() * 4 - 2, sceneRnd() * 4 - 2, sceneRnd() * 4 - 2), p + vec3f(sceneRnd() * 4 - 2, sceneRnd() * 4 - 2, sceneRnd() * 4 - 2)])
   }
   var s = gpuScene(tris)
-  expect s.meshes == 1 && s.instances == 1 && s.triangles == 400 && s.nodes > 100
-  var w = {scene: s}
+  expect s.geometries == 1 && s.instances == 1 && s.triangles == 400 && s.nodes > 100
+  // the same triangles as a geometry built quickly, and as clusters of 100 (a cluster's tri the geometry's own index)
+  var cs = []
+  for i in 0..4 { cs.push(gpuCluster(tris.slice(i * 100, i * 100 + 100))) }
+  var clustered = gpuGeometry({clusters: cs})
+  expect clustered.triangles == 400 && clustered.clusters == 4 && cs[0].kind == "cluster"
+  var ways = [{scene: s}, {scene: gpuScene({instances: [{geometry: gpuGeometry({triangles: tris, prefer: "build"})}]})}, {scene: gpuScene({instances: [{geometry: clustered}]})}]
   var hits = 0
   var same = true
   for i in 0..300 {
     var r = {origin: vec3f(sceneRnd(), sceneRnd(), -15), dir: vec3f(sceneRnd() * 0.8 - 0.4, sceneRnd() * 0.8 - 0.4, 1), tmin: 0, tmax: 1000}
-    var h = shoot(w, r)
     var b = nearest(tris, r)
-    if h.hit { hits += 1 }
-    if h.hit != b.hit || h.tri != b.tri || math.abs(h.t - b.t) > 0.0001 * b.t { same = false }
+    if b.hit { hits += 1 }
+    for w in ways {
+      var h = shoot(w, r)
+      if h.hit != b.hit || h.tri != b.tri || math.abs(h.t - b.t) > 0.0001 * b.t { same = false }
+    }
   }
   expect same && hits > 60
   // a triangle's u and v, its front (its corners counter-clockwise, seen from the ray), tmin and tmax, nothing to hit
@@ -1010,7 +1017,9 @@ test "ray scenes: the nearest triangle a ray hits, a mesh's placed by its instan
   // instances: a mesh twice, the second twice the size 100 along x; masks pick which a ray sees, and a hit gives its id
   var square = [[vec3f(0, 0, 0), vec3f(1, 0, 0), vec3f(1, 1, 0)], [vec3f(0, 0, 0), vec3f(1, 1, 0), vec3f(0, 1, 0)]]
   var m = mat4x4f(vec4f(2, 0, 0, 0), vec4f(0, 2, 0, 0), vec4f(0, 0, 2, 0), vec4f(100, 0, 0, 1))
-  var two = {scene: gpuScene({meshes: [square], instances: [{mesh: 0, mask: 1}, {mesh: 0, transform: m, mask: 2, id: 77}]})}
+  var sq = gpuGeometry(square)
+  var two = {scene: gpuScene({instances: [{geometry: sq, mask: 1}, {geometry: sq, transform: m, mask: 2, id: 77}]})}
+  expect two.scene.geometries == 1 && two.scene.instances == 2
   var far = {origin: vec3f(101.5, 0.5, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 100}
   var hf = shoot(two, far)
   expect hf.hit && hf.instance == 1 && hf.id == 77 && hf.tri == 0 && hf.t == 5 && hf.u == 0.5 && hf.v == 0.25
@@ -1019,14 +1028,19 @@ test "ray scenes: the nearest triangle a ray hits, a mesh's placed by its instan
   var hn = shoot(two, near)
   expect hn.instance == 0 && hn.id == 0 && hn.tri == 1
   expect blocked(two, near, 1) && !blocked(two, near, 2) && !blocked(two, far, 1) && blocked(two, far, 2)
-  // a mesh of positions and indices; each mesh once when instances are left out
-  var quad = {positions: f32s([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]), indices: u32s([0, 1, 2, 0, 2, 3])}
-  var both = {scene: gpuScene({meshes: [quad, square]})}
-  var hq = shoot(both, {origin: vec3f(0.25, 0.75, 1), dir: vec3f(0, 0, -1), tmin: 0, tmax: 9})
-  expect hq.hit && hq.tri == 1 && both.scene.instances == 2
-  expect err(fn() { gpuScene({meshes: [square], instances: [{mesh: 1}]}) }).has("an instance's mesh is an index of meshes")
-  expect err(fn() { gpuScene({meshes: [square], instances: [{mesh: 0, mask: 256}]}) }).has("mask is 0..255")
-  expect err(fn() { gpuScene([[vec3f(0), vec3f(1)]]) }).has("a triangle is [a, b, c] or \{a, b, c}")
+  // a geometry of positions and indices
+  var quad = gpuGeometry({positions: f32s([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]), indices: u32s([0, 1, 2, 0, 2, 3])})
+  var hq = shoot({scene: gpuScene({instances: [{geometry: quad}, {geometry: sq, transform: m}]})}, {origin: vec3f(0.25, 0.75, 1), dir: vec3f(0, 0, -1), tmin: 0, tmax: 9})
+  expect hq.hit && hq.tri == 1 && hq.instance == 0
+  // a scene of the same geometries shares their place (key, top): only its instances and top differ
+  var moved = gpuScene({instances: [{geometry: sq, mask: 1}, {geometry: sq, transform: m, mask: 2, id: 78}]})
+  expect moved.key == two.scene.key && moved.top == two.scene.top && moved.key != gpuScene({instances: [{geometry: quad}]}).key
+  expect err(fn() { gpuScene({instances: [{geometry: square}]}) }).has("an instance's geometry is a geometry (gpuGeometry's)")
+  expect err(fn() { gpuScene({instances: [{geometry: cs[0]}]}) }).has("gather clusters with gpuGeometry(\{clusters")
+  expect err(fn() { gpuScene({instances: [{geometry: sq, mask: 256}]}) }).has("mask is 0..255")
+  expect err(fn() { gpuGeometry([[vec3f(0), vec3f(1)]]) }).has("a triangle is [a, b, c] or \{a, b, c}")
+  expect err(fn() { gpuCluster(tris) }).has("a cluster holds at most 256 triangles, got 400")
+  expect err(fn() { gpuGeometry({triangles: square, structure: "kd"}) }).has("a geometry of triangles is a bvh")
   expect err(fn() { shoot({scene: {words: u32s(8)}}, near) }).has("aren't a scene's")
   expect wgsl(shoot).wgsl.has("return fut_scene_trace__World_scene(l_r, 255u);") && wgsl(shoot).groups[0].resources[0].type == "ray-scene"
   expect compileErr("type W = \{s: rayScene}\ngpu fn f(w: W): num \{ var x = w.s\n return 0 }").has("s is a rayScene")

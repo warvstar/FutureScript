@@ -318,6 +318,24 @@ export function fg_write(g, buf, data, bytes) {
   });
 }
 
+// bytes of data into a buffer from offset (a multiple of 4), the rest as it was
+export function fg_writeAt(g, buf, offset, data, bytes) {
+  const c = ctx(g), b = c ? get(g, buf, BUFFER) : null;
+  if (!b || bytes <= 0) return;
+  if (!data) return void fail("fg_writeAt: no data");
+  if (offset < 0 || offset % 4) return void fail(`fg_writeAt: an offset is a multiple of 4, got ${offset}`);
+  if (offset + bytes > b.size) return void fail(`fg_writeAt: ${bytes} bytes from ${offset} into a buffer of ${b.size}`);
+  flush(c);
+  later(c, () => {
+    let src = bytesAt(data, bytes, "fg_writeAt");
+    if (bytes % 4) {
+      const padded = new Uint8Array(Math.ceil(bytes / 4) * 4);
+      padded.set(src), (src = padded);
+    }
+    c.queue.writeBuffer(b.p, offset, src);
+  });
+}
+
 export async function fg_read(g, buf, out, bytes) {
   const c = ctx(g), b = c ? get(g, buf, BUFFER) : null;
   if (!b) return -1;

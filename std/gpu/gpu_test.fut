@@ -556,34 +556,45 @@ test "ray scenes: the nearest triangle each ray hits, and what blocks it, on the
     var p = vec3f(rnd() * 20 - 10, rnd() * 20 - 10, rnd() * 20 - 10)
     tris.push([p, p + vec3f(rnd() * 4 - 2, rnd() * 4 - 2, rnd() * 4 - 2), p + vec3f(rnd() * 4 - 2, rnd() * 4 - 2, rnd() * 4 - 2)])
   }
-  // the mesh twice: as it is (mask 1), and turned a quarter about y and moved along z (mask 2, id 9)
-  var m = mat4x4f(vec4f(0, 0, -1, 0), vec4f(0, 1, 0, 0), vec4f(1, 0, 0, 0), vec4f(0, 0, 30, 1))
-  var scene = gpuScene({meshes: [tris], instances: [{mesh: 0, mask: 1, id: 3}, {mesh: 0, transform: m, mask: 2, id: 9}]})
+  // the triangles twice: a geometry as it is (mask 1), and one of clusters, turned a quarter about y and moved along z
+  // (mask 2, id 9)
+  var cs = []
+  for i in 0..4 { cs.push(gpuCluster(tris.slice(i * 100, i * 100 + 100))) }
+  var plain = gpuGeometry(tris)
+  var clustered = gpuGeometry({clusters: cs})
+  var at = fn(z) { return mat4x4f(vec4f(0, 0, -1, 0), vec4f(0, 1, 0, 0), vec4f(1, 0, 0, 0), vec4f(0, 0, z, 1)) }
+  var place = fn(z) { return gpuScene({instances: [{geometry: plain, mask: 1, id: 3}, {geometry: clustered, transform: at(z), mask: 2, id: 9}]}) }
   var rays = []
   for i in 0..256 { rays.push({origin: vec3f(rnd(), rnd(), -15), dir: vec3f(rnd() * 0.8 - 0.4, rnd() * 0.8 - 0.4, 1), tmin: 0, tmax: 1000}) }
-  var cpu = {rays: rays, ts: f32s(256), ids: u32s(256), seen: u32s(256)}
-  gpuDispatch(shoot, {workgroups: 4, groups: {World: {scene: scene}, Shots: cpu}})
-  var hits = 0
-  var far = 0
-  for i in 0..256 { if cpu.ts[i] >= 0 { hits += 1 } if cpu.ids[i] >= 9 * 4096 { far += 1 } }
-  expect hits > 100 && far > 10
   var ts = g.storage(f32s(256))
   var ids = g.storage(u32s(256))
   var seen = g.storage(u32s(256))
-  var k = g.compute({entry: shoot, groups: [g.group({scene: g.scene(scene)}), g.group({rays: g.storage(gpuPack(shoot, "Shots.rays", rays)), ts: ts, ids: ids, seen: seen})]})
-  g.run(k, 256)
-  var gt = ts.read(f32s(256))
-  var gi = ids.read(u32s(256))
-  var gs = seen.read(u32s(256))
-  var agree = 0
-  var near = true
-  for i in 0..256 {
-    if (gt[i] < 0) == (cpu.ts[i] < 0) && gi[i] == cpu.ids[i] && gs[i] == cpu.seen[i] {
-      agree += 1
-      if math.abs(gt[i] - cpu.ts[i]) > 0.0001 * math.abs(cpu.ts[i]) { near = false }
+  var sc = g.scene(place(30))
+  var k = g.compute({entry: shoot, groups: [g.group({scene: sc}), g.group({rays: g.storage(gpuPack(shoot, "Shots.rays", rays)), ts: ts, ids: ids, seen: seen})]})
+  // as placed, then the second moved nearer (only the instances and the top go up: the same geometries)
+  for z in [30, 18] {
+    var scene = place(z)
+    sc.set(scene)
+    var cpu = {rays: rays, ts: f32s(256), ids: u32s(256), seen: u32s(256)}
+    gpuDispatch(shoot, {workgroups: 4, groups: {World: {scene: scene}, Shots: cpu}})
+    var hits = 0
+    var far = 0
+    for i in 0..256 { if cpu.ts[i] >= 0 { hits += 1 } if cpu.ids[i] >= 9 * 4096 { far += 1 } }
+    expect hits > 100 && far > 10
+    g.run(k, 256)
+    var gt = ts.read(f32s(256))
+    var gi = ids.read(u32s(256))
+    var gs = seen.read(u32s(256))
+    var agree = 0
+    var near = true
+    for i in 0..256 {
+      if (gt[i] < 0) == (cpu.ts[i] < 0) && gi[i] == cpu.ids[i] && gs[i] == cpu.seen[i] {
+        agree += 1
+        if math.abs(gt[i] - cpu.ts[i]) > 0.0001 * math.abs(cpu.ts[i]) { near = false }
+      }
     }
+    expect agree >= 254 && near  // a ray grazing an edge may go either way
   }
-  expect agree >= 254 && near  // a ray grazing an edge may go either way
   expect err(fn() { g.run(g.compute({entry: shoot, groups: [g.group({scene: ts}), g.group({rays: ts, ts: ts, ids: ids, seen: seen})]}), 1) }).has("a group's scene is a rayScene")
 }
 
@@ -601,7 +612,7 @@ gpu fragment fn shadowFs(f: FragmentIn, w: World): vec4f {
 }
 
 test "ray scenes: a fragment fn traces a ray each pixel, on the GPU as gpuDraw does on the CPU" {
-  var scene = gpuScene({meshes: [[[vec3f(-1.5, -1.5, 0), vec3f(1.5, -1.5, 0), vec3f(0, 1.5, 0)]]], instances: [{mesh: 0, mask: 2}]})
+  var scene = gpuScene({instances: [{geometry: gpuGeometry([[vec3f(-1.5, -1.5, 0), vec3f(1.5, -1.5, 0), vec3f(0, 1.5, 0)]]), mask: 2}]})
   var p = g.render({vertex: skyVs, fragment: shadowFs, groups: [g.group({scene: g.scene(scene)})]})
   g.frame(0).draw(p, nil, 3)
   var px = g.pixels()

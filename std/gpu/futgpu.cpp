@@ -624,6 +624,23 @@ API void fg_write(int64_t g, int64_t buf, const void* data, int64_t bytes) {
   });
 }
 
+// bytes of data into a buffer from offset (a multiple of 4), the rest as it was
+API void fg_writeAt(int64_t g, int64_t buf, int64_t offset, const void* data, int64_t bytes) {
+  LOCK;
+  Ctx* c = ctx(g);
+  Obj* b = c ? get(g, buf, BUF) : nullptr;
+  if (!b || bytes <= 0) return;
+  if (!data) return (void)fail("fg_writeAt: no data");
+  if (offset < 0 || offset % 4) return (void)fail("fg_writeAt: an offset is a multiple of 4, got " + std::to_string(offset));
+  if ((uint64_t)(offset + bytes) > b->size) return (void)fail("fg_writeAt: " + std::to_string(bytes) + " bytes from " + std::to_string(offset) + " into a buffer of " + std::to_string(b->size));
+  scoped(c, [&] {
+    if (bytes % 4 == 0) return wgpuQueueWriteBuffer(c->queue, (WGPUBuffer)b->p, offset, data, bytes), true;
+    std::vector<uint8_t> padded((bytes + 3) / 4 * 4);
+    memcpy(padded.data(), data, bytes);
+    return wgpuQueueWriteBuffer(c->queue, (WGPUBuffer)b->p, offset, padded.data(), padded.size()), true;
+  });
+}
+
 API int64_t fg_read(int64_t g, int64_t buf, void* out, int64_t bytes) {
   LOCK;
   Ctx* c = ctx(g);

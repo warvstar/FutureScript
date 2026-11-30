@@ -91,7 +91,7 @@ pub class Gpu {
   // a sampler, from the map that is one on the CPU: {filter: "nearest" | "linear" (or mag and min apart), mipmap,
   // address: "clamp" | "repeat" | "mirror" (or addressU and addressV apart), lodMin, lodMax}
   fn sampler(d: map): Sampler
-  // a scene of triangles on the GPU, for a group's rayScene (g.group({scene: g.scene(s)})): s is gpuScene's
+  // a scene on the GPU, for a group's rayScene (g.group({scene: g.scene(s)})): s is gpuScene's; set(s) replaces it
   fn scene(s: map): Scene
   fn shader(wgsl: str): num
   // a storage buffer, which a draw can also read as vertices: layout.pack(items, true), or numbers of your own
@@ -186,14 +186,17 @@ pub class Sampler {
 
 // A group of resources: buffers by name, as a gpu fn's group type has them (uniform<T>: a uniform buffer, storage<T>: a
 // storage one). Its bind groups are made as pipelines need them, one for each layout; it keeps the buffers it was given.
-// a scene of triangles on the GPU (g.scene(s)), for a group's rayScene: gpuScene's s, its words in a storage buffer that
-// the gpu fns' trace() and occluded() walk (std/gpu's helpers, sceneWgsl's)
+// a scene on the GPU (g.scene(s)), for a group's rayScene: gpuScene's s, its words in a storage buffer that the gpu fns'
+// trace() and occluded() walk (std/gpu's helpers, gpuSceneWgsl's)
 pub class Scene {
   var buf
   var cpu
   var g
   fn free()
   fn init(g, s: map)
+  // the scene s from now on: of the same geometries as the one before (its key), only its instances and its top go up
+  // (a scene's that moves each frame); else all of it, in a new buffer if it doesn't fit
+  fn set(s: map)
 }
 
 // A texture on the GPU, a group's texture2d. Its texels go up with write() and come back with read() or image().

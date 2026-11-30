@@ -39,6 +39,7 @@ extern gpu fn fg_error(): str
 extern gpu fn fg_open(int, int, int): long
 extern gpu fn fg_buffer(long, ptr, long, int): long
 extern gpu fn fg_write(long, long, ptr, long)
+extern gpu fn fg_writeAt(long, long, long, ptr, long)
 extern gpu fn fg_read(long, long, ptr, long): long
 extern gpu fn fg_shader(long, str): long
 extern gpu fn fg_compute(long, long, str, str): long
@@ -307,17 +308,32 @@ pub class Uniform : Buffer {
 
 // A group of resources: buffers by name, as a gpu fn's group type has them (uniform<T>: a uniform buffer, storage<T>: a
 // storage one). Its bind groups are made as pipelines need them, one for each layout; it keeps the buffers it was given.
-// a scene of triangles on the GPU (g.scene(s)), for a group's rayScene: gpuScene's s, its words in a storage buffer that
-// the gpu fns' trace() and occluded() walk (std/gpu's helpers, sceneWgsl's)
+// a scene on the GPU (g.scene(s)), for a group's rayScene: gpuScene's s, its words in a storage buffer that the gpu fns'
+// trace() and occluded() walk (std/gpu's helpers, gpuSceneWgsl's)
 pub class Scene {
   var g
   var buf
   var cpu  // gpuScene's, which the CPU traces (a replay's)
   fn init(g, s: map) {
-    if typeOf(s) != "map" || s.words == nil { throw "gpu scene: a scene is gpuScene's (\{words, ...}), got {typeOf(s)}" }
     self.g = g
+    self.set(s)
+  }
+  // the scene s from now on: of the same geometries as the one before (its key), only its instances and its top go up
+  // (a scene's that moves each frame); else all of it, in a new buffer if it doesn't fit
+  fn set(s: map) {
+    if typeOf(s) != "map" || s.words == nil || s.key == nil { throw "gpu scene: a scene is gpuScene's (\{words, key, ...}), got {typeOf(s)}" }
+    var bytes = s.words.bytes()
+    if self.buf != nil && bytes <= self.buf.bytes {
+      if self.cpu.key == s.key {
+        fg_writeAt(self.g.h, self.buf.h, 0, s.words, 16)
+        var tail = s.words.slice(s.top * 4, s.words.len())
+        fg_writeAt(self.g.h, self.buf.h, s.top * 16, tail, tail.bytes())
+      } else { fg_writeAt(self.g.h, self.buf.h, 0, s.words, bytes) }
+    } else {
+      if self.buf != nil { self.buf.free() }
+      self.buf = Buffer(self.g, s.words, 9)
+    }
     self.cpu = s
-    self.buf = Buffer(g, s.words, 9)
   }
   fn free() { self.buf.free() }
 }
@@ -333,6 +349,7 @@ pub class Group {
   }
   fn bindFor(l: map): num {
     var key = "{l.h} {l.names.join(" ")}"  // (two groups' layouts may be one, their resources in other orders)
+    for i in 0..l.names.len() { if l.types[i] == "ray-scene" && isa(self.res[l.names[i]], Scene) { key += " {self.res[l.names[i]].buf.h}" } }  // (set() may make a new buffer)
     if !self.binds.has(key) {
       var hs = ""
       for i in 0..l.names.len() {
@@ -581,7 +598,7 @@ pub class Gpu {
     if !self.shaders.has(wgsl) { self.shaders[wgsl] = check(fg_shader(self.h, wgsl), "gpu shader") }
     return self.shaders[wgsl]
   }
-  // a scene of triangles on the GPU, for a group's rayScene (g.group({scene: g.scene(s)})): s is gpuScene's
+  // a scene on the GPU, for a group's rayScene (g.group({scene: g.scene(s)})): s is gpuScene's; set(s) replaces it
   fn scene(s: map): Scene { return Scene(self, s) }
   // a vertex buffer: layout.pack(items, false), or numbers of your own
   fn vertices(data: f32s | u32s | i32s | u8s): Buffer { return Buffer(self, data, 1) }
