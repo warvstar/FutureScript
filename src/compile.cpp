@@ -1271,11 +1271,14 @@ struct Compiler : Gen, Namespaces {
   }
   bool inlinable(const Tier& t) { return t.inlinable && t.body && !(noInline && noInline->count(t.name)) && canInline(t.name); }
   // r.m(args) where tier 1's cache saw one class, whose m is small: behind a check of r's header (a failure resumes
-  // pass 2 before the call, which makes it), m's body with self = r.
+  // pass 2 before the call, which makes it), m's body with self = r. Where it saw 2 to 4 classes (polyIC), each
+  // one's m small: r's header tested against each, the cache's own class first, and that class's m inlined (classes
+  // with the same m, one way); only the last test is a check. The ways join, then the tick after the call.
   bool inlineMethod(int sym, int base, int n) {
     tick();
     if (!sym) return false;  // (a plain call: no method site, as callWindow counts them)
     if (generic) {  // pass 2: inlined where pass 1 did, behind its check of the receiver's class (else called)
+      if (auto w = inlinedWays.find(seq - 1); w != inlinedWays.end()) return inlineWays(w->second, base, n, sym);
       auto at = inlinedAt.find(seq - 1);
       if (at == inlinedAt.end()) return false;
       Tier& t = *(Tier*)at->second.first;
@@ -1283,18 +1286,88 @@ struct Compiler : Gen, Namespaces {
       Cond cls{fn.branch({.sub = ir::C_HDR, .a = fn.read(1000 + base), .b = h})};
       return inlineOrCall(t, slots(base, n + 1), base, cls, [&] { callWindow(base, n, sym, false); });
     }
-    const IC* c = methodSite(sym);
+    int ic = 0;
+    const IC* c = methodSite(sym, &ic);
     if (!c || stepsOn) return false;
-    Tier* t = nullptr;
-    for (auto& [q, u] : tiers)
-      if (u.stub == (u32*)c->val && u.cls >= 0) { t = &u; break; }
-    if (!t || !inlinable(*t)) return false;
+    auto method = [&](uint64_t code) -> Tier* {
+      for (auto& [q, u] : tiers)
+        if (u.stub == (u32*)code && u.cls >= 0) return inlinable(u) ? &u : nullptr;
+      return nullptr;
+    };
+    Tier* t = method(c->val);
+    if (!t) return false;
     methodSiteTaken();
+    Ways ways{{t, {c->key}}};
+    if (!::optSwitch("FUT_OPT_NOPOLY"))
+      for (const IC& p : polyIC(ic)) {
+        if (p.key == c->key) continue;
+        Tier* u = instMethod(p) ? method(p.val) : nullptr;
+        if (!u) { ways = {{t, {c->key}}}; break; }  // (one not inlined: the cache's class alone)
+        auto w = std::find_if(ways.begin(), ways.end(), [&](auto& x) { return x.first == u; });
+        if (w != ways.end()) w->second.push_back(p.key);
+        else ways.push_back({u, {p.key}});
+      }
+    if (ways.size() > 1 || ways[0].second.size() > 1) {
+      inlinedWays[seq - 1] = ways;
+      int o = fn.read(1000 + base);
+      std::vector<int> args = slots(base, n + 1);
+      std::vector<Jumps> into(ways.size());
+      beforeInline();
+      std::vector<std::pair<size_t, uint64_t>> tests;  // (way, header): the cache's class first
+      for (size_t w = 0; w < ways.size(); w++)
+        for (uint64_t h : ways[w].second) tests.push_back({w, h});
+      for (size_t j = 0; j < tests.size(); j++) {
+        if (j + 1 == tests.size()) guardHeader(o, tests[j].second), into[tests[j].first].push_back(fn.jumpFwd());
+        else {
+          int h = Gen::add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)tests[j].second});
+          int miss = fn.branch({.sub = ir::C_HDR, .a = o, .b = h});
+          into[tests[j].first].push_back(fn.jumpFwd()), fn.label(std::array<int, 1>{miss});
+        }
+      }
+      Cond done;
+      for (size_t w = 0; w < ways.size(); w++) {
+        fn.label(into[w]);
+        F->depth = base;
+        inlineBody(*(Tier*)ways[w].first, args, false);
+        done.push_back(fn.jumpFwd());
+      }
+      fn.label(done);
+      afterCall();
+      return true;
+    }
     inlinedAt[seq - 1] = {t, c->key};
     guardHeader(fn.read(1000 + base), c->key);
     beforeInline();
     F->depth = base;
     inlineBody(*t, slots(base, n + 1));
+    return true;
+  }
+  // pass 2 where pass 1 inlined a polymorphic call: each way's body behind its headers' tests, in pass 1's order (so
+  // their ticks are pass 1's), and the call if a poll ran code or none matched
+  bool inlineWays(const Ways& ways, int base, int n, int sym) {
+    std::vector<int> args = slots(base, n + 1);
+    Cond call, done;
+    call.push_back(fn.branch({.sub = ir::C_EPOCH, .flags = 1, .k = pollEpoch}));
+    for (auto& [t, hs] : ways) {
+      Jumps into;
+      for (uint64_t hk : hs) {
+        int h = Gen::add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)hk});
+        int miss = fn.branch({.sub = ir::C_HDR, .a = args[0], .b = h});
+        into.push_back(fn.jumpFwd()), fn.label(std::array<int, 1>{miss});
+      }
+      int next = fn.jumpFwd();
+      fn.label(into);
+      F->depth = base;
+      inlineBody(*(Tier*)t, args, false);
+      done.push_back(fn.jumpFwd());
+      fn.label(std::array<int, 1>{next});
+    }
+    call.push_back(fn.jumpFwd());
+    fn.label(call);
+    noTick = true, callWindow(base, n, sym, false), noTick = false;
+    fn.label(done);
+    F->calls = true;
+    tick();
     return true;
   }
   void inlineBody(Tier& t, std::vector<int> args, bool after = true) {

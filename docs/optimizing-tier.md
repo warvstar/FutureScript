@@ -2,7 +2,7 @@
 
 Status: on by default, natively (arm64) and on wasm; `FUT_OPT=0` turns it off (on wasm: `opts.opt = false` in
 `web/fut.js`, which `web/run.mjs` sets for `FUT_OPT=0`). Natively, phases 1 and 2 are done, with the pieces of
-phase 4 that sieve needed, OSR, contracts, and inlining (phase 3: direct calls and monomorphic methods). On wasm
+phase 4 that sieve needed, OSR, contracts, and inlining (phase 3: direct calls and methods, polymorphic ones too). On wasm
 (`src/lower_wasm.h`) it has all of that too (see Lowering). Read this before changing
 `tierUp`, the inline caches, or the frame layout.
 
@@ -62,6 +62,13 @@ What exists:
   invariant-checking ones and `init`), pass 1 checks the receiver's header (`C_HDR`, resuming pass 2 before the call)
   and inlines the method with self the receiver; the check then makes the receiver's field reads inside it plain
   slot loads. The reload test "a method inlined into running optimized code changes" covers retiring it.
+  A site whose cache has held 2 to 4 classes (`polyIC`, as for fields), each one's method inlinable, tests the
+  receiver's header against each, the cache's own class first, and inlines that class's method (classes that share
+  one, a subclass's inherited method, one way); only the last test is a check, the epoch check comes before them all,
+  and the ways join before the tick after the call. Pass 2 (`Compiler::inlineWays`) inlines the same methods in the
+  same order behind the same tests, so their ticks are pass 1's, and makes the call if a poll ran code or none matched.
+  A site where one class's method can't be inlined inlines the cache's class alone. `area()` over four shapes (one
+  a subclass): 45 to 6.7 ms (`tests/opt_poly.fut`, `FUT_OPT_NOPOLY`).
 - **Speculation without frame states.** Pass 1 compiles the function with guards; if it placed any, the function is
   parsed again into the same IR as pass 2, generically and cold. A guard that fails jumps into pass 2 at the same
   generator call (its "tick"), and SSA construction carries every location's value across that edge, so nothing
@@ -334,7 +341,7 @@ Each pass is short, and each is tested against tier 1 by running the specs.
 
 1. **Speculation.** Replace generic operations with typed ones behind guards, from feedback. A `+` site that only
    ever saw numbers becomes `CheckNum(a)`, `CheckNum(b)`, `FAdd`.
-2. **Inlining.** Small top-level functions and monomorphic methods, under a size budget, up to depth 3. Never
+2. **Inlining.** Small top-level functions and methods (each class a call site saw, up to 4), under a size budget, up to depth 3. Never
    functions with `try`, declared effects or `atomic` in phase 1; those come later.
 3. **Type propagation and check elimination.** Forward dataflow over the lattice, through phis. This removes a
    guard whose input is already proven, and a check made earlier on every path to it. It is where loop-carried
@@ -513,7 +520,7 @@ Each phase lands on its own and keeps every suite passing on native, wasm and de
      now hold bytes (above): 77 ms, 3.6x. The rest is this phase's: integer indices and fewer checks per access.
 5. **Later:**
    - store fields inline in the instance for classes with declared fields (one load instead of two);
-   - polymorphic inline caches (2-4 classes) with matching speculation: fields are done (below); method calls remain;
+   - polymorphic inline caches (2-4 classes) with matching speculation: done, fields and method calls (above);
    - optimizing inside `atomic`.
 
 ## Risks

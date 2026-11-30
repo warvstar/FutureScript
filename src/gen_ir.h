@@ -24,6 +24,8 @@ struct Gen : CState {
   struct Inl { std::string name; std::vector<int> args, rets; int tag, off; bool speculate; size_t fieldN, indexN, callN; int result = 0; };
   std::map<int, std::pair<void*, uint64_t>> inlinedAt;  // pass 1's inlined calls, by the tick before them: the Tier, and
                                                        // for a method, the receiver's header
+  using Ways = std::vector<std::pair<void*, std::vector<uint64_t>>>;  // a polymorphic call's: each Tier, its headers
+  std::map<int, Ways> inlinedWays;       // pass 1's inlined polymorphic calls, by the tick before them
   bool noTick = false;                   // (pass 2's call where it inlined: no ticks, as pass 1 had none)
   std::vector<Inl> inls;                 // the inlined calls being compiled, outermost first
   std::vector<InlineSite> inlSites;      // every one this pass, for stack traces (Code::inl)
@@ -115,7 +117,7 @@ struct Gen : CState {
     }
     if (building) no("a nested function");
     fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear(), listSeen.clear(), fieldN = 0, specStores = false, indexN = 0, callN = 0, pollFails.clear(), entryFails.clear();
-    inls.clear(), inlSites.clear(), inlinedNames.clear(), inlinedAt.clear();
+    inls.clear(), inlSites.clear(), inlinedNames.clear(), inlinedAt.clear(), inlinedWays.clear();
     tryN = 0, tryOrd.clear(), tryLimits.clear(), loopDepth.clear(), reentryJ.clear(), reentryAt.clear(), loopNest = 0;
     if (osrLoop >= 0)  // OSR: the entry waits for that loop (loopBegin); the code before it runs in tier 1, not here
       fn.osrBlock = 0, fn.osrPairs = osrPairs, fn.osrFpairs = osrFpairs, fn.cur = fn.newBlock(true, false), osrIn = false;
@@ -510,12 +512,14 @@ struct Gen : CState {
   // Method calls: the index into tier 1's (Fun::callSites); a site whose cache holds one class's method, which a
   // check of the receiver's header makes this call's (compile.cpp inlineMethod).
   size_t callN = 0;
-  const IC* methodSite(int sym) {
+  static bool instMethod(const IC& c) { return (c.key & 0xffff) == (uint64_t)K::Inst && (c.key >> 16 & 0xffff) != 0xffff && c.val; }
+  const IC* methodSite(int sym, int* ic = nullptr) {
     if (pass != 1 || !speculate || !callFeedback || callN >= callFeedback->size()) return nullptr;
     const FieldSite& s = (*callFeedback)[callN];
     if (s.sym != sym) return callFeedback = nullptr, nullptr;  // (the parses differ: no more feedback)
     const IC& c = vm->ics[s.ic];
-    if (!s.ic || (c.key & 0xffff) != (uint64_t)K::Inst || (c.key >> 16 & 0xffff) == 0xffff || !c.val) return nullptr;
+    if (!s.ic || !instMethod(c)) return nullptr;
+    if (ic) *ic = s.ic;
     return &c;
   }
   void methodSiteTaken() { callN++; }
