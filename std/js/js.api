@@ -8,10 +8,18 @@ pub fn acos(x: num): num !
 // JS a + b on values of any type: text if either is text or an object, else numbers.
 pub fn add(a: any, b: any): any !
 
+pub class AggregateError : Error {
+  var errors: list = []
+  fn init(errors?: any, message?: any)
+}
+
 pub fn asin(x: num): num !
 
 // JS Object.assign(target, ...sources): each source map's keys set on target; target.
 pub fn assign(target: map, ...sources): map !
+
+// An async function's body: fn f(a) { return js.async(fn() { ... }) }. Its promise has what body returns or throws.
+pub fn async(body: fn): Promise
 
 // JS x.at(i): negative counts from the end; out of range: nil.
 pub fn at(x: any, i: num): any !
@@ -22,6 +30,9 @@ pub fn at0(x: any, i: any): any !
 pub fn atan(x: num): num !
 
 pub fn atan2(y: num, x: num): num !
+
+// JS await v. Outside an async function (a module's top level) it runs the loop until v settles.
+pub fn await(v?: any): any
 
 // JS a & b.
 pub fn band(a: num, b: num): num !
@@ -51,6 +62,11 @@ pub fn charCodeAt(s: str, i?: num): num !
 
 // s's characters, each a whole UTF-8 sequence (for ASCII text, its bytes).
 pub fn chars(s: str): list !
+
+pub fn clearInterval(t?: any)
+
+// JS clearTimeout(t) / clearInterval(t)
+pub fn clearTimeout(t?: any)
 
 // JS s.codePointAt(i): the character starting at byte i, nil out of range.
 pub fn codePointAt(s: str, i?: num): any !
@@ -249,6 +265,34 @@ pub fn pop(l: list): any !
 
 pub fn pow(x: num, y: num): num !
 
+pub class Promise {
+  var handled: bool = false
+  var reactions: list = []
+  var state: num = 0
+  var value: any = nil
+  fn catch_(onRejected?: any): Promise
+  // f runs either way; the result is this promise's, unless f throws or returns a promise that rejects.
+  fn finally(f?: any): Promise
+  // JS new Promise((resolve, reject) => ...): a throw in it rejects.
+  fn init(executor?: any)
+  fn then(onFulfilled?: any, onRejected?: any): Promise
+}
+
+// JS Promise.all / allSettled / race / any over a list (or anything for x of reads).
+pub fn promiseAll(xs: any): Promise
+
+pub fn promiseAllSettled(xs: any): Promise
+
+pub fn promiseAny(xs: any): Promise
+
+pub fn promiseRace(xs: any): Promise
+
+// JS Promise.reject(e)
+pub fn promiseReject(e?: any): Promise
+
+// JS Promise.resolve(v): v if it's a promise, else one fulfilled with it (following a thenable).
+pub fn promiseResolve(v?: any): Promise
+
 // A JS object's key: a number used as one is its text.
 pub fn propKey(k: any): any !
 
@@ -257,6 +301,9 @@ pub fn push(l: list, ...xs): num !
 
 // JS o[k] = v: on a list, an index at or past the end grows it (nils between); on a map, a number key is text.
 pub fn put(o: any, k: any, v: any)
+
+// JS queueMicrotask(f)
+pub fn queueMicrotask(f: fn)
 
 pub class RangeError : Error {
   fn init(message?: any, options?: map)
@@ -315,6 +362,10 @@ pub fn reverse(l: list): list !
 // JS Math.round(x): to the nearest whole number, halves up (-2.5 -> -2).
 pub fn round(x: num): num !
 
+// Runs the loop until nothing is left: the microtasks, then each timer as it comes due (the microtasks after each).
+// A translated module's main() calls it, so it runs once the entry module's top level has.
+pub fn runEvents()
+
 // JS s.search(re): where the first match starts, or -1.
 pub fn search(s: str, re: any): num
 
@@ -333,8 +384,14 @@ pub class Set {
   fn values(): list
 }
 
+// JS setInterval(f, ms, ...args)
+pub fn setInterval(f: any, ms?: any, ...args): Timeout
+
 // JS l.length = n: l cut to n items, or grown with nils.
 pub fn setLength(l: list, n: num) !
+
+// JS setTimeout(f, ms, ...args)
+pub fn setTimeout(f: any, ms?: any, ...args): Timeout
 
 // JS l.shift(): the first item, removed (nil if l is empty).
 pub fn shift(l: list): any !
@@ -394,6 +451,22 @@ pub fn tan(x: num): num !
 // What JS `throw v` throws: v itself, but a str in a box, so caught() can tell it from a fut error.
 pub fn thrown(v: any): any !
 
+pub class Timeout {
+  var active: bool = true
+  var args: list = []
+  var due: num = 0
+  var every: any = nil
+  var f: any = nil
+  var ms: num = 1
+  var refed: bool = true
+  var seq: num = 0
+  fn close(): Timeout
+  fn hasRef(): bool
+  fn ref(): Timeout
+  fn refresh(): Timeout
+  fn unref(): Timeout
+}
+
 // JS n.toFixed(d): n with d (0..100) digits after the point, rounded half up from its exact value as JS does;
 // at 1e21 and past, its numberText.
 pub fn toFixed(n: num, d?: num): str
@@ -448,3 +521,6 @@ pub fn values(m: any): list !
 
 // m without the given keys: what {a, ...rest} = m leaves in rest.
 pub fn without(m: map, ks: list): map !
+
+// JS Promise.withResolvers(): {promise, resolve, reject}
+pub fn withResolvers(): map

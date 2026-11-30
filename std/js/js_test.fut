@@ -146,3 +146,29 @@ test "Map and Set" {
   grow.forEach(fn(v, k, mm) { if k < 3 { mm.set(k + 1, v + 1) } })
   expect grow.keys() == [0, 1, 2, 3]
 }
+
+test "promises, async and timers run in Node's order" {
+  var log = []
+  setTimeout(fn(a) { log.push("timeout " + a) }, 0, "x")
+  queueMicrotask(fn() { log.push("micro") })
+  promiseResolve(1).then(fn(v) { log.push("then {v}") return v + 1 }).then(fn(v) { log.push("then {v}") })
+  var f = fn(x) { return async(fn() {
+    log.push("start {x}")
+    var v = await(Promise(fn(res) { setTimeout(res, 1, x * 2) }))
+    if v > 10 { throw thrown(Error("big")) }
+    return v
+  }) }
+  f(3).then(fn(v) { log.push("f {v}") })
+  f(30).catch_(fn(e) { log.push("caught " + e.message) })
+  promiseAll([f(1), 5]).then(fn(vs) { log.push("all {vs}") })
+  var t = setInterval(fn() { log.push("tick") }, 1)
+  setTimeout(fn() { clearInterval(t) }, 1)
+  log.push("sync")
+  runEvents()
+  expect log == ["start 3", "start 30", "start 1", "sync", "micro", "then 1", "then 2", "timeout x", "f 6", "caught big",
+    "all [2, 5]", "tick"]
+  expect await(promiseResolve(7)) == 7
+  var got = nil
+  try { await(promiseReject("no")) } catch e { got = caught(e) }
+  expect got == "no"
+}

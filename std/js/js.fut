@@ -1128,6 +1128,10 @@ pub fn inspect(v: any, depth: num): str {
     return "Set(" + str(v.size) + ") " + (len(items) == 0 ? "\{\}" : wrapItems("\{", items, "\}"))
   }
   if isa(v, Error) || isa(v, RegExp) { return v.toString() }
+  if isa(v, Promise) {
+    if v.state == PENDING { return "Promise \{ <pending> \}" }
+    return "Promise \{ " + (v.state == REJECTED ? "<rejected> " : "") + inspect1(v.value, depth + 1) + " \}"
+  }
   return str(v)
 }
 fn inspect1(v: any, depth: num): str { return typeOf(v) == "string" ? inspect(v, 1) : inspect(v, depth) }
@@ -1420,4 +1424,345 @@ pub fn search(s: str, re: any): num {
   var r = isa(re, RegExp) ? re : RegExp(re)
   var m = r.re.match(s, 0)
   return m == nil ? -1 : m.start
+}
+
+// ---- the event loop: promises, microtasks and timers, in Node's order. runEvents() (the translated main()) runs it after
+// the top level: all microtasks, then each timer as it comes due, the microtasks it queues after each.
+
+var PENDING = 0
+var FULFILLED = 1
+var REJECTED = 2
+var micro = []         // queued jobs (fn()), taken from microAt
+var microAt = 0
+var timers = []        // active Timeouts, by due then seq
+var timerSeq = 0
+var running = []       // the async functions' fibers, innermost last
+var unhandled = []     // rejected promises nothing has handled yet
+
+pub class Promise {
+  var state: num = 0
+  var value: any = nil
+  var reactions: list = []
+  var handled: bool = false
+  // JS new Promise((resolve, reject) => ...): a throw in it rejects.
+  fn init(executor?: any) {
+    if executor == nil { return }
+    var fns = resolvers(self)
+    try { call(executor, most(executor), fns[0], fns[1], nil, nil) } catch e { fns[1](caught(e)) }
+  }
+  fn then(onFulfilled?: any, onRejected?: any): Promise {
+    var next = Promise()
+    react(self, onFulfilled, onRejected, next)
+    return next
+  }
+  fn catch_(onRejected?: any): Promise { return self.then(nil, onRejected) }
+  // f runs either way; the result is this promise's, unless f throws or returns a promise that rejects.
+  fn finally(f?: any): Promise {
+    if typeOf(f) != "function" { return self.then(f, f) }
+    return self.then(fn(v) { return promiseResolve(f()).then(fn() { return v }) },
+      fn(e) { return promiseResolve(f()).then(fn() { throw thrown(e) }) })
+  }
+}
+
+// The resolve and reject functions handed to an executor: the first call of either counts.
+fn resolvers(p: Promise): list {
+  var used = [false]
+  var res = fn(v?: any) { if used[0] { return } used[0] = true resolveWith(p, v) }
+  var rej = fn(e?: any) { if used[0] { return } used[0] = true settle(p, REJECTED, e) }
+  return [res, rej]
+}
+
+// Resolving with a promise (or any thenable) follows it, a job later.
+fn resolveWith(p: Promise, v: any) {
+  if v == p { settle(p, REJECTED, TypeError("Chaining cycle detected for promise #<Promise>")) return }
+  if isa(v, Promise) {
+    var fns = resolvers(p)
+    micro.push(fn() { v.then(fns[0], fns[1]) })
+    return
+  }
+  if typeOf(v) == "map" && typeOf(v["then"]) == "function" {
+    var fns = resolvers(p)
+    var then = v["then"]
+    micro.push(fn() { try { call(then, most(then), fns[0], fns[1], nil, nil) } catch e { fns[1](caught(e)) } })
+    return
+  }
+  settle(p, FULFILLED, v)
+}
+
+fn settle(p: Promise, state: num, v: any) {
+  if p.state != PENDING { return }
+  p.state = state
+  p.value = v
+  var rs = p.reactions
+  p.reactions = []
+  for r in rs { queueReaction(r, state, v) }
+  if state == REJECTED && !p.handled { unhandled.push(p) }
+}
+
+fn react(p: Promise, onOk: any, onErr: any, next: any) {
+  var r = {ok: onOk, err: onErr, next: next}
+  if p.state == PENDING { p.reactions.push(r) }
+  else {
+    if p.state == REJECTED && !p.handled { forget(p) }
+    queueReaction(r, p.state, p.value)
+  }
+  p.handled = true
+}
+fn forget(p: Promise) { unhandled = dropFrom(unhandled, p) }
+fn dropFrom(xs: list, x: any): list {
+  var out = []
+  for y in xs { if y != x { out.push(y) } }
+  return out
+}
+
+fn queueReaction(r: map, state: num, v: any) { micro.push(fn() { reaction(r, state, v) }) }
+fn reaction(r: map, state: num, v: any) {
+  var h = state == FULFILLED ? r.ok : r.err
+  var next = r.next
+  if typeOf(h) != "function" {
+    if next != nil { if state == FULFILLED { resolveWith(next, v) } else { settle(next, REJECTED, v) } }
+    return
+  }
+  var out = nil
+  try { out = most(h) == 0 ? h() : h(v) } catch e {
+    if next == nil { throw e }
+    settle(next, REJECTED, caught(e))
+    return
+  }
+  if next != nil { resolveWith(next, out) }
+}
+
+// JS Promise.resolve(v): v if it's a promise, else one fulfilled with it (following a thenable).
+pub fn promiseResolve(v?: any): Promise {
+  if isa(v, Promise) { return v }
+  var p = Promise()
+  resolveWith(p, v)
+  return p
+}
+// JS Promise.reject(e)
+pub fn promiseReject(e?: any): Promise {
+  var p = Promise()
+  settle(p, REJECTED, e)
+  return p
+}
+
+// JS Promise.all / allSettled / race / any over a list (or anything for x of reads).
+pub fn promiseAll(xs: any): Promise { return combine(xs, "all") }
+pub fn promiseAllSettled(xs: any): Promise { return combine(xs, "allSettled") }
+pub fn promiseAny(xs: any): Promise { return combine(xs, "any") }
+pub fn promiseRace(xs: any): Promise {
+  var p = Promise()
+  var fns = resolvers(p)
+  for x in iter(xs) { promiseResolve(x).then(fns[0], fns[1]) }
+  return p
+}
+fn combine(xs: any, how: str): Promise {
+  var p = Promise()
+  var fns = resolvers(p)
+  var items = iter(xs)
+  var n = len(items)
+  var out = []
+  for i in 0..n { out.push(nil) }
+  var left = [n]
+  if n == 0 {
+    if how == "any" { fns[1](AggregateError([], "All promises were rejected")) } else { fns[0](out) }
+    return p
+  }
+  for i in 0..n {
+    var ok = fn(v) {
+      if how == "any" { fns[0](v) return }
+      out[i] = how == "allSettled" ? {status: "fulfilled", value: v} : v
+      left[0] -= 1
+      if left[0] == 0 { fns[0](out) }
+    }
+    var bad = fn(e) {
+      if how == "all" { fns[1](e) return }
+      out[i] = how == "allSettled" ? {status: "rejected", reason: e} : e
+      left[0] -= 1
+      if left[0] == 0 { if how == "any" { fns[1](AggregateError(out, "All promises were rejected")) } else { fns[0](out) } }
+    }
+    promiseResolve(items[i]).then(ok, bad)
+  }
+  return p
+}
+
+pub class AggregateError : Error {
+  var errors: list = []
+  fn init(errors?: any, message?: any) { super.init(message) self.name = "AggregateError" self.errors = errors == nil ? [] : iter(errors) }
+}
+
+// JS queueMicrotask(f)
+pub fn queueMicrotask(f: fn) { micro.push(f) }
+
+// ---- async functions: each runs in a fiber, synchronously up to its first await; await yields the promise to
+// the fiber's driver, which resumes it a job after the promise settles.
+
+// An async function's body: fn f(a) { return js.async(fn() { ... }) }. Its promise has what body returns or throws.
+pub fn async(body: fn): Promise {
+  var p = Promise()
+  var fb = fiber(fn(x) { return body() })
+  drive(fb, p, nil)
+  return p
+}
+fn drive(fb: any, p: Promise, input: any) {
+  running.push(fb)
+  var out = nil
+  try { out = input == nil ? fb.resume() : fb.send(input) } catch e {
+    running.pop()
+    settle(p, REJECTED, caught(e))
+    return
+  }
+  running.pop()
+  if fb.done() { resolveWith(p, out) return }
+  react(out, fn(v) { drive(fb, p, {ok: true, v: v}) }, fn(e) { drive(fb, p, {ok: false, v: e}) }, nil)
+}
+
+// JS await v. Outside an async function (a module's top level) it runs the loop until v settles.
+pub fn await(v?: any): any {
+  var w = isa(v, Promise) ? v : promiseResolve(v)
+  if len(running) == 0 { return block(w) }
+  var r = yield w
+  if !r.ok { throw thrown(r.v) }
+  return r.v
+}
+fn block(w: Promise): any {
+  w.handled = true
+  forget(w)
+  while w.state == PENDING {
+    if !tick() { throw "await: the promise never settles (nothing is left to run)" }
+  }
+  if w.state == REJECTED { throw thrown(w.value) }
+  return w.value
+}
+
+// ---- timers
+
+pub class Timeout {
+  var due: num = 0
+  var seq: num = 0
+  var f: any = nil
+  var args: list = []
+  var every: any = nil   // ms, for an interval
+  var refed: bool = true
+  var active: bool = true
+  fn ref(): Timeout { self.refed = true return self }
+  fn unref(): Timeout { self.refed = false return self }
+  fn hasRef(): bool { return self.refed }
+  fn refresh(): Timeout { if self.active { unschedule(self) schedule(self, self.every ?? self.ms) } return self }
+  fn close(): Timeout { clearTimeout(self) return self }
+  var ms: num = 1
+}
+
+fn nowMs(): num { return clock() * 1000 }
+fn delay(ms: any): num {
+  if typeOf(ms) != "number" || ms != ms || ms < 1 || ms > 2147483647 { return 1 }
+  return floor(ms)
+}
+fn schedule(t: Timeout, ms: num) {
+  t.due = nowMs() + ms
+  timerSeq += 1
+  t.seq = timerSeq
+  var lo = 0
+  var hi = len(timers)
+  while lo < hi {
+    var mid = floor((lo + hi) / 2)
+    if timers[mid].due <= t.due { lo = mid + 1 } else { hi = mid }
+  }
+  timers.push(t)
+  var i = len(timers) - 1
+  while i > lo { timers[i] = timers[i - 1] i -= 1 }
+  timers[lo] = t
+}
+fn unschedule(t: Timeout) { timers = dropFrom(timers, t) }
+
+// JS setTimeout(f, ms, ...args)
+pub fn setTimeout(f: any, ms?: any, ...args): Timeout {
+  var t = Timeout()
+  t.f = f
+  t.args = args
+  t.ms = delay(ms)
+  schedule(t, t.ms)
+  return t
+}
+// JS setInterval(f, ms, ...args)
+pub fn setInterval(f: any, ms?: any, ...args): Timeout {
+  var t = setTimeout(f, ms, ...args)
+  t.every = t.ms
+  return t
+}
+// JS clearTimeout(t) / clearInterval(t)
+pub fn clearTimeout(t?: any) {
+  if !isa(t, Timeout) || !t.active { return }
+  t.active = false
+  unschedule(t)
+}
+pub fn clearInterval(t?: any) { clearTimeout(t) }
+
+fn fire(t: Timeout) {
+  unschedule(t)
+  if t.every != nil { schedule(t, t.every) } else { t.active = false }
+  var f = t.f
+  var k = arity(f)[1]
+  var a = t.args
+  if k != nil && k < len(a) { a = a.slice(0, k) }
+  f(...a)
+}
+
+// One step of the loop: a microtask if any is queued, else the next timer (waiting for it). false: nothing left.
+fn tick(): bool {
+  if microAt < len(micro) {
+    var job = micro[microAt]
+    micro[microAt] = nil
+    microAt += 1
+    if microAt == len(micro) { micro = [] microAt = 0 }
+    job()
+    return true
+  }
+  var t = nil
+  for x in timers { if x.refed { t = x break } }
+  if t == nil { return false }
+  t = timers[0]
+  var wait = t.due - nowMs()
+  if wait > 0 { sleep(wait / 1000) }
+  fire(t)
+  return true
+}
+
+fn drain() {
+  while microAt < len(micro) {
+    var job = micro[microAt]
+    micro[microAt] = nil
+    microAt += 1
+    job()
+  }
+  micro = []
+  microAt = 0
+  if len(unhandled) > 0 {
+    var e = unhandled[0]
+    unhandled = []
+    throw "Uncaught (in promise) " + inspect(e.value, 0)
+  }
+}
+
+// Runs the loop until nothing is left: the microtasks, then each timer as it comes due (the microtasks after each).
+// A translated module's main() calls it, so it runs once the entry module's top level has.
+pub fn runEvents() {
+  drain()
+  while true {
+    var t = nil
+    for x in timers { if x.refed { t = x break } }
+    if t == nil { return }
+    t = timers[0]
+    var wait = t.due - nowMs()
+    if wait > 0 { sleep(wait / 1000) }
+    fire(t)
+    drain()
+  }
+}
+
+// JS Promise.withResolvers(): {promise, resolve, reject}
+pub fn withResolvers(): map {
+  var p = Promise()
+  var fns = resolvers(p)
+  return {promise: p, resolve: fns[0], reject: fns[1]}
 }

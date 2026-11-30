@@ -99,6 +99,14 @@ test "emit: captured and changed locals live in a list" {
   expect t.has("var n = 0") && !t.has("[0]")
 }
 
+test "emit: async functions run in fibers; closures made before a const is set see it" {
+  var s = fut("async function f(a: number) \{\n  a += 1;\n  const v = await g(a);\n  return v;\n\}")
+  expect s.has("fn f(a) \{ a = [a]; return js.async(fn() \{") && s.has("var v = js.await(g(a[0]))") && s.has("\}) \}")
+  var t = fut("function h() \{\n  const t = setInterval(() => clearInterval(t), 5);\n  const p = () => q();\n  const q = () => 1;\n\}")
+  expect t.has("var t = [nil]; var q = [nil]") && t.has("t[0] = js.setInterval(fn() \{ return js.clearInterval(t[0]) \}, 5)") && t.has("return q[0]()")
+  expect fut("const x = 1;").has("fn main() \{ js.runEvents() \}")
+}
+
 test "emit: classes" {
   var s = fut("class A \{ x = 1; static n = 2; constructor(public y: number) \{ this.z = 3; \} get g() \{ return this.x; \} m() \{ return this.g; \} static s() \{ return A.n; \} \}\nclass B extends A \{ m() \{ return 5; \} \}")
   expect s.has("class A \{ var x = 1 var y = nil var z = nil") && s.has("fn get_g()") && s.has("return self.get_g()")

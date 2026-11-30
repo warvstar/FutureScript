@@ -94,6 +94,8 @@ class Binding {
   var kind: str = ""      // var let const param fn class import
   var hoisted: bool = false  // a var declared at its function's start (its declarations are assignments)
   var over: any = nil        // a for-range counter over this list's indexes (its name)
+  var ready: bool = true     // false while a let/const's declaration hasn't run yet
+  var early: bool = false    // a closure made before the declaration ran uses it: its box is made at the block's start
   fn init(name: str, depth: num, kind: str) { self.name = futName(name) self.depth = depth self.kind = kind }
   fn boxed(): bool { return self.depth > 0 && self.captured && self.assigned }
 }
@@ -112,6 +114,19 @@ class Scope {
     }
     return nil
   }
+}
+
+fn setReady(p: map, v: bool) {
+  if p.k == "Ident" { if p.has("binding") && p.binding != nil { p.binding.ready = v } return }
+  if p.k == "Default" || p.k == "Rest" { setReady(p.target, v) return }
+  if p.k == "ArrPat" { for x in p.items { if x != nil { setReady(x, v) } } return }
+  if p.k == "ObjPat" { for pr in p.props { setReady(pr.value, v) } if p.rest != nil { setReady(p.rest, v) } }
+}
+fn earlyNames(p: map, out: list) {
+  if p.k == "Ident" { if p.has("binding") && p.binding != nil && p.binding.early { out.push(p.binding.name) } return }
+  if p.k == "Default" || p.k == "Rest" { earlyNames(p.target, out) return }
+  if p.k == "ArrPat" { for x in p.items { if x != nil { earlyNames(x, out) } } return }
+  if p.k == "ObjPat" { for pr in p.props { earlyNames(pr.value, out) } if p.rest != nil { earlyNames(p.rest, out) } }
 }
 
 // Walks a module's tree once before emitting: makes a Binding per declaration (node.binding) and points each
@@ -169,11 +184,12 @@ class Resolver {
     var b = self.scope.find(n.name)
     if b == nil { return }
     n.ref = b
-    if b.depth < self.scope.depth { b.captured = true }
+    if b.depth < self.scope.depth { b.captured = true if !b.ready && b.depth > 0 { b.early = true b.assigned = true } }
     if assigning { b.assigned = true }
   }
   fn statements(body: list) {
     self.hoist(body)
+    for s in body { if s.k == "Var" && s.kind != "var" { for d in s.decls { setReady(d.target, false) } } }
     for s in body { self.stmt(s) }
   }
   fn stmt(s: any) {
@@ -184,6 +200,7 @@ class Resolver {
     if k == "Var" {
       for d in s.decls {
         if d.init != nil { self.expr(d.init) }
+        setReady(d.target, true)
         self.patternUses(d.target)
         if s.kind == "var" && d.init != nil { self.patternAssign(d.target) }
       }
@@ -274,7 +291,10 @@ class Resolver {
       if p.default != nil { self.expr(p.default) }
       self.patternUses(p.target)
     }
+    var async = f.has("async") && f.async
+    if async { self.push(true) f.bodyScope = self.scope }
     self.statements(f.body.body)
+    if async { self.pop() }
     self.pop()
   }
   fn classBody(c: map) {
@@ -505,7 +525,8 @@ pub class Emitter {
     self.w(head.join("; "))
     self.fresh = false
     for st in tree.body { self.stmt(st) }
-    self.out.push("\n")
+    // fut runs the entry file's main() after its top level: the event loop then, as Node's
+    self.out.push("\nfn main() \{ js.runEvents() \}\n")
     return self.out.join("")
   }
   fn modulePath(from: str, line: num): any {
@@ -704,6 +725,14 @@ pub class Emitter {
       if st.k == "FnDecl" && usedBefore(body, i, st.name) { early.push(st) st.early = true }
     }
     for st in early { self.at(nil) self.statement(st) }
+    // let/const a closure uses before they're declared: their boxes first
+    for st in body {
+      if st.k == "Var" && st.kind != "var" {
+        var names = []
+        for d in st.decls { earlyNames(d.target, names) }
+        for n in names { self.at(nil) self.w("var " + n + " = [nil]") }
+      }
+    }
     for x in body {
       if x.has("early") { continue }
       self.at(x.line)
@@ -1037,6 +1066,7 @@ pub class Emitter {
         b.type = d.type != nil ? self.tsType(d.type) : d.init != nil ? self.ty(d.init) : ANY
         if d.type == nil && d.init != nil && d.init.k == "Num" && d.init.v == int(d.init.v) && !b.assigned { b.type = {t: "num", int: true} }
         var init = d.init == nil ? "nil" : self.expr(d.init)
+        if b.early || (b.boxed() && s.kind == "var" && b.depth > 0 && b.hoisted) { parts.push(b.name + "[0] = " + init) continue }
         if b.boxed() { init = "[" + init + "]" }
         if s.kind == "var" && b.depth > 0 && b.hoisted { parts.push(b.name + " = " + init) }
         else { parts.push((isPub ? "pub " : "") + "var " + b.name + " = " + init) }
@@ -1061,6 +1091,7 @@ pub class Emitter {
   fn patternParts(p: map, v: str, parts: list, declare: bool) {
     if p.k == "Ident" {
       var b = p.binding
+      if b.early { parts.push(b.name + "[0] = " + v) return }
       var val = b.boxed() ? "[" + v + "]" : v
       parts.push((declare ? "var " : "") + b.name + " = " + val)
       return
@@ -1191,22 +1222,32 @@ pub class Emitter {
 
     }
     if f.has("ctorPrologue") { for x in f.ctorPrologue { prologue.push(x) } }
-    // var-declared names are the function's
+    // var-declared names are the function's (an async one's, its body's)
+    var async = f.has("async") && f.async
     var hoisted = []
-    if f.has("scope") {
-      for k in f.scope.names.keys() {
-        var b = f.scope.names[k]
+    var vs = async ? f.bodyScope : f.has("scope") ? f.scope : nil
+    if vs != nil {
+      for k in vs.names.keys() {
+        var b = vs.names[k]
         if b.kind == "var" { hoisted.push("var " + b.name + " = " + (b.boxed() ? "[nil]" : "nil")) b.hoisted = true }
       }
     }
-    for x in prologue { hoisted.push(x) }
-    prologue = hoisted
     self.out = []
     self.w("(" + params.join(", ") + ") \{")
-    if len(prologue) > 0 { self.w(" " + prologue.join("; ")) self.fresh = false }
+    if async {
+      // the body runs in a fiber: js.async gives the promise of what it returns
+      if len(prologue) > 0 { self.w(" " + prologue.join("; ") + ";") }
+      self.w(" return js.async(fn() \{")
+      if len(hoisted) > 0 { self.w(" " + hoisted.join("; ")) }
+      self.fresh = false
+    } else {
+      for x in prologue { hoisted.push(x) }
+      if len(hoisted) > 0 { self.w(" " + hoisted.join("; ")) self.fresh = false }
+    }
     var body = f.body
     self.statements(body.body)
     self.close(body.has("end") ? body.end : nil)
+    if async { self.w(") \}") }
     var text = self.out.join("")
     self.out = save.out
     self.fresh = save.fresh
@@ -1488,7 +1529,7 @@ pub class Emitter {
       if t.k == "Index" { self.w("js.remove(" + self.expr(t.e) + ", " + self.key(t.index) + ")") return }
       self.fail(e.line, "delete of this isn't supported", "ts-unsupported")
     }
-    if k == "Await" { self.exprStmt(e.e) return }
+    if k == "Await" { self.w("js.await(" + self.expr(e.e) + ")") return }
     if k == "Paren" { self.exprStmt(e.e) return }
     var text = self.expr(e)
     if k == "Call" || k == "New" { self.w(text) return }
@@ -1668,7 +1709,7 @@ pub class Emitter {
     if k == "Call" { return self.call(e) }
     if k == "New" { return self.newExpr(e) }
     if k == "As" || k == "NonNull" { return self.expr(e.e) }
-    if k == "Await" { return self.expr(e.e) }
+    if k == "Await" { return "js.await(" + self.expr(e.e) + ")" }
     if k == "Seq" { self.fail(e.line, "the comma operator isn't supported", "ts-unsupported") }
     if k == "Spread" { self.fail(e.line, "... here isn't supported", "ts-spread") }
     if k == "Yield" { self.fail(e.line, "yield isn't supported yet", "ts-generator") }
@@ -1820,7 +1861,7 @@ pub class Emitter {
     }
     if op == "instanceof" {
       var cname = y
-      if b.k == "Ident" && (b.name == "Error" || b.name == "TypeError" || b.name == "RangeError" || b.name == "SyntaxError" || b.name == "Map" || b.name == "Set" || b.name == "RegExp") && !b.has("ref") { cname = "js." + b.name }
+      if b.k == "Ident" && (b.name == "Error" || b.name == "TypeError" || b.name == "RangeError" || b.name == "SyntaxError" || b.name == "Map" || b.name == "Set" || b.name == "RegExp" || b.name == "Promise" || b.name == "AggregateError") && !b.has("ref") { cname = "js." + b.name }
       if b.k == "Ident" && b.name == "Array" && !b.has("ref") { return {text: "js.isArray(" + x + ")"} }
       return {text: "isa(" + x + ", " + cname + ")"}
     }
@@ -1922,9 +1963,9 @@ pub class Emitter {
     var a = self.args(e.args)
     if c.k == "Ident" && !c.has("ref") && !self.imports.has(c.name) {
       var n = c.name
-      if n == "Error" || n == "TypeError" || n == "RangeError" || n == "SyntaxError" || n == "Map" || n == "Set" || n == "RegExp" { return "js." + n + "(" + a + ")" }
+      if n == "Error" || n == "TypeError" || n == "RangeError" || n == "SyntaxError" || n == "Map" || n == "Set" || n == "RegExp" || n == "Promise" || n == "AggregateError" { return "js." + n + "(" + a + ")" }
       if n == "Array" { return "js.newArray(" + a + ")" }
-      if n == "Date" || n == "Promise" || n == "WeakMap" || n == "WeakSet" || n == "Proxy" { self.fail(e.line, "new " + n + " isn't supported", "ts-global") }
+      if n == "Date" || n == "WeakMap" || n == "WeakSet" || n == "Proxy" { self.fail(e.line, "new " + n + " isn't supported", "ts-global") }
     }
     if c.k != "Ident" && c.k != "Member" { self.fail(e.line, "new of this isn't supported", "ts-class") }
     return self.expr(c) + "(" + a + ")"
@@ -1967,7 +2008,7 @@ pub class Emitter {
     var name = c.name
     var t = self.ty(c.e)
     if t.t == "inst" {
-      if (t.name == "Map" || t.name == "Set") { return nil }
+      if (t.name == "Map" || t.name == "Set" || t.name == "Promise") { return nil }
       if self.getterOf(t.name, name) != nil { return self.expr(c.e) + ".get_" + fieldName(name) + "()(" + self.args(args) + ")" }
       return nil
     }
@@ -2063,6 +2104,10 @@ pub class Emitter {
     if obj == "String" && name == "fromCodePoint" { return "js.fromCharCode(" + a + ")" }
     if obj == "Date" && name == "now" { return "floor(time() * 1000)" }
     if obj == "performance" && name == "now" { return "(clock() * 1000)" }
+    if obj == "Promise" {
+      if name == "resolve" || name == "reject" || name == "all" || name == "allSettled" || name == "race" || name == "any" { return "js.promise" + strings.upper(name.slice(0, 1)) + name.slice(1, name.len()) + "(" + a + ")" }
+      if name == "withResolvers" { return "js.withResolvers()" }
+    }
     if obj == "Promise" || obj == "Reflect" || obj == "Symbol" { self.fail(line, obj + "." + name + " isn't supported", "ts-global") }
     return nil
   }
@@ -2075,7 +2120,8 @@ pub class Emitter {
     if name == "isNaN" { return "js.isNaN(js.toNumber(" + a + "))" }
     if name == "isFinite" { return "js.isFinite(js.toNumber(" + a + "))" }
     if name == "Array" { return "js.newArray(" + a + ")" }
-    if name == "require" || name == "eval" || name == "setTimeout" || name == "setInterval" || name == "queueMicrotask" { self.fail(line, name + "() isn't supported", "ts-global") }
+    if name == "setTimeout" || name == "setInterval" || name == "clearTimeout" || name == "clearInterval" || name == "queueMicrotask" { return "js." + name + "(" + a + ")" }
+    if name == "require" || name == "eval" { self.fail(line, name + "() isn't supported", "ts-global") }
     return nil
   }
 
@@ -2093,7 +2139,8 @@ pub class Emitter {
     if k == "Str" || k == "Tpl" { return STR }
     if k == "Bool" { return BOOL }
     if k == "Null" { return NIL }
-    if k == "Paren" || k == "NonNull" || k == "Await" { return self.ty(e.e) }
+    if k == "Paren" || k == "NonNull" { return self.ty(e.e) }
+    if k == "Await" { var t = self.ty(e.e) return t.t == "inst" && t.name == "Promise" ? t.of : t }
     if k == "As" { return e.type != nil ? self.tsType(e.type) : self.ty(e.e) }
     if k == "Arr" {
       var el = nil
@@ -2105,7 +2152,7 @@ pub class Emitter {
       return listOf(el ?? ANY)
     }
     if k == "Obj" { return MAP }
-    if k == "Fn" { return {t: "fn", ret: e.ret != nil ? self.tsType(e.ret) : ANY} }
+    if k == "Fn" { return {t: "fn", ret: e.ret != nil ? self.tsType(e.ret) : e.async ? {t: "inst", name: "Promise", of: ANY} : ANY} }
     if k == "Ident" {
       if e.has("ref") { var b = e.ref if b.type != nil { return b.type } if b.kind == "class" { return {t: "class", name: e.name} } if b.kind == "fn" { return FN } return ANY }
       if e.name == "undefined" { return NIL }
@@ -2241,6 +2288,7 @@ pub class Emitter {
   }
   fn methodResult(cls: str, name: str): map {
     if cls == "Map" { return name == "has" || name == "delete" ? BOOL : name == "keys" || name == "values" || name == "entries" ? listOf(ANY) : ANY }
+    if cls == "Promise" { return {t: "inst", name: "Promise", of: ANY} }
     if cls == "Set" { return name == "has" || name == "delete" ? BOOL : name == "values" || name == "keys" ? listOf(ANY) : ANY }
     var c = self.proj.classes.has(cls) ? self.proj.classes[cls] : nil
     while c != nil {
@@ -2314,7 +2362,7 @@ pub class Emitter {
       if name == "Array" || name == "ReadonlyArray" { return listOf(len(n.args) > 0 ? self.tsType(n.args[0]) : ANY) }
       if name == "Record" { return {t: "obj", members: [], index: len(n.args) > 1 ? self.tsType(n.args[1]) : ANY} }
       if name == "Map" || name == "Set" || name == "ReadonlyMap" || name == "ReadonlySet" { return instOf(name.has("Map") ? "Map" : "Set") }
-      if name == "Promise" { return len(n.args) > 0 ? self.tsType(n.args[0]) : ANY }
+      if name == "Promise" || name == "PromiseLike" { return {t: "inst", name: "Promise", of: len(n.args) > 0 ? self.tsType(n.args[0]) : ANY} }
       if name == "Partial" || name == "Readonly" || name == "Required" { return len(n.args) > 0 ? self.tsType(n.args[0]) : ANY }
       if name == "Error" { return instOf("Error") }
       if self.proj.classes.has(name) { return instOf(name) }
