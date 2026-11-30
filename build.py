@@ -1005,7 +1005,7 @@ def runner_args(exe):
 
 
 def runner_files(exe):
-    """fileInfo, makeDir, removeFile, appendFile, realPath, cwd; readLine (spawned and cancelled too); exit."""
+    """fileInfo, makeDir, removeFile, appendFile, realPath, cwd; readLine (spawned and cancelled too); printErr; exit."""
     d = ROOT / "build" / "filestest"
     shutil.rmtree(d, ignore_errors=True)
     d.mkdir(parents=True)
@@ -1029,6 +1029,7 @@ print(waitAny([t], 0.3))
 t.cancel()
 print(readLine(), readLine(), readLine())
 print("bye")
+printErr("to stderr")
 exit(3)
 print("not here")
 ''')
@@ -1037,7 +1038,7 @@ print("not here")
     r = subprocess.run([*runner(exe), str(f)], stdin=feed.stdout, capture_output=True, text=True, timeout=60, cwd=d)
     feed.wait()
     want = ("true\ndir nil\ntrue file 4 true\ntrue nil\ntrue false\nfull\nnot a dir\none\nnil\ntwo last nil\nbye\n")
-    return r.returncode == 3 and r.stdout == want, f"code {r.returncode}: {r.stdout + r.stderr!r}"
+    return r.returncode == 3 and r.stdout == want and r.stderr == "to stderr\n", f"code {r.returncode}: {r.stdout + r.stderr!r}"
 
 
 def runner_ts(exe):
@@ -1697,7 +1698,7 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut init: a new package that runs and passes its test", runner_init),
                 ("fut fmt: tokens, idempotence, file and stdin modes", runner_fmt),
                 ("args() and listDir(): the command line after the file, a directory", runner_args),
-                ("files, stdin lines and exit(): fileInfo makeDir removeFile appendFile realPath cwd readLine", runner_files),
+                ("files, stdin lines, stderr and exit(): fileInfo makeDir removeFile appendFile realPath cwd readLine printErr", runner_files),
                 ("tools/ts: the TypeScript translator's tests, and its output against Node's", runner_ts),
                 ("docs/spec.md: every fut block passes", runner_spec),
                 ("error codes: registered, used, raised, explained", runner_codes),

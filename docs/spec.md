@@ -78,6 +78,7 @@ fileInfo(path) -> {kind: "file" | "dir" | "other", size, modified} | nil   (link
 makeDir(path)   (and its parents)   removeFile(path) -> bool   (a file or an empty dir; false: nothing there)
 realPath(path) -> str | nil   (absolute, links resolved)   cwd() -> str
 readLine() -> str | nil   the next line of stdin, without \n or \r\n; nil at the end (readFile("/dev/stdin"): all of it)
+printErr(v)              as print(v) (one value), to stderr
 exit(code)               end the program now with code 0..255 (output flushed); a test that exits fails
 exec([argv...])  exec({cmd: [argv...], cwd, input, timeout}) -> {code, out, err, timedOut}
 fetch(url)  fetch({url, method, headers, body, timeout, idleTimeout}) -> {status, body, headers}; failure: {status: 0, error}, no throw

@@ -8,6 +8,8 @@
 //   execAll(cmds)     the processes at once; -> their results, in order
 //   readFile(path)    its text, or nil if there's no such file;  writeFile(path, text) makes the directories it needs
 //   env(name)         an environment variable, or nil
+//   appendFile fileInfo makeDir removeFile realPath cwd   files and directories
+//   readLine()        stdin's next line;  printErr(v) as print, to stderr;  exit(code)
 // (time(), json() and parseJson() are in rt.cpp: the wasm build has them too)
 #include "fut.h"
 #include <curl/curl.h>
@@ -392,6 +394,12 @@ V n_cwd() {
   if (!getcwd(out, sizeof out)) ERR("@host cwd(): %s", strerror(errno));
   return str(out);
 }
+V n_printErr(V v) {  // as print(v), to stderr (stdout flushed first, so the two read in order on one terminal)
+  std::string t = is(v, K::Str) ? std::string(as<Str>(v)->sv()) : toStr(v);
+  t.push_back('\n');
+  fflush(stdout), fwrite(t.data(), 1, t.size(), stderr), fflush(stderr);
+  return NIL;
+}
 [[noreturn]] void n_exit(V code) {  // ends the program now: output flushed, a --record log written (atexit)
   if (!isNum(code) || num(code) != floor(num(code)) || num(code) < 0 || num(code) > 255)
     ERR("@argument exit() expects a whole number from 0 to 255, got %s", toStr(code).c_str());
@@ -473,5 +481,5 @@ void sysInit() {
   native<n_readFile>("readFile"), native<n_writeFile>("writeFile"), native<n_env>("env");
   native<n_appendFile>("appendFile"), native<n_makeDir>("makeDir"), native<n_removeFile>("removeFile");
   native<n_fileInfo>("fileInfo"), native<n_realPath>("realPath"), native<n_cwd>("cwd");
-  native<n_readLine>("readLine"), native<+[](V code) -> V { n_exit(code); }>("exit");
+  native<n_readLine>("readLine"), native<+[](V code) -> V { n_exit(code); }>("exit"), native<n_printErr>("printErr");
 }

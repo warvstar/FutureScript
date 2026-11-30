@@ -334,7 +334,7 @@ void effectsInit() {
            {"circle", EFF_IO}, {"key", EFF_IO}, {"mousex", EFF_IO}, {"mousey", EFF_IO}, {"mousedown", EFF_IO}, {"touches", EFF_IO}, {"screensize", EFF_IO},
            {"fetch", EFF_IO}, {"fetchAll", EFF_IO}, {"exec", EFF_IO}, {"execAll", EFF_IO}, {"readFile", EFF_IO},
            {"writeFile", EFF_IO}, {"env", EFF_IO}, {"args", EFF_IO}, {"listDir", EFF_IO}, {"appendFile", EFF_IO}, {"makeDir", EFF_IO},
-           {"removeFile", EFF_IO}, {"fileInfo", EFF_IO}, {"realPath", EFF_IO}, {"cwd", EFF_IO}, {"readLine", EFF_IO}, {"exit", EFF_IO}, {"time", EFF_CLOCK}, {"clock", EFF_CLOCK}, {"sleep", EFF_CLOCK}, {"random", EFF_RANDOM}, {"seed", EFF_RANDOM}}) {
+           {"removeFile", EFF_IO}, {"fileInfo", EFF_IO}, {"realPath", EFF_IO}, {"cwd", EFF_IO}, {"readLine", EFF_IO}, {"exit", EFF_IO}, {"printErr", EFF_IO}, {"time", EFF_CLOCK}, {"clock", EFF_CLOCK}, {"sleep", EFF_CLOCK}, {"random", EFF_RANDOM}, {"seed", EFF_RANDOM}}) {
     int sym = intern(name);
     Global* g = findGlobal(sym);
     if (!g || !g->o || g->o->kind != K::Fn) continue;
