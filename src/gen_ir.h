@@ -90,7 +90,8 @@ struct Gen : CState {
           std::vector<int> in;
           if (fn.blocks[fn.cur].live && !fn.blocks[fn.cur].ended) in.push_back(fn.jumpFwd());
           fn.label(it->second);
-          add({.op = ir::HELPER, .sub = H_DEOPT, .args = {add({.op = ir::CONST, .k = (int64_t)(uintptr_t)osrTier}), add({.op = ir::CONST, .k = k})}});
+          int nil = fn.konst(NIL);
+          add({.op = ir::HELPER, .sub = H_DEOPT, .args = {add({.op = ir::CONST, .k = (int64_t)(uintptr_t)osrTier}), add({.op = ir::CONST, .k = k}), nil, nil}});
           in.push_back(fn.jumpFwd()), fn.label(in);
           return;
         }
@@ -109,14 +110,30 @@ struct Gen : CState {
   bool numVal(int v) {
     v = fn.R(v);
     ir::Ins& i = fn.ins[v];
-    return i.ty == ir::NUM && (i.op == ir::CONST || i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::NUMOF);
+    return i.ty == ir::NUM && (i.op == ir::CONST || i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::NUMOF ||
+                               i.op == ir::F32R || i.op == ir::VECLANE);
   }
-  int guardNum(int v) {  // v, checked to be a number (pass 1); a failure resumes pass 2 at this tick
+  int guardNum(int v, int which = -1) {  // v, checked to be a number (pass 1); a failure resumes pass 2 at this tick
     if (numVal(v)) return v;
     fn.line = line();
-    int fail = fn.branch({.sub = ir::C_ISNUM, .flags = 4, .a = v});
-    targets[seq - 1].push_back(fail);
+    guard({.sub = ir::C_ISNUM, .flags = 4, .a = v}, which);
     return add({.op = ir::NUMOF, .ty = ir::NUM, .a = v});
+  }
+  // A check whose failure resumes pass 2 at this tick. which >= 0: it checks operand `which` (0 or 1) of an operation
+  // there, and its failure first notes what that operand was (tierDeopt: Tier::shapes), the deopt counted at this
+  // tick even where Passes::mergeChecks has it resume at an earlier one.
+  void guard(ir::Ins b, int which = -1) {
+    int fail = fn.branch(b);
+#if !__wasm__
+    if (which >= 0 && osrTier && deoptOn) {
+      int at = fn.cur, n = fn.newBlock(true, true);
+      fn.blocks[n].cold = fn.blocks[n].generic = true, fn.link(fail, n), fn.cur = n;
+      int64_t code = (seq - 1) | (int64_t)(which + 1) << 32;
+      add({.op = ir::HELPER, .sub = H_DEOPT, .args = {add({.op = ir::CONST, .k = (int64_t)(uintptr_t)osrTier}), add({.op = ir::CONST, .k = code}), fn.R(b.a), fn.konst(NIL)}});
+      fail = fn.jumpFwd(), fn.cur = at;
+    }
+#endif
+    targets[seq - 1].push_back(fail);
   }
   int provenNum(int v) {  // v, which the parser proved a number (no check: tier 1 relies on it too), as one
     if (numVal(v)) return v;
@@ -323,12 +340,128 @@ struct Gen : CState {
     int a = rd(0), b = lit1();
     if (lnum) a = provenNum(a);
     if (rnum) b = provenNum(b);
-    if (specOk(op)) a = lnum ? a : guardNum(a), b = rnum ? b : guardNum(b), lnum = rnum = true;
+    if (int r = vecOp(op, a, b, lnum, rnum)) return wr(0, r);
+    if (specOk(op)) a = lnum ? a : guardNum(a, 0), b = rnum ? b : guardNum(b, 1), lnum = rnum = true;
     if (op >= O_LT && op <= O_GE && lnum && rnum) return wr(0, add({.op = ir::BIN, .sub = (uint8_t)op, .flags = 3, .a = a, .b = b}));
     if (op <= O_DIV && lnum && rnum) return wr(0, add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)op, .a = a, .b = b}));
     wr(0, add({.op = ir::BIN, .sub = (uint8_t)op, .flags = uint8_t(lnum | rnum << 1), .a = a, .b = b}));
   }
   void slowOp(const Jumps&, int) { no("a slow path"); }
+
+  // ---- vectors taken apart: vec2f..vec4f, f32s of 2 to 4 numbers (rt.cpp elementwise) ----
+  // Arithmetic whose operands the deopt feedback saw were such f32s (Tier::shapes), or that pass 1 made itself, works
+  // on their numbers: an operand checked to be one (C_VEC: a failure resumes pass 2 there) gives its numbers
+  // (VECLANE), each result rounded to an f32 (F32R) as elementwise stores it. The f32s (VECMAKE) is made only if
+  // something keeps it; reading its fields (v.x, v.zy) takes its numbers while nothing else has it (freshVec). So a
+  // vector expression makes no f32s for its parts.
+#if __wasm__
+  static constexpr bool nativeVecs = false;  // (not on wasm yet: lower_wasm.h has no vectors)
+#else
+  static constexpr bool nativeVecs = true;
+#endif
+  int loopsBegun = 0;
+  std::map<int, int> vecFresh;  // VECMAKE -> loopsBegun when made
+  int known(int v) {  // v's width if it is a VECMAKE (an f32s of that many, live: nothing frees what it made)
+    v = fn.R(v);
+    return v > 0 && fn.ins[v].op == ir::VECMAKE ? (int)fn.ins[v].k : 0;
+  }
+  // v's width if it is a VECMAKE whose numbers are still its fields: nothing has used it since it was made (all that
+  // could change it, or keep it to change later) and no loop has begun since (code after this in it may), else 0
+  int freshVec(int v) {
+    v = fn.R(v);
+    if (!known(v)) return 0;
+    auto it = vecFresh.find(v);
+    if (it == vecFresh.end() || it->second != loopsBegun) return 0;
+    for (size_t u = v + 1; u < fn.ins.size(); u++) {
+      const ir::Ins& i = fn.ins[u];
+      if (fn.R(i.a) == v || fn.R(i.b) == v || std::any_of(i.args.begin(), i.args.end(), [&](int x) { return fn.R(x) == v; }))
+        return vecFresh.erase(it), 0;
+    }
+    return (int)fn.ins[v].k;
+  }
+  int vecMake(const std::vector<int>& lanes) {
+    int v = add({.op = ir::VECMAKE, .k = (int64_t)lanes.size(), .args = lanes});
+    return vecFresh[v] = loopsBegun, v;
+  }
+  int vecOp(int op, int a, int b, bool lnum, bool rnum) {  // a op b on numbers, or 0
+    if (pass != 1 || op > O_DIV) return 0;
+    int fa = freshVec(a), fb = freshVec(b);
+    uint8_t sh = 0;
+#if !__wasm__
+    if (Tier* t = (Tier*)osrTier; t && deoptOn && !t->vecBad.count(seq - 1))
+      if (auto it = t->shapes.find(seq - 1); it != t->shapes.end() && it->second != 0xff) sh = it->second;
+#endif
+    auto shape = [&](int v, int fresh, bool num, int fed) { return fresh ? fresh : num || numVal(v) ? 1 : known(v) ? known(v) : fed; };
+    int na = shape(a, fa, lnum, sh & 15), nb = shape(b, fb, rnum, sh >> 4);
+    if (na < 2 && nb < 2) return 0;
+    if (!na) na = 1;  // (the other a vector: one nothing is known of is taken to be a number, its check noting it)
+    if (!nb) nb = 1;
+    if (na > 4 || nb > 4 || (na > 1 && nb > 1 && na != nb)) return 0;
+    int n = std::max(na, nb);
+    auto lanes = [&](int v, int w, int fresh) {
+      std::vector<int> l;
+      if (fresh) return fn.ins[fn.R(v)].args;
+      if (w == 1) return std::vector<int>(n, guardNum(v, v == a ? 0 : 1));
+      fn.line = line();
+      if (known(v) != w) guard({.sub = ir::C_VEC, .a = v, .k = w}, v == a ? 0 : 1);
+      for (int i = 0; i < w; i++) l.push_back(add({.op = ir::VECLANE, .ty = ir::NUM, .a = v, .k = i}));
+      return l;
+    };
+    std::vector<int> la = lanes(a, na, fa), lb = lanes(b, nb, fb), r;
+    for (int i = 0; i < n; i++)
+      r.push_back(add({.op = ir::F32R, .ty = ir::NUM, .a = add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)op, .a = la[i], .b = lb[i]})}));
+    return vecMake(r);
+  }
+  // vec2f(x, y) .. vec4f(x, y, z, w) of numbers: their f32s, a VECMAKE (pass 1; a resume point before and after, as
+  // the native's call has in pass 2)
+  bool vecMake(int base, int n) {
+    fn.line = line();
+    tick();
+    if (pass != 1 || !speculate || !nativeVecs) return false;
+    std::vector<int> l;
+    for (int i = 0; i < n; i++) {
+      int a = fn.R(fn.read(1000 + base + 1 + i));
+      if (fn.ins[a].op == ir::CONST && isNum((V)fn.ins[a].k)) l.push_back(fn.konst(box((double)(float)num((V)fn.ins[a].k))));
+      else l.push_back(add({.op = ir::F32R, .ty = ir::NUM, .a = guardNum(a)}));
+    }
+    wr(0, vecMake(l)), F->depth = base;
+    afterCall();
+    return true;
+  }
+  // v.x, v.zy where tier 1's cache never held a class (an f32s doesn't fill it): checked to be an f32s that has them
+  // (a failure resumes pass 2 here), and read straight
+  bool vecRead(int64_t sym) {
+    std::vector<int> at = swizzle(sym, 4);
+    if (at.empty()) return false;
+    int o = rd(0), need = *std::max_element(at.begin(), at.end()) + 1;
+    fn.line = line();
+    guard({.sub = ir::C_VEC, .flags = 1, .a = o, .k = need});
+    std::vector<int> l;
+    for (int i : at) l.push_back(add({.op = ir::VECLANE, .ty = ir::NUM, .a = o, .k = i}));
+    return wr(0, l.size() == 1 ? l[0] : vecMake(l)), true;
+  }
+  static std::vector<int> swizzle(int64_t sym, int w) {  // the numbers v.x, v.zy names, of an f32s of w (none: not one)
+    const std::string& nm = symName((int)sym);
+    std::vector<int> at;
+    if (nm.empty() || nm.size() > 4) return at;
+    for (const char* set : {"xyzw", "rgba"}) {
+      at.clear();
+      for (char c : nm) {
+        const char* p = c ? strchr(set, c) : nullptr;
+        if (!p || p - set >= w) break;
+        at.push_back(int(p - set));
+      }
+      if (at.size() == nm.size()) return at;
+    }
+    return {};
+  }
+  bool vecField(int64_t sym) {  // v.x, v.zy of a VECMAKE whose numbers are its fields: those numbers
+    int o = fn.R(rd(0)), w = freshVec(o);
+    std::vector<int> at = w ? swizzle(sym, w) : std::vector<int>{}, l;
+    if (at.empty()) return false;
+    for (int i : at) l.push_back(fn.ins[o].args[i]);
+    return wr(0, l.size() == 1 ? l[0] : vecMake(l)), true;
+  }
   void neg(bool num) {
     tick();
     int a = rd(0);
@@ -343,7 +476,8 @@ struct Gen : CState {
     int a = fn.read(hv(h)), b = lit1();
     if (lnum) a = provenNum(a);
     if (rnum) b = provenNum(b);
-    if (specOk(op)) a = lnum ? a : guardNum(a), b = rnum ? b : guardNum(b), lnum = rnum = true;
+    if (int r = vecOp(op, a, b, lnum, rnum)) return fn.write(hv(h), r);
+    if (specOk(op)) a = lnum ? a : guardNum(a, 0), b = rnum ? b : guardNum(b, 1), lnum = rnum = true;
     if (lnum && rnum) return fn.write(hv(h), add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)op, .a = a, .b = b}));
     fn.write(hv(h), add({.op = ir::BIN, .sub = (uint8_t)op, .flags = uint8_t(lnum | rnum << 1), .a = a, .b = b}));
   }
@@ -431,7 +565,7 @@ struct Gen : CState {
     // head reached only from its own back-edge, a cycle SSA's reads would go round for ever)
     if (pass == 1 && (speculate || unspec)) entryFails[seq - 1].push_back(fn.branch({.sub = ir::C_ENTRY}));
     lp.top = fn.label(std::array<int, 0>{}, false);
-    loopNest++;
+    loopNest++, loopsBegun++;  // (an f32s made before the loop may have changed when it comes round)
     if (lp.ord >= 0) loopDepth[lp.ord] = F->depth;
   }
   void loopExit(Loop& lp, Cond& c) { for (int j : c) lp.exit.push_back(j); }
@@ -578,12 +712,15 @@ struct Gen : CState {
   bool specStores = false;
   int specStoreAt = -1;  // the tick after the last store made straight to a slot (no invariants: see invPendingBegin)
   static constexpr int FIELDV = 991;  // the variable a polymorphic read's ways meet in
+  bool fieldNever = false;  // (fieldCache: tier 1's cache at this site never held anything, as for an f32s)
   std::vector<IC> fieldCache(int64_t sym, bool set) {
     size_t n = fieldN++;
+    fieldNever = false;
     if (pass != 1 || !speculate || !fieldFeedback || n >= fieldFeedback->size()) return {};
     const FieldSite& s = (*fieldFeedback)[n];
     if (s.sym != sym || s.set != set) return fieldFeedback = nullptr, std::vector<IC>{};  // (the parses differ: no more feedback)
     if (!s.ic) return {};
+    fieldNever = vm->ics[s.ic].key == ~0ull;
     auto usable = [&](const IC& c) {
       if ((c.key & (0xffff & ~((uint64_t)INST_OUT << 8))) != (uint64_t)K::Inst || (c.key >> 16 & 0xffff) == 0xffff) return false;  // (EMPTY: all ones; INST_OUT: either)
       return (uint32_t)c.val < 4096 && !(set && (c.val >> 33 & 1));  // bit 33: invariants to check
@@ -603,6 +740,8 @@ struct Gen : CState {
     fn.line = line();
     tick();
     std::vector<IC> cs = fieldCache(sym, set);
+    if (!set && pass == 1 && vecField(sym)) return;
+    if (!set && fieldNever && nativeVecs && vecRead(sym)) return;
     if (!cs.empty()) {
       auto fail = [&](ir::Ins b) { targets[seq - 1].push_back(fn.branch(b)); };
       int o = rd(0);

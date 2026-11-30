@@ -403,7 +403,7 @@ const std::string& symName(int);
 
 // ---- the VM block pinned in x28; JIT code reaches helpers and globals with one ldr ----
 enum Helper { H_POLL, H_STACK, H_BINOP, H_GETF, H_SETF, H_GETI, H_SETI, H_PREP, H_LIST, H_ITER, H_NUMCHK, H_UNDEF,
-              H_MAP, H_CLOSURE, H_STALE, H_ECHO, H_FFI, H_YIELD, H_HOT, H_THROW, H_CAPSET, H_TXUNWIND, H_TYPECHK, H_EFFECT, H_INVENTER, H_PRINTARGS, H_FORMAT, H_FUEL, H_BUDGET, H_OSR, H_FILL, H_STRESS, H_DEOPT, H_PROFIN, H_PROFOUT, H_PROFTO, NH };
+              H_MAP, H_CLOSURE, H_STALE, H_ECHO, H_FFI, H_YIELD, H_HOT, H_THROW, H_CAPSET, H_TXUNWIND, H_TYPECHK, H_EFFECT, H_INVENTER, H_PRINTARGS, H_FORMAT, H_FUEL, H_BUDGET, H_OSR, H_FILL, H_STRESS, H_DEOPT, H_PROFIN, H_PROFOUT, H_PROFTO, H_VEC2, H_VEC3, H_VEC4, NH };
 struct FormatSpec {
   static constexpr uint16_t noPrecision = UINT16_MAX, maxPrecision = 1000;
   enum { Sign = 1, Zero = 2, Group = 4 };
@@ -627,7 +627,7 @@ void tierElsewhere(void* tier, u32 numArgs);
 u32 tierUpFor(void* tier, u32 numArgs);
 extern bool verbose;
 extern bool noTier;  // no tier 2: no code compiled while the program runs (a Cloudflare Worker can't compile any)
-void tierDeopt(void* tier, uint64_t tick);  // optimized code resumed its generic copy at tick (compile.cpp)
+void tierDeopt(void* tier, uint64_t code, V v, V);  // optimized code resumed its generic copy at a tick, or a check of v failed (compile.cpp)
 void icPreset(int ic, uint64_t val);  // an inline cache's word (a hot counter's), in every isolate
 extern std::set<std::string> seedNames;  // fut --warm run.prof: the functions the profiled run took to tier 2
 std::string tierRecords();  // {"type":"tier","name"} for each function that went to tier 2 (a profile's)

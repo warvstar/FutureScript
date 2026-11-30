@@ -201,13 +201,175 @@ struct Passes {
   // alone (no number is ABSENT), its failure resuming at the read as the first check's did (the pure work runs again).
   static bool pure(const Ins& i) {
     switch (i.op) {
-      case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::NUMOF: case ir::GETSLOT:
+      case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::NUMOF: case ir::GETSLOT: case ir::F32R: case ir::VECLANE:
       case ir::SLOTS: case ir::ADDI: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::GLOAD: case ir::NOT: case ir::JMP: case ir::LISTBASE: case ir::LISTLEN:
       case ir::ELEM: return true;
       case ir::BIN: return i.flags == 3;
       case ir::BRANCH: return (i.sub != ir::C_CMP || i.flags == 3) && i.sub != ir::C_POLL && i.sub != ir::C_ENTRY && i.sub != ir::C_EPOCH;
       default: return false;
     }
+  }
+  static int swizzleOf(int sym, int w, int* at) {  // v.x, v.zy of an f32s of w: how many it names (at: which), or 0
+    const std::string& nm = symName(sym);
+    if (nm.empty() || nm.size() > 4) return 0;
+    for (const char* set : {"xyzw", "rgba"}) {
+      size_t k = 0;
+      for (; k < nm.size(); k++) {
+        const char* c = nm[k] ? strchr(set, nm[k]) : nullptr;
+        if (!c || c - set >= w) break;
+        at[k] = int(c - set);
+      }
+      if (k == nm.size()) return (int)k;
+    }
+    return 0;
+  }
+  // f32s that gen_ir.h made (VECMAKE), and phis of them (a loop's vector, carried round), that go nowhere that could
+  // change them: all that uses one reads its numbers (C_VEC, VECLANE, v.x, v.zy), is such a phi, or is cold. Their
+  // numbers are read straight, and such a phi becomes a phi of each number, made into an f32s only where it is used
+  // (sinkVecs: on cold ways).
+  void vecPhis() {
+    std::map<int, std::vector<int>> users;
+    for (auto& B : f.blocks)
+      for (int u : B.code) {
+        if (f.fwd[u] >= 0) continue;
+        Ins& i = f.ins[u];
+        auto note = [&](int x) { if (int r = R(x); r > 0 && (f.ins[r].op == ir::PHI || f.ins[r].op == ir::VECMAKE)) users[r].push_back(u); };
+        if (i.a >= 0) note(i.a);
+        if (i.b >= 0) note(i.b);
+        for (int x : i.args) note(x);
+      }
+    std::map<int, int> width;  // the candidates: hot phis of f32s, and VECMAKEs; each one's width
+    for (auto& B : f.blocks)
+      for (int v : B.code)
+        if (f.fwd[v] < 0 && !B.cold && (f.ins[v].op == ir::PHI || f.ins[v].op == ir::VECMAKE)) width[v] = f.ins[v].op == ir::VECMAKE ? (int)f.ins[v].k : 0;
+    for (bool again = true; again;) {  // (phis' widths from their operands, until none changes)
+      again = false;
+      for (auto& [v, w] : width) {
+        if (f.ins[v].op != ir::PHI) continue;
+        int got = w;
+        for (int x : f.ins[v].args) {
+          int r = R(x);
+          if (r == v) continue;
+          auto it = width.find(r);
+          int rw = it == width.end() ? -1 : it->second;
+          if (rw < 0 || (rw && got && rw != got)) { got = -1; break; }
+          if (rw) got = rw;
+        }
+        if (got != w) w = got, again = true;
+      }
+    }
+    auto reads = [&](const Ins& i, int v, int w) {  // reads v's numbers
+      int at[4];
+      return R(i.a) == v && (i.op == ir::VECLANE || (i.op == ir::BRANCH && i.sub == ir::C_VEC && i.k == w) ||
+                             (i.op == ir::FIELD && !i.sub && swizzleOf((int)i.k, w, at) > 0));
+    };
+    for (bool again = true; again;) {  // (those used otherwise go, and phis of them)
+      again = false;
+      for (auto it = width.begin(); it != width.end();) {
+        auto [v, w] = *it;
+        bool ok = w > 0;
+        if (ok && f.ins[v].op == ir::PHI)
+          for (int x : f.ins[v].args) ok = ok && (R(x) == v || width.count(R(x)));
+        for (int u : users[v]) {
+          const Ins& i = f.ins[u];
+          ok = ok && (f.blocks[i.block].cold || reads(i, v, w) || (i.op == ir::PHI && width.count(u)));
+        }
+        if (ok) { ++it; continue; }
+        it = width.erase(it), again = true;
+      }
+    }
+    std::map<int, std::vector<int>> lanes;  // each one's numbers: a VECMAKE's own, a phi's new phis
+    for (auto [v, w] : width) {
+      if (f.ins[v].op == ir::VECMAKE) { lanes[v] = f.ins[v].args; continue; }
+      for (int l = 0; l < w; l++) lanes[v].push_back(f.make({.op = ir::PHI, .ty = ir::NUM}, f.ins[v].block));
+    }
+    for (auto [v, w] : width) {
+      if (f.ins[v].op != ir::PHI) continue;
+      for (int l = 0; l < w; l++)
+        for (int x : f.ins[v].args) f.ins[lanes[v][l]].args.push_back(lanes[R(x)][l]);
+    }
+    auto vecmake = [&](int b, int before, const std::vector<int>& args) {  // a VECMAKE in b, before `before` (-1: the phis' end)
+      ir::Ins m{.op = ir::VECMAKE, .block = b, .k = (int64_t)args.size(), .args = args};
+      m.line = before >= 0 ? f.ins[before].line : f.line;
+      f.ins.push_back(m), f.fwd.push_back(-1);
+      int M = (int)f.ins.size() - 1;
+      auto& c = f.blocks[b].code;
+      auto pos = before >= 0 ? std::find(c.begin(), c.end(), before) : c.begin();
+      if (before < 0) while (pos != c.end() && f.ins[*pos].op == ir::PHI) ++pos;
+      c.insert(pos, M);
+      return M;
+    };
+    for (auto [v, w] : width) {
+      const std::vector<int>& L = lanes[v];
+      for (int u : users[v]) {
+        Ins& i = f.ins[u];
+        int at[4], n;
+        if (!reads(i, v, w)) continue;
+        if (i.op == ir::VECLANE) f.fwd[u] = L[i.k];
+        else if (i.op == ir::BRANCH) fold(i.block, 0);
+        else if ((n = swizzleOf((int)i.k, w, at)) == 1) f.fwd[u] = L[at[0]];
+        else {  // (v.zy: an f32s of those)
+          std::vector<int> s;
+          for (int j = 0; j < n; j++) s.push_back(L[at[j]]);
+          f.fwd[u] = vecmake(i.block, u, s);
+        }
+      }
+      if (f.ins[v].op == ir::PHI) f.line = f.ins[v].line, f.fwd[v] = vecmake(f.ins[v].block, -1, L);  // (made where it is used)
+    }
+  }
+  // A VECMAKE used only on cold ways (a check's failure carrying it into pass 2, its note) is made there instead, a
+  // copy on each: the way that runs makes no f32s.
+  void sinkVecs() {
+    std::map<int, std::vector<std::pair<int, int>>> uses;  // VECMAKE -> (user, operand: -1 a, -2 b, else args[i])
+    for (size_t b = 0; b < f.blocks.size(); b++)
+      for (int u : f.blocks[b].code) {
+        if (f.fwd[u] >= 0) continue;
+        auto note = [&](int x, int at) { if (int r = R(x); r > 0 && f.ins[r].op == ir::VECMAKE) uses[r].push_back({u, at}); };
+        ir::Ins& i = f.ins[u];
+        if (i.a >= 0) note(i.a, -1);
+        if (i.b >= 0) note(i.b, -2);
+        for (size_t j = 0; j < i.args.size(); j++) note(i.args[j], (int)j);
+      }
+    for (auto& [v, us] : uses) {
+      if (f.blocks[f.ins[v].block].cold) continue;
+      auto coldAt = [&](std::pair<int, int> u) {  // the block a copy goes in (-1: a warm use), splitting an edge into a phi
+        const ir::Ins& i = f.ins[u.first];
+        if (i.op != ir::PHI) return f.blocks[i.block].cold ? i.block : -1;
+        if (!f.blocks[i.block].cold) return -1;
+        return f.blocks[f.blocks[i.block].preds[u.second]].cold ? f.blocks[i.block].preds[u.second] : -2;
+      };
+      if (std::any_of(us.begin(), us.end(), [&](auto u) { return coldAt(u) == -1; })) continue;
+      std::map<int, int> copies;  // block -> the copy there
+      for (auto [user, at] : us) {
+        int b = coldAt({user, at});
+        if (b == -2) {  // (the edge from a warm block into a cold phi's: a block of its own)
+          int ph = f.ins[user].block, p = f.blocks[ph].preds[at];
+          b = f.newBlock(true, true), f.blocks[b].cold = f.blocks[b].generic = true;
+          f.blocks[b].preds = {p}, f.blocks[b].succ[0] = ph, f.blocks[ph].preds[at] = b;
+          for (int& s2 : f.blocks[p].succ) if (s2 == ph) { s2 = b; break; }
+          f.make({.op = ir::JMP}, b);
+          f.blocks[b].ended = true;
+        }
+        auto [it, fresh] = copies.try_emplace(b, 0);
+        if (fresh) {
+          ir::Ins c = f.ins[v];
+          c.line = f.ins[v].line, c.block = b;
+          f.ins.push_back(std::move(c)), f.fwd.push_back(-1);
+          it->second = (int)f.ins.size() - 1;
+          auto& code = f.blocks[b].code;  // (first, after the phis: v's block dominates b, so v's numbers are there)
+          size_t at0 = 0;
+          while (at0 < code.size() && f.ins[code[at0]].op == ir::PHI) at0++;
+          code.insert(code.begin() + at0, it->second);
+        }
+        ir::Ins& i = f.ins[user];
+        (at == -1 ? i.a : at == -2 ? i.b : i.args[at]) = it->second;
+      }
+    }
+  }
+  bool noting(int b) {  // a check's way out that notes what failed it (gen_ir.h guard), then jumps on
+    for (int v : f.blocks[b].code)
+      if (f.fwd[v] < 0 && f.ins[v].op != ir::CONST && f.ins[v].op != ir::JMP && !(f.ins[v].op == ir::HELPER && f.ins[v].sub == H_DEOPT)) return false;
+    return f.blocks[b].succ[1] < 0 && f.blocks[b].succ[0] >= 0;
   }
   bool mergeChecks() {
     bool changed = false;
@@ -225,20 +387,21 @@ struct Passes {
         if (pt.op == ir::BRANCH && pt.sub == ir::C_NEBITS && R(pt.a) == v && pt.k == (int64_t)ABSENT && f.blocks[p].succ[0] == cur) { A = p; break; }
         cur = p;
       }
-      int ta = A >= 0 ? f.blocks[A].succ[1] : -1, tn = f.blocks[b].succ[1];
+      int ta = A >= 0 ? f.blocks[A].succ[1] : -1, tn = f.blocks[b].succ[1], from = b;
+      if (tn >= 0 && noting(tn) && f.blocks[tn].preds.size() == 1) from = tn, tn = f.blocks[tn].succ[0];  // (it notes first, then goes on to ta)
       if (ta < 0 || tn < 0 || ta == tn || ta == b) continue;
       auto& np = f.blocks[tn].preds;
-      int in = int(std::find(np.begin(), np.end(), b) - np.begin());
+      int in = int(std::find(np.begin(), np.end(), from) - np.begin());
       if (in == (int)np.size()) continue;
       np.erase(np.begin() + in);
       for (int u : f.blocks[tn].code)
         if (f.ins[u].op == ir::PHI && in < (int)f.ins[u].args.size()) f.ins[u].args.erase(f.ins[u].args.begin() + in);
       auto& ap = f.blocks[ta].preds;
       int ia = int(std::find(ap.begin(), ap.end(), A) - ap.begin());
-      ap.push_back(b);
+      ap.push_back(from);
       for (int u : f.blocks[ta].code)
         if (f.ins[u].op == ir::PHI && ia < (int)f.ins[u].args.size()) f.ins[u].args.push_back(f.ins[u].args[ia]);
-      f.blocks[b].succ[1] = ta;
+      f.blocks[from].succ[from == b ? 1 : 0] = ta;
       fold(A, 0), changed = true;
     }
     return changed;
@@ -338,9 +501,19 @@ struct Passes {
         f.blocks[n].cold = f.blocks[n].generic = false, f.cur = n, f.line = g.line;
         f.add({.op = ir::BRANCH, .sub = g.sub, .flags = g.flags, .a = g.a, .b = g.b, .k = g.k});
         between(n), f.blocks[n].succ[1] = L.T;
+        int into = n;  // (the way to L.T: the check's, or a note like the one in the loop: gen_ir.h guard)
+        if (int fs = f.blocks[b].succ[1]; noting(fs)) {
+          Ins h{};
+          for (int v : f.blocks[fs].code) if (f.fwd[v] < 0 && f.ins[v].op == ir::HELPER) h = f.ins[v];
+          int m = f.newBlock(true, true);
+          f.blocks[m].cold = f.blocks[m].generic = true, f.cur = m, f.line = g.line;
+          int t = f.add({.op = ir::CONST, .k = f.ins[R(h.args[0])].k}), c = f.add({.op = ir::CONST, .k = f.ins[R(h.args[1])].k});
+          f.add({.op = ir::HELPER, .sub = H_DEOPT, .args = {t, c, g.a, f.konst(NIL)}}), f.add({.op = ir::JMP});
+          f.blocks[n].succ[1] = m, f.blocks[m].preds = {n}, f.blocks[m].succ[0] = L.T, into = m;
+        }
         auto& tp = f.blocks[L.T].preds;
         int ie = int(std::find(tp.begin(), tp.end(), (int)e) - tp.begin());
-        tp.push_back(n);
+        tp.push_back(into);
         for (int u : f.blocks[L.T].code)
           if (f.ins[u].op == ir::PHI && ie < (int)f.ins[u].args.size()) f.ins[u].args.push_back(f.ins[u].args[ie]);
         any = true, grew = true;
@@ -962,7 +1135,7 @@ struct Passes {
           Ins& i = f.ins[v];
           switch (i.op) {
             case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::NOT:
-            case ir::JMP: case ir::RET: break;
+            case ir::F32R: case ir::JMP: case ir::RET: break;
             case ir::NUMOF: ok = ok && (i.flags & 1); break;  // (proven: no check, no way out)
             case ir::BIN: ok = ok && i.flags == 3; break;
             case ir::BRANCH: ok = ok && ((i.sub == ir::C_CMP && i.flags == 3) || i.sub == ir::C_ICMP); break;
@@ -982,7 +1155,7 @@ struct Passes {
         case ir::UNDEF: case ir::CONST: case ir::PARAM: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::NOT:
         case ir::ADDI: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::GLOAD: case ir::GSTORE: case ir::NUMOF: case ir::VMLOAD:
         case ir::SLOTS: case ir::GETSLOT: case ir::SETSLOT: case ir::LISTBASE: case ir::LISTLEN: case ir::LISTEND: case ir::ELEM:
-        case ir::SETELEM: case ir::TSTORE: case ir::TLOAD: case ir::JMP: case ir::RET: return false;
+        case ir::SETELEM: case ir::TSTORE: case ir::TLOAD: case ir::F32R: case ir::VECLANE: case ir::VECMAKE: case ir::JMP: case ir::RET: return false;
         case ir::BIN: return i.flags != 3;
         case ir::BRANCH: return i.sub == ir::C_CMP && i.flags != 3;
         default: return true;
@@ -1263,7 +1436,7 @@ struct Passes {
       if (g.op != ir::BRANCH || fl < 0 || t < 0 || t == fl || !f.blocks[fl].generic || f.blocks[t].generic) continue;
       switch (g.sub) {
         case ir::C_ISNUM: case ir::C_NEBITS: case ir::C_HDR: case ir::C_NOTXN: case ir::C_KIND: case ir::C_INBOUNDS:
-        case ir::C_ENTRY: case ir::C_POLL: case ir::C_EPOCH: case ir::C_BOOL: case ir::C_WHOLE: case ir::C_ICMP: break;
+        case ir::C_ENTRY: case ir::C_POLL: case ir::C_EPOCH: case ir::C_BOOL: case ir::C_WHOLE: case ir::C_ICMP: case ir::C_VEC: break;
         default: continue;
       }
       int line = g.line;
@@ -1317,7 +1490,7 @@ struct Passes {
     }
     for (size_t v = 0; v < f.ins.size(); v++) {
       Ins& i = f.ins[v];
-      if (i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::PHI || i.op == ir::NUMOF || i.op == ir::FOFI || (i.op == ir::LISTLEN && !(i.sub & 4))) ty[v] = ir::NUM;
+      if (i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::F32R || i.op == ir::VECLANE || i.op == ir::PHI || i.op == ir::NUMOF || i.op == ir::FOFI || (i.op == ir::LISTLEN && !(i.sub & 4))) ty[v] = ir::NUM;
       else if (i.op == ir::CONST || i.op == ir::OSRLOAD) ty[v] = i.ty;
       else if (i.op == ir::GETSLOT && slotNum.count((int)v)) ty[v] = ir::NUM;
       else if (i.op == ir::PARAM) ty[v] = std::find(f.guard.begin(), f.guard.end(), (u32)i.k) != f.guard.end() ? ir::NUM : ir::ANY;
@@ -1367,7 +1540,7 @@ struct Passes {
           Ins& t = f.ins[f.blocks[b].code.back()];
           if (t.op == ir::BRANCH && t.sub == ir::C_EPOCH && !(t.flags & 1)) fold((int)b, 0);
         }
-    sameConsts(), resolve(), reach(), prune(), speculated();
+    sameConsts(), resolve(), reach(), prune(), vecPhis(), resolve(), sinkVecs(), speculated();
     for (int round = 0; round < 4 && !::optSwitch("FUT_OPT_NOHOIST"); round++) {
       bool g = hoistGuards();
       if (g) speculated();

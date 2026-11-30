@@ -14,7 +14,7 @@ void tierUp(void*, u32) { fputs("fut-run: tier 2 needs the compiler\n", stderr),
 void tierUpSampled(void*) {}
 std::string tierRecords() { return ""; }  // (no tier 2 here)
 unsigned tierCalls() { return 0; }
-void tierDeopt(void*, uint64_t) {}  // (no optimized code runs without the compiler)
+void tierDeopt(void*, uint64_t, V, V) {}  // (no optimized code runs without the compiler)
 u32* tierOSR(void*, int) { return nullptr; }
 void traceLookup(int64_t, int) {}
 void traceImpure() {}

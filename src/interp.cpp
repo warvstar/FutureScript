@@ -120,7 +120,7 @@ template <class R, class... P, size_t... N> L invoke(u32 slot, const L* a, std::
 template <class R, class... P> L call(u32 slot, const L* a) { return invoke<R, P...>(slot, a, std::index_sequence_for<P...>{}); }
 struct Sig { const char* s; L (*f)(u32, const L*); };
 const Sig sigs[] = {
-    {":", call<void>}, {"i:", call<void, I>}, {"l:", call<void, L>}, {"li:", call<void, L, I>}, {"il:", call<void, I, L>}, {"iii:", call<void, I, I, I>},
+    {":", call<void>}, {"i:", call<void, I>}, {"l:", call<void, L>}, {"li:", call<void, L, I>}, {"il:", call<void, I, L>}, {"iii:", call<void, I, I, I>}, {"illl:", call<void, I, L, L, L>},
     {"i:l", call<L, I>}, {":l", call<L>}, {"l:l", call<L, L>}, {"ll:l", call<L, L, L>}, {"il:l", call<L, I, L>}, {"li:l", call<L, L, I>},
     {"ii:l", call<L, I, I>}, {"lll:l", call<L, L, L, L>}, {"llll:l", call<L, L, L, L, L>}, {"lli:l", call<L, L, L, I>}, {"lil:l", call<L, L, I, L>},
     {"llli:l", call<L, L, L, L, I>}, {"illli:i", call<I, I, L, L, L, I>}, {"ii:i", call<I, I, I>}, {"iillll:l", call<L, I, I, L, L, L, L>},

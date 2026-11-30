@@ -1169,6 +1169,9 @@ struct Compiler : Gen, Namespaces {
     int base = slot();
     gmem(0, g.slot), st(0, base);
     int n = exprList(')');
+#if FUT_OPT_TU
+    if (n == size && vecMake(base, n)) return;  // (the optimizing tier: an f32s it need not make)
+#endif
     if (n == size % 10) return callWindow(base, n, 0, false);
     collect(base + 1, n, H_LIST), st(0, slot());
     imm(0, box((double)size)), st(0, slot());
@@ -5378,15 +5381,41 @@ u32 tierUpFor(void* p, u32 numArgs) {
 #if !__wasm__
 // Optimized code resumed its generic copy at `tick` (gen_ir.h tick: each failing check's way in). A tick that fails
 // DEOPTS times retires the code (and t's OSR code), which is compiled again now, with nothing speculated at that tick
-// (Tier::noSpec): up to RECOMPILES times, then the code stays as it is. A call under way goes on in the code it began in.
-void tierDeopt(void* p, uint64_t tick) {
+// (Tier::noSpec), or where its operands were vectors, with them taken apart (Tier::shapes, gen_ir.h vecOp): up to
+// RECOMPILES times, then the code stays as it is. A call under way goes on in the code it began in.
+static uint8_t shapeOf(V v) {
+  if (isNum(v)) return 1;
+  if (!is(v, K::Buf)) return 15;
+  Buf* b = as<Buf>(v);
+  return b->et == 'f' && !b->gone && b->n >= 2 && b->n <= 4 ? (uint8_t)b->n : 15;
+}
+// code: the tick, and (bits 32..) 1 + which operand of the operation there failed its check, v (gen_ir.h guard): that
+// check's way notes v's shape and counts the failure at the tick, and the resume point's own count that follows is
+// skipped (it may be an earlier tick's: Passes::mergeChecks)
+static thread_local bool noted = false;
+void tierDeopt(void* p, uint64_t code, V v, V) {
   constexpr int DEOPTS = 4, RECOMPILES = 4;
+  int tick = (int)(uint32_t)code, which = int(code >> 32) - 1;
+  constexpr int LEARNS = 16;  // (compiles again to take vectors apart where they were first seen: not counted)
+  if (which < 0 && std::exchange(noted, false)) return;
   {
     Locked code(codeMu);
     Tier& t = *(Tier*)p;
-    if (++t.fails[(int)tick] != DEOPTS || t.recompiles >= RECOMPILES) return;
-    t.noSpec.insert((int)tick), t.recompiles++, t.fails.clear();
-    if (verbose) fprintf(stderr, "[fut] opt: %s deopts at %d: compiled again\n", t.name.c_str(), (int)tick);
+    if (which >= 0) {  // (a nibble each: 0 nothing noted, 1 a number, 2..4 an f32s of that many, 15 anything else or mixed)
+      noted = true;
+      uint8_t& sh = t.shapes[tick];
+      int was = sh >> (4 * which) & 15, now = shapeOf(v);
+      if (was != now) sh = uint8_t((sh & ~(15 << (4 * which))) | (was ? 15 : now) << (4 * which));
+    }
+    auto sh = t.shapes.find(tick);
+    uint8_t now = sh == t.shapes.end() ? 0 : sh->second;
+    auto vec = [](uint8_t s) { return (s & 15) - 2u < 3 || (s >> 4) - 2u < 3; };
+    bool learns = vec(now) && !t.noSpec.count(tick) && t.learned < LEARNS;
+    if (++t.fails[tick] != DEOPTS || (t.recompiles >= RECOMPILES && !learns)) return;
+    // (its checks failed again: nothing taken apart there either, unless the operands' shapes changed since)
+    if (!t.noSpec.insert(tick).second && t.shapesSeen[tick] == now) t.vecBad.insert(tick);
+    t.shapesSeen[tick] = now, (learns ? t.learned : t.recompiles)++, t.fails.clear();
+    if (verbose) fprintf(stderr, "[fut] opt: %s deopts at %d: compiled again\n", t.name.c_str(), tick);
     for (auto [l, c] : t.osr) if (c) jitRetire(c);
     t.osr.clear();
     if (!t.fast) return;

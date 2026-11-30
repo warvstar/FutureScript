@@ -25,6 +25,11 @@ using ir::Ins;
 constexpr u32 ldrdi(u32 t, u32 n, u32 off) { return 0xfd400000 | (off / 8) << 10 | n << 5 | t; }  // ldr d, [n, #off]
 constexpr u32 strdi(u32 t, u32 n, u32 off) { return 0xfd000000 | (off / 8) << 10 | n << 5 | t; }
 constexpr u32 fsqrt(u32 d, u32 n) { return 0x1e61c000 | n << 5 | d; }
+constexpr u32 ldrsi(u32 t, u32 n, u32 off) { return 0xbd400000 | (off / 4) << 10 | n << 5 | t; }  // ldr s, [n, #off]
+constexpr u32 ldrhi(u32 t, u32 n, u32 off) { return 0x79400000 | (off / 2) << 10 | n << 5 | t; }  // ldrh w, [n, #off]
+constexpr u32 fcvtds(u32 d, u32 n) { return 0x1e22c000 | n << 5 | d; }  // d = (double) s
+constexpr u32 fcvtsd(u32 d, u32 n) { return 0x1e624000 | n << 5 | d; }  // s = (float) d, to nearest
+static_assert(offsetof(Buf, gone) == offsetof(Buf, et) + 1 && offsetof(Buf, et) % 2 == 0);
 constexpr u32 CC[] = {EQ, NE, MI, LS, GT, GE};  // O_EQ..O_GE after fcmp (false when unordered), as gen_a64.h
 inline int fimm8(double v) {
   uint64_t b = std::bit_cast<uint64_t>(v), e = b >> 52 & 0x7ff;
@@ -640,6 +645,24 @@ struct Lower : Passes {
         call(i.sub), restoreLive(live);
         return putX(v, 0);
       }
+      case ir::VECLANE: {  // (a's check, C_VEC, dominates)
+        if (dead) return;
+        u32 a = getX(i.a, 9), d = dstD(v);
+        E(andaddr(9, a)), E(ldr(9, 9, offsetof(Buf, p))), E(ldrsi(d, 9, 4 * (u32)i.k)), E(fcvtds(d, d)), putD(v, d);
+        return;
+      }
+      case ir::F32R: {
+        if (dead) return;
+        u32 a = getD(i.a, 16), d = dstD(v);
+        E(fcvtsd(d, a)), E(fcvtds(d, d)), putD(v, d);
+        return;
+      }
+      case ir::VECMAKE: {  // vec2f..vec4f of the numbers (n_vec2..: they're f32s already), the helper saving what's live
+        if (dead) return;
+        auto live = saveLive();
+        args(i.args), call(H_VEC2 + (int)i.k - 2), restoreLive(live);
+        return putX(v, 0);
+      }
       case ir::NUMOF: {
         if (dead) return;
         u32 d = dstD(v), a = getD(i.a, d);
@@ -1131,6 +1154,14 @@ struct Lower : Passes {
         E(i.flags & 1 ? ldrh(10, 9) : ldrb(10, 9)), E(cmpwi(10, (u32)i.k)), cc = EQ;
         break;
       }
+      case ir::C_VEC: {  // an object, a buffer, of f32s (et 'f'), not gone, of k
+        u32 a = getX(i.a, 12);
+        E(mvn(9, a)), E(tstptr(9)), branchTo(bcond(NE), fl), E(andaddr(9, a));
+        E(ldrb(10, 9)), E(cmpwi(10, (u32)K::Buf)), branchTo(bcond(NE), fl);
+        E(ldrhi(10, 9, offsetof(Buf, et))), E(cmpwi(10, 'f')), branchTo(bcond(NE), fl);
+        E(ldr(10, 9, offsetof(Buf, n))), E(cmpi(10, (u32)i.k)), cc = i.flags & 1 ? HS : EQ;
+        break;
+      }
       case ir::C_INBOUNDS: {
         if (i.flags & 1) { u32 x = getX(i.a, 9), n = getX(i.b, 10); E(cmp(x, n)), cc = LO; break; }  // (unsigned: no negatives)
         u32 x = getD(i.a, 16), n = getD(i.b, 17);
@@ -1265,7 +1296,7 @@ struct Lower : Passes {
 
   void dump() {
     static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "bin", "neg", "not", "addi", "iadd", "intof", "fofi", "gload", "gstore", "call", "helper", "poll",
-                                  "field", "index", "callw", "construct", "listpush", "listend", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "trybegin", "tryend", "tstore", "tload", "caught", "fuel", "capload", "capstore", "effin", "inventer", "invleave", "reenter", "jmp", "branch", "ret"};
+                                  "field", "index", "callw", "construct", "listpush", "listend", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "trybegin", "tryend", "tstore", "tload", "caught", "fuel", "capload", "capstore", "effin", "inventer", "invleave", "reenter", "veclane", "f32r", "vecmake", "jmp", "branch", "ret"};
     for (int b : order) {
       fprintf(stderr, "b%d [%d..%d] preds", b, bstart[b], bend[b]);
       for (int p : f.blocks[b].preds) fprintf(stderr, " b%d", p);

@@ -33,7 +33,11 @@ struct Tier { std::string name, text, file; int line = 0, cls = -1, sym = -1; bo
              std::vector<std::pair<int, LV>> caps; std::vector<Fun::Local> capLocals;
              // deopt feedback (natively): failures resuming the generic copy at each tick (tierDeopt); the ticks the
              // next compile speculates nothing at; recompiles so far; the arguments it was compiled for
-             std::map<int, int> fails; std::set<int> noSpec; int recompiles = 0; u32 spec = 0; };
+             std::map<int, int> fails; std::set<int> noSpec; int recompiles = 0; u32 spec = 0;
+             // what an operation's operands were where their checks failed, by tick (a nibble each, a's low: see
+             // tierDeopt), so the next compile takes vectors apart there (gen_ir.h vecOp); the shapes when the tick
+             // was last compiled again; and the ticks where taking them apart failed too
+             std::map<int, uint8_t> shapes, shapesSeen; std::set<int> vecBad; int learned = 0; };
 void seedHot(Tier* t, const std::string& key);  // a hot counter starting nearly hot: t was in tier 2 before, or fut --warm's profile saw it there
 bool optTierUp(Tier& t, u32 numArgs);  // opt.cpp: the optimizing tier (unless FUT_OPT=0; wasm: optWasm)
 u32* optOSR(Tier& t, int loop);        // opt.cpp: t optimized, entered at loop `loop` from a tier-1 frame (or nullptr)

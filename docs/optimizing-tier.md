@@ -458,6 +458,21 @@ A guard that fails rebuilds tier 1's state at that operation and continues in ti
   redundant phi SCCs) makes them that value. Not on wasm, whose lowering would emit the re-entered loop again in its
   dispatcher.
 
+- **Vectors taken apart.** Natively, a check of an arithmetic operand that fails first notes what the operand was
+  (`gen_ir.h guard`: a number, an f32s of 2 to 4, or anything else; `Tier::shapes`), counted at that operation's
+  tick even where `mergeChecks` or a hoisted copy of the check resumes at an earlier one. A recompile where vec2f to
+  vec4f were seen works on their numbers: an operand checked to be such an f32s (`C_VEC`) gives its numbers
+  (`VECLANE`), each result is rounded to an f32 (`F32R`) as `elementwise` stores it, and `vec2f(x, y)`..`vec4f` of
+  numbers are their numbers too. The f32s (`VECMAKE`) is made only where something keeps it: `v.x` and `v.zy` of one
+  nothing else has yet read its numbers (`freshVec`), `Passes::vecPhis` takes phis of them apart (a loop's vector,
+  carried round) and reads the numbers of those that go nowhere that could change them, and `Passes::sinkVecs` makes
+  one used only on cold ways (a failure carrying it into pass 2) there. A field read `v.x` whose tier-1 cache never
+  held a class is checked to be an f32s that has it (`C_VEC` flags 1) and read straight. Learning a vector at a tick
+  doesn't count against the 4 recompiles (up to 16 more); if its checks fail 4 times again with the same shapes, the
+  tick goes generic (`Tier::vecBad`). A class's `a*x + b*y + o` test on vec4f fields: 595 to 19 ms for 2M calls, no
+  f32s made; rpghero's `Frustum.intersectsBox`: 804 to 33 ns a call (`tests/opt_vec.fut`). Not on wasm yet (no
+  deopt feedback there).
+
 Precise deoptimization at the failing operation means nothing runs twice. Effects that happened before the guard
 stay done, and tier 1 carries on from the exact operation.
 

@@ -1680,6 +1680,7 @@ void rtInit() {
                  (void*)rt_map, (void*)rt_closure, (void*)rt_stale, (void*)rt_echo, nullptr, (void*)rt_yield, nullptr, (void*)rt_throw};
   h[H_PRINTARGS] = (void*)rt_printArgs;
   h[H_FILL] = (void*)rt_fill, h[H_STRESS] = (void*)rt_stress;
+  h[H_VEC2] = (void*)n_vec2, h[H_VEC3] = (void*)n_vec3, h[H_VEC4] = (void*)n_vec4;  // (the optimizing tier's VECMAKE)
   memcpy(vm->helpers, h, sizeof h);  // H_FFI and H_HOT: platformInit
   vm->helpers[H_FORMAT] = (void*)rt_format;
   profileInit();

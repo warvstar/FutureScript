@@ -85,6 +85,11 @@ enum Op : uint8_t {
   REENTER,    // wasm, at a back-edge of loop k2 (Loop::ord) of tier k: now and then, the code compiled to be entered at
               // that loop's top (OSR), given args, the frame slots' values as tier 1 keeps them: so that code V8
               // compiled again (optimized) is entered while this call goes on (lower_wasm.h)
+  // vectors (vec2f..vec4f: f32s of 2 to 4) taken apart into their numbers, where the deopt feedback saw them
+  // (gen_ir.h vecOp): no f32s is made unless one escapes
+  VECLANE,    // number k of f32s a (a C_VEC branch dominating it checked a), as a double
+  F32R,       // number a rounded to the nearest f32 (as storing it in an f32s does)
+  VECMAKE,    // an f32s of args (numbers, each an f32 already): k of them; pure, made only if something uses it
   JMP,     // succ[0]
   BRANCH,  // sub: Cond; true: succ[0], false: succ[1]
   RET,     // a
@@ -110,6 +115,7 @@ enum Cond : uint8_t {
   C_ORDERED, // none of args (numbers' bits, slot reads: types()) is a NaN: checks of each, made at once (Passes::
              // batchChecks); the false edge goes to them, one by one
   C_ICMP,    // k: O_EQ..O_GE; a, b raw integers (a loop counter's copy and its bound: Passes::intIndices)
+  C_VEC,     // a is a live f32s of k numbers (flags 1: of k or more)
 };
 struct Ins {
   Op op;
