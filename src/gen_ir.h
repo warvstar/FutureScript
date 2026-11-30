@@ -24,11 +24,10 @@ struct Gen : CState {
   std::vector<InlineSite> inlSites;      // every one this pass, for stack traces (Code::inl)
   std::vector<std::string> inlinedNames; // the functions inlined (a reload of one retires this code)
   int line() const { return (pinLine ? pinLine : prev.line) | (inls.empty() ? 0 : inls.back().tag); }
-  bool canInline(const std::string& nm) const {
+  bool canInline(const std::string&) const {
     static const bool off = ::optSwitch("FUT_OPT_NOINLINE");
     if (off || pass != 1 || generic || !(inls.empty() ? speculate : inls.front().speculate) || inls.size() >= 2) return false;
-    for (auto& i : inls) if (i.name == nm) return false;  // (a function inlines itself at most once)
-    return true;
+    return true;  // (a recursive function too: inlined in itself twice deep, it makes a quarter of the calls)
   }
   std::vector<int> inlineArgs(int base, int n) {  // as callDirect passes them: slots base.., the last in x0
     std::vector<int> a;

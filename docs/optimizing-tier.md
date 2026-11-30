@@ -37,8 +37,8 @@ What exists:
   invariant"). A function with a contract isn't inlined.
 - **Inlining.** A direct call to a function tier 1 marked inlinable (no loops, lambdas, declared effects,
   initializer or class; nothing that suspends or opens a transaction; under 600 characters of text) is parsed in
-  place (`Gen::inlineBegin`, `Compiler::inlineCall`), at most two levels deep and each function at most once in the
-  chain. The callee's locations are its own SSA variables, x0..x2 included (`Func::varOff`, `INL_VARS` apart); its
+  place (`Gen::inlineBegin`, `Compiler::inlineCall`), at most two levels deep (a recursive function too: in itself twice deep, fib makes a quarter of
+  the calls; wasm 11.0 to 8.4 ms, 1.11x C, native 0.89x). The callee's locations are its own SSA variables, x0..x2 included (`Func::varOff`, `INL_VARS` apart); its
   arguments are the values the call would pass; its returns join at one block, where its declared result type is
   checked as the call's would be. Inlined code places no ticks of its own, but it speculates from the callee's own
   tier-1 feedback until its first side effect (a store, a call: `Gen::effect`): a guard there resumes pass 2 at a
