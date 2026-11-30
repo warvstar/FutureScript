@@ -240,3 +240,42 @@ test "meshlets: culled by a compute fn on the CPU, only those wholly out of view
     expect ok && out > (cones == 1 ? m.count / 3 : 1) && o.draw[1] == 1
   }
 }
+
+test "meshlets: made quickly in the order given, a meshlet ending at its limits or where the triangles turn" {
+  // a grid's quads, then a wall's (facing +x), then the grid again: in order, never mixed across the turns
+  var g = grid(12, 12)
+  var pos = []
+  for x in g.positions { pos.push(x) }
+  var base = pos.len() / 3
+  for y in 0..3 {
+    for z in 0..3 {
+      for k in [0, y, z, 0, y, z + 1, 0, y + 1, z + 1, 0, y + 1, z] { pos.push(k) }
+    }
+  }
+  var idx = []
+  for i in g.indices { idx.push(i) }
+  var wall = idx.len() / 3
+  for q in 0..9 {
+    var a = base + 4 * q
+    for k in [a, a + 2, a + 1, a, a + 3, a + 2] { idx.push(k) }
+  }
+  for i in g.indices { idx.push(i) }
+  var d = {positions: f32s(pos), indices: u32s(idx)}
+  var m = mesh.meshlets({positions: d.positions, indices: d.indices, maxVertices: 64, maxTriangles: 40, prefer: "build"})
+  var n = idx.len() / 3
+  var inOrder = true
+  for i in 0..n { if m.source[i] != i { inOrder = false } }
+  expect whole(d, m) && held(m) && inOrder
+  // each meshlet one way: its cone flat (cutoff 0, near enough) and the wall's 18 triangles in meshlets of their own
+  var flat = true
+  var walls = 0
+  for i in 0..m.count {
+    if m.bounds[16 * i + 7] > 0.001 { flat = false }
+    if m.bounds[16 * i + 4] < -0.9 || m.bounds[16 * i + 4] > 0.9 {
+      walls += m.meshlets[4 * i + 3]
+      if m.meshlets[4 * i + 1] < wall || m.meshlets[4 * i + 1] + m.meshlets[4 * i + 3] > wall + 18 { flat = false }
+    }
+  }
+  expect flat && walls == 18
+  expect err(fn() { mesh.meshlets({positions: f32s(9), prefer: "fast"}) }).has("prefer is \"cull\" or \"build\", not fast")
+}

@@ -1,4 +1,4 @@
-// The public interface of package mesh 0.2.0 (mesh.fut), written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of package mesh 0.3.0 (mesh.fut), written by `fut api`. `fut test` fails while it is out of date.
 
 // whether every triangle of meshlet i faces away from eye (its corners clockwise seen from there), by its cone: never
 // true of a meshlet whose normals spread past a half sphere
@@ -37,7 +37,9 @@ pub type Meshlets = {meshlets: storage<list<u32>>, vertices: storage<list<u32>>,
 
 // meshlets({positions: f32s (x, y, z each), indices: u32s (3 a triangle; left out: the positions' own order),
 // maxVertices: 64 (3..256), maxTriangles: 124 (1..256), coneWeight: 0.25 (0..1: how much tighter cones, for culling
-// meshlets facing away, count against smaller spheres)}): the mesh's triangles in meshlets, {kind: "meshlets", count,
+// meshlets facing away, count against smaller spheres), prefer: "cull" (meshlets grown by nearness: the default) or
+// "build" (made quickly: the triangles in their order, a meshlet ending where they turn past 45 degrees from its
+// first's, for a mesher that makes them in order)}): the mesh's triangles in meshlets, {kind: "meshlets", count,
 // triangleCount, meshlets, vertices, triangles, bounds, source, positions, maxVertices, maxTriangles, serial}; each
 // triangle in one, its winding kept; a gpu fn's Meshlets group on the CPU as it is
 pub fn meshlets(d): map
