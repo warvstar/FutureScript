@@ -485,10 +485,12 @@ pub class Emitter {
   var needed: map = {}     // module path -> alias: imports convert mode adds for the types it writes
   var modAlias: map = {}   // module path -> the alias this module imports it as
   var stdUsed: map = {}    // convert mode: the std packages its rewrites call (lists, strings, math)
+  var typeMod: str = ""    // the module whose names the type being read uses (its own, or an imported type's)
   fn init(proj: Project, mod: Module, file: str) {
     self.proj = proj
     self.mod = mod
     self.file = file
+    self.typeMod = mod.path
   }
   fn fail(line: num, msg: str, code: str) { throw "{self.file}:{line}: {msg} [{code}]" }
   // Writes s. Its line breaks were counted where they were made (at, brk), so s's aren't counted again.
@@ -557,6 +559,8 @@ pub class Emitter {
     if n == nil { return nil }
     if n.k == "TObj" { return n.members }
     if n.k == "TScoped" { return self.objMembers(n.node) }
+    if n.k == "TZod" { return self.zodMembers(n) }
+    if n.k == "TRef" && self.zodOf(n) != nil { return self.objMembers(self.zodOf(n)) }
     if n.k == "TInter" {
       var all = []
       for x in n.types { var ms = self.objMembers(x) if ms == nil { return nil } for m in ms { all.push(m) } }
@@ -632,9 +636,24 @@ pub class Emitter {
       for m in ms { items.push({m: m, multi: false}) }
       return self.shapeText(items)
     }
-    if k == "TScoped" { return self.typeText(n.node, multi) }
+    if k == "TScoped" {
+      var save = [self.typesInScope, self.typeMod]
+      self.typesInScope = n.types
+      if n.has("mod") { self.typeMod = n.mod }
+      var t = self.typeText(n.node, multi)
+      self.typesInScope = save[0]
+      self.typeMod = save[1]
+      return t
+    }
+    if k == "TZod" {  // another schema: the type that names it, if there is one
+      var alias = self.zodAlias(n)
+      if alias != nil { return alias }
+      return self.typeText(self.zodNode(n), false)
+    }
     if k == "TRef" {
       var name = n.name
+      var zn = self.zodOf(n)
+      if zn != nil { return self.typeText(zn, multi) }
       var a0 = len(n.args) > 0 ? self.typeText(n.args[0], false) : "any"
       if name == "Array" || name == "ReadonlyArray" { return a0 == "any" ? "list" : "list<" + a0 + ">" }
       if name == "Record" { var v = len(n.args) > 1 ? self.typeText(n.args[1], false) : "any" return v == "any" ? "map" : "map<str, " + v + ">" }
@@ -654,6 +673,164 @@ pub class Emitter {
       return "any"
     }
     return "any"
+  }
+  // ---- zod schemas as types: z.infer<typeof X> (z.output, z.input) is the type X checks for
+  // The TS type node for z.infer<typeof X> (n), or nil if n isn't one or X isn't a schema we can read.
+  fn zodOf(n: map): any {
+    var name = n.name
+    var dot = name.find(".")
+    var last = dot >= 0 ? name.slice(dot + 1, name.len()) : name
+    if !(last == "infer" || last == "output" || last == "input" || last == "TypeOf") || len(n.args) != 1 || n.args[0].k != "TQuery" { return nil }
+    var q = n.args[0].name
+    if q.has(".") { return nil }
+    var found = self.schemaConst(q, self.typeMod, 0)
+    if found == nil { return nil }
+    return self.zodNode({k: "TZod", name: found.name, mod: found.mod, input: last == "input"})
+  }
+  // Where const name, as module path sees it, is declared: {name, mod, init}; nil if it isn't a const there.
+  fn schemaConst(name: str, path: str, depth: num): any {
+    if depth > 16 || !self.proj.modules.has(path) { return nil }
+    var m = self.proj.modules[path]
+    for st in m.tree.body {
+      var s = st.k == "Export" ? st.d : st
+      if s.k == "Var" { for d in s.decls { if d.target.k == "Ident" && d.target.name == name && d.init != nil { return {name: name, mod: path, init: d.init} } } }
+      if s.k == "Import" {
+        for sp in s.specs {
+          if sp.local != name { continue }
+          var p = resolveRel(self.proj, path, s.from)
+          if p == nil { return nil }
+          var o = origin(self.proj, self.proj.modules[p], sp.imported, 0)
+          return o == nil ? nil : self.schemaConst(o.name, o.path, depth + 1)
+        }
+      }
+    }
+    return nil
+  }
+  // The TS type node a TZod {name, mod, input} stands for (cached on it).
+  fn zodNode(z: map): map {
+    if z.has("node") { return z.node }
+    var c = self.schemaConst(z.name, z.mod, 0)
+    z.node = {k: "TKey", v: "any", line: 0}  // (while reading: a schema that contains itself)
+    if c != nil {
+      var r = self.zodTs(c.init, c.mod, z.input)
+      if r != nil { z.node = r.t }
+    }
+    return z.node
+  }
+  // The type alias that names schema z (type A = z.infer<typeof X>), as fut text here; nil if none.
+  fn zodAlias(z: map): any {
+    if z.input || !self.proj.modules.has(z.mod) { return nil }
+    var m = self.proj.modules[z.mod]
+    for k in m.types.keys() {
+      var t = m.types[k]
+      if t.k == "TRef" && len(t.args) == 1 && t.args[0].k == "TQuery" && t.args[0].name == z.name && (strings.endsWith(t.name, "infer") || strings.endsWith(t.name, "output")) {
+        if z.mod == self.mod.path { return self.typeName(k, m) }
+        return self.moduleAlias(z.mod) + "." + self.typeName(k, m)
+      }
+    }
+    return nil
+  }
+  // A zod schema expression (in module mod) as {t: a TS type node, opt: may it be left out}; nil if it isn't one.
+  // input: the type it accepts (a default makes a field optional) rather than what it gives back.
+  fn zodTs(e: map, mod: str, input: bool): any {
+    var l = e.line ?? 0
+    fn key(v: str): map { return {k: "TKey", v: v, line: l} }
+    if e.k == "Paren" { return self.zodTs(e.e, mod, input) }
+    if e.k == "Ident" {
+      var c = self.schemaConst(e.name, mod, 0)
+      if c == nil { return nil }
+      var inner = self.zodTs(c.init, c.mod, input)  // (for its optionality; the type is the named one)
+      return {t: {k: "TZod", name: c.name, mod: c.mod, input: input}, opt: inner != nil && inner.opt}
+    }
+    if e.k != "Call" || e.callee.k != "Member" { return nil }
+    var name = e.callee.name
+    var recv = e.callee.e
+    var args = e.args
+    if recv.k == "Ident" && recv.name == "z" {
+      if name == "string" || name == "url" || name == "email" || name == "uuid" || name == "cuid" || name == "iso" || name == "datetime" { return {t: key("string"), opt: false} }
+      if name == "number" || name == "int" { return {t: key("number"), opt: false} }
+      if name == "boolean" { return {t: key("boolean"), opt: false} }
+      if name == "any" || name == "unknown" || name == "custom" || name == "lazy" { return {t: key("any"), opt: true} }
+      if name == "null" { return {t: key("null"), opt: false} }
+      if name == "undefined" { return {t: key("undefined"), opt: true} }
+      if name == "literal" && len(args) == 1 && (args[0].k == "Str" || args[0].k == "Num" || args[0].k == "Bool") { return {t: {k: "TLit", v: args[0].v, line: l}, opt: false} }
+      if name == "enum" && len(args) >= 1 && args[0].k == "Arr" {
+        var ts = []
+        for x in args[0].items { if x == nil || x.k != "Str" { return nil } ts.push({k: "TLit", v: x.v, line: l}) }
+        return {t: {k: "TUnion", types: ts, line: l}, opt: false}
+      }
+      if name == "array" && len(args) >= 1 {
+        var el = self.zodTs(args[0], mod, input)
+        return el == nil ? nil : {t: {k: "TArr", el: el.t, line: l}, opt: false}
+      }
+      if name == "record" && len(args) >= 1 {
+        var v = self.zodTs(args[len(args) - 1], mod, input)
+        return v == nil ? nil : {t: {k: "TRecord", value: v.t, line: l}, opt: false}
+      }
+      if (name == "union" || name == "discriminatedUnion") && len(args) >= 1 && args[len(args) - 1].k == "Arr" {
+        var ts = []
+        for x in args[len(args) - 1].items { var r = x == nil ? nil : self.zodTs(x, mod, input) if r == nil { return nil } ts.push(r.t) }
+        return {t: {k: "TUnion", types: ts, line: l}, opt: false}
+      }
+      if name == "object" && len(args) >= 1 { return self.zodObject(args[0], mod, input, l) }
+      if name == "tuple" { return {t: {k: "TTuple", els: [], line: l}, opt: false} }
+      return nil
+    }
+    var base = self.zodTs(recv, mod, input)
+    if base == nil { return nil }
+    if name == "optional" { return {t: base.t, opt: true, optional: true} }
+    if name == "nullable" { return {t: {k: "TUnion", types: [base.t, key("null")], line: l}, opt: base.opt} }
+    if name == "nullish" { return {t: {k: "TUnion", types: [base.t, key("null")], line: l}, opt: true} }
+    if name == "default" || name == "catch" || name == "prefault" { return {t: base.t, opt: input} }
+    if name == "array" { return {t: {k: "TArr", el: base.t, line: l}, opt: false} }
+    if name == "or" && len(args) == 1 { var o = self.zodTs(args[0], mod, input) return o == nil ? nil : {t: {k: "TUnion", types: [base.t, o.t], line: l}, opt: base.opt || o.opt} }
+    if name == "transform" || name == "pipe" || name == "preprocess" { return {t: key("any"), opt: base.opt} }
+    var members = base.t.k == "TObj" ? base.t.members : base.t.k == "TZod" ? self.zodMembers(base.t) : nil
+    if (name == "extend" || name == "merge" || name == "safeExtend") && len(args) == 1 && members != nil {
+      var more = args[0].k == "Obj" ? self.zodObject(args[0], mod, input, l) : self.zodTs(args[0], mod, input)
+      var mm = more == nil ? nil : more.t.k == "TObj" ? more.t.members : more.t.k == "TZod" ? self.zodMembers(more.t) : nil
+      if mm == nil { return nil }
+      var out = []
+      var names = {}
+      for m in mm { names[m.name] = true }
+      for m in members { if !names.has(m.name) { out.push(m) } }
+      for m in mm { out.push(m) }
+      return {t: {k: "TObj", members: out, line: l}, opt: false}
+    }
+    if (name == "omit" || name == "pick") && len(args) == 1 && args[0].k == "Obj" && members != nil {
+      var ks = {}
+      for pr in args[0].props { if pr.has("key") && pr.key != nil { ks[pr.key.v] = true } }
+      var out = []
+      for m in members { if ks.has(m.name) == (name == "pick") { out.push(m) } }
+      return {t: {k: "TObj", members: out, line: l}, opt: false}
+    }
+    if (name == "partial" || name == "required") && len(args) == 0 && members != nil {
+      var out = []
+      for m in members { out.push({name: m.name, optional: name == "partial", type: m.type, line: m.line}) }
+      return {t: {k: "TObj", members: out, line: l}, opt: false}
+    }
+    // checks and notes that don't change the type: min, max, int, regex, trim, describe, refine, ...
+    return base
+  }
+  // z.object({...}) as a TObj: each field's schema, optional where it may be left out.
+  fn zodObject(o: map, mod: str, input: bool, l: num): any {
+    if o.k == "Ident" {  // z.object(Shape), Shape a const {field: schema, ...}
+      var c = self.schemaConst(o.name, mod, 0)
+      return c == nil ? nil : self.zodObject(c.init, c.mod, input, l)
+    }
+    if o.k != "Obj" { return nil }
+    var members = []
+    for pr in o.props {
+      if pr.kind != "init" || pr.key == nil || !(pr.key.k == "Name" || pr.key.k == "Str") { return nil }
+      var r = self.zodTs(pr.value, mod, input)
+      if r == nil { return nil }
+      members.push({name: pr.key.v, optional: r.opt, type: r.t, line: pr.line})
+    }
+    return {t: {k: "TObj", members: members, line: l}, opt: false}
+  }
+  fn zodMembers(z: map): any {
+    var n = self.zodNode(z)
+    return n.k == "TObj" ? n.members : nil
   }
   fn unionParts(n: map, out: list) {
     for x in n.types { if x.k == "TUnion" { self.unionParts(x, out) } else { out.push(x) } }
@@ -801,7 +978,7 @@ pub class Emitter {
       var om = o == nil ? target : self.proj.modules[o.path]
       var name = o == nil ? sp.imported : o.name
       if om.types.has(name) {
-        self.typesInScope[sp.local] = {k: "TScoped", node: om.types[name], types: om.types}
+        self.typesInScope[sp.local] = {k: "TScoped", node: om.types[name], types: om.types, mod: om.path}
         self.typeImports[sp.local] = {path: om.path, name: name}
       }
     }
@@ -2731,10 +2908,12 @@ pub class Emitter {
     if !t.has("members") { return ANY }
     for m in t.members {
       if m.has("name") && m.name == name {
-        var save = self.typesInScope
+        var save = [self.typesInScope, self.typeMod]
         if t.has("scope") { self.typesInScope = t.scope }
+        if t.has("mod") { self.typeMod = t.mod }
         var r = m.optional ? optional(self.tsType(m.type)) : self.tsType(m.type)
-        self.typesInScope = save
+        self.typesInScope = save[0]
+        self.typeMod = save[1]
         return r
       }
     }
@@ -2760,7 +2939,7 @@ pub class Emitter {
     if k == "TObj" {
       var idx = nil
       for m in n.members { if m.has("index") && m.index { idx = self.tsType(m.type) } }
-      return idx != nil ? {t: "obj", members: n.members, index: idx, scope: self.typesInScope} : {t: "obj", members: n.members, scope: self.typesInScope}
+      return idx != nil ? {t: "obj", members: n.members, index: idx, scope: self.typesInScope, mod: self.typeMod} : {t: "obj", members: n.members, scope: self.typesInScope, mod: self.typeMod}
     }
     if k == "TRecord" { return {t: "obj", members: [], index: self.tsType(n.value)} }
     if k == "TUnion" {
@@ -2783,14 +2962,19 @@ pub class Emitter {
       return {t: "obj", members: ms}
     }
     if k == "TScoped" {  // a type named in another module: its names mean what they mean there
-      var save = self.typesInScope
+      var save = [self.typesInScope, self.typeMod]
       self.typesInScope = n.types
+      if n.has("mod") { self.typeMod = n.mod }
       var t = self.tsType(n.node)
-      self.typesInScope = save
+      self.typesInScope = save[0]
+      self.typeMod = save[1]
       return t
     }
+    if k == "TZod" { return self.tsType(self.zodNode(n)) }
     if k == "TRef" {
       var name = n.name
+      var zn = self.zodOf(n)
+      if zn != nil { return self.tsType(zn) }
       if name == "Array" || name == "ReadonlyArray" { return listOf(len(n.args) > 0 ? self.tsType(n.args[0]) : ANY) }
       if name == "Record" { return {t: "obj", members: [], index: len(n.args) > 1 ? self.tsType(n.args[1]) : ANY} }
       if name == "Map" || name == "Set" || name == "ReadonlyMap" || name == "ReadonlySet" { return instOf(name.has("Map") ? "Map" : "Set") }

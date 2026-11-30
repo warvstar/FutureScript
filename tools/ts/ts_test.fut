@@ -179,3 +179,11 @@ test "convert: JS's meaning in fut's words, and a // js: marker where it may dif
   expect out.has("lists.filter(xs, fn(x) \{ return len(x) > 2 \})") && out.has(".join(\"-\")")
   expect out.has("return a % 2 \}  // js: %: fut's result takes the sign of the right side")
 }
+
+test "convert: z.infer<typeof X> is the fut type schema X checks for" {
+  var out = conv("import \{ z \} from \"zod\";\nconst Level = z.enum([\"low\", \"high\"]);\nexport type Level = z.infer<typeof Level>;\nconst Item = z.object(\{ name: z.string().min(1), n: z.number().int().optional(), level: Level.default(\"low\"), tags: z.array(z.string()).default([]), at: z.string().nullable() \});\nexport type Item = z.infer<typeof Item>;\nexport type ItemIn = z.input<typeof Item>;\nexport const More = Item.extend(\{ extra: z.boolean() \}).omit(\{ at: true \});\nexport type More = z.infer<typeof More>;")
+  expect out.has("pub type LevelType = \"low\" | \"high\"")
+  expect out.has("pub type ItemType = \{name: str, n: num?, level: LevelType, tags: list<str>, at: str?\}")
+  expect out.has("pub type ItemIn = \{name: str, n: num?, level: (\"low\" | \"high\")?") || out.has("pub type ItemIn = \{name: str, n: num?, level: \"low\" | \"high\" | nil, tags: list<str>?, at: str?\}")
+  expect out.has("pub type MoreType = \{name: str, n: num?, level: LevelType, tags: list<str>, extra: bool\}")
+}
