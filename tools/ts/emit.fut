@@ -508,6 +508,7 @@ pub class Emitter {
   var typesInScope: map = {}
   var warnings: list = []
   var shimAliases: map = {}  // shim package -> its import alias here
+  var dynImports: list = []  // the imports import("a shim") needs, added to the head line after the body
   var pre: any = nil       // while a condition is lowered: statements its assignments become (nil: none allowed)
   // convert mode: idiomatic fut, each site where it may differ from JS marked // js: (see note)
   var convert: bool = false
@@ -1175,6 +1176,8 @@ pub class Emitter {
     var headAt = len(self.out) - 1
     self.fresh = false
     for st in tree.body { self.stmt(st) }
+    for l in self.dynImports { head.push(l) }
+    if len(self.dynImports) > 0 { self.out[headAt] = head.join("; ") }
     if self.convert {
       // the zod schemas' checks, and the helpers they (or z.prettifyError's rewrite) call; zod's import only if
       // something still uses it
@@ -1269,7 +1272,7 @@ pub class Emitter {
     self.importLines.push(line)
     if !m.fut && m.has("path") { self.modAlias[m.path] = a }
     if st.ns != nil { self.imports[st.ns] = a }
-    if st.def != nil && m.has("shim") { self.imports[st.def] = a }
+    if st.def != nil && m.has("shim") { self.imports[st.def] = shims[m.shim].has("default") ? a + "." + shims[m.shim].default : a }
     else if st.def != nil {
       if m.fut { self.fail(st.line, "a fut module has no default export", "ts-import") }
       var target = self.proj.modules[m.path]
@@ -2480,8 +2483,19 @@ pub class Emitter {
     if k == "Str" { return quote(e.v) }
     if k == "Regex" { return "js.RegExp(" + quote(e.pattern) + ", " + quote(e.flags) + ")" }
     if k == "DynImport" {
+      // a shim: its module, imported with the rest; the promise has {default} (what a default import gives)
+      if shims.has(e.from) {
+        if !self.shimAliases.has(e.from) {
+          var m = self.modulePath(e.from, e.line)
+          var a = self.alias(m.rel)
+          self.dynImports.push("import " + quote(m.rel + ".fut") + " as " + a)
+          self.shimAliases[e.from] = a
+        }
+        var al = self.shimAliases[e.from]
+        return "js.promiseResolve(\{default: " + (shims[e.from].has("default") ? al + "." + shims[e.from].default : al) + "\})"
+      }
       // a package that has neither a shim nor TypeScript source isn't there: as in Node without it, the promise rejects
-      if shims.has(e.from) || strings.startsWith(e.from, ".") { self.fail(e.line, "import(...) of a module that's there isn't supported (import it statically)", "ts-import") }
+      if strings.startsWith(e.from, ".") { self.fail(e.line, "import(...) of a module that's there isn't supported (import it statically)", "ts-import") }
       self.note(e.line, "import(\"{e.from}\"): no such package in fut, so this rejects")
       return "js.promiseReject(js.Error(" + quote("Cannot find package '" + e.from + "'") + "))"
     }
@@ -3691,6 +3705,7 @@ for m in ["fs", "path", "os", "child_process", "crypto", "util"] {
   shims[m] = entry
 }
 shims["qrcode-terminal"] = {names: [], cls: nil, results: [], shared: [], file: "qrcode_terminal"}
+shims["sharp"] = {names: [], cls: "Sharp", results: ["toBuffer", "metadata"], shared: [], default: "sharp"}  // default: the module's fn a default import is
 for sub in ["server/mcp.js", "server/stdio.js"] { shims["@modelcontextprotocol/sdk/" + sub] = {names: [], cls: nil, results: [], shared: [], file: "mcp"} }
 // The file (in tools/ts/shims, and out/_shims) of the shim for package name.
 pub fn isShim(name: str): bool { return shims.has(name) }

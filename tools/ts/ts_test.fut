@@ -148,6 +148,13 @@ test "emit: Node's process, Buffer, for await, this in an object literal, assign
   expect s.has("var w = js.defined(\{a: o.a, b: nil\}, [\"a\"])") && s.has("js.logErr(\"bad\")")
 }
 
+test "emit: import() of a shim, and a shim's default export" {
+  var s = fut("import q from \"qrcode-terminal\";\nconst load = () => import(\"sharp\").then((m) => m.default);\nq.generate(\"x\");")
+  expect s.has("import \"./_shims/qrcode_terminal.fut\" as ") && s.has("; import \"./_shims/sharp.fut\" as sharp")
+  expect s.has("js.promiseResolve(\{default: sharp.sharp\})")
+  expect fut("import sharp from \"sharp\";\nsharp(b);").has("sharp.sharp(b)")
+}
+
 test "emit: errors for what isn't supported" {
   expect err("function f() \{ return this.x; \}").has("[ts-this]")
   expect err("let a = 1; let b = a++ + 1;").has("[ts-update]")

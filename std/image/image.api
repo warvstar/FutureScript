@@ -1,0 +1,43 @@
+// The public interface of package image 0.1.0 (image.fut), written by `fut api`. `fut test` fails while it is out of date.
+
+// The image in bytes (PNG or JPEG), or nil: an unknown format, one of the kinds not supported, or damaged data.
+pub fn decode(bytes: u8s): Image? !
+
+// img as a baseline JPEG: 4:2:0, libjpeg's standard tables scaled for quality (1..100), alpha over white.
+pub fn encodeJpeg(img: Image, quality: num): u8s !
+
+// The size [w, h] that fits w x h inside box x boxH (boxH left out: box), keeping the aspect ratio, never enlarging.
+pub fn fitInside(w: num, h: num, box: num, boxH?: num): list !
+  requires w >= 1 && h >= 1 && box >= 1
+  ensures result[0] >= 1 && result[1] >= 1 && result[0] <= w && result[1] <= h
+
+// "png", "jpeg", or nil: what the bytes' signature says they are.
+pub fn format(bytes: u8s): str? !
+
+// width x height pixels, top row first, each 4 bytes R G B A (8-bit, straight alpha) in data (width * height * 4
+// bytes, no padding): pixel (x, y) at (y * width + x) * 4.
+pub class Image {
+  var data: u8s? = nil
+  var height: num = 0
+  var width: num = 0
+  // An image of width x height; data (RGBA, width * height * 4 bytes) or, left out, transparent black.
+  fn init(width: num, height: num, data?: u8s)
+}
+
+pub type Info = {format: str, width: num, height: num}
+
+// The format and size of the image in bytes, from its header alone (nothing decoded), or nil: not PNG or JPEG, or
+// no size found. As stored: EXIF orientation 5..8 swaps what is shown.
+pub fn info(bytes: u8s): Info? !
+
+// The EXIF orientation of a JPEG (or a PNG with an eXIf chunk): 1..8, 1 when there is none.
+pub fn orientation(bytes: u8s): num !
+  ensures result >= 1 && result <= 8
+
+// img turned the way EXIF orientation o (1..8) says to show it: 2 mirrored, 3 rotated 180, 4 flipped, 5 transposed,
+// 6 rotated 90 clockwise, 7 transversed, 8 rotated 90 counterclockwise. 5..8 swap width and height. 1: img itself.
+pub fn oriented(img: Image, o: num): Image !
+
+// img scaled to w x h (whole numbers, at least 1). Shrinking averages the area each new pixel covers (alpha
+// weighted, so transparent pixels don't bleed their color); enlarging interpolates linearly.
+pub fn resize(img: Image, w: num, h: num): Image !
