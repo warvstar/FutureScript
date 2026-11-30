@@ -167,9 +167,10 @@ static void releaseObj(const Obj& o) {
 }
 
 // ---- what a profile counts (fut --profile: each frame's, and in all), when fut is profiling: else nothing
-enum { C_UPLOADS, C_UPLOAD_BYTES, C_READBACKS, C_READ_BYTES, C_READ_WAIT_US, C_DISPATCHES, C_DRAWS, C_SUBMITS, C_BUFFERS, C_BUFFERS_READ, C_N };
+enum { C_UPLOADS, C_UPLOAD_BYTES, C_READBACKS, C_READ_BYTES, C_READ_WAIT_US, C_DISPATCHES, C_DRAWS, C_SUBMITS, C_BUFFERS, C_BUFFERS_READ, C_PIPELINES, C_PIPELINE_US, C_N };
 static const char* counterNames[C_N] = {"gpu.uploads", "gpu.uploadBytes", "gpu.readbacks", "gpu.readBytes", "gpu.readWaitUs",
-                                        "gpu.dispatches", "gpu.draws", "gpu.submits", "gpu.buffers", "gpu.buffersRead"};
+                                        "gpu.dispatches", "gpu.draws", "gpu.submits", "gpu.buffers", "gpu.buffersRead",
+                                        "gpu.pipelines", "gpu.pipelineUs"};
 static int counters[C_N];
 static void (*profileAdd)(int, int64_t);
 static void count(int k, int64_t n) {
@@ -188,17 +189,18 @@ static void count(int k, int64_t n) {
 // a buffer's flow, as a profile record: {"type":"buffer","site":"file:line","bytes",...}
 static void (*profileRecordFn)(const char*);
 static uint64_t submitted;  // fg_frame's: the frames begun
-struct SiteFlow {  // the buffers one site made, summed
-  uint64_t buffers = 0, bytes = 0, cpuWrites = 0, cpuWriteBytes = 0, cpuReads = 0, dispatches = 0, draws = 0, framesMax = 0;
+struct SiteFlow {  // the buffers one site made, summed (held: those never freed, still held as the program exits)
+  uint64_t buffers = 0, bytes = 0, cpuWrites = 0, cpuWriteBytes = 0, cpuReads = 0, dispatches = 0, draws = 0, framesMax = 0, held = 0, heldBytes = 0;
 };
 static std::map<std::string, SiteFlow>* siteFlows;
-static void flowRecord(const Obj& o) {  // a buffer done with (or at exit): into its site's sums
+static void flowRecord(const Obj& o, bool held = false) {  // a buffer done with (or held at exit): into its site's sums
   if (o.kind != BUF || !o.flow || !profileRecordFn) return;
   const Obj::Flow& f = *o.flow;
   if (!siteFlows) siteFlows = new std::map<std::string, SiteFlow>;
   SiteFlow& s = (*siteFlows)[f.site];
   s.buffers++, s.bytes += o.size, s.cpuWrites += f.cpuWrites, s.cpuWriteBytes += f.cpuWriteBytes, s.cpuReads += f.cpuReads;
   s.dispatches += f.dispatches, s.draws += f.draws, s.framesMax = std::max(s.framesMax, f.frames);
+  if (held) s.held++, s.heldBytes += o.size;
 }
 static void flowUse(Obj& o, bool dispatch) {  // a buffer bound by a dispatch or a draw
   if (!o.flow) return;
@@ -220,13 +222,14 @@ static void flowBinds(const char* binds, bool dispatch) {  // the buffers of the
 }
 static void flowExit() {  // as the program exits: the buffers still held
   std::lock_guard<std::recursive_mutex> lock_(mu);
-  for (auto& [h, o] : objs) flowRecord(o);
+  for (auto& [h, o] : objs) flowRecord(o, true);
   if (!siteFlows) return;
   for (auto& [site, f] : *siteFlows) {  // {"type":"buffer","site":"file:line",...}: what the buffers made there did
     char b[600];
-    snprintf(b, sizeof b, "{\"type\":\"buffer\",\"site\":\"%s\",\"buffers\":%llu,\"bytes\":%llu,\"cpuWrites\":%llu,\"cpuWriteBytes\":%llu,\"cpuReads\":%llu,\"dispatches\":%llu,\"draws\":%llu,\"frames\":%llu}",
+    snprintf(b, sizeof b, "{\"type\":\"buffer\",\"site\":\"%s\",\"buffers\":%llu,\"bytes\":%llu,\"cpuWrites\":%llu,\"cpuWriteBytes\":%llu,\"cpuReads\":%llu,\"dispatches\":%llu,\"draws\":%llu,\"frames\":%llu,\"held\":%llu,\"heldBytes\":%llu}",
              site.c_str(), (unsigned long long)f.buffers, (unsigned long long)f.bytes, (unsigned long long)f.cpuWrites, (unsigned long long)f.cpuWriteBytes,
-             (unsigned long long)f.cpuReads, (unsigned long long)f.dispatches, (unsigned long long)f.draws, (unsigned long long)f.framesMax);
+             (unsigned long long)f.cpuReads, (unsigned long long)f.dispatches, (unsigned long long)f.draws, (unsigned long long)f.framesMax,
+             (unsigned long long)f.held, (unsigned long long)f.heldBytes);
     profileRecordFn(b);
   }
 }
@@ -244,6 +247,13 @@ API void fg_site(int64_t g, int64_t buf, const char* site) {
   if (b->made) b->flow->cpuWrites = 1, b->flow->cpuWriteBytes = b->size;
 }
 static int64_t nowUs() { return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+// a shader's or pipeline's compile, for the profile: an event of the frame it's in (a slow frame's record lists it)
+static void compiled(const char* name, int64_t t0) {
+  int64_t us = nowUs() - t0;
+  count(C_PIPELINES, 1), count(C_PIPELINE_US, us);
+  static auto event = (void (*)(const char*, const char*, double))dlsym(RTLD_DEFAULT, "fut_profile_event");
+  if (event) event("pipeline", name, (double)us);
+}
 
 // ---- waiting and error scopes
 static bool wait(Ctx* c, WGPUFuture f) {
@@ -808,6 +818,7 @@ API int64_t fg_shader(int64_t g, const char* wgsl) {
   WGPUShaderModuleDescriptor d = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
   d.nextInChain = &src.chain;
   push(c);
+  int64_t t0 = nowUs();
   WGPUShaderModule m = wgpuDeviceCreateShaderModule(c->dev, &d);
   std::string scopeErr = pop(c), msgs;  // the compiler's messages say where; the scope's error is the fallback
   WGPUCompilationInfoCallbackInfo cb{nullptr, WGPUCallbackMode_WaitAnyOnly,
@@ -822,6 +833,7 @@ API int64_t fg_shader(int64_t g, const char* wgsl) {
                                      },
                                      &msgs, nullptr};
   if (m) wait(c, wgpuShaderModuleGetCompilationInfo(m, cb));
+  compiled("shader", t0);
   if (m && msgs.empty() && scopeErr.empty()) return add(SHADER, g, m);
   if (m) wgpuShaderModuleRelease(m);
   return fail(!msgs.empty() ? msgs : !scopeErr.empty() ? scopeErr : "fg_shader: could not compile"), 0;
@@ -838,7 +850,9 @@ API int64_t fg_compute(int64_t g, int64_t shader, const char* entry, const char*
   bool uniform;
   if (!pipelineLayout(c, g, layouts, d.layout, "fg_compute: layouts", imm, uniform, group)) return 0;
   WGPUComputePipeline p = nullptr;
+  int64_t t0 = nowUs();
   bool ok = scoped(c, [&] { return (p = wgpuDeviceCreateComputePipeline(c->dev, &d)) != nullptr; });
+  compiled(entry ? entry : "compute", t0);
   if (d.layout) wgpuPipelineLayoutRelease(d.layout);
   if (!ok) return p ? wgpuComputePipelineRelease(p) : void(), 0;
   int64_t h = add(COMPUTE, g, p);
@@ -944,7 +958,9 @@ API int64_t fg_render(int64_t g, int64_t shader, const char* vs, const char* fs,
   bool uniform;
   if (!pipelineLayout(c, g, layouts, d.layout, "fg_render: layouts", imm, uniform, group)) return 0;
   WGPURenderPipeline p = nullptr;
+  int64_t t0 = nowUs();
   bool ok = scoped(c, [&] { return (p = wgpuDeviceCreateRenderPipeline(c->dev, &d)) != nullptr; });
+  compiled("render", t0);
   if (d.layout) wgpuPipelineLayoutRelease(d.layout);
   if (!ok) return p ? wgpuRenderPipelineRelease(p) : void(), 0;
   int64_t h = add(RENDER, g, p);

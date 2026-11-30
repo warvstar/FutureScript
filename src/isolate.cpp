@@ -496,6 +496,10 @@ pthread_t mainThread = pthread_self();  // (static initialization runs on it)
 // deadline (now()), if not 0: it may end then, setting timedOut. bg: what it waits for ends by itself (a background
 // call): such a wait, and one with a deadline that real time ends, don't count toward a deadlock.
 std::string waitFor(std::vector<Iso*>* q, const char* what, void* ra, double deadline = 0, bool bg = false) {
+  struct Blocked {  // the profile's isolate.blockedUs: time spent waiting on another isolate (not a background call)
+    double t0;
+    ~Blocked() { if (t0 > 0) PROFILE_COUNT("isolate.blockedUs", (now() - t0) * 1e6); }
+  } blocked{profilePass >= 0 && !bg ? now() : 0};
   Iso* m = self();
   if (m->stop) return m->stopWhy ? m->stopWhy : STOPPED;
   if (q) q->push_back(m);
@@ -717,6 +721,7 @@ std::string doSend(ChanState* c, Msg&& msg, void* ra) {  // "" or the error
   Locked l(chanMu);
   if (c->closed) return "send() on a closed channel";
   if (c->cap) {
+    if (c->q.size() >= c->cap) PROFILE_COUNT("chan.full", 1);  // a send that waits for room
     while (c->q.size() >= c->cap && !c->closed)
       if (std::string e = waitFor(&c->sendq, "send()", ra); !e.empty()) return e;
     if (c->closed) return "send() on a closed channel";
@@ -737,6 +742,8 @@ V c_send(V ch, V v) {
   isolatePoint();
   ChanState* c = chanOf(ch);
   Msg m = encode(v);
+  PROFILE_COUNT("isolate.sends", 1);
+  PROFILE_COUNT("isolate.sendBytes", m.b.size());
   if (vm->txn) {  // inside atomic { } (or a reload): sent when it commits, never if it rolls back
     c->rc.fetch_add(1, std::memory_order_relaxed);
     txnAfter(
@@ -947,6 +954,8 @@ V n_spawn(V f, V args) {
   w.raw((u32)ng), w.moving = false;
   for (int i = 0; i < ng; i++) w.put(vm->globals[i]);
   w.sent();
+  PROFILE_COUNT("isolate.spawns", 1);
+  PROFILE_COUNT("isolate.spawnBytes", w.m.b.size());  // its arguments and every global, copied
   TaskState* t = new TaskState;  // one reference for the isolate, one for this handle
   t->start = std::move(w.m), t->at = WASM_OR(hereWhere(), codeWhere(ra)), t->allowed = vm->allowed, t->who = vm->who, t->out = outBase();
   V h = handle(t, K::Task);
@@ -1075,6 +1084,7 @@ void* bgRun(void* p) {
 #endif
 struct CallNow { void* code; V* a; V r; };
 V spawnBuiltin(Fn* fn, V args, void* ra) {
+  PROFILE_COUNT("isolate.background", 1);  // a host call on a thread of its own (fetch, exec, sleep, ...)
   std::string name = symName(fn->name);
   auto& v = as<List>(args)->v();
   int n = (int)v.size();

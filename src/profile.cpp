@@ -251,6 +251,11 @@ struct FrameCount { u32 frame, id; int64_t n; };
 std::vector<FrameCount> frameCounts;
 double frameAt = -1;
 uint64_t frameSteps, frameAllocs;  // the totals at the last frame's end
+// events (profileEvent): what happened in which frame, for a slow frame's hitch record
+struct Event { u32 frame; float us; char kind[12]; char name[52]; };
+constexpr u32 NE = 16384;
+Event events[NE];
+std::atomic<u32> nEvents, frameNow;  // (frameNow: the frame under way, frameRecs' next)
 int log2of(uint64_t n) { return 63 - __builtin_clzll(n); }
 std::string histJson(const uint32_t* h, int n) {  // {"lower bound": frames, ...}
   std::string o;
@@ -281,6 +286,38 @@ void profileFrame() {
     if (int64_t c = counterCur[i].exchange(0, std::memory_order_relaxed)) frameCounts.push_back({(u32)frameRecs.size(), (u32)i, c});
   if (!evidenceName.empty()) frameStates.push_back(stateFingerprint());
   frameRecs.push_back(r);
+  frameNow.store((u32)frameRecs.size(), std::memory_order_relaxed);
+}
+void profileEvent(const char* kind, const char* name, double us) {
+  if (profilePass < 0) return;
+  u32 i = nEvents.fetch_add(1, std::memory_order_relaxed);
+  if (i >= NE) return;
+  Event& e = events[i];
+  e.frame = frameNow.load(std::memory_order_relaxed), e.us = (float)us;
+  snprintf(e.kind, sizeof e.kind, "%s", kind), snprintf(e.name, sizeof e.name, "%s", name ? name : "");
+}
+static thread_local bool inside[4];  // (an activity within one of its kind: the outer one's)
+double profileBegin(uint8_t what) {
+  if (what >= 4 || inside[what]) return -1;
+  return inside[what] = true, now();
+}
+void profileEnd(uint8_t what, const char* name, double t0) {
+  inside[what] = false;
+  double us = (now() - t0) * 1e6;
+  bool gc = what == ACT_GC, reload = name && !strcmp(name, "reload");
+  if (!gc && !reload && us < 20) return;  // (a tier-up another isolate had just done)
+  const char* kind = gc ? "gc" : reload ? "reload" : "compile";
+  profileEvent(kind, reload ? "" : name, us);
+  if (gc) {
+    PROFILE_COUNT("gc.collections", 1);
+    PROFILE_COUNT("gc.pauseUs", us);
+  } else if (reload) {
+    PROFILE_COUNT("reloads", 1);
+    PROFILE_COUNT("reloadUs", us);
+  } else {
+    PROFILE_COUNT("compiles", 1);
+    PROFILE_COUNT("compileUs", us);
+  }
 }
 int profileCounter(const char* name) {  // a counter's id (once: then profileAdd is an atomic add), or -1 when not profiling
   if (profilePass < 0) return -1;
@@ -304,14 +341,55 @@ void profileAdd(int id, int64_t n) {
 // for libraries outside fut (std/gpu's futgpu.cpp finds them with dlsym; gpu.js through fut.js)
 PROFILE_EXPORT(fut_profile_counter) int fut_profile_counter(const char* name) { return profileCounter(name); }
 PROFILE_EXPORT(fut_profile_add) void fut_profile_add(int id, int64_t n) { profileAdd(id, n); }
+PROFILE_EXPORT(fut_profile_event) void fut_profile_event(const char* kind, const char* name, double us) { profileEvent(kind, name, us); }
 static std::string countersJson() {  // the counters' totals
   std::string o;
   for (int i = 0, n = nCounters.load(); i < n; i++)
     if (int64_t t = counterTotal[i].load()) o += (o.empty() ? "" : ",") + jsonStr(counterNames[i]) + ":" + std::to_string(t);
   return o.empty() ? "" : ",\"counters\":{" + o + "}";
 }
+static std::string eventJson(const Event& e) {
+  char b[64];
+  snprintf(b, sizeof b, ",\"us\":%.0f}", e.us);
+  return "{\"kind\":" + jsonStr(e.kind) + (e.name[0] ? ",\"name\":" + jsonStr(e.name) : "") + b;
+}
+static std::string eventsReport(double p50) {  // each kind's events in all; then each slow frame, what happened in it
+  u32 n = std::min(nEvents.load(), NE);
+  if (!n) return "";
+  struct Sum { uint64_t n = 0; double us = 0, max = 0; };
+  std::map<std::string, Sum> kinds;
+  for (u32 i = 0; i < n; i++) {
+    Sum& s = kinds[events[i].kind];
+    s.n++, s.us += events[i].us, s.max = std::max(s.max, (double)events[i].us);
+  }
+  std::string o = "{\"type\":\"events\"" + std::string(nEvents.load() > NE ? ",\"dropped\":" + std::to_string(nEvents.load() - NE) : "") + ",\"kinds\":{";
+  bool first = true;
+  for (auto& [k, s] : kinds) {
+    char b[128];
+    snprintf(b, sizeof b, ":{\"n\":%llu,\"us\":%.0f,\"maxUs\":%.0f}", (unsigned long long)s.n, s.us, s.max);
+    o += (first ? "" : ",") + jsonStr(k) + b, first = false;
+  }
+  o += "}}\n";
+  if (frameRecs.empty()) return o;
+  double over = std::max(2 * p50, p50 + 4);  // slow: twice the median frame, and 4 ms more
+  std::vector<std::vector<const Event*>> in(frameRecs.size());
+  for (u32 i = 0; i < n; i++) if (events[i].frame < in.size()) in[events[i].frame].push_back(&events[i]);
+  for (size_t f = 0; f < frameRecs.size(); f++) {
+    if (frameRecs[f].ms <= over) continue;
+    auto& es = in[f];
+    std::sort(es.begin(), es.end(), [](const Event* a, const Event* b) { return a->us > b->us; });
+    double sum = 0;
+    for (auto* e : es) sum += e->us;
+    char b[160];
+    snprintf(b, sizeof b, "{\"type\":\"hitch\",\"n\":%zu,\"ms\":%.3f,\"p50\":%.3f,\"eventsMs\":%.3f,\"events\":[", f, frameRecs[f].ms, p50, sum / 1000);
+    o += b;
+    for (size_t i = 0; i < es.size() && i < 16; i++) o += (i ? "," : "") + eventJson(*es[i]);
+    o += "]}\n";
+  }
+  return o;
+}
 static std::string framesReport() {  // the frames' summary, then each frame
-  if (frameRecs.empty()) return "";
+  if (frameRecs.empty()) return eventsReport(0);
   std::vector<double> ms;
   uint32_t hist[48] = {};
   for (auto& f : frameRecs) ms.push_back(f.ms), hist[f.ms >= 1 / 1024.0 ? std::min(47, log2of(uint64_t(f.ms * 1024))) : 0]++;
@@ -349,7 +427,7 @@ static std::string framesReport() {  // the frames' summary, then each frame
     for (; c < frameCounts.size() && frameCounts[c].frame == i; c++) cs += (cs.empty() ? "" : ",") + jsonStr(counterNames[frameCounts[c].id]) + ":" + std::to_string(frameCounts[c].n);
     o += (cs.empty() ? "" : ",\"counters\":{" + cs + "}") + (i < frameStates.size() ? ",\"state\":\"" + frameStates[i] + "\"" : "") + "}\n";
   }
-  return o;
+  return o + eventsReport(pct(0.5));
 }
 static std::string samplesReport();
 static std::string timeReport();

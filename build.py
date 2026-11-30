@@ -1932,11 +1932,11 @@ def runner_profile_counters(exe):
     out = d / "c.prof"
     r = subprocess.run([*runner(exe), "--profile", str(out), str(d / "c.fut")], capture_output=True, text=True, timeout=120)
     recs = [json.loads(l) for l in out.read_text().splitlines()] if out.exists() else []
-    frames = [x.get("counters") for x in recs if x.get("type") == "frame"]
+    frames = [{k: v for k, v in x.get("counters", {}).items() if k == "hits"} for x in recs if x.get("type") == "frame"]  # (and fut's own: compiles)
     summary = next((x for x in recs if x.get("type") == "frames"), {})
     gpu = next((x for x in recs if x.get("type") == "gpu"), {})
-    ok = (r.returncode == 0 and r.stdout.strip() == "5" and recs and recs[0].get("counters") == {"hits": 33}
-          and frames == [{"hits": 1}, {"hits": 11}, {"hits": 21}] and summary.get("counters") == {"hits": {"p50": 11, "p95": 21, "max": 21}}
+    ok = (r.returncode == 0 and r.stdout.strip() == "5" and recs and recs[0].get("counters", {}).get("hits") == 33
+          and frames == [{"hits": 1}, {"hits": 11}, {"hits": 21}] and summary.get("counters", {}).get("hits") == {"p50": 11, "p95": 21, "max": 21}
           and gpu.get("name") == "odd" and gpu.get("invocations") == 4096 and gpu.get("byLane") == 1024 and gpu.get("gathers") == 64
           and gpu.get("alone") == 0 and 0.7 < gpu.get("laneFill", 0) < 0.8 and gpu.get("hash"))
     return ok, f"{r.stdout}{r.stderr}\n  {out.read_text() if out.exists() else ''}"
@@ -2107,6 +2107,41 @@ def runner_profile_warm(exe):
     return ok, f"{p.stderr}{warm.stdout}{warm.stderr}\n  cold: {cold.stderr[-300:]}"
 
 
+HITCH_SRC = """fn work(n) { var s = 0  for i in 0..n { s += i % 7 } return s }
+var keep = []
+for f in 0..30 {
+  work(20000)
+  if f == 20 { for i in 0..300000 { keep.push([i, i + 1]) } keep = [] }
+  frameMark()
+}
+var c = channel(2)
+fn feed(c) { for i in 0..5 { c.send([1, 2, 3]) } }
+var t = spawn feed(c)
+for i in 0..5 { c.recv() }
+t.join()
+"""
+
+
+def runner_profile_hitch(exe):
+    """fut --profile: a frame much slower than the median gets a hitch record naming what happened in it (here, the
+    collections its garbage caused); events sums each kind; isolates' sends and spawns are counted, with their bytes."""
+    if exe.suffix == ".wasm":
+        return True, ""  # (natively: collections at the same frame every run)
+    d = ROOT / "build" / "profile" / ("profile_hitch" + exe.suffix)
+    tree(d, {"h.fut": HITCH_SRC})
+    prof = d / "h.prof"
+    r = subprocess.run([str(exe), "--profile", str(prof), str(d / "h.fut")], capture_output=True, text=True, timeout=60)
+    recs = [json.loads(l) for l in prof.read_text().splitlines()] if prof.exists() else []
+    head = recs[0] if recs else {}
+    cs = head.get("counters", {})
+    ev = next((x for x in recs if x.get("type") == "events"), {})
+    hitch = next((x for x in recs if x.get("type") == "hitch" and x.get("n") == 20), {})
+    ok = (r.returncode == 0 and cs.get("isolate.sends") == 5 and cs.get("isolate.spawns") == 1 and cs.get("isolate.sendBytes", 0) > 0
+          and cs.get("gc.collections", 0) >= 1 and "gc" in ev.get("kinds", {})
+          and any(e["kind"] == "gc" and e.get("name", "").endswith("KB kept") for e in hitch.get("events", [])))
+    return ok, f"{r.stderr}\n  {head!r}\n  {ev!r}\n  {hitch!r}"
+
+
 PASSES_SRC = """var scores = []
 fn roll() { return floor(random() * 100) }
 fn sim(n) {
@@ -2196,6 +2231,7 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("std/gpu parity checks, and where its buffers go", runner_profile_parity),
                 ("fut --evidence f: f in f64 and f32 on a replay, and where the runs part", runner_profile_evidence),
                 ("fut --warm run.prof: what the profiled run took to tier 2 starts nearly hot", runner_profile_warm),
+                ("fut --profile: a slow frame's hitch record names its collections; isolates' sends counted", runner_profile_hitch),
                 ("fut map --gpu: could each function be a gpu fn, how exact, how hot", runner_map_gpu),
                 ("fut --profile --passes: a replay per pass, all ending in the same state", runner_profile_passes),
                 ("fut test --json: statuses, details, output", runner_json),

@@ -594,7 +594,7 @@ struct Parity { uint64_t checks = 0, elements = 0, differ = 0; double maxUlps = 
 std::map<std::pair<std::string, std::string>, Parity> parity;
 std::map<std::pair<std::string, std::string>, Hot> hot;
 uint64_t hotFrames;
-struct BufferFlow { std::string site; uint64_t buffers, bytes, cpuWrites, cpuWriteBytes, cpuReads, dispatches, draws, frames; };
+struct BufferFlow { std::string site; uint64_t buffers, bytes, cpuWrites, cpuWriteBytes, cpuReads, dispatches, draws, frames, held, heldBytes; };
 std::vector<BufferFlow> bufferFlows;  // std/gpu's buffers, by the code that made them
 std::string jsonField(const std::string& l, const std::string& k) {  // a top-level field's raw value ("" if none)
   std::string key = "\"" + k + "\":";
@@ -631,7 +631,7 @@ bool mapProfile(const std::string& path) {
     } else if (t == "frames" && !hotFrames) hotFrames = strtoull(jsonField(l, "n").c_str(), nullptr, 10);
     else if (t == "buffer") {
       auto n = [&](const char* k) { return strtoull(jsonField(l, k).c_str(), nullptr, 10); };
-      bufferFlows.push_back({jsonField(l, "site"), n("buffers"), n("bytes"), n("cpuWrites"), n("cpuWriteBytes"), n("cpuReads"), n("dispatches"), n("draws"), n("frames")});
+      bufferFlows.push_back({jsonField(l, "site"), n("buffers"), n("bytes"), n("cpuWrites"), n("cpuWriteBytes"), n("cpuReads"), n("dispatches"), n("draws"), n("frames"), n("held"), n("heldBytes")});
     } else if (t == "parity") {
       Parity& p = parity[{jsonField(l, "file"), jsonField(l, "name")}];
       p.checks++, p.elements += strtoull(jsonField(l, "elements").c_str(), nullptr, 10), p.differ += strtoull(jsonField(l, "differ").c_str(), nullptr, 10);
@@ -921,7 +921,8 @@ int printMap(const Compiled& c, bool pubOnly, bool asJson, const std::string& qu
     if (asJson) {
       flows += "{\"type\":\"buffer\",\"site\":\"" + b.site + "\",\"flow\":\"" + flowOf(b) + "\",\"buffers\":" + std::to_string(b.buffers) + ",\"bytes\":" + std::to_string(b.bytes) +
                ",\"cpuWrites\":" + std::to_string(b.cpuWrites) + ",\"cpuWriteBytes\":" + std::to_string(b.cpuWriteBytes) + ",\"cpuReads\":" + std::to_string(b.cpuReads) +
-               ",\"dispatches\":" + std::to_string(b.dispatches) + ",\"draws\":" + std::to_string(b.draws) + ",\"frames\":" + std::to_string(b.frames) + "}\n";
+               ",\"dispatches\":" + std::to_string(b.dispatches) + ",\"draws\":" + std::to_string(b.draws) + ",\"frames\":" + std::to_string(b.frames) +
+               ",\"held\":" + std::to_string(b.held) + ",\"heldBytes\":" + std::to_string(b.heldBytes) + "}\n";
       continue;
     }
     std::string l = "  " + b.site + ": " + flowOf(b) + "; " + counted(b.buffers, "buffer") + ", " + shortCount(b.bytes) + " bytes";
@@ -930,6 +931,7 @@ int printMap(const Compiled& c, bool pubOnly, bool asJson, const std::string& qu
     if (b.draws) l += "; " + counted(b.draws, "draw");
     if (b.cpuReads) l += "; read back " + std::string(b.cpuReads == 1 ? "once" : shortCount(b.cpuReads) + " times");
     if (b.frames) l += "; used in " + counted(b.frames, "frame");
+    if (b.held) l += "; " + counted(b.held, "buffer") + " (" + shortCount(b.heldBytes) + " bytes) never freed";
     flows += l + "\n";
   }
   if (!flows.empty() && !asJson) flows = "// gpu buffers, by the line that made them (from the profile):\n" + flows;

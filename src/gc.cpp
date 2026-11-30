@@ -357,6 +357,10 @@ void collect(Heap& h) {
     if (p.type == 1 && used < PAGE / sizeClasses[p.cls]) h.avail[p.cls].push_back(i);
   }
   h.mine = std::move(keep);
+  if (act.t0 >= 0) {  // (profiling) the event's name: the heap it left, in the pages that still hold live objects
+    static thread_local char kept[40];
+    snprintf(kept, sizeof kept, "%zu KB kept", h.inUse * PAGE / 1024), act.name = kept;
+  }
   for (auto& a : h.avail) std::sort(a.rbegin(), a.rend());  // allocate from low addresses up
   {
     Locked lock(pageMu);

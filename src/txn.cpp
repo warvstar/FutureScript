@@ -168,6 +168,7 @@ static V atomicCommit() {
   if (levels.empty() || !levels.back().atomic) return TRUE_;
   Level& l = levels.back();
   if (l.stm && !sharedCommit()) {
+    PROFILE_COUNT("atomic.retries", 1);
     EffState eff = l.eff;
     void* h = l.handler;
     txnUnwind(u32(levels.size() - 1)), effLoad(eff), vm->handler = h;

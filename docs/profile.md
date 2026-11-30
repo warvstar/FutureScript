@@ -40,6 +40,32 @@ A function's record gets `callsPerFrame` (and `itersPerFrame`): how many frames 
 keyed by the lower bound. A total says how much; the distribution says whether it is the same every frame or a
 spike, and how big N gets, which is what deciding where code should run (the GPU, gangs of lanes) turns on.
 
+## hitches
+
+Every pass also keeps the events fut owns, each in the frame it happened in: a collection (`gc`, named with the heap
+it kept), a compile (`compile`: tier 2, on-stack replacement, named with the function), a hot reload (`reload`), and
+std/gpu's shader and pipeline compiles (`pipeline`, named with the entry point). `{"type":"events","kinds":{"gc":{"n",
+"us","maxUs"},...}}` sums them, and each frame slower than twice the median and 4 ms more gets a record of what
+happened in it, longest first:
+
+```
+{"type":"hitch","n":20,"ms":11.7,"p50":0.17,"eventsMs":2.0,"events":[{"kind":"gc","name":"16384 KB kept","us":1321}]}
+```
+
+The frame's own record has the rest: its counters, among them `gc.pauseUs`, `compileUs`, `gpu.pipelineUs` and
+`gpu.readWaitUs` (a readback's wait). A hitch with little in `eventsMs` is the program's own work, which the counts
+pass's `steps` and `allocs` for the frame show. Live is where pacing shows: a replay skips sleeps and runs flat out,
+so its frames measure throughput. Record with `--record log` while profiling to explain a live hitch with exact
+counts in replay later.
+
+**Isolates.** Counters for `isolate.spawns` and `isolate.spawnBytes` (its arguments and every global, copied),
+`isolate.sends` and `isolate.sendBytes`, `chan.full` (sends that waited for room), `isolate.blockedUs` (time
+waiting on another isolate), `isolate.background` (host calls on a thread of their own) and `atomic.retries`
+(atomic blocks run again after a conflict).
+
+**GPU memory.** A buffer record's `held` and `heldBytes` are the buffers made there and never freed, still held as
+the program exits: `fut map --profile` says "never freed". Handles are freed by hand, so this is where leaks show.
+
 ## counters
 
 `profileCount("spawned", n)` adds to a counter of the profile's (and does nothing when not profiling). Every

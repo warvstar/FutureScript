@@ -5424,6 +5424,7 @@ void tierUp(void* p, u32 numArgs) {
   if (!tierKnown(p)) return tierElsewhere(p, numArgs);
 #endif
   Tier& t = *(Tier*)p;
+  act.name = t.name.c_str();
   struct Hot { Tier& t; ~Hot() { if (t.fast) t.wasHot = true; } } hot{t};
   if (t.fast || t.failed || !t.body) return;  // (another isolate may have just compiled it)
   ImageScope image;
@@ -5496,7 +5497,7 @@ static void startSampler() {
   }).detach();
 }
 void tierUpSampled(void* ra) {
-  ProfActivity act(ACT_COMPILE);
+  ProfActivity act(ACT_COMPILE, nullptr, false);  // (timed where it compiles: most samples don't)
   Locked code(codeMu);
   u32* start = codeStartOf(ra);
   if (!start) return;
@@ -5514,6 +5515,7 @@ void tierUpSampled(void* ra) {
   if (loop < 0) return;
   auto it = std::find_if(hit->osr.begin(), hit->osr.end(), [&](auto& o) { return o.first == loop; });
   if (it == hit->osr.end()) {
+    ProfActivity compiling(ACT_COMPILE, hit->name.c_str());
     ImageScope image;
     JitBatch writable;
     hit->osr.push_back({loop, optOSR(*hit, loop)}), it = hit->osr.end() - 1;
@@ -5564,7 +5566,7 @@ std::string sourcesHash() {  // FNV-1a, 64 bits, over each file's path and text 
   return out;
 }
 Compiled compile(const std::string& path, bool reload, bool echo, const std::string* text, bool tests) {
-  ProfActivity act(ACT_COMPILE);
+  ProfActivity act(ACT_COMPILE, reload ? "reload" : nullptr);
   Locked code(codeMu);  // one compile at a time, whichever isolate asks (tierUp too)
 #if !__wasm__
   startSampler();

@@ -585,15 +585,34 @@ bool profileStart(int pass, double every);  // before the program compiles; fals
 // What a sampled thread is doing besides running code (--pass samples tells them apart): set for a scope.
 enum { ACT_RUN, ACT_COMPILE, ACT_GC };
 uint8_t* profileActivitySlot();  // this thread's, or null (not sampled)
+double profileBegin(uint8_t what);  // an activity's start (now()), or -1: not profiling, or already in one of its kind
+void profileEnd(uint8_t what, const char* name, double t0);  // its event for the frame it ended in (profileEvent)
+// what is timed too, when profiling: a collection, a compile (name: what, "reload" for a reload's), as an event
 struct ProfActivity {
   uint8_t* a;
-  uint8_t old = 0;
-  explicit ProfActivity(uint8_t what) : a(profileActivitySlot()) { if (a) old = *a, *a = what; }
-  ~ProfActivity() { if (a) *a = old; }
+  uint8_t old = 0, what;
+  double t0;
+  const char* name = nullptr;  // (a literal, or a name kept until the scope ends)
+  explicit ProfActivity(uint8_t what, const char* name = nullptr, bool timed = true)
+      : a(profileActivitySlot()), what(what), t0(timed && profilePass >= 0 ? profileBegin(what) : -1), name(name) {
+    if (a) old = *a, *a = what;
+  }
+  ~ProfActivity() {
+    if (a) *a = old;
+    if (t0 >= 0) profileEnd(what, name, t0);
+  }
 };
+// an event of the frame it happens in (kind: gc, compile, reload, pipeline, ...; name: what): a slow frame's record
+// lists them (fut --profile's hitch records). Lock-free; past 16384 in a run, dropped.
+void profileEvent(const char* kind, const char* name, double us);
 void profileFrame();    // a frame ended (present(), frameMark()): the profile's per-frame series
 int profileCounter(const char* name);  // profile.cpp: a per-frame counter of the profile's, -1 when not profiling
 void profileAdd(int id, int64_t n);
+// add n to counter name (a literal) when profiling: its id found once
+#define PROFILE_COUNT(name, n) \
+  do { \
+    if (profilePass >= 0) { static int id_ = profileCounter(name); profileAdd(id_, (int64_t)(n)); } \
+  } while (0)
 // a gpu fn's runs on the CPU (gpu_eval.cpp), for the profile: invocations; of those, run in a gang of lanes, the nodes
 // it evaluated, its lanes then and those live (laneFill: how much of the gang divergence leaves working); nodes it
 // evaluated a lane at a time; gathers (an index into a table or local list that varies across the lanes); and
