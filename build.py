@@ -2203,6 +2203,20 @@ for f in 0..20 {
 }
 print(total + count)
 """
+ABLATE_SHAPED_SRC = """fn shape(k) {
+  var xs = f32s(64)
+  for i in 0..64 { xs[i] = (k * i) % 17 }
+  var s = 0
+  for i in 0..2000 { s += (k * i) % 7 }
+  return {k: k, xs: xs, parts: [s, "p{k}", nil, true, {deep: [1.5, false]}]}
+}
+var total = 0
+for f in 0..10 {
+  for k in 0..50 { var r = shape(k)  total += r.xs[3] + r.parts[0] + len(r.parts[1]) + (r.parts[3] ? 1 : 0) + r.parts[4].deep[0] }
+  frameMark()
+}
+print(total)
+"""
 CAUSAL_SRC = """fn heavy(n) { var s = 0  for i in 0..n { s += (i * 7) % 13 } return s }
 fn side(n) { var s = 0  for i in 0..n { s += (i * 3) % 11 } return s }
 var total = 0
@@ -2223,7 +2237,7 @@ def runner_profile_whatif(exe):
     if exe.suffix == ".wasm":
         return True, ""  # (child runs, and isolates on threads: the native binary's)
     d = ROOT / "build" / "profile" / ("profile_whatif" + exe.suffix)
-    tree(d, {"a.fut": ABLATE_SRC, "c.fut": CAUSAL_SRC})
+    tree(d, {"a.fut": ABLATE_SRC, "c.fut": CAUSAL_SRC, "s.fut": ABLATE_SHAPED_SRC})
     log, prof = d / "a.log", d / "a.prof"
     out = []
     r = subprocess.run([str(exe), "--record", str(log), str(d / "a.fut")], capture_output=True, text=True, timeout=60)
@@ -2232,6 +2246,13 @@ def runner_profile_whatif(exe):
         r = subprocess.run([str(exe), "--replay", str(log), "--profile", str(prof), "--ablate", "heavy", str(d / "a.fut")], capture_output=True, text=True, timeout=120)
         abl = next((json.loads(l) for l in prof.read_text().splitlines() if '"ablation"' in l), {}) if prof.exists() else {}
     impure = subprocess.run([str(exe), "--replay", str(log), "--profile", str(d / "b.prof"), "--ablate", "bump", str(d / "a.fut")], capture_output=True, text=True, timeout=120)
+    # a result of lists, maps and an f32s comes back the same (shaped)
+    shaped = {}
+    if subprocess.run([str(exe), "--record", str(d / "s.log"), str(d / "s.fut")], capture_output=True, timeout=60).returncode == 0:
+        sp = d / "s.prof"
+        sr = subprocess.run([str(exe), "--replay", str(d / "s.log"), "--profile", str(sp), "--ablate", "shape", str(d / "s.fut")], capture_output=True, text=True, timeout=120)
+        shaped = next((json.loads(l) for l in sp.read_text().splitlines() if '"ablation"' in l), {}) if sp.exists() else {}
+        out.append(f"shaped: {sr.stderr[-300:]} {shaped!r}")
     out.append(f"{r.stderr}\n  {abl!r}\n  impure: {impure.returncode} {impure.stderr[-300:]!r}")
     gains = {}
     for f in ("heavy", "side"):
@@ -2241,6 +2262,7 @@ def runner_profile_whatif(exe):
         gains[f] = next((x["gain"] for x in recs if x["speedup"] == 50), None)
         out.append(f"{f}: {c.stderr} {recs!r}")
     ok = (abl.get("calls") == 4000 and abl.get("sameEnd") is True and abl.get("share", 0) > 0.5
+          and shaped.get("calls") == 500 and shaped.get("sameEnd") is True
           and impure.returncode != 0 and "isn't pure" in impure.stderr
           and gains["heavy"] is not None and gains["heavy"] > 0.4 and gains["side"] is not None and abs(gains["side"]) < 0.25)
     return ok, "\n".join(out)

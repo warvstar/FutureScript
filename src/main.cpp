@@ -1182,7 +1182,7 @@ int main(int argc, char** argv) {
   }
   if (ablateAs >= 0) {  // a run of ablateRuns': keep f's results, or return them
     static std::string kept = ablateFile;
-    if (ablateAs == 0) atexit([] { std::ofstream(kept) << ablateDump(); });
+    if (ablateAs == 0) atexit([] { std::ofstream(kept, std::ios::binary) << ablateDump(); });
     else if (std::string s; !readFile(kept, s) || !ablateLoad(s)) return fprintf(stderr, "fut --ablate: can't read %s's kept results\n", ablateName.c_str()), 2;
   }
   if (!evidenceName.empty() && !evidenceChild) {  // two runs, f's results and f32's (evidenceRuns)

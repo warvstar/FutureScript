@@ -314,8 +314,8 @@ calls, both runs' `seconds`, the time `saved` and its `share`, both runs' median
 `frameMax`), and `sameEnd`: whether the run without f ended in the same state. It answers "what if f cost nothing"
 with f's real results, so the frame times are the program's own. Only a pure f can be ablated: if f does anything
 but return its result (writes a global, prints), the replay leaves the recording and fut says so. f runs in
-tier 1 in every run (its calls are counted and its results kept), and its results may be numbers, bools, nil or
-strings.
+tier 1 in every run (its calls are counted and its results kept), and its results may be numbers, bools, nil,
+strings, buffers (f32s, u32s, i32s, u8s), and lists and maps of them (a fresh copy each call, as f would make).
 
 **Causal profiling** (as [Coz](https://github.com/plasma-umass/coz) does): `fut --profile out --causal f
 [--speedups 0,25,50,75,100] game.fut` runs the program once for each speedup s. While f runs on one isolate, every

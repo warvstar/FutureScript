@@ -597,52 +597,102 @@ static V n_profileCount(V name, V n) {  // profileCount("hits", 3): adds to a co
 }
 // ---- fut --ablate f: f's results kept in one run and returned in place of running it in the next ----
 namespace {
-struct Kept { char k; double n; std::string s; };  // n: a number; t, f: a bool; z: nil; s: a string
-std::vector<Kept> kept;
+std::vector<std::string> kept;  // each call's result, encoded (ablateEncode)
 size_t keptAt;
 uint64_t ablateCalls;
 thread_local bool ablateInside;
+// A result as bytes another run reads back: n a number (8 bytes), t f z true false nil, s a string, l a list, m a map
+// (its keys and values in order), b a buffer (f32s and the like: its element kind, its count, its bytes)
+void put32(std::string& o, uint64_t n) { o.append((const char*)&n, 8); }
+bool encodeKept(std::string& o, V v, int depth) {
+  if (depth > 1000) return false;
+  if (isNum(v)) { double d = num(v); return o += 'n', o.append((const char*)&d, 8), true; }
+  if (v == TRUE_ || v == FALSE_ || v == NIL) return o += v == TRUE_ ? 't' : v == FALSE_ ? 'f' : 'z', true;
+  if (is(v, K::Str)) { auto t = as<Str>(v)->sv(); return o += 's', put32(o, t.size()), o.append(t), true; }
+  if (is(v, K::List)) {
+    auto& xs = as<List>(v)->v();
+    o += 'l', put32(o, xs.size());
+    for (V x : xs) if (!encodeKept(o, x, depth + 1)) return false;
+    return true;
+  }
+  if (is(v, K::Map)) {
+    auto& es = as<Map>(v)->e;
+    o += 'm', put32(o, es.size());
+    for (auto& [k, x] : es) if (!encodeKept(o, k, depth + 1) || !encodeKept(o, x, depth + 1)) return false;
+    return true;
+  }
+  if (is(v, K::Buf)) {
+    Buf* b = bufLive(v);
+    return o += 'b', o += b->et, put32(o, b->n), o.append((const char*)b->p, b->n * bufElem(b->et)), true;
+  }
+  return false;
+}
+struct KeptReader {
+  const std::string& s;
+  size_t at = 0;
+  uint64_t u64() { uint64_t n = 0; if (at + 8 <= s.size()) memcpy(&n, s.data() + at, 8); at += 8; return n; }
+  V get() {  // (each part made is in a list or map already, or on the stack: the collector sees it)
+    char k = at < s.size() ? s[at++] : 'z';
+    switch (k) {
+      case 'n': { uint64_t b = u64(); double d; memcpy(&d, &b, 8); return box(d); }
+      case 't': return TRUE_;
+      case 'f': return FALSE_;
+      case 's': { size_t n = u64(); V r = box(newStr(s.substr(at, n))); at += n; return r; }
+      case 'l': {
+        size_t n = u64();
+        List* l = make<List>();
+        volatile V keep = box(l);
+        (void)keep;
+        for (size_t i = 0; i < n; i++) { V x = get(); l->v().push_back(x); }
+        return box(l);
+      }
+      case 'm': {
+        size_t n = u64();
+        Map* m = make<Map>();
+        volatile V keep[2] = {box(m)};
+        (void)keep;
+        for (size_t i = 0; i < n; i++) { V key = get(); keep[1] = key; V x = get(); mapSet(m, key, x); }
+        return box(m);
+      }
+      case 'b': {
+        char et = s[at++];
+        size_t n = u64();
+        Buf* b = newBuf(et, n);
+        memcpy(b->p, s.data() + at, n * bufElem(et)), at += n * bufElem(et);
+        return box(b);
+      }
+      default: return NIL;
+    }
+  }
+};
 }  // namespace
 static V n_ablateIn() { return ablateInside ? FALSE_ : (ablateInside = true, TRUE_); }
 static V n_ablateKeep(V r) {
   ablateInside = false, ablateCalls++;
-  if (isNum(r)) kept.push_back({'n', num(r), {}});
-  else if (r == TRUE_ || r == FALSE_) kept.push_back({r == TRUE_ ? 't' : 'f', 0, {}});
-  else if (r == NIL) kept.push_back({'z', 0, {}});
-  else if (is(r, K::Str)) kept.push_back({'s', 0, std::string(as<Str>(r)->sv())});
-  else ERR("@argument fut --ablate %s: it returned a %s; ablation keeps numbers, bools, strings and nil", ablateName.c_str(), typeName(r));
+  std::string o;
+  if (!encodeKept(o, r, 0))
+    ERR("@argument fut --ablate %s: it returned a %s; ablation keeps numbers, bools, strings, nil, buffers (f32s, ...), and lists and maps of them", ablateName.c_str(), typeName(r));
+  kept.push_back(std::move(o));
   return r;
 }
 static V n_ablateNext() {
   ablateInside = false, ablateCalls++;
   if (keptAt >= kept.size()) ERR("@replay fut --ablate %s: this run called it more often than the run that kept its results (%zu calls): is it pure?", ablateName.c_str(), kept.size());
-  const Kept& k = kept[keptAt++];
-  return k.k == 'n' ? box(k.n) : k.k == 't' ? TRUE_ : k.k == 'f' ? FALSE_ : k.k == 's' ? box(newStr(k.s)) : NIL;
+  KeptReader r{kept[keptAt++]};
+  return r.get();
 }
-std::string ablateDump() {
+std::string ablateDump() {  // each result: its length, ':', its bytes
   std::string o;
-  char b[40];
-  for (auto& k : kept) {
-    if (k.k == 'n') snprintf(b, sizeof b, "n%.17g\n", k.n), o += b;
-    else if (k.k == 's') o += "s" + std::to_string(k.s.size()) + ":" + k.s + "\n";
-    else o += std::string(1, k.k) + "\n";
-  }
+  for (auto& k : kept) o += std::to_string(k.size()) + ":" + k;
   return o;
 }
 bool ablateLoad(const std::string& s) {
   for (size_t at = 0; at < s.size();) {
-    char k = s[at++];
-    if (k == 'n') {
-      char* end;
-      double n = strtod(s.c_str() + at, &end);
-      kept.push_back({'n', n, {}}), at = end - s.c_str() + 1;
-    } else if (k == 's') {
-      size_t colon = s.find(':', at);
-      if (colon == std::string::npos) return false;
-      size_t len = strtoull(s.c_str() + at, nullptr, 10);
-      kept.push_back({'s', 0, s.substr(colon + 1, len)}), at = colon + 1 + len + 1;
-    } else if (k == 't' || k == 'f' || k == 'z') kept.push_back({k, 0, {}}), at++;
-    else return false;
+    size_t colon = s.find(':', at);
+    if (colon == std::string::npos) return false;
+    size_t len = strtoull(s.c_str() + at, nullptr, 10);
+    if (colon + 1 + len > s.size()) return false;
+    kept.push_back(s.substr(colon + 1, len)), at = colon + 1 + len;
   }
   return true;
 }
