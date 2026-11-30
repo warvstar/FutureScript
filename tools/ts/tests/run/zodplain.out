@@ -1,0 +1,78 @@
+{"name":"ab","id":"i_1","level":"low","tags":[],"at":null}
+✖ Too small: expected string to have >=1 characters
+  → at name
+✖ Invalid string: must match pattern /^i_[0-9]+$/
+  → at id
+✖ Invalid input: expected int, received number
+  → at n
+✖ Invalid option: expected one of "low"|"high"
+  → at level
+✖ Too big: expected array to have <=2 items
+  → at tags
+✖ Invalid input: expected string, received undefined
+  → at at
+✖ not bad
+✖ Invalid discriminator value. Expected 'a' | 'b'
+  → at kind {"kind":"a","x":1}
+{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"string","enum":["low","high"]} {"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":3},"id":{"type":"string","pattern":"^i_[0-9]+$"},"n":{"type":"integer","exclusiveMinimum":0,"maximum":9007199254740991},"level":{"default":"low","type":"string","enum":["low","high"]},"tags":{"default":[],"maxItems":2,"type":"array","items":{"type":"string"}},"at":{"type":["string","null"]}},"required":["name","id","at"]}
+Invalid input: expected object, received number
+["a",2,"c"] [{"origin":"array","code":"too_big","maximum":2,"inclusive":true,"path":[],"message":"Too big: expected array to have <=2 items"}]
+["a",2] [{"expected":"string","code":"invalid_type","path":[1],"message":"Invalid input: expected string, received number"}]
+["a",2] [{"expected":"string","code":"invalid_type","path":[1],"message":"Invalid input: expected string, received number"},{"origin":"array","code":"too_small","minimum":5,"inclusive":true,"path":[],"message":"Too small: expected array to have >=5 items"}]
+["aa","bb","c"] [{"origin":"array","code":"too_big","maximum":2,"inclusive":true,"path":[],"message":"Too big: expected array to have <=2 items"}]
+["a",2,"c"] [{"origin":"array","code":"too_big","maximum":2,"inclusive":true,"path":[],"message":"Too big: expected array to have <=2 items"}]
+"bcd" [{"origin":"string","code":"too_big","maximum":2,"inclusive":true,"path":[],"message":"Too big: expected string to have <=2 characters"},{"origin":"string","code":"invalid_format","format":"regex","pattern":"/^a/","path":[],"message":"Invalid string: must match pattern /^a/"}]
+5 [{"expected":"string","code":"invalid_type","path":[],"message":"Invalid input: expected string, received number"}]
+3.5 [{"expected":"int","format":"safeint","code":"invalid_type","path":[],"message":"Invalid input: expected int, received number"}]
+3.5 [{"origin":"number","code":"too_big","maximum":2,"inclusive":true,"path":[],"message":"Too big: expected number to be <=2"},{"expected":"int","format":"safeint","code":"invalid_type","path":[],"message":"Invalid input: expected int, received number"}]
+{"a":1} [{"expected":"string","code":"invalid_type","path":["a"],"message":"Invalid input: expected string, received number"}]
+{"a":"xx"} [{"origin":"string","code":"too_big","maximum":1,"inclusive":true,"path":["a"],"message":"Too big: expected string to have <=1 characters"},{"code":"custom","path":[],"message":"r"}]
+[{"a":1},{"a":2}] [{"origin":"array","code":"too_big","maximum":1,"inclusive":true,"path":[],"message":"Too big: expected array to have <=1 items"}]
+["a",2,"c"] [{"origin":"array","code":"too_big","maximum":2,"inclusive":true,"path":[],"message":"Too big: expected array to have <=2 items"}]
+["a",2,"c"] [{"origin":"array","code":"too_big","maximum":2,"inclusive":true,"exact":true,"path":[],"message":"Too big: expected array to have exactly 2 items"}]
+["a",2,"c"] [{"expected":"string","code":"invalid_type","path":[1],"message":"Invalid input: expected string, received number"},{"origin":"array","code":"too_small","minimum":4,"inclusive":true,"exact":true,"path":[],"message":"Too small: expected array to have exactly 4 items"}]
+["a",2] [{"expected":"string","code":"invalid_type","path":[1],"message":"Invalid input: expected string, received number"}]
+["a","b","c"] [{"origin":"array","code":"too_big","maximum":2,"inclusive":true,"path":[],"message":"Too big: expected array to have <=2 items"}]
+[2] [{"expected":"string","code":"invalid_type","path":[0],"message":"Invalid input: expected string, received number"}]
+"abc" [{"origin":"string","code":"too_big","maximum":2,"inclusive":true,"path":[],"message":"Too big: expected string to have <=2 characters"},{"origin":"string","code":"too_small","minimum":5,"inclusive":true,"path":[],"message":"Too small: expected string to have >=5 characters"}]
+{"t":["a","b"],"u":"x"} [{"origin":"array","code":"too_big","maximum":1,"inclusive":true,"path":["t"],"message":"Too big: expected array to have <=1 items"},{"expected":"number","code":"invalid_type","path":["u"],"message":"Invalid input: expected number, received string"}]
+{"t":["a","b"]} [{"origin":"array","code":"too_big","maximum":1,"inclusive":true,"path":["t"],"message":"Too big: expected array to have <=1 items"}]
+[[1,2],["x"]] [{"origin":"array","code":"too_big","maximum":1,"inclusive":true,"path":[0],"message":"Too big: expected array to have <=1 items"},{"expected":"number","code":"invalid_type","path":[1,0],"message":"Invalid input: expected number, received string"}]
+["a","b","c"] [{"expected":"string","code":"invalid_type","path":[],"message":"Invalid input: expected string, received array"},{"origin":"array","code":"too_big","maximum":2,"inclusive":true,"path":[],"message":"Too big: expected array to have <=2 items"}]
+"abc" [{"expected":"array","code":"invalid_type","path":[],"message":"Invalid input: expected array, received string"},{"origin":"string","code":"too_big","maximum":2,"inclusive":true,"path":[],"message":"Too big: expected string to have <=2 characters"}]
+[1.5] [{"expected":"int","format":"safeint","code":"invalid_type","path":[0],"message":"Invalid input: expected int, received number"}]
+[1] [{"origin":"array","code":"too_small","minimum":3,"inclusive":true,"path":[],"message":"Too small: expected array to have >=3 items"},{"code":"custom","path":[],"message":"Invalid input"}]
+1152921504606847000 [{"code":"too_big","maximum":9007199254740991,"note":"Integers must be within the safe integer range.","origin":"int","inclusive":true,"path":[],"message":"Too big: expected int to be <=9007199254740991"}]
+1152921504606847000 [{"code":"too_big","maximum":9007199254740991,"note":"Integers must be within the safe integer range.","origin":"int","inclusive":true,"path":[],"message":"Too big: expected int to be <=9007199254740991"},{"origin":"number","code":"too_big","maximum":2,"inclusive":true,"path":[],"message":"Too big: expected number to be <=2"}]
+"😀😀😀" ok "😀😀😀"
+"😀😀😀" [{"origin":"string","code":"too_big","maximum":2,"inclusive":true,"path":[],"message":"Too big: expected string to have <=2 characters"}]
+"c" [{"code":"invalid_value","values":["a","b"],"path":[],"message":"Invalid option: expected one of \"a\"|\"b\""}]
+{"ab":1,"abc":2,"x":"y"} [{"code":"invalid_key","origin":"record","issues":[{"origin":"string","code":"too_big","maximum":2,"inclusive":true,"path":[],"message":"Too big: expected string to have <=2 characters"}],"path":["abc"],"message":"Invalid key in record"},{"expected":"number","code":"invalid_type","path":["x"],"message":"Invalid input: expected number, received string"}]
+[] [{"expected":"record","code":"invalid_type","path":[],"message":"Invalid input: expected record, received array"}]
+{"k":"w"} ok {"k":"w"}
+{"k":"x"} [{"expected":"number","code":"invalid_type","path":["n"],"message":"Invalid input: expected number, received undefined"}]
+{"k":"z"} [{"code":"invalid_union","errors":[],"note":"No matching discriminator","discriminator":"k","options":["x","y","w"],"path":["k"],"message":"Invalid discriminator value. Expected 'x' | 'y' | 'w'"}]
+{"a":null,"e":0} ok {"a":null,"d":true,"e":0}
+{"b":null,"c":null,"d":null} [{"expected":"string","code":"invalid_type","path":["a"],"message":"Invalid input: expected string, received undefined"},{"expected":"string","code":"invalid_type","path":["c"],"message":"Invalid input: expected string, received null"},{"expected":"boolean","code":"invalid_type","path":["d"],"message":"Invalid input: expected boolean, received null"},{"code":"invalid_type","expected":"nonoptional","path":["e"],"message":"Invalid input: expected nonoptional, received undefined"}]
+{} [{"expected":"string","code":"invalid_type","path":["a"],"message":"Invalid input: expected string, received undefined"},{"code":"invalid_type","expected":"nonoptional","path":["e"],"message":"Invalid input: expected nonoptional, received undefined"}]
+"https://a.b/c" ok "https://a.b/c"
+"http://a.b" [{"code":"invalid_format","format":"url","note":"Invalid protocol","pattern":"^https$","path":[],"message":"Invalid URL"}]
+"nope" [{"code":"invalid_format","format":"url","path":[],"message":"Invalid URL"}]
+"https://" [{"code":"invalid_format","format":"url","path":[],"message":"Invalid URL"}]
+"aGk=" ok "aGk="
+"a" [{"code":"invalid_format","format":"base64","path":[],"message":"Invalid base64-encoded string"}]
+"  a " [{"origin":"string","code":"too_small","minimum":2,"inclusive":true,"path":[],"message":"Too small: expected string to have >=2 characters"}]
+"  ab " ok "ab"
+null [{"expected":"number","code":"invalid_type","received":"NaN","path":[],"message":"Invalid input: expected number, received NaN"}]
+null [{"expected":"number","code":"invalid_type","received":"Infinity","path":[],"message":"Invalid input: expected number, received Infinity"}]
+"1" [{"expected":"number","code":"invalid_type","path":[],"message":"Invalid input: expected number, received string"}]
+[1] [{"expected":"object","code":"invalid_type","path":[],"message":"Invalid input: expected object, received array"}]
+{"$schema":"https://json-schema.org/draft/2020-12/schema","minItems":3,"type":"array","items":{"maxItems":1,"type":"array","items":{"type":"number"}}} {"$schema":"https://json-schema.org/draft/2020-12/schema","minItems":3,"type":"array","items":{"maxItems":1,"type":"array","items":{"type":"number"}}}
+{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","propertyNames":{"type":"string","maxLength":2},"additionalProperties":{"type":"number"}} {"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","propertyNames":{"type":"string","maxLength":2},"additionalProperties":{"type":"number"}}
+{"$schema":"https://json-schema.org/draft/2020-12/schema","oneOf":[{"type":"object","properties":{"k":{"type":"string","const":"x"},"n":{"type":"number"}},"required":["k","n"]},{"type":"object","properties":{"k":{"type":"string","enum":["y","w"]}},"required":["k"]}]} {"$schema":"https://json-schema.org/draft/2020-12/schema","oneOf":[{"type":"object","properties":{"k":{"type":"string","const":"x"},"n":{"type":"number"}},"required":["k","n"],"additionalProperties":false},{"type":"object","properties":{"k":{"type":"string","enum":["y","w"]}},"required":["k"],"additionalProperties":false}]}
+{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"a":{"type":["string","null"]},"b":{"type":["number","null"]},"c":{"type":"string"},"d":{"default":true,"type":"boolean"},"e":{}},"required":["a","e"]} {"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"a":{"type":["string","null"]},"b":{"type":["number","null"]},"c":{"type":"string"},"d":{"default":true,"type":"boolean"},"e":{}},"required":["a","d","e"],"additionalProperties":false}
+{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"string","format":"uri"} {"$schema":"https://json-schema.org/draft/2020-12/schema","type":"string","format":"uri"}
+{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"string","format":"base64","contentEncoding":"base64","pattern":"^$|^(?:[0-9a-zA-Z+/]{4})*(?:(?:[0-9a-zA-Z+/]{2}==)|(?:[0-9a-zA-Z+/]{3}=))?$"} {"$schema":"https://json-schema.org/draft/2020-12/schema","type":"string","format":"base64","contentEncoding":"base64","pattern":"^$|^(?:[0-9a-zA-Z+/]{4})*(?:(?:[0-9a-zA-Z+/]{2}==)|(?:[0-9a-zA-Z+/]{3}=))?$"}
+{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"string","minLength":2} {"$schema":"https://json-schema.org/draft/2020-12/schema","type":"string","minLength":2}
+{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"integer","minimum":-9007199254740991,"maximum":2} {"$schema":"https://json-schema.org/draft/2020-12/schema","type":"integer","minimum":-9007199254740991,"maximum":2}
+{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"string","enum":["a","b"]} {"$schema":"https://json-schema.org/draft/2020-12/schema","type":"string","enum":["a","b"]}

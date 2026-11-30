@@ -2,7 +2,8 @@
 // uses (schemas, checks, parse/safeParse, prettifyError, toJSONSchema), written in fut over fut values, with zod's
 // issues and messages. Not zod's code: its behavior, checked against it (tools/ts/tests/run/zod.ts).
 // undefined and null: fut has one nil. A key missing from an object is undefined, and a key holding nil is null
-// (so a JSON null reads as JS's); a nil given to parse() is undefined. Lengths count UTF-16 units as JS does.
+// (so a JSON null reads as JS's); a nil given to parse() is undefined. A string's length is in code points, as zod
+// 4.6 counts it.
 
 import "std/js"
 
@@ -81,16 +82,24 @@ var MISSING = Missing()
 
 // ---- what parsing collects
 
-// ctx: {issues, stops}: stops[i] says issue i ends the checks after it (a wrong type does; a failed check doesn't).
-fn newCtx(): map { return {issues: [], stops: []} }
-fn add(ctx: map, issue: map, stops: bool) {
+// ctx: {issues, stops, hard}: stops[i] says issue i ends the checks after it (a wrong type does; a failed check
+// doesn't), except those of a length; hard[i] that it ends those too (a number that isn't whole, a list too long to
+// read), and its holders' checks.
+fn newCtx(): map { return {issues: [], stops: [], hard: []} }
+fn add(ctx: map, issue: map, stops: bool, hard?: bool) {
   ctx.issues.push(issue)
-  ctx.stops.push(stops)
+  ctx.stops.push(stops || hard == true)
+  ctx.hard.push(hard == true)
 }
 fn stopped(ctx: map, from: num): bool {
   for i in from..len(ctx.stops) { if ctx.stops[i] { return true } }
   return false
 }
+fn halted(ctx: map, from: num): bool {
+  for i in from..len(ctx.hard) { if ctx.hard[i] { return true } }
+  return false
+}
+fn sized(k: str): bool { return k == "min" || k == "max" || k == "length" }
 fn received(v: any): str {
   if v == MISSING { return "undefined" }
   var t = typeOf(v)
@@ -108,7 +117,12 @@ fn received(v: any): str {
   return "object"
 }
 fn typeIssue(expected: str, v: any, path: list, ctx: map) {
-  add(ctx, {expected: expected, code: "invalid_type", path: path, message: "Invalid input: expected {expected}, received {received(v)}"}, true)
+  var got = received(v)
+  var issue = {expected: expected, code: "invalid_type"}
+  if got == "NaN" || got == "Infinity" || got == "-Infinity" { issue.received = got }
+  issue.path = path
+  issue.message = "Invalid input: expected {expected}, received {got}"
+  add(ctx, issue, true)
 }
 // A check's own message: from a str, or {message} / {error}.
 fn custom(p: any): any {
@@ -117,18 +131,10 @@ fn custom(p: any): any {
   if typeOf(p) == "map" { return p.message ?? p.error }
   return nil
 }
-// JS's string length: UTF-16 units.
+// A string's length as zod counts it: code points.
 fn units(s: str): num {
   var n = 0
-  var i = 0
-  var size = len(s)
-  while i < size {
-    var b = s.byte(i)
-    if b < 0x80 { n += 1 i += 1 }
-    else if b < 0xE0 { n += 1 i += 2 }
-    else if b < 0xF0 { n += 1 i += 3 }
-    else { n += 2 i += 4 }
-  }
+  for i in 0..len(s) { if (s.byte(i) & 0xC0) != 0x80 { n += 1 } }
   return n
 }
 fn quoted(v: any): str { return js.stringify(v) }
@@ -334,7 +340,7 @@ pub class Schema {
     }
     var start = len(ctx.issues)
     var out = v
-    if k == "string" { if typeOf(v) != "string" { typeIssue("string", v, path, ctx) return v } }
+    if k == "string" { if typeOf(v) != "string" { typeIssue("string", v, path, ctx) return self.sizes(v, path, ctx, start) } }
     else if k == "number" {
       if typeOf(v) != "number" || v != v || v == inf || v == -inf { typeIssue("number", v, path, ctx) return v }
     }
@@ -350,7 +356,20 @@ pub class Schema {
     }
     else if k == "object" { if !isObject(v) || js.isArray(v) { typeIssue("object", v, path, ctx) return v } out = self.object(v, path, ctx) }
     else if k == "array" {
-      if typeOf(v) != "list" { typeIssue("array", v, path, ctx) return v }
+      if typeOf(v) != "list" { typeIssue("array", v, path, ctx) return self.sizes(v, path, ctx, start) }
+      // a list longer than its leading size checks allow: that is all that's said (none of it is read)
+      for ch in self.checks {
+        if !sized(ch.k) { break }
+        if ch.k != "min" && len(v) > ch.n {
+          var exact = ch.k == "length"
+          var issue = {origin: "array", code: "too_big", maximum: ch.n, inclusive: true}
+          if exact { issue.exact = true }
+          issue.path = path
+          issue.message = ch.msg ?? "Too big: expected array to have {exact ? "exactly " : "<="}{js.numberText(ch.n)} items"
+          add(ctx, issue, true, true)
+          return v
+        }
+      }
       out = []
       for i in 0..len(v) { out.push(self.element.run(v[i], [...path, i], ctx)) }
     }
@@ -358,11 +377,18 @@ pub class Schema {
     else if k == "union" { return self.union(v, path, ctx) }
     else if k == "du" { return self.du(v, path, ctx) }
     else if k == "never" { typeIssue("never", v, path, ctx) return v }
+    // a check of a length runs unless an issue ended every check; the others, unless one ended this value's
     for ch in self.checks {
-      if stopped(ctx, start) { break }
+      if sized(ch.k) ? halted(ctx, start) : stopped(ctx, start) { continue }
       out = self.check(ch, out, path, ctx)
     }
     return out
+  }
+  // A value of the wrong type still has its length checked if it has one (a list for a string, or the reverse).
+  fn sizes(v: any, path: list, ctx: map, start: num): any {
+    if typeOf(v) != "string" && typeOf(v) != "list" { return v }
+    for ch in self.checks { if sized(ch.k) && !halted(ctx, start) { self.check(ch, v, path, ctx) } }
+    return v
   }
 
   fn object(v: any, path: list, ctx: map): map {
@@ -370,6 +396,10 @@ pub class Schema {
     for key in self.shape.keys() {
       var s = self.shape[key]
       var has = hasField(v, key)
+      if s.kind == "any" && !has {
+        add(ctx, {code: "invalid_type", expected: "nonoptional", path: [...path, key], message: "Invalid input: expected nonoptional, received undefined"}, true)
+        continue
+      }
       var r = s.run(has ? v[key] : MISSING, [...path, key], ctx)
       if r == MISSING { r = nil }
       if r != nil || has || s.kind == "default" { out[key] = r }
@@ -421,7 +451,10 @@ pub class Schema {
     return v
   }
   fn du(v: any, path: list, ctx: map): any {
-    if !isObject(v) || js.isArray(v) { typeIssue("object", v, path, ctx) return v }
+    if !isObject(v) || js.isArray(v) {
+      add(ctx, {code: "invalid_type", expected: "object", path: path, message: "Invalid input: expected object, received {received(v)}"}, true)
+      return v
+    }
     var d = fieldOf(v, self.discriminator)
     var all = []
     for s in self.options {
@@ -476,9 +509,10 @@ pub class Schema {
       return v
     }
     if k == "int" {
-      if v != int(v) { add(ctx, {expected: "int", format: "safeint", code: "invalid_type", path: path, message: ch.msg ?? "Invalid input: expected int, received number"}, true) }
-      else if v > SAFE { add(ctx, {origin: "number", code: "too_big", maximum: SAFE, inclusive: true, path: path, message: "Too big: expected int to be <={SAFE}"}, true) }
-      else if v < -SAFE { add(ctx, {origin: "number", code: "too_small", minimum: -SAFE, inclusive: true, path: path, message: "Too small: expected int to be >=-{SAFE}"}, true) }
+      var note = "Integers must be within the safe integer range."
+      if v != floor(v) { add(ctx, {expected: "int", format: "safeint", code: "invalid_type", path: path, message: ch.msg ?? "Invalid input: expected int, received number"}, true, true) }
+      else if v > SAFE { add(ctx, {code: "too_big", maximum: SAFE, note: note, origin: "int", inclusive: true, path: path, message: "Too big: expected int to be <={SAFE}"}, false) }
+      else if v < -SAFE { add(ctx, {code: "too_small", minimum: -SAFE, note: note, origin: "int", inclusive: true, path: path, message: "Too small: expected int to be >=-{SAFE}"}, false) }
       return v
     }
     if k == "regex" {
@@ -525,7 +559,7 @@ pub class Schema {
       return v
     }
     if k == "refine" {
-      if !js.truthy(ch.f(v)) {
+      if !js.truthy(arity(ch.f)[1] == 0 ? ch.f() : ch.f(v)) {
         var p = ch.path == nil ? path : [...path, ...ch.path]
         add(ctx, {code: "custom", path: p, message: ch.msg ?? "Invalid input"}, false)
       }
@@ -535,6 +569,8 @@ pub class Schema {
   }
 
   // ---- JSON Schema
+  // toJSONSchema(self, {io}): what convert mode's code calls on a schema it doesn't know (as on its own schemas).
+  fn jsonSchema(io?: str): map { return self.json(io ?? "output", true) }
   fn json(io: str, top: bool): map {
     var k = self.kind
     var out = {}

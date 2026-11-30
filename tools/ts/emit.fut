@@ -3,6 +3,7 @@
 // output calls std/js (imported as js). What fut can't express is an error ending in a [ts-...] code.
 
 import "./parser.fut" as ps
+import "./zodgen.fut" as zg
 import "std/strings"
 
 // ---- types: {t} with t one of num str bool nil any list map fn inst obj; opt: nil allowed too; el: a list's
@@ -349,6 +350,9 @@ pub class Project {
   var modules: map = {}   // path (no extension) -> Module info
   var classes: map = {}   // class name -> its declaration (a later one with the same name wins)
   var shims: map = {}     // packages imported, done by tools/ts/shims/<name>.fut (copied to out/_shims)
+  var zod: map = {}       // convert mode: "mod:name" -> the zod schema const name is (zodgen's node), or false
+  var zodUses: any = nil  // convert mode: "mod:name" -> how the schema is used: {parse, safeParse, json, value}
+  var zodHelpers: any = nil  // shims/zodchecks.fut's functions: name -> text
   fn init() {}
 }
 
@@ -446,6 +450,16 @@ fn relPath(a: str, b: str): str {
   for i in same..len(to) { parts.push(to[i]) }
   return parts.join("/")
 }
+fn lowerFirst(s: str): str { return s == "" ? s : strings.lower(s[0]) + s.slice(1, s.len()) }
+fn capFirst(s: str): str { return s == "" ? s : strings.upper(s[0]) + s.slice(1, s.len()) }
+// Where the shims for npm packages are: $FUT_TS/shims, else tools/ts/shims under the working directory.
+pub fn shimDir(): str {
+  var home = env("FUT_TS")
+  for d in [home == nil ? nil : home + "/shims", "tools/ts/shims", "shims"] {
+    if d != nil && readFile(d + "/zod.fut") != nil { return d }
+  }
+  throw "can't find the translator's shims (tools/ts/shims): run from the fut repository, or set FUT_TS to tools/ts [ts-import]"
+}
 fn declNames(s: map): list {
   if s.k == "FnDecl" || s.k == "ClassDecl" || s.k == "Enum" || s.k == "Interface" || s.k == "TypeAlias" { return [s.name] }
   if s.k == "Var" {
@@ -486,6 +500,9 @@ pub class Emitter {
   var modAlias: map = {}   // module path -> the alias this module imports it as
   var stdUsed: map = {}    // convert mode: the std packages its rewrites call (lists, strings, math)
   var typeMod: str = ""    // the module whose names the type being read uses (its own, or an imported type's)
+  var zodHere: list = []   // convert mode: this module's zod schemas, {c, ir}, in order
+  var zodPatterns: map = {}  // their regexes: "source/flags" -> the var it's compiled into
+  var zodTaken: map = {}   // the names written for them
   fn init(proj: Project, mod: Module, file: str) {
     self.proj = proj
     self.mod = mod
@@ -549,11 +566,22 @@ pub class Emitter {
       for e in s.extends { var ms = self.objMembers(e) if ms == nil { items = nil break } for m in ms { items.push({m: m, multi: false}) } }
       for m in s.body.members { if items != nil { items.push({m: m, multi: true}) } }
       text = items == nil ? "map" : self.shapeText(items)
-    } else { text = self.typeText(s.type, true) }
+    } else {
+      var zr = s.type.k == "TRef" ? self.zodRef(s.type) : nil
+      if zr == nil { text = self.typeText(s.type, true) }
+      else {
+        // z.infer<typeof X>: X's type, written where X is (unless this is another name for it)
+        var c = self.zodConstIn(zr.name, zr.mod)
+        if c != nil && self.zodInput(c) == zr.input {
+          if zr.name == s.name && zr.mod == self.mod.path { return }
+          text = self.zodQual(zr.mod) + futName(zr.name)
+        } else { text = self.typeText(self.zodNode(zr), true) }
+      }
+    }
     self.w((pub ? "pub " : "") + "type " + self.typeName(s.name, self.mod) + " = " + text)
   }
   // A type's fut name: a TS type may share its name with a value, which fut doesn't allow (it gets Type after it).
-  fn typeName(name: str, m: Module): str { return m.values.has(name) ? futName(name) + "Type" : futName(name) }
+  fn typeName(name: str, m: Module): str { return m.values.has(name) && self.zodConstIn(name, m.path) == nil ? futName(name) + "Type" : futName(name) }
   // The members of an object type, or of the interface or alias it names; nil if it isn't one.
   fn objMembers(n: any): any {
     if n == nil { return nil }
@@ -652,8 +680,8 @@ pub class Emitter {
     }
     if k == "TRef" {
       var name = n.name
-      var zn = self.zodOf(n)
-      if zn != nil { return self.typeText(zn, multi) }
+      var zr = self.zodRef(n)
+      if zr != nil { return self.typeText(zr, multi) }
       var a0 = len(n.args) > 0 ? self.typeText(n.args[0], false) : "any"
       if name == "Array" || name == "ReadonlyArray" { return a0 == "any" ? "list" : "list<" + a0 + ">" }
       if name == "Record" { var v = len(n.args) > 1 ? self.typeText(n.args[1], false) : "any" return v == "any" ? "map" : "map<str, " + v + ">" }
@@ -677,6 +705,11 @@ pub class Emitter {
   // ---- zod schemas as types: z.infer<typeof X> (z.output, z.input) is the type X checks for
   // The TS type node for z.infer<typeof X> (n), or nil if n isn't one or X isn't a schema we can read.
   fn zodOf(n: map): any {
+    var zr = self.zodRef(n)
+    return zr == nil ? nil : self.zodNode(zr)
+  }
+  // z.infer<typeof X> as {k: "TZod", name, mod, input}: the schema const it names; nil if it isn't one.
+  fn zodRef(n: map): any {
     var name = n.name
     var dot = name.find(".")
     var last = dot >= 0 ? name.slice(dot + 1, name.len()) : name
@@ -685,7 +718,7 @@ pub class Emitter {
     if q.has(".") { return nil }
     var found = self.schemaConst(q, self.typeMod, 0)
     if found == nil { return nil }
-    return self.zodNode({k: "TZod", name: found.name, mod: found.mod, input: last == "input"})
+    return {k: "TZod", name: found.name, mod: found.mod, input: last == "input"}
   }
   // Where const name, as module path sees it, is declared: {name, mod, init}; nil if it isn't a const there.
   fn schemaConst(name: str, path: str, depth: num): any {
@@ -719,6 +752,8 @@ pub class Emitter {
   }
   // The type alias that names schema z (type A = z.infer<typeof X>), as fut text here; nil if none.
   fn zodAlias(z: map): any {
+    var c = self.zodConstIn(z.name, z.mod)
+    if c != nil && self.zodInput(c) == z.input { return self.zodQual(z.mod) + futName(z.name) }
     if z.input || !self.proj.modules.has(z.mod) { return nil }
     var m = self.proj.modules[z.mod]
     for k in m.types.keys() {
@@ -820,17 +855,274 @@ pub class Emitter {
     }
     if o.k != "Obj" { return nil }
     var members = []
+    // a key given again (after a spread of another such object) keeps its place, as in a JS object
+    fn put(m: map) {
+      for i in 0..len(members) { if members[i].name == m.name { members[i] = m return } }
+      members.push(m)
+    }
     for pr in o.props {
+      if pr.kind == "spread" {
+        var more = self.zodObject(pr.value, mod, input, l)
+        if more == nil { return nil }
+        for m in more.t.members { put(m) }
+        continue
+      }
       if pr.kind != "init" || pr.key == nil || !(pr.key.k == "Name" || pr.key.k == "Str") { return nil }
       var r = self.zodTs(pr.value, mod, input)
       if r == nil { return nil }
-      members.push({name: pr.key.v, optional: r.opt, type: r.t, line: pr.line})
+      put({name: pr.key.v, optional: r.opt, type: r.t, line: pr.line})
     }
     return {t: {k: "TObj", members: members, line: l}, opt: false}
   }
   fn zodMembers(z: map): any {
     var n = self.zodNode(z)
     return n.k == "TObj" ? n.members : nil
+  }
+  // ---- convert mode: zod schemas as fut types and plain checks (zodgen.fut writes the checks)
+  // Schema const c ({name, mod, init}) read as zodgen's data; nil if it isn't a schema zodgen reads (it then stays
+  // on the zod shim).
+  fn zodIR(c: map): any {
+    if !self.convert { return nil }
+    var key = c.mod + ":" + c.name
+    var z = self.proj.zod
+    if z.has(key) { return z[key] == false ? nil : z[key] }
+    z[key] = false  // (while it's read: a schema that contains itself isn't read)
+    var ir = zg.read(c.init, c.mod, self.zodCx())
+    if ir != nil { z[key] = ir }
+    return ir
+  }
+  fn zodCx(): map {
+    return {resolve: fn(name: str, mod: str): any { return self.schemaConst(name, mod, 0) }, irOf: fn(c: map): any { return self.zodIR(c) }}
+  }
+  // The schema const name (as module path sees it) is, if zodgen reads it: {name, mod, init}; else nil.
+  fn zodConst(name: str, path: str): any {
+    if !self.convert { return nil }
+    var c = self.schemaConst(name, path, 0)
+    return c != nil && self.zodIR(c) != nil ? c : nil
+  }
+  // The same, for a schema declared in module path itself.
+  fn zodConstIn(name: str, path: str): any {
+    var c = self.zodConst(name, path)
+    return c != nil && c.mod == path ? c : nil
+  }
+  // The schema identifier e names here (not a local of the same name); nil if none.
+  fn zodConstHere(e: map): any {
+    if e.k != "Ident" || (e.has("ref") && e.ref.depth > 0) { return nil }
+    return self.zodConst(e.name, self.mod.path)
+  }
+  // Is schema c's type (the fut type named after it) what it accepts, rather than what it gives back? It is when the
+  // module declares type X = z.input<typeof X>.
+  fn zodInput(c: map): bool {
+    var t = self.proj.modules[c.mod].types[c.name]
+    return t != nil && t.k == "TRef" && strings.endsWith(t.name, "input") && len(t.args) == 1 && t.args[0].k == "TQuery" && t.args[0].name == c.name
+  }
+  // What names module path's things here: "" for this module, else its alias and a dot.
+  fn zodQual(path: str): str { return path == self.mod.path ? "" : self.moduleAlias(path) + "." }
+  // How schema c is used across the project: {parse, safeParse, json, value} (value: as a value, not one of those).
+  fn zodUse(c: map): map {
+    if self.proj.zodUses == nil {
+      self.proj.zodUses = {}
+      for path in self.proj.modules.keys() { self.zodScan(self.proj.modules[path].tree.body, path, 0) }
+    }
+    var u = self.proj.zodUses[c.mod + ":" + c.name]
+    return u ?? {}
+  }
+  fn zodMark(e: map, path: str, what: str): bool {
+    if e.k != "Ident" { return false }
+    var c = self.zodConst(e.name, path)
+    if c == nil { return false }
+    var key = c.mod + ":" + c.name
+    if !self.proj.zodUses.has(key) { self.proj.zodUses[key] = {} }
+    self.proj.zodUses[key][what] = true
+    return true
+  }
+  fn zodScan(n: any, path: str, depth: num) {
+    if depth > 400 { return }
+    var t = typeOf(n)
+    if t == "list" { for x in n { self.zodScan(x, path, depth + 1) } return }
+    if t != "map" { return }
+    var k = n.k
+    if k == "Var" {
+      for d in n.decls {
+        if d.init == nil { continue }
+        // a schema's own expression, or an object of schemas: read as schemas, not uses
+        if d.target.k == "Ident" {
+          var c = self.zodConst(d.target.name, path)
+          if c != nil && c.mod == path && c.init == d.init { continue }
+          if d.init.k == "Obj" && zg.shapeOf(d.init, path, self.zodCx(), 0) != nil { continue }
+        }
+        self.zodScan(d.init, path, depth + 1)
+      }
+      return
+    }
+    if k == "Call" && n.callee.k == "Member" {
+      var c = n.callee
+      var m = c.name
+      if (m == "parse" || m == "safeParse" || m == "parseAsync" || m == "safeParseAsync") && self.zodMark(c.e, path, m.has("safe") ? "safeParse" : "parse") { self.zodScan(n.args, path, depth + 1) return }
+      if c.e.k == "Ident" && c.e.name == "z" && m == "toJSONSchema" && len(n.args) > 0 && self.zodMark(n.args[0], path, "json") { self.zodScan(n.args.slice(1, len(n.args)), path, depth + 1) return }
+    }
+    if k == "Ident" { self.zodMark(n, path, "value") return }
+    for key in n.keys() {
+      if key == "ref" || key == "binding" || key == "type" || key == "ret" || key == "params" || key == "param" || key == "typeArgs" { continue }
+      var x = n[key]
+      var tx = typeOf(x)
+      if tx == "map" || tx == "list" { self.zodScan(x, path, depth + 1) }
+    }
+  }
+  // A schema const's declaration: its type (X), the regexes and refine functions its checks use, and X as a value
+  // (XSchema: its parse, safeParse and jsonSchema) if code uses it as one. "" for an object of schemas (z.object's
+  // fields: nothing of its own); nil if it isn't a schema zodgen reads.
+  fn zodDecl(name: str, init: map, pub: bool, line: num): any {
+    var c = {name: name, mod: self.mod.path, init: init}
+    var ir = self.zodIR(c)
+    if ir == nil {
+      if init.k == "Obj" && len(init.props) > 0 && zg.shapeOf(init, self.mod.path, self.zodCx(), 0) != nil {
+        if !self.zodUse(c).has("value") { return "" }
+        self.note(line, "zod: an object of schemas used as a value stays on the zod shim")
+      }
+      return nil
+    }
+    self.zodHere.push({c: c, ir: ir})
+    var p = pub ? "pub " : ""
+    var tnode = self.zodNode({k: "TZod", name: name, mod: self.mod.path, input: self.zodInput(c)})
+    var multi = tnode.k == "TObj"
+    if multi { for m in tnode.members { if m.line == nil || m.line < line { multi = false } } }
+    var parts = [p + "type " + futName(name) + " = " + self.typeText(tnode, multi)]
+    var ex = []
+    zg.extras(ir, "", ex)
+    for x in ex {
+      if x.k == "regex" {
+        var key = x.src + "/" + x.flags
+        if self.zodPatterns.has(key) { continue }
+        var builtin = x.src == zg.URL_SRC || x.src == zg.EMAIL_SRC || x.src == zg.BASE64_SRC
+        var nm = self.zodName(builtin ? x.key + "Pattern" : lowerFirst(name) + capFirst(x.key) + "Pattern")
+        self.zodPatterns[key] = nm
+        self.stdUsed["regex"] = true
+        parts.push("var " + nm + " = regex.compile(" + quote(x.src) + (x.flags == "" ? "" : ", " + quote(x.flags)) + ")")
+      } else if !x.check.has("rule") {
+        var nm = self.zodName(lowerFirst(name) + capFirst(x.key) + "Rule")
+        x.check.rule = nm
+        parts.push("fn " + nm + self.function(x.check.f, false))
+      }
+    }
+    if self.zodUse(c).has("value") {
+      var cap = capFirst(name)
+      parts.push(p + "var " + futName(name) + "Schema = \{parse: parse" + cap + ", safeParse: safeParse" + cap + ", jsonSchema: jsonSchema" + cap + "\}")
+    }
+    return parts.join("; ")
+  }
+  // A name for something written for the schemas, unlike this module's own.
+  fn zodName(base: str): str {
+    var n = base
+    var i = 2
+    while self.zodTaken.has(n) || self.mod.values.has(n) || self.mod.types.has(n) { n = base + str(i) i += 1 }
+    self.zodTaken[n] = true
+    return n
+  }
+  // X.parse(v), X.safeParse(v) (X a schema), z.toJSONSchema(s, {io}), z.prettifyError(e): the plain fut for them;
+  // nil if e isn't one.
+  fn zodCall(e: map): any {
+    var c = e.callee
+    if c.k != "Member" || c.optional || self.hasSpread(e.args) { return nil }
+    var o = c.e
+    var m = c.name
+    if (m == "parse" || m == "safeParse" || m == "parseAsync" || m == "safeParseAsync") && len(e.args) >= 1 {
+      var zc = self.zodConstHere(o)
+      if zc == nil { return nil }
+      var safe = m.has("safe")
+      self.note(e.line, safe ? "zod: the error's message is what prettifyError writes, not zod's JSON" : "zod: a failed parse throws \{name, message, issues\}; message is what prettifyError writes, not zod's JSON")
+      return self.zodQual(zc.mod) + (safe ? "safeParse" : "parse") + capFirst(zc.name) + "(" + self.expr(e.args[0]) + ")"
+    }
+    if o.k != "Ident" || self.shimOf(o) != "zod" { return nil }
+    if m == "prettifyError" && len(e.args) == 1 { return "zodPretty(" + self.zodParen(e.args[0]) + ".issues)" }
+    if m == "toJSONSchema" && len(e.args) >= 1 {
+      var io = "\"output\""
+      if len(e.args) > 1 {
+        var p = e.args[1]
+        if p.k == "Obj" {
+          for pr in p.props {
+            if pr.kind == "init" && pr.key != nil && pr.key.v == "io" { io = pr.value.k == "Str" ? quote(pr.value.v) : "(" + self.expr(pr.value) + " ?? \"output\")" }
+            else if pr.kind != "init" { io = "(" + self.expr(p) + ").io ?? \"output\"" }
+          }
+        } else { io = "(" + self.expr(p) + ").io ?? \"output\"" }
+      }
+      var zc = self.zodConstHere(e.args[0])
+      if zc != nil { return self.zodQual(zc.mod) + "jsonSchema" + capFirst(zc.name) + "(" + io + ")" }
+      return self.zodParen(e.args[0]) + ".jsonSchema(" + io + ")"
+    }
+    return nil
+  }
+  fn zodParen(e: map): str { var t = self.expr(e) return simpleText(t) ? t : "(" + t + ")" }
+  // This module's schemas' functions, written after its own code: check<X>, and parse<X>, safeParse<X> and
+  // jsonSchema<X> where they're used.
+  fn zodTail(): str {
+    if len(self.zodHere) == 0 { return "" }
+    var reserved = {}
+    for k in self.mod.values.keys() { reserved[k] = true }
+    for k in self.zodTaken.keys() { reserved[k] = true }
+    for k in self.imports.keys() { var a = self.imports[k] reserved[a.find(".") >= 0 ? a.slice(0, a.find(".")) : a] = true }
+    var gcx = {
+      checkFn: fn(n: map): str { return self.zodQual(n.mod) + "check" + capFirst(n.name) },
+      pattern: fn(src: str, flags: str): str { return self.zodPatterns[src + "/" + flags] },
+      rule: fn(ch: map): str { return ch.rule },
+      std: fn(pkg: str) { self.stdUsed[pkg] = true }
+    }
+    var out = ["\n"]
+    for h in self.zodHere {
+      var name = h.c.name
+      var cap = capFirst(name)
+      var p = self.exported(name) ? "pub " : ""
+      var use = self.zodUse(h.c)
+      var tn = futName(name)
+      var body = zg.Gen(gcx, reserved).body(h.ir)
+      out.push("\n// " + name + "'s checks: v as the schema gives it back (defaults filled in, keys it doesn't name left out), what's\n// wrong with it pushed to ctx.issues. has: v is there at all; at: its path.\n")
+      out.push(p + "fn check" + cap + "(v: any, has: bool, at: list, ctx: map): any \{\n" + body + "\n  return v\n\}\n")
+      if use.has("parse") || use.has("value") {
+        out.push("// v as " + name + " gives it back; throws \{name: \"ZodError\", message, issues\} where it doesn't fit.\n")
+        out.push(p + "fn parse" + cap + "(v: any): " + tn + " \{\n  var ctx = \{issues: [], stops: 0, hard: 0\}\n  var out = check" + cap + "(v, v != nil, [], ctx)\n  if len(ctx.issues) > 0 \{ throw zodError(ctx.issues) \}\n  return out\n\}\n")
+      }
+      if use.has("safeParse") || use.has("value") {
+        out.push("// \{success: true, data\}, or \{success: false, error: \{name: \"ZodError\", message, issues\}\}.\n")
+        out.push(p + "fn safeParse" + cap + "(v: any): map \{\n  var ctx = \{issues: [], stops: 0, hard: 0\}\n  var out = check" + cap + "(v, v != nil, [], ctx)\n  if len(ctx.issues) > 0 \{ return \{success: false, error: zodError(ctx.issues)\} \}\n  return \{success: true, data: out\}\n\}\n")
+      }
+      if use.has("json") || use.has("value") {
+        var jin = zg.literal(zg.jsonOf(h.ir, "input", true), "    ", 116)
+        var jout = zg.literal(zg.jsonOf(h.ir, "output", true), "  ", 116)
+        out.push("// " + name + "'s JSON Schema, as zod's toJSONSchema writes it. io \"input\": what it accepts (a field with a default may be\n// left out), \"output\": what it gives back.\n")
+        if zg.literal(zg.jsonOf(h.ir, "input", true), "  ", 116) == jout { out.push(p + "fn jsonSchema" + cap + "(io: str): map \{\n  return " + jout + "\n\}\n") }
+        else { out.push(p + "fn jsonSchema" + cap + "(io: str): map \{\n  if io == \"input\" \{\n    return " + jin + "\n  \}\n  return " + jout + "\n\}\n") }
+      }
+    }
+    return out.join("")
+  }
+  // The functions of shims/zodchecks.fut that text calls (and they call), each once; "" if none.
+  fn zodHelpersFor(text: str): str {
+    if !text.has("zod") { return "" }
+    var lib = self.zodLib()
+    var want = {}
+    var queue = [text]
+    while len(queue) > 0 {
+      var t = queue.pop()
+      for name in lib.keys() { if !want.has(name) && t.has(name + "(") { want[name] = true queue.push(lib[name]) } }
+    }
+    var helpers = []
+    for name in lib.keys() { if want.has(name) { helpers.push(lib[name]) } }
+    if len(helpers) == 0 { return "" }
+    return "\n// zod's issues and messages (from tools/ts/shims/zodchecks.fut)\n" + helpers.join("\n")
+  }
+  // shims/zodchecks.fut's functions: name -> its text (with the comment above it), in the file's order.
+  fn zodLib(): map {
+    if self.proj.zodHelpers != nil { return self.proj.zodHelpers }
+    var lib = {}
+    var text = readFile(shimDir() + "/zodchecks.fut")
+    for chunk in text.split("\n\n") {
+      var at = chunk.find("\nfn ")
+      if at < 0 && strings.startsWith(chunk, "fn ") { at = -1 } else if at < 0 { continue }
+      var rest = chunk.slice(at + 4, chunk.len())
+      lib[rest.slice(0, rest.find("("))] = strings.endsWith(chunk, "\n") ? chunk : chunk + "\n"
+    }
+    self.proj.zodHelpers = lib
+    return lib
   }
   fn unionParts(n: map, out: list) {
     for x in n.types { if x.k == "TUnion" { self.unionParts(x, out) } else { out.push(x) } }
@@ -861,6 +1153,20 @@ pub class Emitter {
     self.fresh = false
     for st in tree.body { self.stmt(st) }
     if self.convert {
+      // the zod schemas' checks, and the helpers they (or z.prettifyError's rewrite) call; zod's import only if
+      // something still uses it
+      var checks = self.zodTail()
+      if checks != "" { self.out.push(checks) }
+      var helpers = self.zodHelpersFor(self.out.slice(headAt + 1, len(self.out)).join(""))
+      if helpers != "" { self.out.push(helpers) }
+      if self.shimAliases.has("zod") {
+        var za = self.shimAliases["zod"]
+        if !self.out.slice(headAt + 1, len(self.out)).join("").has(za + ".") {
+          var kept = []
+          for h in head { if !(h.has("_shims/zod.fut") && strings.endsWith(h, " as " + za)) { kept.push(h) } }
+          head = kept
+        }
+      }
       // the imports added for types; std/js only if something uses it; main() only if the event loop has work
       for p in self.stdUsed.keys() { head.push("import \"std/" + p + "\"") }
       for path in self.needed.keys() { head.push("import " + quote(relPath(self.mod.path, path) + ".fut") + " as " + self.needed[path]) }
@@ -1456,6 +1762,10 @@ pub class Emitter {
       if t.k == "Ident" {
         var b = t.binding
         var isPub = (pub || self.exported(t.name)) && b.depth == 0
+        if self.convert && b.depth == 0 && s.kind == "const" && d.init != nil {
+          var zt = self.zodDecl(t.name, d.init, isPub, s.line)
+          if zt != nil { if zt != "" { parts.push(zt) } continue }
+        }
         b.type = d.type != nil ? self.tsType(d.type) : d.init != nil ? self.ty(d.init) : ANY
         if d.type == nil && d.init != nil && d.init.k == "Num" && d.init.v == int(d.init.v) && !b.assigned { b.type = {t: "num", int: true} }
         if s.kind == "const" && d.init != nil && d.init.k == "Fn" { b.fnLit = d.init }
@@ -2170,6 +2480,7 @@ pub class Emitter {
     return futName(e.name)
   }
   fn ident(e: map): str {
+    if self.convert { var zc = self.zodConstHere(e) if zc != nil { return self.zodQual(zc.mod) + futName(zc.name) + "Schema" } }
     if !e.has("ref") && !self.imports.has(e.name) {
       var n = e.name
       if n == "undefined" { return "nil" }
@@ -2454,6 +2765,7 @@ pub class Emitter {
   }
   fn call(e: map): str {
     var c = e.callee
+    if self.convert { var zc = self.zodCall(e) if zc != nil { return zc } }
     if c.k == "Super" { self.fail(e.line, "super(...) is a statement of its own here", "ts-class") }
     if c.k == "Member" && c.e.k == "Super" { return "super." + fieldName(c.name) + "(" + self.args(e.args) + ")" }
     if c.k == "Member" && !c.optional {

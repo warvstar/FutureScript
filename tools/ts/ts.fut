@@ -3,8 +3,9 @@
 //   fut tools/ts/ts.fut run <file.ts> [out dir]                  translate its directory, then run the file's fut
 //   fut tools/ts/ts.fut show <file.ts> [--convert]               print the fut text of one file (its directory translated)
 //   fut tools/ts/ts.fut convert <src dir or .ts file> <out dir> as build, but idiomatic fut to keep and edit: TS types
-//                                                                as fut types, comments kept, and a // js: marker
-//                                                                wherever fut's meaning may differ from JS's
+//                                                                as fut types, comments kept, zod schemas as fut
+//                                                                types and plain checks (zodgen.fut), and a // js:
+//                                                                marker wherever fut's meaning may differ from JS's
 // Errors: file:line: message [ts-code], exit code 1.
 
 import "std/strings"
@@ -59,21 +60,12 @@ pub fn build(src: str, out: str, convert?: bool, keepLog?: bool): list {
   }
   // the shims the modules import (known once they're emitted)
   for name in proj.shims.keys() {
-    var text = readFile(shimDir() + "/" + name + ".fut")
+    var text = readFile(em.shimDir() + "/" + name + ".fut")
     var path = out + "/_shims/" + name + ".fut"
     writeFile(path, text)
     written.push(path)
   }
   return written
-}
-
-// Where the shims for npm packages are: $FUT_TS/shims, else tools/ts/shims under the working directory.
-fn shimDir(): str {
-  var home = env("FUT_TS")
-  for d in [home == nil ? nil : home + "/shims", "tools/ts/shims", "shims"] {
-    if d != nil && readFile(d + "/zod.fut") != nil { return d }
-  }
-  throw "can't find the translator's shims (tools/ts/shims): run from the fut repository, or set FUT_TS to tools/ts [ts-import]"
 }
 
 // The .ts files (relative to the root) that tree, the module at path f, imports.

@@ -182,8 +182,27 @@ test "convert: JS's meaning in fut's words, and a // js: marker where it may dif
 
 test "convert: z.infer<typeof X> is the fut type schema X checks for" {
   var out = conv("import \{ z \} from \"zod\";\nconst Level = z.enum([\"low\", \"high\"]);\nexport type Level = z.infer<typeof Level>;\nconst Item = z.object(\{ name: z.string().min(1), n: z.number().int().optional(), level: Level.default(\"low\"), tags: z.array(z.string()).default([]), at: z.string().nullable() \});\nexport type Item = z.infer<typeof Item>;\nexport type ItemIn = z.input<typeof Item>;\nexport const More = Item.extend(\{ extra: z.boolean() \}).omit(\{ at: true \});\nexport type More = z.infer<typeof More>;")
-  expect out.has("pub type LevelType = \"low\" | \"high\"")
-  expect out.has("pub type ItemType = \{name: str, n: num?, level: LevelType, tags: list<str>, at: str?\}")
-  expect out.has("pub type ItemIn = \{name: str, n: num?, level: (\"low\" | \"high\")?") || out.has("pub type ItemIn = \{name: str, n: num?, level: \"low\" | \"high\" | nil, tags: list<str>?, at: str?\}")
-  expect out.has("pub type MoreType = \{name: str, n: num?, level: LevelType, tags: list<str>, extra: bool\}")
+  expect out.has("pub type Level = \"low\" | \"high\"\n")
+  expect out.has("pub type Item = \{name: str, n: num?, level: Level, tags: list<str>, at: str?\}\n")
+  expect out.has("pub type ItemIn = \{name: str, n: num?, level: \"low\" | \"high\" | nil, tags: list<str>?, at: str?\}")
+  expect out.has("pub type More = \{name: str, n: num?, level: Level, tags: list<str>, extra: bool\}\n")
+  expect !out.has("type Item = Item") && !out.has("_shims/zod")
+}
+
+test "convert: a zod schema is plain fut checks, zod's issues and messages" {
+  var out = conv("import \{ z \} from \"zod\";\nexport const Pick = z.object(\{\n  id: z.string().regex(/^p_[0-9]+$/),\n  n: z.number().int().positive().default(1),\n  tags: z.array(z.string().max(3)).max(2),\n\}).refine((p) => p.n < 10, \"too many\");\nexport type Pick = z.infer<typeof Pick>;\nexport function f(v: unknown) \{\n  const r = Pick.safeParse(v);\n  return r.success ? Pick.parse(r.data) : z.prettifyError(r.error);\n\}\nconsole.log(JSON.stringify(z.toJSONSchema(Pick, \{ io: \"input\" \})));")
+  // the type on the schema's lines, its regex and refine beside it; no zod
+  expect out.has("pub type Pick = \{\nid: str, \nn: num, \ntags: list<str>\}; var pickIdPattern = regex.compile(\"^p_[0-9]+$\"); fn pickRule(p) \{\nreturn p.n < 10 \}\n")
+  expect out.has("var r = safeParsePick(v)") && out.has("parsePick(r.data)") && out.has("zodPretty(r.error.issues)")
+  expect out.has("print(json(jsonSchemaPick(\"input\")))")
+  expect out.has("pub fn checkPick(v: any, has: bool, at: list, ctx: map): any \{") && out.has("pub fn parsePick(v: any): Pick \{")
+  expect out.has("    if !v.has(\"n\") \{\n      n = 1\n    \} else \{")
+  expect out.has("\} else if len(tags) > 2 \{\n      zodStop(ctx, ")
+  expect out.has("fn zodStop(") && out.has("fn zodPretty(") && !out.has("import \"./_shims/zod.fut\"")
+  // and they run, as zod does
+  var d = "/tmp/fut-ts-test"
+  writeFile(d + "/z.fut", out + "\nfn main() \{\n  print(f(\{id: \"p_1\", tags: [\"a\"]\}))\n  print(f(\{id: \"x\", n: 1.5, tags: [\"abcd\", 1]\}))\n  print(f(\{id: \"p_2\", n: 12, tags: [1, 2, 3]\}))\n  print(f(\{id: \"p_2\", n: 12, tags: []\}))\n\}\n")
+  var r = run(d + "/z.fut")
+  expect r.err == ""
+  expect r.out.has("\{id: \"p_1\", n: 1, tags: [\"a\"]\}\n✖ Invalid string: must match pattern /^p_[0-9]+$/\n  → at id\n✖ Invalid input: expected int, received number\n  → at n\n✖ Too big: expected string to have <=3 characters\n  → at tags[0]\n✖ Invalid input: expected string, received number\n  → at tags[1]\n✖ Too big: expected array to have <=2 items\n  → at tags\n✖ too many\n")
 }
