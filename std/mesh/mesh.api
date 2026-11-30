@@ -1,0 +1,26 @@
+// The public interface of package mesh 0.1.0 (mesh.fut), written by `fut api`. `fut test` fails while it is out of date.
+
+// whether every triangle of meshlet i faces away from eye (its corners clockwise seen from there), by its cone: never
+// true of a meshlet whose normals spread past a half sphere
+pub gpu fn backfacing(m: Meshlets, i: u32, eye: vec3f): bool
+
+// corner k (0, 1, 2) of meshlet i's triangle t: its vertex, the mesh's index
+pub gpu fn corner(m: Meshlets, i: u32, t: u32, k: u32): u32
+
+// a meshlet's place in the words
+pub type Meshlet = {vertexOffset: u32, triangleOffset: u32, vertexCount: u32, triangleCount: u32}
+
+// meshlet i
+pub gpu fn meshlet(m: Meshlets, i: u32): Meshlet
+
+// a mesh's meshlets, a gpu fn's group
+pub type Meshlets = {meshlets: storage<list<u32>>, vertices: storage<list<u32>>, triangles: storage<list<u32>>, bounds: storage<list<num>>}
+
+// meshlets({positions: f32s (x, y, z each), indices: u32s (3 a triangle; left out: the positions' own order),
+// maxVertices: 64 (3..256), maxTriangles: 124 (1..256)}): the mesh's triangles in meshlets, {kind: "meshlets", count,
+// triangleCount, meshlets, vertices, triangles, bounds, source, positions, maxVertices, maxTriangles, serial}; each
+// triangle in one, its winding kept; a gpu fn's Meshlets group on the CPU as it is
+pub fn meshlets(d): map
+
+// meshlet i's sphere: its center (xyz) and radius (w)
+pub gpu fn sphere(m: Meshlets, i: u32): vec4f

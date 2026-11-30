@@ -1,12 +1,12 @@
-// The public interface of package rays 0.1.0 (rays.fut), written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of package rays 0.2.0 (rays.fut), written by `fut api`. `fut test` fails while it is out of date.
 
 pub gpu var ALL: u32
 
-// build(runner, d): a geometry as geometry(d) makes (of triangles or voxels; not clusters), built by gpu compute fns,
-// on the runner: g.runner() (std/gpu) on the GPU, where its words stay, or cpu() on the CPU, the same words. Its
-// triangles in a linear BVH (a leaf each), quick to build; its voxels in the octree geometry(d) builds, word for word.
-// {kind, structure, triangles | voxels, nodes, serial, header (its first 12 words), size (its words), buffer (the
-// runner's), words (cpu()'s)}; a scene's instance takes it as a geometry, g.scene copying a GPU one's words in there
+// build(runner, d): a geometry as geometry(d) makes (of triangles or voxels; not clusters or meshlets), built by gpu
+// compute fns, on the runner: g.runner() (std/gpu) on the GPU, where its words stay, or cpu() on the CPU, the same
+// words. Its triangles in a linear BVH (a leaf each), quick to build; its voxels in the octree geometry(d) builds, word
+// for word. {kind, structure, triangles | voxels, nodes, serial, header (its first 12 words), size (its words), buffer
+// (the runner's), words (cpu()'s)}; a scene's instance takes it as a geometry, g.scene copying a GPU one's words in there
 pub fn build(r, d): map
 
 // cluster(triangles | {triangles | positions, indices, prefer}): up to 256 triangles, built once, which
@@ -16,9 +16,10 @@ pub fn cluster(d): map
 // a runner of build's gpu compute fns on the CPU (by gpuDispatch), as the GPU runs them
 pub fn cpu()
 
-// geometry(triangles | {triangles | positions, indices | clusters: [cluster's], prefer: "trace" | "build", structure:
-// "bvh"} | {voxels: {size, cells | points}, structure: "svo"}): a bottom level, which a scene's instances place: {kind,
-// structure, words, triangles | voxels, nodes, serial}
+// geometry(triangles | {triangles | positions, indices | clusters: [cluster's] | meshlets: std/mesh's, prefer: "trace" |
+// "build", structure: "bvh"} | {voxels: {size, cells | points}, structure: "svo"}): a bottom level, which a scene's
+// instances place: {kind, structure, words, triangles | voxels, nodes, serial, clusters}. Of meshlets, each a cluster: a
+// hit's cluster its meshlet, local its triangle there, and tri the mesh's (the meshlets' source)
 pub fn geometry(d): map
 
 // whether ray hits anything in s (of those instances): the first found
@@ -32,8 +33,10 @@ pub type Ray = {origin: vec3f, dir: vec3f, tmin: num, tmax: num}
 // the nearest thing a ray hits (a miss: t tmax, the rest 0). A triangle's: front its corners counter-clockwise seen
 // from the ray, in its geometry's space, u and v its b's and c's weights, tri its index there. A voxel's: where the ray
 // enters its cube from outside, u and v across the side it enters by, tri its value, front true. instance: its index in
-// the scene, id its own; normal: in the world, of length 1
-pub type RayHit = {hit: bool, t: num, u: num, v: num, front: bool, instance: u32, id: u32, tri: u32, normal: vec3f}
+// the scene, id its own; cluster: the triangle's cluster in its geometry (of clusters: its index in them; of meshlets:
+// the meshlet's), local its index there (a geometry of triangles alone: cluster 0, local tri; a voxel's both 0);
+// normal: in the world, of length 1
+pub type RayHit = {hit: bool, t: num, u: num, v: num, front: bool, instance: u32, id: u32, tri: u32, cluster: u32, local: u32, normal: vec3f}
 
 // a scene's words, a gpu fn's group
 pub type RayScene = {words: storage<list<u32>>}

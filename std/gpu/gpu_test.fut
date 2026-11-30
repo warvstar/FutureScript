@@ -89,6 +89,7 @@ test "errors name the problem instead of crashing" {
 // gpu fns: the same function on the CPU and, through map and paint, on the GPU
 import "std/math" as math
 import "std/rays" as rays
+import "std/mesh" as mesh
 gpu fn scale(x: num, k: num, add: num): num { return x * k + add }
 gpu fn spin(v: vec2f, a: num): vec2f {
   var c = math.cos(a)
@@ -711,8 +712,81 @@ test "ray scenes: geometries built on the GPU, the CPU's words, traced there" {
     if cpu.ts[i] >= 0 { kinds = kinds | (cpu.ids[i] >= 5 * 4096 ? 2 : 1) }
   }
   expect agree >= 254 && kinds == 3
-  expect err(fn() { rays.build(r, {clusters: []}) }).has("clusters are gathered by rays.geometry")
+  expect err(fn() { rays.build(r, {clusters: []}) }).has("clusters and meshlets are gathered by rays.geometry")
   expect err(fn() { gpu.open({headless: true}).scene(scene) }).has("built by this gpu's runner")
+}
+
+// Meshlets: a compute fn reads a mesh's (std/mesh's) corners and culls them by their cones, and traces them as clusters,
+// each hit naming its meshlet and its triangle there
+type MeshOut = {corners: storage<list<u32>>, away: storage<list<u32>>}
+gpu compute(64) fn readMeshlets(c: ComputeIn, m: mesh.Meshlets, o: MeshOut) {
+  if c.x >= o.away.len() { return }
+  var ml = mesh.meshlet(m, c.x)
+  o.away[c.x] = mesh.backfacing(m, c.x, vec3f(3, 20, -4)) ? 1 : 0
+  for t in 0..ml.triangleCount {
+    for k in 0..3 { o.corners[3 * (ml.triangleOffset + t) + k] = mesh.corner(m, c.x, t, k) }
+  }
+}
+type Named = {rays: storage<list<rays.Ray>>, names: storage<list<u32>>}
+gpu compute(64) fn shootNamed(c: ComputeIn, w: rays.RayScene, s: Named) {
+  if c.x >= s.rays.len() { return }
+  var h = rays.trace(w, s.rays[c.x], 0xff)
+  s.names[3 * c.x] = h.hit ? h.tri : 0xffffffff
+  s.names[3 * c.x + 1] = h.cluster
+  s.names[3 * c.x + 2] = h.local
+}
+
+test "meshlets: read and culled on the GPU as on the CPU, and traced as clusters there" {
+  var pos = []
+  for r in 0..17 {
+    var th = math.pi * r / 16
+    for k in 0..24 {
+      var ph = 2 * math.pi * k / 24
+      for x in [4 * math.sin(th) * math.cos(ph), 4 * math.sin(th) * math.sin(ph), 4 * math.cos(th)] { pos.push(x) }
+    }
+  }
+  var idx = []
+  for r in 0..16 {
+    for k in 0..24 {
+      var a = r * 24 + k
+      var b = r * 24 + (k + 1) % 24
+      if r > 0 { for i in [a, a + 24, b] { idx.push(i) } }
+      if r < 15 { for i in [b, a + 24, b + 24] { idx.push(i) } }
+    }
+  }
+  var m = mesh.meshlets({positions: f32s(pos), indices: u32s(idx), maxTriangles: 32})
+  var n = m.triangleCount
+  var cpu = {corners: u32s(3 * n), away: u32s(m.count)}
+  gpuDispatch(readMeshlets, {workgroups: 1, groups: {Meshlets: m, MeshOut: cpu}})
+  var corners = g.storage(u32s(3 * n))
+  var away = g.storage(u32s(m.count))
+  var mg = g.group({meshlets: g.storage(m.meshlets), vertices: g.storage(m.vertices), triangles: g.storage(m.triangles), bounds: g.storage(m.bounds)})
+  g.run(g.compute({entry: readMeshlets, groups: [mg, g.group({corners: corners, away: away})]}), m.count)
+  var whole = true
+  for j in 0..n { for k in 0..3 { if cpu.corners[3 * j + k] != idx[3 * m.source[j] + k] { whole = false } } }
+  var culled = 0
+  for i in 0..m.count { culled += cpu.away[i] }
+  expect whole && sameWords(corners.read(u32s(3 * n)), cpu.corners) && sameWords(away.read(u32s(m.count)), cpu.away)
+  expect culled > 0 && culled < m.count
+  var scene = rays.scene({instances: [{geometry: rays.geometry({meshlets: m})}]})
+  var shots = []
+  for i in 0..128 { shots.push({origin: vec3f(rnd() * 6 - 3, rnd() * 6 - 3, -12), dir: vec3f(rnd() * 0.2 - 0.1, rnd() * 0.2 - 0.1, 1), tmin: 0, tmax: 100}) }
+  var cn = {rays: shots, names: u32s(384)}
+  gpuDispatch(shootNamed, {workgroups: 2, groups: {RayScene: {words: scene.words}, Named: cn}})
+  var names = g.storage(u32s(384))
+  g.run(g.compute({entry: shootNamed, groups: [g.scene(scene), g.group({rays: g.storage(gpuPack(shootNamed, "Named.rays", shots)), names: names})]}), 128)
+  var gn = names.read(u32s(384))
+  var agree = 0
+  var hits = 0
+  var named = true
+  for i in 0..128 {
+    if gn[3 * i] == cn.names[3 * i] && gn[3 * i + 1] == cn.names[3 * i + 1] && gn[3 * i + 2] == cn.names[3 * i + 2] { agree += 1 }
+    if cn.names[3 * i] != 0xffffffff {
+      hits += 1
+      if m.source[m.meshlets[4 * cn.names[3 * i + 1] + 1] + cn.names[3 * i + 2]] != cn.names[3 * i] { named = false }
+    }
+  }
+  expect agree >= 126 && hits > 60 && named
 }
 
 // and a fragment fn's: a ray down from each pixel, shaded by what it hits
@@ -771,7 +845,7 @@ test "const parameters: a pipeline for each set of values, as the CPU runs them"
   expect err(fn() { g.compute({entry: fill}) }).has("fill takes const add, k")
   // a compile error says where in the gpu fns its line came from
   var e = err(fn() { g.compute({shader: "// mine\nfn gpu_test_idle() \{}\n", entry: idle}) })
-  expect e.has("gpu shader: ") && e.has(":1: ") && e.has("gpu_test.fut:239, in gpu fn idle)")
+  expect e.has("gpu shader: ") && e.has(":1: ") && e.has("gpu_test.fut:240, in gpu fn idle)")
   var w = wgsl(idle)
   expect w.lines.len() == w.wgsl.split("\n").len() - 1 && w.lines[w.lines.len() - 2] == nil  // (its wrapper's)
 }

@@ -1,6 +1,7 @@
 // std/rays: rays traced through a scene's words by gpu fns, on the CPU here (std/gpu's tests trace them on the GPU)
 import "./rays.fut" as rays
 import "std/math" as math
+import "std/mesh" as mesh
 fn err(f) { try { f() } catch e { return "{e}" } return "" }
 
 // a scene's group, as a gpu fn takes it on the CPU
@@ -63,7 +64,7 @@ test "ray scenes: the nearest triangle a ray hits, a geometry's placed by its in
   expect !shoot(one, {origin: vec3f(1, 2, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 5}).hit
   expect !shoot(one, {origin: vec3f(1, 2, 5), dir: vec3f(0, 0, -1), tmin: 6, tmax: 10}).hit
   expect !shoot(one, {origin: vec3f(3, 3, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 10}).hit
-  expect shoot(W(rays.scene([])), {origin: vec3f(0), dir: vec3f(0, 0, 1), tmin: 0, tmax: 10}) == {hit: false, t: 10, u: 0, v: 0, front: false, instance: 0, id: 0, tri: 0, normal: vec3f(0)}
+  expect shoot(W(rays.scene([])), {origin: vec3f(0), dir: vec3f(0, 0, 1), tmin: 0, tmax: 10}) == {hit: false, t: 10, u: 0, v: 0, front: false, instance: 0, id: 0, tri: 0, cluster: 0, local: 0, normal: vec3f(0)}
   // instances: a mesh twice, the second twice the size 100 along x; masks pick which a ray sees, and a hit gives its id
   var square = [[vec3f(0, 0, 0), vec3f(1, 0, 0), vec3f(1, 1, 0)], [vec3f(0, 0, 0), vec3f(1, 1, 0), vec3f(0, 1, 0)]]
   var m = mat4x4f(vec4f(2, 0, 0, 0), vec4f(0, 2, 0, 0), vec4f(0, 0, 2, 0), vec4f(100, 0, 0, 1))
@@ -224,5 +225,72 @@ test "ray scenes: geometries built by gpu compute fns, voxels as rays.geometry's
   expect none.triangles == 0 && !shoot(W(rays.scene({instances: [{geometry: none}]})), {origin: vec3f(1, 1, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 10}).hit
   expect err(fn() { rays.build(r, {positions: pos, indices: u32s([0, 1, 7])}) }).has("index 7 is past the 4 positions")
   expect err(fn() { rays.build(r, {voxels: {size: 4, points: u32s([4, 0, 0, 1])}}) }).has("rays.build: voxel (4, 0, 0) is outside size 4")
-  expect err(fn() { rays.build(r, {clusters: []}) }).has("clusters are gathered by rays.geometry")
+  expect err(fn() { rays.build(r, {clusters: []}) }).has("clusters and meshlets are gathered by rays.geometry")
+}
+
+// a sphere of radius 5, its triangles sharing their corners
+fn ball(rings: num, segs: num): map {
+  var pos = []
+  for r in 0..rings + 1 {
+    var th = math.pi * r / rings
+    for s in 0..segs {
+      var ph = 2 * math.pi * s / segs
+      for x in [5 * math.sin(th) * math.cos(ph), 5 * math.sin(th) * math.sin(ph), 5 * math.cos(th)] { pos.push(x) }
+    }
+  }
+  var idx = []
+  for r in 0..rings {
+    for s in 0..segs {
+      var a = r * segs + s
+      var b = r * segs + (s + 1) % segs
+      if r > 0 { for k in [a, a + segs, b] { idx.push(k) } }
+      if r < rings - 1 { for k in [b, a + segs, b + segs] { idx.push(k) } }
+    }
+  }
+  return {positions: f32s(pos), indices: u32s(idx)}
+}
+
+test "ray scenes: a mesh's meshlets, each a cluster, a hit naming its meshlet and its triangle there and the mesh's" {
+  var b = ball(20, 28)
+  var m = mesh.meshlets({positions: b.positions, indices: b.indices, maxVertices: 64, maxTriangles: 96})
+  var g = rays.geometry({meshlets: m})
+  var plain = rays.geometry(b)
+  expect g.kind == "triangles" && g.triangles == m.triangleCount && g.clusters == m.count && m.count > 10
+  var ws = W(rays.scene({instances: [{geometry: g}]}))
+  var wp = W(rays.scene({instances: [{geometry: plain}]}))
+  var same = true
+  var hits = 0
+  var named = true
+  for i in 0..300 {
+    var o = vec3f(sceneRnd() * 30 - 15, sceneRnd() * 30 - 15, sceneRnd() * 30 - 15)
+    var r = {origin: o, dir: vec3f(sceneRnd() * 8 - 4, sceneRnd() * 8 - 4, sceneRnd() * 8 - 4) - o, tmin: 0, tmax: 1000}
+    var h = shoot(ws, r)
+    var p = shoot(wp, r)
+    // the same triangle where the mesh's own geometry finds it, at the same t
+    if h.hit != p.hit || h.tri != p.tri || h.t != p.t || h.front != p.front { same = false }
+    if p.hit && (p.cluster != 0 || p.local != p.tri) { named = false }
+    if h.hit {
+      hits += 1
+      if h.cluster >= m.count || h.local >= m.meshlets[4 * h.cluster + 3] || m.source[m.meshlets[4 * h.cluster + 1] + h.local] != h.tri { named = false }
+    }
+  }
+  expect same && named && hits > 200
+  // clusters: a hit's cluster its index in them, local its index there
+  var tris = []
+  for i in 0..60 {
+    var p = vec3f(sceneRnd() * 10 - 5, sceneRnd() * 10 - 5, 0)
+    tris.push([p, p + vec3f(1, 0, 0), p + vec3f(0, 1, 0)])
+  }
+  var cs = []
+  for i in 0..3 { cs.push(rays.cluster(tris.slice(i * 20, i * 20 + 20))) }
+  var wc = W(rays.scene({instances: [{geometry: rays.geometry({clusters: cs})}]}))
+  var ok = true
+  var ch = 0
+  for i in 0..200 {
+    var h = shoot(wc, {origin: vec3f(sceneRnd() * 10 - 5, sceneRnd() * 10 - 5, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 100})
+    if h.hit { ch += 1 if h.tri != h.cluster * 20 + h.local || h.local >= 20 { ok = false } }
+  }
+  expect ok && ch > 20
+  expect err(fn() { rays.geometry({meshlets: {kind: "cluster"}}) }).has("meshlets are std/mesh's (mesh.meshlets), got a cluster")
+  expect err(fn() { rays.build(rays.cpu(), {meshlets: m}) }).has("clusters and meshlets are gathered by rays.geometry")
 }

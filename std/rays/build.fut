@@ -568,6 +568,7 @@ gpu compute(256) fn putLeaf(c: ComputeIn, v: Leaves, im: immediate<Args>) {
   v.words[q + 8] = f32Bits(e2.x)
   v.words[q + 9] = f32Bits(e2.y)
   v.words[q + 10] = f32Bits(e2.z)
+  v.words[q + 11] = t  // (its cluster 0, its index there its own)
 }
 
 fn unorderly(u: num): num { return f32FromBits((u & 0x80000000) != 0 ? u ^ 0x80000000 : u ^ 0xffffffff) }

@@ -17,7 +17,7 @@
 //    instances from first).
 //  - a geometry's, its addresses its own (from its start): a header {kind, structure, root, count}, {lo.xyz, nodes},
 //    {hi.xyz, levels}. Triangles (kind 1) in a BVH (structure 1): its nodes as the top's, a leaf's items triangles, each
-//    {a.xyz, its index}, {b - a}, {c - a}. Voxels (kind 3) in a sparse octree (structure 2), its cube 0 to 2^levels on
+//    {a.xyz, its index}, {b - a, its cluster}, {c - a, its index in that cluster}. Voxels (kind 3) in a sparse octree (structure 2), its cube 0 to 2^levels on
 //    each side: its nodes, each {children, first, value, 0}, children a bit for each of its 8 octants holding anything
 //    (bit 1 x, 2 y, 4 z: the upper half), their nodes together from first in that order; children 0: its cube all one
 //    value (a voxel, or 8 the same gathered into one).
@@ -30,8 +30,10 @@ pub type Ray = {origin: vec3f, dir: vec3f, tmin: num, tmax: num}
 // the nearest thing a ray hits (a miss: t tmax, the rest 0). A triangle's: front its corners counter-clockwise seen
 // from the ray, in its geometry's space, u and v its b's and c's weights, tri its index there. A voxel's: where the ray
 // enters its cube from outside, u and v across the side it enters by, tri its value, front true. instance: its index in
-// the scene, id its own; normal: in the world, of length 1
-pub type RayHit = {hit: bool, t: num, u: num, v: num, front: bool, instance: u32, id: u32, tri: u32, normal: vec3f}
+// the scene, id its own; cluster: the triangle's cluster in its geometry (of clusters: its index in them; of meshlets:
+// the meshlet's), local its index there (a geometry of triangles alone: cluster 0, local tri; a voxel's both 0);
+// normal: in the world, of length 1
+pub type RayHit = {hit: bool, t: num, u: num, v: num, front: bool, instance: u32, id: u32, tri: u32, cluster: u32, local: u32, normal: vec3f}
 // a scene's words, a gpu fn's group
 pub type RayScene = {words: storage<list<u32>>}
 
@@ -51,7 +53,7 @@ pub gpu fn traceOnly(s: RayScene, ray: Ray, mask: u32, kinds: const<u32>): RayHi
 pub gpu fn occludedOnly(s: RayScene, ray: Ray, mask: u32, kinds: const<u32>): bool { return walk(s, ray, mask, true, kinds).hit }
 
 // the nearest hit so far, its normal in its geometry's space (n) and its instance's address (at)
-type Hit = {hit: bool, t: num, u: num, v: num, front: bool, instance: u32, id: u32, tri: u32, n: vec3f, at: u32}
+type Hit = {hit: bool, t: num, u: num, v: num, front: bool, instance: u32, id: u32, tri: u32, cluster: u32, local: u32, n: vec3f, at: u32}
 
 gpu fn word(s: RayScene, a: u32, k: u32): u32 { return s.words[a * 4 + k] }
 gpu fn vec(s: RayScene, a: u32): vec3f {
@@ -76,7 +78,7 @@ gpu fn cube(lo: vec3f, hi: vec3f, o: vec3f, inv: vec3f, near: num, far: num): ve
 gpu fn box(s: RayScene, a: u32, o: vec3f, inv: vec3f, near: num, far: num): num { return cube(vec(s, a), vec(s, a + 1), o, inv, near, far).x }
 
 gpu fn walk(s: RayScene, ray: Ray, mask: u32, anyHit: const<bool>, kinds: const<u32>): RayHit {
-  var b: Hit = {hit: false, t: ray.tmax, u: 0, v: 0, front: false, instance: 0, id: 0, tri: 0, n: vec3f(0), at: 0}
+  var b: Hit = {hit: false, t: ray.tmax, u: 0, v: 0, front: false, instance: 0, id: 0, tri: 0, cluster: 0, local: 0, n: vec3f(0), at: 0}
   if s.words.len() >= 4 && s.words[0] == MAGIC && s.words[1] == VERSION && s.words[3] != 0 {
     var o = ray.origin
     var d = ray.dir
@@ -142,7 +144,7 @@ gpu fn hitOf(s: RayScene, b: Hit, anyHit: const<bool>): RayHit {
     var len = wn.length()
     if len > 0 { wn = wn / len }
   }
-  return {hit: b.hit, t: b.t, u: b.u, v: b.v, front: b.front, instance: b.instance, id: b.id, tri: b.tri, normal: wn}
+  return {hit: b.hit, t: b.t, u: b.u, v: b.v, front: b.front, instance: b.instance, id: b.id, tri: b.tri, cluster: b.cluster, local: b.local, normal: wn}
 }
 
 // an instance's (at m) geometry of triangles in a BVH (from gb), the ray (mo, md) in its space: Moller and Trumbore's
@@ -179,7 +181,7 @@ gpu fn triangles(s: RayScene, h: Hit, m: u32, gb: u32, mo: vec3f, md: vec3f, tmi
         if v < 0 || u + v > 1 { continue }
         var t = e2.dot(q) * id
         if !(t > tmin && t < b.t) { continue }
-        b = {hit: true, t: t, u: u, v: v, front: det > 0, instance: word(s, m + 3, 3), id: word(s, m + 3, 2), tri: word(s, ta, 3), n: e1.cross(e2), at: m}
+        b = {hit: true, t: t, u: u, v: v, front: det > 0, instance: word(s, m + 3, 3), id: word(s, m + 3, 2), tri: word(s, ta, 3), cluster: word(s, ta + 1, 3), local: word(s, ta + 2, 3), n: e1.cross(e2), at: m}
         if anyHit { return b }
       }
       continue
@@ -241,7 +243,7 @@ gpu fn voxels(s: RayScene, h: Hit, m: u32, gb: u32, mo: vec3f, md: vec3f, tmin: 
       var n = vec3f(axis == 0 ? sgn : 0, axis == 1 ? sgn : 0, axis == 2 ? sgn : 0)
       var u = (axis == 0 ? at.y : at.x) / size
       var v = (axis == 2 ? at.y : at.z) / size
-      b = {hit: true, t: t, u: u, v: v, front: true, instance: word(s, m + 3, 3), id: word(s, m + 3, 2), tri: word(s, a, 2), n: n, at: m}
+      b = {hit: true, t: t, u: u, v: v, front: true, instance: word(s, m + 3, 3), id: word(s, m + 3, 2), tri: word(s, a, 2), cluster: 0, local: 0, n: n, at: m}
       if anyHit { return b }
       continue
     }
@@ -619,12 +621,14 @@ fn buildTriangles(t: f64s, kind: num, fast: bool): map {
       w[p + 8 + a] = f32Bits(t[9 * k + 6 + a] - x)
     }
     w[p + 3] = k
+    w[p + 11] = k  // (cluster 0, w[p + 7]: one of clusters gets its own)
   }
   return {words: w, nodes: tree.nodes}
 }
 // a geometry of clusters: a top over their boxes, each leaf a cluster's root, their nodes and triangles after it (each
-// cluster's moved: its addresses from where it lands, its triangles numbered after the clusters' before it)
-fn buildClusters(cs: list, fast: bool): map {
+// cluster's moved: its addresses from where it lands, its triangles numbered after the clusters' before it, or, by
+// sources, as the mesh numbers them; each its cluster's index and its own there)
+fn buildClusters(cs: list, fast: bool, sources): map {
   var nc = cs.len()
   var triFirst = u32s(nc)
   var tris = 0
@@ -661,7 +665,11 @@ fn buildClusters(cs: list, fast: bool): map {
     for k in 0..cw.len() { w[p + k] = cw[k] }
     for j in 0..cw[7] { w[p + 4 * (HEAD + 2 * j) + 3] += base[i] }
     var triAt = HEAD + 2 * cw[7]
-    for j in 0..cw[3] { w[p + 4 * (triAt + 3 * j) + 3] += triFirst[i] }
+    for j in 0..cw[3] {
+      var q = p + 4 * (triAt + 3 * j)
+      w[q + 3] = sources == nil ? w[q + 3] + triFirst[i] : sources[triFirst[i] + w[q + 11]]
+      w[q + 7] = i
+    }
     nodes += cw[7]
   }
   for i in 0..top.nodes {
@@ -908,9 +916,36 @@ fn wordsOf(g, what: str, kind: str): u32s {
   return w
 }
 
-// geometry(triangles | {triangles | positions, indices | clusters: [cluster's], prefer: "trace" | "build", structure:
-// "bvh"} | {voxels: {size, cells | points}, structure: "svo"}): a bottom level, which a scene's instances place: {kind,
-// structure, words, triangles | voxels, nodes, serial}
+// a mesh's meshlets (std/mesh's), checked
+fn meshletsOf(m, fname: str): map {
+  if typeOf(m) != "map" || m.kind != "meshlets" { throw "{fname}: meshlets are std/mesh's (mesh.meshlets), got {typeOf(m) == "map" ? "a {m.kind}" : typeOf(m)}" }
+  if typeOf(m.meshlets) != "u32s" || typeOf(m.vertices) != "u32s" || typeOf(m.triangles) != "u32s" || typeOf(m.source) != "u32s" || typeOf(m.positions) != "f32s" || m.meshlets.len() < 4 * m.count {
+    throw "{fname}: meshlets are std/mesh's (mesh.meshlets), and these aren't whole"
+  }
+  for i in 0..m.count { if m.meshlets[4 * i + 3] > MAX_CLUSTER { throw "{fname}: a meshlet is a cluster, at most {MAX_CLUSTER} triangles, and meshlet {i} has {m.meshlets[4 * i + 3]}" } }
+  return m
+}
+// meshlet i's triangles, 9 numbers each
+fn meshletTriangles(m: map, i: num): f64s {
+  var vo = m.meshlets[4 * i]
+  var to = m.meshlets[4 * i + 1]
+  var tc = m.meshlets[4 * i + 3]
+  var p = m.positions
+  var t = f64s(9 * tc)
+  for j in 0..tc {
+    var w = m.triangles[to + j]
+    for k in 0..3 {
+      var v = 3 * m.vertices[vo + ((w >> (8 * k)) & 255)]
+      for a in 0..3 { t[9 * j + 3 * k + a] = p[v + a] }
+    }
+  }
+  return t
+}
+
+// geometry(triangles | {triangles | positions, indices | clusters: [cluster's] | meshlets: std/mesh's, prefer: "trace" |
+// "build", structure: "bvh"} | {voxels: {size, cells | points}, structure: "svo"}): a bottom level, which a scene's
+// instances place: {kind, structure, words, triangles | voxels, nodes, serial, clusters}. Of meshlets, each a cluster: a
+// hit's cluster its meshlet, local its triangle there, and tri the mesh's (the meshlets' source)
 pub fn geometry(d): map {
   if typeOf(d) == "map" && d.voxels != nil {
     if d.structure != nil && d.structure != "svo" { throw "rays.geometry: a geometry of voxels is an svo (its structure), not {d.structure}" }
@@ -918,11 +953,18 @@ pub fn geometry(d): map {
     return geometryOf(v.words, "voxels", "svo", v.voxels, v.nodes, 0)
   }
   var fast = typeOf(d) == "map" && preferBuild(d, "rays.geometry")
+  if typeOf(d) == "map" && d.meshlets != nil {
+    var m = meshletsOf(d.meshlets, "rays.geometry")
+    var cs = []
+    for i in 0..m.count { cs.push(buildTriangles(meshletTriangles(m, i), 2, fast).words) }
+    var r = buildClusters(cs, fast, m.source)
+    return geometryOf(r.words, "triangles", "bvh", r.triangles, r.nodes, cs.len())
+  }
   if typeOf(d) == "map" && d.clusters != nil {
     if typeOf(d.clusters) != "list" { throw "rays.geometry: clusters is a list of rays.cluster's, got {typeOf(d.clusters)}" }
     var cs = []
     for c in d.clusters { cs.push(wordsOf(c, "rays.geometry: a cluster", "cluster")) }
-    var r = buildClusters(cs, fast)
+    var r = buildClusters(cs, fast, nil)
     return geometryOf(r.words, "triangles", "bvh", r.triangles, r.nodes, cs.len())
   }
   var t = trianglesOf(typeOf(d) == "map" && d.triangles != nil ? d.triangles : d, "rays.geometry")
@@ -939,11 +981,11 @@ pub fn cluster(d): map {
   return geometryOf(r.words, "cluster", "bvh", t.len() / 9, r.nodes, 0)
 }
 
-// build(runner, d): a geometry as geometry(d) makes (of triangles or voxels; not clusters), built by gpu compute fns,
-// on the runner: g.runner() (std/gpu) on the GPU, where its words stay, or cpu() on the CPU, the same words. Its
-// triangles in a linear BVH (a leaf each), quick to build; its voxels in the octree geometry(d) builds, word for word.
-// {kind, structure, triangles | voxels, nodes, serial, header (its first 12 words), size (its words), buffer (the
-// runner's), words (cpu()'s)}; a scene's instance takes it as a geometry, g.scene copying a GPU one's words in there
+// build(runner, d): a geometry as geometry(d) makes (of triangles or voxels; not clusters or meshlets), built by gpu
+// compute fns, on the runner: g.runner() (std/gpu) on the GPU, where its words stay, or cpu() on the CPU, the same
+// words. Its triangles in a linear BVH (a leaf each), quick to build; its voxels in the octree geometry(d) builds, word
+// for word. {kind, structure, triangles | voxels, nodes, serial, header (its first 12 words), size (its words), buffer
+// (the runner's), words (cpu()'s)}; a scene's instance takes it as a geometry, g.scene copying a GPU one's words in there
 pub fn build(r, d): map {
   var fname = "rays.build"
   if typeOf(d) == "map" && d.voxels != nil {
@@ -952,7 +994,7 @@ pub fn build(r, d): map {
     return built(r, builder.voxels(r, vo.size, vo.levels, vo.cells, vo.points), "voxels", "svo")
   }
   if typeOf(d) == "map" {
-    if d.clusters != nil { throw "{fname}: clusters are gathered by rays.geometry(\{clusters})" }
+    if d.clusters != nil || d.meshlets != nil { throw "{fname}: clusters and meshlets are gathered by rays.geometry(\{clusters | meshlets})" }
     if d.structure != nil && d.structure != "bvh" { throw "{fname}: a geometry of triangles is a bvh (its structure), not {d.structure}" }
   }
   var m = typeOf(d) == "map" && d.triangles != nil ? d.triangles : d
