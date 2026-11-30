@@ -107,6 +107,12 @@ test "emit: async functions run in fibers; closures made before a const is set s
   expect fut("const x = 1;").has("fn main() \{ js.runEvents() \}")
 }
 
+test "emit: calls through function values drop extra arguments; return x++" {
+  var s = fut("function f(done: (n: number) => boolean, o: \{ tick?: (n: number) => void \}) \{\n  done(1);\n  o.tick?.(2);\n  const g = (a: number) => a;\n  g(3);\n  let n = 0;\n  const inc = () => n++;\n\}")
+  expect s.has("js.fcall(done, 1)") && s.has("js.fcall(o.tick, 2)") && s.has("g(3)") && !s.has("js.fcall(g")
+  expect s.has("var _t1 = n[0]; n[0] += 1; return _t1") || s.has("return _t")
+}
+
 test "emit: classes" {
   var s = fut("class A \{ x = 1; static n = 2; constructor(public y: number) \{ this.z = 3; \} get g() \{ return this.x; \} m() \{ return this.g; \} static s() \{ return A.n; \} \}\nclass B extends A \{ m() \{ return 5; \} \}")
   expect s.has("class A \{ var x = 1 var y = nil var z = nil") && s.has("fn get_g()") && s.has("return self.get_g()")

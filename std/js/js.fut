@@ -499,6 +499,7 @@ pub fn from(x: any, f?: fn): list {
   else if isa(x, Map) { out = x.entries() }
   else if isa(x, Set) { out = x.values() }
   else if t == "map" && x.length != nil { out = listed(x) }
+  else if t == "u8s" { out = x.toList() }
   else { throw TypeError("Array.from: can't make a list of a {typeOf(x)}") }
   if f == nil { return out }
   var k = most(f)
@@ -1057,6 +1058,7 @@ pub fn iter(x: any): list {
   if t == "string" { return chars(x) }
   if isa(x, Map) { return x.entries() }
   if isa(x, Set) { return x.values() }
+  if t == "u8s" { return x.toList() }
   if t == "map" && typeOf(x.length) == "number" { return listed(x) }
   if t == "nil" { throw TypeError("undefined is not iterable") }
   throw TypeError("a {t} is not iterable")
@@ -1708,56 +1710,52 @@ fn fire(t: Timeout) {
   f(...a)
 }
 
-// One step of the loop: a microtask if any is queued, else the next timer (waiting for it). false: nothing left.
+// One step of the loop: a microtask if any is queued; else a fetch's result if one is in; else the next timer once
+// it's due (waiting for it, or for a fetch). false: nothing is left that keeps the loop going.
 fn tick(): bool {
   if microAt < len(micro) {
     var job = micro[microAt]
     micro[microAt] = nil
     microAt += 1
-    if microAt == len(micro) { micro = [] microAt = 0 }
+    if microAt == len(micro) {
+      micro = []
+      microAt = 0
+      job()
+      if microAt == len(micro) { unhandledCheck() }
+      return true
+    }
     job()
     return true
   }
-  var t = nil
-  for x in timers { if x.refed { t = x break } }
-  if t == nil { return false }
-  t = timers[0]
-  var wait = t.due - nowMs()
+  if fetchesIn() { return true }
+  var alive = len(fetching) > 0
+  for x in timers { if x.refed { alive = true break } }
+  if !alive { return false }
+  if len(timers) > 0 && timers[0].due <= nowMs() { fire(timers[0]) return true }
+  var wait = len(timers) > 0 ? timers[0].due - nowMs() : 1000000000
+  if len(fetching) > 0 {
+    // until the next timer, unless a fetch answers first
+    var t = waitAny(fetchTasks(), wait > 0 ? wait / 1000 : 0)
+    if t != nil { fetchDone(t) }
+    return true
+  }
   if wait > 0 { sleep(wait / 1000) }
-  fire(t)
   return true
 }
 
-fn drain() {
-  while microAt < len(micro) {
-    var job = micro[microAt]
-    micro[microAt] = nil
-    microAt += 1
-    job()
-  }
-  micro = []
-  microAt = 0
-  if len(unhandled) > 0 {
-    var e = unhandled[0]
-    unhandled = []
-    throw "Uncaught (in promise) " + inspect(e.value, 0)
-  }
+// A rejection nothing handled by the time the microtasks ran out ends the program, as in Node.
+fn unhandledCheck() {
+  if len(unhandled) == 0 { return }
+  var e = unhandled[0]
+  unhandled = []
+  throw "Uncaught (in promise) " + inspect(e.value, 0)
 }
 
-// Runs the loop until nothing is left: the microtasks, then each timer as it comes due (the microtasks after each).
-// A translated module's main() calls it, so it runs once the entry module's top level has.
+// JS's event loop, until nothing is left: the microtasks, then each timer as it comes due and each fetch as it
+// answers (the microtasks after each). A translated module's main() calls it, after the entry module's top level.
 pub fn runEvents() {
-  drain()
-  while true {
-    var t = nil
-    for x in timers { if x.refed { t = x break } }
-    if t == nil { return }
-    t = timers[0]
-    var wait = t.due - nowMs()
-    if wait > 0 { sleep(wait / 1000) }
-    fire(t)
-    drain()
-  }
+  unhandledCheck()
+  while tick() { }
 }
 
 // JS Promise.withResolvers(): {promise, resolve, reject}
@@ -1765,4 +1763,595 @@ pub fn withResolvers(): map {
   var p = Promise()
   var fns = resolvers(p)
   return {promise: p, resolve: fns[0], reject: fns[1]}
+}
+
+// ---- fetch: each request is a background call (spawn fetch(req)); the loop takes each answer as it comes, with
+// waitAny, and an abort cancels its task.
+
+var fetching = []      // {task, fns, url} of each request in flight, oldest first
+
+fn fetchTasks(): list {
+  var ts = []
+  for f in fetching { ts.push(f.task) }
+  return ts
+}
+fn fetchDrop(t): any {  // its entry, taken out of fetching (nil: it isn't there)
+  var found = nil
+  var rest = []
+  for f in fetching { if f.task == t { found = f } else { rest.push(f) } }
+  fetching = rest
+  return found
+}
+fn fetchDone(t) {
+  var f = fetchDrop(t)
+  if f == nil { return }
+  var res = t.join()
+  if res.status == 0 {
+    var e = TypeError("fetch failed")
+    e.cause = Error(res.error ?? "network error")
+    f.fns[1](e)
+  } else {
+    f.fns[0](responseOf(res, f.url))
+  }
+}
+// Takes in the answers that are back; true if any were.
+fn fetchesIn(): bool {
+  var any = false
+  while len(fetching) > 0 {
+    var t = waitAny(fetchTasks(), 0)
+    if t == nil { break }
+    any = true
+    fetchDone(t)
+  }
+  return any
+}
+
+// JS fetch(input, init) (fetch_, as fut has a fetch): a Promise of a Response; a network failure rejects with TypeError("fetch failed"), an abort
+// with the signal's reason. Without a signal that times out, it waits as long as Node's does (300 s for an answer).
+pub fn fetch_(input: any, init?: any): Promise {
+  var url = isa(input, URL) ? input.href : string(input)
+  var o = typeOf(init) == "map" ? init : {}
+  var p = Promise()
+  var fns = resolvers(p)
+  var sig = o["signal"]
+  if sig != nil && sig.aborted { fns[1](sig.reason) return p }
+  var body = o["body"]
+  var hs = Headers(o["headers"])
+  if body != nil && typeOf(body) != "string" {
+    if isa(body, URLSearchParams) { if !hs.has("content-type") { hs.set("content-type", "application/x-www-form-urlencoded;charset=UTF-8") } body = body.toString() }
+    else if typeOf(body) == "list" { body = bytesText(body) }
+    else if typeOf(body) == "u8s" { body = bytesText(body.toList()) }
+    else { body = string(body) }
+  } else if typeOf(body) == "string" && !hs.has("content-type") { hs.set("content-type", "text/plain;charset=UTF-8") }
+  var secs = 300
+  // a signal that times out ends it (its timer aborts, which cancels the task); the request's own limit is a second later
+  if sig != nil && sig.deadline != nil { secs = (sig.deadline - nowMs()) / 1000 + 1 if secs < 1 { secs = 1 } }
+  var req = {url: url, method: o["method"] != nil ? strings.upper(string(o["method"])) : "GET", headers: hs.toMap(), timeout: secs, idleTimeout: secs}
+  if body != nil { req.body = body }
+  var t = spawn fetch(req)
+  fetching.push({task: t, fns: fns, url: url})
+  if sig != nil {
+    sig.addEventListener("abort", fn() { if fetchDrop(t) != nil { t.cancel() fns[1](sig.reason) } }, {once: true})
+  }
+  return p
+}
+// UTF-8 bytes as text (a bad sequence: U+FFFD).
+fn bytesText(b: list): str {
+  var out = []
+  var i = 0
+  var n = len(b)
+  while i < n {
+    var c = b[i]
+    var k = c < 0x80 ? 0 : c >= 0xC2 && c < 0xE0 ? 1 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xF0 && c < 0xF5 ? 3 : -1
+    if k < 0 || i + k >= n { out.push(char(0xFFFD)) i += 1 continue }
+    if k == 0 { out.push(char(c)) i += 1 continue }
+    var cp = k == 1 ? c & 0x1F : k == 2 ? c & 0x0F : c & 0x07
+    var ok = true
+    for j in 1..k + 1 {
+      var d = b[i + j]
+      if d < 0x80 || d > 0xBF { ok = false break }
+      cp = cp * 64 + (d & 0x3F)
+    }
+    if !ok || (k == 2 && cp < 0x800) || (k == 3 && (cp < 0x10000 || cp > 0x10FFFF)) || (cp >= 0xD800 && cp < 0xE000) { out.push(char(0xFFFD)) i += 1 continue }
+    out.push(char(cp))
+    i += k + 1
+  }
+  return out.join("")
+}
+
+var statusTexts = {200: "OK", 201: "Created", 202: "Accepted", 204: "No Content", 301: "Moved Permanently", 302: "Found",
+  304: "Not Modified", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
+  408: "Request Timeout", 409: "Conflict", 410: "Gone", 413: "Payload Too Large", 422: "Unprocessable Entity",
+  429: "Too Many Requests", 500: "Internal Server Error", 501: "Not Implemented", 502: "Bad Gateway",
+  503: "Service Unavailable", 504: "Gateway Timeout"}
+
+fn responseOf(r: map, url: str): Response {
+  var res = Response(r.body, {status: r.status, statusText: statusTexts[r.status] ?? "", headers: r.headers ?? {}})
+  res.url = url
+  return res
+}
+
+// JS Response: what fetch gives, or new Response(body, {status, statusText, headers}).
+pub class Response {
+  var status: num = 200
+  var statusText: str = ""
+  var ok: bool = true
+  var headers: any = nil
+  var url: str = ""
+  var redirected: bool = false
+  var type: str = "default"
+  var bodyUsed: bool = false
+  var data: any = nil
+  fn init(body?: any, init?: any) {
+    var o = typeOf(init) == "map" ? init : {}
+    self.data = body == nil ? "" : typeOf(body) == "string" ? body : typeOf(body) == "list" ? bytesText(body) : string(body)
+    self.status = o["status"] ?? 200
+    self.statusText = o["statusText"] ?? ""
+    self.ok = self.status >= 200 && self.status < 300
+    self.headers = Headers(o["headers"])
+    if body != nil && typeOf(body) == "string" && !self.headers.has("content-type") { self.headers.set("content-type", "text/plain;charset=UTF-8") }
+  }
+  fn take(): any {
+    if self.bodyUsed { return nil }
+    self.bodyUsed = true
+    return self.data
+  }
+  fn text(): Promise {
+    var t = self.take()
+    if t == nil { return promiseReject(TypeError("Body is unusable: Body has already been read")) }
+    return promiseResolve(t)
+  }
+  fn json(): Promise {
+    var t = self.take()
+    if t == nil { return promiseReject(TypeError("Body is unusable: Body has already been read")) }
+    try { return promiseResolve(parse(t)) } catch e { return promiseReject(caught(e)) }
+  }
+  // The body's bytes, as a list of numbers (what new Uint8Array(...) of it holds).
+  fn arrayBuffer(): Promise {
+    var t = self.take()
+    if t == nil { return promiseReject(TypeError("Body is unusable: Body has already been read")) }
+    var out = []
+    for i in 0..t.len() { out.push(t.byte(i)) }
+    return promiseResolve(out)
+  }
+  fn bytes(): Promise { return self.arrayBuffer() }
+  fn clone(): Response {
+    var r = Response(self.data, {status: self.status, statusText: self.statusText, headers: self.headers})
+    r.url = self.url
+    return r
+  }
+}
+// JS Response.json(data, init)
+pub fn responseJson(data: any, init?: any): Response {
+  var o = typeOf(init) == "map" ? assign({}, init) : {}
+  var hs = Headers(o["headers"])
+  if !hs.has("content-type") { hs.set("content-type", "application/json") }
+  o.headers = hs
+  return Response(stringify(data), o)
+}
+
+// JS Headers: names any case, kept lowercase; get gives nil (JS null) for one not there.
+pub class Headers {
+  var items: map = {}
+  fn init(init?: any) {
+    if init == nil { return }
+    if isa(init, Headers) { for k in init.items.keys() { self.items[k] = init.items[k] } return }
+    if typeOf(init) == "list" { for kv in init { self.append(kv[0], kv[1]) } return }
+    if typeOf(init) == "map" { for k in init.keys() { if init[k] != nil { self.append(k, init[k]) } } }
+  }
+  fn get(name: any): any { return self.items[strings.lower(string(name))] }
+  fn has(name: any): bool { return self.items.has(strings.lower(string(name))) }
+  fn set(name: any, value: any) { self.items[strings.lower(string(name))] = string(value) }
+  fn append(name: any, value: any) {
+    var k = strings.lower(string(name))
+    self.items[k] = self.items.has(k) ? self.items[k] + ", " + string(value) : string(value)
+  }
+  fn delete(name: any) { self.items.remove(strings.lower(string(name))) }
+  fn keys(): list { return sortedKeys(self.items) }
+  fn values(): list {
+    var out = []
+    for k in sortedKeys(self.items) { out.push(self.items[k]) }
+    return out
+  }
+  fn entries(): list {
+    var out = []
+    for k in sortedKeys(self.items) { out.push([k, self.items[k]]) }
+    return out
+  }
+  fn forEach(f: fn) { for k in sortedKeys(self.items) { call(f, most(f), self.items[k], k, self, nil) } }
+  fn toMap(): map { return assign({}, self.items) }
+}
+fn sortedKeys(m: map): list {
+  var ks = m.keys()
+  return sort(ks, nil)
+}
+
+// ---- abort signals
+
+// JS EventTarget, enough for AbortSignal: addEventListener(type, f, {once}), removeEventListener, dispatchEvent.
+pub class EventTarget {
+  var listeners: list = []
+  fn addEventListener(type: any, f: any, options?: any) {
+    if f == nil { return }
+    for l in self.listeners { if l.type == type && l.f == f { return } }
+    var once = typeOf(options) == "map" && truthy(options["once"])
+    self.listeners.push({type: type, f: f, once: once})
+  }
+  fn removeEventListener(type: any, f: any, options?: any) {
+    var keep = []
+    for l in self.listeners { if !(l.type == type && l.f == f) { keep.push(l) } }
+    self.listeners = keep
+  }
+  fn dispatchEvent(ev: any): bool {
+    var type = ev["type"]
+    for l in self.listeners.slice(0, len(self.listeners)) {
+      if l.type != type { continue }
+      if l.once { self.removeEventListener(type, l.f) }
+      var f = l.f
+      if typeOf(f) == "function" { if most(f) == 0 { f() } else { f(ev) } }
+      else if f != nil { f.handleEvent(ev) }
+    }
+    return true
+  }
+}
+
+// JS DOMException: an Error with a name (AbortError, TimeoutError, ...).
+pub class DOMException : Error {
+  fn init(message?: any, name?: any) { super.init(message) self.name = name == nil ? "Error" : string(name) }
+}
+
+pub class AbortSignal : EventTarget {
+  var aborted: bool = false
+  var reason: any = nil
+  var onabort: any = nil
+  var deadline: any = nil    // ms on clock(), for a timeout signal (or one that follows one)
+  var dependents: list = []
+  fn throwIfAborted() { if self.aborted { throw thrown(self.reason) } }
+}
+fn abortWith(s: AbortSignal, reason: any) {
+  if s.aborted { return }
+  s.aborted = true
+  s.reason = reason == nil ? DOMException("This operation was aborted", "AbortError") : reason
+  var ev = {type: "abort", target: s}
+  s.dispatchEvent(ev)
+  if typeOf(s.onabort) == "function" { var f = s.onabort if most(f) == 0 { f() } else { f(ev) } }
+  for d in s.dependents { abortWith(d, s.reason) }
+}
+
+pub class AbortController {
+  var signal: any = nil
+  fn init() { self.signal = AbortSignal() }
+  fn abort(reason?: any) { abortWith(self.signal, reason) }
+}
+
+// JS AbortSignal.timeout(ms): aborts with a TimeoutError then (its timer doesn't keep the loop going).
+pub fn abortSignalTimeout(ms: num): AbortSignal {
+  var s = AbortSignal()
+  s.deadline = nowMs() + ms
+  setTimeout(fn() { abortWith(s, DOMException("The operation was aborted due to timeout", "TimeoutError")) }, ms).unref()
+  return s
+}
+// JS AbortSignal.any(signals): aborts when the first of them does, with its reason.
+pub fn abortSignalAny(signals: any): AbortSignal {
+  var s = AbortSignal()
+  for x in iter(signals) {
+    if x.aborted { s.aborted = true s.reason = x.reason return s }
+    if x.deadline != nil && (s.deadline == nil || x.deadline < s.deadline) { s.deadline = x.deadline }
+  }
+  for x in iter(signals) { x.dependents.push(s) }
+  return s
+}
+// JS AbortSignal.abort(reason)
+pub fn abortSignalAbort(reason?: any): AbortSignal {
+  var s = AbortSignal()
+  abortWith(s, reason)
+  return s
+}
+
+// ---- URLs
+
+fn hexByte(b: num): str {
+  var h = "0123456789ABCDEF"
+  return "%" + h[floor(b / 16)] + h[b % 16]
+}
+fn utf8Bytes(s: str): list {
+  var out = []
+  for i in 0..s.len() { out.push(s.byte(i)) }
+  return out
+}
+// Percent-encodes each byte of s but those keep says stay (a str of the characters).
+fn pctEncode(s: str, keep: str): str {
+  var out = []
+  for i in 0..s.len() {
+    var c = s.byte(i)
+    var ch = c < 128 ? char(c) : ""
+    if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c < 128 && keep.has(ch)) { out.push(ch) }
+    else { out.push(hexByte(c)) }
+  }
+  return out.join("")
+}
+fn hexVal(c: num): num { return c >= 48 && c <= 57 ? c - 48 : c >= 65 && c <= 70 ? c - 55 : c >= 97 && c <= 102 ? c - 87 : -1 }
+// %XX sequences as the bytes they stand for (UTF-8); strict: a bad one throws URIError, else it stays as it is.
+fn pctDecode(s: str, plus: bool, strict: bool): str {
+  if !s.has("%") && !(plus && s.has("+")) { return s }
+  var bytes = []
+  var i = 0
+  var n = s.len()
+  while i < n {
+    var c = s.byte(i)
+    if c == 37 && i + 2 < n + 0 && hexVal(s.byte(i + 1)) >= 0 && hexVal(s.byte(i + 2)) >= 0 {
+      bytes.push(hexVal(s.byte(i + 1)) * 16 + hexVal(s.byte(i + 2)))
+      i += 3
+      continue
+    }
+    if c == 37 && strict { throw thrown(URIError("URI malformed")) }
+    bytes.push(plus && c == 43 ? 32 : c)
+    i += 1
+  }
+  var t = bytesText(bytes)
+  if strict && t.has(char(0xFFFD)) && !s.has(char(0xFFFD)) { throw thrown(URIError("URI malformed")) }
+  return t
+}
+
+pub class URIError : Error {
+  fn init(message?: any) { super.init(message) self.name = "URIError" }
+}
+
+pub fn encodeURIComponent(s: any): str { return pctEncode(string(s), "-_.!~*'()") }
+pub fn encodeURI(s: any): str { return pctEncode(string(s), "-_.!~*'();/?:@&=+$,#") }
+pub fn decodeURIComponent(s: any): str { return pctDecode(string(s), false, true) }
+pub fn decodeURI(s: any): str { return pctDecode(string(s), false, true) }
+
+var specialPorts = {"http:": "80", "https:": "443", "ws:": "80", "wss:": "443", "ftp:": "21", "file:": ""}
+
+// JS URL: new URL(input, base). Its parts are fields; href, host and origin follow them when the URL changes
+// through its methods or its searchParams.
+pub class URL {
+  var href: str = ""
+  var protocol: str = ""
+  var username: str = ""
+  var password: str = ""
+  var host: str = ""
+  var hostname: str = ""
+  var port: str = ""
+  var pathname: str = ""
+  var search: str = ""
+  var hash: str = ""
+  var origin: str = ""
+  var searchParams: any = nil
+  fn init(input: any, base?: any) {
+    var s = trim(string(isa(input, URL) ? input.href : input))
+    var u = nil
+    if base != nil {
+      var b = isa(base, URL) ? base : URL(base)
+      u = parseUrl(resolveUrl(s, b))
+    } else {
+      u = parseUrl(s)
+    }
+    if u == nil { throw thrown(TypeError("Invalid URL")) }
+    self.protocol = u.protocol self.username = u.username self.password = u.password self.hostname = u.hostname
+    self.port = u.port self.pathname = u.pathname self.search = u.search self.hash = u.hash
+    self.searchParams = URLSearchParams(self.search)
+    self.searchParams.owner = self
+    self.rebuild()
+  }
+  fn rebuild() {
+    self.host = self.port == "" ? self.hostname : self.hostname + ":" + self.port
+    var special = specialPorts.has(self.protocol)
+    self.origin = special && self.protocol != "file:" ? self.protocol + "//" + self.host : "null"
+    var auth = self.username != "" || self.password != "" ? self.username + (self.password != "" ? ":" + self.password : "") + "@" : ""
+    var slashes = special || self.hostname != "" ? "//" : ""
+    self.href = self.protocol + slashes + auth + self.host + self.pathname + self.search + self.hash
+  }
+  fn toString(): str { return self.href }
+  fn toJSON(): str { return self.href }
+}
+// JS URL.canParse(input, base)
+pub fn urlCanParse(input: any, base?: any): bool {
+  try { URL(input, base) return true } catch e { return false }
+}
+
+fn schemeEnd(s: str): num {  // the index of the ':' after a scheme, or -1
+  if s.len() == 0 { return -1 }
+  var c = s.byte(0)
+  if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { return -1 }
+  for i in 1..s.len() {
+    var d = s.byte(i)
+    if d == 58 { return i }
+    if !((d >= 65 && d <= 90) || (d >= 97 && d <= 122) || (d >= 48 && d <= 57) || d == 43 || d == 45 || d == 46) { return -1 }
+  }
+  return -1
+}
+
+fn resolveUrl(s: str, b: URL): str {
+  var e = schemeEnd(s)
+  if e >= 0 {
+    var scheme = strings.lower(s.slice(0, e + 1))
+    // http:x relative to an http base: a path
+    if scheme == b.protocol && specialPorts.has(scheme) && !(s.slice(e + 1, s.len()).len() > 0 && (s[e + 1] == "/" || s[e + 1] == "\\")) { s = s.slice(e + 1, s.len()) }
+    else { return s }
+  }
+  var auth = b.username != "" ? b.username + (b.password != "" ? ":" + b.password : "") + "@" : ""
+  var root = b.protocol + "//" + auth + b.host
+  if strings.startsWith(s, "//") || strings.startsWith(s, "\\\\") { return b.protocol + s }
+  if strings.startsWith(s, "/") || strings.startsWith(s, "\\") { return root + s }
+  if s == "" { return root + b.pathname + b.search }
+  if strings.startsWith(s, "?") { return root + b.pathname + s }
+  if strings.startsWith(s, "#") { return root + b.pathname + b.search + s }
+  var dir = b.pathname
+  var cut = -1
+  for i in 0..dir.len() { if dir[i] == "/" { cut = i } }
+  return root + (cut >= 0 ? dir.slice(0, cut + 1) : "/") + s
+}
+
+// "." and ".." taken out of a path.
+fn dotless(path: str): str {
+  var parts = path.split("/")
+  var out = []
+  for i in 0..len(parts) {
+    var p = parts[i]
+    var last = i == len(parts) - 1
+    var low = strings.lower(p)
+    if p == "." || low == "%2e" {
+      if last { out.push("") }
+      continue
+    }
+    if p == ".." || low == ".%2e" || low == "%2e." || low == "%2e%2e" {
+      if len(out) > 1 { out.pop() }
+      if last { out.push("") }
+      continue
+    }
+    out.push(p)
+  }
+  var r = out.join("/")
+  return r == "" ? "/" : r
+}
+
+fn parseUrl(s: str): any {
+  var e = schemeEnd(s)
+  if e < 0 { return nil }
+  var u = {protocol: strings.lower(s.slice(0, e + 1)), username: "", password: "", hostname: "", port: "", pathname: "", search: "", hash: ""}
+  var rest = s.slice(e + 1, s.len())
+  // fragment and query
+  var h = rest.find("#")
+  if h >= 0 { u.hash = rest.slice(h, rest.len()) rest = rest.slice(0, h) if u.hash == "#" { u.hash = "" } else { u.hash = pctEncode(u.hash, "#-_.!~*'();/?:@&=+$,%[]") } }
+  var q = rest.find("?")
+  if q >= 0 { u.search = rest.slice(q, rest.len()) rest = rest.slice(0, q) if u.search == "?" { u.search = "" } else { u.search = pctEncode(u.search, "?-_.!~*'();/:@&=+$,%[]") } }
+  var special = specialPorts.has(u.protocol)
+  rest = strings.replace(rest, "\\", "/")
+  if special || strings.startsWith(rest, "//") {
+    var i = 0
+    while i < rest.len() && rest[i] == "/" { i += 1 }
+    if !special && i != 2 { u.pathname = rest return u }
+    rest = rest.slice(i, rest.len())
+    var slash = rest.find("/")
+    var auth = slash >= 0 ? rest.slice(0, slash) : rest
+    var path = slash >= 0 ? rest.slice(slash, rest.len()) : ""
+    var at = -1
+    for j in 0..auth.len() { if auth[j] == "@" { at = j } }
+    if at >= 0 {
+      var info = auth.slice(0, at)
+      auth = auth.slice(at + 1, auth.len())
+      var colon = info.find(":")
+      u.username = pctEncode(colon >= 0 ? info.slice(0, colon) : info, "-_.!~*'();&=+$,%")
+      u.password = colon >= 0 ? pctEncode(info.slice(colon + 1, info.len()), "-_.!~*'();&=+$,%") : ""
+    }
+    var host = auth
+    var port = ""
+    var lastColon = -1
+    for j in 0..auth.len() { if auth[j] == ":" { lastColon = j } }
+    if lastColon >= 0 && !(strings.startsWith(auth, "[") && auth.slice(lastColon, auth.len()).has("]")) {
+      host = auth.slice(0, lastColon)
+      port = auth.slice(lastColon + 1, auth.len())
+      for j in 0..port.len() { if port.byte(j) < 48 || port.byte(j) > 57 { return nil } }
+      if port != "" { port = numberText(toNumber(port)) if toNumber(port) > 65535 { return nil } }
+    }
+    if specialPorts.has(u.protocol) && specialPorts[u.protocol] == port { port = "" }
+    host = strings.lower(pctDecode(host, false, false))
+    if host == "" && u.protocol != "file:" && special { return nil }
+    for j in 0..host.len() { var c = host[j] if c == " " || c == "<" || c == ">" || c == "^" || c == "|" || c == "%" { return nil } }
+    u.hostname = host
+    u.port = port
+    u.pathname = dotless(path == "" ? "/" : pctEncode(path, "/-_.!~*'();:@&=+$,%[]|"))
+    return u
+  }
+  u.pathname = pctEncode(rest, "/-_.!~*'();:@&=+$,%[]|")
+  return u
+}
+
+// JS URLSearchParams: from "?a=1&b=2", a map, [[k, v]...] or another; kept in order. size is a field.
+pub class URLSearchParams {
+  var items: list = []
+  var size: num = 0
+  var owner: any = nil
+  fn init(init?: any) {
+    if init == nil { return }
+    if isa(init, URLSearchParams) { for kv in init.items { self.items.push([kv[0], kv[1]]) } }
+    else if typeOf(init) == "list" { for kv in init { self.items.push([string(kv[0]), string(kv[1])]) } }
+    else if typeOf(init) == "map" { for k in init.keys() { self.items.push([string(k), string(init[k])]) } }
+    else {
+      var s = string(init)
+      if strings.startsWith(s, "?") { s = s.slice(1, s.len()) }
+      for part in s.split("&") {
+        if part == "" { continue }
+        var eq = part.find("=")
+        var k = eq >= 0 ? part.slice(0, eq) : part
+        var v = eq >= 0 ? part.slice(eq + 1, part.len()) : ""
+        self.items.push([pctDecode(k, true, false), pctDecode(v, true, false)])
+      }
+    }
+    self.size = len(self.items)
+  }
+  fn changed() {
+    self.size = len(self.items)
+    if self.owner != nil {
+      var t = self.toString()
+      self.owner.search = t == "" ? "" : "?" + t
+      self.owner.rebuild()
+    }
+  }
+  fn get(k: any): any { var key = string(k) for kv in self.items { if kv[0] == key { return kv[1] } } return nil }
+  fn getAll(k: any): list { var key = string(k) var out = [] for kv in self.items { if kv[0] == key { out.push(kv[1]) } } return out }
+  fn has(k: any, v?: any): bool {
+    var key = string(k)
+    for kv in self.items { if kv[0] == key && (v == nil || kv[1] == string(v)) { return true } }
+    return false
+  }
+  fn append(k: any, v: any) { self.items.push([string(k), string(v)]) self.changed() }
+  fn set(k: any, v: any) {
+    var key = string(k)
+    var out = []
+    var done = false
+    for kv in self.items {
+      if kv[0] != key { out.push(kv) continue }
+      if !done { out.push([key, string(v)]) done = true }
+    }
+    if !done { out.push([key, string(v)]) }
+    self.items = out
+    self.changed()
+  }
+  fn delete(k: any, v?: any) {
+    var key = string(k)
+    var out = []
+    for kv in self.items { if !(kv[0] == key && (v == nil || kv[1] == string(v))) { out.push(kv) } }
+    self.items = out
+    self.changed()
+  }
+  fn sort() {
+    self.items = sort(self.items, fn(a, b) { return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0 })
+    self.changed()
+  }
+  fn keys(): list { var out = [] for kv in self.items { out.push(kv[0]) } return out }
+  fn values(): list { var out = [] for kv in self.items { out.push(kv[1]) } return out }
+  fn entries(): list { var out = [] for kv in self.items { out.push([kv[0], kv[1]]) } return out }
+  fn forEach(f: fn) { for kv in self.items { call(f, most(f), kv[1], kv[0], self, nil) } }
+  fn toString(): str {
+    var out = []
+    for kv in self.items { out.push(formEncode(kv[0]) + "=" + formEncode(kv[1])) }
+    return out.join("&")
+  }
+}
+fn formEncode(s: str): str {
+  var out = []
+  for part in s.split(" ") { out.push(pctEncode(part, "*-._")) }
+  return out.join("+")
+}
+
+// JS's comma operator (a, b, c): each evaluated in order; the last's value.
+pub fn seq(...xs): any ! { return len(xs) == 0 ? nil : xs[len(xs) - 1] }
+
+// JS Uint8Array, as fut's u8s: new Uint8Array(n | list | u8s).
+pub fn Uint8Array(x?: any): any {
+  if x == nil { return u8s(0) }
+  if typeOf(x) == "number" { return u8s(x) }
+  if typeOf(x) == "u8s" { return u8s(x.toList()) }
+  return u8s(iter(x))
+}
+pub fn isBytes(x: any): bool ! { return typeOf(x) == "u8s" }
+
+// A call of a function value with JS's leniency: arguments past the ones f takes are dropped.
+pub fn fcall(f: any, ...args): any {
+  var k = arity(f)[1]
+  if k == nil || k >= len(args) { return f(...args) }
+  return f(...args.slice(0, k))
 }

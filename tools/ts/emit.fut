@@ -36,7 +36,7 @@ var reserved = {"if": true, "else": true, "while": true, "for": true, "in": true
 var futWords = {"fn": true, "nil": true, "self": true, "extern": true, "js": true, "main": true, "reload": true, "catch": true,
   "try": true, "yield": true, "super": true, "class": true, "import": true, "in": true}
 var builtins = {"args": true, "arity": true, "channel": true, "char": true, "circle": true, "clear": true, "clock": true,
-  "cores": true, "env": true, "exec": true, "execAll": true, "fetch": true, "fetchAll": true, "fiber": true, "floor": true,
+  "cores": true, "env": true, "exec": true, "execAll": true, "fetch": true, "fetchAll": true, "waitAny": true, "fiber": true, "floor": true,
   "json": true, "key": true, "len": true, "listDir": true, "mousedown": true, "mousex": true, "mousey": true,
   "parseJson": true, "parseNum": true, "present": true, "print": true, "readFile": true, "rect": true, "screensize": true,
   "sleep": true, "sqrt": true, "str": true, "time": true, "touches": true, "typeOf": true, "window": true, "writeFile": true,
@@ -96,6 +96,7 @@ class Binding {
   var over: any = nil        // a for-range counter over this list's indexes (its name)
   var ready: bool = true     // false while a let/const's declaration hasn't run yet
   var early: bool = false    // a closure made before the declaration ran uses it: its box is made at the block's start
+  var fnLit: any = nil       // a const's value when that is a function literal (its parameters known)
   fn init(name: str, depth: num, kind: str) { self.name = futName(name) self.depth = depth self.kind = kind }
   fn boxed(): bool { return self.depth > 0 && self.captured && self.assigned }
 }
@@ -116,6 +117,11 @@ class Scope {
   }
 }
 
+// Does the function literal take n arguments (none of them left over)?
+fn fits(f: map, n: num): bool {
+  for p in f.params { if p.rest { return true } }
+  return len(f.params) >= n
+}
 fn setReady(p: map, v: bool) {
   if p.k == "Ident" { if p.has("binding") && p.binding != nil { p.binding.ready = v } return }
   if p.k == "Default" || p.k == "Rest" { setReady(p.target, v) return }
@@ -128,6 +134,11 @@ fn earlyNames(p: map, out: list) {
   if p.k == "ArrPat" { for x in p.items { if x != nil { earlyNames(x, out) } } return }
   if p.k == "ObjPat" { for pr in p.props { earlyNames(pr.value, out) } if p.rest != nil { earlyNames(p.rest, out) } }
 }
+
+// The web platform's classes and functions std/js has (as js.Name).
+var webClasses = ["URL", "URLSearchParams", "Headers", "Response", "AbortController", "AbortSignal", "DOMException", "EventTarget", "URIError"]
+var webFns = ["setTimeout", "setInterval", "clearTimeout", "clearInterval", "queueMicrotask", "fetch", "encodeURIComponent",
+  "encodeURI", "decodeURIComponent", "decodeURI"]
 
 // Walks a module's tree once before emitting: makes a Binding per declaration (node.binding) and points each
 // name use at its Binding (node.ref).
@@ -674,6 +685,26 @@ pub class Emitter {
     if k == "Return" {
       var info = self.fnInfo
       if info == nil { self.fail(s.line, "return outside a function", "ts-syntax") }
+      // return (a, b): a, then return b
+      var re = s.e
+      while re != nil && re.k == "Paren" { re = re.e }
+      // return x++: the update, then the value from before it (++x: after)
+      if re != nil && re.k == "Update" {
+        var target = self.expr(re.e)
+        if re.prefix { self.exprStmt(re) self.w("; ") self.statement({k: "Return", e: {k: "Raw", text: target, type: NUM}, line: s.line}) return }
+        var tmp = self.temp()
+        self.w("var " + tmp + " = " + target + "; ")
+        self.exprStmt(re)
+        self.w("; ")
+        self.statement({k: "Return", e: {k: "Raw", text: tmp, type: NUM}, line: s.line})
+        return
+      }
+      if re != nil && re.k == "Seq" {
+        var n = len(re.items)
+        for i in 0..n - 1 { self.exprStmt(re.items[i]) self.w("; ") }
+        self.statement({k: "Return", e: re.items[n - 1], line: s.line})
+        return
+      }
       if info.has("finally") && info.finally {
         self.w(s.e == nil ? "_ret = [nil]; break _fin" : "_ret = [" + self.expr(s.e) + "]; break _fin")
         return
@@ -1065,6 +1096,7 @@ pub class Emitter {
         var isPub = (pub || self.exported(t.name)) && b.depth == 0
         b.type = d.type != nil ? self.tsType(d.type) : d.init != nil ? self.ty(d.init) : ANY
         if d.type == nil && d.init != nil && d.init.k == "Num" && d.init.v == int(d.init.v) && !b.assigned { b.type = {t: "num", int: true} }
+        if s.kind == "const" && d.init != nil && d.init.k == "Fn" { b.fnLit = d.init }
         var init = d.init == nil ? "nil" : self.expr(d.init)
         if b.early || (b.boxed() && s.kind == "var" && b.depth > 0 && b.hoisted) { parts.push(b.name + "[0] = " + init) continue }
         if b.boxed() { init = "[" + init + "]" }
@@ -1445,6 +1477,35 @@ pub class Emitter {
     }
     return {names: [], decl: []}
   }
+  // Is the callee a function value whose parameter count isn't known here to fit n arguments?
+  fn dynamicCallee(c: map, n: num): bool {
+    if c.k == "Paren" { return self.dynamicCallee(c.e, n) }
+    if c.k == "Ident" {
+      if !c.has("ref") { return false }
+      var b = c.ref
+      if b.kind != "param" && b.kind != "var" && b.kind != "let" && b.kind != "const" { return false }
+      if b.fnLit != nil { return !fits(b.fnLit, n) }
+      return true
+    }
+    if c.k == "Member" {
+      var t = self.ty(c.e)
+      return t.t == "obj"
+    }
+    return c.k != "Fn"
+  }
+  // Is name a field (not a method) of the class or its ancestors?
+  fn isField(clsName: str, name: str): bool {
+    var c = self.proj.classes.has(clsName) ? self.proj.classes[clsName] : nil
+    while c != nil {
+      for m in c.members {
+        if m.k == "Field" && !m.static && m.key.k == "Name" && m.key.v == name { return true }
+        if (m.k == "Method" || m.k == "Abstract" || m.k == "Getter") && m.key.k == "Name" && m.key.v == name { return false }
+        if m.k == "Ctor" { for p in m.params { if p.access != nil && p.target.k == "Ident" && p.target.name == name { return true } } }
+      }
+      c = self.parentOf(c)
+    }
+    return false
+  }
   fn getterOf(clsName: str, name: str): any {
     var c = self.proj.classes.has(clsName) ? self.proj.classes[clsName] : nil
     while c != nil {
@@ -1710,7 +1771,11 @@ pub class Emitter {
     if k == "New" { return self.newExpr(e) }
     if k == "As" || k == "NonNull" { return self.expr(e.e) }
     if k == "Await" { return "js.await(" + self.expr(e.e) + ")" }
-    if k == "Seq" { self.fail(e.line, "the comma operator isn't supported", "ts-unsupported") }
+    if k == "Seq" {
+      var parts = []
+      for x in e.items { parts.push(self.expr(x)) }
+      return "js.seq(" + parts.join(", ") + ")"
+    }
     if k == "Spread" { self.fail(e.line, "... here isn't supported", "ts-spread") }
     if k == "Yield" { self.fail(e.line, "yield isn't supported yet", "ts-generator") }
     if k == "ClassExpr" { self.fail(e.line, "class expressions aren't supported", "ts-class") }
@@ -1735,6 +1800,7 @@ pub class Emitter {
       if n == "Infinity" { return "(1 / 0)" }
       // the conversions, as callbacks: xs.filter(Boolean), xs.map(Number)
       if n == "Boolean" { return "js.truthy" }
+      if listHas(webFns, n) { return "js." + (n == "fetch" ? "fetch_" : n) }
       if n == "Number" { return "js.toNumber" }
       if n == "String" { return "js.string" }
       if n == "Math" || n == "JSON" || n == "Object" || n == "Array" || n == "console" || n == "Promise" || n == "Symbol" || n == "Reflect" {
@@ -1859,9 +1925,10 @@ pub class Emitter {
       if b.k == "Num" && b.v == 0 { return {text: "js.toUint32(" + x + ")"} }
       return {text: "js.ushr(" + x + ", " + y + ")"}
     }
+    if op == "instanceof" && b.k == "Ident" && b.name == "Uint8Array" && !b.has("ref") { return {text: "js.isBytes(" + x + ")"} }
     if op == "instanceof" {
       var cname = y
-      if b.k == "Ident" && (b.name == "Error" || b.name == "TypeError" || b.name == "RangeError" || b.name == "SyntaxError" || b.name == "Map" || b.name == "Set" || b.name == "RegExp" || b.name == "Promise" || b.name == "AggregateError") && !b.has("ref") { cname = "js." + b.name }
+      if b.k == "Ident" && (b.name == "Error" || b.name == "TypeError" || b.name == "RangeError" || b.name == "SyntaxError" || (b.name == "Map" || b.name == "Set" || b.name == "RegExp" || b.name == "Promise" || b.name == "AggregateError" || listHas(webClasses, b.name))) && !b.has("ref") { cname = "js." + b.name }
       if b.k == "Ident" && b.name == "Array" && !b.has("ref") { return {text: "js.isArray(" + x + ")"} }
       return {text: "isa(" + x + ", " + cname + ")"}
     }
@@ -1963,8 +2030,9 @@ pub class Emitter {
     var a = self.args(e.args)
     if c.k == "Ident" && !c.has("ref") && !self.imports.has(c.name) {
       var n = c.name
-      if n == "Error" || n == "TypeError" || n == "RangeError" || n == "SyntaxError" || n == "Map" || n == "Set" || n == "RegExp" || n == "Promise" || n == "AggregateError" { return "js." + n + "(" + a + ")" }
+      if n == "Error" || n == "TypeError" || n == "RangeError" || n == "SyntaxError" || n == "Map" || n == "Set" || n == "RegExp" || n == "Promise" || n == "AggregateError" || listHas(webClasses, n) { return "js." + n + "(" + a + ")" }
       if n == "Array" { return "js.newArray(" + a + ")" }
+      if n == "Uint8Array" { return "js.Uint8Array(" + a + ")" }
       if n == "Date" || n == "WeakMap" || n == "WeakSet" || n == "Proxy" { self.fail(e.line, "new " + n + " isn't supported", "ts-global") }
     }
     if c.k != "Ident" && c.k != "Member" { self.fail(e.line, "new of this isn't supported", "ts-class") }
@@ -1995,7 +2063,14 @@ pub class Emitter {
       if g != nil { return g }
     }
     var f = self.expr(c)
-    if e.optional { var t = simpleText(f) ? f : nil if t == nil { self.fail(e.line, "?.() on this isn't supported", "ts-unsupported") } return "(" + f + " == nil ? nil : " + f + "(" + self.args(e.args) + "))" }
+    // a function value (a parameter's, a variable's, an object's member) may take fewer arguments than JS passes it
+    var dyn = len(e.args) > 0 && self.dynamicCallee(c, len(e.args))
+    if e.optional {
+      var t = simpleText(f) ? f : nil
+      if t == nil { self.fail(e.line, "?.() on this isn't supported", "ts-unsupported") }
+      return "(" + f + " == nil ? nil : " + (dyn ? "js.fcall(" + f + ", " + self.args(e.args) + ")" : f + "(" + self.args(e.args) + ")") + ")"
+    }
+    if dyn { return "js.fcall(" + f + ", " + self.args(e.args) + ")" }
     if c.k == "Member" && c.optional {
       var recv = self.expr(c.e)
       if !simpleText(recv) { self.fail(e.line, "a?.m() on this isn't supported", "ts-unsupported") }
@@ -2010,6 +2085,11 @@ pub class Emitter {
     if t.t == "inst" {
       if (t.name == "Map" || t.name == "Set" || t.name == "Promise") { return nil }
       if self.getterOf(t.name, name) != nil { return self.expr(c.e) + ".get_" + fieldName(name) + "()(" + self.args(args) + ")" }
+      // a field holding a function: fut's o.f() calls a method, so (o.f)()
+      if self.isField(t.name, name) {
+        var f = self.expr(c.e) + "." + fieldName(name)
+        return len(args) > 0 ? "js.fcall(" + f + ", " + self.args(args) + ")" : "(" + f + ")()"
+      }
       return nil
     }
     if t.t == "obj" || t.t == "map" || t.t == "fn" { return nil }
@@ -2108,6 +2188,9 @@ pub class Emitter {
       if name == "resolve" || name == "reject" || name == "all" || name == "allSettled" || name == "race" || name == "any" { return "js.promise" + strings.upper(name.slice(0, 1)) + name.slice(1, name.len()) + "(" + a + ")" }
       if name == "withResolvers" { return "js.withResolvers()" }
     }
+    if obj == "AbortSignal" && (name == "timeout" || name == "any" || name == "abort") { return "js.abortSignal" + strings.upper(name.slice(0, 1)) + name.slice(1, name.len()) + "(" + a + ")" }
+    if obj == "Response" && name == "json" { return "js.responseJson(" + a + ")" }
+    if obj == "URL" && name == "canParse" { return "js.urlCanParse(" + a + ")" }
     if obj == "Promise" || obj == "Reflect" || obj == "Symbol" { self.fail(line, obj + "." + name + " isn't supported", "ts-global") }
     return nil
   }
@@ -2120,7 +2203,7 @@ pub class Emitter {
     if name == "isNaN" { return "js.isNaN(js.toNumber(" + a + "))" }
     if name == "isFinite" { return "js.isFinite(js.toNumber(" + a + "))" }
     if name == "Array" { return "js.newArray(" + a + ")" }
-    if name == "setTimeout" || name == "setInterval" || name == "clearTimeout" || name == "clearInterval" || name == "queueMicrotask" { return "js." + name + "(" + a + ")" }
+    if listHas(webFns, name) { return "js." + (name == "fetch" ? "fetch_" : name) + "(" + a + ")" }
     if name == "require" || name == "eval" { self.fail(line, name + "() isn't supported", "ts-global") }
     return nil
   }
@@ -2289,6 +2372,7 @@ pub class Emitter {
   fn methodResult(cls: str, name: str): map {
     if cls == "Map" { return name == "has" || name == "delete" ? BOOL : name == "keys" || name == "values" || name == "entries" ? listOf(ANY) : ANY }
     if cls == "Promise" { return {t: "inst", name: "Promise", of: ANY} }
+    if cls == "Response" && (name == "text" || name == "json" || name == "arrayBuffer" || name == "bytes") { return {t: "inst", name: "Promise", of: name == "text" ? STR : ANY} }
     if cls == "Set" { return name == "has" || name == "delete" ? BOOL : name == "values" || name == "keys" ? listOf(ANY) : ANY }
     var c = self.proj.classes.has(cls) ? self.proj.classes[cls] : nil
     while c != nil {
@@ -2365,6 +2449,7 @@ pub class Emitter {
       if name == "Promise" || name == "PromiseLike" { return {t: "inst", name: "Promise", of: len(n.args) > 0 ? self.tsType(n.args[0]) : ANY} }
       if name == "Partial" || name == "Readonly" || name == "Required" { return len(n.args) > 0 ? self.tsType(n.args[0]) : ANY }
       if name == "Error" { return instOf("Error") }
+      if listHas(webClasses, name) { return instOf(name) }
       if self.proj.classes.has(name) { return instOf(name) }
       if self.typesInScope.has(name) {
         var d = self.typesInScope[name]

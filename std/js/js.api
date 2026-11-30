@@ -1,5 +1,29 @@
 // The public interface of package js 0.1.0 (js.fut), written by `fut api`. `fut test` fails while it is out of date.
 
+pub class AbortController {
+  var signal: any = nil
+  fn abort(reason?: any)
+  fn init()
+}
+
+pub class AbortSignal : EventTarget {
+  var aborted: bool = false
+  var deadline: any = nil
+  var dependents: list = []
+  var onabort: any = nil
+  var reason: any = nil
+  fn throwIfAborted()
+}
+
+// JS AbortSignal.abort(reason)
+pub fn abortSignalAbort(reason?: any): AbortSignal
+
+// JS AbortSignal.any(signals): aborts when the first of them does, with its reason.
+pub fn abortSignalAny(signals: any): AbortSignal
+
+// JS AbortSignal.timeout(ms): aborts with a TimeoutError then (its timer doesn't keep the loop going).
+pub fn abortSignalTimeout(ms: num): AbortSignal
+
 // ---- Math (std/math's, named as JS's)
 pub fn abs(x: num): num !
 
@@ -76,6 +100,19 @@ pub fn concat(x: any, ...more): any
 
 pub fn cos(x: num): num !
 
+pub fn decodeURI(s: any): str
+
+pub fn decodeURIComponent(s: any): str
+
+// JS DOMException: an Error with a name (AbortError, TimeoutError, ...).
+pub class DOMException : Error {
+  fn init(message?: any, name?: any)
+}
+
+pub fn encodeURI(s: any): str
+
+pub fn encodeURIComponent(s: any): str
+
 // JS s.endsWith(part, end).
 pub fn endsWith(s: str, part: str, end?: num): bool !
 
@@ -92,10 +129,25 @@ pub class Error {
   fn toString(): str
 }
 
+// JS EventTarget, enough for AbortSignal: addEventListener(type, f, {once}), removeEventListener, dispatchEvent.
+pub class EventTarget {
+  var listeners: list = []
+  fn addEventListener(type: any, f: any, options?: any)
+  fn dispatchEvent(ev: any): bool
+  fn removeEventListener(type: any, f: any, options?: any)
+}
+
 // JS l.every(f).
 pub fn every(l: list, f: fn): bool
 
 pub fn exp(x: num): num !
+
+// A call of a function value with JS's leniency: arguments past the ones f takes are dropped.
+pub fn fcall(f: any, ...args): any
+
+// JS fetch(input, init) (fetch_, as fut has a fetch): a Promise of a Response; a network failure rejects with TypeError("fetch failed"), an abort
+// with the signal's reason. Without a signal that times out, it waits as long as Node's does (300 s for an answer).
+pub fn fetch_(input: any, init?: any): Promise
 
 // JS l.fill(v, a, b): l with v at a..b (default all), in place.
 pub fn fill(l: list, v: any, a?: num, b?: num): list !
@@ -143,6 +195,22 @@ pub fn has(o: any, k: any): bool
 // JS Object.hasOwn(m, k) / k in m, for a map.
 pub fn hasOwn(m: map, k: any): bool !
 
+// JS Headers: names any case, kept lowercase; get gives nil (JS null) for one not there.
+pub class Headers {
+  var items: map = {}
+  fn append(name: any, value: any)
+  fn delete(name: any)
+  fn entries(): list
+  fn forEach(f: fn)
+  fn get(name: any): any
+  fn has(name: any): bool
+  fn init(init?: any)
+  fn keys(): list
+  fn set(name: any, value: any)
+  fn toMap(): map
+  fn values(): list
+}
+
 pub fn hypot(...xs): num !
 
 // JS x.includes(v, from) of a list (NaN finds NaN) or str.
@@ -156,6 +224,8 @@ pub fn inspect(v: any, depth: num): str
 
 // JS Array.isArray(x).
 pub fn isArray(x: any): bool !
+
+pub fn isBytes(x: any): bool !
 
 // JS Number.isFinite(x).
 pub fn isFinite(x: any): bool !
@@ -356,18 +426,45 @@ pub fn replace(s: str, part: any, with: any): str
 // JS s.replaceAll(part, with): every part replaced.
 pub fn replaceAll(s: str, part: any, with: any): str
 
+// JS Response: what fetch gives, or new Response(body, {status, statusText, headers}).
+pub class Response {
+  var bodyUsed: bool = false
+  var data: any = nil
+  var headers: any = nil
+  var ok: bool = true
+  var redirected: bool = false
+  var status: num = 200
+  var statusText: str = ""
+  var type: str = "default"
+  var url: str = ""
+  // The body's bytes, as a list of numbers (what new Uint8Array(...) of it holds).
+  fn arrayBuffer(): Promise
+  fn bytes(): Promise
+  fn clone(): Response
+  fn init(body?: any, init?: any)
+  fn json(): Promise
+  fn take(): any
+  fn text(): Promise
+}
+
+// JS Response.json(data, init)
+pub fn responseJson(data: any, init?: any): Response
+
 // JS l.reverse(): l, reversed in place.
 pub fn reverse(l: list): list !
 
 // JS Math.round(x): to the nearest whole number, halves up (-2.5 -> -2).
 pub fn round(x: num): num !
 
-// Runs the loop until nothing is left: the microtasks, then each timer as it comes due (the microtasks after each).
-// A translated module's main() calls it, so it runs once the entry module's top level has.
+// JS's event loop, until nothing is left: the microtasks, then each timer as it comes due and each fetch as it
+// answers (the microtasks after each). A translated module's main() calls it, after the entry module's top level.
 pub fn runEvents()
 
 // JS s.search(re): where the first match starts, or -1.
 pub fn search(s: str, re: any): num
+
+// JS's comma operator (a, b, c): each evaluated in order; the last's value.
+pub fn seq(...xs): any !
 
 // JS's Set: values in insertion order, each once (lists, maps and instances by identity). size is a field.
 pub class Set {
@@ -510,8 +607,60 @@ pub class TypeError : Error {
 // JS typeof x: "undefined" (nil, for null too), "boolean", "number", "string", "function" (classes too), "object".
 pub fn typeof(x: any): str !
 
+// JS Uint8Array, as fut's u8s: new Uint8Array(n | list | u8s).
+pub fn Uint8Array(x?: any): any
+
 // JS l.unshift(...xs): xs put in front; the new length.
 pub fn unshift(l: list, ...xs): num !
+
+pub class URIError : Error {
+  fn init(message?: any)
+}
+
+// JS URL: new URL(input, base). Its parts are fields; href, host and origin follow them when the URL changes
+// through its methods or its searchParams.
+pub class URL {
+  var hash: str = ""
+  var host: str = ""
+  var hostname: str = ""
+  var href: str = ""
+  var origin: str = ""
+  var password: str = ""
+  var pathname: str = ""
+  var port: str = ""
+  var protocol: str = ""
+  var search: str = ""
+  var searchParams: any = nil
+  var username: str = ""
+  fn init(input: any, base?: any)
+  fn rebuild()
+  fn toJSON(): str
+  fn toString(): str
+}
+
+// JS URL.canParse(input, base)
+pub fn urlCanParse(input: any, base?: any): bool
+
+// JS URLSearchParams: from "?a=1&b=2", a map, [[k, v]...] or another; kept in order. size is a field.
+pub class URLSearchParams {
+  var items: list = []
+  var owner: any = nil
+  var size: num = 0
+  fn append(k: any, v: any)
+  fn changed()
+  fn delete(k: any, v?: any)
+  fn entries(): list
+  fn forEach(f: fn)
+  fn get(k: any): any
+  fn getAll(k: any): list
+  fn has(k: any, v?: any): bool
+  fn init(init?: any)
+  fn keys(): list
+  fn set(k: any, v: any)
+  fn sort()
+  fn toString(): str
+  fn values(): list
+}
 
 // JS a >>> b.
 pub fn ushr(a: num, b: num): num !
