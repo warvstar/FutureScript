@@ -538,7 +538,7 @@ test "f16: halves rounded at each operation, and 2 bytes each in a buffer, on th
 // Ray scenes: a compute fn traces a ray each through a group's rayScene (std/gpu's walk of its words, where WebGPU has
 // no ray queries), on the GPU as on the CPU
 type World = {scene: rayScene}
-type Shots = {rays: storage<list<Ray>>, ts: storage<list<num>>, ids: storage<list<u32>>, seen: storage<list<u32>>}
+type Shots = {rays: storage<list<Ray>>, ts: storage<list<num>>, ids: storage<list<u32>>, seen: storage<list<u32>>, ns: storage<list<vec4f>>}
 gpu compute(64) fn shoot(c: ComputeIn, w: World, s: Shots) {
   if c.x >= s.ts.len() { return }
   var r = s.rays[c.x]
@@ -546,6 +546,7 @@ gpu compute(64) fn shoot(c: ComputeIn, w: World, s: Shots) {
   s.ts[c.x] = h.hit ? h.t : -1
   s.ids[c.x] = h.id * 4096 + h.tri * 2 + (h.front ? 1 : 0)
   s.seen[c.x] = (w.scene.occluded(r, 1) ? 1 : 0) + (w.scene.occluded(r, 2) ? 2 : 0)
+  s.ns[c.x] = vec4f(h.normal, 0)
 }
 var rs = 12345
 fn rnd(): num { rs = (rs * 16807) % 2147483647 return rs / 2147483647 }
@@ -570,12 +571,13 @@ test "ray scenes: the nearest triangle each ray hits, and what blocks it, on the
   var ids = g.storage(u32s(256))
   var seen = g.storage(u32s(256))
   var sc = g.scene(place(30))
-  var k = g.compute({entry: shoot, groups: [g.group({scene: sc}), g.group({rays: g.storage(gpuPack(shoot, "Shots.rays", rays)), ts: ts, ids: ids, seen: seen})]})
+  var ns = g.storage(f32s(1024))
+  var k = g.compute({entry: shoot, groups: [g.group({scene: sc}), g.group({rays: g.storage(gpuPack(shoot, "Shots.rays", rays)), ts: ts, ids: ids, seen: seen, ns: ns})]})
   // as placed, then the second moved nearer (only the instances and the top go up: the same geometries)
   for z in [30, 18] {
     var scene = place(z)
     sc.set(scene)
-    var cpu = {rays: rays, ts: f32s(256), ids: u32s(256), seen: u32s(256)}
+    var cpu = {rays: rays, ts: f32s(256), ids: u32s(256), seen: u32s(256), ns: f32s(1024)}
     gpuDispatch(shoot, {workgroups: 4, groups: {World: {scene: scene}, Shots: cpu}})
     var hits = 0
     var far = 0
@@ -595,7 +597,49 @@ test "ray scenes: the nearest triangle each ray hits, and what blocks it, on the
     }
     expect agree >= 254 && near  // a ray grazing an edge may go either way
   }
-  expect err(fn() { g.run(g.compute({entry: shoot, groups: [g.group({scene: ts}), g.group({rays: ts, ts: ts, ids: ids, seen: seen})]}), 1) }).has("a group's scene is a rayScene")
+  expect err(fn() { g.run(g.compute({entry: shoot, groups: [g.group({scene: ts}), g.group({rays: ts, ts: ts, ids: ids, seen: seen, ns: ns})]}), 1) }).has("a group's scene is a rayScene")
+}
+
+test "ray scenes: voxels in a sparse octree beside triangles, on the GPU as on the CPU" {
+  var pts = []
+  for i in 0..2000 { pts.push(floor(rnd() * 32)) pts.push(floor(rnd() * 32)) pts.push(floor(rnd() * 32)) pts.push(1 + floor(rnd() * 200)) }
+  var vox = gpuGeometry({voxels: {size: 32, points: u32s(pts)}})
+  var tri = gpuGeometry([[vec3f(-40, -40, 50), vec3f(80, -40, 50), vec3f(-40, 80, 50)]])
+  var m = mat4x4f(vec4f(0.5, 0, 0, 0), vec4f(0, 0.5, 0, 0), vec4f(0, 0, 0.5, 0), vec4f(0, 0, 0, 1))
+  var scene = gpuScene({instances: [{geometry: vox, transform: m, mask: 1, id: 2}, {geometry: tri, mask: 2, id: 5}]})
+  var rays = []
+  for i in 0..256 { rays.push({origin: vec3f(rnd() * 16, rnd() * 16, -10), dir: vec3f(rnd() * 0.4 - 0.2, rnd() * 0.4 - 0.2, 1), tmin: 0, tmax: 1000}) }
+  var cpu = {rays: rays, ts: f32s(256), ids: u32s(256), seen: u32s(256), ns: f32s(1024)}
+  gpuDispatch(shoot, {workgroups: 4, groups: {World: {scene: scene}, Shots: cpu}})
+  var vh = 0
+  var th = 0
+  for i in 0..256 { if cpu.ids[i] >= 5 * 4096 { th += 1 } else if cpu.ts[i] >= 0 { vh += 1 } }
+  expect vh > 100 && th > 10
+  var ts = g.storage(f32s(256))
+  var ids = g.storage(u32s(256))
+  var seen = g.storage(u32s(256))
+  var ns = g.storage(f32s(1024))
+  var io = g.group({rays: g.storage(gpuPack(shoot, "Shots.rays", rays)), ts: ts, ids: ids, seen: seen, ns: ns})
+  var k = g.compute({entry: shoot, groups: [g.group({scene: g.scene(scene)}), io]})
+  g.run(k, 256)
+  var gt = ts.read(f32s(256))
+  var gi = ids.read(u32s(256))
+  var gs = seen.read(u32s(256))
+  var gn = ns.read(f32s(1024))
+  var agree = 0
+  var near = true
+  for i in 0..256 {
+    if (gt[i] < 0) == (cpu.ts[i] < 0) && gi[i] == cpu.ids[i] && gs[i] == cpu.seen[i] {
+      agree += 1
+      if math.abs(gt[i] - cpu.ts[i]) > 0.0001 * math.abs(cpu.ts[i]) { near = false }
+      for c in 0..3 { if math.abs(gn[i * 4 + c] - cpu.ns[i * 4 + c]) > 0.0001 { near = false } }
+    }
+  }
+  expect agree >= 254 && near
+  // a pipeline made for a scene of triangles walks only them: a scene of voxels in its group is an error
+  var tk = g.compute({entry: shoot, groups: [g.group({scene: g.scene(gpuScene([[vec3f(0), vec3f(1, 0, 0), vec3f(0, 1, 0)]]))}), io]})
+  tk.groups = [g.group({scene: g.scene(scene)}), io]
+  expect err(fn() { g.run(tk, 256) }).has("holds voxels, and its pipeline was made for a scene of triangles")
 }
 
 // and a fragment fn's: a ray down from each pixel, shaded by what it hits

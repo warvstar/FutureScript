@@ -349,7 +349,17 @@ pub class Group {
   }
   fn bindFor(l: map): num {
     var key = "{l.h} {l.names.join(" ")}"  // (two groups' layouts may be one, their resources in other orders)
-    for i in 0..l.names.len() { if l.types[i] == "ray-scene" && isa(self.res[l.names[i]], Scene) { key += " {self.res[l.names[i]].buf.h}" } }  // (set() may make a new buffer)
+    for i in 0..l.names.len() {
+      var sc = self.res[l.names[i]]
+      if l.types[i] != "ray-scene" || !isa(sc, Scene) { continue }
+      key += " {sc.buf.h}"  // (set() may make a new buffer)
+      var made = l.sceneKinds == nil ? "" : l.sceneKinds[l.names[i]]
+      if made != "" && sc.cpu.kinds != "" {
+        for k in sc.cpu.kinds.split(" ") {
+          if (" " + made + " ").find(" " + k + " ") < 0 { throw "gpu: a group's {l.names[i]} holds {k}, and its pipeline was made for a scene of {made}: give the pipeline a scene of every kind it will trace when it is made (or none: all kinds)" }
+        }
+      }
+    }
     if !self.binds.has(key) {
       var hs = ""
       for i in 0..l.names.len() {
@@ -662,7 +672,7 @@ pub class Gpu {
       layouts = self.layoutsOf(p, info.groups)
       p.groups = o.groups
       var tb = tableOf(self, p, info.groups, [info], src, false)
-      src = scenesOf(tb[0], info.groups)
+      src = scenesOf(p, tb[0], info.groups, o.groups)
       layouts += tb[1]
       var im = immediatesOf(self, p, [info], info.groups.len() + (p.table == nil ? 0 : 1), src, o.entry)
       src = im[0]
@@ -713,7 +723,7 @@ pub class Gpu {
       layouts = self.layoutsOf(p, both.groups)
       p.groups = o.groups
       var tb = tableOf(self, p, both.groups, [v, f], src, true)
-      src = scenesOf(tb[0], both.groups)
+      src = scenesOf(p, tb[0], both.groups, o.groups)
       layouts += tb[1]
       if p.table != nil && p.table.native { before = TABLES + (o.shader || "") }
       var im = immediatesOf(self, p, [v, f], both.groups.len() + (p.table == nil || p.table.native ? 0 : 1), src, nil)
@@ -951,14 +961,22 @@ fn immediatesOf(g, p: Pipeline, infos: list, ngroups: num, src: str, f): list {
 }
 // The helpers of a pipeline's rayScenes (wgsl's groups' resources of type ray-scene), whose methods its fns call as
 // fut_scene_trace__<id>(ray, mask) and fut_scene_occluded__<id>(ray, mask): each its scene's words in a storage buffer at
-// its binding, walked as the CPU walks them (gpuSceneWgsl). Where WebGPU has ray queries, an acceleration structure there
-// and a ray query in each helper will take their place, the scene's methods and a gpu fn's WGSL as they are.
-fn scenesOf(src: str, groups: list): str {
+// its binding, walked as the CPU walks them (gpuSceneWgsl), for the kinds of geometry the scene in the groups it is
+// made with (given) holds, else all (p.layouts' sceneKinds: what its draws' and runs' scenes may hold). Where WebGPU
+// has ray queries, an acceleration structure there and a ray query in each helper will take their place, the scene's
+// methods and a gpu fn's WGSL as they are.
+fn scenesOf(p: Pipeline, src: str, groups: list, given): str {
   for gi in 0..groups.len() {
     var at = 0
     for r in groups[gi].resources {
       if r.type.slice(0, 6) == "table-" { continue }
-      if r.type == "ray-scene" { src += gpuSceneWgsl("{groups[gi].name}_{r.name}", gi, at) }
+      if r.type == "ray-scene" {
+        var kinds = ""
+        if given != nil && gi < given.len() && given[gi] != nil && isa(given[gi].res[r.name], Scene) { kinds = given[gi].res[r.name].cpu.kinds }
+        if p.layouts[gi].sceneKinds == nil { p.layouts[gi].sceneKinds = {} }
+        p.layouts[gi].sceneKinds[r.name] = kinds
+        src += gpuSceneWgsl("{groups[gi].name}_{r.name}", gi, at, kinds)
+      }
       at += 1
     }
   }

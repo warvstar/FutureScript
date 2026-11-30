@@ -101,7 +101,7 @@ struct GpuCtx {  // what one translation (a gpu fn and what it uses, from its fi
     else if (name == "FragmentIn") st.fields = {{"coord", V4}, {"front", BOOL}};
     else if (name == "SubgroupIn") st.fields = {{"id", U32}, {"size", U32}};
     else if (name == "Ray") st.fields = {{"origin", V3}, {"dir", V3}, {"tmin", F32}, {"tmax", F32}};
-    else if (name == "RayHit") st.fields = {{"hit", BOOL}, {"t", F32}, {"u", F32}, {"v", F32}, {"front", BOOL}, {"instance", U32}, {"id", U32}, {"tri", U32}};
+    else if (name == "RayHit") st.fields = {{"hit", BOOL}, {"t", F32}, {"u", F32}, {"v", F32}, {"front", BOOL}, {"instance", U32}, {"id", U32}, {"tri", U32}, {"normal", V3}};
     else st.fields = {{"x", U32}, {"y", U32}, {"z", U32}, {"local", U32}};
     u.structs.push_back(std::move(st));
     return STRUCT + (int)u.structs.size() - 1;
@@ -1025,12 +1025,12 @@ struct Tr {
   // left out): a rayScene's methods, the nearest hit (a RayHit) or whether it hits anything (a bool)
   E sceneCall(const E& s, const Tok& f, const std::string& n) {
     if ((n != "trace" && n != "occluded") || !at('(') || cur.nl)
-      fail(f, "a rayScene's methods are trace(ray) (the nearest triangle it hits, a RayHit) and occluded(ray) (whether it hits one), not " + n);
+      fail(f, "a rayScene's methods are trace(ray) (the nearest thing it hits, a RayHit) and occluded(ray) (whether it hits one), not " + n);
     int ray = sh.input("Ray");
     int hitTy = sh.input("RayHit");
     const Struct& rs = sh.u.structs[ray - STRUCT];
     const Struct& hs = sh.u.structs[hitTy - STRUCT];
-    if (rs.fields.size() != 4 || rs.fields[1].first != "dir" || hs.fields.size() != 8 || hs.fields[7].first != "tri")
+    if (rs.fields.size() != 4 || rs.fields[1].first != "dir" || hs.fields.size() != 9 || hs.fields[8].first != "normal")
       fail(f, "a type named Ray or RayHit of yours hides the ones a rayScene's " + n + "() takes and gives: rename it");
     next();
     Tok at0 = cur;

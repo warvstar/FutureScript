@@ -1013,7 +1013,7 @@ test "ray scenes: the nearest triangle a ray hits, a geometry's placed by its in
   expect !shoot(one, {origin: vec3f(1, 2, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 5}).hit
   expect !shoot(one, {origin: vec3f(1, 2, 5), dir: vec3f(0, 0, -1), tmin: 6, tmax: 10}).hit
   expect !shoot(one, {origin: vec3f(3, 3, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 10}).hit
-  expect shoot({scene: gpuScene([])}, {origin: vec3f(0), dir: vec3f(0, 0, 1), tmin: 0, tmax: 10}) == {hit: false, t: 10, u: 0, v: 0, front: false, instance: 0, id: 0, tri: 0}
+  expect shoot({scene: gpuScene([])}, {origin: vec3f(0), dir: vec3f(0, 0, 1), tmin: 0, tmax: 10}) == {hit: false, t: 10, u: 0, v: 0, front: false, instance: 0, id: 0, tri: 0, normal: vec3f(0)}
   // instances: a mesh twice, the second twice the size 100 along x; masks pick which a ray sees, and a hit gives its id
   var square = [[vec3f(0, 0, 0), vec3f(1, 0, 0), vec3f(1, 1, 0)], [vec3f(0, 0, 0), vec3f(1, 1, 0), vec3f(0, 1, 0)]]
   var m = mat4x4f(vec4f(2, 0, 0, 0), vec4f(0, 2, 0, 0), vec4f(0, 0, 2, 0), vec4f(100, 0, 0, 1))
@@ -1045,4 +1045,70 @@ test "ray scenes: the nearest triangle a ray hits, a geometry's placed by its in
   expect wgsl(shoot).wgsl.has("return fut_scene_trace__World_scene(l_r, 255u);") && wgsl(shoot).groups[0].resources[0].type == "ray-scene"
   expect compileErr("type W = \{s: rayScene}\ngpu fn f(w: W): num \{ var x = w.s\n return 0 }").has("s is a rayScene")
   expect compileErr("type W = \{s: rayScene}\ngpu fn f(w: W, r: Ray): bool \{ return w.s.hits(r) }").has("a rayScene's methods are trace(ray)")
+}
+
+// the nearest of every voxel (a cube from x, y, z to each + 1), in doubles: what the octree's walk must find
+fn nearestVoxel(vox: list, r: map): map {
+  var best = {hit: false, t: r.tmax, value: 0, axis: 0}
+  var o = [r.origin.x, r.origin.y, r.origin.z]
+  var d = [r.dir.x, r.dir.y, r.dir.z]
+  for v in vox {
+    var t0 = r.tmin
+    var t1 = best.t
+    var axis = -1
+    for k in 0..3 {
+      var a = (v[k] - o[k]) / d[k]
+      var b = (v[k] + 1 - o[k]) / d[k]
+      var n = math.min(a, b)
+      if n > t0 { t0 = n axis = k }
+      t1 = math.min(t1, math.max(a, b))
+    }
+    if t0 <= t1 && axis >= 0 && t0 > r.tmin && t0 < best.t { best = {hit: true, t: t0, value: v[3], axis: axis} }
+  }
+  return best
+}
+
+test "ray scenes: voxels in a sparse octree, beside triangles, as every voxel tried finds" {
+  var pts = []
+  var vox = []
+  for i in 0..300 {
+    var v = [floor(sceneRnd() * 16), floor(sceneRnd() * 16), floor(sceneRnd() * 16), 1 + floor(sceneRnd() * 9)]
+    var dup = false
+    for u in vox { if u[0] == v[0] && u[1] == v[1] && u[2] == v[2] { dup = true } }
+    if dup { continue }
+    vox.push(v)
+    for k in 0..4 { pts.push(v[k]) }
+  }
+  var g = gpuGeometry({voxels: {size: 16, points: u32s(pts)}})
+  expect g.kind == "voxels" && g.structure == "svo" && g.voxels == vox.len()
+  var w = {scene: gpuScene({instances: [{geometry: g}]})}
+  expect w.scene.kinds == "voxels"
+  var hits = 0
+  var same = true
+  for i in 0..300 {
+    var r = {origin: vec3f(sceneRnd() * 16, sceneRnd() * 16, -10), dir: vec3f(sceneRnd() * 0.6 - 0.3, sceneRnd() * 0.6 - 0.3, 1), tmin: 0, tmax: 100}
+    var h = shoot(w, r)
+    var b = nearestVoxel(vox, r)
+    if b.hit { hits += 1 }
+    if h.hit != b.hit || (b.hit && (h.tri != b.value || math.abs(h.t - b.t) > 0.0001 * b.t || math.abs(h.normal[b.axis]) != 1)) { same = false }
+  }
+  expect same && hits > 100
+  // a solid block is one node: 8 of a value gathered, and again up
+  var cells = u8s(8 * 8 * 8)
+  for i in 0..512 { cells[i] = 5 }
+  var solid = gpuGeometry({voxels: {size: 8, cells: cells}})
+  expect solid.nodes == 1 && solid.voxels == 512
+  var hs = shoot({scene: gpuScene({instances: [{geometry: solid}]})}, {origin: vec3f(2.5, 3.25, 20), dir: vec3f(0, 0, -1), tmin: 0, tmax: 100})
+  expect hs.hit && hs.t == 12 && hs.tri == 5 && hs.u == 2.5 / 8 && hs.v == 3.25 / 8 && hs.normal == vec3f(0, 0, 1)
+  // beside triangles, a scene of both kinds; a voxel's normal turned with its instance
+  var turn = mat4x4f(vec4f(0, 0, -1, 0), vec4f(0, 1, 0, 0), vec4f(1, 0, 0, 0), vec4f(0, 0, 0, 1))
+  var mixed = {scene: gpuScene({instances: [{geometry: solid, transform: turn, id: 4}, {geometry: gpuGeometry([[vec3f(20, 0, 0), vec3f(24, 0, 0), vec3f(20, 4, 0)]])}]})}
+  expect mixed.scene.kinds == "triangles voxels"
+  var hm = shoot(mixed, {origin: vec3f(1, 1, -20), dir: vec3f(0, 0, 1), tmin: 0, tmax: 100})
+  expect hm.hit && hm.id == 4 && hm.t == 12 && hm.normal == vec3f(0, 0, -1)
+  var ht = shoot(mixed, {origin: vec3f(21, 1, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 100})
+  expect ht.hit && ht.instance == 1 && ht.front && ht.normal == vec3f(0, 0, 1)
+  expect err(fn() { gpuGeometry({voxels: {size: 6, cells: u8s(216)}}) }).has("voxels' size is a power of 2")
+  expect err(fn() { gpuGeometry({voxels: {size: 4, points: u32s([4, 0, 0, 1])}}) }).has("is outside size 4")
+  expect err(fn() { gpuGeometry({voxels: {size: 4, cells: u8s(64)}, structure: "bvh"}) }).has("a geometry of voxels is an svo")
 }

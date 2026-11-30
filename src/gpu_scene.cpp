@@ -19,6 +19,11 @@
 //    header) on a GPU: key and top say which.
 // Trees split by the surface area heuristic over 16 bins (or, prefer: "build", at the middle of their centers), below
 // SAH_DEPTH at the median, so a path down stays within the walk's stack of 64 (log2 of the items more at most).
+//  - a geometry of voxels: a header {kind, structure, root, voxels}, {lo.xyz, nodes}, {hi.xyz, levels} (lo and hi: the
+//    filled voxels' box; its cube 0 to 2^levels on each side, a voxel 1); then its sparse octree's nodes, a vec4 each
+//    {children, first, value, 0}: children a bit for each of its 8 octants that holds anything (bit 1 x, 2 y, 4 z: the
+//    upper half), those octants' nodes together from first, in that order; children 0: its cube all one value (a voxel,
+//    or 8 the same gathered into one).
 #include "fut.h"
 #include "gpu_ir.h"
 #include <algorithm>
@@ -28,8 +33,9 @@
 namespace {
 using W = uint32_t;
 const W MAGIC = 0x53545546, VERSION = 2;  // "FUTS"
-enum Kind : W { K_TRIANGLES = 1, K_CLUSTER = 2 };
-enum Structure : W { S_BVH = 1 };
+enum Kind : W { K_TRIANGLES = 1, K_CLUSTER = 2, K_VOXELS = 3 };
+enum Structure : W { S_BVH = 1, S_SVO = 2 };
+const W MAX_LEVELS = 10;  // a voxel geometry's at most 1024 on a side
 const int BINS = 16, HEAD = 3;  // a geometry's header: 3 vec4s
 const W MAX_CLUSTER = 256;      // triangles in a cluster (a CLAS's most)
 inline float F(W w) { return std::bit_cast<float>(w); }
@@ -109,8 +115,8 @@ void putNode(W* p, const Node& n, W first) {
   for (int k = 0; k < 3; k++) p[k] = B(n.box.lo[k]), p[4 + k] = B(n.box.hi[k]);
   p[3] = first, p[7] = n.count;
 }
-void putHead(std::vector<W>& w, W kind, W root, W tris, W nodes, const Box& b) {
-  w[0] = kind, w[1] = S_BVH, w[2] = root, w[3] = tris;
+void putHead(std::vector<W>& w, W kind, W root, W tris, W nodes, const Box& b, W structure = S_BVH) {
+  w[0] = kind, w[1] = structure, w[2] = root, w[3] = tris;
   for (int k = 0; k < 3; k++) w[4 + k] = B(b.empty() ? 0 : b.lo[k]), w[8 + k] = B(b.empty() ? 0 : b.hi[k]);
   w[7] = nodes;
 }
@@ -252,32 +258,143 @@ std::vector<W> buildClusters(const std::vector<const Buf*>& cs, bool fast, size_
   nodesOut = nodes, trisOut = tris;
   return w;
 }
+// a geometry's words: voxels (each its place's Morton code, x's bits first, and its value) in a sparse octree of levels
+struct Octree {
+  struct ONode { W children = 0, first = 0, value = 0; };
+  std::vector<ONode> nodes;
+  const std::vector<std::pair<uint64_t, W>>& vox;
+  explicit Octree(const std::vector<std::pair<uint64_t, W>>& v, W levels) : vox(v) {
+    if (vox.empty()) return;
+    nodes.push_back({});
+    build(0, 0, vox.size(), levels);
+  }
+  // node at: the voxels [b, e) of a cube of level (2^level on a side); true if it is all one value (in .value)
+  bool build(size_t at, size_t b, size_t e, W level) {
+    if (level == 0) { nodes[at] = {0, 0, vox[b].second}; return true; }
+    size_t from[9];
+    from[0] = b;
+    for (W c = 0; c < 8; c++) {  // (sorted by code: each octant's together)
+      size_t i = from[c];
+      while (i < e && ((vox[i].first >> (3 * (level - 1))) & 7) == c) i++;
+      from[c + 1] = i;
+    }
+    W children = 0, k = 0;
+    for (W c = 0; c < 8; c++) if (from[c + 1] > from[c]) children |= 1u << c, k++;
+    W first = (W)nodes.size();
+    nodes.resize(nodes.size() + k);
+    bool solid = k == 8;
+    W j = 0, value = 0;
+    for (W c = 0; c < 8; c++) {
+      if (!(children >> c & 1)) continue;
+      bool one = build(first + j, from[c], from[c + 1], level - 1);
+      if (j == 0) value = nodes[first].value;
+      solid = solid && one && nodes[first + j].children == 0 && nodes[first + j].value == value;
+      j++;
+    }
+    if (solid) {  // 8 the same: one cube of that value
+      nodes.resize(first);
+      nodes[at] = {0, 0, value};
+      return true;
+    }
+    nodes[at] = {children, first, 0};
+    return false;
+  }
+};
+inline uint64_t morton(W x, W y, W z) {
+  uint64_t m = 0;
+  for (W i = 0; i < MAX_LEVELS; i++) m |= (uint64_t)(x >> i & 1) << (3 * i) | (uint64_t)(y >> i & 1) << (3 * i + 1) | (uint64_t)(z >> i & 1) << (3 * i + 2);
+  return m;
+}
+// {voxels: {size, cells: u8s | u32s (size^3, x fastest, then y, then z; 0 empty) | points: u32s (x, y, z, value each)}}
+std::vector<W> buildVoxels(V vx, size_t& nodesOut, size_t& countOut, W& levelsOut) {
+  if (!is(vx, K::Map)) ERR("@argument gpuGeometry: voxels is {size, cells} or {size, points}, got %s", typeName(vx));
+  double sz = numOf(fieldNamed(vx, "size"), "gpuGeometry: voxels' size");
+  W levels = 0;
+  while (levels < MAX_LEVELS && (double)(1u << levels) < sz) levels++;
+  if ((double)(1u << levels) != sz) ERR("@argument gpuGeometry: voxels' size is a power of 2 from 1 to 1024, got %g", sz);
+  W n = 1u << levels;
+  std::vector<std::pair<uint64_t, W>> vox;
+  V cells = fieldNamed(vx, "cells"), pts = fieldNamed(vx, "points");
+  if (cells != NIL) {
+    if (!is(cells, K::Buf) || (as<Buf>(cells)->et != 'b' && as<Buf>(cells)->et != 'u')) ERR("@argument gpuGeometry: voxels' cells are a u8s or u32s, got %s", typeName(cells));
+    Buf* b = bufLive(cells);
+    if (b->n != (size_t)n * n * n) ERR("@argument gpuGeometry: voxels' cells are size^3 (%ld), got %ld", (long)n * n * n, (long)b->n);
+    for (W z = 0; z < n; z++)
+      for (W y = 0; y < n; y++)
+        for (W x = 0; x < n; x++) {
+          size_t i = x + (size_t)n * (y + (size_t)n * z);
+          W v = b->et == 'b' ? ((const uint8_t*)b->p)[i] : ((const W*)b->p)[i];
+          if (v) vox.push_back({morton(x, y, z), v});
+        }
+  } else if (pts != NIL) {
+    if (!is(pts, K::Buf) || as<Buf>(pts)->et != 'u' || as<Buf>(pts)->n % 4) ERR("@argument gpuGeometry: voxels' points are a u32s, x, y, z and value each, got %s", typeName(pts));
+    Buf* b = bufLive(pts);
+    const W* p = (const W*)b->p;
+    for (size_t i = 0; i < b->n; i += 4) {
+      if (p[i] >= n || p[i + 1] >= n || p[i + 2] >= n) ERR("@argument gpuGeometry: voxel (%ld, %ld, %ld) is outside size %ld", (long)p[i], (long)p[i + 1], (long)p[i + 2], (long)n);
+      if (p[i + 3]) vox.push_back({morton(p[i], p[i + 1], p[i + 2]), p[i + 3]});
+    }
+    std::stable_sort(vox.begin(), vox.end(), [](auto& a, auto& b) { return a.first < b.first; });
+    std::vector<std::pair<uint64_t, W>> one;  // (the last of a place's wins)
+    for (auto& v : vox) { if (!one.empty() && one.back().first == v.first) one.back() = v; else one.push_back(v); }
+    vox.swap(one);
+  } else ERR("@argument gpuGeometry: voxels is {size, cells: u8s | u32s} or {size, points: u32s}");
+  std::sort(vox.begin(), vox.end(), [](auto& a, auto& b) { return a.first < b.first; });
+  Box box;
+  for (auto& [m, _] : vox) {
+    float p[3] = {0, 0, 0};
+    for (W i = 0; i < MAX_LEVELS; i++) for (int k = 0; k < 3; k++) p[k] += (float)((m >> (3 * i + k) & 1) << i);
+    float q[3] = {p[0] + 1, p[1] + 1, p[2] + 1};
+    box.add(p), box.add(q);
+  }
+  Octree t(vox, levels);
+  std::vector<W> w(4 * (HEAD + t.nodes.size()));
+  putHead(w, K_VOXELS, t.nodes.empty() ? 0 : HEAD, (W)vox.size(), (W)t.nodes.size(), box, S_SVO);
+  w[11] = levels;
+  for (size_t i = 0; i < t.nodes.size(); i++) {
+    W* p = &w[4 * (HEAD + i)];
+    p[0] = t.nodes[i].children, p[1] = t.nodes[i].children ? HEAD + t.nodes[i].first : 0, p[2] = t.nodes[i].value;
+  }
+  nodesOut = t.nodes.size(), countOut = vox.size(), levelsOut = levels;
+  return w;
+}
 W serial = 0;  // each geometry's own number (a scene's key: which geometries, where)
-V geometryValue(const std::vector<W>& words, const char* kind, size_t tris, size_t nodes, size_t clusters) {
+V geometryValue(const std::vector<W>& words, const char* kind, size_t tris, size_t nodes, size_t clusters, const char* structure = "bvh") {
   Buf* b = newBuf('u', words.size());
   volatile V keep[2] = {box(b)};
   (void)keep;
   memcpy(b->p, words.data(), 4 * words.size());
   Map* m = make<Map>();
   keep[1] = box(m);
-  mapPut(m, "kind", box(newStr(kind))), mapPut(m, "structure", box(newStr("bvh"))), mapPut(m, "words", box(b));
-  mapPut(m, "triangles", box((double)tris)), mapPut(m, "nodes", box((double)nodes));
+  mapPut(m, "kind", box(newStr(kind))), mapPut(m, "structure", box(newStr(structure))), mapPut(m, "words", box(b));
+  mapPut(m, !strcmp(kind, "voxels") ? "voxels" : "triangles", box((double)tris)), mapPut(m, "nodes", box((double)nodes));
   if (clusters) mapPut(m, "clusters", box((double)clusters));
   mapPut(m, "serial", box((double)++serial));
   return box(m);
 }
 const Buf* wordsOf(V g, const char* what, const char* kind) {
   V w = is(g, K::Map) ? fieldNamed(g, "words") : NIL;
-  if (!is(w, K::Buf) || as<Buf>(w)->et != 'u' || as<Buf>(w)->n < 4 * HEAD || strField(g, "kind") != kind)
+  std::string k = strField(g, "kind");
+  bool geometry = !strcmp(kind, "geometry") && (k == "triangles" || k == "voxels");
+  if (!is(w, K::Buf) || as<Buf>(w)->et != 'u' || as<Buf>(w)->n < 4 * HEAD || (!geometry && k != kind))
     ERR("@argument %s is a %s, got %s", what, !strcmp(kind, "cluster") ? "cluster (gpuCluster's)" : "geometry (gpuGeometry's)", is(g, K::Map) ? ("a " + strField(g, "kind")).c_str() : typeName(g));
   return bufLive(w);
 }
 
 // gpuGeometry(triangles | {triangles | positions, indices | clusters: [gpuCluster's], prefer: "trace" | "build",
-// structure: "bvh"}): a bottom level, which a scene's instances place: {kind, structure, words, triangles, nodes}
+// structure: "bvh"} | {voxels: {size, cells | points}, structure: "svo"}): a bottom level, which a scene's instances
+// place: {kind, structure, words, triangles | voxels, nodes}
 V n_gpuGeometry(V d) {
-  bool fast = is(d, K::Map) && preferBuild(d, "gpuGeometry");
   size_t nodes = 0;
+  if (V vx = is(d, K::Map) ? fieldNamed(d, "voxels") : NIL; vx != NIL) {
+    std::string st = strField(d, "structure");
+    if (st != "" && st != "svo") ERR("@argument gpuGeometry: a geometry of voxels is an svo (its structure), not %s", st.c_str());
+    size_t count = 0;
+    W levels = 0;
+    std::vector<W> w = buildVoxels(vx, nodes, count, levels);
+    return geometryValue(w, "voxels", count, nodes, 0, "svo");
+  }
+  bool fast = is(d, K::Map) && preferBuild(d, "gpuGeometry");
   if (V cl = is(d, K::Map) ? fieldNamed(d, "clusters") : NIL; cl != NIL) {
     if (!is(cl, K::List)) ERR("@argument gpuGeometry: clusters is a list of gpuCluster's, got %s", typeName(cl));
     std::vector<const Buf*> cs;
@@ -306,7 +423,7 @@ V n_gpuCluster(V d) {
 
 struct Instance { const Buf* g; W serial, mask, id; double m[12]; };  // m: object-to-world rows (3 x 4)
 // gpuScene(triangles | {instances: [{geometry, transform, mask, id}], prefer}): the top level, rays' way into its
-// geometries: {words, instances, geometries, triangles, nodes, key, top}. An instance places a geometry by transform (a
+// geometries: {words, instances, geometries, triangles, voxels, nodes, kinds, key, top}. An instance places a geometry by transform (a
 // mat4x4f, affine; left out: as it is), seen by rays whose mask shares a bit with its mask (0..255, 255 when left out),
 // a hit on it giving id (below 2^24, its index when left out). key and top: the geometries (by their serial numbers, and
 // where they are), and where the instances begin, which a scene of the same geometries shares
@@ -333,7 +450,7 @@ V n_gpuScene(V d) {
       if (!is(x, K::Map)) ERR("@argument gpuScene: an instance is {geometry, transform, mask, id}, got %s", typeName(x));
       V gv = fieldNamed(x, "geometry");
       if (strField(gv, "kind") == "cluster") ERR("@argument gpuScene: an instance's geometry is gpuGeometry's, and this is a cluster: gather clusters with gpuGeometry({clusters: [...]})");
-      Instance in{wordsOf(gv, "gpuScene: an instance's geometry", "triangles"), (W)numOf(fieldNamed(gv, "serial"), "a geometry's serial"), 255, (W)insts.size(), {}};
+      Instance in{wordsOf(gv, "gpuScene: an instance's geometry", "geometry"), (W)numOf(fieldNamed(gv, "serial"), "a geometry's serial"), 255, (W)insts.size(), {}};
       if (V m = fieldNamed(x, "mask"); m != NIL) {
         double v = numOf(m, "gpuScene: an instance's mask");
         if (v < 0 || v > 255 || v != std::floor(v)) ERR("@argument gpuScene: an instance's mask is 0..255 (8 bits, as a GPU's), got %g", v);
@@ -367,7 +484,8 @@ V n_gpuScene(V d) {
   std::vector<W> gAt, instGeom(insts.size());
   std::string key;
   W at = 1;
-  size_t tris = 0, nodes = 0;
+  size_t tris = 0, voxels = 0, nodes = 0;
+  bool kinds[4] = {};
   for (size_t i = 0; i < insts.size(); i++) {
     size_t g = 0;
     while (g < geoms.size() && geoms[g] != insts[i].g) g++;
@@ -376,7 +494,8 @@ V n_gpuScene(V d) {
       key += std::to_string(insts[i].serial) + "@" + std::to_string(at) + " ";
       at += (W)(insts[i].g->n / 4);
       const W* h = (const W*)insts[i].g->p;
-      tris += h[3], nodes += h[7];
+      (h[0] == K_VOXELS ? voxels : tris) += h[3], nodes += h[7];
+      if (h[0] < 4) kinds[h[0]] = true;
     }
     instGeom[i] = (W)g;
   }
@@ -433,7 +552,9 @@ V n_gpuScene(V d) {
   keep[2] = box(m);
   mapPut(m, "words", box(b));
   mapPut(m, "instances", box((double)insts.size())), mapPut(m, "geometries", box((double)geoms.size()));
-  mapPut(m, "triangles", box((double)tris)), mapPut(m, "nodes", box((double)(nodes + top.nodes.size())));
+  mapPut(m, "triangles", box((double)tris)), mapPut(m, "voxels", box((double)voxels)), mapPut(m, "nodes", box((double)(nodes + top.nodes.size())));
+  std::string ks = std::string(kinds[K_TRIANGLES] ? "triangles " : "") + (kinds[K_VOXELS] ? "voxels " : "");
+  mapPut(m, "kinds", box(newStr(ks.empty() ? "" : ks.substr(0, ks.size() - 1))));  // what its walk needs (gpuSceneWgsl's)
   mapPut(m, "key", box(newStr(key))), mapPut(m, "top", box((double)instAt));
   return box(m);
 }
@@ -457,17 +578,21 @@ struct Walk {
   bool any, hit = false, front = false;
   float bu = 0, bv = 0;
   W inst = 0, id = 0, tri = 0;
+  P3 nObj = {0, 0, 0};    // the hit's normal, in its geometry's space
+  const W* hitM = nullptr;  // and its instance
   const W* at(W a, W k) {  // vec4 a and the k after it, if it has them
     if ((size_t)a + k > n) { err = "its words end before a part they point to (are they gpuScene's, unchanged?)"; return nullptr; }
     return w + 4 * (size_t)a;
   }
   static P3 v3(const W* p) { return {F(p[0]), F(p[1]), F(p[2])}; }
-  static float box(const W* p, P3 o, P3 inv, float near, float far) {  // where the ray enters the node's box, or -1
-    P3 lo = v3(p), hi = v3(p + 4);
+  static float box(const W* p, P3 o, P3 inv, float near, float far) { return cube(v3(p), v3(p + 4), o, inv, near, far, nullptr); }
+  // where the ray enters the box lo to hi, or -1; axis: which side's plane it enters by (0 x, 1 y, 2 z)
+  static float cube(P3 lo, P3 hi, P3 o, P3 inv, float near, float far, int* axis) {
     P3 a = {(lo.x - o.x) * inv.x, (lo.y - o.y) * inv.y, (lo.z - o.z) * inv.z};
     P3 b = {(hi.x - o.x) * inv.x, (hi.y - o.y) * inv.y, (hi.z - o.z) * inv.z};
     P3 nn = {mn(a.x, b.x), mn(a.y, b.y), mn(a.z, b.z)}, ff = {mx(a.x, b.x), mx(a.y, b.y), mx(a.z, b.z)};
     float t0 = mx(mx(nn.x, nn.y), mx(nn.z, near)), t1 = mn(mn(ff.x, ff.y), mn(ff.z, far));
+    if (axis) *axis = nn.x >= nn.y && nn.x >= nn.z ? 0 : nn.y >= nn.z ? 1 : 2;
     return t0 <= t1 ? t0 : -1.0f;
   }
   // a BVH from root (base: its addresses' start), with ray o, d (inv: 1 / d); leaf(first, count) tests a leaf's items,
@@ -518,10 +643,58 @@ struct Walk {
         float t_ = dot(e2, q) * id_;
         if (!(t_ > tmin && t_ < best)) continue;
         hit = true, best = t_, bu = u, bv = v, front = det > 0, inst = m[15], id = m[14], tri = t[3];
+        nObj = cross(e1, e2), hitM = m;
         if (any) return false;
       }
       return true;
     });
+  }
+  // an instance's geometry of voxels in a sparse octree, the ray in its space: each node's cube from its octant's place
+  // (x, y, z at 10 bits each) and level, its octants nearer first; a cube of one value hit where the ray enters it (from
+  // outside: a ray from inside one leaves it freely), u and v there across the side it enters by (tri: its value)
+  bool voxels(const W* m, W gb, const W* gh, P3 mo, P3 md) {
+    P3 minv = invOf(md);
+    W sa[80], sc[80], sl[80], top = 0;
+    sa[0] = gb + gh[2], sc[0] = 0, sl[0] = gh[11], top = 1;
+    while (top > 0) {
+      top--;
+      W a = sa[top], c = sc[top], l = sl[top];
+      const W* nd = at(a, 1);
+      if (!nd) return false;
+      float size = (float)(1u << l);
+      P3 lo = {(float)(c & 1023), (float)(c >> 10 & 1023), (float)(c >> 20 & 1023)};
+      P3 hi = {lo.x + size, lo.y + size, lo.z + size};
+      int axis = 0;
+      float t = cube(lo, hi, mo, minv, tmin, best, &axis);
+      if (t < 0) continue;
+      if (nd[0] == 0) {
+        if (!(t > tmin && t < best)) continue;
+        P3 p = {mo.x + md.x * t, mo.y + md.y * t, mo.z + md.z * t};
+        float ax[3] = {p.x - lo.x, p.y - lo.y, p.z - lo.z}, dd[3] = {md.x, md.y, md.z};
+        hit = true, best = t, front = true, inst = m[15], id = m[14], tri = nd[2], hitM = m;
+        bu = ax[axis == 0 ? 1 : 0] / size, bv = ax[axis == 2 ? 1 : 2] / size;
+        float sgn = dd[axis] > 0 ? -1.0f : 1.0f;
+        nObj = {axis == 0 ? sgn : 0.0f, axis == 1 ? sgn : 0.0f, axis == 2 ? sgn : 0.0f};
+        if (any) return false;
+        continue;
+      }
+      W first = gb + nd[1], h = 1u << (l - 1), k = 0, ca[8], cc[8];
+      float ct[8];
+      for (W o = 0; o < 8; o++) {  // its octants the ray enters, farthest first
+        if (!(nd[0] >> o & 1)) continue;
+        W cx = (c & 1023) + (o & 1) * h, cy = (c >> 10 & 1023) + (o >> 1 & 1) * h, cz = (c >> 20 & 1023) + (o >> 2 & 1) * h;
+        W idx = first + (W)std::popcount(nd[0] & ((1u << o) - 1));
+        P3 clo = {(float)cx, (float)cy, (float)cz}, chi = {clo.x + (float)h, clo.y + (float)h, clo.z + (float)h};
+        float tt = cube(clo, chi, mo, minv, tmin, best, nullptr);
+        if (tt < 0) continue;
+        W j = k++;
+        while (j > 0 && ct[j - 1] < tt) ct[j] = ct[j - 1], ca[j] = ca[j - 1], cc[j] = cc[j - 1], j--;
+        ct[j] = tt, ca[j] = idx, cc[j] = cx | cy << 10 | cz << 20;
+      }
+      if (top + k > 80) { err = "its octree is deeper than a walk's stack (are they gpuScene's words?)"; return false; }
+      for (W j = 0; j < k; j++) sa[top] = ca[j], sc[top] = cc[j], sl[top] = l - 1, top++;
+    }
+    return true;
   }
 };
 }  // namespace
@@ -548,6 +721,8 @@ std::string sceneTrace(const uint32_t* words, size_t nw, const uint32_t* ray, ui
         if (!gh) return false;
         if (gh[0] == K_TRIANGLES && gh[1] == S_BVH) {
           if (!wk.triangles(m, m[12], gh, mo, md)) return false;
+        } else if (gh[0] == K_VOXELS && gh[1] == S_SVO) {
+          if (!wk.voxels(m, m[12], gh, mo, md)) return false;
         } else {
           wk.err = "a geometry of a kind this walk doesn't know (are they gpuScene's words?)";
           return false;
@@ -559,31 +734,108 @@ std::string sceneTrace(const uint32_t* words, size_t nw, const uint32_t* ray, ui
   if (!wk.err.empty()) return wk.err;
   if (any) { out[0] = wk.hit; return ""; }
   out[0] = wk.hit, out[1] = B(wk.best), out[2] = B(wk.bu), out[3] = B(wk.bv), out[4] = wk.front, out[5] = wk.inst, out[6] = wk.id, out[7] = wk.tri;
+  P3 wn = {0, 0, 0};
+  if (wk.hitM) {  // the normal in the world: by the world-to-object rows' transpose, then of length 1
+    P3 r0 = Walk::v3(wk.hitM), r1 = Walk::v3(wk.hitM + 4), r2 = Walk::v3(wk.hitM + 8), n = wk.nObj;
+    wn = {r0.x * n.x + r1.x * n.y + r2.x * n.z, r0.y * n.x + r1.y * n.y + r2.y * n.z, r0.z * n.x + r1.z * n.y + r2.z * n.z};
+    float len = std::sqrt(dot(wn, wn));
+    if (len > 0) wn = {wn.x / len, wn.y / len, wn.z / len};
+  }
+  out[8] = B(wn.x), out[9] = B(wn.y), out[10] = B(wn.z);
   return "";
 }
 }  // namespace gpu
 
 namespace {
 // The walk in WGSL, for a scene whose words are the storage buffer $S (std/gpu's, where the device has no ray queries):
-// fut_scene_trace__$S(ray, mask) and fut_scene_occluded__$S(ray, mask), as sceneTrace's steps
+// fut_scene_trace__$S(ray, mask) and fut_scene_occluded__$S(ray, mask), as sceneTrace's steps; at an instance, each
+// kind's step (KIND_STEPS) for the kinds of geometry the scene holds (its kinds), each kind's fn (KIND_FNS) before
 const char* const WALK = R"(@group($G) @binding($B) var<storage, read> $S: array<vec4u>;
-fn fut_scene_box__$S(a: u32, o: vec3f, inv: vec3f, near: f32, far: f32) -> f32 {
-  let lo = bitcast<vec3f>($S[a].xyz);
-  let hi = bitcast<vec3f>($S[a + 1u].xyz);
+// where the ray enters the box lo to hi, or -1; and which side's plane it enters by (0 x, 1 y, 2 z)
+fn fut_scene_cube__$S(lo: vec3f, hi: vec3f, o: vec3f, inv: vec3f, near: f32, far: f32) -> vec2f {
   let x = (lo - o) * inv;
   let y = (hi - o) * inv;
   let n = min(x, y);
   let f = max(x, y);
   let t0 = max(max(n.x, n.y), max(n.z, near));
   let t1 = min(min(f.x, f.y), min(f.z, far));
-  return select(-1.0, t0, t0 <= t1);
+  let axis = select(select(2.0, 1.0, n.y >= n.z), 0.0, n.x >= n.y && n.x >= n.z);
+  return vec2f(select(-1.0, t0, t0 <= t1), axis);
+}
+fn fut_scene_box__$S(a: u32, o: vec3f, inv: vec3f, near: f32, far: f32) -> f32 {
+  return fut_scene_cube__$S(bitcast<vec3f>($S[a].xyz), bitcast<vec3f>($S[a + 1u].xyz), o, inv, near, far).x;
 }
 fn fut_scene_away__$S(d: f32) -> f32 { return select(d, select(1e-20, -1e-20, d < 0.0), abs(d) < 1e-20); }
 fn fut_scene_inv__$S(d: vec3f) -> vec3f { return vec3f(1.0 / fut_scene_away__$S(d.x), 1.0 / fut_scene_away__$S(d.y), 1.0 / fut_scene_away__$S(d.z)); }
 fn fut_scene_dot__$S(a: vec3f, b: vec3f) -> f32 { return a.x * b.x + a.y * b.y + a.z * b.z; }
 fn fut_scene_cross__$S(a: vec3f, b: vec3f) -> vec3f { return vec3f(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x); }
-// an instance's geometry of triangles in a BVH (gb: its start), the ray in its space; res the nearest hit so far
-fn fut_scene_triangles__$S(gb: u32, mi: vec4u, mo: vec3f, md: vec3f, tmin: f32, res: ptr<function, RayHit>, anyHit: bool) -> bool {
+$KIND_FNSfn fut_scene_walk__$S(r: Ray, mask: u32, anyHit: bool) -> RayHit {
+  var res = RayHit(false, r.tmax, 0.0, 0.0, false, 0u, 0u, 0u, vec3f(0.0));
+  var hm = 0xffffffffu;
+  let h = $S[0];
+  if (h.w == 0u) { return res; }
+  let o = r.origin;
+  let d = r.dir;
+  let tmin = max(r.tmin, 0.0);
+  let inv = fut_scene_inv__$S(d);
+  var stack: array<u32, 64>;
+  stack[0] = h.z;
+  var top = 1u;
+  while (top > 0u) {
+    top = top - 1u;
+    let na = stack[top];
+    if (fut_scene_box__$S(na, o, inv, tmin, res.t) < 0.0) { continue; }
+    let nd = $S[na + 1u];
+    let first = $S[na].w;
+    if (nd.w != 0u) {
+      var stop = false;
+      for (var k = 0u; k < nd.w; k = k + 1u) {
+        let ma = first + 4u * k;
+        let mi = $S[ma + 3u];
+        if ((mi.y & mask) == 0u) { continue; }
+        let r0 = bitcast<vec4f>($S[ma]);
+        let r1 = bitcast<vec4f>($S[ma + 1u]);
+        let r2 = bitcast<vec4f>($S[ma + 2u]);
+        let mo = vec3f(fut_scene_dot__$S(r0.xyz, o) + r0.w, fut_scene_dot__$S(r1.xyz, o) + r1.w, fut_scene_dot__$S(r2.xyz, o) + r2.w);
+        let md = vec3f(fut_scene_dot__$S(r0.xyz, d), fut_scene_dot__$S(r1.xyz, d), fut_scene_dot__$S(r2.xyz, d));
+        let gh = $S[mi.x];
+$KIND_STEPS        if (stop) { break; }
+      }
+      if (stop) { break; }
+      continue;
+    }
+    let tl = fut_scene_box__$S(first, o, inv, tmin, res.t);
+    let tr = fut_scene_box__$S(first + 2u, o, inv, tmin, res.t);
+    if (tl >= 0.0 && tr >= 0.0) {
+      let lnear = tl <= tr;
+      stack[top] = select(first, first + 2u, lnear);
+      stack[top + 1u] = select(first + 2u, first, lnear);
+      top = top + 2u;
+    } else if (tl >= 0.0) {
+      stack[top] = first;
+      top = top + 1u;
+    } else if (tr >= 0.0) {
+      stack[top] = first + 2u;
+      top = top + 1u;
+    }
+  }
+  if (hm != 0xffffffffu) {  // the normal in the world: by the world-to-object rows' transpose, then of length 1
+    let r0 = bitcast<vec3f>($S[hm].xyz);
+    let r1 = bitcast<vec3f>($S[hm + 1u].xyz);
+    let r2 = bitcast<vec3f>($S[hm + 2u].xyz);
+    let n = res.normal;
+    let w = vec3f(r0.x * n.x + r1.x * n.y + r2.x * n.z, r0.y * n.x + r1.y * n.y + r2.y * n.z, r0.z * n.x + r1.z * n.y + r2.z * n.z);
+    let len = sqrt(fut_scene_dot__$S(w, w));
+    res.normal = select(w, w / len, len > 0.0);
+  }
+  return res;
+}
+fn fut_scene_trace__$S(r: Ray, mask: u32) -> RayHit { return fut_scene_walk__$S(r, mask, false); }
+fn fut_scene_occluded__$S(r: Ray, mask: u32) -> bool { return fut_scene_walk__$S(r, mask, true).hit; }
+)";
+// a geometry of triangles in a BVH (gb: its start; ma its instance's record, mi that record's last vec4), the ray in its
+// space; res the nearest hit so far (its normal in the geometry's space), hm its instance's record. false: stop
+const char* const TRIANGLE_FN = R"(fn fut_scene_triangles__$S(gb: u32, ma: u32, mi: vec4u, mo: vec3f, md: vec3f, tmin: f32, res: ptr<function, RayHit>, hm: ptr<function, u32>, anyHit: bool) -> bool {
   let minv = fut_scene_inv__$S(md);
   var stack: array<u32, 64>;
   stack[0] = gb + $S[gb].z;
@@ -613,7 +865,8 @@ fn fut_scene_triangles__$S(gb: u32, mi: vec4u, mo: vec3f, md: vec3f, tmin: f32, 
         if (v < 0.0 || u + v > 1.0) { continue; }
         let t = fut_scene_dot__$S(e2, q) * id;
         if (!(t > tmin && t < (*res).t)) { continue; }
-        *res = RayHit(true, t, u, v, det > 0.0, mi.w, mi.z, t0.w);
+        *res = RayHit(true, t, u, v, det > 0.0, mi.w, mi.z, t0.w, fut_scene_cross__$S(e1, e2));
+        *hm = ma;
         if (anyHit) { return false; }
       }
       continue;
@@ -635,70 +888,101 @@ fn fut_scene_triangles__$S(gb: u32, mi: vec4u, mo: vec3f, md: vec3f, tmin: f32, 
   }
   return true;
 }
-fn fut_scene_walk__$S(r: Ray, mask: u32, anyHit: bool) -> RayHit {
-  var res = RayHit(false, r.tmax, 0.0, 0.0, false, 0u, 0u, 0u);
-  let h = $S[0];
-  if (h.w == 0u) { return res; }
-  let o = r.origin;
-  let d = r.dir;
-  let tmin = max(r.tmin, 0.0);
-  let inv = fut_scene_inv__$S(d);
-  var stack: array<u32, 64>;
-  stack[0] = h.z;
+)";
+// a geometry of voxels in a sparse octree, as Walk::voxels
+const char* const VOXEL_FN = R"(fn fut_scene_voxels__$S(gb: u32, ma: u32, mi: vec4u, mo: vec3f, md: vec3f, tmin: f32, res: ptr<function, RayHit>, hm: ptr<function, u32>, anyHit: bool) -> bool {
+  let minv = fut_scene_inv__$S(md);
+  let gh2 = $S[gb + 2u];
+  var sa: array<u32, 80>;
+  var sc: array<u32, 80>;
+  var sl: array<u32, 80>;
+  sa[0] = gb + $S[gb].z;
+  sc[0] = 0u;
+  sl[0] = gh2.w;
   var top = 1u;
   while (top > 0u) {
     top = top - 1u;
-    let na = stack[top];
-    if (fut_scene_box__$S(na, o, inv, tmin, res.t) < 0.0) { continue; }
-    let nd = $S[na + 1u];
-    let first = $S[na].w;
-    if (nd.w != 0u) {
-      for (var k = 0u; k < nd.w; k = k + 1u) {
-        let ma = first + 4u * k;
-        let mi = $S[ma + 3u];
-        if ((mi.y & mask) == 0u) { continue; }
-        let r0 = bitcast<vec4f>($S[ma]);
-        let r1 = bitcast<vec4f>($S[ma + 1u]);
-        let r2 = bitcast<vec4f>($S[ma + 2u]);
-        let mo = vec3f(fut_scene_dot__$S(r0.xyz, o) + r0.w, fut_scene_dot__$S(r1.xyz, o) + r1.w, fut_scene_dot__$S(r2.xyz, o) + r2.w);
-        let md = vec3f(fut_scene_dot__$S(r0.xyz, d), fut_scene_dot__$S(r1.xyz, d), fut_scene_dot__$S(r2.xyz, d));
-        let gh = $S[mi.x];
-$KINDS
-      }
+    let a = sa[top];
+    let c = sc[top];
+    let l = sl[top];
+    let nd = $S[a];
+    let size = f32(1u << l);
+    let lo = vec3f(f32(c & 1023u), f32((c >> 10u) & 1023u), f32((c >> 20u) & 1023u));
+    let hi = vec3f(lo.x + size, lo.y + size, lo.z + size);
+    let ta = fut_scene_cube__$S(lo, hi, mo, minv, tmin, (*res).t);
+    let t = ta.x;
+    if (t < 0.0) { continue; }
+    if (nd.x == 0u) {
+      if (!(t > tmin && t < (*res).t)) { continue; }
+      let p = vec3f(mo.x + md.x * t, mo.y + md.y * t, mo.z + md.z * t);
+      let ax = vec3f(p.x - lo.x, p.y - lo.y, p.z - lo.z);
+      let axis = u32(ta.y);
+      let u = select(ax.x, ax.y, axis == 0u) / size;
+      let v = select(ax.z, ax.y, axis == 2u) / size;
+      let sgn = select(1.0, -1.0, md[axis] > 0.0);
+      let n = vec3f(select(0.0, sgn, axis == 0u), select(0.0, sgn, axis == 1u), select(0.0, sgn, axis == 2u));
+      *res = RayHit(true, t, u, v, true, mi.w, mi.z, nd.z, n);
+      *hm = ma;
+      if (anyHit) { return false; }
       continue;
     }
-    let tl = fut_scene_box__$S(first, o, inv, tmin, res.t);
-    let tr = fut_scene_box__$S(first + 2u, o, inv, tmin, res.t);
-    if (tl >= 0.0 && tr >= 0.0) {
-      let lnear = tl <= tr;
-      stack[top] = select(first, first + 2u, lnear);
-      stack[top + 1u] = select(first + 2u, first, lnear);
-      top = top + 2u;
-    } else if (tl >= 0.0) {
-      stack[top] = first;
-      top = top + 1u;
-    } else if (tr >= 0.0) {
-      stack[top] = first + 2u;
+    let first = gb + nd.y;
+    let h = 1u << (l - 1u);
+    var k = 0u;
+    var ct: array<f32, 8>;
+    var ca: array<u32, 8>;
+    var cc: array<u32, 8>;
+    for (var o = 0u; o < 8u; o = o + 1u) {
+      if (((nd.x >> o) & 1u) == 0u) { continue; }
+      let cx = (c & 1023u) + (o & 1u) * h;
+      let cy = ((c >> 10u) & 1023u) + ((o >> 1u) & 1u) * h;
+      let cz = ((c >> 20u) & 1023u) + ((o >> 2u) & 1u) * h;
+      let idx = first + countOneBits(nd.x & ((1u << o) - 1u));
+      let clo = vec3f(f32(cx), f32(cy), f32(cz));
+      let chi = vec3f(clo.x + f32(h), clo.y + f32(h), clo.z + f32(h));
+      let tt = fut_scene_cube__$S(clo, chi, mo, minv, tmin, (*res).t).x;
+      if (tt < 0.0) { continue; }
+      var j = k;
+      k = k + 1u;
+      while (j > 0u && ct[j - 1u] < tt) {
+        ct[j] = ct[j - 1u];
+        ca[j] = ca[j - 1u];
+        cc[j] = cc[j - 1u];
+        j = j - 1u;
+      }
+      ct[j] = tt;
+      ca[j] = idx;
+      cc[j] = cx | (cy << 10u) | (cz << 20u);
+    }
+    for (var j = 0u; j < k; j = j + 1u) {
+      sa[top] = ca[j];
+      sc[top] = cc[j];
+      sl[top] = l - 1u;
       top = top + 1u;
     }
   }
-  return res;
+  return true;
 }
-fn fut_scene_trace__$S(r: Ray, mask: u32) -> RayHit { return fut_scene_walk__$S(r, mask, false); }
-fn fut_scene_occluded__$S(r: Ray, mask: u32) -> bool { return fut_scene_walk__$S(r, mask, true).hit; }
 )";
-// each kind's step at an instance (gh its geometry's header, mi its record's last vec4), as sceneTrace's
-const char* const TRIANGLES = R"(        if (gh.x == 1u && gh.y == 1u) {
-          if (!fut_scene_triangles__$S(mi.x, mi, mo, md, tmin, &res, anyHit)) { return res; }
+const char* const TRIANGLE_STEP = R"(        if (gh.x == 1u && gh.y == 1u) {
+          if (!fut_scene_triangles__$S(mi.x, ma, mi, mo, md, tmin, &res, &hm, anyHit)) { stop = true; }
+        }
+)";
+const char* const VOXEL_STEP = R"(        if (gh.x == 3u && gh.y == 2u) {
+          if (!fut_scene_voxels__$S(mi.x, ma, mi, mo, md, tmin, &res, &hm, anyHit)) { stop = true; }
         }
 )";
 
-// gpuSceneWgsl(id, group, binding): the WGSL of a rayScene's methods where the device has no ray queries (std/gpu's):
-// its scene's words a read-only storage buffer at that group and binding, walked as the CPU walks them
-V n_gpuSceneWgsl(V id, V group, V binding) {
-  if (!is(id, K::Str) || !isNum(group) || !isNum(binding)) ERR("@argument gpuSceneWgsl(id, group, binding): a WGSL name and two numbers");
+// gpuSceneWgsl(id, group, binding, kinds): the WGSL of a rayScene's methods where the device has no ray queries
+// (std/gpu's): its scene's words a read-only storage buffer at that group and binding, walked as the CPU walks them, for
+// geometries of those kinds ("triangles voxels": a scene's kinds; "" or nil: all)
+V n_gpuSceneWgsl(V id, V group, V binding, V kinds) {
+  if (!is(id, K::Str) || !isNum(group) || !isNum(binding)) ERR("@argument gpuSceneWgsl(id, group, binding, kinds): a WGSL name, two numbers and the kinds");
+  std::string ks = is(kinds, K::Str) ? std::string(strViewArg(kinds, "gpuSceneWgsl", "kinds")) : "";
+  bool all = ks.empty(), tri = all || ks.find("triangles") != std::string::npos, vox = all || ks.find("voxels") != std::string::npos;
   std::string s = WALK, name(strViewArg(id, "gpuSceneWgsl", "id"));
-  s.replace(s.find("$KINDS\n"), 7, TRIANGLES);
+  s.replace(s.find("$KIND_FNS"), 9, std::string(tri ? TRIANGLE_FN : "") + (vox ? VOXEL_FN : ""));
+  s.replace(s.find("$KIND_STEPS"), 11, std::string(tri ? TRIANGLE_STEP : "") + (vox ? VOXEL_STEP : ""));
   for (auto [k, v] : {std::pair<std::string, std::string>{"$S", name}, {"$G", std::to_string((long)num(group))}, {"$B", std::to_string((long)num(binding))}})
     for (size_t p; (p = s.find(k)) != std::string::npos;) s.replace(p, k.size(), v);
   return box(newStr(s));

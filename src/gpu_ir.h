@@ -154,7 +154,7 @@ struct Unit {
 inline bool isSync(const Node& n) { return n.op == BUILTIN && (n.a == B_BARRIER || n.a == B_SUBGROUP); }
 const char* tyName(const Unit& u, int t);
 // A ray traced through a scene (gpuScene's words, gpu_scene.cpp): ray its Ray's 8 words (origin, dir, tmin, tmax), mask
-// the instances it sees; out a RayHit's 8 words (hit, t, u, v, front, instance, id, tri), or (any) 1, whether it hits
+// the instances it sees; out a RayHit's 11 words (hit, t, u, v, front, instance, id, tri, normal), or (any) 1, whether it hits
 // any. Returns "" or what is wrong with the words.
 std::string sceneTrace(const uint32_t* words, size_t n, const uint32_t* ray, uint32_t mask, bool any, uint32_t* out);
 int byteSize(const Unit& u, int t);  // its size in a buffer, as WGSL lays it out (gpu_eval.cpp)

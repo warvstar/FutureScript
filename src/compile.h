@@ -157,7 +157,7 @@ inline const char* gpuInputShape(const std::string& n) {
   return n == "VertexIn" ? "{index: u32, instance: u32}" : n == "FragmentIn" ? "{coord: vec4f, front: bool}"
        : n == "ComputeIn" ? "{x: u32, y: u32, z: u32, local: u32}" : n == "SubgroupIn" ? "{id: u32, size: u32}"
        : n == "Ray" ? "{origin: vec3f, dir: vec3f, tmin: num, tmax: num}"
-       : n == "RayHit" ? "{hit: bool, t: num, u: num, v: num, front: bool, instance: u32, id: u32, tri: u32}" : nullptr;
+       : n == "RayHit" ? "{hit: bool, t: num, u: num, v: num, front: bool, instance: u32, id: u32, tri: u32, normal: vec3f}" : nullptr;
 }
 // the stage a word after `gpu` names (vertex, fragment, compute), or GPU_PLAIN
 inline int gpuStageNamed(const Tok& t) {
