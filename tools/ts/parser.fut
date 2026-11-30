@@ -744,12 +744,12 @@ pub class Parser {
       if (self.ahead(1).v == "readonly" || self.ahead(1).v == "+" || self.ahead(1).v == "-") && self.ahead(2).v == "[" { return self.mappedType() }
       return self.objectType()
     }
-    if self.at("typeof") {
+    if self.at("typeof") {  // typeof x: x's type (to us, unknown; convert mode reads x for z.infer<typeof X>)
       self.p += 1
-      self.ident()
-      while self.eat(".") { self.ident() }
+      var q = self.ident()
+      while self.eat(".") { q = q + "." + self.ident() }
       if self.atOp("<") { self.typeArgs() }
-      return {k: "TKey", v: "any", line: l}
+      return {k: "TQuery", name: q, line: l}
     }
     if self.at("import") && self.ahead(1).v == "(" {
       self.p += 2

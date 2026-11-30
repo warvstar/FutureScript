@@ -1,7 +1,10 @@
 // The TypeScript translator's command line.
 //   fut tools/ts/ts.fut build <src dir or .ts file> <out dir>   each .ts (not .d.ts) under src -> out/<same path>.fut
 //   fut tools/ts/ts.fut run <file.ts> [out dir]                  translate its directory, then run the file's fut
-//   fut tools/ts/ts.fut show <file.ts>                           print the fut text of one file (its directory translated)
+//   fut tools/ts/ts.fut show <file.ts> [--convert]               print the fut text of one file (its directory translated)
+//   fut tools/ts/ts.fut convert <src dir or .ts file> <out dir> as build, but idiomatic fut to keep and edit: TS types
+//                                                                as fut types, comments kept, and a // js: marker
+//                                                                wherever fut's meaning may differ from JS's
 // Errors: file:line: message [ts-code], exit code 1.
 
 import "std/strings"
@@ -22,7 +25,7 @@ fn tsFiles(dir: str, rel: str, out: list) {
 
 // Translates src (a directory: every .ts under it; a .ts file: it and the modules it imports) into out; the paths
 // written.
-pub fn build(src: str, out: str): list {
+pub fn build(src: str, out: str, convert?: bool, keepLog?: bool): list {
   var files = []
   var root = src
   if strings.endsWith(src, ".ts") {
@@ -44,12 +47,12 @@ pub fn build(src: str, out: str): list {
     if text == nil { throw "{root}/{f}: no such file [ts-import]" }
     var tree = ps.parse(text, root + "/" + f)
     mods.push([f, em.index(proj, f.slice(0, f.len() - 3), tree)])
-    for dep in imported(tree, f) { if !seen.has(dep) { files.push(dep) } }
+    for dep in imported(tree, f, convert == true) { if !seen.has(dep) { files.push(dep) } }
   }
   var written = []
   for pair in mods {
     var f = pair[0]
-    var fut = em.emit(proj, pair[1], root + "/" + f)
+    var fut = em.emit(proj, pair[1], root + "/" + f, convert == true, keepLog == true)
     var path = out + "/" + f.slice(0, f.len() - 3) + ".fut"
     writeFile(path, fut)
     written.push(path)
@@ -74,10 +77,10 @@ fn shimDir(): str {
 }
 
 // The .ts files (relative to the root) that tree, the module at path f, imports.
-fn imported(tree: map, f: str): list {
+fn imported(tree: map, f: str, types: bool): list {
   var out = []
   for st in tree.body {
-    if st.k == "Import" && typesOnly(st) { continue }
+    if st.k == "Import" && typesOnly(st) && !types { continue }  // (convert mode reads them: it writes the types)
     var from = st.k == "Import" ? st.from : (st.k == "ExportNamed" || st.k == "ExportAll") && st.from != nil ? st.from : nil
     if from == nil || !(strings.startsWith(from, "./") || strings.startsWith(from, "../")) || strings.endsWith(from, ".fut") { continue }
     var p = from
@@ -102,7 +105,7 @@ pub fn typesOnly(st: map): bool {
 }
 
 fn usage() {
-  print("usage: fut tools/ts/ts.fut build <src> <out> | run <file.ts> [out] | show <file.ts>")
+  print("usage: fut tools/ts/ts.fut build <src> <out> | convert <src> <out> | run <file.ts> [out] | show <file.ts> [--convert]")
 }
 
 fn main() {
@@ -110,13 +113,16 @@ fn main() {
   if len(a) < 2 { usage() return }
   var cmd = a[0]
   try {
-    if cmd == "build" && len(a) == 3 {
-      var w = build(a[1], a[2])
+    if (cmd == "build" || cmd == "convert") && len(a) == 3 {
+      var w = build(a[1], a[2], cmd == "convert")
       print("wrote {len(w)} file{len(w) == 1 ? "" : "s"} to {a[2]}")
     } else if cmd == "run" || cmd == "show" {
       var file = a[1]
-      var out = len(a) > 2 ? a[2] : "/tmp/fut-ts-out"
-      build(file, out)
+      var conv = listHas(a, "--convert")
+      var rest = []
+      for x in a { if x != "--convert" { rest.push(x) } }
+      var out = len(rest) > 2 ? rest[2] : "/tmp/fut-ts-out"
+      build(file, out, conv)
       var parts = file.split("/")
       var name = parts[len(parts) - 1]
       var fut = out + "/" + name.slice(0, name.len() - 3) + ".fut"
@@ -130,3 +136,4 @@ fn main() {
     exec(["sh", "-c", "exit 1"])
   }
 }
+pub fn listHas(l: list, x: any): bool { for y in l { if y == x { return true } } return false }

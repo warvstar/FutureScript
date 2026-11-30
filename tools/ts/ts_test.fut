@@ -12,6 +12,13 @@ fn fut(src: str): str {
   var m = em.index(proj, "t", tree)
   return em.emit(proj, m, "t.ts")
 }
+// The convert-mode fut text of one module made from src.
+fn conv(src: str): str {
+  var proj = em.Project()
+  var tree = ps.parse(src, "t.ts")
+  var m = em.index(proj, "t", tree)
+  return em.emit(proj, m, "t.ts", true)
+}
 // The error translating src gives ("" if none).
 fn err(src: str): str {
   try { fut(src) } catch e { return e }
@@ -151,4 +158,24 @@ test "runs: a runtime error names the .ts line" {
 test "runs: finally runs on return and on throw" {
   var r = runTs("function f(t: boolean): string \{\n  try \{ if (t) throw new Error('boom'); return 'ok'; \}\n  catch (e: any) \{ return 'caught ' + e.message; \}\n  finally \{ console.log('fin'); \}\n\}\nconsole.log(f(false)); console.log(f(true));\n")
   expect r.out == "fin\nok\nfin\ncaught boom\n"
+}
+
+test "convert: TS types as fut types, on their lines, comments kept" {
+  var out = conv("/** A choice. */\nexport interface Opt \{\n  label: string; // shown\n  n?: number;\n  tags: string[];\n  kind: \"a\" | \"b\";\n  next: Opt | null;\n\}\ntype M = Record<string, number>;\nexport function f(o: Opt, m?: M): string \{ return o.label \}")
+  var lines = out.split("\n")
+  expect lines[0] == "// A choice."
+  expect lines[1] == "pub type Opt = \{"
+  expect lines[2] == "label: str,   // shown" || lines[2] == "label: str,  // shown"
+  expect out.has("n: num?") && out.has("tags: list<str>") && out.has("kind: \"a\" | \"b\"") && out.has("next: Opt?")
+  expect out.has("type M = map<str, num>") && out.has("pub fn f(o: Opt, m?: M): str \{")
+  expect !out.has("import \"std/js\"") && !out.has("fn main()")
+}
+
+test "convert: JS's meaning in fut's words, and a // js: marker where it may differ" {
+  var out = conv("export function f(s: string, n: number, o?: string, x: any) \{\n  if (s) \{\}\n  if (o) \{\}\n  if (n) \{\}\n  if (x) \{\}\n  return Math.round(n) + Math.max(n, 1);\n\}\nexport const g = (xs: string[]) => xs.filter((x) => x.length > 2).map((x) => x.trim()).join(\"-\");\nexport const h = (a: number) => a % 2;")
+  expect out.has("if s != \"\" ") && out.has("if (o ?? \"\") != \"\" ") && out.has("if n != 0 ")
+  expect out.has("if x \{\}  // js: truthiness")
+  expect out.has("floor(n + 0.5) + math.max(n, 1)") && out.has("import \"std/math\"")
+  expect out.has("lists.filter(xs, fn(x) \{ return len(x) > 2 \})") && out.has(".join(\"-\")")
+  expect out.has("return a % 2 \}  // js: %: fut's result takes the sign of the right side")
 }

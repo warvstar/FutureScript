@@ -1,7 +1,8 @@
 // Differential check: each .ts file given (or each in a directory) runs under Node (the reference) and, translated,
 // under fut; their outputs must match line for line. Node runs TypeScript by stripping its types, so a file using
 // syntax that isn't erasable (enum, constructor parameter properties) keeps Node's output in <file>.out instead.
-//   fut tools/ts/diff.fut <file.ts | dir> [-v]
+//   fut tools/ts/diff.fut <file.ts | dir> [-v] [--convert]   (--convert: the convert-mode translation; where it
+//   differs at a marked site, <file>.convert.out holds what it gives)
 // Exit code 1 if any differs.
 
 import "std/strings"
@@ -26,8 +27,9 @@ fn compare(want: str, got: str): str {
   return ""
 }
 
-fn check(file: str, verbose: bool): bool {
-  var expected = readFile(file.slice(0, file.len() - 3) + ".out")
+fn check(file: str, verbose: bool, convert: bool): bool {
+  // convert mode may differ where it marks a // js: site: <file>.convert.out pins what it gives there
+  var expected = (convert ? readFile(file.slice(0, file.len() - 3) + ".convert.out") : nil) ?? readFile(file.slice(0, file.len() - 3) + ".out")
   var node = expected != nil ? {out: expected, code: 0, err: ""} : exec({cmd: ["node", file], timeout: 60})
   if node.code != 0 {
     print("FAIL {file}\n  node failed: {node.err.slice(0, 400)}")
@@ -38,7 +40,7 @@ fn check(file: str, verbose: bool): bool {
   var out = "/tmp/fut-ts-diff"
   var fut = nil
   try {
-    ts.build(file, out)
+    ts.build(file, out, convert, convert)
     fut = run(out + "/" + name.slice(0, name.len() - 3) + ".fut")
   } catch e {
     print("FAIL {file}\n  translate: {e}")
@@ -57,12 +59,13 @@ fn check(file: str, verbose: bool): bool {
 fn main() {
   var a = args()
   if len(a) == 0 { print("usage: fut tools/ts/diff.fut <file.ts | dir> [-v]") return }
-  var verbose = len(a) > 1 && a[1] == "-v"
+  var verbose = ts.listHas(a, "-v")
+  var convert = ts.listHas(a, "--convert")
   var files = []
   if strings.endsWith(a[0], ".ts") { files.push(a[0]) }
   else { for n in listDir(a[0]) ?? [] { if strings.endsWith(n, ".ts") { files.push(a[0] + "/" + n) } } }
   var bad = 0
-  for f in files { if !check(f, verbose) { bad += 1 } }
+  for f in files { if !check(f, verbose, convert) { bad += 1 } }
   print("{len(files) - bad}/{len(files)} match")
   if bad > 0 { exec(["sh", "-c", "exit 1"]) }
 }

@@ -1,0 +1,21 @@
+TTTTFFTTT
+default 0 5 7 4 
+1 2 1.5 1024 0.3333333333333333 0.30000000000000004 1e+21 true
+5 3 5 -6 16 -4 15 3
+ff 3.14 42 35 12 12.5
+12 HELLO, WORLD World 4 true [ 'Hello', 'World' ] e
+HeLlo, World HeLLo, WorLd true pad 007
+sum=3 long [1, 2]
+1 10 [ 3, 4 ]
+1 dflt { z: 3, w: 4 }
+2 1
+{ a: 1, b: 3, c: 4 } [ 0, 1, 2, 3 ] 3
+2 undefined undefined
+{"a":[1,2,{"b":null}],"c":"x"} {
+  "k": [
+    1,
+    "two"
+  ]
+}
+number string boolean undefined object object function
+0 5 6 Down G

@@ -477,6 +477,14 @@ pub class Emitter {
   var warnings: list = []
   var shimAliases: map = {}  // shim package -> its import alias here
   var pre: any = nil       // while a condition is lowered: statements its assignments become (nil: none allowed)
+  // convert mode: idiomatic fut, each site where it may differ from JS marked // js: (see note)
+  var convert: bool = false
+  var keepLog: bool = false  // convert mode, checked against Node (diff.fut): console.log stays JS's, so output compares
+  var notes: map = {}      // line -> what to check there
+  var typeImports: map = {}  // a type's local name -> {path, name}: imported for its type only
+  var needed: map = {}     // module path -> alias: imports convert mode adds for the types it writes
+  var modAlias: map = {}   // module path -> the alias this module imports it as
+  var stdUsed: map = {}    // convert mode: the std packages its rewrites call (lists, strings, math)
   fn init(proj: Project, mod: Module, file: str) {
     self.proj = proj
     self.mod = mod
@@ -522,6 +530,144 @@ pub class Emitter {
     return parts.join("")
   }
   fn temp(): str { self.tmp += 1 return "_t{self.tmp}" }
+  // convert mode: a // js: marker on line (what a person should check there: where fut's meaning may differ)
+  fn note(line: any, text: str) {
+    if !self.convert || line == nil { return }
+    if !self.notes.has(line) { self.notes[line] = [] }
+    if !listHas(self.notes[line], text) { self.notes[line].push(text) }
+  }
+
+  // ---- convert mode: TS types as fut types
+  // A type declaration: interface I { } or type T = ..., as fut's type T = ....
+  fn typeDecl(s: map, pub: bool) {
+    self.at(s.line)
+    var text = ""
+    if s.k == "Interface" {
+      var items = []
+      for e in s.extends { var ms = self.objMembers(e) if ms == nil { items = nil break } for m in ms { items.push({m: m, multi: false}) } }
+      for m in s.body.members { if items != nil { items.push({m: m, multi: true}) } }
+      text = items == nil ? "map" : self.shapeText(items)
+    } else { text = self.typeText(s.type, true) }
+    self.w((pub ? "pub " : "") + "type " + self.typeName(s.name, self.mod) + " = " + text)
+  }
+  // A type's fut name: a TS type may share its name with a value, which fut doesn't allow (it gets Type after it).
+  fn typeName(name: str, m: Module): str { return m.values.has(name) ? futName(name) + "Type" : futName(name) }
+  // The members of an object type, or of the interface or alias it names; nil if it isn't one.
+  fn objMembers(n: any): any {
+    if n == nil { return nil }
+    if n.k == "TObj" { return n.members }
+    if n.k == "TScoped" { return self.objMembers(n.node) }
+    if n.k == "TInter" {
+      var all = []
+      for x in n.types { var ms = self.objMembers(x) if ms == nil { return nil } for m in ms { all.push(m) } }
+      return all
+    }
+    if n.k == "TRef" && len(n.args) == 0 && self.typesInScope.has(n.name) {
+      var d = self.typesInScope[n.name]
+      if d.has("resolving") { return nil }
+      d.resolving = true
+      var r = d.k == "TScoped" ? nil : self.objMembers(d)
+      d.remove("resolving")
+      return r
+    }
+    return nil
+  }
+  // {a: T, b: U?}; items: {m, multi}: a multi one goes on its own line (a declaration's own members).
+  fn shapeText(items: list): str {
+    var parts = []
+    var seen = {}
+    for it in items {
+      var m = it.m
+      if m.has("index") || m.has("call") || m.name == nil || seen.has(m.name) { continue }
+      seen[m.name] = true
+      var t = m.has("method") ? "fn" : self.typeText(m.type, false)
+      if m.optional && t != "any" && t != "nil" && !strings.endsWith(t, "?") && !t.has("| nil") && !strings.startsWith(t, "nil |") { t = t.has(" | ") ? t + " | nil" : t + "?" }
+      var key = validKey(m.name) ? m.name : quote(m.name)
+      parts.push((it.multi ? self.brk(m.line) : "") + key + ": " + t)
+    }
+    return "\{" + parts.join(", ") + "\}"
+  }
+  // A TS type as fut type text ("any" where fut can't say it).
+  fn typeText(n: any, multi: bool): str {
+    if n == nil { return "any" }
+    var k = n.k
+    if k == "TKey" {
+      var v = n.v
+      if v == "number" { return "num" }
+      if v == "string" { return "str" }
+      if v == "boolean" { return "bool" }
+      if v == "undefined" || v == "null" || v == "void" { return "nil" }
+      if v == "object" { return "map" }
+      return "any"
+    }
+    if k == "TLit" { var t = typeOf(n.v) return t == "string" ? quote(n.v) : t == "number" ? numText(n.v) : n.v ? "true" : "false" }
+    if k == "TArr" { var el = self.typeText(n.el, false) return el == "any" ? "list" : "list<" + el + ">" }
+    if k == "TTuple" { return "list" }
+    if k == "TFn" { return "fn" }
+    if k == "TRecord" { var v = self.typeText(n.value, false) return v == "any" ? "map" : "map<str, " + v + ">" }
+    if k == "TObj" {
+      for m in n.members { if m.has("index") && m.index { var v = self.typeText(m.type, false) return v == "any" ? "map" : "map<str, " + v + ">" } }
+      var items = []
+      for m in n.members { items.push({m: m, multi: multi}) }
+      return self.shapeText(items)
+    }
+    if k == "TUnion" {
+      var parts = []
+      self.unionParts(n, parts)
+      var texts = []
+      for x in parts {
+        var t = self.typeText(x, false)
+        if t == "any" { return "any" }
+        if !listHas(texts, t) { texts.push(t) }
+      }
+      // T | nil, with T one name, is T?
+      if len(texts) == 2 && texts[1] == "nil" && !texts[0].has(" ") { return texts[0] + "?" }
+      if len(texts) == 2 && texts[0] == "nil" && !texts[1].has(" ") { return texts[1] + "?" }
+      return texts.join(" | ")
+    }
+    if k == "TInter" {
+      var ms = self.objMembers(n)
+      if ms == nil { return "map" }
+      var items = []
+      for m in ms { items.push({m: m, multi: false}) }
+      return self.shapeText(items)
+    }
+    if k == "TScoped" { return self.typeText(n.node, multi) }
+    if k == "TRef" {
+      var name = n.name
+      var a0 = len(n.args) > 0 ? self.typeText(n.args[0], false) : "any"
+      if name == "Array" || name == "ReadonlyArray" { return a0 == "any" ? "list" : "list<" + a0 + ">" }
+      if name == "Record" { var v = len(n.args) > 1 ? self.typeText(n.args[1], false) : "any" return v == "any" ? "map" : "map<str, " + v + ">" }
+      if name == "Readonly" || name == "Required" || name == "NonNullable" { return a0 }
+      if name == "Partial" || name == "Pick" || name == "Omit" { return "map" }
+      if self.proj.classes.has(name) {
+        if self.imports.has(name) { return self.imports[name] }
+        var c = self.proj.classes[name]
+        if c.module == self.mod.path { return c.binding != nil ? c.binding.name : futName(name) }
+        return "any"
+      }
+      if self.typeImports.has(name) {
+        var ti = self.typeImports[name]
+        return self.moduleAlias(ti.path) + "." + self.typeName(ti.name, self.proj.modules[ti.path])
+      }
+      if self.mod.types.has(name) { return self.typeName(name, self.mod) }
+      return "any"
+    }
+    return "any"
+  }
+  fn unionParts(n: map, out: list) {
+    for x in n.types { if x.k == "TUnion" { self.unionParts(x, out) } else { out.push(x) } }
+  }
+  // The alias the module at path is imported as here (an import is added for one imported for its types only).
+  fn moduleAlias(path: str): str {
+    if self.modAlias.has(path) { return self.modAlias[path] }
+    var rel = relPath(self.mod.path, path)
+    var a = self.alias(rel)
+    self.importLines.push("import " + quote(rel + ".fut") + " as " + a)
+    self.modAlias[path] = a
+    self.needed[path] = a
+    return a
+  }
 
   // ---- the module
   fn module(tree: map): str {
@@ -534,8 +680,21 @@ pub class Emitter {
       if st.k == "ExportNamed" && st.from != nil { var t = self.reexport(st) if t != nil { head.push(t) } }
     }
     self.w(head.join("; "))
+    var headAt = len(self.out) - 1
     self.fresh = false
     for st in tree.body { self.stmt(st) }
+    if self.convert {
+      // the imports added for types; std/js only if something uses it; main() only if the event loop has work
+      for p in self.stdUsed.keys() { head.push("import \"std/" + p + "\"") }
+      for path in self.needed.keys() { head.push("import " + quote(relPath(self.mod.path, path) + ".fut") + " as " + self.needed[path]) }
+      var body = self.out.slice(headAt + 1, len(self.out)).join("")
+      if !body.has("js.") { head = head.slice(1, len(head)) }
+      self.out[headAt] = head.join("; ")
+      if body.has("js.async(") || body.has("js.Promise") || body.has("js.setTimeout") || body.has("js.setInterval") || body.has("js.fetch_") || body.has("js.queueMicrotask") {
+        self.out.push("\nfn main() \{ js.runEvents() \}\n")
+      }
+      return self.out.join("")
+    }
     // fut runs the entry file's main() after its top level: the event loop then, as Node's
     self.out.push("\nfn main() \{ js.runEvents() \}\n")
     return self.out.join("")
@@ -588,6 +747,7 @@ pub class Emitter {
     var a = self.alias(m.rel)
     var line = "import " + quote(m.rel + ".fut") + " as " + a
     self.importLines.push(line)
+    if !m.fut && m.has("path") { self.modAlias[m.path] = a }
     if st.ns != nil { self.imports[st.ns] = a }
     if st.def != nil {
       if m.fut { self.fail(st.line, "a fut module has no default export", "ts-import") }
@@ -640,7 +800,10 @@ pub class Emitter {
       var o = origin(self.proj, target, sp.imported, 0)
       var om = o == nil ? target : self.proj.modules[o.path]
       var name = o == nil ? sp.imported : o.name
-      if om.types.has(name) { self.typesInScope[sp.local] = {k: "TScoped", node: om.types[name], types: om.types} }
+      if om.types.has(name) {
+        self.typesInScope[sp.local] = {k: "TScoped", node: om.types[name], types: om.types}
+        self.typeImports[sp.local] = {path: om.path, name: name}
+      }
     }
   }
   // export {...} from: nothing here; importers import those names from where they're declared (see origin).
@@ -650,6 +813,7 @@ pub class Emitter {
   fn stmt(s: any) {
     if s == nil { return }
     var k = s.k
+    if self.convert && (k == "Interface" || k == "TypeAlias") { self.decl(s, false) return }
     if k == "Import" || k == "Interface" || k == "TypeAlias" || k == "Declare" || k == "Empty" || k == "Overload" { return }
     if k == "ExportNamed" || k == "ExportAll" {
       if k == "ExportAll" { if s.ns != nil { self.fail(s.line, "export * as {s.ns} isn't supported yet", "ts-export") } return }
@@ -677,6 +841,7 @@ pub class Emitter {
   }
   fn decl(s: map, pub: bool) {
     var k = s.k
+    if self.convert && (k == "Interface" || k == "TypeAlias") { self.typeDecl(s, pub || self.exported(s.name)) return }
     if k == "Interface" || k == "TypeAlias" || k == "Declare" { return }
     self.at(s.line)
     if k == "FnDecl" {
@@ -971,6 +1136,11 @@ pub class Emitter {
   fn iterable(e: map): str {
     var t = self.ty(e)
     if t.t == "list" && !t.has("opt") { return self.expr(e) }
+    if self.convert {  // (for x in a map gives its keys; JS's for-of over a Map gives [key, value] pairs)
+      if t.t == "inst" && (t.name == "Map" || t.name == "Set") { return "js.iter(" + self.expr(e) + ")" }
+      if t.t == "str" { self.note(e.line, "for c in a str: fut goes byte by byte (JS: character by character)") }
+      return self.expr(e)
+    }
     return "js.iter(" + self.expr(e) + ")"
   }
 
@@ -1253,7 +1423,7 @@ pub class Emitter {
       var name = nil
       if p.target.k == "Ident" {
         var b = p.target.binding
-        b.type = p.type != nil ? self.tsType(p.type) : p.default != nil ? self.ty(p.default) : ANY
+        b.type = p.type != nil ? self.tsType(p.type) : p.has("inferred") ? p.inferred : p.default != nil ? self.ty(p.default) : ANY
         if p.optional && p.type != nil { b.type = optional(b.type) }
         name = b.name
         if p.default != nil { prologue.push("if " + name + " == nil \{ " + name + " = " + self.expr(p.default) + " \}") }
@@ -1263,9 +1433,11 @@ pub class Emitter {
         if p.default != nil { prologue.push("if " + name + " == nil \{ " + name + " = " + self.expr(p.default) + " \}") }
         prologue.push(self.bindPattern(p.target, name, true))
       }
+      var ann = self.convert && p.type != nil && !p.rest ? self.typeText(p.type, false) : nil
+      var annText = ann == nil || ann == "any" ? "" : ": " + ann
       if p.rest { params.push("..." + name) }
-      else if i > lastRequired { params.push(name + "?") }
-      else { params.push(name) }
+      else if i > lastRequired { params.push(name + "?" + annText) }
+      else { params.push(name + annText) }
 
     }
     if f.has("ctorPrologue") { for x in f.ctorPrologue { prologue.push(x) } }
@@ -1280,7 +1452,12 @@ pub class Emitter {
       }
     }
     self.out = []
-    self.w("(" + params.join(", ") + ") \{")
+    var retText = ""
+    if self.convert && f.ret != nil && !async {
+      var rt = self.typeText(f.ret, false)
+      if rt != nil && rt != "any" && rt != "nil" { retText = ": " + rt }
+    }
+    self.w("(" + params.join(", ") + ")" + retText + " \{")
     if async {
       // the body runs in a fiber: js.async gives the promise of what it returns
       if len(prologue) > 0 { self.w(" " + prologue.join("; ") + ";") }
@@ -1537,6 +1714,7 @@ pub class Emitter {
   fn optionalChain(e: map, link: map): str {
     var call = link.k == "Call"
     var obj = call ? link.callee : link.e
+    if obj.k == "Index" { obj.beforeOptional = true }  // (xs[i]?.x: past the end is nil, as in JS)
     var o = self.expr(obj)
     var simple = simpleText(o)
     var t = simple ? o : self.temp()
@@ -1728,6 +1906,13 @@ pub class Emitter {
     var t = self.ty(e)
     if plainTruth(t) { return text }
     if (t.t == "list" || t.t == "map" || t.t == "inst" || t.t == "fn" || t.t == "obj") { return text }
+    if self.convert {  // JS's falsy "" and 0, said in fut
+      var opt = t.has("opt") || deepestOptional(e) != nil  // (a?.b.c is nil when a is)
+      if t.t == "str" { return opt ? "(" + text + " ?? \"\") != \"\"" : wrap(text) + " != \"\"" }
+      if t.t == "num" { return opt ? "(" + text + " ?? 0) != 0" : wrap(text) + " != 0" }
+      self.note(e.line, "truthiness: \"\" and 0 are true in fut")
+      return text
+    }
     return "js.truthy(" + text + ")"
   }
 
@@ -1835,7 +2020,8 @@ pub class Emitter {
       if i < len(e.exprs) {
         var x = e.exprs[i]
         var t = self.ty(x)
-        var text = t.t == "str" && !t.has("opt") ? self.expr(x) : "js.string(" + self.expr(x) + ")"
+        var text = t.t == "str" && !t.has("opt") ? self.expr(x) : self.convert && t.t != "inst" ? self.expr(x) : "js.string(" + self.expr(x) + ")"
+        if self.convert && t.t != "inst" && !((t.t == "str" || t.t == "num" || t.t == "bool") && !t.has("opt")) { self.note(x.line ?? e.line, "\{\}: fut writes nil, lists and maps unlike JS") }
         out.push("\{" + (simpleText(text) ? text : "(" + text + ")") + "\}")
       }
     }
@@ -1903,6 +2089,34 @@ pub class Emitter {
     self.fail(e.line, "unary " + op + " isn't supported", "ts-unsupported")
     return ""
   }
+  // convert mode: fut's own operator where it means what JS's does (else marked); nil: as run mode writes it
+  fn convertBinop(op: str, a: map, b: map, ta: map, tb: map, x: str, y: str, line: num): any {
+    var sx = isStr(ta) || isNum(ta) || ta.t == "bool"
+    var sy = isStr(tb) || isNum(tb) || tb.t == "bool"
+    if op == "+" {
+      if (isStr(ta) || isStr(tb)) && sx && sy { return {text: wrap(x) + " + " + wrap(y), plain: true} }
+      if isStr(ta) || isStr(tb) { self.note(line, "+: fut writes nil, lists and maps unlike JS") }
+      else if !(isNum(ta) && isNum(tb)) { self.note(line, "+: adds numbers, or joins when either is text") }
+      return {text: wrap(x) + " + " + wrap(y)}
+    }
+    if op == "-" || op == "*" || op == "/" || op == "**" { return {text: wrap(x) + " " + op + " " + wrap(y), plain: true} }
+    if op == "%" {
+      if !(isNum(ta) && nonNegative(a, ta)) { self.note(line, "%: fut's result takes the sign of the right side (JS: the left)") }
+      return {text: wrap(x) + " % " + wrap(y), plain: true}
+    }
+    if op == "===" || op == "!==" || op == "==" || op == "!=" {
+      var eq = op == "===" || op == "=="
+      var tq = a.k == "Unary" && a.op == "typeof" && b.k == "Str" ? [a, b.v] : b.k == "Unary" && b.op == "typeof" && a.k == "Str" ? [b, a.v] : nil
+      if tq != nil {
+        var v = self.expr(tq[0].e)
+        var name = tq[1]
+        if name == "undefined" { return {text: wrap(v) + (eq ? " == nil" : " != nil")} }
+        var fut = {"string": "string", "number": "number", "boolean": "bool", "function": "function"}
+        if fut.has(name) { return {text: "typeOf(" + v + ")" + (eq ? " == " : " != ") + quote(fut[name])} }
+      }
+    }
+    return nil
+  }
   // {text, plain: true when it is fut's own operator on proven types}
   fn binop(op: str, a: map, b: map, line: num): map {
     var ta = self.ty(a)
@@ -1910,6 +2124,10 @@ pub class Emitter {
     var x = self.expr(a)
     var y = self.expr(b)
     var num2 = isNum(ta) && isNum(tb)
+    if self.convert {
+      var r = self.convertBinop(op, a, b, ta, tb, x, y, line)
+      if r != nil { return r }
+    }
     if op == "+" {
       if num2 || (isStr(ta) && isStr(tb)) { return {text: wrap(x) + " + " + wrap(y), plain: true} }
       if isStr(ta) && isNum(tb) { return {text: wrap(x) + " + js.numberText(" + y + ")"} }
@@ -2027,6 +2245,10 @@ pub class Emitter {
     var t = self.ty(e.e)
     if e.optional { return "(" + recv + " == nil ? nil : js.get(" + recv + ", " + self.expr(e.index) + "))" }
     if (t.t == "list" || t.t == "str") && self.inBounds(e.e, e.index) { return recv + "[" + self.expr(e.index) + "]" }
+    if self.convert && (t.t == "list" || t.t == "str") && !e.has("beforeOptional") {
+      self.note(e.line, "[i] past the end throws in fut (JS: undefined)")
+      return recv + "[" + self.expr(e.index) + "]"
+    }
     if t.t == "list" || t.t == "str" { return "js.at0(" + recv + ", " + self.expr(e.index) + ")" }
     if (t.t == "map" || t.t == "obj") && isStr(self.ty(e.index)) { return recv + "[" + self.expr(e.index) + "]" }
     return "js.get(" + recv + ", " + self.expr(e.index) + ")"
@@ -2097,6 +2319,10 @@ pub class Emitter {
   fn methodCall(c: map, args: list, line: num): any {
     var name = c.name
     var t = self.ty(c.e)
+    if self.convert && !self.hasSpread(args) && !t.has("opt") {
+      var r = self.convertMethod(c, args, t)
+      if r != nil { return r }
+    }
     if t.t == "inst" {
       if (t.name == "Map" || t.name == "Set" || t.name == "Promise") { return nil }
       if self.getterOf(t.name, name) != nil { return self.expr(c.e) + ".get_" + fieldName(name) + "()(" + self.args(args) + ")" }
@@ -2142,6 +2368,60 @@ pub class Emitter {
     if name == "hasOwnProperty" { return "js.has(" + recv + withArgs + ")" }
     return nil
   }
+  // convert mode: a str or list method as fut's own, or std/strings', std/lists'; nil if there's none that means the same
+  fn convertMethod(c: map, args: list, t: map): any {
+    var name = c.name
+    var n = len(args)
+    if t.t == "str" {
+      var recv = wrap(self.expr(c.e))
+      var a = []
+      for x in args { a.push(self.expr(x)) }
+      if name == "trim" && n == 0 { return recv + ".trim()" }
+      if name == "includes" && n == 1 { return recv + ".has(" + a[0] + ")" }
+      if name == "indexOf" && n == 1 { return recv + ".find(" + a[0] + ")" }
+      if (name == "startsWith" || name == "endsWith") && n == 1 { self.stdUsed["strings"] = true return "strings." + name + "(" + recv + ", " + a[0] + ")" }
+      if (name == "toLowerCase" || name == "toUpperCase") && n == 0 { self.stdUsed["strings"] = true return "strings." + (name == "toLowerCase" ? "lower" : "upper") + "(" + recv + ")" }
+      if name == "repeat" && n == 1 { self.stdUsed["strings"] = true return "strings.repeat(" + recv + ", " + a[0] + ")" }
+      if (name == "padStart" || name == "padEnd") && (n == 1 || n == 2) { self.stdUsed["strings"] = true return "strings." + name + "(" + recv + ", " + a[0] + ", " + (n == 2 ? a[1] : "\" \"") + ")" }
+      if name == "replaceAll" && n == 2 && args[0].k == "Str" && isStr(self.ty(args[1])) { self.stdUsed["strings"] = true return "strings.replace(" + recv + ", " + a[0] + ", " + a[1] + ")" }
+      if name == "split" && n == 1 && args[0].k == "Str" && args[0].v != "" { return recv + ".split(" + a[0] + ")" }
+      if name == "slice" && n >= 1 && n <= 2 && nonNegative(args[0], self.ty(args[0])) && (n == 1 || nonNegative(args[1], self.ty(args[1]))) {
+        return n == 1 ? recv + "[" + a[0] + ":]" : recv + ".slice(" + a[0] + ", " + a[1] + ")"
+      }
+      return nil
+    }
+    if t.t == "list" {
+      if name == "join" && n <= 1 && t.has("el") && isStr(t.el) { return wrap(self.expr(c.e)) + ".join(" + (n == 1 ? self.expr(args[0]) : "\",\"") + ")" }
+      if (name == "includes" || name == "indexOf") && n == 1 { self.stdUsed["lists"] = true return "lists." + (name == "includes" ? "contains" : "indexOf") + "(" + self.expr(c.e) + ", " + self.expr(args[0]) + ")" }
+      // a callback that takes only the item (std/lists passes no index); filter, find, some, every: one that answers a bool
+      if n == 1 && args[0].k == "Fn" && len(args[0].params) <= 1 && !(args[0].has("async") && args[0].async) {
+        var f = args[0]
+        if t.has("el") { self.typeCallback(f, t.el) }
+        var to = {"map": "map", "filter": "filter", "find": "find", "some": "any", "every": "all"}
+        if to.has(name) && (name == "map" || self.answersBool(f)) {
+          self.stdUsed["lists"] = true
+          return "lists." + to[name] + "(" + self.expr(c.e) + ", " + self.expr(f) + ")"
+        }
+      }
+      return nil
+    }
+    return nil
+  }
+  // A callback given a list's items (xs.map(fn), ...): its first parameter, if TS gives it no type, is an item.
+  fn typeCallback(f: map, el: map) {
+    if len(f.params) == 0 { return }
+    var p = f.params[0]
+    if p.type != nil || p.has("inferred") || p.target.k != "Ident" { return }
+    p.inferred = el
+    p.target.binding.type = el
+  }
+  // Does every return of the function literal f give a bool?
+  fn answersBool(f: map): bool {
+    var ok = [true]
+    var em = self
+    walk(f.body, fn(n) { if typeOf(n) == "map" && n.has("k") && n.k == "Return" && (n.e == nil || em.ty(n.e).t != "bool") { ok[0] = false } }, true)
+    return ok[0]
+  }
   // Does any class of the project have a method of this name (then an untyped receiver might be one)?
   fn userMethod(name: str): bool {
     for k in self.proj.classes.keys() {
@@ -2168,6 +2448,24 @@ pub class Emitter {
   }
   fn globalCall(obj: str, name: str, args: list, line: num): any {
     var a = self.args(args)
+    if self.convert && !self.hasSpread(args) {
+      var n = len(args)
+      if obj == "Math" {
+        if name == "round" && n == 1 { return "floor(" + a + " + 0.5)" }
+        if name == "ceil" && n == 1 { return "-floor(-" + wrap(a) + ")" }
+        if name == "trunc" && n == 1 { return "int(" + a + ")" }
+        if (name == "abs" || name == "sign") && n == 1 { self.stdUsed["math"] = true return "math." + name + "(" + a + ")" }
+        if (name == "max" || name == "min") && n == 2 { self.stdUsed["math"] = true return "math." + name + "(" + a + ")" }
+        if (name == "max" || name == "min") && n > 2 { self.stdUsed["lists"] = true return "lists." + name + "([" + a + "])" }
+        if name == "pow" && n == 2 { return "(" + self.expr(args[0]) + " ** " + self.expr(args[1]) + ")" }
+      }
+      if obj == "JSON" && name == "stringify" && n == 1 { return "json(" + a + ")" }
+      if obj == "JSON" && name == "parse" && n == 1 { return "parseJson(" + a + ")" }
+      if obj == "console" && !self.keepLog && (name == "log" || name == "info" || name == "debug" || name == "error" || name == "warn") {
+        for x in args { var tx = self.ty(x) if !((isStr(tx) || isNum(tx) || tx.t == "bool")) { self.note(line, "print: fut writes nil, lists and maps unlike console.log") break } }
+        return "print(" + a + ")"
+      }
+    }
     if obj == "Math" {
       if mathFns.has(name) { return mathFns[name] + "(" + a + ")" }
       if name == "random" { return "random()" }
@@ -2211,6 +2509,16 @@ pub class Emitter {
   }
   fn globalFn(name: str, args: list, line: num): any {
     var a = self.args(args)
+    if self.convert && len(args) == 1 {
+      var tx = self.ty(args[0])
+      if name == "String" {
+        if isStr(tx) { return a }
+        if tx.t == "inst" { return "js.string(" + a + ")" }  // (its toString())
+        if !(isNum(tx) || tx.t == "bool") { self.note(line, "str(): fut writes nil, lists and maps unlike JS") }
+        return "str(" + a + ")"
+      }
+      if name == "Boolean" { return self.condOf(args[0], a) }
+    }
     if name == "String" { return "js.string(" + a + ")" }
     if name == "Number" { return "js.toNumber(" + a + ")" }
     if name == "Boolean" { return "js.truthy(" + a + ")" }
@@ -2364,6 +2672,9 @@ pub class Emitter {
       }
       if t.t == "num" && (name == "toFixed" || name == "toString") { return STR }
       if t.t == "list" {
+        var cb = len(e.args) > 0 && e.args[0].k == "Fn" ? e.args[0] : nil
+        if cb != nil && t.has("el") { self.typeCallback(cb, t.el) }
+        if name == "map" && cb != nil && cb.body.has("expr") { return listOf(self.ty(cb.body.body[0].e)) }
         if name == "map" || name == "flatMap" { return listOf(ANY) }
         if name == "filter" || name == "slice" || name == "concat" || name == "reverse" || name == "sort" || name == "splice" || name == "fill" { return listOf(t.has("el") ? t.el : ANY) }
         if name == "join" { return STR }
@@ -2725,8 +3036,36 @@ var listMethods = {"push": "push", "pop": "pop", "shift": "shift", "unshift": "u
   "keys": "keys", "values": "values"}
 
 // The fut text of one module (tree, at path in proj).
-pub fn emit(proj: Project, mod: Module, file: str): str {
-  return Emitter(proj, mod, file).module(mod.tree)
+pub fn emit(proj: Project, mod: Module, file: str, convert?: bool, keepLog?: bool): str {
+  var em = Emitter(proj, mod, file)
+  em.convert = convert == true
+  em.keepLog = keepLog == true
+  var text = em.module(mod.tree)
+  return em.convert ? annotate(text, mod.tree.comments ?? [], em.notes) : text
+}
+
+// convert mode: the source's comments, each on its line (/* */ and /** */ as // lines), and the // js: markers.
+fn annotate(text: str, comments: list, notes: map): str {
+  var lines = text.split("\n")
+  fn put(i: num, c: str) {
+    while len(lines) <= i { lines.push("") }
+    lines[i] = lines[i].trim() == "" ? c : lines[i] + "  " + c
+  }
+  for c in comments {
+    if !c.block { put(c.line - 1, c.text) continue }
+    var parts = c.text.split("\n")
+    for j in 0..len(parts) {
+      var t = parts[j].trim()
+      if strings.startsWith(t, "/**") { t = t.slice(3, t.len()) } else if strings.startsWith(t, "/*") { t = t.slice(2, t.len()) }
+      if strings.endsWith(t, "*/") { t = t.slice(0, t.len() - 2) }
+      t = t.trim()
+      if strings.startsWith(t, "* ") { t = t.slice(2, t.len()) } else if t == "*" { t = "" }
+      if t == "" && (j == 0 || j == len(parts) - 1) { continue }
+      put(c.line - 1 + j, "// " + t)
+    }
+  }
+  for k in notes.keys() { put(k - 1, "// js: " + notes[k].join("; ")) }
+  return lines.join("\n")
 }
 
 // Is name used in body[0..i)?
