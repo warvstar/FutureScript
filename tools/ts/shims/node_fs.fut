@@ -1,8 +1,7 @@
 // node:fs (the Sync functions) for translated TypeScript: `import { readFileSync } from "node:fs"` becomes this
 // module. Node's behavior over fut's file builtins (readFile, writeFile, appendFile, fileInfo, makeDir, removeFile,
 // realPath, listDir), with Node's errors: a SystemError with code ENOENT and the rest, and Node's message.
-// A Buffer is fut's u8s. Writing bytes that aren't UTF-8 text isn't supported (fut has no str of raw bytes from
-// u8s yet); reading them is.
+// A Buffer is fut's u8s; its bytes are written as they are.
 
 import "std/js"
 import "./node_path.fut" as path
@@ -30,9 +29,8 @@ fn encodingOf(opts: any): any {
   if js.typeof(opts) == "object" && opts != nil { return opts["encoding"] }
   return nil
 }
-fn text(data: any): str {
-  if js.typeof(data) == "string" { return data }
-  if typeOf(data) == "u8s" { return js.bufferText(data, "utf8") }
+fn text(data: any): any {  // a str, or a u8s (its bytes)
+  if js.typeof(data) == "string" || typeOf(data) == "u8s" { return data }
   return js.string(data)
 }
 fn chmod(p: str, mode: any) {

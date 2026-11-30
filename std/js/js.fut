@@ -78,7 +78,7 @@ pub fn typeof(x: any): str ! {
 // JS x.length: len() of a str or list, else x's length field.
 pub fn length(x: any): any {
   var t = typeOf(x)
-  if t == "string" || t == "list" { return len(x) }
+  if t == "string" || t == "list" || t == "u8s" { return len(x) }
   return x.length
 }
 
@@ -90,6 +90,7 @@ pub fn string(x: any): str {
   if t == "nil" { return "undefined" }
   if t == "bool" { return x ? "true" : "false" }
   if t == "list" { return join(x, ",") }
+  if t == "u8s" { return bufferText(x, "utf8") }  // (a Buffer's: its text; a Uint8Array would be "1,2,3")
   if t == "instance" {
     try { return x.toString() } catch e { return "[object Object]" }
   }
@@ -1846,8 +1847,8 @@ pub fn fetch_(input: any, init?: any): Promise {
   var hs = Headers(o["headers"])
   if body != nil && typeOf(body) != "string" {
     if isa(body, URLSearchParams) { if !hs.has("content-type") { hs.set("content-type", "application/x-www-form-urlencoded;charset=UTF-8") } body = body.toString() }
-    else if typeOf(body) == "list" { body = bytesText(body) }
-    else if typeOf(body) == "u8s" { body = bytesText(body.toList()) }
+    else if typeOf(body) == "list" { body = u8s(body) }
+    else if typeOf(body) == "u8s" { }  // (fetch sends a u8s's bytes as they are)
     else { body = string(body) }
   } else if typeOf(body) == "string" && !hs.has("content-type") { hs.set("content-type", "text/plain;charset=UTF-8") }
   var secs = 300
@@ -1919,7 +1920,7 @@ pub class Response {
   var data: any = nil
   fn init(body?: any, init?: any) {
     var o = typeOf(init) == "map" ? init : {}
-    self.data = body == nil ? "" : typeOf(body) == "string" ? body : typeOf(body) == "list" ? bytesText(body) : string(body)
+    self.data = body == nil ? "" : typeOf(body) == "string" ? body : typeOf(body) == "list" ? u8s(body).text() : typeOf(body) == "u8s" ? body.text() : string(body)
     self.status = o["status"] ?? 200
     self.statusText = o["statusText"] ?? ""
     self.ok = self.status >= 200 && self.status < 300
@@ -1941,13 +1942,11 @@ pub class Response {
     if t == nil { return promiseReject(TypeError("Body is unusable: Body has already been read")) }
     try { return promiseResolve(parse(t)) } catch e { return promiseReject(caught(e)) }
   }
-  // The body's bytes, as a list of numbers (what new Uint8Array(...) of it holds).
+  // The body's bytes, a u8s (a Uint8Array, and what new Uint8Array(...) of an ArrayBuffer holds).
   fn arrayBuffer(): Promise {
     var t = self.take()
     if t == nil { return promiseReject(TypeError("Body is unusable: Body has already been read")) }
-    var out = []
-    for i in 0..t.len() { out.push(t.byte(i)) }
-    return promiseResolve(out)
+    return promiseResolve(u8s(t))
   }
   fn bytes(): Promise { return self.arrayBuffer() }
   fn clone(): Response {
@@ -2379,7 +2378,7 @@ pub fn seq(...xs): any ! { return len(xs) == 0 ? nil : xs[len(xs) - 1] }
 pub fn Uint8Array(x?: any): any {
   if x == nil { return u8s(0) }
   if typeOf(x) == "number" { return u8s(x) }
-  if typeOf(x) == "u8s" { return u8s(x.toList()) }
+  if typeOf(x) == "u8s" { return u8s(x) }
   return u8s(iter(x))
 }
 pub fn isBytes(x: any): bool ! { return typeOf(x) == "u8s" }
@@ -2475,7 +2474,8 @@ pub class Process {
   var stdin: any = nil
   var stdout: any = nil
   var stderr: any = nil
-  var pidAt: any = nil
+  var signals: map = {}   // "SIGINT" -> its listeners
+  var waiting: any = nil  // the background waitSignal for them
   fn init() {
     self.argv = ["fut", "", ...args()]
     self.stdin = Readable()
@@ -2489,9 +2489,49 @@ pub class Process {
     self.stderr.flush()
     exit(code ?? self.exitCode ?? 0)
   }
-  fn on(ev: str, f: fn): any { return self }  // signals: fut has none to catch
-  fn once(ev: str, f: fn): any { return self }
-  fn off(ev: str, f: fn): any { return self }
+  // process.on("SIGINT", f): fut's waitSignal in the background (it doesn't keep the program running, as in Node).
+  // A signal with no listener left ends the program as it would have. Other events ("exit", ...) aren't sent.
+  fn on(ev: str, f: fn): any {
+    if ev.slice(0, 3) != "SIG" { return self }
+    if !self.signals.has(ev) { self.signals[ev] = [] }
+    self.signals[ev].push(f)
+    self.listen()
+    return self
+  }
+  fn once(ev: str, f: fn): any {
+    var me = self
+    var g = [nil]  // (a closure copies what it captures: the list is shared)
+    g[0] = fn(...a) { me.off(ev, g[0]) fcall(f, ...a) }
+    return self.on(ev, g[0])
+  }
+  fn off(ev: str, f: any): any {
+    if self.signals.has(ev) { self.signals[ev] = filter(self.signals[ev], fn(x) { return x != f }) }
+    return self
+  }
+  fn removeListener(ev: str, f: any): any { return self.off(ev, f) }
+  fn removeAllListeners(ev?: any): any {
+    if ev == nil { self.signals = {} } else if self.signals.has(ev) { self.signals[ev] = [] }
+    return self
+  }
+  fn listen() {
+    if self.waiting != nil { backgroundDrop(self.waiting.task) self.waiting = nil }
+    var names = self.signals.keys()
+    if len(names) == 0 { return }
+    var me = self
+    self.waiting = backgroundCall(spawn waitSignal(names), fn(name) {
+      me.waiting = nil
+      if name == nil { return }
+      var fs = me.signals[name] ?? []
+      if len(fs) == 0 {
+        me.stdout.flush()
+        me.stderr.flush()
+        exit(128 + (name == "SIGINT" ? 2 : name == "SIGTERM" ? 15 : name == "SIGHUP" ? 1 : 0))
+      }
+      for f in fs.slice(0, len(fs)) { fcall(f, name) }
+      me.listen()
+    })
+    self.waiting.refed = false
+  }
   fn envMap(): map {  // process.env as a value (every variable; env(name) reads one)
     var r = exec(["/usr/bin/env"])
     var m = {}
@@ -2501,17 +2541,16 @@ pub class Process {
     }
     return m
   }
-  fn pid(): num {
-    if self.pidAt == nil { self.pidAt = parseNum(exec(["/bin/sh", "-c", "echo $PPID"]).out.trim()) }
-    return self.pidAt
-  }
+  fn pid(): num { return processId() }
   fn ppid(): num { return parseNum(exec(["/bin/ps", "-o", "ppid=", "-p", str(self.pid())]).out.trim()) }
   fn execPath(): str { return exec(["/bin/ps", "-o", "comm=", "-p", str(self.pid())]).out.trim() }
   fn getuid(): num { return parseNum(exec(["/usr/bin/id", "-u"]).out.trim()) }
   fn kill(pid: num, sig?: any): bool {
-    var s = sig == nil ? "TERM" : typeOf(sig) == "number" ? str(sig) : strings.replace(string(sig), "SIG", "")
-    var r = exec(["/bin/kill", "-" + s, str(pid)])
-    if r.code != 0 { throw Error("kill ESRCH") }
+    if !killProcess(pid, sig ?? "SIGTERM") {
+      var e = Error("kill ESRCH")
+      e.name = "Error"
+      throw e
+    }
     return true
   }
   fn hrtime(): list { var t = clock() return [floor(t), floor((t - floor(t)) * 1e9)] }
@@ -2626,34 +2665,58 @@ var B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
 // Buffer.from(text, encoding) (utf8, base64, base64url, hex, latin1) or Buffer.from(bytes | list).
 pub fn bufferFrom(x: any, enc?: any): any {
-  if typeOf(x) == "string" { return u8s(textBytes(x, enc ?? "utf8")) }
+  if typeOf(x) == "string" { var e = enc ?? "utf8" return e == "utf8" || e == "utf-8" ? u8s(x) : u8s(textBytes(x, e)) }
   return Uint8Array(x)
 }
 // Buffer.concat(list): one buffer of them all (a chunk may be text: its UTF-8).
 pub fn bufferConcat(xs: list, n?: num): any {
-  var out = []
-  for x in xs { for b in typeOf(x) == "string" ? textBytes(x, "utf8") : x.toList() { out.push(b) } }
-  if n != nil && n < len(out) { out = out.slice(0, n) }
-  return u8s(out)
+  var parts = []
+  for x in xs { parts.push(typeOf(x) == "string" ? x : typeOf(x) == "u8s" ? x.text() : u8s(x).text()) }
+  var b = u8s(parts.join(""))
+  return n != nil && n < len(b) ? b.slice(0, n) : b
 }
 pub fn bufferAlloc(n: num): any { return u8s(n) }
-pub fn bufferByteLength(x: any, enc?: any): num { return typeOf(x) == "string" ? len(textBytes(x, enc ?? "utf8")) : len(x) }
+pub fn bufferByteLength(x: any, enc?: any): num {
+  if typeOf(x) != "string" { return len(x) }
+  var e = enc ?? "utf8"
+  return e == "utf8" || e == "utf-8" ? x.len() : len(textBytes(x, e))
+}
 // buf.toString(encoding)
 pub fn bufferText(b: any, enc?: any): str {
   var e = enc ?? "utf8"
-  var l = b.toList()
-  if e == "utf8" || e == "utf-8" { return bytesText(l) }
+  if typeOf(b) != "u8s" { b = u8s(b) }
+  if e == "utf8" || e == "utf-8" { return utf8(b) ? b.text() : bytesText(b.toList()) }
   if e == "hex" {
     var out = []
-    for x in l { out.push("0123456789abcdef"[x >> 4] + "0123456789abcdef"[x & 15]) }
+    for x in b { out.push("0123456789abcdef"[x >> 4] + "0123456789abcdef"[x & 15]) }
     return out.join("")
   }
-  if e == "base64" || e == "base64url" { return base64(l, e == "base64url") }
-  if e == "latin1" || e == "binary" || e == "ascii" { var out = [] for x in l { out.push(char(e == "ascii" ? x & 127 : x)) } return out.join("") }
+  if e == "base64" || e == "base64url" { return base64(b, e == "base64url") }
+  if e == "latin1" || e == "binary" || e == "ascii" { var out = [] for x in b { out.push(char(e == "ascii" ? x & 127 : x)) } return out.join("") }
   throw TypeError("Unknown encoding: " + string(e))
 }
+// Are these bytes UTF-8 as it should be (so they're the text as they are; else a bad sequence reads as U+FFFD)?
+fn utf8(b: any): bool {
+  var i = 0
+  var n = len(b)
+  while i < n {
+    var c = b[i]
+    if c < 0x80 { i += 1 continue }
+    var k = c >= 0xC2 && c < 0xE0 ? 1 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xF0 && c < 0xF5 ? 3 : 0
+    if k == 0 || i + k >= n { return false }
+    var cp = k == 1 ? c & 0x1F : k == 2 ? c & 0x0F : c & 0x07
+    for j in 1..k + 1 {
+      var d = b[i + j]
+      if d < 0x80 || d > 0xBF { return false }
+      cp = cp * 64 + (d & 0x3F)
+    }
+    if (k == 2 && cp < 0x800) || (k == 3 && (cp < 0x10000 || cp > 0x10FFFF)) || (cp >= 0xD800 && cp < 0xE000) { return false }
+    i += k + 1
+  }
+  return true
+}
 fn textBytes(s: str, enc: any): list {
-  if enc == "utf8" || enc == "utf-8" { var out = [] for i in 0..s.len() { out.push(s.byte(i)) } return out }
+  if enc == "utf8" || enc == "utf-8" { return u8s(s).toList() }
   if enc == "hex" {
     var out = []
     var i = 0
@@ -2669,7 +2732,7 @@ fn textBytes(s: str, enc: any): list {
   if enc == "latin1" || enc == "binary" || enc == "ascii" { var out = [] for c in chars(s) { out.push(charCodeAt(c, 0) & 255) } return out }
   throw TypeError("Unknown encoding: " + string(enc))
 }
-fn base64(l: list, url: bool): str {
+fn base64(l: any, url: bool): str {  // (l: a list or a u8s)
   var out = []
   var i = 0
   var n = len(l)

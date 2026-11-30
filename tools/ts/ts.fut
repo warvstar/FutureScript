@@ -198,8 +198,10 @@ fn main() {
       var fut = out + "/" + name.slice(0, name.len() - 3) + ".fut"
       if cmd == "show" { print(readFile(fut)) return }
       var r = run(fut)
-      if r.out != "" { exec(["printf", "%s", r.out]) }
-      if r.err != "" { print(r.err) }
+      var o = r.out
+      if o != "" { print(o.len() > 0 && o.byte(o.len() - 1) == 10 ? o.slice(0, o.len() - 1) : o) }
+      if r.err != "" { printErr(r.err.byte(r.err.len() - 1) == 10 ? r.err.slice(0, r.err.len() - 1) : r.err) }
+      if r.code != 0 { exit(r.code) }
     } else { usage() }
   } catch e {
     print(e)

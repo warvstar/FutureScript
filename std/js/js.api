@@ -1,4 +1,4 @@
-// The public interface of package js 0.2.0 (js.fut), written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of package js 0.3.0 (js.fut), written by `fut api`. `fut test` fails while it is out of date.
 
 pub class AbortController {
   var signal: any = nil
@@ -397,11 +397,12 @@ pub fn pow(x: num, y: num): num !
 pub class Process {
   var argv: list = []
   var exitCode: any = nil
-  var pidAt: any = nil
   var platform: str = "darwin"
+  var signals: map = {}
   var stderr: any = nil
   var stdin: any = nil
   var stdout: any = nil
+  var waiting: any = nil
   fn cwd(): str
   fn envMap(): map
   fn execPath(): str
@@ -411,11 +412,16 @@ pub class Process {
   fn hrtime(): list
   fn init()
   fn kill(pid: num, sig?: any): bool
-  fn off(ev: str, f: fn): any
+  fn listen()
+  fn off(ev: str, f: any): any
+  // process.on("SIGINT", f): fut's waitSignal in the background (it doesn't keep the program running, as in Node).
+  // A signal with no listener left ends the program as it would have. Other events ("exit", ...) aren't sent.
   fn on(ev: str, f: fn): any
   fn once(ev: str, f: fn): any
   fn pid(): num
   fn ppid(): num
+  fn removeAllListeners(ev?: any): any
+  fn removeListener(ev: str, f: any): any
   fn uptime(): num
 }
 
@@ -540,7 +546,7 @@ pub class Response {
   var statusText: str = ""
   var type: str = "default"
   var url: str = ""
-  // The body's bytes, as a list of numbers (what new Uint8Array(...) of it holds).
+  // The body's bytes, a u8s (a Uint8Array, and what new Uint8Array(...) of an ArrayBuffer holds).
   fn arrayBuffer(): Promise
   fn bytes(): Promise
   fn clone(): Response
