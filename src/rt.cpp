@@ -288,6 +288,16 @@ static std::string numberText(double d) {
   return out + digits;
 }
 
+// A finite number as JSON and JavaScript write it: the shortest digits that read back as d (as numberText), with
+// 1e+21 for an exponent and 0 for -0.
+std::string jsonNumber(double d) {
+  if (d == 0) return "0";
+  std::string t = numberText(d);
+  size_t e = t.find('e');
+  if (e != std::string::npos && e + 1 < t.size() && t[e + 1] != '-') t.insert(e + 1, 1, '+');
+  return t;
+}
+
 static bool bareKey(std::string_view s) {
   auto letter = [](char c) { return ((c | 32) >= 'a' && (c | 32) <= 'z') || c == '_'; };
   if (s.empty() || !letter(s.front())) return false;
@@ -599,6 +609,18 @@ void isolateMark(void (*mark)(V)) {
 }
 static V rt_geti(V a, V i);
 static V rt_seti(V a, V i, V v);
+void* boundCode;
+// o.m as a value: a closure over [o, m] whose function takes what m does (less self) and runs boundCode, which calls
+// m's code with o as self. A new one each time (m's parameters may change on a reload).
+static V boundMethod(V o, Fn* m) {
+  Fn* b = make<Fn>();
+  volatile V keep = box(b);
+  (void)keep;
+  b->code = boundCode, setShape(b, shapeOf(m)), b->name = m->name;
+  Clo* c = make<Clo>(2 * 8);
+  c->fn = b, c->n = 2, c->env()[0] = o, c->env()[1] = box(m);
+  return box(c);
+}
 static V rt_getf(V o, uint64_t s, IC* ic) {
   if (is(o, K::Map)) return rt_geti(o, mapKey(s));
   if (is(o, K::Inst)) {
@@ -608,9 +630,12 @@ static V rt_getf(V o, uint64_t s, IC* ic) {
       return in->slots[i];
     }
     if (const V* d = in->cls->declared((int)s)) return *d;  // never assigned (or declared since it was made): the default
+    if (Fn* m = in->cls->find((int)s); m && (int)s != invariantSym()) return boundMethod(o, m);  // a method, as a value
     if (in->cls->closed()) ERR("@no-field %s has no field '%s'", symName(in->cls->name).c_str(), symName(s).c_str());
   }
   if (is(o, K::Buf)) return vecField(o, s);
+  if (isObj(o) && !is(o, K::Inst))
+    if (Fn* m = builtin(obj(o)->kind, s)) return boundMethod(o, m);  // xs.push as a value
   std::string hint = is(o, K::List) || is(o, K::Str) ? memberHint(obj(o)->kind, symName(s), false, is(o, K::List) ? "l" : "s") : "";
   ERR("@no-field %s has no field '%s'%s", typeName(o), symName(s).c_str(), hint.c_str());
 }
@@ -776,6 +801,38 @@ std::string memberHint(K k, const std::string& name, bool call, const std::strin
   }
   return "";
 }
+// A call whose arguments f doesn't take as they are: it leaves some of f's optional parameters out, or f collects
+// the rest in a list (...xs). The window holds `have` values (with the receiver or closure); f takes f->arity (its
+// last the list, if it has one). Natively they go to vm->padBuf, and the code returned (a padStub) loads them, then
+// jumps to f's code (vm->padTo). In wasm the callee's parameters are its caller's window (the callers of rt_prep pass
+// the first four from there too): they are written in place.
+[[noreturn]] static void arityError(Fn* f, int n, int self) {
+  int most = f->arity - self - f->rest, least = most - f->opt;
+  if (f->rest) ERR("@arity %s expects at least %d argument%s, got %d", symName(f->name).c_str(), least, least == 1 ? "" : "s", n);
+  if (f->opt) ERR("@arity %s expects %d to %d arguments, got %d", symName(f->name).c_str(), least, most, n);
+  ERR("@arity %s expects %d arguments, got %d", symName(f->name).c_str(), most, n);
+}
+static void* padded(Fn* f, V* w, int have) {
+  if (!f->rest && have >= f->arity) return f->code;
+  int named = f->arity - f->rest;
+  V rest = NIL;
+  if (f->rest) {
+    List* l = make<List>();
+    if (have > named) l->v().assign(w + named, w + have);
+    rest = box(l), have = std::min(have, named);
+  }
+#if __wasm__
+  for (int i = have; i < named; i++) w[i] = NIL;
+  if (f->rest) w[named] = rest;
+  return f->code;
+#else
+  for (int i = 0; i < have; i++) vm->padBuf[i] = w[i];
+  for (int i = have; i < named; i++) vm->padBuf[i] = NIL;
+  if (f->rest) vm->padBuf[named] = rest;
+  vm->padTo = f->code;
+  return padStub(f->arity);
+#endif
+}
 static void* rt_prep(V* w, uint64_t n, uint64_t sym, V sup, IC* ic) {
   V r = w[0];
   Fn* f = nullptr;
@@ -799,16 +856,16 @@ static void* rt_prep(V* w, uint64_t n, uint64_t sym, V sup, IC* ic) {
       std::string hint = is(r, K::List) || is(r, K::Str) ? memberHint(obj(r)->kind, method, true, is(r, K::List) ? "l" : "s") : "";
       ERR("@no-method %s has no method '%s'%s", typeName(r), method.c_str(), hint.c_str());
     }
-    if (ic && is(r, K::Inst) && f->arity == (int)n + 1) icFill(ic, {header(obj(r)), (uint64_t)f->code});
+    if (ic && is(r, K::Inst) && f->arity == (int)n + 1 && !f->rest) icFill(ic, {header(obj(r)), (uint64_t)f->code});
   } else if (is(r, K::Fn)) {
     f = as<Fn>(r);
     if (f->op) return effPrep(f, w, n);  // an effect's operation: a handler, the builtin, or an error
-    if (f->arity != (int)n) {
+    if (!arityFits(f, (int)n)) {
       if (traceOn) traceCalled(f->name);
-      ERR("@arity %s expects %d arguments, got %d", symName(f->name).c_str(), f->arity, (int)n);
+      arityError(f, (int)n, 0);
     }
     memmove(w, w + 1, n * 8);
-    return f->code;
+    return padded(f, w, (int)n);
   } else if (is(r, K::Clo)) f = as<Clo>(r)->fn;
   else if (is(r, K::Class)) {
     Class* c = as<Class>(r);
@@ -837,12 +894,25 @@ static void* rt_prep(V* w, uint64_t n, uint64_t sym, V sup, IC* ic) {
       if (ctor) *ctor = {r, (uint64_t)identCode};
       return identCode;
     }
-    if (f->arity != (int)n + 1) ERR("@arity %s expects %d arguments, got %d", symName(f->name).c_str(), f->arity - 1, (int)n);
-    if (ctor) *ctor = {r, (uint64_t)f->code};  // the site allocates inline from now on (until the next reload)
-    return f->code;
+    if (!arityFits(f, (int)n + 1)) arityError(f, (int)n, 1);
+    if (ctor && f->arity == (int)n + 1 && !f->rest) *ctor = {r, (uint64_t)f->code};  // the site allocates inline from now on (until the next reload)
+    return padded(f, w, (int)n + 1);
   } else ERR("@not-callable cannot call %s", typeName(r));
-  if (f->arity != (int)n + 1) ERR("@arity %s expects %d arguments, got %d", symName(f->name).c_str(), f->arity - 1, (int)n);
-  return f->code;
+  if (!arityFits(f, (int)n + 1)) arityError(f, (int)n, 1);
+  return padded(f, w, (int)n + 1);
+}
+// f(...xs), o.m(a, ...xs), C(...xs): the arguments, gathered in a list, go to the window rt_prep reads (sym: 0, or
+// the method's), then to the callee. (A C++ frame between: a fiber may still yield in it, as in an effect handler.)
+static V n_spreadCall(V target, V sym, V args) {
+  const std::vector<V>& v = as<List>(args)->v();
+  if (v.size() > 64) ERR("@limit a call passes at most 64 arguments, got %zu", v.size());
+  V w[72] = {};  // (room for the receiver, 64 arguments and what padded writes past them)
+  w[0] = target;
+  std::copy(v.begin(), v.end(), w + 1);
+  volatile V keep = args;
+  (void)keep;
+  void* code = rt_prep(w, v.size(), (uint64_t)num(sym), 0, nullptr);
+  return vmEnter(code, w);
 }
 // n - i pushes of v onto l, an untyped list (the optimizing tier's loop that only pushes: Passes::fillLoops)
 static V rt_fill(V l, V v, int64_t i, int64_t n) {
@@ -997,6 +1067,7 @@ u32* ffiThunk(void* fn, const std::string& sig, char ret, int sym, const std::st
 }
 static void rt_poll() {
   // (atomic: another thread sets bits, the ticker for one)
+  if (isolateCancelled()) __atomic_store_n(&vm->poll, 0, __ATOMIC_RELAXED), ERR("@cancelled cancelled: this isolate's task was cancelled (t.cancel())");
   if (isolateStopped()) __atomic_store_n(&vm->poll, 0, __ATOMIC_RELAXED), ERR("@isolate stopped: the isolate that started this one ended with an error");
   u32 bits = __atomic_load_n(&vm->poll, __ATOMIC_RELAXED);
   if (bits & ~(8u | 128u)) __atomic_fetch_add(&pollEpoch, 1u, __ATOMIC_RELAXED);  // code may run here (see fut.h)
@@ -1036,6 +1107,16 @@ static V rt_printArgs(V* w, uint64_t n) {
   return box(newStr(out));
 }
 V binopValue(V a, V b, int op) { return rt_binop(a, b, op); }
+// [a, ...xs, b] and f(a, ...xs, b) gather their values in a list: one value, or all of a list's (compile.cpp exprList)
+static V n_spreadAdd(V l, V v, V all) {
+  std::vector<V>& out = as<List>(l)->v();
+  if (all == FALSE_) return out.push_back(v), l;
+  if (!is(v, K::List)) ERR("@type ... spreads a list, got %s", typeName(v));
+  std::vector<V> in = as<List>(v)->v();  // (a copy: v may be l)
+  out.insert(out.end(), in.begin(), in.end());
+  return l;
+}
+static V n_spreadPrint(V l) { return rt_printArgs(as<List>(l)->v().data(), as<List>(l)->v().size()); }
 static V n_str(V v) { return is(v, K::Str) ? v : box(newStr(toStr(v))); }
 static V n_len(V v) {
   if (is(v, K::Str)) return box((double)as<Str>(v)->len);
@@ -1420,6 +1501,11 @@ std::string_view strViewArg(V v, const char* fn, const char* what) {
   if (!is(v, K::Str)) ERR("@argument %s(): %s must be a string, got %s", fn, what, typeName(v));
   return as<Str>(v)->sv();
 }
+std::string_view bytesViewArg(V v, const char* fn, const char* what) {  // a str's bytes, or a u8s's
+  if (is(v, K::Buf) && as<Buf>(v)->et == 'b') return {(const char*)bufBytes(v), bufLength(v)};
+  if (!is(v, K::Str)) ERR("@argument %s(): %s must be a string or a u8s, got %s", fn, what, typeName(v));
+  return as<Str>(v)->sv();
+}
 double numArg(V v, const char* fn, const char* what) {
   if (!isNum(v) || num(v) <= 0) ERR("@argument %s(): %s must be a positive number", fn, what);
   return num(v);
@@ -1432,7 +1518,7 @@ FetchRequest fetchRequest(V v, const char* fn) {
     std::string_view key = strViewArg(k, fn, "an option name");
     if (key == "url") r.url = strViewArg(x, fn, "url");
     else if (key == "method") r.method = strViewArg(x, fn, "method");
-    else if (key == "body") r.body = strViewArg(x, fn, "body");
+    else if (key == "body") r.body = bytesViewArg(x, fn, "body");
     else if (key == "timeout") r.timeout = numArg(x, fn, "timeout");
     else if (key == "idleTimeout") r.idleTimeout = numArg(x, fn, "idleTimeout");
     else if (key == "headers") {
@@ -1443,6 +1529,27 @@ FetchRequest fetchRequest(V v, const char* fn) {
   }
   if (r.url.empty()) ERR("@argument %s(): no url", fn);
   return r;
+}
+std::vector<std::string> programArgs;
+static V strList(const std::vector<std::string>& ss) {
+  List* l = make<List>();
+  volatile V keep = box(l);
+  (void)keep;
+  for (auto& s : ss) l->v().push_back(box(newStr(s)));
+  return box(l);
+}
+static V n_args() { return strList(programArgs); }  // the command line after the program's file
+static V n_listDir(V path) {  // a directory's entries, sorted; nil if it isn't one
+  std::vector<std::string> names;
+  return listDir(std::string(svArg(path, "listDir()")), names) ? strList(names) : NIL;
+}
+static V n_arity(V f) {  // [least, most]: how many arguments f takes (optional parameters make them differ; ...rest: most is nil)
+  Fn* fn = is(f, K::Clo) ? as<Clo>(f)->fn : is(f, K::Fn) ? as<Fn>(f) : nullptr;
+  if (!fn) ERR("@argument arity() expects a function, got %s", typeName(f));
+  int most = fn->arity - is(f, K::Clo) - fn->rest;
+  List* l = make<List>();
+  l->v().push_back(box((double)(most - fn->opt))), l->v().push_back(fn->rest ? NIL : box((double)most));
+  return box(l);
 }
 static V n_time() {  // seconds since 1970
   timespec t;
@@ -1564,6 +1671,7 @@ void rtInit() {
   native<n_slice>("slice@"), native<n_pow>("pow@");
   native<n_floor>("floor"), native<n_sqrt>("sqrt"), native<newFiber>("fiber");
   native<n_time>("time"), native<n_json>("json"), native<n_parseJson>("parseJson");
+  native<n_args>("args"), native<n_listDir>("listDir"); native<n_arity>("arity"), native<n_spreadCall>("call@spread"), native<n_spreadAdd>("spread@add"), native<n_spreadPrint>("spread@print");
   method<+[](V f) { return fiberResume(f, NIL); }>(K::Fiber, S_resume), method<fiberResume>(K::Fiber, S_send);
   method<+[](V f) { return boxb(as<Fiber>(f)->state == FIB_DONE); }>(K::Fiber, S_done);
   method<l_push>(K::List, S_push), method<l_pop>(K::List, S_pop), method<n_len>(K::List, S_len);
@@ -1589,9 +1697,12 @@ void rtInit() {
   native<+[](V v) { return box(newStr(typeName(v))); }>("typeOf");  // "number", "string", "list", "map", "function", "js value", ...
   // match: is@(value, variant class) tests an arm; match@fail(value, enum) is reached when no arm takes the value
   native<+[](V v, V c) { return boxb(is(v, K::Inst) && is(c, K::Class) && as<Inst>(v)->cls->name == as<Class>(c)->name); }>("is@");
-  native<+[](V v, V c) {  // by name, as match does: an instance made before a reload is still one
+  native<+[](V v, V c) {  // C or a subclass of it, by name as match does: an instance made before a reload is still one
     if (!is(c, K::Class)) ERR("@argument isa(v, C) expects a class as C, got %s", typeName(c));
-    return boxb(is(v, K::Inst) && as<Inst>(v)->cls->name == as<Class>(c)->name);
+    if (is(v, K::Inst))
+      for (Class* k = as<Inst>(v)->cls; k; k = k->super)
+        if (k->name == as<Class>(c)->name) return TRUE_;
+    return FALSE_;
   }>("isa");
   native<+[](V v, V e) {
     ERR("@match match on %s got %s, which is not one of its variants", symName(as<Class>(e)->name).c_str(), toStr(v, true).c_str());

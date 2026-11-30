@@ -26,7 +26,7 @@ NOT_NATIVE_RUN = COMPILER | {"main", "lsp"}  # what build/fut-run leaves out (sr
 NOT_RUN = COMPILER | {"interp"}  # what fut-run.wasm leaves out (client.cpp stands in for it): it neither compiles nor interprets
 # too slow interpreted for every run (over 2 s each, ui_test and lists_test over 14): FUT_INTERP=1 runs them
 THREAD_SPECS = {"buffers.fut", "codes_isolates.fut", "frozen.fut", "isolates.fut", "shared.fut", "parallel.fut"}  # (they start isolates)
-INTERP_SLOW = {"ui_test.fut", "lists_test.fut", "strings_test.fut", "clashes.fut", "gc.fut", "codes.fut", "gpu_fns.fut", "syntax2.fut", "measure.fut"}
+INTERP_SLOW = {"ui_test.fut", "lists_test.fut", "strings_test.fut", "js_test.fut", "clashes.fut", "gc.fut", "codes.fut", "gpu_fns.fut", "syntax2.fut", "measure.fut"}
 NATIVE_SPECS = {"gpu_test.fut", "gpu_particles.fut", "gpu_shader.fut", "ui_native.fut"}  # specs only the native build runs (std/gpu: Dawn, as a C library; ui_native: std/ui's DOM stubs)
 GPU_SPECS = {"gpu_test.fut", "gpu_particles.fut", "gpu_shader.fut"}  # these need build/libfutgpu.dylib (python3 build.py gpu)
 WASM_SPECS = {"hello_ui.fut", "ui_test.fut", "views.fut", "garden.fut", "dashboard.fut", "templates.fut", "components.fut", "keep.fut", "inspect.fut"}  # std/ui is the DOM's (a JavaScript module): the wasm build only
@@ -274,7 +274,7 @@ def test(exe, only=()):
                if not (exe.suffix != ".wasm" and t.name in WASM_SPECS) and not (exe.suffix == ".wasm" and t.name in NATIVE_SPECS)]
             + [("examples/" + t.name, lambda t=t: spec(t, "examples")) for t in sorted((ROOT / "examples").glob("*.fut"))
                if 'test "' in t.read_text() and not (exe.suffix == ".wasm" and t.name in NATIVE_SPECS)]  # examples with test blocks
-            + [(n, lambda n=n, f=f: check(n, f)) for n, f in RUNNER_TESTS if exe.suffix != ".wasm" or f not in (runner_lsp, runner_refs)]
+            + [(n, lambda n=n, f=f: check(n, f)) for n, f in RUNNER_TESTS if exe.suffix != ".wasm" or f not in (runner_lsp, runner_refs, runner_files, runner_procs)]
             + (isolateJobs(exe, 4) if exe == OUT else [])
             + [("patch: " + t.name, lambda t=t: patched(t)) for t in sorted((ROOT / "tests").glob("*.fut"))
                if exe.suffix != ".wasm" and not t.with_suffix(".stderr").exists() and "// error:" not in t.read_text()]
@@ -421,6 +421,23 @@ def hot_result_type(exe):
             "    sleep(0.01) }} }}\n")
     out, err = live(exe, {"r.fut": prog.format(sig=": num", body="n / 2")}, [("r.fut", prog.format(sig=": str", body="\"h\""))])
     ok = out.split() == ["3", "h1"]
+    return ok, f"stdout: {out!r}\n  stderr: {err!r}"
+
+
+def hot_optional(exe):
+    """A function gains an optional parameter: its callers recompile and keep passing one argument (the other is
+    nil), including the copy inlined into running optimized code. (Old code still running that calls it directly
+    traps as a stale call, as for any change to a function's parameters.)"""
+    prog = ("fn tag(x{p}) {{ return {body} }}\n"
+            "fn show(i) {{ return tag(1) }}\n"
+            "fn main() {{ var last = \"\"\n"
+            "  while true {{ var v = \"\"\n"
+            "    for i in 0..2000 {{ v = show(i) }}\n"
+            "    if v != last {{ print(v) last = v }}\n"
+            "    if v == \"b1nil\" {{ return }}\n"
+            "    sleep(0.01) }} }}\n")
+    out, err = live(exe, {"o.fut": prog.format(p="", body="\"a{x}\"")}, [("o.fut", prog.format(p=", y?", body="\"b{x}{y}\""))])
+    ok = out.split() == ["a1", "b1nil"]
     return ok, f"stdout: {out!r}\n  stderr: {err!r}"
 
 
@@ -587,6 +604,7 @@ HOT_TESTS = [("new collection fields on existing instances", hot_collection_noti
              ("a changed effect declaration takes effect", hot_effects),
              ("a changed result type recompiles callers", hot_result_type),
              ("a function inlined into running optimized code changes", hot_inlined),
+             ("a function gains an optional parameter", hot_optional),
              ("a class with optimized methods gains an invariant", hot_invariant),
              ("a method inlined into running optimized code changes", hot_inlined_method),
              ("a var's type, from the REPL and changed", hot_var_type),
@@ -785,6 +803,9 @@ def runner_packages(exe):
     ensApi = (d / "geom" / "geom.api").read_text()
     (d / "geom" / "geom.fut").write_text(geom.replace("pub fn area(r) {", "pub fn area(r)\n  requires r >= 0\n  ensures result >= 0\n{"))
     req = run("test", main)
+    # a function gaining optional parameters at its end takes every call it did: compatible
+    (d / "geom" / "geom.fut").write_text(geom.replace("pub fn area(r) {", "pub fn area(r, scale?)\n  ensures result >= 0\n{"))
+    wide = run("api", main)
     ok = (r.stdout.splitlines() == ["5", "12", "1"] and all(x in y for x, y in zip(want, errs))
           and a.returncode == 0 and "package geom 0.3.0" in api and "pub fn unit()" in api and "pub class Vec {" in api
           and "sq" not in api and "hidden" not in api and not (d / "app" / "main.api").exists() and t.returncode == 0
@@ -792,9 +813,10 @@ def runner_packages(exe):
           and w.returncode == 0 and "package geom 0.4.0" in (d / "geom" / "geom.api").read_text()
           and ens.returncode == 0 and "+ area() ensures result >= 0" in ens.stdout and "pub fn area(r)\n  ensures result >= 0\n" in ensApi
           and req.returncode == 1 and "strengthened a contract" in req.stdout and "set 'version 0.5.0'" in req.stdout
-          and "  + area() requires r >= 0" in req.stdout)
+          and "  + area() requires r >= 0" in req.stdout
+          and wide.returncode == 0 and "pub fn area(r, scale?)" in (d / "geom" / "geom.api").read_text())
     return ok, (f"run: {r.stdout!r} {r.stderr!r}\n  errors: {errs!r}\n  api: {a.stdout!r} {api!r}\n  breaking: {b.stdout!r} {held.stdout!r}\n  bumped: {w.stdout!r}"
-                f"\n  ensures added: {ens.stdout!r} {ensApi!r}\n  requires added: {req.stdout!r}")
+                f"\n  ensures added: {ens.stdout!r} {ensApi!r}\n  requires added: {req.stdout!r}\n  optional added: {wide.stdout!r}")
 
 
 def runner_map(exe):
@@ -984,6 +1006,107 @@ def runner_std(exe):
     ok = (a.stdout == "OK\n8\n" and b.stdout == "mineX\n" and t.returncode == 0 and "1 test: 1 passed" in t.stdout
           and "no standard library package 'std/nope'" in bad.stderr and "performs io" in io.stderr)
     return ok, f"loose: {a.stdout!r} {a.stderr!r}\n  app: {b.stdout!r} {b.stderr!r}\n  test: {t.stdout!r}\n  bad: {bad.stderr!r}\n  io: {io.stderr!r}"
+
+
+def runner_args(exe):
+    """args(): what follows the program's file (after --, flags too); listDir(): a directory's entries, sorted."""
+    d = ROOT / "build" / "argstest"
+    (d / "dir" / "sub").mkdir(parents=True, exist_ok=True)
+    for n in ("b.txt", "a.fut"):
+        (d / "dir" / n).write_text("")
+    f = d / "main.fut"
+    f.write_text(f'print(args())\nprint(listDir("{d / "dir"}"))\nprint(listDir("{d / "none"}"))\n')
+    got = [subprocess.run([*runner(exe), str(f), *a], capture_output=True, text=True, timeout=60) for a in
+           (["x", "--y", "z w"], ["--", "-v"], [])]
+    want = ['["x", "--y", "z w"]\n["a.fut", "b.txt", "sub"]\nnil\n', '["-v"]\n', '[]\n']
+    bad = [f"{r.args[-3:]}: {r.stdout + r.stderr!r}" for r, w in zip(got, want) if r.returncode or not r.stdout.startswith(w)]
+    return not bad, "\n  ".join(bad)
+
+
+def runner_files(exe):
+    """fileInfo, makeDir, removeFile, appendFile, realPath, cwd; readLine (spawned and cancelled too); printErr; exit."""
+    d = ROOT / "build" / "filestest"
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir(parents=True)
+    f = d / "main.fut"
+    f.write_text(f'''var d = "{d}"
+print(cwd() == realPath(d))
+makeDir(d + "/a/b/c")
+makeDir(d + "/a/b/c")
+print(fileInfo(d + "/a/b").kind, fileInfo(d + "/nope"))
+appendFile(d + "/x/log", "1\\n")
+appendFile(d + "/x/log", "2\\n")
+var i = fileInfo(d + "/x/log")
+print(readFile(d + "/x/log") == "1\\n2\\n", i.kind, i.size, i.modified > 1.7e9)
+print(realPath(d + "/a/../x/log") == realPath(d) + "/x/log", realPath(d + "/nope"))
+print(removeFile(d + "/x/log"), removeFile(d + "/x/log"))
+try {{ removeFile(d + "/a") }} catch e {{ print("full") }}
+try {{ makeDir(d + "/main.fut/z") }} catch e {{ print("not a dir") }}
+print(readLine())
+var t = spawn readLine()
+print(waitAny([t], 0.3))
+t.cancel()
+print(readLine(), readLine(), readLine())
+print("bye")
+printErr("to stderr")
+exit(3)
+print("not here")
+''')
+    script = f"import time; print('one\\r'); import sys; sys.stdout.flush(); time.sleep(1); print('two\\nlast', end='')"
+    feed = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE)
+    r = subprocess.run([*runner(exe), str(f)], stdin=feed.stdout, capture_output=True, text=True, timeout=60, cwd=d)
+    feed.wait()
+    want = ("true\ndir nil\ntrue file 4 true\ntrue nil\ntrue false\nfull\nnot a dir\none\nnil\ntwo last nil\nbye\n")
+    return r.returncode == 3 and r.stdout == want and r.stderr == "to stderr\n", f"code {r.returncode}: {r.stdout + r.stderr!r}"
+
+
+def runner_procs(exe):
+    """startProcess readOutput waitProcess killProcess processId, waitSignal; exec's env, u8s input and writeFile of a u8s."""
+    d = ROOT / "build" / "procstest"
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir(parents=True)
+    f = d / "main.fut"
+    f.write_text(f'''writeFile("{d}/bin", u8s([0, 1, 255]))
+print(u8s(readFile("{d}/bin")), exec({{cmd: ["wc", "-c"], input: u8s([1, 0, 2])}}).out.trim())
+print(exec({{cmd: ["/bin/sh", "-c", "echo $A.$HOME"], env: {{A: "x"}}}}).out)
+var pid = startProcess({{cmd: ["/bin/sh", "-c", "echo one; sleep 0.3; echo two >&2; sleep 0.3; printf three"]}})
+var seen = []
+while true {{ var o = readOutput(pid) if o == nil {{ break }} seen.push(o) }}
+print(seen, waitProcess(pid))
+var g = startProcess({{cmd: ["/bin/sh", "-c", "sleep 30 & sleep 30"], group: true}})
+var t = spawn readOutput(g)
+var w = spawn waitProcess(g)
+print(waitAny([t, w], 0.3), killProcess(-g, "SIGTERM"), w.join(), t.join(), killProcess(g, 0))
+print(processId() > 0, killProcess(999999, 0))
+var s = spawn waitSignal(["SIGUSR1", "SIGTERM"])
+print(waitAny([s], 0.2))
+exec(["kill", "-TERM", str(processId())])
+print(s.join())
+exec(["kill", "-USR1", str(processId())])
+print(waitSignal(["SIGUSR1"]))
+try {{ waitSignal(["SIGKILL"]) }} catch e {{ print(e) }}
+try {{ startProcess(["{d}/nope"]) }} catch e {{ print(e) }}
+''')
+    r = subprocess.run([*runner(exe), str(f)], capture_output=True, text=True, timeout=60, cwd=d)
+    want = ("u8s[0, 1, 255] 3\nx.\n\n"
+            "[{out: \"one\\n\", err: \"\"}, {out: \"\", err: \"two\\n\"}, {out: \"three\", err: \"\"}] {code: 0, signal: nil}\n"
+            "nil true {code: nil, signal: \"SIGTERM\"} nil false\ntrue false\nnil\nSIGTERM\nSIGUSR1\n"
+            "waitSignal(): SIGKILL can't be caught\n"
+            f"startProcess(): could not start '{d}/nope': No such file or directory\n")
+    return r.returncode == 0 and r.stdout == want, f"code {r.returncode}: {r.stdout + r.stderr!r}"
+
+
+def runner_ts(exe):
+    """tools/ts, the TypeScript translator (fut code): its tests, then each tools/ts/tests/run/*.ts translated and run
+    prints what Node prints for it (a .out file stands in for Node where the TypeScript isn't erasable). Native only:
+    both run programs (run(), exec())."""
+    if exe.suffix == ".wasm":
+        return True, ""
+    t = subprocess.run([*runner(exe), "test", str(ROOT / "tools" / "ts" / "ts_test.fut")], capture_output=True, text=True, timeout=120)
+    d = subprocess.run([*runner(exe), str(ROOT / "tools" / "ts" / "diff.fut"), str(ROOT / "tools" / "ts" / "tests" / "run")],
+                       capture_output=True, text=True, timeout=300, env={**os.environ, "FUT_TS": str(ROOT / "tools" / "ts")})
+    bad = [r.stdout + r.stderr for r in (t, d) if r.returncode]
+    return not bad, "\n  ".join(bad)
 
 
 def runner_spec(exe):
@@ -1291,6 +1414,91 @@ def runner_fetch_idle(exe):
     return ok, f"want: {want}\n  got: {r.stdout.splitlines()}\n  stderr: {r.stderr[-800:]!r}\n  bad: {bad.returncode} {bad.stderr[-300:]!r}"
 
 
+def runner_background(exe):
+    """spawn of a host builtin (docs/isolates.md, background calls): a fast request comes back while a slow one runs;
+    waitAny takes the first done, returns nil at 0 or after its limit; cancel ends a request, a sleep and a process at
+    once, and join then raises [cancelled]; a failure is a result, as fetch's; a cancelled isolate stops and isn't
+    reported; seeded, the calls are made at spawn; bad arguments raise."""
+    if exe.suffix == ".wasm":
+        return True, ""  # there the host makes each call at spawn (web/fut.js)
+    import http.server, socket, threading
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+
+        def do_GET(self):
+            if self.path == "/slow":
+                time.sleep(1.5)
+            body = self.path.encode()
+            try:
+                self.send_response(200), self.send_header("Content-Length", str(len(body))), self.end_headers()
+                self.wfile.write(body)
+            except OSError:
+                pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    closed = socket.socket()
+    closed.bind(("127.0.0.1", 0))
+    port, dead = srv.server_address[1], closed.getsockname()[1]
+    closed.close()
+    d = ROOT / "build" / "background"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "bg.fut").write_text(
+        f"var S = \"http://127.0.0.1:{port}\"\n"
+        "var t = clock()\n"
+        "var slow = spawn fetch({url: S + \"/slow\", timeout: 10})\n"
+        "var fast = spawn fetch(S + \"/fast\")\n"
+        "var a = waitAny([slow, fast], 5)\n"
+        "print([a == fast, fast.join().body, clock() - t < 1])\n"
+        "print([waitAny([slow], 0), waitAny([slow], 0.05)])\n"
+        "slow.cancel()\n"
+        "print([slow.done(), waitAny([slow, fast], nil) == slow])\n"
+        "try { slow.join() } catch e { print(e) }\n"
+        "var z = spawn sleep(30)\n"
+        "var p = spawn exec([\"sleep\", \"30\"])\n"
+        "z.cancel()\n"
+        "p.cancel()\n"
+        "print(clock() - t < 1)\n"
+        f"var gone = spawn fetch({{url: \"http://127.0.0.1:{dead}/\", timeout: 5}})\n"
+        "var r = gone.join()\n"
+        "print([r.status, r.error != nil])\n"
+        "var all = spawn execAll([[\"echo\", \"a\"], [\"echo\", \"b\"]])\n"
+        "var rs = all.join()\n"
+        "print([rs[0].out, rs[1].out])\n"
+        "var w = spawn fn() { var c = channel(0) c.recv() }()\n"
+        "print(waitAny([w], 0.05))\n"
+        "w.cancel()\n"
+        "try { w.join() } catch e { print(e) }\n"
+        "handle { var h = spawn fetch(\"x\") print(h.join()) } with fetch(q) { return \"handled \" + q }\n")
+    (d / "seeded.fut").write_text(
+        "var s = spawn sleep(0.01)\n"
+        "var e = spawn exec([\"echo\", \"x\"])\n"
+        "print([s.done(), e.done(), waitAny([e, s], nil) == e])\n"
+        "var w = spawn fn() { var c = channel(0) c.recv() }()\n"
+        "print(waitAny([w], 60))\n"
+        "w.cancel()\n")
+    bads = {"empty": "waitAny([], 1)\n", "neg": "waitAny([spawn sleep(0)], -1)\n", "notask": "waitAny([1], 0)\n",
+            "print": "spawn print(1)\n", "arg": "spawn fetch(1)\n"}
+    for k, v in bads.items():
+        (d / f"bad_{k}.fut").write_text(v)
+    try:
+        r = subprocess.run([*runner(exe), str(d / "bg.fut")], capture_output=True, text=True, timeout=60)
+        sd = subprocess.run([*runner(exe), "--seed", "2", str(d / "seeded.fut")], capture_output=True, text=True, timeout=60)
+        bad = {k: subprocess.run([*runner(exe), str(d / f"bad_{k}.fut")], capture_output=True, text=True, timeout=60) for k in bads}
+    finally:
+        srv.shutdown()
+    want = ['[true, "/fast", true]', "[nil, nil]", "[true, true]", "join(): the task was cancelled (t.cancel())", "true",
+            "[0, true]", '["a\\n", "b\\n"]', "nil", "join(): the task was cancelled (t.cancel())", "handled x"]
+    swant = ["[true, true, true]", "nil"]
+    bwant = {"empty": "expects at least one task", "neg": "how many seconds to wait at most", "notask": "a list of tasks, and one is",
+             "print": "can't run in the background", "arg": "fetch"}
+    bok = all(bad[k].returncode != 0 and w in bad[k].stderr for k, w in bwant.items())
+    ok = r.stdout.splitlines() == want and r.returncode == 0 and sd.stdout.splitlines() == swant and sd.returncode == 0 and bok
+    return ok, (f"want: {want}\n  got: {r.stdout.splitlines()}\n  stderr: {r.stderr[-800:]!r}\n"
+                f"  seeded: {sd.stdout.splitlines()} {sd.stderr[-400:]!r}\n  bad: {[(k, b.returncode, b.stderr[-200:]) for k, b in bad.items()]}")
+
+
 def runner_fmt(exe):
     """fut fmt: formatting, lexical guard, idempotence on the corpus, stdin, directory and check modes."""
     if exe.suffix == ".wasm":
@@ -1547,6 +1755,7 @@ def runner_lsp(exe):
 RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fmath),
                 ("wasm reloads: a client without sources applies a server's patches", runner_reloc),
                 ("fetch idleTimeout: a silent server fails fast, a trickling one doesn't", runner_fetch_idle),
+                ("background calls: spawn fetch/exec/sleep, waitAny, cancel", runner_background),
                 ("fut --record / --replay: the same run again, sleeps skipped", runner_replay),
                 ("fut test --json: statuses, details, output", runner_json),
                 ("fut test: parallel processes, native fallback, timeouts", runner_parallel),
@@ -1561,6 +1770,10 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut api: interfaces written, checked by fut test", runner_api),
                 ("fut init: a new package that runs and passes its test", runner_init),
                 ("fut fmt: tokens, idempotence, file and stdin modes", runner_fmt),
+                ("args() and listDir(): the command line after the file, a directory", runner_args),
+                ("files, stdin lines, stderr and exit(): fileInfo makeDir removeFile appendFile realPath cwd readLine printErr", runner_files),
+                ("processes and signals: startProcess readOutput waitProcess killProcess processId waitSignal; bytes to exec and files", runner_procs),
+                ("tools/ts: the TypeScript translator's tests, and its output against Node's", runner_ts),
                 ("docs/spec.md: every fut block passes", runner_spec),
                 ("error codes: registered, used, raised, explained", runner_codes),
                 ("fut test --changed: reruns what an edit affects", runner_changed),

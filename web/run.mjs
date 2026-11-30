@@ -18,7 +18,7 @@ let file = "", watch = false, verbose = false, json = false, filter = "", check 
 const testFiles = [];
 const argv = process.argv.slice(2), testing = argv[0] == "test", api = argv[0] == "api", map = argv[0] == "map", explain = argv[0] == "explain";
 const usage = "usage: node web/run.mjs [-w | -v] [--seed n] [file.fut]   (no file: REPL)\n       node web/run.mjs test [--json] [--filter text] file.fut\n       node web/run.mjs api [--check] file.fut\n       node web/run.mjs map [--pub] [--json] [--effects] [--budget n] file.fut [name...]\n       node web/run.mjs explain [code]\n";
-let seed = 0, threads = 0;  // --seed n: which interleaving of a program's isolates; --threads n: the pool's size (fut-mt.wasm)
+let seed = 0, threads = 0, args = [];  // args: what follows the program's file (args()); --seed n: which interleaving of a program's isolates; --threads n: the pool's size (fut-mt.wasm)
 for (let i = testing || api || map ? 1 : 0; i < argv.length && !explain; i++) {
   const a = argv[i];
   if (map && a == "--pub") pub = true;
@@ -35,7 +35,9 @@ for (let i = testing || api || map ? 1 : 0; i < argv.length && !explain; i++) {
   else if (a == "--threads" && i + 1 < argv.length) threads = +argv[++i];
   else if (a == "-w" && !testing) watch = verbose = true;
   else if (a == "-v") verbose = true;
+  else if (a == "--" && !testing && file) { args = argv.slice(i + 1); break; }
   else if (a[0] == "-") process.stderr.write(usage), process.exit(2);
+  else if (!testing && !api && file) { args = argv.slice(i); break; }
   else { file = resolve(a); if (testing) testFiles.push(file); }
 }
 if (testFiles.length > 1) {
@@ -55,6 +57,7 @@ const fut = await createFut({
   ...nodeOptions({
     std: process.env.FUT_STD || fileURLToPath(new URL("../std", import.meta.url)),
     verbose,
+    args,
     seed: seed || (testing ? 1 : 0),  // a test's isolates interleave the same way every run
     threads,
     interp: !!process.env.FUT_INTERP,  // FUT_INTERP=1: interpret the compiled code (as a static Cloudflare Worker would)

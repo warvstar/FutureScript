@@ -106,7 +106,13 @@ template <char ET> V n_buf(V a) {
     for (size_t i = 0; i < s->n; i++) put(ET, as<Buf>(h)->p, i, bufGet(s, i));
     return h;
   }
-  ERR("@argument %s() expects a length, a list or a buffer, got %s", bufName(ET), typeName(a));
+  if (ET == 'b' && is(a, K::Str)) {  // u8s(s): its bytes, as they are
+    std::string_view t = as<Str>(a)->sv();
+    V h = handle(alloc(ET, t.size()));
+    if (!t.empty()) memcpy(as<Buf>(h)->p, as<Str>(a)->s(), t.size());
+    return h;
+  }
+  ERR("@argument %s() expects a length, a list%s or a buffer, got %s", bufName(ET), ET == 'b' ? ", a str" : "", typeName(a));
 }
 V b_fill(V b, V v) {  // b.fill(x) -> b: every element x
   Buf* h = live(b);
@@ -130,6 +136,10 @@ V b_slice(V b, V a, V z) {  // a copy of b[a..z] (clamped), of b's type
   BufData* s = alloc(h->et, i < j ? j - i : 0);
   if (i < j) memcpy(s->d, h->p + i * e, (j - i) * e);
   return handle(s);
+}
+V b_text(V b) {  // b.text(): a str of b's bytes, as they are (no decoding)
+  Buf* h = live(b);
+  return box(newStr(std::string_view((const char*)h->p, h->n * bufElem(h->et))));
 }
 V b_bytes(V b) { Buf* h = live(b); return box((double)(h->n * bufElem(h->et))); }
 }  // namespace
@@ -204,5 +214,5 @@ V bufLend(BufData* s) {
 void bufInit() {
   native<n_buf<'d'>>("f64s"), native<n_buf<'f'>>("f32s"), native<n_buf<'u'>>("u32s"), native<n_buf<'i'>>("i32s"), native<n_buf<'b'>>("u8s");
   method<b_fill>(K::Buf, intern("fill")), method<b_toList>(K::Buf, intern("toList")), method<b_slice>(K::Buf, intern("slice")),
-      method<b_bytes>(K::Buf, intern("bytes"));
+      method<b_bytes>(K::Buf, intern("bytes")), method<b_text>(K::Buf, intern("text"));
 }

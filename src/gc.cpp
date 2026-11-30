@@ -329,6 +329,9 @@ void collect(Heap& h) {
   scan(g, sp, stackTop);  // the current stack (a fiber's, if one is running)
   if (fiberCur) mark(g, fiberCur), scan(g, (uintptr_t*)fiberMainSp, fiberMainTop);
   for (V v : vm->globals) mark(g, v);
+#if !__wasm__
+  for (V v : vm->padBuf) mark(g, v);  // a call's arguments on their way in (rt.cpp padded)
+#endif
   isolateMark(markV);
   isolatesMark(markV);
   txnMark(markV);
@@ -558,7 +561,7 @@ void imageState(StateIO& io) {
       }
       case K::Fn: {
         Fn* f = (Fn*)o;
-        io.bits(f->code), io.raw(f->arity), io.raw(f->name), io.raw(f->op);
+        io.bits(f->code), io.raw(f->arity), io.raw(f->name), io.raw(f->op), io.raw(f->opt), io.raw(f->rest);
         if (io.loading) f->code = (void*)codeIn((uintptr_t)f->code);
         break;
       }

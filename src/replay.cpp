@@ -14,8 +14,9 @@
 #endif
 
 namespace {
-const char* const NAMES[] = {"clock", "time", "random", "key", "mousex", "mousey", "mousedown", "readFile", "env",
-                             "exec", "execAll", "fetch", "fetchAll", "sleep", "print"};
+const char* const NAMES[] = {"clock", "time", "random", "key", "mousex", "mousey", "mousedown", "readFile", "env", "args", "listDir", "fileInfo", "realPath", "cwd", "readLine",
+                             "exec", "execAll", "fetch", "fetchAll", "sleep", "print", "startProcess", "readOutput", "waitProcess",
+                             "killProcess", "processId", "waitSignal"};
 constexpr int N = sizeof NAMES / sizeof *NAMES;
 struct Wrapped { const char* name; void* orig; int arity; };
 Wrapped wrapped[N];
@@ -107,3 +108,4 @@ bool replayStart(const char* path, bool record) {
   return true;
 }
 #endif
+bool replayActive() { return recording || replaying; }

@@ -50,8 +50,8 @@ std::vector<CompileDiagnostic> compileDiagnostics(const std::string& path, Compi
 Compiled programFromSource(const std::string& path);
 
 // ---------------- lexer ----------------
-enum { T_EOF = 256, T_NUM, T_STR, T_ID, T_EQ, T_NE, T_LE, T_GE, T_DOTDOT, T_AND, T_OR, T_ADDEQ, T_SUBEQ, T_MULEQ, T_DIVEQ, T_SHL, T_SHR, T_POW, T_OPT_DOT, T_ERR };
-inline const char two[][3] = {"==", "!=", "<=", ">=", "..", "&&", "||", "+=", "-=", "*=", "/=", "<<", ">>", "**", "?."};
+enum { T_EOF = 256, T_NUM, T_STR, T_ID, T_EQ, T_NE, T_LE, T_GE, T_DOTDOT, T_AND, T_OR, T_NULLISH, T_ADDEQ, T_SUBEQ, T_MULEQ, T_DIVEQ, T_SHL, T_SHR, T_POW, T_OPT_DOT, T_ERR, T_SPREAD };
+inline const char two[][3] = {"==", "!=", "<=", ">=", "..", "&&", "||", "??", "+=", "-=", "*=", "/=", "<<", ">>", "**", "?."};
 struct Tok { int t = 0, line = 0, sym = -1, len = 0; bool nl = false; double n = 0; const char* p = ""; };
 inline bool idc(char c) { return ((c | 32) >= 'a' && (c | 32) <= 'z') || c == '_'; }
 inline bool dig(char c) { return c >= '0' && c <= '9'; }
@@ -124,6 +124,7 @@ struct Lexer {
       err = *p == '=' ? "write a lambda as fn(x) { return x }" : "use '+= 1' to increment";
       return p += 2, k.t = T_ERR, k;
     }
+    if (p[0] == '.' && p[1] == '.' && p[2] == '.') return p += 3, k.t = T_SPREAD, k;  // ...xs: rest parameter, spread
     for (int i = 0; i < int(sizeof two / sizeof *two); i++)
       if (p[0] == two[i][0] && p[1] == two[i][1]) return p += 2, k.t = T_EQ + i, k;
     if ((unsigned char)*p >= 0x80) {  // (a token is ASCII: past it, the compiler would index its tables with it)
@@ -243,7 +244,7 @@ inline int nesting(const Tok& t) {
 inline const auto BIN = [] {
   std::array<std::pair<int, int>, T_SHR + 1> b{};
   // As in Python: comparisons bind looser than the bitwise operators, which bind looser than arithmetic.
-  for (auto [t, p, o] : {std::tuple<int, int, int>{T_OR, 1, 0}, {T_AND, 2, 0}, {T_EQ, 3, O_EQ}, {T_NE, 3, O_NE}, {'<', 4, O_LT}, {T_LE, 4, O_LE},
+  for (auto [t, p, o] : {std::tuple<int, int, int>{T_OR, 1, 0}, {T_NULLISH, 1, 0}, {T_AND, 2, 0}, {T_EQ, 3, O_EQ}, {T_NE, 3, O_NE}, {'<', 4, O_LT}, {T_LE, 4, O_LE},
                          {'>', 4, O_GT}, {T_GE, 4, O_GE}, {'|', 5, O_BOR}, {'^', 6, O_BXOR}, {'&', 7, O_BAND}, {T_SHL, 8, O_SHL},
                          {T_SHR, 8, O_SHR}, {'+', 9, O_ADD}, {'-', 9, O_SUB}, {'*', 10, O_MUL}, {'/', 10, O_DIV}, {'%', 10, O_MOD}})
     b[t] = {p, o};
@@ -269,6 +270,7 @@ struct Jumps {  // a few forward branches to patch to one place (no heap allocat
 // at, out: the locals proven numbers at its top, and where it exits (its top's, and each break's); assumed: those it
 // assigns that tier 2 took to stay numbers (loopTop), which every back-edge must show again (assumeHeld)
 struct Loop { std::vector<int> brk, cont; Jumps exit; size_t tries = 0; int top = 0, contAt = 0, depth = 0, atomics = 0, handles = 0, ord = -1;
+              Loop* outer = nullptr; int label = -1;  // the loop around it; `name: for`: name
               std::bitset<1024> at, out; std::vector<std::pair<int, int>> assumed; };
 constexpr int HOT = 1000;  // calls before a function is compiled again (tier 2)
 struct TryAt { int r = 0, pc = 0, done = 0; };  // a try being compiled: its record's first slot, branches to patch
@@ -309,6 +311,7 @@ struct Fun {  // per-function emission state
   std::bitset<1024> facts;  // locals proven to hold numbers here, by home + 128 (see proveOperands)
   bool live = true;        // false after return/break/continue, until the next join point
   Loop* loop = nullptr;
+  int loopLabel = -1;  // `name: for`/`name: while`: the loop about to start takes it
   Loop* retry = nullptr;  // the outermost atomic { } being compiled: its exits commit, or run it again (atomicStmt)
   // Tier 2 (a recompile of a hot function): spec = parameters it speculates are numbers (bit i: the i-th
   // declared one); self = the function's own name if its recursive calls are assumed to return numbers,

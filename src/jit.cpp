@@ -2,6 +2,7 @@
 #include "fut.h"
 #include <algorithm>
 #include <cmath>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <poll.h>
 #include <signal.h>
@@ -368,11 +369,32 @@ u32* staleThunk(int sym) {  // x1 = caller's return address (b from the stub lea
   return jitInstall(k);
 }
 V vmEnter(void* code, V* args) { return enter(code, args, vm); }
+static_assert(offsetof(VM, padTo) == PADOFF && offsetof(VM, padBuf) == PADOFF + 8);
+void* padStub(int arity) {  // one per arity, shared by every function: what to call is in vm->padTo
+  using namespace a64;
+  static Mutex mu;
+  static void* made[66];
+  Locked l(mu);
+  void*& s = made[arity];
+  if (s) return s;
+  Code k{{addi(8, 28, PADOFF & 0xfff), addhi(8, 8, PADOFF >> 12), ldr(16, 8, 0), addi(8, 8, 8)}, {}, {}, "<arguments>", ""};  // x8 = vm->padBuf
+  for (int i = 0; i < arity && i < 8; i++) k.c.push_back(ldr(i, 8, 8 * i));
+  k.c.push_back(br(16));
+  return s = jitInstall(k);
+}
 bool readFile(const std::string& path, std::string& out) {
   FILE* f = fopen(path.c_str(), "rb");
   if (!f) return false;
   fseek(f, 0, SEEK_END), out.resize(ftell(f)), rewind(f);
   out.resize(fread(out.data(), 1, out.size(), f)), fclose(f);
+  return true;
+}
+bool listDir(const std::string& path, std::vector<std::string>& out) {
+  DIR* d = opendir(path.c_str());
+  if (!d) return false;
+  while (dirent* e = readdir(d))
+    if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) out.push_back(e->d_name);
+  closedir(d), std::sort(out.begin(), out.end());
   return true;
 }
 bool saveFile(const std::string& path, const std::string* text) {
@@ -426,12 +448,16 @@ void platformInit() {
   using namespace a64;
   Code t{{ldr(16, 28, HOFF(H_UNDEF)), blr(16)}, {}, {}, "<undefined>", ""};
   trap = jitInstall(t);
-  // enter(code, args[8], vm): save the callee-saved regs we pin (x26 stack limit, x27 QNAN, x28 VM), load args, call.
+  // enter(code, args, vm): x8 = args, read past the 8th (vmEnter: 8 values, or as many as the callee takes); save the callee-saved regs we pin (x26 stack limit, x27 QNAN, x28 VM), load args, call.
   Code e{{stp_pre(29, 30), addi(29, SP, 0), stp_pre(26, 27), stp_pre(28, 19), mov(9, 0), mov(28, 2), ldr(26, 28, 8),
           movz(27, 0x7ffc, 3), mov(10, 1)}, {}, {}, "<enter>", ""};
   for (u32 i = 0; i < 8; i++) e.c.push_back(ldr(i, 10, i * 8));
-  for (u32 i : {blr(9), ldp_post(28, 19), ldp_post(26, 27), ldp_post(29, 30), RET}) e.c.push_back(i);
+  for (u32 i : {mov(8, 10), blr(9), ldp_post(28, 19), ldp_post(26, 27), ldp_post(29, 30), RET}) e.c.push_back(i);
   enter = (V(*)(void*, const V*, VM*))jitInstall(e);
+  // o.m as a value (rt.cpp boundMethod): x0 = the closure over [o, m]; m's code, with x0 = o (the window, x8, has
+  // the closure first: never read there)
+  Code b{{andaddr(9, 0), ldr(0, 9, CLO_ENV), ldr(16, 9, CLO_ENV + 8), andaddr(16, 16), ldr(16, 16, offsetof(Fn, code)), br(16)}, {}, {}, "<method value>", ""};
+  boundCode = jitInstall(b);
 }
 
 // ---------------- patches (patch.cpp): the code as it is, and its tables ----------------
@@ -475,11 +501,13 @@ void jitPatchState(StateIO& io) {  // the code, as it is, and its tables
 }
 // ---------------- child processes: run(), isolated tests ----------------
 // Read the child's pipes until they all close, or kill it when the timeout passes; returns its wait status.
-int reap(int pid, std::vector<std::pair<int, std::string*>> pipes, double timeout, bool& timedOut) {
+int reap(int pid, std::vector<std::pair<int, std::string*>> pipes, double timeout, bool& timedOut, const std::atomic<bool>* cancel) {
   double end = now() + timeout;
   for (size_t open = pipes.size(); open;) {
     double left = end - now();
     if (left <= 0) { timedOut = true, kill(pid, SIGKILL); break; }
+    if (cancel && cancel->load()) { kill(pid, SIGKILL); break; }  // a cancelled background call (sys.cpp)
+    if (cancel && left > 0.05) left = 0.05;                       // so it looks again soon
     std::vector<pollfd> fds;
     for (auto& p : pipes) fds.push_back({p.first, POLLIN, 0});  // poll skips the closed ones (-1)
     if (poll(fds.data(), fds.size(), (int)(left * 1000) + 1) <= 0) continue;

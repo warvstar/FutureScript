@@ -76,11 +76,7 @@ static void enc(V v, std::string& o, int depth, bool references) {
     if (!references && !std::isfinite(d)) o += "null";
     else if (std::isnan(d)) o += "{\"\\u0000\":\"num\",\"v\":\"NaN\"}";
     else if (std::isinf(d)) o += d > 0 ? "{\"\\u0000\":\"num\",\"v\":\"Infinity\"}" : "{\"\\u0000\":\"num\",\"v\":\"-Infinity\"}";
-    else {
-      char b[32];
-      snprintf(b, sizeof b, d == (double)(long long)d && std::fabs(d) < 1e15 ? "%.0f" : "%.17g", d);
-      o += b;
-    }
+    else o += jsonNumber(d);
     return;
   }
   if (!isObj(v)) { o += v == NIL ? "null" : v == TRUE_ ? "true" : "false"; return; }
@@ -129,8 +125,13 @@ namespace {
 struct Parser {
   const char *p, *e;
   bool references;
+  const char* start = p;
   void ws() { while (p < e && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) p++; }
-  [[noreturn]] void bad() { building.clear(), ERR("@js JavaScript gave fut a value it can't read"); }
+  [[noreturn]] void bad() {
+    building.clear();
+    if (!references) ERR("@argument parseJson(): not JSON, at byte %d", (int)(p - start));
+    ERR("@js JavaScript gave fut a value it can't read");
+  }
   bool lit(const char* w) {
     size_t n = strlen(w);
     if ((size_t)(e - p) < n || memcmp(p, w, n)) return false;
@@ -212,7 +213,8 @@ struct Parser {
         p++;
         std::string k = str();
         ws();
-        if (p >= e || *p++ != ':') bad();
+        if (p >= e || *p != ':') bad();
+        p++;
         mapPut(m, k, value(depth + 1));
         ws();
         if (p < e && *p == ',') { p++; continue; }
@@ -220,6 +222,7 @@ struct Parser {
         bad();
       }
     }
+    if (*p != '-' && !isdigit((unsigned char)*p)) bad();  // strtod also takes nan, inf, +1
     char* end;
     double d = strtod(p, &end);
     if (end == p) bad();

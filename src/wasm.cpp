@@ -26,6 +26,7 @@ HOST(throw) [[noreturn]] void host_throw(V v);
 HOST(restart) [[noreturn]] void host_restart();                // unwind to the host, which reruns main()
 HOST(read) int host_read(const char* path);                    // a file's size (the host holds it), or -1
 HOST(take) void host_take(char* dst);                          // copy out what the host holds
+HOST(list) int host_list(const char* path);                    // a directory's entries, each ended by \0 (in take), or -1
 HOST(save) int host_save(const char* path, const char* text);  // write a file (text null: remove it); 0 if it failed
 HOST(extern) int host_extern(const char* lib, const char* name);  // a host function's index, -1: none, -2: no such library
 HOST(ffi) double host_ffi(int fn, const char* sig, const double* args, int ret, int* failed);  // a string or any result:
@@ -241,6 +242,8 @@ static V n_fetchAll(V reqs) {
   for (V v : as<List>(reqs)->v()) fetchRequest(v, "fetchAll");
   return fetchList(toJs(reqs), "fetchAll");
 }
+// Background calls (spawn fetch(...)): here the host makes the call at spawn (isolate.cpp runs it then).
+BgJob* bgJob(const std::string&, const V*) { return nullptr; }
 static V n_readFile(V path) {
   std::string s;
   return readFile(std::string(strViewArg(path, "readFile", "the path")), s) ? box(newStr(s)) : NIL;
@@ -637,6 +640,14 @@ bool readFile(const std::string& path, std::string& out) {
   out.resize(n), host_take(out.data());
   return true;
 }
+bool listDir(const std::string& path, std::vector<std::string>& out) {
+  int n = host_list(path.c_str());
+  if (n < 0) return false;
+  std::string all(n, '\0');
+  host_take(all.data());
+  for (size_t b = 0, e; b < all.size(); b = e + 1) e = all.find('\0', b), out.push_back(all.substr(b, e - b));
+  return std::sort(out.begin(), out.end()), true;
+}
 bool saveFile(const std::string& path, const std::string* text) { return host_save(path.c_str(), text ? text->c_str() : nullptr); }
 std::string canonicalPath(const std::string& p) {  // resolve . and .. (the host gives absolute paths)
   std::vector<std::string> parts;
@@ -1016,6 +1027,19 @@ EXPORT(fut_std) void futStd(const char* dir) { stdRoot = canonicalPath(dir); }  
 // flags: 1 verbose, 2 no tier 2 (nothing compiles after a program loads: a Cloudflare Worker can't compile code)
 // 4 interpret the compiled code (interp.cpp) instead of installing it: a host that can't compile at all), 8 count steps,
 // 16 the optimizing tier (opt.cpp, lower_wasm.h) before tier 2
+// o.m as a value (rt.cpp boundMethod): a0 = the closure over [o, m]; m's code, with o as the first argument and in
+// the window's first slot (a parameter's home)
+static u32* boundThunk() {
+  using namespace wa;
+  Code k = thunk({LOCAL_GET, W}, "<method value>");
+  auto envAt = [&](int i) { k.c.insert(k.c.end(), {LOCAL_GET, A0, I32_WRAP, I64_LOAD, 3}), uleb(k.c, CLO_ENV + 8 * i); };
+  envAt(0), k.c.insert(k.c.end(), {I64_STORE, 3, 0});
+  k.c.insert(k.c.end(), {LOCAL_GET, W, LOCAL_GET, SP}), envAt(0);
+  for (u32 a = A0 + 1; a < A0 + NA; a++) k.c.insert(k.c.end(), {LOCAL_GET, (uint8_t)a});
+  envAt(1), k.c.insert(k.c.end(), {I32_WRAP, I32_LOAD, 2}), uleb(k.c, offsetof(Fn, code));
+  k.c.insert(k.c.end(), {CALL_INDIRECT, 0, 0, ENDOP});
+  return jitInstall(k);
+}
 EXPORT(fut_init) void futInit(int flags) {  // installs the natives' adapters
   verbose = flags & 1, noTier = flags & 6, interpMode = flags & 4;
   stepsOn = flags & 8;  // count steps in all code, budget() or not (fuel.cpp)
@@ -1025,6 +1049,7 @@ EXPORT(fut_init) void futInit(int flags) {  // installs the natives' adapters
   layout();
   if (interpMode) interpInit();
   rtInit();
+  boundCode = boundThunk();
   // Code calls helpers through the table. A C++ function's index there is the linker's, which another build
   // (fut-run.wasm) numbers otherwise, so each gets a slot of fut's own (copied into it), the same in every build.
   for (int h = 0; h < NH; h++)
@@ -1040,6 +1065,7 @@ EXPORT(fut_extern_count) int futExternCount() { Locked code(codeMu); return (int
 EXPORT(fut_set_trycall) void futSetTryCall(u32 slot) { interpSetTryCall(slot); }  // the host's try_call (see interp.cpp)
 EXPORT(fut_isolates) int futIsolates() { return isolates; }  // running now: the program's first, and those it spawned
 EXPORT(fut_seed) void futSeed(double seed) { isolateSeed = (uint64_t)seed; }  // --seed n
+EXPORT(fut_arg) void futArg(const char* a) { programArgs.push_back(a); }  // what follows the file: args()
 EXPORT(fut_threads) void futThreads(int n) { isolateThreads = n; }               // --threads n
 #if !ONE_THREAD
 EXPORT(fut_exit_request) void futExitRequest(int code) { unwindLocks(nullptr), isolatesExit(code); }  // a worker thread's exit (or trap)
@@ -1149,11 +1175,20 @@ EXPORT(fut_apply) const char* futApply(int id, const char* args) {
   V f = jsPinned(id);
   if (f == NIL) ERR("@js a fut function called from JavaScript after it was released");
   V a = fromJs(args);
+  volatile V hold = a;  // (rest below allocates)
+  (void)hold;
   std::vector<V>& v = as<List>(a)->v();
   Fn* fn = is(f, K::Clo) ? as<Clo>(f)->fn : as<Fn>(f);
-  int want = fn->arity - is(f, K::Clo);
-  if ((int)v.size() > want) v.resize(want);  // JavaScript passes extra arguments freely (index, array, ...)
-  while ((int)v.size() < want) v.push_back(NIL);
+  int want = fn->arity - is(f, K::Clo), named = want - fn->rest;
+  V rest = NIL;
+  if (fn->rest) {  // ...rest: the ones past the others
+    List* r = make<List>();
+    if ((int)v.size() > named) r->v().assign(v.begin() + named, v.end());
+    rest = box(r);
+  }
+  if ((int)v.size() > named) v.resize(named);  // JavaScript passes extra arguments freely (index, array, ...)
+  while ((int)v.size() < named) v.push_back(NIL);
+  if (fn->rest) v.push_back(rest);
   if (want > 7) ERR("@js a function called from JavaScript takes at most 7 parameters");
   V args8[8] = {};
   int k = 0;

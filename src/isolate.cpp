@@ -26,6 +26,7 @@
 //   same interleaving; between those points isolates share nothing, so nothing else can differ.
 #include "fut.h"
 #include <cmath>
+#include <map>
 #include <unordered_map>
 #if !ONE_THREAD
 #include <pthread.h>
@@ -101,6 +102,9 @@ struct TaskState : Shared {
   u32 who = 0;
   std::string* out = nullptr;  // where its print() goes: the spawner's, outside any capture
   std::vector<Iso*> joiners;
+  BgJob* bg = nullptr;     // spawn of a host builtin: the call, on a thread of its own (no isolate)
+  bool cancelled = false;  // t.cancel(): join raises, and it is done
+  ~TaskState() override { delete bg; }
 };
 struct Sched {             // where runnable isolates wait for a thread: a seeded program's, or a pool thread's
   bool det = false;        // seeded: all of a program's, on the root's thread
@@ -139,6 +143,10 @@ struct Iso {
   pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 #endif
   bool waiting = false, woken = false;
+  bool counted = true;            // its wait counts toward a deadlock (not one that ends by itself: a timeout, a background call)
+  bool timedOut = false;          // its wait's deadline passed
+  double deadline = 0;            // its wait's (now()), or 0
+  const char* stopWhy = nullptr;  // why it was stopped, if not because its program failed
   bool deadlocked = false;        // a deadlock's error was raised in it: if it fails, that is why (not reported again)
   std::atomic<bool> stop{false};  // its program failed: raise at the next poll or wait
   const char* what = nullptr;     // what it waits in, and where (for a deadlock's report)
@@ -417,7 +425,8 @@ std::vector<V>* gcBuilding(std::vector<V>* b) { auto o = building; building = b;
 namespace {
 void wake(Iso* i) {  // (chanMu held)
   if (!i->waiting || i->woken) return;
-  i->woken = true, i->root->blocked--;
+  i->woken = true;
+  if (i->counted) i->root->blocked--;
 #if !ONE_THREAD
   if (i->pinned) pthread_cond_signal(&i->cv);
   else
@@ -433,6 +442,11 @@ std::string describe(Iso* i) {
   return s;
 }
 void deadlock(Iso* r) {  // every isolate of r's program waits (chanMu held): wake each with the report
+  // Seeded (or one thread), time passes only when nothing can run: the soonest timed wait ends, and it is no deadlock.
+  Iso* soonest = nullptr;
+  for (Iso* i : isos)
+    if (i->root == r && i->waiting && !i->woken && i->deadline > 0 && (!soonest || i->deadline < soonest->deadline)) soonest = i;
+  if (soonest) return soonest->timedOut = true, wake(soonest);
   std::string rep = "deadlock: every isolate of this program is waiting, so none can go on";
   std::vector<Iso*> stuck;
   for (Iso* i : isos)
@@ -440,6 +454,36 @@ void deadlock(Iso* r) {  // every isolate of r's program waits (chanMu held): wa
   for (Iso* i : stuck) i->dead = rep, wake(i);
 }
 const char* STOPPED = "stopped: the program this isolate belongs to ended with an error";
+const char* CANCELLED = "cancelled: this isolate's task was cancelled (t.cancel())";
+#if !ONE_THREAD
+// Timed waits (waitAny's) that end by real time: a thread wakes each at its deadline.
+std::multimap<double, Iso*>& timers = *new std::multimap<double, Iso*>;  // (under chanMu)
+pthread_cond_t timerCv = PTHREAD_COND_INITIALIZER;
+bool timerUp;
+void detached(void* (*f)(void*), void* arg);
+void* timerLoop(void*) {
+  chanMu.lock();
+  for (;;) {
+    if (timers.empty()) { pthread_cond_wait(&timerCv, &chanMu.m); continue; }
+    double d = timers.begin()->first, left = d - now();
+    if (left <= 0) {
+      Iso* i = timers.begin()->second;
+      timers.erase(timers.begin());
+      if (i->waiting && !i->woken && i->deadline == d) i->timedOut = true, wake(i);
+      continue;
+    }
+    timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    double at = (double)t.tv_sec + t.tv_nsec * 1e-9 + left;
+    t.tv_sec = (time_t)at, t.tv_nsec = (long)((at - (double)t.tv_sec) * 1e9);
+    pthread_cond_timedwait(&timerCv, &chanMu.m, &t);
+  }
+}
+void untime(Iso* m) {  // (chanMu held)
+  for (auto [a, b] = timers.equal_range(m->deadline); a != b; ++a)
+    if (a->second == m) return (void)timers.erase(a);
+}
+#endif
 #if __wasm__ && !ONE_THREAD
 // A thread that is not the main one ends the process (a fatal error on a worker, which can't end it from there):
 // the main thread does, at its next poll (bit 64) or wait.
@@ -448,13 +492,23 @@ pthread_t mainThread = pthread_self();  // (static initialization runs on it)
 [[noreturn]] void exitNow() { chanMu.unlock(), exit(exitAsked.load()); }
 #endif
 // Wait (chanMu held) until woken; q: the list a waker finds this isolate in. "" or the error to raise.
-std::string waitFor(std::vector<Iso*>* q, const char* what, void* ra) {
+// deadline (now()), if not 0: it may end then, setting timedOut. bg: what it waits for ends by itself (a background
+// call): such a wait, and one with a deadline that real time ends, don't count toward a deadlock.
+std::string waitFor(std::vector<Iso*>* q, const char* what, void* ra, double deadline = 0, bool bg = false) {
   Iso* m = self();
-  if (m->stop) return STOPPED;
+  if (m->stop) return m->stopWhy ? m->stopWhy : STOPPED;
   if (q) q->push_back(m);
-  m->waiting = true, m->woken = false, m->what = what, m->ra = ra;
+  m->waiting = true, m->woken = false, m->timedOut = false, m->what = what, m->ra = ra, m->deadline = deadline;
+  bool virt = ONE_THREAD || (m->sched && m->sched->det);  // seeded: time passes when nothing else can run (deadlock())
+  m->counted = !bg && (!deadline || virt);
   Iso* r = m->root;
-  if (++r->blocked >= r->live) deadlock(r);
+#if !ONE_THREAD
+  if (deadline && !virt) {
+    timers.emplace(deadline, m), pthread_cond_signal(&timerCv);
+    if (!std::exchange(timerUp, true)) detached(timerLoop, nullptr);
+  }
+#endif
+  if (m->counted && ++r->blocked >= r->live) deadlock(r);
 #if !ONE_THREAD
   if (m->pinned)
     while (!m->woken) {
@@ -464,8 +518,10 @@ std::string waitFor(std::vector<Iso*>* q, const char* what, void* ra) {
       if (m == r && (__atomic_load_n(&vm->poll, __ATOMIC_ACQUIRE) & 1)) m->nudged = true;  // (vm: m's, on its own thread)
 #endif
       if (std::exchange(m->nudged, false) && pollHook) {  // a reload or a typed line: run it now, then wait again
-        m->waiting = false, r->blocked--;
+        m->waiting = false;
+        if (m->counted) r->blocked--;
         if (q) std::erase(*q, m);
+        if (deadline && !virt) untime(m);
         chanMu.unlock();
         pollHook();  // (it may unwind past here, to restart main: nothing is left registered)
         chanMu.lock();
@@ -485,8 +541,12 @@ std::string waitFor(std::vector<Iso*>* q, const char* what, void* ra) {
   if (!m->pinned)
     while (!m->woken) park(m);
   m->waiting = false;
+#if !ONE_THREAD
+  if (deadline && !virt) untime(m);
+#endif
+  m->deadline = 0;
   if (q) std::erase(*q, m);
-  if (m->stop) return STOPPED;
+  if (m->stop) return m->stopWhy ? m->stopWhy : STOPPED;
   if (!m->dead.empty()) m->deadlocked = true;
   return std::exchange(m->dead, {});
 }
@@ -844,16 +904,41 @@ void isoEntry() {  // the bottom frame of every spawned isolate's stack
 }
 bool launch(TaskState* t, void* ra);
 V n_cores();
+bool background(Fn* fn) {  // a host builtin spawn runs as a background call
+  static const int names[] = {intern("fetch"), intern("fetchAll"), intern("exec"), intern("execAll"), intern("sleep"), intern("readLine"),
+                              intern("readOutput"), intern("waitProcess"), intern("waitSignal")};
+  for (int n : names) if ((int)fn->name == n) return true;
+  return false;
+}
+V spawnBuiltin(Fn* fn, V args, void* ra);
 V n_spawn(V f, V args) {
   void* ra = RA();
   effRequire(EFF_SPAWN, "spawn", ra);
   if (vm->txn) rtError(ra, "@atomic spawn inside atomic { }: an isolate, once started, can't be taken back (spawn after the block)");
   Fn* fn = is(f, K::Clo) ? as<Clo>(f)->fn : is(f, K::Fn) ? as<Fn>(f) : nullptr;
   if (!fn) rtError(ra, "@spawn spawn expects a function to call, got %s", typeName(f));
-  if (fn->op || !fn->code) rtError(ra, "@spawn spawn: %s is a builtin; spawn a function that calls it", symName(fn->name).c_str());
+  if (fn->op && background(fn)) return spawnBuiltin(fn, args, ra);
+  if (fn->op || !fn->code) rtError(ra, "@spawn spawn: %s is a builtin that can't run in the background (fetch, fetchAll, exec, execAll, sleep, readLine, readOutput, waitProcess and waitSignal can); spawn a function that calls it", symName(fn->name).c_str());
   size_t n = as<List>(args)->v().size();
   int want = fn->arity - is(f, K::Clo);
-  if (want != (int)n) rtError(ra, "@arity %s expects %d arguments, got %d", symName(fn->name).c_str(), want, (int)n);
+  if (!arityFits(fn, (int)n + is(f, K::Clo))) {
+    int named = want - fn->rest;
+    if (fn->rest) rtError(ra, "@arity %s expects at least %d arguments, got %d", symName(fn->name).c_str(), named - fn->opt, (int)n);
+    if (fn->opt) rtError(ra, "@arity %s expects %d to %d arguments, got %d", symName(fn->name).c_str(), want - fn->opt, want, (int)n);
+    rtError(ra, "@arity %s expects %d arguments, got %d", symName(fn->name).c_str(), want, (int)n);
+  }
+  if ((int)n < want || fn->rest) {  // the optional ones left out: nil; ...rest: the ones past the others, in a list
+    const std::vector<V>& v = as<List>(args)->v();
+    int named = want - fn->rest;
+    List* l = make<List>();
+    l->v().assign(v.begin(), v.begin() + std::min((int)n, named)), l->v().resize(named, NIL);
+    if (fn->rest) {
+      List* r = make<List>();
+      if ((int)n > named) r->v().assign(v.begin() + named, v.end());
+      l->v().push_back(box(r));
+    }
+    args = box(l), n = want;
+  }
   if (n > 7) rtError(ra, "@limit spawn passes at most 7 arguments (put more in a list)");
   Writer w;  // one message, so values the arguments and globals share stay shared
   w.put(f), w.put(args);
@@ -901,7 +986,7 @@ V t_join(V tv) {
   {
     Locked l(chanMu);
     while (!t->done)
-      if (!(err = waitFor(&t->joiners, "join()", ra)).empty()) break;
+      if (!(err = waitFor(&t->joiners, "join()", ra, 0, t->bg)).empty()) break;
     if (err.empty() && !t->joined) {
       t->joined = true;
       auto& f = self()->root->failures;
@@ -909,7 +994,10 @@ V t_join(V tv) {
     }
   }
   if (!err.empty()) raise(err, ra);
+  if (t->cancelled) rtError(ra, "@cancelled join(): the task was cancelled (t.cancel())");
+  if (t->bg) return t->bg->result();  // (built in this heap; it may raise, as the call itself would)
   V v = decode(t->result);  // done: no one writes it again
+  if (t->failed && !t->id) traceAdd(t->trace), throwValue(v, ra);  // a call made at spawn
   if (t->failed) traceAdd(t->trace + "  (in isolate " + std::to_string(t->id) + ", spawned at " + t->at + ")\n"), throwValue(v, ra);
   return v;
 }
@@ -968,6 +1056,114 @@ Msg errMsg(V err) {  // an error, to send to the loop's isolate (its text, if it
   if (tryRun([](void* p) { auto* e = (std::pair<V, Msg>*)p; e->second = encode(e->first); }, &e, nullptr, nullptr))
     e.second = encode(box(newStr(toStr(err))));
   return std::move(e.second);
+}
+// ---- background calls (docs/isolates.md): spawn b(args) of a host builtin runs the call on a thread of its own,
+// with no isolate: what it gives back is built in the joiner's heap. Seeded, replayed or in wasm, and when a handler
+// answers it, the call is made at spawn, and the task is done already.
+#if !ONE_THREAD && !__wasm__
+void* bgRun(void* p) {
+  TaskState* t = (TaskState*)p;
+  t->bg->work();
+  {
+    Locked l(chanMu);
+    if (!t->done) t->done = true, wakeAll(t->joiners);  // (cancelled: done already, and nobody reads it)
+  }
+  release(t);
+  return nullptr;
+}
+#endif
+struct CallNow { void* code; V* a; V r; };
+V spawnBuiltin(Fn* fn, V args, void* ra) {
+  std::string name = symName(fn->name);
+  auto& v = as<List>(args)->v();
+  int n = (int)v.size();
+  if (n != fn->arity) rtError(ra, "@arity %s expects %d arguments, got %d", name.c_str(), fn->arity, n);
+  V a[8] = {};
+  for (int i = 0; i < n; i++) a[i] = v[i];
+  volatile V keep = args;
+  (void)keep;
+  TaskState* t = new TaskState;  // this reference: the handle's (handle() takes one of its own)
+  t->at = WASM_OR(hereWhere(), codeWhere(ra)), t->allowed = vm->allowed, t->who = vm->who;
+  V h = handle(t, K::Task);
+  release(t);
+  volatile V held = h;
+  (void)held;
+  V out = NIL;
+  if (effSpawnOp(fn, a, n, &out, ra)) return t->result = encode(out), t->done = true, h;  // a handler answered it
+#if !ONE_THREAD && !__wasm__
+  if (!isolateSeed && !replayActive())
+    if (BgJob* j = bgJob(name, a)) {  // (it checks the arguments, raising here as the call would)
+      t->bg = j, t->rc.fetch_add(1, std::memory_order_relaxed);  // the thread's reference
+      detached(bgRun, t);
+      return h;
+    }
+#endif
+  CallNow c{fn->code, a, NIL};
+  V err = NIL;
+  std::string trace;
+  void* handler = vm->handler;
+  EffState eff = effSave();
+  vm->handler = nullptr;  // (its error goes to the task, not to a try around the spawn)
+  if (tryRun([](void* p) { auto* c = (CallNow*)p; c->r = vmEnter(c->code, c->a); }, &c, &err, &trace)) {
+    vm->handler = handler, effLoad(eff);
+    volatile V e = err;
+    (void)e;
+    t->failed = true, t->result = errMsg(err), t->trace = std::move(trace);
+  } else vm->handler = handler, t->result = encode(c.r);
+  t->done = true;
+  return h;
+}
+V t_cancel(V tv) {
+  effRequire(EFF_CHAN, "cancel()", RA());
+  TaskState* t = taskOf(tv);
+  Locked l(chanMu);
+  if (t->done) return NIL;
+  t->cancelled = t->done = true;
+  if (t->bg) t->bg->cancel = true, t->bg->stop();
+  else
+    for (Iso* i : isos)
+      if (i->task == t) {  // it stops at its next poll or wait, and its error goes nowhere
+        i->stopWhy = CANCELLED, i->stop = true, wake(i);
+        if (i->vmb) __atomic_fetch_or(&i->vmb->poll, 4u, __ATOMIC_RELAXED);
+      }
+  wakeAll(t->joiners);
+  return NIL;
+}
+V n_waitAny(V tasks, V secs) {
+  void* ra = RA();
+  effRequire(EFF_CHAN, "waitAny()", ra);
+  if (!is(tasks, K::List)) rtError(ra, "@argument waitAny() expects a list of tasks, got %s", typeName(tasks));
+  if (secs != NIL && (!isNum(secs) || !(num(secs) >= 0)))
+    rtError(ra, "@argument waitAny() expects how many seconds to wait at most (0 or more, or nil: no limit), got %s", toStr(secs).c_str());
+  std::vector<TaskState*> ts;
+  for (V v : as<List>(tasks)->v()) {
+    if (!is(v, K::Task)) rtError(ra, "@argument waitAny() expects a list of tasks, and one is %s", typeName(v));
+    ts.push_back(taskOf(v));
+  }
+  if (ts.empty()) rtError(ra, "@argument waitAny() expects at least one task: with none, nothing could end its wait");
+  double s = secs == NIL ? 0 : num(secs);
+  if (secs == NIL || s > 0) noWaitInTxn("waitAny()", ra);
+  isolatePoint();
+  double deadline = secs == NIL ? 0 : now() + s;
+  if (deadline && deadline <= 0) deadline = 1e-9;
+  Iso* m = self();
+  std::string err;
+  long found = -1;
+  {
+    Locked l(chanMu);
+    for (bool over = secs != NIL && s == 0;;) {
+      for (size_t k = 0; k < ts.size() && found < 0; k++) if (ts[k]->done) found = (long)k;
+      if (found >= 0 || over) break;
+      bool bg = false;
+      for (TaskState* t : ts) bg |= t->bg != nullptr, t->joiners.push_back(m);
+      err = waitFor(nullptr, "waitAny()", ra, deadline, bg);
+      for (TaskState* t : ts) std::erase(t->joiners, m);
+      if (!err.empty()) break;
+      over = m->timedOut;
+    }
+  }
+  if (!err.empty()) raise(err, ra);
+  return found < 0 ? NIL : as<List>(tasks)->v()[(size_t)found];
 }
 void parWork(ParJob* j) {  // a parallel for's isolate: blocks of iterations until none is left
   volatile V keep[2] = {};  // the body, and the globals as they started: on the stack, so the GC sees them
@@ -1257,6 +1453,7 @@ void isolatesMark(void (*mark)(V)) {
   if (building) for (V v : *building) mark(v);
 }
 bool isolateStopped() { return me && me->stop.load(std::memory_order_relaxed); }
+bool isolateCancelled() { return me && me->stop.load(std::memory_order_relaxed) && me->stopWhy == CANCELLED; }
 void isolateYield() {
 #if !ONE_THREAD
   __atomic_fetch_and(&vm->poll, ~8u, __ATOMIC_RELAXED);
@@ -1329,5 +1526,6 @@ void isolatesInit() {
   native<n_spawn>("spawn@"), native<n_parallel>("parallel@"), native<n_channel>("channel"), native<n_cores>("cores");
   method<c_send>(K::Chan, S_send), method<c_recv>(K::Chan, intern("recv")), method<c_tryRecv>(K::Chan, intern("tryRecv"));
   method<c_close>(K::Chan, intern("close"));
-  method<t_join>(K::Task, intern("join")), method<t_done>(K::Task, S_done);
+  method<t_join>(K::Task, intern("join")), method<t_done>(K::Task, S_done), method<t_cancel>(K::Task, intern("cancel"));
+  native<n_waitAny>("waitAny");
 }

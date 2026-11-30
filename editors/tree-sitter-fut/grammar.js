@@ -79,6 +79,7 @@ module.exports = grammar({
     [$.test_declaration, $.identifier],
     [$.shared_declaration, $.identifier],
     [$._variable_declaration, $.identifier],
+    [$.while_statement, $.for_statement, $._primary, $.map_key],
   ],
 
   rules: {
@@ -151,7 +152,9 @@ module.exports = grammar({
     parameters: $ => seq('(', optional(commaSeparated($.parameter)), ')'),
 
     parameter: $ => seq(
+      optional(field('rest', '...')),
       field('name', $.identifier),
+      optional(field('optional', '?')),
       optional(seq(':', field('type', $._type))),
     ),
 
@@ -266,11 +269,11 @@ module.exports = grammar({
     ),
 
     while_statement: $ => seq(
-      'while', field('condition', $._expression), field('body', $.block),
+      optional(seq(field('label', $.identifier), ':')), 'while', field('condition', $._expression), field('body', $.block),
     ),
 
     for_statement: $ => seq(
-      'for', field('name', $.identifier), 'in',
+      optional(seq(field('label', $.identifier), ':')), 'for', field('name', $.identifier), 'in',
       field('iterable', choice($._expression, $.range)), field('body', $.block),
     ),
 
@@ -292,8 +295,8 @@ module.exports = grammar({
       'return', optional(seq($._inline_value, field('value', $._expression))),
     )),
 
-    break_statement: _ => 'break',
-    continue_statement: _ => 'continue',
+    break_statement: $ => prec.right(seq('break', optional(seq($._inline_value, field('label', $.identifier))))),
+    continue_statement: $ => prec.right(seq('continue', optional(seq($._inline_value, field('label', $.identifier))))),
 
     atomic_statement: $ => seq('atomic', field('body', alias($._inline_block, $.block))),
 
@@ -374,7 +377,7 @@ module.exports = grammar({
 
     binary_expression: $ => choice(
       ...[
-        [2, '||'], [3, '&&'], [4, '==', '!='], [5, '<', '<=', '>', '>='],
+        [2, '||', '??'], [3, '&&'], [4, '==', '!='], [5, '<', '<=', '>', '>='],
         [6, '|'], [7, '^'], [8, '&'], [9, '<<', '>>'],
         [10, '+', alias($._inline_minus, '-')], [11, '*', '/', '%'],
       ].map(([precedence, ...operators]) => prec.left(precedence, seq(
@@ -413,12 +416,14 @@ module.exports = grammar({
     )),
 
     arguments: $ => seq(
-      alias($._inline_paren, '('), optional(commaSeparated($._expression)), ')',
+      alias($._inline_paren, '('), optional(commaSeparated(choice($._expression, $.spread_element))), ')',
     ),
+
+    spread_element: $ => seq('...', $._expression),
 
     parenthesized_expression: $ => seq(choice('(', alias($._inline_paren, '(')), $._expression, ')'),
 
-    list: $ => seq(choice('[', alias($._inline_bracket, '[')), optional(commaSeparated($._expression)), ']'),
+    list: $ => seq(choice('[', alias($._inline_bracket, '[')), optional(commaSeparated(choice($._expression, $.spread_element))), ']'),
 
     map: $ => seq('{', optional(commaSeparated($.pair)), '}'),
 

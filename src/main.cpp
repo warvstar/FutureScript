@@ -791,7 +791,9 @@ int main(int argc, char** argv) {
     else if (a == "-w" && !testMode) watch = verbose = true;
     else if (a == "-v") verbose = true;
     else if (a == "--asm") asmMode = true;
+    else if (a == "--" && !testMode && !path.empty()) { programArgs.assign(argv + i + 1, argv + argc); break; }
     else if (a[0] == '-') return fputs(usage, stderr), 2;
+    else if (!testMode && !apiMode && !mapMode && !path.empty()) { programArgs.assign(argv + i, argv + argc); break; }  // args()
     else {
       path = a;
       if (testMode) testFiles.push_back(path);

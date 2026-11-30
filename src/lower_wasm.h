@@ -348,7 +348,7 @@ struct LowerWasm : Passes {
     get(FP), get(FP);
     for (int i = 0; i < (int)NA; i++)
       if (i < n) get(FP), mem(I64_LOAD, 3, u32(8 * i));
-      else i64c(0);
+      else i64c((int64_t)NIL);  // (an optional parameter left out: nil)
     get(T), op(CALL_INDIRECT), u(0), u(0);
   }
   void prep(int n, int sym, int64_t superSlot, int ic) {  // T = rt_prep(window, n, sym, super class or 0, ic or 0)
@@ -369,7 +369,7 @@ struct LowerWasm : Passes {
       vmb(), mem(I32_LOAD, 2, io + 8), set(T), brA(BR, nest() - 1), close();  // the method
       prep(n, sym, -1, ic), close();
     } else prep(n, sym, super ? superSlot : -1, -1);
-    callCode(n + 1);  // (calling a plain function, rt_prep shifted the window down)
+    callCode(std::max(n + 1, (int)NA));  // (a plain function: rt_prep shifted the window down; past n, what rt_prep wrote)
   }
   void construct(int n, int ic) {  // C(args): allocated inline on an inline cache hit (gen_wasm.h constructCall)
     u32 io = vo(&vm->ics[ic]);
@@ -390,7 +390,7 @@ struct LowerWasm : Passes {
     get(FP), get(T4), op(I64_EXTEND_U), i64c((int64_t)PTR), op(I64_OR), mem(I64_STORE, 3, 0);
     vmb(), mem(I64_LOAD, 3, io + 8), op(I32_WRAP), set(T), brA(BR, nest() - 1), close();
     prep(n, 0, -1, ic), close();
-    callCode(n + 1);
+    callCode(std::max(n + 1, (int)NA));
   }
   void field(Ins& i) {  // the result in R0 (gen_wasm.h field)
     bool st = i.sub;
@@ -606,7 +606,7 @@ struct LowerWasm : Passes {
       case ir::CALL: {
         toWindow(i.args);
         get(FP), get(FP);
-        for (int j = 0; j < (int)NA; j++) j < (int)i.args.size() ? push(i.args[j], I64) : i64c(0);
+        for (int j = 0; j < (int)NA; j++) j < (int)i.args.size() ? push(i.args[j], I64) : i64c((int64_t)NIL);
         rel((void*)(uintptr_t)i.k, REL_CALL);
         return def(v);
       }

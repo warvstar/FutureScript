@@ -1,0 +1,802 @@
+// The public interface of package js 0.3.0 (js.fut), written by `fut api`. `fut test` fails while it is out of date.
+
+pub class AbortController {
+  var signal: any = nil
+  fn abort(reason?: any)
+  fn init()
+}
+
+pub class AbortSignal : EventTarget {
+  var aborted: bool = false
+  var deadline: any = nil
+  var dependents: list = []
+  var onabort: any = nil
+  var reason: any = nil
+  fn throwIfAborted()
+}
+
+// JS AbortSignal.abort(reason)
+pub fn abortSignalAbort(reason?: any): AbortSignal
+
+// JS AbortSignal.any(signals): aborts when the first of them does, with its reason.
+pub fn abortSignalAny(signals: any): AbortSignal
+
+// JS AbortSignal.timeout(ms): aborts with a TimeoutError then (its timer doesn't keep the loop going).
+pub fn abortSignalTimeout(ms: num): AbortSignal
+
+// ---- Math (std/math's, named as JS's)
+pub fn abs(x: num): num !
+
+pub fn acos(x: num): num !
+
+// JS a + b on values of any type: text if either is text or an object, else numbers.
+pub fn add(a: any, b: any): any !
+
+pub class AggregateError : Error {
+  var errors: list = []
+  fn init(errors?: any, message?: any)
+}
+
+pub fn asin(x: num): num !
+
+// JS Object.assign(target, ...sources): each source map's keys set on target; target.
+pub fn assign(target: map, ...sources): map !
+
+// An async function's body: fn f(a) { return js.async(fn() { ... }) }. Its promise has what body returns or throws.
+pub fn async(body: fn): Promise
+
+// JS x.at(i): negative counts from the end; out of range: nil.
+pub fn at(x: any, i: num): any !
+
+// JS x[i] of a list, str or array-like map: nil out of range (fut throws) or for an index that isn't a whole number.
+pub fn at0(x: any, i: any): any !
+
+pub fn atan(x: num): num !
+
+pub fn atan2(y: num, x: num): num !
+
+// JS await v. Outside an async function (a module's top level) it runs the loop until v settles.
+pub fn await(v?: any): any
+
+// for await (x of xs): xs's values, each awaited, in order (a stream: its chunks).
+pub fn awaitEach(xs: any): list
+
+// Waits in the loop for task (a spawn of a host builtin); done(its result) runs then. Gives its entry: set .refed
+// false so it doesn't keep the program running, or give it to backgroundDrop to stop waiting.
+pub fn backgroundCall(task: any, done: fn): map
+
+// Stops waiting for task (and cancels it); true if the loop was waiting for it.
+pub fn backgroundDrop(task: any): bool
+
+// JS a & b.
+pub fn band(a: num, b: num): num !
+
+// JS ~a.
+pub fn bnot(a: num): num !
+
+// JS a | b (x | 0 is toInt32(x)).
+pub fn bor(a: num, b: num): num !
+
+pub fn bufferAlloc(n: num): any
+
+pub fn bufferByteLength(x: any, enc?: any): num
+
+// Buffer.concat(list): one buffer of them all (a chunk may be text: its UTF-8).
+pub fn bufferConcat(xs: list, n?: num): any
+
+// Buffer.from(text, encoding) (utf8, base64, base64url, hex, latin1) or Buffer.from(bytes | list).
+pub fn bufferFrom(x: any, enc?: any): any
+
+// buf.toString(encoding)
+pub fn bufferText(b: any, enc?: any): str
+
+// JS a ^ b.
+pub fn bxor(a: num, b: num): num !
+
+// What JS `catch (e)` binds: a thrown(v)'s v; a fut error (a str) as an Error (a TypeError for what JS raises one
+// for: a field of nil, a call of a non-function, an operator on the wrong types); anything else as it is.
+pub fn caught(e: any): any
+
+pub fn cbrt(x: num): num !
+
+pub fn ceil(x: num): num !
+
+// JS s.charAt(i): "" out of range.
+pub fn charAt(s: str, i?: num): str !
+
+// JS s.charCodeAt(i): the byte at i (a UTF-16 unit for ASCII), NaN out of range.
+pub fn charCodeAt(s: str, i?: num): num !
+
+// s's characters, each a whole UTF-8 sequence (for ASCII text, its bytes).
+pub fn chars(s: str): list !
+
+pub fn clearInterval(t?: any)
+
+// JS clearTimeout(t) / clearInterval(t)
+pub fn clearTimeout(t?: any)
+
+// JS s.codePointAt(i): the character starting at byte i, nil out of range.
+pub fn codePointAt(s: str, i?: num): any !
+
+// JS x.concat(...more): a str joined with each one's text, or a new list with each list's items (other values as items).
+pub fn concat(x: any, ...more): any
+
+pub fn cos(x: num): num !
+
+pub class Date {
+  var ms: num
+  fn getTime(): num
+  fn getTimezoneOffset(): num
+  fn getUTCDate(): num
+  fn getUTCFullYear(): num
+  fn getUTCHours(): num
+  fn getUTCMinutes(): num
+  fn getUTCMonth(): num
+  fn getUTCSeconds(): num
+  fn init(v?: any)
+  fn toISOString(): str
+  fn toJSON(): any
+  // en-US: 1/2/2026
+  fn toLocaleDateString(...rest): str
+  fn toLocaleString(...rest): str
+  // en-US: 3:04:05 PM
+  fn toLocaleTimeString(...rest): str
+  fn valueOf(): num
+}
+
+pub fn decodeURI(s: any): str
+
+pub fn decodeURIComponent(s: any): str
+
+// An object literal's fields that TS says may be undefined, left out where they hold nil: fut's nil is JS's undefined
+// and its null, and JSON.stringify writes {"k": null} for a null but leaves an undefined field out. The translator
+// names them ({k: x} with x: T | undefined, x?.y, an optional member); m.k still reads nil.
+// (Object.keys(m) doesn't list them, where JS would.)
+pub fn defined(m: map, keys: list): map !
+
+// JS DOMException: an Error with a name (AbortError, TimeoutError, ...).
+pub class DOMException : Error {
+  fn init(message?: any, name?: any)
+}
+
+pub fn encodeURI(s: any): str
+
+pub fn encodeURIComponent(s: any): str
+
+// JS s.endsWith(part, end).
+pub fn endsWith(s: str, part: str, end?: num): bool !
+
+// JS x.entries() of a list ([index, item]s) or Object.entries(x) of a map ([key, value]s).
+pub fn entries(x: any): list !
+
+// A translated program's entry module says first which file it is: process.argv[1].
+pub fn entry(file: str)
+
+// JS's Error: name, message, cause. A caught fut error (a str) becomes one through caught(e).
+pub class Error {
+  var cause: any = nil
+  var message: str = ""
+  var name: str = "Error"
+  var stack: str = ""
+  fn init(message?: any, options?: map)
+  fn toString(): str
+}
+
+// JS EventTarget, enough for AbortSignal: addEventListener(type, f, {once}), removeEventListener, dispatchEvent.
+pub class EventTarget {
+  var listeners: list = []
+  fn addEventListener(type: any, f: any, options?: any)
+  fn dispatchEvent(ev: any): bool
+  fn removeEventListener(type: any, f: any, options?: any)
+}
+
+// JS l.every(f).
+pub fn every(l: list, f: fn): bool
+
+pub fn exp(x: num): num !
+
+// A call of a function value with JS's leniency: arguments past the ones f takes are dropped.
+pub fn fcall(f: any, ...args): any
+
+// JS fetch(input, init) (fetch_, as fut has a fetch): a Promise of a Response; a network failure rejects with TypeError("fetch failed"), an abort
+// with the signal's reason. Without a signal that times out, it waits as long as Node's does (300 s for an answer).
+pub fn fetch_(input: any, init?: any): Promise
+
+// JS l.fill(v, a, b): l with v at a..b (default all), in place.
+pub fn fill(l: list, v: any, a?: num, b?: num): list !
+
+// JS l.filter(f): the items f(item, index, l) is truthy for.
+pub fn filter(l: list, f: fn): list
+
+// JS l.find(f): the first item f is truthy for, or nil.
+pub fn find(l: list, f: fn): any
+
+// JS l.findIndex(f): the first index f is truthy for, or -1.
+pub fn findIndex(l: list, f: fn): num
+
+// JS l.findLast(f).
+pub fn findLast(l: list, f: fn): any
+
+// JS l.findLastIndex(f).
+pub fn findLastIndex(l: list, f: fn): num
+
+// JS l.flat(depth): lists inside l spread into it, depth levels deep (default 1).
+pub fn flat(l: list, depth?: num): list !
+
+// JS l.flatMap(f): map, then a list result spreads into the result.
+pub fn flatMap(l: list, f: fn): list
+
+// JS l.forEach(f).
+pub fn forEach(l: list, f: fn)
+
+// JS Array.from(x, f): a new list of a list's items, a str's characters, a Map's [key, value]s, a Set's values, or
+// an array-like map's ({length: n} and its "0".."n-1"; nil where missing); then f(item, index) of each.
+pub fn from(x: any, f?: fn): list
+
+// JS String.fromCharCode(...codes) (and fromCodePoint): each code's character, UTF-8.
+pub fn fromCharCode(...codes): str !
+
+// JS Object.fromEntries(pairs): a map of [key, value] pairs.
+pub fn fromEntries(pairs: list): map !
+
+// JS o[k] on any value: a list's or str's item, a map's entry (a number key as text), nil if missing.
+pub fn get(o: any, k: any): any
+
+// JS k in o.
+pub fn has(o: any, k: any): bool
+
+// JS Object.hasOwn(m, k) / k in m, for a map.
+pub fn hasOwn(m: map, k: any): bool !
+
+// JS Headers: names any case, kept lowercase; get gives nil (JS null) for one not there.
+pub class Headers {
+  var items: map = {}
+  fn append(name: any, value: any)
+  fn delete(name: any)
+  fn entries(): list
+  fn forEach(f: fn)
+  fn get(name: any): any
+  fn has(name: any): bool
+  fn init(init?: any)
+  fn keys(): list
+  fn set(name: any, value: any)
+  fn toMap(): map
+  fn values(): list
+}
+
+pub fn hypot(...xs): num !
+
+// JS x.includes(v, from) of a list (NaN finds NaN) or str.
+pub fn includes(x: any, v: any, from?: num): bool !
+
+// JS x.indexOf(v, from) of a list (===) or str (a part of it); -1 if none.
+pub fn indexOf(x: any, v: any, from?: num): num !
+
+// v as Node's util.inspect writes it (one line; nesting past 2 levels as [Array] / [Object]).
+pub fn inspect(v: any, depth: num): str
+
+// JS Array.isArray(x).
+pub fn isArray(x: any): bool !
+
+pub fn isBytes(x: any): bool !
+
+// JS Number.isFinite(x).
+pub fn isFinite(x: any): bool !
+
+// JS Number.isInteger(x).
+pub fn isInteger(x: any): bool !
+
+// JS Number.isNaN(x).
+pub fn isNaN(x: any): bool !
+
+// JS Number.isSafeInteger(x).
+pub fn isSafeInteger(x: any): bool !
+
+// What JS for...of walks: a list itself, a str's characters, a Map's [key, value]s, a Set's values.
+pub fn iter(x: any): list
+
+// JS l.join(sep): each item's text (nil: ""), between them sep (default ",").
+pub fn join(l: list, sep?: str): str
+
+// JS Object.keys(m) of a map (a list: its indexes, as text).
+pub fn keys(m: any): list !
+
+// JS x.lastIndexOf(v, from) of a list or str; -1 if none.
+pub fn lastIndexOf(x: any, v: any, from?: num): num !
+
+// JS x.length: len() of a str or list, else x's length field.
+pub fn length(x: any): any
+
+// JS a.localeCompare(b), by bytes: -1, 0 or 1.
+pub fn localeCompare(a: str, b: str): num !
+
+// JS console.log(...xs): each value as Node shows it (a str at the top as it is), between them a space.
+pub fn log(...xs)
+
+pub fn log10(x: num): num !
+
+pub fn log2(x: num): num !
+
+// JS Math.log (log is console.log's).
+pub fn log_(x: num): num !
+
+// console.error / console.warn: as console.log, to stderr.
+pub fn logErr(...xs)
+
+// A translated program's main(): the event loop runs; then it ends with process.exitCode.
+pub fn main()
+
+// JS's Map: any keys (a str and a number are different keys; lists, maps and instances by identity), in insertion
+// order, a deleted one's place left out. size is a field.
+pub class Map {
+  var at: map = {}
+  var ks: list = []
+  var size: num = 0
+  var vs: list = []
+  fn clear()
+  fn compact()
+  fn delete(k: any): bool
+  fn entries(): list
+  // f(value, key, map) for each entry, including ones set during the walk (as JS)
+  fn forEach(f: fn)
+  fn get(k: any): any
+  fn has(k: any): bool
+  fn init(pairs?: list)
+  fn keys(): list
+  fn set(k: any, v: any): Map
+  fn values(): list
+}
+
+// JS l.map(f): f(item, index, l) of each item.
+pub fn map(l: list, f: fn): list
+
+// JS s.match(re): the first match array, or with a global RegExp the matched texts (nil if none). A str is made a
+// RegExp.
+pub fn match(s: str, re: any): any
+
+// JS s.matchAll(re) (re global): every match array, in a list.
+pub fn matchAll(s: str, re: any): list
+
+// JS Math.max(...xs): -Infinity for none, NaN if any is.
+pub fn max(...xs): num !
+
+// JS Math.min(...xs): Infinity for none, NaN if any is.
+pub fn min(...xs): num !
+
+// JS new Array(n) (n nils) or new Array(a, b, ...) (those items).
+pub fn newArray(...xs): list !
+
+// JS s.normalize(): s (fut strs aren't normalized).
+pub fn normalize(s: str, form?: str): str !
+
+// A number as JS writes it: NaN, Infinity, 0 for -0, 1e+21.
+pub fn numberText(n: num): str !
+
+// JS s.padEnd(n, fill).
+pub fn padEnd(s: str, n: num, fill?: str): str !
+
+// JS s.padStart(n, fill): fill (default " ") repeated and cut to make s n bytes long.
+pub fn padStart(s: str, n: num, fill?: str): str !
+
+// JS JSON.parse(s, reviver): bad text throws a SyntaxError; reviver(key, value) gives each value (innermost first;
+// nil leaves a map's key out).
+pub fn parse(s: str, reviver?: fn): any
+
+// JS parseFloat(s): the number s starts with (after spaces), NaN if none.
+pub fn parseFloat(s: any): num !
+
+// JS parseInt(s, radix): the whole number s starts with (after spaces) in radix 2..36 (default 10, or 16 after
+// 0x), NaN if none.
+pub fn parseInt(s: any, radix?: num): num !
+
+// JS l.pop(): the last item, nil if l is empty.
+pub fn pop(l: list): any !
+
+pub fn pow(x: num, y: num): num !
+
+pub class Process {
+  var argv: list = []
+  var exitCode: any = nil
+  var platform: str = "darwin"
+  var signals: map = {}
+  var stderr: any = nil
+  var stdin: any = nil
+  var stdout: any = nil
+  var waiting: any = nil
+  fn cwd(): str
+  fn envMap(): map
+  fn execPath(): str
+  // ends the program: process.exit(code), else process.exitCode, else 0
+  fn exit(code?: any): any
+  fn getuid(): num
+  fn hrtime(): list
+  fn init()
+  fn kill(pid: num, sig?: any): bool
+  fn listen()
+  fn off(ev: str, f: any): any
+  // process.on("SIGINT", f): fut's waitSignal in the background (it doesn't keep the program running, as in Node).
+  // A signal with no listener left ends the program as it would have. Other events ("exit", ...) aren't sent.
+  fn on(ev: str, f: fn): any
+  fn once(ev: str, f: fn): any
+  fn pid(): num
+  fn ppid(): num
+  fn removeAllListeners(ev?: any): any
+  fn removeListener(ev: str, f: any): any
+  fn uptime(): num
+}
+
+pub var process
+
+pub class Promise {
+  var handled: bool = false
+  var reactions: list = []
+  var state: num = 0
+  var value: any = nil
+  fn catch_(onRejected?: any): Promise
+  // f runs either way; the result is this promise's, unless f throws or returns a promise that rejects.
+  fn finally(f?: any): Promise
+  // JS new Promise((resolve, reject) => ...): a throw in it rejects.
+  fn init(executor?: any)
+  fn then(onFulfilled?: any, onRejected?: any): Promise
+}
+
+// JS Promise.all / allSettled / race / any over a list (or anything for x of reads).
+pub fn promiseAll(xs: any): Promise
+
+pub fn promiseAllSettled(xs: any): Promise
+
+pub fn promiseAny(xs: any): Promise
+
+pub fn promiseRace(xs: any): Promise
+
+// JS Promise.reject(e)
+pub fn promiseReject(e?: any): Promise
+
+// JS Promise.resolve(v): v if it's a promise, else one fulfilled with it (following a thenable).
+pub fn promiseResolve(v?: any): Promise
+
+// A JS object's key: a number used as one is its text.
+pub fn propKey(k: any): any !
+
+// JS l.push(...xs): the new length.
+pub fn push(l: list, ...xs): num !
+
+// JS o[k] = v: on a list, an index at or past the end grows it (nils between); on a map, a number key is text.
+pub fn put(o: any, k: any, v: any)
+
+// JS queueMicrotask(f)
+pub fn queueMicrotask(f: fn)
+
+pub class RangeError : Error {
+  fn init(message?: any, options?: map)
+}
+
+// process.stdin, a line at a time (readLine): for await gives its lines' text as chunks; on("data", f) gets each
+// line ("\n" kept) as it comes, on("end", f) the end, while the event loop runs (it doesn't keep the loop alive).
+pub class Readable {
+  var ended: bool = false
+  var listeners: map = {}
+  var reading: any = nil
+  fn chunks(): list
+  fn emit(ev: str, v: any)
+  fn on(ev: str, f: fn): any
+  fn once(ev: str, f: fn): any
+  fn pause(): any
+  fn read()
+  fn resume(): any
+  fn setEncoding(e: any): any
+  fn unref(): any
+}
+
+// JS l.reduce(f, start): f(acc, item, index, l) over the items; without start, the first item starts (an empty l
+// then throws a TypeError). reduce(l, f, nil) starts from nil.
+pub fn reduce(l: list, f: fn, ...start): any
+
+// JS l.reduceRight(f, start).
+pub fn reduceRight(l: list, f: fn, ...start): any
+
+// JS RegExp: a pattern (std/regex) and JS's per-object state (lastIndex, used when global or sticky).
+pub class RegExp {
+  var dotAll: bool = false
+  var flags: str = ""
+  var global: bool = false
+  var hasIndices: bool = false
+  var ignoreCase: bool = false
+  var lastIndex: num = 0
+  var multiline: bool = false
+  var re: any = nil
+  var source: str = ""
+  var sticky: bool = false
+  var unicode: bool = false
+  // The next match as JS's match array, or nil; moves lastIndex when global or sticky.
+  fn exec(s: any): any
+  // The matches replace() and match() use: from lastIndex 0 when global (which they reset), else the next one.
+  fn found(text: str): list
+  fn init(source: any, flags?: str)
+  // JS s.replace(this, with) / replaceAll: with a str ($ patterns) or f(match, g1.., index, s, groups).
+  fn replaceIn(s: str, with: any): str
+  fn test(s: any): bool
+  fn toString(): str
+}
+
+// JS a % b: the remainder takes a's sign (fut's % takes b's).
+pub fn rem(a: num, b: num): num !
+
+// JS delete o[k] (a map's entry): true.
+pub fn remove(o: any, k: any): bool
+
+// JS s.repeat(n).
+pub fn repeat(s: str, n: num): str
+
+// JS s.replace(part, with): the first part replaced (a RegExp: its first match, or each if global); with is a str (its $&, $`, $', $$ as JS's) or a function
+// f(part, at, s) giving the text.
+pub fn replace(s: str, part: any, with: any): str
+
+// JS s.replaceAll(part, with): every part replaced.
+pub fn replaceAll(s: str, part: any, with: any): str
+
+// JS Response: what fetch gives, or new Response(body, {status, statusText, headers}).
+pub class Response {
+  var bodyUsed: bool = false
+  var data: any = nil
+  var headers: any = nil
+  var ok: bool = true
+  var redirected: bool = false
+  var status: num = 200
+  var statusText: str = ""
+  var type: str = "default"
+  var url: str = ""
+  // The body's bytes, a u8s (a Uint8Array, and what new Uint8Array(...) of an ArrayBuffer holds).
+  fn arrayBuffer(): Promise
+  fn bytes(): Promise
+  fn clone(): Response
+  fn init(body?: any, init?: any)
+  fn json(): Promise
+  fn take(): any
+  fn text(): Promise
+}
+
+// JS Response.json(data, init)
+pub fn responseJson(data: any, init?: any): Response
+
+// JS l.reverse(): l, reversed in place.
+pub fn reverse(l: list): list !
+
+// JS Math.round(x): to the nearest whole number, halves up (-2.5 -> -2).
+pub fn round(x: num): num !
+
+// JS's event loop, until nothing is left: the microtasks, then each timer as it comes due and each fetch as it
+// answers (the microtasks after each). A translated module's main() calls it, after the entry module's top level.
+pub fn runEvents()
+
+// JS s.search(re): where the first match starts, or -1.
+pub fn search(s: str, re: any): num
+
+// JS's comma operator (a, b, c): each evaluated in order; the last's value.
+pub fn seq(...xs): any !
+
+// JS's Set: values in insertion order, each once (lists, maps and instances by identity). size is a field.
+pub class Set {
+  var m: any = nil
+  var size: num = 0
+  fn add(x: any): Set
+  fn clear()
+  fn delete(x: any): bool
+  fn entries(): list
+  fn forEach(f: fn)
+  fn has(x: any): bool
+  fn init(items?: list)
+  fn keys(): list
+  fn values(): list
+}
+
+// JS setInterval(f, ms, ...args)
+pub fn setInterval(f: any, ms?: any, ...args): Timeout
+
+// JS l.length = n: l cut to n items, or grown with nils.
+pub fn setLength(l: list, n: num) !
+
+// JS setTimeout(f, ms, ...args)
+pub fn setTimeout(f: any, ms?: any, ...args): Timeout
+
+// JS l.shift(): the first item, removed (nil if l is empty).
+pub fn shift(l: list): any !
+
+// JS a << b.
+pub fn shl(a: num, b: num): num !
+
+// JS a >> b.
+pub fn shr(a: num, b: num): num !
+
+pub fn sign(x: num): num !
+
+pub fn sin(x: num): num !
+
+// Atomics.wait(..., ms) as code uses it to pause: sleeps; "timed-out"
+pub fn sleepMs(ms: any): str
+
+// JS x.slice(a, b) of a list or str: negative indexes count from the end.
+pub fn slice(x: any, a?: num, b?: num): any !
+
+// JS l.some(f).
+pub fn some(l: list, f: fn): bool
+
+// JS l.sort(cmp): l sorted in place, stably; cmp(a, b) < 0 puts a first. Without cmp, by each item's text (so 10
+// before 9, as in JS). nil items go last either way.
+pub fn sort(l: list, cmp?: fn): list
+
+// JS l.splice(start, count, ...items): removes count items at start (all to the end without count), puts items
+// there; the removed items.
+pub fn splice(l: list, start: num, ...rest): list !
+
+// JS s.split(sep, limit): sep nil gives [s], "" each character; a RegExp splits at its matches (groups kept).
+pub fn split(s: str, sep?: any, limit?: num): list !
+
+// JS s.startsWith(part, at).
+pub fn startsWith(s: str, part: str, at?: num): bool !
+
+// JS String(x): "undefined", "NaN", "1e+21", "1,2", "[object Object]", or an instance's toString().
+pub fn string(x: any): str
+
+// JS JSON.stringify(v, replacer, indent): nil (undefined) for nil, a function or a class at the top; in a list such
+// items are null, in a map functions are left out and nil is null (JS leaves out undefined but writes null: nil is
+// both, and JSON's nulls must survive a parse and stringify). NaN and infinities are null. An instance gives its toJSON() if it
+// has one, else its fields can't be listed: a TypeError. replacer: a list of the keys to keep, or f(key, value)
+// giving the value to write. indent: a number of spaces (up to 10) or a str (its first 10 bytes).
+pub fn stringify(v: any, replacer?: any, indent?: any): any
+
+// structuredClone(v): a deep copy of data (lists, maps, Date, Map, Set; class instances as they are)
+pub fn structuredClone(v: any): any
+
+// JS s.substr(start, count).
+pub fn substr(s: str, start: num, count?: num): str !
+
+// JS s.substring(a, b): indexes clamped to 0..len (NaN 0), swapped if a > b.
+pub fn substring(s: str, a: num, b?: num): str !
+
+pub class SyntaxError : Error {
+  fn init(message?: any, options?: map)
+}
+
+pub fn tan(x: num): num !
+
+// What JS `throw v` throws: v itself, but a str in a box, so caught() can tell it from a fut error.
+pub fn thrown(v: any): any !
+
+pub class Timeout {
+  var active: bool = true
+  var args: list = []
+  var due: num = 0
+  var every: any = nil
+  var f: any = nil
+  var ms: num = 1
+  var refed: bool = true
+  var seq: num = 0
+  fn close(): Timeout
+  fn hasRef(): bool
+  fn ref(): Timeout
+  fn refresh(): Timeout
+  fn unref(): Timeout
+}
+
+// JS n.toFixed(d): n with d (0..100) digits after the point, rounded half up from its exact value as JS does;
+// at 1e21 and past, its numberText.
+pub fn toFixed(n: num, d?: num): str
+
+// JS ToInt32: x as a whole number wrapped into -2^31..2^31-1 (NaN and infinities: 0), as JS's bitwise ops take it.
+pub fn toInt32(x: num): num !
+
+// JS s.toLowerCase() (ASCII letters).
+pub fn toLowerCase(s: str): str !
+
+// JS Number(x): text parsed ("" and spaces: 0; not a number: NaN), true 1, false 0, nil NaN, a list by its text.
+pub fn toNumber(x: any): num !
+
+// JS n.toString(radix): numberText(n) in radix 10, else n in radix 2..36 (a fraction to 52 digits).
+pub fn toString(n: any, radix?: any): str
+
+// JS ToUint32: x as a whole number wrapped into 0..2^32-1, as >>> takes it.
+pub fn toUint32(x: num): num !
+
+// JS s.toUpperCase() (ASCII letters).
+pub fn toUpperCase(s: str): str !
+
+// JS s.trim(): without leading and trailing spaces, tabs and newlines.
+pub fn trim(s: str): str !
+
+// JS s.trimEnd().
+pub fn trimEnd(s: str): str !
+
+// JS s.trimStart().
+pub fn trimStart(s: str): str !
+
+pub fn trunc(x: num): num !
+
+// JS truthiness: nil, false, 0, NaN and "" are falsy (fut's: only nil and false).
+pub fn truthy(x: any): bool !
+
+pub class TypeError : Error {
+  fn init(message?: any, options?: map)
+}
+
+// JS typeof x: "undefined" (nil, for null too), "boolean", "number", "string", "function" (classes too), "object".
+pub fn typeof(x: any): str !
+
+// JS Uint8Array, as fut's u8s: new Uint8Array(n | list | u8s).
+pub fn Uint8Array(x?: any): any
+
+// JS l.unshift(...xs): xs put in front; the new length.
+pub fn unshift(l: list, ...xs): num !
+
+pub class URIError : Error {
+  fn init(message?: any)
+}
+
+// JS URL: new URL(input, base). Its parts are fields; href, host and origin follow them when the URL changes
+// through its methods or its searchParams.
+pub class URL {
+  var hash: str = ""
+  var host: str = ""
+  var hostname: str = ""
+  var href: str = ""
+  var origin: str = ""
+  var password: str = ""
+  var pathname: str = ""
+  var port: str = ""
+  var protocol: str = ""
+  var search: str = ""
+  var searchParams: any = nil
+  var username: str = ""
+  fn init(input: any, base?: any)
+  fn rebuild()
+  fn toJSON(): str
+  fn toString(): str
+}
+
+// JS URL.canParse(input, base)
+pub fn urlCanParse(input: any, base?: any): bool
+
+// JS URLSearchParams: from "?a=1&b=2", a map, [[k, v]...] or another; kept in order. size is a field.
+pub class URLSearchParams {
+  var items: list = []
+  var owner: any = nil
+  var size: num = 0
+  fn append(k: any, v: any)
+  fn changed()
+  fn delete(k: any, v?: any)
+  fn entries(): list
+  fn forEach(f: fn)
+  fn get(k: any): any
+  fn getAll(k: any): list
+  fn has(k: any, v?: any): bool
+  fn init(init?: any)
+  fn keys(): list
+  fn set(k: any, v: any)
+  fn sort()
+  fn toString(): str
+  fn values(): list
+}
+
+// JS a >>> b.
+pub fn ushr(a: num, b: num): num !
+
+// JS Object.values(m) of a map (a list: a copy).
+pub fn values(m: any): list !
+
+// m without the given keys: what {a, ...rest} = m leaves in rest.
+pub fn without(m: map, ks: list): map !
+
+// JS Promise.withResolvers(): {promise, resolve, reject}
+pub fn withResolvers(): map
+
+// An object literal whose methods use this: f(o) fills in o, a new map, its methods' this.
+pub fn withThis(f: fn): map
+
+// process.stdout and process.stderr: write(text) adds no newline, so a partial line waits for the rest (or the end).
+pub class Writable {
+  var err: bool
+  var partial: str = ""
+  fn flush()
+  fn init(err: bool)
+  fn write(text: any, ...rest): bool
+}

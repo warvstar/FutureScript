@@ -1,0 +1,18 @@
+// The public interface of package qr 0.1.0 (qr.fut), written by `fut api`. `fut test` fails while it is out of date.
+
+// The QR code of text's bytes (byte mode) at level "L", "M" (the default), "Q" or "H": rows of modules, true = dark,
+// no quiet zone. The smallest version that holds them (side 21 at version 1, 4 more each version, 177 at 40); mask 0..7,
+// or left out: the one ISO 18004's penalty rules score lowest. Too long (over 2953 bytes at L, 2331 M, 1663 Q, 1273 H)
+// throws [qr].
+pub fn encode(text: str, level?: str, mask?: num): list !
+  requires level == nil || level == "L" || level == "M" || level == "Q" || level == "H"
+  requires mask == nil || (mask >= 0 && mask <= 7 && mask == floor(mask))
+  ensures result.len() >= 21 && result.len() <= 177 && result.len() % 4 == 1
+
+// The symbol Kazuhiko Arase's qrcode.js (2009) makes, and so qrcode-terminal and the other packages built on it, for
+// text as a JavaScript string, module for module: the mask chosen by its own penalty rules, the low byte of each UTF-16
+// code unit written (so only ASCII and Latin-1 text comes out as itself), and version 15 never used at H (its table
+// gives that 11 blocks, not 18, holding less than version 14, so text too long for 14 goes to 16).
+pub fn encodeLegacy(text: str, level?: str): list !
+  requires level == nil || level == "L" || level == "M" || level == "Q" || level == "H"
+  ensures result.len() >= 21 && result.len() <= 177 && result.len() % 4 == 1

@@ -240,7 +240,7 @@ struct Compiler : Gen, Namespaces {
   const char *lamStart = nullptr, *lamEnd = nullptr;  // the last lambda compiled
   struct { const char* p = nullptr; int origin = ARG_OTHER, sym = -1; } lastName;  // the last name read as a value
   bool fibers = false;  // the program makes a fiber (its send resumes code made elsewhere)
-  std::vector<std::pair<int, int>> fnDefs;  // (sym, arity)
+  std::vector<std::pair<int, int>> fnDefs;  // (sym, its shape: shapeOf)
   std::vector<int> inits;                   // top-level vars initialised by this chunk
   struct Extern { int sym; void* fn; std::string sig; char ret; bool pure, rt = false; std::string stub; };  // pure: declared `!`, performs nothing; rt: fn is the runtime's Fn; stub: what a call raises (a module this build doesn't load)
   std::vector<Extern> externs;
@@ -1002,6 +1002,7 @@ struct Compiler : Gen, Namespaces {
     for (auto& l : F->locals) mix(l.sym), mix(l.home);
     lp.ord = F->inl ? -1 : (int)F->loopSigs.size();  // (an inlined callee's loop: no OSR into it, nor REENTER)
     if (!F->inl) F->loopSigs.push_back(sig);
+    lp.outer = F->loop, lp.label = F->loopLabel, F->loopLabel = -1;
     lp.tries = F->tries.size(), lp.atomics = F->atomics, lp.handles = F->handles, loopBegin(lp);
   }
   void assumeHeld(Loop& lp) {  // at a back-edge or a continue
@@ -1065,20 +1066,47 @@ struct Compiler : Gen, Namespaces {
 
   // ---- calls: arguments go to consecutive slots (the "window") ----
   // keepLast: leave the last value in x0, not in a slot; vals: each argument's static type; origins: where each came from
-  int exprList(int close, bool keepLast = false, std::vector<ArgVal>* vals = nullptr, std::vector<int>* origins = nullptr) {
-    int n = 0;
+  // spread: ...xs may spread a list among the values; then they are gathered in a list, left in x0 (nothing in the
+  // window), and the result is -1
+  int exprList(int close, bool keepLast = false, std::vector<ArgVal>* vals = nullptr, std::vector<int>* origins = nullptr, bool spread = false) {
+    int n = 0, start = F->depth, all = -1;  // all: the slot of the list, once a ... is met
     if (!accept(close)) {
       do {
+        bool many = at(T_SPREAD);
+        if (many && !spread) fail("@syntax ...xs spreads a list into a call's arguments or a list's items, not here");
+        if (many) next();
+        if (many && all < 0) collect(start, n, H_LIST), st(0, all = slot());  // the values so far
         ArgVal a{0, false, cur.p, cur.line};
         Tok first = cur;
-        a.num = expr(1, vals ? &a.path : nullptr), n++;
+        a.num = expr(1, vals ? &a.path : nullptr);
+        if (all >= 0) {  // spread@add(list, value, all of it?)
+          int v = slot();
+          st(0, v);
+          int b = slot();
+          gmem(0, findGlobal(intern("spread@add"))->slot), st(0, b), ld(0, all), st(0, slot()), ld(0, v), st(0, slot());
+          imm(0, boxb(many)), st(0, slot()), callWindow(b, 3, 0, false), F->depth = v;
+          continue;
+        }
+        n++;
         if (vals) vals->push_back(a);
         if (origins && inferEffectsWanted) origins->push_back(argOrigin(first));
-      } while (accept(',') && (st(0, slot()), true));
-      if (!keepLast) st(0, slot());
+        if (at(',') || !keepLast) st(0, slot());
+      } while (accept(','));
       expect(close);
     }
-    return n;
+    if (all < 0) return n;
+    if (origins) origins->clear();
+    return ld(0, all), F->depth = start, -1;
+  }
+  // target(...) or target.sym(...) whose arguments spread a list: x0 = all of them, in a list (exprList); the target
+  // (callee, receiver or class) in slot t. call@spread puts them in a window and calls through rt_prep.
+  void spreadCall(int t, int sym) {
+    int l = slot();
+    st(0, l);
+    int b = slot();
+    gmem(0, findGlobal(intern("call@spread"))->slot), st(0, b), ld(0, t), st(0, slot());
+    imm(0, box((double)sym)), st(0, slot()), ld(0, l), st(0, slot());
+    callWindow(b, 3, 0, false), F->depth = t;
   }
   void pushCall(std::vector<int>* origins = nullptr) {  // x.push(v): appended inline when x is a list with room (listPush), else the method call
     int base = slot();
@@ -1091,7 +1119,8 @@ struct Compiler : Gen, Namespaces {
   void call(int sym, bool super, std::vector<int>* origins = nullptr, std::vector<ArgVal>* vals = nullptr) {
     int base = slot();
     st(0, base);
-    int n = exprList(')', false, vals, origins);
+    int n = exprList(')', false, vals, origins, !super);
+    if (n < 0) return spreadCall(base, sym);
 #if FUT_OPT_TU
     if (!super && inlineMethod(sym, base, n)) return;
 #endif
@@ -1100,9 +1129,13 @@ struct Compiler : Gen, Namespaces {
   void printCall(const Tok& t, Global& g) {
     int base = slot();
     gmem(0, g.slot), st(0, base);
-    int n = exprList(')');
+    int n = exprList(')', false, nullptr, nullptr, true);
     if (!n) return diagnose(t.p, t.line, "@arity 'print' expects at least 1 argument, got 0"), F->depth = base, imm(0, NIL);
-    collect(base + 1, n, H_PRINTARGS), st(0, slot());
+    if (n < 0) {  // print(...xs): the list, as print@ takes it
+      int l = slot(), b = (st(0, l), slot());
+      gmem(0, findGlobal(intern("spread@print"))->slot), st(0, b), ld(0, l), st(0, slot()), callWindow(b, 1, 0, false), F->depth = l;
+    } else collect(base + 1, n, H_PRINTARGS);
+    st(0, slot());
     callWindow(base, 1, 0, false);
   }
   static int vecSize(int sym) {  // vec2f, vec3f, vec4f: 2, 3, 4; vec2h, vec3h, vec4h (f16s): 12, 13, 14
@@ -1128,7 +1161,8 @@ struct Compiler : Gen, Namespaces {
     gmem(0, g.slot), st(0, base);
     std::vector<int> origins;
     std::vector<ArgVal> args;
-    int n = exprList(')', false, tiering ? nullptr : &args, &origins);
+    int n = exprList(')', false, tiering ? nullptr : &args, &origins, true);
+    if (n < 0) return spreadCall(base, 0), effRecord('c', cls, std::move(origins));
     if (!tiering) callSites.push_back({-1, std::move(args), file, srcStart, cls, at, line});  // checked once every class is known
     constructCall(base, n);
     effRecord('c', cls, std::move(origins));
@@ -1137,19 +1171,42 @@ struct Compiler : Gen, Namespaces {
     auto it = spans.find(symName(sym));
     return it != spans.end() && it->second.retNum;
   }
-  int arityOf(int sym, Global& g) {
-    if (auto it = spans.find(symName(sym)); it != spans.end()) return it->second.arity;
-    return g.o && g.o->kind == K::Fn ? ((Fn*)g.o)->arity : -1;
+  int arityOf(int sym, Global& g, int* opt = nullptr, bool* rest = nullptr) {  // its parameters (with ...xs); opt, rest: as Fn's
+    int o = 0, a = -1;
+    bool r = false;
+    if (auto it = spans.find(symName(sym)); it != spans.end()) o = it->second.opt, r = it->second.rest, a = it->second.arity;
+    else if (g.o && g.o->kind == K::Fn) o = ((Fn*)g.o)->opt, r = ((Fn*)g.o)->rest, a = ((Fn*)g.o)->arity;
+    if (opt) *opt = o;
+    if (rest) *rest = r;
+    return a;
   }
   void directCall(const Tok& t, Global& g) {  // known top-level fn: called through its stub; reloads repoint the stub
     std::vector<ArgVal> args;
     std::vector<int> origins;
-    int base = F->depth, n = exprList(')', true, tiering ? nullptr : &args, &origins), a = arityOf(t.sym, g);
+    int opt = 0, base = F->depth, n = exprList(')', true, tiering ? nullptr : &args, &origins, true);
+    bool rest = false;
+    int a = arityOf(t.sym, g, &opt, &rest), named = a - rest;  // named: the parameters before ...rest
     effRecord('f', t.sym, std::move(origins));
+    if (n < 0 && a >= 0) {  // f(...xs): the count is known when it runs
+      int l = slot(), f = (st(0, l), slot());
+      return gmem(0, g.slot), st(0, f), ld(0, l), spreadCall(f, 0), F->depth = base, (void)0;
+    }
+    bool fits = a >= 0 && (n <= named || rest) && n >= named - opt;
     if (a < 0) diagnose(t.p, t.line, "@undefined-name '%s' is not defined", name(t.sym));
-    else if (a != n) diagnose(t.p, t.line, "@arity '%s' expects %d arguments, got %d", name(t.sym), a, n);
-    if (a != n) return F->depth = base, imm(0, NIL);
+    else if (!fits && rest) diagnose(t.p, t.line, "@arity '%s' expects at least %d argument%s, got %d", name(t.sym), named - opt, named - opt == 1 ? "" : "s", n);
+    else if (!fits && opt) diagnose(t.p, t.line, "@arity '%s' expects %d to %d arguments, got %d", name(t.sym), a - opt, a, n);
+    else if (!fits) diagnose(t.p, t.line, "@arity '%s' expects %d arguments, got %d", name(t.sym), a, n);
+    if (!fits) return F->depth = base, imm(0, NIL);
     if (n && !tiering) callSites.push_back({t.sym, std::move(args), file, srcStart});
+    if (rest) {  // the window: the named ones (nil for optional ones left out), then the rest in a list, in x0
+      if (n) st(0, slot());
+      for (; n < named; n++) imm(0, NIL), st(0, slot());
+      collect(base + named, n - named, H_LIST), n = a;
+    } else if (n < a) {  // the optional ones left out: nil (the last argument is in x0, the others in the window)
+      if (n) st(0, slot());
+      for (; n < a - 1; n++) imm(0, NIL), st(0, slot());
+      imm(0, NIL), n = a;
+    }
 #if FUT_OPT_TU
     if (inlineCall(t.sym, base, n)) return;
 #endif
@@ -1601,9 +1658,10 @@ struct Compiler : Gen, Namespaces {
     if (!at('(') || cur.nl) fail("@syntax expected the arguments of the function to spawn: spawn f(args)");
     next();
     std::vector<int> origins;
-    int lb = F->depth, n = exprList(')', false, nullptr, &origins);
+    int lb = F->depth, n = exprList(')', false, nullptr, &origins, true);
     effDid(INT_MIN, EFF_SPAWN), effSpawned(spawned, std::move(origins));  // the isolate may do what this one may
-    collect(lb, n, H_LIST), st(0, slot());
+    if (n >= 0) collect(lb, n, H_LIST);
+    st(0, slot());
     gmem(0, findGlobal(intern("spawn@"))->slot), st(0, base), callWindow(base, 2, 0, false);
   }
 
@@ -1834,8 +1892,9 @@ struct Compiler : Gen, Namespaces {
       case T_STR: return strLit(t), typedValue(TY_STR);
       case '(': { LV v; v.num = expr(1, &v.path); return expect(')'), v; }
       case '{': return mapLit(), literalEnd = prevEnd, typedValue(TY_MAP);
-      case '[': { int base = F->depth, n = exprList(']'); return collect(base, n, H_LIST), literalEnd = prevEnd, typedValue(TY_LIST); }
+      case '[': { int base = F->depth, n = exprList(']', false, nullptr, nullptr, true); return n >= 0 ? collect(base, n, H_LIST) : void(), literalEnd = prevEnd, typedValue(TY_LIST); }
       case T_ID: break;
+      case T_SPREAD: failAt(t.p, t.line, "@syntax ...xs spreads a list into a call's arguments or a list's items, not here");
       default: failAt(t.p, t.line, t.t == T_EOF ? "@syntax unexpected end of file" : "@syntax unexpected '%c'", t.t);
     }
     switch (t.sym) {
@@ -2185,6 +2244,18 @@ struct Compiler : Gen, Namespaces {
         ifEnd(end);
         F->facts &= thenFacts, F->live |= thenLive;
         num = yes && otherwise;
+      } else if (t == T_NULLISH) {  // a ?? b: a unless it is nil (false stays false, unlike ||)
+        Cond no = nonNilCond();
+        thenBegin(no);
+        auto facts = F->facts;
+        bool live = F->live;
+        int end = elseBegin(no, true);
+        auto thenFacts = F->facts;
+        bool thenLive = F->live;
+        F->facts = facts, F->live = live;
+        expr(p + 1);
+        ifEnd(end);
+        F->facts &= thenFacts, F->live |= thenLive;  // num stays: a number is never nil, so then the result is a
       } else if (t == T_AND || t == T_OR) {
         int j = shortBegin(t == T_AND);
         auto f = F->facts;  // the right side may not run
@@ -2280,7 +2351,7 @@ struct Compiler : Gen, Namespaces {
       if (p.t == '{' && d == 0 && ends) return false;
       if (p.t == '(' || p.t == '[' || p.t == '{') d++;
       else if ((p.t == ')' || p.t == ']' || p.t == '}') && --d < 0) return false;
-      else if (p.t == '?' && d == 0) return true;
+      else if ((p.t == '?' || p.t == T_NULLISH) && d == 0) return true;
       ends = p.t == T_NUM || p.t == T_STR || p.t == ')' || p.t == ']' || p.t == '}' ||
              (p.t == T_ID && (p.sym >= NKW || p.sym == K_true || p.sym == K_false || p.sym == K_nil || p.sym == K_self));
     }
@@ -2307,6 +2378,17 @@ struct Compiler : Gen, Namespaces {
     if (at('{')) return block(), false;
     if (at(T_ID) && cur.sym == S_parallel && peek().t == T_ID && peek().sym == K_for) return next(), parallelFor(), false;
     if (at(T_ID) && cur.sym == S_shared && peek().t == T_ID && peek().sym == K_var && !peek().nl) return next(), sharedVar(), false;
+    if (at(T_ID) && cur.sym >= NKW && peek().t == ':') {  // outer: for x in xs { ... break outer }
+      Lexer s = lx;
+      s.next();
+      if (Tok k = s.next(); k.t == T_ID && !k.nl && (k.sym == K_for || k.sym == K_while)) {
+        Tok name = cur;
+        for (Loop* l = F->loop; l; l = l->outer)
+          if (l->label == name.sym) failAt(name.p, name.line, "@duplicate a loop inside the loop labeled '%s' can't be labeled '%s' too", symName(name.sym).c_str(), symName(name.sym).c_str());
+        next(), next(), F->loopLabel = name.sym;
+        return stmt();
+      }
+    }
     if (at(T_ID)) switch (cur.sym) {
         case K_var: {
           next();
@@ -2393,12 +2475,21 @@ struct Compiler : Gen, Namespaces {
           next();
           if (!F->loop && F->parVar >= 0) failAt(prev.p, prev.line, "@parallel a parallel for's body can't %s: every iteration runs", name(prev.sym));
           if (!F->loop) failAt(prev.p, prev.line, "@misplaced '%s' outside a loop", name(prev.sym));
-          for (int i = F->atomics; i > F->loop->atomics; i--)
-            i == 1 && F->retry ? commitOrRetry(false) : callNative("atomic@end", true);
-          for (int i = F->handles; i > F->loop->handles; i--) callNative("handle@end", true);
-          if (prev.sym == K_break) F->loop->out &= F->facts;
-          else assumeHeld(*F->loop);
-          leaveTries(F->loop->tries), jump(*F->loop, prev.sym == K_break), F->live = false;
+          {
+            bool brk = prev.sym == K_break;
+            Loop* to = F->loop;  // break outer / continue outer: the enclosing loop labeled outer
+            if (at(T_ID) && !cur.nl && cur.sym >= NKW) {
+              Loop* l = F->loop;
+              while (l && l->label != cur.sym) l = l->outer;
+              if (l) to = l, next();
+            }
+            for (int i = F->atomics; i > to->atomics; i--)
+              i == 1 && F->retry ? commitOrRetry(false) : callNative("atomic@end", true);
+            for (int i = F->handles; i > to->handles; i--) callNative("handle@end", true);
+            if (brk) to->out &= F->facts;
+            else assumeHeld(*to);
+            leaveTries(to->tries), jump(*to, brk), F->live = false;
+          }
           return false;
         case K_class: case K_import: fail("@misplaced '%s' is only allowed at top level", name(cur.sym));
         case K_fn:
@@ -2600,7 +2691,7 @@ struct Compiler : Gen, Namespaces {
       if (t.t == T_EOF || t.t == T_ERR || (d == 0 && (t.t == ';' || (t.nl && !prec(t.t))))) break;
       if (t.t == '(' || t.t == '[' || t.t == '{') d++;
       else if (t.t == ')' || t.t == ']' || t.t == '}') { if (--d < 0) break; }
-      else if (d == 0 && (t.t == T_OR || t.t == '?')) return false;
+      else if (d == 0 && (t.t == T_OR || t.t == T_NULLISH || t.t == '?')) return false;
       else if (d == 0 && t.t == T_AND) any = true;
     }
     return any;
@@ -2832,7 +2923,8 @@ struct Compiler : Gen, Namespaces {
     if (nav) F->locals.back().symbol = id;
   }
   static constexpr const char* defaultArgument =
-      "@syntax fut has no default arguments; pass a map of options, e.g. fn f(a, opts: {b: num?})";
+      "@syntax fut has no default arguments; mark the parameter optional (fn f(a, b?: num)) and write b ?? 1 where it is used";
+  int lastOpt = 0;  // the function just compiled: how many of its last parameters are optional | a ...rest one << 8
   // Compile `(params) { body }` and queue it to be installed behind `stub`. Returns the arity.
   int function(Fun& f, int cls, bool init, const std::string& nm, u32* stub, Fn* fn) {
     f.cls = cls, f.init = init, f.k.name = nm, f.k.file = file;
@@ -2848,6 +2940,8 @@ struct Compiler : Gen, Namespaces {
     if (cls < 0 && !f.lambda && !f.test) f.stub = stub;
     std::vector<int> homes;
     std::vector<std::pair<int, Ty>> ptys;  // each declared parameter's symbol and type
+    int opt = 0;                           // how many of the last are optional (`b?`)
+    bool rest = false;                     // the last is ...xs: the arguments past the others, in a list
     bool edecl = false;                    // declared effects, their bits and their text (`! io, clock`)
     uint64_t emask = 0;
     std::string etext;
@@ -2869,11 +2963,18 @@ struct Compiler : Gen, Namespaces {
       expect('(');
       if (!accept(')')) {
         do {
+          if (rest) failAt(cur.p, cur.line, "@syntax ...%s collects the arguments past the others: it must be the last parameter", name(homes.empty() ? 0 : f.locals.back().sym));
+          rest = accept(T_SPREAD);
           int s = ident(), h = home();  // not d8..: arguments arrive, and calls pass them, in x registers
           Tok param = prev;
           f.locals.push_back({s, h}), homes.push_back(h);
+          bool optional = accept('?');  // b?: callers may leave it out (then it is nil)
+          if (optional && rest) failAt(prev.p, prev.line, "@syntax ...%s is never left out (with no arguments past the others, it is []): drop the '?'", name(s));
+          if (optional) opt++;
+          else if (opt && !rest) failAt(param.p, param.line, "@syntax a required parameter can't follow an optional one: put '%s' before them, or make it optional too", name(s));
           std::string_view written;
           ptys.push_back({s, declaredType(written)});
+          if (Ty& t = ptys.back().second; optional && t.code && t.code != TY_ANY && !(t.code & TY_OPT)) t.code |= TY_OPT, t.text += "?";
           if (nav) {
             int id = f.locals.back().symbol = indexLocal(param, "parameter", written);
             if (id >= 0 && ptys.back().second.code) nav->paramTypes[id] = ptys.back().second.code;
@@ -2924,7 +3025,7 @@ struct Compiler : Gen, Namespaces {
         g.params.clear();
         for (auto& [s, ty] : ptys) g.types.push_back(ty.code), g.params.push_back(s), g.text += (g.text.size() > 1 ? ", " : "") + (ty.code ? ty.text : "_");
         g.types.push_back(r.code), g.text += ")" + (r.code ? ": " + r.text : "");
-        g.eff = edecl, g.effMask = emask, g.effText = etext;
+        g.eff = edecl, g.effMask = emask, g.effText = etext, g.opt = opt, g.rest = rest;
       }
     }
     int arity = (int)homes.size();
@@ -2957,8 +3058,9 @@ struct Compiler : Gen, Namespaces {
     if (!f.arrow) block();
     else scope([&] { while (!accept('}')) at(T_EOF) ? fail("@syntax expected '}'") : item(Statement, [&] { stmt(); }); });
     if (f.live) f.retNum = false;  // can end without a return: returns nil
+    lastOpt = opt | rest << 8;  // (after the body: a lambda in it sets its own)
     if (f.inl) return finish(), F = outer, arity;  // (inlined: its code is in the caller's)
-    pend.push_back({stub, fn, arity, finish(), owner, f.lambda || f.test, {}, envFor(file)});  // a test body is installed like a lambda
+    pend.push_back({stub, fn, arity | opt << 16 | rest << 24, finish(), owner, f.lambda || f.test, {}, envFor(file)});  // a test body is installed like a lambda; arity: as shapeOf
     if (tier && (f.lambda || spans[nm].end)) {
       Span sp = f.lambda ? Span{textAt, prevEnd, textLine} : spans[nm];
       pend.back().tier = {nm, std::string(sp.start, sp.end), file, sp.line, cls, cls < 0 && !f.lambda ? intern(nm) : -1, init, stub, nullptr, nullptr, fn, false};
@@ -3003,7 +3105,7 @@ struct Compiler : Gen, Namespaces {
     Lexer s = lx;
     Tok p, t = cur;
     for (int d = 0; t.t != T_EOF && t.t != T_ERR && !clauseEnds(d, p, t); p = t, t = s.next(), d += nesting(p))
-      if (d == 0 && (t.t == T_OR || t.t == '?')) return true;
+      if (d == 0 && (t.t == T_OR || t.t == T_NULLISH || t.t == '?')) return true;
     return false;
   }
   // The names a contract's clauses see: self, the function's parameters and, in ensures, result. Code is attributed to
@@ -3173,7 +3275,7 @@ struct Compiler : Gen, Namespaces {
     std::string q = symName(s);
     if (unchanged(q)) return fnDefs.push_back({s, recs[q].arity});
     Fun f;
-    owner = q, fnDefs.push_back({s, function(f, -1, false, q, global(s).stub, nullptr)});
+    owner = q, fnDefs.push_back({s, function(f, -1, false, q, global(s).stub, nullptr) | lastOpt << 16});
   }
   // Scalar defaults are shared by all instances.
   V constant() {
@@ -3651,9 +3753,10 @@ struct Compiler : Gen, Namespaces {
     bool ext = false;  // after `extern` (a C function: no body)
     // The parameters after a declaration's name: how many (a name after `(` or `,`; one after `:` is a type), and
     // whether its result is declared `: num` (and nothing else: `: num?` may be nil).
-    auto params = [&](bool* retNum = nullptr, Lexer* after = nullptr) {
+    auto params = [&](bool* retNum = nullptr, Lexer* after = nullptr, int* opt = nullptr, bool* rest = nullptr) {
       Lexer s = L;
       int n = 0, last = '(';
+      bool named = false;  // the last token was a parameter's name (a `?` after it: optional)
       if (lex(s).t != '(') return 0;
       for (int d = 1; d > 0; ) {  // a name after `(` or `,` at the parameters' own level (not inside a {shape})
         Tok a = lex(s);
@@ -3661,7 +3764,10 @@ struct Compiler : Gen, Namespaces {
         if (d == 1 && a.t == '=') diagnose(a.p, a.line, defaultArgument);
         if (d == 1 && (a.t == '}' || (a.t == '{' && last != ':' && last != '|' && last != '<' && last != '(' && last != ','))) return n;
         if (d == 1 && a.nl && a.t == T_ID && (a.sym == K_var || a.sym == K_class || a.sym == K_import)) return n;
-        if ((d += nesting(a) + (a.t == '<') - (a.t == '>') - 2 * (a.t == T_SHR)) == 1) n += a.t == T_ID && (last == '(' || last == ',');
+        if (d == 1 && a.t == '?' && named && opt) ++*opt;
+        named = false;
+        if ((d += nesting(a) + (a.t == '<') - (a.t == '>') - 2 * (a.t == T_SHR)) == 1 && a.t == T_ID && (last == '(' || last == ',' || last == T_SPREAD))
+          n++, named = true, rest && last == T_SPREAD && (*rest = true);
         last = a.t;
       }
       if (after) *after = s;
@@ -3724,7 +3830,7 @@ struct Compiler : Gen, Namespaces {
           if (spans.count(qn)) failAt(t.p, t.line, "@duplicate '%s' is already defined", qn.c_str());
           Span& sp = spans[qn];
           Lexer after = L;
-          int n = sp.arity = params(&sp.retNum, &after);
+          int n = sp.arity = params(&sp.retNum, &after, &sp.opt, &sp.rest);
           open.push_back({qn, p.p, p.line, depth});
           if (!depth) declare(d, 'f', n | (sp.retNum ? 128 : 0));  // callers rely on a `: num` result
           if (nav) {
@@ -4068,7 +4174,7 @@ struct Compiler : Gen, Namespaces {
     // The interpreter gives each live body one of a fixed number of trampolines: a compile that needs more than are
     // free fails here, before it changes anything (the bodies it replaces keep theirs: they may still be running)
     size_t need = pend.size() + 1;  // its bodies, the top level, and a stale thunk for each fn whose arity changed
-    for (auto [s, a] : fnDefs) if (Global& g = global(s); g.o && g.o->kind == K::Fn && ((Fn*)g.o)->arity != a) need++;
+    for (auto [s, a] : fnDefs) if (Global& g = global(s); g.o && g.o->kind == K::Fn && shapeOf((Fn*)g.o) != a) need++;
     if (size_t room = jitRoom(); need > room)
       failAt(srcStart, 1, "@limit the interpreter runs at most 4096 functions at once: this compile adds up to %zu, and %zu are free", need, room);
     Code chunk = finish();
@@ -4300,7 +4406,8 @@ struct Compiler : Gen, Namespaces {
   // ---- checks that need every class: overrides, and `self.name` against declared fields ----
   // A class as this compile defines it, else as the running program has it (a class defined at the REPL may
   // extend one from the program).
-  struct ClassView { int super = -1; std::vector<std::pair<int, int>> methods; const std::vector<std::pair<int, V>>* fields = nullptr; const std::vector<Class::FieldType>* types = nullptr; };
+  struct ClassView { int super = -1; std::vector<std::pair<int, int>> methods;  // (sym, Span::shape)
+                    const std::vector<std::pair<int, V>>* fields = nullptr; const std::vector<Class::FieldType>* types = nullptr; };
   void diagnoseHere(const At& a, const char* fmt, const std::string& x, const std::string& y = "", const std::string& z = "", const std::string& w = "") {
     file = a.file, srcStart = a.src, lexAtEnd = false;
     diagnose(a.p, a.line, fmt, x.c_str(), y.c_str(), z.c_str(), w.c_str());
@@ -4408,7 +4515,7 @@ struct Compiler : Gen, Namespaces {
     static const int recv = intern("recv"), tryRecv = intern("tryRecv"), close = intern("close"), join = intern("join");
     static const int builtins[] = {S_len, S_pop, S_push, S_has, S_remove, S_keys, S_values, S_send, S_done, intern("slice"), intern("byte"),
                                    intern("find"), intern("split"), intern("trim"), intern("bytes"), intern("cross"), intern("dot"),
-                                   intern("fill"), intern("length"), intern("normalize"), intern("toList"), recv, tryRecv, close, join};
+                                   intern("fill"), intern("length"), intern("normalize"), intern("toList"), intern("text"), recv, tryRecv, close, join};
     struct R { uint64_t eff = 0, maybe = 0, calls = 0; bool unknown = false; std::set<int> via; };
     std::unordered_map<std::string, R> r;
     for (auto& [k, e] : effFns) {
@@ -4424,7 +4531,7 @@ struct Compiler : Gen, Namespaces {
       auto all = [&](int m, auto keep) {
         if (auto it = named.find(m); it != named.end())
           for (auto& [cls, k] : it->second)
-            if (keep(cls) && (c.kind == 'c' || !spans.contains(k) || spans[k].arity == (int)c.args.size())) out.push_back(k);
+            if (keep(cls) && (c.kind == 'c' || !spans.contains(k) || ((spans[k].rest || spans[k].arity >= (int)c.args.size()) && spans[k].arity - spans[k].rest - spans[k].opt <= (int)c.args.size()))) out.push_back(k);
       };
       switch (c.kind) {
         case 'f': out.push_back(symName(c.sym)); break;
@@ -4512,7 +4619,7 @@ struct Compiler : Gen, Namespaces {
     for (auto& cd : classes) {
       auto [it, inserted] = views.try_emplace(cd.sym, ClassView{cd.super, {}, &cd.fields, &cd.ftypes});
       if (inserted) for (auto& [m, f] : cd.methods) if (m != invariantSym())
-        it->second.methods.push_back({m, spans[symName(cd.sym) + "." + symName(m)].arity});
+        it->second.methods.push_back({m, spans[symName(cd.sym) + "." + symName(m)].shape()});
     }
     auto view = [&](int sym) -> const ClassView* {
       if (auto it = views.find(sym); it != views.end()) return &it->second;
@@ -4523,7 +4630,7 @@ struct Compiler : Gen, Namespaces {
       v.super = c->super ? (int)c->super->name : -1;
       v.fields = &c->fields;
       v.types = &c->ftypes;
-      for (auto& [m, f] : c->methods) if (m != invariantSym()) v.methods.push_back({m, f->arity - 1});
+      for (auto& [m, f] : c->methods) if (m != invariantSym()) v.methods.push_back({m, shapeOf(f) - 1});  // as spans: the declared parameters (not self)
       return &v;
     };
     for (auto& cd : classes) {
@@ -4551,8 +4658,12 @@ struct Compiler : Gen, Namespaces {
         if (owner < 0 && w.over) diagnoseHere(w.at, "@override '%s' is marked override, but no superclass of %s has a method '%s'", m, symName(cd.sym), m);
         if (owner < 0) continue;
         if (!w.over) diagnoseHere(w.at, "@override '%s' overrides %s: write 'override fn %s' if that is intended", m, symName(owner) + "." + m, m);
-        if (int mine = spans[q].arity; mine != arity)
-          diagnoseHere(w.at, "@override '%s' takes %s, but %s, which it overrides, takes %s", m, params(mine), symName(owner) + "." + m, params(arity));
+        if (int mine = spans[q].arity; mine != (arity & 0xffff))
+          diagnoseHere(w.at, "@override '%s' takes %s, but %s, which it overrides, takes %s", m, params(mine), symName(owner) + "." + m, params(arity & 0xffff));
+        else if (spans[q].opt != (arity >> 16 & 0xff))
+          diagnoseHere(w.at, "@override '%s' must make the same parameters optional as %s, which it overrides (its last %s)", m, symName(owner) + "." + m, std::to_string(arity >> 16 & 0xff));
+        else if (spans[q].rest != (arity >> 24 & 1))
+          diagnoseHere(w.at, "@override '%s' and %s, which it overrides, must both end in ...rest or neither", m, symName(owner) + "." + m);
         // Callers that hold a superclass's instance rely on its method's types, so an override declares the same.
         auto a = sigs.find(symName(owner) + "." + m), b = sigs.find(q);
         if (a != sigs.end() && b != sigs.end() && a->second.types != b->second.types)
@@ -4703,15 +4814,17 @@ struct Compiler : Gen, Namespaces {
       auto it = sigs.find(callee);
       if (it == sigs.end()) continue;
       const Sig& s = it->second;
-      if ((c.cls >= 0 || c.recv) && c.args.size() != s.params.size()) {
+      size_t n = s.params.size() - s.rest;  // the ones before ...rest
+      if ((c.cls >= 0 || c.recv) && ((c.args.size() > n && !s.rest) || c.args.size() + s.opt < n)) {
         std::string ps;
-        for (size_t i = 0; i < s.params.size(); i++) ps += (i ? ", " : "") + symName(s.params[i]) + (s.types[i] ? ": " + typeText(s.types[i]) : "");
-        size_t n = s.params.size();
+        for (size_t i = 0; i < s.params.size(); i++)
+          ps += (i ? ", " : "") + std::string(i == n ? "..." : "") + symName(s.params[i]) + (i < n && i + s.opt >= n ? "?" : "") + (s.types[i] ? ": " + typeText(s.types[i]) : "");
+        std::string count = s.rest ? "at least " + std::to_string(n - s.opt) : (s.opt ? std::to_string(n - s.opt) + " to " : "") + std::to_string(n);
         diagnoseHere(At{c.at, c.line, c.file, c.src}, "@arity %s expects %s (%s), got %s", c.recv ? callee + "()" : symName(c.cls) + "()",
-                     std::to_string(n) + (n == 1 ? " argument" : " arguments"), ps, std::to_string(c.args.size()));
+                     count + (count == "1" || count == "at least 1" ? " argument" : " arguments"), ps, std::to_string(c.args.size()));
         continue;
       }
-      for (size_t i = 0; i < c.args.size() && i < s.params.size() && i + 1 < s.types.size(); i++)
+      for (size_t i = 0; i < c.args.size() && i < n && i + 1 < s.types.size(); i++)
         if (uint64_t d = s.types[i], v = valueType(c.args[i]); contradicts(d, v, related))
           diagnoseHere(At{c.args[i].p, c.args[i].line, c.file, c.src}, "@type argument '%s' of %s must be %s, got %s", symName(s.params[i]),
                        c.cls >= 0 ? symName(c.cls) + "()" : c.recv ? callee + "()" : std::string(display(symName(c.callee))), typeText(d), staticText(v));
@@ -4827,7 +4940,7 @@ struct Compiler : Gen, Namespaces {
     std::unordered_map<void*, void*> remap;
     for (auto [s, a] : fnDefs) {
       Global& g = global(s);
-      if (!g.o || g.o->kind != K::Fn || ((Fn*)g.o)->arity == a) continue;
+      if (!g.o || g.o->kind != K::Fn || shapeOf((Fn*)g.o) == a) continue;
       u32* fresh = newStub();
       patchStub(g.stub, staleThunk(s));
       remap[g.stub] = fresh, g.stub = fresh;
@@ -4848,7 +4961,7 @@ struct Compiler : Gen, Namespaces {
         for (auto [l, c] : t.osr) if (c) jitRetire(c);
         t = std::move(p.tier), t.stub = p.stub, t.body = body;
       }
-      if (p.fn) p.fn->arity = p.arity;
+      if (p.fn) setShape(p.fn, p.arity);
       if (p.lambda && p.owner.ends_with(".inv@")) {  // a class's invariants, compiled every time: the old body goes
         u32*& old = invBodies[p.owner];
         if (old) jitRetire(old);
@@ -4883,7 +4996,7 @@ struct Compiler : Gen, Namespaces {
     }
     for (auto [s, a] : fnDefs) {
       Fn* f = globalObj<Fn>(s);
-      f->code = global(s).stub, f->arity = a;
+      f->code = global(s).stub, setShape(f, a);
     }
     for (auto& e : externs) {
       Fn* f = globalObj<Fn>(e.sym);

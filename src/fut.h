@@ -154,7 +154,12 @@ struct List : Obj {
     std::vector<uint8_t>().swap(bits);
   }
 };
-struct Fn : Obj { static constexpr K KIND = K::Fn; void* code; int arity, name, op = 0; };  // op: an effect operation (effects.cpp)
+struct Fn : Obj { static constexpr K KIND = K::Fn; void* code; int arity, name, op = 0, opt = 0; bool rest = false; };  // op: an effect operation (effects.cpp); opt: how many of its last parameters are optional (`b?`); rest: the last is ...xs (counted in arity)
+void* padStub(int arity);  // jit.cpp: loads x0.. (and x8 past 8) from vm->padBuf, then jumps to vm->padTo
+extern void* boundCode;  // the code of o.m as a value (jit.cpp, wasm.cpp: made at init): a closure over [o, m] calls m with o as self
+inline int shapeOf(const Fn* f) { return f->arity | f->opt << 16 | f->rest << 24; }  // as the compiler compares them (Span::shape)
+inline void setShape(Fn* f, int s) { f->arity = s & 0xffff, f->opt = s >> 16 & 0xff, f->rest = s >> 24 & 1; }
+inline bool arityFits(const Fn* f, int n) { return (f->rest || n <= f->arity) && n >= f->arity - f->rest - f->opt; }  // n arguments (closures, methods: with the first)
 inline u32 classCount;
 // A class's field layout: field syms, the index being the slot. Every isolate shares it. It only grows, under
 // layoutMu, so a field's slot never changes (each isolate's caches stay right) and readers need no lock.
@@ -308,6 +313,7 @@ V fiberResume(V f, V v);
 V rt_yield(V v);
 void sleepFor(double seconds);
 double now();  // seconds, monotonic
+std::string jsonNumber(double d);  // a finite number as JSON writes it (shortest digits; 1e+21; -0 is 0)
 // A list's std::vectors, which JIT code reads and appends to: the elements, then the end and the capacity's end as
 // pointers (macOS's libc++) or as counts (wasm's). rtInit checks which. LIST_B: a compact list's bytes (List).
 constexpr int LIST_V = offsetof(List, vals), LIST_B = offsetof(List, bits);
@@ -424,7 +430,7 @@ struct VM { void* limit; u32 poll; void* handler; u32 txn; Run runs[NCLS + 1]; v
 // and the values its stub carries over from the tier-1 frame, which the optimized code's entry reads.
 constexpr int OSRMAX = 64;
 // epoch: &pollEpoch (the optimizing tier's epoch checks: one load from x28, not an address built)
-struct VM { u32 poll, txn; void* limit; void* handler; Run runs[NCLS + 1]; void* helpers[NH]; uint64_t allowed; V hstack; u32 who, budgets; uint64_t inv; V invObj; int64_t fuel; u32* epoch; V globals[MAXG]; IC ics[MAXIC]; void* osr; V osrBuf[OSRMAX]; };
+struct VM { u32 poll, txn; void* limit; void* handler; Run runs[NCLS + 1]; void* helpers[NH]; uint64_t allowed; V hstack; u32 who, budgets; uint64_t inv; V invObj; int64_t fuel; u32* epoch; V globals[MAXG]; IC ics[MAXIC]; void* osr; V osrBuf[OSRMAX]; void* padTo; V padBuf[64]; };  // pad*: a call that leaves optional parameters out (rt_prep, padStub)
 #endif
 // The running isolate's VM block (JIT code has it in x28). Each isolate has its own: its globals, inline caches,
 // allocation runs and handler chain. vmNew makes one for a new isolate (helpers set, caches empty, globals nil).
@@ -460,6 +466,7 @@ constexpr int GOFF(int g) { return EOFF + 56 + 8 * g; }
 constexpr u32 VM_HANDLER = 16;
 constexpr u32 IOFF(int i) { return (GOFF(MAXG) + 15) / 16 * 16 + 16 * i; }
 constexpr u32 OSROFF = IOFF(MAXIC);  // (native) vm->osr; vm->osrBuf just after it
+constexpr u32 PADOFF = OSROFF + 8 + 8 * 64;  // (native) vm->padTo; vm->padBuf just after it
 int newIC(bool set = false);  // set: a field store's, which must miss while a transaction is open
 std::vector<IC> polyIC(int i);  // the (header, val) pairs a polymorphic cache has held (2 to 4), or none
 void discardICs(int first);  // an unpublished compile's slots, under codeMu
@@ -629,6 +636,8 @@ bool revertReload(const std::vector<int>& newVars, std::string* err);  // its co
 [[noreturn]] void compileFail(const std::string& msg, bool atEnd);  // natively throws CompileError; in wasm, longjmps
 bool readFile(const std::string& path, std::string& out);
 bool saveFile(const std::string& path, const std::string* text);  // null text: remove the file
+bool listDir(const std::string& path, std::vector<std::string>& out);  // a directory's entries, sorted (false: not one)
+extern std::vector<std::string> programArgs;  // what follows the program's file on the command line: args()
 std::string canonicalPath(const std::string& path);
 #if !__wasm__
 extern bool deferTestLibraries, hasTestLibraries;
@@ -693,6 +702,7 @@ void isolateRoot();          // this thread runs a program (main, a test run, on
 std::string isolatesFinish(bool failed);  // the root's program ended: wait for the isolates it started (stopping them
                                           // if it failed); what went wrong among them (a deadlock, an unjoined failure)
 void isolatesMark(void (*mark)(V));
+bool isolateCancelled();     // ... because its task was cancelled (t.cancel())
 bool isolateStopped();       // this isolate was asked to stop (rt_poll raises)
 void isolateYield();         // rt_poll: its turn on a pool thread is up (vm->poll bit 8), so others may run
 void isolatePoint();         // a seeded program may switch isolates here (each channel operation, print)
@@ -734,6 +744,7 @@ void testInit();
 // The strings and headers are borrowed from the request value.
 struct FetchRequest { std::string_view url, method = "GET", body; Map* headers = nullptr; double timeout = 60, idleTimeout = 0; };  // idleTimeout 0: none
 std::string_view strViewArg(V, const char* fn, const char* what);
+std::string_view bytesViewArg(V, const char* fn, const char* what);  // a str or a u8s
 double numArg(V, const char* fn, const char* what);
 FetchRequest fetchRequest(V, const char* fn);
 void sysInit();  // fetch, exec, files, env (Wasm has fetch and fetchAll through its host)
@@ -746,7 +757,22 @@ void mapSet(Map*, V key, V v);
 std::string* outBase();  // where print() goes outside any `expect prints { }` capture (an isolate's workers print there)
 struct ProcResult { int code = 0; std::string out, err; bool timedOut = false; };
 // Run this fut executable with args, then file (or a temporary file holding *source); false if it could not start.
-int reap(int pid, std::vector<std::pair<int, std::string*>> pipes, double timeout, bool& timedOut);  // native only
+int reap(int pid, std::vector<std::pair<int, std::string*>> pipes, double timeout, bool& timedOut,
+         const std::atomic<bool>* cancel = nullptr);  // native only; cancel: kill the process once it's set
+// A background call (`spawn fetch(req)`: docs/isolates.md, "Background calls"): the builtin's work, on a thread of
+// its own. bgJob checks and copies the arguments (raising as the builtin would) and returns nullptr for a builtin
+// that has no background form (or in a build without threads: the call runs at spawn).
+struct BgJob {
+  std::atomic<bool> cancel{false};
+  virtual ~BgJob() = default;
+  virtual void work() = 0;  // on its thread: C++ data only, no fut values
+  virtual V result() = 0;   // on the joiner's isolate: what the builtin returns
+  virtual void stop() {}    // cancel was just set: end work() early if waiting would take long
+};
+BgJob* bgJob(const std::string& name, const V* args);
+bool replayActive();      // fut --record / --replay: background calls run at spawn, so the log has them in order
+// spawn of a builtin operation: true if a handler answered (out: its result); else checks the call is allowed here
+int effSpawnOp(Fn* f, V* args, int n, V* out, void* ra);
 bool runProcess(const std::vector<std::string>& args, const std::string& file, const std::string* source, double timeout, ProcResult&);
 void testsBegin(const TestRun&);
 void* testStart(const TestCase&);                         // the code to call, or null (pending or filtered out: reported)

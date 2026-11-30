@@ -1,0 +1,36 @@
+// The public interface of package regex 0.1.0 (regex.fut), written by `fut api`. `fut test` fails while it is out of date.
+
+// Compiles pattern with flags (any of i m s u; "" if left out). A pattern that isn't valid throws
+// "regex /pattern/: what's wrong".
+pub fn compile(pattern: str, flags?: str): Regex
+
+// s with every character that means something in a pattern escaped.
+pub fn escape(s: str): str
+
+// The replacement text with $ patterns filled from match m of s.
+pub fn expand(with: str, m: map, s: str): str
+
+// A compiled pattern. groups: how many capturing groups; names: group name -> number.
+pub class Regex {
+  var flags: str = ""
+  var groups: num = 0
+  var names: map = {}
+  var prog: any = nil
+  var source: str = ""
+  // Every match, left to right, not overlapping (after an empty match the next starts a character on).
+  fn all(s: str): list
+  fn init(source: str, flags: str)
+  // The first match at or after byte from (0 if left out) of s, or nil: {start, end, text, groups (groups[0] the
+  // whole match; nil: a group that took no part), named, spans ([start, end] per group, or nil)}.
+  fn match(s: str, from?: num): map?
+  // The match starting exactly at byte at of s, or nil.
+  fn matchAt(s: str, at: num): map?
+  // s with matches replaced (all, or the first count): with is a fn(match): str, or a str where $& is the match,
+  // $1..$99 and $<name> its groups, $` and $' what's before and after it, $$ a $.
+  fn replace(s: str, with: any, count?: num): str
+  // The pieces of s between matches, each match's groups in between (as JavaScript's split; an empty match at the
+  // very start or end splits nothing). At most limit pieces if given.
+  fn split(s: str, limit?: num): list
+  // Does s have a match?
+  fn test(s: str): bool
+}

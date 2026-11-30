@@ -920,6 +920,10 @@ export async function createFut(opts) {
       return b ? ((held = b), b.length) : -1;
     },
     take(dst) { u8().set(held, dst); },
+    list(p) {  // a directory's entries, each ended by \0 (opts.list(path): names, or null)
+      const names = opts.list?.(cstr(p));
+      return names ? ((held = enc.encode(names.map((n) => n + "\0").join(""))), held.length) : -1;
+    },
     save: (p, t) => (opts.save?.(cstr(p), t ? cstr(t) : null) ? 1 : 0),
     extern: (lib, name) => externLookup(cstr(lib), cstr(name)),
     ffi: S(ffi),
@@ -996,6 +1000,7 @@ export async function createFut(opts) {
   if (opts.heapMB) ex.fut_heap(opts.heapMB);  // the heap's size (default 256 MB): a Cloudflare Worker has 128 MB in all
   ex.fut_init((opts.verbose ? 1 : 0) | (opts.noTier ? 2 : 0) | (opts.interp ? 4 : 0) | (opts.opt ?? true ? 16 : 0) | (opts.hotTest ? 32 : 0) | (opts.osr === false ? 64 : 0)), (pollAt = ex.fut_poll());
   if (opts.std) withStr(opts.std, (p) => ex.fut_std(p));
+  for (const a of opts.args ?? []) withStr(a, (p) => ex.fut_arg(p));  // args(): what follows the program's file
   if (opts.poolSize) ex.fut_threads(opts.poolSize);  // fut-mt.wasm: at most this many threads run isolates (default cores)
   if (opts.seed || (shared && !opts.threads)) ex.fut_seed(opts.seed || 1);  // (no threads: seeded, on this one)  // how a program's isolates interleave (default 1)  // where the standard library's packages are
   lastPatch = startState = stateNow();  // (fut_state is fut_patch's first part: what a patch is a delta of)
