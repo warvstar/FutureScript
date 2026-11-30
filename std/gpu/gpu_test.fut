@@ -379,6 +379,38 @@ test "packed resources: gpuPack's bytes, set on the GPU as on the CPU" {
   expect gpuUnpack(stir, "Cells.cells", back)[4].n == (0xfffffff4 * 3 + 4) % 0x100000000
 }
 
+// Atomics: invocations add, take the least and claim a slot at once, on the GPU as one after another on the CPU
+type Stats = {count: atomic<u32>, low: atomic<i32>, first: atomic<u32>, claims: atomic<u32>}
+type Hist = {stats: storage<Stats>, bins: storage<list<atomic<u32>>>, vals: storage<list<num>>}
+gpu compute(64) fn tally(c: ComputeIn, h: Hist) {
+  if c.x >= h.vals.len() { return }
+  var b: u32 = h.vals[c.x] * h.bins.len()
+  h.bins[b].add(1)
+  h.stats.count.add(1)
+  var k: i32 = h.vals[c.x] * 1000
+  h.stats.low.min(k - 500)
+  var r = h.stats.first.compareExchange(0, c.x + 1)
+  if r.exchanged { h.stats.claims.add(1) }
+}
+
+test "atomics: what many invocations add up to, on the GPU as on the CPU" {
+  var vals = f32s(1000)
+  for i in 0..1000 { vals[i] = ((i * 7919) % 1000) / 1000 }
+  var stats = {count: 0, low: 0, first: 0, claims: 0}
+  var sbuf = g.storage(gpuPack(tally, "Hist.stats", stats))
+  var bins = g.storage(u32s(16))
+  var k = g.compute({entry: tally, groups: [g.group({stats: sbuf, bins: bins, vals: g.storage(vals)})]})
+  g.run(k, 1000)
+  var cpu = {stats: stats, bins: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], vals: vals}
+  for i in 0..1024 { tally({x: i, y: 0, z: 0, local: i % 64}, cpu) }
+  var back = gpuUnpack(tally, "Hist.stats", sbuf.read(u8s(16)))
+  var hist = bins.read(u32s(16))
+  var same = true
+  for i in 0..16 { if hist[i] != cpu.bins[i] { same = false } }
+  expect same && hist[0] == 63 && cpu.stats.count == 1000 && back.count == 1000 && back.low == -500 && cpu.stats.low == -500
+  expect back.claims == 1 && cpu.stats.claims == 1 && back.first >= 1 && back.first <= 1000 && cpu.stats.first == 1
+}
+
 // Const parameters: each set of values its own pipeline, without the resources the values rule out
 type Out = {vals: storage<list<num>>}
 type Extra = {bias: storage<list<num>>}

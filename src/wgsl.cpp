@@ -67,7 +67,7 @@ std::string intLit(double n, int ty) { return ty == I32 ? i32Lit(n) : u32Lit(n);
 // fut's % takes the sign of the divisor; WGSL's on i32s, the dividend's
 const char* const IMOD = "fn fut_imod(a: i32, b: i32) -> i32 {\n  let r = a % b;\n  return select(r, r + b, r != 0i && ((r < 0i) != (b < 0i)));\n}\n";
 
-const char* const TY_NAMES[] = {"f32", "u32", "bool", "vec2f", "vec3f", "vec4f", "mat2x2f", "mat3x3f", "mat4x4f", "f32", "a table", "nothing", "i32", "texture_2d<f32>", "sampler", "a table of textures"};
+const char* const TY_NAMES[] = {"f32", "u32", "bool", "vec2f", "vec3f", "vec4f", "mat2x2f", "mat3x3f", "mat4x4f", "f32", "a table", "nothing", "i32", "texture_2d<f32>", "sampler", "a table of textures", "atomic<u32>", "atomic<i32>"};
 
 // A gpu var as its translation reads it: its place among the unit's tables, and its shape (no dims: a number).
 struct TableRef { std::string name; int index = 0, elem = F32; std::vector<uint32_t> dims; };
@@ -93,6 +93,19 @@ struct GpuCtx {  // what one translation (a gpu fn and what it uses, from its fi
     else st.fields = {{"x", U32}, {"y", U32}, {"z", U32}, {"local", U32}};
     u.structs.push_back(std::move(st));
     return STRUCT + (int)u.structs.size() - 1;
+  }
+  // CompareExchangeU32, CompareExchangeI32: an atomic's compareExchange's result, {old, exchanged}
+  int exchange(int et) {
+    std::string name = et == I32 ? "CompareExchangeI32" : "CompareExchangeU32";
+    for (size_t i = 0; i < u.structs.size(); i++) if (u.structs[i].name == name) return STRUCT + (int)i;
+    u.structs.push_back({name, {{"old", et}, {"exchanged", BOOL}}});
+    return STRUCT + (int)u.structs.size() - 1;
+  }
+  bool holdsAtomic(int t) const {  // an atomic, or a struct or list holding one: never a value (WGSL's rule)
+    if (isAtomic(t)) return true;
+    if (isArray(t)) return holdsAtomic(u.arrays[t - ARRAY].elem);
+    if (isStruct(t)) for (auto& [_, ft] : u.structs[t - STRUCT].fields) if (holdsAtomic(ft)) return true;
+    return false;
   }
   const Sig& sig(Key k);
   const TableRef& table(Key k);
@@ -122,6 +135,7 @@ struct Tr {
   std::vector<Slot> slots;
   int result = VOID, tmp = 0;
   int arms = 0;  // match arms open inside the innermost loop: WGSL's break there would leave only the switch
+  std::vector<std::pair<int, Tok>> exchanges;  // compareExchanges not yet a var's value (WGSL names its result's type in a let)
 
   [[noreturn]] void fail(const Tok& t, const std::string& m) { sh.failed(home, t.p, t.line, m), abort(); }
   void next() {
@@ -179,6 +193,14 @@ struct Tr {
       fail(f, n + " has no type " + symName(ts));
     }
     if (at('?') || at('|')) fail(cur, "a gpu fn's types are num, u32, i32, bool, vectors, matrices and the file's structs (no ? or |)");
+    if (n == "atomic" && at('<') && !cur.nl) {  // atomic<u32>, atomic<i32>: a storage buffer's, set by its methods
+      next();
+      Tok et = cur;
+      int e = type();
+      if (e != U32 && e != I32) fail(et, "an atomic holds a u32 or an i32 (atomic<u32>), not " + tyName(e));
+      closeAngle();
+      return e == I32 ? ATOMIC_I32 : ATOMIC_U32;
+    }
     if (n == "num" || n == "f32") return F32;
     if (n == "u32") return U32;
     if (n == "i32") return I32;
@@ -239,6 +261,7 @@ struct Tr {
     while (!accept('}')) {
       if (at(T_EOF)) fail(cur, "expected '}'");
       if (int s = stmt(); s >= 0) ss.push_back(s);
+      if (!exchanges.empty()) fail(exchanges[0].second, "compareExchange() is a var's value: var r = a.compareExchange(cmp, v), then r.old and r.exchanged");
     }
     scopes.pop_back();
     return sh.node(BLOCK, VOID, ss, ln());
@@ -349,7 +372,7 @@ struct Tr {
       et = es[0].first.t == WHOLE ? F32 : es[0].first.t;
       if (isScalar(et)) for (auto& [e, at0] : es) if (isScalar(e.t)) et = kind({-1, et}, e, at0);
     }
-    if (et == TABLE || et == VOID || isArray(et) || isGroup(et)) fail(es[0].second, "a gpu fn's list holds numbers, bools, vectors, matrices or structs");
+    if (et == TABLE || et == VOID || isArray(et) || isGroup(et) || sh.holdsAtomic(et)) fail(es[0].second, "a gpu fn's list holds numbers, bools, vectors, matrices or structs");
     std::vector<int> xs;
     for (auto& [e, at0] : es) xs.push_back(to(e, et, at0));
     int ty = arrayOf(et, (uint32_t)es.size());
@@ -379,7 +402,9 @@ struct Tr {
         scopes.back().push_back({s, e.t, true, sl});
         return sh.node(VAR, e.t, {e.x}, t.line, sl);
       }
+      if (ty >= 0 && sh.holdsAtomic(ty)) fail(vt, tyName(ty) + " holds atomics, which are a storage buffer's, never a local's");
       E e = value(ty);
+      if (!exchanges.empty() && exchanges.back().first == e.x) exchanges.pop_back();
       bool typed = ty >= 0;
       if (!typed) ty = e.t == WHOLE ? F32 : e.t;
       if (ty == TABLE) fail(vt, e.tab->name + " is a table: a local holds one of its numbers (" + e.tab->name + "[i])");
@@ -552,9 +577,13 @@ struct Tr {
     }
     if (at(T_ID) && cur.sym >= NKW && (peek().t == '(' || peek().t == '.')) {  // a gpu fn's call, its result (if any) unused
       E e = postfix();
-      if (sh.u.nodes[e.x].op == CALL) return e.x;
+      if (sh.u.nodes[e.x].op == CALL || atomicCall(e.x)) return e.x;
     }
     fail(t, "a gpu fn's statements are var, assignment, a call, if, match, while, for, return, break and continue");
+  }
+  bool atomicCall(int x) {  // an atomic's method (but compareExchange, a var's value)
+    const Node& n = sh.u.nodes[x];
+    return n.op == BUILTIN && n.a == B_ATOMIC && n.b != A_COMPARE_EXCHANGE;
   }
   bool calls(int x) {  // does x call a gpu fn (which may set storage)?
     const Node& n = sh.u.nodes[x];
@@ -579,6 +608,7 @@ struct Tr {
   int storageSet(const Tok& t) {
     E target = postfix();
     Tok o = cur;
+    if (atomicCall(target.x) && !(o.t == '=' || (o.t >= T_ADDEQ && o.t <= T_DIVEQ))) return target.x;
     if (!(o.t == '=' || (o.t >= T_ADDEQ && o.t <= T_DIVEQ)))
       fail(o, "expected '=': a gpu fn's statement " + symName(t.sym) + ".name sets a storage buffer, or a part of one (g.name[i] = e)");
     pureIndex(target.x, t);
@@ -669,6 +699,7 @@ struct Tr {
   E structLit(int ty) {
     const Struct st = sh.u.structs[ty - STRUCT];
     Tok t = cur;
+    if (sh.holdsAtomic(ty)) fail(t, st.name + " holds atomics, which are a storage buffer's: a gpu fn doesn't make one");
     expect('{');
     std::vector<int> vals(st.fields.size(), -1);
     while (!accept('}')) {
@@ -842,6 +873,7 @@ struct Tr {
         if (at('(') && !cur.nl) fail(f, "a group has resources, not methods");
         int ty = g.bindings[i].ty;
         g.bindings[i].used = true;
+        if (sh.holdsAtomic(ty)) g.bindings[i].written = true;  // (WGSL's atomics are read_write storage's)
         v = {mk(FIELD, ty, {v.x}, (int)i, 0, 0.0, n), ty};
         continue;
       }
@@ -850,6 +882,10 @@ struct Tr {
         continue;
       }
       if (v.t == SAMPLER) fail(f, resourceUse(v.x));
+      if (isAtomic(v.t)) {
+        v = atomicMethod(v, f, n);
+        continue;
+      }
       if (isArray(v.t)) {
         const Array& ar = sh.u.arrays[v.t - ARRAY];
         if (n != "len" || !at('(') || cur.nl) fail(f, "a gpu fn's list has len(), and elements by index (a[i]), not ." + n);
@@ -895,6 +931,11 @@ struct Tr {
       v = {mk(SWIZZLE, ty, {v.x}, 0, 0, 0.0, n), ty};
     }
     if (at('(') && !cur.nl) fail(cur, "a gpu fn calls functions by name");
+    if (sh.holdsAtomic(v.t)) {
+      std::string a = sh.u.nodes[v.x].op == FIELD ? sh.u.nodes[v.x].s : "it";
+      if (isAtomic(v.t)) fail(t, a + " is an " + tyName(v.t) + ": read and set it with its methods (load(), store(v), add(v), sub(v), max(v), min(v), and(v), or(v), xor(v), exchange(v), compareExchange(cmp, v))");
+      fail(t, a + " is a " + tyName(v.t) + ", which holds atomics: read its fields (WGSL never copies an atomic)");
+    }
     if (isArray(v.t)) {  // (WGSL copies an array where fut shares a list: neither happens)
       std::string a = symName(t.sym);
       if (sh.u.nodes[v.x].op == FIELD) a += "." + sh.u.nodes[v.x].s;
@@ -934,6 +975,36 @@ struct Tr {
     if (m == 4) return {sh.node(BUILTIN, V4, xs, ln(), B_TLOAD, 0, 0, "textureLoad"), V4};
     if (m == 7) return {sh.node(BUILTIN, U32, xs, ln(), B_TLEVELS, 0, 0, "textureNumLevels"), U32};
     return {sh.node(BUILTIN, U32, xs, ln(), B_TSIZE, m - 5, 0, "textureDimensions"), U32};
+  }
+  // a.name(...), an atomic's method: WGSL's atomicLoad, atomicAdd, ... on it, where it is (a storage buffer's)
+  E atomicMethod(const E& a, const Tok& f, const std::string& n) {
+    static const char* const names[] = {"load", "store", "add", "sub", "max", "min", "and", "or", "xor", "exchange", "compareExchange"};
+    static const char* const wgsl[] = {"atomicLoad", "atomicStore", "atomicAdd", "atomicSub", "atomicMax", "atomicMin", "atomicAnd", "atomicOr", "atomicXor", "atomicExchange", "atomicCompareExchangeWeak"};
+    int m = 0;
+    while (m < 11 && n != names[m]) m++;
+    if (m == 11 || !at('(') || cur.nl)
+      fail(f, "an atomic's methods are load(), store(v), add(v), sub(v), max(v), min(v), and(v), or(v), xor(v), exchange(v) and compareExchange(cmp, v), not " + n);
+    pureIndex(a.x, f);
+    for (int x = a.x;;) {  // where it is: a storage buffer, which WebGPU's vertex fns don't set
+      const Node& p = sh.u.nodes[x];
+      if (p.op == FIELD && isGroup(sh.u.nodes[sh.u.kid(p, 0)].ty)) {
+        const Group& g = sh.u.groups[sh.u.nodes[sh.u.kid(p, 0)].ty - GROUP];
+        if (sh.stage == GPU_VERTEX) fail(f, "a gpu vertex fn doesn't use atomics (they are read_write storage's, which WebGPU's vertex fns don't take): " + g.name + "." + g.bindings[p.a].name);
+        break;
+      }
+      x = sh.u.kid(p, 0);
+    }
+    next();
+    auto args = this->args();
+    size_t want = m == A_LOAD ? 0 : m == A_COMPARE_EXCHANGE ? 2 : 1;
+    arity(f, n, args.size(), want);
+    int et = atomicOf(a.t);
+    std::vector<int> xs{a.x};
+    for (auto& [e, at] : args) num(e, at), xs.push_back(to(e, et, at));
+    int ty = m == A_STORE ? VOID : m == A_COMPARE_EXCHANGE ? sh.exchange(et) : et;
+    int x = sh.node(BUILTIN, ty, xs, ln(), B_ATOMIC, m, 0, wgsl[m]);
+    if (m == A_COMPARE_EXCHANGE) exchanges.push_back({x, f});
+    return {x, ty};
   }
   // A call of a gpu fn (k), past its '('. n: its name as written.
   E callGpu(Key k, const Tok& t, const std::string& n) {
@@ -1126,6 +1197,7 @@ struct Tr {
           int ct = g.params.back();
           if (ct != BOOL && ct != U32 && ct != I32 && ct != F32) fail(tt, "a const parameter is a bool, u32, i32 or num, not " + tyName(ct));
         }
+        if (sh.holdsAtomic(g.params.back())) fail(tt, tyName(g.params.back()) + (isAtomic(g.params.back()) ? " is" : " holds atomics, which are") + " a storage buffer's, never a parameter (pass its group)");
         if (isGroup(g.params.back()) && std::count(g.params.begin(), g.params.end(), g.params.back()) > 1)
           fail(pt, "a gpu fn takes a group once: both would be the shader's one " + tyName(g.params.back()));
         if (syms) syms->push_back(x);
@@ -1136,6 +1208,7 @@ struct Tr {
       Tok rt = cur;
       g.result = type();
       if (isGroup(g.result)) fail(rt, groupUse(g.result));
+      if (sh.holdsAtomic(g.result)) fail(rt, tyName(g.result) + " holds atomics, which are a storage buffer's: a gpu fn doesn't return one");
     }
     return g;
   }
@@ -1281,6 +1354,7 @@ struct Tr {
         if (isStruct(ft)) fail(t, field + ": a uniform's struct holds numbers, vectors and matrices (WGSL aligns a struct in a uniform to 16 bytes, which its storage layout doesn't): " + tyName(ty) + "'s " + n + " is a struct");
     if (std::string m = unshareable(ty); !m.empty())
       fail(t, field + ": a " + (storage ? "storage buffer" : "uniform") + " holds numbers, vectors, matrices and structs of them: " + (m[0] == 'a' ? "this is " : "") + m);
+    if (!storage && sh.holdsAtomic(ty)) fail(t, field + ": a uniform holds no atomics (the GPU only reads it): make it storage<T>");
     return ty;
   }
   Struct strukt(const GpuFnSrc& d, Group& group) {
@@ -1577,6 +1651,7 @@ struct Wgsl {
           return s + ")";
         }
         if (n.a == B_LENGTH) return "arrayLength(&" + k(0) + ")";
+        if (n.a == B_ATOMIC) return n.s + "(&" + list(n) + ")";
         if (n.a == B_TLOAD) return "textureLoad(" + k(0) + ", vec2u(" + k(1) + ", " + k(2) + "), " + k(3) + ")";
         if (n.a == B_TSIZE) return "textureDimensions(" + k(0) + ", " + k(1) + ")." + (n.b ? "y" : "x");
         return n.s + "(" + list(n) + ")";
@@ -1600,7 +1675,15 @@ struct Wgsl {
     auto k = [&](int i) { return u.kid(n, i); };
     from(n.line);
     switch (n.op) {
-      case VAR: return line(ind, "var " + slotName(n.a) + ": " + ty(n.ty) + " = " + ex(k(0)) + ";");
+      case VAR: {
+        const Node& v = at(k(0));
+        if (v.op == BUILTIN && v.a == B_ATOMIC && v.b == A_COMPARE_EXCHANGE) {  // its result's type has no name in WGSL: a let first
+          std::string t = "x_" + slotName(n.a);
+          line(ind, "let " + t + " = atomicCompareExchangeWeak(&" + list(v) + ");");
+          return line(ind, "var " + slotName(n.a) + ": " + ty(n.ty) + " = " + ty(n.ty) + "(" + t + ".old_value, " + t + ".exchanged);");
+        }
+        return line(ind, "var " + slotName(n.a) + ": " + ty(n.ty) + " = " + ex(k(0)) + ";");
+      }
       case ASSIGN: return line(ind, ex(k(0)) + " = " + ex(k(1)) + ";");
       case IF: {
         int conds = (n.nk - n.b) / 2;
@@ -1621,7 +1704,7 @@ struct Wgsl {
       case RETURN: return line(ind, n.nk ? "return " + ex(k(0)) + ";" : "return;");
       case BREAK: return line(ind, "break;");
       case DISCARD: return line(ind, "discard;");
-      case CALL: return line(ind, ex(x) + ";");
+      case CALL: case BUILTIN: return line(ind, ex(x) + ";");
       case CONTINUE: return line(ind, "continue;");
       case BLOCK:  // a specialization's branch, all that is left of its if (or match)
         if (n.nk) line(ind, "{"), block(x, ind + 1), line(ind, "}");
@@ -1866,6 +1949,12 @@ std::string bindGroups(const std::vector<const Unit*>& us, std::vector<Bound>& o
 // resource only such a branch uses isn't bound. Its WGSL computes what the fn's does, the const parameters vars of
 // their values: the CPU runs the fn as it is (its const parameters plain ones), and gets the same.
 double f32Of(double n) { return (double)(float)strtod(lit(n).c_str(), nullptr); }  // a number as WGSL reads lit(n)
+bool holdsAtomic(const Unit& u, int t) {
+  if (isAtomic(t)) return true;
+  if (isArray(t)) return holdsAtomic(u, u.arrays[t - ARRAY].elem);
+  if (isStruct(t)) for (auto& [_, ft] : u.structs[t - STRUCT].fields) if (holdsAtomic(u, ft)) return true;
+  return false;
+}
 struct Spec {
   const Unit& u;  // as translated
   Unit out;       // u's declarations, and its fns, each for each set of values it is given
@@ -2051,7 +2140,11 @@ struct Spec {
   }
   void uses(int x) {  // which resources what is left reads and sets
     const Node& n = out.nodes[x];
-    if (n.op == FIELD && isGroup(out.nodes[out.kid(n, 0)].ty)) out.groups[out.nodes[out.kid(n, 0)].ty - GROUP].bindings[n.a].used = true;
+    if (n.op == FIELD && isGroup(out.nodes[out.kid(n, 0)].ty)) {
+      Binding& b = out.groups[out.nodes[out.kid(n, 0)].ty - GROUP].bindings[n.a];
+      b.used = true;
+      if (holdsAtomic(out, b.ty)) b.written = true;
+    }
     if (n.op == ASSIGN) {
       int t = out.kid(n, 0);
       while (out.nodes[t].op != LOCAL && !(out.nodes[t].op == FIELD && isGroup(out.nodes[out.kid(out.nodes[t], 0)].ty))) t = out.kid(out.nodes[t], 0);

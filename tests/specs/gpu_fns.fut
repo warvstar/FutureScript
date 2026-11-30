@@ -541,6 +541,49 @@ test "packed resources: the bytes a GPU reads, laid out as WGSL lays them out, r
   expect err(fn() { gpuPack(padSum, "Pads.one", {b: 1}) }).has("Pad, which has a field a")
 }
 
+// Atomics: a storage buffer's atomic<u32> and atomic<i32> (alone, a struct's fields, a list's elements), read and set
+// by their methods, each at once. On the CPU a number, and invocations run one after another.
+type Marks = {hits: atomic<u32>, low: atomic<i32>}
+type Bins = {c: storage<Marks>, bins: storage<list<atomic<u32>>>, vals: storage<list<num>>}
+gpu fn bumpBin(t: Bins, b: u32): u32 { return t.bins[b].add(1) }
+gpu compute(64) fn binOf(id: ComputeIn, t: Bins) {
+  if id.x >= t.vals.len() { return }
+  var b: u32 = t.vals[id.x] * 4
+  var before = bumpBin(t, b)
+  t.c.hits.add(1)
+  var k: i32 = t.vals[id.x] * 10
+  t.c.low.min(k - 5)
+  var r = t.c.hits.compareExchange(3, 100)
+  if r.exchanged && r.old == 3 { t.bins[0].or(256) }
+  if t.c.hits.load() > 1000 { t.c.hits.store(before) }
+}
+
+test "atomics: a storage buffer's, read and set at once by their methods" {
+  var t = {c: {hits: 0, low: 0}, bins: [0, 0, 0, 0], vals: [0.1, 0.3, 0.6, 0.9, 0.95]}
+  for i in 0..8 { binOf({x: i, y: 0, z: 0, local: i}, t) }
+  expect t == {c: {hits: 102, low: -4}, bins: [257, 1, 1, 2], vals: [0.1, 0.3, 0.6, 0.9, 0.95]}
+  var packed = {c: gpuPack(binOf, "Bins.c", {hits: 0, low: 0}), bins: u32s(4), vals: t.vals}
+  for i in 0..5 { binOf({x: i, y: 0, z: 0, local: i}, packed) }
+  expect gpuUnpack(binOf, "Bins.c", packed.c) == {hits: 102, low: -4} && packed.bins[0] == 257 && packed.bins[3] == 2
+  var w = wgsl(binOf)
+  expect w.wgsl.has("var<storage, read_write> Bins_c: Marks;") && w.wgsl.has("var<storage, read_write> Bins_bins: array<atomic<u32>>;")
+  expect w.wgsl.has("struct Marks \{\n  hits: atomic<u32>,\n  low: atomic<i32>,\n}") && w.wgsl.has("return atomicAdd(&Bins_bins[l_b], 1u);")
+  expect w.wgsl.has("atomicMin(&Bins_c.low, (l_k - 5i));") && w.wgsl.has("let x_l_r = atomicCompareExchangeWeak(&Bins_c.hits, 3u, 100u);\n  var l_r: CompareExchangeU32 = CompareExchangeU32(x_l_r.old_value, x_l_r.exchanged);")
+  expect w.wgsl.has("if ((atomicLoad(&Bins_c.hits) > 1000u)) \{\n    atomicStore(&Bins_c.hits, l_before);")
+  expect w.groups[0].resources == [{name: "c", type: "storage"}, {name: "bins", type: "storage"}, {name: "vals", type: "read-only-storage"}]
+  var bad = fn(src) { return compileErr("type C = \{n: atomic<u32>}\ntype T = \{c: storage<C>, l: storage<list<atomic<i32>>>}\n" + src) }
+  expect bad("gpu fn f(t: T): u32 \{ return t.c.n }").has("n is an atomic<u32>: read and set it with its methods (load(), store(v), add(v)")
+  expect bad("gpu fn f(t: T) \{ t.c.n = 1 }").has("n is an atomic<u32>: read and set it with its methods")
+  expect bad("gpu fn f(t: T) \{ var c = t.c }").has("c is a C, which holds atomics: read its fields")
+  expect bad("gpu fn f(t: T) \{ t.c.n.inc() }").has("an atomic's methods are load(), store(v), add(v)")
+  expect bad("gpu fn f(t: T): bool \{ return t.l[0].compareExchange(1, 2).exchanged }").has("compareExchange() is a var's value: var r = a.compareExchange(cmp, v)")
+  expect bad("gpu fn f(t: T) \{ var x: atomic<u32> = 0 }").has("atomic<u32> holds atomics, which are a storage buffer's, never a local's")
+  expect bad("gpu fn f(c: C) \{ }").has("C holds atomics, which are a storage buffer's, never a parameter (pass its group)")
+  expect bad("type U = \{u: uniform<C>}\ngpu fn f(u: U) \{ }").has("u: a uniform holds no atomics (the GPU only reads it): make it storage<T>")
+  expect bad("type D = \{position: vec4f}\ngpu vertex fn v(i: VertexIn, t: T): D \{ t.l[0].add(1) return \{position: vec4f(0)} }").has("a gpu vertex fn doesn't use atomics")
+  expect bad("type A = \{n: storage<atomic<num>>}\ngpu fn f(a: A) \{ }").has("an atomic holds a u32 or an i32 (atomic<u32>), not f32")
+}
+
 // Const parameters: const<T> (a bool, u32, i32 or num) is fixed when the shader is made. On the CPU it is a plain
 // parameter; wgslFor(f, {name: value}) makes f's WGSL for those values: a copy of each fn for each set it is given,
 // what they rule out (an if's branch, a ?:'s side, a match's other arms) dropped, and with it the resources only that used.

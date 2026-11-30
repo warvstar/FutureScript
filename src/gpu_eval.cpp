@@ -661,6 +661,7 @@ struct Run {
       return;
     }
     if (isTextureOp(n.a)) return texture(n, out);
+    if (n.a == B_ATOMIC) return atomic(n, out);
     if (n.a == B_UNPACK) {
       W x = evalU(kid(n, 0));
       for (int i = 0; i < 4; i++) out[i] = B((float)((x >> (8 * i)) & 255) / 255.0f);
@@ -696,6 +697,33 @@ struct Run {
         default: out[i] = B(math1(n.a, x));
       }
     }
+  }
+
+  // An atomic's method, on the atomic where it is: read, changed and set at once (one invocation runs at a time here)
+  void atomic(const Node& n, W* out) {
+    int place = kid(n, 0);
+    bool i32 = at(place).ty == ATOMIC_I32;
+    W old, a = 0, b = 0;
+    eval(place, &old);
+    if (n.nk > 1) a = evalU(kid(n, 1));
+    if (n.nk > 2) b = evalU(kid(n, 2));
+    W v = old;
+    bool set = true;
+    switch (n.b) {
+      case A_LOAD: set = false; break;
+      case A_STORE: case A_EXCHANGE: v = a; break;
+      case A_ADD: v = old + a; break;
+      case A_SUB: v = old - a; break;
+      case A_MAX: v = i32 ? (W)std::max((int32_t)old, (int32_t)a) : std::max(old, a); break;
+      case A_MIN: v = i32 ? (W)std::min((int32_t)old, (int32_t)a) : std::min(old, a); break;
+      case A_AND: v = old & a; break;
+      case A_OR: v = old | a; break;
+      case A_XOR: v = old ^ a; break;
+      case A_COMPARE_EXCHANGE: set = old == a, v = b; break;  // (never failing as WGSL's weak one may)
+    }
+    if (set && !helper && !quiet) store(place, &v);
+    if (n.b == A_COMPARE_EXCHANGE) out[0] = old, out[1] = old == a;
+    else if (n.b != A_STORE) out[0] = old;
   }
 
   // ---- textures ----
@@ -887,8 +915,8 @@ struct Run {
     const Node& n = at(x);
     switch (n.op) {
       case VAR: eval(kid(n, 0), slot(n.a)); return NEXT;
-      case CALL: {  // its result unused
-        std::vector<W> w(std::max(1, words(n.ty)));
+      case CALL: case BUILTIN: {  // its result unused
+        std::vector<W> w(std::max(2, words(n.ty)));
         eval(x, w.data());
         return NEXT;
       }
@@ -996,6 +1024,7 @@ struct Run {
 
 // ---- between fut's values and words ----
 void wordsOf(const Unit& u, Run& r, V v, int t, W* out, const std::string& what) {
+  if (isAtomic(t)) t = atomicOf(t);  // (its number)
   auto bad = [&](const char* want) { ERR("@argument %s is %s, got %s", what.c_str(), want, typeName(v)); };
   if (t == F32 || isInt(t)) {
     if (!isNum(v)) bad(t == F32 ? "a number" : t == U32 ? "a u32" : "an i32");
@@ -1037,6 +1066,7 @@ void wordsOf(const Unit& u, Run& r, V v, int t, W* out, const std::string& what)
   }
 }
 V valueOf(const Unit& u, Run& r, int t, const W* w) {
+  if (isAtomic(t)) t = atomicOf(t);
   if (t == F32) return box((double)F(*w));
   if (t == U32) return box((double)*w);
   if (t == I32) return box((double)(int32_t)*w);
