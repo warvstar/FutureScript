@@ -14,6 +14,18 @@ pub class Buffer {
   fn write(data: f32s | u32s | i32s | u8s)
 }
 
+pub type Bvh = {nodes: storage<list<BvhNode>>, tris: storage<list<BvhTri>>}
+
+// The BVH of triangles (each [a, b, c] or {a, b, c} of vec3fs), for gpu.trace: {nodes, tris}, a Bvh group's values. A
+// node of more than 4 triangles splits them at the middle of its centers' longest side (40 deep at most, which
+// trace's stack holds).
+pub fn bvh(tris: list): map
+
+// a box, lo to hi, of a leaf's count triangles from first, or (count 0) of its two children, nodes first and first + 1
+pub type BvhNode = {lo: vec3f, first: u32, hi: vec3f, count: u32}
+
+pub type BvhTri = {a: vec3f, b: vec3f, c: vec3f, id: u32}
+
 // What draws go into: the frame (g.frame), or textures (g.pass). Draws go into the latest one begun.
 pub class Frame {
   var formats = ""
@@ -48,6 +60,8 @@ pub class Gpu {
   var width = 0
   // the 1 x 1 opaque black texture in a table's empty slots, as the device's resource table's read
   fn blank(): Texture
+  // a Bvh group on the GPU, for gpu fns that trace rays (gpu.trace): b is gpu.bvh(tris)'s
+  fn bvh(b: map): Group
   // {shader: wgsl, entry: "main", bind: [buffers, in binding order], size: its @workgroup_size (64)}; or entry: a
   // gpu compute fn, whose WGSL comes along (after shader's, if given) and whose workgroup is its own, and groups: a
   // g.group for each group it takes, in order, and consts: its const parameters' values ({name: value}, wgslFor's)
@@ -174,6 +188,19 @@ pub class Pipeline {
   fn on(f: Frame): list
 }
 
+// ---- rays: triangles in a BVH (a hierarchy of boxes), traced by a gpu fn on the GPU and the CPU alike ----
+// gpu.bvh(tris) builds it on the CPU: {nodes, tris}, the values of a Bvh group, which is the group itself on the CPU;
+// g.bvh(b) puts it on the GPU. A gpu fn taking a Bvh calls gpu.trace(b, ray) for the nearest triangle its ray hits.
+//
+//   gpu compute(64) fn shoot(c: ComputeIn, b: gpu.Bvh, o: Out) { o.t[c.x] = gpu.trace(b, o.rays[c.x]).t }
+//   var b = gpu.bvh([[vec3f(0, 0, 0), vec3f(1, 0, 0), vec3f(0, 1, 0)], ...])
+//   var k = g.compute({entry: shoot, groups: [g.bvh(b), out]})
+pub type Ray = {origin: vec3f, dir: vec3f, tmin: num, tmax: num}
+
+// what a ray hits first: hit, how far along it (t), the triangle (its index in bvh()'s list), and where on it: u of the
+// way to its second corner and v to its third
+pub type RayHit = {hit: bool, t: num, u: num, v: num, tri: u32}
+
 // A sampler on the GPU, a group's sampler: made from the map that is the sampler on the CPU
 pub class Sampler {
   var desc
@@ -204,6 +231,11 @@ pub class Texture {
   // replace a level's texels (rows top first, packed tight)
   fn write(data, level: num)
 }
+
+// The nearest triangle of b that r hits (between its tmin and tmax): down the boxes it enters, nearer first. A GPU's
+// arithmetic may round a step differently (a fused multiply and add), so a ray grazing an edge may hit on one and miss
+// on the other, and t may differ in its last bits.
+pub gpu fn trace(b: Bvh, r: Ray): RayHit
 
 // a uniform buffer holding one struct of its layout: set({field: value, ...}) writes it
 pub class Uniform : Buffer {

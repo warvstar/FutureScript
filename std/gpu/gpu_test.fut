@@ -535,6 +535,66 @@ test "f16: halves rounded at each operation, and 2 bytes each in a buffer, on th
   expect near && gouts.len() == 200 && cpu.outs[1] == 609.5 && gpuUnpack(halfOps, "Halves.ins", gpuPack(halfOps, "Halves.ins", ins))[1] == 174.125
 }
 
+// Rays: a compute fn traces a ray each through a BVH of triangles, on the GPU as gpuDispatch does on the CPU
+type Shots = {rays: storage<list<gpu.Ray>>, ts: storage<list<num>>, tris: storage<list<u32>>}
+gpu compute(64) fn shoot(c: ComputeIn, b: gpu.Bvh, s: Shots) {
+  if c.x >= s.ts.len() { return }
+  var h = gpu.trace(b, s.rays[c.x])
+  s.ts[c.x] = h.hit ? h.t : -1
+  s.tris[c.x] = h.tri
+}
+var rs = 12345
+fn rnd(): num { rs = (rs * 16807) % 2147483647 return rs / 2147483647 }
+
+test "rays: the nearest triangle each hits, down a BVH, on the GPU as on the CPU" {
+  var tris = []
+  for i in 0..400 {
+    var p = vec3f(rnd() * 20 - 10, rnd() * 20 - 10, rnd() * 20 - 10)
+    tris.push([p, p + vec3f(rnd() * 4 - 2, rnd() * 4 - 2, rnd() * 4 - 2), p + vec3f(rnd() * 4 - 2, rnd() * 4 - 2, rnd() * 4 - 2)])
+  }
+  var b = gpu.bvh(tris)
+  // every triangle in one leaf: what the BVH must find too
+  var flat = {nodes: [{lo: vec3f(-100), first: 0, hi: vec3f(100), count: 400}], tris: []}
+  for i in 0..400 { flat.tris.push({a: tris[i][0], b: tris[i][1], c: tris[i][2], id: i}) }
+  var rays = []
+  for i in 0..256 { rays.push({origin: vec3f(rnd(), rnd(), -15), dir: vec3f(rnd() * 0.8 - 0.4, rnd() * 0.8 - 0.4, 1), tmin: 0, tmax: 1000}) }
+  var hits = 0
+  var same = true
+  for r in rays {
+    var a = gpu.trace(b, r)
+    var f = gpu.trace(flat, r)
+    if a.hit { hits += 1 }
+    if a.hit != f.hit || a.t != f.t || a.tri != f.tri || a.u != f.u { same = false }
+  }
+  expect same && hits > 50 && b.nodes.len() > 100
+  // a triangle's u and v, a ray along an axis, tmin and tmax, and nothing to hit
+  var one = gpu.bvh([{a: vec3f(0, 0, 0), b: vec3f(4, 0, 0), c: vec3f(0, 4, 0)}])
+  var h = gpu.trace(one, {origin: vec3f(1, 2, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 10})
+  expect h.hit && h.t == 5 && h.u == 0.25 && h.v == 0.5 && h.tri == 0
+  expect !gpu.trace(one, {origin: vec3f(1, 2, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 5}).hit
+  expect !gpu.trace(one, {origin: vec3f(1, 2, 5), dir: vec3f(0, 0, 1), tmin: 0, tmax: 10}).hit
+  expect !gpu.trace(one, {origin: vec3f(3, 3, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 10}).hit
+  expect !gpu.trace(gpu.bvh([]), {origin: vec3f(0), dir: vec3f(0, 0, 1), tmin: 0, tmax: 10}).hit
+  // the GPU's: the same triangles, t within its rounding
+  var s = {rays: rays, ts: f32s(256), tris: u32s(256)}
+  gpuDispatch(shoot, {workgroups: 4, groups: [b, s]})
+  var ts = g.storage(f32s(256))
+  var ids = g.storage(u32s(256))
+  var k = g.compute({entry: shoot, groups: [g.bvh(b), g.group({rays: g.storage(gpuPack(shoot, "Shots.rays", rays)), ts: ts, tris: ids})]})
+  g.run(k, 256)
+  var gt = ts.read(f32s(256))
+  var gi = ids.read(u32s(256))
+  var agree = 0
+  var near = true
+  for i in 0..256 {
+    if (gt[i] < 0) == (s.ts[i] < 0) && gi[i] == s.tris[i] {
+      agree += 1
+      if math.abs(gt[i] - s.ts[i]) > 0.0001 * math.abs(s.ts[i]) { near = false }
+    }
+  }
+  expect agree >= 254 && near  // a ray grazing an edge may go either way
+}
+
 // Const parameters: each set of values its own pipeline, without the resources the values rule out
 type Out = {vals: storage<list<num>>}
 type Extra = {bias: storage<list<num>>}
