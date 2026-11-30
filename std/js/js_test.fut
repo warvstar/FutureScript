@@ -106,6 +106,7 @@ test "objects and numbers" {
 test "JSON" {
   expect stringify({a: 1, b: [1, "x\n\"", nil, true, print], c: {}, d: nil, e: nan, f: [], g: print}) == "\{\"a\":1,\"b\":[1,\"x\\n\\\"\",null,true,null],\"c\":\{},\"d\":null,\"e\":null,\"f\":[]}"
   expect stringify({a: [1, {b: 2}], c: {}}, nil, 2) == "\{\n  \"a\": [\n    1,\n    \{\n      \"b\": 2\n    }\n  ],\n  \"c\": \{}\n}"
+  expect stringify(defined({a: nil, b: nil, c: 1}, ["a"])) == "\{\"b\":null,\"c\":1}"
   expect stringify({a: 1, b: 2, c: 3}, ["c", "a"]) == "\{\"c\":3,\"a\":1}"
   expect stringify({a: 1, b: "x"}, fn(k, v) { return typeOf(v) == "number" ? v * 10 : v }) == "\{\"a\":10,\"b\":\"x\"}"
   expect stringify(char(1)) == "\"\\u0001\"" && stringify(nil) == "null" && stringify(1e21) == "1e+21" && stringify([1], nil, "--") == "[\n--1\n]"

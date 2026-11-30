@@ -1,4 +1,4 @@
-// The public interface of package js 0.1.0 (js.fut), written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of package js 0.2.0 (js.fut), written by `fut api`. `fut test` fails while it is out of date.
 
 pub class AbortController {
   var signal: any = nil
@@ -58,6 +58,16 @@ pub fn atan2(y: num, x: num): num !
 // JS await v. Outside an async function (a module's top level) it runs the loop until v settles.
 pub fn await(v?: any): any
 
+// for await (x of xs): xs's values, each awaited, in order (a stream: its chunks).
+pub fn awaitEach(xs: any): list
+
+// Waits in the loop for task (a spawn of a host builtin); done(its result) runs then. Gives its entry: set .refed
+// false so it doesn't keep the program running, or give it to backgroundDrop to stop waiting.
+pub fn backgroundCall(task: any, done: fn): map
+
+// Stops waiting for task (and cancels it); true if the loop was waiting for it.
+pub fn backgroundDrop(task: any): bool
+
 // JS a & b.
 pub fn band(a: num, b: num): num !
 
@@ -66,6 +76,19 @@ pub fn bnot(a: num): num !
 
 // JS a | b (x | 0 is toInt32(x)).
 pub fn bor(a: num, b: num): num !
+
+pub fn bufferAlloc(n: num): any
+
+pub fn bufferByteLength(x: any, enc?: any): num
+
+// Buffer.concat(list): one buffer of them all (a chunk may be text: its UTF-8).
+pub fn bufferConcat(xs: list, n?: num): any
+
+// Buffer.from(text, encoding) (utf8, base64, base64url, hex, latin1) or Buffer.from(bytes | list).
+pub fn bufferFrom(x: any, enc?: any): any
+
+// buf.toString(encoding)
+pub fn bufferText(b: any, enc?: any): str
 
 // JS a ^ b.
 pub fn bxor(a: num, b: num): num !
@@ -100,9 +123,36 @@ pub fn concat(x: any, ...more): any
 
 pub fn cos(x: num): num !
 
+pub class Date {
+  var ms: num
+  fn getTime(): num
+  fn getTimezoneOffset(): num
+  fn getUTCDate(): num
+  fn getUTCFullYear(): num
+  fn getUTCHours(): num
+  fn getUTCMinutes(): num
+  fn getUTCMonth(): num
+  fn getUTCSeconds(): num
+  fn init(v?: any)
+  fn toISOString(): str
+  fn toJSON(): any
+  // en-US: 1/2/2026
+  fn toLocaleDateString(...rest): str
+  fn toLocaleString(...rest): str
+  // en-US: 3:04:05 PM
+  fn toLocaleTimeString(...rest): str
+  fn valueOf(): num
+}
+
 pub fn decodeURI(s: any): str
 
 pub fn decodeURIComponent(s: any): str
+
+// An object literal's fields that TS says may be undefined, left out where they hold nil: fut's nil is JS's undefined
+// and its null, and JSON.stringify writes {"k": null} for a null but leaves an undefined field out. The translator
+// names them ({k: x} with x: T | undefined, x?.y, an optional member); m.k still reads nil.
+// (Object.keys(m) doesn't list them, where JS would.)
+pub fn defined(m: map, keys: list): map !
 
 // JS DOMException: an Error with a name (AbortError, TimeoutError, ...).
 pub class DOMException : Error {
@@ -118,6 +168,9 @@ pub fn endsWith(s: str, part: str, end?: num): bool !
 
 // JS x.entries() of a list ([index, item]s) or Object.entries(x) of a map ([key, value]s).
 pub fn entries(x: any): list !
+
+// A translated program's entry module says first which file it is: process.argv[1].
+pub fn entry(file: str)
 
 // JS's Error: name, message, cause. A caught fut error (a str) becomes one through caught(e).
 pub class Error {
@@ -267,6 +320,12 @@ pub fn log2(x: num): num !
 // JS Math.log (log is console.log's).
 pub fn log_(x: num): num !
 
+// console.error / console.warn: as console.log, to stderr.
+pub fn logErr(...xs)
+
+// A translated program's main(): the event loop runs; then it ends with process.exitCode.
+pub fn main()
+
 // JS's Map: any keys (a str and a number are different keys; lists, maps and instances by identity), in insertion
 // order, a deleted one's place left out. size is a field.
 pub class Map {
@@ -335,6 +394,33 @@ pub fn pop(l: list): any !
 
 pub fn pow(x: num, y: num): num !
 
+pub class Process {
+  var argv: list = []
+  var exitCode: any = nil
+  var pidAt: any = nil
+  var platform: str = "darwin"
+  var stderr: any = nil
+  var stdin: any = nil
+  var stdout: any = nil
+  fn cwd(): str
+  fn envMap(): map
+  fn execPath(): str
+  // ends the program: process.exit(code), else process.exitCode, else 0
+  fn exit(code?: any): any
+  fn getuid(): num
+  fn hrtime(): list
+  fn init()
+  fn kill(pid: num, sig?: any): bool
+  fn off(ev: str, f: fn): any
+  fn on(ev: str, f: fn): any
+  fn once(ev: str, f: fn): any
+  fn pid(): num
+  fn ppid(): num
+  fn uptime(): num
+}
+
+pub var process
+
 pub class Promise {
   var handled: bool = false
   var reactions: list = []
@@ -377,6 +463,23 @@ pub fn queueMicrotask(f: fn)
 
 pub class RangeError : Error {
   fn init(message?: any, options?: map)
+}
+
+// process.stdin, a line at a time (readLine): for await gives its lines' text as chunks; on("data", f) gets each
+// line ("\n" kept) as it comes, on("end", f) the end, while the event loop runs (it doesn't keep the loop alive).
+pub class Readable {
+  var ended: bool = false
+  var listeners: map = {}
+  var reading: any = nil
+  fn chunks(): list
+  fn emit(ev: str, v: any)
+  fn on(ev: str, f: fn): any
+  fn once(ev: str, f: fn): any
+  fn pause(): any
+  fn read()
+  fn resume(): any
+  fn setEncoding(e: any): any
+  fn unref(): any
 }
 
 // JS l.reduce(f, start): f(acc, item, index, l) over the items; without start, the first item starts (an empty l
@@ -503,6 +606,9 @@ pub fn sign(x: num): num !
 
 pub fn sin(x: num): num !
 
+// Atomics.wait(..., ms) as code uses it to pause: sleeps; "timed-out"
+pub fn sleepMs(ms: any): str
+
 // JS x.slice(a, b) of a list or str: negative indexes count from the end.
 pub fn slice(x: any, a?: num, b?: num): any !
 
@@ -532,6 +638,9 @@ pub fn string(x: any): str
 // has one, else its fields can't be listed: a TypeError. replacer: a list of the keys to keep, or f(key, value)
 // giving the value to write. indent: a number of spaces (up to 10) or a str (its first 10 bytes).
 pub fn stringify(v: any, replacer?: any, indent?: any): any
+
+// structuredClone(v): a deep copy of data (lists, maps, Date, Map, Set; class instances as they are)
+pub fn structuredClone(v: any): any
 
 // JS s.substr(start, count).
 pub fn substr(s: str, start: num, count?: num): str !
@@ -578,7 +687,7 @@ pub fn toLowerCase(s: str): str !
 pub fn toNumber(x: any): num !
 
 // JS n.toString(radix): numberText(n) in radix 10, else n in radix 2..36 (a fraction to 52 digits).
-pub fn toString(n: num, radix?: num): str
+pub fn toString(n: any, radix?: any): str
 
 // JS ToUint32: x as a whole number wrapped into 0..2^32-1, as >>> takes it.
 pub fn toUint32(x: num): num !
@@ -673,3 +782,15 @@ pub fn without(m: map, ks: list): map !
 
 // JS Promise.withResolvers(): {promise, resolve, reject}
 pub fn withResolvers(): map
+
+// An object literal whose methods use this: f(o) fills in o, a new map, its methods' this.
+pub fn withThis(f: fn): map
+
+// process.stdout and process.stderr: write(text) adds no newline, so a partial line waits for the rest (or the end).
+pub class Writable {
+  var err: bool
+  var partial: str = ""
+  fn flush()
+  fn init(err: bool)
+  fn write(text: any, ...rest): bool
+}

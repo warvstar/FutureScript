@@ -725,6 +725,19 @@ pub fn assign(target: map, ...sources): map ! {
   return target
 }
 
+// An object literal's fields that TS says may be undefined, left out where they hold nil: fut's nil is JS's undefined
+// and its null, and JSON.stringify writes {"k": null} for a null but leaves an undefined field out. The translator
+// names them ({k: x} with x: T | undefined, x?.y, an optional member); m.k still reads nil.
+// (Object.keys(m) doesn't list them, where JS would.)
+pub fn defined(m: map, keys: list): map ! {
+  var drop = false
+  for k in keys { if m.has(k) && m[k] == nil { drop = true } }
+  if !drop { return m }
+  var r = {}  // (a new map, so the rest keep their order)
+  for k in m.keys() { if m[k] != nil || !includes(keys, k) { r[k] = m[k] } }
+  return r
+}
+
 // JS Object.fromEntries(pairs): a map of [key, value] pairs.
 pub fn fromEntries(pairs: list): map ! {
   var m = {}
@@ -833,7 +846,8 @@ pub fn toFixed(n: num, d?: num): str {
 }
 
 // JS n.toString(radix): numberText(n) in radix 10, else n in radix 2..36 (a fraction to 52 digits).
-pub fn toString(n: num, radix?: num): str {
+pub fn toString(n: any, radix?: any): str {
+  if typeOf(n) == "u8s" { return bufferText(n, radix) }
   var r = radix ?? 10
   if r == 10 { return numberText(n) }
   if r < 2 || r > 36 || r != int(r) { throw RangeError("toString() radix must be between 2 and 36") }
@@ -1004,6 +1018,12 @@ pub fn get(o: any, k: any): any {
   if t == "map" { return o[propKey(k)] }
   if t == "nil" { throw TypeError("Cannot read properties of undefined (reading '{string(k)}')") }
   if isa(o, Map) || isa(o, Set) { if k == "size" { return o.size } }
+  if isa(o, Error) {  // (an Error's own fields; a subclass's others need o.field)
+    if k == "message" { return o.message }
+    if k == "name" { return o.name }
+    if k == "stack" { return o.stack }
+    if k == "cause" { return o.cause }
+  }
   throw TypeError("can't read [{string(k)}] of a {typeOf(o)} (only lists, strs and maps)")
 }
 
@@ -1727,16 +1747,17 @@ fn tick(): bool {
     job()
     return true
   }
-  if fetchesIn() { return true }
-  var alive = len(fetching) > 0
+  if backgroundIn() { return true }
+  var alive = false
+  for b in background { if b.refed { alive = true break } }
   for x in timers { if x.refed { alive = true break } }
   if !alive { return false }
   if len(timers) > 0 && timers[0].due <= nowMs() { fire(timers[0]) return true }
   var wait = len(timers) > 0 ? timers[0].due - nowMs() : 1000000000
-  if len(fetching) > 0 {
-    // until the next timer, unless a fetch answers first
-    var t = waitAny(fetchTasks(), wait > 0 ? wait / 1000 : 0)
-    if t != nil { fetchDone(t) }
+  if len(background) > 0 {
+    // until the next timer, unless a background call is back first
+    var t = waitAny(backgroundTasks(), wait > 0 ? wait / 1000 : 0)
+    if t != nil { backgroundDone(t) }
     return true
   }
   if wait > 0 { sleep(wait / 1000) }
@@ -1768,40 +1789,46 @@ pub fn withResolvers(): map {
 // ---- fetch: each request is a background call (spawn fetch(req)); the loop takes each answer as it comes, with
 // waitAny, and an abort cancels its task.
 
-var fetching = []      // {task, fns, url} of each request in flight, oldest first
+// ---- background calls (spawn fetch(...), spawn readLine(), spawn exec(...)) the loop waits on, with waitAny: each
+// one's done(result) runs when it's back. One that isn't refed (a stdin reader, say) doesn't keep the loop alive.
+var background = []  // {task, done, refed}, oldest first
 
-fn fetchTasks(): list {
+// Waits in the loop for task (a spawn of a host builtin); done(its result) runs then. Gives its entry: set .refed
+// false so it doesn't keep the program running, or give it to backgroundDrop to stop waiting.
+pub fn backgroundCall(task: any, done: fn): map {
+  var b = {task: task, done: done, refed: true}
+  background.push(b)
+  return b
+}
+fn backgroundTasks(): list {
   var ts = []
-  for f in fetching { ts.push(f.task) }
+  for b in background { ts.push(b.task) }
   return ts
 }
-fn fetchDrop(t): any {  // its entry, taken out of fetching (nil: it isn't there)
-  var found = nil
+// Stops waiting for task (and cancels it); true if the loop was waiting for it.
+pub fn backgroundDrop(task: any): bool {
+  var found = false
   var rest = []
-  for f in fetching { if f.task == t { found = f } else { rest.push(f) } }
-  fetching = rest
+  for b in background { if b.task == task { found = true } else { rest.push(b) } }
+  background = rest
+  if found { task.cancel() }
   return found
 }
-fn fetchDone(t) {
-  var f = fetchDrop(t)
-  if f == nil { return }
-  var res = t.join()
-  if res.status == 0 {
-    var e = TypeError("fetch failed")
-    e.cause = Error(res.error ?? "network error")
-    f.fns[1](e)
-  } else {
-    f.fns[0](responseOf(res, f.url))
-  }
+fn backgroundDone(t) {
+  var found = nil
+  var rest = []
+  for b in background { if b.task == t { found = b } else { rest.push(b) } }
+  background = rest
+  if found != nil { found.done(t.join()) }
 }
-// Takes in the answers that are back; true if any were.
-fn fetchesIn(): bool {
+// Takes in the calls that are back; true if any were.
+fn backgroundIn(): bool {
   var any = false
-  while len(fetching) > 0 {
-    var t = waitAny(fetchTasks(), 0)
+  while len(background) > 0 {
+    var t = waitAny(backgroundTasks(), 0)
     if t == nil { break }
     any = true
-    fetchDone(t)
+    backgroundDone(t)
   }
   return any
 }
@@ -1829,9 +1856,17 @@ pub fn fetch_(input: any, init?: any): Promise {
   var req = {url: url, method: o["method"] != nil ? strings.upper(string(o["method"])) : "GET", headers: hs.toMap(), timeout: secs, idleTimeout: secs}
   if body != nil { req.body = body }
   var t = spawn fetch(req)
-  fetching.push({task: t, fns: fns, url: url})
+  backgroundCall(t, fn(res) {
+    if res.status == 0 {
+      var e = TypeError("fetch failed")
+      e.cause = Error(res.error ?? "network error")
+      fns[1](e)
+    } else {
+      fns[0](responseOf(res, url))
+    }
+  })
   if sig != nil {
-    sig.addEventListener("abort", fn() { if fetchDrop(t) != nil { t.cancel() fns[1](sig.reason) } }, {once: true})
+    sig.addEventListener("abort", fn() { if backgroundDrop(t) { fns[1](sig.reason) } }, {once: true})
   }
   return p
 }
@@ -2354,4 +2389,331 @@ pub fn fcall(f: any, ...args): any {
   var k = arity(f)[1]
   if k == nil || k >= len(args) { return f(...args) }
   return f(...args.slice(0, k))
+}
+
+// ---- Node's process, for a translated command-line program
+
+// An object literal whose methods use this: f(o) fills in o, a new map, its methods' this.
+pub fn withThis(f: fn): map { return f({}) }
+
+// for await (x of xs): xs's values, each awaited, in order (a stream: its chunks).
+pub fn awaitEach(xs: any): list {
+  if isa(xs, Readable) { return xs.chunks() }
+  var out = []
+  for v in iter(xs) { out.push(await(v)) }
+  return out
+}
+
+// console.error / console.warn: as console.log, to stderr.
+pub fn logErr(...xs) {
+  var parts = []
+  for x in xs { parts.push(typeOf(x) == "string" ? x : inspect(x, 0)) }
+  printErr(parts.join(" "))
+}
+
+// process.stdout and process.stderr: write(text) adds no newline, so a partial line waits for the rest (or the end).
+pub class Writable {
+  var err: bool
+  var partial: str = ""
+  fn init(err: bool) { self.err = err }
+  fn write(text: any, ...rest): bool {
+    var lines = (self.partial + string(text)).split("\n")
+    self.partial = lines.pop()
+    for l in lines { if self.err { printErr(l) } else { print(l) } }
+    for r in rest { if typeOf(r) == "function" { queueMicrotask(r) } }  // write(text, done)
+    return true
+  }
+  fn flush() {
+    if self.partial == "" { return }
+    var l = self.partial
+    self.partial = ""
+    if self.err { printErr(l) } else { print(l) }
+  }
+}
+
+// process.stdin, a line at a time (readLine): for await gives its lines' text as chunks; on("data", f) gets each
+// line ("\n" kept) as it comes, on("end", f) the end, while the event loop runs (it doesn't keep the loop alive).
+pub class Readable {
+  var listeners: map = {}
+  var reading: any = nil
+  var ended: bool = false
+  fn chunks(): list {
+    var out = []
+    var l = readLine()
+    while l != nil { out.push(l + "\n") l = readLine() }
+    self.ended = true
+    return out
+  }
+  fn on(ev: str, f: fn): any {
+    if !self.listeners.has(ev) { self.listeners[ev] = [] }
+    self.listeners[ev].push(f)
+    if ev == "data" || ev == "end" { self.read() }
+    return self
+  }
+  fn once(ev: str, f: fn): any { return self.on(ev, f) }
+  fn setEncoding(e: any): any { return self }
+  fn resume(): any { self.read() return self }
+  fn pause(): any { return self }
+  fn unref(): any { if self.reading != nil { self.reading.refed = false } return self }
+  fn emit(ev: str, v: any) { if self.listeners.has(ev) { for f in self.listeners[ev] { fcall(f, v) } } }
+  fn read() {
+    if self.reading != nil || self.ended { return }
+    var me = self
+    self.reading = backgroundCall(spawn readLine(), fn(l) {
+      me.reading = nil
+      if l == nil { me.ended = true me.emit("end", nil) me.emit("close", nil) return }
+      me.emit("data", l + "\n")
+      me.read()
+    })
+  }
+}
+
+pub class Process {
+  var argv: list = []
+  var platform: str = "darwin"
+  var exitCode: any = nil
+  var stdin: any = nil
+  var stdout: any = nil
+  var stderr: any = nil
+  var pidAt: any = nil
+  fn init() {
+    self.argv = ["fut", "", ...args()]
+    self.stdin = Readable()
+    self.stdout = Writable(false)
+    self.stderr = Writable(true)
+  }
+  fn cwd(): str { return cwd() }
+  // ends the program: process.exit(code), else process.exitCode, else 0
+  fn exit(code?: any): any {
+    self.stdout.flush()
+    self.stderr.flush()
+    exit(code ?? self.exitCode ?? 0)
+  }
+  fn on(ev: str, f: fn): any { return self }  // signals: fut has none to catch
+  fn once(ev: str, f: fn): any { return self }
+  fn off(ev: str, f: fn): any { return self }
+  fn envMap(): map {  // process.env as a value (every variable; env(name) reads one)
+    var r = exec(["/usr/bin/env"])
+    var m = {}
+    for line in r.out.split("\n") {
+      var i = line.find("=")
+      if i > 0 { m[line.slice(0, i)] = line.slice(i + 1, line.len()) }
+    }
+    return m
+  }
+  fn pid(): num {
+    if self.pidAt == nil { self.pidAt = parseNum(exec(["/bin/sh", "-c", "echo $PPID"]).out.trim()) }
+    return self.pidAt
+  }
+  fn ppid(): num { return parseNum(exec(["/bin/ps", "-o", "ppid=", "-p", str(self.pid())]).out.trim()) }
+  fn execPath(): str { return exec(["/bin/ps", "-o", "comm=", "-p", str(self.pid())]).out.trim() }
+  fn getuid(): num { return parseNum(exec(["/usr/bin/id", "-u"]).out.trim()) }
+  fn kill(pid: num, sig?: any): bool {
+    var s = sig == nil ? "TERM" : typeOf(sig) == "number" ? str(sig) : strings.replace(string(sig), "SIG", "")
+    var r = exec(["/bin/kill", "-" + s, str(pid)])
+    if r.code != 0 { throw Error("kill ESRCH") }
+    return true
+  }
+  fn hrtime(): list { var t = clock() return [floor(t), floor((t - floor(t)) * 1e9)] }
+  fn uptime(): num { return clock() }
+}
+pub var process = Process()
+
+// A translated program's entry module says first which file it is: process.argv[1].
+pub fn entry(file: str) { process.argv[1] = file }
+
+// A translated program's main(): the event loop runs; then it ends with process.exitCode.
+pub fn main() {
+  runEvents()
+  process.stdout.flush()
+  process.stderr.flush()
+  if process.exitCode != nil && process.exitCode != 0 { exit(process.exitCode) }
+}
+
+// ---- Date: a time in ms since 1970, UTC; local time through the system's offset (date +%z)
+
+pub class Date {
+  var ms: num
+  fn init(v?: any) {
+    if v == nil { self.ms = floor(time() * 1000) }
+    else if typeOf(v) == "number" { self.ms = v }
+    else if isa(v, Date) { self.ms = v.ms }
+    else { self.ms = parseDate(string(v)) }
+  }
+  fn getTime(): num { return self.ms }
+  fn valueOf(): num { return self.ms }
+  fn toISOString(): str {
+    if self.ms != self.ms { throw RangeError("Invalid time value") }
+    var c = civil(self.ms)
+    return (c.y < 0 || c.y > 9999 ? (c.y < 0 ? "-" : "+") + digits(abs(c.y), 6) : digits(c.y, 4)) + "-" + digits(c.mo, 2) + "-" + digits(c.d, 2) + "T" +
+      digits(c.h, 2) + ":" + digits(c.mi, 2) + ":" + digits(c.s, 2) + "." + digits(c.ms, 3) + "Z"
+  }
+  fn toJSON(): any { return self.ms != self.ms ? nil : self.toISOString() }
+  fn getUTCFullYear(): num { return civil(self.ms).y }
+  fn getUTCMonth(): num { return civil(self.ms).mo - 1 }
+  fn getUTCDate(): num { return civil(self.ms).d }
+  fn getUTCHours(): num { return civil(self.ms).h }
+  fn getUTCMinutes(): num { return civil(self.ms).mi }
+  fn getUTCSeconds(): num { return civil(self.ms).s }
+  fn getTimezoneOffset(): num { return -localOffset(self.ms) / 60000 }
+  // en-US: 3:04:05 PM
+  fn toLocaleTimeString(...rest): str {
+    var c = civil(self.ms + localOffset(self.ms))
+    var h = c.h % 12
+    return str(h == 0 ? 12 : h) + ":" + digits(c.mi, 2) + ":" + digits(c.s, 2) + (c.h < 12 ? " AM" : " PM")
+  }
+  // en-US: 1/2/2026
+  fn toLocaleDateString(...rest): str {
+    var c = civil(self.ms + localOffset(self.ms))
+    return "{c.mo}/{c.d}/{c.y}"
+  }
+  fn toLocaleString(...rest): str { return self.toLocaleDateString() + ", " + self.toLocaleTimeString() }
+}
+fn digits(n: num, k: num): str ! {
+  var s = str(n)
+  while s.len() < k { s = "0" + s }
+  return s
+}
+// ms since 1970 -> the UTC calendar date and time (Howard Hinnant's days_from_civil, inverted)
+fn civil(ms: num): map ! {
+  var days = floor(ms / 86400000)
+  var t = ms - days * 86400000
+  var z = days + 719468
+  var era = floor(z / 146097)
+  var doe = z - era * 146097
+  var yoe = floor((doe - floor(doe / 1460) + floor(doe / 36524) - floor(doe / 146096)) / 365)
+  var doy = doe - (365 * yoe + floor(yoe / 4) - floor(yoe / 100))
+  var mp = floor((5 * doy + 2) / 153)
+  var d = doy - floor((153 * mp + 2) / 5) + 1
+  var mo = mp < 10 ? mp + 3 : mp - 9
+  var y = yoe + era * 400 + (mo <= 2 ? 1 : 0)
+  return {y: y, mo: mo, d: d, h: floor(t / 3600000), mi: floor(t / 60000) % 60, s: floor(t / 1000) % 60, ms: t % 1000}
+}
+fn daysFrom(y: num, mo: num, d: num): num ! {
+  var yy = mo <= 2 ? y - 1 : y
+  var era = floor(yy / 400)
+  var yoe = yy - era * 400
+  var doy = floor((153 * (mo > 2 ? mo - 3 : mo + 9) + 2) / 5) + d - 1
+  var doe = yoe * 365 + floor(yoe / 4) - floor(yoe / 100) + doy
+  return era * 146097 + doe - 719468
+}
+// An ISO date (2026-01-02, 2026-01-02T03:04:05.678Z, with an offset +01:00 or none: UTC), else NaN.
+fn parseDate(s: str): num {
+  var m = RegExp("^(\\d\{4\})-(\\d\{2\})-(\\d\{2\})(?:T(\\d\{2\}):(\\d\{2\})(?::(\\d\{2\})(?:\\.(\\d\{1,3\})\\d*)?)?(Z|[+-]\\d\{2\}:\\d\{2\})?)?$", "").exec(s)
+  if m == nil { return 0 / 0 }
+  var n = fn(i) { return m[str(i)] == nil ? 0 : parseNum(m[str(i)]) }
+  var frac = m["7"] == nil ? 0 : parseNum((m["7"] + "00").slice(0, 3))
+  var ms = daysFrom(n(1), n(2), n(3)) * 86400000 + n(4) * 3600000 + n(5) * 60000 + n(6) * 1000 + frac
+  var z = m["8"]
+  if z != nil && z != "Z" {
+    var off = parseNum(z.slice(1, 3)) * 3600000 + parseNum(z.slice(4, 6)) * 60000
+    ms = z[0] == "+" ? ms - off : ms + off
+  }
+  return ms
+}
+// The system's offset from UTC at ms, in ms (east positive).
+fn localOffset(ms: num): num {
+  var r = exec(["/bin/date", "-r", str(floor(ms / 1000)), "+%z"])
+  var z = r.out.trim()
+  if r.code != 0 || z.len() != 5 { return 0 }
+  var off = parseNum(z.slice(1, 3)) * 3600000 + parseNum(z.slice(3, 5)) * 60000
+  return z[0] == "-" ? -off : off
+}
+
+// ---- Buffer (Node's): bytes, as fut's u8s (a Uint8Array, as Node's Buffer is one)
+
+var B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+// Buffer.from(text, encoding) (utf8, base64, base64url, hex, latin1) or Buffer.from(bytes | list).
+pub fn bufferFrom(x: any, enc?: any): any {
+  if typeOf(x) == "string" { return u8s(textBytes(x, enc ?? "utf8")) }
+  return Uint8Array(x)
+}
+// Buffer.concat(list): one buffer of them all (a chunk may be text: its UTF-8).
+pub fn bufferConcat(xs: list, n?: num): any {
+  var out = []
+  for x in xs { for b in typeOf(x) == "string" ? textBytes(x, "utf8") : x.toList() { out.push(b) } }
+  if n != nil && n < len(out) { out = out.slice(0, n) }
+  return u8s(out)
+}
+pub fn bufferAlloc(n: num): any { return u8s(n) }
+pub fn bufferByteLength(x: any, enc?: any): num { return typeOf(x) == "string" ? len(textBytes(x, enc ?? "utf8")) : len(x) }
+// buf.toString(encoding)
+pub fn bufferText(b: any, enc?: any): str {
+  var e = enc ?? "utf8"
+  var l = b.toList()
+  if e == "utf8" || e == "utf-8" { return bytesText(l) }
+  if e == "hex" {
+    var out = []
+    for x in l { out.push("0123456789abcdef"[x >> 4] + "0123456789abcdef"[x & 15]) }
+    return out.join("")
+  }
+  if e == "base64" || e == "base64url" { return base64(l, e == "base64url") }
+  if e == "latin1" || e == "binary" || e == "ascii" { var out = [] for x in l { out.push(char(e == "ascii" ? x & 127 : x)) } return out.join("") }
+  throw TypeError("Unknown encoding: " + string(e))
+}
+fn textBytes(s: str, enc: any): list {
+  if enc == "utf8" || enc == "utf-8" { var out = [] for i in 0..s.len() { out.push(s.byte(i)) } return out }
+  if enc == "hex" {
+    var out = []
+    var i = 0
+    while i + 1 < s.len() {
+      var v = parseInt(s.slice(i, i + 2), 16)
+      if v != v { break }
+      out.push(v)
+      i += 2
+    }
+    return out
+  }
+  if enc == "base64" || enc == "base64url" { return unbase64(s) }
+  if enc == "latin1" || enc == "binary" || enc == "ascii" { var out = [] for c in chars(s) { out.push(charCodeAt(c, 0) & 255) } return out }
+  throw TypeError("Unknown encoding: " + string(enc))
+}
+fn base64(l: list, url: bool): str {
+  var out = []
+  var i = 0
+  var n = len(l)
+  while i < n {
+    var a = l[i]
+    var b = i + 1 < n ? l[i + 1] : 0
+    var c = i + 2 < n ? l[i + 2] : 0
+    out.push(B64[a >> 2] + B64[((a & 3) << 4) | (b >> 4)])
+    out.push(i + 1 < n ? B64[((b & 15) << 2) | (c >> 6)] : url ? "" : "=")
+    out.push(i + 2 < n ? B64[c & 63] : url ? "" : "=")
+    i += 3
+  }
+  var t = out.join("")
+  return url ? strings.replace(strings.replace(t, "+", "-"), "/", "_") : t
+}
+fn unbase64(s: str): list {
+  var out = []
+  var acc = 0
+  var bits = 0
+  for i in 0..s.len() {
+    var c = s.byte(i)
+    var v = c >= 65 && c <= 90 ? c - 65 : c >= 97 && c <= 122 ? c - 71 : c >= 48 && c <= 57 ? c + 4 : c == 43 || c == 45 ? 62 : c == 47 || c == 95 ? 63 : -1
+    if v < 0 { continue }
+    acc = ((acc << 6) | v) & 0xFFFFFF
+    bits += 6
+    if bits >= 8 { bits -= 8 out.push((acc >> bits) & 255) }
+  }
+  return out
+}
+
+// structuredClone(v): a deep copy of data (lists, maps, Date, Map, Set; class instances as they are)
+pub fn structuredClone(v: any): any {
+  var t = typeOf(v)
+  if t == "list" { var out = [] for x in v { out.push(structuredClone(x)) } return out }
+  if t == "map" { var out = {} for k in v.keys() { out[k] = structuredClone(v[k]) } return out }
+  if t == "u8s" { return u8s(v.toList()) }
+  if isa(v, Date) { return Date(v.ms) }
+  if isa(v, Map) { var m = Map() for kv in v.entries() { m.set(structuredClone(kv[0]), structuredClone(kv[1])) } return m }
+  if isa(v, Set) { var s = Set() for x in v.values() { s.add(structuredClone(x)) } return s }
+  return v
+}
+
+// Atomics.wait(..., ms) as code uses it to pause: sleeps; "timed-out"
+pub fn sleepMs(ms: any): str {
+  if typeOf(ms) == "number" && ms > 0 { sleep(ms / 1000) }
+  return "timed-out"
 }
