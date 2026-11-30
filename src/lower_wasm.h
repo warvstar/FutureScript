@@ -80,7 +80,7 @@ struct LowerWasm : Passes {
       uint64_t bits = v ? (uint64_t)f.ins[v].k : 0;
       if (want == F64) return f64c(bits);
       if (want == I32) return i32c((int32_t)bits);
-      return vconst(bits);
+      return v && (size_t)v < raw.size() && raw[v] ? i64c((int64_t)bits) : vconst(bits);
     }
     if (loc[v] < 0) no("a value with no place");
     get((u32)loc[v]);
@@ -221,6 +221,36 @@ struct LowerWasm : Passes {
   std::map<int, std::vector<int>> rareLive;  // a poll (or fuel) -> the boxed values live across it
   std::map<int, std::vector<int>> dEntry;    // a D block entered from S -> the values made in S it stores
   int nslots = 0;
+  // Raw integers (a loop counter's copy, a bytes' end, and the constants they start from or meet): no GC values, so
+  // never rooted, and a constant among them is its bits, though they may look like a boxed object's (-1 does).
+  std::vector<char> raw;
+  void rawValues() {
+    size_t n = f.ins.size();
+    raw.assign(n, 0);
+    auto konst = [&](int a) { if (a > 0 && f.ins[R(a)].op == ir::CONST) raw[R(a)] = 1; };
+    for (size_t v = 1; v < n; v++) {  // the raw operands of raw operations
+      if (f.fwd[v] >= 0) continue;
+      const ir::Ins& i = f.ins[v];
+      if (i.op == ir::IADD || (i.op == ir::BRANCH && i.sub == ir::C_ICMP)) konst(i.a), konst(i.b);
+      else if (i.op == ir::BRANCH && i.sub == ir::C_INBOUNDS && (i.flags & 1)) konst(i.a), konst(i.b);
+      else if ((i.op == ir::ELEM || i.op == ir::SETELEM) && (i.flags & 1)) konst(i.b);
+      else if (i.op == ir::ADDI || i.op == ir::FOFI) konst(i.a);
+      else if (i.op == ir::LISTPUSH) for (int a : i.args) konst(a);
+    }
+    for (bool again = true; again;) {
+      again = false;
+      for (size_t v = 1; v < n; v++) {
+        if (raw[v] || f.fwd[v] >= 0) continue;
+        const ir::Ins& i = f.ins[v];
+        bool r = i.op == ir::IADD || i.op == ir::ADDI || i.op == ir::INTOF || i.op == ir::LISTEND ||
+                 (i.op == ir::LISTPUSH && !i.args.empty());
+        if (i.op == ir::PHI) for (int a : i.args) if (a > 0 && raw[R(a)]) r = true;
+        if (!r) continue;
+        raw[v] = 1, again = true;
+        if (i.op == ir::PHI) for (int a : i.args) konst(a);
+      }
+    }
+  }
   void liveness() {
     size_t n = f.ins.size(), nw = (n + 63) / 64, nb = f.blocks.size();
     using Set = std::vector<uint64_t>;
@@ -261,7 +291,8 @@ struct LowerWasm : Passes {
     std::vector<char> proven(n, 0);  // a number the parser proved one (a call to a function that returns numbers)
     for (size_t v = 0; v < n; v++) if (f.ins[v].op == ir::NUMOF && (f.ins[v].flags & 1) && f.fwd[v] < 0) proven[R(f.ins[v].a)] = 1;
     // (an argument: the caller's window holds it; a proven number holds nothing)
-    auto boxed = [&](int v) { return tracked(v) && ty[v] == ir::ANY && f.ins[v].op != ir::PARAM && wty(v) == I64 && !proven[v]; };
+    rawValues();
+    auto boxed = [&](int v) { return tracked(v) && ty[v] == ir::ANY && f.ins[v].op != ir::PARAM && wty(v) == I64 && !proven[v] && !raw[v]; };
     for (int b : rpo) {
       Set live = out[b];
       auto& code = f.blocks[b].code;
