@@ -461,6 +461,7 @@ static u32* mapSlot(Map* m, V k) {  // k's index slot, else the slot to insert i
 }
 static long mapFind(Map* m, V k) { u32 s = *mapSlot(m, k); return s && s != ~0u ? (long)s - 1 : -1; }
 
+TLS void (*rtErrorTrap)(const char* code, const char* msg);
 [[noreturn]] void rtError(void* ra, const char* fmt, ...) {
   const char* code = takeCode(fmt);
   char msg[512];
@@ -468,6 +469,7 @@ static long mapFind(Map* m, V k) { u32 s = *mapSlot(m, k); return s && s != ~0u 
   va_start(ap, fmt);
   vsnprintf(msg, sizeof msg, fmt, ap);
   va_end(ap);
+  if (rtErrorTrap) rtErrorTrap(code, msg);
   V v = box(newStr(msg));
   if (code) noteRaised(v, msg, code);
   throwValue(v, ra);

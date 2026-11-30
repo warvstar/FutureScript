@@ -1250,3 +1250,68 @@ test "u64 and i64: 64-bit whole numbers, as WGSL's u32s make them" {
   expect compileErr("gpu fn f(a: u64): num \{ return sqrt(a) }").has("sqrt() takes floats (or i32s), not a u64")
   expect compileErr("type T = \{n: storage<atomic<u64>>}\ngpu compute(1) fn f(c: ComputeIn, t: T) \{ t.n.max(1) }").has("for the most of 64-bit values")
 }
+
+// Threads: gpuDispatch spreads the workgroups across the cores (threads: n; 1, one thread), each thread a range of them
+// with workgroup memory of its own; the same bits as one thread, atomics but in the order they come
+type Spread = {xs: storage<list<num>>, out: storage<list<num>>, words: storage<list<u32>>, hits: storage<list<atomic<u32>>>, next: storage<list<atomic<u32>>>, order: storage<list<u32>>, wide: storage<atomic<u64>>}
+type SpreadTile = {part: workgroup<list<num>, 64>}
+gpu compute(64) fn spreadWork(c: ComputeIn, t: SpreadTile, io: Spread) {
+  var x = io.xs[c.x]
+  t.part[c.local] = x
+  workgroupBarrier()
+  var step: u32 = 32
+  while step > 0 {
+    if c.local < step { t.part[c.local] = t.part[c.local] + t.part[c.local + step] }
+    workgroupBarrier()
+    step = step / 2
+  }
+  io.out[c.x] = t.part[0] + subgroupAdd(x) + math.sin(x * 7)
+  var k: u32 = x * 1000
+  io.words[c.x] = (c.x * 2654435761) ^ k
+  io.hits[c.x % 16].add(1)
+  io.order[io.next[0].add(1)] = c.x
+  var v: u64 = c.x
+  io.wide.add((v << 32) + 4294967295)
+}
+gpu compute(64) fn spreadFail(c: ComputeIn, io: Spread) { io.out[c.x] = io.xs[c.x * 2] }
+
+test "threads: workgroups spread across the cores, the same bits as one thread" {
+  var n = 64 * 200
+  var xs = f32s(n)
+  for i in 0..n { xs[i] = math.fract(i * 0.618034) }
+  var each = []
+  for o in [{threads: 1}, {threads: 4}, {}, {lanes: 8, threads: 1}, {lanes: 8, threads: 3}] {
+    var io = {xs: xs, out: f32s(n), words: u32s(n), hits: u32s(16), next: u32s(1), order: u32s(n), wide: u32s(2)}
+    o.workgroups = 200
+    o.groups = {Spread: io}
+    gpuDispatch(spreadWork, o)
+    each.push(io)
+  }
+  for k in 0..5 {
+    var differ = 0
+    var seen = u32s(n)
+    for i in 0..n {
+      if f32Bits(each[k].out[i]) != f32Bits(each[0].out[i]) || each[k].words[i] != each[0].words[i] { differ += 1 }
+      seen[each[k].order[i]] += 1
+    }
+    var once = 0
+    for i in 0..n { if seen[i] == 1 { once += 1 } }
+    var hit = 0
+    for h in 0..16 { if each[k].hits[h] == n / 16 { hit += 1 } }
+    expect differ == 0 && once == n && hit == 16 && each[k].next[0] == n
+    expect each[k].wide[0] == each[0].wide[0] && each[k].wide[1] == each[0].wide[1] && each[0].wide[1] > 0
+  }
+  // a storage resource that's a fut value (a list, not bytes): one thread, which alone may make values
+  var listed = {xs: [], out: f32s(n), words: u32s(n), hits: u32s(16), next: u32s(1), order: u32s(n), wide: u32s(2)}
+  for i in 0..n { listed.xs.push(xs[i]) }
+  gpuDispatch(spreadWork, {workgroups: 200, groups: {Spread: listed}, threads: 4})
+  var same = 0
+  for i in 0..n { if f32Bits(listed.out[i]) == f32Bits(each[0].out[i]) { same += 1 } }
+  expect same == n
+  // an error on a thread: raised as one thread raises it, from the first range to fail
+  var bad = {xs: xs, out: f32s(n), words: u32s(n), hits: u32s(16), next: u32s(1), order: u32s(n), wide: u32s(2)}
+  var one = err(fn() { gpuDispatch(spreadFail, {workgroups: 200, groups: {Spread: bad}, threads: 1}) })
+  var four = err(fn() { gpuDispatch(spreadFail, {workgroups: 200, groups: {Spread: bad}, threads: 4}) })
+  expect one.has("index 12800 of a storage list of 12800") && four == one
+  expect err(fn() { gpuDispatch(spreadWork, {workgroups: 1, groups: {Spread: bad}, threads: 0}) }).has("threads is a whole number from 1 to 256")
+}

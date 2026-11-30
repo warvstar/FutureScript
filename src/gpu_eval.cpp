@@ -16,6 +16,14 @@
 #include <cmath>
 #include <array>
 #include <cstring>
+#include <optional>
+#if !ONE_THREAD && !defined(__wasm__)
+#include <thread>
+#include <unistd.h>
+#define GPU_THREADS 1
+#else
+#define GPU_THREADS 0
+#endif
 
 namespace fmath {
 double sin(double), cos(double), tan(double), asin(double), acos(double), atan(double), atan2(double, double);
@@ -143,6 +151,7 @@ struct Sampler {
 
 uint16_t halfOf(float f);
 W roundHalf(W w) { return B(half(halfOf(F(w)))); }  // an f32 word as the nearest f16's value
+Mutex atomicMu;  // (gpuDispatch's threads' atomics on fut values, one at a time)
 struct Run;
 void wordsOf(const Unit& u, Run& r, V v, int t, W* out, const std::string& what);
 V valueOf(const Unit& u, Run& r, int t, const W* w);
@@ -181,6 +190,10 @@ struct Run {
   const std::vector<std::vector<std::vector<W>>>* met = nullptr;
   int inv = 0;
   int storing = 0;  // in store(), whose reads (of what it sets) aren't the fn's
+  // on one of gpuDispatch's threads: its atomics take a lock (atomicMu), and its resources are those found before it
+  // started (cache: each group's, by node), as a lookup in a map may make a value, which only the fut thread may
+  bool threaded = false;
+  const std::vector<V>* cache = nullptr;
   bool replaying() const { return meet && meet->passed < (int)met->size(); }
   bool mute() const { return helper || quiet || discarded || replaying(); }  // its stores don't count (or it stopped)
   // a read of a group's (k words into out, by get): a replay's, what it read before; else noted, for the replays to come
@@ -436,10 +449,13 @@ struct Run {
   std::string what(const Node& n) { return u.groups[at(kid(n, 0)).ty - GROUP].name + "." + n.s; }
   V resource(const Node& n) {
     W g = evalU(kid(n, 0));
-    V v;
+    V v = NIL;
     bool method = false;
-    if (!fieldOf(groups[g], intern(n.s), &v, &method) || method)
-      ERR("@argument %s: the group has no %s (in gpu fn %s)", what(n).c_str(), n.s.c_str(), fr->fn->name.c_str());
+    if (cache) {
+      size_t key = (size_t)g * u.nodes.size() + (size_t)(&n - u.nodes.data());
+      if (key < cache->size()) v = (*cache)[key];
+    } else if (!fieldOf(groups[g], intern(n.s), &v, &method) || method) v = NIL;
+    if (v == NIL) ERR("@argument %s: the group has no %s (in gpu fn %s)", what(n).c_str(), n.s.c_str(), fr->fn->name.c_str());
     return v;
   }
   // a resource's bytes, if its value is a buffer of them: (p, n) set
@@ -545,6 +561,25 @@ struct Run {
     }
     memcpy(whole.data() + o, w, 4 * words(n.ty));
     store(kid(n, 0), whole.data());
+  }
+  // where place x is, if a resource's bytes hold it (else null: a fut value, or a local)
+  uint8_t* addr(int x) {
+    const Node& n = at(x);
+    if ((n.op != FIELD && n.op != INDEX) || n.nk < 1) return nullptr;
+    const Node& b = at(kid(n, 0));
+    if (n.op == FIELD && isGroup(b.ty)) return whole(n, resource(n));
+    if (n.op == INDEX && groupList(b)) return storageAt(n).p;
+    uint8_t* p = isStruct(b.ty) || isArray(b.ty) ? addr(kid(n, 0)) : nullptr;
+    if (!p) return nullptr;
+    if (n.op == FIELD) {
+      const auto& fs = u.structs[b.ty - STRUCT].fields;
+      int o = 0;
+      for (int k = 0; k < n.a; k++) o = roundUp(alignB(fs[k].second), o) + sizeB(fs[k].second);
+      return p + roundUp(alignB(fs[n.a].second), o);
+    }
+    W i = evalU(kid(n, 1));
+    if (i >= u.arrays[b.ty - ARRAY].n) fail(n, "index %ld of a list of %ld", (long)i, (long)u.arrays[b.ty - ARRAY].n);
+    return p + (size_t)i * strideB(n.ty);
   }
   bool stored(int x) {  // does assigning x set a resource?
     for (;;) {
@@ -857,25 +892,37 @@ struct Run {
     W got[2];  // its result: one read of a group's, replayed as one
     int k = n.b == A_COMPARE_EXCHANGE ? 2 : n.b == A_STORE ? 0 : 1;
     if (replaying()) return readGroup(out, k, [] {});
+    auto change = [&](W old, W& v) {  // the atomic's value after it, from old; false: unchanged
+      v = old;
+      switch (n.b) {
+        case A_LOAD: return false;
+        case A_STORE: case A_EXCHANGE: v = a; break;
+        case A_ADD: v = old + a; break;
+        case A_SUB: v = old - a; break;
+        case A_MAX: v = i32 ? (W)std::max((int32_t)old, (int32_t)a) : std::max(old, a); break;
+        case A_MIN: v = i32 ? (W)std::min((int32_t)old, (int32_t)a) : std::min(old, a); break;
+        case A_AND: v = old & a; break;
+        case A_OR: v = old | a; break;
+        case A_XOR: v = old ^ a; break;
+        case A_COMPARE_EXCHANGE: v = b; return old == a;  // (never failing as WGSL's weak one may)
+      }
+      return true;
+    };
+    W v;
+    if (threaded && !mute())  // on one of several threads: on its bytes, at once (or under the lock, a fut value's)
+      if (W* q = (W*)addr(place)) {
+        old = __atomic_load_n(q, __ATOMIC_SEQ_CST);
+        while (change(old, v) && !__atomic_compare_exchange_n(q, &old, v, true, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
+        got[0] = old, got[1] = old == a;
+        return readGroup(out, k, [&] { memcpy(out, got, 4 * k); });
+      }
+    std::optional<Locked> hold;
+    if (threaded) hold.emplace(atomicMu);
     storing++;
     eval(place, &old);
     storing--;
     if (discarded) return;
-    W v = old;
-    bool set = true;
-    switch (n.b) {
-      case A_LOAD: set = false; break;
-      case A_STORE: case A_EXCHANGE: v = a; break;
-      case A_ADD: v = old + a; break;
-      case A_SUB: v = old - a; break;
-      case A_MAX: v = i32 ? (W)std::max((int32_t)old, (int32_t)a) : std::max(old, a); break;
-      case A_MIN: v = i32 ? (W)std::min((int32_t)old, (int32_t)a) : std::min(old, a); break;
-      case A_AND: v = old & a; break;
-      case A_OR: v = old | a; break;
-      case A_XOR: v = old ^ a; break;
-      case A_COMPARE_EXCHANGE: set = old == a, v = b; break;  // (never failing as WGSL's weak one may)
-    }
-    if (set && !mute()) store(place, &v);
+    if (change(old, v) && !mute()) store(place, &v);
     got[0] = old, got[1] = old == a;
     readGroup(out, k, [&] { memcpy(out, got, 4 * k); });
   }
@@ -888,19 +935,32 @@ struct Run {
     if (n.nk > 1) eval(kid(n, 1), a);
     int k = n.b == A_LOAD ? 2 : 0;
     if (replaying()) return readGroup(out, k, [] {});
+    uint64_t x = U64of(a);
+    auto change = [&](uint64_t o) {
+      switch (n.b) {
+        case A_STORE: return x;
+        case A_ADD: return o + x;
+        case A_SUB: return o - x;
+        case A_AND: return o & x;
+        case A_OR: return o | x;
+        case A_XOR: return o ^ x;
+      }
+      return o;
+    };
+    if (threaded && !mute())  // (its two words, low first, a uint64_t aligned to 8)
+      if (uint64_t* q = (uint64_t*)addr(place)) {
+        uint64_t o = __atomic_load_n(q, __ATOMIC_SEQ_CST);
+        while (n.b != A_LOAD && !__atomic_compare_exchange_n(q, &o, change(o), true, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
+        put64(old, o);
+        return readGroup(out, k, [&] { memcpy(out, old, 4 * k); });
+      }
+    std::optional<Locked> hold;
+    if (threaded) hold.emplace(atomicMu);
     storing++;
     eval(place, old);
     storing--;
     if (discarded) return;
-    uint64_t o = U64of(old), x = U64of(a), v = o;
-    switch (n.b) {
-      case A_STORE: v = x; break;
-      case A_ADD: v = o + x; break;
-      case A_SUB: v = o - x; break;
-      case A_AND: v = o & x; break;
-      case A_OR: v = o | x; break;
-      case A_XOR: v = o ^ x; break;
-    }
+    uint64_t o = U64of(old), v = change(o);
     W nv[2];
     put64(nv, v);
     if (n.b != A_LOAD && !mute()) store(place, nv);
@@ -2559,6 +2619,7 @@ V n_gpuDispatch(V f, V o) {
   std::vector<W> in;
   int computeIn = -1, subgroupIn = -1;
   std::vector<std::pair<int, int>> shared;  // each workgroup memory group: its word, its group
+  std::vector<std::pair<int, int>> given;   // each group given: its place in r0.groups, its group
   for (size_t i = 0; i < fn.types.size(); i++) {
     int t = fn.types[i], at = (int)in.size();
     in.resize(at + r0.words(t));
@@ -2568,6 +2629,7 @@ V n_gpuDispatch(V f, V o) {
     } else if (isGroup(t)) {
       V g = groupOf(t);
       if (!is(g, K::Map)) ERR("@argument gpuDispatch(): a group (%s) is a map of its resources, got %s", tyName(u, t), typeName(g));
+      given.push_back({(int)r0.groups.size(), t - GROUP});
       in[at] = (W)r0.groups.size(), r0.groups.push_back(g), held->v().push_back(g);
     } else if ((int)i == fn.immediate) {
       V c = opt(o, "immediates");
@@ -2585,29 +2647,84 @@ V n_gpuDispatch(V f, V o) {
   uint32_t sx = fn.size[0], sy = fn.size[1], size = sx * sy * fn.size[2];
   V lv = opt(o, "lanes");
   uint32_t gang = lv == NIL ? 64 : whole(lv, 1, 64, "lanes");
-  // in gangs of invocations (across workgroups, but for one whose memory is its own); a workgroup a gang where they
-  // meet (at barriers, subgroups' operations), all its invocations there at once
-  if ((!meets || size <= gang) && gang > 1) {
+  uint64_t workgroups = (uint64_t)count[0] * count[1] * count[2];
+
+  // Who runs the workgroups: one thread, or (threads, the cores by default) several, each a range of them. Several only
+  // where their storage resources are bytes, set where they are (a fut value set would be a new one, which only this
+  // thread may make), and where there's enough to do.
+  V tv = opt(o, "threads");
+  uint32_t threads = tv == NIL ? 0 : whole(tv, 1, 256, "threads");
+#if GPU_THREADS
+  if (threads == 0) {
+    long cores = sysconf(_SC_NPROCESSORS_ONLN);
+    threads = (uint32_t)std::clamp<uint64_t>(workgroups * size / 4096, 1, (uint64_t)std::clamp(cores, 1L, 64L));
+  }
+  for (auto [gi, t] : given)  // (a uniform's map or a texture's image is read by name, which may make a value too)
+    for (const Binding& b : u.groups[t].bindings) {
+      V v;
+      bool method = false;
+      if (fieldOf(r0.groups[gi], intern(b.name), &v, &method) && !method && !is(v, K::Buf)) threads = 1;
+    }
+#else
+  threads = 1;
+#endif
+  threads = (uint32_t)std::min<uint64_t>(threads, std::max<uint64_t>(workgroups, 1));
+
+  // a thread's groups: the call's, and workgroup memory of its own (zeroed for each workgroup it runs)
+  struct Own { std::vector<V> groups, cache; std::vector<std::pair<uint8_t*, size_t>> zero; };
+  std::vector<int> typeAt(r0.groups.size(), -1);  // each group's type
+  for (auto [gi, t] : given) typeAt[gi] = t;
+  for (auto [at, gi] : shared) typeAt[in[at]] = gi;
+  std::vector<Own> owns(threads);
+  for (Own& w : owns) {
+    w.groups = r0.groups;
+    for (auto [at, gi] : shared) {
+      V m = workgroupOf(r0, u.groups[gi], NIL);
+      held->v().push_back(m);
+      w.groups[in[at]] = m;
+      for (const Binding& b : u.groups[gi].bindings) {
+        V v;
+        bool method = false;
+        fieldOf(m, intern(b.name), &v, &method);
+        Buf* bytes = as<Buf>(v);
+        w.zero.push_back({bytes->p, bytes->n * bufElem(bytes->et)});
+      }
+    }
+  }
+  if (threads > 1)
+    for (Own& w : owns) {  // each resource a node reads, found here
+      w.cache.assign(w.groups.size() * u.nodes.size(), NIL);
+      for (size_t x = 0; x < u.nodes.size(); x++) {
+        const Node& n = u.nodes[x];
+        if (n.op != FIELD || n.nk < 1 || !isGroup(r0.at(r0.kid(n, 0)).ty)) continue;
+        for (size_t g = 0; g < w.groups.size(); g++) {
+          V v;
+          bool method = false;
+          if (typeAt[g] == r0.at(r0.kid(n, 0)).ty - GROUP && fieldOf(w.groups[g], intern(n.s), &v, &method) && !method) w.cache[g * u.nodes.size() + x] = v;
+        }
+      }
+    }
+  auto fresh = [](Own& w) { for (auto [p, n] : w.zero) memset(p, 0, n); };
+
+  // workgroups w0 .. w1, in gangs of invocations (across workgroups, but for one whose memory is its own); a workgroup a
+  // gang where they meet (at barriers, subgroups' operations), all its invocations there at once
+  auto gangs = [&](Own& w, uint64_t w0, uint64_t w1, bool threaded) {
     Run r{u};
+    r.groups = w.groups, r.threaded = threaded, r.cache = threaded ? &w.cache : nullptr;
     int last = (int)u.fns.size() - 1, aw = r.argWords(last);
-    uint64_t total = (uint64_t)count[0] * count[1] * count[2] * size;
+    uint64_t total = w1 * size;
     std::vector<W> args, out;
-    for (uint64_t g0 = 0; g0 < total;) {
+    for (uint64_t g0 = w0 * size; g0 < total;) {
       uint64_t wg = g0 / size, end = std::min<uint64_t>(total, g0 + gang);
       if (!shared.empty() || meets) {
         end = std::min<uint64_t>(end, (wg + 1) * size);
-        if (g0 % size == 0)
-          for (auto [at, gi] : shared) {
-            V m = workgroupOf(r0, u.groups[gi], NIL);
-            r0.groups[in[at]] = m, held->v()[in[at]] = m;
-          }
+        if (g0 % size == 0) fresh(w);
       }
-      r.groups = r0.groups;
       int n = (int)(end - g0);
       args.assign((size_t)std::max(1, aw) * n, 0), out.assign((size_t)n, 0);
       for (int k = 0; k < n; k++) {
-        uint64_t gi = g0 + k, w = gi / size;
-        uint32_t l = (uint32_t)(gi % size), wx = (uint32_t)(w % count[0]), wy = (uint32_t)(w / count[0] % count[1]), wz = (uint32_t)(w / ((uint64_t)count[0] * count[1]));
+        uint64_t gi = g0 + k, wi = gi / size;
+        uint32_t l = (uint32_t)(gi % size), wx = (uint32_t)(wi % count[0]), wy = (uint32_t)(wi / count[0] % count[1]), wz = (uint32_t)(wi / ((uint64_t)count[0] * count[1]));
         for (int i = 0; i < aw; i++) args[(size_t)i * n + k] = in[i];
         if (computeIn >= 0) {
           uint32_t lx = l % sx, ly = l / sx % sy, lz = l / (sx * sy);
@@ -2621,65 +2738,95 @@ V n_gpuDispatch(V f, V o) {
       g.call(last, args.data(), n == 64 ? ~Gang::M(0) : (Gang::M(1) << n) - 1, out.data());
       g0 = end;
     }
+  };
+  // or an invocation at a time: those of a workgroup whose invocations meet run again and again, each up to the next
+  // meeting (Run::Meet)
+  auto alone = [&](Own& w, uint64_t w0, uint64_t w1, bool threaded) {
+    Run rs{u};
+    std::vector<std::vector<W>> ins(size, in);
+    for (uint64_t wi = w0; wi < w1; wi++) {
+      uint32_t wx = (uint32_t)(wi % count[0]), wy = (uint32_t)(wi / count[0] % count[1]), wz = (uint32_t)(wi / ((uint64_t)count[0] * count[1]));
+      fresh(w);  // this workgroup's memory
+      for (uint32_t l = 0; l < size; l++) {
+        W* iw = ins[l].data();
+        if (computeIn >= 0) {
+          uint32_t lx = l % sx, ly = l / sx % sy, lz = l / (sx * sy);
+          iw[computeIn] = wx * sx + lx, iw[computeIn + 1] = wy * sy + ly, iw[computeIn + 2] = wz * fn.size[2] + lz, iw[computeIn + 3] = l;
+        }
+        if (subgroupIn >= 0) iw[subgroupIn] = l % subgroup, iw[subgroupIn + 1] = subgroup;
+      }
+      auto run = [&](uint32_t l, Run::Meet* m, const std::vector<std::vector<std::vector<W>>>* met) {
+        Run r{u};
+        r.groups = w.groups, r.meet = m, r.met = met, r.inv = (int)l, r.threaded = threaded, r.cache = threaded ? &w.cache : nullptr;
+        W out[1];
+        r.call((int)u.fns.size() - 1, ins[l].data(), out);
+      };
+      if (!meets) {  // none meet: one after another
+        for (uint32_t l = 0; l < size; l++) run(l, nullptr, nullptr);
+        continue;
+      }
+      std::vector<Run::Meet> lanes(size);
+      std::vector<std::vector<std::vector<W>>> met;
+      for (;;) {
+        for (uint32_t l = 0; l < size; l++) {
+          Run::Meet& m = lanes[l];
+          m.read = 0, m.passed = 0, m.node = -1, m.args.clear();
+          run(l, &m, &met);
+        }
+        int x = lanes[0].node;
+        for (uint32_t l = 1; l < size; l++)
+          if (lanes[l].node != x) {
+            int at = x >= 0 ? x : lanes[l].node;
+            ERR("@gpu %s: the %s() at %s:%d runs in some of a workgroup's invocations and not others (WGSL meets there only in uniform control flow)",
+                fn.name.c_str(), u.nodes[at].s.c_str(), fn.file.c_str(), u.nodes[at].line);
+          }
+        if (x < 0) break;  // the last run met nothing new: it ran to the end, for real
+        const Node& n = u.nodes[x];
+        std::vector<std::vector<W>> got(size);
+        if (n.a == B_SUBGROUP)
+          for (uint32_t first = 0; first < size; first += subgroup) {
+            uint32_t m = std::min(subgroup, size - first);
+            std::vector<const W*> args;
+            for (uint32_t i = 0; i < m; i++) args.push_back(lanes[first + i].args.data());
+            for (uint32_t i = 0; i < m; i++) {
+              got[first + i].assign(std::max(1, rs.words(n.ty)), 0);
+              rs.subgroupOp(n, args, (int)i, got[first + i].data());
+            }
+          }
+        met.push_back(std::move(got));
+      }
+    }
+  };
+  bool ganged = (!meets || size <= gang) && gang > 1;
+  auto runs = [&](Own& w, uint64_t w0, uint64_t w1, bool threaded) { ganged ? gangs(w, w0, w1, threaded) : alone(w, w0, w1, threaded); };
+  if (threads <= 1) {
+    runs(owns[0], 0, workgroups, false);
     return NIL;
   }
-  std::vector<std::vector<W>> ins(size, in);
-  for (uint32_t wz = 0; wz < count[2]; wz++)
-    for (uint32_t wy = 0; wy < count[1]; wy++)
-      for (uint32_t wx = 0; wx < count[0]; wx++) {
-        for (auto [at, g] : shared) {  // this workgroup's memory
-          V m = workgroupOf(r0, u.groups[g], NIL);
-          r0.groups[in[at]] = m, held->v()[in[at]] = m;
-        }
-        for (uint32_t l = 0; l < size; l++) {
-          W* w = ins[l].data();
-          if (computeIn >= 0) {
-            uint32_t lx = l % sx, ly = l / sx % sy, lz = l / (sx * sy);
-            w[computeIn] = wx * sx + lx, w[computeIn + 1] = wy * sy + ly, w[computeIn + 2] = wz * fn.size[2] + lz, w[computeIn + 3] = l;
-          }
-          if (subgroupIn >= 0) w[subgroupIn] = l % subgroup, w[subgroupIn + 1] = subgroup;
-        }
-        auto run = [&](uint32_t l, Run::Meet* m, const std::vector<std::vector<std::vector<W>>>* met) {
-          Run r{u};
-          r.groups = r0.groups, r.meet = m, r.met = met, r.inv = (int)l;
-          W out[1];
-          r.call((int)u.fns.size() - 1, ins[l].data(), out);
-        };
-        if (!meets) {  // none meet: one after another
-          for (uint32_t l = 0; l < size; l++) run(l, nullptr, nullptr);
-          continue;
-        }
-        std::vector<Run::Meet> lanes(size);
-        std::vector<std::vector<std::vector<W>>> met;
-        for (;;) {
-          for (uint32_t l = 0; l < size; l++) {
-            Run::Meet& m = lanes[l];
-            m.read = 0, m.passed = 0, m.node = -1, m.args.clear();
-            run(l, &m, &met);
-          }
-          int x = lanes[0].node;
-          for (uint32_t l = 1; l < size; l++)
-            if (lanes[l].node != x) {
-              int at = x >= 0 ? x : lanes[l].node;
-              ERR("@gpu %s: the %s() at %s:%d runs in some of a workgroup's invocations and not others (WGSL meets there only in uniform control flow)",
-                  fn.name.c_str(), u.nodes[at].s.c_str(), fn.file.c_str(), u.nodes[at].line);
-            }
-          if (x < 0) break;  // the last run met nothing new: it ran to the end, for real
-          const Node& n = u.nodes[x];
-          std::vector<std::vector<W>> got(size);
-          if (n.a == B_SUBGROUP)
-            for (uint32_t first = 0; first < size; first += subgroup) {
-              uint32_t m = std::min(subgroup, size - first);
-              std::vector<const W*> args;
-              for (uint32_t i = 0; i < m; i++) args.push_back(lanes[first + i].args.data());
-              for (uint32_t i = 0; i < m; i++) {
-                got[first + i].assign(std::max(1, r0.words(n.ty)), 0);
-                r0.subgroupOp(n, args, (int)i, got[first + i].data());
-              }
-            }
-          met.push_back(std::move(got));
-        }
+#if GPU_THREADS
+  // each thread a range of workgroups, in order; an error in one stops them all (at their next workgroup's start, so
+  // the one raised is the first range's to fail)
+  struct Failed { std::string code, msg; };
+  std::vector<std::optional<Failed>> failed(threads);
+  std::vector<std::thread> ts;
+  for (uint32_t t = 0; t < threads; t++)
+    ts.emplace_back([&, t] {
+      uint64_t w0 = workgroups * t / threads, w1 = workgroups * (t + 1) / threads;
+      rtErrorTrap = [](const char* code, const char* msg) { throw Failed{code ? code : "", msg}; };
+      try {
+        runs(owns[t], w0, w1, true);
+      } catch (Failed& f) {
+        failed[t] = f;
       }
+      rtErrorTrap = nullptr;
+    });
+  for (auto& t : ts) t.join();
+  for (auto& f : failed)
+    if (f) {
+      std::string fmt = f->code.empty() ? "%s" : "@" + f->code + " %s";
+      rtError(RA(), fmt.c_str(), f->msg.c_str());
+    }
+#endif
   return NIL;
 }
 

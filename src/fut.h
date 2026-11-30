@@ -943,6 +943,9 @@ extern void (*refRelease)(u32 id);    // the host's side of that (wasm)
 
 [[noreturn]] void throwValue(V v, void* ra);  // to the innermost try, else report it (ra: where, for the trace)
 [[noreturn]] void rtError(void* ra, const char* fmt, ...);
+// set on a thread that runs no fut code (gpuDispatch's workers): rtError calls it with the error's code (or null) and
+// text, in place of raising; it must not return (it throws)
+extern TLS void (*rtErrorTrap)(const char* code, const char* msg);
 #if __wasm__
 #define RA() nullptr  // wasm traces come from the engine's stack, not return addresses
 #else
