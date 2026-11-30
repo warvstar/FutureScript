@@ -5185,6 +5185,26 @@ u32 tierUpFor(void* p, u32 numArgs) {
   tierUp(p, numArgs);
   return ((Tier*)p)->fast != nullptr;
 }
+#if !__wasm__
+// Optimized code resumed its generic copy at `tick` (gen_ir.h tick: each failing check's way in). A tick that fails
+// DEOPTS times retires the code (and t's OSR code), which is compiled again now, with nothing speculated at that tick
+// (Tier::noSpec): up to RECOMPILES times, then the code stays as it is. A call under way goes on in the code it began in.
+void tierDeopt(void* p, uint64_t tick) {
+  constexpr int DEOPTS = 4, RECOMPILES = 4;
+  {
+    Locked code(codeMu);
+    Tier& t = *(Tier*)p;
+    if (++t.fails[(int)tick] != DEOPTS || t.recompiles >= RECOMPILES) return;
+    t.noSpec.insert((int)tick), t.recompiles++, t.fails.clear();
+    if (verbose) fprintf(stderr, "[fut] opt: %s deopts at %d: compiled again\n", t.name.c_str(), (int)tick);
+    for (auto [l, c] : t.osr) if (c) jitRetire(c);
+    t.osr.clear();
+    if (!t.fast) return;
+    patchStub(t.stub, t.body), jitRetire(t.fast), t.fast = nullptr, t.samples = 0;
+  }
+  tierUp(p, ((Tier*)p)->spec);
+}
+#endif
 void tierUp(void* p, u32 numArgs) {
   Locked code(codeMu);
 #if __wasm__

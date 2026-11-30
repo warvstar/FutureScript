@@ -34,7 +34,7 @@ bool optTierUp(Tier& t, u32 numArgs) {
         return false;
       }
       if (job.ok) {
-        t.specStores = c->specStores, t.inlined = c->inlinedNames;
+        t.specStores = c->specStores, t.inlined = c->inlinedNames, t.spec = numArgs;
         if (verbose) {
           std::string inl;
           for (auto& n : t.inlined) inl += (inl.empty() ? " (inlined " : ", ") + n;

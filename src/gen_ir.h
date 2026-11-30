@@ -84,8 +84,28 @@ struct Gen : CState {
     if (noTick) return;
     int k = seq++;
     if (pass == 2)
-      if (auto it = targets.find(k); it != targets.end()) fn.label(it->second);
+      if (auto it = targets.find(k); it != targets.end()) {
+#if !__wasm__
+        if (osrTier && deoptOn) {  // the failures' way in counts them first (tierDeopt), pass 2's own goes straight on
+          std::vector<int> in;
+          if (fn.blocks[fn.cur].live && !fn.blocks[fn.cur].ended) in.push_back(fn.jumpFwd());
+          fn.label(it->second);
+          add({.op = ir::HELPER, .sub = H_DEOPT, .args = {add({.op = ir::CONST, .k = (int64_t)(uintptr_t)osrTier}), add({.op = ir::CONST, .k = k})}});
+          in.push_back(fn.jumpFwd()), fn.label(in);
+          return;
+        }
+#endif
+        fn.label(it->second);
+      }
+    if (pass == 1 && osrTier) {  // a tick whose checks failed often in code compiled before: nothing speculated
+      if (unspec) speculate = true, unspec = false;
+      if (((Tier*)osrTier)->noSpec.count(k) && speculate) speculate = false, unspec = true;
+    }
   }
+  // Deopt feedback: a check that keeps failing (tierDeopt counts them by tick) has its code retired and compiled again
+  // with nothing speculated at that tick (Tier::noSpec)
+  bool deoptOn = !::optSwitch("FUT_OPT_NODEOPT");
+  bool unspec = false;  // speculate is off for this tick alone
   bool numVal(int v) {
     v = fn.R(v);
     ir::Ins& i = fn.ins[v];
@@ -119,6 +139,7 @@ struct Gen : CState {
     fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear(), listSeen.clear(), fieldN = 0, specStores = false, indexN = 0, callN = 0, pollFails.clear(), entryFails.clear();
     inls.clear(), inlSites.clear(), inlinedNames.clear(), inlinedAt.clear(), inlinedWays.clear();
     tryN = 0, tryOrd.clear(), tryLimits.clear(), loopDepth.clear(), reentryJ.clear(), reentryAt.clear(), loopNest = 0;
+    if (unspec) speculate = true, unspec = false;
     if (osrLoop >= 0)  // OSR: the entry waits for that loop (loopBegin); the code before it runs in tier 1, not here
       fn.osrBlock = 0, fn.osrPairs = osrPairs, fn.osrFpairs = osrFpairs, fn.cur = fn.newBlock(true, false), osrIn = false;
     else if (stepsOn) fuel();  // the entry's step (OSR: tier 1 took it)
@@ -404,7 +425,9 @@ struct Gen : CState {
       else if (pass == 2) if (auto it = reentryJ.find(seq - 1); it != reentryJ.end()) reentryAt[&lp] = it->second;
     }
 #endif
-    if (pass == 1 && speculate) entryFails[seq - 1].push_back(fn.branch({.sub = ir::C_ENTRY}));
+    // (unspec too: the entry speculates nothing itself, and without it pass 2's copy of the loop has no way in, its
+    // head reached only from its own back-edge, a cycle SSA's reads would go round for ever)
+    if (pass == 1 && (speculate || unspec)) entryFails[seq - 1].push_back(fn.branch({.sub = ir::C_ENTRY}));
     lp.top = fn.label(std::array<int, 0>{}, false);
     loopNest++;
     if (lp.ord >= 0) loopDepth[lp.ord] = F->depth;

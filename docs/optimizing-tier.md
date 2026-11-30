@@ -438,9 +438,14 @@ A guard that fails rebuilds tier 1's state at that operation and continues in ti
   allowed because the frame being rebuilt is the topmost one.
 - **Inlined frames.** A guard inside an inlined callee would rebuild one tier-1 frame per inlining level. Instead,
   pass 2 inlines where pass 1 did, so the resume lands in pass 2's generic copy of the callee, in the same frame.
-- **Feedback after a deopt.** Each guard counts its failures. After a few, the function is recompiled without that
-  speculation. After repeated recompiles, it stays at tier 1.
-  Not built: a failure resumes pass 2 in the same frame. In OSR's code (a call that stays in its loop, like a
+- **Feedback after a deopt.** Natively, each tick where checks resume pass 2 counts its failures on the way in
+  (`H_DEOPT`, `tierDeopt`: pass 2's own way there doesn't). A tick that fails 4 times retires the function's code and
+  its OSR code, and compiles it again at once with nothing speculated at that tick (`Tier::noSpec`: pass 1 runs that
+  tick's operation generically); a call under way goes on in the code it began in. After 4 recompiles the code stays
+  as it is (`tests/opt_deopt.fut`, `FUT_OPT_NODEOPT`). A field loop whose list starts with a map every call: 17.1 to
+  8.9 ms. A check hoisted to a loop's entry fails there, so the first recompile keeps that loop's checks inside it, and
+  a second, if they keep failing, drops the one that does.
+  A failure resumes pass 2 in the same frame. In OSR's code (a call that stays in its loop, like a
   game's main loop), natively (`Gen::reenter`), pass 2's copy of an outermost loop goes round in pass 1's again at
   its next iteration, if no reload ran and its values are numbers where pass 1 has numbers (the block before pass
   1's loop top stays unsealed until pass 2 adds that way in, and is the loop's preheader, so hoisted checks cover
@@ -528,7 +533,8 @@ Each phase lands on its own and keeps every suite passing on native, wasm and de
 5. **Later:**
    - fields read and written inline in the instance, one load instead of two: done (Clean-up, above);
    - polymorphic inline caches (2-4 classes) with matching speculation: done, fields and method calls (above);
-   - optimizing inside `atomic`.
+   - optimizing inside `atomic`;
+   - deopt feedback on wasm (natively: done, above).
 
 ## Risks
 

@@ -28,7 +28,10 @@ struct Tier { std::string name, text, file; int line = 0, cls = -1, sym = -1; bo
              bool inv = false;  // a method that checks its class's invariants when an outside call ends
              std::vector<std::string> inlined;  // the functions its optimized code inlined (a reload of one retires it)
              bool lam = false, arrow = false; int lambdaName = -1, capCls = -1, capSelf = 0; std::string key, owner;
-             std::vector<std::pair<int, LV>> caps; std::vector<Fun::Local> capLocals; };
+             std::vector<std::pair<int, LV>> caps; std::vector<Fun::Local> capLocals;
+             // deopt feedback (natively): failures resuming the generic copy at each tick (tierDeopt); the ticks the
+             // next compile speculates nothing at; recompiles so far; the arguments it was compiled for
+             std::map<int, int> fails; std::set<int> noSpec; int recompiles = 0; u32 spec = 0; };
 bool optTierUp(Tier& t, u32 numArgs);  // opt.cpp: the optimizing tier (unless FUT_OPT=0; wasm: optWasm)
 u32* optOSR(Tier& t, int loop);        // opt.cpp: t optimized, entered at loop `loop` from a tier-1 frame (or nullptr)
 extern std::unordered_map<std::string, Tier> tiers;  // by owner; nodes are stable, so tier-1 code embeds their address

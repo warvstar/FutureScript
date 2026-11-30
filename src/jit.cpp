@@ -441,7 +441,7 @@ void threadInit() {  // this thread's stack, for the GC and the JIT's overflow c
 }
 void platformInit() {
   threadInit();
-  vm->helpers[H_FFI] = (void*)rt_ffi, vm->helpers[H_HOT] = (void*)rt_hot;
+  vm->helpers[H_FFI] = (void*)rt_ffi, vm->helpers[H_HOT] = (void*)rt_hot, vm->helpers[H_DEOPT] = (void*)tierDeopt;
   jit = (uint8_t*)mmap(fixedJit, JIT_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
   if (jit == MAP_FAILED) perror("mmap"), exit(1);
   if (fixedJit && jit != fixedJit) fputs("fut: the JIT's area isn't free at its fixed address\n", stderr), exit(1);

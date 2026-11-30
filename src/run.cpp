@@ -12,6 +12,7 @@ std::string stdRoot;
 // and fut test (its traces) is the compiler's.
 void tierUp(void*, u32) { fputs("fut-run: tier 2 needs the compiler\n", stderr), abort(); }
 void tierUpSampled(void*) {}  // (no sampler runs without the compiler)
+void tierDeopt(void*, uint64_t) {}  // (no optimized code runs without the compiler)
 u32* tierOSR(void*, int) { return nullptr; }
 void traceLookup(int64_t, int) {}
 void traceImpure() {}
