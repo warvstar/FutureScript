@@ -116,7 +116,7 @@ struct Gen : CState {
     if (building) no("a nested function");
     fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear(), listSeen.clear(), fieldN = 0, specStores = false, indexN = 0, callN = 0, pollFails.clear(), entryFails.clear();
     inls.clear(), inlSites.clear(), inlinedNames.clear(), inlinedAt.clear();
-    tryN = 0, tryOrd.clear(), tryLimits.clear(), loopDepth.clear(), reentryJ.clear(), reentryAt.clear();
+    tryN = 0, tryOrd.clear(), tryLimits.clear(), loopDepth.clear(), reentryJ.clear(), reentryAt.clear(), loopNest = 0;
     if (osrLoop >= 0)  // OSR: the entry waits for that loop (loopBegin); the code before it runs in tier 1, not here
       fn.osrBlock = 0, fn.osrPairs = osrPairs, fn.osrFpairs = osrFpairs, fn.cur = fn.newBlock(true, false), osrIn = false;
     else if (stepsOn) fuel();  // the entry's step (OSR: tier 1 took it)
@@ -397,13 +397,14 @@ struct Gen : CState {
       in.push_back(fn.jumpFwd()), fn.label(in), osrIn = true;
     }
 #if !__wasm__
-    if (reentryOn && !lp.tries && !lp.atomics && !lp.handles) {
+    if (reentryOn && osrLoop >= 0 && !loopNest && !lp.tries && !lp.atomics && !lp.handles) {  // (an outermost loop: see reenter)
       if (pass == 1 && fn.blocks[fn.cur].live && !fn.blocks[fn.cur].ended) reentryJ[seq - 1] = fn.label(std::array<int, 0>{}, false);
       else if (pass == 2) if (auto it = reentryJ.find(seq - 1); it != reentryJ.end()) reentryAt[&lp] = it->second;
     }
 #endif
     if (pass == 1 && speculate) entryFails[seq - 1].push_back(fn.branch({.sub = ir::C_ENTRY}));
     lp.top = fn.label(std::array<int, 0>{}, false);
+    loopNest++;
     if (lp.ord >= 0) loopDepth[lp.ord] = F->depth;
   }
   void loopExit(Loop& lp, Cond& c) { for (int j : c) lp.exit.push_back(j); }
@@ -432,13 +433,18 @@ struct Gen : CState {
   // Re-entry: pass 2's copy of a loop goes round in pass 1's (from the block before its top, j), each time its
   // values are as pass 1 takes them there: no reload since the compile, and a number where pass 1 has one; else it
   // goes round in pass 2. So one failed guard costs the rest of an iteration, not the rest of the call (a game's
-  // main loop). Pass 1's loop gets the way in at j, which stays unsealed until now (SSA: Func::seal).
+  // main loop). Pass 1's loop gets the way in at j, which stays unsealed until now (SSA: Func::seal). Only an
+  // outermost loop: a way into an inner one, from outside the loop around it, would make pass 2's copy part of that
+  // loop (what reaches its back-edge), which then hoists nothing (sieve, nbody: 15% slower). And only in OSR's code
+  // (a call that stays in its loops, what this is for): j's way in from pass 2 takes away from pass 1's code after
+  // it what came before it (that a list is one: a for-in over it then dispatches on its kind, nbody 13% slower).
   bool reentryOn = !::optSwitch("FUT_OPT_NOREENTRY");
   std::map<int, int> reentryJ;              // pass 1: a loop's tick -> the block before its top
   std::map<const Loop*, int> reentryAt;     // pass 2: a loop pass 1 has too -> that block
+  int loopNest = 0;                         // the loops open around this point (inlined callees' too)
   bool numEntering(int v, std::set<int>& seen) {  // v (pass 1's, entering the loop) is a number
     v = fn.R(v);
-    if (v == 0 || numVal(v)) return v != 0;
+    if (v == 0 || fn.ins[v].ty == ir::NUM) return v != 0;  // (an f64: OSR's from an F register, a NUM param's)
     ir::Ins& i = fn.ins[v];
     if (i.op != ir::PHI || i.args.empty()) return false;
     if (!seen.insert(v).second) return true;
@@ -455,7 +461,7 @@ struct Gen : CState {
       std::set<int> seen;
       if (!numEntering(fn.readIn(var, in), seen)) continue;
       int x = fn.readIn(var, fn.cur);
-      if (numVal(x)) continue;
+      if (fn.ins[fn.R(x)].ty == ir::NUM) continue;
       stay.push_back(fn.branch({.sub = ir::C_ISNUM, .flags = 4, .a = x}));
       fn.blocks[fn.cur].defs[var] = add({.op = ir::NUMOF, .ty = ir::NUM, .a = x});
     }
@@ -464,6 +470,7 @@ struct Gen : CState {
     fn.seal(lp.top);
   }
   void loopEnd(Loop& lp) {
+    loopNest--;
     if (!lp.cont.empty()) no("a continue after the loop's step");
     std::vector<int> out(lp.exit.begin(), lp.exit.end());
     out.insert(out.end(), lp.brk.begin(), lp.brk.end());

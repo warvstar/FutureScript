@@ -1,5 +1,14 @@
-// Re-entry: once a guard fails, pass 2's copy of a loop goes round in pass 1's again at its next iteration, if its
-// values are as pass 1 takes them there (numbers where it has numbers). Each iteration's result is the same either way.
+// Re-entry: once a guard fails in OSR's code (a call that stays in its loop), pass 2's copy of an outermost loop goes
+// round in pass 1's again at its next iteration, if its values are as pass 1 takes them there (numbers where it has
+// numbers). Each iteration's result is the same either way; the cases after the first fail in ordinary calls' code.
+class Q { fn init(x) { self.x = x  self.y = 1 } }
+fn long(n, h, a, b) {
+  var s = 0
+  var i = 0
+  while i < n { var o = a  if i == h { o = b }  s += o.x * 2 + o.y  i += 1 }
+  return s
+}
+print(long(6000000, 3000000, Q(1), {x: 2, y: 1.5})) // expect: 18000002.5
 class P { fn init(x) { self.x = x } }
 fn sumX(ps) { var s = 0  for p in ps { s += p.x * 2 + 1 } return s }
 for i in 0..1100 { sumX([P(1), P(2)]) }

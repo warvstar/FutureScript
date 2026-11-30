@@ -1361,11 +1361,11 @@ struct Passes {
     resolve();
   }
   void prepare() {  // everything up to the lowering's own steps
-    if (!f.inlined)  // the checks after calls guard inlined code alone
+    if (!f.inlined)  // the checks before inlined code have nothing to guard (but pass 2's into pass 1's loop: gen_ir.h reenter)
       for (size_t b = 0; b < f.blocks.size(); b++)
         if (!f.blocks[b].code.empty()) {
           Ins& t = f.ins[f.blocks[b].code.back()];
-          if (t.op == ir::BRANCH && t.sub == ir::C_EPOCH) fold((int)b, 0);
+          if (t.op == ir::BRANCH && t.sub == ir::C_EPOCH && !(t.flags & 1)) fold((int)b, 0);
         }
     sameConsts(), resolve(), reach(), prune(), speculated();
     for (int round = 0; round < 4 && !::optSwitch("FUT_OPT_NOHOIST"); round++) {
