@@ -2335,7 +2335,9 @@ V n_gpuQuad(V f, V lanes) {
 V opt(V m, const char* k) {
   V v;
   bool method = false;
-  return fieldOf(m, intern(k), &v, &method) && !method ? v : NIL;
+  int s = symFind(k);  // (a name no one interned is no map's field: asking doesn't add it, so a split client's names
+                       // stay the compiler's, tools/wasm-reloc)
+  return s >= 0 && fieldOf(m, s, &v, &method) && !method ? v : NIL;
 }
 uint16_t halfOf(float f) {  // an f32 as a float16, rounded to nearest even
   uint32_t x;
@@ -3521,6 +3523,10 @@ void frames(Unit& u) {
 }  // namespace gpu
 
 void gpuEvalInit() {
+  // the fields image() and sampler() read, interned now in every instance alike (as a split client's must be)
+  for (const char* k : {"width", "height", "format", "levels", "filter", "mag", "min", "mipmap", "address", "addressU",
+                        "addressV", "lodMin", "lodMax"})
+    intern(k);
   native<gpu::n_evidenceIn>("gpu@evidenceIn"), native<gpu::n_evidence>("gpu@evidence");
   native<gpu::n_gpuCall>("gpu@call"), native<gpu::n_gpuCall0>("gpu@call0"), native<gpu::n_gpuCall1>("gpu@call1"),
       native<gpu::n_gpuCall2>("gpu@call2"), native<gpu::n_gpuCall3>("gpu@call3"), native<gpu::n_gpuCall4>("gpu@call4"),
