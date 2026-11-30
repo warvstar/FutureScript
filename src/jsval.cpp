@@ -76,11 +76,7 @@ static void enc(V v, std::string& o, int depth, bool references) {
     if (!references && !std::isfinite(d)) o += "null";
     else if (std::isnan(d)) o += "{\"\\u0000\":\"num\",\"v\":\"NaN\"}";
     else if (std::isinf(d)) o += d > 0 ? "{\"\\u0000\":\"num\",\"v\":\"Infinity\"}" : "{\"\\u0000\":\"num\",\"v\":\"-Infinity\"}";
-    else {
-      char b[32];
-      snprintf(b, sizeof b, d == (double)(long long)d && std::fabs(d) < 1e15 ? "%.0f" : "%.17g", d);
-      o += b;
-    }
+    else o += jsonNumber(d);
     return;
   }
   if (!isObj(v)) { o += v == NIL ? "null" : v == TRUE_ ? "true" : "false"; return; }

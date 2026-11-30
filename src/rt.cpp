@@ -257,6 +257,16 @@ static std::string numberText(double d) {
   return out + digits;
 }
 
+// A finite number as JSON and JavaScript write it: the shortest digits that read back as d (as numberText), with
+// 1e+21 for an exponent and 0 for -0.
+std::string jsonNumber(double d) {
+  if (d == 0) return "0";
+  std::string t = numberText(d);
+  size_t e = t.find('e');
+  if (e != std::string::npos && e + 1 < t.size() && t[e + 1] != '-') t.insert(e + 1, 1, '+');
+  return t;
+}
+
 static bool bareKey(std::string_view s) {
   auto letter = [](char c) { return ((c | 32) >= 'a' && (c | 32) <= 'z') || c == '_'; };
   if (s.empty() || !letter(s.front())) return false;

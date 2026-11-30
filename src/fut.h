@@ -313,6 +313,7 @@ V fiberResume(V f, V v);
 V rt_yield(V v);
 void sleepFor(double seconds);
 double now();  // seconds, monotonic
+std::string jsonNumber(double d);  // a finite number as JSON writes it (shortest digits; 1e+21; -0 is 0)
 // A list's std::vectors, which JIT code reads and appends to: the elements, then the end and the capacity's end as
 // pointers (macOS's libc++) or as counts (wasm's). rtInit checks which. LIST_B: a compact list's bytes (List).
 constexpr int LIST_V = offsetof(List, vals), LIST_B = offsetof(List, bits);
