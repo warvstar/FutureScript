@@ -1977,13 +1977,31 @@ print(xs[3])
 """
 
 
+GPU_ABLATE_SRC = """import "std/gpu"
+var g = gpu.open({headless: true, width: 1024, height: 1024})
+type Tri = {position: vec4f, shade: num}
+gpu vertex fn triVs(v: VertexIn): Tri {
+  var pts = [vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3)]
+  var p = pts[v.index]
+  return {position: vec4f(p, 0, 1), shade: p.x * 0.25 + 0.25}
+}
+gpu fragment fn triFs(o: Tri, f: FragmentIn): vec4f {
+  var s = o.shade
+  for i in 0..300 { s = s * 1.0001 + 0.0001 }
+  return vec4f(s, f.coord.y / 1024, 0, 1)
+}
+var p = g.render({vertex: triVs, fragment: triFs})
+for i in 0..10 { g.frame(0x102030).draw(p, nil, 3)  var px = g.pixels()  frameMark() }
+"""
+
+
 def runner_profile_gpupasses(exe):
     """fut --profile with std/gpu, where the device has timestamp-query: each pass's GPU time, by its gpu fn's name,
     and each frame's; the device's Metal counter sets."""
     if exe.suffix == ".wasm" or not (ROOT / "build" / "libfutgpu.dylib").exists():
         return True, ""  # (natively, with the GPU library: python3 build.py gpu)
-    d = ROOT / "build" / "profile" / ("profile_gpupasses" + exe.suffix)
-    tree(d, {"p.fut": GPU_PASSES_SRC})
+    d = ROOT / "build" / "profile" / ("profile_gpupasses_" + exe.name)
+    tree(d, {"p.fut": GPU_PASSES_SRC, "a.fut": GPU_ABLATE_SRC})
     out = d / "p.prof"
     r = subprocess.run([str(exe), "--profile", str(out), str(d / "p.fut")], capture_output=True, text=True, timeout=120)
     recs = [json.loads(l) for l in out.read_text().splitlines()] if out.exists() else []
@@ -1994,7 +2012,11 @@ def runner_profile_gpupasses(exe):
     fr = next((x for x in recs if x.get("type") == "gpuFrames"), {})
     ok = (r.returncode == 0 and dev.get("quantized") is False and pas.get("name") == "twice" and pas.get("passes") == 20
           and pas.get("ms", 0) > 0 and fr.get("n") == 20)
-    return ok, f"{r.stdout}{r.stderr}\n  {dev}\n  {pas}\n  {fr}"
+    # fut --gpu-ablate: shading nothing, or a quarter of the frame, takes the GPU less time
+    a = subprocess.run([str(exe), "--profile", str(d / "a.prof"), "--gpu-ablate", "fragment,quarter", str(d / "a.fut")], capture_output=True, text=True, timeout=120)
+    abl = {x["mode"]: x for x in (json.loads(l) for l in (d / "a.prof").read_text().splitlines()) if x.get("type") == "gpuAblation"} if a.returncode == 0 else {}
+    ok = ok and all(m in abl and 0 <= abl[m]["gpuP50"][1] < abl[m]["gpuP50"][0] for m in ("fragment", "quarter"))
+    return ok, f"{r.stdout}{r.stderr}\n  {dev}\n  {pas}\n  {fr}\n  {a.stderr} {abl}"
 
 
 MAP_GPU_SRC = """import "std/math"
@@ -2167,7 +2189,7 @@ def runner_profile_hitch(exe):
     hitch = next((x for x in recs if x.get("type") == "hitch" and x.get("n") == 20), {})
     ok = (r.returncode == 0 and cs.get("isolate.sends") == 5 and cs.get("isolate.spawns") == 1 and cs.get("isolate.sendBytes", 0) > 0
           and cs.get("gc.collections", 0) >= 1 and "gc" in ev.get("kinds", {})
-          and any(e["kind"] == "gc" and e.get("name", "").endswith("KB kept") for e in hitch.get("events", [])))
+          and any(e["kind"] == "gc" and "KB kept" in e.get("name", "") for e in hitch.get("events", [])))
     return ok, f"{r.stderr}\n  {head!r}\n  {ev!r}\n  {hitch!r}"
 
 
@@ -2291,7 +2313,7 @@ def runner_profile_passes(exe):
     the same state (the header's fingerprint), which unreplayed runs of a random program don't."""
     if exe.suffix == ".wasm":
         return True, ""  # (natively: a run per pass is a process per pass)
-    d = ROOT / "build" / "profile" / ("profile_gpupasses" + exe.suffix)
+    d = ROOT / "build" / "profile" / ("profile_passes" + exe.suffix)
     tree(d, {"p.fut": PASSES_SRC})
     src, log, out = d / "p.fut", d / "p.log", d / "p.prof"
     rec = subprocess.run([str(exe), "--record", str(log), str(src)], capture_output=True, text=True, timeout=60)

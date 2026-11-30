@@ -43,13 +43,13 @@ spike, and how big N gets, which is what deciding where code should run (the GPU
 ## hitches
 
 Every pass also keeps the events fut owns, each in the frame it happened in: a collection (`gc`, named with the heap
-it kept), a compile (`compile`: tier 2, on-stack replacement, named with the function), a hot reload (`reload`), and
+it kept and the memory its live lists, maps and buffers hold outside it), a compile (`compile`: tier 2, on-stack replacement, named with the function), a hot reload (`reload`), and
 std/gpu's shader and pipeline compiles (`pipeline`, named with the entry point). `{"type":"events","kinds":{"gc":{"n",
 "us","maxUs"},...}}` sums them, and each frame slower than twice the median and 4 ms more gets a record of what
 happened in it, longest first:
 
 ```
-{"type":"hitch","n":20,"ms":11.7,"p50":0.17,"eventsMs":2.0,"events":[{"kind":"gc","name":"16384 KB kept","us":1321}]}
+{"type":"hitch","n":20,"ms":11.7,"p50":0.17,"eventsMs":2.0,"events":[{"kind":"gc","name":"16384 KB kept, 4775 KB in lists, maps and buffers","us":1321}]}
 ```
 
 The frame's own record has the rest: its counters, among them `gc.pauseUs`, `compileUs`, `gpu.pipelineUs` and
@@ -334,6 +334,15 @@ for f in 0..30 { var t = spawn heavy(400000)  side(100000)  t.join()  frameMark(
 frames (`frameMark()`, `g.frame()`), so the program must mark them. It needs isolates on threads: a single-threaded
 program (and fut.wasm) gets nothing from it that ablation doesn't give. f runs in tier 1 in every run, the 0% one
 included, so the gains compare like with like. Times vary from run to run; a gain under a few percent is noise.
+
+**The GPU's part**: `fut --profile out --gpu-ablate fragment,quarter game.fut` runs the program as it is, then once
+per mode with std/gpu's work cut down: `fragment`, every render pipeline's fragment stage replaced by one writing
+zeros (nothing shaded); `quarter`, the frame's draws covering its top-left quarter (a quarter of the pixels shaded,
+the geometry the same). Each `{"type":"gpuAblation"}` record gives both runs' `seconds`, median and 95th-percentile
+frame (`frameP50`, `frameP95`), the GPU's median frame where it times passes (`gpuP50`, -1 where it can't), and the
+frame time `saved`. A frame that gets much faster without its fragments was bound by shading; one that doesn't was
+bound by the CPU, the vertices, or waiting. The pictures are wrong in these runs, so this is natively only, and what
+reads pixels back reads the ablated ones.
 
 ## What a profile can't promise
 

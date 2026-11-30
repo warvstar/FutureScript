@@ -944,6 +944,53 @@ static int causalRuns(const std::string& out, const std::vector<std::string>& re
   if (!(std::ofstream(out) << first + recs)) return fprintf(stderr, "fut: cannot write %s\n", out.c_str()), 2;
   return 0;
 }
+// fut --profile out --gpu-ablate fragment,quarter f.fut: the program as it is, then with std/gpu's render pipelines
+// shading nothing (fragment) or the frame's draws covering a quarter of it (quarter); out gets the first run's
+// report, then {"type":"gpuAblation"} for each: frame times (and the GPU's, where it times passes) with and without
+static std::string gpuAblateModes;
+static int gpuAblateRuns(const std::string& out, const std::vector<std::string>& rest) {
+  std::vector<std::string> modes = {""};
+  for (size_t i = 0; i < gpuAblateModes.size();) {
+    size_t j = gpuAblateModes.find(',', i);
+    if (j == std::string::npos) j = gpuAblateModes.size();
+    std::string m = gpuAblateModes.substr(i, j - i);
+    if (m != "fragment" && m != "quarter") return fprintf(stderr, "fut --gpu-ablate: fragment or quarter, not %s\n", m.c_str()), 2;
+    modes.push_back(m), i = j + 1;
+  }
+  std::string first, recs;
+  double p50[2] = {}, p95[2] = {}, gpu[2] = {}, secs[2] = {};
+  for (size_t k = 0; k < modes.size(); k++) {
+    std::vector<std::string> a = {"--pass", "wall"};
+    a.insert(a.end(), rest.begin(), rest.end());
+    if (k) setenv("FUT_GPU_ABLATE", modes[k].c_str(), 1);
+    std::string text;
+    int st = profileChild(a, out, k > 0, text, "fut --gpu-ablate");
+    unsetenv("FUT_GPU_ABLATE");
+    if (st) return fprintf(stderr, "fut --gpu-ablate: the run %s failed\n", k ? modes[k].c_str() : "as it is"), st;
+    int i = k ? 1 : 0;
+    gpu[i] = -1;
+    std::istringstream in(text);
+    for (std::string l; std::getline(in, l);) {
+      Flat f = flatJson(l);
+      std::string t = field(f, "type");
+      if (t == "\"profile\"") secs[i] = atof(field(f, "seconds").c_str());
+      else if (t == "\"frames\"") {
+        Flat ms = flatJson(field(f, "ms"));
+        p50[i] = atof(field(ms, "p50").c_str()), p95[i] = atof(field(ms, "p95").c_str());
+      } else if (t == "\"gpuFrames\"") gpu[i] = atof(field(flatJson(field(f, "us")), "p50").c_str()) / 1000;
+    }
+    if (!k) {
+      first = text;
+      continue;
+    }
+    char b[500];
+    snprintf(b, sizeof b, "{\"type\":\"gpuAblation\",\"mode\":\"%s\",\"seconds\":[%.6f,%.6f],\"frameP50\":[%.3f,%.3f],\"frameP95\":[%.3f,%.3f],\"gpuP50\":[%.3f,%.3f],\"saved\":%.4f}\n",
+             modes[k].c_str(), secs[0], secs[1], p50[0], p50[1], p95[0], p95[1], gpu[0], gpu[1], p50[0] > 0 ? (p50[0] - p50[1]) / p50[0] : 0);
+    recs += b;
+  }
+  if (!(std::ofstream(out) << first + recs)) return fprintf(stderr, "fut: cannot write %s\n", out.c_str()), 2;
+  return 0;
+}
 static int profilePasses(const std::vector<std::string>& passes, int repeat, const std::string& out, const std::vector<std::string>& rest) {
   char exe[PATH_MAX];
   uint32_t n = sizeof exe;
@@ -1015,7 +1062,7 @@ int main(int argc, char** argv) {
   std::vector<std::string> profilePassList, passArgs;  // --passes; and the arguments each pass gets besides
   bool record = false;
   static double keepIfSlower = 0;  // a player's session: its log and profile kept only if a frame took this many ms
-  const char* usage = "usage: fut [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log | --profile out [--pass counts|samples|wall | --time f,g] [--passes p,q --repeat n]] [--warm run.prof] [--keep-if-slower ms] [--ablate f] [--causal f [--speedups 0,25,..]] [file.fut]   (no file: REPL)\n"
+  const char* usage = "usage: fut [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log | --profile out [--pass counts|samples|wall | --time f,g] [--passes p,q --repeat n]] [--warm run.prof] [--keep-if-slower ms] [--ablate f] [--causal f [--speedups 0,25,..]] [--gpu-ablate fragment,quarter] [file.fut]   (no file: REPL)\n"
                       "       fut --save-patch out file.fut   (the program compiled: this binary runs it with fut --patch out)\n"
                       "       fut bundle [-o App.app] file.fut   (a macOS app that runs it without its sources)\n"
                       "       fut --publish dir file.fut   (a patch in dir each time it changes: fut-run dir follows them)\n"
@@ -1078,6 +1125,7 @@ int main(int argc, char** argv) {
     else if (a == "--causal" && i + 1 < argc && !testMode) causalName = argv[++i];
     else if (a == "--causal-as" && i + 1 < argc && !testMode) causalSpeedup = atof(argv[++i]);
     else if (a == "--speedups" && i + 1 < argc && !testMode) causalSpeedups = argv[++i];
+    else if (a == "--gpu-ablate" && i + 1 < argc && !testMode) gpuAblateModes = argv[++i];
     else if (a == "--ablate-as" && i + 1 < argc && !testMode) ablateAs = atoi(argv[++i]);
     else if (a == "--ablate-file" && i + 1 < argc && !testMode) ablateFile = argv[++i];
     else if (a == "--evidence-as" && i + 1 < argc && !testMode) evidenceAs = atoi(argv[++i]), evidenceChild = noTier = true;  // (every call of f checked: tier 2 would inline it)
@@ -1111,6 +1159,16 @@ int main(int argc, char** argv) {
       else rest.push_back(a);
     }
     return ablateRuns(profilePath, rest);
+  }
+  if (!gpuAblateModes.empty()) {  // the program as it is, then each mode (gpuAblateRuns)
+    if (profilePath.empty() || record) return fputs("fut: --gpu-ablate fragment,quarter runs the program once for each: give --profile out\n", stderr), 2;
+    std::vector<std::string> rest;
+    for (int i = 1; i < argc; i++) {
+      std::string a = argv[i];
+      if ((a == "--profile" || a == "--pass" || a == "--gpu-ablate") && i + 1 < argc) i++;
+      else rest.push_back(a);
+    }
+    return gpuAblateRuns(profilePath, rest);
   }
   if (!causalName.empty() && causalSpeedup < 0) {  // a run for each speedup (causalRuns)
     if (profilePath.empty() || record) return fputs("fut: --causal f runs the program once for each speedup: give --profile out\n", stderr), 2;

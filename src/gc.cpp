@@ -357,9 +357,15 @@ void collect(Heap& h) {
     if (p.type == 1 && used < PAGE / sizeClasses[p.cls]) h.avail[p.cls].push_back(i);
   }
   h.mine = std::move(keep);
-  if (act.t0 >= 0) {  // (profiling) the event's name: the heap it left, in the pages that still hold live objects
-    static thread_local char kept[40];
-    snprintf(kept, sizeof kept, "%zu KB kept", h.inUse * PAGE / 1024), act.name = kept;
+  if (act.t0 >= 0) {  // (profiling) the event's name: the heap it left, in the pages that still hold live objects, and
+    // the malloc'd memory the live lists, maps and buffers hold besides (their elements: outside the pages)
+    size_t held = 0;
+    for (Obj* o : h.owners)
+      if (o->kind == K::List) held += ((List*)o)->vals.capacity() * sizeof(V) + ((List*)o)->bits.capacity();
+      else if (o->kind == K::Map) held += ((Map*)o)->e.capacity() * sizeof(std::pair<V, V>) + ((Map*)o)->idx.capacity() * sizeof(u32);
+      else if (o->kind == K::Buf && !((Buf*)o)->gone) held += ((Buf*)o)->n * bufElem(((Buf*)o)->et);  // (shared: each isolate's handle counts it)
+    static thread_local char kept[64];
+    snprintf(kept, sizeof kept, "%zu KB kept, %zu KB in lists, maps and buffers", h.inUse * PAGE / 1024, held / 1024), act.name = kept;
   }
   for (auto& a : h.avail) std::sort(a.rbegin(), a.rend());  // allocate from low addresses up
   {

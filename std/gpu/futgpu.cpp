@@ -444,6 +444,16 @@ API void fg_label(int64_t g, int64_t pipeline, const char* name) {
   Obj* p = c ? get(g, pipeline, COMPUTE, RENDER) : nullptr;
   if (p && c->stamps && name && *name) p->stampName = stampName(name);
 }
+// FUT_GPU_ABLATE (fut --gpu-ablate's runs): 1 fragment (render pipelines shade nothing), 2 quarter (the frame's draws
+// cover a quarter of its pixels), else 0
+static int gpuAblate() {
+  static int a = [] {
+    const char* e = getenv("FUT_GPU_ABLATE");
+    return !e ? 0 : !strcmp(e, "fragment") ? 1 : !strcmp(e, "quarter") ? 2 : 0;
+  }();
+  return a;
+}
+
 // ---- waiting and error scopes
 static bool wait(Ctx* c, WGPUFuture f) {
   WGPUFutureWaitInfo w{f, false};
@@ -643,6 +653,8 @@ static bool pass(Ctx* c, WGPURenderPipeline pipe, const std::vector<WGPUBindGrou
   WGPUPassTimestampWrites tw;
   if (po) rp.timestampWrites = stampFor(c, po->stampName, tw);
   WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(enc, &rp);
+  if (pipe && gpuAblate() == 2 && !c->onTex)  // FUT_GPU_ABLATE=quarter: the frame's draws shade its top-left quarter
+    wgpuRenderPassEncoderSetViewport(p, 0, 0, c->w / 2.f, c->h / 2.f, 0, 1);
   if (pipe) {
     wgpuRenderPassEncoderSetPipeline(p, pipe);
     for (size_t i = 0; i < binds.size(); i++)
@@ -1155,6 +1167,21 @@ API int64_t fg_render(int64_t g, int64_t shader, const char* vs, const char* fs,
   for (auto& t : ts) if (blend && t.format != WGPUTextureFormat_R32Uint) t.blend = &sourceOver;  // (whole numbers don't blend)
   WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
   frag.module = (WGPUShaderModule)s->p, frag.entryPoint = sv(fs), frag.targetCount = ts.size(), frag.targets = ts.data();
+  WGPUShaderModule null = nullptr;
+  if (gpuAblate() == 1) {  // FUT_GPU_ABLATE=fragment: a fragment stage that does nothing but write 0s
+    std::string w = "struct FutNull {", body;
+    for (size_t i = 0; i < ts.size(); i++) {
+      bool u = ts[i].format == WGPUTextureFormat_R32Uint;
+      w += " @location(" + std::to_string(i) + ") c" + std::to_string(i) + (u ? ": u32," : ": vec4f,");
+      body += (body.empty() ? "" : ", ") + std::string(u ? "0u" : "vec4f(0)");
+    }
+    w += " }\n@fragment fn futNull() -> FutNull { return FutNull(" + body + "); }\n";
+    WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
+    src.code = {w.c_str(), w.size()};
+    WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    md.nextInChain = &src.chain;
+    if ((null = wgpuDeviceCreateShaderModule(c->dev, &md))) frag.module = null, frag.entryPoint = sv("futNull");
+  }
   WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
   d.vertex.module = (WGPUShaderModule)s->p, d.vertex.entryPoint = sv(vs);
   d.vertex.bufferCount = va.empty() ? 0 : 1, d.vertex.buffers = &vb;
@@ -1171,6 +1198,7 @@ API int64_t fg_render(int64_t g, int64_t shader, const char* vs, const char* fs,
   int64_t t0 = nowUs();
   bool ok = scoped(c, [&] { return (p = wgpuDeviceCreateRenderPipeline(c->dev, &d)) != nullptr; });
   compiled("render", t0);
+  if (null) wgpuShaderModuleRelease(null);
   if (d.layout) wgpuPipelineLayoutRelease(d.layout);
   if (!ok) return p ? wgpuRenderPipelineRelease(p) : void(), 0;
   int64_t h = add(RENDER, g, p);
