@@ -1423,3 +1423,13 @@ test "what may cost: gathers, divergence, contention, 64-bit division, serial wo
   expect "{said(together)}" == "{["gpu-serial note", "gpu-emulated note"]}" && "{said(elected)}" == "{["gpu-divergence warning", "gpu-emulated note"]}"
   expect wgsl(uniWork).notes.len() == 0 && wgsl(rotate).notes.len() == 1
 }
+
+// wgsl(f) and wgsl([f, g]) are frozen and made once for the fns as compiled: asking each frame costs a lookup
+test "wgsl: made once, frozen" {
+  var a = wgsl(wave)
+  expect isFrozen(a) && isFrozen(wgsl([wave, shade]))
+  var same = 0
+  for i in 0..3 { if wgsl(wave).wgsl == a.wgsl && wgsl([wave, shade]).entries.len() == 2 { same += 1 } }
+  expect same == 3
+  expect err(fn() { a.wgsl = "" }).len() > 0
+}

@@ -33,6 +33,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <unordered_map>
 #include <set>
 #include <mutex>
 
@@ -3062,11 +3063,41 @@ static V wgslOf1(const GpuInfo& i) {
   mapPut(m, "groups", groupsValue(bound));
   return box(m);
 }
+// wgsl(f) and wgsl([f, g]) are frozen, made once for each set of compiled fns (their units: a reload makes new ones),
+// so a frame that asks again (std/gpu's kernel(), a check for a reload) gets them at the cost of a lookup
+struct Made { V v; std::vector<std::shared_ptr<const gpu::Unit>> units; };  // (held: no other unit takes their address)
+static std::unordered_map<std::string, Made> wgslMade;  // (gpuMu) the fns' names and units -> the frozen value
 static V n_wgsl(V f) {
-  if (!is(f, K::List)) return wgslOf1(gpuInfoOf(f));
-  std::vector<GpuInfo> infos;
-  for (V x : as<List>(f)->v()) infos.push_back(gpuInfoOf(x));
-  return wgslOfAll(infos);
+  bool one = !is(f, K::List);
+  std::vector<V> fs;
+  if (one) fs.push_back(f);
+  else for (V x : as<List>(f)->v()) fs.push_back(x);
+  std::string key = one ? "1" : "n";
+  {  // (without copying their infos: a frame may ask each time)
+    std::lock_guard g(gpuMu);
+    bool all = true;
+    for (V x : fs) {
+      auto it = is(x, K::Fn) ? gpuInfos.find(as<Fn>(x)->name) : gpuInfos.end();
+      if (it == gpuInfos.end()) { all = false; break; }
+      char b[48];
+      snprintf(b, sizeof b, " %d@%zx", as<Fn>(x)->name, (size_t)(uintptr_t)it->second.unit.get());
+      key += b;
+    }
+    auto it = all ? wgslMade.find(key) : wgslMade.end();
+    if (it != wgslMade.end()) return frozenHold(obj(it->second.v)), it->second.v;
+  }
+  std::vector<GpuInfo> infos;  // (raises what isn't a gpu fn)
+  for (V x : fs) infos.push_back(gpuInfoOf(x));
+  V v = freezeValue(one ? wgslOf1(infos[0]) : wgslOfAll(infos));  // (the running isolate holds it)
+  std::lock_guard g(gpuMu);
+  if (wgslMade.size() >= 512) {  // (reloads left these behind)
+    for (auto& [k, x] : wgslMade) frozenRelease(obj(x.v));
+    wgslMade.clear();
+  }
+  Made m{v, {}};
+  for (auto& i : infos) m.units.push_back(i.unit);
+  if (wgslMade.emplace(key, std::move(m)).second) frozenRef(obj(v));
+  return v;
 }
 // wgslFor(f, {name: value}), wgslFor([f, g], {...}): wgsl's, each fn for these values of its const parameters (each
 // takes the values of those it has, by name), what they rule out dropped. Each set of values is made once.
