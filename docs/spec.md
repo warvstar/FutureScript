@@ -263,6 +263,7 @@ reload keeps its value. Not in a parallel for's body. [atomic]
 `import "std/<name>"` (no dep line; `as` to rename). Signatures, docs and contracts: `std/<name>/<name>.api`.
 
 - `std/strings`: replace startsWith endsWith count repeat padStart padEnd upper lower lines words reverse isInt parseInt (an optional `-` and digits only; parseInt: nil otherwise)
+- `std/regex`: JavaScript's pattern syntax, matched by backtracking (in fut). `r = regex.compile(pattern, flags?)` (flags i m s u; a bad pattern throws `regex /p/: why`); `r.match(s, from?)` -> {start end text groups named spans} | nil (groups[0] the match; nil: a group that took no part); `r.matchAt(s, at)` `r.test(s)` `r.all(s)` `r.replace(s, with, count?)` (with: fn(m), or text where `$&` `$1` `$<name>` `$$` and, for before and after the match, `` $` `` `$'` fill in) `r.split(s, limit?)` (groups kept, as JS); `regex.escape(s)`. Byte indexes; ignoring case: ASCII and Latin-1; no `\p{}`
 - `std/lists`: sort sortable sortBy map filter reduce find any all count indexOf contains reverse unique flatten range sum min max
 - `std/math`: pow exp log log2 log10 cbrt hypot sin cos tan asin acos atan atan2 ceil trunc abs min max clamp sign fract round isNaN mix(a, b, t) smoothstep(lo, hi, x) pi e
 - `std/js`: JavaScript's semantics over fut values, for code translated from TypeScript: truthy rem toInt32 toUint32 band bor bxor bnot shl shr ushr add typeof length string numberText toNumber; Error TypeError RangeError SyntaxError, thrown(v) caught(e) (JS throw/catch over fut errors); the Array/String/Object/Number methods by their JS names, receiver first (slice at indexOf includes concat join push pop shift unshift splice reverse fill sort map filter forEach find findIndex some every reduce flat flatMap from entries, charAt charCodeAt codePointAt startsWith substring split padStart replace replaceAll trim, keys values assign fromEntries, isInteger parseFloat parseInt toFixed toString), round max min, stringify parse (JSON's), Map and Set (insertion order kept through deletes; size a field). Callbacks get as many of (value, index, list) as they take. Strings index by bytes
@@ -275,9 +276,11 @@ reload keeps its value. Not in a parallel for's body. [atomic]
 import "std/lists"
 import "std/strings"
 import "std/js"
+import "std/regex"
 expect lists.sort([3, 1, 2]) == [1, 2, 3]
 expect js.rem(-7, 3) == -1 && js.sort([10, 9, 1]) == [1, 10, 9] && js.toFixed(0.125, 2) == "0.13"
 expect strings.replace("a-b", "-", "+") == "a+b"
+expect regex.compile("(\\d+)-(\\d+)").replace("1-2 3-4", "$2-$1") == "2-1 4-3"
 ```
 
 ## Working on fut code
