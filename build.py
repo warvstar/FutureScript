@@ -108,7 +108,8 @@ def client(objs, cc, objdir, opt):
         if cc((src, obj)):
             sys.exit(1)
     keep = [o for c, o in objs if c.stem not in NOT_RUN] + [obj]
-    if out.exists() and out.stat().st_mtime >= max(o.stat().st_mtime for o in keep):
+    # (and the sources its fut-abi stamp hashes: interp.cpp's, which it doesn't link, too)
+    if out.exists() and out.stat().st_mtime >= max([o.stat().st_mtime for o in keep] + [f.stat().st_mtime for f in abi_sources()]):
         return
     subprocess.run([str(LLVM), *(o for o in opt if o not in ("-mllvm", "-wasm-enable-sjlj")), *(str(o) for o in keep), *WASM_LINK, "-o", str(out)], check=True)
     stamp_build(out)
@@ -142,6 +143,11 @@ def small(objs, cc, shared):
     stamp_build(out)
 
 
+def abi_sources():  # what a "fut-abi" stamp hashes (stamp_build)
+    return [f for f in sorted((ROOT / "src").iterdir())
+            if f.suffix == ".h" or (f.suffix == ".cpp" and f.stem not in COMPILER and f.name not in NATIVE_ONLY | {"client.cpp"})]
+
+
 def stamp_build(path, threads=False):
     """Custom sections: "fut-build", a hash of the module as linked, and "fut-abi", a hash of what a patch depends on:
     the runtime's sources (headers, and every file but the compiler's) and whether memory is shared. fut.wasm and
@@ -151,9 +157,8 @@ def stamp_build(path, threads=False):
     b = path.read_bytes()
     leb = lambda n: bytes([(n >> 7 * i & 0x7f) | (0x80 if n >> 7 * (i + 1) else 0) for i in range(max(1, (n.bit_length() + 6) // 7))])
     abi = hashlib.sha256(b"threads" if threads else b"one thread")
-    for f in sorted((ROOT / "src").iterdir()):
-        if f.suffix == ".h" or (f.suffix == ".cpp" and f.stem not in COMPILER and f.name not in NATIVE_ONLY | {"client.cpp"}):
-            abi.update(f.name.encode() + b"\0" + f.read_bytes())
+    for f in abi_sources():
+        abi.update(f.name.encode() + b"\0" + f.read_bytes())
     out = b
     for name, text in ((b"fut-build", hashlib.sha256(b).hexdigest()[:16].encode()), (b"fut-abi", abi.hexdigest()[:16].encode())):
         body = leb(len(name)) + name + text

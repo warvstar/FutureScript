@@ -811,6 +811,19 @@ static void* rt_prep(V* w, uint64_t n, uint64_t sym, V sup, IC* ic) {
   if (f->arity != (int)n + 1) ERR("@arity %s expects %d arguments, got %d", symName(f->name).c_str(), f->arity - 1, (int)n);
   return f->code;
 }
+// n - i pushes of v onto l, an untyped list (the optimizing tier's loop that only pushes: Passes::fillLoops)
+static V rt_fill(V l, V v, int64_t i, int64_t n) {
+  if (i >= n) return l;
+  touch(obj(l));
+  List* o = as<List>(l);
+  size_t k = size_t(n - i);
+  if ((v == TRUE_ || v == FALSE_) && (o->compact() || o->vals.capacity() == 0)) o->bits.insert(o->bits.end(), k, v == TRUE_);
+  else {
+    auto& vs = o->v();
+    vs.insert(vs.end(), k, v);
+  }
+  return l;
+}
 static V rt_numchk(V v) { return isNum(v) ? v : (ERR("@operand expected a number, got %s", typeName(v)), v); }
 static void rt_poll();
 static void rt_stack() {  // wasm: the entry check also fails while a safepoint is wanted (gen_wasm.h)
@@ -1477,6 +1490,7 @@ void rtInit() {
                  (void*)rt_seti, (void*)rt_prep, (void*)rt_list, (void*)rt_iter, (void*)rt_numchk, (void*)rt_undef,
                  (void*)rt_map, (void*)rt_closure, (void*)rt_stale, (void*)rt_echo, nullptr, (void*)rt_yield, nullptr, (void*)rt_throw};
   h[H_PRINTARGS] = (void*)rt_printArgs;
+  h[H_FILL] = (void*)rt_fill;
   memcpy(vm->helpers, h, sizeof h);  // H_FFI and H_HOT: platformInit
   vm->helpers[H_FORMAT] = (void*)rt_format;
   identCode = callable<+[](V self) { return self; }>();

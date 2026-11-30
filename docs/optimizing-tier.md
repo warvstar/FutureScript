@@ -132,6 +132,12 @@ What exists:
   fill: 27 -> 13 ms. (A plain call, such as `clock()`, had asked for a method site and, finding the push's, dropped
   all method-call feedback after it: the bench's kernel pushed unchecked, 25 ms. And cache 0, which also means none,
   went to a program's first site: on wasm, the kernel's push.) A counter's `FOFI` only `REENTER`s use is made in their rare way, not each time round (11 ms).
+- **A loop that only pushes** one value from before it onto a checked list (`for i in a..n { xs.push(v) }`, its
+  counter raw; nothing else in it but pure code, the poll and `REENTER`) pushes all n - i at once, as memset
+  (`Passes::fillLoops`, `H_FILL`: the bytes or the values, as `l_push` would choose). The push becomes the helper's
+  call and the step's value becomes n, so the loop goes round once, and a resume or `REENTER` in it sees the counter
+  at n (`tests/opt_fill.fut`). sieve's fill: native 7.8 -> 0.8 ms, wasm 12 -> 0.8; the whole bench 1.63x -> ~1.35x C
+  native, 2.13x -> 1.73x wasm.
 - **`x.push(v)`** takes tier 1's call site for it (tier 1 records the push's method call; skipping it had cut off
   method-inlining feedback after any push). Where that cache saw only untyped lists, the list's kind and the
   transaction state are guards (the kind goes out of loops) and the append is inline, to the bytes first when v is

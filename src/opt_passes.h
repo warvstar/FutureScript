@@ -768,6 +768,58 @@ struct Passes {
     }
     return any;
   }
+  // A loop that only pushes one value onto a list (`for i in a..n { xs.push(v) }`: its counter raw, the list checked,
+  // v from before it) pushes them all at once (H_FILL, as memset): the push becomes the helper's call, for n - i of
+  // them, and the step makes the counter n, so the loop goes round once (a resume or REENTER in it sees i = n too).
+  bool fillLoops() {
+    reach();
+    std::vector<int> uses(f.ins.size(), 0);
+    for (size_t v = 1; v < f.ins.size(); v++) {
+      if (f.fwd[v] >= 0) continue;
+      Ins& i = f.ins[v];
+      if (i.a > 0) uses[R(i.a)]++;
+      if (i.b > 0) uses[R(i.b)]++;
+      for (int a : i.args) if (a > 0) uses[R(a)]++;
+    }
+    bool any = false;
+    std::vector<char> none(f.ins.size(), 0);
+    for (int e : rpo) {
+      Loop L;
+      if (!loopAt(e, L) || L.latches.size() != 1) continue;
+      int tv = f.blocks[L.H].code.back();
+      Ins& t = f.ins[tv];
+      int ph = -1, nphis = 0;
+      for (int v : f.blocks[L.H].code) if (f.fwd[v] < 0 && f.ins[v].op == ir::PHI) ph = v, nphis++;
+      if (nphis != 1 || t.op != ir::BRANCH || t.sub != ir::C_ICMP || t.k != O_LT || R(t.a) != ph || !invariant(L, t.b, none)) continue;
+      int body = f.blocks[L.H].succ[0], out = f.blocks[L.H].succ[1];
+      if (body < 0 || out < 0 || !L.in[body] || L.in[out]) continue;
+      Ins& phi = f.ins[ph];
+      auto& hp = f.blocks[L.H].preds;
+      int latch = L.latches[0], step = -1;
+      for (size_t j = 0; j < hp.size(); j++) if (hp[j] == latch) step = R(phi.args[j]);
+      if (step <= 0 || f.ins[step].op != ir::IADD || R(f.ins[step].a) != ph || !isConst(R(f.ins[step].b)) || f.ins[R(f.ins[step].b)].k != 1) continue;
+      int push = -1;
+      bool ok = true;
+      for (size_t b = 0; b < L.in.size() && ok; b++) {
+        if (!L.in[b]) continue;
+        for (int v : f.blocks[b].code) {
+          if (f.fwd[v] >= 0 || v == tv) continue;
+          Ins& i = f.ins[v];
+          if (i.op == ir::LISTPUSH) { ok = ok && push < 0, push = v; continue; }
+          bool fine = i.op == ir::REENTER || (i.op == ir::BRANCH ? i.sub == ir::C_POLL : pure(i));
+          if (!fine) { ok = false; break; }
+        }
+      }
+      if (!ok || push < 0) continue;
+      Ins& p = f.ins[push];
+      if (!(p.flags & 1) || !p.args.empty() || uses[push] || !everyIteration(L, p.block) || !invariant(L, p.a, none) || !invariant(L, p.b, none)) continue;
+      int n = R(t.b);
+      p = Ins{.op = ir::HELPER, .sub = H_FILL, .block = p.block, .line = p.line, .args = {R(p.a), R(p.b), ph, n}};
+      f.fwd[step] = n;
+      any = true;
+    }
+    return any;
+  }
   // A branch on a phi, alone in its block (an element read's two ways meeting, then a test of it): each way that
   // jumps there tests its own value instead, and goes straight on. A test of a byte read (true or false) for truth
   // is then a test of the byte (ELEM flags 2: the byte itself).
@@ -1213,6 +1265,7 @@ struct Passes {
     reach(), prune();  // (edges from code speculation left unreachable, and the phis they kept)
     if (!::optSwitch("FUT_OPT_NOINTS")) intIndices();
     if (!::optSwitch("FUT_OPT_NOTHREAD")) threadBranches();
+    if (!::optSwitch("FUT_OPT_NOFILL")) fillLoops();
     if (!::optSwitch("FUT_OPT_NOQUIET")) quietEpochs();
     if (carryEnds && !::optSwitch("FUT_OPT_NOPUSHEND")) pushEnds();
     if (numSlots && !::optSwitch("FUT_OPT_NOBATCH")) types(true), batchChecks();
