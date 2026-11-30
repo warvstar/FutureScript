@@ -5,6 +5,7 @@
 
 import "std/strings"
 import "std/math"
+import "std/regex"
 
 var inf = 1 / 0
 
@@ -193,12 +194,14 @@ fn index(i: any, n: num, d: num): num ! {  // a slice-style index: nil is d, neg
 
 // JS x.slice(a, b) of a list or str: negative indexes count from the end.
 pub fn slice(x: any, a?: num, b?: num): any ! {
+  if typeOf(x) == "map" { x = listed(x) }
   var n = len(x)
   return x.slice(index(a, n, 0), index(b, n, n))
 }
 
 // JS x.at(i): negative counts from the end; out of range: nil.
 pub fn at(x: any, i: num): any ! {
+  if typeOf(x) == "map" { x = listed(x) }
   var n = len(x)
   i = int(i)
   if i < 0 { i += n }
@@ -487,7 +490,7 @@ pub fn flatMap(l: list, f: fn): list {
 }
 
 // JS Array.from(x, f): a new list of a list's items, a str's characters, a Map's [key, value]s, a Set's values, or
-// {length: n}'s n nils; then f(item, index) of each.
+// an array-like map's ({length: n} and its "0".."n-1"; nil where missing); then f(item, index) of each.
 pub fn from(x: any, f?: fn): list {
   var t = typeOf(x)
   var out = []
@@ -495,7 +498,7 @@ pub fn from(x: any, f?: fn): list {
   else if t == "string" { out = chars(x) }
   else if isa(x, Map) { out = x.entries() }
   else if isa(x, Set) { out = x.values() }
-  else if t == "map" && x.length != nil { for i in 0..int(x.length) { out.push(nil) } }
+  else if t == "map" && x.length != nil { out = listed(x) }
   else { throw TypeError("Array.from: can't make a list of a {typeOf(x)}") }
   if f == nil { return out }
   var k = most(f)
@@ -620,8 +623,9 @@ pub fn trimEnd(s: str): str ! {
   return s.slice(0, j)
 }
 
-// JS s.split(sep, limit): sep nil gives [s], "" each character.
-pub fn split(s: str, sep?: str, limit?: num): list ! {
+// JS s.split(sep, limit): sep nil gives [s], "" each character; a RegExp splits at its matches (groups kept).
+pub fn split(s: str, sep?: any, limit?: num): list ! {
+  if isa(sep, RegExp) { return sep.re.split(s, limit == nil ? nil : toUint32(limit)) }
   var out = sep == nil ? [s] : sep == "" ? chars(s) : s.split(sep)
   if limit != nil && limit < len(out) { return out.slice(0, toUint32(limit)) }
   return out
@@ -643,16 +647,21 @@ pub fn repeat(s: str, n: num): str {
   return strings.repeat(s, int(n))
 }
 
-// JS s.replace(part, with): the first part replaced; with is a str (its $&, $`, $', $$ as JS's) or a function
+// JS s.replace(part, with): the first part replaced (a RegExp: its first match, or each if global); with is a str (its $&, $`, $', $$ as JS's) or a function
 // f(part, at, s) giving the text.
-pub fn replace(s: str, part: str, with: any): str {
+pub fn replace(s: str, part: any, with: any): str {
+  if isa(part, RegExp) { return part.replaceIn(s, with) }
   var at = s.find(part)
   if at < 0 { return s }
   return s.slice(0, at) + replacement(s, part, at, with) + s.slice(at + part.len(), s.len())
 }
 
 // JS s.replaceAll(part, with): every part replaced.
-pub fn replaceAll(s: str, part: str, with: any): str {
+pub fn replaceAll(s: str, part: any, with: any): str {
+  if isa(part, RegExp) {
+    if !part.global { throw TypeError("replaceAll must be called with a global RegExp") }
+    return part.replaceIn(s, with)
+  }
   if part == "" {
     var out = []
     var cs = chars(s)
@@ -882,6 +891,7 @@ pub fn stringify(v: any, replacer?: any, indent?: any): any {
   var f = typeOf(replacer) == "function" ? replacer : nil
   var out = []
   if f != nil { v = f("", v) }
+  if v == nil { return "null" }   // JS: undefined for undefined, "null" for null; nil is both, and JSON wants null
   if !writes(v) { return nil }
   jsonOf(out, v, f, keep, gap, "")
   return out.join("")
@@ -973,8 +983,9 @@ fn revive(v: any, key: str, f: fn): any {
 
 // ---- what translated code calls for JS's element access, iteration and console
 
-// JS x[i] of a list or str: nil out of range (fut throws) or for an index that isn't a whole number.
+// JS x[i] of a list, str or array-like map: nil out of range (fut throws) or for an index that isn't a whole number.
 pub fn at0(x: any, i: any): any ! {
+  if typeOf(x) == "map" { return x[propKey(i)] }   // an array-like map (a match array)
   if typeOf(i) == "number" && i >= 0 && i < len(x) && i == int(i) { return x[i] }
   return nil
 }
@@ -1046,8 +1057,18 @@ pub fn iter(x: any): list {
   if t == "string" { return chars(x) }
   if isa(x, Map) { return x.entries() }
   if isa(x, Set) { return x.values() }
+  if t == "map" && typeOf(x.length) == "number" { return listed(x) }
   if t == "nil" { throw TypeError("undefined is not iterable") }
   throw TypeError("a {t} is not iterable")
+}
+
+// An array-like map's items (a match array's, {length: n}'s): "0".."n-1", nil where missing.
+fn listed(m: map): list {
+  var out = []
+  var n = m.length
+  if typeOf(n) != "number" { throw TypeError("not an array (no length)") }
+  for i in 0..int(n) { out.push(m[numberText(i)]) }
+  return out
 }
 
 // m without the given keys: what {a, ...rest} = m leaves in rest.
@@ -1082,6 +1103,13 @@ pub fn inspect(v: any, depth: num): str {
     for x in v { items.push(inspect1(x, depth + 1)) }
     return wrapItems("[", items, "]")
   }
+  if t == "map" && v.has("index") && v.has("input") && typeOf(v.length) == "number" {
+    // a match array: its items, then index, input, groups
+    var items = []
+    for i in 0..v.length { items.push(inspect1(v[numberText(i)], depth + 1)) }
+    for k in ["index", "input", "groups"] { items.push(k + ": " + inspect1(v[k], depth + 1)) }
+    return wrapItems("[", items, "]")
+  }
   if t == "map" {
     if len(v) == 0 { return "\{\}" }
     if depth > 2 { return "[Object]" }
@@ -1099,7 +1127,7 @@ pub fn inspect(v: any, depth: num): str {
     for x in v.values() { items.push(inspect1(x, depth + 1)) }
     return "Set(" + str(v.size) + ") " + (len(items) == 0 ? "\{\}" : wrapItems("\{", items, "\}"))
   }
-  if isa(v, Error) { return v.toString() }
+  if isa(v, Error) || isa(v, RegExp) { return v.toString() }
   return str(v)
 }
 fn inspect1(v: any, depth: num): str { return typeOf(v) == "string" ? inspect(v, 1) : inspect(v, depth) }
@@ -1244,4 +1272,152 @@ pub class Set {
     var k = most(f)
     self.m.forEach(fn(v) { call(f, k, v, v, self, nil) })
   }
+}
+
+// ---- RegExp (over std/regex)
+
+var compiled = {}   // "flags/source" -> regex.Regex, shared by every RegExp made from the same literal
+var flagOrder = "dgimsuvy"
+
+// JS RegExp: a pattern (std/regex) and JS's per-object state (lastIndex, used when global or sticky).
+pub class RegExp {
+  var source: str = ""
+  var flags: str = ""
+  var global: bool = false
+  var ignoreCase: bool = false
+  var multiline: bool = false
+  var dotAll: bool = false
+  var unicode: bool = false
+  var sticky: bool = false
+  var hasIndices: bool = false
+  var lastIndex: num = 0
+  var re: any = nil
+  fn init(source: any, flags?: str) {
+    var src = source
+    if isa(source, RegExp) { src = source.source if flags == nil { flags = source.flags } }
+    else { src = source == nil ? "(?:)" : string(source) }
+    if src == "" { src = "(?:)" }
+    var f = flags ?? ""
+    var core = []
+    for i in 0..len(f) {
+      var c = f[i]
+      if !flagOrder.has(c) || f.slice(0, i).has(c) { throw SyntaxError("Invalid flags supplied to RegExp constructor '{f}'") }
+      if c == "i" || c == "m" || c == "s" || c == "u" || c == "v" { core.push(c) }
+    }
+    var sorted = []
+    for i in 0..len(flagOrder) { if f.has(flagOrder[i]) { sorted.push(flagOrder[i]) } }
+    self.source = src
+    self.flags = sorted.join("")
+    self.global = f.has("g")
+    self.ignoreCase = f.has("i")
+    self.multiline = f.has("m")
+    self.dotAll = f.has("s")
+    self.unicode = f.has("u") || f.has("v")
+    self.sticky = f.has("y")
+    self.hasIndices = f.has("d")
+    var key = core.join("") + "/" + src
+    var r = compiled[key]
+    if r == nil {
+      try { r = regex.compile(src, core.join("")) }
+      catch e {
+        var msg = typeOf(e) == "string" ? e : str(e)
+        var at = msg.find("/: ")
+        throw SyntaxError("Invalid regular expression: /{src}/{self.flags}: {at < 0 ? msg : msg.slice(at + 3, len(msg))}")
+      }
+      compiled[key] = r
+    }
+    self.re = r
+  }
+  // The next match as JS's match array, or nil; moves lastIndex when global or sticky.
+  fn exec(s: any): any {
+    var text = string(s)
+    var moves = self.global || self.sticky
+    var start = moves ? int(self.lastIndex) : 0
+    if start > len(text) || start < 0 { if moves { self.lastIndex = 0 } return nil }
+    var m = self.sticky ? self.re.matchAt(text, start) : self.re.match(text, start)
+    if m == nil { if moves { self.lastIndex = 0 } return nil }
+    if moves { self.lastIndex = m.end }
+    return matchArray(m, text, self.hasIndices)
+  }
+  fn test(s: any): bool { return self.exec(s) != nil }
+  fn toString(): str { return "/{self.source}/{self.flags}" }
+  // The matches replace() and match() use: from lastIndex 0 when global (which they reset), else the next one.
+  fn found(text: str): list {
+    if !self.global {
+      var m = self.sticky ? self.re.matchAt(text, int(self.lastIndex)) : self.re.match(text, 0)
+      if self.sticky { self.lastIndex = m == nil ? 0 : m.end }
+      return m == nil ? [] : [m]
+    }
+    self.lastIndex = 0
+    if self.sticky {
+      var out = []
+      var at = 0
+      while at <= len(text) {
+        var m = self.re.matchAt(text, at)
+        if m == nil { break }
+        out.push(m)
+        at = m.end > m.start ? m.end : m.end + 1
+      }
+      return out
+    }
+    return self.re.all(text)
+  }
+  // JS s.replace(this, with) / replaceAll: with a str ($ patterns) or f(match, g1.., index, s, groups).
+  fn replaceIn(s: str, with: any): str {
+    var parts = []
+    var at = 0
+    for m in self.found(s) {
+      parts.push(s.slice(at, m.start))
+      if typeOf(with) == "string" { parts.push(regex.expand(with, m, s)) }
+      else {
+        var args = [...m.groups, m.start, s]
+        if len(m.named) > 0 { args.push(m.named) }
+        var most = arity(with)[1]
+        if most != nil && most < len(args) { args = args.slice(0, most) }
+        parts.push(string(with(...args)))
+      }
+      at = m.end
+    }
+    parts.push(s.slice(at, len(s)))
+    return parts.join("")
+  }
+}
+
+// A std/regex match as JS's match array: a map of "0".."n-1" (the match, then its groups), length, index, input,
+// groups (the named ones, or nil), and indices when asked for.
+fn matchArray(m: map, s: str, indices: bool): map {
+  var out = {}
+  for i in 0..len(m.groups) { out[numberText(i)] = m.groups[i] }
+  out.length = len(m.groups)
+  out.index = m.start
+  out.input = s
+  out.groups = len(m.named) > 0 ? m.named : nil
+  if indices { out.indices = m.spans }
+  return out
+}
+
+// JS s.match(re): the first match array, or with a global RegExp the matched texts (nil if none). A str is made a
+// RegExp.
+pub fn match(s: str, re: any): any {
+  var r = isa(re, RegExp) ? re : RegExp(re)
+  if !r.global { return r.exec(s) }
+  var out = []
+  for m in r.found(s) { out.push(m.text) }
+  return len(out) == 0 ? nil : out
+}
+
+// JS s.matchAll(re) (re global): every match array, in a list.
+pub fn matchAll(s: str, re: any): list {
+  var r = isa(re, RegExp) ? re : RegExp(re, "g")
+  if !r.global { throw TypeError("String.prototype.matchAll called with a non-global RegExp argument") }
+  var out = []
+  for m in r.re.all(s) { out.push(matchArray(m, s, r.hasIndices)) }
+  return out
+}
+
+// JS s.search(re): where the first match starts, or -1.
+pub fn search(s: str, re: any): num {
+  var r = isa(re, RegExp) ? re : RegExp(re)
+  var m = r.re.match(s, 0)
+  return m == nil ? -1 : m.start
 }

@@ -16,7 +16,7 @@ pub fn assign(target: map, ...sources): map !
 // JS x.at(i): negative counts from the end; out of range: nil.
 pub fn at(x: any, i: num): any !
 
-// JS x[i] of a list or str: nil out of range (fut throws) or for an index that isn't a whole number.
+// JS x[i] of a list, str or array-like map: nil out of range (fut throws) or for an index that isn't a whole number.
 pub fn at0(x: any, i: any): any !
 
 pub fn atan(x: num): num !
@@ -109,7 +109,7 @@ pub fn flatMap(l: list, f: fn): list
 pub fn forEach(l: list, f: fn)
 
 // JS Array.from(x, f): a new list of a list's items, a str's characters, a Map's [key, value]s, a Set's values, or
-// {length: n}'s n nils; then f(item, index) of each.
+// an array-like map's ({length: n} and its "0".."n-1"; nil where missing); then f(item, index) of each.
 pub fn from(x: any, f?: fn): list
 
 // JS String.fromCharCode(...codes) (and fromCodePoint): each code's character, UTF-8.
@@ -205,6 +205,13 @@ pub class Map {
 // JS l.map(f): f(item, index, l) of each item.
 pub fn map(l: list, f: fn): list
 
+// JS s.match(re): the first match array, or with a global RegExp the matched texts (nil if none). A str is made a
+// RegExp.
+pub fn match(s: str, re: any): any
+
+// JS s.matchAll(re) (re global): every match array, in a list.
+pub fn matchAll(s: str, re: any): list
+
 // JS Math.max(...xs): -Infinity for none, NaN if any is.
 pub fn max(...xs): num !
 
@@ -262,6 +269,30 @@ pub fn reduce(l: list, f: fn, ...start): any
 // JS l.reduceRight(f, start).
 pub fn reduceRight(l: list, f: fn, ...start): any
 
+// JS RegExp: a pattern (std/regex) and JS's per-object state (lastIndex, used when global or sticky).
+pub class RegExp {
+  var dotAll: bool = false
+  var flags: str = ""
+  var global: bool = false
+  var hasIndices: bool = false
+  var ignoreCase: bool = false
+  var lastIndex: num = 0
+  var multiline: bool = false
+  var re: any = nil
+  var source: str = ""
+  var sticky: bool = false
+  var unicode: bool = false
+  // The next match as JS's match array, or nil; moves lastIndex when global or sticky.
+  fn exec(s: any): any
+  // The matches replace() and match() use: from lastIndex 0 when global (which they reset), else the next one.
+  fn found(text: str): list
+  fn init(source: any, flags?: str)
+  // JS s.replace(this, with) / replaceAll: with a str ($ patterns) or f(match, g1.., index, s, groups).
+  fn replaceIn(s: str, with: any): str
+  fn test(s: any): bool
+  fn toString(): str
+}
+
 // JS a % b: the remainder takes a's sign (fut's % takes b's).
 pub fn rem(a: num, b: num): num !
 
@@ -271,18 +302,21 @@ pub fn remove(o: any, k: any): bool
 // JS s.repeat(n).
 pub fn repeat(s: str, n: num): str
 
-// JS s.replace(part, with): the first part replaced; with is a str (its $&, $`, $', $$ as JS's) or a function
+// JS s.replace(part, with): the first part replaced (a RegExp: its first match, or each if global); with is a str (its $&, $`, $', $$ as JS's) or a function
 // f(part, at, s) giving the text.
-pub fn replace(s: str, part: str, with: any): str
+pub fn replace(s: str, part: any, with: any): str
 
 // JS s.replaceAll(part, with): every part replaced.
-pub fn replaceAll(s: str, part: str, with: any): str
+pub fn replaceAll(s: str, part: any, with: any): str
 
 // JS l.reverse(): l, reversed in place.
 pub fn reverse(l: list): list !
 
 // JS Math.round(x): to the nearest whole number, halves up (-2.5 -> -2).
 pub fn round(x: num): num !
+
+// JS s.search(re): where the first match starts, or -1.
+pub fn search(s: str, re: any): num
 
 // JS's Set: values in insertion order, each once (lists, maps and instances by identity). size is a field.
 pub class Set {
@@ -329,8 +363,8 @@ pub fn sort(l: list, cmp?: fn): list
 // there; the removed items.
 pub fn splice(l: list, start: num, ...rest): list !
 
-// JS s.split(sep, limit): sep nil gives [s], "" each character.
-pub fn split(s: str, sep?: str, limit?: num): list !
+// JS s.split(sep, limit): sep nil gives [s], "" each character; a RegExp splits at its matches (groups kept).
+pub fn split(s: str, sep?: any, limit?: num): list !
 
 // JS s.startsWith(part, at).
 pub fn startsWith(s: str, part: str, at?: num): bool !

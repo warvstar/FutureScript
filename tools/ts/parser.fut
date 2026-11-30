@@ -596,12 +596,13 @@ pub class Parser {
       var specs = []
       while !self.atOp("\}") {
         var sl = self.line()
-        if self.at("type") && self.ahead(1).t == "id" && self.ahead(1).v != "as" && self.ahead(1).v != "," { self.p += 1 }
+        var t = false
+        if self.at("type") && self.ahead(1).t == "id" && self.ahead(1).v != "as" && self.ahead(1).v != "," { self.p += 1 t = true }
         var local = self.tok().v
         self.p += 1
         var exported = local
         if self.eat("as") { exported = self.tok().v self.p += 1 }
-        specs.push({local: local, exported: exported, line: sl})
+        specs.push({local: local, exported: exported, typeOnly: t || typeOnly, line: sl})
         if !self.atOp("\}") { self.expect(",") }
       }
       self.p += 1
@@ -1098,7 +1099,13 @@ pub class Parser {
       }
       return {k: "Tpl", quasis: t.quasis, exprs: exprs, line: l}
     }
-    if t.t == "regex" { self.fail("regular expressions aren't supported yet") }
+    if t.t == "regex" {
+      self.p += 1
+      var v = t.v
+      var end = v.len() - 1
+      while v[end] != "/" { end -= 1 }
+      return {k: "Regex", pattern: v.slice(1, end), flags: v.slice(end + 1, v.len()), line: l}
+    }
     if t.t == "op" {
       if t.v == "(" {
         self.p += 1

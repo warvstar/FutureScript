@@ -67,7 +67,6 @@ test "parser: ASI and restricted productions" {
 test "parser: errors say where" {
   expect throws { ps.parse("let x = ;", "t.ts") } == "t.ts:1: expected an expression, at ';' [ts-syntax]"
   expect throws { ps.parse("let s = 'open", "t.ts") } == "t.ts:1: a string that doesn't end [ts-syntax]"
-  expect throws { ps.parse("const r = /a+/g;", "t.ts") } == "t.ts:1: regular expressions aren't supported yet, at '/a+/g' [ts-syntax]"
   expect throws { ps.parse("@dec class A \{\}", "t.ts") } == "t.ts:1: decorators aren't supported, at '@' [ts-syntax]"
 }
 
@@ -104,6 +103,14 @@ test "emit: classes" {
   var s = fut("class A \{ x = 1; static n = 2; constructor(public y: number) \{ this.z = 3; \} get g() \{ return this.x; \} m() \{ return this.g; \} static s() \{ return A.n; \} \}\nclass B extends A \{ m() \{ return 5; \} \}")
   expect s.has("class A \{ var x = 1 var y = nil var z = nil") && s.has("fn get_g()") && s.has("return self.get_g()")
   expect s.has("var A_n = 2") && s.has("fn A_s()") && s.has("return A_n") && s.has("override fn m()")
+}
+
+test "emit: regex literals, and assignments in conditions" {
+  var s = fut("const r = /a\\d\{2\}/gi;\nlet m: any;\nwhile ((m = r.exec('x')) !== null) \{ \}\nif (!(m = r.exec('y')) || m.x) \{ \}")
+  expect s.has("var r = js.RegExp(\"a\\\\d\\\{2\\\}\", \"gi\")")
+  expect s.has("while true \{ m = r.exec(\"x\"); if !(m != nil) \{ break \}") && s.has("m = r.exec(\"y\"); if (!js.truthy(m) || ")
+  var t = fut("let m: any, i = 0;\nwhile (i < 3 && (m = f())) \{ i++ \}")
+  expect t.has("var _t2 = i < 3; if _t2 \{ m = f(); _t2 = js.truthy(m) \}; if !_t2 \{ break \} i += 1 \}")
 }
 
 test "emit: errors for what isn't supported" {

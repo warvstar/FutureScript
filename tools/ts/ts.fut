@@ -61,6 +61,7 @@ pub fn build(src: str, out: str): list {
 fn imported(tree: map, f: str): list {
   var out = []
   for st in tree.body {
+    if st.k == "Import" && typesOnly(st) { continue }
     var from = st.k == "Import" ? st.from : (st.k == "ExportNamed" || st.k == "ExportAll") && st.from != nil ? st.from : nil
     if from == nil || !(strings.startsWith(from, "./") || strings.startsWith(from, "../")) || strings.endsWith(from, ".fut") { continue }
     var p = from
@@ -74,6 +75,14 @@ fn imported(tree: map, f: str): list {
     out.push(dir.join("/") + ".ts")
   }
   return out
+}
+
+// Does import st bring in only types (import type, or every name marked type)? Then nothing is loaded for it.
+pub fn typesOnly(st: map): bool {
+  if st.typeOnly { return true }
+  if st.def != nil || st.ns != nil || len(st.specs) == 0 { return false }
+  for sp in st.specs { if !sp.typeOnly { return false } }
+  return true
 }
 
 fn usage() {

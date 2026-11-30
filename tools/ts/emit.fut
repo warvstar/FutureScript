@@ -46,6 +46,15 @@ fn futName(n: str): str ! {
   return s
 }
 
+// A field's or method's name: after a dot fut's builtins (len, exec, print...) don't clash; its keywords still do.
+fn fieldName(n: str): str ! {
+  var s = n
+  if s[0] == "#" { s = "priv_" + s.slice(1, s.len()) }
+  if s.has("$") { s = strings.replace(s, "$", "_S") }
+  if s == "fn" || s == "nil" || s == "self" || s == "extern" { s = s + "_" }
+  return s
+}
+
 // A string literal in fut's syntax.
 pub fn quote(s: str): str ! {
   var out = ["\""]
@@ -275,7 +284,7 @@ class Resolver {
     if e == nil { return }
     var k = e.k
     if k == "Ident" { self.ref(e, false) return }
-    if k == "Num" || k == "Str" || k == "Bool" || k == "Null" || k == "This" || k == "Super" { return }
+    if k == "Num" || k == "Str" || k == "Bool" || k == "Null" || k == "This" || k == "Super" || k == "Regex" { return }
     if k == "Tpl" { for x in e.exprs { self.expr(x) } return }
     if k == "Arr" { for x in e.items { if x != nil { self.expr(x) } } return }
     if k == "Obj" { for pr in e.props { if pr.has("key") && pr.key.k == "Computed" { self.expr(pr.key.e) } self.expr(pr.value) } return }
@@ -309,7 +318,8 @@ pub class Project {
 pub class Module {
   var path: str = ""       // relative, no extension: "a/b"
   var tree: any = nil
-  var exports: map = {}    // exported name -> its local name
+  var exports: map = {}    // exported name -> its local name, or {from, name} (export {name} from "from")
+  var stars: list = []     // export * from these
   var defaultName: any = nil
   var types: map = {}      // interface/alias name -> its TS type node
   fn init(path: str, tree: map) { self.path = path self.tree = tree }
@@ -336,6 +346,10 @@ pub fn index(proj: Project, path: str, tree: map): Module {
       else if d.k == "Ident" { m.defaultName = d.name }
       else { m.defaultName = "default_" }
     }
+    if st.k == "ExportNamed" && st.from != nil {
+      for sp in st.specs { if !sp.typeOnly { m.exports[sp.exported] = {from: st.from, name: sp.local} } }
+    }
+    if st.k == "ExportAll" && st.ns == nil { m.stars.push(st.from) }
     if st.k == "ExportNamed" && st.from == nil {
       for sp in st.specs {
         if sp.exported == "default" { m.defaultName = sp.local } else { m.exports[sp.exported] = sp.local }
@@ -344,6 +358,54 @@ pub fn index(proj: Project, path: str, tree: map): Module {
   }
   proj.modules[path] = m
   return m
+}
+// The module path (relative, no extension) a module at path means by the import specifier from; nil if not one.
+fn resolveRel(proj: Project, path: str, from: str): any {
+  if !(strings.startsWith(from, "./") || strings.startsWith(from, "../")) { return nil }
+  var p = from
+  for ext in [".ts", ".tsx", ".js", ".mjs"] { if strings.endsWith(p, ext) { p = p.slice(0, p.len() - ext.len()) } }
+  var dir = path.split("/")
+  dir.pop()
+  for part in p.split("/") {
+    if part == "." || part == "" { continue }
+    if part == ".." { if len(dir) > 0 { dir.pop() } } else { dir.push(part) }
+  }
+  var r = dir.join("/")
+  if !proj.modules.has(r) && proj.modules.has(r + "/index") { r = r + "/index" }
+  return proj.modules.has(r) ? r : nil
+}
+// Where module m's export name is declared, following export {...} from and export * from: {path, name}; nil if m
+// doesn't export it.
+pub fn origin(proj: Project, m: Module, name: str, depth: num): any {
+  if depth > 32 { return nil }
+  var e = m.exports[name]
+  if typeOf(e) == "string" { return {path: m.path, name: e} }
+  if e != nil {
+    var p = resolveRel(proj, m.path, e.from)
+    if p == nil { return nil }
+    var t = proj.modules[p]
+    if e.name == "default" { return t.defaultName == nil ? nil : {path: p, name: t.defaultName} }
+    if t.types.has(e.name) && !t.exports.has(e.name) { return {path: p, name: e.name} }
+    return origin(proj, t, e.name, depth + 1)
+  }
+  for f in m.stars {
+    var p = resolveRel(proj, m.path, f)
+    if p != nil { var o = origin(proj, proj.modules[p], name, depth + 1) if o != nil { return o } }
+  }
+  return nil
+}
+// The import path from the module at a to the one at b: "./x", "../y/z".
+fn relPath(a: str, b: str): str {
+  var from = a.split("/")
+  from.pop()
+  var to = b.split("/")
+  var same = 0
+  while same < len(from) && same < len(to) - 1 && from[same] == to[same] { same += 1 }
+  var parts = []
+  for i in same..len(from) { parts.push("..") }
+  if len(parts) == 0 { parts.push(".") }
+  for i in same..len(to) { parts.push(to[i]) }
+  return parts.join("/")
 }
 fn declNames(s: map): list {
   if s.k == "FnDecl" || s.k == "ClassDecl" || s.k == "Enum" || s.k == "Interface" || s.k == "TypeAlias" { return [s.name] }
@@ -374,6 +436,7 @@ pub class Emitter {
   var importLines: list = []
   var typesInScope: map = {}
   var warnings: list = []
+  var pre: any = nil       // while a condition is lowered: statements its assignments become (nil: none allowed)
   fn init(proj: Project, mod: Module, file: str) {
     self.proj = proj
     self.mod = mod
@@ -470,6 +533,11 @@ pub class Emitter {
   }
   fn importDecl(st: map): any {
     if st.typeOnly { return nil }
+    if st.def == nil && st.ns == nil && len(st.specs) > 0 {
+      var types = true
+      for sp in st.specs { if !sp.typeOnly { types = false } }
+      if types { return nil }
+    }
     var m = self.modulePath(st.from, st.line)
     var a = self.alias(m.rel)
     var line = "import " + quote(m.rel + ".fut") + " as " + a
@@ -481,25 +549,40 @@ pub class Emitter {
       if target.defaultName == nil { self.fail(st.line, "{st.from} has no default export", "ts-import") }
       self.imports[st.def] = a + "." + futName(target.defaultName)
     }
+    var lines = [line]
     for sp in st.specs {
       if sp.typeOnly { continue }
       var name = sp.imported
+      var via = a
       if !m.fut {
         var target = self.proj.modules[m.path]
         if target.types.has(name) && !target.exports.has(name) { continue }
         if target.types.has(name) { self.typesInScope[sp.local] = target.types[name] continue }
-        if !target.exports.has(name) { self.fail(sp.line, "{st.from} doesn't export {name}", "ts-import") }
-        name = target.exports[name]
+        var o = origin(self.proj, target, name, 0)
+        if o == nil { self.fail(sp.line, "{st.from} doesn't export {name}", "ts-import") }
+        var om = self.proj.modules[o.path]
+        if om.types.has(o.name) { self.typesInScope[sp.local] = om.types[o.name] continue }
+        name = o.name
+        if o.path != m.path {
+          // re-exported: import it from where it's declared
+          var key = "@" + o.path
+          if !self.imports.has(key) {
+            var rel = relPath(self.mod.path, o.path)
+            var a2 = self.alias(rel)
+            var l2 = "import " + quote(rel + ".fut") + " as " + a2
+            self.importLines.push(l2)
+            lines.push(l2)
+            self.imports[key] = a2
+          }
+          via = self.imports[key]
+        }
       }
-      self.imports[sp.local] = a + "." + futName(name)
+      self.imports[sp.local] = via + "." + futName(name)
     }
-    if st.def == nil && st.ns == nil && len(st.specs) == 0 { return line }
-    return line
+    return lines.join("; ")
   }
-  fn reexport(st: map): any {
-    self.fail(st.line, "export \{...\} from isn't supported yet (import, then export)", "ts-export")
-    return nil
-  }
+  // export {...} from: nothing here; importers import those names from where they're declared (see origin).
+  fn reexport(st: map): any { return nil }
 
   // ---- statements
   fn stmt(s: any) {
@@ -507,7 +590,8 @@ pub class Emitter {
     var k = s.k
     if k == "Import" || k == "Interface" || k == "TypeAlias" || k == "Declare" || k == "Empty" || k == "Overload" { return }
     if k == "ExportNamed" || k == "ExportAll" {
-      if k == "ExportAll" { self.fail(s.line, "export * isn't supported yet", "ts-export") }
+      if k == "ExportAll" { if s.ns != nil { self.fail(s.line, "export * as {s.ns} isn't supported yet", "ts-export") } return }
+      if s.from != nil { return }
       self.exportNamed(s)
       return
     }
@@ -562,11 +646,13 @@ pub class Emitter {
       return
     }
     if k == "If" {
-      self.w("if " + self.cond(s.test) + " ")
+      var lc = hasAssign(s.test) ? self.lowerCond(s.test) : {pre: "", c: self.cond(s.test)}
+      self.w(lc.pre + "if " + lc.c + " ")
       self.body(s.then)
       if s.else != nil {
         self.w(" else ")
-        if s.else.k == "If" { self.statement(s.else) } else { self.body(s.else) }
+        if s.else.k == "If" && hasAssign(s.else.test) { self.w("\{ ") self.statement(s.else) self.w(" \}") }
+        else if s.else.k == "If" { self.statement(s.else) } else { self.body(s.else) }
       }
       return
     }
@@ -669,6 +755,16 @@ pub class Emitter {
     var label = entry.label
     var name = entry.fut
     var k = s.k
+    if k == "While" && hasAssign(s.test) {
+      // while ((m = re.exec(s))) {...}: the assignments, then the test, at the top of each turn
+      var lc = self.lowerCond(s.test)
+      self.w("@LABEL@while true \{ " + lc.pre + "if !" + wrap(lc.c) + " \{ break \} ")
+      self.fresh = true
+      self.labels.push(entry)
+      self.inner(s.body, entry)
+      self.labels.pop()
+      return
+    }
     if k == "While" {
       self.w("@LABEL@while " + self.cond(s.test) + " ")
       self.labels.push(entry)
@@ -1044,7 +1140,8 @@ pub class Emitter {
   // ---- functions
   // A function's (params) and body, after its name: "(a, b?) { ... }".
   fn function(f: map, method: bool): str {
-    var save = {cls: self.cls, labels: self.labels, fnInfo: self.fnInfo, out: self.out, fresh: self.fresh, inClass: self.inClass}
+    var save = {cls: self.cls, labels: self.labels, fnInfo: self.fnInfo, out: self.out, fresh: self.fresh, inClass: self.inClass, pre: self.pre}
+    self.pre = nil
     self.inClass = false
     self.labels = []
     self.fnInfo = {method: method, arrow: f.has("arrow") && f.arrow}
@@ -1102,6 +1199,7 @@ pub class Emitter {
     self.labels = save.labels
     self.fnInfo = save.fnInfo
     self.inClass = save.inClass
+    self.pre = save.pre
     return text
   }
 
@@ -1139,8 +1237,8 @@ pub class Emitter {
     for f in fields {
       if self.inherited(c, f.name) { continue }
       var lit = f.value == nil ? "nil" : literalDefault(f.value)
-      decls.push("var " + futName(f.name) + " = " + (lit ?? "nil"))
-      if f.value != nil && lit == nil { inits.push("self." + futName(f.name) + " = " + self.withSelf(f.value)) }
+      decls.push("var " + fieldName(f.name) + " = " + (lit ?? "nil"))
+      if f.value != nil && lit == nil { inits.push("self." + fieldName(f.name) + " = " + self.withSelf(f.value)) }
     }
     if len(decls) > 0 { self.w(" " + decls.join(" ")) self.fresh = false }
     var saveIn = self.inClass
@@ -1163,7 +1261,7 @@ pub class Emitter {
         }
         // JS's order: super(...), then parameter properties, then field initializers, then the rest
         var first = []
-        for p in m.params { if p.access != nil { first.push("self." + futName(p.target.name) + " = " + futName(p.target.name)) } }
+        for p in m.params { if p.access != nil { first.push("self." + fieldName(p.target.name) + " = " + futName(p.target.name)) } }
         for x in inits { first.push(x) }
         if superAt < 0 { for x in first { m.ctorPrologue.push(x) } }
         else if len(first) > 0 { m.body.body[superAt].after = first }
@@ -1173,7 +1271,7 @@ pub class Emitter {
       var mname = memberName(m.key, m.line, self)
       var prefix = m.k == "Getter" ? "get_" : m.k == "Setter" ? "set_" : ""
       var over = self.overrides(c, prefix + mname) ? "override " : ""
-      self.w(over + "fn " + futName(prefix + mname) + self.function(self.shaped(c, m, prefix + mname), true))
+      self.w(over + "fn " + fieldName(prefix + mname) + self.function(self.shaped(c, m, prefix + mname), true))
     }
     if !hasCtor && len(inits) > 0 {
       var ps = self.parentParams(c)
@@ -1302,6 +1400,27 @@ pub class Emitter {
     return nil
   }
 
+  // JS a?.b.c(): when a is nil the whole chain is undefined. link is the chain's innermost ?. ; its object is
+  // evaluated once, the rest of the chain only when that isn't nil (links further out are done the same way).
+  fn optionalChain(e: map, link: map): str {
+    var call = link.k == "Call"
+    var obj = call ? link.callee : link.e
+    var o = self.expr(obj)
+    var simple = simpleText(o)
+    var t = simple ? o : self.temp()
+    var ot = self.ty(obj)
+    var nt = {}
+    for key in ot.keys() { if key != "opt" { nt[key] = ot[key] } }
+    var raw = {k: "Raw", text: t, type: nt, line: link.line}
+    link.optional = false
+    if call { link.callee = raw } else { link.e = raw }
+    var rest = self.expr(e)
+    link.optional = true
+    if call { link.callee = obj } else { link.e = obj }
+    if simple { return "(" + o + " == nil ? nil : " + rest + ")" }
+    return "fn() \{ var " + t + " = " + o + " if " + t + " == nil \{ return nil \} return " + rest + " \}()"
+  }
+
   // ---- expressions as statements
   fn exprStmt(e: map) {
     var k = e.k
@@ -1419,7 +1538,7 @@ pub class Emitter {
     return ""
   }
   fn memberTarget(t: map): str {
-    if t.e.k == "This" { return "self." + futName(t.name) }
+    if t.e.k == "This" { return "self." + fieldName(t.name) }
     if t.e.k == "Ident" && t.e.has("ref") && t.e.ref.kind == "class" { return t.e.ref.name + "_" + t.name }
     if t.e.k == "Ident" && self.importedClass(t.e.name) { return self.imports[t.e.name] + "_" + t.name }
     var rt = self.ty(t.e)
@@ -1429,21 +1548,49 @@ pub class Emitter {
   fn memberStore(t: map, v: str): str {
     var recvT = t.e.k == "This" ? (self.cls != nil ? instOf(self.cls.name) : ANY) : self.ty(t.e)
     if recvT.t == "inst" && self.getterOf(recvT.name, t.name) != nil {
-      return (t.e.k == "This" ? "self" : self.expr(t.e)) + ".set_" + futName(t.name) + "(" + v + ")"
+      return (t.e.k == "This" ? "self" : self.expr(t.e)) + ".set_" + fieldName(t.name) + "(" + v + ")"
     }
     if t.e.k == "Ident" && t.e.has("ref") && t.e.ref.kind == "class" { return t.e.ref.name + "_" + t.name + " = " + v }
     if t.e.k == "Ident" && self.importedClass(t.e.name) { return self.imports[t.e.name] + "_" + t.name + " = " + v }
     if t.name == "length" && (recvT.t == "list" || recvT.t == "any") { return "js.setLength(" + self.expr(t.e) + ", " + v + ")" }
-    return (t.e.k == "This" ? "self" : self.expr(t.e)) + "." + futName(t.name) + " = " + v
+    return (t.e.k == "This" ? "self" : self.expr(t.e)) + "." + fieldName(t.name) + " = " + v
   }
 
   // ---- conditions: fut truthiness differs (0, NaN, "" are truthy in fut)
   fn cond(e: map): str {
     var k = e.k
     if k == "Paren" { return self.cond(e.e) }
-    if k == "Logic" && (e.op == "&&" || e.op == "||") { return "(" + self.cond(e.a) + " " + e.op + " " + self.cond(e.b) + ")" }
+    if k == "Logic" && (e.op == "&&" || e.op == "||") {
+      var a = self.cond(e.a)
+      var save = self.pre
+      self.pre = nil
+      var b = self.cond(e.b)
+      self.pre = save
+      return "(" + a + " " + e.op + " " + b + ")"
+    }
     if k == "Unary" && e.op == "!" { return "!" + wrap(self.cond(e.e)) }
     return self.condOf(e, self.expr(e))
+  }
+  // A condition whose assignments become statements first: {pre (statements, each ending "; "), c (the test)}. A
+  // && or || whose right side assigns becomes an if, so it runs only when JS would run it.
+  fn lowerCond(e: map): map {
+    if e.k == "Paren" { return self.lowerCond(e.e) }
+    if e.k == "Logic" && (e.op == "&&" || e.op == "||") && hasAssign(e.b) {
+      var l = self.lowerCond(e.a)
+      var t = self.temp()
+      var r = self.lowerCond(e.b)
+      return {pre: l.pre + "var " + t + " = " + l.c + "; if " + (e.op == "&&" ? t : "!" + t) + " \{ " + r.pre + t + " = " + r.c + " \}; ", c: t}
+    }
+    if e.k == "Unary" && e.op == "!" {
+      var l = self.lowerCond(e.e)
+      return {pre: l.pre, c: "!" + wrap(l.c)}
+    }
+    var save = self.pre
+    self.pre = []
+    var c = self.cond(e)
+    var pre = self.pre
+    self.pre = save
+    return {pre: len(pre) == 0 ? "" : pre.join("; ") + "; ", c: c}
   }
   fn condOf(e: map, text: str): str {
     var t = self.ty(e)
@@ -1456,7 +1603,13 @@ pub class Emitter {
   fn expr(e: map): str {
     var k = e.k
     if k == "Num" { return numText(e.v) }
+    if k == "Raw" { return e.text }
+    if k == "Member" || k == "Index" || k == "Call" {
+      var link = deepestOptional(e)
+      if link != nil && (link != e || link.k != "Member") { return self.optionalChain(e, link) }
+    }
     if k == "Str" { return quote(e.v) }
+    if k == "Regex" { return "js.RegExp(" + quote(e.pattern) + ", " + quote(e.flags) + ")" }
     if k == "Bool" { return e.v ? "true" : "false" }
     if k == "Null" { return "nil" }
     if k == "Ident" { return self.ident(e) }
@@ -1464,7 +1617,10 @@ pub class Emitter {
       if self.cls == nil { self.fail(e.line, "this outside a class's methods isn't supported", "ts-this") }
       return "self"
     }
-    if k == "Paren" { return "(" + self.expr(e.e) + ")" }
+    if k == "Paren" {
+      var inner = self.expr(e.e)
+      return e.e.k == "Assign" && simpleText(inner) ? inner : "(" + inner + ")"
+    }
     if k == "Tpl" { return self.template(e) }
     if k == "Arr" { return self.array(e) }
     if k == "Obj" { return self.object(e) }
@@ -1476,8 +1632,22 @@ pub class Emitter {
     if k == "Update" { self.fail(e.line, "++ and -- inside an expression aren't supported (use a statement of its own)", "ts-update") }
     if k == "Bin" { return self.binop(e.op, e.a, e.b, e.line).text }
     if k == "Logic" { return self.logic(e) }
-    if k == "Cond" { return "(" + self.cond(e.test) + " ? " + self.expr(e.then) + " : " + self.expr(e.else) + ")" }
-    if k == "Assign" { self.fail(e.line, "an assignment inside an expression isn't supported (use a statement of its own)", "ts-assign") }
+    if k == "Cond" {
+      var c = self.cond(e.test)
+      var save = self.pre
+      self.pre = nil
+      var text = "(" + c + " ? " + self.expr(e.then) + " : " + self.expr(e.else) + ")"
+      self.pre = save
+      return text
+    }
+    if k == "Assign" {
+      var tk = e.target.k
+      if self.pre != nil && (tk == "Ident" || tk == "Member" || tk == "Index") {
+        self.pre.push(self.assign(e))
+        return self.expr(e.target)
+      }
+      self.fail(e.line, "an assignment inside an expression isn't supported (use a statement of its own)", "ts-assign")
+    }
     if k == "Member" { return self.memberRead(e) }
     if k == "Index" { return self.indexRead(e) }
     if k == "Call" { return self.call(e) }
@@ -1507,7 +1677,11 @@ pub class Emitter {
       if n == "undefined" { return "nil" }
       if n == "NaN" { return "(0 / 0)" }
       if n == "Infinity" { return "(1 / 0)" }
-      if n == "Math" || n == "JSON" || n == "Object" || n == "Array" || n == "Number" || n == "String" || n == "console" || n == "Promise" || n == "Symbol" || n == "Reflect" {
+      // the conversions, as callbacks: xs.filter(Boolean), xs.map(Number)
+      if n == "Boolean" { return "js.truthy" }
+      if n == "Number" { return "js.toNumber" }
+      if n == "String" { return "js.string" }
+      if n == "Math" || n == "JSON" || n == "Object" || n == "Array" || n == "console" || n == "Promise" || n == "Symbol" || n == "Reflect" {
         self.fail(e.line, n + " as a value isn't supported (call its methods)", "ts-global")
       }
       if n == "globalThis" || n == "window" || n == "document" || n == "process" || n == "require" || n == "module" || n == "exports" || n == "arguments" {
@@ -1631,7 +1805,7 @@ pub class Emitter {
     }
     if op == "instanceof" {
       var cname = y
-      if b.k == "Ident" && (b.name == "Error" || b.name == "TypeError" || b.name == "RangeError" || b.name == "SyntaxError" || b.name == "Map" || b.name == "Set") && !b.has("ref") { cname = "js." + b.name }
+      if b.k == "Ident" && (b.name == "Error" || b.name == "TypeError" || b.name == "RangeError" || b.name == "SyntaxError" || b.name == "Map" || b.name == "Set" || b.name == "RegExp") && !b.has("ref") { cname = "js." + b.name }
       if b.k == "Ident" && b.name == "Array" && !b.has("ref") { return {text: "js.isArray(" + x + ")"} }
       return {text: "isa(" + x + ", " + cname + ")"}
     }
@@ -1642,7 +1816,10 @@ pub class Emitter {
   fn logic(e: map): str {
     var op = e.op
     var x = self.expr(e.a)
+    var save = self.pre
+    self.pre = nil
     var y = self.expr(e.b)
+    self.pre = save
     if op == "??" { return "(" + wrap(x) + " ?? " + wrap(y) + ")" }
     var ta = self.ty(e.a)
     if plainTruth(ta) { return "(" + wrap(x) + " " + op + " " + wrap(y) + ")" }
@@ -1655,7 +1832,7 @@ pub class Emitter {
       : "fn() \{ var " + t + " = " + x + " if !js.truthy(" + t + ") \{ return " + t + " \} return " + y + " \}()"
   }
   fn member(recv: str, name: str): str {
-    return validKey(name) ? recv + "." + futName(name) : recv + "[" + quote(name) + "]"
+    return validKey(name) ? recv + "." + fieldName(name) : recv + "[" + quote(name) + "]"
   }
   fn memberRead(e: map): str {
     var name = e.name
@@ -1669,8 +1846,8 @@ pub class Emitter {
     if o.k == "Member" && o.e.k == "Ident" && self.imports.has(o.e.name) && self.isImportedClass(o) { return self.expr(o) + "_" + name }
     if o.k == "This" {
       if self.cls == nil { self.fail(e.line, "this outside a class's methods isn't supported", "ts-this") }
-      if self.getterOf(self.cls.name, name) != nil { return "self.get_" + futName(name) + "()" }
-      return "self." + futName(name)
+      if self.getterOf(self.cls.name, name) != nil { return "self.get_" + fieldName(name) + "()" }
+      return "self." + fieldName(name)
     }
     var t = self.ty(o)
     var recv = self.expr(o)
@@ -1680,11 +1857,11 @@ pub class Emitter {
       return e.optional ? "(" + recv + " == nil ? nil : js.length(" + recv + "))" : "js.length(" + recv + ")"
     }
     if t.t == "inst" && self.getterOf(t.name, name) != nil {
-      return recv + q + "get_" + futName(name) + "()"
+      return recv + q + "get_" + fieldName(name) + "()"
     }
     if t.t == "inst" && (t.name == "Map" || t.name == "Set") && name == "size" { return recv + q + "size" }
     if !validKey(name) { return recv + "[" + quote(name) + "]" }
-    return recv + q + futName(name)
+    return recv + q + fieldName(name)
   }
   fn isImportedClass(e: map): bool { return self.proj.classes.has(e.name) }
   fn importedClass(local: str): bool {
@@ -1715,9 +1892,9 @@ pub class Emitter {
     var a = self.args(e.args)
     if c.k == "Ident" && !c.has("ref") && !self.imports.has(c.name) {
       var n = c.name
-      if n == "Error" || n == "TypeError" || n == "RangeError" || n == "SyntaxError" || n == "Map" || n == "Set" { return "js." + n + "(" + a + ")" }
+      if n == "Error" || n == "TypeError" || n == "RangeError" || n == "SyntaxError" || n == "Map" || n == "Set" || n == "RegExp" { return "js." + n + "(" + a + ")" }
       if n == "Array" { return "js.newArray(" + a + ")" }
-      if n == "Date" || n == "Promise" || n == "RegExp" || n == "WeakMap" || n == "WeakSet" || n == "Proxy" { self.fail(e.line, "new " + n + " isn't supported", "ts-global") }
+      if n == "Date" || n == "Promise" || n == "WeakMap" || n == "WeakSet" || n == "Proxy" { self.fail(e.line, "new " + n + " isn't supported", "ts-global") }
     }
     if c.k != "Ident" && c.k != "Member" { self.fail(e.line, "new of this isn't supported", "ts-class") }
     return self.expr(c) + "(" + a + ")"
@@ -1725,7 +1902,7 @@ pub class Emitter {
   fn call(e: map): str {
     var c = e.callee
     if c.k == "Super" { self.fail(e.line, "super(...) is a statement of its own here", "ts-class") }
-    if c.k == "Member" && c.e.k == "Super" { return "super." + futName(c.name) + "(" + self.args(e.args) + ")" }
+    if c.k == "Member" && c.e.k == "Super" { return "super." + fieldName(c.name) + "(" + self.args(e.args) + ")" }
     if c.k == "Member" && !c.optional {
       var o = c.e
       if o.k == "Ident" && !o.has("ref") && !self.imports.has(o.name) {
@@ -1747,7 +1924,7 @@ pub class Emitter {
     if c.k == "Member" && c.optional {
       var recv = self.expr(c.e)
       if !simpleText(recv) { self.fail(e.line, "a?.m() on this isn't supported", "ts-unsupported") }
-      return "(" + recv + " == nil ? nil : " + recv + "." + futName(c.name) + "(" + self.args(e.args) + "))"
+      return "(" + recv + " == nil ? nil : " + recv + "." + fieldName(c.name) + "(" + self.args(e.args) + "))"
     }
     return f + "(" + self.args(e.args) + ")"
   }
@@ -1757,7 +1934,7 @@ pub class Emitter {
     var t = self.ty(c.e)
     if t.t == "inst" {
       if (t.name == "Map" || t.name == "Set") { return nil }
-      if self.getterOf(t.name, name) != nil { return self.expr(c.e) + ".get_" + futName(name) + "()(" + self.args(args) + ")" }
+      if self.getterOf(t.name, name) != nil { return self.expr(c.e) + ".get_" + fieldName(name) + "()(" + self.args(args) + ")" }
       return nil
     }
     if t.t == "obj" || t.t == "map" || t.t == "fn" { return nil }
@@ -1867,6 +2044,7 @@ pub class Emitter {
   }
   fn infer(e: map): map {
     var k = e.k
+    if k == "Raw" { return e.type }
     if k == "Num" { return NUM }
     if k == "Str" || k == "Tpl" { return STR }
     if k == "Bool" { return BOOL }
@@ -1988,6 +2166,8 @@ pub class Emitter {
       if t.t == "str" {
         if name == "length" || name == "indexOf" || name == "lastIndexOf" || name == "charCodeAt" || name == "codePointAt" || name == "localeCompare" || name == "search" { return NUM }
         if name == "split" { return listOf(STR) }
+        if name == "match" { return ANY }
+        if name == "matchAll" { return listOf(ANY) }
         if name == "includes" || name == "startsWith" || name == "endsWith" { return BOOL }
         return STR
       }
@@ -2191,6 +2371,25 @@ fn mentionsThis(n: any): bool {
   walk(n, fn(x) { if x.k == "This" { found[0] = true } }, true)
   return found[0]
 }
+// The innermost ?. link of the chain e ends (a Member, Index or Call marked optional), or nil.
+fn deepestOptional(e: map): any {
+  var found = nil
+  var n = e
+  while true {
+    var k = n.k
+    if (k == "Member" || k == "Index" || k == "Call") && n.optional { found = n }
+    if k == "Member" || k == "Index" || k == "NonNull" { n = n.e }
+    else if k == "Call" { n = n.callee }
+    else { break }
+  }
+  return found
+}
+// Does n assign (outside the functions in it)?
+fn hasAssign(n: any): bool {
+  var found = [false]
+  walk(n, fn(x) { if x.k == "Assign" { found[0] = true } }, true)
+  return found[0]
+}
 // Calls f on each node under n (stopping at non-arrow functions when skipFns).
 fn walk(n: any, f: fn, skipFns?: bool) {
   if n == nil { return }
@@ -2291,7 +2490,7 @@ var strMethods = {"charAt": "charAt", "charCodeAt": "charCodeAt", "codePointAt":
   "substring": "substring", "substr": "substr", "toUpperCase": "toUpperCase", "toLowerCase": "toLowerCase", "trim": "trim",
   "trimStart": "trimStart", "trimEnd": "trimEnd", "split": "split", "padStart": "padStart", "padEnd": "padEnd",
   "repeat": "repeat", "replace": "replace", "replaceAll": "replaceAll", "at": "at", "concat": "concat",
-  "localeCompare": "localeCompare", "toLocaleUpperCase": "toUpperCase", "toLocaleLowerCase": "toLowerCase", "normalize": "normalize"}
+  "localeCompare": "localeCompare", "match": "match", "matchAll": "matchAll", "search": "search", "toLocaleUpperCase": "toUpperCase", "toLocaleLowerCase": "toLowerCase", "normalize": "normalize"}
 var listMethods = {"push": "push", "pop": "pop", "shift": "shift", "unshift": "unshift", "splice": "splice", "slice": "slice",
   "concat": "concat", "join": "join", "reverse": "reverse", "sort": "sort", "indexOf": "indexOf", "lastIndexOf": "lastIndexOf",
   "includes": "includes", "map": "map", "filter": "filter", "forEach": "forEach", "find": "find", "findIndex": "findIndex",
