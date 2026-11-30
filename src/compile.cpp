@@ -1000,7 +1000,8 @@ struct Compiler : Gen, Namespaces {
     auto mix = [&](int64_t x) { sig = (sig ^ (uint64_t)x) * 0x100000001b3ull; };
     mix(F->nreg), mix(F->nfreg), mix(F->depth);
     for (auto& l : F->locals) mix(l.sym), mix(l.home);
-    lp.ord = (int)F->loopSigs.size(), F->loopSigs.push_back(sig);
+    lp.ord = F->inl ? -1 : (int)F->loopSigs.size();  // (an inlined callee's loop: no OSR into it, nor REENTER)
+    if (!F->inl) F->loopSigs.push_back(sig);
     lp.tries = F->tries.size(), lp.atomics = F->atomics, lp.handles = F->handles, loopBegin(lp);
   }
   void assumeHeld(Loop& lp) {  // at a back-edge or a continue
@@ -2972,7 +2973,7 @@ struct Compiler : Gen, Namespaces {
         nt.lambdas.push_back(std::move(s));
       }
       nt.inv = inv;
-      if (!f.lambda && !inv && !init && !f.noRegs && !edecl && !spec && nt.loopSigs.empty() && f.lambdaSites.empty() && sp.end - sp.start < 600) {
+      if (!f.lambda && !inv && !init && !f.noRegs && !edecl && !spec && f.lambdaSites.empty() && sp.end - sp.start < 600) {
         auto word = [&](const char* w) {  // (a whole word anywhere in it: forms inlining leaves out)
           for (size_t at = nt.text.find(w), n = strlen(w); at != std::string::npos; at = nt.text.find(w, at + 1))
             if ((at == 0 || !idc(nt.text[at - 1])) && (at + n >= nt.text.size() || !idc(nt.text[at + n]))) return true;

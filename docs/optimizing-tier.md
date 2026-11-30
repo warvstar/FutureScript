@@ -35,7 +35,7 @@ What exists:
   (`Tier::inv`). The invariant record (the previous one, self) is two words in the frame, linked by `INVENTER` and
   unlinked by `INVLEAVE` (`tests/opt_contracts.fut`, the reload test "a class with optimized methods gains an
   invariant"). A function with a contract isn't inlined.
-- **Inlining.** A direct call to a function tier 1 marked inlinable (no loops, lambdas, declared effects,
+- **Inlining.** A direct call to a function tier 1 marked inlinable (no lambdas, declared effects,
   initializer or class; nothing that suspends or opens a transaction; under 600 characters of text) is parsed in
   place (`Gen::inlineBegin`, `Compiler::inlineCall`), at most two levels deep (a recursive function too: in itself twice deep, fib makes a quarter of
   the calls; wasm 11.0 to 8.4 ms, 1.11x C, native 0.89x). The callee's locations are its own SSA variables, x0..x2 included (`Func::varOff`, `INL_VARS` apart); its
@@ -485,7 +485,9 @@ Each phase lands on its own and keeps every suite passing on native, wasm and de
    - Exit: nbody within 2x of C (`advance` inlines no calls, but `energy` calls `sqrt`). The hot-reload suite passes
      under `--opt-all`.
    - Done without multi-frame deoptimization: pass 2 inlines where pass 1 did, so a guard in inlined code resumes
-     in pass 2's copy of the callee, after its side effects. Inlining callees that loop is what remains. On a loop of
+     in pass 2's copy of the callee, after its side effects, and a callee's loops inline too (their polls resume
+     there; no OSR into them, nor REENTER: `Loop::ord` -1). Calls of three small looping functions (a sum over a
+     list, a count, a search) in a loop: 445 ms to 345 ms. On a loop of
      small calls (`sqrt(sq(x) + sq(y))`, a lerp, a dot product of two instances' fields), inlining took 47 ms to
      9.7 ms; on one of monomorphic method calls (`p.dot(q) + q.len2()`), 235 ms to 6 ms.
 4. **Integer representation and bounds-check elimination.**

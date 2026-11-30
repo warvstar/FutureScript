@@ -24,7 +24,7 @@ struct Tier { std::string name, text, file; int line = 0, cls = -1, sym = -1; bo
              std::vector<LambdaSite> lambdas;  // (Fun::lambdaSites, positions from text's start)
              // a lambda's own (key: its map key; text from its parameters): its captures, as locals of a stand-in
              // for the function it was made in, with what tier 1 knew of them (declared types; a captured self's class)
-             bool inlinable = false;  // small, no loops, lambdas or contract (the optimizing tier may compile it into a caller)
+             bool inlinable = false;  // small, no lambdas or contract (the optimizing tier may compile it into a caller)
              bool inv = false;  // a method that checks its class's invariants when an outside call ends
              std::vector<std::string> inlined;  // the functions its optimized code inlined (a reload of one retires it)
              bool lam = false, arrow = false; int lambdaName = -1, capCls = -1, capSelf = 0; std::string key, owner;

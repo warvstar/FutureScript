@@ -1459,9 +1459,12 @@ def runner_publish(exe):
                 time.sleep(0.02)
             log.append(f"no {text!r} in {f.name}: {f.read_text() if f.exists() else '(none)'}")
             return False
-        def edit(old, new):
+        def edit(*pairs):  # (old, new), ...: in one write, so the publisher can't compile between them (one patch)
             time.sleep(0.05)  # (a change within the publisher's mtime check)
-            src.write_text(src.read_text().replace(old, new))
+            text = src.read_text()
+            for old, new in zip(pairs[::2], pairs[1::2]):
+                text = text.replace(old, new)
+            src.write_text(text)
         pub = subprocess.Popen([str(exe), "--publish", str(chain), str(src)], stderr=open(d / "pub", "w"))
         client = None
         try:
@@ -1470,11 +1473,11 @@ def runner_publish(exe):
             ok = ok and wait(out, "a 0")
             edit('return "a"', 'return "b"')
             ok = ok and wait(out, "\nb ")
-            edit('fn step()', 'var extra = 1000000\nfn reload() { count += extra }\nfn step()'), edit('return "b"', 'return "c"')
+            edit('fn step()', 'var extra = 1000000\nfn reload() { count += extra }\nfn step()', 'return "b"', 'return "c"')
             ok = ok and wait(out, "\nc 1")
             edit('fn step()', 'fn broken( {\nfn step()')
             ok = ok and wait(d / "pub", "a failed compile's state")
-            edit('fn broken( {\n', ''), edit('count += extra', 'count += 5000000 throw "no"'), edit('return "c"', 'return "d"')
+            edit('fn broken( {\n', '', 'count += extra', 'count += 5000000 throw "no"', 'return "c"', 'return "d"')
             ok = ok and wait(err, "reload failed: its data is as it was") and wait(out, "\nd 1")
             pub.terminate(), pub.wait()
             edit('return "d"', 'return "z"')

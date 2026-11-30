@@ -1,5 +1,5 @@
-// Inlining in the optimizing tier: small loop-free callees are parsed into their callers (fut -v prints "(inlined ...)").
-// Their arguments, result type, errors and nested calls behave as a call does; recursion is called, not inlined.
+// Inlining in the optimizing tier: small callees are parsed into their callers (fut -v prints "(inlined ...)").
+// Their arguments, result type, errors and nested calls behave as a call does; recursion inlines two deep, then calls.
 fn sq(x) { return x * x }
 fn add3(a, b, c) { return a + b + c }
 fn hyp(a, b) { return sq(a) + sq(b) }            // nested: sq inlined into hyp, hyp into its callers
@@ -88,3 +88,25 @@ fn outers(o, n) { var s = 0  for i in 0..n { s += outer(o) } return s }
 for k in 0..1100 { outers(Q(1), 2) }
 g2 = 0
 print(outers(R(0, 4), 3), g2) // expect: 30 33
+// callees that loop: inlined too (their loops' polls and guards resume in pass 2's copy)
+fn lsum(xs) { var s = 0  for x in xs { s += x } return s }
+fn ltri(n) { var t = 0  var i = 0  while i < n { t += i  i += 1 } return t }
+fn lfind(xs, v) { for i in 0..len(xs) { if xs[i] == v { return i } } return -1 }
+fn lskip(n) { var t = 0  for i in 0..n { if i % 3 == 0 { continue } if i > 7 { break } t += i } return t }
+fn lgrid(n) { var t = 0  for i in 0..n { for j in 0..i { t += j } } return t }
+var lseen = []
+fn lpush(xs) { var s = 0  for x in xs { lseen.push(x)  s += x * 2 } return s }   // effects, then a guard in the loop
+fn loops(n) {
+  var xs = [1, 2, 3, 4]
+  var t = 0
+  for k in 0..n { t += lsum(xs) + ltri(5) + lfind(xs, 3) + lskip(10) + lgrid(4) }
+  return t
+}
+for k in 0..1100 { loops(10) }
+print(loops(1000)) // expect: 45000
+print(lsum([1.5, 2]), ltri(0), lfind([], 1), lfind(["a", "b"], "b")) // expect: 3.5 0 -1 1
+fn lpushes(xs) { return lpush(xs) + 1 }
+for k in 0..1100 { lpushes([1, 2]) }
+lseen = []
+try { lpushes([5, 6, "x", 7]) } catch e { print(e) } // expect: bad operands for '*': string and number
+print(lseen) // expect: [5, 6, "x"]
