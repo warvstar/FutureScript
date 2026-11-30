@@ -81,29 +81,34 @@ struct Lower : Passes {
       for (int v : f.blocks[b].code)
         if (callsOut(f.ins[v]) && !f.blocks[b].cold) calls_.push_back(pos[v]);
     std::sort(calls_.begin(), calls_.end());
-    std::vector<std::vector<bool>> in(f.blocks.size(), std::vector<bool>(n)), out = in;
+    size_t nw = (n + 63) / 64;  // (sets of values as words: a big fn has 30000 values and 2000 blocks)
+    using Set = std::vector<uint64_t>;
+    auto has = [](const Set& x, size_t v) { return (x[v >> 6] >> (v & 63)) & 1; };
+    auto on = [](Set& x, size_t v) { x[v >> 6] |= 1ull << (v & 63); };
+    auto off = [](Set& x, size_t v) { x[v >> 6] &= ~(1ull << (v & 63)); };
+    std::vector<Set> in(f.blocks.size(), Set(nw)), out = in;
     for (bool again = true; again;) {
       again = false;
       for (int oi = (int)order.size() - 1; oi >= 0; oi--) {
         int b = order[oi];
-        std::vector<bool> live(n);
+        Set live(nw);
         for (int s : f.blocks[b].succ) {  // what each successor takes in, less its phis, and their values from here
           if (s < 0) continue;
-          std::vector<bool> takes = in[s];
+          Set takes = in[s];
           int idx = int(std::find(f.blocks[s].preds.begin(), f.blocks[s].preds.end(), b) - f.blocks[s].preds.begin());
           auto ps = phis(s);
-          for (int ph : ps) takes[ph] = false;  // (all first: a phi may be another's value, as when two swap)
+          for (int ph : ps) off(takes, ph);  // (all first: a phi may be another's value, as when two swap)
           for (int ph : ps)
-            if (int a = R(f.ins[ph].args[idx]); tracked(a)) takes[a] = true;
-          for (size_t v = 0; v < n; v++) if (takes[v]) live[v] = true;
+            if (int a = R(f.ins[ph].args[idx]); tracked(a)) on(takes, a);
+          for (size_t w = 0; w < nw; w++) live[w] |= takes[w];
         }
         if (live != out[b]) out[b] = live, again = true;
         auto& code = f.blocks[b].code;
         for (int i = (int)code.size() - 1; i >= 0; i--) {
           int v = code[i];
           if (f.fwd[v] >= 0) continue;
-          live[v] = false;
-          uses(f.ins[v], [&](int a) { if (tracked(a)) live[a] = true; });
+          off(live, v);
+          uses(f.ins[v], [&](int a) { if (tracked(a)) on(live, a); });
         }
         if (live != in[b]) in[b] = live, again = true;
       }
@@ -112,16 +117,22 @@ struct Lower : Passes {
     // a register although the phi is used after the loop).
     rng.assign(n, {});
     std::vector<int> last(n, -1);
+    std::vector<int> here;  // a block's values: those live into it, and those it makes
+    std::vector<std::vector<int>> made(f.blocks.size());
+    for (size_t v = 1; v < n; v++) if (pos[v] >= 0 && f.ins[v].block >= 0 && (size_t)f.ins[v].block < made.size()) made[f.ins[v].block].push_back((int)v);
     for (int b : order) {
       for (int v : f.blocks[b].code)
         if (f.fwd[v] < 0) uses(f.ins[v], [&](int a) { if (tracked(a)) last[a] = pos[v]; });
-      for (size_t v = 1; v < n; v++) {
-        if (!tracked((int)v)) continue;
-        bool def = f.ins[v].block == b && pos[v] >= 0;
-        if (!in[b][v] && !def) continue;
-        int s = in[b][v] ? bstart[b] : f.ins[v].op == ir::PARAM ? 0 : pos[v];
-        int e = out[b][v] ? bend[b] + 1 : std::max(s, f.ins[v].block == b || in[b][v] ? last[v] : s);
-        if (last[v] < s && !out[b][v]) e = s;
+      here.clear();
+      for (size_t w = 0; w < nw; w++)
+        for (uint64_t bits = in[b][w]; bits; bits &= bits - 1) here.push_back(int(w * 64 + __builtin_ctzll(bits)));
+      for (int v : made[b]) if (!has(in[b], v)) here.push_back(v);
+      for (int v : here) {
+        if (!tracked(v)) continue;
+        bool li = has(in[b], v), lo = has(out[b], v);
+        int s = li ? bstart[b] : f.ins[v].op == ir::PARAM ? 0 : pos[v];
+        int e = lo ? bend[b] + 1 : std::max(s, f.ins[v].block == b || li ? last[v] : s);
+        if (last[v] < s && !lo) e = s;
         rng[v].push_back({s, e});
       }
       for (int v : f.blocks[b].code) if (f.fwd[v] < 0) uses(f.ins[v], [&](int a) { if (tracked(a)) last[a] = -1; });
@@ -133,7 +144,7 @@ struct Lower : Passes {
       std::sort(r.begin(), r.end());
       std::vector<std::pair<int, int>> m;
       for (auto x : r)
-        if (!m.empty() && x.first <= m.back().second) m.back().second = std::max(m.back().second, x.second);
+        if (!m.empty() && x.first <= m.back().second + 1) m.back().second = std::max(m.back().second, x.second);  // (+1: one block's end and the next's start, nothing between)
         else m.push_back(x);
       r = m, from[v] = r.front().first, to[v] = r.back().second;
     }
@@ -246,26 +257,36 @@ struct Lower : Passes {
     for (int b : order)
       for (int ph : phis(b))
         for (int a : f.ins[ph].args) if (int r = R(a); tracked(r) && hint[r] < 0) hint[r] = ph;
-    auto fits = [&](const std::vector<int>& holders, int v) {
-      for (int u : holders) if (overlap(u, v)) return false;
+    // (values come in the order they start: a holder that ended before v starts ends before every later one, so it
+    // goes, and each list keeps only what may still overlap; else this is quadratic, 1.6 s for a 190-line fn)
+    // (copies() reads the lists whole: act[k] are list k's holders that may still overlap; k: x registers, then d
+    // registers from 32, then frame slots from 64)
+    std::vector<std::vector<int>> act;
+    std::vector<size_t> seen;
+    auto fits = [&](const std::vector<int>& holders, int k, int v) {
+      if ((size_t)k >= act.size()) act.resize(k + 1), seen.resize(k + 1);
+      for (; seen[k] < holders.size(); seen[k]++) act[k].push_back(holders[seen[k]]);
+      std::erase_if(act[k], [&](int u) { return to[u] <= from[v]; });
+      for (int u : act[k]) if (overlap(u, v)) return false;
       return true;
     };
     for (int v : vs) {
       bool num = ty[v] == ir::NUM, crosses = spansCall(v);
       auto& in = num ? inD : inX;
       int got = -1;
-      auto take = [&](const int* r, size_t n) { for (size_t i = 0; i < n && got < 0; i++) if (fits(in[r[i]], v)) got = r[i]; };
+      int base = num ? 32 : 0;
+      auto take = [&](const int* r, size_t n) { for (size_t i = 0; i < n && got < 0; i++) if (fits(in[r[i]], base + r[i], v)) got = r[i]; };
       // A value live across a call goes in a frame slot, not a callee-saved register: in a recursive function the
       // callee saving and restoring it is slower (fib: 19.5 ms against 11.3), as tier 2 found.
       if (!crosses) {
-        if (int h = hint[v]; h >= 0 && (loc[h].k == Loc::X || loc[h].k == Loc::D) && (loc[h].k == Loc::D) == num && fits(in[loc[h].n], v))
+        if (int h = hint[v]; h >= 0 && (loc[h].k == Loc::X || loc[h].k == Loc::D) && (loc[h].k == Loc::D) == num && fits(in[loc[h].n], base + loc[h].n, v))
           got = loc[h].n;
         num ? take(ds, std::size(ds)) : take(xs, std::size(xs));
         num ? take(dc, std::size(dc)) : take(xc, std::size(xc));
       }
       if (got < 0) {
         int sl = -1;
-        for (int i = 0; i < (int)inSlot.size() && sl < 0; i++) if (fits(inSlot[i], v)) sl = i;
+        for (int i = 0; i < (int)inSlot.size() && sl < 0; i++) if (fits(inSlot[i], 64 + i, v)) sl = i;
         if (sl < 0) sl = (int)inSlot.size(), inSlot.emplace_back();
         inSlot[sl].push_back(v), loc[v] = {Loc::MEM, sl};
         continue;
