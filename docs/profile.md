@@ -118,3 +118,12 @@ records are collapsed stacks, outermost first, ready for a flame graph (`jq -r '
 gives the format flamegraph.pl and speedscope read).
 
 Natively only: wasm can't be interrupted, and `node web/run.mjs --pass samples` says so.
+
+## What a profile can't promise
+
+- Memory: collection is conservative (it scans stacks for anything that looks like a pointer), so what is retained,
+  and when a collection runs, can differ between two runs of one replay. Allocation counts don't.
+- Isolates: a replay runs background calls inline and doesn't log the order messages arrive in, so a program of
+  several isolates isn't profiled exactly as it ships. Counts per function still add up across isolates.
+- wasm: it can't be interrupted, so there is no samples pass there; a clock read is coarser.
+- Times (`seconds`, `ms`, counters ending in `Us`) vary from run to run; counts don't.
