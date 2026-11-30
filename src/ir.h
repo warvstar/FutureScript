@@ -5,7 +5,9 @@
 // predecessors aren't all known yet (a loop's head, until its back-edge) gets incomplete phis, completed when sealed.
 #pragma once
 #include "fut.h"
+#include <functional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // The optimizing tier's testing switches (FUT_OPT_NOSPEC and the like): natively only (wasm hosts give no environment)
@@ -233,6 +235,46 @@ struct Func {
     if (same < 0) same = 0;
     fwd[phi] = same;
     return same;
+  }
+  // Phis that only pass one value round among themselves (a cycle of them, as two copies of a loop that go into
+  // each other make): that value (Braun et al., section 3.2: redundant phi SCCs, by Tarjan's algorithm, again on what
+  // is left of one until none goes).
+  bool redundantPhis() {
+    bool any = false;
+    for (bool again = true; again;) {
+      again = false;
+      std::vector<int> phis;
+      for (auto& B : blocks) for (int v : B.code) if (ins[v].op == PHI && fwd[v] < 0) phis.push_back(v);
+      std::unordered_map<int, int> idx, low;
+      std::vector<int> stack;
+      std::unordered_set<int> on;
+      int n = 0;
+      std::function<void(int)> visit = [&](int v) {
+        idx[v] = low[v] = n++, stack.push_back(v), on.insert(v);
+        for (int a : ins[v].args) {
+          a = R(a);
+          if (a <= 0 || ins[a].op != PHI) continue;
+          if (!idx.count(a)) visit(a), low[v] = std::min(low[v], low[a]);
+          else if (on.count(a)) low[v] = std::min(low[v], idx[a]);
+        }
+        if (low[v] != idx[v]) return;
+        std::vector<int> scc;
+        for (int w = -1; w != v;) w = stack.back(), stack.pop_back(), on.erase(w), scc.push_back(w);
+        std::unordered_set<int> in(scc.begin(), scc.end());
+        int same = -1;
+        for (int p : scc)
+          for (int a : ins[p].args) {
+            a = R(a);
+            if (a == 0 || in.count(a) || a == same) continue;
+            if (same >= 0) return;  // (two values come in: these phis choose)
+            same = a;
+          }
+        for (int p : scc) fwd[p] = same < 0 ? 0 : same;
+        any = again = true;
+      };
+      for (int v : phis) if (!idx.count(v) && fwd[v] < 0) visit(v);
+    }
+    return any;
   }
   void seal(int b) {
     for (auto [var, phi] : std::unordered_map<int, int>(blocks[b].incomplete)) phiOperands(var, phi);

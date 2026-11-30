@@ -426,6 +426,14 @@ A guard that fails rebuilds tier 1's state at that operation and continues in ti
   pass 2 inlines where pass 1 did, so the resume lands in pass 2's generic copy of the callee, in the same frame.
 - **Feedback after a deopt.** Each guard counts its failures. After a few, the function is recompiled without that
   speculation. After repeated recompiles, it stays at tier 1.
+  Not built: a failure resumes pass 2 in the same frame, and natively (`Gen::reenter`) pass 2's copy of a loop goes
+  round in pass 1's again at its next iteration, if no reload ran and its values are numbers where pass 1 has
+  numbers (the block before pass 1's loop top stays unsealed until pass 2 adds that way in, and is the loop's
+  preheader, so hoisted checks cover it). One failed guard then costs the rest of an iteration, not the rest of the
+  call: a field loop over 2M instances, one map first, 69 to 21 ms (`tests/opt_reentry.fut`, `FUT_OPT_NOREENTRY`).
+  Two copies of a loop that go into each other make cycles of phis that pass one value round: `Func::redundantPhis`
+  (Braun et al., redundant phi SCCs) makes them that value (a loop's invariant list stays one: 125 to 102 ms). Not on
+  wasm, whose lowering would emit the re-entered loop again in its dispatcher.
 
 Precise deoptimization at the failing operation means nothing runs twice. Effects that happened before the guard
 stay done, and tier 1 carries on from the exact operation.

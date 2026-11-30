@@ -116,7 +116,7 @@ struct Gen : CState {
     if (building) no("a nested function");
     fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear(), listSeen.clear(), fieldN = 0, specStores = false, indexN = 0, callN = 0, pollFails.clear(), entryFails.clear();
     inls.clear(), inlSites.clear(), inlinedNames.clear(), inlinedAt.clear();
-    tryN = 0, tryOrd.clear(), tryLimits.clear(), loopDepth.clear();
+    tryN = 0, tryOrd.clear(), tryLimits.clear(), loopDepth.clear(), reentryJ.clear(), reentryAt.clear();
     if (osrLoop >= 0)  // OSR: the entry waits for that loop (loopBegin); the code before it runs in tier 1, not here
       fn.osrBlock = 0, fn.osrPairs = osrPairs, fn.osrFpairs = osrFpairs, fn.cur = fn.newBlock(true, false), osrIn = false;
     else if (stepsOn) fuel();  // the entry's step (OSR: tier 1 took it)
@@ -279,6 +279,8 @@ struct Gen : CState {
         for (auto& [t, es] : *m) targets[t].insert(targets[t].end(), es.begin(), es.end());
       return pass = 2, Code{};
     }  // building stays: tier2() parses again (again())
+    for (auto [t, j] : reentryJ) if (!fn.blocks[j].sealed) fn.seal(j);  // (those pass 2 never came back to)
+    fn.redundantPhis();
     fn.guard = F->guard, fn.calls = fn.calls || F->calls, fn.inlined = !inlinedNames.empty(), building = false, pass = 1, generic = false;
     fn.stub = F->stub, fn.deopt = deopt, fn.npar = F->npar, fn.reSlots = F->maxd - F->npar;
 #if __wasm__
@@ -394,6 +396,12 @@ struct Gen : CState {
 #endif
       in.push_back(fn.jumpFwd()), fn.label(in), osrIn = true;
     }
+#if !__wasm__
+    if (reentryOn && !lp.tries && !lp.atomics && !lp.handles) {
+      if (pass == 1 && fn.blocks[fn.cur].live && !fn.blocks[fn.cur].ended) reentryJ[seq - 1] = fn.label(std::array<int, 0>{}, false);
+      else if (pass == 2) if (auto it = reentryJ.find(seq - 1); it != reentryJ.end()) reentryAt[&lp] = it->second;
+    }
+#endif
     if (pass == 1 && speculate) entryFails[seq - 1].push_back(fn.branch({.sub = ir::C_ENTRY}));
     lp.top = fn.label(std::array<int, 0>{}, false);
     if (lp.ord >= 0) loopDepth[lp.ord] = F->depth;
@@ -417,7 +425,43 @@ struct Gen : CState {
       fn.line = line(), add(std::move(r));
     }
 #endif
-    poll(), fn.jumpTo(lp.top), fn.seal(lp.top);
+    poll();
+    if (auto it = reentryAt.find(&lp); it != reentryAt.end()) return reenter(lp, it->second);
+    fn.jumpTo(lp.top), fn.seal(lp.top);
+  }
+  // Re-entry: pass 2's copy of a loop goes round in pass 1's (from the block before its top, j), each time its
+  // values are as pass 1 takes them there: no reload since the compile, and a number where pass 1 has one; else it
+  // goes round in pass 2. So one failed guard costs the rest of an iteration, not the rest of the call (a game's
+  // main loop). Pass 1's loop gets the way in at j, which stays unsealed until now (SSA: Func::seal).
+  bool reentryOn = !::optSwitch("FUT_OPT_NOREENTRY");
+  std::map<int, int> reentryJ;              // pass 1: a loop's tick -> the block before its top
+  std::map<const Loop*, int> reentryAt;     // pass 2: a loop pass 1 has too -> that block
+  bool numEntering(int v, std::set<int>& seen) {  // v (pass 1's, entering the loop) is a number
+    v = fn.R(v);
+    if (v == 0 || numVal(v)) return v != 0;
+    ir::Ins& i = fn.ins[v];
+    if (i.op != ir::PHI || i.args.empty()) return false;
+    if (!seen.insert(v).second) return true;
+    for (int a : i.args) if (fn.R(a) != v && !numEntering(a, seen)) return false;
+    return true;
+  }
+  void reenter(Loop& lp, int j) {
+    if (fn.blocks[j].preds.empty() || fn.blocks[j].sealed) return fn.jumpTo(lp.top), fn.seal(lp.top);
+    int in = fn.blocks[j].preds[0];
+    std::map<int, int> incomplete(fn.blocks[j].incomplete.begin(), fn.blocks[j].incomplete.end());  // (no reference: blocks grow)
+    std::vector<int> stay;
+    stay.push_back(fn.branch({.sub = ir::C_EPOCH, .flags = 1, .k = pollEpoch}));
+    for (auto [var, phi] : incomplete) {
+      std::set<int> seen;
+      if (!numEntering(fn.readIn(var, in), seen)) continue;
+      int x = fn.readIn(var, fn.cur);
+      if (numVal(x)) continue;
+      stay.push_back(fn.branch({.sub = ir::C_ISNUM, .flags = 4, .a = x}));
+      fn.blocks[fn.cur].defs[var] = add({.op = ir::NUMOF, .ty = ir::NUM, .a = x});
+    }
+    fn.jumpTo(j), fn.seal(j);
+    for (int e : stay) fn.link(e, lp.top);
+    fn.seal(lp.top);
   }
   void loopEnd(Loop& lp) {
     if (!lp.cont.empty()) no("a continue after the loop's step");
