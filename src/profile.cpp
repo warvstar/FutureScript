@@ -15,6 +15,10 @@
 // allocations go to whatever was pushed last), and an error a builtin catches (fut code's catches put the stack back).
 #include "fut.h"
 #include <algorithm>
+#include <array>
+#include <cstring>
+#include <deque>
+#include <tuple>
 #include <atomic>
 #include <map>
 #include <chrono>
@@ -234,6 +238,15 @@ static double startedAt;
 namespace {
 struct FrameRec { double ms; uint64_t steps, allocs; };
 std::vector<FrameRec> frameRecs;
+// counters: what a library or program counts (profileCount, fut_profile_add): bytes uploaded to the GPU, readbacks,
+// draws. Each frame's (those it counted) and in all; a name ending in Us is a time in microseconds, so not exact.
+constexpr int NC = 64;
+char counterNames[NC][40];
+std::atomic<int> nCounters;
+std::mutex counterMu;
+std::atomic<int64_t> counterCur[NC], counterTotal[NC];
+struct FrameCount { u32 frame, id; int64_t n; };
+std::vector<FrameCount> frameCounts;
 double frameAt = -1;
 uint64_t frameSteps, frameAllocs;  // the totals at the last frame's end
 int log2of(uint64_t n) { return 63 - __builtin_clzll(n); }
@@ -262,7 +275,37 @@ void profileFrame() {
     }
     r.steps = steps - frameSteps, r.allocs = allocs - frameAllocs, frameSteps = steps, frameAllocs = allocs;
   }
+  for (int i = 0, n = nCounters.load(std::memory_order_acquire); i < n; i++)
+    if (int64_t c = counterCur[i].exchange(0, std::memory_order_relaxed)) frameCounts.push_back({(u32)frameRecs.size(), (u32)i, c});
   frameRecs.push_back(r);
+}
+int profileCounter(const char* name) {  // a counter's id (once: then profileAdd is an atomic add), or -1 when not profiling
+  if (profilePass < 0) return -1;
+  std::lock_guard<std::mutex> lock(counterMu);
+  int n = nCounters.load(std::memory_order_relaxed);
+  for (int i = 0; i < n; i++) if (!strcmp(counterNames[i], name)) return i;
+  if (n == NC || strlen(name) >= sizeof counterNames[0]) return -1;
+  strcpy(counterNames[n], name);
+  nCounters.store(n + 1, std::memory_order_release);
+  return n;
+}
+void profileAdd(int id, int64_t n) {
+  if (id < 0 || id >= NC) return;
+  counterCur[id].fetch_add(n, std::memory_order_relaxed), counterTotal[id].fetch_add(n, std::memory_order_relaxed);
+}
+#ifdef __wasm__
+#define PROFILE_EXPORT(name) extern "C" __attribute__((export_name(#name)))
+#else
+#define PROFILE_EXPORT(name) extern "C" __attribute__((visibility("default"), used))
+#endif
+// for libraries outside fut (std/gpu's futgpu.cpp finds them with dlsym; gpu.js through fut.js)
+PROFILE_EXPORT(fut_profile_counter) int fut_profile_counter(const char* name) { return profileCounter(name); }
+PROFILE_EXPORT(fut_profile_add) void fut_profile_add(int id, int64_t n) { profileAdd(id, n); }
+static std::string countersJson() {  // the counters' totals
+  std::string o;
+  for (int i = 0, n = nCounters.load(); i < n; i++)
+    if (int64_t t = counterTotal[i].load()) o += (o.empty() ? "" : ",") + jsonStr(counterNames[i]) + ":" + std::to_string(t);
+  return o.empty() ? "" : ",\"counters\":{" + o + "}";
 }
 static std::string framesReport() {  // the frames' summary, then each frame
   if (frameRecs.empty()) return "";
@@ -279,12 +322,29 @@ static std::string framesReport() {  // the frames' summary, then each frame
   }
   char b[256];
   snprintf(b, sizeof b, "{\"type\":\"frames\",\"n\":%zu,\"ms\":{\"p50\":%.3f,\"p95\":%.3f,\"p99\":%.3f,\"max\":%.3f},\"msLog2\":{", frameRecs.size(), pct(0.5), pct(0.95), pct(0.99), ms.back());
-  std::string o = b + h + "}}\n";
+  std::string o = b + h + "}";
+  {  // each counter's per-frame percentiles (frames that didn't count it: 0)
+    std::vector<std::vector<int64_t>> per(nCounters.load());
+    for (auto& c : frameCounts) per[c.id].push_back(c.n);
+    std::string cs;
+    for (size_t i = 0; i < per.size(); i++) {
+      auto& v = per[i];
+      if (v.empty()) continue;
+      v.resize(frameRecs.size(), 0), std::sort(v.begin(), v.end());
+      auto at = [&](double p) { return std::to_string(v[std::min(v.size() - 1, size_t(p * double(v.size())))]); };
+      cs += (cs.empty() ? "" : ",") + jsonStr(counterNames[i]) + ":{\"p50\":" + at(0.5) + ",\"p95\":" + at(0.95) + ",\"max\":" + std::to_string(v.back()) + "}";
+    }
+    if (!cs.empty()) o += ",\"counters\":{" + cs + "}";
+  }
+  o += "}\n";
+  size_t c = 0;
   for (size_t i = 0; i < frameRecs.size(); i++) {
     snprintf(b, sizeof b, "{\"type\":\"frame\",\"n\":%zu,\"ms\":%.3f", i, frameRecs[i].ms);
     o += b;
     if (profilePass == PASS_COUNTS) o += ",\"steps\":" + std::to_string(frameRecs[i].steps) + ",\"allocs\":" + std::to_string(frameRecs[i].allocs);
-    o += "}\n";
+    std::string cs;
+    for (; c < frameCounts.size() && frameCounts[c].frame == i; c++) cs += (cs.empty() ? "" : ",") + jsonStr(counterNames[frameCounts[c].id]) + ":" + std::to_string(frameCounts[c].n);
+    o += (cs.empty() ? "" : ",\"counters\":{" + cs + "}") + "}\n";
   }
   return o;
 }
@@ -293,10 +353,54 @@ static std::string timeReport();
 static std::string runFields() {  // every header's: the run's wall time and its end state
   char b[96];
   snprintf(b, sizeof b, ",\"seconds\":%.6f,\"state\":\"", now() - startedAt);
-  return b + stateFingerprint() + "\"";
+  return b + stateFingerprint() + "\"" + countersJson();
 }
-// One JSON object per line: a header, then each function that ran, by file, line and name.
-std::string profileReport() {
+// ---- gpu fns run on the CPU (gpu_eval.cpp's gangs): their GpuStats, by unit (a specialization is a unit of its own)
+namespace {
+struct GpuEntry {
+  const void* unit;
+  std::string file, name;
+  int line;
+  GpuStats s;
+  GpuEntry(const void* u, const std::string& f, const std::string& n, int l) : unit(u), file(f), name(n), line(l) {}
+};
+std::mutex gpuMu;
+std::deque<GpuEntry> gpuEntries;  // (a deque: each GpuStats stays where it is)
+}  // namespace
+GpuStats* profileGpu(const void* unit, const std::string& file, const std::string& name, int line) {
+  if (profilePass < 0) return nullptr;
+  std::lock_guard<std::mutex> lock(gpuMu);
+  for (auto& e : gpuEntries) if (e.unit == unit && e.line == line && e.name == name && e.file == file) return &e.s;
+  return &gpuEntries.emplace_back(unit, file, name, line).s;
+}
+static std::string gpuReport() {  // a record per gpu fn that ran on the CPU, its units' counts summed
+  std::lock_guard<std::mutex> lock(gpuMu);
+  std::map<std::tuple<std::string, int, std::string>, std::array<uint64_t, 7>> by;
+  for (auto& e : gpuEntries) {
+    auto& a = by[{e.file, e.line, e.name}];
+    const GpuStats& s = e.s;
+    uint64_t v[7] = {s.invocations, s.nodes, s.slots, s.live, s.byLane, s.gathers, s.alone};
+    for (int i = 0; i < 7; i++) a[i] += v[i];
+  }
+  std::string o;
+  for (auto& [k, a] : by) {
+    if (!a[0]) continue;
+    auto& [file, line, name] = k;
+    std::string d = declFields(file, name);
+    char b[200];
+    snprintf(b, sizeof b, ",\"invocations\":%llu,\"alone\":%llu,\"nodes\":%llu,\"byLane\":%llu,\"gathers\":%llu", (unsigned long long)a[0],
+             (unsigned long long)a[6], (unsigned long long)a[1], (unsigned long long)a[4], (unsigned long long)a[5]);
+    o += "{\"type\":\"gpu\",\"file\":" + jsonStr(file) + ",\"name\":" + jsonStr(name) + (d.empty() ? ",\"line\":" + std::to_string(line) : d) + b;
+    if (a[2]) snprintf(b, sizeof b, ",\"laneFill\":%.4f", double(a[3]) / double(a[2])), o += b;
+    o += "}\n";
+  }
+  return o;
+}
+
+static std::string reportOf();
+// One JSON object per line: a header, then each function that ran, by file, line and name; gpu fns that ran on the CPU.
+std::string profileReport() { return reportOf() + gpuReport(); }
+static std::string reportOf() {
   if (profilePass == PASS_SAMPLES) return samplesReport();
   if (profilePass == PASS_TIME) return timeReport();
   if (profilePass == PASS_WALL) return "{\"type\":\"profile\",\"version\":1,\"pass\":\"wall\"" + runFields() + "}\n" + framesReport();
@@ -320,9 +424,19 @@ std::string profileReport() {
 }
 
 static V n_frameMark() { return profileFrame(), NIL; }  // a frame ended, for a program that doesn't call present()
+static V n_profileCount(V name, V n) {  // profileCount("hits", 3): adds to a counter of the profile's (none when not profiling)
+  if (profilePass < 0) return NIL;
+  if (!is(name, K::Str) || !isNum(n)) ERR("@argument profileCount(name, n) expects a string and a number, got %s and %s", typeName(name), typeName(n));
+  char b[40];
+  std::string_view s = as<Str>(name)->sv();
+  if (s.size() >= sizeof b) ERR("@argument profileCount(name, n): a name of under 40 bytes, got %zu", s.size());
+  memcpy(b, s.data(), s.size()), b[s.size()] = 0;
+  return profileAdd(profileCounter(b), (int64_t)num(n)), NIL;
+}
 void profileInit() {
   vm->helpers[H_PROFIN] = (void*)rt_profIn, vm->helpers[H_PROFOUT] = (void*)rt_profOut, vm->helpers[H_PROFTO] = (void*)rt_profTo;
   native<n_frameMark>("frameMark");
+  native<n_profileCount>("profileCount");
 }
 
 // ---- --pass samples: where time goes ----

@@ -103,7 +103,8 @@ export function jsonCodec(fnOf, refOf, refGet) {
 //   meanwhile (that fut function calls the page too)
 // A JS module that exports `fut` (an object) gets what its host can give it there (by whoever loads it: this thread's
 // host, or the page's, browser.js): memory, fut's WebAssembly.Memory, in which a ptr argument is an address (good
-// during the call; shared in fut-mt.wasm, so the page sees it too), and screen (opts.screen).
+// during the call; shared in fut-mt.wasm, so the page sees it too), screen (opts.screen), and count(name, n), which
+// adds to a counter of fut --profile's (this thread's host only: on the page's thread a module counts nothing).
 export function giveHost(m, host) {
   if (m?.fut && typeof m.fut == "object") Object.assign(m.fut, host);
 }
@@ -212,6 +213,12 @@ export async function createFut(opts) {
     try { return f(p); } finally { ex.fut_free(p); }
   }
   const str = (v) => cstr(ex.fut_str(v));
+  const counterIds = new Map();
+  function profileCount(name, n) {  // a JS module's per-frame counter (gpu.js's): src/profile.cpp's, when profiling
+    let id = counterIds.get(name);
+    if (id === undefined) counterIds.set(name, (id = withStr(name, (p) => ex.fut_profile_counter(p))));
+    if (id >= 0) ex.fut_profile_add(id, BigInt(n));
+  }
   Error.stackTraceLimit = 64;
 
   // ---- WASI: just what the C library uses ----
@@ -334,7 +341,7 @@ export async function createFut(opts) {
       } else if (kind.startsWith("js")) {
         if (!opts.importModule) throw new Error("this host cannot load JavaScript modules");
         exports = await opts.importModule(file, stamp);
-        if (!patching) giveHost(exports, { memory: mem, screen });  // (opts.split's compiler: the program's instance does)
+        if (!patching) giveHost(exports, { memory: mem, screen, count: profileCount });  // (opts.split's compiler: the program's instance does)
       } else {
         const bytes = opts.read(file);
         if (!bytes) throw new Error("cannot read it");

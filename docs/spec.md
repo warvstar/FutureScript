@@ -64,6 +64,7 @@ random()                 in [0, 1)
 seed(n)                  random() then repeats a fixed sequence (whole n; per isolate)
 budget(n, f)             f() with at most n steps (loop iterations + calls), else [budget]; stepCount()
 frameMark()              a frame ended (present() does this): fut --profile's per-frame series
+profileCount(name, n)    adds n to a counter of fut --profile's, per frame and in all (nothing when not profiling)
 fiber(fn(x) { ... })     f.resume()  f.send(v)  f.done()
 channel(n)  cores()      see Isolates
 run(path)  run({source, args, timeout})   fut in a child process -> {code, out, err, timedOut}

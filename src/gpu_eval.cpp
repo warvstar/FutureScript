@@ -1443,7 +1443,15 @@ struct Gang {
   Frame* fr = nullptr;
   M discarded = 0;
   int sub = 0;  // a workgroup's gang (its lanes all of one workgroup, by local index): its subgroups' size, else 0
-  Gang(const Unit& u, Run& r, int lanes) : u(u), r(r), L(lanes) {}
+  GpuStats* st = nullptr;  // fut --profile's, and this gang's counts until it ends
+  uint64_t nNodes = 0, nLive = 0, nByLane = 0, nGathers = 0;
+  Gang(const Unit& u, Run& r, int lanes, GpuStats* st = nullptr) : u(u), r(r), L(lanes), st(st) {}
+  ~Gang() {
+    if (!st) return;
+    st->invocations.fetch_add(L, std::memory_order_relaxed), st->nodes.fetch_add(nNodes, std::memory_order_relaxed);
+    st->slots.fetch_add(nNodes * L, std::memory_order_relaxed), st->live.fetch_add(nLive, std::memory_order_relaxed);
+    st->byLane.fetch_add(nByLane, std::memory_order_relaxed), st->gathers.fetch_add(nGathers, std::memory_order_relaxed);
+  }
 
   const Node& at(int x) { return u.nodes[x]; }
   int kid(const Node& n, int i) { return u.kid(n, i); }
@@ -1467,6 +1475,7 @@ struct Gang {
   };
   // x for lane l alone, by Run: its words into out (lane by lane)
   void byLane(int x, int l, W* out) {
+    if (st) nByLane++;
     int k = words(at(x).ty);
     W tmp[64];
     std::vector<W> big(k > 64 ? k : 0);
@@ -1495,6 +1504,7 @@ struct Gang {
   void eval(int x, M m, W* out) {
     if (!m) return;
     int t = at(x).ty;
+    if (st) nNodes++, nLive += std::popcount(m);
     if ((m & (m - 1)) && x < (int)u.uniform.size() && u.uniform[x] && at(x).op > GVAR) {  // the same for every lane: once, then copied
       int l = first(m), k = words(t);
       eval(x, M(1) << l, out);
@@ -1751,12 +1761,18 @@ struct Gang {
   void index(const Node& n, int x, M m, W* out) {
     const Node& b = at(kid(n, 0));
     int k = words(n.ty);
-    if (b.ty == TABLE) return byLanes(x, m, out);
+    if (b.ty == TABLE) return st && (m & (m - 1)) ? void(nGathers++) : void(), byLanes(x, m, out);  // (uniform: one lane)
     if (r.groupList(b)) return storageRead(n, x, m, out);
     if (isArray(b.ty) && b.op == LOCAL) {  // a local list's element, in each lane's slots
       const Array& a = u.arrays[b.ty - ARRAY];
       Vals i = value(kid(n, 1), m);
       int e = words(a.elem);
+      if (st) {
+        bool varies = false;
+        W i0 = i[first(m)];
+        each(m, [&](int l) { varies |= i[l] != i0; });
+        nGathers += varies;
+      }
       each(m, [&](int l) {
         if (i[l] >= a.n) { LaneRun lr(*this, l); r.fail(n, "index %ld of a list of %ld", (long)i[l], (long)a.n); }
         const W* s = slotOf(l, b.a) + (size_t)i[l] * e;
@@ -2539,11 +2555,13 @@ V n_gpuDraw(V o) {
   for (int i = 0; i < count; i++) vx[i].w = vxw.data() + (size_t)i * VW;
   // a gang's lanes' arguments (n lanes' iw words each, lane after lane), run at once, and each lane's result (ow words)
   // into outs
+  auto stats = [](const Unit& gu) { return profilePass >= 0 ? profileGpu(&gu, gu.fns.back().file, gu.fns.back().name, gu.fns.back().line) : nullptr; };
+  GpuStats *vprof = stats(vu), *fprof = stats(fu);
   auto gang = [&](const Unit& gu, Run& r, const W* ins, int iw, int n, W* outs, int ow, Gang::M& discarded) {
     int last = (int)gu.fns.size() - 1, aw = r.argWords(last), k = std::max(1, r.words(gu.fns[last].result));
     Tmp args((size_t)std::max(1, aw) * n), out((size_t)k * n);
     for (int l = 0; l < n; l++) for (int i = 0; i < aw; i++) args[(size_t)i * n + l] = ins[(size_t)l * iw + i];
-    Gang g(gu, r, n);
+    Gang g(gu, r, n, &gu == &vu ? vprof : fprof);
     g.call(last, args.data(), n == 64 ? ~Gang::M(0) : (Gang::M(1) << n) - 1, out.data());
     for (int l = 0; l < n; l++)
       for (int i = 0; i < ow; i++) outs[(size_t)l * ow + i] = i < k ? out[(size_t)i * n + l] : 0;
@@ -2958,6 +2976,7 @@ V n_gpuDispatch(V f, V o) {
 
   // workgroups w0 .. w1, in gangs of invocations (across workgroups, but for one whose memory is its own); a workgroup a
   // gang where they meet (at barriers, subgroups' operations), all its invocations there at once
+  GpuStats* prof = profilePass >= 0 ? profileGpu(&u, fn.file, fn.name, fn.line) : nullptr;
   auto gangs = [&](Own& w, uint64_t w0, uint64_t w1, bool threaded) {
     Run r{u};
     r.gs = &w.groups, r.threaded = threaded, r.cache = threaded ? &w.cache : nullptr;
@@ -2982,7 +3001,7 @@ V n_gpuDispatch(V f, V o) {
         }
         if (subgroupIn >= 0) args[(size_t)subgroupIn * n + k] = l % subgroup, args[(size_t)(subgroupIn + 1) * n + k] = subgroup;
       }
-      Gang g(u, r, n);
+      Gang g(u, r, n, prof);
       if (meets) g.sub = (int)subgroup;
       g.call(last, args.data(), n == 64 ? ~Gang::M(0) : (Gang::M(1) << n) - 1, out.data());
       g0 = end;
@@ -3001,6 +3020,7 @@ V n_gpuDispatch(V f, V o) {
     for (uint64_t wi = w0; wi < w1; wi++) {
       uint32_t wx = (uint32_t)(wi % count[0]), wy = (uint32_t)(wi / count[0] % count[1]), wz = (uint32_t)(wi / ((uint64_t)count[0] * count[1]));
       fresh(w);  // this workgroup's memory
+      if (prof) prof->invocations.fetch_add(size, std::memory_order_relaxed), prof->alone.fetch_add(size, std::memory_order_relaxed);
       for (uint32_t l = 0; l < size; l++) {
         W* a = w.ins.data() + l * iw;
         if (computeIn >= 0) {

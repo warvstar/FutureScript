@@ -125,9 +125,14 @@ function later(c, f, failed) {  // f, its error left for fg_error (failed(): wha
   const p = scope(c, f).then((m) => (m && (fail(m), failed?.()), m));
   return inflight.add(p), p.finally(() => inflight.delete(p)), p;
 }
-function submit(c, enc) { c.queue.submit([enc.finish()]); }
-async function mapRead(st) {
+// what fut --profile counts per frame (futgpu.cpp's counters, the same names), through fut.count when the host has it
+const tally = (name, n) => fut.count?.(name, n);
+function submit(c, enc) { tally("gpu.submits", 1), c.queue.submit([enc.finish()]); }
+async function mapRead(st) {  // (a readback: the CPU waits for the GPU's work so far)
+  const t0 = performance.now();
+  tally("gpu.readbacks", 1);
   try { await st.mapAsync(1 /* GPUMapMode.READ */); return true; } catch (e) { return fail("mapping for reading failed: " + message(e)); }
+  finally { tally("gpu.readWaitUs", Math.round((performance.now() - t0) * 1000)); }
 }
 const staging = (c, size) => c.dev.createBuffer({ size, usage: MAP_READ | COPY_DST });
 
@@ -301,6 +306,8 @@ export async function fg_buffer(g, data, bytes, usage) {
     if (data && bytes > 0) new Uint8Array(b.getMappedRange()).set(new Uint8Array(memory("fg_buffer"), data, bytes)), b.unmap();
   });
   if (!ok) return b?.destroy(), 0;
+  tally("gpu.buffers", 1);
+  if (data && bytes > 0) tally("gpu.uploads", 1), tally("gpu.uploadBytes", bytes);
   return add(BUFFER, g, b, size);
 }
 
@@ -309,6 +316,7 @@ export function fg_write(g, buf, data, bytes) {
   if (!b || bytes <= 0) return;
   if (!data) return void fail("fg_write: no data");
   if (bytes > b.size) return void fail(`fg_write: ${bytes} bytes into a buffer of ${b.size}`);
+  tally("gpu.uploads", 1), tally("gpu.uploadBytes", bytes);
   flush(c);  // the frame's draws so far see the buffer as it was
   later(c, () => {
     let src = bytesAt(data, bytes, "fg_write");
@@ -327,6 +335,7 @@ export function fg_writeAt(g, buf, offset, data, bytes) {
   if (!data) return void fail("fg_writeAt: no data");
   if (offset < 0 || offset % 4) return void fail(`fg_writeAt: an offset is a multiple of 4, got ${offset}`);
   if (offset + bytes > b.size) return void fail(`fg_writeAt: ${bytes} bytes from ${offset} into a buffer of ${b.size}`);
+  tally("gpu.uploads", 1), tally("gpu.uploadBytes", bytes);
   flush(c);
   later(c, () => {
     let src = bytesAt(data, bytes, "fg_writeAt");
@@ -344,6 +353,8 @@ export async function fg_read(g, buf, out, bytes) {
   if (bytes < 0 || bytes > b.size) return fail(`fg_read: ${bytes} bytes from a buffer of ${b.size}`), -1;
   if (bytes == 0) return 0;
   if (!out) return fail("fg_read: nowhere to read into"), -1;
+  tally("gpu.readBytes", bytes);
+  if (!b.readBack) (b.readBack = true), tally("gpu.buffersRead", 1);
   flush(c);
   const size = Math.ceil(bytes / 4) * 4;
   let st = null;
@@ -514,6 +525,7 @@ export function fg_texwrite(g, tex, lv, data, bytes) {
   if (l.t.format == "depth32float") return void fail("fg_texwrite: a depth32float texture is drawn into (as a frame's depth), not written");
   if (!data || bytes < want) return void fail(`fg_texwrite: level ${lv} is ${want} bytes, got ${bytes}`);
   flush(c);  // the frame's draws so far see the texture as it was
+  tally("gpu.uploads", 1), tally("gpu.uploadBytes", want);
   later(c, () => c.queue.writeTexture({ texture: l.t.t, mipLevel: lv }, bytesAt(data, want, "fg_texwrite"), { bytesPerRow: l.w * l.t.texel, rowsPerImage: l.h }, [l.w, l.h]));
 }
 export async function fg_texread(g, tex, lv, out, bytes) {
@@ -521,6 +533,7 @@ export async function fg_texread(g, tex, lv, out, bytes) {
   if (!l) return -1;
   const row = l.w * l.t.texel, stride = Math.ceil(row / 256) * 256, size = stride * l.h;
   if (!out || bytes < row * l.h) return fail(`fg_texread: level ${lv} is ${row * l.h} bytes`), -1;
+  tally("gpu.readBytes", row * l.h);
   flush(c);
   let st = null;
   let ok = await scoped(c, () => {
@@ -591,6 +604,7 @@ export function fg_dispatch(g, pipeline, binds, x, y, z) {
   if (x < 0 || y < 0 || z < 0) return void fail("fg_dispatch: negative workgroup counts");
   const imm = immFor(c, p, "fg_dispatch");
   if (p.imm && !imm) return;
+  tally("gpu.dispatches", 1);
   flush(c);
   later(c, () => {
     if (p.immUniform) c.queue.writeBuffer(c.immBuf, 0, imm);
@@ -628,6 +642,7 @@ export function fg_draw(g, pipeline, binds, vbuf, count) {
   if (count < 0) return void fail("fg_draw: a negative vertex count");
   const imm = immFor(c, p, "fg_draw");
   if (p.imm && !imm) return;
+  tally("gpu.draws", 1);
   (c.batch ??= []).push([p.p, bs, v?.p, count, p, imm]);  // (sent by flush)
 }
 // as fg_draw, its vertex count, instances, first vertex and first instance (4 u32s) from args (a storage buffer) at argsAt
@@ -640,6 +655,7 @@ export function fg_drawind(g, pipeline, binds, vbuf, args, argsAt) {
   if (argsAt < 0 || argsAt % 4 || argsAt + 16 > a.size) return void fail(`fg_drawind: a draw's 4 words at ${argsAt} of ${a.size} bytes`);
   const imm = immFor(c, p, "fg_drawind");
   if (p.imm && !imm) return;
+  tally("gpu.draws", 1);
   (c.batch ??= []).push([p.p, bs, v?.p, 0, p, imm, a.p, argsAt]);
 }
 
@@ -719,6 +735,7 @@ export async function fg_pixels(g, out) {
   if (!out) return fail("fg_pixels: nowhere to copy into"), -1;
   if (await clearFrame(c)) return -1;
   const row = c.w * 4, stride = Math.ceil(row / 256) * 256, size = stride * c.h;  // copies take rows 256-byte aligned
+  tally("gpu.readBytes", row * c.h);
   let st = null;
   let ok = await scoped(c, () => {
     st = staging(c, size);

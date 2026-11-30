@@ -40,6 +40,31 @@ A function's record gets `callsPerFrame` (and `itersPerFrame`): how many frames 
 keyed by the lower bound. A total says how much; the distribution says whether it is the same every frame or a
 spike, and how big N gets, which is what deciding where code should run (the GPU, gangs of lanes) turns on.
 
+## counters
+
+`profileCount("spawned", n)` adds to a counter of the profile's (and does nothing when not profiling). Every
+pass's header has each counter's total (`"counters":{"spawned":120}`); with frames, the `frames` record has each
+one's per-frame `p50`, `p95` and `max`, and each `frame` record the counts it made. A library outside fut counts
+the same way: natively with `fut_profile_counter(name)` (an id, or -1 when not profiling) and
+`fut_profile_add(id, n)`, found with dlsym; a JavaScript module through its host's `fut.count(name, n)`.
+
+std/gpu counts, per frame: `gpu.uploads` and `gpu.uploadBytes` (buffers made with data, writes, texture writes),
+`gpu.readbacks`, `gpu.readBytes` and `gpu.readWaitUs` (reads of buffers, textures and pixels, and how long the CPU
+waited for the GPU: its work so far, then the copy), `gpu.dispatches`, `gpu.draws`, `gpu.submits`, `gpu.buffers`
+(made) and `gpu.buffersRead` (buffers the CPU has read back, each once: the rest stay on the GPU). A count ending
+in `Us` is a time in microseconds, so not the same from run to run. In the browser, a module that runs on the page's
+thread (std/gpu with fut-mt.wasm) can't reach the profile, and counts nothing.
+
+## gpu fns run on the CPU
+
+A gpu fn run on the CPU (`gpuDispatch`, a pipeline's stages drawn by `gpuDraw`, std/gpu without a GPU) gets a
+`{"type":"gpu"}` record, keyed as its declaration is: `invocations`; `alone`, those run one at a time (a
+workgroup that meets at barriers and is larger than a gang of lanes); `nodes`, the IR nodes its gangs evaluated;
+`laneFill`, the share of the gangs' lanes live at those nodes (divergence: lanes an `if` turned off still take
+their turn); `byLane`, nodes evaluated a lane at a time, not across the gang (a table read, a texture's sample, an
+atomic); and `gathers`, reads of a table or local list whose index varies across the lanes. The CPU runs gangs as
+a GPU runs subgroups, so these say how the code would sit on one, without one.
+
 ## wall, and several passes over one replay
 
 `--pass wall` measures nothing but the run's wall time (`seconds`) and its frames: the program as it runs

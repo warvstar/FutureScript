@@ -591,6 +591,14 @@ struct ProfActivity {
   ~ProfActivity() { if (a) *a = old; }
 };
 void profileFrame();    // a frame ended (present(), frameMark()): the profile's per-frame series
+int profileCounter(const char* name);  // profile.cpp: a per-frame counter of the profile's, -1 when not profiling
+void profileAdd(int id, int64_t n);
+// a gpu fn's runs on the CPU (gpu_eval.cpp), for the profile: invocations; of those, run in a gang of lanes, the nodes
+// it evaluated, its lanes then and those live (laneFill: how much of the gang divergence leaves working); nodes it
+// evaluated a lane at a time; gathers (an index into a table or local list that varies across the lanes); and
+// invocations run one at a time (a workgroup that meets at barriers or subgroup operations, larger than a gang)
+struct GpuStats { std::atomic<uint64_t> invocations{0}, nodes{0}, slots{0}, live{0}, byLane{0}, gathers{0}, alone{0}; };
+GpuStats* profileGpu(const void* unit, const std::string& file, const std::string& name, int line);  // null unless profiling
 void profileThread();  // a thread that runs isolates: the sampler samples it (fut --profile --pass samples)
 // Code a server compiled (tools/wasm-reloc) names its tiers by the server's address: a client that has no such tier
 // (fut-run.wasm, or fut.wasm applying patches) tells its host (tierElsewhere, fut.js opts.hot), whose server compiles

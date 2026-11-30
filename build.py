@@ -1810,7 +1810,7 @@ def runner_profile(exe):
     declarations: the same numbers on every platform, through a catch that unwinds frames, lambdas and isolates."""
     if getattr(exe, "split", False):
         return True, ""  # (the compiling instance's counters aren't the program's: --profile runs unsplit)
-    d = ROOT / "build" / "profile"
+    d = ROOT / "build" / "profile" / ("profile" + exe.suffix)
     tree(d, {"p.fut": PROFILE_SRC})
     out = d / "p.prof"
     r = subprocess.run([*runner(exe), "--profile", str(out), str(d / "p.fut")], capture_output=True, text=True, timeout=120)
@@ -1843,7 +1843,7 @@ for f in 0..6 {
 def runner_profile_frames(exe):
     """fut --profile: frames (present() or frameMark() ends one): each frame's steps and allocations, exact, and how
     many calls and iterations each function made per frame, as log2 histograms."""
-    d = ROOT / "build" / "profile"
+    d = ROOT / "build" / "profile" / ("profile_frames" + exe.suffix)
     tree(d, {"f.fut": FRAMES_SRC})
     out = d / "f.prof"
     r = subprocess.run([*runner(exe), "--profile", str(out), str(d / "f.fut")], capture_output=True, text=True, timeout=120)
@@ -1873,7 +1873,7 @@ print(t)
 def runner_profile_time(exe):
     """fut --profile out --time small,work: exactly those functions timed, each call (small stays timed however hot it
     gets: it never tiers up or inlines), its time with and without its timed callees, and a histogram of call times."""
-    d = ROOT / "build" / "profile"
+    d = ROOT / "build" / "profile" / ("profile_time" + exe.suffix)
     tree(d, {"t.fut": TIME_SRC})
     out = d / "t.prof"
     r = subprocess.run([*runner(exe), "--profile", str(out), "--time", "small,work", str(d / "t.fut")], capture_output=True, text=True, timeout=120)
@@ -1884,6 +1884,68 @@ def runner_profile_time(exe):
           and small.get("calls") == 300000 and work.get("calls") == 300 and work.get("iters") == 300000
           and sum(small.get("callUs", {}).values()) == 300000 and sum(work.get("callUs", {}).values()) == 300
           and 0 < work.get("selfMs", 0) < work.get("ms", 0) and small.get("selfMs") == small.get("ms"))
+    return ok, f"{r.stdout}{r.stderr}\n  {out.read_text() if out.exists() else ''}"
+
+
+COUNTERS_SRC = """type Io = {xs: storage<list<num>>, out: storage<list<num>>}
+gpu var T: list<num> = [1, 2, 3, 4, 5, 6, 7, 8]
+gpu compute(64) fn odd(c: ComputeIn, io: Io) {
+  var x = io.xs[c.x]
+  if c.x % 4 == 0 { x = x * 3 + T[c.x % 8] }
+  io.out[c.x] = x
+}
+var io = {xs: f32s(4096), out: f32s(4096)}
+for f in 0..3 {
+  profileCount("hits", f * 10)
+  profileCount("hits", 1)
+  if f == 1 { gpuDispatch(odd, {workgroups: 64, groups: {Io: io}}) }
+  frameMark()
+}
+print(io.out[4])
+"""
+
+
+def runner_profile_counters(exe):
+    """fut --profile: profileCount's counters, each frame's and in all; a gpu fn run on the CPU's invocations, the
+    nodes its gangs evaluated a lane at a time, its gathers and how full its gangs' lanes were."""
+    d = ROOT / "build" / "profile" / ("profile_counters" + exe.suffix)
+    tree(d, {"c.fut": COUNTERS_SRC})
+    out = d / "c.prof"
+    r = subprocess.run([*runner(exe), "--profile", str(out), str(d / "c.fut")], capture_output=True, text=True, timeout=120)
+    recs = [json.loads(l) for l in out.read_text().splitlines()] if out.exists() else []
+    frames = [x.get("counters") for x in recs if x.get("type") == "frame"]
+    summary = next((x for x in recs if x.get("type") == "frames"), {})
+    gpu = next((x for x in recs if x.get("type") == "gpu"), {})
+    ok = (r.returncode == 0 and r.stdout.strip() == "5" and recs and recs[0].get("counters") == {"hits": 33}
+          and frames == [{"hits": 1}, {"hits": 11}, {"hits": 21}] and summary.get("counters") == {"hits": {"p50": 11, "p95": 21, "max": 21}}
+          and gpu.get("name") == "odd" and gpu.get("invocations") == 4096 and gpu.get("byLane") == 1024 and gpu.get("gathers") == 64
+          and gpu.get("alone") == 0 and 0.7 < gpu.get("laneFill", 0) < 0.8 and gpu.get("hash"))
+    return ok, f"{r.stdout}{r.stderr}\n  {out.read_text() if out.exists() else ''}"
+
+
+GPU_COUNTERS_SRC = """import "std/gpu"
+var g = gpu.open({headless: true, width: 8, height: 8})
+gpu fn twice(x: num, k: num): num { return x * k }
+var xs = f32s(1000)
+for f in 0..3 {
+  g.map(twice, xs, [2])
+  frameMark()
+}
+"""
+
+
+def runner_profile_gpu(exe):
+    """fut --profile with std/gpu: each frame's uploads, readbacks (and the wait for them), dispatches and submits."""
+    if exe.suffix == ".wasm" or not (ROOT / "build" / "libfutgpu.dylib").exists():
+        return True, ""  # (natively, with the GPU library: python3 build.py gpu)
+    d = ROOT / "build" / "profile" / ("profile_gpu" + exe.suffix)
+    tree(d, {"g.fut": GPU_COUNTERS_SRC})
+    out = d / "g.prof"
+    r = subprocess.run([str(exe), "--profile", str(out), "--pass", "wall", str(d / "g.fut")], capture_output=True, text=True, timeout=120)
+    recs = [json.loads(l) for l in out.read_text().splitlines()] if out.exists() else []
+    frames = [{k: v for k, v in x.get("counters", {}).items() if not k.endswith("Us")} for x in recs if x.get("type") == "frame"]
+    want = {"gpu.uploads": 2, "gpu.uploadBytes": 4004, "gpu.readbacks": 1, "gpu.readBytes": 4000, "gpu.dispatches": 1, "gpu.submits": 2, "gpu.buffers": 1, "gpu.buffersRead": 1}
+    ok = r.returncode == 0 and len(frames) == 3 and frames[1] == want and frames[2] == want and recs[0].get("counters", {}).get("gpu.readbacks") == 3
     return ok, f"{r.stdout}{r.stderr}\n  {out.read_text() if out.exists() else ''}"
 
 
@@ -1907,7 +1969,7 @@ def runner_profile_passes(exe):
     the same state (the header's fingerprint), which unreplayed runs of a random program don't."""
     if exe.suffix == ".wasm":
         return True, ""  # (natively: a run per pass is a process per pass)
-    d = ROOT / "build" / "profile"
+    d = ROOT / "build" / "profile" / ("profile_passes" + exe.suffix)
     tree(d, {"p.fut": PASSES_SRC})
     src, log, out = d / "p.fut", d / "p.log", d / "p.prof"
     rec = subprocess.run([str(exe), "--record", str(log), str(src)], capture_output=True, text=True, timeout=60)
@@ -1938,7 +2000,7 @@ fn main() { print(work(40, 2000000) > 0) }
 def runner_profile_samples(exe):
     """fut --profile out --pass samples: where time goes, sampled on the threads running isolates (natively): each
     function's own samples and its callers', lines, and stacks for flame graphs. wasm can't be interrupted, and says so."""
-    d = ROOT / "build" / "profile"
+    d = ROOT / "build" / "profile" / ("profile_samples" + exe.suffix)
     tree(d, {"s.fut": SAMPLES_SRC})
     out = d / "s.prof"
     r = subprocess.run([*runner(exe), "--profile", str(out), "--pass", "samples", str(d / "s.fut")], capture_output=True, text=True, timeout=120)
@@ -1971,6 +2033,8 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut --profile --pass samples: time by function, line and stack", runner_profile_samples),
                 ("fut --profile: per-frame steps, allocations and histograms", runner_profile_frames),
                 ("fut --profile --time f,g: exact times for chosen functions", runner_profile_time),
+                ("fut --profile: counters per frame, and gpu fns run on the CPU", runner_profile_counters),
+                ("fut --profile: std/gpu's uploads, readbacks and dispatches per frame", runner_profile_gpu),
                 ("fut --profile --passes: a replay per pass, all ending in the same state", runner_profile_passes),
                 ("fut test --json: statuses, details, output", runner_json),
                 ("fut test: parallel processes, native fallback, timeouts", runner_parallel),

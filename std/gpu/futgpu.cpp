@@ -4,8 +4,9 @@
 // for fg_error(). Each call that makes or submits something runs inside its own error scopes, so a validation error
 // is reported by the call that caused it. Calls are serialized by one lock (isolates may call from their threads).
 // Window mode reaches AppKit through the Objective-C runtime, as src/gfx.cpp does, and does not link against fut:
-// fut_on_present is looked up with dlsym.
+// fut_on_present is looked up with dlsym, as are fut_profile_counter and fut_profile_add (what a profile counts).
 #include <webgpu/webgpu.h>
+#include <chrono>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <algorithm>
@@ -98,6 +99,7 @@ struct Obj {
   int64_t g;  // the context it belongs to (itself for a context)
   void* p;
   uint64_t size = 0;  // buffers
+  bool readBack = false;  // buffers: the CPU has read it (fg_read)
   uint32_t imm = 0;   // pipelines: the bytes of immediates each draw or dispatch sets
   bool immUniform = false;  // and whether they are a uniform (bound after its groups, as group immGroup) rather than the device's
   uint32_t immGroup = 0;
@@ -156,6 +158,27 @@ static void releaseObj(const Obj& o) {
   }
 }
 
+// ---- what a profile counts (fut --profile: each frame's, and in all), when fut is profiling: else nothing
+enum { C_UPLOADS, C_UPLOAD_BYTES, C_READBACKS, C_READ_BYTES, C_READ_WAIT_US, C_DISPATCHES, C_DRAWS, C_SUBMITS, C_BUFFERS, C_BUFFERS_READ, C_N };
+static const char* counterNames[C_N] = {"gpu.uploads", "gpu.uploadBytes", "gpu.readbacks", "gpu.readBytes", "gpu.readWaitUs",
+                                        "gpu.dispatches", "gpu.draws", "gpu.submits", "gpu.buffers", "gpu.buffersRead"};
+static int counters[C_N];
+static void (*profileAdd)(int, int64_t);
+static void count(int k, int64_t n) {
+  static bool looked;
+  if (!looked) {
+    looked = true;
+    auto counter = (int (*)(const char*))dlsym(RTLD_DEFAULT, "fut_profile_counter");
+    auto add = (void (*)(int, int64_t))dlsym(RTLD_DEFAULT, "fut_profile_add");
+    if (counter && add && counter(counterNames[0]) >= 0) {
+      for (int i = 0; i < C_N; i++) counters[i] = counter(counterNames[i]);
+      profileAdd = add;
+    }
+  }
+  if (profileAdd) profileAdd(counters[k], n);
+}
+static int64_t nowUs() { return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
 // ---- waiting and error scopes
 static bool wait(Ctx* c, WGPUFuture f) {
   WGPUFutureWaitInfo w{f, false};
@@ -191,12 +214,15 @@ template <class F> static bool scoped(Ctx* c, F f) {  // run f inside error scop
   return !m.empty() ? fail(m) : ok;
 }
 static bool submit(Ctx* c, WGPUCommandEncoder enc) {
+  count(C_SUBMITS, 1);
   WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
   wgpuQueueSubmit(c->queue, 1, &cmd);
   wgpuCommandBufferRelease(cmd), wgpuCommandEncoderRelease(enc);
   return true;
 }
-static bool mapRead(Ctx* c, WGPUBuffer b, uint64_t size) {
+static bool mapRead(Ctx* c, WGPUBuffer b, uint64_t size) {  // (a readback: the CPU waits for the GPU's work so far)
+  count(C_READBACKS, 1);
+  struct Waited { int64_t t0; ~Waited() { if (profileAdd) count(C_READ_WAIT_US, nowUs() - t0); } } waited{profileAdd ? nowUs() : 0};
   std::string m;
   bool ok = false;
   WGPUBufferMapCallbackInfo cb{nullptr, WGPUCallbackMode_WaitAnyOnly,
@@ -616,6 +642,8 @@ API int64_t fg_buffer(int64_t g, const void* data, int64_t bytes, int usage) {
     return true;
   });
   if (!ok) return b ? wgpuBufferRelease(b) : void(), 0;
+  count(C_BUFFERS, 1);
+  if (d.mappedAtCreation) count(C_UPLOADS, 1), count(C_UPLOAD_BYTES, bytes);
   return add(BUF, g, b, d.size);
 }
 
@@ -626,6 +654,7 @@ API void fg_write(int64_t g, int64_t buf, const void* data, int64_t bytes) {
   if (!b || bytes <= 0) return;
   if (!data) return (void)fail("fg_write: no data");
   if ((uint64_t)bytes > b->size) return (void)fail("fg_write: " + std::to_string(bytes) + " bytes into a buffer of " + std::to_string(b->size));
+  count(C_UPLOADS, 1), count(C_UPLOAD_BYTES, bytes);
   scoped(c, [&] {
     if (bytes % 4 == 0) return wgpuQueueWriteBuffer(c->queue, (WGPUBuffer)b->p, 0, data, bytes), true;
     std::vector<uint8_t> padded((bytes + 3) / 4 * 4);  // writes are whole words: the last one's tail is zeroed
@@ -643,6 +672,7 @@ API void fg_writeAt(int64_t g, int64_t buf, int64_t offset, const void* data, in
   if (!data) return (void)fail("fg_writeAt: no data");
   if (offset < 0 || offset % 4) return (void)fail("fg_writeAt: an offset is a multiple of 4, got " + std::to_string(offset));
   if ((uint64_t)(offset + bytes) > b->size) return (void)fail("fg_writeAt: " + std::to_string(bytes) + " bytes from " + std::to_string(offset) + " into a buffer of " + std::to_string(b->size));
+  count(C_UPLOADS, 1), count(C_UPLOAD_BYTES, bytes);
   scoped(c, [&] {
     if (bytes % 4 == 0) return wgpuQueueWriteBuffer(c->queue, (WGPUBuffer)b->p, offset, data, bytes), true;
     std::vector<uint8_t> padded((bytes + 3) / 4 * 4);
@@ -677,6 +707,8 @@ API int64_t fg_read(int64_t g, int64_t buf, void* out, int64_t bytes) {
   if (bytes < 0 || (uint64_t)bytes > b->size) return fail("fg_read: " + std::to_string(bytes) + " bytes from a buffer of " + std::to_string(b->size)), -1;
   if (bytes == 0) return 0;
   if (!out) return fail("fg_read: nowhere to read into"), -1;
+  count(C_READ_BYTES, bytes);
+  if (!b->readBack) b->readBack = true, count(C_BUFFERS_READ, 1);
   uint64_t size = ((uint64_t)bytes + 3) / 4 * 4;
   WGPUBuffer st = nullptr;
   bool ok = scoped(c, [&] {
@@ -984,6 +1016,7 @@ API void fg_texwrite(int64_t g, int64_t tex, int lv, const void* data, int64_t b
   uint64_t want = (uint64_t)w * h * t->texel;
   if (t->format == WGPUTextureFormat_Depth32Float) return (void)fail("fg_texwrite: a depth32float texture is drawn into (as a frame's depth), not written");
   if (!data || (uint64_t)bytes < want) return (void)fail("fg_texwrite: level " + std::to_string(lv) + " is " + std::to_string(want) + " bytes, got " + std::to_string(bytes));
+  count(C_UPLOADS, 1), count(C_UPLOAD_BYTES, want);
   scoped(c, [&] {
     WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     dst.texture = t->t, dst.mipLevel = lv;
@@ -1003,6 +1036,7 @@ API int64_t fg_texread(int64_t g, int64_t tex, int lv, void* out, int64_t bytes)
   uint32_t row = w * t->texel, stride = (row + 255) / 256 * 256;
   if (!out || (uint64_t)bytes < (uint64_t)row * h) return fail("fg_texread: level " + std::to_string(lv) + " is " + std::to_string((uint64_t)row * h) + " bytes"), -1;
   uint64_t size = (uint64_t)stride * h;
+  count(C_READ_BYTES, (int64_t)row * h);
   WGPUBuffer st = nullptr;
   bool ok = scoped(c, [&] {
     st = staging(c, size);
@@ -1086,6 +1120,7 @@ API void fg_dispatch(int64_t g, int64_t pipeline, const char* binds, int x, int 
   if (!p || !handles(g, binds, BIND, bs, "fg_dispatch: group")) return;
   if (x < 0 || y < 0 || z < 0) return (void)fail("fg_dispatch: negative workgroup counts");
   if (!immFor(c, p, "fg_dispatch")) return;
+  count(C_DISPATCHES, 1);
   scoped(c, [&] {
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(c->dev, nullptr);
     WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(enc, nullptr);
@@ -1219,6 +1254,7 @@ static void drawWith(int64_t g, int64_t pipeline, const char* binds, int64_t vbu
   std::vector<WGPUBindGroup> groups;
   for (void* b : bs) groups.push_back((WGPUBindGroup)b);
   if (!immFor(c, p, what)) return;
+  ::count(C_DRAWS, 1);
   if (scoped(c, [&] { return pass(c, (WGPURenderPipeline)p->p, groups, v ? (WGPUBuffer)v->p : nullptr, count, p, table, a ? (WGPUBuffer)a->p : nullptr, (uint64_t)argsAt); }))
     (c->onTex ? c->texCleared : c->cleared) = true;
 }
@@ -1288,6 +1324,7 @@ API int64_t fg_pixels(int64_t g, void* out) {
   if (!clearFrame(c)) return -1;
   uint32_t row = c->w * 4, stride = (row + 255) / 256 * 256;  // copies take rows 256-byte aligned
   uint64_t size = (uint64_t)stride * c->h;
+  count(C_READ_BYTES, (int64_t)row * c->h);
   WGPUBuffer st = nullptr;
   bool ok = scoped(c, [&] {
     st = staging(c, size);
