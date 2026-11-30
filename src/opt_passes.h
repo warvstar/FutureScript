@@ -328,7 +328,8 @@ struct Passes {
       for (int b : rpo) {
         if (!L.in[b] || f.blocks[b].cold) continue;
         Ins g = f.ins[f.blocks[b].code.back()];
-        if (g.op != ir::BRANCH) continue;
+        // (a check: its false way resumes the generic copy; a branch with two ways of its own stays)
+        if (g.op != ir::BRANCH || f.blocks[b].succ[1] < 0 || !f.blocks[f.blocks[b].succ[1]].generic) continue;
         bool holds = g.sub == ir::C_KIND || g.sub == ir::C_NEBITS || g.sub == ir::C_ISNUM || ((g.sub == ir::C_HDR || g.sub == ir::C_NOTXN) && !L.runs);
         if (!holds || !invariant(L, g.a, none) || !invariant(L, g.b, none) || !everyIteration(L, b)) continue;
         if (!done.insert(factOf(g)).second) continue;
@@ -790,7 +791,7 @@ struct Passes {
       int p = live[0], t = live[1];
       Ins& br = f.ins[t];
       if (f.ins[p].op != ir::PHI || br.op != ir::BRANCH || R(br.a) != p || br.b >= 0 || uses[p] != 1) continue;
-      if (br.sub != ir::C_TRUTHY && br.sub != ir::C_NONNIL && br.sub != ir::C_NONZERO) continue;
+      if (br.sub != ir::C_TRUTHY && br.sub != ir::C_NONNIL && br.sub != ir::C_NONZERO && br.sub != ir::C_NEBITS) continue;
       auto& B = f.blocks[b];
       int s0 = B.succ[0], s1 = B.succ[1];
       if (s0 < 0 || s1 < 0 || s0 == s1 || f.ins[p].args.size() != B.preds.size()) continue;
@@ -800,9 +801,20 @@ struct Passes {
              std::count(B.preds.begin(), B.preds.end(), q) == 1;
       if (!ok) continue;
       for (size_t k = 0; k < B.preds.size(); k++) {
-        int q = B.preds[k];
+        int q = B.preds[k], a = R(f.ins[p].args[k]);
         Ins& j = f.ins[f.blocks[q].code.back()];
-        j.op = ir::BRANCH, j.sub = br.sub, j.flags = br.flags, j.a = R(f.ins[p].args[k]), j.b = -1, j.k = br.k;
+        // (a constant's bits against k (for x in a list: the end past its length) decide it: a jump)
+        if (br.sub == ir::C_NEBITS && a >= 0 && isConst(a)) {
+          int to = (a ? f.ins[a].k : 0) != br.k ? s0 : s1;
+          f.blocks[q].succ[0] = to, f.blocks[q].succ[1] = -1;
+          auto& ps = f.blocks[to].preds;
+          int at = int(std::find(ps.begin(), ps.end(), (int)b) - ps.begin());
+          ps.push_back(q);
+          for (int u : f.blocks[to].code)
+            if (f.ins[u].op == ir::PHI && at < (int)f.ins[u].args.size()) f.ins[u].args.push_back(f.ins[u].args[at]);
+          continue;
+        }
+        j.op = ir::BRANCH, j.sub = br.sub, j.flags = br.flags, j.a = a, j.b = -1, j.k = br.k;
         f.blocks[q].succ[0] = s0, f.blocks[q].succ[1] = s1;
         for (int s : {s0, s1}) {
           auto& ps = f.blocks[s].preds;

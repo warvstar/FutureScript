@@ -113,6 +113,12 @@ What exists:
   register copy's region by its blocks' predecessors, not by the order. sieve's loop: 42 -> 35 ms; the bench's
   kernel (OSR, no tier-1 feedback for the loop after the first) 70 -> 63.
 - A check folded into a jump drops its operands (they kept values alive).
+- **`for x in xs`** of a list: the next element inline (tier 1 asks a helper, `H_ITER`, which any collection
+  answers). A value checked to be a list before in the function (an index, a push) is checked here too, failing to
+  pass 2, so the check goes out of the loop and the loop calls nothing (its transaction check goes out too);
+  otherwise a branch on the kind, the helper the other way, so a map, a string or a fiber stays in this code. The
+  ways past the length go straight out of the loop. Only checks (a false way into pass 2) go out of loops. nbody's
+  position loop: 17.4 -> 15.3 ms natively (`tests/opt_for_in.fut`).
 - **Push ends carried** (`Passes::pushEnds`, `FUT_OPT_NOPUSHEND=1` on arm64): a loop whose one push (to a checked
   list, bytes first, made every time round) is its only effect besides stores loads the bytes' end once before
   the loop (`LISTEND`, 0 for no bytes) and carries it in a phi: each push compares it with the capacity, stores

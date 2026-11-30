@@ -121,7 +121,7 @@ struct Gen : CState {
       return;
     }
     if (building) no("a nested function");
-    fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear(), fieldN = 0, specStores = false, indexN = 0, callN = 0, pollFails.clear(), entryFails.clear();
+    fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear(), listSeen.clear(), fieldN = 0, specStores = false, indexN = 0, callN = 0, pollFails.clear(), entryFails.clear();
     inls.clear(), inlSites.clear(), inlinedNames.clear();
     tryN = 0, tryOrd.clear(), tryLimits.clear(), loopDepth.clear();
     if (osrLoop >= 0)  // OSR: the entry waits for that loop (loopBegin); the code before it runs in tier 1, not here
@@ -195,9 +195,47 @@ struct Gen : CState {
       return wr(0, add(std::move(c)));
     }
     if (h != H_THROW && h != H_NUMCHK && h != H_ITER && h != H_YIELD) no("a helper");  // (H_YIELD: x0 is sent, x0 comes back)
+    if (h == H_ITER) {
+      fn.line = line();
+      tick();  // (both passes: where a check of the list resumes, pass 2 then asking the helper)
+      if (pass == 1 && speculate) return iterList();
+    }
     ir::Ins c{.op = ir::HELPER, .sub = (uint8_t)h, .args = {rd(0)}};
     if (h == H_ITER) c.args.push_back(rd(1));  // (the others read x0 alone)
     wr(0, add(std::move(c)));
+  }
+  // for x in c's next element (c, and the index as a raw integer): a list's inline, the end past its
+  // length; anything else's from the helper. A branch, not a check: iterating a map or a string stays here.
+  // One checked to be a list before (an index, a push) is checked here too, failing to pass 2: the check goes out of
+  // the loop, which then calls nothing.
+  static constexpr int ITERV = 989;
+  std::set<int> listSeen;  // values pass 1 checked to be lists
+  std::vector<int> iterPast;  // iterList's ways past the end, which the loop's exit takes
+  void iterList() {
+    int c = rd(0), i = rd(1);
+    std::vector<int> done;
+    bool seen = listSeen.count(fn.R(c));
+    int other = -1;
+    if (seen) targets[seq - 1].push_back(fn.branch({.sub = ir::C_KIND, .a = c, .k = (int64_t)K::List}));
+    else other = fn.branch({.sub = ir::C_KIND, .a = c, .k = (int64_t)K::List});
+    int bits = add({.op = ir::LISTBASE, .sub = 1, .a = c});
+    int values = fn.branch({.sub = ir::C_NONZERO, .a = bits});
+    for (int bytes : {1, 0}) {
+      if (!bytes) fn.label(std::array<int, 1>{values});
+      int n = add({.op = ir::LISTLEN, .ty = ir::ANY, .sub = uint8_t((1 + bytes) | 4), .a = c});
+      int past = fn.branch({.sub = ir::C_INBOUNDS, .flags = 1, .a = i, .b = n});
+      int base = add({.op = ir::LISTBASE, .sub = (uint8_t)bytes, .a = c});
+      fn.write(ITERV, add({.op = ir::ELEM, .sub = (uint8_t)bytes, .flags = 1, .a = base, .b = i}));
+      done.push_back(fn.jumpFwd());
+      fn.label(std::array<int, 1>{past});
+      iterPast.push_back(fn.jumpFwd());  // (out of the loop: exitIfEnd)
+    }
+    if (!seen) {
+      fn.label(std::array<int, 1>{other});
+      fn.write(ITERV, add({.op = ir::HELPER, .sub = (uint8_t)H_ITER, .args = {c, i}}));
+    }
+    fn.label(done);
+    wr(0, fn.read(ITERV));
   }
   // Pass 1's safepoint is a check too: one that ran code (a reload: anything may have changed) resumes pass 2 here,
   // if there is a pass 2 (finish); else it is just the safepoint.
@@ -368,7 +406,11 @@ struct Gen : CState {
     if (lp.ord >= 0) loopDepth[lp.ord] = F->depth;
   }
   void loopExit(Loop& lp, Cond& c) { for (int j : c) lp.exit.push_back(j); }
-  void exitIfEnd(Loop& lp) { lp.exit.push_back(fn.branch({.sub = ir::C_NEBITS, .a = rd(0), .k = (int64_t)END})); }
+  void exitIfEnd(Loop& lp) {
+    for (int e : iterPast) lp.exit.push_back(e);
+    iterPast.clear();
+    lp.exit.push_back(fn.branch({.sub = ir::C_NEBITS, .a = rd(0), .k = (int64_t)END}));
+  }
   void bodyBegin(Loop&) {}
   void contHere(Loop& lp) { lp.contAt = fn.label(lp.cont), lp.cont.clear(); }
   void loopBack(Loop& lp) {
@@ -505,6 +547,7 @@ struct Gen : CState {
       auto fail = [&](ir::Ins b) { targets[seq - 1].push_back(fn.branch(b)); };
       int l = rd(0), x = guardNum(rd(1)), v = set ? rd(2) : -1;
       fail({.sub = ir::C_KIND, .flags = set, .a = l, .k = (int64_t)K::List});
+      listSeen.insert(fn.R(l));
       if (set) fail({.sub = ir::C_NOTXN});
       bool boolChk = false;  // (a byte holds only true or false)
       if (set) {
@@ -557,6 +600,7 @@ struct Gen : CState {
     if (spec) {
       auto fail = [&](ir::Ins b) { targets[seq - 1].push_back(fn.branch(b)); };
       fail({.sub = ir::C_KIND, .flags = 1, .a = l, .k = (int64_t)K::List});
+      listSeen.insert(fn.R(l));
       fail({.sub = ir::C_NOTXN});
       int c = fn.R(v);
       p.flags = 1, p.sub = fn.ins[c].op == ir::CONST && ((V)fn.ins[c].k == TRUE_ || (V)fn.ins[c].k == FALSE_);
