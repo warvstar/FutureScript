@@ -90,6 +90,7 @@ test "errors name the problem instead of crashing" {
 import "std/math" as math
 import "std/rays" as rays
 import "std/mesh" as mesh
+import "std/lists" as lists
 gpu fn scale(x: num, k: num, add: num): num { return x * k + add }
 gpu fn spin(v: vec2f, a: num): vec2f {
   var c = math.cos(a)
@@ -789,6 +790,90 @@ test "meshlets: read and culled on the GPU as on the CPU, and traced as clusters
   expect agree >= 126 && hits > 60 && named
 }
 
+// Meshlets culled by a compute fn (std/mesh's cull) and drawn by drawIndirect: the frame the whole mesh draws
+type Shape = {positions: storage<list<num>>}
+type Tris = {indices: storage<list<u32>>}
+type Tinted = {position: vec4f, c: vec3f}
+gpu fn litAt(s: Shape, i: u32, clip: mat4x4f): Tinted {
+  var p = vec3f(s.positions[3 * i], s.positions[3 * i + 1], s.positions[3 * i + 2])
+  return {position: clip * vec4f(p, 1), c: p * 0.1 + vec3f(0.5)}
+}
+gpu vertex fn wholeVs(v: VertexIn, s: Shape, t: Tris, k: immediate<mesh.View>): Tinted { return litAt(s, t.indices[v.index], k.clip) }
+gpu vertex fn culledVs(v: VertexIn, m: mesh.Meshlets, d: mesh.Drawn, s: Shape, k: immediate<mesh.View>): Tinted {
+  return litAt(s, mesh.drawn(m, d, v.index).vertex, k.clip)
+}
+gpu fragment fn litFs(o: Tinted): vec4f { return vec4f(o.c, 1) }
+
+test "meshlets: culled on the GPU as on the CPU, drawn by drawIndirect as the whole mesh draws" {
+  // a sphere of radius 4 about (3, 0, 0), seen from (0, 0, 9): some of it out of view, half facing away
+  var pos = []
+  for r in 0..17 {
+    var th = math.pi * r / 16
+    for k in 0..24 {
+      var ph = 2 * math.pi * k / 24
+      for x in [3 + 4 * math.sin(th) * math.cos(ph), 4 * math.sin(th) * math.sin(ph), 4 * math.cos(th)] { pos.push(x) }
+    }
+  }
+  var idx = []
+  for r in 0..16 {
+    for k in 0..24 {
+      var a = r * 24 + k
+      var b = r * 24 + (k + 1) % 24
+      if r > 0 { for i in [a, a + 24, b] { idx.push(i) } }
+      if r < 15 { for i in [b, a + 24, b + 24] { idx.push(i) } }
+    }
+  }
+  var positions = f32s(pos)
+  var indices = u32s(idx)
+  var m = mesh.meshlets({positions: positions, indices: indices, maxTriangles: 32})
+  var n = m.triangleCount
+  var f = 1 / math.tan(math.pi / 6)
+  var a = 50 / (1 - 50)
+  var clip = mat4x4f(vec4f(f, 0, 0, 0), vec4f(0, f, 0, 0), vec4f(0, 0, a, -1), vec4f(0, 0, -9 * a + a, 9))
+  var view = {clip: clip, eye: vec3f(0, 0, 9), cones: 1}
+  var cpu = {draw: u32s([0, 1, 0, 0]), drawn: u32s(n)}
+  gpuDispatch(mesh.cull, {workgroups: int((m.count + 63) / 64), groups: {Meshlets: m, Culled: cpu}, immediates: view})
+  var kept = cpu.draw[0] / 3
+  expect kept > n / 3 && kept < n * 0.8 && cpu.draw[1] == 1
+  // the same meshlets on the GPU (in another order: each meshlet's place as its invocation gets there)
+  var mg = g.group({meshlets: g.storage(m.meshlets), vertices: g.storage(m.vertices), triangles: g.storage(m.triangles), bounds: g.storage(m.bounds)})
+  var draw = g.storage(u32s([0, 1, 0, 0]))
+  var drawn = g.zeros(4 * n)
+  var culling = g.compute({entry: mesh.cull, groups: [mg, g.group({draw: draw, drawn: drawn})]})
+  culling.immediates = view
+  g.run(culling, m.count)
+  var gd = draw.read(u32s(4))
+  var gl = drawn.read(u32s(n))
+  var mine = []
+  var theirs = []
+  for i in 0..kept { mine.push(cpu.drawn[i]) theirs.push(gl[i]) }
+  expect gd[0] == cpu.draw[0] && gd[1] == 1 && lists.sort(mine) == lists.sort(theirs)
+  // the whole mesh, and what the cull left: the same frame
+  var shape = g.group({positions: g.storage(positions)})
+  var whole = g.render({vertex: wholeVs, fragment: litFs, groups: [shape, g.group({indices: g.storage(indices)})], depth: true})
+  whole.immediates = view
+  g.frame(0).draw(whole, nil, 3 * n)
+  var px = g.pixels()
+  var culled = g.render({vertex: culledVs, fragment: litFs, groups: [mg, g.group({drawn: drawn}), shape], depth: true})
+  culled.immediates = view
+  g.frame(0).drawIndirect(culled, nil, draw, 0)
+  var cx = g.pixels()
+  var lit = 0
+  var same = true
+  for i in 0..64 * 64 {
+    if px[4 * i] > 0 { lit += 1 }
+    for c in 0..4 { if px[4 * i + c] != cx[4 * i + c] { same = false } }
+  }
+  expect same && lit > 1000
+  // and as the CPU draws what its cull left
+  var drawnCpu = gpuDraw({vertex: culledVs, fragment: litFs, count: cpu.draw[0], width: 64, height: 64, depth: true, immediates: view,
+                          groups: {Meshlets: m, Drawn: {drawn: cpu.drawn}, Shape: {positions: positions}}}).colors[0].levels[0]
+  var differ = 0
+  for i in 0..64 * 64 * 4 { if math.abs(cx[i] - drawnCpu[i]) > 1 { differ += 1 } }
+  expect differ <= 8
+  expect err(fn() { g.frame(0).drawIndirect(culled, nil, draw, 4) }).has("a draw's 4 words at 4 of 16 bytes")
+}
+
 // and a fragment fn's: a ray down from each pixel, shaded by what it hits
 type Sky = {position: vec4f}
 gpu vertex fn skyVs(v: VertexIn): Sky {
@@ -845,7 +930,7 @@ test "const parameters: a pipeline for each set of values, as the CPU runs them"
   expect err(fn() { g.compute({entry: fill}) }).has("fill takes const add, k")
   // a compile error says where in the gpu fns its line came from
   var e = err(fn() { g.compute({shader: "// mine\nfn gpu_test_idle() \{}\n", entry: idle}) })
-  expect e.has("gpu shader: ") && e.has(":1: ") && e.has("gpu_test.fut:240, in gpu fn idle)")
+  expect e.has("gpu shader: ") && e.has(":1: ") && e.has("gpu_test.fut:241, in gpu fn idle)")
   var w = wgsl(idle)
   expect w.lines.len() == w.wgsl.split("\n").len() - 1 && w.lines[w.lines.len() - 2] == nil  // (its wrapper's)
 }

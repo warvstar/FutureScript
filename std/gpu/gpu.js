@@ -17,7 +17,7 @@
 // browser's preferred one, a plain 8-bit (not sRGB) format as natively, so shaders' colors look the same.
 export const fut = {};  // filled in by the host (fut.js / browser.js): {memory: WebAssembly.Memory, screen}
 
-const VERTEX = 32, INDEX = 16, UNIFORM = 64, STORAGE = 128, COPY_SRC = 4, COPY_DST = 8, MAP_READ = 1;  // GPUBufferUsage
+const VERTEX = 32, INDEX = 16, UNIFORM = 64, STORAGE = 128, INDIRECT = 256, COPY_SRC = 4, COPY_DST = 8, MAP_READ = 1;  // GPUBufferUsage
 const RENDER_ATTACHMENT = 16, TEX_COPY_SRC = 1, TEX_COPY_DST = 2, TEXTURE_BINDING = 4;  // GPUTextureUsage
 
 // ---- errors
@@ -141,7 +141,8 @@ function target(c, w, h) {  // the texture frames are drawn into: headless, the 
   c.depth = c.dev.createTexture({ size: [w, h], format: "depth24plus", usage: RENDER_ATTACHMENT });  // pipelines made with depth test it
   c.depthView = c.depth.createView();
 }
-// one render pass of draws ([pipeline, bind, vertices, count]), submitted: into the frame, or t (fg_frameto's textures)
+// one render pass of draws ([pipeline, bind, vertices, count, its pipeline, immediates, args, argsAt]: args a buffer of
+// the count, instances, first vertex and instance), submitted: into the frame, or t (fg_frameto's textures)
 function pass(c, draws, load, t = null) {
   const slots = draws.filter((d) => d[4]?.immUniform).length;  // the immediates of those whose are a uniform: a slot each
   let slot = 0, ring = null;
@@ -155,13 +156,14 @@ function pass(c, draws, load, t = null) {
     colorAttachments: (t ? t.colors : [c.view]).map((view) => ({ view, loadOp: load, storeOp: "store", clearValue: t ? t.clear : c.clear })),
     depthStencilAttachment: { view: t ? t.depth : c.depthView, depthLoadOp: load, depthStoreOp: "store", depthClearValue: 1 },
   });
-  for (const [pipe, binds, vbuf, count, o, imm] of draws) {
+  for (const [pipe, binds, vbuf, count, o, imm, args, argsAt] of draws) {
     p.setPipeline(pipe);
     binds.forEach((b, i) => b && p.setBindGroup(i, b));
     if (o?.immUniform) p.setBindGroup(o.immGroup, c.immBind, [slot++ * IMM_UNIFORM]);
     else if (o?.imm) p.setImmediates(0, imm);
     if (vbuf) p.setVertexBuffer(0, vbuf);
-    p.draw(count);
+    if (args) p.drawIndirect(args, argsAt);
+    else p.draw(count);
   }
   p.end(), submit(c, enc);
 }
@@ -291,7 +293,7 @@ export async function fg_buffer(g, data, bytes, usage) {
   if (usage & 1) u |= VERTEX;
   if (usage & 2) u |= INDEX;
   if (usage & 4) u |= UNIFORM;
-  if (usage & 8) u |= STORAGE;
+  if (usage & 8) u |= STORAGE | INDIRECT;  // (a compute fn may write a draw's)
   const align = usage & 4 ? 16 : 4, size = Math.max(align, Math.ceil(bytes / align) * align);
   let b = null;
   const ok = await scoped(c, () => {
@@ -626,6 +628,18 @@ export function fg_draw(g, pipeline, binds, vbuf, count) {
   const imm = immFor(c, p, "fg_draw");
   if (p.imm && !imm) return;
   (c.batch ??= []).push([p.p, bs, v?.p, count, p, imm]);  // (sent by flush)
+}
+// as fg_draw, its vertex count, instances, first vertex and first instance (4 u32s) from args (a storage buffer) at argsAt
+export function fg_drawind(g, pipeline, binds, vbuf, args, argsAt) {
+  const c = ctx(g), p = c ? get(g, pipeline, RENDER) : null;
+  const bs = p ? handles(g, binds, BIND, "fg_drawind: group") : null, v = bs && vbuf ? get(g, vbuf, BUFFER) : null;
+  const a = bs && (!vbuf || v) ? get(g, args, BUFFER) : null;
+  if (!p || !bs || (vbuf && !v) || !a) return;
+  if (!c.frame && !c.onTex) return void fail("fg_drawind: no frame (call fg_frame first)");
+  if (argsAt < 0 || argsAt % 4 || argsAt + 16 > a.size) return void fail(`fg_drawind: a draw's 4 words at ${argsAt} of ${a.size} bytes`);
+  const imm = immFor(c, p, "fg_drawind");
+  if (p.imm && !imm) return;
+  (c.batch ??= []).push([p.p, bs, v?.p, 0, p, imm, a.p, argsAt]);
 }
 
 // a pipeline's immediates for a draw or dispatch: a copy of its bytes of fg_immediates's, or null (and why) if too few

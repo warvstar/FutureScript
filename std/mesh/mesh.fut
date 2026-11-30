@@ -47,6 +47,58 @@ pub gpu fn backfacing(m: Meshlets, i: u32, eye: vec3f): bool {
   return v.dot(axis) >= m.bounds[b + 7] * v.length() + m.bounds[b + 3]
 }
 
+// ---- culling and drawing them: a compute fn culls them, a drawIndirect draws those left ----
+//
+//   var draw = g.storage(u32s([0, 1, 0, 0]))       // a draw's words: its vertices, counted up, and 1 instance
+//   var drawn = g.zeros(4 * m.triangleCount)        // a word each triangle drawn
+//   var culling = g.compute({entry: mesh.cull, groups: [meshGroup, g.group({draw, drawn})]})
+//   each frame: draw.write(u32s([0, 1, 0, 0])), culling.immediates = {clip, eye, cones: 1}, g.run(culling, m.count),
+//   then frame.drawIndirect(pipe, nil, draw, 0), pipe's vertex fn finding each vertex by mesh.drawn(m, d, v.index)
+
+// what a cull sees, in the mesh's space: clip its object-to-clip matrix (projection * view * model), eye where it looks
+// from; cones 1 culls meshlets facing away, 0 only those outside the view
+pub type View = {clip: mat4x4f, eye: vec3f, cones: u32}
+// a cull's output: a draw's 4 words (its vertices counted up as meshlets pass), and the triangles drawn, a word each:
+// meshlet << 8 | its triangle there
+pub type Culled = {draw: storage<list<atomic<u32>>>, drawn: storage<list<u32>>}
+// the triangles drawn, as a vertex fn reads them
+pub type Drawn = {drawn: storage<list<u32>>}
+// a vertex drawn: its meshlet, its triangle there, and its vertex (the mesh's index)
+pub type Corner = {meshlet: u32, triangle: u32, vertex: u32}
+
+// whether a sphere (center xyz, radius w) is wholly outside plane p (p.xyz . x + p.w >= 0 inside)
+gpu fn beyond(p: vec4f, s: vec4f): bool { return p.xyz.dot(s.xyz) + p.w < -s.w * p.xyz.length() }
+// whether a sphere may be seen through clip (its planes, Gribb and Hartmann's, z from 0 to w as WebGPU's)
+pub gpu fn inView(clip: mat4x4f, s: vec4f): bool {
+  var r0 = vec4f(clip[0].x, clip[1].x, clip[2].x, clip[3].x)
+  var r1 = vec4f(clip[0].y, clip[1].y, clip[2].y, clip[3].y)
+  var r2 = vec4f(clip[0].z, clip[1].z, clip[2].z, clip[3].z)
+  var r3 = vec4f(clip[0].w, clip[1].w, clip[2].w, clip[3].w)
+  return !(beyond(r3 + r0, s) || beyond(r3 - r0, s) || beyond(r3 + r1, s) || beyond(r3 - r1, s) || beyond(r2, s) || beyond(r3 - r2, s))
+}
+// whether meshlet i may be seen: its sphere in view, and (cones 1) not facing away from the eye
+pub gpu fn visible(m: Meshlets, i: u32, v: View): bool {
+  if !inView(v.clip, sphere(m, i)) { return false }
+  return v.cones == 0 || !backfacing(m, i, v.eye)
+}
+// each meshlet (an invocation each) that may be seen: its triangles onto o.drawn, its vertices onto the draw's count
+pub gpu compute(64) fn cull(c: ComputeIn, m: Meshlets, o: Culled, v: immediate<View>) {
+  if c.x >= m.meshlets.len() / 4 { return }
+  var tc = m.meshlets[4 * c.x + 3]
+  if tc == 0 || !visible(m, c.x, v) { return }
+  var at = o.draw[0].add(3 * tc) / 3
+  for t in 0..tc {
+    if at + t < o.drawn.len() { o.drawn[at + t] = (c.x << 8) | t }
+  }
+}
+// vertex i (a vertex fn's index) of a draw of what cull left
+pub gpu fn drawn(m: Meshlets, d: Drawn, i: u32): Corner {
+  var e = d.drawn[i / 3]
+  var ml = e >> 8
+  var t = e & 255
+  return {meshlet: ml, triangle: t, vertex: corner(m, ml, t, i % 3)}
+}
+
 // ---- building them ----
 var LEAF = 8      // points in a leaf of a Near
 var BIG = 1e300
@@ -207,6 +259,9 @@ class Builder {
   var maxV
   var maxT
   var c          // each triangle's middle
+  var tn         // and its normal, of length 1 (0 for one of no area)
+  var cw         // how much a meshlet's normals' spread counts against nearness (0..1)
+  var radius     // how big a meshlet of maxT triangles is likely to be
   var near
   var adjFirst   // each vertex's triangles: adj from adjFirst[v] to adjFirst[v + 1]
   var adj
@@ -219,13 +274,17 @@ class Builder {
   var sx = 0
   var sy = 0
   var sz = 0
+  var nx = 0     // and its normals' sum
+  var ny = 0
+  var nz = 0
   var made = 0
   var meshlets = []
   var vertices = []
   var triangles = []
   var source = []
   var bounds = []
-  fn init(pos: f32s, idx: u32s, n: num, maxV: num, maxT: num) {
+  fn init(pos: f32s, idx: u32s, n: num, maxV: num, maxT: num, cw: num) {
+    self.cw = cw
     self.pos = pos
     self.idx = idx
     self.n = n
@@ -238,6 +297,31 @@ class Builder {
         self.c[3 * t + a] = (pos[3 * idx[3 * t] + a] + pos[3 * idx[3 * t + 1] + a] + pos[3 * idx[3 * t + 2] + a]) / 3
       }
     }
+    self.tn = f64s(3 * n)
+    var area = 0
+    for t in 0..n {
+      var a = 3 * idx[3 * t]
+      var b = 3 * idx[3 * t + 1]
+      var c = 3 * idx[3 * t + 2]
+      var e1x = pos[b] - pos[a]
+      var e1y = pos[b + 1] - pos[a + 1]
+      var e1z = pos[b + 2] - pos[a + 2]
+      var e2x = pos[c] - pos[a]
+      var e2y = pos[c + 1] - pos[a + 1]
+      var e2z = pos[c + 2] - pos[a + 2]
+      var x = e1y * e2z - e1z * e2y
+      var y = e1z * e2x - e1x * e2z
+      var z = e1x * e2y - e1y * e2x
+      var len = sqrt(x * x + y * y + z * z)
+      area += len / 2
+      if len > 0 {
+        self.tn[3 * t] = x / len
+        self.tn[3 * t + 1] = y / len
+        self.tn[3 * t + 2] = z / len
+      }
+    }
+    self.radius = n > 0 ? sqrt(area / n * maxT * 0.5) : 1
+    if !(self.radius > 0) { self.radius = 1 }
     self.near = Near(self.c, n)
     self.adjFirst = u32s(nv + 1)
     for j in 0..3 * n { self.adjFirst[idx[j] + 1] += 1 }
@@ -287,6 +371,9 @@ class Builder {
     self.sx += self.c[3 * t]
     self.sy += self.c[3 * t + 1]
     self.sz += self.c[3 * t + 2]
+    self.nx += self.tn[3 * t]
+    self.ny += self.tn[3 * t + 1]
+    self.nz += self.tn[3 * t + 2]
   }
   fn run() {
     var seed = 0
@@ -298,7 +385,12 @@ class Builder {
         var mx = self.sx / m
         var my = self.sy / m
         var mz = self.sz / m
-        // the best beside it: fewest new vertices, then nearest its middle; and the best of those that fit
+        var nl = sqrt(self.nx * self.nx + self.ny * self.ny + self.nz * self.nz)
+        var ax = nl > 0 ? self.nx / nl : 0
+        var ay = nl > 0 ? self.ny / nl : 0
+        var az = nl > 0 ? self.nz / nl : 0
+        // the best beside it: fewest new vertices, then nearest its middle, its normal nearest theirs (meshoptimizer's
+        // score: (1 + distance / radius * (1 - cw)) * (1 - cw * spread)); and the best of those that fit
         var best = -1
         var be = 4
         var bd = BIG
@@ -318,7 +410,9 @@ class Builder {
           var dx = self.c[3 * t] - mx
           var dy = self.c[3 * t + 1] - my
           var dz = self.c[3 * t + 2] - mz
-          var d = dx * dx + dy * dy + dz * dz
+          var spread = self.tn[3 * t] * ax + self.tn[3 * t + 1] * ay + self.tn[3 * t + 2] * az
+          var cone = 1 - spread * self.cw
+          var d = (1 + sqrt(dx * dx + dy * dy + dz * dz) / self.radius * (1 - self.cw)) * (cone < 0.001 ? 0.001 : cone)
           if e < be || (e == be && (d < bd || (d == bd && t < best))) { best = t be = e bd = d }
           if self.mt.len() < self.maxT && self.mv.len() + e <= self.maxV {
             if e < fe || (e == fe && (d < fd || (d == fd && t < fit))) { fit = t fe = e fd = d }
@@ -364,6 +458,9 @@ class Builder {
     self.sx = 0
     self.sy = 0
     self.sz = 0
+    self.nx = 0
+    self.ny = 0
+    self.nz = 0
     self.made += 1
   }
   // a sphere and a box holding its vertices, as f32s no smaller, and its normals' cone (cutoff 1, culling nothing, when
@@ -446,7 +543,8 @@ fn intOf(x, lo: num, hi: num, what: str): num {
 }
 
 // meshlets({positions: f32s (x, y, z each), indices: u32s (3 a triangle; left out: the positions' own order),
-// maxVertices: 64 (3..256), maxTriangles: 124 (1..256)}): the mesh's triangles in meshlets, {kind: "meshlets", count,
+// maxVertices: 64 (3..256), maxTriangles: 124 (1..256), coneWeight: 0.25 (0..1: how much tighter cones, for culling
+// meshlets facing away, count against smaller spheres)}): the mesh's triangles in meshlets, {kind: "meshlets", count,
 // triangleCount, meshlets, vertices, triangles, bounds, source, positions, maxVertices, maxTriangles, serial}; each
 // triangle in one, its winding kept; a gpu fn's Meshlets group on the CPU as it is
 pub fn meshlets(d): map {
@@ -466,7 +564,9 @@ pub fn meshlets(d): map {
   var maxV = intOf(d.maxVertices == nil ? 64 : d.maxVertices, 3, 256, "maxVertices")
   var maxT = intOf(d.maxTriangles == nil ? 124 : d.maxTriangles, 1, 256, "maxTriangles")
   var n = idx.len() / 3
-  var b = Builder(pos, idx, n, maxV, maxT)
+  var cw = d.coneWeight == nil ? 0.25 : d.coneWeight
+  if typeOf(cw) != "number" || !(cw >= 0 && cw <= 1) { throw "mesh.meshlets: coneWeight is a number from 0 to 1, got {cw}" }
+  var b = Builder(pos, idx, n, maxV, maxT, cw)
   serial += 1
   return {kind: "meshlets", count: b.made, triangleCount: n, meshlets: u32s(b.meshlets.len() < 1 ? [0, 0, 0, 0] : b.meshlets),
           vertices: u32s(b.vertices.len() < 1 ? [0] : b.vertices), triangles: u32s(b.triangles.len() < 1 ? [0] : b.triangles),

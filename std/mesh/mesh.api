@@ -1,11 +1,30 @@
-// The public interface of package mesh 0.1.0 (mesh.fut), written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of package mesh 0.2.0 (mesh.fut), written by `fut api`. `fut test` fails while it is out of date.
 
 // whether every triangle of meshlet i faces away from eye (its corners clockwise seen from there), by its cone: never
 // true of a meshlet whose normals spread past a half sphere
 pub gpu fn backfacing(m: Meshlets, i: u32, eye: vec3f): bool
 
+// a vertex drawn: its meshlet, its triangle there, and its vertex (the mesh's index)
+pub type Corner = {meshlet: u32, triangle: u32, vertex: u32}
+
 // corner k (0, 1, 2) of meshlet i's triangle t: its vertex, the mesh's index
 pub gpu fn corner(m: Meshlets, i: u32, t: u32, k: u32): u32
+
+// each meshlet (an invocation each) that may be seen: its triangles onto o.drawn, its vertices onto the draw's count
+pub gpu compute(64) fn cull(c: ComputeIn, m: Meshlets, o: Culled, v: immediate<View>)
+
+// a cull's output: a draw's 4 words (its vertices counted up as meshlets pass), and the triangles drawn, a word each:
+// meshlet << 8 | its triangle there
+pub type Culled = {draw: storage<list<atomic<u32>>>, drawn: storage<list<u32>>}
+
+// the triangles drawn, as a vertex fn reads them
+pub type Drawn = {drawn: storage<list<u32>>}
+
+// vertex i (a vertex fn's index) of a draw of what cull left
+pub gpu fn drawn(m: Meshlets, d: Drawn, i: u32): Corner
+
+// whether a sphere may be seen through clip (its planes, Gribb and Hartmann's, z from 0 to w as WebGPU's)
+pub gpu fn inView(clip: mat4x4f, s: vec4f): bool
 
 // a meshlet's place in the words
 pub type Meshlet = {vertexOffset: u32, triangleOffset: u32, vertexCount: u32, triangleCount: u32}
@@ -17,10 +36,18 @@ pub gpu fn meshlet(m: Meshlets, i: u32): Meshlet
 pub type Meshlets = {meshlets: storage<list<u32>>, vertices: storage<list<u32>>, triangles: storage<list<u32>>, bounds: storage<list<num>>}
 
 // meshlets({positions: f32s (x, y, z each), indices: u32s (3 a triangle; left out: the positions' own order),
-// maxVertices: 64 (3..256), maxTriangles: 124 (1..256)}): the mesh's triangles in meshlets, {kind: "meshlets", count,
+// maxVertices: 64 (3..256), maxTriangles: 124 (1..256), coneWeight: 0.25 (0..1: how much tighter cones, for culling
+// meshlets facing away, count against smaller spheres)}): the mesh's triangles in meshlets, {kind: "meshlets", count,
 // triangleCount, meshlets, vertices, triangles, bounds, source, positions, maxVertices, maxTriangles, serial}; each
 // triangle in one, its winding kept; a gpu fn's Meshlets group on the CPU as it is
 pub fn meshlets(d): map
 
 // meshlet i's sphere: its center (xyz) and radius (w)
 pub gpu fn sphere(m: Meshlets, i: u32): vec4f
+
+// what a cull sees, in the mesh's space: clip its object-to-clip matrix (projection * view * model), eye where it looks
+// from; cones 1 culls meshlets facing away, 0 only those outside the view
+pub type View = {clip: mat4x4f, eye: vec3f, cones: u32}
+
+// whether meshlet i may be seen: its sphere in view, and (cones 1) not facing away from the eye
+pub gpu fn visible(m: Meshlets, i: u32, v: View): bool

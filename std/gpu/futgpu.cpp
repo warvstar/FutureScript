@@ -329,7 +329,7 @@ static bool immFor(Ctx* c, const Obj* p, const char* what) {
   return true;
 }
 // one render pass, submitted: into the frame, or the textures fg_frameto chose (the first pass of either clears them)
-static bool pass(Ctx* c, WGPURenderPipeline pipe, const std::vector<WGPUBindGroup>& binds, WGPUBuffer vbuf, uint32_t count, const Obj* po = nullptr, WGPUResourceTable table = nullptr) {
+static bool pass(Ctx* c, WGPURenderPipeline pipe, const std::vector<WGPUBindGroup>& binds, WGPUBuffer vbuf, uint32_t count, const Obj* po = nullptr, WGPUResourceTable table = nullptr, WGPUBuffer args = nullptr, uint64_t argsAt = 0) {
   bool cleared = c->onTex ? c->texCleared : c->cleared;
   std::vector<WGPURenderPassColorAttachment> as;
   for (WGPUTextureView v : c->onTex ? c->texColors : std::vector<WGPUTextureView>{c->texView}) {
@@ -356,7 +356,8 @@ static bool pass(Ctx* c, WGPURenderPipeline pipe, const std::vector<WGPUBindGrou
       else wgpuRenderPassEncoderSetImmediates(p, 0, c->imm.data(), po->imm);
     }
     if (vbuf) wgpuRenderPassEncoderSetVertexBuffer(p, 0, vbuf, 0, WGPU_WHOLE_SIZE);
-    wgpuRenderPassEncoderDraw(p, count, 1, 0, 0);
+    if (args) wgpuRenderPassEncoderDrawIndirect(p, args, argsAt);  // (its count, instances, first vertex and instance)
+    else wgpuRenderPassEncoderDraw(p, count, 1, 0, 0);
   }
   wgpuRenderPassEncoderEnd(p), wgpuRenderPassEncoderRelease(p);
   return submit(c, enc);
@@ -592,7 +593,7 @@ API int64_t fg_buffer(int64_t g, const void* data, int64_t bytes, int usage) {
   if (usage & 1) d.usage |= WGPUBufferUsage_Vertex;
   if (usage & 2) d.usage |= WGPUBufferUsage_Index;
   if (usage & 4) d.usage |= WGPUBufferUsage_Uniform;
-  if (usage & 8) d.usage |= WGPUBufferUsage_Storage;
+  if (usage & 8) d.usage |= WGPUBufferUsage_Storage | WGPUBufferUsage_Indirect;  // (a compute fn may write a draw's)
   uint64_t align = usage & 4 ? 16 : 4;
   d.size = std::max<uint64_t>(align, ((uint64_t)bytes + align - 1) / align * align);
   d.mappedAtCreation = data && bytes > 0;
@@ -1175,7 +1176,15 @@ API int fg_frame(int64_t g, int rgb) {
 }
 
 // binds: as fg_dispatch's
+static void drawWith(int64_t g, int64_t pipeline, const char* binds, int64_t vbuf, int count, int64_t args, int64_t argsAt, const char* what);
 API void fg_draw(int64_t g, int64_t pipeline, const char* binds, int64_t vbuf, int count) {
+  drawWith(g, pipeline, binds, vbuf, count, 0, 0, "fg_draw");
+}
+// as fg_draw, its vertex count, instances, first vertex and first instance (4 u32s) from args (a storage buffer) at argsAt
+API void fg_drawind(int64_t g, int64_t pipeline, const char* binds, int64_t vbuf, int64_t args, int64_t argsAt) {
+  drawWith(g, pipeline, binds, vbuf, 0, args, argsAt, "fg_drawind");
+}
+static void drawWith(int64_t g, int64_t pipeline, const char* binds, int64_t vbuf, int count, int64_t args, int64_t argsAt, const char* what) {
   LOCK;
   Ctx* c = ctx(g);
   Obj* p = c ? get(g, pipeline, RENDER) : nullptr;
@@ -1184,18 +1193,22 @@ API void fg_draw(int64_t g, int64_t pipeline, const char* binds, int64_t vbuf, i
   WGPUResourceTable table = nullptr;  // "t<handle>": the resource table it reads
   if (size_t at = hs.find('t'); at != std::string::npos) {
     Obj* t = c ? get(g, strtoll(hs.c_str() + at + 1, nullptr, 10), TABLE) : nullptr;
-    if (!t) return (void)fail("fg_draw: table: " + err);
+    if (!t) return (void)fail(std::string(what) + ": table: " + err);
     table = (WGPUResourceTable)t->p, hs.resize(at);
   }
-  if (!p || !handles(g, hs.c_str(), BIND, bs, "fg_draw: group")) return;
+  if (!p || !handles(g, hs.c_str(), BIND, bs, (std::string(what) + ": group").c_str())) return;
   Obj* v = vbuf ? get(g, vbuf, BUF) : nullptr;
   if (vbuf && !v) return;
-  if (!c->frame && !c->onTex) return (void)fail("fg_draw: no frame (call fg_frame first)");
-  if (count < 0) return (void)fail("fg_draw: a negative vertex count");
+  Obj* a = args ? get(g, args, BUF) : nullptr;
+  if (args && !a) return;
+  if (a && (argsAt < 0 || argsAt % 4 || argsAt + 16 > (int64_t)a->size))
+    return (void)fail(std::string(what) + ": a draw's 4 words at " + std::to_string(argsAt) + " of " + std::to_string(a->size) + " bytes");
+  if (!c->frame && !c->onTex) return (void)fail(std::string(what) + ": no frame (call fg_frame first)");
+  if (count < 0) return (void)fail(std::string(what) + ": a negative vertex count");
   std::vector<WGPUBindGroup> groups;
   for (void* b : bs) groups.push_back((WGPUBindGroup)b);
-  if (!immFor(c, p, "fg_draw")) return;
-  if (scoped(c, [&] { return pass(c, (WGPURenderPipeline)p->p, groups, v ? (WGPUBuffer)v->p : nullptr, count, p, table); }))
+  if (!immFor(c, p, what)) return;
+  if (scoped(c, [&] { return pass(c, (WGPURenderPipeline)p->p, groups, v ? (WGPUBuffer)v->p : nullptr, count, p, table, a ? (WGPUBuffer)a->p : nullptr, (uint64_t)argsAt); }))
     (c->onTex ? c->texCleared : c->cleared) = true;
 }
 

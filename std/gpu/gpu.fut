@@ -52,6 +52,7 @@ extern gpu fn fg_dispatch(long, long, str, int, int, int)
 extern gpu fn fg_frame(long, int): int
 extern gpu fn fg_frameto(long, str, long, int): int
 extern gpu fn fg_draw(long, long, str, long, int)
+extern gpu fn fg_drawind(long, long, str, long, long, long)
 extern gpu fn fg_present(long)
 extern gpu fn fg_pixels(long, ptr): long
 extern gpu fn fg_release(long)
@@ -543,6 +544,17 @@ pub class Frame {
     setImmediates(p, "draw")
     fg_draw(self.g.h, v[0], p.bindsWith(v[1]), buf == nil ? 0 : buf.h, count)
     checked("gpu draw")
+    return self
+  }
+  // draw as many vertices (and instances) as args says, a storage buffer a compute fn may have written: 4 u32s from
+  // byte at, {vertices, instances, first vertex, first instance}, as WebGPU's drawIndirect reads them
+  fn drawIndirect(p: Pipeline, buf, args: Buffer, at: num): Frame {
+    self.latest("drawIndirect")
+    if self.g.recording && self.formats == "" { self.g.draws.push({error: "drawIndirect() isn't replayed (its count is the GPU's)"}) }
+    var v = p.on(self)
+    setImmediates(p, "drawIndirect")
+    fg_drawind(self.g.h, v[0], p.bindsWith(v[1]), buf == nil ? 0 : buf.h, args.h, at)
+    checked("gpu drawIndirect")
     return self
   }
 }

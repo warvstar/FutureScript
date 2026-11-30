@@ -188,3 +188,55 @@ test "meshlets: of triangles sharing nothing, gathered by where they are; of non
   expect err(fn() { mesh.meshlets({positions: f32s(9), maxVertices: 300}) }).has("maxVertices is a whole number from 3 to 256")
   expect err(fn() { mesh.meshlets({positions: f32s(9), maxTriangles: 0}) }).has("maxTriangles is a whole number from 1 to 256")
 }
+
+test "meshlets: culled by a compute fn on the CPU, only those wholly out of view or facing away" {
+  var b = ball(24, 32)  // (radius 5 about (1, 2, 3))
+  var m = mesh.meshlets({positions: b.positions, indices: b.indices, maxTriangles: 48})
+  var p = b.positions
+  var f = 1 / math.tan(math.pi / 6)
+  var a = 50 / (1 - 50)
+  // looking down -z from (0, 0, 12): the sphere's right side past the view's edge at x = 3.5 there (a narrower view)
+  var clip = mat4x4f(vec4f(2 * f, 0, 0, 0), vec4f(0, 2 * f, 0, 0), vec4f(0, 0, a, -1), vec4f(0, 0, -12 * a + a, 12))
+  for cones in [0, 1] {
+    var view = {clip: clip, eye: vec3f(0, 0, 12), cones: cones}
+    var o = {draw: u32s([0, 1, 0, 0]), drawn: u32s(m.triangleCount)}
+    gpuDispatch(mesh.cull, {workgroups: int((m.count + 63) / 64), groups: {Meshlets: m, Culled: o}, immediates: view})
+    var kept = u8s(m.count)
+    for i in 0..o.draw[0] / 3 { kept[o.drawn[i] >> 8] = 1 }
+    var ok = true
+    var out = 0
+    for i in 0..m.count {
+      var vo = m.meshlets[4 * i]
+      var to = m.meshlets[4 * i + 1]
+      // each triangle drawn once a meshlet is kept, in order
+      var mine = 0
+      for j in 0..o.draw[0] / 3 { if (o.drawn[j] >> 8) == i { if (o.drawn[j] & 255) != mine { ok = false } mine += 1 } }
+      if kept[i] == 1 { if mine != m.meshlets[4 * i + 3] { ok = false } continue }
+      out += 1
+      // culled: all its vertices outside one of the view's planes, or (cones) every triangle facing away
+      var outside = false
+      for k in 0..6 {
+        var all = true
+        for v in 0..m.meshlets[4 * i + 2] {
+          var q = 3 * m.vertices[vo + v]
+          var c = clip * vec4f(p[q], p[q + 1], p[q + 2], 1)
+          var d = [c.w + c.x, c.w - c.x, c.w + c.y, c.w - c.y, c.z, c.w - c.z][k]
+          if d >= 0 { all = false }
+        }
+        if all { outside = true }
+      }
+      var away = cones == 1
+      for t in 0..m.meshlets[4 * i + 3] {
+        var s = m.source[to + t]
+        var ia = 3 * b.indices[3 * s]
+        var ib = 3 * b.indices[3 * s + 1]
+        var ic = 3 * b.indices[3 * s + 2]
+        var e1 = vec3f(p[ib] - p[ia], p[ib + 1] - p[ia + 1], p[ib + 2] - p[ia + 2])
+        var e2 = vec3f(p[ic] - p[ia], p[ic + 1] - p[ia + 1], p[ic + 2] - p[ia + 2])
+        if e1.cross(e2).dot(vec3f(0, 0, 12) - vec3f(p[ia], p[ia + 1], p[ia + 2])) > 0 { away = false }
+      }
+      if !outside && !away { ok = false }
+    }
+    expect ok && out > (cones == 1 ? m.count / 3 : 1) && o.draw[1] == 1
+  }
+}

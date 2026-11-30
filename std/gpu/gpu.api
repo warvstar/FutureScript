@@ -1,4 +1,4 @@
-// The public interface of package gpu 0.4.0 (gpu.fut), written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of package gpu 0.5.0 (gpu.fut), written by `fut api`. `fut test` fails while it is out of date.
 
 pub class Buffer {
   var bytes = 0
@@ -24,6 +24,9 @@ pub class Frame {
   var targets = 1
   // draw count vertices from buf (nil: the vertex shader makes them from its vertex_index)
   fn draw(p: Pipeline, buf, count: num): Frame
+  // draw as many vertices (and instances) as args says, a storage buffer a compute fn may have written: 4 u32s from
+  // byte at, {vertices, instances, first vertex, first instance}, as WebGPU's drawIndirect reads them
+  fn drawIndirect(p: Pipeline, buf, args: Buffer, at: num): Frame
   fn latest(what: str)
   // fill the frame with f, a gpu fn (uv: vec2f, ...): vec4f run for each pixel: uv is (0, 0) at the top left and
   // (1, 1) at the bottom right, the result (r, g, b, a) from 0 to 1. f's other parameters get args. A frame's
