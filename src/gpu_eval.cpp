@@ -94,7 +94,7 @@ struct Run {
   std::vector<V> groups;  // the groups the call was given (each a map), which a group's word indexes
   std::vector<std::vector<int>> offsets;  // each fn's slots' words in its frame (and the frame's size last)
   enum Flow { NEXT, RET, BRK, CONT };
-  struct Frame { const Fn* fn; std::vector<W> w; const std::vector<int>* at; W* ret; };
+  struct Frame { const Fn* fn; W* w; const std::vector<int>* at; W* ret; };  // w: its slots' words (a gang's: a lane's)
   Frame* fr = nullptr;
   int depth = 0;
   bool discarded = false;  // a fragment's discard ran: nothing after it matters (a gpu fn changes nothing outside it)
@@ -227,7 +227,7 @@ struct Run {
     if (n.op != LIT && u.folds[x]) { *out = n.ty == BOOL ? (W)(fold(x) != 0) : B((float)fold(x)); return; }
     switch (n.op) {
       case LIT: *out = n.ty == BOOL || isInt(n.ty) ? (W)(int64_t)n.n : B(lit(n.n)); return;
-      case LOCAL: memcpy(out, fr->w.data() + (*fr->at)[n.a], 4 * words(n.ty)); return;
+      case LOCAL: memcpy(out, fr->w + (*fr->at)[n.a], 4 * words(n.ty)); return;
       case GVAR: {  // a gpu var that is a number (a table is read by INDEX)
         const Table& t = u.tables[n.a];
         *out = isInt(t.elem) ? (W)(int64_t)t.vals[0] : B(lit(t.vals[0]));
@@ -538,9 +538,12 @@ struct Run {
   }
   void method(const Node& n, W* out) {
     W a[4], b[4];
-    int vt = at(kid(n, 0)).ty, k = size(vt);
     eval(kid(n, 0), a);
     if (n.nk > 1) eval(kid(n, 1), b);
+    methodOn(n, a, b, out);
+  }
+  void methodOn(const Node& n, const W* a, const W* b, W* out) {  // its vector's words, and its argument's
+    int vt = at(kid(n, 0)).ty, k = size(vt);
     auto dot = [&](const W* x, const W* y) {
       float d = F(x[0]) * F(y[0]);
       for (int i = 1; i < k; i++) d = d + F(x[i]) * F(y[i]);
@@ -579,6 +582,11 @@ struct Run {
     if (op == T_OR) { *out = evalU(kid(n, 0)) || evalU(kid(n, 1)); return; }
     W a[16], b[16];
     eval(kid(n, 0), a), eval(kid(n, 1), b);
+    binaryOn(n, a, b, out);
+  }
+  void binaryOn(const Node& n, const W* a, const W* b, W* out) {  // its operands' words (not && or ||)
+    int op = n.a;
+    const Node &l = at(kid(n, 0)), &r = at(kid(n, 1));
     if (n.ty == BOOL) {  // a comparison
       bool lt, eq;
       bool ge, gt, le;
@@ -726,6 +734,19 @@ struct Run {
     eval(kid(n, 0), a);
     if (n.nk > 1) eval(kid(n, 1), b);
     if (n.nk > 2) eval(kid(n, 2), c);
+    mathOn(n, a, b, c, out);
+  }
+  // a math builtin (sqrt ... mix smoothstep clamp, min max abs sign of i32s), of its arguments' words
+  static bool isMath(int b) {
+    switch (b) {
+      case B_SQRT: case B_FLOOR: case B_TRUNC: case B_CEIL: case B_ABS: case B_SIGN: case B_FRACT: case B_ACOS: case B_ASIN:
+      case B_ATAN: case B_COS: case B_SIN: case B_TAN: case B_EXP: case B_LOG: case B_LOG2: case B_ATAN2: case B_POW:
+      case B_MIN: case B_MAX: case B_CLAMP: case B_MIX: case B_SMOOTHSTEP: return true;
+    }
+    return false;
+  }
+  void mathOn(const Node& n, const W* a, const W* b, const W* c, W* out) {
+    int k = words(n.ty);
     if (n.ty == I32) {  // abs min max clamp sign of i32s
       int32_t x = (int32_t)a[0], y = (int32_t)b[0], z = (int32_t)c[0];
       switch (n.a) {
@@ -1044,7 +1065,7 @@ struct Run {
       if (Flow f = exec(kid(b, i)); f != NEXT || discarded) return discarded ? RET : f;
     return NEXT;
   }
-  W* slot(int s) { return fr->w.data() + (*fr->at)[s]; }
+  W* slot(int s) { return fr->w + (*fr->at)[s]; }
   Flow exec(int x) {
     const Node& n = at(x);
     switch (n.op) {
@@ -1136,22 +1157,509 @@ struct Run {
     }
     return NEXT;
   }
-  void call(int f, const W* args, W* out) {
+  // fn f's slots' words in its frame, and the frame's size last
+  const std::vector<int>& offsetsOf(int f) {
     if (offsets.empty()) offsets.resize(u.fns.size());
     std::vector<int>& at = offsets[f];
-    const Fn& fn = u.fns[f];
     if (at.empty()) {
       int o = 0;
-      for (auto& s : fn.slots) at.push_back(o), o += words(s.ty);
+      for (auto& s : u.fns[f].slots) at.push_back(o), o += words(s.ty);
       at.push_back(o);
     }
-    Frame me{&fn, std::vector<W>(at.back()), &at, out};
-    int argWords = 0;
-    for (int t : fn.types) argWords += words(t);
-    memcpy(me.w.data(), args, 4 * argWords);
+    return at;
+  }
+  int argWords(int f) {
+    int n = 0;
+    for (int t : u.fns[f].types) n += words(t);
+    return n;
+  }
+  void call(int f, const W* args, W* out) {
+    const std::vector<int>& at = offsetsOf(f);
+    const Fn& fn = u.fns[f];
+    std::vector<W> mem(at.back());
+    Frame me{&fn, mem.data(), &at, out};
+    memcpy(me.w, args, 4 * argWords(f));
     Frame* outer = fr;
     fr = &me;
     block(fn.body);
+    fr = outer;
+  }
+};
+
+// ---- a gang: up to 64 invocations of a fn at once (SPMD, as a GPU's lanes), each node evaluated once for the lanes
+// live there (a mask), and in it lane by lane. A value in flight is its words lane by lane (word w of lane l at
+// w * L + l); a frame's slots are each lane's own (lane l's at l * size), as a Run's frame is, so what the gang doesn't
+// do itself Run does for one lane at a time, reading and setting that lane's slots: the same code, so the same bits.
+// Lanes run interleaved, node by node, so invocations that race (one reading what another sets) may see other values
+// than one after another would; a GPU's may too.
+struct Gang {
+  using M = uint64_t;
+  const Unit& u;
+  Run& r;  // its scalar runner: sizes, resources, and one lane's run of what the gang doesn't do itself
+  int L;
+  struct Frame {
+    const Fn* fn;
+    std::vector<W> w;  // each lane's slots
+    int size;
+    const std::vector<int>* at;
+    W* ret;            // the result's words, lane by lane
+    M returned = 0, brk = 0, cont = 0;  // lanes that returned; that broke out of (or continued) the innermost loop
+  };
+  Frame* fr = nullptr;
+  M discarded = 0;
+  Gang(const Unit& u, Run& r, int lanes) : u(u), r(r), L(lanes) {}
+
+  const Node& at(int x) { return u.nodes[x]; }
+  int kid(const Node& n, int i) { return u.kid(n, i); }
+  int words(int t) { return r.words(t); }
+  static int first(M m) { return std::countr_zero(m); }
+  template <class F> static void each(M m, F&& f) {
+    for (; m; m &= m - 1) f(first(m));
+  }
+  W* slotOf(int l, int s) { return fr->w.data() + (size_t)l * fr->size + (*fr->at)[s]; }
+  // run's frame for lane l (Run reads and sets its slots where they are)
+  struct LaneRun {
+    Gang& g;
+    Run::Frame f;
+    Run::Frame* outer;
+    LaneRun(Gang& g, int l) : g(g), f{g.fr->fn, g.fr->w.data() + (size_t)l * g.fr->size, g.fr->at, nullptr}, outer(g.r.fr) {
+      g.r.fr = &f, g.r.discarded = false;
+    }
+    ~LaneRun() {
+      g.r.fr = outer;
+    }
+  };
+  // x for lane l alone, by Run: its words into out (lane by lane)
+  void byLane(int x, int l, W* out) {
+    int k = words(at(x).ty);
+    W tmp[64];
+    std::vector<W> big(k > 64 ? k : 0);
+    W* w = k > 64 ? big.data() : tmp;
+    {
+      LaneRun lr(*this, l);
+      r.eval(x, w);
+      if (r.discarded) discarded |= M(1) << l;
+    }
+    for (int i = 0; i < k; i++) out[(size_t)i * L + l] = w[i];
+  }
+  void byLanes(int x, M m, W* out) { each(m, [&](int l) { byLane(x, l, out); }); }
+
+  // ---- expressions: x's value for the lanes in m, into out (lane by lane) ----
+  std::vector<W> value(int x, M m) {
+    std::vector<W> v((size_t)std::max(1, words(at(x).ty)) * L);
+    eval(x, m, v.data());
+    return v;
+  }
+  void eval(int x, M m, W* out) {
+    if (!m) return;
+    calc(x, m, out);
+    int t = at(x).ty;
+    if (isHalf(t))
+      for (int i = 0, k = words(t); i < k; i++) each(m, [&](int l) { out[(size_t)i * L + l] = roundHalf(out[(size_t)i * L + l]); });
+  }
+  // k words of src's lanes in m into dst (each word's L lanes apart): never the others, which another branch may have set
+  void copy(M m, W* dst, const W* src, int k) {
+    if (m == (L == 64 ? ~M(0) : (M(1) << L) - 1)) { memcpy(dst, src, 4 * (size_t)k * L); return; }
+    for (int i = 0; i < k; i++) each(m, [&](int l) { dst[(size_t)i * L + l] = src[(size_t)i * L + l]; });
+  }
+  void broadcast(M m, const W* w, int k, W* out) {
+    for (int i = 0; i < k; i++) each(m, [&](int l) { out[(size_t)i * L + l] = w[i]; });
+  }
+  void calc(int x, M m, W* out) {
+    const Node& n = at(x);
+    if (n.op != LIT && u.folds[x]) {
+      W w = n.ty == BOOL ? (W)(r.fold(x) != 0) : B((float)r.fold(x));
+      return broadcast(m, &w, 1, out);
+    }
+    int k = words(n.ty);
+    switch (n.op) {
+      case LIT: {
+        W w = n.ty == BOOL || isInt(n.ty) ? (W)(int64_t)n.n : B(lit(n.n));
+        return broadcast(m, &w, 1, out);
+      }
+      case GVAR: {
+        const Table& t = u.tables[n.a];
+        W w = isInt(t.elem) ? (W)(int64_t)t.vals[0] : B(lit(t.vals[0]));
+        return broadcast(m, &w, 1, out);
+      }
+      case LOCAL:
+        each(m, [&](int l) {
+          const W* s = slotOf(l, n.a);
+          for (int i = 0; i < k; i++) out[(size_t)i * L + l] = s[i];
+        });
+        return;
+      case FIELD: {
+        const Node& b = at(kid(n, 0));
+        if (isGroup(b.ty)) return byLanes(x, m, out);
+        std::vector<W> s = value(kid(n, 0), m);
+        int o = r.fieldAt(b.ty - STRUCT, n.a);
+        copy(m, out, s.data() + (size_t)o * L, k);
+        return;
+      }
+      case SWIZZLE: {
+        std::vector<W> v = value(kid(n, 0), m);
+        for (size_t i = 0; i < n.s.size(); i++) {
+          const char* c = strchr("xyzw", n.s[i]);
+          int from = c ? int(c - "xyzw") : int(strchr("rgba", n.s[i]) - "rgba");
+          copy(m, out + i * L, v.data() + (size_t)from * L, 1);
+        }
+        return;
+      }
+      case NEG: {
+        eval(kid(n, 0), m, out);
+        for (int i = 0; i < k; i++) {
+          W* o = out + (size_t)i * L;
+          if (n.ty == I32) each(m, [&](int l) { o[l] = 0u - o[l]; });
+          else each(m, [&](int l) { o[l] = B(-F(o[l])); });
+        }
+        return;
+      }
+      case NOT:
+        eval(kid(n, 0), m, out);
+        each(m, [&](int l) { out[l] = !out[l]; });
+        return;
+      case BIN: return binary(n, m, out);
+      case SELECT: {
+        std::vector<W> c = value(kid(n, 0), m);
+        M yes = 0;
+        each(m, [&](int l) { if (c[l]) yes |= M(1) << l; });
+        eval(kid(n, 1), m & yes, out);
+        eval(kid(n, 2), m & ~yes, out);
+        return;
+      }
+      case CONV: {
+        eval(kid(n, 0), m, out);
+        int from = at(kid(n, 0)).ty;
+        bool fromFloat = from == F32 || from == F16;
+        each(m, [&](int l) {
+          W w = out[l];
+          if (n.ty == F32 || n.ty == F16) out[l] = fromFloat ? w : B(from == I32 ? (float)(int32_t)w : (float)w);
+          else if (fromFloat) out[l] = n.ty == U32 ? toU32(F(w)) : toI32(F(w));
+        });
+        return;
+      }
+      case CALL: {
+        const Fn& f = u.fns[n.a];
+        int aw = r.argWords(n.a);
+        std::vector<W> args((size_t)std::max(1, aw) * L);
+        for (int i = 0, o = 0; i < n.nk; i++) eval(kid(n, i), m, args.data() + (size_t)o * L), o += words(f.types[i]);
+        return call(n.a, args.data(), m, out);
+      }
+      case BUILTIN: return builtin(n, x, m, out);
+      case METHOD: {
+        std::vector<W> a = value(kid(n, 0), m), b = n.nk > 1 ? value(kid(n, 1), m) : std::vector<W>();
+        int ka = words(at(kid(n, 0)).ty), kb = n.nk > 1 ? words(at(kid(n, 1)).ty) : 0;
+        each(m, [&](int l) {
+          W la[4], lb[4], lo[4];
+          for (int i = 0; i < ka; i++) la[i] = a[(size_t)i * L + l];
+          for (int i = 0; i < kb; i++) lb[i] = b[(size_t)i * L + l];
+          r.methodOn(n, la, lb, lo);
+          for (int i = 0; i < k; i++) out[(size_t)i * L + l] = lo[i];
+        });
+        return;
+      }
+      case INDEX: return index(n, x, m, out);
+      case ARRAY_: {
+        if (!n.nk) {
+          for (int i = 0; i < k; i++) each(m, [&](int l) { out[(size_t)i * L + l] = 0; });
+          return;
+        }
+        int e = words(u.arrays[n.ty - ARRAY].elem);
+        for (int i = 0; i < n.nk; i++) eval(kid(n, i), m, out + (size_t)i * e * L);
+        return;
+      }
+      case STRUCT_: {
+        int o = 0;
+        for (int i = 0; i < n.nk; i++) eval(kid(n, i), m, out + (size_t)o * L), o += words(u.structs[n.a].fields[i].second);
+        return;
+      }
+    }
+    byLanes(x, m, out);
+  }
+  void binary(const Node& n, M m, W* out) {
+    int op = n.a;
+    int lt = at(kid(n, 0)).ty, rt = at(kid(n, 1)).ty;
+    if (op == T_AND || op == T_OR) {  // the right only where the left doesn't decide
+      eval(kid(n, 0), m, out);
+      M more = 0;
+      each(m, [&](int l) { out[l] = out[l] != 0; if ((op == T_AND) == (out[l] != 0)) more |= M(1) << l; });
+      std::vector<W> b = value(kid(n, 1), m & more);
+      each(m & more, [&](int l) { out[l] = b[l] != 0; });
+      return;
+    }
+    std::vector<W> a = value(kid(n, 0), m), b = value(kid(n, 1), m);
+    int k = words(n.ty), ka = words(lt), kb = words(rt);
+    if ((n.ty == F32 || isVec(n.ty)) && !isHalf(n.ty) && !isMat(lt) && !isMat(rt) && (lt == F32 || isVec(lt)) && (rt == F32 || isVec(rt))) {
+      for (int i = 0; i < k; i++) {
+        const W* x = a.data() + (size_t)(ka == 1 ? 0 : i) * L;
+        const W* y = b.data() + (size_t)(kb == 1 ? 0 : i) * L;
+        W* o = out + (size_t)i * L;
+        switch (op) {  // (the same f32 operations as Run::arith)
+          case '+': each(m, [&](int l) { o[l] = B(F(x[l]) + F(y[l])); }); break;
+          case '-': each(m, [&](int l) { o[l] = B(F(x[l]) - F(y[l])); }); break;
+          case '*': each(m, [&](int l) { o[l] = B(F(x[l]) * F(y[l])); }); break;
+          case '/': each(m, [&](int l) { o[l] = B(F(x[l]) / F(y[l])); }); break;
+          default: each(m, [&](int l) { o[l] = B(Run::arith(op, n.b, F(x[l]), F(y[l]))); });
+        }
+      }
+      return;
+    }
+    if (n.ty == BOOL && lt == F32) {
+      each(m, [&](int l) {
+        float x = F(a[l]), y = F(b[l]);
+        out[l] = op == T_EQ ? x == y : op == T_NE ? x != y : op == '<' ? x < y : op == T_LE ? x <= y : op == '>' ? x > y : x >= y;
+      });
+      return;
+    }
+    each(m, [&](int l) {
+      W la[16], lb[16], lo[16];
+      for (int i = 0; i < ka; i++) la[i] = a[(size_t)i * L + l];
+      for (int i = 0; i < kb; i++) lb[i] = b[(size_t)i * L + l];
+      r.binaryOn(n, la, lb, lo);
+      for (int i = 0; i < k; i++) out[(size_t)i * L + l] = lo[i];
+    });
+  }
+  void builtin(const Node& n, int x, M m, W* out) {
+    int k = words(n.ty);
+    if (n.a == B_VEC || n.a == B_MAT) {
+      int o = 0;
+      for (int i = 0; i < n.nk; i++) eval(kid(n, i), m, out + (size_t)o * L), o += words(at(kid(n, i)).ty);
+      for (; o < k; o++) copy(m, out + (size_t)o * L, out, 1);
+      return;
+    }
+    if (Run::isMath(n.a)) {
+      std::vector<W> a = value(kid(n, 0), m), b = n.nk > 1 ? value(kid(n, 1), m) : std::vector<W>(),
+                     c = n.nk > 2 ? value(kid(n, 2), m) : std::vector<W>();
+      int ka = words(at(kid(n, 0)).ty), kb = n.nk > 1 ? words(at(kid(n, 1)).ty) : 0, kc = n.nk > 2 ? words(at(kid(n, 2)).ty) : 0;
+      each(m, [&](int l) {
+        W la[4], lb[4], lc[4], lo[4];
+        for (int i = 0; i < ka; i++) la[i] = a[(size_t)i * L + l];
+        for (int i = 0; i < kb; i++) lb[i] = b[(size_t)i * L + l];
+        for (int i = 0; i < kc; i++) lc[i] = c[(size_t)i * L + l];
+        r.mathOn(n, la, lb, lc, lo);
+        for (int i = 0; i < k; i++) out[(size_t)i * L + l] = lo[i];
+      });
+      return;
+    }
+    if (n.a == B_FROM_BITS || n.a == B_BITS) return eval(kid(n, 0), m, out);
+    if (n.a == B_COUNT_ONES || n.a == B_LEADING_ZEROS) {
+      eval(kid(n, 0), m, out);
+      each(m, [&](int l) { out[l] = n.a == B_COUNT_ONES ? (W)std::popcount(out[l]) : (W)std::countl_zero(out[l]); });
+      return;
+    }
+    if (n.a == B_UNPACK) {
+      std::vector<W> a = value(kid(n, 0), m);
+      each(m, [&](int l) { for (int i = 0; i < 4; i++) out[(size_t)i * L + l] = B((float)((a[l] >> (8 * i)) & 255) / 255.0f); });
+      return;
+    }
+    byLanes(x, m, out);  // a storage list's length, a texture's, an atomic's: one lane at a time
+  }
+  void index(const Node& n, int x, M m, W* out) {
+    const Node& b = at(kid(n, 0));
+    int k = words(n.ty);
+    if (b.ty == TABLE) return byLanes(x, m, out);
+    if (r.groupList(b)) return storageRead(n, x, m, out);
+    if (isArray(b.ty) && b.op == LOCAL) {  // a local list's element, in each lane's slots
+      const Array& a = u.arrays[b.ty - ARRAY];
+      std::vector<W> i = value(kid(n, 1), m);
+      int e = words(a.elem);
+      each(m, [&](int l) {
+        if (i[l] >= a.n) { LaneRun lr(*this, l); r.fail(n, "index %ld of a list of %ld", (long)i[l], (long)a.n); }
+        const W* s = slotOf(l, b.a) + (size_t)i[l] * e;
+        for (int w = 0; w < k; w++) out[(size_t)w * L + l] = s[w];
+      });
+      return;
+    }
+    if (isArray(b.ty)) return byLanes(x, m, out);
+    std::vector<W> v = value(kid(n, 0), m), i = value(kid(n, 1), m);
+    int sz = size(b.ty);
+    each(m, [&](int l) {
+      if (i[l] >= (W)sz) { LaneRun lr(*this, l); r.fail(n, isMat(b.ty) ? "index %ld of a matrix of %ld columns" : "index %ld of a vector of %ld", (long)i[l], (long)sz); }
+      int from = isMat(b.ty) ? (int)i[l] * sz : (int)i[l];
+      for (int w = 0; w < k; w++) out[(size_t)w * L + l] = v[(size_t)(from + w) * L + l];
+    });
+  }
+  // a group's storage list's element, lane by lane: the list found once where the lanes' group is one (as it is but
+  // for a group passed on differently), its bytes read where they are
+  void storageRead(const Node& n, int x, M m, W* out) {
+    const Node& b = at(kid(n, 0));
+    std::vector<W> g = value(kid(b, 0), m);
+    int l0 = first(m);
+    bool one = true;
+    each(m, [&](int l) { one = one && g[l] == g[l0]; });
+    if (!one) return byLanes(x, m, out);
+    V v;
+    {
+      LaneRun lr(*this, l0);
+      v = r.resource(b);
+    }
+    uint8_t* p;
+    size_t bytes;
+    if (!r.packed(b, v, p, bytes)) return byLanes(x, m, out);
+    W len = (W)(bytes / r.strideB(n.ty));
+    int st = r.strideB(n.ty), k = words(n.ty);
+    std::vector<W> i = value(kid(n, 1), m);
+    bool plain = !isHalf(n.ty) && r.sizeB(n.ty) == 4 * k && !isStruct(n.ty) && !isMat(n.ty) && !isArray(n.ty) && (k == 1 || isVec(n.ty));
+    each(m, [&](int l) {
+      if (i[l] >= len) { LaneRun lr(*this, l); r.fail(n, "index %ld of a storage list of %ld", (long)i[l], (long)len); }
+      uint8_t* e = p + (size_t)i[l] * st;
+      if (plain) {
+        for (int w = 0; w < k; w++) memcpy(&out[(size_t)w * L + l], e + 4 * w, 4);
+        return;
+      }
+      W lo[64];
+      std::vector<W> big(k > 64 ? k : 0);
+      W* wv = k > 64 ? big.data() : lo;
+      r.bytes(n.ty, e, wv, true);
+      for (int w = 0; w < k; w++) out[(size_t)w * L + l] = wv[w];
+    });
+  }
+
+  // ---- statements, for the lanes in m ----
+  M live(M m) { return m & ~fr->returned & ~fr->brk & ~fr->cont & ~discarded; }
+  void block(int x, M m) {
+    const Node& b = at(x);
+    for (int i = 0; i < b.nk; i++) {
+      M now = live(m);
+      if (!now) return;
+      exec(kid(b, i), now);
+    }
+  }
+  void exec(int x, M m) {
+    const Node& n = at(x);
+    switch (n.op) {
+      case VAR: {
+        int k = words(n.ty);
+        std::vector<W> v = value(kid(n, 0), m);
+        each(m, [&](int l) { W* s = slotOf(l, n.a); for (int i = 0; i < k; i++) s[i] = v[(size_t)i * L + l]; });
+        return;
+      }
+      case CALL: case BUILTIN: {  // its result unused
+        std::vector<W> v((size_t)std::max(2, words(n.ty)) * L);
+        eval(x, m, v.data());
+        return;
+      }
+      case ASSIGN: return assign(n, m);
+      case IF: {
+        int conds = (n.nk - n.b) / 2;
+        M rest = m;
+        for (int i = 0; i < conds && rest; i++) {
+          std::vector<W> c = value(kid(n, 2 * i), rest);
+          M yes = 0;
+          each(rest, [&](int l) { if (c[l]) yes |= M(1) << l; });
+          if (yes) block(kid(n, 2 * i + 1), yes);
+          rest &= ~yes;
+        }
+        if (n.b && rest) block(kid(n, n.nk - 1), rest);
+        return;
+      }
+      case WHILE: case FOR: return loop(n, m);
+      case RETURN: {
+        if (n.nk) eval(kid(n, 0), m, fr->ret);
+        fr->returned |= m;
+        return;
+      }
+      case BREAK: fr->brk |= m; return;
+      case CONTINUE: fr->cont |= m; return;
+      case DISCARD: discarded |= m; return;
+      case SWITCH: {
+        std::vector<W> v = value(kid(n, 0), m);
+        M rest = m;
+        int otherwise = -1;
+        for (int i = 1; i < n.nk; i++) {
+          const Node& arm = at(kid(n, i));
+          if (arm.b < 0) { otherwise = kid(arm, 0); continue; }
+          M hit = 0;
+          each(rest, [&](int l) {
+            for (int j = 0; j < arm.b; j++)
+              if ((W)(int64_t)u.vals[arm.a + j] == v[l]) { hit |= M(1) << l; break; }
+          });
+          if (hit) block(kid(arm, 0), hit);
+          rest &= ~hit;
+        }
+        if (otherwise >= 0 && rest) block(otherwise, rest);
+        return;
+      }
+    }
+  }
+  void loop(const Node& n, M m) {
+    M outerBrk = fr->brk, outerCont = fr->cont;
+    fr->brk = fr->cont = 0;
+    bool isFor = n.op == FOR;
+    std::vector<W> end;
+    if (isFor) {
+      end = value(kid(n, 1), m);
+      std::vector<W> from = value(kid(n, 0), m);
+      each(m, [&](int l) { *slotOf(l, n.a) = B(F(from[l])); });
+    }
+    for (;;) {
+      M on = m & ~fr->returned & ~fr->brk & ~discarded;
+      if (!on) break;
+      M go = 0;
+      if (isFor) each(on, [&](int l) { if (F(*slotOf(l, n.a)) < F(end[l])) go |= M(1) << l; });
+      else {
+        std::vector<W> c = value(kid(n, 0), on);
+        each(on, [&](int l) { if (c[l]) go |= M(1) << l; });
+      }
+      m = go;  // (lanes whose condition failed are done with it)
+      if (!go) break;
+      block(kid(n, isFor ? 2 : 1), go);
+      fr->cont = 0;
+      if (isFor) each(go & ~fr->brk & ~fr->returned & ~discarded, [&](int l) { W* i = slotOf(l, n.a); *i = B(F(*i) + 1.0f); });
+    }
+    fr->brk = outerBrk, fr->cont = outerCont;
+  }
+  void assign(const Node& n, M m) {
+    const Node& t = at(kid(n, 0));
+    int k = words(t.ty);
+    std::vector<W> v = value(kid(n, 1), m);
+    if (r.stored(kid(n, 0))) {  // a resource's part: Run sets it, a lane at a time (its places found in its slots)
+      std::vector<W> w(std::max(1, k));
+      each(m, [&](int l) {
+        for (int i = 0; i < k; i++) w[i] = v[(size_t)i * L + l];
+        LaneRun lr(*this, l);
+        r.store(kid(n, 0), w.data());
+      });
+      return;
+    }
+    if (t.op == LOCAL) {
+      each(m, [&](int l) { W* s = slotOf(l, t.a); for (int i = 0; i < k; i++) s[i] = v[(size_t)i * L + l]; });
+      return;
+    }
+    const Node& b = at(kid(t, 0));  // the local vector, or list
+    if (isArray(b.ty)) {
+      const Array& a = u.arrays[b.ty - ARRAY];
+      std::vector<W> i = value(kid(t, 1), m);
+      each(m, [&](int l) {
+        if (i[l] >= a.n) { LaneRun lr(*this, l); r.fail(t, "index %ld of a list of %ld", (long)i[l], (long)a.n); }
+        W* s = slotOf(l, b.a) + (size_t)i[l] * words(a.elem);
+        for (int w = 0; w < k; w++) s[w] = v[(size_t)w * L + l];
+      });
+      return;
+    }
+    std::vector<W> i;
+    if (t.op != SWIZZLE) i = value(kid(t, 1), m);
+    each(m, [&](int l) {
+      W c;
+      if (t.op == SWIZZLE) c = W(strchr("xyzw", t.s[0]) - "xyzw");
+      else {
+        c = i[l];
+        if (c >= (W)size(b.ty)) { LaneRun lr(*this, l); r.fail(t, "index %ld of a vector of %ld", (long)c, (long)size(b.ty)); }
+      }
+      slotOf(l, b.a)[c] = v[l];
+    });
+  }
+  // fn f for the lanes in m: its arguments' words lane by lane, and its result's into out
+  void call(int f, const W* args, M m, W* out) {
+    const std::vector<int>& at = r.offsetsOf(f);
+    Frame me;
+    me.fn = &u.fns[f], me.size = at.back(), me.at = &at, me.ret = out;
+    me.w.assign((size_t)me.size * L, 0);
+    int aw = r.argWords(f);
+    each(m, [&](int l) { W* s = me.w.data() + (size_t)l * me.size; for (int i = 0; i < aw; i++) s[i] = args[(size_t)i * L + l]; });
+    Frame* outer = fr;
+    fr = &me;
+    block(u.fns[f].body, m);
     fr = outer;
   }
 };
@@ -1442,6 +1950,7 @@ V n_gpuDraw(V o) {
     return num(v);
   };
   auto flag = [&](const char* k) { return opt(o, k) == TRUE_; };
+  int lanes = (int)whole("lanes", 64, 1, 64);  // how many vertices (or fragments) run at once, as a gang
   // what it draws into: a new picture (width, height, targets: formats, clear: 0xRRGGBB), or into: an earlier one's
   int W_ = 0, H_ = 0;
   std::vector<Target> targets;
@@ -1679,17 +2188,41 @@ V n_gpuDraw(V o) {
 
   // ---- each instance's vertices, then its triangles
   std::vector<Vert> vx(count);
+  // a gang's lanes' arguments (each lane's words, in), run at once, and each lane's result (out) back
+  auto gang = [&](const Unit& gu, Run& r, std::vector<std::vector<W>>& ins, std::vector<std::vector<W>>& outs, Gang::M& discarded) {
+    int n = (int)ins.size(), last = (int)gu.fns.size() - 1, aw = r.argWords(last), k = std::max(1, r.words(gu.fns[last].result));
+    std::vector<W> args((size_t)std::max(1, aw) * n), out((size_t)k * n);
+    for (int l = 0; l < n; l++) for (int i = 0; i < aw; i++) args[(size_t)i * n + l] = ins[l][i];
+    Gang g(gu, r, n);
+    g.call(last, args.data(), n == 64 ? ~Gang::M(0) : (Gang::M(1) << n) - 1, out.data());
+    outs.resize(n);
+    for (int l = 0; l < n; l++) {
+      outs[l].resize(k);
+      for (int i = 0; i < k; i++) outs[l][i] = out[(size_t)i * n + l];
+    }
+    discarded = g.discarded;
+  };
   for (int inst = 0; inst < instances; inst++) {
-    for (int i = 0; i < count; i++) {
-      Run r{vu};
-      r.groups = vr.groups;
-      std::vector<W> in = vin;
-      if (vertexIn >= 0) in[vat[vertexIn]] = (W)i, in[vat[vertexIn] + 1] = (W)inst;
-      if (packedVerts) memcpy(in.data() + vat[vertexOf], bufLive(verts)->p + (size_t)i * vertexWords * 4, 4 * vertexWords);
-      else if (vertexOf >= 0) wordsOf(vu, r, as<List>(verts)->v()[i], vf.types[vertexOf], in.data() + vat[vertexOf], "vertices[" + std::to_string(i) + "]");
-      vx[i].w.assign(std::max(1, words), 0);
-      r.call((int)vu.fns.size() - 1, in.data(), vx[i].w.data());
-      for (int k = 0; k < 4; k++) vx[i].clip[k] = F(vx[i].w[posAt + k]);
+    Run vrun{vu};
+    vrun.groups = vr.groups;
+    for (int first = 0; first < count; first += lanes) {
+      int n = std::min(lanes, count - first);
+      std::vector<std::vector<W>> ins(n, vin), outs;
+      for (int l = 0; l < n; l++) {
+        int i = first + l;
+        std::vector<W>& in = ins[l];
+        if (vertexIn >= 0) in[vat[vertexIn]] = (W)i, in[vat[vertexIn] + 1] = (W)inst;
+        if (packedVerts) memcpy(in.data() + vat[vertexOf], bufLive(verts)->p + (size_t)i * vertexWords * 4, 4 * vertexWords);
+        else if (vertexOf >= 0) wordsOf(vu, vrun, as<List>(verts)->v()[i], vf.types[vertexOf], in.data() + vat[vertexOf], "vertices[" + std::to_string(i) + "]");
+      }
+      Gang::M none;
+      gang(vu, vrun, ins, outs, none);
+      for (int l = 0; l < n; l++) {
+        Vert& v = vx[first + l];
+        v.w = outs[l];
+        v.w.resize(std::max(1, words));
+        for (int k = 0; k < 4; k++) v.clip[k] = F(v.w[posAt + k]);
+      }
     }
     int tris = strip ? std::max(0, count - 2) : count / 3;
     for (int t = 0; t < tris; t++) {
@@ -1772,6 +2305,20 @@ V n_gpuDraw(V o) {
           long long px = (long long)x * 256 + 128, py = (long long)y * 256 + 128;
           return in(o0, o1, px, py) && in(o1, o2, px, py) && in(o2, o0, px, py);
         };
+        // its fragments in gangs (but in quads, where they take derivatives), each written once its gang has run, in
+        // the order one at a time would: the pixels are the triangle's own, so only their order of setting storage differs
+        Run frun{fu};
+        frun.groups = fr0.groups;
+        std::vector<std::vector<W>> ins, outs;
+        std::vector<int> pxs, pys;
+        std::vector<float> pzs;
+        auto flush = [&] {
+          if (ins.empty()) return;
+          Gang::M gone = 0;
+          gang(fu, frun, ins, outs, gone);
+          for (size_t l = 0; l < ins.size(); l++) if (!(gone >> l & 1)) write(pxs[l], pys[l], pzs[l], outs[l].data());
+          ins.clear(), pxs.clear(), pys.clear(), pzs.clear();
+        };
         for (int qy = y0 & ~1; qy <= y1; qy += 2)
           for (int qx = x0 & ~1; qx <= x1; qx += 2) {
             std::array<Lane, 4> ls;
@@ -1788,13 +2335,11 @@ V n_gpuDraw(V o) {
             for (int l = 0; l < 4; l++) {
               if (!ls[l].live) continue;
               lane(qx + (l & 1), qy + (l >> 1), ls[l], zs[l]);
-              Run r{fu};
-              r.groups = ls[l].groups;
-              ls[l].out.assign(std::max(1, r.words(ff.result)), 0);
-              r.call((int)fu.fns.size() - 1, ls[l].in.data(), ls[l].out.data());
-              if (!r.discarded) write(qx + (l & 1), qy + (l >> 1), zs[l], ls[l].out.data());
+              ins.push_back(std::move(ls[l].in)), pxs.push_back(qx + (l & 1)), pys.push_back(qy + (l >> 1)), pzs.push_back(zs[l]);
+              if ((int)ins.size() == lanes) flush();
             }
           }
+        flush();
       }
     }
   }
@@ -1887,6 +2432,43 @@ V n_gpuDispatch(V f, V o) {
 
   bool meets = std::any_of(u.nodes.begin(), u.nodes.end(), [](const Node& n) { return isSync(n); });
   uint32_t sx = fn.size[0], sy = fn.size[1], size = sx * sy * fn.size[2];
+  V lv = opt(o, "lanes");
+  uint32_t gang = lv == NIL ? 64 : whole(lv, 1, 64, "lanes");
+  if (!meets && gang > 1) {  // in gangs of invocations (across workgroups, but for one whose memory is its own)
+    Run r{u};
+    int last = (int)u.fns.size() - 1, aw = r.argWords(last);
+    uint64_t total = (uint64_t)count[0] * count[1] * count[2] * size;
+    std::vector<W> args, out;
+    for (uint64_t g0 = 0; g0 < total;) {
+      uint64_t wg = g0 / size, end = std::min<uint64_t>(total, g0 + gang);
+      if (!shared.empty()) {
+        end = std::min<uint64_t>(end, (wg + 1) * size);
+        if (g0 % size == 0)
+          for (auto [at, gi] : shared) {
+            V m = workgroupOf(r0, u.groups[gi], NIL);
+            r0.groups[in[at]] = m, held->v()[in[at]] = m;
+          }
+      }
+      r.groups = r0.groups;
+      int n = (int)(end - g0);
+      args.assign((size_t)std::max(1, aw) * n, 0), out.assign((size_t)n, 0);
+      for (int k = 0; k < n; k++) {
+        uint64_t gi = g0 + k, w = gi / size;
+        uint32_t l = (uint32_t)(gi % size), wx = (uint32_t)(w % count[0]), wy = (uint32_t)(w / count[0] % count[1]), wz = (uint32_t)(w / ((uint64_t)count[0] * count[1]));
+        for (int i = 0; i < aw; i++) args[(size_t)i * n + k] = in[i];
+        if (computeIn >= 0) {
+          uint32_t lx = l % sx, ly = l / sx % sy, lz = l / (sx * sy);
+          args[(size_t)computeIn * n + k] = wx * sx + lx, args[(size_t)(computeIn + 1) * n + k] = wy * sy + ly;
+          args[(size_t)(computeIn + 2) * n + k] = wz * fn.size[2] + lz, args[(size_t)(computeIn + 3) * n + k] = l;
+        }
+        if (subgroupIn >= 0) args[(size_t)subgroupIn * n + k] = l % subgroup, args[(size_t)(subgroupIn + 1) * n + k] = subgroup;
+      }
+      Gang g(u, r, n);
+      g.call(last, args.data(), n == 64 ? ~Gang::M(0) : (Gang::M(1) << n) - 1, out.data());
+      g0 = end;
+    }
+    return NIL;
+  }
   std::vector<std::vector<W>> ins(size, in);
   for (uint32_t wz = 0; wz < count[2]; wz++)
     for (uint32_t wy = 0; wy < count[1]; wy++)

@@ -980,3 +980,122 @@ test "bits: an f32's as a u32 and back, and a u32's counted, in plain code as in
   expect err(fn() { countOneBits(1.5) }).has("countOneBits() takes a u32")
   expect compileErr("gpu fn f(x: num): u32 \{ return countOneBits(x) }").has("countOneBits() takes a u32")
 }
+
+// Gangs: gpuDispatch runs up to 64 invocations at once (lanes: n; 1: one after another), each node for the lanes
+// that reach it, so divergent ifs, loops that break and continue at different times, early returns, switches and
+// lists read and set at each lane's own index give the bits one at a time gives
+type Mixed = {p: vec3f, k: u32, tag: i32}
+type GangIo = {xs: storage<list<num>>, ms: storage<list<Mixed>>, out: storage<list<num>>, words: storage<list<u32>>, count: storage<list<atomic<u32>>>, h: storage<list<f16>>}
+gpu var STEPS: list<list<u32>> = [[1, 2, 3], [5, 8, 13], [21, 34, 55]]
+gpu fn firstOver(x: num, limit: num): num {
+  var s = 0.0
+  for i in 0..32 {
+    s += x*i
+    if s > limit { return i }
+  }
+  return -1
+}
+gpu fn wobble(v: vec3f, k: u32): vec3f {
+  var w = v
+  match k % 4 { 0 { w.x = -w.x } 1 { w = w.zyx } 2 { w[k % 3] = 7 } else { w = w.cross(vec3f(0, 1, 0)) } }
+  return w
+}
+gpu compute(16) fn gangs(c: ComputeIn, io: GangIo) {
+  var i = c.x
+  var x = io.xs[i]
+  var m = io.ms[i % 7]
+  var stack = u32s(8)
+  var top: u32 = 0
+  var n: u32 = i
+  while n > 0 {
+    if n % 3 == 0 { n = n/3 continue }
+    if top >= 8 { break }
+    stack[top] = n
+    top += 1
+    n = n - 1
+  }
+  var acc = 0.0
+  for j in 0..8 {
+    if j >= top { break }
+    acc += stack[j]*0.5
+  }
+  var w = wobble(m.p*x, m.k + i)
+  var ii: i32 = i
+  var t = m.tag*(ii - 20) % 7
+  var sel = x > 0.5 && (i & 1) == 1 ? w.length() : (x < 0.2 || m.k == 3 ? w.normalize().x : math.smoothstep(0.1, 0.9, x))
+  var mat = mat3x3f(w, w.zxy, vec3f(1, 2, 3))*vec3f(x, 1, 2)
+  io.out[i] = acc + firstOver(x + 0.01, 3) + sel + t + mat.dot(vec3f(0.25)) + STEPS[i % 3][(i/3) % 3] + math.sin(x*9) + math.pow(x, 1.5)
+  var whole: u32 = acc
+  io.words[i] = (i << 4) ^ (top*2654435761) + whole % 5 + countOneBits(i)
+  if acc > 3 { io.count[0].add(1) }
+  io.h[i] = f16(x)*f16(3.1) + f16(i)
+  io.ms[i % 7].p.y += 0  // (setting a field where it is, read back unchanged)
+}
+
+test "gangs: invocations run at once, divergent, as one at a time does" {
+  var n = 16*12 + 0
+  var xs = f32s(n)
+  for i in 0..n { xs[i] = math.fract(i*0.618034) }
+  var each = []
+  for lanes in [1, 64, 5, 16] {
+    var ms = []
+    for i in 0..7 { ms.push({p: vec3f(i, 1 - i*0.5, 0.25*i), k: i*3, tag: i - 3}) }
+    var io = {xs: xs, ms: ms, out: f32s(n), words: u32s(n), count: [0], h: [0]}
+    io.h = []
+    for i in 0..n { io.h.push(0) }
+    gpuDispatch(gangs, {workgroups: n/16, groups: {GangIo: io}, lanes: lanes})
+    each.push(io)
+  }
+  for k in 1..4 {
+    var differ = 0
+    for i in 0..n {
+      if f32Bits(each[k].out[i]) != f32Bits(each[0].out[i]) || each[k].words[i] != each[0].words[i] || f32Bits(each[k].h[i]) != f32Bits(each[0].h[i]) { differ += 1 }
+    }
+    expect differ == 0 && each[k].count[0] == each[0].count[0]
+  }
+  expect each[0].count[0] > 0 && each[0].count[0] < n
+  expect err(fn() { gpuDispatch(gangs, {workgroups: 1, groups: {GangIo: each[0]}, lanes: 65}) }).has("lanes is a whole number from 1 to 64")
+}
+
+// a draw's vertices and fragments in gangs: three overlapping triangles, a fragment fn that loops, breaks and
+// discards by pixel, the same picture (and depth) whatever the gang's size
+type Wavy = {position: vec4f, uv: vec2f, shade: num}
+gpu vertex fn wavyVs(v: VertexIn): Wavy {
+  var t = v.index / 3
+  var k = v.index % 3
+  var a = t * 2.1 + k * 2.0944
+  var r = 0.9 - t * 0.2
+  return {position: vec4f(math.cos(a) * r, math.sin(a) * r, 0.2 + t * 0.25, 1), uv: vec2f(k == 1 ? 1 : 0, k == 2 ? 1 : 0), shade: t * 0.3}
+}
+gpu fragment fn wavyFs(w: Wavy, f: FragmentIn): vec4f {
+  var s = 0.0
+  var i = 0
+  while i < 12 {
+    s += math.sin(w.uv.x * 7 + i) * w.uv.y
+    if s > 1.5 { break }
+    i += 1
+  }
+  var x: u32 = f.coord.x
+  var y: u32 = f.coord.y
+  if (x * 7 + y * 3) % 5 == 0 { discard }
+  return vec4f(math.fract(s), w.shade + i * 0.05, w.uv.x, 1)
+}
+
+test "gangs: a draw's vertices and fragments, divergent and discarding, as one at a time draws them" {
+  var pics = []
+  for lanes in [1, 64, 7] {
+    pics.push(gpuDraw({vertex: wavyVs, fragment: wavyFs, count: 9, width: 24, height: 20, depth: true, lanes: lanes}))
+  }
+  var px = pics[0].colors[0].levels[0]
+  var drawn = 0
+  for i in 0..24*20 { if px[4 * i + 3] == 255 { drawn += 1 } }
+  expect drawn > 100
+  for k in 1..3 {
+    var differ = 0
+    var p = pics[k].colors[0].levels[0]
+    for i in 0..px.len() { if p[i] != px[i] { differ += 1 } }
+    for i in 0..24*20 { if f32Bits(pics[k].depth[i]) != f32Bits(pics[0].depth[i]) { differ += 1 } }
+    expect differ == 0
+  }
+  expect err(fn() { gpuDraw({vertex: wavyVs, fragment: wavyFs, count: 3, width: 2, height: 2, lanes: 0}) }).has("lanes is a whole number from 1 to 64")
+}
