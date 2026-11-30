@@ -121,7 +121,8 @@ What exists:
   goes on untouched or leaves the frame) a checked push skips the list and transaction checks, takes the bytes
   first when told to, and is a rare safepoint: what lives across it is stored for the collector only on its call.
   fill: 27 -> 13 ms. (A plain call, such as `clock()`, had asked for a method site and, finding the push's, dropped
-  all method-call feedback after it: the bench's kernel pushed unchecked, 25 ms.) A counter's `FOFI` only `REENTER`s use is made in their rare way, not each time round (11 ms).
+  all method-call feedback after it: the bench's kernel pushed unchecked, 25 ms. And cache 0, which also means none,
+  went to a program's first site: on wasm, the kernel's push.) A counter's `FOFI` only `REENTER`s use is made in their rare way, not each time round (11 ms).
 - **`x.push(v)`** takes tier 1's call site for it (tier 1 records the push's method call; skipping it had cut off
   method-inlining feedback after any push). Where that cache saw only untyped lists, the list's kind and the
   transaction state are guards (the kind goes out of loops) and the append is inline, to the bytes first when v is

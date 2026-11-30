@@ -83,7 +83,7 @@ Global* fnNamed(int sym) {
 static Fn* builtin(K k, uint64_t s) { return s < builtins[(int)k].size() ? builtins[(int)k][s] : nullptr; }
 // Inline caches live in each isolate's VM block, at the same index in all of them. A new one is made empty in
 // every block (no isolate runs the code using it yet); filling and clearing touch only the running isolate's.
-static int nics;
+static int nics = 1;  // (0 is no cache: Compiler::cache under an editor check, and a site's feedback)
 static constexpr uint64_t EMPTY = ~0ull;  // matches no header
 static std::vector<int> setICs;
 static Mutex icMu;  // nics, setICs, vms
