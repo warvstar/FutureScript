@@ -4461,7 +4461,7 @@ struct Compiler : Gen, Namespaces {
     static const int recv = intern("recv"), tryRecv = intern("tryRecv"), close = intern("close"), join = intern("join");
     static const int builtins[] = {S_len, S_pop, S_push, S_has, S_remove, S_keys, S_values, S_send, S_done, intern("slice"), intern("byte"),
                                    intern("find"), intern("split"), intern("trim"), intern("bytes"), intern("cross"), intern("dot"),
-                                   intern("fill"), intern("length"), intern("normalize"), intern("toList"), recv, tryRecv, close, join};
+                                   intern("fill"), intern("length"), intern("normalize"), intern("toList"), intern("text"), recv, tryRecv, close, join};
     struct R { uint64_t eff = 0, maybe = 0, calls = 0; bool unknown = false; std::set<int> via; };
     std::unordered_map<std::string, R> r;
     for (auto& [k, e] : effFns) {

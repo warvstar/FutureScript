@@ -269,7 +269,7 @@ def test(exe, only=()):
                if not (exe.suffix != ".wasm" and t.name in WASM_SPECS) and not (exe.suffix == ".wasm" and t.name in NATIVE_SPECS)]
             + [("examples/" + t.name, lambda t=t: spec(t, "examples")) for t in sorted((ROOT / "examples").glob("*.fut"))
                if 'test "' in t.read_text() and not (exe.suffix == ".wasm" and t.name in NATIVE_SPECS)]  # examples with test blocks
-            + [(n, lambda n=n, f=f: check(n, f)) for n, f in RUNNER_TESTS if exe.suffix != ".wasm" or f not in (runner_lsp, runner_refs, runner_files)]
+            + [(n, lambda n=n, f=f: check(n, f)) for n, f in RUNNER_TESTS if exe.suffix != ".wasm" or f not in (runner_lsp, runner_refs, runner_files, runner_procs)]
             + (isolateJobs(exe, 4) if exe == OUT else [])
             + [("patch: " + t.name, lambda t=t: patched(t)) for t in sorted((ROOT / "tests").glob("*.fut"))
                if exe.suffix != ".wasm" and not t.with_suffix(".stderr").exists() and "// error:" not in t.read_text()]
@@ -1041,6 +1041,42 @@ print("not here")
     return r.returncode == 3 and r.stdout == want and r.stderr == "to stderr\n", f"code {r.returncode}: {r.stdout + r.stderr!r}"
 
 
+def runner_procs(exe):
+    """startProcess readOutput waitProcess killProcess processId, waitSignal; exec's env, u8s input and writeFile of a u8s."""
+    d = ROOT / "build" / "procstest"
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir(parents=True)
+    f = d / "main.fut"
+    f.write_text(f'''writeFile("{d}/bin", u8s([0, 1, 255]))
+print(u8s(readFile("{d}/bin")), exec({{cmd: ["wc", "-c"], input: u8s([1, 0, 2])}}).out.trim())
+print(exec({{cmd: ["/bin/sh", "-c", "echo $A.$HOME"], env: {{A: "x"}}}}).out)
+var pid = startProcess({{cmd: ["/bin/sh", "-c", "echo one; sleep 0.3; echo two >&2; sleep 0.3; printf three"]}})
+var seen = []
+while true {{ var o = readOutput(pid) if o == nil {{ break }} seen.push(o) }}
+print(seen, waitProcess(pid))
+var g = startProcess({{cmd: ["/bin/sh", "-c", "sleep 30 & sleep 30"], group: true}})
+var t = spawn readOutput(g)
+var w = spawn waitProcess(g)
+print(waitAny([t, w], 0.3), killProcess(-g, "SIGTERM"), w.join(), t.join(), killProcess(g, 0))
+print(processId() > 0, killProcess(999999, 0))
+var s = spawn waitSignal(["SIGUSR1", "SIGTERM"])
+print(waitAny([s], 0.2))
+exec(["kill", "-TERM", str(processId())])
+print(s.join())
+exec(["kill", "-USR1", str(processId())])
+print(waitSignal(["SIGUSR1"]))
+try {{ waitSignal(["SIGKILL"]) }} catch e {{ print(e) }}
+try {{ startProcess(["{d}/nope"]) }} catch e {{ print(e) }}
+''')
+    r = subprocess.run([*runner(exe), str(f)], capture_output=True, text=True, timeout=60, cwd=d)
+    want = ("u8s[0, 1, 255] 3\nx.\n\n"
+            "[{out: \"one\\n\", err: \"\"}, {out: \"\", err: \"two\\n\"}, {out: \"three\", err: \"\"}] {code: 0, signal: nil}\n"
+            "nil true {code: nil, signal: \"SIGTERM\"} nil false\ntrue false\nnil\nSIGTERM\nSIGUSR1\n"
+            "waitSignal(): SIGKILL can't be caught\n"
+            f"startProcess(): could not start '{d}/nope': No such file or directory\n")
+    return r.returncode == 0 and r.stdout == want, f"code {r.returncode}: {r.stdout + r.stderr!r}"
+
+
 def runner_ts(exe):
     """tools/ts, the TypeScript translator (fut code): its tests, then each tools/ts/tests/run/*.ts translated and run
     prints what Node prints for it (a .out file stands in for Node where the TypeScript isn't erasable). Native only:
@@ -1699,6 +1735,7 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut fmt: tokens, idempotence, file and stdin modes", runner_fmt),
                 ("args() and listDir(): the command line after the file, a directory", runner_args),
                 ("files, stdin lines, stderr and exit(): fileInfo makeDir removeFile appendFile realPath cwd readLine printErr", runner_files),
+                ("processes and signals: startProcess readOutput waitProcess killProcess processId waitSignal; bytes to exec and files", runner_procs),
                 ("tools/ts: the TypeScript translator's tests, and its output against Node's", runner_ts),
                 ("docs/spec.md: every fut block passes", runner_spec),
                 ("error codes: registered, used, raised, explained", runner_codes),

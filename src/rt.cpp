@@ -1408,6 +1408,11 @@ std::string_view strViewArg(V v, const char* fn, const char* what) {
   if (!is(v, K::Str)) ERR("@argument %s(): %s must be a string, got %s", fn, what, typeName(v));
   return as<Str>(v)->sv();
 }
+std::string_view bytesViewArg(V v, const char* fn, const char* what) {  // a str's bytes, or a u8s's
+  if (is(v, K::Buf) && as<Buf>(v)->et == 'b') return {(const char*)bufBytes(v), bufLength(v)};
+  if (!is(v, K::Str)) ERR("@argument %s(): %s must be a string or a u8s, got %s", fn, what, typeName(v));
+  return as<Str>(v)->sv();
+}
 double numArg(V v, const char* fn, const char* what) {
   if (!isNum(v) || num(v) <= 0) ERR("@argument %s(): %s must be a positive number", fn, what);
   return num(v);
@@ -1420,7 +1425,7 @@ FetchRequest fetchRequest(V v, const char* fn) {
     std::string_view key = strViewArg(k, fn, "an option name");
     if (key == "url") r.url = strViewArg(x, fn, "url");
     else if (key == "method") r.method = strViewArg(x, fn, "method");
-    else if (key == "body") r.body = strViewArg(x, fn, "body");
+    else if (key == "body") r.body = bytesViewArg(x, fn, "body");
     else if (key == "timeout") r.timeout = numArg(x, fn, "timeout");
     else if (key == "idleTimeout") r.idleTimeout = numArg(x, fn, "idleTimeout");
     else if (key == "headers") {

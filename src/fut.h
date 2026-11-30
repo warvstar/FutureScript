@@ -737,6 +737,7 @@ void testInit();
 // The strings and headers are borrowed from the request value.
 struct FetchRequest { std::string_view url, method = "GET", body; Map* headers = nullptr; double timeout = 60, idleTimeout = 0; };  // idleTimeout 0: none
 std::string_view strViewArg(V, const char* fn, const char* what);
+std::string_view bytesViewArg(V, const char* fn, const char* what);  // a str or a u8s
 double numArg(V, const char* fn, const char* what);
 FetchRequest fetchRequest(V, const char* fn);
 void sysInit();  // fetch, exec, files, env (Wasm has fetch and fetchAll through its host)

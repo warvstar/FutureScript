@@ -12,6 +12,16 @@ test "made from a length, a list or another buffer" {
   expect err(fn() { f32s("x") }).has("a length, a list or a buffer")
 }
 
+test "a str's bytes and back: u8s(s), b.text()" {
+  var b = u8s("hé\n")
+  expect b == u8s([104, 195, 169, 10]) && b.text() == "hé\n"
+  var raw = u8s([0, 255, 128, 10]).text()  // (not UTF-8: kept as they are)
+  expect raw.len() == 4 && raw.byte(1) == 255 && u8s(raw) == u8s([0, 255, 128, 10])
+  expect u8s("").len() == 0 && u8s(0).text() == ""
+  expect f32s([1]).text().len() == 4  // (any buffer's bytes)
+  expect err(fn() { f32s("x") }).has("a length, a list or a buffer")
+}
+
 test "indexing, iterating and slicing" {
   var b = f32s(4)
   b[1] = 0.5

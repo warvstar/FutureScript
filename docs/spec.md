@@ -73,19 +73,27 @@ time()                   seconds since 1970
 json(v)  parseJson(s)    data <-> JSON text (nil is null)
 env(name) -> str | nil
 args() -> [str]   listDir(path) -> [str] | nil   the command line after the file (fut f.fut a b: ["a", "b"]; after --, flags too); a directory's entries, sorted
-readFile(path) -> str | nil    writeFile(path, text)   appendFile(path, text)   (both make parent dirs)
+readFile(path) -> str | nil    writeFile(path, text)   appendFile(path, text)   (both make parent dirs; text: a str or a u8s)
 fileInfo(path) -> {kind: "file" | "dir" | "other", size, modified} | nil   (links followed; modified: s since 1970)
 makeDir(path)   (and its parents)   removeFile(path) -> bool   (a file or an empty dir; false: nothing there)
 realPath(path) -> str | nil   (absolute, links resolved)   cwd() -> str
 readLine() -> str | nil   the next line of stdin, without \n or \r\n; nil at the end (readFile("/dev/stdin"): all of it)
 printErr(v)              as print(v) (one value), to stderr
 exit(code)               end the program now with code 0..255 (output flushed); a test that exits fails
-exec([argv...])  exec({cmd: [argv...], cwd, input, timeout}) -> {code, out, err, timedOut}
+exec([argv...])  exec({cmd: [argv...], cwd, env, input, timeout}) -> {code, out, err, timedOut}
+                         env: {NAME: value} the whole environment (else this program's); input: a str or a u8s
+startProcess(cmd) -> pid   as exec's cmd (also group: true, a process group of its own), left running
+readOutput(pid) -> {out, err} | nil   what it wrote since (waits for some); nil once it closed both
+waitProcess(pid) -> {code, signal} | nil   waits for it to end: code (nil if a signal ended it), signal ("SIGTERM"...)
+killProcess(pid, signal) -> bool   signal "SIGTERM" "SIGKILL" "SIGINT" ... or a number (0: is it there?); -pid: its group
+processId() -> num   this program's pid
+waitSignal(["SIGINT", "SIGTERM"]) -> name   the next of them to arrive; from the first call they no longer end the program
 fetch(url)  fetch({url, method, headers, body, timeout, idleTimeout}) -> {status, body, headers}; failure: {status: 0, error}, no throw
+                         body: a str or a u8s; the answer's body: a str of its bytes (u8s(r.body) for them)
                          timeout: s for the whole request (default 60); idleTimeout: fail after s with no bytes moving
                          (a server that answers only when done is idle while it works); native: TCP keepalive drops dead peers
 execAll([cmd, ...])  fetchAll([req, ...])   run at once, results in order
-spawn fetch(req)  (also fetchAll, exec, execAll, sleep, readLine) -> a task: the call on a thread of its own (see Isolates)
+spawn fetch(req)  (also fetchAll, exec, execAll, sleep, readLine, readOutput, waitProcess, waitSignal) -> a task: the call on a thread of its own (see Isolates)
                          time/json/parseJson/fetch/fetchAll/args/listDir also in wasm; the other host builtins are native only
 l.push(v) -> l   l.pop() -> v   l.len()   l.slice(a, b)   l.join(sep) -> str
 m.has(k)   m.remove(k) -> v   m.keys()   m.values()   m.len()
@@ -99,6 +107,7 @@ touches() -> [{id, x, y}]   fingers down, in window pixels, oldest first (a page
 screensize() -> [w, h]   what a window could fill: a page's viewport (CSS pixels), natively the screen's free part; window(w, h) again resizes
 f64s(n | list | buf)  f32s  u32s  i32s  u8s   packed numbers (64/32-bit float, 32-bit whole, byte), fixed length, outside the heap,
                          also types: b[i] (each store checked; f32 rounds), for x in b, len, slice(a, b), bytes(), fill(x), toList().
+                         u8s(s): a str's bytes; b.text(): a str of b's bytes, as they are (no UTF-8 decoding)
                          An extern's ptr param gets the bytes; sending one moves it (the sender's handle dies)
 vec2f(x, y)  vec3f  vec4f   an f32s of 2/3/4, also types; vec3f(0) every component; vec4f(v.xyz, 1) joins numbers and
                          vectors; unpack4x8unorm(u32) -> vec4f of its bytes / 255; v.x .y .z .w (.r .g .b .a), swizzles v.xy v.zyx -> new;
