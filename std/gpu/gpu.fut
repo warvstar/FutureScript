@@ -872,6 +872,7 @@ pub class Gpu {
   fn frame(rgb: num): Frame {
     if self.recording { self.rec.frame(rgb) self.draws = self.rec.ops }
     check(fg_frame(self.h, rgb), "gpu frame")
+    if self.headless && self.frames > 0 { frameMark() }  // (the last frame ended: a window's present() says so)
     self.frames += 1
     var f = Frame()
     f.g = self
