@@ -543,6 +543,84 @@ test "subgroups made of workgroup memory: the CPU's bits, floats and all" {
   expect go[8 * 40 + 7] == 32 + 8 * 0.5 && go[8 * 3 + 4] == xs[0] && go[8 * 2 + 4] == 0  // (its size 32 though only 16 are); a shuffle up from the first, and from before it
 }
 
+// 64-bit whole numbers: on the GPU a vec2u, done in u32s, the same words as the CPU's; a 64-bit atomic's adds and
+// subs carrying into its high half, exact once all are done
+type Big = {xs: storage<list<u64>>, ys: storage<list<i64>>, fs: storage<list<num>>, out: storage<list<u64>>, iout: storage<list<i64>>, back: storage<list<num>>, total: storage<atomic<u64>>, bits: storage<atomic<u64>>}
+gpu compute(64) fn bigOps(c: ComputeIn, w: Big) {
+  var i = c.x
+  var a = w.xs[i]
+  var b = w.xs[(i * 7 + 3) % 64]
+  var s = w.ys[i]
+  var t = w.ys[(i * 5 + 1) % 64]
+  var k: u32 = (i * 13) % 64
+  var o = 8 * i
+  w.out[o] = a + b
+  w.out[o + 1] = a - b * 3
+  w.out[o + 2] = a * b
+  w.out[o + 3] = a / (b >> (k % 40))
+  w.out[o + 4] = a % (b | 1)
+  w.out[o + 5] = (a << k) ^ (b >> k)
+  var cmp: u32 = 0
+  if a < b { cmp = cmp | 1 }
+  if a >= b { cmp = cmp | 2 }
+  if a == b { cmp = cmp | 4 }
+  if s < t { cmp = cmp | 8 }
+  if s >= t { cmp = cmp | 16 }
+  w.out[o + 6] = cmp
+  var f = w.fs[i]
+  var fu: u64 = f
+  w.out[o + 7] = fu
+  var j = 5 * i
+  w.iout[j] = s / t
+  w.iout[j + 1] = s % t
+  w.iout[j + 2] = s * t - (s >> k)
+  var fi: i64 = f * -0.75
+  w.iout[j + 3] = fi
+  w.iout[j + 4] = -s
+  var back: num = a
+  var sback: num = s
+  w.back[2 * i] = back
+  w.back[2 * i + 1] = sback
+  w.total.add(a)
+  w.total.sub(b >> 3)
+  w.bits.xor(a)
+}
+
+test "u64 and i64: the GPU's words are the CPU's, and a 64-bit atomic's sums" {
+  var xs = u32s(128)
+  var ys = u32s(128)
+  var fs = f32s(64)
+  var x = 12345
+  for i in 0..128 {
+    x = (x * 1664525 + 1013904223) % 4294967296
+    xs[i] = x
+    x = (x * 1664525 + 1013904223) % 4294967296
+    ys[i] = i % 9 == 0 ? (i % 2 == 0 ? 0 : 4294967295) : x
+  }
+  for i in 0..64 { fs[i] = i % 8 == 0 ? (i - 32) * 1e30 : (i - 31.5) * 3.7e15 * (i % 5) + i * 0.4 }
+  var cpu = {xs: xs, ys: ys, fs: fs, out: u32s(1024), iout: u32s(640), back: f32s(128), total: u32s(2), bits: u32s(2)}
+  gpuDispatch(bigOps, {workgroups: 1, groups: [cpu]})
+  var out = g.storage(u32s(1024))
+  var iout = g.storage(u32s(640))
+  var back = g.storage(f32s(128))
+  var total = g.storage(u32s(2))
+  var bits = g.storage(u32s(2))
+  var k = g.compute({entry: bigOps, groups: [g.group({xs: g.storage(xs), ys: g.storage(ys), fs: g.storage(fs), out: out, iout: iout, back: back, total: total, bits: bits})]})
+  g.run(k, 64)
+  var go = out.read(u32s(1024))
+  var gi = iout.read(u32s(640))
+  var gb = back.read(f32s(128))
+  var gt = total.read(u32s(2))
+  var gx = bits.read(u32s(2))
+  var differ = 0
+  for i in 0..1024 { if go[i] != cpu.out[i] { differ += 1 } }
+  for i in 0..640 { if gi[i] != cpu.iout[i] { differ += 1 } }
+  for i in 0..128 { if f32Bits(gb[i]) != f32Bits(cpu.back[i]) { differ += 1 } }
+  for i in 0..2 { if gt[i] != cpu.total[i] || gx[i] != cpu.bits[i] { differ += 1 } }
+  expect differ == 0
+  expect cpu.total[1] != 0 && cpu.out[7 * 8 * 2 + 1] != 0
+}
+
 // f16: halves and vectors of them, each operation rounded to an f16 on the CPU, where the device has shader-f16. A GPU
 // may fuse a multiply and an add (rounding once), so the two agree within an f16's step or two. Their buffers hold 2
 // bytes a number (gpuPack and gpuUnpack lay them out), the same on both.

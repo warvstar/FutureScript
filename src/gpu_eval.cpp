@@ -48,6 +48,64 @@ W toU32(float f) {  // WGSL's u32(f): toward zero, within 0 .. the largest f32 b
   return (W)f;
 }
 
+// ---- 64-bit whole numbers: two words, low then high (WGSL's vec2u, as wgsl.cpp's fut_int64 does them) ----
+uint64_t U64of(const W* w) { return w[0] | (uint64_t)w[1] << 32; }
+void put64(W* w, uint64_t v) { w[0] = (W)v, w[1] = (W)(v >> 32); }
+uint64_t litBits(double n, int t) {  // a literal's bits (a u64's past 2^63 too)
+  if (t == I64) return (uint64_t)(int64_t)n;
+  return n >= 9223372036854775808.0 ? (uint64_t)(n - 9223372036854775808.0) + (1ull << 63) : (uint64_t)n;
+}
+// a conversion where one side is 64-bit: between them the same bits; from a u32 widened, an i32 sign-extended; from an
+// f32 toward zero within range; to a u32 or i32 the low word; to an f32 f32(high) * 2^32 + f32(low), each rounded
+void conv64(int to, int from, const W* in, W* out) {
+  if (isWide(to)) {
+    if (isWide(from)) { out[0] = in[0], out[1] = in[1]; return; }
+    if (from == U32) { out[0] = in[0], out[1] = 0; return; }
+    if (from == I32) { put64(out, (uint64_t)(int64_t)(int32_t)in[0]); return; }
+    float f = F(in[0]);
+    if (f != f) { put64(out, 0); return; }
+    float t = std::trunc(f);
+    if (to == U64) put64(out, t <= 0 ? 0 : t >= 18446742974197923840.0f ? 18446742974197923840ull : (uint64_t)t);
+    else put64(out, (uint64_t)(t <= -9223372036854775808.0f ? INT64_MIN : t >= 9223371487098961920.0f ? 9223371487098961920ll : (int64_t)t));
+    return;
+  }
+  if (to == U32 || to == I32) { out[0] = in[0]; return; }
+  float hi = from == I64 ? (float)(int32_t)in[1] : (float)in[1];
+  out[0] = B(hi * 4294967296.0f + (float)in[0]);
+}
+// a binary operation on 64-bit numbers (t: the operands' type), WGSL's way for x / 0 and x % 0; an i64's / toward
+// zero, its % floored; shifts by their count's low 6 bits
+void bin64(int op, int t, const W* a, const W* b, W* out) {
+  uint64_t x = U64of(a), y = U64of(b);
+  int64_t sx = (int64_t)x, sy = (int64_t)y;
+  bool s = t == I64;
+  auto cmp = [&](bool r) { out[0] = r; };
+  switch (op) {
+    case T_EQ: return cmp(x == y);
+    case T_NE: return cmp(x != y);
+    case '<': return cmp(s ? sx < sy : x < y);
+    case T_LE: return cmp(s ? sx <= sy : x <= y);
+    case '>': return cmp(s ? sx > sy : x > y);
+    case T_GE: return cmp(s ? sx >= sy : x >= y);
+    case '+': return put64(out, x + y);
+    case '-': return put64(out, x - y);
+    case '*': return put64(out, x * y);
+    case '&': return put64(out, x & y);
+    case '|': return put64(out, x | y);
+    case '^': return put64(out, x ^ y);
+    case T_SHL: return put64(out, x << (b[0] & 63));
+    case T_SHR: return put64(out, s ? (uint64_t)(sx >> (b[0] & 63)) : x >> (b[0] & 63));
+    case '/':
+      if (!s) return put64(out, y ? x / y : x);
+      return put64(out, sy == 0 || (sy == -1 && sx == INT64_MIN) ? x : (uint64_t)(sx / sy));
+    case '%': {
+      if (!s) return put64(out, y ? x % y : 0);
+      int64_t r = sy == 0 || sy == -1 ? 0 : sx % sy;
+      return put64(out, (uint64_t)(r != 0 && (r < 0) != (sy < 0) ? r + sy : r));
+    }
+  }
+}
+
 // ---- textures on the CPU: an image (gpu.image's map: width, height, format, levels, each level's bytes) and a sampler
 // (a map of WebGPU's sampler fields), read and filtered as WebGPU says (textures.md) ----
 enum Fmt { RGBA8, RGBA8_SRGB, BGRA8, BGRA8_SRGB, R8, RG8, RGBA16F, R16F, RG16F, R32F, RG32F, RGBA32F, R32U, DEPTH32F };
@@ -137,6 +195,7 @@ struct Run {
   }
 
   int words(int t) {
+    if (isWide(t) || t == ATOMIC_U64 || t == ATOMIC_I64) return 2;
     if (isArray(t)) return words(u.arrays[t - ARRAY].elem) * (int)u.arrays[t - ARRAY].n;
     if (isGroup(t)) return 1;
     if (t >= STRUCT) {
@@ -153,6 +212,7 @@ struct Run {
   static int roundUp(int a, int n) { return (n + a - 1) / a * a; }
   int alignB(int t) {
     if (t == F16) return 2;
+    if (isWide(t) || t == ATOMIC_U64 || t == ATOMIC_I64) return 8;
     if (isHalfVec(t)) return size(t) == 2 ? 4 : 8;
     if (isArray(t)) return alignB(u.arrays[t - ARRAY].elem);
     if (isStruct(t)) {
@@ -167,6 +227,7 @@ struct Run {
   int strideB(int t) { return roundUp(alignB(t), sizeB(t)); }  // an array's element's
   int sizeB(int t) {
     if (isHalf(t)) return 2 * words(t);
+    if (isWide(t) || t == ATOMIC_U64 || t == ATOMIC_I64) return 8;
     if (isArray(t)) return strideB(u.arrays[t - ARRAY].elem) * (int)u.arrays[t - ARRAY].n;
     if (isStruct(t)) {
       int o = 0;
@@ -226,7 +287,10 @@ struct Run {
     if (discarded) { memset(out, 0, 4 * words(n.ty)); return; }
     if (n.op != LIT && u.folds[x]) { *out = n.ty == BOOL ? (W)(fold(x) != 0) : B((float)fold(x)); return; }
     switch (n.op) {
-      case LIT: *out = n.ty == BOOL || isInt(n.ty) ? (W)(int64_t)n.n : B(lit(n.n)); return;
+      case LIT:
+        if (isWide(n.ty)) return put64(out, litBits(n.n, n.ty));
+        *out = n.ty == BOOL || isInt(n.ty) ? (W)(int64_t)n.n : B(lit(n.n));
+        return;
       case LOCAL: memcpy(out, fr->w + (*fr->at)[n.a], 4 * words(n.ty)); return;
       case GVAR: {  // a gpu var that is a number (a table is read by INDEX)
         const Table& t = u.tables[n.a];
@@ -260,6 +324,7 @@ struct Run {
       case NEG: {
         int k = words(n.ty);
         eval(kid(n, 0), out);
+        if (isWide(n.ty)) return put64(out, 0 - U64of(out));
         for (int i = 0; i < k; i++) out[i] = n.ty == I32 ? 0u - out[i] : B(-F(out[i]));  // (an i32 wraps)
         return;
       }
@@ -267,8 +332,13 @@ struct Run {
       case BIN: return binary(n, out);
       case SELECT: return eval(kid(n, evalU(kid(n, 0)) ? 1 : 2), out);
       case CONV: {  // between f32 and u32 or i32 as WGSL converts; between u32 and i32, the same bits
-        W w = evalU(kid(n, 0));
         int from = at(kid(n, 0)).ty;
+        if (isWide(n.ty) || isWide(from)) {
+          W in[2];
+          eval(kid(n, 0), in);
+          return conv64(n.ty, from, in, out);
+        }
+        W w = evalU(kid(n, 0));
         bool fromFloat = from == F32 || from == F16;
         if (n.ty == F32 || n.ty == F16) *out = fromFloat ? w : B(from == I32 ? (float)(int32_t)w : (float)w);
         else if (!fromFloat) *out = w;
@@ -587,6 +657,7 @@ struct Run {
   void binaryOn(const Node& n, const W* a, const W* b, W* out) {  // its operands' words (not && or ||)
     int op = n.a;
     const Node &l = at(kid(n, 0)), &r = at(kid(n, 1));
+    if (isWide(l.ty)) return bin64(op, l.ty, a, b, out);
     if (n.ty == BOOL) {  // a comparison
       bool lt, eq;
       bool ge, gt, le;
@@ -778,6 +849,7 @@ struct Run {
   // An atomic's method, on the atomic where it is: read, changed and set at once (one invocation runs at a time here)
   void atomic(const Node& n, W* out) {
     int place = kid(n, 0);
+    if (at(place).ty == ATOMIC_U64 || at(place).ty == ATOMIC_I64) return atomic64(n, out);
     bool i32 = at(place).ty == ATOMIC_I32;
     W old, a = 0, b = 0;
     if (n.nk > 1) a = evalU(kid(n, 1));
@@ -806,6 +878,33 @@ struct Run {
     if (set && !mute()) store(place, &v);
     got[0] = old, got[1] = old == a;
     readGroup(out, k, [&] { memcpy(out, got, 4 * k); });
+  }
+
+  // a 64-bit atomic's: load, store, add, sub, and, or, xor (one invocation at a time, so exact; the GPU's two halves are
+  // exact once all are done)
+  void atomic64(const Node& n, W* out) {
+    int place = kid(n, 0);
+    W old[2], a[2] = {0, 0};
+    if (n.nk > 1) eval(kid(n, 1), a);
+    int k = n.b == A_LOAD ? 2 : 0;
+    if (replaying()) return readGroup(out, k, [] {});
+    storing++;
+    eval(place, old);
+    storing--;
+    if (discarded) return;
+    uint64_t o = U64of(old), x = U64of(a), v = o;
+    switch (n.b) {
+      case A_STORE: v = x; break;
+      case A_ADD: v = o + x; break;
+      case A_SUB: v = o - x; break;
+      case A_AND: v = o & x; break;
+      case A_OR: v = o | x; break;
+      case A_XOR: v = o ^ x; break;
+    }
+    W nv[2];
+    put64(nv, v);
+    if (n.b != A_LOAD && !mute()) store(place, nv);
+    readGroup(out, k, [&] { memcpy(out, old, 4 * k); });
   }
 
   // ---- where a workgroup's invocations meet: a barrier, a subgroup's operation ----
@@ -1275,8 +1374,9 @@ struct Gang {
     int k = words(n.ty);
     switch (n.op) {
       case LIT: {
-        W w = n.ty == BOOL || isInt(n.ty) ? (W)(int64_t)n.n : B(lit(n.n));
-        return broadcast(m, &w, 1, out);
+        W w[2] = {n.ty == BOOL || isInt(n.ty) ? (W)(int64_t)n.n : B(lit(n.n)), 0};
+        if (isWide(n.ty)) put64(w, litBits(n.n, n.ty));
+        return broadcast(m, w, isWide(n.ty) ? 2 : 1, out);
       }
       case GVAR: {
         const Table& t = u.tables[n.a];
@@ -1308,6 +1408,10 @@ struct Gang {
       }
       case NEG: {
         eval(kid(n, 0), m, out);
+        if (isWide(n.ty)) {
+          each(m, [&](int l) { W w[2] = {out[l], out[L + l]}; put64(w, 0 - U64of(w)); out[l] = w[0], out[L + l] = w[1]; });
+          return;
+        }
         for (int i = 0; i < k; i++) {
           W* o = out + (size_t)i * L;
           if (n.ty == I32) each(m, [&](int l) { o[l] = 0u - o[l]; });
@@ -1329,8 +1433,18 @@ struct Gang {
         return;
       }
       case CONV: {
-        eval(kid(n, 0), m, out);
         int from = at(kid(n, 0)).ty;
+        if (isWide(n.ty) || isWide(from)) {
+          std::vector<W> v = value(kid(n, 0), m);
+          int kf = words(from);
+          each(m, [&](int l) {
+            W in[2] = {v[l], kf > 1 ? v[L + l] : 0}, o[2];
+            conv64(n.ty, from, in, o);
+            for (int i = 0; i < k; i++) out[(size_t)i * L + l] = o[i];
+          });
+          return;
+        }
+        eval(kid(n, 0), m, out);
         bool fromFloat = from == F32 || from == F16;
         each(m, [&](int l) {
           W w = out[l];
@@ -1697,6 +1811,12 @@ struct Gang {
 void wordsOf(const Unit& u, Run& r, V v, int t, W* out, const std::string& what) {
   if (isAtomic(t)) t = atomicOf(t);  // (its number)
   auto bad = [&](const char* want) { ERR("@argument %s is %s, got %s", what.c_str(), want, typeName(v)); };
+  if (isWide(t)) {  // a number (exact to 2^53; past it, fut's nearest double, a whole number still)
+    double d = isNum(v) ? num(v) : NAN;
+    if (t == U64 && !(d >= 0 && d < 18446744073709551616.0 && d == std::floor(d))) bad("a u64 (a whole number from 0 to 2^64 - 1)");
+    if (t == I64 && !(d >= -9223372036854775808.0 && d < 9223372036854775808.0 && d == std::floor(d))) bad("an i64 (a whole number from -2^63 to 2^63 - 1)");
+    return put64(out, litBits(d, t));
+  }
   if (t == F32 || t == F16 || isInt(t)) {
     if (!isNum(v)) bad(t == F32 || t == F16 ? "a number" : t == U32 ? "a u32" : "an i32");
     double d = num(v);
@@ -1742,6 +1862,8 @@ V valueOf(const Unit& u, Run& r, int t, const W* w) {
   if (t == F32 || t == F16) return box((double)F(*w));
   if (t == U32) return box((double)*w);
   if (t == I32) return box((double)(int32_t)*w);
+  if (t == U64) return box((double)U64of(w));  // (past 2^53, the nearest double)
+  if (t == I64) return box((double)(int64_t)U64of(w));
   if (t == BOOL) return boxb(*w);
   if (isVec(t)) {
     Buf* b = newBuf('f', size(t));

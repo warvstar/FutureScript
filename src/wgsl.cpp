@@ -77,7 +77,86 @@ double toHalf(double x) {
 // fut's % takes the sign of the divisor; WGSL's on i32s, the dividend's
 const char* const IMOD = "fn fut_imod(a: i32, b: i32) -> i32 {\n  let r = a % b;\n  return select(r, r + b, r != 0i && ((r < 0i) != (b < 0i)));\n}\n";
 
-const char* const TY_NAMES[] = {"f32", "u32", "bool", "vec2f", "vec3f", "vec4f", "mat2x2f", "mat3x3f", "mat4x4f", "f32", "a table", "nothing", "i32", "texture_2d<f32>", "sampler", "a table of textures", "atomic<u32>", "atomic<i32>", "f16", "vec2h", "vec3h", "vec4h", "texture_2d<u32>"};
+const char* const TY_NAMES[] = {"f32", "u32", "bool", "vec2f", "vec3f", "vec4f", "mat2x2f", "mat3x3f", "mat4x4f", "f32", "a table", "nothing", "i32", "texture_2d<f32>", "sampler", "a table of textures", "atomic<u32>", "atomic<i32>", "f16", "vec2h", "vec3h", "vec4h", "texture_2d<u32>", "u64", "i64", "atomic<u64>", "atomic<i64>"};
+// a type as WGSL writes it: a 64-bit whole number a vec2u, its atomic two atomic<u32>s
+const char* wgslTy(const Unit& u, int t) { return isWide(t) ? "vec2u" : t == ATOMIC_U64 || t == ATOMIC_I64 ? "array<atomic<u32>, 2>" : tyName(u, t); }
+// 64-bit whole numbers, which WGSL hasn't: a vec2u (low, high), done in u32s. Division by 0 gives the dividend (and
+// % 0 gives 0), as WGSL's u32's; an i64's / is toward zero, its % floored (fut's). A float's conversion: toward zero,
+// within range; to a float, f32(high) * 2^32 + f32(low).
+const char* const INT64 = "fn fut_add64(a: vec2u, b: vec2u) -> vec2u { let lo = a.x + b.x; return vec2u(lo, a.y + b.y + select(0u, 1u, lo < a.x)); }\n"
+  "fn fut_sub64(a: vec2u, b: vec2u) -> vec2u { return vec2u(a.x - b.x, a.y - b.y - select(0u, 1u, a.x < b.x)); }\n"
+  "fn fut_neg64(a: vec2u) -> vec2u { return fut_sub64(vec2u(0u), a); }\n"
+  "fn fut_mul32(a: u32, b: u32) -> vec2u {\n"
+  "  let a0 = a & 0xffffu; let a1 = a >> 16u; let b0 = b & 0xffffu; let b1 = b >> 16u;\n"
+  "  let p00 = a0 * b0; let p01 = a0 * b1; let p10 = a1 * b0; let p11 = a1 * b1;\n"
+  "  let mid = (p00 >> 16u) + (p01 & 0xffffu) + (p10 & 0xffffu);\n"
+  "  return vec2u((p00 & 0xffffu) | (mid << 16u), p11 + (p01 >> 16u) + (p10 >> 16u) + (mid >> 16u));\n"
+  "}\n"
+  "fn fut_mul64(a: vec2u, b: vec2u) -> vec2u { let p = fut_mul32(a.x, b.x); return vec2u(p.x, p.y + a.x * b.y + a.y * b.x); }\n"
+  "fn fut_eq64(a: vec2u, b: vec2u) -> bool { return a.x == b.x && a.y == b.y; }\n"
+  "fn fut_u64_lt(a: vec2u, b: vec2u) -> bool { return a.y < b.y || (a.y == b.y && a.x < b.x); }\n"
+  "fn fut_i64_lt(a: vec2u, b: vec2u) -> bool { return bitcast<i32>(a.y) < bitcast<i32>(b.y) || (a.y == b.y && a.x < b.x); }\n"
+  "fn fut_shl64(a: vec2u, n: u32) -> vec2u {\n"
+  "  let s = n & 63u;\n"
+  "  if s == 0u { return a; }\n"
+  "  if s < 32u { return vec2u(a.x << s, (a.y << s) | (a.x >> (32u - s))); }\n"
+  "  return vec2u(0u, a.x << (s - 32u));\n"
+  "}\n"
+  "fn fut_u64_shr(a: vec2u, n: u32) -> vec2u {\n"
+  "  let s = n & 63u;\n"
+  "  if s == 0u { return a; }\n"
+  "  if s < 32u { return vec2u((a.x >> s) | (a.y << (32u - s)), a.y >> s); }\n"
+  "  return vec2u(a.y >> (s - 32u), 0u);\n"
+  "}\n"
+  "fn fut_i64_shr(a: vec2u, n: u32) -> vec2u {\n"
+  "  let s = n & 63u; let h = bitcast<i32>(a.y);\n"
+  "  if s == 0u { return a; }\n"
+  "  if s < 32u { return vec2u((a.x >> s) | (a.y << (32u - s)), bitcast<u32>(h >> s)); }\n"
+  "  return vec2u(bitcast<u32>(h >> (s - 32u)), bitcast<u32>(h >> 31u));\n"
+  "}\n"
+  "fn fut_u64_divmod(a: vec2u, b: vec2u) -> array<vec2u, 2> {\n"
+  "  if b.x == 0u && b.y == 0u { return array<vec2u, 2>(a, vec2u(0u)); }\n"
+  "  var q = vec2u(0u); var r = vec2u(0u);\n"
+  "  for (var i = 63u; i < 64u; i -= 1u) {\n"
+  "    let over = r.y >> 31u;\n"
+  "    r = fut_shl64(r, 1u);\n"
+  "    if i >= 32u { r.x = r.x | ((a.y >> (i - 32u)) & 1u); } else { r.x = r.x | ((a.x >> i) & 1u); }\n"
+  "    if over != 0u || !fut_u64_lt(r, b) {\n"
+  "      r = fut_sub64(r, b);\n"
+  "      if i >= 32u { q.y = q.y | (1u << (i - 32u)); } else { q.x = q.x | (1u << i); }\n"
+  "    }\n"
+  "  }\n"
+  "  return array<vec2u, 2>(q, r);\n"
+  "}\n"
+  "fn fut_u64_div(a: vec2u, b: vec2u) -> vec2u { return fut_u64_divmod(a, b)[0]; }\n"
+  "fn fut_u64_mod(a: vec2u, b: vec2u) -> vec2u { return fut_u64_divmod(a, b)[1]; }\n"
+  "fn fut_i64_abs(a: vec2u) -> vec2u { return select(a, fut_neg64(a), bitcast<i32>(a.y) < 0i); }\n"
+  "fn fut_i64_div(a: vec2u, b: vec2u) -> vec2u {\n"
+  "  if b.x == 0u && b.y == 0u { return a; }\n"
+  "  let q = fut_u64_divmod(fut_i64_abs(a), fut_i64_abs(b))[0];\n"
+  "  return select(q, fut_neg64(q), (bitcast<i32>(a.y) < 0i) != (bitcast<i32>(b.y) < 0i));\n"
+  "}\n"
+  "fn fut_i64_mod(a: vec2u, b: vec2u) -> vec2u {\n"
+  "  if b.x == 0u && b.y == 0u { return vec2u(0u); }\n"
+  "  let na = bitcast<i32>(a.y) < 0i;\n"
+  "  var r = fut_u64_divmod(fut_i64_abs(a), fut_i64_abs(b))[1];\n"
+  "  if na { r = fut_neg64(r); }\n"
+  "  if (r.x != 0u || r.y != 0u) && na != (bitcast<i32>(b.y) < 0i) { r = fut_add64(r, b); }\n"
+  "  return r;\n"
+  "}\n"
+  "fn fut_i64_i32(x: i32) -> vec2u { return vec2u(bitcast<u32>(x), select(0u, 0xffffffffu, x < 0i)); }\n"
+  "fn fut_u64_f32(f: f32) -> vec2u {\n"
+  "  let t = clamp(trunc(f), 0.0, 18446742974197923840.0); let h = floor(t / 4294967296.0);\n"
+  "  return vec2u(u32(t - h * 4294967296.0), u32(h));\n"
+  "}\n"
+  "fn fut_i64_f32(f: f32) -> vec2u {\n"
+  "  let t = clamp(trunc(f), -9223372036854775808.0, 9223371487098961920.0); let m = abs(t); let h = floor(m / 4294967296.0);\n"
+  "  let v = vec2u(u32(m - h * 4294967296.0), u32(h));\n"
+  "  return select(v, fut_neg64(v), t < 0.0);\n"
+  "}\n"
+  "fn fut_f32_u64(a: vec2u) -> f32 { return f32(a.y) * 4294967296.0 + f32(a.x); }\n"
+  "fn fut_f32_i64(a: vec2u) -> f32 { return f32(bitcast<i32>(a.y)) * 4294967296.0 + f32(a.x); }\n";
+
 
 // A gpu var as its translation reads it: its place among the unit's tables, and its shape (no dims: a number).
 struct TableRef { std::string name; int index = 0, elem = F32; std::vector<uint32_t> dims; };
@@ -208,15 +287,17 @@ struct Tr {
       next();
       Tok et = cur;
       int e = type();
-      if (e != U32 && e != I32) fail(et, "an atomic holds a u32 or an i32 (atomic<u32>), not " + tyName(e));
+      if (e != U32 && e != I32 && !isWide(e)) fail(et, "an atomic holds a u32, an i32, a u64 or an i64 (atomic<u32>), not " + tyName(e));
       closeAngle();
-      return e == I32 ? ATOMIC_I32 : ATOMIC_U32;
+      return e == I32 ? ATOMIC_I32 : e == U64 ? ATOMIC_U64 : e == I64 ? ATOMIC_I64 : ATOMIC_U32;
     }
     if (n == "num" || n == "f32") return F32;
     if (n == "f16") return F16;
     if (n == "vec2h" || n == "vec3h" || n == "vec4h") return V2H + (n[3] - '2');
     if (n == "u32") return U32;
     if (n == "i32") return I32;
+    if (n == "u64") return U64;
+    if (n == "i64") return I64;
     if (n == "bool") return BOOL;
     if (n == "vec2f" || n == "vec3f" || n == "vec4f") return V2 + (n[3] - '2');
     if (n == "mat2x2f" || n == "mat3x3f" || n == "mat4x4f") return M2 + (n[3] - '2');
@@ -247,6 +328,16 @@ struct Tr {
       if (!isI32(e.n)) fail(t, std::to_string((long long)e.n) + " is not an i32 (a whole number from -2147483648 to 2147483647)");
       return mkLit(e.n, I32);
     }
+    if (isWide(want) && e.t == WHOLE) {  // (a number past 2^53 is fut's nearest double, a whole number still)
+      if (want == U64 ? !(e.n >= 0 && e.n < 18446744073709551616.0) : !(e.n >= -9223372036854775808.0 && e.n < 9223372036854775808.0))
+        fail(t, lit(e.n) + (want == U64 ? " is not a u64 (a whole number from 0 to 2^64 - 1)" : " is not an i64 (a whole number from -2^63 to 2^63 - 1)"));
+      return mkLit(e.n, want);
+    }
+    if (isWide(want) || isWide(e.t)) {  // between them and u32s, i32s and f32s (not f16s)
+      int o = isWide(want) ? e.t : want;
+      if (o == F32 || isInt(o) || isWide(o)) return mk(CONV, want, {e.x});
+      fail(t, "expected " + tyName(want) + ", got " + tyName(e.t) + (o == F16 ? " (a u64 or i64 meets f16s by way of an f32)" : ""));
+    }
     if (isInt(want)) {  // a quotient of whole numbers, wanted whole: their whole division (as u32(a / b) in fut), not an f32's
       const Node& n = sh.u.nodes[e.x];
       if (n.op == BIN && n.s == "/" && n.ty == F32) {
@@ -265,11 +356,16 @@ struct Tr {
     fail(t, "expected " + (want == WHOLE ? std::string("a number") : tyName(want)) + ", got " + tyName(e.t));
   }
   void num(const E& e, const Tok& t) {  // a scalar, as arithmetic takes it
-    if (!isScalar(e.t)) to(e, F32, t);
+    if (!isScalar(e.t) && !isWide(e.t)) to(e, F32, t);
   }
   // The kind of number two scalars meet in: f16 if either is (and the other is no f32 but a literal), else f32 if either
   // is, else i32 or u32 if either is (not both), else f32.
   int kind(const E& l, const E& r, const Tok& op) {
+    if (isWide(l.t) || isWide(r.t)) {  // a u64 meets u64s, u32s and whole literals; an i64 i64s, i32s and literals
+      int w = isWide(l.t) ? l.t : r.t, o = isWide(l.t) ? r.t : l.t;
+      if (o == w || o == WHOLE || o == (w == U64 ? U32 : I32)) return w;
+      fail(op, "a " + tyName(w) + " and a " + tyName(o) + " don't mix: make one the other's kind (var k: " + tyName(w) + " = x)");
+    }
     if (l.t == F16 || r.t == F16) {
       const E& o = l.t == F16 ? r : l;
       return o.t == F32 && !flit(o) ? F32 : F16;
@@ -366,7 +462,7 @@ struct Tr {
   int arrayOf(int elem, uint32_t n) {
     auto& as = sh.u.arrays;
     for (size_t i = 0; i < as.size(); i++) if (as[i].elem == elem && as[i].n == n) return ARRAY + (int)i;
-    as.push_back({elem, n, "array<" + tyName(elem) + (n ? ", " + std::to_string(n) : std::string()) + ">"});
+    as.push_back({elem, n, "array<" + std::string(wgslTy(sh.u, elem)) + (n ? ", " + std::to_string(n) : std::string()) + ">"});
     return ARRAY + (int)as.size() - 1;
   }
   // A local list: [a, b, c] (of elem, if given) or n zeros
@@ -684,8 +780,18 @@ struct Tr {
       return bin(BOOL, a, b);
     }
     if (t == '|' || t == '^' || t == '&' || t == T_SHL || t == T_SHR) {
-      if (!isScalar(l.t) || !isScalar(r.t)) fail(op, o() + " in a gpu fn takes u32s or i32s, not " + tyName(isScalar(l.t) ? r.t : l.t));
+      bool lw = isScalar(l.t) || isWide(l.t), rw = isScalar(r.t) || isWide(r.t);
+      if (!lw || !rw) fail(op, o() + " in a gpu fn takes u32s or i32s, not " + tyName(lw ? r.t : l.t));
       bool shift = t == T_SHL || t == T_SHR;
+      if (shift && isWide(r.t)) fail(op, "a shift's count is a u32, not " + tyName(r.t));
+      if (shift && isWide(l.t)) {  // a 64-bit number's, by 0 to 63
+        if (r.t == WHOLE && !(r.n >= 0 && r.n < 64)) fail(op, "a " + tyName(l.t) + " shifts by 0 to 63, not " + std::to_string((long long)r.n));
+        return bin(l.t, l.x, to(r, U32, op));
+      }
+      if (!shift && (isWide(l.t) || isWide(r.t))) {
+        int ty = kind(l, r, op);
+        return bin(ty, to(l, ty, op), to(r, ty, op));
+      }
       if (shift && r.t == WHOLE && !(r.n >= 0 && r.n < 32)) fail(op, "a whole number shifts by 0 to 31, not " + std::to_string((long long)r.n));
       // i32s stay i32 (>> keeping the sign); a shift's count is a u32
       int ty = (l.t == I32 || (!shift && r.t == I32)) ? I32 : U32;
@@ -724,7 +830,7 @@ struct Tr {
     if (ty == U32 && t != '+' && t != '*' && t != '%') ty = F32;  // a u32 - or /: as fut computes it, in f32
     if (ty == I32 && t == '/') ty = F32;
     int a = to(l, ty, op), b = to(r, ty, op);
-    return bin(ty, a, b, t == '%' && ty != U32);
+    return bin(ty, a, b, t == '%' && ty != U32 && ty != U64);
   }
   // An expression where a want is expected: a struct's {field: value, ...} needs to know which struct it makes.
   E value(int want) { return isStruct(want) && at('{') ? structLit(want) : expr(); }
@@ -792,7 +898,7 @@ struct Tr {
       }
       E u = unary();
       if (u.t == WHOLE) return {mkLit(-u.n, WHOLE, true), WHOLE, -u.n};
-      if (isVec(u.t) || u.t == I32 || u.t == F16) return {mk(NEG, u.t, {u.x}), u.t};
+      if (isVec(u.t) || u.t == I32 || u.t == F16 || isWide(u.t)) return {mk(NEG, u.t, {u.x}), u.t};
       num(u, t);
       return {mk(NEG, F32, {to(u, F32, t)}), F32};
     }
@@ -810,6 +916,7 @@ struct Tr {
       return {mk(BUILTIN, v.t, {v.x, e.x}, (int)B_POW, 0, 0.0, "pow"), v.t};
     }
     num(v, o), num(e, o);
+    if (isWide(v.t) || isWide(e.t)) fail(o, "** takes floats, not a " + tyName(isWide(v.t) ? v.t : e.t));
     int ft = kind(v, e, o) == F16 ? F16 : F32;
     int a = to(v, ft, o);
     if (e.t == WHOLE && e.n >= 2 && e.n <= 4) {  // x ** 2: x * x, defined for a negative x too (WGSL's pow isn't)
@@ -837,6 +944,8 @@ struct Tr {
   std::pair<std::vector<int>, int> numeric(const std::string& n, const std::vector<std::pair<E, Tok>>& a) {
     int vt = -1;
     for (auto& [e, t] : a) if (isVec(e.t)) vt = e.t;
+    for (auto& [e, t] : a)
+      if (isWide(e.t)) fail(t, n + "() takes floats (or i32s), not a " + tyName(e.t) + (n == "min" || n == "max" ? ": compare them (a < b ? a : b)" : ""));
     if (vt < 0 && (n == "abs" || n == "min" || n == "max" || n == "clamp" || n == "sign")) {  // on i32s, i32 (WGSL's own)
       bool i = false, other = false;
       for (auto& [e, t] : a) i |= e.t == I32, other |= e.t != I32 && e.t != WHOLE;
@@ -1042,9 +1151,12 @@ struct Tr {
     size_t want = m == A_LOAD ? 0 : m == A_COMPARE_EXCHANGE ? 2 : 1;
     arity(f, n, args.size(), want);
     int et = atomicOf(a.t);
+    if (isWide(et) && (m == A_MAX || m == A_MIN || m == A_EXCHANGE || m == A_COMPARE_EXCHANGE))
+      fail(f, "an atomic<" + tyName(et) + "> (two atomic<u32>s on the GPU) has load(), store(v), add(v), sub(v), and(v), or(v) and xor(v), not " + n +
+                  "(): for the most of 64-bit values, take the most of their high halves in one pass, then of the low halves of those whose high half is it in another");
     std::vector<int> xs{a.x};
     for (auto& [e, at] : args) num(e, at), xs.push_back(to(e, et, at));
-    int ty = m == A_STORE ? VOID : m == A_COMPARE_EXCHANGE ? sh.exchange(et) : et;
+    int ty = m == A_STORE ? VOID : m == A_COMPARE_EXCHANGE ? sh.exchange(et) : isWide(et) && m != A_LOAD ? VOID : et;  // (a 64-bit one's changes return nothing)
     int x = sh.node(BUILTIN, ty, xs, ln(), B_ATOMIC, m, 0, wgsl[m]);
     if (m == A_COMPARE_EXCHANGE) exchanges.push_back({x, f});
     return {x, ty};
@@ -1795,7 +1907,7 @@ struct Wgsl {
   std::string out;
   std::set<std::pair<int, std::string>> sg;  // the subgroup operations its fns call: (op, type)
   const Node& at(int x) { return u.nodes[x]; }
-  std::string ty(int t) { return gpu::tyName(u, t); }
+  std::string ty(int t) { return gpu::wgslTy(u, t); }
   std::string list(const Node& n, int from = 0) {
     std::string s;
     for (int i = from; i < n.nk; i++) s += (i > from ? ", " : "") + ex(u.kid(n, i));
@@ -1809,6 +1921,10 @@ struct Wgsl {
         if (n.ty == BOOL) return n.n ? "true" : "false";
         if (n.ty == U32) return u32Lit(n.n);
         if (n.ty == I32) return n.a ? "(" + i32Lit(n.n) + ")" : i32Lit(n.n);
+        if (isWide(n.ty)) {
+          uint64_t b = n.ty == I64 ? (uint64_t)(int64_t)n.n : n.n >= 9223372036854775808.0 ? (uint64_t)(n.n - 9223372036854775808.0) + (1ull << 63) : (uint64_t)n.n;
+          return "vec2u(" + u32Lit((double)(uint32_t)b) + ", " + u32Lit((double)(uint32_t)(b >> 32)) + ")";
+        }
         if (n.ty == F16) return n.a ? "(" + lit(n.n) + "h)" : lit(n.n) + "h";
         return n.a ? "(" + lit(n.n) + ")" : lit(n.n);
       case LOCAL: return slotName(n.a);
@@ -1819,16 +1935,48 @@ struct Wgsl {
         return k(0) + "." + n.s;
       case SWIZZLE: return k(0) + "." + n.s;
       case METHOD: return n.s + "(" + list(n) + ")";
-      case NEG: return "(-" + k(0) + ")";
+      case NEG: return isWide(n.ty) ? "fut_neg64(" + k(0) + ")" : "(-" + k(0) + ")";
       case NOT: return "(!" + k(0) + ")";
       case BIN: {
         std::string a = k(0), b = k(1);
+        if (int lt = at(u.kid(n, 0)).ty; isWide(lt)) {  // fut_int64's
+          const std::string& o = n.s;
+          std::string su = lt == I64 ? "fut_i64_" : "fut_u64_";
+          if (o == "&" || o == "|" || o == "^") return "(" + a + " " + o + " " + b + ")";
+          if (o == "+") return "fut_add64(" + a + ", " + b + ")";
+          if (o == "-") return "fut_sub64(" + a + ", " + b + ")";
+          if (o == "*") return "fut_mul64(" + a + ", " + b + ")";
+          if (o == "/") return su + "div(" + a + ", " + b + ")";
+          if (o == "%") return su + "mod(" + a + ", " + b + ")";
+          if (o == "<<") return "fut_shl64(" + a + ", " + b + ")";
+          if (o == ">>") return su + "shr(" + a + ", " + b + ")";
+          if (o == "==") return "fut_eq64(" + a + ", " + b + ")";
+          if (o == "!=") return "(!fut_eq64(" + a + ", " + b + "))";
+          if (o == "<") return su + "lt(" + a + ", " + b + ")";
+          if (o == ">") return su + "lt(" + b + ", " + a + ")";
+          if (o == "<=") return "(!" + su + "lt(" + b + ", " + a + "))";
+          if (o == ">=") return "(!" + su + "lt(" + a + ", " + b + "))";
+        }
         if (n.b && n.ty == I32) return "fut_imod(" + a + ", " + b + ")";
         if (n.b) return "(" + a + " - " + b + " * floor(" + a + " / " + b + "))";
         return "(" + a + " " + n.s + " " + b + ")";
       }
       case SELECT: return "select(" + k(2) + ", " + k(1) + ", " + k(0) + ")";
-      case CONV: return ty(n.ty) + "(" + k(0) + ")";
+      case CONV: {
+        int from = at(u.kid(n, 0)).ty;
+        if (isWide(n.ty)) {
+          if (isWide(from)) return k(0);  // (the same bits)
+          if (from == U32) return "vec2u(" + k(0) + ", 0u)";
+          if (from == I32) return "fut_i64_i32(" + k(0) + ")";  // (a u64 of an i32 too: its bits, sign-extended)
+          return std::string(n.ty == U64 ? "fut_u64_f32(" : "fut_i64_f32(") + k(0) + ")";
+        }
+        if (isWide(from)) {
+          if (n.ty == U32) return "(" + k(0) + ").x";
+          if (n.ty == I32) return "bitcast<i32>((" + k(0) + ").x)";
+          return std::string(from == U64 ? "fut_f32_u64(" : "fut_f32_i64(") + k(0) + ")";
+        }
+        return ty(n.ty) + "(" + k(0) + ")";
+      }
       case CALL: {  // (a group isn't passed: its resources are the shader's)
         std::string s;
         for (int i = 0; i < n.nk; i++)
@@ -1849,6 +1997,8 @@ struct Wgsl {
           return sgName(n.b, t) + "(" + list(n) + ")";
         }
         if (n.a == B_LENGTH) return "arrayLength(&" + k(0) + ")";
+        if (n.a == B_ATOMIC && (at(u.kid(n, 0)).ty == ATOMIC_U64 || at(u.kid(n, 0)).ty == ATOMIC_I64))  // its load (the rest are statements)
+          return "vec2u(atomicLoad(&" + k(0) + "[0]), atomicLoad(&" + k(0) + "[1]))";
         if (n.a == B_ATOMIC) return n.s + "(&" + list(n) + ")";
         if (n.a == B_TLOAD) return "textureLoad(" + k(0) + ", vec2u(" + k(1) + ", " + k(2) + "), " + k(3) + ")" + (n.ty == U32 ? ".x" : "");
         if (n.a == B_TSIZE) return "textureDimensions(" + k(0) + ", " + k(1) + ")." + (n.b ? "y" : "x");
@@ -1902,7 +2052,20 @@ struct Wgsl {
       case RETURN: return line(ind, n.nk ? "return " + ex(k(0)) + ";" : "return;");
       case BREAK: return line(ind, "break;");
       case DISCARD: return line(ind, "discard;");
-      case CALL: case BUILTIN: return line(ind, ex(x) + ";");
+      case CALL: case BUILTIN:
+        if (n.op == BUILTIN && n.a == B_ATOMIC && n.b != A_LOAD && (at(k(0)).ty == ATOMIC_U64 || at(k(0)).ty == ATOMIC_I64)) {
+          // a 64-bit atomic's change: its halves' (an add's or sub's carry into the high half after), exact once all are done
+          std::string p = "&" + ex(k(0)), v = ex(k(1));
+          static const char* const fs[] = {"", "atomicStore", "atomicAdd", "atomicSub", "", "", "atomicAnd", "atomicOr", "atomicXor"};
+          std::string f = fs[n.b];
+          line(ind, "{");
+          line(ind + 1, "let v = " + v + ";");
+          if (n.b == A_ADD) line(ind + 1, "let lo = atomicAdd(" + p + "[0], v.x);"), line(ind + 1, "atomicAdd(" + p + "[1], v.y + select(0u, 1u, lo + v.x < lo));");
+          else if (n.b == A_SUB) line(ind + 1, "let lo = atomicSub(" + p + "[0], v.x);"), line(ind + 1, "atomicSub(" + p + "[1], v.y + select(0u, 1u, lo < v.x));");
+          else line(ind + 1, f + "(" + p + "[0], v.x);"), line(ind + 1, f + "(" + p + "[1], v.y);");
+          return line(ind, "}");
+        }
+        return line(ind, ex(x) + ";");
       case CONTINUE: return line(ind, "continue;");
       case BLOCK:  // a specialization's branch, all that is left of its if (or match)
         if (n.nk) line(ind, "{"), block(x, ind + 1), line(ind, "}");
@@ -1944,7 +2107,10 @@ struct Wgsl {
   }
   std::string strukt(const Struct& st) {
     std::string s = "struct " + st.name + " {\n";
-    for (auto& [n, ft] : st.fields) s += "  " + n + ": " + ty(ft) + ",\n";
+    for (auto& [n, ft] : st.fields) {  // (two atomic<u32>s aligned to 8, where the CPU lays out a u64)
+      int e = isArray(ft) ? u.arrays[ft - ARRAY].elem : ft;
+      s += std::string("  ") + (e == ATOMIC_U64 || e == ATOMIC_I64 ? "@align(8) " : "") + n + ": " + ty(ft) + ",\n";
+    }
     return s + "}\n";
   }
   std::string table(const Table& g) {
@@ -2056,7 +2222,7 @@ std::vector<std::pair<std::string, std::string>> entryPoint(const Unit& u, const
   std::vector<std::pair<std::string, std::string>> out;
   std::vector<int> types;  // what it takes from the GPU: not its const parameters (specialized), nor its groups (-1: its immediates)
   for (size_t i = 0; i < f.types.size(); i++) if (!f.consts[i]) types.push_back((int)i == f.immediate ? -1 : f.types[i]);
-  auto name = [&](int t) { return std::string(tyName(u, t)); };
+  auto name = [&](int t) { return std::string(wgslTy(u, t)); };
   auto fields = [&](int t) -> const std::vector<std::pair<std::string, int>>& { return u.structs[t - STRUCT].fields; };
   // a vertex's result as the stage between: position, then each value at the next location
   auto io = [&](int t) {
@@ -2158,7 +2324,7 @@ std::string bindGroups(const std::vector<const Unit*>& us, std::vector<Bound>& o
     for (int t : u->fns.back().types) {
       if (!isGroup(t) || !u->groups[t - GROUP].workgroup()) continue;
       for (auto& b : u->groups[t - GROUP].bindings)
-        if ((b.used || b.written) && declared.insert(b.id).second) shared += "var<workgroup> " + b.id + ": " + tyName(*u, b.ty) + ";\n";
+        if ((b.used || b.written) && declared.insert(b.id).second) shared += "var<workgroup> " + b.id + ": " + wgslTy(*u, b.ty) + ";\n";
     }
   for (const Unit* u : us) {
     const Fn& root = u->fns.back();
@@ -2171,13 +2337,13 @@ std::string bindGroups(const std::vector<const Unit*>& us, std::vector<Bound>& o
       if (!b) {
         out.push_back({g.name});
         b = &out.back();
-        for (auto& r : g.bindings) b->res.push_back({r.name, r.id, tyName(*u, r.ty), r.space, false, "", "", r.n});
+        for (auto& r : g.bindings) b->res.push_back({r.name, r.id, wgslTy(*u, r.ty), r.space, false, "", "", r.n});
       }
       if (b->res.size() != g.bindings.size()) { err = "two groups named " + g.name + " differ: rename one"; return ""; }
       for (size_t i = 0; i < g.bindings.size(); i++) {
         auto& r = b->res[i];
         const Binding& x = g.bindings[i];
-        if (r.name != x.name || r.type != tyName(*u, x.ty) || r.space != x.space) { err = "two groups named " + g.name + " differ: rename one"; return ""; }
+        if (r.name != x.name || r.type != wgslTy(*u, x.ty) || r.space != x.space) { err = "two groups named " + g.name + " differ: rename one"; return ""; }
         r.written |= x.written;
         if (root.stage == GPU_VERTEX && x.used && r.vertex.empty()) r.vertex = root.name;
         if (x.written && r.setter.empty()) r.setter = root.name;
@@ -2233,6 +2399,7 @@ struct Spec {
     const Node& n = u.nodes[x];
     auto kid = [&](int i) { return u.kid(n, i); };
     if (isHalf(n.ty)) return no();  // (an f16's arithmetic is left to the GPU, and the CPU's run)
+    if (isWide(n.ty) || (n.nk && isWide(u.nodes[kid(0)].ty))) return no();  // (and a 64-bit number's)
     switch (n.op) {
       case LIT: return yes(n.ty == F32 ? f32Of(n.n) : n.n);
       case GVAR: return n.ty == TABLE ? no() : yes(n.ty == F32 ? f32Of(u.tables[n.a].vals[0]) : u.tables[n.a].vals[0]);
@@ -2443,6 +2610,8 @@ void emit(const Unit& u, GpuInfo& r, bool open) {
   for (auto& g : u.tables) { std::string s = w.table(g); decls += s, r.decls.push_back({g.id, s}); }
   if (std::any_of(u.nodes.begin(), u.nodes.end(), [](const Node& n) { return n.op == BIN && n.b && n.ty == I32; }))
     decls += IMOD, r.decls.push_back({"fut_imod", IMOD});
+  if (std::any_of(u.nodes.begin(), u.nodes.end(), [&](const Node& n) { return isWide(n.ty) || (n.nk && isWide(u.nodes[u.kid(n, 0)].ty)); }))
+    decls += INT64, r.decls.push_back({"fut_int64", INT64});
   std::vector<Bound> bound;
   std::string err;
   decls += bindGroups({&u}, bound, err);  // (not among decls: wgsl([f, g]) numbers the groups of all)

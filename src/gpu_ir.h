@@ -14,9 +14,10 @@ namespace gpu {
 // TEXTURE, SAMPLER: a group's texture or sampler, read with its methods (never a value); UTEXTURE: a texture of u32s
 // (texture2d<u32>), read with load(). TEXTURES: a group's table of textures, indexed (t[i], a TEXTURE). ATOMIC_U32, ATOMIC_I32: a storage buffer's atomic<u32> and atomic<i32>, read and
 // set only by their methods (a B_ATOMIC). F16, V2H V3H V4H: a half (WGSL's f16, enable f16) and vectors of them (vec2h ...),
-// on the CPU an f32 word holding the half's value.
+// on the CPU an f32 word holding the half's value. U64, I64: 64-bit whole numbers, two words (low, high) on the CPU and a
+// vec2u in WGSL, which has none, their arithmetic fut_int64's fns; ATOMIC_U64, ATOMIC_I64 an array<atomic<u32>, 2>.
 enum Ty : int { F32, U32, BOOL, V2, V3, V4, M2, M3, M4, WHOLE, TABLE, VOID, I32, TEXTURE, SAMPLER, TEXTURES, ATOMIC_U32, ATOMIC_I32,
-                F16, V2H, V3H, V4H, UTEXTURE, STRUCT = 32, GROUP = 1 << 14, ARRAY = 1 << 16 };
+                F16, V2H, V3H, V4H, UTEXTURE, U64, I64, ATOMIC_U64, ATOMIC_I64, STRUCT = 32, GROUP = 1 << 14, ARRAY = 1 << 16 };
 inline bool isStruct(int t) { return t >= STRUCT && t < GROUP; }
 inline bool isGroup(int t) { return t >= GROUP && t < ARRAY; }
 inline bool isArray(int t) { return t >= ARRAY; }
@@ -27,8 +28,9 @@ inline bool isMat(int t) { return t >= M2 && t <= M4; }
 inline bool isScalar(int t) { return t == F32 || t == U32 || t == I32 || t == WHOLE || t == F16; }
 inline bool isInt(int t) { return t == U32 || t == I32; }
 inline bool isResource(int t) { return t == TEXTURE || t == UTEXTURE || t == SAMPLER || t == TEXTURES; }
-inline bool isAtomic(int t) { return t == ATOMIC_U32 || t == ATOMIC_I32; }
-inline int atomicOf(int t) { return t == ATOMIC_I32 ? I32 : U32; }  // what an atomic holds
+inline bool isWide(int t) { return t == U64 || t == I64; }
+inline bool isAtomic(int t) { return t == ATOMIC_U32 || t == ATOMIC_I32 || t == ATOMIC_U64 || t == ATOMIC_I64; }
+inline int atomicOf(int t) { return t == ATOMIC_I32 ? I32 : t == ATOMIC_U64 ? U64 : t == ATOMIC_I64 ? I64 : U32; }  // what an atomic holds
 inline int size(int t) { return isHalfVec(t) ? t - V2H + 2 : isVec(t) ? t - V2 + 2 : t - M2 + 2; }  // a vector's components, a matrix's columns
 inline int elemOf(int t) { return isHalf(t) ? F16 : F32; }  // a number's, or a vector's components' (f32 or f16)
 inline int vecOf(int e, int n) { return (e == F16 ? V2H : V2) + n - 2; }  // a vector of n of e

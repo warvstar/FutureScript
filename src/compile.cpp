@@ -693,6 +693,11 @@ struct Compiler : Gen, Namespaces {
         d.k = 'j';
         ty.code = typeIntern("j", d);
       }
+      if (symName(prev.sym) == "u64" || symName(prev.sym) == "i64") {  // a gpu fn's 64-bit whole number: here a whole num
+        TypeDesc d;
+        d.k = symName(prev.sym) == "u64" ? 'Q' : 'J';
+        ty.code = typeIntern(std::string(1, d.k), d);
+      }
       for (int n = 2; n <= 4; n++)  // mat2x2f ...: a list of n columns, each a vecNf
         if (symName(prev.sym) == "mat" + std::to_string(n) + "x" + std::to_string(n) + "f") {
           TypeDesc d;

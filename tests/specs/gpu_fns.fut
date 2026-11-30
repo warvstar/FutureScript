@@ -581,7 +581,7 @@ test "atomics: a storage buffer's, read and set at once by their methods" {
   expect bad("gpu fn f(c: C) \{ }").has("C holds atomics, which are a storage buffer's or workgroup memory's, never a parameter (pass its group)")
   expect bad("type U = \{u: uniform<C>}\ngpu fn f(u: U) \{ }").has("u: a uniform holds no atomics (the GPU only reads it): make it storage<T>")
   expect bad("type D = \{position: vec4f}\ngpu vertex fn v(i: VertexIn, t: T): D \{ t.l[0].add(1) return \{position: vec4f(0)} }").has("a gpu vertex fn doesn't use atomics")
-  expect bad("type A = \{n: storage<atomic<num>>}\ngpu fn f(a: A) \{ }").has("an atomic holds a u32 or an i32 (atomic<u32>), not f32")
+  expect bad("type A = \{n: storage<atomic<num>>}\ngpu fn f(a: A) \{ }").has("an atomic holds a u32, an i32, a u64 or an i64 (atomic<u32>), not f32")
 }
 
 // f16: a half, and vec2h vec3h vec4h, each operation rounded to an f16 on the CPU (WGSL's enable f16)
@@ -1145,4 +1145,108 @@ test "gangs: a workgroup's invocations meeting at barriers and subgroups' operat
     }
     expect each[0].ids[sg + 1] == 101 && each[0].ids[sg] == 11
   }
+}
+
+// 64-bit whole numbers: u64 and i64, two words each on the CPU (low, high) and a vec2u in WGSL, their arithmetic done in
+// u32s; + - * wrapping, / and % whole (an i64's / toward zero, its % floored), shifts by 0 to 63
+type Wide = {xs: storage<list<u64>>, ys: storage<list<i64>>, out: storage<list<u64>>, iout: storage<list<i64>>}
+gpu compute(8) fn wideOps(c: ComputeIn, w: Wide) {
+  var i = c.x
+  var a = w.xs[2 * i]
+  var b = w.xs[2 * i + 1]
+  var k: u32 = (i * 23) % 64
+  var at = 9 * i
+  w.out[at] = a + b
+  w.out[at + 1] = a - b
+  w.out[at + 2] = a * b
+  w.out[at + 3] = a / b
+  w.out[at + 4] = a % b
+  w.out[at + 5] = a << k
+  w.out[at + 6] = a >> k
+  w.out[at + 7] = -a
+  var f: u32 = 0
+  if a < b { f = f | 1 }
+  if a <= b { f = f | 2 }
+  if a > b { f = f | 4 }
+  if a >= b { f = f | 8 }
+  if a == b { f = f | 16 }
+  if a != b { f = f | 32 }
+  w.out[at + 8] = f
+  var s = w.ys[2 * i]
+  var t = w.ys[2 * i + 1]
+  var j = 6 * i
+  w.iout[j] = s / t
+  w.iout[j + 1] = s % t
+  w.iout[j + 2] = s >> k
+  w.iout[j + 3] = s * t
+  w.iout[j + 4] = -s
+  var g: i32 = 0
+  if s < t { g = g | 1 }
+  if s <= t { g = g | 2 }
+  if s > t { g = g | 4 }
+  if s >= t { g = g | 8 }
+  w.iout[j + 5] = g
+}
+type WideTally = {total: storage<atomic<u64>>, mask: storage<atomic<u64>>}
+gpu compute(64) fn wideTally(c: ComputeIn, t: WideTally) {
+  var v: u64 = c.x
+  t.total.add((v << 32) + 4294967295)  // (each low half's carries into the high half)
+  t.mask.or(v << c.x)
+}
+type Counted = {n: u32, sum: atomic<u64>, last: u64}
+type Counts = {c: storage<Counted>}
+gpu compute(4) fn counted(c: ComputeIn, k: Counts) {
+  k.c.sum.add(k.c.last)
+  k.c.n = 7
+}
+gpu fn twice64(x: u64): u64 { return x * 2 }
+gpu fn negated(x: i64): i64 { return -x }
+gpu fn wideFloat(x: u64): num { return x }
+gpu fn fromFloat(f: num): i64 { return f }
+gpu fn unsignedOf(f: num): u64 { return f }
+gpu fn halves(x: u64): u32 {
+  var lo: u32 = x
+  var hi: u32 = x >> 32
+  return hi * 1000 + lo
+}
+gpu fn joined(hi: u32, lo: u32): u64 {
+  var h: u64 = hi
+  return (h << 32) | lo
+}
+
+test "u64 and i64: 64-bit whole numbers, as WGSL's u32s make them" {
+  var io = {xs: u32s([4294967295, 4294967295, 1, 0, 3, 1, 5, 1, 0, 2147483648, 3, 0, 2788225870, 28744523, 987654321, 0, 5, 0, 0, 0, 3405691582, 3735928559, 2309737967, 19088743, 7, 0, 0, 256, 0, 2097152, 4294967295, 2097151]), ys: u32s([4294967289, 4294967295, 2, 0, 7, 0, 4294967294, 4294967295, 4294967289, 4294967295, 4294967294, 4294967295, 0, 2147483648, 4294967295, 4294967295, 0, 2147483648, 3, 0, 2249056121, 28744, 4294966296, 4294967295, 4294967291, 4294967295, 0, 0, 4294967295, 4294967295, 0, 256]), out: u32s(144), iout: u32s(96)}
+  gpuDispatch(wideOps, {workgroups: 1, groups: {Wide: io}})
+  var want = [0, 0, 4294967294, 4294967295, 4294967295, 4294967295, 4294967295, 4294967295, 0, 0, 4294967295, 4294967295, 4294967295, 4294967295, 1, 0, 44, 0, 8, 2, 4294967294, 4294967295, 15, 8, 0, 0, 3, 1, 25165824, 8388608, 512, 0, 4294967293, 4294967294, 35, 0, 3, 2147483648, 4294967293, 2147483647, 0, 2147483648, 2863311530, 715827882, 2, 0, 0, 0, 131072, 0, 0, 2147483648, 44, 0, 3775880191, 28744523, 1800571549, 28744523, 1951656174, 765022308, 124999998, 0, 862654320, 0, 3323881920, 919824756, 1563527066, 898266, 1506741426, 4266222772, 44, 0, 5, 0, 5, 0, 0, 0, 5, 0, 0, 0, 1342177280, 0, 0, 0, 4294967291, 4294967295, 44, 0, 1420462253, 3755017303, 1095953615, 3716839816, 3930357090, 2125892084, 195, 0, 3978354097, 13623569, 0, 3589275648, 7125, 0, 889275714, 559038736, 44, 0, 7, 256, 7, 4294967040, 0, 1792, 0, 0, 7, 0, 7168, 0, 0, 0, 4294967289, 4294967295, 35, 0, 4294967295, 4194303, 1, 0, 0, 4292870144, 1, 0, 1, 0, 0, 0, 1048576, 0, 0, 4292870144, 44, 0]
+  var iwant = [4294967293, 4294967295, 1, 0, 4294967289, 4294967295, 4294967282, 4294967295, 7, 0, 3, 0, 4294967293, 4294967295, 4294967295, 4294967295, 0, 0, 4294967282, 4294967295, 4294967289, 4294967295, 12, 0, 3, 0, 4294967295, 4294967295, 4294967295, 4294967295, 14, 0, 7, 0, 3, 0, 0, 2147483648, 0, 0, 0, 4227858432, 0, 2147483648, 0, 2147483648, 3, 0, 1431655766, 3579139413, 1, 0, 0, 4294967288, 0, 2147483648, 0, 2147483648, 3, 0, 1097262572, 4294967267, 4294966641, 4294967295, 0, 0, 1506742104, 4266222772, 2045911175, 4294938551, 12, 0, 4294967291, 4294967295, 0, 0, 4294967295, 4294967295, 0, 0, 5, 0, 3, 0, 0, 0, 4294967295, 255, 4294967295, 4294967295, 0, 4294967040, 1, 0, 3, 0]
+  var differ = 0
+  for i in 0..144 { if io.out[i] != want[i] { differ += 1 } }
+  for i in 0..96 { if io.iout[i] != iwant[i] { differ += 1 } }
+  expect differ == 0
+  var tl = {total: u32s(2), mask: u32s(2)}
+  gpuDispatch(wideTally, {workgroups: 1, groups: {WideTally: tl}})
+  expect tl.total[0] == 4294967232 && tl.total[1] == 2079 && tl.mask[0] == 4294966266 && tl.mask[1] == 4294967295
+  // in plain code a number (exact to 2^53)
+  expect twice64(2 ** 52) == 2 ** 53 && twice64(2 ** 63) == 0 && negated(-5) == 5 && negated(2 ** 40) == -(2 ** 40)
+  expect wideFloat(2 ** 40 + 1) == 2 ** 40 && wideFloat(12345) == 12345  // f32(high) * 2^32 + f32(low)
+  expect fromFloat(-3.7) == -3 && fromFloat(1e30) == 9223371487098961920 && fromFloat(-1e30) == -(2 ** 63) && unsignedOf(-5) == 0
+  expect halves(2 ** 33 + 7) == 2007 && joined(3, 9) == 3 * 2 ** 32 + 9
+  expect err(fn() { twice64(-1) }).has("must be u64, got the number -1")
+  // a struct's 64-bit atomic is two atomic<u32>s aligned as a u64: at byte 8 here, as the CPU lays it out
+  expect wgsl(counted).wgsl.has("  @align(8) sum: array<atomic<u32>, 2>,\n  last: vec2u,")
+  var cb = gpuPack(counted, "Counts.c", {n: 1, sum: 2 ** 40, last: 3})
+  expect cb.len() == 24 && cb[8 + 5] == 1 && cb[16] == 3
+  var cc = {c: cb}
+  gpuDispatch(counted, {workgroups: 1, groups: {Counts: cc}})
+  expect gpuUnpack(counted, "Counts.c", cb).sum == 2 ** 40 + 12 && cb[0] == 7
+  var w = wgsl(wideOps).wgsl
+  expect w.has("var<storage, read_write> Wide_out: array<vec2u>;") && w.has("fut_add64(l_a, l_b)") && w.has("fut_i64_mod(l_s, l_t)")
+  expect w.has("fut_u64_lt(l_a, l_b)") && w.has("fn fut_u64_divmod(") && !wgsl(twice64).wgsl.has("fut_imod")
+  var tw = wgsl(wideTally).wgsl
+  expect tw.has("WideTally_total: array<atomic<u32>, 2>") && tw.has("let lo = atomicAdd(&WideTally_total[0], v.x);")
+  expect compileErr("gpu fn f(a: u64, b: i32): u64 \{ return a + b }").has("a u64 and a i32 don't mix")
+  expect compileErr("gpu fn f(a: u64, b: num): u64 \{ return a * b }").has("a u64 and a f32 don't mix")
+  expect compileErr("gpu fn f(a: u64): u64 \{ return a << 64 }").has("a u64 shifts by 0 to 63")
+  expect compileErr("gpu fn f(a: u64): num \{ return sqrt(a) }").has("sqrt() takes floats (or i32s), not a u64")
+  expect compileErr("type T = \{n: storage<atomic<u64>>}\ngpu compute(1) fn f(c: ComputeIn, t: T) \{ t.n.max(1) }").has("for the most of 64-bit values")
 }
