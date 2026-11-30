@@ -681,7 +681,11 @@ struct LowerWasm : Passes {
         push(i.a, I64), get(FP), i32c((int32_t)slotOff(invBase + 2 * invAt.at(i.k))), op(I32_ADD), callH(H_INVENTER);
         return def(v);
       case ir::INVLEAVE: vmb(), get(FP), mem(I64_LOAD, 3, slotOff(invBase + 2 * invAt.at(i.k))), mem(I64_STORE, 3, vo(&vm->inv)); return;
-      case ir::SLOTS: if (!live) return; push(i.a, I32), mem(I32_LOAD, 2, INST_SLOTS); return def(v);
+      case ir::SLOTS:  // (flags 1: inline, just after the instance)
+        if (!live) return;
+        if (i.flags & 1) push(i.a, I32), i32c(sizeof(Inst)), op(I32_ADD);
+        else push(i.a, I32), mem(I32_LOAD, 2, INST_SLOTS);
+        return def(v);
       case ir::GETSLOT:  // (a number's an f64: types())
         if (!live) return;
         push(i.a, I32), mem(wty(v) == F64 ? F64_LOAD : I64_LOAD, 3, u32(8 * i.k));

@@ -1282,8 +1282,7 @@ struct Compiler : Gen, Namespaces {
       auto at = inlinedAt.find(seq - 1);
       if (at == inlinedAt.end()) return false;
       Tier& t = *(Tier*)at->second.first;
-      int h = Gen::add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)at->second.second});
-      Cond cls{fn.branch({.sub = ir::C_HDR, .a = fn.read(1000 + base), .b = h})};
+      Cond cls{headerTest(fn.read(1000 + base), at->second.second)};
       return inlineOrCall(t, slots(base, n + 1), base, cls, [&] { callWindow(base, n, sym, false); });
     }
     int ic = 0;
@@ -1315,12 +1314,11 @@ struct Compiler : Gen, Namespaces {
       beforeInline();
       std::vector<std::pair<size_t, uint64_t>> tests;  // (way, header): the cache's class first
       for (size_t w = 0; w < ways.size(); w++)
-        for (uint64_t h : ways[w].second) tests.push_back({w, h});
+        for (uint64_t k : ways[w].second) tests.push_back({w, k});
       for (size_t j = 0; j < tests.size(); j++) {
         if (j + 1 == tests.size()) guardHeader(o, tests[j].second), into[tests[j].first].push_back(fn.jumpFwd());
         else {
-          int h = Gen::add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)tests[j].second});
-          int miss = fn.branch({.sub = ir::C_HDR, .a = o, .b = h});
+          int miss = headerTest(o, tests[j].second);
           into[tests[j].first].push_back(fn.jumpFwd()), fn.label(std::array<int, 1>{miss});
         }
       }
@@ -1350,9 +1348,8 @@ struct Compiler : Gen, Namespaces {
     call.push_back(fn.branch({.sub = ir::C_EPOCH, .flags = 1, .k = pollEpoch}));
     for (auto& [t, hs] : ways) {
       Jumps into;
-      for (uint64_t hk : hs) {
-        int h = Gen::add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)hk});
-        int miss = fn.branch({.sub = ir::C_HDR, .a = args[0], .b = h});
+      for (uint64_t k : hs) {
+        int miss = headerTest(args[0], k);
         into.push_back(fn.jumpFwd()), fn.label(std::array<int, 1>{miss});
       }
       int next = fn.jumpFwd();
@@ -5139,8 +5136,16 @@ struct Compiler : Gen, Namespaces {
       c->methods = cd.methods, c->fields = cd.fields, c->ftypes = cd.ftypes, c->sum = cd.sum;
       Locked g(layoutMu);
       size_t n = c->layout.size();
+      u32 m = c->minSlots;
       for (auto& [f, d] : cd.fields) c->layout.add(f);
-      if (c->layout.size() != n) reshape(c);  // new instances get room for every declared field
+      std::vector<int> named;  // the fields its methods and its superclasses' name (self.x): room for each from the first
+      for (int s = cd.sym; s >= 0;) {
+        for (auto& u : fieldUses) if (u.cls == s && std::find(named.begin(), named.end(), u.sym) == named.end()) named.push_back(u.sym);
+        auto sc = std::find_if(classes.begin(), classes.end(), [&](auto& d) { return d.sym == s; });
+        s = sc != classes.end() ? sc->super : -1;
+      }
+      c->minSlots = std::max(c->minSlots, (u32)std::min<size_t>(named.size(), 0xffff));
+      if (c->layout.size() != n || c->minSlots != m) reshape(c);  // new instances get room for every declared field
     }
     for (int s : inits) if (!global(s).inited) global(s).inited = true, out.newVars.push_back(s);
     for (auto& [sym, v] : varTypes) global(sym).type = v.code, global(sym).typeSite = v.site;

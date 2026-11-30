@@ -663,7 +663,9 @@ struct Lower : Passes {
       case ir::SLOTS: {
         if (dead) return;
         u32 a = getX(i.a, 9), d = dstX(v);
-        E(andaddr(9, a)), E(ldr(d, 9, INST_SLOTS)), putX(v, d);
+        if (i.flags & 1) E(andaddr(d, a)), E(addi(d, d, sizeof(Inst)));  // (inline: just after the instance)
+        else E(andaddr(9, a)), E(ldr(d, 9, INST_SLOTS));
+        putX(v, d);
         return;
       }
       case ir::GETSLOT: {

@@ -200,6 +200,8 @@ struct Class : Obj {
   Class* super;
   std::vector<std::pair<int, Fn*>> methods;  // few per class, and looked up only on inline-cache misses
   Layout layout;                              // field syms; the index is the slot, shared by all instances
+  u32 minSlots = 0;                           // room an instance is made with at least: the fields its methods name
+                                              // (so the first, made before the layout has them, keeps its slots inline)
   std::vector<std::pair<int, V>> fields;      // fields declared in the class body (`var hp = 10`) and their defaults
   std::vector<std::pair<int, K>> collectionInits;  // fresh empty lists and maps, installed before init
   struct FieldType { int sym; uint64_t type; int site; };
@@ -224,7 +226,10 @@ struct Class : Obj {
     return nullptr;
   }
 };
-struct Inst : Obj {  // slots point at the inline area sized when constructed, or at a malloc'd one after growth
+// slots point at the inline area sized when constructed, or at a malloc'd one after growth, which sets INST_OUT in
+// typed: so its header says which (the optimizing tier's SLOTS of a header checked inline: no load)
+constexpr uint8_t INST_OUT = 0x02;
+struct Inst : Obj {
   static constexpr K KIND = K::Inst;
   Class* cls;
   V* slots;

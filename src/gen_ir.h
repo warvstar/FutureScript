@@ -512,7 +512,7 @@ struct Gen : CState {
   // Method calls: the index into tier 1's (Fun::callSites); a site whose cache holds one class's method, which a
   // check of the receiver's header makes this call's (compile.cpp inlineMethod).
   size_t callN = 0;
-  static bool instMethod(const IC& c) { return (c.key & 0xffff) == (uint64_t)K::Inst && (c.key >> 16 & 0xffff) != 0xffff && c.val; }
+  static bool instMethod(const IC& c) { return (c.key & (0xffff & ~((uint64_t)INST_OUT << 8))) == (uint64_t)K::Inst && (c.key >> 16 & 0xffff) != 0xffff && c.val; }
   const IC* methodSite(int sym, int* ic = nullptr) {
     if (pass != 1 || !speculate || !callFeedback || callN >= callFeedback->size()) return nullptr;
     const FieldSite& s = (*callFeedback)[callN];
@@ -523,11 +523,13 @@ struct Gen : CState {
     return &c;
   }
   void methodSiteTaken() { callN++; }
-  void guardHeader(int o, uint64_t hdr) {
+  // A method call's test of its receiver's header (its class, slot count, and slots inline or not: what makes its
+  // field reads in the inlined method plain slot loads); the miss's edge
+  int headerTest(int o, uint64_t hdr) {
     fn.line = line();
-    int h = add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)hdr});
-    targets[seq - 1].push_back(fn.branch({.sub = ir::C_HDR, .a = o, .b = h}));
+    return fn.branch({.sub = ir::C_HDR, .a = o, .b = add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)hdr})});
   }
+  void guardHeader(int o, uint64_t hdr) { targets[seq - 1].push_back(headerTest(o, hdr)); }
   void callWindow(int base, int n, int sym, bool super) {
     if (sym && !super) callN++;
     fn.line = line();
@@ -558,7 +560,7 @@ struct Gen : CState {
     if (s.sym != sym || s.set != set) return fieldFeedback = nullptr, std::vector<IC>{};  // (the parses differ: no more feedback)
     if (!s.ic) return {};
     auto usable = [&](const IC& c) {
-      if ((c.key & 0xffff) != (uint64_t)K::Inst || (c.key >> 16 & 0xffff) == 0xffff) return false;  // (EMPTY: all ones)
+      if ((c.key & (0xffff & ~((uint64_t)INST_OUT << 8))) != (uint64_t)K::Inst || (c.key >> 16 & 0xffff) == 0xffff) return false;  // (EMPTY: all ones; INST_OUT: either)
       return (uint32_t)c.val < 4096 && !(set && (c.val >> 33 & 1));  // bit 33: invariants to check
     };
     IC c = vm->ics[s.ic];
@@ -582,12 +584,14 @@ struct Gen : CState {
       int v = set ? rd(2) : -1;
       if (set && std::any_of(cs.begin(), cs.end(), [](const IC& c) { return c.val >> 32 & 1; })) v = guardNum(v);  // a `num` field
       if (set) fail({.sub = ir::C_NOTXN}), specStores = true;
-      std::vector<uint32_t> slotKs;  // the ways: one a slot
+      // the ways: one a slot, and whether the slots are inline (no INST_OUT in the header: SLOTS loads nothing)
+      auto wayOf = [](const IC& c) { return (uint64_t)(uint32_t)c.val | (c.key >> 8 & INST_OUT ? 1ull << 32 : 0); };
+      std::vector<uint64_t> slotKs;
       std::vector<Jumps> into;
       for (const IC& c : cs)
-        if (std::find(slotKs.begin(), slotKs.end(), (uint32_t)c.val) == slotKs.end()) slotKs.push_back((uint32_t)c.val), into.emplace_back();
+        if (std::find(slotKs.begin(), slotKs.end(), wayOf(c)) == slotKs.end()) slotKs.push_back(wayOf(c)), into.emplace_back();
       for (size_t j = 0; j < cs.size(); j++) {
-        size_t w = std::find(slotKs.begin(), slotKs.end(), (uint32_t)cs[j].val) - slotKs.begin();
+        size_t w = std::find(slotKs.begin(), slotKs.end(), wayOf(cs[j])) - slotKs.begin();
         int h = add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)cs[j].key});
         if (j + 1 == cs.size()) fail({.sub = ir::C_HDR, .a = o, .b = h});  // the last: a check
         else {
@@ -600,7 +604,7 @@ struct Gen : CState {
       std::vector<int> joins;
       for (size_t w = 0; w < slotKs.size(); w++) {
         if (slotKs.size() > 1 || cs.size() > 1) fn.label(into[w]);
-        int sl = add({.op = ir::SLOTS, .a = o}), k = (int)slotKs[w];
+        int sl = add({.op = ir::SLOTS, .flags = (uint8_t)!(slotKs[w] >> 32), .a = o}), k = (int)(uint32_t)slotKs[w];
         if (set) add({.op = ir::SETSLOT, .a = sl, .b = v, .k = k});
         else {
           int g = add({.op = ir::GETSLOT, .a = sl, .k = k});

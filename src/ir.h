@@ -55,7 +55,8 @@ enum Op : uint8_t {
               // code: a number's register
   VMLOAD,     // the word at x28 + k (the VM block; flags 2: the 32-bit word)
   VMSTORE,    // the word at x28 + k = a (-1: zero; flags 2: the 32-bit word)
-  SLOTS,      // instance a's slots (a raw address; a C_HDR branch dominating it checked a's class)
+  SLOTS,      // instance a's slots (a raw address; a C_HDR branch dominating it checked a's class); flags 1: that header
+              // has them inline (no INST_OUT), just after the instance
   GETSLOT,    // slot k of slots a
   SETSLOT,    // slot k of slots a = b
   LISTBASE,   // list a's elements (a raw address; a C_KIND branch dominating it checked a is a list); sub 1: its bytes
@@ -95,7 +96,8 @@ enum Cond : uint8_t {
   C_ISNUM,   // a is a number
   C_NEBITS,  // a's bits differ from k's
   C_NONZERO, // a's bits are not 0 (flags 1: are 0)
-  C_HDR,     // a is an object whose header word is b's bits (a CONST): an instance of one class and slot count
+  C_HDR,     // a is an object whose header word is b's bits (a CONST): an instance of one class and slot count, slots
+             // inline or not (INST_OUT)
   C_NOTXN,   // no transaction is open
   C_KIND,    // a is an object of kind k (flags 1: and its byte of flags is 0: an untyped list)
   C_INBOUNDS,// 0 <= a < b, numbers (flags 1: raw integers)

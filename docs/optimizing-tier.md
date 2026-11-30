@@ -87,6 +87,13 @@ What exists:
     inline, the bytes first where tier 1 saw them (the cache's second word). A byte store checks the value is
     true or false unless it is a constant;
   - safepoints: one that may have run code (`pollEpoch`: a reload, a typed line, a patch) resumes pass 2.
+- **Inline slots.** An instance's slots are just after it, sized when it was made, until a field it has no room for
+  moves them out of line (rt_setf), which sets `INST_OUT` in its header's typed byte. So a header check that saw it
+  clear makes `SLOTS` the instance's address plus its size, not a load (`tests/opt_slots.fut`). An instance is made
+  with room for the fields its class's methods (and its superclasses') name (`Class::minSlots`), so the first, made
+  before the layout has them, doesn't move and has the same header as the rest (it used to move, malloc'd). One that
+  does move has a header of its own: the caches count both as one class, and a field site's ways are a slot and
+  whether it is inline. nbody: 16.2 to 11.5 ms (its Sun is the first Body made).
 - **Clean-up**, iterated: checks propagate along dominance; operations on numbers take their number forms; available
   checks and loads (a fixpoint over loops) drop repeats and forward stored values; a slot read's ABSENT check merges
   into the number check after it; equal constants are one value.
@@ -519,7 +526,7 @@ Each phase lands on its own and keeps every suite passing on native, wasm and de
      elements takes ~45-60 ms (double or integer index alike), fut ~75 ms, C on bytes ~20 ms. Lists of booleans
      now hold bytes (above): 77 ms, 3.6x. The rest is this phase's: integer indices and fewer checks per access.
 5. **Later:**
-   - store fields inline in the instance for classes with declared fields (one load instead of two);
+   - fields read and written inline in the instance, one load instead of two: done (Clean-up, above);
    - polymorphic inline caches (2-4 classes) with matching speculation: done, fields and method calls (above);
    - optimizing inside `atomic`.
 

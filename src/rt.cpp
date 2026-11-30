@@ -101,11 +101,12 @@ extern "C" void AnnotateIgnoreWritesBegin(const char*, int), AnnotateIgnoreWrite
 #define TSAN_UNSEEN_END()
 #endif
 // Polymorphic sites: a cache filled for one class's instances, then another's, keeps each (header, val) it held here
-// (up to 4), which the optimizing tier reads (polyIC) to test the header against each. A fifth makes the site
-// megamorphic: it records no more.
+// (up to 4 classes), which the optimizing tier reads (polyIC) to test the header against each. A fifth makes the site
+// megamorphic: it records no more. (A class's instances whose slots moved out of line have a header of their own,
+// INST_OUT: its first, made before the layout had its fields, often has; they count as the class.)
 static std::unordered_map<int, std::vector<IC>> polys;  // (under icMu)
 static uint8_t polyMega[MAXIC];
-static bool instKey(uint64_t k) { return (k & 0xffff) == (uint64_t)K::Inst && (k >> 16 & 0xffff) != 0xffff; }
+static bool instKey(uint64_t k) { return (k & (0xffff & ~((uint64_t)INST_OUT << 8))) == (uint64_t)K::Inst && (k >> 16 & 0xffff) != 0xffff; }
 static void icFill(IC* ic, IC v) {
   IC old = *ic;
   *ic = v;
@@ -118,7 +119,11 @@ static void icFill(IC* ic, IC v) {
     if (at != p.end()) *at = e;
     else p.push_back(e);
   }
-  if (p.size() > 4) polyMega[i] = 1, polys.erase((int)i);
+  auto cls = [](const IC& e) { return e.key & ~((uint64_t)INST_OUT << 8); };
+  size_t classes = 0;  // (no allocation: this runs at each miss of a site that changes class)
+  for (size_t a = 0; a < p.size(); a++)
+    classes += std::none_of(p.begin(), p.begin() + a, [&](const IC& q) { return cls(q) == cls(p[a]); });
+  if (classes > 4 || p.size() > 8) polyMega[i] = 1, polys.erase((int)i);
 }
 std::vector<IC> polyIC(int i) {
   Locked g(icMu);
@@ -644,8 +649,9 @@ static V rt_getf(V o, uint64_t s, IC* ic) {
 // What JIT constructors read from a class: a new instance has room for every field the class has had so far.
 // Hold layoutMu. Isolates construct while it changes: the cell size is written (one word) before the header that
 // says how many slots, and constructors read the header first (ldar), so a cell always has room for its slots.
+static u32 instCap(Class* c) { return (u32)std::min<size_t>(std::max<size_t>(c->layout.size(), c->minSlots), 0xffff); }
 void reshape(Class* c) {
-  u32 cap = (u32)std::min<size_t>(c->layout.size(), 0xffff);
+  u32 cap = instCap(c);
   int k = sizeClass(sizeof(Inst) + cap * 8);
   uint64_t run = u32((char*)&vm->runs[k] - (char*)vm) | (uint64_t)(k < NCLS ? sizeClasses[k] : 16) << 32;  // too big: runs[NCLS] is empty, so 16 never fits
   __atomic_store_n((uint64_t*)&c->irun, run, __ATOMIC_RELAXED);
@@ -667,13 +673,13 @@ static V rt_setf(V o, uint64_t s, V v, IC* ic) {
   }
   u32 i = (u32)f;
   if (i >= in->nslots) {  // a field this instance had no room for: move the slots out of line
-    u32 n = (u32)in->cls->layout.size();
+    u32 n = (u32)std::max<size_t>(in->cls->layout.size(), in->cls->minSlots);
     if (n > 0xffff) ERR("@limit too many fields");
     V* s = (V*)malloc(n * 8);
     std::copy(in->slots, in->slots + in->nslots, s), std::fill(s + in->nslots, s + n, ABSENT);
     if (in->slots != in->inl()) free(in->slots);
     else gcOwn(in);  // the GC frees the slots when the instance dies
-    in->slots = s, in->nslots = (uint16_t)n;
+    in->slots = s, in->nslots = (uint16_t)n, in->typed |= INST_OUT;
   }
   const Class::FieldType* ty = in->cls->typed((int)s);
   if (ty && !typeAccepts(ty->type, v, ty->site)) typeFail(ty->site, v, RA(), ty->type);
@@ -876,7 +882,7 @@ static void* rt_prep(V* w, uint64_t n, uint64_t sym, V sup, IC* ic) {
       Locked g(layoutMu);
       reshape(c);
     }
-    u32 cap = (u32)std::min<size_t>(c->layout.size(), 0xffff);
+    u32 cap = instCap(c);
     Inst* in = make<Inst>(cap * 8);
     in->cls = c, in->cid = c->id, in->nslots = (uint16_t)cap, in->slots = in->inl();
     for (V* p = in->slots; p < in->slots + cap; p++) __atomic_store_n(p, ABSENT, __ATOMIC_RELAXED);  // no memset call
