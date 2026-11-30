@@ -732,6 +732,114 @@ static int inspectCommand(int argc, char** argv, bool refs) {
   return 0;
 }
 
+
+// fut --replay log --profile out --passes counts,samples,wall [--repeat n] file.fut: one run per pass (samples: n
+// runs, summed), each from the same replay log, so each measures the same work with one instrument and none
+// measures another's overhead. Their reports go to out, one after another; they must end in the same state (a
+// profiler that changed the run would show here), else the exit status is 1.
+namespace {
+using Flat = std::vector<std::pair<std::string, std::string>>;  // a flat JSON object: key, raw value
+Flat flatJson(const std::string& l) {
+  Flat o;
+  size_t i = l.find('{');
+  if (i == std::string::npos) return o;
+  auto str = [&](size_t& k) {  // a string from l[k] == '"'; k past it; raw
+    size_t a = k++;
+    while (k < l.size() && l[k] != '"') k += l[k] == '\\' ? 2 : 1;
+    return l.substr(a, ++k - a);
+  };
+  for (size_t k = i + 1; k < l.size();) {
+    while (k < l.size() && (l[k] == ',' || l[k] == ' ')) k++;
+    if (k >= l.size() || l[k] != '"') break;
+    std::string key = str(k);
+    key = key.substr(1, key.size() - 2);
+    k++;  // ':'
+    size_t a = k;
+    if (l[k] == '"') str(k);
+    else for (int d = 0; k < l.size() && (d || (l[k] != ',' && l[k] != '}')); k++) d += (l[k] == '{' || l[k] == '[') - (l[k] == '}' || l[k] == ']');
+    o.push_back({key, l.substr(a, k - a)});
+  }
+  return o;
+}
+std::string field(const Flat& f, const std::string& k) { for (auto& [a, b] : f) if (a == k) return b; return ""; }
+std::string unflat(const Flat& f) {
+  std::string o = "{";
+  for (auto& [k, v] : f) o += (o.size() > 1 ? "," : "") + ("\"" + k + "\":" + v);
+  return o + "}";
+}
+// n sample reports as one: the counts summed, by function, line and stack (frames: the first run's)
+std::string mergeSamples(const std::vector<std::string>& reports) {
+  Flat head;
+  std::vector<std::string> order;
+  std::map<std::string, Flat> recs;
+  std::string frames;
+  static const std::set<std::string> sums = {"samples", "outside", "compile", "gc", "dropped", "self", "native", "total", "n", "seconds"};
+  for (size_t r = 0; r < reports.size(); r++) {
+    std::istringstream in(reports[r]);
+    for (std::string l; std::getline(in, l);) {
+      Flat f = flatJson(l);
+      std::string t = field(f, "type");
+      if (t == "\"frames\"" || t == "\"frame\"") { if (!r) frames += l + "\n"; continue; }
+      std::string key = t == "\"profile\"" ? "" : t + field(f, "file") + field(f, "name") + field(f, "line") + field(f, "stack");
+      Flat& into = t == "\"profile\"" ? head : recs[key];
+      if (into.empty()) { into = f; if (t != "\"profile\"") order.push_back(key); continue; }
+      for (auto& [k, v] : into)
+        if (sums.count(k)) {
+          double a = atof(v.c_str()) + atof(field(f, k).c_str());
+          char b[64];
+          snprintf(b, sizeof b, k == "seconds" ? "%.6f" : "%.0f", a);
+          v = b;
+        }
+    }
+  }
+  head.push_back({"runs", std::to_string(reports.size())});
+  std::string o = unflat(head) + "\n";
+  for (auto& k : order) o += unflat(recs[k]) + "\n";
+  return o + frames;
+}
+}  // namespace
+static int profilePasses(const std::vector<std::string>& passes, int repeat, const std::string& out, const std::vector<std::string>& rest) {
+  char exe[PATH_MAX];
+  uint32_t n = sizeof exe;
+  if (_NSGetExecutablePath(exe, &n)) return fputs("fut --passes: where is this binary?\n", stderr), 2;
+  std::string all, state0;
+  int status = 0;
+  for (auto& p : passes) {
+    std::vector<std::string> reports;
+    for (int k = 0; k < (p == "samples" ? repeat : 1); k++) {
+      std::string tmp = out + ".pass";
+      std::vector<std::string> a = {exe, "--profile", tmp, "--pass", p};
+      a.insert(a.end(), rest.begin(), rest.end());
+      std::vector<char*> av;
+      for (auto& x : a) av.push_back(x.data());
+      av.push_back(nullptr);
+      pid_t pid;
+      posix_spawn_file_actions_t fa;
+      posix_spawn_file_actions_init(&fa);
+      if (!all.empty() || k) posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);  // (its output: the first run's)
+      int e = posix_spawn(&pid, exe, &fa, nullptr, av.data(), environ);
+      posix_spawn_file_actions_destroy(&fa);
+      if (e) return errno = e, perror("fut --passes"), 2;
+      int st;
+      while (waitpid(pid, &st, 0) < 0) if (errno != EINTR) return perror("fut --passes"), 2;
+      std::ifstream in(tmp);
+      std::string text((std::istreambuf_iterator<char>(in)), {});
+      unlink(tmp.c_str());
+      if (text.empty()) return fprintf(stderr, "fut --passes: the %s pass wrote no profile (exit status %d)\n", p.c_str(), WIFEXITED(st) ? WEXITSTATUS(st) : -1), 1;
+      reports.push_back(text);
+    }
+    std::string rep = reports.size() > 1 ? mergeSamples(reports) : reports[0];
+    for (auto& r : reports) {
+      std::string state = field(flatJson(r.substr(0, r.find('\n'))), "state");
+      if (state0.empty()) state0 = state;
+      else if (state != state0)
+        fprintf(stderr, "fut --passes: the %s pass ended in another state (%s, not %s): it didn't do what the others did\n", p.c_str(), state.c_str(), state0.c_str()), status = 1;
+    }
+    all += rep;
+  }
+  if (!(std::ofstream(out) << all)) return fprintf(stderr, "fut: cannot write %s\n", out.c_str()), 2;
+  return status;
+}
 int main(int argc, char** argv) {
   onCrash();
   findStd();
@@ -749,9 +857,10 @@ int main(int argc, char** argv) {
   TestRun topts;
   std::vector<std::string> testFiles;
   std::string replayLog, savePatch, runPatch, publishDir, profilePath;
-  int profilePassWanted = PASS_COUNTS;
+  int profilePassWanted = PASS_COUNTS, profileRepeat = 1;
+  std::vector<std::string> profilePassList, passArgs;  // --passes; and the arguments each pass gets besides
   bool record = false;
-  const char* usage = "usage: fut [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log | --profile out [--pass counts|samples]] [file.fut]   (no file: REPL)\n"
+  const char* usage = "usage: fut [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log | --profile out [--pass counts|samples|wall] [--passes p,q --repeat n]] [file.fut]   (no file: REPL)\n"
                       "       fut --save-patch out file.fut   (the program compiled: this binary runs it with fut --patch out)\n"
                       "       fut bundle [-o App.app] file.fut   (a macOS app that runs it without its sources)\n"
                       "       fut --publish dir file.fut   (a patch in dir each time it changes: fut-run dir follows them)\n"
@@ -799,8 +908,14 @@ int main(int argc, char** argv) {
       std::string p = argv[++i];
       if (p == "counts") profilePassWanted = PASS_COUNTS;
       else if (p == "samples") profilePassWanted = PASS_SAMPLES;
-      else return fprintf(stderr, "fut: --pass counts or samples, not %s\n", p.c_str()), 2;
-    }
+      else if (p == "wall") profilePassWanted = PASS_WALL;
+      else return fprintf(stderr, "fut: --pass counts, samples or wall, not %s\n", p.c_str()), 2;
+    } else if (a == "--passes" && i + 1 < argc && !testMode) {
+      std::stringstream ps(argv[++i]);
+      for (std::string p; std::getline(ps, p, ',');)
+        if (p == "counts" || p == "samples" || p == "wall") profilePassList.push_back(p);
+        else return fprintf(stderr, "fut: --passes takes counts, samples and wall, not %s\n", p.c_str()), 2;
+    } else if (a == "--repeat" && i + 1 < argc && atoi(argv[i + 1]) > 0 && !testMode) profileRepeat = atoi(argv[++i]);
     else if (a == "-w" && !testMode) watch = verbose = true;
     else if (a == "-v") verbose = true;
     else if (a == "--asm") asmMode = true;
@@ -813,6 +928,16 @@ int main(int argc, char** argv) {
     }
   }
   if (testMode && !isolateSeed) isolateSeed = 1;
+  if (!profilePassList.empty()) {  // several passes, each a run of its own (profilePasses)
+    if (profilePath.empty() || replayLog.empty() || record)
+      return fputs("fut: --passes runs the program once per pass: give --profile out and --replay log (only a replay does the same work again)\n", stderr), 2;
+    for (int i = 1; i < argc; i++) {
+      std::string a = argv[i];
+      if ((a == "--profile" || a == "--pass" || a == "--passes" || a == "--repeat") && i + 1 < argc) i++;
+      else passArgs.push_back(a);
+    }
+    return profilePasses(profilePassList, profileRepeat, profilePath, passArgs);
+  }
   if (testFiles.size() > 1) {
     int result = 0;
     for (auto& file : testFiles) {

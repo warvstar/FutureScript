@@ -144,6 +144,69 @@ static std::string declFields(const std::string& file, const std::string& name) 
 }
 int profilePass = -1;  // (none: not profiling)
 
+// The program's state, as a hash: every global's value, followed through lists, maps, instances and closures,
+// by content (numbers by their bits, strings by their bytes, an object seen before by when it was first seen), never
+// by address. Functions and classes are code: only their names count. A pass that measured the run without
+// changing it ends in the same state as the others: the profile says so (header "state"), and replays compare them.
+std::string stateFingerprint() {
+  uint64_t h = 1469598103934665603ull;
+  auto mix = [&](uint64_t v) { for (int i = 0; i < 8; i++) h = (h ^ ((v >> (8 * i)) & 0xff)) * 1099511628211ull; };
+  std::unordered_map<Obj*, uint64_t> seen;
+  std::vector<V> todo;
+  for (int g = MAXG; g-- > 0;) todo.push_back(vm->globals[g]);
+  while (!todo.empty()) {
+    V v = todo.back();
+    todo.pop_back();
+    if (!isObj(v)) { mix(v); continue; }
+    Obj* o = obj(v);
+    auto [it, fresh] = seen.try_emplace(o, seen.size());
+    if (!fresh) { mix(0xfeed0000ull | it->second); continue; }
+    mix(uint64_t(o->kind) << 56);
+    switch (o->kind) {
+      case K::Str: for (char c : ((Str*)o)->sv()) h = (h ^ (unsigned char)c) * 1099511628211ull; mix(((Str*)o)->len); break;
+      case K::List: {
+        auto* l = (List*)o;
+        mix(l->size());
+        if (l->compact()) for (uint8_t b : l->bits) mix(b);
+        else for (size_t i = l->vals.size(); i-- > 0;) todo.push_back(l->vals[i]);
+        break;
+      }
+      case K::Map: {
+        auto* m = (Map*)o;
+        mix(m->e.size());
+        for (size_t i = m->e.size(); i-- > 0;) todo.push_back(m->e[i].second), todo.push_back(m->e[i].first);
+        break;
+      }
+      case K::Inst: {
+        auto* in = (Inst*)o;
+        u32 n = in->cls->layout.size();
+        mix((uint64_t)in->cls->name), mix(n);
+        for (u32 i = n; i-- > 0;) todo.push_back(in->slots[i]);
+        break;
+      }
+      case K::Clo: {
+        auto* c = (Clo*)o;
+        mix((uint64_t)c->fn->name), mix(c->n);
+        for (u32 i = c->n; i-- > 0;) todo.push_back(c->env()[i]);
+        break;
+      }
+      case K::Fn: mix((uint64_t)((Fn*)o)->name); break;
+      case K::Class: mix((uint64_t)((Class*)o)->name); break;
+      case K::Buf: {
+        auto* b = (Buf*)o;
+        mix(b->n), mix((uint64_t)b->et);
+        for (size_t i = 0, n = b->p ? b->n * bufElem(b->et) : 0; i < n; i++) h = (h ^ b->p[i]) * 1099511628211ull;
+        break;
+      }
+      default: break;  // a fiber, a channel, a task, a JavaScript value: that there is one
+    }
+  }
+  char hex[17];
+  snprintf(hex, sizeof hex, "%016llx", (unsigned long long)h);
+  return hex;
+}
+static double startedAt;
+
 // ---- frames: present() (or frameMark()) ends one ----
 namespace {
 struct FrameRec { double ms; uint64_t steps, allocs; };
@@ -203,9 +266,15 @@ static std::string framesReport() {  // the frames' summary, then each frame
   return o;
 }
 static std::string samplesReport();
+static std::string runFields() {  // every header's: the run's wall time and its end state
+  char b[96];
+  snprintf(b, sizeof b, ",\"seconds\":%.6f,\"state\":\"", now() - startedAt);
+  return b + stateFingerprint() + "\"";
+}
 // One JSON object per line: a header, then each function that ran, by file, line and name.
 std::string profileReport() {
   if (profilePass == PASS_SAMPLES) return samplesReport();
+  if (profilePass == PASS_WALL) return "{\"type\":\"profile\",\"version\":1,\"pass\":\"wall\"" + runFields() + "}\n" + framesReport();
   credit();
   std::lock_guard<std::mutex> lock(entriesMu);
   std::vector<const Entry*> ran;
@@ -215,7 +284,7 @@ std::string profileReport() {
   std::sort(ran.begin(), ran.end(), [](const Entry* a, const Entry* b) {
     return a->file != b->file ? a->file < b->file : a->line != b->line ? a->line < b->line : a->name < b->name;
   });
-  std::string o = "{\"type\":\"profile\",\"version\":1,\"pass\":\"counts\",\"allocs\":" + std::to_string(allocs) +
+  std::string o = "{\"type\":\"profile\",\"version\":1,\"pass\":\"counts\"" + runFields() + ",\"allocs\":" + std::to_string(allocs) +
                   ",\"topAllocs\":" + std::to_string(topAllocs) + "}\n";
   for (const Entry* e : ran)
     o += "{\"type\":\"fn\",\"file\":" + jsonStr(e->file) + ",\"name\":" + jsonStr(e->name) + ",\"line\":" + std::to_string(e->line) +
@@ -347,7 +416,7 @@ void profileThread() {
   nthreads.store(k + 1, std::memory_order_release);
 }
 bool profileStart(int pass, double every) {
-  profilePass = pass, frameAt = now();
+  profilePass = pass, frameAt = startedAt = now();
   if (pass == PASS_COUNTS) return profOn = noTier = inferEffectsWanted = true;
   inferEffectsWanted = true;  // (each function's line range and hashes, for the report)
   if (pass == PASS_SAMPLES) {
@@ -366,9 +435,9 @@ static std::string samplesReport() {
   std::lock_guard<std::mutex> lock(aggMu);
   std::lock_guard<std::mutex> lock2(entriesMu);
   char head[256];
-  snprintf(head, sizeof head, "{\"type\":\"profile\",\"version\":1,\"pass\":\"samples\",\"interval\":%g,\"samples\":%llu,\"outside\":%llu,\"compile\":%llu,\"gc\":%llu,\"dropped\":%llu}\n",
+  snprintf(head, sizeof head, "\"interval\":%g,\"samples\":%llu,\"outside\":%llu,\"compile\":%llu,\"gc\":%llu,\"dropped\":%llu}\n",
            interval, (unsigned long long)taken, (unsigned long long)outside, (unsigned long long)compiling, (unsigned long long)collecting, (unsigned long long)dropped.load());
-  std::string o = head;
+  std::string o = "{\"type\":\"profile\",\"version\":1,\"pass\":\"samples\"" + runFields() + "," + head;
   std::vector<std::pair<std::pair<std::string, std::string>, Agg>> fs(fns.begin(), fns.end());
   auto lineOf = [](const std::pair<std::string, std::string>& k) { auto it = decls.find(k.first + '\0' + k.second); return it == decls.end() ? 0 : it->second.line; };
   std::sort(fs.begin(), fs.end(), [&](auto& a, auto& b) { return a.first.first != b.first.first ? a.first.first < b.first.first : lineOf(a.first) != lineOf(b.first) ? lineOf(a.first) < lineOf(b.first) : a.first.second < b.first.second; });
@@ -383,9 +452,9 @@ static std::string samplesReport() {
 uint8_t* profileActivitySlot() { return nullptr; }
 void profileThread() {}
 bool profileStart(int pass, double) {
-  profilePass = pass, frameAt = now();
+  profilePass = pass, frameAt = startedAt = now();
   if (pass == PASS_COUNTS) return profOn = noTier = inferEffectsWanted = true;
-  return false;  // (samples: natively only)
+  return pass == PASS_WALL ? inferEffectsWanted = true : false;  // (samples: natively only)
 }
 static std::string samplesReport() { return ""; }
 #endif

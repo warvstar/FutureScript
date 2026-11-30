@@ -575,7 +575,8 @@ u32* codeStartOf(void* pc);            // the compiled code holding pc (codeMu h
 struct CodeFrame { const std::string *name, *file; int line; };
 int codeFrames(uintptr_t pc, CodeFrame* out, int max);  // the fut frames at instruction pc, innermost first (codeMu held)
 bool inJitCode(uintptr_t p);
-enum { PASS_COUNTS, PASS_SAMPLES };
+enum { PASS_COUNTS, PASS_SAMPLES, PASS_WALL };
+std::string stateFingerprint();  // the program's state by content (profile.cpp)
 extern int profilePass;  // -1: not profiling
 bool profileStart(int pass, double every);  // before the program compiles; false: not on this platform
 // What a sampled thread is doing besides running code (--pass samples tells them apart): set for a scope.

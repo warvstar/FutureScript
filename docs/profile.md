@@ -40,6 +40,24 @@ A function's record gets `callsPerFrame` (and `itersPerFrame`): how many frames 
 keyed by the lower bound. A total says how much; the distribution says whether it is the same every frame or a
 spike, and how big N gets, which is what deciding where code should run (the GPU, gangs of lanes) turns on.
 
+## wall, and several passes over one replay
+
+`--pass wall` measures nothing but the run's wall time (`seconds`) and its frames: the program as it runs
+unprofiled. Every header has `seconds` and `state`: a hash of the program's state at exit (every global's value,
+followed through lists, maps, instances and closures, by content, never by address).
+
+A replay does the same work every time (`fut --record log game.fut`, then `--replay log`), so one recording can be
+measured once per instrument:
+
+```
+fut --replay play.log --profile out --passes counts,samples,wall --repeat 20 game.fut
+```
+
+runs the program once per pass (the samples pass 20 times, its counts summed: 20 replays of a 16 ms hitch at 1 kHz
+give some 300 samples of it), and writes their reports to `out`, one after another. Each must end in the same
+`state`; one that doesn't changed what the program did, and the exit status is 1. Only the first run's output is
+shown. Without a replay, runs differ, so `--passes` asks for one.
+
 ## samples: where the time goes
 
 ```

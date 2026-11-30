@@ -1857,6 +1857,40 @@ def runner_profile_frames(exe):
     return ok, f"{r.stderr}\n  {out.read_text() if out.exists() else ''}"
 
 
+PASSES_SRC = """var scores = []
+fn roll() { return floor(random() * 100) }
+fn sim(n) {
+  var s = 0
+  for i in 0..n { s += roll() % 7 }
+  return s
+}
+for f in 0..4 {
+  scores.push(sim(100000))
+  frameMark()
+}
+print(len(scores))
+"""
+
+
+def runner_profile_passes(exe):
+    """fut --replay log --profile out --passes counts,samples,wall: a run per pass from the same log, each ending in
+    the same state (the header's fingerprint), which unreplayed runs of a random program don't."""
+    if exe.suffix == ".wasm":
+        return True, ""  # (natively: a run per pass is a process per pass)
+    d = ROOT / "build" / "profile"
+    tree(d, {"p.fut": PASSES_SRC})
+    src, log, out = d / "p.fut", d / "p.log", d / "p.prof"
+    rec = subprocess.run([str(exe), "--record", str(log), str(src)], capture_output=True, text=True, timeout=60)
+    r = subprocess.run([str(exe), "--replay", str(log), "--profile", str(out), "--passes", "counts,samples,wall", "--repeat", "2", str(src)], capture_output=True, text=True, timeout=120)
+    heads = [json.loads(l) for l in out.read_text().splitlines() if '"type":"profile"' in l] if out.exists() else []
+    lone = subprocess.run([str(exe), "--profile", str(out), "--passes", "counts", str(src)], capture_output=True, text=True, timeout=60)
+    a, b = (subprocess.run([str(exe), "--profile", str(d / f"{k}.prof"), "--pass", "wall", str(src)], capture_output=True, text=True, timeout=60) for k in "ab")
+    sa, sb = (json.loads((d / f"{k}.prof").read_text().splitlines()[0])["state"] for k in "ab")
+    ok = (rec.returncode == 0 and r.returncode == 0 and r.stdout == "4\n" and [h["pass"] for h in heads] == ["counts", "samples", "wall"]
+          and len({h["state"] for h in heads}) == 1 and heads[1].get("runs") == 2 and lone.returncode == 2 and "--replay" in lone.stderr and sa != sb)
+    return ok, f"{r.stdout!r} {r.stderr!r}\n  heads: {heads!r}\n  states: {sa} {sb}"
+
+
 SAMPLES_SRC = """fn spin(n) {
   var s = 0
   for i in 0..n { s += i % 7 }
@@ -1906,6 +1940,7 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut --profile: exact counts per function, the same on every platform", runner_profile),
                 ("fut --profile --pass samples: time by function, line and stack", runner_profile_samples),
                 ("fut --profile: per-frame steps, allocations and histograms", runner_profile_frames),
+                ("fut --profile --passes: a replay per pass, all ending in the same state", runner_profile_passes),
                 ("fut test --json: statuses, details, output", runner_json),
                 ("fut test: parallel processes, native fallback, timeouts", runner_parallel),
                 ("packages: names, interfaces, boundaries, versions", runner_packages),
