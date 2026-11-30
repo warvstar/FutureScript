@@ -48,3 +48,9 @@ print("{from(xs, 1, 10)} {bytes(fs, 10)} {guarded(xs, 20)} {from(xs, 1, 10.5)}")
 try { print(bytes(fs, 11)) } catch e { print(e) }  // expect: index 10 out of range (len 10)
 try { print(from(xs, 1, 12)) } catch e { print(e) }  // expect: index 11 out of range (len 10)
 try { print(from(xs, -1, 10)) } catch e { print(e) }  // expect: index -1 out of range (len 10); use l[l.len() - 1] for the last element
+// inner loops: the bound an outer entry checked, and a start one past the outer counter, unchecked again
+fn pairs(xs) { var s = 0 var n = len(xs) for i in 0..n { var j = i + 1 while j < n { s += xs[i] * xs[j] j += 1 } } return s }
+fn tri(n) { var s = 0 for i in 0..n { for j in i + 1..n { s += j - i } } return s }
+fn big(a) { var s = 0 for i in a..a + 3 { var j = i + 1 while j < a + 4 { s += j - i j += 1 } } return s }
+for r in 0..300 { pairs(xs) tri(7) big(5) }
+print("{pairs(xs)} {tri(7)} {tri(7.5)} {big(9007199254740988)} {big(-2.5)}")  // expect: 870 56 84 10 10

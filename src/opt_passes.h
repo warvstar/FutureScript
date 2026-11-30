@@ -447,6 +447,21 @@ struct Passes {
     struct Drop { int p, rp, H; std::map<int, int> rawAdd; };
     std::vector<Drop> drops;  // counters bounded by their loop's test: made from the raw copy where used
     std::vector<int> inRange;  // bounds checks the loop's entry made (folded after every loop is found)
+    struct Made { int r; std::vector<char> in; };
+    std::map<int, Made> wholeRaw;  // a value an entry checked whole -> its raw copy, made there: good in that loop's blocks
+    std::set<int> upCounters;      // counters going up under their loop's test's bound (< 2^53): one more is still exact
+    auto knownRaw = [&](int v, Loop& L) {  // v's raw copy from an enclosing loop's entry, or -1
+      auto it = wholeRaw.find(v);
+      return it != wholeRaw.end() && L.H < (int)it->second.in.size() && it->second.in[L.H] ? it->second.r : -1;
+    };
+    auto onePast = [&](int v) {  // v = c + 1 for such a counter c (whose raw copy is in raw): c, or -1
+      Ins& d = f.ins[v];
+      if (d.op != ir::FBIN || d.sub != O_ADD) return -1;
+      for (auto [x, y] : {std::pair{R(d.a), R(d.b)}, std::pair{R(d.b), R(d.a)}})
+        if (upCounters.count(x) && raw.count(x) && isConst(y) && y && f.ins[y].ty == ir::NUM &&
+            std::bit_cast<double>((uint64_t)f.ins[y].k) == 1.0) return x;
+      return -1;
+    };
     for (int e : rpo) {
       Loop L;
       if (!loopAt(e, L)) continue;
@@ -525,8 +540,10 @@ struct Passes {
         std::vector<int> made;
         for (int v : {init, step}) made.push_back(v);
         for (int m : bounds) if (std::find(made.begin(), made.end(), m) == made.end()) made.push_back(m);
+        std::vector<int> checked;  // (made whole here: inner loops may use the raw copies)
         for (int v : made)
-          if (!whole(v) && !raw.count(v) && !lenOf(v)) guard({.op = ir::BRANCH, .sub = ir::C_WHOLE, .a = v});
+          if (!whole(v) && !raw.count(v) && !lenOf(v) && knownRaw(v, L) < 0 && onePast(v) < 0)
+            guard({.op = ir::BRANCH, .sub = ir::C_WHOLE, .a = v}), checked.push_back(v);
         if (drop && !isConst(step)) {
           if (raw.count(step)) guard({.op = ir::BRANCH, .sub = ir::C_ICMP, .k = O_GT, .a = raw[step], .b = f.add({.op = ir::CONST, .ty = ir::ANY, .k = 0})});
           else guard({.op = ir::CONST, .k = step});
@@ -538,6 +555,8 @@ struct Passes {
           if (rawOf.count(v)) return rawOf[v];
           int r;
           if (raw.count(v)) r = raw[v];
+          else if (int k = knownRaw(v, L); k >= 0) r = k;
+          else if (int c = onePast(v); c >= 0) r = f.add({.op = ir::IADD, .a = raw[c], .b = f.add({.op = ir::CONST, .ty = ir::ANY, .k = 1})});
           else if (whole(v)) r = f.add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)num(v)});
           else if (lenOf(v)) {
             if (!rawLen.count(v)) {
@@ -550,6 +569,7 @@ struct Passes {
           return rawOf[v] = r;
         };
         for (int v : made) make(v);
+        for (int v : checked) wholeRaw[v] = {rawOf[v], L.in};
         int r0 = make(init), rs = make(step);
         f.add({.op = ir::JMP}), between(n);
         // the raw phi, and its adds next to the number's
@@ -612,6 +632,8 @@ struct Passes {
           }
         }
         if (drop) drops.push_back({p, rp, L.H, rawAdd});
+        // (under a bound checked whole, or a length: below 2^53, so one more is exact)
+        if (drop && !down && (testOp == O_LT || testOp == O_LE)) upCounters.insert(p);
       }
     }
     for (int u : inRange)

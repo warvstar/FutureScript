@@ -101,7 +101,10 @@ What exists:
   test, a raw bounds check of the counter where the test's true way dominates, against a length the loop doesn't
   change, is made once at the entry instead (start >= 0, the bound <= the list's whole length: bytes' plus values',
   one of them 0), failing to the resume point; not under another compare of the counter (`if i < len(xs)`), whose
-  bound may well pass the length. A store of `true` or
+  bound may well pass the length. An inner loop's entry reuses what an enclosing loop's entry made: a value
+  checked whole there is not checked again (its raw copy is good in all that loop's blocks), and a start that is one
+  more than an enclosing counter going up under its bound (below 2^53, so the sum is exact) is that counter's raw
+  copy plus 1, unchecked. nbody's inner loop runs about twice per entry: 20.3 -> 17.4 ms natively (C 8.8). A store of `true` or
   `false` into a list tier 1 never saw as bytes tries the bytes first.
 - arm64 layout (`chain()`, `FUT_OPT_NOCHAIN=1`): a jump to a loop's test (its head, or a test-only block the head
   jumps to) makes the phi moves and the test itself, so the back-edge is the loop's one branch; where an element
