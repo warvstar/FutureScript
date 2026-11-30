@@ -2978,7 +2978,6 @@ struct Compiler : Gen, Namespaces {
     }
     int arity = (int)homes.size();
     if (arity > 64) fail("@limit too many parameters");
-    lastOpt = opt | rest << 8;
     if (eff) {
       f.paramHomes.assign(homes.begin() + first, homes.end());
       for (auto& [s, ty] : ptys) eff->params.push_back(s);
@@ -3007,6 +3006,7 @@ struct Compiler : Gen, Namespaces {
     if (!f.arrow) block();
     else scope([&] { while (!accept('}')) at(T_EOF) ? fail("@syntax expected '}'") : item(Statement, [&] { stmt(); }); });
     if (f.live) f.retNum = false;  // can end without a return: returns nil
+    lastOpt = opt | rest << 8;  // (after the body: a lambda in it sets its own)
     if (f.inl) return finish(), F = outer, arity;  // (inlined: its code is in the caller's)
     pend.push_back({stub, fn, arity | opt << 16 | rest << 24, finish(), owner, f.lambda || f.test, {}, envFor(file)});  // a test body is installed like a lambda; arity: as shapeOf
     if (tier && (f.lambda || spans[nm].end)) {

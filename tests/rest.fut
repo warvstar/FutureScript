@@ -32,3 +32,9 @@ var iso = spawn tag("iso", "-", 1, 2)
 print(iso.join()) // expect: iso:-:[1, 2]
 var iso2 = spawn sum(...xs)
 print(iso2.join()) // expect: 6
+// a lambda in a function's body doesn't change that function's optional or rest parameters
+fn later(a, b, c?, d?) { return fn() { return [a, b, c, d] } }
+fn tail(a, ...r) { var g = fn(x?) { return x } return [a, r, g()] }
+var through = fn(f, ...args) { return f(...args) }
+print(through(later, 1, 2)(), through(later, 1, 2, 3)(), arity(later)) // expect: [1, 2, nil, nil] [1, 2, 3, nil] [2, 4]
+print(through(tail, 1, 2, 3), arity(tail)) // expect: [1, [2, 3], nil] [1, nil]
