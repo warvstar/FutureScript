@@ -1458,6 +1458,74 @@ test "record and replay: a frame's draws, drawn again on the CPU" {
   h.record(false)
 }
 
+type DrawArgs = {draw: storage<list<u32>>}
+gpu compute(1) fn sixVertices(c: ComputeIn, a: DrawArgs) {
+  a.draw[0] = 6
+  a.draw[1] = 1
+  a.draw[2] = 0
+  a.draw[3] = 0
+}
+gpu fn stripes(uv: vec2f, k: num): vec4f {
+  var s = 0.0
+  var i = 0.0
+  while i < uv.x * 8 { s += k i += 1 }
+  return vec4f(uv.x, s, uv.y, 1)
+}
+test "record and replay: dispatches, passes into textures, paint and drawIndirect, and what each line cost" {
+  var h = gpu.open({headless: true, width: 32, height: 32}).record(true)
+  var tex = h.texture({width: 32, height: 32})
+  var args = h.zeros(16)
+  h.dispatch(h.compute({entry: sixVertices, groups: [h.group({draw: args})]}), [1])  // the GPU's draw count
+  h.pass({target: tex}).paint(stripes, [0.0625])
+  var f = h.frame(0x203040)
+  f.draw(h.render({vertex: groundVs, fragment: groundFs, groups: [h.group({albedo: tex, smooth: h.sampler({filter: "linear"})})], draw: "strip"}), nil, 4)
+  f.drawIndirect(h.render({vertex: perspVs, fragment: perspFs, depth: true, blend: true}), nil, args, 0)
+  var r = h.replay({profile: true})
+  expect differ(tex.read(0, nil), r.passes[0].colors[0].levels[0]).most <= 1
+  expect differ(h.pixels(), r.colors[0].levels[0]).most <= 4
+  var kinds = []
+  for x in r.profile { kinds.push(x.kind) }
+  expect kinds == ["dispatch", "draw", "draw"]
+  var c = r.profile[0].compute
+  expect c.name == "sixVertices" && c.invocations == 1 && c.lines.len() == 4
+  var d = r.profile[2]
+  expect d.vertex.invocations == 6 && d.fragment.invocations == d.fragments && d.fragments > 0 && d.helpers >= 0
+  expect d.fragment.lines[0].file.has("gpu_test.fut") && d.fragment.laneFill > 0 && d.fragment.laneFill <= 1
+  var shaded = 0
+  for n in r.shaded { shaded += n }
+  expect shaded == r.profile[1].fragments + d.fragments && r.cost.len() == 32 * 32
+  // a frame later: its log starts again, with what the GPU holds read back where it is used
+  var f2 = h.frame(0)
+  f2.drawIndirect(h.render({vertex: perspVs, fragment: perspFs}), nil, args, 0)
+  expect differ(h.pixels(), h.replay().colors[0].levels[0]).most <= 4
+  expect h.draws[0].op == "frame"
+  // a WGSL dispatch can't run on the CPU: what it set is read back from the GPU, and the replay goes on from there
+  var wargs = h.zeros(16)
+  h.run(h.compute({shader: "@group(0) @binding(0) var<storage, read_write> d: array<u32>;
+@compute @workgroup_size(1) fn main() \{ d[0] = 3u; d[1] = 1u; d[2] = 3u; d[3] = 0u; }", bind: [wargs]}), 1)
+  h.frame(0).drawIndirect(h.render({vertex: perspVs, fragment: perspFs}), nil, wargs, 0)
+  var r3 = h.replay({profile: true})
+  expect differ(h.pixels(), r3.colors[0].levels[0]).most <= 4 && r3.profile[0].vertex.invocations == 3
+  h.record(false)
+}
+test "gpuDispatch and gpuDraw profile: true: each line's work, lane fill, loops and atomics" {
+  var xs = f32s(256)
+  for i in 0..256 { xs[i] = i }
+  var hits = u32s(4)
+  var r = gpuDispatch(hotLoop, {workgroups: 4, groups: [{xs: xs, hits: hits}], profile: true})
+  expect r.invocations == 256 && r.atomics == 256 && r.conflicts == 240  // 64 lanes a gang, on 4 places
+  expect r.loops.len() == 1 && r.loops[0].runs == 256 && r.loops[0].trips["0"] == 32 && r.loops[0].trips["4"] == 128
+  expect r.lines[0].laneFill < 1  // the loop's lanes, idle as the others go on
+  expect gpuDispatch(hotLoop, {workgroups: 1, groups: [{xs: xs, hits: hits}]}) == nil
+}
+type HotData = {xs: storage<list<num>>, hits: storage<list<atomic<u32>>>}
+gpu compute(64) fn hotLoop(c: ComputeIn, d: HotData) {
+  var s = 0.0
+  for i in 0..c.x % 8 { s += d.xs[c.x] * 2 }
+  d.xs[c.x] = s
+  d.hits[c.x % 4].add(1)
+}
+
 // Immediates: a few values each draw or run sets, read by every stage of its pipeline. The device's own where it has
 // them, else a uniform the draw binds after its groups; on the CPU a plain value.
 type Badge = {color: vec4f, at: vec2f, size: num, id: u32}

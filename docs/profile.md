@@ -165,6 +165,36 @@ the profile gets a `{"type":"buffer","site"}` record per line: the buffers made 
 `unused`: a buffer that is read back every frame waits on the GPU every frame; one only drawn could be computed
 there.
 
+## The GPU, as the CPU models it
+
+The CPU runs gpu fns as a GPU does: in gangs of lanes, masked where they diverge. So it can say what each line of a
+draw or dispatch costs, exactly, on any machine, without a GPU's counters:
+
+```
+var r = gpuDispatch(cull, {workgroups: n, groups: [...], profile: true})
+var pic = gpuDraw({vertex: vs, fragment: fs, ..., profile: true})      // pic.profile: {vertex, fragment, cost, shaded}
+g.record(true)  ...one frame...  var r = g.replay({profile: true})     // every dispatch and draw of the frame
+```
+
+Each fn's report: `invocations`; `nodes`, the IR nodes it ran, a lane each (the work); `laneFill`, of the lanes its
+gangs had, those that ran (divergence); `gathers` (a table or local list read with an index that varies across the
+lanes); `byLane` (run a lane at a time: a texture's sample, an atomic); `atomics` and `conflicts` (lanes of a gang on
+the same place as another: they wait on each other); then `lines`, the same by fut line, most work first, and
+`loops`, each loop's runs and how many times it went round (`trips`, a log2 histogram: `{"0": runs that didn't, "1",
+"2": 2-3, "4": 4-7, ...}`), the spread that sets how long a gang's slowest lane keeps the rest waiting. A draw's
+picture also has `cost` (f32s, each pixel's fragments' nodes: where shading costs, as an image), `shaded` (u32s, each
+pixel's fragments: overdraw), and `helpers` (lanes a GPU runs in 2x2 quads outside the triangle: small triangles waste
+them). gpuDispatch runs on one thread when profiling.
+
+`g.replay({profile: true})` does a recorded frame again on the CPU (its dispatches, passes into textures, draws,
+`drawIndirect`s, with counts as the replay's dispatches wrote them, and paints) and returns its picture with `profile`
+(a report for each dispatch and draw, in order), `cost` and `shaded` summed over the frame's draws, and `passes`;
+`fut --profile` gets a `{"type":"gpuReplay"}` record for each fn of each. A buffer or texture the GPU changed is read
+back where the frame first uses it; a WGSL pipeline can't run on the CPU, so a WGSL dispatch's buffers, and a pass a
+WGSL pipeline drew into, are read back after it (a WGSL draw into the frame isn't replayed). These are counts of the
+CPU's model, the same on every machine: what a particular GPU does with them (its subgroup size, its caches) is the
+GPU's timestamps' and counters' to say.
+
 ## What a profile can't promise
 
 - Memory: collection is conservative (it scans stacks for anything that looks like a pointer), so what is retained,

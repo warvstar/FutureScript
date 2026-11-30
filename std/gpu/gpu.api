@@ -1,8 +1,9 @@
-// The public interface of package gpu 0.8.0 (gpu.fut), written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of package gpu 0.9.0 (gpu.fut), written by `fut api`. `fut test` fails while it is out of date.
 
 pub class Buffer {
   var bytes = 0
   var cpu
+  var dirty = false
   var g
   var h = 0
   // bytes of it from `from` into dst at `to` (each a multiple of 4), on the GPU
@@ -10,6 +11,8 @@ pub class Buffer {
   fn free()
   fn init(g, data, usage: num)
   fn keep(data)
+  // what it holds after the CPU wrote data at byte at: while g records, the CPU's copy; else it is out of date
+  fn keepAt(at: num, data)
   // its contents, back from the GPU: into a new f32s, or into `into` (a buffer no bigger than this one)
   fn read(into)
   fn site()
@@ -51,6 +54,7 @@ pub class Gpu {
   var parity = 0
   var parityLog
   var parityRuns = 0
+  var rec
   var recording = false
   var sampledMax = 16
   var shaders
@@ -88,10 +92,10 @@ pub class Gpu {
   fn pass(o: map): Frame
   // headless: the frame as u8s, 4 per pixel (r, g, b, a), rows top first
   fn pixels(): u8s
-  // record(true): from now on keep the contents of what it makes and the draws of each frame (into the frame, not a
-  // pass's textures), so replay() can draw the frame again on the CPU (gpuDraw) to set beside g.pixels()
+  // record(true): from now on keep what each frame does on the GPU (its draws, into the frame and into passes'
+  // textures, its dispatches, paints and drawIndirects, the CPU's writes between them), so replay() can do the frame
+  // again on the CPU (gpuDraw, gpuDispatch) to set beside g.pixels(), and profile it
   fn record(on: bool): Gpu
-  fn recorded(p: Pipeline, buf, count: num)
   // {shader: wgsl, vertex: "vs", fragment: "fs", layout: its vertices' Layout (nil: no vertex buffer),
   //  bind: [buffers, in binding order], draw: "triangles" | "points" | "lines" | "strip" | "linestrip",
   //  depth: true (test z from 0 to 1), blend: true (source-over, straight alpha)}; or vertex: a gpu vertex fn and
@@ -100,8 +104,11 @@ pub class Gpu {
   //  vectors gets each vertex's from the buffer draw() is given, packed tight in its fields' order; consts: their const
   //  parameters' values ({name: value}: each takes those it has; wgslFor's)
   fn render(o: map): Pipeline
-  // the frame's draws so far, drawn again on the CPU (gpuDraw): {width, height, colors: [image], depth}
-  fn replay(): map
+  // the frame recorded last (with the passes and dispatches before it), done again on the CPU: its picture {width,
+  // height, colors: [image], depth}, with passes: each pass's picture. o: nil, or {profile: true}: then also profile: a
+  // report for each dispatch's and draw's fns (gpuDispatch's and gpuDraw's profile: true), and cost and shaded: the
+  // frame's pixels' nodes and fragments over all its draws
+  fn replay(o?): map
   // run a compute pipeline over n items: ceil(n / size) workgroups
   fn run(p: Pipeline, n: num)
   // the runner rays.build builds geometries on here: rays.build(g.runner(), d), their words staying on the GPU
@@ -176,6 +183,7 @@ pub fn open(opts): Gpu
 
 pub class Pipeline {
   var bind = 0
+  var bound
   var colors
   var colorTypes
   var cpu
@@ -193,6 +201,8 @@ pub class Pipeline {
   var variants
   fn binds(): str
   fn bindsWith(bind: num): str
+  // the buffers it may have set on the GPU: their CPU copies out of date
+  fn dirties()
   fn free()
   // the pipeline and its bind group for what f draws into: made for a pass's targets the first time they're drawn
   fn on(f: Frame): list
@@ -239,6 +249,7 @@ pub class Scene : Group {
 // A texture on the GPU, a group's texture2d. Its texels go up with write() and come back with read() or image().
 pub class Texture {
   var cpu
+  var dirty = false
   var format = ""
   var g
   var h = 0
