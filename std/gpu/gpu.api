@@ -1,4 +1,4 @@
-// The public interface of package gpu 0.5.0 (gpu.fut), written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of package gpu 0.6.0 (gpu.fut), written by `fut api`. `fut test` fails while it is out of date.
 
 pub class Buffer {
   var bytes = 0
@@ -168,6 +168,7 @@ pub fn open(opts): Gpu
 pub class Pipeline {
   var bind = 0
   var colors
+  var colorTypes
   var cpu
   var g
   var groups

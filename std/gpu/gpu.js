@@ -153,7 +153,7 @@ function pass(c, draws, load, t = null) {
   }
   const enc = c.dev.createCommandEncoder();
   const p = enc.beginRenderPass({
-    colorAttachments: (t ? t.colors : [c.view]).map((view) => ({ view, loadOp: load, storeOp: "store", clearValue: t ? t.clear : c.clear })),
+    colorAttachments: (t ? t.colors : [c.view]).map((view, i) => ({ view, loadOp: load, storeOp: "store", clearValue: !t ? c.clear : t.uint[i] ? ZERO : t.clear })),
     depthStencilAttachment: { view: t ? t.depth : c.depthView, depthLoadOp: load, depthStoreOp: "store", depthClearValue: 1 },
   });
   for (const [pipe, binds, vbuf, count, o, imm, args, argsAt] of draws) {
@@ -415,7 +415,7 @@ export async function fg_render(g, shader, vs, fs, attrs, topology, layouts) {
   for (const f of targets.split(" ").filter(Boolean)) {
     if (f == "depth24plus" || f == "depth32float") depthFormat = f;
     else if (!Object.hasOwn(TEXELS, f)) return fail(`fg_render: unknown format "${f}" (rgba8unorm, rgba8unorm-srgb, r8unorm, rgba16float, r32float, depth32float, ...)`), 0;
-    else colors.push({ format: f, blend });
+    else colors.push(f == "r32uint" ? { format: f } : { format: f, blend });  // (whole numbers don't blend)
   }
   if (!colors.length) colors.push({ format: c.format, blend });
   const va = [];
@@ -449,9 +449,9 @@ export async function fg_layout(g, types) {
   for (const t of (types ?? "").split(" ").filter(Boolean)) {
     const e = { binding: entries.length, visibility: t == "storage" ? FRAGMENT_COMPUTE : ALL };
     if (t == "uniform" || t == "read-only-storage" || t == "storage") e.buffer = { type: t };
-    else if (t == "texture-float" || t == "texture-unfilterable") e.texture = { sampleType: t == "texture-float" ? "float" : "unfilterable-float" };
+    else if (t == "texture-float" || t == "texture-unfilterable" || t == "texture-uint") e.texture = { sampleType: t == "texture-float" ? "float" : t == "texture-uint" ? "uint" : "unfilterable-float" };
     else if (t == "sampler-filtering" || t == "sampler-nonfiltering") e.sampler = { type: t == "sampler-filtering" ? "filtering" : "non-filtering" };
-    else return fail(`fg_layout: a binding is uniform, read-only-storage, storage, texture-float, texture-unfilterable, sampler-filtering or sampler-nonfiltering, not ${t}`), 0;
+    else return fail(`fg_layout: a binding is uniform, read-only-storage, storage, texture-float, texture-unfilterable, texture-uint, sampler-filtering or sampler-nonfiltering, not ${t}`), 0;
     entries.push(e);
   }
   let l = null;
@@ -480,8 +480,9 @@ export async function fg_group(g, layout, resources) {
 }
 
 // ---- textures and samplers
+const ZERO = { r: 0, g: 0, b: 0, a: 0 };
 const TEXELS = { rgba8unorm: 4, "rgba8unorm-srgb": 4, bgra8unorm: 4, "bgra8unorm-srgb": 4, r8unorm: 1, rg8unorm: 2, rgba16float: 8,
-  r16float: 2, rg16float: 4, r32float: 4, rg32float: 8, rgba32float: 16, depth32float: 4 };
+  r16float: 2, rg16float: 4, r32float: 4, rg32float: 8, rgba32float: 16, r32uint: 4, depth32float: 4 };
 // A 2D texture of w x h texels with levels mip levels: sampled, copied to and from, and drawn into
 export async function fg_texture(g, w, h, format, levels) {
   const c = ctx(g);
@@ -698,7 +699,7 @@ export function fg_frameto(g, colors, depth, rgb) {
     (c.ownDepthView = c.ownDepth.createView()), (c.odw = first.w), (c.odh = first.h);
   }
   const clear = { r: ((rgb >> 16) & 255) / 255, g: ((rgb >> 8) & 255) / 255, b: (rgb & 255) / 255, a: 1 };
-  c.onTex = { colors: ts.map((t) => t.rv), depth: d ? d.rv : c.ownDepthView, clear };
+  c.onTex = { colors: ts.map((t) => t.rv), uint: ts.map((t) => t.format == "r32uint"), depth: d ? d.rv : c.ownDepthView, clear };  // (an r32uint target clears to 0)
   if (rgb >= 0) { const t = c.onTex; later(c, () => pass(c, [], "clear", t)); }
   return 1;
 }

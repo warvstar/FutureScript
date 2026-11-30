@@ -77,7 +77,7 @@ double toHalf(double x) {
 // fut's % takes the sign of the divisor; WGSL's on i32s, the dividend's
 const char* const IMOD = "fn fut_imod(a: i32, b: i32) -> i32 {\n  let r = a % b;\n  return select(r, r + b, r != 0i && ((r < 0i) != (b < 0i)));\n}\n";
 
-const char* const TY_NAMES[] = {"f32", "u32", "bool", "vec2f", "vec3f", "vec4f", "mat2x2f", "mat3x3f", "mat4x4f", "f32", "a table", "nothing", "i32", "texture_2d<f32>", "sampler", "a table of textures", "atomic<u32>", "atomic<i32>", "f16", "vec2h", "vec3h", "vec4h"};
+const char* const TY_NAMES[] = {"f32", "u32", "bool", "vec2f", "vec3f", "vec4f", "mat2x2f", "mat3x3f", "mat4x4f", "f32", "a table", "nothing", "i32", "texture_2d<f32>", "sampler", "a table of textures", "atomic<u32>", "atomic<i32>", "f16", "vec2h", "vec3h", "vec4h", "texture_2d<u32>"};
 
 // A gpu var as its translation reads it: its place among the unit's tables, and its shape (no dims: a number).
 struct TableRef { std::string name; int index = 0, elem = F32; std::vector<uint32_t> dims; };
@@ -628,7 +628,7 @@ struct Tr {
     const Node& n = sh.u.nodes[x];
     std::string what = n.op == FIELD ? n.s : "it";
     if (n.ty == TEXTURES) return what + " is a table of textures: a gpu fn reads one by its index with its methods (" + what + "[i].sample(s, uv), ...), and doesn't copy it";
-    return n.ty == TEXTURE ? what + " is a texture: a gpu fn reads it with its methods (" + what + ".sample(s, uv), " + what + ".load(x, y, level), ...), and doesn't copy it"
+    return n.ty == TEXTURE || n.ty == UTEXTURE ? what + " is a texture: a gpu fn reads it with its methods (" + what + ".sample(s, uv), " + what + ".load(x, y, level), ...), and doesn't copy it"
                            : what + " is a sampler: a texture's sample methods take it (t.sample(" + what + ", uv)), and nothing else does";
   }
   std::string groupUse(int t) {
@@ -916,7 +916,7 @@ struct Tr {
         v = {mk(FIELD, ty, {v.x}, (int)i, 0, 0.0, n), ty};
         continue;
       }
-      if (v.t == TEXTURE) {
+      if (v.t == TEXTURE || v.t == UTEXTURE) {
         v = textureCall(v, f, n);
         continue;
       }
@@ -996,6 +996,7 @@ struct Tr {
     if ((m == 0 || m == 2) && (sh.stage == GPU_VERTEX || sh.stage == GPU_COMPUTE))
       fail(f, n + "() picks its level from neighbouring pixels, which only a fragment has: use sampleLevel(s, uv, 0)");
     std::vector<int> xs{t.x};
+    if (t.t == UTEXTURE && m < 4) fail(f, "a texture2d<u32> holds whole numbers, which don't filter: read it with load(x, y, level)");
     if (m < 4) {
       if (a[0].first.t != SAMPLER) fail(a[0].second, n + "() takes a sampler first (a group's), got " + tyName(a[0].first.t));
       xs.push_back(a[0].first.x);
@@ -1011,7 +1012,10 @@ struct Tr {
       return {sh.node(BUILTIN, V4, xs, ln(), ops[m], 0, 0, wgsl[m]), V4};
     }
     for (auto& [e, at] : a) num(e, at), xs.push_back(to(e, U32, at));
-    if (m == 4) return {sh.node(BUILTIN, V4, xs, ln(), B_TLOAD, 0, 0, "textureLoad"), V4};
+    if (m == 4) {
+      int r = t.t == UTEXTURE ? U32 : V4;  // (a texture2d<u32>'s: its texel's first channel, r32uint's one)
+      return {sh.node(BUILTIN, r, xs, ln(), B_TLOAD, 0, 0, "textureLoad"), r};
+    }
     if (m == 7) return {sh.node(BUILTIN, U32, xs, ln(), B_TLEVELS, 0, 0, "textureNumLevels"), U32};
     return {sh.node(BUILTIN, U32, xs, ln(), B_TSIZE, m - 5, 0, "textureDimensions"), U32};
   }
@@ -1381,12 +1385,12 @@ struct Tr {
     }
     if (entry == GPU_FRAGMENT) {
       int r = f.result;
-      if (r != V4 && !isStruct(r)) bad("returns its pixel's color, a vec4f, or a struct of colors (and depth: num), not " + tyName(r));
+      if (r != V4 && r != U32 && !isStruct(r)) bad("returns its pixel's color, a vec4f (or a u32, for an r32uint target), or a struct of colors (and depth: num), not " + tyName(r));
       if (isStruct(r)) {
         int colors = 0;
         for (auto& [fn, ft] : sh.u.structs[r - STRUCT].fields) {
           if (fn == "depth" && ft == F32) continue;
-          if (ft != V4) bad("returns colors, each a vec4f (and depth: num): " + fn + " is " + tyName(ft));
+          if (ft != V4 && ft != U32) bad("returns colors, each a vec4f or a u32 (an r32uint target's), and depth: num: " + fn + " is " + tyName(ft));
           colors++;
         }
         if (colors > 8) bad("returns at most 8 colors");
@@ -1539,8 +1543,9 @@ struct Tr {
           Tok kt = cur;
           std::string k = at(T_ID) ? symName(cur.sym) : "";
           if (tex && k == "unfilterable") b.space = TEX_UNFILTERABLE;
+          else if (tex && k == "u32") b.space = TEX_UINT, b.ty = UTEXTURE;
           else if (!tex && k == "nonfiltering") b.space = SAMPLER_NONFILTERING;
-          else fail(kt, tex ? "a texture2d is filterable, or texture2d<unfilterable> (read with load() or a nonfiltering sampler)" : "a sampler filters, or is sampler<nonfiltering>");
+          else fail(kt, tex ? "a texture2d is filterable, or texture2d<unfilterable> (read with load() or a nonfiltering sampler), or texture2d<u32> (whole numbers, read with load())" : "a sampler filters, or is sampler<nonfiltering>");
           next();
           closeAngle();
         }
@@ -1776,7 +1781,7 @@ struct Wgsl {
         }
         if (n.a == B_LENGTH) return "arrayLength(&" + k(0) + ")";
         if (n.a == B_ATOMIC) return n.s + "(&" + list(n) + ")";
-        if (n.a == B_TLOAD) return "textureLoad(" + k(0) + ", vec2u(" + k(1) + ", " + k(2) + "), " + k(3) + ")";
+        if (n.a == B_TLOAD) return "textureLoad(" + k(0) + ", vec2u(" + k(1) + ", " + k(2) + "), " + k(3) + ")" + (n.ty == U32 ? ".x" : "");
         if (n.a == B_TSIZE) return "textureDimensions(" + k(0) + ", " + k(1) + ")." + (n.b ? "y" : "x");
         return n.s + "(" + list(n) + ")";
       case STRUCT_: return u.structs[n.a].name + "(" + list(n) + ")";
@@ -1994,13 +1999,14 @@ std::vector<std::pair<std::string, std::string>> entryPoint(const Unit& u, const
       if (t < 0) arg("fut_immediate");
       else if (!isGroup(t)) arg(t == vt ? name(t) + "(" + each(t, "io") + ")" : "FragmentIn(" + coord + ", front)");
     std::string call = f.entry + "(" + args + ")", ret;
-    if (f.result == V4) ret = "@location(0) vec4f", body = "  return " + call + ";\n", r.colors = {""};
+    if (f.result == V4 || f.result == U32)
+      ret = std::string("@location(0) ") + (f.result == U32 ? "u32" : "vec4f"), body = "  return " + call + ";\n", r.colors = {""}, r.colorTypes = {f.result == U32 ? "u32" : "vec4f"};
     else {
       std::string s = "struct " + name(f.result) + "_out {\n";
       int at = 0;
       for (auto& [n, ft] : fields(f.result))
         if (n == "depth") s += "  @builtin(frag_depth) depth: f32,\n";
-        else s += "  @location(" + std::to_string(at++) + ") " + n + ": vec4f,\n", r.colors.push_back(n);
+        else s += "  @location(" + std::to_string(at++) + ") " + n + ": " + (ft == U32 ? "u32" : "vec4f") + ",\n", r.colors.push_back(n), r.colorTypes.push_back(ft == U32 ? "u32" : "vec4f");
       out.push_back({name(f.result) + "_out", s + "}\n"});
       ret = name(f.result) + "_out";
       body = "  let r = " + call + ";\n  return " + ret + "(" + each(f.result, "r") + ");\n";
@@ -2460,7 +2466,7 @@ void gpuState(StateIO& io) {
     io.each(i.names, [&](std::string& x) { io.str(x); }), io.each(i.types, [&](std::string& x) { io.str(x); });
     io.each(i.decls, [&](auto& d) { io.str(d.first), io.str(d.second); });
     io.str(i.stage), io.str(i.main), io.str(i.varyings), io.raw(i.size), io.each(i.attributes, [&](std::string& x) { io.str(x); });
-    io.each(i.colors, [&](std::string& x) { io.str(x); }), io.str(i.immediate), io.raw(i.immediateSize), io.each(i.tableOps, [&](std::string& x) { io.str(x); });
+    io.each(i.colors, [&](std::string& x) { io.str(x); }), io.each(i.colorTypes, [&](std::string& x) { io.str(x); }), io.str(i.immediate), io.raw(i.immediateSize), io.each(i.tableOps, [&](std::string& x) { io.str(x); });
     io.str(i.enables);
     io.each(i.consts, [&](std::string& x) { io.str(x); }), io.each(i.lines, [&](std::string& x) { io.str(x); });
     io.each(i.where, [&](auto& w) { io.str(w.first), io.each(w.second, [&](std::string& x) { io.str(x); }); });
@@ -2508,7 +2514,7 @@ static V groupsValue(const std::vector<Bound>& bound) {
       keep[3] = box(m);
       rs->v().push_back(box(m));
       mapPut(m, "name", box(newStr(x.name)));
-      static const char* const kinds[] = {"uniform", "storage", "texture-float", "texture-unfilterable", "sampler-filtering", "sampler-nonfiltering", "table-float", "table-unfilterable", "workgroup"};
+      static const char* const kinds[] = {"uniform", "storage", "texture-float", "texture-unfilterable", "sampler-filtering", "sampler-nonfiltering", "table-float", "table-unfilterable", "workgroup", "texture-uint"};
       mapPut(m, "type", box(newStr(x.space == gpu::STORAGE && !x.written ? "read-only-storage" : kinds[x.space])));
       if (x.space == gpu::TABLE_FLOAT || x.space == gpu::TABLE_UNFILTERABLE) mapPut(m, "size", box((double)x.n));
     }
@@ -2608,6 +2614,9 @@ static V wgslOf1(const GpuInfo& i) {
     List* cs = make<List>();
     mapPut(m, "colors", box(cs));
     for (auto& c : i.colors) cs->v().push_back(box(newStr(c)));
+    List* ts = make<List>();  // and their types: vec4f, or u32 (an r32uint target's)
+    mapPut(m, "colorTypes", box(ts));
+    for (auto& c : i.colorTypes) ts->v().push_back(box(newStr(c)));
   }
   if (i.stage == "vertex") {  // its vertex buffer's formats, one for each value of its vertex (none: it has no buffer)
     List* as = make<List>();

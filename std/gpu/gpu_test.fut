@@ -1230,6 +1230,77 @@ test "gpuDraw: a struct of colors to its targets, and depth, as a pass draws the
   expect err(fn() { gpuDraw({vertex: groundVs, fragment: groundFs, count: 4, width: 4, height: 4, groups: {}}) }).has("groups has no Mat")
 }
 
+// r32uint targets: a fragment fn's u32 colors, whole numbers kept exactly (an id each: a visibility buffer), read
+// back by a texture2d<u32>'s load()
+type Ids = {id: u32, color: vec4f}
+gpu fragment fn idFs(o: Persp, f: FragmentIn): Ids {
+  var x: u32 = f.coord.x
+  var y: u32 = f.coord.y
+  return {id: (o.corner + 1) << 16 | x << 8 | y, color: vec4f(o.shade, 0, 0, 1)}
+}
+gpu fragment fn idOnlyFs(o: Persp, f: FragmentIn): u32 { return 0xfffffff0 + o.corner }
+type IdsSeen = {ids: texture2d<u32>}
+gpu fragment fn resolveFs(o: Full, s: IdsSeen, f: FragmentIn): vec4f {
+  var x: u32 = f.coord.x / 4
+  var y: u32 = f.coord.y / 4
+  var id = s.ids.load(x, y, 0)
+  var tri: num = id >> 16
+  var at: num = id & 0xffff
+  return vec4f(tri * 0.25, at / 65536, s.ids.width(0) / 32, 1)
+}
+
+test "r32uint targets: u32 colors kept exactly, read by a texture2d<u32>, as on the CPU" {
+  var ids = g.texture({width: 16, height: 16, format: "r32uint"})
+  var a = g.texture({width: 16, height: 16, format: "rgba8unorm"})
+  var d = g.texture({width: 16, height: 16, format: "depth32float"})
+  expect wgsl(idFs).colorTypes == ["u32", "vec4f"] && wgsl(idOnlyFs).colorTypes == ["u32"] && wgsl(perspFs).colorTypes == ["vec4f"]
+  var p = g.render({vertex: perspVs, fragment: idFs, depth: true})
+  g.pass({targets: [ids, a], depth: d, clear: 0x102030}).draw(p, nil, 6)
+  var cpu = gpuDraw({vertex: perspVs, fragment: idFs, count: 6, width: 16, height: 16, targets: ["r32uint", "rgba8unorm"], depth: true, clear: 0x102030})
+  var got = ids.read(0, nil)
+  expect got == cpu.colors[0].levels[0] && cpu.colors[0].format == "r32uint"
+  var words = u32s(got.len() / 4)
+  for i in 0..words.len() { words[i] = got[4 * i] | got[4 * i + 1] << 8 | got[4 * i + 2] << 16 | got[4 * i + 3] << 24 }
+  var drawn = 0
+  var wrong = []
+  for i in 0..256 {
+    if words[i] == 0 { continue }  // (cleared to 0, not to clear's color)
+    drawn += 1
+    var tri = words[i] >> 16
+    if (words[i] >> 8 & 255) != i % 16 || (words[i] & 255) != floor(i / 16) || (tri != 1 && tri != 4) { wrong.push(i) }
+  }
+  expect drawn > 32 && drawn < 256 && wrong == []
+  expect differ(a.read(0, nil), cpu.colors[1].levels[0]).most <= 1
+  var only = g.render({vertex: perspVs, fragment: idOnlyFs})
+  g.pass({target: ids}).draw(only, nil, 6)
+  var big = gpuDraw({vertex: perspVs, fragment: idOnlyFs, count: 6, width: 16, height: 16, targets: ["r32uint"]})
+  var top = ids.read(0, nil)
+  var high = 0
+  for i in 0..256 { if top[4 * i + 3] == 0xff && top[4 * i] >= 0xf0 { high += 1 } }  // (0xfffffff0 and up: past f32's whole numbers)
+  expect top == big.colors[0].levels[0] && high == drawn
+  // read back on the GPU, a texel each 4 x 4 pixels
+  g.pass({targets: [ids, a], depth: d}).draw(p, nil, 6)
+  g.frame(0).draw(g.render({vertex: fullVs, fragment: resolveFs, groups: [g.group({ids: ids})]}), nil, 3)
+  var px = g.pixels()
+  var img = gpu.image({width: 16, height: 16, format: "r32uint", data: got})
+  var bad = []
+  for y in 0..64 { for x in 0..64 {
+    var want = resolveFs({position: vec4f(0), k: 0.5}, {ids: img}, {coord: vec4f(x + 0.5, y + 0.5, 0, 1), front: true})
+    for c in 0..4 { if math.abs(px[(y * 64 + x) * 4 + c] - want[c] * 255) > 0.6 { bad.push("{x} {y} {c}") } }
+  } }
+  expect bad == []
+  // what it says is wrong
+  expect err(fn() { g.frame(0).draw(p, nil, 6) }).has("returns a u32, which goes to an r32uint texture (g.pass), not the frame")
+  expect err(fn() { g.pass({targets: [a, ids]}).draw(p, nil, 6) }).has("returns its color id as a u32, and its target is rgba8unorm")
+  expect err(fn() { g.pass({target: a}).draw(only, nil, 6) }).has("returns its color as a u32, and its target is rgba8unorm")
+  expect err(fn() { g.render({vertex: perspVs, fragment: idFs, blend: true}) }).has("idFs returns a u32, which doesn't blend")
+  expect err(fn() { g.frame(0).draw(g.render({vertex: fullVs, fragment: resolveFs, groups: [g.group({ids: a})]}), nil, 3) }).has("ids is a texture2d<u32>, an r32uint texture, got rgba8unorm")
+  expect err(fn() { g.frame(0).draw(g.render({vertex: fullVs, fragment: seenFs, groups: [g.group({base: ids})]}), nil, 3) }).has("base is a texture2d, and an r32uint texture is a texture2d<u32>")
+  expect err(fn() { gpuDraw({vertex: perspVs, fragment: idFs, count: 6, width: 4, height: 4, targets: ["rgba8unorm", "rgba8unorm"]}) }).has("idFs's color 0 is a u32, and its target is rgba8unorm")
+  expect err(fn() { gpuDraw({vertex: perspVs, fragment: idOnlyFs, count: 6, width: 4, height: 4, targets: ["r32uint"], blend: true}) }).has("an r32uint target holds whole numbers, which don't blend")
+  expect err(fn() { resolveFs({position: vec4f(0), k: 0.5}, {ids: gpu.image({width: 1, height: 1, data: u8s(4)})}, {coord: vec4f(0.5, 0.5, 0, 1), front: true}) }).has("a texture2d<u32> reads an r32uint image")
+}
+
 test "record and replay: a frame's draws, drawn again on the CPU" {
   var h = gpu.open({headless: true, width: 32, height: 32}).record(true)
   var levels = []

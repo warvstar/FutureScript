@@ -50,10 +50,10 @@ W toU32(float f) {  // WGSL's u32(f): toward zero, within 0 .. the largest f32 b
 
 // ---- textures on the CPU: an image (gpu.image's map: width, height, format, levels, each level's bytes) and a sampler
 // (a map of WebGPU's sampler fields), read and filtered as WebGPU says (textures.md) ----
-enum Fmt { RGBA8, RGBA8_SRGB, BGRA8, BGRA8_SRGB, R8, RG8, RGBA16F, R16F, RG16F, R32F, RG32F, RGBA32F, DEPTH32F };
+enum Fmt { RGBA8, RGBA8_SRGB, BGRA8, BGRA8_SRGB, R8, RG8, RGBA16F, R16F, RG16F, R32F, RG32F, RGBA32F, R32U, DEPTH32F };
 struct FmtInfo { const char* name; int bytes; };
 const FmtInfo FORMATS[] = {{"rgba8unorm", 4}, {"rgba8unorm-srgb", 4}, {"bgra8unorm", 4}, {"bgra8unorm-srgb", 4}, {"r8unorm", 1},
-                           {"rg8unorm", 2}, {"rgba16float", 8}, {"r16float", 2}, {"rg16float", 4}, {"r32float", 4}, {"rg32float", 8}, {"rgba32float", 16}, {"depth32float", 4}};
+                           {"rg8unorm", 2}, {"rgba16float", 8}, {"r16float", 2}, {"rg16float", 4}, {"r32float", 4}, {"rg32float", 8}, {"rgba32float", 16}, {"r32uint", 4}, {"depth32float", 4}};
 struct Image {
   int w = 0, h = 0, fmt = RGBA8, texel = 4;
   std::vector<const uint8_t*> levels;
@@ -888,7 +888,9 @@ struct Run {
     std::string f = is(fv, K::Str) ? toStr(fv) : "";
     im.fmt = -1;
     for (int i = 0; i < (int)(sizeof FORMATS / sizeof *FORMATS); i++) if (f == FORMATS[i].name) im.fmt = i, im.texel = FORMATS[i].bytes;
-    if (im.fmt < 0) ERR("@argument %s: an image's format is rgba8unorm, rgba8unorm-srgb, bgra8unorm, r8unorm, rg8unorm, rgba16float, r32float, rgba32float, depth32float, ..., got %s", w.c_str(), toStr(fv, true).c_str());
+    if (im.fmt < 0) ERR("@argument %s: an image's format is rgba8unorm, rgba8unorm-srgb, bgra8unorm, r8unorm, rg8unorm, rgba16float, r32float, rgba32float, r32uint, depth32float, ..., got %s", w.c_str(), toStr(fv, true).c_str());
+    if ((t.ty == UTEXTURE) != (im.fmt == R32U))
+      ERR("@argument %s is a %s, and its image is %s: %s", w.c_str(), t.ty == UTEXTURE ? "texture2d<u32>" : "texture2d", FORMATS[im.fmt].name, t.ty == UTEXTURE ? "a texture2d<u32> reads an r32uint image" : "an r32uint image is read by a texture2d<u32>");
     if (!is(lv, K::List) || !as<List>(lv)->size()) ERR("@argument %s: an image has levels, a list of each mip level's bytes", w.c_str());
     for (size_t l = 0; l < as<List>(lv)->size(); l++) {
       V b = as<List>(lv)->v()[l];
@@ -1003,6 +1005,7 @@ struct Run {
       W x = u32At(1), y = u32At(2), l = u32At(3);
       if (l >= im.levels.size()) fail(n, "level %ld of a texture of %ld", (long)l, (long)im.levels.size());
       if (x >= (W)im.width((int)l) || y >= (W)im.height((int)l)) fail(n, "texel (%ld, %ld) of a texture whose level is smaller", (long)x, (long)y);
+      if (im.fmt == R32U) { memcpy(out, im.levels[l] + ((size_t)y * im.width((int)l) + x) * 4, 4); return; }
       texel(im, (int)l, (int)x, (int)y, o);
     } else {
       Sampler s = sampler(at(kid(n, 1)));
@@ -1484,7 +1487,8 @@ V n_gpuDraw(V o) {
       for (int i = 0; i < DEPTH32F; i++) if (f == FORMATS[i].name) t.fmt = i, t.texel = FORMATS[i].bytes;
       if (t.fmt < 0) ERR("@argument gpuDraw(): a target's format is rgba8unorm, rgba8unorm-srgb, bgra8unorm, r8unorm, rgba16float, r32float, ..., got %s", f.c_str());
       t.bytes.resize((size_t)W_ * H_ * t.texel);
-      for (size_t i = 0; i < (size_t)W_ * H_; i++) encode(t.fmt, clear, t.bytes.data() + i * t.texel);
+      if (t.fmt != R32U)  // (a u32 target clears to 0)
+        for (size_t i = 0; i < (size_t)W_ * H_; i++) encode(t.fmt, clear, t.bytes.data() + i * t.texel);
       targets.push_back(std::move(t));
     }
     depth.assign((size_t)W_ * H_, 1.0f);
@@ -1624,19 +1628,25 @@ V n_gpuDraw(V o) {
   }
   if (varyIn >= 0 && fr0.words(ff.types[varyIn]) != words)
     ERR("@argument gpuDraw(): %s takes %s, and %s returns %s", ff.name.c_str(), tyName(fu, ff.types[varyIn]), vf.name.c_str(), tyName(vu, vf.result));
-  std::vector<int> colorAt;  // the fragment's result: each color's word, and its depth's
-  if (ff.result == V4) colorAt.push_back(0);
+  std::vector<int> colorAt, colorTy;  // the fragment's result: each color's word and type, and its depth's word
+  if (ff.result == V4 || ff.result == U32) colorAt.push_back(0), colorTy.push_back(ff.result);
   else {
     int w = 0;
     for (auto& [n, t] : fu.structs[ff.result - STRUCT].fields) {
       if (n == "depth") depthAt = w;
-      else colorAt.push_back(w);
+      else colorAt.push_back(w), colorTy.push_back(t);
       w += fr0.words(t);
     }
   }
   colorsN = (int)colorAt.size();
   if (colorsN != (int)targets.size())
     ERR("@argument gpuDraw(): %s returns %d color%s, and it draws into %ld target%s", ff.name.c_str(), colorsN, colorsN == 1 ? "" : "s", (long)targets.size(), targets.size() == 1 ? "" : "s");
+  for (int t = 0; t < colorsN && t < (int)targets.size(); t++) {
+    bool whole = colorTy[t] == U32, r32u = targets[t].fmt == R32U;
+    if (whole != r32u)
+      ERR("@argument gpuDraw(): %s's color %d is a %s, and its target is %s: a u32 goes to an r32uint target, a vec4f to the others", ff.name.c_str(), t, whole ? "u32" : "vec4f", FORMATS[targets[t].fmt].name);
+    if (r32u && blend) ERR("@argument gpuDraw(): an r32uint target holds whole numbers, which don't blend: draw into it without blend");
+  }
   bool quads = derivatives(fu);
 
   // one fragment's result, at pixel (x, y) of depth z (its own, if it writes one): tested, blended and written
@@ -1649,6 +1659,7 @@ V n_gpuDraw(V o) {
     }
     for (int t = 0; t < colorsN; t++) {
       Target& tg = targets[t];
+      if (tg.fmt == R32U) { memcpy(tg.bytes.data() + p * 4, &out[colorAt[t]], 4); continue; }
       float c[4];
       for (int i = 0; i < 4; i++) c[i] = F(out[colorAt[t] + i]);
       if (tg.fmt <= RG8)  // a unorm target's color is clamped to 0..1 before it blends

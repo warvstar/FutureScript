@@ -908,7 +908,21 @@ test "fragment colors: a target each, named in wgsl()'s colors" {
   expect w.has("@location(0) albedo: vec4f") && w.has("@location(1) normal: vec4f") && w.has("@builtin(frag_depth) depth: f32")
   var depth = {width: 1, height: 1, format: "depth32float", levels: [f32s([0.25])]}
   expect readDepth({t: depth}) == 0.25
+  expect wgsl(gbufFs).colorTypes == ["vec4f", "vec4f"]
+  var ids = wgsl([idFs, idAt]).wgsl
+  expect ids.has("@location(0) id: u32") && ids.has("@location(1) shade: vec4f") && ids.has("var IdTex_t: texture_2d<u32>;") && ids.has("textureLoad(IdTex_t, vec2u(") && ids.has(", 0u).x;")
+  var img = {width: 2, height: 1, format: "r32uint", levels: [u32s([7, 0xffffffff])]}
+  expect idAt({t: img}, 0) == 7 && idAt({t: img}, 1) == 0xffffffff && idFs({coord: vec4f(3.5, 0, 0, 1), front: true}).id == 3
+  var U = "type U = \{t: texture2d<u32>, s: sampler}\n"
+  expect compileErr(U + "gpu fn f(m: U): vec4f \{ return m.t.sampleLevel(m.s, vec2f(0), 0) }").has("a texture2d<u32> holds whole numbers, which don't filter: read it with load(x, y, level)")
+  expect compileErr(U + "gpu fn f(m: U): vec4f \{ return m.t.load(0, 0, 0) }").has("u32")
+  expect compileErr("type W = \{t: texture2d<u8>}\ngpu fn f(w: W): u32 \{ return 0 }").has("or texture2d<u32> (whole numbers, read with load())")
+  expect compileErr("gpu fragment fn f(c: FragmentIn): i32 \{ return 1 }").has("a vec4f (or a u32, for an r32uint target)")
 }
+type Ids = {id: u32, shade: vec4f}
+gpu fragment fn idFs(f: FragmentIn): Ids { return {id: f.coord.x, shade: vec4f(1)} }
+type IdTex = {t: texture2d<u32>}
+gpu fn idAt(d: IdTex, x: u32): u32 { return d.t.load(x, 0, 0) }
 type DepthTex = {t: texture2d<unfilterable>}
 gpu fn readDepth(d: DepthTex): num { return d.t.load(0, 0, 0).x }
 

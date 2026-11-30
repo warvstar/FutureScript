@@ -142,9 +142,9 @@ fn texelBytes(format): num {
   if format == "r8unorm" { return 1 }
   if format == "rg8unorm" || format == "r16float" { return 2 }
   if format == "rgba16float" || format == "rg32float" { return 8 }
-  if format == "rg16float" || format == "r32float" || format == "depth32float" { return 4 }
+  if format == "rg16float" || format == "r32float" || format == "r32uint" || format == "depth32float" { return 4 }
   if format == "rgba32float" { return 16 }
-  throw "gpu: an image's format is rgba8unorm, rgba8unorm-srgb, bgra8unorm, bgra8unorm-srgb, r8unorm, rg8unorm, rgba16float, r16float, rg16float, r32float, rg32float rgba32float or depth32float, not {format}"
+  throw "gpu: an image's format is rgba8unorm, rgba8unorm-srgb, bgra8unorm, bgra8unorm-srgb, r8unorm, rg8unorm, rgba16float, r16float, rg16float, r32float, rg32float, rgba32float, r32uint or depth32float, not {format}"
 }
 fn levelSize(n: num, level: num): num {
   var s = n
@@ -344,6 +344,9 @@ pub class Group {
         if t.slice(0, 7) == "texture" {
           if !isa(r, Texture) { throw "gpu: a group's {n} is a texture (g.texture), got {typeOf(r)}" }
           if t == "texture-float" && r.format.has("32float") { throw "gpu: a group's {n} is a texture2d, which filters, and a {r.format} texture can't: texture2d<unfilterable>" }
+          if (t == "texture-uint") != (r.format == "r32uint") {
+            throw t == "texture-uint" ? "gpu: a group's {n} is a texture2d<u32>, an r32uint texture, got {r.format}" : "gpu: a group's {n} is a texture2d, and an r32uint texture is a texture2d<u32>"
+          }
         } else if t.slice(0, 7) == "sampler" {
           if !isa(r, Sampler) { throw "gpu: a group's {n} is a sampler (g.sampler), got {typeOf(r)}" }
           if t == "sampler-nonfiltering" && r.filtering { throw "gpu: a group's {n} is a sampler<nonfiltering>, and this one has a linear filter" }
@@ -374,6 +377,7 @@ pub class Group {
       for i in 0..list.len() {
         var x = list[i]
         if !isa(x, Texture) { throw "gpu: a group's {t.name}[{i}] is a texture (g.texture), got {typeOf(x)}" }
+        if x.format == "r32uint" { throw "gpu: a group's {t.name} holds texture2ds, and {t.name}[{i}] is r32uint (a texture2d<u32>, not in a table)" }
         if t.float && x.format.has("32float") { throw "gpu: a group's {t.name} holds texture2ds, which filter, and {t.name}[{i}] is {x.format}, which can't: table<texture2d<unfilterable>, n>" }
         hs += "{x.h} "
       }
@@ -464,6 +468,7 @@ pub class Pipeline {
   var layouts  // a gpu fn's groups: [{name, names, h}], group i the i-th (nil: bind's, the shader's own layout)
   var groups   // the Groups it draws or runs with, one for each of its layouts: p.groups = [...] changes them
   var colors   // a render pipeline's fragment fn's colors, a target each (nil: a WGSL one's, not known)
+  var colorTypes  // and their types: vec4f, or u32 (an r32uint target's)
   var made     // a render pipeline's fg_render args, to make it again for a pass's targets: [shader, vs, fs, attrs, flags, layouts, bind list]
   var cpu      // a gpu fns' render pipeline's: what gpuDraw takes to draw as it does ({vertex, fragment, consts, depth, blend, draw})
   var variants // a pass's targets' formats -> [its pipeline for them, and bind group]
@@ -491,10 +496,23 @@ pub class Pipeline {
   }
   // the pipeline and its bind group for what f draws into: made for a pass's targets the first time they're drawn
   fn on(f: Frame): list {
-    if f.formats == "" { return [self.h, self.bind] }
+    if f.formats == "" {
+      if self.colorTypes != nil && self.colorTypes.join(" ").has("u32") { throw "gpu draw: this pipeline's fragment fn returns a u32, which goes to an r32uint texture (g.pass), not the frame" }
+      return [self.h, self.bind]
+    }
     if self.colors != nil && self.colors.len() != f.targets {
       var names = self.colors.join(", ")
       throw "gpu draw: this pipeline's fragment fn returns {self.colors.len()} color{self.colors.len() == 1 ? "" : "s ({names})"}, and the pass has {f.targets} target{f.targets == 1 ? "" : "s"}"
+    }
+    if self.colorTypes != nil {
+      var fs = f.formats.split(" ")
+      for i in 0..self.colorTypes.len() {
+        var whole = self.colorTypes[i] == "u32"
+        if whole != (fs[i] == "r32uint") {
+          var which = self.colors.len() == 1 ? "its color" : "its color {self.colors[i]}"
+          throw "gpu draw: this pipeline's fragment fn returns {which} as a {self.colorTypes[i]}, and its target is {fs[i]}: a u32 goes to an r32uint target, a vec4f to the others"
+        }
+      }
     }
     if self.variants == nil { self.variants = {} }
     if !self.variants.has(f.formats) {
@@ -725,6 +743,7 @@ pub class Gpu {
     var p = Pipeline()
     p.g = self
     var attrs = o.layout == nil ? "" : o.layout.attrs
+    var frameAttrs = nil  // what its first pipeline draws into, if not the frame
     var src = o.shader
     var before = o.shader  // what comes before the gpu fns' WGSL
     var vs = o.vertex || "vs"
@@ -759,13 +778,20 @@ pub class Gpu {
       src = im[0]
       layouts += im[1]
       p.colors = f.colors
+      p.colorTypes = f.colorTypes
+      if f.colorTypes.join(" ").has("u32") {  // (a u32 color goes to an r32uint target: made for those, not the frame's)
+        if o.blend == true { throw "gpu render pipeline: {f.name} returns a u32, which doesn't blend: no blend" }
+        frameAttrs = attrs + "|"
+        for t in f.colorTypes { frameAttrs += t == "u32" ? "r32uint " : "rgba8unorm " }
+        frameAttrs += "depth24plus"
+      }
       p.cpu = {vertex: o.vertex, fragment: o.fragment, consts: o.consts, depth: o.depth == true, blend: o.blend == true, draw: top}
     }
     var first = both == nil ? "" : enables(self, both, "render pipeline")  // (before everything)
     var shader = shaderAt(self, first + src, first + (before || ""), lines)
     var flags = tops[top] + (o.depth == true ? 8 : 0) + (o.blend == true ? 16 : 0)
     p.made = [shader, vs, fs, attrs, flags, layouts, o.bind]
-    p.h = check(fg_render(self.h, shader, vs, fs, attrs, flags, layouts), "gpu render pipeline")
+    p.h = check(fg_render(self.h, shader, vs, fs, frameAttrs || attrs, flags, layouts), "gpu render pipeline")
     p.bind = bindings(self, p.h, o.bind)
     return p
   }

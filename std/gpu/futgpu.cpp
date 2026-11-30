@@ -76,6 +76,7 @@ struct Ctx {
   bool onTex = false, texCleared = false;
   WGPUColor texClear{0, 0, 0, 1};
   std::vector<WGPUTextureView> texColors;
+  std::vector<bool> texUint;  // which of them are r32uint (cleared to 0)
   WGPUTextureView texDepth = nullptr;
   WGPUTexture ownDepth = nullptr;  // the depth24plus buffer of texture passes given no depth texture, their size
   WGPUTextureView ownDepthView = nullptr;
@@ -332,9 +333,12 @@ static bool immFor(Ctx* c, const Obj* p, const char* what) {
 static bool pass(Ctx* c, WGPURenderPipeline pipe, const std::vector<WGPUBindGroup>& binds, WGPUBuffer vbuf, uint32_t count, const Obj* po = nullptr, WGPUResourceTable table = nullptr, WGPUBuffer args = nullptr, uint64_t argsAt = 0) {
   bool cleared = c->onTex ? c->texCleared : c->cleared;
   std::vector<WGPURenderPassColorAttachment> as;
-  for (WGPUTextureView v : c->onTex ? c->texColors : std::vector<WGPUTextureView>{c->texView}) {
+  std::vector<WGPUTextureView> views = c->onTex ? c->texColors : std::vector<WGPUTextureView>{c->texView};
+  for (size_t i = 0; i < views.size(); i++) {
     WGPURenderPassColorAttachment a = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-    a.view = v, a.loadOp = cleared ? WGPULoadOp_Load : WGPULoadOp_Clear, a.storeOp = WGPUStoreOp_Store, a.clearValue = c->onTex ? c->texClear : c->clear;
+    bool uint = c->onTex && i < c->texUint.size() && c->texUint[i];  // (an r32uint target clears to 0)
+    a.view = views[i], a.loadOp = cleared ? WGPULoadOp_Load : WGPULoadOp_Clear, a.storeOp = WGPUStoreOp_Store;
+    a.clearValue = !c->onTex ? c->clear : uint ? WGPUColor{0, 0, 0, 0} : c->texClear;
     as.push_back(a);
   }
   if (!c->onTex) ensureDepth(c);
@@ -816,7 +820,7 @@ API int64_t fg_render(int64_t g, int64_t shader, const char* vs, const char* fs,
     t.format = c->format;
     ts.push_back(t);
   }
-  for (auto& t : ts) if (blend) t.blend = &sourceOver;
+  for (auto& t : ts) if (blend && t.format != WGPUTextureFormat_R32Uint) t.blend = &sourceOver;  // (whole numbers don't blend)
   WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
   frag.module = (WGPUShaderModule)s->p, frag.entryPoint = sv(fs), frag.targetCount = ts.size(), frag.targets = ts.data();
   WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
@@ -860,12 +864,12 @@ API int64_t fg_layout(int64_t g, const char* types) {
     if (t == "uniform") e.buffer.type = WGPUBufferBindingType_Uniform;
     else if (t == "read-only-storage") e.buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
     else if (t == "storage") e.buffer.type = WGPUBufferBindingType_Storage, e.visibility = WGPUShaderStage_Fragment | WGPUShaderStage_Compute;
-    else if (t == "texture-float" || t == "texture-unfilterable") {
-      e.texture.sampleType = t == "texture-float" ? WGPUTextureSampleType_Float : WGPUTextureSampleType_UnfilterableFloat;
+    else if (t == "texture-float" || t == "texture-unfilterable" || t == "texture-uint") {
+      e.texture.sampleType = t == "texture-float" ? WGPUTextureSampleType_Float : t == "texture-uint" ? WGPUTextureSampleType_Uint : WGPUTextureSampleType_UnfilterableFloat;
       e.texture.viewDimension = WGPUTextureViewDimension_2D;
     } else if (t == "sampler-filtering") e.sampler.type = WGPUSamplerBindingType_Filtering;
     else if (t == "sampler-nonfiltering") e.sampler.type = WGPUSamplerBindingType_NonFiltering;
-    else return fail("fg_layout: a binding is uniform, read-only-storage, storage, texture-float, texture-unfilterable, sampler-filtering or sampler-nonfiltering, not " + t), 0;
+    else return fail("fg_layout: a binding is uniform, read-only-storage, storage, texture-float, texture-unfilterable, texture-uint, sampler-filtering or sampler-nonfiltering, not " + t), 0;
     es.push_back(e);
   }
   WGPUBindGroupLayoutDescriptor d = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
@@ -919,6 +923,7 @@ static bool textureFormat(const std::string& n, WGPUTextureFormat& f, uint32_t& 
       {"r8unorm", WGPUTextureFormat_R8Unorm, 1}, {"rg8unorm", WGPUTextureFormat_RG8Unorm, 2},
       {"rgba16float", WGPUTextureFormat_RGBA16Float, 8}, {"r16float", WGPUTextureFormat_R16Float, 2}, {"rg16float", WGPUTextureFormat_RG16Float, 4},
       {"r32float", WGPUTextureFormat_R32Float, 4}, {"rg32float", WGPUTextureFormat_RG32Float, 8}, {"rgba32float", WGPUTextureFormat_RGBA32Float, 16},
+      {"r32uint", WGPUTextureFormat_R32Uint, 4},
       {"depth32float", WGPUTextureFormat_Depth32Float, 4}};
   for (auto& e : formats)
     if (n == e.n) return f = e.f, texel = e.texel, true;
@@ -1231,13 +1236,14 @@ API int fg_frameto(int64_t g, const char* colors, int64_t depth, int rgb) {
   }
   Tex* first = nullptr;
   std::vector<WGPUTextureView> views;
+  std::vector<bool> uints;
   for (size_t i = 0; i < ts.size(); i++) {
     Tex* t = (Tex*)ts[i];
     if (!t) return fail("fg_frameto: target " + std::to_string(i) + " has no texture"), 0;
     if (t->format == WGPUTextureFormat_Depth32Float) return fail("fg_frameto: target " + std::to_string(i) + " is a depth texture: it goes in depth"), 0;
     if (!first) first = t;
     if (t->w != first->w || t->h != first->h) return fail("fg_frameto: target " + std::to_string(i) + " is " + std::to_string(t->w) + "x" + std::to_string(t->h) + ", and target 0 " + std::to_string(first->w) + "x" + std::to_string(first->h)), 0;
-    views.push_back(t->rv);
+    views.push_back(t->rv), uints.push_back(t->format == WGPUTextureFormat_R32Uint);
   }
   if (d && (d->w != first->w || d->h != first->h)) return fail("fg_frameto: depth is " + std::to_string(d->w) + "x" + std::to_string(d->h) + ", and the targets " + std::to_string(first->w) + "x" + std::to_string(first->h)), 0;
   if (!d && (!c->ownDepth || c->odw != first->w || c->odh != first->h)) {
@@ -1249,7 +1255,7 @@ API int fg_frameto(int64_t g, const char* colors, int64_t depth, int rgb) {
     c->ownDepthView = wgpuTextureCreateView(c->ownDepth, nullptr);
     c->odw = first->w, c->odh = first->h;
   }
-  c->onTex = true, c->texColors = views, c->texDepth = d ? d->rv : c->ownDepthView;
+  c->onTex = true, c->texColors = views, c->texUint = uints, c->texDepth = d ? d->rv : c->ownDepthView;
   c->texCleared = rgb < 0;
   if (rgb >= 0) {
     c->texClear = {((rgb >> 16) & 255) / 255.0, ((rgb >> 8) & 255) / 255.0, (rgb & 255) / 255.0, 1};
