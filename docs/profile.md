@@ -58,6 +58,22 @@ give some 300 samples of it), and writes their reports to `out`, one after anoth
 `state`; one that doesn't changed what the program did, and the exit status is 1. Only the first run's output is
 shown. Without a replay, runs differ, so `--passes` asks for one.
 
+## time: chosen functions, every call
+
+```
+fut --profile out --time update,draw game.fut
+node web/run.mjs --profile out --time update,draw game.fut
+```
+
+times each call of the functions named (a method by its name, or as `Class.name`) on entry and exit: `ms`, the
+time in it in all; `selfMs`, the time in it less that in timed functions it called; `callUs`, a log2 histogram of
+its calls' durations (calls by lower bound in microseconds; `"0"`: under 2 us), where a hitch shows as the few
+calls far to the right. With `calls` and `iters`. Nothing else is instrumented, so the rest of the program runs as
+it does unprofiled; the timed functions stay in tier 1 (they never tier up or get inlined), and a call costs two
+clock reads, so time a function that does some work per call, not a two-line helper called a million times a
+frame. It works without a replay, natively and in wasm (where a clock read is coarser), and as a pass of
+`--passes counts,time,wall --time update,draw`.
+
 ## samples: where the time goes
 
 ```

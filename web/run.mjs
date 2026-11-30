@@ -18,7 +18,7 @@ let file = "", watch = false, verbose = false, json = false, filter = "", check 
 const testFiles = [];
 const argv = process.argv.slice(2), testing = argv[0] == "test", api = argv[0] == "api", map = argv[0] == "map", explain = argv[0] == "explain";
 const usage = "usage: node web/run.mjs [-w | -v] [--seed n] [--profile out] [file.fut]   (no file: REPL)\n       node web/run.mjs test [--json] [--filter text] file.fut\n       node web/run.mjs api [--check] file.fut\n       node web/run.mjs map [--pub] [--json] [--effects] [--budget n] file.fut [name...]\n       node web/run.mjs explain [code]\n";
-let seed = 0, threads = 0, args = [], profile = "";  // profile: --profile out (src/profile.cpp)  // args: what follows the program's file (args()); --seed n: which interleaving of a program's isolates; --threads n: the pool's size (fut-mt.wasm)
+let seed = 0, threads = 0, args = [], profile = "", timed = "";  // profile: --profile out (src/profile.cpp); timed: --time f,g  // args: what follows the program's file (args()); --seed n: which interleaving of a program's isolates; --threads n: the pool's size (fut-mt.wasm)
 for (let i = testing || api || map ? 1 : 0; i < argv.length && !explain; i++) {
   const a = argv[i];
   if (map && a == "--pub") pub = true;
@@ -34,8 +34,9 @@ for (let i = testing || api || map ? 1 : 0; i < argv.length && !explain; i++) {
   else if (a == "--seed" && i + 1 < argv.length) seed = +argv[++i];
   else if (a == "--threads" && i + 1 < argv.length) threads = +argv[++i];
   else if (a == "--profile" && i + 1 < argv.length && !testing && !api && !map) profile = resolve(argv[++i]);
+  else if (a == "--time" && i + 1 < argv.length && !testing) timed = argv[++i];
   else if (a == "--pass" && i + 1 < argv.length && !testing) {  // what --profile measures: only counts here
-    if (argv[++i] != "counts") process.stderr.write(`--pass ${argv[i]}: wasm can't be interrupted to sample it; profile time natively (build/fut --profile out --pass samples)\n`), process.exit(2);
+    if (argv[++i] != "counts" && argv[i] != "time") process.stderr.write(`--pass ${argv[i]}: wasm can't be interrupted to sample it; profile time natively (build/fut --profile out --pass samples)\n`), process.exit(2);
   }
   else if (a == "-w" && !testing) watch = verbose = true;
   else if (a == "-v") verbose = true;
@@ -68,7 +69,7 @@ const fut = await createFut({
     interp: !!process.env.FUT_INTERP,  // FUT_INTERP=1: interpret the compiled code (as a static Cloudflare Worker would)
   }),
   wasm: readFileSync(wasmPath),
-  profile: !!profile,
+  profile: timed ? { time: timed } : !!profile,
   opt: process.env.FUT_OPT !== "0",  // the optimizing tier (src/lower_wasm.h) before tier 2, unless FUT_OPT=0 (as natively)
   hotTest: !!process.env.FUT_HOT,
   osr: !process.env.FUT_NO_OSR,  // FUT_NO_OSR=1: a tier-1 frame doesn't carry on in optimized code  // FUT_HOT=1: functions tier up after 2 calls (testing the tiers)

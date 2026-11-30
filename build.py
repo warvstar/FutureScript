@@ -1857,6 +1857,36 @@ def runner_profile_frames(exe):
     return ok, f"{r.stderr}\n  {out.read_text() if out.exists() else ''}"
 
 
+TIME_SRC = """fn small(x) { return x * 2 + 1 }
+fn other(x) { return x + 1 }
+fn work(n) {
+  var s = 0
+  for i in 0..n { s = s + small(i) % 7 + other(i) }
+  return s
+}
+var t = 0
+for k in 0..300 { t = t + work(1000) }
+print(t)
+"""
+
+
+def runner_profile_time(exe):
+    """fut --profile out --time small,work: exactly those functions timed, each call (small stays timed however hot it
+    gets: it never tiers up or inlines), its time with and without its timed callees, and a histogram of call times."""
+    d = ROOT / "build" / "profile"
+    tree(d, {"t.fut": TIME_SRC})
+    out = d / "t.prof"
+    r = subprocess.run([*runner(exe), "--profile", str(out), "--time", "small,work", str(d / "t.fut")], capture_output=True, text=True, timeout=120)
+    recs = [json.loads(l) for l in out.read_text().splitlines()] if out.exists() else []
+    fns = {x["name"]: x for x in recs if x.get("type") == "fn"}
+    small, work = fns.get("small", {}), fns.get("work", {})
+    ok = (r.returncode == 0 and recs and recs[0].get("pass") == "time" and set(fns) == {"small", "work"}
+          and small.get("calls") == 300000 and work.get("calls") == 300 and work.get("iters") == 300000
+          and sum(small.get("callUs", {}).values()) == 300000 and sum(work.get("callUs", {}).values()) == 300
+          and 0 < work.get("selfMs", 0) < work.get("ms", 0) and small.get("selfMs") == small.get("ms"))
+    return ok, f"{r.stdout}{r.stderr}\n  {out.read_text() if out.exists() else ''}"
+
+
 PASSES_SRC = """var scores = []
 fn roll() { return floor(random() * 100) }
 fn sim(n) {
@@ -1940,6 +1970,7 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut --profile: exact counts per function, the same on every platform", runner_profile),
                 ("fut --profile --pass samples: time by function, line and stack", runner_profile_samples),
                 ("fut --profile: per-frame steps, allocations and histograms", runner_profile_frames),
+                ("fut --profile --time f,g: exact times for chosen functions", runner_profile_time),
                 ("fut --profile --passes: a replay per pass, all ending in the same state", runner_profile_passes),
                 ("fut test --json: statuses, details, output", runner_json),
                 ("fut test: parallel processes, native fallback, timeouts", runner_parallel),

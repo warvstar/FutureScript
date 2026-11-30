@@ -3129,7 +3129,7 @@ struct Compiler : Gen, Namespaces {
     }
     for (int i = 0; i < arity; i++) param(i, homes[i]);
     if (traceOn && !editorCheck && !f.test && !(f.lambda && owner.empty())) traceTouch(traceMark(f.lambda ? owner : nm));  // fut test: it ran
-    int profId = profOn && !f.test && !tiering && !editorCheck && !nav ? profileFn(f.lambda, nm, textLine) : -1;
+    int profId = profilePass >= 0 && !f.test && !tiering && !editorCheck && !nav && profileWants(f.lambda ? (owner.empty() ? std::string("fn") : owner) + "@" + std::to_string(textLine) : nm) ? profileFn(f.lambda, nm, textLine) : -1;
     for (int i = first; i < arity && i < 8; i++)
       if (f.spec >> (i - first) & 1) f.guard.push_back(i), prove(homes[i]);
     for (size_t i = 0; i < ptys.size(); i++) {  // tier 2: a number parameter its entry guard proved needs no check
@@ -3145,7 +3145,7 @@ struct Compiler : Gen, Namespaces {
     std::string tierKey = f.lambda ? "fn@" + std::to_string((uintptr_t)stub) : nm;  // (a lambda's: each compile's its own)
     bool lamTier = f.parVar < 0 && !owner.ends_with(".inv@") && !lx.internal && *textAt == (f.arrow ? '{' : '(');  // (not a contract's)
     bool gpuRun = gpuBody && cls < 0 && !f.lambda && !f.test && !tiering && !nav && !editorCheck;
-    if ((!f.lambda || lamTier) && !f.test && !tiering && !noTier && !editorCheck && !gpuRun)
+    if ((!f.lambda || lamTier) && !f.test && !tiering && !noTier && !editorCheck && !gpuRun && profId < 0)  // (timed: stays tier 1, never inlined)
       hotCounter(tier = tierFor(tierKey), first, homes);
     if (gpuRun) gpuCall(nm, ptys);
     if (!f.arrow) block();

@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <map>
+#include <chrono>
 #include <mutex>
 #include <set>
 #include <unordered_map>
@@ -31,6 +32,8 @@ struct Entry {
   std::atomic<uint64_t> calls{0}, iters{0}, allocs{0};
   uint64_t lastCalls = 0, lastIters = 0;  // at the last frame's end
   uint32_t callsHist[48] = {}, itersHist[48] = {};  // frames by its calls (iterations) in them: [k] has 2^k..2^(k+1)-1
+  std::atomic<uint64_t> ns{0}, selfNs{0};               // --pass time: in it (callees included), and in it alone
+  std::atomic<uint32_t> durHist[48] = {};              // calls by how long they took: [k] took 2^k..2^(k+1)-1 us ([0]: under 2 us)
 };
 // Entries never move (code holds the address of an entry's iters) and are read without the lock while another
 // isolate compiles: chunks of 1024, made as needed, under a fixed table.
@@ -51,11 +54,14 @@ struct Entries {
 std::mutex entriesMu;
 std::unordered_map<std::string, u32> byKey;  // file, name and hash (a lambda's: none, see profileSpan)
 
-struct Shadow { std::vector<u32> ids; uint64_t mark = 0; };  // the functions running, innermost last; allocations at the last change
+struct Timing { uint64_t start, child; };  // --pass time: when the call began, and the time in timed callees
+struct Shadow { std::vector<u32> ids; std::vector<Timing> times; uint64_t mark = 0; };  // the functions running, innermost last; allocations at the last change
 TLS Shadow shadow;
 ISO_LOCAL(shadow);
 
-uint64_t topAllocs;  // allocations while no fut function ran (the program's top level, and builtins it called directly)
+uint64_t topAllocs;
+bool timing;  // --pass time
+std::set<std::string> timed;  // its functions' names  // allocations while no fut function ran (the program's top level, and builtins it called directly)
 
 void credit() {  // what was allocated since the last change goes to the innermost function
   uint64_t now = gcAllocations(), d = now - shadow.mark;
@@ -64,21 +70,32 @@ void credit() {  // what was allocated since the last change goes to the innermo
   if (shadow.ids.empty()) __atomic_fetch_add(&topAllocs, d, __ATOMIC_RELAXED);
   else entries[shadow.ids.back()].allocs.fetch_add(d, std::memory_order_relaxed);
 }
+uint64_t nowNs() { return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 uint64_t rt_profIn(uint64_t id) {
-  credit();
+  if (!timing) credit();
   entries[id].calls.fetch_add(1, std::memory_order_relaxed);
-  if (shadow.ids.capacity() == 0) shadow.ids.reserve(1024);
+  if (shadow.ids.capacity() == 0) shadow.ids.reserve(1024), shadow.times.reserve(timing ? 1024 : 0);
   shadow.ids.push_back((u32)id);
+  if (timing) shadow.times.push_back({nowNs(), 0});
   return shadow.ids.size();
 }
 V rt_profOut(V result) {
-  credit();
+  if (!timing) credit();
+  else if (!shadow.times.empty()) {
+    uint64_t dt = nowNs() - shadow.times.back().start, child = shadow.times.back().child;
+    Entry& e = entries[shadow.ids.back()];
+    e.ns.fetch_add(dt, std::memory_order_relaxed), e.selfNs.fetch_add(dt - std::min(dt, child), std::memory_order_relaxed);
+    e.durHist[dt < 2000 ? 0 : std::min(47, 63 - __builtin_clzll(dt / 1000))].fetch_add(1, std::memory_order_relaxed);
+    shadow.times.pop_back();
+    if (!shadow.times.empty()) shadow.times.back().child += dt;
+  }
   if (!shadow.ids.empty()) shadow.ids.pop_back();
   return result;
 }
-V rt_profTo(uint64_t depth, V caught) {  // a catch: the functions the error left are no longer running
-  credit();
+V rt_profTo(uint64_t depth, V caught) {  // a catch: the functions the error left are no longer running (their time: lost)
+  if (!timing) credit();
   if (depth < shadow.ids.size()) shadow.ids.resize(depth);
+  if (depth < shadow.times.size()) shadow.times.resize(depth);
   return caught;
 }
 }  // namespace
@@ -97,6 +114,12 @@ std::string lineHash(std::string_view src, int line, int end) {
   return std::string(o, 12);
 }
 
+bool profileWants(const std::string& name) {  // does this function count (or, --pass time, is it timed)?
+  if (profilePass == PASS_COUNTS) return true;
+  if (profilePass != PASS_TIME) return false;
+  size_t dot = name.rfind('.');
+  return timed.count(name) || (dot != std::string::npos && timed.count(name.substr(dot + 1)));
+}
 u32 profileEntry(const std::string& file, const std::string& name, int line, int end, const std::string& hash) {
   std::lock_guard<std::mutex> lock(entriesMu);
   auto [it, fresh] = byKey.try_emplace(file + '\0' + name + '\0' + hash, (u32)entries.size());
@@ -266,6 +289,7 @@ static std::string framesReport() {  // the frames' summary, then each frame
   return o;
 }
 static std::string samplesReport();
+static std::string timeReport();
 static std::string runFields() {  // every header's: the run's wall time and its end state
   char b[96];
   snprintf(b, sizeof b, ",\"seconds\":%.6f,\"state\":\"", now() - startedAt);
@@ -274,6 +298,7 @@ static std::string runFields() {  // every header's: the run's wall time and its
 // One JSON object per line: a header, then each function that ran, by file, line and name.
 std::string profileReport() {
   if (profilePass == PASS_SAMPLES) return samplesReport();
+  if (profilePass == PASS_TIME) return timeReport();
   if (profilePass == PASS_WALL) return "{\"type\":\"profile\",\"version\":1,\"pass\":\"wall\"" + runFields() + "}\n" + framesReport();
   credit();
   std::lock_guard<std::mutex> lock(entriesMu);
@@ -417,6 +442,7 @@ void profileThread() {
 }
 bool profileStart(int pass, double every) {
   profilePass = pass, frameAt = startedAt = now();
+  if (pass == PASS_TIME) return inferEffectsWanted = true;
   if (pass == PASS_COUNTS) return profOn = noTier = inferEffectsWanted = true;
   inferEffectsWanted = true;  // (each function's line range and hashes, for the report)
   if (pass == PASS_SAMPLES) {
@@ -453,8 +479,40 @@ uint8_t* profileActivitySlot() { return nullptr; }
 void profileThread() {}
 bool profileStart(int pass, double) {
   profilePass = pass, frameAt = startedAt = now();
+  if (pass == PASS_TIME) return inferEffectsWanted = true;
   if (pass == PASS_COUNTS) return profOn = noTier = inferEffectsWanted = true;
   return pass == PASS_WALL ? inferEffectsWanted = true : false;  // (samples: natively only)
 }
 static std::string samplesReport() { return ""; }
 #endif
+
+// --pass time --time f,g: those functions' calls timed exactly, on entry and exit: in them in all (`ms`, their timed
+// callees included), in them alone (`selfMs`), and each call's duration as a log2 histogram (`callUs`: calls by
+// lower bound in microseconds), where a hitch shows as the few calls far to the right. The rest of the program runs
+// as it does unprofiled; the timed functions stay in tier 1 (and are never inlined), so they run as tier 1 does.
+static std::string timeReport() {
+  std::lock_guard<std::mutex> lock(entriesMu);
+  std::string o = "{\"type\":\"profile\",\"version\":1,\"pass\":\"time\"" + runFields() + "}\n";
+  for (size_t i = 0; i < entries.size(); i++) {
+    Entry& e = entries[i];
+    if (!e.calls) continue;
+    uint32_t h[48];
+    for (int k = 0; k < 48; k++) h[k] = e.durHist[k].load();
+    std::string hist;
+    for (int k = 0; k < 48; k++) if (h[k]) hist += (hist.empty() ? "" : ",") + ("\"" + std::to_string(k ? 1ull << k : 0) + "\":" + std::to_string(h[k]));
+    char b[160];
+    snprintf(b, sizeof b, ",\"calls\":%llu,\"iters\":%llu,\"ms\":%.6f,\"selfMs\":%.6f,\"callUs\":{", (unsigned long long)e.calls.load(), (unsigned long long)e.iters.load(), e.ns.load() / 1e6, e.selfNs.load() / 1e6);
+    o += "{\"type\":\"fn\",\"file\":" + jsonStr(e.file) + ",\"name\":" + jsonStr(e.name) + ",\"line\":" + std::to_string(e.line) + ",\"end\":" + std::to_string(e.end) +
+         ",\"hash\":" + jsonStr(e.hash) + (e.deep.empty() ? "" : ",\"deep\":" + jsonStr(e.deep)) + b + hist + "}}\n";
+  }
+  return o + framesReport();
+}
+void profileTime(const std::string& names) {  // --time f,g
+  size_t a = 0;
+  for (size_t b; a <= names.size(); a = b + 1) {
+    b = names.find(',', a);
+    if (b == std::string::npos) b = names.size();
+    if (b > a) timed.insert(names.substr(a, b - a));
+  }
+  timing = true;
+}

@@ -798,6 +798,7 @@ std::string mergeSamples(const std::vector<std::string>& reports) {
   return o + frames;
 }
 }  // namespace
+static std::string profileTimeNames;  // --time f,g (the time pass of --passes)
 static int profilePasses(const std::vector<std::string>& passes, int repeat, const std::string& out, const std::vector<std::string>& rest) {
   char exe[PATH_MAX];
   uint32_t n = sizeof exe;
@@ -809,6 +810,7 @@ static int profilePasses(const std::vector<std::string>& passes, int repeat, con
     for (int k = 0; k < (p == "samples" ? repeat : 1); k++) {
       std::string tmp = out + ".pass";
       std::vector<std::string> a = {exe, "--profile", tmp, "--pass", p};
+      if (p == "time") a.push_back("--time"), a.push_back(profileTimeNames);
       a.insert(a.end(), rest.begin(), rest.end());
       std::vector<char*> av;
       for (auto& x : a) av.push_back(x.data());
@@ -860,7 +862,7 @@ int main(int argc, char** argv) {
   int profilePassWanted = PASS_COUNTS, profileRepeat = 1;
   std::vector<std::string> profilePassList, passArgs;  // --passes; and the arguments each pass gets besides
   bool record = false;
-  const char* usage = "usage: fut [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log | --profile out [--pass counts|samples|wall] [--passes p,q --repeat n]] [file.fut]   (no file: REPL)\n"
+  const char* usage = "usage: fut [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log | --profile out [--pass counts|samples|wall | --time f,g] [--passes p,q --repeat n]] [file.fut]   (no file: REPL)\n"
                       "       fut --save-patch out file.fut   (the program compiled: this binary runs it with fut --patch out)\n"
                       "       fut bundle [-o App.app] file.fut   (a macOS app that runs it without its sources)\n"
                       "       fut --publish dir file.fut   (a patch in dir each time it changes: fut-run dir follows them)\n"
@@ -909,12 +911,15 @@ int main(int argc, char** argv) {
       if (p == "counts") profilePassWanted = PASS_COUNTS;
       else if (p == "samples") profilePassWanted = PASS_SAMPLES;
       else if (p == "wall") profilePassWanted = PASS_WALL;
-      else return fprintf(stderr, "fut: --pass counts, samples or wall, not %s\n", p.c_str()), 2;
+      else if (p == "time") profilePassWanted = PASS_TIME;
+      else return fprintf(stderr, "fut: --pass counts, samples, wall or time, not %s\n", p.c_str()), 2;
+    } else if (a == "--time" && i + 1 < argc && !testMode) {  // --pass time: these functions
+      profileTime(profileTimeNames = argv[++i]), profilePassWanted = PASS_TIME;
     } else if (a == "--passes" && i + 1 < argc && !testMode) {
       std::stringstream ps(argv[++i]);
       for (std::string p; std::getline(ps, p, ',');)
-        if (p == "counts" || p == "samples" || p == "wall") profilePassList.push_back(p);
-        else return fprintf(stderr, "fut: --passes takes counts, samples and wall, not %s\n", p.c_str()), 2;
+        if (p == "counts" || p == "samples" || p == "wall" || p == "time") profilePassList.push_back(p);
+        else return fprintf(stderr, "fut: --passes takes counts, samples, wall and time, not %s\n", p.c_str()), 2;
     } else if (a == "--repeat" && i + 1 < argc && atoi(argv[i + 1]) > 0 && !testMode) profileRepeat = atoi(argv[++i]);
     else if (a == "-w" && !testMode) watch = verbose = true;
     else if (a == "-v") verbose = true;
@@ -929,11 +934,13 @@ int main(int argc, char** argv) {
   }
   if (testMode && !isolateSeed) isolateSeed = 1;
   if (!profilePassList.empty()) {  // several passes, each a run of its own (profilePasses)
+    if (std::count(profilePassList.begin(), profilePassList.end(), "time") && profileTimeNames.empty())
+      return fputs("fut: --passes ...,time times the functions --time f,g names\n", stderr), 2;
     if (profilePath.empty() || replayLog.empty() || record)
       return fputs("fut: --passes runs the program once per pass: give --profile out and --replay log (only a replay does the same work again)\n", stderr), 2;
     for (int i = 1; i < argc; i++) {
       std::string a = argv[i];
-      if ((a == "--profile" || a == "--pass" || a == "--passes" || a == "--repeat") && i + 1 < argc) i++;
+      if ((a == "--profile" || a == "--pass" || a == "--passes" || a == "--repeat" || a == "--time") && i + 1 < argc) i++;
       else passArgs.push_back(a);
     }
     return profilePasses(profilePassList, profileRepeat, profilePath, passArgs);
@@ -984,6 +991,7 @@ int main(int argc, char** argv) {
   if (path.empty()) return repl();
   if (!replayLog.empty() && (watch || topts.isolates)) return fputs("fut: --record and --replay run one isolate, without -w\n", stderr), 2;
   if (!replayLog.empty() && !replayStart(replayLog.c_str(), record)) return 2;
+  if (profilePassWanted == PASS_TIME && !profileWants("") && profilePath.empty()) return fputs("fut: --time f,g times those functions for --profile out\n", stderr), 2;
   if (!profilePath.empty()) {  // exact counts per function (profile.cpp), written as the program exits, however it exits
     static std::string out = profilePath;
     if (!std::ofstream(out)) return fprintf(stderr, "fut: cannot write %s\n", out.c_str()), 2;

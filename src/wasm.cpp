@@ -1123,6 +1123,7 @@ EXPORT(fut_slots_take) void futSlotsTake(int n) { Locked code(codeMu); while (n-
 EXPORT(fut_replay_begin) void futReplayBegin(const char* log, int record) { replayBegin(log, record); }  // see replay.cpp
 EXPORT(fut_replay_log) const char* futReplayLog() { return (text = replayLog()).c_str(); }
 EXPORT(fut_profile_report) const char* futProfileReport() { return (text = profileReport()).c_str(); }  // --profile
+EXPORT(fut_profile_time) void futProfileTime(const char* names) { profileTime(names), profileStart(PASS_TIME, 0); }  // --time f,g
 EXPORT(fut_str) const char* futStr(V v) { return (text = toStr(v)).c_str(); }
 EXPORT(fut_error_line) const char* futErrorLine(V v) { return (text = errorLine(v)).c_str(); }  // with its [code]
 // The program ended (failed: with an error): wait for the isolates it started (stopping them if it failed). "" or
