@@ -35,14 +35,14 @@ test "ray scenes: the nearest triangle a ray hits, a geometry's placed by its in
     var p = vec3f(sceneRnd() * 20 - 10, sceneRnd() * 20 - 10, sceneRnd() * 20 - 10)
     tris.push([p, p + vec3f(sceneRnd() * 4 - 2, sceneRnd() * 4 - 2, sceneRnd() * 4 - 2), p + vec3f(sceneRnd() * 4 - 2, sceneRnd() * 4 - 2, sceneRnd() * 4 - 2)])
   }
-  var s = gpuScene(tris)
+  var s = rays.scene(tris)
   expect s.geometries == 1 && s.instances == 1 && s.triangles == 400 && s.nodes > 100
   // the same triangles as a geometry built quickly, and as clusters of 100 (a cluster's tri the geometry's own index)
   var cs = []
-  for i in 0..4 { cs.push(gpuCluster(tris.slice(i * 100, i * 100 + 100))) }
-  var clustered = gpuGeometry({clusters: cs})
+  for i in 0..4 { cs.push(rays.cluster(tris.slice(i * 100, i * 100 + 100))) }
+  var clustered = rays.geometry({clusters: cs})
   expect clustered.triangles == 400 && clustered.clusters == 4 && cs[0].kind == "cluster"
-  var ways = [W(s), W(gpuScene({instances: [{geometry: gpuGeometry({triangles: tris, prefer: "build"})}]})), W(gpuScene({instances: [{geometry: clustered}]}))]
+  var ways = [W(s), W(rays.scene({instances: [{geometry: rays.geometry({triangles: tris, prefer: "build"})}]})), W(rays.scene({instances: [{geometry: clustered}]}))]
   var hits = 0
   var same = true
   for i in 0..300 {
@@ -56,19 +56,19 @@ test "ray scenes: the nearest triangle a ray hits, a geometry's placed by its in
   }
   expect same && hits > 60
   // a triangle's u and v, its front (its corners counter-clockwise, seen from the ray), tmin and tmax, nothing to hit
-  var one = W(gpuScene([{a: vec3f(0, 0, 0), b: vec3f(4, 0, 0), c: vec3f(0, 4, 0)}]))
+  var one = W(rays.scene([{a: vec3f(0, 0, 0), b: vec3f(4, 0, 0), c: vec3f(0, 4, 0)}]))
   var h = shoot(one, {origin: vec3f(1, 2, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 10})
   expect h.hit && h.t == 5 && h.u == 0.25 && h.v == 0.5 && h.front && h.tri == 0 && h.instance == 0
   expect !shoot(one, {origin: vec3f(1, 2, -5), dir: vec3f(0, 0, 1), tmin: 0, tmax: 10}).front
   expect !shoot(one, {origin: vec3f(1, 2, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 5}).hit
   expect !shoot(one, {origin: vec3f(1, 2, 5), dir: vec3f(0, 0, -1), tmin: 6, tmax: 10}).hit
   expect !shoot(one, {origin: vec3f(3, 3, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 10}).hit
-  expect shoot(W(gpuScene([])), {origin: vec3f(0), dir: vec3f(0, 0, 1), tmin: 0, tmax: 10}) == {hit: false, t: 10, u: 0, v: 0, front: false, instance: 0, id: 0, tri: 0, normal: vec3f(0)}
+  expect shoot(W(rays.scene([])), {origin: vec3f(0), dir: vec3f(0, 0, 1), tmin: 0, tmax: 10}) == {hit: false, t: 10, u: 0, v: 0, front: false, instance: 0, id: 0, tri: 0, normal: vec3f(0)}
   // instances: a mesh twice, the second twice the size 100 along x; masks pick which a ray sees, and a hit gives its id
   var square = [[vec3f(0, 0, 0), vec3f(1, 0, 0), vec3f(1, 1, 0)], [vec3f(0, 0, 0), vec3f(1, 1, 0), vec3f(0, 1, 0)]]
   var m = mat4x4f(vec4f(2, 0, 0, 0), vec4f(0, 2, 0, 0), vec4f(0, 0, 2, 0), vec4f(100, 0, 0, 1))
-  var sq = gpuGeometry(square)
-  var twoScene = gpuScene({instances: [{geometry: sq, mask: 1}, {geometry: sq, transform: m, mask: 2, id: 77}]})
+  var sq = rays.geometry(square)
+  var twoScene = rays.scene({instances: [{geometry: sq, mask: 1}, {geometry: sq, transform: m, mask: 2, id: 77}]})
   var two = W(twoScene)
   expect twoScene.geometries == 1 && twoScene.instances == 2
   var far = {origin: vec3f(101.5, 0.5, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 100}
@@ -80,18 +80,18 @@ test "ray scenes: the nearest triangle a ray hits, a geometry's placed by its in
   expect hn.instance == 0 && hn.id == 0 && hn.tri == 1
   expect rays.occluded(two, near, 1) && !rays.occluded(two, near, 2) && !rays.occluded(two, far, 1) && rays.occluded(two, far, 2)
   // a geometry of positions and indices
-  var quad = gpuGeometry({positions: f32s([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]), indices: u32s([0, 1, 2, 0, 2, 3])})
-  var hq = shoot(W(gpuScene({instances: [{geometry: quad}, {geometry: sq, transform: m}]})), {origin: vec3f(0.25, 0.75, 1), dir: vec3f(0, 0, -1), tmin: 0, tmax: 9})
+  var quad = rays.geometry({positions: f32s([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]), indices: u32s([0, 1, 2, 0, 2, 3])})
+  var hq = shoot(W(rays.scene({instances: [{geometry: quad}, {geometry: sq, transform: m}]})), {origin: vec3f(0.25, 0.75, 1), dir: vec3f(0, 0, -1), tmin: 0, tmax: 9})
   expect hq.hit && hq.tri == 1 && hq.instance == 0
   // a scene of the same geometries shares their place (key, top): only its instances and top differ
-  var moved = gpuScene({instances: [{geometry: sq, mask: 1}, {geometry: sq, transform: m, mask: 2, id: 78}]})
-  expect moved.key == twoScene.key && moved.top == twoScene.top && moved.key != gpuScene({instances: [{geometry: quad}]}).key
-  expect err(fn() { gpuScene({instances: [{geometry: square}]}) }).has("an instance's geometry is a geometry (gpuGeometry's)")
-  expect err(fn() { gpuScene({instances: [{geometry: cs[0]}]}) }).has("gather clusters with gpuGeometry(\{clusters")
-  expect err(fn() { gpuScene({instances: [{geometry: sq, mask: 256}]}) }).has("mask is 0..255")
-  expect err(fn() { gpuGeometry([[vec3f(0), vec3f(1)]]) }).has("a triangle is [a, b, c] or \{a, b, c}")
-  expect err(fn() { gpuCluster(tris) }).has("a cluster holds at most 256 triangles, got 400")
-  expect err(fn() { gpuGeometry({triangles: square, structure: "kd"}) }).has("a geometry of triangles is a bvh")
+  var moved = rays.scene({instances: [{geometry: sq, mask: 1}, {geometry: sq, transform: m, mask: 2, id: 78}]})
+  expect moved.key == twoScene.key && moved.top == twoScene.top && moved.key != rays.scene({instances: [{geometry: quad}]}).key
+  expect err(fn() { rays.scene({instances: [{geometry: square}]}) }).has("an instance's geometry is a geometry (rays.geometry's)")
+  expect err(fn() { rays.scene({instances: [{geometry: cs[0]}]}) }).has("gather clusters with rays.geometry(\{clusters")
+  expect err(fn() { rays.scene({instances: [{geometry: sq, mask: 256}]}) }).has("mask is 0..255")
+  expect err(fn() { rays.geometry([[vec3f(0), vec3f(1)]]) }).has("a triangle is [a, b, c] or \{a, b, c}")
+  expect err(fn() { rays.cluster(tris) }).has("a cluster holds at most 256 triangles, got 400")
+  expect err(fn() { rays.geometry({triangles: square, structure: "kd"}) }).has("a geometry of triangles is a bvh")
   expect !shoot({words: u32s(8)}, near).hit  // (not a scene's words: nothing to hit)
   // in a gpu fn as from plain code, its scene a read-only storage buffer of the group RayScene
   expect shootIn(two, far) == hf
@@ -131,9 +131,9 @@ test "ray scenes: voxels in a sparse octree, beside triangles, as every voxel tr
     vox.push(v)
     for k in 0..4 { pts.push(v[k]) }
   }
-  var g = gpuGeometry({voxels: {size: 16, points: u32s(pts)}})
+  var g = rays.geometry({voxels: {size: 16, points: u32s(pts)}})
   expect g.kind == "voxels" && g.structure == "svo" && g.voxels == vox.len()
-  var ws = gpuScene({instances: [{geometry: g}]})
+  var ws = rays.scene({instances: [{geometry: g}]})
   var w = W(ws)
   expect ws.kinds == "voxels"
   var hits = 0
@@ -149,13 +149,13 @@ test "ray scenes: voxels in a sparse octree, beside triangles, as every voxel tr
   // a solid block is one node: 8 of a value gathered, and again up
   var cells = u8s(8 * 8 * 8)
   for i in 0..512 { cells[i] = 5 }
-  var solid = gpuGeometry({voxels: {size: 8, cells: cells}})
+  var solid = rays.geometry({voxels: {size: 8, cells: cells}})
   expect solid.nodes == 1 && solid.voxels == 512
-  var hs = shoot(W(gpuScene({instances: [{geometry: solid}]})), {origin: vec3f(2.5, 3.25, 20), dir: vec3f(0, 0, -1), tmin: 0, tmax: 100})
+  var hs = shoot(W(rays.scene({instances: [{geometry: solid}]})), {origin: vec3f(2.5, 3.25, 20), dir: vec3f(0, 0, -1), tmin: 0, tmax: 100})
   expect hs.hit && hs.t == 12 && hs.tri == 5 && hs.u == 2.5 / 8 && hs.v == 3.25 / 8 && hs.normal == vec3f(0, 0, 1)
   // beside triangles, a scene of both kinds; a voxel's normal turned with its instance
   var turn = mat4x4f(vec4f(0, 0, -1, 0), vec4f(0, 1, 0, 0), vec4f(1, 0, 0, 0), vec4f(0, 0, 0, 1))
-  var ms = gpuScene({instances: [{geometry: solid, transform: turn, id: 4}, {geometry: gpuGeometry([[vec3f(20, 0, 0), vec3f(24, 0, 0), vec3f(20, 4, 0)]])}]})
+  var ms = rays.scene({instances: [{geometry: solid, transform: turn, id: 4}, {geometry: rays.geometry([[vec3f(20, 0, 0), vec3f(24, 0, 0), vec3f(20, 4, 0)]])}]})
   var mixed = W(ms)
   expect ms.kinds == "triangles voxels"
   var hm = shoot(mixed, {origin: vec3f(1, 1, -20), dir: vec3f(0, 0, 1), tmin: 0, tmax: 100})
@@ -166,7 +166,7 @@ test "ray scenes: voxels in a sparse octree, beside triangles, as every voxel tr
   expect !rays.traceOnly(mixed, {origin: vec3f(1, 1, -20), dir: vec3f(0, 0, 1), tmin: 0, tmax: 100}, 0xff, rays.TRIANGLES).hit
   expect rays.traceOnly(mixed, {origin: vec3f(21, 1, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 100}, 0xff, rays.TRIANGLES).hit
   expect rays.occludedOnly(mixed, {origin: vec3f(1, 1, -20), dir: vec3f(0, 0, 1), tmin: 0, tmax: 100}, 0xff, rays.VOXELS)
-  expect err(fn() { gpuGeometry({voxels: {size: 6, cells: u8s(216)}}) }).has("voxels' size is a power of 2")
-  expect err(fn() { gpuGeometry({voxels: {size: 4, points: u32s([4, 0, 0, 1])}}) }).has("is outside size 4")
-  expect err(fn() { gpuGeometry({voxels: {size: 4, cells: u8s(64)}, structure: "bvh"}) }).has("a geometry of voxels is an svo")
+  expect err(fn() { rays.geometry({voxels: {size: 6, cells: u8s(216)}}) }).has("voxels' size is a power of 2")
+  expect err(fn() { rays.geometry({voxels: {size: 4, points: u32s([4, 0, 0, 1])}}) }).has("is outside size 4")
+  expect err(fn() { rays.geometry({voxels: {size: 4, cells: u8s(64)}, structure: "bvh"}) }).has("a geometry of voxels is an svo")
 }

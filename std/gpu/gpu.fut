@@ -396,10 +396,10 @@ pub class Group {
   }
 }
 
-// a scene on the GPU (g.scene(s)): a group for a gpu fn's rays.RayScene (std/rays), s's words (gpuScene's) in a storage
+// a scene on the GPU (g.scene(s)): a group for a gpu fn's rays.RayScene (std/rays), s's words (rays.scene's) in a storage
 // buffer, which rays.trace and rays.occluded walk
 pub class Scene : Group {
-  var scene  // gpuScene's, the one it holds (the CPU's)
+  var scene  // rays.scene's, the one it holds (the CPU's)
   fn init(g, s: map) {
     super.init(g, {})
     self.set(s)
@@ -407,7 +407,7 @@ pub class Scene : Group {
   // the scene s from now on: of the same geometries as the one before (its key), only its instances and its top go up
   // (a scene's that moves each frame); else all of it, in a new buffer if it doesn't fit
   fn set(s: map) {
-    if typeOf(s) != "map" || s.words == nil || s.key == nil { throw "gpu scene: a scene is gpuScene's (\{words, key, ...}), got {typeOf(s)}" }
+    if typeOf(s) != "map" || s.words == nil || s.key == nil { throw "gpu scene: a scene is rays.scene's (\{words, key, ...}), got {typeOf(s)}" }
     var buf = self.res.words
     var bytes = s.words.bytes()
     if buf != nil && bytes <= buf.bytes {
@@ -600,7 +600,7 @@ pub class Gpu {
     if !self.shaders.has(wgsl) { self.shaders[wgsl] = check(fg_shader(self.h, wgsl), "gpu shader") }
     return self.shaders[wgsl]
   }
-  // a scene on the GPU, the group of a gpu fn's rays.RayScene: s is gpuScene's; set(s) replaces it
+  // a scene on the GPU, the group of a gpu fn's rays.RayScene: s is rays.scene's; set(s) replaces it
   fn scene(s: map): Scene { return Scene(self, s) }
   // a vertex buffer: layout.pack(items, false), or numbers of your own
   fn vertices(data: f32s | u32s | i32s | u8s): Buffer { return Buffer(self, data, 1) }

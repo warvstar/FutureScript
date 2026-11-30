@@ -112,7 +112,7 @@ gpu fn walk(s: RayScene, ray: Ray, mask: u32, anyHit: const<bool>, kinds: const<
       }
       var tl = box(s, first, o, inv, tmin, b.t)
       var tr = box(s, first + 2, o, inv, tmin, b.t)
-      if top + 2 > 64 { break }  // (deeper than any tree gpuScene makes)
+      if top + 2 > 64 { break }  // (deeper than any tree scene() makes)
       if tl >= 0 && tr >= 0 {  // both: the farther first, so the nearer comes off the stack next
         var lnear = tl <= tr
         stack[top] = lnear ? first + 2 : first
@@ -281,4 +281,793 @@ gpu fn voxels(s: RayScene, h: Hit, m: u32, gb: u32, mo: vec3f, md: vec3f, tmin: 
     }
   }
   return b
+}
+
+// ---- building scenes, in the levels GPUs trace them in ----
+// A geometry (rays.geometry: a bottom level, a BLAS) of triangles, or of clusters (rays.cluster: up to 256 triangles
+// each, built once and gathered quickly, as CLASes are), or of voxels; and a scene (rays.scene: the top level, a TLAS)
+// of instances placing geometries. Trees split by the surface area heuristic over 16 bins (or, prefer: "build", at the
+// middle of their centers), below sahDepth at the median, so a path down stays within a walk's stack of 64.
+var HEAD = 3          // a geometry's header: 3 vec4s
+var BINS = 16
+var MAX_CLUSTER = 256  // triangles in a cluster (a CLAS's most)
+var MAX_LEVELS = 10    // a geometry of voxels is at most 1024 on a side
+var BIG = 1e39         // (past any f32)
+var serial = 0         // each geometry's own number (a scene's key: which geometries, where)
+
+fn round32(x: num): num { return f32FromBits(f32Bits(x)) }
+fn finite(x: num): bool { return x - x == 0 }
+
+// A tree over n items, each's box (lo, hi) and center (c), 3 numbers each: its nodes in the order made, node 0 the root
+// and a node's two children made together (first and first + 1), each a box and, a leaf, count items from first of
+// order (the items, each leaf's together)
+class Tree {
+  var lo
+  var hi
+  var c
+  var order
+  var nlo
+  var nhi
+  var first
+  var count
+  var nodes = 0
+  var leaf = 1
+  var sah = true
+  var sahDepth = 32
+  fn init(lo: f64s, hi: f64s, c: f64s, n: num, leaf: num, sah: bool, sahDepth: num) {
+    self.lo = lo
+    self.hi = hi
+    self.c = c
+    self.leaf = leaf
+    self.sah = sah
+    self.sahDepth = sahDepth
+    self.order = u32s(n)
+    for i in 0..n { self.order[i] = i }
+    var most = n < 1 ? 1 : 2 * n
+    self.nlo = f64s(3 * most)
+    self.nhi = f64s(3 * most)
+    self.first = u32s(most)
+    self.count = u32s(most)
+    if n > 0 {
+      self.nodes = 1
+      self.build(0, 0, n, 0)
+    }
+  }
+  fn build(at: num, begin: num, end: num, depth: num) {
+    var lo = self.lo
+    var hi = self.hi
+    var c = self.c
+    var order = self.order
+    var b0 = BIG
+    var b1 = BIG
+    var b2 = BIG
+    var B0 = -BIG
+    var B1 = -BIG
+    var B2 = -BIG
+    var c0 = BIG
+    var c1 = BIG
+    var c2 = BIG
+    var C0 = -BIG
+    var C1 = -BIG
+    var C2 = -BIG
+    for i in begin..end {
+      var k = 3 * order[i]
+      if lo[k] < b0 { b0 = lo[k] }
+      if lo[k + 1] < b1 { b1 = lo[k + 1] }
+      if lo[k + 2] < b2 { b2 = lo[k + 2] }
+      if hi[k] > B0 { B0 = hi[k] }
+      if hi[k + 1] > B1 { B1 = hi[k + 1] }
+      if hi[k + 2] > B2 { B2 = hi[k + 2] }
+      if c[k] < c0 { c0 = c[k] }
+      if c[k + 1] < c1 { c1 = c[k + 1] }
+      if c[k + 2] < c2 { c2 = c[k + 2] }
+      if c[k] > C0 { C0 = c[k] }
+      if c[k + 1] > C1 { C1 = c[k + 1] }
+      if c[k + 2] > C2 { C2 = c[k + 2] }
+    }
+    self.nlo[3 * at] = b0
+    self.nlo[3 * at + 1] = b1
+    self.nlo[3 * at + 2] = b2
+    self.nhi[3 * at] = B0
+    self.nhi[3 * at + 1] = B1
+    self.nhi[3 * at + 2] = B2
+    var n = end - begin
+    if n <= self.leaf {
+      self.first[at] = begin
+      self.count[at] = n
+      return
+    }
+    var axis = 0
+    var cl = c0
+    var ext = C0 - c0
+    if C1 - c1 > ext { axis = 1 cl = c1 ext = C1 - c1 }
+    if C2 - c2 > ext { axis = 2 cl = c2 ext = C2 - c2 }
+    var mid = begin
+    if ext > 0 && depth < self.sahDepth && self.sah {  // the cheapest of the 15 places between 16 bins: each side's area times its count
+      var bl = f64s(3 * BINS)
+      var bh = f64s(3 * BINS)
+      var counts = u32s(BINS)
+      for b in 0..BINS { for k in 0..3 { bl[3 * b + k] = BIG bh[3 * b + k] = -BIG } }
+      for i in begin..end {
+        var k = 3 * order[i]
+        var b = floor((c[k + axis] - cl) / ext * BINS)
+        if b > BINS - 1 { b = BINS - 1 }
+        counts[b] += 1
+        for j in 0..3 {
+          if lo[k + j] < bl[3 * b + j] { bl[3 * b + j] = lo[k + j] }
+          if hi[k + j] > bh[3 * b + j] { bh[3 * b + j] = hi[k + j] }
+        }
+      }
+      var right = f64s(BINS)
+      var al = f64s(3)
+      var ah = f64s(3)
+      for j in 0..3 { al[j] = BIG ah[j] = -BIG }
+      var cnt = 0
+      var b = BINS - 1
+      while b > 0 {
+        for j in 0..3 {
+          if bl[3 * b + j] < al[j] { al[j] = bl[3 * b + j] }
+          if bh[3 * b + j] > ah[j] { ah[j] = bh[3 * b + j] }
+        }
+        cnt += counts[b]
+        right[b] = area(al, ah) * cnt
+        b -= 1
+      }
+      for j in 0..3 { al[j] = BIG ah[j] = -BIG }
+      cnt = 0
+      var best = BIG
+      var split = -1
+      for s in 0..BINS - 1 {
+        for j in 0..3 {
+          if bl[3 * s + j] < al[j] { al[j] = bl[3 * s + j] }
+          if bh[3 * s + j] > ah[j] { ah[j] = bh[3 * s + j] }
+        }
+        cnt += counts[s]
+        var cost = area(al, ah) * cnt + right[s + 1]
+        if cnt > 0 && cnt < n && cost < best { best = cost split = s + 1 }
+      }
+      if split > 0 {  // those in the bins before split first
+        var i = begin
+        var j = end
+        while true {
+          while i < j && binOf(c[3 * order[i] + axis], cl, ext) < split { i += 1 }
+          while i < j && binOf(c[3 * order[j - 1] + axis], cl, ext) >= split { j -= 1 }
+          if i >= j { break }
+          var t = order[i]
+          order[i] = order[j - 1]
+          order[j - 1] = t
+          i += 1
+          j -= 1
+        }
+        mid = i
+      }
+    } else if ext > 0 && depth < self.sahDepth {  // the middle of the centers
+      var m = cl + ext / 2
+      var i = begin
+      var j = end
+      while true {
+        while i < j && c[3 * order[i] + axis] < m { i += 1 }
+        while i < j && c[3 * order[j - 1] + axis] >= m { j -= 1 }
+        if i >= j { break }
+        var t = order[i]
+        order[i] = order[j - 1]
+        order[j - 1] = t
+        i += 1
+        j -= 1
+      }
+      mid = i
+    }
+    if mid == begin || mid == end {  // the median, along the axis
+      mid = begin + floor(n / 2)
+      select(order, c, axis, begin, end, mid)
+    }
+    var f = self.nodes
+    self.nodes += 2
+    self.first[at] = f
+    self.count[at] = 0
+    self.build(f, begin, mid, depth + 1)
+    self.build(f + 1, mid, end, depth + 1)
+  }
+}
+fn binOf(x: num, cl: num, ext: num): num {
+  var b = floor((x - cl) / ext * BINS)
+  return b > BINS - 1 ? BINS - 1 : b
+}
+fn area(lo: f64s, hi: f64s): num {
+  if !(lo[0] <= hi[0]) { return 0 }
+  var x = hi[0] - lo[0]
+  var y = hi[1] - lo[1]
+  var z = hi[2] - lo[2]
+  return x * y + y * z + z * x
+}
+// order[begin..end) arranged so the item at k is the one there in order of center along axis, those before it no
+// further along, those after no nearer (Hoare's selection)
+fn select(order: u32s, c: f64s, axis: num, begin: num, end: num, k: num) {
+  var l = begin
+  var h = end - 1
+  while l < h {
+    var pivot = c[3 * order[floor((l + h) / 2)] + axis]
+    var i = l
+    var j = h
+    while i <= j {
+      while c[3 * order[i] + axis] < pivot { i += 1 }
+      while c[3 * order[j] + axis] > pivot { j -= 1 }
+      if i <= j {
+        var t = order[i]
+        order[i] = order[j]
+        order[j] = t
+        i += 1
+        j -= 1
+      }
+    }
+    if k <= j { h = j } else if k >= i { l = i } else { break }
+  }
+}
+// node i of tree t as words at w[p..p + 8): {lo.xyz, first}, {hi.xyz, count}
+fn putNode(w: u32s, p: num, t: Tree, i: num, first: num) {
+  for k in 0..3 {
+    w[p + k] = f32Bits(t.nlo[3 * i + k])
+    w[p + 4 + k] = f32Bits(t.nhi[3 * i + k])
+  }
+  w[p + 3] = first
+  w[p + 7] = t.count[i]
+}
+// a geometry's header: {kind, structure, root, count}, {lo.xyz, nodes}, {hi.xyz, levels}
+fn putHead(w: u32s, kind: num, structure: num, root: num, count: num, nodes: num, lo, hi, levels: num) {
+  w[0] = kind
+  w[1] = structure
+  w[2] = root
+  w[3] = count
+  for k in 0..3 {
+    w[4 + k] = lo == nil ? 0 : f32Bits(lo[k])
+    w[8 + k] = hi == nil ? 0 : f32Bits(hi[k])
+  }
+  w[7] = nodes
+  w[11] = levels
+}
+fn geometryOf(words: u32s, kind: str, structure: str, count: num, nodes: num, clusters: num): map {
+  serial += 1
+  var g = {kind: kind, structure: structure, words: words, nodes: nodes, serial: serial}
+  if kind == "voxels" { g.voxels = count } else { g.triangles = count }
+  if clusters > 0 { g.clusters = clusters }
+  return g
+}
+
+fn pointOf(p, what: str, out: f64s, at: num) {
+  if typeOf(p) != "f32s" || p.len() != 3 { throw "{what} is a vec3f, got {typeOf(p)}" }
+  for k in 0..3 {
+    if !finite(p[k]) { throw "{what} isn't finite" }
+    out[at + k] = p[k]
+  }
+}
+// triangles: a list ([a, b, c] or {a, b, c}, vec3fs), or {positions: f32s (x y z each), indices: u32s (3 a triangle;
+// left out: the positions' own order)}: 9 numbers each
+fn trianglesOf(m, fname: str): f64s {
+  var w = "{fname}: "
+  if typeOf(m) == "list" {
+    var t = f64s(9 * m.len())
+    for i in 0..m.len() {
+      var x = m[i]
+      if typeOf(x) == "list" && x.len() == 3 {
+        for k in 0..3 { pointOf(x[k], w + "a triangle's corner", t, 9 * i + 3 * k) }
+      } else if typeOf(x) == "map" {
+        pointOf(x.a, w + "a triangle's a", t, 9 * i)
+        pointOf(x.b, w + "a triangle's b", t, 9 * i + 3)
+        pointOf(x.c, w + "a triangle's c", t, 9 * i + 6)
+      } else { throw "{w}a triangle is [a, b, c] or \{a, b, c}, its corners vec3fs, got {typeOf(x)}" }
+    }
+    return t
+  }
+  var pos = typeOf(m) == "map" ? m.positions : nil
+  if typeOf(pos) != "f32s" || pos.len() % 3 != 0 { throw "{w}triangles are a list of them ([a, b, c] or \{a, b, c}), or \{positions: f32s (x, y, z each), indices: u32s}, got {typeOf(m)}" }
+  var nv = pos.len() / 3
+  for i in 0..pos.len() { if !finite(pos[i]) { throw "{w}positions[{i}] isn't finite" } }
+  var ix = m.indices
+  if ix != nil && typeOf(ix) != "u32s" { throw "{w}indices are a u32s, got {typeOf(ix)}" }
+  var n = ix == nil ? nv : ix.len()
+  if n % 3 != 0 { throw "{w}indices are 3 a triangle, and there are {n}" }
+  var t = f64s(3 * n)
+  for j in 0..n {
+    var i = ix == nil ? j : ix[j]
+    if i >= nv { throw "{w}index {i} is past the {nv} positions" }
+    for k in 0..3 { t[3 * j + k] = pos[3 * i + k] }
+  }
+  return t
+}
+// prefer: "trace" (the default: a tree rays walk quickest) or "build" (one made quickly)
+fn preferBuild(d: map, fname: str): bool {
+  var p = d.prefer
+  if p != nil && p != "trace" && p != "build" { throw "{fname}: prefer is \"trace\" or \"build\", not {p}" }
+  var s = d.structure
+  if s != nil && s != "bvh" { throw "{fname}: a geometry of triangles is a bvh (its structure), not {s}" }
+  return p == "build"
+}
+
+// a geometry's (or cluster's) words: its triangles (t, 9 numbers each) in a BVH
+fn buildTriangles(t: f64s, kind: num, fast: bool): map {
+  var n = t.len() / 9
+  var lo = f64s(3 * n)
+  var hi = f64s(3 * n)
+  var c = f64s(3 * n)
+  for k in 0..n {
+    for a in 0..3 {
+      var p = t[9 * k + a]
+      var q = t[9 * k + 3 + a]
+      var r = t[9 * k + 6 + a]
+      lo[3 * k + a] = math.min(p, math.min(q, r))
+      hi[3 * k + a] = math.max(p, math.max(q, r))
+      c[3 * k + a] = (p + q + r) / 3
+    }
+  }
+  var tree = Tree(lo, hi, c, n, 4, !fast, kind == 2 ? 8 : 32)
+  var triAt = HEAD + 2 * tree.nodes
+  var w = u32s(4 * (triAt + 3 * n))
+  var some = tree.nodes > 0
+  putHead(w, kind, 1, some ? HEAD : 0, n, tree.nodes, some ? tree.nlo.slice(0, 3) : nil, some ? tree.nhi.slice(0, 3) : nil, 0)
+  for i in 0..tree.nodes {
+    var f = tree.first[i]
+    putNode(w, 4 * (HEAD + 2 * i), tree, i, tree.count[i] > 0 ? triAt + 3 * f : HEAD + 2 * f)
+  }
+  for j in 0..n {
+    var k = tree.order[j]
+    var p = 4 * (triAt + 3 * j)
+    for a in 0..3 {
+      var x = t[9 * k + a]
+      w[p + a] = f32Bits(x)
+      w[p + 4 + a] = f32Bits(t[9 * k + 3 + a] - x)  // (each rounded once: as the f32 subtraction)
+      w[p + 8 + a] = f32Bits(t[9 * k + 6 + a] - x)
+    }
+    w[p + 3] = k
+  }
+  return {words: w, nodes: tree.nodes}
+}
+// a geometry of clusters: a top over their boxes, each leaf a cluster's root, their nodes and triangles after it (each
+// cluster's moved: its addresses from where it lands, its triangles numbered after the clusters' before it)
+fn buildClusters(cs: list, fast: bool): map {
+  var nc = cs.len()
+  var triFirst = u32s(nc)
+  var tris = 0
+  var items = []  // the clusters with triangles
+  for i in 0..nc {
+    triFirst[i] = tris
+    tris += cs[i][3]
+    if cs[i][2] != 0 { items.push(i) }
+  }
+  var ni = items.len()
+  var lo = f64s(3 * ni)
+  var hi = f64s(3 * ni)
+  var c = f64s(3 * ni)
+  for j in 0..ni {
+    var w = cs[items[j]]
+    for k in 0..3 {
+      lo[3 * j + k] = f32FromBits(w[4 + k])
+      hi[3 * j + k] = f32FromBits(w[8 + k])
+      c[3 * j + k] = (lo[3 * j + k] + hi[3 * j + k]) / 2
+    }
+  }
+  var top = Tree(lo, hi, c, ni, 1, !fast, 24)
+  var at = HEAD + 2 * top.nodes
+  var base = u32s(nc)
+  for i in 0..nc {
+    base[i] = at
+    at += cs[i].len() / 4
+  }
+  var w = u32s(4 * at)
+  var nodes = top.nodes
+  for i in 0..nc {  // each cluster, moved
+    var cw = cs[i]
+    var p = 4 * base[i]
+    for k in 0..cw.len() { w[p + k] = cw[k] }
+    for j in 0..cw[7] { w[p + 4 * (HEAD + 2 * j) + 3] += base[i] }
+    var triAt = HEAD + 2 * cw[7]
+    for j in 0..cw[3] { w[p + 4 * (triAt + 3 * j) + 3] += triFirst[i] }
+    nodes += cw[7]
+  }
+  for i in 0..top.nodes {
+    var p = 4 * (HEAD + 2 * i)
+    if top.count[i] > 0 {  // a cluster: its root, as moved
+      var ci = items[top.order[top.first[i]]]
+      var r = 4 * (base[ci] + cs[ci][2])
+      for k in 0..8 { w[p + k] = w[r + k] }
+    } else { putNode(w, p, top, i, HEAD + 2 * top.first[i]) }
+  }
+  var some = top.nodes > 0
+  putHead(w, 1, 1, some ? HEAD : 0, tris, nodes, some ? top.nlo.slice(0, 3) : nil, some ? top.nhi.slice(0, 3) : nil, 0)
+  return {words: w, nodes: nodes, triangles: tris}
+}
+
+// x, y and z's bits interleaved (x's first), each below 2^10
+var SPREAD = spreadTable()
+fn spreadTable(): u32s {
+  var s = u32s(1024)
+  for x in 0..1024 {
+    var m = 0
+    for i in 0..MAX_LEVELS { m = m | (((x >> i) & 1) << (3 * i)) }
+    s[x] = m
+  }
+  return s
+}
+fn morton(x: num, y: num, z: num): num { return SPREAD[x] | (SPREAD[y] << 1) | (SPREAD[z] << 2) }
+// the order of keys (each below 2^32) from least, those the same in the order given (a radix sort, 8 bits at a time)
+fn sortedOrder(keys: u32s): u32s {
+  var n = keys.len()
+  var order = u32s(n)
+  for i in 0..n { order[i] = i }
+  var other = u32s(n)
+  for pass in 0..4 {
+    var shift = 8 * pass
+    var at = u32s(257)
+    for i in 0..n { at[((keys[i] >> shift) & 255) + 1] += 1 }
+    for b in 0..256 { at[b + 1] += at[b] }
+    for i in 0..n {
+      var k = order[i]
+      var b = (keys[k] >> shift) & 255
+      other[at[b]] = k
+      at[b] += 1
+    }
+    var t = order
+    order = other
+    other = t
+  }
+  return order
+}
+// {voxels: {size, cells: u8s | u32s (size^3, x fastest, then y, then z; 0 empty) | points: u32s (x, y, z, value each)}}:
+// a geometry's words, its voxels in a sparse octree built from the bottom up, a level at a time: each node's place (its
+// Morton code at its level), whether it is one cube of one value, and its children's first in the level below; 8
+// octants of one value gathered into one; the levels then laid out from the top down
+fn buildVoxels(vx): map {
+  if typeOf(vx) != "map" { throw "rays.geometry: voxels is \{size, cells} or \{size, points}, got {typeOf(vx)}" }
+  var sz = vx.size
+  if typeOf(sz) != "number" { throw "rays.geometry: voxels' size is a number, got {typeOf(sz)}" }
+  var levels = 0
+  while levels < MAX_LEVELS && (1 << levels) < sz { levels += 1 }
+  if (1 << levels) != sz { throw "rays.geometry: voxels' size is a power of 2 from 1 to 1024, got {sz}" }
+  var n = sz
+  var codes = []
+  var vals = []
+  if vx.cells != nil {
+    var cells = vx.cells
+    if typeOf(cells) != "u8s" && typeOf(cells) != "u32s" { throw "rays.geometry: voxels' cells are a u8s or u32s, got {typeOf(cells)}" }
+    if cells.len() != n * n * n { throw "rays.geometry: voxels' cells are size^3 ({n * n * n}), got {cells.len()}" }
+    var i = 0
+    for z in 0..n {
+      for y in 0..n {
+        for x in 0..n {
+          var v = cells[i]
+          if v != 0 { codes.push(morton(x, y, z)) vals.push(v) }
+          i += 1
+        }
+      }
+    }
+  } else if vx.points != nil {
+    var p = vx.points
+    if typeOf(p) != "u32s" || p.len() % 4 != 0 { throw "rays.geometry: voxels' points are a u32s, x, y, z and value each, got {typeOf(p)}" }
+    for i in 0..p.len() / 4 {
+      var x = p[4 * i]
+      var y = p[4 * i + 1]
+      var z = p[4 * i + 2]
+      if x >= n || y >= n || z >= n { throw "rays.geometry: voxel ({x}, {y}, {z}) is outside size {n}" }
+      codes.push(morton(x, y, z))
+      vals.push(p[4 * i + 3])
+    }
+  } else { throw "rays.geometry: voxels is \{size, cells: u8s | u32s} or \{size, points: u32s}" }
+  var keys = u32s(codes)
+  var order = sortedOrder(keys)
+  // the leaves, by place: the last of a place's wins, and an empty one (value 0) is none
+  var lk = []
+  var lv = []
+  var j = 0
+  while j < order.len() {
+    var k = keys[order[j]]
+    var v = vals[order[j]]
+    j += 1
+    while j < order.len() && keys[order[j]] == k {
+      v = vals[order[j]]
+      j += 1
+    }
+    if v != 0 { lk.push(k) lv.push(v) }
+  }
+  var count = lk.len()
+  var lo = nil
+  var hi = nil
+  if count > 0 {
+    lo = f64s([BIG, BIG, BIG])
+    hi = f64s([-BIG, -BIG, -BIG])
+    for i in 0..count {
+      var x = 0
+      var y = 0
+      var z = 0
+      for b in 0..MAX_LEVELS {
+        x = x | (((lk[i] >> (3 * b)) & 1) << b)
+        y = y | (((lk[i] >> (3 * b + 1)) & 1) << b)
+        z = z | (((lk[i] >> (3 * b + 2)) & 1) << b)
+      }
+      if x < lo[0] { lo[0] = x }
+      if y < lo[1] { lo[1] = y }
+      if z < lo[2] { lo[2] = z }
+      if x + 1 > hi[0] { hi[0] = x + 1 }
+      if y + 1 > hi[1] { hi[1] = y + 1 }
+      if z + 1 > hi[2] { hi[2] = z + 1 }
+    }
+  }
+  // each level, from the leaves up: its nodes' keys, children (0: one cube of value), values and children's first
+  var ks = [lk]
+  var chs = [u32s(count)]
+  var vs = [lv]
+  var fs = [u32s(count)]
+  for l in 0..levels {
+    var k = ks[l]
+    var ch = chs[l]
+    var v = vs[l]
+    var m = k.len()
+    var keep = u32s(m)  // 1: kept (not gathered into its parent)
+    var pk = []
+    var pch = []
+    var pv = []
+    var pf = []  // (the first's index in this level, before it drops what its parents gather)
+    var i = 0
+    while i < m {
+      var key = k[i] >> 3
+      var e = i
+      var bits = 0
+      while e < m && (k[e] >> 3) == key {
+        bits = bits | (1 << (k[e] & 7))
+        e += 1
+      }
+      var solid = e - i == 8
+      for q in i..e { if ch[q] != 0 || v[q] != v[i] { solid = false } }
+      pk.push(key)
+      if solid {
+        pch.push(0)
+        pv.push(v[i])
+        pf.push(0)
+      } else {
+        pch.push(bits)
+        pv.push(0)
+        pf.push(i)
+        for q in i..e { keep[q] = 1 }
+      }
+      i = e
+    }
+    var at = u32s(m + 1)  // each node's index once those not kept are gone
+    for q in 0..m { at[q + 1] = at[q] + keep[q] }
+    var nk = []
+    var nch = []
+    var nv = []
+    var nf = []
+    for q in 0..m {
+      if keep[q] == 1 {
+        nk.push(k[q])
+        nch.push(ch[q])
+        nv.push(v[q])
+        nf.push(fs[l][q])
+      }
+    }
+    ks[l] = nk
+    chs[l] = u32s(nch)
+    vs[l] = nv
+    fs[l] = u32s(nf)
+    var pfirst = u32s(pf.len())
+    for q in 0..pf.len() { pfirst[q] = pch[q] == 0 ? 0 : at[pf[q]] }
+    ks.push(pk)
+    chs.push(u32s(pch))
+    vs.push(pv)
+    fs.push(pfirst)
+  }
+  // laid out from the top: level levels (the root, if any) first, then each below
+  var nodes = 0
+  var start = u32s(levels + 1)
+  var l = levels
+  while l >= 0 {
+    start[l] = HEAD + nodes
+    nodes += count > 0 ? ks[l].len() : 0
+    l -= 1
+  }
+  var w = u32s(4 * (HEAD + nodes))
+  putHead(w, 3, 2, count > 0 ? HEAD : 0, count, nodes, lo, hi, levels)
+  if count > 0 {
+    for lv2 in 0..levels + 1 {
+      for q in 0..ks[lv2].len() {
+        var p = 4 * (start[lv2] + q)
+        var c = chs[lv2][q]
+        w[p] = c
+        w[p + 1] = c == 0 ? 0 : start[lv2 - 1] + fs[lv2][q]
+        w[p + 2] = vs[lv2][q]
+      }
+    }
+  }
+  return {words: w, nodes: nodes, voxels: count}
+}
+fn wordsOf(g, what: str, kind: str): u32s {
+  var w = typeOf(g) == "map" ? g.words : nil
+  var k = typeOf(g) == "map" ? g.kind : nil
+  var ok = kind == "geometry" ? k == "triangles" || k == "voxels" : k == kind
+  if typeOf(w) != "u32s" || w.len() < 4 * HEAD || !ok {
+    throw "{what} is a {kind == "cluster" ? "cluster (rays.cluster's)" : "geometry (rays.geometry's)"}, got {typeOf(g) == "map" ? "a {k}" : typeOf(g)}"
+  }
+  return w
+}
+
+// geometry(triangles | {triangles | positions, indices | clusters: [cluster's], prefer: "trace" | "build", structure:
+// "bvh"} | {voxels: {size, cells | points}, structure: "svo"}): a bottom level, which a scene's instances place: {kind,
+// structure, words, triangles | voxels, nodes, serial}
+pub fn geometry(d): map {
+  if typeOf(d) == "map" && d.voxels != nil {
+    if d.structure != nil && d.structure != "svo" { throw "rays.geometry: a geometry of voxels is an svo (its structure), not {d.structure}" }
+    var v = buildVoxels(d.voxels)
+    return geometryOf(v.words, "voxels", "svo", v.voxels, v.nodes, 0)
+  }
+  var fast = typeOf(d) == "map" && preferBuild(d, "rays.geometry")
+  if typeOf(d) == "map" && d.clusters != nil {
+    if typeOf(d.clusters) != "list" { throw "rays.geometry: clusters is a list of rays.cluster's, got {typeOf(d.clusters)}" }
+    var cs = []
+    for c in d.clusters { cs.push(wordsOf(c, "rays.geometry: a cluster", "cluster")) }
+    var r = buildClusters(cs, fast)
+    return geometryOf(r.words, "triangles", "bvh", r.triangles, r.nodes, cs.len())
+  }
+  var t = trianglesOf(typeOf(d) == "map" && d.triangles != nil ? d.triangles : d, "rays.geometry")
+  var r = buildTriangles(t, 1, fast)
+  return geometryOf(r.words, "triangles", "bvh", t.len() / 9, r.nodes, 0)
+}
+// cluster(triangles | {triangles | positions, indices, prefer}): up to 256 triangles, built once, which
+// geometry({clusters}) gathers quickly (a CLAS)
+pub fn cluster(d): map {
+  var fast = typeOf(d) == "map" && preferBuild(d, "rays.cluster")
+  var t = trianglesOf(typeOf(d) == "map" && d.triangles != nil ? d.triangles : d, "rays.cluster")
+  if t.len() / 9 > MAX_CLUSTER { throw "rays.cluster: a cluster holds at most {MAX_CLUSTER} triangles, got {t.len() / 9}" }
+  var r = buildTriangles(t, 2, fast)
+  return geometryOf(r.words, "cluster", "bvh", t.len() / 9, r.nodes, 0)
+}
+
+// scene(triangles | {instances: [{geometry, transform, mask, id}], prefer}): the top level, rays' way into its
+// geometries: {words, instances, geometries, triangles, voxels, nodes, kinds, key, top}. An instance places a geometry
+// by transform (a mat4x4f, affine; left out: as it is), seen by rays whose mask shares a bit with its mask (0..255, 255
+// when left out), a hit on it giving id (below 2^24, its index when left out). key and top: the geometries (by their
+// serial numbers, and where they are), and where the instances begin, which a scene of the same geometries shares
+pub fn scene(d): map {
+  var insts = []  // each {g: its geometry's words, serial, mask, id, m: object-to-world rows (12 numbers)}
+  var fast = false
+  var identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]
+  if typeOf(d) == "list" {
+    var made = geometry(d)
+    insts.push({g: made.words, serial: made.serial, mask: 255, id: 0, m: identity})
+  } else if typeOf(d) == "map" {
+    if d.prefer != nil && d.prefer != "trace" && d.prefer != "build" { throw "rays.scene: prefer is \"trace\" or \"build\", not {d.prefer}" }
+    fast = d.prefer == "build"
+    var is = d.instances
+    if typeOf(is) != "list" { throw "rays.scene: a scene is a list of triangles, or \{instances: [\{geometry, transform, mask, id}]}, got {typeOf(is)}" }
+    if is.len() >= 16777216 { throw "rays.scene: at most 2^24 instances" }
+    for x in is {
+      if typeOf(x) != "map" { throw "rays.scene: an instance is \{geometry, transform, mask, id}, got {typeOf(x)}" }
+      var gv = x.geometry
+      if typeOf(gv) == "map" && gv.kind == "cluster" { throw "rays.scene: an instance's geometry is rays.geometry's, and this is a cluster: gather clusters with rays.geometry(\{clusters: [...]})" }
+      var inst = {g: wordsOf(gv, "rays.scene: an instance's geometry", "geometry"), serial: gv.serial, mask: 255, id: insts.len(), m: identity}
+      if x.mask != nil {
+        var v = x.mask
+        if typeOf(v) != "number" || v < 0 || v > 255 || v != floor(v) { throw "rays.scene: an instance's mask is 0..255 (8 bits, as a GPU's), got {v}" }
+        inst.mask = v
+      }
+      if x.id != nil {
+        var v = x.id
+        if typeOf(v) != "number" || v < 0 || v >= 16777216 || v != floor(v) { throw "rays.scene: an instance's id is a whole number below 2^24 (as a GPU's), got {v}" }
+        inst.id = v
+      }
+      var t = x.transform
+      if t != nil {
+        if typeOf(t) != "list" || t.len() != 4 { throw "rays.scene: an instance's transform is a mat4x4f (4 columns), got {typeOf(t)}" }
+        var m = []
+        for r in 0..3 { for col in 0..4 { m.push(0) } }
+        for col in 0..4 {
+          var cv = t[col]
+          if typeOf(cv) != "f32s" || cv.len() != 4 { throw "rays.scene: an instance's transform is a mat4x4f (4 columns of 4), got {typeOf(cv)}" }
+          for r in 0..3 { m[4 * r + col] = cv[r] }
+        }
+        var det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8])
+        if !(math.abs(det) > 1e-30) { throw "rays.scene: instance {insts.len()}'s transform flattens it (no inverse)" }
+        inst.m = m
+      }
+      insts.push(inst)
+    }
+  } else { throw "rays.scene: a scene is a list of triangles, or \{instances: [\{geometry, transform, mask, id}]}, got {typeOf(d)}" }
+
+  // its geometries, each once, in the order instances first use them
+  var geoms = []
+  var gAt = []
+  var instGeom = []
+  var key = ""
+  var at = 1
+  var tris = 0
+  var voxels = 0
+  var nodes = 0
+  var hasTris = false
+  var hasVox = false
+  for inst in insts {
+    var g = 0
+    while g < geoms.len() && !(geoms[g] == inst.g) { g += 1 }
+    if g == geoms.len() {
+      geoms.push(inst.g)
+      gAt.push(at)
+      key += "{inst.serial}@{at} "
+      at += inst.g.len() / 4
+      var h = inst.g
+      if h[0] == 3 { voxels += h[3] hasVox = true } else { tris += h[3] hasTris = true }
+      nodes += h[7]
+    }
+    instGeom.push(g)
+  }
+  // the instances of geometries with something in them, each its geometry's box placed in the world, a little wider
+  // so rounding as the walk places the ray misses nothing at its edges
+  var items = []
+  for i in 0..insts.len() { if insts[i].g[2] != 0 { items.push(i) } }
+  var ni = items.len()
+  var lo = f64s(3 * ni)
+  var hi = f64s(3 * ni)
+  var c = f64s(3 * ni)
+  for j in 0..ni {
+    var inst = insts[items[j]]
+    var h = inst.g
+    var m = inst.m
+    var bl = [BIG, BIG, BIG]
+    var bh = [-BIG, -BIG, -BIG]
+    for corner in 0..8 {
+      var p = [f32FromBits(h[(corner & 1) != 0 ? 8 : 4]), f32FromBits(h[(corner & 2) != 0 ? 9 : 5]), f32FromBits(h[(corner & 4) != 0 ? 10 : 6])]
+      for r in 0..3 {
+        var v = round32(m[4 * r] * p[0] + m[4 * r + 1] * p[1] + m[4 * r + 2] * p[2] + m[4 * r + 3])
+        if v < bl[r] { bl[r] = v }
+        if v > bh[r] { bh[r] = v }
+      }
+    }
+    for k in 0..3 {
+      var pad = (bh[k] - bl[k]) * 0.00001 + 0.000001 * math.max(math.abs(bl[k]), math.abs(bh[k]))
+      lo[3 * j + k] = round32(bl[k] - pad)
+      hi[3 * j + k] = round32(bh[k] + pad)
+      c[3 * j + k] = (lo[3 * j + k] + hi[3 * j + k]) / 2
+    }
+  }
+  var top = Tree(lo, hi, c, ni, 1, !fast, 32)
+  var instAt = at
+  var topAt = at + 4 * ni
+  var w = u32s(4 * (topAt + 2 * top.nodes))
+  w[0] = 0x53545546  // "FUTS"
+  w[1] = 2
+  w[2] = topAt
+  w[3] = ni
+  for g in 0..geoms.len() {
+    var gw = geoms[g]
+    var p = 4 * gAt[g]
+    for k in 0..gw.len() { w[p + k] = gw[k] }
+  }
+  for j in 0..ni {  // in the top's leaves' order; world-to-object: the inverse of its rows
+    var i = items[top.order[j]]
+    var m = insts[i].m
+    var a = m[0]
+    var b = m[1]
+    var cc = m[2]
+    var dd = m[4]
+    var e = m[5]
+    var f = m[6]
+    var g = m[8]
+    var hh = m[9]
+    var k = m[10]
+    var det = a * (e * k - f * hh) - b * (dd * k - f * g) + cc * (dd * hh - e * g)
+    var inv = [(e * k - f * hh) / det, (cc * hh - b * k) / det, (b * f - cc * e) / det,
+               (f * g - dd * k) / det, (a * k - cc * g) / det, (cc * dd - a * f) / det,
+               (dd * hh - e * g) / det, (b * g - a * hh) / det, (a * e - b * dd) / det]
+    var r = 4 * (instAt + 4 * j)
+    for row in 0..3 {
+      var tr = -(inv[3 * row] * m[3] + inv[3 * row + 1] * m[7] + inv[3 * row + 2] * m[11])
+      for col in 0..3 { w[r + 4 * row + col] = f32Bits(inv[3 * row + col]) }
+      w[r + 4 * row + 3] = f32Bits(tr)
+    }
+    w[r + 12] = gAt[instGeom[i]]
+    w[r + 13] = insts[i].mask
+    w[r + 14] = insts[i].id
+    w[r + 15] = i
+  }
+  for i in 0..top.nodes {
+    var f = top.first[i]
+    putNode(w, 4 * (topAt + 2 * i), top, i, top.count[i] > 0 ? instAt + 4 * f : topAt + 2 * f)
+  }
+  var kinds = hasTris && hasVox ? "triangles voxels" : hasTris ? "triangles" : hasVox ? "voxels" : ""
+  return {words: w, instances: insts.len(), geometries: geoms.len(), triangles: tris, voxels: voxels, nodes: nodes + top.nodes, kinds: kinds, key: key, top: instAt}
 }

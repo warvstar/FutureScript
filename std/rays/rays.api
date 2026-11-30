@@ -2,7 +2,14 @@
 
 pub gpu var ALL: u32
 
-pub gpu var MAGIC: u32
+// cluster(triangles | {triangles | positions, indices, prefer}): up to 256 triangles, built once, which
+// geometry({clusters}) gathers quickly (a CLAS)
+pub fn cluster(d): map
+
+// geometry(triangles | {triangles | positions, indices | clusters: [cluster's], prefer: "trace" | "build", structure:
+// "bvh"} | {voxels: {size, cells | points}, structure: "svo"}): a bottom level, which a scene's instances place: {kind,
+// structure, words, triangles | voxels, nodes, serial}
+pub fn geometry(d): map
 
 // whether ray hits anything in s (of those instances): the first found
 pub gpu fn occluded(s: RayScene, ray: Ray, mask: u32): bool
@@ -21,6 +28,13 @@ pub type RayHit = {hit: bool, t: num, u: num, v: num, front: bool, instance: u32
 // a scene's words, a gpu fn's group
 pub type RayScene = {words: storage<list<u32>>}
 
+// scene(triangles | {instances: [{geometry, transform, mask, id}], prefer}): the top level, rays' way into its
+// geometries: {words, instances, geometries, triangles, voxels, nodes, kinds, key, top}. An instance places a geometry
+// by transform (a mat4x4f, affine; left out: as it is), seen by rays whose mask shares a bit with its mask (0..255, 255
+// when left out), a hit on it giving id (below 2^24, its index when left out). key and top: the geometries (by their
+// serial numbers, and where they are), and where the instances begin, which a scene of the same geometries shares
+pub fn scene(d): map
+
 // the nearest thing ray hits in s, of the instances whose mask shares a bit with mask (0xff: all)
 pub gpu fn trace(s: RayScene, ray: Ray, mask: u32): RayHit
 
@@ -29,7 +43,5 @@ pub gpu fn traceOnly(s: RayScene, ray: Ray, mask: u32, kinds: const<u32>): RayHi
 
 // the kinds of geometry a walk knows, as bits: traceOnly(s, ray, mask, TRIANGLES) walks only triangles
 pub gpu var TRIANGLES: u32
-
-pub gpu var VERSION: u32
 
 pub gpu var VOXELS: u32

@@ -2027,9 +2027,7 @@ V n_ones(V x) { return n_filled(x, 1); }  // an exclusive product's
 int byteSize(const Unit& u, int t) { return Run{u}.sizeB(t); }
 }  // namespace gpu
 
-void gpuSceneInit();
 void gpuEvalInit() {
-  gpuSceneInit();
   native<gpu::n_gpuCall>("gpu@call"), native<gpu::n_gpuPack>("gpuPack"), native<gpu::n_gpuUnpack>("gpuUnpack");
   native<gpu::n_gpuQuad>("gpuQuad"), native<gpu::n_gpuDraw>("gpuDraw"), native<gpu::n_gpuDispatch>("gpuDispatch");
   native<gpu::n_barrier>("workgroupBarrier"), native<gpu::n_barrier>("storageBarrier"), native<gpu::n_elect>("subgroupElect");

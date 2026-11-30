@@ -567,11 +567,11 @@ test "ray scenes: the nearest triangle each ray hits, and what blocks it, on the
   // the triangles twice: a geometry as it is (mask 1), and one of clusters, turned a quarter about y and moved along z
   // (mask 2, id 9)
   var cs = []
-  for i in 0..4 { cs.push(gpuCluster(tris.slice(i * 100, i * 100 + 100))) }
-  var plain = gpuGeometry(tris)
-  var clustered = gpuGeometry({clusters: cs})
+  for i in 0..4 { cs.push(rays.cluster(tris.slice(i * 100, i * 100 + 100))) }
+  var plain = rays.geometry(tris)
+  var clustered = rays.geometry({clusters: cs})
   var at = fn(z) { return mat4x4f(vec4f(0, 0, -1, 0), vec4f(0, 1, 0, 0), vec4f(1, 0, 0, 0), vec4f(0, 0, z, 1)) }
-  var place = fn(z) { return gpuScene({instances: [{geometry: plain, mask: 1, id: 3}, {geometry: clustered, transform: at(z), mask: 2, id: 9}]}) }
+  var place = fn(z) { return rays.scene({instances: [{geometry: plain, mask: 1, id: 3}, {geometry: clustered, transform: at(z), mask: 2, id: 9}]}) }
   var rays = []
   for i in 0..256 { rays.push({origin: vec3f(rnd(), rnd(), -15), dir: vec3f(rnd() * 0.8 - 0.4, rnd() * 0.8 - 0.4, 1), tmin: 0, tmax: 1000}) }
   var ts = g.storage(f32s(256))
@@ -610,10 +610,10 @@ test "ray scenes: the nearest triangle each ray hits, and what blocks it, on the
 test "ray scenes: voxels in a sparse octree beside triangles, on the GPU as on the CPU" {
   var pts = []
   for i in 0..2000 { pts.push(floor(rnd() * 32)) pts.push(floor(rnd() * 32)) pts.push(floor(rnd() * 32)) pts.push(1 + floor(rnd() * 200)) }
-  var vox = gpuGeometry({voxels: {size: 32, points: u32s(pts)}})
-  var tri = gpuGeometry([[vec3f(-40, -40, 50), vec3f(80, -40, 50), vec3f(-40, 80, 50)]])
+  var vox = rays.geometry({voxels: {size: 32, points: u32s(pts)}})
+  var tri = rays.geometry([[vec3f(-40, -40, 50), vec3f(80, -40, 50), vec3f(-40, 80, 50)]])
   var m = mat4x4f(vec4f(0.5, 0, 0, 0), vec4f(0, 0.5, 0, 0), vec4f(0, 0, 0.5, 0), vec4f(0, 0, 0, 1))
-  var scene = gpuScene({instances: [{geometry: vox, transform: m, mask: 1, id: 2}, {geometry: tri, mask: 2, id: 5}]})
+  var scene = rays.scene({instances: [{geometry: vox, transform: m, mask: 1, id: 2}, {geometry: tri, mask: 2, id: 5}]})
   var rays = []
   for i in 0..256 { rays.push({origin: vec3f(rnd() * 16, rnd() * 16, -10), dir: vec3f(rnd() * 0.4 - 0.2, rnd() * 0.4 - 0.2, 1), tmin: 0, tmax: 1000}) }
   var cpu = {rays: rays, ts: f32s(256), ids: u32s(256), seen: u32s(256), ns: f32s(1024)}
@@ -672,7 +672,7 @@ gpu fragment fn shadowFs(f: FragmentIn, w: rays.RayScene): vec4f {
 }
 
 test "ray scenes: a fragment fn traces a ray each pixel, on the GPU as gpuDraw does on the CPU" {
-  var scene = gpuScene({instances: [{geometry: gpuGeometry([[vec3f(-1.5, -1.5, 0), vec3f(1.5, -1.5, 0), vec3f(0, 1.5, 0)]]), mask: 2}]})
+  var scene = rays.scene({instances: [{geometry: rays.geometry([[vec3f(-1.5, -1.5, 0), vec3f(1.5, -1.5, 0), vec3f(0, 1.5, 0)]]), mask: 2}]})
   var p = g.render({vertex: skyVs, fragment: shadowFs, groups: [g.scene(scene)]})
   g.frame(0).draw(p, nil, 3)
   var px = g.pixels()

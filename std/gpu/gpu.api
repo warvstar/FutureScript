@@ -91,7 +91,7 @@ pub class Gpu {
   // a sampler, from the map that is one on the CPU: {filter: "nearest" | "linear" (or mag and min apart), mipmap,
   // address: "clamp" | "repeat" | "mirror" (or addressU and addressV apart), lodMin, lodMax}
   fn sampler(d: map): Sampler
-  // a scene on the GPU, the group of a gpu fn's rays.RayScene: s is gpuScene's; set(s) replaces it
+  // a scene on the GPU, the group of a gpu fn's rays.RayScene: s is rays.scene's; set(s) replaces it
   fn scene(s: map): Scene
   fn shader(wgsl: str): num
   // a storage buffer, which a draw can also read as vertices: layout.pack(items, true), or numbers of your own
@@ -186,7 +186,7 @@ pub class Sampler {
   fn init(g, d: map)
 }
 
-// a scene on the GPU (g.scene(s)): a group for a gpu fn's rays.RayScene (std/rays), s's words (gpuScene's) in a storage
+// a scene on the GPU (g.scene(s)): a group for a gpu fn's rays.RayScene (std/rays), s's words (rays.scene's) in a storage
 // buffer, which rays.trace and rays.occluded walk
 pub class Scene : Group {
   var scene
