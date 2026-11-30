@@ -911,6 +911,13 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "explain") return explain(argc > 2 ? argv[2] : nullptr);  // an error code's rule and fix
   if (argc > 1 && std::string(argv[1]) == "worker") return workerCommand(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "init") return initCommand(argc, argv);
+  if (argc > 1 && std::string(argv[1]) == "profile" && argc == 6 && std::string(argv[2]) == "import" && std::string(argv[4]) == "-o")
+    return profileImport(argv[3], argv[5]);  // fut profile import x.cpuprofile -o out.prof
+  if (argc > 1 && std::string(argv[1]) == "profile") {  // fut profile diff a.prof b.prof [--json]
+    bool json = argc > 5 && std::string(argv[5]) == "--json";
+    if (argc < 5 || std::string(argv[2]) != "diff" || (argc > 5 && !json)) return fputs("usage: fut profile diff a.prof b.prof [--json]\n       fut profile import x.cpuprofile -o out.prof\n", stderr), 2;
+    return profileDiff(argv[3], argv[4], json);
+  }
   if (argc > 1 && std::string(argv[1]) == "bundle") return bundleCommand(argc, argv);
   bool watch = false, asmMode = false, testMode = argc > 1 && std::string(argv[1]) == "test";
   bool apiMode = argc > 1 && std::string(argv[1]) == "api", apiCheck = false;
@@ -923,12 +930,13 @@ int main(int argc, char** argv) {
   int profilePassWanted = PASS_COUNTS, profileRepeat = 1;
   std::vector<std::string> profilePassList, passArgs;  // --passes; and the arguments each pass gets besides
   bool record = false;
-  const char* usage = "usage: fut [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log | --profile out [--pass counts|samples|wall | --time f,g] [--passes p,q --repeat n]] [--warm run.prof] [file.fut]   (no file: REPL)\n"
+  static double keepIfSlower = 0;  // a player's session: its log and profile kept only if a frame took this many ms
+  const char* usage = "usage: fut [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log | --profile out [--pass counts|samples|wall | --time f,g] [--passes p,q --repeat n]] [--warm run.prof] [--keep-if-slower ms] [file.fut]   (no file: REPL)\n"
                       "       fut --save-patch out file.fut   (the program compiled: this binary runs it with fut --patch out)\n"
                       "       fut bundle [-o App.app] file.fut   (a macOS app that runs it without its sources)\n"
                       "       fut --publish dir file.fut   (a patch in dir each time it changes: fut-run dir follows them)\n"
                       "       fut test [--changed] [--json] [--filter text] [--timeout s] [--jobs n] [--isolates n] [--seed n] file.fut...\n"
-                      "       fut check file.fut\n       fut refs file.fut Class.field [--writes]\n       fut init [dir]   (a new package)\n       fut api [--check] file.fut\n       fut map [--pub] [--json] [--effects] [--gpu] [--profile run.prof] [--budget n] file.fut [name...]\n       fut explain [code]\n"
+                      "       fut check file.fut\n       fut refs file.fut Class.field [--writes]\n       fut init [dir]   (a new package)\n       fut api [--check] file.fut\n       fut map [--pub] [--json] [--effects] [--gpu] [--profile run.prof] [--budget n] file.fut [name...]\n       fut explain [code]\n       fut profile diff a.prof b.prof [--json]\n       fut profile import x.cpuprofile -o out.prof\n"
                       "       fut fmt [--check] [--stdin] [file.fut | dir ...]\n"
                       "       fut lsp   (language server over stdio)\n       fut worker build ...   (Cloudflare Workers: node web/worker.mjs)\n";
   if (argc > 1 && std::string_view(argv[1]) == "fmt") return fmtCommand(argc - 2, argv + 2);
@@ -968,6 +976,7 @@ int main(int argc, char** argv) {
     else if (a == "--save-patch" && i + 1 < argc && !testMode && !WASM) savePatch = argv[++i];
     else if (a == "--patch" && i + 1 < argc && !testMode && !WASM) runPatch = argv[++i];
     else if (a == "--publish" && i + 1 < argc && !testMode && !WASM) publishDir = argv[++i];
+    else if (a == "--keep-if-slower" && i + 1 < argc && !testMode) keepIfSlower = atof(argv[++i]);
     else if ((a == "--record" || a == "--replay") && i + 1 < argc && !testMode) record = a == "--record", replayLog = argv[++i];
     else if (a == "--profile" && i + 1 < argc && !testMode) profilePath = argv[++i];
     else if (a == "--warm" && i + 1 < argc && !testMode) {  // a profile's functions that went to tier 2 start nearly hot
@@ -1070,13 +1079,18 @@ int main(int argc, char** argv) {
   if (apiMode) return apiCommand(apiCheck);
   if (path.empty()) return repl();
   if (!replayLog.empty() && (watch || topts.isolates)) return fputs("fut: --record and --replay run one isolate, without -w\n", stderr), 2;
+  if (keepIfSlower > 0 && (profilePath.empty() || !record))
+    return fputs("fut: --keep-if-slower ms keeps a session's --record log and --profile only if a frame was that slow: give both\n", stderr), 2;
   if (!replayLog.empty() && !replayStart(replayLog.c_str(), record)) return 2;
   if (profilePassWanted == PASS_TIME && !profileWants("") && profilePath.empty()) return fputs("fut: --time f,g times those functions for --profile out\n", stderr), 2;
   if (!profilePath.empty()) {  // exact counts per function (profile.cpp), written as the program exits, however it exits
     static std::string out = profilePath;
     if (!std::ofstream(out)) return fprintf(stderr, "fut: cannot write %s\n", out.c_str()), 2;
     profileStart(profilePassWanted, 0);
-    atexit([] { std::ofstream(out) << profileReport(); });
+    atexit([] {
+      if (keepIfSlower > 0 && profileSlowestFrame() < keepIfSlower) return recordDrop(), (void)remove(out.c_str());
+      std::ofstream(out) << profileReport();
+    });
   }
   if (asmMode) return dumpAsm();
   watched = {path};

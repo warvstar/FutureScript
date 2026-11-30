@@ -253,6 +253,31 @@ again instead of counting to 1000 calls, so a live update isn't slow for the fir
 start warm comes from the profile, never from timing: replaying a warm run with the same `--warm` profile tiers the
 same functions at the same calls.
 
+## Comparing, exporting and importing
+
+`fut profile diff a.prof b.prof` lists the functions that moved between two profiles of one pass, the most moved
+first (counts: steps; samples: their share of the samples in fut's code; time: ms), and why, from their hashes:
+"its code changed", "its own code unchanged; a function it calls changed", or "its code and its callees'
+unchanged: its callers or the input moved it". A function whose counts and hashes are both the same isn't listed:
+it needn't be measured again. `--json` gives a record per function (`code`: changed, callees changed, unchanged,
+new, gone; `from`, `to` and each count as `[a, b]`) and per counter that changed.
+
+Other profilers can show fut's names instead of fut doing their work. Natively, `FUT_PERF_MAP=1` writes
+`/tmp/perf-<pid>.map`, a line per compiled body (`start size name (file)`), which samply (`samply record fut
+game.fut`), perf and other profilers read to name JIT code: full native stacks and the machine's own counters.
+fut.wasm names its functions in each module's name section (`name@slot`), so Chrome's and Node's profilers show
+them. `fut profile import x.cpuprofile -o out.prof` (Chrome's Performance panel saved, or `node --cpu-prof`) turns
+one into a samples pass: each fut function's `self` and `total` and its stacks, the rest (fut's runtime,
+JavaScript, the browser) counted `outside`. Such a profile has names but no files or hashes; `fut profile diff`
+matches it to a native one by name.
+
+**Players' sessions.** `fut --record s.log --profile s.prof --pass wall --keep-if-slower 50 game.fut` costs a
+session what recording and the wall pass do (no per-function instrumentation; frame times, counters and events),
+and keeps the log and the profile only if a frame took 50 ms or more: a session that went well leaves nothing to
+upload. One that didn't leaves its log, which `fut --replay s.log --profile out game.fut` runs again under full
+instrumentation, the same run with exact counts, and its hitch records. The functions' hashes let sessions on
+different builds be compared where the functions didn't change.
+
 ## What a profile can't promise
 
 - Memory: collection is conservative (it scans stacks for anything that looks like a pointer), so what is retained,

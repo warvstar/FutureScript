@@ -288,6 +288,11 @@ void profileFrame() {
   frameRecs.push_back(r);
   frameNow.store((u32)frameRecs.size(), std::memory_order_relaxed);
 }
+double profileSlowestFrame() {
+  double m = 0;
+  for (auto& f : frameRecs) m = std::max(m, f.ms);
+  return m;
+}
 void profileEvent(const char* kind, const char* name, double us) {
   if (profilePass < 0) return;
   u32 i = nEvents.fetch_add(1, std::memory_order_relaxed);

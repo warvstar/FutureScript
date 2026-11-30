@@ -683,6 +683,10 @@ extern bool gpuFitWanted;  // fut map --gpu
 extern std::string evidenceName;
 extern int evidenceAs;
 void profileEvidence(double r64, double r32);  // profile.cpp: a call's two results
+int profileDiff(const std::string& a, const std::string& b, bool asJson);
+double profileSlowestFrame();  // the slowest frame's ms so far (0: none)
+void recordDrop();  // --record's log not kept (fut --keep-if-slower: nothing slow happened)
+int profileImport(const std::string& in, const std::string& out);  // fut profile import x.cpuprofile -o out.prof  // fut profile diff a.prof b.prof (api.cpp)
 bool mapProfile(const std::string& path);  // fut map --profile run.prof: each function's counts beside it (api.cpp)
 struct Compiled {
   void* chunk = nullptr;

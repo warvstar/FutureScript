@@ -4,6 +4,7 @@
 // change the same interface collide in that small file instead of somewhere downstream at run time. Agents working
 // elsewhere can read the .api files instead of the sources.
 #include "compile.h"
+#include <cmath>
 #include <iterator>
 
 static std::string squash(const char* a, const char* b) {  // source text on one line: whitespace runs become one space
@@ -1008,3 +1009,283 @@ Compiled programFromSource(const std::string& path) {
   return c;
 }
 #endif
+
+// ---- fut profile diff a.prof b.prof [--json]: what moved between two profiles, by declaration ----
+// Each function is keyed by its file's name and its own, and its hashes say why it moved: its own code changed (hash),
+// or only what it calls did (deep), or neither did and the time moved because its callers or the input did.
+namespace {
+struct ProfFn { std::string file, name, hash, deep; int line = 0; std::map<std::string, double> m; };
+struct Prof {
+  std::string pass;
+  double seconds = 0, samples = 0;  // (samples: those in fut's code, outside left out)
+  std::map<std::string, double> counters;
+  std::map<std::string, ProfFn> fns;  // by "file name"
+};
+std::map<std::string, double> numbersIn(const std::string& obj) {  // {"a":1,"b":2}: its numbers, flat
+  std::map<std::string, double> out;
+  for (size_t at = 0; (at = obj.find('"', at)) != std::string::npos;) {
+    size_t end = obj.find('"', at + 1);
+    if (end == std::string::npos || end + 1 >= obj.size() || obj[end + 1] != ':') break;
+    std::string k = obj.substr(at + 1, end - at - 1);
+    char* stop;
+    double v = strtod(obj.c_str() + end + 2, &stop);
+    if (stop != obj.c_str() + end + 2) out[k] = v;
+    at = end + 1;
+  }
+  return out;
+}
+std::string objectField(const std::string& l, const std::string& k) {  // a top-level object field's text ("" if none)
+  size_t a = l.find("\"" + k + "\":{");
+  if (a == std::string::npos) return "";
+  a += k.size() + 3;
+  int depth = 0;
+  for (size_t b = a; b < l.size(); b++) {
+    depth += l[b] == '{' ? 1 : l[b] == '}' ? -1 : 0;
+    if (!depth) return l.substr(a, b - a + 1);
+  }
+  return "";
+}
+bool readProf(const std::string& path, Prof& p) {
+  std::string text;
+  if (!readFile(path, text)) return false;
+  size_t at = 0;
+  for (size_t nl; (nl = text.find('\n', at)) != std::string::npos; at = nl + 1) {
+    std::string l = text.substr(at, nl - at), t = jsonField(l, "type");
+    if (t == "profile") {
+      p.pass = jsonField(l, "pass"), p.seconds = atof(jsonField(l, "seconds").c_str()), p.samples = atof(jsonField(l, "samples").c_str()) - atof(jsonField(l, "outside").c_str());
+      p.counters = numbersIn(objectField(l, "counters"));
+    } else if (t == "fn") {
+      ProfFn f;
+      f.file = jsonField(l, "file"), f.name = jsonField(l, "name"), f.hash = jsonField(l, "hash"), f.deep = jsonField(l, "deep");
+      f.line = atoi(jsonField(l, "line").c_str());
+      f.file = f.file.substr(f.file.rfind('/') == std::string::npos ? 0 : f.file.rfind('/') + 1);
+      for (const char* k : {"calls", "iters", "allocs", "self", "total", "ms", "selfMs"})
+        if (std::string v = jsonField(l, k); !v.empty()) f.m[k] = atof(v.c_str());
+      p.fns[f.file + " " + f.name] = std::move(f);
+    }
+  }
+  return !p.pass.empty();
+}
+std::string num(double v) {
+  char b[32];
+  snprintf(b, sizeof b, v == std::floor(v) && std::fabs(v) < 1e15 ? "%.0f" : "%.3g", v);
+  return b;
+}
+}  // namespace
+int profileDiff(const std::string& a, const std::string& b, bool asJson) {
+  Prof pa, pb;
+  if (!readProf(a, pa)) return fprintf(stderr, "fut profile diff: can't read the profile %s\n", a.c_str()), 2;
+  if (!readProf(b, pb)) return fprintf(stderr, "fut profile diff: can't read the profile %s\n", b.c_str()), 2;
+  if (pa.pass != pb.pass) return fprintf(stderr, "fut profile diff: %s is a %s pass and %s a %s pass: compare passes of one kind\n", a.c_str(), pa.pass.c_str(), b.c_str(), pb.pass.c_str()), 2;
+  auto fileless = [](const Prof& p) { return std::any_of(p.fns.begin(), p.fns.end(), [](auto& e) { return e.second.file.empty(); }); };
+  if (fileless(pa) || fileless(pb))  // (an imported .cpuprofile names functions only: match by name)
+    for (Prof* p : {&pa, &pb}) {
+      std::map<std::string, ProfFn> byName;
+      for (auto& [k, f] : p->fns) byName[f.name] = f;
+      p->fns = std::move(byName);
+    }
+  // the measure each function is ranked by: its steps (exact), its share of the samples, or its timed ms
+  bool counts = pa.pass == "counts", samples = pa.pass == "samples";
+  auto measure = [&](const Prof& p, const ProfFn* f) -> double {
+    if (!f) return 0;
+    if (counts) return f->m.count("calls") ? f->m.at("calls") + f->m.at("iters") : 0;
+    if (samples) return p.samples > 0 && f->m.count("self") ? 100 * f->m.at("self") / p.samples : 0;
+    return f->m.count("selfMs") ? f->m.at("selfMs") : 0;
+  };
+  const char* unit = counts ? "steps" : samples ? "% of fut's samples" : "ms";
+  struct Row { const ProfFn *a, *b; double from, to; std::string why; };
+  std::vector<Row> rows;
+  std::set<std::string> keys;
+  for (auto& [k, f] : pa.fns) keys.insert(k);
+  for (auto& [k, f] : pb.fns) keys.insert(k);
+  for (auto& k : keys) {
+    const ProfFn* x = pa.fns.count(k) ? &pa.fns[k] : nullptr;
+    const ProfFn* y = pb.fns.count(k) ? &pb.fns[k] : nullptr;
+    Row r{x, y, measure(pa, x), measure(pb, y), ""};
+    r.why = !x ? "new" : !y ? "gone" : x->hash.empty() || y->hash.empty() ? "unknown" : x->hash != y->hash ? "changed" : !x->deep.empty() && x->deep != y->deep ? "callees changed" : "unchanged";
+    bool same = r.from == r.to && (!counts || (x && y && x->m == y->m));
+    if (same && (r.why == "unchanged" || !counts)) continue;  // (nothing to say: a function whose deep hash held needn't be measured again)
+    rows.push_back(r);
+  }
+  std::sort(rows.begin(), rows.end(), [](const Row& x, const Row& y) { return std::fabs(x.to - x.from) > std::fabs(y.to - y.from); });
+  std::string out;
+  if (asJson) {
+    out += "{\"type\":\"diff\",\"pass\":\"" + pa.pass + "\",\"seconds\":[" + num(pa.seconds) + "," + num(pb.seconds) + "],\"unit\":\"" + unit + "\"}\n";
+    for (auto& r : rows) {
+      const ProfFn& f = r.b ? *r.b : *r.a;
+      out += "{\"type\":\"fn\",\"file\":\"" + f.file + "\",\"name\":\"" + f.name + "\",\"line\":" + std::to_string(f.line) + ",\"code\":\"" + r.why + "\",\"from\":" + num(r.from) + ",\"to\":" + num(r.to);
+      for (const char* k : {"calls", "iters", "allocs", "self", "total", "ms", "selfMs"}) {
+        bool ha = r.a && r.a->m.count(k), hb = r.b && r.b->m.count(k);
+        if (ha || hb) out += ",\"" + std::string(k) + "\":[" + num(ha ? r.a->m.at(k) : 0) + "," + num(hb ? r.b->m.at(k) : 0) + "]";
+      }
+      out += "}\n";
+    }
+    std::set<std::string> cs;
+    for (auto& [k, v] : pa.counters) cs.insert(k);
+    for (auto& [k, v] : pb.counters) cs.insert(k);
+    for (auto& k : cs) {
+      double x = pa.counters.count(k) ? pa.counters[k] : 0, y = pb.counters.count(k) ? pb.counters[k] : 0;
+      if (x != y) out += "{\"type\":\"counter\",\"name\":\"" + k + "\",\"from\":" + num(x) + ",\"to\":" + num(y) + "}\n";
+    }
+  } else {
+    out += "// " + pa.pass + " pass: " + num(pa.seconds) + " s -> " + num(pb.seconds) + " s; functions by the change in their " + unit + "\n";
+    size_t shown = 0;
+    for (auto& r : rows) {
+      if (++shown > 30) { out += "  ... and " + std::to_string(rows.size() - 30) + " more (--json: all of them)\n"; break; }
+      const ProfFn& f = r.b ? *r.b : *r.a;
+      double d = r.to - r.from;
+      std::string why = r.why == "unchanged" ? "its code and its callees' unchanged: its callers or the input moved it"
+                      : r.why == "callees changed" ? "its own code unchanged; a function it calls changed"
+                      : r.why == "changed" ? "its code changed" : r.why == "unknown" ? "(no hashes: an import)" : r.why == "new" ? "new" : "gone";
+      if (d == 0) why += ", the same counts";
+      const ProfFn& at = r.a && !r.a->file.empty() ? *r.a : f;
+      out += "  " + (at.file.empty() ? "" : at.file + ":" + std::to_string(at.line) + " ") + f.name + ": " + num(r.from) + " -> " + num(r.to) + " " + unit + " (" + (d > 0 ? "+" : "") + num(d) + "); " + why + "\n";
+    }
+    if (rows.empty()) out += "  nothing moved\n";
+  }
+  fwrite(out.data(), 1, out.size(), stdout);
+  return 0;
+}
+
+// ---- fut profile import x.cpuprofile -o out.prof: Chrome's (or Node's --cpu-prof) profile of fut.wasm, as a
+// samples pass. fut.wasm's functions are named name@slot in its name section, so samples in them are a fut function's;
+// the rest (fut's runtime, JavaScript, the browser) are "outside", as a native samples pass counts time outside fut.
+namespace {
+struct J {
+  char t = 0;  // n s a o, or 0 for null/true/false
+  double n = 0;
+  std::string s;
+  std::vector<J> a;
+  std::vector<std::pair<std::string, J>> o;
+  const J* get(const char* k) const {
+    for (auto& [x, v] : o) if (x == k) return &v;
+    return nullptr;
+  }
+};
+struct JParse {
+  const char* p;
+  const char* end;
+  void ws() { while (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) p++; }
+  bool str(std::string& out) {
+    if (p >= end || *p != '"') return false;
+    for (p++; p < end && *p != '"'; p++) {
+      if (*p != '\\') { out += *p; continue; }
+      if (++p >= end) return false;
+      char c = *p;
+      if (c == 'u') { out += '?', p += 4; continue; }  // (names here are ASCII)
+      out += c == 'n' ? '\n' : c == 't' ? '\t' : c;
+    }
+    return p++ < end;
+  }
+  bool val(J& v, int depth = 0) {
+    ws();
+    if (p >= end || depth > 64) return false;
+    if (*p == '{') {
+      v.t = 'o', p++;
+      for (ws(); p < end && *p != '}';) {
+        std::string k;
+        J x;
+        if (!str(k)) return false;
+        ws();
+        if (p >= end || *p++ != ':' || !val(x, depth + 1)) return false;
+        v.o.push_back({std::move(k), std::move(x)}), ws();
+        if (p < end && *p == ',') p++, ws();
+      }
+      return p++ < end;
+    }
+    if (*p == '[') {
+      v.t = 'a', p++;
+      for (ws(); p < end && *p != ']';) {
+        J x;
+        if (!val(x, depth + 1)) return false;
+        v.a.push_back(std::move(x)), ws();
+        if (p < end && *p == ',') p++, ws();
+      }
+      return p++ < end;
+    }
+    if (*p == '"') return v.t = 's', str(v.s);
+    if (*p == 't' || *p == 'f' || *p == 'n') {
+      while (p < end && isalpha((unsigned char)*p)) p++;
+      return true;
+    }
+    char* stop;
+    v.t = 'n', v.n = strtod(p, &stop);
+    if (stop == p) return false;
+    return p = stop, true;
+  }
+};
+std::string jq(const std::string& s) {  // a JSON string
+  std::string o = "\"";
+  for (char c : s) o += c == '"' || c == '\\' ? std::string("\\") + c : (unsigned char)c < 32 ? std::string(" ") : std::string(1, c);
+  return o + "\"";
+}
+}  // namespace
+int profileImport(const std::string& in, const std::string& out) {
+  std::string text;
+  if (!readFile(in, text)) return fprintf(stderr, "fut profile import: can't read %s\n", in.c_str()), 2;
+  J root;
+  JParse jp{text.data(), text.data() + text.size()};
+  const J *nodes, *samples;
+  if (!jp.val(root) || !(nodes = root.get("nodes")) || !(samples = root.get("samples")) || nodes->t != 'a' || samples->t != 'a')
+    return fprintf(stderr, "fut profile import: %s isn't a .cpuprofile (Chrome's, or node --cpu-prof's): no nodes and samples\n", in.c_str()), 2;
+  struct Node { std::string name; int parent = -1; uint64_t hits = 0; bool fut = false; };
+  std::map<int, Node> ns;
+  for (const J& n : nodes->a) {
+    const J *id = n.get("id"), *cf = n.get("callFrame");
+    if (!id || !cf) continue;
+    Node& x = ns[(int)id->n];
+    const J* fname = cf->get("functionName");
+    x.name = fname ? fname->s : "";
+    size_t at = x.name.rfind('@');  // fut.wasm's name@slot
+    x.fut = at != std::string::npos && at + 1 < x.name.size() && std::all_of(x.name.begin() + at + 1, x.name.end(), ::isdigit);
+    if (x.fut) x.name = x.name.substr(0, at);
+    if (const J* kids = n.get("children"))
+      for (const J& k : kids->a) ns[(int)k.n].parent = (int)id->n;
+  }
+  uint64_t taken = 0, outside = 0;
+  struct Fn { uint64_t self = 0, total = 0; };
+  std::map<std::string, Fn> fns;
+  std::map<std::string, uint64_t> stacks;
+  for (const J& s : samples->a) {
+    auto it = ns.find((int)s.n);
+    if (it == ns.end()) continue;
+    if (it->second.name == "(idle)" || it->second.name == "(program)" || it->second.name == "(garbage collector)") {
+      if (it->second.name != "(idle)") taken++, outside++;
+      continue;
+    }
+    taken++;
+    std::vector<const Node*> chain;  // the fut frames, innermost first
+    for (int id = (int)s.n; id >= 0 && chain.size() < 512;) {
+      auto n = ns.find(id);
+      if (n == ns.end()) break;
+      if (n->second.fut) chain.push_back(&n->second);
+      id = n->second.parent;
+    }
+    if (chain.empty() || !it->second.fut) {  // (in fut's runtime, JavaScript or the browser: outside, as natively)
+      outside++;
+      if (chain.empty()) continue;
+    } else fns[chain[0]->name].self++;
+    std::set<std::string> seen;
+    std::string st;
+    for (size_t i = chain.size(); i-- > 0;) {
+      if (seen.insert(chain[i]->name).second) fns[chain[i]->name].total++;
+      st += (st.empty() ? "" : ";") + chain[i]->name;
+    }
+    stacks[st]++;
+  }
+  const J *t0 = root.get("startTime"), *t1 = root.get("endTime");
+  double secs = t0 && t1 ? (t1->n - t0->n) / 1e6 : 0;
+  char head[256];
+  snprintf(head, sizeof head, "{\"type\":\"profile\",\"version\":1,\"pass\":\"samples\",\"imported\":\"cpuprofile\",\"seconds\":%g,\"samples\":%llu,\"outside\":%llu}\n", secs,
+           (unsigned long long)taken, (unsigned long long)outside);
+  std::string o = head;
+  std::vector<std::pair<std::string, Fn>> byWork(fns.begin(), fns.end());
+  std::sort(byWork.begin(), byWork.end(), [](auto& a, auto& b) { return a.second.total > b.second.total; });
+  for (auto& [name, f] : byWork)  // (no file or line: a .cpuprofile names fut.wasm's functions only)
+    o += "{\"type\":\"fn\",\"file\":\"\",\"name\":" + jq(name) + ",\"self\":" + std::to_string(f.self) + ",\"total\":" + std::to_string(f.total) + "}\n";
+  for (auto& [st, n] : stacks) o += "{\"type\":\"stack\",\"stack\":" + jq(st) + ",\"n\":" + std::to_string(n) + "}\n";
+  FILE* f = fopen(out.c_str(), "w");
+  if (!f) return fprintf(stderr, "fut profile import: can't write %s\n", out.c_str()), 2;
+  fwrite(o.data(), 1, o.size(), f), fclose(f);
+  return 0;
+}

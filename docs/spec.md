@@ -18,6 +18,10 @@ fut explain [code]             an error code's rule and fix (no code: all codes)
 fut --record log f.fut         run, logging what clock/random/key/readFile/env/exec/fetch returned; --replay log: rerun from it (sleeps skipped, prints checked, [replay] where it differs)
 fut --profile out f.fut        run, then write each function's calls, loop iterations and allocations (exact; keyed as fut map --json); --pass samples: time; --time f,g: those functions' calls timed; --replay log --evidence f: f in f64 and in f32 (docs/profile.md)
 fut --warm run.prof f.fut      run with the functions the profile saw in tier 2 starting nearly hot (32 calls from it)
+fut profile diff a.prof b.prof [--json]   what moved between two profiles, and whether the code did (docs/profile.md)
+fut profile import x.cpuprofile -o out.prof   Chrome's or node --cpu-prof's profile of fut.wasm, as a samples pass
+FUT_PERF_MAP=1 fut f.fut       /tmp/perf-<pid>.map naming compiled code, for samply, perf and others
+fut --record log --profile out --keep-if-slower ms f.fut   both kept only if a frame took ms or more
 fut init [dir]                 new package in dir (default .): fut.pkg, <name>.fut, .api, .gitignore
 fut api f.fut                  rewrite the .api files after an interface change
 fut -w f.fut                   run, hot-reload on save; stdin lines run inside the program

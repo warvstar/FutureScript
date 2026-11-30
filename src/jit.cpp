@@ -331,8 +331,21 @@ static void listing(const Code& k) {  // --asm: an assembler file of .inst words
     s += b;
   }
 }
+// FUT_PERF_MAP=1: each body installed, a line of /tmp/perf-<pid>.map ("start size name"), which samply, perf and
+// other profilers read to name JIT code; a later line for the same range (code reused) wins, as they read it
+static void perfMap(u32* p, size_t words, const std::string& name, const std::string& file) {
+  static FILE* f = [] {
+    const char* on = getenv("FUT_PERF_MAP");
+    if (!on || !*on || !strcmp(on, "0")) return (FILE*)nullptr;
+    return fopen(("/tmp/perf-" + std::to_string(getpid()) + ".map").c_str(), "w");
+  }();
+  if (!f) return;
+  fprintf(f, "%lx %lx %s (%s)\n", (unsigned long)(uintptr_t)p, (unsigned long)(words * 4), name.empty() ? "?" : name.c_str(), file.c_str());
+  fflush(f);
+}
 u32* jitInstall(Code& k) {
   u32* p = jitAlloc(k.c.size());
+  perfMap(p, k.c.size(), k.name, k.file);
   for (auto [i, t] : k.rel) callSites[p + i] = (u32*)t, k.c[i] |= u32(through((u32*)t) - (p + i)) & 0x3ffffff;
   jitWrite(p, k.c.data(), k.c.size());
   if (asmListing) listing(k);

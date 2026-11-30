@@ -92,6 +92,8 @@ bool replayEnded() { return !replaying || at >= lines.size() || divergedOnce; }
 
 #ifndef __wasm__  // the wasm host reads and writes the log itself (fut_replay_begin, fut_replay_log)
 static std::string logPath;
+bool recordDropped;  // fut --keep-if-slower: the session had no slow frame, so its log isn't kept
+void recordDrop() { recordDropped = true; }
 bool replayStart(const char* path, bool record) {
   logPath = path;
   std::string log;
@@ -102,6 +104,7 @@ bool replayStart(const char* path, bool record) {
   }
   replayBegin(log, record);
   atexit([] {  // also after an uncaught error, which exits
+    if (recording && recordDropped) return (void)remove(logPath.c_str());
     if (recording) std::ofstream(logPath) << replayLog();
     else if (!replayEnded()) fprintf(stderr, "fut: the replay ended before the recording did (%zu of %zu operations)\n", at, lines.size());
   });

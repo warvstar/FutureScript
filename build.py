@@ -2142,6 +2142,53 @@ def runner_profile_hitch(exe):
     return ok, f"{r.stderr}\n  {head!r}\n  {ev!r}\n  {hitch!r}"
 
 
+TOOLS_SRC = """fn leaf(x) {{ return x % 7{plus} }}
+fn mid(n) {{ var s = 0  for i in 0..n {{ s += leaf(i) }} return s }}
+fn other(n) {{ var s = 0  for i in 0..n {{ s += i }} return s }}
+for k in 0..10 {{ mid(100) other({n}) frameMark() }}
+"""
+CPUPROFILE = {"nodes": [{"id": 1, "callFrame": {"functionName": "(root)"}, "children": [2, 5]},
+                        {"id": 2, "callFrame": {"functionName": "<top>@0000000001"}, "children": [3]},
+                        {"id": 3, "callFrame": {"functionName": "mid@0000000007"}, "children": [4]},
+                        {"id": 4, "callFrame": {"functionName": "leaf@0000000009"}},
+                        {"id": 5, "callFrame": {"functionName": "(idle)"}}],
+              "startTime": 0, "endTime": 2000000, "samples": [3, 4, 4, 4, 5, 2], "timeDeltas": [1, 1, 1, 1, 1, 1]}
+
+
+def runner_profile_tools(exe):
+    """fut profile diff (why a function moved: its code, its callees, or neither), fut profile import (a .cpuprofile's
+    fut functions), FUT_PERF_MAP's /tmp/perf-<pid>.map, and --keep-if-slower (a session's log kept only if slow)."""
+    if exe.suffix == ".wasm":
+        return True, ""  # (the tools are the native binary's)
+    d = ROOT / "build" / "profile" / ("profile_tools" + exe.suffix)
+    tree(d, {"a/g.fut": TOOLS_SRC.format(plus="", n=100), "b/g.fut": TOOLS_SRC.format(plus=" + 1", n=500),
+             "c.cpuprofile": json.dumps(CPUPROFILE)})
+    run = lambda *a, **k: subprocess.run([str(exe), *map(str, a)], capture_output=True, text=True, timeout=60, **k)
+    pa, pb = d / "a.prof", d / "b.prof"
+    run("--profile", pa, d / "a/g.fut"), run("--profile", pb, d / "b/g.fut")
+    diff = run("profile", "diff", pa, pb, "--json")
+    rows = {x["name"]: x for x in map(json.loads, diff.stdout.splitlines()) if x.get("type") == "fn"}
+    ok = (rows.get("other", {}).get("code") == "unchanged" and rows["other"].get("iters") == [1000, 5000]
+          and rows.get("leaf", {}).get("code") == "changed" and rows.get("mid", {}).get("code") == "callees changed")
+    imp = run("profile", "import", d / "c.cpuprofile", "-o", d / "c.prof")
+    recs = [json.loads(l) for l in (d / "c.prof").read_text().splitlines()] if imp.returncode == 0 else []
+    fns = {x["name"]: x for x in recs if x.get("type") == "fn"}
+    ok = ok and recs[0].get("samples") == 5 and fns.get("leaf", {}).get("self") == 3 and fns.get("mid", {}).get("total") == 4 \
+        and any(x.get("stack") == "<top>;mid;leaf" and x.get("n") == 3 for x in recs)
+    p = subprocess.Popen([str(exe), str(d / "a/g.fut")], stdout=subprocess.DEVNULL, env=dict(os.environ, FUT_PERF_MAP="1"))
+    p.wait(timeout=60)
+    m = Path(f"/tmp/perf-{p.pid}.map")
+    perf = m.read_text() if m.exists() else ""
+    m.unlink(missing_ok=True)
+    ok = ok and p.returncode == 0 and " mid (" in perf and " leaf (" in perf
+    for f in ("s.log", "s.prof", "t.log", "t.prof"):
+        (d / f).unlink(missing_ok=True)
+    run("--record", d / "s.log", "--profile", d / "s.prof", "--pass", "wall", "--keep-if-slower", "100000", d / "a/g.fut")
+    run("--record", d / "t.log", "--profile", d / "t.prof", "--pass", "wall", "--keep-if-slower", "0.000001", d / "a/g.fut")
+    ok = ok and not (d / "s.log").exists() and not (d / "s.prof").exists() and (d / "t.log").exists() and (d / "t.prof").exists()
+    return ok, f"{diff.stdout}{diff.stderr}\n  {imp.stderr} {recs!r}\n  perf map: {perf[:300]!r}"
+
+
 PASSES_SRC = """var scores = []
 fn roll() { return floor(random() * 100) }
 fn sim(n) {
@@ -2231,6 +2278,7 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("std/gpu parity checks, and where its buffers go", runner_profile_parity),
                 ("fut --evidence f: f in f64 and f32 on a replay, and where the runs part", runner_profile_evidence),
                 ("fut --warm run.prof: what the profiled run took to tier 2 starts nearly hot", runner_profile_warm),
+                ("fut profile diff and import, FUT_PERF_MAP, --keep-if-slower", runner_profile_tools),
                 ("fut --profile: a slow frame's hitch record names its collections; isolates' sends counted", runner_profile_hitch),
                 ("fut map --gpu: could each function be a gpu fn, how exact, how hot", runner_map_gpu),
                 ("fut --profile --passes: a replay per pass, all ending in the same state", runner_profile_passes),
