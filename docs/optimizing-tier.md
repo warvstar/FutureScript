@@ -97,7 +97,11 @@ What exists:
   the number itself goes: each use reads `FOFI` of the copy, made in the head for hot uses and on the edge into
   pass 2 for its resume points (an edge block of its own), so the loop carries no floating-point add. The counter
   stays under the bound, which is under 2^53, and its one step past it rounds as the add would. (Applied after
-  every loop is found, inner ones first: the edge blocks would hide an inner loop's entry.) A store of `true` or
+  every loop is found, inner ones first: the edge blocks would hide an inner loop's entry.) Going up under such a
+  test, a raw bounds check of the counter where the test's true way dominates, against a length the loop doesn't
+  change, is made once at the entry instead (start >= 0, the bound <= the list's whole length: bytes' plus values',
+  one of them 0), failing to the resume point; not under another compare of the counter (`if i < len(xs)`), whose
+  bound may well pass the length. A store of `true` or
   `false` into a list tier 1 never saw as bytes tries the bytes first.
 - arm64 layout (`chain()`, `FUT_OPT_NOCHAIN=1`): a jump to a loop's test (its head, or a test-only block the head
   jumps to) makes the phi moves and the test itself, so the back-edge is the loop's one branch; where an element
@@ -116,7 +120,7 @@ What exists:
   bound goes out too and its counter is raw. sieve's fill: 25 -> 7 ms. On wasm (where a back-edge's `REENTER` either
   goes on untouched or leaves the frame) a checked push skips the list and transaction checks, takes the bytes
   first when told to, and is a rare safepoint: what lives across it is stored for the collector only on its call.
-  fill: 27 -> 13 ms.
+  fill: 27 -> 13 ms. A counter's `FOFI` only `REENTER`s use is made in their rare way, not each time round (11 ms).
 - **`x.push(v)`** takes tier 1's call site for it (tier 1 records the push's method call; skipping it had cut off
   method-inlining feedback after any push). Where that cache saw only untyped lists, the list's kind and the
   transaction state are guards (the kind goes out of loops) and the append is inline, to the bytes first when v is

@@ -293,15 +293,22 @@ struct LowerWasm : Passes {
           if (needSlot[x] && !spillDef[x] && sOnly(f.ins[x].block)) dEntry[t].push_back(x);
         }
     }
-    use.assign(n, 0);
+    use.assign(n, 0), reOnly.assign(n, 0);
+    std::vector<char> other(n, 0);  // used by something but a REENTER
     for (int b : rpo)
       for (int v : f.blocks[b].code)
         if (f.fwd[v] < 0) {
+          if (f.ins[v].op != ir::REENTER) {
+            if (f.ins[v].op == ir::PHI) { for (int a : f.ins[v].args) if (a > 0) other[R(a)] = 1; }
+            else uses(f.ins[v], [&](int a) { other[a] = 1; });
+          }
           if (f.ins[v].op == ir::PHI) { for (int a : f.ins[v].args) if (a > 0) use[R(a)] = 1; }
           else uses(f.ins[v], [&](int a) { use[a] = 1; });
         }
+    for (size_t v = 1; v < n; v++) reOnly[v] = f.ins[v].op == ir::FOFI && f.fwd[v] < 0 && use[v] && !other[v];
   }
   std::vector<char> use;  // used anywhere
+  std::vector<char> reOnly;  // a FOFI only REENTERs use: made there, in their rare call's way, not each time round
 
   // ---- the frame: FP = sp - size; from FP up, the argument window, the collector's slots, invariant records ----
   int wslots = 0, invBase = 0, tryBase = 0, copyBase = 0, size = 0;
@@ -592,7 +599,7 @@ struct LowerWasm : Passes {
       case ir::ADDI: if (!live) return; push(i.a, I64), i64c(i.k), op(I64_ADD); return def(v);
       case ir::IADD: if (!live) return; push(i.a, I64), push(i.b, I64), op(i.flags & 1 ? I64_SUB : I64_ADD); return def(v);
       case ir::INTOF: if (!live) return; push(i.a, F64), op(I64_TRUNC_F64_S); return def(v);  // (C_WHOLE checked it)
-      case ir::FOFI: if (!live) return; push(i.a, I64), op(F64_CONVERT_I64_S); return def(v);
+      case ir::FOFI: if (!live || reOnly[v]) return; push(i.a, I64), op(F64_CONVERT_I64_S); return def(v);
       case ir::GLOAD: if (!live) return; vmb(), mem(I64_LOAD, 3, vo(&vm->globals[i.k])); return def(v);
       case ir::GSTORE: vmb(), push(i.a, I64), mem(I64_STORE, 3, vo(&vm->globals[i.k])); return;
       case ir::CALL: {
@@ -726,8 +733,13 @@ struct LowerWasm : Passes {
         get(c), i32c(1), op(I32_ADD), op(LOCAL_TEE), u(c), i32c(0xffff), op(I32_AND), op(I32_EQZ), open(IF, VOID, UNLIKELY);
         // (the code first: it compiled only if this loop's frame is tier 1's, which then has room for what goes there)
         rareStores(v), i32c((int32_t)(uintptr_t)i.k), i32c((int32_t)i.k2), callH(H_OSR), op(LOCAL_TEE), u(T), open(IF, VOID, UNLIKELY);
-        for (int s = 0; s < (int)i.args.size(); s++)
-          s < f.npar ? get(W) : get(base), push(i.args[s], I64), mem(I64_STORE, 3, u32(8 * (s < f.npar ? s : s - f.npar)));
+        for (int s = 0; s < (int)i.args.size(); s++) {
+          int a = R(i.args[s]);
+          s < f.npar ? get(W) : get(base);
+          if (a > 0 && reOnly[a]) push(f.ins[a].a, I64), op(F64_CONVERT_I64_S), op(I64_REINTERPRET);
+          else push(a, I64);
+          mem(I64_STORE, 3, u32(8 * (s < f.npar ? s : s - f.npar)));
+        }
         get(W), get(base);
         for (u32 a = 0; a < NA; a++) i64c(0);
         get(T), op(RETURN_CALL_INDIRECT), u(0), u(0), close(), close();

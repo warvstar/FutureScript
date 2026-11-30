@@ -446,6 +446,7 @@ struct Passes {
     bool any = false;
     struct Drop { int p, rp, H; std::map<int, int> rawAdd; };
     std::vector<Drop> drops;  // counters bounded by their loop's test: made from the raw copy where used
+    std::vector<int> inRange;  // bounds checks the loop's entry made (folded after every loop is found)
     for (int e : rpo) {
       Loop L;
       if (!loopAt(e, L)) continue;
@@ -499,11 +500,13 @@ struct Passes {
         }
         int ht = f.blocks[tb].code.back(), hs0 = f.blocks[tb].succ[0], hs1 = f.blocks[tb].succ[1];
         bool drop = false;
+        int testAt = -1, testOp = -1;  // (drop: the test among cmps, and how it bounds the counter)
         if (size_t at = std::find(cmps.begin(), cmps.end(), ht) - cmps.begin(); at < cmps.size() && hs0 >= 0 && hs1 >= 0 &&
             hs0 < (int)L.in.size() && hs1 < (int)L.in.size() && L.in[hs0] && !L.in[hs1]) {
           int o = (int)f.ins[ht].k;
           if (R(f.ins[ht].b) == p) o = o == O_LT ? O_GT : o == O_LE ? O_GE : o == O_GT ? O_LT : o == O_GE ? O_LE : o;
           drop = (down ? o == O_GT || o == O_GE : o == O_LT || o == O_LE) && (!isConst(step) || num(step) > 0);
+          if (drop) testAt = (int)at, testOp = o;
         }
         auto guard = [&](Ins g) {  // a check between P and the head, failing to the resume point
           int n = f.newBlock(true, true);
@@ -578,9 +581,41 @@ struct Passes {
           bool left = R(t.a) == p;
           t.sub = ir::C_ICMP, t.flags = 0, t.a = left ? rp : rawOf[bounds[c]], t.b = left ? rawOf[bounds[c]] : rp;
         }
+        // Bounds checks out of the loop: going up from a start >= 0, under the test's bound m (< or <=), the counter
+        // is in range wherever the test's true way dominates, if m <= the length (< for <=), a length the loop doesn't
+        // change; those are checked at the entry instead
+        if (drop && !down && hs0 >= 0 && f.blocks[hs0].preds.size() == 1) {
+          none.resize(f.ins.size(), 0);
+          int mr = rawOf[bounds[testAt]];
+          std::vector<int> lens;
+          for (int u : uses[p]) {
+            Ins& i = f.ins[u];
+            if (i.op != ir::BRANCH || i.sub != ir::C_INBOUNDS || !(i.flags & 1) || R(i.a) != rp) continue;
+            int lr = R(i.b);
+            if (!invariant(L, lr, none) || !dominates(hs0, i.block) || f.ins[lr].op != ir::LISTLEN) continue;
+            // (under another compare of the counter, as `if i < len(xs)`: the bound may well pass the length)
+            if (std::any_of(cmps.begin(), cmps.end(), [&](int c) { return c != ht && dominates(f.ins[c].block, i.block); })) continue;
+            if (f.ins[lr].sub & 3) {  // (one way's length: the entry knows neither, so checks both's sum, one of them 0)
+              Ins t = f.ins[lr];
+              t.sub = 4;
+              auto it = std::find_if(lens.begin(), lens.end(), [&](int x) { return f.ins[x].sub == 4 && R(f.ins[x].a) == R(t.a); });
+              lr = it != lens.end() ? *it : put(t, f.ins[lr].block, lr);
+              none.resize(f.ins.size(), 0);
+            }
+            if (std::find(lens.begin(), lens.end(), lr) == lens.end()) lens.push_back(lr);
+            inRange.push_back(u);
+          }
+          if (!lens.empty()) {
+            if (!(whole(init) && num(init) >= 0))
+              guard({.op = ir::BRANCH, .sub = ir::C_ICMP, .k = O_GE, .a = r0, .b = f.add({.op = ir::CONST, .ty = ir::ANY, .k = 0})});
+            for (int lr : lens) guard({.op = ir::BRANCH, .sub = ir::C_ICMP, .k = testOp == O_LT ? O_LE : O_LT, .a = mr, .b = lr});
+          }
+        }
         if (drop) drops.push_back({p, rp, L.H, rawAdd});
       }
     }
+    for (int u : inRange)
+      if (int b = f.ins[u].block; f.fwd[u] < 0 && f.ins[u].op == ir::BRANCH && f.blocks[b].code.back() == u) fold(b, 0);
     // (after every loop is found: the edges this makes would hide an inner loop's entry)
     for (size_t jd = drops.size(); jd-- > 0;) {
       auto& [p, rp, H, rawAdd] = drops[jd];

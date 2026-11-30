@@ -38,3 +38,13 @@ for r in 0..300 { upToBound(xs, 10) upToIncl(xs, 9) rightSide(xs, 10, 3) }
 print("{upToBound(xs, 10)} {upToBound(xs, 4.5)} {upToBound(xs, 0 / 0)} {upToIncl(xs, 9)} {upToIncl(xs, 3.5)}")  // expect: [285, 10] [30, 5] [0, 0] 45 6
 print("{rightSide(xs, 10, 3)} {rightSide(xs, 9.5, 3)}")  // expect: [18, 12] [18, 12]
 try { print(rightSide(xs, 10, -2)) } catch e { print(e) }  // expect: index -2 out of range (len 10); use l[l.len() - 1] for the last element
+// a loop's test under the length: bounds checked once at the entry (failing there: the loop as before)
+fn from(xs, a, n) { var s = 0 var j = a while j < n { s += xs[j] j += 2 } return s }
+fn bytes(fs, n) { var c = 0 for i in 0..n { if fs[i] { c += 1 } } return c }
+fn guarded(xs, n) { var s = 0 for i in 0..n { if i < len(xs) { s += xs[i] } } return s }
+var fs = [] for i in 0..10 { fs.push(i % 2 == 0) }
+for r in 0..300 { from(xs, 1, 10) bytes(fs, 10) guarded(xs, 20) }
+print("{from(xs, 1, 10)} {bytes(fs, 10)} {guarded(xs, 20)} {from(xs, 1, 10.5)}")  // expect: 25 5 45 25
+try { print(bytes(fs, 11)) } catch e { print(e) }  // expect: index 10 out of range (len 10)
+try { print(from(xs, 1, 12)) } catch e { print(e) }  // expect: index 11 out of range (len 10)
+try { print(from(xs, -1, 10)) } catch e { print(e) }  // expect: index -1 out of range (len 10); use l[l.len() - 1] for the last element
