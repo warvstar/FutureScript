@@ -45,7 +45,8 @@ spike, and how big N gets, which is what deciding where code should run (the GPU
 Every pass also keeps the events fut owns, each in the frame it happened in: a collection (`gc`, named with the heap
 it kept and the memory its live lists, maps and buffers hold outside it), a compile (`compile`: tier 2, on-stack replacement, named with the function), a hot reload (`reload`), and
 std/gpu's shader and pipeline compiles (`pipeline`, named with the entry point). `{"type":"events","kinds":{"gc":{"n",
-"us","maxUs"},...}}` sums them, and each frame slower than twice the median and 4 ms more gets a record of what
+"us","maxUs","slowest"},...}}` sums them (`slowest`: the kind's ten longest, named: which functions' compiles took
+the time), and each frame slower than twice the median and 4 ms more gets a record of what
 happened in it, longest first:
 
 ```

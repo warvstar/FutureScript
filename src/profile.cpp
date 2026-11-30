@@ -377,8 +377,14 @@ static std::string eventsReport(double p50) {  // each kind's events in all; the
   bool first = true;
   for (auto& [k, s] : kinds) {
     char b[128];
-    snprintf(b, sizeof b, ":{\"n\":%llu,\"us\":%.0f,\"maxUs\":%.0f}", (unsigned long long)s.n, s.us, s.max);
-    o += (first ? "" : ",") + jsonStr(k) + b, first = false;
+    snprintf(b, sizeof b, ":{\"n\":%llu,\"us\":%.0f,\"maxUs\":%.0f,\"slowest\":[", (unsigned long long)s.n, s.us, s.max);
+    std::vector<const Event*> top;  // its 10 slowest, named (which compile took the time)
+    for (u32 i = 0; i < n; i++) if (k == events[i].kind) top.push_back(&events[i]);
+    size_t m = std::min<size_t>(10, top.size());
+    std::partial_sort(top.begin(), top.begin() + m, top.end(), [](const Event* a, const Event* b) { return a->us > b->us; });
+    std::string sl;
+    for (size_t j = 0; j < m; j++) sl += (j ? "," : "") + eventJson(*top[j]);
+    o += (first ? "" : ",") + jsonStr(k) + b + sl + "]}", first = false;
   }
   o += "}}\n";
   if (frameRecs.empty()) return o;
