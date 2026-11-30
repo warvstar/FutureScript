@@ -291,7 +291,7 @@ pub class Parser {
   fn forStmt(): map {
     var l = self.line()
     self.p += 1
-    if self.at("await") { self.fail("for await isn't supported") }
+    var wait = self.eat("await")
     self.expect("(")
     var init = nil
     if !self.atOp(";") {
@@ -307,7 +307,8 @@ pub class Parser {
         var right = of ? self.assign() : self.expression()
         self.expect(")")
         var body = self.statement()
-        return {k: of ? "ForOf" : "ForIn", left: init, right: right, body: body, line: l}
+        if wait && !of { self.fail("for await ... in isn't JavaScript") }
+        return {k: of ? "ForOf" : "ForIn", left: init, right: right, body: body, line: l, await: wait}
       }
     }
     self.expect(";")
@@ -746,6 +747,7 @@ pub class Parser {
     }
     if self.at("typeof") {  // typeof x: x's type (to us, unknown; convert mode reads x for z.infer<typeof X>)
       self.p += 1
+      if self.at("import") { return self.primaryType() }
       var q = self.ident()
       while self.eat(".") { q = q + "." + self.ident() }
       if self.atOp("<") { self.typeArgs() }
@@ -1087,6 +1089,14 @@ pub class Parser {
   fn primary(): map {
     var t = self.tok()
     var l = t.line
+    if self.at("import") && self.ahead(1).v == "(" {  // import("pkg"): the module, later (a promise)
+      self.p += 2
+      var from = self.tok()
+      if from.t != "str" { self.fail("import(...) of a computed name isn't supported") }
+      self.p += 1
+      self.expect(")")
+      return {k: "DynImport", from: from.v, line: l}
+    }
     if t.t == "num" { self.p += 1 return {k: "Num", v: t.v, line: l} }
     if t.t == "str" { self.p += 1 return {k: "Str", v: t.v, line: l} }
     if t.t == "tpl" {

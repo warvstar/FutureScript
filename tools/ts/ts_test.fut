@@ -111,7 +111,7 @@ test "emit: async functions run in fibers; closures made before a const is set s
   expect s.has("fn f(a) \{ a = [a]; return js.async(fn() \{") && s.has("var v = js.await(g(a[0]))") && s.has("\}) \}")
   var t = fut("function h() \{\n  const t = setInterval(() => clearInterval(t), 5);\n  const p = () => q();\n  const q = () => 1;\n\}")
   expect t.has("var t = [nil]; var q = [nil]") && t.has("t[0] = js.setInterval(fn() \{ return js.clearInterval(t[0]) \}, 5)") && t.has("return q[0]()")
-  expect fut("const x = 1;").has("fn main() \{ js.runEvents() \}")
+  expect fut("const x = 1;").has("fn main() \{ js.main() \}")
 }
 
 test "emit: calls through function values drop extra arguments; return x++" {
@@ -140,6 +140,14 @@ test "emit: npm packages done by shims (zod)" {
   expect s.has("(isa(u, zod.Schema) ? u.trim() : js.trim(u))")
 }
 
+test "emit: Node's process, Buffer, for await, this in an object literal, assignments inside expressions" {
+  var s = fut("async function f(xs: AsyncIterable<number>, o: \{ a?: string \}) \{\n  for await (const x of xs) console.log(x);\n  const home = process.env.HOME;\n  const b = Buffer.from(\"hi\").toString(\"base64\");\n  const obj = \{ n: 1, get() \{ return this.n; \} \};\n  let i = 0;\n  const v = o.a || (i = 2);\n  const w = \{ a: o.a, b: null \};\n  console.error(\"bad\");\n\}")
+  expect s.has("for x in js.awaitEach(xs) \{ js.log(x) \}") && s.has("var home = env(\"HOME\")") && s.has("js.toString(js.bufferFrom(\"hi\"), \"base64\")")
+  expect s.has("js.withThis(fn(_t2) \{ return js.assign(_t2, \{n: 1, get: fn() \{ return _t2.n \}\}) \})")
+  expect s.has("var _t3 = o.a; if !js.truthy(_t3) \{ i = 2; _t3 = i \}; var v = _t3")
+  expect s.has("var w = js.defined(\{a: o.a, b: nil\}, [\"a\"])") && s.has("js.logErr(\"bad\")")
+}
+
 test "emit: errors for what isn't supported" {
   expect err("function f() \{ return this.x; \}").has("[ts-this]")
   expect err("let a = 1; let b = a++ + 1;").has("[ts-update]")
@@ -147,7 +155,7 @@ test "emit: errors for what isn't supported" {
   expect err("function* g() \{ yield 1; \}").has("[ts-generator]")
   expect err("let a = 1, b = (a = 2);").has("[ts-assign]")
   expect err("switch (1) \{ case 1: f(); case 2: g(); \}").has("[ts-switch]")
-  expect err("const d = new Date();").has("[ts-global]")
+  expect err("const r = new WeakMap(\{\});").has("[ts-global]")
 }
 
 test "runs: a runtime error names the .ts line" {

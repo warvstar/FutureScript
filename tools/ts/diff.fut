@@ -67,5 +67,5 @@ fn main() {
   var bad = 0
   for f in files { if !check(f, verbose, convert) { bad += 1 } }
   print("{len(files) - bad}/{len(files)} match")
-  if bad > 0 { exec(["sh", "-c", "exit 1"]) }
+  if bad > 0 { exit(1) }
 }

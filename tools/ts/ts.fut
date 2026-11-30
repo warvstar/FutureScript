@@ -36,32 +36,50 @@ pub fn build(src: str, out: str, convert?: bool, keepLog?: bool): list {
     files.push(name)
   } else { tsFiles(root, "", files) }
   var proj = em.Project()
+  makeDir(out)
+  proj.outDir = realPath(out)
   var mods = []
   var seen = {}
+  var mounts = {}  // "_pkg/<name>/" -> the package's directory: its modules translate under out/_pkg/<name>
   var i = 0
   while i < len(files) {
     var f = files[i]
     i += 1
     if seen.has(f) { continue }
     seen[f] = true
-    var text = readFile(root + "/" + f)
-    if text == nil { throw "{root}/{f}: no such file [ts-import]" }
-    var tree = ps.parse(text, root + "/" + f)
+    var path = sourceOf(root, mounts, f)
+    var text = readFile(path)
+    if text == nil { throw "{path}: no such file [ts-import]" }
+    var tree = ps.parse(text, path)
     mods.push([f, em.index(proj, f.slice(0, f.len() - 3), tree)])
-    for dep in imported(tree, f, convert == true) { if !seen.has(dep) { files.push(dep) } }
+    for dep in imported(tree, f, convert == true) { proj.importedMods[dep.slice(0, dep.len() - 3)] = true if !seen.has(dep) { files.push(dep) } }
+    for pkg in packageImports(tree, f, path, mounts, proj) { proj.importedMods[pkg.slice(0, pkg.len() - 3)] = true if !seen.has(pkg) { files.push(pkg) } }
   }
   var written = []
   for pair in mods {
     var f = pair[0]
-    var fut = em.emit(proj, pair[1], root + "/" + f, convert == true, keepLog == true)
+    var fut = em.emit(proj, pair[1], sourceOf(root, mounts, f), convert == true, keepLog == true)
     var path = out + "/" + f.slice(0, f.len() - 3) + ".fut"
     writeFile(path, fut)
     written.push(path)
   }
   // the shims the modules import (known once they're emitted)
-  for name in proj.shims.keys() {
-    var text = readFile(em.shimDir() + "/" + name + ".fut")
-    var path = out + "/_shims/" + name + ".fut"
+  var shimFiles = {}
+  var todo = []
+  for name in proj.shims.keys() { todo.push(em.shimFile(name)) }
+  while len(todo) > 0 {  // each shim, and the shims it imports (mcp: zod)
+    var file = todo.pop()
+    if shimFiles.has(file) { continue }
+    var text = readFile(em.shimDir() + "/" + file + ".fut")
+    if text == nil { throw "the shim {file}.fut isn't in {em.shimDir()} [ts-import]" }
+    shimFiles[file] = text
+    for line in text.split("\n") {
+      if strings.startsWith(line, "import \"./") { todo.push(line.slice(10, line.find(".fut"))) }
+    }
+  }
+  for file in shimFiles.keys() {
+    var text = shimFiles[file]
+    var path = out + "/_shims/" + file + ".fut"
     writeFile(path, text)
     written.push(path)
   }
@@ -86,6 +104,66 @@ fn imported(tree: map, f: str, types: bool): list {
     out.push(dir.join("/") + ".ts")
   }
   return out
+}
+
+// Where module f (a path relative to the root, or under a package's _pkg/<name>/) is read from.
+fn sourceOf(root: str, mounts: map, f: str): str {
+  for prefix in mounts.keys() { if strings.startsWith(f, prefix) { return mounts[prefix] + "/" + f.slice(prefix.len(), f.len()) } }
+  return root + "/" + f
+}
+
+// The modules (_pkg/<name>/<file>.ts) of the packages tree imports by name that have TypeScript source and no shim,
+// found as Node finds them: node_modules/<name> in the importing file's directory or one above it, its
+// package.json's exports (or main) naming a .ts file. Records each in proj.packages for the emitter.
+fn packageImports(tree: map, f: str, path: str, mounts: map, proj: any): list {
+  var out = []
+  for st in tree.body {
+    var from = st.k == "Import" ? st.from : (st.k == "ExportNamed" || st.k == "ExportAll") && st.from != nil ? st.from : nil
+    if from == nil || strings.startsWith(from, ".") || strings.startsWith(from, "/") || em.isShim(from) || (st.k == "Import" && typesOnly(st)) { continue }
+    var parts = from.split("/")
+    var n = strings.startsWith(from, "@") && len(parts) > 1 ? 2 : 1
+    var name = parts.slice(0, n).join("/")
+    var sub = len(parts) > n ? "./" + parts.slice(n, len(parts)).join("/") : "."
+    var dir = packageDir(path, name)
+    if dir == nil { continue }
+    var file = packageEntry(dir, sub)
+    if file == nil { continue }
+    var prefix = "_pkg/" + name + "/"
+    mounts[prefix] = dir
+    var mod = prefix + file
+    proj.packages[f.slice(0, f.len() - 3) + "|" + from] = mod.slice(0, mod.len() - 3)
+    out.push(mod)
+  }
+  return out
+}
+fn packageDir(path: str, name: str): any {
+  var dir = path.split("/")
+  dir.pop()
+  while len(dir) > 0 {
+    var d = dir.join("/") + "/node_modules/" + name
+    if readFile(d + "/package.json") != nil { return realPath(d) ?? d }
+    dir.pop()
+  }
+  return nil
+}
+// The .ts file (relative to the package's directory, without ./) that subpath sub of the package in dir names.
+fn packageEntry(dir: str, sub: str): any {
+  var pkg = parseJson(readFile(dir + "/package.json"))
+  var target = nil
+  var ex = pkg.has("exports") ? pkg.exports : nil
+  if typeOf(ex) == "string" && sub == "." { target = ex }
+  else if typeOf(ex) == "map" {
+    var e = ex.has(sub) ? ex[sub] : nil
+    if e == nil && sub == "." && !ex.has(".") && !strings.startsWith(ex.keys()[0] ?? ".", ".") { e = ex }  // conditions only
+    while typeOf(e) == "map" {
+      var next = nil
+      for c in ["import", "default", "types", "node"] { if next == nil && e.has(c) { next = e[c] } }
+      e = next
+    }
+    target = e
+  } else if sub == "." { target = pkg.has("main") ? pkg.main : pkg.has("types") ? pkg.types : nil }
+  if typeOf(target) != "string" || !strings.endsWith(target, ".ts") || strings.endsWith(target, ".d.ts") { return nil }
+  return strings.startsWith(target, "./") ? target.slice(2, target.len()) : target
 }
 
 // Does import st bring in only types (import type, or every name marked type)? Then nothing is loaded for it.
@@ -125,7 +203,7 @@ fn main() {
     } else { usage() }
   } catch e {
     print(e)
-    exec(["sh", "-c", "exit 1"])
+    exit(1)
   }
 }
 pub fn listHas(l: list, x: any): bool { for y in l { if y == x { return true } } return false }
