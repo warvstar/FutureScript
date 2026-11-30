@@ -87,6 +87,7 @@ struct Ctx {
   bool wantTables = false, tables = false;  // fg_open asked for resource tables (Dawn's, experimental); the device has them
   bool f16 = false;                         // the device has shader-f16 (WGSL's enable f16)
   uint32_t subMin = 0, subMax = 0;          // it has subgroups (enable subgroups): their sizes, from subMin to subMax
+  uint32_t sampled = 16;                    // the most textures a shader stage may bind
   std::vector<uint8_t> imm;
   WGPUBindGroupLayout immLayout = nullptr;
   WGPUBuffer immBuf = nullptr;
@@ -515,6 +516,10 @@ static bool openDevice(Ctx* c) {
     if (wgpuAdapterGetInfo(c->adapter, &info) == WGPUStatus_Success) c->subMin = info.subgroupMinSize, c->subMax = info.subgroupMaxSize;
     wgpuAdapterInfoFreeMembers(info);
     if (!c->subMin) c->subMin = 4, c->subMax = 128;  // (sizes unknown: WebGPU's bounds)
+  }
+  {
+    WGPULimits l = WGPU_LIMITS_INIT;
+    if (wgpuDeviceGetLimits(c->dev, &l) == WGPUStatus_Success && l.maxSampledTexturesPerShaderStage != WGPU_LIMIT_U32_UNDEFINED) c->sampled = l.maxSampledTexturesPerShaderStage;
   }
   if (wgpuInstanceHasWGSLLanguageFeature(c->inst, WGPUWGSLLanguageFeatureName_ImmediateAddressSpace)) {
     WGPULimits l = WGPU_LIMITS_INIT;
@@ -1099,7 +1104,7 @@ API void fg_dispatch(int64_t g, int64_t pipeline, const char* binds, int x, int 
 }
 
 // What the device has beyond WebGPU's core, as words: "immediates <the most bytes a pipeline's may be>", "tables",
-// "f16", "subgroups <smallest size> <largest>"
+// "f16", "subgroups <smallest size> <largest>", "sampled <the most textures a shader stage may bind>"
 API const char* fg_features(int64_t g) {
   LOCK;
   static thread_local std::string out;
@@ -1109,6 +1114,7 @@ API const char* fg_features(int64_t g) {
   if (c && c->tables) out += std::string(out.empty() ? "" : " ") + "tables";
   if (c && c->f16) out += std::string(out.empty() ? "" : " ") + "f16";
   if (c && c->subMin) out += std::string(out.empty() ? "" : " ") + "subgroups " + std::to_string(c->subMin) + " " + std::to_string(c->subMax);
+  if (c) out += std::string(out.empty() ? "" : " ") + "sampled " + std::to_string(c->sampled);
   return out.c_str();
 }
 // A resource table of size slots, its first ones these textures (handles, "h0 h1 ..."); the rest empty, which read as

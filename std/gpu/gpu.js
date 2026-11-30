@@ -650,13 +650,14 @@ function immFor(c, p, what) {
   return c.imm.slice(0, p.imm);
 }
 // What the device has beyond WebGPU's core, as words: "immediates <the most bytes a pipeline's may be>", "f16",
-// "subgroups <smallest size> <largest>"
+// "subgroups <smallest size> <largest>", "sampled <the most textures a shader stage may bind>"
 export function fg_features(g) {
   const c = ctx(g);
   const fs = [];
   if (c?.immMax) fs.push(`immediates ${c.immMax}`);
   if (c?.f16) fs.push("f16");
   if (c?.subgroups) fs.push(`subgroups ${c.subgroups[0]} ${c.subgroups[1]}`);
+  if (c) fs.push(`sampled ${c.dev.limits.maxSampledTexturesPerShaderStage || 16}`);
   return fs.join(" ");
 }
 // A resource table: none here (WebGPU has no resource tables yet; a table of textures is a group of them)

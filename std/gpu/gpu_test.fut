@@ -1403,6 +1403,8 @@ gpu fragment fn pickFs(o: Leaf, a: Album, k: immediate<u32>): vec4f { return a.p
 type Album2 = {pics: table<texture2d, 4>}
 gpu fragment fn twoTablesFs(o: Leaf, a: Album, b: Album2): vec4f { return a.pics[0].load(0, 0, 0) + b.pics[0].load(0, 0, 0) }
 type Rows = {pics: table<texture2d<unfilterable>, 3>}
+type Shelf = {pics: table<texture2d, 1024>, smooth: sampler}
+gpu fragment fn shelfFs(o: Leaf, a: Shelf): vec4f { return a.pics[7].sampleLevel(a.smooth, o.uv, 0) }
 gpu compute(1) fn peek(c: ComputeIn, r: Rows, o: Out) { o.vals[c.x] = r.pics[c.x].load(0, 0, 0).x + r.pics[c.x].levels() }
 
 test "tables: a texture by its index, the device's resource table or a group in its place, as on the CPU" {
@@ -1448,6 +1450,13 @@ test "tables: a texture by its index, the device's resource table or a group in 
     expect err(fn() { h.render({vertex: leafVs, fragment: leafFs, groups: [h.group({pics: [h.texture({width: 1, height: 1, format: "r32float"})], smooth: h.sampler(nearest)})], draw: "strip"}).binds() }).has("which filter, and pics[0] is r32float")
   }
   expect pics[0] == pics[1]
+  // a table bigger than a stage may bind, where it's a group: said so (the device's table takes it)
+  var plain = gpu.open({headless: true, width: 8, height: 8})
+  expect plain.sampledMax >= 16
+  expect err(fn() { plain.render({vertex: leafVs, fragment: shelfFs, groups: [plain.group({pics: [], smooth: plain.sampler(nearest)})], draw: "strip"}) })
+    .has("Shelf.pics, a table of 1024 textures, binds 1025 where the device has no resource tables (one a slot, and a blank one): past the {plain.sampledMax} textures this device lets a stage bind. Make it table<..., {plain.sampledMax - 1}> or smaller")
+  var big = gpu.open({headless: true, width: 8, height: 8, bindless: true})
+  if big.tables { expect big.render({vertex: leafVs, fragment: shelfFs, groups: [big.group({pics: [], smooth: big.sampler(nearest)})], draw: "strip"}).table.native }
   expect err(fn() { wgsl([leafVs, twoTablesFs]) }).has("a pipeline's fns read one table of textures (the device's one resource table), and these read Album.pics and Album2.pics")
 }
 

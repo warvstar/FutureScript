@@ -593,6 +593,7 @@ pub class Gpu {
   var tables = false  // a render pipeline's table of textures is the device's resource table (gpu.open's bindless)
   var f16 = false  // the device has shader-f16: gpu fns may use f16 and its vectors
   var subgroups  // the device has subgroups: [their smallest size, their largest] (nil: it hasn't)
+  var sampledMax = 16  // the most textures a shader stage may bind (a table's fallback binds its size + 1)
   var blankTex
   var builder  // its runner (g.runner())
   // the 1 x 1 opaque black texture in a table's empty slots, as the device's resource table's read
@@ -648,6 +649,7 @@ pub class Gpu {
       if fs[i] == "tables" { self.tables = true }
       if fs[i] == "f16" { self.f16 = true }
       if fs[i] == "subgroups" { self.subgroups = [parseNum(fs[i + 1]), parseNum(fs[i + 2])] }
+      if fs[i] == "sampled" { self.sampledMax = parseNum(fs[i + 1]) }
     }
   }
   fn shader(wgsl: str): num {
@@ -1086,6 +1088,13 @@ fn tableOf(g, p: Pipeline, groups: list, infos: list, src: str, render: bool): l
       for info in infos { if info.tableOps != nil { for o in info.tableOps { ops[o] = true } } }
       p.table = {group: gi, name: r.name, float: r.type == "table-float", size: r.size, native: g.tables && render}
       if p.table.native { return [TABLES + src + tableWgsl(p.table, ops, 0), " r"] }
+      var others = 0  // (the pipeline's other textures: a stage may bind at most g.sampledMax)
+      for x in groups { for o in x.resources { if o.type.slice(0, 8) == "texture-" { others += 1 } } }
+      if r.size + 1 + others > g.sampledMax {
+        var fits = g.sampledMax - 1 - others
+        var with = others == 0 ? "" : ", with its {others} other texture{others == 1 ? "" : "s"}"
+        throw "gpu: {groups[gi].name}.{r.name}, a table of {r.size} textures, binds {r.size + 1} where the device has no resource tables (one a slot, and a blank one){with}: past the {g.sampledMax} textures this device lets a stage bind. Make it table<..., {fits < 1 ? 1 : fits}> or smaller, or use gpu.open(\{bindless: true}) on a device with resource tables"
+      }
       var types = ""
       for i in 0..r.size + 1 { types += (i == 0 ? "" : " ") + (p.table.float ? "texture-float" : "texture-unfilterable") }
       if !g.layouts.has(types) { g.layouts[types] = check(fg_layout(g.h, types), "gpu layout of table {r.name}") }
