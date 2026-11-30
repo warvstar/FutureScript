@@ -694,9 +694,13 @@ static int inspectCommand(int argc, char** argv, bool refs) {
   CompileCheck check{buffers};
   check.referenceQuery = refs;
   auto diagnostics = compileDiagnostics(args[0], check);
-  for (const auto& d : diagnostics)
-    fprintf(stderr, "%s:%d:%d: error: %s [%s]\n", d.file.c_str(), d.line, d.column, d.message.c_str(), d.code.c_str());
-  if (!diagnostics.empty()) return 1;
+  bool failed = false;
+  for (const auto& d : diagnostics) {
+    if (refs && d.severity > 1) continue;
+    fprintf(stderr, "%s:%d:%d: %s: %s [%s]\n", d.file.c_str(), d.line, d.column, d.severity == 1 ? "error" : d.severity == 2 ? "warning" : "note", d.message.c_str(), d.code.c_str());
+    failed |= d.severity == 1;
+  }
+  if (failed) return 1;  // (warnings and notes alone: it compiles)
   if (!refs) return 0;
   const auto& index = check.symbols;
   const auto& query = args[1];

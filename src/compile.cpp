@@ -49,6 +49,20 @@ void CState::report(const char* pos, int line, const char* fmt, va_list ap) {
                      (code ? " [" + std::string(code) + "]" : "") + "\n  " +
                      std::string(ls, le) + "\n  " + caret + "^"});
 }
+void CState::warn(const char* pos, int line, const std::string& code, const std::string& message, int severity) {
+  auto source = sourcePosition(pos, line);
+  pos = source.at, line = source.line;
+  const char *ls = pos, *le = pos;
+  while (ls > source.start && ls[-1] != '\n') ls--;
+  while (*le && *le != '\n') le++;
+  int col = int(pos - ls + 1);
+  for (auto& r : notes) if (r.diag.file == file && r.diag.line == line && r.diag.column == col && r.diag.code == code) return;
+  std::string caret;
+  for (const char* c = ls; c < pos; c++) caret += *c == '\t' ? '\t' : ' ';
+  CompileDiagnostic d{file, message, code, line, col, severity};
+  notes.push_back({d, file + ":" + std::to_string(line) + ":" + std::to_string(col) + (severity == 2 ? ": warning: " : ": note: ") + message + " [" + code + "]\n  " +
+                          std::string(ls, le) + "\n  " + caret + "^"});
+}
 void CState::diagnose(const char* pos, int line, const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
@@ -719,7 +733,8 @@ struct Compiler : Gen, Namespaces {
         // immediate<T>: an entry point's parameter each draw sets; atomic<T>: a storage buffer's u32 or i32; on the CPU a T;
         // workgroup<T>, workgroup<list<T>, n>: a compute fn's workgroup memory, on the CPU a T or its bytes
         bool shared = symName(prev.sym) == "workgroup";
-        bool res = shared || symName(prev.sym) == "uniform" || symName(prev.sym) == "storage";
+        // (in a gpu fn's own signature or body, uniform<T> is a value the same for every invocation: a T)
+        bool res = shared || (symName(prev.sym) == "uniform" && !gpuBody) || symName(prev.sym) == "storage";
         next();
         ty.code = type().code;
         if (shared && accept(',')) next();  // (a list's size)
@@ -4058,9 +4073,31 @@ struct Compiler : Gen, Namespaces {
     for (auto& d : gpuDecls) {
       auto fail = [&](const GpuFile& in, const char* p, int line, const std::string& m) {
         file = in.path, srcStart = in.src;
+        if (m.size() > 1 && m[0] == '@' && m.find(' ') != std::string::npos) {  // a code of its own: "@gpu-uniformity ..."
+          std::string fmt = m.substr(0, m.find(' ')) + " %s";
+          failAt(p, line, fmt.c_str(), m.c_str() + m.find(' ') + 1);
+        }
         failAt(p, line, "@gpu %s", m.c_str());
       };
-      attempt([&] { gpuInfos.emplace_back(d.q, wgslOf(gpuFiles[d.file], d.i, module, fail)); });
+      attempt([&] {
+        gpuInfos.emplace_back(d.q, wgslOf(gpuFiles[d.file], d.i, module, fail));
+        for (auto& n : gpuInfos.back().second.notes) {  // its warnings and notes: in a file of std, at your call into it
+          // (std's own loops and tables that vary are its design, which a call can't change: not said at the call)
+          if (inStd(n.file) && (n.code == "gpu-divergence" || n.code == "gpu-gather")) continue;
+          bool moved = inStd(n.file) && !n.siteFile.empty() && n.siteFile != n.file;
+          const std::string& path = moved ? n.siteFile : n.file;
+          auto g = gpuFiles.find(path);
+          if (g == gpuFiles.end() || !g->second.src || (inStd(path) && path != files[0])) continue;
+          int at = moved ? n.siteAt : n.at, line = moved ? n.siteLine : n.line;
+          const char* src = g->second.src;
+          const char* p = src;
+          if (at >= 0) p = src + at;
+          else for (int l = 1; l < line && *p; p++) if (*p == '\n') l++;
+          if (at >= 0) { line = 1; for (const char* c = src; c < p; c++) if (*c == '\n') line++; }
+          file = path, srcStart = src;
+          warn(p, line, n.code, moved ? "in " + n.through + "(): " + n.message : n.message, n.severity);
+        }
+      });
     }
   }
   void topLevel() {
@@ -5283,6 +5320,10 @@ std::vector<CompileDiagnostic> compileDiagnostics(const std::string& path, Compi
   c->sortReports();
   std::vector<CompileDiagnostic> out;
   for (auto& r : c->reports) out.push_back(std::move(r.diag));
+  std::stable_sort(c->notes.begin(), c->notes.end(), [](const auto& a, const auto& b) {
+    return std::tie(a.diag.file, a.diag.line, a.diag.column) < std::tie(b.diag.file, b.diag.line, b.diag.column);
+  });
+  for (auto& r : c->notes) out.push_back(std::move(r.diag));  // warnings and notes (severity 2, 3): after the errors
   if (!ok && c->failureText.empty()) {
     // Manifests, view syntax and resource limits can fail before the parser reports a diagnostic.
     auto d = inputDiagnostic(err);

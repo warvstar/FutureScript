@@ -1412,8 +1412,17 @@ struct Gang {
   }
   void eval(int x, M m, W* out) {
     if (!m) return;
-    calc(x, m, out);
     int t = at(x).ty;
+    if ((m & (m - 1)) && x < (int)u.uniform.size() && u.uniform[x] && at(x).op > GVAR) {  // the same for every lane: once, then copied
+      int l = first(m), k = words(t);
+      eval(x, M(1) << l, out);
+      for (int i = 0; i < k; i++) {
+        W w = out[(size_t)i * L + l];
+        each(m, [&](int j) { out[(size_t)i * L + j] = w; });
+      }
+      return;
+    }
+    calc(x, m, out);
     if (isHalf(t))
       for (int i = 0, k = words(t); i < k; i++) each(m, [&](int l) { out[(size_t)i * L + l] = roundHalf(out[(size_t)i * L + l]); });
   }

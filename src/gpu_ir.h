@@ -104,6 +104,7 @@ struct Node {
   int a = 0, b = 0;
   int k = 0, nk = 0;  // kids[k .. k + nk)
   int line = 0;       // in its fn's file
+  int at = -1;        // where it starts there: a byte of the file's source (-1: not known)
   double n = 0;
   std::string s;
 };
@@ -124,7 +125,7 @@ struct Group {
   bool workgroup() const { return !bindings.empty() && bindings[0].space == WORKGROUP; }  // workgroup memory, not resources
 };
 struct Table { std::string name, id; int elem = F32; std::vector<uint32_t> dims; std::vector<double> vals; };  // id: its WGSL name
-struct Slot { std::string name; int ty; };  // a parameter or local: name is its WGSL name (l_x)
+struct Slot { std::string name; int ty; bool uniform = false; };  // a parameter or local: name is its WGSL name (l_x); uniform: declared uniform<T>
 struct Fn {
   std::string name, entry, file;  // name: as fut calls it; entry: its WGSL name; file: its source's path
   int stage = 0;                  // a GpuStage (compile.h): 0 a plain gpu fn, else an entry point's
@@ -133,6 +134,8 @@ struct Fn {
   std::vector<std::string> params;  // the parameters' names, as written
   std::vector<int> types;           // and their types (also its first slots)
   std::vector<uint8_t> consts;      // each parameter: 1 if const<T>, its value fixed when the shader is made
+  std::vector<uint8_t> uniforms;    // each parameter: 1 if uniform<T>, the same for every invocation (gpu_flow.cpp checks)
+  int at = -1;                      // where its name is, a byte of its file's source
   std::vector<double> bound;        // a specialization's (wgsl.cpp): each const parameter's value; empty: none bound
   int immediate = -1;               // an entry point's immediate<T> parameter (on the CPU a T), or -1
   int result = VOID;
@@ -149,6 +152,9 @@ struct Unit {
   std::vector<Table> tables;    // as first used
   std::vector<Fn> fns;          // a callee before its callers; the last is the gpu fn itself
   std::vector<uint8_t> folds;   // each node: 1 if it is f32 literals alone, which WGSL computes as abstract floats
+  // each node: 1 if its value is the same for every invocation, wherever the unit's fns are called from, and working it
+  // out changes nothing (no stores, atomics, meetings or derivatives): a gang works it out once (gpu_flow.cpp)
+  std::vector<uint8_t> uniform;
   int kid(const Node& n, int i) const { return kids[n.k + i]; }
 };
 

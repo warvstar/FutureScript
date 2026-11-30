@@ -37,6 +37,7 @@
 #include <mutex>
 
 namespace gpu {
+void flow(Unit& u, GpuInfo& info, int stage, const std::function<void(const std::string&, int, int, const std::string&)>& fail);  // (gpu_flow.cpp)
 namespace {
 const char* const MATH[] = {"acos", "asin", "atan", "atan2", "ceil", "cos", "exp", "log", "log2", "pow", "sin", "tan",
                             "trunc", "abs", "min", "max", "clamp", "sign", "fract"};
@@ -161,7 +162,7 @@ const char* const INT64 = "fn fut_add64(a: vec2u, b: vec2u) -> vec2u { let lo = 
 // A gpu var as its translation reads it: its place among the unit's tables, and its shape (no dims: a number).
 struct TableRef { std::string name; int index = 0, elem = F32; std::vector<uint32_t> dims; };
 struct E { int x = -1; int t = F32; double n = 0; const TableRef* tab = nullptr; size_t depth = 0; };  // x: its node
-struct Sig { std::vector<int> params; std::vector<std::string> names; std::vector<uint8_t> consts; int result = VOID, imm = -1; Tok immAt{}; };
+struct Sig { std::vector<int> params; std::vector<std::string> names; std::vector<uint8_t> consts, uniforms; int result = VOID, imm = -1; Tok immAt{}; Tok uniAt{}; };
 
 using Key = std::pair<const GpuFile*, size_t>;  // a file's i-th gpu fn, gpu var or type
 struct GpuCtx {  // what one translation (a gpu fn and what it uses, from its file and the files it imports) works from
@@ -173,6 +174,7 @@ struct GpuCtx {  // what one translation (a gpu fn and what it uses, from its fi
   std::map<Key, int> structOf;  // a type decl -> its struct's (or group's) type
   std::vector<Key> busy;        // the types being read, so a struct can't hold itself
   int stage = 0;                // the gpu fn being translated: its stage (compile.h's GpuStage)
+  int at = -1;                  // where the token just read starts (a byte of its file's source): a new node's place
   // VertexIn, FragmentIn, ComputeIn: what an entry point is given (compile.h's gpuInputShape, as structs)
   int input(const std::string& name) {
     for (size_t i = 0; i < u.structs.size(); i++) if (u.structs[i].name == name) return STRUCT + (int)i;
@@ -205,7 +207,7 @@ struct GpuCtx {  // what one translation (a gpu fn and what it uses, from its fi
   }
   int node(uint8_t op, int ty, const std::vector<int>& kids, int line, int a = 0, int b = 0, double n = 0, std::string s = {}) {
     Node d;
-    d.op = op, d.ty = ty, d.a = a, d.b = b, d.n = n, d.s = std::move(s), d.line = line;
+    d.op = op, d.ty = ty, d.a = a, d.b = b, d.n = n, d.s = std::move(s), d.line = line, d.at = at;
     d.k = (int)u.kids.size(), d.nk = (int)kids.size();
     u.kids.insert(u.kids.end(), kids.begin(), kids.end());
     u.nodes.push_back(std::move(d));
@@ -230,6 +232,7 @@ struct Tr {
   [[noreturn]] void fail(const Tok& t, const std::string& m) { sh.failed(home, t.p, t.line, m), abort(); }
   void next() {
     prev = cur, cur = lx.next();
+    if (prev.t) sh.at = (int)(prev.p - home.src);
     if (cur.t == T_ERR) fail(cur, lx.err);
   }
   void start(const GpuFnSrc& s) { lx.p = s.p, lx.line = s.line, lx.err = nullptr, next(); }
@@ -510,8 +513,14 @@ struct Tr {
       Tok n = cur;
       int s = ident();
       int ty = -1, elem = -1;
+      bool uni = false;  // var x: uniform<T> = e: e, and what it is set to after, the same for every invocation
       if (accept(':')) {
-        if (at(T_ID) && symName(cur.sym) == "list" && peek().t == '<') {  // var a: list<T> = [...]
+        if (at(T_ID) && symName(cur.sym) == "uniform" && peek().t == '<') {
+          next(), next(), uni = true;
+          if (at(T_ID) && symName(cur.sym) == "list" && peek().t == '<') fail(cur, "uniform<T> holds a number, a vector, a matrix or a struct, not a list: declare the list plainly");
+          ty = type();
+          closeAngle();
+        } else if (at(T_ID) && symName(cur.sym) == "list" && peek().t == '<') {  // var a: list<T> = [...]
           next(), next();
           elem = type();
           if (!accept('>')) fail(cur, "expected '>': a gpu fn's list holds numbers, bools, vectors, matrices or structs");
@@ -536,6 +545,7 @@ struct Tr {
       if (isResource(ty)) fail(vt, resourceUse(e.x));
       int v = to(e, ty, vt);
       int sl = slot(s, ty);
+      slots[sl].uniform = uni;
       scopes.back().push_back({s, ty, typed, sl});
       return sh.node(VAR, ty, {v}, t.line, sl);
     }
@@ -701,8 +711,10 @@ struct Tr {
       }
     }
     if (at(T_ID) && cur.sym >= NKW && (peek().t == '(' || peek().t == '.')) {  // a gpu fn's call, its result (if any) unused
+      Tok first = cur;
       E e = postfix();
-      const Node& c = sh.u.nodes[e.x];
+      Node& c = sh.u.nodes[e.x];
+      if (first.line == c.line) c.at = (int)(first.p - home.src);  // (where it starts)
       if (c.op == CALL || atomicCall(e.x) || (c.op == BUILTIN && c.a == B_BARRIER)) return e.x;
     }
     fail(t, "a gpu fn's statements are var, assignment, a call, if, match, while, for, return, break and continue");
@@ -860,6 +872,12 @@ struct Tr {
     return {sh.node(STRUCT_, ty, vals, t.line, ty - STRUCT), ty};
   }
   E expr(int minp = 1) {
+    Tok first = cur;
+    E l = expr1(minp);
+    if (l.x >= 0 && first.line == sh.u.nodes[l.x].line && sh.u.nodes[l.x].at > first.p - home.src) sh.u.nodes[l.x].at = (int)(first.p - home.src);  // (where it starts)
+    return l;
+  }
+  E expr1(int minp) {
     E l = unary();
     for (int t, p; (p = prec(t = cur.t)) && p >= minp && !(t == '-' && cur.nl);) {
       Tok op = cur;
@@ -1389,9 +1407,15 @@ struct Tr {
         Tok pt = cur;
         bool cst = at(T_ID) && symName(cur.sym) == "const" && peek().t == '<';  // const<T>: fixed when the shader is made
         bool imm = at(T_ID) && symName(cur.sym) == "immediate" && peek().t == '<';  // immediate<T>: set with each draw
-        if (cst || imm) next(), next();
+        bool uni = at(T_ID) && symName(cur.sym) == "uniform" && peek().t == '<';  // uniform<T>: the same for every invocation
+        if (cst || imm || uni) next(), next();
         Tok tt = cur;
-        g.params.push_back(type()), g.names.push_back(symName(x)), g.consts.push_back(cst);
+        g.params.push_back(type()), g.names.push_back(symName(x)), g.consts.push_back(cst), g.uniforms.push_back(uni);
+        if (uni) {
+          closeAngle();
+          if (g.uniAt.t == 0) g.uniAt = pt;
+          if (isGroup(g.params.back())) fail(tt, "a group is a parameter as it is: its uniform<T>s are its resources' types (type G = {u: uniform<T>})");
+        }
         if (imm) {
           closeAngle();
           if (g.imm >= 0) fail(pt, "a gpu fn takes one immediate<T>: put its values in one struct");
@@ -1424,6 +1448,11 @@ struct Tr {
   }
   Fn function(const GpuFnSrc& f) {
     start(f);
+    int nameAt = -1;
+    {
+      Lexer s = lx;
+      for (Tok t = cur; t.t && t.t != '('; t = s.next()) if (t.t == T_ID && t.sym >= NKW) nameAt = (int)(t.p - home.src);
+    }
     std::vector<int> ps;
     Sig g = header(&ps);
     result = g.result;
@@ -1433,13 +1462,17 @@ struct Tr {
     }
     Fn fn;
     fn.name = symName(f.sym), fn.entry = wgslName(home, f.sym), fn.file = home.path;
-    fn.params = g.names, fn.types = g.params, fn.consts = g.consts, fn.result = result, fn.immediate = g.imm;
-    fn.stage = entry = f.stage, fn.line = f.line;
+    fn.params = g.names, fn.types = g.params, fn.consts = g.consts, fn.uniforms = g.uniforms, fn.result = result, fn.immediate = g.imm;
+    fn.stage = entry = f.stage, fn.line = f.line, fn.at = nameAt;
+    if (entry && g.uniAt.t) fail(g.uniAt, "uniform<T> is a gpu fn's parameter, which its callers give the same for every invocation: an entry point's values are its stage's (its immediates and consts are uniform already)");
     if (g.imm >= 0 && !entry) fail(g.immAt, "immediate<T> is an entry point's parameter (a gpu vertex, fragment or compute fn's): a gpu fn it calls takes a T");
     for (int i = 0; i < 3; i++) fn.size[i] = f.size[i];
     if (entry) checkEntry(fn);
     scopes.emplace_back();
-    for (size_t i = 0; i < ps.size(); i++) scopes.back().push_back({ps[i], g.params[i], true, slot(ps[i], g.params[i]), g.consts[i] != 0});
+    for (size_t i = 0; i < ps.size(); i++) {
+      scopes.back().push_back({ps[i], g.params[i], true, slot(ps[i], g.params[i]), g.consts[i] != 0});
+      slots.back().uniform = g.uniforms[i];
+    }
     fn.body = block();
     if (result != VOID && !returns(fn.body))
       fail(prev, "this gpu fn returns " + tyName(result) + ", and can reach its end without returning: WGSL needs a return on every path");
@@ -2659,12 +2692,15 @@ GpuInfo translate(const GpuFile& file, size_t i, const GpuModule& module, const 
   auto unit = std::make_shared<Unit>();
   GpuCtx sh{module, fail};
   sh.stage = file.fns[i].stage;
+  std::map<std::string, const GpuFile*> files;  // each fn's file, by its path
   std::map<Key, char> state;  // 1 translating, 2 translated
   std::function<void(Key, const GpuFile*, const Tok*)> visit = [&](Key k, const GpuFile* in, const Tok* from) {
     const GpuFnSrc& f = k.first->fns[k.second];
     if (state[k] == 2) return;
     if (state[k] == 1) fail(from ? *in : *k.first, from ? from->p : f.p, from ? from->line : f.line, "a gpu fn can't call itself, directly or through others: the GPU has no stack"), abort();
     state[k] = 1;
+    files[k.first->path] = k.first;
+    sh.at = -1;
     Tr t{sh, *k.first};
     Fn fn = t.function(f);
     for (auto& [d, at] : t.deps) visit(d, k.first, &at);
@@ -2678,6 +2714,13 @@ GpuInfo translate(const GpuFile& file, size_t i, const GpuModule& module, const 
   for (auto& n : u.nodes) if (n.op == CALL) n.a = fnAt[n.s];
   folds(u);
   GpuInfo r;
+  flow(u, r, sh.stage, [&](const std::string& path, int at, int line, const std::string& m) {
+    const GpuFile& g = *files[path];
+    const char* p = g.src;
+    if (at >= 0) p += at;
+    else for (int l = 1; l < line && *p; p++) if (*p == '\n') l++;
+    fail(g, p, line, m), abort();
+  });
   auto has = [](const Fn& f) { return std::any_of(f.consts.begin(), f.consts.end(), [](uint8_t c) { return c != 0; }); };
   bool open = has(u.fns.back());  // its own const parameters: wgslFor binds them
   if (!open && std::any_of(u.fns.begin(), u.fns.end(), has)) {  // its callees', which it gives
@@ -2720,7 +2763,7 @@ static void unitState(StateIO& io, std::shared_ptr<const gpu::Unit>& p) {
   if (!has) return;
   gpu::Unit u = io.loading ? gpu::Unit{} : *p;
   io.each(u.nodes, [&](gpu::Node& n) { io.raw(n.op), io.raw(n.ty), io.raw(n.a), io.raw(n.b), io.raw(n.k), io.raw(n.nk), io.raw(n.line), io.raw(n.n), io.str(n.s); });
-  io.pods(u.kids), io.pods(u.vals), io.pods(u.folds);
+  io.pods(u.kids), io.pods(u.vals), io.pods(u.folds), io.pods(u.uniform);
   io.each(u.structs, [&](gpu::Struct& s) {
     io.str(s.name), io.each(s.fields, [&](auto& f) { io.str(f.first), io.raw(f.second); }), io.each(s.attrs, [&](std::string& a) { io.str(a); });
   });
@@ -2759,6 +2802,10 @@ void gpuState(StateIO& io) {
     io.each(i.consts, [&](std::string& x) { io.str(x); }), io.each(i.lines, [&](std::string& x) { io.str(x); });
     io.each(i.where, [&](auto& w) { io.str(w.first), io.each(w.second, [&](std::string& x) { io.str(x); }); });
     unitState(io, i.unit), unitState(io, i.emitted);
+    io.each(i.notes, [&](GpuInfo::Note& n) {
+      io.str(n.file), io.raw(n.at), io.raw(n.line), io.str(n.code), io.str(n.message), io.raw(n.severity);
+      io.str(n.siteFile), io.str(n.through), io.raw(n.siteAt), io.raw(n.siteLine);
+    });
   }
 }
 namespace gpu {
@@ -2917,6 +2964,15 @@ static V wgslOf1(const GpuInfo& i) {
     List* as = make<List>();
     mapPut(m, "attributes", box(as));
     for (auto& a : i.attributes) as->v().push_back(box(newStr(a)));
+  }
+  // what the uniformity analysis says it may cost (fut check's warnings and notes): {line, code, message, severity, file}
+  List* ns = make<List>();
+  mapPut(m, "notes", box(ns));
+  for (auto& n : i.notes) {
+    Map* o = make<Map>();
+    ns->v().push_back(box(o));
+    mapPut(o, "line", box((double)n.line)), mapPut(o, "code", box(newStr(n.code))), mapPut(o, "message", box(newStr(n.message)));
+    mapPut(o, "severity", box(n.severity == 2 ? newStr("warning") : newStr("note"))), mapPut(o, "file", box(newStr(n.file)));
   }
   std::vector<Bound> bound;
   std::string err;

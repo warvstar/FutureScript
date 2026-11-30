@@ -227,6 +227,22 @@ fn later() {
     client.change(std, 3, valid_std)
     assert client.diagnostics(std, 3) == []
 
+    # A gpu fn's performance warnings (severity 2) where they are, not on the files that import them; its uniformity errors.
+    gpu = folder / "gpu.fut"
+    gather = ('type Io = {out: storage<list<num>>}\ngpu var T = [' + ", ".join(f"{i}.5" for i in range(32)) +
+              ']\ngpu compute(64) fn f(c: ComputeIn, io: Io) {\n  io.out[c.x] = T[c.x % 32]\n}\n')
+    gpu.write_text(gather)
+    client.open(gpu.as_uri(), gather)
+    [warning] = client.diagnostics(gpu.as_uri(), 1)
+    assert warning["code"] == "gpu-gather" and warning["severity"] == 2 and "explanation" in warning["data"], warning
+    assert warning["range"]["start"] == {"line": 3, "character": 16}, warning
+    user = (folder / "gpu-user.fut").as_uri()
+    client.open(user, 'import "./gpu.fut"\n')
+    assert client.diagnostics(user, 1) == []
+    client.change(gpu.as_uri(), 2, gather.replace("io.out[c.x] = T[c.x % 32]", "if c.x > 3 { workgroupBarrier() }"))
+    [error] = client.diagnostics(gpu.as_uri(), 2)
+    assert error["code"] == "gpu-uniformity" and error["severity"] == 1 and error["range"]["start"] == {"line": 3, "character": 15}, error
+
     # Malformed or very deeply nested source must leave the protocol process alive.
     deep = (folder / "deep.fut").as_uri()
     client.open(deep, "var deep = " + "(" * 60000 + "1" + ")" * 60000 + "\n")

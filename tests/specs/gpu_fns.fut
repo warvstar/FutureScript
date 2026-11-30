@@ -633,7 +633,7 @@ gpu compute(8) fn rotate(c: ComputeIn, s: SubgroupIn, w: Scratch, io: Spans) {
   io.ids[c.x] = s.id * 1000 + s.size * 10 + w.count.load()
 }
 gpu compute(4) fn split(c: ComputeIn, io: Spans) {
-  if c.local < 2 { workgroupBarrier() }
+  if c.local < 2 { io.outs[c.x] = 1 }
 }
 
 test "workgroup memory, barriers and subgroups: a workgroup's invocations run together on the CPU" {
@@ -644,8 +644,9 @@ test "workgroup memory, barriers and subgroups: a workgroup's invocations run to
   var alone = {ins: [5, 6, 7, 8, 9, 10, 11, 12], outs: f32s(8), ids: u32s(8)}
   rotate({x: 2, y: 0, z: 0, local: 2}, {id: 0, size: 1}, {vals: f32s(8), count: 0}, alone)  // alone: a workgroup and a subgroup of one
   expect alone.outs[2] == 700 && alone.ids[2] == 11
-  expect err(fn() { gpuDispatch(split, {workgroups: 1, groups: {Spans: io}}) }).has("split: the workgroupBarrier() at ")
-  expect err(fn() { gpuDispatch(split, {workgroups: 1, groups: {Spans: io}}) }).has("runs in some of a workgroup's invocations and not others")
+  // a barrier only some of a workgroup's invocations reach: a compile error (WGSL's uniformity, which the CPU's gangs share)
+  var some = compileErr("gpu compute(4) fn f(c: ComputeIn) \{\n  if c.local < 2 \{ workgroupBarrier() }\n}")
+  expect some.has("workgroupBarrier(), which runs only in uniform control flow") && some.has("(it comes from c.local) [gpu-uniformity]") && some.has(":2:")
   expect err(fn() { gpuDispatch(neighbour, {workgroups: 1}) }).has("f is a gpu compute fn, got neighbour")
   expect err(fn() { gpuDispatch(rotate, {workgroups: 1, groups: {Spans: io}, subgroupSize: 3}) }).has("subgroupSize is a power of 2")
   var w = wgsl(rotate)
@@ -833,7 +834,8 @@ gpu fragment fn rampFs(r: Ramp, f: FragmentIn): vec4f {
   return vec4f(math.dpdxFine(v), math.dpdyFine(v), math.fwidthCoarse(v), math.dpdx(r.t))
 }
 gpu fragment fn splitFs(r: Ramp): vec4f {
-  if r.t > 0.5 { return vec4f(math.dpdy(r.t)) }
+  var d = math.dpdy(r.t)  // (before the branch: a derivative needs the quad's 4 pixels together)
+  if r.t > 0.5 { return vec4f(d) }
   return vec4f(0)
 }
 gpu fn slope(x: num): num { return math.fwidth(x * x) }
@@ -848,7 +850,10 @@ test "derivatives: a fragment's, from its quad of pixels; elsewhere 0" {
   var at = fn(t) { return [{position: vec4f(0), t: t}] }
   var even = gpuQuad(splitFs, [at(1), at(1), at(3), at(3)])
   expect even[0] == vec4f(2) && even[3] == vec4f(2)
-  expect err(fn() { gpuQuad(splitFs, [at(0), at(1), at(0), at(1)]) }).has("the derivative at ") && err(fn() { gpuQuad(splitFs, [at(0), at(1), at(0), at(1)]) }).has("runs in some of a quad's pixels and not others")
+  var mixed = gpuQuad(splitFs, [at(0), at(1), at(4), at(1)])
+  expect mixed[0] == vec4f(0) && mixed[1] == vec4f(0) && mixed[2] == vec4f(4)
+  var inIf = compileErr("import \"std/math\" as math\ntype R = \{position: vec4f, t: num}\ngpu fragment fn f(r: R): vec4f \{\n  if r.t > 0.5 \{ return vec4f(math.dpdy(r.t)) }\n  return vec4f(0)\n}")
+  expect inIf.has("dpdy(), which takes derivatives from a quad of 4 invocations") && inIf.has("under the if at line 4") && inIf.has("[gpu-uniformity]")
   expect err(fn() { gpuQuad(splitFs, [at(0)]) }).has("lanes is a list of 4 pixels' arguments")
   expect err(fn() { gpuQuad(splitFs, [at(0), at(0), at(0), lane(0, 0, 0)]) }).has("each lane is a list of splitFs's 1 arguments")
   var w = wgsl(rampFs).wgsl
@@ -1314,4 +1319,107 @@ test "threads: workgroups spread across the cores, the same bits as one thread" 
   var four = err(fn() { gpuDispatch(spreadFail, {workgroups: 200, groups: {Spread: bad}, threads: 4}) })
   expect one.has("index 12800 of a storage list of 12800") && four == one
   expect err(fn() { gpuDispatch(spreadWork, {workgroups: 1, groups: {Spread: bad}, threads: 0}) }).has("threads is a whole number from 1 to 256")
+}
+
+// Uniform and varying: a value is uniform when every invocation of a dispatch or draw has the same one (literals, gpu
+// vars, consts, immediates, uniforms, read-only storage at a uniform place, and what is worked out from those), and
+// varies when it comes from a stage's inputs, from what invocations set, or from control flow that varies. Barriers,
+// subgroup operations and derivatives need uniform control flow; uniform<T> says a value is uniform, and the compiler
+// checks it. A gang works a uniform value out once for all its lanes, the same bits as each lane working it out.
+type UniIo = {xs: storage<list<num>>, ks: storage<list<num>>, out: storage<list<num>>}
+type UniPar = {scale: uniform<num>, n: uniform<u32>}
+gpu fn waves(x: num, k: uniform<num>, n: uniform<u32>): num {
+  var acc = 0.0
+  for i in 0..n { acc += math.sin(k * i) * x }  // (n uniform: every invocation loops as often)
+  return acc
+}
+gpu compute(16) fn uniWork(c: ComputeIn, io: UniIo, p: UniPar) {
+  var k: uniform<num> = p.scale * 1.25 + io.ks[2]  // read-only storage at a uniform place
+  var m = math.cos(k) * sqrt(k * k + 1.0)
+  var x = io.xs[c.x]
+  if x > 0.5 { x = x * m } else { x = waves(x, k, p.n) + m }
+  io.out[c.x] = x + waves(m, k * 2, p.n + 1)
+}
+
+test "uniform and varying: what a gang works out once, the same bits; uniform<T> checked" {
+  var n = 16 * 5
+  var each = []
+  for lanes in [1, 64, 5, 16] {
+    var io = {xs: f32s(n), ks: [0.5, 1.5, 2.5, 3.5], out: f32s(n)}
+    for i in 0..n { io.xs[i] = math.fract(i * 0.618034) }
+    gpuDispatch(uniWork, {workgroups: 5, groups: {UniIo: io, UniPar: {scale: 0.75, n: 6}}, lanes: lanes})
+    each.push(io.out)
+  }
+  for k in 1..4 {
+    var differ = 0
+    for i in 0..n { if f32Bits(each[k][i]) != f32Bits(each[0][i]) { differ += 1 } }
+    expect differ == 0
+  }
+  expect each[0][3] != 0 && math.abs(waves(2, 0.5, 3) - 2 * (math.sin(0.5) + math.sin(1))) < 1e-5  // on the CPU, a plain parameter
+  var bad = fn(src) { return compileErr("import \"std/math\" as math\n" + src) }
+  // a uniform<T> parameter given a varying value; a uniform var set from one, or under control flow that varies
+  var e = bad("gpu fn g(x: num, k: uniform<num>): num \{ return x * k }\ngpu compute(64) fn f(c: ComputeIn) \{ var y = g(1, c.x) }")
+  expect e.has("g's k is uniform<f32>, the same for every invocation, but c.x varies across invocations: it comes from c.x [gpu-uniformity]") && e.has(":3:")
+  expect bad("gpu compute(64) fn f(c: ComputeIn) \{ var k: uniform<u32> = c.local * 2 }").has("k is uniform<u32>, the same for every invocation, but c.local * 2 varies")
+  expect bad("gpu compute(64) fn f(c: ComputeIn) \{ var k: uniform<u32> = 0\n  if c.x > 2 \{ k = 1 } }").has("k is uniform<u32>, the same for every invocation, but it's under the if at line 3")
+  expect bad("gpu compute(64) fn f(c: ComputeIn) \{ var k: uniform<list<num>> = [1] }").has("uniform<T> holds a number")
+  expect bad("gpu compute(64) fn f(c: uniform<ComputeIn>) \{ }").has("uniform<T> is a gpu fn's parameter, which its callers give")
+  expect bad("type G = \{a: uniform<num>}\ngpu fn f(g: uniform<G>) \{ }").has("a group is a parameter as it is")
+  // barriers and subgroup operations where control flow varies, here or in a fn called there; a varying loop's break
+  expect bad("gpu fn meet() \{ workgroupBarrier() }\ngpu compute(64) fn f(c: ComputeIn) \{\n  if c.local == 0 \{ meet() } }").has("this call of meet() reaches workgroupBarrier(), which runs only in uniform control flow")
+  expect bad("gpu compute(64) fn f(c: ComputeIn) \{\n  for i in 0..4 \{ if c.x > i \{ break }\n    workgroupBarrier() } }").has("workgroupBarrier(), which runs only in uniform control flow")
+  expect bad("gpu compute(64) fn f(c: ComputeIn) \{\n  if c.x > 3 \{ return }\n  var s = subgroupAdd(1) }").has("subgroupAdd(), which runs only in uniform control flow")
+  expect bad("type W = \{t: workgroup<u32>}\ngpu compute(64) fn f(c: ComputeIn, w: W) \{\n  if w.t > 3 \{ workgroupBarrier() } }").has("it reads w.t, which invocations set")
+  // uniform: no error
+  expect bad("type U = \{n: uniform<u32>}\ngpu compute(64) fn f(c: ComputeIn, u: U) \{\n  if u.n > 3 \{ workgroupBarrier() }\n  for i in 0..u.n \{ workgroupBarrier() } }\nprint(1)") == ""
+}
+
+// What may cost: wgsl(f).notes (fut check's warnings and notes, and the language server's), each {line, code, message, severity}
+type CostIo = {xs: storage<list<num>>, out: storage<list<num>>, hits: storage<list<atomic<u32>>>, big: storage<list<u64>>}
+gpu var COSTS = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5, 13.5, 14.5, 15.5, 16.5, 17.5, 18.5, 19.5, 20.5, 21.5, 22.5, 23.5, 24.5, 25.5, 26.5, 27.5, 28.5, 29.5, 30.5, 31.5]
+gpu var CORNERS = [1.0, 2.0, 3.0, 4.0]  // (a few values: no gather to speak of)
+gpu fn lumpy(x: num): num {
+  var a = x
+  for i in 0..4 { a = math.sin(a) * 1.5 + math.cos(a * 2.0) - sqrt(math.abs(a) + 1.0) }
+  return a
+}
+gpu compute(64) fn costly(c: ComputeIn, io: CostIo) {
+  var t = COSTS[c.x % 32]
+  var r = 0.0
+  if io.xs[c.x] > 0.5 { r = lumpy(t) + lumpy(t + 1) } else { r = lumpy(t * 2) - lumpy(t - 1) }
+  var n: u32 = 0
+  while n < c.x % 7 { n += 1 }
+  io.out[c.x] = r + n
+  io.hits[0].add(1)
+  io.big[c.x] = io.big[c.x] / 3
+}
+gpu compute(128) fn together(c: ComputeIn, io: CostIo) {
+  workgroupBarrier()
+  io.out[c.x] = subgroupAdd(io.xs[c.x])
+}
+gpu compute(64) fn elected(c: ComputeIn, io: CostIo) {
+  var r = 0.0
+  if c.x < 1000 { r = lumpy(1) + lumpy(2) } else { r = lumpy(3) - lumpy(4) }  // both sides heavy: a warning
+  if subgroupElect() { io.hits[0].add(1) }  // once a subgroup: no contention
+  for i in 0..4 { r += COSTS[i] + CORNERS[c.x % 4] }  // a uniform index, a small table: no gather
+  io.out[c.x] = r
+}
+
+test "what may cost: gathers, divergence, contention, 64-bit division, serial workgroups, emulated subgroups" {
+  var said = fn(f) {
+    var s = []
+    for n in wgsl(f).notes { s.push("{n.code} {n.severity}") }
+    return s
+  }
+  expect "{said(costly)}" == "{["gpu-gather warning", "gpu-divergence warning", "gpu-divergence warning", "gpu-contention warning", "gpu-wide warning"]}"
+  var notes = wgsl(costly).notes
+  var lines = []
+  for n in notes { lines.push(n.line - notes[0].line) }
+  expect "{lines}" == "[0, 2, 4, 6, 7]" && notes[0].file.has("gpu_fns.fut")
+  expect notes[0].message.has("reading COSTS[c.x % 32] is a gather: the index varies across invocations (it comes from c.x)")
+  expect notes[1].message.has("the if's condition varies across invocations") && notes[2].message.has("this loop runs a different number of times in each invocation")
+  expect notes[3].message.has("every invocation sets io.hits[0], one place") && notes[3].message.has("io.hits[0].add() under subgroupElect()")
+  expect notes[4].message.has("a u64 / is a loop of 64 steps")
+  expect "{said(together)}" == "{["gpu-serial note", "gpu-emulated note"]}" && "{said(elected)}" == "{["gpu-divergence warning", "gpu-emulated note"]}"
+  expect wgsl(uniWork).notes.len() == 0 && wgsl(rotate).notes.len() == 1
 }

@@ -478,7 +478,7 @@ std::string checkSource(const std::string& path, const Buffers& buffers) {
   Rows errors, imports, files, declarations, occurrences, collisions;
   for (auto& d : diagnostics)
     errors.add("{\"file\":" + quoteJson(d.file) + ",\"message\":" + quoteJson(d.message) + ",\"code\":" + quoteJson(d.code) +
-               ",\"line\":" + std::to_string(d.line) + ",\"column\":" + std::to_string(d.column) + "}");
+               ",\"line\":" + std::to_string(d.line) + ",\"column\":" + std::to_string(d.column) + ",\"severity\":" + std::to_string(d.severity) + "}");
   for (auto& i : check.imports)
     imports.add("{\"from\":" + quoteJson(i.from) + ",\"to\":" + quoteJson(i.to) +
                 ",\"line\":" + std::to_string(i.line) + ",\"column\":" + std::to_string(i.column) + "}");
@@ -512,7 +512,7 @@ std::optional<CheckReport> analyze(const std::string& path, const Buffers& buffe
                            i.get("line").integer(1), i.get("column").integer(1)});
   for (auto& d : report.get("errors").list)
     out.errors.push_back({d.get("file").string, d.get("message").string, d.get("code").string,
-                          d.get("line").integer(1), d.get("column").integer(1)});
+                          d.get("line").integer(1), d.get("column").integer(1), d.get("severity").integer(1)});
   auto site = [](const auto& row, size_t at = 0) {
     return CompileSymbols::Site{row[at].integer(), row[at + 1].integer(), row[at + 2].integer()};
   };
@@ -539,6 +539,7 @@ struct Document : CheckReport {
 struct Finding {
   Range range;
   std::string message, code, related;
+  int severity = 1;  // LSP's: 1 an error, 2 a warning, 3 information
 };
 
 using Edits = std::map<std::string, std::vector<TextSite>>;
@@ -586,8 +587,9 @@ bool sameBindings(const CompileSymbols& before, const CompileSymbols& after, con
 }
 std::string newError(const CheckReport& before, const CheckReport& after) {
   std::multiset<std::tuple<std::string_view, std::string_view, std::string_view>> old;
-  for (auto& d : before.errors) old.emplace(d.file, d.code, d.message);
+  for (auto& d : before.errors) if (d.severity == 1) old.emplace(d.file, d.code, d.message);
   for (auto& d : after.errors) {
+    if (d.severity > 1) continue;  // (a warning: the rename still compiles)
     auto it = old.find({d.file, d.code, d.message});
     if (it == old.end()) return d.message;
     old.erase(it);
@@ -638,12 +640,12 @@ class Server {
     Lines lines(doc.text);
     std::vector<Finding> out;
     std::set<std::tuple<Position, std::string, std::string>> seen;
-    auto add = [&](int line, int column, std::string message, const std::string& code, const std::string& related = "") {
+    auto add = [&](int line, int column, std::string message, const std::string& code, const std::string& related = "", int severity = 1) {
       Range range = lines.token(line, column);
-      if (seen.emplace(range.start, message, code).second) out.push_back({range, std::move(message), code, related});
+      if (seen.emplace(range.start, message, code).second) out.push_back({range, std::move(message), code, related, severity});
     };
     for (auto& [_, root] : documents) for (const auto& d : root.errors)
-      if (d.file == doc.path) add(d.line, d.column, d.message, d.code);
+      if (d.file == doc.path) add(d.line, d.column, d.message, d.code, "", d.severity);
     if (doc.errors.empty()) return out;
 
     std::set<std::string_view> projectedFiles;
@@ -651,7 +653,7 @@ class Server {
     std::multimap<std::string_view, std::string_view> parents;
     for (auto& i : doc.imports) if (!i.to.empty()) parents.emplace(i.to, i.from);
     for (const auto& d : doc.errors) {
-      if (d.file == doc.path || !projectedFiles.insert(d.file).second) continue;
+      if (d.severity > 1 || d.file == doc.path || !projectedFiles.insert(d.file).second) continue;  // (another file's warnings stay there)
       std::string message = base(d.file) + ":" + std::to_string(d.line) + ":" + std::to_string(d.column) + ": " + d.message;
       std::string related;
       if (relatedInfo) for (auto& [uri, other] : documents) if (other.path == d.file) {
@@ -686,7 +688,7 @@ class Server {
       Rows rows;
       for (auto& f : findings(d)) {
         std::string info = errorExplanation(f.code);
-        rows.add("{\"range\":" + f.range.json() + ",\"severity\":1,\"source\":\"fut\",\"message\":" + quoteJson(f.message) +
+        rows.add("{\"range\":" + f.range.json() + ",\"severity\":" + std::to_string(f.severity) + ",\"source\":\"fut\",\"message\":" + quoteJson(f.message) +
                  (f.code.empty() ? "" : ",\"code\":" + quoteJson(f.code)) +
                  (info.empty() ? "" : ",\"data\":{\"explanation\":" + quoteJson(info) + "}") +
                  (f.related.empty() ? "" : ",\"relatedInformation\":" + f.related) + "}");

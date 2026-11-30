@@ -15,6 +15,7 @@
 struct CompileDiagnostic {
   std::string file, message, code;
   int line = 1, column = 1;  // one-based byte positions
+  int severity = 1;          // 1 an error; 2 a warning, 3 a note (the gpu uniformity analysis's: the code still compiles)
 };
 struct CompileSymbols {
   struct Site {
@@ -188,6 +189,15 @@ struct GpuInfo {  // name: as fut calls it. decls: each struct, const and fn of 
   std::shared_ptr<const gpu::Unit> emitted;  // what wgsl is made from: unit with its fns specialized for their consts (null: unit)
   std::vector<std::string> lines;         // each line of wgsl: the fut source it came from ("path:line, in gpu fn f"), or ""
   std::vector<std::pair<std::string, std::vector<std::string>>> where;  // each fn of decls: its lines' sources
+  // what the uniformity analysis found that isn't an error (gpu_flow.cpp): where (a byte of file's source, and its line),
+  // a code (fut explain's), its message, and how much it matters (2 a warning, 3 a note)
+  // (site: where its call is, in the outermost caller a value or the control flow it depends on came in from; a note in a
+  // file you can't change, std's, goes there; through: the fn called there)
+  struct Note {
+    std::string file; int at = -1, line = 0; std::string code, message; int severity = 2;
+    std::string siteFile, through; int siteAt = -1, siteLine = 0;
+  };
+  std::vector<Note> notes;
 };
 // fail(file, p, line, message) reports what the GPU can't do, and does not return (a compile error)
 struct GpuFile;
@@ -384,6 +394,8 @@ struct CState {
 #endif
   struct Report { CompileDiagnostic diag; std::string rendered; };
   std::vector<Report> reports;
+  std::vector<Report> notes;  // warnings and notes: what compiles but may cost (checkGpu's); fut check and the language server show them
+  void warn(const char* pos, int line, const std::string& code, const std::string& message, int severity);
   std::string failureText;
   const char* errorPos = nullptr;
   void report(const char* pos, int line, const char* fmt, va_list ap);

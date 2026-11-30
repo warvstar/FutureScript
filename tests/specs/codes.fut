@@ -1,6 +1,7 @@
 // Every error names the rule it broke with a stable code after its message ("... [index]"), and as "code" in --json.
 // Each code is raised here at least once, in a child process (an error's code shows where it is reported); build.py
 // checks that every code the source uses is registered (errors.cpp) and raised here, or exempt there with a reason.
+import "std/math" as math
 fn err(src) { return run({source: src}).err }
 
 test "compile errors" {
@@ -23,6 +24,30 @@ test "compile errors" {
   for i in 1..65 { ps += ", p{i}" }
   expect err("fn f(" + ps + ") \{ }").has(" [limit]\n")
   expect err("gpu fn f(x: num): num \{ return [x] }").has(" [gpu]\n")
+  expect err("gpu compute(64) fn f(c: ComputeIn) \{ if c.x > 1 \{ workgroupBarrier() } }").has(" [gpu-uniformity]\n")
+}
+
+// What compiles but may cost, as fut check and the language server say it (warnings and notes): a gpu fn's wgsl(f).notes
+type CodeIo = {xs: storage<list<num>>, n: storage<list<atomic<u32>>>, w: storage<list<u64>>}
+gpu var CODE_T = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5, 13.5, 14.5, 15.5, 16.5, 17.5, 18.5, 19.5, 20.5, 21.5, 22.5, 23.5, 24.5, 25.5, 26.5, 27.5, 28.5, 29.5, 30.5, 31.5]
+gpu fn codeArm(x: num): num {
+  var a = x
+  for i in 0..8 { a = math.sin(a) * 1.5 + math.cos(a * 2.0) - math.abs(a) * 0.5 + floor(a) }
+  return a
+}
+gpu compute(256) fn codeCosts(c: ComputeIn, io: CodeIo) {
+  var r = CODE_T[c.x % 32]
+  if io.xs[c.x] > 0 { r += codeArm(r) } else { r -= codeArm(r + 1) }
+  io.n[0].add(1)
+  io.w[c.x] = io.w[c.x] / 3
+  workgroupBarrier()
+  io.xs[c.x] = r + subgroupAdd(r)
+}
+
+test "warnings and notes" {
+  var codes = ""
+  for n in wgsl(codeCosts).notes { codes += " [{n.code}]" }
+  expect codes == " [gpu-serial] [gpu-gather] [gpu-divergence] [gpu-contention] [gpu-wide] [gpu-emulated]"
 }
 
 test "runtime errors" {
