@@ -767,6 +767,7 @@ export async function fg_pixels(g, out) {
   if (!c.headless) return fail("fg_pixels: only a headless context can be read back"), -1;
   if (!out) return fail("fg_pixels: nowhere to copy into"), -1;
   if (await clearFrame(c)) return -1;
+  stampsFlush(c);  // (headless: no present(), so the passes' times are read here)
   const row = c.w * 4, stride = Math.ceil(row / 256) * 256, size = stride * c.h;  // copies take rows 256-byte aligned
   tally("gpu.readBytes", row * c.h);
   let st = null;

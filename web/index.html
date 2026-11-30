@@ -55,7 +55,8 @@ const out = $("out"), canvas = $("screen"), ctx = canvas.getContext("2d"), gpuCa
 const params = new URLSearchParams(location.search), file = params.get("file");
 // fut-mt.wasm (isolates in parallel, a worker each thread) where the page may share memory (web/serve.mjs's headers);
 // ?threads=0: fut.wasm, on this thread; ?threads=n: at most n threads; ?proxy=all|none: see fut.js's proxy option;
-// ?test: run the file's tests (fut test) instead
+// ?test: run the file's tests (fut test) instead; ?profile (with threads=0): fut --profile's counts, which
+// futProfileReport() returns (docs/profile.md)
 const threads = self.crossOriginIsolated && params.get("threads") != "0";
 $("file").textContent = file ?? "REPL (add ?file=examples/paddle.fut)";
 const decoders = { 1: new TextDecoder(), 2: new TextDecoder() };
@@ -134,7 +135,8 @@ if (threads) {
 } else {
   const wasm = await (await fetch("/build/fut.wasm")).arrayBuffer(), importModule = (p, stamp) => import(p + "?v=" + stamp);
   const run = runInInstance({ wasm, read, importModule, std: host.std });  // run(): fut in another instance
-  const f = await createFut({ ...host, wasm, read, importModule, stamp: (p) => stamps.get(p) ?? 0, run });
+  const f = await createFut({ ...host, wasm, read, importModule, stamp: (p) => stamps.get(p) ?? 0, run, profile: params.has("profile") || undefined });
+  if (params.has("profile")) globalThis.futProfileReport = () => f.profileReport();
   fut = {
     run: f.run, line: f.line, type: f.type, test: (file) => f.test(file, false, ""),
     changed: (p) => (stamps.set(p, (stamps.get(p) ?? 0) + 1), f.changed()),
