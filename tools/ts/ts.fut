@@ -54,7 +54,23 @@ pub fn build(src: str, out: str): list {
     writeFile(path, fut)
     written.push(path)
   }
+  // the shims the modules import (known once they're emitted)
+  for name in proj.shims.keys() {
+    var text = readFile(shimDir() + "/" + name + ".fut")
+    var path = out + "/_shims/" + name + ".fut"
+    writeFile(path, text)
+    written.push(path)
+  }
   return written
+}
+
+// Where the shims for npm packages are: $FUT_TS/shims, else tools/ts/shims under the working directory.
+fn shimDir(): str {
+  var home = env("FUT_TS")
+  for d in [home == nil ? nil : home + "/shims", "tools/ts/shims", "shims"] {
+    if d != nil && readFile(d + "/zod.fut") != nil { return d }
+  }
+  throw "can't find the translator's shims (tools/ts/shims): run from the fut repository, or set FUT_TS to tools/ts [ts-import]"
 }
 
 // The .ts files (relative to the root) that tree, the module at path f, imports.

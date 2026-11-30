@@ -1,0 +1,93 @@
+str [{"origin":"string","code":"too_small","minimum":1,"inclusive":true,"path":[],"message":"Too small: expected string to have >=1 characters"}]
+  pretty: "✖ Too small: expected string to have >=1 characters"
+str2 [{"origin":"string","code":"too_big","maximum":3,"inclusive":true,"path":[],"message":"Too big: expected string to have <=3 characters"}]
+  pretty: "✖ Too big: expected string to have <=3 characters"
+strtype [{"expected":"string","code":"invalid_type","path":[],"message":"Invalid input: expected string, received number"}]
+  pretty: "✖ Invalid input: expected string, received number"
+strnil [{"expected":"string","code":"invalid_type","path":[],"message":"Invalid input: expected string, received undefined"}]
+  pretty: "✖ Invalid input: expected string, received undefined"
+num [{"expected":"int","format":"safeint","code":"invalid_type","path":[],"message":"Invalid input: expected int, received number"}]
+  pretty: "✖ Invalid input: expected int, received number"
+pos [{"origin":"number","code":"too_small","minimum":0,"inclusive":false,"path":[],"message":"Too small: expected number to be >0"}]
+  pretty: "✖ Too small: expected number to be >0"
+enum [{"code":"invalid_value","values":["a","b"],"path":[],"message":"Invalid option: expected one of \"a\"|\"b\""}]
+  pretty: "✖ Invalid option: expected one of \"a\"|\"b\""
+lit [{"code":"invalid_value","values":["x"],"path":[],"message":"Invalid input: expected \"x\""}]
+  pretty: "✖ Invalid input: expected \"x\""
+bool [{"expected":"boolean","code":"invalid_type","path":[],"message":"Invalid input: expected boolean, received string"}]
+  pretty: "✖ Invalid input: expected boolean, received string"
+arr [{"expected":"string","code":"invalid_type","path":[1],"message":"Invalid input: expected string, received number"}]
+  pretty: "✖ Invalid input: expected string, received number\n  → at [1]"
+arrtype [{"expected":"array","code":"invalid_type","path":[],"message":"Invalid input: expected array, received string"}]
+  pretty: "✖ Invalid input: expected array, received string"
+regex [{"origin":"string","code":"invalid_format","format":"regex","pattern":"/^\\d+$/","path":[],"message":"Invalid string: must match pattern /^\\d+$/"}]
+  pretty: "✖ Invalid string: must match pattern /^\\d+$/"
+url [{"code":"invalid_format","format":"url","path":[],"message":"Invalid URL"}]
+  pretty: "✖ Invalid URL"
+url2 [{"code":"invalid_format","format":"url","note":"Invalid protocol","pattern":"^https$","path":[],"message":"Invalid URL"}]
+  pretty: "✖ Invalid URL"
+b64 [{"code":"invalid_format","format":"base64","path":[],"message":"Invalid base64-encoded string"}]
+  pretty: "✖ Invalid base64-encoded string"
+obj {"a":"x","c":true,"d":null}
+objbad [{"expected":"string","code":"invalid_type","path":["a"],"message":"Invalid input: expected string, received undefined"},{"expected":"number","code":"invalid_type","path":["n","x",1],"message":"Invalid input: expected number, received string"}]
+  pretty: "✖ Invalid input: expected string, received undefined\n  → at a\n✖ Invalid input: expected number, received string\n  → at n.x[1]"
+objtype [{"expected":"object","code":"invalid_type","path":[],"message":"Invalid input: expected object, received array"}]
+  pretty: "✖ Invalid input: expected object, received array"
+trim [{"origin":"string","code":"too_small","minimum":1,"inclusive":true,"path":[],"message":"Too small: expected string to have >=1 characters"}]
+  pretty: "✖ Too small: expected string to have >=1 characters"
+trim2 "a"
+catch "dflt"
+refine [{"code":"custom","path":[],"message":"a must be > 1"}]
+  pretty: "✖ a must be > 1"
+refine2 [{"code":"custom","path":[],"message":"Invalid input"}]
+  pretty: "✖ Invalid input"
+du [{"expected":"number","code":"invalid_type","path":["x"],"message":"Invalid input: expected number, received string"}]
+  pretty: "✖ Invalid input: expected number, received string\n  → at x"
+du2 [{"code":"invalid_union","errors":[],"note":"No matching discriminator","discriminator":"kind","options":["a","b"],"path":["kind"],"message":"Invalid discriminator value. Expected 'a' | 'b'"}]
+  pretty: "✖ Invalid discriminator value. Expected 'a' | 'b'\n  → at kind"
+du3 {"kind":"b"}
+rec [{"code":"invalid_key","origin":"record","issues":[{"origin":"string","code":"too_big","maximum":2,"inclusive":true,"path":[],"message":"Too big: expected string to have <=2 characters"}],"path":["abc"],"message":"Invalid key in record"},{"expected":"number","code":"invalid_type","path":["d"],"message":"Invalid input: expected number, received string"}]
+  pretty: "✖ Invalid key in record\n  → at abc\n✖ Invalid input: expected number, received string\n  → at d"
+extend [{"expected":"number","code":"invalid_type","path":["b"],"message":"Invalid input: expected number, received undefined"}]
+  pretty: "✖ Invalid input: expected number, received undefined\n  → at b"
+partial [{"expected":"number","code":"invalid_type","path":["b"],"message":"Invalid input: expected number, received undefined"}]
+  pretty: "✖ Invalid input: expected number, received undefined\n  → at b"
+omit {"b":1}
+strmsg [{"origin":"string","code":"too_small","minimum":5,"inclusive":true,"path":[],"message":"too short!"}]
+  pretty: "✖ too short!"
+multi [{"origin":"string","code":"too_small","minimum":2,"inclusive":true,"path":["a"],"message":"Too small: expected string to have >=2 characters"},{"origin":"string","code":"too_big","maximum":1,"inclusive":true,"path":["b"],"message":"Too big: expected string to have <=1 characters"}]
+  pretty: "✖ Too small: expected string to have >=2 characters\n  → at a\n✖ Too big: expected string to have <=1 characters\n  → at b"
+parse threw true "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]"
+{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"a":{"type":"string","minLength":1,"maxLength":5,"description":"A"},"b":{"default":false,"type":"boolean"},"c":{"type":"string","enum":["x","y"]},"d":{"maxItems":3,"type":"array","items":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}},"e":{"type":["string","null"]},"f":{"type":"string","const":"k"},"g":{"type":"object","propertyNames":{"type":"string"},"additionalProperties":{"type":"number"}}},"required":["a","d","e","f","g"]}
+{"$schema":"https://json-schema.org/draft/2020-12/schema","oneOf":[{"type":"object","properties":{"kind":{"type":"string","const":"a"},"x":{"type":"number"}},"required":["kind","x"]},{"type":"object","properties":{"kind":{"type":"string","const":"b"}},"required":["kind"]}]}
+arrmin ["Too small: expected array to have >=2 items @[]"]
+arrmax ["Too big: expected array to have <=1 items @[]"]
+nmin ["Too small: expected number to be >=2 @[]"]
+nmax ["Too big: expected number to be <=2 @[]"]
+nonneg ["Too small: expected number to be >=0 @[]"]
+nan ["Invalid input: expected number, received NaN @[]"]
+inf ["Invalid input: expected number, received Infinity @[]"]
+intbig ["Too big: expected int to be <=9007199254740991 @[]"]
+len ["Too small: expected string to have exactly 3 characters @[]"]
+len2 ["Too big: expected string to have exactly 3 characters @[]"]
+both ["Too small: expected string to have >=5 characters @[]","Invalid string: must match pattern /x/ @[]"]
+typeThenChecks ["Invalid input: expected string, received number @[]"]
+refineSkip ["Invalid input: expected number, received string @[\"a\"]"]
+refineMulti ["Too small: expected string to have >=2 characters @[]","r @[]"]
+enumDefault "a"
+defaultParsed "x"
+optNested {}
+arrOfObj ["Invalid input: expected string, received number @[0,\"k\"]","Invalid input: expected string, received undefined @[1,\"k\"]"]
+deepPath ["Invalid input: expected number, received string @[\"a b\",0,\"c.d\"]"]
+unionFallback ["Invalid input @[]"]
+catchFn 7
+transform "abc"
+email ["Invalid email address @[]"]
+email2 "a@b.co"
+missingNullable [{"expected":"number","code":"invalid_type","path":["e"],"message":"Invalid input: expected number, received undefined"}]
+  pretty: "✖ Invalid input: expected number, received undefined\n  → at e"
+nullNullable {"e":null,"d":"d"}
+nullOptional [{"expected":"string","code":"invalid_type","path":["o"],"message":"Invalid input: expected string, received null"}]
+  pretty: "✖ Invalid input: expected string, received null\n  → at o"
+nullDefault [{"expected":"string","code":"invalid_type","path":["d"],"message":"Invalid input: expected string, received null"}]
+  pretty: "✖ Invalid input: expected string, received null\n  → at d"

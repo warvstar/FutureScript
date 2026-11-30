@@ -113,6 +113,12 @@ test "emit: regex literals, and assignments in conditions" {
   expect t.has("var _t2 = i < 3; if _t2 \{ m = f(); _t2 = js.truthy(m) \}; if !_t2 \{ break \} i += 1 \}")
 }
 
+test "emit: npm packages done by shims (zod)" {
+  var s = fut("import \{ z \} from 'zod';\nconst S = z.object(\{ n: z.int().catch(0), t: z.string().trim() \});\nconst u: any = S;\nconsole.log(u.trim(), S.shape.t.trim());")
+  expect s.has("import \"./_shims/zod.fut\" as zod") && s.has("zod.object(\{n: zod.int_().catch_(0), t: zod.string().trim()\})")
+  expect s.has("(isa(u, zod.Schema) ? u.trim() : js.trim(u))")
+}
+
 test "emit: errors for what isn't supported" {
   expect err("function f() \{ return this.x; \}").has("[ts-this]")
   expect err("let a = 1; let b = a++ + 1;").has("[ts-update]")

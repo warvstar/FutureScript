@@ -1012,7 +1012,7 @@ def runner_ts(exe):
         return True, ""
     t = subprocess.run([*runner(exe), "test", str(ROOT / "tools" / "ts" / "ts_test.fut")], capture_output=True, text=True, timeout=120)
     d = subprocess.run([*runner(exe), str(ROOT / "tools" / "ts" / "diff.fut"), str(ROOT / "tools" / "ts" / "tests" / "run")],
-                       capture_output=True, text=True, timeout=300)
+                       capture_output=True, text=True, timeout=300, env={**os.environ, "FUT_TS": str(ROOT / "tools" / "ts")})
     bad = [r.stdout + r.stderr for r in (t, d) if r.returncode]
     return not bad, "\n  ".join(bad)
 

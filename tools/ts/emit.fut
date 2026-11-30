@@ -29,7 +29,12 @@ fn plainTruth(t: map): bool ! {
 }
 
 // Words fut reserves, and its builtins: a TS name that is one gets a _ after it.
-var futWords = {"fn": true, "nil": true, "self": true, "extern": true, "js": true, "main": true, "reload": true}
+// fut's words that can't name a field or method (after a dot either), and those that also can't name a global.
+var reserved = {"if": true, "else": true, "while": true, "for": true, "in": true, "return": true, "throw": true, "try": true,
+  "catch": true, "break": true, "continue": true, "var": true, "fn": true, "class": true, "import": true, "true": true,
+  "false": true, "nil": true, "self": true, "super": true, "extern": true, "yield": true}
+var futWords = {"fn": true, "nil": true, "self": true, "extern": true, "js": true, "main": true, "reload": true, "catch": true,
+  "try": true, "yield": true, "super": true, "class": true, "import": true, "in": true}
 var builtins = {"args": true, "arity": true, "channel": true, "char": true, "circle": true, "clear": true, "clock": true,
   "cores": true, "env": true, "exec": true, "execAll": true, "fetch": true, "fetchAll": true, "fiber": true, "floor": true,
   "json": true, "key": true, "len": true, "listDir": true, "mousedown": true, "mousex": true, "mousey": true,
@@ -51,7 +56,7 @@ fn fieldName(n: str): str ! {
   var s = n
   if s[0] == "#" { s = "priv_" + s.slice(1, s.len()) }
   if s.has("$") { s = strings.replace(s, "$", "_S") }
-  if s == "fn" || s == "nil" || s == "self" || s == "extern" { s = s + "_" }
+  if reserved.has(s) { s = s + "_" }
   return s
 }
 
@@ -312,6 +317,7 @@ class Resolver {
 pub class Project {
   var modules: map = {}   // path (no extension) -> Module info
   var classes: map = {}   // class name -> its declaration (a later one with the same name wins)
+  var shims: map = {}     // packages imported, done by tools/ts/shims/<name>.fut (copied to out/_shims)
   fn init() {}
 }
 
@@ -320,6 +326,7 @@ pub class Module {
   var tree: any = nil
   var exports: map = {}    // exported name -> its local name, or {from, name} (export {name} from "from")
   var stars: list = []     // export * from these
+  var values: map = {}     // names declared as values (a const and a type can share a name)
   var defaultName: any = nil
   var types: map = {}      // interface/alias name -> its TS type node
   fn init(path: str, tree: map) { self.path = path self.tree = tree }
@@ -334,6 +341,7 @@ pub fn index(proj: Project, path: str, tree: map): Module {
     if s.k == "Export" { s = s.d exported = true }
     if s.k == "Declare" { continue }
     if s.k == "ClassDecl" { proj.classes[s.name] = s s.module = path }
+    if s.k == "Var" || s.k == "FnDecl" || s.k == "ClassDecl" || s.k == "Enum" { for n in declNames(s) { m.values[n] = true } }
     if s.k == "Interface" { m.types[s.name] = s.body }
     if s.k == "TypeAlias" { m.types[s.name] = s.type }
     if exported {
@@ -385,7 +393,7 @@ pub fn origin(proj: Project, m: Module, name: str, depth: num): any {
     if p == nil { return nil }
     var t = proj.modules[p]
     if e.name == "default" { return t.defaultName == nil ? nil : {path: p, name: t.defaultName} }
-    if t.types.has(e.name) && !t.exports.has(e.name) { return {path: p, name: e.name} }
+    if t.types.has(e.name) && !t.values.has(e.name) { return {path: p, name: e.name} }
     return origin(proj, t, e.name, depth + 1)
   }
   for f in m.stars {
@@ -436,6 +444,7 @@ pub class Emitter {
   var importLines: list = []
   var typesInScope: map = {}
   var warnings: list = []
+  var shimAliases: map = {}  // shim package -> its import alias here
   var pre: any = nil       // while a condition is lowered: statements its assignments become (nil: none allowed)
   fn init(proj: Project, mod: Module, file: str) {
     self.proj = proj
@@ -500,6 +509,10 @@ pub class Emitter {
     return self.out.join("")
   }
   fn modulePath(from: str, line: num): any {
+    if shims.has(from) {
+      self.proj.shims[from] = true
+      return {fut: true, rel: relPath(self.mod.path, "_shims/" + from), shim: from}
+    }
     if !(from.slice(0, 2) == "./" || from.slice(0, 3) == "../") { self.fail(line, "only relative imports are supported (\"{from}\" is a package)", "ts-import") }
     var p = from
     for ext in [".ts", ".tsx", ".js", ".mjs"] { if strings.endsWith(p, ext) { p = p.slice(0, p.len() - ext.len()) } }
@@ -550,18 +563,20 @@ pub class Emitter {
       self.imports[st.def] = a + "." + futName(target.defaultName)
     }
     var lines = [line]
+    if m.has("shim") { self.shimAliases[m.shim] = a }
     for sp in st.specs {
       if sp.typeOnly { continue }
       var name = sp.imported
       var via = a
+      if m.has("shim") && listHas(shims[m.shim].names, name) { self.imports[sp.local] = a continue }
       if !m.fut {
         var target = self.proj.modules[m.path]
         if target.types.has(name) && !target.exports.has(name) { continue }
-        if target.types.has(name) { self.typesInScope[sp.local] = target.types[name] continue }
+        if target.types.has(name) && !target.values.has(name) { self.typesInScope[sp.local] = target.types[name] continue }
         var o = origin(self.proj, target, name, 0)
         if o == nil { self.fail(sp.line, "{st.from} doesn't export {name}", "ts-import") }
         var om = self.proj.modules[o.path]
-        if om.types.has(o.name) { self.typesInScope[sp.local] = om.types[o.name] continue }
+        if om.types.has(o.name) { self.typesInScope[sp.local] = om.types[o.name] if !om.values.has(o.name) { continue } }
         name = o.name
         if o.path != m.path {
           // re-exported: import it from where it's declared
@@ -1834,9 +1849,24 @@ pub class Emitter {
   fn member(recv: str, name: str): str {
     return validKey(name) ? recv + "." + fieldName(name) : recv + "[" + quote(name) + "]"
   }
+  // The alias when e is an imported module's namespace (import * as m, or a shim's z), else nil.
+  fn namespace(e: map): any {
+    if e.k != "Ident" || e.has("ref") || !self.imports.has(e.name) { return nil }
+    var a = self.imports[e.name]
+    return a.find(".") < 0 ? a : nil
+  }
+  // Which shim's module e names, or nil.
+  fn shimOf(e: map): any {
+    var a = self.namespace(e)
+    if a == nil { return nil }
+    for k in self.shimAliases.keys() { if self.shimAliases[k] == a { return k } }
+    return nil
+  }
   fn memberRead(e: map): str {
     var name = e.name
     var o = e.e
+    var ns = self.namespace(o)
+    if ns != nil { return ns + "." + futName(name) }
     if o.k == "Ident" && !o.has("ref") && !self.imports.has(o.name) {
       var g = self.globalMember(o.name, name, e.line)
       if g != nil { return g }
@@ -1909,8 +1939,12 @@ pub class Emitter {
         var g = self.globalCall(o.name, c.name, e.args, e.line)
         if g != nil { return g }
       }
+      var ns = self.namespace(o)
+      if ns != nil { return ns + "." + futName(c.name) + "(" + self.args(e.args) + ")" }
       if o.k == "Ident" && o.has("ref") && o.ref.kind == "class" { return o.ref.name + "_" + c.name + "(" + self.args(e.args) + ")" }
       if o.k == "Ident" && self.importedClass(o.name) { return self.imports[o.name] + "_" + c.name + "(" + self.args(e.args) + ")" }
+      // x.length(n) is a method (a str's or list's length isn't called)
+      if c.name == "length" { return self.expr(o) + ".length(" + self.args(e.args) + ")" }
       if o.k == "Member" && o.e.k == "Ident" && self.imports.has(o.e.name) && self.isImportedClass(o) { return self.expr(o) + "_" + c.name + "(" + self.args(e.args) + ")" }
       var m = self.methodCall(c, e.args, e.line)
       if m != nil { return m }
@@ -1957,7 +1991,17 @@ pub class Emitter {
     }
     if t.t == "any" && (strMethods.has(name) || listMethods.has(name)) && !self.userMethod(name) {
       var fname = listMethods.has(name) ? listMethods[name] : strMethods[name]
-      return "js." + fname + "(" + recv + withArgs + ")"
+      var call = "js." + fname + "(" + recv + withArgs + ")"
+      for k in self.shimAliases.keys() {
+        if listHas(shims[k].shared, name) {
+          // a shim's object or a str: which, at run time
+          var cls = self.shimAliases[k] + "." + shims[k].cls
+          if simpleText(recv) { return "(isa(" + recv + ", " + cls + ") ? " + recv + "." + fieldName(name) + "(" + a + ") : " + call + ")" }
+          var tv = self.temp()
+          return "fn() \{ var " + tv + " = " + recv + " return isa(" + tv + ", " + cls + ") ? " + tv + "." + fieldName(name) + "(" + a + ") : js." + fname + "(" + tv + withArgs + ") \}()"
+        }
+      }
+      return call
     }
     if name == "hasOwnProperty" { return "js.has(" + recv + withArgs + ")" }
     return nil
@@ -2159,6 +2203,8 @@ pub class Emitter {
         if o.name == "String" { return STR }
         if o.name == "Date" || o.name == "performance" { return NUM }
       }
+      var sh = self.shimOf(o)
+      if sh != nil { return {t: "inst", name: shims[sh].cls, shim: sh} }
       if o.k == "Ident" && o.has("ref") && o.ref.kind == "class" { return self.staticResult(o.name, name) }
       if o.k == "Super" && self.cls != nil && self.parentOf(self.cls) != nil { return self.methodResult(self.parentOf(self.cls).name, name) }
       if name == "toFixed" { return STR }
@@ -2181,6 +2227,7 @@ pub class Emitter {
         if name == "find" || name == "findLast" || name == "pop" || name == "shift" || name == "at" { return t.has("el") ? optional(t.el) : ANY }
         return ANY
       }
+      if t.t == "inst" && t.has("shim") { return listHas(shims[t.shim].results, name) ? ANY : t }
       if t.t == "inst" { return self.methodResult(t.name, name) }
     }
     return ANY
@@ -2384,6 +2431,10 @@ fn deepestOptional(e: map): any {
   }
   return found
 }
+fn listHas(l: list, x: any): bool ! {
+  for y in l { if y == x { return true } }
+  return false
+}
 // Does n assign (outside the functions in it)?
 fn hasAssign(n: any): bool {
   var found = [false]
@@ -2485,6 +2536,11 @@ var mathFns = {"floor": "floor", "sqrt": "sqrt", "abs": "js.abs", "ceil": "js.ce
   "sign": "js.sign", "max": "js.max", "min": "js.min", "pow": "js.pow", "sin": "js.sin", "cos": "js.cos", "tan": "js.tan",
   "asin": "js.asin", "acos": "js.acos", "atan": "js.atan", "atan2": "js.atan2", "exp": "js.exp", "log": "js.log_",
   "log2": "js.log2", "log10": "js.log10", "cbrt": "js.cbrt", "hypot": "js.hypot"}
+// npm packages done in fut (tools/ts/shims/<name>.fut): the import names that mean the module itself, the class its
+// builders make (a call on the namespace gives one; its methods give one back except those listed), and its
+// methods that share a name with a str or list method (on an untyped value: whichever it is, at run time).
+var shims = {"zod": {names: ["z"], cls: "Schema", results: ["parse", "safeParse", "parseAsync", "safeParseAsync", "meta", "isOptional", "isNullable", "unwrap"],
+  shared: ["trim", "toLowerCase", "toUpperCase", "includes", "startsWith", "endsWith"]}}
 var strMethods = {"charAt": "charAt", "charCodeAt": "charCodeAt", "codePointAt": "codePointAt", "indexOf": "indexOf",
   "lastIndexOf": "lastIndexOf", "includes": "includes", "startsWith": "startsWith", "endsWith": "endsWith", "slice": "slice",
   "substring": "substring", "substr": "substr", "toUpperCase": "toUpperCase", "toLowerCase": "toLowerCase", "trim": "trim",
