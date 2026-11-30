@@ -236,6 +236,29 @@ WGSL pipeline drew into, are read back after it (a WGSL draw into the frame isn'
 CPU's model, the same on every machine: what a particular GPU does with them (its subgroup size, its caches) is the
 GPU's timestamps' and counters' to say.
 
+## The GPU's own times
+
+Where the device has `timestamp-query`, `fut --profile` times each GPU pass. Natively (Dawn) a dispatch or a draw is a
+pass of its own, so each is timed as it runs, nothing changed but the timestamps written, and Dawn is told not to
+round them. Each pipeline gets a `{"type":"gpuPass"}` record: its `name` (its gpu fn's, `vs/fs` for a render
+pipeline's two, or the `label` given to `g.compute` / `g.render`), `passes`, their `ms`, `meanUs` and `maxUs`;
+`{"type":"gpuFrames"}` gives the GPU time of fut's frames (`n`, and `us`: p50, p95, max), and `{"type":"gpuDevice"}`
+what the device can time. Each frame counts `gpu.passes` and `gpu.passUs`, in the frame the times come back in (a
+frame or two after the passes: they are read without waiting).
+
+```
+{"type":"gpuDevice","name":"Apple M2 Max","timestamps":"per pass","quantized":false,"metalCounterSets":["timestamp"],"metalSampleAt":["stage"]}
+{"type":"gpuPass","name":"twice","passes":20,"ms":2.2343,"meanUs":111.71,"maxUs":118.25}
+```
+
+On Apple's GPUs Dawn takes these from Metal's counter sample buffers at pass boundaries; `metalCounterSets` and
+`metalSampleAt` say what else the device has (Apple's GPUs: timestamps, at stage boundaries only, so a vertex
+stage's time apart from its fragments' would need Metal encoding of fut's own, not Dawn's). Apple's GPUs are
+tile-based: a pass's vertex and fragment work overlap other passes', so the passes' times needn't add up to the
+frame's. In the browser (gpu.js) the passes are counted (`gpu.passes`, `gpu.passUs`) but not by pipeline, since a
+frame's draws go as one pass, and the browser rounds the times (Chrome to 100 µs, unless its developer features are
+on), so a short pass may count 0. Without `timestamp-query` there are no GPU times; the frames' CPU times remain.
+
 ## Starting warm
 
 A function goes to tier 2 (the optimizing compiler) after 1000 calls (`FUT_HOT`), and until then runs as tier 1

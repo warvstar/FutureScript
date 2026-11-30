@@ -1,4 +1,4 @@
-// The public interface of package gpu 0.10.0 (gpu.fut), written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of package gpu 0.11.0 (gpu.fut), written by `fut api`. `fut test` fails while it is out of date.
 
 pub class Buffer {
   var bytes = 0
@@ -68,7 +68,8 @@ pub class Gpu {
   fn blank(): Texture
   // {shader: wgsl, entry: "main", bind: [buffers, in binding order], size: its @workgroup_size (64)}; or entry: a
   // gpu compute fn, whose WGSL comes along (after shader's, if given) and whose workgroup is its own, and groups: a
-  // g.group for each group it takes, in order, and consts: its const parameters' values ({name: value}, wgslFor's)
+  // g.group for each group it takes, in order, and consts: its const parameters' values ({name: value}, wgslFor's);
+  // label: its name in fut --profile's pass times (a gpu fn's own name otherwise, else nothing)
   fn compute(o: map): Pipeline
   // run a compute pipeline's workgroups: [x, y, z] (each up to 65535)
   fn dispatch(p: Pipeline, workgroups: list)

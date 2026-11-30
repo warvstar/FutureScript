@@ -43,6 +43,7 @@ extern gpu fn fg_writeAt(long, long, long, ptr, long)
 extern gpu fn fg_copy(long, long, long, long, long, long)
 extern gpu fn fg_read(long, long, ptr, long): long
 extern gpu fn fg_site(long, long, str)
+extern gpu fn fg_label(long, long, str)
 extern gpu fn fg_shader(long, str): long
 extern gpu fn fg_compute(long, long, str, str): long
 extern gpu fn fg_render(long, long, str, str, str, int, str): long
@@ -732,7 +733,8 @@ pub class Gpu {
   fn uniformOf(data: f32s | u32s | i32s | u8s): Uniform { return Uniform(self, data, 4) }
   // {shader: wgsl, entry: "main", bind: [buffers, in binding order], size: its @workgroup_size (64)}; or entry: a
   // gpu compute fn, whose WGSL comes along (after shader's, if given) and whose workgroup is its own, and groups: a
-  // g.group for each group it takes, in order, and consts: its const parameters' values ({name: value}, wgslFor's)
+  // g.group for each group it takes, in order, and consts: its const parameters' values ({name: value}, wgslFor's);
+  // label: its name in fut --profile's pass times (a gpu fn's own name otherwise, else nothing)
   fn compute(o: map): Pipeline {
     var p = Pipeline()
     p.g = self
@@ -762,6 +764,8 @@ pub class Gpu {
     p.bind = bindings(self, p.h, o.bind)
     p.bound = o.bind
     if info != nil { p.cpu = {entry: o.entry, consts: o.consts} }
+    var label = o.label || (info == nil ? nil : info.name)  // (the profile's pass times: its gpu fn's name)
+    if label != nil { fg_label(self.h, p.h, label) }
     return p
   }
   // {shader: wgsl, vertex: "vs", fragment: "fs", layout: its vertices' Layout (nil: no vertex buffer),
@@ -786,6 +790,7 @@ pub class Gpu {
     var layouts = ""
     var lines = nil
     var both = nil
+    var label = o.label  // its gpu fns' names, for the profile's pass times
     if typeOf(o.vertex) == "function" || typeOf(o.fragment) == "function" {
       isFn(o.vertex, "vertex", "render pipeline: vertex")
       isFn(o.fragment, "fragment", "render pipeline: fragment")
@@ -821,12 +826,14 @@ pub class Gpu {
         frameAttrs += "depth24plus"
       }
       p.cpu = {vertex: o.vertex, fragment: o.fragment, consts: o.consts, depth: o.depth == true, blend: o.blend == true, draw: top}
+      label = o.label || "{v.name}/{f.name}"
     }
     var first = both == nil ? "" : enables(self, both, "render pipeline", false)  // (before everything)
     var shader = shaderAt(self, first + src, first + (before || ""), lines)
     var flags = tops[top] + (o.depth == true ? 8 : 0) + (o.blend == true ? 16 : 0)
     p.made = [shader, vs, fs, attrs, flags, layouts, o.bind]
     p.h = check(fg_render(self.h, shader, vs, fs, frameAttrs || attrs, flags, layouts), "gpu render pipeline")
+    if label != nil { fg_label(self.h, p.h, label) }
     p.bind = bindings(self, p.h, o.bind)
     return p
   }
@@ -1059,7 +1066,7 @@ class Kernel {
   if (id.x < arrayLength(&data)) \{ data[id.x] = {info.entry}(data[id.x]{call}); }
 }
 "
-      self.p = g.compute({shader: wgsl, bind: []})
+      self.p = g.compute({shader: wgsl, bind: [], label: info.name})
     } else {
       wgsl += "struct Out \{ @builtin(position) pos: vec4f, @location(0) uv: vec2f }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> Out \{
@@ -1071,7 +1078,7 @@ class Kernel {
 }
 @fragment fn fs(o: Out) -> @location(0) vec4f \{ return {info.entry}(o.uv{call}); }
 "
-      self.p = g.render({shader: wgsl, bind: self.u == nil ? [] : [self.u]})
+      self.p = g.render({shader: wgsl, bind: self.u == nil ? [] : [self.u], label: info.name})
     }
   }
   fn setArgs(args: list, first: num) {

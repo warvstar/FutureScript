@@ -218,6 +218,7 @@ export async function createFut(opts) {
     let id = counterIds.get(name);
     if (id === undefined) counterIds.set(name, (id = withStr(name, (p) => ex.fut_profile_counter(p))));
     if (id >= 0) ex.fut_profile_add(id, BigInt(n));
+    return id >= 0;  // (whether fut is profiling)
   }
   Error.stackTraceLimit = 64;
 

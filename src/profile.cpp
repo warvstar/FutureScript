@@ -351,6 +351,7 @@ void profileAdd(int id, int64_t n) {
 // for libraries outside fut (std/gpu's futgpu.cpp finds them with dlsym; gpu.js through fut.js)
 PROFILE_EXPORT(fut_profile_counter) int fut_profile_counter(const char* name) { return profileCounter(name); }
 PROFILE_EXPORT(fut_profile_add) void fut_profile_add(int id, int64_t n) { profileAdd(id, n); }
+PROFILE_EXPORT(fut_profile_frame) uint32_t fut_profile_frame() { return frameNow.load(std::memory_order_relaxed); }  // (the frame under way)
 PROFILE_EXPORT(fut_profile_event) void fut_profile_event(const char* kind, const char* name, double us) { profileEvent(kind, name, us); }
 static std::string countersJson() {  // the counters' totals
   std::string o;

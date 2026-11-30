@@ -1962,10 +1962,39 @@ def runner_profile_gpu(exe):
     out = d / "g.prof"
     r = subprocess.run([str(exe), "--profile", str(out), "--pass", "wall", str(d / "g.fut")], capture_output=True, text=True, timeout=120)
     recs = [json.loads(l) for l in out.read_text().splitlines()] if out.exists() else []
-    frames = [{k: v for k, v in x.get("counters", {}).items() if k.startswith("gpu.") and not k.endswith("Us")} for x in recs if x.get("type") == "frame"]
+    frames = [{k: v for k, v in x.get("counters", {}).items() if k.startswith("gpu.") and not k.endswith("Us") and k != "gpu.passes"} for x in recs if x.get("type") == "frame"]
     want = {"gpu.uploads": 2, "gpu.uploadBytes": 4004, "gpu.readbacks": 1, "gpu.readBytes": 4000, "gpu.dispatches": 1, "gpu.submits": 2, "gpu.buffers": 1, "gpu.buffersRead": 1}
     ok = r.returncode == 0 and len(frames) == 3 and frames[1] == want and frames[2] == want and recs[0].get("counters", {}).get("gpu.readbacks") == 3
     return ok, f"{r.stdout}{r.stderr}\n  {out.read_text() if out.exists() else ''}"
+
+
+GPU_PASSES_SRC = """import "std/gpu"
+var g = gpu.open({headless: true, width: 64, height: 64})
+gpu fn twice(x: num): num { var s = x  for i in 0..200 { s = s * 1.0001 + 0.5 } return s }
+var xs = f32s(1 << 16)
+for f in 0..20 { g.map(twice, xs, [])  frameMark() }
+print(xs[3])
+"""
+
+
+def runner_profile_gpupasses(exe):
+    """fut --profile with std/gpu, where the device has timestamp-query: each pass's GPU time, by its gpu fn's name,
+    and each frame's; the device's Metal counter sets."""
+    if exe.suffix == ".wasm" or not (ROOT / "build" / "libfutgpu.dylib").exists():
+        return True, ""  # (natively, with the GPU library: python3 build.py gpu)
+    d = ROOT / "build" / "profile" / ("profile_gpupasses" + exe.suffix)
+    tree(d, {"p.fut": GPU_PASSES_SRC})
+    out = d / "p.prof"
+    r = subprocess.run([str(exe), "--profile", str(out), str(d / "p.fut")], capture_output=True, text=True, timeout=120)
+    recs = [json.loads(l) for l in out.read_text().splitlines()] if out.exists() else []
+    dev = next((x for x in recs if x.get("type") == "gpuDevice"), None)
+    if r.returncode == 0 and dev is None:
+        return True, ""  # (no timestamp-query on this device)
+    pas = next((x for x in recs if x.get("type") == "gpuPass"), {})
+    fr = next((x for x in recs if x.get("type") == "gpuFrames"), {})
+    ok = (r.returncode == 0 and dev.get("quantized") is False and pas.get("name") == "twice" and pas.get("passes") == 20
+          and pas.get("ms", 0) > 0 and fr.get("n") == 20)
+    return ok, f"{r.stdout}{r.stderr}\n  {dev}\n  {pas}\n  {fr}"
 
 
 MAP_GPU_SRC = """import "std/math"
@@ -2262,7 +2291,7 @@ def runner_profile_passes(exe):
     the same state (the header's fingerprint), which unreplayed runs of a random program don't."""
     if exe.suffix == ".wasm":
         return True, ""  # (natively: a run per pass is a process per pass)
-    d = ROOT / "build" / "profile" / ("profile_passes" + exe.suffix)
+    d = ROOT / "build" / "profile" / ("profile_gpupasses" + exe.suffix)
     tree(d, {"p.fut": PASSES_SRC})
     src, log, out = d / "p.fut", d / "p.log", d / "p.prof"
     rec = subprocess.run([str(exe), "--record", str(log), str(src)], capture_output=True, text=True, timeout=60)
@@ -2332,6 +2361,7 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut --evidence f: f in f64 and f32 on a replay, and where the runs part", runner_profile_evidence),
                 ("fut --warm run.prof: what the profiled run took to tier 2 starts nearly hot", runner_profile_warm),
                 ("fut profile diff and import, FUT_PERF_MAP, --keep-if-slower", runner_profile_tools),
+                ("fut --profile with std/gpu: each pass's GPU time (timestamp-query), by gpu fn", runner_profile_gpupasses),
                 ("fut --ablate f and --causal f: what f costs, and what speeding it up would give", runner_profile_whatif),
                 ("fut --profile: a slow frame's hitch record names its collections; isolates' sends counted", runner_profile_hitch),
                 ("fut map --gpu: could each function be a gpu fn, how exact, how hot", runner_map_gpu),

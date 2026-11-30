@@ -17,7 +17,7 @@
 // browser's preferred one, a plain 8-bit (not sRGB) format as natively, so shaders' colors look the same.
 export const fut = {};  // filled in by the host (fut.js / browser.js): {memory: WebAssembly.Memory, screen}
 
-const VERTEX = 32, INDEX = 16, UNIFORM = 64, STORAGE = 128, INDIRECT = 256, COPY_SRC = 4, COPY_DST = 8, MAP_READ = 1;  // GPUBufferUsage
+const VERTEX = 32, INDEX = 16, UNIFORM = 64, STORAGE = 128, INDIRECT = 256, COPY_SRC = 4, COPY_DST = 8, MAP_READ = 1, QUERY_RESOLVE = 512;  // GPUBufferUsage
 const RENDER_ATTACHMENT = 16, TEX_COPY_SRC = 1, TEX_COPY_DST = 2, TEXTURE_BINDING = 4;  // GPUTextureUsage
 
 // ---- errors
@@ -128,6 +128,32 @@ function later(c, f, failed) {  // f, its error left for fg_error (failed(): wha
 // what fut --profile counts per frame (futgpu.cpp's counters, the same names), through fut.count when the host has it
 const tally = (name, n) => fut.count?.(name, n);
 function submit(c, enc) { tally("gpu.submits", 1), c.queue.submit([enc.finish()]); }
+// fut --profile, where the device has timestamp-query: each pass's GPU time, counted as gpu.passes and gpu.passUs in
+// the frame its times come back in (a frame or two late). The browser rounds them (Chrome: to 100 us, unless its
+// developer features are on), so a short pass may read 0; natively (futgpu.cpp) they are exact and per pipeline.
+const STAMPS = 256;
+function stampFor(c) {  // a pass's timestampWrites, or undefined
+  const s = c.stamps;
+  if (!s) return undefined;
+  if (s.n == STAMPS) stampsFlush(c);
+  const i = s.n++;
+  return { querySet: s.qs, beginningOfPassWriteIndex: 2 * i, endOfPassWriteIndex: 2 * i + 1 };
+}
+function stampsFlush(c) {  // the passes so far resolved, read back without waiting, then counted
+  const s = c.stamps;
+  if (!s?.n) return;
+  // (the query set and resolve buffer are used again at once: the queue resolves these before later passes write)
+  const n = s.n, read = s.free.pop() || c.dev.createBuffer({ size: STAMPS * 16, usage: MAP_READ | COPY_DST }), enc = c.dev.createCommandEncoder();
+  enc.resolveQuerySet(s.qs, 0, 2 * n, s.resolve, 0), enc.copyBufferToBuffer(s.resolve, 0, read, 0, n * 16);
+  c.queue.submit([enc.finish()]), (s.n = 0);
+  read.mapAsync(1, 0, n * 16).then(() => {
+    const t = new BigUint64Array(read.getMappedRange(0, n * 16));
+    let us = 0;
+    for (let i = 0; i < n; i++) if (t[2 * i + 1] >= t[2 * i]) us += Number(t[2 * i + 1] - t[2 * i]) / 1000;
+    tally("gpu.passes", n), tally("gpu.passUs", Math.round(us));
+    read.unmap(), s.free.push(read);
+  }, () => read.destroy());
+}
 async function mapRead(st) {  // (a readback: the CPU waits for the GPU's work so far)
   const t0 = performance.now();
   tally("gpu.readbacks", 1);
@@ -160,6 +186,7 @@ function pass(c, draws, load, t = null) {
   const p = enc.beginRenderPass({
     colorAttachments: (t ? t.colors : [c.view]).map((view, i) => ({ view, loadOp: load, storeOp: "store", clearValue: !t ? c.clear : t.uint[i] ? ZERO : t.clear })),
     depthStencilAttachment: { view: t ? t.depth : c.depthView, depthLoadOp: load, depthStoreOp: "store", depthClearValue: 1 },
+    timestampWrites: draws.length ? stampFor(c) : undefined,
   });
   for (const [pipe, binds, vbuf, count, o, imm, args, argsAt] of draws) {
     p.setPipeline(pipe);
@@ -225,12 +252,15 @@ async function openDevice(c) {
   const limits = {};  // all the adapter offers (big storage buffers for compute)
   for (const k in adapter.limits) if (typeof adapter.limits[k] == "number") limits[k] = adapter.limits[k];
   const requiredFeatures = ["shader-f16", "subgroups"].filter((f) => adapter.features.has(f));  // what gpu fns may use
+  if (adapter.features.has("timestamp-query") && fut.count?.("gpu.submits", 0)) requiredFeatures.push("timestamp-query");  // (fut --profile)
   let dev = await adapter.requestDevice({ requiredLimits: limits, requiredFeatures }).catch(() => null);
   if (!dev) dev = await adapter.requestDevice({ requiredFeatures }).catch(() => null);
   if (!dev) dev = await adapter.requestDevice().catch((e) => fail("could not open the GPU device: " + message(e)) && null);
   if (!dev) return false;
   c.dev = dev, c.queue = dev.queue;
   c.f16 = dev.features.has("shader-f16");
+  if (dev.features.has("timestamp-query"))
+    c.stamps = { qs: dev.createQuerySet({ type: "timestamp", count: 2 * STAMPS }), resolve: dev.createBuffer({ size: STAMPS * 16, usage: QUERY_RESOLVE | COPY_SRC }), n: 0, free: [] };
   if (dev.features.has("subgroups")) {
     const i = adapter.info ?? {};
     c.subgroups = [i.subgroupMinSize || 4, i.subgroupMaxSize || 128];
@@ -312,6 +342,7 @@ export async function fg_buffer(g, data, bytes, usage) {
 }
 
 export function fg_site(g, buf, site) {}  // buffer flow is profiled natively only
+export function fg_label(g, pipeline, name) {}  // (and pass times)
 export function fg_write(g, buf, data, bytes) {
   const c = ctx(g), b = c ? get(g, buf, BUFFER) : null;
   if (!b || bytes <= 0) return;
@@ -609,7 +640,7 @@ export function fg_dispatch(g, pipeline, binds, x, y, z) {
   flush(c);
   later(c, () => {
     if (p.immUniform) c.queue.writeBuffer(c.immBuf, 0, imm);
-    const enc = c.dev.createCommandEncoder(), pass = enc.beginComputePass();
+    const enc = c.dev.createCommandEncoder(), pass = enc.beginComputePass({ timestampWrites: stampFor(c) });
     pass.setPipeline(p.p);
     bs.forEach((b, i) => b && pass.setBindGroup(i, b));
     if (p.immUniform) pass.setBindGroup(p.immGroup, c.immBind, [0]);
@@ -727,6 +758,7 @@ export function fg_present(g) {
   if (!c) return;
   if (c.headless) clearFrame(c);
   else endFrame(c);
+  stampsFlush(c);
 }
 
 export async function fg_pixels(g, out) {
