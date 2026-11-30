@@ -172,6 +172,31 @@ function memoryImport(bytes) {
   return null;
 }
 
+// opts.run for a host that can't start processes (a page): fut in another instance of the same module, on this
+// thread. base: the options each child starts from (wasm, or a function giving it; read, std, importModule, ...); args as a child process's
+// ("test", --json, --filter text, --seed n; --threads n is one thread here). A child that never waits can't be
+// stopped from this thread, so its timeout only marks it.
+export function runInInstance(base) {
+  let n = 0;
+  return async (args, file, source, timeout) => {
+    const dec = new TextDecoder(), out = [], err = [], path = source != null ? `/tmp/fut-run-${++n}.fut` : file;
+    const read = (p) => (source != null && p == path ? new TextEncoder().encode(source) : base.read(p));
+    let seed = 0, code = 1, timedOut = false, ended, tid;
+    args = args.filter((a, i) => {
+      if (a == "--seed" || a == "--threads") return a == "--seed" && (seed = +args[i + 1]), false;
+      return !(i > 0 && (args[i - 1] == "--seed" || args[i - 1] == "--threads"));
+    });
+    const exited = new Promise((r) => (ended = r)), timer = new Promise((r) => (tid = setTimeout(() => r((timedOut = true), -1), timeout * 1000)));
+    try {
+      if (args.length && args[0] != "test") throw new Error(`run() with args ${JSON.stringify(args)}: a page runs a program, or its tests (args: ["test", ...])`);
+      const fut = await createFut({ ...base, wasm: await (typeof base.wasm == "function" ? base.wasm() : base.wasm), read, seed, verbose: false, pending: undefined, write: (fd, b) => (fd == 2 ? err : out).push(typeof b == "string" ? b : dec.decode(b)), exit: (c) => ended(c), problem: undefined, files: undefined, run: runInInstance(base) });
+      const fi = args.indexOf("--filter");
+      const ran = args[0] == "test" ? fut.test(path, args.includes("--json"), fi > 0 ? args[fi + 1] : "") : fut.run(path, false);
+      code = await Promise.race([ran, exited, timer]);
+    } catch (e) { err.push(`fut: ${e?.message ?? e}\n`); } finally { clearTimeout(tid); }
+    return { code, out: out.join(""), err: err.join(""), timedOut };
+  };
+}
 export async function createFut(opts) {
   const enc = new TextEncoder(), dec = new TextDecoder();
   // opts.split: the instance that compiles (its stderr, apart from [fut] lines, comes out with its patch)

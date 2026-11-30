@@ -49,7 +49,7 @@
 </main>
 <pre id="problem" hidden role="alert"></pre>
 <script type="module">
-import { createFut } from "/web/fut.js";
+import { createFut, runInInstance } from "/web/fut.js";
 const $ = (id) => document.getElementById(id);
 const out = $("out"), canvas = $("screen"), ctx = canvas.getContext("2d"), gpuCanvas = $("gpu");
 const params = new URLSearchParams(location.search), file = params.get("file");
@@ -132,7 +132,9 @@ if (threads) {
   fut = await startFut({ ...host, wasm, poolSize: +params.get("threads") || undefined, proxy: params.get("proxy") ?? undefined });
   $("mode").textContent = ` (threads: ${+params.get("threads") || navigator.hardwareConcurrency})`;
 } else {
-  const f = await createFut({ ...host, wasm: await (await fetch("/build/fut.wasm")).arrayBuffer(), read, importModule: (p, stamp) => import(p + "?v=" + stamp), stamp: (p) => stamps.get(p) ?? 0 });
+  const wasm = await (await fetch("/build/fut.wasm")).arrayBuffer(), importModule = (p, stamp) => import(p + "?v=" + stamp);
+  const run = runInInstance({ wasm, read, importModule, std: host.std });  // run(): fut in another instance
+  const f = await createFut({ ...host, wasm, read, importModule, stamp: (p) => stamps.get(p) ?? 0, run });
   fut = {
     run: f.run, line: f.line, type: f.type, test: (file) => f.test(file, false, ""),
     changed: (p) => (stamps.set(p, (stamps.get(p) ?? 0) + 1), f.changed()),
