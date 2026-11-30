@@ -587,6 +587,7 @@ struct ProfActivity {
   explicit ProfActivity(uint8_t what) : a(profileActivitySlot()) { if (a) old = *a, *a = what; }
   ~ProfActivity() { if (a) *a = old; }
 };
+void profileFrame();    // a frame ended (present(), frameMark()): the profile's per-frame series
 void profileThread();  // a thread that runs isolates: the sampler samples it (fut --profile --pass samples)
 // Code a server compiled (tools/wasm-reloc) names its tiers by the server's address: a client that has no such tier
 // (fut-run.wasm, or fut.wasm applying patches) tells its host (tierElsewhere, fut.js opts.hot), whose server compiles

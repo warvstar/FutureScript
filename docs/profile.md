@@ -31,6 +31,15 @@ an error a builtin catches (fut code's `catch` puts the count back where it was)
 
 A wasm host passes `profile: true` to `createFut` and reads `fut.profileReport()` when it wants the numbers.
 
+## frames
+
+`present()` ends a frame (a program that doesn't call it can call `frameMark()`). With frames, a profile also has
+`{"type":"frames"}`, the frame times' percentiles and their log2 histogram (`msLog2`: frames by lower bound in ms),
+then a `{"type":"frame","n","ms"}` record per frame; the counts pass adds each frame's exact `steps` and `allocs`.
+A function's record gets `callsPerFrame` (and `itersPerFrame`): how many frames called it 1, 2-3, 4-7, ... times,
+keyed by the lower bound. A total says how much; the distribution says whether it is the same every frame or a
+spike, and how big N gets, which is what deciding where code should run (the GPU, gangs of lanes) turns on.
+
 ## samples: where the time goes
 
 ```

@@ -29,6 +29,8 @@ struct Entry {
   bool open = false;
   int line, end;
   std::atomic<uint64_t> calls{0}, iters{0}, allocs{0};
+  uint64_t lastCalls = 0, lastIters = 0;  // at the last frame's end
+  uint32_t callsHist[48] = {}, itersHist[48] = {};  // frames by its calls (iterations) in them: [k] has 2^k..2^(k+1)-1
 };
 // Entries never move (code holds the address of an entry's iters) and are read without the lock while another
 // isolate compiles: chunks of 1024, made as needed, under a fixed table.
@@ -141,6 +143,65 @@ static std::string declFields(const std::string& file, const std::string& name) 
          ",\"deep\":" + jsonStr(d.deep) + (d.open ? ",\"deepOpen\":true" : "");
 }
 int profilePass = -1;  // (none: not profiling)
+
+// ---- frames: present() (or frameMark()) ends one ----
+namespace {
+struct FrameRec { double ms; uint64_t steps, allocs; };
+std::vector<FrameRec> frameRecs;
+double frameAt = -1;
+uint64_t frameSteps, frameAllocs;  // the totals at the last frame's end
+int log2of(uint64_t n) { return 63 - __builtin_clzll(n); }
+std::string histJson(const uint32_t* h, int n) {  // {"lower bound": frames, ...}
+  std::string o;
+  for (int k = 0; k < n; k++) if (h[k]) o += (o.empty() ? "" : ",") + ("\"" + std::to_string(1ull << k) + "\":" + std::to_string(h[k]));
+  return "{" + o + "}";
+}
+}  // namespace
+void profileFrame() {
+  if (profilePass < 0) return;
+  double t = now();
+  FrameRec r{(t - frameAt) * 1000, 0, 0};
+  frameAt = t;
+  if (profilePass == PASS_COUNTS) {
+    credit();
+    std::lock_guard<std::mutex> lock(entriesMu);
+    uint64_t steps = 0, allocs = __atomic_load_n(&topAllocs, __ATOMIC_RELAXED);
+    for (size_t i = 0; i < entries.size(); i++) {
+      Entry& e = entries[i];
+      uint64_t c = e.calls.load(std::memory_order_relaxed), it = e.iters.load(std::memory_order_relaxed);
+      steps += c + it, allocs += e.allocs.load(std::memory_order_relaxed);
+      if (c > e.lastCalls) e.callsHist[log2of(c - e.lastCalls)]++;
+      if (it > e.lastIters) e.itersHist[log2of(it - e.lastIters)]++;
+      e.lastCalls = c, e.lastIters = it;
+    }
+    r.steps = steps - frameSteps, r.allocs = allocs - frameAllocs, frameSteps = steps, frameAllocs = allocs;
+  }
+  frameRecs.push_back(r);
+}
+static std::string framesReport() {  // the frames' summary, then each frame
+  if (frameRecs.empty()) return "";
+  std::vector<double> ms;
+  uint32_t hist[48] = {};
+  for (auto& f : frameRecs) ms.push_back(f.ms), hist[f.ms >= 1 / 1024.0 ? std::min(47, log2of(uint64_t(f.ms * 1024))) : 0]++;
+  std::sort(ms.begin(), ms.end());
+  auto pct = [&](double p) { return ms[std::min(ms.size() - 1, size_t(p * double(ms.size())))]; };
+  std::string h;  // ms by log2 buckets, keyed by lower bound in ms
+  for (int k = 0; k < 48; k++) if (hist[k]) {
+    char b[64];
+    snprintf(b, sizeof b, "%s\"%g\":%u", h.empty() ? "" : ",", double(1ull << k) / 1024, hist[k]);
+    h += b;
+  }
+  char b[256];
+  snprintf(b, sizeof b, "{\"type\":\"frames\",\"n\":%zu,\"ms\":{\"p50\":%.3f,\"p95\":%.3f,\"p99\":%.3f,\"max\":%.3f},\"msLog2\":{", frameRecs.size(), pct(0.5), pct(0.95), pct(0.99), ms.back());
+  std::string o = b + h + "}}\n";
+  for (size_t i = 0; i < frameRecs.size(); i++) {
+    snprintf(b, sizeof b, "{\"type\":\"frame\",\"n\":%zu,\"ms\":%.3f", i, frameRecs[i].ms);
+    o += b;
+    if (profilePass == PASS_COUNTS) o += ",\"steps\":" + std::to_string(frameRecs[i].steps) + ",\"allocs\":" + std::to_string(frameRecs[i].allocs);
+    o += "}\n";
+  }
+  return o;
+}
 static std::string samplesReport();
 // One JSON object per line: a header, then each function that ran, by file, line and name.
 std::string profileReport() {
@@ -159,12 +220,15 @@ std::string profileReport() {
   for (const Entry* e : ran)
     o += "{\"type\":\"fn\",\"file\":" + jsonStr(e->file) + ",\"name\":" + jsonStr(e->name) + ",\"line\":" + std::to_string(e->line) +
          ",\"end\":" + std::to_string(e->end) + ",\"hash\":" + jsonStr(e->hash) + (e->deep.empty() ? "" : ",\"deep\":" + jsonStr(e->deep)) + (e->open ? ",\"deepOpen\":true" : "") + ",\"calls\":" + std::to_string(e->calls.load()) +
-         ",\"iters\":" + std::to_string(e->iters.load()) + ",\"allocs\":" + std::to_string(e->allocs.load()) + "}\n";
-  return o;
+         ",\"iters\":" + std::to_string(e->iters.load()) + ",\"allocs\":" + std::to_string(e->allocs.load()) +
+         (frameRecs.empty() ? "" : ",\"callsPerFrame\":" + histJson(e->callsHist, 48)) + (frameRecs.empty() || !e->iters ? "" : ",\"itersPerFrame\":" + histJson(e->itersHist, 48)) + "}\n";
+  return o + framesReport();
 }
 
+static V n_frameMark() { return profileFrame(), NIL; }  // a frame ended, for a program that doesn't call present()
 void profileInit() {
   vm->helpers[H_PROFIN] = (void*)rt_profIn, vm->helpers[H_PROFOUT] = (void*)rt_profOut, vm->helpers[H_PROFTO] = (void*)rt_profTo;
+  native<n_frameMark>("frameMark");
 }
 
 // ---- --pass samples: where time goes ----
@@ -283,7 +347,7 @@ void profileThread() {
   nthreads.store(k + 1, std::memory_order_release);
 }
 bool profileStart(int pass, double every) {
-  profilePass = pass;
+  profilePass = pass, frameAt = now();
   if (pass == PASS_COUNTS) return profOn = noTier = inferEffectsWanted = true;
   inferEffectsWanted = true;  // (each function's line range and hashes, for the report)
   if (pass == PASS_SAMPLES) {
@@ -313,13 +377,13 @@ static std::string samplesReport() {
          ",\"native\":" + std::to_string(a.native) + ",\"compile\":" + std::to_string(a.compile) + ",\"gc\":" + std::to_string(a.gc) + ",\"total\":" + std::to_string(a.total) + "}\n";
   for (auto& [k, n] : lines) o += "{\"type\":\"line\",\"file\":" + jsonStr(k.first) + ",\"line\":" + std::to_string(k.second) + ",\"self\":" + std::to_string(n) + "}\n";
   for (auto& [st, n] : stacks) o += "{\"type\":\"stack\",\"stack\":" + jsonStr(st) + ",\"n\":" + std::to_string(n) + "}\n";
-  return o;
+  return o + framesReport();
 }
 #else
 uint8_t* profileActivitySlot() { return nullptr; }
 void profileThread() {}
 bool profileStart(int pass, double) {
-  profilePass = pass;
+  profilePass = pass, frameAt = now();
   if (pass == PASS_COUNTS) return profOn = noTier = inferEffectsWanted = true;
   return false;  // (samples: natively only)
 }

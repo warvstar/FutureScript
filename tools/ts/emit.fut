@@ -50,7 +50,7 @@ var builtins = {"args": true, "arity": true, "channel": true, "char": true, "cir
   "json": true, "key": true, "len": true, "listDir": true, "mousedown": true, "mousex": true, "mousey": true,
   "parseJson": true, "parseNum": true, "present": true, "print": true, "readFile": true, "rect": true, "screensize": true,
   "sleep": true, "sqrt": true, "str": true, "time": true, "touches": true, "typeOf": true, "window": true, "writeFile": true,
-  "int": true, "isa": true, "random": true, "seed": true, "budget": true, "stepCount": true, "todo": true, "run": true,
+  "int": true, "isa": true, "random": true, "seed": true, "budget": true, "stepCount": true, "frameMark": true, "todo": true, "run": true,
   "freeze": true, "thaw": true, "isFrozen": true, "frozenCount": true, "f64s": true, "f32s": true, "u32s": true,
   "i32s": true, "u8s": true, "vec2f": true, "vec3f": true, "vec4f": true, "wgsl": true, "spawn": true,
   "appendFile": true, "cwd": true, "exit": true, "fileInfo": true, "makeDir": true, "readLine": true, "realPath": true,

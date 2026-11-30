@@ -36,6 +36,7 @@ static V n_window(V w, V h) {
 }
 static V n_present() {
   if (px.empty()) ERR("@host present() before window()");
+  profileFrame();
   return fflush(stdout), boxb(host_present(px.data(), W, H));
 }
 void gfxPump() {}
@@ -98,6 +99,7 @@ static Pt screenSize() {  // the main screen's visible part (no menu bar or dock
 }
 static V n_present() {  // show the frame, handle events, wait for the next 1/60 s tick; false once the window is closed
   if (!win) ERR("@host present() before window()");
+  profileFrame();
   if (presentHook) presentHook(presentArg);
   else {
     void* img = cg<void* (*)(void*)>("CGBitmapContextCreateImage")(ctx);

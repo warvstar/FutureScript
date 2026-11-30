@@ -1827,6 +1827,36 @@ def runner_profile(exe):
     return ok, f"got: {got!r}\n  hashes: {named!r} vs map {hashes!r}\n  deep: {pdeep!r} vs map {deep!r}, open {opened!r}\n  out: {r.stdout!r} {r.stderr!r}"
 
 
+FRAMES_SRC = """fn particle(i) { return [i] }
+fn update(n) {
+  var out = []
+  for i in 0..n { out.push(particle(i)) }
+  return out
+}
+for f in 0..6 {
+  update(f == 3 ? 1000 : 10)
+  frameMark()
+}
+"""
+
+
+def runner_profile_frames(exe):
+    """fut --profile: frames (present() or frameMark() ends one): each frame's steps and allocations, exact, and how
+    many calls and iterations each function made per frame, as log2 histograms."""
+    d = ROOT / "build" / "profile"
+    tree(d, {"f.fut": FRAMES_SRC})
+    out = d / "f.prof"
+    r = subprocess.run([*runner(exe), "--profile", str(out), str(d / "f.fut")], capture_output=True, text=True, timeout=120)
+    recs = [json.loads(l) for l in out.read_text().splitlines()] if out.exists() else []
+    frames = [(x["steps"], x["allocs"]) for x in recs if x.get("type") == "frame"]
+    summary = next((x for x in recs if x.get("type") == "frames"), {})
+    fns = {x["name"]: x for x in recs if x.get("type") == "fn"}
+    ok = (r.returncode == 0 and frames == [(21, 11)] * 3 + [(2001, 1001)] + [(21, 11)] * 2 and summary.get("n") == 6
+          and fns.get("particle", {}).get("callsPerFrame") == {"8": 5, "512": 1} and fns.get("update", {}).get("itersPerFrame") == {"8": 5, "512": 1}
+          and "itersPerFrame" not in fns.get("particle", {}))
+    return ok, f"{r.stderr}\n  {out.read_text() if out.exists() else ''}"
+
+
 SAMPLES_SRC = """fn spin(n) {
   var s = 0
   for i in 0..n { s += i % 7 }
@@ -1875,6 +1905,7 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut --record / --replay: the same run again, sleeps skipped", runner_replay),
                 ("fut --profile: exact counts per function, the same on every platform", runner_profile),
                 ("fut --profile --pass samples: time by function, line and stack", runner_profile_samples),
+                ("fut --profile: per-frame steps, allocations and histograms", runner_profile_frames),
                 ("fut test --json: statuses, details, output", runner_json),
                 ("fut test: parallel processes, native fallback, timeouts", runner_parallel),
                 ("packages: names, interfaces, boundaries, versions", runner_packages),
