@@ -100,7 +100,7 @@ enum Cond : uint8_t {
   C_ENTRY,   // always true: a loop's entry, whose false edge resumes the generic copy there (guards hoisted
              // out of the loop go before it: lower_a64.h)
   C_POLL,    // the safepoint: true unless one ran code (pollEpoch is no longer k); no false edge: just the safepoint
-  C_EPOCH,   // no poll has run code since the compile (pollEpoch is still k): after a call, in code that inlined
+  C_EPOCH,   // no poll has run code since the compile (pollEpoch is still k): before inlined code; flags 1: pass 2's
   C_BOOL,    // a is true or false
   C_WHOLE,   // number a is a whole number, -2^53 <= a < 2^53
   C_ORDERED, // none of args (numbers' bits, slot reads: types()) is a NaN: checks of each, made at once (Passes::

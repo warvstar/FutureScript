@@ -258,6 +258,8 @@ struct LV { int k = LV_VAL, a = 0, b = 0; bool ro = false, num = false, own = fa
 constexpr LV NUM{LV_VAL, 0, 0, false, true};  // a value known to be a number
 struct Jumps {  // a few forward branches to patch to one place (no heap allocation)
   int v[12], n = 0;
+  Jumps() = default;
+  explicit Jumps(int j) : v{j}, n(1) {}
   void push_back(int j) { if (n == 12) abort(); v[n++] = j; }
   const int* begin() const { return v; }
   const int* end() const { return v + n; }

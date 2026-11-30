@@ -13,13 +13,18 @@ struct Gen : CState {
   [[noreturn]] void no(const char* what) { compileFail(std::string("opt: ") + what, false); }
 
   // ---- inlining (compile.cpp inlineCall): a callee's body compiled into this code, with its locations its own (x0..x2
-  // too) and its arguments the caller's values; pass 2 calls it instead. It has no resume points of its own: it
-  // speculates from its own tier-1 feedback until its first side effect (inlEffect), and a guard that fails resumes
-  // pass 2 at the tick just before the call (the caller's locations as they were there), which makes the call. A
-  // reload may change the callee, so after an inlined callee that called something pass 1 checks the poll epoch,
-  // and a change resumes pass 2 there. ----
+  // too) and its arguments the caller's values. Pass 2 inlines it too, where pass 1 did (inlinedAt), generically: so
+  // inlined code has resume points (ticks) of its own, and speculates from its own tier-1 feedback throughout, a guard
+  // that fails resuming pass 2 inside the callee, after what it has done. Pass 2 runs that copy only if no poll has
+  // run code since the compile (a reload may have changed the callee) and, for a method, the receiver's class is the
+  // one inlined; otherwise it makes the call. A reload may change the callee, so before inlined code pass 1 checks
+  // the poll epoch, and a change resumes pass 2 before the call (which makes it). Only a new call needs the check:
+  // one under way goes on in the code it began in, as a call does (Passes::quietEpochs keeps the checks some code may
+  // have run before). ----
   struct Inl { std::string name; std::vector<int> args, rets; int tag, off; bool speculate; size_t fieldN, indexN, callN; int result = 0; };
-  bool inlEffect = false;  // since the outermost inlined call began: something a resume before it would do again
+  std::map<int, std::pair<void*, uint64_t>> inlinedAt;  // pass 1's inlined calls, by the tick before them: the Tier, and
+                                                       // for a method, the receiver's header
+  bool noTick = false;                   // (pass 2's call where it inlined: no ticks, as pass 1 had none)
   std::vector<Inl> inls;                 // the inlined calls being compiled, outermost first
   std::vector<InlineSite> inlSites;      // every one this pass, for stack traces (Code::inl)
   std::vector<std::string> inlinedNames; // the functions inlined (a reload of one retires this code)
@@ -37,7 +42,6 @@ struct Gen : CState {
   }
   void inlineBegin(const std::string& nm, const std::string& file, std::vector<int> args) {
     inlSites.push_back({nm, file, line()});
-    if (inls.empty()) inlEffect = false;
     inls.push_back({nm, std::move(args), {}, int(inlSites.size()) << INL_SHIFT, fn.varOff, speculate, fieldN, indexN, callN});
     fn.varOff = int(inls.size()) * ir::Func::INL_VARS, fieldN = indexN = callN = 0;
     if (std::find(inlinedNames.begin(), inlinedNames.end(), nm) == inlinedNames.end()) inlinedNames.push_back(nm);
@@ -45,12 +49,12 @@ struct Gen : CState {
   void inlineEnd() {  // (finish() joined its returns, the result in x0)
     Inl i = std::move(inls.back());
     inls.pop_back();
-    fn.varOff = i.off, speculate = i.speculate && (inls.empty() || !inlEffect), fieldN = i.fieldN, indexN = i.indexN, callN = i.callN;
+    fn.varOff = i.off, speculate = i.speculate, fieldN = i.fieldN, indexN = i.indexN, callN = i.callN;
     wr(0, i.result);
   }
-  void afterCall(bool ran = true) {  // a resume point; pass 1 goes on only if no poll ran code meanwhile (a reload: see above)
-    tick();
-    if (ran && pass == 1 && speculate && inls.empty()) pollFails[seq - 1].push_back(fn.branch({.sub = ir::C_EPOCH, .k = pollEpoch}));
+  void afterCall() { tick(); }  // a resume point
+  void beforeInline() {  // pass 1 inlines code only if no poll ran code since the compile (a reload: see above)
+    if (pass == 1 && speculate) pollFails[seq - 1].push_back(fn.branch({.sub = ir::C_EPOCH, .k = pollEpoch}));
   }
 
   // ---- locations: x registers, d-register homes, frame slots ----
@@ -62,17 +66,7 @@ struct Gen : CState {
   void wr(u32 r, int v) { fn.write((int)r, v); }
   int add(ir::Ins i) {
     fn.line = line();
-    if (!inls.empty() && effect(i)) inlEffect = true, speculate = false;
     return fn.add(std::move(i));
-  }
-  static bool effect(const ir::Ins& i) {  // (inlined code: what a resume before the call would do twice)
-    switch (i.op) {
-      case ir::FIELD: case ir::INDEX: return i.sub == 1;
-      case ir::GSTORE: case ir::CALL: case ir::CALLW: case ir::CONSTRUCT: case ir::HELPER: case ir::LISTPUSH:
-      case ir::SETSLOT: case ir::SETELEM: case ir::CAPSTORE: case ir::VMSTORE: case ir::EFFIN: case ir::INVENTER:
-      case ir::INVLEAVE: case ir::TRYBEGIN: case ir::TRYEND: case ir::POLL: case ir::FUEL: return true;
-      default: return false;
-    }
   }
   int lit1() { int v = hasLit ? (fn.line = line(), fn.konst(box(lit))) : rd(1); hasLit = false; return v; }
 
@@ -85,7 +79,7 @@ struct Gen : CState {
   std::map<int, std::vector<int>> targets;  // tick -> the guards' failing edges that resume there
   bool speculate = !::optSwitch("FUT_OPT_NOSPEC");
   void tick() {
-    if (!inls.empty()) return;  // (inlined code has none: pass 2 calls it)
+    if (noTick) return;
     int k = seq++;
     if (pass == 2)
       if (auto it = targets.find(k); it != targets.end()) fn.label(it->second);
@@ -121,7 +115,7 @@ struct Gen : CState {
     }
     if (building) no("a nested function");
     fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear(), listSeen.clear(), fieldN = 0, specStores = false, indexN = 0, callN = 0, pollFails.clear(), entryFails.clear();
-    inls.clear(), inlSites.clear(), inlinedNames.clear();
+    inls.clear(), inlSites.clear(), inlinedNames.clear(), inlinedAt.clear();
     tryN = 0, tryOrd.clear(), tryLimits.clear(), loopDepth.clear();
     if (osrLoop >= 0)  // OSR: the entry waits for that loop (loopBegin); the code before it runs in tier 1, not here
       fn.osrBlock = 0, fn.osrPairs = osrPairs, fn.osrFpairs = osrFpairs, fn.cur = fn.newBlock(true, false), osrIn = false;

@@ -1159,12 +1159,36 @@ struct Compiler : Gen, Namespaces {
   // its text, as tier 2 would parse it. One whose compile fails here is called instead (opt.cpp: noInline).
   const std::set<std::string>* noInline = nullptr;
   bool inlineCall(int sym, int base, int n) {
-    tick();  // (both passes: where a guard in the inlined code resumes, pass 2 then making the call)
+    tick();  // (both passes: where a guard before the inlined code's first tick resumes)
+    if (generic) {  // pass 2: inlined where pass 1 did, unless a poll ran code (a reload may have changed it): then called
+      auto at = inlinedAt.find(seq - 1);
+      if (at == inlinedAt.end()) return false;
+      Tier& t = *(Tier*)at->second.first;
+      return inlineOrCall(t, inlineArgs(base, n), base, {}, [&] { callDirect(base, n, t.stub); });
+    }
     std::string nm = symName(sym);
     auto it = tiers.find(nm);
     if (stepsOn || it == tiers.end() || it->second.cls >= 0 || !inlinable(it->second)) return false;
+    inlinedAt[seq - 1] = {&it->second, 0};
+    beforeInline();
     F->depth = base;
     inlineBody(it->second, inlineArgs(base, n));
+    return true;
+  }
+  // pass 2 where pass 1 inlined: the body behind checks (the poll epoch; `also`, a method's receiver's header), the
+  // call otherwise (no ticks: pass 1 had none there), joining with the result in x0, then the tick after the call
+  bool inlineOrCall(Tier& t, std::vector<int> args, int base, Cond also, const std::function<void()>& call) {
+    Cond fail = std::move(also);
+    fail.push_back(fn.branch({.sub = ir::C_EPOCH, .flags = 1, .k = pollEpoch}));
+    F->depth = base;
+    inlineBody(t, std::move(args), false);
+    Cond done;
+    done.push_back(fn.jumpFwd());
+    fn.label(fail);
+    noTick = true, call(), noTick = false;
+    fn.label(done);
+    F->calls = true;
+    tick();
     return true;
   }
   bool inlinable(const Tier& t) { return t.inlinable && t.body && !(noInline && noInline->count(t.name)) && canInline(t.name); }
@@ -1173,6 +1197,14 @@ struct Compiler : Gen, Namespaces {
   bool inlineMethod(int sym, int base, int n) {
     tick();
     if (!sym) return false;  // (a plain call: no method site, as callWindow counts them)
+    if (generic) {  // pass 2: inlined where pass 1 did, behind its check of the receiver's class (else called)
+      auto at = inlinedAt.find(seq - 1);
+      if (at == inlinedAt.end()) return false;
+      Tier& t = *(Tier*)at->second.first;
+      int h = Gen::add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)at->second.second});
+      Cond cls{fn.branch({.sub = ir::C_HDR, .a = fn.read(1000 + base), .b = h})};
+      return inlineOrCall(t, slots(base, n + 1), base, cls, [&] { callWindow(base, n, sym, false); });
+    }
     const IC* c = methodSite(sym);
     if (!c || stepsOn) return false;
     Tier* t = nullptr;
@@ -1180,12 +1212,14 @@ struct Compiler : Gen, Namespaces {
       if (u.stub == (u32*)c->val && u.cls >= 0) { t = &u; break; }
     if (!t || !inlinable(*t)) return false;
     methodSiteTaken();
+    inlinedAt[seq - 1] = {t, c->key};
     guardHeader(fn.read(1000 + base), c->key);
+    beforeInline();
     F->depth = base;
     inlineBody(*t, slots(base, n + 1));
     return true;
   }
-  void inlineBody(Tier& t, std::vector<int> args) {
+  void inlineBody(Tier& t, std::vector<int> args, bool after = true) {
     const std::string& nm = t.name;
     Lexer sLx = lx;
     Tok sPrev = prev, sCur = cur;
@@ -1210,7 +1244,7 @@ struct Compiler : Gen, Namespaces {
     lx = sLx, prev = sPrev, cur = sCur, prevEnd = sEnd, srcStart = sSrc, file = sFile, pinLine = sPin, hasLit = sLit, lit = sLitV;
     fieldFeedback = sFF, indexFeedback = sIF, callFeedback = sCF, lambdaFeedback = sLF, lambdaN = sLN;
     F->calls = F->calls || calls;
-    afterCall(calls);  // (one that called nothing can't have reloaded)
+    if (after) afterCall();
   }
 #endif
 

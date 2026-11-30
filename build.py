@@ -437,7 +437,21 @@ def hot_inlined(exe):
             "    sleep(0.01) }} }}\n")
     out, err = live(exe, {"inl.fut": prog.format(k=1)}, [("inl.fut", prog.format(k=7))])
     ok = out.split() == ["3", "21"]
-    return ok, f"stdout: {out!r}\n  stderr: {err!r}"
+    # and one reloaded while the loop is in a call (spin's, or sleep's): no iteration after it may run the old val()
+    # inlined. ver() is called (it loops), so new from the next call on (an old one may be running when the reload
+    # comes): a new ver() then an old val() is what's wrong.
+    prog2 = ("fn val() {{ return {k} }}\n"
+             "fn ver() {{ for i in 0..1 {{ }} return {k} }}\n"
+             "fn spin() {{ var t = 0  for i in 0..3000 {{ t += i }} return t }}\n"
+             "fn main() {{ var a = 0  var last = 0\n"
+             "  while true {{ var v = val()\n"
+             "    if a == 7 && v != 7 {{ print(\"stale\") }}\n"
+             "    if v != last {{ print(v) last = v }}\n"
+             "    if v == 7 {{ return }}\n"
+             "    spin()  sleep(0.001)  a = ver() }} }}\n")
+    out2, err2 = live(exe, {"inl2.fut": prog2.format(k=1)}, [("inl2.fut", prog2.format(k=7))])
+    ok = ok and out2.split() == ["1", "7"]
+    return ok, f"stdout: {out!r} {out2!r}\n  stderr: {err!r} {err2!r}"
 
 
 def hot_inlined_method(exe):

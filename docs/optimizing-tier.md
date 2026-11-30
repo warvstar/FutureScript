@@ -40,12 +40,19 @@ What exists:
   place (`Gen::inlineBegin`, `Compiler::inlineCall`), at most two levels deep (a recursive function too: in itself twice deep, fib makes a quarter of
   the calls; wasm 11.0 to 8.4 ms, 1.11x C, native 0.89x). The callee's locations are its own SSA variables, x0..x2 included (`Func::varOff`, `INL_VARS` apart); its
   arguments are the values the call would pass; its returns join at one block, where its declared result type is
-  checked as the call's would be. Inlined code places no ticks of its own, but it speculates from the callee's own
-  tier-1 feedback until its first side effect (a store, a call: `Gen::effect`): a guard there resumes pass 2 at a
-  tick just before the call, where the caller's locations are still as they were, and pass 2 makes the call. So
-  nothing runs twice. A function that inlined anything is always compiled with pass 2, and each call or poll in it,
-  and each inlined callee that called something, is followed by an epoch check (`C_EPOCH`, folded away where nothing
-  was inlined) that resumes pass 2 if a reload ran, since pass 2 calls what pass 1 inlined. A reload that changes or moves an inlined function retires the code that inlined it
+  checked as the call's would be. Pass 2 inlines the callee too, where pass 1 did (`Gen::inlinedAt`), so inlined
+  code has resume points of its own: it speculates from the callee's tier-1 feedback throughout, side effects and
+  all, and a guard that fails resumes pass 2 inside the callee, after what it has done. Nothing runs twice, and no
+  tier-1 frame is built for the callee: pass 2's copy of it is generic code in the caller's frame. Pass 2 runs that
+  copy only if no poll ran code since the compile (`C_EPOCH` with flags 1, which `quietEpochs` keeps) and, for a
+  method, the receiver's class is the one inlined (`Compiler::inlineOrCall`); otherwise it makes the call. A function
+  that inlined anything is always compiled with pass 2, and pass 1 checks the epoch (`C_EPOCH`) before each inlined
+  body, resuming pass 2 before the call if a reload ran: a call under way, inlined or not, goes on in the code it
+  began in, so only a new one needs the check. `quietEpochs` drops the checks no code can have run before since the
+  last check or the entry (only a poll bumps the epoch: in this thread, in a call, a helper or a generic operation);
+  in fib, inlined in itself, three a call are left. A method with stores (`p.step(dt)`, three fields updated) took
+  19.1 ms to 6.3 ms, as fast as the body written in place.
+  A reload that changes or moves an inlined function retires the code that inlined it
   (`Tier::inlined`). An error inside inlined code reports a frame per inlined call: each line in its line table
   carries the inline site (`(site + 1) << INL_SHIFT`, `Code::inl`), which the stack walk expands
   (`tests/opt_inline.fut`, `tests/opt_inline_trace.fut`, the reload test "a function inlined into running optimized
@@ -154,7 +161,7 @@ What exists:
   is also kept in a scratch register from where it's made up to the first call (`copies()`): uses there read the
   register, the slot is written once (fib's `n` and `n - 1`: 9.1 -> 7.0 ms, C 6.1). The copy holds over positions
   in layout order, so it stops at a block entered from later in the order (a loop) or from before the value.
-- arm64: an epoch check (after an inlined call) loads `vm->epoch`, the epoch's address, from x28 rather than
+- arm64: an epoch check (before inlined code) loads `vm->epoch`, the epoch's address, from x28 rather than
   building it.
 - An epoch check whose way on does only arithmetic on values it already has, then returns, goes
   (`quietEpochs()`): nothing there depends on what the call changed (fib's check after its second call: native
@@ -411,9 +418,8 @@ A guard that fails rebuilds tier 1's state at that operation and continues in ti
 - **The deopt stub.** Each guard branches to a small exit that saves registers and calls `rt_deopt(id)`. That call
   boxes each value, builds tier 1's frame in place, sets x0/x1/x2 and jumps to the resume pc. Resizing the frame is
   allowed because the frame being rebuilt is the topmost one.
-- **Inlined frames.** A guard inside an inlined callee rebuilds one tier-1 frame per inlining level: the caller,
-  stopped at its call site's resume point, and below it the callee, whose saved lr points at the caller's tier-1
-  return address. This comes in phase 3; phase 2 rebuilds single frames only.
+- **Inlined frames.** A guard inside an inlined callee would rebuild one tier-1 frame per inlining level. Instead,
+  pass 2 inlines where pass 1 did, so the resume lands in pass 2's generic copy of the callee, in the same frame.
 - **Feedback after a deopt.** Each guard counts its failures. After a few, the function is recompiled without that
   speculation. After repeated recompiles, it stays at tier 1.
 
@@ -478,9 +484,8 @@ Each phase lands on its own and keeps every suite passing on native, wasm and de
 3. **Inlining with multi-frame deoptimization, and epoch invalidation (about 1k).**
    - Exit: nbody within 2x of C (`advance` inlines no calls, but `energy` calls `sqrt`). The hot-reload suite passes
      under `--opt-all`.
-   - Done without multi-frame deoptimization: a guard in inlined code resumes before the outermost inlined call,
-     which is sound while the inlined code has had no side effect (after one it is generic). Resuming inside a callee
-     (its tier-1 frame built on resume) is what remains, and with it inlining callees that loop. On a loop of
+   - Done without multi-frame deoptimization: pass 2 inlines where pass 1 did, so a guard in inlined code resumes
+     in pass 2's copy of the callee, after its side effects. Inlining callees that loop is what remains. On a loop of
      small calls (`sqrt(sq(x) + sq(y))`, a lerp, a dot product of two instances' fields), inlining took 47 ms to
      9.7 ms; on one of monomorphic method calls (`p.dot(q) + q.len2()`), 235 ms to 6 ms.
 4. **Integer representation and bounds-check elimination.**

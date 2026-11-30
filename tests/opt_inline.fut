@@ -43,12 +43,12 @@ fn tries(n) {
 var tr = 0
 for k in 0..1100 { tr = tries(30) }
 print(tr) // expect: 98580
-// guards inside inlined code: one that fails resumes before the call (nothing it did yet is done twice)
+// guards inside inlined code: one that fails resumes in pass 2's copy of the callee (nothing it did is done twice)
 class Q { fn init(x) { self.x = x } }
 class R { fn init(y, x) { self.y = y  self.x = x } }
 fn twice(o) { return o.x * 2 }
 var hits = 0
-fn countThen(o) { hits += 1  return o.x * 2 }      // a side effect first: no speculation after it
+fn countThen(o) { hits += 1  return o.x * 2 }      // a side effect first, then a guard
 fn useBoth(o, n) { var s = 0  for i in 0..n { s += twice(o) + countThen(o) } return s }
 var q = Q(3)
 for k in 0..1100 { useBoth(q, 3) }
@@ -71,3 +71,20 @@ fn bumps(v, n) { var s = 0  for i in 0..n { s += v.bump() } return s }
 var bv = Vec(0, 0)
 for i in 0..1100 { bumps(bv, 2) }
 print(bv.x, bumps(Zero(0, 0), 3)) // expect: 2200 6
+// stores in an inlined method, then a guard that fails: the resume lands after them
+class C {
+  fn init(x) { self.x = x  self.n = 0 }
+  fn step(k) { self.n += 1  return self.x * k }
+}
+fn steps(c, n) { var s = 0  for i in 0..n { s += c.step(i) } return s }
+for k in 0..1100 { steps(C(2), 3) }
+var c = C(0.5)
+print(steps(c, 4), c.n) // expect: 3 4
+// two deep, an effect at each level before the guard
+var g2 = 0
+fn inner(o) { g2 += 1  return o.x + 1 }
+fn outer(o) { g2 += 10  return inner(o) * 2 }
+fn outers(o, n) { var s = 0  for i in 0..n { s += outer(o) } return s }
+for k in 0..1100 { outers(Q(1), 2) }
+g2 = 0
+print(outers(R(0, 4), 3), g2) // expect: 30 33

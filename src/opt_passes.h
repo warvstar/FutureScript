@@ -942,15 +942,14 @@ struct Passes {
     }
     return true;
   }
-  // An epoch check (after a call, in code that inlined) whose way on does only arithmetic on values it has (no read,
-  // no call, nothing inlined) until it returns: nothing there depends on what the call may have changed, so it goes
-  // (fib: `fib(n - 1) + fib(n - 2)`, the check after the second call).
+  // An epoch check (pass 1's, before inlined code) whose way on does only arithmetic on values it has (no read, no
+  // call, nothing inlined) until it returns: nothing there depends on what a reload may have changed, so it goes.
   bool quietEpochs() {
     reach();
     bool any = false;
     for (int b : rpo) {
       Ins& t = f.ins[f.blocks[b].code.back()];
-      if (t.op != ir::BRANCH || t.sub != ir::C_EPOCH || f.blocks[b].succ[0] < 0) continue;
+      if (t.op != ir::BRANCH || t.sub != ir::C_EPOCH || (t.flags & 1) || f.blocks[b].succ[0] < 0) continue;  // (1: pass 2's, before inlined code)
       std::vector<int> work{f.blocks[b].succ[0]};
       std::set<int> seen{work[0]};
       bool ok = true;
@@ -975,7 +974,48 @@ struct Passes {
       if (ok) fold(b, 0), any = true;
     }
     if (any) reach(), prune();
-    return any;
+    // One that no code can have run since the last (each way from it, or from the function's entry): only a poll
+    // bumps the epoch, in this thread inside a call, a helper, a poll or a generic operation (fib, inlined in itself:
+    // the check before the first inlined fib; it keeps those after a call)
+    auto runs = [&](const Ins& i) {
+      switch (i.op) {
+        case ir::UNDEF: case ir::CONST: case ir::PARAM: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::NOT:
+        case ir::ADDI: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::GLOAD: case ir::GSTORE: case ir::NUMOF: case ir::VMLOAD:
+        case ir::SLOTS: case ir::GETSLOT: case ir::SETSLOT: case ir::LISTBASE: case ir::LISTLEN: case ir::LISTEND: case ir::ELEM:
+        case ir::SETELEM: case ir::TSTORE: case ir::TLOAD: case ir::JMP: case ir::RET: return false;
+        case ir::BIN: return i.flags != 3;
+        case ir::BRANCH: return i.sub == ir::C_CMP && i.flags != 3;
+        default: return true;
+      }
+    };
+    size_t nb = f.blocks.size();
+    std::vector<char> ran(nb, 0), out(nb, 0);  // code may have run since the last check: on entering b, leaving it
+    for (size_t b = 0; b < nb; b++) ran[b] = b != 0 && f.blocks[b].preds.empty();  // (OSR's entry, a landing)
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (int b : rpo) {
+        ir::Block& B = f.blocks[b];
+        char r = ran[b];
+        for (int p : B.preds) {
+          const ir::Block& P = f.blocks[p];
+          const Ins& t = f.ins[P.code.back()];
+          // (C_POLL's true edge isn't a check: it tests the epoch only if its own poll ran, not after a call's)
+          bool checked = t.op == ir::BRANCH && t.sub == ir::C_EPOCH && P.succ[0] == b && P.succ[1] != b;
+          r |= checked ? 0 : out[p];
+        }
+        char o = r;
+        for (size_t k = 0; k + 1 < B.code.size() && !o; k++) if (f.fwd[B.code[k]] < 0 && runs(f.ins[B.code[k]])) o = 1;
+        if (B.code.size() && runs(f.ins[B.code.back()])) o = 1;
+        if (r != ran[b] || o != out[b]) ran[b] = r, out[b] = o, changed = true;
+      }
+    }
+    bool more = false;
+    for (int b : rpo) {
+      Ins& t = f.ins[f.blocks[b].code.back()];
+      if (t.op == ir::BRANCH && t.sub == ir::C_EPOCH && !(t.flags & 1) && f.blocks[b].succ[1] >= 0 && !out[b]) fold(b, 0), more = true;
+    }
+    if (more) reach(), prune();
+    return any || more;
   }
   // Checks of slot reads made as numbers (types(): compared with themselves) in a stretch of code with no effects
   // and no other way out: one test of them all (C_ORDERED: no NaN among them), at the last; the false edge goes to
