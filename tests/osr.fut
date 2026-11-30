@@ -72,3 +72,19 @@ fn caller() {  // the caller's registers come back as they were when the callee 
   return out + " " + str(p) + " " + str(q) + " " + r
 }
 print(caller()) // expect: 19999999 11 22.5 keep
+fn swaps(n, rounds) {  // two lists that swap each time round the outer loop, after a call: OSR at an inner loop keeps both
+  var keys = u32s(n)
+  for i in 0..n { keys[i] = i % 251 }
+  var a = u32s(n)
+  var b = u32s(n)
+  for r in 0..rounds {
+    var at = u32s(256)
+    for i in 0..n { at[keys[i]] += 1 }
+    for i in 0..n { b[i] = a[i] + 1 }
+    var t = a
+    a = b
+    b = t
+  }
+  return a[0] + a[n - 1]
+}
+print(swaps(20000, 300)) // expect: 600

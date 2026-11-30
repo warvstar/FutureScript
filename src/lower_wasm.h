@@ -229,14 +229,15 @@ struct LowerWasm : Passes {
     std::vector<Set> in(nb, Set(nw)), out(nb, Set(nw));
     auto liveOut = [&](int b) {
       Set live(nw);
-      for (int s : f.blocks[b].succ) {
+      for (int s : f.blocks[b].succ) {  // what each successor takes in, less its phis, and their values from here
         if (s < 0) continue;
-        for (size_t w = 0; w < nw; w++) live[w] |= in[s][w];
+        Set takes = in[s];
         int idx = int(std::find(f.blocks[s].preds.begin(), f.blocks[s].preds.end(), b) - f.blocks[s].preds.begin());
-        for (int ph : phis(s)) {
-          off(live, ph);
-          if (idx < (int)f.ins[ph].args.size()) if (int a = R(f.ins[ph].args[idx]); tracked(a)) on(live, a);
-        }
+        auto ps = phis(s);
+        for (int ph : ps) off(takes, ph);  // (all first: a phi may be another's value, as when two swap)
+        for (int ph : ps)
+          if (idx < (int)f.ins[ph].args.size()) if (int a = R(f.ins[ph].args[idx]); tracked(a)) on(takes, a);
+        for (size_t w = 0; w < nw; w++) live[w] |= takes[w];
       }
       return live;
     };

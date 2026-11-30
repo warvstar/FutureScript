@@ -87,14 +87,15 @@ struct Lower : Passes {
       for (int oi = (int)order.size() - 1; oi >= 0; oi--) {
         int b = order[oi];
         std::vector<bool> live(n);
-        for (int s : f.blocks[b].succ) {
+        for (int s : f.blocks[b].succ) {  // what each successor takes in, less its phis, and their values from here
           if (s < 0) continue;
-          for (size_t v = 0; v < n; v++) if (in[s][v]) live[v] = true;
+          std::vector<bool> takes = in[s];
           int idx = int(std::find(f.blocks[s].preds.begin(), f.blocks[s].preds.end(), b) - f.blocks[s].preds.begin());
-          for (int ph : phis(s)) {
-            live[ph] = false;
-            if (int a = R(f.ins[ph].args[idx]); tracked(a)) live[a] = true;
-          }
+          auto ps = phis(s);
+          for (int ph : ps) takes[ph] = false;  // (all first: a phi may be another's value, as when two swap)
+          for (int ph : ps)
+            if (int a = R(f.ins[ph].args[idx]); tracked(a)) takes[a] = true;
+          for (size_t v = 0; v < n; v++) if (takes[v]) live[v] = true;
         }
         if (live != out[b]) out[b] = live, again = true;
         auto& code = f.blocks[b].code;
