@@ -1010,6 +1010,7 @@ Compiled programFromSource(const std::string& path) {
 }
 #endif
 
+#ifndef __wasm__  // (the native binary's commands: fopen would bring WASI's preopened directories into fut.wasm)
 // ---- fut profile diff a.prof b.prof [--json]: what moved between two profiles, by declaration ----
 // Each function is keyed by its file's name and its own, and its hashes say why it moved: its own code changed (hash),
 // or only what it calls did (deep), or neither did and the time moved because its callers or the input did.
@@ -1289,3 +1290,4 @@ int profileImport(const std::string& in, const std::string& out) {
   fwrite(o.data(), 1, o.size(), f), fclose(f);
   return 0;
 }
+#endif
