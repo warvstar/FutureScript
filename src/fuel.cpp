@@ -49,6 +49,22 @@ V n_budget(V nv, V f) {
   unwindTo(depth);
   return r;
 }
+// expect steps { ... }: steps@begin() before the block, steps@end(what it returned) after: the steps taken between
+// (fuel only goes down, and a budget closed inside gives back only what it didn't use). The fuel is kept here, not
+// returned: near 2^62 a double can't hold it exactly. A block that threw leaves its entry, dropped by the next end.
+TLS std::vector<int64_t> stepMarks;
+ISO_LOCAL(stepMarks);
+V stepsBegin() {
+  if (!stepsOn) ERR("@budget expect steps can't count steps: this code was compiled without step counting");
+  stepMarks.push_back(vm->fuel);
+  return box((double)(stepMarks.size() - 1));
+}
+V stepsEnd(V mark) {
+  size_t i = (size_t)num(mark);
+  int64_t n = stepMarks[i] - vm->fuel;
+  stepMarks.resize(i);
+  return box((double)n);
+}
 V n_stepCount() {  // the steps taken inside the innermost budget, or since the program started
   return box(double(open.empty() ? FREE - vm->fuel : open.back().given - vm->fuel));
 }
@@ -64,5 +80,5 @@ void budgetYieldCheck() {
 }
 void fuelInit() {
   vm->helpers[H_FUEL] = (void*)rt_fuel, vm->helpers[H_BUDGET] = (void*)rt_budget;
-  native<n_budget>("budget"), native<n_stepCount>("stepCount");
+  native<n_budget>("budget"), native<n_stepCount>("stepCount"), native<stepsBegin>("steps@begin"), native<stepsEnd>("steps@end");
 }

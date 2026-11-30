@@ -2805,15 +2805,17 @@ struct Compiler : Gen, Namespaces {
     ExpectSite s{file, "", "", "", line};
     const char* start = tokStart(cur);
     bool throws = s.throws = atKw(S_throws) && peekIs('{'), prints = atKw(S_prints) && peekIs('{'), lnum = false;
-    bool allocs = atKw(S_allocs) && peekIs('{');
+    static const int stepsSym = intern("steps");
+    bool steps = cur.t == T_ID && cur.sym == stepsSym && peekIs('{');
+    bool allocs = (atKw(S_allocs) && peekIs('{')) || steps;
     int lh = NOH;
-    if (allocs) {  // how many objects the block allocated (gcAllocations)
+    if (allocs) {  // how many objects the block allocated (gcAllocations), or steps it took (fuel.cpp)
       next();
-      callNative("allocs@begin", false);
+      callNative(steps ? "steps@begin" : "allocs@begin", false);
       int a = slot();
       st(0, a), block(), ld(0, a), F->depth = a;
-      callNative("allocs@end", true);
-      s.left = "allocs { ... }";
+      callNative(steps ? "steps@end" : "allocs@end", true);
+      s.left = steps ? "steps { ... }" : "allocs { ... }";
     } else if (prints) {  // what print() wrote inside, as a string; a throw stops the capture and goes on
       next();
       callNative("capture@begin", false);
@@ -2836,7 +2838,7 @@ struct Compiler : Gen, Namespaces {
       singleComparison();
       s.op = opOf(t), s.right.assign(rs, prevEnd);
       if (prec(cur.t) && !(part && at(T_AND))) {  // `expect a == b || c`: one condition, checked for truthiness
-        if (throws || prints || allocs) fail("@syntax expect %s { } compares with one value", throws ? "throws" : prints ? "prints" : "allocs");
+        if (throws || prints || allocs) fail("@syntax expect %s { } compares with one value", throws ? "throws" : prints ? "prints" : steps ? "steps" : "allocs");
         mv(1, 0), ld(0, ls), binop(s.op);
         bool n = false;
         int h = NOH;
@@ -2845,7 +2847,7 @@ struct Compiler : Gen, Namespaces {
     } else if (!throws && !prints && !allocs) binRest(part ? 3 : 1, lnum, lh), st(0, ls), s.left.assign(start, prevEnd), imm(0, NIL);
     else imm(0, NIL);
     st(0, slot());
-    s.text = throws || prints || allocs ? (throws ? "throws { ... }" : prints ? "prints { ... }" : "allocs { ... }") + std::string(afterLeft, prevEnd)
+    s.text = throws || prints || allocs ? (throws ? "throws { ... }" : prints ? "prints { ... }" : steps ? "steps { ... }" : "allocs { ... }") + std::string(afterLeft, prevEnd)
                                         : std::string(start, prevEnd);
     imm(0, box((double)expectSite(std::move(s)))), st(0, siteAt);
     callWindow(base, 3, 0, false);
@@ -3894,7 +3896,8 @@ struct Compiler : Gen, Namespaces {
         topTry |= tryWord(t) && open.empty();  // a try in top-level code
         if (!editorCheck && t.t == T_ID && !stepsOn) {  // names budget or stepCount: instrument the code (fuel.cpp)
           static const int b = intern("budget"), c = intern("stepCount");
-          stepsOn = t.sym == b || t.sym == c;
+          static const int st = intern("steps");
+          stepsOn = t.sym == b || t.sym == c || (t.sym == st && p.t == T_ID && p.sym == S_expect);  // (and expect steps { })
         }
         if (t.t == T_ID && t.sym == S_pub && !depth) {
           Lexer s = L;

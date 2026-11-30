@@ -218,6 +218,7 @@ test "t" {
   expect throws { nil.x } == "nil has no field 'x'"
   expect prints { print(1) } == "1\n"
   expect allocs { [1] } <= 1
+  expect steps { [1] } <= 1   // steps: each call and each loop iteration (budget())
   expect grows allocs { n -> [n] } like "1"   // or: expect grows { n -> ... } like "n log n"
 }
 ```

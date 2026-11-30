@@ -2770,6 +2770,10 @@
             {
               "type": "STRING",
               "value": "allocs"
+            },
+            {
+              "type": "STRING",
+              "value": "steps"
             }
           ]
         },
@@ -4728,6 +4732,10 @@
         {
           "type": "STRING",
           "value": "allocs"
+        },
+        {
+          "type": "STRING",
+          "value": "steps"
         },
         {
           "type": "STRING",
