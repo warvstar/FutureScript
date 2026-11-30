@@ -17,8 +17,9 @@
 #include <array>
 #include <cstring>
 #include <optional>
-#if !ONE_THREAD && !defined(__wasm__)
-#include <thread>
+#if !ONE_THREAD  // (natively, and fut-mt.wasm, whose threads are web workers over shared memory)
+#include <csetjmp>
+#include <pthread.h>
 #include <unistd.h>
 #define GPU_THREADS 1
 #else
@@ -1351,6 +1352,12 @@ struct Run {
 // do itself Run does for one lane at a time, reading and setting that lane's slots: the same code, so the same bits.
 // Lanes run interleaved, node by node, so invocations that race (one reading what another sets) may see other values
 // than one after another would; a GPU's may too.
+// a thread's gangs' spare scratch words (Gang::Vals), kept from one gang to the next
+static std::vector<std::vector<W>>& gangSpares() {
+  static TLS std::vector<std::vector<W>>* s;
+  if (!s) s = new std::vector<std::vector<W>>;  // (never freed: a thread's, as long as it runs)
+  return *s;
+}
 struct Gang {
   using M = uint64_t;
   const Unit& u;
@@ -1404,9 +1411,37 @@ struct Gang {
   }
   void byLanes(int x, M m, W* out) { each(m, [&](int l) { byLane(x, l, out); }); }
 
+  // scratch words, lane by lane: taken from the thread's spares and given back, so gangs malloc only as a thread starts
+  // (fut-mt.wasm's malloc, wasi-libc's, is one lock every thread takes)
+  std::vector<std::vector<W>>& spare = gangSpares();
+  struct Vals {
+    Gang* g = nullptr;
+    std::vector<W> v;
+    Vals() = default;
+    Vals(Gang& gang, size_t n) : g(&gang) {
+      if (!g->spare.empty()) v = std::move(g->spare.back()), g->spare.pop_back();
+      v.assign(n, 0);
+    }
+    Vals(Vals&& o) noexcept : g(o.g), v(std::move(o.v)) { o.g = nullptr; }
+    Vals& operator=(Vals&& o) noexcept {
+      give();
+      g = o.g, v = std::move(o.v), o.g = nullptr;
+      return *this;
+    }
+    ~Vals() { give(); }
+    void give() {
+      if (g && v.capacity()) g->spare.push_back(std::move(v));
+      g = nullptr;
+    }
+    W* data() { return v.data(); }
+    W& operator[](size_t i) { return v[i]; }
+    auto begin() { return v.begin(); }
+    auto end() { return v.end(); }
+  };
+
   // ---- expressions: x's value for the lanes in m, into out (lane by lane) ----
-  std::vector<W> value(int x, M m) {
-    std::vector<W> v((size_t)std::max(1, words(at(x).ty)) * L);
+  Vals value(int x, M m) {
+    Vals v(*this, (size_t)std::max(1, words(at(x).ty)) * L);
     eval(x, m, v.data());
     return v;
   }
@@ -1461,13 +1496,13 @@ struct Gang {
       case FIELD: {
         const Node& b = at(kid(n, 0));
         if (isGroup(b.ty)) return byLanes(x, m, out);
-        std::vector<W> s = value(kid(n, 0), m);
+        Vals s = value(kid(n, 0), m);
         int o = r.fieldAt(b.ty - STRUCT, n.a);
         copy(m, out, s.data() + (size_t)o * L, k);
         return;
       }
       case SWIZZLE: {
-        std::vector<W> v = value(kid(n, 0), m);
+        Vals v = value(kid(n, 0), m);
         for (size_t i = 0; i < n.s.size(); i++) {
           const char* c = strchr("xyzw", n.s[i]);
           int from = c ? int(c - "xyzw") : int(strchr("rgba", n.s[i]) - "rgba");
@@ -1494,7 +1529,7 @@ struct Gang {
         return;
       case BIN: return binary(n, m, out);
       case SELECT: {
-        std::vector<W> c = value(kid(n, 0), m);
+        Vals c = value(kid(n, 0), m);
         M yes = 0;
         each(m, [&](int l) { if (c[l]) yes |= M(1) << l; });
         eval(kid(n, 1), m & yes, out);
@@ -1504,7 +1539,7 @@ struct Gang {
       case CONV: {
         int from = at(kid(n, 0)).ty;
         if (isWide(n.ty) || isWide(from)) {
-          std::vector<W> v = value(kid(n, 0), m);
+          Vals v = value(kid(n, 0), m);
           int kf = words(from);
           each(m, [&](int l) {
             W in[2] = {v[l], kf > 1 ? v[L + l] : 0}, o[2];
@@ -1525,13 +1560,13 @@ struct Gang {
       case CALL: {
         const Fn& f = u.fns[n.a];
         int aw = r.argWords(n.a);
-        std::vector<W> args((size_t)std::max(1, aw) * L);
+        Vals args(*this, (size_t)std::max(1, aw) * L);
         for (int i = 0, o = 0; i < n.nk; i++) eval(kid(n, i), m, args.data() + (size_t)o * L), o += words(f.types[i]);
         return call(n.a, args.data(), m, out);
       }
       case BUILTIN: return builtin(n, x, m, out);
       case METHOD: {
-        std::vector<W> a = value(kid(n, 0), m), b = n.nk > 1 ? value(kid(n, 1), m) : std::vector<W>();
+        Vals a = value(kid(n, 0), m), b = n.nk > 1 ? value(kid(n, 1), m) : Vals();
         int ka = words(at(kid(n, 0)).ty), kb = n.nk > 1 ? words(at(kid(n, 1)).ty) : 0;
         each(m, [&](int l) {
           W la[4], lb[4], lo[4];
@@ -1567,11 +1602,11 @@ struct Gang {
       eval(kid(n, 0), m, out);
       M more = 0;
       each(m, [&](int l) { out[l] = out[l] != 0; if ((op == T_AND) == (out[l] != 0)) more |= M(1) << l; });
-      std::vector<W> b = value(kid(n, 1), m & more);
+      Vals b = value(kid(n, 1), m & more);
       each(m & more, [&](int l) { out[l] = b[l] != 0; });
       return;
     }
-    std::vector<W> a = value(kid(n, 0), m), b = value(kid(n, 1), m);
+    Vals a = value(kid(n, 0), m), b = value(kid(n, 1), m);
     int k = words(n.ty), ka = words(lt), kb = words(rt);
     if ((n.ty == F32 || isVec(n.ty)) && !isHalf(n.ty) && !isMat(lt) && !isMat(rt) && (lt == F32 || isVec(lt)) && (rt == F32 || isVec(rt))) {
       for (int i = 0; i < k; i++) {
@@ -1614,13 +1649,13 @@ struct Gang {
             top.name.c_str(), n.s.c_str(), top.file.c_str(), n.line);
       if (n.a == B_BARRIER) return;  // (they're all here: what each set before it, the others read after it)
       int xk = n.nk ? words(at(kid(n, 0)).ty) : 0;
-      std::vector<W> a = n.nk ? value(kid(n, 0), m) : std::vector<W>(), d = n.nk > 1 ? value(kid(n, 1), m) : std::vector<W>();
+      Vals a = n.nk ? value(kid(n, 0), m) : Vals(), d = n.nk > 1 ? value(kid(n, 1), m) : Vals();
       std::vector<std::vector<W>> lanes(L, std::vector<W>(xk + 1));
       for (int l = 0; l < L; l++) {
         for (int i = 0; i < xk; i++) lanes[l][i] = a[(size_t)i * L + l];
         if (n.nk > 1) lanes[l][xk] = d[l];
       }
-      std::vector<W> o(std::max(1, k));
+      Vals o(*this, std::max(1, k));
       for (int first = 0; first < L; first += sub) {
         int cnt = std::min(sub, L - first);
         std::vector<const W*> args;
@@ -1640,8 +1675,8 @@ struct Gang {
       return;
     }
     if (Run::isMath(n.a)) {
-      std::vector<W> a = value(kid(n, 0), m), b = n.nk > 1 ? value(kid(n, 1), m) : std::vector<W>(),
-                     c = n.nk > 2 ? value(kid(n, 2), m) : std::vector<W>();
+      Vals a = value(kid(n, 0), m), b = n.nk > 1 ? value(kid(n, 1), m) : Vals(),
+                     c = n.nk > 2 ? value(kid(n, 2), m) : Vals();
       int ka = words(at(kid(n, 0)).ty), kb = n.nk > 1 ? words(at(kid(n, 1)).ty) : 0, kc = n.nk > 2 ? words(at(kid(n, 2)).ty) : 0;
       each(m, [&](int l) {
         W la[4], lb[4], lc[4], lo[4];
@@ -1660,7 +1695,7 @@ struct Gang {
       return;
     }
     if (n.a == B_UNPACK) {
-      std::vector<W> a = value(kid(n, 0), m);
+      Vals a = value(kid(n, 0), m);
       each(m, [&](int l) { for (int i = 0; i < 4; i++) out[(size_t)i * L + l] = B((float)((a[l] >> (8 * i)) & 255) / 255.0f); });
       return;
     }
@@ -1673,7 +1708,7 @@ struct Gang {
     if (r.groupList(b)) return storageRead(n, x, m, out);
     if (isArray(b.ty) && b.op == LOCAL) {  // a local list's element, in each lane's slots
       const Array& a = u.arrays[b.ty - ARRAY];
-      std::vector<W> i = value(kid(n, 1), m);
+      Vals i = value(kid(n, 1), m);
       int e = words(a.elem);
       each(m, [&](int l) {
         if (i[l] >= a.n) { LaneRun lr(*this, l); r.fail(n, "index %ld of a list of %ld", (long)i[l], (long)a.n); }
@@ -1683,7 +1718,7 @@ struct Gang {
       return;
     }
     if (isArray(b.ty)) return byLanes(x, m, out);
-    std::vector<W> v = value(kid(n, 0), m), i = value(kid(n, 1), m);
+    Vals v = value(kid(n, 0), m), i = value(kid(n, 1), m);
     int sz = size(b.ty);
     each(m, [&](int l) {
       if (i[l] >= (W)sz) { LaneRun lr(*this, l); r.fail(n, isMat(b.ty) ? "index %ld of a matrix of %ld columns" : "index %ld of a vector of %ld", (long)i[l], (long)sz); }
@@ -1695,7 +1730,7 @@ struct Gang {
   // for a group passed on differently), its bytes read where they are
   void storageRead(const Node& n, int x, M m, W* out) {
     const Node& b = at(kid(n, 0));
-    std::vector<W> g = value(kid(b, 0), m);
+    Vals g = value(kid(b, 0), m);
     int l0 = first(m);
     bool one = true;
     each(m, [&](int l) { one = one && g[l] == g[l0]; });
@@ -1710,7 +1745,7 @@ struct Gang {
     if (!r.packed(b, v, p, bytes)) return byLanes(x, m, out);
     W len = (W)(bytes / r.strideB(n.ty));
     int st = r.strideB(n.ty), k = words(n.ty);
-    std::vector<W> i = value(kid(n, 1), m);
+    Vals i = value(kid(n, 1), m);
     bool plain = !isHalf(n.ty) && r.sizeB(n.ty) == 4 * k && !isStruct(n.ty) && !isMat(n.ty) && !isArray(n.ty) && (k == 1 || isVec(n.ty));
     each(m, [&](int l) {
       if (i[l] >= len) { LaneRun lr(*this, l); r.fail(n, "index %ld of a storage list of %ld", (long)i[l], (long)len); }
@@ -1742,12 +1777,12 @@ struct Gang {
     switch (n.op) {
       case VAR: {
         int k = words(n.ty);
-        std::vector<W> v = value(kid(n, 0), m);
+        Vals v = value(kid(n, 0), m);
         each(m, [&](int l) { W* s = slotOf(l, n.a); for (int i = 0; i < k; i++) s[i] = v[(size_t)i * L + l]; });
         return;
       }
       case CALL: case BUILTIN: {  // its result unused
-        std::vector<W> v((size_t)std::max(2, words(n.ty)) * L);
+        Vals v(*this, (size_t)std::max(2, words(n.ty)) * L);
         eval(x, m, v.data());
         return;
       }
@@ -1756,7 +1791,7 @@ struct Gang {
         int conds = (n.nk - n.b) / 2;
         M rest = m;
         for (int i = 0; i < conds && rest; i++) {
-          std::vector<W> c = value(kid(n, 2 * i), rest);
+          Vals c = value(kid(n, 2 * i), rest);
           M yes = 0;
           each(rest, [&](int l) { if (c[l]) yes |= M(1) << l; });
           if (yes) block(kid(n, 2 * i + 1), yes);
@@ -1775,7 +1810,7 @@ struct Gang {
       case CONTINUE: fr->cont |= m; return;
       case DISCARD: discarded |= m; return;
       case SWITCH: {
-        std::vector<W> v = value(kid(n, 0), m);
+        Vals v = value(kid(n, 0), m);
         M rest = m;
         int otherwise = -1;
         for (int i = 1; i < n.nk; i++) {
@@ -1798,10 +1833,10 @@ struct Gang {
     M outerBrk = fr->brk, outerCont = fr->cont;
     fr->brk = fr->cont = 0;
     bool isFor = n.op == FOR;
-    std::vector<W> end;
+    Vals end;
     if (isFor) {
       end = value(kid(n, 1), m);
-      std::vector<W> from = value(kid(n, 0), m);
+      Vals from = value(kid(n, 0), m);
       each(m, [&](int l) { *slotOf(l, n.a) = B(F(from[l])); });
     }
     for (;;) {
@@ -1810,7 +1845,7 @@ struct Gang {
       M go = 0;
       if (isFor) each(on, [&](int l) { if (F(*slotOf(l, n.a)) < F(end[l])) go |= M(1) << l; });
       else {
-        std::vector<W> c = value(kid(n, 0), on);
+        Vals c = value(kid(n, 0), on);
         each(on, [&](int l) { if (c[l]) go |= M(1) << l; });
       }
       m = go;  // (lanes whose condition failed are done with it)
@@ -1824,9 +1859,9 @@ struct Gang {
   void assign(const Node& n, M m) {
     const Node& t = at(kid(n, 0));
     int k = words(t.ty);
-    std::vector<W> v = value(kid(n, 1), m);
+    Vals v = value(kid(n, 1), m);
     if (r.stored(kid(n, 0))) {  // a resource's part: Run sets it, a lane at a time (its places found in its slots)
-      std::vector<W> w(std::max(1, k));
+      Vals w(*this, std::max(1, k));
       each(m, [&](int l) {
         for (int i = 0; i < k; i++) w[i] = v[(size_t)i * L + l];
         LaneRun lr(*this, l);
@@ -1841,7 +1876,7 @@ struct Gang {
     const Node& b = at(kid(t, 0));  // the local vector, or list
     if (isArray(b.ty)) {
       const Array& a = u.arrays[b.ty - ARRAY];
-      std::vector<W> i = value(kid(t, 1), m);
+      Vals i = value(kid(t, 1), m);
       each(m, [&](int l) {
         if (i[l] >= a.n) { LaneRun lr(*this, l); r.fail(t, "index %ld of a list of %ld", (long)i[l], (long)a.n); }
         W* s = slotOf(l, b.a) + (size_t)i[l] * words(a.elem);
@@ -1849,7 +1884,7 @@ struct Gang {
       });
       return;
     }
-    std::vector<W> i;
+    Vals i;
     if (t.op != SWIZZLE) i = value(kid(t, 1), m);
     each(m, [&](int l) {
       W c;
@@ -1866,6 +1901,7 @@ struct Gang {
     const std::vector<int>& at = r.offsetsOf(f);
     Frame me;
     me.fn = &u.fns[f], me.size = at.back(), me.at = &at, me.ret = out;
+    if (!spare.empty()) me.w = std::move(spare.back()), spare.pop_back();
     me.w.assign((size_t)me.size * L, 0);
     int aw = r.argWords(f);
     each(m, [&](int l) { W* s = me.w.data() + (size_t)l * me.size; for (int i = 0; i < aw; i++) s[i] = args[(size_t)i * L + l]; });
@@ -1873,6 +1909,7 @@ struct Gang {
     fr = &me;
     block(u.fns[f].body, m);
     fr = outer;
+    spare.push_back(std::move(me.w));
   }
 };
 
@@ -2575,6 +2612,67 @@ V n_gpuDraw(V o) {
 // map); each workgroup's memory is its own, zeroed. A workgroup whose fns meet (a barrier, a subgroup's operation) runs as
 // Run::Meet runs it; each meeting is in uniform control flow (WGSL's rule), so every invocation of a workgroup meets at
 // the same ones, in the same order.
+#if GPU_THREADS
+// gpuDispatch's crew: threads started as a dispatch first wants them and kept, each waiting for the next (in
+// fut-mt.wasm a thread is a web worker, which takes a while to start). One dispatch at a time has them.
+struct GpuFailed { std::string code, msg; };
+static TLS jmp_buf* crewBack;
+static TLS GpuFailed* crewFailed;
+static struct Crew {
+  pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;  // held by the dispatch the crew works for
+  pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+  pthread_cond_t go = PTHREAD_COND_INITIALIZER, done = PTHREAD_COND_INITIALIZER;
+  std::vector<uint64_t> born;  // each thread: the job it was started after (it takes the next)
+  const std::function<void(uint32_t)>* job = nullptr;
+  uint32_t n = 0, left = 0;    // this job's parts (the caller's 0, thread i's i + 1); threads not yet done with theirs
+  uint64_t gen = 0;            // the jobs given
+} crew;
+static void* crewMain(void* arg) {
+  uint32_t me = (uint32_t)(uintptr_t)arg;
+  pthread_mutex_lock(&crew.mu);
+  uint64_t seen = crew.born[me];
+  for (;;) {
+    while (crew.gen == seen) pthread_cond_wait(&crew.go, &crew.mu);
+    seen = crew.gen;  // (one it isn't in it may miss: the next can't come until those in it are done)
+    if (me + 1 >= crew.n) continue;
+    const auto* job = crew.job;
+    pthread_mutex_unlock(&crew.mu);
+    (*job)(me + 1);
+    pthread_mutex_lock(&crew.mu);
+    if (--crew.left == 0) pthread_cond_signal(&crew.done);
+  }
+}
+// job(0) on this thread and job(1 .. n-1) on the crew's, returning when all are done; false (nothing run) if another
+// dispatch has the crew
+static bool crewRun(uint32_t n, const std::function<void(uint32_t)>& job) {
+  if (pthread_mutex_trylock(&crew.one)) return false;
+  pthread_mutex_lock(&crew.mu);
+  while (crew.born.size() + 1 < n) {
+    crew.born.push_back(crew.gen);
+    pthread_t th;
+    pthread_attr_t a;
+    pthread_attr_init(&a), pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    int e = pthread_create(&th, &a, crewMain, (void*)(uintptr_t)(crew.born.size() - 1));
+    pthread_attr_destroy(&a);
+    if (e) { crew.born.pop_back(); break; }
+  }
+  if (crew.born.size() + 1 < n) {  // (no more threads to be had: on its own thread)
+    pthread_mutex_unlock(&crew.mu), pthread_mutex_unlock(&crew.one);
+    return false;
+  }
+  crew.job = &job, crew.n = n, crew.left = n - 1, crew.gen++;
+  pthread_cond_broadcast(&crew.go);
+  pthread_mutex_unlock(&crew.mu);
+  job(0);
+  pthread_mutex_lock(&crew.mu);
+  while (crew.left) pthread_cond_wait(&crew.done, &crew.mu);
+  crew.job = nullptr;
+  pthread_mutex_unlock(&crew.mu);
+  pthread_mutex_unlock(&crew.one);
+  return true;
+}
+#endif
+
 V n_gpuDispatch(V f, V o) {
   if (!is(f, K::Fn)) ERR("@argument gpuDispatch(f, o): f is a gpu compute fn, got %s", typeName(f));
   std::shared_ptr<const Unit> p = gpuUnitOf(as<::Fn>(f)->name);
@@ -2665,7 +2763,11 @@ V n_gpuDispatch(V f, V o) {
   uint32_t threads = tv == NIL ? 0 : whole(tv, 1, 256, "threads");
 #if GPU_THREADS
   if (threads == 0) {
+#if __wasm__
+    long cores = hostCores();
+#else
     long cores = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
     threads = (uint32_t)std::clamp<uint64_t>(workgroups * size / 4096, 1, (uint64_t)std::clamp(cores, 1L, 64L));
   }
   for (auto [gi, t] : given)  // (a uniform's map or a texture's image is read by name, which may make a value too)
@@ -2814,22 +2916,29 @@ V n_gpuDispatch(V f, V o) {
   }
 #if GPU_THREADS
   // each thread a range of workgroups, in order; an error in one stops them all (at their next workgroup's start, so
-  // the one raised is the first range's to fail)
-  struct Failed { std::string code, msg; };
-  std::vector<std::optional<Failed>> failed(threads);
-  std::vector<std::thread> ts;
-  for (uint32_t t = 0; t < threads; t++)
-    ts.emplace_back([&, t] {
-      uint64_t w0 = workgroups * t / threads, w1 = workgroups * (t + 1) / threads;
-      rtErrorTrap = [](const char* code, const char* msg) { throw Failed{code ? code : "", msg}; };
-      try {
-        runs(owns[t], w0, w1, true);
-      } catch (Failed& f) {
-        failed[t] = f;
-      }
-      rtErrorTrap = nullptr;
-    });
-  for (auto& t : ts) t.join();
+  // the one raised is the first range's to fail). The caller runs the first range, the crew's threads the others.
+  std::vector<std::optional<GpuFailed>> failed(threads);
+  std::function<void(uint32_t)> part = [&](uint32_t t) {
+    uint64_t w0 = workgroups * t / threads, w1 = workgroups * (t + 1) / threads;
+#if __wasm__  // (no C++ exceptions: back by longjmp, past the gang's destructors, whose memory an error leaks)
+    jmp_buf back;
+    GpuFailed f;
+    crewBack = &back, crewFailed = &f;
+    rtErrorTrap = [](const char* code, const char* msg) { *crewFailed = GpuFailed{code ? code : "", msg}, longjmp(*crewBack, 1); };
+    if (!setjmp(back)) runs(owns[t], w0, w1, true);
+    else failed[t] = f;
+#else
+    rtErrorTrap = [](const char* code, const char* msg) { throw GpuFailed{code ? code : "", msg}; };
+    try {
+      runs(owns[t], w0, w1, true);
+    } catch (GpuFailed& f) {
+      failed[t] = f;
+    }
+#endif
+    rtErrorTrap = nullptr;
+  };
+  if (!crewRun(threads, part))  // (the crew busy with another isolate's dispatch: this one on its own thread)
+    for (uint32_t t = 0; t < threads; t++) part(t);
   for (auto& f : failed)
     if (f) {
       std::string fmt = f->code.empty() ? "%s" : "@" + f->code + " %s";
