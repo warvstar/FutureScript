@@ -923,7 +923,7 @@ int main(int argc, char** argv) {
   int profilePassWanted = PASS_COUNTS, profileRepeat = 1;
   std::vector<std::string> profilePassList, passArgs;  // --passes; and the arguments each pass gets besides
   bool record = false;
-  const char* usage = "usage: fut [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log | --profile out [--pass counts|samples|wall | --time f,g] [--passes p,q --repeat n]] [file.fut]   (no file: REPL)\n"
+  const char* usage = "usage: fut [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log | --profile out [--pass counts|samples|wall | --time f,g] [--passes p,q --repeat n]] [--warm run.prof] [file.fut]   (no file: REPL)\n"
                       "       fut --save-patch out file.fut   (the program compiled: this binary runs it with fut --patch out)\n"
                       "       fut bundle [-o App.app] file.fut   (a macOS app that runs it without its sources)\n"
                       "       fut --publish dir file.fut   (a patch in dir each time it changes: fut-run dir follows them)\n"
@@ -970,6 +970,9 @@ int main(int argc, char** argv) {
     else if (a == "--publish" && i + 1 < argc && !testMode && !WASM) publishDir = argv[++i];
     else if ((a == "--record" || a == "--replay") && i + 1 < argc && !testMode) record = a == "--record", replayLog = argv[++i];
     else if (a == "--profile" && i + 1 < argc && !testMode) profilePath = argv[++i];
+    else if (a == "--warm" && i + 1 < argc && !testMode) {  // a profile's functions that went to tier 2 start nearly hot
+      if (!seedProfile(argv[++i])) return fprintf(stderr, "fut: can't read the profile %s\n", argv[i]), 2;
+    }
     else if (a == "--pass" && i + 1 < argc && !testMode) {  // what --profile measures: counts (exact), samples (time)
       std::string p = argv[++i];
       if (p == "counts") profilePassWanted = PASS_COUNTS;

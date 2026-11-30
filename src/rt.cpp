@@ -137,6 +137,13 @@ static void polyClear(int first) {  // (under icMu)
   std::erase_if(polys, [&](auto& e) { return e.first >= first; });
   if (first < MAXIC) memset(polyMega + first, 0, MAXIC - first);
 }
+void icPreset(int ic, uint64_t val) {
+  Locked g(icMu);
+  TSAN_UNSEEN_BEGIN();
+  for (VM* v : vms) v->ics[ic].val = val;
+  TSAN_UNSEEN_END();
+}
+std::set<std::string> seedNames;
 int newIC(bool set) {
   Locked g(icMu);
   if (nics == MAXIC) compileFail("too many inline caches", false);

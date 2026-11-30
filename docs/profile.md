@@ -195,6 +195,23 @@ WGSL pipeline drew into, are read back after it (a WGSL draw into the frame isn'
 CPU's model, the same on every machine: what a particular GPU does with them (its subgroup size, its caches) is the
 GPU's timestamps' and counters' to say.
 
+## Starting warm
+
+A function goes to tier 2 (the optimizing compiler) after 1000 calls (`FUT_HOT`), and until then runs as tier 1
+does. A profile records the functions that went there, or (counting keeps functions in tier 1) were called often
+enough to: `{"type":"tier","name"}`. Given it, a run starts them nearly hot, 32 calls from tier 2, enough for their
+inline caches to see their types:
+
+```
+fut --profile run.prof game.fut
+fut --warm run.prof game.fut
+```
+
+A hot reload does the same for what it recompiles: a function that was in tier 2 before the reload starts nearly hot
+again instead of counting to 1000 calls, so a live update isn't slow for the first seconds after it. Which functions
+start warm comes from the profile, never from timing: replaying a warm run with the same `--warm` profile tiers the
+same functions at the same calls.
+
 ## What a profile can't promise
 
 - Memory: collection is conservative (it scans stacks for anything that looks like a pointer), so what is retained,

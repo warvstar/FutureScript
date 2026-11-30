@@ -285,6 +285,8 @@ struct Loop { std::vector<int> brk, cont; Jumps exit; size_t tries = 0; int top 
               Loop* outer = nullptr; int label = -1;  // the loop around it; `name: for`: name
               std::bitset<1024> at, out; std::vector<std::pair<int, int>> assumed; };
 constexpr int HOT = 1000;  // calls before a function is compiled again (tier 2)
+u32 hotCalls();             // HOT, or FUT_HOT's (natively; wasm: hotAt)
+constexpr int SEED_CALLS = 32;  // a seeded function's calls before tier 2 (seedHot): enough for its caches to see its types
 struct TryAt { int r = 0, pc = 0, done = 0; };  // a try being compiled: its record's first slot, branches to patch
 struct FieldSite { int64_t sym; int ic; bool set; };  // a field access tier 1 compiled, and its inline cache (opt's feedback)
 // A lambda tier 1 compiled in a function, for compiling that function again (tiering): its Fn, its captures (by name:

@@ -3146,7 +3146,7 @@ struct Compiler : Gen, Namespaces {
     bool lamTier = f.parVar < 0 && !owner.ends_with(".inv@") && !lx.internal && *textAt == (f.arrow ? '{' : '(');  // (not a contract's)
     bool gpuRun = gpuBody && cls < 0 && !f.lambda && !f.test && !tiering && !nav && !editorCheck;
     if ((!f.lambda || lamTier) && !f.test && !tiering && !noTier && !editorCheck && !gpuRun && profId < 0)  // (timed: stays tier 1, never inlined)
-      hotCounter(tier = tierFor(tierKey), first, homes);
+      hotCounter(tier = tierFor(tierKey), first, homes), seedHot(tier, tierKey);
     if (gpuRun) gpuCall(nm, ptys);
     if (!evidenceName.empty() && nm == evidenceName && cls < 0 && !f.lambda && !f.test && !tiering && !nav && !editorCheck && !gpuBody) evidenceCall(nm, ptys);
     if (!f.arrow) block();
@@ -5270,7 +5270,7 @@ struct Compiler : Gen, Namespaces {
     for (auto& [q, d] : shifts) changedBodies.push_back(q);  // (inlined code has its lines)
     for (auto& [owner, t] : tiers)  // optimized code that inlined a function whose body changed goes: calls take tier 1
       if (t.fast && std::any_of(t.inlined.begin(), t.inlined.end(), [&](auto& n) { return std::find(changedBodies.begin(), changedBodies.end(), n) != changedBodies.end(); })) {
-        patchStub(t.stub, t.body), jitRetire(t.fast), t.fast = nullptr, t.samples = 0, t.inlined.clear();
+        patchStub(t.stub, t.body), jitRetire(t.fast), t.fast = nullptr, t.samples = 0, t.inlined.clear(), seedHot(&t, owner);
         for (auto [l, c] : t.osr) if (c) jitRetire(c);
         t.osr.clear();
       }
@@ -5379,6 +5379,44 @@ void tierDeopt(void* p, uint64_t tick) {
   tierUp(p, ((Tier*)p)->spec);
 }
 #endif
+u32 hotCalls() {
+#if __wasm__
+  return hotAt;
+#else
+  static const u32 hot = getenv("FUT_HOT") ? (u32)std::clamp(atoi(getenv("FUT_HOT")), 1, 4095) : HOT;  // (testing tiers)
+  return hot;
+#endif
+}
+// A tier-1 body's call counter, set SEED_CALLS short of tier 2, when its function was in tier 2 before this body (a
+// reload compiled it again; or the tier 2 code that inlined a changed callee went) or fut --warm's profile saw it go
+// there: hot code gets fast again after a live update in a few calls, not a thousand. Which code runs changes; what
+// it does doesn't.
+void seedHot(Tier* t, const std::string& key) {
+  if (!t || t->hotIc < 0 || (!t->wasHot && !seedNames.count(key))) return;
+  icPreset(t->hotIc, hotCalls() > SEED_CALLS ? hotCalls() - SEED_CALLS : 0);
+}
+unsigned tierCalls() { return hotCalls(); }
+std::string tierRecords() {
+  Locked code(codeMu);
+  std::string o;
+  std::vector<std::string> names;
+  for (auto& [k, t] : tiers) if (t.wasHot && !k.starts_with("fn@")) names.push_back(k);
+  std::sort(names.begin(), names.end());
+  for (auto& n : names) o += "{\"type\":\"tier\",\"name\":" + quoteJson(n) + "}\n";
+  return o;
+}
+bool seedProfile(const std::string& path) {  // fut --warm run.prof: its {"type":"tier"} records
+  std::string text;
+  if (!readFile(path, text)) return false;
+  static const std::string tag = "{\"type\":\"tier\",\"name\":\"";
+  for (size_t at = 0; (at = text.find(tag, at)) != std::string::npos;) {
+    at += tag.size();
+    size_t end = text.find('"', at);
+    if (end == std::string::npos) break;
+    seedNames.insert(text.substr(at, end - at));
+  }
+  return true;
+}
 void tierUp(void* p, u32 numArgs) {
   ProfActivity act(ACT_COMPILE);
   Locked code(codeMu);
@@ -5386,6 +5424,7 @@ void tierUp(void* p, u32 numArgs) {
   if (!tierKnown(p)) return tierElsewhere(p, numArgs);
 #endif
   Tier& t = *(Tier*)p;
+  struct Hot { Tier& t; ~Hot() { if (t.fast) t.wasHot = true; } } hot{t};
   if (t.fast || t.failed || !t.body) return;  // (another isolate may have just compiled it)
   ImageScope image;
   JitBatch writable;

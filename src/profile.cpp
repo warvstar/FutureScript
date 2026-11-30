@@ -439,7 +439,7 @@ std::string profileReport() {
 static std::string reportOf() {
   if (profilePass == PASS_SAMPLES) return samplesReport();
   if (profilePass == PASS_TIME) return timeReport();
-  if (profilePass == PASS_WALL) return "{\"type\":\"profile\",\"version\":1,\"pass\":\"wall\"" + runFields() + "}\n" + framesReport();
+  if (profilePass == PASS_WALL) return "{\"type\":\"profile\",\"version\":1,\"pass\":\"wall\"" + runFields() + "}\n" + tierRecords() + framesReport();
   credit();
   std::lock_guard<std::mutex> lock(entriesMu);
   std::vector<const Entry*> ran;
@@ -456,7 +456,11 @@ static std::string reportOf() {
          ",\"end\":" + std::to_string(e->end) + ",\"hash\":" + jsonStr(e->hash) + (e->deep.empty() ? "" : ",\"deep\":" + jsonStr(e->deep)) + (e->open ? ",\"deepOpen\":true" : "") + ",\"calls\":" + std::to_string(e->calls.load()) +
          ",\"iters\":" + std::to_string(e->iters.load()) + ",\"allocs\":" + std::to_string(e->allocs.load()) +
          (frameRecs.empty() ? "" : ",\"callsPerFrame\":" + histJson(e->callsHist, 48)) + (frameRecs.empty() || !e->iters ? "" : ",\"itersPerFrame\":" + histJson(e->itersHist, 48)) + "}\n";
-  return o + framesReport();
+  // (counted fns stay in tier 1: the ones called often enough to have gone to tier 2 are recorded as if they had, for --warm)
+  std::string tiered = tierRecords();
+  for (const Entry* e : ran)
+    if (std::string r = "{\"type\":\"tier\",\"name\":" + jsonStr(e->name) + "}\n"; tierCalls() && e->calls >= tierCalls() && tiered.find(r) == std::string::npos) tiered += r;
+  return o + tiered + framesReport();
 }
 
 static V n_frameMark() { return profileFrame(), NIL; }  // a frame ended, for a program that doesn't call present()
@@ -647,7 +651,7 @@ static std::string samplesReport() {
          ",\"native\":" + std::to_string(a.native) + ",\"compile\":" + std::to_string(a.compile) + ",\"gc\":" + std::to_string(a.gc) + ",\"total\":" + std::to_string(a.total) + "}\n";
   for (auto& [k, n] : lines) o += "{\"type\":\"line\",\"file\":" + jsonStr(k.first) + ",\"line\":" + std::to_string(k.second) + ",\"self\":" + std::to_string(n) + "}\n";
   for (auto& [st, n] : stacks) o += "{\"type\":\"stack\",\"stack\":" + jsonStr(st) + ",\"n\":" + std::to_string(n) + "}\n";
-  return o + framesReport();
+  return o + tierRecords() + framesReport();
 }
 #else
 uint8_t* profileActivitySlot() { return nullptr; }
@@ -680,7 +684,7 @@ static std::string timeReport() {
     o += "{\"type\":\"fn\",\"file\":" + jsonStr(e.file) + ",\"name\":" + jsonStr(e.name) + ",\"line\":" + std::to_string(e.line) + ",\"end\":" + std::to_string(e.end) +
          ",\"hash\":" + jsonStr(e.hash) + (e.deep.empty() ? "" : ",\"deep\":" + jsonStr(e.deep)) + b + hist + "}}\n";
   }
-  return o + framesReport();
+  return o + tierRecords() + framesReport();
 }
 void profileTime(const std::string& names) {  // --time f,g
   size_t a = 0;

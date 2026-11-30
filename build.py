@@ -314,7 +314,7 @@ def test(exe, only=()):
     return failed
 
 
-def live(exe, files, edits, settle=0.4, timeout=6):
+def live(exe, files, edits, settle=0.4, timeout=6, flags=()):
     """Run files[0] with -w, apply edits [(file, text)] one at a time while it runs (file "<stdin>" types the
     text into its live REPL); return (stdout, stderr)."""
     (ROOT / "build" / "hot").mkdir(parents=True, exist_ok=True)
@@ -322,7 +322,7 @@ def live(exe, files, edits, settle=0.4, timeout=6):
     for name, text in files.items():
         (d / name).parent.mkdir(parents=True, exist_ok=True)
         (d / name).write_text(text)
-    p = subprocess.Popen([*runner(exe), "-w", str(d / next(iter(files)))], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p = subprocess.Popen([*runner(exe), *flags, "-w", str(d / next(iter(files)))], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     for name, text in edits:
         time.sleep(settle)
         if name == "<stdin>":
@@ -471,6 +471,24 @@ def hot_inlined(exe):
     return ok, f"stdout: {out!r} {out2!r}\n  stderr: {err!r} {err2!r}"
 
 
+def hot_warm(exe):
+    """A function in tier 2 changes: its new body starts nearly hot (seedHot), back in tier 2 after its 60 calls since
+    the reload rather than 1000. (Called through a list, so main's tier 2 doesn't inline it.)"""
+    if getattr(exe, "split", False):
+        return True, ""  # (a split program's instance only applies patches: it has no tier 2)
+    prog = ("fn step(x) {{ return x * 0 + {k} }}\n"
+            "fn tick(n) {{ var v = 0  var f = [step]  for i in 0..n {{ v = f[0](i) }} return v }}\n"
+            "fn main() {{ var ticks = 0  var n = 300\n"
+            "  while true {{ var v = tick(n)\n"
+            "    if v == 7 {{ ticks += 1  n = 10 }}\n"
+            "    if ticks == 6 {{ print(\"done\") return }}\n"
+            "    sleep(0.01) }} }}\n")
+    out, err = live(exe, {"w.fut": prog.format(k=1)}, [("w.fut", prog.format(k=7))], settle=1.0, flags=("-v",))
+    after = err.split("patched step", 1)
+    ok = out.split() == ["done"] and len(after) == 2 and "tier 2: step" in after[0] and "tier 2: step" in after[1]
+    return ok, f"stdout: {out!r}\n  stderr: {err[-600:]!r}"
+
+
 def hot_inlined_method(exe):
     """A method the optimizing tier inlined (its receiver's class checked) changes: the running loop sees the new body."""
     prog = ("class P {{\n  fn init(k) {{ self.k = k }}\n  fn val(x) {{ return x * 0 + self.k + {k} }}\n}}\n"
@@ -607,6 +625,7 @@ HOT_TESTS = [("new collection fields on existing instances", hot_collection_noti
              ("a function gains an optional parameter", hot_optional),
              ("a class with optimized methods gains an invariant", hot_invariant),
              ("a method inlined into running optimized code changes", hot_inlined_method),
+             ("a function in tier 2 changes: its new body starts nearly hot", hot_warm),
              ("a var's type, from the REPL and changed", hot_var_type),
              ("a failed reload rolls back", hot_reload_rollback),
              ("imports, no-op, hook, stale arity", hot_imports_stale_hook),
@@ -2064,6 +2083,30 @@ def runner_profile_evidence(exe):
     return ok, f"{r.stdout}{r.stderr}\n  {recs[-3:]!r}"
 
 
+WARM_SRC = """fn step(a, b) { return a * 0.5 + b }
+var s = 0
+for i in 0..N { s = step(s, i) }
+print(s > 0)
+"""
+
+
+def runner_profile_warm(exe):
+    """fut --warm run.prof: the functions the profiled run took to tier 2 start nearly hot (SEED_CALLS calls from it),
+    so a run that calls step 40 times tiers it, and the same run without the profile doesn't."""
+    if exe.suffix == ".wasm":
+        return True, ""  # (natively: a profiled run, then a warm one and a cold one)
+    d = ROOT / "build" / "profile" / ("profile_warm" + exe.suffix)
+    tree(d, {"hot.fut": WARM_SRC.replace("N", "3000"), "w.fut": WARM_SRC.replace("N", "40")})
+    prof = d / "w.prof"
+    p = subprocess.run([str(exe), "--profile", str(prof), str(d / "hot.fut")], capture_output=True, text=True, timeout=60)
+    warm = subprocess.run([str(exe), "-v", "--warm", str(prof), str(d / "w.fut")], capture_output=True, text=True, timeout=60)
+    cold = subprocess.run([str(exe), "-v", str(d / "w.fut")], capture_output=True, text=True, timeout=60)
+    text = prof.read_text() if prof.exists() else ""
+    ok = (p.returncode == 0 and '{"type":"tier","name":"step"}' in text and "tier 2: step" in warm.stdout + warm.stderr
+          and "tier 2: step" not in cold.stdout + cold.stderr)
+    return ok, f"{p.stderr}{warm.stdout}{warm.stderr}\n  cold: {cold.stderr[-300:]}"
+
+
 PASSES_SRC = """var scores = []
 fn roll() { return floor(random() * 100) }
 fn sim(n) {
@@ -2152,6 +2195,7 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut --profile: std/gpu's uploads, readbacks and dispatches per frame", runner_profile_gpu),
                 ("std/gpu parity checks, and where its buffers go", runner_profile_parity),
                 ("fut --evidence f: f in f64 and f32 on a replay, and where the runs part", runner_profile_evidence),
+                ("fut --warm run.prof: what the profiled run took to tier 2 starts nearly hot", runner_profile_warm),
                 ("fut map --gpu: could each function be a gpu fn, how exact, how hot", runner_map_gpu),
                 ("fut --profile --passes: a replay per pass, all ending in the same state", runner_profile_passes),
                 ("fut test --json: statuses, details, output", runner_json),

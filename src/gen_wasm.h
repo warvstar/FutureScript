@@ -619,6 +619,7 @@ struct Gen : CState {
     F->hotTier = tier, F->hotFirst = first, F->hotN = std::min((int)homes.size() - first, 7);
     if ((int)homes.size() == first) return;
     u32 ic = vo(&vm->ics[cache()]);
+    ((Tier*)tier)->hotIc = lastIC;
     vmb(), vmb(), mem(I64_LOAD, 3, ic + 8), i64c(1), op(I64_ADD), op(LOCAL_TEE), u(R0), mem(I64_STORE, 3, ic + 8);
     get(R0), i64c(hotAt), op(I64_EQ), open(IF, VOID, UNLIKELY);
     get(W), i32c(8 * first), op(I32_ADD), op(I64_EXTEND_U), set(R0 + 1);

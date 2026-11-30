@@ -1,5 +1,6 @@
 // fut: a tiny class-based language that JIT-compiles straight to arm64 and hot-reloads by patching machine code.
 #pragma once
+#include <set>
 #include <atomic>
 #include <bit>
 #include <csetjmp>
@@ -608,6 +609,11 @@ u32 tierUpFor(void* tier, u32 numArgs);
 extern bool verbose;
 extern bool noTier;  // no tier 2: no code compiled while the program runs (a Cloudflare Worker can't compile any)
 void tierDeopt(void* tier, uint64_t tick);  // optimized code resumed its generic copy at tick (compile.cpp)
+void icPreset(int ic, uint64_t val);  // an inline cache's word (a hot counter's), in every isolate
+extern std::set<std::string> seedNames;  // fut --warm run.prof: the functions the profiled run took to tier 2
+std::string tierRecords();  // {"type":"tier","name"} for each function that went to tier 2 (a profile's)
+unsigned tierCalls();       // the calls that take a function to tier 2 (hotCalls), or 0 where there's no tier 2
+bool seedProfile(const std::string& path);
 extern u32 hotAt;     // calls before a function tiers up (compile.h HOT; fut_init's flag 32 makes it 2, for tests)
 extern bool optWasm, osrWasm;  // osrWasm: and OSR (flag 64 turns it off: fut.js opts.osr = false, FUT_NO_OSR in web/run.mjs); optWasm: tiering tries the optimizing tier first (fut_init's flag 16: fut.js sets it unless opts.opt is false; natively it is on unless FUT_OPT=0)
 // an extern fn. sig/ret: d(ouble) i(nt) l(ong) p(ointer) s(tring) v(oid); stub: set for a module this build doesn't load

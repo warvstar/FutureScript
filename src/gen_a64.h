@@ -632,7 +632,8 @@ struct Gen : CState {
   // Each function counts its calls; at HOT, rt_hot sees which arguments are numbers and calls tierUp.
   void hotCounter(void* tier, int first, const std::vector<int>& homes) {
     u32 lo = icAt(16);
-    static const u32 hot = getenv("FUT_HOT") ? (u32)std::clamp(atoi(getenv("FUT_HOT")), 1, 4095) : HOT;  // (testing tiers)
+    ((Tier*)tier)->hotIc = lastIC;
+    u32 hot = hotCalls();
     E(ldr(17, 16, lo + 8)), E(addi(17, 17, 1)), E(str(17, 16, lo + 8)), E(cmpi(17, hot));
     int j = E(bcond(NE));
     for (int i = first; i < (int)homes.size() && i - first < 7; i++) ldl(1 + i - first, homes[i]);

@@ -10,6 +10,8 @@ static const char* NONE = "this fut.wasm runs patches and has no compiler (build
 Compiled compile(const std::string&, bool, bool, const std::string*, bool) { fprintf(stderr, "fut: %s\n", NONE); return {}; }
 void tierUp(void* t, u32 m) { tierElsewhere(t, m); }  // (its server compiles it: fut.js opts.hot)
 u32 tierUpFor(void*, u32) { return 0; }
+std::string tierRecords() { return ""; }  // (no tier 2 here)
+unsigned tierCalls() { return 0; }
 u32* tierOSR(void*, int) { return nullptr; }  // (its server's tiers)
 std::string sourcesHash() { return ""; }
 void rollbackReload(const std::vector<int>&) { txnAbort(), fprintf(stderr, "[fut] reload rolled back its data; %s\n", NONE); }
