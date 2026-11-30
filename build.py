@@ -269,7 +269,7 @@ def test(exe, only=()):
                if not (exe.suffix != ".wasm" and t.name in WASM_SPECS) and not (exe.suffix == ".wasm" and t.name in NATIVE_SPECS)]
             + [("examples/" + t.name, lambda t=t: spec(t, "examples")) for t in sorted((ROOT / "examples").glob("*.fut"))
                if 'test "' in t.read_text() and not (exe.suffix == ".wasm" and t.name in NATIVE_SPECS)]  # examples with test blocks
-            + [(n, lambda n=n, f=f: check(n, f)) for n, f in RUNNER_TESTS if exe.suffix != ".wasm" or f not in (runner_lsp, runner_refs)]
+            + [(n, lambda n=n, f=f: check(n, f)) for n, f in RUNNER_TESTS if exe.suffix != ".wasm" or f not in (runner_lsp, runner_refs, runner_files)]
             + (isolateJobs(exe, 4) if exe == OUT else [])
             + [("patch: " + t.name, lambda t=t: patched(t)) for t in sorted((ROOT / "tests").glob("*.fut"))
                if exe.suffix != ".wasm" and not t.with_suffix(".stderr").exists() and "// error:" not in t.read_text()]
@@ -1004,6 +1004,42 @@ def runner_args(exe):
     return not bad, "\n  ".join(bad)
 
 
+def runner_files(exe):
+    """fileInfo, makeDir, removeFile, appendFile, realPath, cwd; readLine (spawned and cancelled too); exit."""
+    d = ROOT / "build" / "filestest"
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir(parents=True)
+    f = d / "main.fut"
+    f.write_text(f'''var d = "{d}"
+print(cwd() == realPath(d))
+makeDir(d + "/a/b/c")
+makeDir(d + "/a/b/c")
+print(fileInfo(d + "/a/b").kind, fileInfo(d + "/nope"))
+appendFile(d + "/x/log", "1\\n")
+appendFile(d + "/x/log", "2\\n")
+var i = fileInfo(d + "/x/log")
+print(readFile(d + "/x/log") == "1\\n2\\n", i.kind, i.size, i.modified > 1.7e9)
+print(realPath(d + "/a/../x/log") == realPath(d) + "/x/log", realPath(d + "/nope"))
+print(removeFile(d + "/x/log"), removeFile(d + "/x/log"))
+try {{ removeFile(d + "/a") }} catch e {{ print("full") }}
+try {{ makeDir(d + "/main.fut/z") }} catch e {{ print("not a dir") }}
+print(readLine())
+var t = spawn readLine()
+print(waitAny([t], 0.3))
+t.cancel()
+print(readLine(), readLine(), readLine())
+print("bye")
+exit(3)
+print("not here")
+''')
+    script = f"import time; print('one\\r'); import sys; sys.stdout.flush(); time.sleep(1); print('two\\nlast', end='')"
+    feed = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE)
+    r = subprocess.run([*runner(exe), str(f)], stdin=feed.stdout, capture_output=True, text=True, timeout=60, cwd=d)
+    feed.wait()
+    want = ("true\ndir nil\ntrue file 4 true\ntrue nil\ntrue false\nfull\nnot a dir\none\nnil\ntwo last nil\nbye\n")
+    return r.returncode == 3 and r.stdout == want, f"code {r.returncode}: {r.stdout + r.stderr!r}"
+
+
 def runner_ts(exe):
     """tools/ts, the TypeScript translator (fut code): its tests, then each tools/ts/tests/run/*.ts translated and run
     prints what Node prints for it (a .out file stands in for Node where the TypeScript isn't erasable). Native only:
@@ -1661,6 +1697,7 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut init: a new package that runs and passes its test", runner_init),
                 ("fut fmt: tokens, idempotence, file and stdin modes", runner_fmt),
                 ("args() and listDir(): the command line after the file, a directory", runner_args),
+                ("files, stdin lines and exit(): fileInfo makeDir removeFile appendFile realPath cwd readLine", runner_files),
                 ("tools/ts: the TypeScript translator's tests, and its output against Node's", runner_ts),
                 ("docs/spec.md: every fut block passes", runner_spec),
                 ("error codes: registered, used, raised, explained", runner_codes),

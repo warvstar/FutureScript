@@ -73,13 +73,18 @@ time()                   seconds since 1970
 json(v)  parseJson(s)    data <-> JSON text (nil is null)
 env(name) -> str | nil
 args() -> [str]   listDir(path) -> [str] | nil   the command line after the file (fut f.fut a b: ["a", "b"]; after --, flags too); a directory's entries, sorted
-readFile(path) -> str | nil    writeFile(path, text)   (makes parent dirs)
+readFile(path) -> str | nil    writeFile(path, text)   appendFile(path, text)   (both make parent dirs)
+fileInfo(path) -> {kind: "file" | "dir" | "other", size, modified} | nil   (links followed; modified: s since 1970)
+makeDir(path)   (and its parents)   removeFile(path) -> bool   (a file or an empty dir; false: nothing there)
+realPath(path) -> str | nil   (absolute, links resolved)   cwd() -> str
+readLine() -> str | nil   the next line of stdin, without \n or \r\n; nil at the end (readFile("/dev/stdin"): all of it)
+exit(code)               end the program now with code 0..255 (output flushed); a test that exits fails
 exec([argv...])  exec({cmd: [argv...], cwd, input, timeout}) -> {code, out, err, timedOut}
 fetch(url)  fetch({url, method, headers, body, timeout, idleTimeout}) -> {status, body, headers}; failure: {status: 0, error}, no throw
                          timeout: s for the whole request (default 60); idleTimeout: fail after s with no bytes moving
                          (a server that answers only when done is idle while it works); native: TCP keepalive drops dead peers
 execAll([cmd, ...])  fetchAll([req, ...])   run at once, results in order
-spawn fetch(req)  (also fetchAll, exec, execAll, sleep) -> a task: the call on a thread of its own (see Isolates)
+spawn fetch(req)  (also fetchAll, exec, execAll, sleep, readLine) -> a task: the call on a thread of its own (see Isolates)
                          time/json/parseJson/fetch/fetchAll/args/listDir also in wasm; the other host builtins are native only
 l.push(v) -> l   l.pop() -> v   l.len()   l.slice(a, b)   l.join(sep) -> str
 m.has(k)   m.remove(k) -> v   m.keys()   m.values()   m.len()

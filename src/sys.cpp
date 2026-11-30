@@ -2,7 +2,7 @@
 //   fetch(req)        HTTP: req is a url or {url, method, headers, body, timeout, idleTimeout}; -> {status, body,
 //                     headers}, or {status: 0, error} when nothing came back (a failed request doesn't throw)
 //   fetchAll(reqs)    the requests at once (one thread each); -> their results, in order
-// `spawn fetch(req)` (and fetchAll, exec, execAll, sleep) runs the call on a thread of its own: bgJob makes its
+// `spawn fetch(req)` (and fetchAll, exec, execAll, sleep, readLine) runs the call on a thread of its own: bgJob makes its
 // BgJob (isolate.cpp runs it; docs/isolates.md, "Background calls").
 //   exec(cmd)         a process: cmd is [argv...] or {cmd: [argv...], cwd, input, timeout}; -> {code, out, err, timedOut}
 //   execAll(cmds)     the processes at once; -> their results, in order
@@ -15,6 +15,9 @@
 #include <mach-o/dyld.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
+#include <climits>
+#include <cmath>
 #include <spawn.h>
 #include <sys/stat.h>
 #include <condition_variable>
@@ -279,6 +282,7 @@ struct SleepJob : BgJob {
   void stop() override { std::lock_guard<std::mutex> l(mu); cv.notify_all(); }
   V result() override { return NIL; }
 };
+BgJob* lineJob();  // spawn readLine() (below)
 template <class Q, class Parse> void listArg(V v, const char* fn, std::vector<Q>& out, Parse parse) {
   if (!is(v, K::List)) ERR("@argument %s() expects a list, got %s", fn, typeName(v));
   for (V x : as<List>(v)->v()) out.push_back(parse(x, fn));
@@ -299,6 +303,7 @@ BgJob* bgJob(const std::string& name, const V* args) {
     else j->cs.push_back(cmdOf(args[0], "exec"));
     return j.release();
   }
+  if (name == "readLine") return lineJob();
   if (name == "sleep") {
     if (!isNum(args[0])) ERR("@argument sleep() expects a number");
     auto j = new SleepJob;
@@ -341,6 +346,104 @@ V n_env(V name) {
   const char* v = getenv(strArg(name, "env", "the name").c_str());
   return v ? str(v) : NIL;
 }
+void makeDirs(const std::string& p, const char* fn) {  // p and the directories above it
+  for (size_t i = 1; i <= p.size(); i++)
+    if ((i == p.size() || p[i] == '/') && p[i - 1] != '/' && mkdir(p.substr(0, i).c_str(), 0755) && errno != EEXIST)
+      ERR("@host %s(): could not make '%s': %s", fn, p.substr(0, i).c_str(), strerror(errno));
+  struct stat st;
+  if (stat(p.c_str(), &st) || !S_ISDIR(st.st_mode)) ERR("@host %s(): '%s' is a file, not a directory", fn, p.c_str());
+}
+V n_appendFile(V path, V text) {
+  std::string p = strArg(path, "appendFile", "the path"), s = strArg(text, "appendFile", "the text");
+  if (size_t k = p.rfind('/'); k != std::string::npos && k > 0) makeDirs(p.substr(0, k), "appendFile");
+  FILE* f = fopen(p.c_str(), "ab");
+  if (!f || fwrite(s.data(), 1, s.size(), f) != s.size()) {
+    if (f) fclose(f);
+    ERR("@host appendFile(): could not write '%s': %s", p.c_str(), strerror(errno));
+  }
+  fclose(f);
+  return NIL;
+}
+V n_makeDir(V path) { return makeDirs(strArg(path, "makeDir", "the path"), "makeDir"), NIL; }
+V n_removeFile(V path) {  // a file, or an empty directory; false if there was nothing there
+  std::string p = strArg(path, "removeFile", "the path");
+  struct stat st;
+  if (lstat(p.c_str(), &st)) return boxb(false);
+  if ((S_ISDIR(st.st_mode) ? rmdir(p.c_str()) : unlink(p.c_str())) == 0) return boxb(true);
+  ERR("@host removeFile(): could not remove '%s': %s", p.c_str(), strerror(errno));
+}
+V n_fileInfo(V path) {  // {kind: "file" | "dir" | "other", size, modified} (links followed), or nil
+  struct stat st;
+  if (stat(strArg(path, "fileInfo", "the path").c_str(), &st)) return NIL;
+  Map* m = make<Map>();
+  volatile V keep = box(m);
+  (void)keep;
+  mapPut(m, "kind", str(S_ISREG(st.st_mode) ? "file" : S_ISDIR(st.st_mode) ? "dir" : "other"));
+  mapPut(m, "size", box((double)st.st_size));
+  mapPut(m, "modified", box((double)st.st_mtimespec.tv_sec + st.st_mtimespec.tv_nsec / 1e9));
+  return box(m);
+}
+V n_realPath(V path) {  // absolute, with . .. and links resolved; nil if it doesn't exist
+  char out[PATH_MAX];
+  return realpath(strArg(path, "realPath", "the path").c_str(), out) ? str(out) : NIL;
+}
+V n_cwd() {
+  char out[PATH_MAX];
+  if (!getcwd(out, sizeof out)) ERR("@host cwd(): %s", strerror(errno));
+  return str(out);
+}
+[[noreturn]] void n_exit(V code) {  // ends the program now: output flushed, a --record log written (atexit)
+  if (!isNum(code) || num(code) != floor(num(code)) || num(code) < 0 || num(code) > 255)
+    ERR("@argument exit() expects a whole number from 0 to 255, got %s", toStr(code).c_str());
+  fflush(nullptr);
+  exit((int)num(code));
+}
+
+// ---- stdin, a line at a time ----
+// One reader for every readLine(), spawned or not: what it has read past a line waits in buf for the next call, so a
+// cancelled spawn readLine() loses nothing. poll() with a short timeout lets a cancel end the wait.
+struct Stdin {
+  std::mutex mu;
+  std::string buf;
+  bool eof = false;
+  // false: the end of input (or cancelled), with nothing left; a last line without \n is still a line
+  bool line(std::string& out, const std::atomic<bool>* cancel) {
+    std::lock_guard<std::mutex> l(mu);
+    for (;;) {
+      if (size_t nl = buf.find('\n'); nl != std::string::npos) {
+        out.assign(buf, 0, nl - (nl > 0 && buf[nl - 1] == '\r'));
+        buf.erase(0, nl + 1);
+        return true;
+      }
+      if (eof) {
+        if (buf.empty()) return false;
+        return out.swap(buf), buf.clear(), true;
+      }
+      if (cancel) {
+        pollfd p{0, POLLIN, 0};
+        if (cancel->load()) return false;
+        if (poll(&p, 1, 100) == 0) continue;
+      }
+      char b[65536];
+      ssize_t k = read(0, b, sizeof b);
+      if (k < 0 && errno == EINTR) continue;
+      if (k <= 0) eof = true;
+      else buf.append(b, (size_t)k);
+    }
+  }
+};
+Stdin& stdinReader() { static Stdin* s = new Stdin; return *s; }
+V n_readLine() {  // the next line of stdin, without its \n (or \r\n); nil at the end
+  std::string s;
+  return stdinReader().line(s, nullptr) ? str(s) : NIL;
+}
+struct LineJob : BgJob {
+  std::string s;
+  bool got = false;
+  void work() override { got = stdinReader().line(s, &cancel); }
+  V result() override { return got ? str(s) : NIL; }
+};
+BgJob* lineJob() { return new LineJob; }
 }  // namespace
 
 bool runProcess(const std::vector<std::string>& args, const std::string& file, const std::string* source, double timeout, ProcResult& r) {
@@ -368,4 +471,7 @@ void sysInit() {
   curl_global_init(CURL_GLOBAL_DEFAULT);
   native<n_fetch>("fetch"), native<n_fetchAll>("fetchAll"), native<n_exec>("exec"), native<n_execAll>("execAll");
   native<n_readFile>("readFile"), native<n_writeFile>("writeFile"), native<n_env>("env");
+  native<n_appendFile>("appendFile"), native<n_makeDir>("makeDir"), native<n_removeFile>("removeFile");
+  native<n_fileInfo>("fileInfo"), native<n_realPath>("realPath"), native<n_cwd>("cwd");
+  native<n_readLine>("readLine"), native<+[](V code) -> V { n_exit(code); }>("exit");
 }

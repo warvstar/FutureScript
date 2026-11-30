@@ -548,7 +548,7 @@ if first == t { print(t.join().status) } else { t.cancel() }
 waitAny([t], 0.5)                            // at most 0.5 s: the task, or nil if it isn't done by then
 ```
 
-- **`spawn b(args)`, b a host builtin that waits on the world** (`fetch fetchAll exec execAll sleep`): its
+- **`spawn b(args)`, b a host builtin that waits on the world** (`fetch fetchAll exec execAll sleep readLine`): its
   arguments are checked and copied at `spawn` (a bad one raises there, as a direct call would), the call runs on a
   thread of its own, and the task's result is what `b` returns. A handler for b (`handle { } with fetch(r) { }`)
   answers it at `spawn`, and the task is done already. No isolate, no copied globals, so it
@@ -557,7 +557,8 @@ waitAny([t], 0.5)                            // at most 0.5 s: the task, or nil 
 - **`t.join()` and `t.done()`** as for an isolate's task. A task handle can be sent to another isolate and joined
   there.
 - **`t.cancel()`** asks the task to stop; `join()` then raises "cancelled" [cancelled], and `done()` is true.
-  `fetch` and `sleep` end at once, `exec` kills its process. An isolate's task raises "cancelled" in the isolate at
+  `fetch` and `sleep` end at once, `exec` kills its process, and `readLine` stops waiting without losing input:
+  what it had read waits for the next `readLine()`. An isolate's task raises "cancelled" in the isolate at
   its next poll or wait; its program doesn't count that as a failure. Cancelling a finished task does nothing.
 - **`waitAny(tasks, s)`** waits until one of the tasks is done and returns it (the earliest in the list if several
   are), or nil after `s` seconds (0 only looks). With `s` nil it waits as long as it takes: if every task in the

@@ -14,7 +14,7 @@
 #endif
 
 namespace {
-const char* const NAMES[] = {"clock", "time", "random", "key", "mousex", "mousey", "mousedown", "readFile", "env", "args", "listDir",
+const char* const NAMES[] = {"clock", "time", "random", "key", "mousex", "mousey", "mousedown", "readFile", "env", "args", "listDir", "fileInfo", "realPath", "cwd", "readLine",
                              "exec", "execAll", "fetch", "fetchAll", "sleep", "print"};
 constexpr int N = sizeof NAMES / sizeof *NAMES;
 struct Wrapped { const char* name; void* orig; int arity; };
