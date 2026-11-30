@@ -22,7 +22,7 @@ using namespace wa;
 struct LowerWasm : Passes {
   Code k;
   int line = 0;
-  explicit LowerWasm(ir::Func& fn) : Passes(fn) { numSlots = true, carryEnds = true; }
+  explicit LowerWasm(ir::Func& fn) : Passes(fn) { numSlots = true, carryEnds = true, quietPolls = ONE_THREAD; }
   enum : uint8_t { RETURN_ = 0x0f, DROP = 0x1a, BR_TABLE = 0x0e, F64_SQRT = 0x9f, THROW = 0x08, I32_MUL = 0x6c };
   enum { NOHINT = -1, UNLIKELY = 0, LIKELY = 1 };
 

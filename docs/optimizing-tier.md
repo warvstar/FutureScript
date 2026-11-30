@@ -388,6 +388,11 @@ Each pass is short, and each is tested against tier 1 by running the specs.
     new call, which V8 sends to the optimized code once there is some. leibniz's first run went from 445 ms to 59
     (best 46 to 50: the OSR loop's bound is a value read at its entry, not a constant), sieve's from 301 to 135.
   - A `C_POLL` branch whose failure is cold is one load and branch, the call and the epoch check inside it.
+  - In fut.wasm (one thread, memory not shared) nothing but the program's own code sets the poll bits, so a loop
+    that runs no code (nothing that kills facts; only pure code, slot and element stores, `REENTER` and inner
+    loops' entries) polls once before it instead of at each back-edge (`Passes::pollsOut`, `quietPolls`: a
+    `C_POLL` at its `C_ENTRY`, failing to where the loop starts in the generic copy, as a hoisted guard). nbody
+    17.3 -> 16.6 ms, sieve 44.9 -> 42.9. Not natively (the sampler thread sets bit 128) nor in fut-mt.wasm.
   - Tier 1 on wasm records the feedback pass 1 speculates from (field, index and call sites), as on arm64.
   - First numbers (wasm, best of 5, tier 2 against this): leibniz 194 ms to 45 (C: 45), nbody 162 to 26, sieve 243
     to 100, mandelbrot 139 to 118; fib, binarytrees and maps about the same. First runs need OSR.

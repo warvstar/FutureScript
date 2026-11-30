@@ -22,7 +22,8 @@ struct Passes {
   bool isConst(int v) { return v == 0 || (f.ins[v].op == ir::CONST && !(f.ins[v].flags & 1)); }  // (1: hoisted)
   explicit Passes(ir::Func& fn) : f(fn) {}
   bool carryEnds = false;  // the lowering carries a list's end through a loop that pushes onto it (pushEnds())
-  bool numSlots = false;  // the lowering reads a slot that is checked to be a number into a d-register (types())
+  bool numSlots = false;
+  bool quietPolls = false;  // nothing but the code itself sets the poll bits (wasm's one thread: pollsOut())  // the lowering reads a slot that is checked to be a number into a d-register (types())
 
   // ---- 0. speculation's clean-up: a checked value replaces its operand wherever the check dominates; operations
   // whose operands are now numbers become their number forms; a check of a number goes ----
@@ -349,6 +350,49 @@ struct Passes {
         f.blocks[n].cold = f.blocks[n].generic = false, f.cur = n, f.add({.op = ir::JMP}), between(n);
         reach();
       }  // (the next loop's analysis sees these blocks)
+    }
+    return any;
+  }
+  // Polls out of loops: where only the program's own code sets the poll bits (quietPolls), a loop that runs no code,
+  // allocates nothing and asks for nothing can't see them change, so its safepoints become one before it (at its
+  // C_ENTRY, failing to where the loop starts in the generic copy, as a hoisted guard).
+  bool pollsOut() {
+    reach();
+    bool any = false;
+    size_t nb0 = f.blocks.size();
+    for (size_t e = 0; e < nb0; e++) {
+      Loop L;
+      if (!loopAt((int)e, L) || L.kills) continue;
+      std::vector<int> polls;
+      bool ok = true;
+      for (size_t b = 0; b < L.in.size() && ok; b++) {
+        if (!L.in[b]) continue;
+        if (f.blocks[b].generic) { ok = false; break; }
+        for (int v : f.blocks[b].code) {
+          if (f.fwd[v] >= 0) continue;
+          Ins& i = f.ins[v];
+          if (i.op == ir::BRANCH && i.sub == ir::C_POLL) { polls.push_back((int)b); continue; }
+          if (!(pure(i) || i.op == ir::SETSLOT || i.op == ir::SETELEM || i.op == ir::REENTER || (i.op == ir::BRANCH && i.sub == ir::C_ENTRY))) { ok = false; break; }
+        }
+      }
+      if (!ok || polls.empty()) continue;
+      Ins g = f.ins[f.blocks[polls[0]].code.back()];
+      for (int b : polls) fold(b, 0);
+      int n = f.newBlock(true, true);
+      f.blocks[n].cold = f.blocks[n].generic = false, f.cur = n, f.line = g.line;
+      f.add({.op = ir::BRANCH, .sub = ir::C_POLL, .k = g.k});
+      int j = f.newBlock(true, true);
+      f.blocks[j].cold = f.blocks[j].generic = false, f.cur = j, f.add({.op = ir::JMP});
+      f.blocks[L.P].succ[0] = n, f.blocks[n].preds = {L.P}, f.blocks[n].succ[0] = j, f.blocks[n].succ[1] = L.T;
+      f.blocks[j].preds = {n}, f.blocks[j].succ[0] = L.H;
+      for (int& p : f.blocks[L.H].preds) if (p == L.P) p = j;
+      auto& tp = f.blocks[L.T].preds;
+      int ie = int(std::find(tp.begin(), tp.end(), (int)e) - tp.begin());
+      tp.push_back(n);
+      for (int u : f.blocks[L.T].code)
+        if (f.ins[u].op == ir::PHI && ie < (int)f.ins[u].args.size()) f.ins[u].args.push_back(f.ins[u].args[ie]);
+      reach();
+      any = true;
     }
     return any;
   }
@@ -1263,6 +1307,7 @@ struct Passes {
       if (!g && !l) break;
     }
     reach(), prune();  // (edges from code speculation left unreachable, and the phis they kept)
+    if (quietPolls && !::optSwitch("FUT_OPT_NOPOLLSOUT")) pollsOut();
     if (!::optSwitch("FUT_OPT_NOINTS")) intIndices();
     if (!::optSwitch("FUT_OPT_NOTHREAD")) threadBranches();
     if (!::optSwitch("FUT_OPT_NOFILL")) fillLoops();
