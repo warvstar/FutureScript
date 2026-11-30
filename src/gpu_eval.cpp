@@ -82,6 +82,8 @@ struct Sampler {
   float lodMin = 0, lodMax = 32;
 };
 
+uint16_t halfOf(float f);
+W roundHalf(W w) { return B(half(halfOf(F(w)))); }  // an f32 word as the nearest f16's value
 struct Run;
 void wordsOf(const Unit& u, Run& r, V v, int t, W* out, const std::string& what);
 V valueOf(const Unit& u, Run& r, int t, const W* w);
@@ -149,6 +151,8 @@ struct Run {
   // its size, and its words to and from its bytes (padding left as it is)
   static int roundUp(int a, int n) { return (n + a - 1) / a * a; }
   int alignB(int t) {
+    if (t == F16) return 2;
+    if (isHalfVec(t)) return size(t) == 2 ? 4 : 8;
     if (isArray(t)) return alignB(u.arrays[t - ARRAY].elem);
     if (isStruct(t)) {
       int a = 4;
@@ -161,6 +165,7 @@ struct Run {
   }
   int strideB(int t) { return roundUp(alignB(t), sizeB(t)); }  // an array's element's
   int sizeB(int t) {
+    if (isHalf(t)) return 2 * words(t);
     if (isArray(t)) return strideB(u.arrays[t - ARRAY].elem) * (int)u.arrays[t - ARRAY].n;
     if (isStruct(t)) {
       int o = 0;
@@ -173,7 +178,13 @@ struct Run {
   }
   void bytes(int t, uint8_t* p, W* w, bool load) {  // load: p's bytes into w; else w into p
     auto move = [&](uint8_t* b, W* x, int n) { load ? memcpy(x, b, 4 * n) : memcpy(b, x, 4 * n); };
-    if (isArray(t)) {
+    if (isHalf(t)) {  // 2 bytes each
+      for (int i = 0; i < words(t); i++) {
+        uint16_t h;
+        if (load) memcpy(&h, p + 2 * i, 2), w[i] = B(half(h));
+        else h = halfOf(F(w[i])), memcpy(p + 2 * i, &h, 2);
+      }
+    } else if (isArray(t)) {
       int e = u.arrays[t - ARRAY].elem, st = strideB(e), k = words(e);
       for (uint32_t i = 0; i < u.arrays[t - ARRAY].n; i++) bytes(e, p + i * st, w + i * k, load);
     } else if (isStruct(t)) {
@@ -204,7 +215,12 @@ struct Run {
   // ---- expressions: x's value into out ----
   W evalU(int x) { W w; eval(x, &w); return w; }
   float evalF(int x) { W w; eval(x, &w); return F(w); }
-  void eval(int x, W* out) {
+  void eval(int x, W* out) {  // (an f16's: each operation rounded to an f16, as the GPU's are)
+    calc(x, out);
+    if (isHalf(at(x).ty))
+      for (int i = 0, k = words(at(x).ty); i < k; i++) out[i] = roundHalf(out[i]);
+  }
+  void calc(int x, W* out) {
     const Node& n = at(x);
     if (discarded) { memset(out, 0, 4 * words(n.ty)); return; }
     if (n.op != LIT && u.folds[x]) { *out = n.ty == BOOL ? (W)(fold(x) != 0) : B((float)fold(x)); return; }
@@ -252,8 +268,9 @@ struct Run {
       case CONV: {  // between f32 and u32 or i32 as WGSL converts; between u32 and i32, the same bits
         W w = evalU(kid(n, 0));
         int from = at(kid(n, 0)).ty;
-        if (n.ty == F32) *out = B(from == I32 ? (float)(int32_t)w : (float)w);
-        else if (from != F32) *out = w;
+        bool fromFloat = from == F32 || from == F16;
+        if (n.ty == F32 || n.ty == F16) *out = fromFloat ? w : B(from == I32 ? (float)(int32_t)w : (float)w);
+        else if (!fromFloat) *out = w;
         else *out = n.ty == U32 ? toU32(F(w)) : toI32(F(w));
         return;
       }
@@ -564,7 +581,7 @@ struct Run {
     if (n.ty == BOOL) {  // a comparison
       bool lt, eq;
       bool ge, gt, le;
-      if (l.ty == F32) {
+      if (l.ty == F32 || l.ty == F16) {
         float x = F(a[0]), y = F(b[0]);
         lt = x < y, eq = x == y, ge = x >= y, gt = x > y, le = x <= y;
       } else if (l.ty == I32) {
@@ -816,7 +833,7 @@ struct Run {
     if (b == S_INCLUSIVE_ADD || b == S_INCLUSIVE_MUL) end = me + 1;
     if (b == S_EXCLUSIVE_ADD || b == S_INCLUSIVE_ADD) b = S_ADD;
     if (b == S_EXCLUSIVE_MUL || b == S_INCLUSIVE_MUL) b = S_MUL;
-    bool f = t == F32 || isVec(t), s = t == I32;
+    bool f = t == F32 || t == F16 || isVec(t), s = t == I32;
     for (int c = 0; c < k; c++) {
       W acc = b == S_ADD || b == S_OR || b == S_XOR ? (f ? B(0.0f) : 0u) : b == S_MUL ? (f ? B(1.0f) : 1u) : b == S_AND ? ~0u
             : b == S_MIN ? (f ? B(INFINITY) : s ? (W)INT32_MAX : ~0u) : (f ? B(-INFINITY) : s ? (W)INT32_MIN : 0u);
@@ -1136,12 +1153,12 @@ struct Run {
 void wordsOf(const Unit& u, Run& r, V v, int t, W* out, const std::string& what) {
   if (isAtomic(t)) t = atomicOf(t);  // (its number)
   auto bad = [&](const char* want) { ERR("@argument %s is %s, got %s", what.c_str(), want, typeName(v)); };
-  if (t == F32 || isInt(t)) {
-    if (!isNum(v)) bad(t == F32 ? "a number" : t == U32 ? "a u32" : "an i32");
+  if (t == F32 || t == F16 || isInt(t)) {
+    if (!isNum(v)) bad(t == F32 || t == F16 ? "a number" : t == U32 ? "a u32" : "an i32");
     double d = num(v);
     if (t == U32 && !(d >= 0 && d <= 4294967295.0 && d == std::floor(d))) bad("a u32 (a whole number from 0 to 4294967295)");
     if (t == I32 && !(d >= -2147483648.0 && d <= 2147483647.0 && d == std::floor(d))) bad("an i32 (a whole number from -2147483648 to 2147483647)");
-    *out = t == F32 ? B((float)d) : (W)(int64_t)d;
+    *out = t == F32 ? B((float)d) : t == F16 ? roundHalf(B((float)d)) : (W)(int64_t)d;
     return;
   }
   if (t == BOOL) {
@@ -1153,6 +1170,7 @@ void wordsOf(const Unit& u, Run& r, V v, int t, W* out, const std::string& what)
     int k = size(t);
     if (!is(v, K::Buf) || as<Buf>(v)->et != 'f' || as<Buf>(v)->n != (size_t)k) bad(tyName(u, t));
     memcpy(out, as<Buf>(v)->p, 4 * k);
+    if (isHalf(t)) for (int i = 0; i < k; i++) out[i] = roundHalf(out[i]);
     return;
   }
   if (isMat(t)) {
@@ -1177,7 +1195,7 @@ void wordsOf(const Unit& u, Run& r, V v, int t, W* out, const std::string& what)
 }
 V valueOf(const Unit& u, Run& r, int t, const W* w) {
   if (isAtomic(t)) t = atomicOf(t);
-  if (t == F32) return box((double)F(*w));
+  if (t == F32 || t == F16) return box((double)F(*w));
   if (t == U32) return box((double)*w);
   if (t == I32) return box((double)(int32_t)*w);
   if (t == BOOL) return boxb(*w);
@@ -1582,7 +1600,7 @@ V n_gpuDraw(V o) {
     if (n == "position") posAt = words;
     words += vr.words(t);
   }
-  // the fragment's varyings: each word's interpolation (0 perspective, 1 linear, 2 flat)
+  // the fragment's varyings: each word's interpolation (0 perspective, 1 linear, 2 flat), + 4 for an f16's (rounded)
   Run fr0{fu};
   std::vector<W> fin;
   std::vector<int> fat;
@@ -1598,7 +1616,7 @@ V n_gpuDraw(V o) {
     auto& [n, t] = vs.fields[i];
     const std::string& a = i < vs.attrs.size() ? vs.attrs[i] : "";
     int m = isInt(t) || a.find("flat") != std::string::npos ? 2 : a.find("linear") != std::string::npos ? 1 : 0;
-    for (int k = 0; k < vr.words(t); k++) mode.push_back(m);
+    for (int k = 0; k < vr.words(t); k++) mode.push_back(m + (isHalf(t) ? 4 : 0));
   }
   if (varyIn >= 0 && fr0.words(ff.types[varyIn]) != words)
     ERR("@argument gpuDraw(): %s takes %s, and %s returns %s", ff.name.c_str(), tyName(fu, ff.types[varyIn]), vf.name.c_str(), tyName(vu, vf.result));
@@ -1676,14 +1694,14 @@ V n_gpuDraw(V o) {
             Vert m = p;
             for (int k = 0; k < 4; k++) m.clip[k] = (float)(p.clip[k] + s * ((double)q.clip[k] - p.clip[k]));
             for (size_t k = 0; k < m.w.size(); k++)
-              if (mode[k] != 2) m.w[k] = B((float)(F(p.w[k]) + s * ((double)F(q.w[k]) - F(p.w[k]))));
+              if ((mode[k] & 3) != 2) m.w[k] = B((float)(F(p.w[k]) + s * ((double)F(q.w[k]) - F(p.w[k]))));
             for (int k = 0; k < 4; k++) m.w[posAt + k] = B(m.clip[k]);
             out.push_back(m);
           }
         }
         poly = std::move(out);
       }
-      for (auto& v : poly) for (size_t k = 0; k < v.w.size(); k++) if (mode[k] == 2) v.w[k] = vx[a].w[k];
+      for (auto& v : poly) for (size_t k = 0; k < v.w.size(); k++) if ((mode[k] & 3) == 2) v.w[k] = vx[a].w[k];
       for (size_t f = 1; f + 1 < poly.size(); f++) {
         const Vert* v[3] = {&poly[0], &poly[f], &poly[f + 1]};
         // the viewport: x and y snapped to 1/256 of a pixel, y down; z as it is
@@ -1722,11 +1740,11 @@ V n_gpuDraw(V o) {
           if (varyIn >= 0)
             for (int k = 0; k < words; k++) {
               W* w = l.in.data() + fat[varyIn] + k;
-              if (mode[k] == 2) *w = v[0]->w[k];
+              if ((mode[k] & 3) == 2) *w = v[0]->w[k];
               else {
                 double s = 0;
-                for (int i = 0; i < 3; i++) s += (mode[k] == 1 ? b[i] : pw[i] / sum) * F(v[i]->w[k]);
-                *w = B((float)s);
+                for (int i = 0; i < 3; i++) s += ((mode[k] & 3) == 1 ? b[i] : pw[i] / sum) * F(v[i]->w[k]);
+                *w = mode[k] & 4 ? roundHalf(B((float)s)) : B((float)s);
               }
             }
           if (fragIn >= 0) {

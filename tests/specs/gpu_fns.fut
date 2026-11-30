@@ -584,6 +584,39 @@ test "atomics: a storage buffer's, read and set at once by their methods" {
   expect bad("type A = \{n: storage<atomic<num>>}\ngpu fn f(a: A) \{ }").has("an atomic holds a u32 or an i32 (atomic<u32>), not f32")
 }
 
+// f16: a half, and vec2h vec3h vec4h, each operation rounded to an f16 on the CPU (WGSL's enable f16)
+type Half = {h: f16, v: vec3h, n: num}
+type HalfBuf = {xs: storage<list<f16>>, h: storage<Half>}
+gpu fn halfOf(x: f16): f16 { return x * 3 + 0.1 }
+gpu fn halfMix(p: Half): vec3h { return p.v * p.h + vec3h(vec3f(p.n)) }
+gpu fn halfWide(x: f16, y: num): num { return x + y }
+gpu fn halfBig(x: f16): f16 { return x * 2 }
+gpu fn halfStore(b: HalfBuf, i: u32) { b.xs[i] = b.xs[i] * 3 + b.h.h }
+
+test "f16: halves and their vectors, each operation rounded to an f16" {
+  expect halfOf(0.1) == 0.39990234375 && f16(0.1) == 0.0999755859375 && f16(65519) == 65504
+  expect halfOf(139.375) == 418  // 418.125 rounds to even, and 418.1 to 418: each step its own rounding
+  expect halfMix({h: 0.5, v: vec3h(1, 2, 3), n: 0.1}) == vec3f(0.60009765625, 1.099609375, 1.599609375)
+  expect halfWide(0.1, 0.1) == f32s([0.0999755859375 + 0.1])[0]  // the f16 widened, then an f32's sum
+  expect halfBig(40000) == 1 / 0
+  expect vec2h(0.1, 1.0001) == vec2f(0.0999755859375, 1)
+  var b = {xs: gpuPack(halfStore, "HalfBuf.xs", [1, 2.5, 1000.7]), h: {h: 0.25, v: vec3h(0), n: 0}}
+  expect b.xs.len() == 6
+  halfStore(b, 2)
+  expect gpuUnpack(halfStore, "HalfBuf.xs", b.xs) == [1, 2.5, 3002]  // 1000.5 * 3 rounds to 3002 (an f16 steps by 2 there)
+  expect gpuPack(halfStore, "HalfBuf.h", {h: 1, v: vec3h(1, 2, 3), n: 2}).len() == 24  // h at 0, v at 8 (6 bytes), n at 16
+  var w = wgsl(halfMix)
+  expect w.enables == "enable f16;\n" && w.wgsl.has("struct Half \{\n  h: f16,\n  v: vec3h,\n  n: f32,\n}")
+  expect w.wgsl.has("return ((l_p.v * l_p.h) + vec3h(vec3f(l_p.n)));") && wgsl(halfOf).wgsl.has("return ((l_x * 3.0h) + 0.0999755859h);")
+  expect wgsl(halfWide).wgsl.has("return (f32(l_x) + l_y);") && wgsl(halfStore).wgsl.has("var<storage, read_write> HalfBuf_xs: array<f16>;")
+  var bad = fn(src) { return compileErr(src) }
+  expect bad("gpu fn f(x: f16): f16 \{ return x * 70000 }").has("70000.0 is past an f16's range (65504 at most)")
+  expect bad("gpu fn f(a: vec2h, b: vec2f): vec2f \{ return a + b }").has("+ on a vec2h and a vec2f: convert one")
+  expect bad("gpu fn f(m: mat2x2f, v: vec2h): vec2f \{ return m * v }").has("a matrix is f32s")
+  expect bad("gpu fn f(v: vec2h): f16 \{ return f16(v) }").has("f16() takes a number, got vec2h (vec2h(v) converts a vector)")
+  expect bad("import \"std/math\" as math\ntype D = \{position: vec4f}\ngpu fragment fn f(d: D): vec4f \{ var h: f16 = 1\n return vec4f(math.dpdx(h)) }").has("takes f32s (WGSL has no f16 derivatives)")
+}
+
 // Workgroup memory, barriers and subgroups: a compute fn's workgroup runs together on the CPU (gpuDispatch), meeting
 // where the GPU's invocations meet
 type Scratch = {vals: workgroup<list<num>, 8>, count: workgroup<atomic<u32>>}

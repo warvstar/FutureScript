@@ -1085,6 +1085,24 @@ static double vnum(V v, const char* f) {
   if (!isNum(v)) ERR("@argument %s() expects numbers, got %s", f, typeName(v));
   return num(v);
 }
+// x as the nearest f16 (ties to even): 11 significant bits, subnormal below 2^-14, past 65504 infinite (a gpu fn's f16)
+static double toHalf(double x) {
+  if (!std::isfinite(x) || x == 0) return x;
+  int e;
+  std::frexp(x, &e);
+  int q = std::max(e - 11, -24);
+  double h = std::ldexp(std::nearbyint(std::ldexp(x, -q)), q);
+  return std::fabs(h) > 65504 ? std::copysign(INFINITY, x) : h;
+}
+static V n_f16(V x) { return box(toHalf(vnum(x, "f16"))); }
+static V halves(V v) {  // a vector's numbers, each as an f16 (vec2h ...)
+  Buf* b = as<Buf>(v);
+  for (size_t i = 0; i < b->n; i++) ((float*)b->p)[i] = (float)toHalf(((float*)b->p)[i]);
+  return v;
+}
+static V n_vec2h(V x, V y) { double d[] = {toHalf(vnum(x, "vec2h")), toHalf(vnum(y, "vec2h"))}; return halves(vecOf(d, 2)); }
+static V n_vec3h(V x, V y, V z) { double d[] = {toHalf(vnum(x, "vec3h")), toHalf(vnum(y, "vec3h")), toHalf(vnum(z, "vec3h"))}; return halves(vecOf(d, 3)); }
+static V n_vec4h(V x, V y, V z, V w) { double d[] = {toHalf(vnum(x, "vec4h")), toHalf(vnum(y, "vec4h")), toHalf(vnum(z, "vec4h")), toHalf(vnum(w, "vec4h"))}; return halves(vecOf(d, 4)); }
 static V n_vec2(V x, V y) { double d[] = {vnum(x, "vec2f"), vnum(y, "vec2f")}; return vecOf(d, 2); }
 static V n_vec3(V x, V y, V z) { double d[] = {vnum(x, "vec3f"), vnum(y, "vec3f"), vnum(z, "vec3f")}; return vecOf(d, 3); }
 static V n_vec4(V x, V y, V z, V w) { double d[] = {vnum(x, "vec4f"), vnum(y, "vec4f"), vnum(z, "vec4f"), vnum(w, "vec4f")}; return vecOf(d, 4); }
@@ -1151,10 +1169,15 @@ static V v_cross(V v, V w) {
 // v.x = e in a gpu fn: v becomes a new vector with that component changed (op: -1 for =, else O_ADD.. for += ..), so
 // a vector another variable also holds never changes, as on the GPU, where vectors are values.
 // vec3f(0), vec4f(v.xyz, 1): one number for every component, or numbers and vectors whose components add up to n
-static V n_vecOf(V args, V size) {
-  int n = (int)num(size);
+static V n_vecOf(V args, V size) {  // size: 2 to 4 (vec2f ...), or 12 to 14 for vec2h ... (each number an f16)
+  int n = (int)num(size) % 10;
+  bool h = num(size) > 10;
   char name[] = "vec?f";
-  name[3] = char('0' + n);
+  name[3] = char('0' + n), name[4] = h ? 'h' : 'f';
+  if (h) {
+    volatile V v = n_vecOf(args, box((double)n));
+    return halves(v);
+  }
   const std::vector<V>& a = as<List>(args)->v();
   double d[4];
   if (a.size() == 1 && isNum(a[0])) {
@@ -1474,6 +1497,7 @@ void rtInit() {
   method<n_len>(K::Str, S_len), method<n_len>(K::Map, S_len), method<n_len>(K::Buf, S_len);
   native<n_vec2>("vec2f"), native<n_vec3>("vec3f"), native<n_vec4>("vec4f"), native<n_vecSet>("vec@set"), native<n_vecAt>("vec@at");
   native<n_vecOf>("vec@of"), native<n_unpack4x8unorm>("unpack4x8unorm");
+  native<n_vec2h>("vec2h"), native<n_vec3h>("vec3h"), native<n_vec4h>("vec4h"), native<n_f16>("f16");
   native<n_mat2>("mat2x2f"), native<n_mat3>("mat3x3f"), native<n_mat4>("mat4x4f");
   method<v_length>(K::Buf, intern("length")), method<v_dot>(K::Buf, intern("dot")), method<v_distance>(K::Buf, intern("distance"));
   method<v_normalize>(K::Buf, intern("normalize")), method<v_cross>(K::Buf, intern("cross"));

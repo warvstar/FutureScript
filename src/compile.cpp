@@ -680,7 +680,9 @@ struct Compiler : Gen, Namespaces {
       static const char* const kinds[] = {"any", "num", "str", "bool", "list", "map"};
       for (int i = 0; i < 6; i++) if (symName(prev.sym) == kinds[i]) ty.code = TY_ANY + i;
       for (char et : {'d', 'f', 'u', 'i', 'b'}) if (symName(prev.sym) == bufName(et)) ty.code = TY_BUF | uint64_t(et) << 8;
-      for (int n = 2; n <= 4; n++) if (symName(prev.sym) == "vec" + std::to_string(n) + "f") ty.code = TY_BUF | uint64_t('f') << 8 | uint64_t(n) << 16;
+      for (int n = 2; n <= 4; n++)  // vec2f ..., and vec2h ... (a gpu fn's f16s; on the CPU the same)
+        if (symName(prev.sym) == "vec" + std::to_string(n) + "f" || symName(prev.sym) == "vec" + std::to_string(n) + "h") ty.code = TY_BUF | uint64_t('f') << 8 | uint64_t(n) << 16;
+      if (symName(prev.sym) == "f16") ty.code = TY_NUM;  // a gpu fn's half: on the CPU a num
       if (symName(prev.sym) == "u32") {  // a whole number 0 <= n < 2^32: a gpu fn's u32
         TypeDesc d;
         d.k = 'w';
@@ -1100,9 +1102,10 @@ struct Compiler : Gen, Namespaces {
     collect(base + 1, n, H_PRINTARGS), st(0, slot());
     callWindow(base, 1, 0, false);
   }
-  static int vecSize(int sym) {  // vec2f, vec3f, vec4f: 2, 3, 4
+  static int vecSize(int sym) {  // vec2f, vec3f, vec4f: 2, 3, 4; vec2h, vec3h, vec4h (f16s): 12, 13, 14
     const std::string& n = symName(sym);
-    return n.size() == 5 && n.compare(0, 3, "vec") == 0 && n[3] >= '2' && n[3] <= '4' && n[4] == 'f' ? n[3] - '0' : 0;
+    if (n.size() != 5 || n.compare(0, 3, "vec") != 0 || n[3] < '2' || n[3] > '4' || (n[4] != 'f' && n[4] != 'h')) return 0;
+    return n[3] - '0' + (n[4] == 'h' ? 10 : 0);
   }
   // vec3f(x, y, z) calls the native; any other count, like vec3f(0) or vec3f(v.xy, 1), goes through vec@of(size, args),
   // which spreads one number to every component, or joins numbers and vectors as WGSL's constructors do.
@@ -1110,7 +1113,7 @@ struct Compiler : Gen, Namespaces {
     int base = slot();
     gmem(0, g.slot), st(0, base);
     int n = exprList(')');
-    if (n == size) return callWindow(base, n, 0, false);
+    if (n == size % 10) return callWindow(base, n, 0, false);
     collect(base + 1, n, H_LIST), st(0, slot());
     imm(0, box((double)size)), st(0, slot());
     gmem(0, findGlobal(intern("vec@of"))->slot), st(0, base), callWindow(base, 2, 0, false);

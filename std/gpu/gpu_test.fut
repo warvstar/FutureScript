@@ -488,6 +488,53 @@ test "subgroups: their sums, scans, shuffles and votes, on the GPU as gpuDispatc
   expect same && gops[0] == gsize[0] * 256 + 31
 }
 
+// f16: halves and vectors of them, each operation rounded to an f16 on the CPU, where the device has shader-f16. A GPU
+// may fuse a multiply and an add (rounding once), so the two agree within an f16's step or two. Their buffers hold 2
+// bytes a number (gpuPack and gpuUnpack lay them out), the same on both.
+type Halves = {ins: storage<list<f16>>, outs: storage<list<f16>>, vs: storage<list<vec4h>>, wide: storage<list<num>>}
+gpu fn halfStep(x: f16, k: f16): f16 { return x * k + 0.1 }
+gpu compute(64) fn halfOps(c: ComputeIn, h: Halves) {
+  if c.x >= h.ins.len() { return }
+  var x = h.ins[c.x]
+  var y: f16 = halfStep(x, 3)
+  var v = vec4h(x, y, 1.5, 0.333) * 2 - vec4h(0.25)
+  v.w = v.w * x
+  h.outs[c.x] = y - x * 0.5 + math.abs(x)
+  h.vs[c.x] = v
+  var m: num = y
+  h.wide[c.x] = m * 0.1 + x
+}
+
+fn halfNear(a: num, b: num, big: num): bool { return math.abs(a - b) <= (big + 1) / 256 }  // big: the largest step's
+test "f16: halves rounded at each operation, and 2 bytes each in a buffer, on the GPU as on the CPU" {
+  var ins = []
+  var zeros = []
+  var vzeros = []
+  for i in 0..200 { ins.push(((i * 7919) % 2000) / 7 - 100) zeros.push(0) vzeros.push(vec4h(0)) }
+  expect wgsl(halfOps).enables == "enable f16;\n" && wgsl(halfOps).wgsl.has("var<storage, read_write> Halves_outs: array<f16>;")
+  var cpu = {ins: ins, outs: zeros, vs: vzeros, wide: f32s(200)}
+  gpuDispatch(halfOps, {workgroups: 4, groups: [cpu]})
+  if !g.f16 {
+    expect err(fn() { g.compute({entry: halfOps, groups: [g.group({ins: g.storage(u8s(400)), outs: g.storage(u8s(400)), vs: g.storage(u8s(1600)), wide: g.storage(f32s(200))})]}) }).has("hasn't shader-f16")
+    return
+  }
+  var outs = g.storage(u8s(400))
+  var vs = g.storage(u8s(1600))
+  var wide = g.storage(f32s(200))
+  var k = g.compute({entry: halfOps, groups: [g.group({ins: g.storage(gpuPack(halfOps, "Halves.ins", ins)), outs: outs, vs: vs, wide: wide})]})
+  g.run(k, 200)
+  var gouts = gpuUnpack(halfOps, "Halves.outs", outs.read(u8s(400)))
+  var gvs = gpuUnpack(halfOps, "Halves.vs", vs.read(u8s(1600)))
+  var gwide = wide.read(f32s(200))
+  var near = true
+  for i in 0..200 {
+    var big = 6 * math.abs(ins[i])
+    if !halfNear(gouts[i], cpu.outs[i], big) || !halfNear(gwide[i], cpu.wide[i], big) { near = false }
+    for c in 0..4 { if !halfNear(gvs[i][c], cpu.vs[i][c], big) { near = false } }
+  }
+  expect near && gouts.len() == 200 && cpu.outs[1] == 609.5 && gpuUnpack(halfOps, "Halves.ins", gpuPack(halfOps, "Halves.ins", ins))[1] == 174.125
+}
+
 // Const parameters: each set of values its own pipeline, without the resources the values rule out
 type Out = {vals: storage<list<num>>}
 type Extra = {bias: storage<list<num>>}

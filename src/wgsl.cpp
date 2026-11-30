@@ -64,10 +64,19 @@ std::string i32Lit(double n) {
   return b;
 }
 std::string intLit(double n, int ty) { return ty == I32 ? i32Lit(n) : u32Lit(n); }
+// x as the nearest f16 (ties to even): 11 significant bits, subnormal below 2^-14, past 65504 infinite
+double toHalf(double x) {
+  if (!std::isfinite(x) || x == 0) return x;
+  int e;
+  std::frexp(x, &e);
+  int q = std::max(e - 11, -24);  // the exponent of its last bit
+  double h = std::ldexp(std::nearbyint(std::ldexp(x, -q)), q);
+  return std::fabs(h) > 65504 ? std::copysign(INFINITY, x) : h;
+}
 // fut's % takes the sign of the divisor; WGSL's on i32s, the dividend's
 const char* const IMOD = "fn fut_imod(a: i32, b: i32) -> i32 {\n  let r = a % b;\n  return select(r, r + b, r != 0i && ((r < 0i) != (b < 0i)));\n}\n";
 
-const char* const TY_NAMES[] = {"f32", "u32", "bool", "vec2f", "vec3f", "vec4f", "mat2x2f", "mat3x3f", "mat4x4f", "f32", "a table", "nothing", "i32", "texture_2d<f32>", "sampler", "a table of textures", "atomic<u32>", "atomic<i32>"};
+const char* const TY_NAMES[] = {"f32", "u32", "bool", "vec2f", "vec3f", "vec4f", "mat2x2f", "mat3x3f", "mat4x4f", "f32", "a table", "nothing", "i32", "texture_2d<f32>", "sampler", "a table of textures", "atomic<u32>", "atomic<i32>", "f16", "vec2h", "vec3h", "vec4h"};
 
 // A gpu var as its translation reads it: its place among the unit's tables, and its shape (no dims: a number).
 struct TableRef { std::string name; int index = 0, elem = F32; std::vector<uint32_t> dims; };
@@ -203,6 +212,8 @@ struct Tr {
       return e == I32 ? ATOMIC_I32 : ATOMIC_U32;
     }
     if (n == "num" || n == "f32") return F32;
+    if (n == "f16") return F16;
+    if (n == "vec2h" || n == "vec3h" || n == "vec4h") return V2H + (n[3] - '2');
     if (n == "u32") return U32;
     if (n == "i32") return I32;
     if (n == "bool") return BOOL;
@@ -211,13 +222,22 @@ struct Tr {
     for (size_t i = 0; i < home.types.size(); i++)
       if (home.types[i].sym == s) return sh.strukt({&home, i}, home, t);
     if (gpuInputShape(n)) return sh.input(n);
-    fail(t, "a gpu fn's types are num, u32, i32, bool, vec2f/3f/4f, mat2x2f/3x3f/4x4f and types of {fields} (the file's, or x.Name of an import), not " + n);
+    fail(t, "a gpu fn's types are num, u32, i32, f16, bool, vec2f/3f/4f, vec2h/3h/4h, mat2x2f/3x3f/4x4f and types of {fields} (the file's, or x.Name of an import), not " + n);
   }
 
   // e as a want: a whole literal becomes any kind of number, and the kinds of number become each other (see the top)
+  bool flit(const E& e) { return e.t == F32 && sh.u.nodes[e.x].op == LIT; }  // an f32 literal (which an f16 makes an f16)
+  int half(double n, bool paren, const Tok& t) {  // an f16 literal
+    double h = toHalf(n);
+    if (std::isinf(h)) fail(t, lit(n) + " is past an f16's range (65504 at most)");
+    return mkLit(h, F16, paren);
+  }
   int to(const E& e, int want, const Tok& t) {
     if (e.t == want && want != TABLE) return e.x;
     if (want == F32 && e.t == WHOLE) return mkLit(e.n, F32);
+    if (want == F16 && (e.t == WHOLE || flit(e))) return half(sh.u.nodes[e.x].n, sh.u.nodes[e.x].a, t);
+    if (isVec(want) && isVec(e.t) && size(want) == size(e.t))  // between vec2f and vec2h ...: each component converted
+      return sh.node(BUILTIN, want, {e.x}, ln(), (int)B_VEC, 0, 0, tyName(want));
     if (want == U32 && e.t == WHOLE) {
       if (!isU32(e.n)) fail(t, lit(e.n) + " is not a u32 (a whole number from 0 to 4294967295)");
       return mkLit(e.n, U32);
@@ -239,15 +259,20 @@ struct Tr {
         if (k[0] >= 0 && k[1] >= 0 && sh.u.nodes[k[0]].op + sh.u.nodes[k[1]].op != 2 * LIT) return mk(BIN, want, {k[0], k[1]}, (int)'/', 0, 0.0, std::string("/"));
       }
     }
-    if ((want == F32 || isInt(want)) && (e.t == F32 || isInt(e.t))) return mk(CONV, want, {e.x});
+    if ((want == F32 || want == F16 || isInt(want)) && (e.t == F32 || e.t == F16 || isInt(e.t))) return mk(CONV, want, {e.x});
     if (e.t == TABLE) fail(t, e.tab->name + " is a table: index it (" + e.tab->name + "[i])");
     fail(t, "expected " + (want == WHOLE ? std::string("a number") : tyName(want)) + ", got " + tyName(e.t));
   }
   void num(const E& e, const Tok& t) {  // a scalar, as arithmetic takes it
     if (!isScalar(e.t)) to(e, F32, t);
   }
-  // The kind of number two scalars meet in: f32 if either is, else i32 or u32 if either is (not both), else f32.
+  // The kind of number two scalars meet in: f16 if either is (and the other is no f32 but a literal), else f32 if either
+  // is, else i32 or u32 if either is (not both), else f32.
   int kind(const E& l, const E& r, const Tok& op) {
+    if (l.t == F16 || r.t == F16) {
+      const E& o = l.t == F16 ? r : l;
+      return o.t == F32 && !flit(o) ? F32 : F16;
+    }
     if (l.t == F32 || r.t == F32) return F32;
     bool i = l.t == I32 || r.t == I32, u = l.t == U32 || r.t == U32;
     if (i && u) fail(op, "an i32 and a u32 don't mix: make one the other's kind (var k: i32 = u)");
@@ -524,10 +549,11 @@ struct Tr {
           next();
           Tok vt = cur;
           E v = expr();
-          auto comp = [&] { return mk(SWIZZLE, F32, {mkLocal(lv)}, 0, 0, 0.0, fn); };
-          if (a.t != '=') v = binop(compound(a.t), {comp(), F32}, v, o);
+          int et = elemOf(lv.t);
+          auto comp = [&] { return mk(SWIZZLE, et, {mkLocal(lv)}, 0, 0, 0.0, fn); };
+          if (a.t != '=') v = binop(compound(a.t), {comp(), et}, v, o);
           if (isVec(v.t)) fail(vt, "a component is a number, not " + tyName(v.t));
-          int x = to(v, F32, vt);
+          int x = to(v, et, vt);
           return sh.node(ASSIGN, VOID, {comp(), x}, t.line);
         }
       }
@@ -569,10 +595,11 @@ struct Tr {
         Tok vt = cur;
         E v = expr();
         int ix = to(i, U32, it);
-        auto comp = [&] { return mk(INDEX, F32, {mkLocal(lv), ix}); };
-        if (o.t != '=') v = binop(compound(o.t), {comp(), F32}, v, o);
+        int et = elemOf(lv.t);
+        auto comp = [&] { return mk(INDEX, et, {mkLocal(lv), ix}); };
+        if (o.t != '=') v = binop(compound(o.t), {comp(), et}, v, o);
         if (isVec(v.t)) fail(vt, "a component is a number, not " + tyName(v.t));
-        int x = to(v, F32, vt);
+        int x = to(v, et, vt);
         return sh.node(ASSIGN, VOID, {comp(), x}, t.line);
       }
     }
@@ -673,6 +700,7 @@ struct Tr {
         return bin(l.t, l.x, r.x);
       }
       const E& o2 = isMat(l.t) ? r : l;
+      if (isHalf(o2.t)) fail(op, "a matrix is f32s: * on a " + tyName(o2.t) + " takes a vec" + std::to_string(n) + "f or a number (vec" + std::to_string(n) + "f(v) converts it)");
       if (isVec(o2.t)) {
         if (size(o2.t) != n) fail(op, "* on a " + tyName(isMat(l.t) ? l.t : r.t) + " and a " + tyName(o2.t) + ": a vector of " + std::to_string(n));
         return bin(V2 + n - 2, l.x, r.x);
@@ -682,11 +710,12 @@ struct Tr {
       return bin(M2 + n - 2, a, b);
     }
     if (isVec(l.t) || isVec(r.t)) {
-      if (isVec(l.t) && isVec(r.t) && l.t != r.t) fail(op, o() + " on vectors of different sizes: " + tyName(l.t) + " and " + tyName(r.t));
+      if (isVec(l.t) && isVec(r.t) && size(l.t) != size(r.t)) fail(op, o() + " on vectors of different sizes: " + tyName(l.t) + " and " + tyName(r.t));
+      if (isVec(l.t) && isVec(r.t) && l.t != r.t) fail(op, o() + " on a " + tyName(l.t) + " and a " + tyName(r.t) + ": convert one (" + tyName(l.t) + "(v))");
       if (!isVec(l.t)) num(l, op);
       if (!isVec(r.t)) num(r, op);
-      int vt = isVec(l.t) ? l.t : r.t;
-      int a = isVec(l.t) ? l.x : to(l, F32, op), b = isVec(r.t) ? r.x : to(r, F32, op);
+      int vt = isVec(l.t) ? l.t : r.t, et = elemOf(vt);
+      int a = isVec(l.t) ? l.x : to(l, et, op), b = isVec(r.t) ? r.x : to(r, et, op);
       return bin(vt, a, b, t == '%');  // fut's %: the sign of the divisor
     }
     num(l, op), num(r, op);
@@ -762,7 +791,7 @@ struct Tr {
       }
       E u = unary();
       if (u.t == WHOLE) return {mkLit(-u.n, WHOLE, true), WHOLE, -u.n};
-      if (isVec(u.t) || u.t == I32) return {mk(NEG, u.t, {u.x}), u.t};
+      if (isVec(u.t) || u.t == I32 || u.t == F16) return {mk(NEG, u.t, {u.x}), u.t};
       num(u, t);
       return {mk(NEG, F32, {to(u, F32, t)}), F32};
     }
@@ -780,14 +809,15 @@ struct Tr {
       return {mk(BUILTIN, v.t, {v.x, e.x}, (int)B_POW, 0, 0.0, "pow"), v.t};
     }
     num(v, o), num(e, o);
-    int a = to(v, F32, o);
+    int ft = kind(v, e, o) == F16 ? F16 : F32;
+    int a = to(v, ft, o);
     if (e.t == WHOLE && e.n >= 2 && e.n <= 4) {  // x ** 2: x * x, defined for a negative x too (WGSL's pow isn't)
       int p = a;
-      for (int i = 1; i < e.n; i++) p = mk(BIN, F32, {p, a}, (int)'*', 0, 0.0, std::string("*"));
-      return {p, F32};
+      for (int i = 1; i < e.n; i++) p = mk(BIN, ft, {p, a}, (int)'*', 0, 0.0, std::string("*"));
+      return {p, ft};
     }
-    int b = to(e, F32, o);
-    return {mk(BUILTIN, F32, {a, b}, (int)B_POW, 0, 0.0, "pow"), F32};
+    int b = to(e, ft, o);
+    return {mk(BUILTIN, ft, {a, b}, (int)B_POW, 0, 0.0, "pow"), ft};
   }
   std::vector<std::pair<E, Tok>> args() {  // after '('
     std::vector<std::pair<E, Tok>> a;
@@ -815,13 +845,19 @@ struct Tr {
         return {xs, I32};
       }
     }
+    int et = F32;  // numbers: f16 if one is (and no other is an f32 but a literal), else f32
+    if (vt < 0) {
+      bool h = false, f = false;
+      for (auto& [e, t] : a) h = h || e.t == F16, f = f || (e.t == F32 && !flit(e));
+      if (h && !f) et = F16;
+    }
     std::vector<int> xs;
     for (auto& [e, t] : a) {
-      if (vt >= 0 && e.t != vt) fail(t, n + "() on vectors takes vectors of one size, got " + tyName(vt) + " and " + tyName(e.t));
+      if (vt >= 0 && e.t != vt) fail(t, n + "() on vectors takes vectors of one type, got " + tyName(vt) + " and " + tyName(e.t));
       if (vt < 0) num(e, t);
-      xs.push_back(vt >= 0 ? e.x : to(e, F32, t));
+      xs.push_back(vt >= 0 ? e.x : to(e, et, t));
     }
-    return {xs, vt >= 0 ? vt : F32};
+    return {xs, vt >= 0 ? vt : et};
   }
   E builtin(Builtin b, const std::string& name, int ty, const std::vector<int>& xs) { return {sh.node(BUILTIN, ty, xs, ln(), (int)b, 0, 0, name), ty}; }
   E postfix() {
@@ -857,7 +893,7 @@ struct Tr {
           v.x = mk(INDEX, ty, {v.x, ix});
           if (++v.depth == v.tab->dims.size()) v.t = v.tab->elem, v.tab = nullptr;
         } else {
-          int ty = isArray(v.t) ? sh.u.arrays[v.t - ARRAY].elem : isMat(v.t) ? V2 + size(v.t) - 2 : F32;
+          int ty = isArray(v.t) ? sh.u.arrays[v.t - ARRAY].elem : isMat(v.t) ? V2 + size(v.t) - 2 : elemOf(v.t);
           v = {mk(INDEX, ty, {v.x, ix}), ty};
         }
         continue;
@@ -916,8 +952,8 @@ struct Tr {
         if (want == 9) fail(f, "a gpu fn's vectors have the methods length(), dot(v), distance(v), normalize() and cross(v), not " + n + "()");
         arity(f, n, a.size(), want);
         if (want == 1 && a[0].first.t != v.t) fail(a[0].second, n + "() takes a " + tyName(v.t) + ", got " + tyName(a[0].first.t));
-        if (n == "cross" && v.t != V3) fail(f, "cross() is for vec3f");
-        int ty = n == "normalize" || n == "cross" ? v.t : F32;
+        if (n == "cross" && size(v.t) != 3) fail(f, "cross() is for vec3f and vec3h");
+        int ty = n == "normalize" || n == "cross" ? v.t : elemOf(v.t);
         v = {want ? mk(METHOD, ty, {v.x, a[0].first.x}, 0, 0, 0.0, n) : mk(METHOD, ty, {v.x}, 0, 0, 0.0, n), ty};
         continue;
       }
@@ -929,7 +965,7 @@ struct Tr {
         if (k == std::string::npos) k = std::string("rgba").find(c);
         if ((int)k >= size(v.t)) fail(f, "a " + tyName(v.t) + " has no ." + std::string(1, c));
       }
-      int ty = n.size() == 1 ? F32 : int(V2 + n.size() - 2);
+      int ty = n.size() == 1 ? elemOf(v.t) : vecOf(elemOf(v.t), (int)n.size());
       v = {mk(SWIZZLE, ty, {v.x}, 0, 0, 0.0, n), ty};
     }
     if (at('(') && !cur.nl) fail(cur, "a gpu fn calls functions by name");
@@ -1029,7 +1065,7 @@ struct Tr {
       auto& [x, xt] = a[0];
       bool bits = m == S_AND || m == S_OR || m == S_XOR;
       ty = x.t == WHOLE ? (bits ? U32 : F32) : x.t;
-      if (bits ? !isInt(ty) : !(ty == F32 || isInt(ty) || isVec(ty)))
+      if (bits ? !isInt(ty) : !(ty == F32 || ty == F16 || isInt(ty) || isVec(ty)))
         fail(xt, n + "() takes " + (bits ? "a u32 or an i32" : "a number or a vector") + ", got " + tyName(x.t));
       xs.push_back(to(x, ty, xt));
       if (a.size() > 1) num(a[1].first, a[1].second), xs.push_back(to(a[1].first, U32, a[1].second));
@@ -1086,16 +1122,23 @@ struct Tr {
       for (size_t i = 0; i < home.fns.size(); i++)
         if (home.fns[i].sym == s) return callGpu({&home, i}, t, n);
       auto a = args();
-      if (n == "vec2f" || n == "vec3f" || n == "vec4f") {  // a number for each component, one for all, or numbers and vectors
-        int k = n[3] - '0', got = 0;
+      if (n.size() == 5 && n.compare(0, 3, "vec") == 0 && n[3] >= '2' && n[3] <= '4' && (n[4] == 'f' || n[4] == 'h')) {
+        // vec2f ... vec4h: a number for each component, one for all, or numbers and vectors (each converted to its kind)
+        int k = n[3] - '0', got = 0, et = n[4] == 'h' ? F16 : F32;
         std::vector<int> xs;
         for (auto& [e, at] : a) {
-          if (isVec(e.t)) xs.push_back(e.x), got += size(e.t);
-          else num(e, at), xs.push_back(to(e, F32, at)), got++;
+          if (isVec(e.t)) xs.push_back(elemOf(e.t) == et || a.size() == 1 ? e.x : to(e, vecOf(et, size(e.t)), at)), got += size(e.t);
+          else num(e, at), xs.push_back(to(e, et, at)), got++;
         }
         if (got != k && !(a.size() == 1 && got == 1))
           fail(t, n + "() takes one number for every component, or numbers and vectors of " + std::to_string(k) + " components in all, got " + std::to_string(got));
-        return builtin(B_VEC, n, V2 + (k - 2), xs);
+        return builtin(B_VEC, n, vecOf(et, k), xs);
+      }
+      if (n == "f16") {  // a number as a half: rounded to the nearest
+        arity(t, n, a.size(), 1);
+        auto& [e, at] = a[0];
+        if (!isScalar(e.t)) fail(at, "f16() takes a number, got " + tyName(e.t) + (isVec(e.t) ? " (vec" + std::to_string(size(e.t)) + "h(v) converts a vector)" : ""));
+        return {to(e, F16, at), F16};
       }
       if (n == "unpack4x8unorm") {
         arity(t, n, a.size(), 1);
@@ -1123,7 +1166,7 @@ struct Tr {
         auto [xs, ty] = numeric(n, a);
         return builtin(n == "sqrt" ? B_SQRT : n == "floor" ? B_FLOOR : B_TRUNC, n == "int" ? "trunc" : n, ty, xs);
       }
-      fail(t, n + " is not a gpu fn of this file: a gpu fn calls gpu fns (its file's, or x.name of an import), sqrt, floor, int, vec2f/3f/4f, mat2x2f/3x3f/4x4f, unpack4x8unorm and std/math's functions");
+      fail(t, n + " is not a gpu fn of this file: a gpu fn calls gpu fns (its file's, or x.name of an import), sqrt, floor, int, f16, vec2f/3f/4f, vec2h/3h/4h, mat2x2f/3x3f/4x4f, unpack4x8unorm and std/math's functions");
     }
     if (at('.') && peek().t == T_ID) {  // a module's member
       const std::string* m = alias(s);
@@ -1156,21 +1199,21 @@ struct Tr {
             auto& [x, xt] = a[0];
             auto& [y, yt] = a[1];
             auto& [k, kt] = a[2];
-            int ty = isVec(x.t) ? x.t : F32;
+            int ty = isVec(x.t) ? x.t : kind(x, y, xt) == F16 && kind(x, k, xt) == F16 ? F16 : F32;
             if ((isVec(x.t) || isVec(y.t)) && x.t != y.t) fail(yt, "mix() blends values of one type, got " + tyName(x.t) + " and " + tyName(y.t));
             if (isVec(k.t) && k.t != ty) fail(kt, "mix()'s t is a number or a " + tyName(ty) + ", got " + tyName(k.t));
-            auto arg = [&](const E& e, const Tok& at) { return isVec(e.t) ? e.x : (num(e, at), to(e, F32, at)); };
+            auto arg = [&](const E& e, const Tok& at) { return isVec(e.t) ? e.x : (num(e, at), to(e, elemOf(ty), at)); };
             int ax = arg(x, xt), bx = arg(y, yt), kx = arg(k, kt);
             return builtin(B_MIX, "mix", ty, {ax, bx, kx});
           }
           if (fn == "smoothstep") {
             arity(f, fn, a.size(), 3);
             std::vector<int> xs;
-            for (auto& [e, at] : a) {
+            for (auto& [e, at] : a)
               if (!isScalar(e.t)) fail(at, "smoothstep() takes numbers, got " + tyName(e.t));
-              xs.push_back(to(e, F32, at));
-            }
-            return builtin(B_SMOOTHSTEP, "smoothstep", F32, xs);
+            int ty = kind(a[0].first, a[1].first, a[0].second) == F16 && kind(a[0].first, a[2].first, a[0].second) == F16 ? F16 : F32;
+            for (auto& [e, at] : a) xs.push_back(to(e, ty, at));
+            return builtin(B_SMOOTHSTEP, "smoothstep", ty, xs);
           }
           for (int d = 0; d < 9; d++) {  // dpdx dpdy fwidth, each plain, Fine and Coarse: a fragment's derivatives
             std::string dn = std::string(d / 3 == 0 ? "dpdx" : d / 3 == 1 ? "dpdy" : "fwidth") + (d % 3 == 1 ? "Fine" : d % 3 == 2 ? "Coarse" : "");
@@ -1179,6 +1222,7 @@ struct Tr {
               fail(f, "math." + fn + "() is a fragment's (it compares neighbouring pixels): this is a gpu " + (sh.stage == GPU_VERTEX ? "vertex" : "compute") + " fn");
             arity(f, fn, a.size(), 1);
             auto [xs, ty] = numeric(fn, a);
+            if (isHalf(ty)) fail(f, "math." + fn + "() takes f32s (WGSL has no f16 derivatives), got " + tyName(ty));
             return {sh.node(BUILTIN, ty, xs, ln(), B_DPDX + d / 3, d % 3, 0, fn), ty};
           }
           for (size_t i = 0; i < sizeof MATH / sizeof *MATH; i++)
@@ -1285,7 +1329,7 @@ struct Tr {
   bool attributes(int t) {  // a struct of numbers and vectors (not a built-in's): what vertex buffers give a vertex
     if (!isStruct(t) || input(t, "VertexIn") || input(t, "FragmentIn") || input(t, "ComputeIn") || input(t, "SubgroupIn")) return false;
     for (auto& [_, ft] : sh.u.structs[t - STRUCT].fields)
-      if (ft != F32 && ft != U32 && ft != I32 && !isVec(ft)) return false;
+      if (ft != F32 && ft != U32 && ft != I32 && !(isVec(ft) && !isHalf(ft))) return false;
     return true;
   }
   void checkEntry(const Fn& f) {
@@ -1683,6 +1727,7 @@ struct Wgsl {
         if (n.ty == BOOL) return n.n ? "true" : "false";
         if (n.ty == U32) return u32Lit(n.n);
         if (n.ty == I32) return n.a ? "(" + i32Lit(n.n) + ")" : i32Lit(n.n);
+        if (n.ty == F16) return n.a ? "(" + lit(n.n) + "h)" : lit(n.n) + "h";
         return n.a ? "(" + lit(n.n) + ")" : lit(n.n);
       case LOCAL: return slotName(n.a);
       case GVAR: return u.tables[n.a].id;
@@ -2050,6 +2095,7 @@ struct Spec {
   Known known(int x) {  // x's value, if the values of the const parameters fix it (Tr::constant's forms)
     const Node& n = u.nodes[x];
     auto kid = [&](int i) { return u.kid(n, i); };
+    if (isHalf(n.ty)) return no();  // (an f16's arithmetic is left to the GPU, and the CPU's run)
     switch (n.op) {
       case LIT: return yes(n.ty == F32 ? f32Of(n.n) : n.n);
       case GVAR: return n.ty == TABLE ? no() : yes(n.ty == F32 ? f32Of(u.tables[n.a].vals[0]) : u.tables[n.a].vals[0]);
@@ -2275,6 +2321,15 @@ void emit(const Unit& u, GpuInfo& r, bool open) {
   std::sort(r.tableOps.begin(), r.tableOps.end());
   bool sub = std::any_of(u.nodes.begin(), u.nodes.end(), [](const Node& n) { return n.op == BUILTIN && n.a == B_SUBGROUP; }) ||
              std::any_of(u.structs.begin(), u.structs.end(), [](const Struct& s) { return s.name == "SubgroupIn"; });
+  bool f16 = std::any_of(u.nodes.begin(), u.nodes.end(), [](const Node& n) { return isHalf(n.ty); });
+  for (auto& st : u.structs) for (auto& [_, ft] : st.fields) f16 = f16 || isHalf(ft);
+  for (auto& a : u.arrays) f16 = f16 || isHalf(a.elem);
+  for (auto& g : u.groups) for (auto& b : g.bindings) f16 = f16 || isHalf(b.ty);
+  for (auto& f : u.fns) {
+    f16 = f16 || isHalf(f.result);
+    for (auto& sl : f.slots) f16 = f16 || isHalf(sl.ty);
+  }
+  if (f16) r.enables += "enable f16;\n";
   if (sub) r.enables += "enable subgroups;\n";
   if (top.stage) {
     auto eps = entryPoint(u, top, r);
