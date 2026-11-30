@@ -489,36 +489,77 @@ struct Gen : CState {
   }
   // A field whose cache in tier 1 holds one class: that class's slot, read or written straight, behind a check of the
   // object's header (and, for a store, that no transaction is open: rt_setf saves the object first). A check that
-  // fails resumes pass 2 at this field, generically.
+  // fails resumes pass 2 at this field, generically. One that has held 2 to 4 classes (polyIC) tests the header
+  // against each, the cache's class first, and reads or writes the slot of the one it is (those that share a slot,
+  // one way); only the last test is a check.
   size_t fieldN = 0;   // field accesses so far in this pass (the index into tier 1's: the same parse)
   bool specStores = false;
   int specStoreAt = -1;  // the tick after the last store made straight to a slot (no invariants: see invPendingBegin)
-  bool fieldCache(int64_t sym, bool set, IC& c) {
+  static constexpr int FIELDV = 991;  // the variable a polymorphic read's ways meet in
+  std::vector<IC> fieldCache(int64_t sym, bool set) {
     size_t n = fieldN++;
-    if (pass != 1 || !speculate || !fieldFeedback || n >= fieldFeedback->size()) return false;
+    if (pass != 1 || !speculate || !fieldFeedback || n >= fieldFeedback->size()) return {};
     const FieldSite& s = (*fieldFeedback)[n];
-    if (s.sym != sym || s.set != set) return fieldFeedback = nullptr, false;  // (the parses differ: no more feedback)
-    if (!s.ic) return false;
-    c = vm->ics[s.ic];
-    if ((c.key & 0xffff) != (uint64_t)K::Inst || (c.key >> 16 & 0xffff) == 0xffff) return false;  // (EMPTY: all ones)
-    if ((uint32_t)c.val >= 4096 || (set && (c.val >> 33 & 1))) return false;  // bit 33: invariants to check
-    return true;
+    if (s.sym != sym || s.set != set) return fieldFeedback = nullptr, std::vector<IC>{};  // (the parses differ: no more feedback)
+    if (!s.ic) return {};
+    auto usable = [&](const IC& c) {
+      if ((c.key & 0xffff) != (uint64_t)K::Inst || (c.key >> 16 & 0xffff) == 0xffff) return false;  // (EMPTY: all ones)
+      return (uint32_t)c.val < 4096 && !(set && (c.val >> 33 & 1));  // bit 33: invariants to check
+    };
+    IC c = vm->ics[s.ic];
+    if (!usable(c)) return {};
+    std::vector<IC> cs{c};
+    if (::optSwitch("FUT_OPT_NOPOLY")) return cs;
+    for (const IC& p : polyIC(s.ic)) {
+      if (p.key == c.key) continue;
+      if (!usable(p)) return {c};
+      cs.push_back(p);
+    }
+    return cs;
   }
   void field(int64_t sym, bool set) {
     fn.line = line();
     tick();
-    IC c;
-    if (fieldCache(sym, set, c)) {
+    std::vector<IC> cs = fieldCache(sym, set);
+    if (!cs.empty()) {
       auto fail = [&](ir::Ins b) { targets[seq - 1].push_back(fn.branch(b)); };
-      int o = rd(0), slotK = (int)(uint32_t)c.val;
+      int o = rd(0);
       int v = set ? rd(2) : -1;
-      if (set && (c.val >> 32 & 1)) v = guardNum(v);  // a `num` field
+      if (set && std::any_of(cs.begin(), cs.end(), [](const IC& c) { return c.val >> 32 & 1; })) v = guardNum(v);  // a `num` field
       if (set) fail({.sub = ir::C_NOTXN}), specStores = true;
-      int h = add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)c.key});
-      fail({.sub = ir::C_HDR, .a = o, .b = h});
-      int sl = add({.op = ir::SLOTS, .a = o});
-      if (set) add({.op = ir::SETSLOT, .a = sl, .b = v, .k = slotK}), specStoreAt = seq;
-      else v = add({.op = ir::GETSLOT, .a = sl, .k = slotK}), fail({.sub = ir::C_NEBITS, .a = v, .k = (int64_t)ABSENT});
+      std::vector<uint32_t> slotKs;  // the ways: one a slot
+      std::vector<Jumps> into;
+      for (const IC& c : cs)
+        if (std::find(slotKs.begin(), slotKs.end(), (uint32_t)c.val) == slotKs.end()) slotKs.push_back((uint32_t)c.val), into.emplace_back();
+      for (size_t j = 0; j < cs.size(); j++) {
+        size_t w = std::find(slotKs.begin(), slotKs.end(), (uint32_t)cs[j].val) - slotKs.begin();
+        int h = add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)cs[j].key});
+        if (j + 1 == cs.size()) fail({.sub = ir::C_HDR, .a = o, .b = h});  // the last: a check
+        else {
+          int miss = fn.branch({.sub = ir::C_HDR, .a = o, .b = h});
+          into[w].push_back(fn.jumpFwd()), fn.label(std::array<int, 1>{miss});
+          continue;
+        }
+        if (slotKs.size() > 1) into[w].push_back(fn.jumpFwd());
+      }
+      std::vector<int> joins;
+      for (size_t w = 0; w < slotKs.size(); w++) {
+        if (slotKs.size() > 1 || cs.size() > 1) fn.label(into[w]);
+        int sl = add({.op = ir::SLOTS, .a = o}), k = (int)slotKs[w];
+        if (set) add({.op = ir::SETSLOT, .a = sl, .b = v, .k = k});
+        else {
+          int g = add({.op = ir::GETSLOT, .a = sl, .k = k});
+          fail({.sub = ir::C_NEBITS, .a = g, .k = (int64_t)ABSENT});
+          if (slotKs.size() == 1) v = g;
+          else fn.write(FIELDV, g);
+        }
+        if (slotKs.size() > 1) joins.push_back(fn.jumpFwd());
+      }
+      if (slotKs.size() > 1) {
+        fn.label(joins);
+        if (!set) v = fn.read(FIELDV);
+      }
+      if (set) specStoreAt = seq;
       return wr(0, v);
     }
     wr(0, add({.op = ir::FIELD, .sub = set, .a = rd(0), .b = set ? rd(2) : -1, .k = sym, .ic = cache(set)}));

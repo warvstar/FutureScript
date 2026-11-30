@@ -100,6 +100,35 @@ extern "C" void AnnotateIgnoreWritesBegin(const char*, int), AnnotateIgnoreWrite
 #define TSAN_UNSEEN_BEGIN()
 #define TSAN_UNSEEN_END()
 #endif
+// Polymorphic sites: a cache filled for one class's instances, then another's, keeps each (header, val) it held here
+// (up to 4), which the optimizing tier reads (polyIC) to test the header against each. A fifth makes the site
+// megamorphic: it records no more.
+static std::unordered_map<int, std::vector<IC>> polys;  // (under icMu)
+static uint8_t polyMega[MAXIC];
+static bool instKey(uint64_t k) { return (k & 0xffff) == (uint64_t)K::Inst && (k >> 16 & 0xffff) != 0xffff; }
+static void icFill(IC* ic, IC v) {
+  IC old = *ic;
+  *ic = v;
+  long i = ic - vm->ics;
+  if (old.key == v.key || !instKey(old.key) || !instKey(v.key) || i <= 0 || i >= MAXIC || polyMega[i]) return;
+  Locked g(icMu);
+  auto& p = polys[(int)i];
+  for (IC e : {old, v}) {
+    auto at = std::find_if(p.begin(), p.end(), [&](const IC& q) { return q.key == e.key; });
+    if (at != p.end()) *at = e;
+    else p.push_back(e);
+  }
+  if (p.size() > 4) polyMega[i] = 1, polys.erase((int)i);
+}
+std::vector<IC> polyIC(int i) {
+  Locked g(icMu);
+  auto it = polys.find(i);
+  return it == polys.end() ? std::vector<IC>{} : it->second;
+}
+static void polyClear(int first) {  // (under icMu)
+  std::erase_if(polys, [&](auto& e) { return e.first >= first; });
+  if (first < MAXIC) memset(polyMega + first, 0, MAXIC - first);
+}
 int newIC(bool set) {
   Locked g(icMu);
   if (nics == MAXIC) compileFail("too many inline caches", false);
@@ -117,6 +146,7 @@ void discardICs(int first) {
   Locked g(icMu);
   nics = first;
   while (!setICs.empty() && setICs.back() >= first) setICs.pop_back();
+  polyClear(first);
 }
 // Each isolate's copy of a new global starts nil (a new isolate's: vmNew, which sets only the slots in use, as most
 // of its 64K are never used). Written from the compiling thread, as newIC's.
@@ -133,6 +163,7 @@ void clearICs() {  // a reload: every isolate is stopped
   Locked g(icMu);
   icEpoch++;
   for (VM* v : vms) for (int i = 0; i < nics; i++) v->ics[i].key = EMPTY;
+  polyClear(0);
 }
 void StateIO::section(const char* name) {
   std::string n = name;
@@ -183,6 +214,7 @@ void globalsState(StateIO& io) {  // globals (and the value of each that holds i
     Locked g(icMu);
     for (VM* v : vms) for (int i = nics; i < k; i++) v->ics[i].key = EMPTY;
     nics = k, setICs = std::move(set);
+    polyClear(0);
     if (epoch != icEpoch) {
       icEpoch = epoch;
       for (VM* v : vms) for (int i = 0; i < nics; i++) v->ics[i].key = EMPTY;
@@ -572,7 +604,7 @@ static V rt_getf(V o, uint64_t s, IC* ic) {
   if (is(o, K::Inst)) {
     Inst* in = as<Inst>(o);
     if (u32 i = (u32)in->cls->layout.find((int)s); i < in->nslots && in->slots[i] != ABSENT) {
-      if (ic) *ic = {header(in), i};
+      if (ic) icFill(ic, {header(in), i});
       return in->slots[i];
     }
     if (const V* d = in->cls->declared((int)s)) return *d;  // never assigned (or declared since it was made): the default
@@ -623,7 +655,7 @@ static V rt_setf(V o, uint64_t s, V v, IC* ic) {
   bool inv = outside && in->cls->find(invariantSym());
   if (inv) vm->invObj = o;
   // A `num` field's store sites check inline (bit 32 of the slot tells them to); other typed fields' stores come here.
-  if (ic && !vm->txn && (!ty || ty->type == TY_NUM)) *ic = {header(in), i | (ty ? 1ull << 32 : 0) | (inv ? 1ull << 33 : 0)};
+  if (ic && !vm->txn && (!ty || ty->type == TY_NUM)) icFill(ic, {header(in), i | (ty ? 1ull << 32 : 0) | (inv ? 1ull << 33 : 0)});
   return in->slots[i] = v;
 }
 #define INDEX(i, n) (isNum(i) && num(i) >= 0 && num(i) < (n) ? (size_t)num(i) : \
@@ -767,7 +799,7 @@ static void* rt_prep(V* w, uint64_t n, uint64_t sym, V sup, IC* ic) {
       std::string hint = is(r, K::List) || is(r, K::Str) ? memberHint(obj(r)->kind, method, true, is(r, K::List) ? "l" : "s") : "";
       ERR("@no-method %s has no method '%s'%s", typeName(r), method.c_str(), hint.c_str());
     }
-    if (ic && is(r, K::Inst) && f->arity == (int)n + 1) *ic = {header(obj(r)), (uint64_t)f->code};
+    if (ic && is(r, K::Inst) && f->arity == (int)n + 1) icFill(ic, {header(obj(r)), (uint64_t)f->code});
   } else if (is(r, K::Fn)) {
     f = as<Fn>(r);
     if (f->op) return effPrep(f, w, n);  // an effect's operation: a handler, the builtin, or an error

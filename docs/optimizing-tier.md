@@ -70,6 +70,10 @@ What exists:
   - a field whose tier-1 inline cache holds one class: a header check, then the slot read or written straight
     (stores also check no transaction is open; a `num` field checks the value; a class with invariants is left
     generic). Code that speculated on stores is retired by a reload, since a field may have got a type;
+  - a field whose cache has held 2 to 4 classes: tier 1's miss (rt.cpp `icFill`) keeps each class it replaced
+    with its slot (`polyIC`; a fifth makes the site megamorphic, generic). Pass 1 tests the header against each,
+    the cache's own class first, and reads or writes that class's slot; those sharing a slot share one way, and only
+    the last test is a check (`tests/opt_poly.fut`, `FUT_OPT_NOPOLY`). Reading `.x` from four classes: 6.5 to 2.9 ms.
   - an index whose tier-1 site only ever took the list fast paths (its cache word, zeroed by the other paths):
     kind, transaction and bounds checks, then the element. A list of booleans may hold a byte each (`List::bits`,
     below), so the index is in range of the values or of the bytes (the other's length is 0); both ways are
@@ -497,7 +501,7 @@ Each phase lands on its own and keeps every suite passing on native, wasm and de
      now hold bytes (above): 77 ms, 3.6x. The rest is this phase's: integer indices and fewer checks per access.
 5. **Later:**
    - store fields inline in the instance for classes with declared fields (one load instead of two);
-   - polymorphic inline caches (2-4 classes) with matching speculation;
+   - polymorphic inline caches (2-4 classes) with matching speculation: fields are done (below); method calls remain;
    - optimizing inside `atomic`.
 
 ## Risks

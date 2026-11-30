@@ -461,6 +461,7 @@ constexpr u32 VM_HANDLER = 16;
 constexpr u32 IOFF(int i) { return (GOFF(MAXG) + 15) / 16 * 16 + 16 * i; }
 constexpr u32 OSROFF = IOFF(MAXIC);  // (native) vm->osr; vm->osrBuf just after it
 int newIC(bool set = false);  // set: a field store's, which must miss while a transaction is open
+std::vector<IC> polyIC(int i);  // the (header, val) pairs a polymorphic cache has held (2 to 4), or none
 void discardICs(int first);  // an unpublished compile's slots, under codeMu
 extern u32 icEpoch;  // bumped whenever method tables may have changed
 void clearICs();
