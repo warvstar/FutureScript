@@ -308,35 +308,6 @@ pub class Uniform : Buffer {
 
 // A group of resources: buffers by name, as a gpu fn's group type has them (uniform<T>: a uniform buffer, storage<T>: a
 // storage one). Its bind groups are made as pipelines need them, one for each layout; it keeps the buffers it was given.
-// a scene on the GPU (g.scene(s)), for a group's rayScene: gpuScene's s, its words in a storage buffer that the gpu fns'
-// trace() and occluded() walk (std/gpu's helpers, gpuSceneWgsl's)
-pub class Scene {
-  var g
-  var buf
-  var cpu  // gpuScene's, which the CPU traces (a replay's)
-  fn init(g, s: map) {
-    self.g = g
-    self.set(s)
-  }
-  // the scene s from now on: of the same geometries as the one before (its key), only its instances and its top go up
-  // (a scene's that moves each frame); else all of it, in a new buffer if it doesn't fit
-  fn set(s: map) {
-    if typeOf(s) != "map" || s.words == nil || s.key == nil { throw "gpu scene: a scene is gpuScene's (\{words, key, ...}), got {typeOf(s)}" }
-    var bytes = s.words.bytes()
-    if self.buf != nil && bytes <= self.buf.bytes {
-      if self.cpu.key == s.key {
-        fg_writeAt(self.g.h, self.buf.h, 0, s.words, 16)
-        var tail = s.words.slice(s.top * 4, s.words.len())
-        fg_writeAt(self.g.h, self.buf.h, s.top * 16, tail, tail.bytes())
-      } else { fg_writeAt(self.g.h, self.buf.h, 0, s.words, bytes) }
-    } else {
-      if self.buf != nil { self.buf.free() }
-      self.buf = Buffer(self.g, s.words, 9)
-    }
-    self.cpu = s
-  }
-  fn free() { self.buf.free() }
-}
 pub class Group {
   var g
   var res
@@ -349,17 +320,6 @@ pub class Group {
   }
   fn bindFor(l: map): num {
     var key = "{l.h} {l.names.join(" ")}"  // (two groups' layouts may be one, their resources in other orders)
-    for i in 0..l.names.len() {
-      var sc = self.res[l.names[i]]
-      if l.types[i] != "ray-scene" || !isa(sc, Scene) { continue }
-      key += " {sc.buf.h}"  // (set() may make a new buffer)
-      var made = l.sceneKinds == nil ? "" : l.sceneKinds[l.names[i]]
-      if made != "" && sc.cpu.kinds != "" {
-        for k in sc.cpu.kinds.split(" ") {
-          if (" " + made + " ").find(" " + k + " ") < 0 { throw "gpu: a group's {l.names[i]} holds {k}, and its pipeline was made for a scene of {made}: give the pipeline a scene of every kind it will trace when it is made (or none: all kinds)" }
-        }
-      }
-    }
     if !self.binds.has(key) {
       var hs = ""
       for i in 0..l.names.len() {
@@ -367,18 +327,14 @@ pub class Group {
         if !self.res.has(n) { throw "gpu: a group for {l.name} needs {l.names.join(", ")}, and this has no {n}" }
         var r = self.res[n]
         var t = l.types[i]
-        var h = 0
-        if t == "ray-scene" {
-          if !isa(r, Scene) { throw "gpu: a group's {n} is a rayScene (g.scene(gpuScene(...))), got {typeOf(r)}" }
-          h = r.buf.h
-        } else if t.slice(0, 7) == "texture" {
+        if t.slice(0, 7) == "texture" {
           if !isa(r, Texture) { throw "gpu: a group's {n} is a texture (g.texture), got {typeOf(r)}" }
           if t == "texture-float" && r.format.has("32float") { throw "gpu: a group's {n} is a texture2d, which filters, and a {r.format} texture can't: texture2d<unfilterable>" }
         } else if t.slice(0, 7) == "sampler" {
           if !isa(r, Sampler) { throw "gpu: a group's {n} is a sampler (g.sampler), got {typeOf(r)}" }
           if t == "sampler-nonfiltering" && r.filtering { throw "gpu: a group's {n} is a sampler<nonfiltering>, and this one has a linear filter" }
         } else if !isa(r, Buffer) && !isa(r, Uniform) { throw "gpu: a group's {n} is a gpu buffer (g.uniform, g.storage), got {typeOf(r)}" }
-        hs += (hs == "" ? "" : " ") + "{t == "ray-scene" ? h : r.h}"
+        hs += (hs == "" ? "" : " ") + "{r.h}"
       }
       if self.res.len() != l.names.len() + (l.table == nil ? 0 : 1) {
         for n in self.res {
@@ -440,6 +396,42 @@ pub class Group {
   }
 }
 
+// a scene on the GPU (g.scene(s)): a group for a gpu fn's rays.RayScene (std/rays), s's words (gpuScene's) in a storage
+// buffer, which rays.trace and rays.occluded walk
+pub class Scene : Group {
+  var scene  // gpuScene's, the one it holds (the CPU's)
+  fn init(g, s: map) {
+    super.init(g, {})
+    self.set(s)
+  }
+  // the scene s from now on: of the same geometries as the one before (its key), only its instances and its top go up
+  // (a scene's that moves each frame); else all of it, in a new buffer if it doesn't fit
+  fn set(s: map) {
+    if typeOf(s) != "map" || s.words == nil || s.key == nil { throw "gpu scene: a scene is gpuScene's (\{words, key, ...}), got {typeOf(s)}" }
+    var buf = self.res.words
+    var bytes = s.words.bytes()
+    if buf != nil && bytes <= buf.bytes {
+      if self.scene.key == s.key {
+        fg_writeAt(self.g.h, buf.h, 0, s.words, 16)
+        var tail = s.words.slice(s.top * 4, s.words.len())
+        fg_writeAt(self.g.h, buf.h, s.top * 16, tail, tail.bytes())
+      } else { fg_writeAt(self.g.h, buf.h, 0, s.words, bytes) }
+    } else {
+      if buf != nil {
+        super.free()  // (its bind groups hold the old buffer)
+        buf.free()
+      }
+      self.res.words = Buffer(self.g, s.words, 9)
+    }
+    self.scene = s
+  }
+  override fn cpu(): map { return {words: self.scene.words} }
+  override fn free() {
+    super.free()
+    if self.res.words != nil { self.res.words.free() }
+  }
+}
+
 pub class Pipeline {
   var g
   var h = 0
@@ -467,7 +459,7 @@ pub class Pipeline {
     }
     var s = ""
     for i in 0..n {
-      if !isa(self.groups[i], Group) { throw "gpu: a pipeline's groups are g.group(\{...})s, got {typeOf(self.groups[i])}" }
+      if !isa(self.groups[i], Group) && !isa(self.groups[i], Scene) { throw "gpu: a pipeline's groups are g.group(\{...})s, got {typeOf(self.groups[i])}" }
       s += (i == 0 ? "" : " ") + "{self.groups[i].bindFor(self.layouts[i])}"
     }
     if self.table != nil { s += self.groups[self.table.group].tableFor(self) }
@@ -608,7 +600,7 @@ pub class Gpu {
     if !self.shaders.has(wgsl) { self.shaders[wgsl] = check(fg_shader(self.h, wgsl), "gpu shader") }
     return self.shaders[wgsl]
   }
-  // a scene on the GPU, for a group's rayScene (g.group({scene: g.scene(s)})): s is gpuScene's; set(s) replaces it
+  // a scene on the GPU, the group of a gpu fn's rays.RayScene: s is gpuScene's; set(s) replaces it
   fn scene(s: map): Scene { return Scene(self, s) }
   // a vertex buffer: layout.pack(items, false), or numbers of your own
   fn vertices(data: f32s | u32s | i32s | u8s): Buffer { return Buffer(self, data, 1) }
@@ -633,7 +625,7 @@ pub class Gpu {
       var table = nil  // (a table takes no binding of its group: tableFor's)
       for r in gr.resources {
         if r.type.slice(0, 6) == "table-" { table = r.name continue }
-        types += (types == "" ? "" : " ") + (r.type == "ray-scene" ? "read-only-storage" : r.type)  // (its words, sceneWgsl's)
+        types += (types == "" ? "" : " ") + r.type
         kinds.push(r.type)
         names.push(r.name)
       }
@@ -672,7 +664,7 @@ pub class Gpu {
       layouts = self.layoutsOf(p, info.groups)
       p.groups = o.groups
       var tb = tableOf(self, p, info.groups, [info], src, false)
-      src = scenesOf(p, tb[0], info.groups, o.groups)
+      src = tb[0]
       layouts += tb[1]
       var im = immediatesOf(self, p, [info], info.groups.len() + (p.table == nil ? 0 : 1), src, o.entry)
       src = im[0]
@@ -723,7 +715,7 @@ pub class Gpu {
       layouts = self.layoutsOf(p, both.groups)
       p.groups = o.groups
       var tb = tableOf(self, p, both.groups, [v, f], src, true)
-      src = scenesOf(p, tb[0], both.groups, o.groups)
+      src = tb[0]
       layouts += tb[1]
       if p.table != nil && p.table.native { before = TABLES + (o.shader || "") }
       var im = immediatesOf(self, p, [v, f], both.groups.len() + (p.table == nil || p.table.native ? 0 : 1), src, nil)
@@ -958,29 +950,6 @@ fn immediatesOf(g, p: Pipeline, infos: list, ngroups: num, src: str, f): list {
   var decl = "var<immediate> fut_immediate: "
   var k = src.find(decl)
   return [src.slice(0, k) + "@group({ngroups}) @binding(0) var<uniform> fut_immediate: " + src.slice(k + decl.len(), src.len()), " u{p.immSize}", at]
-}
-// The helpers of a pipeline's rayScenes (wgsl's groups' resources of type ray-scene), whose methods its fns call as
-// fut_scene_trace__<id>(ray, mask) and fut_scene_occluded__<id>(ray, mask): each its scene's words in a storage buffer at
-// its binding, walked as the CPU walks them (gpuSceneWgsl), for the kinds of geometry the scene in the groups it is
-// made with (given) holds, else all (p.layouts' sceneKinds: what its draws' and runs' scenes may hold). Where WebGPU
-// has ray queries, an acceleration structure there and a ray query in each helper will take their place, the scene's
-// methods and a gpu fn's WGSL as they are.
-fn scenesOf(p: Pipeline, src: str, groups: list, given): str {
-  for gi in 0..groups.len() {
-    var at = 0
-    for r in groups[gi].resources {
-      if r.type.slice(0, 6) == "table-" { continue }
-      if r.type == "ray-scene" {
-        var kinds = ""
-        if given != nil && gi < given.len() && given[gi] != nil && isa(given[gi].res[r.name], Scene) { kinds = given[gi].res[r.name].cpu.kinds }
-        if p.layouts[gi].sceneKinds == nil { p.layouts[gi].sceneKinds = {} }
-        p.layouts[gi].sceneKinds[r.name] = kinds
-        src += gpuSceneWgsl("{groups[gi].name}_{r.name}", gi, at, kinds)
-      }
-      at += 1
-    }
-  }
-  return src
 }
 // A pipeline's table of textures (wgsl's groups' resource of type table-*), whose texture methods its fns call as
 // fut_table_<method>(index, ...): [its WGSL with those helpers, its layouts' "r" (the device's resource table, a render

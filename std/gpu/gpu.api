@@ -1,4 +1,4 @@
-// The public interface of package gpu 0.2.0 (gpu.fut), written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of package gpu 0.3.0 (gpu.fut), written by `fut api`. `fut test` fails while it is out of date.
 
 pub class Buffer {
   var bytes = 0
@@ -91,7 +91,7 @@ pub class Gpu {
   // a sampler, from the map that is one on the CPU: {filter: "nearest" | "linear" (or mag and min apart), mipmap,
   // address: "clamp" | "repeat" | "mirror" (or addressU and addressV apart), lodMin, lodMax}
   fn sampler(d: map): Sampler
-  // a scene on the GPU, for a group's rayScene (g.group({scene: g.scene(s)})): s is gpuScene's; set(s) replaces it
+  // a scene on the GPU, the group of a gpu fn's rays.RayScene: s is gpuScene's; set(s) replaces it
   fn scene(s: map): Scene
   fn shader(wgsl: str): num
   // a storage buffer, which a draw can also read as vertices: layout.pack(items, true), or numbers of your own
@@ -106,6 +106,8 @@ pub class Gpu {
   fn vertices(data: f32s | u32s | i32s | u8s): Buffer
 }
 
+// A group of resources: buffers by name, as a gpu fn's group type has them (uniform<T>: a uniform buffer, storage<T>: a
+// storage one). Its bind groups are made as pipelines need them, one for each layout; it keeps the buffers it was given.
 pub class Group {
   var binds
   var g
@@ -184,15 +186,12 @@ pub class Sampler {
   fn init(g, d: map)
 }
 
-// A group of resources: buffers by name, as a gpu fn's group type has them (uniform<T>: a uniform buffer, storage<T>: a
-// storage one). Its bind groups are made as pipelines need them, one for each layout; it keeps the buffers it was given.
-// a scene on the GPU (g.scene(s)), for a group's rayScene: gpuScene's s, its words in a storage buffer that the gpu fns'
-// trace() and occluded() walk (std/gpu's helpers, gpuSceneWgsl's)
-pub class Scene {
-  var buf
-  var cpu
-  var g
-  fn free()
+// a scene on the GPU (g.scene(s)): a group for a gpu fn's rays.RayScene (std/rays), s's words (gpuScene's) in a storage
+// buffer, which rays.trace and rays.occluded walk
+pub class Scene : Group {
+  var scene
+  override fn cpu(): map
+  override fn free()
   fn init(g, s: map)
   // the scene s from now on: of the same geometries as the one before (its key), only its instances and its top go up
   // (a scene's that moves each frame); else all of it, in a new buffer if it doesn't fit

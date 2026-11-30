@@ -88,6 +88,7 @@ test "errors name the problem instead of crashing" {
 
 // gpu fns: the same function on the CPU and, through map and paint, on the GPU
 import "std/math" as math
+import "std/rays" as rays
 gpu fn scale(x: num, k: num, add: num): num { return x * k + add }
 gpu fn spin(v: vec2f, a: num): vec2f {
   var c = math.cos(a)
@@ -535,18 +536,24 @@ test "f16: halves rounded at each operation, and 2 bytes each in a buffer, on th
   expect near && gouts.len() == 200 && cpu.outs[1] == 609.5 && gpuUnpack(halfOps, "Halves.ins", gpuPack(halfOps, "Halves.ins", ins))[1] == 174.125
 }
 
-// Ray scenes: a compute fn traces a ray each through a group's rayScene (std/gpu's walk of its words, where WebGPU has
-// no ray queries), on the GPU as on the CPU
-type World = {scene: rayScene}
-type Shots = {rays: storage<list<Ray>>, ts: storage<list<num>>, ids: storage<list<u32>>, seen: storage<list<u32>>, ns: storage<list<vec4f>>}
-gpu compute(64) fn shoot(c: ComputeIn, w: World, s: Shots) {
+// Ray scenes: a compute fn traces a ray each through a scene (std/rays' gpu fns, walking its words), on the GPU as on
+// the CPU
+type Shots = {rays: storage<list<rays.Ray>>, ts: storage<list<num>>, ids: storage<list<u32>>, seen: storage<list<u32>>, ns: storage<list<vec4f>>}
+gpu compute(64) fn shoot(c: ComputeIn, w: rays.RayScene, s: Shots) {
   if c.x >= s.ts.len() { return }
   var r = s.rays[c.x]
-  var h = w.scene.trace(r)
+  var h = rays.trace(w, r, 0xff)
   s.ts[c.x] = h.hit ? h.t : -1
   s.ids[c.x] = h.id * 4096 + h.tri * 2 + (h.front ? 1 : 0)
-  s.seen[c.x] = (w.scene.occluded(r, 1) ? 1 : 0) + (w.scene.occluded(r, 2) ? 2 : 0)
+  s.seen[c.x] = (rays.occluded(w, r, 1) ? 1 : 0) + (rays.occluded(w, r, 2) ? 2 : 0)
   s.ns[c.x] = vec4f(h.normal, 0)
+}
+// and walking only triangles: a smaller walk, passing voxels by
+gpu compute(64) fn shootTriangles(c: ComputeIn, w: rays.RayScene, s: Shots) {
+  if c.x >= s.ts.len() { return }
+  var h = rays.traceOnly(w, s.rays[c.x], 0xff, rays.TRIANGLES)
+  s.ts[c.x] = h.hit ? h.t : -1
+  s.ids[c.x] = h.id * 4096 + h.tri * 2 + (h.front ? 1 : 0)
 }
 var rs = 12345
 fn rnd(): num { rs = (rs * 16807) % 2147483647 return rs / 2147483647 }
@@ -572,13 +579,13 @@ test "ray scenes: the nearest triangle each ray hits, and what blocks it, on the
   var seen = g.storage(u32s(256))
   var sc = g.scene(place(30))
   var ns = g.storage(f32s(1024))
-  var k = g.compute({entry: shoot, groups: [g.group({scene: sc}), g.group({rays: g.storage(gpuPack(shoot, "Shots.rays", rays)), ts: ts, ids: ids, seen: seen, ns: ns})]})
+  var k = g.compute({entry: shoot, groups: [sc, g.group({rays: g.storage(gpuPack(shoot, "Shots.rays", rays)), ts: ts, ids: ids, seen: seen, ns: ns})]})
   // as placed, then the second moved nearer (only the instances and the top go up: the same geometries)
   for z in [30, 18] {
     var scene = place(z)
     sc.set(scene)
     var cpu = {rays: rays, ts: f32s(256), ids: u32s(256), seen: u32s(256), ns: f32s(1024)}
-    gpuDispatch(shoot, {workgroups: 4, groups: {World: {scene: scene}, Shots: cpu}})
+    gpuDispatch(shoot, {workgroups: 4, groups: {RayScene: {words: scene.words}, Shots: cpu}})
     var hits = 0
     var far = 0
     for i in 0..256 { if cpu.ts[i] >= 0 { hits += 1 } if cpu.ids[i] >= 9 * 4096 { far += 1 } }
@@ -597,7 +604,7 @@ test "ray scenes: the nearest triangle each ray hits, and what blocks it, on the
     }
     expect agree >= 254 && near  // a ray grazing an edge may go either way
   }
-  expect err(fn() { g.run(g.compute({entry: shoot, groups: [g.group({scene: ts}), g.group({rays: ts, ts: ts, ids: ids, seen: seen, ns: ns})]}), 1) }).has("a group's scene is a rayScene")
+  expect err(fn() { g.run(g.compute({entry: shoot, groups: [g.group({scene: ts}), g.group({rays: ts, ts: ts, ids: ids, seen: seen, ns: ns})]}), 1) }).has("a group for RayScene needs words, and this has no words")
 }
 
 test "ray scenes: voxels in a sparse octree beside triangles, on the GPU as on the CPU" {
@@ -610,7 +617,7 @@ test "ray scenes: voxels in a sparse octree beside triangles, on the GPU as on t
   var rays = []
   for i in 0..256 { rays.push({origin: vec3f(rnd() * 16, rnd() * 16, -10), dir: vec3f(rnd() * 0.4 - 0.2, rnd() * 0.4 - 0.2, 1), tmin: 0, tmax: 1000}) }
   var cpu = {rays: rays, ts: f32s(256), ids: u32s(256), seen: u32s(256), ns: f32s(1024)}
-  gpuDispatch(shoot, {workgroups: 4, groups: {World: {scene: scene}, Shots: cpu}})
+  gpuDispatch(shoot, {workgroups: 4, groups: {RayScene: {words: scene.words}, Shots: cpu}})
   var vh = 0
   var th = 0
   for i in 0..256 { if cpu.ids[i] >= 5 * 4096 { th += 1 } else if cpu.ts[i] >= 0 { vh += 1 } }
@@ -620,7 +627,7 @@ test "ray scenes: voxels in a sparse octree beside triangles, on the GPU as on t
   var seen = g.storage(u32s(256))
   var ns = g.storage(f32s(1024))
   var io = g.group({rays: g.storage(gpuPack(shoot, "Shots.rays", rays)), ts: ts, ids: ids, seen: seen, ns: ns})
-  var k = g.compute({entry: shoot, groups: [g.group({scene: g.scene(scene)}), io]})
+  var k = g.compute({entry: shoot, groups: [g.scene(scene), io]})
   g.run(k, 256)
   var gt = ts.read(f32s(256))
   var gi = ids.read(u32s(256))
@@ -636,10 +643,19 @@ test "ray scenes: voxels in a sparse octree beside triangles, on the GPU as on t
     }
   }
   expect agree >= 254 && near
-  // a pipeline made for a scene of triangles walks only them: a scene of voxels in its group is an error
-  var tk = g.compute({entry: shoot, groups: [g.group({scene: g.scene(gpuScene([[vec3f(0), vec3f(1, 0, 0), vec3f(0, 1, 0)]]))}), io]})
-  tk.groups = [g.group({scene: g.scene(scene)}), io]
-  expect err(fn() { g.run(tk, 256) }).has("holds voxels, and its pipeline was made for a scene of triangles")
+  // a walk of triangles alone: its WGSL has no voxels' walk, and it finds the triangle (where it isn't behind a voxel)
+  var tk = g.compute({entry: shootTriangles, groups: [g.scene(scene), io]})
+  g.run(tk, 256)
+  var tt = ts.read(f32s(256))
+  var ti = ids.read(u32s(256))
+  var only = {rays: rays, ts: f32s(256), ids: u32s(256), seen: u32s(256), ns: f32s(1024)}
+  gpuDispatch(shootTriangles, {workgroups: 4, groups: {RayScene: {words: scene.words}, Shots: only}})
+  var tris = 0
+  for i in 0..256 {
+    if ti[i] == only.ids[i] && (tt[i] < 0) == (only.ts[i] < 0) && ti[i] >= 5 * 4096 { tris += 1 }
+    expect only.ts[i] < 0 || only.ids[i] >= 5 * 4096
+  }
+  expect tris > 200 && !wgsl(shootTriangles).wgsl.has("voxels") && wgsl(shoot).wgsl.has("voxels")
 }
 
 // and a fragment fn's: a ray down from each pixel, shaded by what it hits
@@ -648,19 +664,19 @@ gpu vertex fn skyVs(v: VertexIn): Sky {
   var c = [vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3)]
   return {position: vec4f(c[v.index], 0, 1)}
 }
-gpu fragment fn shadowFs(f: FragmentIn, w: World): vec4f {
-  var r: Ray = {origin: vec3f(f.coord.x / 16 - 2, f.coord.y / 16 - 2, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 100}
-  var h = w.scene.trace(r)
+gpu fragment fn shadowFs(f: FragmentIn, w: rays.RayScene): vec4f {
+  var r: rays.Ray = {origin: vec3f(f.coord.x / 16 - 2, f.coord.y / 16 - 2, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 100}
+  var h = rays.trace(w, r, 0xff)
   if !h.hit { return vec4f(0, 0, 0, 1) }
-  return vec4f(h.u, h.v, w.scene.occluded(r, 1) ? 1 : 0.5, 1)
+  return vec4f(h.u, h.v, rays.occluded(w, r, 1) ? 1 : 0.5, 1)
 }
 
 test "ray scenes: a fragment fn traces a ray each pixel, on the GPU as gpuDraw does on the CPU" {
   var scene = gpuScene({instances: [{geometry: gpuGeometry([[vec3f(-1.5, -1.5, 0), vec3f(1.5, -1.5, 0), vec3f(0, 1.5, 0)]]), mask: 2}]})
-  var p = g.render({vertex: skyVs, fragment: shadowFs, groups: [g.group({scene: g.scene(scene)})]})
+  var p = g.render({vertex: skyVs, fragment: shadowFs, groups: [g.scene(scene)]})
   g.frame(0).draw(p, nil, 3)
   var px = g.pixels()
-  var cpu = gpuDraw({vertex: skyVs, fragment: shadowFs, count: 3, width: 64, height: 64, groups: {World: {scene: scene}}}).colors[0].levels[0]
+  var cpu = gpuDraw({vertex: skyVs, fragment: shadowFs, count: 3, width: 64, height: 64, groups: {RayScene: {words: scene.words}}}).colors[0].levels[0]
   var differ = 0
   var lit = 0
   for i in 0..64 * 64 {
@@ -698,7 +714,7 @@ test "const parameters: a pipeline for each set of values, as the CPU runs them"
   expect err(fn() { g.compute({entry: fill}) }).has("fill takes const add, k")
   // a compile error says where in the gpu fns its line came from
   var e = err(fn() { g.compute({shader: "// mine\nfn gpu_test_idle() \{}\n", entry: idle}) })
-  expect e.has("gpu shader: ") && e.has(":1: ") && e.has("gpu_test.fut:238, in gpu fn idle)")
+  expect e.has("gpu shader: ") && e.has(":1: ") && e.has("gpu_test.fut:239, in gpu fn idle)")
   var w = wgsl(idle)
   expect w.lines.len() == w.wgsl.split("\n").len() - 1 && w.lines[w.lines.len() - 2] == nil  // (its wrapper's)
 }

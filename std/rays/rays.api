@@ -1,0 +1,35 @@
+// The public interface of package rays 0.1.0 (rays.fut), written by `fut api`. `fut test` fails while it is out of date.
+
+pub gpu var ALL: u32
+
+pub gpu var MAGIC: u32
+
+// whether ray hits anything in s (of those instances): the first found
+pub gpu fn occluded(s: RayScene, ray: Ray, mask: u32): bool
+
+pub gpu fn occludedOnly(s: RayScene, ray: Ray, mask: u32, kinds: const<u32>): bool
+
+// A ray from origin along dir (not normalized: t counts dirs), hitting things from max(tmin, 0) to tmax
+pub type Ray = {origin: vec3f, dir: vec3f, tmin: num, tmax: num}
+
+// the nearest thing a ray hits (a miss: t tmax, the rest 0). A triangle's: front its corners counter-clockwise seen
+// from the ray, in its geometry's space, u and v its b's and c's weights, tri its index there. A voxel's: where the ray
+// enters its cube from outside, u and v across the side it enters by, tri its value, front true. instance: its index in
+// the scene, id its own; normal: in the world, of length 1
+pub type RayHit = {hit: bool, t: num, u: num, v: num, front: bool, instance: u32, id: u32, tri: u32, normal: vec3f}
+
+// a scene's words, a gpu fn's group
+pub type RayScene = {words: storage<list<u32>>}
+
+// the nearest thing ray hits in s, of the instances whose mask shares a bit with mask (0xff: all)
+pub gpu fn trace(s: RayScene, ray: Ray, mask: u32): RayHit
+
+// trace and occluded walking only kinds of geometry (TRIANGLES, VOXELS: a smaller walk), passing others by
+pub gpu fn traceOnly(s: RayScene, ray: Ray, mask: u32, kinds: const<u32>): RayHit
+
+// the kinds of geometry a walk knows, as bits: traceOnly(s, ray, mask, TRIANGLES) walks only triangles
+pub gpu var TRIANGLES: u32
+
+pub gpu var VERSION: u32
+
+pub gpu var VOXELS: u32

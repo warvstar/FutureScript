@@ -734,8 +734,6 @@ struct Compiler : Gen, Namespaces {
         if (accept(',')) next();
         closeAngle();
         ty.code = TY_LIST;
-      } else if (!ty.code && symName(prev.sym) == "rayScene" && !findGlobal(prev.sym)) {
-        ty.code = TY_MAP;  // rayScene: a gpu group's scene of triangles, on the CPU gpuScene's
       } else if (!ty.code && (symName(prev.sym) == "texture2d" || symName(prev.sym) == "sampler") && !findGlobal(prev.sym)) {
         // texture2d, sampler (texture2d<unfilterable>, sampler<nonfiltering>): a gpu group's texture and sampler, on the
         // CPU an image (gpu.image's map) and a sampler's map
@@ -3905,6 +3903,8 @@ struct Compiler : Gen, Namespaces {
       for (auto& [ip, pre] : nsOf)
         if (pre == m)
           if (auto it = gpuFiles.find(ip); it != gpuFiles.end()) return &it->second;
+      if (auto root = pkgRootOf.find(m); root != pkgRootOf.end())  // a package's: its root file's
+        if (auto it = gpuFiles.find(root->second); it != gpuFiles.end()) return &it->second;
       return nullptr;
     };
     for (auto& d : gpuDecls) {

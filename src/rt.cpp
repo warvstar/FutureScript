@@ -3,6 +3,7 @@
 #include "fut.h"
 #include <algorithm>
 #include <charconv>
+#include <bit>
 #include <cmath>
 #include <cstdarg>
 #include <unordered_map>
@@ -1221,6 +1222,17 @@ static V n_unpack4x8unorm(V x) {
   for (int i = 0; i < 4; i++) d[i] = (double)((u >> (8 * i)) & 255) / 255.0;
   return vecOf(d, 4);
 }
+static uint32_t u32Arg(V x, const char* name) {
+  double v = vnum(x, name);
+  if (!(v >= 0 && v <= 4294967295.0 && v == std::floor(v))) ERR("@argument %s() takes a u32, a whole number from 0 to 4294967295, got %g", name, v);
+  return (uint32_t)v;
+}
+// f32Bits(x): x as an f32 (rounded), its bits as a u32; f32FromBits(u): the f32 whose bits u is (WGSL's bitcast)
+static V n_f32Bits(V x) { return box((double)std::bit_cast<uint32_t>((float)vnum(x, "f32Bits"))); }
+static V n_f32FromBits(V x) { return box((double)std::bit_cast<float>(u32Arg(x, "f32FromBits"))); }
+// countOneBits(u), countLeadingZeros(u) (32 for 0): a u32's bits counted (WGSL's)
+static V n_countOneBits(V x) { return box((double)std::popcount(u32Arg(x, "countOneBits"))); }
+static V n_countLeadingZeros(V x) { return box((double)std::countl_zero(u32Arg(x, "countLeadingZeros"))); }
 static V n_vecSet(V v, V f, V op, V x) {
   Buf* b = vecArg(v, "a component's assignment");
   int at[4];
@@ -1511,6 +1523,7 @@ void rtInit() {
   method<n_len>(K::Str, S_len), method<n_len>(K::Map, S_len), method<n_len>(K::Buf, S_len);
   native<n_vec2>("vec2f"), native<n_vec3>("vec3f"), native<n_vec4>("vec4f"), native<n_vecSet>("vec@set"), native<n_vecAt>("vec@at");
   native<n_vecOf>("vec@of"), native<n_unpack4x8unorm>("unpack4x8unorm");
+  native<n_f32Bits>("f32Bits"), native<n_f32FromBits>("f32FromBits"), native<n_countOneBits>("countOneBits"), native<n_countLeadingZeros>("countLeadingZeros");
   native<n_vec2h>("vec2h"), native<n_vec3h>("vec3h"), native<n_vec4h>("vec4h"), native<n_f16>("f16");
   native<n_mat2>("mat2x2f"), native<n_mat3>("mat3x3f"), native<n_mat4>("mat4x4f");
   method<v_length>(K::Buf, intern("length")), method<v_dot>(K::Buf, intern("dot")), method<v_distance>(K::Buf, intern("distance"));

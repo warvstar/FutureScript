@@ -12,6 +12,7 @@
 // bytes the GPU reads (an f32s, u32s, i32s or u8s), laid out as WGSL lays it out (gpuPack makes them).
 #pragma clang fp contract(off)
 #include "compile.h"
+#include <bit>
 #include <cmath>
 #include <array>
 #include <cstring>
@@ -711,9 +712,11 @@ struct Run {
       return;
     }
     if (isTextureOp(n.a)) return texture(n, out);
-    if (n.a == B_SCENE) return scene(n, out);
     if (n.a == B_ATOMIC) return atomic(n, out);
     if (isSync(n)) return sync(n, out);
+    if (n.a == B_FROM_BITS || n.a == B_BITS) { eval(kid(n, 0), out); return; }  // (a word is its bits already)
+    if (n.a == B_COUNT_ONES) { *out = (W)std::popcount(evalU(kid(n, 0))); return; }
+    if (n.a == B_LEADING_ZEROS) { *out = (W)std::countl_zero(evalU(kid(n, 0))); return; }
     if (n.a == B_UNPACK) {
       W x = evalU(kid(n, 0));
       for (int i = 0; i < 4; i++) out[i] = B((float)((x >> (8 * i)) & 255) / 255.0f);
@@ -852,20 +855,6 @@ struct Run {
       }
       out[c] = acc;
     }
-  }
-
-  // ---- ray scenes: gpuScene's, its words walked as std/gpu's helpers walk them on a GPU without ray queries ----
-  void scene(const Node& n, W* out) {
-    const Node& sc = at(kid(n, 0));
-    V v = resource(sc), w = is(v, K::Map) ? field(v, "words") : v;
-    if (!is(w, K::Buf) || as<Buf>(w)->et != 'u')
-      ERR("@argument %s is a rayScene: on the CPU gpuScene's, got %s", what(sc).c_str(), typeName(v));
-    Buf* b = bufLive(w);
-    W ray[8];
-    eval(kid(n, 1), ray);
-    W mask = evalU(kid(n, 2));
-    std::string err = sceneTrace((const uint32_t*)b->p, b->n, ray, mask, n.b == 1, out);
-    if (!err.empty()) ERR("@argument %s: %s", what(sc).c_str(), err.c_str());
   }
 
   // ---- textures ----

@@ -4,7 +4,8 @@
 // numbers, bools, vectors (vec2f, vec3f, vec4f), matrices (mat2x2f, mat3x3f, mat4x4f), structs (a `type Name = {field:
 // type, ...}` of the file), locals, local lists ([a, b, c], or f32s(n) u32s(n) i32s(n) of zeros: WGSL's array<T, n>),
 // if / while / for over a range / match on a u32 or i32 (a switch), calls of other gpu fns of its
-// file and of files it imports (x.name), sqrt, floor, int, unpack4x8unorm, std/math's functions (mix and smoothstep
+// file and of files it imports (x.name), sqrt, floor, int, unpack4x8unorm, f32Bits f32FromBits countOneBits
+// countLeadingZeros (a word's bits), std/math's functions (mix and smoothstep
 // too), the vector methods, and gpu vars (constant numbers and tables of them) of its file and its imports. An import's
 // types (x.Name) are structs too. Anything else is a compile error naming what to write instead.
 //
@@ -76,7 +77,7 @@ double toHalf(double x) {
 // fut's % takes the sign of the divisor; WGSL's on i32s, the dividend's
 const char* const IMOD = "fn fut_imod(a: i32, b: i32) -> i32 {\n  let r = a % b;\n  return select(r, r + b, r != 0i && ((r < 0i) != (b < 0i)));\n}\n";
 
-const char* const TY_NAMES[] = {"f32", "u32", "bool", "vec2f", "vec3f", "vec4f", "mat2x2f", "mat3x3f", "mat4x4f", "f32", "a table", "nothing", "i32", "texture_2d<f32>", "sampler", "a table of textures", "atomic<u32>", "atomic<i32>", "f16", "vec2h", "vec3h", "vec4h", "rayScene"};
+const char* const TY_NAMES[] = {"f32", "u32", "bool", "vec2f", "vec3f", "vec4f", "mat2x2f", "mat3x3f", "mat4x4f", "f32", "a table", "nothing", "i32", "texture_2d<f32>", "sampler", "a table of textures", "atomic<u32>", "atomic<i32>", "f16", "vec2h", "vec3h", "vec4h"};
 
 // A gpu var as its translation reads it: its place among the unit's tables, and its shape (no dims: a number).
 struct TableRef { std::string name; int index = 0, elem = F32; std::vector<uint32_t> dims; };
@@ -100,8 +101,6 @@ struct GpuCtx {  // what one translation (a gpu fn and what it uses, from its fi
     if (name == "VertexIn") st.fields = {{"index", U32}, {"instance", U32}};
     else if (name == "FragmentIn") st.fields = {{"coord", V4}, {"front", BOOL}};
     else if (name == "SubgroupIn") st.fields = {{"id", U32}, {"size", U32}};
-    else if (name == "Ray") st.fields = {{"origin", V3}, {"dir", V3}, {"tmin", F32}, {"tmax", F32}};
-    else if (name == "RayHit") st.fields = {{"hit", BOOL}, {"t", F32}, {"u", F32}, {"v", F32}, {"front", BOOL}, {"instance", U32}, {"id", U32}, {"tri", U32}, {"normal", V3}};
     else st.fields = {{"x", U32}, {"y", U32}, {"z", U32}, {"local", U32}};
     u.structs.push_back(std::move(st));
     return STRUCT + (int)u.structs.size() - 1;
@@ -629,7 +628,6 @@ struct Tr {
     const Node& n = sh.u.nodes[x];
     std::string what = n.op == FIELD ? n.s : "it";
     if (n.ty == TEXTURES) return what + " is a table of textures: a gpu fn reads one by its index with its methods (" + what + "[i].sample(s, uv), ...), and doesn't copy it";
-    if (n.ty == SCENE) return what + " is a rayScene: a gpu fn traces rays through it with its methods (" + what + ".trace(ray), " + what + ".occluded(ray)), and doesn't copy it";
     return n.ty == TEXTURE ? what + " is a texture: a gpu fn reads it with its methods (" + what + ".sample(s, uv), " + what + ".load(x, y, level), ...), and doesn't copy it"
                            : what + " is a sampler: a texture's sample methods take it (t.sample(" + what + ", uv)), and nothing else does";
   }
@@ -923,10 +921,6 @@ struct Tr {
         continue;
       }
       if (v.t == SAMPLER) fail(f, resourceUse(v.x));
-      if (v.t == SCENE) {
-        v = sceneCall(v, f, n);
-        continue;
-      }
       if (isAtomic(v.t)) {
         v = atomicMethod(v, f, n);
         continue;
@@ -1020,32 +1014,6 @@ struct Tr {
     if (m == 4) return {sh.node(BUILTIN, V4, xs, ln(), B_TLOAD, 0, 0, "textureLoad"), V4};
     if (m == 7) return {sh.node(BUILTIN, U32, xs, ln(), B_TLEVELS, 0, 0, "textureNumLevels"), U32};
     return {sh.node(BUILTIN, U32, xs, ln(), B_TSIZE, m - 5, 0, "textureDimensions"), U32};
-  }
-  // s.trace(ray), s.occluded(ray) (and a mask after the ray: the instances whose masks share a bit with it; 0xff when
-  // left out): a rayScene's methods, the nearest hit (a RayHit) or whether it hits anything (a bool)
-  E sceneCall(const E& s, const Tok& f, const std::string& n) {
-    if ((n != "trace" && n != "occluded") || !at('(') || cur.nl)
-      fail(f, "a rayScene's methods are trace(ray) (the nearest thing it hits, a RayHit) and occluded(ray) (whether it hits one), not " + n);
-    int ray = sh.input("Ray");
-    int hitTy = sh.input("RayHit");
-    const Struct& rs = sh.u.structs[ray - STRUCT];
-    const Struct& hs = sh.u.structs[hitTy - STRUCT];
-    if (rs.fields.size() != 4 || rs.fields[1].first != "dir" || hs.fields.size() != 9 || hs.fields[8].first != "normal")
-      fail(f, "a type named Ray or RayHit of yours hides the ones a rayScene's " + n + "() takes and gives: rename it");
-    next();
-    Tok at0 = cur;
-    std::vector<int> xs{s.x};
-    E r = value(ray);
-    xs.push_back(to(r, ray, at0));
-    if (accept(',')) {
-      Tok mt = cur;
-      E m = expr();
-      num(m, mt);
-      xs.push_back(to(m, U32, mt));
-    } else xs.push_back(mkLit(255, U32));
-    if (!accept(')')) fail(cur, n + "() takes a Ray, and the mask of the instances it sees (0xff when left out)");
-    int ty = n == "trace" ? hitTy : BOOL;
-    return {sh.node(BUILTIN, ty, xs, ln(), B_SCENE, n == "trace" ? 0 : 1, 0, n), ty};
   }
   // a.name(...), an atomic's method: WGSL's atomicLoad, atomicAdd, ... on it, where it is (a storage buffer's, or workgroup memory's)
   E atomicMethod(const E& a, const Tok& f, const std::string& n) {
@@ -1177,6 +1145,18 @@ struct Tr {
         arity(t, n, a.size(), 1);
         return builtin(B_UNPACK, n, V4, {to(a[0].first, U32, a[0].second)});
       }
+      if (n == "f32FromBits" || n == "f32Bits" || n == "countOneBits" || n == "countLeadingZeros") {  // a word's bits
+        arity(t, n, a.size(), 1);
+        auto& [e, at] = a[0];
+        if (n == "f32Bits") {
+          if (!(e.t == F32 || e.t == WHOLE)) fail(at, "f32Bits() takes an f32 (num), got " + tyName(e.t));
+          return builtin(B_BITS, "bitcast<u32>", U32, {to(e, F32, at)});
+        }
+        if (!(e.t == U32 || e.t == WHOLE)) fail(at, n + "() takes a u32, got " + tyName(e.t));
+        int x = to(e, U32, at);
+        if (n == "f32FromBits") return builtin(B_FROM_BITS, "bitcast<f32>", F32, {x});
+        return builtin(n == "countOneBits" ? B_COUNT_ONES : B_LEADING_ZEROS, n, U32, {x});
+      }
       if (n == "mat2x2f" || n == "mat3x3f" || n == "mat4x4f") {
         int k = n[3] - '0';
         arity(t, n, a.size(), (size_t)k);
@@ -1199,7 +1179,7 @@ struct Tr {
         auto [xs, ty] = numeric(n, a);
         return builtin(n == "sqrt" ? B_SQRT : n == "floor" ? B_FLOOR : B_TRUNC, n == "int" ? "trunc" : n, ty, xs);
       }
-      fail(t, n + " is not a gpu fn of this file: a gpu fn calls gpu fns (its file's, or x.name of an import), sqrt, floor, int, f16, vec2f/3f/4f, vec2h/3h/4h, mat2x2f/3x3f/4x4f, unpack4x8unorm and std/math's functions");
+      fail(t, n + " is not a gpu fn of this file: a gpu fn calls gpu fns (its file's, or x.name of an import), sqrt, floor, int, f16, vec2f/3f/4f, vec2h/3h/4h, mat2x2f/3x3f/4x4f, unpack4x8unorm, f32Bits, f32FromBits, countOneBits, countLeadingZeros and std/math's functions");
     }
     if (at('.') && peek().t == T_ID) {  // a module's member
       const std::string* m = alias(s);
@@ -1489,13 +1469,12 @@ struct Tr {
       for (auto& [n, _] : st.fields) if (n == symName(s)) fail(f, symName(s) + " is listed twice");
       expect(':');
       bool image = at(T_ID) && (symName(cur.sym) == "texture2d" || symName(cur.sym) == "sampler");
-      bool scene = at(T_ID) && symName(cur.sym) == "rayScene";
       bool table = at(T_ID) && symName(cur.sym) == "table" && peek().t == '<';
       bool shared = at(T_ID) && symName(cur.sym) == "workgroup" && peek().t == '<';
-      bool res = image || table || shared || scene || (at(T_ID) && (symName(cur.sym) == "uniform" || symName(cur.sym) == "storage") && peek().t == '<');
+      bool res = image || table || shared || (at(T_ID) && (symName(cur.sym) == "uniform" || symName(cur.sym) == "storage") && peek().t == '<');
       if (st.fields.empty()) first = f;
       else if (res != !group.bindings.empty())
-        fail(res ? f : first, "a type is a struct of values or a group of resources (uniform<T>, storage<T>, texture2d, sampler, table<texture2d, n>, rayScene): " + st.name + " has both");
+        fail(res ? f : first, "a type is a struct of values or a group of resources (uniform<T>, storage<T>, texture2d, sampler, table<texture2d, n>): " + st.name + " has both");
       if (res && !group.bindings.empty() && shared != group.workgroup())
         fail(f, "a group of workgroup memory holds only workgroup<T>s (a compute fn's, never bound): " + st.name + " has resources too");
       if (shared) {  // workgroup<T>, workgroup<list<T>, n>: memory a compute fn's workgroup shares
@@ -1544,16 +1523,6 @@ struct Tr {
         closeAngle();
         for (auto& o : group.bindings)
           if (o.ty == TEXTURES) fail(f, "a group has one table of textures (a pipeline's is the device's one table): " + st.name + " has " + o.name);
-        b.id = st.name + "_" + b.name;
-        group.bindings.push_back(b);
-        st.fields.push_back({b.name, b.ty});
-        accept(',');
-        continue;
-      }
-      if (scene) {  // rayScene: triangles rays are traced through (its trace and occluded methods)
-        next();
-        Binding b;
-        b.name = symName(s), b.ty = SCENE, b.space = RAY_SCENE;
         b.id = st.name + "_" + b.name;
         group.bindings.push_back(b);
         st.fields.push_back({b.name, b.ty});
@@ -1806,10 +1775,6 @@ struct Wgsl {
           return s + ")";
         }
         if (n.a == B_LENGTH) return "arrayLength(&" + k(0) + ")";
-        if (n.a == B_SCENE) {  // std/gpu's helper, for the device: a ray query, or its walk of the scene's buffer
-          const Node& sc = at(u.kid(n, 0));
-          return "fut_scene_" + n.s + "__" + u.groups[at(u.kid(sc, 0)).ty - GROUP].bindings[sc.a].id + "(" + k(1) + ", " + k(2) + ")";
-        }
         if (n.a == B_ATOMIC) return n.s + "(&" + list(n) + ")";
         if (n.a == B_TLOAD) return "textureLoad(" + k(0) + ", vec2u(" + k(1) + ", " + k(2) + "), " + k(3) + ")";
         if (n.a == B_TSIZE) return "textureDimensions(" + k(0) + ", " + k(1) + ")." + (n.b ? "y" : "x");
@@ -2106,7 +2071,6 @@ std::string bindGroups(const std::vector<const Unit*>& us, std::vector<Bound>& o
     for (size_t bi = 0, at = 0; bi < out[gi].res.size(); bi++) {
       auto& r = out[gi].res[bi];
       if (r.space == TABLE_FLOAT || r.space == TABLE_UNFILTERABLE) continue;  // (no binding: std/gpu's helpers read it)
-      if (r.space == RAY_SCENE) { at++; continue; }  // (its binding std/gpu's, declared as the device has it)
       if (r.written && !r.vertex.empty()) {
         err = out[gi].name + "." + r.name + ": " + r.setter + " sets it, and " + r.vertex + ", a vertex fn, reads it: a vertex fn reads only storage nothing in its pipeline sets (WebGPU's rule)";
         return "";
@@ -2544,7 +2508,7 @@ static V groupsValue(const std::vector<Bound>& bound) {
       keep[3] = box(m);
       rs->v().push_back(box(m));
       mapPut(m, "name", box(newStr(x.name)));
-      static const char* const kinds[] = {"uniform", "storage", "texture-float", "texture-unfilterable", "sampler-filtering", "sampler-nonfiltering", "table-float", "table-unfilterable", "workgroup", "ray-scene"};
+      static const char* const kinds[] = {"uniform", "storage", "texture-float", "texture-unfilterable", "sampler-filtering", "sampler-nonfiltering", "table-float", "table-unfilterable", "workgroup"};
       mapPut(m, "type", box(newStr(x.space == gpu::STORAGE && !x.written ? "read-only-storage" : kinds[x.space])));
       if (x.space == gpu::TABLE_FLOAT || x.space == gpu::TABLE_UNFILTERABLE) mapPut(m, "size", box((double)x.n));
     }

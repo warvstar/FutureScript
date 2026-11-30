@@ -151,13 +151,10 @@ bool lowerViews(const std::string& source, const std::string& path, LoweredView&
 enum GpuStage { GPU_PLAIN, GPU_VERTEX, GPU_FRAGMENT, GPU_COMPUTE };
 struct GpuFnSrc { int sym; const char* p; int line; int stage = GPU_PLAIN; int size[3] = {1, 1, 1}; };
 // What a gpu entry point is given (the GPU's built-in values), as fut shapes: VertexIn, FragmentIn, ComputeIn, SubgroupIn
-// (a compute invocation's place in its subgroup, and the subgroup's size); and a rayScene's Ray and RayHit. Their
-// fields are the same structs' in a gpu fn (wgsl.cpp).
+// (a compute invocation's place in its subgroup, and the subgroup's size). Their fields are the same structs' in a gpu fn (wgsl.cpp).
 inline const char* gpuInputShape(const std::string& n) {
   return n == "VertexIn" ? "{index: u32, instance: u32}" : n == "FragmentIn" ? "{coord: vec4f, front: bool}"
-       : n == "ComputeIn" ? "{x: u32, y: u32, z: u32, local: u32}" : n == "SubgroupIn" ? "{id: u32, size: u32}"
-       : n == "Ray" ? "{origin: vec3f, dir: vec3f, tmin: num, tmax: num}"
-       : n == "RayHit" ? "{hit: bool, t: num, u: num, v: num, front: bool, instance: u32, id: u32, tri: u32, normal: vec3f}" : nullptr;
+       : n == "ComputeIn" ? "{x: u32, y: u32, z: u32, local: u32}" : n == "SubgroupIn" ? "{id: u32, size: u32}" : nullptr;
 }
 // the stage a word after `gpu` names (vertex, fragment, compute), or GPU_PLAIN
 inline int gpuStageNamed(const Tok& t) {
