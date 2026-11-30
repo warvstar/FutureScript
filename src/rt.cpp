@@ -1585,9 +1585,12 @@ void rtInit() {
   native<+[](V v) { return box(newStr(typeName(v))); }>("typeOf");  // "number", "string", "list", "map", "function", "js value", ...
   // match: is@(value, variant class) tests an arm; match@fail(value, enum) is reached when no arm takes the value
   native<+[](V v, V c) { return boxb(is(v, K::Inst) && is(c, K::Class) && as<Inst>(v)->cls->name == as<Class>(c)->name); }>("is@");
-  native<+[](V v, V c) {  // by name, as match does: an instance made before a reload is still one
+  native<+[](V v, V c) {  // C or a subclass of it, by name as match does: an instance made before a reload is still one
     if (!is(c, K::Class)) ERR("@argument isa(v, C) expects a class as C, got %s", typeName(c));
-    return boxb(is(v, K::Inst) && as<Inst>(v)->cls->name == as<Class>(c)->name);
+    if (is(v, K::Inst))
+      for (Class* k = as<Inst>(v)->cls; k; k = k->super)
+        if (k->name == as<Class>(c)->name) return TRUE_;
+    return FALSE_;
   }>("isa");
   native<+[](V v, V e) {
     ERR("@match match on %s got %s, which is not one of its variants", symName(as<Class>(e)->name).c_str(), toStr(v, true).c_str());

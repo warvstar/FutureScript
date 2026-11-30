@@ -20,3 +20,4 @@ var c = Counter()
 c.n = 0
 print(c.inc().inc().n)           // expect: 2
 print(r)                         // expect: Rect{name: "rect", w: 5, h: 1}
+print([isa(Square(1), Rect), isa(r, Square), isa(c, Rect), isa(1, Rect)])  // expect: [true, false, false, false]

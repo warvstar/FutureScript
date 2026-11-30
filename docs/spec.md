@@ -37,7 +37,7 @@ var p = [1]; var q = [1]
 expect !(p == q)                   // == on list/map is identity; an expect's top-level == (each part of an && chain) is deep
 expect p == q && p == [1]          // x == [...] elsewhere is a compile error [compare]: always false. Empty: len(x) == 0
 expect [1] + [2] == [1, 2]
-var m = {k: 1, "s": [2]}           // m.k is m["k"]; missing key: nil; insertion order
+var m = {k: 1, "s": [2]}           // m.k is m["k"]; missing key: nil; insertion order (remove moves the last key into the gap)
 expect m.zz == nil && m.remove("k") == 1 && m.has("s")
 expect "abc"[1] == "b" && "abc".has("bc") && len("abc") == 3
 var l = [3]
@@ -65,7 +65,7 @@ budget(n, f)             f() with at most n steps (loop iterations + calls), els
 fiber(fn(x) { ... })     f.resume()  f.send(v)  f.done()
 channel(n)  cores()      see Isolates
 run(path)  run({source, args, timeout})   fut in a child process -> {code, out, err, timedOut}
-isa(v, C)                is v an instance of class C (by name: one made before a reload counts)
+isa(v, C)                is v an instance of class C or a subclass of it (by name: one made before a reload counts)
 typeOf(v)                "nil" "bool" "number" "string" "list" "map" "function" "class" "instance" "js value" ...
 arity(f) -> [least, most]   how many arguments f takes (optional parameters: a range; ...rest: most is nil)
 todo()                   placeholder body: throws "f() is not implemented yet"

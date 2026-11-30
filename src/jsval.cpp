@@ -129,8 +129,13 @@ namespace {
 struct Parser {
   const char *p, *e;
   bool references;
+  const char* start = p;
   void ws() { while (p < e && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) p++; }
-  [[noreturn]] void bad() { building.clear(), ERR("@js JavaScript gave fut a value it can't read"); }
+  [[noreturn]] void bad() {
+    building.clear();
+    if (!references) ERR("@argument parseJson(): not JSON, at byte %d", (int)(p - start));
+    ERR("@js JavaScript gave fut a value it can't read");
+  }
   bool lit(const char* w) {
     size_t n = strlen(w);
     if ((size_t)(e - p) < n || memcmp(p, w, n)) return false;
@@ -212,7 +217,8 @@ struct Parser {
         p++;
         std::string k = str();
         ws();
-        if (p >= e || *p++ != ':') bad();
+        if (p >= e || *p != ':') bad();
+        p++;
         mapPut(m, k, value(depth + 1));
         ws();
         if (p < e && *p == ',') { p++; continue; }
@@ -220,6 +226,7 @@ struct Parser {
         bad();
       }
     }
+    if (*p != '-' && !isdigit((unsigned char)*p)) bad();  // strtod also takes nan, inf, +1
     char* end;
     double d = strtod(p, &end);
     if (end == p) bad();
