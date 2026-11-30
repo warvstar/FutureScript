@@ -4077,13 +4077,16 @@ struct Compiler : Gen, Namespaces {
   }
   int gpuStage = 0;                                  // and its stage (compile.h's GpuStage)
   bool gpuBody = false;                              // compiling a gpu fn: v.x = e makes v a new vector; its result's checks are wgsl.cpp's ([gpu])
-  // A gpu fn runs on the CPU as the GPU runs it, in f32 (gpu_eval.cpp): its code begins `return gpu@call(its symbol,
-  // [its parameters])`, and its body, compiled after that for its checks, never runs.
+  // A gpu fn runs on the CPU as the GPU runs it, in f32 (gpu_eval.cpp): its code begins `return gpu@callN(its symbol,
+  // its N parameters)` (up to 7; past that gpu@call(its symbol, [its parameters])), and its body, compiled after that
+  // for its checks, never runs.
   std::deque<std::string> gpuCalls;
   void gpuCall(const std::string& nm, const std::vector<std::pair<int, Ty>>& ptys) {
     std::string args;
     for (auto& [s, ty] : ptys) args += (args.empty() ? "" : ", ") + symName(s);
-    const std::string& src = gpuCalls.emplace_back("return gpu@call(" + std::to_string(intern(nm)) + ", [" + args + "])\n");
+    std::string sym = std::to_string(intern(nm)), sep = args.empty() ? "" : ", ";
+    const std::string& src = gpuCalls.emplace_back(ptys.size() <= 7 ? "return gpu@call" + std::to_string(ptys.size()) + "(" + sym + sep + args + ")\n"
+                                                                     : "return gpu@call(" + sym + ", [" + args + "])\n");
     Lexer outer = lx;
     Tok c = cur, p = prev;
     const char* pe = prevEnd;

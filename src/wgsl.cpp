@@ -38,6 +38,7 @@
 
 namespace gpu {
 void flow(Unit& u, GpuInfo& info, int stage, const std::function<void(const std::string&, int, int, const std::string&)>& fail);  // (gpu_flow.cpp)
+void frames(Unit& u);  // (gpu_eval.cpp)
 namespace {
 const char* const MATH[] = {"acos", "asin", "atan", "atan2", "ceil", "cos", "exp", "log", "log2", "pow", "sin", "tan",
                             "trunc", "abs", "min", "max", "clamp", "sign", "fract"};
@@ -2721,6 +2722,7 @@ GpuInfo translate(const GpuFile& file, size_t i, const GpuModule& module, const 
     else for (int l = 1; l < line && *p; p++) if (*p == '\n') l++;
     fail(g, p, line, m), abort();
   });
+  frames(u);
   auto has = [](const Fn& f) { return std::any_of(f.consts.begin(), f.consts.end(), [](uint8_t c) { return c != 0; }); };
   bool open = has(u.fns.back());  // its own const parameters: wgslFor binds them
   if (!open && std::any_of(u.fns.begin(), u.fns.end(), has)) {  // its callees', which it gives
@@ -2748,9 +2750,11 @@ GpuInfo wgslOf(const GpuFile& file, size_t i, const GpuModule& module, const Gpu
 // ---- what the runtime keeps: each gpu fn's translation, by its function's name ----
 static Mutex gpuMu;
 static std::unordered_map<int, GpuInfo> gpuInfos;
+static void forget();  // what was made of the translations (below)
 void gpuInfoSet(int sym, GpuInfo i) {
   std::lock_guard g(gpuMu);
   gpuInfos[sym] = std::move(i);
+  forget();
 }
 std::shared_ptr<const gpu::Unit> gpuUnitOf(int sym) {
   std::lock_guard g(gpuMu);
@@ -2779,7 +2783,7 @@ static void unitState(StateIO& io, std::shared_ptr<const gpu::Unit>& p) {
     io.raw(f.stage), io.raw(f.line), io.raw(f.size[0]), io.raw(f.size[1]), io.raw(f.size[2]);
     io.raw(f.result), io.raw(f.body), io.each(f.slots, [&](gpu::Slot& s) { io.str(s.name), io.raw(s.ty); });
   });
-  if (io.loading) p = std::make_shared<const gpu::Unit>(std::move(u));
+  if (io.loading) gpu::frames(u), p = std::make_shared<const gpu::Unit>(std::move(u));
 }
 void gpuState(StateIO& io) {
   io.section("gpu");
@@ -2789,7 +2793,7 @@ void gpuState(StateIO& io) {
   std::sort(syms.begin(), syms.end());
   u32 n = (u32)syms.size();
   io.raw(n);
-  if (io.loading) gpuInfos.clear(), syms.resize(n);
+  if (io.loading) gpuInfos.clear(), forget(), syms.resize(n);
   for (int& s : syms) {
     io.raw(s);
     GpuInfo& i = gpuInfos[s];
@@ -3045,15 +3049,52 @@ static V n_wgslFor(V f, V consts) {
 }
 // The groups a pipeline of fs (a list of gpu fns) takes, by their types' names, in order: wgsl(fs)'s, or with consts
 // (nil for none) wgslFor(fs, consts)'s, whose specializations leave out the groups only what they drop used
-std::vector<std::string> gpuGroupNames(V fs, V consts) {
-  volatile V w = consts == NIL ? n_wgsl(fs) : n_wgslFor(fs, consts);
+// Each pipeline's, kept (by its fns and consts' values) until a gpu fn is translated again: a draw or a dispatch asks for
+// them each time, and a translation (wgsl()'s) is far too much to make each time.
+static std::unordered_map<std::string, std::shared_ptr<const std::vector<std::string>>> groupNames;
+static void forget() { specs.clear(), groupNames.clear(); }  // (gpuMu held)
+std::shared_ptr<const std::vector<std::string>> gpuGroupNames(const V* fs, size_t n, V consts) {
+  static TLS std::string* keyOf;  // (a thread's: assigned, not freed)
+  if (!keyOf) keyOf = new std::string;
+  std::string& key = *keyOf;
+  key.clear();
+  bool keyed = true;
+  char b[48];
+  for (size_t i = 0; i < n; i++) {
+    if (!is(fs[i], K::Fn)) { keyed = false; break; }
+    snprintf(b, sizeof b, "%d,", as<Fn>(fs[i])->name), key += b;
+  }
+  if (consts != NIL) {
+    key += "|";
+    if (!is(consts, K::Map)) keyed = false;
+    else
+      for (auto& [k, x] : as<Map>(consts)->e) {
+        if (x == ABSENT) continue;
+        if (!is(k, K::Str) || !(isNum(x) || x == TRUE_ || x == FALSE_)) { keyed = false; break; }
+        key += as<Str>(k)->sv();
+        snprintf(b, sizeof b, "=%.17g,", isNum(x) ? num(x) : x == TRUE_ ? 1.0 : 0.0), key += b;
+      }
+  }
+  if (keyed) {
+    std::lock_guard g(gpuMu);
+    auto it = groupNames.find(key);
+    if (it != groupNames.end()) return it->second;
+  }
+  List* l = make<List>();
+  volatile V keep = box(l);
+  for (size_t i = 0; i < n; i++) l->v().push_back(fs[i]);
+  volatile V w = consts == NIL ? n_wgsl((V)keep) : n_wgslFor((V)keep, consts);
   V gs;
   bool method = false;
-  std::vector<std::string> out;
-  if (!fieldOf((V)w, intern("groups"), &gs, &method) || !is(gs, K::List)) return out;
-  for (V g : as<List>(gs)->v()) {
-    V n;
-    if (fieldOf(g, intern("name"), &n, &method) && is(n, K::Str)) out.push_back(toStr(n));
+  auto out = std::make_shared<std::vector<std::string>>();
+  if (fieldOf((V)w, intern("groups"), &gs, &method) && is(gs, K::List))
+    for (V g : as<List>(gs)->v()) {
+      V nm;
+      if (fieldOf(g, intern("name"), &nm, &method) && is(nm, K::Str)) out->push_back(toStr(nm));
+    }
+  if (keyed) {
+    std::lock_guard g(gpuMu);
+    groupNames[key] = out;
   }
   return out;
 }

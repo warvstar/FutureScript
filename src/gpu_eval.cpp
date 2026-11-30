@@ -4,7 +4,7 @@
 // sqrt within a few ulps, and sin, exp, pow and the rest (computed here as std/math's, rounded to f32) within its own
 // bounds; there the two agree that closely rather than exactly.
 //
-// A gpu fn's compiled body calls gpu@call(its symbol, [its arguments]) (compile.cpp), which runs it here. Values are
+// A gpu fn's compiled body calls gpu@callN(its symbol, its arguments) (compile.cpp), which runs it here. Values are
 // 32-bit words: a number, a u32, an i32 or a bool one, a vector one per component, a matrix its columns, a struct its
 // fields, a list its elements. A group is one: which of the call's groups (fut maps of its resources) it is; a resource
 // is read from its fut value (a storage list an element at a time) and set in place, so the caller sees what the gpu fn
@@ -17,6 +17,7 @@
 #include <array>
 #include <cstring>
 #include <optional>
+#include <span>
 #if !ONE_THREAD  // (natively, and fut-mt.wasm, whose threads are web workers over shared memory)
 #include <csetjmp>
 #include <pthread.h>
@@ -31,7 +32,7 @@ double sin(double), cos(double), tan(double), asin(double), acos(double), atan(d
 double exp(double), log(double), log2(double), pow(double, double);
 }  // namespace fmath
 
-std::vector<std::string> gpuGroupNames(V fs, V consts);  // (wgsl.cpp)
+std::shared_ptr<const std::vector<std::string>> gpuGroupNames(const V* fs, size_t n, V consts);  // (wgsl.cpp)
 namespace gpu {
 namespace {
 using W = uint32_t;
@@ -122,8 +123,9 @@ struct FmtInfo { const char* name; int bytes; };
 const FmtInfo FORMATS[] = {{"rgba8unorm", 4}, {"rgba8unorm-srgb", 4}, {"bgra8unorm", 4}, {"bgra8unorm-srgb", 4}, {"r8unorm", 1},
                            {"rg8unorm", 2}, {"rgba16float", 8}, {"r16float", 2}, {"rg16float", 4}, {"r32float", 4}, {"rg32float", 8}, {"rgba32float", 16}, {"r32uint", 4}, {"depth32float", 4}};
 struct Image {
-  int w = 0, h = 0, fmt = RGBA8, texel = 4;
-  std::vector<const uint8_t*> levels;
+  static const int MAX_LEVELS = 16;  // (a 32768-texel side's)
+  int w = 0, h = 0, fmt = RGBA8, texel = 4, nlevels = 0;
+  const uint8_t* levels[MAX_LEVELS] = {};
   int width(int l) const { return std::max(1, w >> l); }
   int height(int l) const { return std::max(1, h >> l); }
 };
@@ -153,14 +155,84 @@ struct Sampler {
 uint16_t halfOf(float f);
 W roundHalf(W w) { return B(half(halfOf(F(w)))); }  // an f32 word as the nearest f16's value
 Mutex atomicMu;  // (gpuDispatch's threads' atomics on fut values, one at a time)
+// a callable's reference, not a copy of it (as std::function may malloc to hold)
+template <class S> struct FnRef;
+template <class R, class... A> struct FnRef<R(A...)> {
+  const void* p;
+  R (*f)(const void*, A...);
+  template <class F, class = std::enable_if_t<!std::is_same_v<std::decay_t<F>, FnRef>>>
+  FnRef(const F& fn) : p(&fn), f([](const void* q, A... a) -> R { return (*(const F*)q)(a...); }) {}
+  R operator()(A... a) const { return f(p, a...); }
+};
+using Why = FnRef<std::string()>;  // what a value is, for an error: made only if there is one
 struct Run;
-void wordsOf(const Unit& u, Run& r, V v, int t, W* out, const std::string& what);
+void wordsOf(const Unit& u, Run& r, V v, int t, W* out, Why what);
 V valueOf(const Unit& u, Run& r, int t, const W* w);
+
+// ---- scratch: a thread's words for values in flight. A stack: each Tmp takes words from its top and gives them back in
+// the reverse order (as locals go out of scope), in blocks that never move, so the runners below never malloc once a
+// thread has run a while. Each top-level call (gpu@call, gpuQuad, gpuDraw, gpuDispatch and its threads' parts) starts it
+// empty: an error that unwinds past Tmps without their destructors (wasm's longjmp) leaves it as it was. ----
+struct Scratch {
+  struct Block { std::unique_ptr<W[]> p; size_t n; };
+  std::vector<Block> blocks;
+  size_t b = 0, used = 0;  // the block in use and its words taken
+  W* top() { return blocks.empty() ? nullptr : blocks[b].p.get() + used; }
+  W* take(size_t n) {
+    used = (used + 1) & ~(size_t)1;  // (8 bytes aligned: a pointer's, a double's)
+    if (blocks.empty()) blocks.push_back({std::make_unique<W[]>(1 << 16), 1 << 16});
+    while (used + n > blocks[b].n) {
+      if (b + 1 == blocks.size()) {
+        size_t sz = std::max<size_t>(n, 2 * blocks[b].n);
+        blocks.push_back({std::make_unique<W[]>(sz), sz});
+      }
+      b++, used = 0;
+    }
+    W* p = blocks[b].p.get() + used;
+    used += n;
+    return p;
+  }
+};
+static TLS Scratch* scratchOf;
+static Scratch& scratch() {
+  if (!scratchOf) scratchOf = new Scratch;  // (a thread's, as long as it runs)
+  return *scratchOf;
+}
+static void scratchReset() { Scratch& s = scratch(); s.b = 0, s.used = 0; }
+struct Tmp {  // n words of scratch, zeroed
+  W* p = nullptr;
+  size_t n = 0, b0 = 0, u0 = 0;
+  bool held = false;
+  Tmp() = default;
+  explicit Tmp(size_t words) : n(words) {
+    Scratch& s = scratch();
+    b0 = s.b, u0 = s.used, p = s.take(n), held = true;
+    memset(p, 0, 4 * n);
+  }
+  Tmp(const Tmp&) = delete;
+  Tmp(Tmp&& o) noexcept : p(o.p), n(o.n), b0(o.b0), u0(o.u0), held(o.held) { o.held = false; }
+  Tmp& operator=(Tmp&& o) noexcept {
+    if (held) give();
+    p = o.p, n = o.n, b0 = o.b0, u0 = o.u0, held = o.held, o.held = false;
+    return *this;
+  }
+  ~Tmp() { if (held) give(); }
+  void give() {
+    Scratch& s = scratch();
+    if (s.top() != p + n) fputs("fut: internal error: gpu scratch given back out of order\n", stderr), abort();
+    s.b = b0, s.used = u0, held = false;
+  }
+  W* data() { return p; }
+  W& operator[](size_t i) { return p[i]; }
+  W* begin() { return p; }
+  W* end() { return p + n; }
+  size_t size() const { return n; }
+};
 
 struct Run {
   const Unit& u;
-  std::vector<V> groups;  // the groups the call was given (each a map), which a group's word indexes
-  std::vector<std::vector<int>> offsets;  // each fn's slots' words in its frame (and the frame's size last)
+  const std::vector<V>* gs = nullptr;  // the groups the call was given (each a map), which a group's word indexes
+  V group(W g) const { return (*gs)[g]; }
   enum Flow { NEXT, RET, BRK, CONT };
   struct Frame { const Fn* fn; W* w; const std::vector<int>* at; W* ret; };  // w: its slots' words (a gang's: a lane's)
   Frame* fr = nullptr;
@@ -170,10 +242,23 @@ struct Run {
   // derivatives' arguments go in trace (with each one's node), and the first known.size() have their results there; at
   // one not known yet, the run stops. A discard makes the lane a helper, which runs on (its neighbours' derivatives read it)
   // and sets nothing; quiet: a run whose stores don't count either. lane < 0: a pixel alone, whose derivatives are 0.
-  struct Trace { std::vector<int> nodes; std::vector<std::vector<W>> args; };
+  struct Trace {  // (kept from run to run: cleared, its words not freed)
+    std::vector<int> nodes, at = {0};  // each derivative's node, and where its arguments start in w (and w's end)
+    std::vector<W> w;
+    void clear() { nodes.clear(), at.resize(1), w.clear(); }
+    const W* args(size_t i) const { return w.data() + at[i]; }
+    int argN(size_t i) const { return at[i + 1] - at[i]; }
+  };
+  struct Known {  // each derivative's results, each lane's (n words, lane after lane)
+    std::vector<W> w;
+    std::vector<std::pair<size_t, int>> at;
+    size_t size() const { return at.size(); }
+    const W* of(size_t i, int lane) const { return w.data() + at[i].first + (size_t)lane * at[i].second; }
+    void clear() { w.clear(), at.clear(); }
+  };
   int lane = -1;
   Trace* trace = nullptr;
-  const std::vector<std::array<std::vector<W>, 4>>* known = nullptr;
+  const Known* known = nullptr;
   bool helper = false, quiet = false;
   // A workgroup's invocation (gpuDispatch) whose fns meet (isSync: a barrier, a subgroup's operation): like a quad's lane,
   // it runs from its start again and again, each run up to the first meeting not yet met (where it stops, its arguments
@@ -181,14 +266,21 @@ struct Run {
   // what they read then (reads), and it sets nothing; past it, it runs for real. met: each meeting's results, each
   // invocation's (inv: this one's).
   struct Meet {
-    std::vector<std::vector<W>> reads;  // its reads of groups (and atomics' results), in order, kept from run to run
-    size_t read = 0;                    // a run's place in them
+    std::vector<W> reads;  // its reads of groups (and atomics' results), in order, word after word, kept from run to run
+    size_t read = 0;       // a run's place in them
     int passed = 0;                     // the meetings a run has passed
     int node = -1;                      // where a run stopped (-1: it ran to its end), and the arguments there
     std::vector<W> args;
   };
+  struct Met {  // each meeting's results, each invocation's (n words, invocation after invocation)
+    std::vector<W> w;
+    std::vector<std::pair<size_t, int>> at;
+    size_t size() const { return at.size(); }
+    const W* of(size_t m, int inv) const { return w.data() + at[m].first + (size_t)inv * at[m].second; }
+    void clear() { w.clear(), at.clear(); }
+  };
   Meet* meet = nullptr;
-  const std::vector<std::vector<std::vector<W>>>* met = nullptr;
+  const Met* met = nullptr;
   int inv = 0;
   int storing = 0;  // in store(), whose reads (of what it sets) aren't the fn's
   // on one of gpuDispatch's threads: its atomics take a lock (atomicMu), and its resources are those found before it
@@ -200,12 +292,12 @@ struct Run {
   // a read of a group's (k words into out, by get): a replay's, what it read before; else noted, for the replays to come
   template <class Get> void readGroup(W* out, int k, Get&& get) {
     if (replaying()) {
-      if (meet->read >= meet->reads.size()) ERR("@gpu %s: a replay of a workgroup's invocation read what it didn't before", fr->fn->name.c_str());
-      memcpy(out, meet->reads[meet->read++].data(), 4 * k);
+      if (meet->read + k > meet->reads.size()) ERR("@gpu %s: a replay of a workgroup's invocation read what it didn't before", fr->fn->name.c_str());
+      memcpy(out, meet->reads.data() + meet->read, 4 * k), meet->read += k;
       return;
     }
     get();
-    if (meet && !storing && !discarded) meet->reads.emplace_back(out, out + k);
+    if (meet && !storing && !discarded) meet->reads.insert(meet->reads.end(), out, out + k);
   }
 
   int words(int t) {
@@ -318,9 +410,9 @@ struct Run {
           return readGroup(out, words(n.ty), [&] {
             V v = resource(n);
             if (uint8_t* p = whole(n, v)) return bytes(n.ty, p, out, true);
-            wordsOf(u, *this, v, n.ty, out, what(n));
+            wordsOf(u, *this, v, n.ty, out, [&] { return what(n); });
           });
-        std::vector<W> s(words(b.ty));
+        Tmp s(words(b.ty));
         eval(kid(n, 0), s.data());
         memcpy(out, s.data() + fieldAt(b.ty - STRUCT, n.a), 4 * words(n.ty));
         return;
@@ -361,12 +453,8 @@ struct Run {
       }
       case CALL: {
         const Fn& f = u.fns[n.a];
-        std::vector<W> args;
-        for (int i = 0; i < n.nk; i++) {
-          size_t at = args.size();
-          args.resize(at + words(f.types[i]));
-          eval(kid(n, i), args.data() + at);
-        }
+        Tmp args(std::max(1, f.argWords));
+        for (int i = 0, at = 0; i < n.nk; i++) eval(kid(n, i), args.data() + at), at += words(f.types[i]);
         return call(n.a, args.data(), out);
       }
       case BUILTIN: return builtin(n, out);
@@ -455,7 +543,7 @@ struct Run {
     if (cache) {
       size_t key = (size_t)g * u.nodes.size() + (size_t)(&n - u.nodes.data());
       if (key < cache->size()) v = (*cache)[key];
-    } else if (!fieldOf(groups[g], intern(n.s), &v, &method) || method) v = NIL;
+    } else if (!fieldOf(group(g), intern(n.s), &v, &method) || method) v = NIL;
     if (v == NIL) ERR("@argument %s: the group has no %s (in gpu fn %s)", what(n).c_str(), n.s.c_str(), fr->fn->name.c_str());
     return v;
   }
@@ -532,7 +620,7 @@ struct Run {
     const Node& n = at(x);
     const Node& b = at(kid(n, 0));
     if (n.op == FIELD && isGroup(b.ty)) {
-      V g = groups[evalU(kid(n, 0))];
+      V g = group(evalU(kid(n, 0)));
       if (!is(g, K::Map)) ERR("@argument %s is set: the group is a map, got %s", what(n).c_str(), typeName(g));
       V old = resource(n);
       if (uint8_t* p = whole(n, old)) return bytes(n.ty, p, const_cast<W*>(w), false);
@@ -547,7 +635,7 @@ struct Run {
       e.l->v()[e.i] = nv;
       return;
     }
-    std::vector<W> whole(words(b.ty));
+    Tmp whole(words(b.ty));
     storing++;
     eval(kid(n, 0), whole.data());
     storing--;
@@ -604,7 +692,7 @@ struct Run {
       return readGroup(out, words(n.ty), [&] {
         Elem e = storageAt(n);
         if (e.p) return bytes(n.ty, e.p, out, true);
-        wordsOf(u, *this, e.l->v()[e.i], n.ty, out, what(b) + "[i]");
+        wordsOf(u, *this, e.l->v()[e.i], n.ty, out, [&] { return what(b) + "[i]"; });
       });
     if (isArray(b.ty)) {  // a local list's element, read where it is
       W* e = element(n);
@@ -973,34 +1061,32 @@ struct Run {
   // meeting's result if met (met), or else the run stops here, its arguments noted.
   void sync(const Node& n, W* out) {
     int k = words(n.ty);
-    std::vector<W> args;
-    for (int i = 0; i < n.nk; i++) {
-      size_t o = args.size();
-      args.resize(o + words(at(kid(n, i)).ty));
-      eval(kid(n, i), args.data() + o);
-    }
+    int aw = 0;
+    for (int i = 0; i < n.nk; i++) aw += words(at(kid(n, i)).ty);
+    Tmp args(std::max(1, aw));
+    for (int i = 0, o = 0; i < n.nk; i++) eval(kid(n, i), args.data() + o), o += words(at(kid(n, i)).ty);
     memset(out, 0, 4 * k);
     if (discarded) return;
     if (!meet) {
-      if (n.a == B_SUBGROUP) subgroupOp(n, {args.data()}, 0, out);
+      const W* one = args.data();
+      if (n.a == B_SUBGROUP) subgroupOp(n, &one, 1, 0, out);
       return;
     }
     if (meet->passed < (int)met->size()) {
-      const std::vector<W>& r = (*met)[meet->passed++][inv];
-      memcpy(out, r.data(), 4 * k);
+      memcpy(out, met->of(meet->passed++, inv), 4 * k);
       return;
     }
-    meet->node = int(&n - u.nodes.data()), meet->args = std::move(args), discarded = true;
+    meet->node = int(&n - u.nodes.data()), meet->args.assign(args.begin(), args.end()), discarded = true;
   }
   // a subgroup's operation (n), for invocation me of the subgroup's invocations, each one's arguments in args
-  void subgroupOp(const Node& n, const std::vector<const W*>& args, int me, W* out) {
-    int t = n.ty, k = words(t), m = (int)args.size();
+  void subgroupOp(const Node& n, const W* const* args, int m, int me, W* out) {
+    int t = n.ty, k = words(t);
     int xk = n.nk ? words(at(kid(n, 0)).ty) : 0;  // the first argument's words (then its id, mask or delta)
     switch (n.b) {
       case S_ELECT: *out = me == 0; return;
       case S_ALL: case S_ANY: {
         bool all = true, any = false;
-        for (const W* a : args) all = all && a[0], any = any || a[0];
+        for (int i = 0; i < m; i++) all = all && args[i][0], any = any || args[i][0];
         *out = n.b == S_ALL ? all : any;
         return;
       }
@@ -1039,77 +1125,81 @@ struct Run {
   }
 
   // ---- textures ----
-  V field(V m, const char* name) {
+  V field(V m, int name) {
     V f;
     bool method = false;
-    return fieldOf(m, intern(name), &f, &method) && !method ? f : NIL;
+    return fieldOf(m, name, &f, &method) && !method ? f : NIL;
   }
+  // (their errors' strings made only for an error: these run at each sample)
   Image image(const Node& t) {  // t: a group's texture, or a table's (an INDEX of the table)
+    static const int WIDTH = intern("width"), HEIGHT = intern("height"), FORMAT = intern("format"), LEVELS = intern("levels");
     V v;
-    std::string w;
+    W ti = 0;
     if (t.op == INDEX) {  // a table's: past its end, or an empty slot, opaque black (as a resource table's empty slot reads)
       const Node& tb = at(kid(t, 0));
       V l = resource(tb);
-      W i = evalU(kid(t, 1));
-      w = what(tb) + "[" + std::to_string(i) + "]";
+      ti = evalU(kid(t, 1));
       if (!is(l, K::List)) ERR("@argument %s is a table of textures: on the CPU a list of images, got %s", what(tb).c_str(), typeName(l));
-      v = i < as<List>(l)->size() ? as<List>(l)->v()[i] : NIL;
+      v = ti < as<List>(l)->size() ? as<List>(l)->v()[ti] : NIL;
       if (v == NIL) {
         static uint8_t black[4] = {0, 0, 0, 255};
         Image im;
-        im.w = im.h = 1, im.fmt = RGBA8, im.texel = 4, im.levels.push_back(black);
+        im.w = im.h = 1, im.fmt = RGBA8, im.texel = 4, im.levels[0] = black, im.nlevels = 1;
         return im;
       }
-    } else v = resource(t), w = what(t);
-    if (!is(v, K::Map)) ERR("@argument %s is a texture: on the CPU an image (gpu.image({width, height, format, data})), got %s", w.c_str(), typeName(v));
+    } else v = resource(t);
+    auto name = [&] { return t.op == INDEX ? what(at(kid(t, 0))) + "[" + std::to_string(ti) + "]" : what(t); };
+    if (!is(v, K::Map)) ERR("@argument %s is a texture: on the CPU an image (gpu.image({width, height, format, data})), got %s", name().c_str(), typeName(v));
     Image im;
-    V wv = field(v, "width"), hv = field(v, "height"), fv = field(v, "format"), lv = field(v, "levels");
-    if (!isNum(wv) || !isNum(hv) || num(wv) < 1 || num(hv) < 1) ERR("@argument %s: an image has a width and a height (whole numbers from 1)", w.c_str());
+    V wv = field(v, WIDTH), hv = field(v, HEIGHT), fv = field(v, FORMAT), lv = field(v, LEVELS);
+    if (!isNum(wv) || !isNum(hv) || num(wv) < 1 || num(hv) < 1) ERR("@argument %s: an image has a width and a height (whole numbers from 1)", name().c_str());
     im.w = (int)num(wv), im.h = (int)num(hv);
-    std::string f = is(fv, K::Str) ? toStr(fv) : "";
+    std::string_view f = is(fv, K::Str) ? as<Str>(fv)->sv() : std::string_view();
     im.fmt = -1;
     for (int i = 0; i < (int)(sizeof FORMATS / sizeof *FORMATS); i++) if (f == FORMATS[i].name) im.fmt = i, im.texel = FORMATS[i].bytes;
-    if (im.fmt < 0) ERR("@argument %s: an image's format is rgba8unorm, rgba8unorm-srgb, bgra8unorm, r8unorm, rg8unorm, rgba16float, r32float, rgba32float, r32uint, depth32float, ..., got %s", w.c_str(), toStr(fv, true).c_str());
+    if (im.fmt < 0) ERR("@argument %s: an image's format is rgba8unorm, rgba8unorm-srgb, bgra8unorm, r8unorm, rg8unorm, rgba16float, r32float, rgba32float, r32uint, depth32float, ..., got %s", name().c_str(), toStr(fv, true).c_str());
     if ((t.ty == UTEXTURE) != (im.fmt == R32U))
-      ERR("@argument %s is a %s, and its image is %s: %s", w.c_str(), t.ty == UTEXTURE ? "texture2d<u32>" : "texture2d", FORMATS[im.fmt].name, t.ty == UTEXTURE ? "a texture2d<u32> reads an r32uint image" : "an r32uint image is read by a texture2d<u32>");
-    if (!is(lv, K::List) || !as<List>(lv)->size()) ERR("@argument %s: an image has levels, a list of each mip level's bytes", w.c_str());
+      ERR("@argument %s is a %s, and its image is %s: %s", name().c_str(), t.ty == UTEXTURE ? "texture2d<u32>" : "texture2d", FORMATS[im.fmt].name, t.ty == UTEXTURE ? "a texture2d<u32> reads an r32uint image" : "an r32uint image is read by a texture2d<u32>");
+    if (!is(lv, K::List) || !as<List>(lv)->size()) ERR("@argument %s: an image has levels, a list of each mip level's bytes", name().c_str());
+    if (as<List>(lv)->size() > Image::MAX_LEVELS) ERR("@argument %s: an image has at most %d levels, got %ld", name().c_str(), Image::MAX_LEVELS, (long)as<List>(lv)->size());
     for (size_t l = 0; l < as<List>(lv)->size(); l++) {
       V b = as<List>(lv)->v()[l];
       size_t want = (size_t)im.width((int)l) * im.height((int)l) * im.texel;
       if (!is(b, K::Buf) || bufLive(b)->n * bufElem(bufLive(b)->et) < want)
-        ERR("@argument %s: level %ld of a %dx%d %s image is %ld bytes", w.c_str(), (long)l, im.w, im.h, FORMATS[im.fmt].name, (long)want);
-      im.levels.push_back(bufLive(b)->p);
+        ERR("@argument %s: level %ld of a %dx%d %s image is %ld bytes", name().c_str(), (long)l, im.w, im.h, FORMATS[im.fmt].name, (long)want);
+      im.levels[im.nlevels++] = bufLive(b)->p;
     }
     return im;
   }
   Sampler sampler(const Node& s) {
+    static const int FILTER = intern("filter"), MAG = intern("mag"), MIN = intern("min"), MIPMAP = intern("mipmap"), ADDRESS = intern("address"),
+                     ADDRESS_U = intern("addressU"), ADDRESS_V = intern("addressV"), LOD_MIN = intern("lodMin"), LOD_MAX = intern("lodMax");
     V v = resource(s);
-    std::string w = what(s);
-    if (!is(v, K::Map)) ERR("@argument %s is a sampler: on the CPU a map of its fields ({filter: \"linear\", address: \"repeat\", ...}), got %s", w.c_str(), typeName(v));
+    if (!is(v, K::Map)) ERR("@argument %s is a sampler: on the CPU a map of its fields ({filter: \"linear\", address: \"repeat\", ...}), got %s", what(s).c_str(), typeName(v));
     Sampler sm;
-    auto str = [&](const char* k, const char* d) {
+    auto str = [&](int k, std::string_view d) -> std::string_view {
       V x = field(v, k);
-      if (x == NIL) return std::string(d);
-      if (!is(x, K::Str)) ERR("@argument %s.%s is a string, got %s", w.c_str(), k, typeName(x));
-      return toStr(x);
+      if (x == NIL) return d;
+      if (!is(x, K::Str)) ERR("@argument %s.%s is a string, got %s", what(s).c_str(), symName(k).c_str(), typeName(x));
+      return as<Str>(x)->sv();
     };
-    auto filter = [&](const char* k, const char* d) {
-      std::string x = str(k, d);
-      if (x != "nearest" && x != "linear") ERR("@argument %s.%s is \"nearest\" or \"linear\", not \"%s\"", w.c_str(), k, x.c_str());
+    auto filter = [&](int k, std::string_view d) {
+      std::string_view x = str(k, d);
+      if (x != "nearest" && x != "linear") ERR("@argument %s.%s is \"nearest\" or \"linear\", not \"%.*s\"", what(s).c_str(), symName(k).c_str(), (int)x.size(), x.data());
       return x == "linear";
     };
-    auto address = [&](const char* k, const char* d) {
-      std::string x = str(k, d);
+    auto address = [&](int k, std::string_view d) {
+      std::string_view x = str(k, d);
       if (x == "clamp" || x == "clamp-to-edge") return 0;
       if (x == "repeat") return 1;
       if (x == "mirror" || x == "mirror-repeat") return 2;
-      ERR("@argument %s.%s is \"clamp\", \"repeat\" or \"mirror\", not \"%s\"", w.c_str(), k, x.c_str());
+      ERR("@argument %s.%s is \"clamp\", \"repeat\" or \"mirror\", not \"%.*s\"", what(s).c_str(), symName(k).c_str(), (int)x.size(), x.data());
     };
-    std::string all = filter("filter", "nearest") ? "linear" : "nearest";
-    sm.magLinear = filter("mag", all.c_str()), sm.minLinear = filter("min", all.c_str()), sm.mipLinear = filter("mipmap", "nearest");
-    std::string a = str("address", "clamp");
-    sm.address[0] = address("addressU", a.c_str()), sm.address[1] = address("addressV", a.c_str());
-    V lo = field(v, "lodMin"), hi = field(v, "lodMax");
+    std::string_view all = filter(FILTER, "nearest") ? "linear" : "nearest";
+    sm.magLinear = filter(MAG, all), sm.minLinear = filter(MIN, all), sm.mipLinear = filter(MIPMAP, "nearest");
+    std::string_view a = str(ADDRESS, "clamp");
+    sm.address[0] = address(ADDRESS_U, a), sm.address[1] = address(ADDRESS_V, a);
+    V lo = field(v, LOD_MIN), hi = field(v, LOD_MAX);
     if (lo != NIL) sm.lodMin = (float)num(lo);
     if (hi != NIL) sm.lodMax = (float)num(hi);
     return sm;
@@ -1158,7 +1248,7 @@ struct Run {
   static void sampled(const Image& im, const Sampler& s, float u, float v, float lambda, float* o) {
     lambda = std::fmin(std::fmax(lambda, s.lodMin), s.lodMax);
     bool linear = lambda <= 0 ? s.magLinear : s.minLinear;
-    float q = (float)(im.levels.size() - 1), d = std::fmin(std::fmax(lambda, 0.0f), q);
+    float q = (float)(im.nlevels - 1), d = std::fmin(std::fmax(lambda, 0.0f), q);
     if (!s.mipLinear) return filtered(im, s, d <= 0.5f ? 0 : (int)std::ceil(d + 0.5f) - 1, linear, u, v, o);
     int lo = (int)std::floor(d), hi = std::min(lo + 1, (int)q);
     float t = d - (float)lo, a[4], b[4];
@@ -1174,17 +1264,17 @@ struct Run {
     const Node& t = at(kid(n, 0));
     Image im = image(t);
     auto u32At = [&](int i) { return evalU(kid(n, i)); };
-    if (n.a == B_TLEVELS) { *out = (W)im.levels.size(); return; }
+    if (n.a == B_TLEVELS) { *out = (W)im.nlevels; return; }
     if (n.a == B_TSIZE) {
       W l = u32At(1);
-      if (l >= im.levels.size()) fail(n, "level %ld of a texture of %ld", (long)l, (long)im.levels.size());
+      if (l >= (W)im.nlevels) fail(n, "level %ld of a texture of %ld", (long)l, (long)im.nlevels);
       *out = (W)(n.b ? im.height((int)l) : im.width((int)l));
       return;
     }
     float o[4];
     if (n.a == B_TLOAD) {
       W x = u32At(1), y = u32At(2), l = u32At(3);
-      if (l >= im.levels.size()) fail(n, "level %ld of a texture of %ld", (long)l, (long)im.levels.size());
+      if (l >= (W)im.nlevels) fail(n, "level %ld of a texture of %ld", (long)l, (long)im.nlevels);
       if (x >= (W)im.width((int)l) || y >= (W)im.height((int)l)) fail(n, "texel (%ld, %ld) of a texture whose level is smaller", (long)x, (long)y);
       if (im.fmt == R32U) { memcpy(out, im.levels[l] + ((size_t)y * im.width((int)l) + x) * 4, 4); return; }
       texel(im, (int)l, (int)x, (int)y, o);
@@ -1212,8 +1302,8 @@ struct Run {
   bool derivative(const Node& n, const W* args, int k, W* out, int m) {
     if (lane < 0) { memset(out, 0, 4 * m); return true; }
     size_t i = trace->nodes.size();
-    trace->nodes.push_back(int(&n - u.nodes.data())), trace->args.emplace_back(args, args + k);
-    if (i < known->size()) { memcpy(out, (*known)[i][lane].data(), 4 * m); return true; }
+    trace->nodes.push_back(int(&n - u.nodes.data())), trace->w.insert(trace->w.end(), args, args + k), trace->at.push_back((int)trace->w.size());
+    if (i < known->size()) { memcpy(out, known->of(i, lane), 4 * m); return true; }
     memset(out, 0, 4 * m), discarded = true;  // not known yet: what follows can't be, so this run stops here
     return false;
   }
@@ -1231,31 +1321,29 @@ struct Run {
     switch (n.op) {
       case VAR: eval(kid(n, 0), slot(n.a)); return NEXT;
       case CALL: case BUILTIN: {  // its result unused
-        std::vector<W> w(std::max(2, words(n.ty)));
+        Tmp w(std::max(2, words(n.ty)));
         eval(x, w.data());
         return NEXT;
       }
       case ASSIGN: {
         const Node& t = at(kid(n, 0));
         if (stored(kid(n, 0))) {
-          std::vector<W> w(words(t.ty));
+          Tmp w(words(t.ty));
           eval(kid(n, 1), w.data());
           if (!mute()) store(kid(n, 0), w.data());
           return NEXT;
         }
         if (t.op == LOCAL) {  // the whole value first, then the slot: the value may read what it replaces (v = vec2f(v.y, v.x))
           int k = words(t.ty);
-          W tmp[64];
-          std::vector<W> big(k > 64 ? k : 0);
-          W* w = k > 64 ? big.data() : tmp;
-          eval(kid(n, 1), w);
-          memcpy(slot(t.a), w, 4 * k);
+          Tmp w(k);
+          eval(kid(n, 1), w.data());
+          memcpy(slot(t.a), w.data(), 4 * k);
           return NEXT;
         }
         const Node& v = at(kid(t, 0));  // the local vector, or list
         if (isArray(v.ty)) {
           int k = words(t.ty);
-          std::vector<W> w(k);
+          Tmp w(k);
           eval(kid(n, 1), w.data());
           memcpy(element(t), w.data(), 4 * k);
           return NEXT;
@@ -1318,25 +1406,12 @@ struct Run {
     return NEXT;
   }
   // fn f's slots' words in its frame, and the frame's size last
-  const std::vector<int>& offsetsOf(int f) {
-    if (offsets.empty()) offsets.resize(u.fns.size());
-    std::vector<int>& at = offsets[f];
-    if (at.empty()) {
-      int o = 0;
-      for (auto& s : u.fns[f].slots) at.push_back(o), o += words(s.ty);
-      at.push_back(o);
-    }
-    return at;
-  }
-  int argWords(int f) {
-    int n = 0;
-    for (int t : u.fns[f].types) n += words(t);
-    return n;
-  }
+  const std::vector<int>& offsetsOf(int f) { return u.fns[f].frame; }
+  int argWords(int f) { return u.fns[f].argWords; }
   void call(int f, const W* args, W* out) {
     const std::vector<int>& at = offsetsOf(f);
     const Fn& fn = u.fns[f];
-    std::vector<W> mem(at.back());
+    Tmp mem(std::max(1, at.back()));
     Frame me{&fn, mem.data(), &at, out};
     memcpy(me.w, args, 4 * argWords(f));
     Frame* outer = fr;
@@ -1352,12 +1427,6 @@ struct Run {
 // do itself Run does for one lane at a time, reading and setting that lane's slots: the same code, so the same bits.
 // Lanes run interleaved, node by node, so invocations that race (one reading what another sets) may see other values
 // than one after another would; a GPU's may too.
-// a thread's gangs' spare scratch words (Gang::Vals), kept from one gang to the next
-static std::vector<std::vector<W>>& gangSpares() {
-  static TLS std::vector<std::vector<W>>* s;
-  if (!s) s = new std::vector<std::vector<W>>;  // (never freed: a thread's, as long as it runs)
-  return *s;
-}
 struct Gang {
   using M = uint64_t;
   const Unit& u;
@@ -1365,7 +1434,7 @@ struct Gang {
   int L;
   struct Frame {
     const Fn* fn;
-    std::vector<W> w;  // each lane's slots
+    W* w;  // each lane's slots
     int size;
     const std::vector<int>* at;
     W* ret;            // the result's words, lane by lane
@@ -1383,13 +1452,13 @@ struct Gang {
   template <class F> static void each(M m, F&& f) {
     for (; m; m &= m - 1) f(first(m));
   }
-  W* slotOf(int l, int s) { return fr->w.data() + (size_t)l * fr->size + (*fr->at)[s]; }
+  W* slotOf(int l, int s) { return fr->w + (size_t)l * fr->size + (*fr->at)[s]; }
   // run's frame for lane l (Run reads and sets its slots where they are)
   struct LaneRun {
     Gang& g;
     Run::Frame f;
     Run::Frame* outer;
-    LaneRun(Gang& g, int l) : g(g), f{g.fr->fn, g.fr->w.data() + (size_t)l * g.fr->size, g.fr->at, nullptr}, outer(g.r.fr) {
+    LaneRun(Gang& g, int l) : g(g), f{g.fr->fn, g.fr->w + (size_t)l * g.fr->size, g.fr->at, nullptr}, outer(g.r.fr) {
       g.r.fr = &f, g.r.discarded = false;
     }
     ~LaneRun() {
@@ -1411,32 +1480,10 @@ struct Gang {
   }
   void byLanes(int x, M m, W* out) { each(m, [&](int l) { byLane(x, l, out); }); }
 
-  // scratch words, lane by lane: taken from the thread's spares and given back, so gangs malloc only as a thread starts
-  // (fut-mt.wasm's malloc, wasi-libc's, is one lock every thread takes)
-  std::vector<std::vector<W>>& spare = gangSpares();
-  struct Vals {
-    Gang* g = nullptr;
-    std::vector<W> v;
+  // scratch words, lane by lane (the thread's scratch: a gang mallocs nothing)
+  struct Vals : Tmp {
     Vals() = default;
-    Vals(Gang& gang, size_t n) : g(&gang) {
-      if (!g->spare.empty()) v = std::move(g->spare.back()), g->spare.pop_back();
-      v.assign(n, 0);
-    }
-    Vals(Vals&& o) noexcept : g(o.g), v(std::move(o.v)) { o.g = nullptr; }
-    Vals& operator=(Vals&& o) noexcept {
-      give();
-      g = o.g, v = std::move(o.v), o.g = nullptr;
-      return *this;
-    }
-    ~Vals() { give(); }
-    void give() {
-      if (g && v.capacity()) g->spare.push_back(std::move(v));
-      g = nullptr;
-    }
-    W* data() { return v.data(); }
-    W& operator[](size_t i) { return v[i]; }
-    auto begin() { return v.begin(); }
-    auto end() { return v.end(); }
+    Vals(Gang&, size_t n) : Tmp(n) {}
   };
 
   // ---- expressions: x's value for the lanes in m, into out (lane by lane) ----
@@ -1650,19 +1697,19 @@ struct Gang {
       if (n.a == B_BARRIER) return;  // (they're all here: what each set before it, the others read after it)
       int xk = n.nk ? words(at(kid(n, 0)).ty) : 0;
       Vals a = n.nk ? value(kid(n, 0), m) : Vals(), d = n.nk > 1 ? value(kid(n, 1), m) : Vals();
-      std::vector<std::vector<W>> lanes(L, std::vector<W>(xk + 1));
+      Vals lanes(*this, (size_t)L * (xk + 1));  // each lane's arguments, lane after lane
       for (int l = 0; l < L; l++) {
-        for (int i = 0; i < xk; i++) lanes[l][i] = a[(size_t)i * L + l];
-        if (n.nk > 1) lanes[l][xk] = d[l];
+        for (int i = 0; i < xk; i++) lanes[(size_t)l * (xk + 1) + i] = a[(size_t)i * L + l];
+        if (n.nk > 1) lanes[(size_t)l * (xk + 1) + xk] = d[l];
       }
       Vals o(*this, std::max(1, k));
+      const W* args[64];
       for (int first = 0; first < L; first += sub) {
         int cnt = std::min(sub, L - first);
-        std::vector<const W*> args;
-        for (int i = 0; i < cnt; i++) args.push_back(lanes[first + i].data());
+        for (int i = 0; i < cnt; i++) args[i] = lanes.data() + (size_t)(first + i) * (xk + 1);
         for (int i = 0; i < cnt; i++) {
           std::fill(o.begin(), o.end(), 0);
-          r.subgroupOp(n, args, i, o.data());
+          r.subgroupOp(n, args, cnt, i, o.data());
           for (int w = 0; w < k; w++) out[(size_t)w * L + first + i] = o[w];
         }
       }
@@ -1899,24 +1946,22 @@ struct Gang {
   // fn f for the lanes in m: its arguments' words lane by lane, and its result's into out
   void call(int f, const W* args, M m, W* out) {
     const std::vector<int>& at = r.offsetsOf(f);
+    Tmp mem(std::max<size_t>(1, (size_t)at.back() * L));
     Frame me;
-    me.fn = &u.fns[f], me.size = at.back(), me.at = &at, me.ret = out;
-    if (!spare.empty()) me.w = std::move(spare.back()), spare.pop_back();
-    me.w.assign((size_t)me.size * L, 0);
+    me.fn = &u.fns[f], me.size = at.back(), me.at = &at, me.ret = out, me.w = mem.data();
     int aw = r.argWords(f);
-    each(m, [&](int l) { W* s = me.w.data() + (size_t)l * me.size; for (int i = 0; i < aw; i++) s[i] = args[(size_t)i * L + l]; });
+    each(m, [&](int l) { W* s = me.w + (size_t)l * me.size; for (int i = 0; i < aw; i++) s[i] = args[(size_t)i * L + l]; });
     Frame* outer = fr;
     fr = &me;
     block(u.fns[f].body, m);
     fr = outer;
-    spare.push_back(std::move(me.w));
   }
 };
 
 // ---- between fut's values and words ----
-void wordsOf(const Unit& u, Run& r, V v, int t, W* out, const std::string& what) {
+void wordsOf(const Unit& u, Run& r, V v, int t, W* out, Why what) {
   if (isAtomic(t)) t = atomicOf(t);  // (its number)
-  auto bad = [&](const char* want) { ERR("@argument %s is %s, got %s", what.c_str(), want, typeName(v)); };
+  auto bad = [&](const char* want) { ERR("@argument %s is %s, got %s", what().c_str(), want, typeName(v)); };
   if (isWide(t)) {  // a number (exact to 2^53; past it, fut's nearest double, a whole number still)
     double d = isNum(v) ? num(v) : NAN;
     if (t == U64 && !(d >= 0 && d < 18446744073709551616.0 && d == std::floor(d))) bad("a u64 (a whole number from 0 to 2^64 - 1)");
@@ -1958,8 +2003,8 @@ void wordsOf(const Unit& u, Run& r, V v, int t, W* out, const std::string& what)
   for (auto& [name, ft] : st.fields) {
     V f;
     bool method = false;
-    if (!fieldOf(v, intern(name), &f, &method) || method) ERR("@argument %s is a %s, which has a field %s: got %s", what.c_str(), st.name.c_str(), name.c_str(), toStr(v, true).c_str());
-    wordsOf(u, r, f, ft, out + o, what + "." + name);
+    if (!fieldOf(v, intern(name), &f, &method) || method) ERR("@argument %s is a %s, which has a field %s: got %s", what().c_str(), st.name.c_str(), name.c_str(), toStr(v, true).c_str());
+    wordsOf(u, r, f, ft, out + o, [&] { return what() + "." + name; });
     o += r.words(ft);
   }
 }
@@ -2000,8 +2045,6 @@ V valueOf(const Unit& u, Run& r, int t, const W* w) {
   return box(m);
 }
 
-// gpu@call(sym, args): the gpu fn sym's unit run on args
-// a call's arguments as words (its groups, r's)
 // A group of workgroup memory (g), each of its resources the zeroed bytes it is (into m, a map, where it lacks them; m
 // nil: a new map).
 V workgroupOf(Run& r, const Group& g, V m) {
@@ -2017,36 +2060,53 @@ V workgroupOf(Run& r, const Group& g, V m) {
   }
   return m;
 }
-std::vector<W> argsOf(Run& r, std::vector<V>& a) {
+// a call's arguments' words into in (its fn's argWords of them), and its groups into gs, which r reads them from
+void argsOf(Run& r, V* a, W* in, std::vector<V>& gs) {
   const Unit& u = r.u;
   const Fn& fn = u.fns.back();
-  std::vector<W> in;
-  for (size_t i = 0; i < fn.types.size(); i++) {
-    size_t at = in.size();
-    in.resize(at + r.words(fn.types[i]));
+  gs.clear(), r.gs = &gs;
+  for (size_t i = 0, at = 0; i < fn.types.size(); at += r.words(fn.types[i]), i++) {
     if (isGroup(fn.types[i]) && u.groups[fn.types[i] - GROUP].workgroup() && (a[i] == NIL || is(a[i], K::Map)))
       a[i] = workgroupOf(r, u.groups[fn.types[i] - GROUP], a[i]);  // workgroup memory: zeroed, where it isn't given
     if (isGroup(fn.types[i])) {  // a group: a map of its resources, read and set where they are
       if (!is(a[i], K::Map)) ERR("@argument argument %s of %s is a %s, a map of its resources, got %s", fn.params[i].c_str(), fn.name.c_str(), tyName(u, fn.types[i]), typeName(a[i]));
-      in[at] = (W)r.groups.size();
-      r.groups.push_back(a[i]);
+      in[at] = (W)gs.size();
+      gs.push_back(a[i]);
       continue;
     }
-    wordsOf(u, r, a[i], fn.types[i], in.data() + at, "argument " + fn.params[i] + " of " + fn.name);
+    wordsOf(u, r, a[i], fn.types[i], in + at, [&] { return "argument " + fn.params[i] + " of " + fn.name; });
   }
-  return in;
 }
-V n_gpuCall(V sym, V args) {
+// a thread's groups for a call (kept: cleared, not freed, from call to call)
+static std::vector<V>& callGroups(int i = 0) {
+  static TLS std::vector<V>* gs;
+  if (!gs) gs = new std::vector<V>[4];
+  return gs[i];
+}
+// gpu@call(sym, [args]), and gpu@callN(sym, a, b, ...) for a gpu fn of N parameters (no list to make: a call mallocs
+// nothing of its own)
+V gpuCall(V sym, V* args) {
   std::shared_ptr<const Unit> p = gpuUnitOf((int)num(sym));
   if (!p) ERR("@gpu %s has no translation: the program's gpu fns failed to compile", symName((int)num(sym)).c_str());
   const Unit& u = *p;
+  scratchReset();
   Run r{u};
   const Fn& fn = u.fns.back();
-  std::vector<W> in = argsOf(r, as<List>(args)->v());
-  std::vector<W> out(std::max(1, r.words(fn.result)));
+  Tmp in(std::max(1, fn.argWords));
+  argsOf(r, args, in.data(), callGroups());
+  Tmp out(std::max(1, r.words(fn.result)));
   r.call((int)u.fns.size() - 1, in.data(), out.data());
   return fn.result == VOID || r.discarded ? NIL : valueOf(u, r, fn.result, out.data());  // (a discarded fragment: nil)
 }
+V n_gpuCall(V sym, V args) { return gpuCall(sym, as<List>(args)->v().data()); }
+V n_gpuCall0(V s) { return gpuCall(s, nullptr); }
+V n_gpuCall1(V s, V a) { V v[] = {a}; return gpuCall(s, v); }
+V n_gpuCall2(V s, V a, V b) { V v[] = {a, b}; return gpuCall(s, v); }
+V n_gpuCall3(V s, V a, V b, V c) { V v[] = {a, b, c}; return gpuCall(s, v); }
+V n_gpuCall4(V s, V a, V b, V c, V d) { V v[] = {a, b, c, d}; return gpuCall(s, v); }
+V n_gpuCall5(V s, V a, V b, V c, V d, V e) { V v[] = {a, b, c, d, e}; return gpuCall(s, v); }
+V n_gpuCall6(V s, V a, V b, V c, V d, V e, V f) { V v[] = {a, b, c, d, e, f}; return gpuCall(s, v); }
+V n_gpuCall7(V s, V a, V b, V c, V d, V e, V f, V g) { V v[] = {a, b, c, d, e, f, g}; return gpuCall(s, v); }
 
 // A quad of 4 pixels, (x, y) (x+1, y) (x, y+1) (x+1, y+1), running f (u.fns.back()) as a GPU runs a fragment: its
 // derivatives (math.dpdx, ...) are the differences between them. Each lane runs alone, again and again, each run up to
@@ -2055,29 +2115,34 @@ V n_gpuCall(V sym, V args) {
 // (all known) sets storage. A lane not live (a pixel outside the triangle) runs as a helper throughout: its
 // neighbours' derivatives read it, and it sets nothing.
 struct Lane {
-  std::vector<W> in;      // its arguments' words
-  std::vector<V> groups;  // the groups (maps) its group words index
+  const W* in = nullptr;                // its arguments' words
+  const std::vector<V>* gs = nullptr;  // the groups (maps) its group words index
   bool live = true;
-  std::vector<W> out;     // its result's words
-  bool ran = false;       // it ran to a result: live, and didn't discard
+  W* out = nullptr;                     // its result's words (as many as the result's, and 1 at least)
+  bool ran = false;                     // it ran to a result: live, and didn't discard
 };
 void quad(const Unit& u, std::array<Lane, 4>& lanes) {
   const Fn& fn = u.fns.back();
-  std::vector<std::array<std::vector<W>, 4>> known;
+  struct Quad { Run::Known known; Run::Trace traces[4]; };  // (a thread's, kept: cleared, not freed)
+  static TLS Quad* q;
+  if (!q) q = new Quad;
+  Run::Known& known = q->known;
+  Run::Trace* traces = q->traces;
+  known.clear();
   auto where = [&](int x) { return fn.file + ":" + std::to_string(u.nodes[x].line); };
   for (bool last = false;; ) {
-    Run::Trace traces[4];
     for (int l = 0; l < 4; l++) {
+      traces[l].clear();
       Run r{u};
-      r.groups = lanes[l].groups;
+      r.gs = lanes[l].gs;
       r.lane = l, r.trace = &traces[l], r.known = &known, r.quiet = !last, r.helper = !lanes[l].live;
-      lanes[l].out.assign(std::max(1, r.words(fn.result)), 0);
-      r.call((int)u.fns.size() - 1, lanes[l].in.data(), lanes[l].out.data());
+      memset(lanes[l].out, 0, 4 * std::max(1, r.words(fn.result)));
+      r.call((int)u.fns.size() - 1, lanes[l].in, lanes[l].out);
       lanes[l].ran = last && !r.helper;
     }
     if (last) return;
     size_t i = known.size(), most = 0;
-    for (auto& t : traces) most = std::max(most, t.nodes.size());
+    for (int l = 0; l < 4; l++) most = std::max(most, traces[l].nodes.size());
     for (int l = 1; l < 4; l++)  // the lanes agree on the derivatives they've called so far (those known exactly)
       for (size_t j = 0; j <= i && j < most; j++) {
         int a = j < traces[0].nodes.size() ? traces[0].nodes[j] : -1, b = j < traces[l].nodes.size() ? traces[l].nodes[j] : -1;
@@ -2088,23 +2153,24 @@ void quad(const Unit& u, std::array<Lane, 4>& lanes) {
       }
     if (most <= i) { last = true; continue; }  // every derivative this run called was known: once more, for real
     const Node& n = u.nodes[traces[0].nodes[i]];
-    int k = (int)traces[0].args[i].size(), op = n.a, how = n.b;
+    int k = traces[0].argN(i), op = n.a, how = n.b;
     auto d = [&](int l, int c, bool y) {  // dpdx or dpdy of component c at lane l
       int a = y ? (how == 2 ? 0 : l & 1) : (how == 2 ? 0 : l & 2), b = y ? a + 2 : a + 1;
-      return F(traces[b].args[i][c]) - F(traces[a].args[i][c]);
+      return F(traces[b].args(i)[c]) - F(traces[a].args(i)[c]);
     };
-    std::array<std::vector<W>, 4> got;
+    bool lod = implicitLod(op);
+    int each = lod ? 2 * k : k;  // each lane's words: a texture's sample's, uv's change across, then down (fine)
+    if (lod) how = 1;
+    known.at.push_back({known.w.size(), each});
     for (int l = 0; l < 4; l++) {
-      if (implicitLod(op)) {  // a texture's sample: uv's change across, then down (fine)
-        how = 1;
-        for (int c = 0; c < k; c++) got[l].push_back(B(d(l, c, false)));
-        for (int c = 0; c < k; c++) got[l].push_back(B(d(l, c, true)));
+      if (lod) {
+        for (int c = 0; c < k; c++) known.w.push_back(B(d(l, c, false)));
+        for (int c = 0; c < k; c++) known.w.push_back(B(d(l, c, true)));
         continue;
       }
       for (int c = 0; c < k; c++)
-        got[l].push_back(B(op == B_DPDX ? d(l, c, false) : op == B_DPDY ? d(l, c, true) : std::fabs(d(l, c, false)) + std::fabs(d(l, c, true))));
+        known.w.push_back(B(op == B_DPDX ? d(l, c, false) : op == B_DPDY ? d(l, c, true) : std::fabs(d(l, c, false)) + std::fabs(d(l, c, true))));
     }
-    known.push_back(got);
   }
 }
 bool derivatives(const Unit& u) {  // whether any of its fns takes a derivative (then its fragments run in quads)
@@ -2126,11 +2192,14 @@ V n_gpuQuad(V f, V lanes) {
   for (V a : as<List>(lanes)->v())
     if (!is(a, K::List) || as<List>(a)->size() != fn.types.size())
       ERR("@argument gpuQuad(): each lane is a list of %s's %ld arguments, got %s", fn.name.c_str(), (long)fn.types.size(), toStr(a, true).c_str());
+  scratchReset();
   std::array<Lane, 4> ls;
+  int iw = std::max(1, fn.argWords), ow = std::max(1, Run{u}.words(fn.result));
+  Tmp in((size_t)4 * iw), out((size_t)4 * ow);
   for (int l = 0; l < 4; l++) {
     Run r{u};
-    ls[l].in = argsOf(r, as<List>(as<List>(lanes)->v()[l])->v());
-    ls[l].groups = r.groups;
+    argsOf(r, as<List>(as<List>(lanes)->v()[l])->v().data(), in.data() + l * iw, callGroups(l));
+    ls[l].in = in.data() + l * iw, ls[l].out = out.data() + l * ow, ls[l].gs = &callGroups(l);
   }
   quad(u, ls);
   List* l = make<List>();
@@ -2138,8 +2207,8 @@ V n_gpuQuad(V f, V lanes) {
   (void)keep;
   for (int i = 0; i < 4; i++) {
     Run r{u};
-    r.groups = ls[i].groups;
-    l->v().push_back(fn.result != VOID && ls[i].ran ? valueOf(u, r, fn.result, ls[i].out.data()) : NIL);
+    r.gs = ls[i].gs;
+    l->v().push_back(fn.result != VOID && ls[i].ran ? valueOf(u, r, fn.result, ls[i].out) : NIL);
   }
   return box(l);
 }
@@ -2196,8 +2265,16 @@ void encode(int fmt, const float* v, uint8_t* p) {  // a texel of fmt, from its 
   }
 }
 struct Target { int fmt, texel; std::vector<uint8_t> bytes; };
-struct Vert { float clip[4]; std::vector<W> w; };  // a vertex: its position, and its result's words
+struct Vert { float clip[4]; W* w; };  // a vertex: its position, and its result's words (the draw's scratch)
 
+// a draw's setup, a thread's: kept from draw to draw (cleared, not freed)
+struct DrawKeep {
+  std::vector<Target> targets;
+  std::vector<float> depth;
+  std::vector<W> vin, fin;
+  std::vector<int> vat, fat, mode, colorAt, colorTy;
+  std::vector<V> vgs, fgs;  // the vertex fn's groups, the fragment fn's
+};
 V n_gpuDraw(V o) {
   if (!is(o, K::Map)) ERR("@argument gpuDraw(o): o is a map ({vertex, fragment, count, width, height, ...}), got %s", typeName(o));
   auto whole = [&](const char* k, double d, double lo, double hi) {
@@ -2210,8 +2287,17 @@ V n_gpuDraw(V o) {
   int lanes = (int)whole("lanes", 64, 1, 64);  // how many vertices (or fragments) run at once, as a gang
   // what it draws into: a new picture (width, height, targets: formats, clear: 0xRRGGBB), or into: an earlier one's
   int W_ = 0, H_ = 0;
-  std::vector<Target> targets;
-  std::vector<float> depth;
+  static TLS DrawKeep* keepOf;
+  if (!keepOf) keepOf = new DrawKeep;
+  DrawKeep& keep = *keepOf;
+  size_t nt = 0;  // the targets (keep's first nt)
+  auto add = [&]() -> Target& {
+    if (nt == keep.targets.size()) keep.targets.emplace_back();
+    Target& t = keep.targets[nt++];
+    t.fmt = -1, t.texel = 0;
+    return t;
+  };
+  std::vector<float>& depth = keep.depth;
   V into = opt(o, "into");
   if (into != NIL) {
     if (!is(into, K::Map)) ERR("@argument gpuDraw(): into is what an earlier gpuDraw returned, got %s", typeName(into));
@@ -2222,15 +2308,14 @@ V n_gpuDraw(V o) {
       if (!isNum(wv) || !isNum(hv) || !is(lv, K::List) || !as<List>(lv)->size()) ERR("@argument gpuDraw(): into's colors are images ({width, height, format, levels})");
       if (!W_) W_ = (int)num(wv), H_ = (int)num(hv);
       if ((int)num(wv) != W_ || (int)num(hv) != H_) ERR("@argument gpuDraw(): into's colors are all one size");
-      Target t{-1, 0, {}};
-      std::string f = is(fv, K::Str) ? toStr(fv) : "";
+      Target& t = add();
+      std::string_view f = is(fv, K::Str) ? as<Str>(fv)->sv() : std::string_view();
       for (int i = 0; i < DEPTH32F; i++) if (f == FORMATS[i].name) t.fmt = i, t.texel = FORMATS[i].bytes;
-      if (t.fmt < 0) ERR("@argument gpuDraw(): into's color format %s isn't one a draw writes", f.c_str());
+      if (t.fmt < 0) ERR("@argument gpuDraw(): into's color format %.*s isn't one a draw writes", (int)f.size(), f.data());
       V b = as<List>(lv)->v()[0];
       size_t want = (size_t)W_ * H_ * t.texel;
-      if (!is(b, K::Buf) || bufLive(b)->n * bufElem(bufLive(b)->et) < want) ERR("@argument gpuDraw(): into's %s image is %ld bytes", f.c_str(), (long)want);
+      if (!is(b, K::Buf) || bufLive(b)->n * bufElem(bufLive(b)->et) < want) ERR("@argument gpuDraw(): into's %.*s image is %ld bytes", (int)f.size(), f.data(), (long)want);
       t.bytes.assign(bufLive(b)->p, bufLive(b)->p + want);
-      targets.push_back(std::move(t));
     }
     depth.assign((size_t)W_ * H_, 1.0f);
     if (d != NIL) {
@@ -2241,24 +2326,25 @@ V n_gpuDraw(V o) {
     W_ = (int)whole("width", 0, 1, 16384), H_ = (int)whole("height", 0, 1, 16384);
     if (!W_ || !H_) ERR("@argument gpuDraw(): width and height are the picture's size, or into: an earlier draw's");
     V ts = opt(o, "targets");
-    std::vector<std::string> fs;
-    if (ts == NIL) fs.push_back("rgba8unorm");
-    else if (is(ts, K::List)) for (V t : as<List>(ts)->v()) fs.push_back(is(t, K::Str) ? toStr(t) : "?");
-    else ERR("@argument gpuDraw(): targets is a list of formats ([\"rgba8unorm\", ...]), got %s", typeName(ts));
+    if (ts != NIL && !is(ts, K::List)) ERR("@argument gpuDraw(): targets is a list of formats ([\"rgba8unorm\", ...]), got %s", typeName(ts));
+    size_t nf = ts == NIL ? 1 : as<List>(ts)->size();
     double rgb = whole("clear", 0, 0, 0xffffff);
     int c = (int)rgb;
     float clear[4] = {((c >> 16) & 255) / 255.0f, ((c >> 8) & 255) / 255.0f, (c & 255) / 255.0f, 1};
-    for (auto& f : fs) {
-      Target t{-1, 0, {}};
+    for (size_t k = 0; k < nf; k++) {
+      V fv = ts == NIL ? NIL : as<List>(ts)->v()[k];
+      std::string_view f = ts == NIL ? "rgba8unorm" : is(fv, K::Str) ? as<Str>(fv)->sv() : "?";
+      Target& t = add();
       for (int i = 0; i < DEPTH32F; i++) if (f == FORMATS[i].name) t.fmt = i, t.texel = FORMATS[i].bytes;
-      if (t.fmt < 0) ERR("@argument gpuDraw(): a target's format is rgba8unorm, rgba8unorm-srgb, bgra8unorm, r8unorm, rgba16float, r32float, ..., got %s", f.c_str());
+      if (t.fmt < 0) ERR("@argument gpuDraw(): a target's format is rgba8unorm, rgba8unorm-srgb, bgra8unorm, r8unorm, rgba16float, r32float, ..., got %.*s", (int)f.size(), f.data());
       t.bytes.resize((size_t)W_ * H_ * t.texel);
       if (t.fmt != R32U)  // (a u32 target clears to 0)
         for (size_t i = 0; i < (size_t)W_ * H_; i++) encode(t.fmt, clear, t.bytes.data() + i * t.texel);
-      targets.push_back(std::move(t));
+      else memset(t.bytes.data(), 0, t.bytes.size());
     }
     depth.assign((size_t)W_ * H_, 1.0f);
   }
+  std::span<Target> targets(keep.targets.data(), nt);
 
   auto result = [&]() -> V {
     // ---- {width, height, colors: [images], depth: f32s}
@@ -2305,19 +2391,18 @@ V n_gpuDraw(V o) {
 
   // the groups, in the pipeline's order (a list, as g.render's groups) or by their type's name (a map)
   V groups = opt(o, "groups"), consts = opt(o, "consts");
-  std::vector<std::string> bound;
+  std::shared_ptr<const std::vector<std::string>> names;
   if (!is(groups, K::Map)) {
-    List* fs = make<List>();
-    volatile V keepFs = box(fs);
-    (void)keepFs;
-    fs->v().push_back(opt(o, "vertex")), fs->v().push_back(opt(o, "fragment"));
-    bound = gpuGroupNames(box(fs), consts);
+    V fs[2] = {opt(o, "vertex"), opt(o, "fragment")};
+    names = gpuGroupNames(fs, 2, consts);
   }
+  static const std::vector<std::string> none;
+  const std::vector<std::string>& bound = names ? *names : none;
   auto groupOf = [&](const Unit& u, int t) -> V {
-    std::string name = tyName(u, t);
+    const char* name = tyName(u, t);
     if (is(groups, K::Map)) {
-      V g = opt(groups, name.c_str());
-      if (g == NIL) ERR("@argument gpuDraw(): groups has no %s", name.c_str());
+      V g = opt(groups, name);
+      if (g == NIL) ERR("@argument gpuDraw(): groups has no %s", name);
       return g;
     }
     for (size_t i = 0; i < bound.size(); i++)
@@ -2328,33 +2413,33 @@ V n_gpuDraw(V o) {
     return box(make<Map>());  // (a group none of them uses)
   };
   // a fn's arguments' words: its groups, consts and built-ins; fill(i, at) sets the rest (VertexIn, a vertex, varyings)
-  auto argsFor = [&](const Unit& u, Run& r, std::vector<W>& in, std::vector<int>& at) {
+  auto argsFor = [&](const Unit& u, Run& r, std::vector<W>& in, std::vector<int>& at, std::vector<V>& gs) {
     const Fn& fn = u.fns.back();
-    in.clear(), at.clear();
+    in.clear(), at.clear(), gs.clear(), r.gs = &gs;
     for (size_t i = 0; i < fn.types.size(); i++) {
       at.push_back((int)in.size());
       in.resize(in.size() + r.words(fn.types[i]));
       if (isGroup(fn.types[i])) {
         V g = groupOf(u, fn.types[i]);
         if (!is(g, K::Map)) ERR("@argument gpuDraw(): a group (%s) is a map of its resources, got %s", tyName(u, fn.types[i]), typeName(g));
-        in[at.back()] = (W)r.groups.size(), r.groups.push_back(g);
+        in[at.back()] = (W)gs.size(), gs.push_back(g);
       } else if ((int)i == fn.immediate) {
         V c = opt(o, "immediates");
         if (c == NIL) ERR("@argument gpuDraw(): %s's %s is an immediate<%s>: give its value in immediates", fn.name.c_str(), fn.params[i].c_str(), tyName(u, fn.types[i]));
-        wordsOf(u, r, c, fn.types[i], in.data() + at.back(), "immediates");
+        wordsOf(u, r, c, fn.types[i], in.data() + at.back(), [] { return std::string("immediates"); });
       } else if (fn.consts[i]) {
         V c = is(consts, K::Map) ? opt(consts, fn.params[i].c_str()) : NIL;
         if (c == NIL) ERR("@argument gpuDraw(): %s's %s is const: give its value in consts", fn.name.c_str(), fn.params[i].c_str());
-        wordsOf(u, r, c, fn.types[i], in.data() + at.back(), "consts." + fn.params[i]);
+        wordsOf(u, r, c, fn.types[i], in.data() + at.back(), [&] { return "consts." + fn.params[i]; });
       }
     }
   };
 
   // ---- the vertices
   Run vr{vu};
-  std::vector<W> vin;
-  std::vector<int> vat;
-  argsFor(vu, vr, vin, vat);
+  std::vector<W>& vin = keep.vin;
+  std::vector<int>& vat = keep.vat;
+  argsFor(vu, vr, vin, vat, keep.vgs);
   V verts = opt(o, "vertices");
   int vertexIn = -1, vertexOf = -1;
   for (size_t i = 0; i < vf.types.size(); i++) {
@@ -2376,25 +2461,27 @@ V n_gpuDraw(V o) {
   }
   // the fragment's varyings: each word's interpolation (0 perspective, 1 linear, 2 flat), + 4 for an f16's (rounded)
   Run fr0{fu};
-  std::vector<W> fin;
-  std::vector<int> fat;
-  argsFor(fu, fr0, fin, fat);
+  std::vector<W>& fin = keep.fin;
+  std::vector<int>& fat = keep.fat;
+  argsFor(fu, fr0, fin, fat, keep.fgs);
   int varyIn = -1, fragIn = -1, colorsN = 0, depthAt = -1;
   for (size_t i = 0; i < ff.types.size(); i++) {
     if (isGroup(ff.types[i]) || ff.consts[i] || (int)i == ff.immediate) continue;
     if (std::string(tyName(fu, ff.types[i])) == "FragmentIn") fragIn = (int)i;
     else varyIn = (int)i;
   }
-  std::vector<int> mode;
+  std::vector<int>& mode = keep.mode;
+  mode.clear();
   for (size_t i = 0; i < vs.fields.size(); i++) {
     auto& [n, t] = vs.fields[i];
-    const std::string& a = i < vs.attrs.size() ? vs.attrs[i] : "";
+    std::string_view a = i < vs.attrs.size() ? std::string_view(vs.attrs[i]) : std::string_view();
     int m = isInt(t) || a.find("flat") != std::string::npos ? 2 : a.find("linear") != std::string::npos ? 1 : 0;
     for (int k = 0; k < vr.words(t); k++) mode.push_back(m + (isHalf(t) ? 4 : 0));
   }
   if (varyIn >= 0 && fr0.words(ff.types[varyIn]) != words)
     ERR("@argument gpuDraw(): %s takes %s, and %s returns %s", ff.name.c_str(), tyName(fu, ff.types[varyIn]), vf.name.c_str(), tyName(vu, vf.result));
-  std::vector<int> colorAt, colorTy;  // the fragment's result: each color's word and type, and its depth's word
+  std::vector<int>&colorAt = keep.colorAt, &colorTy = keep.colorTy;  // the fragment's result: each color's word and type, and its depth's word
+  colorAt.clear(), colorTy.clear();
   if (ff.result == V4 || ff.result == U32) colorAt.push_back(0), colorTy.push_back(ff.result);
   else {
     int w = 0;
@@ -2432,7 +2519,7 @@ V n_gpuDraw(V o) {
         for (float& x : c) x = x != x ? 0 : std::fmin(std::fmax(x, 0.0f), 1.0f);
       if (blend) {
         Image im;
-        im.w = W_, im.h = H_, im.fmt = tg.fmt, im.texel = tg.texel, im.levels = {tg.bytes.data()};
+        im.w = W_, im.h = H_, im.fmt = tg.fmt, im.texel = tg.texel, im.levels[0] = tg.bytes.data(), im.nlevels = 1;
         float d[4];
         Run::texel(im, 0, x, y, d);
         float a = c[3];
@@ -2443,41 +2530,51 @@ V n_gpuDraw(V o) {
     }
   };
 
-  // ---- each instance's vertices, then its triangles
-  std::vector<Vert> vx(count);
-  // a gang's lanes' arguments (each lane's words, in), run at once, and each lane's result (out) back
-  auto gang = [&](const Unit& gu, Run& r, std::vector<std::vector<W>>& ins, std::vector<std::vector<W>>& outs, Gang::M& discarded) {
-    int n = (int)ins.size(), last = (int)gu.fns.size() - 1, aw = r.argWords(last), k = std::max(1, r.words(gu.fns[last].result));
-    std::vector<W> args((size_t)std::max(1, aw) * n), out((size_t)k * n);
-    for (int l = 0; l < n; l++) for (int i = 0; i < aw; i++) args[(size_t)i * n + l] = ins[l][i];
+  // ---- each instance's vertices, then its triangles (in the thread's scratch: nothing here mallocs once it has run)
+  scratchReset();
+  int VW = std::max(1, words), fw = std::max(1, (int)fin.size()), ow = std::max(1, fr0.words(ff.result));
+  Tmp vxw((size_t)count * VW);
+  Tmp vxs(((size_t)count * sizeof(Vert) + 3) / 4);
+  Vert* vx = (Vert*)vxs.data();
+  for (int i = 0; i < count; i++) vx[i].w = vxw.data() + (size_t)i * VW;
+  // a gang's lanes' arguments (n lanes' iw words each, lane after lane), run at once, and each lane's result (ow words)
+  // into outs
+  auto gang = [&](const Unit& gu, Run& r, const W* ins, int iw, int n, W* outs, int ow, Gang::M& discarded) {
+    int last = (int)gu.fns.size() - 1, aw = r.argWords(last), k = std::max(1, r.words(gu.fns[last].result));
+    Tmp args((size_t)std::max(1, aw) * n), out((size_t)k * n);
+    for (int l = 0; l < n; l++) for (int i = 0; i < aw; i++) args[(size_t)i * n + l] = ins[(size_t)l * iw + i];
     Gang g(gu, r, n);
     g.call(last, args.data(), n == 64 ? ~Gang::M(0) : (Gang::M(1) << n) - 1, out.data());
-    outs.resize(n);
-    for (int l = 0; l < n; l++) {
-      outs[l].resize(k);
-      for (int i = 0; i < k; i++) outs[l][i] = out[(size_t)i * n + l];
-    }
+    for (int l = 0; l < n; l++)
+      for (int i = 0; i < ow; i++) outs[(size_t)l * ow + i] = i < k ? out[(size_t)i * n + l] : 0;
     discarded = g.discarded;
   };
+  int vw = std::max(1, (int)vin.size());
+  Tmp vins((size_t)lanes * vw), vouts((size_t)lanes * VW);
+  // a triangle's polygon as it's clipped: its vertices' words in 8 places of the polygon's (3, and 2 more for each plane)
+  Tmp polyw((size_t)16 * VW);
+  // a gang's fragments: their arguments, and results; or a quad's
+  Tmp fins((size_t)lanes * fw), fouts((size_t)lanes * ow), qins((size_t)4 * fw), qouts((size_t)4 * ow);
+  int pxs[64], pys[64];
+  float pzs[64];
   for (int inst = 0; inst < instances; inst++) {
     Run vrun{vu};
-    vrun.groups = vr.groups;
+    vrun.gs = &keep.vgs;
     for (int first = 0; first < count; first += lanes) {
       int n = std::min(lanes, count - first);
-      std::vector<std::vector<W>> ins(n, vin), outs;
       for (int l = 0; l < n; l++) {
         int i = first + l;
-        std::vector<W>& in = ins[l];
+        W* in = vins.data() + (size_t)l * vw;
+        if (!vin.empty()) memcpy(in, vin.data(), 4 * vin.size());
         if (vertexIn >= 0) in[vat[vertexIn]] = (W)i, in[vat[vertexIn] + 1] = (W)inst;
-        if (packedVerts) memcpy(in.data() + vat[vertexOf], bufLive(verts)->p + (size_t)i * vertexWords * 4, 4 * vertexWords);
-        else if (vertexOf >= 0) wordsOf(vu, vrun, as<List>(verts)->v()[i], vf.types[vertexOf], in.data() + vat[vertexOf], "vertices[" + std::to_string(i) + "]");
+        if (packedVerts) memcpy(in + vat[vertexOf], bufLive(verts)->p + (size_t)i * vertexWords * 4, 4 * vertexWords);
+        else if (vertexOf >= 0) wordsOf(vu, vrun, as<List>(verts)->v()[i], vf.types[vertexOf], in + vat[vertexOf], [&] { return "vertices[" + std::to_string(i) + "]"; });
       }
       Gang::M none;
-      gang(vu, vrun, ins, outs, none);
+      gang(vu, vrun, vins.data(), vw, n, vouts.data(), VW, none);
       for (int l = 0; l < n; l++) {
         Vert& v = vx[first + l];
-        v.w = outs[l];
-        v.w.resize(std::max(1, words));
+        memcpy(v.w, vouts.data() + (size_t)l * VW, 4 * VW);
         for (int k = 0; k < 4; k++) v.clip[k] = F(v.w[posAt + k]);
       }
     }
@@ -2486,28 +2583,39 @@ V n_gpuDraw(V o) {
       int a = strip ? t : 3 * t, b = a + 1, c = a + 2;
       if (strip && (t & 1)) std::swap(a, b);  // (a strip's odd triangles keep its winding)
       // clipped to 0 <= z <= w: a polygon, its flat words the first vertex's
-      std::vector<Vert> poly = {vx[a], vx[b], vx[c]};
-      for (int plane = 0; plane < 2 && !poly.empty(); plane++) {
+      Vert polys[2][8];
+      int np = 3, cur = 0, slots = 0;
+      auto place = [&](const Vert& v) {  // a vertex of the polygon, its words copied to a place of its own
+        Vert m;
+        memcpy(m.clip, v.clip, sizeof m.clip), m.w = polyw.data() + (size_t)slots++ * VW;
+        memcpy(m.w, v.w, 4 * VW);
+        return m;
+      };
+      polys[0][0] = place(vx[a]), polys[0][1] = place(vx[b]), polys[0][2] = place(vx[c]);
+      for (int plane = 0; plane < 2 && np; plane++) {
         auto dist = [&](const Vert& v) { return plane == 0 ? (double)v.clip[2] : (double)v.clip[3] - v.clip[2]; };
-        std::vector<Vert> out;
-        for (size_t i = 0; i < poly.size(); i++) {
-          const Vert &p = poly[i], &q = poly[(i + 1) % poly.size()];
+        Vert* poly = polys[cur];
+        Vert* out = polys[cur ^ 1];
+        int no = 0;
+        for (int i = 0; i < np; i++) {
+          const Vert &p = poly[i], &q = poly[(i + 1) % np];
           double dp = dist(p), dq = dist(q);
-          if (dp >= 0) out.push_back(p);
+          if (dp >= 0) out[no++] = p;
           if ((dp >= 0) != (dq >= 0)) {
             double s = dp / (dp - dq);
-            Vert m = p;
+            Vert m = place(p);
             for (int k = 0; k < 4; k++) m.clip[k] = (float)(p.clip[k] + s * ((double)q.clip[k] - p.clip[k]));
-            for (size_t k = 0; k < m.w.size(); k++)
+            for (int k = 0; k < VW; k++)
               if ((mode[k] & 3) != 2) m.w[k] = B((float)(F(p.w[k]) + s * ((double)F(q.w[k]) - F(p.w[k]))));
             for (int k = 0; k < 4; k++) m.w[posAt + k] = B(m.clip[k]);
-            out.push_back(m);
+            out[no++] = m;
           }
         }
-        poly = std::move(out);
+        cur ^= 1, np = no;
       }
-      for (auto& v : poly) for (size_t k = 0; k < v.w.size(); k++) if ((mode[k] & 3) == 2) v.w[k] = vx[a].w[k];
-      for (size_t f = 1; f + 1 < poly.size(); f++) {
+      Vert* poly = polys[cur];
+      for (int i = 0; i < np; i++) for (int k = 0; k < VW; k++) if ((mode[k] & 3) == 2) poly[i].w[k] = vx[a].w[k];
+      for (int f = 1; f + 1 < np; f++) {
         const Vert* v[3] = {&poly[0], &poly[f], &poly[f + 1]};
         // the viewport: x and y snapped to 1/256 of a pixel, y down; z as it is
         long long X[3], Y[3];
@@ -2539,12 +2647,13 @@ V n_gpuDraw(V o) {
           b[o0] = (double)edge(o1, o2, px, py) / area, b[o1] = (double)edge(o2, o0, px, py) / area, b[o2] = (double)edge(o0, o1, px, py) / area;
           double pw[3], sum = 0;
           for (int i = 0; i < 3; i++) pw[i] = b[i] * IW[i], sum += pw[i];
-          l.in = fin;
-          l.groups = fr0.groups;
+          W* lin = const_cast<W*>(l.in);
+          if (!fin.empty()) memcpy(lin, fin.data(), 4 * fin.size());
+          l.gs = &keep.fgs;
           z = (float)(b[0] * Z[0] + b[1] * Z[1] + b[2] * Z[2]);
           if (varyIn >= 0)
             for (int k = 0; k < words; k++) {
-              W* w = l.in.data() + fat[varyIn] + k;
+              W* w = lin + fat[varyIn] + k;
               if ((mode[k] & 3) == 2) *w = v[0]->w[k];
               else {
                 double s = 0;
@@ -2553,7 +2662,7 @@ V n_gpuDraw(V o) {
               }
             }
           if (fragIn >= 0) {
-            W* w = l.in.data() + fat[fragIn];
+            W* w = lin + fat[fragIn];
             w[0] = B(x + 0.5f), w[1] = B(y + 0.5f), w[2] = B(z), w[3] = B((float)(b[0] * IW[0] + b[1] * IW[1] + b[2] * IW[2])), w[4] = front;
           }
         };
@@ -2565,16 +2674,14 @@ V n_gpuDraw(V o) {
         // its fragments in gangs (but in quads, where they take derivatives), each written once its gang has run, in
         // the order one at a time would: the pixels are the triangle's own, so only their order of setting storage differs
         Run frun{fu};
-        frun.groups = fr0.groups;
-        std::vector<std::vector<W>> ins, outs;
-        std::vector<int> pxs, pys;
-        std::vector<float> pzs;
+        frun.gs = &keep.fgs;
+        int nb = 0;  // the fragments in the gang
         auto flush = [&] {
-          if (ins.empty()) return;
+          if (!nb) return;
           Gang::M gone = 0;
-          gang(fu, frun, ins, outs, gone);
-          for (size_t l = 0; l < ins.size(); l++) if (!(gone >> l & 1)) write(pxs[l], pys[l], pzs[l], outs[l].data());
-          ins.clear(), pxs.clear(), pys.clear(), pzs.clear();
+          gang(fu, frun, fins.data(), fw, nb, fouts.data(), ow, gone);
+          for (int l = 0; l < nb; l++) if (!(gone >> l & 1)) write(pxs[l], pys[l], pzs[l], fouts.data() + (size_t)l * ow);
+          nb = 0;
         };
         for (int qy = y0 & ~1; qy <= y1; qy += 2)
           for (int qx = x0 & ~1; qx <= x1; qx += 2) {
@@ -2584,16 +2691,20 @@ V n_gpuDraw(V o) {
             for (int l = 0; l < 4; l++) ls[l].live = covers(qx + (l & 1), qy + (l >> 1)), any = any || ls[l].live;
             if (!any) continue;
             if (quads) {
-              for (int l = 0; l < 4; l++) lane(qx + (l & 1), qy + (l >> 1), ls[l], zs[l]);
+              for (int l = 0; l < 4; l++) {
+                ls[l].in = qins.data() + (size_t)l * fw, ls[l].out = qouts.data() + (size_t)l * ow;
+                lane(qx + (l & 1), qy + (l >> 1), ls[l], zs[l]);
+              }
               quad(fu, ls);
-              for (int l = 0; l < 4; l++) if (ls[l].ran) write(qx + (l & 1), qy + (l >> 1), zs[l], ls[l].out.data());
+              for (int l = 0; l < 4; l++) if (ls[l].ran) write(qx + (l & 1), qy + (l >> 1), zs[l], ls[l].out);
               continue;
             }
             for (int l = 0; l < 4; l++) {
               if (!ls[l].live) continue;
+              ls[l].in = fins.data() + (size_t)nb * fw;
               lane(qx + (l & 1), qy + (l >> 1), ls[l], zs[l]);
-              ins.push_back(std::move(ls[l].in)), pxs.push_back(qx + (l & 1)), pys.push_back(qy + (l >> 1)), pzs.push_back(zs[l]);
-              if ((int)ins.size() == lanes) flush();
+              pxs[nb] = qx + (l & 1), pys[nb] = qy + (l >> 1), pzs[nb] = zs[l], nb++;
+              if (nb == lanes) flush();
             }
           }
         flush();
@@ -2623,7 +2734,7 @@ static struct Crew {
   pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
   pthread_cond_t go = PTHREAD_COND_INITIALIZER, done = PTHREAD_COND_INITIALIZER;
   std::vector<uint64_t> born;  // each thread: the job it was started after (it takes the next)
-  const std::function<void(uint32_t)>* job = nullptr;
+  const FnRef<void(uint32_t)>* job = nullptr;
   uint32_t n = 0, left = 0;    // this job's parts (the caller's 0, thread i's i + 1); threads not yet done with theirs
   uint64_t gen = 0;            // the jobs given
 } crew;
@@ -2644,7 +2755,7 @@ static void* crewMain(void* arg) {
 }
 // job(0) on this thread and job(1 .. n-1) on the crew's, returning when all are done; false (nothing run) if another
 // dispatch has the crew
-static bool crewRun(uint32_t n, const std::function<void(uint32_t)>& job) {
+static bool crewRun(uint32_t n, FnRef<void(uint32_t)> job) {
   if (pthread_mutex_trylock(&crew.one)) return false;
   pthread_mutex_lock(&crew.mu);
   while (crew.born.size() + 1 < n) {
@@ -2673,10 +2784,27 @@ static bool crewRun(uint32_t n, const std::function<void(uint32_t)>& job) {
 }
 #endif
 
+// a dispatch's setup, a thread's: kept from dispatch to dispatch (cleared, not freed)
+struct DispatchOwn {  // what one of its threads runs with: its groups, and workgroup memory of its own (zeroed for each
+                      // workgroup it runs); alone, each invocation's arguments and meetings
+  std::vector<V> groups, cache;
+  std::vector<std::pair<uint8_t*, size_t>> zero;
+  std::vector<W> ins;
+  std::vector<Run::Meet> lanes;
+  Run::Met met;
+};
+struct DispatchKeep {
+  std::vector<V> groups;
+  std::vector<W> in;
+  std::vector<std::pair<int, int>> shared, given;
+  std::vector<int> typeAt;
+  std::vector<DispatchOwn> owns;
+};
 V n_gpuDispatch(V f, V o) {
   if (!is(f, K::Fn)) ERR("@argument gpuDispatch(f, o): f is a gpu compute fn, got %s", typeName(f));
   std::shared_ptr<const Unit> p = gpuUnitOf(as<::Fn>(f)->name);
   if (!p || p->fns.back().stage != GPU_COMPUTE) ERR("@argument gpuDispatch(): f is a gpu compute fn, got %s", symName(as<::Fn>(f)->name).c_str());
+  scratchReset();
   if (!is(o, K::Map)) ERR("@argument gpuDispatch(f, o): o is a map ({workgroups, groups, ...}), got %s", typeName(o));
   const Unit& u = *p;
   const Fn& fn = u.fns.back();
@@ -2695,19 +2823,23 @@ V n_gpuDispatch(V f, V o) {
   if (subgroup & (subgroup - 1)) ERR("@argument gpuDispatch(): subgroupSize is a power of 2 (4 to 128 on a GPU), got %u", subgroup);
 
   V groups = opt(o, "groups"), consts = opt(o, "consts");
-  std::vector<std::string> bound;
-  if (!is(groups, K::Map) && groups != NIL) {
-    List* fs = make<List>();
-    volatile V keepFs = box(fs);
-    (void)keepFs;
-    fs->v().push_back(f);
-    bound = gpuGroupNames(box(fs), consts);
-  }
+  std::shared_ptr<const std::vector<std::string>> names;
+  if (!is(groups, K::Map) && groups != NIL) names = gpuGroupNames(&f, 1, consts);
+  static const std::vector<std::string> none;
+  const std::vector<std::string>& bound = names ? *names : none;
+  List* held = nullptr;  // the groups made here (workgroup memory, each thread's), which the GC keeps (o keeps those given)
+  volatile V keepHeld = NIL;
+  (void)keepHeld;
+  auto hold = [&](V v) {
+    if (!held) held = make<List>(), keepHeld = box(held);
+    held->v().push_back(v);
+    return v;
+  };
   auto groupOf = [&](int t) -> V {
-    std::string name = tyName(u, t);
+    const char* name = tyName(u, t);
     if (is(groups, K::Map)) {
-      V g = opt(groups, name.c_str());
-      if (g == NIL) ERR("@argument gpuDispatch(): groups has no %s", name.c_str());
+      V g = opt(groups, name);
+      if (g == NIL) ERR("@argument gpuDispatch(): groups has no %s", name);
       return g;
     }
     for (size_t i = 0; i < bound.size(); i++)
@@ -2715,38 +2847,42 @@ V n_gpuDispatch(V f, V o) {
         if (!is(groups, K::List) || i >= as<List>(groups)->size()) ERR("@argument gpuDispatch(): groups is a list of %ld groups (as g.compute's), got %s", (long)bound.size(), toStr(groups, true).c_str());
         return as<List>(groups)->v()[i];
       }
-    return box(make<Map>());  // (a group it doesn't use)
+    return hold(box(make<Map>()));  // (a group it doesn't use)
   };
 
   // its arguments' words, but for its workgroup memory and its built-ins (set for each workgroup, and invocation)
+  static TLS DispatchKeep* keepOf;
+  if (!keepOf) keepOf = new DispatchKeep;
+  DispatchKeep& keep = *keepOf;
   Run r0{u};
-  List* held = make<List>();  // the groups (r0.groups) the GC keeps
-  volatile V keepHeld = box(held);
-  (void)keepHeld;
-  std::vector<W> in;
+  std::vector<V>& gs0 = keep.groups;  // r0's groups
+  gs0.clear(), r0.gs = &gs0;
+  std::vector<W>& in = keep.in;
+  in.clear();
   int computeIn = -1, subgroupIn = -1;
-  std::vector<std::pair<int, int>> shared;  // each workgroup memory group: its word, its group
-  std::vector<std::pair<int, int>> given;   // each group given: its place in r0.groups, its group
+  std::vector<std::pair<int, int>>& shared = keep.shared;  // each workgroup memory group: its word, its group
+  std::vector<std::pair<int, int>>& given = keep.given;    // each group given: its place in gs0, its group
+  shared.clear(), given.clear();
   for (size_t i = 0; i < fn.types.size(); i++) {
     int t = fn.types[i], at = (int)in.size();
     in.resize(at + r0.words(t));
     if (isGroup(t) && u.groups[t - GROUP].workgroup()) {
       shared.push_back({at, t - GROUP});
-      in[at] = (W)r0.groups.size(), r0.groups.push_back(NIL), held->v().push_back(NIL);
+      in[at] = (W)gs0.size(), gs0.push_back(NIL);
     } else if (isGroup(t)) {
       V g = groupOf(t);
       if (!is(g, K::Map)) ERR("@argument gpuDispatch(): a group (%s) is a map of its resources, got %s", tyName(u, t), typeName(g));
-      given.push_back({(int)r0.groups.size(), t - GROUP});
-      in[at] = (W)r0.groups.size(), r0.groups.push_back(g), held->v().push_back(g);
+      given.push_back({(int)gs0.size(), t - GROUP});
+      in[at] = (W)gs0.size(), gs0.push_back(g);
     } else if ((int)i == fn.immediate) {
       V c = opt(o, "immediates");
       if (c == NIL) ERR("@argument gpuDispatch(): %s's %s is an immediate<%s>: give its value in immediates", fn.name.c_str(), fn.params[i].c_str(), tyName(u, t));
-      wordsOf(u, r0, c, t, in.data() + at, "immediates");
+      wordsOf(u, r0, c, t, in.data() + at, [] { return std::string("immediates"); });
     } else if (fn.consts[i]) {
       V c = is(consts, K::Map) ? opt(consts, fn.params[i].c_str()) : NIL;
       if (c == NIL) ERR("@argument gpuDispatch(): %s's %s is const: give its value in consts", fn.name.c_str(), fn.params[i].c_str());
-      wordsOf(u, r0, c, t, in.data() + at, "consts." + fn.params[i]);
-    } else if (std::string(tyName(u, t)) == "SubgroupIn") subgroupIn = at;
+      wordsOf(u, r0, c, t, in.data() + at, [&] { return "consts." + fn.params[i]; });
+    } else if (!strcmp(tyName(u, t), "SubgroupIn")) subgroupIn = at;
     else computeIn = at;
   }
 
@@ -2774,7 +2910,7 @@ V n_gpuDispatch(V f, V o) {
     for (const Binding& b : u.groups[t].bindings) {
       V v;
       bool method = false;
-      if (fieldOf(r0.groups[gi], intern(b.name), &v, &method) && !method && !is(v, K::Buf)) threads = 1;
+      if (fieldOf(gs0[gi], intern(b.name), &v, &method) && !method && !is(v, K::Buf)) threads = 1;
     }
 #else
   threads = 1;
@@ -2782,16 +2918,18 @@ V n_gpuDispatch(V f, V o) {
   threads = (uint32_t)std::min<uint64_t>(threads, std::max<uint64_t>(workgroups, 1));
 
   // a thread's groups: the call's, and workgroup memory of its own (zeroed for each workgroup it runs)
-  struct Own { std::vector<V> groups, cache; std::vector<std::pair<uint8_t*, size_t>> zero; };
-  std::vector<int> typeAt(r0.groups.size(), -1);  // each group's type
+  using Own = DispatchOwn;
+  std::vector<int>& typeAt = keep.typeAt;  // each group's type
+  typeAt.assign(gs0.size(), -1);
   for (auto [gi, t] : given) typeAt[gi] = t;
   for (auto [at, gi] : shared) typeAt[in[at]] = gi;
-  std::vector<Own> owns(threads);
-  for (Own& w : owns) {
-    w.groups = r0.groups;
+  if (keep.owns.size() < threads) keep.owns.resize(threads);
+  Own* owns = keep.owns.data();
+  for (uint32_t t = 0; t < threads; t++) {
+    Own& w = owns[t];
+    w.groups.assign(gs0.begin(), gs0.end()), w.zero.clear();
     for (auto [at, gi] : shared) {
-      V m = workgroupOf(r0, u.groups[gi], NIL);
-      held->v().push_back(m);
+      V m = hold(workgroupOf(r0, u.groups[gi], NIL));
       w.groups[in[at]] = m;
       for (const Binding& b : u.groups[gi].bindings) {
         V v;
@@ -2803,7 +2941,8 @@ V n_gpuDispatch(V f, V o) {
     }
   }
   if (threads > 1)
-    for (Own& w : owns) {  // each resource a node reads, found here
+    for (uint32_t t = 0; t < threads; t++) {  // each resource a node reads, found here
+      Own& w = owns[t];
       w.cache.assign(w.groups.size() * u.nodes.size(), NIL);
       for (size_t x = 0; x < u.nodes.size(); x++) {
         const Node& n = u.nodes[x];
@@ -2821,10 +2960,9 @@ V n_gpuDispatch(V f, V o) {
   // gang where they meet (at barriers, subgroups' operations), all its invocations there at once
   auto gangs = [&](Own& w, uint64_t w0, uint64_t w1, bool threaded) {
     Run r{u};
-    r.groups = w.groups, r.threaded = threaded, r.cache = threaded ? &w.cache : nullptr;
+    r.gs = &w.groups, r.threaded = threaded, r.cache = threaded ? &w.cache : nullptr;
     int last = (int)u.fns.size() - 1, aw = r.argWords(last);
     uint64_t total = w1 * size;
-    std::vector<W> args, out;
     for (uint64_t g0 = w0 * size; g0 < total;) {
       uint64_t wg = g0 / size, end = std::min<uint64_t>(total, g0 + gang);
       if (!shared.empty() || meets) {
@@ -2832,7 +2970,7 @@ V n_gpuDispatch(V f, V o) {
         if (g0 % size == 0) fresh(w);
       }
       int n = (int)(end - g0);
-      args.assign((size_t)std::max(1, aw) * n, 0), out.assign((size_t)n, 0);
+      Tmp args((size_t)std::max(1, aw) * n), out((size_t)n);
       for (int k = 0; k < n; k++) {
         uint64_t gi = g0 + k, wi = gi / size;
         uint32_t l = (uint32_t)(gi % size), wx = (uint32_t)(wi % count[0]), wy = (uint32_t)(wi / count[0] % count[1]), wz = (uint32_t)(wi / ((uint64_t)count[0] * count[1]));
@@ -2854,30 +2992,36 @@ V n_gpuDispatch(V f, V o) {
   // meeting (Run::Meet)
   auto alone = [&](Own& w, uint64_t w0, uint64_t w1, bool threaded) {
     Run rs{u};
-    std::vector<std::vector<W>> ins(size, in);
+    size_t iw = std::max<size_t>(1, in.size());  // each invocation's arguments' words
+    w.ins.resize((size_t)size * iw);
+    for (uint32_t l = 0; l < size; l++) std::copy(in.begin(), in.end(), w.ins.begin() + l * iw);
+    if (meets && w.lanes.size() < size) w.lanes.resize(size);
+    Run::Met& met = w.met;
+    const W* args[256];
     for (uint64_t wi = w0; wi < w1; wi++) {
       uint32_t wx = (uint32_t)(wi % count[0]), wy = (uint32_t)(wi / count[0] % count[1]), wz = (uint32_t)(wi / ((uint64_t)count[0] * count[1]));
       fresh(w);  // this workgroup's memory
       for (uint32_t l = 0; l < size; l++) {
-        W* iw = ins[l].data();
+        W* a = w.ins.data() + l * iw;
         if (computeIn >= 0) {
           uint32_t lx = l % sx, ly = l / sx % sy, lz = l / (sx * sy);
-          iw[computeIn] = wx * sx + lx, iw[computeIn + 1] = wy * sy + ly, iw[computeIn + 2] = wz * fn.size[2] + lz, iw[computeIn + 3] = l;
+          a[computeIn] = wx * sx + lx, a[computeIn + 1] = wy * sy + ly, a[computeIn + 2] = wz * fn.size[2] + lz, a[computeIn + 3] = l;
         }
-        if (subgroupIn >= 0) iw[subgroupIn] = l % subgroup, iw[subgroupIn + 1] = subgroup;
+        if (subgroupIn >= 0) a[subgroupIn] = l % subgroup, a[subgroupIn + 1] = subgroup;
       }
-      auto run = [&](uint32_t l, Run::Meet* m, const std::vector<std::vector<std::vector<W>>>* met) {
+      auto run = [&](uint32_t l, Run::Meet* m, const Run::Met* met) {
         Run r{u};
-        r.groups = w.groups, r.meet = m, r.met = met, r.inv = (int)l, r.threaded = threaded, r.cache = threaded ? &w.cache : nullptr;
+        r.gs = &w.groups, r.meet = m, r.met = met, r.inv = (int)l, r.threaded = threaded, r.cache = threaded ? &w.cache : nullptr;
         W out[1];
-        r.call((int)u.fns.size() - 1, ins[l].data(), out);
+        r.call((int)u.fns.size() - 1, w.ins.data() + l * iw, out);
       };
       if (!meets) {  // none meet: one after another
         for (uint32_t l = 0; l < size; l++) run(l, nullptr, nullptr);
         continue;
       }
-      std::vector<Run::Meet> lanes(size);
-      std::vector<std::vector<std::vector<W>>> met;
+      met.clear();
+      Run::Meet* lanes = w.lanes.data();
+      for (uint32_t l = 0; l < size; l++) lanes[l].reads.clear();
       for (;;) {
         for (uint32_t l = 0; l < size; l++) {
           Run::Meet& m = lanes[l];
@@ -2893,18 +3037,15 @@ V n_gpuDispatch(V f, V o) {
           }
         if (x < 0) break;  // the last run met nothing new: it ran to the end, for real
         const Node& n = u.nodes[x];
-        std::vector<std::vector<W>> got(size);
+        int k = n.a == B_SUBGROUP ? std::max(1, rs.words(n.ty)) : 0;  // each invocation's result's words
+        size_t at = met.w.size();
+        met.at.push_back({at, k}), met.w.resize(at + (size_t)k * size);
         if (n.a == B_SUBGROUP)
           for (uint32_t first = 0; first < size; first += subgroup) {
             uint32_t m = std::min(subgroup, size - first);
-            std::vector<const W*> args;
-            for (uint32_t i = 0; i < m; i++) args.push_back(lanes[first + i].args.data());
-            for (uint32_t i = 0; i < m; i++) {
-              got[first + i].assign(std::max(1, rs.words(n.ty)), 0);
-              rs.subgroupOp(n, args, (int)i, got[first + i].data());
-            }
+            for (uint32_t i = 0; i < m; i++) args[i] = lanes[first + i].args.data();
+            for (uint32_t i = 0; i < m; i++) rs.subgroupOp(n, args, (int)m, (int)i, met.w.data() + at + (size_t)(first + i) * k);
           }
-        met.push_back(std::move(got));
       }
     }
   };
@@ -2918,8 +3059,9 @@ V n_gpuDispatch(V f, V o) {
   // each thread a range of workgroups, in order; an error in one stops them all (at their next workgroup's start, so
   // the one raised is the first range's to fail). The caller runs the first range, the crew's threads the others.
   std::vector<std::optional<GpuFailed>> failed(threads);
-  std::function<void(uint32_t)> part = [&](uint32_t t) {
+  auto part = [&](uint32_t t) {
     uint64_t w0 = workgroups * t / threads, w1 = workgroups * (t + 1) / threads;
+    scratchReset();
 #if __wasm__  // (no C++ exceptions: back by longjmp, past the gang's destructors, whose memory an error leaks)
     jmp_buf back;
     GpuFailed f;
@@ -2957,7 +3099,7 @@ Res resOf(V f, V name, const char* who) {
   if (!is(name, K::Str)) ERR("@argument %s(f, \"G.r\", ...): G.r names a group type's resource, got %s", who, typeName(name));
   Res r{gpuUnitOf(as<::Fn>(f)->name), VOID, false};
   if (!r.unit) ERR("@argument %s(): %s is not a gpu fn", who, symName(as<::Fn>(f)->name).c_str());
-  std::string s = toStr(name);
+  std::string_view s = as<Str>(name)->sv();
   if (s == "immediate") {  // its immediate<T>: a T
     const Fn& top = r.unit->fns.back();
     if (top.immediate < 0) ERR("@argument %s(): %s takes no immediate<T>", who, symName(as<::Fn>(f)->name).c_str());
@@ -2965,37 +3107,37 @@ Res resOf(V f, V name, const char* who) {
     return r;
   }
   size_t dot = s.find('.');
-  std::string g = dot == std::string::npos ? "" : s.substr(0, dot), b = dot == std::string::npos ? s : s.substr(dot + 1);
-  std::string have;
-  for (const Group& gr : r.unit->groups) {
-    for (const Binding& x : gr.bindings) {
-      have += (have.empty() ? "" : ", ") + gr.name + "." + x.name;
+  std::string_view g = dot == std::string_view::npos ? "" : s.substr(0, dot), b = dot == std::string_view::npos ? s : s.substr(dot + 1);
+  for (const Group& gr : r.unit->groups)
+    for (const Binding& x : gr.bindings)
       if (gr.name == g && x.name == b) {
         r.ty = x.ty, r.list = isArray(x.ty) && r.unit->arrays[x.ty - ARRAY].n == 0;
         return r;
       }
-    }
-  }
-  ERR("@argument %s(): %s takes no %s (it takes %s)", who, symName(as<::Fn>(f)->name).c_str(), s.c_str(), have.empty() ? "no groups" : have.c_str());
+  std::string have;
+  for (const Group& gr : r.unit->groups)
+    for (const Binding& x : gr.bindings) have += (have.empty() ? "" : ", ") + gr.name + "." + x.name;
+  ERR("@argument %s(): %s takes no %.*s (it takes %s)", who, symName(as<::Fn>(f)->name).c_str(), (int)s.size(), s.data(), have.empty() ? "no groups" : have.c_str());
 }
 V n_gpuPack(V f, V name, V value) {
   Res res = resOf(f, name, "gpuPack");
   const Unit& u = *res.unit;
   Run r{u};
   int t = res.list ? u.arrays[res.ty - ARRAY].elem : res.ty;
-  std::string what = toStr(name);
+  std::string_view what = as<Str>(name)->sv();
   size_t n = 1;
   if (res.list) {
-    if (!is(value, K::List)) ERR("@argument gpuPack(): %s is a list of %s, got %s", what.c_str(), tyName(u, t), typeName(value));
+    if (!is(value, K::List)) ERR("@argument gpuPack(): %.*s is a list of %s, got %s", (int)what.size(), what.data(), tyName(u, t), typeName(value));
     n = as<List>(value)->size();
   }
   size_t each = res.list ? r.strideB(t) : r.sizeB(t);
   Buf* out = newBuf('b', n * each);
   volatile V keep = box(out);
   (void)keep;
-  std::vector<W> w(r.words(t));
+  scratchReset();
+  Tmp w(std::max(1, r.words(t)));
   for (size_t i = 0; i < n; i++) {
-    wordsOf(u, r, res.list ? as<List>(value)->v()[i] : value, t, w.data(), res.list ? what + "[" + std::to_string(i) + "]" : what);
+    wordsOf(u, r, res.list ? as<List>(value)->v()[i] : value, t, w.data(), [&] { return std::string(what) + (res.list ? "[" + std::to_string(i) + "]" : ""); });
     r.bytes(t, out->p + i * each, w.data(), false);
   }
   return box(out);
@@ -3009,7 +3151,8 @@ V n_gpuUnpack(V f, V name, V buf) {
   Buf* b = bufLive(buf);
   size_t bytes = b->n * bufElem(b->et), each = res.list ? r.strideB(t) : r.sizeB(t);
   if (!res.list && bytes < each) ERR("@argument gpuUnpack(): %s is %ld bytes, and these are %ld", toStr(name).c_str(), (long)each, (long)bytes);
-  std::vector<W> w(r.words(t));
+  scratchReset();
+  Tmp w(std::max(1, r.words(t)));
   if (!res.list) return r.bytes(t, b->p, w.data(), true), valueOf(u, r, t, w.data());
   List* l = make<List>();
   volatile V keep = box(l);
@@ -3037,10 +3180,22 @@ V n_none(V x) { return n_filled(x, 0); }  // an exclusive add's, of none before 
 V n_ones(V x) { return n_filled(x, 1); }  // an exclusive product's
 }  // namespace
 int byteSize(const Unit& u, int t) { return Run{u}.sizeB(t); }
+void frames(Unit& u) {
+  Run r{u};
+  for (Fn& f : u.fns) {
+    f.frame.clear(), f.argWords = 0;
+    int o = 0;
+    for (auto& s : f.slots) f.frame.push_back(o), o += r.words(s.ty);
+    f.frame.push_back(o);
+    for (int t : f.types) f.argWords += r.words(t);
+  }
+}
 }  // namespace gpu
 
 void gpuEvalInit() {
-  native<gpu::n_gpuCall>("gpu@call"), native<gpu::n_gpuPack>("gpuPack"), native<gpu::n_gpuUnpack>("gpuUnpack");
+  native<gpu::n_gpuCall>("gpu@call"), native<gpu::n_gpuCall0>("gpu@call0"), native<gpu::n_gpuCall1>("gpu@call1"),
+      native<gpu::n_gpuCall2>("gpu@call2"), native<gpu::n_gpuCall3>("gpu@call3"), native<gpu::n_gpuCall4>("gpu@call4"),
+      native<gpu::n_gpuCall5>("gpu@call5"), native<gpu::n_gpuCall6>("gpu@call6"), native<gpu::n_gpuCall7>("gpu@call7"), native<gpu::n_gpuPack>("gpuPack"), native<gpu::n_gpuUnpack>("gpuUnpack");
   native<gpu::n_gpuQuad>("gpuQuad"), native<gpu::n_gpuDraw>("gpuDraw"), native<gpu::n_gpuDispatch>("gpuDispatch");
   native<gpu::n_barrier>("workgroupBarrier"), native<gpu::n_barrier>("storageBarrier"), native<gpu::n_elect>("subgroupElect");
   for (const char* n : {"subgroupAdd", "subgroupMul", "subgroupMin", "subgroupMax", "subgroupAnd", "subgroupOr", "subgroupXor",

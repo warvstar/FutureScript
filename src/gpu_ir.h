@@ -139,6 +139,10 @@ struct Fn {
   std::vector<double> bound;        // a specialization's (wgsl.cpp): each const parameter's value; empty: none bound
   int immediate = -1;               // an entry point's immediate<T> parameter (on the CPU a T), or -1
   int result = VOID;
+  // on the CPU (gpu_eval.cpp's frames(), as the unit is made): each slot's first word in its frame, then the frame's
+  // words; and its parameters' words
+  std::vector<int> frame;
+  int argWords = 0;
   int body = -1;  // a BLOCK
   std::vector<Slot> slots;
 };
