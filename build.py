@@ -2142,6 +2142,59 @@ def runner_profile_hitch(exe):
     return ok, f"{r.stderr}\n  {head!r}\n  {ev!r}\n  {hitch!r}"
 
 
+ABLATE_SRC = """var count = 0
+fn heavy(x) { var s = 0  for i in 0..3000 { s += (x * i) % 13 } return s }
+fn bump(x) { count += 1  return x + 1 }
+var total = 0
+for f in 0..20 {
+  for k in 0..200 { total += heavy(k) + bump(k) }
+  frameMark()
+}
+print(total + count)
+"""
+CAUSAL_SRC = """fn heavy(n) { var s = 0  for i in 0..n { s += (i * 7) % 13 } return s }
+fn side(n) { var s = 0  for i in 0..n { s += (i * 3) % 11 } return s }
+var total = 0
+for f in 0..30 {
+  var t = spawn heavy(400000)
+  total += side(100000)
+  total += t.join()
+  frameMark()
+}
+print(total)
+"""
+
+
+def runner_profile_whatif(exe):
+    """fut --ablate f (a replay returning f's recorded results: what its work costs; an impure f leaves the
+    recording) and fut --causal f (Coz: the frame rate were f faster, with the isolate waited on sped up and the
+    one off the critical path not)."""
+    if exe.suffix == ".wasm":
+        return True, ""  # (child runs, and isolates on threads: the native binary's)
+    d = ROOT / "build" / "profile" / ("profile_whatif" + exe.suffix)
+    tree(d, {"a.fut": ABLATE_SRC, "c.fut": CAUSAL_SRC})
+    log, prof = d / "a.log", d / "a.prof"
+    out = []
+    r = subprocess.run([str(exe), "--record", str(log), str(d / "a.fut")], capture_output=True, text=True, timeout=60)
+    abl = {}
+    if r.returncode == 0:
+        r = subprocess.run([str(exe), "--replay", str(log), "--profile", str(prof), "--ablate", "heavy", str(d / "a.fut")], capture_output=True, text=True, timeout=120)
+        abl = next((json.loads(l) for l in prof.read_text().splitlines() if '"ablation"' in l), {}) if prof.exists() else {}
+    impure = subprocess.run([str(exe), "--replay", str(log), "--profile", str(d / "b.prof"), "--ablate", "bump", str(d / "a.fut")], capture_output=True, text=True, timeout=120)
+    out.append(f"{r.stderr}\n  {abl!r}\n  impure: {impure.returncode} {impure.stderr[-300:]!r}")
+    gains = {}
+    for f in ("heavy", "side"):
+        p = d / f"c_{f}.prof"
+        c = subprocess.run([str(exe), "--profile", str(p), "--causal", f, "--speedups", "50", str(d / "c.fut")], capture_output=True, text=True, timeout=120)
+        recs = [json.loads(l) for l in p.read_text().splitlines() if '"causal"' in l] if p.exists() and c.returncode == 0 else []
+        gains[f] = next((x["gain"] for x in recs if x["speedup"] == 50), None)
+        out.append(f"{f}: {c.stderr} {recs!r}")
+    ok = (abl.get("calls") == 4000 and abl.get("sameEnd") is True and abl.get("share", 0) > 0.5
+          and impure.returncode != 0 and "isn't pure" in impure.stderr
+          and gains["heavy"] is not None and gains["heavy"] > 0.4 and gains["side"] is not None and abs(gains["side"]) < 0.25)
+    return ok, "\n".join(out)
+
+
 TOOLS_SRC = """fn leaf(x) {{ return x % 7{plus} }}
 fn mid(n) {{ var s = 0  for i in 0..n {{ s += leaf(i) }} return s }}
 fn other(n) {{ var s = 0  for i in 0..n {{ s += i }} return s }}
@@ -2279,6 +2332,7 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut --evidence f: f in f64 and f32 on a replay, and where the runs part", runner_profile_evidence),
                 ("fut --warm run.prof: what the profiled run took to tier 2 starts nearly hot", runner_profile_warm),
                 ("fut profile diff and import, FUT_PERF_MAP, --keep-if-slower", runner_profile_tools),
+                ("fut --ablate f and --causal f: what f costs, and what speeding it up would give", runner_profile_whatif),
                 ("fut --profile: a slow frame's hitch record names its collections; isolates' sends counted", runner_profile_hitch),
                 ("fut map --gpu: could each function be a gpu fn, how exact, how hot", runner_map_gpu),
                 ("fut --profile --passes: a replay per pass, all ending in the same state", runner_profile_passes),

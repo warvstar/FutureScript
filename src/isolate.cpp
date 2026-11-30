@@ -553,6 +553,7 @@ std::string waitFor(std::vector<Iso*>* q, const char* what, void* ra, double dea
   if (q) std::erase(*q, m);
   if (m->stop) return m->stopWhy ? m->stopWhy : STOPPED;
   if (!m->dead.empty()) m->deadlocked = true;
+  causalWoke();
   return std::exchange(m->dead, {});
 }
 [[noreturn]] void raise(const std::string& msg, void* ra) { throwValue(box(newStr(msg)), ra); }
@@ -881,6 +882,7 @@ void isoEntry() {  // the bottom frame of every spawned isolate's stack
   } else isoRun(&run);
 #endif
   errJmp = nullptr, errValue = nullptr, errSink = nullptr, outSink = nullptr;
+  causalPay();  // (before its result reaches whoever joins it)
   Iso* r = m->root;
   {
     Locked l(chanMu);
@@ -1480,6 +1482,7 @@ void isolateYield() {
 #endif
 }
 void isolatePoint() {
+  causalPay();
   Iso* m = me;
   if (!m || !m->sched || !m->sched->det || locksHeld) return;
   Sched* s = m->sched;

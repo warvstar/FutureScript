@@ -23,6 +23,10 @@
 #include <atomic>
 #include <map>
 #include <chrono>
+#include <thread>
+#ifndef __wasm__
+#include <unistd.h>
+#endif
 #include <mutex>
 #include <set>
 #include <unordered_map>
@@ -265,6 +269,7 @@ std::string histJson(const uint32_t* h, int n) {  // {"lower bound": frames, ...
 }  // namespace
 void profileFrame() {
   if (profilePass < 0) return;
+  causalPay();  // (a frame: Coz's progress point, where a thread pays what it owes)
   double t = now();
   FrameRec r{(t - frameAt) * 1000, 0, 0};
   frameAt = t;
@@ -514,10 +519,12 @@ static std::string evidenceReport() {
 }
 static std::string reportOf();
 // One JSON object per line: a header, then each function that ran, by file, line and name; gpu fns that ran on the CPU.
+static std::string ablateReport();
+static std::string causalReport();
 static std::string tiers;  // tierRecords(), taken before any report lock (a compile holds codeMu, then takes them)
 std::string profileReport() {
   tiers = tierRecords();
-  std::string o = reportOf() + gpuReport() + evidenceReport();
+  std::string o = reportOf() + gpuReport() + evidenceReport() + ablateReport() + causalReport();
   std::lock_guard<std::mutex> lock(recordsMu);
   return o + records;
 }
@@ -581,7 +588,135 @@ static V n_profileCount(V name, V n) {  // profileCount("hits", 3): adds to a co
   memcpy(b, s.data(), s.size()), b[s.size()] = 0;
   return profileAdd(profileCounter(b), (int64_t)num(n)), NIL;
 }
+// ---- fut --ablate f: f's results kept in one run and returned in place of running it in the next ----
+namespace {
+struct Kept { char k; double n; std::string s; };  // n: a number; t, f: a bool; z: nil; s: a string
+std::vector<Kept> kept;
+size_t keptAt;
+uint64_t ablateCalls;
+thread_local bool ablateInside;
+}  // namespace
+static V n_ablateIn() { return ablateInside ? FALSE_ : (ablateInside = true, TRUE_); }
+static V n_ablateKeep(V r) {
+  ablateInside = false, ablateCalls++;
+  if (isNum(r)) kept.push_back({'n', num(r), {}});
+  else if (r == TRUE_ || r == FALSE_) kept.push_back({r == TRUE_ ? 't' : 'f', 0, {}});
+  else if (r == NIL) kept.push_back({'z', 0, {}});
+  else if (is(r, K::Str)) kept.push_back({'s', 0, std::string(as<Str>(r)->sv())});
+  else ERR("@argument fut --ablate %s: it returned a %s; ablation keeps numbers, bools, strings and nil", ablateName.c_str(), typeName(r));
+  return r;
+}
+static V n_ablateNext() {
+  ablateInside = false, ablateCalls++;
+  if (keptAt >= kept.size()) ERR("@replay fut --ablate %s: this run called it more often than the run that kept its results (%zu calls): is it pure?", ablateName.c_str(), kept.size());
+  const Kept& k = kept[keptAt++];
+  return k.k == 'n' ? box(k.n) : k.k == 't' ? TRUE_ : k.k == 'f' ? FALSE_ : k.k == 's' ? box(newStr(k.s)) : NIL;
+}
+std::string ablateDump() {
+  std::string o;
+  char b[40];
+  for (auto& k : kept) {
+    if (k.k == 'n') snprintf(b, sizeof b, "n%.17g\n", k.n), o += b;
+    else if (k.k == 's') o += "s" + std::to_string(k.s.size()) + ":" + k.s + "\n";
+    else o += std::string(1, k.k) + "\n";
+  }
+  return o;
+}
+bool ablateLoad(const std::string& s) {
+  for (size_t at = 0; at < s.size();) {
+    char k = s[at++];
+    if (k == 'n') {
+      char* end;
+      double n = strtod(s.c_str() + at, &end);
+      kept.push_back({'n', n, {}}), at = end - s.c_str() + 1;
+    } else if (k == 's') {
+      size_t colon = s.find(':', at);
+      if (colon == std::string::npos) return false;
+      size_t len = strtoull(s.c_str() + at, nullptr, 10);
+      kept.push_back({'s', 0, s.substr(colon + 1, len)}), at = colon + 1 + len + 1;
+    } else if (k == 't' || k == 'f' || k == 'z') kept.push_back({k, 0, {}}), at++;
+    else return false;
+  }
+  return true;
+}
+// ---- fut --causal f: Coz's virtual speedup. While f runs on one isolate, every other isolate pauses s times as long:
+// a ticker (every half millisecond, while f runs) has each isolate pay what it owes at its next safepoint, and so
+// do its frames, channel operations and its end. An isolate woken by another was waiting, and would have waited
+// anyway: it is credited, owing nothing from before. The run is then `owed` longer than it would be, so its frames
+// per second of virtual time (seconds - owed) are the program's as if f were s faster.
+namespace {
+std::atomic<int64_t> owedNs;          // the delay owed for f's calls that ended, in ns
+std::atomic<int64_t> insideN, insideT0;  // the calls of f running now, and the sum of their start times (ns)
+TLS int64_t paidNs = -1;  // (an isolate's, not its thread's: ISO_LOCAL)
+TLS int64_t causalT0;
+TLS bool causalInside;
+ISO_LOCAL(paidNs);
+ISO_LOCAL(causalT0);
+ISO_LOCAL(causalInside);
+std::atomic<uint64_t> causalCalls;
+int64_t owedNow(int64_t t) {  // with the calls running now, so far
+  int64_t n = insideN.load(std::memory_order_relaxed), sum = insideT0.load(std::memory_order_relaxed);
+  return owedNs.load(std::memory_order_relaxed) + (int64_t)((n * t - sum) * causalSpeedup);
+}
+}  // namespace
+void causalPay() {
+  if (causalSpeedup <= 0) return;
+#ifndef __wasm__
+  int64_t t = (int64_t)nowNs(), owed = owedNow(t) - (causalInside ? (int64_t)((t - causalT0) * causalSpeedup) : 0);  // (not its own call's)
+  if (paidNs < 0) paidNs = owed;  // (an isolate started now owes nothing from before)
+  if (int64_t d = owed - paidNs; d > 20000) {
+    timespec ts{(time_t)(d / 1000000000), (long)(d % 1000000000)};
+    nanosleep(&ts, nullptr), paidNs += (int64_t)nowNs() - t;  // (as long as it slept: a sleep past d counts toward the next)
+  }
+#endif
+}
+void causalWoke() {
+  if (causalSpeedup > 0) paidNs = owedNow((int64_t)nowNs()) - (causalInside ? (int64_t)(((int64_t)nowNs() - causalT0) * causalSpeedup) : 0);
+}
+static void causalTicker() {
+#ifndef __wasm__
+  static bool started;
+  if (started) return;
+  started = true;
+  std::thread([] {
+    for (;;) {
+      usleep(500);
+      if (insideN.load(std::memory_order_relaxed)) eachVM([](VM* v, void*) { __atomic_fetch_or(&v->poll, 256u, __ATOMIC_RELAXED); }, nullptr);
+    }
+  }).detach();
+#endif
+}
+static V n_causalIn() {
+  if (causalInside) return FALSE_;
+  causalPay();
+  if (causalSpeedup > 0) causalTicker();
+  causalInside = true, causalT0 = (int64_t)nowNs();
+  insideT0.fetch_add(causalT0, std::memory_order_relaxed), insideN.fetch_add(1, std::memory_order_relaxed);
+  return TRUE_;
+}
+static V n_causalOut(V r) {
+  int64_t t = (int64_t)nowNs(), d = (int64_t)((t - causalT0) * causalSpeedup);
+  causalInside = false, causalCalls++;
+  if (paidNs < 0) paidNs = owedNow(t);
+  owedNs.fetch_add(d, std::memory_order_relaxed), paidNs += d;  // (this isolate's own part: paid, by being f)
+  insideN.fetch_sub(1, std::memory_order_relaxed), insideT0.fetch_sub(causalT0, std::memory_order_relaxed);
+  return r;
+}
+static std::string causalReport() {
+  if (causalSpeedup < 0) return "";
+  char b[200];
+  snprintf(b, sizeof b, "{\"type\":\"causal\",\"name\":%s,\"speedup\":%g,\"calls\":%llu,\"owed\":%.6f}\n", jsonStr(causalName).c_str(), causalSpeedup,
+           (unsigned long long)causalCalls.load(), owedNs.load() / 1e9);
+  return b;
+}
+static std::string ablateReport() {
+  if (ablateAs < 0) return "";
+  return "{\"type\":\"ablated\",\"name\":" + jsonStr(ablateName) + ",\"as\":\"" + (ablateAs ? "substituted" : "kept") + "\",\"calls\":" + std::to_string(ablateCalls) +
+         (ablateAs && keptAt < kept.size() ? ",\"unused\":" + std::to_string(kept.size() - keptAt) : "") + "}\n";
+}
 void profileInit() {
+  native<n_causalIn>("causal@in"), native<n_causalOut>("causal@out");
+  native<n_ablateIn>("ablate@in"), native<n_ablateKeep>("ablate@keep"), native<n_ablateNext>("ablate@next");
   vm->helpers[H_PROFIN] = (void*)rt_profIn, vm->helpers[H_PROFOUT] = (void*)rt_profOut, vm->helpers[H_PROFTO] = (void*)rt_profTo;
   native<n_frameMark>("frameMark");
   native<n_profileCount>("profileCount");

@@ -26,6 +26,10 @@ bool inferEffectsWanted;
 bool gpuFitWanted;
 std::string evidenceName;  // fut --evidence f
 int evidenceAs;            // 0: f's own result (and the f32 one beside it); 1: the f32 one in its place
+std::string ablateName;    // fut --ablate f
+std::string causalName;    // fut --causal f
+double causalSpeedup = -1; // its run's virtual speedup of f (0..1), or -1
+int ablateAs = -1;         // 0: f runs, its results kept; 1: f doesn't run, the kept results returned in order
 bool verbose, noTier, optWasm, osrWasm = true;
 u32 hotAt = 1000;  // (compile.h HOT)
 static_assert(offsetof(Obj, cid) == 4 && sizeof(Str) == 16 && sizeof(Obj) == 8 && offsetof(Class, isize) == CLS_IRUN + 4);
@@ -1088,7 +1092,8 @@ static void rt_poll() {
   if (isolateCancelled()) __atomic_store_n(&vm->poll, 0, __ATOMIC_RELAXED), ERR("@cancelled cancelled: this isolate's task was cancelled (t.cancel())");
   if (isolateStopped()) __atomic_store_n(&vm->poll, 0, __ATOMIC_RELAXED), ERR("@isolate stopped: the isolate that started this one ended with an error");
   u32 bits = __atomic_load_n(&vm->poll, __ATOMIC_RELAXED);
-  if (bits & ~(8u | 128u)) __atomic_fetch_add(&pollEpoch, 1u, __ATOMIC_RELAXED);  // code may run here (see fut.h)
+  if (bits & 256) __atomic_fetch_and(&vm->poll, ~256u, __ATOMIC_RELAXED), causalPay();  // (fut --causal: see profile.cpp)
+  if (bits & ~(8u | 128u | 256u)) __atomic_fetch_add(&pollEpoch, 1u, __ATOMIC_RELAXED);  // code may run here (see fut.h)
   if (bits & 16) isolateReloadPoint();  // a reload stops this isolate
   if (bits & 8) isolateYield();         // a pool isolate's turn is up
   if (bits & 64) isolateExitPoint();     // (wasm threads) a worker thread asked the main one to end the process

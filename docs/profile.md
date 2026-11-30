@@ -278,6 +278,40 @@ upload. One that didn't leaves its log, which `fut --replay s.log --profile out 
 instrumentation, the same run with exact counts, and its hitch records. The functions' hashes let sessions on
 different builds be compared where the functions didn't change.
 
+## What if: ablation and causal profiling
+
+Samples say where the time went; these two say what changing it would give.
+
+**Ablation**: `fut --replay s.log --profile out --ablate f game.fut` runs the replay three times: as it is, keeping
+each of f's results, and returning those results instead of running f. The `{"type":"ablation"}` record gives f's
+calls, both runs' `seconds`, the time `saved` and its `share`, both runs' median and slowest frame (`frameP50`,
+`frameMax`), and `sameEnd`: whether the run without f ended in the same state. It answers "what if f cost nothing"
+with f's real results, so the frame times are the program's own. Only a pure f can be ablated: if f does anything
+but return its result (writes a global, prints), the replay leaves the recording and fut says so. f runs in
+tier 1 in every run (its calls are counted and its results kept), and its results may be numbers, bools, nil or
+strings.
+
+**Causal profiling** (as [Coz](https://github.com/plasma-umass/coz) does): `fut --profile out --causal f
+[--speedups 0,25,50,75,100] game.fut` runs the program once for each speedup s. While f runs on one isolate, every
+other isolate pauses s times as long (at its next safepoint, frame, channel operation or end: a ticker asks every
+half millisecond while f runs). An isolate woken by another was waiting and would have waited anyway, so it owes
+nothing for that time. The run is then longer by the delay owed, and its frames per second of virtual time
+(seconds minus the delay) are the program's as if f were s faster. Each `{"type":"causal"}` record gives the
+speedup, f's calls, frames, `seconds`, `virtual`, `fps` and `gain` over the run at 0 (f hooked, nothing delayed).
+A function on the critical path gains; one an isolate runs while another waits on something slower gains nothing,
+however much time samples put in it:
+
+```
+fn heavy(n) { ... }                  // 4 ms, on a spawned isolate
+fn side(n) { ... }                   // 1 ms, on the main one
+for f in 0..30 { var t = spawn heavy(400000)  side(100000)  t.join()  frameMark() }
+```
+
+`--causal heavy`: 50% faster gives about +95% frames per second; `--causal side`: about 0. Progress is counted in
+frames (`frameMark()`, `g.frame()`), so the program must mark them. It needs isolates on threads: a single-threaded
+program (and fut.wasm) gets nothing from it that ablation doesn't give. f runs in tier 1 in every run, the 0% one
+included, so the gains compare like with like. Times vary from run to run; a gain under a few percent is noise.
+
 ## What a profile can't promise
 
 - Memory: collection is conservative (it scans stacks for anything that looks like a pointer), so what is retained,

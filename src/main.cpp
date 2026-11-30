@@ -860,6 +860,90 @@ static int evidenceRuns(const std::string& out, const std::vector<std::string>& 
   if (!(std::ofstream(out) << o)) return fprintf(stderr, "fut: cannot write %s\n", out.c_str()), 2;
   return 0;
 }
+// fut --replay log --profile out --ablate f file.fut: two runs of the replay, one keeping f's results and one returning
+// them in place of running f; out gets the first's report, then {"type":"ablation"}: what f's work cost, as wall time
+// and frames, and whether the second run ended in the same state (f is pure: nothing but its result matters)
+static std::string ablateFile;  // --ablate-file: where the first run keeps f's results for the second
+static int ablateRuns(const std::string& out, const std::vector<std::string>& rest) {
+  // reports[0]: the program as it is; then a run keeping f's results (f in tier 1, so not timed); reports[1]: returning them
+  std::string reports[2], keeping, kept = out + ".kept";
+  for (int k = -1; k < 2; k++) {
+    std::vector<std::string> a = {"--pass", "wall"};
+    if (k >= 0) a.insert(a.end(), {"--ablate", ablateName, "--ablate-as", std::to_string(k), "--ablate-file", kept});
+    a.insert(a.end(), rest.begin(), rest.end());
+    int st = profileChild(a, out, k >= 0, k == 0 ? keeping : reports[k < 0 ? 0 : 1], "fut --ablate");
+    if (st && k == 1)
+      return unlink(kept.c_str()), fprintf(stderr, "fut --ablate: the run returning %s's results failed: if it left the recording, %s does more than return its result (it isn't pure), and can't be ablated\n", ablateName.c_str(), ablateName.c_str()), st;
+    if (st) return unlink(kept.c_str()), fprintf(stderr, "fut --ablate: the run %s failed\n", k < 0 ? "as it is" : "keeping f's results"), st;
+  }
+  unlink(kept.c_str());
+  reports[0] += keeping.substr(keeping.find("{\"type\":\"ablated\""));  // (its calls)
+  double secs[2] = {}, p50[2] = {}, mx[2] = {};
+  std::string end[2];
+  uint64_t calls = 0;
+  for (int k = 0; k < 2; k++) {
+    std::istringstream in(reports[k]);
+    for (std::string l; std::getline(in, l);) {
+      Flat f = flatJson(l);
+      std::string t = field(f, "type");
+      if (t == "\"profile\"") secs[k] = atof(field(f, "seconds").c_str()), end[k] = field(f, "state");
+      else if (t == "\"frames\"") {
+        Flat ms = flatJson(field(f, "ms"));
+        p50[k] = atof(field(ms, "p50").c_str()), mx[k] = atof(field(ms, "max").c_str());
+      }
+      else if (t == "\"ablated\"" && !k && !calls) calls = strtoull(field(f, "calls").c_str(), nullptr, 10);
+    }
+  }
+  char b[512];
+  snprintf(b, sizeof b, "{\"type\":\"ablation\",\"name\":\"%s\",\"calls\":%llu,\"seconds\":[%.6f,%.6f],\"saved\":%.6f,\"share\":%.4f,\"frameP50\":[%.3f,%.3f],\"frameMax\":[%.3f,%.3f],\"sameEnd\":%s}\n",
+           ablateName.c_str(), (unsigned long long)calls, secs[0], secs[1], secs[0] - secs[1], secs[0] > 0 ? (secs[0] - secs[1]) / secs[0] : 0, p50[0], p50[1], mx[0], mx[1],
+           end[0] == end[1] ? "true" : "false");
+  if (!(std::ofstream(out) << reports[0] + b)) return fprintf(stderr, "fut: cannot write %s\n", out.c_str()), 2;
+  return 0;
+}
+// fut --profile out --causal f [--speedups 0,25,50,75,100] file.fut: a run for each speedup s, f's calls each making
+// every other isolate wait s% of the call's time (Coz's virtual speedup); out gets the first run's report, then a
+// {"type":"causal"} record for each: its frames per second of virtual time, and the gain over s = 0
+static std::string causalSpeedups = "0,25,50,75,100";
+static int causalRuns(const std::string& out, const std::vector<std::string>& rest) {
+  std::vector<double> ss;
+  for (size_t i = 0; i < causalSpeedups.size();) {
+    size_t j = causalSpeedups.find(',', i);
+    if (j == std::string::npos) j = causalSpeedups.size();
+    double s = atof(causalSpeedups.substr(i, j - i).c_str());
+    if (s < 0 || s > 100) return fputs("fut --speedups: each is a percent, 0 to 100\n", stderr), 2;
+    ss.push_back(s / 100), i = j + 1;
+  }
+  if (ss.empty() || ss[0] != 0) ss.insert(ss.begin(), 0);  // (the baseline: f timed, nothing delayed)
+  std::string first, recs;
+  double fps0 = 0;
+  for (double s : ss) {
+    std::vector<std::string> a = {"--pass", "wall", "--causal", causalName, "--causal-as", std::to_string(s)};
+    a.insert(a.end(), rest.begin(), rest.end());
+    std::string text;
+    if (int st = profileChild(a, out, true, text, "fut --causal")) return fprintf(stderr, "fut --causal: the run at %g%% failed\n", s * 100), st;
+    double secs = 0, owed = 0;
+    uint64_t frames = 0, calls = 0;
+    std::istringstream in(text);
+    for (std::string l; std::getline(in, l);) {
+      Flat f = flatJson(l);
+      std::string t = field(f, "type");
+      if (t == "\"profile\"") secs = atof(field(f, "seconds").c_str());
+      else if (t == "\"frames\"") frames = strtoull(field(f, "n").c_str(), nullptr, 10);
+      else if (t == "\"causal\"") owed = atof(field(f, "owed").c_str()), calls = strtoull(field(f, "calls").c_str(), nullptr, 10);
+    }
+    if (first.empty()) first = text.substr(0, text.find("{\"type\":\"causal\""));
+    if (!frames) return fputs("fut --causal: the program marked no frames (frameMark, or g.frame()): progress is counted in frames\n", stderr), 2;
+    double virt = secs - owed, fps = virt > 0 ? frames / virt : 0;
+    if (s == 0) fps0 = fps;
+    char b[400];
+    snprintf(b, sizeof b, "{\"type\":\"causal\",\"name\":\"%s\",\"speedup\":%g,\"calls\":%llu,\"frames\":%llu,\"seconds\":%.6f,\"virtual\":%.6f,\"fps\":%.3f,\"gain\":%.4f}\n",
+             causalName.c_str(), s * 100, (unsigned long long)calls, (unsigned long long)frames, secs, virt, fps, fps0 > 0 ? fps / fps0 - 1 : 0);
+    recs += b;
+  }
+  if (!(std::ofstream(out) << first + recs)) return fprintf(stderr, "fut: cannot write %s\n", out.c_str()), 2;
+  return 0;
+}
 static int profilePasses(const std::vector<std::string>& passes, int repeat, const std::string& out, const std::vector<std::string>& rest) {
   char exe[PATH_MAX];
   uint32_t n = sizeof exe;
@@ -931,7 +1015,7 @@ int main(int argc, char** argv) {
   std::vector<std::string> profilePassList, passArgs;  // --passes; and the arguments each pass gets besides
   bool record = false;
   static double keepIfSlower = 0;  // a player's session: its log and profile kept only if a frame took this many ms
-  const char* usage = "usage: fut [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log | --profile out [--pass counts|samples|wall | --time f,g] [--passes p,q --repeat n]] [--warm run.prof] [--keep-if-slower ms] [file.fut]   (no file: REPL)\n"
+  const char* usage = "usage: fut [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log | --profile out [--pass counts|samples|wall | --time f,g] [--passes p,q --repeat n]] [--warm run.prof] [--keep-if-slower ms] [--ablate f] [--causal f [--speedups 0,25,..]] [file.fut]   (no file: REPL)\n"
                       "       fut --save-patch out file.fut   (the program compiled: this binary runs it with fut --patch out)\n"
                       "       fut bundle [-o App.app] file.fut   (a macOS app that runs it without its sources)\n"
                       "       fut --publish dir file.fut   (a patch in dir each time it changes: fut-run dir follows them)\n"
@@ -990,6 +1074,12 @@ int main(int argc, char** argv) {
       else if (p == "time") profilePassWanted = PASS_TIME;
       else return fprintf(stderr, "fut: --pass counts, samples, wall or time, not %s\n", p.c_str()), 2;
     } else if (a == "--evidence" && i + 1 < argc && !testMode) evidenceName = argv[++i];
+    else if (a == "--ablate" && i + 1 < argc && !testMode) ablateName = argv[++i];
+    else if (a == "--causal" && i + 1 < argc && !testMode) causalName = argv[++i];
+    else if (a == "--causal-as" && i + 1 < argc && !testMode) causalSpeedup = atof(argv[++i]);
+    else if (a == "--speedups" && i + 1 < argc && !testMode) causalSpeedups = argv[++i];
+    else if (a == "--ablate-as" && i + 1 < argc && !testMode) ablateAs = atoi(argv[++i]);
+    else if (a == "--ablate-file" && i + 1 < argc && !testMode) ablateFile = argv[++i];
     else if (a == "--evidence-as" && i + 1 < argc && !testMode) evidenceAs = atoi(argv[++i]), evidenceChild = noTier = true;  // (every call of f checked: tier 2 would inline it)
     else if (a == "--time" && i + 1 < argc && !testMode) {  // --pass time: these functions
       profileTime(profileTimeNames = argv[++i]), profilePassWanted = PASS_TIME;
@@ -1011,6 +1101,32 @@ int main(int argc, char** argv) {
     }
   }
   if (testMode && !isolateSeed) isolateSeed = 1;
+  if (!ablateName.empty() && ablateAs < 0) {  // two runs, f's results kept and returned (ablateRuns)
+    if (profilePath.empty() || replayLog.empty() || record)
+      return fputs("fut: --ablate f runs the program twice: give --profile out and --replay log (only a replay does the same work again)\n", stderr), 2;
+    std::vector<std::string> rest;
+    for (int i = 1; i < argc; i++) {
+      std::string a = argv[i];
+      if ((a == "--profile" || a == "--pass" || a == "--ablate") && i + 1 < argc) i++;
+      else rest.push_back(a);
+    }
+    return ablateRuns(profilePath, rest);
+  }
+  if (!causalName.empty() && causalSpeedup < 0) {  // a run for each speedup (causalRuns)
+    if (profilePath.empty() || record) return fputs("fut: --causal f runs the program once for each speedup: give --profile out\n", stderr), 2;
+    std::vector<std::string> rest;
+    for (int i = 1; i < argc; i++) {
+      std::string a = argv[i];
+      if ((a == "--profile" || a == "--pass" || a == "--causal" || a == "--speedups") && i + 1 < argc) i++;
+      else rest.push_back(a);
+    }
+    return causalRuns(profilePath, rest);
+  }
+  if (ablateAs >= 0) {  // a run of ablateRuns': keep f's results, or return them
+    static std::string kept = ablateFile;
+    if (ablateAs == 0) atexit([] { std::ofstream(kept) << ablateDump(); });
+    else if (std::string s; !readFile(kept, s) || !ablateLoad(s)) return fprintf(stderr, "fut --ablate: can't read %s's kept results\n", ablateName.c_str()), 2;
+  }
   if (!evidenceName.empty() && !evidenceChild) {  // two runs, f's results and f32's (evidenceRuns)
     if (profilePath.empty() || replayLog.empty() || record)
       return fputs("fut: --evidence f runs the program twice: give --profile out and --replay log (only a replay does the same work again)\n", stderr), 2;

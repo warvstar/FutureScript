@@ -682,6 +682,20 @@ extern bool gpuFitWanted;  // fut map --gpu
 // gpu_eval.cpp), its result beside f's; evidenceAs 1: the f32 result in place of f's (a run to see where the state parts)
 extern std::string evidenceName;
 extern int evidenceAs;
+// fut --replay log --profile out --ablate f: f's body begins `if ablate@in() { return ablate@keep(f(args)) }` (ablateAs
+// 0: each result kept) or `if ablate@in() { return ablate@next() }` (1: f doesn't run, the kept results come back in
+// order): two runs of the replay, the time f's work costs the second doesn't (profile.cpp)
+extern std::string ablateName;
+extern int ablateAs;
+// fut --profile out --causal f: f's body begins `if causal@in() { return causal@out(f(args)) }`, timing each call; with
+// causalSpeedup s, every other thread is held up s times as long (as Coz does), so the program runs as it would if f
+// were s faster, measured at its frames (profile.cpp)
+extern std::string causalName;
+extern double causalSpeedup;
+void causalWoke();  // an isolate woken by another: it was waiting, so it owes no delay for that time
+void causalPay();   // where an isolate's work reaches others (frames, channels, its end): first, the delay it owes
+std::string ablateDump();                // the results kept (ablateAs 0), as text
+bool ablateLoad(const std::string& s);   // and back (ablateAs 1)
 void profileEvidence(double r64, double r32);  // profile.cpp: a call's two results
 int profileDiff(const std::string& a, const std::string& b, bool asJson);
 double profileSlowestFrame();  // the slowest frame's ms so far (0: none)

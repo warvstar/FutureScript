@@ -3145,9 +3145,12 @@ struct Compiler : Gen, Namespaces {
     std::string tierKey = f.lambda ? "fn@" + std::to_string((uintptr_t)stub) : nm;  // (a lambda's: each compile's its own)
     bool lamTier = f.parVar < 0 && !owner.ends_with(".inv@") && !lx.internal && *textAt == (f.arrow ? '{' : '(');  // (not a contract's)
     bool gpuRun = gpuBody && cls < 0 && !f.lambda && !f.test && !tiering && !nav && !editorCheck;
-    if ((!f.lambda || lamTier) && !f.test && !tiering && !noTier && !editorCheck && !gpuRun && profId < 0)  // (timed: stays tier 1, never inlined)
+    bool causal = causalSpeedup >= 0 && nm == causalName && cls < 0 && !f.lambda && !f.test && !tiering && !nav && !editorCheck && !gpuBody;
+    bool ablated = (ablateAs >= 0 && nm == ablateName || causal) && cls < 0 && !f.lambda && !f.test && !tiering && !nav && !editorCheck && !gpuBody;
+    if ((!f.lambda || lamTier) && !f.test && !tiering && !noTier && !editorCheck && !gpuRun && profId < 0 && !ablated)  // (timed, ablated: tier 1, never inlined)
       hotCounter(tier = tierFor(tierKey), first, homes), seedHot(tier, tierKey);
     if (gpuRun) gpuCall(nm, ptys);
+    if (ablated) ablateCall(nm, ptys, causal);
     if (!evidenceName.empty() && nm == evidenceName && cls < 0 && !f.lambda && !f.test && !tiering && !nav && !editorCheck && !gpuBody) evidenceCall(nm, ptys);
     if (!f.arrow) block();
     else scope([&] { while (!accept('}')) at(T_EOF) ? fail("@syntax expected '}'") : item(Statement, [&] { stmt(); }); });
@@ -4124,6 +4127,19 @@ struct Compiler : Gen, Namespaces {
     for (auto& [s, ty] : ptys) args += (args.empty() ? "" : ", ") + symName(s);
     std::string base = nm.substr(nm.rfind('.') + 1), sym = std::to_string(intern(nm + "@f32"));
     const std::string& src = evidenceCalls.emplace_back("if gpu@evidenceIn() { return gpu@evidence(" + sym + ", " + base + "(" + args + "), [" + args + "]) }\n");
+    Lexer outer = lx;
+    Tok c = cur, p = prev;
+    const char* pe = prevEnd;
+    lx = Lexer{src.c_str(), cur.line, true}, next();
+    stmt();
+    lx = outer, cur = c, prev = p, prevEnd = pe;
+  }
+  void ablateCall(const std::string& nm, const std::vector<std::pair<int, Ty>>& ptys, bool causal) {
+    std::string args;
+    for (auto& [s, ty] : ptys) args += (args.empty() ? "" : ", ") + symName(s);
+    std::string base = nm.substr(nm.rfind('.') + 1);
+    const std::string& src = evidenceCalls.emplace_back(causal ? "if causal@in() { return causal@out(" + base + "(" + args + ")) }\n" : ablateAs == 0 ? "if ablate@in() { return ablate@keep(" + base + "(" + args + ")) }\n"
+                                                                      : "if ablate@in() { return ablate@next() }\n");
     Lexer outer = lx;
     Tok c = cur, p = prev;
     const char* pe = prevEnd;
