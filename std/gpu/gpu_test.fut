@@ -535,64 +535,84 @@ test "f16: halves rounded at each operation, and 2 bytes each in a buffer, on th
   expect near && gouts.len() == 200 && cpu.outs[1] == 609.5 && gpuUnpack(halfOps, "Halves.ins", gpuPack(halfOps, "Halves.ins", ins))[1] == 174.125
 }
 
-// Rays: a compute fn traces a ray each through a BVH of triangles, on the GPU as gpuDispatch does on the CPU
-type Shots = {rays: storage<list<gpu.Ray>>, ts: storage<list<num>>, tris: storage<list<u32>>}
-gpu compute(64) fn shoot(c: ComputeIn, b: gpu.Bvh, s: Shots) {
+// Ray scenes: a compute fn traces a ray each through a group's rayScene (std/gpu's walk of its words, where WebGPU has
+// no ray queries), on the GPU as on the CPU
+type World = {scene: rayScene}
+type Shots = {rays: storage<list<Ray>>, ts: storage<list<num>>, ids: storage<list<u32>>, seen: storage<list<u32>>}
+gpu compute(64) fn shoot(c: ComputeIn, w: World, s: Shots) {
   if c.x >= s.ts.len() { return }
-  var h = gpu.trace(b, s.rays[c.x])
+  var r = s.rays[c.x]
+  var h = w.scene.trace(r)
   s.ts[c.x] = h.hit ? h.t : -1
-  s.tris[c.x] = h.tri
+  s.ids[c.x] = h.id * 4096 + h.tri * 2 + (h.front ? 1 : 0)
+  s.seen[c.x] = (w.scene.occluded(r, 1) ? 1 : 0) + (w.scene.occluded(r, 2) ? 2 : 0)
 }
 var rs = 12345
 fn rnd(): num { rs = (rs * 16807) % 2147483647 return rs / 2147483647 }
 
-test "rays: the nearest triangle each hits, down a BVH, on the GPU as on the CPU" {
+test "ray scenes: the nearest triangle each ray hits, and what blocks it, on the GPU as on the CPU" {
   var tris = []
   for i in 0..400 {
     var p = vec3f(rnd() * 20 - 10, rnd() * 20 - 10, rnd() * 20 - 10)
     tris.push([p, p + vec3f(rnd() * 4 - 2, rnd() * 4 - 2, rnd() * 4 - 2), p + vec3f(rnd() * 4 - 2, rnd() * 4 - 2, rnd() * 4 - 2)])
   }
-  var b = gpu.bvh(tris)
-  // every triangle in one leaf: what the BVH must find too
-  var flat = {nodes: [{lo: vec3f(-100), first: 0, hi: vec3f(100), count: 400}], tris: []}
-  for i in 0..400 { flat.tris.push({a: tris[i][0], b: tris[i][1], c: tris[i][2], id: i}) }
+  // the mesh twice: as it is (mask 1), and turned a quarter about y and moved along z (mask 2, id 9)
+  var m = mat4x4f(vec4f(0, 0, -1, 0), vec4f(0, 1, 0, 0), vec4f(1, 0, 0, 0), vec4f(0, 0, 30, 1))
+  var scene = gpuScene({meshes: [tris], instances: [{mesh: 0, mask: 1, id: 3}, {mesh: 0, transform: m, mask: 2, id: 9}]})
   var rays = []
   for i in 0..256 { rays.push({origin: vec3f(rnd(), rnd(), -15), dir: vec3f(rnd() * 0.8 - 0.4, rnd() * 0.8 - 0.4, 1), tmin: 0, tmax: 1000}) }
+  var cpu = {rays: rays, ts: f32s(256), ids: u32s(256), seen: u32s(256)}
+  gpuDispatch(shoot, {workgroups: 4, groups: {World: {scene: scene}, Shots: cpu}})
   var hits = 0
-  var same = true
-  for r in rays {
-    var a = gpu.trace(b, r)
-    var f = gpu.trace(flat, r)
-    if a.hit { hits += 1 }
-    if a.hit != f.hit || a.t != f.t || a.tri != f.tri || a.u != f.u { same = false }
-  }
-  expect same && hits > 50 && b.nodes.len() > 100
-  // a triangle's u and v, a ray along an axis, tmin and tmax, and nothing to hit
-  var one = gpu.bvh([{a: vec3f(0, 0, 0), b: vec3f(4, 0, 0), c: vec3f(0, 4, 0)}])
-  var h = gpu.trace(one, {origin: vec3f(1, 2, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 10})
-  expect h.hit && h.t == 5 && h.u == 0.25 && h.v == 0.5 && h.tri == 0
-  expect !gpu.trace(one, {origin: vec3f(1, 2, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 5}).hit
-  expect !gpu.trace(one, {origin: vec3f(1, 2, 5), dir: vec3f(0, 0, 1), tmin: 0, tmax: 10}).hit
-  expect !gpu.trace(one, {origin: vec3f(3, 3, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 10}).hit
-  expect !gpu.trace(gpu.bvh([]), {origin: vec3f(0), dir: vec3f(0, 0, 1), tmin: 0, tmax: 10}).hit
-  // the GPU's: the same triangles, t within its rounding
-  var s = {rays: rays, ts: f32s(256), tris: u32s(256)}
-  gpuDispatch(shoot, {workgroups: 4, groups: [b, s]})
+  var far = 0
+  for i in 0..256 { if cpu.ts[i] >= 0 { hits += 1 } if cpu.ids[i] >= 9 * 4096 { far += 1 } }
+  expect hits > 100 && far > 10
   var ts = g.storage(f32s(256))
   var ids = g.storage(u32s(256))
-  var k = g.compute({entry: shoot, groups: [g.bvh(b), g.group({rays: g.storage(gpuPack(shoot, "Shots.rays", rays)), ts: ts, tris: ids})]})
+  var seen = g.storage(u32s(256))
+  var k = g.compute({entry: shoot, groups: [g.group({scene: g.scene(scene)}), g.group({rays: g.storage(gpuPack(shoot, "Shots.rays", rays)), ts: ts, ids: ids, seen: seen})]})
   g.run(k, 256)
   var gt = ts.read(f32s(256))
   var gi = ids.read(u32s(256))
+  var gs = seen.read(u32s(256))
   var agree = 0
   var near = true
   for i in 0..256 {
-    if (gt[i] < 0) == (s.ts[i] < 0) && gi[i] == s.tris[i] {
+    if (gt[i] < 0) == (cpu.ts[i] < 0) && gi[i] == cpu.ids[i] && gs[i] == cpu.seen[i] {
       agree += 1
-      if math.abs(gt[i] - s.ts[i]) > 0.0001 * math.abs(s.ts[i]) { near = false }
+      if math.abs(gt[i] - cpu.ts[i]) > 0.0001 * math.abs(cpu.ts[i]) { near = false }
     }
   }
   expect agree >= 254 && near  // a ray grazing an edge may go either way
+  expect err(fn() { g.run(g.compute({entry: shoot, groups: [g.group({scene: ts}), g.group({rays: ts, ts: ts, ids: ids, seen: seen})]}), 1) }).has("a group's scene is a rayScene")
+}
+
+// and a fragment fn's: a ray down from each pixel, shaded by what it hits
+type Sky = {position: vec4f}
+gpu vertex fn skyVs(v: VertexIn): Sky {
+  var c = [vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3)]
+  return {position: vec4f(c[v.index], 0, 1)}
+}
+gpu fragment fn shadowFs(f: FragmentIn, w: World): vec4f {
+  var r: Ray = {origin: vec3f(f.coord.x / 16 - 2, f.coord.y / 16 - 2, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 100}
+  var h = w.scene.trace(r)
+  if !h.hit { return vec4f(0, 0, 0, 1) }
+  return vec4f(h.u, h.v, w.scene.occluded(r, 1) ? 1 : 0.5, 1)
+}
+
+test "ray scenes: a fragment fn traces a ray each pixel, on the GPU as gpuDraw does on the CPU" {
+  var scene = gpuScene({meshes: [[[vec3f(-1.5, -1.5, 0), vec3f(1.5, -1.5, 0), vec3f(0, 1.5, 0)]]], instances: [{mesh: 0, mask: 2}]})
+  var p = g.render({vertex: skyVs, fragment: shadowFs, groups: [g.group({scene: g.scene(scene)})]})
+  g.frame(0).draw(p, nil, 3)
+  var px = g.pixels()
+  var cpu = gpuDraw({vertex: skyVs, fragment: shadowFs, count: 3, width: 64, height: 64, groups: {World: {scene: scene}}}).colors[0].levels[0]
+  var differ = 0
+  var lit = 0
+  for i in 0..64 * 64 {
+    if px[i * 4 + 2] > 0 { lit += 1 }
+    for c in 0..4 { if math.abs(px[i * 4 + c] - cpu[i * 4 + c]) > 1 { differ += 1 } }
+  }
+  expect lit > 900 && lit < 2000 && differ <= 4 && px[(32 * 64 + 32) * 4 + 2] == 128  // (masked out: half blue)
 }
 
 // Const parameters: each set of values its own pipeline, without the resources the values rule out

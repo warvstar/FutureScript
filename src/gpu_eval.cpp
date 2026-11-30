@@ -711,6 +711,7 @@ struct Run {
       return;
     }
     if (isTextureOp(n.a)) return texture(n, out);
+    if (n.a == B_SCENE) return scene(n, out);
     if (n.a == B_ATOMIC) return atomic(n, out);
     if (isSync(n)) return sync(n, out);
     if (n.a == B_UNPACK) {
@@ -851,6 +852,20 @@ struct Run {
       }
       out[c] = acc;
     }
+  }
+
+  // ---- ray scenes: gpuScene's, its words walked as std/gpu's helpers walk them on a GPU without ray queries ----
+  void scene(const Node& n, W* out) {
+    const Node& sc = at(kid(n, 0));
+    V v = resource(sc), w = is(v, K::Map) ? field(v, "words") : v;
+    if (!is(w, K::Buf) || as<Buf>(w)->et != 'u')
+      ERR("@argument %s is a rayScene: on the CPU gpuScene's, got %s", what(sc).c_str(), typeName(v));
+    Buf* b = bufLive(w);
+    W ray[8];
+    eval(kid(n, 1), ray);
+    W mask = evalU(kid(n, 2));
+    std::string err = sceneTrace((const uint32_t*)b->p, b->n, ray, mask, n.b == 1, out);
+    if (!err.empty()) ERR("@argument %s: %s", what(sc).c_str(), err.c_str());
   }
 
   // ---- textures ----
@@ -2023,7 +2038,9 @@ V n_ones(V x) { return n_filled(x, 1); }  // an exclusive product's
 int byteSize(const Unit& u, int t) { return Run{u}.sizeB(t); }
 }  // namespace gpu
 
+void gpuSceneInit();
 void gpuEvalInit() {
+  gpuSceneInit();
   native<gpu::n_gpuCall>("gpu@call"), native<gpu::n_gpuPack>("gpuPack"), native<gpu::n_gpuUnpack>("gpuUnpack");
   native<gpu::n_gpuQuad>("gpuQuad"), native<gpu::n_gpuDraw>("gpuDraw"), native<gpu::n_gpuDispatch>("gpuDispatch");
   native<gpu::n_barrier>("workgroupBarrier"), native<gpu::n_barrier>("storageBarrier"), native<gpu::n_elect>("subgroupElect");

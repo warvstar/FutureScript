@@ -734,6 +734,8 @@ struct Compiler : Gen, Namespaces {
         if (accept(',')) next();
         closeAngle();
         ty.code = TY_LIST;
+      } else if (!ty.code && symName(prev.sym) == "rayScene" && !findGlobal(prev.sym)) {
+        ty.code = TY_MAP;  // rayScene: a gpu group's scene of triangles, on the CPU gpuScene's
       } else if (!ty.code && (symName(prev.sym) == "texture2d" || symName(prev.sym) == "sampler") && !findGlobal(prev.sym)) {
         // texture2d, sampler (texture2d<unfilterable>, sampler<nonfiltering>): a gpu group's texture and sampler, on the
         // CPU an image (gpu.image's map) and a sampler's map

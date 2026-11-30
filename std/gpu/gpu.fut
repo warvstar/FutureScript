@@ -60,7 +60,6 @@ extern gpu fn fg_sampler(long, str): long
 extern gpu fn fg_features(long): str
 extern gpu fn fg_immediates(long, ptr, long)
 extern gpu fn fg_table(long, int, str): long
-import "std/math" as math
 
 fn check(h, what) {
   if h == 0 || h == -1 { throw "{what}: {fg_error()}" }
@@ -308,6 +307,20 @@ pub class Uniform : Buffer {
 
 // A group of resources: buffers by name, as a gpu fn's group type has them (uniform<T>: a uniform buffer, storage<T>: a
 // storage one). Its bind groups are made as pipelines need them, one for each layout; it keeps the buffers it was given.
+// a scene of triangles on the GPU (g.scene(s)), for a group's rayScene: gpuScene's s, its words in a storage buffer that
+// the gpu fns' trace() and occluded() walk (std/gpu's helpers, sceneWgsl's)
+pub class Scene {
+  var g
+  var buf
+  var cpu  // gpuScene's, which the CPU traces (a replay's)
+  fn init(g, s: map) {
+    if typeOf(s) != "map" || s.words == nil { throw "gpu scene: a scene is gpuScene's (\{words, ...}), got {typeOf(s)}" }
+    self.g = g
+    self.cpu = s
+    self.buf = Buffer(g, s.words, 9)
+  }
+  fn free() { self.buf.free() }
+}
 pub class Group {
   var g
   var res
@@ -327,14 +340,18 @@ pub class Group {
         if !self.res.has(n) { throw "gpu: a group for {l.name} needs {l.names.join(", ")}, and this has no {n}" }
         var r = self.res[n]
         var t = l.types[i]
-        if t.slice(0, 7) == "texture" {
+        var h = 0
+        if t == "ray-scene" {
+          if !isa(r, Scene) { throw "gpu: a group's {n} is a rayScene (g.scene(gpuScene(...))), got {typeOf(r)}" }
+          h = r.buf.h
+        } else if t.slice(0, 7) == "texture" {
           if !isa(r, Texture) { throw "gpu: a group's {n} is a texture (g.texture), got {typeOf(r)}" }
           if t == "texture-float" && r.format.has("32float") { throw "gpu: a group's {n} is a texture2d, which filters, and a {r.format} texture can't: texture2d<unfilterable>" }
         } else if t.slice(0, 7) == "sampler" {
           if !isa(r, Sampler) { throw "gpu: a group's {n} is a sampler (g.sampler), got {typeOf(r)}" }
           if t == "sampler-nonfiltering" && r.filtering { throw "gpu: a group's {n} is a sampler<nonfiltering>, and this one has a linear filter" }
         } else if !isa(r, Buffer) && !isa(r, Uniform) { throw "gpu: a group's {n} is a gpu buffer (g.uniform, g.storage), got {typeOf(r)}" }
-        hs += (hs == "" ? "" : " ") + "{r.h}"
+        hs += (hs == "" ? "" : " ") + "{t == "ray-scene" ? h : r.h}"
       }
       if self.res.len() != l.names.len() + (l.table == nil ? 0 : 1) {
         for n in self.res {
@@ -564,10 +581,8 @@ pub class Gpu {
     if !self.shaders.has(wgsl) { self.shaders[wgsl] = check(fg_shader(self.h, wgsl), "gpu shader") }
     return self.shaders[wgsl]
   }
-  // a Bvh group on the GPU, for gpu fns that trace rays (gpu.trace): b is gpu.bvh(tris)'s
-  fn bvh(b: map): Group {
-    return self.group({nodes: self.storage(gpuPack(trace, "Bvh.nodes", b.nodes)), tris: self.storage(gpuPack(trace, "Bvh.tris", b.tris))})
-  }
+  // a scene of triangles on the GPU, for a group's rayScene (g.group({scene: g.scene(s)})): s is gpuScene's
+  fn scene(s: map): Scene { return Scene(self, s) }
   // a vertex buffer: layout.pack(items, false), or numbers of your own
   fn vertices(data: f32s | u32s | i32s | u8s): Buffer { return Buffer(self, data, 1) }
   // a storage buffer, which a draw can also read as vertices: layout.pack(items, true), or numbers of your own
@@ -587,14 +602,16 @@ pub class Gpu {
     for gr in groups {
       var types = ""
       var names = []
+      var kinds = []
       var table = nil  // (a table takes no binding of its group: tableFor's)
       for r in gr.resources {
         if r.type.slice(0, 6) == "table-" { table = r.name continue }
-        types += (types == "" ? "" : " ") + r.type
+        types += (types == "" ? "" : " ") + (r.type == "ray-scene" ? "read-only-storage" : r.type)  // (its words, sceneWgsl's)
+        kinds.push(r.type)
         names.push(r.name)
       }
       if !self.layouts.has(types) { self.layouts[types] = check(fg_layout(self.h, types), "gpu layout of {gr.name}") }
-      p.layouts.push({name: gr.name, names: names, types: types.split(" "), h: self.layouts[types], table: table})
+      p.layouts.push({name: gr.name, names: names, types: kinds, h: self.layouts[types], table: table})
       hs += (hs == "" ? "" : " ") + "{self.layouts[types]}"
     }
     return hs
@@ -628,7 +645,7 @@ pub class Gpu {
       layouts = self.layoutsOf(p, info.groups)
       p.groups = o.groups
       var tb = tableOf(self, p, info.groups, [info], src, false)
-      src = tb[0]
+      src = scenesOf(tb[0], info.groups)
       layouts += tb[1]
       var im = immediatesOf(self, p, [info], info.groups.len() + (p.table == nil ? 0 : 1), src, o.entry)
       src = im[0]
@@ -679,7 +696,7 @@ pub class Gpu {
       layouts = self.layoutsOf(p, both.groups)
       p.groups = o.groups
       var tb = tableOf(self, p, both.groups, [v, f], src, true)
-      src = tb[0]
+      src = scenesOf(tb[0], both.groups)
       layouts += tb[1]
       if p.table != nil && p.table.native { before = TABLES + (o.shader || "") }
       var im = immediatesOf(self, p, [v, f], both.groups.len() + (p.table == nil || p.table.native ? 0 : 1), src, nil)
@@ -915,6 +932,21 @@ fn immediatesOf(g, p: Pipeline, infos: list, ngroups: num, src: str, f): list {
   var k = src.find(decl)
   return [src.slice(0, k) + "@group({ngroups}) @binding(0) var<uniform> fut_immediate: " + src.slice(k + decl.len(), src.len()), " u{p.immSize}", at]
 }
+// The helpers of a pipeline's rayScenes (wgsl's groups' resources of type ray-scene), whose methods its fns call as
+// fut_scene_trace__<id>(ray, mask) and fut_scene_occluded__<id>(ray, mask): each its scene's words in a storage buffer at
+// its binding, walked as the CPU walks them (gpuSceneWgsl). Where WebGPU has ray queries, an acceleration structure there
+// and a ray query in each helper will take their place, the scene's methods and a gpu fn's WGSL as they are.
+fn scenesOf(src: str, groups: list): str {
+  for gi in 0..groups.len() {
+    var at = 0
+    for r in groups[gi].resources {
+      if r.type.slice(0, 6) == "table-" { continue }
+      if r.type == "ray-scene" { src += gpuSceneWgsl("{groups[gi].name}_{r.name}", gi, at) }
+      at += 1
+    }
+  }
+  return src
+}
 // A pipeline's table of textures (wgsl's groups' resource of type table-*), whose texture methods its fns call as
 // fut_table_<method>(index, ...): [its WGSL with those helpers, its layouts' "r" (the device's resource table, a render
 // pipeline's where it has them) or " <the layout of a group of its textures>" (after its groups)]
@@ -992,154 +1024,3 @@ pub fn open(opts): Gpu {
   return opened[key]
 }
 
-// ---- rays: triangles in a BVH (a hierarchy of boxes), traced by a gpu fn on the GPU and the CPU alike ----
-// gpu.bvh(tris) builds it on the CPU: {nodes, tris}, the values of a Bvh group, which is the group itself on the CPU;
-// g.bvh(b) puts it on the GPU. A gpu fn taking a Bvh calls gpu.trace(b, ray) for the nearest triangle its ray hits.
-//
-//   gpu compute(64) fn shoot(c: ComputeIn, b: gpu.Bvh, o: Out) { o.t[c.x] = gpu.trace(b, o.rays[c.x]).t }
-//   var b = gpu.bvh([[vec3f(0, 0, 0), vec3f(1, 0, 0), vec3f(0, 1, 0)], ...])
-//   var k = g.compute({entry: shoot, groups: [g.bvh(b), out]})
-pub type Ray = {origin: vec3f, dir: vec3f, tmin: num, tmax: num}  // the points origin + t * dir, tmin < t < tmax (0 <= tmin)
-// what a ray hits first: hit, how far along it (t), the triangle (its index in bvh()'s list), and where on it: u of the
-// way to its second corner and v to its third
-pub type RayHit = {hit: bool, t: num, u: num, v: num, tri: u32}
-// a box, lo to hi, of a leaf's count triangles from first, or (count 0) of its two children, nodes first and first + 1
-pub type BvhNode = {lo: vec3f, first: u32, hi: vec3f, count: u32}
-pub type BvhTri = {a: vec3f, b: vec3f, c: vec3f, id: u32}  // id: its index in bvh()'s list
-pub type Bvh = {nodes: storage<list<BvhNode>>, tris: storage<list<BvhTri>>}
-
-// where a ray from o (inv: 1 / its direction) enters a box, if it does between near and far; else -1
-gpu fn rayBox(lo: vec3f, hi: vec3f, o: vec3f, inv: vec3f, near: num, far: num): num {
-  var a = (lo - o) * inv
-  var b = (hi - o) * inv
-  var n = math.min(a, b)
-  var f = math.max(a, b)
-  var t0 = math.max(math.max(n.x, n.y), math.max(n.z, near))
-  var t1 = math.min(math.min(f.x, f.y), math.min(f.z, far))
-  return t0 <= t1 ? t0 : -1
-}
-// where a ray from o along d meets a triangle: (t, u, v), t -1 if it doesn't (Moller and Trumbore's way)
-gpu fn rayTri(tr: BvhTri, o: vec3f, d: vec3f): vec3f {
-  var e1 = tr.b - tr.a
-  var e2 = tr.c - tr.a
-  var p = d.cross(e2)
-  var det = e1.dot(p)
-  if math.abs(det) < 0.000000000001 { return vec3f(-1, 0, 0) }
-  var inv = 1 / det
-  var s = o - tr.a
-  var u = s.dot(p) * inv
-  if u < 0 || u > 1 { return vec3f(-1, 0, 0) }
-  var q = s.cross(e1)
-  var v = d.dot(q) * inv
-  if v < 0 || u + v > 1 { return vec3f(-1, 0, 0) }
-  return vec3f(e2.dot(q) * inv, u, v)
-}
-// The nearest triangle of b that r hits (between its tmin and tmax): down the boxes it enters, nearer first. A GPU's
-// arithmetic may round a step differently (a fused multiply and add), so a ray grazing an edge may hit on one and miss
-// on the other, and t may differ in its last bits.
-pub gpu fn trace(b: Bvh, r: Ray): RayHit {
-  var hit = false
-  var bt = r.tmax
-  var bu: num = 0
-  var bv: num = 0
-  var tri: u32 = 0
-  var d = r.dir  // (no direction's part 0, whose inverse a GPU may not keep infinite)
-  if math.abs(d.x) < 0.00000000000000000001 { d.x = d.x < 0 ? -0.00000000000000000001 : 0.00000000000000000001 }
-  if math.abs(d.y) < 0.00000000000000000001 { d.y = d.y < 0 ? -0.00000000000000000001 : 0.00000000000000000001 }
-  if math.abs(d.z) < 0.00000000000000000001 { d.z = d.z < 0 ? -0.00000000000000000001 : 0.00000000000000000001 }
-  var inv = vec3f(1 / d.x, 1 / d.y, 1 / d.z)
-  var stack = u32s(64)
-  var top: i32 = 0
-  if b.nodes.len() > 0 { top = 1 }
-  while top > 0 {
-    top = top - 1
-    var n = b.nodes[stack[top]]
-    if rayBox(n.lo, n.hi, r.origin, inv, r.tmin, bt) < 0 { continue }
-    if n.count > 0 {
-      var i: u32 = 0
-      while i < n.count {
-        var tr = b.tris[n.first + i]
-        var h = rayTri(tr, r.origin, r.dir)
-        if h.x > r.tmin && h.x < bt { hit = true; bt = h.x; bu = h.y; bv = h.z; tri = tr.id }
-        i = i + 1
-      }
-      continue
-    }
-    var l = b.nodes[n.first]
-    var rn = b.nodes[n.first + 1]
-    var tl = rayBox(l.lo, l.hi, r.origin, inv, r.tmin, bt)
-    var tright = rayBox(rn.lo, rn.hi, r.origin, inv, r.tmin, bt)
-    if tl >= 0 && tright >= 0 {  // both: the farther first, so the nearer comes off the stack next
-      var nearer = tl <= tright ? n.first : n.first + 1
-      stack[top] = nearer == n.first ? n.first + 1 : n.first
-      stack[top + 1] = nearer
-      top = top + 2
-    } else if tl >= 0 {
-      stack[top] = n.first
-      top = top + 1
-    } else if tright >= 0 {
-      stack[top] = n.first + 1
-      top = top + 1
-    }
-  }
-  return {hit: hit, t: bt, u: bu, v: bv, tri: tri}
-}
-
-// The BVH of triangles (each [a, b, c] or {a, b, c} of vec3fs), for gpu.trace: {nodes, tris}, a Bvh group's values. A
-// node of more than 4 triangles splits them at the middle of its centers' longest side (40 deep at most, which
-// trace's stack holds).
-pub fn bvh(tris: list): map {
-  var items = []
-  for i in 0..tris.len() {
-    var t = tris[i]
-    var list = typeOf(t) == "list"
-    var a = list ? t[0] : t.a
-    var b = list ? t[1] : t.b
-    var c = list ? t[2] : t.c
-    items.push({tri: {a: a, b: b, c: c, id: i}, mid: [(a.x + b.x + c.x) / 3, (a.y + b.y + c.y) / 3, (a.z + b.z + c.z) / 3]})
-  }
-  var out = {nodes: [nil], tris: []}
-  if items.len() == 0 {  // nothing to hit: a leaf of one triangle of no area, which no ray hits
-    out.nodes[0] = {lo: vec3f(0), first: 0, hi: vec3f(0), count: 1}
-    out.tris.push({a: vec3f(0), b: vec3f(0), c: vec3f(0), id: 0})
-    return out
-  }
-  bvhNode(items, out, 0, 0)
-  return out
-}
-fn bvhNode(items: list, out: map, at: num, depth: num) {
-  var lo = [1e30, 1e30, 1e30]
-  var hi = [-1e30, -1e30, -1e30]
-  var clo = [1e30, 1e30, 1e30]
-  var chi = [-1e30, -1e30, -1e30]
-  for it in items {
-    for p in [it.tri.a, it.tri.b, it.tri.c] {
-      for k in 0..3 { lo[k] = math.min(lo[k], p[k]) hi[k] = math.max(hi[k], p[k]) }
-    }
-    for k in 0..3 { clo[k] = math.min(clo[k], it.mid[k]) chi[k] = math.max(chi[k], it.mid[k]) }
-  }
-  var boxLo = vec3f(lo[0], lo[1], lo[2])
-  var boxHi = vec3f(hi[0], hi[1], hi[2])
-  if items.len() <= 4 || depth >= 40 {
-    out.nodes[at] = {lo: boxLo, first: out.tris.len(), hi: boxHi, count: items.len()}
-    for it in items { out.tris.push(it.tri) }
-    return
-  }
-  var axis = 0
-  for k in 1..3 { if chi[k] - clo[k] > chi[axis] - clo[axis] { axis = k } }
-  var split = (clo[axis] + chi[axis]) / 2
-  var left = []
-  var right = []
-  for it in items { if it.mid[axis] < split { left.push(it) } else { right.push(it) } }
-  if left.len() == 0 || right.len() == 0 {  // their centers all at one point: halves
-    var half = (items.len() - items.len() % 2) / 2
-    left = items.slice(0, half)
-    right = items.slice(half, items.len())
-  }
-  var first = out.nodes.len()
-  out.nodes.push(nil)
-  out.nodes.push(nil)
-  out.nodes[at] = {lo: boxLo, first: first, hi: boxHi, count: 0}
-  bvhNode(left, out, first, depth + 1)
-  bvhNode(right, out, first + 1, depth + 1)
-}

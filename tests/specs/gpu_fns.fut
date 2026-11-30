@@ -951,3 +951,84 @@ test "gpuDraw: each pixel of a quad once; depth, blending and what it says is wr
   expect err(fn() { gpuDraw({vertex: spotVs, fragment: countFs, count: 3, groups: [{hits: hits}]}) }).has("width and height are the picture's size")
   expect err(fn() { gpuDraw({vertex: spotVs, fragment: countFs, count: 3, width: 2, height: 2, targets: ["depth32float"], groups: [{hits: hits}]}) }).has("a target's format is rgba8unorm")
 }
+
+// Ray scenes: gpuScene's triangles, meshes placed by instances, traced by a group's rayScene's methods
+type World = {scene: rayScene}
+gpu fn shoot(w: World, r: Ray): RayHit { return w.scene.trace(r) }
+gpu fn shootMasked(w: World, r: Ray, m: u32): RayHit { return w.scene.trace(r, m) }
+gpu fn blocked(w: World, r: Ray, m: u32): bool { return w.scene.occluded(r, m) }
+var sceneSeed = 12345
+fn sceneRnd(): num { sceneSeed = (sceneSeed * 16807) % 2147483647 return sceneSeed / 2147483647 }
+// the nearest of every triangle, in doubles: what the scene's walk must find
+fn nearest(tris: list, r: map): map {
+  var best = {hit: false, t: r.tmax, tri: 0}
+  for i in 0..tris.len() {
+    var a = tris[i][0]
+    var e1 = tris[i][1] - a
+    var e2 = tris[i][2] - a
+    var p = r.dir.cross(e2)
+    var det = e1.dot(p)
+    if math.abs(det) < 0.000000000001 { continue }
+    var s = r.origin - a
+    var u = s.dot(p) / det
+    var q = s.cross(e1)
+    var v = r.dir.dot(q) / det
+    var t = e2.dot(q) / det
+    if u >= 0 && v >= 0 && u + v <= 1 && t > r.tmin && t < best.t { best = {hit: true, t: t, tri: i} }
+  }
+  return best
+}
+
+test "ray scenes: the nearest triangle a ray hits, a mesh's placed by its instance, as every triangle tried finds" {
+  var tris = []
+  for i in 0..400 {
+    var p = vec3f(sceneRnd() * 20 - 10, sceneRnd() * 20 - 10, sceneRnd() * 20 - 10)
+    tris.push([p, p + vec3f(sceneRnd() * 4 - 2, sceneRnd() * 4 - 2, sceneRnd() * 4 - 2), p + vec3f(sceneRnd() * 4 - 2, sceneRnd() * 4 - 2, sceneRnd() * 4 - 2)])
+  }
+  var s = gpuScene(tris)
+  expect s.meshes == 1 && s.instances == 1 && s.triangles == 400 && s.nodes > 100
+  var w = {scene: s}
+  var hits = 0
+  var same = true
+  for i in 0..300 {
+    var r = {origin: vec3f(sceneRnd(), sceneRnd(), -15), dir: vec3f(sceneRnd() * 0.8 - 0.4, sceneRnd() * 0.8 - 0.4, 1), tmin: 0, tmax: 1000}
+    var h = shoot(w, r)
+    var b = nearest(tris, r)
+    if h.hit { hits += 1 }
+    if h.hit != b.hit || h.tri != b.tri || math.abs(h.t - b.t) > 0.0001 * b.t { same = false }
+  }
+  expect same && hits > 60
+  // a triangle's u and v, its front (its corners counter-clockwise, seen from the ray), tmin and tmax, nothing to hit
+  var one = {scene: gpuScene([{a: vec3f(0, 0, 0), b: vec3f(4, 0, 0), c: vec3f(0, 4, 0)}])}
+  var h = shoot(one, {origin: vec3f(1, 2, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 10})
+  expect h.hit && h.t == 5 && h.u == 0.25 && h.v == 0.5 && h.front && h.tri == 0 && h.instance == 0
+  expect !shoot(one, {origin: vec3f(1, 2, -5), dir: vec3f(0, 0, 1), tmin: 0, tmax: 10}).front
+  expect !shoot(one, {origin: vec3f(1, 2, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 5}).hit
+  expect !shoot(one, {origin: vec3f(1, 2, 5), dir: vec3f(0, 0, -1), tmin: 6, tmax: 10}).hit
+  expect !shoot(one, {origin: vec3f(3, 3, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 10}).hit
+  expect shoot({scene: gpuScene([])}, {origin: vec3f(0), dir: vec3f(0, 0, 1), tmin: 0, tmax: 10}) == {hit: false, t: 10, u: 0, v: 0, front: false, instance: 0, id: 0, tri: 0}
+  // instances: a mesh twice, the second twice the size 100 along x; masks pick which a ray sees, and a hit gives its id
+  var square = [[vec3f(0, 0, 0), vec3f(1, 0, 0), vec3f(1, 1, 0)], [vec3f(0, 0, 0), vec3f(1, 1, 0), vec3f(0, 1, 0)]]
+  var m = mat4x4f(vec4f(2, 0, 0, 0), vec4f(0, 2, 0, 0), vec4f(0, 0, 2, 0), vec4f(100, 0, 0, 1))
+  var two = {scene: gpuScene({meshes: [square], instances: [{mesh: 0, mask: 1}, {mesh: 0, transform: m, mask: 2, id: 77}]})}
+  var far = {origin: vec3f(101.5, 0.5, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 100}
+  var hf = shoot(two, far)
+  expect hf.hit && hf.instance == 1 && hf.id == 77 && hf.tri == 0 && hf.t == 5 && hf.u == 0.5 && hf.v == 0.25
+  expect !shootMasked(two, far, 1).hit && shootMasked(two, far, 3).hit
+  var near = {origin: vec3f(0.25, 0.5, 5), dir: vec3f(0, 0, -1), tmin: 0, tmax: 100}
+  var hn = shoot(two, near)
+  expect hn.instance == 0 && hn.id == 0 && hn.tri == 1
+  expect blocked(two, near, 1) && !blocked(two, near, 2) && !blocked(two, far, 1) && blocked(two, far, 2)
+  // a mesh of positions and indices; each mesh once when instances are left out
+  var quad = {positions: f32s([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]), indices: u32s([0, 1, 2, 0, 2, 3])}
+  var both = {scene: gpuScene({meshes: [quad, square]})}
+  var hq = shoot(both, {origin: vec3f(0.25, 0.75, 1), dir: vec3f(0, 0, -1), tmin: 0, tmax: 9})
+  expect hq.hit && hq.tri == 1 && both.scene.instances == 2
+  expect err(fn() { gpuScene({meshes: [square], instances: [{mesh: 1}]}) }).has("an instance's mesh is an index of meshes")
+  expect err(fn() { gpuScene({meshes: [square], instances: [{mesh: 0, mask: 256}]}) }).has("mask is 0..255")
+  expect err(fn() { gpuScene([[vec3f(0), vec3f(1)]]) }).has("a triangle is [a, b, c] or \{a, b, c}")
+  expect err(fn() { shoot({scene: {words: u32s(8)}}, near) }).has("aren't a scene's")
+  expect wgsl(shoot).wgsl.has("return fut_scene_trace__World_scene(l_r, 255u);") && wgsl(shoot).groups[0].resources[0].type == "ray-scene"
+  expect compileErr("type W = \{s: rayScene}\ngpu fn f(w: W): num \{ var x = w.s\n return 0 }").has("s is a rayScene")
+  expect compileErr("type W = \{s: rayScene}\ngpu fn f(w: W, r: Ray): bool \{ return w.s.hits(r) }").has("a rayScene's methods are trace(ray)")
+}
