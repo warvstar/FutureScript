@@ -451,8 +451,9 @@ test "workgroup memory: barriers between a workgroup's invocations, on the GPU a
   expect wgsl(tileSum).wgsl.has("var<workgroup> Tile_sums: array<f32, 64>;")
 }
 
-// Subgroups: a compute fn's operations across its subgroup's invocations, where the device has them. The CPU's
-// subgroups are as big as the GPU says its are.
+// Subgroups: a compute fn's operations across its subgroup's invocations: the device's, or where it hasn't them (or
+// gpu.open({subgroups: false})), made of workgroup memory in subgroups of 32. The CPU's subgroups are as big as the
+// GPU says its are.
 type Lanes = {size: storage<list<u32>>, ops: storage<list<u32>>, sums: storage<list<num>>}
 gpu compute(64) fn laneOps(c: ComputeIn, s: SubgroupIn, o: Lanes) {
   var n: u32 = subgroupAdd(1)
@@ -469,26 +470,77 @@ gpu compute(64) fn laneOps(c: ComputeIn, s: SubgroupIn, o: Lanes) {
   o.ops[c.x] = n * 256 + flags
   o.sums[c.x] = subgroupInclusiveAdd(c.local) + subgroupMax(c.local) * 1000
 }
+var plain = gpu.open({headless: true, width: 64, height: 64, subgroups: false})
 
 test "subgroups: their sums, scans, shuffles and votes, on the GPU as gpuDispatch runs them" {
-  expect wgsl(laneOps).enables == "enable subgroups;\n"
-  if g.subgroups == nil {
-    expect err(fn() { g.compute({entry: laneOps, groups: [g.group({size: g.storage(u32s(64)), ops: g.storage(u32s(64)), sums: g.storage(f32s(64))})]}) }).has("hasn't them")
-    return
+  expect wgsl(laneOps).enables == "enable subgroups;\n" && plain.subgroups == nil
+  for dev in [g, plain] {
+    var size = dev.storage(u32s(128))
+    var ops = dev.storage(u32s(128))
+    var sums = dev.storage(f32s(128))
+    var k = dev.compute({entry: laneOps, groups: [dev.group({size: size, ops: ops, sums: sums})]})
+    dev.run(k, 128)
+    var gsize = size.read(u32s(128))
+    var cpu = {size: u32s(128), ops: u32s(128), sums: f32s(128)}
+    gpuDispatch(laneOps, {workgroups: 2, groups: [cpu], subgroupSize: gsize[0]})
+    var gops = ops.read(u32s(128))
+    var gsums = sums.read(f32s(128))
+    var same = true
+    for i in 0..128 { if gsize[i] != cpu.size[i] || gops[i] != cpu.ops[i] || gsums[i] != cpu.sums[i] { same = false } }
+    expect same && gops[0] == gsize[0] * 256 + 31
+    expect dev.subgroups != nil || gsize[0] == 32
   }
-  var size = g.storage(u32s(128))
-  var ops = g.storage(u32s(128))
-  var sums = g.storage(f32s(128))
-  var k = g.compute({entry: laneOps, groups: [g.group({size: size, ops: ops, sums: sums})]})
-  g.run(k, 128)
-  var gsize = size.read(u32s(128))
-  var cpu = {size: u32s(128), ops: u32s(128), sums: f32s(128)}
-  gpuDispatch(laneOps, {workgroups: 2, groups: [cpu], subgroupSize: gsize[0]})
-  var gops = ops.read(u32s(128))
-  var gsums = sums.read(f32s(128))
-  var same = true
-  for i in 0..128 { if gsize[i] != cpu.size[i] || gops[i] != cpu.ops[i] || gsums[i] != cpu.sums[i] { same = false } }
-  expect same && gops[0] == gsize[0] * 256 + 31
+}
+
+// Made of workgroup memory, a subgroup's sums add in its order from 0, as the CPU's do: the same bits, floats too,
+// vectors and i32s, and a workgroup of 48 (a subgroup of 32 and one of 16)
+type Spread = {xs: storage<list<num>>, vs: storage<list<vec3f>>, is: storage<list<i32>>, out: storage<list<num>>, vout: storage<list<vec3f>>, iout: storage<list<i32>>}
+gpu compute(48) fn spread(c: ComputeIn, s: SubgroupIn, p: Spread) {
+  var x = p.xs[c.x]
+  var at = c.x * 8
+  p.out[at] = subgroupAdd(x)
+  p.out[at + 1] = subgroupExclusiveAdd(x)
+  p.out[at + 2] = subgroupInclusiveMul(1 + p.vs[c.x].y)  // (no multiply before it: a GPU may fuse one with the add)
+  p.out[at + 3] = subgroupMin(x) + subgroupMax(x)
+  p.out[at + 4] = subgroupShuffleUp(x, 3)
+  p.out[at + 5] = subgroupShuffleDown(x, 5)
+  p.out[at + 6] = subgroupBroadcast(x, 7) + subgroupShuffle(x, (s.id * 5) % 40)
+  p.out[at + 7] = s.size + s.id * 0.5
+  p.vout[c.x] = subgroupAdd(p.vs[c.x]) + subgroupShuffleXor(p.vs[c.x], 2)
+  p.iout[c.x] = subgroupMax(p.is[c.x]) * 1000 + subgroupXor(p.is[c.x]) + subgroupExclusiveAdd(p.is[c.x])
+}
+
+test "subgroups made of workgroup memory: the CPU's bits, floats and all" {
+  var n = 144
+  var xs = f32s(n)
+  var vs = f32s(4 * n)  // vec3fs, as WGSL lays them out (16 bytes each)
+  var is = i32s(n)
+  for i in 0..n {
+    xs[i] = math.sin(i * 1.7) * 1000 + 0.123
+    vs[4 * i] = xs[i]
+    vs[4 * i + 1] = 1 / (i + 1)
+    vs[4 * i + 2] = -i
+    is[i] = (i * 7919) % 2001 - 1000
+  }
+  var gxs = plain.storage(xs)
+  var gvs = plain.storage(vs)
+  var gis = plain.storage(is)
+  var out = plain.storage(f32s(8 * n))
+  var vout = plain.storage(f32s(4 * n))
+  var iout = plain.storage(i32s(n))
+  var k = plain.compute({entry: spread, groups: [plain.group({xs: gxs, vs: gvs, is: gis, out: out, vout: vout, iout: iout})]})
+  plain.run(k, n)
+  var cpu = {xs: xs, vs: vs, is: is, out: f32s(8 * n), vout: f32s(4 * n), iout: i32s(n)}
+  gpuDispatch(spread, {workgroups: 3, groups: [cpu]})
+  var go = out.read(f32s(8 * n))
+  var gv = vout.read(f32s(4 * n))
+  var gi = iout.read(i32s(n))
+  var differ = 0
+  for i in 0..8 * n { if f32Bits(go[i]) != f32Bits(cpu.out[i]) { differ += 1 } }
+  for i in 0..4 * n { if f32Bits(gv[i]) != f32Bits(cpu.vout[i]) { differ += 1 } }
+  for i in 0..n { if gi[i] != cpu.iout[i] { differ += 1 } }
+  expect differ == 0
+  expect go[8 * 40 + 7] == 32 + 8 * 0.5 && go[8 * 3 + 4] == xs[0] && go[8 * 2 + 4] == 0  // (its size 32 though only 16 are); a shuffle up from the first, and from before it
 }
 
 // f16: halves and vectors of them, each operation rounded to an f16 on the CPU, where the device has shader-f16. A GPU

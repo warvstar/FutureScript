@@ -1727,9 +1727,73 @@ std::string tableOp(const Unit& u, const Node& n) {
   }
   return op;
 }
+// ---- subgroups: each operation a one-line fn, fut_sg_<op>_<type>, calling WGSL's; or, where the device has none,
+// doing it in workgroup memory (emulateSubgroups) as the CPU does: subgroups of 32 by local index, sums in their order
+const char* const SG_OPS[] = {"add", "mul", "min", "max", "and", "or", "xor", "exclusiveAdd", "inclusiveAdd", "exclusiveMul", "inclusiveMul",
+                              "all", "any", "elect", "broadcast", "broadcastFirst", "shuffle", "shuffleXor", "shuffleUp", "shuffleDown"};
+const char* const SG_WGSL[] = {"subgroupAdd", "subgroupMul", "subgroupMin", "subgroupMax", "subgroupAnd", "subgroupOr", "subgroupXor",
+                               "subgroupExclusiveAdd", "subgroupInclusiveAdd", "subgroupExclusiveMul", "subgroupInclusiveMul", "subgroupAll",
+                               "subgroupAny", "subgroupElect", "subgroupShuffle", "subgroupBroadcastFirst", "subgroupShuffle",
+                               "subgroupShuffleXor", "subgroupShuffleUp", "subgroupShuffleDown"};  // (a broadcast's id needn't be const: a shuffle)
+std::string sgName(int op, const std::string& t) { return op == S_ELECT ? "fut_sg_elect" : std::string("fut_sg_") + SG_OPS[op] + "_" + t; }
+bool sgTakesId(int op) { return op == S_BROADCAST || op >= S_SHUFFLE; }
+std::string sgNative(int op, const std::string& t) {
+  if (op == S_ELECT) return "fn fut_sg_elect() -> bool { return subgroupElect(); }\n";
+  bool id = sgTakesId(op);
+  return "fn " + sgName(op, t) + "(x: " + t + (id ? ", d: u32" : "") + ") -> " + t + " { return " + SG_WGSL[op] + "(x" + (id ? ", d" : "") + "); }\n";
+}
+struct SgTy { std::string t, a; int n; char e; };  // a type, what it adds up in (f16s in f32s, as the CPU), its words, f h u i b
+bool sgTy(const std::string& t, SgTy& s) {
+  static const char* const scalars[] = {"f32", "f16", "u32", "i32", "bool"};
+  static const char es[] = "fhuib";
+  for (int i = 0; i < 5; i++) if (t == scalars[i]) return s = {t, i == 1 ? "f32" : t, 1, es[i]}, true;
+  if (t.size() == 5 && t.compare(0, 3, "vec") == 0 && t[3] >= '2' && t[3] <= '4' && (t[4] == 'f' || t[4] == 'h'))
+    return s = {t, t.substr(0, 4) + "f", t[3] - '0', t[4]}, true;
+  return false;
+}
+std::string sgPack(const SgTy& s, int K) {  // x as K words
+  std::string x = s.e == 'h' ? s.a + "(x)" : "x", w;
+  if (s.n == 1) w = s.e == 'u' ? x : s.e == 'b' ? "select(0u, 1u, x)" : "bitcast<u32>(" + x + ")";
+  else w = "bitcast<vec" + std::to_string(s.n) + "u>(" + x + ")";
+  if (K == s.n) return w;
+  std::string pad;
+  for (int i = s.n; i < K; i++) pad += ", 0u";
+  return "vec" + std::to_string(K) + "u(" + w + pad + ")";
+}
+std::string sgUnpack(const SgTy& s, int K, const std::string& j) {  // invocation j's, in what it adds up in
+  std::string w = "fut_sg[" + j + "]";
+  if (K > s.n) w += s.n == 1 ? ".x" : s.n == 2 ? ".xy" : ".xyz";
+  if (s.n > 1) return "bitcast<" + s.a + ">(" + w + ")";
+  return s.e == 'u' ? w : s.e == 'b' ? "(" + w + " != 0u)" : s.e == 'i' ? "bitcast<i32>(" + w + ")" : "bitcast<f32>(" + w + ")";
+}
+std::string sgEmulated(int op, const SgTy& s, int K) {
+  if (op == S_ELECT) return "fn fut_sg_elect() -> bool { return fut_sg_lid % 32u == 0u; }\n";
+  bool id = sgTakesId(op);
+  std::string f = "fn " + sgName(op, s.t) + "(x: " + s.t + (id ? ", d: u32" : "") + ") -> " + s.t + " { ";
+  f += "let me = fut_sg_lid % 32u; let b = fut_sg_lid - me; let m = min(32u, fut_sg_n - b); workgroupBarrier(); fut_sg[fut_sg_lid] = " + sgPack(s, K) + "; workgroupBarrier(); ";
+  auto ret = [&](const std::string& e) { return s.e == 'h' ? s.t + "(" + e + ")" : e; };
+  if (op == S_ALL || op == S_ANY)
+    return f + "var acc = " + (op == S_ALL ? "true" : "false") + "; for (var i = 0u; i < 32u; i++) { if i < m { acc = acc " + (op == S_ALL ? "&&" : "||") + " " + sgUnpack(s, K, "b + i") + "; } } return acc; }\n";
+  if (op == S_BROADCAST_FIRST) return f + "return " + ret(sgUnpack(s, K, "b")) + "; }\n";
+  if (id) {
+    std::string from = op == S_SHUFFLE_XOR ? "(me ^ d)" : op == S_SHUFFLE_UP ? "(me - d)" : op == S_SHUFFLE_DOWN ? "(me + d)" : "d";
+    std::string ok = op == S_SHUFFLE_XOR ? "(me ^ d) < m" : op == S_SHUFFLE_UP ? "d <= me" : op == S_SHUFFLE_DOWN ? "d < m - me" : "d < m";
+    return f + "var r: " + s.t + "; if " + ok + " { r = " + ret(sgUnpack(s, K, "b + " + from)) + "; } return r; }\n";
+  }
+  int b = op;  // a reduction, or a scan: over those before me (exclusive) or up to me (inclusive)
+  std::string end = op == S_EXCLUSIVE_ADD || op == S_EXCLUSIVE_MUL ? "me" : op == S_INCLUSIVE_ADD || op == S_INCLUSIVE_MUL ? "me + 1u" : "m";
+  if (b == S_EXCLUSIVE_ADD || b == S_INCLUSIVE_ADD) b = S_ADD;
+  if (b == S_EXCLUSIVE_MUL || b == S_INCLUSIVE_MUL) b = S_MUL;
+  std::string init = b == S_ADD || b == S_OR || b == S_XOR ? s.a + "(0)" : b == S_MUL ? s.a + "(1)" : b == S_AND ? (s.e == 'i' ? "-1i" : "0xffffffffu") : sgUnpack(s, K, "b");
+  std::string start = b == S_MIN || b == S_MAX ? "1u" : "0u", v = sgUnpack(s, K, "b + i");
+  std::string step = b == S_ADD ? "acc + " + v : b == S_MUL ? "acc * " + v : b == S_MIN ? "min(acc, " + v + ")" : b == S_MAX ? "max(acc, " + v + ")"
+                   : std::string("acc ") + (b == S_AND ? "&" : b == S_OR ? "|" : "^") + " " + v;
+  return f + "var acc: " + s.a + " = " + init + "; for (var i = " + start + "; i < 32u; i++) { if i < " + end + " { acc = " + step + "; } } return " + ret("acc") + "; }\n";
+}
 struct Wgsl {
   const Unit& u;
   std::string out;
+  std::set<std::pair<int, std::string>> sg;  // the subgroup operations its fns call: (op, type)
   const Node& at(int x) { return u.nodes[x]; }
   std::string ty(int t) { return gpu::tyName(u, t); }
   std::string list(const Node& n, int from = 0) {
@@ -1778,6 +1842,11 @@ struct Wgsl {
           std::string s = "fut_table_" + op + "(" + ex(u.kid(at(u.kid(n, 0)), 1));
           for (int i = n.a <= B_TSAMPLE_GRAD ? 2 : 1; i < n.nk; i++) s += ", " + k(i);  // (its sampler in its name)
           return s + ")";
+        }
+        if (n.a == B_SUBGROUP) {
+          std::string t = n.b == S_ELECT ? "" : ty(n.b == S_ALL || n.b == S_ANY ? BOOL : n.ty);
+          sg.insert({n.b, t});
+          return sgName(n.b, t) + "(" + list(n) + ")";
         }
         if (n.a == B_LENGTH) return "arrayLength(&" + k(0) + ")";
         if (n.a == B_ATOMIC) return n.s + "(&" + list(n) + ")";
@@ -1894,6 +1963,55 @@ struct Wgsl {
   }
 };
 }  // namespace
+
+// a shader's WGSL (wgsl's) for a device without subgroups: each fut_sg_ fn done in workgroup memory, each compute entry
+// point setting its invocation's place and its workgroup's size first, its SubgroupIn made of those (subgroups of 32).
+// Each line where it was, so wgsl's lines still say where each came from.
+std::string emulateSubgroups(const std::string& w) {
+  std::vector<std::string> ls;
+  for (size_t at = 0; at < w.size();) {
+    size_t nl = w.find('\n', at);
+    if (nl == std::string::npos) nl = w.size() - 1;
+    ls.push_back(w.substr(at, nl + 1 - at)), at = nl + 1;
+  }
+  auto helper = [](const std::string& l, int& op, SgTy& s) {
+    if (l.compare(0, 10, "fn fut_sg_") != 0) return false;
+    if (l.compare(0, 15, "fn fut_sg_elect") == 0) return op = S_ELECT, s = {"bool", "bool", 1, 'b'}, true;
+    size_t p = l.find('(');
+    std::string name = l.substr(10, p - 10);
+    size_t u_ = name.rfind('_');
+    if (u_ == std::string::npos) return false;
+    for (op = 0; op < 20 && name.substr(0, u_) != SG_OPS[op]; op++) {}
+    return op < 20 && sgTy(name.substr(u_ + 1), s);
+  };
+  int K = 1, most = 0;
+  for (auto& l : ls) {
+    int op;
+    SgTy s;
+    if (helper(l, op, s)) K = std::max(K, s.n == 1 ? 1 : s.n == 2 ? 2 : 4);
+  }
+  for (size_t i = 0; i < ls.size(); i++) {
+    std::string& l = ls[i];
+    int op;
+    SgTy s;
+    if (helper(l, op, s)) { l = sgEmulated(op, s, K); continue; }
+    if (l.compare(0, 25, "@" "compute @workgroup_size(") != 0) continue;
+    int x = 1, y = 1, z = 1;
+    sscanf(l.c_str() + 25, "%d, %d, %d", &x, &y, &z);
+    most = std::max(most, x * y * z);
+    const std::string sub = ", @builtin(subgroup_invocation_id) sid: u32, @builtin(subgroup_size) ssz: u32";
+    if (size_t p = l.find(sub); p != std::string::npos) l.erase(p, sub.size());
+    if (i + 1 < ls.size() && ls[i + 1].compare(0, 2, "  ") == 0) {
+      std::string& c = ls[i + 1];
+      c.insert(2, "fut_sg_lid = li; fut_sg_n = " + std::to_string(x * y * z) + "u; ");
+      if (size_t p = c.find("SubgroupIn(sid, ssz)"); p != std::string::npos) c.replace(p, 20, "SubgroupIn(li % 32u, 32u)");
+    }
+  }
+  std::string out;
+  for (auto& l : ls) out += l;
+  std::string scratch = K == 1 ? "u32" : K == 2 ? "vec2u" : "vec4u";
+  return out + "var<private> fut_sg_lid: u32;\nvar<private> fut_sg_n: u32;\nvar<workgroup> fut_sg: array<" + scratch + ", " + std::to_string(most ? most : 256) + ">;\n";
+}
 
 const char* tyName(const Unit& u, int t) {
   return isArray(t) ? u.arrays[t - ARRAY].name.c_str() : isGroup(t) ? u.groups[t - GROUP].name.c_str() : t >= STRUCT ? u.structs[t - STRUCT].name.c_str() : TY_NAMES[t];
@@ -2334,6 +2452,7 @@ void emit(const Unit& u, GpuInfo& r, bool open) {
     all += s + "\n", r.decls.push_back({f.entry, s}), r.where.push_back({f.entry, w.srcs});
     sources(allAt, s + "\n", &w.srcs);
   }
+  for (auto& [op, t] : w.sg) { std::string h = sgNative(op, t); decls += h, r.decls.push_back({sgName(op, t), h}); }
   for (auto& n : u.nodes)  // what its fns call on a table's textures
     if (n.op == BUILTIN && isTextureOp(n.a) && u.nodes[u.kid(n, 0)].op == INDEX && std::find(r.tableOps.begin(), r.tableOps.end(), tableOp(u, n)) == r.tableOps.end())
       r.tableOps.push_back(tableOp(u, n));
@@ -2473,7 +2592,10 @@ void gpuState(StateIO& io) {
     unitState(io, i.unit), unitState(io, i.emitted);
   }
 }
-namespace gpu { GpuInfo specialized(const GpuInfo& f, const std::vector<double>& vals); }
+namespace gpu {
+GpuInfo specialized(const GpuInfo& f, const std::vector<double>& vals);
+std::string emulateSubgroups(const std::string& w);
+}
 static const gpu::Unit* emittedOf(const GpuInfo& i) { return i.emitted ? i.emitted.get() : i.unit.get(); }
 static std::string joined(const std::vector<std::string>& xs) {
   std::string s;
@@ -2573,6 +2695,8 @@ static V wgslOfAll(const std::vector<GpuInfo>& infos) {
   for (const char* e : {"enable f16;\n", "enable subgroups;\n"})
     for (auto& i : infos) if (i.enables.find(e) != std::string::npos) { enables += e; break; }
   mapPut(m, "enables", box(newStr(enables)));
+  if (enables.find("subgroups") != std::string::npos)  // the same, for a device without subgroups
+    mapPut(m, "emulated", box(newStr(gpu::emulateSubgroups(types + (types.empty() ? "" : "\n") + fns))));
   std::vector<std::string> lines;
   gpu::sources(lines, types + (types.empty() ? "" : "\n"), nullptr);
   lines.insert(lines.end(), fnsAt.begin(), fnsAt.end());
@@ -2601,6 +2725,8 @@ static V wgslOf1(const GpuInfo& i) {
   mapPut(m, "wgsl", box(newStr(i.wgsl))), mapPut(m, "entry", box(newStr(i.entry))), mapPut(m, "name", box(newStr(i.name))), mapPut(m, "result", box(newStr(i.result)));
   mapPut(m, "names", box(names)), mapPut(m, "types", box(types)), mapPut(m, "lines", linesValue(i.lines));
   mapPut(m, "enables", box(newStr(i.enables)));  // what its WGSL needs first, before any WGSL of yours
+  if (i.enables.find("subgroups") != std::string::npos)  // its WGSL for a device without subgroups: in workgroup memory
+    mapPut(m, "emulated", box(newStr(gpu::emulateSubgroups(i.wgsl))));
   if (!i.stage.empty())  // an entry point's: its stage, its WGSL entry point, the struct between the stages, its workgroup
     mapPut(m, "stage", box(newStr(i.stage))), mapPut(m, "main", box(newStr(i.main))), mapPut(m, "varyings", box(newStr(i.varyings))), mapPut(m, "size", box((double)i.size));
   if (!i.tableOps.empty()) {  // the texture methods it calls on a table's textures: fut_table_<method>, std/gpu's

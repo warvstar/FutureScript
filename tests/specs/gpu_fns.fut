@@ -651,7 +651,13 @@ test "workgroup memory, barriers and subgroups: a workgroup's invocations run to
   var w = wgsl(rotate)
   expect w.enables == "enable subgroups;\n" && !w.wgsl.has("enable")
   expect w.wgsl.has("var<workgroup> Scratch_vals: array<f32, 8>;\nvar<workgroup> Scratch_count: atomic<u32>;")
-  expect w.wgsl.has("workgroupBarrier();") && w.wgsl.has("subgroupAdd(Spans_ins[l_c.x])")
+  expect w.wgsl.has("workgroupBarrier();") && w.wgsl.has("fut_sg_add_f32(Spans_ins[l_c.x])")
+  expect w.wgsl.has("fn fut_sg_add_f32(x: f32) -> f32 \{ return subgroupAdd(x); }\n")
+  // without the device's subgroups: in workgroup memory, subgroups of 32, each line where it was
+  var e = w.emulated
+  expect e.has("fn fut_sg_add_f32(x: f32) -> f32 \{ let me = fut_sg_lid % 32u;") && e.has("var acc: f32 = f32(0); for (var i = 0u; i < 32u; i++)")
+  expect e.has("  fut_sg_lid = li; fut_sg_n = 8u; ") && e.has("SubgroupIn(li % 32u, 32u)") && !e.has("subgroup_size") && !e.has("subgroupAdd")
+  expect e.has("var<workgroup> fut_sg: array<u32, 8>;\n") && e.split("\n").len() == w.wgsl.split("\n").len() + 3
   expect w.wgsl.has("@builtin(subgroup_invocation_id) sid: u32, @builtin(subgroup_size) ssz: u32")
   expect w.groups.len() == 1 && wgsl(split).enables == ""
   var bad = fn(src) { return compileErr("type W = \{t: workgroup<list<num>, 4>}\n" + src) }
@@ -1098,4 +1104,45 @@ test "gangs: a draw's vertices and fragments, divergent and discarding, as one a
     expect differ == 0
   }
   expect err(fn() { gpuDraw({vertex: wavyVs, fragment: wavyFs, count: 3, width: 2, height: 2, lanes: 0}) }).has("lanes is a whole number from 1 to 64")
+}
+
+// a workgroup a gang where its invocations meet: barriers, workgroup memory and subgroups' operations, the same bits
+// as one invocation at a time meeting there
+type Tree = {part: workgroup<list<num>, 32>}
+type TreeIo = {xs: storage<list<num>>, sums: storage<list<num>>, scans: storage<list<num>>, ids: storage<list<u32>>}
+gpu compute(32) fn treeSum(c: ComputeIn, s: SubgroupIn, t: Tree, io: TreeIo) {
+  var x = io.xs[c.x]
+  t.part[c.local] = x
+  workgroupBarrier()
+  var step: u32 = 16
+  while step > 0 {
+    if c.local < step { t.part[c.local] = t.part[c.local] + t.part[c.local + step] }
+    workgroupBarrier()
+    step = step / 2
+  }
+  io.sums[c.x] = t.part[0] + subgroupAdd(x * 0.5)
+  io.scans[c.x] = subgroupExclusiveAdd(x) - subgroupShuffleDown(x, 1) + subgroupBroadcastFirst(x)
+  io.ids[c.x] = s.id * 100 + (subgroupAll(x > -2) ? 1 : 0) + (subgroupElect() ? 10 : 0)
+}
+
+test "gangs: a workgroup's invocations meeting at barriers and subgroups' operations, as one at a time meets there" {
+  var n = 96
+  var xs = f32s(n)
+  for i in 0..n { xs[i] = math.sin(i * 2.3) + 0.001 * i }
+  for sg in [8, 32] {
+    var each = []
+    for lanes in [1, 64] {
+      var io = {xs: xs, sums: f32s(n), scans: f32s(n), ids: u32s(n)}
+      gpuDispatch(treeSum, {workgroups: 3, groups: {TreeIo: io}, subgroupSize: sg, lanes: lanes})
+      each.push(io)
+    }
+    for k in 1..2 {
+      var differ = 0
+      for i in 0..n {
+        if f32Bits(each[k].sums[i]) != f32Bits(each[0].sums[i]) || f32Bits(each[k].scans[i]) != f32Bits(each[0].scans[i]) || each[k].ids[i] != each[0].ids[i] { differ += 1 }
+      }
+      expect differ == 0
+    }
+    expect each[0].ids[sg + 1] == 101 && each[0].ids[sg] == 11
+  }
 }

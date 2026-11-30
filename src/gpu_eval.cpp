@@ -1207,6 +1207,7 @@ struct Gang {
   };
   Frame* fr = nullptr;
   M discarded = 0;
+  int sub = 0;  // a workgroup's gang (its lanes all of one workgroup, by local index): its subgroups' size, else 0
   Gang(const Unit& u, Run& r, int lanes) : u(u), r(r), L(lanes) {}
 
   const Node& at(int x) { return u.nodes[x]; }
@@ -1421,6 +1422,34 @@ struct Gang {
   }
   void builtin(const Node& n, int x, M m, W* out) {
     int k = words(n.ty);
+    if (isSync(n)) {  // a workgroup's gang meets there at once: all its lanes, or it's not uniform control flow
+      M all = L == 64 ? ~M(0) : (M(1) << L) - 1;
+      const Fn& top = u.fns.back();
+      if (!sub) ERR("@gpu %s: the %s() at %s:%d meets a workgroup's invocations, run here in gangs of lanes too few", top.name.c_str(), n.s.c_str(), top.file.c_str(), n.line);
+      if (m != all)
+        ERR("@gpu %s: the %s() at %s:%d runs in some of a workgroup's invocations and not others (WGSL meets there only in uniform control flow)",
+            top.name.c_str(), n.s.c_str(), top.file.c_str(), n.line);
+      if (n.a == B_BARRIER) return;  // (they're all here: what each set before it, the others read after it)
+      int xk = n.nk ? words(at(kid(n, 0)).ty) : 0;
+      std::vector<W> a = n.nk ? value(kid(n, 0), m) : std::vector<W>(), d = n.nk > 1 ? value(kid(n, 1), m) : std::vector<W>();
+      std::vector<std::vector<W>> lanes(L, std::vector<W>(xk + 1));
+      for (int l = 0; l < L; l++) {
+        for (int i = 0; i < xk; i++) lanes[l][i] = a[(size_t)i * L + l];
+        if (n.nk > 1) lanes[l][xk] = d[l];
+      }
+      std::vector<W> o(std::max(1, k));
+      for (int first = 0; first < L; first += sub) {
+        int cnt = std::min(sub, L - first);
+        std::vector<const W*> args;
+        for (int i = 0; i < cnt; i++) args.push_back(lanes[first + i].data());
+        for (int i = 0; i < cnt; i++) {
+          std::fill(o.begin(), o.end(), 0);
+          r.subgroupOp(n, args, i, o.data());
+          for (int w = 0; w < k; w++) out[(size_t)w * L + first + i] = o[w];
+        }
+      }
+      return;
+    }
     if (n.a == B_VEC || n.a == B_MAT) {
       int o = 0;
       for (int i = 0; i < n.nk; i++) eval(kid(n, i), m, out + (size_t)o * L), o += words(at(kid(n, i)).ty);
@@ -2434,14 +2463,16 @@ V n_gpuDispatch(V f, V o) {
   uint32_t sx = fn.size[0], sy = fn.size[1], size = sx * sy * fn.size[2];
   V lv = opt(o, "lanes");
   uint32_t gang = lv == NIL ? 64 : whole(lv, 1, 64, "lanes");
-  if (!meets && gang > 1) {  // in gangs of invocations (across workgroups, but for one whose memory is its own)
+  // in gangs of invocations (across workgroups, but for one whose memory is its own); a workgroup a gang where they
+  // meet (at barriers, subgroups' operations), all its invocations there at once
+  if ((!meets || size <= gang) && gang > 1) {
     Run r{u};
     int last = (int)u.fns.size() - 1, aw = r.argWords(last);
     uint64_t total = (uint64_t)count[0] * count[1] * count[2] * size;
     std::vector<W> args, out;
     for (uint64_t g0 = 0; g0 < total;) {
       uint64_t wg = g0 / size, end = std::min<uint64_t>(total, g0 + gang);
-      if (!shared.empty()) {
+      if (!shared.empty() || meets) {
         end = std::min<uint64_t>(end, (wg + 1) * size);
         if (g0 % size == 0)
           for (auto [at, gi] : shared) {
@@ -2464,6 +2495,7 @@ V n_gpuDispatch(V f, V o) {
         if (subgroupIn >= 0) args[(size_t)subgroupIn * n + k] = l % subgroup, args[(size_t)(subgroupIn + 1) * n + k] = subgroup;
       }
       Gang g(u, r, n);
+      if (meets) g.sub = (int)subgroup;
       g.call(last, args.data(), n == 64 ? ~Gang::M(0) : (Gang::M(1) << n) - 1, out.data());
       g0 = end;
     }
