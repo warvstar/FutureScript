@@ -18,6 +18,7 @@ std::vector<ApiIssue> checkInterfaces(const Compiled&) { return {}; }
 int reportInterfaces(const std::vector<ApiIssue>&, bool, const std::string&) { return 0; }
 int writeInterfaces(const Compiled&, const std::string&) { return fprintf(stderr, "fut: %s\n", NONE), 1; }
 int printMap(const Compiled&, bool, bool, const std::string&, const std::string&, long) { return fprintf(stderr, "fut: %s\n", NONE), 1; }
+bool mapShowsEffects;
 // fut test --changed's traces (testcache.cpp): none, so every test runs
 void traceLookup(int64_t, int) {}
 void traceImpure() {}

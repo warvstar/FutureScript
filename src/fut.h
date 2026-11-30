@@ -609,6 +609,10 @@ struct FnEffects {
   bool unknown = false;
   std::vector<std::string> may, via;  // what it may do besides, through calls of these method names on values of unknown class
 };
+// A function's deep hash: of its text and the text of every function it may call, followed as fut map --effects
+// follows calls (a method call: each class's method of that name it may reach). open: it (or a function it reaches)
+// calls a value it can't follow or a parameter, so code the hash doesn't cover may run too. Numbers measured for it hold while its deep hash does.
+struct FnDeep { std::string file, name; int line = 0; std::string deep; bool open = false; };
 struct Compiled {
   void* chunk = nullptr;
   bool mainChanged = false;
@@ -620,6 +624,7 @@ struct Compiled {
   std::vector<ApiUnit> apis;  // the interface files its sources have
   std::vector<std::string> packages;  // directories of the packages it uses (fut map)
   std::vector<FnEffects> effects;     // what each function that declares no effects does (fut map)
+  std::vector<FnDeep> deep;           // each named function's deep hash (fut map, fut --profile)
 };
 struct CompileError : std::runtime_error {  // atEnd: the source ended too early (the REPL reads more)
   bool atEnd;
@@ -678,7 +683,9 @@ u32 profileEntry(const std::string& file, const std::string& name, int line, int
 void profileSpan(u32 id, int end, const std::string& hash);
 uint64_t* profileIters(u32 id);  // the word each back-edge of the function adds 1 to
 std::string profileReport();     // JSON lines: a header, then each function that ran
-std::string lineHash(std::string_view src, int line, int end);  // fut map's "hash": FNV-1a over lines line..end
+std::string lineHash(std::string_view src, int line, int end);
+extern bool mapShowsEffects;  // fut map --effects: what each function does (without it, inference only for deep hashes)
+void profileDeep(const std::vector<FnDeep>& deep);  // after a compile: the deep hashes of the functions it compiled  // fut map's "hash": FNV-1a over lines line..end
 void budgetUnwind(u32 depth);
 u32 budgetFiberEnter();
 void budgetFiberLeave(u32 outer);

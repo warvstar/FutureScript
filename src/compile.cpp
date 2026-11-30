@@ -4637,6 +4637,7 @@ struct Compiler : Gen, Namespaces {
   // names), apart from what it does for sure. A call of a name no class has as a method may be a map's function (it
   // can't be followed). Channel and task methods do chan, and send may resume a fiber's code.
   std::vector<FnEffects> inferred;
+  std::vector<FnDeep> deepHashes;
   void inferEffects() {
     std::unordered_map<int, int> superOf;
     std::unordered_map<int, std::vector<std::pair<int, std::string>>> named;  // method -> (class, its EffFn key)
@@ -4748,6 +4749,43 @@ struct Compiler : Gen, Namespaces {
       if (!o.may.empty()) for (int m : x.via) o.via.push_back(symName(m));
       for (size_t j = 0; j < e.params.size() && j < 64; j++) if (x.calls >> j & 1) o.params.push_back(symName(e.params[j]));
       inferred.push_back(std::move(o));
+    }
+    // Deep hashes: each function's text, and that of everything it reaches through the calls followed above
+    std::unordered_map<std::string, uint64_t> own;
+    auto textOf = [&](const std::string& k) -> uint64_t {
+      auto [it, fresh] = own.try_emplace(k, 0);
+      if (fresh) {
+        auto sp = spans.find(k);
+        it->second = sp != spans.end() && sp->second.end ? fnv(sp->second.start, sp->second.end) : fnv(k.data(), k.data() + k.size());
+      }
+      return it->second;
+    };
+    for (auto& [k, e] : effFns) {
+      if (k.find('@') != std::string::npos) continue;
+      std::set<std::string> seen{k};
+      std::vector<std::string> todo{k}, to;
+      bool open = false;
+      while (!todo.empty()) {
+        std::string at = std::move(todo.back());
+        todo.pop_back();
+        auto it = effFns.find(at);
+        if (it == effFns.end()) continue;
+        open |= it->second.unknown || it->second.calls;  // (calls a parameter: what runs is the caller's)
+        for (auto& c : it->second.sites) {
+          R x;
+          bool sure;
+          to.clear(), callees(c, x, to, sure), open |= x.unknown;
+          for (auto& n : to) if (seen.insert(n).second) todo.push_back(n);
+        }
+      }
+      uint64_t h = 1469598103934665603ull;
+      for (auto& n : seen) {  // (sorted: the same set gives the same hash)
+        for (unsigned char ch : n) h = (h ^ ch) * 1099511628211ull;
+        h = (h ^ textOf(n)) * 1099511628211ull;
+      }
+      char hex[17];
+      snprintf(hex, sizeof hex, "%016llx", (unsigned long long)h);
+      deepHashes.push_back({e.file, k, e.line, std::string(hex, 12), open});
     }
   }
   void checkClasses() {
@@ -5051,7 +5089,8 @@ struct Compiler : Gen, Namespaces {
     for (auto [s, h] : varText) ::varText[s] = h;
     for (auto& [q, info] : gpuInfos) gpuInfoSet(q, std::move(info));
     Compiled out;
-    out.files = files, out.tests = std::move(tests), out.effects = std::move(inferred);
+    out.files = files, out.tests = std::move(tests), out.effects = std::move(inferred), out.deep = std::move(deepHashes);
+    if (profOn) profileDeep(out.deep);
     for (auto& f : files) out.sources.push_back({f, sources.at(f).code()});
     for (auto& f : files) {  // interfaces: a file's outside packages; a package's (its root's, with re-exports) inside
       if (f.empty() || f[0] == '<') continue;

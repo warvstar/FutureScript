@@ -836,6 +836,8 @@ def runner_map(exe):
     ln = next((r for r in recs if r.get("name") == "len"), {})
     hashes = lambda rs: {r["name"]: r.get("hash") for r in rs if "hash" in r}
     h1, h2 = hashes(recs), hashes(recs2)  # a declaration's hash changes with its text, not with where it is
+    deeps = lambda rs: {r["name"]: r.get("deep") for r in rs if "deep" in r}
+    d1, d2 = deeps(recs), deeps(recs2)  # and its deep hash with its text or what it calls
     ok = (t.returncode == 0 and "pkg app 0.0.0  // fut.pkg" in t.stdout and "pkg geom 0.3.0  // ../geom/fut.pkg" in t.stdout
           and "  geom.fut  // root" in t.stdout and "    fn hidden()" in t.stdout and "      fn len()" in t.stdout
           and "pub class Vec  // 1-4" in t.stdout.replace("   ", " ").replace("  //", "  //")
@@ -844,8 +846,9 @@ def runner_map(exe):
           and ln.get("in") == "Vec" and ln.get("line") == 3 and ln.get("end") == 3
           and "pkg app" not in f.stdout and "pkg geom" in f.stdout and none.returncode == 1
           and re.search(r"pub fn area\(r\) +// 3-5\n", marked) and "does" not in t.stdout + j.stdout and re.search(r"pub class Vec +// 1-5\n", marked) and "invariant" not in marked
-          and len(h1.get("area") or "") == 12 and h1["area"] != h2.get("area") and h1.get("len") == h2.get("len") and h1.get("hidden") == h2.get("hidden"))
-    return ok, f"text: {t.stdout!r}\n  pub: {p.stdout!r}\n  json: {j.stdout[:400]!r}\n  filtered: {f.stdout!r}\n  contracts marked: {marked!r}"
+          and len(h1.get("area") or "") == 12 and h1["area"] != h2.get("area") and h1.get("len") == h2.get("len") and h1.get("hidden") == h2.get("hidden")
+          and len(d1.get("area") or "") == 12 and d1["area"] != d2.get("area") and d1.get("hidden") == d2.get("hidden"))
+    return ok, f"deep: {d1!r} {d2!r}\n  text: {t.stdout!r}\n  pub: {p.stdout!r}\n  json: {j.stdout[:400]!r}\n  filtered: {f.stdout!r}\n  contracts marked: {marked!r}"
 
 
 def runner_map_budget(exe):
@@ -1816,9 +1819,12 @@ def runner_profile(exe):
     m = subprocess.run([*runner(exe), "map", "--json", str(d / "p.fut")], capture_output=True, text=True, timeout=60)
     hashes = {x["name"]: x["hash"] for x in (json.loads(l) for l in m.stdout.splitlines() if l.startswith("{")) if x.get("type") in ("fn", "method")}
     named = {x["name"].split(".")[-1]: x["hash"] for x in recs if x.get("type") == "fn" and "@" not in x["name"]}
+    deep = {x["name"]: x["deep"] for x in (json.loads(l) for l in m.stdout.splitlines() if l.startswith("{")) if "deep" in x}
+    pdeep = {x["name"].split(".")[-1]: x.get("deep") for x in recs if x.get("type") == "fn" and "@" not in x["name"]}
+    opened = {x["name"] for x in recs if x.get("deepOpen")}
     ok = (r.returncode == 0 and r.stdout == "285 4 9\n3257\n" and got == PROFILE_WANT and recs[0].get("type") == "profile"
-          and named == {k: hashes.get(k) for k in named})
-    return ok, f"got: {got!r}\n  hashes: {named!r} vs map {hashes!r}\n  out: {r.stdout!r} {r.stderr!r}"
+          and named == {k: hashes.get(k) for k in named} and pdeep == {k: deep.get(k) for k in pdeep} and opened == {"apply"})
+    return ok, f"got: {got!r}\n  hashes: {named!r} vs map {hashes!r}\n  deep: {pdeep!r} vs map {deep!r}, open {opened!r}\n  out: {r.stdout!r} {r.stderr!r}"
 
 
 def runner_lsp(exe):

@@ -23,7 +23,8 @@ bool profOn;
 
 namespace {
 struct Entry {
-  std::string file, name, hash;
+  std::string file, name, hash, deep;
+  bool open = false;
   int line, end;
   std::atomic<uint64_t> calls{0}, iters{0}, allocs{0};
 };
@@ -101,6 +102,13 @@ u32 profileEntry(const std::string& file, const std::string& name, int line, int
   entries.added();
   return (u32)(entries.size() - 1);
 }
+void profileDeep(const std::vector<FnDeep>& deep) {  // the latest compile's: an entry keeps its function's latest
+  std::lock_guard<std::mutex> lock(entriesMu);
+  std::unordered_map<std::string, const FnDeep*> by;
+  for (auto& d : deep) by[d.file + '\0' + d.name] = &d;
+  for (size_t i = 0; i < entries.size(); i++)
+    if (auto it = by.find(entries[i].file + '\0' + entries[i].name); it != by.end()) entries[i].deep = it->second->deep, entries[i].open = it->second->open;
+}
 void profileSpan(u32 id, int end, const std::string& hash) {  // a lambda's, once its body is compiled
   std::lock_guard<std::mutex> lock(entriesMu);
   entries[id].end = end;
@@ -135,7 +143,7 @@ std::string profileReport() {
                   ",\"topAllocs\":" + std::to_string(topAllocs) + "}\n";
   for (const Entry* e : ran)
     o += "{\"type\":\"fn\",\"file\":" + jsonStr(e->file) + ",\"name\":" + jsonStr(e->name) + ",\"line\":" + std::to_string(e->line) +
-         ",\"end\":" + std::to_string(e->end) + ",\"hash\":" + jsonStr(e->hash) + ",\"calls\":" + std::to_string(e->calls.load()) +
+         ",\"end\":" + std::to_string(e->end) + ",\"hash\":" + jsonStr(e->hash) + (e->deep.empty() ? "" : ",\"deep\":" + jsonStr(e->deep)) + (e->open ? ",\"deepOpen\":true" : "") + ",\"calls\":" + std::to_string(e->calls.load()) +
          ",\"iters\":" + std::to_string(e->iters.load()) + ",\"allocs\":" + std::to_string(e->allocs.load()) + "}\n";
   return o;
 }

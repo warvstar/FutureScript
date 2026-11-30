@@ -585,9 +585,12 @@ static size_t tokensAbout(const std::string& s) {
 static std::string thousands(size_t n) { return n >= 1000 ? std::to_string((n + 500) / 1000) + "k" : std::to_string(n); }
 static std::string counted(size_t n, const std::string& what) { return std::to_string(n) + " " + what + (n == 1 ? "" : "s"); }
 
+bool mapShowsEffects = true;
 int printMap(const Compiled& c, bool pubOnly, bool asJson, const std::string& query, const std::string& program, long budget) {
   std::map<std::pair<std::string, int>, const FnEffects*> does;  // by file and line
-  for (auto& e : c.effects) does[{e.file, e.line}] = &e;
+  if (mapShowsEffects) for (auto& e : c.effects) does[{e.file, e.line}] = &e;
+  std::map<std::pair<std::string, int>, const FnDeep*> deepAt;  // by file and line
+  for (auto& e : c.deep) deepAt[{e.file, e.line}] = &e;
   auto doesOf = [&](const std::string& f, const Decl& d) -> const FnEffects* {
     if (d.kind != "fn" && d.kind != "method") return nullptr;
     auto it = does.find({f, d.line});
@@ -752,6 +755,8 @@ int printMap(const Compiled& c, bool pubOnly, bool asJson, const std::string& qu
             if (!d->mod.empty()) o += ",\"module\":" + quoteJson(d->mod);
             o += std::string(",\"pub\":") + (d->pub ? "true" : "false") + ",\"sig\":" + quoteJson(d->sig) + ",\"line\":" + std::to_string(d->line) + ",\"end\":" + std::to_string(d->end) +
                  ",\"hash\":\"" + spanHash(*f->src, d->line, d->end) + "\"";
+            if (auto it = deepAt.find({*f->path, d->line}); (d->kind == "fn" || d->kind == "method") && it != deepAt.end())
+              o += ",\"deep\":\"" + it->second->deep + "\"" + (it->second->open ? ",\"deepOpen\":true" : "");
             if (const FnEffects* e = doesOf(*f->path, *d)) {  // what it does (it declares nothing)
               auto list = [&](const std::vector<std::string>& l) { std::string a; for (auto& x : l) a += (a.empty() ? "" : ",") + quoteJson(x); return "[" + a + "]"; };
               o += ",\"does\":" + list(e->does) + ",\"doesWhatParams\":" + list(e->params) + ",\"callsValues\":" + (e->unknown ? "true" : "false") +

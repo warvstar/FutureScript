@@ -516,7 +516,7 @@ static int initCommand(int argc, char** argv) {
 // fut map [--pub] [--json] [--effects] [--budget n] file.fut [name...]: the packages, files and declarations the program uses
 static int mapCommand(bool pubOnly, bool json, bool effects, long budget, const std::string& query) {
   Compiled c;
-  inferEffectsWanted = effects;  // --effects: and what each function does
+  inferEffectsWanted = effects || json, mapShowsEffects = effects;  // --effects: and what each function does (--json: for each one's deep hash)
   try {
     c = compile(path, false, false);
   } catch (std::exception& e) {  // the map anyway, from the source: what the imports reach
@@ -855,7 +855,7 @@ int main(int argc, char** argv) {
   if (!profilePath.empty()) {  // exact counts per function (profile.cpp), written as the program exits, however it exits
     static std::string out = profilePath;
     if (!std::ofstream(out)) return fprintf(stderr, "fut: cannot write %s\n", out.c_str()), 2;
-    profOn = noTier = true;
+    profOn = noTier = inferEffectsWanted = true;  // (inferEffects: each function's deep hash)
     atexit([] { std::ofstream(out) << profileReport(); });
   }
   if (asmMode) return dumpAsm();

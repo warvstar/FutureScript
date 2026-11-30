@@ -1045,7 +1045,7 @@ EXPORT(fut_init) void futInit(int flags) {  // installs the natives' adapters
   stepsOn = flags & 8;  // count steps in all code, budget() or not (fuel.cpp)
   optWasm = flags & 16;
   osrWasm = !(flags & 64);
-  if ((profOn = flags & 128)) noTier = true;  // fut --profile: exact counts per function (profile.cpp), all in tier 1
+  if ((profOn = flags & 128)) noTier = inferEffectsWanted = true;  // fut --profile: exact counts per function (profile.cpp), all in tier 1
   if (flags & 32) hotAt = 2;  // (testing the tiers: FUT_HOT in web/run.mjs)
   layout();
   if (interpMode) interpInit();
@@ -1163,7 +1163,7 @@ EXPORT(fut_api) int futApi(int mode, const char* program) {
 EXPORT(fut_poll) u32* futPoll() { return &vm->poll; }
 // fut map: the declarations of the last compile; the number shown. fut_infer_effects first: the next compiles work out
 // what each function does too (Compiled::effects).
-EXPORT(fut_infer_effects) void futInferEffects(int on) { inferEffectsWanted = on; }
+EXPORT(fut_infer_effects) void futInferEffects(int on) { inferEffectsWanted = on, mapShowsEffects = on & 1; }  // 1: --effects; 2: --json (deep hashes)
 EXPORT(fut_map) int futMap(int pub, int json, const char* query, const char* program, int budget) { return printMap(last, pub, json, query, program, budget); }
 // A fut function JavaScript holds (pinned as id), called with args (a JSON array): its result as JSON text. An
 // error in it propagates as a fut exception. Called directly while an extern call is in progress (a callback, as

@@ -1199,7 +1199,7 @@ export async function createFut(opts) {
     },
     async map(file, pub, json, only, effects, budget = 64000) {  // only: names, space-separated; budget: tokens (0: no limit)  // fut map: the packages, files and declarations the program uses; exit status
       path = file;
-      ex.fut_infer_effects(effects ? 1 : 0);  // --effects: and what each function does
+      ex.fut_infer_effects((effects ? 1 : 0) | (json ? 2 : 0));  // --effects: and what each function does (--json: its deep hash)
       if (!(await compileWith(() => withStr(path, (p) => ex.fut_compile(p, 0, 0, 0, 0))))) return 2;
       const n = withStr(only ?? "", (o) => withStr(path, (p) => ex.fut_map(pub ? 1 : 0, json ? 1 : 0, o, p, budget)));
       if (!n && only) write(2, `nothing matches '${only}'\n`);
