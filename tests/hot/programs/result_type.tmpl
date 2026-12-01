@@ -1,0 +1,7 @@
+fn half(n)@SIG@ { return @BODY@ }
+fn show() { return half(4) + 1 }
+fn main() { var last = 0
+  while true { var v = show()
+    if v != last { print(v) last = v }
+    if v == "h1" { return }
+    sleep(0.01) } }

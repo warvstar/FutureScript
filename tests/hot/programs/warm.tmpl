@@ -1,0 +1,7 @@
+fn step(x) { return x * 0 + @K@ }
+fn tick(n) { var v = 0  var f = [step]  for i in 0..n { v = f[0](i) } return v }
+fn main() { var ticks = 0  var n = 300
+  while true { var v = tick(n)
+    if v == 7 { ticks += 1  n = 10 }
+    if ticks == 6 { print("done") return }
+    sleep(0.01) } }

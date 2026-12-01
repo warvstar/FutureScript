@@ -1,0 +1,4 @@
+import "geom"
+@TAG@
+fn main() { var last = ""
+  for i in 0..80 { var v = tag("" + geom.area(1)) if v != last { print(v) last = v } sleep(0.03) } }

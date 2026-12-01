@@ -1,0 +1,8 @@
+fn now() { return clock() }
+fn stamp()@SIG@ { return "t" + str(now() > 0) }
+fn main() { var last = ""
+  while true { var v = ""
+    try { v = stamp() } catch e { v = "denied" }
+    if v != last { print(v) last = v }
+    if v == "ttrue" { return }
+    sleep(0.01) } }

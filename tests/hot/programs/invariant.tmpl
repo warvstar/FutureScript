@@ -1,0 +1,10 @@
+class Acct {
+  var n = 0
+@INV@  fn take() { self.n -= 1  return self.n }
+}
+fn main() { var a = Acct()
+  while true { var v = "ok"
+    for i in 0..2000 { a.n = 0  try { a.take() } catch e { v = "caught" } }
+    print(v)
+    if v == "caught" { return }
+    sleep(0.01) } }

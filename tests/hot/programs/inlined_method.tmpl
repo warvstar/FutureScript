@@ -1,0 +1,10 @@
+class P {
+  fn init(k) { self.k = k }
+  fn val(x) { return x * 0 + self.k + @K@ }
+}
+fn main() { var last = 0  var p = P(0)
+  while true { var v = 0
+    for i in 0..2000 { v = p.val(i) + p.val(i + 1) }
+    if v != last { print(v) last = v }
+    if v == 14 { return }
+    sleep(0.01) } }

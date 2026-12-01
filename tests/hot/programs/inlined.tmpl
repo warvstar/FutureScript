@@ -1,0 +1,8 @@
+fn val(x) { return x * 0 + @K@ }
+fn show(x) { return val(x) + val(x + 1) }
+fn main() { var last = 0
+  while true { var v = 0
+    for i in 0..2000 { v = show(i) + val(i) }
+    if v != last { print(v) last = v }
+    if v == 21 { return }
+    sleep(0.01) } }

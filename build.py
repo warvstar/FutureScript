@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Build and test fut.   python3 build.py [build | debug | wasm [--threads] | test [--debug | --wasm | --wasm-mt] [NAME...] | tsan [N] [NAME...] | fuzz [N] | gpu [--check] | clean]"""
-import hashlib, json, os, random, re, shutil, subprocess, sys, tempfile, time
+import hashlib, json, os, random, re, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -186,13 +186,14 @@ def runner(exe):
             *(["FUT_INTERP=1"] if getattr(exe, "interp", False) else []), "node", str(ROOT / "web" / "run.mjs")]
 
 
-def run_job(cmd, timeout=60):
+def run_job(cmd, timeout=60, env=None):
     """subprocess.run for a test job, except that one running past timeout fails alone (status -9, its stderr says
     so) rather than stopping the whole run, and leaves where it was in build/hang/: Node's diagnostic report (its JS
     stack and what its event loop waits on) and, on macOS, a sample of its threads. For a rare hang."""
     hang = ROOT / "build" / "hang"
     node = "node" in cmd
-    env = dict(os.environ, NODE_OPTIONS=(os.environ.get("NODE_OPTIONS", "") + f" --report-on-signal --report-signal=SIGUSR2 --report-directory={hang}").strip()) if node else None
+    if node:
+        env = dict(env or os.environ, NODE_OPTIONS=(os.environ.get("NODE_OPTIONS", "") + f" --report-on-signal --report-signal=SIGUSR2 --report-directory={hang}").strip())
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
     try:
         out, err = p.communicate(timeout=timeout)
@@ -218,9 +219,8 @@ def test(exe, only=()):
     """Each tests/*.fut lists `// expect: <line>` for stdout and optionally `// error: <text>` lines for stderr.
     A sibling .stderr file instead matches the complete diagnostic output and requires exit status 1.
     Each tests/specs/*.fut is run with `fut test` and must pass. Everything runs at once, one job per core;
-    a hot-reload test that fails under that load (they are timed) is rerun alone before it counts.
+    the hot reloads (tests/hot), if they fail under that load (they are timed), are rerun alone before they count.
     `only` keeps the jobs whose name contains any of its words."""
-    shutil.rmtree(ROOT / "build" / "hot", ignore_errors=True)
 
     def program(t, exe=exe):
         src = t.read_text()
@@ -264,6 +264,15 @@ def test(exe, only=()):
         last = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "no output"
         return f"web/{t.name} ({last})", r.returncode == 0, (r.stdout + r.stderr).strip().replace("\n", "\n  ")
 
+    def hot(name, exe=exe):  # tests/hot: native fut test runs each program with -w on exe (FUT_HOT), split when exe is
+        harness = exe if exe.suffix != ".wasm" else OUT
+        if not harness.exists():
+            return f"{name} (skipped: python3 build.py builds the fut that runs it)", True, ""
+        env = dict(os.environ, FUT_HOT=str(Path(exe).resolve()), FUT_HOT_SPLIT="1" if getattr(exe, "split", False) else "0")
+        r = run_job([str(harness), "test", "--timeout", "300", "--jobs", "8", str(ROOT / "tests" / "hot" / "hot_test.fut")], timeout=600, env=env)
+        last = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "no output"
+        return f"{name} ({last})", r.returncode == 0, (r.stdout + r.stderr).strip().replace("\n", "\n  ")
+
     def check(name, fn, exe=exe):
         ok, detail = fn(exe)
         return name, ok, detail
@@ -276,7 +285,7 @@ def test(exe, only=()):
     # (FUT_INTERP=1): nothing else runs the interpreter, which a new helper or instruction can break
     interp = Interp(exe) if exe.name == "fut.wasm" and not os.environ.get("FUT_INTERP") else None
 
-    jobs = ([("hot reload: " + n, lambda n=n, f=f: check("hot reload: " + n, f)) for n, f in HOT_TESTS]  # the slowest (they sleep) start first
+    jobs = ([("hot/hot_test.fut", lambda: hot("hot/hot_test.fut"))]  # the slowest (they sleep) start first
             + [(t.name, lambda t=t: program(t)) for t in sorted((ROOT / "tests").glob("*.fut"))]
             + [("specs/" + t.name, lambda t=t: spec(t)) for t in sorted((ROOT / "tests" / "specs").glob("*.fut"))
                if not (exe.suffix == ".wasm" and t.name in NATIVE_SPECS) and not (exe.suffix != ".wasm" and t.name in WASM_SPECS)]
@@ -291,7 +300,7 @@ def test(exe, only=()):
             + (isolateJobs(exe, 4) if exe == OUT else [])
             + [("patch: " + t.name, lambda t=t: patched(t)) for t in sorted((ROOT / "tests").glob("*.fut"))
                if exe.suffix != ".wasm" and not t.with_suffix(".stderr").exists() and "// error:" not in t.read_text()]
-            + ([("split: hot reload: " + n, lambda n=n, f=f: check("split: hot reload: " + n, f, split)) for n, f in HOT_TESTS]
+            + ([("split: hot/hot_test.fut", lambda: hot("split: hot/hot_test.fut", split))]
                + [("split: " + t.name, lambda t=t: ("split: " + t.name, *program(t, split)[1:])) for t in sorted((ROOT / "tests").glob("*.fut")) if threaded(t)]
                + [("split: specs/" + t.name, lambda t=t: ("split: " + (r := spec(t, "specs", split))[0], *r[1:]))
                   for t in sorted((ROOT / "tests" / "specs").glob("*.fut")) if t.name not in NATIVE_SPECS | OPT_SPECS and threaded(t)]
@@ -313,9 +322,9 @@ def test(exe, only=()):
     start = time.time()
     with ThreadPoolExecutor(os.cpu_count() or 8) as ex:
         results = list(ex.map(lambda job: job(), jobs))
-    hot = {"hot reload: " + n: (f, exe) for n, f in HOT_TESTS} | ({"split: hot reload: " + n: (f, split) for n, f in HOT_TESTS} if split else {})
-    retried = [name for name, ok, _ in results if not ok and name in hot]
-    results = [check(name, *hot[name]) if name in retried else (name, ok, detail) for name, ok, detail in results]
+    again = {"hot/hot_test.fut": exe} | ({"split: hot/hot_test.fut": split} if split else {})
+    retried = [name for name, ok, _ in results if not ok and name.split(" (")[0] in again]
+    results = [hot(name.split(" (")[0], again[name.split(" (")[0]]) if name in retried else (name, ok, detail) for name, ok, detail in results]
     failed = 0
     for name, ok, detail in results:
         print(f"{'ok  ' if ok else 'FAIL'} {name}")
@@ -325,326 +334,6 @@ def test(exe, only=()):
     print(("all tests passed" if not failed else f"{failed} failed") + f" in {time.time() - start:.1f}s"
           + (f" (rerun alone: {', '.join(retried)})" if retried else ""))
     return failed
-
-
-def live(exe, files, edits, settle=0.4, timeout=6, flags=()):
-    """Run files[0] with -w, apply edits [(file, text)] one at a time while it runs (file "<stdin>" types the
-    text into its live REPL); return (stdout, stderr)."""
-    (ROOT / "build" / "hot").mkdir(parents=True, exist_ok=True)
-    d = Path(tempfile.mkdtemp(dir=ROOT / "build" / "hot"))  # each test its own directory: they run at once
-    for name, text in files.items():
-        (d / name).parent.mkdir(parents=True, exist_ok=True)
-        (d / name).write_text(text)
-    p = subprocess.Popen([*runner(exe), *flags, "-w", str(d / next(iter(files)))], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    for name, text in edits:
-        time.sleep(settle)
-        if name == "<stdin>":
-            p.stdin.write(text), p.stdin.flush()
-        else:
-            (d / name).write_text(text)
-    try:
-        out, err = p.communicate(timeout=timeout if p.poll() is None else 1)
-    except subprocess.TimeoutExpired:
-        p.kill()
-        out, err = p.communicate()
-    return out, err
-
-
-def hot_methods_and_main(exe):
-    """Patch a method; a syntax error keeps the old code running; editing main() restarts it."""
-    prog = ("class Gen {{ fn value() {{ return {v} }} }}\n"
-            "fn main() {{ var g = Gen() var last = 0\n"
-            "  while true {{ var v = g.value()\n"
-            "    if v != last {{ print(\"{{v}}{tag}\") last = v }}\n"
-            "    if v == 3 {{ return }}\n"
-            "    sleep(0.01) }} }}\n")
-    out, err = live(exe, {"a.fut": prog.format(v=1, tag="a")},
-                    [("a.fut", prog.format(v=2, tag="a")), ("a.fut", prog.format(v="(", tag="a")),
-                     ("a.fut", prog.format(v=2, tag="b")), ("a.fut", prog.format(v=3, tag="b"))])
-    ok = out.split() == ["1a", "2a", "2b", "3b"] and "restarting" in err and "error: unexpected" in err
-    return ok, f"stdout: {out!r}\n  stderr: {err!r}"
-
-
-def hot_imports_stale_hook(exe):
-    """Edits to an imported file patch in; a no-op save changes nothing; reload() runs after each patch;
-    changing a function's parameters while an old frame still calls it is a clean runtime error."""
-    main = ("import \"lib.fut\"\n"
-            "fn reload() { print(\"hook\") }\n"
-            "fn spin() { var last = 0\n"
-            "  while true { var r = f(1)\n"
-            "    if r != last { print(r) last = r }\n"
-            "    sleep(0.01) } }\n"
-            "fn main() { spin() }\n")
-    out, err = live(exe, {"m.fut": main, "lib.fut": "pub fn f(a) { return a }\n"},
-                    [("lib.fut", "pub fn f(a) { return a + 1 }\n"), ("m.fut", main),
-                     ("lib.fut", "pub fn f(a, b) { return b }\n"), ("m.fut", main.replace("f(1)", "f(1, 7)")),
-                     ("m.fut", main.replace("f(1)", "f(1, 7)") + "\n")], timeout=1)
-    # lib change -> patch + hook; no-op save; arity change alone fails to compile (m.fut still calls f(1));
-    # fixing the caller patches it, but spin()'s running frame is old code -> stale-call error; the next
-    # save reruns main() and the new spin() prints 7.
-    ok = (out.split()[:3] == ["1", "hook", "2"] and out.split()[-1] == "7" and "no code changes" in err
-          and "expects 2 arguments" in err and "stale call to 'f'" in err)
-    return ok, f"stdout: {out!r}\n  stderr: {err!r}"
-
-
-def hot_repl_and_reset(exe):
-    """Lines typed into a running program run in it; editing a var's declaration resets it (other state survives);
-    functions defined at the REPL outlive file reloads; after a runtime error the REPL can still inspect state."""
-    prog = ("class P {{ fn init(hp) {{ self.hp = hp }} }}\nvar p = P(10)\nvar speed = {s}\nvar hits = 0\n"
-            "fn main() {{ var n = 0\n  while n < 100 {{ n += 1 hits += 1 sleep(0.02) }}\n  print(\"end {{p.hp}} {{speed}}\")\n  nil.x }}\n")
-    out, err = live(exe, {"g.fut": prog.format(s=5)},
-                    [("<stdin>", "p.hp\np.hp = 99\nfn twice(x) {\n  return x * 2 }\n"), ("<stdin>", "twice(speed)\n"),
-                     ("g.fut", prog.format(s=7)), ("<stdin>", "twice(speed)\nhits > 0\n")] + [("<stdin>", "")] * 6 +
-                    [("<stdin>", "speed + 1\n")], settle=0.3, timeout=1)
-    ok = out.split() == ["10", "10", "14", "true", "end", "99", "7", "8"] and "reset speed" in err and "nil has no field" in err
-    return ok, f"stdout: {out!r}\n  stderr: {err!r}"
-
-
-def hot_reclaim(exe):
-    """Many reloads of a running program must not grow live machine code without bound."""
-    prog = "fn body() {{ var x = {n} {pad} return x }}\nfn main() {{ while true {{ body() sleep(0.005) }} }}\n"
-    pad = " ".join(f"x = x + {i}" for i in range(400))
-    out, err = live(exe, {"r.fut": prog.format(n=0, pad=pad)},
-                    [("r.fut", prog.format(n=i, pad=pad)) for i in range(1, 25)], settle=0.25, timeout=1)
-    sizes = [int(m) for m in re.findall(r"(\d+) KB code", err)]
-    ok = len(sizes) >= 20 and max(sizes) <= 2 * sizes[0] + 64
-    return ok, f"code sizes KB: {sizes}\n  stderr tail: {err[-300:]!r}"
-
-
-def hot_reload_rollback(exe):
-    """A reload whose new top level fails is undone: the data it changed and its code. The next good reload
-    initializes the var the failed one added."""
-    head = "var hp = 10\nvar hist = []\n"
-    main = "fn main() { var last = 0\n  while true { var v = tick()\n    if v != last { print(\"v{v} hp{hp}\") last = v }\n    if v == 3 { return }\n    sleep(0.01) } }\n"
-    bad = head + "fn fail() { hp = 0 hist.push(1) throw \"migration failed\" }\nvar boom = fail()\nfn tick() { return 2 }\n" + main
-    good = head + "var boom = 5\nfn tick() { return boom - 2 + len(hist) }\n" + main
-    out, err = live(exe, {"t.fut": head + "fn tick() { return 1 }\n" + main}, [("t.fut", bad), ("t.fut", good)])
-    ok = out.split() == ["v1", "hp10", "v3", "hp10"] and "migration failed" in err and "reload rolled back" in err
-    return ok, f"stdout: {out!r}\n  stderr: {err!r}"
-
-
-def hot_result_type(exe):
-    """Callers compiled while a function declared `: num` rely on that; changing its result type recompiles them."""
-    prog = ("fn half(n){sig} {{ return {body} }}\n"
-            "fn show() {{ return half(4) + 1 }}\n"
-            "fn main() {{ var last = 0\n"
-            "  while true {{ var v = show()\n"
-            "    if v != last {{ print(v) last = v }}\n"
-            "    if v == \"h1\" {{ return }}\n"
-            "    sleep(0.01) }} }}\n")
-    out, err = live(exe, {"r.fut": prog.format(sig=": num", body="n / 2")}, [("r.fut", prog.format(sig=": str", body="\"h\""))])
-    ok = out.split() == ["3", "h1"]
-    return ok, f"stdout: {out!r}\n  stderr: {err!r}"
-
-
-def hot_optional(exe):
-    """A function gains an optional parameter: its callers recompile and keep passing one argument (the other is
-    nil), including the copy inlined into running optimized code. (Old code still running that calls it directly
-    traps as a stale call, as for any change to a function's parameters.)"""
-    prog = ("fn tag(x{p}) {{ return {body} }}\n"
-            "fn show(i) {{ return tag(1) }}\n"
-            "fn main() {{ var last = \"\"\n"
-            "  while true {{ var v = \"\"\n"
-            "    for i in 0..2000 {{ v = show(i) }}\n"
-            "    if v != last {{ print(v) last = v }}\n"
-            "    if v == \"b1nil\" {{ return }}\n"
-            "    sleep(0.01) }} }}\n")
-    out, err = live(exe, {"o.fut": prog.format(p="", body="\"a{x}\"")}, [("o.fut", prog.format(p=", y?", body="\"b{x}{y}\""))])
-    ok = out.split() == ["a1", "b1nil"]
-    return ok, f"stdout: {out!r}\n  stderr: {err!r}"
-
-
-def hot_inlined(exe):
-    """A function the optimizing tier inlined into hot callers (and into a loop running in optimized code) changes:
-    the next calls, and the running loop's next iteration, see the new body."""
-    prog = ("fn val(x) {{ return x * 0 + {k} }}\n"
-            "fn show(x) {{ return val(x) + val(x + 1) }}\n"
-            "fn main() {{ var last = 0\n"
-            "  while true {{ var v = 0\n"
-            "    for i in 0..2000 {{ v = show(i) + val(i) }}\n"
-            "    if v != last {{ print(v) last = v }}\n"
-            "    if v == 21 {{ return }}\n"
-            "    sleep(0.01) }} }}\n")
-    out, err = live(exe, {"inl.fut": prog.format(k=1)}, [("inl.fut", prog.format(k=7))])
-    ok = out.split() == ["3", "21"]
-    # and one reloaded while the loop is in a call (spin's, or sleep's): no iteration after it may run the old val()
-    # inlined. ver() is called (it loops), so new from the next call on (an old one may be running when the reload
-    # comes): a new ver() then an old val() is what's wrong.
-    prog2 = ("fn val() {{ return {k} }}\n"
-             "fn ver() {{ for i in 0..1 {{ }} return {k} }}\n"
-             "fn spin() {{ var t = 0  for i in 0..3000 {{ t += i }} return t }}\n"
-             "fn main() {{ var a = 0  var last = 0\n"
-             "  while true {{ var v = val()\n"
-             "    if a == 7 && v != 7 {{ print(\"stale\") }}\n"
-             "    if v != last {{ print(v) last = v }}\n"
-             "    if v == 7 {{ return }}\n"
-             "    spin()  sleep(0.001)  a = ver() }} }}\n")
-    out2, err2 = live(exe, {"inl2.fut": prog2.format(k=1)}, [("inl2.fut", prog2.format(k=7))])
-    ok = ok and out2.split() == ["1", "7"]
-    return ok, f"stdout: {out!r} {out2!r}\n  stderr: {err!r} {err2!r}"
-
-
-def hot_warm(exe):
-    """A function in tier 2 changes: its new body starts nearly hot (seedHot), back in tier 2 after its 60 calls since
-    the reload rather than 1000. (Called through a list, so main's tier 2 doesn't inline it.)"""
-    if getattr(exe, "split", False):
-        return True, ""  # (a split program's instance only applies patches: it has no tier 2)
-    prog = ("fn step(x) {{ return x * 0 + {k} }}\n"
-            "fn tick(n) {{ var v = 0  var f = [step]  for i in 0..n {{ v = f[0](i) }} return v }}\n"
-            "fn main() {{ var ticks = 0  var n = 300\n"
-            "  while true {{ var v = tick(n)\n"
-            "    if v == 7 {{ ticks += 1  n = 10 }}\n"
-            "    if ticks == 6 {{ print(\"done\") return }}\n"
-            "    sleep(0.01) }} }}\n")
-    out, err = live(exe, {"w.fut": prog.format(k=1)}, [("w.fut", prog.format(k=7))], settle=1.0, flags=("-v",))
-    after = err.split("patched step", 1)
-    ok = out.split() == ["done"] and len(after) == 2 and "tier 2: step" in after[0] and "tier 2: step" in after[1]
-    return ok, f"stdout: {out!r}\n  stderr: {err[-600:]!r}"
-
-
-def hot_inlined_method(exe):
-    """A method the optimizing tier inlined (its receiver's class checked) changes: the running loop sees the new body."""
-    prog = ("class P {{\n  fn init(k) {{ self.k = k }}\n  fn val(x) {{ return x * 0 + self.k + {k} }}\n}}\n"
-            "fn main() {{ var last = 0  var p = P(0)\n"
-            "  while true {{ var v = 0\n"
-            "    for i in 0..2000 {{ v = p.val(i) + p.val(i + 1) }}\n"
-            "    if v != last {{ print(v) last = v }}\n"
-            "    if v == 14 {{ return }}\n"
-            "    sleep(0.01) }} }}\n")
-    out, err = live(exe, {"m.fut": prog.format(k=1)}, [("m.fut", prog.format(k=7))])
-    ok = out.split() == ["2", "14"]
-    return ok, f"stdout: {out!r}\n  stderr: {err!r}"
-
-
-def hot_invariant(exe):
-    """A class gains an invariant while its methods run optimized: the next outside call that breaks it raises."""
-    prog = ("class Acct {{\n  var n = 0\n{inv}  fn take() {{ self.n -= 1  return self.n }}\n}}\n"
-            "fn main() {{ var a = Acct()\n"
-            "  while true {{ var v = \"ok\"\n"
-            "    for i in 0..2000 {{ a.n = 0  try {{ a.take() }} catch e {{ v = \"caught\" }} }}\n"
-            "    print(v)\n"
-            "    if v == \"caught\" {{ return }}\n"
-            "    sleep(0.01) }} }}\n")
-    out, err = live(exe, {"acct.fut": prog.format(inv="")}, [("acct.fut", prog.format(inv="  invariant self.n >= 0\n"))])
-    lines = out.split()
-    ok = lines and lines[-1] == "caught" and set(lines) <= {"ok", "caught"}
-    return ok, f"stdout: {out!r}\n  stderr: {err!r}"
-
-
-def hot_collection_notice(exe):
-    initial = "class State { var ready = false }\nvar existing = State()\nfn main() { while !existing.ready { sleep(0.01) } }\n"
-    updated = initial.replace("var ready", "var items = [] var ready") + (
-        "fn reload() { print(existing.items, State().items) existing.ready = true }\n")
-    out, err = live(exe, {"state.fut": initial}, [("state.fut", updated)])
-    return (out.strip() == "nil []" and "State.items starts as [] on construction" in err), f"stdout: {out!r}\nstderr: {err!r}"
-
-
-def hot_var_type(exe):
-    """A top-level var's type is checked at stores from the REPL too; changing it recompiles the functions that store."""
-    prog = ("var level{sig}\nfn set(v) {{ level = v }}\n"
-            "fn main() {{ while true {{ try {{ set(\"s\") print(\"ok {{level}}\") return }} catch e {{ }} sleep(0.01) }} }}\n")
-    out, err = live(exe, {"v.fut": prog.format(sig=": num = 0")},
-                    [("<stdin>", "level = \"x\"\nlevel\n"), ("v.fut", prog.format(sig=": str = \"a\""))])
-    ok = out.split() == ["0", "ok", "s"] and "var 'level' must be num, got a string [type]" in err  # a literal: a compile error
-    return ok, f"stdout: {out!r}\n  stderr: {err!r}"
-
-
-def hot_effects(exe):
-    """Changing a function's declared effects takes effect at the next call, like a changed result type: a call that
-    its old declaration forbade succeeds once the new one allows it."""
-    prog = ("fn now() {{ return clock() }}\n"  # undeclared: checked when it runs (a direct clock() is a compile error under ! io)
-            "fn stamp(){sig} {{ return \"t\" + str(now() > 0) }}\n"
-            "fn main() {{ var last = \"\"\n"
-            "  while true {{ var v = \"\"\n"
-            "    try {{ v = stamp() }} catch e {{ v = \"denied\" }}\n"
-            "    if v != last {{ print(v) last = v }}\n"
-            "    if v == \"ttrue\" {{ return }}\n"
-            "    sleep(0.01) }} }}\n")
-    out, err = live(exe, {"e.fut": prog.format(sig=" ! io")}, [("e.fut", prog.format(sig=" ! io, clock"))])
-    ok = out.split() == ["denied", "ttrue"]
-    return ok, f"stdout: {out!r}\n  stderr: {err!r}"
-
-
-def hot_packages(exe):
-    """Across packages: a private addition in a dependency recompiles only that package, an edit to its body
-    takes effect, and (wasm) an edited JS module replaces the functions bound to it; a broken edit keeps the old."""
-    wasm = exe.suffix == ".wasm"
-    prog = ('import "geom"\n' + ('extern tag fn tag(str): str\n' if wasm else 'fn tag(s) { return s }\n') +
-            'fn main() { var last = ""\n  for i in 0..80 { var v = tag("" + geom.area(1)) if v != last { print(v) last = v } sleep(0.03) } }\n')
-    files = {"hp/app/main.fut": prog, "hp/app/fut.pkg": "name app\ndep geom ../geom\n" + ("js tag ./tag.js\n" if wasm else ""),
-             "hp/app/tag.js": "export const tag = (s) => s;\n",
-             "hp/geom/fut.pkg": "name geom\n", "hp/geom/geom.fut": "pub fn area(r) { return r * 3 }\n"}
-    edits = [("hp/geom/geom.fut", "pub fn area(r) { return r * 3 }\nfn extra() { return 1 }\n"),
-             ("hp/geom/geom.fut", "pub fn area(r) { return r * 4 }\nfn extra() { return 1 }\n")]
-    if wasm:
-        edits += [("hp/app/tag.js", "export const tag = (s) => {\n"), ("hp/app/tag.js", "export const tag = (s) => s + '!';\n")]
-    out, err = live(exe, files, edits, settle=0.5, timeout=8)
-    logs = [l for l in err.splitlines() if l.startswith("[fut] added") or l.startswith("[fut] patched")]
-    want = ["3", "4"] + (["4!"] if wasm else [])
-    ok = (out.splitlines() == want and logs and "added geom/geom.extra" in logs[0] and "main" not in logs[0]
-          and (not wasm or "cannot load module" in err))
-    return ok, f"out: {out!r}\n  err: {err!r}"
-
-
-def hot_isolates(exe):
-    """A reload with isolates running: each stops, runs the new top level and reload() in a transaction of its own,
-    and all commit or all roll back. Here a part that fails in a worker only undoes the reload everywhere (main's
-    reload() too), and the next one gives each isolate its own new var and reload() run. Main waits in recv() all
-    along, and reloads from there. (Native, and fut-mt.wasm: in fut.wasm, isolates run on one thread, and a reload
-    waits until they have ended.)"""
-    if exe.name in ("fut.wasm", "fut-small.wasm"):
-        return True, "not in fut.wasm"
-    head = "var who = \"main\"\nvar reloads = 0\nfn reload() { reloads += 1 }\n"
-    rest = ("fn worker(i, c) { who = \"w{i}\"  var last = 0\n"
-            "  while true { var v = tick()\n    if v != last { c.send(report(i, v))  last = v }\n    if v == 3 { return }\n    sleep(0.01) } }\n"
-            "fn main() { var c = channel(16)\n  for i in 0..3 { spawn worker(i, c) }\n"
-            "  for n in 0..6 { print(c.recv()) }\n  print(\"main r{reloads}\") }\n")
-    first = head + "fn tick() { return 1 }\nfn report(i, v) { return \"w{i}:v{v}\" }\n" + rest
-    bad = (head + "fn fail() { if who != \"main\" { throw \"worker migration failed\" }  return 1 }\nvar boom = fail()\n"
-           "fn tick() { return 2 }\nfn report(i, v) { return \"w{i}:v{v}\" }\n" + rest)
-    good = head + "var k = 7\nfn tick() { return 3 }\nfn report(i, v) { return \"w{i}:v{v}:k{k}:r{reloads}:{who}\" }\n" + rest
-    out, err = live(exe, {"i.fut": first}, [("i.fut", bad), ("i.fut", good)], settle=0.6)
-    want = sorted([f"w{i}:v1" for i in range(3)] + [f"w{i}:v3:k7:r1:w{i}" for i in range(3)])
-    lines = out.splitlines()
-    ok = (sorted(lines[:-1]) == want and lines[-1:] == ["main r1"]
-          and "reload failed in isolate" in err and "worker migration failed" in err and "reload rolled back" in err)
-    return ok, f"stdout: {out!r}\n  stderr: {err!r}"
-
-
-def hot_enum(exe):
-    """A variant added while running: the reload fails while a match without else misses it, and patches in once
-    the match has its arm."""
-    prog = ("enum Op { Inc Dec@EXTRA }\n"
-            "fn step(o, n) { match o { Inc { return n + 1 } Dec { return n - 1 }@ARM } }\n"
-            "fn main() { var last = 0\n"
-            "  while true { var v = step(@OP, 5)\n"
-            "    if v != last { print(v) last = v }\n"
-            "    if v == 10 { return }\n"
-            "    sleep(0.01) } }\n")
-    def v(extra, arm, op): return prog.replace("@EXTRA", extra).replace("@ARM", arm).replace("@OP", op)
-    out, err = live(exe, {"a.fut": v("", "", "Op.Inc")},
-                    [("a.fut", v(" Twice", "", "Op.Inc")), ("a.fut", v(" Twice", " Twice { return n * 2 }", "Op.Twice"))])
-    ok = out.split() == ["6", "10"] and "match on Op misses Twice" in err
-    return ok, f"stdout: {out!r}\n  stderr: {err!r}"
-
-
-HOT_TESTS = [("new collection fields on existing instances", hot_collection_notice),
-             ("an enum's new variant and an exhaustive match", hot_enum),
-             ("methods, errors, main restart", hot_methods_and_main),
-             ("packages: per-package recompiles, JS modules", hot_packages),
-             ("a changed effect declaration takes effect", hot_effects),
-             ("a changed result type recompiles callers", hot_result_type),
-             ("a function inlined into running optimized code changes", hot_inlined),
-             ("a function gains an optional parameter", hot_optional),
-             ("a class with optimized methods gains an invariant", hot_invariant),
-             ("a method inlined into running optimized code changes", hot_inlined_method),
-             ("a function in tier 2 changes: its new body starts nearly hot", hot_warm),
-             ("a var's type, from the REPL and changed", hot_var_type),
-             ("a failed reload rolls back", hot_reload_rollback),
-             ("imports, no-op, hook, stale arity", hot_imports_stale_hook),
-             ("live REPL, var reset", hot_repl_and_reset),
-             ("code reclamation", hot_reclaim),
-             ("isolates: each reloads, all commit or all roll back", hot_isolates)]
 
 
 def runner_ts(exe):

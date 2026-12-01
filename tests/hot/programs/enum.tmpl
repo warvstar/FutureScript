@@ -1,0 +1,7 @@
+enum Op { Inc Dec@EXTRA@ }
+fn step(o, n) { match o { Inc { return n + 1 } Dec { return n - 1 }@ARM@ } }
+fn main() { var last = 0
+  while true { var v = step(@OP@, 5)
+    if v != last { print(v) last = v }
+    if v == 10 { return }
+    sleep(0.01) } }

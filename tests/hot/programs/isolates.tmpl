@@ -1,0 +1,13 @@
+var who = "main"
+var reloads = 0
+fn reload() { reloads += 1 }
+@PART@
+fn worker(i, c) { who = "w{i}"  var last = 0
+  while true { var v = tick()
+    if v != last { c.send(report(i, v))  last = v }
+    if v == 3 { return }
+    sleep(0.01) } }
+fn main() { var c = channel(16)
+  for i in 0..3 { spawn worker(i, c) }
+  for n in 0..6 { print(c.recv()) }
+  print("main r{reloads}") }

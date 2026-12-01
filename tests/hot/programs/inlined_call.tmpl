@@ -1,0 +1,9 @@
+fn val() { return @K@ }
+fn ver() { for i in 0..1 { } return @K@ }
+fn spin() { var t = 0  for i in 0..3000 { t += i } return t }
+fn main() { var a = 0  var last = 0
+  while true { var v = val()
+    if a == 7 && v != 7 { print("stale") }
+    if v != last { print(v) last = v }
+    if v == 7 { return }
+    spin()  sleep(0.001)  a = ver() } }
