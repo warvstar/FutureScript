@@ -3,6 +3,9 @@
 // recs whose type is t
 pub fn all(recs: list, t: str): list
 
+// from's files and directories copied into to (made)
+pub fn copyTree(from: str, to: str)
+
 pub fn exists(path: str): bool
 
 // the first of recs whose type is t ({}: none)
@@ -11,10 +14,16 @@ pub fn first(recs: list, t: str): map
 // fut with args -> {code, out, err, timedOut}; o: {env: {NAME: value} added to this program's, input, cwd}
 pub fn fut(args: list, o?): map
 
+// fut-run, beside fut: what runs a patch without the compiler
+pub fn futRun(): str
+
 pub var HERE
 
 // text's lines that are JSON objects, parsed
 pub fn jsonLines(text: str): list
+
+// text's lines, without the empty one after a last newline
+pub fn lines(text: str): list
 
 // programs/name, beside these tests
 pub fn program(name: str): str
@@ -24,6 +33,12 @@ pub fn records(path: str): list
 
 // d and all in it (nothing there: nothing done)
 pub fn removeTree(d: str)
+
+// s with each old made new
+pub fn replaced(s: str, old: str, new: str): str
+
+// the repository (tests/cli's parent's parent)
+pub var ROOT
 
 // a directory of name's own, empty: /tmp/fut-cli-<pid>/name
 pub fn scratch(name: str): str

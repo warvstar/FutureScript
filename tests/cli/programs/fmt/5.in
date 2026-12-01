@@ -1,0 +1,6 @@
+pub fn f(b:u8s):str? ! {
+return nil
+}
+pub fn g(b:u8s):Info? ! {
+return a?-b:c
+}

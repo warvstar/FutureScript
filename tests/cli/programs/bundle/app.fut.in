@@ -1,0 +1,7 @@
+import "tw" as tw
+extern "LIB" fn thrice(num): num
+extern fn strlen(str): long
+class Box { fn init(v) { self.v = v } fn get() { return self.v } }
+import "std/lists"
+var boxes = lists.map([1, 2, 3], fn(n) { return Box(tw.doubled(n)) })
+fn main() { print(lists.map(boxes, fn(b) { return b.get() }), strlen("four"), thrice(2)) }

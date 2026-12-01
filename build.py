@@ -656,40 +656,6 @@ def runner_json(exe):
     return ok, f"rc={r.returncode} statuses: {status}\n  stdout: {r.stdout[-1500:]!r}\n  stderr: {r.stderr[-500:]!r}"
 
 
-def runner_parallel(exe):
-    if exe.suffix == ".wasm":
-        return True, ""
-    with tempfile.TemporaryDirectory() as tmp:
-        d = Path(tmp)
-        (d / "fut.pkg").write_text("name jobs\n")
-        (d / "fut.test").write_text("jobs 4\nnative-libraries on-call\n")
-        def run(*args):
-            return subprocess.run([str(exe), "test", "--json", *args], cwd=d, capture_output=True, text=True, timeout=15)
-        suite = d / "jobs.fut"
-        suite.write_text('extern fn strlen(str): long !\nextern fn abort()\nvar n=0\n'
-                         'test "slow" { sleep(0.04) n=1 expect n==1 }\n'
-                         'test "untouched" { expect n==0 }\n'
-                         'test "effect" { exec(["/bin/sh","-c","echo once >> marker"]) print("captured") expect strlen("ab")==2 }\n'
-                         'test "crash" { abort() }\ntest "hang" { while true {} }\n'
-                         'test "after" { expect strlen("x")==1 }\ntest "pending" { expect todoFn() }\n')
-        result = run("--timeout", "1", "jobs.fut")
-        rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
-        reports = [t for t in rows if t["type"] == "test"]
-        ok = (result.returncode == 1 and [(t["name"], t["status"]) for t in reports] ==
-              [("slow","pass"), ("untouched","pass"), ("effect","pass"), ("crash","error"), ("hang","error"),
-               ("after","pass"), ("pending","pending")] and reports[2]["output"] == "captured\n"
-              and "crashed" in reports[3]["message"] and "timed out" in reports[4]["message"]
-              and (d / "marker").read_text().splitlines() == ["once"])
-        # A missing binding fails before any test runs, even if nothing calls it.
-        suite.write_text('extern fn fut_missing_parallel_test_symbol()\ntest "unused" { expect true }\n')
-        binding = run("jobs.fut")
-        ok = ok and binding.returncode == 2 and "no C function" in binding.stdout
-        suite.write_text('extern fn strlen(str): long !\ntest "seed" { expect strlen("ok")==2 }\n')
-        multi = run("jobs.fut", "jobs.fut")
-        ok = ok and multi.returncode == 0 and multi.stdout.count('"status":"pass"') == 2
-        return ok, f"{result.stdout} {result.stderr}\n{binding.stdout} {binding.stderr}\n{multi.stdout} {multi.stderr}"
-
-
 def runner_text(exe):
     """`fut test` (text) with a filter; a compile error; tests first: all pending, then all passing; todo() bodies."""
     d = ROOT / "build" / "spec"
@@ -1214,7 +1180,7 @@ def runner_codes(exe):
     tested = set(re.findall(r"\[([a-z-]+)\]", "".join((ROOT / "tests" / "specs" / f).read_text() for f in ["codes.fut", "codes_isolates.fut"])))
     exempt = {"not-in-interface": "needs packages: runner_packages checks it", "manifest": "needs a fut.pkg",
               "stale-call": "needs a hot reload", "memory": "needs memory to run out", "js": "needs JavaScript modules",
-              "isolate": "needs one isolate to fail while another runs", "replay": "needs fut --replay: runner_replay checks it",
+              "isolate": "needs one isolate to fail while another runs", "replay": "needs fut --replay: tests/cli/commands_test.fut checks it",
               **{c: "fut perf's finding: tests/cli/profile_test.fut checks it" for c in ("hot-alloc", "hot-generic", "hot-deopt", "hot-unoptimized")}}
     # every error the source raises states its code: a format string passed to ERR, rtError, fail or failAt starts "@code "
     uncoded = []
@@ -1305,58 +1271,6 @@ def runner_fmath(exe):
         return False, c.stderr
     r = subprocess.run([str(out), "200000"], capture_output=True, text=True, timeout=120)
     return r.returncode == 0, r.stdout
-
-
-REPLAY_SRC = """var t0 = clock()
-var xs = []
-for i in 0..ROLLS { xs.push(floor(random() * 1000)) }
-sleep(0.3)
-print("rolled {xs} after {floor((clock() - t0) * 10) / 10}s")
-try { env(3) } catch e { print(e) }
-"""  # env(3) raises: the log says "!", and the replay runs it again to raise the same way
-
-
-def runner_replay(exe):
-    """fut --record log / --replay log: a replay answers clock, random and the rest from the log (and skips sleeps), so
-    it prints what the recording did; a changed program raises [replay] where it first differs."""
-    if exe.suffix == ".wasm":
-        return True, ""  # (a native CLI option; the runtime part is the same code)
-    d = Path(tempfile.mkdtemp())
-    src, log = d / "r.fut", d / "r.log"
-    src.write_text(REPLAY_SRC.replace("ROLLS", "4"))
-    rec = subprocess.run([str(exe), "--record", str(log), str(src)], capture_output=True, text=True, timeout=60)
-    t = time.time()
-    rep = subprocess.run([str(exe), "--replay", str(log), str(src)], capture_output=True, text=True, timeout=60)
-    fast = time.time() - t < 0.25
-    src.write_text(REPLAY_SRC.replace("ROLLS", "5"))
-    bad = subprocess.run([str(exe), "--replay", str(log), str(src)], capture_output=True, text=True, timeout=60)
-    ok = (rec.stdout and rep.stdout == rec.stdout and "after 0.3s" in rep.stdout and fast and rec.returncode == rep.returncode == 0
-          and "[replay]" in bad.stderr and "operation 6: it calls random(), the recording sleep()" in bad.stderr
-          and "\nenv !\n" in log.read_text() and "must be a string" in rep.stdout)
-    return ok, f"record: {rec.stdout!r} {rec.stderr!r}\n  replay: {rep.stdout!r} {rep.stderr!r} fast={fast}\n  changed: {bad.stderr!r}"
-
-
-def runner_init(exe):
-    """fut init: a package that runs and passes its tests as made; a name from the directory; nothing overwritten."""
-    if exe.suffix == ".wasm":
-        return True, "native only"
-    d = Path(tempfile.mkdtemp(dir=ROOT / "build"))
-    run = lambda *a, cwd=d: subprocess.run([str(exe), *a], capture_output=True, text=True, timeout=60, cwd=cwd)
-    try:
-        a = run("init", "my-app")
-        p = d / "my-app"
-        r, t = run("my_app.fut", cwd=p), run("test", "my_app.fut", cwd=p)
-        again = run("init", "my-app")
-        (d / "old").mkdir()
-        (d / "old" / ".gitignore").write_text("node_modules")
-        b = run("init", cwd=d / "old")
-        ok = (a.returncode == 0 and (p / "fut.pkg").read_text().startswith("name my_app\n") and (p / "my_app.api").exists()
-              and r.stdout == "hello, world\n" and t.returncode == 0 and "1 passed" in t.stdout
-              and again.returncode == 1 and "already exists" in again.stderr
-              and b.returncode == 0 and (d / "old" / ".gitignore").read_text() == "node_modules\n.fut-cache/\n" and (d / "old" / "old.fut").exists())
-        return ok, f"init: {a.stdout!r} {a.stderr!r}\n  run: {r.stdout!r} {r.stderr!r}\n  test: {t.stdout!r}\n  again: {again.stderr!r}\n  existing dir: {b.stdout!r} {b.stderr!r}"
-    finally:
-        shutil.rmtree(d, ignore_errors=True)
 
 
 def runner_site(exe):
@@ -1527,84 +1441,6 @@ def runner_background(exe):
                 f"  seeded: {sd.stdout.splitlines()} {sd.stderr[-400:]!r}\n  bad: {[(k, b.returncode, b.stderr[-200:]) for k, b in bad.items()]}")
 
 
-def runner_fmt(exe):
-    """fut fmt: formatting, lexical guard, idempotence on the corpus, stdin, directory and check modes."""
-    if exe.suffix == ".wasm":
-        return True, ""  # the command is in the native driver
-
-    def run(*args, source=None):
-        return subprocess.run([str(exe), "fmt", *args], input=source, capture_output=True, timeout=10)
-
-    cases = [
-        (b'  fn  add( x,y ){\n\tvar m={x:x,y:y}// keep  this  \n return m.x+m.y\n }\n',
-         b'fn add(x, y) {\n  var m = {x: x, y: y}  // keep  this  \n  return m.x + m.y\n}\n'),
-        (b'var xs=[\r\n 1,2,\r\n      3\r\n  ]\r\nvar s="line\r\n{xs.join(", ")} {xs[ 0 ]=}"\r\n',
-         b'var xs = [\r\n  1, 2,\r\n  3\r\n]\r\nvar s = "line\r\n{xs.join(", ")} {xs[ 0 ]=}"\r\n'),
-        (b'fn f(xs:list< num >):num?{\nreturn xs[- 1: 2][ 0 ]?1:2\n}\n',
-         b'fn f(xs: list<num>): num? {\n  return xs[-1:2][0] ? 1 : 2\n}\n'),
-        (b'import "std/ui"\nview V{\nbutton .some-name.col-md-1 id:"v" on click {n+=1}\ntext 1+n\n}\n',
-         b'import "std/ui"\nview V {\n  button .some-name.col-md-1 id: "v" on click { n += 1 }\n  text 1+n\n}\n'),
-        (b'var m=x<0?-x:x\nvar n=x?!y:-x\nfn g(a:num?) {}\n',
-         b'var m = x < 0 ? -x : x\nvar n = x ? !y : -x\nfn g(a: num?) {}\n'),
-        (b'pub fn f(b:u8s):str? ! {\nreturn nil\n}\npub fn g(b:u8s):Info? ! {\nreturn a?-b:c\n}\n',
-         b'pub fn f(b: u8s): str? ! {\n  return nil\n}\npub fn g(b: u8s): Info? ! {\n  return a ? -b : c\n}\n'),
-        (b'fn e(raw,\n  key) {\nvar x = 1\n}\n', b'fn e(raw,\n  key) {\n  var x = 1\n}\n'),
-        (b'fn f(){\nreturn\n( 1 )\n}\n\n\nvar xs=[1,2]\n',
-         b'fn f() {\n  return\n  (1)\n}\n\nvar xs = [1, 2]\n'),
-    ]
-    for src, want in cases:
-        r = run("--stdin", source=src)
-        if r.returncode or r.stdout != want:
-            return False, f"source {src!r}\n  want {want!r}\n  got {r.stdout!r} {r.stderr!r}"
-        again = run("--stdin", source=r.stdout)
-        if again.returncode or again.stdout != r.stdout:
-            return False, f"second pass for {src!r}: {again.stdout!r} {again.stderr!r}"
-
-    lexical_errors = {
-        ROOT / "tests" / "err_char.fut": b"line 1: this character can be in a string or a comment, not in code",
-        ROOT / "tests" / "err_recovery_members.fut": b"line 9: use '==' for equality",
-    }
-    tracked = subprocess.run(["git", "ls-files", "-z", "*.fut"], cwd=ROOT, capture_output=True, check=True).stdout
-    for name in sorted(n for n in tracked.decode().split("\0") if n):  # the repo's files (not an editor's clone of it)
-        f = ROOT / name
-        src = f.read_bytes()
-        a = run("--stdin", source=src)  # each pass verifies the compiler's tokens, comments and line boundaries
-        if f in lexical_errors:
-            if a.returncode != 2 or a.stdout or lexical_errors[f] not in a.stderr:
-                return False, f"{f}: expected a lexical error, got {a.stdout!r} {a.stderr!r}"
-            continue
-        if a.returncode:
-            return False, f"{f}: {a.stderr!r}"
-        b = run("--stdin", source=a.stdout)
-        if b.returncode or a.stdout != b.stdout:
-            return False, f"{f}: second pass differs {b.stderr!r}"
-
-    with tempfile.TemporaryDirectory() as tmp:
-        d = Path(tmp)
-        (d / "nested").mkdir()
-        f, other = d / "nested" / "x.fut", d / "x.txt"
-        src, want = cases[0]
-        f.write_bytes(src)
-        f.chmod(0o640)
-        other.write_bytes(src)
-        check = run("--check", tmp, str(f))
-        if check.returncode != 1 or check.stdout != os.fsencode(f) + b"\n" or f.read_bytes() != src:
-            return False, f"--check: {check.returncode}, {check.stdout!r} {check.stderr!r}"
-        rewrite = run(tmp)
-        if rewrite.returncode or f.read_bytes() != want or f.stat().st_mode & 0o777 != 0o640 or other.read_bytes() != src:
-            return False, f"directory rewrite: {rewrite.returncode}, {rewrite.stderr!r}"
-        clean = run("--check", tmp)
-        if clean.returncode or clean.stdout:
-            return False, f"clean --check: {clean.returncode}, {clean.stdout!r} {clean.stderr!r}"
-        for bad, message in [(b'var x = "unclosed', b"unterminated string"),
-                             (b'var x = 1 . 2\n', b"would change the token stream")]:
-            f.write_bytes(bad)
-            reject = run(str(f))
-            if reject.returncode != 2 or message not in reject.stderr or f.read_bytes() != bad:
-                return False, f"expected refusal for {bad!r}: {reject.returncode}, {reject.stderr!r}"
-    return True, ""
-
-
 def runner_refs(exe):
     with tempfile.TemporaryDirectory() as d:
         src = Path(d) / "refs.fut"
@@ -1624,116 +1460,6 @@ def runner_refs(exe):
                                                   f"{src.resolve()}:8:11: possible write Pointer.hover"]
               and missing.returncode == 2 and bad.returncode == 1 and "[no-field]" in bad.stderr)
         return ok, f"{check!r}\n{writes!r}\n{missing!r}\n{bad!r}"
-
-
-def runner_bundle(exe):
-    """fut bundle: a macOS app that runs its program from a patch, without the sources, on the libraries in it (each
-    extern's, and its companions), after the originals are gone. A patch from other sources is refused."""
-    if exe.suffix == ".wasm":
-        return True, "native only"
-    with tempfile.TemporaryDirectory() as d:
-        d = Path(d)
-        (d / "lib").mkdir()
-        (d / "twice.c").write_text("double twice(double x) { return 2 * x; }\ndouble thrice(double x) { return 3 * x; }\n")
-        (d / "tw").mkdir()  # a package's externs (extern tw fn: their names are qualified, tw/tw.twice)
-        (d / "fut.pkg").write_text("name app\nversion 0.1.0\ndep tw tw\n")
-        (d / "tw" / "fut.pkg").write_text("name tw\nversion 0.1.0\nc tw ../lib/libtwice.dylib\n")
-        (d / "extra.c").write_text("int extra(void) { return 1; }\n")
-        for c, lib in (("twice.c", "libtwice.dylib"), ("extra.c", "libtwice_extra.dylib")):
-            subprocess.run(["clang", "-shared", "-o", str(d / "lib" / lib), str(d / c)], check=True)
-        src = d / "app.fut"
-        (d / "tw" / "tw.fut").write_text("extern tw fn twice(num): num\npub fn doubled(n) { return twice(n) }\n")
-        src.write_text(f'import "tw" as tw\nextern "{d / "lib" / "libtwice.dylib"}" fn thrice(num): num\nextern fn strlen(str): long\n'
-                       'class Box { fn init(v) { self.v = v } fn get() { return self.v } }\n'
-                       'import "std/lists"\nvar boxes = lists.map([1, 2, 3], fn(n) { return Box(tw.doubled(n)) })\n'
-                       'fn main() { print(lists.map(boxes, fn(b) { return b.get() }), strlen("four"), thrice(2)) }\n')
-        b = subprocess.run([str(exe), "bundle", "-o", str(d / "App.app"), str(src)], text=True, capture_output=True)
-        shutil.rmtree(d / "lib")
-        src.unlink()
-        r = subprocess.run([str(d / "App.app" / "Contents" / "MacOS" / "app")], text=True, capture_output=True)
-        has = sorted(p.name for p in (d / "App.app" / "Contents" / "MacOS").iterdir())
-        patch = d / "App.app" / "Contents" / "Resources" / "app.patch"
-        patch.write_bytes(patch.read_bytes().replace(b"FUTN2 ", b"FUTN2 0", 1))
-        other = subprocess.run([str(d / "App.app" / "Contents" / "MacOS" / "app")], text=True, capture_output=True)
-        ok = (b.returncode == 0 and r.returncode == 0 and r.stdout == "[2, 4, 6] 4 6\n" and has == ["app", "libtwice.dylib", "libtwice_extra.dylib"]
-              and other.returncode == 1 and "other sources" in other.stderr)
-        return ok, f"{b!r}\n{r!r}\n{has}\n{other!r}"
-
-
-def runner_stress(exe):
-    """FUT_DEOPT_STRESS: tests/opt_*.fut, every function optimized after two calls, give the same output with one check
-    in three failing at random as well (Passes::stressGuards), which takes every resume point they have."""
-    if exe.suffix == ".wasm":
-        return True, "native only"
-    bad = []
-    for t in sorted((ROOT / "tests").glob("opt_*.fut")):
-        if t.with_suffix(".stderr").exists():
-            continue
-        want = re.findall(r"// expect: ?(.*)", t.read_text())
-        for seed in (1, 2):
-            r = subprocess.run([str(exe), str(t)], capture_output=True, text=True, timeout=120,
-                               env=dict(os.environ, FUT_DEOPT_STRESS=f"3,{seed}", FUT_HOT="2"))
-            if r.stdout.splitlines() != want or r.returncode != 0:
-                bad.append(f"{t.name} (seed {seed}): want {want}\n  got {r.stdout.splitlines()}\n  {r.stderr.strip()}")
-    return not bad, "\n  ".join(bad)
-
-
-def runner_publish(exe):
-    """fut --publish: a chain of patches, which fut-run follows as the program runs. A new function, a reload() that
-    moves the data, a compile error (skipped), a reload() that fails (its data back, its code kept), the publisher
-    restarting (the client starts again, on the new chain), then the program's end."""
-    if exe.suffix == ".wasm":
-        return True, "native only"
-    runner = exe.with_name(exe.name.replace("fut", "fut-run", 1))
-    with tempfile.TemporaryDirectory() as d:
-        d = Path(d)
-        src, chain, out, err = d / "app.fut", d / "chain", d / "out", d / "err"
-        src.write_text('var count = 0\nfn step() { return 1 }\nfn label() { return "a" }\n'
-                       'fn main() {\n  var last = ""\n  while label() != "end" {\n'
-                       '    if label() != last { last = label() print(last, count) }\n    count += step()\n    sleep(0.005)\n  }\n}\n')
-        log = []
-        def wait(f, text, timeout=30):
-            end = time.time() + timeout
-            while time.time() < end:
-                if f.exists() and text in f.read_text(errors="replace"):
-                    return True
-                time.sleep(0.02)
-            log.append(f"no {text!r} in {f.name}: {f.read_text() if f.exists() else '(none)'}")
-            return False
-        def edit(*pairs):  # (old, new), ...: in one write, so the publisher can't compile between them (one patch)
-            time.sleep(0.05)  # (a change within the publisher's mtime check)
-            text = src.read_text()
-            for old, new in zip(pairs[::2], pairs[1::2]):
-                text = text.replace(old, new)
-            src.write_text(text)
-        pub = subprocess.Popen([str(exe), "--publish", str(chain), str(src)], stderr=open(d / "pub", "w"))
-        client = None
-        try:
-            ok = wait(chain / "0.patch", "")
-            client = subprocess.Popen([str(runner), str(chain)], stdout=open(out, "w"), stderr=open(err, "w"))
-            ok = ok and wait(out, "a 0")
-            edit('return "a"', 'return "b"')
-            ok = ok and wait(out, "\nb ")
-            edit('fn step()', 'var extra = 1000000\nfn reload() { count += extra }\nfn step()', 'return "b"', 'return "c"')
-            ok = ok and wait(out, "\nc 1")
-            edit('fn step()', 'fn broken( {\nfn step()')
-            ok = ok and wait(d / "pub", "a failed compile's state")
-            edit('fn broken( {\n', '', 'count += extra', 'count += 5000000 throw "no"', 'return "c"', 'return "d"')
-            ok = ok and wait(err, "reload failed: its data is as it was") and wait(out, "\nd 1")
-            pub.terminate(), pub.wait()
-            edit('return "d"', 'return "z"')
-            pub = subprocess.Popen([str(exe), "--publish", str(chain), str(src)], stderr=open(d / "pub", "w"))
-            ok = ok and wait(err, "a new chain: starting again") and wait(out, "z 0")
-            edit('return "z"', 'return "end"')
-            ok = ok and client.wait(timeout=30) == 0
-            lines = out.read_text().split()
-            d1 = int(lines[lines.index("d") + 1]) if "d" in lines else -1
-            ok = ok and 1000000 <= d1 < 5000000  # (the failed reload's data went back)
-        finally:
-            pub.kill()
-            if client and client.poll() is None:
-                client.kill()
-        return ok, "\n".join(log) + f"\nout: {out.read_text() if out.exists() else ''}\nerr: {err.read_text() if err.exists() else ''}"
 
 
 def runner_reloc(exe):
@@ -2206,7 +1932,6 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("wasm reloads: a client without sources applies a server's patches", runner_reloc),
                 ("fetch idleTimeout: a silent server fails fast, a trickling one doesn't", runner_fetch_idle),
                 ("background calls: spawn fetch/exec/sleep, waitAny, cancel", runner_background),
-                ("fut --record / --replay: the same run again, sleeps skipped", runner_replay),
                 ("fut --profile: exact counts per function, the same on every platform", runner_profile),
                 ("fut --profile --pass samples: time by function, line and stack", runner_profile_samples),
                 ("fut --profile: per-frame steps, allocations and histograms", runner_profile_frames),
@@ -2219,7 +1944,6 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("std/gpu parity checks, and where its buffers go", runner_profile_parity),
                 ("fut --profile with std/gpu: each pass's GPU time (timestamp-query), by gpu fn", runner_profile_gpupasses),
                 ("fut test --json: statuses, details, output", runner_json),
-                ("fut test: parallel processes, native fallback, timeouts", runner_parallel),
                 ("packages: names, interfaces, boundaries, versions", runner_packages),
                 ("fut map: packages, files, declarations", runner_map),
                 ("fut map --budget and names: less detail past the budget, fuzzy names", runner_map_budget),
@@ -2229,8 +1953,6 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("foreign modules: js, wasm, c", runner_modules),
                 ("fut test: tests first, filter, compile error, todo()", runner_text),
                 ("fut api: interfaces written, checked by fut test", runner_api),
-                ("fut init: a new package that runs and passes its test", runner_init),
-                ("fut fmt: tokens, idempotence, file and stdin modes", runner_fmt),
                 ("args() and listDir(): the command line after the file, a directory", runner_args),
                 ("files, stdin lines, stderr and exit(): fileInfo makeDir removeFile appendFile realPath cwd readLine printErr", runner_files),
                 ("processes and signals: startProcess readOutput waitProcess killProcess processId waitSignal; bytes to exec and files", runner_procs),
@@ -2240,10 +1962,7 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut test --changed: reruns what an edit affects", runner_changed),
                 ("std: imports without dep, names, property tests, pure externs", runner_std),
                 ("web/site.mjs: a page as a static site that runs from its own files", runner_site),
-                ("Cloudflare Workers: serve, libraries and test shards from patches", runner_worker),
-                ("fut bundle: a macOS app runs its program from a patch, on its own libraries", runner_bundle),
-                ("fut --publish: fut-run follows a chain of patches as its program runs", runner_publish),
-                ("FUT_DEOPT_STRESS: the optimizing tier's tests, one check in three failing at random", runner_stress)]
+                ("Cloudflare Workers: serve, libraries and test shards from patches", runner_worker)]
 
 
 def fuzz(exe, n=300, seed=None):

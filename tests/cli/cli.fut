@@ -69,3 +69,29 @@ pub fn all(recs: list, t: str): list {
 }
 
 pub fn exists(path: str): bool { return fileInfo(path) != nil }
+
+// the repository (tests/cli's parent's parent)
+pub var ROOT = dirOf(dirOf(HERE))
+
+// fut-run, beside fut: what runs a patch without the compiler
+pub fn futRun(): str { return dirOf(futPath()) + "/fut-run" }
+
+// from's files and directories copied into to (made)
+pub fn copyTree(from: str, to: str) {
+  if fileInfo(from)?.kind != "dir" {
+    writeFile(to, readFile(from))
+    return
+  }
+  makeDir(to)
+  for e in listDir(from) ?? [] { copyTree(from + "/" + e, to + "/" + e) }
+}
+
+// s with each old made new
+pub fn replaced(s: str, old: str, new: str): str { return s.split(old).join(new) }
+
+// text's lines, without the empty one after a last newline
+pub fn lines(text: str): list {
+  var l = text.split("\n")
+  if len(l) > 0 && l[len(l) - 1] == "" { l.pop() }
+  return l
+}

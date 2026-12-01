@@ -1,0 +1,6 @@
+fn f() {
+  return
+  (1)
+}
+
+var xs = [1, 2]

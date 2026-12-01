@@ -1,0 +1,3 @@
+fn f(xs: list<num>): num? {
+  return xs[-1:2][0] ? 1 : 2
+}
