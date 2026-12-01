@@ -290,6 +290,7 @@ struct Gen : CState {
   void hotCounter(void*, int, const std::vector<int>&) { no("a hot counter"); }
   void profIn(u32) { no("profile counters"); }  // (fut --profile turns tier 2 off)
   void profCatch() {}
+  void profLine(int) {}
   std::vector<int> rets;  // with a result type or exit checks, returns go to one exit that runs them (finish)
   void ret() {
     if (F->init) ldl(0, F->selfHome);

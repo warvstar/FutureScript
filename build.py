@@ -1877,6 +1877,58 @@ def runner_profile_frames(exe):
     return ok, f"{r.stderr}\n  {out.read_text() if out.exists() else ''}"
 
 
+SITES_SRC = """class P { var x = 0 }
+fn keep(n) {
+  var out = []
+  for i in 0..n { out.push(P()) }
+  return out
+}
+fn churn(n) {
+  var s = 0
+  for i in 0..n {
+    var t = [i, i + 1]
+    s += t[0]
+  }
+  return s
+}
+fn both(n) {
+  var a = keep(n)
+  var f = fn(x) { return x + n }
+  return [a, f]
+}
+var kept = keep(100000)
+print(churn(400000))
+var b = both(3)
+"""
+
+
+def runner_profile_sites(exe):
+    """fut --profile: allocation sites, by function, line and kind (an instance's class), JIT code's inline
+    allocations too, and how many of each a collection found still reachable."""
+    d = ROOT / "build" / "profile" / ("profile_sites" + exe.suffix)
+    tree(d, {"s.fut": SITES_SRC})
+    out = d / "s.prof"
+    r = subprocess.run([*runner(exe), "--profile", str(out), str(d / "s.fut")], capture_output=True, text=True, timeout=120)
+    recs = [json.loads(l) for l in out.read_text().splitlines()] if out.exists() else []
+    sites = {(x["name"], x["line"], x["kind"]): x for x in recs if x.get("type") == "allocsite"}
+    count = {k: v["count"] for k, v in sites.items()}
+    want = {("keep", 4, "P"): 100003, ("keep", 3, "list"): 2, ("churn", 10, "list"): 400000, ("both", 17, "closure"): 1, ("both", 18, "list"): 1}
+    kept = sites.get(("keep", 4, "P"), {})
+    churned = sites.get(("churn", 10, "list"), {})
+    ok = (r.returncode == 0 and {k: count.get(k) for k in want} == want and recs.index(churned) < recs.index(kept)
+          and kept.get("survived", 0) + kept.get("young", 0) >= 100000 and churned.get("survived", 0) < 1000
+          and sum(x["count"] for x in sites.values()) == next(x["allocs"] for x in recs if x.get("type") == "profile"))
+    return ok, f"{r.stderr}\n  {sorted(count.items())!r}\n  {churned!r} {kept!r}"
+
+
+def runner_allocs_made(exe):
+    """expect allocs: a failure names what the block made, by kind (an instance by its class)."""
+    d = ROOT / "build" / "profile" / ("allocs_made" + exe.suffix)
+    tree(d, {"a_test.fut": "class P { var x = 0 }\ntest \"a\" {\n  expect allocs { var a = [P(), P()] } == 0\n}\n"})
+    r = subprocess.run([*runner(exe), "test", str(d / "a_test.fut")], capture_output=True, text=True, timeout=120)
+    return r.returncode != 0 and "made 2 P, 1 list" in r.stdout + r.stderr, r.stdout + r.stderr
+
+
 TIME_SRC = """fn small(x) { return x * 2 + 1 }
 fn other(x) { return x + 1 }
 fn work(n) {
@@ -2399,6 +2451,8 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut --profile: exact counts per function, the same on every platform", runner_profile),
                 ("fut --profile --pass samples: time by function, line and stack", runner_profile_samples),
                 ("fut --profile: per-frame steps, allocations and histograms", runner_profile_frames),
+                ("fut --profile: allocation sites and survival", runner_profile_sites),
+                ("expect allocs: a failure names what was made", runner_allocs_made),
                 ("fut --profile --time f,g: exact times for chosen functions", runner_profile_time),
                 ("fut --profile: counters per frame, and gpu fns run on the CPU", runner_profile_counters),
                 ("fut --profile: std/gpu's uploads, readbacks and dispatches per frame", runner_profile_gpu),

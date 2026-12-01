@@ -358,6 +358,7 @@ struct Gen : CState {
   // depth then kept for a catch here to cut the stack back to (x0: the value caught); finish() pops it.
   void profIn(u32 id) { F->profIters = profileIters(id), imm(0, (V)id), helper(H_PROFIN), st(0, F->profHome = slot()); }
   void profCatch() { if (F->profHome >= 0) E(mov(1, 0)), ld(0, F->profHome), helper(H_PROFTO); }
+  void profLine(int line) { imm(0, (V)line), helper(H_PROFLINE); }  // the counts pass: a statement's line, for allocation sites
   // for x in a..b: the counter and end live in d8..d15 while free, so the loop-carried chain is one fadd
   void rangeTest(Loop& lp, int a, int b, int v) {
     u32 c = fload(a, 0);

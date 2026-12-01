@@ -31,6 +31,34 @@ an error a builtin catches (fut code's `catch` puts the count back where it was)
 
 A wasm host passes `profile: true` to `createFut` and reads `fut.profileReport()` when it wants the numbers.
 
+### allocation sites
+
+The counts pass also says where objects were made, most first:
+
+```
+{"type":"allocsite","file":"game.fut","name":"update","line":42,"kind":"list","count":400000,"bytes":38400000,"survived":7,"young":22867}
+```
+
+A site is the function and line running when the object was made (a builtin's allocations go to the line that
+called it) and what it is: `list`, `map`, `string`, `closure`, a buffer's type (`f32s`), or an instance's class.
+`bytes` are the heap cells they took (a list's elements are outside the heap). Of those a collection has looked at,
+`survived` is how many it found still reachable after they were made; `young` (when there are any) were made after
+the last collection. A site with a large `count` and a `survived` near 0 is short-lived garbage, the kind a hot loop
+should stop making: the optimizing tier removes some of it (vectors and instances that go nowhere), and the rest is
+the code's to change. One with `survived` near its `count` is kept, and grows the heap.
+
+JIT code allocates inline, without calling the runtime; the sites are read off the allocator's runs at each line and
+call, so they're counted the same. The sites' counts add up to the header's `allocs`. Each statement tells the
+runtime its line, which makes the counts pass slower still.
+
+In a test, `expect allocs { ... } == n` names what the block made when it fails:
+
+```
+  a_test.fut:3: expect allocs { ... } == 0
+    allocs { ... } is 3
+    made 2 P, 1 list
+```
+
 ## frames
 
 `present()` ends a frame (a program that doesn't call it can call `frameMark()`). With frames, a profile also has

@@ -337,6 +337,21 @@ constexpr int NCLS = sizeof sizeClasses / sizeof *sizeClasses;
 constexpr int sizeClass(size_t bytes) { int c = 0; while (c < NCLS && sizeClasses[c] < bytes) c++; return c; }  // NCLS: large
 void* gcAlloc(size_t bytes);
 uint64_t gcAllocations();  // objects the program allocated so far (not counting gcUncounted)
+// Each object the running isolate makes, told to the trackers on its heap (innermost first): JIT code's too, as
+// they're read off the runs it bumps, so not as each is made but at gcFlushNew (and when a run is retired, as a
+// collection does first). collected(): a collection marked what's reachable, gcSurvives says which.
+struct GcTrack {
+  GcTrack* prev = nullptr;
+  virtual void made(Obj* o, size_t bytes) = 0;
+  virtual void collected() {}
+  virtual ~GcTrack() = default;
+};
+void gcTrack(GcTrack* t);    // on the running isolate's heap
+void gcUntrack(GcTrack* t);  // (what was made before it goes to t first)
+void gcFlushNew();
+bool gcSurvives(Obj* o);     // in collected()
+uint32_t allocKind(Obj* o);  // profile.cpp: its kind, an instance's class or a buffer's element type: as allocKindName says
+std::string allocKindName(uint32_t k);  // "list", "P", "f32s"
 extern TLS uint64_t gcUncounted;  // objects allocated for contracts' bookkeeping, which `expect allocs` doesn't count
 // Heaps: one per isolate, plus the image (never collected), where what compiled code points at is allocated:
 // constants, functions, classes. Allocation goes to the image while an ImageScope is alive (compiling, startup).
@@ -403,7 +418,7 @@ const std::string& symName(int);
 
 // ---- the VM block pinned in x28; JIT code reaches helpers and globals with one ldr ----
 enum Helper { H_POLL, H_STACK, H_BINOP, H_GETF, H_SETF, H_GETI, H_SETI, H_PREP, H_LIST, H_ITER, H_NUMCHK, H_UNDEF,
-              H_MAP, H_CLOSURE, H_STALE, H_ECHO, H_FFI, H_YIELD, H_HOT, H_THROW, H_CAPSET, H_TXUNWIND, H_TYPECHK, H_EFFECT, H_INVENTER, H_PRINTARGS, H_FORMAT, H_FUEL, H_BUDGET, H_OSR, H_FILL, H_STRESS, H_DEOPT, H_PROFIN, H_PROFOUT, H_PROFTO, H_VEC2, H_VEC3, H_VEC4, H_NEWINST, NH };
+              H_MAP, H_CLOSURE, H_STALE, H_ECHO, H_FFI, H_YIELD, H_HOT, H_THROW, H_CAPSET, H_TXUNWIND, H_TYPECHK, H_EFFECT, H_INVENTER, H_PRINTARGS, H_FORMAT, H_FUEL, H_BUDGET, H_OSR, H_FILL, H_STRESS, H_DEOPT, H_PROFIN, H_PROFOUT, H_PROFTO, H_VEC2, H_VEC3, H_VEC4, H_NEWINST, H_PROFLINE, NH };
 struct FormatSpec {
   static constexpr uint16_t noPrecision = UINT16_MAX, maxPrecision = 1000;
   enum { Sign = 1, Zero = 2, Group = 4 };

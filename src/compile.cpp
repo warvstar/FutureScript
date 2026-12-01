@@ -2524,6 +2524,7 @@ struct Compiler : Gen, Namespaces {
     static const int S_discard = intern("discard");
     if (gpuBody && at(T_ID) && cur.sym == S_discard && resolve(F, cur.sym).k == LV_NONE) return next(), false;  // (a fragment's: wgsl.cpp)
     if (at('{')) return block(), false;
+    if (F->profHome >= 0 && profilePass == PASS_COUNTS && !gpuBody) profLine(cur.line);  // (allocation sites: profile.cpp)
     if (at(T_ID) && cur.sym == S_parallel && peek().t == T_ID && peek().sym == K_for) return next(), parallelFor(), false;
     if (at(T_ID) && cur.sym == S_shared && peek().t == T_ID && peek().sym == K_var && !peek().nl) return next(), sharedVar(), false;
     if (at(T_ID) && cur.sym >= NKW && peek().t == ':') {  // outer: for x in xs { ... break outer }

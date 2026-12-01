@@ -64,13 +64,70 @@ std::mutex entriesMu;
 std::unordered_map<std::string, u32> byKey;  // file, name and hash (a lambda's: none, see profileSpan)
 
 struct Timing { uint64_t start, child; };  // --pass time: when the call began, and the time in timed callees
-struct Shadow { std::vector<u32> ids; std::vector<Timing> times; uint64_t mark = 0; };  // the functions running, innermost last; allocations at the last change
+// the functions running, innermost last; allocations at the last change; the line running in the innermost (its
+// callers' in `lines`, put back when it returns)
+struct Shadow { std::vector<u32> ids; std::vector<Timing> times; uint64_t mark = 0; int line = 0; std::vector<int> lines; };
 TLS Shadow shadow;
 ISO_LOCAL(shadow);
 
 uint64_t topAllocs;
 bool timing;  // --pass time
 std::set<std::string> timed;  // its functions' names  // allocations while no fut function ran (the program's top level, and builtins it called directly)
+
+// Allocation sites (the counts pass): each object the isolate makes, by the function and line running when it was
+// made and what it is, and of those, how many a collection found still reachable (survived) after they were made.
+// Statements tell the line (rt_profLine: gen_a64.h / gen_wasm.h profLine). The heap's tracker reads the objects off
+// the runs at each change of line or function, so JIT code allocating inline is counted the same.
+}  // namespace
+uint32_t allocKind(Obj* o) {  // its kind, with an instance's class name (a symbol) or a buffer's element type
+  if (o->kind == K::Inst && ((Inst*)o)->cls) return (u32)K::Inst | (u32)((Inst*)o)->cls->name << 8;
+  if (o->kind == K::Buf) return (u32)K::Buf | (u32)(uint8_t)((Buf*)o)->et << 8;
+  return (u32)o->kind;
+}
+std::string allocKindName(uint32_t k) {
+  K kind = K(k & 255);
+  if (kind == K::Inst && k >> 8) return symName((int)(k >> 8));
+  if (kind == K::Buf) return bufName((char)(k >> 8));
+  static const char* n[] = {"string", "list", "function", "class", "instance", "map", "closure", "fiber", "js value", "channel", "task"};
+  return (size_t)kind < sizeof n / sizeof *n ? n[(size_t)kind] : "object";
+}
+namespace {
+struct SiteStat { uint64_t count = 0, bytes = 0, survived = 0, young = 0; };  // young: made after the last collection (not yet looked at)
+using SiteKey = std::tuple<u32, int, u32>;  // entry (~0u: none running), line, allocKind
+struct SiteTrack : GcTrack {
+  std::mutex mu;
+  std::map<SiteKey, SiteStat> sites;
+  std::vector<std::pair<Obj*, SiteStat*>> young;  // made since the last collection
+  SiteKey lastKey{~0u, -1, ~0u};
+  SiteStat* last = nullptr;
+  void made(Obj* o, size_t bytes) override;
+  void collected() override {
+    std::lock_guard<std::mutex> lock(mu);
+    for (auto& [o, st] : young) st->survived += gcSurvives(o), st->young--;
+    young.clear();
+  }
+};
+std::mutex tracksMu;
+std::vector<SiteTrack*> tracks;  // every isolate's (kept after it ends, for the report)
+TLS SiteTrack* myTrack;
+ISO_LOCAL(myTrack);
+void SiteTrack::made(Obj* o, size_t bytes) {
+  SiteKey k{shadow.ids.empty() ? ~0u : shadow.ids.back(), shadow.line, allocKind(o)};
+  std::lock_guard<std::mutex> lock(mu);
+  if (!last || k != lastKey) lastKey = k, last = &sites[k];
+  last->count++, last->bytes += bytes, last->young++, young.push_back({o, last});
+}
+void siteFlush() {  // what the isolate made so far goes to the line and function running now
+  if (!myTrack) {
+    if (profilePass != PASS_COUNTS || timing) return;
+    myTrack = new SiteTrack;
+    gcTrack(myTrack);
+    std::lock_guard<std::mutex> lock(tracksMu);
+    tracks.push_back(myTrack);
+  }
+  gcFlushNew();
+}
+void rt_profLine(uint64_t line) { siteFlush(), shadow.line = (int)line; }
 
 void credit() {  // what was allocated since the last change goes to the innermost function
   uint64_t now = gcAllocations(), d = now - shadow.mark;
@@ -81,7 +138,7 @@ void credit() {  // what was allocated since the last change goes to the innermo
 }
 uint64_t nowNs() { return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 uint64_t rt_profIn(uint64_t id) {
-  if (!timing) credit();
+  if (!timing) credit(), siteFlush(), shadow.lines.push_back(shadow.line), shadow.line = entries[id].line;
   entries[id].calls.fetch_add(1, std::memory_order_relaxed);
   if (shadow.ids.capacity() == 0) shadow.ids.reserve(1024), shadow.times.reserve(timing ? 1024 : 0);
   shadow.ids.push_back((u32)id);
@@ -89,7 +146,10 @@ uint64_t rt_profIn(uint64_t id) {
   return shadow.ids.size();
 }
 V rt_profOut(V result) {
-  if (!timing) credit();
+  if (!timing) {
+    credit(), siteFlush();
+    if (!shadow.lines.empty()) shadow.line = shadow.lines.back(), shadow.lines.pop_back();
+  }
   else if (!shadow.times.empty()) {
     uint64_t dt = nowNs() - shadow.times.back().start, child = shadow.times.back().child;
     Entry& e = entries[shadow.ids.back()];
@@ -102,7 +162,10 @@ V rt_profOut(V result) {
   return result;
 }
 V rt_profTo(uint64_t depth, V caught) {  // a catch: the functions the error left are no longer running (their time: lost)
-  if (!timing) credit();
+  if (!timing) {
+    credit(), siteFlush();
+    if (depth < shadow.lines.size()) shadow.line = shadow.lines[depth], shadow.lines.resize(depth);
+  }
   if (depth < shadow.ids.size()) shadow.ids.resize(depth);
   if (depth < shadow.times.size()) shadow.times.resize(depth);
   return caught;
@@ -528,6 +591,7 @@ static std::string reportOf();
 // One JSON object per line: a header, then each function that ran, by file, line and name; gpu fns that ran on the CPU.
 static std::string ablateReport();
 static std::string causalReport();
+static std::string sitesReport();
 static std::string tiers;  // tierRecords(), taken before any report lock (a compile holds codeMu, then takes them)
 std::string profileReport() {
   tiers = tierRecords();
@@ -559,7 +623,33 @@ static std::string reportOf() {
   std::string tiered = tiers;
   for (const Entry* e : ran)
     if (std::string r = "{\"type\":\"tier\",\"name\":" + jsonStr(e->name) + "}\n"; tierCalls() && e->calls >= tierCalls() && tiered.find(r) == std::string::npos) tiered += r;
-  return o + tiered + framesReport();
+  return o + tiered + sitesReport() + framesReport();
+}
+// {"type":"allocsite",...}: where objects were made, most first (see SiteTrack)
+static std::string sitesReport() {
+  siteFlush();
+  std::map<SiteKey, SiteStat> all;
+  {
+    std::lock_guard<std::mutex> lock(tracksMu);
+    for (SiteTrack* t : tracks) {
+      std::lock_guard<std::mutex> l(t->mu);
+      for (auto& [k, st] : t->sites) {
+        SiteStat& a = all[k];
+        a.count += st.count, a.bytes += st.bytes, a.survived += st.survived, a.young += st.young;
+      }
+    }
+  }
+  std::vector<std::pair<SiteKey, SiteStat>> v(all.begin(), all.end());
+  std::stable_sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second.count > b.second.count; });
+  std::string o;
+  for (auto& [k, st] : v) {
+    auto [fn, line, kind] = k;
+    bool top = fn == ~0u;
+    o += "{\"type\":\"allocsite\",\"file\":" + jsonStr(top ? std::string() : entries[fn].file) + ",\"name\":" + jsonStr(top ? std::string("(top)") : entries[fn].name) +
+         ",\"line\":" + std::to_string(line) + ",\"kind\":" + jsonStr(allocKindName(kind)) + ",\"count\":" + std::to_string(st.count) +
+         ",\"bytes\":" + std::to_string(st.bytes) + ",\"survived\":" + std::to_string(st.survived) + (st.young ? ",\"young\":" + std::to_string(st.young) : "") + "}\n";
+  }
+  return o;
 }
 
 static V n_frameMark() { return profileFrame(), NIL; }  // a frame ended, for a program that doesn't call present()
@@ -774,7 +864,7 @@ static std::string ablateReport() {
 void profileInit() {
   native<n_causalIn>("causal@in"), native<n_causalOut>("causal@out");
   native<n_ablateIn>("ablate@in"), native<n_ablateKeep>("ablate@keep"), native<n_ablateNext>("ablate@next");
-  vm->helpers[H_PROFIN] = (void*)rt_profIn, vm->helpers[H_PROFOUT] = (void*)rt_profOut, vm->helpers[H_PROFTO] = (void*)rt_profTo;
+  vm->helpers[H_PROFIN] = (void*)rt_profIn, vm->helpers[H_PROFOUT] = (void*)rt_profOut, vm->helpers[H_PROFTO] = (void*)rt_profTo, vm->helpers[H_PROFLINE] = (void*)rt_profLine;
   native<n_frameMark>("frameMark");
   native<n_profileCount>("profileCount");
   native<n_profileRecord>("profileRecord");

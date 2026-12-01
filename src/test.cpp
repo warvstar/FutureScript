@@ -1,6 +1,8 @@
 // Tests: the expect@ native behind `expect`, and the runner behind `fut test` (shared by the native and wasm drivers).
 #include "fut.h"
 #include <cmath>
+#include <map>
+#include <algorithm>
 
 // Shared by every isolate: tier-up registers sites again while others run, so a deque (its elements never move) and a
 // lock around growth and lookup.
@@ -111,6 +113,8 @@ static std::vector<std::string> details(const ExpectSite& s, const Failure& f) {
   return d;
 }
 
+static TLS std::string* allocsMade;  // what the last expect allocs block made, for a failure (allocsEnd)
+ISO_LOCAL(allocsMade);
 // expect@(site, left, right): checks left op right (or left's truthiness); a failure is recorded and raised.
 static V expectAt(V site, V l, V r) {
   const ExpectSite& s = siteAt((size_t)num(site));
@@ -130,6 +134,7 @@ static V expectAt(V site, V l, V r) {
   f.set = true, f.site = (int)num(site);
   if (l != ABSENT) f.left = toStr(l, true);
   if (s.op >= 0) f.right = toStr(r, true);
+  if (s.left == "allocs { ... }" && allocsMade && !allocsMade->empty() && f.what.empty()) f.at.clear(), f.what = *allocsMade;  // ("made 2 list, 1 P")
   std::string msg = "expect failed: " + oneLine(s.text);
   auto d = details(s, f);
   for (size_t i = 0; i < d.size(); i++) msg += (i ? ", " : " (") + d[i] + (i + 1 == d.size() ? ")" : "");
@@ -153,8 +158,44 @@ static V contractFail(V site, V l, V r, V who) {
   ERR(s.contract.ends_with(": requires") ? "@requires %s" : s.contract.ends_with(": ensures") ? "@ensures %s" : "@invariant %s", msg.c_str());
 }
 // expect allocs { ... }: allocs@begin() before the block, allocs@end(what it returned) after: objects allocated between.
-static V allocsBegin() { return box((double)gcAllocations()); }
-static V allocsEnd(V start) { return box((double)gcAllocations() - num(start)); }
+// What the block made, by kind, is kept for a failure to name ("made 2 list, 1 P"): a tracker on the heap for each
+// block running (one a throw left is taken off by the next block outside it to end).
+namespace {
+struct KindTrack : GcTrack {
+  double start;
+  std::map<uint32_t, uint64_t> n;
+  void made(Obj* o, size_t) override { n[allocKind(o)]++; }
+};
+TLS std::vector<KindTrack*>* kindTracks;
+ISO_LOCAL(kindTracks);
+}  // namespace
+static V allocsBegin() {
+  if (!kindTracks) kindTracks = new std::vector<KindTrack*>;
+  double start = (double)gcAllocations();
+  auto* t = new KindTrack;
+  t->start = start, gcTrack(t), kindTracks->push_back(t);
+  return box(start);
+}
+static V allocsEnd(V start) {
+  double made = (double)gcAllocations() - num(start);
+  if (!allocsMade) allocsMade = new std::string;
+  allocsMade->clear();
+  while (kindTracks && !kindTracks->empty()) {
+    KindTrack* t = kindTracks->back();
+    kindTracks->pop_back(), gcUntrack(t);
+    bool mine = t->start == num(start);
+    if (mine) {
+      std::vector<std::pair<uint64_t, uint32_t>> by;
+      for (auto [k, c] : t->n) by.push_back({c, k});
+      std::stable_sort(by.begin(), by.end(), [](auto& a, auto& b) { return a.first > b.first; });
+      for (size_t i = 0; i < by.size() && i < 6; i++) *allocsMade += (i ? ", " : "made ") + std::to_string(by[i].first) + " " + allocKindName(by[i].second);
+      if (by.size() > 6) *allocsMade += ", ...";
+    }
+    delete t;
+    if (mine) break;
+  }
+  return box(made);
+}
 
 // expect grows [allocs] { n -> ... } like "n^2": grows@(site, body, growth, by allocations). The growth is an upper
 // bound: n^k, optionally times log n ("1", "log n", "n", "n log n", "n^2", ...). The body runs for sizes n that double,

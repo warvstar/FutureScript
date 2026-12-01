@@ -307,6 +307,7 @@ struct Gen : CState {
     karg(0, id), helper(H_PROFIN), get(R0), set((u32)F->profHome);
   }
   void profCatch() { if (F->profHome >= 0) mv(1, 0), larg(0, (u32)F->profHome), helper(H_PROFTO); }
+  void profLine(int line) { karg(0, (u32)line), helper(H_PROFLINE); }  // the counts pass: a statement's line, for allocation sites
   // With the optimizing tier: a frame that goes round its loops 10 x HOT times tiers its function up (wasm has no
   // sampler; and a function with no parameters has no call counter), for its next call; and then carries on in
   // that function's code compiled to be entered at this loop's top (OSR: compile.cpp tierOSR), if it compiled.
