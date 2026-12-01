@@ -602,6 +602,7 @@ struct Writer {
     seen[o] = n++;
     switch (o->kind) {
       case K::Str: m.b += 's', raw(((Str*)o)->len), m.b.append(((Str*)o)->sv()); break;
+      case K::Wide: m.b += 'w', raw((uint8_t)((Wide*)o)->sign()), raw(((Wide*)o)->v); break;
       case K::List: {
         auto& l = ((List*)o)->v();
         m.b += 'l', raw((u32)l.size());
@@ -703,6 +704,7 @@ struct Reader {
         for (u32 k = 0; k < n; k++) c->env()[k] = get();
         return r;
       }
+      case 'w': { bool sign = raw<uint8_t>(); return keep(obj(newWide(raw<uint64_t>(), sign))); }
       case 'B': { V h = bufGive(m.bufs[raw<u32>()]); return keep(obj(h)); }
       case 'D': return keep(obj(bufElsewhere()));
       case 'L': { V h = bufLend(m.bufs[raw<u32>()]); return keep(obj(h)); }

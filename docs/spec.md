@@ -66,7 +66,7 @@ fiber(fn(x) { ... })     f.resume()  f.send(v)  f.done()
 channel(n)  cores()      see Isolates
 run(path)  run({source, args, timeout})   fut in a child process -> {code, out, err, timedOut}
 isa(v, C)                is v an instance of class C or a subclass of it (by name: one made before a reload counts)
-typeOf(v)                "nil" "bool" "number" "string" "list" "map" "function" "class" "instance" "js value" ...
+typeOf(v)                "nil" "bool" "number" "string" "list" "map" "function" "class" "instance" "u64" "js value" ...
 arity(f) -> [least, most]   how many arguments f takes (optional parameters: a range; ...rest: most is nil)
 todo()                   placeholder body: throws "f() is not implemented yet"
 time()                   seconds since 1970
@@ -188,6 +188,10 @@ expect h == 3826002220 && u32(-1.5) == 0 && i32(4294967295) == -1 && num(h) / 2 
 fn bump(k: u32, n) { return k + n }        // an untyped side is checked to be a u32; a u32 + a num is a compile error [mix]
 var x: f32 = 0.1                            // f32: rounded where stored (typed var, param, result, field), each + - * / % too
 expect x * 3 == f32(0.3) && num(x) != 0.1 && f32(16777217) == 16777216   // (an f32 + a num: [mix])
+var k: u64 = 14695981039346656037          // u64, i64: exact, as gpu fns' (+ - * wrap; / truncates; % floored for i64)
+k = (k ^ 97) * 1099511628211               // a literal meeting one is exact past 2^53; a number stored as one converts
+expect k == u64(12638187200555641996) && typeOf(k) == "u64" && k > 2 ** 63 && num(k) > 1e19
+fn wide(h: u64) { return h + 1 }           // a u64 + a num: [mix]; an untyped number meeting a u64 raises (convert it)
 fast fn dot(a: f64s, b: f64s): num { var s: num = 0 for i in 0..a.len() { s += a[i] * b[i] } return s }
 expect dot(f64s(2), f64s(2)) == 0          // fast: its slow paths are compile errors (below)
 ```

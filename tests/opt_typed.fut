@@ -1,5 +1,5 @@
-// Declared types in the optimizing tier: u32 i32 u64 i64 checked inline (the helper only where that fails: it raises,
-// or for a u64 past 2^63, passes), and past a check of a number type, the value is a number with no further checks.
+// Declared types in the optimizing tier: u32 i32 checked inline (the helper only where that fails: it raises), and past
+// a check of a number type, the value is a number with no further checks. A u64 or i64: the helper, which makes one.
 fn mix(h: u32, c: u32): u32 { return (h ^ c) * 16777619 }  // (wraps)
 fn sum(xs, n: i32): num { var s: num = 0 for i in 0..n { s += xs[i] } return s }
 fn wide(a: u64, b: i64) { return [a, b] }
@@ -8,9 +8,9 @@ fn store(n) { var k: u32 = 0 for i in 0..n { k = k + i } return k }
 var h = 2166136261
 var xs = [1, 2, 3, 4]
 var t = 0
-for r in 0..3000 { h = mix(h, r % 256) t += sum(xs, 4) + scale(r, 2) + wide(r, -r)[1] + store(10) }
+for r in 0..3000 { h = mix(h, r % 256) t += sum(xs, 4) + scale(r, 2) + num(wide(r, -r)[1]) + store(10) }
 print("{h} {t}")  // expect: 1466596749 4666500
-print("{wide(18446744073709549568, -9223372036854775808)} {wide(9223372036854775808, 9223372036854774784)}")  // expect: [18446744073709550000, -9223372036854776000] [9223372036854776000, 9223372036854775000]
+print("{wide(18446744073709549568, -9223372036854775808)} {wide(9223372036854775808, 9223372036854774784)}")  // expect: [18446744073709549568, -9223372036854775808] [9223372036854775808, 9223372036854774784]
 try { mix(-1, 2) } catch e { print(e) }  // expect: argument 'h' of mix() must be u32, got the number -1
 try { mix(1.5, 2) } catch e { print(e) }  // expect: argument 'h' of mix() must be u32, got the number 1.5
 try { mix(4294967296, 2) } catch e { print(e) }  // expect: argument 'h' of mix() must be u32, got the number 4294967296
@@ -68,7 +68,7 @@ print([tryIt(area, Other()), tryIt(area, nil), tryIt(area, 3), tryIt(area, {"w":
 class Later { var v: num = 5 }
 print([early(Later()), tryIt(early, sh)])  // expect: [5, "argument 'p' of early() must be Later, got an instance of Shape"]
 
-// a whole-number check that keeps failing its guard (a u64 past 2^63: the helper takes it) gets code without that guard
+// a u64's check: the helper, past 2^63 too
 fn big(a: u64) { return a > 0 }
 var nb = 0
 for r in 0..20000 { if big(r < 10000 ? r : 18446744073709549568) { nb += 1 } }

@@ -1,0 +1,50 @@
+// u64 and i64 in plain code, in every tier: exact (a Wide, a box of the 64 bits), their arithmetic gpu fns' (+ - *
+// wrap, / truncates, x / 0 is x, % floored for an i64, shifts mod 64), a number meeting one where the compiler knows it
+// converting (whole and in range), and the box where no type is known.
+fn fnv(s: str): u64 {  // FNV-1a, 64 bits: its offset and prime exact
+  var h: u64 = 14695981039346656037
+  for i in 0..s.len() {
+    h = h ^ s.byte(i)
+    h *= 1099511628211
+  }
+  return h
+}
+fn ops(a: u64, b: u64) { return [a + b, a - b, a * b, a / b, a % b, a & b, a | b, a ^ b, a << b, a >> b, ~a, -a] }
+fn iops(a: i64, b: i64) { return [a + b, a - b, a * b, a / b, a % b, a >> 1, -a, a < b, a <= b, a > b] }
+var big: u64 = 18446744073709551615
+var hs = []
+for r in 0..3000 { hs.push(fnv("x{r % 7}")) }
+print([fnv("hello"), fnv(""), hs[2999], typeOf(hs[0])])  // expect: [11831194018420276491, 14695981039346656037, 644301752359546204, "u64"]
+for r in 0..3000 { ops(r, 3) iops(r, -3) }
+print(ops(big, 2))  // expect: [1, 18446744073709551613, 18446744073709551614, 9223372036854775807, 1, 2, 18446744073709551615, 18446744073709551613, 18446744073709551612, 4611686018427387903, 0, 1]
+print(ops(7, 0))  // expect: [7, 7, 0, 7, 0, 0, 7, 7, 7, 7, 18446744073709551608, 18446744073709551609]
+print(iops(-7, 2))  // expect: [-5, -9, -14, -3, 1, -4, 7, true, true, false]
+print(iops(-9223372036854775808, -1))  // expect: [9223372036854775807, -9223372036854775807, -9223372036854775808, -9223372036854775808, 0, -4611686018427387904, -9223372036854775808, true, true, false]
+// converting: a number where a u64 is stored (exact past 2^53 when it is), u64(x) and i64(x), num(x), u32(x)
+var k: u64 = 2 ** 60
+print([big, k + 1, typeOf(k), u64(-1), u64(-1.5), u64(1e30), i64(-1e30), i64(big), u64(i64(-2)), num(big), u32(big), f32(big)])  // expect: [18446744073709551615, 1152921504606846977, "u64", 18446744073709551615, 0, 18446744073709551615, -9223372036854775808, -1, 18446744073709551614, 18446744073709552000, 4294967295, 18446744073709552000]
+// a u64 compares with a number by value, is a map key as the number is, and shows and sends its digits
+var m = {}
+m[u64(5)] = "five"
+print([u64(5) == 5, 5 == u64(5), big == 18446744073709551615, big == 2 ** 64, m[5], json([big, i64(-3)]), "{big}"])  // expect: [true, true, true, false, "five", "[18446744073709551615,-3]", "18446744073709551615"]
+// a number meets an untyped u64: an error (where the compiler can't know, a literal would mean two things)
+var u = [big][0]
+fn tryIt(f) { try { return f() } catch e { return e } }
+print(tryIt(fn() { return u + 1 }))  // expect: a u64 meets a number under '+': convert one (u64(x), or num(k)), or declare the untyped side's type, which a number then adapts to
+print([u + u64(1), u == big, -u, u & big])  // expect: [0, true, 1, 18446744073709551615]
+fn need(x: u64) { return x }
+print(tryIt(fn() { return need(-1) }))  // expect: argument 'x' of need() must be u64, got the number -1
+print(tryIt(fn() { return need(i64(-1)) }))  // expect: argument 'x' of need() must be u64, got i64 -1
+print(tryIt(fn() { return iops(9223372036854775808, 1) }))  // expect: argument 'a' of iops() must be i64, got the number 9223372036854776000
+class Acc { var total: u64 = 18446744073709551615 }
+var acc = Acc()
+print([acc.total, typeOf(acc.total)])  // expect: [18446744073709551615, "u64"]
+acc.total = 3
+print([acc.total + u64(1), typeOf(acc.total)])  // expect: [4, "u64"]
+print("{fnv("hello"):x} {i64(-255):x} {big:,} {big:016X} {u64(5):08b}")  // expect: a430d84680aabd0b -ff 18,446,744,073,709,551,615 FFFFFFFFFFFFFFFF 00000101
+var kk: u64 = 5
+print(kk + "x", "y" + kk)  // expect: 5x y5
+fn maybe(x: u64?) { return x }
+var mw = []
+for r in 0..3000 { mw.push(maybe(r % 2 == 0 ? r : nil)) }
+print([typeOf(mw[2998]), mw[2999], typeOf(maybe(3))])  // expect: ["u64", nil, "u64"]

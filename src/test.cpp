@@ -39,6 +39,7 @@ using Compared = std::vector<std::pair<V, V>>;
 static bool same(V a, V b, std::string& at, std::string& what, Compared& active) {
   if (isNum(a) && isNum(b)) return num(a) == num(b);
   if (is(a, K::Str) && is(b, K::Str)) return as<Str>(a)->sv() == as<Str>(b)->sv();
+  if (is(a, K::Wide) || is(b, K::Wide)) return is(a, K::Wide) ? wideEqual(a, b) : wideEqual(b, a);  // (by value)
   auto differ = [&](std::string seg, V x, V y) {
     if (what.empty()) what = toStr(x, true) + " vs " + toStr(y, true);
     return at = seg + at, false;
@@ -125,7 +126,10 @@ static V expectAt(V site, V l, V r) {
   } else if (isNum(l) && isNum(r)) {  // compiled code compares numbers inline; binopValue expects not to see them
     double x = num(l), y = num(r);
     ok = s.op == O_LT ? x < y : s.op == O_LE ? x <= y : s.op == O_GT ? x > y : x >= y;
-  } else { V c = binopValue(l, r, s.op); ok = c != NIL && c != FALSE_; }
+  } else {  // (a u64 meeting a number: as where the compiler knows its type, which it does not pass here)
+    V c = is(l, K::Wide) || is(r, K::Wide) ? wideBinop(l, r, s.op, true) : binopValue(l, r, s.op);
+    ok = c != NIL && c != FALSE_;
+  }
   if (ok) return NIL;
   f.set = true, f.site = (int)num(site);
   if (l != ABSENT) f.left = toStr(l, true);

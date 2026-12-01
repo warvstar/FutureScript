@@ -392,6 +392,7 @@ struct Gen : CState {
     return add({.op = ir::FROUND, .ty = ir::NUM, .a = v});
   }
   int typedOp(int op, int a, int b, bool lnum, bool rnum) {
+    if (op & O_W64) return -1;  // (a u64's or i64's: rt_binop)
     int base = op & 31;
     if ((op & O_F32) == O_F32) {  // an f32's + - * /: each side rounded, then the result (% and a string's +: rt_binop)
       if (base > O_DIV || !(pass == 1 && speculate)) return -1;
@@ -905,16 +906,20 @@ struct Gen : CState {
     }
     wr(0, add(std::move(p))), F->calls = true;
   }
-  // x0 must have type t. A number the code proved needs no check. A whole-number type (u32 i32 u64 i64) is checked
-  // inline, the helper (which raises, or for a u64 past 2^63 passes) only where that fails. Either way, past the check a
-  // number type's value is a number: later code needs no check of it.
+  // x0 must have type t. A number the code proved needs no check. A u32 or i32 is checked inline, the helper (which
+  // raises) only where that fails; past the check a number type's value is a number: later code needs no check of it.
+  // A u64 or i64 (or an optional one, or f32?): the helper, which gives the value as it is stored (a Wide).
   void typeCheck(uint64_t t, int site, bool numFast) {
     fn.line = line();
     // A whole-number type's checks fail to pass 2 where pass 1 speculates: its tick first (both passes), before the
     // value is read, so pass 2's read meets what pass 1 had there
     char whole = wholeType(t);
-    if (whole) tick();
+    if (whole == 'w' || whole == 'j') tick();
     int v = rd(0);
+    if (convertingType(t) && !f32Type(t)) {  // (a u64, an i64, a u64? or f32?: the value the helper gives)
+      auto k = [&](int64_t c) { return add({.op = ir::CONST, .ty = ir::ANY, .k = c}); };
+      return wr(0, add({.op = ir::HELPER, .sub = (uint8_t)H_TYPECHK, .args = {v, k((int64_t)t), k(site)}}));
+    }
     if (f32Type(t)) {  // an f32: a number (the helper raises for anything else), rounded to the nearest f32
       if (!numVal(v)) add({.op = ir::TYPECHK, .flags = 1, .a = v, .k = (int64_t)t, .k2 = site}), v = add({.op = ir::NUMOF, .ty = ir::NUM, .flags = 1, .a = v});
       return wr(0, f32Round(v));
@@ -936,7 +941,7 @@ struct Gen : CState {
       return;
     }
     const TypeDesc* d = (t & 15) == TY_EXT && !(t & TY_OPT) ? typeDesc(t) : nullptr;
-    char k = d && strchr("wjQJ", d->k) ? d->k : 0;
+    char k = d && strchr("wj", d->k) ? d->k : 0;
     if (!k) {
       add({.op = ir::TYPECHK, .flags = numFast, .a = v, .k = (int64_t)t, .k2 = site});
       if (numFast) wr(0, add({.op = ir::NUMOF, .ty = ir::NUM, .flags = 1, .a = v}));  // (the helper returns only a number)
@@ -950,12 +955,11 @@ struct Gen : CState {
     auto check = [&](ir::Ins b) { (spec ? targets[seq - 1] : bad).push_back(fn.branch(b)); };
     int n = v;
     if (!numVal(v)) check({.sub = ir::C_ISNUM, .a = v}), n = add({.op = ir::NUMOF, .ty = ir::NUM, .a = v});
-    check({.sub = ir::C_WHOLE, .flags = uint8_t(k == 'Q' || k == 'J'), .a = n});
+    check({.sub = ir::C_WHOLE, .a = n});
     auto atLeast = [&](double x) { check({.sub = ir::C_CMP, .flags = 3, .a = n, .b = fn.konst(box(x)), .k = O_GE}); };
     auto below = [&](double x) { check({.sub = ir::C_CMP, .flags = 3, .a = n, .b = fn.konst(box(x)), .k = O_LT}); };
     if (k == 'w') atLeast(0), below(4294967296.0);
     else if (k == 'j') atLeast(-2147483648.0), below(2147483648.0);
-    else if (k == 'Q') atLeast(0);
     wr(0, n);
     if (bad.empty()) return;
     int ok = fn.jumpFwd();

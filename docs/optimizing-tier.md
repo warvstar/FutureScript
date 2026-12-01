@@ -155,9 +155,10 @@ What exists:
   `Passes::rawFolds` (`FUT_OPT_NORAWFOLD=1`) drops `INTOF`/`C_WHOLE` of a `FOFI` whose raw integer is known under
   2^53 (a counter stepping by 1, `& k`, `>>`, & | ^ of such), so `(h ^ (i & 255))` converts nothing.
   `tests/opt_bits.fut`. An FNV hash loop 2.2x faster, pixel packing with `%` 7x.
-- **Declared whole-number types inline.** A u32, i32, u64 or i64 parameter, var store or result is checked inline
-  (`C_ISNUM`, `C_WHOLE`, range compares), the helper's `TYPECHK` only on a cold way where that fails (it raises, or
-  for a u64 past 2^63 passes). Past any check of a number type the value is a number (`NUMOF` flags 1), and a `num`
+- **Declared whole-number types inline.** A u32 or i32 parameter, var store or result is checked inline
+  (`C_ISNUM`, `C_WHOLE`, range compares), the helper's `TYPECHK` only on a cold way where that fails (it raises). A
+  u64 or i64 is a box (a `Wide`): its check is the helper's, as a `HELPER` call whose result is the value (a number
+  made one). Past any check of a number type the value is a number (`NUMOF` flags 1), and a `num`
   check of a value already known a number goes (at the IR's build, and in `strengthen`). `tests/opt_typed.fut`.
 - **Typed fields keep the cached store.** The field cache's slot says what a store must be: bit 32 a number, bit 34
   whole in 0..2^32, with bit 35 in -2^31..2^31 (a u32's, an i32's). Tier 1 checks that inline; the optimizing tier

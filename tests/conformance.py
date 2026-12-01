@@ -45,14 +45,26 @@ CASES = [
     ("f32_loop", "a: f32, b: u32", "f32", "var s: f32 = a for i in 0..b { s = s * 1.5 + 0.1 } return s", [(0.2, 5), (1, 20)], "cpu"),
     ("f32_conv", "a: u32", "f32", "return f32(a) / 3", [(16777217,), (7,)], "cpu"),
     ("num_arith", "a: num, b: num", "num", "return a * b + 1", [(2, 3), (0.1, 0.2), (16777217, 1)], "split"),
+    ("u64_mul", "a: u64, b: u64", "u64", "return a * b + 1", [(3, 5), (18446744073709551615, 18446744073709551615), (4294967297, 4294967297)], "same"),
+    ("u64_divmod", "a: u64, b: u64", "u64", "return a / b + a % b", [(18446744073709551615, 7), (5, 0), (9007199254740993, 2)], "same"),
+    ("u64_shift", "a: u64, b: u32", "u64", "return (a << b) ^ (a >> b)", [(18446744073709551615, 4), (1, 63), (12345678901234567, 17)], "same"),
+    ("i64_ops", "a: i64, b: i64", "i64", "return a / b - a % b", [(-7, 2), (-9223372036854775808, -1), (9223372036854775807, -3)], "same"),
 ]
 WAYS = ["t1", "opt", "call", "gang", "wgsl"]
 PLAIN, GPU = {"t1", "opt"}, {"call", "gang", "wgsl"}
-BUF = {"u32": "u32s", "i32": "i32s", "f32": "f32s", "num": "f32s"}  # (a num case's gpu side is f32)
+BUF = {"u32": "u32s", "i32": "i32s", "f32": "f32s", "num": "f32s", "u64": "u32s", "i64": "u32s"}  # (a num case's gpu side is f32)
+WIDE = {"u64", "i64"}  # a buffer's two words each, low then high
 
 
-def lit(v):
+def lit(v, t=None):
+    if t in WIDE:  # (u64(x): exact past 2^53)
+        return f"{t}({v})"
     return repr(v) if isinstance(v, float) else str(v)
+
+
+def words(v):
+    v %= 2 ** 64
+    return v & 0xFFFFFFFF, v >> 32
 
 
 def params(c):
@@ -63,8 +75,9 @@ def plain_src(hot):
     out = ["fn show(f) { try { return \"{f()}\" } catch e { return \"E\" } }"]
     for i, (name, ps, res, body, rows, _) in enumerate(CASES):
         out.append(f"fn p{i}({ps}): {res} {{ {body} }}")
+        _, types = params(CASES[i])
         for j, row in enumerate(rows):
-            call = f"p{i}({', '.join(map(lit, row))})"
+            call = f"p{i}({', '.join(lit(v, t) for v, t in zip(row, types))})"
             # under FUT_HOT=1 the first calls tier it up; the last one runs optimized code
             reps = "for r in 0..30 { show(fn() { return " + call + " }) } " if hot else ""
             out.append(f"{reps}print(\"{name} {j} \" + show(fn() {{ return {call} }}))")
@@ -89,21 +102,28 @@ def gpu_src(device):
         out.append(f"gpu compute(64) fn c{i}(c: ComputeIn, io: Io{i}) {{ if c.x < io.out.len() {{ io.out[c.x] = g{i}({args}) }} }}")
         n = len(rows)
         for j, row in enumerate(rows):
-            out.append(f"print(\"{name} {j} call \" + show(fn() {{ return g{i}({', '.join(map(lit, row))}) }}))")
-        bufs = ", ".join(f"{nm}: {BUF[t]}({n})" for nm, t in zip(names, types))
+            out.append(f"print(\"{name} {j} call \" + show(fn() {{ return g{i}({', '.join(lit(v, t) for v, t in zip(row, types))}) }}))")
+        size = lambda t: f"{2 * n if t in WIDE else n}"
+        bufs = ", ".join(f"{nm}: {BUF[t]}({size(t)})" for nm, t in zip(names, types))
         out.append(f"var in{i} = {{{bufs}}}")
         for j, row in enumerate(rows):
-            for nm, v in zip(names, row):
-                out.append(f"in{i}.{nm}[{j}] = {lit(v)}")
-        out.append(f"var io{i} = {{{', '.join(f'{nm}: in{i}.{nm}' for nm in names)}, out: {BUF[res]}({n})}}")
+            for nm, v, t in zip(names, row, types):
+                if t in WIDE:
+                    lo, hi = words(v)
+                    out.append(f"in{i}.{nm}[{2 * j}] = {lo}")
+                    out.append(f"in{i}.{nm}[{2 * j + 1}] = {hi}")
+                else:
+                    out.append(f"in{i}.{nm}[{j}] = {lit(v)}")
+        out.append(f"var io{i} = {{{', '.join(f'{nm}: in{i}.{nm}' for nm in names)}, out: {BUF[res]}({size(res)})}}")
         out.append(f"gpuDispatch(c{i}, {{workgroups: 1, groups: {{Io{i}: io{i}}}}})")
-        out.append(f"for j in 0..{n} {{ print(\"{name} \" + \"{{j}} gang \" + \"{{io{i}.out[j]}}\") }}")
+        at = (lambda b: f"{{{b}[2 * j]}}:{{{b}[2 * j + 1]}}") if res in WIDE else (lambda b: f"{{{b}[j]}}")  # (words: main joins them)
+        out.append(f"for j in 0..{n} {{ print(\"{name} \" + \"{{j}} gang \" + \"{at(f'io{i}.out')}\") }}")
         if device:
             grp = ", ".join(f"{nm}: g.storage(in{i}.{nm})" for nm in names)
-            out.append(f"var ob{i} = g.storage({BUF[res]}({n}))")
+            out.append(f"var ob{i} = g.storage({BUF[res]}({size(res)}))")
             out.append(f"g.run(g.compute({{entry: c{i}, groups: [g.group({{{grp}, out: ob{i}}})]}}), {n})")
-            out.append(f"var back{i} = ob{i}.read({BUF[res]}({n}))")
-            out.append(f"for j in 0..{n} {{ print(\"{name} \" + \"{{j}} wgsl \" + \"{{back{i}[j]}}\") }}")
+            out.append(f"var back{i} = ob{i}.read({BUF[res]}({size(res)}))")
+            out.append(f"for j in 0..{n} {{ print(\"{name} \" + \"{{j}} wgsl \" + \"{at(f'back{i}')}\") }}")
     return "\n".join(out) + "\n"
 
 
@@ -119,6 +139,7 @@ def run(exe, src, env, d, name):
 def main(exe, show=False):
     device = (ROOT / "build" / "libfutgpu.dylib").exists() and exe.suffix != ".wasm"
     got = {}  # (case, row) -> {way: value}
+    signed = {c[0]: c[2] == "i64" for c in CASES}
     with tempfile.TemporaryDirectory() as d:
         outs = [("t1", run(exe, plain_src(False), {"FUT_OPT": "0"}, d, "t1.fut")),
                 ("opt", run(exe, plain_src(True), {"FUT_HOT": "1"}, d, "opt.fut")),
@@ -131,6 +152,10 @@ def main(exe, show=False):
                 got.setdefault((case, row), {})[way] = value
             else:
                 case, row, w, value = parts[0], int(parts[1]), parts[2], parts[3]
+                if ":" in value:  # a u64's or i64's two words
+                    lo, hi = map(int, value.split(":"))
+                    v = lo + (hi << 32)
+                    value = str(v - 2 ** 64 if signed[case] and v >= 2 ** 63 else v)
                 got.setdefault((case, row), {})[w] = value
     bad = []
     for name, _, _, _, rows, agree in CASES:

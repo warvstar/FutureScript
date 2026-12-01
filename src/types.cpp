@@ -125,8 +125,12 @@ static bool accepts(uint64_t t, V v, int depth, Tags* tags = nullptr) {
         case 'g': return isNum(v);  // (an f32: any number, rounded where it is stored)
         case 'w': return isNum(v) && num(v) >= 0 && num(v) < 4294967296.0 && num(v) == std::trunc(num(v));
         case 'j': return isNum(v) && num(v) >= -2147483648.0 && num(v) < 2147483648.0 && num(v) == std::trunc(num(v));
-        case 'Q': return isNum(v) && num(v) >= 0 && num(v) < 18446744073709551616.0 && num(v) == std::trunc(num(v));
-        case 'J': return isNum(v) && num(v) >= -9223372036854775808.0 && num(v) < 9223372036854775808.0 && num(v) == std::trunc(num(v));
+        // a u64 or i64: one (or the other kind's, in range), or a number whole and in range, which converts where it is
+        // stored (typeConvert; one inside a list or a shape is left a number)
+        case 'Q': return is(v, K::Wide) ? !as<Wide>(v)->sign() || !(as<Wide>(v)->v >> 63)
+                                        : isNum(v) && num(v) >= 0 && num(v) < 18446744073709551616.0 && num(v) == std::trunc(num(v));
+        case 'J': return is(v, K::Wide) ? as<Wide>(v)->sign() || !(as<Wide>(v)->v >> 63)
+                                        : isNum(v) && num(v) >= -9223372036854775808.0 && num(v) < 9223372036854775808.0 && num(v) == std::trunc(num(v));
         case 'X': {  // a matrix: a list of its n columns, each an f32s of n
           if (!is(v, K::List) || as<List>(v)->v().size() != (size_t)d->n) return false;
           for (V c : as<List>(v)->v()) if (!is(c, K::Buf) || as<Buf>(c)->et != 'f' || as<Buf>(c)->n != (size_t)d->n) return false;
@@ -171,6 +175,7 @@ bool typeAccepts(uint64_t t, V v, int site) {
 
 static std::string describe(V v) {  // the value a check rejected, for its message
   if (isNum(v)) return "the number " + toStr(v);
+  if (is(v, K::Wide)) return std::string(typeName(v)) + " " + toStr(v);
   if (v == NIL) return "nil";
   if (v == TRUE_ || v == FALSE_) return toStr(v);
   if (is(v, K::Str)) {
@@ -309,8 +314,16 @@ void typeWrite(Obj* o, V key, V v, void* ra) {
   rtError(ra, "@type cannot store %s in this %s: %s, so what it holds must be %s%s", describe(v).c_str(), list ? "list" : "map",
           since().c_str(), typeText(d->elem).c_str(), (w.empty() ? "" : " (" + w + ")").c_str());
 }
-static V rt_typechk(V v, uint64_t t, uint64_t site) {  // compiled code: checks v, which it then keeps
-  if (!typeAccepts(t, v, (int)site)) typeFail((int)site, v, RA(), t);
+V typeConvert(uint64_t t, V v) {
+  if (v == NIL || !t) return v;
+  const TypeDesc* d = typeDesc(typeResolve(t) & ~TY_OPT);
+  if (!d) return v;
+  if (d->k == 'g' && isNum(v)) return box((double)(float)num(v));
+  if (d->k == 'Q' || d->k == 'J') if (V w = toWide(v, d->k == 'J')) return w;
   return v;
+}
+static V rt_typechk(V v, uint64_t t, uint64_t site) {  // compiled code: checks v, then keeps what it gives (typeConvert)
+  if (!typeAccepts(t, v, (int)site)) typeFail((int)site, v, RA(), t);
+  return typeConvert(t, v);
 }
 void typesInit() { vm->helpers[H_TYPECHK] = (void*)rt_typechk; }

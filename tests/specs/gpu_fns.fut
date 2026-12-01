@@ -1237,7 +1237,8 @@ test "u64 and i64: 64-bit whole numbers, as WGSL's u32s make them" {
   var tl = {total: u32s(2), mask: u32s(2)}
   gpuDispatch(wideTally, {workgroups: 1, groups: {WideTally: tl}})
   expect tl.total[0] == 4294967232 && tl.total[1] == 2079 && tl.mask[0] == 4294966266 && tl.mask[1] == 4294967295
-  // in plain code a number (exact to 2^53)
+  // in plain code a u64 or i64: exact, compared with a number by value
+  expect typeOf(twice64(1)) == "u64" && typeOf(negated(1)) == "i64" && twice64(u64(9007199254740993)) == u64(18014398509481986)
   expect twice64(2 ** 52) == 2 ** 53 && twice64(2 ** 63) == 0 && negated(-5) == 5 && negated(2 ** 40) == -(2 ** 40)
   expect wideFloat(2 ** 40 + 1) == 2 ** 40 && wideFloat(12345) == 12345  // f32(high) * 2^32 + f32(low)
   expect fromFloat(-3.7) == -3 && fromFloat(1e30) == 9223371487098961920 && fromFloat(-1e30) == -(2 ** 63) && unsignedOf(-5) == 0

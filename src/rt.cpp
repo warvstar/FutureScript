@@ -265,6 +265,7 @@ const char* typeName(V v) {
   if (isNum(v)) return "number";
   if (!isObj(v)) return v == NIL ? "nil" : "bool";
   if (obj(v)->kind == K::Buf) return bufName(((Buf*)obj(v))->et);
+  if (obj(v)->kind == K::Wide) return ((Wide*)obj(v))->sign() ? "i64" : "u64";
   static const char* n[] = {"string", "list", "function", "class", "instance", "map", "function", "fiber", "js value", "channel", "task"};
   return n[(int)obj(v)->kind];
 }
@@ -350,6 +351,7 @@ static void render(std::string& out, V v, bool quote, std::unordered_set<Obj*>& 
     case K::Class: out += "<class " + symName(as<Class>(v)->name) + ">"; return;
     case K::Fiber: out += "<fiber>"; return;
     case K::Ref: out += "<js value>"; return;
+    case K::Wide: out += wideText(as<Wide>(v)); return;
     case K::Chan: out += "<channel>"; return;
     case K::Task: out += "<task>"; return;
     case K::Buf: {  // f32s[1, 0.1]: an f32 shown with the fewest digits that give it back (a dead handle: [])
@@ -432,10 +434,15 @@ std::string toStr(V v, bool quote) {
   render(out, v, quote, active);
   return out;
 }
-static bool equal(V a, V b) {
+static inline bool equal(V a, V b) {
   if (isNum(a) && isNum(b)) return num(a) == num(b);
-  return a == b || (is(a, K::Str) && is(b, K::Str) && as<Str>(a)->sv() == as<Str>(b)->sv()) ||
-         (is(a, K::Buf) && is(b, K::Buf) && as<Buf>(a)->s && as<Buf>(a)->s == as<Buf>(b)->s);  // handles on one buffer
+  if (a == b) return true;
+  K ka = isObj(a) ? obj(a)->kind : K::Free, kb = isObj(b) ? obj(b)->kind : K::Free;
+  if (ka == K::Str && kb == K::Str) return as<Str>(a)->sv() == as<Str>(b)->sv();
+  if (ka == K::Buf && kb == K::Buf) return as<Buf>(a)->s && as<Buf>(a)->s == as<Buf>(b)->s;  // handles on one buffer
+  if (ka == K::Wide) return wideEqual(a, b);  // (by value: a u64 and a number too)
+  if (kb == K::Wide) return wideEqual(b, a);
+  return false;
 }
 V variantField(Inst* in, int s) {
   int i = in->cls->layout.find(s);
@@ -456,7 +463,7 @@ static u32* mapSlot(Map* m, V k) {  // k's index slot, else the slot to insert i
   static u32 none = 0;  // for an empty index; never written, as mapSet grows the index first
   if (m->idx.empty()) return &none;
   bool small = isNum(k) && std::fabs(num(k)) < 1e9 && num(k) == (int)num(k);  // includes -0.0, the same key as 0
-  u32 h = is(k, K::Str) ? as<Str>(k)->hash : small ? (u32)(int)num(k) : (u32)((k * 0x9E3779B97F4A7C15ull) >> 32), *tomb = nullptr;
+  u32 h = is(k, K::Str) ? as<Str>(k)->hash : is(k, K::Wide) ? wideHash(as<Wide>(k)) : small ? (u32)(int)num(k) : (u32)((k * 0x9E3779B97F4A7C15ull) >> 32), *tomb = nullptr;
   for (size_t mask = m->idx.size() - 1;; h++) {
     u32* s = &m->idx[h & mask];
     if (!*s) return tomb ? tomb : s;
@@ -484,18 +491,27 @@ static void rt_throw(V v) { throwValue(v, RA()); }
 // ---------------- helpers called from JIT code (see Helper enum) ----------------
 static V rt_format(V v, V packed, V prefix) {
   FormatSpec f = std::bit_cast<FormatSpec>(packed);
-  bool numeric = isNum(v), precise = f.precision != FormatSpec::noPrecision;
+  bool wide = is(v, K::Wide), numeric = isNum(v) || wide, precise = f.precision != FormatSpec::noPrecision;
   bool base = f.type && strchr("xXbo", f.type);
   if (!numeric && (f.type || f.flags))
     ERR("@argument this format needs a number, got %s", typeName(v));
   if (!numeric && precise && !is(v, K::Str))
     ERR("@argument format precision needs a number or string, got %s", typeName(v));
-  double d = numeric ? num(v) : 0;
-  if (base && (!std::isfinite(d) || std::trunc(d) != d))
+  double d = isNum(v) ? num(v) : wide ? wideNum(as<Wide>(v)) : 0;
+  if (base && !wide && (!std::isfinite(d) || std::trunc(d) != d))
     ERR("@argument format '%c' needs a finite whole number", f.type);
 
   std::string s;
-  if (base) {
+  if (base && wide) {  // a u64's or i64's digits, exactly
+    int radix = f.type == 'b' ? 2 : f.type == 'o' ? 8 : 16;
+    const char* digits = f.type == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
+    uint64_t n = as<Wide>(v)->v;
+    bool neg = as<Wide>(v)->sign() && (int64_t)n < 0;
+    if (neg) n = 0 - n;
+    do s += digits[n % radix], n /= radix; while (n);
+    if (neg) s += '-';
+    std::reverse(s.begin(), s.end());
+  } else if (base) {
     int radix = f.type == 'b' ? 2 : f.type == 'o' ? 8 : 16;
     const char* digits = f.type == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
     double n = std::fabs(d);
@@ -506,7 +522,7 @@ static V rt_format(V v, V packed, V prefix) {
     } while (n != 0);
     if (std::signbit(d)) s += '-';
     std::reverse(s.begin(), s.end());
-  } else if (numeric && (precise || f.type || ((f.flags & FormatSpec::Group) && std::isfinite(d) && std::trunc(d) == d))) {
+  } else if (numeric && (precise || f.type || (!wide && (f.flags & FormatSpec::Group) && std::isfinite(d) && std::trunc(d) == d))) {
     // At most 309 digits before the decimal point for a finite double.
     char buf[FormatSpec::maxPrecision + 312];
     int precision = precise ? f.precision : f.type ? 6 : 0;
@@ -618,9 +634,14 @@ static V typedBinop(V a, V b, uint64_t op) {
 static V typedBinop(V a, V b, uint64_t op);
 static V rt_binop(V a, V b, uint64_t op) {
   static const char* ops[] = {"+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&", "|", "^", "<<", ">>"};
+  if (op & O_W64) {  // (a string under + still concatenates)
+    if ((op & 31) == O_ADD && (is(a, K::Str) || is(b, K::Str))) return rt_binop(a, b, O_ADD);
+    return wideBinop(a, b, int(op & 31), true);
+  }
   if (op >= O_U32) return typedBinop(a, b, op);
   if (op >= O_BAND) {  // integer operators: on whole numbers (exact up to 2^53) that are int64s, computed in 64 bits
     auto whole = [](V v) { return isNum(v) && num(v) >= -9223372036854775808.0 && num(v) < 9223372036854775808.0 && num(v) == std::trunc(num(v)); };
+    if ((!whole(a) || !whole(b)) && (is(a, K::Wide) || is(b, K::Wide))) return wideBinop(a, b, (int)op, false);
     if (!whole(a) || !whole(b)) ERR("@operand '%s' needs whole numbers, got %s and %s", ops[op], toStr(a, true).c_str(), toStr(b, true).c_str());
     int64_t x = (int64_t)num(a), y = (int64_t)num(b);
     bool in = y >= 0 && y < 64;
@@ -643,6 +664,7 @@ static V rt_binop(V a, V b, uint64_t op) {
     }
   }
   if (op == O_EQ || op == O_NE) return boxb(sameValue(a, b) == (op == O_EQ));
+  if ((is(a, K::Wide) || is(b, K::Wide)) && !(op == O_ADD && (is(a, K::Str) || is(b, K::Str)))) return wideBinop(a, b, (int)op, false);
   if (op == O_ADD && (is(a, K::Str) || is(b, K::Str))) {
     std::string x, y;
     volatile V keep[] = {a, b};  // on the stack, so the GC sees the operands while newStr allocates
@@ -758,7 +780,7 @@ static V rt_setf(V o, uint64_t s, V v, IC* ic) {
   }
   const Class::FieldType* ty = in->cls->typed((int)s);
   if (ty && !typeAccepts(ty->type, v, ty->site)) typeFail(ty->site, v, RA(), ty->type);
-  if (ty && f32Type(ty->type)) v = box((double)(float)num(v));  // an f32 field: rounded (its stores all come here)
+  if (ty) v = typeConvert(ty->type, v);  // an f32 field's value rounded, a u64's made one (their stores all come here)
   // A store from outside an instance whose class has invariants: the site checks them next (bit 33 of the cached slot
   // tells its fast path to ask the same, through vm->invObj).
   bool inv = outside && in->cls->find(invariantSym());
@@ -1759,12 +1781,17 @@ void rtInit() {
   native<n_slice>("slice@"), native<n_pow>("pow@");
   // u32(x), i32(x): a number to that type as WGSL converts: a float truncated toward zero and saturated (NaN: 0); the
   // @wrap forms, for a value the compiler knows is whole (a u32, an i32, a literal), wrapped mod 2^32
-  native<+[](V v) { return box(NUMARG(v, "num")); }>("num");
-  native<+[](V v) { return box((double)(float)NUMARG(v, "f32")); }>("f32");  // rounded to the nearest f32
-  native<+[](V v) { return box(toInt32(NUMARG(v, "u32"), false, false)); }>("u32");
-  native<+[](V v) { return box(toInt32(NUMARG(v, "i32"), true, false)); }>("i32");
-  native<+[](V v) { return box(toInt32(NUMARG(v, "u32"), false, true)); }>("u32@wrap");
-  native<+[](V v) { return box(toInt32(NUMARG(v, "i32"), true, true)); }>("i32@wrap");
+  // (a u64 or i64: num() its nearest double, f32() its nearest f32, u32() and i32() its low 32 bits)
+  native<+[](V v) { return box(is(v, K::Wide) ? wideNum(as<Wide>(v)) : NUMARG(v, "num")); }>("num");
+  native<+[](V v) {  // rounded to the nearest f32
+    if (is(v, K::Wide)) return box((double)(as<Wide>(v)->sign() ? (float)(int64_t)as<Wide>(v)->v : (float)as<Wide>(v)->v));
+    return box((double)(float)NUMARG(v, "f32"));
+  }>("f32");
+  native<+[](V v) { return box(is(v, K::Wide) ? (double)(uint32_t)as<Wide>(v)->v : toInt32(NUMARG(v, "u32"), false, false)); }>("u32");
+  native<+[](V v) { return box(is(v, K::Wide) ? (double)(int32_t)as<Wide>(v)->v : toInt32(NUMARG(v, "i32"), true, false)); }>("i32");
+  native<+[](V v) { return box(is(v, K::Wide) ? (double)(uint32_t)as<Wide>(v)->v : toInt32(NUMARG(v, "u32"), false, true)); }>("u32@wrap");
+  native<+[](V v) { return box(is(v, K::Wide) ? (double)(int32_t)as<Wide>(v)->v : toInt32(NUMARG(v, "i32"), true, true)); }>("i32@wrap");
+  wideInit();
   native<n_floor>("floor"), native<n_sqrt>("sqrt"), native<newFiber>("fiber");
   native<n_time>("time"), native<n_json>("json"), native<n_parseJson>("parseJson");
   native<n_args>("args"), native<n_listDir>("listDir"); native<n_arity>("arity"), native<n_spreadCall>("call@spread"), native<n_spreadAdd>("spread@add"), native<n_spreadPrint>("spread@print");

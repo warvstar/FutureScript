@@ -624,6 +624,33 @@ struct Compiler : Gen, Namespaces {
     return next(), prev.sym;
   }
   void konst(std::string_view s, int r = 0) { consts.push_back(box(newStr(s))), imm(r, consts.back()); }
+  // A whole literal meeting a u64 or i64 (want: 'Q' or 'J', where the compiler knows it: wantWide) that no double holds
+  // exactly (past 2^53): its exact value, a Wide of that kind, in consts.back() (make: false, only whether it is one).
+  // Any other stays a number (one that fits converts exactly where it is stored; with nothing to meet, a literal is a
+  // num, rounded once).
+  char wantWide = 0;  // what the next literal meets, if a u64 or i64: primary() takes it (unary()'s -, simpleOperand())
+  static char wideOf(uint64_t t) { char w = t ? wholeType(t) : 0; return w == 'Q' || w == 'J' ? w : 0; }
+  bool wideLit(const Tok& t, bool neg, char want, bool make = true) {
+    if (!want) return false;
+    const char* p = t.p;
+    uint64_t u = 0;
+    bool hex = p[0] == '0' && (p[1] | 32) == 'x';
+    if (hex) p += 2;
+    for (;; p++) {
+      int d = dig(*p) ? *p - '0' : hex && (*p | 32) >= 'a' && (*p | 32) <= 'f' ? (*p | 32) - 'a' + 10 : -1;
+      if (d < 0) break;
+      if (u > (~0ull - d) / (hex ? 16 : 10)) return false;  // (past 2^64: a number)
+      u = u * (hex ? 16 : 10) + d;
+    }
+    if (!hex && (*p == '.' || *p == 'e' || *p == 'E')) return false;
+    if (u < (1ull << 53)) return false;
+    double d = (double)u;
+    if (d < 18446744073709551616.0 && (uint64_t)d == u) return false;  // (a double holds it: 2^60, say)
+    if (want == 'Q' ? neg : neg ? u > (1ull << 63) : u >> 63)
+      failAt(t.p, t.line, "@mix %s%.*s isn't %s, which it meets here", neg ? "-" : "", int(p - t.p), t.p, want == 'Q' ? "a u64" : "an i64");
+    if (make) consts.push_back(newWide(neg ? 0 - u : u, want == 'J'));
+    return true;
+  }
 
   // ---- types: num str bool list map fn any, a class (geom.Shape for a module's) or a named type; a literal ("GET",
   // 3, true, nil); a shape ({name: str, age: num?}); list<T>, map<V>, map<K, V>; a union of them (A | B); `?` after
@@ -888,7 +915,7 @@ struct Compiler : Gen, Namespaces {
   static bool numType(uint64_t t) {
     if (t == TY_NUM) return true;
     const TypeDesc* d = (t & 15) == TY_EXT && !(t & TY_OPT) ? typeDesc(t) : nullptr;
-    return d && (d->k == 'w' || d->k == 'j' || d->k == 'Q' || d->k == 'J' || d->k == 'g');
+    return d && (d->k == 'w' || d->k == 'j' || d->k == 'g');  // (a u64 or i64 is a Wide, not a number)
   }
   void checkType(const Ty& ty, const std::string& what, bool known = false) {  // x0 must have type ty (known: it is a number)
     if (ty.code && !(known && (ty.code & 15) == TY_NUM)) typeCheck(ty.code, typeSite(what, ty.text), ty.code == TY_NUM);
@@ -1045,10 +1072,13 @@ struct Compiler : Gen, Namespaces {
     rewind(after);
   }
 
+  // After an operator that took its operands: which are numbers now. A comparison, & | ^ << >> raise where a number
+  // meets anything but a number (a u64 too, without O_W64), so one side a number makes the other one; a u32's, i32's
+  // or f32's operator takes only numbers. A u64's takes numbers and u64s: no proof.
   void proveOperands(int op, bool lnum, bool rnum, int lh, int rh) {
-    if (op <= O_MOD || op == O_EQ || op == O_NE) return;  // arithmetic also takes an f32s (vectors): no proof
-    if (op >= O_BAND || rnum) prove(lh);
-    if (op >= O_BAND || lnum) prove(rh);
+    if (op <= O_MOD || op == O_EQ || op == O_NE || (op & O_W64)) return;  // arithmetic also takes an f32s (vectors): no proof
+    if (op >= O_U32 || rnum) prove(lh);
+    if (op >= O_U32 || lnum) prove(rh);
   }
   // Facts must hold on every back-edge. Tier 2 keeps those of locals the loop never assigns, and takes those it does
   // assign to stay numbers, unless a compile before found one doesn't (notNum): every back-edge and continue checks
@@ -1084,32 +1114,39 @@ struct Compiler : Gen, Namespaces {
   // x0 = x0 op <operand binding tighter than p>; returns whether the result is known to be a number
   bool rhs(int op, int p = 0, bool lnum = false, int lh = NOH, char lk = 0) {  // lh: the left operand's local, if any; lk: its kind
     Tok opTok = cur;
+    wantWide = wideKind(lk) ? lk : 0;
     bool rnum = right(p, true, lh, op);
+    wantWide = 0;
     int rh = rHome;
     char res;
     int kop = typedOp(op, lk, rKind, res, opTok);
     kindSides = typedKind(lk) | typedKind(rKind) << 1;
     binop(kop, lnum, rnum), proveOperands(kop, lnum, rnum, lh, rh), kindSides = 0;
     ek = res;
-    return (lnum && rnum && op <= O_MOD) || kop >= O_BAND;
+    // a number: arithmetic on numbers; a u32's, i32's or f32's operator; & | ^ << >> with a number side (two u64s give one)
+    return (lnum && rnum && op <= O_MOD) || (kop >= O_BAND && !(kop & O_W64) && (kop >= O_U32 || lnum || rnum));
   }
   // ---- numeric kinds (docs/typing.md): what the compiler knows of a value's number type ----
-  // 'g' an f32, 'w' a u32, 'j' an i32 (by a declaration), 'n' a num (declared, or arithmetic on nums and literals), 'l' a whole
-  // literal (it takes the kind of what it meets), 'f' a literal that isn't whole; 0: not known (an untyped value adapts
-  // to what it meets, checked when it runs).
+  // 'g' an f32, 'w' a u32, 'j' an i32, 'Q' a u64, 'J' an i64 (by a declaration), 'n' a num (declared, or arithmetic on
+  // nums and literals), 'l' a whole literal (it takes the kind of what it meets), 'f' a literal that isn't whole; 0: not
+  // known (an untyped value adapts to what it meets, checked when it runs).
   char ek = 0;     // the kind of the value operand() or expr() just left in x0
   char rKind = 0;  // the kind of the operand right() just loaded
   static bool intKind(char k) { return k == 'w' || k == 'j'; }
+  static bool wideKind(char k) { return k == 'Q' || k == 'J'; }
   static bool typedKind(char k) { return intKind(k) || k == 'g'; }  // an operator with such a side is its type's
-  static const char* kindName(char k) { return k == 'w' ? "u32" : k == 'j' ? "i32" : k == 'g' ? "f32" : "num"; }
-  static const char* aKind(char k) { return k == 'j' ? "an i32" : k == 'w' ? "a u32" : k == 'g' ? "an f32" : "a num"; }
+  static const char* kindName(char k) {
+    return k == 'w' ? "u32" : k == 'j' ? "i32" : k == 'g' ? "f32" : k == 'Q' ? "u64" : k == 'J' ? "i64" : "num";
+  }
+  static const char* aKind(char k) {
+    return k == 'j' ? "an i32" : k == 'w' ? "a u32" : k == 'g' ? "an f32" : k == 'Q' ? "a u64" : k == 'J' ? "an i64" : "a num";
+  }
   char kindOfType(uint64_t t) {
     if (!t) return 0;
     uint64_t r = typeResolve(t);
     if (r == TY_NUM) return 'n';
     if (f32Type(r)) return 'g';
-    char w = wholeType(r);
-    return w == 'w' || w == 'j' ? w : 0;
+    return wholeType(r);
   }
   char kindOf(const LV& v) {
     if (v.kind) return v.kind;
@@ -1122,6 +1159,28 @@ struct Compiler : Gen, Namespaces {
     bool cmp = op >= O_EQ && op <= O_GE, shift = op == O_SHL || op == O_SHR;
     if (gpuBody) return res = 0, op;  // (a gpu fn's body: wgsl.cpp's Tr has its rules; this compile only checks names)
     auto plain = [](char k) { return k == 'n' || k == 'l' || k == 'f'; };
+    if (wideKind(l) || wideKind(r)) {  // a u64's or i64's (a Wide's): op | O_W64, a number on the other side converts
+      // A u64 meets u64s, u32s and whole literals, an i64 i64s, i32s and literals (numeric.h's meet); a shift's count
+      // is any whole number, and its left side decides
+      char k = shift ? l : wideKind(l) ? l : r, o = shift ? r : wideKind(l) ? r : l;
+      if (shift && !wideKind(l)) {  // (a u64 count: its left side's shift)
+        if (intKind(l)) failAt(at.p, at.line, "@mix a %s's shift count is a u32: convert it (u32(k))", kindName(l));
+        if (l == 'n' || l == 'f' || l == 'g') failAt(at.p, at.line, "@mix << and >> take whole numbers, and %s isn't one: convert it", aKind(l));
+        res = 0;
+        return op | O_W64;
+      }
+      bool fit = o == k || o == 'l' || o == 0 || o == (k == 'Q' ? 'w' : 'j') || (shift && (intKind(o) || wideKind(o)));
+      if (!fit) {
+        if (o == 'f') failAt(at.p, at.line, "@mix a number that isn't whole meets %s here: %s holds whole numbers", aKind(k), aKind(k));
+        if (o == 'n') failAt(at.p, at.line, "@mix %s and a num don't mix: convert one (num(k), or %s(x), which truncates)", aKind(k), kindName(k));
+        if (o == 'g') failAt(at.p, at.line, "@mix %s and an f32 don't mix: convert one (f32(k), or %s(x), which truncates)", aKind(k), kindName(k));
+        failAt(at.p, at.line, "@mix %s and %s don't mix: convert one (%s(x) wraps it)", aKind(l), aKind(r), kindName(k));
+      }
+      if (!shift && r == 'l' && hasLit && !numeric::fits(lit, k == 'Q' ? numeric::U64 : numeric::I64))
+        failAt(at.p, at.line, "@mix %.17g isn't %s, which it meets here", lit, aKind(k));
+      res = cmp ? 0 : k;
+      return op | O_W64;
+    }
     if (l == 'g' || r == 'g') {  // an f32's: each side rounded to an f32, and the result (a literal or untyped side adapts)
       char o = l == 'g' ? r : l;
       if (o == 'n') failAt(at.p, at.line, "@mix an f32 and a num don't mix: convert one (f32(x) rounds it, num(k) makes a num of it)");
@@ -2084,11 +2143,17 @@ struct Compiler : Gen, Namespaces {
 
   // ---- expressions: result in x0 ----
   LV primary() {
+    char want = std::exchange(wantWide, 0);
     next();
     Tok t = prev;
     const char* start = t.p;
     switch (t.t) {
-      case T_NUM: { LV v = NUM; v.kind = t.n == std::trunc(t.n) ? 'l' : 'f'; return imm(0, box(t.n)), v; }
+      case T_NUM: {
+        if (wideLit(t, false, want)) { LV v = typedValue(0); v.kind = want; return imm(0, consts.back()), v; }  // (exact)
+        LV v = NUM;
+        v.kind = t.n == std::trunc(t.n) ? 'l' : 'f';
+        return imm(0, box(t.n)), v;
+      }
       case T_STR: return strLit(t), typedValue(TY_STR);
       case '(': { LV v; v.num = expr(1, &v.path), v.kind = ek; return expect(')'), v; }
       case '{': if (F->loop) slow(t.p, t.line, "slow-alloc", "a map literal makes a new map each time round the loop");
@@ -2173,6 +2238,15 @@ struct Compiler : Gen, Namespaces {
       callNative(u ? (wrap ? "u32@wrap" : "u32") : (wrap ? "i32@wrap" : "i32"), true);
       LV v = NUM;
       return v.kind = u ? 'w' : 'j', v;
+    }
+    if (static const int u64Sym = intern("u64"), i64Sym = intern("i64"); g->kind == 'n' && (t.sym == u64Sym || t.sym == i64Sym) && at('(') && !cur.nl && oneArg()) {
+      next();  // u64(x), i64(x): a u64 or i64 (a Wide); a whole value (u32, i32, a literal) wraps, any other number truncates and saturates
+      wantWide = t.sym == u64Sym ? 'Q' : 'J', expr(), wantWide = 0;
+      bool wrap = intKind(ek) || ek == 'l', u = t.sym == u64Sym;
+      expect(')');
+      callNative(u ? (wrap ? "u64@wrap" : "u64") : (wrap ? "i64@wrap" : "i64"), true);
+      LV v = typedValue(0);
+      return v.kind = u ? 'Q' : 'J', v;
     }
     if (static const int sqrtSym = intern("sqrt"); g->kind == 'n' && t.sym == sqrtSym && at('(') && !cur.nl && oneArg()) {
       next();  // sqrt(x): a square root instruction when x is a number; else (a list, a vector: each element's) the builtin's
@@ -2400,13 +2474,39 @@ struct Compiler : Gen, Namespaces {
     }
   }
   LV unary() {
+    if ((at('-') || at('!') || at('~')) && wantWide) {  // (-LIT meeting an i64; else nothing to meet)
+      char want = std::exchange(wantWide, 0);
+      if (at('-') && peekIs(T_NUM)) {
+        Lexer s = lx;
+        if (Tok n = s.next(); s.next().t != T_POW && wideLit(n, true, want)) {
+          next(), next();
+          LV v = typedValue(0);
+          return v.kind = want, imm(0, consts.back()), v;
+        }
+      }
+    }
     if (accept('-')) {
-      if (at(T_NUM) && !peekIs(T_POW)) { LV v = NUM; v.kind = cur.n == std::trunc(cur.n) ? 'l' : 'f'; return next(), imm(0, box(-prev.n)), v; }
+      if (at(T_NUM) && !peekIs(T_POW)) {
+        LV v = NUM;
+        v.kind = cur.n == std::trunc(cur.n) ? 'l' : 'f';
+        return next(), imm(0, box(-prev.n)), v;
+      }
       bool num = operand();
-      return neg(num), num ? NUM : LV{};
+      char k = ek;
+      neg(num);
+      LV v = num ? NUM : LV{};
+      return v.kind = k == 'Q' || k == 'J' ? k : 0, v;  // (-k of a u64 wraps: rt_binop's 0 - k)
     }
     if (accept('!')) return operand(), notOp(), LV{};
-    if (accept('~')) return operand(), hasLit = true, lit = -1, binop(O_BXOR), NUM;  // ~x is x ^ -1
+    if (accept('~')) {
+      operand();
+      if (char k = ek; k == 'Q' || k == 'J') {  // ~k of a u64 or i64: k ^ all ones, its kind's
+        LV v;
+        imm(1, consts.emplace_back(newWide(~0ull, k == 'J'))), binop(O_BXOR | O_W64);
+        return v.kind = k, v;
+      }
+      return hasLit = true, lit = -1, binop(O_BXOR), NUM;  // ~x is x ^ -1
+    }
     LV v = postfix();
     if (!accept(T_POW)) return v;
     load(v);
@@ -2498,6 +2598,7 @@ struct Compiler : Gen, Namespaces {
     if (!at(T_NUM) && !(at(T_ID) && cur.sym >= NKW)) return 0;
     Tok n = peek();
     if (n.t == '.' || n.t == T_OPT_DOT || n.t == T_POW || ((n.t == '(' || n.t == '[') && !n.nl) || prec(n.t) > p) return 0;
+    if (at(T_NUM) && wideLit(cur, false, wantWide, false)) return 0;  // (exact: a u64 of its own, primary()'s)
     if (at(T_NUM)) return hasLit = true, lit = cur.n, rKind = lit == std::trunc(lit) ? 'l' : 'f', next(), 2;
     LV v = resolve(F, cur.sym);
     if (v.k != LV_LOCAL) return 0;
@@ -2544,10 +2645,13 @@ struct Compiler : Gen, Namespaces {
       char lk = ek, res;
       next();
       int op = opOf(t);
+      wantWide = wideKind(lk) ? lk : 0;
       bool rnum = right(4, true, lh, op);
-      typedOp(op, lk, rKind, res, opTok);  // (a comparison: [mix] only)
+      wantWide = 0;
+      int kop = typedOp(op, lk, rKind, res, opTok);  // (a comparison: [mix] only; a u64's in rt_binop)
       singleComparison();
-      if (at('{') || at(T_AND) || at(T_OR)) {
+      if (kop & O_W64) op = kop;
+      else if (at('{') || at(T_AND) || at(T_OR)) {
         int rh = rHome;
         Cond c = compareCond(op, lnum, rnum);
         return proveOperands(op, lnum, rnum, lh, rh), c;
@@ -2632,7 +2736,9 @@ struct Compiler : Gen, Namespaces {
           Tok v = cur;
           int path = 0, vpath = 0;
           bool inherit = !top && !annotated, checked = init && ty.code && !tiering;  // inherit: an untyped local takes the value's type
+          wantWide = init ? wideOf(ty.code) : 0;
           bool num = init ? expr(1, inherit || checked ? &vpath : nullptr) : (imm(0, NIL), false);
+          wantWide = 0;
           if (inherit) path = vpath;
           if (ty.code && num && (ty.code & 15) != TY_NUM && ((ty.code & 15) <= TY_CLS || (ty.code & 15) == TY_BUF)) diagnose(v.p, v.line, "@type %s is %s, but its initial value is a number", what.c_str(), ty.text.c_str());
           else if (checked && !num) expects.push_back({ty.code, 0, -1, {vpath, false, v.p, v.line}, what, file, srcStart});
@@ -2689,7 +2795,9 @@ struct Compiler : Gen, Namespaces {
         {
           ArgVal rv{0, false, cur.p, cur.line};
           bool bare = at('}') || at(T_EOF) || cur.nl, typed = F->retTy && !tiering && !gpuBody;
+          wantWide = bare ? 0 : wideOf(F->retTy);
           bool n = bare ? (imm(0, NIL), false) : expr(1, typed ? &rv.path : nullptr);
+          wantWide = 0;
           if (typed) {
             if (bare) rv.path = typedValue(TY_NILLIT).path, rv.p = prev.p, rv.line = prev.line;
             rv.num = n, expects.push_back({F->retTy, 0, -1, rv, typeSiteWhat(F->retSite), file, srcStart});
@@ -3078,11 +3186,14 @@ struct Compiler : Gen, Namespaces {
       bool lnum = v.num;
       unprove(v.a);
       Tok opTok = cur;
+      wantWide = wideKind(lk) ? lk : 0;
       bool rnum = right(0, false);  // the left side is the local itself
+      wantWide = 0;
       char res;
       if (int kop = typedOp(op, lk, rKind, res, opTok); kop != op) {  // a u32's or i32's: wraps (rt_binop)
         kindSides = typedKind(lk) | typedKind(rKind) << 1;
-        ldl(0, v.a), binop(kop, v.num, false), kindSides = 0, storeCheck(ty, false), stl(0, v.a), prove(v.a);
+        ldl(0, v.a), binop(kop, v.num, false), kindSides = 0, storeCheck(ty, false), stl(0, v.a);
+        if (!(kop & O_W64)) prove(v.a);  // (a u64's gives a u64)
         return;
       }
       if (!ty.first || (rnum && ty.first == TY_NUM)) {  // a number op= a number: a number (a u32's must still be checked)
@@ -3094,7 +3205,12 @@ struct Compiler : Gen, Namespaces {
       if (v.num) prove(v.a);
       return;
     }
-    auto value = [&](bool lnum = false) { return op < 0 ? expr() : rhs(op, 0, lnum, v.k == LV_LOCAL ? v.a : NOH, lk); };
+    auto value = [&](bool lnum = false) {
+      if (op >= 0) return rhs(op, 0, lnum, v.k == LV_LOCAL ? v.a : NOH, lk);
+      wantWide = wideOf(ty.first);
+      bool n = expr();
+      return wantWide = 0, n;
+    };
     if (v.k == LV_SHARED) {
       LV t = v;
       if (op >= 0) load(t);
@@ -3106,7 +3222,9 @@ struct Compiler : Gen, Namespaces {
       if (op >= 0) load(t);
       ArgVal a{0, false, cur.p, cur.line};
       bool checked = op < 0 && ty.first && !tiering;
+      if (checked) wantWide = wideOf(ty.first);
       bool num = checked ? expr(1, &a.path) : value(t.num);
+      wantWide = 0;
       if (checked) a.num = num, expects.push_back({ty.first, 0, -1, a, typeSiteWhat(ty.second), file, srcStart});
       if (F->loop && numType(ty.first) && !num) slow(a.p, a.line, "slow-check", "'" + varName(v) + "' is checked each time round the loop: its value's type isn't known here", a.path);
       storeCheck(ty, num);
@@ -3295,7 +3413,7 @@ struct Compiler : Gen, Namespaces {
       int h = homes[first + i];
       if (!ty.code || (ty.code == TY_NUM && proven(F, h))) continue;
       ldl(0, h), checkType(ty, "argument '" + symName(s) + "' of " + display(nm));
-      if (f32Type(ty.code)) stl(0, h);  // (rounded)
+      if (convertingType(ty.code)) stl(0, h);  // (an f32 rounded, a u64 made one)
       if (numType(ty.code)) prove(h);
     }
     if (edecl) effectsIn(emask, effSite(display(nm), emask, etext)), f.effDecl = true, f.effMask = emask, f.effWho = display(nm), f.effText = etext;
@@ -3547,8 +3665,9 @@ struct Compiler : Gen, Namespaces {
   // Scalar defaults are shared by all instances.
   V constant() {
     const char* why = "a field's default must be a number, string, true, false, nil, [] or {} (set other values in init)";
-    if (accept('-')) return at(T_NUM) ? (next(), box(-prev.n)) : (fail("@class %s", why), NIL);
-    if (accept(T_NUM)) return box(prev.n);
+    char want = std::exchange(wantWide, 0);
+    if (accept('-')) return at(T_NUM) ? (next(), wideLit(prev, true, want) ? consts.back() : box(-prev.n)) : (fail("@class %s", why), NIL);
+    if (accept(T_NUM)) return wideLit(prev, false, want) ? consts.back() : box(prev.n);
     if (atKw(K_true) || atKw(K_false) || atKw(K_nil)) return next(), prev.sym == K_true ? TRUE_ : prev.sym == K_false ? FALSE_ : NIL;
     if (!at(T_STR)) fail("@class %s", why);
     std::string s;
@@ -3598,9 +3717,10 @@ struct Compiler : Gen, Namespaces {
             if (!accept(list ? ']' : '}')) fail("@class only empty collection field initializers are supported (set other values in init)");
             cd.collectionInits.push_back({s, list ? K::List : K::Map});
             if (ty.code) d = list ? box(make<List>()) : box(make<Map>());
-          } else if (given) d = constant();
+          } else if (given) wantWide = wideOf(ty.code), d = constant();
           if (ty.code && given && !acceptsNow(ty.code, d)) diagnose(dt.p, dt.line, "@type field '%s' is %s, but its default is not", name(s), ty.text.c_str());
           if (ty.code) cd.ftypes.push_back({s, ty.code, typeSite("field '" + symName(s) + "' of " + symName(cd.sym), ty.text)});
+          if (ty.code && given && !collection && acceptsNow(ty.code, d)) d = typeConvert(ty.code, d);  // (an f32's rounded, a u64's one)
           cd.fields.back().second = collection ? NIL : d;
           return;
         }

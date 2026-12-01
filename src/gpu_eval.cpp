@@ -1981,11 +1981,11 @@ struct Gang {
 void wordsOf(const Unit& u, Run& r, V v, int t, W* out, Why what) {
   if (isAtomic(t)) t = atomicOf(t);  // (its number)
   auto bad = [&](const char* want) { ERR("@argument %s is %s, got %s", what().c_str(), want, typeName(v)); };
-  if (isWide(t)) {  // a number (exact to 2^53; past it, fut's nearest double, a whole number still)
-    double d = isNum(v) ? num(v) : NAN;
-    if (t == U64 && !(d >= 0 && d < 18446744073709551616.0 && d == std::floor(d))) bad("a u64 (a whole number from 0 to 2^64 - 1)");
-    if (t == I64 && !(d >= -9223372036854775808.0 && d < 9223372036854775808.0 && d == std::floor(d))) bad("an i64 (a whole number from -2^63 to 2^63 - 1)");
-    return put64(out, litBits(d, t));
+  if (isWide(t)) {  // a u64 or i64 (either kind's, in range), or a number whole and in range
+    V w = toWide(v, t == I64);
+    if (!w && t == U64) bad("a u64 (a whole number from 0 to 2^64 - 1)");
+    if (!w) bad("an i64 (a whole number from -2^63 to 2^63 - 1)");
+    return put64(out, as<Wide>(w)->v);
   }
   if (t == F32 || t == F16 || isInt(t)) {
     if (!isNum(v)) bad(t == F32 || t == F16 ? "a number" : t == U32 ? "a u32" : "an i32");
@@ -2032,8 +2032,7 @@ V valueOf(const Unit& u, Run& r, int t, const W* w) {
   if (t == F32 || t == F16) return box((double)F(*w));
   if (t == U32) return box((double)*w);
   if (t == I32) return box((double)(int32_t)*w);
-  if (t == U64) return box((double)U64of(w));  // (past 2^53, the nearest double)
-  if (t == I64) return box((double)(int64_t)U64of(w));
+  if (isWide(t)) return newWide(U64of(w), t == I64);
   if (t == BOOL) return boxb(*w);
   if (isVec(t)) {
     Buf* b = newBuf('f', size(t));

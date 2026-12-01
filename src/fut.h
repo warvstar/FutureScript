@@ -142,7 +142,7 @@ inline V box(double d) { return std::bit_cast<V>(d); }
 inline V boxb(bool b) { return b ? TRUE_ : FALSE_; }
 
 // ---- heap objects (no vtables: JIT code reads Inst fields at fixed offsets) ----
-enum class K : uint8_t { Str, List, Fn, Class, Inst, Map, Clo, Fiber, Ref, Chan, Task, Buf, Free = 0xff };
+enum class K : uint8_t { Str, List, Fn, Class, Inst, Map, Clo, Fiber, Ref, Chan, Task, Buf, Wide, Free = 0xff };
 // For an Inst, `nslots` and `cid` (its class id) are in the header and are zero for every other kind, so one
 // 64-bit compare of the header checks kind, class and slot count together (the field inline cache).
 // `zero` stays 0 for that compare (mark bits live in the GC's side bitmap, not here).
@@ -306,6 +306,20 @@ inline TLS bool parBody;     // this isolate runs a parallel for's body
 const void* isolateId();  // the running isolate's identity (isolate.cpp)
 std::vector<V>* gcBuilding(std::vector<V>*);  // objects being built (GC roots until set back): the old list (isolate.cpp)
 void freezeInit();  // freeze, thaw, isFrozen (freeze.cpp)
+// A u64 or an i64 (docs/typing.md): its 64 bits exactly, immutable, compared by value (cid: 0 a u64, 1 an i64). Every
+// u64 and i64 plain code holds is one (typeOf "u64", "i64"): where such a type is stored (a typed var, parameter,
+// result, field) a number converts to one, whole and in range; their arithmetic makes new ones (wide.cpp).
+struct Wide : Obj { static constexpr K KIND = K::Wide; uint64_t v; bool sign() const { return cid; } };
+V newWide(uint64_t v, bool sign);
+// Where u64(k) is wanted (sign: i64): v as one, a number whole and in range, or one of the other kind in range; 0
+// where v is none such (a check fails)
+V toWide(V v, bool sign);
+V wideBinop(V a, V b, int op, bool adapt);  // a or b a Wide (rt_binop: adapt, op | O_W64: a number side converts)
+double wideNum(const Wide*);                // the nearest double
+std::string wideText(const Wide*);
+bool wideEqual(V a, V b);                   // a is a Wide: b the same whole number (a Wide of either kind, a number)
+u32 wideHash(const Wide*);                  // as a number of its value hashes, where one holds it exactly
+void wideInit();                            // u64(x), i64(x)
 struct Clo : Obj { static constexpr K KIND = K::Clo; Fn* fn; u32 n; V* env() { return (V*)(this + 1); } };
 // A fiber runs a function on a stack of its own; `yield` switches back to whoever resumed it.
 struct Fiber : Obj {
@@ -436,6 +450,10 @@ static_assert(sizeof(FormatSpec) == sizeof(V));
 enum Op { O_ADD, O_SUB, O_MUL, O_DIV, O_MOD, O_EQ, O_NE, O_LT, O_LE, O_GT, O_GE, O_BAND, O_BOR, O_BXOR, O_SHL, O_SHR };
 // An operator on a u32 or i32 the compiler knows (op | one of these): in rt_binop, every tier (it wraps; see rt.cpp)
 constexpr int O_U32 = 32, O_I32 = 64, O_F32 = 96;  // (O_F32: an f32's, rounded to the nearest f32)
+// A u64's or i64's (op | O_W64: the compiler knew one side is one): a number on the other side converts to its kind
+// (whole and in range, else [type]). Without it, a u64 meeting a number raises: an untyped value adapts only where the
+// compiler knows what it meets, so a local proved a number by an operator (proveOperands) stays one.
+constexpr int O_W64 = 128;
 constexpr int MAXG = 1 << 16;
 // Per-site inline cache. key: the receiver's header word (methods compare only its class id); val: slot or code.
 struct alignas(16) IC { uint64_t key; uint64_t val; };
@@ -887,6 +905,10 @@ inline char wholeType(uint64_t t) {  // u32 'w', i32 'j', u64 'Q', i64 'J' (not 
   const TypeDesc* d = (t & 15) == TY_EXT && !(t & TY_OPT) ? typeDesc(t) : nullptr;
   return d && (d->k == 'w' || d->k == 'j' || d->k == 'Q' || d->k == 'J') ? d->k : 0;
 }
+inline bool convertingType(uint64_t t) {  // f32, u64, i64 (optional too): a check gives another value (typeConvert)
+  const TypeDesc* d = t ? typeDesc(typeResolve(t) & ~TY_OPT) : nullptr;
+  return d && (d->k == 'g' || d->k == 'Q' || d->k == 'J');
+}
 inline bool f32Type(uint64_t t) {  // f32 (not optional, not by a name): a number, rounded to the nearest f32 where it is stored
   const TypeDesc* d = (t & 15) == TY_EXT && !(t & TY_OPT) ? typeDesc(t) : nullptr;
   return d && d->k == 'g';
@@ -909,6 +931,9 @@ inline ObjCheck objCheck(uint64_t t) {
 }                          // a named type's definition (TY_OPT kept); else t
 bool fieldOf(V o, int sym, V* out, bool* method);          // o's field or key named sym, or its method (rt.cpp)
 bool typeAccepts(uint64_t type, V v, int site = -1);  // site: a check at run time, which gives the lists and maps it passes their element type
+// v, which passed type t, as t stores it: an f32 rounded to the nearest f32, a u64 or i64 made a Wide (a number, or the
+// other kind's); else v itself
+V typeConvert(uint64_t t, V v);
 void typeWrite(Obj* o, V key, V v, void* ra);  // a store into a list or map that has its element type
 int typeSite(const std::string& what, const std::string& type);  // what a check names when it fails: its number
 const std::string& typeSiteWhat(int site);                        // ... and back: "argument 'n' of half()"

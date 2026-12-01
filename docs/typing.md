@@ -1,6 +1,6 @@
 # Typing: one meaning per type, fast where typed
 
-Status: decided (Dec 2026): decisions 1-4 below as recommended. Steps 1 and 2 done (see Progress); step 3 next. Goal: types stay optional, and where they are written they give
+Status: decided (Dec 2026): decisions 1-4 below as recommended. Steps 1 and 2 done (see Progress); step 3 under way. Goal: types stay optional, and where they are written they give
 machine code with no boxes, no speculation and no checks inside, with the same meaning in a plain fn and a gpu fn.
 This reverses two non-goals of `docs/optimizing-tier.md` ("Integer types in the language", and escape analysis for
 the one case of immutable values); update that file when step 3 lands.
@@ -290,6 +290,26 @@ Step 3, under way:
   the IR F32 kind (f32s in single registers, rounding free) removes it.
 - Decided on the way: a local declared without a type and set from a bare literal (`var s = 0`) stays untyped (it
   adapts, checked); only declarations and conversions make kinds, so code that never wrote a u32 is unchanged.
+- Plain code: u64 and i64 are exact. Each value is a `Wide` (`fut.h`, `src/wide.cpp`): an immutable box of the 64
+  bits, `typeOf` `"u64"` / `"i64"`, shown and `json()`ed as its digits, `==` a number of the same value (and hashed as
+  one, so `m[5]` finds `m[u64(5)]`), sent and frozen by value. A number converts where a u64 is stored (a typed var,
+  parameter, result, field, a gpu fn's argument), whole and in range, else `[type]`; `rt_typechk` gives the converted
+  value (`typeConvert`), which every tier already kept. The arithmetic is gpu fns' (`bin64`): `+ - *` wrap, `/`
+  truncates (x / 0 is x), `%` floored for an i64, unsigned for a u64 (x % 0 is 0), shifts mod 64, `-k` and `~k` wrap.
+  The compiler knows kinds `Q`/`J` (declarations, `u64(x)`, `i64(x)`, results): a u64 meets u64s, u32s and literals
+  (an i64 i64s, i32s), anything else `[mix]`; its operators are `op | O_W64`, in `rt_binop`, where a number on the
+  other side converts. A literal meeting a u64 or i64 (a typed var's initializer or store, `return` from a typed fn, a
+  right operand, `u64(...)`, a field's default) is exact past 2^53 (`wantWide`); one meeting nothing is a num, as
+  before, so `1000000000000000100 == 1e18`-style code is unchanged. `num(k)` rounds, `u32(k)` takes the low word,
+  `f32(k)` rounds once. gpu fns take and give them (`wordsOf`, `valueOf`). Conformance: 4 u64/i64 cases, all five ways
+  the same bits, the device's too (27 cases). `tests/opt_wide.fut`.
+- Decided on the way: an untyped u64 meeting an untyped number raises (`a u64 meets a number under '+'`). Where the
+  compiler knows the u64 (`var k: u64`), a literal or untyped number adapts; where it can't, adapting would make `x + 1`
+  mean two things, and tier 1 proves an operand of `<` or `&` a number when the other side is one (`proveOperands`),
+  which a silent adapt would break. `==` and `-k` work either way. `expect` compares as typed code does.
+- Not yet for u64/i64: every operation allocates a box (an FNV-64 loop: one box per step); the IR I64 kind keeps them
+  in registers, boxing where one escapes. A literal past 2^53 as a call's argument rounds (`f(u64(...))` is exact). A
+  number inside a `list<u64>` or a shape passes, not converted (as f32's). No `u64s` buffer.
 
 ## Migration
 
@@ -300,7 +320,7 @@ Step 3, under way:
 | u32 `-` `/` integer in gpu fns | code that relied on `0 - 1` stopping at 0; `minus` becomes dead | a note on each u32 `-` for a release |
 | `[mix]` in gpu fns | implicit f32/u32 arithmetic: 29 test lines, none in std (f32-to-u32 stores still convert: see step 3's rest) | the error's fix |
 | Vectors stop being f32s | `std/rays/rays.fut:539-544` and `:1068` (check `typeOf == "f32s"`), `std/gpu/gpu.fut:128-130` (`Layout.pack`), `gpu_eval.cpp:596-613` (writes a storage vector in place for its holders); `typeOf`, printing, `==` | by hand; small |
-| Exact u64/i64 | `typeOf`, `json()` past 2^53 | none |
+| Exact u64/i64 | `typeOf` says `"u64"`; untyped `k + 1` raises; `opt_typed.fut`'s sum took `num(...)` | done; the error says how |
 | Builtins `u32() i32() f32() num()` | `bench/ts/js.fut:15` defines `i32`, `tools/wasm-reloc/cases/*` define `f32` | check user fns may shadow builtins |
 
 tools/ts emits only `num str bool list map fn any` and shapes, so translated TypeScript is unaffected.
