@@ -182,6 +182,10 @@ expect out == ["hi", "p"]
 fn say() { print("x") }                    // declares nothing: runs under its caller's effects
 fn bad() ! { say() }                       // fn bad() ! { print("x") } is a compile error [effect]
 expect throws { bad() }
+var h: u32 = 2166136261
+h = (h ^ 97) * 16777619                    // u32 and i32 wrap (+ - * << >> & | ^; / truncates, x / 0 is x, x % 0 is 0)
+expect h == 3826002220 && u32(-1.5) == 0 && i32(4294967295) == -1 && num(h) / 2 == 1913001110
+fn bump(k: u32, n) { return k + n }        // an untyped side is checked to be a u32; a u32 + a num is a compile error [mix]
 fast fn dot(a: f64s, b: f64s): num { var s: num = 0 for i in 0..a.len() { s += a[i] * b[i] } return s }
 expect dot(f64s(2), f64s(2)) == 0          // fast: its slow paths are compile errors (below)
 ```

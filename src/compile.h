@@ -266,7 +266,7 @@ inline int opOf(int t) { return BIN[t].second; }
 
 // ---------------- compiler state ----------------
 enum { LV_NONE = -1, LV_VAL, LV_LOCAL, LV_GLOBAL, LV_FIELD, LV_INDEX, LV_CAP, LV_SHARED, LV_BAD };  // LV_SHARED: a shared var (a: its cell)
-struct LV { int k = LV_VAL, a = 0, b = 0; bool ro = false, num = false, own = false; int path = 0; char et = 0; };  // et: LV_INDEX of a var declared a buffer: its Buf::et  // own: self.name  // a not-yet-loaded place, so `x = ...` can store
+struct LV { int k = LV_VAL, a = 0, b = 0; bool ro = false, num = false, own = false; int path = 0; char et = 0, kind = 0; };  // kind: a value's numeric kind (Compiler::kindOf)  // et: LV_INDEX of a var declared a buffer: its Buf::et  // own: self.name  // a not-yet-loaded place, so `x = ...` can store
 constexpr LV NUM{LV_VAL, 0, 0, false, true};  // a value known to be a number
 struct Jumps {  // a few forward branches to patch to one place (no heap allocation)
   int v[12], n = 0;
@@ -385,6 +385,7 @@ struct CState {
   SourcePosition sourcePosition(const char* at, int line) const;
   // A number-literal right operand is not loaded into a register; the binop fast path uses it directly.
   bool hasLit = false;
+  int kindSides = 0;  // a u32's or i32's operator (op | O_U32/O_I32): 1 its left side's type is known, 2 its right's (the optimizing tier checks the others)
   double lit = 0;
   int pinLine = 0;  // nonzero: the line code is attributed to (a spec's clauses, compiled into the function they describe)
   int line() const { return pinLine ? pinLine : prev.line; }

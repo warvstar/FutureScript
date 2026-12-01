@@ -597,7 +597,10 @@ struct LowerWasm : Passes {
         return def(v);
       case ir::IBIN:
         if (!live) return;
-        push(i.a, I64), push(i.b, I64), op(i.sub == O_BAND ? I64_AND : i.sub == O_BOR ? I64_OR : i.sub == O_BXOR ? I64_XOR : i.sub == O_SHL ? I64_SHL : I64_SHR_S);
+        if (i.sub == O_U32) push(i.a, I64), i64c(0xffffffff), op(I64_AND);
+        else if (i.sub == O_I32) push(i.a, I64), op(I64_EXTEND32_S);
+        else push(i.a, I64), push(i.b, I64), op(i.sub == O_ADD ? I64_ADD : i.sub == O_SUB ? I64_SUB : i.sub == O_MUL ? I64_MUL : i.sub == O_BAND ? I64_AND
+                                                 : i.sub == O_BOR ? I64_OR : i.sub == O_BXOR ? I64_XOR : i.sub == O_SHL ? I64_SHL : I64_SHR_S);
         return def(v);
       case ir::NUMOF: if (!live) return; push(i.a, F64); return def(v);
       case ir::BIN:

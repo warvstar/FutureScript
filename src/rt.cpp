@@ -542,8 +542,64 @@ static V elementwise(V a, V b, int op);
 static int matSize(V v);
 static V matMul(V a, V b, int ma, int mb);
 static V vecField(V o, uint64_t s);
+static double toInt32(double x, bool sign, bool wrap) {  // (u32() and i32())
+  if (wrap && x == std::trunc(x) && std::fabs(x) < 18446744073709551616.0) {
+    double r = std::fmod(x, 4294967296.0);
+    if (r < 0) r += 4294967296.0;
+    return sign && r >= 2147483648.0 ? r - 4294967296.0 : r;
+  }
+  if (x != x) return 0;
+  x = std::trunc(x);
+  return sign ? std::clamp(x, -2147483648.0, 2147483647.0) : std::clamp(x, 0.0, 4294967295.0);
+}
+static V rt_binop(V a, V b, uint64_t op);
+static V typedBinop(V a, V b, uint64_t op) {
+  static const char* ops[] = {"+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&", "|", "^", "<<", ">>"};
+  bool sign = op & O_I32;
+  int o = int(op & 31);
+  if (o == O_ADD && (is(a, K::Str) || is(b, K::Str))) return rt_binop(a, b, O_ADD);
+  const char* ty = sign ? "i32" : "u32";
+  auto side = [&](V v, const char* which) -> int64_t {
+    bool shiftCount = which[0] == 'r' && (o == O_SHL || o == O_SHR);
+    double x = isNum(v) ? num(v) : 0.5;
+    bool ok = isNum(v) && x == std::trunc(x) && (shiftCount ? x >= -2147483648.0 && x < 4294967296.0
+                                                 : sign ? x >= -2147483648.0 && x < 2147483648.0 : x >= 0 && x < 4294967296.0);
+    if (!ok) ERR("@type the %s side of %s must be %s (it meets one), got %s", which, ops[o], shiftCount ? "a whole number" : ty,
+                 isNum(v) ? ("the number " + toStr(v, true)).c_str() : typeName(v));
+    return (int64_t)x;
+  };
+  int64_t x = side(a, "left"), y = side(b, "right");
+  uint32_t ux = (uint32_t)x, uy = (uint32_t)y, r;
+  switch (o) {
+    case O_ADD: r = ux + uy; break;
+    case O_SUB: r = ux - uy; break;
+    case O_MUL: r = ux * uy; break;
+    case O_DIV:
+      if (y == 0) r = ux;
+      else if (sign) r = (x == INT32_MIN && y == -1) ? ux : (uint32_t)(int32_t)(x / y);
+      else r = ux / uy;
+      break;
+    case O_MOD:
+      if (y == 0) r = 0;
+      else if (sign) { int64_t m = x % y; if (m != 0 && (m < 0) != (y < 0)) m += y; r = (uint32_t)m; }
+      else r = ux % uy;
+      break;
+    case O_BAND: r = ux & uy; break;
+    case O_BOR: r = ux | uy; break;
+    case O_BXOR: r = ux ^ uy; break;
+    case O_SHL: r = ux << (uy & 31); break;
+    case O_SHR: r = sign ? (uint32_t)((int32_t)ux >> (uy & 31)) : ux >> (uy & 31); break;
+    default: ERR("@operand %s on %ss", ops[o], ty);
+  }
+  return box(sign ? (double)(int32_t)r : (double)r);
+}
+// An operator on u32s or i32s (op | O_U32 or O_I32: the compiler knew one side's type): each side must be one (an
+// untyped one is checked here), and the result wraps. / truncates (x / 0 is x), % is floored (x % 0 is 0), a shift's
+// count is taken mod 32, >> of an i32 keeps the sign. A string under + still concatenates.
+static V typedBinop(V a, V b, uint64_t op);
 static V rt_binop(V a, V b, uint64_t op) {
   static const char* ops[] = {"+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&", "|", "^", "<<", ">>"};
+  if (op >= O_U32) return typedBinop(a, b, op);
   if (op >= O_BAND) {  // integer operators: on whole numbers (exact up to 2^53) that are int64s, computed in 64 bits
     auto whole = [](V v) { return isNum(v) && num(v) >= -9223372036854775808.0 && num(v) < 9223372036854775808.0 && num(v) == std::trunc(num(v)); };
     if (!whole(a) || !whole(b)) ERR("@operand '%s' needs whole numbers, got %s and %s", ops[op], toStr(a, true).c_str(), toStr(b, true).c_str());
@@ -1681,6 +1737,13 @@ void rtInit() {
     return box(std::trunc(NUMARG(v, "int")));
   }>("int");
   native<n_slice>("slice@"), native<n_pow>("pow@");
+  // u32(x), i32(x): a number to that type as WGSL converts: a float truncated toward zero and saturated (NaN: 0); the
+  // @wrap forms, for a value the compiler knows is whole (a u32, an i32, a literal), wrapped mod 2^32
+  native<+[](V v) { return box(NUMARG(v, "num")); }>("num");
+  native<+[](V v) { return box(toInt32(NUMARG(v, "u32"), false, false)); }>("u32");
+  native<+[](V v) { return box(toInt32(NUMARG(v, "i32"), true, false)); }>("i32");
+  native<+[](V v) { return box(toInt32(NUMARG(v, "u32"), false, true)); }>("u32@wrap");
+  native<+[](V v) { return box(toInt32(NUMARG(v, "i32"), true, true)); }>("i32@wrap");
   native<n_floor>("floor"), native<n_sqrt>("sqrt"), native<newFiber>("fiber");
   native<n_time>("time"), native<n_json>("json"), native<n_parseJson>("parseJson");
   native<n_args>("args"), native<n_listDir>("listDir"); native<n_arity>("arity"), native<n_spreadCall>("call@spread"), native<n_spreadAdd>("spread@add"), native<n_spreadPrint>("spread@print");

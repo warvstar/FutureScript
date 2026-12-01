@@ -30,6 +30,10 @@ test "compile errors" {
   expect err("fast fn f(xs: list<num>, k: u32): u32 \{ var m = [xs] for i in 0..2 \{ k = m[0] } return k }").has(" [slow-check]\n")
   expect err("fast fn f(g: fn, n: num): num \{ for i in 0..n \{ g() } return n }").has(" [slow-call]\n")
   expect err("fast fn f(n: num): num \{ for i in 0..n \{ var t = [i] } return n }").has(" [slow-alloc]\n")
+  // numbers of two known types don't mix; a u32's and an i32's arithmetic wraps
+  expect err("fn f(a: u32, b: i32) \{ return a + b }").has("a u32 and an i32 don't mix")
+  expect err("fn f(a: u32, b: num) \{ return a * b }").has(" [mix]\n")
+  expect err("fn f(a: u32) \{ return a % 4294967296 }").has("wrap already")
 }
 
 // What compiles but may cost, as fut check and the language server say it (warnings and notes): a gpu fn's wgsl(f).notes

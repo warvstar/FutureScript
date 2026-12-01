@@ -367,7 +367,7 @@ struct Gen : CState {
     return add({.op = ir::INTOF, .flags = 1, .a = v});  // (flags 1: an int64, maybe past 2^53)
   }
   int numOp(int op, int& a, int& b, bool& lnum, bool& rnum) {
-    if (op != O_MOD && op < O_BAND) return -1;
+    if ((op != O_MOD && op < O_BAND) || op >= O_U32) return -1;  // (a u32's or i32's: rt_binop, for now)
     bool spec = pass == 1 && speculate;
     if (spec) a = lnum ? a : guardNum(a), b = rnum ? b : guardNum(b), lnum = rnum = true;
     if (!lnum || !rnum) return -1;
@@ -381,11 +381,37 @@ struct Gen : CState {
     }
     return add({.op = ir::FOFI, .ty = ir::NUM, .a = add({.op = ir::IBIN, .sub = (uint8_t)op, .a = x, .b = y})});
   }
+  // A u32's or i32's + - * & | ^ << >> (op | O_U32 or O_I32), where pass 1 speculates: on raw integers, the result's low
+  // 32 bits. A side whose type isn't known is checked to be one (whole, in range); where that fails, pass 2's rt_binop
+  // (which raises). / and %: rt_binop.
+  int typedOp(int op, int a, int b, bool lnum, bool rnum) {
+    int base = op & 31;
+    bool sign = op & O_I32, shift = base == O_SHL || base == O_SHR;
+    if (op < O_U32 || base == O_DIV || base == O_MOD || !(pass == 1 && speculate)) return -1;
+    a = lnum ? a : guardNum(a), b = rnum ? b : guardNum(b);
+    int x = rawWhole(a), y = rawWhole(b);
+    auto k = [&](int64_t c) { return add({.op = ir::CONST, .ty = ir::ANY, .k = c}); };
+    auto inRange = [&](int v, bool known, bool count) {
+      v = fn.R(v);
+      const ir::Ins& c = fn.ins[v];
+      bool isK = c.op == ir::CONST;
+      int64_t lo = count || !sign ? 0 : -2147483648LL;
+      if ((isK && c.k >= lo && c.k < lo + 4294967296LL) || (!isK && known)) return;
+      int at = lo ? add({.op = ir::IBIN, .sub = O_ADD, .a = v, .b = k(-lo)}) : v;  // (unsigned: at < 2^32)
+      targets[seq - 1].push_back(fn.branch({.sub = ir::C_INBOUNDS, .flags = 1, .a = at, .b = k(4294967296LL)}));
+    };
+    inRange(x, kindSides & 1, false), inRange(y, kindSides & 2, shift);
+    if (shift) y = add({.op = ir::IBIN, .sub = O_BAND, .a = y, .b = k(31)});
+    int r = add({.op = ir::IBIN, .sub = (uint8_t)base, .a = x, .b = y});
+    r = add({.op = ir::IBIN, .sub = (uint8_t)(sign ? O_I32 : O_U32), .a = r, .b = r});
+    return add({.op = ir::FOFI, .ty = ir::NUM, .a = r});
+  }
   void binop(int op, bool lnum = false, bool rnum = false) {
     tick();
     int a = rd(0), b = lit1();
     if (lnum) a = provenNum(a);
     if (rnum) b = provenNum(b);
+    if (int r = typedOp(op, a, b, lnum, rnum); r >= 0) return wr(0, r);
     if (int r = numOp(op, a, b, lnum, rnum); r >= 0) return wr(0, r);
     if (specOk(op)) a = lnum ? a : guardNum(a), b = rnum ? b : guardNum(b), lnum = rnum = true;
     if (op >= O_LT && op <= O_GE && lnum && rnum) return wr(0, add({.op = ir::BIN, .sub = (uint8_t)op, .flags = 3, .a = a, .b = b}));

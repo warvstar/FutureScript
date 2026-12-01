@@ -311,8 +311,11 @@ struct Lower : Alloc, Asm<Lower> {
         if (dead) return;
         u32 a = getX(i.a, RAX), b = getX(i.b, R10), d = dstX(v);
         mov(R11, a);
-        if (i.sub == O_SHL || i.sub == O_SHR) mov(RCX, b), shiftCl(i.sub == O_SHL ? SHL : SAR, R11);
-        else alu(i.sub == O_BAND ? AND : i.sub == O_BOR ? OR : XOR, R11, b);
+        if (i.sub == O_U32) mov32(R11, R11);
+        else if (i.sub == O_I32) rr(0, 1, {0x63}, R11, R11);  // movsxd
+        else if (i.sub == O_MUL) rr(0, 1, {0x0f, 0xaf}, R11, b);  // imul r11, b
+        else if (i.sub == O_SHL || i.sub == O_SHR) mov(RCX, b), shiftCl(i.sub == O_SHL ? SHL : SAR, R11);
+        else alu(i.sub == O_ADD ? ADD : i.sub == O_SUB ? SUB : i.sub == O_BAND ? AND : i.sub == O_BOR ? OR : XOR, R11, b);
         mov(d, R11);
         return putX(v, d);
       }

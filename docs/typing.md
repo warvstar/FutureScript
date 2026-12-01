@@ -247,6 +247,21 @@ Step 3, under way:
   differ ("split"); within a side they always agree. Today 6 agree and 13 split: plain u32/i32 `+ - * <<` raise where
   gpu fns wrap, `/` raises on a remainder where gpu fns truncate, a u32's `-` in a gpu fn is f32's (16777217 - 1 is
   16777215), and `num` is f64 against f32. Each later slice turns splits into sames and edits the case.
+- Plain code: u32 and i32 arithmetic wraps. The compiler knows a value's numeric kind (a declared u32, i32 or num
+  local, parameter or global; a literal; the result of an operator on those; `u32(x)` `i32(x)` `num(x)`), and an
+  operator with a u32 or i32 side is that type's: `+ - * << >> & | ^` wrap, `/` truncates (x / 0 is x), `%` is
+  floored (x % 0 is 0), a shift's count is taken mod 32. An untyped side is checked to be one where it runs; a
+  string under `+` still concatenates. Known kinds that differ are `[mix]` (u32 and i32, u32 and num, a literal that
+  doesn't fit: `% 4294967296` says the arithmetic wraps already). `u32(x)` and `i32(x)` truncate and saturate a
+  number, and wrap a whole one (a u32, an i32, a literal); `num(x)` makes a num. In gpu fn bodies the plain
+  compiler leaves the rules to `Tr` (gpu fns' slice is next). Conformance: 14 cases agree, 4 split (u32 `-` and
+  the u32 loop, where gpu fns still compute in f32, and `num`'s f64 against f32).
+- Tier 1 and wasm take the operators in `rt_binop` (op | `O_U32`/`O_I32`); the optimizing tier inlines `+ - * & | ^
+  << >>` on raw integers, then the low 32 bits (IBIN `O_U32`/`O_I32`: uxtw/sxtw, mov32/movsxd, and/extend32_s),
+  checking an untyped side's range (`tests/opt_wrap.fut`). An FNV loop 5M rounds: 50 ms, against 150 through the
+  helper and 80 before this slice (when it computed `% 4294967296` on inexact doubles, a wrong hash).
+- Decided on the way: a local declared without a type and set from a bare literal (`var s = 0`) stays untyped (it
+  adapts, checked); only declarations and conversions make kinds, so code that never wrote a u32 is unchanged.
 
 ## Migration
 

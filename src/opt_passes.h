@@ -486,7 +486,9 @@ struct Passes {
         case ir::CONST: s = isSmallK(v, false); break;
         case ir::INTOF: s = !(i.flags & 1); break;
         case ir::IBIN:
-          if (i.sub == O_SHR) s = small(i.a);
+          if (i.sub == O_U32 || i.sub == O_I32) s = true;  // (32 bits)
+          else if (i.sub <= O_MUL) s = false;            // (+ - * may pass 2^53: always wrapped after)
+          else if (i.sub == O_SHR) s = small(i.a);
           else if (i.sub == O_BAND && (isSmallK(i.a, true) || isSmallK(i.b, true))) s = true;
           else s = i.sub != O_SHL && small(i.a) && small(i.b);
           break;

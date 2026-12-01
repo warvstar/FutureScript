@@ -1,7 +1,9 @@
 // Single-pass compiler: the parser emits machine code directly (no AST, no IR), through a code generator:
 // gen_a64.h (arm64) natively, gen_wasm.h in the WebAssembly build. opt.cpp compiles this file's Compiler again, in a
 // namespace of its own, over gen_ir.h (FUT_OPT_TU): everything else here is this translation unit's alone.
+#include <cmath>
 #include "compile_state.h"
+#include "numeric.h"
 #if FUT_OPT_TU
 #include "gen_ir.h"
 #elif __wasm__
@@ -1075,11 +1077,60 @@ struct Compiler : Gen, Namespaces {
 
   void combine(int s, int op) { mv(1, 0), ld(0, s), F->depth--, binop(op); }  // left in slot s, right in x0
   // x0 = x0 op <operand binding tighter than p>; returns whether the result is known to be a number
-  bool rhs(int op, int p = 0, bool lnum = false, int lh = NOH) {  // lh: the left operand's local, if any
+  bool rhs(int op, int p = 0, bool lnum = false, int lh = NOH, char lk = 0) {  // lh: the left operand's local, if any; lk: its kind
+    Tok opTok = cur;
     bool rnum = right(p, true, lh, op);
     int rh = rHome;
-    binop(op, lnum, rnum), proveOperands(op, lnum, rnum, lh, rh);
-    return (lnum && rnum && op <= O_MOD) || op >= O_BAND;
+    char res;
+    int kop = typedOp(op, lk, rKind, res, opTok);
+    kindSides = intKind(lk) | intKind(rKind) << 1;
+    binop(kop, lnum, rnum), proveOperands(kop, lnum, rnum, lh, rh), kindSides = 0;
+    ek = res;
+    return (lnum && rnum && op <= O_MOD) || kop >= O_BAND;
+  }
+  // ---- numeric kinds (docs/typing.md): what the compiler knows of a value's number type ----
+  // 'w' a u32, 'j' an i32 (by a declaration), 'n' a num (declared, or arithmetic on nums and literals), 'l' a whole
+  // literal (it takes the kind of what it meets), 'f' a literal that isn't whole; 0: not known (an untyped value adapts
+  // to what it meets, checked when it runs).
+  char ek = 0;     // the kind of the value operand() or expr() just left in x0
+  char rKind = 0;  // the kind of the operand right() just loaded
+  static bool intKind(char k) { return k == 'w' || k == 'j'; }
+  static const char* kindName(char k) { return k == 'w' ? "u32" : k == 'j' ? "i32" : "num"; }
+  static const char* aKind(char k) { return k == 'j' ? "an i32" : k == 'w' ? "a u32" : "a num"; }
+  char kindOfType(uint64_t t) {
+    if (!t) return 0;
+    uint64_t r = typeResolve(t);
+    if (r == TY_NUM) return 'n';
+    char w = wholeType(r);
+    return w == 'w' || w == 'j' ? w : 0;
+  }
+  char kindOf(const LV& v) {
+    if (v.kind) return v.kind;
+    if (v.k == LV_LOCAL || v.k == LV_GLOBAL || v.k == LV_CAP) return kindOfType(varType(F, v).first);
+    return 0;
+  }
+  // The operator for op on operands of kinds l and r: a u32's or i32's (op | O_U32 or O_I32) where either is one, or op.
+  // Known kinds that differ don't mix [mix]: the fix names the conversion. res: the result's kind.
+  int typedOp(int op, char l, char r, char& res, const Tok& at) {
+    bool cmp = op >= O_EQ && op <= O_GE, shift = op == O_SHL || op == O_SHR;
+    if (gpuBody) return res = 0, op;  // (a gpu fn's body: wgsl.cpp's Tr has its rules; this compile only checks names)
+    auto plain = [](char k) { return k == 'n' || k == 'l' || k == 'f'; };
+    if (!intKind(l) && !(intKind(r) && !shift)) {
+      res = !cmp && op <= O_MOD && plain(l) && plain(r) ? (l == 'l' && r == 'l' && op != O_DIV ? 'l' : 'n') : 0;
+      return op;
+    }
+    char k = intKind(l) ? l : r, o = shift ? 0 : intKind(l) ? r : l;
+    if (!shift && r == 'l' && hasLit && !numeric::fits(lit, k == 'w' ? numeric::U32 : numeric::I32))  // (a literal right side)
+      failAt(at.p, at.line, "@mix %.17g isn't %s (%s), which it meets here%s", lit, aKind(k), k == 'w' ? "0 to 4294967295" : "-2147483648 to 2147483647",
+             op == O_MOD || op == O_BAND ? ": a u32's and an i32's + - * wrap already" : "");
+    if (shift && (r == 'n' || r == 'f')) failAt(at.p, at.line, "@mix a shift's count is a whole number, not a num: convert it (u32(n))");
+    if (o && o != k && o != 'l') {
+      if (o == 'f') failAt(at.p, at.line, "@mix a number that isn't whole meets %s here: %s holds whole numbers", aKind(k), aKind(k));
+      if (o == 'n') failAt(at.p, at.line, "@mix %s and a num don't mix: convert one (num(k), or %s(x), which truncates)", aKind(k), kindName(k));
+      failAt(at.p, at.line, "@mix %s and %s don't mix: convert one (%s(x) wraps it, num(x) makes a num of it)", aKind(l), aKind(r), kindName(k));
+    }
+    res = cmp ? 0 : k;
+    return cmp ? op : op | (k == 'w' ? O_U32 : O_I32);
   }
   int rHome = NOH;  // the local right() loaded, if it was one
   // x1 = the right operand (x0 kept, if keep); returns whether it is known to be a number. lh: the local x0 was just
@@ -1087,7 +1138,7 @@ struct Compiler : Gen, Namespaces {
   // can assign a local), which also keeps it in its FP register for the arithmetic, when it lives in one.
   const char* literalEnd = nullptr;  // where the last [...] or {...} literal ended
   bool right(int p, bool keep = true, int lh = NOH, int op = -1) {
-    rHome = NOH;
+    rHome = NOH, rKind = 0;
     if (int k = simpleOperand(p)) return k == 2;
     int s = slot();
     Saved saved{s};
@@ -1096,6 +1147,7 @@ struct Compiler : Gen, Namespaces {
     Tok first = cur;
     bool literal = at('[') || at('{');
     bool num = expr(p + 1);
+    rKind = ek;
     if ((op == O_EQ || op == O_NE) && literal && literalEnd == prevEnd) freshCompare(op, first);
     mv(1, 0), F->depth--, rHome = NOH;
     if (keep) lh != NOH ? ldl(0, lh) : loadLeft(saved);
@@ -2021,9 +2073,9 @@ struct Compiler : Gen, Namespaces {
     Tok t = prev;
     const char* start = t.p;
     switch (t.t) {
-      case T_NUM: return imm(0, box(t.n)), NUM;
+      case T_NUM: { LV v = NUM; v.kind = t.n == std::trunc(t.n) ? 'l' : 'f'; return imm(0, box(t.n)), v; }
       case T_STR: return strLit(t), typedValue(TY_STR);
-      case '(': { LV v; v.num = expr(1, &v.path); return expect(')'), v; }
+      case '(': { LV v; v.num = expr(1, &v.path), v.kind = ek; return expect(')'), v; }
       case '{': if (F->loop) slow(t.p, t.line, "slow-alloc", "a map literal makes a new map each time round the loop");
         return mapLit(), literalEnd = prevEnd, typedValue(TY_MAP);
       case '[': if (F->loop) slow(t.p, t.line, "slow-alloc", "a list literal makes a new list each time round the loop");
@@ -2092,6 +2144,21 @@ struct Compiler : Gen, Namespaces {
     if (g->kind == 'n' && at('(') && !cur.nl && symName(t.sym) == "print") return next(), printCall(t, *g), LV{};
     if (g->kind == 'n' && at('(') && !cur.nl)
       if (int size = vecSize(t.sym)) return next(), vecCall(*g, size), LV{};
+    if (static const int numSym = intern("num"); g->kind == 'n' && t.sym == numSym && at('(') && !cur.nl && oneArg()) {
+      next();  // num(x): a number as a num (a u32's or i32's value)
+      expr(), expect(')'), callNative("num", true);
+      LV v = NUM;
+      return v.kind = 'n', v;
+    }
+    if (static const int u32Sym = intern("u32"), i32Sym = intern("i32"); g->kind == 'n' && (t.sym == u32Sym || t.sym == i32Sym) && at('(') && !cur.nl && oneArg()) {
+      next();  // u32(x), i32(x): a whole value (a u32, an i32, a literal) wraps; any other number truncates and saturates
+      expr();
+      bool wrap = intKind(ek) || ek == 'l', u = t.sym == u32Sym;
+      expect(')');
+      callNative(u ? (wrap ? "u32@wrap" : "u32") : (wrap ? "i32@wrap" : "i32"), true);
+      LV v = NUM;
+      return v.kind = u ? 'w' : 'j', v;
+    }
     if (static const int sqrtSym = intern("sqrt"); g->kind == 'n' && t.sym == sqrtSym && at('(') && !cur.nl && oneArg()) {
       next();  // sqrt(x): a square root instruction when x is a number; else (a list, a vector: each element's) the builtin's
       bool num = expr();
@@ -2319,7 +2386,7 @@ struct Compiler : Gen, Namespaces {
   }
   LV unary() {
     if (accept('-')) {
-      if (at(T_NUM) && !peekIs(T_POW)) return next(), imm(0, box(-prev.n)), NUM;
+      if (at(T_NUM) && !peekIs(T_POW)) { LV v = NUM; v.kind = cur.n == std::trunc(cur.n) ? 'l' : 'f'; return next(), imm(0, box(-prev.n)), v; }
       bool num = operand();
       return neg(num), num ? NUM : LV{};
     }
@@ -2337,7 +2404,9 @@ struct Compiler : Gen, Namespaces {
     LV v = unary();
     if (path) *path = valuePath(v);
     if (h) *h = v.k == LV_LOCAL ? v.a : NOH;  // the local it came straight from, if any
+    char k = kindOf(v);
     load(v);
+    ek = k;
     return v.num;
   }
   bool expr(int minp = 1, int* path = nullptr) {
@@ -2374,6 +2443,7 @@ struct Compiler : Gen, Namespaces {
         auto facts = F->facts;
         bool live = F->live;
         bool yes = ternaryBranch();
+        char yk = ek;
         if (!accept(':')) fail("@syntax write a ternary as 'condition ? yes : no'");
         int end = elseBegin(no, true);
         auto thenFacts = F->facts;
@@ -2382,7 +2452,7 @@ struct Compiler : Gen, Namespaces {
         bool otherwise = ternaryBranch();
         ifEnd(end);
         F->facts &= thenFacts, F->live |= thenLive;
-        num = yes && otherwise;
+        num = yes && otherwise, ek = yk == ek ? ek : 0;
       } else if (t == T_NULLISH) {  // a ?? b: a unless it is nil (false stays false, unlike ||)
         Cond no = nonNilCond();
         thenBegin(no);
@@ -2392,16 +2462,16 @@ struct Compiler : Gen, Namespaces {
         auto thenFacts = F->facts;
         bool thenLive = F->live;
         F->facts = facts, F->live = live;
-        expr(p + 1);
+        expr(p + 1), ek = 0;
         ifEnd(end);
         F->facts &= thenFacts, F->live |= thenLive;  // num stays: a number is never nil, so then the result is a
       } else if (t == T_AND || t == T_OR) {
         int j = shortBegin(t == T_AND);
         auto f = F->facts;  // the right side may not run
         bool live = F->live;
-        expr(p + 1), shortEnd(j), num = false, F->facts = f, F->live = live;
+        expr(p + 1), shortEnd(j), num = false, F->facts = f, F->live = live, ek = 0;
       } else {
-        num = rhs(opOf(t), comparison(p) ? 4 : p, num, h);
+        num = rhs(opOf(t), comparison(p) ? 4 : p, num, h, ek);
         if (comparison(p)) singleComparison();
       }
     }
@@ -2413,9 +2483,10 @@ struct Compiler : Gen, Namespaces {
     if (!at(T_NUM) && !(at(T_ID) && cur.sym >= NKW)) return 0;
     Tok n = peek();
     if (n.t == '.' || n.t == T_OPT_DOT || n.t == T_POW || ((n.t == '(' || n.t == '[') && !n.nl) || prec(n.t) > p) return 0;
-    if (at(T_NUM)) return hasLit = true, lit = cur.n, next(), 2;
+    if (at(T_NUM)) return hasLit = true, lit = cur.n, rKind = lit == std::trunc(lit) ? 'l' : 'f', next(), 2;
     LV v = resolve(F, cur.sym);
     if (v.k != LV_LOCAL) return 0;
+    rKind = kindOf(v);
     if (nav) nav->use(indexSite(cur), binding(v));
     return ldl(1, v.a), next(), rHome = v.a, v.num ? 2 : 1;
   }
@@ -2454,9 +2525,12 @@ struct Compiler : Gen, Namespaces {
     bool lnum = operand(&lh);
     binRest(5, lnum, lh);
     if (int t = cur.t, p = prec(t); comparison(p)) {
+      Tok opTok = cur;
+      char lk = ek, res;
       next();
       int op = opOf(t);
       bool rnum = right(4, true, lh, op);
+      typedOp(op, lk, rKind, res, opTok);  // (a comparison: [mix] only)
       singleComparison();
       if (at('{') || at(T_AND) || at(T_OR)) {
         int rh = rHome;
@@ -2984,10 +3058,18 @@ struct Compiler : Gen, Namespaces {
       if (std::find(F->parWrites.begin(), F->parWrites.end(), w) == F->parWrites.end()) F->parWrites.push_back(w);
     }
     auto ty = varType(F, v);
+    char lk = op >= 0 ? kindOf(v) : 0;
     if (v.k == LV_LOCAL && isFReg(v.a) && op >= 0 && op <= O_DIV) {
       bool lnum = v.num;
       unprove(v.a);
+      Tok opTok = cur;
       bool rnum = right(0, false);  // the left side is the local itself
+      char res;
+      if (int kop = typedOp(op, lk, rKind, res, opTok); kop != op) {  // a u32's or i32's: wraps (rt_binop)
+        kindSides = intKind(lk) | intKind(rKind) << 1;
+        ldl(0, v.a), binop(kop, v.num, false), kindSides = 0, storeCheck(ty, false), stl(0, v.a), prove(v.a);
+        return;
+      }
       if (!ty.first || (rnum && ty.first == TY_NUM)) {  // a number op= a number: a number (a u32's must still be checked)
         fpAssign(v.a, op, rnum, lnum);
         if (lnum && rnum) prove(v.a);
@@ -2997,7 +3079,7 @@ struct Compiler : Gen, Namespaces {
       if (v.num) prove(v.a);
       return;
     }
-    auto value = [&](bool lnum = false) { return op < 0 ? expr() : rhs(op, 0, lnum, v.k == LV_LOCAL ? v.a : NOH); };
+    auto value = [&](bool lnum = false) { return op < 0 ? expr() : rhs(op, 0, lnum, v.k == LV_LOCAL ? v.a : NOH, lk); };
     if (v.k == LV_SHARED) {
       LV t = v;
       if (op >= 0) load(t);

@@ -21,25 +21,24 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # name, parameters, result, body, inputs, agreement
 CASES = [
-    ("u32_add", "a: u32, b: u32", "u32", "return a + b", [(1, 2), (4294967295, 1), (4000000000, 500000000)], "split"),
-    ("u32_mul", "a: u32, b: u32", "u32", "return a * b", [(3, 5), (65536, 65536), (4294967295, 4294967295)], "split"),
+    ("u32_add", "a: u32, b: u32", "u32", "return a + b", [(1, 2), (4294967295, 1), (4000000000, 500000000)], "same"),
+    ("u32_mul", "a: u32, b: u32", "u32", "return a * b", [(3, 5), (65536, 65536), (4294967295, 4294967295)], "same"),
     ("u32_sub", "a: u32, b: u32", "u32", "return a - b", [(5, 3), (0, 1), (16777217, 1)], "split"),
-    ("u32_div", "a: u32, b: u32", "u32", "return a / b", [(7, 2), (4294967295, 3), (16777217, 1)], "split"),
+    ("u32_div", "a: u32, b: u32", "u32", "return a / b", [(7, 2), (4294967295, 3), (16777217, 1)], "same"),
     ("u32_mod", "a: u32, b: u32", "u32", "return a % b", [(7, 3), (4294967295, 10), (5, 7)], "same"),
     ("u32_bits", "a: u32, b: u32", "u32", "return (a & b) | (a ^ 255)", [(0xF0F0, 0xFF), (4294967295, 12345)], "same"),
-    ("u32_shl", "a: u32, b: u32", "u32", "return a << b", [(1, 4), (1, 31), (3, 31)], "split"),
+    ("u32_shl", "a: u32, b: u32", "u32", "return a << b", [(1, 4), (1, 31), (3, 31)], "same"),
     ("u32_shr", "a: u32, b: u32", "u32", "return a >> b", [(4294967295, 4), (256, 8)], "same"),
     ("u32_cmp", "a: u32, b: u32", "u32", "return a < b ? 1 : 0", [(1, 2), (2, 1), (4294967295, 0)], "same"),
     ("u32_loop", "a: u32, b: u32", "u32", "var s: u32 = b for i in 0..a { s = s * 31 + i } return s", [(3, 1), (10, 7)], "split"),
-    ("i32_add", "a: i32, b: i32", "i32", "return a + b", [(-7, 2), (2147483647, 1), (-2147483648, -1)], "split"),
-    ("i32_sub", "a: i32, b: i32", "i32", "return a - b", [(-7, 2), (-2147483648, 1)], "split"),
-    ("i32_mul", "a: i32, b: i32", "i32", "return a * b", [(-7, 3), (65536, 65536)], "split"),
-    ("i32_div", "a: i32, b: i32", "i32", "return a / b", [(-7, 2), (7, 2), (-2147483648, -1)], "split"),
+    ("i32_add", "a: i32, b: i32", "i32", "return a + b", [(-7, 2), (2147483647, 1), (-2147483648, -1)], "same"),
+    ("i32_sub", "a: i32, b: i32", "i32", "return a - b", [(-7, 2), (-2147483648, 1)], "same"),
+    ("i32_mul", "a: i32, b: i32", "i32", "return a * b", [(-7, 3), (65536, 65536)], "same"),
+    ("i32_div", "a: i32, b: i32", "i32", "return a / b", [(-7, 2), (7, 2), (-2147483648, -1)], "same"),
     ("i32_mod", "a: i32, b: i32", "i32", "return a % b", [(-7, 2), (7, -2), (-8, 4)], "same"),
     ("i32_shr", "a: i32, b: u32", "i32", "return a >> b", [(-8, 1), (-1, 31), (1024, 3)], "same"),
     ("num_arith", "a: num, b: num", "num", "return a * b + 1", [(2, 3), (0.1, 0.2), (16777217, 1)], "split"),
     ("num_div", "a: num, b: num", "num", "return a / b", [(1, 3), (6, 2)], "split"),
-    ("mix_u32_num", "a: u32, b: num", "num", "return a + b", [(1, 0.5), (4294967295, 0.5)], "split"),
 ]
 WAYS = ["t1", "opt", "call", "gang", "wgsl"]
 PLAIN, GPU = {"t1", "opt"}, {"call", "gang", "wgsl"}

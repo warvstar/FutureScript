@@ -29,7 +29,8 @@ enum Op : uint8_t {
   FNEG, FSQRT,
   FMOD,    // a % b, numbers, as rt_binop: a - b * floor(a / b) (no fused multiply)
   IBIN,    // sub: O_BAND..O_SHR; a, b raw integers (INTOF of whole numbers, C_WHOLE checked; a shift's b in 0..63,
-           // C_INBOUNDS checked), as rt_binop computes them in 64 bits; a raw integer (FOFI makes it the number)
+           // C_INBOUNDS checked), as rt_binop computes them in 64 bits; a raw integer (FOFI makes it the number).
+           // Also O_ADD O_SUB O_MUL (64 bits, wrapping), and O_U32 / O_I32: a's low 32 bits, as a u32 / an i32 (b unused)
   BIN,    // sub: any operator, as rt_binop; flags: 1 a is a number, 2 b is; a number fast path inline
   NEG,     // -a, a maybe not a number (rt_binop raises)
   NOT,     // !a

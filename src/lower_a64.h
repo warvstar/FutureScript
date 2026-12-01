@@ -260,7 +260,9 @@ struct Lower : Alloc {
       case ir::IBIN: {
         if (dead) return;
         u32 a = getX(i.a, 9), b = getX(i.b, 10), d = dstX(v);
-        E(i.sub == O_BAND ? andr(d, a, b) : i.sub == O_BOR ? orr(d, a, b) : i.sub == O_BXOR ? eor(d, a, b) : i.sub == O_SHL ? lslv(d, a, b) : asrv(d, a, b));
+        if (i.sub == O_U32 || i.sub == O_I32) E(i.sub == O_U32 ? uxtw(d, a) : sxtw(d, a));
+        else if (i.sub <= O_MUL) E(i.sub == O_ADD ? addr(d, a, b) : i.sub == O_SUB ? sub(d, a, b) : mulr(d, a, b));
+        else E(i.sub == O_BAND ? andr(d, a, b) : i.sub == O_BOR ? orr(d, a, b) : i.sub == O_BXOR ? eor(d, a, b) : i.sub == O_SHL ? lslv(d, a, b) : asrv(d, a, b));
         putX(v, d);
         return;
       }

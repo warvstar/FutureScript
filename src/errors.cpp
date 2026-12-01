@@ -39,6 +39,7 @@ const ErrCode codes[] = {
     {"slow-alloc", "Note (an error in a fast fn): in a loop, a list or map literal, a closure or an interpolated string allocates each time round.", "Make it once before the loop and reuse it, or write into a buffer."},
     {"limit", "A fixed limit is exceeded (parameters, fields, effects).", "Pass a map or list instead of more parameters; split the class or effect."},
     // compile time or run time
+    {"mix", "An operator meets numbers of two known types that differ (a u32 and an i32, a u32 and a num), or a u32 or i32 meets a number that isn't whole.", "Convert one side: u32(x) and i32(x) truncate a num (and wrap a whole number); num(x) makes a num of a u32 or i32."},
     {"type", "A value doesn't have the declared type of a parameter, result, field or var.", "Pass or store a value of that type, or change the declaration (T? allows nil)."},
     {"atomic", "Something that can't be undone (io, yield) happens inside atomic { }.", "Do it after the block, or handle the io inside the block."},
     {"effect", "A function performs or calls something its declared effects don't allow (a compile error where the operation or the declaring fn is called directly; otherwise when it runs).", "Add the effect to the declaration (and its callers'), or handle it. `fut map --effects file.fut` shows what each function does."},

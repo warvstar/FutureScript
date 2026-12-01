@@ -434,6 +434,8 @@ struct FormatSpec {
 };
 static_assert(sizeof(FormatSpec) == sizeof(V));
 enum Op { O_ADD, O_SUB, O_MUL, O_DIV, O_MOD, O_EQ, O_NE, O_LT, O_LE, O_GT, O_GE, O_BAND, O_BOR, O_BXOR, O_SHL, O_SHR };
+// An operator on a u32 or i32 the compiler knows (op | one of these): in rt_binop, every tier (it wraps; see rt.cpp)
+constexpr int O_U32 = 32, O_I32 = 64;
 constexpr int MAXG = 1 << 16;
 // Per-site inline cache. key: the receiver's header word (methods compare only its class id); val: slot or code.
 struct alignas(16) IC { uint64_t key; uint64_t val; };
@@ -1094,6 +1096,10 @@ constexpr u32 strbreg(u32 t, u32 n, u32 m) { return 0x38206800 | m << 16 | n << 
 constexpr u32 cmpsxtw(u32 n, u32 m) { return 0xeb20c01f | m << 16 | n << 5; }            // cmp n, w(m), sxtw
 constexpr u32 ucvtf(u32 d, u32 n) { return 0x9e630000 | n << 5 | d; }                 // d = (double) x, unsigned
 constexpr u32 sub(u32 d, u32 n, u32 m) { return 0xcb000000 | m << 16 | n << 5 | d; }
+constexpr u32 addr(u32 d, u32 n, u32 m) { return 0x8b000000 | m << 16 | n << 5 | d; }  // add d, n, m
+constexpr u32 mulr(u32 d, u32 n, u32 m) { return 0x9b007c00 | m << 16 | n << 5 | d; }  // mul d, n, m (madd, xzr)
+constexpr u32 sxtw(u32 d, u32 n) { return 0x93407c00 | n << 5 | d; }                   // d = n's low 32 bits, sign-extended
+constexpr u32 uxtw(u32 d, u32 n) { return 0x2a0003e0 | n << 16 | d; }                  // mov w(d), w(n): its low 32 bits
 constexpr u32 andr(u32 d, u32 n, u32 m) { return 0x8a000000 | m << 16 | n << 5 | d; }  // and d, n, m
 constexpr u32 orr(u32 d, u32 n, u32 m) { return 0xaa000000 | m << 16 | n << 5 | d; }
 constexpr u32 eor(u32 d, u32 n, u32 m) { return 0xca000000 | m << 16 | n << 5 | d; }
