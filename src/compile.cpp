@@ -2899,6 +2899,10 @@ struct Compiler : Gen, Namespaces {
     next();
     scope([&] {
       int each = 0;
+      char et = 0;  // `for x in xs`, xs a var declared a buffer: its Buf::et (the optimizing tier's indexEt)
+      if (cur.t == T_ID && peek().t == '{')
+        if (LV r = resolve(F, cur.sym); r.k == LV_LOCAL || r.k == LV_CAP)
+          if (uint64_t d = typeResolve(varType(F, r).first); (d & 15) == TY_BUF && !(d & TY_OPT)) et = char(d >> 8);
       bool num = expr(1, tiering ? nullptr : &each);
       Loop lp;
       if (accept(T_DOTDOT)) {  // the bounds must be numbers (checked unless known)
@@ -2920,7 +2924,7 @@ struct Compiler : Gen, Namespaces {
       F->locals.back().path = addPath(addPath(each, EACH), -1);
       if (nav) F->locals.back().symbol = symbol;
       loopTop(lp);
-      ldl(0, a), ldl(1, b), helper(H_ITER), exitIfEnd(lp);
+      ldl(0, a), ldl(1, b), indexEt = et, helper(H_ITER), indexEt = 0, exitIfEnd(lp);
       stl(0, v);
       loop(lp, [&] { ldl(0, b), addImm(0, 1), stl(0, b); });
     });

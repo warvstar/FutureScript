@@ -225,6 +225,7 @@ struct Gen : CState {
     if (h == H_ITER) {
       fn.line = line();
       tick();  // (both passes: where a check of the list resumes, pass 2 then asking the helper)
+      if (int et = bufType(indexEt) && !::optSwitch("FUT_OPT_NODECLBUF") ? indexEt : 0) return iterBuf(et);
       if (pass == 1 && speculate) return iterList();
     }
     ir::Ins c{.op = ir::HELPER, .sub = (uint8_t)h, .args = {rd(0)}};
@@ -262,6 +263,30 @@ struct Gen : CState {
       fn.write(ITERV, add({.op = ir::HELPER, .sub = (uint8_t)H_ITER, .args = {c, i}}));
     }
     fn.label(done);
+    wr(0, fn.read(ITERV));
+  }
+  // for x in xs, xs a var declared a buffer: its next number inline, the end past its length. That it is one of that
+  // type is checked (it is: the checks keep memory safe), failing to pass 2 where pass 1 speculates (out of the loop),
+  // else to the helper.
+  void iterBuf(int et) {
+    int c = rd(0), i = rd(1);
+    bool spec = pass == 1 && speculate;
+    std::vector<int> other;
+    auto check = [&](ir::Ins b) { (spec ? targets[seq - 1] : other).push_back(fn.branch(b)); };
+    check({.sub = ir::C_KIND, .a = c, .k = (int64_t)K::Buf});
+    check({.sub = ir::C_BUFET, .a = c, .k = et});
+    int n = add({.op = ir::BUFLEN, .ty = ir::ANY, .sub = 4, .a = c});
+    int past = fn.branch({.sub = ir::C_INBOUNDS, .flags = 1, .a = i, .b = n});
+    int base = add({.op = ir::BUFBASE, .a = c});
+    fn.write(ITERV, add({.op = ir::ELEM, .ty = ir::NUM, .sub = (uint8_t)et, .flags = 1, .a = base, .b = i}));
+    int done = fn.jumpFwd();
+    fn.label(std::array<int, 1>{past});
+    iterPast.push_back(fn.jumpFwd());  // (out of the loop: exitIfEnd)
+    if (!other.empty()) {
+      fn.label(other), fn.blocks[fn.cur].cold = true;
+      fn.write(ITERV, add({.op = ir::HELPER, .sub = (uint8_t)H_ITER, .args = {c, i}}));
+      fn.label(std::vector<int>{done, fn.jumpFwd()});
+    } else fn.label(std::array<int, 1>{done});
     wr(0, fn.read(ITERV));
   }
   // Pass 1's safepoint is a check too: one that ran code (a reload: anything may have changed) resumes pass 2 here,

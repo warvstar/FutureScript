@@ -29,3 +29,13 @@ nf[1] = 0 / 0
 var g = 0
 for r in 0..3000 { g += get32(nf, 0) }
 print([get32(nf, 0), get32(nf, 1), get32(nf, 1) == get32(nf, 1), g > 300])  // expect: [0.10000000149011612, (0/0), false, true]
+
+// for x in xs, xs declared a buffer: the next number inline
+fn total(a: f64s) { var s = 0 for x in a { s += x } return s }
+fn total32(a: f32s) { var s = 0 for x in a { s += x } return s }
+fn totalU(a: u32s) { var s = 0 for x in a { s += x } return s }
+fn totalB(a: u8s) { var s = 0 for x in a { s += x } return s }
+fn early(a: f64s) { for x in a { if x > 50 { return x } } return -1 }
+var tt = 0
+for r in 0..3000 { tt += total(xs) + total32(nf.slice(0, 1)) + totalU(us) + totalB(bs) + early(xs) }
+print([tt, total(f64s(0)), early(f64s(3)), total32(nf)])  // expect: [120000022698294.19, 0, -1, (0/0)]

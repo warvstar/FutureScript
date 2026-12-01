@@ -196,8 +196,11 @@ Step 1, done (optimizing tier, arm64, x86_64 and wasm; `docs/optimizing-tier.md`
   check fails, the generic index on a cold way (`tests/opt_declbuf.fut`). The wasm opt tier gained buffer loads and
   stores. A dot product of two declared f64s on wasm 98 -> 44 ms; native unchanged (feedback already did it).
 
-Step 1, left: a declared class as a fact (its header still guarded per field), `for x in xs` over a typed buffer,
-the unchecked entry, typed bench kernels in `bench/run.py`.
+- `for x in xs`, xs a local or parameter declared a buffer: the next number inline, a number. A sum over an f64s
+  native 75 -> 21 ms, wasm 148 -> 37 ms.
+
+Step 1, left: a declared class as a fact (its header still guarded per field), the unchecked entry, typed bench
+kernels in `bench/run.py`.
 
 ## Migration
 
