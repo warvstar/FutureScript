@@ -228,6 +228,8 @@ export async function createFut(opts) {
       write(fd, all), d.setUint32(nw, total, true);
       return 0;
     },
+    environ_sizes_get(n, size) { const d = dv(); d.setUint32(n, 0, true), d.setUint32(size, 0, true); return 0; },  // no environment
+    environ_get() { return 0; },
     fd_fdstat_get(fd, p) {  // a character device: stdout is line buffered
       const d = dv();
       d.setUint8(p, 2), d.setUint16(p + 2, 0, true), d.setBigUint64(p + 8, 0n, true), d.setBigUint64(p + 16, 0n, true);

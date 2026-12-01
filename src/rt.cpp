@@ -544,8 +544,8 @@ static V matMul(V a, V b, int ma, int mb);
 static V vecField(V o, uint64_t s);
 static V rt_binop(V a, V b, uint64_t op) {
   static const char* ops[] = {"+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&", "|", "^", "<<", ">>"};
-  if (op >= O_BAND) {  // integer operators: on whole numbers (exact up to 2^53), computed in 64 bits
-    auto whole = [](V v) { return isNum(v) && std::fabs(num(v)) < 9.2e18 && num(v) == std::trunc(num(v)); };
+  if (op >= O_BAND) {  // integer operators: on whole numbers (exact up to 2^53) that are int64s, computed in 64 bits
+    auto whole = [](V v) { return isNum(v) && num(v) >= -9223372036854775808.0 && num(v) < 9223372036854775808.0 && num(v) == std::trunc(num(v)); };
     if (!whole(a) || !whole(b)) ERR("@operand '%s' needs whole numbers, got %s and %s", ops[op], toStr(a, true).c_str(), toStr(b, true).c_str());
     int64_t x = (int64_t)num(a), y = (int64_t)num(b);
     bool in = y >= 0 && y < 64;

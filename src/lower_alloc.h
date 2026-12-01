@@ -309,7 +309,7 @@ struct Alloc : Passes {
 
   // The IR as allocated (FUT_OPT_IR)
   void dump() {
-    static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "bin", "neg", "not", "addi", "iadd", "intof", "fofi", "gload", "gstore", "call", "helper", "poll",
+    static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "fmod", "ibin", "bin", "neg", "not", "addi", "iadd", "intof", "fofi", "gload", "gstore", "call", "helper", "poll",
                                   "field", "index", "callw", "construct", "listpush", "listend", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "trybegin", "tryend", "tstore", "tload", "caught", "fuel", "capload", "capstore", "effin", "inventer", "invleave", "reenter", "bufbase", "buflen", "vloop", "jmp", "branch", "ret"};
     for (int b : order) {
       fprintf(stderr, "b%d [%d..%d] preds", b, bstart[b], bend[b]);

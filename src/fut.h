@@ -1025,6 +1025,7 @@ constexpr u32 mov(u32 d, u32 m) { return 0xaa0003e0 | m << 16 | d; }
 constexpr u32 addi(u32 d, u32 n, u32 imm) { return 0x91000000 | imm << 10 | n << 5 | d; }
 constexpr u32 addhi(u32 d, u32 n, u32 imm) { return 0x91400000 | imm << 10 | n << 5 | d; }  // add d, n, #imm, lsl #12
 constexpr u32 subi(u32 d, u32 n, u32 imm) { return 0xd1000000 | imm << 10 | n << 5 | d; }
+constexpr u32 addsi(u32 d, u32 n, u32 imm) { return 0xb1000000 | imm << 10 | n << 5 | d; }  // adds, setting flags
 constexpr u32 subsi(u32 d, u32 n, u32 imm) { return 0xf1000000 | imm << 10 | n << 5 | d; }  // subs, setting flags
 constexpr u32 subhi(u32 d, u32 n, u32 imm) { return 0xd1400000 | imm << 10 | n << 5 | d; }
 constexpr u32 movz(u32 d, u32 imm, u32 hw) { return 0xd2800000 | hw << 21 | imm << 5 | d; }
@@ -1070,6 +1071,12 @@ constexpr u32 strbreg(u32 t, u32 n, u32 m) { return 0x38206800 | m << 16 | n << 
 constexpr u32 cmpsxtw(u32 n, u32 m) { return 0xeb20c01f | m << 16 | n << 5; }            // cmp n, w(m), sxtw
 constexpr u32 ucvtf(u32 d, u32 n) { return 0x9e630000 | n << 5 | d; }                 // d = (double) x, unsigned
 constexpr u32 sub(u32 d, u32 n, u32 m) { return 0xcb000000 | m << 16 | n << 5 | d; }
+constexpr u32 andr(u32 d, u32 n, u32 m) { return 0x8a000000 | m << 16 | n << 5 | d; }  // and d, n, m
+constexpr u32 orr(u32 d, u32 n, u32 m) { return 0xaa000000 | m << 16 | n << 5 | d; }
+constexpr u32 eor(u32 d, u32 n, u32 m) { return 0xca000000 | m << 16 | n << 5 | d; }
+constexpr u32 lslv(u32 d, u32 n, u32 m) { return 0x9ac02000 | m << 16 | n << 5 | d; }  // d = n << (m & 63)
+constexpr u32 asrv(u32 d, u32 n, u32 m) { return 0x9ac02800 | m << 16 | n << 5 | d; }  // d = n >> (m & 63), signed
+constexpr u32 frintm(u32 d, u32 n) { return 0x1e654000 | n << 5 | d; }                 // d = floor(n)
 constexpr u32 ldar(u32 t, u32 n) { return 0xc8dffc00 | n << 5 | t; }  // load-acquire
 constexpr u32 fneg(u32 d, u32 n) { return 0x1e614000 | n << 5 | d; }
 constexpr u32 fmovdd(u32 d, u32 n) { return 0x1e604000 | n << 5 | d; }

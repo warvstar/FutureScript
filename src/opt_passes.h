@@ -170,6 +170,7 @@ struct Passes {
         if (i.op == ir::NUMOF && num(i.a)) { f.fwd[u] = R(i.a), changed = true; continue; }
         if (i.op == ir::NUMOF && !(i.flags & 1) && f.ins[R(i.a)].op == ir::HELPER && f.ins[R(i.a)].sub == H_NUMCHK)
           i.flags |= 1, changed = true;  // (the helper returns only a number)
+        if (i.op == ir::TYPECHK && (i.flags & 1) && num(i.a)) { f.fwd[u] = R(i.a), changed = true; continue; }  // (a number type's, of a number)
         if (i.op == ir::NEG && num(i.a)) { i.op = ir::FNEG, i.ty = ir::NUM, changed = true; continue; }
         if (i.op == ir::BIN || (i.op == ir::BRANCH && i.sub == ir::C_CMP)) {
           uint8_t fl = uint8_t(num(i.a) | num(i.b) << 1);
@@ -202,7 +203,7 @@ struct Passes {
   // alone (no number is ABSENT), its failure resuming at the read as the first check's did (the pure work runs again).
   static bool pure(const Ins& i) {
     switch (i.op) {
-      case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::NUMOF: case ir::GETSLOT:
+      case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::FMOD: case ir::IBIN: case ir::NUMOF: case ir::GETSLOT:
       case ir::SLOTS: case ir::ADDI: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::GLOAD: case ir::NOT: case ir::JMP: case ir::LISTBASE: case ir::LISTLEN:
       case ir::ELEM: case ir::BUFBASE: case ir::BUFLEN: return true;
       case ir::BIN: return i.flags == 3;
@@ -461,6 +462,63 @@ struct Passes {
   // step's sign is the same every time) and both are out of any list's range; the copy's wrapping past 2^63 is too.
   // A start or step not known whole is checked at the loop's entry (C_WHOLE, failing to where the loop starts in
   // the generic copy, as hoisted guards do).
+  // A raw integer made a number and back (an integer operator's result, or a loop counter's copy, met by another
+  // integer operator): when it is under 2^53 the number is exact, so its INTOF is itself and its C_WHOLE holds.
+  // Under 2^53 (in magnitude): raw constants that are, INTOF of a number C_WHOLE checked so (flags 0), & | ^ of two
+  // such (the bits past 52 all the sign's in each, so in the result), & with one that is >= 0, >> of one, a counter
+  // stepping by 1 from one (2^53 steps away from passing it), and phis of such.
+  bool rawFolds() {
+    std::vector<char> memo(f.ins.size(), 0);  // 0 unknown, 1 small, 2 not, 3 being decided (a phi's cycle: small)
+    std::function<bool(int)> small = [&](int v) -> bool {
+      v = R(v);
+      if (v <= 0) return false;
+      if (memo[v]) return memo[v] != 2;
+      memo[v] = 3;
+      const Ins& i = f.ins[v];
+      bool s = false;
+      auto isSmallK = [&](int c, bool nonneg) {
+        c = R(c);
+        if (!isConst(c) || (c && f.ins[c].ty != ir::ANY)) return false;
+        int64_t k = c ? f.ins[c].k : 0;
+        return k < (int64_t(1) << 53) && k >= (nonneg ? 0 : -(int64_t(1) << 53));
+      };
+      switch (i.op) {
+        case ir::CONST: s = isSmallK(v, false); break;
+        case ir::INTOF: s = !(i.flags & 1); break;
+        case ir::IBIN:
+          if (i.sub == O_SHR) s = small(i.a);
+          else if (i.sub == O_BAND && (isSmallK(i.a, true) || isSmallK(i.b, true))) s = true;
+          else s = i.sub != O_SHL && small(i.a) && small(i.b);
+          break;
+        case ir::IADD: {
+          int c = R(i.b);
+          s = isConst(c) && c && f.ins[c].ty == ir::ANY && (f.ins[c].k == 1 || f.ins[c].k == -1) && small(i.a);
+          break;
+        }
+        case ir::PHI: {
+          s = true;
+          for (int a : i.args) if (!small(a)) { s = false; break; }
+          break;
+        }
+        default: break;
+      }
+      memo[v] = s ? 1 : 2;
+      return s;
+    };
+    bool changed = false;
+    for (int b : rpo)
+      for (int u : f.blocks[b].code) {
+        if (f.fwd[u] >= 0) continue;
+        Ins& i = f.ins[u];
+        bool onFofi = i.a >= 0 && f.ins[R(i.a)].op == ir::FOFI;
+        if (!onFofi) continue;
+        int x = f.ins[R(i.a)].a;
+        if (i.op == ir::INTOF && small(x)) f.fwd[u] = R(x), changed = true;
+        else if (i.op == ir::BRANCH && i.sub == ir::C_WHOLE && small(x)) fold(b, 0), changed = true;
+      }
+    if (changed) resolve(), reach(), prune();
+    return changed;
+  }
   bool intIndices() {
     reach();
     types();
@@ -1271,7 +1329,7 @@ struct Passes {
           if (f.fwd[v] >= 0) continue;
           Ins& i = f.ins[v];
           switch (i.op) {
-            case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::NOT:
+            case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::FMOD: case ir::IBIN: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::NOT:
             case ir::JMP: case ir::RET: break;
             case ir::NUMOF: ok = ok && (i.flags & 1); break;  // (proven: no check, no way out)
             case ir::BIN: ok = ok && i.flags == 3; break;
@@ -1289,7 +1347,7 @@ struct Passes {
     // the check before the first inlined fib; it keeps those after a call)
     auto runs = [&](const Ins& i) {
       switch (i.op) {
-        case ir::UNDEF: case ir::CONST: case ir::PARAM: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::NOT:
+        case ir::UNDEF: case ir::CONST: case ir::PARAM: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::FMOD: case ir::IBIN: case ir::NOT:
         case ir::ADDI: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::GLOAD: case ir::GSTORE: case ir::NUMOF: case ir::VMLOAD:
         case ir::SLOTS: case ir::GETSLOT: case ir::SETSLOT: case ir::LISTBASE: case ir::LISTLEN: case ir::LISTEND: case ir::ELEM:
         case ir::SETELEM: case ir::BUFBASE: case ir::BUFLEN: case ir::TSTORE: case ir::TLOAD: case ir::JMP: case ir::RET: return false;
@@ -1630,7 +1688,7 @@ struct Passes {
     }
     for (size_t v = 0; v < f.ins.size(); v++) {
       Ins& i = f.ins[v];
-      if (i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::PHI || i.op == ir::NUMOF || i.op == ir::FOFI || (i.op == ir::LISTLEN && !(i.sub & 4)) ||
+      if (i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::FMOD || i.op == ir::PHI || i.op == ir::NUMOF || i.op == ir::FOFI || (i.op == ir::LISTLEN && !(i.sub & 4)) ||
           (i.op == ir::BUFLEN && !(i.sub & 4)) || (i.op == ir::ELEM && i.sub > 1)) ty[v] = ir::NUM;
       else if (i.op == ir::CONST || i.op == ir::OSRLOAD) ty[v] = i.ty;
       else if (i.op == ir::GETSLOT && slotNum.count((int)v)) ty[v] = ir::NUM;
@@ -1692,6 +1750,7 @@ struct Passes {
     reach(), prune();  // (edges from code speculation left unreachable, and the phis they kept)
     if (quietPolls && !::optSwitch("FUT_OPT_NOPOLLSOUT")) pollsOut();
     if (!::optSwitch("FUT_OPT_NOINTS")) intIndices();
+    if (!::optSwitch("FUT_OPT_NORAWFOLD")) rawFolds();
     if (vectorLanes && !::optSwitch("FUT_OPT_NOVEC")) vectorize();
     if (!::optSwitch("FUT_OPT_NOTHREAD")) threadBranches();
     if (!::optSwitch("FUT_OPT_NOFILL")) fillLoops();

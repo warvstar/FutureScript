@@ -299,6 +299,23 @@ struct Lower : Alloc, Asm<Lower> {
         sd(SQRTSD, d, a);
         return putD(v, d);
       }
+      case ir::FMOD: {  // a - b * floor(a / b), as rt_binop (xmm2: the scratch between)
+        if (dead) return;
+        u32 a = getD(i.a, 0), b = getD(i.b, 1), d = dstD(v);
+        movapd(2, a), sd(DIVSD, 2, b), floorsd(2, 2), sd(MULSD, 2, b);
+        if (d != a) movapd(d, a);
+        sd(SUBSD, d, 2);
+        return putD(v, d);
+      }
+      case ir::IBIN: {
+        if (dead) return;
+        u32 a = getX(i.a, RAX), b = getX(i.b, R10), d = dstX(v);
+        mov(R11, a);
+        if (i.sub == O_SHL || i.sub == O_SHR) mov(RCX, b), shiftCl(i.sub == O_SHL ? SHL : SAR, R11);
+        else alu(i.sub == O_BAND ? AND : i.sub == O_BOR ? OR : XOR, R11, b);
+        mov(d, R11);
+        return putX(v, d);
+      }
       case ir::BIN: {
         if (i.flags == 3 && i.sub >= O_EQ && i.sub <= O_GE) {
           if (dead) return;
@@ -1025,7 +1042,9 @@ struct Lower : Alloc, Asm<Lower> {
       }
       case ir::C_WHOLE: {  // converts back to itself (not a NaN, no fraction), and its top 11 bits are all one sign
         u32 x = getD(i.a, 0);
-        cvttsd2si(RAX, x), xorpd(1, 1), cvtsi2sd(1, RAX), ucomisd(x, 1), branchTo(jcc(NE), fl), branchTo(jcc(P), fl);
+        cvttsd2si(RAX, x), xorpd(1, 1), cvtsi2sd(1, RAX), ucomisd(x, 1);
+        if (i.flags & 1) { branchTo(jcc(P), fl), cc = {E}; break; }  // (-2^63 <= a < 2^63: out of range converts to -2^63)
+        branchTo(jcc(NE), fl), branchTo(jcc(P), fl);
         shift(SAR, RAX, 53), alui(ADD, RAX, 1), alui(CMP, RAX, 1), cc = {BE};
         break;
       }

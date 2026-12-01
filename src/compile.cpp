@@ -2935,7 +2935,7 @@ struct Compiler : Gen, Namespaces {
       bool lnum = v.num;
       unprove(v.a);
       bool rnum = right(0, false);  // the left side is the local itself
-      if (!ty.first || rnum) {  // a number op= a number: a number
+      if (!ty.first || (rnum && ty.first == TY_NUM)) {  // a number op= a number: a number (a u32's must still be checked)
         fpAssign(v.a, op, rnum, lnum);
         if (lnum && rnum) prove(v.a);
         return;

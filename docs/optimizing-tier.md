@@ -148,6 +148,17 @@ What exists:
   register copy's region by its blocks' predecessors, not by the order. sieve's loop: 42 -> 35 ms; the bench's
   kernel (OSR, no tier-1 feedback for the loop after the first) 70 -> 63.
 - A check folded into a jump drops its operands (they kept values alive).
+- **Integer operators and `%` inline** (docs/typing.md, step 1). `%` on numbers is `FMOD` (a - b * floor(a / b),
+  no fused multiply, as `rt_binop`). Where pass 1 speculates, `& | ^ << >>` check each operand a number and an int64
+  (`C_WHOLE` flags 1: -2^63 <= x < 2^63, as `rt_binop` takes them) and a shift's count 0..63, then work on raw
+  integers (`IBIN`) and make the number with `FOFI`; anything else resumes pass 2, whose `BIN` asks `rt_binop`.
+  `Passes::rawFolds` (`FUT_OPT_NORAWFOLD=1`) drops `INTOF`/`C_WHOLE` of a `FOFI` whose raw integer is known under
+  2^53 (a counter stepping by 1, `& k`, `>>`, & | ^ of such), so `(h ^ (i & 255))` converts nothing.
+  `tests/opt_bits.fut`. An FNV hash loop 2.2x faster, pixel packing with `%` 7x.
+- **Declared whole-number types inline.** A u32, i32, u64 or i64 parameter, var store or result is checked inline
+  (`C_ISNUM`, `C_WHOLE`, range compares), the helper's `TYPECHK` only on a cold way where that fails (it raises, or
+  for a u64 past 2^63 passes). Past any check of a number type the value is a number (`NUMOF` flags 1), and a `num`
+  check of a value already known a number goes (at the IR's build, and in `strengthen`). `tests/opt_typed.fut`.
 - **`for x in xs`** of a list: the next element inline (tier 1 asks a helper, `H_ITER`, which any collection
   answers). A value checked to be a list before in the function (an index, a push) is checked here too, failing to
   pass 2, so the check goes out of the loop and the loop calls nothing (its transaction check goes out too);

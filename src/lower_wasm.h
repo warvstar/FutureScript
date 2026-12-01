@@ -582,6 +582,14 @@ struct LowerWasm : Passes {
       case ir::FBIN: if (!live) return; push(i.a, F64), push(i.b, F64), op(F64_ADD + i.sub); return def(v);
       case ir::FNEG: if (!live) return; push(i.a, F64), op(F64_NEG); return def(v);
       case ir::FSQRT: if (!live) return; push(i.a, F64), op(F64_SQRT); return def(v);
+      case ir::FMOD:  // a - b * floor(a / b), as rt_binop
+        if (!live) return;
+        push(i.a, F64), push(i.b, F64), push(i.a, F64), push(i.b, F64), op(F64_ADD + O_DIV), op(F64_FLOOR), op(F64_ADD + O_MUL), op(F64_ADD + O_SUB);
+        return def(v);
+      case ir::IBIN:
+        if (!live) return;
+        push(i.a, I64), push(i.b, I64), op(i.sub == O_BAND ? I64_AND : i.sub == O_BOR ? I64_OR : i.sub == O_BXOR ? I64_XOR : i.sub == O_SHL ? I64_SHL : I64_SHR_S);
+        return def(v);
       case ir::NUMOF: if (!live) return; push(i.a, F64); return def(v);
       case ir::BIN:
         if (i.flags == 3 && i.sub >= O_EQ && i.sub <= O_GE) {
@@ -812,7 +820,10 @@ struct LowerWasm : Passes {
         }
         if (!sumL) sumL = newLocal(F64);
         return set(sumL), get(sumL), get(sumL), op(F64_EQ);
-      case ir::C_WHOLE:  // no fraction (nor a NaN), and |a| < 2^53
+      case ir::C_WHOLE:  // no fraction (nor a NaN), and |a| < 2^53 (flags 1: -2^63 <= a < 2^63)
+        if (i.flags & 1)
+          return push(i.a, F64), op(F64_TRUNC), push(i.a, F64), op(F64_EQ), push(i.a, F64), f64c(0xc3e0000000000000), op(F64_GE), op(I32_AND),
+                 push(i.a, F64), f64c(0x43e0000000000000), op(F64_LT), op(I32_AND);
         return push(i.a, F64), op(F64_TRUNC), push(i.a, F64), op(F64_EQ), push(i.a, F64), op(F64_ABS), f64c(0x4340000000000000), op(F64_LT), op(I32_AND);
       case ir::C_BOOL: return push(i.a, I64), i64c((int64_t)FALSE_), op(I64_SUB), i64c(2), op(I64_LT_U);
       case ir::C_HDR: {

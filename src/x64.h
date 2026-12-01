@@ -98,6 +98,7 @@ template <class D> struct Asm {
   }
   void test(u32 a, u32 c) { rr(0, 1, {0x85}, c, a); }
   void shift(Shift op, u32 d, uint8_t n) { rr(0, 1, {0xc1}, op, d), b(n); }
+  void shiftCl(Shift op, u32 d) { rr(0, 1, {0xd3}, op, d); }  // d <<= cl (or >>), cl & 63
   void notr(u32 d) { rr(0, 1, {0xf7}, 2, d); }
   void bt(u32 d, uint8_t bit) { rr(0, 1, {0x0f, 0xba}, 4, d), b(bit); }
   void bts(u32 d, uint8_t bit) { rr(0, 1, {0x0f, 0xba}, 5, d), b(bit); }
@@ -138,6 +139,7 @@ template <class D> struct Asm {
   void movsd(u32 x, M m) { rm(0xf2, 0, {0x0f, 0x10}, x, m); }
   void movsd(M m, u32 x) { rm(0xf2, 0, {0x0f, 0x11}, x, m); }
   void movapd(u32 x, u32 y) { rr(0x66, 0, {0x0f, 0x28}, x, y); }
+  void floorsd(u32 x, u32 y) { rr(0x66, 0, {0x0f, 0x3a, 0x0b}, x, y), b(9); }  // roundsd x, y, 9: floor (SSE4.1)
 
   // ---- AVX: packed doubles, 4 at once (width 256: VEX, ymm0..15) or 8 (512: EVEX, zmm0..31). pp 1: 66; mm 1: 0F,
   // 2: 0F38. v: the second source (vvvv; 0 when there is none). X, B: the index's and base's (or rm's) upper bits. ----

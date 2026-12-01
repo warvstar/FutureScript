@@ -27,12 +27,15 @@ enum Op : uint8_t {
   PHI,     // args: one per predecessor, in order
   FBIN,    // sub: O_ADD..O_DIV; a, b numbers
   FNEG, FSQRT,
-  BIN,     // sub: any operator, as rt_binop; flags: 1 a is a number, 2 b is; a number fast path inline
+  FMOD,    // a % b, numbers, as rt_binop: a - b * floor(a / b) (no fused multiply)
+  IBIN,    // sub: O_BAND..O_SHR; a, b raw integers (INTOF of whole numbers, C_WHOLE checked; a shift's b in 0..63,
+           // C_INBOUNDS checked), as rt_binop computes them in 64 bits; a raw integer (FOFI makes it the number)
+  BIN,    // sub: any operator, as rt_binop; flags: 1 a is a number, 2 b is; a number fast path inline
   NEG,     // -a, a maybe not a number (rt_binop raises)
   NOT,     // !a
   ADDI,    // a + k, as raw integers (an iteration index)
   IADD,    // a + b, as raw integers (a loop counter's whole-number copy: Passes::intIndices); flags 1: a - b
-  INTOF,   // number a (a whole one, checked: C_WHOLE) as a raw integer
+  INTOF,   // number a (a whole one, checked: C_WHOLE) as a raw integer (flags 1: checked an int64 only, so maybe past 2^53)
   FOFI,    // raw integer a as a number (a loop counter's number, made from its raw copy: Passes::intIndices)
   GLOAD,   // k: global slot
   GSTORE,  // k: global slot; a
@@ -114,7 +117,7 @@ enum Cond : uint8_t {
   C_POLL,    // the safepoint: true unless one ran code (pollEpoch is no longer k); no false edge: just the safepoint
   C_EPOCH,   // no poll has run code since the compile (pollEpoch is still k): before inlined code; flags 1: pass 2's
   C_BOOL,    // a is true or false
-  C_WHOLE,   // number a is a whole number, -2^53 <= a < 2^53
+  C_WHOLE,   // number a is a whole number, -2^53 <= a < 2^53 (flags 1: -2^63 <= a < 2^63, an int64)
   C_ORDERED, // none of args (numbers' bits, slot reads: types()) is a NaN: checks of each, made at once (Passes::
              // batchChecks); the false edge goes to them, one by one
   C_ICMP,    // k: O_EQ..O_GE; a, b raw integers (a loop counter's copy and its bound: Passes::intIndices)

@@ -109,7 +109,8 @@ struct Gen : CState {
   bool numVal(int v) {
     v = fn.R(v);
     ir::Ins& i = fn.ins[v];
-    return i.ty == ir::NUM && (i.op == ir::CONST || i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::NUMOF);
+    return i.ty == ir::NUM && (i.op == ir::CONST || i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::NUMOF ||
+                               i.op == ir::FMOD || i.op == ir::FOFI);
   }
   int guardNum(int v) {  // v, checked to be a number (pass 1); a failure resumes pass 2 at this tick
     if (numVal(v)) return v;
@@ -328,11 +329,39 @@ struct Gen : CState {
   }
 
   // ---- operators ----
+  // % and the integer operators on numbers inline: % always (it never raises on numbers); & | ^ << >> where pass 1
+  // speculates, each operand checked whole and an int64 and a shift's count 0..63, as raw
+  // integers. -1: not here (a BIN, rt_binop's).
+  int rawWhole(int v) {
+    v = fn.R(v);
+    if (const ir::Ins& c = fn.ins[v]; c.op == ir::CONST && isNum((V)c.k)) {
+      double d = num((V)c.k);
+      if (d == std::trunc(d) && std::fabs(d) < 9007199254740992.0) return add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)d});
+    }
+    targets[seq - 1].push_back(fn.branch({.sub = ir::C_WHOLE, .flags = 1, .a = v}));
+    return add({.op = ir::INTOF, .flags = 1, .a = v});  // (flags 1: an int64, maybe past 2^53)
+  }
+  int numOp(int op, int& a, int& b, bool& lnum, bool& rnum) {
+    if (op != O_MOD && op < O_BAND) return -1;
+    bool spec = pass == 1 && speculate;
+    if (spec) a = lnum ? a : guardNum(a), b = rnum ? b : guardNum(b), lnum = rnum = true;
+    if (!lnum || !rnum) return -1;
+    if (op == O_MOD) return add({.op = ir::FMOD, .ty = ir::NUM, .a = a, .b = b});
+    if (!spec) return -1;
+    int x = rawWhole(a), y = rawWhole(b);
+    if (op == O_SHL || op == O_SHR) {
+      const ir::Ins& c = fn.ins[fn.R(y)];
+      if (!(c.op == ir::CONST && (uint64_t)c.k < 64))
+        targets[seq - 1].push_back(fn.branch({.sub = ir::C_INBOUNDS, .flags = 1, .a = y, .b = add({.op = ir::CONST, .ty = ir::ANY, .k = 64})}));
+    }
+    return add({.op = ir::FOFI, .ty = ir::NUM, .a = add({.op = ir::IBIN, .sub = (uint8_t)op, .a = x, .b = y})});
+  }
   void binop(int op, bool lnum = false, bool rnum = false) {
     tick();
     int a = rd(0), b = lit1();
     if (lnum) a = provenNum(a);
     if (rnum) b = provenNum(b);
+    if (int r = numOp(op, a, b, lnum, rnum); r >= 0) return wr(0, r);
     if (specOk(op)) a = lnum ? a : guardNum(a), b = rnum ? b : guardNum(b), lnum = rnum = true;
     if (op >= O_LT && op <= O_GE && lnum && rnum) return wr(0, add({.op = ir::BIN, .sub = (uint8_t)op, .flags = 3, .a = a, .b = b}));
     if (op <= O_DIV && lnum && rnum) return wr(0, add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)op, .a = a, .b = b}));
@@ -353,6 +382,7 @@ struct Gen : CState {
     int a = fn.read(hv(h)), b = lit1();
     if (lnum) a = provenNum(a);
     if (rnum) b = provenNum(b);
+    if (int r = numOp(op, a, b, lnum, rnum); r >= 0) return fn.write(hv(h), r);
     if (specOk(op)) a = lnum ? a : guardNum(a), b = rnum ? b : guardNum(b), lnum = rnum = true;
     if (lnum && rnum) return fn.write(hv(h), add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)op, .a = a, .b = b}));
     fn.write(hv(h), add({.op = ir::BIN, .sub = (uint8_t)op, .flags = uint8_t(lnum | rnum << 1), .a = a, .b = b}));
@@ -763,9 +793,35 @@ struct Gen : CState {
     }
     wr(0, add(std::move(p))), F->calls = true;
   }
+  // x0 must have type t. A number the code proved needs no check. A whole-number type (u32 i32 u64 i64) is checked
+  // inline, the helper (which raises, or for a u64 past 2^63 passes) only where that fails. Either way, past the check a
+  // number type's value is a number: later code needs no check of it.
   void typeCheck(uint64_t t, int site, bool numFast) {
     fn.line = line();
-    add({.op = ir::TYPECHK, .flags = numFast, .a = rd(0), .k = (int64_t)t, .k2 = site});
+    int v = rd(0);
+    if (numFast && numVal(v)) return;
+    const TypeDesc* d = (t & 15) == TY_EXT && !(t & TY_OPT) ? typeDesc(t) : nullptr;
+    char k = d && strchr("wjQJ", d->k) ? d->k : 0;
+    if (!k) {
+      add({.op = ir::TYPECHK, .flags = numFast, .a = v, .k = (int64_t)t, .k2 = site});
+      if (numFast) wr(0, add({.op = ir::NUMOF, .ty = ir::NUM, .flags = 1, .a = v}));  // (the helper returns only a number)
+      return;
+    }
+    std::vector<int> bad;
+    int n = v;
+    if (!numVal(v)) bad.push_back(fn.branch({.sub = ir::C_ISNUM, .a = v})), n = add({.op = ir::NUMOF, .ty = ir::NUM, .a = v});
+    bad.push_back(fn.branch({.sub = ir::C_WHOLE, .flags = uint8_t(k == 'Q' || k == 'J'), .a = n}));
+    auto atLeast = [&](double x) { bad.push_back(fn.branch({.sub = ir::C_CMP, .flags = 3, .a = n, .b = fn.konst(box(x)), .k = O_GE})); };
+    auto below = [&](double x) { bad.push_back(fn.branch({.sub = ir::C_CMP, .flags = 3, .a = n, .b = fn.konst(box(x)), .k = O_LT})); };
+    if (k == 'w') atLeast(0), below(4294967296.0);
+    else if (k == 'j') atLeast(-2147483648.0), below(2147483648.0);
+    else if (k == 'Q') atLeast(0);
+    wr(0, n);
+    int ok = fn.jumpFwd();
+    fn.label(bad), fn.blocks[fn.cur].cold = true;
+    add({.op = ir::TYPECHK, .a = v, .k = (int64_t)t, .k2 = site});
+    wr(0, add({.op = ir::NUMOF, .ty = ir::NUM, .flags = 1, .a = v}));
+    fn.label(std::vector<int>{ok, fn.jumpFwd()});
   }
 
   // ---- not yet: these keep the function in tier 2 ----

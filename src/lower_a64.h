@@ -251,6 +251,19 @@ struct Lower : Alloc {
         E(i.op == ir::FNEG ? fneg(d, a) : fsqrt(d, a)), putD(v, d);
         return;
       }
+      case ir::FMOD: {  // a - b * floor(a / b), as rt_binop (d17: the scratch between)
+        if (dead) return;
+        u32 a = getD(i.a, 0), b = getD(i.b, 1), d = dstD(v);
+        E(farith(O_DIV, 17, a, b)), E(frintm(17, 17)), E(farith(O_MUL, 17, b, 17)), E(farith(O_SUB, d, a, 17)), putD(v, d);
+        return;
+      }
+      case ir::IBIN: {
+        if (dead) return;
+        u32 a = getX(i.a, 9), b = getX(i.b, 10), d = dstX(v);
+        E(i.sub == O_BAND ? andr(d, a, b) : i.sub == O_BOR ? orr(d, a, b) : i.sub == O_BXOR ? eor(d, a, b) : i.sub == O_SHL ? lslv(d, a, b) : asrv(d, a, b));
+        putX(v, d);
+        return;
+      }
       case ir::BIN: {
         if (i.flags == 3 && i.sub >= O_EQ && i.sub <= O_GE) {
           if (dead) return;
@@ -850,6 +863,7 @@ struct Lower : Alloc {
       case ir::C_WHOLE: {  // converts back to itself (not a NaN, no fraction), and its top 11 bits are all one sign
         u32 x = getD(i.a, 16);
         E(fcvtzs(9, x)), E(scvtf(17, 9)), E(fcmp(x, 17)), branchTo(bcond(NE), fl);
+        if (i.flags & 1) { E(addsi(9, 9, 1)), cc = VC; break; }  // (-2^63 <= a < 2^63: only 2^63 itself saturates to INT64_MAX)
         E(asri(9, 9, 53)), E(addi(9, 9, 1)), E(cmpi(9, 1)), cc = LS;
         break;
       }

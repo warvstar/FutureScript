@@ -1,0 +1,213 @@
+# Typing: one meaning per type, fast where typed
+
+Status: decided (Dec 2026): decisions 1-4 below as recommended. Step 1 in progress (see Progress). Goal: types stay optional, and where they are written they give
+machine code with no boxes, no speculation and no checks inside, with the same meaning in a plain fn and a gpu fn.
+This reverses two non-goals of `docs/optimizing-tier.md` ("Integer types in the language", and escape analysis for
+the one case of immutable values); update that file when step 3 lands.
+
+## Where it stands (read from the code, Dec 2026)
+
+- **Annotations cost; they don't pay.** Only `num` speeds anything up. Every other type is a C call to `rt_typechk`
+  on each check (`gen_a64.h:534-538`, `types.cpp:310-313`). A `var k: u32` gets an x-register home where a `num` gets
+  a d-register (`compile.cpp:2512`), so k is not even known to be a number, and each store calls the helper. A typed
+  field that isn't `num` loses the inline-cached store (`rt.cpp:691`). `fn f(a: num): num` keeps its result check in
+  optimized code although the value is known NUM (`gen_ir.h:303`).
+- **The optimizer's types are ANY and NUM** (`ir.h:22`). NUM comes from parser proofs, feedback guards and entry
+  guards; `TYPECHK` is opaque to every pass. Buffer loops get fast from feedback (`bufSite`, `gen_ir.h:671-700`),
+  never from `xs: f32s`. Wasm has neither deopt feedback nor buffer speculation, so a declared type is the only way
+  wasm can get typed code (wasm nbody is 20× C).
+- **`& | ^ << >> %` are never inline**, in any tier: always `rt_binop` (`gen_a64.h:233`, `rt.cpp:547`), 64-bit
+  integers in doubles. Hashes, bit sets and pixel packing pay a C call per operator.
+- **Two meanings per type:**
+
+  | | plain fn | gpu fn |
+  |---|---|---|
+  | `num` | f64 | f32 (`wgsl.cpp:298`) |
+  | `u32` `*` past 2^32 | raises `[type]` at the store | wraps |
+  | `u32` `-` and `/` | f64 | computed in f32 (`wgsl.cpp:843`): `0 - 1` clamps to 0, exact only below 2^24 |
+  | `u64` | a double, exact to 2^53 | exact (two words) |
+  | `vec3f` | a shared, mutable heap f32s | a value, copied |
+  | `var x = 0`, `for i in 0..n` | num | f32, even when n is a u32 (`wgsl.cpp:542, 578`) |
+
+  std already works around one of these: `std/rays/build.fut:18` defines `minus(a, b)` because "a u32's - gives an
+  f32".
+- **gpu fns never run as machine code.** A single call is a tree-walking interpreter over `gpu::Unit` (`Run`,
+  `gpu_eval.cpp:240-1430`) behind a mutex lookup, argument conversion and a heap result; `gpuDispatch` uses a
+  64-lane bytecode (`gpu_vec.h`). gpu fns are parsed twice: once by the plain compiler to check names (the body it
+  compiles never runs), once by `Tr` (`wgsl.cpp`) into the typed Unit. The two share only the lexer and symbols.
+- **Vectors are heap f32s.** `a + b * 2` on vec3fs is two helper calls, two handles and four mallocs
+  (`elementwise`, `rt.cpp:1213`); swizzles re-parse the field name per read and never cache (`rt.cpp:1275`).
+- **SIMD:** x86_64 only (`vectorize`, `opt_passes.h:873`), double lanes even for f32s, from feedback, no
+  reductions. None on arm64 or wasm.
+- **No diagnostics for plain code.** The note channel exists (`CState::warn`, `compile.cpp:54`) and only gpu fns
+  feed it.
+
+## The rules
+
+The principles: types are optional; one meaning per type; annotate boundaries, infer the rest; checked at the
+boundary, trusted inside; slow paths are visible. Made precise:
+
+- **Types.** `num` (f64), `f32`, `f16`, `u32` `i32` `u64` `i64`, `bool`, `vec2f..vec4f`, `vec2h..vec4h`,
+  `mat2x2f..mat4x4f`, buffers, and today's `str list map fn any`, classes, shapes, unions.
+- **Inference.** Parameters and results carry types. A local takes its initializer's type. A literal takes the type
+  of what it meets (`k & 15` is a u32 because k is). A `for` counter takes its bounds' type. A literal with nothing
+  to meet is `num`, and in a gpu fn, where WGSL has no f64, `f32`.
+- **Operators don't mix known types; boundaries convert.**
+  - Two numeric operands whose types are known and differ: compile error `[mix]`, whose fix names the conversion
+    (`f32(n) * x`, `k + u32(i)`). WGSL has the same rule, so gpu fn authors already know it.
+  - A literal adapts at compile time (`1.5` meeting a u32 is an error). An untyped operand adapts when it runs,
+    checked like a boundary; a str under `+` still concatenates.
+  - At a boundary (argument, return, typed var or field, buffer element, `list<T>`) a value of another type converts:
+    to an integer type it must be whole and in range, else `[type]` (today's check, kept); to f32 or f16 it rounds.
+    A known float going into an integer place is a compile error: write `u32(x)`, so truncation is always visible.
+  - `num(x) f32(x) f16(x) u32(x) i32(x) u64(x) i64(x)` convert as WGSL does: float to integer truncates toward zero
+    and saturates; integer to integer wraps.
+- **Arithmetic.** Integer `+ - *` wrap, `/` truncates toward zero, `%` floored as fut's, shifts mask by the width,
+  `x / 0` is x and `x % 0` is 0 (gpu fns' rules today). f32 rounds after every operation; no FMA contraction
+  anywhere (same bits on every platform stays true).
+- **Untyped places.** A machine value stored where no type is known (a list, a map, an untyped param) is a plain
+  number when a number holds it exactly (u32 i32 f32 f16). u64, i64, vectors and matrices keep a kind of their own
+  there: an immutable box, `typeOf` `"u64"`, `"vec3f"`.
+- **Vectors and matrices are values.** Immutable, no identity, `==` by value. `v.x = e`, `v.xy = e` and `v[i] = e`
+  on a variable assign it a new vector, as in gpu fns. `len(v)`, `v[i]` and `for x in v` keep working. A vector is no
+  longer an f32s: `f32s(v)` converts.
+- **gpu fn = typed fn + WGSL's limits.** The same rules; `Tr` adds only what WGSL rules out (recursion, strings,
+  maps, lambdas, globals, dynamic sizes) and the uniformity analysis.
+
+One hazard is inherent: types now change results, so deleting `: u32` can turn wrapping into growth. Inference from
+initializers keeps locals typed through refactors, and a value reaching an untyped place is a boundary the notes can
+point at (`h loses its u32 type here`).
+
+## What typed code compiles to
+
+A function whose every value has a known machine type compiles with no speculation guards (so no deopt), no helper
+calls but the calls it writes, and no allocation but what it builds. Arguments are checked on entry. A second,
+unchecked entry serves typed callers that already prove the arguments, so checks cost nothing between typed
+functions. Integers live in general registers, f32/f64 in float registers, vec4f in one q/xmm/v128 register
+(vec3f padded). Because vectors are immutable and identity-free, keeping them in registers needs no escape analysis:
+where one escapes, it is boxed there.
+
+## Slow paths are visible
+
+`fut check` and the LSP report notes, from functions with at least one annotation only (untyped code stays quiet):
+
+| Code | Says |
+|---|---|
+| `slow-untyped` | `fillSpan` boxes `z`: it has no type |
+| `slow-check` | `z` is checked each time round the loop: an untyped value meets a u32 |
+| `slow-call` | a call through a value, or a method on a receiver whose class isn't known |
+| `slow-alloc` | allocates each time round the loop (an untyped vector op, a list literal, a closure, interpolation) |
+| `slow-scalar` | this loop over typed buffers isn't vectorized, and why (a float reduction, a store not at the counter) |
+
+They state what the compiler can't prove, not what will be slow: speculation may still make the code fast. A
+marker turns a function's notes into errors, and then the guarantee above holds. Proposed spelling `fast fn`, not
+`hot fn`: "hot" already means a function called often enough to tier up (`HOT = 1000`, `compile.h:285`), and is a
+name in `tests/isolates_busy.fut` and `tests/lists_bytes.fut`. Either way it is contextual, as `gpu` is (`gpuFn()`,
+`compile.cpp:4062`), so no identifier breaks.
+
+## What unifies, what stays separate
+
+Unify the meaning and the back end; keep two front ends.
+
+- **One module for the numeric rules**: which type two operands meet in, what converts where, wrapping, rounding.
+  `compile.cpp` and `Tr` both call it, so the two can't drift apart again.
+- **One IR and one set of lowerings.** gpu fns compile through `ir.h` and `lower_*.h` by way of a builder from
+  `gpu::Unit` to `ir::Func`. `Run` then goes for single calls, and in time `gpu_vec.h`'s bytecode too, once dispatch
+  is the vectorizer running over a gang's lanes: one engine instead of three.
+- **One runtime representation** for vectors, matrices and u64s on both sides. No conversion where a gpu fn is
+  called, and no special cases such as `vec@set` or `update()` writing a vector in place.
+- **One diagnostics path**: gpu notes and slow-path notes share `warn()`, `errors.cpp`'s table and the LSP.
+- **One conformance test**: typed expressions run through plain tier 1, the optimizing tier, the gpu path and WGSL
+  must give the same bits. It keeps the unification honest.
+
+Separate:
+
+- **The parsers.** The plain compiler has no AST by design. WGSL emission and the uniformity check need a tree.
+  `Tr` becomes the checker of WGSL's limits and the WGSL emitter, never a second definition of a type.
+- **gpu-only features** (groups, atomics, textures, subgroups, derivatives) stay on the interpreter until the
+  builder takes them, each with a note, and only until step 5's deletion milestone.
+
+## Plan
+
+Each step lands alone and pays alone. Steps 1 and 2 change no meaning and show whether typed code gets fast before
+anything breaks.
+
+1. **Annotations stop costing.** Inline the scalar and buffer-kind checks as `num`'s is. Typed number locals get
+   d-register homes and stay proven. Typed fields keep the cached store. Drop the result check when the value is
+   proven. `TYPECHK` becomes a fact the passes read: after one passes, a value is NUM, a class instance of known
+   layout, or a buffer of known kind, so `bufSite`'s hoisting works from a declaration without feedback, wasm
+   included. Inline `& | ^ << >> %` when both operands are proven whole. Inline `for x in xs` over a typed buffer.
+   Add the unchecked entry. Measure: typed variants of the bench kernels (sieve on u8s, a u32 hash, nbody with typed
+   fields) in `bench/run.py`, native and wasm.
+2. **Notes and `fast fn`.** `warn()` at the points where the plain compiler picks a slow path, under `editorCheck`
+   only (tiering compiles functions again), with std's notes filtered as `checkGpu` does (`compile.cpp:4164`). Codes
+   in `errors.cpp`; tests in `tests/specs/codes.fut` and `tests/lsp_test.py`.
+3. **Machine scalars (the breaking step).**
+   - First, before any meaning changes: the shared numeric rules module, with `Tr` moved onto it unchanged, and the
+     conformance test (typed expressions run four ways: plain tier 1, the optimizing tier, the gpu interpreter, and
+     WGSL on a device when one is present; the bits must match). Every later change is then made in one place and
+     checked on all four.
+   - IR value kinds I32, U32, I64 (u64 shares its ops) and F32, lowered on a64, x64 and wasm.
+   - Plain code: wrapping integers, `f32`, the conversions, `[mix]`. u64/i64 get their box.
+   - gpu fns: u32 `-` and `/` become integer operations (delete `minus`), counters typed by their bounds, `num`
+     becomes `f32`, and implicit f32/u32 mixing becomes `[mix]`.
+4. **Vectors and matrices as values.** A new immutable object kind with the components inline (one allocation
+   instead of a handle and two mallocs, even in untyped code); an IR vector kind in SIMD registers; swizzles resolved
+   at compile time.
+5. **gpu fns compiled.** A builder from `gpu::Unit` to `ir::Func` (the Unit is already typed, structured and
+   non-recursive with fixed frames) over step 3's and 4's IR kinds. Single calls run compiled. `Run` stays for what
+   the builder doesn't take yet (textures, atomics, subgroups, derivatives), with a note saying so. Then dispatch
+   compiles a fn over a gang's lanes with the vectorizer, replacing `gpu_vec.h`'s bytecode.
+   **Done means deleted:** step 5 ends when `Run` and `Gang` (`gpu_eval.cpp`, about 1,700 lines), `gpu_vec.h`
+   (about 730), and the boundary conversions (`argsOf`, `wordsOf`, `valueOf`) are gone, along with `vec@set`,
+   `vec@at` and the allocating half of `elementwise` (`rt.cpp`, step 4). Until then each feature the builder doesn't
+   take is a listed gap here, and the conformance test runs it on both paths. Without the deletion, unification is
+   strictly more code: the payoff is one engine, not a third.
+6. **Views and SIMD.**
+   - `b.as(u32s, at?, n?)`: another handle on the same `BufData` with its own `p`, `n`, `et` (the handle already
+     keeps "its view of it", `fut.h:276`). Little-endian everywhere. `at` must be aligned to the element size.
+   - An aliasing audit first, since "two different buffers never share memory" stops being true
+     (`docs/x86-64.md:151`): the vectorizer's overlap test, store-to-load forwarding (`opt_passes.h:1480`), a
+     `parallel for`'s lending (compare `BufData`, not handles), and sending, which must kill every handle on the
+     bytes.
+   - Typed lanes: f32s get 8 lanes on AVX2 and 16 on AVX-512 instead of 4 and 8. A NEON port for arm64, simd128 for
+     wasm.
+   - Reductions: integer ones vectorize, since wrapping addition is associative and the bits are the same. Float
+     ones stay in order (determinism); an explicit `f32x8` accumulator is the escape hatch.
+
+## Progress
+
+Step 1, done (optimizing tier, arm64, x86_64 and wasm; `docs/optimizing-tier.md` has the details):
+- `& | ^ << >>` inline on raw integers where pass 1 speculates, `%` always (`tests/opt_bits.fut`). An FNV hash loop
+  2.2x faster, pixel packing with `%` 7x. `rt_binop` now takes every int64 (it stopped at 9.2e18).
+- u32 i32 u64 i64 checks inline, the helper only on a cold way; a checked number type's value is a number after;
+  a `num` check of a known number goes (`tests/opt_typed.fut`). nbody 43 -> 31 ms; the other kernels unchanged.
+- Fixed on the way: `k op= x` on a typed local skipped the check when x was a number (`var k: u32 ... k += 1` passed
+  2^32). The wasm runtime lacked a WASI environ shim (`web/fut.js`), so `node web/run.mjs` failed to link.
+
+Step 1, left: the same checks in tier 1 (still a helper call each), d-register homes for typed number locals,
+typed fields keeping the cached store, `TYPECHK` of a class or buffer as a fact (`bufSite` from a declaration, wasm
+included), `for x in xs` over a typed buffer, the unchecked entry, typed bench kernels in `bench/run.py`.
+
+## Migration
+
+| Change | What it breaks here | Tool |
+|---|---|---|
+| u32/i32 wrap in plain code | 1 line of plain code uses them (`tests/specs/gpu_fns.fut:81`); the boundary tests (`gpu_fns.fut:83-85`, `buffers.fut:38-46`) keep raising | none needed |
+| `num` is `f32` in gpu fns | 468 `: num`/`<num` in the 13 files with gpu fns (some of it plain code), and the `type`s CPU and GPU share (`std/rays/build.fut`, `mesh.fut`) | a rewrite in `fut fmt`; a note for a release, then an error |
+| u32 `-` `/` integer in gpu fns | code that relied on `0 - 1` stopping at 0; `minus` becomes dead | a note on each u32 `-` for a release |
+| `[mix]` in gpu fns | implicit f32/u32 arithmetic and f32-to-u32 stores; count unknown until step 3 counts them | the error's fix |
+| Vectors stop being f32s | `std/rays/rays.fut:539-544` and `:1068` (check `typeOf == "f32s"`), `std/gpu/gpu.fut:128-130` (`Layout.pack`), `gpu_eval.cpp:596-613` (writes a storage vector in place for its holders); `typeOf`, printing, `==` | by hand; small |
+| Exact u64/i64 | `typeOf`, `json()` past 2^53 | none |
+| Builtins `u32() i32() f32() num()` | `bench/ts/js.fut:15` defines `i32`, `tools/wasm-reloc/cases/*` define `f32` | check user fns may shadow builtins |
+
+tools/ts emits only `num str bool list map fn any` and shapes, so translated TypeScript is unaffected.
+
+## Decisions
+
+1. `num` in gpu fns: rename to `f32` with a rewrite (one meaning per type), or keep it as f32 there for good
+   (no churn, one exception). Recommended: rename.
+2. Mixing: `[mix]` for known types, as WGSL does (recommended), or gpu fns' "float wins" rule everywhere.
+3. u64/i64 in plain code: exact, with a box in untyped places (recommended), or keep "a double, exact to 2^53" and
+   accept a second meaning.
+4. The marker: `fast fn` (recommended), `hot fn`, or none, with notes only.
