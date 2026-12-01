@@ -1374,6 +1374,86 @@ test "uniform and varying: what a gang works out once, the same bits; uniform<T>
   expect bad("type U = \{n: uniform<u32>}\ngpu compute(64) fn f(c: ComputeIn, u: U) \{\n  if u.n > 3 \{ workgroupBarrier() }\n  for i in 0..u.n \{ workgroupBarrier() } }\nprint(1)") == ""
 }
 
+// Compiled gangs: a compute fn whose invocations don't meet (no barriers, subgroups' operations or workgroup memory)
+// is made, once a dispatch starts, into code over all 64 of a gang's lanes at once: each variable's words lane after
+// lane, each operation a loop over them (SIMD). Divergent ifs, loops and returns, calls of gpu fns, switches, vectors'
+// components and storage lists (their bytes or fut lists) give the bits one invocation at a time gives, and an
+// index out of range the same error; what it can't make (atomics, local lists, u64s, f16s, textures) runs as above.
+type VecIo = {xs: storage<list<num>>, ps: storage<list<vec4f>>, out: storage<list<num>>, words: storage<list<u32>>, back: storage<list<vec4f>>}
+type VecPar = {scale: uniform<num>, n: uniform<u32>}
+gpu fn bump(x: num, k: u32): num {
+  var s = 0.0
+  for j in 0..16 {
+    if j % 3 == 2 { continue }
+    s += x * j
+    if s > k { return j }
+  }
+  return -s
+}
+gpu fn bits(n: u32): u32 {
+  var h: u32 = n
+  var steps: u32 = 0
+  while h != 1 && steps < 100 {
+    h = (h & 1) == 0 ? h >> 1 : 3 * h + 1
+    steps += 1
+  }
+  return steps
+}
+gpu fn guarded(io: VecIo, k: u32): num {
+  if k >= 100 { return -1 }
+  return io.xs[k]
+}
+gpu compute(16) fn vecWork(c: ComputeIn, io: VecIo, p: VecPar) {
+  var i = c.x
+  if i >= p.n { return }
+  var x = io.xs[i]
+  var q = io.ps[i % 5]
+  var v = q.xyz * x
+  v[i % 3] = v.y + 1
+  v.z = -v.z
+  var ii: i32 = i
+  var t = (ii - 20) * 3 % 7
+  var u: u32 = x * 1000
+  var w = (u << 3) ^ (u >> 2) | countOneBits(u)
+  var r = 0.0
+  match i % 4 { 0 { r = v.x } 1 { r = math.sin(x * 9) } 2 { r = math.pow(x, 1.5) + math.min(v.y, v.z) } else { r = math.smoothstep(0.1, 0.9, x) } }
+  var nb = i + 1 < p.n && io.xs[i + 1] > 0.5 ? io.xs[i + 1] : (x < 0.3 || i % 7 == 0 ? q.w : io.xs[i / 2])
+  var e = 0.0
+  if x > 0.7 { e = bump(x, 5) } else if x > 0.3 { e = bump(x * 2, 3) + p.scale } else { e = sqrt(x) / 3 }
+  e += guarded(io, i * 2) * 3 + guarded(io, i + 1)
+  io.out[i] = r + nb + e + t + v.x * p.scale + floor(x * 7) + u / 7
+  var tt: u32 = t + 10
+  io.words[i] = w + bits(i + 1) * 65536 + tt
+  io.back[i] = vec4f(v, r)
+}
+gpu compute(16) fn vecFail(c: ComputeIn, io: VecIo) {
+  var i = c.x
+  var y = io.xs[i] > 0.5 ? io.xs[i * 3] : 0.0
+  io.out[i] = y
+}
+test "compiled gangs: a compute fn made into code for 64 invocations at once, the bits one at a time gives" {
+  var n = 16 * 9 + 0
+  var each = []
+  for lanes in [1, 64, 5, 16, 63] {  // (63: on 4 threads)
+    var io = {xs: f32s(n), ps: [], out: f32s(n), words: u32s(n), back: []}
+    for i in 0..n { io.xs[i] = math.fract(i * 0.618034) io.back.push(vec4f(0)) }
+    for i in 0..5 { io.ps.push(vec4f(i, 1 - i * 0.5, 0.25 * i, i * i)) }
+    gpuDispatch(vecWork, {workgroups: 9, groups: {VecIo: io, VecPar: {scale: 0.75, n: n - 3}}, lanes: lanes, threads: lanes == 63 ? 4 : 1})
+    each.push(io)
+  }
+  for k in 1..5 {
+    var differ = 0
+    for i in 0..n {
+      if f32Bits(each[k].out[i]) != f32Bits(each[0].out[i]) || each[k].words[i] != each[0].words[i] { differ += 1 }
+      for j in 0..4 { if f32Bits(each[k].back[i][j]) != f32Bits(each[0].back[i][j]) { differ += 1 } }
+    }
+    expect differ == 0
+  }
+  var one = err(fn() { gpuDispatch(vecFail, {workgroups: 9, groups: {VecIo: each[0]}, lanes: 1}) })
+  var gang = err(fn() { gpuDispatch(vecFail, {workgroups: 9, groups: {VecIo: each[0]}, lanes: 64}) })
+  expect one == gang && one.has("index")
+}
+
 // What may cost: wgsl(f).notes (fut check's warnings and notes, and the language server's), each {line, code, message, severity}
 type CostIo = {xs: storage<list<num>>, out: storage<list<num>>, hits: storage<list<atomic<u32>>>, big: storage<list<u64>>}
 gpu var COSTS = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5, 13.5, 14.5, 15.5, 16.5, 17.5, 18.5, 19.5, 20.5, 21.5, 22.5, 23.5, 24.5, 25.5, 26.5, 27.5, 28.5, 29.5, 30.5, 31.5]

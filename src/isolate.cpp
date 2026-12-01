@@ -255,7 +255,14 @@ THREAD void* loopSp;    // a pool thread's own context (its loop), while it runs
 [[maybe_unused]] thread_local size_t loopSize;
 [[maybe_unused]] void threadStack(char*& lo, size_t& size) {
   pthread_t t = pthread_self();
+#if __APPLE__
   size = pthread_get_stacksize_np(t), lo = (char*)pthread_get_stackaddr_np(t) - size;
+#else
+  pthread_attr_t a;
+  void* at = nullptr;
+  pthread_getattr_np(t, &a), pthread_attr_getstack(&a, &at, &size), pthread_attr_destroy(&a);
+  lo = (char*)at;
+#endif
 }
 [[maybe_unused]] thread_local void* loopTsan;
 #endif

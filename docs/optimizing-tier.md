@@ -86,7 +86,17 @@ What exists:
     below), so the index is in range of the values or of the bytes (the other's length is 0); both ways are
     inline, the bytes first where tier 1 saw them (the cache's second word). A byte store checks the value is
     true or false unless it is a constant;
+  - an index whose tier-1 site only ever took typed buffers of one type (that type in the cache's val's top byte,
+    natively): kind and type checks (`C_BUFET`), the buffer's numbers and length (`BUFBASE`, `BUFLEN`), the bounds
+    check, then the element as a number (`ELEM` sub 'd' 'f' 'i' 'u' 'b'). Stores speculate only f64s and f32s
+    (no range check to make); an f32 store isn't forwarded to a later load (it reads back rounded). Not on wasm.
+    `FUT_OPT_NOBUF`;
   - safepoints: one that may have run code (`pollEpoch`: a reload, a typed line, a patch) resumes pass 2.
+- **Vectorized loops** (`Passes::vectorize`, x86_64 with AVX2 or AVX-512): a counted loop over typed buffers or
+  lists of numbers whose body is element reads and writes at the counter, arithmetic, and ifs on compares of numbers
+  (both ways run, under masks) gets a `VLOOP` before it, which does the iterations it can a vector at a time, the
+  same bits as the scalar code, and the loop the rest
+  (`docs/x86-64.md`, `tests/opt_vec.fut`, `FUT_OPT_NOVEC`, `FUT_SIMD`).
 - **Inline slots.** An instance's slots are just after it, sized when it was made, until a field it has no room for
   moves them out of line (rt_setf), which sets `INST_OUT` in its header's typed byte. So a header check that saw it
   clear makes `SLOTS` the instance's address plus its size, not a load (`tests/opt_slots.fut`). An instance is made

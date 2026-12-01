@@ -4,7 +4,6 @@
 //   fut-run [app.patch | dir]   (none: the patch beside it, <binary>.patch, or in its .app, Contents/Resources/app.patch;
 //   dir: a chain of patches, fut --publish's, which it follows: it reloads as each comes)
 #include "fut.h"
-#include <mach-o/dyld.h>
 #include <sys/stat.h>
 
 std::string stdRoot;
@@ -13,7 +12,7 @@ std::string stdRoot;
 void tierUp(void*, u32) { fputs("fut-run: tier 2 needs the compiler\n", stderr), abort(); }
 void tierUpSampled(void*) {}  // (no sampler runs without the compiler)
 void tierDeopt(void*, uint64_t) {}  // (no optimized code runs without the compiler)
-u32* tierOSR(void*, int) { return nullptr; }
+CodeUnit* tierOSR(void*, int) { return nullptr; }
 void traceLookup(int64_t, int) {}
 void traceImpure() {}
 void traceCalled(int) {}
@@ -27,8 +26,8 @@ void traceEnd() {}
 int main(int argc, char** argv) {
   if (argc > 2 || (argc == 2 && argv[1][0] == '-')) return fputs("usage: fut-run [app.patch | dir]\n", stderr), 2;
   std::string file = argc == 2 ? argv[1] : "";
-  if (char exe[4096]; file.empty() && realpath(_dyld_get_image_name(0), exe)) {
-    std::string self = exe, dir = self.substr(0, self.rfind('/') + 1);
+  if (std::string self = exePath(); file.empty() && !self.empty()) {
+    std::string dir = self.substr(0, self.rfind('/') + 1);
     struct stat st;
     for (std::string f : {self + ".patch", dir + "../Resources/app.patch"})
       if (!stat(f.c_str(), &st)) { file = f; break; }

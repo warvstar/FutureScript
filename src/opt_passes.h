@@ -23,6 +23,7 @@ struct Passes {
   explicit Passes(ir::Func& fn) : f(fn) {}
   bool carryEnds = false;  // the lowering carries a list's end through a loop that pushes onto it (pushEnds())
   bool numSlots = false;
+  int vectorLanes = 0;  // the lowering runs VLOOP this many numbers at a time (0: no vectorize())
   bool quietPolls = false;  // nothing but the code itself sets the poll bits (wasm's one thread: pollsOut())  // the lowering reads a slot that is checked to be a number into a d-register (types())
 
   // ---- 0. speculation's clean-up: a checked value replaces its operand wherever the check dominates; operations
@@ -203,7 +204,7 @@ struct Passes {
     switch (i.op) {
       case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::NUMOF: case ir::GETSLOT:
       case ir::SLOTS: case ir::ADDI: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::GLOAD: case ir::NOT: case ir::JMP: case ir::LISTBASE: case ir::LISTLEN:
-      case ir::ELEM: return true;
+      case ir::ELEM: case ir::BUFBASE: case ir::BUFLEN: return true;
       case ir::BIN: return i.flags == 3;
       case ir::BRANCH: return (i.sub != ir::C_CMP || i.flags == 3) && i.sub != ir::C_POLL && i.sub != ir::C_ENTRY && i.sub != ir::C_EPOCH;
       default: return false;
@@ -331,8 +332,11 @@ struct Passes {
         Ins g = f.ins[f.blocks[b].code.back()];
         // (a check: its false way resumes the generic copy; a branch with two ways of its own stays)
         if (g.op != ir::BRANCH || f.blocks[b].succ[1] < 0 || !f.blocks[f.blocks[b].succ[1]].generic) continue;
-        bool holds = g.sub == ir::C_KIND || g.sub == ir::C_NEBITS || g.sub == ir::C_ISNUM || ((g.sub == ir::C_HDR || g.sub == ir::C_NOTXN) && !L.runs);
-        if (!holds || !invariant(L, g.a, none) || !invariant(L, g.b, none) || !everyIteration(L, b)) continue;
+        bool holds = g.sub == ir::C_KIND || g.sub == ir::C_BUFET || g.sub == ir::C_NEBITS || g.sub == ir::C_ISNUM || ((g.sub == ir::C_HDR || g.sub == ir::C_NOTXN) && !L.runs);
+        // (a check of a value's kind, or that no transaction is open, made on some iterations only: made before the
+        // loop all the same; tier 1 saw it hold, else it wouldn't be speculated on)
+        bool some = g.sub == ir::C_KIND || g.sub == ir::C_BUFET || g.sub == ir::C_NOTXN;
+        if (!holds || !invariant(L, g.a, none) || !invariant(L, g.b, none) || !(some || everyIteration(L, b))) continue;
         if (!done.insert(factOf(g)).second) continue;
         int n = f.newBlock(true, true);
         f.blocks[n].cold = f.blocks[n].generic = false, f.cur = n, f.line = g.line;
@@ -424,7 +428,7 @@ struct Passes {
           int u = code[idx];
           Ins& i = f.ins[u];
           // (a list's: a load from a list, which can't fault, so out of a block not run every time round too)
-          bool ok = f.fwd[u] < 0 && invariant(L, i.a, moved) && (every || i.op == ir::LISTBASE || i.op == ir::LISTLEN);
+          bool ok = f.fwd[u] < 0 && invariant(L, i.a, moved) && (every || i.op == ir::LISTBASE || i.op == ir::LISTLEN || i.op == ir::BUFBASE || i.op == ir::BUFLEN);
           if (ok) switch (i.op) {
             case ir::SLOTS: ok = headerOf(R(i.a)) >= 0; break;
             case ir::NUMOF: ok = (i.flags & 1) || at.conds.count(Key{ir::C_ISNUM, R(i.a), 0}); break;  // (1: proven)
@@ -436,6 +440,8 @@ struct Passes {
             }
             case ir::LISTBASE: case ir::LISTLEN: ok = !L.kills && (at.conds.count(Key{ir::C_KIND, R(i.a), (int64_t)K::List}) ||
                                                       at.conds.count(Key{ir::C_KIND | 1 << 8, R(i.a), (int64_t)K::List})); break;  // (factOf)
+            case ir::BUFBASE: case ir::BUFLEN: ok = !L.kills && (at.conds.count(Key{ir::C_KIND, R(i.a), (int64_t)K::Buf}) ||
+                                                      at.conds.count(Key{ir::C_KIND | 1 << 8, R(i.a), (int64_t)K::Buf})); break;
             default: ok = false;
           }
           if (!ok) { idx++; continue; }
@@ -580,7 +586,7 @@ struct Passes {
           for (int u : f.blocks[L.T].code)
             if (f.ins[u].op == ir::PHI && ie < (int)f.ins[u].args.size()) f.ins[u].args.push_back(f.ins[u].args[ie]);
         };
-        auto lenOf = [&](int v) { return f.ins[v].op == ir::LISTLEN && !(f.ins[v].sub & 4); };
+        auto lenOf = [&](int v) { return (f.ins[v].op == ir::LISTLEN || f.ins[v].op == ir::BUFLEN) && !(f.ins[v].sub & 4); };
         // the start, step and bounds as raw integers, made (and checked whole, where not known) between P and the head
         std::vector<int> made;
         for (int v : {init, step}) made.push_back(v);
@@ -657,10 +663,10 @@ struct Passes {
             Ins& i = f.ins[u];
             if (i.op != ir::BRANCH || i.sub != ir::C_INBOUNDS || !(i.flags & 1) || R(i.a) != rp) continue;
             int lr = R(i.b);
-            if (!invariant(L, lr, none) || !dominates(hs0, i.block) || f.ins[lr].op != ir::LISTLEN) continue;
+            if (!invariant(L, lr, none) || !dominates(hs0, i.block) || (f.ins[lr].op != ir::LISTLEN && f.ins[lr].op != ir::BUFLEN)) continue;
             // (under another compare of the counter, as `if i < len(xs)`: the bound may well pass the length)
             if (std::any_of(cmps.begin(), cmps.end(), [&](int c) { return c != ht && dominates(f.ins[c].block, i.block); })) continue;
-            if (f.ins[lr].sub & 3) {  // (one way's length: the entry knows neither, so checks both's sum, one of them 0)
+            if (f.ins[lr].op == ir::LISTLEN && (f.ins[lr].sub & 3)) {  // (one way's length: the entry knows neither, so checks both's sum, one of them 0)
               Ins t = f.ins[lr];
               t.sub = 4;
               auto it = std::find_if(lens.begin(), lens.end(), [&](int x) { return f.ins[x].sub == 4 && R(f.ins[x].a) == R(t.a); });
@@ -864,6 +870,310 @@ struct Passes {
     }
     return any;
   }
+  // Loops over f64s, several iterations at once: a loop whose counter is a raw integer going up by 1 while below a
+  // bound it doesn't change (intIndices), with its bounds checks gone to its entry, whose body is one way through of
+  // element reads and writes at the counter, arithmetic (+ - * /, negation, sqrt) on them and on numbers from before
+  // it, and its safepoint, gets a VLOOP before it: the iterations it can, a vector at a time (each lane's arithmetic
+  // the scalar code's, so the same bits), from where the loop starts; the loop then starts where VLOOP stopped. VLOOP
+  // stops at a safepoint's request (the loop's own then runs), and does nothing when a buffer written overlaps
+  // another (lower_x64.h). Values made in the body may not be used past it (a sum: its adds' order is its bits).
+  bool vectorize() {
+    reach();
+    // a jump alone into each loop's head, for VLOOP (intIndices' checks at a loop's entry go straight into its head)
+    for (size_t e = 0, nb = f.blocks.size(); e < nb; e++) {
+      if (!reachable[e] || f.blocks[e].code.empty()) continue;
+      Ins& t = f.ins[f.blocks[e].code.back()];
+      if (t.op != ir::BRANCH || t.sub != ir::C_ENTRY) continue;
+      int prev = (int)e, cur = f.blocks[e].succ[0];
+      for (int steps = 0; cur >= 0 && steps < 64; steps++) {
+        bool back = false;
+        for (int p : f.blocks[cur].preds) back |= p != prev && reachable[p] && dominates(cur, p);
+        if (back) break;
+        prev = cur, cur = f.blocks[cur].succ[0];
+      }
+      if (cur < 0 || prev == (int)e || f.ins[f.blocks[prev].code.back()].op == ir::JMP) continue;
+      int n = f.newBlock(true, true);
+      f.blocks[n].cold = f.blocks[n].generic = false;
+      f.make({.op = ir::JMP}, n);
+      f.blocks[n].succ[0] = cur, f.blocks[n].preds = {prev}, f.blocks[prev].succ[0] = n;
+      for (int& p : f.blocks[cur].preds) if (p == prev) p = n;
+    }
+    reach(), prune();  // (phi arguments from edges folded away)
+    types();
+    bool any = false;
+    size_t nb0 = f.blocks.size();
+    std::vector<char> none(f.ins.size(), 0);
+    for (size_t e = 0; e < nb0; e++) {
+      Loop L;
+      if (!loopAt((int)e, L) || L.latches.size() != 1) continue;
+      auto& hc = f.blocks[L.H].code;
+      Ins& t = f.ins[hc.back()];
+      if (t.op != ir::BRANCH || t.sub != ir::C_ICMP) continue;
+      int body = f.blocks[L.H].succ[0], out = f.blocks[L.H].succ[1];
+      if (body < 0 || out < 0 || !L.in[body] || L.in[out]) continue;
+      int p = -1, nphi = 0, nlive = 0;
+      for (int u : hc) if (f.fwd[u] < 0) nlive++, f.ins[u].op == ir::PHI ? (void)(p = u, nphi++) : (void)0;
+      if (nphi != 1 || nlive != 2) continue;
+      int bound = t.k == O_LT && R(t.a) == p ? R(t.b) : t.k == O_GT && R(t.b) == p ? R(t.a) : -1;
+      if (bound < 0 || !invariant(L, bound, none)) continue;
+      auto& preds = f.blocks[L.H].preds;
+      int ip = int(std::find(preds.begin(), preds.end(), L.P) - preds.begin()), il = 1 - ip;
+      Ins& ph = f.ins[p];
+      if (preds.size() != 2 || ph.args.size() != 2) continue;
+      int step = R(ph.args[il]);
+      if (f.ins[step].op != ir::IADD || R(f.ins[step].a) != p || !isConst(R(f.ins[step].b)) || f.ins[R(f.ins[step].b)].k != 1) continue;
+      // the body: the blocks from the head's true way to the latch, by the ways a vector of iterations may take: no
+      // way round but the latch's, no way out but where a check fails (the safepoint's, an epoch's, a number's: the
+      // loop's own iterations take those). Ways that part (a compare of numbers) and meet again: each lane goes both
+      // ways, under the mask of the way it really takes (a store there keeps the other lanes' numbers), and a phi
+      // where they meet takes each lane's from its way. A list's way when its numbers are not bytes (List::bits null:
+      // VLOOP checks it first) is the only one taken.
+      auto ways = [&](int b) -> std::vector<int> {
+        const Ins& t = f.ins[f.blocks[b].code.back()];
+        int s0 = f.blocks[b].succ[0], s1 = f.blocks[b].succ[1];
+        if (t.op == ir::JMP) return {s0};
+        if (t.op != ir::BRANCH) return {};
+        switch (t.sub) {
+          case ir::C_POLL: case ir::C_EPOCH: case ir::C_ISNUM: return {s0};
+          case ir::C_CMP: return t.flags == 3 && t.k >= O_EQ && t.k <= O_GE ? std::vector<int>{s0, s1} : std::vector<int>{};
+          case ir::C_TRUTHY: return {s0, s1};
+          case ir::C_NONZERO: {
+            int a = R(t.a);
+            if (f.ins[a].op != ir::LISTBASE || f.ins[a].sub != 1 || !invariant(L, a, none)) return {};
+            return {t.flags & 1 ? s0 : s1};  // (flags 1: true when zero)
+          }
+          default: return {};
+        }
+      };
+      std::vector<char> inR(f.blocks.size(), 0);
+      std::vector<int> order, stack{body};
+      bool ok = true;
+      inR[body] = 1;
+      while (!stack.empty() && ok) {
+        int b = stack.back();
+        stack.pop_back();
+        ok = order.size() + stack.size() < 256;
+        order.push_back(b);
+        auto w = ways(b);
+        if (w.empty()) ok = false;
+        for (int s : w)
+          if (s < 0 || !L.in[s]) ok = false;
+          else if (s != L.H && !inR[s]) inR[s] = 1, stack.push_back(s);
+      }
+      if (!ok) continue;
+      // the ways taken into each block (from blocks of the body; others are never taken by a vector of iterations)
+      std::vector<std::vector<int>> from(f.blocks.size());
+      for (int b : order)
+        for (int s : ways(b))
+          if (s != L.H && std::find(from[s].begin(), from[s].end(), b) == from[s].end()) from[s].push_back(b);
+      {  // each block after its predecessors
+        std::vector<int> need(f.blocks.size(), 0), ready{body}, sorted;
+        for (int b : order) need[b] = b == body ? 0 : (int)from[b].size();
+        if (!from[body].empty()) continue;
+        while (!ready.empty()) {
+          int b = ready.back();
+          ready.pop_back();
+          sorted.push_back(b);
+          for (int s : ways(b))
+            if (s != L.H && --need[s] == 0) ready.push_back(s);
+        }
+        if (sorted.size() != order.size()) continue;
+        order = sorted;
+      }
+      // run each iteration: every way from the body's start to the latch goes through it
+      auto always = [&](int x) {
+        if (x == body) return true;
+        std::vector<char> seen(f.blocks.size(), 0);
+        std::vector<int> st{body};
+        seen[body] = 1;
+        while (!st.empty()) {
+          int b = st.back();
+          st.pop_back();
+          if (b == L.latches[0]) return false;
+          for (int s : ways(b))
+            if (s != L.H && s != x && !seen[s]) seen[s] = 1, st.push_back(s);
+        }
+        return true;
+      };
+      ir::VLoop vl;
+      std::vector<int> bases, invs;
+      std::vector<char> inBody(f.ins.size(), 0), mask, numv;  // mask: the node is a mask (each lane all ones or all
+                                                              // zeros); numv: a number's (not a list's value unchecked)
+      std::vector<int> zeros, nums;  // lists' bits, which VLOOP checks are null; values from before the loop it checks
+                                     // are numbers
+      std::map<int, int> loaded;  // base -> its element's node, since the last store
+      std::map<int, int> node;  // value -> its node
+      using VN = ir::VNode;
+      auto add = [&](VN n, bool m = false, bool num = true) { vl.nodes.push_back(n), mask.push_back(m), numv.push_back(!m && num); return (int)vl.nodes.size() - 1; };
+      auto baseOf = [&](int v) { v = R(v); auto at = std::find(bases.begin(), bases.end(), v); if (at != bases.end()) return int(at - bases.begin()); bases.push_back(v); return (int)bases.size() - 1; };
+      auto operand = [&](int v, bool m = false) -> int {
+        v = R(v);
+        if (auto it = node.find(v); it != node.end()) return mask[it->second] == m ? it->second : (ok = false, -1);
+        if (inBody[v] || m) return ok = false, -1;
+        VN n;
+        if (isConst(v)) {
+          if (ty[v] != ir::NUM && f.ins[v].ty != ir::NUM) return ok = false, -1;
+          n = {.op = VN::CONST, .k = v ? f.ins[v].k : 0};
+        } else {
+          if (ty[v] != ir::NUM || !invariant(L, v, none)) return ok = false, -1;
+          int k = int(std::find(invs.begin(), invs.end(), v) - invs.begin());
+          if (k == (int)invs.size()) invs.push_back(v);
+          n = {.op = VN::INV, .k = k};
+        }
+        return node[v] = add(n);
+      };
+      auto num = [&](int v) { int n = operand(v); return n >= 0 && !numv[n] ? (ok = false, -1) : n; };
+      int ones = -1;  // all lanes (a mask's not: ~m & ones)
+      auto both = [&](int op, int x, int y) {  // masks: -1 is every lane
+        if (op == VN::AND && x < 0) return y;
+        if (op == VN::AND && y < 0) return x;
+        if (op == VN::OR && (x < 0 || y < 0)) return -1;
+        if (op == VN::ANDN && y < 0) {
+          if (ones < 0) ones = add({.op = VN::CONST, .k = -1});
+          y = ones;
+        }
+        return add({.op = (VN::Op)op, .a = x, .b = y}, true);
+      };
+      std::vector<int> bmask(f.blocks.size(), -1);
+      std::map<std::pair<int, int>, int> emask;  // (from, to) -> the lanes that go that way
+      auto em = [&](int q, int b) { auto it = emask.find({q, b}); return it == emask.end() ? (ok = false, -1) : it->second; };
+      int stores = 0;
+      for (int b : order) {
+        if (!always(b)) {
+          int m = -2;
+          for (int q : from[b]) m = m == -2 ? em(q, b) : both(VN::OR, m, em(q, b));
+          if (m == -2) ok = false;
+          bmask[b] = m;
+        }
+        int next[2] = {-1, -1}, cond = -1;
+        for (int u : f.blocks[b].code) {
+          if (f.fwd[u] >= 0) continue;
+          Ins& i = f.ins[u];
+          if (i.op == ir::CONST) continue;  // (made where used)
+          inBody[u] = 1;
+          if (i.op == ir::JMP) next[0] = f.blocks[b].succ[0];
+          else if (i.op == ir::BRANCH && i.sub == ir::C_POLL) {
+            next[0] = f.blocks[b].succ[0];
+            if (f.blocks[b].succ[1] >= 0 && L.in[f.blocks[b].succ[1]]) ok = false;
+          } else if (i.op == ir::BRANCH && i.sub == ir::C_EPOCH) {
+            next[0] = f.blocks[b].succ[0];
+            if (!(i.flags & 1)) vl.epochs.push_back(i.k);
+          } else if (i.op == ir::BRANCH && i.sub == ir::C_CMP && i.flags == 3 && i.k >= O_EQ && i.k <= O_GE) {
+            cond = add({.op = VN::CMP, .sub = (uint8_t)i.k, .a = num(i.a), .b = num(i.b)}, true);
+            next[0] = f.blocks[b].succ[0], next[1] = f.blocks[b].succ[1];
+          } else if (i.op == ir::BRANCH && i.sub == ir::C_TRUTHY) {
+            cond = operand(i.a, true);
+            next[0] = f.blocks[b].succ[0], next[1] = f.blocks[b].succ[1];
+          } else if (i.op == ir::BRANCH && i.sub == ir::C_ISNUM && !inBody[R(i.a)] && !node.count(R(i.a)) && invariant(L, R(i.a), none)) {
+            if (std::find(nums.begin(), nums.end(), R(i.a)) == nums.end()) nums.push_back(R(i.a));  // (checked first)
+            next[0] = f.blocks[b].succ[0];
+          } else if (i.op == ir::BRANCH && i.sub == ir::C_ISNUM) {  // (before any store: VLOOP stops before the vector)
+            int n = operand(i.a);
+            if (stores || n < 0) ok = false;
+            else add({.op = VN::CHECK, .a = n}, false, false), numv[n] = 1, next[0] = f.blocks[b].succ[0];
+          } else if (i.op == ir::BRANCH && i.sub == ir::C_NONZERO) {
+            next[0] = ways(b)[0];
+            if (std::find(zeros.begin(), zeros.end(), R(i.a)) == zeros.end()) zeros.push_back(R(i.a));
+          } else if (u == step) continue;
+          else if (i.op == ir::NUMOF && std::find(nums.begin(), nums.end(), R(i.a)) != nums.end()) {
+            int v = R(i.a), k = int(std::find(invs.begin(), invs.end(), v) - invs.begin());
+            if (k == (int)invs.size()) invs.push_back(v);
+            node[u] = node.count(v) ? node[v] : (node[v] = add({.op = VN::INV, .k = k}));
+          } else if (i.op == ir::NUMOF) {
+            auto it = node.find(R(i.a));
+            if (it == node.end() || !numv[it->second]) ok = false;
+            else node[u] = it->second;
+          }
+          else if (i.op == ir::BIN && i.flags == 3 && i.sub >= O_EQ && i.sub <= O_GE)
+            node[u] = add({.op = VN::CMP, .sub = i.sub, .a = num(i.a), .b = num(i.b)}, true);
+          else if (i.op == ir::PHI) {
+            auto& ps = f.blocks[b].preds;
+            if (ps.size() != i.args.size()) { ok = false; break; }
+            int v = -2;  // (a number if each way's is)
+            for (size_t k = ps.size(); k-- > 0;) {
+              if (std::find(from[b].begin(), from[b].end(), ps[k]) == from[b].end()) continue;
+              int x = operand(i.args[k]), m = em(ps[k], b);
+              if (!ok) break;
+              v = v == -2 || m < 0 ? x : add({.op = VN::SEL, .a = m, .b = x, .c = v}, false, numv[x] && numv[v]);
+            }
+            if (v < 0) ok = false;
+            else node[u] = v;
+          } else if (i.op == ir::ELEM) {  // a buffer's numbers, or a list's values (numbers once a check says so)
+            if (!strchr("dfiub", i.sub) || !(i.flags & 1) || R(i.b) != p || !invariant(L, i.a, none)) ok = false;  // (strchr: sub 0 too)
+            else if (int k = baseOf(i.a); loaded.count(k)) node[u] = loaded[k];  // (read again: the same, no store between)
+            else node[u] = loaded[k] = add({.op = VN::LOAD, .sub = i.sub, .k = k}, false, i.sub != 0);
+          } else if (i.op == ir::SETELEM) {  // (a number in a list's values: no write barrier; f32s: not under a mask)
+            if (!strchr("df", i.sub) || (i.sub == 'f' && bmask[b] >= 0) || !(i.flags & 1) || R(i.b) != p || !invariant(L, i.a, none)) ok = false;
+            else add({.op = VN::STORE, .sub = i.sub, .a = num(i.args[0]), .c = bmask[b], .k = baseOf(i.a)}), stores++, loaded.clear();  // (another base may be the same one)
+          } else if (i.op == ir::FBIN && i.sub <= O_DIV) node[u] = add({.op = VN::BIN, .sub = i.sub, .a = num(i.a), .b = num(i.b)});
+          else if (i.op == ir::FNEG) node[u] = add({.op = VN::NEG, .a = num(i.a)});
+          else if (i.op == ir::FSQRT) node[u] = add({.op = VN::SQRT, .a = num(i.a)});
+          else ok = false;
+          if (!ok) break;
+        }
+        if (!ok) break;
+        if (next[0] < 0 || (cond >= 0 && (next[1] < 0 || next[1] == next[0]))) { ok = false; break; }
+        if (next[0] == L.H || next[1] == L.H) {
+          if (!(ok = b == L.latches[0] && cond < 0)) break;
+          continue;
+        }
+        for (int w = 0; w < 2 && next[w] >= 0; w++)
+          if (!inR[next[w]]) ok = false;
+          else emask[{b, next[w]}] = cond < 0 ? bmask[b] : w == 0 ? both(VN::AND, bmask[b], cond) : both(VN::ANDN, cond, bmask[b]);
+        if (!ok) break;
+      }
+      if (!ok || !stores) continue;
+      // nothing past the body uses what it makes (but the counter's step); a way out of it (a check failing) is the
+      // loop's own iterations', after VLOOP
+      for (size_t b = 0; b < f.blocks.size() && ok; b++)
+        for (int u : f.blocks[b].code) {
+          if (!reachable[b] || f.fwd[u] >= 0 || inBody[u] || dominates(body, (int)b)) continue;
+          auto bad = [&](int a) { a = R(a); if (a >= 0 && inBody[a] && a != step) ok = false; };
+          Ins& i = f.ins[u];
+          if (i.a >= 0) bad(i.a);
+          if (i.b >= 0) bad(i.b);
+          for (size_t k = 0; k < i.args.size(); k++)  // (a phi's: at the end of that predecessor)
+            if (i.op != ir::PHI || k >= f.blocks[b].preds.size() || !dominates(body, f.blocks[b].preds[k])) bad(i.args[k]);
+        }
+      if (!ok) continue;
+      {  // only what the stores need
+        size_t n = vl.nodes.size();
+        std::vector<char> need(n, 0);
+        for (size_t j = n; j-- > 0;) {
+          const VN& d = vl.nodes[j];
+          if (!need[j] && d.op != VN::STORE && d.op != VN::CHECK) continue;
+          need[j] = 1;
+          for (int o : {d.a, d.b, d.c}) if (o >= 0) need[o] = 1;
+        }
+        std::vector<int> to(n, -1);
+        std::vector<VN> kept;
+        for (size_t j = 0; j < n; j++)
+          if (need[j]) {
+            VN d = vl.nodes[j];
+            for (int* o : {&d.a, &d.b, &d.c}) if (*o >= 0) *o = to[*o];
+            to[j] = (int)kept.size(), kept.push_back(d);
+          }
+        vl.nodes = std::move(kept);
+      }
+      if (bases.size() > 4 || invs.size() > 8 || vl.nodes.size() > 64) continue;
+      vl.nbase = (int)bases.size(), vl.nzero = (int)zeros.size(), vl.nnum = (int)nums.size();
+      // VLOOP at the end of P; the loop starts where it stops
+      std::vector<int> args{R(ph.args[ip]), bound};
+      for (int b : bases) args.push_back(b);
+      for (int v : invs) args.push_back(v);
+      for (int v : zeros) args.push_back(v);
+      for (int v : nums) args.push_back(v);
+      int vlp = f.make({.op = ir::VLOOP, .ty = ir::ANY, .k = (int64_t)f.vloops.size(), .args = args}, L.P);
+      auto& pc = f.blocks[L.P].code;
+      std::swap(pc[pc.size() - 1], pc[pc.size() - 2]);  // (before P's jump)
+      f.vloops.push_back(std::move(vl));
+      ph.args[ip] = vlp;
+      any = true;
+      if (::verbose) fprintf(stderr, "[fut] opt: the loop at line %d vectorized\n", t.line);
+    }
+    if (any) reach();
+    return any;
+  }
   // A branch on a phi, alone in its block (an element read's two ways meeting, then a test of it): each way that
   // jumps there tests its own value instead, and goes straight on. A test of a byte read (true or false) for truth
   // is then a test of the byte (ELEM flags 2: the byte itself).
@@ -982,7 +1292,7 @@ struct Passes {
         case ir::UNDEF: case ir::CONST: case ir::PARAM: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::NOT:
         case ir::ADDI: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::GLOAD: case ir::GSTORE: case ir::NUMOF: case ir::VMLOAD:
         case ir::SLOTS: case ir::GETSLOT: case ir::SETSLOT: case ir::LISTBASE: case ir::LISTLEN: case ir::LISTEND: case ir::ELEM:
-        case ir::SETELEM: case ir::TSTORE: case ir::TLOAD: case ir::JMP: case ir::RET: return false;
+        case ir::SETELEM: case ir::BUFBASE: case ir::BUFLEN: case ir::TSTORE: case ir::TLOAD: case ir::JMP: case ir::RET: return false;
         case ir::BIN: return i.flags != 3;
         case ir::BRANCH: return i.sub == ir::C_CMP && i.flags != 3;
         default: return true;
@@ -1152,13 +1462,14 @@ struct Passes {
     switch (i.sub) {
       case ir::C_HDR: return {i.sub, R(i.a), f.ins[R(i.b)].k};
       case ir::C_NEBITS: case ir::C_KIND: return {i.sub | (i.flags & 1) << 8, R(i.a), i.k};  // (flags 1 a fact of its own)
+      case ir::C_BUFET: return {i.sub, R(i.a), i.k};
       case ir::C_NOTXN: return {i.sub, -1, 0};
       case ir::C_ISNUM: case ir::C_BOOL: return {i.sub, R(i.a), 0};
       case ir::C_INBOUNDS: return {i.sub, R(i.a), R(i.b)};
       default: return {-1, 0, 0};
     }
   }
-  static bool lasting(int cond) { cond &= 255; return cond == ir::C_NEBITS || cond == ir::C_KIND || cond == ir::C_INBOUNDS || cond == ir::C_ISNUM || cond == ir::C_BOOL; }
+  static bool lasting(int cond) { cond &= 255; return cond == ir::C_NEBITS || cond == ir::C_KIND || cond == ir::C_BUFET || cond == ir::C_INBOUNDS || cond == ir::C_ISNUM || cond == ir::C_BOOL; }
   // Runs block b's code over s; with apply, also drops what s already knows. Returns whether anything changed.
   std::vector<char> mentioned;  // values some fact has named (in this run of available()): only they need forgetting
   void mention(int v) { if (v >= 0 && v < (int)mentioned.size()) mentioned[v] = 1; }
@@ -1171,9 +1482,9 @@ struct Passes {
         std::erase_if(s.conds.v, [&](const Key& c) { return std::get<1>(c) == u || (std::get<0>(c) == ir::C_INBOUNDS && std::get<2>(c) == u); });
         std::erase_if(s.vals.v, [&](auto& e) { auto& [op, a, k] = e.first; return a == u || e.second == u || (op == ir::ELEM && k == u); });
       }
-      int64_t k = i.op == ir::GETSLOT ? i.k : i.op == ir::ELEM ? R(i.b) : i.op == ir::LISTBASE || i.op == ir::LISTLEN ? i.sub : 0;
+      int64_t k = i.op == ir::GETSLOT ? i.k : i.op == ir::ELEM ? R(i.b) : i.op == ir::LISTBASE || i.op == ir::LISTLEN || i.op == ir::BUFLEN ? i.sub : 0;
       switch (i.op) {
-        case ir::SLOTS: case ir::GETSLOT: case ir::LISTBASE: case ir::LISTLEN: case ir::ELEM: {
+        case ir::SLOTS: case ir::GETSLOT: case ir::LISTBASE: case ir::LISTLEN: case ir::ELEM: case ir::BUFBASE: case ir::BUFLEN: {
           Key key{i.op, R(i.a), k};
           if (auto it = s.vals.find(key); it != s.vals.end()) {
             if (apply) f.fwd[u] = it->second, changed = true;
@@ -1185,9 +1496,11 @@ struct Passes {
           int64_t at = i.op == ir::SETSLOT ? i.k : R(i.b);
           std::erase_if(s.vals.v, [&](auto& e) { return std::get<0>(e.first) == load && (load == ir::ELEM || std::get<2>(e.first) == at); });
           int v = R(i.op == ir::SETSLOT ? i.b : i.args[0]);
+          if (i.op == ir::SETELEM && i.sub > 1 && i.sub != 'd') continue;  // (an f32 reads back rounded)
           s.vals[{load, R(i.a), at}] = v, mention(R(i.a)), mention(v), mention(load == ir::ELEM ? (int)at : -1);
           continue;
         }
+        case ir::VLOOP: std::erase_if(s.vals.v, [](auto& e) { return std::get<0>(e.first) == ir::ELEM; }); continue;  // (its stores)
         default: break;
       }
       if (i.op == ir::BRANCH && apply) {
@@ -1317,7 +1630,8 @@ struct Passes {
     }
     for (size_t v = 0; v < f.ins.size(); v++) {
       Ins& i = f.ins[v];
-      if (i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::PHI || i.op == ir::NUMOF || i.op == ir::FOFI || (i.op == ir::LISTLEN && !(i.sub & 4))) ty[v] = ir::NUM;
+      if (i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::PHI || i.op == ir::NUMOF || i.op == ir::FOFI || (i.op == ir::LISTLEN && !(i.sub & 4)) ||
+          (i.op == ir::BUFLEN && !(i.sub & 4)) || (i.op == ir::ELEM && i.sub > 1)) ty[v] = ir::NUM;
       else if (i.op == ir::CONST || i.op == ir::OSRLOAD) ty[v] = i.ty;
       else if (i.op == ir::GETSLOT && slotNum.count((int)v)) ty[v] = ir::NUM;
       else if (i.op == ir::PARAM) ty[v] = std::find(f.guard.begin(), f.guard.end(), (u32)i.k) != f.guard.end() ? ir::NUM : ir::ANY;
@@ -1378,6 +1692,7 @@ struct Passes {
     reach(), prune();  // (edges from code speculation left unreachable, and the phis they kept)
     if (quietPolls && !::optSwitch("FUT_OPT_NOPOLLSOUT")) pollsOut();
     if (!::optSwitch("FUT_OPT_NOINTS")) intIndices();
+    if (vectorLanes && !::optSwitch("FUT_OPT_NOVEC")) vectorize();
     if (!::optSwitch("FUT_OPT_NOTHREAD")) threadBranches();
     if (!::optSwitch("FUT_OPT_NOFILL")) fillLoops();
     if (!::optSwitch("FUT_OPT_NOQUIET")) quietEpochs();

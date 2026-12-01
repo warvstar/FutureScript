@@ -8,7 +8,6 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-#include <mach-o/dyld.h>
 #include <fcntl.h>
 #include <spawn.h>
 #include <filesystem>
@@ -20,12 +19,8 @@ int lspCommand();
 // The standard library: $FUT_STD, else std/ beside the directory holding this binary (build/fut -> std/).
 static void findStd() {
   if (const char* e = getenv("FUT_STD"); e && *e) return void(stdRoot = canonicalPath(e));
-  char b[4096];
-  uint32_t n = sizeof b;
-  if (_NSGetExecutablePath(b, &n)) return;
-  char real[PATH_MAX];
-  if (!realpath(b, real)) return;
-  std::string d = real;
+  std::string d = exePath();
+  if (d.empty()) return;
   d = d.substr(0, d.rfind('/'));
   d = d.substr(0, d.rfind('/')) + "/std";
   struct stat st;
@@ -78,7 +73,7 @@ static int finish(int st, std::string* to = nullptr) {
 }
 static int start(Compiled& c) {  // run the top level, then main() (rerun when a reload changes it)
   int st = run(c.chunk);
-  jitRetire((u32*)c.chunk), inMain = true;
+  jitRetire((CodeUnit*)c.chunk), inMain = true;
   for (Global* m; !st && (m = fnNamed(S_main)) && (st = run(m->stub)) == 2; st = 0) fputs("[fut] main() changed: restarting it\n", stderr);
   inMain = false;
   return finish(st);
@@ -124,7 +119,7 @@ static int startIsolates(Compiled& c, int n) {  // the program: its top level, t
   std::vector<void*> code{c.chunk};
   if (Global* m = fnNamed(S_main)) code.push_back(m->stub);
   auto jobs = inIsolates(n, code);
-  jitRetire((u32*)c.chunk);
+  jitRetire((CodeUnit*)c.chunk);
   fwrite(jobs[0].out.data(), 1, jobs[0].out.size(), stdout), fflush(stdout);
   if (jobs[0].st) fprintf(stderr, "runtime error: %s", jobs[0].err.c_str());
   if (std::string d = differs(jobs); !d.empty()) return fprintf(stderr, "[fut] %s\n", d.c_str()), 1;
@@ -145,7 +140,7 @@ static Compiled compileStopped(const std::string& name, const std::string* text)
 static void eval(bool more) {  // compile and run replBuf, unless it is unfinished and `more` may follow
   try {
     Compiled c = compileStopped("<repl>", &replBuf);  // (then run with the others going again: it may wait on them)
-    run(c.chunk), jitRetire((u32*)c.chunk);
+    run(c.chunk), jitRetire((CodeUnit*)c.chunk);
   } catch (CompileError& e) {
     if (e.atEnd && more) return;
     fprintf(stderr, "%s\n", e.what());
@@ -185,7 +180,7 @@ static void hotReload() {
   if (!st && hook) st = run(hook);
   std::string failed;
   if (!st && stopped) failed = isolatesParts(c.chunk, hook);
-  jitRetire((u32*)c.chunk);
+  jitRetire((CodeUnit*)c.chunk);
   if (st || !failed.empty()) {
     if (!failed.empty()) fprintf(stderr, "[fut] reload failed in %s\n", failed.c_str());
     rollbackReload(c.newVars);  // aborts the transaction, reverts the code, says how it went
@@ -201,7 +196,7 @@ static long long stamp() {
   long long s = 0;
   for (auto& f : watched) {
     struct stat st;
-    if (!stat(f.c_str(), &st)) s = s * 31 + st.st_mtimespec.tv_sec * 1000000000LL + st.st_mtimespec.tv_nsec;
+    if (!stat(f.c_str(), &st)) s = s * 31 + statModified(st).tv_sec * 1000000000LL + statModified(st).tv_nsec;
   }
   return pthread_mutex_unlock(&watchMu), s;
 }
@@ -265,8 +260,7 @@ struct NativeTestCommand {
   std::string which, seed;
   char* args[12]{};
   NativeTestCommand(int index, int fd) : which(std::to_string(index) + ":" + std::to_string(fd)), seed(std::to_string(isolateSeed)) {
-    uint32_t n = sizeof exe;
-    if (_NSGetExecutablePath(exe, &n)) exe[0] = 0;
+    snprintf(exe, sizeof exe, "%s", exePath().c_str());
     size_t i = 0;
     args[i++] = exe, args[i++] = (char*)"test";
     if (index >= 0) args[i++] = (char*)"--test-child", args[i++] = which.data();
@@ -439,7 +433,7 @@ static int runTests(const TestRun& o) {
       if (std::string why = differs(jobs); !why.empty()) testFinish(t, true, why);
       else testRecord(jobs[0].status, jobs[0].report);
     }
-    jitRetire((u32*)c.chunk);
+    jitRetire((CodeUnit*)c.chunk);
     return std::max(testsEnd(), reportInterfaces(checkInterfaces(c), o.json, path) ? 1 : 0);
   }
   std::string err;
@@ -458,7 +452,7 @@ static int runTests(const TestRun& o) {
       if (const Package* p = packageAt(d))
         for (auto& m : p->mods) fresh |= m.kind == "c";
   runProcesses(c.tests, settings.jobs, o, fresh, hasTestLibraries ? c.chunk : nullptr);
-  jitRetire((u32*)c.chunk);
+  jitRetire((CodeUnit*)c.chunk);
   errSink = nullptr;
   return api(testsEnd());
 }
@@ -547,16 +541,14 @@ static int dumpAsm() {  // assemble the emitted words with clang and disassemble
   if (!c.chunk) return 1;
   FILE* f = fopen((tmp + ".s").c_str(), "w");
   fputs(listing.c_str(), f), fclose(f);
-  std::string cmd = "clang -c -arch arm64 " + tmp + ".s -o " + tmp + ".o && otool -tV " + tmp + ".o | tail -n +2; rm -f " + tmp + ".s " + tmp + ".o";
+  std::string cmd = disassembleCmd(tmp) + "; rm -f " + tmp + ".s " + tmp + ".o";
   return system(cmd.c_str()) ? 1 : 0;
 }
 
 // fut worker ...: Cloudflare Worker bundles, made by web/worker.mjs (Node) next to this binary's build/ directory
 static int workerCommand(int argc, char** argv) {
-  char exe[4096], real[4096];
-  uint32_t n = sizeof exe;
-  if (_NSGetExecutablePath(exe, &n) || !realpath(exe, real)) return fputs("fut worker: cannot find the fut binary\n", stderr), 2;
-  std::string script = real;
+  std::string script = exePath();
+  if (script.empty()) return fputs("fut worker: cannot find the fut binary\n", stderr), 2;
   for (int up = 0; up < 2; up++) script = script.substr(0, script.rfind('/'));  // build/fut -> the repository
   script += "/web/worker.mjs";
   std::vector<char*> av{(char*)"node", script.data()};
@@ -589,14 +581,13 @@ static void onCrash() {
 // once the files change: a chain starts from a program that compiled.
 static int publish(const std::string& dir, char** argv) {
   namespace fs = std::filesystem;
-  char self[PATH_MAX], exe[4096];
-  uint32_t n = sizeof exe;
-  if (_NSGetExecutablePath(exe, &n) || !realpath(exe, self)) return fputs("fut --publish: where is this binary?\n", stderr), 1;
+  std::string self = exePath();
+  if (self.empty()) return fputs("fut --publish: where is this binary?\n", stderr), 1;
   patchLayout(), rtInit(), patchBegin();
   watched = {path};
   auto changed = [] { for (long long t = stamp(); stamp() == t;) usleep(100000); usleep(30000); };
   Compiled c = load(false);
-  if (!c.chunk) return fputs("[fut] waiting for changes...\n", stderr), changed(), execv(self, argv), perror("fut: execv"), 1;
+  if (!c.chunk) return fputs("[fut] waiting for changes...\n", stderr), changed(), execv(self.c_str(), argv), perror("fut: execv"), 1;
   std::error_code ec;
   fs::create_directories(dir, ec);
   for (auto& e : fs::directory_iterator(dir, ec)) if (e.path().extension() == ".patch") fs::remove(e.path(), ec);
@@ -634,9 +625,8 @@ static int bundleCommand(int argc, char** argv) {
     else path = a;
   }
   if (path.empty()) return fputs("usage: fut bundle [-o App.app] file.fut\n", stderr), 2;
-  char self[PATH_MAX], exe[4096];
-  uint32_t n = sizeof exe;
-  if (_NSGetExecutablePath(exe, &n) || !realpath(exe, self)) return fputs("fut bundle: where is this binary?\n", stderr), 1;
+  std::string self = exePath();
+  if (self.empty()) return fputs("fut bundle: where is this binary?\n", stderr), 1;
   fs::path me = self, runner = me.parent_path() / ("fut-run" + me.filename().string().substr(3));  // (fut-debug: fut-run-debug)
   if (!fs::exists(runner)) return fprintf(stderr, "fut bundle: no %s (python3 build.py builds it)\n", runner.c_str()), 1;
   std::string name = fs::path(path).stem().string();

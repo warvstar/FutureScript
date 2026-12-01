@@ -12,8 +12,12 @@
 // No tier 2: a hot function's counter holds its Tier's address (malloc's), and nothing compiles in the patch's run.
 #include "fut.h"
 #include <dlfcn.h>
+#if __APPLE__
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#else
+#include <link.h>
+#endif
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -32,17 +36,34 @@ void jitFixedAt(void* at);
 void jitPatchState(StateIO& io);
 
 static constexpr uintptr_t FIXED_JIT = 0x300000000000, FIXED_HEAP = 0x310000000000, FIXED_EXT = 0x320000000000;
-static const mach_header_64* binary() { return (const mach_header_64*)_dyld_get_image_header(0); }
+static const void* binary() {  // where the binary is loaded (dladdr's dli_fbase for its own code)
+  static const void* base = [] { Dl_info d; return dladdr((void*)&patchLayout, &d) ? d.dli_fbase : nullptr; }();
+  return base;
+}
 static uintptr_t binLo, binHi;  // the binary's segments, where they are in this run
+#if __APPLE__
 static void binaryRange() {
   if (binHi) return;
   intptr_t slide = _dyld_get_image_vmaddr_slide(0);
   binLo = UINTPTR_MAX;
-  auto* lc = (const load_command*)(binary() + 1);
-  for (u32 i = 0; i < binary()->ncmds; i++, lc = (const load_command*)((const char*)lc + lc->cmdsize))
+  auto* h = (const mach_header_64*)binary();
+  auto* lc = (const load_command*)(h + 1);
+  for (u32 i = 0; i < h->ncmds; i++, lc = (const load_command*)((const char*)lc + lc->cmdsize))
     if (auto* sg = (const segment_command_64*)lc; lc->cmd == LC_SEGMENT_64 && sg->vmsize && strcmp(sg->segname, "__PAGEZERO"))
       binLo = std::min<uintptr_t>(binLo, sg->vmaddr + slide), binHi = std::max<uintptr_t>(binHi, sg->vmaddr + slide + sg->vmsize);
 }
+#else
+static void binaryRange() {  // its PT_LOAD segments (the first object dl_iterate_phdr reports is the program)
+  if (binHi) return;
+  binLo = UINTPTR_MAX;
+  dl_iterate_phdr([](dl_phdr_info* info, size_t, void*) {
+    for (int i = 0; i < info->dlpi_phnum; i++)
+      if (const auto& ph = info->dlpi_phdr[i]; ph.p_type == PT_LOAD && ph.p_memsz)
+        binLo = std::min<uintptr_t>(binLo, info->dlpi_addr + ph.p_vaddr), binHi = std::max<uintptr_t>(binHi, info->dlpi_addr + ph.p_vaddr + ph.p_memsz);
+    return 1;
+  }, nullptr);
+}
+#endif
 static bool inBinary(uintptr_t a) { return binaryRange(), a - binLo < binHi - binLo; }
 
 constexpr uint64_t NATIVE = uint64_t(1) << 62;  // (no address in an area has it)
@@ -64,14 +85,28 @@ uintptr_t bitsIn(uint64_t a) {
 static bool linkedLibrary(const std::string& path) {
   static std::set<std::string> linked;
   if (linked.empty()) {
-    auto* lc = (const load_command*)(binary() + 1);
-    for (u32 i = 0; i < binary()->ncmds; i++, lc = (const load_command*)((const char*)lc + lc->cmdsize))
+#if __APPLE__
+    auto* h = (const mach_header_64*)binary();
+    auto* lc = (const load_command*)(h + 1);
+    for (u32 i = 0; i < h->ncmds; i++, lc = (const load_command*)((const char*)lc + lc->cmdsize))
       if (lc->cmd == LC_LOAD_DYLIB || lc->cmd == LC_LOAD_WEAK_DYLIB) {
         std::string n = (const char*)lc + ((const dylib_command*)lc)->dylib.name.offset;
         linked.insert(n.substr(n.rfind('/') + 1));
       }
+#else
+    const char* strtab = nullptr;  // the program's DT_NEEDED entries
+    for (const ElfW(Dyn)* d = _DYNAMIC; d->d_tag != DT_NULL; d++)
+      if (d->d_tag == DT_STRTAB) strtab = (const char*)d->d_un.d_ptr;
+    for (const ElfW(Dyn)* d = _DYNAMIC; strtab && d->d_tag != DT_NULL; d++)
+      if (d->d_tag == DT_NEEDED) linked.insert(strtab + d->d_un.d_val);
+#endif
   }
-  return path.starts_with("/usr/lib/") || path.starts_with("/System/") || linked.count(path.substr(path.rfind('/') + 1));
+#if __APPLE__
+  bool system = path.starts_with("/usr/lib/") || path.starts_with("/System/");
+#else
+  bool system = path.starts_with("/lib/") || path.starts_with("/lib64/") || path.starts_with("/usr/lib/") || path.starts_with("/usr/lib64/");
+#endif
+  return system || linked.count(path.substr(path.rfind('/') + 1));
 }
 // An extern's C function (name: the extern's, which a module's extern has after its module's: gpu/gpu.fg_error): "library\nname" (library "": looked up by name), else "" (none: a
 // stub, or the runtime's own, which is in the image)
@@ -89,14 +124,14 @@ std::vector<std::string> patchLibraries() {  // the libraries a patch's externs 
 void* externAt(const std::string& where) {
   size_t nl = where.find('\n');
   std::string lib = where.substr(0, nl), name = where.substr(nl + 1);
-  void* h = lib.empty() ? RTLD_DEFAULT : nullptr;
-  if (char exe[4096]; !h && realpath(_dyld_get_image_name(0), exe)) {  // the app's own: beside the binary, first
+  void* h = nullptr;  // (glibc's RTLD_DEFAULT is null: whether one was found is !lib.empty() && h)
+  if (std::string exe = lib.empty() ? "" : exePath(); !exe.empty()) {  // the app's own: beside the binary, first
     std::string beside = exe;
     beside = beside.substr(0, beside.rfind('/') + 1) + lib.substr(lib.rfind('/') + 1);
     if (!access(beside.c_str(), R_OK)) h = dlopen(beside.c_str(), RTLD_LAZY);
   }
-  if (!h) h = dlopen(lib.c_str(), RTLD_LAZY);
-  void* fn = h ? dlsym(h, name.c_str()) : nullptr;
+  if (!lib.empty() && !h) h = dlopen(lib.c_str(), RTLD_LAZY);
+  void* fn = lib.empty() ? dlsym(RTLD_DEFAULT, name.c_str()) : h ? dlsym(h, name.c_str()) : nullptr;
   if (!fn) stateFail("no C function " + name + " in " + (lib.empty() ? "this binary" : lib + " or a library of that name beside this binary"));
   return fn;
 }
@@ -161,9 +196,8 @@ static void chainPoll() {  // pollHook
   if (vm->txn) return void(txnPollLater = true);
   if (!__atomic_exchange_n(&chainNews, 0, __ATOMIC_ACQUIRE)) return;
   if (chainNow() != chainId) {
-    char exe[4096];
     fflush(stdout), fputs("[fut] the publisher started a new chain: starting again\n", stderr);
-    if (realpath(_dyld_get_image_name(0), exe)) execv(exe, chainArgv);
+    if (std::string exe = exePath(); !exe.empty()) execv(exe.c_str(), chainArgv);
     perror("fut: execv"), exit(1);
   }
   for (std::string b; readFile(chainPatch(nextSeq), b);) {
@@ -179,7 +213,7 @@ static void chainPoll() {  // pollHook
     if (!st && hook) st = runCode(hook);
     std::string failed;
     if (!st && stopped) failed = isolatesParts(c.chunk, hook);
-    jitRetire((u32*)c.chunk);
+    jitRetire((CodeUnit*)c.chunk);
     if (st || !failed.empty()) {
       if (!failed.empty()) fprintf(stderr, "[fut] reload failed in %s\n", failed.c_str());
       txnAbort(), fputs("[fut] reload failed: its data is as it was, and its code stays\n", stderr);
@@ -217,7 +251,7 @@ int patchRun(const std::string& file, char** argv) {
     pthread_detach(th);
   }
   int r = c.chunk ? runCode(c.chunk) : 1;
-  if (c.chunk) jitRetire((u32*)c.chunk);
+  if (c.chunk) jitRetire((CodeUnit*)c.chunk);
   inMain = true;
   for (Global* m; !r && (m = fnNamed(S_main)) && (r = runCode(m->stub)) == 2; r = 0) fputs("[fut] main() changed: restarting it\n", stderr);
   inMain = false;

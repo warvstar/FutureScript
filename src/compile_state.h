@@ -15,12 +15,12 @@ inline uint64_t fnv(const char* a, const char* b) {
   return h;
 }
 // A function's source and where it is installed, so it can be compiled again once it is hot.
-struct Tier { std::string name, text, file; int line = 0, cls = -1, sym = -1; bool init = false; u32 *stub = nullptr, *body = nullptr, *fast = nullptr; Fn* fn = nullptr; bool failed = false; int samples = 0;
+struct Tier { std::string name, text, file; int line = 0, cls = -1, sym = -1; bool init = false; CodeUnit *stub = nullptr, *body = nullptr, *fast = nullptr; Fn* fn = nullptr; bool failed = false; int samples = 0;
              std::vector<FieldSite> fieldSites, callSites; std::vector<int> indexSites; bool specStores = false;  // specStores: opt code assumes stores' caches (reload retires it)
              // on-stack replacement: tier 1's back-edge safepoints and loops (Fun::pollSites, loopSigs), its frame's
              // callee-saved pairs, and each loop's OSR code (nullptr: it failed to compile)
              std::vector<std::pair<u32, int>> pollSites; std::vector<uint64_t> loopSigs; int pairs = 0, fpairs = 0;
-             std::vector<std::pair<int, u32*>> osr;
+             std::vector<std::pair<int, CodeUnit*>> osr;
              std::vector<LambdaSite> lambdas;  // (Fun::lambdaSites, positions from text's start)
              // a lambda's own (key: its map key; text from its parameters): its captures, as locals of a stand-in
              // for the function it was made in, with what tier 1 knew of them (declared types; a captured self's class)
@@ -33,9 +33,9 @@ struct Tier { std::string name, text, file; int line = 0, cls = -1, sym = -1; bo
              // next compile speculates nothing at; recompiles so far; the arguments it was compiled for
              std::map<int, int> fails; std::set<int> noSpec; int recompiles = 0; u32 spec = 0; };
 bool optTierUp(Tier& t, u32 numArgs);  // opt.cpp: the optimizing tier (unless FUT_OPT=0; wasm: optWasm)
-u32* optOSR(Tier& t, int loop);        // opt.cpp: t optimized, entered at loop `loop` from a tier-1 frame (or nullptr)
+CodeUnit* optOSR(Tier& t, int loop);        // opt.cpp: t optimized, entered at loop `loop` from a tier-1 frame (or nullptr)
 extern std::unordered_map<std::string, Tier> tiers;  // by owner; nodes are stable, so tier-1 code embeds their address
-struct Pend { u32* stub; Fn* fn; int arity; Code k; std::string owner; bool lambda; Tier tier; uint64_t env = 0; };  // body to install + stub to repoint
+struct Pend { CodeUnit* stub; Fn* fn; int arity; Code k; std::string owner; bool lambda; Tier tier; uint64_t env = 0; };  // body to install + stub to repoint
 struct At { const char* p; int line; std::string file; const char* src; };  // a place in the source, for errors found later
 struct Member { int sym; bool over; At at; };                                // a method as written (for the override check)
 struct ClassDef {
@@ -91,7 +91,7 @@ struct Sig { int opt = 0; bool rest = false; std::vector<uint64_t> types; std::s
 using EffOps = std::unordered_map<int, std::vector<std::pair<int, int>>>;
 extern EffOps effectOps;
 extern std::unordered_map<std::string, Sig> sigs;
-struct Rec { uint64_t text, env; int line, arity; u32* body; std::vector<u32*> lambdas; bool repl; };  // what is installed now
+struct Rec { uint64_t text, env; int line, arity; CodeUnit* body; std::vector<CodeUnit*> lambdas; bool repl; };  // what is installed now
 extern std::unordered_map<std::string, Rec> recs;
 extern std::unordered_map<int, uint64_t> varText;  // top-level var -> hash of its declaration's source
 extern std::map<std::pair<int, int>, Fn*> methodFns;  // (class sym, method sym): one Fn per method, kept across reloads
@@ -100,7 +100,7 @@ extern std::map<std::pair<int, int>, Fn*> methodFns;  // (class sym, method sym)
 // declares all its names that way, and other files reach its `pub` ones as alias.name. In a file imported plainly,
 // `pub` names are global. The program's own file has no prefix: its names are global.
 inline std::string base(const std::string& path) { return path.substr(path.rfind('/') + 1); }
-extern std::unordered_map<std::string, u32*> invBodies;  // each class's hidden invariant method, installed
+extern std::unordered_map<std::string, CodeUnit*> invBodies;  // each class's hidden invariant method, installed
 extern std::vector<std::string> modulesPending;
 struct Namespaces {
   std::unordered_map<std::string, std::string> nsOf;  // imported file -> unique prefix

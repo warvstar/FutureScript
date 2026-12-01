@@ -16,7 +16,6 @@
 #include "fut.h"
 #include <curl/curl.h>
 #include <fcntl.h>
-#include <mach-o/dyld.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -203,33 +202,36 @@ Cmd cmdOf(V v, const char* fn) {
 // reach it (so another process's pipe can't stay open in it), and signals fut ignores are the default again in it.
 // 0, or posix_spawn's error (why says what failed).
 int launch(const Cmd& c, pid_t& pid, int& out, int& err, std::string& why, bool searchPath) {  // on any thread
-  std::string in = "/dev/null", tmp;
+  // stdin: an open file the child is handed (never a path it opens: no race with removing it)
+  int in = -1;
   if (c.hasInput) {
     char t[] = "/tmp/fut-exec-XXXXXX";
     int fd = mkstemp(t);
     if (fd < 0) return why = "could not write the input", -1;
-    bool ok = write(fd, c.input.data(), c.input.size()) == (ssize_t)c.input.size();
-    close(fd), in = tmp = t;
-    if (!ok) return unlink(t), why = "could not write the input", -1;
-  }
+    unlink(t);
+    bool ok = write(fd, c.input.data(), c.input.size()) == (ssize_t)c.input.size() && lseek(fd, 0, SEEK_SET) == 0;
+    if (!ok) return close(fd), why = "could not write the input", -1;
+    in = fd;
+  } else if ((in = open("/dev/null", O_RDONLY)) < 0) return why = "no /dev/null", -1;
+  fcntl(in, F_SETFD, FD_CLOEXEC);
   int po[2], pe[2];
-  if (pipe(po)) {
-    if (!tmp.empty()) unlink(tmp.c_str());
-    return why = "no pipe", -1;
-  }
-  if (pipe(pe)) {
-    if (!tmp.empty()) unlink(tmp.c_str());
-    return close(po[0]), close(po[1]), why = "no pipe", -1;
-  }
+  if (pipe(po)) return close(in), why = "no pipe", -1;
+  if (pipe(pe)) return close(in), close(po[0]), close(po[1]), why = "no pipe", -1;
   for (int fd : {po[0], pe[0]}) fcntl(fd, F_SETFD, FD_CLOEXEC);
   posix_spawn_file_actions_t fa;
   posix_spawn_file_actions_init(&fa);
-  posix_spawn_file_actions_addopen(&fa, 0, in.c_str(), O_RDONLY, 0);
+  posix_spawn_file_actions_adddup2(&fa, in, 0);
   posix_spawn_file_actions_adddup2(&fa, po[1], 1), posix_spawn_file_actions_adddup2(&fa, pe[1], 2);
-  if (!c.cwd.empty()) posix_spawn_file_actions_addchdir(&fa, c.cwd.c_str());
   posix_spawnattr_t at;
   posix_spawnattr_init(&at);
+#if __APPLE__  // only the descriptors given above reach the child
+  if (!c.cwd.empty()) posix_spawn_file_actions_addchdir(&fa, c.cwd.c_str());
   short flags = POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_CLOEXEC_DEFAULT;
+#else
+  if (!c.cwd.empty()) posix_spawn_file_actions_addchdir_np(&fa, c.cwd.c_str());
+  posix_spawn_file_actions_addclosefrom_np(&fa, 3);
+  short flags = POSIX_SPAWN_SETSIGDEF;
+#endif
   if (c.group) flags |= POSIX_SPAWN_SETPGROUP, posix_spawnattr_setpgroup(&at, 0);
   sigset_t def;
   sigemptyset(&def), sigaddset(&def, SIGPIPE), sigaddset(&def, SIGINT), sigaddset(&def, SIGTERM), sigaddset(&def, SIGHUP);
@@ -242,8 +244,7 @@ int launch(const Cmd& c, pid_t& pid, int& out, int& err, std::string& why, bool 
   auto spawn = searchPath ? posix_spawnp : posix_spawn;
   int rc = spawn(&pid, av[0], &fa, &at, av.data(), c.hasEnv ? ev.data() : environ);
   posix_spawn_file_actions_destroy(&fa), posix_spawnattr_destroy(&at);
-  close(po[1]), close(pe[1]);
-  if (!tmp.empty()) unlink(tmp.c_str());  // (the child has it open, or never will)
+  close(in), close(po[1]), close(pe[1]);
   if (rc) return close(po[0]), close(pe[0]), why = "could not start '" + c.argv[0] + "': " + strerror(rc), rc;
   return out = po[0], err = pe[0], 0;
 }
@@ -613,7 +614,7 @@ V n_fileInfo(V path) {  // {kind: "file" | "dir" | "other", size, modified} (lin
   (void)keep;
   mapPut(m, "kind", str(S_ISREG(st.st_mode) ? "file" : S_ISDIR(st.st_mode) ? "dir" : "other"));
   mapPut(m, "size", box((double)st.st_size));
-  mapPut(m, "modified", box((double)st.st_mtimespec.tv_sec + st.st_mtimespec.tv_nsec / 1e9));
+  mapPut(m, "modified", box((double)statModified(st).tv_sec + statModified(st).tv_nsec / 1e9));
   return box(m);
 }
 V n_realPath(V path) {  // absolute, with . .. and links resolved; nil if it doesn't exist
@@ -686,9 +687,8 @@ BgJob* lineJob() { return new LineJob; }
 }  // namespace
 
 bool runProcess(const std::vector<std::string>& args, const std::string& file, const std::string* source, double timeout, ProcResult& r) {
-  char exe[4096];
-  u32 n = sizeof exe;
-  if (_NSGetExecutablePath(exe, &n)) return false;
+  std::string exe = exePath();
+  if (exe.empty()) return false;
   std::string path = file, tmp;
   if (source) {
     char t[] = "/tmp/fut-run-XXXXXX.fut";

@@ -203,7 +203,7 @@ void globalsState(StateIO& io) {  // globals (and the value of each that holds i
   for (u32 i = 0; i < n; i++) {
     Global& g = globals[i];
     io.raw(g.slot), io.raw(g.cell), io.raw(g.kind), io.bits(g.stub), io.raw(g.o), io.raw(g.inited), io.raw(g.type), io.raw(g.typeSite);
-    if (io.loading && g.stub) g.stub = (u32*)codeIn((uintptr_t)g.stub);
+    if (io.loading && g.stub) g.stub = (CodeUnit*)codeIn((uintptr_t)g.stub);
     bool bound = g.slot >= 0 && g.o && vm->globals[g.slot] == box(g.o);  // a fn's, extern's or class's (globalObj)
     io.raw(bound);
     if (bound && io.loading) vm->globals[g.slot] = box(g.o);
@@ -1063,9 +1063,9 @@ std::vector<std::pair<void*, int>> externFns() {  // each extern fn's C function
   for (size_t i = 0; i < extUsed; i++) r.push_back({extArena[i].fn, extArena[i].sym});
   return r;
 }
-u32* ffiThunk(void* fn, const std::string& sig, char ret, int sym, const std::string& stub) {
-  static std::unordered_map<std::string, u32*> made;  // one per function and signature, kept across reloads
-  u32*& t = made[sig + ret + symName(sym) + std::to_string((uintptr_t)fn) + stub];
+CodeUnit* ffiThunk(void* fn, const std::string& sig, char ret, int sym, const std::string& stub) {
+  static std::unordered_map<std::string, CodeUnit*> made;  // one per function and signature, kept across reloads
+  CodeUnit*& t = made[sig + ret + symName(sym) + std::to_string((uintptr_t)fn) + stub];
   if (t) return t;
   // From a static arena: the thunk's code holds e's address, which may depend only on what was compiled (tools/wasm-reloc)
   Ext* e = extUsed < NEXT ? &extArena[extUsed++] : new Ext;

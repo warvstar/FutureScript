@@ -6,6 +6,8 @@
 #include "gen_ir.h"
 #elif __wasm__
 #include "gen_wasm.h"
+#elif __x86_64__
+#include "gen_x64.h"
 #else
 #include "gen_a64.h"
 #endif
@@ -126,7 +128,7 @@ Namespaces installedNames;
 Sources installed, replaced;
 const Sources* overlay;
 std::unordered_map<int, uint64_t> varText;
-std::unordered_map<std::string, u32*> invBodies;
+std::unordered_map<std::string, CodeUnit*> invBodies;
 #endif
 
 struct Compiler : Gen, Namespaces {
@@ -156,7 +158,7 @@ struct Compiler : Gen, Namespaces {
   decltype(::varText) varText;
   decltype(::methodFns) newMethods;
   decltype(tiers) newTiers;
-  std::vector<u32*> newStubs;
+  std::vector<CodeUnit*> newStubs;
   bool published = false;
   std::string* testMissing = nullptr;
   std::unordered_map<const char*, const char*> invalidDecls;  // declaration start -> failed prescan token
@@ -181,9 +183,9 @@ struct Compiler : Gen, Namespaces {
     return true;
   }
 
-  u32* parserStub() {
-    if (editorCheck || !reports.empty()) return (u32*)(uintptr_t)1;  // code generation uses its address as an operand
-    u32* stub = newStub();
+  CodeUnit* parserStub() {
+    if (editorCheck || !reports.empty()) return (CodeUnit*)(uintptr_t)1;  // code generation uses its address as an operand
+    CodeUnit* stub = newStub();
     newStubs.push_back(stub);
     return stub;
   }
@@ -1290,7 +1292,7 @@ struct Compiler : Gen, Namespaces {
     if (!c || stepsOn) return false;
     auto method = [&](uint64_t code) -> Tier* {
       for (auto& [q, u] : tiers)
-        if (u.stub == (u32*)code && u.cls >= 0) return inlinable(u) ? &u : nullptr;
+        if (u.stub == (CodeUnit*)code && u.cls >= 0) return inlinable(u) ? &u : nullptr;
       return nullptr;
     };
     Tier* t = method(c->val);
@@ -1677,7 +1679,7 @@ struct Compiler : Gen, Namespaces {
     Fn* fn = make<Fn>();
     consts.push_back(box(fn));
     fn->code = parserStub(), fn->name = sym >= 0 ? sym : intern((parVar >= 0 ? "parallel@" : "fn@") + std::to_string(t.line));
-    fn->arity = function(f, -1, false, symName(fn->name), (u32*)fn->code, fn);
+    fn->arity = function(f, -1, false, symName(fn->name), (CodeUnit*)fn->code, fn);
     parWrites = std::move(f.parWrites);
     if (!lx.end) F->lambdaSites.push_back({fn, f.caps, parWrites, lx, prev, cur, (ptrdiff_t)lx.p, (ptrdiff_t)prev.p, (ptrdiff_t)cur.p, (ptrdiff_t)prevEnd, (ptrdiff_t)t.p});  // (lx.end: inside a string)
     int base = F->depth, n = (int)f.caps.size();
@@ -3016,7 +3018,7 @@ struct Compiler : Gen, Namespaces {
       "@syntax fut has no default arguments; mark the parameter optional (fn f(a, b?: num)) and write b ?? 1 where it is used";
   int lastOpt = 0;  // the function just compiled: how many of its last parameters are optional | a ...rest one << 8
   // Compile `(params) { body }` and queue it to be installed behind `stub`. Returns the arity.
-  int function(Fun& f, int cls, bool init, const std::string& nm, u32* stub, Fn* fn) {
+  int function(Fun& f, int cls, bool init, const std::string& nm, CodeUnit* stub, Fn* fn) {
     f.cls = cls, f.init = init, f.k.name = nm, f.k.file = file;
     Tok nameTok = prev;  // for errors about the whole function
     const SpecFn* spec = nullptr;  // its contract
@@ -3127,7 +3129,7 @@ struct Compiler : Gen, Namespaces {
     }
     for (int i = 0; i < arity; i++) param(i, homes[i]);
     if (traceOn && !editorCheck && !f.test && !(f.lambda && owner.empty())) traceTouch(traceMark(f.lambda ? owner : nm));  // fut test: it ran
-    for (int i = first; i < arity && i < 8; i++)
+    for (int i = first; i < arity && i < ARG_REGS; i++)
       if (f.spec >> (i - first) & 1) f.guard.push_back(i), prove(homes[i]);
     for (size_t i = 0; i < ptys.size(); i++) {  // tier 2: a number parameter its entry guard proved needs no check
       auto& [s, ty] = ptys[i];
@@ -3158,6 +3160,9 @@ struct Compiler : Gen, Namespaces {
       pend.back().tier.callSites = std::move(f.callSites);
       Tier& nt = pend.back().tier;
       nt.pollSites = std::move(f.pollSites), nt.loopSigs = std::move(f.loopSigs), nt.pairs = (f.maxreg + 1) / 2, nt.fpairs = (f.maxfreg + 1) / 2;
+#if __x86_64__
+      nt.pairs = f.maxreg;  // (x86_64 saves its homes one at a time: OSR's stub restores exactly those)
+#endif
       for (LambdaSite s : f.lambdaSites) {  // (pointers into this source to offsets into the text)
         auto off = [&](ptrdiff_t p) { return p - (ptrdiff_t)sp.start; };
         s.lxAt = off(s.lxAt), s.prevAt = off(s.prevAt), s.curAt = off(s.curAt), s.prevEndAt = off(s.prevEndAt), s.startAt = off(s.startAt);
@@ -3347,7 +3352,7 @@ struct Compiler : Gen, Namespaces {
       int b = slot(), w = slot();
       ldl(0, f.selfHome), st(0, b), ldl(0, who), st(0, w), callWindow(b, 1, inv, true), F->depth = b;
     }
-    pend.push_back({(u32*)fn->code, fn, 2, finish(), q, true, {}, envFor(file)});
+    pend.push_back({(CodeUnit*)fn->code, fn, 2, finish(), q, true, {}, envFor(file)});
     F = outer;
   }
   bool unchanged(const std::string& q) {  // incremental reload: skip a body whose text and environment match
@@ -3452,7 +3457,7 @@ struct Compiler : Gen, Namespaces {
         std::string q = symName(cd.sym) + "." + symName(m);
         if (unchanged(q)) return;
         Fun fun;
-        owner = q, function(fun, cd.sym, m == S_init, q, (u32*)f->code, f);
+        owner = q, function(fun, cd.sym, m == S_init, q, (CodeUnit*)f->code, f);
       });
     }
     if (auto it = classSpecs.find(cd.sym); it != classSpecs.end() && !it->second.invariants.empty()) invariantMethod(cd, it->second);
@@ -3640,7 +3645,7 @@ struct Compiler : Gen, Namespaces {
     f.test = true;
     size_t np = pend.size();
     auto* missing = std::exchange(testMissing, &tc.pending);
-    u32* stub = parserStub();
+    CodeUnit* stub = parserStub();
     function(f, -1, false, "test \"" + nm + "\"", stub, nullptr);
     if (tc.pending.empty()) tc.code = stub;
     else pend.resize(np), rewind(after);
@@ -4078,14 +4083,14 @@ struct Compiler : Gen, Namespaces {
   int gpuStage = 0;                                  // and its stage (compile.h's GpuStage)
   bool gpuBody = false;                              // compiling a gpu fn: v.x = e makes v a new vector; its result's checks are wgsl.cpp's ([gpu])
   // A gpu fn runs on the CPU as the GPU runs it, in f32 (gpu_eval.cpp): its code begins `return gpu@callN(its symbol,
-  // its N parameters)` (up to 7; past that gpu@call(its symbol, [its parameters])), and its body, compiled after that
+  // its N parameters)` (up to ARG_REGS - 1: 7, or 5 on x86_64; past that gpu@call(its symbol, [its parameters])), and its body, compiled after that
   // for its checks, never runs.
   std::deque<std::string> gpuCalls;
   void gpuCall(const std::string& nm, const std::vector<std::pair<int, Ty>>& ptys) {
     std::string args;
     for (auto& [s, ty] : ptys) args += (args.empty() ? "" : ", ") + symName(s);
     std::string sym = std::to_string(intern(nm)), sep = args.empty() ? "" : ", ";
-    const std::string& src = gpuCalls.emplace_back(ptys.size() <= 7 ? "return gpu@call" + std::to_string(ptys.size()) + "(" + sym + sep + args + ")\n"
+    const std::string& src = gpuCalls.emplace_back((int)ptys.size() < ARG_REGS ? "return gpu@call" + std::to_string(ptys.size()) + "(" + sym + sep + args + ")\n"
                                                                      : "return gpu@call(" + sym + ", [" + args + "])\n");
     Lexer outer = lx;
     Tok c = cur, p = prev;
@@ -5000,8 +5005,8 @@ struct Compiler : Gen, Namespaces {
     if (f.self >= 0 && !f.retNum) return false;
     Code& k = pend[0].k;
     bool guarded = !f.guard.empty();
-    size_t last = k.c.size() - 1;
-    u32* body = jitInstall(k);
+    size_t last = k.c.size() - STUB_UNITS;  // (where a guarded body's deopt branch starts)
+    CodeUnit* body = jitInstall(k);
 #if FUT_OPT_TU
     if (osrLoop >= 0) return osrCode = body, jitCollect(), true;  // (entered only by OSR: tierUpSampled)
 #endif
@@ -5056,16 +5061,16 @@ struct Compiler : Gen, Namespaces {
     for (auto [s, a] : fnDefs) {
       Global& g = global(s);
       if (!g.o || g.o->kind != K::Fn || shapeOf((Fn*)g.o) == a) continue;
-      u32* fresh = newStub();
+      CodeUnit* fresh = newStub();
       patchStub(g.stub, staleThunk(s));
       remap[g.stub] = fresh, g.stub = fresh;
     }
     auto fix = [&](Code& k) { for (auto& [i, t] : k.rel) if (auto it = remap.find(t); it != remap.end()) t = it->second; };
-    std::unordered_map<std::string, std::vector<u32*>> lambdas;
+    std::unordered_map<std::string, std::vector<CodeUnit*>> lambdas;
     for (auto& p : pend) {
-      if (auto it = remap.find(p.stub); it != remap.end()) p.stub = (u32*)it->second;
+      if (auto it = remap.find(p.stub); it != remap.end()) p.stub = (CodeUnit*)it->second;
       fix(p.k);
-      u32* body = jitInstall(p.k);
+      CodeUnit* body = jitInstall(p.k);
       patchStub(p.stub, body);
       if (p.tier.lam) {  // a lambda's tier (its key is this compile's own)
         Tier& t = tiers[p.tier.key];
@@ -5078,7 +5083,7 @@ struct Compiler : Gen, Namespaces {
       }
       if (p.fn) setShape(p.fn, p.arity);
       if (p.lambda && p.owner.ends_with(".inv@")) {  // a class's invariants, compiled every time: the old body goes
-        u32*& old = invBodies[p.owner];
+        CodeUnit*& old = invBodies[p.owner];
         if (old) jitRetire(old);
         old = body;
         continue;
@@ -5103,7 +5108,7 @@ struct Compiler : Gen, Namespaces {
     for (auto& [q, d] : shifts) {
       Rec& r = recs[q];
       r.line += d, jitShiftLines(r.body, d);
-      for (u32* b : r.lambdas) jitShiftLines(b, d);
+      for (CodeUnit* b : r.lambdas) jitShiftLines(b, d);
     }
     if (!echo) {  // in a file (not the REPL), definitions that disappeared from the source are dropped (not ones typed in)
       std::sort(present.begin(), present.end());
@@ -5224,7 +5229,7 @@ void tierUp(void* p, u32 numArgs) {
     asmListing = nullptr;
     std::string tmp = "/tmp/fut-tier-" + std::to_string((uintptr_t)&listing);
     if (FILE* f = fopen((tmp + ".s").c_str(), "w")) fputs(listing.c_str(), f), fclose(f);
-    std::string cmd = "clang -c -arch arm64 " + tmp + ".s -o " + tmp + ".o && otool -tV " + tmp + ".o | tail -n +2 >&2; rm -f " + tmp + ".s " + tmp + ".o";
+    std::string cmd = disassembleCmd(tmp) + " >&2; rm -f " + tmp + ".s " + tmp + ".o";
     if (system(cmd.c_str())) {}
     return;
   }
@@ -5251,7 +5256,7 @@ void tierUp(void* p, u32 numArgs) {
 #if __wasm__
 // OSR on wasm: a tier-1 frame of tier p, going round loop `loop` (Loop::ord) after p tiered up, asks for the code
 // to carry on in (gen_wasm.h loopCount): it, or nullptr (no optimized code, or it didn't compile for that loop)
-u32* tierOSR(void* p, int loop) {
+CodeUnit* tierOSR(void* p, int loop) {
   Locked code(codeMu);
   if (!osrWasm || !optWasm || !tierKnown(p)) return nullptr;
   Tier& t = *(Tier*)p;
@@ -5283,7 +5288,7 @@ static void startSampler() {
 }
 void tierUpSampled(void* ra) {
   Locked code(codeMu);
-  u32* start = codeStartOf(ra);
+  CodeUnit* start = codeStartOf(ra);
   if (!start) return;
   Tier* hit = nullptr;
   for (auto& [owner, t] : tiers)
@@ -5295,7 +5300,7 @@ void tierUpSampled(void* ra) {
   static bool osrOn = (!optEnv || strcmp(optEnv, "0") != 0) && !getenv("FUT_NO_OSR");
   if (!osrOn || hit->failed || !hit->fast) return;
   int loop = -1;
-  for (auto [at, l] : hit->pollSites) if (start + at == (u32*)ra) loop = l;
+  for (auto [at, l] : hit->pollSites) if (start + at == (CodeUnit*)ra) loop = l;
   if (loop < 0) return;
   auto it = std::find_if(hit->osr.begin(), hit->osr.end(), [&](auto& o) { return o.first == loop; });
   if (it == hit->osr.end()) {
@@ -5332,7 +5337,7 @@ static bool compileInput(CompileJob& j, std::string& err, bool& atEnd) {
     out = c.run(path, source.code().c_str());
   }, &j, &err, &atEnd);
   if (!j.c.published) {
-    for (u32* stub : j.c.newStubs) discardStub(stub);
+    for (CodeUnit* stub : j.c.newStubs) discardStub(stub);
     if (j.c.firstIC >= 0) discardICs(j.c.firstIC);
     consts.resize(constants), stepsOn = steps;
   }
@@ -5445,7 +5450,7 @@ bool revertReload(const std::vector<int>& newVars, std::string* err) {
   std::pair<Compiled*, Sources*> ctx{&c, &to};
   bool ok = guardCompile(f, &ctx, err);
   overlay = nullptr;
-  if (ok) jitRetire((u32*)c.chunk);  // the old top level does not run again: the data is as it was
+  if (ok) jitRetire((CodeUnit*)c.chunk);  // the old top level does not run again: the data is as it was
   return ok;
 }
 

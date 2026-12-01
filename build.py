@@ -20,6 +20,15 @@ WASM_LINK = ["-mexec-model=reactor", "-lsetjmp", "-Wl,--export=__stack_pointer",
 # any thread runs (reserved, touched as used): growing it while threads run is slow to reach the others (sbrk)
 WASM_MT_FLAGS = ["--target=wasm32-wasip1-threads", "-pthread", *WASM_FLAGS[1:]]
 WASM_MT_LINK = [*WASM_LINK, "-Wl,--import-memory,--shared-memory,--max-memory=4294967296"]
+LINUX = sys.platform.startswith("linux")
+# FUT_ARCH=x86_64 (or arm64): the native build for that machine (on a Mac, Rosetta runs x86_64; on Linux, a cross build)
+ARCH = os.environ.get("FUT_ARCH", "")
+ARCH_FLAGS = ([f"--target={ARCH}-linux-gnu"] if LINUX else ["-arch", ARCH]) if ARCH else []
+X86 = ARCH == "x86_64" or (not ARCH and os.uname().machine == "x86_64")
+# Linux: clang with libc++ (the C++23 the sources use), lld, and the system's libcurl. x86_64: frame pointers (the
+# runtime walks them: traces, the code a frame returns into), and x86-64-v2, which every x86_64 server has
+NATIVE_FLAGS = (["-stdlib=libc++"] if LINUX else []) + ARCH_FLAGS + (["-fno-omit-frame-pointer", "-march=x86-64-v2"] if X86 else [])
+NATIVE_LINK = (["-stdlib=libc++", "-fuse-ld=lld", "-lcurl", "-ldl", "-lpthread"] if LINUX else ["-lobjc", "-lcurl"]) + ARCH_FLAGS
 NATIVE_ONLY, WASM_ONLY = {"main.cpp", "jit.cpp", "lsp.cpp", "sys.cpp", "patch.cpp", "run.cpp"}, {"wasm.cpp", "interp.cpp"}
 COMPILER = {"compile", "opt", "api", "pkg", "testcache"}  # the compiler's files: not in "fut-abi" (stamp_build)
 NOT_NATIVE_RUN = COMPILER | {"main", "lsp"}  # what build/fut-run leaves out (src/run.cpp stands in for it): it neither compiles nor drives
@@ -41,6 +50,8 @@ def build(debug=False, wasm=False, tsan=False, threads=False):
     objdir.mkdir(parents=True, exist_ok=True)
     opt = {"wasm": ["-O2", *WASM_FLAGS], "wasm-mt": ["-O2", *WASM_MT_FLAGS], "debug": ["-O1", "-g", "-fsanitize=address,undefined"],
            "tsan": ["-O1", "-g", "-fsanitize=thread"]}.get(kind, ["-O2"])
+    if not wasm:
+        opt = [*opt, *NATIVE_FLAGS]
     cxx = str(LLVM) if wasm else "clang++"
     skip = NATIVE_ONLY if wasm else WASM_ONLY
     stamp, flags = objdir / "flags", " ".join([cxx, *FLAGS, *opt])  # a change of flags rebuilds; an edit to this script does not
@@ -61,7 +72,7 @@ def build(debug=False, wasm=False, tsan=False, threads=False):
             sys.exit(1)
     stamp.write_text(flags)
     if stale or not out.exists():
-        link = (WASM_MT_LINK if threads else WASM_LINK) if wasm else ["-lobjc", "-lcurl"]
+        link = (WASM_MT_LINK if threads else WASM_LINK) if wasm else NATIVE_LINK
         subprocess.run([cxx, *(o for o in opt if o not in ("-mllvm", "-wasm-enable-sjlj")), *(str(o) for _, o in objs), *link, "-o", str(out)], check=True)
         if wasm:
             stamp_build(out, threads)
@@ -74,14 +85,16 @@ def build(debug=False, wasm=False, tsan=False, threads=False):
 
 
 def native_stamp(objdir, kind):
-    """objdir/stamp.cpp: futStamp, a hash of every source file and the build's kind. A native patch says which it was
-    made by, and a binary runs only its own stamp's (fut and fut-run, linked from the same objects)."""
+    """objdir/stamp.cpp: futStamp, a hash of every source file and the build's kind, and the machine its code is for. A
+    native patch says which it was made by, and a binary runs only its own stamp's (fut and fut-run, linked from the
+    same objects)."""
     h = hashlib.sha256(kind.encode())
     for f in sorted((ROOT / "src").iterdir()):
         if f.suffix in (".h", ".cpp"):
             h.update(f.name.encode() + b"\0" + f.read_bytes())
     src = objdir / "stamp.cpp"
-    text = f'extern const char futStamp[] = "{h.hexdigest()[:24]}";\n'
+    text = ('#if __x86_64__\n#define MACHINE "-x86_64"\n#else\n#define MACHINE "-arm64"\n#endif\n'
+            f'extern const char futStamp[] = "{h.hexdigest()[:24]}" MACHINE;\n')
     if not src.exists() or src.read_text() != text:
         src.write_text(text)
     return src, objdir / "stamp.o"
@@ -97,7 +110,7 @@ def native_run(objs, cc, objdir, opt, out):
     keep = [o for c, o in objs if c.stem not in NOT_NATIVE_RUN] + [obj]
     if run.exists() and run.stat().st_mtime >= max(o.stat().st_mtime for o in keep):
         return
-    subprocess.run(["clang++", *opt, *(str(o) for o in keep), "-lobjc", "-lcurl", "-o", str(run)], check=True)
+    subprocess.run(["clang++", *opt, *(str(o) for o in keep), *NATIVE_LINK, "-o", str(run)], check=True)
 
 
 def client(objs, cc, objdir, opt):
@@ -955,12 +968,12 @@ def runner_modules(exe):
           "export const boom = () => { throw new Error('kaboom'); };\n"
           "class Counter { n = 0; inc() { return ++this.n; } }\n"
           "export const counter = () => new Counter();\nexport const bump = (c) => c.inc();\n")
-    tree(d, {"app/fut.pkg": "name app\njs util ./util.js\njs page ./page.js main\nwasm m ./m.wasm\nc libm libm.dylib\n", "app/util.js": js,
+    tree(d, {"app/fut.pkg": "name app\njs util ./util.js\njs page ./page.js main\nwasm m ./m.wasm\nc libm " + ("libm.so.6" if LINUX else "libm.dylib") + "\n", "app/util.js": js,
              "app/page.js": "export const where = () => 'here';\n", "bad/fut.pkg": "name bad\njs x ./x.js page\n", "bad/bad.fut": "print(1)\n"})
     (d / "app" / "m.wasm").write_bytes(wasmb)
     run = lambda f: subprocess.run([*runner(exe), str(d / "app" / f)], capture_output=True, text=True, timeout=60)
     if exe.suffix != ".wasm":
-        (d / "app" / "c.fut").write_text("extern libm fn cbrt(num): num\nprint(cbrt(27))\n")
+        (d / "app" / "c.fut").write_text("extern libm fn fdim(num, num): num\nprint(fdim(5, 2))\n")  # exact in every libm (glibc's cbrt(27) is not 3)
         (d / "app" / "j.fut").write_text("extern util fn info(any): any\nprint(\"compiled\")\ninfo(1)\n")  # a stub: raises when called
         c, j = run("c.fut"), run("j.fut")
         ok = (c.stdout == "3\n" and j.returncode != 0 and j.stdout == "compiled\n"
@@ -1264,6 +1277,21 @@ def runner_worker(exe):
         return False, "wrangler dev did not answer"
     finally:
         p.terminate()
+
+
+def runner_x64(exe):
+    """src/x64.h's instruction encoders (gen_x64.h, arch_x64.cpp), each disassembled by the system's tools and compared
+    with the instruction it should be (tools/x64check.cpp). On any machine: it only encodes."""
+    if exe.suffix == ".wasm":
+        return True, ""
+    out = ROOT / "build" / "x64check"
+    c = subprocess.run(["clang++", "-std=c++23", "-Wno-invalid-offsetof", "-I", str(ROOT / "src"), "-o", str(out),
+                        str(ROOT / "tools" / "x64check.cpp")], capture_output=True, text=True)
+    if c.returncode:
+        return False, c.stderr
+    with tempfile.TemporaryDirectory() as d:
+        r = subprocess.run([str(out), d], capture_output=True, text=True, timeout=120)
+    return r.returncode == 0, r.stdout + r.stderr
 
 
 def runner_fmath(exe):
@@ -1608,7 +1636,7 @@ def runner_bundle(exe):
         (d / "tw" / "fut.pkg").write_text("name tw\nversion 0.1.0\nc tw ../lib/libtwice.dylib\n")
         (d / "extra.c").write_text("int extra(void) { return 1; }\n")
         for c, lib in (("twice.c", "libtwice.dylib"), ("extra.c", "libtwice_extra.dylib")):
-            subprocess.run(["clang", "-shared", "-o", str(d / "lib" / lib), str(d / c)], check=True)
+            subprocess.run(["clang", *ARCH_FLAGS, "-shared", "-o", str(d / "lib" / lib), str(d / c)], check=True)
         src = d / "app.fut"
         (d / "tw" / "tw.fut").write_text("extern tw fn twice(num): num\npub fn doubled(n) { return twice(n) }\n")
         src.write_text(f'import "tw" as tw\nextern "{d / "lib" / "libtwice.dylib"}" fn thrice(num): num\nextern fn strlen(str): long\n'
@@ -1754,6 +1782,7 @@ def runner_lsp(exe):
 
 
 RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fmath),
+                ("x86_64 encoders: as the system disassembler reads them", runner_x64),
                 ("wasm reloads: a client without sources applies a server's patches", runner_reloc),
                 ("fetch idleTimeout: a silent server fails fast, a trickling one doesn't", runner_fetch_idle),
                 ("background calls: spawn fetch/exec/sleep, waitAny, cancel", runner_background),

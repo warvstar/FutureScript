@@ -64,8 +64,10 @@ enum Op : uint8_t {
   LISTLEN,    // list a's length, a number; sub 1: its values' (0 if it is compact), 2: its bytes' (0 if it isn't);
               // sub | 4: as a raw integer
   ELEM,       // element b (a number C_INBOUNDS checked) of elements a; sub 1: of bytes a (true or false); flags 1: b
-              // is a raw integer; flags 2 (bytes): the byte itself, 0 or 1
-  SETELEM,    // element b of elements a = args[0]; sub 1: of bytes a (args[0] true or false); flags 1 as ELEM's
+              // is a raw integer; flags 2 (bytes): the byte itself, 0 or 1. sub 'd' 'f' 'i' 'u' 'b': of a buffer's
+              // numbers of that type (BUFBASE), a number (an f32 NaN as the one NaN)
+  SETELEM,    // element b of elements a = args[0]; sub 1: of bytes a (args[0] true or false); flags 1 as ELEM's; sub
+              // 'd' 'f': of a buffer's numbers (args[0] a number)
   OSRLOAD,    // OSR's entry (Func::osrBlock): what tier 1's frame held in location k (vm->osrBuf, filled by the stub)
   // try { } catch: the catch is entered from wherever a throw inside happens (a landing: a block of its own with no
   // predecessors, Func::landings), with nothing in registers but x0, the value thrown. So while a try is open each
@@ -85,6 +87,12 @@ enum Op : uint8_t {
   REENTER,    // wasm, at a back-edge of loop k2 (Loop::ord) of tier k: now and then, the code compiled to be entered at
               // that loop's top (OSR), given args, the frame slots' values as tier 1 keeps them: so that code V8
               // compiled again (optimized) is entered while this call goes on (lower_wasm.h)
+  BUFBASE,    // buffer a's numbers (a raw address; a C_KIND branch dominating it checked a is a buffer)
+  BUFLEN,     // buffer a's length (its numbers), a number; sub 4: as a raw integer
+  VLOOP,      // a loop's iterations from args[0] (a raw integer) while below args[1], several at once (Func::vloops[k]:
+              // Passes::vectorize); args[2..]: its buffers' numbers (BUFBASE) or lists' values (LISTBASE), then the
+              // numbers it reads that the loop doesn't change, then lists' bits (VLoop::nzero). Where it stopped (a
+              // raw integer): the loop itself does the rest
   JMP,     // succ[0]
   BRANCH,  // sub: Cond; true: succ[0], false: succ[1]
   RET,     // a
@@ -110,6 +118,7 @@ enum Cond : uint8_t {
   C_ORDERED, // none of args (numbers' bits, slot reads: types()) is a NaN: checks of each, made at once (Passes::
              // batchChecks); the false edge goes to them, one by one
   C_ICMP,    // k: O_EQ..O_GE; a, b raw integers (a loop counter's copy and its bound: Passes::intIndices)
+  C_BUFET,   // a is a buffer whose numbers are of type k ('d' 'f' 'i' 'u' 'b': Buf::et)
 };
 struct Ins {
   Op op;
@@ -133,6 +142,25 @@ struct Block {
 };
 inline bool isTerm(Op o) { return o == JMP || o == BRANCH || o == RET; }
 
+// A vectorized loop's body (VLOOP): its values in order, each lane i's own. LOAD: element i of buffer args[2 + k] (sub:
+// ELEM's, 0 a list's values; STORE's sub likewise);
+// INV: number args[2 + nbase + k], the same in each lane; CONST: k's bits; BIN: a op b (sub O_ADD..O_DIV); NEG, SQRT:
+// of a; STORE: element i of buffer args[2 + k] = a, in the lanes of mask c (-1: all). Masks (each lane all ones or all
+// zeros): CMP: a op b (sub O_EQ..O_GE, false when unordered but for O_NE); AND, OR; ANDN: ~a & b. SEL: mask a's lanes
+// of b, the others' of c. CHECK: each lane of a is a number (not boxed), else VLOOP stops before this vector of
+// iterations (no store before it).
+struct VNode {
+  enum Op : uint8_t { LOAD, INV, CONST, BIN, NEG, SQRT, STORE, CMP, AND, ANDN, OR, SEL, CHECK } op;
+  uint8_t sub = 0;
+  int a = -1, b = -1, c = -1;
+  int64_t k = 0;
+};
+struct VLoop {
+  std::vector<VNode> nodes;
+  int nbase = 0, nzero = 0, nnum = 0;  // args after the invariants: nzero values VLOOP checks are 0 (lists' bits),
+                                       // then nnum it checks are numbers; else it does nothing
+  std::vector<int64_t> epochs;  // its C_EPOCH checks' (no poll runs code in it: each true at its start, or it does nothing)
+};
 struct Func {
   std::vector<Ins> ins;
   std::vector<Block> blocks;
@@ -146,11 +174,12 @@ struct Func {
   int osrBlock = -1, osrPairs = 0, osrFpairs = 0;
   int reSlots = 0;  // wasm: the frame slots tier 1 keeps past the argument window (REENTER writes them)
   int npar = 0;  // wasm: frame slots below this are the argument window's (OSRLOAD reads tier 1's frame above them)
+  std::vector<VLoop> vloops;  // VLOOP's bodies
   std::vector<int> landings;  // try's catches (blocks entered by a throw: TRYBEGIN), roots of the graph as block 0 is
   int tryLimit = 0;           // while a try is open: frame slots below this are kept for its catch too (write())
   bool inlined = false;       // calls were inlined (else C_EPOCH checks go: lower_a64.h)
-  u32* stub = nullptr;        // the function's stub, and its tier-1 body (wasm: the entry guard's way out)
-  u32* deopt = nullptr;
+  CodeUnit* stub = nullptr;        // the function's stub, and its tier-1 body (wasm: the entry guard's way out)
+  CodeUnit* deopt = nullptr;
   Func() { ins.push_back({.op = UNDEF}), fwd.push_back(-1), newBlock(true, true); }  // value 0: UNDEF (in no block)
 
   int R(int v) const { while (v >= 0 && fwd[v] >= 0) v = fwd[v]; return v; }

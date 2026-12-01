@@ -31,7 +31,8 @@ node web/run.mjs [-w] file.fut # run on WebAssembly in Node (same flags; no file
 node web/serve.mjs             # browser: http://localhost:8000/?file=examples/paddle.fut
 ```
 
-Requires macOS on Apple silicon (arm64, `MAP_JIT`).
+Requires an arm64 machine: macOS on Apple silicon, or Linux (clang, libc++ and lld; `tools/linux/Dockerfile` is one,
+and on Linux `window()` raises). x86_64 is in progress: [docs/x86-64.md](docs/x86-64.md).
 
 `fut fmt` defaults to the current directory. Use `fut fmt --stdin` to format text on standard input and print the result.
 The formatter normalizes spacing and two-space indentation while preserving line breaks between tokens, comments, and string literals.

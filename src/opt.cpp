@@ -5,6 +5,8 @@
 #include "ir.h"
 #if __wasm__
 #include "lower_wasm.h"
+#elif __x86_64__
+#include "lower_x64.h"
 #else
 #include "lower_a64.h"
 #endif
@@ -49,7 +51,7 @@ bool optTierUp(Tier& t, u32 numArgs) {
 
 // t compiled again to be entered at loop `loop` from a tier-1 frame running it (Loop::ord): its stub, or nullptr.
 // No entry guard (the frame's values are whatever they are): each loop's speculation checks what it assumes.
-u32* optOSR(Tier& t, int loop) {
+CodeUnit* optOSR(Tier& t, int loop) {
   static opt::Compiler* c;
   if (loop < 0 || loop >= (int)t.loopSigs.size()) return nullptr;
   std::set<int> notNum;

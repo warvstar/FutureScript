@@ -1,5 +1,7 @@
-// The arm64 half of the runtime: executable memory, stack traces and try, fibers, C calls and process reaping.
-#include "fut.h"
+// The native runtime's portable half: executable memory, stack traces and try, fibers, C calls and process
+// reaping. What depends on the machine's code (switching stacks, branches, the runtime's own trampolines) is
+// arch.h's; what depends on the OS (making code writable and visible to instruction fetch, a thread's stack) is here.
+#include "arch.h"
 #include <algorithm>
 #include <cmath>
 #include <dirent.h>
@@ -9,7 +11,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <map>
+#if __APPLE__
 #include <libkern/OSCacheControl.h>
+#include <mach-o/dyld.h>
+#endif
+#include <climits>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -21,13 +27,13 @@ static_assert(offsetof(VM, allowed) == EOFF && offsetof(VM, hstack) == EOFF + 8 
 static_assert(INST_SLOTS == 16 && sizeof(Inst) == 24 && CLO_ENV == 24 && CLS_IHDR == 8 && CLS_IRUN == 16);  // as JIT code assumes
 
 // ---------------- line tables, stack traces, errors ----------------
-struct LineTab { u32* hi; std::string name, file; std::vector<std::pair<int, int>> lines; std::vector<InlineSite> inl; };
-static std::map<u32*, LineTab> lineTabs;  // keyed by code start
+struct LineTab { CodeUnit* hi; std::string name, file; std::vector<std::pair<int, int>> lines; std::vector<InlineSite> inl; };
+static std::map<CodeUnit*, LineTab> lineTabs;  // keyed by code start
 // "  at f (file:line)\n" for the code holding return address ra; code inlined there gives a frame per function, the
 // innermost first (as the calls it stands for would have)
 static std::string frameDesc(uintptr_t ra) {
   if (ra < 4096) return "";
-  u32* pc = (u32*)ra - 1;  // the call instruction
+  CodeUnit* pc = (CodeUnit*)ra - 1;  // the call instruction
   auto it = lineTabs.upper_bound(pc);
   if (it == lineTabs.begin() || pc >= (--it)->second.hi || it->second.file.empty()) return "";
   int line = 0;
@@ -43,9 +49,9 @@ static std::string frameDesc(uintptr_t ra) {
 static void eachFrame(const std::string& d, std::vector<std::string>& fr) {  // (frameDesc's lines, one per frame)
   for (size_t at = 0, nl; at < d.size(); at = nl + 1) nl = d.find('\n', at), fr.push_back(d.substr(at, nl + 1 - at));
 }
-u32* codeStartOf(void* pc) {  // the start of the compiled code holding pc, or nullptr (codeMu held)
-  auto it = lineTabs.upper_bound((u32*)pc);
-  if (it == lineTabs.begin() || (u32*)pc >= (--it)->second.hi) return nullptr;
+CodeUnit* codeStartOf(void* pc) {  // the start of the compiled code holding pc, or nullptr (codeMu held)
+  auto it = lineTabs.upper_bound((CodeUnit*)pc);
+  if (it == lineTabs.begin() || (CodeUnit*)pc >= (--it)->second.hi) return nullptr;
   return it->first;
 }
 std::string codeWhere(void* ra) {  // frameDesc's "  at f (file:line)\n", as "f (file:line)"
@@ -60,9 +66,6 @@ template <class F> static void eachReturnAddress(F f, uintptr_t* fp = (uintptr_t
     if ((uintptr_t*)fp[0] <= fp) break;
   }
 }
-// Jump into a try's handler in its JIT frame: restore sp, fp, the pinned registers, x0 = the error value.
-// txn: transactions open at its entry; allowed, hstack, who: the effect state at its entry (effects.cpp)
-struct Handler { Handler* prev; void *sp, *fp, *limit, *pc; uint64_t txn, allowed; V hstack; uint64_t who, inv; };
 #if __has_feature(address_sanitizer)
 // JIT code appends to a list's std::vector in place (listPush), inside capacity libc++ has marked unused; ASan's
 // container annotations can't see that, so they would report the vector's next reallocation.
@@ -74,16 +77,12 @@ extern "C" void __sanitizer_finish_switch_fiber(void* fakeStackSave, const void*
 #else
 static void __asan_handle_no_return() {}
 #endif
-__attribute__((naked)) static void enterHandler(Handler*, V, VM*) {
-  asm("ldr x9, [x0, #8]\n mov sp, x9\n ldr x29, [x0, #16]\n ldr x26, [x0, #24]\n ldr x9, [x0, #32]\n"
-      "mov x28, x2\n movz x27, #0x7ffc, lsl #48\n mov x0, x1\n br x9");
-}
 static TLS std::string fiberTrace;  // frames of a fiber that ended with an error, printed if nothing catches it
 ISO_LOCAL(fiberTrace);
 void traceAdd(const std::string& frames) { fiberTrace += frames; }
 [[noreturn]] void throwValue(V v, void* ra) {
   if (auto* h = (Handler*)vm->handler)  // the transactions opened inside the try roll back before its handler runs
-    vm->handler = h->prev, txnUnwind((u32)h->txn), budgetUnwind(u32(h->who >> 32)), effLoad({h->allowed, h->hstack, (u32)h->who, h->inv}), fiberTrace.clear(), __asan_handle_no_return(), enterHandler(h, v, vm);
+    vm->handler = h->prev, txnUnwind((u32)h->txn), budgetUnwind(u32(h->who >> 32)), effLoad({h->allowed, h->hstack, (u32)h->who, h->inv}), fiberTrace.clear(), __asan_handle_no_return(), arch::enterHandler(h, v, vm);
   // Uncaught: the site that failed, then every JIT frame found by walking the frame-pointer chain.
   std::vector<std::string> fr;
   {
@@ -109,17 +108,11 @@ void traceAdd(const std::string& frames) { fiberTrace += frames; }
   if (errJmp) longjmp(*errJmp, 1);
   exit(1);
 }
-static void rt_hot(void* t, V a1, V a2, V a3, V a4, V a5, V a6, V a7) {  // a tier-1 body reached its call count
-  u32 m = 0, i = 0;
-  for (V a : {a1, a2, a3, a4, a5, a6, a7}) m |= u32(isNum(a)) << i++;
-  tierUp(t, m);
-}
 
-// ---------------- C functions (extern fn): the thunk puts an Ext* in x7 and branches here ----------------
-static V rt_ffi(V a0, V a1, V a2, V a3, V a4, V a5, V a6, Ext* e) {
+// ---------------- C functions (extern fn): the machine's thunk (ffiCode) gets here with the arguments ----------------
+V ffiCall(Ext* e, const volatile V* a) {  // (a: on the caller's stack, so string arguments stay alive)
   if (e->stub) ffiStub(e);
   if (enterNativeTest) enterNativeTest();  // including an extern declared pure
-  volatile V a[] = {a0, a1, a2, a3, a4, a5, a6};  // on the stack, so string arguments stay alive
   int64_t x[8] = {};
   double d[8] = {};
   for (int i = 0, nx = 0, nd = 0; i < e->n; i++) {
@@ -128,8 +121,9 @@ static V rt_ffi(V a0, V a1, V a2, V a3, V a4, V a5, V a6, Ext* e) {
     if (t == 'd') d[nd++] = num(v);
     else x[nx++] = t == 's' ? (int64_t)as<Str>(v)->s() : t == 'B' ? (int64_t)bufBytes(v) : t == 'N' ? 0 : (int64_t)num(v);
   }
-  // Integer and floating-point arguments use separate registers (x0..x7, d0..d7), so passing all 16 calls any
-  // non-variadic C function correctly; it reads the ones it declares.
+  // Integer and floating-point arguments go their separate ways (arm64: x0..x7 and d0..d7; x86_64: rdi..r9, then the
+  // stack in order, and xmm0..xmm7), so passing all 16 calls any non-variadic C function correctly: it reads the
+  // ones it declares.
 #define FFI_CALL(R) ((R(*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double, double, double, \
                          double, double, double, double, double))e->fn)(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7],  \
                                                                         d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7])
@@ -140,14 +134,7 @@ static V rt_ffi(V a0, V a1, V a2, V a3, V a4, V a5, V a6, Ext* e) {
 }
 
 // ---------------- fibers ----------------
-// fiberSwap saves the callee-saved registers on the current stack, stores sp in *save, switches to `to`
-// and restores the registers saved there. A new fiber's stack holds such a frame "returning" to fiberStart.
-#define SWAP_REGS(op) op " x19, x20, [sp]\n" op " x21, x22, [sp, #16]\n" op " x23, x24, [sp, #32]\n" op " x25, x26, [sp, #48]\n" \
-  op " x27, x28, [sp, #64]\n" op " x29, x30, [sp, #80]\n" op " d8, d9, [sp, #96]\n" op " d10, d11, [sp, #112]\n"        \
-  op " d12, d13, [sp, #128]\n" op " d14, d15, [sp, #144]\n"
-__attribute__((naked)) static void fiberSwap(void**, void*) {
-  asm("sub sp, sp, #160\n" SWAP_REGS("stp") "mov x9, sp\n str x9, [x0]\n mov sp, x1\n" SWAP_REGS("ldp") "add sp, sp, #160\n ret");
-}
+// Switching runs arch::swap: a new fiber's stack holds a swap frame "returning" to fiberStart.
 constexpr size_t FIBER_STACK = 1 << 20;  // reserved; pages are only touched as they are used
 static TLS char* mainLimit;  // the isolate's main stack, while a fiber runs
 static TLS jmp_buf* mainErr;
@@ -182,7 +169,7 @@ static void switchTo(Fiber* to) {   // from the running context to `to` (null: t
   __sanitizer_start_switch_fiber(from && from->state == FIB_DONE ? nullptr : &fake, to ? to->stack + (16 << 10) : mainBottom,
                                  to ? FIBER_STACK - (16 << 10) : mainSize);
 #endif
-  fiberSwap(from ? &from->sp : &fiberMainSp, to ? to->sp : fiberMainSp);
+  arch::swap(from ? &from->sp : &fiberMainSp, to ? to->sp : fiberMainSp);
 #if FIBER_ASAN
   asanArrived(fake);
 #endif
@@ -210,80 +197,88 @@ void fiberStack(Fiber* b) {
   if (s == MAP_FAILED) ERR("@memory out of memory for fiber stacks");
   mprotect(s, 16 << 10, PROT_NONE);
   b->stack = s, b->limit = s + (64 << 10), b->top = (uintptr_t*)(s + FIBER_STACK);
-  uintptr_t* sp = b->top - 20;  // a fiberSwap frame: x29 = 0 ends frame walks, x30 = fiberStart
-  sp[11] = (uintptr_t)fiberStart;
-  b->sp = sp, b->idx = (int)fibers.size(), fibers.push_back(b);
+  b->sp = arch::swapFrame(b->top, fiberStart), b->idx = (int)fibers.size(), fibers.push_back(b);
 }
-// Isolates switch contexts the same way (isolate.cpp): an isolate's stack is a fiberSwap frame while it is out.
-void ctxSwap(void** save, void* to) { fiberSwap(save, to); }
-void* ctxFrame(uintptr_t* top, void (*entry)()) {
-  uintptr_t* sp = top - 20;  // as fiberStack: x29 = 0 ends frame walks, x30 = entry
-  memset(sp, 0, 20 * sizeof *sp);
-  sp[11] = (uintptr_t)entry;
-  return sp;
-}
+// Isolates switch contexts the same way (isolate.cpp): an isolate's stack is a swap frame while it is out.
+void ctxSwap(void** save, void* to) { arch::swap(save, to); }
+void* ctxFrame(uintptr_t* top, void (*entry)()) { return arch::swapFrame(top, entry); }
 void fiberRun(Fiber* f, bool) { switchTo(f); }
 void fiberYield(Fiber* f) { switchTo(f->resumer); }
 void restartMain() { longjmp(*errJmp, 2); }
 // ---------------- executable memory ----------------
 static uint8_t* jit;
 static size_t jitUsed;
-constexpr size_t JIT_SIZE = 128 << 20;  // one region keeps every bl/b within reach (+-128MB)
-static std::map<u32*, size_t> freeBlocks;  // reclaimed code: address -> bytes
-static std::vector<u32*> retired;
-static u32* trap;
-static V (*enter)(void* code, const V* args, VM* vm);
+constexpr size_t JIT_SIZE = 128 << 20;  // one region keeps every direct call and branch within reach (arm64's: +-128MB)
+static std::map<CodeUnit*, size_t> freeBlocks;  // reclaimed code: address -> bytes
+static std::vector<CodeUnit*> retired;
 static uint8_t* fixedJit;  // where the JIT's area goes, for a patch (patchLayout)
 static bool keepRetired;   // retired code stays (patches: jitFixedAt)
 
+// Apple silicon maps JIT memory (MAP_JIT) writable or executable per thread, switched by
+// pthread_jit_write_protect_np; elsewhere it is both. arm64 then needs written code flushed to instruction fetch
+// (x86_64 keeps the two coherent itself).
+static void writable(bool on) {
+#if __APPLE__ && __aarch64__
+  pthread_jit_write_protect_np(!on);
+#else
+  (void)on;
+#endif
+}
+static void flushCode(void* p, size_t bytes) {
+#if __APPLE__ && __aarch64__
+  sys_icache_invalidate(p, bytes);
+#elif __aarch64__
+  __builtin___clear_cache((char*)p, (char*)p + bytes);
+#else
+  (void)p, (void)bytes;
+#endif
+}
 static TLS int writeDepth;  // write mode is per thread (pthread_jit_write_protect_np)
 static TLS uint8_t *dirtyLo, *dirtyHi;
-JitBatch::JitBatch() { if (!writeDepth++) pthread_jit_write_protect_np(0), dirtyLo = jit + JIT_SIZE, dirtyHi = jit; }
+JitBatch::JitBatch() { if (!writeDepth++) writable(true), dirtyLo = jit + JIT_SIZE, dirtyHi = jit; }
 JitBatch::~JitBatch() {
   if (--writeDepth) return;
-  pthread_jit_write_protect_np(1);
-  if (dirtyLo < dirtyHi) sys_icache_invalidate(dirtyLo, dirtyHi - dirtyLo);
+  writable(false);
+  if (dirtyLo < dirtyHi) flushCode(dirtyLo, dirtyHi - dirtyLo);
 }
 // A forked child (fut test runs each test in one) can start with this thread's JIT pages in write mode, so the
 // first instruction fetched from them faults (about 1 fork in 25); set execute mode explicitly.
-void jitForked() { pthread_jit_write_protect_np(writeDepth ? 0 : 1); }
+void jitForked() { writable(writeDepth); }
 // Written code is made visible to instruction fetch right away, not at the end of the batch: another isolate's
 // thread may follow a stub patched later in the same batch into it, and would fetch stale bytes.
-static void jitWrite(u32* p, const u32* src, size_t n) {
+void jitWrite(CodeUnit* p, const void* src, size_t n) {
   JitBatch b;
-  memcpy(p, src, n * 4);
-  if (isolates > 1) sys_icache_invalidate(p, n * 4);
+  memcpy(p, src, n * sizeof(CodeUnit));
+  if (isolates > 1) flushCode(p, n * sizeof(CodeUnit));
   else dirtyLo = std::min(dirtyLo, (uint8_t*)p), dirtyHi = std::max(dirtyHi, (uint8_t*)(p + n));
 }
-static u32* jitAlloc(size_t n) {
-  size_t bytes = (n * 4 + 15) & ~size_t(15);
+static CodeUnit* jitAlloc(size_t n) {
+  size_t bytes = (n * sizeof(CodeUnit) + 15) & ~size_t(15);
   for (auto it = freeBlocks.begin(); it != freeBlocks.end(); ++it)
     if (it->second >= bytes) {
-      u32* p = it->first;
+      CodeUnit* p = it->first;
       size_t rest = it->second - bytes;
       freeBlocks.erase(it);
-      if (rest) freeBlocks[p + bytes / 4] = rest;
+      if (rest) freeBlocks[p + bytes / sizeof(CodeUnit)] = rest;
       return p;
     }
   if (jitUsed + bytes > JIT_SIZE) fputs("fut: out of JIT memory\n", stderr), exit(1);
-  return (u32*)(jit + (jitUsed += bytes) - bytes);
+  return (CodeUnit*)(jit + (jitUsed += bytes) - bytes);
 }
-// Direct calls `bl` straight to a function's body rather than through its stub (saving a taken branch per
+// Direct calls go straight to a function's body rather than through its stub (saving a taken branch per
 // call). Every such site is recorded, and after each reload re-pointed at wherever its stub now leads, so it
 // behaves exactly as if it still went through the stub (new body, stale-arity trap or undefined trap).
-static std::map<u32*, u32*> callSites;  // site -> the stub it stands for
-static u32* through(u32* stub) { return stub + (int32_t(*stub << 6) >> 6); }
-static void jitFree(u32* p, size_t bytes) {
-  callSites.erase(callSites.lower_bound(p), callSites.lower_bound(p + bytes / 4));
-  std::vector<u32> brk(bytes / 4, a64::BRK);  // anything that still jumps here traps loudly
-  jitWrite(p, brk.data(), brk.size());
+static std::map<CodeUnit*, CodeUnit*> callSites;  // site -> the stub it stands for
+static void jitFree(CodeUnit* p, size_t bytes) {
+  callSites.erase(callSites.lower_bound(p), callSites.lower_bound(p + bytes / sizeof(CodeUnit)));
+  arch::fillTrap(p, bytes);
   auto it = freeBlocks.emplace(p, bytes).first;
-  if (auto nx = std::next(it); nx != freeBlocks.end() && it->first + it->second / 4 == nx->first)
+  if (auto nx = std::next(it); nx != freeBlocks.end() && it->first + it->second / sizeof(CodeUnit) == nx->first)
     it->second += nx->second, freeBlocks.erase(nx);
   if (it != freeBlocks.begin())
-    if (auto pv = std::prev(it); pv->first + pv->second / 4 == it->first) pv->second += it->second, freeBlocks.erase(it);
+    if (auto pv = std::prev(it); pv->first + pv->second / sizeof(CodeUnit) == it->first) pv->second += it->second, freeBlocks.erase(it);
 }
-static void listing(const Code& k) {  // --asm: an assembler file of .inst words with function/line labels
+static void listing(const Code& k) {  // --asm: an assembler file of the code's units, with function/line labels
   if (k.file.empty()) return;
   static int uniq;
   std::string& s = *asmListing;
@@ -293,19 +288,19 @@ static void listing(const Code& k) {  // --asm: an assembler file of .inst words
     for (; li < k.lines.size() && k.lines[li].first == (int)i; li++)
       s += "\"" + k.name + " line " + std::to_string(k.lines[li].second) + "#" + std::to_string(u) + "." + std::to_string(li) + "\":\n";
     char b[32];
-    snprintf(b, 32, "  .inst 0x%08x\n", k.c[i]);
+    snprintf(b, 32, arch::UNIT, k.c[i]);
     s += b;
   }
 }
-u32* jitInstall(Code& k) {
-  u32* p = jitAlloc(k.c.size());
-  for (auto [i, t] : k.rel) callSites[p + i] = (u32*)t, k.c[i] |= u32(through((u32*)t) - (p + i)) & 0x3ffffff;
+CodeUnit* jitInstall(Code& k) {
+  CodeUnit* p = jitAlloc(k.c.size());
+  for (auto [i, t] : k.rel) callSites[p + i] = (CodeUnit*)t, arch::linkCall(&k.c[i], p + i, arch::stubTarget((CodeUnit*)t));
   jitWrite(p, k.c.data(), k.c.size());
   if (asmListing) listing(k);
   lineTabs[p] = {p + k.c.size(), std::move(k.name), std::move(k.file), std::move(k.lines), std::move(k.inl)};
   return p;
 }
-void jitRetire(u32* body) { retired.push_back(body); }
+void jitRetire(CodeUnit* body) { retired.push_back(body); }
 size_t jitLive() {
   size_t f = 0;
   for (auto& [p, n] : freeBlocks) f += n;
@@ -314,73 +309,42 @@ size_t jitLive() {
 void jitCollect() {  // free retired code that no frame on the stack will return into; relink direct calls
   std::vector<uintptr_t> ras;
   auto keep = [&](uintptr_t r) { ras.push_back(r); };
-  eachReturnAddress(keep);  // this stack, then suspended ones (their x29 is in the fiberSwap frame at sp[10])
-  if (fiberCur) eachReturnAddress(keep, (uintptr_t*)((uintptr_t*)fiberMainSp)[10], fiberMainTop);
+  eachReturnAddress(keep);  // this stack, then suspended ones (their frame pointer is in their swap frame)
+  if (fiberCur) eachReturnAddress(keep, arch::swapFp(fiberMainSp), fiberMainTop);
   for (Fiber* f : fibers)
-    if (f != fiberCur && f->stack && f->state != FIB_NEW) eachReturnAddress(keep, (uintptr_t*)((uintptr_t*)f->sp)[10], f->top);
-  std::erase_if(retired, [&](u32* b) {
+    if (f != fiberCur && f->stack && f->state != FIB_NEW) eachReturnAddress(keep, arch::swapFp(f->sp), f->top);
+  std::erase_if(retired, [&](CodeUnit* b) {
     if (isolates > 1 || keepRetired) return false;  // only this isolate's stacks were looked at: keep it until it is alone
     auto it = lineTabs.find(b);
     if (it == lineTabs.end()) return true;
-    for (uintptr_t r : ras) if ((u32*)r > b && (u32*)r <= it->second.hi) return false;
-    jitFree(b, ((it->second.hi - b) * 4 + 15) & ~size_t(15));
+    for (uintptr_t r : ras) if ((CodeUnit*)r > b && (CodeUnit*)r <= it->second.hi) return false;
+    jitFree(b, ((it->second.hi - b) * sizeof(CodeUnit) + 15) & ~size_t(15));
     lineTabs.erase(it);
     return true;
   });
-  for (auto [site, stub] : callSites)
-    if (u32 bl = a64::BL | (u32(through(stub) - site) & 0x3ffffff); *site != bl) jitWrite(site, &bl, 1);
+  for (auto [site, stub] : callSites) arch::relinkCall(site, arch::stubTarget(stub));
 }
-void jitShiftLines(u32* body, int delta) {
+void jitShiftLines(CodeUnit* body, int delta) {
   if (auto it = lineTabs.find(body); it != lineTabs.end()) {  // (inlined code's lines are other functions')
     for (auto& l : it->second.lines) if (!(l.second >> INL_SHIFT)) l.second += delta;
     for (auto& s : it->second.inl) if (!(s.callLine >> INL_SHIFT)) s.callLine += delta;
   }
 }
-// The hot-reload primitive: rewrite one `b target` instruction in place (single aligned 4-byte store).
-void patchStub(u32* s, void* target) {
-  u32 b = a64::B | (u32((u32*)target - s) & 0x3ffffff);
-  jitWrite(s, &b, 1);
-}
-static std::vector<u32*> unusedStubs;
-void discardStub(u32* stub) { unusedStubs.push_back(stub); }
+static std::vector<CodeUnit*> unusedStubs;
+void discardStub(CodeUnit* stub) { unusedStubs.push_back(stub); }
 uintptr_t codeIn(uintptr_t a) { return a; }  // (a patch's code is where it was: patchLayout)
 size_t jitRoom() { return SIZE_MAX; }
 uint64_t addrOut(uintptr_t a) { return a; }  // (as code: the areas are at fixed addresses, for a patch)
 uintptr_t addrIn(uint64_t a) { return (uintptr_t)a; }
-static u32 *pool, *poolEnd;  // stubs not yet handed out
-u32* newStub() {  // stubs are packed 4 bytes apart; only unpublished stubs can be reused
+static CodeUnit *pool, *poolEnd;  // stubs not yet handed out
+CodeUnit* newStub() {  // stubs are packed arch::STUB units apart; only unpublished stubs can be reused
   if (!unusedStubs.empty()) {
-    u32* stub = unusedStubs.back();
+    CodeUnit* stub = unusedStubs.back();
     return unusedStubs.pop_back(), stub;
   }
-  if (pool == poolEnd) pool = jitAlloc(1024), poolEnd = pool + 1024;
-  patchStub(pool, trap);
-  return pool++;
-}
-u32* ffiCode(Ext* e) {  // x7 = e; b rt_ffi
-  using namespace a64;
-  Code k{{ldr(16, 28, HOFF(H_FFI)), br(16)}, {}, {}, "<extern>", ""};
-  for (u32 hw = 4; hw-- > 0;) k.c.insert(k.c.begin(), (hw ? movk : movz)(7, (uintptr_t)e >> (16 * hw) & 0xffff, hw));
-  return jitInstall(k);
-}
-u32* staleThunk(int sym) {  // x1 = caller's return address (b from the stub leaves x30 intact)
-  using namespace a64;
-  Code k{{mov(1, 30), movz(0, sym & 0xffff, 0), movk(0, (u32)sym >> 16, 1), ldr(16, 28, HOFF(H_STALE)), blr(16)}, {}, {}, "<stale>", ""};
-  return jitInstall(k);
-}
-V vmEnter(void* code, V* args) { return enter(code, args, vm); }
-static_assert(offsetof(VM, padTo) == PADOFF && offsetof(VM, padBuf) == PADOFF + 8);
-void* padStub(int arity) {  // one per arity, shared by every function: what to call is in vm->padTo
-  using namespace a64;
-  static Mutex mu;
-  static void* made[66];
-  Locked l(mu);
-  void*& s = made[arity];
-  if (s) return s;
-  Code k{{addi(8, 28, PADOFF & 0xfff), addhi(8, 8, PADOFF >> 12), ldr(16, 8, 0), addi(8, 8, 8)}, {}, {}, "<arguments>", ""};  // x8 = vm->padBuf
-  for (int i = 0; i < arity && i < 8; i++) k.c.push_back(ldr(i, 8, 8 * i));
-  k.c.push_back(br(16));
-  return s = jitInstall(k);
+  if (pool == poolEnd) pool = jitAlloc(1024 * arch::STUB), poolEnd = pool + 1024 * arch::STUB;
+  patchStub(pool, arch::trapCode);
+  return std::exchange(pool, pool + arch::STUB);
 }
 bool readFile(const std::string& path, std::string& out) {
   FILE* f = fopen(path.c_str(), "rb");
@@ -416,6 +380,19 @@ bool guardCompile(void (*f)(void*), void* ctx, std::string* err, bool* atEnd) {
   }
   return true;
 }
+std::string exePath() {
+  char b[4096];
+#if __APPLE__
+  uint32_t n = sizeof b;
+  if (_NSGetExecutablePath(b, &n)) return "";
+#else
+  ssize_t k = readlink("/proc/self/exe", b, sizeof b - 1);
+  if (k <= 0) return "";
+  b[k] = 0;
+#endif
+  char r[PATH_MAX];
+  return realpath(b, r) ? r : "";
+}
 std::string canonicalPath(const std::string& p) {
   char* r = realpath(p.c_str(), nullptr);
   std::string s = r ? r : p;
@@ -425,8 +402,8 @@ bool deferTestLibraries, hasTestLibraries;
 void (*enterNativeTest)();
 void* externLookup(const std::string& lib, const std::string& name, const char** err) {
   if (deferTestLibraries) return hasTestLibraries = true, (void*)1;  // checked by the native test preflight
-  void* h = lib.empty() ? RTLD_DEFAULT : dlopen(lib.c_str(), RTLD_LAZY);
-  if (!h) return *err = "cannot load", nullptr;
+  void* h = lib.empty() ? RTLD_DEFAULT : dlopen(lib.c_str(), RTLD_LAZY);  // (glibc's RTLD_DEFAULT is null)
+  if (!lib.empty() && !h) return *err = "cannot load", nullptr;
   return dlsym(h, name.c_str());
 }
 void sleepFor(double s) {
@@ -436,28 +413,30 @@ void sleepFor(double s) {
 }
 void threadInit() {  // this thread's stack, for the GC and the JIT's overflow checks
   pthread_t self = pthread_self();
+#if __APPLE__
   stackTop = (uintptr_t*)pthread_get_stackaddr_np(self);
   vm->limit = (char*)stackTop - pthread_get_stacksize_np(self) + (256 << 10);
+#else
+  pthread_attr_t a;
+  void* lo = nullptr;
+  size_t size = 0;
+  pthread_getattr_np(self, &a), pthread_attr_getstack(&a, &lo, &size), pthread_attr_destroy(&a);
+  stackTop = (uintptr_t*)((char*)lo + size);
+  vm->limit = (char*)lo + (256 << 10);
+#endif
 }
 void platformInit() {
   threadInit();
-  vm->helpers[H_FFI] = (void*)rt_ffi, vm->helpers[H_HOT] = (void*)rt_hot, vm->helpers[H_DEOPT] = (void*)tierDeopt;
-  jit = (uint8_t*)mmap(fixedJit, JIT_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+  vm->helpers[H_DEOPT] = (void*)tierDeopt;
+#if __APPLE__
+  int jitFlags = MAP_PRIVATE | MAP_ANON | MAP_JIT;
+#else
+  int jitFlags = MAP_PRIVATE | MAP_ANON | (fixedJit ? MAP_FIXED_NOREPLACE : 0);
+#endif
+  jit = (uint8_t*)mmap(fixedJit, JIT_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, jitFlags, -1, 0);
   if (jit == MAP_FAILED) perror("mmap"), exit(1);
   if (fixedJit && jit != fixedJit) fputs("fut: the JIT's area isn't free at its fixed address\n", stderr), exit(1);
-  using namespace a64;
-  Code t{{ldr(16, 28, HOFF(H_UNDEF)), blr(16)}, {}, {}, "<undefined>", ""};
-  trap = jitInstall(t);
-  // enter(code, args, vm): x8 = args, read past the 8th (vmEnter: 8 values, or as many as the callee takes); save the callee-saved regs we pin (x26 stack limit, x27 QNAN, x28 VM), load args, call.
-  Code e{{stp_pre(29, 30), addi(29, SP, 0), stp_pre(26, 27), stp_pre(28, 19), mov(9, 0), mov(28, 2), ldr(26, 28, 8),
-          movz(27, 0x7ffc, 3), mov(10, 1)}, {}, {}, "<enter>", ""};
-  for (u32 i = 0; i < 8; i++) e.c.push_back(ldr(i, 10, i * 8));
-  for (u32 i : {mov(8, 10), blr(9), ldp_post(28, 19), ldp_post(26, 27), ldp_post(29, 30), RET}) e.c.push_back(i);
-  enter = (V(*)(void*, const V*, VM*))jitInstall(e);
-  // o.m as a value (rt.cpp boundMethod): x0 = the closure over [o, m]; m's code, with x0 = o (the window, x8, has
-  // the closure first: never read there)
-  Code b{{andaddr(9, 0), ldr(0, 9, CLO_ENV), ldr(16, 9, CLO_ENV + 8), andaddr(16, 16), ldr(16, 16, offsetof(Fn, code)), br(16)}, {}, {}, "<method value>", ""};
-  boundCode = jitInstall(b);
+  arch::init();
 }
 
 // ---------------- patches (patch.cpp): the code as it is, and its tables ----------------
@@ -476,22 +455,22 @@ void jitPatchState(StateIO& io) {  // the code, as it is, and its tables
   std::vector<uint8_t> code(jit, jit + jitUsed);
   io.bytes(code);
   if (io.loading) {  // only the words that differ, each a single aligned store: code still runs (stubs, call sites)
-    if (code.size() > JIT_SIZE || code.size() < jitUsed || code.size() % 4) stateFail("code that isn't the last patch's and more");
-    JitBatch b;
-    u32 *to = (u32*)jit, *from = (u32*)code.data();
-    for (size_t i = 0, n = code.size() / 4; i < n; i++)
+    if (code.size() > JIT_SIZE || code.size() < jitUsed || code.size() % 8) stateFail("code that isn't the last patch's and more");
+    JitBatch b;  // (8-byte words: an x86_64 stub is one)
+    uint64_t *to = (uint64_t*)jit, *from = (uint64_t*)code.data();
+    for (size_t i = 0, n = code.size() / 8; i < n; i++)
       if (to[i] != from[i]) __atomic_store_n(&to[i], from[i], __ATOMIC_RELAXED), dirtyLo = std::min(dirtyLo, (uint8_t*)&to[i]), dirtyHi = std::max(dirtyHi, (uint8_t*)&to[i + 1]);
     jitUsed = code.size(), applied = true;
-    if (isolates > 1) sys_icache_invalidate(jit, jitUsed);
+    if (isolates > 1) flushCode(jit, jitUsed);
   }
-  std::vector<std::pair<u32*, size_t>> fb(freeBlocks.begin(), freeBlocks.end());
-  std::vector<std::pair<u32*, u32*>> cs(callSites.begin(), callSites.end());
+  std::vector<std::pair<CodeUnit*, size_t>> fb(freeBlocks.begin(), freeBlocks.end());
+  std::vector<std::pair<CodeUnit*, CodeUnit*>> cs(callSites.begin(), callSites.end());
   io.pods(fb), io.pods(cs), io.pods(retired), io.pods(unusedStubs), io.raw(pool), io.raw(poolEnd);
   if (io.loading) freeBlocks = {fb.begin(), fb.end()}, callSites = {cs.begin(), cs.end()};
   io.section("lines");
-  std::vector<u32*> at;
+  std::vector<CodeUnit*> at;
   for (auto& [p, t] : lineTabs) at.push_back(p);
-  io.each(at, [&](u32*& p) {
+  io.each(at, [&](CodeUnit*& p) {
     io.raw(p);
     LineTab& t = lineTabs[p];
     io.raw(t.hi), io.str(t.name), io.str(t.file), io.pods(t.lines);

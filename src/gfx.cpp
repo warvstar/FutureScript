@@ -1,6 +1,7 @@
 // Graphics: one window showing a pixel buffer. Drawing is plain memory writes; present() shows the frame and
 // handles the window's events. Natively AppKit is reached through the Objective-C runtime and loaded on first use,
-// so programs that never open a window pay nothing for it; in wasm the host draws the buffer on a canvas.
+// so programs that never open a window pay nothing for it; in wasm the host draws the buffer on a canvas. Linux has
+// no window yet.
 #include "fut.h"
 #include <algorithm>
 struct Pt { double x, y; };
@@ -39,7 +40,7 @@ static V n_present() {
   return fflush(stdout), boxb(host_present(px.data(), W, H));
 }
 void gfxPump() {}
-#else
+#elif __APPLE__
 #include <dlfcn.h>
 extern "C" void *objc_msgSend(), *objc_getClass(const char*), *sel_registerName(const char*);  // the Objective-C runtime
 using id = void*;
@@ -111,6 +112,15 @@ static V n_present() {  // show the frame, handle events, wait for the next 1/60
   else sleepFor(next - t);
   return boxb(msg<bool>(win, "isVisible"));
 }
+#else  // Linux: no window system yet (a server has no display); the pixel buffer and its drawing still work
+extern "C" __attribute__((visibility("default"), used)) void fut_on_present(void (*)(void*), void*) {}
+static V n_window(V w, V h) {
+  W = clip(NUM(w, "window"), 4096), H = clip(NUM(h, "window"), 4096);
+  ERR("@host window() needs a display: none here (on Linux fut has no window system yet)");
+}
+static V n_present() { ERR("@host present() before window()"); }
+void gfxPump() {}
+static Pt screenSize() { return {(double)W, (double)H}; }
 #endif
 
 static V n_clear(V c) { return std::fill(px.begin(), px.end(), COLOR(c, "clear")), NIL; }

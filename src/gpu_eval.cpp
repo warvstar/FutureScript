@@ -38,10 +38,18 @@ namespace {
 using W = uint32_t;
 float F(W w) { float f; memcpy(&f, &w, 4); return f; }
 W B(float f) { W w; memcpy(&w, &f, 4); return w; }
-double litD(double n) {  // a literal as its WGSL reads it: written to 9 digits (wgsl.cpp)
+double litD(double n) {  // a literal as its WGSL reads it: written to 9 digits (wgsl.cpp); the last few kept (an
+                         // evaluator reads its literals again and again)
+  struct Seen { uint64_t bits; double d; bool set; };
+  static thread_local Seen seen[64];
+  uint64_t bits;
+  memcpy(&bits, &n, 8);
+  Seen& e = seen[(bits * 0x9e3779b97f4a7c15ull) >> 58];
+  if (e.set && e.bits == bits) return e.d;
   char b[40];
   snprintf(b, sizeof b, "%.9g", n);
-  return strtod(b, nullptr);
+  e = {bits, strtod(b, nullptr), true};
+  return e.d;
 }
 float lit(double n) { return (float)litD(n); }  // and as an f32
 // WGSL's pow(x, y) is exp2(y * log2(x)): with x < 0 (or 0 and y <= 0) there is no result, and GPUs give NaN
@@ -1447,9 +1455,13 @@ struct Gang {
 
   const Node& at(int x) { return u.nodes[x]; }
   int kid(const Node& n, int i) { return u.kid(n, i); }
-  int words(int t) { return r.words(t); }
+  int words(int t) { return t <= BOOL || t == I32 ? 1 : r.words(t); }  // (the usual ones inline)
   static int first(M m) { return std::countr_zero(m); }
   template <class F> static void each(M m, F&& f) {
+    if (m == ~M(0)) {  // every lane of 64: a plain loop, which the compiler makes vector code of where it can
+      for (int l = 0; l < 64; l++) f(l);
+      return;
+    }
     for (; m; m &= m - 1) f(first(m));
   }
   W* slotOf(int l, int s) { return fr->w + (size_t)l * fr->size + (*fr->at)[s]; }
@@ -1958,6 +1970,8 @@ struct Gang {
   }
 };
 
+#include "gpu_vec.h"
+
 // ---- between fut's values and words ----
 void wordsOf(const Unit& u, Run& r, V v, int t, W* out, Why what) {
   if (isAtomic(t)) t = atomicOf(t);  // (its number)
@@ -2105,8 +2119,10 @@ V n_gpuCall2(V s, V a, V b) { V v[] = {a, b}; return gpuCall(s, v); }
 V n_gpuCall3(V s, V a, V b, V c) { V v[] = {a, b, c}; return gpuCall(s, v); }
 V n_gpuCall4(V s, V a, V b, V c, V d) { V v[] = {a, b, c, d}; return gpuCall(s, v); }
 V n_gpuCall5(V s, V a, V b, V c, V d, V e) { V v[] = {a, b, c, d, e}; return gpuCall(s, v); }
+#if !__x86_64__
 V n_gpuCall6(V s, V a, V b, V c, V d, V e, V f) { V v[] = {a, b, c, d, e, f}; return gpuCall(s, v); }
 V n_gpuCall7(V s, V a, V b, V c, V d, V e, V f, V g) { V v[] = {a, b, c, d, e, f, g}; return gpuCall(s, v); }
+#endif
 
 // A quad of 4 pixels, (x, y) (x+1, y) (x, y+1) (x+1, y+1), running f (u.fns.back()) as a GPU runs a fragment: its
 // derivatives (math.dpdx, ...) are the differences between them. Each lane runs alone, again and again, each run up to
@@ -2962,6 +2978,8 @@ V n_gpuDispatch(V f, V o) {
     Run r{u};
     r.gs = &w.groups, r.threaded = threaded, r.cache = threaded ? &w.cache : nullptr;
     int last = (int)u.fns.size() - 1, aw = r.argWords(last);
+    std::optional<Vec> vec;  // the fn compiled for a gang (when its invocations don't meet)
+    if (!meets && shared.empty() && !getenv("FUT_NOVEC")) vec.emplace(u, r);
     uint64_t total = w1 * size;
     for (uint64_t g0 = w0 * size; g0 < total;) {
       uint64_t wg = g0 / size, end = std::min<uint64_t>(total, g0 + gang);
@@ -2982,6 +3000,7 @@ V n_gpuDispatch(V f, V o) {
         }
         if (subgroupIn >= 0) args[(size_t)subgroupIn * n + k] = l % subgroup, args[(size_t)(subgroupIn + 1) * n + k] = subgroup;
       }
+      if (vec && vec->ok && vec->run(args.data(), n)) { g0 = end; continue; }
       Gang g(u, r, n);
       if (meets) g.sub = (int)subgroup;
       g.call(last, args.data(), n == 64 ? ~Gang::M(0) : (Gang::M(1) << n) - 1, out.data());
@@ -3195,7 +3214,10 @@ void frames(Unit& u) {
 void gpuEvalInit() {
   native<gpu::n_gpuCall>("gpu@call"), native<gpu::n_gpuCall0>("gpu@call0"), native<gpu::n_gpuCall1>("gpu@call1"),
       native<gpu::n_gpuCall2>("gpu@call2"), native<gpu::n_gpuCall3>("gpu@call3"), native<gpu::n_gpuCall4>("gpu@call4"),
-      native<gpu::n_gpuCall5>("gpu@call5"), native<gpu::n_gpuCall6>("gpu@call6"), native<gpu::n_gpuCall7>("gpu@call7"), native<gpu::n_gpuPack>("gpuPack"), native<gpu::n_gpuUnpack>("gpuUnpack");
+      native<gpu::n_gpuCall5>("gpu@call5"), native<gpu::n_gpuPack>("gpuPack"), native<gpu::n_gpuUnpack>("gpuUnpack");
+#if !__x86_64__  // (a native's arguments come in registers: System V has six)
+  native<gpu::n_gpuCall6>("gpu@call6"), native<gpu::n_gpuCall7>("gpu@call7");
+#endif
   native<gpu::n_gpuQuad>("gpuQuad"), native<gpu::n_gpuDraw>("gpuDraw"), native<gpu::n_gpuDispatch>("gpuDispatch");
   native<gpu::n_barrier>("workgroupBarrier"), native<gpu::n_barrier>("storageBarrier"), native<gpu::n_elect>("subgroupElect");
   for (const char* n : {"subgroupAdd", "subgroupMul", "subgroupMin", "subgroupMax", "subgroupAnd", "subgroupOr", "subgroupXor",

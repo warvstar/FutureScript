@@ -304,7 +304,7 @@ struct Fun {  // per-function emission state
   int depth = 0, maxd = 0, label = 0, nreg = 0, maxreg = 0, nfreg = 0, maxfreg = 0, scope = 0, cls = -1, selfHome = 0, cloHome = 0;
   int fsaves = 0;  // arm64: right() operands kept in d24.. (Gen::saveLeft)
   int blocks = 0;      // wasm: structured blocks open at this point
-  u32* stub = nullptr; // wasm: a top-level function's stub (direct calls reach its body; see Gen::finish)
+  CodeUnit* stub = nullptr; // wasm: a top-level function's stub (direct calls reach its body; see Gen::finish)
   int vmLocal = -1;    // wasm: the i32 local holding the VM block's address (read from global 1 on entry), once used
   std::vector<int> wloc, wlocf;  // wasm: the i64 / f64 wasm local caching each frame slot used as a home (-1: none)
   std::vector<bool> wnum;         // wasm: homes of locals that start as numbers: cached in f64 locals
@@ -370,7 +370,7 @@ struct CState {
   Tok cur, prev;
   const char* prevEnd = "";  // just past prev (source text of an expression: its first token's p to here)
   Fun* F = nullptr;
-  u32* deopt = nullptr;  // tier 2: the tier-1 body a failed entry guard runs instead
+  CodeUnit* deopt = nullptr;  // tier 2: the tier-1 body a failed entry guard runs instead
   bool lexAtEnd = false;
   bool collectErrors = false;
   CompileCheck* editorCheck = nullptr;

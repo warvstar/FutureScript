@@ -398,7 +398,7 @@ struct Gen : CState {
   // Else, and for stores inside a transaction (which save the list or buffer first), the helper.
   void index(bool set) {
     Jumps miss;
-    int ic = cache();  // its key is zeroed when the index isn't a list's fast path (the optimizing tier's feedback)
+    int ic = cache();  // its key is zeroed when the index isn't a list's fast path; a buffer's type goes in its val's top byte (the optimizing tier's feedback)
     F->indexSites.push_back(ic);
     auto missed = [&] { E(addhi(12, 28, IOFF(ic) >> 12)), E(str(31, 12, IOFF(ic) & 0xfff)); };
     isObject(miss);
@@ -425,6 +425,7 @@ struct Gen : CState {
     E(fmovdx(16, 1)), E(fcmpz(16)), miss.push_back(E(bcond(LT)));
     E(ldr(12, 9, BUF_N)), E(ucvtf(17, 12)), E(fcmp(16, 17)), miss.push_back(E(bcond(PL)));
     E(fcvtzu(10, 16)), E(ldr(11, 9, BUF_P)), E(ldrbo(12, 9, BUF_ET));
+    E(addhi(13, 28, IOFF(ic) >> 12)), E(0x39000000 | ((IOFF(ic) & 0xfff) + 15) << 10 | 13 << 5 | 12);  // strb: its cache's val's top byte = the type
     if (set) E(fmovdx(18, 2));
     // Each element type: a load widens to a double (an f32 NaN goes to the helper, which boxes it); a store of a whole
     // number type converts, and checks the conversion was exact and in range (else the helper raises).
@@ -603,7 +604,7 @@ struct Gen : CState {
     patch(have);
     args(base, n + 1), E(blr(9)), F->depth = base, F->calls = true;
   }
-  void callDirect(int base, int n, u32* stub) {  // a known top-level fn: `bl` to its body (relinked on reload); last arg in x0
+  void callDirect(int base, int n, CodeUnit* stub) {  // a known top-level fn: `bl` to its body (relinked on reload); last arg in x0
     if (n > 8) st(0, slot());
     else if (n > 1) E(mov(n - 1, 0));
     args(base, n > 8 ? n : n - 1), F->k.rel.push_back({here(), stub}), E(BL), F->depth = base, F->calls = true;

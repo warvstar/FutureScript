@@ -19,6 +19,27 @@
 
 using V = uint64_t;
 using u32 = uint32_t;
+// CodeUnit: what machine code is counted in, and what a code address points at: an instruction on arm64 (each is 4
+// bytes), a byte on x86_64. (In wasm a code address is a function-table slot, never dereferenced.)
+#if __x86_64__
+using CodeUnit = uint8_t;
+constexpr const char* MACHINE = "x86_64";
+constexpr size_t STUB_UNITS = 8;  // a stub, one branch (and the deopt branch that ends a guarded tier-2 body):
+constexpr int ARG_REGS = 6;       // x86_64's jmp rel32 padded to 8 bytes, which one aligned store rewrites
+#else
+using CodeUnit = u32;
+constexpr const char* MACHINE = "arm64";
+constexpr size_t STUB_UNITS = 1;
+constexpr int ARG_REGS = 8;  // the arguments a call passes in registers (System V's six on x86_64); the rest, the window
+#endif
+// --asm: the command that assembles base.s (the listing) and disassembles it
+inline std::string disassembleCmd(const std::string& base) {
+#if __APPLE__
+  return std::string("clang -c -arch ") + MACHINE + " " + base + ".s -o " + base + ".o && otool -tV " + base + ".o | tail -n +2";
+#else
+  return std::string("clang -c --target=") + MACHINE + "-linux-gnu " + base + ".s -o " + base + ".o && objdump -d --no-show-raw-insn " + base + ".o | tail -n +7";
+#endif
+}
 #ifdef __wasm__
 constexpr bool WASM = true;  // the WebAssembly build (wasm.cpp, gen_wasm.h)
 #else
@@ -479,7 +500,7 @@ extern u32 icEpoch;  // bumped whenever method tables may have changed
 void clearICs();
 void reshape(Class*);  // after its layout grew: what JIT constructors allocate for it
 
-struct Global { int slot = -1, cell = -1; char kind = 'v'; u32* stub = nullptr; Obj* o = nullptr; bool inited = false; uint64_t type = 0; int typeSite = -1; };  // kind: v f c n(ative); type: a var's declared type
+struct Global { int slot = -1, cell = -1; char kind = 'v'; CodeUnit* stub = nullptr; Obj* o = nullptr; bool inited = false; uint64_t type = 0; int typeSite = -1; };  // kind: v f c n(ative); type: a var's declared type
 extern std::deque<Global> globals;  // by symbol (slot -1: not declared); a deque, so references survive growth
 extern std::vector<V> consts;       // GC roots forever
 Global& global(int sym);
@@ -544,10 +565,10 @@ void symbolsState(StateIO&), globalsState(StateIO&), imageState(StateIO&), types
     effectsState(StateIO&), expectsState(StateIO&), propsState(StateIO&), sharedState(StateIO&), gpuState(StateIO&);
 
 // ---- JIT ----
-#if __wasm__
+#if __wasm__  // (Word: what a Code is built of)
 using Word = uint8_t;
 #else
-using Word = u32;
+using Word = CodeUnit;
 #endif
 // A function the optimizing tier inlined into a body: its frame, for stack traces. A line in Code::lines at or past
 // 1 << 24 is inlined code's: (site + 1) << 24 | its line in that function; callLine is the caller's (inlined too, maybe).
@@ -555,23 +576,23 @@ struct InlineSite { std::string name, file; int callLine; };
 constexpr int INL_SHIFT = 24;
 struct Code { std::vector<Word> c; std::vector<std::pair<int, void*>> rel; std::vector<std::pair<int, int>> lines; std::string name, file;
              std::vector<uint8_t> wlocals, relKind; std::vector<std::pair<int, uint8_t>> hints; std::vector<InlineSite> inl; };  // wasm: extra locals, rel kinds, branch hints
-u32* jitInstall(Code&);
+CodeUnit* jitInstall(Code&);
 struct JitBatch { JitBatch(); ~JitBatch(); };  // hold code writable across many writes; one icache flush at the end
-void jitRetire(u32* body);     // body was replaced; free it once no frame returns into it
+void jitRetire(CodeUnit* body);     // body was replaced; free it once no frame returns into it
 void jitCollect();
 void jitForked();  // in a child after fork(): put this thread's view of JIT memory back in execute mode
 size_t jitLive();  // bytes of machine code currently allocated
 size_t jitRoom();  // how many more bodies the next install can take (the interpreter's trampolines), else SIZE_MAX
-void jitShiftLines(u32* body, int delta);
-u32* newStub();
+void jitShiftLines(CodeUnit* body, int delta);
+CodeUnit* newStub();
 uintptr_t codeIn(uintptr_t);  // a client applying a patch: its code address (wasm: table slot) for the server's
-void discardStub(u32*);  // a stub whose code was never published
-void patchStub(u32* stub, void* target);
-u32* staleThunk(int sym);
+void discardStub(CodeUnit*);  // a stub whose code was never published
+void patchStub(CodeUnit* stub, void* target);
+CodeUnit* staleThunk(int sym);
 void tierUp(void* tier, u32 numArgs);  // compile a hot function again (numArgs: which arguments were numbers)
-u32* tierOSR(void* tier, int loop);    // wasm: the optimized code a tier-1 frame in that loop carries on in, or nullptr
+CodeUnit* tierOSR(void* tier, int loop);    // wasm: the optimized code a tier-1 frame in that loop carries on in, or nullptr
 void tierUpSampled(void* ra);          // a loop in the tier-1 code at ra was running when the sampler ticked
-u32* codeStartOf(void* pc);            // the compiled code holding pc (codeMu held)
+CodeUnit* codeStartOf(void* pc);            // the compiled code holding pc (codeMu held)
 // Code a server compiled (tools/wasm-reloc) names its tiers by the server's address: a client that has no such tier
 // (fut-run.wasm, or fut.wasm applying patches) tells its host (tierElsewhere, fut.js opts.hot), whose server compiles
 // it (tierUpFor, fut_tier_up: 1 if it did; 0 for anything not its tier, since a client sent it) into a patch.
@@ -585,9 +606,9 @@ extern bool optWasm, osrWasm;  // osrWasm: and OSR (flag 64 turns it off: fut.js
 // an extern fn. sig/ret: d(ouble) i(nt) l(ong) p(ointer) s(tring) v(oid); stub: set for a module this build doesn't load
 // (a js module natively): calling it raises this ([host]) instead
 struct Ext { void* fn; int n, sym; char ret, sig[8]; const char* stub; };
-u32* ffiThunk(void* fn, const std::string& sig, char ret, int sym, const std::string& stub = "");  // code calling C function fn (see extern)
+CodeUnit* ffiThunk(void* fn, const std::string& sig, char ret, int sym, const std::string& stub = "");  // code calling C function fn (see extern)
 [[noreturn]] void ffiStub(Ext* e);  // raises e->stub
-u32* ffiCode(Ext*);            // the platform's thunk for it
+CodeUnit* ffiCode(Ext*);            // the platform's thunk for it
 char ffiCheck(Ext*, int i, V v);  // argument i's type letter; raises if v does not fit it
 V vmCall(void* code, std::initializer_list<V> args = {});
 V vmEnter(void* code, V* args);  // args: 8 values
@@ -645,6 +666,14 @@ bool saveFile(const std::string& path, const std::string* text);  // null text: 
 bool listDir(const std::string& path, std::vector<std::string>& out);  // a directory's entries, sorted (false: not one)
 extern std::vector<std::string> programArgs;  // what follows the program's file on the command line: args()
 std::string canonicalPath(const std::string& path);
+std::string exePath();
+template <class Stat> const auto& statModified(const Stat& st) {  // a struct stat's st_mtim, as a timespec
+#if __APPLE__
+  return st.st_mtimespec;
+#else
+  return st.st_mtim;
+#endif
+}  // the running binary's file, links resolved ("" if unknown; native only)
 #if !__wasm__
 extern bool deferTestLibraries, hasTestLibraries;
 extern void (*enterNativeTest)();  // from a clean test child, exec before the first foreign call or host I/O
@@ -679,8 +708,9 @@ void method(K k, int sym, void* f, int arity);
 bool builtinMethod(K k, int sym);   // does a k (list, str, ...) have the method sym
 std::string builtinMethods(K k);    // its methods, for messages
 std::string memberHint(K k, const std::string& name, bool call, const std::string& x);  // "; use x.len() ..." or ""
-template <auto f> void native(const char* name) { native(name, callable<f>(), nargs(f)); }
-template <auto f> void method(K k, int sym) { method(k, sym, callable<f>(), nargs(f)); }
+// (JIT code passes a builtin's arguments in registers: as many as the machine has for them)
+template <auto f> void native(const char* name) { static_assert(WASM || nargs(f) <= ARG_REGS); native(name, callable<f>(), nargs(f)); }
+template <auto f> void method(K k, int sym) { static_assert(WASM || nargs(f) <= ARG_REGS); method(k, sym, callable<f>(), nargs(f)); }
 void gpuInit();  // wgsl(f): a gpu fn's translation (wgsl.cpp)
 void gfxInit(), gfxPump();  // window, drawing, input (gfx.cpp)
 std::string toStr(V, bool quote = false);

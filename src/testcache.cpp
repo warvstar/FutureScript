@@ -13,7 +13,6 @@
 #include <unordered_map>
 #include <unordered_set>
 #if !__wasm__
-#include <mach-o/dyld.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -114,11 +113,11 @@ uint64_t unhex(const std::string& s) { return strtoull(s.c_str(), nullptr, 16); 
 
 #if !__wasm__
 std::string binaryId() {  // the fut that recorded a trace: another build may run the same code differently
-  char path[4096];
-  uint32_t n = sizeof path;
+  std::string path = exePath();
   struct stat st;
-  if (_NSGetExecutablePath(path, &n) || stat(path, &st)) return "";
-  return hex((uint64_t)st.st_size) + "-" + hex((uint64_t)st.st_mtimespec.tv_sec * 1000000000ull + st.st_mtimespec.tv_nsec) + "-" + hex((uint64_t)st.st_ino);
+  if (path.empty() || stat(path.c_str(), &st)) return "";
+  const auto& m = statModified(st);
+  return hex((uint64_t)st.st_size) + "-" + hex((uint64_t)m.tv_sec * 1000000000ull + m.tv_nsec) + "-" + hex((uint64_t)st.st_ino);
 }
 #else
 std::string binaryId() { return ""; }

@@ -8,6 +8,9 @@
 #include <cstdlib>
 double fsin(double), fcos(double), ftan(double), fasin(double), facos(double), fatan(double), fatan2(double, double),
     fexp(double), flog(double), flog2(double), flog10(double), fpow(double, double), fcbrt(double), fhypot(double, double);
+// glibc's cbrt is up to 3 ulp off; cbrtl (quad precision on arm64 Linux, extended on x86_64) rounded is correct to the
+// last bit. On macOS long double is double, and cbrtl is cbrt.
+static double cbrtRef(double x) { return (double)cbrtl((long double)x); }
 static int64_t ord(double x) { int64_t i; memcpy(&i, &x, 8); return i < 0 ? INT64_MIN - i : i; }
 static double ulps(double a, double b) {
   if (a != a && b != b) return 0;
@@ -26,7 +29,7 @@ int main(int argc, char** argv) {
             {"acos", facos, ::acos, -1, 1}, {"atan", fatan, ::atan, -50, 50}, {"atan wide", fatan, ::atan, 1e-300, 1e300, true},
             {"exp", fexp, ::exp, -745, 709.7}, {"exp small", fexp, ::exp, -1, 1}, {"log", flog, ::log, 1e-310, 1e308, true},
             {"log near 1", flog, ::log, 0.5, 2}, {"log at 1", flog, ::log, 1 - 1e-6, 1 + 1e-6}, {"log2", flog2, ::log2, 1e-300, 1e300, true}, {"log10", flog10, ::log10, 1e-300, 1e300, true},
-            {"cbrt", fcbrt, ::cbrt, 1e-300, 1e300, true}};
+            {"cbrt", fcbrt, cbrtRef, 1e-300, 1e300, true}};
   int bad = 0;
   for (auto& c : cs) {
     double worst = 0, at = 0;

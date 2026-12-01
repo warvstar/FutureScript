@@ -234,7 +234,7 @@ size_t advanceColumn(size_t column, std::string_view text) {
   return newline == NoToken ? column + text.size() : text.size() - newline - 1;
 }
 
-std::string format(std::string_view src, const std::vector<Piece>& pieces, bool views) {
+std::string formatPieces(std::string_view src, const std::vector<Piece>& pieces, bool views) {
   struct Indent {
     size_t open, base;
     size_t originalAlign = 0, align = 0;
@@ -329,7 +329,7 @@ std::string formatSource(std::string_view src, std::string* err) {
       markViewClasses(input, pieces);
       markViewNumbers(input, pieces);
     }
-    auto out = format(input, pieces, views);
+    auto out = formatPieces(input, pieces, views);
     if (sameTokens(input, pieces, out)) return out;
     message = "formatting would change the token stream or a significant line break";
   }

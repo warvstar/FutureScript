@@ -1,0 +1,15 @@
+{
+  "name": "fut-x64-probe",
+  "main": "src/index.js",
+  "compatibility_date": "2025-10-08",
+  "workers_dev": true,
+  "containers": [
+    {
+      "class_name": "Probe",
+      "scheduling_policy": "durable_object",
+      "images": { "base": { "dockerfile": "./Dockerfile" } }
+    }
+  ],
+  "durable_objects": { "bindings": [{ "class_name": "Probe", "name": "PROBE" }] },
+  "exports": { "Probe": { "type": "durable-object", "storage": "sqlite" } }
+}

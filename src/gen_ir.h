@@ -150,7 +150,7 @@ struct Gen : CState {
   bool osrIn = false;
   void* osrTier = nullptr;            // the tier compiled (wasm: REENTER's)
   std::map<int, int> loopDepth;       // each loop's (Loop::ord) frame depth at its top (wasm: REENTER's)
-  u32* osrCode = nullptr;  // the code (tier2())
+  CodeUnit* osrCode = nullptr;  // the code (tier2())
   void imm(u32 r, V v) { fn.line = line(), wr(r, fn.konst(v)); }
   void mv(u32 d, u32 s) { wr(d, rd(s)); }
   void addImm(u32 r, u32 k) { wr(r, add({.op = ir::ADDI, .a = rd(r), .k = k})); }
@@ -175,6 +175,16 @@ struct Gen : CState {
   int fhome() { return mark(slot(), true); }
   int numHome() { return fhome(); }
   bool isFReg(int h) { return h >= 0 && h < (int)F->wnum.size() && F->wnum[h]; }
+#elif __x86_64__
+  // Homes as tier 1's (gen_x64.h): three registers (rbx, r12, r13: variables 19..21), then frame slots, numbers too,
+  // so a loop's locals are where tier 1 keeps them and OSR can take its frame (Fun::loopSigs)
+  int home() {
+    if (F->nreg < 3 && !F->noRegs) return F->maxreg = std::max(F->maxreg, ++F->nreg), -F->nreg;
+    return slot();
+  }
+  int fhome() { return home(); }
+  int numHome() { return home(); }
+  bool isFReg(int) { return false; }
 #else
   int home() {
     if (F->nreg < 7 && !F->noRegs) return F->maxreg = std::max(F->maxreg, ++F->nreg), -F->nreg;
@@ -191,7 +201,7 @@ struct Gen : CState {
   void ldl(u32 r, int h) { wr(r, fn.read(hv(h))); }
   void unload(u32, int) {}
   void stl(u32 r, int h) { unprove(h), fn.write(hv(h), rd(r)); }
-  void stn(u32 r, int h) { stl(r, h); }
+  void stn(u32 r, int h) { unprove(h), fn.write(hv(h), provenNum(rd(r))); }  // (a number: checked first, as tier 1 relies on)
   void param(int i, int h) {
     if (!F->inl) F->npar = std::max(F->npar, i + 1);  // (wasm: the argument window's slots, as gen_wasm.h's)
     fn.write(hv(h), F->inl ? inls.back().args.at(i) : fn.param(i));
@@ -308,6 +318,8 @@ struct Gen : CState {
     fn.stub = F->stub, fn.deopt = deopt, fn.npar = F->npar, fn.reSlots = F->maxd - F->npar;
 #if __wasm__
     Code k = lowerWasm(fn);
+#elif __x86_64__
+    Code k = lowerX64(fn);
 #else
     Code k = lowerA64(fn);
 #endif
@@ -519,7 +531,7 @@ struct Gen : CState {
   }
 
   // ---- calls ----
-  void callDirect(int base, int n, u32* stub) {  // (more than 8: lower_a64.h passes them in the window)
+  void callDirect(int base, int n, CodeUnit* stub) {  // (more than 8: lower_a64.h passes them in the window)
     ir::Ins c{.op = ir::CALL, .k = (int64_t)(uintptr_t)stub};
     for (int i = 0; i < n - 1; i++) c.args.push_back(fn.read(1000 + base + i));
     if (n) c.args.push_back(rd(0));
@@ -656,10 +668,38 @@ struct Gen : CState {
     int ic = (*indexFeedback)[n];
     return ic && vm->ics[ic].key != 0 ? ic : 0;
   }
+  // A buffer indexed by a number (tier 1's cache saw only buffers of one type there): its number, behind checks that
+  // it is one of that type and the index in range; a store of a number to f64s or f32s too
+  static bool bufType(int et) { return et == 'd' || et == 'f' || et == 'i' || et == 'u' || et == 'b'; }
+  int bufSite(bool set) {  // the element type, or 0 (the site's place in indexN: listSite, just before)
+    size_t n = indexN - 1;
+#if __wasm__
+    return (void)set, (void)n, 0;
+#else
+    static const bool off = ::optSwitch("FUT_OPT_NOBUF");
+    if (off || pass != 1 || !speculate || !indexFeedback || n >= indexFeedback->size()) return 0;
+    int ic = (*indexFeedback)[n];
+    if (!ic || vm->ics[ic].key != 0) return 0;
+    int et = int(vm->ics[ic].val >> 56);
+    return bufType(et) && (!set || et == 'd' || et == 'f') ? et : 0;
+#endif
+  }
   void index(bool set) {
     fn.line = line();
     tick();
-    if (int ic = listSite()) {
+    int list = listSite();
+    if (int et = list ? 0 : bufSite(set)) {
+      auto fail = [&](ir::Ins b) { targets[seq - 1].push_back(fn.branch(b)); };
+      int l = rd(0), x = guardNum(rd(1)), v = set ? guardNum(rd(2)) : -1;
+      fail({.sub = ir::C_KIND, .flags = set, .a = l, .k = (int64_t)K::Buf});  // (a store: and not frozen)
+      fail({.sub = ir::C_BUFET, .a = l, .k = et});
+      if (set) fail({.sub = ir::C_NOTXN});
+      int base = add({.op = ir::BUFBASE, .a = l}), n = add({.op = ir::BUFLEN, .ty = ir::NUM, .a = l});
+      fail({.sub = ir::C_INBOUNDS, .a = x, .b = n});
+      if (set) return add({.op = ir::SETELEM, .sub = (uint8_t)et, .a = base, .b = x, .args = {v}}), wr(0, v);
+      return wr(0, add({.op = ir::ELEM, .ty = ir::NUM, .sub = (uint8_t)et, .a = base, .b = x}));
+    }
+    if (int ic = list) {
       auto fail = [&](ir::Ins b) { targets[seq - 1].push_back(fn.branch(b)); };
       int l = rd(0), x = guardNum(rd(1)), v = set ? rd(2) : -1;
       fail({.sub = ir::C_KIND, .flags = set, .a = l, .k = (int64_t)K::List});

@@ -323,7 +323,11 @@ void collect(Heap& h) {
   jmp_buf regs;
   setjmp(regs);
   uintptr_t* sp;
+#if __x86_64__
+  asm volatile("mov %%rsp, %0" : "=r"(sp));
+#else
   asm volatile("mov %0, sp" : "=r"(sp));
+#endif
   scan(g, (uintptr_t*)&regs, (uintptr_t*)((char*)&regs + sizeof regs));  // (ASan may put it off the stack)
 #endif
   scan(g, sp, stackTop);  // the current stack (a fiber's, if one is running)

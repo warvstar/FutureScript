@@ -216,12 +216,12 @@ static u32 slot() {
   u32 s = freeSlots.back();
   return freeSlots.pop_back(), s;
 }
-u32* newStub() { return (u32*)(uintptr_t)slot(); }
-void discardStub(u32* stub) { freeSlots.push_back(wa::slotOf(stub)); }
-u32* jitInstall(Code& k) {
+CodeUnit* newStub() { return (CodeUnit*)(uintptr_t)slot(); }
+void discardStub(CodeUnit* stub) { freeSlots.push_back(wa::slotOf(stub)); }
+CodeUnit* jitInstall(Code& k) {
   u32 s = slot();
   batch.push_back({std::move(k), s});
-  return (u32*)(uintptr_t)s;
+  return (CodeUnit*)(uintptr_t)s;
 }
 // fetch and fetchAll, as in sys.cpp, but the host makes the requests (its fetch(), all at once); readFile and
 // writeFile go to the host's read and save (a page: its files, or browser storage); env has no variables (nil), as
@@ -258,9 +258,9 @@ void sysInit() {
   native<n_fetch>("fetch"), native<n_fetchAll>("fetchAll"), native<n_env>("env");
   native<n_readFile>("readFile"), native<n_writeFile>("writeFile");
 }
-void patchStub(u32* stub, void* target) { ops.push_back((int32_t)wa::slotOf(stub)), ops.push_back((int32_t)wa::slotOf(target)); }
-void jitRetire(u32* body) { Locked code(codeMu); retired.push_back(wa::slotOf(body)); }  // (fut_retire: the host)
-void jitShiftLines(u32* body, int delta) {
+void patchStub(CodeUnit* stub, void* target) { ops.push_back((int32_t)wa::slotOf(stub)), ops.push_back((int32_t)wa::slotOf(target)); }
+void jitRetire(CodeUnit* body) { Locked code(codeMu); retired.push_back(wa::slotOf(body)); }  // (fut_retire: the host)
+void jitShiftLines(CodeUnit* body, int delta) {
   if (auto it = lineTabs.find(wa::slotOf(body)); it != lineTabs.end()) {  // (not an inlined function's lines: its own file's)
     for (auto& l : it->second.lines) if (!(l.second >> INL_SHIFT)) l.second += delta;
     for (auto& s : it->second.inl) if (!(s.callLine >> INL_SHIFT)) s.callLine += delta;
@@ -434,7 +434,7 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
 }
 static Code thunk(std::initializer_list<uint8_t> c, const char* nm) { Code k; k.c = c, k.name = nm; return k; }
 static void i32(Code& k, int32_t v) { k.c.push_back(wa::I32_CONST), wa::sleb(k.c, v); }
-u32* staleThunk(int sym) {  // rt_stale(sym)
+CodeUnit* staleThunk(int sym) {  // rt_stale(sym)
   using namespace wa;
   Code k = thunk({LOCAL_GET, SP, GLOBAL_SET, 0, I64_CONST}, "<stale>");  // C++ frames go below the caller's
   wa::sleb(k.c, sym), i32(k, 0), i32(k, (int32_t)slotOf(vm->helpers[H_STALE]));
@@ -468,7 +468,7 @@ static V rt_ffi(V* w, Ext* e) {
   }
   return e->ret == 'v' ? NIL : box(e->ret == 'i' ? (double)(int32_t)(int64_t)r : r);
 }
-u32* ffiCode(Ext* e) {  // rt_ffi(window, e)
+CodeUnit* ffiCode(Ext* e) {  // rt_ffi(window, e)
   using namespace wa;
   Code k = thunk({LOCAL_GET, SP, GLOBAL_SET, 0, LOCAL_GET, W}, "<extern>");
   k.c.push_back(I32_CONST), k.relKind.resize(k.rel.size()), k.rel.push_back({(int)k.c.size(), e}), k.relKind.push_back(REL_ADDR);  // (relocated: an arena's)
@@ -691,7 +691,7 @@ static void rt_hot(void* t, V* args, int n) {  // a tier-1 body reached its call
   tierUp(t, m);
 }
 static u32 rt_osr(void* t, int loop) {  // (gen_wasm.h loopCount)
-  u32* c = tierOSR(t, loop);
+  CodeUnit* c = tierOSR(t, loop);
   if (c) codeSync();  // (threads: another thread may have compiled it, and this thread's table not have it yet)
   return c ? wa::slotOf(c) : 0;
 }
@@ -1029,7 +1029,7 @@ EXPORT(fut_std) void futStd(const char* dir) { stdRoot = canonicalPath(dir); }  
 // 16 the optimizing tier (opt.cpp, lower_wasm.h) before tier 2
 // o.m as a value (rt.cpp boundMethod): a0 = the closure over [o, m]; m's code, with o as the first argument and in
 // the window's first slot (a parameter's home)
-static u32* boundThunk() {
+static CodeUnit* boundThunk() {
   using namespace wa;
   Code k = thunk({LOCAL_GET, W}, "<method value>");
   auto envAt = [&](int i) { k.c.insert(k.c.end(), {LOCAL_GET, A0, I32_WRAP, I64_LOAD, 3}), uleb(k.c, CLO_ENV + 8 * i); };
@@ -1113,7 +1113,7 @@ EXPORT(fut_pin_fn) int futPinFn(const char* nm) {  // a top-level fn, pinned for
   return g ? jsPin(box(g->o)) : -1;
 }
 EXPORT(fut_call) V futCall(int slot) { return vmCall((void*)(uintptr_t)slot); }
-EXPORT(fut_retire) void futRetire(int slot) { jitRetire((u32*)(uintptr_t)slot); }
+EXPORT(fut_retire) void futRetire(int slot) { jitRetire((CodeUnit*)(uintptr_t)slot); }
 void tierElsewhere(void* t, u32 m) { host_hot((u32)(uintptr_t)t, m); }
 EXPORT(fut_tier_up) u32 futTierUp(u32 t, u32 m) { return tierUpFor((void*)(uintptr_t)t, m & 127); }
 // n slots for a client's own code, which a server's patches know nothing of (tools/wasm-reloc: a client whose
