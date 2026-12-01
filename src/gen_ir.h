@@ -109,7 +109,7 @@ struct Gen : CState {
   bool numVal(int v) {
     v = fn.R(v);
     ir::Ins& i = fn.ins[v];
-    return i.ty == ir::NUM && (i.op == ir::CONST || i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::NUMOF ||
+    return i.ty == ir::NUM && (i.op == ir::CONST || i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::FROUND || i.op == ir::NUMOF ||
                                i.op == ir::FMOD || i.op == ir::FOFI);
   }
   int guardNum(int v) {  // v, checked to be a number (pass 1); a failure resumes pass 2 at this tick
@@ -384,8 +384,24 @@ struct Gen : CState {
   // A u32's or i32's + - * & | ^ << >> (op | O_U32 or O_I32), where pass 1 speculates: on raw integers, the result's low
   // 32 bits. A side whose type isn't known is checked to be one (whole, in range); where that fails, pass 2's rt_binop
   // (which raises). / and %: rt_binop.
+  // v (a number) rounded to the nearest f32: a constant's now; one rounded already as it is
+  int f32Round(int v) {
+    const ir::Ins& i = fn.ins[fn.R(v)];
+    if (i.op == ir::FROUND) return v;
+    if (i.op == ir::CONST && isNum((V)i.k)) return fn.konst(box((double)(float)num((V)i.k)));
+    return add({.op = ir::FROUND, .ty = ir::NUM, .a = v});
+  }
   int typedOp(int op, int a, int b, bool lnum, bool rnum) {
     int base = op & 31;
+    if ((op & O_F32) == O_F32) {  // an f32's + - * /: each side rounded, then the result (% and a string's +: rt_binop)
+      if (base > O_DIV || !(pass == 1 && speculate)) return -1;
+      auto side = [&](int v, bool num, bool f32) {  // (an f32's side: rounded already)
+        v = num ? v : guardNum(v);
+        return f32 ? v : f32Round(v);
+      };
+      int x = side(a, lnum, kindSides & 1), y = side(b, rnum, kindSides & 2);
+      return f32Round(add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)base, .a = x, .b = y}));
+    }
     bool sign = op & O_I32, shift = base == O_SHL || base == O_SHR;
     if (op < O_U32 || base == O_DIV || base == O_MOD || !(pass == 1 && speculate)) return -1;
     a = lnum ? a : guardNum(a), b = rnum ? b : guardNum(b);
@@ -899,6 +915,10 @@ struct Gen : CState {
     char whole = wholeType(t);
     if (whole) tick();
     int v = rd(0);
+    if (f32Type(t)) {  // an f32: a number (the helper raises for anything else), rounded to the nearest f32
+      if (!numVal(v)) add({.op = ir::TYPECHK, .flags = 1, .a = v, .k = (int64_t)t, .k2 = site}), v = add({.op = ir::NUMOF, .ty = ir::NUM, .flags = 1, .a = v});
+      return wr(0, f32Round(v));
+    }
     if (numFast && numVal(v)) return;
     if (ObjCheck c = objCheck(t); c.kind && (c.et < 0 || bufType(c.et))) {
       // a buffer of those numbers, or a list or map that passed this type before and keeps it (fut.h): inline, the

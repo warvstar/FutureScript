@@ -541,6 +541,15 @@ struct Gen : CState {
   int invPendingBegin() { E(ldr(1, 28, EOFF + 32)); int j = E(cbzx(1)); E(str(31, 28, EOFF + 32)); return j; }
   void invPendingEnd(int j) { patch(j); }
   void typeCheck(uint64_t t, int site, bool numFast) {  // x0 must have type t (a number: no call when numFast)
+    if (f32Type(t)) {  // an f32: a number (the helper raises for anything else), rounded to the nearest f32
+      int skip = (E(mvn(9, 0)), E(tstq(9)), E(bcond(NE)));
+      imm(1, t), imm(2, (V)site), helper(H_TYPECHK);
+      patch(skip);
+      int d = mir(0);
+      if (d < 0) E(fmovdx(0, 0)), d = 0;
+      E(fcvtsd(0, d)), E(fcvtds(0, 0)), E(fmovxd(0, 0)), noteMirror({.d = {0, -1}});
+      return;
+    }
     if (char k = wholeType(t); k == 'w' || k == 'j') {  // a u32 or i32: inline, the helper (which raises) where it fails
       E(mvn(9, 0)), E(tstq(9));
       int notNum = E(bcond(EQ));

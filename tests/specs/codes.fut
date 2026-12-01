@@ -32,6 +32,9 @@ test "compile errors" {
   expect err("fast fn f(n: num): num \{ for i in 0..n \{ var t = [i] } return n }").has(" [slow-alloc]\n")
   // numbers of two known types don't mix; a u32's and an i32's arithmetic wraps
   expect err("fn f(a: u32, b: i32) \{ return a + b }").has("a u32 and an i32 don't mix")
+  expect err("fn f(a: f32, b: num) \{ return a * b }").has("an f32 and a num don't mix: convert one (f32(x) rounds it")
+  expect err("fn f(a: f32, b: u32) \{ return a < b }").has("an f32 and a u32 don't mix")
+  expect err("fn f(a: f32) \{ return a & 1 }").has("& | ^ << >> take whole numbers, and an f32 isn't one")
   expect err("fn f(a: u32, b: num) \{ return a * b }").has(" [mix]\n")
   expect err("fn f(a: u32) \{ return a % 4294967296 }").has("wrap already")
 }

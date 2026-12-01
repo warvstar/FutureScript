@@ -435,7 +435,7 @@ struct FormatSpec {
 static_assert(sizeof(FormatSpec) == sizeof(V));
 enum Op { O_ADD, O_SUB, O_MUL, O_DIV, O_MOD, O_EQ, O_NE, O_LT, O_LE, O_GT, O_GE, O_BAND, O_BOR, O_BXOR, O_SHL, O_SHR };
 // An operator on a u32 or i32 the compiler knows (op | one of these): in rt_binop, every tier (it wraps; see rt.cpp)
-constexpr int O_U32 = 32, O_I32 = 64;
+constexpr int O_U32 = 32, O_I32 = 64, O_F32 = 96;  // (O_F32: an f32's, rounded to the nearest f32)
 constexpr int MAXG = 1 << 16;
 // Per-site inline cache. key: the receiver's header word (methods compare only its class id); val: slot or code.
 struct alignas(16) IC { uint64_t key; uint64_t val; };
@@ -886,6 +886,10 @@ uint64_t typeResolve(uint64_t t);
 inline char wholeType(uint64_t t) {  // u32 'w', i32 'j', u64 'Q', i64 'J' (not optional, not by a name); else 0
   const TypeDesc* d = (t & 15) == TY_EXT && !(t & TY_OPT) ? typeDesc(t) : nullptr;
   return d && (d->k == 'w' || d->k == 'j' || d->k == 'Q' || d->k == 'J') ? d->k : 0;
+}
+inline bool f32Type(uint64_t t) {  // f32 (not optional, not by a name): a number, rounded to the nearest f32 where it is stored
+  const TypeDesc* d = (t & 15) == TY_EXT && !(t & TY_OPT) ? typeDesc(t) : nullptr;
+  return d && d->k == 'g';
 }
 // A check of type t that compiled code makes inline (not optional): a buffer of these numbers, any length (et >= 0), or
 // a list or map that passed t before and keeps it (byte of flags 1, its etype at off: types.cpp's accepts). kind 0:

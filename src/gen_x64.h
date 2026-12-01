@@ -498,6 +498,13 @@ struct Gen : CState, Asm<Gen> {
   }
   void invPendingEnd(int j) { patch(j); }
   void typeCheck(uint64_t t, int site, bool numFast) {  // rdi must have type t (a number: no call when numFast)
+    if (f32Type(t)) {  // an f32: a number (the helper raises for anything else), rounded to the nearest f32
+      int skip = (numTest(RDI), jcc(NE));
+      imm(1, t), imm(2, (V)site), helper(H_TYPECHK);
+      patch(skip);
+      movq(0, RDI), cvtsd2ss(0, 0), cvtss2sd(0, 0), movqx(RDI, 0);
+      return;
+    }
     if (char k = wholeType(t); k == 'w' || k == 'j') {  // a u32 or i32: inline, the helper (which raises) where it fails
       numTest(RDI);
       int notNum = jcc(E);

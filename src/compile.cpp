@@ -708,7 +708,12 @@ struct Compiler : Gen, Namespaces {
       for (char et : {'d', 'f', 'u', 'i', 'b'}) if (symName(prev.sym) == bufName(et)) ty.code = TY_BUF | uint64_t(et) << 8;
       for (int n = 2; n <= 4; n++)  // vec2f ..., and vec2h ... (a gpu fn's f16s; on the CPU the same)
         if (symName(prev.sym) == "vec" + std::to_string(n) + "f" || symName(prev.sym) == "vec" + std::to_string(n) + "h") ty.code = TY_BUF | uint64_t('f') << 8 | uint64_t(n) << 16;
-      if (symName(prev.sym) == "f16" || symName(prev.sym) == "f32") ty.code = TY_NUM;  // a gpu fn's half and float: in plain code a num (for now: docs/typing.md, step 3)
+      if (symName(prev.sym) == "f16") ty.code = TY_NUM;  // a gpu fn's half: on the CPU a num
+      if (symName(prev.sym) == "f32") {  // a number rounded to the nearest f32 where it is stored; its arithmetic rounds
+        TypeDesc d;
+        d.k = 'g';
+        ty.code = typeIntern("g", d);
+      }
       if (symName(prev.sym) == "u32") {  // a whole number 0 <= n < 2^32: a gpu fn's u32
         TypeDesc d;
         d.k = 'w';
@@ -883,7 +888,7 @@ struct Compiler : Gen, Namespaces {
   static bool numType(uint64_t t) {
     if (t == TY_NUM) return true;
     const TypeDesc* d = (t & 15) == TY_EXT && !(t & TY_OPT) ? typeDesc(t) : nullptr;
-    return d && (d->k == 'w' || d->k == 'j' || d->k == 'Q' || d->k == 'J');
+    return d && (d->k == 'w' || d->k == 'j' || d->k == 'Q' || d->k == 'J' || d->k == 'g');
   }
   void checkType(const Ty& ty, const std::string& what, bool known = false) {  // x0 must have type ty (known: it is a number)
     if (ty.code && !(known && (ty.code & 15) == TY_NUM)) typeCheck(ty.code, typeSite(what, ty.text), ty.code == TY_NUM);
@@ -1083,24 +1088,26 @@ struct Compiler : Gen, Namespaces {
     int rh = rHome;
     char res;
     int kop = typedOp(op, lk, rKind, res, opTok);
-    kindSides = intKind(lk) | intKind(rKind) << 1;
+    kindSides = typedKind(lk) | typedKind(rKind) << 1;
     binop(kop, lnum, rnum), proveOperands(kop, lnum, rnum, lh, rh), kindSides = 0;
     ek = res;
     return (lnum && rnum && op <= O_MOD) || kop >= O_BAND;
   }
   // ---- numeric kinds (docs/typing.md): what the compiler knows of a value's number type ----
-  // 'w' a u32, 'j' an i32 (by a declaration), 'n' a num (declared, or arithmetic on nums and literals), 'l' a whole
+  // 'g' an f32, 'w' a u32, 'j' an i32 (by a declaration), 'n' a num (declared, or arithmetic on nums and literals), 'l' a whole
   // literal (it takes the kind of what it meets), 'f' a literal that isn't whole; 0: not known (an untyped value adapts
   // to what it meets, checked when it runs).
   char ek = 0;     // the kind of the value operand() or expr() just left in x0
   char rKind = 0;  // the kind of the operand right() just loaded
   static bool intKind(char k) { return k == 'w' || k == 'j'; }
-  static const char* kindName(char k) { return k == 'w' ? "u32" : k == 'j' ? "i32" : "num"; }
-  static const char* aKind(char k) { return k == 'j' ? "an i32" : k == 'w' ? "a u32" : "a num"; }
+  static bool typedKind(char k) { return intKind(k) || k == 'g'; }  // an operator with such a side is its type's
+  static const char* kindName(char k) { return k == 'w' ? "u32" : k == 'j' ? "i32" : k == 'g' ? "f32" : "num"; }
+  static const char* aKind(char k) { return k == 'j' ? "an i32" : k == 'w' ? "a u32" : k == 'g' ? "an f32" : "a num"; }
   char kindOfType(uint64_t t) {
     if (!t) return 0;
     uint64_t r = typeResolve(t);
     if (r == TY_NUM) return 'n';
+    if (f32Type(r)) return 'g';
     char w = wholeType(r);
     return w == 'w' || w == 'j' ? w : 0;
   }
@@ -1115,6 +1122,14 @@ struct Compiler : Gen, Namespaces {
     bool cmp = op >= O_EQ && op <= O_GE, shift = op == O_SHL || op == O_SHR;
     if (gpuBody) return res = 0, op;  // (a gpu fn's body: wgsl.cpp's Tr has its rules; this compile only checks names)
     auto plain = [](char k) { return k == 'n' || k == 'l' || k == 'f'; };
+    if (l == 'g' || r == 'g') {  // an f32's: each side rounded to an f32, and the result (a literal or untyped side adapts)
+      char o = l == 'g' ? r : l;
+      if (o == 'n') failAt(at.p, at.line, "@mix an f32 and a num don't mix: convert one (f32(x) rounds it, num(k) makes a num of it)");
+      if (intKind(o)) failAt(at.p, at.line, "@mix an f32 and %s don't mix: convert one (f32(k), or %s(x), which truncates)", aKind(o), kindName(o));
+      if (op >= O_BAND) failAt(at.p, at.line, "@mix & | ^ << >> take whole numbers, and an f32 isn't one: convert it (u32(x) truncates)");
+      res = cmp ? 0 : 'g';
+      return cmp ? op : op | O_F32;
+    }
     if (!intKind(l) && !(intKind(r) && !shift)) {
       res = !cmp && op <= O_MOD && plain(l) && plain(r) ? (l == 'l' && r == 'l' && op != O_DIV ? 'l' : 'n') : 0;
       return op;
@@ -2148,7 +2163,7 @@ struct Compiler : Gen, Namespaces {
       next();  // num(x): a number as a num (a u32's or i32's value); f32(x): rounded to the nearest f32
       expr(), expect(')'), callNative(t.sym == numSym ? "num" : "f32", true);
       LV v = NUM;
-      return v.kind = 'n', v;
+      return v.kind = t.sym == numSym ? 'n' : 'g', v;
     }
     if (static const int u32Sym = intern("u32"), i32Sym = intern("i32"); g->kind == 'n' && (t.sym == u32Sym || t.sym == i32Sym) && at('(') && !cur.nl && oneArg()) {
       next();  // u32(x), i32(x): a whole value (a u32, an i32, a literal) wraps; any other number truncates and saturates
@@ -3066,7 +3081,7 @@ struct Compiler : Gen, Namespaces {
       bool rnum = right(0, false);  // the left side is the local itself
       char res;
       if (int kop = typedOp(op, lk, rKind, res, opTok); kop != op) {  // a u32's or i32's: wraps (rt_binop)
-        kindSides = intKind(lk) | intKind(rKind) << 1;
+        kindSides = typedKind(lk) | typedKind(rKind) << 1;
         ldl(0, v.a), binop(kop, v.num, false), kindSides = 0, storeCheck(ty, false), stl(0, v.a), prove(v.a);
         return;
       }
@@ -3280,6 +3295,7 @@ struct Compiler : Gen, Namespaces {
       int h = homes[first + i];
       if (!ty.code || (ty.code == TY_NUM && proven(F, h))) continue;
       ldl(0, h), checkType(ty, "argument '" + symName(s) + "' of " + display(nm));
+      if (f32Type(ty.code)) stl(0, h);  // (rounded)
       if (numType(ty.code)) prove(h);
     }
     if (edecl) effectsIn(emask, effSite(display(nm), emask, etext)), f.effDecl = true, f.effMask = emask, f.effWho = display(nm), f.effText = etext;

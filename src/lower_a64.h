@@ -251,6 +251,12 @@ struct Lower : Alloc {
         E(i.op == ir::FNEG ? fneg(d, a) : fsqrt(d, a)), putD(v, d);
         return;
       }
+      case ir::FROUND: {
+        if (dead) return;
+        u32 a = getD(i.a, 0), d = dstD(v);
+        E(fcvtsd(d, a)), E(fcvtds(d, d)), putD(v, d);
+        return;
+      }
       case ir::FMOD: {  // a - b * floor(a / b), as rt_binop (d17: the scratch between)
         if (dead) return;
         u32 a = getD(i.a, 0), b = getD(i.b, 1), d = dstD(v);

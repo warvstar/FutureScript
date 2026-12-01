@@ -494,6 +494,12 @@ struct Gen : CState {
   }
   void invPendingEnd(int) { close(); }
   void typeCheck(uint64_t t, int site, bool numFast) {  // r0 must have type t (a number: no call when numFast)
+    if (f32Type(t)) {  // an f32: a number (the helper raises for anything else), rounded to the nearest f32
+      isNumber(0), op(I32_EQZ), open(IF, VOID, UNLIKELY), karg(1, (int64_t)t), karg(2, site), helper(H_TYPECHK), close();
+      get(R0), op(F64_REINTERPRET), op(F32_DEMOTE_F64), op(F64_PROMOTE_F32), op(I64_REINTERPRET), set(R0);
+      isNumber(0), op(I32_EQZ), open(IF, VOID, UNLIKELY), i64c(0x7ff8000000000000ll), set(R0), close();  // (a NaN wasm gave a tag's bits)
+      return;
+    }
     if (char k = wholeType(t); k == 'w' || k == 'j') {  // a u32 or i32: inline, the helper (which raises) where it fails
       auto f = [&] { get(R0), op(F64_REINTERPRET); };
       isNumber(0), open(IF, I32, LIKELY);

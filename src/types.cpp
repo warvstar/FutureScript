@@ -122,6 +122,7 @@ static bool accepts(uint64_t t, V v, int depth, Tags* tags = nullptr) {
           }
           return true;
         }
+        case 'g': return isNum(v);  // (an f32: any number, rounded where it is stored)
         case 'w': return isNum(v) && num(v) >= 0 && num(v) < 4294967296.0 && num(v) == std::trunc(num(v));
         case 'j': return isNum(v) && num(v) >= -2147483648.0 && num(v) < 2147483648.0 && num(v) == std::trunc(num(v));
         case 'Q': return isNum(v) && num(v) >= 0 && num(v) < 18446744073709551616.0 && num(v) == std::trunc(num(v));
@@ -219,6 +220,7 @@ std::string typeText(uint64_t t) {
     case 'u': for (uint64_t a : d->alts) o += (o.empty() ? "" : " | ") + typeText(a); return q.empty() ? o : "(" + o + ")?";
     case 'l': return (d->lit == 's' ? "\"" + d->s + "\"" : d->lit == 'n' ? toStr(box(d->n)) : toStr(d->v)) + q;
     case 's': for (auto& [f, ft] : d->fields) o += (o.empty() ? "" : ", ") + symName(f) + ": " + typeText(ft); return "{" + o + "}" + q;
+    case 'g': return "f32" + q;
     case 'w': return "u32" + q;
     case 'j': return "i32" + q;
     case 'Q': return "u64" + q;

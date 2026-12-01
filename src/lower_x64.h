@@ -299,6 +299,12 @@ struct Lower : Alloc, Asm<Lower> {
         sd(SQRTSD, d, a);
         return putD(v, d);
       }
+      case ir::FROUND: {
+        if (dead) return;
+        u32 a = getD(i.a, 0), d = dstD(v);
+        cvtsd2ss(d, a), cvtss2sd(d, d);
+        return putD(v, d);
+      }
       case ir::FMOD: {  // a - b * floor(a / b), as rt_binop (xmm2: the scratch between)
         if (dead) return;
         u32 a = getD(i.a, 0), b = getD(i.b, 1), d = dstD(v);

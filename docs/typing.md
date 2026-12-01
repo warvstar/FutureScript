@@ -275,6 +275,19 @@ Step 3, under way:
   interfaces changed, so rays 0.3.0, mesh 0.5.0); the gpu sources inside test strings, the docs and the README by
   hand. In plain code `f32` is a type (a number, as `f16`: rounding at boundaries comes with f32 in plain code) and
   `f32(x)` rounds to the nearest f32. Error messages say f32. Next release: the note becomes an error.
+- Plain code: `f32` is a type. A value is rounded to the nearest f32 where an f32 is stored (a typed var, parameter,
+  result, class field; each tier's type check rounds in place: fcvt, cvtsd2ss, f32.demote), and an f32's `+ - * / %`
+  rounds each side and each step, as gpu fns compute (`%`: `a - b * floor(a / b)`, each step an f32's). An f32 meets
+  literals and untyped values (checked to be numbers); a num, u32 or i32 is `[mix]`; `& | ^ << >>` on one is `[mix]`.
+  `f32(x)` rounds. Tier 1 and wasm take the operators in `rt_binop` (`O_F32`); the optimizing tier inlines `+ - * /`
+  (IR `FROUND`, a constant's folded), `%` through the helper (`tests/opt_f32.fut`). Conformance: 6 f32 cases agree
+  across the CPU ways bit for bit; the device's f32 differs where WGSL lets it (it contracted `a * b + c` into an fma,
+  and divides to 2.5 ulp), so those cases show the device's values and don't compare them. `num_arith` stays split:
+  plain num is f64 by design.
+- Not yet for f32: a value inside a shape or `list<f32>` is checked to be a number, not rounded (that would copy it);
+  an f32 field's store always takes the helper. A loop of f32 arithmetic is about 3x a num loop optimized (5M rounds
+  of `s = s * k + 0.5`: 32 against 11 ms): each rounding is a double-float-double conversion on the dependency chain;
+  the IR F32 kind (f32s in single registers, rounding free) removes it.
 - Decided on the way: a local declared without a type and set from a bare literal (`var s = 0`) stays untyped (it
   adapts, checked); only declarations and conversions make kinds, so code that never wrote a u32 is unchanged.
 

@@ -385,7 +385,7 @@ struct CState {
   SourcePosition sourcePosition(const char* at, int line) const;
   // A number-literal right operand is not loaded into a register; the binop fast path uses it directly.
   bool hasLit = false;
-  int kindSides = 0;  // a u32's or i32's operator (op | O_U32/O_I32): 1 its left side's type is known, 2 its right's (the optimizing tier checks the others)
+  int kindSides = 0;  // a u32's, i32's or f32's operator (op | O_U32/O_I32/O_F32): 1 its left side's type is known, 2 its right's (the optimizing tier checks the others)
   double lit = 0;
   int pinLine = 0;  // nonzero: the line code is attributed to (a spec's clauses, compiled into the function they describe)
   int line() const { return pinLine ? pinLine : prev.line; }

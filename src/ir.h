@@ -27,6 +27,7 @@ enum Op : uint8_t {
   PHI,     // args: one per predecessor, in order
   FBIN,    // sub: O_ADD..O_DIV; a, b numbers
   FNEG, FSQRT,
+  FROUND,  // a, a number, rounded to the nearest f32 (an f32's store and arithmetic)
   FMOD,    // a % b, numbers, as rt_binop: a - b * floor(a / b) (no fused multiply)
   IBIN,    // sub: O_BAND..O_SHR; a, b raw integers (INTOF of whole numbers, C_WHOLE checked; a shift's b in 0..63,
            // C_INBOUNDS checked), as rt_binop computes them in 64 bits; a raw integer (FOFI makes it the number).

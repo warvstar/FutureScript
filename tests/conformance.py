@@ -5,9 +5,10 @@ fn called on the CPU: gpu_eval's Run), gang (a gpu compute fn under gpuDispatch:
 compute fn on the GPU through std/gpu, when build/libfutgpu.dylib is built: python3 build.py gpu).
 
 Each case says how its ways agree today: "same" (all of them), or "split" (the plain ways, t1 and opt, agree with
-each other and the gpu ways with each other, but not across). Step 3 of docs/typing.md (one meaning per type) turns
-the splits into sames; a case's line changes with the commit that changes its meaning. Within a side, ways never
-disagree.
+each other and the gpu ways with each other, but not across). Step 3 of docs/typing.md (one meaning per type) turned
+the splits into sames; num_arith stays split by design: a plain num is f64, and a gpu fn has no f64 (num there is
+f32). Within a side, ways never disagree. "cpu": every way but the device's is the same; the device's f32 arithmetic
+may contract a * b + c into one fma and divides to 2.5 ulp (WGSL allows both), so it is shown, not compared.
 
   python3 tests/conformance.py [build/fut] [--show]
 """
@@ -37,12 +38,17 @@ CASES = [
     ("i32_div", "a: i32, b: i32", "i32", "return a / b", [(-7, 2), (7, 2), (-2147483648, -1)], "same"),
     ("i32_mod", "a: i32, b: i32", "i32", "return a % b", [(-7, 2), (7, -2), (-8, 4)], "same"),
     ("i32_shr", "a: i32, b: u32", "i32", "return a >> b", [(-8, 1), (-1, 31), (1024, 3)], "same"),
+    ("f32_arith", "a: f32, b: f32", "f32", "return a * b + 1", [(2, 3), (0.1, 0.2), (16777217, 1)], "cpu"),
+    ("f32_div", "a: f32, b: f32", "f32", "return a / b", [(1, 3), (6, 2), (1, 0)], "cpu"),
+    ("f32_mod", "a: f32, b: f32", "f32", "return a % b", [(7.5, 2), (-7.5, 2), (0.3, 0.1)], "cpu"),
+    ("f32_lit", "a: f32", "f32", "return a * 0.1 - 0.3", [(3,), (1e10,)], "cpu"),
+    ("f32_loop", "a: f32, b: u32", "f32", "var s: f32 = a for i in 0..b { s = s * 1.5 + 0.1 } return s", [(0.2, 5), (1, 20)], "cpu"),
+    ("f32_conv", "a: u32", "f32", "return f32(a) / 3", [(16777217,), (7,)], "cpu"),
     ("num_arith", "a: num, b: num", "num", "return a * b + 1", [(2, 3), (0.1, 0.2), (16777217, 1)], "split"),
-    ("num_div", "a: num, b: num", "num", "return a / b", [(1, 3), (6, 2)], "split"),
 ]
 WAYS = ["t1", "opt", "call", "gang", "wgsl"]
 PLAIN, GPU = {"t1", "opt"}, {"call", "gang", "wgsl"}
-BUF = {"u32": "u32s", "i32": "i32s", "num": "f32s"}  # (a num case's gpu side is f32)
+BUF = {"u32": "u32s", "i32": "i32s", "f32": "f32s", "num": "f32s"}  # (a num case's gpu side is f32)
 
 
 def lit(v):
@@ -133,14 +139,14 @@ def main(exe, show=False):
             r = got.get((name, j), {})
             ways = [w for w in WAYS if w in r]
             plain = {r[w] for w in ways if w in PLAIN}
-            gpu = {r[w] for w in ways if w in GPU}
+            gpu = {r[w] for w in ways if w in GPU and not (agree == "cpu" and w == "wgsl")}
             if show:
                 print(f"{name:12} {str(row):28} " + "  ".join(f"{w}={r.get(w, '-')}" for w in WAYS))
             if len(plain) > 1 or len(gpu) > 1:
                 bad.append(f"{name} {row}: ways on one side disagree: {r}")
             seen.add("same" if plain == gpu else "split")
         # a split case may agree on some rows (1 + 2 is 3 both ways): split means some row differs
-        if (seen != {"same"}) if agree == "same" else ("split" not in seen):
+        if (seen != {"same"}) if agree in ("same", "cpu") else ("split" not in seen):
             bad.append(f"{name}: expected {agree}, got {sorted(seen)}" + (" (now the same: update this case)" if agree == "split" else ""))
     for b in bad:
         print("FAIL", b)

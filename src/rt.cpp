@@ -553,11 +553,30 @@ static double toInt32(double x, bool sign, bool wrap) {  // (u32() and i32())
   return sign ? std::clamp(x, -2147483648.0, 2147483647.0) : std::clamp(x, 0.0, 4294967295.0);
 }
 static V rt_binop(V a, V b, uint64_t op);
+// An f32's + - * / % (op | O_F32): each side a number, rounded to an f32 (a literal's, an untyped one's), and each step
+// rounded as the GPU's f32 arithmetic is (% floored: a - b * floor(a / b), as gpu fns compute it).
+static V f32Binop(V a, V b, int o) {
+  static const char* ops[] = {"+", "-", "*", "/", "%"};
+  auto side = [&](V v, const char* which) -> float {
+    if (!isNum(v)) ERR("@type the %s side of %s must be an f32 (it meets one), got %s", which, ops[o], typeName(v));
+    return (float)num(v);
+  };
+  float x = side(a, "left"), y = side(b, "right"), r;
+  switch (o) {
+    case O_ADD: r = x + y; break;
+    case O_SUB: r = x - y; break;
+    case O_MUL: r = x * y; break;
+    case O_DIV: r = x / y; break;
+    default: { float q = std::floor(x / y), m = y * q; r = x - m; }
+  }
+  return box((double)r);
+}
 static V typedBinop(V a, V b, uint64_t op) {
   static const char* ops[] = {"+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&", "|", "^", "<<", ">>"};
-  bool sign = op & O_I32;
   int o = int(op & 31);
   if (o == O_ADD && (is(a, K::Str) || is(b, K::Str))) return rt_binop(a, b, O_ADD);
+  if ((op & O_F32) == O_F32) return f32Binop(a, b, o);
+  bool sign = op & O_I32;
   const char* ty = sign ? "i32" : "u32";
   auto side = [&](V v, const char* which) -> int64_t {
     bool shiftCount = which[0] == 'r' && (o == O_SHL || o == O_SHR);
@@ -739,6 +758,7 @@ static V rt_setf(V o, uint64_t s, V v, IC* ic) {
   }
   const Class::FieldType* ty = in->cls->typed((int)s);
   if (ty && !typeAccepts(ty->type, v, ty->site)) typeFail(ty->site, v, RA(), ty->type);
+  if (ty && f32Type(ty->type)) v = box((double)(float)num(v));  // an f32 field: rounded (its stores all come here)
   // A store from outside an instance whose class has invariants: the site checks them next (bit 33 of the cached slot
   // tells its fast path to ask the same, through vm->invObj).
   bool inv = outside && in->cls->find(invariantSym());
