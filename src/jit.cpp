@@ -2,6 +2,7 @@
 #include "fut.h"
 #include <errno.h>
 #include <algorithm>
+#include <set>
 #include <cmath>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -10,6 +11,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <map>
+#include <set>
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -270,7 +272,15 @@ void jitReserve(size_t bytes) {
   JIT_SIZE = bytes;
 }
 bool inJitCode(uintptr_t p) { return jit && p >= (uintptr_t)jit && p < (uintptr_t)jit + JIT_SIZE; }
-static std::map<u32*, size_t> freeBlocks;  // reclaimed code: address -> bytes
+// Reclaimed code, by address (to merge neighbours) and by size (to find the smallest that fits, lowest address
+// first among equals: deterministic, as a patch's layout must be), each in log time.
+static std::map<u32*, size_t> freeBlocks;           // address -> bytes
+static std::set<std::pair<size_t, u32*>> freeSizes;  // (bytes, address), the same blocks
+static size_t freeBytes;
+static void freeAdd(u32* p, size_t n) { freeBlocks[p] = n, freeSizes.insert({n, p}), freeBytes += n; }
+static void freeDrop(std::map<u32*, size_t>::iterator it) {
+  freeSizes.erase({it->second, it->first}), freeBytes -= it->second, freeBlocks.erase(it);
+}
 static std::vector<u32*> retired;
 static u32* trap;
 static V (*enter)(void* code, const V* args, VM* vm);
@@ -298,14 +308,12 @@ static void jitWrite(u32* p, const u32* src, size_t n) {
 }
 static u32* jitAlloc(size_t n) {
   size_t bytes = (n * 4 + 15) & ~size_t(15);
-  for (auto it = freeBlocks.begin(); it != freeBlocks.end(); ++it)
-    if (it->second >= bytes) {
-      u32* p = it->first;
-      size_t rest = it->second - bytes;
-      freeBlocks.erase(it);
-      if (rest) freeBlocks[p + bytes / 4] = rest;
-      return p;
-    }
+  if (auto f = freeSizes.lower_bound({bytes, nullptr}); f != freeSizes.end()) {
+    auto [n, p] = *f;
+    freeDrop(freeBlocks.find(p));
+    if (n > bytes) freeAdd(p + bytes / 4, n - bytes);
+    return p;
+  }
   if (jitUsed + bytes > JIT_SIZE) {
     if (jitFull) jitFull();
     fprintf(stderr, "fut: out of JIT memory (%zu MB; FUT_JIT_MB=128 gives the most)\n", JIT_SIZE >> 20), exit(1);
@@ -321,11 +329,11 @@ static void jitFree(u32* p, size_t bytes) {
   callSites.erase(callSites.lower_bound(p), callSites.lower_bound(p + bytes / 4));
   std::vector<u32> brk(bytes / 4, a64::BRK);  // anything that still jumps here traps loudly
   jitWrite(p, brk.data(), brk.size());
-  auto it = freeBlocks.emplace(p, bytes).first;
-  if (auto nx = std::next(it); nx != freeBlocks.end() && it->first + it->second / 4 == nx->first)
-    it->second += nx->second, freeBlocks.erase(nx);
-  if (it != freeBlocks.begin())
-    if (auto pv = std::prev(it); pv->first + pv->second / 4 == it->first) pv->second += it->second, freeBlocks.erase(it);
+  auto nx = freeBlocks.lower_bound(p);
+  if (nx != freeBlocks.end() && p + bytes / 4 == nx->first) bytes += nx->second, nx = (freeDrop(nx), freeBlocks.lower_bound(p));
+  if (nx != freeBlocks.begin())
+    if (auto pv = std::prev(nx); pv->first + pv->second / 4 == p) p = pv->first, bytes += pv->second, freeDrop(pv);
+  freeAdd(p, bytes);
 }
 static void listing(const Code& k) {  // --asm: an assembler file of .inst words with function/line labels
   if (k.file.empty()) return;
@@ -364,9 +372,7 @@ u32* jitInstall(Code& k) {
 }
 void jitRetire(u32* body) { retired.push_back(body); }
 size_t jitLive() {
-  size_t f = 0;
-  for (auto& [p, n] : freeBlocks) f += n;
-  return jitUsed - f;
+  return jitUsed - freeBytes;
 }
 void jitCollect() {  // free retired code that no frame on the stack will return into; relink direct calls
   std::vector<uintptr_t> ras;
@@ -544,7 +550,10 @@ void jitPatchState(StateIO& io) {  // the code, as it is, and its tables
   std::vector<std::pair<u32*, size_t>> fb(freeBlocks.begin(), freeBlocks.end());
   std::vector<std::pair<u32*, u32*>> cs(callSites.begin(), callSites.end());
   io.pods(fb), io.pods(cs), io.pods(retired), io.pods(unusedStubs), io.raw(pool), io.raw(poolEnd);
-  if (io.loading) freeBlocks = {fb.begin(), fb.end()}, callSites = {cs.begin(), cs.end()};
+  if (io.loading) {
+    freeBlocks.clear(), freeSizes.clear(), freeBytes = 0, callSites = {cs.begin(), cs.end()};
+    for (auto [p, n] : fb) freeAdd(p, n);
+  }
   io.section("lines");
   std::vector<u32*> at;
   for (auto& [p, t] : lineTabs) at.push_back(p);
