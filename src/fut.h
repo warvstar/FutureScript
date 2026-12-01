@@ -627,6 +627,24 @@ struct ProfActivity {
 // lists them (fut --profile's hitch records). Lock-free; past 16384 in a run, dropped.
 void profileEvent(const char* kind, const char* name, double us);
 void profileFrame();    // a frame ended (present(), frameMark()): the profile's per-frame series
+namespace prof {  // profile_read.cpp: reading a profile's records
+using Flat = std::vector<std::pair<std::string, std::string>>;  // a flat JSON object: key, raw value
+Flat flatJson(const std::string& l);
+std::string field(const Flat& f, const std::string& k);  // its raw value ("" if none)
+std::string unflat(const Flat& f);
+std::string unq(const std::string& raw);  // a JSON string's text
+struct Rec {
+  std::string pass, type;  // the pass it's in (its header's), its type
+  Flat f;
+  std::string str(const char* k) const;
+  double num(const char* k) const;
+  uint64_t count(const char* k) const;
+  bool has(const char* k) const;
+};
+std::vector<Rec> records(const std::string& text);
+std::vector<std::string> passes(const std::vector<Rec>& recs);  // in order
+}  // namespace prof
+int perfReport(const std::vector<prof::Rec>& recs, bool json, bool check, const std::string& baseline, const std::string& mainFile);  // perf.cpp: fut perf
 void profileNote(const std::string& json);  // profile.cpp: a record of the profile's (when profiling)
 int profileCounter(const char* name);  // profile.cpp: a per-frame counter of the profile's, -1 when not profiling
 void profileAdd(int id, int64_t n);
@@ -1092,6 +1110,8 @@ void noteRaised(V msg, const std::string& text, const char* code);  // rtError: 
 const char* raisedCode(V v);          // the code of a runtime error's message value, or null (a value the program threw)
 std::string errorLine(V v);           // its text, then " [code]" if it has one
 std::string splitCode(std::string& line);  // takes a trailing " [code]" off a message line: the code, or ""
+const char* codeRule(std::string_view code);  // errors.cpp: a code's rule, its fix ("": no such code)
+const char* codeFix(std::string_view code);
 int explain(const char* code);        // fut explain [code]
 std::string errorExplanation(std::string_view code);
 

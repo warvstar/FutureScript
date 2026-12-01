@@ -44,6 +44,7 @@ void seedHot(Tier* t, const std::string& key);  // a hot counter starting nearly
 bool optTierUp(Tier& t, u32 numArgs);  // opt.cpp: the optimizing tier (unless FUT_OPT=0; wasm: optWasm)
 u32* optOSR(Tier& t, int loop);        // opt.cpp: t optimized, entered at loop `loop` from a tier-1 frame (or nullptr; other loops' ways in: t.osr)
 void osrDrop(Tier& t);                 // compile.cpp: t's OSR code goes
+void tierStays(const Tier& t, const std::string& why);  // compile.cpp: t isn't optimized (why; "": it stays in tier 1): -v's line, the profile's record
 extern std::unordered_map<std::string, Tier> tiers;  // by owner; nodes are stable, so tier-1 code embeds their address
 struct Pend { u32* stub; Fn* fn; int arity; Code k; std::string owner; bool lambda; Tier tier; uint64_t env = 0; };  // body to install + stub to repoint
 struct At { const char* p; int line; std::string file; const char* src; };  // a place in the source, for errors found later

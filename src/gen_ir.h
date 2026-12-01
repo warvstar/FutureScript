@@ -345,13 +345,16 @@ struct Gen : CState {
     Code k = lowerA64(fn);
 #endif
     k.name = F->k.name, k.file = F->k.file, k.inl = inlSites;
-    if (profilePass >= 0) optNotes(k);
+    if (profilePass == PASS_WALL) optNotes(k);
     return k;
   }
-  // fut perf (perf.cpp), from a profiling run: what this optimized code still does on its usual way (not its cold
-  // blocks, nor the generic copy), by source line (inlined code's: its own function and file): each line it has code
-  // for, the lines where it may allocate (a call, a construction, an operation on values of unknown types), and the
-  // arithmetic and comparisons it does without knowing its operands are numbers
+  // fut perf (perf.cpp), from the wall pass: what this optimized code still does on its usual way (not its cold
+  // blocks, nor the generic copy), by source line, one record for each function its lines come from (itself and what it
+  // inlined): "code", the lines it has code for; "alloc", line:kind where it may still allocate (new: an instance or
+  // vector it made and kept, as it escapes; call: a call it didn't inline, or a builtin's; list, map, closure, format:
+  // one made; generic: an operation on values of unknown types, as + on strings; access: a field or index of an object
+  // of a class it doesn't know); "generic", line:op:side for arithmetic and comparisons whose operand (a: the left, b:
+  // the right, ab: both) it didn't know to be a number
   void optNotes(const Code& k) {
     std::vector<char> seen(fn.blocks.size(), 0);
     std::vector<int> work = {0};
@@ -362,15 +365,23 @@ struct Gen : CState {
       work.pop_back();
       for (int s : fn.blocks[b].succ) if (s >= 0 && !seen[s]) seen[s] = 1, work.push_back(s);
     }
-    auto quiet = [](int h) {  // helpers that make nothing: checks, polls, counters
+    auto helperKind = [](int h) -> const char* {  // what a helper may make (nullptr: nothing: checks, polls, counters)
       switch (h) {
         case H_POLL: case H_STACK: case H_NUMCHK: case H_UNDEF: case H_STALE: case H_HOT: case H_TYPECHK: case H_EFFECT: case H_FUEL:
-        case H_BUDGET: case H_OSR: case H_STRESS: case H_DEOPT: case H_PROFIN: case H_PROFOUT: case H_PROFTO: case H_PROFLINE: return true;
-        default: return false;
+        case H_BUDGET: case H_OSR: case H_STRESS: case H_DEOPT: case H_PROFIN: case H_PROFOUT: case H_PROFTO: case H_PROFLINE: case H_ITER: return nullptr;
+        case H_LIST: return "list";
+        case H_MAP: return "map";
+        case H_CLOSURE: return "closure";
+        case H_FORMAT: case H_PRINTARGS: return "format";
+        case H_BINOP: return "generic";
+        case H_GETF: case H_SETF: case H_GETI: case H_SETI: return "access";
+        case H_VEC2: case H_VEC3: case H_VEC4: case H_NEWINST: return "new";
+        default: return "call";
       }
     };
     static const char* ops[] = {"+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&", "|", "^", "<<", ">>"};
-    std::set<std::string> out;
+    struct Of { std::set<int> code; std::set<std::pair<int, std::string>> alloc, generic; };
+    std::map<std::pair<std::string, std::string>, Of> of;  // by (file, function)
     for (size_t b = 0; b < fn.blocks.size(); b++) {
       const ir::Block& B = fn.blocks[b];
       if (!seen[b] || B.cold || B.generic) continue;
@@ -379,20 +390,26 @@ struct Gen : CState {
         const ir::Ins& i = fn.ins[v];
         int tag = i.line >> INL_SHIFT, line = i.line & ((1 << INL_SHIFT) - 1);
         if (!line) continue;
-        const std::string &file = tag && tag <= (int)inlSites.size() ? inlSites[tag - 1].file : k.file,
-                          &name = tag && tag <= (int)inlSites.size() ? inlSites[tag - 1].name : k.name;
-        std::string at = "{\"type\":\"opt\",\"in\":" + quoteJson(k.name) + ",\"file\":" + quoteJson(file) + ",\"name\":" + quoteJson(name) +
-                         ",\"line\":" + std::to_string(line) + ",\"what\":";
-        out.insert(at + "\"code\"}");
+        bool inl = tag && tag <= (int)inlSites.size();
+        Of& o = of[{inl ? inlSites[tag - 1].file : k.file, inl ? inlSites[tag - 1].name : k.name}];
+        o.code.insert(line);
         int op = i.op == ir::BIN && i.flags != 3 ? i.sub : i.op == ir::BRANCH && i.sub == ir::C_CMP && i.flags != 3 ? (int)i.k : -1;
         if (op == O_EQ || op == O_NE) op = -1;  // (== on anything is cheap)
-        bool alloc = op >= 0 || i.op == ir::NEWINST || i.op == ir::VECMAKE || i.op == ir::CONSTRUCT || i.op == ir::CALL || i.op == ir::CALLW ||
-                     (i.op == ir::HELPER && !quiet(i.sub)) || i.op == ir::FIELD || i.op == ir::INDEX || (i.op == ir::BIN && i.flags != 3);
-        if (alloc) out.insert(at + "\"alloc\"}");
-        if (op >= 0 && op < 16) out.insert(at + "\"generic\",\"op\":\"" + ops[op] + "\"}");
+        const char* kind = op >= 0 ? "generic" : i.op == ir::NEWINST || i.op == ir::VECMAKE || i.op == ir::CONSTRUCT ? "new"
+                         : i.op == ir::CALL || i.op == ir::CALLW ? "call" : i.op == ir::HELPER ? helperKind(i.sub)
+                         : i.op == ir::FIELD || i.op == ir::INDEX ? "access" : i.op == ir::BIN && i.flags != 3 ? "generic" : nullptr;
+        if (kind) o.alloc.insert({line, kind});
+        if (op >= 0 && op < 16) o.generic.insert({line, std::string(ops[op]) + ":" + (i.flags & 1 ? "b" : i.flags & 2 ? "a" : "ab")});
       }
     }
-    for (auto& r : out) profileNote(r);
+    for (auto& [at, o] : of) {
+      std::string code, alloc, generic;
+      for (int l : o.code) code += (code.empty() ? "" : ",") + std::to_string(l);
+      for (auto& [l, x] : o.alloc) alloc += (alloc.empty() ? "" : ",") + std::to_string(l) + ":" + x;
+      for (auto& [l, x] : o.generic) generic += (generic.empty() ? "" : ",") + std::to_string(l) + ":" + x;
+      profileNote("{\"type\":\"opt\",\"in\":" + quoteJson(k.name) + ",\"file\":" + quoteJson(at.first) + ",\"name\":" + quoteJson(at.second) +
+                  ",\"code\":\"" + code + "\",\"alloc\":\"" + alloc + "\",\"generic\":\"" + generic + "\"}");
+    }
   }
 
   // ---- operators ----

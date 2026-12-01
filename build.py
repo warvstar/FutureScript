@@ -20,7 +20,7 @@ WASM_LINK = ["-mexec-model=reactor", "-lsetjmp", "-Wl,--export=__stack_pointer",
 # any thread runs (reserved, touched as used): growing it while threads run is slow to reach the others (sbrk)
 WASM_MT_FLAGS = ["--target=wasm32-wasip1-threads", "-pthread", *WASM_FLAGS[1:]]
 WASM_MT_LINK = [*WASM_LINK, "-Wl,--import-memory,--shared-memory,--max-memory=4294967296"]
-NATIVE_ONLY, WASM_ONLY = {"main.cpp", "jit.cpp", "lsp.cpp", "sys.cpp", "patch.cpp", "run.cpp"}, {"wasm.cpp", "interp.cpp"}
+NATIVE_ONLY, WASM_ONLY = {"main.cpp", "jit.cpp", "lsp.cpp", "sys.cpp", "patch.cpp", "run.cpp", "perf.cpp"}, {"wasm.cpp", "interp.cpp"}
 COMPILER = {"compile", "opt", "api", "pkg", "testcache"}  # the compiler's files: not in "fut-abi" (stamp_build)
 NOT_NATIVE_RUN = COMPILER | {"main", "lsp"}  # what build/fut-run leaves out (src/run.cpp stands in for it): it neither compiles nor drives
 NOT_RUN = COMPILER | {"interp"}  # what fut-run.wasm leaves out (client.cpp stands in for it): it neither compiles nor interprets
@@ -1206,7 +1206,7 @@ def runner_codes(exe):
     src = "".join(p.read_text() for p in sorted((ROOT / "src").glob("*.[ch]*")) if p.name != "errors.cpp")
     used = set(re.findall(r'"@([a-z-]+) ', src)) | {"manifest"}  # pkg.cpp appends [manifest] itself
     used |= set(re.findall(r'"(gpu-[a-z]+)"', (ROOT / "src" / "gpu_flow.cpp").read_text()))  # warnings and notes
-    used |= set(re.findall(r'"(hot-[a-z]+)"', (ROOT / "src" / "main.cpp").read_text()))  # fut perf's findings
+    used |= set(re.findall(r'"(hot-[a-z]+)"', (ROOT / "src" / "perf.cpp").read_text()))  # fut perf's findings
     table = (ROOT / "src" / "errors.cpp").read_text()
     registered = re.findall(r'\{"([a-z-]+)", "', table)
     tested = set(re.findall(r"\[([a-z-]+)\]", "".join((ROOT / "tests" / "specs" / f).read_text() for f in ["codes.fut", "codes_isolates.fut"])))
@@ -2010,9 +2010,24 @@ def runner_perf(exe):
     t = subprocess.run([str(exe), "perf", "--check", str(d / "p.fut")], capture_output=True, text=True, timeout=300)
     c = subprocess.run([str(exe), "perf", "--check", str(d / "clean.fut")], capture_output=True, text=True, timeout=300)
     e = subprocess.run([str(exe), "explain", "hot-alloc"], capture_output=True, text=True, timeout=60)
-    ok = (r.returncode == 0 and want <= found and ("hot-alloc", 5) not in found and t.returncode == 1 and "[hot-alloc]" in t.stdout
-          and c.returncode == 0 and c.stdout.startswith("nothing found in hot code") and e.stdout.startswith("hot-alloc: Warning"))
-    return ok, f"{sorted(found)}\n  {r.stderr[-1000:]}\n  check: {t.returncode} {t.stdout}\n  clean: {c.returncode} {c.stdout} {c.stderr[-500:]}"
+    fs = {x["key"]: x for x in got if x.get("type") == "finding"}
+    q = next((x for x in fs.values() if x["code"] == "hot-alloc" and x["line"] == 10), {})
+    g = next((x for x in fs.values() if x["code"] == "hot-generic"), {})
+    shaped = ("escapes" in q.get("message", "") and q.get("fn") == "kept" and q.get("col") == 3 and q.get("rule", "").startswith("Warning")
+              and q.get("fix") and "both operands" in g.get("message", "") and "steps" in q)
+    # a baseline: the same program again, nothing new and nothing fixed; --check passes with nothing new
+    (d / "base.json").write_text(r.stdout)
+    prof = d / "run.prof"
+    b = subprocess.run([str(exe), "perf", "--json", "--check", "--baseline", str(d / "base.json"), "--save", str(prof), str(d / "p.fut")], capture_output=True, text=True, timeout=300)
+    bl = [json.loads(l) for l in b.stdout.splitlines() if l.startswith("{")]
+    summary = next((x for x in bl if x.get("type") == "perf"), {})
+    based = (b.returncode == 0 and summary.get("new") == 0 and summary.get("fixed") == 0 and all(x.get("status") == "still" for x in bl if x.get("type") == "finding"))
+    # the report from the saved profile: the same findings, without running the program
+    p2 = subprocess.run([str(exe), "perf", "--json", str(prof)], capture_output=True, text=True, timeout=60)
+    again = {x["key"] for x in map(json.loads, (l for l in p2.stdout.splitlines() if l.startswith("{"))) if x.get("type") == "finding"}
+    ok = (r.returncode == 0 and want <= found and ("hot-alloc", 5) not in found and t.returncode == 1 and "[hot-alloc]" in t.stdout and ":10:3: warning: " in t.stdout
+          and c.returncode == 0 and "nothing found in hot code" in c.stdout and e.stdout.startswith("hot-alloc: Warning") and shaped and based and again == set(fs))
+    return ok, f"{sorted(found)} shaped {shaped} based {based} again {again == set(fs)}\n  {r.stderr[-1000:]}\n  check: {t.returncode} {t.stdout}\n  clean: {c.returncode} {c.stdout} {c.stderr[-500:]}\n  baseline: {b.returncode} {b.stdout[-800:]} {b.stderr[-300:]}"
 
 
 def runner_allocs_made(exe):

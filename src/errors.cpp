@@ -117,6 +117,8 @@ std::string errorExplanation(std::string_view code) {
   const ErrCode* k = find(code);
   return k ? std::string(k->rule) + "\n\nFix: " + k->fix : "";
 }
+const char* codeRule(std::string_view code) { const ErrCode* k = find(code); return k ? k->rule : ""; }
+const char* codeFix(std::string_view code) { const ErrCode* k = find(code); return k ? k->fix : ""; }
 int explain(const char* code) {
   if (!code) {
     for (auto& k : codes) printf("%-17s %s\n", k.code, k.rule);

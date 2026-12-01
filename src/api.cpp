@@ -1035,37 +1035,26 @@ std::map<std::string, double> numbersIn(const std::string& obj) {  // {"a":1,"b"
   }
   return out;
 }
-std::string objectField(const std::string& l, const std::string& k) {  // a top-level object field's text ("" if none)
-  size_t a = l.find("\"" + k + "\":{");
-  if (a == std::string::npos) return "";
-  a += k.size() + 3;
-  int depth = 0;
-  for (size_t b = a; b < l.size(); b++) {
-    depth += l[b] == '{' ? 1 : l[b] == '}' ? -1 : 0;
-    if (!depth) return l.substr(a, b - a + 1);
-  }
-  return "";
-}
-bool readProf(const std::string& path, Prof& p) {
+// a profile's passes, each as one Prof (a file from --passes has several, one after another)
+bool readProfs(const std::string& path, std::vector<Prof>& out) {
   std::string text;
   if (!readFile(path, text)) return false;
-  size_t at = 0;
-  for (size_t nl; (nl = text.find('\n', at)) != std::string::npos; at = nl + 1) {
-    std::string l = text.substr(at, nl - at), t = jsonField(l, "type");
-    if (t == "profile") {
-      p.pass = jsonField(l, "pass"), p.seconds = atof(jsonField(l, "seconds").c_str()), p.samples = atof(jsonField(l, "samples").c_str()) - atof(jsonField(l, "outside").c_str());
-      p.counters = numbersIn(objectField(l, "counters"));
-    } else if (t == "fn") {
+  for (auto& r : prof::records(text)) {
+    if (r.type == "profile") {
+      out.push_back({});
+      Prof& p = out.back();
+      p.pass = r.pass, p.seconds = r.num("seconds"), p.samples = r.num("samples") - r.num("outside");
+      p.counters = numbersIn(prof::field(r.f, "counters"));
+    } else if (r.type == "fn" && !out.empty()) {
       ProfFn f;
-      f.file = jsonField(l, "file"), f.name = jsonField(l, "name"), f.hash = jsonField(l, "hash"), f.deep = jsonField(l, "deep");
-      f.line = atoi(jsonField(l, "line").c_str());
+      f.file = r.str("file"), f.name = r.str("name"), f.hash = r.str("hash"), f.deep = r.str("deep"), f.line = (int)r.num("line");
       f.file = f.file.substr(f.file.rfind('/') == std::string::npos ? 0 : f.file.rfind('/') + 1);
       for (const char* k : {"calls", "iters", "allocs", "self", "total", "ms", "selfMs"})
-        if (std::string v = jsonField(l, k); !v.empty()) f.m[k] = atof(v.c_str());
-      p.fns[f.file + " " + f.name] = std::move(f);
+        if (r.has(k)) f.m[k] = r.num(k);
+      out.back().fns[f.file + " " + f.name] = std::move(f);
     }
   }
-  return !p.pass.empty();
+  return !out.empty();
 }
 std::string num(double v) {
   char b[32];
@@ -1073,11 +1062,19 @@ std::string num(double v) {
   return b;
 }
 }  // namespace
-int profileDiff(const std::string& a, const std::string& b, bool asJson) {
-  Prof pa, pb;
-  if (!readProf(a, pa)) return fprintf(stderr, "fut profile diff: can't read the profile %s\n", a.c_str()), 2;
-  if (!readProf(b, pb)) return fprintf(stderr, "fut profile diff: can't read the profile %s\n", b.c_str()), 2;
-  if (pa.pass != pb.pass) return fprintf(stderr, "fut profile diff: %s is a %s pass and %s a %s pass: compare passes of one kind\n", a.c_str(), pa.pass.c_str(), b.c_str(), pb.pass.c_str()), 2;
+static void diffPass(Prof& pa, Prof& pb, bool asJson);
+int profileDiff(const std::string& a, const std::string& b, bool asJson) {  // each pass the two have in common, in a's order
+  std::vector<Prof> as, bs;
+  if (!readProfs(a, as)) return fprintf(stderr, "fut profile diff: can't read the profile %s\n", a.c_str()), 2;
+  if (!readProfs(b, bs)) return fprintf(stderr, "fut profile diff: can't read the profile %s\n", b.c_str()), 2;
+  int n = 0;
+  for (auto& pa : as)
+    for (auto& pb : bs)
+      if (pb.pass == pa.pass) { diffPass(pa, pb, asJson), n++; break; }
+  if (!n) return fprintf(stderr, "fut profile diff: %s and %s have no pass in common (%s; %s): compare passes of one kind\n", a.c_str(), b.c_str(), as[0].pass.c_str(), bs[0].pass.c_str()), 2;
+  return 0;
+}
+static void diffPass(Prof& pa, Prof& pb, bool asJson) {
   auto fileless = [](const Prof& p) { return std::any_of(p.fns.begin(), p.fns.end(), [](auto& e) { return e.second.file.empty(); }); };
   if (fileless(pa) || fileless(pb))  // (an imported .cpuprofile names functions only: match by name)
     for (Prof* p : {&pa, &pb}) {
@@ -1145,7 +1142,6 @@ int profileDiff(const std::string& a, const std::string& b, bool asJson) {
     if (rows.empty()) out += "  nothing moved\n";
   }
   fwrite(out.data(), 1, out.size(), stdout);
-  return 0;
 }
 
 // ---- fut profile import x.cpuprofile -o out.prof: Chrome's (or Node's --cpu-prof) profile of fut.wasm, as a

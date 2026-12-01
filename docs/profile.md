@@ -61,27 +61,54 @@ In a test, `expect allocs { ... } == n` names what the block made when it fails:
 
 ## fut perf: what hot code shouldn't do
 
-`fut perf f.fut [args]` runs the program twice (a counts pass, then a wall pass in which the optimizing tier says what it
-compiled) and reports lines in hot code (1% of all calls and loop iterations, or 1% of all allocations) that do what hot
-code shouldn't, each with a code `fut explain` describes:
+`fut perf f.fut [args]` runs three passes (counts, wall, in which the optimizing tier says what its code still does,
+and samples) and reports lines in hot code (1% of all calls and loop iterations, of the samples, or of all
+allocations) that do what hot code shouldn't, each with a code `fut explain` describes, most time first:
 
 ```
-f.fut:21: big isn't optimized: it has a long list (3000 calls, 300000 iterations) [hot-unoptimized]
-f.fut:10: 300000 Q made here, in kept (8% of all allocations), 100 lived through a collection [hot-alloc]
-f.fut:19: the optimized code for go kept failing a check here and was compiled again; its operand was an f32s of 2 (4000 calls, 40000 iterations) [hot-deopt]
-f.fut:15: `+` on values not always numbers: a call into the runtime each time, in mixed (3000 calls, 3000000 iterations) [hot-generic]
+f.fut:15:3: warning: 2997000 string made here, in mixed (83% of all allocations, 100% of the time on this line), 863 lived through a collection: an operation on values it doesn't know the types of (+ on strings makes a string) [hot-alloc]
+f.fut:15:3: warning: `+` here isn't always on numbers (both operands, in mixed (3000 calls, 3000000 iterations), 100% of the time on this line): the optimized code calls the runtime for it each time [hot-generic]
+f.fut:21:1: warning: big isn't optimized: it has a long list (3000 calls, 300000 iterations), 0.1% of the time in it [hot-unoptimized]
+f.fut:10:3: warning: 300000 Q made here, in kept (8.3% of all allocations, under 0.1% of the time on this line), 100 lived through a collection: the optimized code keeps it: it escapes (stored in a field, list or global, returned, or passed to a call it didn't inline) [hot-alloc]
+f.fut:19:1: warning: the optimized code for go kept failing a check here and was compiled again; its operand was an f32s of 2 (4000 calls, 40000 iterations), 0% of the time in go [hot-deopt]
+where the time goes:
+  f.fut:13 mixed: 100% of the time, 2 findings
+  f.fut:21 big: 0.1% of the time, 1 finding
+  f.fut:8 kept: under 0.1% of the time, 1 finding
+  f.fut:19 get: under 0.1% of the time, nothing above: its cost is the work itself (the algorithm, or how often it runs)
+  f.fut:3 gone: under 0.1% of the time, nothing above: its cost is the work itself (the algorithm, or how often it runs)
+  f.fut:20 go: 0% of the time, 1 finding
 ```
 
-- `hot-alloc`: an allocation site the optimizing tier didn't remove. An instance that never escapes is scalarized and
-  isn't reported; one pushed into a list, returned, or made where the code stays unoptimized is.
-- `hot-generic`: arithmetic or a comparison on values that aren't always numbers.
+- `hot-alloc`: an allocation site the optimizing tier didn't remove, and why: it escapes, a call (a builtin's, or one
+  not inlined) makes it, a literal, string formatting, generic arithmetic, an object of a class it doesn't know, or
+  the code that ran wasn't optimized. An instance that never escapes is scalarized and isn't reported.
+- `hot-generic`: arithmetic or a comparison on values that aren't always numbers, and which operand.
 - `hot-deopt`: optimized code whose guard kept failing, with the shape it met.
 - `hot-unoptimized`: a hot fn the optimizing tier can't compile, or whose optimized code most calls pass over (an entry
   guard failing), and allocations at the top level, which is never optimized.
 
-`--json` writes one finding per line and a summary; `--check` exits 1 when there is any finding, for CI. Which
-allocations the optimizing tier removed is read per line from its code, so two allocations on one line count together.
-Native only.
+"Where the time goes" lists the hottest functions with their findings: a hot function with none costs what its work
+costs, and the way to make it faster is to do less of it. (Here `mixed`'s string building is nearly all of the time.)
+
+- `--replay log` runs the passes from a recording (`fut --record log f.fut`), so they do the same work; without it a
+  program that reads the clock or input may not, and fut perf says so. `--repeat n`: n samples runs, summed.
+- `--save run.prof` keeps the three passes; `fut perf run.prof` reports from a profile that has a counts and a wall
+  pass (`fut --replay log --profile run.prof --passes counts,wall,samples f.fut`), without running anything.
+- `--json`: one `finding` per line (`code`, `key`, `file`, `line`, `col`, `fn` and its `fnLine`, `fnEnd`, `hash`
+  and `steps`, `allocs`, `time` (% of the samples), `message`, `rule`, `fix`), a `hot` record for each of the hottest
+  functions (`time`, `calls`, `iters`, `allocs`, `findings`), and a `perf` summary (`seconds` of the wall pass,
+  `steps`, `allocs`, `samples`).
+- `--baseline report.json`: an earlier `--json` report. Each finding is `new` or `still` there (by its `key`:
+  code, file, function and what, so it holds while lines move), those gone are `fixed`, and the summary has the
+  baseline's seconds, steps and allocations beside these. `--check` exits 1 when there's a finding (with a baseline:
+  a new one), for CI.
+
+An agent's loop: `fut perf --json --save before.prof f.fut > before.json`, change the code the first finding names,
+`fut perf --json --baseline before.json f.fut`, and keep the change if its finding is fixed and nothing new came.
+
+Which allocations the optimizing tier removed is read per line from its code, so two allocations on one line count
+together. Native only.
 
 ## frames
 

@@ -5467,11 +5467,13 @@ void tierDeopt(void* p, uint64_t code, V v, V) {
     // (its checks failed again: nothing taken apart there either, unless the operands' shapes changed since)
     if (!t.noSpec.insert(tick).second && t.shapesSeen[tick] == now) t.vecBad.insert(tick);
     t.shapesSeen[tick] = now, (learns ? t.learned : t.recompiles)++, t.fails.clear();
-    if (verbose) fprintf(stderr, "[fut] opt: %s deopts at %d (line %d%s): compiled again\n", t.name.c_str(), tick, at, which >= 0 ? ", an operand" : "");
-    if (profilePass >= 0) {  // (fut perf: a check of the optimized code failed again and again, at a line of t's or of code it inlined)
+    if (verbose || profilePass >= 0) {  // (-v; fut perf: a check of the optimized code failed again and again, at a line of t's or of code it inlined)
       int tag = at >> INL_SHIFT;
       bool inl = tag && tag <= (int)t.optInl.size();
-      profileNote("{\"type\":\"deopt\",\"in\":" + quoteJson(t.name) + ",\"file\":" + quoteJson(inl ? t.optInl[tag - 1].file : t.file) +
+      if (verbose)
+        fprintf(stderr, "[fut] opt: %s deopts at %d (line %d%s%s%s): compiled again\n", t.name.c_str(), tick, at & ((1 << INL_SHIFT) - 1), inl ? " of " : "",
+                inl ? t.optInl[tag - 1].name.c_str() : "", which >= 0 ? ", an operand" : "");
+      if (profilePass >= 0) profileNote("{\"type\":\"deopt\",\"in\":" + quoteJson(t.name) + ",\"file\":" + quoteJson(inl ? t.optInl[tag - 1].file : t.file) +
                   ",\"name\":" + quoteJson(inl ? t.optInl[tag - 1].name : t.name) + ",\"line\":" + std::to_string(at & ((1 << INL_SHIFT) - 1)) +
                   ",\"shape\":" + std::to_string(now) + ",\"again\":" + std::to_string(t.recompiles + t.learned) + "}");
     }
@@ -5482,10 +5484,15 @@ void tierDeopt(void* p, uint64_t code, V v, V) {
   tierUp(p, ((Tier*)p)->spec);
 }
 #endif
+void tierStays(const Tier& t, const std::string& why) {
+  if (verbose) fprintf(stderr, why.empty() ? "[fut] tier 2: %s stays in tier 1\n" : "[fut] opt: %s stays in tier 2 (%s)\n", t.name.c_str(), why.c_str());
+  if (profilePass >= 0 && !t.name.empty())  // (fut perf; not the top level's chunks)
+    profileNote("{\"type\":\"unopt\",\"file\":" + quoteJson(t.file) + ",\"name\":" + quoteJson(t.name) + ",\"line\":" + std::to_string(t.line) +
+                (why.empty() ? ",\"tier1\":true" : ",\"why\":" + quoteJson(why)) + "}");
+}
 static void tierFailed(Tier& t) {  // it stays in tier 1
   t.failed = true;
-  if (profilePass >= 0)  // (fut perf)
-    profileNote("{\"type\":\"unopt\",\"file\":" + quoteJson(t.file) + ",\"name\":" + quoteJson(t.name) + ",\"line\":" + std::to_string(t.line) + ",\"tier1\":true}");
+  tierStays(t, "");
 }
 void osrDrop(Tier& t) {
   for (u32* c : t.osrCode) jitRetire(c);
