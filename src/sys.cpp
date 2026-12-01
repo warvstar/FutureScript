@@ -12,7 +12,8 @@
 //   appendFile fileInfo makeDir removeFile realPath cwd   files and directories
 //   readLine()        stdin's next line;  printErr(v) as print, to stderr;  exit(code)
 //   startProcess(cmd) a process left running -> its pid; readOutput(pid) what it wrote since, waitProcess(pid) its end,
-//                     killProcess(pid, signal); processId(); waitSignal(names) the next of those signals
+//                     killProcess(pid, signal); processId(); waitSignal(names) the next of those signals;
+//                     with pipeInput: true, writeInput(pid, text) to its stdin and closeInput(pid) to end it
 // (time(), json() and parseJson() are in rt.cpp: the wasm build has them too)
 #include "fut.h"
 #include <curl/curl.h>
@@ -173,6 +174,7 @@ struct Cmd {
   std::string cwd, input;
   double timeout = 600;
   bool hasInput = false, hasEnv = false, group = false;  // group: the process leads a new process group
+  bool pipeInput = false;  // (startProcess) stdin a pipe that writeInput writes and closeInput closes
 };
 
 Cmd cmdOf(V v, const char* fn) {
@@ -190,20 +192,23 @@ Cmd cmdOf(V v, const char* fn) {
     else if (key == "input") c.input = bytesViewArg(x, fn, "input"), c.hasInput = true;
     else if (key == "timeout") c.timeout = numArg(x, fn, "timeout");
     else if (key == "group") c.group = truthy(x);
+    else if (key == "pipeInput" && fn == std::string_view("startProcess")) c.pipeInput = truthy(x);
     else if (key == "env") {
       if (!is(x, K::Map)) ERR("@argument %s(): env must be a map of names to strings, got %s", fn, typeName(x));
       c.hasEnv = true;
       for (auto& [n, val] : as<Map>(x)->e)
         if (val != NIL) c.env.push_back(strArg(n, fn, "an environment name") + "=" + strArg(val, fn, "an environment value"));
-    } else ERR("@argument %s(): unknown option '%s' (cmd, cwd, env, input, timeout, group)", fn, key.c_str());
+    } else ERR("@argument %s(): unknown option '%s' (cmd, cwd, env, input, timeout, group%s)", fn, key.c_str(),
+               fn == std::string_view("startProcess") ? ", pipeInput" : "");
   }
   if (c.argv.empty()) ERR("@argument %s(): no cmd", fn);
+  if (c.pipeInput && c.hasInput) ERR("@argument %s(): input or pipeInput, not both (writeInput writes a piped stdin)", fn);
   return c;
 }
-// Starts c: stdin its input (or /dev/null), stdout and stderr pipes whose read ends go in out and err. Only those fds
-// reach it (so another process's pipe can't stay open in it), and signals fut ignores are the default again in it.
-// 0, or posix_spawn's error (why says what failed).
-int launch(const Cmd& c, pid_t& pid, int& out, int& err, std::string& why, bool searchPath) {  // on any thread
+// Starts c: stdin its input (or /dev/null; or, pipeInput, a pipe whose write end goes in *pipeIn), stdout and stderr pipes
+// whose read ends go in out and err. Only those fds reach it (so another process's pipe can't stay open in it), and
+// signals fut ignores are the default again in it. 0, or posix_spawn's error (why says what failed).
+int launch(const Cmd& c, pid_t& pid, int& out, int& err, std::string& why, bool searchPath, int* pipeIn = nullptr) {  // on any thread
   std::string in = "/dev/null", tmp;
   if (c.hasInput) {
     char t[] = "/tmp/fut-exec-XXXXXX";
@@ -222,10 +227,14 @@ int launch(const Cmd& c, pid_t& pid, int& out, int& err, std::string& why, bool 
     if (!tmp.empty()) unlink(tmp.c_str());
     return close(po[0]), close(po[1]), why = "no pipe", -1;
   }
-  for (int fd : {po[0], pe[0]}) fcntl(fd, F_SETFD, FD_CLOEXEC);
+  int pi[2] = {-1, -1};
+  if (c.pipeInput && pipe(pi)) return close(po[0]), close(po[1]), close(pe[0]), close(pe[1]), why = "no pipe", -1;
+  for (int fd : {po[0], pe[0], pi[1]}) if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+  if (pi[1] >= 0) fcntl(pi[1], F_SETNOSIGPIPE, 1);  // (a write once it has gone fails, rather than ending fut)
   posix_spawn_file_actions_t fa;
   posix_spawn_file_actions_init(&fa);
-  posix_spawn_file_actions_addopen(&fa, 0, in.c_str(), O_RDONLY, 0);
+  if (c.pipeInput) posix_spawn_file_actions_adddup2(&fa, pi[0], 0);
+  else posix_spawn_file_actions_addopen(&fa, 0, in.c_str(), O_RDONLY, 0);
   posix_spawn_file_actions_adddup2(&fa, po[1], 1), posix_spawn_file_actions_adddup2(&fa, pe[1], 2);
   if (!c.cwd.empty()) posix_spawn_file_actions_addchdir(&fa, c.cwd.c_str());
   posix_spawnattr_t at;
@@ -244,8 +253,13 @@ int launch(const Cmd& c, pid_t& pid, int& out, int& err, std::string& why, bool 
   int rc = spawn(&pid, av[0], &fa, &at, av.data(), c.hasEnv ? ev.data() : environ);
   posix_spawn_file_actions_destroy(&fa), posix_spawnattr_destroy(&at);
   close(po[1]), close(pe[1]);
+  if (pi[0] >= 0) close(pi[0]);
   if (!tmp.empty()) unlink(tmp.c_str());  // (the child has it open, or never will)
-  if (rc) return close(po[0]), close(pe[0]), why = "could not start '" + c.argv[0] + "': " + strerror(rc), rc;
+  if (rc) {
+    if (pi[1] >= 0) close(pi[1]);
+    return close(po[0]), close(pe[0]), why = "could not start '" + c.argv[0] + "': " + strerror(rc), rc;
+  }
+  if (pipeIn) *pipeIn = pi[1];
   return out = po[0], err = pe[0], 0;
 }
 bool spawnOne(const Cmd& c, ProcResult& o, bool searchPath = true, const std::atomic<bool>* cancel = nullptr) {  // on any thread
@@ -271,8 +285,8 @@ V outOf(const ProcResult& o) {
 V n_exec(V cmd) { ProcResult o; spawnOne(cmdOf(cmd, "exec"), o); return outOf(o); }
 V n_execAll(V cmds) { return batch<Cmd, ProcResult>(cmds, "execAll", cmdOf, [](const Cmd& c, ProcResult& o) { spawnOne(c, o); }, outOf); }
 
-// ---- processes left running: startProcess, readOutput, waitProcess, killProcess ----
-struct Proc { int out = -1, err = -1; bool ended = false; int status = 0; };
+// ---- processes left running: startProcess, readOutput, writeInput, closeInput, waitProcess, killProcess ----
+struct Proc { int out = -1, err = -1, in = -1; bool ended = false; int status = 0; };
 std::mutex procMu;
 std::unordered_map<int, Proc>& procs() { static auto* m = new std::unordered_map<int, Proc>; return *m; }
 const std::pair<const char*, int> SIGNALS[] = {{"SIGHUP", SIGHUP}, {"SIGINT", SIGINT}, {"SIGQUIT", SIGQUIT}, {"SIGKILL", SIGKILL},
@@ -295,12 +309,49 @@ int pidArg(V v, const char* fn) {
 V n_startProcess(V cmd) {
   Cmd c = cmdOf(cmd, "startProcess");
   pid_t pid;
-  int out, err;
+  int out, err, in = -1;
   std::string why;
-  if (launch(c, pid, out, err, why, true)) ERR("@host startProcess(): %s", why.c_str());
+  if (launch(c, pid, out, err, why, true, &in)) ERR("@host startProcess(): %s", why.c_str());
   std::lock_guard<std::mutex> l(procMu);
-  procs()[pid] = {out, err};
+  procs()[pid] = {out, err, in};
   return box((double)pid);
+}
+// writeInput(pid, text): text (a str or a u8s) to the stdin of a process started with pipeInput, all of it (waiting
+// while the pipe is full); false once that stdin is closed or the process has stopped reading it. The write goes to
+// a dup of the fd, made under the lock, so a closeInput meanwhile can't hand the number to something else.
+V n_writeInput(V pid, V text) {
+  int p = pidArg(pid, "writeInput");
+  std::string_view b = bytesViewArg(text, "writeInput", "the text");
+  int fd = -1;
+  bool known;
+  {
+    std::lock_guard<std::mutex> l(procMu);
+    auto it = procs().find(p);
+    known = it != procs().end();
+    if (known && it->second.in >= 0) fd = dup(it->second.in);
+  }
+  if (!known) ERR("@argument writeInput(): %d isn't a process startProcess started", p);
+  if (fd < 0) return boxb(false);
+  size_t at = 0;
+  while (at < b.size()) {
+    ssize_t k = write(fd, b.data() + at, b.size() - at);
+    if (k > 0) at += (size_t)k;
+    else if (k < 0 && errno == EINTR) continue;
+    else break;  // EPIPE: it closed its stdin, or ended
+  }
+  close(fd);
+  return boxb(at == b.size());
+}
+// closeInput(pid): ends a piped stdin (the process reads EOF); false if there was none open.
+V n_closeInput(V pid) {
+  int p = pidArg(pid, "closeInput"), fd = -1;
+  {
+    std::lock_guard<std::mutex> l(procMu);
+    auto it = procs().find(p);
+    if (it != procs().end()) fd = it->second.in, it->second.in = -1;
+  }
+  if (fd >= 0) close(fd);
+  return boxb(fd >= 0);
 }
 // What the process wrote since the last call (waiting until it writes something): false once both pipes are closed
 // (or it isn't one startProcess started), or when cancelled.
@@ -745,5 +796,6 @@ void sysInit() {
   native<n_readLine>("readLine"), native<+[](V code) -> V { n_exit(code); }>("exit"), native<n_printErr>("printErr");
   native<n_startProcess>("startProcess"), native<n_readOutput>("readOutput"), native<n_waitProcess>("waitProcess");
   native<n_killProcess>("killProcess"), native<n_processId>("processId"), native<n_waitSignal>("waitSignal");
+  native<n_writeInput>("writeInput"), native<n_closeInput>("closeInput");
   serveInit();
 }

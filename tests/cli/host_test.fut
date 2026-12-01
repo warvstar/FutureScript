@@ -13,7 +13,7 @@ test "files, stdin's lines, stderr and exit(): fileInfo makeDir removeFile appen
   cli.removeTree(d)
 }
 
-test "processes and signals: startProcess readOutput waitProcess killProcess processId waitSignal; bytes to exec and files" {
+test "processes and signals: startProcess readOutput writeInput closeInput waitProcess killProcess processId waitSignal; bytes to exec and files" {
   var d = cli.scratch("procs")
   var r = cli.fut([cli.program("procs.fut"), d], {cwd: d})
   expect r.code == 0
@@ -21,7 +21,10 @@ test "processes and signals: startProcess readOutput waitProcess killProcess pro
                   "[\{out: \"one\\n\", err: \"\"}, \{out: \"\", err: \"two\\n\"}, \{out: \"three\", err: \"\"}] \{code: 0, signal: nil}\n" +
                   "nil true \{code: nil, signal: \"SIGTERM\"} nil false\ntrue false\nnil\nSIGTERM\nSIGUSR1\n" +
                   "waitSignal(): SIGKILL can't be caught\n" +
-                  "startProcess(): could not start '{d}/nope': No such file or directory\n"
+                  "startProcess(): could not start '{d}/nope': No such file or directory\n" +
+                  "true hi \ntrue false false\nok \{code: 0, signal: nil}\nfalse\n" +
+                  "startProcess(): input or pipeInput, not both (writeInput writes a piped stdin)\n" +
+                  "exec(): unknown option 'pipeInput' (cmd, cwd, env, input, timeout, group)\n"
   cli.removeTree(d)
 }
 

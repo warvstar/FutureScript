@@ -24,3 +24,20 @@ exec(["kill", "-USR1", str(processId())])
 print(waitSignal(["SIGUSR1"]))
 try { waitSignal(["SIGKILL"]) } catch e { print(e) }
 try { startProcess([d + "/nope"]) } catch e { print(e) }
+// a piped stdin: writeInput as the process runs, closeInput for its end; a write once it has gone is false, not fatal
+var cat = startProcess({cmd: ["cat"], pipeInput: true})
+print(writeInput(cat, "hi "), readOutput(cat).out)
+writeInput(cat, u8s([111, 107]))
+print(closeInput(cat), closeInput(cat), writeInput(cat, "late"))
+var rest = ""
+while true {
+  var o = readOutput(cat)
+  if o == nil { break }
+  rest += o.out
+}
+print(rest, waitProcess(cat))
+var gone = startProcess({cmd: ["/bin/sh", "-c", "exit 0"], pipeInput: true})
+waitProcess(gone)
+print(writeInput(gone, "x"))
+try { startProcess({cmd: ["cat"], pipeInput: true, input: "x"}) } catch e { print(e) }
+try { exec({cmd: ["cat"], pipeInput: true}) } catch e { print(e) }

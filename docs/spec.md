@@ -104,6 +104,8 @@ exec([argv...])  exec({cmd: [argv...], cwd, env, input, timeout}) -> {code, out,
                          env: {NAME: value} the whole environment (else this program's); input: a str or a u8s
 startProcess(cmd) -> pid   as exec's cmd (also group: true, a process group of its own), left running
 readOutput(pid) -> {out, err} | nil   what it wrote since (waits for some); nil once it closed both
+writeInput(pid, text) -> bool   to its stdin, when started with pipeInput: true (false once that is closed or gone)
+closeInput(pid) -> bool   ends its piped stdin: it reads end of input
 waitProcess(pid) -> {code, signal} | nil   waits for it to end: code (nil if a signal ended it), signal ("SIGTERM"...)
 killProcess(pid, signal) -> bool   signal "SIGTERM" "SIGKILL" "SIGINT" ... or a number (0: is it there?); -pid: its group
 processId() -> num   this program's pid

@@ -281,6 +281,8 @@ static V n_exec(V) { noProcesses("exec"); }
 static V n_execAll(V) { noProcesses("execAll"); }
 static V n_startProcess(V) { noProcesses("startProcess"); }
 static V n_readOutput(V) { noProcesses("readOutput"); }
+static V n_writeInput(V, V) { noProcesses("writeInput"); }
+static V n_closeInput(V) { noProcesses("closeInput"); }
 static V n_waitProcess(V) { noProcesses("waitProcess"); }
 static V n_killProcess(V, V) { noProcesses("killProcess"); }
 static V n_waitSignal(V) { noProcesses("waitSignal"); }
@@ -300,6 +302,7 @@ void sysInit() {
   native<n_readFile>("readFile"), native<n_writeFile>("writeFile"), native<n_removeFile>("removeFile");
   native<n_printErr>("printErr"), native<n_readLine>("readLine"), native<n_cwd>("cwd"), native<n_exit>("exit");
   native<n_exec>("exec"), native<n_execAll>("execAll"), native<n_startProcess>("startProcess"), native<n_readOutput>("readOutput");
+  native<n_writeInput>("writeInput"), native<n_closeInput>("closeInput");
   native<n_waitProcess>("waitProcess"), native<n_killProcess>("killProcess"), native<n_waitSignal>("waitSignal"), native<n_processId>("processId");
   native<n_listen>("httpListen"), native<n_accept>("httpAccept"), native<n_respond>("httpRespond"), native<n_respondPart>("httpRespondPart");
   native<n_closeServer>("httpClose"), native<n_watchFiles>("watchFiles"), native<n_fileChanges>("fileChanges"), native<n_unwatchFiles>("unwatchFiles");
