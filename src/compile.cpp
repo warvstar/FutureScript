@@ -1378,6 +1378,7 @@ struct Compiler : Gen, Namespaces {
     std::string sFile = file;
     auto sFF = fieldFeedback;
     auto sIF = indexFeedback;
+    auto sAF = arithFeedback;
     auto sCF = callFeedback;
     auto sLF = lambdaFeedback;
     size_t sLN = lambdaN;
@@ -1386,14 +1387,14 @@ struct Compiler : Gen, Namespaces {
     int sPin = pinLine;
     inlineBegin(nm, t.file, std::move(args));
     srcStart = t.text.c_str(), lx = Lexer{srcStart, t.line}, file = t.file, pinLine = 0, hasLit = false;
-    fieldFeedback = &t.fieldSites, indexFeedback = &t.indexSites, callFeedback = &t.callSites, lambdaFeedback = nullptr;
+    fieldFeedback = &t.fieldSites, indexFeedback = &t.indexSites, arithFeedback = &t.arithSites, callFeedback = &t.callSites, lambdaFeedback = nullptr;
     next(), next(), next();  // fn name (
     Fun g;
     g.inl = true, g.self = F->self;
     bool calls = (function(g, t.cls, false, nm, t.stub, t.fn), g.calls);
     inlineEnd();
     lx = sLx, prev = sPrev, cur = sCur, prevEnd = sEnd, srcStart = sSrc, file = sFile, pinLine = sPin, hasLit = sLit, lit = sLitV;
-    fieldFeedback = sFF, indexFeedback = sIF, callFeedback = sCF, lambdaFeedback = sLF, lambdaN = sLN;
+    fieldFeedback = sFF, indexFeedback = sIF, arithFeedback = sAF, callFeedback = sCF, lambdaFeedback = sLF, lambdaN = sLN;
     F->calls = F->calls || calls;
     if (after) afterCall();
   }
@@ -3166,6 +3167,7 @@ struct Compiler : Gen, Namespaces {
       Span sp = f.lambda ? Span{textAt, prevEnd, textLine} : spans[nm];
       pend.back().tier = {nm, std::string(sp.start, sp.end), file, sp.line, cls, cls < 0 && !f.lambda ? intern(nm) : -1, init, stub, nullptr, nullptr, fn, false};
       pend.back().tier.fieldSites = std::move(f.fieldSites), pend.back().tier.indexSites = std::move(f.indexSites);
+      pend.back().tier.arithSites = std::move(f.arithSites);
       pend.back().tier.callSites = std::move(f.callSites);
       Tier& nt = pend.back().tier;
       nt.pollSites = std::move(f.pollSites), nt.loopSigs = std::move(f.loopSigs), nt.pairs = (f.maxreg + 1) / 2, nt.fpairs = (f.maxfreg + 1) / 2;
@@ -5169,7 +5171,7 @@ struct Compiler : Gen, Namespaces {
 #if FUT_OPT_TU
     osrTier = &t;
 #endif
-    notNum = nonNumbers, tiering = true, file = owner = t.file, fieldFeedback = &t.fieldSites, indexFeedback = &t.indexSites, callFeedback = &t.callSites, lambdaFeedback = &t.lambdas;
+    notNum = nonNumbers, tiering = true, file = owner = t.file, fieldFeedback = &t.fieldSites, indexFeedback = &t.indexSites, arithFeedback = &t.arithSites, callFeedback = &t.callSites, lambdaFeedback = &t.lambdas;
     std::deque<Fun> passes;  // (the optimizing tier may parse twice: gen_ir.h's again())
     for (;;) {
       srcStart = t.text.c_str(), lx = Lexer{srcStart, t.line};
@@ -5383,19 +5385,13 @@ u32 tierUpFor(void* p, u32 numArgs) {
 // DEOPTS times retires the code (and t's OSR code), which is compiled again now, with nothing speculated at that tick
 // (Tier::noSpec), or where its operands were vectors, with them taken apart (Tier::shapes, gen_ir.h vecOp): up to
 // RECOMPILES times, then the code stays as it is. A call under way goes on in the code it began in.
-static uint8_t shapeOf(V v) {
-  if (isNum(v)) return 1;
-  if (!is(v, K::Buf)) return 15;
-  Buf* b = as<Buf>(v);
-  return b->et == 'f' && !b->gone && b->n >= 2 && b->n <= 4 ? (uint8_t)b->n : 15;
-}
-// code: the tick, and (bits 32..) 1 + which operand of the operation there failed its check, v (gen_ir.h guard): that
-// check's way notes v's shape and counts the failure at the tick, and the resume point's own count that follows is
-// skipped (it may be an earlier tick's: Passes::mergeChecks)
+// code: the tick, its line (bits 40.., for -v), and (bits 32..39) 1 + which operand of the operation there failed
+// its check, v (gen_ir.h guard): that check's way notes v's shape and counts the failure at the tick, and the resume
+// point's own count that follows is skipped (it may be an earlier tick's: Passes::mergeChecks)
 static thread_local bool noted = false;
 void tierDeopt(void* p, uint64_t code, V v, V) {
   constexpr int DEOPTS = 4, RECOMPILES = 4;
-  int tick = (int)(uint32_t)code, which = int(code >> 32) - 1;
+  int tick = (int)(uint32_t)code, which = int(code >> 32 & 255) - 1, at = int(code >> 40);  // at: its line (verbose)
   constexpr int LEARNS = 16;  // (compiles again to take vectors apart where they were first seen: not counted)
   if (which < 0 && std::exchange(noted, false)) return;
   {
@@ -5403,9 +5399,7 @@ void tierDeopt(void* p, uint64_t code, V v, V) {
     Tier& t = *(Tier*)p;
     if (which >= 0) {  // (a nibble each: 0 nothing noted, 1 a number, 2..4 an f32s of that many, 15 anything else or mixed)
       noted = true;
-      uint8_t& sh = t.shapes[tick];
-      int was = sh >> (4 * which) & 15, now = shapeOf(v);
-      if (was != now) sh = uint8_t((sh & ~(15 << (4 * which))) | (was ? 15 : now) << (4 * which));
+      noteShape(&t.shapes[tick], which, v);
     }
     auto sh = t.shapes.find(tick);
     uint8_t now = sh == t.shapes.end() ? 0 : sh->second;
@@ -5415,7 +5409,7 @@ void tierDeopt(void* p, uint64_t code, V v, V) {
     // (its checks failed again: nothing taken apart there either, unless the operands' shapes changed since)
     if (!t.noSpec.insert(tick).second && t.shapesSeen[tick] == now) t.vecBad.insert(tick);
     t.shapesSeen[tick] = now, (learns ? t.learned : t.recompiles)++, t.fails.clear();
-    if (verbose) fprintf(stderr, "[fut] opt: %s deopts at %d: compiled again\n", t.name.c_str(), tick);
+    if (verbose) fprintf(stderr, "[fut] opt: %s deopts at %d (line %d%s): compiled again\n", t.name.c_str(), tick, at, which >= 0 ? ", an operand" : "");
     for (auto [l, c] : t.osr) if (c) jitRetire(c);
     t.osr.clear();
     if (!t.fast) return;

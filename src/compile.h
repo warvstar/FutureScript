@@ -289,6 +289,8 @@ u32 hotCalls();             // HOT, or FUT_HOT's (natively; wasm: hotAt)
 constexpr int SEED_CALLS = 32;  // a seeded function's calls before tier 2 (seedHot): enough for its caches to see its types
 struct TryAt { int r = 0, pc = 0, done = 0; };  // a try being compiled: its record's first slot, branches to patch
 struct FieldSite { int64_t sym; int ic; bool set; };  // a field access tier 1 compiled, and its inline cache (opt's feedback)
+// tier 1's arithmetic or comparison (CState::fedOp): the byte its operands' shapes are noted in (noteShape), or nullptr
+struct ArithSite { uint8_t* shapes; int op; };
 // A lambda tier 1 compiled in a function, for compiling that function again (tiering): its Fn, its captures (by name:
 // a tiering parse may keep a local elsewhere), and the parser's state just past its body, which a tiering parse resumes from rather
 // than compile the body again (positions: offsets into the function's text; fn nullptr: it can't).
@@ -315,6 +317,7 @@ struct Fun {  // per-function emission state
   size_t scopeAt = 0;  // first local of the innermost block
   std::vector<int> rets;  // `b` to the shared epilogue
   std::vector<FieldSite> fieldSites;  // tier 1: its field accesses, in order (the optimizing tier reads their caches)
+  std::vector<ArithSite> arithSites;  // tier 1: its + - * / < <= > >= (binop, compareCond, fpAssign), in order (the optimizing tier reads what they saw)
   std::vector<int> indexSites;        // tier 1: its indexing, in order: each one's cache (zeroed: not always a list)
   std::vector<FieldSite> callSites;   // tier 1: its method calls (not super's), in order, and their caches
   std::vector<uint64_t> loopSigs;     // each loop's (Loop::ord) homes at its top: an OSR compile checks it puts them where tier 1 did
@@ -416,6 +419,17 @@ struct CState {
   int firstIC = -1, lastIC = 0;
   const std::vector<FieldSite>* fieldFeedback = nullptr;  // tiering: what tier 1's field caches saw (gen_ir.h)
   const std::vector<int>* indexFeedback = nullptr;
+  const std::vector<ArithSite>* arithFeedback = nullptr;  // tiering: what tier 1's arithmetic saw
+  // + - * / and < <= > >=: the operators whose operands tier 1 notes (arithSite) for the optimizing tier (arithFed)
+  static bool fedOp(int op) { return op <= O_DIV || (op >= O_LT && op <= O_GE); }
+  // tier 1: the feedback byte for such an operator whose operands may not be numbers, kept in order with the others.
+  // None where code may run with memory elsewhere (a patch, which has no tier 2: noTier), and for wasm (note: false)
+  // yet, whose code a client may run that way too.
+  uint8_t* arithSite(int op, bool lnum, bool rnum, bool note = true) {
+    if (!fedOp(op)) return nullptr;
+    uint8_t* s = !note || noTier || (lnum && rnum) ? nullptr : ::arithSite();
+    return F->arithSites.push_back({s, op}), s;
+  }
   const std::vector<FieldSite>* callFeedback = nullptr;  // tiering: what tier 1's method call caches saw
   const std::vector<LambdaSite>* lambdaFeedback = nullptr;  // tiering: tier 1's lambdas in the function (lambda())
   size_t lambdaN = 0;

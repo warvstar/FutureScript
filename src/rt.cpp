@@ -113,6 +113,10 @@ extern "C" void AnnotateIgnoreWritesBegin(const char*, int), AnnotateIgnoreWrite
 // INST_OUT: its first, made before the layout had its fields, often has; they count as the class.)
 static std::unordered_map<int, std::vector<IC>> polys;  // (under icMu)
 static uint8_t polyMega[MAXIC];
+// What each field read's slow path has seen (by its cache's index; any isolate's, racy: feedback only): SAW_* bits,
+// so the optimizing tier tells a site that only reads vectors (v.x) from one reading maps, whose caches stay empty too;
+// and 16 once it returned a default (noteDefault)
+static uint8_t icSaw[MAXIC];
 static bool instKey(uint64_t k) { return (k & (0xffff & ~((uint64_t)INST_OUT << 8))) == (uint64_t)K::Inst && (k >> 16 & 0xffff) != 0xffff; }
 static void icFill(IC* ic, IC v) {
   IC old = *ic;
@@ -137,9 +141,29 @@ std::vector<IC> polyIC(int i) {
   auto it = polys.find(i);
   return it == polys.end() ? std::vector<IC>{} : it->second;
 }
+// Field reads' slow paths that returned a declared default (a field never assigned: its slot ABSENT), by cache: each
+// instance header and the default, a number, bool or nil (the optimizing tier reads the slot and takes that when ABSENT)
+static std::unordered_map<int, std::vector<std::pair<uint64_t, V>>> defaults;  // (under icMu)
+static void noteDefault(IC* ic, uint64_t h, V d) {
+  ptrdiff_t i = ic - vm->ics;
+  if (i <= 0 || i >= MAXIC || isObj(d) || (__atomic_load_n(&icSaw[i], __ATOMIC_RELAXED) & 16)) return;  // (16: noted)
+  __atomic_fetch_or(&icSaw[i], 16, __ATOMIC_RELAXED);
+  Locked g(icMu);
+  auto& ds = defaults[(int)i];
+  for (auto& [k, v] : ds) if (k == h) return;
+  if (ds.size() < 4) ds.push_back({h, d});
+}
+bool fieldDefault(int ic, uint64_t header, V* out) {
+  Locked g(icMu);
+  auto it = defaults.find(ic);
+  if (it != defaults.end())
+    for (auto& [k, v] : it->second) if (k == header) return *out = v, true;
+  return false;
+}
 static void polyClear(int first) {  // (under icMu)
   std::erase_if(polys, [&](auto& e) { return e.first >= first; });
-  if (first < MAXIC) memset(polyMega + first, 0, MAXIC - first);
+  std::erase_if(defaults, [&](auto& e) { return e.first >= first; });
+  if (first < MAXIC) memset(polyMega + first, 0, MAXIC - first), memset(icSaw + first, 0, MAXIC - first);
 }
 void icPreset(int ic, uint64_t val) {
   Locked g(icMu);
@@ -158,6 +182,7 @@ int newIC(bool set) {
   // are hidden from it (and only these).
   TSAN_UNSEEN_BEGIN();
   for (VM* v : vms) v->ics[nics].key = EMPTY, v->ics[nics].val = 0;
+  __atomic_store_n(&icSaw[nics], 0, __ATOMIC_RELAXED);
   TSAN_UNSEEN_END();
   return nics++;
 }
@@ -556,7 +581,34 @@ static V elementwise(V a, V b, int op);
 static int matSize(V v);
 static V matMul(V a, V b, int ma, int mb);
 static V vecField(V o, uint64_t s);
+// What a value is, as arithmetic feedback keeps it (a nibble): 1 a number, 2..4 an f32s of that many (a vector), 15
+// anything else
+uint8_t valueShape(V v) {
+  if (isNum(v)) return 1;
+  if (!is(v, K::Buf)) return 15;
+  Buf* b = as<Buf>(v);
+  return b->et == 'f' && !b->gone && b->n >= 2 && b->n <= 4 ? (uint8_t)b->n : 15;
+}
+// Operand `which`'s nibble in s: v's shape, or 15 once it has been two (racy between isolates: feedback only)
+void noteShape(uint8_t* s, int which, V v) {
+  uint8_t sh = __atomic_load_n(s, __ATOMIC_RELAXED);
+  int was = sh >> (4 * which) & 15, now = valueShape(v);
+  if (was != now) __atomic_store_n(s, uint8_t((sh & ~(15 << (4 * which))) | (was ? 15 : now) << (4 * which)), __ATOMIC_RELAXED);
+}
+// Tier 1's arithmetic sites' feedback: a byte each, never freed (code compiled from here may name it at any time)
+uint8_t* arithSite() {
+  static Mutex mu;
+  static uint8_t *at = nullptr, *end = nullptr;
+  Locked g(mu);
+  if (at == end) at = (uint8_t*)calloc(4096, 1), end = at + 4096;
+  return at++;
+}
+// op: the operator, and (bits 8..) the arithmetic site it is at, whose feedback notes the operands (tier 1's slow path)
 static V rt_binop(V a, V b, uint64_t op) {
+  if (op >> 8) {
+    uint8_t* s = (uint8_t*)(uintptr_t)(op >> 8);
+    noteShape(s, 0, a), noteShape(s, 1, b), op &= 255;
+  }
   static const char* ops[] = {"+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&", "|", "^", "<<", ">>"};
   if (op >= O_BAND) {  // integer operators: on whole numbers (exact up to 2^53), computed in 64 bits
     auto whole = [](V v) { return isNum(v) && std::fabs(num(v)) < 9.2e18 && num(v) == std::trunc(num(v)); };
@@ -642,7 +694,16 @@ static V boundMethod(V o, Fn* m) {
   c->fn = b, c->n = 2, c->env()[0] = o, c->env()[1] = box(m);
   return box(c);
 }
+enum { SAW_INST = 1, SAW_MAP = 2, SAW_VEC = 4, SAW_OTHER = 8 };
+uint8_t fieldSaw(int ic) { return ic > 0 && ic < MAXIC ? __atomic_load_n(&icSaw[ic], __ATOMIC_RELAXED) & 15 : 0; }
+static void noteSaw(IC* ic, V o) {
+  ptrdiff_t i = ic - vm->ics;
+  if (i <= 0 || i >= MAXIC) return;
+  uint8_t b = is(o, K::Inst) ? SAW_INST : is(o, K::Map) ? SAW_MAP : is(o, K::Buf) && valueShape(o) - 2u < 3 ? SAW_VEC : SAW_OTHER;
+  if (!(icSaw[i] & b)) __atomic_fetch_or(&icSaw[i], b, __ATOMIC_RELAXED);
+}
 static V rt_getf(V o, uint64_t s, IC* ic) {
+  if (ic) noteSaw(ic, o);
   if (is(o, K::Map)) return rt_geti(o, mapKey(s));
   if (is(o, K::Inst)) {
     Inst* in = as<Inst>(o);
@@ -650,7 +711,10 @@ static V rt_getf(V o, uint64_t s, IC* ic) {
       if (ic) icFill(ic, {header(in), i});
       return in->slots[i];
     }
-    if (const V* d = in->cls->declared((int)s)) return *d;  // never assigned (or declared since it was made): the default
+    if (const V* d = in->cls->declared((int)s)) {  // never assigned (or declared since it was made): the default
+      if (ic) noteDefault(ic, header(in), *d);
+      return *d;
+    }
     if (Fn* m = in->cls->find((int)s); m && (int)s != invariantSym()) return boundMethod(o, m);  // a method, as a value
     if (in->cls->closed()) ERR("@no-field %s has no field '%s'", symName(in->cls->name).c_str(), symName(s).c_str());
   }

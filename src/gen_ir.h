@@ -21,7 +21,7 @@ struct Gen : CState {
   // the poll epoch, and a change resumes pass 2 before the call (which makes it). Only a new call needs the check:
   // one under way goes on in the code it began in, as a call does (Passes::quietEpochs keeps the checks some code may
   // have run before). ----
-  struct Inl { std::string name; std::vector<int> args, rets; int tag, off; bool speculate; size_t fieldN, indexN, callN; int result = 0; };
+  struct Inl { std::string name; std::vector<int> args, rets; int tag, off; bool speculate; size_t fieldN, indexN, callN, arithN; int result = 0; };
   std::map<int, std::pair<void*, uint64_t>> inlinedAt;  // pass 1's inlined calls, by the tick before them: the Tier, and
                                                        // for a method, the receiver's header
   using Ways = std::vector<std::pair<void*, std::vector<uint64_t>>>;  // a polymorphic call's: each Tier, its headers
@@ -44,14 +44,14 @@ struct Gen : CState {
   }
   void inlineBegin(const std::string& nm, const std::string& file, std::vector<int> args) {
     inlSites.push_back({nm, file, line()});
-    inls.push_back({nm, std::move(args), {}, int(inlSites.size()) << INL_SHIFT, fn.varOff, speculate, fieldN, indexN, callN});
-    fn.varOff = int(inls.size()) * ir::Func::INL_VARS, fieldN = indexN = callN = 0;
+    inls.push_back({nm, std::move(args), {}, int(inlSites.size()) << INL_SHIFT, fn.varOff, speculate, fieldN, indexN, callN, arithN});
+    fn.varOff = int(inls.size()) * ir::Func::INL_VARS, fieldN = indexN = callN = arithN = 0;
     if (std::find(inlinedNames.begin(), inlinedNames.end(), nm) == inlinedNames.end()) inlinedNames.push_back(nm);
   }
   void inlineEnd() {  // (finish() joined its returns, the result in x0)
     Inl i = std::move(inls.back());
     inls.pop_back();
-    fn.varOff = i.off, speculate = i.speculate, fieldN = i.fieldN, indexN = i.indexN, callN = i.callN;
+    fn.varOff = i.off, speculate = i.speculate, fieldN = i.fieldN, indexN = i.indexN, callN = i.callN, arithN = i.arithN;
     wr(0, i.result);
   }
   void afterCall() { tick(); }  // a resume point
@@ -91,7 +91,7 @@ struct Gen : CState {
           if (fn.blocks[fn.cur].live && !fn.blocks[fn.cur].ended) in.push_back(fn.jumpFwd());
           fn.label(it->second);
           int nil = fn.konst(NIL);
-          add({.op = ir::HELPER, .sub = H_DEOPT, .args = {add({.op = ir::CONST, .k = (int64_t)(uintptr_t)osrTier}), add({.op = ir::CONST, .k = k}), nil, nil}});
+          add({.op = ir::HELPER, .sub = H_DEOPT, .args = {add({.op = ir::CONST, .k = (int64_t)(uintptr_t)osrTier}), add({.op = ir::CONST, .k = k | (int64_t)(line() & 0xffffff) << 40}), nil, nil}});
           in.push_back(fn.jumpFwd()), fn.label(in);
           return;
         }
@@ -128,7 +128,7 @@ struct Gen : CState {
     if (which >= 0 && osrTier && deoptOn) {
       int at = fn.cur, n = fn.newBlock(true, true);
       fn.blocks[n].cold = fn.blocks[n].generic = true, fn.link(fail, n), fn.cur = n;
-      int64_t code = (seq - 1) | (int64_t)(which + 1) << 32;
+      int64_t code = (seq - 1) | (int64_t)(which + 1) << 32 | (int64_t)(line() & 0xffffff) << 40;
       add({.op = ir::HELPER, .sub = H_DEOPT, .args = {add({.op = ir::CONST, .k = (int64_t)(uintptr_t)osrTier}), add({.op = ir::CONST, .k = code}), fn.R(b.a), fn.konst(NIL)}});
       fail = fn.jumpFwd(), fn.cur = at;
     }
@@ -148,12 +148,12 @@ struct Gen : CState {
   void beginFun() {
     if (F->inl) return void(rets.swap(inls.back().rets));  // (its returns join at its end: finish())
     if (pass == 2 && !generic) {  // the generic copy: from a block nothing reaches but its guards
-      generic = true, rets.clear(), window = -1, seq = 0, fieldN = 0, indexN = 0, callN = 0, tryN = 0, tryOrd.clear(), tryLimits.clear(), fn.tryLimit = 0;
+      generic = true, rets.clear(), window = -1, seq = 0, fieldN = 0, indexN = 0, callN = 0, arithN = 0, tryN = 0, tryOrd.clear(), tryLimits.clear(), fn.tryLimit = 0;
       fn.coldBlocks = true, fn.cur = fn.newBlock(true, false);
       return;
     }
     if (building) no("a nested function");
-    fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear(), listSeen.clear(), fieldN = 0, specStores = false, indexN = 0, callN = 0, pollFails.clear(), entryFails.clear();
+    fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear(), listSeen.clear(), fieldN = 0, specStores = false, indexN = 0, callN = 0, arithN = 0, pollFails.clear(), entryFails.clear();
     inls.clear(), inlSites.clear(), inlinedNames.clear(), inlinedAt.clear(), inlinedWays.clear();
     tryN = 0, tryOrd.clear(), tryLimits.clear(), loopDepth.clear(), reentryJ.clear(), reentryAt.clear(), loopNest = 0;
     if (unspec) speculate = true, unspec = false;
@@ -337,11 +337,12 @@ struct Gen : CState {
   // ---- operators ----
   void binop(int op, bool lnum = false, bool rnum = false) {
     tick();
+    uint8_t fed = arithFed(op);
     int a = rd(0), b = lit1();
     if (lnum) a = provenNum(a);
     if (rnum) b = provenNum(b);
-    if (int r = vecOp(op, a, b, lnum, rnum)) return wr(0, r);
-    if (specOk(op)) a = lnum ? a : guardNum(a, 0), b = rnum ? b : guardNum(b, 1), lnum = rnum = true;
+    if (int r = vecOp(op, a, b, lnum, rnum, fed)) return wr(0, r);
+    specNums(op, a, b, lnum, rnum, fed, true);
     if (op >= O_LT && op <= O_GE && lnum && rnum) return wr(0, add({.op = ir::BIN, .sub = (uint8_t)op, .flags = 3, .a = a, .b = b}));
     if (op <= O_DIV && lnum && rnum) return wr(0, add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)op, .a = a, .b = b}));
     wr(0, add({.op = ir::BIN, .sub = (uint8_t)op, .flags = uint8_t(lnum | rnum << 1), .a = a, .b = b}));
@@ -383,13 +384,35 @@ struct Gen : CState {
     int v = add({.op = ir::VECMAKE, .k = (int64_t)lanes.size(), .args = lanes});
     return vecFresh[v] = loopsBegun, v;
   }
-  int vecOp(int op, int a, int b, bool lnum, bool rnum) {  // a op b on numbers, or 0
-    if (pass != 1 || op > O_DIV) return 0;
+  // Tier 1's feedback at this + - * / < <= > >= (the next of its arithSites: the same parse), its operands' shapes as
+  // Tier::shapes keeps them (0: only numbers, or none), and the count kept in step either way
+  size_t arithN = 0;
+  uint8_t arithFed(int op) {
+    if (!fedOp(op)) return 0;
+    size_t n = arithN++;
+    if (pass != 1 || !arithFeedback || n >= arithFeedback->size()) return 0;
+    const ArithSite& s = (*arithFeedback)[n];
+    if (s.op != op) return arithFeedback = nullptr, 0;  // (the parses differ: no more feedback)
+    return s.shapes ? __atomic_load_n(s.shapes, __ATOMIC_RELAXED) : 0;
+  }
+  // a and b checked to be numbers, unless tier 1 saw that one wasn't a number or a vector (fed's nibble 15: a
+  // string, say) there: a check that would only fail. noted: each check's failure notes its operand (guard).
+  void specNums(int op, int& a, int& b, bool& lnum, bool& rnum, uint8_t fed, bool noted) {
+    if (!specOk(op)) return;
+    if (!lnum && (fed & 15) != 15) a = guardNum(a, noted ? 0 : -1), lnum = true;
+    if (!rnum && (fed >> 4) != 15) b = guardNum(b, noted ? 1 : -1), rnum = true;
+  }
+  // fed: tier 1's shapes here (arithFed), so a first compile takes vectors apart too; a deopt's (Tier::shapes) win
+  int vecOp(int op, int a, int b, bool lnum, bool rnum, uint8_t fed) {  // a op b on numbers, or 0
+    if (pass != 1 || op > O_DIV || !nativeVecs) return 0;
     int fa = freshVec(a), fb = freshVec(b);
-    uint8_t sh = 0;
+    uint8_t sh = speculate ? fed : 0;
 #if !__wasm__
-    if (Tier* t = (Tier*)osrTier; t && deoptOn && !t->vecBad.count(seq - 1))
-      if (auto it = t->shapes.find(seq - 1); it != t->shapes.end() && it->second != 0xff) sh = it->second;
+    if (Tier* t = (Tier*)osrTier; t && deoptOn && t->vecBad.count(seq - 1)) sh = 0;
+    else if (t && deoptOn)
+      if (auto it = t->shapes.find(seq - 1); it != t->shapes.end() && it->second != 0xff)
+        for (int k = 0; k < 8; k += 4)
+          if (int d = it->second >> k & 15) sh = uint8_t((sh & ~(15 << k)) | d << k);
 #endif
     auto shape = [&](int v, int fresh, bool num, int fed) { return fresh ? fresh : num || numVal(v) ? 1 : known(v) ? known(v) : fed; };
     int na = shape(a, fa, lnum, sh & 15), nb = shape(b, fb, rnum, sh >> 4);
@@ -473,11 +496,12 @@ struct Gen : CState {
   void sqrtNum() { wr(0, add({.op = ir::FSQRT, .ty = ir::NUM, .a = rd(0)})); }
   void fpAssign(int h, int op, bool rnum, bool lnum) {  // local h op= x1 (or the literal)
     tick();
+    uint8_t fed = arithFed(op);
     int a = fn.read(hv(h)), b = lit1();
     if (lnum) a = provenNum(a);
     if (rnum) b = provenNum(b);
-    if (int r = vecOp(op, a, b, lnum, rnum)) return fn.write(hv(h), r);
-    if (specOk(op)) a = lnum ? a : guardNum(a, 0), b = rnum ? b : guardNum(b, 1), lnum = rnum = true;
+    if (int r = vecOp(op, a, b, lnum, rnum, fed)) return fn.write(hv(h), r);
+    specNums(op, a, b, lnum, rnum, fed, true);
     if (lnum && rnum) return fn.write(hv(h), add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)op, .a = a, .b = b}));
     fn.write(hv(h), add({.op = ir::BIN, .sub = (uint8_t)op, .flags = uint8_t(lnum | rnum << 1), .a = a, .b = b}));
   }
@@ -498,10 +522,11 @@ struct Gen : CState {
   Cond one(int e) { Cond c; c.push_back(e); return c; }
   Cond compareCond(int op, bool lnum, bool rnum) {
     tick();
+    uint8_t fed = arithFed(op);
     int a = rd(0), b = lit1();
     if (lnum) a = provenNum(a);
     if (rnum) b = provenNum(b);
-    if (specOk(op)) a = lnum ? a : guardNum(a), b = rnum ? b : guardNum(b), lnum = rnum = true;
+    specNums(op, a, b, lnum, rnum, fed, false);
     return one(fn.branch({.sub = ir::C_CMP, .flags = uint8_t(lnum | rnum << 1), .a = a, .b = b, .k = op}));
   }
   Cond numberCond() { return one(fn.branch({.sub = ir::C_ISNUM, .a = rd(0)})); }
@@ -712,15 +737,18 @@ struct Gen : CState {
   bool specStores = false;
   int specStoreAt = -1;  // the tick after the last store made straight to a slot (no invariants: see invPendingBegin)
   static constexpr int FIELDV = 991;  // the variable a polymorphic read's ways meet in
-  bool fieldNever = false;  // (fieldCache: tier 1's cache at this site never held anything, as for an f32s)
+  static constexpr int DEFV = 988;    // and a slot's value or its default (fieldDefault)
+  int fieldIc = 0;  // (fieldCache: tier 1's cache at this site)
+  bool fieldNever = false;  // (fieldCache: tier 1's read here has only seen vectors, f32s of 2..4: fieldSaw)
   std::vector<IC> fieldCache(int64_t sym, bool set) {
     size_t n = fieldN++;
-    fieldNever = false;
+    fieldNever = false, fieldIc = 0;
     if (pass != 1 || !speculate || !fieldFeedback || n >= fieldFeedback->size()) return {};
     const FieldSite& s = (*fieldFeedback)[n];
     if (s.sym != sym || s.set != set) return fieldFeedback = nullptr, std::vector<IC>{};  // (the parses differ: no more feedback)
     if (!s.ic) return {};
-    fieldNever = vm->ics[s.ic].key == ~0ull;
+    fieldIc = s.ic;
+    fieldNever = vm->ics[s.ic].key == ~0ull && fieldSaw(s.ic) == 4;
     auto usable = [&](const IC& c) {
       if ((c.key & (0xffff & ~((uint64_t)INST_OUT << 8))) != (uint64_t)K::Inst || (c.key >> 16 & 0xffff) == 0xffff) return false;  // (EMPTY: all ones; INST_OUT: either)
       return (uint32_t)c.val < 4096 && !(set && (c.val >> 33 & 1));  // bit 33: invariants to check
@@ -772,7 +800,14 @@ struct Gen : CState {
         if (set) add({.op = ir::SETSLOT, .a = sl, .b = v, .k = k});
         else {
           int g = add({.op = ir::GETSLOT, .a = sl, .k = k});
-          fail({.sub = ir::C_NEBITS, .a = g, .k = (int64_t)ABSENT});
+          V d;
+          if (cs.size() == 1 && fieldDefault(fieldIc, cs[0].key, &d)) {  // never assigned in some: its default
+            int absent = fn.branch({.sub = ir::C_NEBITS, .a = g, .k = (int64_t)ABSENT});
+            fn.write(DEFV, g);
+            int got = fn.jumpFwd();
+            fn.label(std::array<int, 1>{absent}), fn.write(DEFV, fn.konst(d)), fn.label(std::array<int, 1>{got});
+            g = fn.read(DEFV);
+          } else fail({.sub = ir::C_NEBITS, .a = g, .k = (int64_t)ABSENT});
           if (slotKs.size() == 1) v = g;
           else fn.write(FIELDV, g);
         }

@@ -466,12 +466,24 @@ A guard that fails rebuilds tier 1's state at that operation and continues in ti
   numbers are their numbers too. The f32s (`VECMAKE`) is made only where something keeps it: `v.x` and `v.zy` of one
   nothing else has yet read its numbers (`freshVec`), `Passes::vecPhis` takes phis of them apart (a loop's vector,
   carried round) and reads the numbers of those that go nowhere that could change them, and `Passes::sinkVecs` makes
-  one used only on cold ways (a failure carrying it into pass 2) there. A field read `v.x` whose tier-1 cache never
-  held a class is checked to be an f32s that has it (`C_VEC` flags 1) and read straight. Learning a vector at a tick
+  one used only on cold ways (a failure carrying it into pass 2) there. A field read `v.x` whose tier-1 slow path
+  only ever saw vectors (`fieldSaw`: maps leave the cache empty too) is checked to be an f32s that has it (`C_VEC`
+  flags 1) and read straight. Learning a vector at a tick
   doesn't count against the 4 recompiles (up to 16 more); if its checks fail 4 times again with the same shapes, the
   tick goes generic (`Tier::vecBad`). A class's `a*x + b*y + o` test on vec4f fields: 595 to 19 ms for 2M calls, no
   f32s made; rpghero's `Frustum.intersectsBox`: 804 to 33 ns a call (`tests/opt_vec.fut`). Not on wasm yet (no
   deopt feedback there).
+
+- **Tier 1's feedback, before any deopt.** Tier 1's slow path for `+ - * /` and `< <= > >=` (natively, outside
+  patches) passes rt_binop a byte for its site, where it notes its operands' shapes as `Tier::shapes` keeps them
+  (`arithSite`, `Fun::arithSites` in parse order; `gen_ir.h arithFed`). The first compile then takes vectors apart
+  where tier 1 saw them, and doesn't check an operand to be a number where tier 1 saw something else there (a string
+  joined, a list compared): no recompile learns either one check at a time. A field read's slow path also notes
+  what it saw (`fieldSaw`) and the declared default it returned for a field never assigned (`fieldDefault`: a
+  number, bool or nil, by instance header), and the optimizing tier reads such a slot's `ABSENT` as that default, not
+  a failure: each new instance of `class B { var made = 0 }` had deopted `self.made + 1` until it was assigned.
+  `-v` names each deopt's line. rpghero's `bench_render`: 73 recompiles to 21; `std/mesh`'s `meshlets`: 4 to 0
+  (`tests/opt_feedback.fut`).
 
 Precise deoptimization at the failing operation means nothing runs twice. Effects that happened before the guard
 stay done, and tier 1 carries on from the exact operation.
