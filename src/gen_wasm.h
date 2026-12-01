@@ -486,6 +486,16 @@ struct Gen : CState {
   }
   void invPendingEnd(int) { close(); }
   void typeCheck(uint64_t t, int site, bool numFast) {  // r0 must have type t (a number: no call when numFast)
+    if (char k = wholeType(t); k == 'w' || k == 'j') {  // a u32 or i32: inline, the helper (which raises) where it fails
+      auto f = [&] { get(R0), op(F64_REINTERPRET); };
+      isNumber(0), open(IF, I32, LIKELY);
+      f(), op(F64_TRUNC), f(), op(F64_EQ);
+      f(), op(F64_CONST), f64(k == 'w' ? 0.0 : -2147483648.0), op(F64_GE), op(I32_AND);
+      f(), op(F64_CONST), f64(k == 'w' ? 4294967296.0 : 2147483648.0), op(F64_LT), op(I32_AND);
+      op(ELSE), i32c(0), close();
+      op(I32_EQZ), open(IF, VOID, UNLIKELY), karg(1, (int64_t)t), karg(2, site), helper(H_TYPECHK), close();
+      return;
+    }
     if (numFast) isNumber(0), op(I32_EQZ), open(IF, VOID, UNLIKELY);
     karg(1, (int64_t)t), karg(2, site), helper(H_TYPECHK);
     if (numFast) close();

@@ -879,7 +879,11 @@ struct TypeDesc {
 uint64_t typeIntern(const std::string& text, TypeDesc d);  // one code per distinct type text
 std::string typeText(uint64_t t);                          // a type as written, from its code
 const TypeDesc* typeDesc(uint64_t t);                     // its description, if t is compound (after ? and names)
-uint64_t typeResolve(uint64_t t);                          // a named type's definition (TY_OPT kept); else t
+uint64_t typeResolve(uint64_t t);
+inline char wholeType(uint64_t t) {  // u32 'w', i32 'j', u64 'Q', i64 'J' (not optional, not by a name); else 0
+  const TypeDesc* d = (t & 15) == TY_EXT && !(t & TY_OPT) ? typeDesc(t) : nullptr;
+  return d && (d->k == 'w' || d->k == 'j' || d->k == 'Q' || d->k == 'J') ? d->k : 0;
+}                          // a named type's definition (TY_OPT kept); else t
 bool fieldOf(V o, int sym, V* out, bool* method);          // o's field or key named sym, or its method (rt.cpp)
 bool typeAccepts(uint64_t type, V v, int site = -1);  // site: a check at run time, which gives the lists and maps it passes their element type
 void typeWrite(Obj* o, V key, V v, void* ra);  // a store into a list or map that has its element type

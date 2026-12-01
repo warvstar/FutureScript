@@ -487,6 +487,19 @@ struct Gen : CState, Asm<Gen> {
   }
   void invPendingEnd(int j) { patch(j); }
   void typeCheck(uint64_t t, int site, bool numFast) {  // rdi must have type t (a number: no call when numFast)
+    if (char k = wholeType(t); k == 'w' || k == 'j') {  // a u32 or i32: inline, the helper (which raises) where it fails
+      numTest(RDI);
+      int notNum = jcc(E);
+      movq(0, RDI), cvttsd2si(RAX, 0), xorpd(1, 1), cvtsi2sd(1, RAX), ucomisd(0, 1);
+      int frac = jcc(NE), nan = jcc(P);
+      mov(R10, RAX);
+      if (k == 'w') shift(SHR, R10, 32), test(R10, R10);
+      else shift(SHL, R10, 32), shift(SAR, R10, 32), alu(CMP, R10, RAX);
+      int ok = jcc(E);
+      patch(notNum), patch(frac), patch(nan);
+      imm(1, t), imm(2, (V)site), helper(H_TYPECHK);
+      return patch(ok);
+    }
     int skip = numFast ? (numTest(RDI), jcc(NE)) : -1;
     imm(1, t), imm(2, (V)site), helper(H_TYPECHK);
     if (skip >= 0) patch(skip);

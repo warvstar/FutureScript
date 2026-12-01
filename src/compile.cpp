@@ -844,6 +844,13 @@ struct Compiler : Gen, Namespaces {
     return (d->key && hasNamed(d->key, depth + 1)) || (d->elem && hasNamed(d->elem, depth + 1));
   }
   bool acceptsNow(uint64_t t, V v) { return hasNamed(t) ? typeAccepts(resolveNow(t), v) || hasNamed(resolveNow(t)) : typeAccepts(t, v); }
+  // A number type: num, or a whole-number one (u32 i32 u64 i64). Every store to a place of one is checked, so a value
+  // read from it is a number.
+  static bool numType(uint64_t t) {
+    if (t == TY_NUM) return true;
+    const TypeDesc* d = (t & 15) == TY_EXT && !(t & TY_OPT) ? typeDesc(t) : nullptr;
+    return d && (d->k == 'w' || d->k == 'j' || d->k == 'Q' || d->k == 'J');
+  }
   void checkType(const Ty& ty, const std::string& what, bool known = false) {  // x0 must have type ty (known: it is a number)
     if (ty.code && !(known && (ty.code & 15) == TY_NUM)) typeCheck(ty.code, typeSite(what, ty.text), ty.code == TY_NUM);
   }
@@ -2509,7 +2516,7 @@ struct Compiler : Gen, Namespaces {
             return gmem(0, global(sym).slot, true), false;
           }
           int site = ty.code ? typeSite(what, ty.text) : -1;
-          bool isNum = ty.code == TY_NUM;  // every store checks it, so it stays a number
+          bool isNum = numType(ty.code);  // every store checks it, so it stays a number
           bool made = init && lamStart == v.p && lamEnd == prevEnd;  // var f = fn(...) { ... }
           auto it = std::find_if(F->locals.begin() + F->scopeAt, F->locals.end(), [&](auto& l) { return l.sym == s; });
           if (it != F->locals.end()) {  // redeclared in the same block: reuse
@@ -2560,7 +2567,7 @@ struct Compiler : Gen, Namespaces {
             i == F->atomics - 1 && F->retry ? commitOrRetry(true) : callNative("atomic@end", true);  // passes x0 through
           for (int i = 0; i < F->handles; i++) callNative("handle@end", true);
           leaveTries(0);                          // leaving every try
-          F->retNum &= n || F->retTy == TY_NUM;  // the epilogue checks the result type
+          F->retNum &= n || numType(F->retTy);  // the epilogue checks the result type
           return ret(), false;
         }
         case K_break: case K_continue:
@@ -3076,7 +3083,7 @@ struct Compiler : Gen, Namespaces {
           }
           if (at('=')) failAt(cur.p, cur.line, defaultArgument);
           if (Ty& t = ptys.back().second; t.code && t.code != TY_ANY)  // stores to it are checked too
-            f.locals.back().ty = t.code, f.locals.back().num = t.code == TY_NUM, f.locals.back().site = typeSite("argument '" + symName(s) + "' of " + display(nm), t.text);
+            f.locals.back().ty = t.code, f.locals.back().num = numType(t.code), f.locals.back().site = typeSite("argument '" + symName(s) + "' of " + display(nm), t.text);
         } while (accept(','));
         expect(')');
       }
@@ -3136,7 +3143,7 @@ struct Compiler : Gen, Namespaces {
       int h = homes[first + i];
       if (!ty.code || (ty.code == TY_NUM && proven(F, h))) continue;
       ldl(0, h), checkType(ty, "argument '" + symName(s) + "' of " + display(nm));
-      if (ty.code == TY_NUM) prove(h);
+      if (numType(ty.code)) prove(h);
     }
     if (edecl) effectsIn(emask, effSite(display(nm), emask, etext)), f.effDecl = true, f.effMask = emask, f.effWho = display(nm), f.effText = etext;
     if (spec || inv) contract(f, nm, nameTok.line, spec, inv, ptys, homes, first);
@@ -3868,7 +3875,8 @@ struct Compiler : Gen, Namespaces {
       if (after) *after = s;
       if (Lexer r = s; retNum && lex(r).t == ':') {
         Tok a = lex(r), b = lex(r);
-        *retNum = a.t == T_ID && symName(a.sym) == "num" && !((b.t == '?' || b.t == '|') && !b.nl);
+        static const std::set<std::string> nums{"num", "u32", "i32", "u64", "i64"};
+        *retNum = a.t == T_ID && nums.count(symName(a.sym)) && !((b.t == '?' || b.t == '|') && !b.nl);
       }
       return n;
     };

@@ -25,3 +25,10 @@ try { scale(sx, 2) } catch e { print(e) }  // expect: argument 'x' of scale() mu
 fn over(n) { var k: u32 = 4294967290 for i in 0..n { k += 1 } return k }
 for r in 0..3000 { over(3) }
 try { over(10) } catch e { print(e) }  // expect: var 'k' must be u32, got the number 4294967296
+
+// tier 1's inline checks (a function called a few times), at the edges
+fn u(x: u32) { return x }
+fn i(x: i32) { return x }
+fn tryIt(f, x) { try { return f(x) } catch e { return e } }
+print([u(0), u(-0), u(4294967295), i(-2147483648), i(2147483647), i(-0)])  // expect: [0, -0, 4294967295, -2147483648, 2147483647, -0]
+print([tryIt(u, 0.5), tryIt(u, -1), tryIt(u, 1 / 0), tryIt(u, 0 / 0), tryIt(i, 2147483648), tryIt(i, -2147483649), tryIt(i, nil)])  // expect: ["argument 'x' of u() must be u32, got the number 0.5", "argument 'x' of u() must be u32, got the number -1", "argument 'x' of u() must be u32, got the number 1e309", "argument 'x' of u() must be u32, got the number (0/0)", "argument 'x' of i() must be i32, got the number 2147483648", "argument 'x' of i() must be i32, got the number -2147483649", "argument 'x' of i() must be i32, got nil"]
