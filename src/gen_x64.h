@@ -515,7 +515,8 @@ struct Gen : CState, Asm<Gen> {
       mov(RAX, RDI), shift(SHR, RAX, 50), alui(CMP, RAX, 0x3fff, false);
       int notPtr = jcc(NE), other;
       addr(RAX, RDI);
-      if (c.et >= 0) ld8(R10, mem(RAX)), alui(CMP, R10, (int32_t)K::Buf, false), other = jcc(NE), ld8(R10, mem(RAX, BUF_ET)), alui(CMP, R10, c.et, false);
+      if (c.cls) ld8(R10, mem(RAX)), alui(CMP, R10, (int32_t)K::Inst, false), other = jcc(NE), Asm::ld(R10, mem(RAX, INST_CLS)), immP(R11, (V)c.cls), alu(CMP, R10, R11);
+      else if (c.et >= 0) ld8(R10, mem(RAX)), alui(CMP, R10, (int32_t)K::Buf, false), other = jcc(NE), ld8(R10, mem(RAX, BUF_ET)), alui(CMP, R10, c.et, false);
       else ld16(R10, mem(RAX)), alui(CMP, R10, c.kind | 1 << 8, false), other = jcc(NE), immP(R10, c.etype), alu(CMP, R10, mem(RAX, c.off));
       int ok = jcc(E);
       patch(notPtr), patch(other);

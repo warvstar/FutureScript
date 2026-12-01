@@ -555,7 +555,8 @@ struct Gen : CState {
     if (ObjCheck c = objCheck(t); c.kind) {  // a buffer, a list or map that keeps its type: inline (fut.h)
       int notPtr, other, ok;
       E(mvn(9, 0)), E(tstptr(9)), notPtr = E(bcond(NE)), E(andaddr(9, 0));
-      if (c.et >= 0) E(ldrb(10, 9)), E(cmpwi(10, (u32)K::Buf)), other = E(bcond(NE)), E(ldrbo(10, 9, BUF_ET)), E(cmpwi(10, (u32)c.et));
+      if (c.cls) E(ldrb(10, 9)), E(cmpwi(10, (u32)K::Inst)), other = E(bcond(NE)), E(ldr(10, 9, INST_CLS)), imm(11, (V)c.cls), E(cmp(10, 11));
+      else if (c.et >= 0) E(ldrb(10, 9)), E(cmpwi(10, (u32)K::Buf)), other = E(bcond(NE)), E(ldrbo(10, 9, BUF_ET)), E(cmpwi(10, (u32)c.et));
       else E(ldrh(10, 9)), E(cmpwi(10, (u32)c.kind | 1 << 8)), other = E(bcond(NE)), E(ldr(10, 9, c.off)), imm(11, c.etype), E(cmp(10, 11));
       ok = E(bcond(EQ));
       patch(notPtr), patch(other);

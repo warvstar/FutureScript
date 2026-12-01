@@ -124,6 +124,7 @@ enum Cond : uint8_t {
   C_BUFET,   // a is a buffer whose numbers are of type k ('d' 'f' 'i' 'u' 'b': Buf::et)
   C_ETYPE,   // a is a list (k2 K::List) or map (K::Map) that passed type k (list<T>, map<K, V>) and keeps it: its byte
              // of flags is 1 (typed alone), its etype k (types.cpp's accepts: such a one takes the type with no look)
+  C_CLASS,   // a is an instance of class k (its Class's address: ObjCheck)
 };
 struct Ins {
   Op op;

@@ -344,7 +344,7 @@ std::string jsonNumber(double d);  // a finite number as JSON writes it (shortes
 // pointers (macOS's libc++) or as counts (wasm's). rtInit checks which. LIST_B: a compact list's bytes (List).
 constexpr int LIST_V = offsetof(List, vals), LIST_B = offsetof(List, bits);
 constexpr int BUF_ET = offsetof(Buf, et), BUF_N = offsetof(Buf, n), BUF_P = offsetof(Buf, p);
-constexpr int LIST_ETYPE = offsetof(List, etype), MAP_ETYPE = offsetof(Map, etype);
+constexpr int LIST_ETYPE = offsetof(List, etype), MAP_ETYPE = offsetof(Map, etype), INST_CLS = offsetof(Inst, cls);
 inline bool vecCount;
 constexpr int INST_SLOTS = offsetof(Inst, slots), CLO_ENV = sizeof(Clo), CLS_IHDR = offsetof(Class, ihdr), CLS_IRUN = offsetof(Class, irun);
 
@@ -888,10 +888,14 @@ inline char wholeType(uint64_t t) {  // u32 'w', i32 'j', u64 'Q', i64 'J' (not 
 // A check of type t that compiled code makes inline (not optional): a buffer of these numbers, any length (et >= 0), or
 // a list or map that passed t before and keeps it (byte of flags 1, its etype at off: types.cpp's accepts). kind 0:
 // none such (the helper). Where the inline check fails, the helper decides.
-struct ObjCheck { int kind = 0, et = -1, off = 0; uint64_t etype = 0; };
+// Or an instance of the class itself (cls: the Class, which a reload keeps, changing it in place; a subclass's
+// instance asks the helper).
+struct ObjCheck { int kind = 0, et = -1, off = 0; uint64_t etype = 0; uintptr_t cls = 0; };
 inline ObjCheck objCheck(uint64_t t) {
   uint64_t r = typeResolve(t);
   if (r & TY_OPT) return {};
+  if ((r & 15) == TY_CLS)
+    if (Global* g = findGlobal(int(r >> 8)); g && g->kind == 'c' && g->o && g->o->kind == K::Class) return {(int)K::Inst, -1, 0, 0, (uintptr_t)g->o};
   if ((r & 15) == TY_BUF && !(r >> 16 & 255)) return {(int)K::Buf, int(r >> 8 & 255)};
   if (const TypeDesc* d = (r & 15) == TY_EXT ? typeDesc(r) : nullptr; d && (d->k == 'L' || d->k == 'M'))
     return {int(d->k == 'L' ? K::List : K::Map), -1, d->k == 'L' ? LIST_ETYPE : MAP_ETYPE, r};

@@ -52,3 +52,18 @@ fn fl(a: list<num>) { return a.len() }
 fn fm(a: map<str, num>) { return a.len() }
 var tl = [1, 2]
 print([fb(f64s(3)), fl(tl), fl(tl), fm({"a": 1}), tryIt(fb, f32s(1)), tryIt(fb, nil), tryIt(fb, [1]), tryIt(fl, ["x"]), tryIt(fl, f64s(1)), tryIt(fm, {"a": "b"}), tryIt(fm, [])])  // expect: [3, 2, 2, 1, "argument 'a' of fb() must be f64s, got a f32s", "argument 'a' of fb() must be f64s, got nil", "argument 'a' of fb() must be f64s, got a list", "argument 'a' of fl() must be list<num>: [0] must be num, got the string \"x\"", "argument 'a' of fl() must be list<num>, got a f64s", "argument 'a' of fm() must be map<str, num>: [\"a\"] must be num, got the string \"b\"", "argument 'a' of fm() must be map<str, num>, got a list"]
+
+// a declared class: an instance of the class itself inline (C_CLASS), a subclass's through the helper
+fn early(p: Later): num { return p.v }
+class Shape { var w: num = 1 }
+class Circle : Shape { }
+class Other { var w: num = 2 }
+fn area(s: Shape): num { return s.w * 2 }
+var ct = 0
+var sh = Shape()
+for r in 0..5000 { ct += area(sh) }
+print([ct, area(Circle()), area(sh)])  // expect: [10000, 2, 2]
+
+print([tryIt(area, Other()), tryIt(area, nil), tryIt(area, 3), tryIt(area, {"w": 1})])  // expect: ["argument 's' of area() must be Shape, got an instance of Other", "argument 's' of area() must be Shape, got nil", "argument 's' of area() must be Shape, got the number 3", "argument 's' of area() must be Shape, got a map"]
+class Later { var v: num = 5 }
+print([early(Later()), tryIt(early, sh)])  // expect: [5, "argument 'p' of early() must be Later, got an instance of Shape"]

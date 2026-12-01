@@ -506,7 +506,10 @@ struct Gen : CState {
     }
     if (ObjCheck c = objCheck(t); c.kind) {  // a buffer, a list or map that keeps its type: inline (fut.h)
       isPtr(0, true), open(IF, I32, LIKELY);
-      if (c.et >= 0) {
+      if (c.cls) {
+        addr(0), mem(I32_LOAD8_U, 0, 0), i32c((int32_t)K::Inst), op(I32_EQ), open(IF, I32, LIKELY);
+        addr(0), mem(I32_LOAD, 2, INST_CLS), i32c((int32_t)c.cls), op(I32_EQ);
+      } else if (c.et >= 0) {
         addr(0), mem(I32_LOAD8_U, 0, 0), i32c((int32_t)K::Buf), op(I32_EQ), open(IF, I32, LIKELY);
         addr(0), mem(I32_LOAD8_U, 0, BUF_ET), i32c(c.et), op(I32_EQ);
       } else {

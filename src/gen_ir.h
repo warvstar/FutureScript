@@ -874,7 +874,8 @@ struct Gen : CState {
       // a buffer of those numbers, or a list or map that passed this type before and keeps it (fut.h): inline, the
       // helper on a cold way for anything else (it raises, or takes a list or map that fits)
       std::vector<int> bad;
-      if (c.et >= 0) {
+      if (c.cls) bad.push_back(fn.branch({.sub = ir::C_CLASS, .a = v, .k = (int64_t)c.cls}));
+      else if (c.et >= 0) {
         bad.push_back(fn.branch({.sub = ir::C_KIND, .a = v, .k = (int64_t)K::Buf}));
         bad.push_back(fn.branch({.sub = ir::C_BUFET, .a = v, .k = c.et}));
       } else bad.push_back(fn.branch({.sub = ir::C_ETYPE, .a = v, .k = (int64_t)c.etype, .k2 = c.kind}));

@@ -169,7 +169,8 @@ What exists:
   (a local or parameter) takes its next number inline the same way (`iterBuf`). `tests/opt_declbuf.fut`.
 - **Checks of a buffer type, `list<T>` and `map<K, V>` inline.** A buffer type: kind and element type. A list or map
   type: one that passed it before keeps it (`typed` 1, `etype` the type's code: `C_ETYPE`), inline; any other asks the
-  helper on a cold way, as before. Tier 1 makes the same checks inline (`objCheck`). `tests/opt_typed.fut`.
+  helper on a cold way, as before. A class: an instance of it by its `Class` pointer (`C_CLASS`), a subclass's
+  through the helper. Tier 1 makes the same checks inline (`objCheck`). `tests/opt_typed.fut`.
 - **Inlining's size leaves out types and comments**: a function is small enough under 600 characters of source, not
   counting the types written in it (`Fun::typeChars`) or its comments, so annotating one never stops it inlining.
 - **`for x in xs`** of a list: the next element inline (tier 1 asks a helper, `H_ITER`, which any collection

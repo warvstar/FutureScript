@@ -212,7 +212,12 @@ Step 1, done (optimizing tier, arm64, x86_64 and wasm; `docs/optimizing-tier.md`
 - Seen on the way: nbody with its bodies in f64s, one per component, runs 23 ms against 12 for fields, with or without
   types (index conversions per access; not a typing matter).
 
-Step 1, left: a declared class as a fact (its header still guarded per field), the unchecked entry.
+- A declared class checked inline in every tier: an instance of the class itself by its `Class` pointer (a reload
+  keeps the object, changing it in place), a subclass's instance through the helper. A loop calling
+  `area(s: Shape)` 103 -> 47 ms. It is not a fact for field reads: a class doesn't fix an instance's slot count or
+  where its slots are, so their header check stays (it leaves loops where pass 1 speculates).
+
+Step 1, left: the unchecked entry.
 
 ## Migration
 
