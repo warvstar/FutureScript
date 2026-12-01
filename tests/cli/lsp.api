@@ -1,0 +1,59 @@
+// The public interface of lsp.fut, written by `fut api`. `fut test` fails while it is out of date.
+
+pub class Client {
+  var buf = ""
+  var id = 0
+  var log = ""
+  var pending = []
+  var pid
+  // a request's result (raises if it was an error)
+  fn ask(method: str, params?): any
+  // a request's error (raises if it succeeded)
+  fn askError(method: str, params?): map
+  // a request's whole response
+  fn call(method: str, params?): map
+  fn change(uri: str, version: num, text: str)
+  fn close(uri: str)
+  // the diagnostics published for uri at version (nil: those without one, as after a close)
+  fn diagnostics(uri: str, version?): list
+  // textDocument/method on uri, at line and character when given, with params beside
+  fn doc(method: str, uri: str, line?, character?, params?): any
+  fn docError(method: str, uri: str, line: num, character: num, params?): map
+  fn init()
+  // (after a failure: it mustn't outlive the test)
+  fn kill()
+  // its next message (waiting for it); raises if it closes its stdout first
+  fn next(): map
+  fn notify(method: str, params?, fragments?)
+  fn open(uri: str, text: str, fragments?)
+  // whether a message read so far but not yet taken publishes uri's diagnostics at version
+  fn pendingDiagnostics(uri: str, version: num): bool
+  // the first message, read or pending, that match(m) takes
+  fn receive(match: fn): map
+  fn save(uri: str)
+  // message as JSON-RPC; fragments: in three writes, the header split (as a slow pipe may deliver it)
+  fn send(message: map, fragments?)
+  // shutdown, exit -> its exit status
+  fn stop(): num?
+}
+
+// where s has part at or after from (-1: nowhere)
+pub fn findFrom(s: str, part: str, from: num): num
+
+// that word's location in path
+pub fn loc(path: str, text: str, line: num, word: str, after?): map
+
+// that word's range
+pub fn range(text: str, line: num, word: str, after?): map
+
+// where text's line has word (after the text after, when given), in the protocol's terms: [line, character]
+pub fn site(text: str, line: num, word: str, after?): list
+
+// a range on one line
+pub fn span(line: num, start: num, end: num): map
+
+// path as a file URI: its bytes percent-encoded except / and the unreserved ones (as Python's Path.as_uri())
+pub fn uri(path: str): str
+
+// s's length in UTF-16 code units (a 4-byte UTF-8 character is two)
+pub fn utf16(s: str): num

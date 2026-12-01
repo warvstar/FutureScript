@@ -296,7 +296,7 @@ def test(exe, only=()):
                if 'test "' in t.read_text() and not (exe.suffix == ".wasm" and t.name in NATIVE_SPECS)]  # examples with test blocks
             + [("commands/" + t.name, lambda t=t: spec(t, "commands")) for t in sorted((ROOT / "tests" / "commands").glob("*_test.fut"))]  # fut's commands through run(): native and wasm
             + [("web/" + t.name, lambda t=t: web(t)) for t in sorted((ROOT / "tests" / "web").glob("*_test.fut")) if exe.name == "fut.wasm"]  # the Node tools around fut.wasm
-            + [(n, lambda n=n, f=f: check(n, f)) for n, f in RUNNER_TESTS if exe.suffix != ".wasm" or f is not runner_lsp]
+            + [(n, lambda n=n, f=f: check(n, f)) for n, f in RUNNER_TESTS]
             + (isolateJobs(exe, 4) if exe == OUT else [])
             + [("patch: " + t.name, lambda t=t: patched(t)) for t in sorted((ROOT / "tests").glob("*.fut"))
                if exe.suffix != ".wasm" and not t.with_suffix(".stderr").exists() and "// error:" not in t.read_text()]
@@ -393,14 +393,7 @@ def runner_fmath(exe):
     return r.returncode == 0, r.stdout
 
 
-def runner_lsp(exe):
-    r = subprocess.run([sys.executable, str(ROOT / "tests" / "lsp_test.py"), str(exe)],
-                       capture_output=True, text=True, timeout=60)
-    return r.returncode == 0, (r.stdout + r.stderr).strip()
-
-
 RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fmath),
-                ("fut lsp: diagnostics, navigation, rename and editor features over stdio", runner_lsp),
                 ("tools/ts: the TypeScript translator's tests, and its output against Node's", runner_ts),
                 ("error codes: registered, used, raised, explained", runner_codes)]
 
