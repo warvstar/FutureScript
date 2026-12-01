@@ -31,6 +31,8 @@ void traceStart(const TestCase&) {}
 std::string traceReport(const TestCase&) { return ""; }
 void traceResult(char, const std::string&) {}
 void traceEnd() {}
+void traceShared(const std::string&) {}
+int traceSharedHits() { return 0; }
 // the interpreter (interp.cpp): never on (fut_init's flag 4 says it's missing)
 bool interpMode;
 void* interpTop;

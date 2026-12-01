@@ -218,9 +218,11 @@ static bool preflight, bindOnly;
 static int childTest = -1, childFd = -1;
 static TestRun childOpts;
 static int jobOverride;
+static const char* cacheOverride;  // fut test --cache
 struct TestSettings {
   int jobs = 1;
   bool deferred = false;
+  std::string cache;  // the shared cache: a directory or an http(s) URL
 };
 static int positiveCount(const std::string& s) {
   char* end;
@@ -243,8 +245,12 @@ static TestSettings testSettings() {
           settings.jobs = value == "auto" ? std::max(1L, sysconf(_SC_NPROCESSORS_ONLN)) : positiveCount(value);
           if (settings.jobs) continue;
         } else if (key == "native-libraries" && value == "on-call") { settings.deferred = true; continue; }
+        else if (key == "cache") {  // a directory is the package's (relative to it)
+          settings.cache = value.find("://") != std::string::npos || value[0] == '/' ? value : pkg->dir + "/" + value;
+          continue;
+        }
       }
-      compileFail(pkg->dir + "/fut.test:" + std::to_string(n) + ": error: expected jobs auto, jobs <positive count>, or native-libraries on-call", false);
+      compileFail(pkg->dir + "/fut.test:" + std::to_string(n) + ": error: expected jobs auto, jobs <positive count>, native-libraries on-call, or cache <directory or URL>", false);
     }
   }
   if (jobOverride) settings.jobs = jobOverride;
@@ -450,7 +456,7 @@ static void runProcesses(const std::vector<TestCase>& tests, int limit, const Te
   };
   auto runnable = [&](size_t i) {
     const auto& t = tests[i];
-    return t.pending.empty() && t.name.find(opts.filter) != std::string::npos && !traceCached(t);
+    return t.pending.empty() && testChosen(opts, t) && !traceCached(t);
   };
   auto ended = [&](TestProcess& j, bool timeout) {  // j's process ended (or timed out): what it was running failed
     close(j.fd);
@@ -573,8 +579,12 @@ static int runTests(const TestRun& o) {
   try {
     if (childTest < 0 && !preflight && !o.isolates) settings = testSettings();
     deferTestLibraries = settings.deferred;
+    const char* env = getenv("FUT_TEST_CACHE");
+    std::string shared = cacheOverride ? cacheOverride : env && *env ? env : settings.cache;
+    if (childTest < 0 && !preflight && shared != "none") traceShared(shared);
     c = compile(path, false, false, nullptr, true);
   } catch (std::exception& e) { return reportCompileError(e.what()), 2; }
+  for (size_t i = 0; i < c.tests.size(); i++) c.tests[i].index = (int)i;
   if (preflight) {
     if (bindOnly) return 0;
     std::string err;
@@ -1018,7 +1028,7 @@ int main(int argc, char** argv) {
                       "       fut --save-patch out file.fut   (the program compiled: this binary runs it with fut --patch out)\n"
                       "       fut bundle [-o App.app] file.fut   (a macOS app that runs it without its sources)\n"
                       "       fut --publish dir file.fut   (a patch in dir each time it changes: fut-run dir follows them)\n"
-                      "       fut test [--changed] [--json] [--filter text] [--timeout s] [--jobs n] [--isolates n] [--seed n] file.fut...\n"
+                      "       fut test [--changed] [--json] [--filter text] [--shard i/n] [--cache dir|url] [--timeout s] [--jobs n] [--isolates n] [--seed n] file.fut...\n"
                       "       fut check file.fut\n       fut refs file.fut Class.field [--writes]\n       fut init [dir]   (a new package)\n       fut api [--check] file.fut\n       fut map [--pub] [--json] [--effects] [--gpu] [--profile run.prof] [--budget n] file.fut [name...]\n       fut explain [code]\n       fut perf [--json] [--check] [--baseline report.json] [--replay log] file.fut | run.prof\n       fut profile diff a.prof b.prof [--json]\n       fut profile import x.cpuprofile -o out.prof\n"
                       "       fut fmt [--check] [--stdin] [file.fut | dir ...]\n"
                       "       fut serve [port]   (the browser: http://localhost:8000/?file=file.fut)\n"
@@ -1053,6 +1063,11 @@ int main(int argc, char** argv) {
       if (!(jobOverride = positiveCount(argv[++i]))) return fputs(usage, stderr), 2;
     } else if (testMode && a == "--json") topts.json = true;
     else if (testMode && a == "--filter" && i + 1 < argc) topts.filter = argv[++i];
+    else if (testMode && a == "--cache" && i + 1 < argc) cacheOverride = argv[++i];
+    else if (testMode && a == "--shard" && i + 1 < argc) {  // --shard 2/4: the second of 4 parts, every 4th test
+      if (sscanf(argv[++i], "%d/%d", &topts.shard, &topts.shards) != 2 || topts.shards < 1 || topts.shard < 1 || topts.shard > topts.shards)
+        return fprintf(stderr, "fut: --shard takes i/n, 1 <= i <= n (got %s)\n", argv[i]), 2;
+    }
     else if (testMode && a == "--changed") topts.changed = true;
     else if (testMode && (a == "--test-top" || a == "--test-bind")) preflight = true, bindOnly = a == "--test-bind";
     else if (testMode && a == "--test-child" && i + 1 < argc && sscanf(argv[i + 1], "%d:%d", &childTest, &childFd) == 2) i++;

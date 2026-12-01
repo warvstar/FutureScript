@@ -679,10 +679,13 @@ static void say(const std::string& s, bool pass) {
   else if (!pass) opts.json ? emit(s) : (void)(later += s);
 }
 
+bool testChosen(const TestRun& o, const TestCase& t) {
+  return (o.filter.empty() || t.name.find(o.filter) != std::string::npos) && (o.shards <= 1 || t.index % o.shards == o.shard - 1);
+}
 void testsBegin(const TestRun& o) { opts = o, passed = failed = errored = pending = cachedPasses = 0, later.clear(), tAll = now(), traceBegin(o); }
 
 void* testStart(const TestCase& t) {
-  if (!opts.filter.empty() && t.name.find(opts.filter) == std::string::npos) return nullptr;
+  if (!testChosen(opts, t)) return nullptr;
   if (!t.pending.empty()) {
     pending++;
     if (opts.json) say("{\"type\":\"test\",\"name\":" + json(t.name) + ",\"file\":" + json(t.file) + ",\"line\":" + std::to_string(t.line) +
@@ -761,9 +764,11 @@ int testsEnd() {
   traceEnd();
   if (opts.changed) {  // "12 run, 340 cached, 0 failed", then what failed
     int ran = passed + failed + errored;
-    if (opts.json) snprintf(b, sizeof b, "{\"type\":\"summary\",\"run\":%d,\"cached\":%d,\"passed\":%d,\"failed\":%d,\"errors\":%d,\"pending\":%d,\"ms\":%.3f}\n",
-                            ran, cachedPasses, passed, failed, errored, pending, ms);
-    else snprintf(b, sizeof b, "%d run, %d cached, %d failed%s (%.1f ms)\n", ran, cachedPasses, failed + errored,
+    int shared = traceSharedHits();  // (cached by passes another machine recorded: --cache)
+    if (opts.json) snprintf(b, sizeof b, "{\"type\":\"summary\",\"run\":%d,\"cached\":%d,\"shared\":%d,\"passed\":%d,\"failed\":%d,\"errors\":%d,\"pending\":%d,\"ms\":%.3f}\n",
+                            ran, cachedPasses, shared, passed, failed, errored, pending, ms);
+    else snprintf(b, sizeof b, "%d run, %d cached%s, %d failed%s (%.1f ms)\n", ran, cachedPasses,
+                  shared ? (" (" + std::to_string(shared) + " shared)").c_str() : "", failed + errored,
                   pending ? (", " + std::to_string(pending) + " pending").c_str() : "", ms);
     emit(b + later);
     return failed || errored || pending ? 1 : 0;

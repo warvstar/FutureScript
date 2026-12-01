@@ -673,7 +673,7 @@ V vmEnter(void* code, V* args);  // args: 8 values
 extern std::string* asmListing;
 extern bool inferEffectsWanted;  // fut map: the compile works out what each function does (Compiled::effects)
 
-struct TestCase { std::string name, file, pending; int line = 0; void* code = nullptr; uint64_t hash = 0; };  // a `test "name" { }` block
+struct TestCase { std::string name, file, pending; int line = 0; void* code = nullptr; uint64_t hash = 0; int index = 0; };  // a `test "name" { }` block
 // (hash: of its source, name included: fut test --changed)
 // An interface file: the `pub` declarations of a file outside any package, or a package's surface (its root file's,
 // and those it re-exports), with the package's name and version.
@@ -896,10 +896,15 @@ std::string_view strViewArg(V, const char* fn, const char* what);
 std::string_view bytesViewArg(V, const char* fn, const char* what);  // a str or a u8s
 double numArg(V, const char* fn, const char* what);
 FetchRequest fetchRequest(V, const char* fn);
+bool httpCall(const std::string& method, const std::string& url, const std::string& body,  // native: one request
+              const std::vector<std::pair<std::string, std::string>>& headers, long& status, std::string& out, std::string& err);
+void traceShared(const std::string& at);  // fut test: the shared cache of passes (--cache dir|url), "" for none
+int traceSharedHits();                    // tests it cached
 void sysInit();  // fetch, exec, files, env (Wasm has fetch and fetchAll through its host)
 void gcRegion(size_t bytes);  // the heap's size, before the runtime starts (wasm reserves it all: a Worker has 128 MB)
 V binopValue(V a, V b, int op);  // a op b, as the language computes it (raises on bad operands)
-struct TestRun { bool json = false; std::string filter; double timeout = 10; int isolates = 0; bool changed = false; };
+struct TestRun { bool json = false; std::string filter; double timeout = 10; int isolates = 0, shard = 0, shards = 0; bool changed = false; };
+bool testChosen(const TestRun& o, const TestCase& t);  // --filter and --shard i/n: (index: its place in the run)
 extern std::string mainFile;  // the program's file: run() finds relative files next to it
 void mapPut(Map*, std::string_view key, V v);
 void mapSet(Map*, V key, V v);

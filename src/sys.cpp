@@ -173,6 +173,17 @@ void perform(const Req& q, Res& r, const std::atomic<bool>* cancel = nullptr) { 
   else curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &r.status);
   curl_slist_free_all(hs), curl_easy_cleanup(c);
 }
+}  // namespace
+// fut test's shared cache (testcache.cpp): one request, outside any program.
+bool httpCall(const std::string& method, const std::string& url, const std::string& body,
+              const std::vector<std::pair<std::string, std::string>>& headers, long& status, std::string& out, std::string& err) {
+  Req q{url, method, body, method == "PUT" || method == "POST", headers, 10, 5};
+  Res r;
+  perform(q, r);
+  status = r.status, out = std::move(r.body), err = std::move(r.error);
+  return err.empty();
+}
+namespace {
 V resultOf(const Res& r) {
   Map* m = make<Map>();
   volatile V keep = box(m);

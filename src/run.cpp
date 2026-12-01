@@ -25,6 +25,8 @@ void traceStart(const TestCase&) {}
 std::string traceReport(const TestCase&) { return ""; }
 void traceResult(char, const std::string&) {}
 void traceEnd() {}
+void traceShared(const std::string&) {}
+int traceSharedHits() { return 0; }
 
 int fsWatchRun(const char* dir);  // fswatch.cpp
 int main(int argc, char** argv) {

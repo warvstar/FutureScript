@@ -96,6 +96,7 @@ std::vector<std::string> keys;  // every test's, in order
 const TestCase* current;
 [[maybe_unused]] int parent;
 bool icsCleared;
+int sharedHits;  // tests cached by the shared cache's entries
 
 [[maybe_unused]] std::string esc(const std::string& s) {
   std::string o;
@@ -124,9 +125,8 @@ std::string binaryId() {  // the fut that recorded a trace: another build may ru
 std::string binaryId() { return ""; }
 #endif
 
-void load() {
-  std::string text;
-  if (cachePath.empty() || !readFile(cachePath, text)) return;
+// The cache's text: a header line, then each test ("T key \t body \t code \t pure") and the items its trace holds.
+void parse(const std::string& text, const std::string& header, std::map<std::string, Entry>& into) {
   size_t at = 0;
   auto line = [&](std::string& l) {
     if (at >= text.size()) return false;
@@ -135,27 +135,176 @@ void load() {
     return l = text.substr(at, e - at), at = e + 1, true;
   };
   std::string l;
-  if (!line(l) || l != "fut tests 1 " + binId) return;  // another fut (or format) recorded it: nothing holds
+  if (!line(l) || l != header) return;  // another fut (or format) recorded it: nothing holds
   Entry* e = nullptr;
   while (line(l)) {
     size_t t1 = l.find('\t');
     if (t1 == std::string::npos) continue;
-    if (l.starts_with("T ")) {  // T key \t body \t code \t pure
+    if (l.starts_with("T ")) {
       size_t t2 = l.find('\t', t1 + 1), t3 = t2 == std::string::npos ? t2 : l.find('\t', t2 + 1);
       if (t3 == std::string::npos) { e = nullptr; continue; }
-      e = &old[unesc(l.substr(2, t1 - 2))];
+      e = &into[unesc(l.substr(2, t1 - 2))];
       *e = {unhex(l.substr(t1 + 1, t2 - t1 - 1)), l[t2 + 1], l.substr(t3 + 1) == "1", {}};
     } else if (e) e->items.push_back({unesc(l.substr(0, t1)), unhex(l.substr(t1 + 1))});
   }
 }
-bool holds(const TestCase& t, const Entry& e) {
-  if (e.code != 'p' || !e.pure || e.body != t.hash || e.items.empty()) return false;
+std::string cacheText(const std::string& header, const std::map<std::string, Entry>& entries, const std::vector<std::string>* order) {
+  std::string o = header + "\n";
+  auto one = [&](const std::string& k, const Entry& e) {
+    o += "T " + esc(k) + "\t" + hex(e.body) + "\t" + e.code + "\t" + (e.pure ? "1" : "0") + "\n";
+    for (auto& [item, h] : e.items) o += esc(item) + "\t" + hex(h) + "\n";
+  };
+  if (!order) for (auto& [k, e] : entries) one(k, e);
+  else for (auto& k : *order) if (auto it = entries.find(k); it != entries.end()) one(k, it->second);
+  return o;
+}
+void load() {
+  std::string text;
+  if (!cachePath.empty() && readFile(cachePath, text)) parse(text, "fut tests 1 " + binId, old);
+}
+
+// ---- the shared cache (fut test --cache dir|url) ----
+// Passes recorded on one machine hold on another that has the same fut (by its bytes, not where it is) and the same
+// code: entries name files from the project's root ("@/", the directory holding .git) or the standard library's
+// ("@std/"), so checkouts in different places share them. One object per test file (and fut), merged on each write.
+std::string sharedAt, sharedName, sharedHeader, projectRoot, sharedMain;  // (sharedMain: the test file, canonical)
+std::map<std::string, Entry> remote;  // its entries that may hold here, by local key
+std::string sharedPath(const std::string& p) {  // a local path -> its shared name, "" if it is in neither root
+  if (!stdRoot.empty() && p.starts_with(stdRoot + "/")) return "@std/" + p.substr(stdRoot.size() + 1);
+  if (!projectRoot.empty() && p.starts_with(projectRoot + "/")) return "@/" + p.substr(projectRoot.size() + 1);
+  return "";
+}
+std::string localPath(const std::string& p) {
+  if (p.starts_with("@std/")) return stdRoot.empty() ? "" : stdRoot + "/" + p.substr(5);
+  if (p.starts_with("@/")) return projectRoot + "/" + p.substr(2);
+  return "";
+}
+// A key ("path \t name") or an item ("t:path") converted by f; false if a path has no counterpart.
+bool convert(std::string& s, bool item, std::string (*f)(const std::string&)) {
+  if (item && !s.starts_with("t:")) return true;
+  size_t a = item ? 2 : 0, b = item ? s.size() : s.find('\t');
+  if (b == std::string::npos) return false;
+  std::string p = f(s.substr(a, b - a));
+  return !p.empty() && (s = s.substr(0, a) + p + s.substr(b), true);
+}
+bool convert(std::string& key, Entry& e, std::string (*f)(const std::string&)) {
+  if (!convert(key, false, f)) return false;
+  for (auto& [item, h] : e.items) if (!convert(item, true, f)) return false;
+  return true;
+}
+#if !__wasm__
+std::string binaryHash() {  // the fut binary by its bytes: the same build anywhere
+  char path[4096];
+  uint32_t n = sizeof path;
+  std::string bytes;
+  if (_NSGetExecutablePath(path, &n) || !readFile(path, bytes)) return "";
+  uint64_t h = FNV;
+  size_t i = 0;
+  for (; i + 8 <= bytes.size(); i += 8) {
+    uint64_t w;
+    memcpy(&w, bytes.data() + i, 8);
+    h = mix(h ^ (h >> 29), w);
+  }
+  for (; i < bytes.size(); i++) h = mix(h, (unsigned char)bytes[i]);
+  return hex(h) + "-" + hex(bytes.size());
+}
+std::vector<std::pair<std::string, std::string>> authHeaders() {
+  const char* t = getenv("FUT_TEST_CACHE_TOKEN");
+  if (t && *t) return {{"Authorization", std::string("Bearer ") + t}};
+  return {};
+}
+bool isUrl(const std::string& s) { return s.starts_with("http://") || s.starts_with("https://"); }
+bool sharedGet(std::string& text) {  // false: it couldn't be read (said once); nothing there yet is "" and true
+  text.clear();
+  std::string at = sharedAt + "/" + sharedName;
+  if (!isUrl(sharedAt)) return readFile(at, text), true;
+  long status = 0;
+  std::string err;
+  if (!httpCall("GET", at, "", authHeaders(), status, text, err) || (status != 200 && status != 404)) {
+    fprintf(stderr, "fut test: the shared cache: GET %s: %s\n", at.c_str(), err.empty() ? ("status " + std::to_string(status)).c_str() : err.c_str());
+    return text.clear(), false;
+  }
+  if (status == 404) text.clear();
+  return true;
+}
+void sharedPut(const std::string& text) {
+  std::string at = sharedAt + "/" + sharedName;
+  if (!isUrl(sharedAt)) {
+    for (size_t i = 1; (i = at.find('/', i)) != std::string::npos; i++) mkdir(at.substr(0, i).c_str(), 0755);
+    std::string tmp = at + "." + std::to_string(getpid());
+    if (FILE* f = fopen(tmp.c_str(), "w")) {
+      bool ok = fwrite(text.data(), 1, text.size(), f) == text.size();
+      if (fclose(f) || !ok || rename(tmp.c_str(), at.c_str())) unlink(tmp.c_str());
+    }
+    return;
+  }
+  long status = 0;
+  std::string out, err;
+  auto hs = authHeaders();
+  hs.push_back({"Content-Type", "text/plain"});
+  if (!httpCall("PUT", at, text, hs, status, out, err) || status < 200 || status > 299)
+    fprintf(stderr, "fut test: the shared cache: PUT %s: %s\n", at.c_str(), err.empty() ? ("status " + std::to_string(status)).c_str() : err.c_str());
+}
+bool sharedReady() {  // where this file's object is (the binary's hash: read only when the cache is used)
+  if (sharedAt.empty()) return false;
+  if (!sharedName.empty()) return true;
+  for (std::string d = sharedMain.substr(0, sharedMain.rfind('/')); !d.empty(); d = d.substr(0, d.rfind('/'))) {
+    struct stat st;
+    if (!stat((d + "/.git").c_str(), &st)) { projectRoot = d; break; }
+  }
+  if (projectRoot.empty()) projectRoot = sharedMain.substr(0, sharedMain.rfind('/'));
+  std::string name = sharedPath(sharedMain), bin = name.empty() ? "" : binaryHash();
+  if (bin.empty()) return sharedAt.clear(), false;
+  sharedName = bin + "/" + hex(fnvStr(name)) + ".tests", sharedHeader = "fut shared tests 1 " + bin + " " + name;
+  return true;
+}
+void sharedLoad() {
+  if (!sharedReady()) return;
+  std::string text;
+  if (!sharedGet(text)) return sharedAt.clear();  // (unreachable: said once, then not asked again this run)
+  std::map<std::string, Entry> got;
+  parse(text, sharedHeader, got);
+  for (auto& [k, e] : got) {
+    std::string key = k;
+    if (convert(key, e, localPath)) remote[key] = std::move(e);
+  }
+}
+void sharedSave(const std::map<std::string, Entry>& fresh) {
+  // Written to by whoever may: a directory, or a URL with a token (CI's, say); without one a URL is only read.
+  if (sharedAt.empty() || (isUrl(sharedAt) && !getenv("FUT_TEST_CACHE_TOKEN")) || !sharedReady()) return;
+  std::map<std::string, Entry> mine;  // this run's results, by shared key: passes to add, the rest to drop
+  for (auto& [key, entry] : fresh) {
+    std::string k = key;
+    Entry e = entry;
+    if (convert(k, e, sharedPath)) mine[k] = std::move(e);
+  }
+  bool adds = false;
+  for (auto& [k, e] : mine) adds |= e.code == 'p' && e.pure && !e.items.empty();
+  if (!adds) return;
+  std::string text;
+  std::map<std::string, Entry> all;
+  if (!sharedGet(text)) return;  // (read again just before writing: other machines may have added theirs)
+  parse(text, sharedHeader, all);
+  std::string before = cacheText(sharedHeader, all, nullptr);
+  for (auto& [k, e] : mine)
+    if (e.code == 'p' && e.pure && !e.items.empty()) all[k] = e;
+    else all.erase(k);
+  if (std::string after = cacheText(sharedHeader, all, nullptr); after != before) sharedPut(after);
+}
+#else
+void sharedLoad() {}
+void sharedSave(const std::map<std::string, Entry>&) {}
+#endif
+
+bool same(const TestCase& t, const Entry& e) {  // everything it used is as it was
+  if (e.body != t.hash || e.items.empty()) return false;
   for (auto& [item, h] : e.items) {
     uint64_t now;
     if (!itemHash(item, now) || now != h) return false;
   }
   return true;
 }
+bool holds(const TestCase& t, const Entry& e) { return e.code == 'p' && e.pure && same(t, e); }
 }  // namespace
 
 uint64_t* traceMark(const std::string& owner) {
@@ -187,19 +336,28 @@ int testsToRun(const std::vector<TestCase>& tests) {
   std::string dir = main.substr(0, slash + 1), stem = main.substr(slash + 1);
   cachePath = dir + ".fut-cache/" + stem.substr(0, stem.rfind('.')) + ".tests", binId = binaryId();
   if (binId.empty()) cachePath.clear();
-  load();
+  load(), sharedMain = main;
   std::unordered_map<std::string, int> seen;
   std::unordered_map<std::string, std::string> canon;  // (a realpath each: once per file, not per test)
   int run = 0;
+  std::vector<const TestCase*> misses;  // not cached here: the shared cache is asked about these
   for (auto& t : tests) {
     auto [c, fresh] = canon.try_emplace(t.file);
     if (fresh) c->second = canonicalPath(t.file);
     std::string k = c->second + "\t" + t.name;
     if (int n = seen[k]++) k += "#" + std::to_string(n + 1);
     keyOf[&t] = k, keys.push_back(k);
-    if (!t.pending.empty() || (!opts.filter.empty() && t.name.find(opts.filter) == std::string::npos)) continue;
+    if (!t.pending.empty() || !testChosen(opts, t)) continue;
     auto it = old.find(k);
     if (opts.changed && it != old.end() && holds(t, it->second)) cached.insert(&t);
+    else if (it != old.end() && same(t, it->second)) run++;  // (it ran this code here, impure or failing: no one has a pass)
+    else misses.push_back(&t);
+  }
+  if (opts.changed && !misses.empty() && !sharedAt.empty()) sharedLoad();
+  for (const TestCase* t : misses) {
+    const std::string& k = keyOf[t];
+    if (auto r = remote.find(k); opts.changed && r != remote.end() && holds(*t, r->second))
+      cached.insert(t), old[k] = r->second, sharedHits++;  // (kept here too: the next run needn't ask)
     else run++;
   }
   return opts.changed ? run : 1;
@@ -280,19 +438,24 @@ void traceResult(char code, const std::string& trace) {
 void traceEnd() {
 #if !__wasm__
   if (!traceOn || cachePath.empty()) return;
-  std::string o = "fut tests 1 " + binId + "\n";
+  std::map<std::string, Entry> now;
   for (auto& k : keys) {
     auto it = fresh.find(k);
     if (it == fresh.end() && (it = old.find(k)) == old.end()) continue;  // (tests that are gone are dropped)
-    Entry& e = it->second;
-    o += "T " + esc(k) + "\t" + hex(e.body) + "\t" + e.code + "\t" + (e.pure ? "1" : "0") + "\n";
-    for (auto& [item, h] : e.items) o += esc(item) + "\t" + hex(h) + "\n";
+    now[k] = it->second;
   }
+  std::string o = cacheText("fut tests 1 " + binId, now, &keys);
   std::string dir = cachePath.substr(0, cachePath.rfind('/')), tmp = cachePath + "." + std::to_string(getpid());
   mkdir(dir.c_str(), 0755);
   if (FILE* f = fopen(tmp.c_str(), "w")) {  // written whole, then renamed over: a concurrent run reads one or the other
     bool ok = fwrite(o.data(), 1, o.size(), f) == o.size();
     if (fclose(f) || !ok || rename(tmp.c_str(), cachePath.c_str())) unlink(tmp.c_str());
   }
+  sharedSave(fresh);
 #endif
 }
+void traceShared(const std::string& at) {
+  sharedAt = at;
+  while (sharedAt.size() > 1 && sharedAt.back() == '/') sharedAt.pop_back();
+}
+int traceSharedHits() { return sharedHits; }
