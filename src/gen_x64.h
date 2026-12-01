@@ -511,6 +511,17 @@ struct Gen : CState, Asm<Gen> {
       imm(1, t), imm(2, (V)site), helper(H_TYPECHK);
       return patch(ok);
     }
+    if (ObjCheck c = objCheck(t); c.kind) {  // a buffer, a list or map that keeps its type: inline (fut.h)
+      mov(RAX, RDI), shift(SHR, RAX, 50), alui(CMP, RAX, 0x3fff, false);
+      int notPtr = jcc(NE), other;
+      addr(RAX, RDI);
+      if (c.et >= 0) ld8(R10, mem(RAX)), alui(CMP, R10, (int32_t)K::Buf, false), other = jcc(NE), ld8(R10, mem(RAX, BUF_ET)), alui(CMP, R10, c.et, false);
+      else ld16(R10, mem(RAX)), alui(CMP, R10, c.kind | 1 << 8, false), other = jcc(NE), immP(R10, c.etype), alu(CMP, R10, mem(RAX, c.off));
+      int ok = jcc(E);
+      patch(notPtr), patch(other);
+      imm(1, t), imm(2, (V)site), helper(H_TYPECHK);
+      return patch(ok);
+    }
     int skip = numFast ? (numTest(RDI), jcc(NE)) : -1;
     imm(1, t), imm(2, (V)site), helper(H_TYPECHK);
     if (skip >= 0) patch(skip);

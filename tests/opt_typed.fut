@@ -47,3 +47,8 @@ var fresh = [Bd()]
 print(total(fresh, {"k": 0}))  // expect: 1
 try { fresh.push(3) } catch e { print(e) }  // expect: cannot store the number 3 in this list: it has been list<Bd> since it passed as argument 'b' of total(), so what it holds must be Bd
 print(total(freeze([Bd()]), mm))  // expect: 3
+fn fb(a: f64s) { return a.len() }
+fn fl(a: list<num>) { return a.len() }
+fn fm(a: map<str, num>) { return a.len() }
+var tl = [1, 2]
+print([fb(f64s(3)), fl(tl), fl(tl), fm({"a": 1}), tryIt(fb, f32s(1)), tryIt(fb, nil), tryIt(fb, [1]), tryIt(fl, ["x"]), tryIt(fl, f64s(1)), tryIt(fm, {"a": "b"}), tryIt(fm, [])])  // expect: [3, 2, 2, 1, "argument 'a' of fb() must be f64s, got a f32s", "argument 'a' of fb() must be f64s, got nil", "argument 'a' of fb() must be f64s, got a list", "argument 'a' of fl() must be list<num>: [0] must be num, got the string \"x\"", "argument 'a' of fl() must be list<num>, got a f64s", "argument 'a' of fm() must be map<str, num>: [\"a\"] must be num, got the string \"b\"", "argument 'a' of fm() must be map<str, num>, got a list"]

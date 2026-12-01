@@ -205,11 +205,14 @@ Step 1, done (optimizing tier, arm64, x86_64 and wasm; `docs/optimizing-tier.md`
   typed (num fields and parameters, `list<Body>`) 30 -> 12.6 ms natively, now level with untyped (12.2); on wasm
   14.0 against 12.7, where tier 1 still asks the helper for `list<T>`. mandelbrot typed level. (The findings' "wasm
   nbody 20x C" is stale: it is 1.7x now.)
+- Tier 1 makes the same buffer, `list<T>` and `map<K, V>` checks inline (`objCheck`, fut.h), every arch.
+- Types no longer make a function too big to inline: its size for inlining (600 characters) leaves out the types
+  written in it and its comments. nbody's `advance` with its parameters typed had crossed it, so it was called, not
+  inlined, on wasm. nbody typed and untyped are now level natively and on wasm (about 12.3 ms each).
 - Seen on the way: nbody with its bodies in f64s, one per component, runs 23 ms against 12 for fields, with or without
   types (index conversions per access; not a typing matter).
 
-Step 1, left: a declared class as a fact (its header still guarded per field), the unchecked entry, tier 1's checks
-of buffers and `list<T>` inline.
+Step 1, left: a declared class as a fact (its header still guarded per field), the unchecked entry.
 
 ## Migration
 

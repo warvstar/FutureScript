@@ -884,6 +884,18 @@ uint64_t typeResolve(uint64_t t);
 inline char wholeType(uint64_t t) {  // u32 'w', i32 'j', u64 'Q', i64 'J' (not optional, not by a name); else 0
   const TypeDesc* d = (t & 15) == TY_EXT && !(t & TY_OPT) ? typeDesc(t) : nullptr;
   return d && (d->k == 'w' || d->k == 'j' || d->k == 'Q' || d->k == 'J') ? d->k : 0;
+}
+// A check of type t that compiled code makes inline (not optional): a buffer of these numbers, any length (et >= 0), or
+// a list or map that passed t before and keeps it (byte of flags 1, its etype at off: types.cpp's accepts). kind 0:
+// none such (the helper). Where the inline check fails, the helper decides.
+struct ObjCheck { int kind = 0, et = -1, off = 0; uint64_t etype = 0; };
+inline ObjCheck objCheck(uint64_t t) {
+  uint64_t r = typeResolve(t);
+  if (r & TY_OPT) return {};
+  if ((r & 15) == TY_BUF && !(r >> 16 & 255)) return {(int)K::Buf, int(r >> 8 & 255)};
+  if (const TypeDesc* d = (r & 15) == TY_EXT ? typeDesc(r) : nullptr; d && (d->k == 'L' || d->k == 'M'))
+    return {int(d->k == 'L' ? K::List : K::Map), -1, d->k == 'L' ? LIST_ETYPE : MAP_ETYPE, r};
+  return {};
 }                          // a named type's definition (TY_OPT kept); else t
 bool fieldOf(V o, int sym, V* out, bool* method);          // o's field or key named sym, or its method (rt.cpp)
 bool typeAccepts(uint64_t type, V v, int site = -1);  // site: a check at run time, which gives the lists and maps it passes their element type

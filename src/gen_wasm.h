@@ -504,6 +504,20 @@ struct Gen : CState {
       op(I32_EQZ), open(IF, VOID, UNLIKELY), karg(1, (int64_t)t), karg(2, site), helper(H_TYPECHK), close();
       return;
     }
+    if (ObjCheck c = objCheck(t); c.kind) {  // a buffer, a list or map that keeps its type: inline (fut.h)
+      isPtr(0, true), open(IF, I32, LIKELY);
+      if (c.et >= 0) {
+        addr(0), mem(I32_LOAD8_U, 0, 0), i32c((int32_t)K::Buf), op(I32_EQ), open(IF, I32, LIKELY);
+        addr(0), mem(I32_LOAD8_U, 0, BUF_ET), i32c(c.et), op(I32_EQ);
+      } else {
+        addr(0), mem(I32_LOAD16_U, 1, 0), i32c(c.kind | 1 << 8), op(I32_EQ), open(IF, I32, LIKELY);
+        addr(0), mem(I64_LOAD, 3, (u32)c.off), i64c((int64_t)c.etype), op(I64_EQ);
+      }
+      op(ELSE), i32c(0), close();
+      op(ELSE), i32c(0), close();
+      op(I32_EQZ), open(IF, VOID, UNLIKELY), karg(1, (int64_t)t), karg(2, site), helper(H_TYPECHK), close();
+      return;
+    }
     if (numFast) isNumber(0), op(I32_EQZ), open(IF, VOID, UNLIKELY);
     karg(1, (int64_t)t), karg(2, site), helper(H_TYPECHK);
     if (numFast) close();

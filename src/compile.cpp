@@ -636,7 +636,15 @@ struct Compiler : Gen, Namespaces {
   }
   std::unordered_map<int, uint64_t> typeDefs;  // this compile's `type Name = ...` definitions (committed to globals)
   static std::string codeKey(uint64_t c) { return std::to_string(c); }
-  Ty type() {
+  int typeDepth = 0;
+  Ty type() {  // (each written type's length counts toward F->typeChars: types don't make a function too big to inline)
+    const char* start = cur.p;
+    typeDepth++;
+    Ty t = typeAlts();
+    if (!--typeDepth && F && prevEnd > start) F->typeChars += int(prevEnd - start);
+    return t;
+  }
+  Ty typeAlts() {
     std::vector<Ty> alts{typeAtom()};
     while (at('|') && !cur.nl) next(), alts.push_back(typeAtom());
     if (alts.size() == 1) return alts[0];
@@ -3182,7 +3190,18 @@ struct Compiler : Gen, Namespaces {
         nt.lambdas.push_back(std::move(s));
       }
       nt.inv = inv;
-      if (!f.lambda && !inv && !init && !f.noRegs && !edecl && !spec && f.lambdaSites.empty() && sp.end - sp.start < 600) {
+      // small: under 600 characters, leaving out the types written and comments (they compile to nothing more)
+      auto commentChars = [&] {
+        int n = 0;
+        char q = 0;
+        for (const char* p = sp.start; p < sp.end; p++) {
+          if (q) { if (*p == '\\') p++; else if (*p == q) q = 0; continue; }
+          if (*p == '"' || *p == '\'') q = *p;
+          else if (p[0] == '/' && p + 1 < sp.end && p[1] == '/') { const char* e = p; while (e < sp.end && *e != '\n') e++; n += int(e - p), p = e; }
+        }
+        return n;
+      };
+      if (!f.lambda && !inv && !init && !f.noRegs && !edecl && !spec && f.lambdaSites.empty() && sp.end - sp.start - f.typeChars - commentChars() < 600) {
         auto word = [&](const char* w) {  // (a whole word anywhere in it: forms inlining leaves out)
           for (size_t at = nt.text.find(w), n = strlen(w); at != std::string::npos; at = nt.text.find(w, at + 1))
             if ((at == 0 || !idc(nt.text[at - 1])) && (at + n >= nt.text.size() || !idc(nt.text[at + n]))) return true;

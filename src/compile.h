@@ -303,6 +303,7 @@ struct Fun {  // per-function emission state
   Fun* parent = nullptr;
   int depth = 0, maxd = 0, label = 0, nreg = 0, maxreg = 0, nfreg = 0, maxfreg = 0, scope = 0, cls = -1, selfHome = 0, cloHome = 0;
   int fsaves = 0;  // arm64: right() operands kept in d24.. (Gen::saveLeft)
+  int typeChars = 0;  // the length of the types written in it (its size for inlining leaves them out, and comments)
   int blocks = 0;      // wasm: structured blocks open at this point
   CodeUnit* stub = nullptr; // wasm: a top-level function's stub (direct calls reach its body; see Gen::finish)
   int vmLocal = -1;    // wasm: the i32 local holding the VM block's address (read from global 1 on entry), once used
