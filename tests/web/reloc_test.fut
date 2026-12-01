@@ -12,6 +12,11 @@ test "reloc: the cases, and a last step with more new bodies than a block of cel
     if w.startsWith(f, "step") && w.endsWith(f, ".fut") { cases.push(TOOLS + "/cases/" + f) }
   }
   expect len(cases) >= 9
+  // each compiles but step5, whose reload is a compile error (a name that becomes a builtin turns a case into one)
+  for f in cases {
+    var c = run({args: ["check"], file: f, timeout: 60})
+    expect [f, c.code == 0] == [f, !w.endsWith(f, "step5.fut")]
+  }
   // made after the client has run: more new bodies than a 4096-byte block of cells holds
   var many = readFile(cases[len(cases) - 1])
   for i in 0..4300 { many += "fn many{i}(x) \{ return x * {i} }\n" }

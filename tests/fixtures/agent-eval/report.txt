@@ -1,0 +1,37 @@
+| kind | model | compiler | runs | passed | turns | cost | secs | own errors: compile (checked) | runtime (checked) | failed expects | left in final code |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| feature | haiku | new | 2 | 2 | 15.0 | $0.023 | 76 | 6 (0) | 0 (0) | 0 | 0 |
+| feature | haiku | old | 2 | 2 | 19.5 | $0.024 | 65 | 7 (3) | 0 (0) | 4 | 0 |
+| feature | sonnet | new | 2 | 2 | 15.0 | $0.372 | 62 | 1 (1) | 1 (1) | 0 | 0 |
+| feature | sonnet | old | 2 | 2 | 19.0 | $0.437 | 71 | 1 (0) | 2 (2) | 1 | 0 |
+
+total cost $1.71 over 8 runs
+
+Runs that met an error of a checked kind (type, no-field, no-method, arity, effect):
+  feature  haiku   new : at compile time in 0/2, at run time in 0/2
+  feature  haiku   old : at compile time in 1/2, at run time in 0/2
+  feature  sonnet  new : at compile time in 1/2, at run time in 1/2
+  feature  sonnet  old : at compile time in 0/2, at run time in 2/2
+
+Most common errors agents ran into (model, compiler, when, code: message):
+    2  haiku new compile [syntax] expected '…'
+    2  haiku new compile [misplaced] '…' outside a method
+    2  haiku new compile [syntax] unexpected '…'
+    2  haiku old compile [type] var '…' is num, so it needs an initial value
+    1  haiku old compile [syntax] expected '…'
+    1  haiku old compile [type] var '…' is list<Goal>, so it needs an initial value
+    1  haiku old compile [misplaced] '…' outside a method
+    1  haiku old compile [syntax] unexpected '…'
+    1  haiku old compile [duplicate] '…' is already defined
+    1  sonnet new compile [no-method] list has no method '…' (…); import "…" and use lists.contains(…)
+    1  sonnet old runtime [no-method] list has no method '…'
+    1  sonnet new runtime [no-method] string has no method '…'; import "…" and use strings.lower(…)
+    1  sonnet old compile [syntax] fut has no default arguments; pass a map of options, e.g. fn f(…)
+    1  sonnet old runtime [no-method] string has no method '…'; import "…" and use strings.lower
+
+| task | model | old passed | new passed | old turns | new turns |
+|---|---|---|---|---|---|
+| AF1-shop | haiku | 1/1 | 2/2 | 10.0 | 15.0 |
+| AF3-quests | haiku | 1/1 | 0/0 | 29.0 | 0.0 |
+| AF3-quests | sonnet | 1/1 | 1/1 | 13.0 | 12.0 |
+| CF3-front-matter | sonnet | 1/1 | 1/1 | 25.0 | 18.0 |

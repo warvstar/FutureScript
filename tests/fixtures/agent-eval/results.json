@@ -1,0 +1,314 @@
+[
+ {
+  "task": "AF1-shop",
+  "compiler": "new",
+  "model": "haiku",
+  "rep": 0,
+  "kind": "feature",
+  "bug": null,
+  "path": null,
+  "project": "A",
+  "passed": true,
+  "grade": "29 tests: 29 passed (76.7 ms)",
+  "turns": 14,
+  "cost": 0.023515130000000002,
+  "seconds": 74.3,
+  "out_tokens": 15353,
+  "fut_runs": 6,
+  "seen": {
+   "compile": [
+    [
+     "syntax",
+     "expected '{'"
+    ],
+    [
+     "misplaced",
+     "'self' outside a method"
+    ],
+    [
+     "syntax",
+     "unexpected '}'"
+    ]
+   ],
+   "runtime": [],
+   "failed_expects": 0
+  },
+  "first_fut": {
+   "compile": [],
+   "runtime": [],
+   "failed_expects": 0
+  },
+  "latent": [],
+  "error": null
+ },
+ {
+  "task": "AF1-shop",
+  "compiler": "new",
+  "model": "haiku",
+  "rep": 1,
+  "kind": "feature",
+  "bug": null,
+  "path": null,
+  "project": "A",
+  "passed": true,
+  "grade": "31 tests: 31 passed (83.0 ms)",
+  "turns": 16,
+  "cost": 0.021997319999999997,
+  "seconds": 78.7,
+  "out_tokens": 13107,
+  "fut_runs": 6,
+  "seen": {
+   "compile": [
+    [
+     "syntax",
+     "expected '{'"
+    ],
+    [
+     "misplaced",
+     "'self' outside a method"
+    ],
+    [
+     "syntax",
+     "unexpected '}'"
+    ]
+   ],
+   "runtime": [],
+   "failed_expects": 0
+  },
+  "first_fut": {
+   "compile": [],
+   "runtime": [],
+   "failed_expects": 0
+  },
+  "latent": [],
+  "error": null
+ },
+ {
+  "task": "AF1-shop",
+  "compiler": "old",
+  "model": "haiku",
+  "rep": 0,
+  "kind": "feature",
+  "bug": null,
+  "path": null,
+  "project": "A",
+  "passed": true,
+  "grade": "29 tests: 29 passed (77.6 ms)",
+  "turns": 10,
+  "cost": 0.01897888,
+  "seconds": 53.9,
+  "out_tokens": 10894,
+  "fut_runs": 3,
+  "seen": {
+   "compile": [],
+   "runtime": [],
+   "failed_expects": 0
+  },
+  "first_fut": {
+   "compile": [],
+   "runtime": [],
+   "failed_expects": 0
+  },
+  "latent": [],
+  "error": null
+ },
+ {
+  "task": "AF3-quests",
+  "compiler": "old",
+  "model": "haiku",
+  "rep": 0,
+  "kind": "feature",
+  "bug": null,
+  "path": null,
+  "project": "A",
+  "passed": true,
+  "grade": "30 tests: 30 passed (74.1 ms)",
+  "turns": 29,
+  "cost": 0.028490440000000002,
+  "seconds": 75.8,
+  "out_tokens": 16033,
+  "fut_runs": 8,
+  "seen": {
+   "compile": [
+    [
+     "syntax",
+     "expected '{'"
+    ],
+    [
+     "type",
+     "var 'goals' is list<Goal>, so it needs an initial value"
+    ],
+    [
+     "type",
+     "var 'gold' is num, so it needs an initial value"
+    ],
+    [
+     "type",
+     "var 'xp' is num, so it needs an initial value"
+    ],
+    [
+     "misplaced",
+     "'self' outside a method"
+    ],
+    [
+     "syntax",
+     "unexpected '}'"
+    ],
+    [
+     "duplicate",
+     "'init' is already defined"
+    ]
+   ],
+   "runtime": [],
+   "failed_expects": 4
+  },
+  "first_fut": {
+   "compile": [],
+   "runtime": [],
+   "failed_expects": 0
+  },
+  "latent": [],
+  "error": null
+ },
+ {
+  "task": "AF3-quests",
+  "compiler": "new",
+  "model": "sonnet",
+  "rep": 1,
+  "kind": "feature",
+  "bug": null,
+  "path": null,
+  "project": "A",
+  "passed": true,
+  "grade": "26 tests: 26 passed (64.0 ms)",
+  "turns": 12,
+  "cost": 0.386559,
+  "seconds": 63.4,
+  "out_tokens": 9820,
+  "fut_runs": 6,
+  "seen": {
+   "compile": [
+    [
+     "no-method",
+     "list has no method 'has' (a list's methods: push, pop, len, slice, join); import \"std/lists\" and use lists.contains(titles, v)"
+    ]
+   ],
+   "runtime": [],
+   "failed_expects": 0
+  },
+  "first_fut": {
+   "compile": [],
+   "runtime": [],
+   "failed_expects": 0
+  },
+  "latent": [],
+  "error": null
+ },
+ {
+  "task": "AF3-quests",
+  "compiler": "old",
+  "model": "sonnet",
+  "rep": 0,
+  "kind": "feature",
+  "bug": null,
+  "path": null,
+  "project": "A",
+  "passed": true,
+  "grade": "28 tests: 28 passed (219.9 ms)",
+  "turns": 13,
+  "cost": 0.4191708,
+  "seconds": 66.8,
+  "out_tokens": 10662,
+  "fut_runs": 7,
+  "seen": {
+   "compile": [],
+   "runtime": [
+    [
+     "no-method",
+     "list has no method 'has'"
+    ]
+   ],
+   "failed_expects": 0
+  },
+  "first_fut": {
+   "compile": [],
+   "runtime": [],
+   "failed_expects": 0
+  },
+  "latent": [],
+  "error": null
+ },
+ {
+  "task": "CF3-front-matter",
+  "compiler": "new",
+  "model": "sonnet",
+  "rep": 2,
+  "kind": "feature",
+  "bug": null,
+  "path": null,
+  "project": "C",
+  "passed": true,
+  "grade": "29 tests: 29 passed (78.9 ms)",
+  "turns": 18,
+  "cost": 0.3574761,
+  "seconds": 59.7,
+  "out_tokens": 6867,
+  "fut_runs": 4,
+  "seen": {
+   "compile": [],
+   "runtime": [
+    [
+     "no-method",
+     "string has no method 'lower'; import \"std/strings\" and use strings.lower(s)"
+    ]
+   ],
+   "failed_expects": 0
+  },
+  "first_fut": {
+   "compile": [],
+   "runtime": [],
+   "failed_expects": 0
+  },
+  "latent": [],
+  "error": null
+ },
+ {
+  "task": "CF3-front-matter",
+  "compiler": "old",
+  "model": "sonnet",
+  "rep": 0,
+  "kind": "feature",
+  "bug": null,
+  "path": null,
+  "project": "C",
+  "passed": true,
+  "grade": "30 tests: 30 passed (96.2 ms)",
+  "turns": 25,
+  "cost": 0.4548188,
+  "seconds": 75.6,
+  "out_tokens": 11377,
+  "fut_runs": 7,
+  "seen": {
+   "compile": [
+    [
+     "syntax",
+     "fut has no default arguments; pass a map of options, e.g. fn f(a, opts: {b: num?})"
+    ]
+   ],
+   "runtime": [
+    [
+     "no-method",
+     "string has no method 'lower'; import \"std/strings\" and use strings.lower"
+    ]
+   ],
+   "failed_expects": 1
+  },
+  "first_fut": {
+   "compile": [],
+   "runtime": [],
+   "failed_expects": 0
+  },
+  "latent": [],
+  "error": null
+ }
+]

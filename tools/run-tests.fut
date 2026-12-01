@@ -357,6 +357,46 @@ fn codesJob(target: Target): Job {
   })
 }
 
+// the fut programs in tools/ and bench/, which nothing else runs: each compiles (fut check), and agent-eval's report
+// prints what it printed for a fixture and validate passes a task. Native only. Left out: templates another program
+// completes (bench/ts/harness.fut, bench/mandelbrot_par.fut: bench/run.fut adds their kernel and THREADS), agent-eval's
+// projects and tasks (validate's), and wasm-reloc's cases (tests/web/reloc_test.fut's).
+fn toolSources(dir: str, out: list): list {
+  for f in lists.sort(listDir(dir) ?? []) {
+    var p = dir + "/" + f
+    if fileInfo(p).kind == "dir" {
+      if !has(["projects", "tasks", "cases"], f) { toolSources(p, out) }
+    } else if endsWith(f, ".fut") && !has(["harness.fut", "mandelbrot_par.fut"], f) {
+      out.push(p)
+    }
+  }
+  return out
+}
+
+fn toolsJob(target: Target): Job {
+  var name = "tools: tools/ and bench/ compile; agent-eval's report and validate run"
+  var srcs = target.wasm() ? [] : toolSources(ROOT + "/bench", toolSources(ROOT + "/tools", []))
+  var eval = ROOT + "/tools/agent-eval"
+  var fixture = ROOT + "/tests/fixtures/agent-eval"
+  return Job(name, fn(rs) {
+    if target.wasm() { return nil }
+    var i = len(rs)
+    if i < len(srcs) { return step([target.path, "check", srcs[i]]) }
+    if i == len(srcs) { return step([target.path, eval + "/report.fut", fixture, "--by-task"]) }
+    if i == len(srcs) + 1 { return step([target.path, eval + "/validate.fut", "--old", ROOT, "--new", ROOT, "B4c-refund"], 120) }
+    return nil
+  }, fn(rs) {
+    if len(rs) == 0 { return [name, true, ""] }
+    var bad = []
+    for i in 0..len(srcs) { if rs[i].code != 0 { bad.push(rs[i].out + rs[i].err) } }
+    var report = rs[len(srcs)]
+    if report.code != 0 || report.out != readFile(fixture + "/report.txt") { bad.push("report.fut: {report.out}{report.err}") }
+    var validate = rs[len(srcs) + 1]
+    if validate.code != 0 || validate.out != "ok   B4c-refund\n" { bad.push("validate.fut: {validate.out}{validate.err}") }
+    return [name, len(bad) == 0, indent(bad.join("\n"))]
+  })
+}
+
 // ---- running them: each job's process watched by one loop (a readOutput and a waitProcess each, in the background) ----
 class Running {
   var job
@@ -546,7 +586,7 @@ fn testJobs(exe: str): list {
   }
   for t in files(ROOT + "/tests/commands", "_test.fut") { jobs.push(spec(t, "commands", target, "")) }  // through run(): native and wasm
   if name == "fut.wasm" { for t in files(ROOT + "/tests/web", "_test.fut") { jobs.push(web(t)) } }  // the Node tools around fut.wasm
-  jobs = jobs + [fmathJob(target), tsJob(target), codesJob(target)]
+  jobs = jobs + [fmathJob(target), tsJob(target), codesJob(target), toolsJob(target)]
   // the plain native build: wasm runs one isolate (docs/isolates.md, phase 5), and the sanitizer builds are slow
   // enough that more load makes timed tests (expect grows) flaky
   if exe == OUT { jobs = jobs + isolateJobs(exe, 4) }

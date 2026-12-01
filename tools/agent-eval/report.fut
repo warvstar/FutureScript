@@ -16,7 +16,15 @@ var HERE = dirOf(realPath(programPath()))
 var CHECKED = ["type", "no-field", "no-method", "arity", "effect"]  // codes some compile-time check reports
 
 fn mean(xs: list): num { return len(xs) > 0 ? lists.sum(xs) / len(xs) : 0 }
-fn fixed(x: num, digits: num): str { return js.toFixed(x, digits) }
+// x with digits after the point, an exact tie to the even digit (76.5 -> "76"), as Python's format does
+fn fixed(x: num, digits: num): str {
+  var exact = js.toFixed(x, 100)  // (exact for these: no more fractional bits than that)
+  var dot = exact.find(".")
+  var rest = exact.slice(dot + 1 + digits, len(exact))
+  var kept = exact.slice(0, digits == 0 ? dot : dot + 1 + digits)
+  if rest[0] == "5" && strings.count(rest, "0") == len(rest) - 1 && (kept.byte(len(kept) - 1) - 48) % 2 == 0 { return kept }
+  return js.toFixed(x, digits)
+}
 fn count(l: list, f: fn): num { return lists.count(l, f) }
 fn checked(e: list): bool { return lists.contains(CHECKED, e[0]) }
 
