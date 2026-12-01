@@ -333,7 +333,7 @@ void effectsInit() {
            {"print", EFF_IO}, {"run", EFF_IO}, {"window", EFF_IO}, {"present", EFF_IO}, {"clear", EFF_IO}, {"rect", EFF_IO},
            {"circle", EFF_IO}, {"key", EFF_IO}, {"mousex", EFF_IO}, {"mousey", EFF_IO}, {"mousedown", EFF_IO}, {"touches", EFF_IO}, {"screensize", EFF_IO},
            {"fetch", EFF_IO}, {"fetchAll", EFF_IO}, {"exec", EFF_IO}, {"execAll", EFF_IO}, {"readFile", EFF_IO},
-           {"writeFile", EFF_IO}, {"env", EFF_IO}, {"args", EFF_IO}, {"listDir", EFF_IO}, {"appendFile", EFF_IO}, {"makeDir", EFF_IO},
+           {"writeFile", EFF_IO}, {"env", EFF_IO}, {"environment", EFF_IO}, {"futPath", EFF_IO}, {"args", EFF_IO}, {"listDir", EFF_IO}, {"appendFile", EFF_IO}, {"makeDir", EFF_IO},
            {"removeFile", EFF_IO}, {"fileInfo", EFF_IO}, {"realPath", EFF_IO}, {"cwd", EFF_IO}, {"readLine", EFF_IO}, {"exit", EFF_IO}, {"printErr", EFF_IO}, {"startProcess", EFF_IO}, {"readOutput", EFF_IO}, {"waitProcess", EFF_IO}, {"killProcess", EFF_IO}, {"processId", EFF_IO}, {"waitSignal", EFF_IO}, {"time", EFF_CLOCK}, {"clock", EFF_CLOCK}, {"sleep", EFF_CLOCK}, {"random", EFF_RANDOM}, {"seed", EFF_RANDOM}}) {
     int sym = intern(name);
     Global* g = findGlobal(sym);

@@ -251,7 +251,8 @@ def test(exe, only=()):
     def spec(t, where="specs", exe=exe):  # specs written with test blocks (and the standard library's tests)
         if t.name in GPU_SPECS and not (ROOT / "build" / "libfutgpu.dylib").exists():
             return f"{where}/{t.name} (skipped: python3 build.py gpu builds std/gpu's library)", True, ""
-        r = run_job([*runner(exe), "test", str(t)])
+        slow = where == "cli"  # (tests/cli: each test runs fut again, several times)
+        r = run_job([*runner(exe), "test", *(["--timeout", "300", "--jobs", "4"] if slow else []), str(t)], timeout=600 if slow else 60)
         last = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "no output"
         return f"{where}/{t.name} ({last})", r.returncode == 0, (r.stdout + r.stderr).strip().replace("\n", "\n  ")
 
@@ -273,6 +274,7 @@ def test(exe, only=()):
                if not (exe.suffix == ".wasm" and t.name in NATIVE_SPECS) and not (exe.suffix != ".wasm" and t.name in WASM_SPECS)]
             + [("std/" + t.name, lambda t=t: spec(t, "std")) for t in sorted((ROOT / "std").glob("*/*_test.fut"))
                if not (exe.suffix != ".wasm" and t.name in WASM_SPECS) and not (exe.suffix == ".wasm" and t.name in NATIVE_SPECS)]
+            + [("cli/" + t.name, lambda t=t: spec(t, "cli")) for t in sorted((ROOT / "tests" / "cli").glob("*_test.fut")) if exe.suffix != ".wasm"]  # fut's commands, in fut (natively: they run fut again)
             + [("examples/" + t.name, lambda t=t: spec(t, "examples")) for t in sorted((ROOT / "examples").glob("*.fut"))
                if 'test "' in t.read_text() and not (exe.suffix == ".wasm" and t.name in NATIVE_SPECS)]  # examples with test blocks
             + [(n, lambda n=n, f=f: check(n, f)) for n, f in RUNNER_TESTS if exe.suffix != ".wasm" or f not in (runner_lsp, runner_refs, runner_files, runner_procs)]
@@ -1213,7 +1215,7 @@ def runner_codes(exe):
     exempt = {"not-in-interface": "needs packages: runner_packages checks it", "manifest": "needs a fut.pkg",
               "stale-call": "needs a hot reload", "memory": "needs memory to run out", "js": "needs JavaScript modules",
               "isolate": "needs one isolate to fail while another runs", "replay": "needs fut --replay: runner_replay checks it",
-              **{c: "fut perf's finding: runner_perf checks it" for c in ("hot-alloc", "hot-generic", "hot-deopt", "hot-unoptimized")}}
+              **{c: "fut perf's finding: tests/cli/profile_test.fut checks it" for c in ("hot-alloc", "hot-generic", "hot-deopt", "hot-unoptimized")}}
     # every error the source raises states its code: a format string passed to ERR, rtError, fail or failAt starts "@code "
     uncoded = []
     for f in sorted((ROOT / "src").glob("*.[ch]*")):
@@ -1955,87 +1957,6 @@ def runner_osr_once(exe):
     return ok, f"{r.stdout}\n  {osr!r}\n  {r.stderr[-2000:]}"
 
 
-PERF_SRC = """class P { var x = 0  var y = 0 }
-class Q { var v = 0 }
-fn gone(n) {  // the optimizing tier makes no P
-  var s = 0
-  for i in 0..n { var p = P()  p.x = i  s += p.x }
-  return s
-}
-fn kept(n) {  // each Q escapes into the list
-  var out = []
-  for i in 0..n { out.push(Q()) }
-  return len(out)
-}
-fn mixed(xs) {  // strings and numbers through one +
-  var s = 0
-  for x in xs { s = s + x }
-  return s
-}
-class A { var v = 1 }
-fn get(o) { return o.v * 2 }
-fn go(o, n) { var s = 0  for i in 0..n { s = get(o) } return s }
-fn big(n) {
-  var xs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70]
-  var t = 0
-  for i in 0..n { t += xs[i % 70] }
-  return t
-}
-var t = 0
-for k in 0..3000 { t += gone(100) + kept(100) + big(100) }
-var xs = []
-for i in 0..1000 { xs.push(i % 2 == 0 ? i : "a") }
-var m = ""
-for k in 0..3000 { m = str(mixed(xs)) }
-var a = A()
-for k in 0..2000 { go(a, 10) }
-a.v = vec2f(1, 2)
-for k in 0..2000 { go(a, 10) }
-print(t)
-fn wrapped(n) {  // a list literal, made each time
-  var out = []
-  for i in 0..n { out.push([i]) }
-  return len(out)
-}
-for k in 0..3000 { t += wrapped(100) }
-"""
-
-
-def runner_perf(exe):
-    """fut perf: what hot code does that it shouldn't, each with its code: allocations the optimizing tier doesn't
-    remove (and not those it does), arithmetic on values not always numbers, checks that kept failing, a function it
-    can't optimize; --json, --check, and nothing to say about a program that does none of it."""
-    if exe.suffix == ".wasm":
-        return True, ""  # (child runs: the native binary's)
-    d = ROOT / "build" / "perf"
-    tree(d, {"p.fut": PERF_SRC, "clean.fut": "fn sq(x) { return x * x }\nfn sum(n) { var s = 0  for i in 0..n { s += sq(i) } return s }\nvar s = 0\nfor k in 0..2000 { s += sum(100) }\nprint(s)\n"})
-    r = subprocess.run([str(exe), "perf", "--json", str(d / "p.fut")], capture_output=True, text=True, timeout=300)
-    got = [json.loads(l) for l in r.stdout.splitlines() if l.startswith("{")]
-    found = {(x["code"], x["line"]) for x in got if x.get("type") == "finding"}
-    want = {("hot-alloc", 10), ("hot-alloc", 40), ("hot-alloc", 15), ("hot-generic", 15), ("hot-deopt", 19), ("hot-unoptimized", 21)}
-    t = subprocess.run([str(exe), "perf", "--check", str(d / "p.fut")], capture_output=True, text=True, timeout=300)
-    c = subprocess.run([str(exe), "perf", "--check", str(d / "clean.fut")], capture_output=True, text=True, timeout=300)
-    e = subprocess.run([str(exe), "explain", "hot-alloc"], capture_output=True, text=True, timeout=60)
-    fs = {x["key"]: x for x in got if x.get("type") == "finding"}
-    q = next((x for x in fs.values() if x["code"] == "hot-alloc" and x["line"] == 10), {})
-    g = next((x for x in fs.values() if x["code"] == "hot-generic"), {})
-    shaped = ("escapes" in q.get("message", "") and q.get("fn") == "kept" and q.get("col") == 3 and q.get("rule", "").startswith("Warning")
-              and q.get("fix") and "both operands" in g.get("message", "") and "steps" in q)
-    # a baseline: the same program again, nothing new and nothing fixed; --check passes with nothing new
-    (d / "base.json").write_text(r.stdout)
-    prof = d / "run.prof"
-    b = subprocess.run([str(exe), "perf", "--json", "--check", "--baseline", str(d / "base.json"), "--save", str(prof), str(d / "p.fut")], capture_output=True, text=True, timeout=300)
-    bl = [json.loads(l) for l in b.stdout.splitlines() if l.startswith("{")]
-    summary = next((x for x in bl if x.get("type") == "perf"), {})
-    based = (b.returncode == 0 and summary.get("new") == 0 and summary.get("fixed") == 0 and all(x.get("status") == "still" for x in bl if x.get("type") == "finding"))
-    # the report from the saved profile: the same findings, without running the program
-    p2 = subprocess.run([str(exe), "perf", "--json", str(prof)], capture_output=True, text=True, timeout=60)
-    again = {x["key"] for x in map(json.loads, (l for l in p2.stdout.splitlines() if l.startswith("{"))) if x.get("type") == "finding"}
-    ok = (r.returncode == 0 and want <= found and ("hot-alloc", 5) not in found and t.returncode == 1 and "[hot-alloc]" in t.stdout and ":10:3: warning: " in t.stdout
-          and c.returncode == 0 and "nothing found in hot code" in c.stdout and e.stdout.startswith("hot-alloc: Warning") and shaped and based and again == set(fs))
-    return ok, f"{sorted(found)} shaped {shaped} based {based} again {again == set(fs)}\n  {r.stderr[-1000:]}\n  check: {t.returncode} {t.stdout}\n  clean: {c.returncode} {c.stdout} {c.stderr[-500:]}\n  baseline: {b.returncode} {b.stdout[-800:]} {b.stderr[-300:]}"
-
-
 def runner_allocs_made(exe):
     """expect allocs: a failure names what the block made, by kind (an instance by its class)."""
     d = ROOT / "build" / "profile" / ("allocs_made" + exe.suffix)
@@ -2187,43 +2108,6 @@ def runner_profile_gpupasses(exe):
     return ok, f"{r.stdout}{r.stderr}\n  {dev}\n  {pas}\n  {fr}\n  {a.stderr} {abl}"
 
 
-MAP_GPU_SRC = """import "std/math"
-var scale = 3
-gpu fn shade(x: num): num { return math.sin(x) * 0.5 }
-gpu fn tint(x: num, k: num): num { return x * k }
-fn add(a, b) { return a + b }
-fn lerp(a, b, t) { return a + (b - a) * t }
-fn wave(x) { return shade(x) + add(x, 1) }
-fn greet(name) { print("hi {name}") return 1 }
-fn fact(n) { if n <= 1 { return 1 } return n * fact(n - 1) }
-fn scaled(x) { return x * scale }
-for i in 0..3000 { var y = add(i, 2) }
-frameMark()
-print(lerp(0, 1, 0.5))
-"""
-
-
-def runner_map_gpu(exe):
-    """fut map --gpu: which functions are gpu fns, could be (and how exact: the same bits, within tolerance, or
-    order-dependent), or couldn't (and the line that stops them); with --profile, how hot each is."""
-    if exe.suffix == ".wasm":
-        return True, ""  # (natively: fut map is the CLI's)
-    d = ROOT / "build" / "profile" / ("map_gpu" + exe.suffix)
-    tree(d, {"c.fut": MAP_GPU_SRC})
-    src, prof = d / "c.fut", d / "c.prof"
-    p = subprocess.run([str(exe), "--profile", str(prof), str(src)], capture_output=True, text=True, timeout=60)
-    r = subprocess.run([str(exe), "map", "--gpu", "--json", "--profile", str(prof), str(src)], capture_output=True, text=True, timeout=60)
-    fns = {x["name"]: x for x in (json.loads(l) for l in r.stdout.splitlines()) if x.get("type") == "fn" and x.get("file", "").endswith("c.fut")}
-    g = lambda n, k: fns.get(n, {}).get(k)
-    ok = (p.returncode == 0 and r.returncode == 0 and g("tint", "gpu") == "fn" and g("tint", "exact") == "exact"
-          and g("shade", "exact") == "tolerance" and g("add", "gpu") == "could" and g("add", "exact") == "exact" and g("add", "calls") == 3000
-          and g("lerp", "exact") == "tolerance" and g("wave", "exact") == "tolerance" and g("wave", "exactLine") == 3
-          and g("greet", "gpu") == "no" and g("fact", "gpu") == "no" and g("scaled", "gpu") == "no" and g("scaled", "gpuWhyLine") == 10)
-    t = subprocess.run([str(exe), "map", "--gpu", "--profile", str(prof), str(src)], capture_output=True, text=True, timeout=60)
-    ok = ok and "fn add(a, b)" in t.stdout and "3000 a frame: a candidate" in t.stdout
-    return ok, f"{r.stdout}{r.stderr}\n  {t.stdout}"
-
-
 PARITY_SRC = """import "std/gpu"
 var g = gpu.open({headless: true, width: 8, height: 8, parity: 2})
 gpu fn twice(x: num, k: num): num { return x * k + 1 }
@@ -2270,260 +2154,6 @@ def runner_profile_parity(exe):
     bm = subprocess.run([str(exe), "map", "--json", "--profile", str(bprof), str(d / "b.fut")], capture_output=True, text=True, timeout=60)
     ok = ok and 'b.fut:4","flow":"read back"' in bm.stdout and 'b.fut:7","flow":"stays on the GPU"' in bm.stdout
     return ok, f"{r.stdout}{r.stderr}\n  {m.stdout}\n  {b.stdout}{b.stderr}\n  {bufs}"
-
-
-EVIDENCE_SRC = """var pos = 0.1
-var vel = 1.0
-fn step(p, v, dt) { return p + v * dt }
-fn bounce(p) { return p > 10 ? 20 - p : p }
-for f in 0..20 {
-  for i in 0..100 { pos = bounce(step(pos, vel + random() * 0.001, 0.0137)) }
-  frameMark()
-}
-print(pos)
-"""
-
-
-def runner_profile_evidence(exe):
-    """fut --replay log --profile out --evidence f: f run in f64 and as a gpu fn would (f32) on the replay's inputs,
-    the largest difference, and the first frame where the program's state parts from the f64 run's."""
-    if exe.suffix == ".wasm":
-        return True, ""  # (natively: a run per side is a process per side)
-    d = ROOT / "build" / "profile" / ("profile_evidence" + exe.suffix)
-    tree(d, {"e.fut": EVIDENCE_SRC})
-    src, log, prof = d / "e.fut", d / "e.log", d / "e.prof"
-    rec = subprocess.run([str(exe), "--record", str(log), str(src)], capture_output=True, text=True, timeout=60)
-    r = subprocess.run([str(exe), "--replay", str(log), "--profile", str(prof), "--evidence", "step", str(src)], capture_output=True, text=True, timeout=120)
-    recs = [json.loads(l) for l in prof.read_text().splitlines()] if prof.exists() else []
-    ev = next((x for x in recs if x.get("type") == "evidence"), {})
-    pt = next((x for x in recs if x.get("type") == "parted"), {})
-    ok = (rec.returncode == 0 and r.returncode == 0 and ev.get("name") == "step" and ev.get("calls") == 2000
-          and 0 < ev.get("maxRel", 0) < 1e-6 and pt.get("frames") == 20 and pt.get("frame") == 0)
-    return ok, f"{r.stdout}{r.stderr}\n  {recs[-3:]!r}"
-
-
-WARM_SRC = """fn step(a, b) { return a * 0.5 + b }
-var s = 0
-for i in 0..N { s = step(s, i) }
-print(s > 0)
-"""
-
-
-def runner_profile_warm(exe):
-    """fut --warm run.prof: the functions the profiled run took to tier 2 start nearly hot (SEED_CALLS calls from it),
-    so a run that calls step 40 times tiers it, and the same run without the profile doesn't."""
-    if exe.suffix == ".wasm":
-        return True, ""  # (natively: a profiled run, then a warm one and a cold one)
-    d = ROOT / "build" / "profile" / ("profile_warm" + exe.suffix)
-    tree(d, {"hot.fut": WARM_SRC.replace("N", "3000"), "w.fut": WARM_SRC.replace("N", "40")})
-    prof = d / "w.prof"
-    p = subprocess.run([str(exe), "--profile", str(prof), str(d / "hot.fut")], capture_output=True, text=True, timeout=60)
-    warm = subprocess.run([str(exe), "-v", "--warm", str(prof), str(d / "w.fut")], capture_output=True, text=True, timeout=60)
-    cold = subprocess.run([str(exe), "-v", str(d / "w.fut")], capture_output=True, text=True, timeout=60)
-    text = prof.read_text() if prof.exists() else ""
-    ok = (p.returncode == 0 and '{"type":"tier","name":"step"}' in text and "tier 2: step" in warm.stdout + warm.stderr
-          and "tier 2: step" not in cold.stdout + cold.stderr)
-    return ok, f"{p.stderr}{warm.stdout}{warm.stderr}\n  cold: {cold.stderr[-300:]}"
-
-
-HITCH_SRC = """fn work(n) { var s = 0  for i in 0..n { s += i % 7 } return s }
-var keep = []
-for f in 0..30 {
-  work(20000)
-  if f == 20 { for i in 0..300000 { keep.push([i, i + 1]) } keep = [] }
-  frameMark()
-}
-var c = channel(2)
-fn feed(c) { for i in 0..5 { c.send([1, 2, 3]) } }
-var t = spawn feed(c)
-for i in 0..5 { c.recv() }
-t.join()
-"""
-
-
-def runner_profile_hitch(exe):
-    """fut --profile: a frame much slower than the median gets a hitch record naming what happened in it (here, the
-    collections its garbage caused); events sums each kind; isolates' sends and spawns are counted, with their bytes."""
-    if exe.suffix == ".wasm":
-        return True, ""  # (natively: collections at the same frame every run)
-    d = ROOT / "build" / "profile" / ("profile_hitch" + exe.suffix)
-    tree(d, {"h.fut": HITCH_SRC})
-    prof = d / "h.prof"
-    r = subprocess.run([str(exe), "--profile", str(prof), str(d / "h.fut")], capture_output=True, text=True, timeout=60)
-    recs = [json.loads(l) for l in prof.read_text().splitlines()] if prof.exists() else []
-    head = recs[0] if recs else {}
-    cs = head.get("counters", {})
-    ev = next((x for x in recs if x.get("type") == "events"), {})
-    hitch = next((x for x in recs if x.get("type") == "hitch" and x.get("n") == 20), {})
-    ok = (r.returncode == 0 and cs.get("isolate.sends") == 5 and cs.get("isolate.spawns") == 1 and cs.get("isolate.sendBytes", 0) > 0
-          and cs.get("gc.collections", 0) >= 1 and "gc" in ev.get("kinds", {})
-          and any(e["kind"] == "gc" and "KB kept" in e.get("name", "") for e in hitch.get("events", [])))
-    return ok, f"{r.stderr}\n  {head!r}\n  {ev!r}\n  {hitch!r}"
-
-
-ABLATE_SRC = """var count = 0
-fn heavy(x) { var s = 0  for i in 0..3000 { s += (x * i) % 13 } return s }
-fn bump(x) { count += 1  return x + 1 }
-var total = 0
-for f in 0..20 {
-  for k in 0..200 { total += heavy(k) + bump(k) }
-  frameMark()
-}
-print(total + count)
-"""
-ABLATE_SHAPED_SRC = """fn shape(k) {
-  var xs = f32s(64)
-  for i in 0..64 { xs[i] = (k * i) % 17 }
-  var s = 0
-  for i in 0..2000 { s += (k * i) % 7 }
-  return {k: k, xs: xs, parts: [s, "p{k}", nil, true, {deep: [1.5, false]}]}
-}
-var total = 0
-for f in 0..10 {
-  for k in 0..50 { var r = shape(k)  total += r.xs[3] + r.parts[0] + len(r.parts[1]) + (r.parts[3] ? 1 : 0) + r.parts[4].deep[0] }
-  frameMark()
-}
-print(total)
-"""
-CAUSAL_SRC = """fn heavy(n) { var s = 0  for i in 0..n { s += (i * 7) % 13 } return s }
-fn side(n) { var s = 0  for i in 0..n { s += (i * 3) % 11 } return s }
-var total = 0
-for f in 0..30 {
-  var t = spawn heavy(400000)
-  total += side(100000)
-  total += t.join()
-  frameMark()
-}
-print(total)
-"""
-
-
-def runner_profile_whatif(exe):
-    """fut --ablate f (a replay returning f's recorded results: what its work costs; an impure f leaves the
-    recording) and fut --causal f (Coz: the frame rate were f faster, with the isolate waited on sped up and the
-    one off the critical path not)."""
-    if exe.suffix == ".wasm":
-        return True, ""  # (child runs, and isolates on threads: the native binary's)
-    d = ROOT / "build" / "profile" / ("profile_whatif" + exe.suffix)
-    tree(d, {"a.fut": ABLATE_SRC, "c.fut": CAUSAL_SRC, "s.fut": ABLATE_SHAPED_SRC})
-    log, prof = d / "a.log", d / "a.prof"
-    out = []
-    r = subprocess.run([str(exe), "--record", str(log), str(d / "a.fut")], capture_output=True, text=True, timeout=60)
-    abl = {}
-    if r.returncode == 0:
-        r = subprocess.run([str(exe), "--replay", str(log), "--profile", str(prof), "--ablate", "heavy", str(d / "a.fut")], capture_output=True, text=True, timeout=120)
-        abl = next((json.loads(l) for l in prof.read_text().splitlines() if '"ablation"' in l), {}) if prof.exists() else {}
-    impure = subprocess.run([str(exe), "--replay", str(log), "--profile", str(d / "b.prof"), "--ablate", "bump", str(d / "a.fut")], capture_output=True, text=True, timeout=120)
-    # a result of lists, maps and an f32s comes back the same (shaped)
-    shaped = {}
-    if subprocess.run([str(exe), "--record", str(d / "s.log"), str(d / "s.fut")], capture_output=True, timeout=60).returncode == 0:
-        sp = d / "s.prof"
-        sr = subprocess.run([str(exe), "--replay", str(d / "s.log"), "--profile", str(sp), "--ablate", "shape", str(d / "s.fut")], capture_output=True, text=True, timeout=120)
-        shaped = next((json.loads(l) for l in sp.read_text().splitlines() if '"ablation"' in l), {}) if sp.exists() else {}
-        out.append(f"shaped: {sr.stderr[-300:]} {shaped!r}")
-    out.append(f"{r.stderr}\n  {abl!r}\n  impure: {impure.returncode} {impure.stderr[-300:]!r}")
-    gains = {}
-    for f in ("heavy", "side"):
-        p = d / f"c_{f}.prof"
-        c = subprocess.run([str(exe), "--profile", str(p), "--causal", f, "--speedups", "50", str(d / "c.fut")], capture_output=True, text=True, timeout=120)
-        recs = [json.loads(l) for l in p.read_text().splitlines() if '"causal"' in l] if p.exists() and c.returncode == 0 else []
-        gains[f] = next((x["gain"] for x in recs if x["speedup"] == 50), None)
-        out.append(f"{f}: {c.stderr} {recs!r}")
-    # f tiers up as it would unprofiled, its calls still timed (and in code that inlines it)
-    hot = d / "hot.fut"
-    hot.write_text("fn work(n) { var s = 0  for i in 0..n { s += (i * 7) % 13 } return s }\nfn step(k) { return work(200) + k }\n"
-                   "var total = 0\nfor f in 0..40 {\n  for k in 0..300 { total += step(k) }\n  frameMark()\n}\nprint(total)\n")
-    h = subprocess.run([str(exe), "-v", "--profile", str(d / "hot.prof"), "--pass", "wall", "--causal", "work", "--causal-as", "0.5", str(hot)],
-                       capture_output=True, text=True, timeout=120)
-    hrec = next((json.loads(l) for l in (d / "hot.prof").read_text().splitlines() if '"causal"' in l), {}) if (d / "hot.prof").exists() else {}
-    out.append(f"tiered: {h.stdout!r} {h.stderr[-600:]} {hrec!r}")
-    ok = (h.stdout == "16050000\n" and "tier 2: work" in h.stderr and hrec.get("calls") == 12000
-          and abl.get("calls") == 4000 and abl.get("sameEnd") is True and abl.get("share", 0) > 0.5
-          and shaped.get("calls") == 500 and shaped.get("sameEnd") is True
-          and impure.returncode != 0 and "isn't pure" in impure.stderr
-          and gains["heavy"] is not None and gains["heavy"] > 0.4 and gains["side"] is not None and abs(gains["side"]) < 0.25)
-    return ok, "\n".join(out)
-
-
-TOOLS_SRC = """fn leaf(x) {{ return x % 7{plus} }}
-fn mid(n) {{ var s = 0  for i in 0..n {{ s += leaf(i) }} return s }}
-fn other(n) {{ var s = 0  for i in 0..n {{ s += i }} return s }}
-for k in 0..10 {{ mid(100) other({n}) frameMark() }}
-"""
-CPUPROFILE = {"nodes": [{"id": 1, "callFrame": {"functionName": "(root)"}, "children": [2, 5]},
-                        {"id": 2, "callFrame": {"functionName": "<top>@0000000001"}, "children": [3]},
-                        {"id": 3, "callFrame": {"functionName": "mid@0000000007"}, "children": [4]},
-                        {"id": 4, "callFrame": {"functionName": "leaf@0000000009"}},
-                        {"id": 5, "callFrame": {"functionName": "(idle)"}}],
-              "startTime": 0, "endTime": 2000000, "samples": [3, 4, 4, 4, 5, 2], "timeDeltas": [1, 1, 1, 1, 1, 1]}
-
-
-def runner_profile_tools(exe):
-    """fut profile diff (why a function moved: its code, its callees, or neither), fut profile import (a .cpuprofile's
-    fut functions), FUT_PERF_MAP's /tmp/perf-<pid>.map, and --keep-if-slower (a session's log kept only if slow)."""
-    if exe.suffix == ".wasm":
-        return True, ""  # (the tools are the native binary's)
-    d = ROOT / "build" / "profile" / ("profile_tools" + exe.suffix)
-    tree(d, {"a/g.fut": TOOLS_SRC.format(plus="", n=100), "b/g.fut": TOOLS_SRC.format(plus=" + 1", n=500),
-             "c.cpuprofile": json.dumps(CPUPROFILE)})
-    run = lambda *a, **k: subprocess.run([str(exe), *map(str, a)], capture_output=True, text=True, timeout=60, **k)
-    pa, pb = d / "a.prof", d / "b.prof"
-    run("--profile", pa, d / "a/g.fut"), run("--profile", pb, d / "b/g.fut")
-    diff = run("profile", "diff", pa, pb, "--json")
-    rows = {x["name"]: x for x in map(json.loads, diff.stdout.splitlines()) if x.get("type") == "fn"}
-    ok = (rows.get("other", {}).get("code") == "unchanged" and rows["other"].get("iters") == [1000, 5000]
-          and rows.get("leaf", {}).get("code") == "changed" and rows.get("mid", {}).get("code") == "callees changed")
-    imp = run("profile", "import", d / "c.cpuprofile", "-o", d / "c.prof")
-    recs = [json.loads(l) for l in (d / "c.prof").read_text().splitlines()] if imp.returncode == 0 else []
-    fns = {x["name"]: x for x in recs if x.get("type") == "fn"}
-    ok = ok and recs[0].get("samples") == 5 and fns.get("leaf", {}).get("self") == 3 and fns.get("mid", {}).get("total") == 4 \
-        and any(x.get("stack") == "<top>;mid;leaf" and x.get("n") == 3 for x in recs)
-    p = subprocess.Popen([str(exe), str(d / "a/g.fut")], stdout=subprocess.DEVNULL, env=dict(os.environ, FUT_PERF_MAP="1"))
-    p.wait(timeout=60)
-    m = Path(f"/tmp/perf-{p.pid}.map")
-    perf = m.read_text() if m.exists() else ""
-    m.unlink(missing_ok=True)
-    ok = ok and p.returncode == 0 and " mid (" in perf and " leaf (" in perf
-    for f in ("s.log", "s.prof", "t.log", "t.prof"):
-        (d / f).unlink(missing_ok=True)
-    run("--record", d / "s.log", "--profile", d / "s.prof", "--pass", "wall", "--keep-if-slower", "100000", d / "a/g.fut")
-    run("--record", d / "t.log", "--profile", d / "t.prof", "--pass", "wall", "--keep-if-slower", "0.000001", d / "a/g.fut")
-    ok = ok and not (d / "s.log").exists() and not (d / "s.prof").exists() and (d / "t.log").exists() and (d / "t.prof").exists()
-    return ok, f"{diff.stdout}{diff.stderr}\n  {imp.stderr} {recs!r}\n  perf map: {perf[:300]!r}"
-
-
-PASSES_SRC = """var scores = []
-fn roll() { return floor(random() * 100) }
-fn sim(n) {
-  var s = 0
-  for i in 0..n { s += roll() % 7 }
-  return s
-}
-for f in 0..4 {
-  scores.push(sim(100000))
-  frameMark()
-}
-print(len(scores))
-"""
-
-
-def runner_profile_passes(exe):
-    """fut --replay log --profile out --passes counts,samples,wall: a run per pass from the same log, each ending in
-    the same state (the header's fingerprint), which unreplayed runs of a random program don't."""
-    if exe.suffix == ".wasm":
-        return True, ""  # (natively: a run per pass is a process per pass)
-    d = ROOT / "build" / "profile" / ("profile_passes" + exe.suffix)
-    tree(d, {"p.fut": PASSES_SRC})
-    src, log, out = d / "p.fut", d / "p.log", d / "p.prof"
-    rec = subprocess.run([str(exe), "--record", str(log), str(src)], capture_output=True, text=True, timeout=60)
-    r = subprocess.run([str(exe), "--replay", str(log), "--profile", str(out), "--passes", "counts,samples,wall", "--repeat", "2", str(src)], capture_output=True, text=True, timeout=120)
-    heads = [json.loads(l) for l in out.read_text().splitlines() if '"type":"profile"' in l] if out.exists() else []
-    lone = subprocess.run([str(exe), "--profile", str(out), "--passes", "counts", str(src)], capture_output=True, text=True, timeout=60)
-    a, b = (subprocess.run([str(exe), "--profile", str(d / f"{k}.prof"), "--pass", "wall", str(src)], capture_output=True, text=True, timeout=60) for k in "ab")
-    sa, sb = (json.loads((d / f"{k}.prof").read_text().splitlines()[0])["state"] for k in "ab")
-    ok = (rec.returncode == 0 and r.returncode == 0 and r.stdout == "4\n" and [h["pass"] for h in heads] == ["counts", "samples", "wall"]
-          and len({h["state"] for h in heads}) == 1 and heads[1].get("runs") == 2 and lone.returncode == 2 and "--replay" in lone.stderr and sa != sb)
-    return ok, f"{r.stdout!r} {r.stderr!r}\n  heads: {heads!r}\n  states: {sa} {sb}"
 
 
 SAMPLES_SRC = """fn spin(n) {
@@ -2578,19 +2208,11 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut --profile: allocation sites and survival", runner_profile_sites),
                 ("expect allocs: a failure names what was made", runner_allocs_made),
                 ("OSR: one compile for several loops", runner_osr_once),
-                ("fut perf: bad patterns in hot code", runner_perf),
                 ("fut --profile --time f,g: exact times for chosen functions", runner_profile_time),
                 ("fut --profile: counters per frame, and gpu fns run on the CPU", runner_profile_counters),
                 ("fut --profile: std/gpu's uploads, readbacks and dispatches per frame", runner_profile_gpu),
                 ("std/gpu parity checks, and where its buffers go", runner_profile_parity),
-                ("fut --evidence f: f in f64 and f32 on a replay, and where the runs part", runner_profile_evidence),
-                ("fut --warm run.prof: what the profiled run took to tier 2 starts nearly hot", runner_profile_warm),
-                ("fut profile diff and import, FUT_PERF_MAP, --keep-if-slower", runner_profile_tools),
                 ("fut --profile with std/gpu: each pass's GPU time (timestamp-query), by gpu fn", runner_profile_gpupasses),
-                ("fut --ablate f and --causal f: what f costs, and what speeding it up would give", runner_profile_whatif),
-                ("fut --profile: a slow frame's hitch record names its collections; isolates' sends counted", runner_profile_hitch),
-                ("fut map --gpu: could each function be a gpu fn, how exact, how hot", runner_map_gpu),
-                ("fut --profile --passes: a replay per pass, all ending in the same state", runner_profile_passes),
                 ("fut test --json: statuses, details, output", runner_json),
                 ("fut test: parallel processes, native fallback, timeouts", runner_parallel),
                 ("packages: names, interfaces, boundaries, versions", runner_packages),

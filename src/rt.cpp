@@ -1798,7 +1798,7 @@ void rtInit() {
   }>("int");
   native<n_slice>("slice@"), native<n_pow>("pow@");
   native<n_floor>("floor"), native<n_sqrt>("sqrt"), native<newFiber>("fiber");
-  native<n_time>("time"), native<n_json>("json"), native<n_parseJson>("parseJson"), native<n_explainCode>("explainCode");
+  native<n_time>("time"), native<n_json>("json"), native<n_parseJson>("parseJson"), native<n_explainCode>("explainCode"), native<+[]() -> V { return box(newStr(canonicalPath(mainFile))); }>("programPath");
   native<n_args>("args"), native<n_listDir>("listDir"); native<n_arity>("arity"), native<n_spreadCall>("call@spread"), native<n_spreadAdd>("spread@add"), native<n_spreadPrint>("spread@print");
   method<+[](V f) { return fiberResume(f, NIL); }>(K::Fiber, S_resume), method<fiberResume>(K::Fiber, S_send);
   method<+[](V f) { return boxb(as<Fiber>(f)->state == FIB_DONE); }>(K::Fiber, S_done);

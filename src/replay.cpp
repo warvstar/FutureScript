@@ -14,7 +14,7 @@
 #endif
 
 namespace {
-const char* const NAMES[] = {"clock", "time", "random", "key", "mousex", "mousey", "mousedown", "readFile", "env", "args", "listDir", "fileInfo", "realPath", "cwd", "readLine",
+const char* const NAMES[] = {"clock", "time", "random", "key", "mousex", "mousey", "mousedown", "readFile", "env", "environment", "futPath", "args", "listDir", "fileInfo", "realPath", "cwd", "readLine",
                              "exec", "execAll", "fetch", "fetchAll", "sleep", "print", "startProcess", "readOutput", "waitProcess",
                              "killProcess", "processId", "waitSignal"};
 constexpr int N = sizeof NAMES / sizeof *NAMES;

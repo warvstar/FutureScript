@@ -379,7 +379,7 @@ matches it to a native one by name.
 
 `fut profile diff` and `import` are fut programs, std/tools/profile.fut (`fut profile ...` runs it; it finds std/
 beside build/ or at $FUT_STD). So are the runs `--passes`, `--ablate`, `--causal`, `--evidence`, `--gpu-ablate` and
-`fut perf` make, and how their reports are put together: std/tools/runs.fut, given the fut binary as FUT_EXE. A
+`fut perf` make, and how their reports are put together: std/tools/runs.fut, which runs futPath() again. A
 run's stdin is /dev/null, and its output is passed on a line at a time.
 
 **Players' sessions.** `fut --record s.log --profile s.prof --pass wall --keep-if-slower 50 game.fut` costs a

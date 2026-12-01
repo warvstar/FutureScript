@@ -7,7 +7,8 @@
 //   exec(cmd)         a process: cmd is [argv...] or {cmd: [argv...], cwd, input, timeout}; -> {code, out, err, timedOut}
 //   execAll(cmds)     the processes at once; -> their results, in order
 //   readFile(path)    its text, or nil if there's no such file;  writeFile(path, text) makes the directories it needs
-//   env(name)         an environment variable, or nil
+//   env(name)         an environment variable, or nil;  environment() all of them, a map
+//   futPath()         the fut binary running this program (a tool or test runs it again)
 //   appendFile fileInfo makeDir removeFile realPath cwd   files and directories
 //   readLine()        stdin's next line;  printErr(v) as print, to stderr;  exit(code)
 //   startProcess(cmd) a process left running -> its pid; readOutput(pid) what it wrote since, waitProcess(pid) its end,
@@ -575,6 +576,19 @@ V n_writeFile(V path, V text) {
   fclose(f);
   return NIL;
 }
+V n_environment() {
+  Map* m = make<Map>();
+  volatile V keep = box(m);  // on the stack while the strings below allocate
+  (void)keep;
+  for (char** e = environ; *e; e++)
+    if (const char* eq = strchr(*e, '=')) mapPut(m, std::string_view(*e, eq - *e), str(eq + 1));
+  return box(m);
+}
+V n_futPath() {
+  char exe[4096];
+  u32 n = sizeof exe;
+  return _NSGetExecutablePath(exe, &n) ? NIL : str(exe);
+}
 V n_env(V name) {
   const char* v = getenv(strArg(name, "env", "the name").c_str());
   return v ? str(v) : NIL;
@@ -711,6 +725,7 @@ void sysInit() {
   curl_global_init(CURL_GLOBAL_DEFAULT);
   native<n_fetch>("fetch"), native<n_fetchAll>("fetchAll"), native<n_exec>("exec"), native<n_execAll>("execAll");
   native<n_readFile>("readFile"), native<n_writeFile>("writeFile"), native<n_env>("env");
+  native<n_environment>("environment"), native<n_futPath>("futPath");
   native<n_appendFile>("appendFile"), native<n_makeDir>("makeDir"), native<n_removeFile>("removeFile");
   native<n_fileInfo>("fileInfo"), native<n_realPath>("realPath"), native<n_cwd>("cwd");
   native<n_readLine>("readLine"), native<+[](V code) -> V { n_exit(code); }>("exit"), native<n_printErr>("printErr");

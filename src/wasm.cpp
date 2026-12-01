@@ -254,6 +254,8 @@ static V n_writeFile(V path, V text) {
   return NIL;
 }
 static V n_env(V name) { strViewArg(name, "env", "the name"); return NIL; }
+static V n_environment() { return box(make<Map>()); }  // (no environment here)
+static V n_futPath() { return NIL; }
 static V n_printErr(V v) {  // as sys.cpp's: to stderr (the host's console.error, or node's stderr)
   std::string t = is(v, K::Str) ? std::string(as<Str>(v)->sv()) : toStr(v);
   t.push_back('\n');
@@ -279,7 +281,7 @@ static V n_killProcess(V, V) { noProcesses("killProcess"); }
 static V n_waitSignal(V) { noProcesses("waitSignal"); }
 static V n_processId() { return box(1.0); }  // (the page's one program)
 void sysInit() {
-  native<n_fetch>("fetch"), native<n_fetchAll>("fetchAll"), native<n_env>("env");
+  native<n_fetch>("fetch"), native<n_fetchAll>("fetchAll"), native<n_env>("env"); native<n_environment>("environment"), native<n_futPath>("futPath");
   native<n_readFile>("readFile"), native<n_writeFile>("writeFile");
   native<n_printErr>("printErr"), native<n_readLine>("readLine"), native<n_cwd>("cwd"), native<n_exit>("exit");
   native<n_exec>("exec"), native<n_execAll>("execAll"), native<n_startProcess>("startProcess"), native<n_readOutput>("readOutput");

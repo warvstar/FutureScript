@@ -1,0 +1,71 @@
+// What tests/cli's tests share: fut run again (futPath()) on the programs beside them (programs/), each test's files
+// in a directory of its own, and the JSON lines fut's commands write.
+
+fn dirOf(p: str): str {
+  var i = len(p) - 1
+  while i > 0 && p[i] != "/" { i -= 1 }
+  return p.slice(0, i)
+}
+
+pub var HERE = dirOf(programPath())
+
+// programs/name, beside these tests
+pub fn program(name: str): str { return HERE + "/programs/" + name }
+
+// a directory of name's own, empty: /tmp/fut-cli-<pid>/name
+pub fn scratch(name: str): str {
+  var d = "/tmp/fut-cli-{processId()}/{name}"
+  removeTree(d)
+  makeDir(d)
+  return d
+}
+
+// d and all in it (nothing there: nothing done)
+pub fn removeTree(d: str) {
+  var info = fileInfo(d)
+  if info == nil { return }
+  if info.kind == "dir" {
+    for e in listDir(d) ?? [] { removeTree(d + "/" + e) }
+  }
+  removeFile(d)
+}
+
+// fut with args -> {code, out, err, timedOut}; o: {env: {NAME: value} added to this program's, input, cwd}
+pub fn fut(args: list, o?): map {
+  var cmd = {cmd: [futPath()] + args, timeout: 300}
+  if o != nil {
+    if o.env != nil {
+      var e = environment()
+      for k in o.env { e[k] = o.env[k] }
+      cmd.env = e
+    }
+    if o.input != nil { cmd.input = o.input }
+    if o.cwd != nil { cmd.cwd = o.cwd }
+  }
+  return exec(cmd)
+}
+
+// text's lines that are JSON objects, parsed
+pub fn jsonLines(text: str): list {
+  var out = []
+  for l in text.split("\n") { if l.slice(0, 1) == "\{" { out.push(parseJson(l)) } }
+  return out
+}
+
+// a file's JSON lines ([]: no file)
+pub fn records(path: str): list { return jsonLines(readFile(path) ?? "") }
+
+// the first of recs whose type is t ({}: none)
+pub fn first(recs: list, t: str): map {
+  for r in recs { if r.type == t { return r } }
+  return {}
+}
+
+// recs whose type is t
+pub fn all(recs: list, t: str): list {
+  var out = []
+  for r in recs { if r.type == t { out.push(r) } }
+  return out
+}
+
+pub fn exists(path: str): bool { return fileInfo(path) != nil }

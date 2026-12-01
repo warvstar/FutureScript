@@ -1,6 +1,6 @@
 // fut's profiling runs, in fut: the program run again under fut --profile, once per pass or per what-if, and the
 // runs' reports put together. fut --passes, --ablate, --causal, --evidence, --gpu-ablate and fut perf run this,
-// with FUT_EXE set to the fut binary; it starts that binary for each run, so it runs natively only.
+// starting fut again (futPath()) for each run, so it runs natively only.
 
 // buf's whole lines printed (to stderr: err), what's after the last kept for the next chunk
 fn flushLines(buf: str, err: bool): str {
@@ -303,9 +303,9 @@ pub fn gpuAblate(exe: str, out: str, modes: str, rest: list): map {
 // --lenient: runs ending in other states a warning, not status 1; --name: what its messages say they're from)
 fn main() {
   var a = args()
-  var exe = env("FUT_EXE")
+  var exe = futPath()
   if exe == nil || len(a) == 0 {
-    printErr("std/tools/runs.fut: fut --passes, --ablate, --causal, --evidence and --gpu-ablate run it (FUT_EXE: the fut binary)")
+    printErr("std/tools/runs.fut: fut --passes, --ablate, --causal, --evidence and --gpu-ablate run it, natively")
     exit(2)
   }
   var mode = a[0]

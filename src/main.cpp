@@ -739,7 +739,7 @@ static bool evidenceChild;            // --evidence-as: a run of std/tools/runs.
 static std::string ablateFile;        // --ablate-file: where the first of ablate()'s runs keeps f's results for the second
 static std::string causalSpeedups = "0,25,50,75,100";
 static std::string gpuAblateModes, gpuAblateAs;
-// std/tools/<name>.fut run with args (this binary, its output the command's; FUT_EXE: this binary): fut's tools written in fut
+// std/tools/<name>.fut run with args (this binary, its output the command's): fut's tools written in fut
 static int runTool(const char* name, const std::vector<std::string>& args) {
   std::string tool = stdRoot + "/tools/" + name + ".fut";
   struct stat st;
@@ -749,7 +749,6 @@ static int runTool(const char* name, const std::vector<std::string>& args) {
   if (_NSGetExecutablePath(exe, &n)) return fprintf(stderr, "fut %s: where is this binary?\n", name), 2;
   std::vector<std::string> a = {exe, tool};
   a.insert(a.end(), args.begin(), args.end());
-  setenv("FUT_EXE", exe, 1);  // (a tool that runs fut again: std/tools/runs.fut)
   std::vector<char*> av;
   for (auto& x : a) av.push_back(x.data());
   av.push_back(nullptr);
