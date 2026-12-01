@@ -185,9 +185,14 @@ Step 1, done (optimizing tier, arm64, x86_64 and wasm; `docs/optimizing-tier.md`
 - Fixed on the way: `k op= x` on a typed local skipped the check when x was a number (`var k: u32 ... k += 1` passed
   2^32). The wasm runtime lacked a WASI environ shim (`web/fut.js`), so `node web/run.mjs` failed to link.
 
-Step 1, left: the same checks in tier 1 (still a helper call each), d-register homes for typed number locals,
-typed fields keeping the cached store, `TYPECHK` of a class or buffer as a fact (`bufSite` from a declaration, wasm
-included), `for x in xs` over a typed buffer, the unchecked entry, typed bench kernels in `bench/run.py`.
+- Tier 1 checks u32 and i32 inline too (the helper only where that fails), and every whole-number type is a number
+  type there: a d-register home for such a local, a number parameter, a number result.
+- Typed fields keep the cached store: a u32 or i32 field's store checks whole and in range inline (bits 34 and 35 of
+  the cache's slot), in tier 1 and the optimizing tier, every arch (`tests/opt_fields.fut`). A loop storing a u32
+  field 216 -> 49 ms in tier 1, 17 ms optimized (an untyped field: 50 and 37).
+
+Step 1, left: `TYPECHK` of a class or buffer as a fact (`bufSite` from a declaration, wasm included), `for x in xs`
+over a typed buffer, the unchecked entry, typed bench kernels in `bench/run.py`.
 
 ## Migration
 

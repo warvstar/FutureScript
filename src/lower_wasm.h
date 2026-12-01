@@ -402,6 +402,14 @@ struct LowerWasm : Passes {
     addr(R0), mem(I64_LOAD, 3, 0), vmb(), mem(I64_LOAD, 3, io), op(I64_NE), brA(BR_IF, nest(), UNLIKELY);
     if (st) {
       vmb(), mem(I32_LOAD, 2, io + 12), i32c(1), op(I32_AND), isNumber(R0 + 2), op(I32_EQZ), op(I32_AND), brA(BR_IF, nest(), UNLIKELY);
+      {  // 4: a u32 (with 8: an i32) field, so the value must be whole and in range (gen_wasm.h)
+        auto bit = [&](int b) { vmb(), mem(I32_LOAD, 2, io + 12), i32c(b), op(I32_AND); };
+        auto f = [&] { get(R0 + 2), op(F64_REINTERPRET); };
+        bit(4), op(I32_EQZ), op(I32_EQZ), f(), op(F64_TRUNC), f(), op(F64_EQ);  // (the bit as 0 or 1)
+        f(), f64c(0xc1e0000000000000), f64c(0), bit(8), op(SELECT), op(F64_GE), op(I32_AND);
+        f(), f64c(0x41e0000000000000), f64c(0x41f0000000000000), bit(8), op(SELECT), op(F64_LT), op(I32_AND);
+        op(I32_EQZ), op(I32_AND), brA(BR_IF, nest(), UNLIKELY);
+      }
       vmb(), mem(I32_LOAD, 2, io + 12), i32c(2), op(I32_AND), open(IF, VOID, UNLIKELY), vmb(), get(R0), mem(I64_STORE, 3, vo(&vm->invObj)), close();
     }
     addr(R0), mem(I32_LOAD, 2, INST_SLOTS), vmb(), mem(I32_LOAD, 2, io + 8), i32c(3), op(I32_SHL), op(I32_ADD), set(T);

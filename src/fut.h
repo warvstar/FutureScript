@@ -1043,6 +1043,8 @@ constexpr u32 RET = 0xd65f03c0, B = 0x14000000, BL = 0x94000000, BRK = 0xd420000
 constexpr u32 bcond(u32 c) { return 0x54000000 | c; }
 constexpr u32 cbzw(u32 t) { return 0x34000000 | t; }
 constexpr u32 cbzx(u32 t) { return 0xb4000000 | t; }
+constexpr u32 cbnzx(u32 t) { return 0xb5000000 | t; }
+constexpr u32 tbzhi(u32 t, u32 bit) { return 0xb6000000 | (bit - 32) << 19 | t; }  // tbz t, #bit (32..63)
 constexpr u32 cmp(u32 n, u32 m) { return 0xeb00001f | m << 16 | n << 5; }
 constexpr u32 cmpw(u32 n, u32 m) { return 0x6b00001f | m << 16 | n << 5; }
 constexpr u32 cmpi(u32 n, u32 imm) { return 0xf100001f | imm << 10 | n << 5; }

@@ -805,6 +805,17 @@ struct Lower : Alloc, Asm<Lower> {
       bt(R11, 32);
       int any = jcc(AE);
       numTest(RDX), miss.push_back(jcc(E)), patchHere(any);
+      {  // bit 34: a u32's (bit 35: an i32's) whole and in range
+        bt(R11, 34);
+        int nw = jcc(AE);
+        movq(0, RDX), cvttsd2si(RCX, 0), xorpd(1, 1), cvtsi2sd(1, RCX), ucomisd(0, 1), miss.push_back(jcc(NE)), miss.push_back(jcc(P));
+        bt(R11, 35);
+        int isU = jcc(AE);
+        mov(RAX, RCX), shift(SHL, RAX, 32), shift(SAR, RAX, 32), alu(CMP, RAX, RCX), miss.push_back(jcc(NE));
+        int d = jmp();
+        patchHere(isU), mov(RAX, RCX), shift(SHR, RAX, 32), test(RAX, RAX), miss.push_back(jcc(NE));
+        patchHere(d), patchHere(nw);
+      }
       bt(R11, 33);  // a store from outside to a class with invariants (vm->invObj)
       int own = jcc(AE);
       st(mem(R15, EOFF + 32), RDI), patchHere(own);

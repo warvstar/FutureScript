@@ -465,6 +465,14 @@ struct Gen : CState {
     addr(0), mem(I64_LOAD, 3, 0), vmb(), mem(I64_LOAD, 3, ic), op(I64_NE), br(BR_IF, F->blocks, UNLIKELY);
     if (store) {  // the high half: 1, a `num` field; 2, a store from outside to a class with invariants (vm->invObj)
       vmb(), mem(I32_LOAD, 2, ic + 12), i32c(1), op(I32_AND), isNumber(2), op(I32_EQZ), op(I32_AND), br(BR_IF, F->blocks, UNLIKELY);
+      {  // 4: a u32 (with 8: an i32) field, so the value must be whole and in range
+        auto bit = [&](int b) { vmb(), mem(I32_LOAD, 2, ic + 12), i32c(b), op(I32_AND); };
+        auto f = [&] { get(R0 + 2), op(F64_REINTERPRET); };
+        bit(4), op(I32_EQZ), op(I32_EQZ), f(), op(F64_TRUNC), f(), op(F64_EQ);  // (the bit as 0 or 1)
+        f(), op(F64_CONST), f64(-2147483648.0), op(F64_CONST), f64(0.0), bit(8), op(SELECT), op(F64_GE), op(I32_AND);
+        f(), op(F64_CONST), f64(2147483648.0), op(F64_CONST), f64(4294967296.0), bit(8), op(SELECT), op(F64_LT), op(I32_AND);
+        op(I32_EQZ), op(I32_AND), br(BR_IF, F->blocks, UNLIKELY);
+      }
       vmb(), mem(I32_LOAD, 2, ic + 12), i32c(2), op(I32_AND), open(IF, VOID, UNLIKELY), vmb(), get(R0), mem(I64_STORE, 3, vo(&vm->invObj)), close();
     }
     addr(0), mem(I32_LOAD, 2, INST_SLOTS), vmb(), mem(I32_LOAD, 2, ic + 8), i32c(3), op(I32_SHL), op(I32_ADD), set(T);  // the slot (low half)

@@ -514,6 +514,15 @@ struct Gen : CState {
     E(ldr(11, ic, lo + 8)), E(ldr(10, 9, INST_SLOTS));
     if (set) {  // bit 32 of the slot: a `num` field (rt_setf), so the value must be a number
       E(tbz32(11, 4)), E(mvn(12, 2)), E(tstq(12)), miss.push_back(E(bcond(EQ)));
+      {  // bit 34: a u32's (bit 35: an i32's) whole and in range
+        int nw = E(tbzhi(11, 34));
+        E(fmovdx(16, 2)), E(fcvtzs(12, 16)), E(scvtf(17, 12)), E(fcmp(16, 17)), miss.push_back(E(bcond(NE)));
+        int isU = E(tbzhi(11, 35));
+        E(cmpsxtw(12, 12)), miss.push_back(E(bcond(NE)));
+        int d = E(B);
+        patch(isU), E(lsri(16, 12, 32)), miss.push_back(E(cbnzx(16)));
+        patch(d), patch(nw);
+      }
       E(tbz33(11, 2)), E(str(0, 28, EOFF + 32));  // bit 33: a store from outside to a class with invariants (vm->invObj)
       E(strregw(2, 10, 11)), E(mov(0, 2));
     }

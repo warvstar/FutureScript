@@ -613,6 +613,15 @@ struct Lower : Alloc {
     E(ldr(11, 17, lo + 8)), E(ldr(10, 9, INST_SLOTS));
     if (set) {
       E(tbz32(11, 4)), E(mvn(12, 2)), E(tstq(12)), miss.push_back(E(bcond(EQ)));
+      {  // bit 34: a u32's (bit 35: an i32's) whole and in range
+        int nw = E(tbzhi(11, 34));
+        E(fmovdx(16, 2)), E(fcvtzs(12, 16)), E(scvtf(17, 12)), E(fcmp(16, 17)), miss.push_back(E(bcond(NE)));
+        int isU = E(tbzhi(11, 35));
+        E(cmpsxtw(12, 12)), miss.push_back(E(bcond(NE)));
+        int d = E(B);
+        patchHere(isU), E(lsri(16, 12, 32)), miss.push_back(E(cbnzx(16)));
+        patchHere(d), patchHere(nw);
+      }
       E(tbz33(11, 2)), E(str(0, 28, EOFF + 32));
       E(strregw(2, 10, 11)), E(mov(0, 2));
     } else E(ldrreg(10, 10, 11)), E(addi(12, 27, 4)), E(cmp(10, 12)), miss.push_back(E(bcond(EQ))), E(mov(0, 10));

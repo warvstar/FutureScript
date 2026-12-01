@@ -159,6 +159,10 @@ What exists:
   (`C_ISNUM`, `C_WHOLE`, range compares), the helper's `TYPECHK` only on a cold way where that fails (it raises, or
   for a u64 past 2^63 passes). Past any check of a number type the value is a number (`NUMOF` flags 1), and a `num`
   check of a value already known a number goes (at the IR's build, and in `strengthen`). `tests/opt_typed.fut`.
+- **Typed fields keep the cached store.** The field cache's slot says what a store must be: bit 32 a number, bit 34
+  whole in 0..2^32, with bit 35 in -2^31..2^31 (a u32's, an i32's). Tier 1 checks that inline; the optimizing tier
+  guards it (`C_WHOLE`, range compares) before `SETSLOT`. Other typed fields still store through the runtime.
+  `tests/opt_fields.fut`.
 - **`for x in xs`** of a list: the next element inline (tier 1 asks a helper, `H_ITER`, which any collection
   answers). A value checked to be a list before in the function (an index, a push) is checked here too, failing to
   pass 2, so the check goes out of the loop and the loop calls nothing (its transaction check goes out too);

@@ -647,7 +647,14 @@ struct Gen : CState {
       auto fail = [&](ir::Ins b) { targets[seq - 1].push_back(fn.branch(b)); };
       int o = rd(0);
       int v = set ? rd(2) : -1;
-      if (set && std::any_of(cs.begin(), cs.end(), [](const IC& c) { return c.val >> 32 & 1; })) v = guardNum(v);  // a `num` field
+      if (set && std::any_of(cs.begin(), cs.end(), [](const IC& c) { return c.val >> 32 & 1; })) v = guardNum(v);  // a number field
+      if (set && std::any_of(cs.begin(), cs.end(), [](const IC& c) { return c.val >> 34 & 1; })) {  // a u32's or i32's: whole, in range
+        bool i32 = false, u32 = false;  // (a site of both: what both take)
+        for (const IC& c : cs) if (c.val >> 34 & 1) (c.val >> 35 & 1 ? i32 : u32) = true;
+        fail({.sub = ir::C_WHOLE, .a = v});
+        fail({.sub = ir::C_CMP, .flags = 3, .a = v, .b = fn.konst(box(u32 ? 0.0 : -2147483648.0)), .k = O_GE});
+        fail({.sub = ir::C_CMP, .flags = 3, .a = v, .b = fn.konst(box(i32 ? 2147483648.0 : 4294967296.0)), .k = O_LT});
+      }
       if (set) fail({.sub = ir::C_NOTXN}), specStores = true;
       // the ways: one a slot, and whether the slots are inline (no INST_OUT in the header: SLOTS loads nothing)
       auto wayOf = [](const IC& c) { return (uint64_t)(uint32_t)c.val | (c.key >> 8 & INST_OUT ? 1ull << 32 : 0); };
