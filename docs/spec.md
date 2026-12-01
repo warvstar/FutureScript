@@ -80,7 +80,8 @@ profileRecord(map)       adds a record (a line of JSON, its own "type") to fut -
 profileSite() -> str|nil where the code calling this file was called from ("file:line"), when profiling natively
 fiber(fn(x) { ... })     f.resume()  f.send(v)  f.done()
 channel(n)  cores()      see Isolates
-run(path)  run({source, args, timeout})   fut in a child process -> {code, out, err, timedOut}
+run(path)  run({source, args, programArgs, env, cwd, input, timeout})   fut in a child process -> {code, out, err, timedOut}
+                         args: fut's ("test", "--json"...); programArgs: the program's; env: names set in this one's
 isa(v, C)                is v an instance of class C or a subclass of it (by name: one made before a reload counts)
 typeOf(v)                "nil" "bool" "number" "string" "list" "map" "function" "class" "instance" "js value" ...
 arity(f) -> [least, most]   how many arguments f takes (optional parameters: a range; ...rest: most is nil)
@@ -121,7 +122,7 @@ httpClose(port)          stop listening (the port is free on return); its connec
 watchFiles(dir) -> w     fileChanges(w) -> [path, ...] | nil   the files changed under dir since (waits; nil once
                          unwatchFiles(w)); paths as dir + "/..."
 spawn fetch(req)  (also fetchAll, exec, execAll, sleep, readLine, readOutput, waitProcess, waitSignal, httpAccept, fileChanges) -> a task: the call on a thread of its own (see Isolates)
-                         time/json/parseJson/fetch/fetchAll/args/listDir also in wasm; the other host builtins are native only
+                         time/json/parseJson/fetch/fetchAll/args/listDir/readFile/writeFile/removeFile also in wasm; the other host builtins are native only
 l.push(v) -> l   l.pop() -> v   l.len()   l.slice(a, b)   l.join(sep) -> str
 m.has(k)   m.remove(k) -> v   m.keys()   m.values()   m.len()
 s.len()    s.has(sub)   s[i] -> 1-char str   s.find(sub) -> i | -1   s.slice(a, b)   s.split(sep)   s.trim()

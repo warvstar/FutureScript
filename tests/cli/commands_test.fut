@@ -81,11 +81,12 @@ test "fut bundle: an app that runs from a patch on the libraries in it, the orig
   cli.removeTree(d)
 }
 
-// until f has text (30 s at most)
+// until f is there and has text (30 s at most)
 fn waitFor(f: str, text: str, log: list): bool {
   var end = clock() + 30
   while clock() < end {
-    if (readFile(f) ?? "").has(text) { return true }
+    var now = readFile(f)
+    if now != nil && now.has(text) { return true }
     sleep(0.02)
   }
   log.push("no {json(text)} in {f}: {readFile(f) ?? "(none)"}")

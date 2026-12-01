@@ -701,11 +701,12 @@ struct LineJob : BgJob {
 BgJob* lineJob() { return new LineJob; }
 }  // namespace
 
-bool runProcess(const std::vector<std::string>& args, const std::string& file, const std::string* source, double timeout, ProcResult& r) {
+bool runProcess(const RunSpec& q, ProcResult& r) {
   char exe[4096];
   u32 n = sizeof exe;
   if (_NSGetExecutablePath(exe, &n)) return false;
-  std::string path = file, tmp;
+  std::string path = q.file, tmp;
+  const std::string* source = q.hasSource ? &q.source : nullptr;
   if (source) {
     char t[] = "/tmp/fut-run-XXXXXX.fut";
     int fd = mkstemps(t, 4);
@@ -715,9 +716,20 @@ bool runProcess(const std::vector<std::string>& args, const std::string& file, c
     if (!ok) return unlink(t), false;
   }
   Cmd cmd;
-  cmd.argv = {exe}, cmd.timeout = timeout;
-  cmd.argv.insert(cmd.argv.end(), args.begin(), args.end());
+  cmd.argv = {exe}, cmd.timeout = q.timeout, cmd.cwd = q.cwd, cmd.input = q.input, cmd.hasInput = q.hasInput;
+  cmd.argv.insert(cmd.argv.end(), q.args.begin(), q.args.end());
   cmd.argv.push_back(path);
+  cmd.argv.insert(cmd.argv.end(), q.programArgs.begin(), q.programArgs.end());
+  if (!q.env.empty()) {  // this program's environment, with q.env's names set
+    cmd.hasEnv = true;
+    for (char** e = environ; *e; e++) {
+      std::string_view kv = *e;
+      bool replaced = false;
+      for (auto& [k, v] : q.env) replaced = replaced || (kv.size() > k.size() && kv.substr(0, k.size()) == k && kv[k.size()] == '=');
+      if (!replaced) cmd.env.push_back(std::string(kv));
+    }
+    for (auto& [k, v] : q.env) cmd.env.push_back(k + "=" + v);
+  }
   bool ok = spawnOne(cmd, r, false);
   if (!tmp.empty()) unlink(tmp.c_str());
   return ok;

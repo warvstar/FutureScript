@@ -19,7 +19,8 @@
 //   fetch(url, init): the platform's fetch, for fut's fetch() and fetchAll() (default: globalThis.fetch)
 //           read(path): file bytes or null      write(fd, bytes): stdout (1) / stderr (2)
 //   verbose: bool                     getenv(name): string or undefined   window(w, h): bool, present(rgba, w, h): Promise
-//   run(args, file, source, timeout): {code, out, err, timedOut}, or a Promise of it -- fut in a child process (run()), if possible
+//   run(args, file, source, timeout, extras): {code, out, err, timedOut}, or a Promise of it -- fut in a child process (run()), if
+//                     possible; extras {programArgs, env, cwd, input} (or null) only where run.extras is true
 //   save(path, text): bool -- write a file (text null: remove it), for `fut api`
 //   importModule(path, stamp): Promise of a JS module's namespace (stamp: change it to load the file again)
 //   stamp(path): anything that changes when the file does (a modification time), for reloading modules
@@ -975,9 +976,11 @@ export async function createFut(opts) {
     sleep: S((s) => (flush(), new Promise((r) => setTimeout(r, Math.max(0, s * 1000))))),
     poll: S(() => (ffiDepth ? void (pollLater = true) : hostPoll())),  // not inside a callback: after the extern call
     hot: (t, m) => opts.hot?.(t >>> 0, m),  // a hot function a server compiled: its tier 2 is the server's to compile
-    run: S(async (argsP, srcP, timeout) => {  // run(): fut in a child process, if the host can (opts.run)
-      const args = cstr(argsP).split("\n"), file = args.pop();
-      const r = await opts.run?.(args, file, srcP ? cstr(srcP) : null, timeout);
+    run: S(async (argsP, srcP, timeout, xP) => {  // run(): fut in a child process, if the host can (opts.run)
+      const args = cstr(argsP).split("\n"), file = args.pop(), x = xP ? JSON.parse(cstr(xP)) : null;
+      const r = x && !opts.run?.extras  // (programArgs, env, cwd, input: a host that starts processes)
+        ? { code: 1, out: "", err: "fut: run(): programArgs, env, cwd and input need a host that starts processes (Node, or the native build)\n", timedOut: false }
+        : await opts.run?.(args, file, srcP ? cstr(srcP) : null, timeout, x);
       if (!r) return -1;
       const out = enc.encode(r.out), err = enc.encode(r.err), head = enc.encode(`${r.code} ${r.timedOut ? 1 : 0} ${out.length}\n`);
       held = new Uint8Array(head.length + out.length + err.length);

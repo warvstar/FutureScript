@@ -594,15 +594,16 @@ static V captureBegin() { captures.push_back(new Capture{outSink, {}}), outSink 
 static V captureEnd() { return box(newStr(popCapture())); }
 static V captureAbort(V e) { popCapture(), throwValue(e, RA()); }  // the block threw: stop capturing, rethrow
 
-// run(file) or run({file, source, args, timeout}): run fut as a child process; {code, out, err, timedOut}.
-// A relative file is found next to the program being run; source is written to a temporary file. The timeout is
+// run(file) or run({file, source, args, programArgs, env, cwd, input, timeout}): run fut as a child process; {code,
+// out, err, timedOut}. args are fut's (before the file: "test", "--json", ...), programArgs the program's (args());
+// env's names are set in this program's environment; input is its stdin. A relative file is found next to the
+// program being run; source is written to a temporary file. The timeout is
 // there to catch a hang, so under FUT_UNTIMED (build.py tsan: the sanitizer and N isolates per core, each child too)
 // it's 10 times longer: a child that takes 12 s there isn't hung.
 static V n_run(V o) {
-  std::string file, src;
-  bool hasSrc = false;
-  std::vector<std::string> args;
-  double timeout = 10;
+  RunSpec q;
+  std::string& file = q.file;
+  double& timeout = q.timeout;
   auto strOf = [](V v, const char* what) {
     if (!is(v, K::Str)) ERR("@argument run(): %s must be a string, got %s", what, typeName(v));
     return std::string(as<Str>(v)->sv());
@@ -612,19 +613,23 @@ static V n_run(V o) {
     for (auto& [k, v] : as<Map>(o)->e) {
       std::string key = strOf(k, "an option name");
       if (key == "file") file = strOf(v, "file");
-      else if (key == "source") src = strOf(v, "source"), hasSrc = true;
+      else if (key == "source") q.source = strOf(v, "source"), q.hasSource = true;
+      else if (key == "cwd") q.cwd = strOf(v, "cwd");
+      else if (key == "input") q.input = strOf(v, "input"), q.hasInput = true;
+      else if (key == "programArgs" && is(v, K::List)) for (V a : as<List>(v)->v()) q.programArgs.push_back(strOf(a, "each of programArgs"));
+      else if (key == "env" && is(v, K::Map)) for (auto& [n, x] : as<Map>(v)->e) q.env.push_back({strOf(n, "an env name"), strOf(x, "an env value")});
       else if (key == "timeout") timeout = isNum(v) && num(v) > 0 ? num(v) : (ERR("@argument run(): timeout must be a positive number"), 0.0);
-      else if (key == "args" && is(v, K::List)) for (V a : as<List>(v)->v()) args.push_back(strOf(a, "each of args"));
-      else ERR("@argument run(): unknown option '%s' (file, source, args, timeout)", key.c_str());
+      else if (key == "args" && is(v, K::List)) for (V a : as<List>(v)->v()) q.args.push_back(strOf(a, "each of args"));
+      else ERR("@argument run(): unknown option '%s' (file, source, args, programArgs, env, cwd, input, timeout)", key.c_str());
     }
-  } else ERR("@argument run() expects a file name or {file, source, args, timeout}, got %s", typeName(o));
-  if (hasSrc == !file.empty()) ERR("@argument run(): give exactly one of file and source");
+  } else ERR("@argument run() expects a file name or {file, source, args, programArgs, env, cwd, input, timeout}, got %s", typeName(o));
+  if (q.hasSource == !file.empty()) ERR("@argument run(): give exactly one of file and source");
   if (!file.empty() && file[0] != '/') file = canonicalPath(mainFile.substr(0, mainFile.rfind('/') + 1) + file);
   ProcResult r;
 #if !__wasm__
   if (getenv("FUT_UNTIMED")) timeout *= 10;
 #endif
-  if (!runProcess(args, file, hasSrc ? &src : nullptr, timeout, r)) ERR("@host run(): could not start fut");
+  if (!runProcess(q, r)) ERR("@host run(): could not start fut");
   Map* m = make<Map>();
   volatile V keep = box(m);  // on the stack while the strings below allocate
   (void)keep;

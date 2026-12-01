@@ -251,8 +251,9 @@ def test(exe, only=()):
     def spec(t, where="specs", exe=exe):  # specs written with test blocks (and the standard library's tests)
         if t.name in GPU_SPECS and not (ROOT / "build" / "libfutgpu.dylib").exists():
             return f"{where}/{t.name} (skipped: python3 build.py gpu builds std/gpu's library)", True, ""
-        slow = where == "cli"  # (tests/cli: each test runs fut again, several times)
-        r = run_job([*runner(exe), "test", *(["--timeout", "300", "--jobs", "4"] if slow else []), str(t)], timeout=600 if slow else 60)
+        slow = where in ("cli", "commands")  # (tests/cli and tests/commands: each test runs fut again, several times)
+        jobs = ["--jobs", "4"] if where == "cli" else []
+        r = run_job([*runner(exe), "test", *(["--timeout", "300", *jobs] if slow else []), str(t)], timeout=600 if slow else 60)
         last = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "no output"
         return f"{where}/{t.name} ({last})", r.returncode == 0, (r.stdout + r.stderr).strip().replace("\n", "\n  ")
 
@@ -277,7 +278,8 @@ def test(exe, only=()):
             + [("cli/" + t.name, lambda t=t: spec(t, "cli")) for t in sorted((ROOT / "tests" / "cli").glob("*_test.fut")) if exe.suffix != ".wasm"]  # fut's commands, in fut (natively: they run fut again)
             + [("examples/" + t.name, lambda t=t: spec(t, "examples")) for t in sorted((ROOT / "examples").glob("*.fut"))
                if 'test "' in t.read_text() and not (exe.suffix == ".wasm" and t.name in NATIVE_SPECS)]  # examples with test blocks
-            + [(n, lambda n=n, f=f: check(n, f)) for n, f in RUNNER_TESTS if exe.suffix != ".wasm" or f not in (runner_lsp, runner_refs, runner_files, runner_procs)]
+            + [("commands/" + t.name, lambda t=t: spec(t, "commands")) for t in sorted((ROOT / "tests" / "commands").glob("*_test.fut"))]  # fut's commands through run(): native and wasm
+            + [(n, lambda n=n, f=f: check(n, f)) for n, f in RUNNER_TESTS if exe.suffix != ".wasm" or f is not runner_lsp]
             + (isolateJobs(exe, 4) if exe == OUT else [])
             + [("patch: " + t.name, lambda t=t: patched(t)) for t in sorted((ROOT / "tests").glob("*.fut"))
                if exe.suffix != ".wasm" and not t.with_suffix(".stderr").exists() and "// error:" not in t.read_text()]
@@ -637,299 +639,11 @@ HOT_TESTS = [("new collection fields on existing instances", hot_collection_noti
              ("isolates: each reloads, all commit or all roll back", hot_isolates)]
 
 
-def runner_json(exe):
-    """`fut test --json` on tests/fixtures/runner.fut: each test's status, the failure details, captured output."""
-    r = subprocess.run([*runner(exe), "test", "--json", str(ROOT / "tests" / "fixtures" / "runner.fut")], capture_output=True, text=True, timeout=60)
-    recs = [json.loads(l) for l in r.stdout.splitlines() if l.startswith("{")]
-    tests = {t["name"]: t for t in recs if t["type"] == "test"}
-    status = {n: t["status"] for n, t in tests.items()}
-    want = {"passes": "pass", "fails": "fail", "throws": "pass", "nothing thrown": "fail", "pending": "pending", "errors": "error",
-            "deep": "fail", "caught failure still fails": "fail", "module": "pass"}
-    f, d = tests.get("fails", {}), tests.get("deep", {})
-    ok = (status == want and r.returncode == 1 and "main does not run" not in r.stdout
-          and f.get("output") == "built\n" and f["expect"]["line"] == 15 and f["expect"]["left"] == {"expr": "c.total()", "value": "6"}
-          and tests["nothing thrown"]["expect"]["reason"] == "nothing was thrown"
-          and tests["pending"]["reason"].startswith("undefined name 'discount'")
-          and tests["errors"]["message"] == "number has no field 'b'"
-          and d["expect"]["diff"] == {"at": ".items[0].qty", "what": "3 vs 4"}
-          and recs[-1] == {**recs[-1], "type": "summary", "passed": 3, "failed": 4, "errors": 1, "pending": 1})
-    return ok, f"rc={r.returncode} statuses: {status}\n  stdout: {r.stdout[-1500:]!r}\n  stderr: {r.stderr[-500:]!r}"
-
-
-def runner_text(exe):
-    """`fut test` (text) with a filter; a compile error; tests first: all pending, then all passing; todo() bodies."""
-    d = ROOT / "build" / "spec"
-    d.mkdir(parents=True, exist_ok=True)
-    spec = 'test "doubles" { expect double(2) == 4 }\ntest "halves" { expect half(4) == 2 }\n'
-    (d / "s.fut").write_text(spec)
-    run = lambda *a: subprocess.run([*runner(exe), "test", *a], capture_output=True, text=True, timeout=60)
-    a = run(str(d / "s.fut"))
-    (d / "s.fut").write_text("fn double(n) { return n * 2 }\nfn half(n) { return n / 2 }\n" + spec)
-    b, c = run(str(d / "s.fut")), run("--filter", "dou", str(d / "s.fut"))
-    (d / "s.fut").write_text('test "x" { expect 1 == }\n')
-    e = run("--json", str(d / "s.fut"))
-    err = json.loads(e.stdout.splitlines()[0]) if e.stdout.startswith("{") else {}
-    ok = (a.returncode == 1 and sum(l.startswith("pending ") for l in a.stdout.splitlines()) == 2 and "2 tests: 0 passed, 2 pending" in a.stdout
-          and b.returncode == 0 and b.stdout.startswith("ok      doubles\nok      halves\n2 tests: 2 passed")
-          and c.stdout.startswith("ok      doubles\n1 test: 1 passed")
-          and e.returncode == 2 and err.get("type") == "compile_error" and err.get("line") == 1 and err.get("message") == "unexpected '}'")
-    # a function whose body is todo() is pending: its signature and contract are written, its code isn't yet
-    (d / "s.fut").write_text('class Box {\n  fn open()\n    requires true\n  {\n    todo()\n  }\n}\nfn triple(n)\n  ensures result == n * 3\n{ todo() }\n'
-                             'test "t" { expect throws { triple(1) } == "triple() is not implemented yet" }\n')
-    p = run(str(d / "s.fut"))
-    ok = ok and p.returncode == 1 and p.stdout.startswith(
-        "ok      t\npending Box.open() (s.fut:2): Box.open() is not implemented yet\npending triple() (s.fut:8): triple() is not implemented yet\n")
-    # A feature and its tests can have the same filename.
-    (d / "tests").mkdir(exist_ok=True)
-    (d / "tests" / "s.fut").write_text('test "nested" { expect false }\n')
-    (d / "s.fut").write_text('import "./tests/s.fut" as specs\n')
-    nested = run(str(d / "s.fut"))
-    ok = ok and nested.returncode == 1 and "(tests/s.fut:1)\n  tests/s.fut:1: expect false" in nested.stdout
-    return ok, f"pending run: {a.stdout!r}\n  passing run: {b.stdout!r}\n  filtered: {c.stdout!r}\n  compile error: {e.stdout!r}\n  specs: {p.stdout!r}\n  nested: {nested.stdout!r}"
-
-
-def runner_api(exe):
-    """Interfaces: `fut test` fails until `fut api` writes the .api file, then again when a pub signature changes
-    (text and JSON, with the declarations removed and added); private edits and comments elsewhere don't count."""
-    d = ROOT / "build" / "api"
-    shutil.rmtree(d, ignore_errors=True), d.mkdir(parents=True)
-    lib = "// Squares a number.\npub fn sq(x) { return x * x }\nfn helper() { return 1 }\npub class P {\n  var x = 0\n  fn init(x) { self.x = x }\n}\n"
-    (d / "lib.fut").write_text(lib)
-    (d / "main.fut").write_text('import "lib.fut"\ntest "sq" { expect sq(3) == 9 }\n')
-    run = lambda *a: subprocess.run([*runner(exe), *a], capture_output=True, text=True, timeout=60)
-    main = str(d / "main.fut")
-    a = run("test", main)
-    w = run("api", main)
-    api = (d / "lib.api").read_text() if (d / "lib.api").exists() else ""
-    b = run("test", main)
-    (d / "lib.fut").write_text(lib.replace("fn helper()", "fn helper(y)"))  # private: not part of the interface
-    c = run("test", main)
-    (d / "lib.fut").write_text(lib.replace("pub fn sq(x) { return x * x }", "pub fn sq(x, y) { return x * y }"))
-    (d / "main.fut").write_text('import "lib.fut"\ntest "sq" { expect sq(3, 3) == 9 }\n')
-    e, j, k = run("test", main), run("test", "--json", main), run("api", "--check", main)
-    rec = next((json.loads(l) for l in j.stdout.splitlines() if '"type":"api"' in l), {})
-    ok = (a.returncode == 1 and "API     lib.fut: has pub declarations but no lib.api yet" in a.stdout
-          and w.returncode == 0 and "wrote lib.api" in w.stdout
-          and "// Squares a number.\npub fn sq(x)\n" in api and "pub class P {\n  var x = 0\n  fn init(x)\n}" in api and "helper" not in api
-          and b.returncode == 0 and "API" not in b.stdout and c.returncode == 0
-          and e.returncode == 1 and "its public interface changed" in e.stdout and "  - fn sq(x)\n  + fn sq(x, y)\n" in e.stdout
-          and rec.get("status") == "changed" and rec.get("removed") == ["fn sq(x)"] and rec.get("added") == ["fn sq(x, y)"]
-          and k.returncode == 1 and "- fn sq(x)" in k.stdout)
-    (d / "lib.fut").write_text(lib.replace("pub fn sq(x)", "pub fn sq(x: num): num"))  # a type is part of the interface
-    (d / "main.fut").write_text('import "lib.fut"\ntest "sq" { expect sq(3) == 9 }\n')
-    t = run("test", main)
-    ok = ok and t.returncode == 1 and "  - fn sq(x)\n  + fn sq(x: num): num\n" in t.stdout
-    run("api", main)  # so are effects: adding io to a pub function changes its interface
-    (d / "lib.fut").write_text(lib.replace("pub fn sq(x)", "pub fn sq(x: num): num ! io"))
-    fx = run("test", main)
-    ok = ok and fx.returncode == 1 and "  - fn sq(x: num): num\n  + fn sq(x: num): num ! io\n" in fx.stdout
-    t = fx
-    enum = lib + "pub enum Op {\n  Add(x: num)\n  Neg\n}\n"  # an enum lists its variants; a new one is a change
-    (d / "lib.fut").write_text(enum), run("api", main)
-    api = (d / "lib.api").read_text()
-    (d / "lib.fut").write_text(enum.replace("  Neg\n", "  Neg\n  Mul(x, y)\n"))
-    en = run("test", main)
-    ok = ok and "pub enum Op {\n  Add(x: num)\n  Neg\n}" in api and en.returncode == 1 and "  + Op variant Mul(x, y)\n" in en.stdout
-    t = en
-    return ok, f"missing: {a.stdout!r}\n  api: {w.stdout!r} -> {api!r}\n  after: {b.stdout!r}\n  private edit: {c.stdout!r}\n  changed: {e.stdout!r}\n  json: {j.stdout!r}\n  check: {k.stdout!r}\n  typed: {t.stdout!r}"
-
-
 def tree(d, files):  # write files {relative path: text} under d, afresh
     shutil.rmtree(d, ignore_errors=True)
     for name, text in files.items():
         (d / name).parent.mkdir(parents=True, exist_ok=True)
         (d / name).write_text(text)
-
-
-PKG_TREE = {
-    "app/fut.pkg": "name app\ndep geom ../geom\n",
-    "app/main.fut": 'import "geom"\nimport "geom" as g\nvar v = geom.Vec(3, 4)\nprint(v.len())\nprint(g.area(2))\nprint(geom.unit().x)\n',
-    "geom/fut.pkg": "// shapes\nname geom\nversion 0.3.0\n",
-    "geom/geom.fut": 'pub import "./vec.fut"\nimport "./util.fut"\npub fn area(r) { return sq(r) * 3 }\nfn hidden() { return 1 }\n',
-    "geom/vec.fut": "pub class Vec {\n  fn init(x, y) { self.x = x self.y = y }\n  fn len() { return sqrt(self.x * self.x + self.y * self.y) }\n}\npub fn unit() { return Vec(1, 0) }\n",
-    "geom/util.fut": "pub fn sq(x) { return x * x }\n",
-}
-
-
-def runner_packages(exe):
-    """Packages: imports by name, the root file's surface (with re-exports), what a dependency can't see, the
-    boundary and cycle errors, and one .api per package whose breaking changes (contracts too) need a version bump."""
-    d = ROOT / "build" / "pkg"
-    tree(d, PKG_TREE)
-    run = lambda *a: subprocess.run([*runner(exe), *a], capture_output=True, text=True, timeout=60)
-    main, e = str(d / "app" / "main.fut"), d / "app" / "e.fut"
-    def err(src, *setup):
-        for f, t in setup:
-            (d / f).write_text(t)
-        e.write_text(src)
-        return run(str(e)).stderr
-    r = run(main)
-    errs = [err('import "geom"\nprint(geom.sq(2))\n'), err('import "geom"\nprint(geom.hidden())\n'),
-            err('import "../geom/util.fut"\n'), err('import "nope"\n'),
-            err('import "geom"\nvar secret = 1\nprint(geom.area(1))\n', ("geom/util.fut", PKG_TREE["geom/util.fut"] + "pub fn peek() { return secret }\n")),
-            err('import "geom"\n', ("geom/util.fut", PKG_TREE["geom/util.fut"]), ("geom/fut.pkg", PKG_TREE["geom/fut.pkg"] + "dep app ../app\n"),
-                ("geom/vec.fut", 'import "app"\n' + PKG_TREE["geom/vec.fut"]))]
-    tree(d, PKG_TREE)
-    loose = d / "loose.fut"
-    loose.write_text('import "geom"\n')
-    errs.append(run(str(loose)).stderr)
-    want = ["is pub inside package geom but not part of its interface: only what geom.fut makes pub (or re-exports with pub import) is [not-in-interface]", "package geom has no 'hidden' in its interface",
-            "is in package geom: import it by name", "package app does not list 'nope'", "not the program's",
-            "packages can't depend on each other in a cycle: app -> geom -> app", "is in no package"]
-    a = run("api", main)
-    api = (d / "geom" / "geom.api").read_text() if (d / "geom" / "geom.api").exists() else ""
-    t = run("test", main)
-    (d / "geom" / "vec.fut").write_text(PKG_TREE["geom/vec.fut"].replace("pub fn unit", "fn unit"))
-    (d / "app" / "main.fut").write_text(PKG_TREE["app/main.fut"].replace("print(geom.unit().x)\n", ""))
-    b, held = run("test", main), run("api", main)
-    (d / "geom" / "fut.pkg").write_text(PKG_TREE["geom/fut.pkg"].replace("0.3.0", "0.4.0"))
-    w = run("api", main)
-    # contracts are part of the interface: adding an ensures is compatible, adding a requires is breaking
-    geom = (d / "geom" / "geom.fut").read_text()
-    (d / "geom" / "geom.fut").write_text(geom.replace("pub fn area(r) {", "pub fn area(r)\n  ensures result >= 0\n{"))
-    ens = run("api", main)
-    ensApi = (d / "geom" / "geom.api").read_text()
-    (d / "geom" / "geom.fut").write_text(geom.replace("pub fn area(r) {", "pub fn area(r)\n  requires r >= 0\n  ensures result >= 0\n{"))
-    req = run("test", main)
-    # a function gaining optional parameters at its end takes every call it did: compatible
-    (d / "geom" / "geom.fut").write_text(geom.replace("pub fn area(r) {", "pub fn area(r, scale?)\n  ensures result >= 0\n{"))
-    wide = run("api", main)
-    ok = (r.stdout.splitlines() == ["5", "12", "1"] and all(x in y for x, y in zip(want, errs))
-          and a.returncode == 0 and "package geom 0.3.0" in api and "pub fn unit()" in api and "pub class Vec {" in api
-          and "sq" not in api and "hidden" not in api and not (d / "app" / "main.api").exists() and t.returncode == 0
-          and b.returncode == 1 and "set 'version 0.4.0'" in b.stdout and held.returncode == 1 and "not writing" in held.stdout
-          and w.returncode == 0 and "package geom 0.4.0" in (d / "geom" / "geom.api").read_text()
-          and ens.returncode == 0 and "+ area() ensures result >= 0" in ens.stdout and "pub fn area(r)\n  ensures result >= 0\n" in ensApi
-          and req.returncode == 1 and "strengthened a contract" in req.stdout and "set 'version 0.5.0'" in req.stdout
-          and "  + area() requires r >= 0" in req.stdout
-          and wide.returncode == 0 and "pub fn area(r, scale?)" in (d / "geom" / "geom.api").read_text())
-    return ok, (f"run: {r.stdout!r} {r.stderr!r}\n  errors: {errs!r}\n  api: {a.stdout!r} {api!r}\n  breaking: {b.stdout!r} {held.stdout!r}\n  bumped: {w.stdout!r}"
-                f"\n  ensures added: {ens.stdout!r} {ensApi!r}\n  requires added: {req.stdout!r}\n  optional added: {wide.stdout!r}")
-
-
-def runner_map(exe):
-    """fut map: packages, files and declarations with line ranges (contracts take no room); --pub (the interface), --json, a filter."""
-    d = ROOT / "build" / "map"
-    tree(d, PKG_TREE)
-    run = lambda *a: subprocess.run([*runner(exe), "map", *a], capture_output=True, text=True, timeout=60)
-    main = str(d / "app" / "main.fut")
-    t, p, j, f, none = run(main), run("--pub", main), run("--json", main), run(main, "geom"), run(main, "nothing")
-    recs = [json.loads(l) for l in j.stdout.splitlines() if l.startswith("{")]
-    area = next((r for r in recs if r.get("name") == "area"), {})
-    (d / "geom" / "geom.fut").write_text(PKG_TREE["geom/geom.fut"].replace("pub fn area(r) {", "pub fn area(r)\n  requires r >= 0\n{"))
-    (d / "geom" / "vec.fut").write_text(PKG_TREE["geom/vec.fut"].replace("pub class Vec {\n", "pub class Vec {\n  invariant self.x != nil\n"))
-    marked = run(main, "geom").stdout  # contracts take no room: the map shows declarations only
-    recs2 = [json.loads(l) for l in run("--json", main).stdout.splitlines() if l.startswith("{")]
-    tree(d, PKG_TREE)
-    ln = next((r for r in recs if r.get("name") == "len"), {})
-    hashes = lambda rs: {r["name"]: r.get("hash") for r in rs if "hash" in r}
-    h1, h2 = hashes(recs), hashes(recs2)  # a declaration's hash changes with its text, not with where it is
-    deeps = lambda rs: {r["name"]: r.get("deep") for r in rs if "deep" in r}
-    d1, d2 = deeps(recs), deeps(recs2)  # and its deep hash with its text or what it calls
-    ok = (t.returncode == 0 and "pkg app 0.0.0  // fut.pkg" in t.stdout and "pkg geom 0.3.0  // ../geom/fut.pkg" in t.stdout
-          and "  geom.fut  // root" in t.stdout and "    fn hidden()" in t.stdout and "      fn len()" in t.stdout
-          and "pub class Vec  // 1-4" in t.stdout.replace("   ", " ").replace("  //", "  //")
-          and "hidden" not in p.stdout and "util.fut" not in p.stdout and "pub fn area(r)" in p.stdout
-          and area.get("package") == "geom" and area.get("line") == 3 and area.get("pub") is True
-          and ln.get("in") == "Vec" and ln.get("line") == 3 and ln.get("end") == 3
-          and "pkg app" not in f.stdout and "pkg geom" in f.stdout and none.returncode == 1
-          and re.search(r"pub fn area\(r\) +// 3-5\n", marked) and "does" not in t.stdout + j.stdout and re.search(r"pub class Vec +// 1-5\n", marked) and "invariant" not in marked
-          and len(h1.get("area") or "") == 12 and h1["area"] != h2.get("area") and h1.get("len") == h2.get("len") and h1.get("hidden") == h2.get("hidden")
-          and len(d1.get("area") or "") == 12 and d1["area"] != d2.get("area") and d1.get("hidden") == d2.get("hidden"))
-    return ok, f"deep: {d1!r} {d2!r}\n  text: {t.stdout!r}\n  pub: {p.stdout!r}\n  json: {j.stdout[:400]!r}\n  filtered: {f.stdout!r}\n  contracts marked: {marked!r}"
-
-
-def runner_map_budget(exe):
-    """fut map within a token budget (--budget; 2.3 characters a token, a run of spaces as one): all of it if it fits, else top-level declarations (members
-    counted), else files, else packages, with a note saying so; and names to show: several, exact ones first (saying which
-    names they hid), else every name a term is part of, else a name with its letters in order; globs; a note for a term that matches nothing.
-    A program that doesn't compile is mapped from its source (the files its imports reach), with a note saying so."""
-    d = ROOT / "build" / "mapbudget"
-    tree(d, {**PKG_TREE, "solo.fut": "fn draw() { }\nfn drawAll() { }\nclass Pen {\n  var ink = 0\n  fn draw() { }\n}\n"})
-    run = lambda *a: subprocess.run([*runner(exe), "map", *a], capture_output=True, text=True, timeout=60)
-    main = str(d / "app" / "main.fut")
-    tokens = lambda out: (len(re.sub(" +", " ", out)) * 10 + 22) // 23  # as fut map counts them
-    body = lambda out: "".join(l for l in out.splitlines(True) if not l.startswith("// the whole map") and not l.startswith("// For more"))
-    full, nolimit = run(main), run("--budget", "0", main)
-    top = run("--budget", str(tokens(full.stdout) - 1), main)
-    files = run("--budget", str(tokens(body(top.stdout)) - 1), main)
-    pkgs, tiny = run("--budget", str(tokens(body(files.stdout)) - 1), main), run("--budget", "1", main)
-    two, member, part = run(main, "len", "hidden"), run(main, "Vec.len"), run(main, "uni")
-    letters, glob, some = run(main, "hddn"), run(main, "*it"), run(main, "len", "zzz")
-    exact, js = run(str(d / "solo.fut"), "draw"), run("--json", main, "len")
-    (d / "geom" / "util.fut").write_text("pub fn sq(x) { return x * }\n")  # it doesn't compile: the map is read from the source
-    broken, brokenPub, brokenJson = run(main), run("--pub", main), run("--json", main)
-    tree(d, PKG_TREE)
-    recs = [json.loads(l) for l in js.stdout.splitlines() if l.startswith("{")]
-    ok = (full.stdout == nolimit.stdout and not full.stdout.startswith("//")
-          and "shows top-level declarations" in top.stdout and re.search(r"pub class Vec +// 1-4, 2 methods\n", top.stdout) and "fn len()" not in top.stdout
-          and 'import "./util.fut"' not in top.stdout and 'pub import "./vec.fut"' in top.stdout
-          and "shows files only" in files.stdout and re.search(r"  geom.fut  // root, 4 lines, 4 declarations\n", files.stdout) and "fn " not in files.stdout
-          and "shows packages only" in pkgs.stdout and "pkg geom 0.3.0  // ../geom/fut.pkg, 3 files, 10 lines, " in pkgs.stdout and ".fut  //" not in pkgs.stdout
-          and "and still doesn't fit" in tiny.stdout and "and still" not in pkgs.stdout
-          and "fn len()" in two.stdout and "fn hidden()" in two.stdout and "pub class Vec" in two.stdout and "area" not in two.stdout and "fn init" not in two.stdout
-          and "fn len()" in member.stdout and "pub class Vec" in member.stdout and "init" not in member.stdout
-          and "pub fn unit()" in part.stdout and "len" not in part.stdout
-          and "letters in order" in letters.stdout and "fn hidden()" in letters.stdout and "area" not in letters.stdout
-          and "fn init(x, y)" in glob.stdout and "pub fn unit()" in glob.stdout and "len" not in glob.stdout
-          and some.returncode == 0 and "// nothing matches 'zzz'" in some.stdout and "fn len()" in some.stdout
-          and re.search(r"fn draw\(\) +// 1\n", exact.stdout) and re.search(r"fn draw\(\) +// 5\n", exact.stdout) and "fn drawAll()" not in exact.stdout
-          and "1 more name contains 'draw' (*draw* shows them): drawAll" in exact.stdout and "var ink" not in exact.stdout
-          and {r.get("name") for r in recs if r["type"] in ("class", "method")} == {"Vec", "len"}
-          and (exe.suffix == ".wasm" or broken.returncode == 0 and broken.stdout.startswith("// it doesn't compile (fut check ") and "util.fut:1:" in broken.stderr
-          and broken.stdout.split("\n", 1)[1] == full.stdout
-          and "util.fut" not in brokenPub.stdout and "hidden" not in brokenPub.stdout and "pub fn area(r)" in brokenPub.stdout
-          and "read from the source alone" in brokenJson.stderr and all(l.startswith("{") for l in brokenJson.stdout.splitlines())))  # (native: fut check's compile)
-    return ok, (f"top: {top.stdout!r}\n  files: {files.stdout!r}\n  packages: {pkgs.stdout!r}\n  tiny: {tiny.stdout!r}\n  two: {two.stdout!r}\n  member: {member.stdout!r}"
-                f"\n  part: {part.stdout!r}\n  letters: {letters.stdout!r}\n  glob: {glob.stdout!r}\n  some: {some.stdout!r}\n  exact: {exact.stdout!r}\n  json: {js.stdout!r}"
-                f"\n  broken: {broken.stdout!r} {broken.stderr!r}\n  broken --pub: {brokenPub.stdout!r}\n  full: {full.stdout!r}")
-
-
-EFFECTS_SRC = """effect Log { fn log(m: str) }
-class Hero {
-  var hp: num = 10
-  fn hit(n: num) { self.hp -= n }
-  fn shout() { print("ow") }
-}
-class Boss : Hero {
-  override fn shout() { print("ROAR") Log.log("roared") }
-}
-fn add(a, b) { return a + b }
-fn says(h) { h.shout() }
-fn tick(h: Hero) { h.shout() h.hit(1) }
-fn apply(xs, f) { for x in xs { f(x) } }
-fn shows() { apply([1], fn(x) { print(x) }) }
-fn passOn(g) { apply([1], g) }
-fn stored(m) { m.cb() }
-fn later() { fn helper() { return clock() } return helper() }
-fn quiet() ! { }
-fn roll() { quiet() return random() }
-fn captured() { handle { print("x") } with print(t) { } }
-fn sends(c) { c.send(1) }
-fn spawner() { return spawn add(1, 2) }
-"""
-
-
-def runner_map_effects(exe):
-    """fut map --effects: what each function that declares no effects does, followed through its calls: its own operations and
-    its lambdas', the fns and methods it calls (a known class's, or every class's method of that name: "may"), the
-    parameters it calls (what f does), and calls of values it can't follow."""
-    d = ROOT / "build" / "mapeff"
-    tree(d, {"eff.fut": EFFECTS_SRC})
-    t = subprocess.run([*runner(exe), "map", "--effects", str(d / "eff.fut")], capture_output=True, text=True, timeout=60)
-    j = subprocess.run([*runner(exe), "map", "--json", "--effects", str(d / "eff.fut")], capture_output=True, text=True, timeout=60)
-    recs = {r["name"]: r for r in (json.loads(l) for l in j.stdout.splitlines() if l.startswith("{")) if r.get("type") in ("fn", "method")}
-    want = {"hit(n: num)": "does nothing", "shout()": "does io", "override fn shout()": "does io, Log", "add(a, b)": "does nothing",
-            "says(h)": "does nothing; .shout() may do io, Log", "tick(h: Hero)": "does io, Log", "apply(xs, f)": "does what f does",
-            "shows()": "does io", "passOn(g)": "does what g does", "stored(m)": "does what it calls through values", "later()": "does clock",
-            "roll()": "does random", "captured()": "does nothing", "sends(c)": "does chan", "spawner()": "does spawn"}
-    lines = t.stdout.splitlines()
-    said = lambda k: next((m.group(1) for l in lines if (m := re.search(re.escape(k) + r" +// \d+(?:-\d+)?, (.*)$", l))), None)
-    got = {k: said(k) for k in want}
-    ok = (got == want and not re.search(r"quiet\(\) ! +//.*does", t.stdout)
-          and recs.get("apply", {}).get("doesWhatParams") == ["f"] and recs.get("says", {}).get("mayDo") == ["io", "Log"]
-          and recs.get("says", {}).get("mayVia") == ["shout"] and recs.get("stored", {}).get("callsValues") is True and "does" not in recs.get("quiet", {"does": 1}))
-    return ok, f"got: {got!r}\n  text: {t.stdout!r}"
 
 
 def runner_modules(exe):
@@ -978,115 +692,6 @@ def runner_modules(exe):
     return ok, f"got: {r.stdout!r}\n  stderr: {r.stderr!r}\n  isolates: {i.stdout!r} {i.stderr!r}\n  bad: {bad.stderr!r}"
 
 
-def runner_std(exe):
-    """import "std/x" needs no dep line, from a package or not; std/x and a package x of the program's own coexist;
-    std's contracts aren't property-tested in programs that use it; an extern declared ! performs nothing."""
-    d = ROOT / "build" / "stdcase"
-    tree(d, {
-        "loose.fut": 'import "std/strings"\nimport "std/math" as m\nprint(strings.upper("ok"))\nfn f(): num ! { return m.pow(2, 3) }\nprint(f())\n',
-        "app/fut.pkg": "name app\ndep strings ../strings\n",
-        "app/main.fut": 'import "strings"\nimport "std/strings" as s\nprint(strings.mine() + s.upper("x"))\n',
-        "strings/fut.pkg": "name strings\n",
-        "strings/strings.fut": 'pub fn mine() { return "mine" }\n',
-        "t.fut": 'import "std/lists"\ntest "t" { expect lists.sort([2, 1]) == [1, 2] }\n',
-        "bad.fut": 'import "std/nope"\n',
-        "io.fut": 'extern fn hypot(num, num): num\nfn f(): num ! { return hypot(3, 4) }\nprint(f())\n',
-    })
-    run = lambda *a: subprocess.run([*runner(exe), *a], capture_output=True, text=True, timeout=60)
-    a, b, t, bad, io = run(str(d / "loose.fut")), run(str(d / "app" / "main.fut")), run("test", str(d / "t.fut")), run(str(d / "bad.fut")), run(str(d / "io.fut"))
-    ok = (a.stdout == "OK\n8\n" and b.stdout == "mineX\n" and t.returncode == 0 and "1 test: 1 passed" in t.stdout
-          and "no standard library package 'std/nope'" in bad.stderr and "performs io" in io.stderr)
-    return ok, f"loose: {a.stdout!r} {a.stderr!r}\n  app: {b.stdout!r} {b.stderr!r}\n  test: {t.stdout!r}\n  bad: {bad.stderr!r}\n  io: {io.stderr!r}"
-
-
-def runner_args(exe):
-    """args(): what follows the program's file (after --, flags too); listDir(): a directory's entries, sorted."""
-    d = ROOT / "build" / "argstest"
-    (d / "dir" / "sub").mkdir(parents=True, exist_ok=True)
-    for n in ("b.txt", "a.fut"):
-        (d / "dir" / n).write_text("")
-    f = d / "main.fut"
-    f.write_text(f'print(args())\nprint(listDir("{d / "dir"}"))\nprint(listDir("{d / "none"}"))\n')
-    got = [subprocess.run([*runner(exe), str(f), *a], capture_output=True, text=True, timeout=60) for a in
-           (["x", "--y", "z w"], ["--", "-v"], [])]
-    want = ['["x", "--y", "z w"]\n["a.fut", "b.txt", "sub"]\nnil\n', '["-v"]\n', '[]\n']
-    bad = [f"{r.args[-3:]}: {r.stdout + r.stderr!r}" for r, w in zip(got, want) if r.returncode or not r.stdout.startswith(w)]
-    return not bad, "\n  ".join(bad)
-
-
-def runner_files(exe):
-    """fileInfo, makeDir, removeFile, appendFile, realPath, cwd; readLine (spawned and cancelled too); printErr; exit."""
-    d = ROOT / "build" / "filestest"
-    shutil.rmtree(d, ignore_errors=True)
-    d.mkdir(parents=True)
-    f = d / "main.fut"
-    f.write_text(f'''var d = "{d}"
-print(cwd() == realPath(d))
-makeDir(d + "/a/b/c")
-makeDir(d + "/a/b/c")
-print(fileInfo(d + "/a/b").kind, fileInfo(d + "/nope"))
-appendFile(d + "/x/log", "1\\n")
-appendFile(d + "/x/log", "2\\n")
-var i = fileInfo(d + "/x/log")
-print(readFile(d + "/x/log") == "1\\n2\\n", i.kind, i.size, i.modified > 1.7e9)
-print(realPath(d + "/a/../x/log") == realPath(d) + "/x/log", realPath(d + "/nope"))
-print(removeFile(d + "/x/log"), removeFile(d + "/x/log"))
-try {{ removeFile(d + "/a") }} catch e {{ print("full") }}
-try {{ makeDir(d + "/main.fut/z") }} catch e {{ print("not a dir") }}
-print(readLine())
-var t = spawn readLine()
-print(waitAny([t], 0.3))
-t.cancel()
-print(readLine(), readLine(), readLine())
-print("bye")
-printErr("to stderr")
-exit(3)
-print("not here")
-''')
-    script = f"import time; print('one\\r'); import sys; sys.stdout.flush(); time.sleep(1); print('two\\nlast', end='')"
-    feed = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE)
-    r = subprocess.run([*runner(exe), str(f)], stdin=feed.stdout, capture_output=True, text=True, timeout=60, cwd=d)
-    feed.wait()
-    want = ("true\ndir nil\ntrue file 4 true\ntrue nil\ntrue false\nfull\nnot a dir\none\nnil\ntwo last nil\nbye\n")
-    return r.returncode == 3 and r.stdout == want and r.stderr == "to stderr\n", f"code {r.returncode}: {r.stdout + r.stderr!r}"
-
-
-def runner_procs(exe):
-    """startProcess readOutput waitProcess killProcess processId, waitSignal; exec's env, u8s input and writeFile of a u8s."""
-    d = ROOT / "build" / "procstest"
-    shutil.rmtree(d, ignore_errors=True)
-    d.mkdir(parents=True)
-    f = d / "main.fut"
-    f.write_text(f'''writeFile("{d}/bin", u8s([0, 1, 255]))
-print(u8s(readFile("{d}/bin")), exec({{cmd: ["wc", "-c"], input: u8s([1, 0, 2])}}).out.trim())
-print(exec({{cmd: ["/bin/sh", "-c", "echo $A.$HOME"], env: {{A: "x"}}}}).out)
-var pid = startProcess({{cmd: ["/bin/sh", "-c", "echo one; sleep 0.3; echo two >&2; sleep 0.3; printf three"]}})
-var seen = []
-while true {{ var o = readOutput(pid) if o == nil {{ break }} seen.push(o) }}
-print(seen, waitProcess(pid))
-var g = startProcess({{cmd: ["/bin/sh", "-c", "sleep 30 & sleep 30"], group: true}})
-var t = spawn readOutput(g)
-var w = spawn waitProcess(g)
-print(waitAny([t, w], 0.3), killProcess(-g, "SIGTERM"), w.join(), t.join(), killProcess(g, 0))
-print(processId() > 0, killProcess(999999, 0))
-var s = spawn waitSignal(["SIGUSR1", "SIGTERM"])
-print(waitAny([s], 0.2))
-exec(["kill", "-TERM", str(processId())])
-print(s.join())
-exec(["kill", "-USR1", str(processId())])
-print(waitSignal(["SIGUSR1"]))
-try {{ waitSignal(["SIGKILL"]) }} catch e {{ print(e) }}
-try {{ startProcess(["{d}/nope"]) }} catch e {{ print(e) }}
-''')
-    r = subprocess.run([*runner(exe), str(f)], capture_output=True, text=True, timeout=60, cwd=d)
-    want = ("u8s[0, 1, 255] 3\nx.\n\n"
-            "[{out: \"one\\n\", err: \"\"}, {out: \"\", err: \"two\\n\"}, {out: \"three\", err: \"\"}] {code: 0, signal: nil}\n"
-            "nil true {code: nil, signal: \"SIGTERM\"} nil false\ntrue false\nnil\nSIGTERM\nSIGUSR1\n"
-            "waitSignal(): SIGKILL can't be caught\n"
-            f"startProcess(): could not start '{d}/nope': No such file or directory\n")
-    return r.returncode == 0 and r.stdout == want, f"code {r.returncode}: {r.stdout + r.stderr!r}"
-
-
 def runner_ts(exe):
     """tools/ts, the TypeScript translator (fut code): its tests, then each tools/ts/tests/run/*.ts translated and run
     prints what Node prints for it (a .out file stands in for Node where the TypeScript isn't erasable). Native only:
@@ -1100,74 +705,6 @@ def runner_ts(exe):
     return not bad, "\n  ".join(bad)
 
 
-def runner_spec(exe):
-    """docs/spec.md is executable: each ```fut block must pass `fut test` (its top-level expects are assertions)."""
-    bad, d = [], ROOT / "build" / "specdoc"  # (runner_text has build/spec; they run at once)
-    d.mkdir(parents=True, exist_ok=True)
-    blocks = re.findall(r"```fut\n(.*?)```", (ROOT / "docs" / "spec.md").read_text(), re.S)
-    for i, b in enumerate(blocks):
-        f = d / f"block{i + 1}.fut"
-        f.write_text(b)
-        r = subprocess.run([*runner(exe), "test", str(f)], capture_output=True, text=True, timeout=60)
-        if r.returncode:
-            bad.append(f"block {i + 1} ({b.splitlines()[0]}): {(r.stdout + r.stderr).strip()}")
-    return not bad and len(blocks) > 5, "\n  ".join(bad) or f"only {len(blocks)} blocks"
-
-
-CHANGED_SRC = """var rate = 2
-var unused = 1
-class Shape {
-  fn area() { return 0 }
-  fn name() { return "shape" }
-}
-class Square : Shape {
-  fn init(s) { self.s = s }
-}
-fn scale(x) { return x * rate }
-fn add(a, b) { return a + b }
-fn mul(a, b) { return a * b }
-test "add" { expect add(1, 2) == 3 }
-test "mul" { expect mul(2, 3) == 6 }
-test "area" { expect Square(2).area() == 0 }
-test "name" { expect Shape().name() == "shape" }
-test "scale" { expect scale(3) == 6 }
-test "clock" { expect clock() >= 0 }
-"""
-
-
-def runner_changed(exe):
-    """`fut test --changed` reruns only what an edit can affect: a function's callers, a base method's callers on a
-    subclass that now overrides it, a var's readers; effectful tests always; a save with no code change, nothing.
-    Each edit makes the tests it affects fail, so the failures listed are exactly the tests that ran again."""
-    if exe.suffix == ".wasm":  # one process runs every test there: nothing to trace, so --changed runs them all
-        return True, "native only"
-    d = ROOT / "build" / "changed"
-    tree(d, {"main.fut": CHANGED_SRC})
-    main = d / "main.fut"
-    def step(old="", new=""):
-        main.write_text(main.read_text().replace(old, new))
-        r = subprocess.run([*runner(exe), "test", "--changed", str(main)], capture_output=True, text=True, timeout=60)
-        lines = r.stdout.splitlines()
-        return (lines[0].split(" (")[0] if lines else "", sorted(l.split()[1] for l in lines if l.startswith("FAIL")))
-    got = [step(),                                                        # no cache yet: everything runs
-           step(),                                                        # a save with no change: only the clock test
-           step("var unused = 1", "var unused = 1  // never read"),       # a comment, and a var nothing reads
-           step("return a * b", "return a * b + 1"),                      # one function: only its test
-           step("return a * b + 1", "return a * b"),
-           step("self.s = s }", "self.s = s }\n  override fn area() { return self.s * self.s }"),  # an override
-           step("var rate = 2", "var rate = 5"),                          # a var's initializer: its reader
-           step("var rate = 5", "var rate = 2")]
-    want = [("6 run, 0 cached, 0 failed", []), ("1 run, 5 cached, 0 failed", []), ("1 run, 5 cached, 0 failed", []),
-            ("2 run, 4 cached, 1 failed", ["mul"]), ("2 run, 4 cached, 0 failed", []),
-            ("2 run, 4 cached, 1 failed", ["area"]), ("3 run, 3 cached, 2 failed", ["area", "scale"]),
-            ("3 run, 3 cached, 1 failed", ["area"])]
-    j = subprocess.run([*runner(exe), "test", "--changed", "--json", str(main)], capture_output=True, text=True, timeout=60)
-    summary = json.loads(j.stdout.splitlines()[-1]) if j.stdout.strip() else {}
-    tests = [json.loads(l)["name"] for l in j.stdout.splitlines()[:-1]]
-    ok = got == want and tests == ["area"] and summary.get("run") == 2 and summary.get("cached") == 4 and summary.get("failed") == 1
-    return ok, f"got:  {got}\n  want: {want}\n  json: {j.stdout!r}"
-
-
 def runner_codes(exe):
     """Error codes: every "@code" in the source is registered in errors.cpp, every registered one is used, and each is
     raised by tests/specs/codes.fut unless exempt below. fut explain prints a code's rule and fix."""
@@ -1178,7 +715,7 @@ def runner_codes(exe):
     table = (ROOT / "src" / "errors.cpp").read_text()
     registered = re.findall(r'\{"([a-z-]+)", "', table)
     tested = set(re.findall(r"\[([a-z-]+)\]", "".join((ROOT / "tests" / "specs" / f).read_text() for f in ["codes.fut", "codes_isolates.fut"])))
-    exempt = {"not-in-interface": "needs packages: runner_packages checks it", "manifest": "needs a fut.pkg",
+    exempt = {"not-in-interface": "needs packages: tests/commands/api_test.fut checks it", "manifest": "needs a fut.pkg",
               "stale-call": "needs a hot reload", "memory": "needs memory to run out", "js": "needs JavaScript modules",
               "isolate": "needs one isolate to fail while another runs", "replay": "needs fut --replay: tests/cli/commands_test.fut checks it",
               **{c: "fut perf's finding: tests/cli/profile_test.fut checks it" for c in ("hot-alloc", "hot-generic", "hot-deopt", "hot-unoptimized")}}
@@ -1354,27 +891,6 @@ def runner_fetch_idle(exe):
     want = ['[0, "idle timeout: no data for 1 s (idleTimeout)", true, true]', '[200, "hello"]']
     ok = r.stdout.splitlines() == want and bad.returncode != 0 and "idleTimeout must be a positive number" in bad.stderr
     return ok, f"want: {want}\n  got: {r.stdout.splitlines()}\n  stderr: {r.stderr[-800:]!r}\n  bad: {bad.returncode} {bad.stderr[-300:]!r}"
-
-
-def runner_refs(exe):
-    with tempfile.TemporaryDirectory() as d:
-        src = Path(d) / "refs.fut"
-        src.write_text('class Game { var pointer: Pointer }\nclass Pointer { var hover }\n'
-                       'class Other { var hover }\nfn use(g: Game, o: Other, dynamic) {\n'
-                       '  var p = g.pointer\n  p.hover = g.pointer.hover\n  o.hover = 1\n  dynamic.hover = 2\n}\n'
-                       'throw "top level ran"\n')
-        def run(*args):
-            return subprocess.run([str(exe), *args], text=True, capture_output=True)
-        check = run("check", src)
-        writes = run("refs", src, "Pointer.hover", "--writes")
-        missing = run("refs", src, "Game.missing")
-        src.write_text(src.read_text().replace("g.pointer.hover", "g.pointer.hovre"))
-        bad = run("check", src)
-        ok = (check.returncode == 0 and not check.stdout and not check.stderr and writes.returncode == 0
-              and writes.stdout.splitlines() == [f"{src.resolve()}:6:5: write Pointer.hover",
-                                                  f"{src.resolve()}:8:11: possible write Pointer.hover"]
-              and missing.returncode == 2 and bad.returncode == 1 and "[no-field]" in bad.stderr)
-        return ok, f"{check!r}\n{writes!r}\n{missing!r}\n{bad!r}"
 
 
 def runner_reloc(exe):
@@ -1857,24 +1373,10 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut --profile: std/gpu's uploads, readbacks and dispatches per frame", runner_profile_gpu),
                 ("std/gpu parity checks, and where its buffers go", runner_profile_parity),
                 ("fut --profile with std/gpu: each pass's GPU time (timestamp-query), by gpu fn", runner_profile_gpupasses),
-                ("fut test --json: statuses, details, output", runner_json),
-                ("packages: names, interfaces, boundaries, versions", runner_packages),
-                ("fut map: packages, files, declarations", runner_map),
-                ("fut map --budget and names: less detail past the budget, fuzzy names", runner_map_budget),
-                ("fut map --effects: what each function does", runner_map_effects),
-                ("fut refs and check: field writes without execution", runner_refs),
                 ("fut lsp: diagnostics, navigation, rename and editor features over stdio", runner_lsp),
                 ("foreign modules: js, wasm, c", runner_modules),
-                ("fut test: tests first, filter, compile error, todo()", runner_text),
-                ("fut api: interfaces written, checked by fut test", runner_api),
-                ("args() and listDir(): the command line after the file, a directory", runner_args),
-                ("files, stdin lines, stderr and exit(): fileInfo makeDir removeFile appendFile realPath cwd readLine printErr", runner_files),
-                ("processes and signals: startProcess readOutput waitProcess killProcess processId waitSignal; bytes to exec and files", runner_procs),
                 ("tools/ts: the TypeScript translator's tests, and its output against Node's", runner_ts),
-                ("docs/spec.md: every fut block passes", runner_spec),
                 ("error codes: registered, used, raised, explained", runner_codes),
-                ("fut test --changed: reruns what an edit affects", runner_changed),
-                ("std: imports without dep, names, property tests, pure externs", runner_std),
                 ("web/site.mjs: a page as a static site that runs from its own files", runner_site),
                 ("Cloudflare Workers: serve, libraries and test shards from patches", runner_worker)]
 

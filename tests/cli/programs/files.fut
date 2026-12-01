@@ -1,0 +1,23 @@
+// host_test.fut's: files, stdin's lines, stderr and exit, in the directory args()[0] (its cwd)
+var d = args()[0]
+print(cwd() == realPath(d))
+makeDir(d + "/a/b/c")
+makeDir(d + "/a/b/c")
+print(fileInfo(d + "/a/b").kind, fileInfo(d + "/nope"))
+appendFile(d + "/x/log", "1\n")
+appendFile(d + "/x/log", "2\n")
+var i = fileInfo(d + "/x/log")
+print(readFile(d + "/x/log") == "1\n2\n", i.kind, i.size, i.modified > 1.7e9)
+print(realPath(d + "/a/../x/log") == realPath(d) + "/x/log", realPath(d + "/nope"))
+print(removeFile(d + "/x/log"), removeFile(d + "/x/log"))
+try { removeFile(d + "/a") } catch e { print("full") }
+try { makeDir(d + "/main.fut/z") } catch e { print("not a dir") }
+print(readLine())
+var t = spawn readLine()
+print(waitAny([t], 0.3))
+t.cancel()
+print(readLine(), readLine(), readLine())
+print("bye")
+printErr("to stderr")
+exit(3)
+print("not here")

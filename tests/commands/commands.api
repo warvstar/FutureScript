@@ -1,0 +1,36 @@
+// The public interface of commands.fut, written by `fut api`. `fut test` fails while it is out of date.
+
+// from's files, copied into to
+pub fn copyTree(from: str, to: str)
+
+// fut args... file programArgs... -> {code, out, err, timedOut}
+pub fn fut(args: list, file: str, programArgs?): map
+
+pub var HERE
+
+// text's lines that are JSON objects, parsed
+pub fn jsonLines(text: str): list
+
+// text's lines, without the last one's line break
+pub fn lines(text: str): list
+
+// programs/name, beside these tests
+pub fn program(name: str): str
+
+// d and all in it (nothing there: nothing done)
+pub fn removeTree(d: str)
+
+// s with each old replaced by new
+pub fn replaced(s: str, old: str, new: str): str
+
+pub var ROOT
+
+// a directory of name's own, empty
+pub fn scratch(name: str): str
+
+pub fn startsWith(s: str, p: str): bool
+
+pub var WASM
+
+// files {relative path: text} written under d
+pub fn writeTree(d: str, files: map)

@@ -50,7 +50,8 @@ HOST(cores) int host_cores();                                 // threads the hos
 HOST(sleep) void host_sleep(double seconds);                   // suspending
 HOST(poll) void host_poll();                                   // suspending: run typed lines, reload changed files
 HOST(hot) void host_hot(u32 tier, u32 numArgs);                // a hot tier-1 body a server compiled: tierElsewhere
-HOST(run) int host_run(const char* args, const char* source, double timeout);  // suspending: run(): the result's length (in take), -1: none
+HOST(run) int host_run(const char* args, const char* source, double timeout, const char* extras);  // suspending: run(): the result's
+                                                               // length (in take), -1: none. extras: JSON {programArgs, env, cwd, input}, or null
 HOST(fetch) int host_fetch(const char* reqs);                  // suspending: HTTP requests (a JSON list), at once; their
                                                                // results' JSON length (in take), -1: the host has no fetch
 }
@@ -253,6 +254,10 @@ static V n_writeFile(V path, V text) {
   if (!saveFile(p, &s)) ERR("@host writeFile(): could not write '%s'", p.c_str());
   return NIL;
 }
+static V n_removeFile(V path) {  // a file or an empty directory, through the host's save; false: nothing removed
+  std::string p(strViewArg(path, "removeFile", "the path"));
+  return boxb(saveFile(p, nullptr));
+}
 static V n_env(V name) { strViewArg(name, "env", "the name"); return NIL; }
 static V n_environment() { return box(make<Map>()); }  // (no environment here)
 static V n_futPath() { return NIL; }
@@ -292,7 +297,7 @@ static V n_fileChanges(V) { noServing("fileChanges"); }
 static V n_unwatchFiles(V) { noServing("unwatchFiles"); }
 void sysInit() {
   native<n_fetch>("fetch"), native<n_fetchAll>("fetchAll"), native<n_env>("env"); native<n_environment>("environment"), native<n_futPath>("futPath");
-  native<n_readFile>("readFile"), native<n_writeFile>("writeFile");
+  native<n_readFile>("readFile"), native<n_writeFile>("writeFile"), native<n_removeFile>("removeFile");
   native<n_printErr>("printErr"), native<n_readLine>("readLine"), native<n_cwd>("cwd"), native<n_exit>("exit");
   native<n_exec>("exec"), native<n_execAll>("execAll"), native<n_startProcess>("startProcess"), native<n_readOutput>("readOutput");
   native<n_waitProcess>("waitProcess"), native<n_killProcess>("killProcess"), native<n_waitSignal>("waitSignal"), native<n_processId>("processId");
@@ -706,10 +711,20 @@ std::string canonicalPath(const std::string& p) {  // resolve . and .. (the host
 void sleepFor(double s) { fflush(stdout), host_sleep(s); }
 // The host runs fut in a child process (Node: web/run.mjs again). args: one per line, the file (empty: source) last.
 // Its answer: "code timedOut outBytes\n" then stdout and stderr.
-bool runProcess(const std::vector<std::string>& args, const std::string& file, const std::string* source, double timeout, ProcResult& r) {
-  std::string a;
-  for (auto& x : args) a += x + "\n";
-  int n = host_run((a + file).c_str(), source ? source->c_str() : nullptr, timeout);
+bool runProcess(const RunSpec& q, ProcResult& r) {
+  std::string a, x;
+  for (auto& s : q.args) a += s + "\n";
+  if (q.extras()) {
+    x = "{\"programArgs\":[";
+    for (size_t i = 0; i < q.programArgs.size(); i++) x += (i ? "," : "") + quoteJson(q.programArgs[i]);
+    x += "],\"env\":{";
+    for (size_t i = 0; i < q.env.size(); i++) x += (i ? "," : "") + quoteJson(q.env[i].first) + ":" + quoteJson(q.env[i].second);
+    x += "}";
+    if (!q.cwd.empty()) x += ",\"cwd\":" + quoteJson(q.cwd);
+    if (q.hasInput) x += ",\"input\":" + quoteJson(q.input);
+    x += "}";
+  }
+  int n = host_run((a + q.file).c_str(), q.hasSource ? q.source.c_str() : nullptr, q.timeout, x.empty() ? nullptr : x.c_str());
   if (n < 0) return false;
   std::string res(n, 0);
   host_take(res.data());

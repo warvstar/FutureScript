@@ -905,7 +905,17 @@ BgJob* bgJob(const std::string& name, const V* args);
 bool replayActive();      // fut --record / --replay: background calls run at spawn, so the log has them in order
 // spawn of a builtin operation: true if a handler answered (out: its result); else checks the call is allowed here
 int effSpawnOp(Fn* f, V* args, int n, V* out, void* ra);
-bool runProcess(const std::vector<std::string>& args, const std::string& file, const std::string* source, double timeout, ProcResult&);
+// run(): fut (args, the file or a temporary one holding source, programArgs) with env added to this program's
+// environment, in cwd, input as its stdin
+struct RunSpec {
+  std::vector<std::string> args, programArgs;
+  std::vector<std::pair<std::string, std::string>> env;
+  std::string file, source, cwd, input;
+  bool hasSource = false, hasInput = false;
+  double timeout = 10;
+  bool extras() const { return !programArgs.empty() || !env.empty() || !cwd.empty() || hasInput; }
+};
+bool runProcess(const RunSpec&, ProcResult&);
 void testsBegin(const TestRun&);
 void* testStart(const TestCase&);                         // the code to call, or null (pending or filtered out: reported)
 void testFinish(const TestCase&, bool errored, const std::string& err);  // after a call: err = message + trace
