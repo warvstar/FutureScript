@@ -118,7 +118,10 @@ static uint8_t polyMega[MAXIC];
 // and 16 once it returned a default (noteDefault)
 static uint8_t icSaw[MAXIC];
 static bool instKey(uint64_t k) { return (k & (0xffff & ~((uint64_t)INST_OUT << 8))) == (uint64_t)K::Inst && (k >> 16 & 0xffff) != 0xffff; }
+static std::vector<int>* icLog;  // (the warm test runner) the caches filled since icLogReset
+static void icLogged(IC* ic) { if (icLog) icLog->push_back(int(ic - vm->ics)); }
 static void icFill(IC* ic, IC v) {
+  icLogged(ic);
   IC old = *ic;
   *ic = v;
   long i = ic - vm->ics;
@@ -200,6 +203,13 @@ static void newGlobalSlot(int slot) {
   for (VM* v : vms) v->globals[slot] = NIL;
   TSAN_UNSEEN_END();
   nextGlobal = slot + 1;
+}
+// Before each warm test (testcache.cpp): its lookups must miss once to be traced, as in a process of its own, so the
+// caches filled since the last one go (all of them the first time). Only those: clearing all is O(program) a test.
+void icLogReset() {
+  if (!icLog) return clearICs(), void(icLog = new std::vector<int>);
+  for (int i : *icLog) vm->ics[i].key = EMPTY;
+  icLog->clear();
 }
 void clearSetICs() { Locked g(icMu); for (int i : setICs) vm->ics[i].key = EMPTY; }
 u32 icEpoch = 1;
@@ -942,7 +952,7 @@ static void* rt_prep(V* w, uint64_t n, uint64_t sym, V sup, IC* ic) {
     else if (is(r, K::Inst)) f = as<Inst>(r)->cls->find(sym);
     else if (isObj(r)) f = builtin(obj(r)->kind, sym);
     if (!f && (int)sym == invariantSym()) {  // no invariant to check: the receiver is the result
-      if (ic && is(r, K::Inst) && !sup) *ic = {header(obj(r)), (uint64_t)identCode};
+      if (ic && is(r, K::Inst) && !sup) *ic = {header(obj(r)), (uint64_t)identCode}, icLogged(ic);
       return identCode;
     }
     if (!f) {

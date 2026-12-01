@@ -261,7 +261,14 @@ void restartMain() { longjmp(*errJmp, 2); }
 // ---------------- executable memory ----------------
 static uint8_t* jit;
 static size_t jitUsed;
-constexpr size_t JIT_SIZE = 128 << 20;  // one region keeps every bl/b within reach (+-128MB)
+// One region keeps every bl/b within reach (+-128MB). Its size is what a fork costs on macOS (a MAP_JIT region's
+// every page, used or not: 1.7 ms at 128 MB, 0.8 at 32), so fut test, which forks, reserves less (jitReserve).
+static size_t JIT_SIZE = 128 << 20;
+void (*jitFull)();  // (fut test's parent) out of room: run again with all of it
+void jitReserve(size_t bytes) {
+  if (const char* mb = getenv("FUT_JIT_MB"); mb && atoi(mb) > 0) bytes = std::min<size_t>(atoi(mb), 128) << 20;
+  JIT_SIZE = bytes;
+}
 bool inJitCode(uintptr_t p) { return jit && p >= (uintptr_t)jit && p < (uintptr_t)jit + JIT_SIZE; }
 static std::map<u32*, size_t> freeBlocks;  // reclaimed code: address -> bytes
 static std::vector<u32*> retired;
@@ -299,7 +306,10 @@ static u32* jitAlloc(size_t n) {
       if (rest) freeBlocks[p + bytes / 4] = rest;
       return p;
     }
-  if (jitUsed + bytes > JIT_SIZE) fputs("fut: out of JIT memory\n", stderr), exit(1);
+  if (jitUsed + bytes > JIT_SIZE) {
+    if (jitFull) jitFull();
+    fprintf(stderr, "fut: out of JIT memory (%zu MB; FUT_JIT_MB=128 gives the most)\n", JIT_SIZE >> 20), exit(1);
+  }
   return (u32*)(jit + (jitUsed += bytes) - bytes);
 }
 // Direct calls `bl` straight to a function's body rather than through its stub (saving a taken branch per

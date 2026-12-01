@@ -499,6 +499,7 @@ std::vector<IC> polyIC(int i);  // the (header, val) pairs a polymorphic cache h
 void discardICs(int first);  // an unpublished compile's slots, under codeMu
 extern u32 icEpoch;  // bumped whenever method tables may have changed
 void clearICs();
+void icLogReset();  // the warm test runner: empty the caches filled since the last call (all, the first time)
 void reshape(Class*);  // after its layout grew: what JIT constructors allocate for it
 
 struct Global { int slot = -1, cell = -1; char kind = 'v'; u32* stub = nullptr; Obj* o = nullptr; bool inited = false; uint64_t type = 0; int typeSite = -1; };  // kind: v f c n(ative); type: a var's declared type
@@ -582,6 +583,8 @@ u32* jitInstall(Code&);
 struct JitBatch { JitBatch(); ~JitBatch(); };  // hold code writable across many writes; one icache flush at the end
 void jitRetire(u32* body);     // body was replaced; free it once no frame returns into it
 void jitCollect();
+void jitReserve(size_t bytes);  // before rtInit: the JIT region's size (FUT_JIT_MB overrides; at most 128 MB)
+extern void (*jitFull)();       // called when it's full, before giving up
 void jitForked();  // in a child after fork(): put this thread's view of JIT memory back in execute mode
 size_t jitLive();  // bytes of machine code currently allocated
 size_t jitRoom();  // how many more bodies the next install can take (the interpreter's trampolines), else SIZE_MAX
@@ -773,7 +776,9 @@ inline void testBail() { if (testBailJmp) longjmp(*testBailJmp, 3); }
 #if !__wasm__
 extern bool deferTestLibraries, hasTestLibraries;
 uint64_t& rngState();  // random()'s generator (effects.cpp): the warm runner puts it back after each test
-void traceWarm(bool start);  // (testcache.cpp) start: keep the trace the top level left; else: put it back
+void traceWarm(bool start);
+bool traceNames(const char* name);  // (testcache.cpp) does any code compiled name the top-level name?
+void sysPreload();  // (sys.cpp) libcurl, and so the Objective-C runtime, loaded now  // (testcache.cpp) start: keep the trace the top level left; else: put it back
 extern void (*enterNativeTest)();  // from a clean test child, exec before the first foreign call or host I/O
 #endif
 void* externLookup(const std::string& lib, const std::string& name, const char** err);  // an extern's function
@@ -934,6 +939,7 @@ void testFinish(const TestCase&, bool errored, const std::string& err);  // afte
 std::string testReport(const TestCase&, bool errored, const std::string& err, char& code, const std::string* output = nullptr);  // testFinish's two halves:
 void testRecord(char code, const std::string& text);                                         // (an isolated test's child reports)
 int testsEnd();
+void testsBatched(bool on);  // reports written as they come, flushed only when the runner waits (and when off)
 void reportCompileError(const std::string& msg);          // fut test: in the chosen format
 void reportTopError(const std::string& msg);
 // ---- fut test --changed (testcache.cpp): what each test used, so one whose inputs are unchanged need not run ----

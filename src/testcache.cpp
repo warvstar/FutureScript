@@ -189,9 +189,12 @@ int testsToRun(const std::vector<TestCase>& tests) {
   if (binId.empty()) cachePath.clear();
   load();
   std::unordered_map<std::string, int> seen;
+  std::unordered_map<std::string, std::string> canon;  // (a realpath each: once per file, not per test)
   int run = 0;
   for (auto& t : tests) {
-    std::string k = canonicalPath(t.file) + "\t" + t.name;
+    auto [c, fresh] = canon.try_emplace(t.file);
+    if (fresh) c->second = canonicalPath(t.file);
+    std::string k = c->second + "\t" + t.name;
     if (int n = seen[k]++) k += "#" + std::to_string(n + 1);
     keyOf[&t] = k, keys.push_back(k);
     if (!t.pending.empty() || (!opts.filter.empty() && t.name.find(opts.filter) == std::string::npos)) continue;
@@ -207,6 +210,11 @@ void traceStart(const TestCase& t) {
   // The top level has run (its trace is every test's). Its method caches go, so each test's lookups miss once and are seen.
   if (traceOn && !icsCleared) clearICs(), icsCleared = true;
 }
+bool traceNames(const char* name) {
+  int sym = intern(name);
+  for (auto& [owner, syms] : refs) if (syms.count(sym)) return true;
+  return false;
+}
 // The warm runner (main.cpp) runs test after test in one process: each starts from the trace the top level left.
 void traceWarm(bool start) {
   static std::vector<uint64_t> top;
@@ -219,7 +227,8 @@ void traceWarm(bool start) {
     return;
   }
   for (size_t i = 0; i < marks.size(); i++) marks[i] = i < top.size() ? top[i] : 0;
-  impure.store(topImpure, std::memory_order_relaxed), icsCleared = false;
+  impure.store(topImpure, std::memory_order_relaxed);
+  if (traceOn) icLogReset(), icsCleared = true;
   Locked l(lookMu);
   lookups = topLookups;
 }

@@ -3,6 +3,7 @@
 // this binary again (fut --watch-files dir, fsWatchRun): it writes each changed path as a line. Apart from serve.cpp
 // because CoreServices' names clash with fut.h's.
 #include <CoreServices/CoreServices.h>
+#include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <atomic>
 #include <chrono>
@@ -54,14 +55,25 @@ int fsWatchRun(const char* dir) {
   if (stat(r, &st) || !S_ISDIR(st.st_mode)) return dprintf(1, "!not a directory\n"), 1;
   watchReal = r, watchGiven = dir;
   while (watchGiven.size() > 1 && watchGiven.back() == '/') watchGiven.pop_back();
-  CFStringRef p = CFStringCreateWithCString(nullptr, r, kCFStringEncodingUTF8);
-  CFArrayRef a = CFArrayCreate(nullptr, (const void**)&p, 1, &kCFTypeArrayCallBacks);
+  // CoreServices is loaded here, in this process only: linked, it would load into every fut process at its start.
+  void* cs = dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_LAZY);
+  auto fn = [&](const char* name) { return cs ? dlsym(cs, name) : nullptr; };
+  auto stringCreate = (decltype(&CFStringCreateWithCString))fn("CFStringCreateWithCString");
+  auto arrayCreate = (decltype(&CFArrayCreate))fn("CFArrayCreate");
+  auto callbacks = (const CFArrayCallBacks*)fn("kCFTypeArrayCallBacks");
+  auto streamCreate = (decltype(&FSEventStreamCreate))fn("FSEventStreamCreate");
+  auto setQueue = (decltype(&FSEventStreamSetDispatchQueue))fn("FSEventStreamSetDispatchQueue");
+  auto start = (decltype(&FSEventStreamStart))fn("FSEventStreamStart");
+  auto flush = (decltype(&FSEventStreamFlushSync))fn("FSEventStreamFlushSync");
+  if (!stringCreate || !arrayCreate || !callbacks || !streamCreate || !setQueue || !start || !flush) return dprintf(1, "!could not load CoreServices\n"), 1;
+  CFStringRef p = stringCreate(nullptr, r, kCFStringEncodingUTF8);
+  CFArrayRef a = arrayCreate(nullptr, (const void**)&p, 1, callbacks);
   // 50 ms: the changes in that time come together (an editor's save can be several writes: truncate, then write)
-  FSEventStreamRef s = FSEventStreamCreate(nullptr, onEvents, nullptr, a, kFSEventStreamEventIdSinceNow, 0.05,
-                                           kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer);
-  FSEventStreamSetDispatchQueue(s, dispatch_queue_create("fut.watchFiles", nullptr));
-  if (!FSEventStreamStart(s)) return dprintf(1, "!FSEvents would not start\n"), 1;
-  FSEventStreamFlushSync(s);
+  FSEventStreamRef s = streamCreate(nullptr, onEvents, nullptr, a, kFSEventStreamEventIdSinceNow, 0.05,
+                                    kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer);
+  setQueue(s, dispatch_queue_create("fut.watchFiles", nullptr));
+  if (!start(s)) return dprintf(1, "!FSEvents would not start\n"), 1;
+  flush(s);
   if (write(1, "ready\n", 6) != 6) return 0;
   char b[256];
   while (read(0, b, sizeof b) > 0) {}

@@ -83,7 +83,13 @@ void txnBegin() {
 // The warm runner collects once before its first test, so the state the top level left is all marked live; what a test
 // makes after that is gone once it rolls back, so writes to it needn't be saved. (Saving one anyway is only slower:
 // objects made since and marked by a collection during the test are.)
-void txnBeginTest() { txnBegin(), levels.back().test = true; }
+void txnBeginTest() {  // (set caches fill only outside transactions, and the warm runner runs code only inside one)
+  static bool setsCleared;
+  if (!setsCleared) clearSetICs(), setsCleared = true;
+  Level& l = levels.emplace_back();
+  l.owner = fiberCur, l.globals.assign(vm->globals, vm->globals + globalCount()), l.test = true;
+  depthChanged();
+}
 void txnCommit() {
   if (levels.empty()) return;
   Level top = std::move(levels.back());

@@ -667,7 +667,12 @@ static std::string testLocation(const std::string& file, int line) {
   auto dir = mainFile.substr(0, mainFile.rfind('/') + 1);
   return (file.starts_with(dir) ? file.substr(dir.size()) : file) + ":" + std::to_string(line);
 }
-static void emit(const std::string& s) { fflush(stdout), fwrite(s.data(), 1, s.size(), stdout), fflush(stdout); }
+static bool batched;  // testsBatched: the runner flushes before it waits, not each line
+void testsBatched(bool on) { if (!(batched = on)) fflush(stdout); }
+static void emit(const std::string& s) {
+  if (batched) return void(fwrite(s.data(), 1, s.size(), stdout));
+  fflush(stdout), fwrite(s.data(), 1, s.size(), stdout), fflush(stdout);
+}
 // --changed is terse: passes are counted, not listed; in text, what failed follows the summary line.
 static void say(const std::string& s, bool pass) {
   if (!opts.changed) emit(s);

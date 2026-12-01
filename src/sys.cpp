@@ -16,7 +16,47 @@
 //                     with pipeInput: true, writeInput(pid, text) to its stdin and closeInput(pid) to end it
 // (time(), json() and parseJson() are in rt.cpp: the wasm build has them too)
 #include "fut.h"
+#define CURL_DISABLE_TYPECHECK  // (its checking macros would stand in for curl_easy_setopt, which is ours below)
 #include <curl/curl.h>
+#include <dlfcn.h>
+// libcurl, loaded the first time a request is made: linked, it would load CoreFoundation into every fut process,
+// about 8M instructions (a millisecond or two) at each start, which fut check and fut test mostly are.
+namespace lazycurl {
+struct Api {
+  decltype(&::curl_easy_init) easy_init;
+  decltype(&::curl_easy_setopt) easy_setopt;
+  decltype(&::curl_easy_perform) easy_perform;
+  decltype(&::curl_easy_getinfo) easy_getinfo;
+  decltype(&::curl_easy_strerror) easy_strerror;
+  decltype(&::curl_easy_cleanup) easy_cleanup;
+  decltype(&::curl_slist_append) slist_append;
+  decltype(&::curl_slist_free_all) slist_free_all;
+};
+static const Api* api() {
+  static const Api* a = [] () -> const Api* {
+    void* h = dlopen("/usr/lib/libcurl.4.dylib", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return nullptr;
+    auto global = (decltype(&::curl_global_init))dlsym(h, "curl_global_init");
+    static Api x{(decltype(x.easy_init))dlsym(h, "curl_easy_init"), (decltype(x.easy_setopt))dlsym(h, "curl_easy_setopt"),
+                 (decltype(x.easy_perform))dlsym(h, "curl_easy_perform"), (decltype(x.easy_getinfo))dlsym(h, "curl_easy_getinfo"),
+                 (decltype(x.easy_strerror))dlsym(h, "curl_easy_strerror"), (decltype(x.easy_cleanup))dlsym(h, "curl_easy_cleanup"),
+                 (decltype(x.slist_append))dlsym(h, "curl_slist_append"), (decltype(x.slist_free_all))dlsym(h, "curl_slist_free_all")};
+    if (!global || !x.easy_init || !x.easy_setopt || !x.easy_perform || !x.easy_getinfo || !x.easy_strerror || !x.easy_cleanup ||
+        !x.slist_append || !x.slist_free_all || global(CURL_GLOBAL_DEFAULT))
+      return nullptr;
+    return &x;
+  }();
+  return a;
+}
+}  // namespace lazycurl
+#define curl_easy_init lazycurl::api()->easy_init
+#define curl_easy_setopt lazycurl::api()->easy_setopt
+#define curl_easy_perform lazycurl::api()->easy_perform
+#define curl_easy_getinfo lazycurl::api()->easy_getinfo
+#define curl_easy_strerror lazycurl::api()->easy_strerror
+#define curl_easy_cleanup lazycurl::api()->easy_cleanup
+#define curl_slist_append lazycurl::api()->slist_append
+#define curl_slist_free_all lazycurl::api()->slist_free_all
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <netinet/in.h>
@@ -101,6 +141,7 @@ Req own(const FetchRequest& q) {
 }
 Req ownRequest(V v, const char* fn) { return own(fetchRequest(v, fn)); }
 void perform(const Req& q, Res& r, const std::atomic<bool>* cancel = nullptr) {  // on any thread
+  if (!lazycurl::api()) return void(r.error = "could not load libcurl (/usr/lib/libcurl.4.dylib)");
   CURL* c = curl_easy_init();
   if (!c) return void(r.error = "could not start a request");
   curl_slist* hs = nullptr;
@@ -786,8 +827,8 @@ bool runProcess(const RunSpec& q, ProcResult& r) {
   return ok;
 }
 
+void sysPreload() { lazycurl::api(); }
 void sysInit() {
-  curl_global_init(CURL_GLOBAL_DEFAULT);
   native<n_fetch>("fetch"), native<n_fetchAll>("fetchAll"), native<n_exec>("exec"), native<n_execAll>("execAll");
   native<n_readFile>("readFile"), native<n_writeFile>("writeFile"), native<n_env>("env");
   native<n_environment>("environment"), native<n_futPath>("futPath");

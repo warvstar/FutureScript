@@ -42,10 +42,18 @@ static V n_present() {
 void gfxPump() {}
 #else
 #include <dlfcn.h>
-extern "C" void *objc_msgSend(), *objc_getClass(const char*), *sel_registerName(const char*);  // the Objective-C runtime
+// The Objective-C runtime, looked up when a window is first wanted (linking it costs every fut process ~3M
+// instructions at its start; AppKit, which gfx loads anyway, brings it in)
+static void* objcFn(const char* name) {
+  static void* rt = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
+  return rt ? dlsym(rt, name) : nullptr;
+}
+static void* objcSend() { static void* f = objcFn("objc_msgSend"); return f; }
+static void* objc_getClass(const char* name) { static auto f = (void* (*)(const char*))objcFn("objc_getClass"); return f(name); }
+static void* sel_registerName(const char* name) { static auto f = (void* (*)(const char*))objcFn("sel_registerName"); return f(name); }
 using id = void*;
 struct Rect { Pt o, s; };
-template <class R = id, class... A> R msg(id o, const char* sel, A... a) { return ((R(*)(id, void*, A...))(void*)objc_msgSend)(o, sel_registerName(sel), a...); }
+template <class R = id, class... A> R msg(id o, const char* sel, A... a) { return ((R(*)(id, void*, A...))objcSend())(o, sel_registerName(sel), a...); }
 static id cls(const char* name) { return objc_getClass(name); }
 static id nsstr(const char* s) { return msg(cls("NSString"), "stringWithUTF8String:", s); }
 template <class F> F cg(const char* name) { return (F)dlsym(RTLD_DEFAULT, name); }  // CoreGraphics, without its headers

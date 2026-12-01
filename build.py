@@ -55,7 +55,7 @@ def build(debug=False, wasm=False, tsan=False, threads=False):
             sys.exit(1)
     stamp.write_text(flags)
     if stale or not out.exists():
-        link = (WASM_MT_LINK if threads else WASM_LINK) if wasm else ["-lobjc", "-lcurl", "-framework", "CoreServices"]
+        link = (WASM_MT_LINK if threads else WASM_LINK) if wasm else []  # (libcurl, CoreServices and the Objective-C runtime are loaded when first used: sys.cpp, fswatch.cpp, gfx.cpp)
         subprocess.run([cxx, *(o for o in opt if o not in ("-mllvm", "-wasm-enable-sjlj")), *(str(o) for _, o in objs), *link, "-o", str(out)], check=True)
         if wasm:
             stamp_build(out, threads)
@@ -91,7 +91,7 @@ def native_run(objs, cc, objdir, opt, out):
     keep = [o for c, o in objs if c.stem not in NOT_NATIVE_RUN] + [obj]
     if run.exists() and run.stat().st_mtime >= max(o.stat().st_mtime for o in keep):
         return
-    subprocess.run(["clang++", *opt, *(str(o) for o in keep), "-lobjc", "-lcurl", "-framework", "CoreServices", "-o", str(run)], check=True)
+    subprocess.run(["clang++", *opt, *(str(o) for o in keep), "-o", str(run)], check=True)
 
 
 def client(objs, cc, objdir, opt):

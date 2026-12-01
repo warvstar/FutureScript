@@ -331,10 +331,20 @@ static std::string warmTest(const TestCase& t, uint64_t rng) {
 [[noreturn]] static void warmWorker(const std::vector<TestCase>& tests, int cmd, int rep) {
   jitForked(), traceWarm(true), gcCollect();  // (all the top level left marked live: see txnBeginTest)
   uint64_t rng = rngState();
-  for (u32 i;;) {
-    ssize_t n = read(cmd, &i, 4);
-    if (n < 0 && errno == EINTR) continue;
-    if (n != 4 || i >= tests.size()) break;
+  std::string in;  // test numbers read and not yet run (each report goes as soon as it's made: a later test may hang)
+  for (size_t at = 0;;) {
+    if (in.size() - at < 4) {
+      in.erase(0, at), at = 0;
+      char b[4096];
+      ssize_t n = read(cmd, b, sizeof b);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) break;
+      in.append(b, n);
+      continue;
+    }
+    u32 i;
+    memcpy(&i, in.data() + at, 4), at += 4;
+    if (i >= tests.size()) break;
     std::string r = warmTest(tests[i], rng);
     u32 len = (u32)r.size();
     if (!writeAll(rep, r.insert(0, (char*)&len, 4))) break;
@@ -342,12 +352,13 @@ static std::string warmTest(const TestCase& t, uint64_t rng) {
   fflush(nullptr);
   _exit(0);
 }
-// A process running tests: a warm one (cmd >= 0: it takes test after test, idle when test < 0), or one test's own.
+// A process running tests: a warm one (cmd >= 0), with the tests handed to it in order (the first is running), or one
+// test's own (cmd -1, queue its one test).
 struct TestProcess {
   pid_t pid;
   int fd, cmd = -1;
-  long test = -1;
-  double deadline = 0;
+  std::deque<size_t> queue;
+  double deadline = 0;  // the first of the queue's
   std::string buf;
 };
 struct TestResult {
@@ -355,15 +366,20 @@ struct TestResult {
   bool done = false;
 };
 // Only the parent launches jobs. A forked test inherits the compiled program and top level as before. Warm processes
-// (warm: no C libraries, no FUT_TEST_FORK) run the tests a rollback can undo, each test it can't in a process of its own.
+// (warm: no C libraries, no FUT_TEST_FORK) run the tests a rollback can undo, each test it can't in a process of its
+// own. Each warm process has up to AHEAD tests handed to it at once, so it goes from one to the next without waiting.
 static void runProcesses(const std::vector<TestCase>& tests, int limit, const TestRun& opts, bool fresh, void* nativeTop, bool warm) {
+  constexpr size_t AHEAD = 64;
   std::vector<TestProcess> procs;
   std::vector<TestResult> results(tests.size());
-  std::deque<size_t> own;  // tests a warm process gave back: each runs in a process of its own
+  std::deque<size_t> own;    // tests a warm process gave back: each runs in a process of its own
+  std::deque<size_t> again;  // tests handed to a warm process that ended before it reached them (in order)
   size_t next = 0, printed = 0;
   fflush(nullptr);
   auto pipeWas = signal(SIGPIPE, SIG_IGN);  // a process that died mid-handoff fails the write, not this one
-  auto busy = [&] { return (int)std::count_if(procs.begin(), procs.end(), [](auto& p) { return p.test >= 0; }); };
+  testsBatched(true);
+  auto count = [&](bool warmOnes) { return (int)std::count_if(procs.begin(), procs.end(), [&](auto& p) { return (p.cmd != -1) == warmOnes; }); };
+  jitFull = nullptr;  // (what it prints from here can't be taken back)
   auto inChild = [&] {  // siblings have no ends of each other's pipes
     signal(SIGPIPE, pipeWas);
     for (auto& sibling : procs) {
@@ -388,7 +404,7 @@ static void runProcesses(const std::vector<TestCase>& tests, int limit, const Te
       posix_spawn_file_actions_adddup2(&fa, 1, 2);
       if (posix_spawn(&pid, cmd.exe, &fa, nullptr, cmd.args, environ)) pid = -1;
       posix_spawn_file_actions_destroy(&fa);
-    } else pid = fork();
+    } else fflush(nullptr), pid = fork();  // (what's printed and not yet flushed isn't the child's to print)
     if (pid < 0) return close(p[0]), close(p[1]), void(result.error = "cannot start the test process\n");
     if (!pid) {
       close(p[0]);
@@ -414,14 +430,15 @@ static void runProcesses(const std::vector<TestCase>& tests, int limit, const Te
     }
     close(p[1]);
     result.done = false;
-    procs.push_back({pid, p[0], -1, (long)i, now() + opts.timeout});
+    procs.push_back({pid, p[0], -1, {i}, now() + opts.timeout});
   };
-  auto startWarm = [&]() -> TestProcess* {
+  auto startWarm = [&]() -> bool {
     int c[2], r[2];
-    if (pipe(c)) return nullptr;
-    if (pipe(r)) return close(c[0]), close(c[1]), nullptr;
+    if (pipe(c)) return false;
+    if (pipe(r)) return close(c[0]), close(c[1]), false;
+    fflush(nullptr);
     pid_t pid = fork();
-    if (pid < 0) return close(c[0]), close(c[1]), close(r[0]), close(r[1]), nullptr;
+    if (pid < 0) return close(c[0]), close(c[1]), close(r[0]), close(r[1]), false;
     if (!pid) {
       close(c[1]), close(r[0]);
       inChild();
@@ -429,28 +446,61 @@ static void runProcesses(const std::vector<TestCase>& tests, int limit, const Te
     }
     close(c[0]), close(r[1]);
     procs.push_back({pid, r[0], c[1]});
-    return &procs.back();
+    return true;
   };
   auto runnable = [&](size_t i) {
     const auto& t = tests[i];
     return t.pending.empty() && t.name.find(opts.filter) != std::string::npos && !traceCached(t);
   };
+  auto ended = [&](TestProcess& j, bool timeout) {  // j's process ended (or timed out): what it was running failed
+    close(j.fd);
+    if (j.cmd >= 0) close(j.cmd);
+    int st = 0;
+    while (waitpid(j.pid, &st, 0) < 0 && errno == EINTR) {}
+    if (j.queue.empty()) return;
+    size_t first = j.queue.front();
+    j.queue.pop_front();
+    auto& r = results[first];
+    if (j.cmd == -1) r.report = std::move(j.buf);
+    char why[128] = {};
+    if (timeout) snprintf(why, sizeof why, "timed out after %g s\n", opts.timeout);
+    else if (WIFSIGNALED(st)) snprintf(why, sizeof why, "the test process crashed: %s\n", strsignal(WTERMSIG(st)));
+    else if (j.cmd != -1 || r.report.empty() || WEXITSTATUS(st)) snprintf(why, sizeof why, "the test process exited (status %d) without a report\n", WEXITSTATUS(st));
+    r.error = why, r.done = true;
+    again.insert(again.end(), j.queue.begin(), j.queue.end()), std::sort(again.begin(), again.end());
+  };
   while (printed < tests.size()) {
-    while (busy() < limit) {
-      if (!own.empty()) { startOwn(own.front()), own.pop_front(); continue; }
-      if (next >= tests.size()) break;
-      size_t i = next;
-      if (!runnable(i)) { results[next++].done = true; continue; }
-      if (!warm) { next++, startOwn(i); continue; }
+    while (!own.empty() && count(false) < limit) startOwn(own.front()), own.pop_front();
+    for (;;) {  // hand out tests: to the warm process with the fewest, while it has fewer than AHEAD
+      size_t i;
+      if (!again.empty()) i = again.front();
+      else {
+        while (next < tests.size() && !runnable(next)) results[next++].done = true;
+        if (next >= tests.size()) break;
+        i = next;
+      }
+      if (!warm) {
+        if (count(false) >= limit) break;
+        again.empty() ? (void)next++ : again.pop_front();
+        startOwn(i);
+        continue;
+      }
       TestProcess* w = nullptr;
-      for (auto& p : procs) if (p.cmd >= 0 && p.test < 0) { w = &p; break; }
-      if (!w && !(w = startWarm())) { warm = false; continue; }  // (no warm process: each in its own, as before)
+      for (auto& p : procs)
+        if (p.cmd >= 0 && (!w || p.queue.size() < w->queue.size())) w = &p;
+      if ((!w || !w->queue.empty()) && count(true) < limit) {
+        if (!startWarm()) { warm = false; continue; }  // (no warm process: each in its own, as before)
+        w = &procs.back();
+      }
+      if (!w || w->queue.size() >= AHEAD) break;
       u32 n = (u32)i;
-      if (!writeAll(w->cmd, std::string((char*)&n, 4))) { kill(w->pid, SIGKILL), w->test = (long)i; next++; continue; }  // (reaped below)
-      next++, w->test = (long)i, w->deadline = now() + opts.timeout;
+      if (!writeAll(w->cmd, std::string((char*)&n, 4))) { kill(w->pid, SIGKILL), close(w->cmd), w->cmd = -2; continue; }  // (reaped below)
+      again.empty() ? (void)next++ : again.pop_front();
+      if (w->queue.empty()) w->deadline = now() + opts.timeout;
+      w->queue.push_back(i);
     }
-    if (next >= tests.size() && own.empty())  // nothing left to hand out: idle warm processes end
-      for (auto& p : procs) if (p.cmd >= 0 && p.test < 0) close(p.cmd), p.cmd = -2;
+    if (next >= tests.size() && own.empty() && again.empty())  // nothing left to hand out: idle warm processes end
+      for (auto& p : procs) if (p.cmd >= 0 && p.queue.empty()) close(p.cmd), p.cmd = -2;
     // Reports, pending tests and cache updates remain in declaration order, whatever order the processes finish.
     while (printed < next && results[printed].done) {
       auto& r = results[printed];
@@ -465,46 +515,37 @@ static void runProcesses(const std::vector<TestCase>& tests, int limit, const Te
     double deadline = 1e300;
     for (auto& j : procs) {
       fds.push_back({j.fd, POLLIN, 0});
-      if (j.test >= 0) deadline = std::min(deadline, j.deadline);
+      if (!j.queue.empty()) deadline = std::min(deadline, j.deadline);
     }
-    int ready = poll(fds.data(), fds.size(), deadline == 1e300 ? -1 : (int)(std::max(0., deadline - now()) * 1000) + 1);
+    int ready = poll(fds.data(), fds.size(), 0);  // (what's ready now, else flush what's printed and wait)
+    if (ready == 0) fflush(stdout), ready = poll(fds.data(), fds.size(), deadline == 1e300 ? -1 : (int)(std::max(0., deadline - now()) * 1000) + 1);
     if (ready < 0 && errno == EINTR) continue;
     for (size_t i = procs.size(); i-- > 0;) {
       auto& j = procs[i];
-      bool timeout = j.test >= 0 && now() >= j.deadline;
+      bool timeout = !j.queue.empty() && now() >= j.deadline;
       if (timeout) kill(j.pid, SIGKILL);
       else if (fds[i].revents) {
-        char buf[8192];
+        char buf[65536];
         ssize_t n = read(j.fd, buf, sizeof buf);
         if (n < 0 && errno == EINTR) continue;
         if (n > 0) {
           j.buf.append(buf, n);
           if (j.cmd == -1) continue;  // one test's own process: its report ends when it exits
-          for (u32 len; j.buf.size() >= 4 && j.buf.size() >= 4 + (len = *(u32*)j.buf.data());) {  // a warm process's reports
-            std::string r = j.buf.substr(4, len);
-            j.buf.erase(0, 4 + len);
-            if (j.test < 0) continue;
-            if (r == "b") own.push_back((size_t)j.test);
-            else results[j.test].report = std::move(r), results[j.test].done = true;
-            j.test = -1;
+          size_t at = 0;
+          for (u32 len; j.buf.size() - at >= 4 && j.buf.size() - at >= 4 + (len = *(u32*)(j.buf.data() + at));) {  // a warm process's reports
+            std::string r = j.buf.substr(at + 4, len);
+            at += 4 + len;
+            if (j.queue.empty()) continue;
+            size_t t = j.queue.front();
+            j.queue.pop_front(), j.deadline = now() + opts.timeout;
+            if (r == "b") own.push_back(t);
+            else results[t].report = std::move(r), results[t].done = true;
           }
+          j.buf.erase(0, at);
           continue;
         }
       } else continue;
-      // It ended (or timed out).
-      close(j.fd);
-      if (j.cmd >= 0) close(j.cmd);
-      int st = 0;
-      while (waitpid(j.pid, &st, 0) < 0 && errno == EINTR) {}
-      if (j.test >= 0) {
-        auto& r = results[j.test];
-        if (j.cmd == -1) r.report = std::move(j.buf);
-        char why[128] = {};
-        if (timeout) snprintf(why, sizeof why, "timed out after %g s\n", opts.timeout);
-        else if (WIFSIGNALED(st)) snprintf(why, sizeof why, "the test process crashed: %s\n", strsignal(WTERMSIG(st)));
-        else if (j.cmd != -1 || r.report.empty() || WEXITSTATUS(st)) snprintf(why, sizeof why, "the test process exited (status %d) without a report\n", WEXITSTATUS(st));
-        r.error = why, r.done = true;
-      }
+      ended(j, timeout);
       procs.erase(procs.begin() + i);
     }
   }
@@ -513,11 +554,18 @@ static void runProcesses(const std::vector<TestCase>& tests, int limit, const Te
     if (p.cmd >= 0) close(p.cmd);
     while (waitpid(p.pid, nullptr, 0) < 0 && errno == EINTR) {}
   }
-  signal(SIGPIPE, pipeWas);
+  signal(SIGPIPE, pipeWas), testsBatched(false);
 }
 // fut test: the top level runs once, then each `test` block in order (main() is not called), each in its own process.
+static char** mainArgv;
 static int runTests(const TestRun& o) {
   testsBegin(o);
+  if (childTest < 0 && !preflight && !getenv("FUT_JIT_MB"))  // out of room compiling: again, with all of it
+    jitFull = [] {
+      char exe[4096];
+      uint32_t n = sizeof exe;
+      if (!_NSGetExecutablePath(exe, &n)) fflush(nullptr), setenv("FUT_JIT_MB", "128", 1), execv(exe, mainArgv);
+    };
   // Keep native libraries and their constructors out of the forking process. A fresh exec validates
   // every binding and runs the real top level; a test that touches the host execs before doing so.
   TestSettings settings;
@@ -575,6 +623,10 @@ static int runTests(const TestRun& o) {
     for (auto& d : c.packages)
       if (const Package* p = packageAt(d))
         for (auto& m : p->mods) fresh |= m.kind == "c";
+  // libcurl and AppKit load when first used, and with them the Objective-C runtime, which won't start in a process
+  // forked from one with threads: a program that may fetch or open a window has it loaded here, before the forks.
+  for (const char* f : {"fetch", "fetchAll", "window"})
+    if (traceNames(f)) { sysPreload(); break; }
   bool warm = !fresh && !hasTestLibraries && !getenv("FUT_TEST_FORK");
   runProcesses(c.tests, settings.jobs, o, fresh, hasTestLibraries ? c.chunk : nullptr, warm);
   jitRetire((u32*)c.chunk);
@@ -935,6 +987,7 @@ static int profileRuns(const char* mode, const std::string& out, std::vector<std
 }
 int fsWatchRun(const char* dir);  // fswatch.cpp
 int main(int argc, char** argv) {
+  mainArgv = argv;
   if (argc == 3 && std::string_view(argv[1]) == "--watch-files") return fsWatchRun(argv[2]);  // (watchFiles' process)
   onCrash();
   findStd();
@@ -1050,6 +1103,7 @@ int main(int argc, char** argv) {
     }
   }
   if (testMode && !isolateSeed) isolateSeed = 1;
+  if (testMode) jitReserve(32 << 20);  // (it forks: a smaller JIT region forks faster. Peak in this repo's suite: 3 MB)
   if (!ablateName.empty() && ablateAs < 0) {  // two runs, f's results kept and returned (runs.fut's ablate)
     if (profilePath.empty() || replayLog.empty() || record)
       return fputs("fut: --ablate f runs the program twice: give --profile out and --replay log (only a replay does the same work again)\n", stderr), 2;
