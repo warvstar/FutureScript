@@ -595,20 +595,10 @@ void noteShape(uint8_t* s, int which, V v) {
   int was = sh >> (4 * which) & 15, now = valueShape(v);
   if (was != now) __atomic_store_n(s, uint8_t((sh & ~(15 << (4 * which))) | (was ? 15 : now) << (4 * which)), __ATOMIC_RELAXED);
 }
-// Tier 1's arithmetic sites' feedback: a byte each, never freed (code compiled from here may name it at any time)
-uint8_t* arithSite() {
-  static Mutex mu;
-  static uint8_t *at = nullptr, *end = nullptr;
-  Locked g(mu);
-  if (at == end) at = (uint8_t*)calloc(4096, 1), end = at + 4096;
-  return at++;
-}
-// op: the operator, and (bits 8..) the arithmetic site it is at, whose feedback notes the operands (tier 1's slow path)
+// op: the operator, and (bits 8..) the inline cache of the arithmetic site it is at (CState::arithSite), whose byte
+// in icSaw notes the operands' shapes (tier 1's slow path; an arithmetic site's cache is no field's)
 static V rt_binop(V a, V b, uint64_t op) {
-  if (op >> 8) {
-    uint8_t* s = (uint8_t*)(uintptr_t)(op >> 8);
-    noteShape(s, 0, a), noteShape(s, 1, b), op &= 255;
-  }
+  if (u32 ic = u32(op >> 8); ic && ic < MAXIC) noteShape(&icSaw[ic], 0, a), noteShape(&icSaw[ic], 1, b), op &= 255;
   static const char* ops[] = {"+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&", "|", "^", "<<", ">>"};
   if (op >= O_BAND) {  // integer operators: on whole numbers (exact up to 2^53), computed in 64 bits
     auto whole = [](V v) { return isNum(v) && std::fabs(num(v)) < 9.2e18 && num(v) == std::trunc(num(v)); };
@@ -695,6 +685,7 @@ static V boundMethod(V o, Fn* m) {
   return box(c);
 }
 enum { SAW_INST = 1, SAW_MAP = 2, SAW_VEC = 4, SAW_OTHER = 8 };
+uint8_t arithShapes(int ic) { return ic > 0 && ic < MAXIC ? __atomic_load_n(&icSaw[ic], __ATOMIC_RELAXED) : 0; }
 uint8_t fieldSaw(int ic) { return ic > 0 && ic < MAXIC ? __atomic_load_n(&icSaw[ic], __ATOMIC_RELAXED) & 15 : 0; }
 static void noteSaw(IC* ic, V o) {
   ptrdiff_t i = ic - vm->ics;

@@ -220,9 +220,9 @@ struct Gen : CState {
   }
 
   // ---- operators: r0 = left, r1 = right (or the literal `lit`). Two numbers: inline; anything else: rt_binop ----
-  void slowOp(int op, uint8_t* site = nullptr) {  // (site: rt_binop notes its operands' shapes)
+  void slowOp(int op, int site = 0) {  // (site: the cache rt_binop notes its operands' shapes at)
     if (hasLit) barg(1, box(lit));
-    karg(2, op | (uint64_t)(uintptr_t)site << 8), helper(H_BINOP);
+    karg(2, op | (uint64_t)site << 8), helper(H_BINOP);
   }
   bool checks(bool lnum, bool rnum) {  // leaves "both are numbers" (i32) if that needs checking
     bool l = !lnum, r = !rnum && !hasLit;
@@ -240,7 +240,7 @@ struct Gen : CState {
   }
   void binop(int o, bool lnum = false, bool rnum = false) {
     if (o >= O_BAND || o == O_MOD) return slowOp(o), (void)(hasLit = false);  // integer operators and %: in rt_binop
-    uint8_t* site = arithSite(o, lnum, rnum, false);
+    int site = arithSite(o, lnum, rnum);
     if (checks(lnum, rnum)) open(IF, I64, LIKELY), fast(o), op(ELSE), slowOp(o, site), get(R0), close();
     else fast(o);
     set(R0), hasLit = false;
@@ -263,8 +263,8 @@ struct Gen : CState {
   // ---- conditions and control flow (structured: blocks, and br to the depth they were opened at) ----
   Cond compareCond(int o, bool lnum, bool rnum) {
     auto cmp = [&] { operands(), op(CMP[o - O_EQ]); };
-    arithSite(o, lnum, rnum, false);
-    if (checks(lnum, rnum)) open(IF, I32, LIKELY), cmp(), op(ELSE), slowOp(o), truthy(), close();
+    int site = arithSite(o, lnum, rnum);
+    if (checks(lnum, rnum)) open(IF, I32, LIKELY), cmp(), op(ELSE), slowOp(o, site), truthy(), close();
     else cmp();
     return hasLit = false, Cond{};
   }
@@ -369,7 +369,7 @@ struct Gen : CState {
   bool isFReg(int h) { return h >= 0 && h < (int)F->wnum.size() && F->wnum[h]; }
   void fpAssign(int h, int o, bool rnum, bool lnum) {  // local h op= r1 (or the literal): two numbers stay in the f64 local
     u32 L = wl(h);
-    uint8_t* site = arithSite(o, lnum, rnum, false);
+    int site = arithSite(o, lnum, rnum);
     auto right = [&] { hasLit ? (op(F64_CONST), f64(lit)) : (get(R0 + 1), op(F64_REINTERPRET)); };
     if (lnum && rnum) return get(L), right(), op(F64_ADD + o), set(L), void(hasLit = false);  // (known numbers: no check)
     get(L), get(L), op(F64_EQ);  // a number (a NaN takes the slow path, which handles it too)

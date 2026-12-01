@@ -475,7 +475,7 @@ constexpr u32 OSROFF = IOFF(MAXIC);  // (native) vm->osr; vm->osrBuf just after 
 constexpr u32 PADOFF = OSROFF + 8 + 8 * 64;  // (native) vm->padTo; vm->padBuf just after it
 uint8_t valueShape(V v);  // 1 a number, 2..4 an f32s of that many, 15 anything else (arithmetic feedback)
 void noteShape(uint8_t* s, int which, V v);  // operand which's nibble in s: v's shape (15 once it was two)
-uint8_t* arithSite();  // a byte for an arithmetic site's operand shapes (rt_binop notes them when tier 1 passes it)
+uint8_t arithShapes(int ic);  // an arithmetic site's operand shapes, as rt_binop noted them in its cache's byte
 bool fieldDefault(int ic, uint64_t header, V* out);  // the default a field read there returned for instances with that header
 uint8_t fieldSaw(int ic);  // what a field read's slow path has seen there: 1 an instance, 2 a map, 4 a vector, 8 else
 int newIC(bool set = false);  // set: a field store's, which must miss while a transaction is open

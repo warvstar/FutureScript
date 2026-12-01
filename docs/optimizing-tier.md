@@ -458,7 +458,7 @@ A guard that fails rebuilds tier 1's state at that operation and continues in ti
   redundant phi SCCs) makes them that value. Not on wasm, whose lowering would emit the re-entered loop again in its
   dispatcher.
 
-- **Vectors taken apart.** Natively, a check of an arithmetic operand that fails first notes what the operand was
+- **Vectors taken apart.** A check of an arithmetic operand that fails first notes what the operand was
   (`gen_ir.h guard`: a number, an f32s of 2 to 4, or anything else; `Tier::shapes`), counted at that operation's
   tick even where `mergeChecks` or a hoisted copy of the check resumes at an earlier one. A recompile where vec2f to
   vec4f were seen works on their numbers: an operand checked to be such an f32s (`C_VEC`) gives its numbers
@@ -471,12 +471,14 @@ A guard that fails rebuilds tier 1's state at that operation and continues in ti
   flags 1) and read straight. Learning a vector at a tick
   doesn't count against the 4 recompiles (up to 16 more); if its checks fail 4 times again with the same shapes, the
   tick goes generic (`Tier::vecBad`). A class's `a*x + b*y + o` test on vec4f fields: 595 to 19 ms for 2M calls, no
-  f32s made; rpghero's `Frustum.intersectsBox`: 804 to 33 ns a call (`tests/opt_vec.fut`). Not on wasm yet (no
-  deopt feedback there).
+  f32s made; rpghero's `Frustum.intersectsBox`: 804 to 33 ns a call (`tests/opt_vec.fut`). On wasm, which has no
+  deopt feedback, the shapes come from tier 1 (below), and a failed `C_VEC` goes on in pass 2: a vec3f step and
+  length in a loop, 387 to 150 ms for 2M calls.
 
-- **Tier 1's feedback, before any deopt.** Tier 1's slow path for `+ - * /` and `< <= > >=` (natively, outside
-  patches) passes rt_binop a byte for its site, where it notes its operands' shapes as `Tier::shapes` keeps them
-  (`arithSite`, `Fun::arithSites` in parse order; `gen_ir.h arithFed`). The first compile then takes vectors apart
+- **Tier 1's feedback, before any deopt.** Tier 1's slow path for `+ - * /` and `< <= > >=` (natively and on
+  wasm; not in patches, which have no tier 2) passes rt_binop an inline cache for its site, whose `icSaw` byte notes
+  its operands' shapes as `Tier::shapes` keeps them (`arithSite`, `Fun::arithSites` in parse order; `gen_ir.h
+  arithFed`). A cache's index, not a pointer, so code that a patch moves elsewhere still names it. The first compile then takes vectors apart
   where tier 1 saw them, and doesn't check an operand to be a number where tier 1 saw something else there (a string
   joined, a list compared): no recompile learns either one check at a time. A field read's slow path also notes
   what it saw (`fieldSaw`) and the declared default it returned for a field never assigned (`fieldDefault`: a

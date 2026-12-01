@@ -204,7 +204,7 @@ struct LowerWasm : Passes {
     switch (i.op) {
       case ir::CALL: case ir::CALLW: case ir::CONSTRUCT: case ir::HELPER: case ir::POLL: case ir::FIELD: case ir::INDEX:
       case ir::LISTPUSH: case ir::COLLECT: case ir::NEG: case ir::TYPECHK: case ir::FUEL: case ir::EFFIN: case ir::CAPSTORE:
-      case ir::INVENTER: case ir::REENTER: return true;
+      case ir::INVENTER: case ir::REENTER: case ir::VECMAKE: return true;
       case ir::BIN: return !(i.flags == 3 && i.sub != O_MOD && i.sub < O_BAND);
       case ir::BRANCH: return (i.sub == ir::C_CMP && i.flags != 3) || i.sub == ir::C_POLL;
       default: return false;
@@ -659,6 +659,16 @@ struct LowerWasm : Passes {
         return def(v);
       }
       case ir::POLL: return pollIf(v);
+      case ir::VECLANE:  // number k of f32s a (its C_VEC dominates), as an f64
+        if (!live) return;
+        push(i.a, I32), mem(I32_LOAD, 2, BUF_P), mem(F32_LOAD, 2, u32(4 * i.k)), op(F64_PROMOTE_F32);
+        return def(v);
+      case ir::F32R: if (!live) return; push(i.a, F64), op(F32_DEMOTE_F64), op(F64_PROMOTE_F32); return def(v);
+      case ir::VECMAKE:  // vec2f..vec4f of the numbers (n_vec2..: they're f32s already)
+        if (!live) return;
+        for (int a : i.args) push(a, I64);
+        callH(H_VEC2 + (int)i.k - 2);
+        return def(v);
       case ir::FUEL: {
         u32 at = vo(&vm->fuel);
         vmb(), vmb(), mem(I64_LOAD, 3, at), i64c(1), op(I64_SUB), tee(R0), mem(I64_STORE, 3, at);
@@ -854,6 +864,15 @@ struct LowerWasm : Passes {
         return;
       }
       case ir::C_NOTXN: return vmb(), mem(I32_LOAD, 2, vo(&vm->txn)), op(I32_EQZ);
+      case ir::C_VEC:  // an object, a buffer, of f32s (et 'f'), not gone (the byte after et), of k (flags 1: k or more)
+        push(i.a, I64), set(R0), isPtr(R0, true), open(IF, I32);
+        addr(R0), mem(I32_LOAD8_U, 0, 0), i32c((int32_t)K::Buf), op(I32_EQ), open(IF, I32);
+        addr(R0), mem(I32_LOAD16_U, 1, BUF_ET), i32c('f'), op(I32_EQ), open(IF, I32);
+        addr(R0), mem(I32_LOAD, 2, BUF_N), i32c((int32_t)i.k), op(i.flags & 1 ? I32_GE_U : I32_EQ);
+        op(ELSE), i32c(0), close();
+        op(ELSE), i32c(0), close();
+        op(ELSE), i32c(0), close();
+        return;
       case ir::C_KIND:
         push(i.a, I64), set(R0), isPtr(R0, true), open(IF, I32);
         addr(R0), mem(i.flags & 1 ? I32_LOAD16_U : I32_LOAD8_U, i.flags & 1 ? 1 : 0, 0), i32c((int32_t)i.k), op(I32_EQ);

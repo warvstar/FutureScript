@@ -289,8 +289,8 @@ u32 hotCalls();             // HOT, or FUT_HOT's (natively; wasm: hotAt)
 constexpr int SEED_CALLS = 32;  // a seeded function's calls before tier 2 (seedHot): enough for its caches to see its types
 struct TryAt { int r = 0, pc = 0, done = 0; };  // a try being compiled: its record's first slot, branches to patch
 struct FieldSite { int64_t sym; int ic; bool set; };  // a field access tier 1 compiled, and its inline cache (opt's feedback)
-// tier 1's arithmetic or comparison (CState::fedOp): the byte its operands' shapes are noted in (noteShape), or nullptr
-struct ArithSite { uint8_t* shapes; int op; };
+// tier 1's arithmetic or comparison (CState::fedOp): the inline cache its operands' shapes are noted at (arithShapes), or 0
+struct ArithSite { int ic; int op; };
 // A lambda tier 1 compiled in a function, for compiling that function again (tiering): its Fn, its captures (by name:
 // a tiering parse may keep a local elsewhere), and the parser's state just past its body, which a tiering parse resumes from rather
 // than compile the body again (positions: offsets into the function's text; fn nullptr: it can't).
@@ -422,13 +422,12 @@ struct CState {
   const std::vector<ArithSite>* arithFeedback = nullptr;  // tiering: what tier 1's arithmetic saw
   // + - * / and < <= > >=: the operators whose operands tier 1 notes (arithSite) for the optimizing tier (arithFed)
   static bool fedOp(int op) { return op <= O_DIV || (op >= O_LT && op <= O_GE); }
-  // tier 1: the feedback byte for such an operator whose operands may not be numbers, kept in order with the others.
-  // None where code may run with memory elsewhere (a patch, which has no tier 2: noTier), and for wasm (note: false)
-  // yet, whose code a client may run that way too.
-  uint8_t* arithSite(int op, bool lnum, bool rnum, bool note = true) {
-    if (!fedOp(op)) return nullptr;
-    uint8_t* s = !note || noTier || (lnum && rnum) ? nullptr : ::arithSite();
-    return F->arithSites.push_back({s, op}), s;
+  // tier 1: the inline cache that notes such an operator's operands, if they may not be numbers (0: none, and where
+  // there is no tier 2 to read it: noTier), kept in order with the others
+  int arithSite(int op, bool lnum, bool rnum) {
+    if (!fedOp(op)) return 0;
+    int ic = noTier || (lnum && rnum) ? 0 : cache();
+    return F->arithSites.push_back({ic, op}), ic;
   }
   const std::vector<FieldSite>* callFeedback = nullptr;  // tiering: what tier 1's method call caches saw
   const std::vector<LambdaSite>* lambdaFeedback = nullptr;  // tiering: tier 1's lambdas in the function (lambda())

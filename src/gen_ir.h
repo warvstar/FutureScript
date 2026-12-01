@@ -355,11 +355,6 @@ struct Gen : CState {
   // (VECLANE), each result rounded to an f32 (F32R) as elementwise stores it. The f32s (VECMAKE) is made only if
   // something keeps it; reading its fields (v.x, v.zy) takes its numbers while nothing else has it (freshVec). So a
   // vector expression makes no f32s for its parts.
-#if __wasm__
-  static constexpr bool nativeVecs = false;  // (not on wasm yet: lower_wasm.h has no vectors)
-#else
-  static constexpr bool nativeVecs = true;
-#endif
   int loopsBegun = 0;
   std::map<int, int> vecFresh;  // VECMAKE -> loopsBegun when made
   int known(int v) {  // v's width if it is a VECMAKE (an f32s of that many, live: nothing frees what it made)
@@ -393,7 +388,7 @@ struct Gen : CState {
     if (pass != 1 || !arithFeedback || n >= arithFeedback->size()) return 0;
     const ArithSite& s = (*arithFeedback)[n];
     if (s.op != op) return arithFeedback = nullptr, 0;  // (the parses differ: no more feedback)
-    return s.shapes ? __atomic_load_n(s.shapes, __ATOMIC_RELAXED) : 0;
+    return arithShapes(s.ic);
   }
   // a and b checked to be numbers, unless tier 1 saw that one wasn't a number or a vector (fed's nibble 15: a
   // string, say) there: a check that would only fail. noted: each check's failure notes its operand (guard).
@@ -404,7 +399,7 @@ struct Gen : CState {
   }
   // fed: tier 1's shapes here (arithFed), so a first compile takes vectors apart too; a deopt's (Tier::shapes) win
   int vecOp(int op, int a, int b, bool lnum, bool rnum, uint8_t fed) {  // a op b on numbers, or 0
-    if (pass != 1 || op > O_DIV || !nativeVecs) return 0;
+    if (pass != 1 || op > O_DIV) return 0;
     int fa = freshVec(a), fb = freshVec(b);
     uint8_t sh = speculate ? fed : 0;
 #if !__wasm__
@@ -440,7 +435,7 @@ struct Gen : CState {
   bool vecMake(int base, int n) {
     fn.line = line();
     tick();
-    if (pass != 1 || !speculate || !nativeVecs) return false;
+    if (pass != 1 || !speculate) return false;
     std::vector<int> l;
     for (int i = 0; i < n; i++) {
       int a = fn.R(fn.read(1000 + base + 1 + i));
@@ -769,7 +764,7 @@ struct Gen : CState {
     tick();
     std::vector<IC> cs = fieldCache(sym, set);
     if (!set && pass == 1 && vecField(sym)) return;
-    if (!set && fieldNever && nativeVecs && vecRead(sym)) return;
+    if (!set && fieldNever && vecRead(sym)) return;
     if (!cs.empty()) {
       auto fail = [&](ir::Ins b) { targets[seq - 1].push_back(fn.branch(b)); };
       int o = rd(0);

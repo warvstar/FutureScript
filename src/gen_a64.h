@@ -225,16 +225,16 @@ struct Gen : CState {
     if (l < 0) l = rd == 0 ? 2 : 0, E(fmovdx(l, 0));
     return {(u32)l, d1Right(rd)};
   }
-  void slowOp(const Jumps& slow, int op, uint8_t* site = nullptr) {  // the rt_binop path, reached by the branches in slow
+  void slowOp(const Jumps& slow, int op, int site = 0) {  // the rt_binop path, reached by the branches in slow
     for (int j : slow) patch(j);
     if (hasLit) imm(1, box(lit));
-    imm(2, op | (uint64_t)(uintptr_t)site << 8), helper(H_BINOP);  // (site: its operands' shapes are noted)
+    imm(2, op | (uint64_t)site << 8), helper(H_BINOP);  // (site: the cache its operands' shapes are noted at)
   }
   void binop(int op, bool lnum = false, bool rnum = false) {  // lnum/rnum: x0/x1 known to be numbers
     if (op >= O_BAND) return slowOp({}, op), (void)(hasLit = false);  // integer operators: in rt_binop
     Jumps slow;
     int done = -1;
-    uint8_t* site = arithSite(op, lnum, rnum);
+    int site = arithSite(op, lnum, rnum);
     if (op != O_MOD) {
       auto [l, r] = numCheck(slow, lnum, rnum);
       if (op <= O_DIV) E(farith(op, 0, l, r)), E(fmovxd(0, 0));
@@ -264,7 +264,7 @@ struct Gen : CState {
   // ---- conditions and control flow ----
   Cond compareCond(int op, bool lnum, bool rnum) {  // `a < b {`: compare and branch, no boolean built
     Jumps no, slow;
-    uint8_t* site = arithSite(op, lnum, rnum);
+    int site = arithSite(op, lnum, rnum);
     auto [l, r] = numCheck(slow, lnum, rnum);
     E(fcmp(l, r)), no.push_back(E(bcond(CC[op - O_EQ] ^ 1)));
     if (slow.n) {
@@ -373,7 +373,7 @@ struct Gen : CState {
   void fpAssign(int h, int op, bool rnum, bool lnum) {  // local in d-register h op= x1 (lnum, rnum: known numbers)
     u32 d = dOf(h);
     int rd = mir(1);
-    uint8_t* site = arithSite(op, lnum, rnum);
+    int site = arithSite(op, lnum, rnum);
     if (lnum && rnum) return (void)E(farith(op, d, d, d1Right(rd))), void(hasLit = false);
     Jumps slow;
     E(fmovxd(9, d)), E(mvn(9, 9)), E(tstq(9)), slow.push_back(E(bcond(EQ)));  // off the d -> d dependency chain
