@@ -644,7 +644,6 @@ struct Rec {
 std::vector<Rec> records(const std::string& text);
 std::vector<std::string> passes(const std::vector<Rec>& recs);  // in order
 }  // namespace prof
-int perfReport(const std::vector<prof::Rec>& recs, bool json, bool check, const std::string& baseline, const std::string& mainFile);  // perf.cpp: fut perf
 void profileNote(const std::string& json);  // profile.cpp: a record of the profile's (when profiling)
 int profileCounter(const char* name);  // profile.cpp: a per-frame counter of the profile's, -1 when not profiling
 void profileAdd(int id, int64_t n);

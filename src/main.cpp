@@ -1011,8 +1011,28 @@ static int runPasses(const std::vector<std::string>& passes, int repeat, const s
   }
   return status;
 }
+// std/tools/<name>.fut run with args (this binary, its output the command's): fut's tools written in fut
+static int runTool(const char* name, const std::vector<std::string>& args) {
+  std::string tool = stdRoot + "/tools/" + name + ".fut";
+  struct stat st;
+  if (stdRoot.empty() || stat(tool.c_str(), &st)) return fprintf(stderr, "fut %s: can't find %s (std/ beside build/, or $FUT_STD)\n", name, tool.c_str()), 2;
+  char exe[PATH_MAX];
+  uint32_t n = sizeof exe;
+  if (_NSGetExecutablePath(exe, &n)) return fprintf(stderr, "fut %s: where is this binary?\n", name), 2;
+  std::vector<std::string> a = {exe, tool};
+  a.insert(a.end(), args.begin(), args.end());
+  std::vector<char*> av;
+  for (auto& x : a) av.push_back(x.data());
+  av.push_back(nullptr);
+  pid_t pid;
+  fflush(nullptr);
+  if (int e = posix_spawn(&pid, exe, nullptr, nullptr, av.data(), environ)) return errno = e, perror(name), 2;
+  int ws;
+  while (waitpid(pid, &ws, 0) < 0) if (errno != EINTR) return perror(name), 2;
+  return WIFEXITED(ws) ? WEXITSTATUS(ws) : 2;
+}
 // fut perf [--json] [--check] [--baseline report.json] [--replay log] [--repeat n] [--save run.prof] (file.fut
-// [args...] | run.prof): bad patterns in hot code (perf.cpp), from a counts, a wall and a samples pass (runPasses: of
+// [args...] | run.prof): bad patterns in hot code (std/tools/perf.fut), from a counts, a wall and a samples pass (runPasses: of
 // the replay, when given, so all three do the same work), or from a profile that has them
 static int perfCommand(int argc, char** argv) {
   bool json = false, check = false;
@@ -1029,21 +1049,29 @@ static int perfCommand(int argc, char** argv) {
     else return fprintf(stderr, "fut perf: unknown option %s\n", argv[i]), 2;
   }
   if (i >= argc) return fputs("usage: fut perf [--json] [--check] [--baseline report.json] [--replay log] [--repeat n] [--save run.prof] (file.fut [args...] | run.prof)\n", stderr), 2;
-  std::string target = argv[i], text, mainFile = target;
+  std::string target = argv[i], text, mainFile;
   if (target.ends_with(".prof")) {
     if (!readFile(target, text)) return fprintf(stderr, "fut perf: can't read %s\n", target.c_str()), 2;
-    mainFile = "";
   } else {
+    mainFile = target;
     std::vector<std::string> rest;
     if (!replay.empty()) rest = {"--replay", replay};
     rest.insert(rest.end(), argv + i, argv + argc);
     if (int st = runPasses({"counts", "wall", "samples"}, repeat, rest, text, !replay.empty(), true, "fut perf"); st > 1 || text.empty()) return st ? st : 1;
     if (!save.empty() && !(std::ofstream(save) << text)) return fprintf(stderr, "fut perf: cannot write %s\n", save.c_str()), 2;
   }
-  auto recs = prof::records(text);
-  if (mainFile.empty())
-    for (auto& r : recs) if (r.type == "fn" && r.str("name") == "<top>") { mainFile = r.str("file"); break; }
-  return perfReport(recs, json, check, baseline, mainFile);
+  // the report: std/tools/perf.fut, from the profile (a temporary copy of what the passes wrote, unless saved)
+  std::string prof = target.ends_with(".prof") ? target : !save.empty() ? save : "/tmp/fut-perf-" + std::to_string(getpid()) + ".prof";
+  if (prof != target && prof != save && !(std::ofstream(prof) << text)) return fprintf(stderr, "fut perf: cannot write %s\n", prof.c_str()), 2;
+  std::vector<std::string> a = {"--"};
+  if (json) a.push_back("--json");
+  if (check) a.push_back("--check");
+  if (!baseline.empty()) a.push_back("--baseline"), a.push_back(baseline);
+  if (!mainFile.empty()) a.push_back("--main"), a.push_back(mainFile);
+  a.push_back(prof);
+  int st = runTool("perf", a);
+  if (prof != target && prof != save) unlink(prof.c_str());
+  return st;
 }
 static int profilePasses(const std::vector<std::string>& passes, int repeat, const std::string& out, const std::vector<std::string>& rest) {
   std::string all;
@@ -1058,7 +1086,7 @@ int main(int argc, char** argv) {
   if (argc > 1 && (std::string_view(argv[1]) == "check" || std::string_view(argv[1]) == "refs"))
     return inspectCommand(argc, argv, std::string_view(argv[1]) == "refs");
   if (argc > 1 && std::string(argv[1]) == "explain") return explain(argc > 2 ? argv[2] : nullptr);  // an error code's rule and fix
-  if (argc > 1 && std::string(argv[1]) == "perf") return perfCommand(argc, argv);  // bad patterns in hot code (perf.cpp)
+  if (argc > 1 && std::string(argv[1]) == "perf") return perfCommand(argc, argv);  // bad patterns in hot code (std/tools/perf.fut)
   if (argc > 1 && std::string(argv[1]) == "worker") return workerCommand(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "init") return initCommand(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "profile" && argc == 6 && std::string(argv[2]) == "import" && std::string(argv[4]) == "-o")

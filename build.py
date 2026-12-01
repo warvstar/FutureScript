@@ -20,7 +20,7 @@ WASM_LINK = ["-mexec-model=reactor", "-lsetjmp", "-Wl,--export=__stack_pointer",
 # any thread runs (reserved, touched as used): growing it while threads run is slow to reach the others (sbrk)
 WASM_MT_FLAGS = ["--target=wasm32-wasip1-threads", "-pthread", *WASM_FLAGS[1:]]
 WASM_MT_LINK = [*WASM_LINK, "-Wl,--import-memory,--shared-memory,--max-memory=4294967296"]
-NATIVE_ONLY, WASM_ONLY = {"main.cpp", "jit.cpp", "lsp.cpp", "sys.cpp", "patch.cpp", "run.cpp", "perf.cpp"}, {"wasm.cpp", "interp.cpp"}
+NATIVE_ONLY, WASM_ONLY = {"main.cpp", "jit.cpp", "lsp.cpp", "sys.cpp", "patch.cpp", "run.cpp"}, {"wasm.cpp", "interp.cpp"}
 COMPILER = {"compile", "opt", "api", "pkg", "testcache"}  # the compiler's files: not in "fut-abi" (stamp_build)
 NOT_NATIVE_RUN = COMPILER | {"main", "lsp"}  # what build/fut-run leaves out (src/run.cpp stands in for it): it neither compiles nor drives
 NOT_RUN = COMPILER | {"interp"}  # what fut-run.wasm leaves out (client.cpp stands in for it): it neither compiles nor interprets
@@ -1206,7 +1206,7 @@ def runner_codes(exe):
     src = "".join(p.read_text() for p in sorted((ROOT / "src").glob("*.[ch]*")) if p.name != "errors.cpp")
     used = set(re.findall(r'"@([a-z-]+) ', src)) | {"manifest"}  # pkg.cpp appends [manifest] itself
     used |= set(re.findall(r'"(gpu-[a-z]+)"', (ROOT / "src" / "gpu_flow.cpp").read_text()))  # warnings and notes
-    used |= set(re.findall(r'"(hot-[a-z]+)"', (ROOT / "src" / "perf.cpp").read_text()))  # fut perf's findings
+    used |= set(re.findall(r'"(hot-[a-z]+)"', (ROOT / "std" / "tools" / "perf.fut").read_text()))  # fut perf's findings
     table = (ROOT / "src" / "errors.cpp").read_text()
     registered = re.findall(r'\{"([a-z-]+)", "', table)
     tested = set(re.findall(r"\[([a-z-]+)\]", "".join((ROOT / "tests" / "specs" / f).read_text() for f in ["codes.fut", "codes_isolates.fut"])))

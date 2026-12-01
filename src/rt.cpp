@@ -1676,6 +1676,16 @@ static V n_parseJson(V s) {
   if (!is(s, K::Str)) ERR("@argument parseJson() expects a string, got %s", typeName(s));
   return fromJs(std::string(as<Str>(s)->sv()), false);
 }
+// explainCode(code) -> {code, rule, fix} | nil: an error or warning code's (fut explain's), for tools written in fut
+static V n_explainCode(V c) {
+  if (!is(c, K::Str)) ERR("@argument explainCode() expects a string, got %s", typeName(c));
+  std::string code(as<Str>(c)->sv());
+  const char* rule = codeRule(code);
+  if (!*rule) return NIL;
+  Map* m = make<Map>();
+  mapPut(m, "code", box(newStr(code))), mapPut(m, "rule", box(newStr(rule))), mapPut(m, "fix", box(newStr(codeFix(code))));
+  return box(m);
+}
 static V n_sleep(V v) { return sleepFor(NUMARG(v, "sleep")), NIL; }
 // floor and sqrt of a number, or of each of an f32s' (a vector's) numbers, as WGSL's
 template <double (*F)(double)> static V eachOf(V v, const char* f) {
@@ -1788,7 +1798,7 @@ void rtInit() {
   }>("int");
   native<n_slice>("slice@"), native<n_pow>("pow@");
   native<n_floor>("floor"), native<n_sqrt>("sqrt"), native<newFiber>("fiber");
-  native<n_time>("time"), native<n_json>("json"), native<n_parseJson>("parseJson");
+  native<n_time>("time"), native<n_json>("json"), native<n_parseJson>("parseJson"), native<n_explainCode>("explainCode");
   native<n_args>("args"), native<n_listDir>("listDir"); native<n_arity>("arity"), native<n_spreadCall>("call@spread"), native<n_spreadAdd>("spread@add"), native<n_spreadPrint>("spread@print");
   method<+[](V f) { return fiberResume(f, NIL); }>(K::Fiber, S_resume), method<fiberResume>(K::Fiber, S_send);
   method<+[](V f) { return boxb(as<Fiber>(f)->state == FIB_DONE); }>(K::Fiber, S_done);

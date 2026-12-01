@@ -348,7 +348,7 @@ struct Gen : CState {
     if (profilePass == PASS_WALL) optNotes(k);
     return k;
   }
-  // fut perf (perf.cpp), from the wall pass: what this optimized code still does on its usual way (not its cold
+  // fut perf (std/tools/perf.fut), from the wall pass: what this optimized code still does on its usual way (not its cold
   // blocks, nor the generic copy), by source line, one record for each function its lines come from (itself and what it
   // inlined): "code", the lines it has code for; "alloc", line:kind where it may still allocate (new: an instance or
   // vector it made and kept, as it escapes; call: a call it didn't inline, or a builtin's; list, map, closure, format:
