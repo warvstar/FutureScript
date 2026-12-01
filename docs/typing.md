@@ -237,6 +237,17 @@ Step 2, done: notes and `fast fn`.
 - Not yet: `slow-scalar` (wants the vectorizer's reasons; with step 5). The table's "an untyped vector op" waits for
   vectors (step 4).
 
+Step 3, under way:
+- The numeric rules in one place, `src/numeric.h`: the kind two operands meet in, the kind arithmetic is computed in,
+  `&`/`|`/`^`/shift kinds, shift counts and which literals fit. `Tr` reads them (no meaning changed: its WGSL and
+  every gpu test are as before); the plain compiler will.
+- The conformance test, `tests/conformance.py` (in `build.py test`, native): 19 typed expressions, each run five
+  ways: tier 1, the optimizing tier, a gpu fn called on the CPU, a gpu compute fn under `gpuDispatch`, and that fn on
+  the GPU when `build/libfutgpu.dylib` is built. Each case says whether its ways agree ("same") or plain and gpu
+  differ ("split"); within a side they always agree. Today 6 agree and 13 split: plain u32/i32 `+ - * <<` raise where
+  gpu fns wrap, `/` raises on a remainder where gpu fns truncate, a u32's `-` in a gpu fn is f32's (16777217 - 1 is
+  16777215), and `num` is f64 against f32. Each later slice turns splits into sames and edits the case.
+
 ## Migration
 
 | Change | What it breaks here | Tool |

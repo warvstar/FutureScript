@@ -29,6 +29,7 @@
 // An entry point (gpu vertex fn, gpu fragment fn, gpu compute(n) fn) is translated as any gpu fn, and beside it goes
 // a wrapper, stem_name_main, with the stage's attribute: it takes the WGSL built-ins (and a vertex fn's varyings, as
 // Name_io with @location fields), builds the built-in struct (VertexIn, FragmentIn, ComputeIn) and calls it.
+#include "numeric.h"
 #include "compile.h"
 #include <cmath>
 #include <cstring>
@@ -54,8 +55,26 @@ std::string lit(double n) {
   return s;
 }
 bool whole(double n) { return n == std::trunc(n) && std::fabs(n) < 9007199254740992.0; }
-bool isU32(double n) { return whole(n) && n >= 0 && n < 4294967296.0; }
-bool isI32(double n) { return whole(n) && n >= -2147483648.0 && n < 2147483648.0; }
+bool isU32(double n) { return numeric::fits(n, numeric::U32); }
+bool isI32(double n) { return numeric::fits(n, numeric::I32); }
+// a gpu fn's type as the numeric rules know it (numeric.h), and back
+numeric::Kind kindOf(int t) {
+  namespace n = numeric;
+  return t == gpu::F32 ? n::F32 : t == gpu::F16 ? n::F16 : t == gpu::U32 ? n::U32 : t == gpu::I32 ? n::I32 : t == gpu::U64 ? n::U64
+       : t == gpu::I64 ? n::I64 : t == gpu::WHOLE ? n::LIT : n::OTHER;
+}
+int tyOf(numeric::Kind k) {
+  namespace n = numeric;
+  return k == n::F16 ? gpu::F16 : k == n::U32 ? gpu::U32 : k == n::I32 ? gpu::I32 : k == n::U64 ? gpu::U64 : k == n::I64 ? gpu::I64 : gpu::F32;
+}
+numeric::Op opOf(int t) {
+  namespace n = numeric;
+  switch (t) {
+    case '+': return n::ADD; case '-': return n::SUB; case '*': return n::MUL; case '/': return n::DIV; case '%': return n::MOD;
+    case '&': return n::AND; case '|': return n::OR; case '^': return n::XOR; case T_SHL: return n::SHL; case T_SHR: return n::SHR;
+    default: return n::CMP;
+  }
+}
 std::string u32Lit(double n) {
   char b[24];
   snprintf(b, sizeof b, "%.0fu", n);
@@ -333,7 +352,7 @@ struct Tr {
       return mkLit(e.n, I32);
     }
     if (isWide(want) && e.t == WHOLE) {  // (a number past 2^53 is fut's nearest double, a whole number still)
-      if (want == U64 ? !(e.n >= 0 && e.n < 18446744073709551616.0) : !(e.n >= -9223372036854775808.0 && e.n < 9223372036854775808.0))
+      if (!numeric::fits(e.n, kindOf(want)))
         fail(t, lit(e.n) + (want == U64 ? " is not a u64 (a whole number from 0 to 2^64 - 1)" : " is not an i64 (a whole number from -2^63 to 2^63 - 1)"));
       return mkLit(e.n, want);
     }
@@ -365,19 +384,13 @@ struct Tr {
   // The kind of number two scalars meet in: f16 if either is (and the other is no f32 but a literal), else f32 if either
   // is, else i32 or u32 if either is (not both), else f32.
   int kind(const E& l, const E& r, const Tok& op) {
-    if (isWide(l.t) || isWide(r.t)) {  // a u64 meets u64s, u32s and whole literals; an i64 i64s, i32s and literals
+    numeric::Meet m = numeric::meet({kindOf(l.t), flit(l)}, {kindOf(r.t), flit(r)});
+    if (m.clash == numeric::WIDE_MIX) {
       int w = isWide(l.t) ? l.t : r.t, o = isWide(l.t) ? r.t : l.t;
-      if (o == w || o == WHOLE || o == (w == U64 ? U32 : I32)) return w;
       fail(op, "a " + tyName(w) + " and a " + tyName(o) + " don't mix: make one the other's kind (var k: " + tyName(w) + " = x)");
     }
-    if (l.t == F16 || r.t == F16) {
-      const E& o = l.t == F16 ? r : l;
-      return o.t == F32 && !flit(o) ? F32 : F16;
-    }
-    if (l.t == F32 || r.t == F32) return F32;
-    bool i = l.t == I32 || r.t == I32, u = l.t == U32 || r.t == U32;
-    if (i && u) fail(op, "an i32 and a u32 don't mix: make one the other's kind (var k: i32 = u)");
-    return i ? I32 : u ? U32 : F32;
+    if (m.clash == numeric::SIGN_MIX) fail(op, "an i32 and a u32 don't mix: make one the other's kind (var k: i32 = u)");
+    return tyOf(m.k);
   }
 
   // ---- statements ----
@@ -798,16 +811,16 @@ struct Tr {
       bool shift = t == T_SHL || t == T_SHR;
       if (shift && isWide(r.t)) fail(op, "a shift's count is a u32, not " + tyName(r.t));
       if (shift && isWide(l.t)) {  // a 64-bit number's, by 0 to 63
-        if (r.t == WHOLE && !(r.n >= 0 && r.n < 64)) fail(op, "a " + tyName(l.t) + " shifts by 0 to 63, not " + std::to_string((long long)r.n));
+        if (r.t == WHOLE && !(r.n >= 0 && r.n < numeric::shiftLimit(kindOf(l.t)))) fail(op, "a " + tyName(l.t) + " shifts by 0 to 63, not " + std::to_string((long long)r.n));
         return bin(l.t, l.x, to(r, U32, op));
       }
       if (!shift && (isWide(l.t) || isWide(r.t))) {
         int ty = kind(l, r, op);
         return bin(ty, to(l, ty, op), to(r, ty, op));
       }
-      if (shift && r.t == WHOLE && !(r.n >= 0 && r.n < 32)) fail(op, "a whole number shifts by 0 to 31, not " + std::to_string((long long)r.n));
+      if (shift && r.t == WHOLE && !(r.n >= 0 && r.n < numeric::shiftLimit(numeric::U32))) fail(op, "a whole number shifts by 0 to 31, not " + std::to_string((long long)r.n));
       // i32s stay i32 (>> keeping the sign); a shift's count is a u32
-      int ty = (l.t == I32 || (!shift && r.t == I32)) ? I32 : U32;
+      int ty = tyOf(numeric::bits(opOf(t), kindOf(l.t), kindOf(r.t)));
       if (!shift && ty == I32 && (l.t == U32 || r.t == U32)) kind(l, r, op);  // (an i32 and a u32: an error)
       int a = to(l, ty, op), b = to(r, shift ? U32 : ty, op);
       return bin(ty, a, b);
@@ -839,11 +852,9 @@ struct Tr {
       return bin(vt, a, b, t == '%');  // fut's %: the sign of the divisor
     }
     num(l, op), num(r, op);
-    int ty = kind(l, r, op);
-    if (ty == U32 && t != '+' && t != '*' && t != '%') ty = F32;  // a u32 - or /: as fut computes it, in f32
-    if (ty == I32 && t == '/') ty = F32;
+    int ty = tyOf(numeric::arith(opOf(t), kindOf(kind(l, r, op))));  // (a u32's - and /, an i32's /: in f32, for now)
     int a = to(l, ty, op), b = to(r, ty, op);
-    return bin(ty, a, b, t == '%' && ty != U32 && ty != U64);
+    return bin(ty, a, b, t == '%' && numeric::floored(kindOf(ty)));
   }
   // An expression where a want is expected: a struct's {field: value, ...} needs to know which struct it makes.
   E value(int want) { return isStruct(want) && at('{') ? structLit(want) : expr(); }
