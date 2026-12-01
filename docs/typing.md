@@ -1,6 +1,6 @@
 # Typing: one meaning per type, fast where typed
 
-Status: decided (Dec 2026): decisions 1-4 below as recommended. Step 1 in progress (see Progress). Goal: types stay optional, and where they are written they give
+Status: decided (Dec 2026): decisions 1-4 below as recommended. Step 1 done (see Progress); step 2 next. Goal: types stay optional, and where they are written they give
 machine code with no boxes, no speculation and no checks inside, with the same meaning in a plain fn and a gpu fn.
 This reverses two non-goals of `docs/optimizing-tier.md` ("Integer types in the language", and escape analysis for
 the one case of immutable values); update that file when step 3 lands.
@@ -81,9 +81,9 @@ point at (`h loses its u32 type here`).
 ## What typed code compiles to
 
 A function whose every value has a known machine type compiles with no speculation guards (so no deopt), no helper
-calls but the calls it writes, and no allocation but what it builds. Arguments are checked on entry. A second,
-unchecked entry serves typed callers that already prove the arguments, so checks cost nothing between typed
-functions. Integers live in general registers, f32/f64 in float registers, vec4f in one q/xmm/v128 register
+calls but the calls it writes, and no allocation but what it builds. Arguments are checked on entry, inline (a few
+instructions each; inlining drops the checks of values the caller knows; a second, unchecked entry was planned and
+dropped: see Progress). Integers live in general registers, f32/f64 in float registers, vec4f in one q/xmm/v128 register
 (vec3f padded). Because vectors are immutable and identity-free, keeping them in registers needs no escape analysis:
 where one escapes, it is boxed there.
 
@@ -137,7 +137,7 @@ anything breaks.
    proven. `TYPECHK` becomes a fact the passes read: after one passes, a value is NUM, a class instance of known
    layout, or a buffer of known kind, so `bufSite`'s hoisting works from a declaration without feedback, wasm
    included. Inline `& | ^ << >> %` when both operands are proven whole. Inline `for x in xs` over a typed buffer.
-   Add the unchecked entry. Measure: typed variants of the bench kernels (sieve on u8s, a u32 hash, nbody with typed
+   ~~Add the unchecked entry~~ (dropped: see Progress). Measure: typed variants of the bench kernels (sieve on u8s, a u32 hash, nbody with typed
    fields) in `bench/run.py`, native and wasm.
 2. **Notes and `fast fn`.** `warn()` at the points where the plain compiler picks a slow path, under `editorCheck`
    only (tiering compiles functions again), with std's notes filtered as `checkGpu` does (`compile.cpp:4164`). Codes
@@ -217,7 +217,14 @@ Step 1, done (optimizing tier, arm64, x86_64 and wasm; `docs/optimizing-tier.md`
   `area(s: Shape)` 103 -> 47 ms. It is not a fact for field reads: a class doesn't fix an instance's slot count or
   where its slots are, so their header check stays (it leaves loops where pass 1 speculates).
 
-Step 1, left: the unchecked entry.
+- Whole-number checks fail to pass 2 where pass 1 speculates (no helper call left in a loop; one that keeps failing,
+  a u64 past 2^63, gets code without speculating there), and a constant that fits is not checked. A loop calling
+  `f(a: u32, b: u32, c: u32, d: u32)` inlined 33 -> 12.5 ms, untyped 11.8.
+- Dropped: the unchecked entry. Called, not inlined, four u32 parameters cost about 1.1 ns a call (46 against 35 ms for
+  10M calls), and a caller could skip only the checks of what it proves fits: mostly constants (a loop counter's
+  bound is rarely known). Inlining, which drops checks of known values, covers the calls where it would matter.
+
+Step 1 is done.
 
 ## Migration
 

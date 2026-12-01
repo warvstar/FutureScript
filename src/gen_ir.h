@@ -868,6 +868,10 @@ struct Gen : CState {
   // number type's value is a number: later code needs no check of it.
   void typeCheck(uint64_t t, int site, bool numFast) {
     fn.line = line();
+    // A whole-number type's checks fail to pass 2 where pass 1 speculates: its tick first (both passes), before the
+    // value is read, so pass 2's read meets what pass 1 had there
+    char whole = wholeType(t);
+    if (whole) tick();
     int v = rd(0);
     if (numFast && numVal(v)) return;
     if (ObjCheck c = objCheck(t); c.kind && (c.et < 0 || bufType(c.et))) {
@@ -892,16 +896,22 @@ struct Gen : CState {
       if (numFast) wr(0, add({.op = ir::NUMOF, .ty = ir::NUM, .flags = 1, .a = v}));  // (the helper returns only a number)
       return;
     }
+    if (int c = fn.R(v); fn.ins[c].op == ir::CONST && typeAccepts(t, c ? (V)fn.ins[c].k : 0)) return;  // (a constant that fits)
+    // Where pass 1 speculates, the checks fail to pass 2 (no call in the way: they can leave loops; one that keeps
+    // failing gets code without speculating there); else the helper on a cold way. (The tick: above.)
+    bool spec = pass == 1 && speculate;
     std::vector<int> bad;
+    auto check = [&](ir::Ins b) { (spec ? targets[seq - 1] : bad).push_back(fn.branch(b)); };
     int n = v;
-    if (!numVal(v)) bad.push_back(fn.branch({.sub = ir::C_ISNUM, .a = v})), n = add({.op = ir::NUMOF, .ty = ir::NUM, .a = v});
-    bad.push_back(fn.branch({.sub = ir::C_WHOLE, .flags = uint8_t(k == 'Q' || k == 'J'), .a = n}));
-    auto atLeast = [&](double x) { bad.push_back(fn.branch({.sub = ir::C_CMP, .flags = 3, .a = n, .b = fn.konst(box(x)), .k = O_GE})); };
-    auto below = [&](double x) { bad.push_back(fn.branch({.sub = ir::C_CMP, .flags = 3, .a = n, .b = fn.konst(box(x)), .k = O_LT})); };
+    if (!numVal(v)) check({.sub = ir::C_ISNUM, .a = v}), n = add({.op = ir::NUMOF, .ty = ir::NUM, .a = v});
+    check({.sub = ir::C_WHOLE, .flags = uint8_t(k == 'Q' || k == 'J'), .a = n});
+    auto atLeast = [&](double x) { check({.sub = ir::C_CMP, .flags = 3, .a = n, .b = fn.konst(box(x)), .k = O_GE}); };
+    auto below = [&](double x) { check({.sub = ir::C_CMP, .flags = 3, .a = n, .b = fn.konst(box(x)), .k = O_LT}); };
     if (k == 'w') atLeast(0), below(4294967296.0);
     else if (k == 'j') atLeast(-2147483648.0), below(2147483648.0);
     else if (k == 'Q') atLeast(0);
     wr(0, n);
+    if (bad.empty()) return;
     int ok = fn.jumpFwd();
     fn.label(bad), fn.blocks[fn.cur].cold = true;
     add({.op = ir::TYPECHK, .a = v, .k = (int64_t)t, .k2 = site});

@@ -67,3 +67,13 @@ print([ct, area(Circle()), area(sh)])  // expect: [10000, 2, 2]
 print([tryIt(area, Other()), tryIt(area, nil), tryIt(area, 3), tryIt(area, {"w": 1})])  // expect: ["argument 's' of area() must be Shape, got an instance of Other", "argument 's' of area() must be Shape, got nil", "argument 's' of area() must be Shape, got the number 3", "argument 's' of area() must be Shape, got a map"]
 class Later { var v: num = 5 }
 print([early(Later()), tryIt(early, sh)])  // expect: [5, "argument 'p' of early() must be Later, got an instance of Shape"]
+
+// a whole-number check that keeps failing its guard (a u64 past 2^63: the helper takes it) gets code without that guard
+fn big(a: u64) { return a > 0 }
+var nb = 0
+for r in 0..20000 { if big(r < 10000 ? r : 18446744073709549568) { nb += 1 } }
+print(nb)  // expect: 19999
+fn many(a: u32, b: i32): num { return a + b }
+var mt = 0
+for r in 0..20000 { mt += many(r, 0 - r) + many(4294967295, -2147483648) }
+print(mt)  // expect: 42949672940000
