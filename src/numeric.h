@@ -3,7 +3,7 @@
 // two can't drift apart. Changing a meaning means changing it here, and tests/conformance.py checks every way a typed
 // expression runs against the others.
 //
-// For now these are gpu fns' rules as they were: a u32's - and / and an i32's / are computed in f32, and `num` is f32.
+// gpu fns' `num` is f32 for now (docs/typing.md, step 3).
 #pragma once
 #include <cmath>
 
@@ -45,12 +45,8 @@ inline Meet meet(Operand l, Operand r) {
   return {i ? I32 : u ? U32 : F32, NONE};
 }
 
-// The kind arithmetic (+ - * / %) on operands that met in k is computed in: a u32's - and / and an i32's / in f32.
-inline Kind arith(Op op, Kind k) {
-  if (k == U32 && op != ADD && op != MUL && op != MOD) return F32;
-  if (k == I32 && op == DIV) return F32;
-  return k;
-}
+// The kind arithmetic (+ - * / %) on operands that met in k is computed in: k's own (a u32's - wraps, / truncates).
+inline Kind arith(Op, Kind k) { return k; }
 // Whether % in kind k is floored (fut's: the divisor's sign), rather than an unsigned remainder.
 inline bool floored(Kind k) { return k != U32 && k != U64; }
 

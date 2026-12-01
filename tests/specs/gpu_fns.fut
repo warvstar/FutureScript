@@ -111,7 +111,7 @@ test "u32s and gpu vars: bits on the CPU, as on the GPU" {
   expect w.result == "f32"
   expect w.wgsl.has("const gpu_fns_INKS: array<array<u32, 2>, 2> = array<array<u32, 2>, 2>(array<u32, 2>(305419896u, 2596069104u), array<u32, 2>(0u, 4294967295u));")
   expect w.wgsl.has("const gpu_fns_MASK: u32 = 15u;") && w.wgsl.has("const gpu_fns_WEIGHTS: array<f32, 2> = array<f32, 2>(0.25, 0.5);")
-  expect w.wgsl.has("(gpu_fns_INKS[l_row][(l_i >> 3u)] >> u32(((7.0 - f32((l_i & 7u))) * 4.0)))")  // - leaves u32s for f32, as fut's numbers
+  expect w.wgsl.has("(gpu_fns_INKS[l_row][(l_i >> 3u)] >> ((7u - (l_i & 7u)) * 4u))")  // a u32's - is a u32's, as in plain fns
   expect w.wgsl.has("var l_k: u32 = gpu_fns_ink(l_row, l_i);") && w.wgsl.has("var l_w: f32 = gpu_fns_WEIGHTS[(l_i % 2u)];")
   expect w.wgsl.has("select((f32(l_k) * l_w), 1.0, (l_k == 15u))")
   expect wgsl(ink).wgsl.has("fn gpu_fns_ink(p_row: u32, p_i: u32) -> u32 \{")
@@ -786,13 +786,14 @@ test "tables: textures by index, a list of images on the CPU, std/gpu's helpers 
 gpu fn quot(a: u32, b: u32): u32 { return a / b }
 gpu fn row(v: u32): u32 { var k: u32 = v / 36 return k }
 gpu fn squot(a: i32, b: i32): i32 { return a / b }
-gpu fn ratio(v: u32): num { return v / 36 }
+gpu fn ratio(v: u32): num { return num(v) / 36 }
+gpu fn wholeRatio(v: u32): num { return v / 36 }
 
 test "a quotient of whole numbers wanted whole is their whole division, as u32(a / b) is in fut" {
   expect quot(4294967295, 3) == 1431655765 && quot(5, 0) == 5 && row(71) == 1 && row(72) == 2
   expect squot(-7, 2) == -3 && squot(7, -2) == -3 && squot(-2147483648, -1) == -2147483648 && squot(3, 0) == 3
-  expect ratio(71) == 1.9722222089767456  // wanted as a number: in f32
-  expect wgsl(row).wgsl.has("var l_k: u32 = (l_v / 36u);") && wgsl(ratio).wgsl.has("(f32(l_v) / 36.0)") && wgsl(squot).wgsl.has("return (l_a / l_b);")
+  expect ratio(71) == 1.9722222089767456 && wholeRatio(71) == 1  // a u32's / is whole; num(v) / 36 for the fraction
+  expect wgsl(row).wgsl.has("var l_k: u32 = (l_v / 36u);") && wgsl(ratio).wgsl.has("(f32(l_v) / 36.0)") && wgsl(wholeRatio).wgsl.has("f32((l_v / 36u))") && wgsl(squot).wgsl.has("return (l_a / l_b);")
 }
 
 // v[i] = e sets a local vector's component by index (on the CPU, v becomes a copy with it changed).

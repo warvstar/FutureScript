@@ -1538,7 +1538,7 @@ gpu vertex fn leafVs(v: VertexIn): Leaf {
 gpu fragment fn leafFs(o: Leaf, a: Album, f: FragmentIn): vec4f {
   var k: u32 = f.coord.x / 7  // 0 to 4: three textures, an empty slot, and one past the table
   var c = a.pics[k].sample(a.smooth, o.uv)
-  return vec4f(c.x, c.y, a.pics[k].load(0, 0, 0).z, a.pics[k].width(0) / 8)
+  return vec4f(c.x, c.y, a.pics[k].load(0, 0, 0).z, num(a.pics[k].width(0)) / 8)
 }
 gpu fragment fn pickFs(o: Leaf, a: Album, k: immediate<u32>): vec4f { return a.pics[k].sampleLevel(a.smooth, o.uv, 0) }
 type Album2 = {pics: table<texture2d, 4>}

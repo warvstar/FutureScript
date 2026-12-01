@@ -15,14 +15,6 @@ import "std/math" as math
 var HEAD = 3  // a geometry's header: 3 vec4s
 gpu var HEADER: u32 = 3
 
-// a - b, wrapping (a u32's - gives an f32)
-gpu fn minus(a: u32, b: u32): u32 {
-  var x: i32 = a
-  var y: i32 = b
-  var d: i32 = x - y
-  var r: u32 = d
-  return r
-}
 // x's low 10 bits, 3 apart (a Morton code's x), and back
 gpu fn spread(x: u32): u32 {
   var m: u32 = 0
@@ -57,7 +49,7 @@ gpu compute(256) fn scanBlocks(c: ComputeIn, t: ScanTile, s: ScanIn, im: immedia
   var off: u32 = 1
   while off < 256 {
     var add: u32 = 0
-    if c.local >= off { add = t.v[minus(c.local, off)] }
+    if c.local >= off { add = t.v[c.local - off] }
     workgroupBarrier()
     t.v[c.local] = t.v[c.local] + add
     workgroupBarrier()
@@ -65,7 +57,7 @@ gpu compute(256) fn scanBlocks(c: ComputeIn, t: ScanTile, s: ScanIn, im: immedia
   }
   if i < im.n {
     var before: u32 = 0
-    if c.local > 0 { before = t.v[minus(c.local, 1)] }
+    if c.local > 0 { before = t.v[c.local - 1] }
     s.data[i] = before
   }
   if c.local == 255 && ((i >> 8) << 8) < im.n { s.sums[i >> 8] = t.v[255] }
@@ -107,7 +99,7 @@ gpu compute(256) fn splitScatter(c: ComputeIn, s: Split, im: immediate<Args>) {
   if i >= im.n { return }
   var k = s.keys[i]
   var at = s.flags[i]  // the zeros before it
-  if ((k >> im.a) & 1) != 0 { at = s.flags[im.n] + minus(i, at) }
+  if ((k >> im.a) & 1) != 0 { at = s.flags[im.n] + (i - at) }
   s.keys2[at] = k
   s.vals2[at] = s.vals[i]
 }
@@ -209,7 +201,7 @@ gpu compute(256) fn heads(c: ComputeIn, v: Heads, im: immediate<Args>) {
   var i = c.x + c.y * im.stride
   if i >= im.n { return }
   var head = i == 0
-  if !head { head = (v.nodes[4 * minus(i, 1)] >> 3) != (v.nodes[4 * i] >> 3) }
+  if !head { head = (v.nodes[4 * (i - 1)] >> 3) != (v.nodes[4 * i] >> 3) }
   v.flags[i] = head ? 1 : 0
 }
 type Parents = {nodes: storage<list<u32>>, heads: storage<list<u32>>, keep: storage<list<u32>>, par: storage<list<u32>>}
@@ -220,7 +212,7 @@ gpu compute(256) fn parents(c: ComputeIn, v: Parents, im: immediate<Args>) {
   if i >= im.n { return }
   var key = v.nodes[4 * i] >> 3
   if i > 0 {
-    if (v.nodes[4 * minus(i, 1)] >> 3) == key { return }
+    if (v.nodes[4 * (i - 1)] >> 3) == key { return }
   }
   var first = v.nodes[4 * i + 2]
   var bits: u32 = 0
@@ -233,7 +225,7 @@ gpu compute(256) fn parents(c: ComputeIn, v: Parents, im: immediate<Args>) {
     if v.nodes[4 * e + 1] != 0 || v.nodes[4 * e + 2] != first { solid = false }
     e = e + 1
   }
-  if minus(e, i) != 8 { solid = false }
+  if (e - i) != 8 { solid = false }
   var p = 4 * v.heads[i]
   v.par[p] = key
   v.par[p + 1] = solid ? 0 : bits

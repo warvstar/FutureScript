@@ -60,7 +60,7 @@ enum Op : uint8_t {
              // storage buffer: its FIELD of a group, INDEX, FIELD and one-component SWIZZLE within it), the value
   IF,        // kids: cond, block, (cond, block)..., then the else block if b
   WHILE,     // kids: cond, block
-  FOR,       // a: the slot of i; b: its end's temporary (t_b); kids: from, to, block
+  FOR,       // a: the slot of i; b: its end's temporary (t_b); kids: from, to, block; ty: i's (F32, U32 or I32)
   RETURN,    // kids: the value, if any
   BREAK,
   CONTINUE,

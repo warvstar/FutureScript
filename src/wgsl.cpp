@@ -588,15 +588,18 @@ struct Tr {
       if (!atKw(K_in)) fail(cur, "expected 'in'");
       next();
       Tok at0 = cur;
-      int a = to(expr(), F32, at0);
+      E ea = expr();
       if (!accept(T_DOTDOT)) fail(cur, "a gpu fn loops over a range: for i in a..b");
       Tok at1 = cur;
-      int b = to(expr(), F32, at1), end = tmp++;
-      int sl = slot(s, F32);
-      scopes.push_back({{s, F32, true, sl}});
+      E eb = expr();
+      // the counter's type: its bounds' (a u32 or an i32 if either is), else f32
+      int ct = isInt(ea.t) || isInt(eb.t) ? (num(ea, at0), num(eb, at1), kind(ea, eb, at1)) : F32;
+      int a = to(ea, ct, at0), b = to(eb, ct, at1), end = tmp++;
+      int sl = slot(s, ct);
+      scopes.push_back({{s, ct, true, sl}});
       int body = loopBody();
       scopes.pop_back();
-      return sh.node(FOR, VOID, {a, b, body}, t.line, sl, end);
+      return sh.node(FOR, ct, {a, b, body}, t.line, sl, end);  // (ty: the counter's)
     }
     if (atKw(K_return)) {
       next();
@@ -852,7 +855,7 @@ struct Tr {
       return bin(vt, a, b, t == '%');  // fut's %: the sign of the divisor
     }
     num(l, op), num(r, op);
-    int ty = tyOf(numeric::arith(opOf(t), kindOf(kind(l, r, op))));  // (a u32's - and /, an i32's /: in f32, for now)
+    int ty = tyOf(numeric::arith(opOf(t), kindOf(kind(l, r, op))));
     int a = to(l, ty, op), b = to(r, ty, op);
     return bin(ty, a, b, t == '%' && numeric::floored(kindOf(ty)));
   }
@@ -1320,6 +1323,12 @@ struct Tr {
         return {sh.node(BUILTIN, VOID, {}, ln(), B_BARRIER, n == "storageBarrier", 0, n), VOID};
       }
       if (n.compare(0, 8, "subgroup") == 0) return subgroup(t, n, a);
+      if (n == "u32" || n == "i32" || n == "num") {  // a conversion: a float truncated and saturated, a whole number's bits
+        arity(t, n, a.size(), 1);
+        int want = n == "u32" ? U32 : n == "i32" ? I32 : F32;
+        num(a[0].first, a[0].second);
+        return {to(a[0].first, want, a[0].second), want};
+      }
       if (n == "sqrt" || n == "floor" || n == "int") {
         arity(t, n, a.size(), 1);
         auto [xs, ty] = numeric(n, a);
@@ -2089,7 +2098,7 @@ struct Wgsl {
         std::string i = slotName(n.a), end = "t_" + std::to_string(n.b);
         line(ind, "{");
         line(ind + 1, "let " + end + " = " + ex(k(1)) + ";");
-        line(ind + 1, "for (var " + i + " = " + ex(k(0)) + "; " + i + " < " + end + "; " + i + " += 1.0) {");
+        line(ind + 1, "for (var " + i + " = " + ex(k(0)) + "; " + i + " < " + end + "; " + i + (n.ty == U32 ? " += 1u) {" : n.ty == I32 ? " += 1i) {" : " += 1.0) {"));
         block(k(2), ind + 2);
         line(ind + 1, "}");
         return line(ind, "}");

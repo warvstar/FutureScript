@@ -260,6 +260,11 @@ Step 3, under way:
   << >>` on raw integers, then the low 32 bits (IBIN `O_U32`/`O_I32`: uxtw/sxtw, mov32/movsxd, and/extend32_s),
   checking an untyped side's range (`tests/opt_wrap.fut`). An FNV loop 5M rounds: 50 ms, against 150 through the
   helper and 80 before this slice (when it computed `% 4294967296` on inexact doubles, a wrong hash).
+- gpu fns: a u32's `-` and `/` and an i32's `/` are integer operations (numeric.h's `arith`; the CPU interpreter, the
+  gangs and their compiled form gained u32 `-`), a `for` counter takes its bounds' type (a u32 or i32 if either is,
+  else f32: `i += 1u`), and `u32(x)` `i32(x)` `num(x)` convert. `std/rays/build.fut`'s `minus()` is gone. Tests
+  that changed meaning: `v / 36` wanted as a num is whole now (`num(v) / 36` for the fraction), and a fragment's
+  `width(0) / 8`. Conformance: 16 cases agree; `num` (f64 against f32) is the 2 left.
 - Decided on the way: a local declared without a type and set from a bare literal (`var s = 0`) stays untyped (it
   adapts, checked); only declarations and conversions make kinds, so code that never wrote a u32 is unchanged.
 

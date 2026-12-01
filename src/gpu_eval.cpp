@@ -38,6 +38,9 @@ namespace {
 using W = uint32_t;
 float F(W w) { float f; memcpy(&f, &w, 4); return f; }
 W B(float f) { W w; memcpy(&w, &f, 4); return w; }
+// A for's counter of type ty (F32, U32 or I32): whether i is before end, and the next one
+bool forBefore(int ty, W i, W end) { return ty == U32 ? i < end : ty == I32 ? (int32_t)i < (int32_t)end : F(i) < F(end); }
+W forNext(int ty, W i) { return ty == F32 ? B(F(i) + 1.0f) : i + 1; }
 double litD(double n) {  // a literal as its WGSL reads it: written to 9 digits (wgsl.cpp); the last few kept (an
                          // evaluator reads its literals again and again)
   struct Seen { uint64_t bits; double d; bool set; };
@@ -810,6 +813,7 @@ struct Run {
       W x = a[0], y = b[0];
       switch (op) {
         case '+': *out = x + y; return;
+        case '-': *out = x - y; return;
         case '*': *out = x * y; return;
         case '%': *out = y ? x % y : 0; return;
         case '/': *out = y ? x / y : x; return;  // (a whole division: WGSL's x / 0 is x)
@@ -1382,8 +1386,9 @@ struct Run {
         }
         return NEXT;
       case FOR: {
-        float end = evalF(kid(n, 1));
-        for (*slot(n.a) = B(evalF(kid(n, 0))); F(*slot(n.a)) < end; *slot(n.a) = B(F(*slot(n.a)) + 1.0f)) {
+        W end;
+        eval(kid(n, 1), &end), eval(kid(n, 0), slot(n.a));
+        for (; forBefore(n.ty, *slot(n.a), end); *slot(n.a) = forNext(n.ty, *slot(n.a))) {
           Flow f = block(kid(n, 2));
           if (f == BRK) break;
           if (f == RET) return f;
@@ -1896,13 +1901,13 @@ struct Gang {
     if (isFor) {
       end = value(kid(n, 1), m);
       Vals from = value(kid(n, 0), m);
-      each(m, [&](int l) { *slotOf(l, n.a) = B(F(from[l])); });
+      each(m, [&](int l) { *slotOf(l, n.a) = from[l]; });
     }
     for (;;) {
       M on = m & ~fr->returned & ~fr->brk & ~discarded;
       if (!on) break;
       M go = 0;
-      if (isFor) each(on, [&](int l) { if (F(*slotOf(l, n.a)) < F(end[l])) go |= M(1) << l; });
+      if (isFor) each(on, [&](int l) { if (forBefore(n.ty, *slotOf(l, n.a), end[l])) go |= M(1) << l; });
       else {
         Vals c = value(kid(n, 0), on);
         each(on, [&](int l) { if (c[l]) go |= M(1) << l; });
@@ -1911,7 +1916,7 @@ struct Gang {
       if (!go) break;
       block(kid(n, isFor ? 2 : 1), go);
       fr->cont = 0;
-      if (isFor) each(go & ~fr->brk & ~fr->returned & ~discarded, [&](int l) { W* i = slotOf(l, n.a); *i = B(F(*i) + 1.0f); });
+      if (isFor) each(go & ~fr->brk & ~fr->returned & ~discarded, [&](int l) { W* i = slotOf(l, n.a); *i = forNext(n.ty, *i); });
     }
     fr->brk = outerBrk, fr->cont = outerCont;
   }

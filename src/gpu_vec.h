@@ -265,7 +265,7 @@ struct Vec {
     if (cmp && l.ty == F32) return fast(FCMP), d;
     if (cmp && l.ty == I32) return fast(ICMP), d;
     if (cmp && (l.ty == U32 || l.ty == BOOL)) return fast(UCMP), d;
-    if (n.ty == U32 && strchr("+*&|^", op_) && op_ < 128) return fast(UARITH), d;
+    if (n.ty == U32 && strchr("+-*&|^", op_) && op_ < 128) return fast(UARITH), d;
     if (n.ty == U32 && (op_ == T_SHL || op_ == T_SHR)) return fast(UARITH), d;
     if (n.ty == I32 && strchr("+-*&|^", op_) && op_ < 128) return fast(IARITH), d;
     if (n.ty == I32 && op_ == T_SHL) return fast(IARITH), d;
@@ -681,7 +681,7 @@ struct Vec {
       if (!on) break;
       M go = 0;
       if (isFor) {
-        for (int l = 0; l < L; l++) go |= M(F(i[l]) < F(end[l])) << l;
+        for (int l = 0; l < L; l++) go |= M(forBefore(n.ty, i[l], end[l])) << l;
         go &= on;
       }
       else go = truth(kid(n, 0), on);
@@ -689,7 +689,7 @@ struct Vec {
       if (!go) break;
       block(kid(n, isFor ? 2 : 1), go);
       cont = 0;
-      if (isFor) Gang::each(go & ~brk & ~returned, [&](int l) { i[l] = B(F(i[l]) + 1.0f); });
+      if (isFor) Gang::each(go & ~brk & ~returned, [&](int l) { i[l] = forNext(n.ty, i[l]); });
     }
     brk = outerBrk, cont = outerCont;
   }
