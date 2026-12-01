@@ -519,6 +519,8 @@ template <class Q, class Parse> void listArg(V v, const char* fn, std::vector<Q>
   for (V x : as<List>(v)->v()) out.push_back(parse(x, fn));
 }
 }  // namespace
+BgJob* serveJob(const std::string& name, const V* args);  // accept, fileChanges (serve.cpp)
+void serveInit();
 BgJob* bgJob(const std::string& name, const V* args) {
   if (name == "fetch" || name == "fetchAll") {
     auto j = std::make_unique<FetchJob>();
@@ -544,7 +546,7 @@ BgJob* bgJob(const std::string& name, const V* args) {
     j->secs = num(args[0]) > 0 ? num(args[0]) : 0;
     return j;
   }
-  return nullptr;
+  return serveJob(name, args);
 }
 namespace {
 
@@ -731,4 +733,5 @@ void sysInit() {
   native<n_readLine>("readLine"), native<+[](V code) -> V { n_exit(code); }>("exit"), native<n_printErr>("printErr");
   native<n_startProcess>("startProcess"), native<n_readOutput>("readOutput"), native<n_waitProcess>("waitProcess");
   native<n_killProcess>("killProcess"), native<n_processId>("processId"), native<n_waitSignal>("waitSignal");
+  serveInit();
 }

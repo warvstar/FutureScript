@@ -739,8 +739,9 @@ static bool evidenceChild;            // --evidence-as: a run of std/tools/runs.
 static std::string ablateFile;        // --ablate-file: where the first of ablate()'s runs keeps f's results for the second
 static std::string causalSpeedups = "0,25,50,75,100";
 static std::string gpuAblateModes, gpuAblateAs;
-// std/tools/<name>.fut run with args (this binary, its output the command's): fut's tools written in fut
-static int runTool(const char* name, const std::vector<std::string>& args) {
+// std/tools/<name>.fut run with args (this binary, its output the command's): fut's tools written in fut. replace:
+// in this process's place (a long-running tool: a signal sent to this pid reaches it)
+static int runTool(const char* name, const std::vector<std::string>& args, bool replace = false) {
   std::string tool = stdRoot + "/tools/" + name + ".fut";
   struct stat st;
   if (stdRoot.empty() || stat(tool.c_str(), &st)) return fprintf(stderr, "fut %s: can't find %s (std/ beside build/, or $FUT_STD)\n", name, tool.c_str()), 2;
@@ -754,6 +755,7 @@ static int runTool(const char* name, const std::vector<std::string>& args) {
   av.push_back(nullptr);
   pid_t pid;
   fflush(nullptr);
+  if (replace) return execv(exe, av.data()), perror(name), 2;
   if (int e = posix_spawn(&pid, exe, nullptr, nullptr, av.data(), environ)) return errno = e, perror(name), 2;
   int ws;
   while (waitpid(pid, &ws, 0) < 0) if (errno != EINTR) return perror(name), 2;
@@ -813,7 +815,9 @@ static int profileRuns(const char* mode, const std::string& out, std::vector<std
   }
   return runTool("runs", a);
 }
+int fsWatchRun(const char* dir);  // fswatch.cpp
 int main(int argc, char** argv) {
+  if (argc == 3 && std::string_view(argv[1]) == "--watch-files") return fsWatchRun(argv[2]);  // (watchFiles' process)
   onCrash();
   findStd();
   if (argc > 1 && (std::string_view(argv[1]) == "check" || std::string_view(argv[1]) == "refs"))
@@ -825,6 +829,8 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "profile")  // fut profile diff a.prof b.prof [--json] | import x.cpuprofile -o out.prof (std/tools/profile.fut)
     return runTool("profile", [&] { std::vector<std::string> a = {"--"}; a.insert(a.end(), argv + 2, argv + argc); return a; }());
   if (argc > 1 && std::string(argv[1]) == "bundle") return bundleCommand(argc, argv);
+  if (argc > 1 && std::string(argv[1]) == "serve")  // fut serve [port]: the browser's dev server (std/tools/serve.fut)
+    return runTool("serve", std::vector<std::string>(argv + 2, argv + argc), true);
   bool watch = false, asmMode = false, testMode = argc > 1 && std::string(argv[1]) == "test";
   bool apiMode = argc > 1 && std::string(argv[1]) == "api", apiCheck = false;
   bool mapMode = argc > 1 && std::string(argv[1]) == "map", mapPub = false, mapJson = false, mapEffects = false;
@@ -844,6 +850,7 @@ int main(int argc, char** argv) {
                       "       fut test [--changed] [--json] [--filter text] [--timeout s] [--jobs n] [--isolates n] [--seed n] file.fut...\n"
                       "       fut check file.fut\n       fut refs file.fut Class.field [--writes]\n       fut init [dir]   (a new package)\n       fut api [--check] file.fut\n       fut map [--pub] [--json] [--effects] [--gpu] [--profile run.prof] [--budget n] file.fut [name...]\n       fut explain [code]\n       fut perf [--json] [--check] [--baseline report.json] [--replay log] file.fut | run.prof\n       fut profile diff a.prof b.prof [--json]\n       fut profile import x.cpuprofile -o out.prof\n"
                       "       fut fmt [--check] [--stdin] [file.fut | dir ...]\n"
+                      "       fut serve [port]   (the browser: http://localhost:8000/?file=file.fut)\n"
                       "       fut lsp   (language server over stdio)\n       fut worker build ...   (Cloudflare Workers: node web/worker.mjs)\n";
   if (argc > 1 && std::string_view(argv[1]) == "fmt") return fmtCommand(argc - 2, argv + 2);
   if (argc > 1 && std::string_view(argv[1]) == "lsp") return argc == 2 ? lspCommand() : (fputs(usage, stderr), 2);

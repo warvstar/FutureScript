@@ -244,7 +244,7 @@ async function openDevice(c) {
   const gpu = globalThis.navigator?.gpu;
   if (!gpu) {
     return fail("WebGPU isn't available here: " + (globalThis.document ? "this browser has no navigator.gpu (Chrome 113+ on a page from localhost or https, or a browser with WebGPU turned on)"
-      : "it needs a browser (node web/serve.mjs, then open the page), or the native build"));
+      : "it needs a browser (fut serve, then open the page), or the native build"));
   }
   if (!c.headless && !fut.screen) return fail("this page has no window for the GPU to draw (fut.js's screen option)");
   const adapter = await gpu.requestAdapter({ powerPreference: "high-performance" }).catch(() => null);

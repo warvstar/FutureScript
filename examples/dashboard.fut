@@ -1,6 +1,6 @@
 // Switchyard: the on-call board for a small shop's services. Data from a URL, live numbers, pages by address,
 // a sortable table and charts, all in fut's views.
-//   node web/serve.mjs   then open http://localhost:8000/?file=examples/dashboard.fut
+//   fut serve   then open http://localhost:8000/?file=examples/dashboard.fut
 import "std/ui"
 import "std/lists"
 import "std/strings"

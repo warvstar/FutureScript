@@ -916,7 +916,7 @@ bool launch(TaskState* t, void* ra);
 V n_cores();
 bool background(Fn* fn) {  // a host builtin spawn runs as a background call
   static const int names[] = {intern("fetch"), intern("fetchAll"), intern("exec"), intern("execAll"), intern("sleep"), intern("readLine"),
-                              intern("readOutput"), intern("waitProcess"), intern("waitSignal")};
+                              intern("readOutput"), intern("waitProcess"), intern("waitSignal"), intern("httpAccept"), intern("fileChanges")};
   for (int n : names) if ((int)fn->name == n) return true;
   return false;
 }
@@ -928,7 +928,7 @@ V n_spawn(V f, V args) {
   Fn* fn = is(f, K::Clo) ? as<Clo>(f)->fn : is(f, K::Fn) ? as<Fn>(f) : nullptr;
   if (!fn) rtError(ra, "@spawn spawn expects a function to call, got %s", typeName(f));
   if (fn->op && background(fn)) return spawnBuiltin(fn, args, ra);
-  if (fn->op || !fn->code) rtError(ra, "@spawn spawn: %s is a builtin that can't run in the background (fetch, fetchAll, exec, execAll, sleep, readLine, readOutput, waitProcess and waitSignal can); spawn a function that calls it", symName(fn->name).c_str());
+  if (fn->op || !fn->code) rtError(ra, "@spawn spawn: %s is a builtin that can't run in the background (fetch, fetchAll, exec, execAll, sleep, readLine, readOutput, waitProcess, waitSignal, httpAccept and fileChanges can); spawn a function that calls it", symName(fn->name).c_str());
   size_t n = as<List>(args)->v().size();
   int want = fn->arity - is(f, K::Clo);
   if (!arityFits(fn, (int)n + is(f, K::Clo))) {

@@ -146,7 +146,7 @@ Code is shared, so a reload must reach every isolate at once:
   (shared tables aren't standardized). Done in step two: a log of every table change, which each thread replays.
 - **Blocking.** `Atomics.wait` works in workers and in Node, but not on a browser's main thread. Done in step three
   as Emscripten's PROXY_TO_PTHREAD does it: the main isolate runs on a worker too, and the page only serves them.
-- **Headers.** Shared memory requires a cross-origin-isolated page (COOP/COEP). `web/serve.mjs` sends them.
+- **Headers.** Shared memory requires a cross-origin-isolated page (COOP/COEP). `fut serve` sends them.
 
 ## Phases
 
@@ -361,7 +361,7 @@ Each phase lands on its own, with every suite passing natively, in wasm and unde
   page (`web/browser.js`) serves the workers: it shows their output, draws what they `present()`, sends keys, mouse,
   typed lines and changed files to the root, and starts the threads they ask for. It must start them: a browser
   starts a worker only once the thread that made it is free, and a thread asking for one may then wait on it.
-  `web/index.html` runs fut-mt.wasm this way when the page is cross-origin isolated (`web/serve.mjs` sends COOP and
+  `web/index.html` runs fut-mt.wasm this way when the page is cross-origin isolated (`fut serve` sends COOP and
   COEP), fut.wasm on its own thread otherwise or with `?threads=0`.
 - **JavaScript runs where it is called** (Emscripten's default too). Each thread loads a package's modules itself
   when its isolates first call them: fut.wasm binds an extern to an index on the thread that compiled it, and
@@ -548,7 +548,7 @@ if first == t { print(t.join().status) } else { t.cancel() }
 waitAny([t], 0.5)                            // at most 0.5 s: the task, or nil if it isn't done by then
 ```
 
-- **`spawn b(args)`, b a host builtin that waits on the world** (`fetch fetchAll exec execAll sleep readLine readOutput waitProcess waitSignal`): its
+- **`spawn b(args)`, b a host builtin that waits on the world** (`fetch fetchAll exec execAll sleep readLine readOutput waitProcess waitSignal httpAccept fileChanges`): its
   arguments are checked and copied at `spawn` (a bad one raises there, as a direct call would), the call runs on a
   thread of its own, and the task's result is what `b` returns. A handler for b (`handle { } with fetch(r) { }`)
   answers it at `spawn`, and the task is done already. No isolate, no copied globals, so it

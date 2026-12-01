@@ -1,5 +1,5 @@
 // A page in fut: the hello-ui task list from AGE, on std/ui. Run it in the browser:
-//   node web/serve.mjs   then open http://localhost:8000/?file=examples/hello-ui.fut
+//   fut serve   then open http://localhost:8000/?file=examples/hello-ui.fut
 // The page is functions of signals: each part that shows one is redrawn alone when it changes.
 import "std/ui"
 import "std/reactive" as r

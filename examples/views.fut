@@ -1,5 +1,5 @@
 // The hello-ui task list as views.
-//   node web/serve.mjs   then open http://localhost:8000/?file=examples/views.fut
+//   fut serve   then open http://localhost:8000/?file=examples/views.fut
 import "std/ui"
 
 class Task {

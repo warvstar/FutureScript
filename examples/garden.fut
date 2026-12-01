@@ -1,5 +1,5 @@
 // Allotment: a season's plants, bed by bed, from seed to harvest. A whole app in fut's views.
-//   node web/serve.mjs   then open http://localhost:8000/?file=examples/garden.fut
+//   fut serve   then open http://localhost:8000/?file=examples/garden.fut
 import "std/ui"
 import "std/lists"
 import "std/strings"

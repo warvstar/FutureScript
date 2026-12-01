@@ -31,7 +31,7 @@ extern "C" __attribute__((export_name("fut_screen"))) void futScreen(double w, d
 static Pt screenSize() { return screen.x > 0 ? screen : Pt{(double)W, (double)H}; }  // (a host that never said: the window)
 static V n_window(V w, V h) {
   W = clip(NUM(w, "window"), 4096), H = clip(NUM(h, "window"), 4096);
-  if (!host_window(W, H)) ERR("@host window() needs a display: run this in a browser (node web/serve.mjs)");
+  if (!host_window(W, H)) ERR("@host window() needs a display: run this in a browser (fut serve)");
   return px.assign((size_t)W * H, 0), NIL;
 }
 static V n_present() {

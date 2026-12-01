@@ -280,12 +280,24 @@ static V n_waitProcess(V) { noProcesses("waitProcess"); }
 static V n_killProcess(V, V) { noProcesses("killProcess"); }
 static V n_waitSignal(V) { noProcesses("waitSignal"); }
 static V n_processId() { return box(1.0); }  // (the page's one program)
+// Serving HTTP and watching files: the native build's (src/serve.cpp)
+[[noreturn]] static void noServing(const char* fn) { ERR("@host %s(): this build can't serve HTTP or watch files (the native one can)", fn); }
+static V n_listen(V) { noServing("httpListen"); }
+static V n_accept(V) { noServing("httpAccept"); }
+static V n_respond(V, V) { noServing("httpRespond"); }
+static V n_respondPart(V, V) { noServing("httpRespondPart"); }
+static V n_closeServer(V) { noServing("httpClose"); }
+static V n_watchFiles(V) { noServing("watchFiles"); }
+static V n_fileChanges(V) { noServing("fileChanges"); }
+static V n_unwatchFiles(V) { noServing("unwatchFiles"); }
 void sysInit() {
   native<n_fetch>("fetch"), native<n_fetchAll>("fetchAll"), native<n_env>("env"); native<n_environment>("environment"), native<n_futPath>("futPath");
   native<n_readFile>("readFile"), native<n_writeFile>("writeFile");
   native<n_printErr>("printErr"), native<n_readLine>("readLine"), native<n_cwd>("cwd"), native<n_exit>("exit");
   native<n_exec>("exec"), native<n_execAll>("execAll"), native<n_startProcess>("startProcess"), native<n_readOutput>("readOutput");
   native<n_waitProcess>("waitProcess"), native<n_killProcess>("killProcess"), native<n_waitSignal>("waitSignal"), native<n_processId>("processId");
+  native<n_listen>("httpListen"), native<n_accept>("httpAccept"), native<n_respond>("httpRespond"), native<n_respondPart>("httpRespondPart");
+  native<n_closeServer>("httpClose"), native<n_watchFiles>("watchFiles"), native<n_fileChanges>("fileChanges"), native<n_unwatchFiles>("unwatchFiles");
 }
 void patchStub(u32* stub, void* target) { ops.push_back((int32_t)wa::slotOf(stub)), ops.push_back((int32_t)wa::slotOf(target)); }
 void jitRetire(u32* body) { Locked code(codeMu); retired.push_back(wa::slotOf(body)); }  // (fut_retire: the host)

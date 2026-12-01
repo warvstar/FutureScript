@@ -112,7 +112,15 @@ fetch(url)  fetch({url, method, headers, body, timeout, idleTimeout}) -> {status
                          timeout: s for the whole request (default 60); idleTimeout: fail after s with no bytes moving
                          (a server that answers only when done is idle while it works); native: TCP keepalive drops dead peers
 execAll([cmd, ...])  fetchAll([req, ...])   run at once, results in order
-spawn fetch(req)  (also fetchAll, exec, execAll, sleep, readLine, readOutput, waitProcess, waitSignal) -> a task: the call on a thread of its own (see Isolates)
+httpListen(port)  httpListen({port, host}) -> port   serve HTTP (port 0: one free; host "127.0.0.1" unless given)
+httpAccept(port) -> {id, method, url, path, query, headers, body} | nil   the next request (waits); nil once closed
+                         path and query decoded; header names lower-case
+httpRespond(id, res) -> bool   the whole response: res a str or a u8s (200), or {status, headers, body}; false: client gone
+httpRespondPart(id, res) -> bool   a part, sent at once (chunked; the first has the status and headers); httpRespond ends it
+httpClose(port)          stop listening (the port is free on return); its connections close
+watchFiles(dir) -> w     fileChanges(w) -> [path, ...] | nil   the files changed under dir since (waits; nil once
+                         unwatchFiles(w)); paths as dir + "/..."
+spawn fetch(req)  (also fetchAll, exec, execAll, sleep, readLine, readOutput, waitProcess, waitSignal, httpAccept, fileChanges) -> a task: the call on a thread of its own (see Isolates)
                          time/json/parseJson/fetch/fetchAll/args/listDir also in wasm; the other host builtins are native only
 l.push(v) -> l   l.pop() -> v   l.len()   l.slice(a, b)   l.join(sep) -> str
 m.has(k)   m.remove(k) -> v   m.keys()   m.values()   m.len()

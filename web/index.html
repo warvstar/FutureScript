@@ -53,7 +53,7 @@ import { createFut, runInInstance } from "/web/fut.js";
 const $ = (id) => document.getElementById(id);
 const out = $("out"), canvas = $("screen"), ctx = canvas.getContext("2d"), gpuCanvas = $("gpu");
 const params = new URLSearchParams(location.search), file = params.get("file");
-// fut-mt.wasm (isolates in parallel, a worker each thread) where the page may share memory (web/serve.mjs's headers);
+// fut-mt.wasm (isolates in parallel, a worker each thread) where the page may share memory (fut serve's headers);
 // ?threads=0: fut.wasm, on this thread; ?threads=n: at most n threads; ?proxy=all|none: see fut.js's proxy option;
 // ?test: run the file's tests (fut test) instead; ?profile (with threads=0): fut --profile's counts, which
 // futProfileReport() returns (docs/profile.md)

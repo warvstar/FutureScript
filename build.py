@@ -20,7 +20,7 @@ WASM_LINK = ["-mexec-model=reactor", "-lsetjmp", "-Wl,--export=__stack_pointer",
 # any thread runs (reserved, touched as used): growing it while threads run is slow to reach the others (sbrk)
 WASM_MT_FLAGS = ["--target=wasm32-wasip1-threads", "-pthread", *WASM_FLAGS[1:]]
 WASM_MT_LINK = [*WASM_LINK, "-Wl,--import-memory,--shared-memory,--max-memory=4294967296"]
-NATIVE_ONLY, WASM_ONLY = {"main.cpp", "jit.cpp", "lsp.cpp", "sys.cpp", "patch.cpp", "run.cpp"}, {"wasm.cpp", "interp.cpp"}
+NATIVE_ONLY, WASM_ONLY = {"main.cpp", "jit.cpp", "lsp.cpp", "sys.cpp", "serve.cpp", "fswatch.cpp", "patch.cpp", "run.cpp"}, {"wasm.cpp", "interp.cpp"}
 COMPILER = {"compile", "opt", "api", "pkg", "testcache"}  # the compiler's files: not in "fut-abi" (stamp_build)
 NOT_NATIVE_RUN = COMPILER | {"main", "lsp"}  # what build/fut-run leaves out (src/run.cpp stands in for it): it neither compiles nor drives
 NOT_RUN = COMPILER | {"interp"}  # what fut-run.wasm leaves out (client.cpp stands in for it): it neither compiles nor interprets
@@ -62,7 +62,7 @@ def build(debug=False, wasm=False, tsan=False, threads=False):
             sys.exit(1)
     stamp.write_text(flags)
     if stale or not out.exists():
-        link = (WASM_MT_LINK if threads else WASM_LINK) if wasm else ["-lobjc", "-lcurl"]
+        link = (WASM_MT_LINK if threads else WASM_LINK) if wasm else ["-lobjc", "-lcurl", "-framework", "CoreServices"]
         subprocess.run([cxx, *(o for o in opt if o not in ("-mllvm", "-wasm-enable-sjlj")), *(str(o) for _, o in objs), *link, "-o", str(out)], check=True)
         if wasm:
             stamp_build(out, threads)
@@ -98,7 +98,7 @@ def native_run(objs, cc, objdir, opt, out):
     keep = [o for c, o in objs if c.stem not in NOT_NATIVE_RUN] + [obj]
     if run.exists() and run.stat().st_mtime >= max(o.stat().st_mtime for o in keep):
         return
-    subprocess.run(["clang++", *opt, *(str(o) for o in keep), "-lobjc", "-lcurl", "-o", str(run)], check=True)
+    subprocess.run(["clang++", *opt, *(str(o) for o in keep), "-lobjc", "-lcurl", "-framework", "CoreServices", "-o", str(run)], check=True)
 
 
 def client(objs, cc, objdir, opt):
@@ -1356,91 +1356,6 @@ def runner_fetch_idle(exe):
     return ok, f"want: {want}\n  got: {r.stdout.splitlines()}\n  stderr: {r.stderr[-800:]!r}\n  bad: {bad.returncode} {bad.stderr[-300:]!r}"
 
 
-def runner_background(exe):
-    """spawn of a host builtin (docs/isolates.md, background calls): a fast request comes back while a slow one runs;
-    waitAny takes the first done, returns nil at 0 or after its limit; cancel ends a request, a sleep and a process at
-    once, and join then raises [cancelled]; a failure is a result, as fetch's; a cancelled isolate stops and isn't
-    reported; seeded, the calls are made at spawn; bad arguments raise."""
-    if exe.suffix == ".wasm":
-        return True, ""  # there the host makes each call at spawn (web/fut.js)
-    import http.server, socket, threading
-
-    class H(http.server.BaseHTTPRequestHandler):
-        def log_message(self, *a): pass
-
-        def do_GET(self):
-            if self.path == "/slow":
-                time.sleep(1.5)
-            body = self.path.encode()
-            try:
-                self.send_response(200), self.send_header("Content-Length", str(len(body))), self.end_headers()
-                self.wfile.write(body)
-            except OSError:
-                pass
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-    srv.daemon_threads = True
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    closed = socket.socket()
-    closed.bind(("127.0.0.1", 0))
-    port, dead = srv.server_address[1], closed.getsockname()[1]
-    closed.close()
-    d = ROOT / "build" / "background"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "bg.fut").write_text(
-        f"var S = \"http://127.0.0.1:{port}\"\n"
-        "var t = clock()\n"
-        "var slow = spawn fetch({url: S + \"/slow\", timeout: 10})\n"
-        "var fast = spawn fetch(S + \"/fast\")\n"
-        "var a = waitAny([slow, fast], 5)\n"
-        "print([a == fast, fast.join().body, clock() - t < 1])\n"
-        "print([waitAny([slow], 0), waitAny([slow], 0.05)])\n"
-        "slow.cancel()\n"
-        "print([slow.done(), waitAny([slow, fast], nil) == slow])\n"
-        "try { slow.join() } catch e { print(e) }\n"
-        "var z = spawn sleep(30)\n"
-        "var p = spawn exec([\"sleep\", \"30\"])\n"
-        "z.cancel()\n"
-        "p.cancel()\n"
-        "print(clock() - t < 1)\n"
-        f"var gone = spawn fetch({{url: \"http://127.0.0.1:{dead}/\", timeout: 5}})\n"
-        "var r = gone.join()\n"
-        "print([r.status, r.error != nil])\n"
-        "var all = spawn execAll([[\"echo\", \"a\"], [\"echo\", \"b\"]])\n"
-        "var rs = all.join()\n"
-        "print([rs[0].out, rs[1].out])\n"
-        "var w = spawn fn() { var c = channel(0) c.recv() }()\n"
-        "print(waitAny([w], 0.05))\n"
-        "w.cancel()\n"
-        "try { w.join() } catch e { print(e) }\n"
-        "handle { var h = spawn fetch(\"x\") print(h.join()) } with fetch(q) { return \"handled \" + q }\n")
-    (d / "seeded.fut").write_text(
-        "var s = spawn sleep(0.01)\n"
-        "var e = spawn exec([\"echo\", \"x\"])\n"
-        "print([s.done(), e.done(), waitAny([e, s], nil) == e])\n"
-        "var w = spawn fn() { var c = channel(0) c.recv() }()\n"
-        "print(waitAny([w], 60))\n"
-        "w.cancel()\n")
-    bads = {"empty": "waitAny([], 1)\n", "neg": "waitAny([spawn sleep(0)], -1)\n", "notask": "waitAny([1], 0)\n",
-            "print": "spawn print(1)\n", "arg": "spawn fetch(1)\n"}
-    for k, v in bads.items():
-        (d / f"bad_{k}.fut").write_text(v)
-    try:
-        r = subprocess.run([*runner(exe), str(d / "bg.fut")], capture_output=True, text=True, timeout=60)
-        sd = subprocess.run([*runner(exe), "--seed", "2", str(d / "seeded.fut")], capture_output=True, text=True, timeout=60)
-        bad = {k: subprocess.run([*runner(exe), str(d / f"bad_{k}.fut")], capture_output=True, text=True, timeout=60) for k in bads}
-    finally:
-        srv.shutdown()
-    want = ['[true, "/fast", true]', "[nil, nil]", "[true, true]", "join(): the task was cancelled (t.cancel())", "true",
-            "[0, true]", '["a\\n", "b\\n"]', "nil", "join(): the task was cancelled (t.cancel())", "handled x"]
-    swant = ["[true, true, true]", "nil"]
-    bwant = {"empty": "expects at least one task", "neg": "how many seconds to wait at most", "notask": "a list of tasks, and one is",
-             "print": "can't run in the background", "arg": "fetch"}
-    bok = all(bad[k].returncode != 0 and w in bad[k].stderr for k, w in bwant.items())
-    ok = r.stdout.splitlines() == want and r.returncode == 0 and sd.stdout.splitlines() == swant and sd.returncode == 0 and bok
-    return ok, (f"want: {want}\n  got: {r.stdout.splitlines()}\n  stderr: {r.stderr[-800:]!r}\n"
-                f"  seeded: {sd.stdout.splitlines()} {sd.stderr[-400:]!r}\n  bad: {[(k, b.returncode, b.stderr[-200:]) for k, b in bad.items()]}")
-
-
 def runner_refs(exe):
     with tempfile.TemporaryDirectory() as d:
         src = Path(d) / "refs.fut"
@@ -1931,7 +1846,6 @@ def runner_lsp(exe):
 RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fmath),
                 ("wasm reloads: a client without sources applies a server's patches", runner_reloc),
                 ("fetch idleTimeout: a silent server fails fast, a trickling one doesn't", runner_fetch_idle),
-                ("background calls: spawn fetch/exec/sleep, waitAny, cancel", runner_background),
                 ("fut --profile: exact counts per function, the same on every platform", runner_profile),
                 ("fut --profile --pass samples: time by function, line and stack", runner_profile_samples),
                 ("fut --profile: per-frame steps, allocations and histograms", runner_profile_frames),

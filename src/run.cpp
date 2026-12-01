@@ -26,7 +26,9 @@ std::string traceReport(const TestCase&) { return ""; }
 void traceResult(char, const std::string&) {}
 void traceEnd() {}
 
+int fsWatchRun(const char* dir);  // fswatch.cpp
 int main(int argc, char** argv) {
+  if (argc == 3 && std::string_view(argv[1]) == "--watch-files") return fsWatchRun(argv[2]);  // (watchFiles' process)
   if (argc > 2 || (argc == 2 && argv[1][0] == '-')) return fputs("usage: fut-run [app.patch | dir]\n", stderr), 2;
   std::string file = argc == 2 ? argv[1] : "";
   if (char exe[4096]; file.empty() && realpath(_dyld_get_image_name(0), exe)) {
