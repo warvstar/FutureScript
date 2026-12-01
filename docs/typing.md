@@ -199,8 +199,17 @@ Step 1, done (optimizing tier, arm64, x86_64 and wasm; `docs/optimizing-tier.md`
 - `for x in xs`, xs a local or parameter declared a buffer: the next number inline, a number. A sum over an f64s
   native 75 -> 21 ms, wasm 148 -> 37 ms.
 
-Step 1, left: a declared class as a fact (its header still guarded per field), the unchecked entry, typed bench
-kernels in `bench/run.py`.
+- Checks of a buffer type (`a: f64s`) inline in the optimizing tier (kind, element type); of `list<T>` and
+  `map<K, V>`, a collection that passed the type before (it keeps it) inline (`C_ETYPE`), others still the helper.
+- Typed bench kernels: `bench/<name>_typed.fut`, run as "fut typed" and "fut wasm typed" (`bench/run.py`). nbody
+  typed (num fields and parameters, `list<Body>`) 30 -> 12.6 ms natively, now level with untyped (12.2); on wasm
+  14.0 against 12.7, where tier 1 still asks the helper for `list<T>`. mandelbrot typed level. (The findings' "wasm
+  nbody 20x C" is stale: it is 1.7x now.)
+- Seen on the way: nbody with its bodies in f64s, one per component, runs 23 ms against 12 for fields, with or without
+  types (index conversions per access; not a typing matter).
+
+Step 1, left: a declared class as a fact (its header still guarded per field), the unchecked entry, tier 1's checks
+of buffers and `list<T>` inline.
 
 ## Migration
 

@@ -167,6 +167,9 @@ What exists:
   `CState::indexEt`), feedback or not, wasm too: kind, element type and index checked (to pass 2 where pass 1
   speculates, else to the generic `INDEX` on a cold way, whose result is a number too). `for x in xs` of such a var
   (a local or parameter) takes its next number inline the same way (`iterBuf`). `tests/opt_declbuf.fut`.
+- **Checks of a buffer type, `list<T>` and `map<K, V>` inline.** A buffer type: kind and element type. A list or map
+  type: one that passed it before keeps it (`typed` 1, `etype` the type's code: `C_ETYPE`), inline; any other asks the
+  helper on a cold way, as before. `tests/opt_typed.fut`.
 - **`for x in xs`** of a list: the next element inline (tier 1 asks a helper, `H_ITER`, which any collection
   answers). A value checked to be a list before in the function (an index, a push) is checked here too, failing to
   pass 2, so the check goes out of the loop and the loop calls nothing (its transaction check goes out too);

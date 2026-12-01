@@ -870,6 +870,26 @@ struct Gen : CState {
     fn.line = line();
     int v = rd(0);
     if (numFast && numVal(v)) return;
+    if (uint64_t r = typeResolve(t); (r & 15) == TY_BUF && !(r & TY_OPT) && !(r >> 16 & 255) && bufType(int(r >> 8 & 255))) {
+      // a buffer of those numbers (any length): inline, the helper on a cold way where that fails (it raises)
+      int k1 = fn.branch({.sub = ir::C_KIND, .a = v, .k = (int64_t)K::Buf});
+      int k2 = fn.branch({.sub = ir::C_BUFET, .a = v, .k = int64_t(r >> 8 & 255)});
+      int ok = fn.jumpFwd();
+      fn.label(std::vector<int>{k1, k2}), fn.blocks[fn.cur].cold = true;
+      add({.op = ir::TYPECHK, .a = v, .k = (int64_t)t, .k2 = site});
+      fn.label(std::vector<int>{ok, fn.jumpFwd()});
+      return;
+    }
+    if (uint64_t r = typeResolve(t); (r & 15) == TY_EXT && !(r & TY_OPT))
+      if (const TypeDesc* d = typeDesc(r); d && (d->k == 'L' || d->k == 'M')) {
+        // a list or map that passed this type before keeps it: that one inline, the helper on a cold way for others
+        int k1 = fn.branch({.sub = ir::C_ETYPE, .a = v, .k = (int64_t)r, .k2 = int64_t(d->k == 'L' ? K::List : K::Map)});
+        int ok = fn.jumpFwd();
+        fn.label(std::vector<int>{k1}), fn.blocks[fn.cur].cold = true;
+        add({.op = ir::TYPECHK, .a = v, .k = (int64_t)t, .k2 = site});
+        fn.label(std::vector<int>{ok, fn.jumpFwd()});
+        return;
+      }
     const TypeDesc* d = (t & 15) == TY_EXT && !(t & TY_OPT) ? typeDesc(t) : nullptr;
     char k = d && strchr("wjQJ", d->k) ? d->k : 0;
     if (!k) {

@@ -122,6 +122,8 @@ enum Cond : uint8_t {
              // batchChecks); the false edge goes to them, one by one
   C_ICMP,    // k: O_EQ..O_GE; a, b raw integers (a loop counter's copy and its bound: Passes::intIndices)
   C_BUFET,   // a is a buffer whose numbers are of type k ('d' 'f' 'i' 'u' 'b': Buf::et)
+  C_ETYPE,   // a is a list (k2 K::List) or map (K::Map) that passed type k (list<T>, map<K, V>) and keeps it: its byte
+             // of flags is 1 (typed alone), its etype k (types.cpp's accepts: such a one takes the type with no look)
 };
 struct Ins {
   Op op;

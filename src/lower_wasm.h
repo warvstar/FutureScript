@@ -873,6 +873,13 @@ struct LowerWasm : Passes {
         addr(R0), mem(i.flags & 1 ? I32_LOAD16_U : I32_LOAD8_U, i.flags & 1 ? 1 : 0, 0), i32c((int32_t)i.k), op(I32_EQ);
         op(ELSE), i32c(0), close();
         return;
+      case ir::C_ETYPE:  // (kind and flags in one halfword, then the etype)
+        push(i.a, I64), set(R0), isPtr(R0, true), open(IF, I32);
+        addr(R0), mem(I32_LOAD16_U, 1, 0), i32c((int32_t)i.k2 | 1 << 8), op(I32_EQ), open(IF, I32);
+        addr(R0), mem(I64_LOAD, 3, u32(i.k2 == (int64_t)K::List ? LIST_ETYPE : MAP_ETYPE)), i64c(i.k), op(I64_EQ);
+        op(ELSE), i32c(0), close();
+        op(ELSE), i32c(0), close();
+        return;
       case ir::C_BUFET:  // an object, a buffer, of that type
         push(i.a, I64), set(R0), isPtr(R0, true), open(IF, I32);
         addr(R0), mem(I32_LOAD8_U, 0, 0), i32c((int32_t)K::Buf), op(I32_EQ), open(IF, I32);

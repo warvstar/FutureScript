@@ -892,6 +892,13 @@ struct Lower : Alloc {
         E(ldrbo(10, 9, BUF_ET)), E(cmpwi(10, (u32)i.k)), cc = EQ;
         break;
       }
+      case ir::C_ETYPE: {  // (kind and flags in one halfword, then the etype)
+        u32 a = getX(i.a, 12);
+        E(mvn(9, a)), E(tstptr(9)), branchTo(bcond(NE), fl), E(andaddr(9, a));
+        E(ldrh(10, 9)), E(cmpwi(10, (u32)i.k2 | 1 << 8)), branchTo(bcond(NE), fl);
+        E(ldr(10, 9, i.k2 == (int64_t)K::List ? LIST_ETYPE : MAP_ETYPE)), imm(11, (uint64_t)i.k), E(cmp(10, 11)), cc = EQ;
+        break;
+      }
       case ir::C_KIND: {
         u32 a = getX(i.a, 12);
         E(mvn(9, a)), E(tstptr(9)), branchTo(bcond(NE), fl), E(andaddr(9, a));

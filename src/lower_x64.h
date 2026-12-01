@@ -1074,6 +1074,13 @@ struct Lower : Alloc, Asm<Lower> {
         ld8(R10, mem(RAX, BUF_ET)), alui(CMP, R10, (int32_t)i.k, false), cc = {E};
         break;
       }
+      case ir::C_ETYPE: {  // (kind and flags in one halfword, then the etype)
+        u32 a = getX(i.a, R11);
+        mov(RAX, a), shift(SHR, RAX, 50), alui(CMP, RAX, 0x3fff, false), branchTo(jcc(NE), fl), addr(RAX, a);
+        ld16(R10, mem(RAX)), alui(CMP, R10, (int32_t)i.k2 | 1 << 8, false), branchTo(jcc(NE), fl);
+        imm(R10, (uint64_t)i.k), alu(CMP, R10, mem(RAX, i.k2 == (int64_t)K::List ? LIST_ETYPE : MAP_ETYPE)), cc = {E};
+        break;
+      }
       case ir::C_KIND: {
         u32 a = getX(i.a, R11);
         mov(RAX, a), shift(SHR, RAX, 50), alui(CMP, RAX, 0x3fff, false), branchTo(jcc(NE), fl), addr(RAX, a);

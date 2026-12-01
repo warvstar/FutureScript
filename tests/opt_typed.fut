@@ -32,3 +32,18 @@ fn i(x: i32) { return x }
 fn tryIt(f, x) { try { return f(x) } catch e { return e } }
 print([u(0), u(-0), u(4294967295), i(-2147483648), i(2147483647), i(-0)])  // expect: [0, -0, 4294967295, -2147483648, 2147483647, -0]
 print([tryIt(u, 0.5), tryIt(u, -1), tryIt(u, 1 / 0), tryIt(u, 0 / 0), tryIt(i, 2147483648), tryIt(i, -2147483649), tryIt(i, nil)])  // expect: ["argument 'x' of u() must be u32, got the number 0.5", "argument 'x' of u() must be u32, got the number -1", "argument 'x' of u() must be u32, got the number 1e309", "argument 'x' of u() must be u32, got the number (0/0)", "argument 'x' of i() must be i32, got the number 2147483648", "argument 'x' of i() must be i32, got the number -2147483649", "argument 'x' of i() must be i32, got nil"]
+
+// list<T> and map<K, V>: one that passed the type before keeps it, and takes it inline (C_ETYPE); others ask the helper
+class Bd { var v: num = 1 }
+fn total(b: list<Bd>, m: map<str, num>): num { var s: num = 0 for x in b { s += x.v } return s + m["k"] }
+var bds = [Bd(), Bd(), Bd()]
+var mm = {"k": 2}
+var lt = 0
+for r in 0..5000 { lt += total(bds, mm) }
+print(lt)  // expect: 25000
+try { total([1], mm) } catch e { print(e) }  // expect: argument 'b' of total() must be list<Bd>: [0] must be Bd, got the number 1
+try { total(bds, {"k": "x"}) } catch e { print(e) }  // expect: argument 'm' of total() must be map<str, num>: ["k"] must be num, got the string "x"
+var fresh = [Bd()]
+print(total(fresh, {"k": 0}))  // expect: 1
+try { fresh.push(3) } catch e { print(e) }  // expect: cannot store the number 3 in this list: it has been list<Bd> since it passed as argument 'b' of total(), so what it holds must be Bd
+print(total(freeze([Bd()]), mm))  // expect: 3

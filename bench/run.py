@@ -66,6 +66,11 @@ def main():
         prog.write_text((BENCH / f"{n}.fut").read_text() + HARNESS)
         impls["fut"] = [ROOT / "build" / "fut", prog]
         impls["fut wasm"] = ["node", ROOT / "web" / "run.mjs", prog]
+        if (BENCH / f"{n}_typed.fut").exists():  # the same kernel with its types written (docs/typing.md)
+            typed = OUT / f"{n}_typed.fut"
+            typed.write_text((BENCH / f"{n}_typed.fut").read_text() + HARNESS)
+            impls["fut typed"] = [ROOT / "build" / "fut", typed]
+            impls["fut wasm typed"] = ["node", ROOT / "web" / "run.mjs", typed]
         if (BENCH / f"{n}_par.fut").exists():  # the same kernel over isolates, against C's threads
             par = OUT / f"{n}_par.fut"
             par.write_text(f"var THREADS = {THREADS}\n" + (BENCH / f"{n}_par.fut").read_text() + HARNESS)
