@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Build and test fut.   python3 build.py [build | debug | wasm [--threads] | test [--debug | --wasm | --wasm-mt] [NAME...] | tsan [N] [NAME...] | fuzz [N] | gpu [--check] | clean]"""
-import hashlib, os, random, re, shutil, subprocess, sys, time
+"""Build and test fut.   python3 build.py [build | debug | wasm [--threads] | test [--debug | --wasm | --wasm-mt] [NAME...] | tsan [N] [NAME...] | fuzz [N [SEED]] | gpu [--check] | clean]"""
+import hashlib, os, shutil, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -160,59 +160,11 @@ def stamp_build(path, threads=False):
     path.write_bytes(out)
 
 
-def runner(exe):
-    """The command that runs a fut program: the native binary, or the WebAssembly build under Node."""
-    return [str(exe)] if exe.suffix != ".wasm" else ["env", f"FUT_WASM={exe}", "node", str(ROOT / "web" / "run.mjs")]
-
-
 def run_tests(*argv):
     """The test run itself is fut's (tools/run-tests.fut), run by the native build: the job list, the parallel runner,
     timeouts and retries. This file only builds what it tests."""
     return subprocess.run([str(build()), str(ROOT / "tools" / "run-tests.fut"), *map(str, argv)]).returncode
 
-
-
-def fuzz(exe, n=300, seed=None):
-    """Mutate the test programs and run them under ASan/UBSan. Errors are fine; crashes and sanitizer reports are not."""
-    rng = random.Random(seed if seed is not None else time.time_ns())
-    corpus = [p.read_text() for p in sorted((ROOT / "tests").glob("*.fut")) + sorted((ROOT / "tests" / "specs").rglob("*.fut"))
-              + sorted((ROOT / "examples").glob("*.fut"))]
-    corpus = [c for c in corpus if not any(w in c for w in ("window(", "extern", "run(", "exec", "writeFile", "fetch"))]  # no windows; C calls are unchecked; no child processes, files or network
-    toks = ["(", ")", "{", "}", "[", "]", ",", ".", ":", "=", "+=", "-", "*", "/", "%", "==", "<", "&&", "!", "..", "\"",
-            "\"{x}\"", "fn", "var", "class", "if", "else", "while", "for", "in", "return", "break", "self", "super", "nil",
-            "1", "0", "-1", "x", "f", "fn(a) { return a }", "{a: 1}", "\n"]
-    crashes = ROOT / "build" / "crashes"
-    crashes.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0", UBSAN_OPTIONS="print_stacktrace=1")
-
-    def mutate(src):
-        for _ in range(rng.randint(1, 4)):
-            i, j = sorted(rng.randrange(len(src) + 1) for _ in range(2))
-            src = rng.choice([lambda: src[:i] + src[j:j + (j - i) % 40], lambda: src[:i] + rng.choice(toks) + src[i:],
-                              lambda: src[:i] + src[i:j][:60] + src[i:]])()
-        return src
-
-    cases = [mutate(rng.choice(corpus)) for _ in range(n)]
-
-    def one(k):
-        f = ROOT / "build" / f"fuzz{k % 64}.fut"
-        f.write_text(cases[k])
-        try:
-            spec = 'test "' in cases[k]  # a spec's test bodies only compile under `fut test` (each test in its own process)
-            r = subprocess.run([*runner(exe), *(["test", "--timeout", "1"] if spec else []), str(f)], capture_output=True, text=True, timeout=3, env=env)
-        except subprocess.TimeoutExpired:
-            return None
-        bad = (r.returncode < 0 or "Sanitizer" in r.stderr or re.search(r"\.(cpp|h):\d+:\d+: runtime error", r.stderr)
-               or "the test process crashed" in r.stdout)
-        if bad:
-            (crashes / f"crash{k}.fut").write_text(cases[k])
-            return f"case {k}: rc={r.returncode}\n{r.stderr[-1500:]}"
-    with ThreadPoolExecutor(os.cpu_count() or 8) as ex:
-        bad = [b for b in ex.map(one, range(n)) if b]
-    for b in bad[:3]:
-        print(b)
-    print(f"fuzz: {n} cases, {len(bad)} crashes" + (f" (saved to {crashes})" if bad else ""))
-    return len(bad)
 
 
 # std/gpu's native library: a flat C API over Dawn (Google's WebGPU), from a pinned prebuilt release
@@ -310,6 +262,6 @@ if __name__ == "__main__":
         n = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 4
         sys.exit(1 if run_tests("isolates", build(tsan=True), n, *[a for a in sys.argv[2:] if not a.isdigit()]) else 0)
     elif cmd == "fuzz":
-        sys.exit(1 if fuzz(build(True), int(sys.argv[2]) if len(sys.argv) > 2 else 300) else 0)
+        sys.exit(1 if run_tests("fuzz", build(True), *sys.argv[2:4]) else 0)  # [N [SEED]]
     else:
         build(cmd == "debug")

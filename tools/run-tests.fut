@@ -2,6 +2,7 @@
 //
 //   fut tools/run-tests.fut test <exe> [--split-also] [word...]   every job for exe (build/fut, fut-debug, fut.wasm, fut-mt.wasm)
 //   fut tools/run-tests.fut isolates <exe> <n> [word...]          every spec in n isolates at once (python3 build.py tsan)
+//   fut tools/run-tests.fut fuzz <exe> [n] [seed]                  n mutated test programs under the sanitizers (python3 build.py fuzz)
 //
 // Each tests/*.fut lists `// expect: <line>` for stdout and optionally `// error: <text>` lines for stderr; a sibling
 // .stderr file instead matches the complete diagnostic output and requires exit status 1. Each spec (tests/specs,
@@ -11,6 +12,7 @@
 // Words keep the jobs whose name contains any of them. A job past its time fails alone, and leaves where it was in
 // build/hang/ (Node's diagnostic report, and a sample of its threads).
 import "std/lists" as lists
+import "std/regex" as regex
 import "std/strings" as strings
 
 fn dirOf(p: str): str {
@@ -400,7 +402,7 @@ fn toolsJob(target: Target): Job {
 // ---- running them: each job's process watched by one loop (a readOutput and a waitProcess each, in the background) ----
 class Running {
   var job
-  var results = []  // each step's {code, out, err}
+  var results = []  // each step's {code, out, err, signal, timedOut}
   var pid = nil
   var out = ""
   var err = ""
@@ -408,6 +410,7 @@ class Running {
   var deadline = 0
   var limit = 0
   var node = false
+  var quiet = false  // a step past its time is only killed: no hang report
   fn init(job) { self.job = job }
 }
 
@@ -422,6 +425,7 @@ fn startNext(r: Running): bool {
   for k in BASE_ENV { e[k] = BASE_ENV[k] }
   for k in s.env ?? {} { e[k] = s.env[k] }
   r.node = has(s.cmd, "node")
+  r.quiet = s.quiet == true
   if r.node {  // (a hang leaves Node's diagnostic report)
     e.NODE_OPTIONS = ((BASE_ENV.NODE_OPTIONS ?? "") + " --report-on-signal --report-signal=SIGUSR2 --report-directory={HANG}").trim()
   }
@@ -442,6 +446,10 @@ fn startNext(r: Running): bool {
 
 // r's step ran past its time: where it was (Node's report, a sample of its threads), then killed
 fn timedOut(r: Running) {
+  if r.quiet {
+    killProcess(r.pid, "SIGKILL")
+    return
+  }
   makeDir(HANG)
   var left = []
   if r.node {
@@ -473,7 +481,7 @@ fn ended(r: Running, killed: bool): bool {
   }
   var st = waitProcess(r.pid)
   var code = killed ? -9 : st.code ?? -1
-  r.results.push({code: code, out: r.out, err: r.err})
+  r.results.push({code: code, out: r.out, err: r.err, signal: killed ? nil : st.signal, timedOut: killed})
   r.reading = nil
   return startNext(r)
 }
@@ -617,15 +625,91 @@ fn testJobs(exe: str): list {
   return jobs
 }
 
+// ---- fuzz: the test programs mutated and run under ASan and UBSan (python3 build.py fuzz [N], the debug build).
+// Errors are fine; crashes and sanitizer reports are not. One past 3 s is left alone. ----
+var TOKS = ["(", ")", "\{", "}", "[", "]", ",", ".", ":", "=", "+=", "-", "*", "/", "%", "==", "<", "&&", "!", "..", "\"",
+            "\"\{x}\"", "fn", "var", "class", "if", "else", "while", "for", "in", "return", "break", "self", "super", "nil",
+            "1", "0", "-1", "x", "f", "fn(a) \{ return a }", "\{a: 1}", "\n"]
+
+fn below(n: num): num { return int(random() * n) }  // 0..n-1
+
+fn walkFut(dir: str, out: list): list {  // dir's .fut files at any depth, sorted
+  for f in lists.sort(listDir(dir) ?? []) {
+    var p = dir + "/" + f
+    if fileInfo(p).kind == "dir" { walkFut(p, out) } else if endsWith(f, ".fut") { out.push(p) }
+  }
+  return out
+}
+
+fn mutate(src: str): str {
+  for k in 0..1 + below(4) {
+    var i = below(len(src) + 1)
+    var j = below(len(src) + 1)
+    if i > j {
+      var t = i
+      i = j
+      j = t
+    }
+    var pick = below(3)
+    if pick == 0 { src = src.slice(0, i) + src.slice(j, j + (j - i) % 40) }
+    else if pick == 1 { src = src.slice(0, i) + TOKS[below(len(TOKS))] + src.slice(i, len(src)) }
+    else { src = src.slice(0, i) + src.slice(i, j).slice(0, j - i < 60 ? j - i : 60) + src.slice(i, len(src)) }
+  }
+  return src
+}
+
+var RUNTIME_ERROR = regex.compile("\\.(cpp|h):\\d+:\\d+: runtime error")
+
+fn fuzzJob(exe: str, k: num, src: str, crashes: str): Job {
+  var file = "{ROOT}/build/fuzz{k % 64}.fut"
+  var spec = src.has("test \"")  // a spec's test bodies only compile under `fut test` (each test in its own process)
+  return Job("fuzz {k}", fn(rs) {
+    if len(rs) > 0 { return nil }
+    writeFile(file, src)
+    var s = step([exe] + (spec ? ["test", "--timeout", "1"] : []) + [file], 3, {ASAN_OPTIONS: "detect_leaks=0", UBSAN_OPTIONS: "print_stacktrace=1"})
+    s.quiet = true
+    return s
+  }, fn(rs) {
+    var r = rs[0]
+    var bad = !r.timedOut && (r.signal != nil || r.err.has("Sanitizer") || RUNTIME_ERROR.test(r.err) || r.out.has("the test process crashed"))
+    if bad { writeFile("{crashes}/crash{k}.fut", src) }
+    var tail = r.err.slice(len(r.err) > 1500 ? len(r.err) - 1500 : 0, len(r.err))
+    return ["fuzz {k}", !bad, "case {k}: {r.signal ?? r.code}\n{tail}"]
+  })
+}
+
+fn fuzz(exe: str, n: num, seedWith: num): num {
+  seed(seedWith)
+  var avoid = ["window(", "extern", "run(", "exec", "writeFile", "fetch"]  // no windows; C calls are unchecked; no child processes, files or network
+  var corpus = []
+  for f in files(ROOT + "/tests", ".fut") + walkFut(ROOT + "/tests/specs", []) + files(ROOT + "/examples", ".fut") {
+    var c = readFile(f)
+    if !lists.any(avoid, fn(w) { return c.has(w) }) { corpus.push(c) }
+  }
+  var crashes = ROOT + "/build/crashes"
+  makeDir(crashes)
+  var jobs = []
+  for k in 0..n { jobs.push(fuzzJob(exe, k, mutate(corpus[below(len(corpus))]), crashes)) }
+  var bad = lists.filter(runAll(jobs, cores()), fn(x) { return !x[1] })
+  for b in bad.slice(0, len(bad) < 3 ? len(bad) : 3) { print(b[2]) }
+  print("fuzz: {n} cases, {len(bad)} crashes (seed {seedWith})" + (len(bad) > 0 ? " (saved to {crashes})" : ""))
+  return len(bad)
+}
+
 fn main() {
   var a = args()
-  if len(a) < 2 || (a[0] != "test" && a[0] != "isolates") {
-    printErr("usage: fut tools/run-tests.fut test <exe> [word...] | isolates <exe> <n> [word...]")
+  if len(a) < 2 || !has(["test", "isolates", "fuzz"], a[0]) {
+    printErr("usage: fut tools/run-tests.fut test <exe> [word...] | isolates <exe> <n> [word...] | fuzz <exe> [n] [seed]")
     exit(2)
   }
   var exe = realPath(a[1]) ?? a[1]
   var start = clock()
   makeDir(ROOT + "/build/patch")
+  if a[0] == "fuzz" {
+    var n = len(a) > 2 ? parseNum(a[2]) ?? 300 : 300
+    var s = len(a) > 3 ? parseNum(a[3]) ?? 1 : int(clock() * 1000000) % 1000000007
+    exit(fuzz(exe, n, s) > 0 ? 1 : 0)
+  }
   if a[0] == "isolates" {
     var n = parseNum(a[2]) ?? 4
     var results = runAll(wanted(isolateJobs(exe, n), a.slice(3, len(a))), cores())
