@@ -181,7 +181,7 @@ const char* const INT64 = "fn fut_add64(a: vec2u, b: vec2u) -> vec2u { let lo = 
 
 // A gpu var as its translation reads it: its place among the unit's tables, and its shape (no dims: a number).
 struct TableRef { std::string name; int index = 0, elem = F32; std::vector<uint32_t> dims; };
-struct E { int x = -1; int t = F32; double n = 0; const TableRef* tab = nullptr; size_t depth = 0; };  // x: its node
+struct E { int x = -1; int t = F32; double n = 0; const TableRef* tab = nullptr; size_t depth = 0; bool adapt = false; };  // x: its node; adapt: a for's counter over literal bounds, whole, which meets a u32 or i32 as a literal would
 struct Sig { std::vector<int> params; std::vector<std::string> names; std::vector<uint8_t> consts, uniforms; int result = VOID, imm = -1; Tok immAt{}; Tok uniAt{}; };
 
 using Key = std::pair<const GpuFile*, size_t>;  // a file's i-th gpu fn, gpu var or type
@@ -241,7 +241,7 @@ struct Tr {
   const GpuFile& home;  // the file whose source this reads
   Lexer lx;
   Tok cur, prev;
-  struct Local { int sym, t; bool typed; int slot; bool cst = false; };  // cst: a const parameter
+  struct Local { int sym, t; bool typed; int slot; bool cst = false; bool adapt = false; };  // cst: a const parameter; adapt: E's
   std::vector<std::vector<Local>> scopes;
   std::vector<std::pair<Key, Tok>> deps;  // the gpu fns it calls, and where it first does
   std::vector<Slot> slots;
@@ -339,6 +339,13 @@ struct Tr {
   }
   int to(const E& e, int want, const Tok& t) {
     if (e.t == want && want != TABLE) return e.x;
+    if (e.adapt && (isInt(want) || isWide(want) || want == F16)) return mk(CONV, want, {e.x});  // (a counter: whole)
+    if (e.t == WHOLE && sh.u.nodes[e.x].op == SELECT && want != WHOLE) {  // c ? 1 : 0: each side a literal of what it meets
+      int c = sh.u.kid(sh.u.nodes[e.x], 0), a = sh.u.kid(sh.u.nodes[e.x], 1), b = sh.u.kid(sh.u.nodes[e.x], 2);
+      auto side = [&](int x) { const Node& n = sh.u.nodes[x]; return E{x, WHOLE, n.op == LIT ? n.n : NAN}; };
+      int ax = to(side(a), want, t), bx = to(side(b), want, t);
+      return mk(SELECT, want, {c, ax, bx});
+    }
     if (want == F32 && e.t == WHOLE) return mkLit(e.n, F32);
     if (want == F16 && (e.t == WHOLE || flit(e))) return half(sh.u.nodes[e.x].n, sh.u.nodes[e.x].a, t);
     if (isVec(want) && isVec(e.t) && size(want) == size(e.t))  // between vec2f and vec2h ...: each component converted
@@ -384,12 +391,16 @@ struct Tr {
   // The kind of number two scalars meet in: f16 if either is (and the other is no f32 but a literal), else f32 if either
   // is, else i32 or u32 if either is (not both), else f32.
   int kind(const E& l, const E& r, const Tok& op) {
-    numeric::Meet m = numeric::meet({kindOf(l.t), flit(l)}, {kindOf(r.t), flit(r)});
+    numeric::Meet m = numeric::meet({kindOf(l.adapt ? WHOLE : l.t), flit(l)}, {kindOf(r.adapt ? WHOLE : r.t), flit(r)});
     if (m.clash == numeric::WIDE_MIX) {
       int w = isWide(l.t) ? l.t : r.t, o = isWide(l.t) ? r.t : l.t;
       fail(op, "a " + tyName(w) + " and a " + tyName(o) + " don't mix: make one the other's kind (var k: " + tyName(w) + " = x)");
     }
     if (m.clash == numeric::SIGN_MIX) fail(op, "an i32 and a u32 don't mix: make one the other's kind (var k: i32 = u)");
+    if (m.clash == numeric::FLOAT_MIX) {
+      int i = isInt(l.t) ? l.t : r.t;
+      fail(op, std::string("@mix ") + (i == U32 ? "a u32" : "an i32") + " and an f32 (num) don't mix: convert one (num(k), or " + tyName(i) + "(x), which truncates)");
+    }
     return tyOf(m.k);
   }
 
@@ -596,7 +607,7 @@ struct Tr {
       int ct = isInt(ea.t) || isInt(eb.t) ? (num(ea, at0), num(eb, at1), kind(ea, eb, at1)) : F32;
       int a = to(ea, ct, at0), b = to(eb, ct, at1), end = tmp++;
       int sl = slot(s, ct);
-      scopes.push_back({{s, ct, true, sl}});
+      scopes.push_back({{s, ct, true, sl, false, ea.t == WHOLE && eb.t == WHOLE}});
       int body = loopBody();
       scopes.pop_back();
       return sh.node(FOR, ct, {a, b, body}, t.line, sl, end);  // (ty: the counter's)
@@ -904,6 +915,10 @@ struct Tr {
         expect(':');
         E b = expr();
         int ty = a.t;
+        if (a.t == WHOLE && b.t == WHOLE) {  // two whole literals: they take the kind of what they meet, as one would
+          l = {mk(SELECT, WHOLE, {l.x, a.x, b.x}), WHOLE, NAN};
+          continue;
+        }
         if (isGroup(a.t) || isGroup(b.t)) fail(at, groupUse(isGroup(a.t) ? a.t : b.t));
         if (isMat(a.t) || isMat(b.t) || isStruct(a.t) || isStruct(b.t))
           fail(at, "?: in a gpu fn chooses between numbers, bools and vectors (WGSL's select): use if for " + tyName(isMat(a.t) || isStruct(a.t) ? a.t : b.t));
@@ -1265,7 +1280,8 @@ struct Tr {
     bool call = at('(') && !cur.nl;
     if (Local* l = local(s)) {
       if (call) fail(t, n + " is a local: a gpu fn calls functions by name");
-      return {mkLocal(*l), l->t};
+      E e{mkLocal(*l), l->t};
+      return e.adapt = l->adapt, e;
     }
     if (call) {
       next();

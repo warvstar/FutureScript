@@ -98,7 +98,7 @@ gpu fn ink(row: u32, i: u32): u32 {
 gpu fn inkShade(row: u32, i: u32): num {
   var k = ink(row, i)            // a u32 local
   var w = WEIGHTS[i % 2]         // an f32 from a table
-  return k == 15 ? 1 : k * w     // u32 * f32 is f32
+  return k == 15 ? 1 : num(k) * w  // a u32 meets an f32 as num(k)
 }
 
 test "u32s and gpu vars: bits on the CPU, as on the GPU" {
@@ -237,7 +237,7 @@ test "match and the shorthands: what doesn't mean the same on both is a compile 
 // comes along, named by that file's stem; a struct keeps its name.
 gpu fn bright(n: vec3f, k: u32): num {
   var sun: glow.Light = {dir: vec3f(0, 1, 0), power: 2}
-  return glow.lit(sun, n) * (k % glow.LEVELS)
+  return glow.lit(sun, n) * num(k % glow.LEVELS)
 }
 
 test "gpu fns, gpu vars and types of an imported file" {
@@ -322,6 +322,11 @@ test "i32: signed whole numbers, the same on the CPU as in WGSL" {
   expect wgsl(rings).wgsl.has("case -1i:")
   expect compileErr("gpu fn f(a: i32, b: u32): i32 \{ return a + b }").has("an i32 and a u32 don't mix")
   expect compileErr("gpu fn f(): i32 \{ var k: i32 = 3000000000; return k }").has("3000000000 is not an i32")
+  // a u32 or i32 meeting an f32 is [mix]: convert one; a counter over literal bounds and whole literals adapt
+  expect compileErr("gpu fn f(a: u32, b: num): num \{ return a * b }").has("a u32 and an f32 (num) don't mix")
+  expect compileErr("gpu fn f(a: i32): num \{ return a + 0.5 }").has("don't mix")
+  expect run({source: "gpu fn f(a: u32, b: num): num \{ return num(a) * b }\nprint(f(3, 0.5))"}).out == "1.5\n"
+  expect run({source: "gpu fn f(a: u32): u32 \{ var s: u32 = 0; for i in 0..4 \{ s += a * i }; return a > 2 ? s : 7 }\nprint(f(3))"}).out == "18\n"
 }
 
 // f32s(n), u32s(n) and i32s(n): a local list of n zeros; [a, b, c]: one of those values (WGSL's array<T, n>)
@@ -333,7 +338,7 @@ gpu fn histogram(x: num): num {
   }
   var weights = [0.5, 1, 2, 4]
   var s = 0
-  for i in 0..counts.len() { s += counts[i] * weights[i] }
+  for i in 0..counts.len() { s += num(counts[i]) * weights[i] }
   return s
 }
 gpu fn pick(i: u32): num {
@@ -355,7 +360,7 @@ test "local lists: f32s(n), u32s(n), i32s(n) and [a, b], indexed and set" {
   expect compileErr("gpu fn f(): num \{ var a = f32s(0); return a[0] }").has("f32s() in a gpu fn takes how many, a whole number from 1 to 65536")
   expect compileErr("gpu fn f(): u32 \{ var a: list<u32> = f32s(2); return a[0] }").has("this var is a list<u32>, and f32s() makes f32s")
   expect compileErr("gpu fn f(): num \{ var a = [vec2f(0)]; a[0].x = 1; return a[0].y }").has("sets a vector's component or a list's whole element")
-  expect pick(2) == 3 && err(fn() { pick(3) }).has("index 3 of a list of 3 (") && err(fn() { pick(3) }).has("gpu_fns.fut:341, in gpu fn pick)")
+  expect pick(2) == 3 && err(fn() { pick(3) }).has("index 3 of a list of 3 (") && err(fn() { pick(3) }).has("gpu_fns.fut:346, in gpu fn pick)")
 }
 
 // Entry points: gpu vertex fn, gpu fragment fn and gpu compute(x, y, z) fn take the GPU's built-ins (VertexIn,
@@ -514,7 +519,7 @@ test "groups: resources an entry point reads and sets, on the CPU a map of their
 // makes them, gpuUnpack(f, "G.r", bytes) reads them back, and a gpu fn reads and sets them where they are.
 type Pad = {b: num, a: vec3f, m: mat3x3f, k: u32}
 type Pads = {pads: storage<list<Pad>>, one: uniform<Pad>}
-gpu fn padSum(p: Pads, i: u32): num { return p.pads[i].a.z + p.pads[i].m[2].y + p.one.b + p.pads.len() }
+gpu fn padSum(p: Pads, i: u32): num { return p.pads[i].a.z + p.pads[i].m[2].y + p.one.b + num(p.pads.len()) }
 gpu fn padSet(p: Pads, i: u32) { p.pads[i].k += 1; p.pads[i].m[1].x = 9 }
 
 test "packed resources: the bytes a GPU reads, laid out as WGSL lays them out, read and set on the CPU" {
@@ -859,7 +864,7 @@ test "derivatives: a fragment's, from its quad of pixels; elsewhere 0" {
   expect err(fn() { gpuQuad(splitFs, [at(0), at(0), at(0), lane(0, 0, 0)]) }).has("each lane is a list of splitFs's 1 arguments")
   var w = wgsl(rampFs).wgsl
   expect w.has("dpdxFine(") && w.has("fwidthCoarse(") && w.has("dpdx(")
-  expect compileErr("import \"std/math\" as math\ngpu compute(64) fn f(c: ComputeIn) \{ var k = math.fwidth(c.x * 1.5) }").has("math.fwidth() is a fragment's (it compares neighbouring pixels): this is a gpu compute fn")
+  expect compileErr("import \"std/math\" as math\ngpu compute(64) fn f(c: ComputeIn) \{ var k = math.fwidth(num(c.x) * 1.5) }").has("math.fwidth() is a fragment's (it compares neighbouring pixels): this is a gpu compute fn")
 }
 
 // Textures and samplers: on the CPU a texture is an image ({width, height, format, levels: [each level's bytes]}) and a
@@ -944,8 +949,8 @@ type Hits = {hits: storage<list<u32>>}
 type Spot = {position: vec4f, tint: vec4f}
 gpu vertex fn spotVs(v: VertexIn): Spot {
   var corners = [vec2f(-1, -1), vec2f(1, -1), vec2f(1, 1), vec2f(-1, -1), vec2f(1, 1), vec2f(-1, 1)]
-  var p = corners[v.index % 6] * (0.5 + v.instance * 0.25)
-  return {position: vec4f(p, 0.5 - v.instance * 0.25, 1), tint: vec4f(v.instance, 0.5, 1 - v.instance, 0.5)}
+  var p = corners[v.index % 6] * (0.5 + num(v.instance) * 0.25)
+  return {position: vec4f(p, 0.5 - num(v.instance) * 0.25, 1), tint: vec4f(v.instance, 0.5, 1 - num(v.instance), 0.5)}
 }
 gpu fragment fn countFs(s: Spot, h: Hits, f: FragmentIn): vec4f {
   var x: u32 = f.coord.x
@@ -1028,15 +1033,15 @@ gpu compute(16) fn gangs(c: ComputeIn, io: GangIo) {
   }
   var acc = 0.0
   for j in 0..8 {
-    if j >= top { break }
-    acc += stack[j]*0.5
+    if j >= num(top) { break }
+    acc += num(stack[j])*0.5
   }
   var w = wobble(m.p*x, m.k + i)
   var ii: i32 = i
   var t = m.tag*(ii - 20) % 7
   var sel = x > 0.5 && (i & 1) == 1 ? w.length() : (x < 0.2 || m.k == 3 ? w.normalize().x : math.smoothstep(0.1, 0.9, x))
   var mat = mat3x3f(w, w.zxy, vec3f(1, 2, 3))*vec3f(x, 1, 2)
-  io.out[i] = acc + firstOver(x + 0.01, 3) + sel + t + mat.dot(vec3f(0.25)) + STEPS[i % 3][(i/3) % 3] + math.sin(x*9) + math.pow(x, 1.5)
+  io.out[i] = acc + firstOver(x + 0.01, 3) + sel + num(t) + mat.dot(vec3f(0.25)) + num(STEPS[i % 3][(i/3) % 3]) + math.sin(x*9) + math.pow(x, 1.5)
   var whole: u32 = acc
   io.words[i] = (i << 4) ^ (top*2654435761) + whole % 5 + countOneBits(i)
   if acc > 3 { io.count[0].add(1) }
@@ -1075,9 +1080,9 @@ type Wavy = {position: vec4f, uv: vec2f, shade: num}
 gpu vertex fn wavyVs(v: VertexIn): Wavy {
   var t = v.index / 3
   var k = v.index % 3
-  var a = t * 2.1 + k * 2.0944
-  var r = 0.9 - t * 0.2
-  return {position: vec4f(math.cos(a) * r, math.sin(a) * r, 0.2 + t * 0.25, 1), uv: vec2f(k == 1 ? 1 : 0, k == 2 ? 1 : 0), shade: t * 0.3}
+  var a = num(t) * 2.1 + num(k) * 2.0944
+  var r = 0.9 - num(t) * 0.2
+  return {position: vec4f(math.cos(a) * r, math.sin(a) * r, 0.2 + num(t) * 0.25, 1), uv: vec2f(k == 1 ? 1 : 0, k == 2 ? 1 : 0), shade: num(t) * 0.3}
 }
 gpu fragment fn wavyFs(w: Wavy, f: FragmentIn): vec4f {
   var s = 0.0
@@ -1331,7 +1336,7 @@ type UniIo = {xs: storage<list<num>>, ks: storage<list<num>>, out: storage<list<
 type UniPar = {scale: uniform<num>, n: uniform<u32>}
 gpu fn waves(x: num, k: uniform<num>, n: uniform<u32>): num {
   var acc = 0.0
-  for i in 0..n { acc += math.sin(k * i) * x }  // (n uniform: every invocation loops as often)
+  for i in 0..n { acc += math.sin(k * num(i)) * x }  // (n uniform: every invocation loops as often)
   return acc
 }
 gpu compute(16) fn uniWork(c: ComputeIn, io: UniIo, p: UniPar) {
@@ -1387,7 +1392,7 @@ gpu fn bump(x: num, k: u32): num {
   for j in 0..16 {
     if j % 3 == 2 { continue }
     s += x * j
-    if s > k { return j }
+    if s > num(k) { return j }
   }
   return -s
 }
@@ -1422,7 +1427,7 @@ gpu compute(16) fn vecWork(c: ComputeIn, io: VecIo, p: VecPar) {
   var e = 0.0
   if x > 0.7 { e = bump(x, 5) } else if x > 0.3 { e = bump(x * 2, 3) + p.scale } else { e = sqrt(x) / 3 }
   e += guarded(io, i * 2) * 3 + guarded(io, i + 1)
-  io.out[i] = r + nb + e + t + v.x * p.scale + floor(x * 7) + u / 7
+  io.out[i] = r + nb + e + num(t) + v.x * p.scale + floor(x * 7) + num(u) / 7
   var tt: u32 = t + 10
   io.words[i] = w + bits(i + 1) * 65536 + tt
   io.back[i] = vec4f(v, r)
@@ -1470,7 +1475,7 @@ gpu compute(64) fn costly(c: ComputeIn, io: CostIo) {
   if io.xs[c.x] > 0.5 { r = lumpy(t) + lumpy(t + 1) } else { r = lumpy(t * 2) - lumpy(t - 1) }
   var n: u32 = 0
   while n < c.x % 7 { n += 1 }
-  io.out[c.x] = r + n
+  io.out[c.x] = r + num(n)
   io.hits[0].add(1)
   io.big[c.x] = io.big[c.x] / 3
 }

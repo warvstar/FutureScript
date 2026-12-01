@@ -18,7 +18,7 @@ inline bool isWhole(double n) { return n == std::trunc(n) && std::fabs(n) < 9007
 enum Op { ADD, SUB, MUL, DIV, MOD, AND, OR, XOR, SHL, SHR, CMP };
 
 // Why two kinds don't meet (NONE: they do).
-enum Clash { NONE, WIDE_MIX, SIGN_MIX };
+enum Clash { NONE, WIDE_MIX, SIGN_MIX, FLOAT_MIX };
 
 struct Operand {
   Kind k;
@@ -39,7 +39,7 @@ inline Meet meet(Operand l, Operand r) {
     const Operand& o = l.k == F16 ? r : l;
     return {o.k == F32 && !o.floatLit ? F32 : F16, NONE};
   }
-  if (l.k == F32 || r.k == F32) return {F32, NONE};
+  if (l.k == F32 || r.k == F32) return {F32, isInt(l.k) || isInt(r.k) ? FLOAT_MIX : NONE};
   bool i = l.k == I32 || r.k == I32, u = l.k == U32 || r.k == U32;
   if (i && u) return {I32, SIGN_MIX};
   return {i ? I32 : u ? U32 : F32, NONE};

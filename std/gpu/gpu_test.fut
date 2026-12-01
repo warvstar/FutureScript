@@ -113,7 +113,7 @@ gpu fn bands(uv: vec2f, color: vec3f, rows: num): vec4f {
 
 gpu var STEPS: list<u32> = [0x10, 0x3f, 0xff]
 gpu fn ink(i: u32): u32 { return i }
-gpu fn byRow(x: num, row: u32): num { return x + row }
+gpu fn byRow(x: num, row: u32): num { return x + num(row) }
 gpu fn bits(x: num, row: num): num {  // u32s, bitwise operators and a table on the GPU
   var u: u32 = x
   return ((u << 2) ^ STEPS[row]) & 0xff
@@ -156,7 +156,7 @@ gpu fn ints(x: num): num {  // i32s: floored %, >> keeping the sign, i32 abs/min
     0 { e = 2 }
     else { e = 3 }
   }
-  return a + b * 10 + c * 100 + d * 1000 + OFFS[1] * k + e * 10000
+  return num(a + b * 10 + c * 100 + d * 1000 + OFFS[1] * k) + e * 10000
 }
 
 gpu fn sieve(x: num): num {  // local lists: of zeros, of numbers and of structs, read and set by index
@@ -168,7 +168,7 @@ gpu fn sieve(x: num): num {  // local lists: of zeros, of numbers and of structs
     hits[(j * k) % 8] += 1
   }
   var s = 0
-  for i in 0..8 { s += hits[i] * (i + 1) }
+  for i in 0..8 { s += num(hits[i]) * (i + 1) }
   steps[1] = {p: steps[0].p * 3, w: steps[1].w + s}
   return steps[1].p.x + steps[1].w
 }
@@ -236,7 +236,7 @@ gpu vertex fn triVs(v: VertexIn): Tri {
 }
 gpu fragment fn triFs(o: Tri, f: FragmentIn): vec4f {
   if f.coord.x < 8 { discard }  // the left strip keeps the clear color
-  return vec4f(o.shade, f.coord.y / 64, o.corner * 0.25 + 0.25, 1)
+  return vec4f(o.shade, f.coord.y / 64, num(o.corner) * 0.25 + 0.25, 1)
 }
 gpu compute(64) fn idle(c: ComputeIn) { var k = c.x * 2 }
 
@@ -387,7 +387,7 @@ type Stats = {count: atomic<u32>, low: atomic<i32>, first: atomic<u32>, claims: 
 type Hist = {stats: storage<Stats>, bins: storage<list<atomic<u32>>>, vals: storage<list<num>>}
 gpu compute(64) fn tally(c: ComputeIn, h: Hist) {
   if c.x >= h.vals.len() { return }
-  var b: u32 = h.vals[c.x] * h.bins.len()
+  var b: u32 = h.vals[c.x] * num(h.bins.len())
   h.bins[b].add(1)
   h.stats.count.add(1)
   var k: i32 = h.vals[c.x] * 1000
@@ -505,7 +505,7 @@ gpu compute(48) fn spread(c: ComputeIn, s: SubgroupIn, p: Spread) {
   p.out[at + 4] = subgroupShuffleUp(x, 3)
   p.out[at + 5] = subgroupShuffleDown(x, 5)
   p.out[at + 6] = subgroupBroadcast(x, 7) + subgroupShuffle(x, (s.id * 5) % 40)
-  p.out[at + 7] = s.size + s.id * 0.5
+  p.out[at + 7] = num(s.size) + num(s.id) * 0.5
   p.vout[c.x] = subgroupAdd(p.vs[c.x]) + subgroupShuffleXor(p.vs[c.x], 2)
   p.iout[c.x] = subgroupMax(p.is[c.x]) * 1000 + subgroupXor(p.is[c.x]) + subgroupExclusiveAdd(p.is[c.x])
 }
@@ -855,7 +855,7 @@ gpu compute(64) fn readMeshlets(c: ComputeIn, m: mesh.Meshlets, o: MeshOut) {
   var ml = mesh.meshlet(m, c.x)
   o.away[c.x] = mesh.backfacing(m, c.x, vec3f(3, 20, -4)) ? 1 : 0
   for t in 0..ml.triangleCount {
-    for k in 0..3 { o.corners[3 * (ml.triangleOffset + t) + k] = mesh.corner(m, c.x, t, k) }
+    for k in 0..3 { o.corners[3 * (ml.triangleOffset + t) + u32(k)] = mesh.corner(m, c.x, t, k) }
   }
 }
 type Named = {rays: storage<list<rays.Ray>>, names: storage<list<u32>>}
@@ -1298,13 +1298,13 @@ type Persp = {position: vec4f, shade: num, uv: vec2f, corner: u32, flatShade: fl
 gpu vertex fn perspVs(v: VertexIn): Persp {
   var pts = [vec2f(-0.8, -0.7), vec2f(0.9, -0.3), vec2f(-0.2, 0.85), vec2f(-1.2, 0.9), vec2f(1.1, 1.2), vec2f(0.3, -1.4)]
   var p = pts[v.index]
-  var w = 1 + v.index * 0.5
-  var z = 0.2 + 0.1 * v.index + 0.3 * v.instance
+  var w = 1 + num(v.index) * 0.5
+  var z = 0.2 + 0.1 * num(v.index) + 0.3 * num(v.instance)
   return {position: vec4f(p * w, z * w, w), shade: p.x * 0.25 + 0.25, uv: p * 2, corner: v.index, flatShade: p.y, straight: p.x}
 }
 gpu fragment fn perspFs(o: Persp, f: FragmentIn): vec4f {
   if f.coord.x < 8 { discard }
-  return vec4f(o.shade, f.coord.y / 64 + o.straight * 0.25, o.corner * 0.125 + 0.25, f.front ? 0.75 : 0.5)
+  return vec4f(o.shade, f.coord.y / 64 + num(o.straight) * 0.25, num(o.corner) * 0.125 + 0.25, f.front ? 0.75 : 0.5)
 }
 type Ground = {position: vec4f, uv: vec2f}
 gpu vertex fn groundVs(v: VertexIn): Ground {
@@ -1467,7 +1467,7 @@ gpu vertex fn badgeVs(v: VertexIn, s: immediate<Badge>): Lamp {
   var corners = [vec2f(-1, -1), vec2f(1, -1), vec2f(-1, 1), vec2f(1, 1)]
   return {position: vec4f(s.at + corners[v.index] * s.size, 0.5, 1), tint: s.color}
 }
-gpu fragment fn badgeFs(o: Lamp, k: Gain, s: immediate<Badge>): vec4f { return o.tint * k.gain + vec4f(0, 0, s.id * 0.125, 0) }
+gpu fragment fn badgeFs(o: Lamp, k: Gain, s: immediate<Badge>): vec4f { return o.tint * k.gain + vec4f(0, 0, num(s.id) * 0.125, 0) }
 gpu vertex fn quadVs(v: VertexIn): Lamp {
   var corners = [vec2f(-1, -1), vec2f(1, -1), vec2f(-1, 1), vec2f(1, 1)]
   return {position: vec4f(corners[v.index], 0.5, 1), tint: vec4f(1)}
@@ -1546,7 +1546,7 @@ gpu fragment fn twoTablesFs(o: Leaf, a: Album, b: Album2): vec4f { return a.pics
 type Rows = {pics: table<texture2d<unfilterable>, 3>}
 type Shelf = {pics: table<texture2d, 1024>, smooth: sampler}
 gpu fragment fn shelfFs(o: Leaf, a: Shelf): vec4f { return a.pics[7].sampleLevel(a.smooth, o.uv, 0) }
-gpu compute(1) fn peek(c: ComputeIn, r: Rows, o: Out) { o.vals[c.x] = r.pics[c.x].load(0, 0, 0).x + r.pics[c.x].levels() }
+gpu compute(1) fn peek(c: ComputeIn, r: Rows, o: Out) { o.vals[c.x] = r.pics[c.x].load(0, 0, 0).x + num(r.pics[c.x].levels()) }
 
 test "tables: a texture by its index, the device's resource table or a group in its place, as on the CPU" {
   var imgs = []

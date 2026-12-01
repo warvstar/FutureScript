@@ -265,6 +265,10 @@ Step 3, under way:
   else f32: `i += 1u`), and `u32(x)` `i32(x)` `num(x)` convert. `std/rays/build.fut`'s `minus()` is gone. Tests
   that changed meaning: `v / 36` wanted as a num is whole now (`num(v) / 36` for the fraction), and a fragment's
   `width(0) / 8`. Conformance: 16 cases agree; `num` (f64 against f32) is the 2 left.
+- gpu fns: a u32 or i32 meeting an f32 is `[mix]`, as in plain code and WGSL ("a u32 and an f32 (num) don't mix:
+  convert one"); whole literals, a `?:` of two, and a `for` counter over literal bounds adapt to what they meet. 29
+  test lines changed, in gpu_fns.fut and std/gpu/gpu_test.fut (`num(k) * w`, `num(v.instance)`, `u32(k)`);
+  std/rays and std/mesh needed none.
 - Decided on the way: a local declared without a type and set from a bare literal (`var s = 0`) stays untyped (it
   adapts, checked); only declarations and conversions make kinds, so code that never wrote a u32 is unchanged.
 
@@ -275,7 +279,7 @@ Step 3, under way:
 | u32/i32 wrap in plain code | 1 line of plain code uses them (`tests/specs/gpu_fns.fut:81`); the boundary tests (`gpu_fns.fut:83-85`, `buffers.fut:38-46`) keep raising | none needed |
 | `num` is `f32` in gpu fns | 468 `: num`/`<num` in the 13 files with gpu fns (some of it plain code), and the `type`s CPU and GPU share (`std/rays/build.fut`, `mesh.fut`) | a rewrite in `fut fmt`; a note for a release, then an error |
 | u32 `-` `/` integer in gpu fns | code that relied on `0 - 1` stopping at 0; `minus` becomes dead | a note on each u32 `-` for a release |
-| `[mix]` in gpu fns | implicit f32/u32 arithmetic and f32-to-u32 stores; count unknown until step 3 counts them | the error's fix |
+| `[mix]` in gpu fns | implicit f32/u32 arithmetic: 29 test lines, none in std (f32-to-u32 stores still convert: see step 3's rest) | the error's fix |
 | Vectors stop being f32s | `std/rays/rays.fut:539-544` and `:1068` (check `typeOf == "f32s"`), `std/gpu/gpu.fut:128-130` (`Layout.pack`), `gpu_eval.cpp:596-613` (writes a storage vector in place for its holders); `typeOf`, printing, `==` | by hand; small |
 | Exact u64/i64 | `typeOf`, `json()` past 2^53 | none |
 | Builtins `u32() i32() f32() num()` | `bench/ts/js.fut:15` defines `i32`, `tools/wasm-reloc/cases/*` define `f32` | check user fns may shadow builtins |
