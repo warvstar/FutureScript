@@ -163,6 +163,9 @@ What exists:
   whole in 0..2^32, with bit 35 in -2^31..2^31 (a u32's, an i32's). Tier 1 checks that inline; the optimizing tier
   guards it (`C_WHOLE`, range compares) before `SETSLOT`. Other typed fields still store through the runtime.
   `tests/opt_fields.fut`.
+- **A var declared a buffer** is indexed inline from its declaration (the parser passes its `Buf::et` to the index,
+  `CState::indexEt`), feedback or not, wasm too: kind, element type and index checked (to pass 2 where pass 1
+  speculates, else to the generic `INDEX` on a cold way, whose result is a number too). `tests/opt_declbuf.fut`.
 - **`for x in xs`** of a list: the next element inline (tier 1 asks a helper, `H_ITER`, which any collection
   answers). A value checked to be a list before in the function (an index, a push) is checked here too, failing to
   pass 2, so the check goes out of the loop and the loop calls nothing (its transaction check goes out too);

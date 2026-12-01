@@ -721,10 +721,48 @@ struct Gen : CState {
     return bufType(et) && (!set || et == 'd' || et == 'f') ? et : 0;
 #endif
   }
+  // A var declared a buffer (every store to it checks that): its number inline with no feedback needed, in any pass
+  // and on wasm too, behind checks of the index (and a store's value, and that the buffer isn't frozen); where one
+  // fails, the generic INDEX on a cold way, whose result is a number too. Where pass 1 speculates, those fail to pass 2
+  // (so they can leave loops).
+  int declaredBuf(bool set) { return bufType(indexEt) && (!set || indexEt == 'd' || indexEt == 'f') && !::optSwitch("FUT_OPT_NODECLBUF") ? indexEt : 0; }
+  void bufDeclared(bool set, int et) {
+    bool spec = pass == 1 && speculate;
+    std::vector<int> cold;
+    auto check = [&](ir::Ins b) { (spec ? targets[seq - 1] : cold).push_back(fn.branch(b)); };
+    int l = rd(0), x = rd(1), v = set ? rd(2) : -1, x0 = x, v0 = v;
+    auto num = [&](int a) {
+      if (numVal(a)) return a;
+      if (spec) return guardNum(a);
+      return check({.sub = ir::C_ISNUM, .a = a}), add({.op = ir::NUMOF, .ty = ir::NUM, .a = a});
+    };
+    x = num(x);
+    if (set) v = num(v);
+    // (it is one: these never fail, but keep memory safe if a reload ever changed what a var holds, and let BUFBASE
+    // leave a loop; a store's: and not frozen)
+    check({.sub = ir::C_KIND, .flags = set, .a = l, .k = (int64_t)K::Buf});
+    check({.sub = ir::C_BUFET, .a = l, .k = et});
+    if (set) check({.sub = ir::C_NOTXN});
+    int base = add({.op = ir::BUFBASE, .a = l}), n = add({.op = ir::BUFLEN, .ty = ir::NUM, .a = l});
+    check({.sub = ir::C_INBOUNDS, .a = x, .b = n});
+    if (set) add({.op = ir::SETELEM, .sub = (uint8_t)et, .a = base, .b = x, .args = {v}});
+    else fn.write(ELEMV, add({.op = ir::ELEM, .ty = ir::NUM, .sub = (uint8_t)et, .a = base, .b = x}));
+    if (!cold.empty()) {
+      int ok = fn.jumpFwd();
+      fn.label(cold), fn.blocks[fn.cur].cold = true;
+      ir::Ins i{.op = ir::INDEX, .sub = set, .a = l, .b = x0};
+      if (set) i.args.push_back(v0);
+      int r = add(std::move(i));
+      if (!set) fn.write(ELEMV, add({.op = ir::NUMOF, .ty = ir::NUM, .flags = 1, .a = r}));  // (a buffer's: a number, or it raised)
+      fn.label(std::vector<int>{ok, fn.jumpFwd()});
+    }
+    wr(0, set ? v0 : fn.read(ELEMV));
+  }
   void index(bool set) {
     fn.line = line();
     tick();
     int list = listSite();
+    if (int et = list || bufSite(set) ? 0 : declaredBuf(set)) return bufDeclared(set, et);
     if (int et = list ? 0 : bufSite(set)) {
       auto fail = [&](ir::Ins b) { targets[seq - 1].push_back(fn.branch(b)); };
       int l = rd(0), x = guardNum(rd(1)), v = set ? guardNum(rd(2)) : -1;

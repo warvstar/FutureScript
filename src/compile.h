@@ -266,7 +266,7 @@ inline int opOf(int t) { return BIN[t].second; }
 
 // ---------------- compiler state ----------------
 enum { LV_NONE = -1, LV_VAL, LV_LOCAL, LV_GLOBAL, LV_FIELD, LV_INDEX, LV_CAP, LV_SHARED, LV_BAD };  // LV_SHARED: a shared var (a: its cell)
-struct LV { int k = LV_VAL, a = 0, b = 0; bool ro = false, num = false, own = false; int path = 0; };  // own: self.name  // a not-yet-loaded place, so `x = ...` can store
+struct LV { int k = LV_VAL, a = 0, b = 0; bool ro = false, num = false, own = false; int path = 0; char et = 0; };  // et: LV_INDEX of a var declared a buffer: its Buf::et  // own: self.name  // a not-yet-loaded place, so `x = ...` can store
 constexpr LV NUM{LV_VAL, 0, 0, false, true};  // a value known to be a number
 struct Jumps {  // a few forward branches to patch to one place (no heap allocation)
   int v[12], n = 0;
@@ -370,6 +370,7 @@ struct CState {
   Tok cur, prev;
   const char* prevEnd = "";  // just past prev (source text of an expression: its first token's p to here)
   Fun* F = nullptr;
+  char indexEt = 0;  // the next index()'s object: a var declared a buffer of these numbers (Buf::et), which every store to it checks
   CodeUnit* deopt = nullptr;  // tier 2: the tier-1 body a failed entry guard runs instead
   bool lexAtEnd = false;
   bool collectErrors = false;

@@ -69,10 +69,11 @@ struct LowerWasm : Passes {
   std::vector<int> loc;  // value -> its local (-1: none)
   uint8_t wty(int v) {
     ir::Op o = f.ins[v].op;
-    if (o == ir::SLOTS || o == ir::LISTBASE) return I32;
+    if (o == ir::SLOTS || o == ir::LISTBASE || o == ir::BUFBASE) return I32;
     return ty[v] == ir::NUM ? F64 : I64;
   }
   u32 sumL = 0;  // an f64 (C_ORDERED)
+  u32 fT = 0;    // an f64 (an f32s's number, to make its NaN the one NaN)
   u32 newLocal(uint8_t t) { k.wlocals.push_back(t); return L0 + (u32)k.wlocals.size() - 1; }
   void push(int v, uint8_t want) {  // v's bits, as want
     v = v < 0 ? 0 : R(v);
@@ -725,12 +726,37 @@ struct LowerWasm : Passes {
         op(i.sub & 4 ? I64_EXTEND_U : F64_CONVERT_I32_U);
         return def(v);
       }
+      case ir::BUFBASE: if (!live) return; push(i.a, I32), mem(I32_LOAD, 2, BUF_P); return def(v);
+      case ir::BUFLEN: if (!live) return; push(i.a, I32), mem(I32_LOAD, 2, BUF_N), op(i.sub & 4 ? I64_EXTEND_U : F64_CONVERT_I32_U); return def(v);
       case ir::ELEM: case ir::SETELEM: {
         if (i.op == ir::ELEM && !live) return;
         auto at = [&] {  // the index (flags 1: a raw integer already)
           if (i.flags & 1) push(i.b, I64), op(I32_WRAP);
           else push(i.b, F64), op(I32_TRUNC_F64_U);
         };
+        if (i.sub > 1) {  // a buffer's number (Buf::et); a store, of a number to f64s or f32s (gen_ir.h)
+          int sh = i.sub == 'd' ? 3 : i.sub == 'b' ? 0 : 2;
+          push(i.a, I32), at();
+          if (sh) i32c(sh), op(I32_SHL);
+          op(I32_ADD);
+          if (i.op == ir::SETELEM) {
+            push(i.args[0], F64);
+            if (i.sub == 'f') op(F32_DEMOTE_F64);
+            return mem(i.sub == 'd' ? F64_STORE : F32_STORE, sh, 0);
+          }
+          switch (i.sub) {
+            case 'd': mem(F64_LOAD, 3, 0); break;
+            case 'f': {  // (a NaN as the one NaN a number may be)
+              if (!fT) fT = newLocal(F64);
+              mem(F32_LOAD, 2, 0), op(F64_PROMOTE_F32), op(LOCAL_TEE), u(fT), f64c(0x7ff8000000000000ull), get(fT), get(fT), op(F64_EQ), op(SELECT);
+              break;
+            }
+            case 'i': mem(I32_LOAD, 2, 0), op(F64_CONVERT_I32_S); break;
+            case 'u': mem(I32_LOAD, 2, 0), op(F64_CONVERT_I32_U); break;
+            default: mem(I32_LOAD8_U, 0, 0), op(F64_CONVERT_I32_U); break;
+          }
+          return def(v);
+        }
         if (i.sub) {  // a byte: 0 false, 1 true
           push(i.a, I32), at(), op(I32_ADD);
           if (i.op == ir::SETELEM) {
@@ -845,6 +871,13 @@ struct LowerWasm : Passes {
       case ir::C_KIND:
         push(i.a, I64), set(R0), isPtr(R0, true), open(IF, I32);
         addr(R0), mem(i.flags & 1 ? I32_LOAD16_U : I32_LOAD8_U, i.flags & 1 ? 1 : 0, 0), i32c((int32_t)i.k), op(I32_EQ);
+        op(ELSE), i32c(0), close();
+        return;
+      case ir::C_BUFET:  // an object, a buffer, of that type
+        push(i.a, I64), set(R0), isPtr(R0, true), open(IF, I32);
+        addr(R0), mem(I32_LOAD8_U, 0, 0), i32c((int32_t)K::Buf), op(I32_EQ), open(IF, I32);
+        addr(R0), mem(I32_LOAD8_U, 0, BUF_ET), i32c((int32_t)i.k), op(I32_EQ);
+        op(ELSE), i32c(0), close();
         op(ELSE), i32c(0), close();
         return;
       case ir::C_INBOUNDS:

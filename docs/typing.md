@@ -191,8 +191,13 @@ Step 1, done (optimizing tier, arm64, x86_64 and wasm; `docs/optimizing-tier.md`
   the cache's slot), in tier 1 and the optimizing tier, every arch (`tests/opt_fields.fut`). A loop storing a u32
   field 216 -> 49 ms in tier 1, 17 ms optimized (an untyped field: 50 and 37).
 
-Step 1, left: `TYPECHK` of a class or buffer as a fact (`bufSite` from a declaration, wasm included), `for x in xs`
-over a typed buffer, the unchecked entry, typed bench kernels in `bench/run.py`.
+- A var declared a buffer (`a: f64s`, every store to it checked) is indexed inline from the declaration alone: no
+  feedback needed, so in every pass and on wasm (which has no buffer feedback), the element a number; where the index
+  check fails, the generic index on a cold way (`tests/opt_declbuf.fut`). The wasm opt tier gained buffer loads and
+  stores. A dot product of two declared f64s on wasm 98 -> 44 ms; native unchanged (feedback already did it).
+
+Step 1, left: a declared class as a fact (its header still guarded per field), `for x in xs` over a typed buffer,
+the unchecked entry, typed bench kernels in `bench/run.py`.
 
 ## Migration
 

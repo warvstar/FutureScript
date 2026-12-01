@@ -1088,7 +1088,7 @@ struct Compiler : Gen, Namespaces {
       case LV_CAP: capLoad(v.a); break;
       case LV_SHARED: imm(0, box((double)v.a)), callNative("shared@get", true); break;
       case LV_FIELD: field(v.b, false); break;
-      case LV_INDEX: mv(1, 0), ld(0, v.a), F->depth--, index(false); break;  // index in x0, object in slot a
+      case LV_INDEX: mv(1, 0), ld(0, v.a), F->depth--, indexEt = v.et, index(false), indexEt = 0; break;  // index in x0, object in slot a
     }
     v.k = LV_VAL;
   }
@@ -2266,6 +2266,7 @@ struct Compiler : Gen, Namespaces {
           v = {};
         } else {
           expect(']'), v = {LV_INDEX, t}, v.path = addPath(elemOf, AT);
+          if (uint64_t d = typeResolve(varType(F, base).first); (d & 15) == TY_BUF && !(d & TY_OPT)) v.et = char(d >> 8);
           if (F->parVar >= 0 && (base.k == LV_CAP || base.k == LV_GLOBAL))  // from outside a parallel for's body
             v.b = base.k == LV_CAP ? base.a + 1 : -(base.a + 1), v.own = true, parBase = varName(base);
         }
@@ -2991,8 +2992,8 @@ struct Compiler : Gen, Namespaces {
     } else {  // object in slot v.a, index in x0
       int i = slot();
       st(0, i);
-      if (op >= 0) mv(1, 0), ld(0, v.a), index(false);
-      value(), mv(2, 0), ld(0, v.a), ld(1, i), index(true), F->depth -= 2;
+      if (op >= 0) mv(1, 0), ld(0, v.a), indexEt = v.et, index(false), indexEt = 0;
+      value(), mv(2, 0), ld(0, v.a), ld(1, i), indexEt = v.et, index(true), indexEt = 0, F->depth -= 2;
     }
   }
 
