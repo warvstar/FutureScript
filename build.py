@@ -1544,6 +1544,11 @@ def runner_fmt(exe):
          b'fn f(xs: list<num>): num? {\n  return xs[-1:2][0] ? 1 : 2\n}\n'),
         (b'import "std/ui"\nview V{\nbutton .some-name.col-md-1 id:"v" on click {n+=1}\ntext 1+n\n}\n',
          b'import "std/ui"\nview V {\n  button .some-name.col-md-1 id: "v" on click { n += 1 }\n  text 1+n\n}\n'),
+        (b'var m=x<0?-x:x\nvar n=x?!y:-x\nfn g(a:num?) {}\n',
+         b'var m = x < 0 ? -x : x\nvar n = x ? !y : -x\nfn g(a: num?) {}\n'),
+        (b'pub fn f(b:u8s):str? ! {\nreturn nil\n}\npub fn g(b:u8s):Info? ! {\nreturn a?-b:c\n}\n',
+         b'pub fn f(b: u8s): str? ! {\n  return nil\n}\npub fn g(b: u8s): Info? ! {\n  return a ? -b : c\n}\n'),
+        (b'fn e(raw,\n  key) {\nvar x = 1\n}\n', b'fn e(raw,\n  key) {\n  var x = 1\n}\n'),
         (b'fn f(){\nreturn\n( 1 )\n}\n\n\nvar xs=[1,2]\n',
          b'fn f() {\n  return\n  (1)\n}\n\nvar xs = [1, 2]\n'),
     ]
