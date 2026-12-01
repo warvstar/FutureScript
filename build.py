@@ -1921,6 +1921,38 @@ def runner_profile_sites(exe):
     return ok, f"{r.stderr}\n  {sorted(count.items())!r}\n  {churned!r} {kept!r}"
 
 
+OSR_MANY_SRC = """fn three(n) {
+  var a = 0
+  for i in 0..n { a = (a + i * 3) % 1000003 }
+  var b = 0
+  for i in 0..n { b = (b + i * 7 + a) % 1000003 }
+  var c = 0
+  var j = 0
+  while j < n { c = (c + j * 11 + b) % 1000003  j += 1 }
+  return [a, b, c]
+}
+print(three(3000000))
+"""
+
+
+def runner_osr_once(exe):
+    """OSR: one compile has ways into a function's several outermost loops. In wasm, OSR code carries on in itself
+    at each loop it reaches (gen_ir.h REENTER), which took a compile per loop; natively, a frame that comes to a loop
+    another frame's compile has a way into takes it (tests/osr.fut phases)."""
+    if exe.suffix == ".wasm" and (getattr(exe, "split", False) or getattr(exe, "interp", False)):
+        return True, ""
+    d = ROOT / "build" / "osr" / ("once" + exe.suffix)
+    tree(d, {"o.fut": OSR_MANY_SRC, "p.fut": (ROOT / "tests" / "osr.fut").read_text()})
+    r = subprocess.run([*runner(exe), "-v", str(d / ("o.fut" if exe.suffix == ".wasm" else "p.fut"))], capture_output=True, text=True, timeout=300)
+    osr = [l for l in r.stderr.splitlines() if "OSR into " + ("three" if exe.suffix == ".wasm" else "phases") in l]
+    if exe.suffix == ".wasm":
+        ok = r.stdout == "[135, 999103, 8595]\n" and osr == ["[fut] opt: OSR into three, loop 0", "[fut] opt: OSR into three, loop 1 (with another's)",
+                                                            "[fut] opt: OSR into three, loop 2 (with another's)"]
+    else:  # (the sampler moves frames: whether the inner call gets there first can vary, but never a second compile)
+        ok = r.returncode == 0 and "991552" in r.stdout and all("(with another's)" in l for l in osr if "loop 1" in l)
+    return ok, f"{r.stdout}\n  {osr!r}\n  {r.stderr[-2000:]}"
+
+
 def runner_allocs_made(exe):
     """expect allocs: a failure names what the block made, by kind (an instance by its class)."""
     d = ROOT / "build" / "profile" / ("allocs_made" + exe.suffix)
@@ -2453,6 +2485,7 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut --profile: per-frame steps, allocations and histograms", runner_profile_frames),
                 ("fut --profile: allocation sites and survival", runner_profile_sites),
                 ("expect allocs: a failure names what was made", runner_allocs_made),
+                ("OSR: one compile for several loops", runner_osr_once),
                 ("fut --profile --time f,g: exact times for chosen functions", runner_profile_time),
                 ("fut --profile: counters per frame, and gpu fns run on the CPU", runner_profile_counters),
                 ("fut --profile: std/gpu's uploads, readbacks and dispatches per frame", runner_profile_gpu),

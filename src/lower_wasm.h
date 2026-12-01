@@ -793,13 +793,14 @@ struct LowerWasm : Passes {
           else push(a, I64);
           mem(I64_STORE, 3, u32(8 * (s < f.npar ? s : s - f.npar)));
         }
-        get(W), get(base);
-        for (u32 a = 0; a < NA; a++) i64c(0);
+        get(W), get(base), i64c(i.k2);  // (the first argument: which loop, for its entry block's dispatch)
+        for (u32 a = 1; a < NA; a++) i64c(0);
         get(T), op(RETURN_CALL_INDIRECT), u(0), u(0), close(), close();
         return;
       }
       case ir::OSRLOAD: {  // a home in tier 1's frame (its FP: this code's SP) or the argument window (gen_wasm.h base)
         if (!live) return;
+        if (i.k < 0) return get(A0), def(v);  // which loop (the caller's first argument: gen_wasm.h loopCount, REENTER)
         int sl = (int)i.k - 1000;
         sl < f.npar ? (get(W), mem(I64_LOAD, 3, 8 * sl)) : (get(SP), mem(I64_LOAD, 3, 8 * (sl - f.npar)));
         if (wty(v) == F64) op(F64_REINTERPRET);
@@ -1097,6 +1098,7 @@ struct LowerWasm : Passes {
     op(UNREACHABLE);
     if (anyTry) close(), op(UNREACHABLE), close(), catchAll(), close(), op(UNREACHABLE);
     op(ENDOP);
+    for (auto [l, b] : f.osrEntries) k.osrAt.push_back({l, 0});  // (one function: the caller says which loop)
     return std::move(k);
   }
 };

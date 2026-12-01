@@ -325,8 +325,8 @@ struct Gen : CState {
       get(R0), op(I32_WRAP), op(LOCAL_TEE), u(T), open(IF, VOID, UNLIKELY);
       for (int h = F->npar; h < F->depth && h < (int)F->wnum.size(); h++)
         if (F->wnum[h] && h < (int)F->wlocf.size() && F->wlocf[h] >= 0) base(h), get(L0 + F->wlocf[h]), op(I64_REINTERPRET), mem(I64_STORE, 3, off(h));
-      get(W), get(FP);
-      for (u32 a = A0; a < A0 + NA; a++) get(a);
+      get(W), get(FP), i64c(lp.ord);  // (the first argument: which loop, for its entry block's dispatch)
+      for (u32 a = A0 + 1; a < A0 + NA; a++) get(a);
       get(T), op(RETURN_CALL_INDIRECT), u(0), u(0), close();
     }
     close();

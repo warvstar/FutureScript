@@ -575,7 +575,8 @@ using Word = u32;
 struct InlineSite { std::string name, file; int callLine; };
 constexpr int INL_SHIFT = 24;
 struct Code { std::vector<Word> c; std::vector<std::pair<int, void*>> rel; std::vector<std::pair<int, int>> lines; std::string name, file;
-             std::vector<uint8_t> wlocals, relKind; std::vector<std::pair<int, uint8_t>> hints; std::vector<InlineSite> inl; };  // wasm: extra locals, rel kinds, branch hints
+             std::vector<uint8_t> wlocals, relKind; std::vector<std::pair<int, uint8_t>> hints; std::vector<InlineSite> inl;  // wasm: extra locals, rel kinds, branch hints
+             std::vector<std::pair<int, int>> osrAt; };  // OSR code: each loop's way in (Loop::ord, where: natively, its stub)
 u32* jitInstall(Code&);
 struct JitBatch { JitBatch(); ~JitBatch(); };  // hold code writable across many writes; one icache flush at the end
 void jitRetire(u32* body);     // body was replaced; free it once no frame returns into it

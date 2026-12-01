@@ -210,6 +210,17 @@ What exists:
   copies tier 1's homes and frame slots into the buffer, puts back the callee-saved registers tier 1 saved, drops
   tier 1's frame and falls into the prologue. The parse puts locals where tier 1 did, which each loop's signature
   (its homes, `Fun::loopSigs`) checks.
+- **One OSR compile, several loops.** The same compile has ways into the function's other outermost loops too
+  (`Gen::osrMore`: none around the loop asked for, and none another compile has a way into yet), so a function with
+  several hot loops compiles once, not once a loop. Each loop's way in is a block of its own
+  (`Block::osrEntry`, whose reads are `OSRLOAD`s), and block 0 dispatches to it on which loop the frame was in
+  (`OSRLOAD` -1): natively each loop has a stub, which says which in `vm->osrBuf[0]`; on wasm the caller passes it
+  as the first argument. Only loops none of which is inside another: a way into an inner loop as well as into the
+  one around it would enter that one's body without passing its head. Natively this is for a frame that comes to
+  a loop after another frame's compile (`tests/osr.fut` phases: two compiles before, one now); on wasm, OSR code
+  that carries on in itself at each loop it reaches (`REENTER`) asked for a compile per loop (three loops: three
+  compiles before, one now). If a loop's way in stops the compile, it's compiled again for the one asked for alone.
+  `FUT_OPT_OSR1=1` compiles one loop's each.
 - Testing: `FUT_HOT=2 python3 build.py test` (and `--debug`) tiers nearly everything up at its second call;
   `tests/tiers.fut` makes each guard fail. `FUT_TIER_ASM=1` disassembles what tiering compiles, `FUT_OPT_IR=1`
   prints the IR, `FUT_OPT_NOSPEC=1`, `FUT_OPT_NOHOIST=1` and `FUT_OPT_NOINLINE=1` turn those parts off.

@@ -159,17 +159,24 @@ struct Gen : CState {
     inls.clear(), inlSites.clear(), inlinedNames.clear(), inlinedAt.clear(), inlinedWays.clear(), ctorAt.clear(), newInstClass.clear();
     tryN = 0, tryOrd.clear(), tryLimits.clear(), loopDepth.clear(), reentryJ.clear(), reentryAt.clear(), loopNest = 0;
     if (unspec) speculate = true, unspec = false;
-    if (osrLoop >= 0)  // OSR: the entry waits for that loop (loopBegin); the code before it runs in tier 1, not here
-      fn.osrBlock = 0, fn.osrPairs = osrPairs, fn.osrFpairs = osrFpairs, fn.cur = fn.newBlock(true, false), osrIn = false;
+    if (osrLoop >= 0)  // OSR: the entry waits for the loops (loopBegin); the code before the first runs in tier 1, not here
+      fn.osrBlock = 0, fn.osrPairs = osrPairs, fn.osrFpairs = osrFpairs, osrWhich = fn.readIn(ir::Func::OSR_WHICH, 0), osrDispatch = 0,
+      fn.cur = fn.newBlock(true, false), osrIn = false;
     else if (stepsOn) fuel();  // the entry's step (OSR: tier 1 took it)
   }
-  // ---- on-stack replacement: a compile entered at one loop's top from a running tier-1 frame (opt.cpp optOSR) ----
+  // ---- on-stack replacement: a compile entered at a loop's top from a running tier-1 frame (opt.cpp optOSR) ----
+  // The loop asked for, and others (osrMore) where a frame may be later: one compile, whose entry block dispatches on
+  // which loop the frame is in (OSRLOAD -1) to that loop's way in. None of them is inside another (a way into a loop
+  // inside one that has its own would enter that one's body from outside it: control flow with no single loop head).
   int osrLoop = -1, osrPairs = 0, osrFpairs = 0;  // the loop (Loop::ord); tier 1's callee-saved pairs
-  uint64_t osrSig = 0;                            // where tier 1 keeps its locals there (Fun::loopSigs)
+  std::set<int> osrMore;
+  std::vector<uint64_t> osrSigs;                  // where tier 1 keeps its locals at each loop's top (Fun::loopSigs)
   bool osrIn = false;
+  int osrWhich = 0, osrDispatch = 0;              // which loop; the block that dispatches on it next
   void* osrTier = nullptr;            // the tier compiled (wasm: REENTER's)
   std::map<int, int> loopDepth;       // each loop's (Loop::ord) frame depth at its top (wasm: REENTER's)
-  u32* osrCode = nullptr;  // the code (tier2())
+  u32* osrCode = nullptr;  // the code (tier2()), and each loop's way into it (Code::osrAt)
+  std::vector<std::pair<int, int>> osrAt;
   void imm(u32 r, V v) { fn.line = line(), wr(r, fn.konst(v)); }
   void mv(u32 d, u32 s) { wr(d, rd(s)); }
   void addImm(u32 r, u32 k) { wr(r, add({.op = ir::ADDI, .a = rd(r), .k = k})); }
@@ -309,6 +316,10 @@ struct Gen : CState {
     if (F->self >= 0 && !F->retNum)  // (tier2() then compiles it again without assuming its calls to itself give numbers)
       return building = false, pass = 1, generic = false, Code{};
     if (pass == 1 && osrLoop >= 0 && !osrIn) no("OSR: no such loop");
+    if (pass == 1 && osrLoop >= 0) {  // (no loop's: it can't be, the stub says which; the first's way in, as a branch must go somewhere)
+      int at = fn.cur;
+      fn.cur = osrDispatch, fn.jumpTo(fn.osrEntries[0].second), fn.cur = at;
+    }
     if (!fn.blocks[fn.cur].ended) wr(0, F->init ? fn.read(hv(F->selfHome)) : fn.konst(NIL));
     if (F->retTy || F->exit || F->effHome >= 0) {
       fn.label(rets), rets.clear();
@@ -578,11 +589,21 @@ struct Gen : CState {
   void loopBegin(Loop& lp) {
     fn.line = line();
     tick();
-    if (pass == 1 && osrLoop >= 0 && lp.ord == osrLoop) {  // the entry comes in here, reading what tier 1's frame holds (ir.h osrLoad)
-      if (F->loopSigs[lp.ord] != osrSig) no("OSR: the loop's locals live elsewhere than in tier 1");
+    bool osrHere = pass == 1 && osrLoop >= 0 && lp.ord >= 0 &&
+                   (lp.ord == osrLoop || (osrMore.count(lp.ord) && !lp.tries && !lp.atomics && !lp.handles));
+    if (osrHere && (lp.ord >= (int)osrSigs.size() || F->loopSigs[lp.ord] != osrSigs[lp.ord])) {
+      if (lp.ord == osrLoop) no("OSR: the loop's locals live elsewhere than in tier 1");
+      osrHere = false;
+    }
+    if (osrHere) {
+      // a way in here, reading what tier 1's frame holds (ir.h osrLoad), when the frame is in this loop
       std::vector<int> in;  // (and the way in from before: an outer loop's next iteration comes that way)
       if (!fn.blocks[fn.cur].ended) in.push_back(fn.jumpFwd());
-      fn.cur = 0;
+      fn.cur = osrDispatch;
+      int e = fn.branch({.sub = ir::C_NEBITS, .a = osrWhich, .k = (int64_t)lp.ord});
+      osrDispatch = fn.cur;
+      fn.cur = fn.newBlock(false, false), fn.link(e, fn.cur), fn.blocks[fn.cur].osrEntry = true, fn.seal(fn.cur);
+      fn.osrEntries.push_back({lp.ord, fn.cur});
 #if __wasm__
       // What this code takes to be numbers at the loop's top, checked once here (a failure: pass 2 at the loop), so
       // its phis are numbers too, not boxed values (lower_wasm.h: i64 locals, and moves to f64 each time round)

@@ -781,9 +781,9 @@ struct Lower : Passes {
         putX(v, d);
         return;
       }
-      case ir::OSRLOAD: {  // (in the entry, after the prologue: the stub before it filled vm->osrBuf)
+      case ir::OSRLOAD: {  // (in a way in, after the prologue: the stub before it filled vm->osrBuf)
         if (dead) return;
-        u32 j = 8 * u32(std::find(osrVals.begin(), osrVals.end(), v) - osrVals.begin());
+        u32 j = i.k < 0 ? 0 : osrAt.at(v);  // (-1: which loop, first)
         E(addi(9, 28, (OSROFF + 8) & 0xfff)), E(addhi(9, 9, (OSROFF + 8) >> 12));
         if (loc[v].k == Loc::D) E(ldrdi(loc[v].n, 9, j));
         else { u32 d = dstX(v); E(ldr(d, 9, j)), putX(v, d); }
@@ -1233,24 +1233,35 @@ struct Lower : Passes {
     for (int i = 0; i < fpairs; i++) E(ldpd(8 + 2 * i, 9 + 2 * i, 29, -16 * (pairs + i + 1)));
     E(addi(SP, 29, 0)), E(ldp_post(29, 30)), E(RET);
   }
-  // OSR's stub, ahead of the prologue, run in place of the rest of a tier-1 frame's loop safepoint (gen_a64.h
-  // loopBack): what the entry reads (OSRLOAD) from tier 1's homes and frame slots to vm->osrBuf, then tier 1's
-  // caller's registers back, and its frame gone. The prologue then makes this code's frame in its place.
-  std::vector<int> osrVals;
+  // OSR's stubs, ahead of the prologue, each run in place of the rest of a tier-1 frame's loop safepoint (gen_a64.h
+  // loopBack), one for each loop it has a way into (Func::osrEntries): which loop, and what that way in reads
+  // (OSRLOAD) from tier 1's homes and frame slots, to vm->osrBuf; then tier 1's caller's registers back, and its frame
+  // gone. The prologue then makes this code's frame in its place, and the entry block dispatches on which loop.
+  std::map<int, u32> osrAt;  // an OSRLOAD -> where in vm->osrBuf its value is
   void osrStub() {
-    for (int v : f.blocks[0].code) if (f.ins[v].op == ir::OSRLOAD && f.fwd[v] < 0) osrVals.push_back(v);
-    if (osrVals.size() > OSRMAX) no("OSR: too many values live at the loop's top");
-    E(addi(16, 28, OSROFF & 0xfff)), E(addhi(16, 16, OSROFF >> 12)), E(str(31, 16, 0));  // vm->osr = 0: taken
-    for (size_t j = 0; j < osrVals.size(); j++) {
-      int var = (int)f.ins[osrVals[j]].k;
-      u32 at = u32(8 + 8 * j);
-      if (var >= 1000) E(ldr(17, SP, 8 * u32(var - 1000))), E(str(17, 16, at));
-      else if (var >= 200) E(strdi(u32(var - 200), 16, at));
-      else E(str((u32)var, 16, at));
+    std::vector<int> toPrologue;
+    for (size_t e = 0; e < f.osrEntries.size(); e++) {
+      auto [loop, b] = f.osrEntries[e];
+      std::vector<int> vals;
+      for (int v : f.blocks[b].code) if (f.ins[v].op == ir::OSRLOAD && f.fwd[v] < 0 && f.ins[v].k >= 0) vals.push_back(v);
+      if (vals.size() + 1 > OSRMAX) no("OSR: too many values live at the loop's top");
+      k.osrAt.push_back({loop, (int)k.c.size()});
+      E(addi(16, 28, OSROFF & 0xfff)), E(addhi(16, 16, OSROFF >> 12)), E(str(31, 16, 0));  // vm->osr = 0: taken
+      E(movz(17, (u32)loop, 0)), E(str(17, 16, 8));                                        // vm->osrBuf[0]: which loop
+      for (size_t j = 0; j < vals.size(); j++) {
+        int var = (int)f.ins[vals[j]].k;
+        u32 at = u32(16 + 8 * j);
+        osrAt[vals[j]] = at - 8;
+        if (var >= 1000) E(ldr(17, SP, 8 * u32(var - 1000))), E(str(17, 16, at));
+        else if (var >= 200) E(strdi(u32(var - 200), 16, at));
+        else E(str((u32)var, 16, at));
+      }
+      for (int i = 0; i < f.osrPairs; i++) E(ldp_off(19 + 2 * i, 20 + 2 * i, 29, -16 * (i + 1)));
+      for (int i = 0; i < f.osrFpairs; i++) E(ldpd(8 + 2 * i, 9 + 2 * i, 29, -16 * (f.osrPairs + i + 1)));
+      E(addi(SP, 29, 0)), E(ldp_post(29, 30));
+      if (e + 1 < f.osrEntries.size()) toPrologue.push_back(E(B));
     }
-    for (int i = 0; i < f.osrPairs; i++) E(ldp_off(19 + 2 * i, 20 + 2 * i, 29, -16 * (i + 1)));
-    for (int i = 0; i < f.osrFpairs; i++) E(ldpd(8 + 2 * i, 9 + 2 * i, 29, -16 * (f.osrPairs + i + 1)));
-    E(addi(SP, 29, 0)), E(ldp_post(29, 30));
+    for (int j : toPrologue) patchHere(j);
   }
   // try: each record's ten words (as tier 1's), then each location's copy for the landings (TSTORE, TLOAD), in the frame
   int tryBase = 0, copyBase = 0, invBase = 0;

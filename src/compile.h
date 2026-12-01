@@ -322,6 +322,7 @@ struct Fun {  // per-function emission state
   std::vector<int> ctorSites;         // tier 1: its constructions C(args), in order: each one's cache (the class, its init)
   std::vector<FieldSite> callSites;   // tier 1: its method calls (not super's), in order, and their caches
   std::vector<uint64_t> loopSigs;     // each loop's (Loop::ord) homes at its top: an OSR compile checks it puts them where tier 1 did
+  std::vector<int> loopOuter;         // each loop's enclosing loop (Loop::ord), or -1
   std::vector<std::pair<u32, int>> pollSites;  // tier 1: (where a back-edge's safepoint call returns, its loop's ord)
   std::vector<LambdaSite> lambdaSites;          // tier 1: the lambdas made directly in it, in order (positions: pointers)
   bool init = false, top = false, lambda = false, calls = false, test = false;  // test: a `test` block's body (no parameters)

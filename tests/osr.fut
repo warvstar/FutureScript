@@ -88,3 +88,16 @@ fn swaps(n, rounds) {  // two lists that swap each time round the outer loop, af
   return a[0] + a[n - 1]
 }
 print(swaps(20000, 300)) // expect: 600
+fn phases(n, d) {  // the inner call's OSR compile has a way into the second loop too, which the outer frame then takes
+  var a = 0
+  var m = d > 0 ? 1 : n
+  for i in 0..m {
+    if d > 0 { a += phases(n, d - 1) % 7 }
+    a = (a + i * 3) % 1000003
+  }
+  var b = 0.5
+  var j = 0
+  while j < n { b = (b * 1.0000001 + j % 5) % 1000003  j += 1 }
+  return a + floor(b)
+}
+print(phases(20000000, 1)) // expect: 991552

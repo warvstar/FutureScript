@@ -47,33 +47,56 @@ bool optTierUp(Tier& t, u32 numArgs) {
   return false;
 }
 
-// t compiled again to be entered at loop `loop` from a tier-1 frame running it (Loop::ord): its stub, or nullptr.
+// t compiled again to be entered at loop `loop` from a tier-1 frame running it (Loop::ord): its way in, or nullptr.
 // No entry guard (the frame's values are whatever they are): each loop's speculation checks what it assumes.
+// The same compile takes frames into t's other outermost loops too (one compile, not one each, for a function with
+// several hot loops): those not around `loop` and without a way in yet. Its ways in go in t.osr, the code in
+// t.osrCode. (FUT_OPT_OSR1: one loop's each.)
+static bool inside(const Tier& t, int a, int b) {  // loop a is b or inside it
+  for (int depth = 0; a >= 0 && depth < 1000; a = a < (int)t.loopOuter.size() ? t.loopOuter[a] : -1, depth++)
+    if (a == b) return true;
+  return false;
+}
 u32* optOSR(Tier& t, int loop) {
   static opt::Compiler* c;
   if (loop < 0 || loop >= (int)t.loopSigs.size()) return nullptr;
+  std::set<int> more;
+  static const bool one = optSwitch("FUT_OPT_OSR1") != nullptr;
+  if (!one)
+    for (int m = 0; m < (int)t.loopSigs.size() && m < (int)t.loopOuter.size(); m++)
+      if (m != loop && t.loopOuter[m] < 0 && !inside(t, loop, m) &&
+          std::none_of(t.osr.begin(), t.osr.end(), [&](auto& o) { return o.first == m; }))
+        more.insert(m);
   std::set<int> notNum;
   std::set<std::string> noInline;
   for (bool assume : {true, false})
     for (int again = 0;; again++) {
-      struct { Tier* t; int loop; bool assume, ok; std::set<int>* notNum; std::set<std::string>* noInline; } job{&t, loop, assume, false, &notNum, &noInline};
+      struct { Tier* t; int loop; bool assume, ok; std::set<int>* notNum; std::set<std::string>* noInline; std::set<int>* more; } job{&t, loop, assume, false, &notNum, &noInline, &more};
       std::string err;
       bool done = guardCompile([](void* v) {
         auto& j = *(decltype(job)*)v;
         delete c, c = new opt::Compiler, c->noInline = j.noInline;
-        c->osrLoop = j.loop, c->osrSig = j.t->loopSigs[j.loop], c->osrPairs = j.t->pairs, c->osrFpairs = j.t->fpairs;
+        c->osrLoop = j.loop, c->osrMore = *j.more, c->osrSigs = j.t->loopSigs, c->osrPairs = j.t->pairs, c->osrFpairs = j.t->fpairs;
         j.ok = c->tier2(*j.t, 0, j.assume, *j.notNum);
       }, &job, &err);
       if (!done && c->violated >= 0 && again < 32) { notNum.insert(c->violated); continue; }
       if (!done && !c->inls.empty() && again < 32) { noInline.insert(c->inls.front().name); continue; }
+      if (!done && !more.empty()) { more.clear(), again = -1; continue; }  // (one of the others stopped it: this loop's alone)
       if (!done) {
         if (verbose) fprintf(stderr, "[fut] opt: no OSR into %s (%s)\n", t.name.c_str(), err.c_str());
         return nullptr;
       }
       if (job.ok) {
         for (auto& n : c->inlinedNames) if (std::find(t.inlined.begin(), t.inlined.end(), n) == t.inlined.end()) t.inlined.push_back(n);
-        if (verbose) fprintf(stderr, "[fut] opt: OSR into %s, loop %d\n", t.name.c_str(), loop);
-        return c->osrCode;
+        t.osrCode.push_back(c->osrCode);
+        u32* mine = nullptr;
+        for (auto [l, at] : c->osrAt) {
+          if (std::any_of(t.osr.begin(), t.osr.end(), [&](auto& o) { return o.first == l; })) continue;
+          t.osr.push_back({l, c->osrCode + at});
+          if (l == loop) mine = c->osrCode + at;
+          if (verbose) fprintf(stderr, "[fut] opt: OSR into %s, loop %d%s\n", t.name.c_str(), l, l == loop ? "" : " (with another's)");
+        }
+        return mine;
       }
       break;
     }

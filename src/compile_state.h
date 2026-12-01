@@ -20,9 +20,10 @@ struct Tier { std::string name, text, file; int line = 0, cls = -1, sym = -1; bo
   bool wasHot = false;   // it has been in tier 2: a body compiled again (a reload) starts nearly hot (seedHot)
              std::vector<FieldSite> fieldSites, callSites; std::vector<int> indexSites, ctorSites; std::vector<ArithSite> arithSites; bool specStores = false;  // specStores: opt code assumes stores' caches (reload retires it)
              // on-stack replacement: tier 1's back-edge safepoints and loops (Fun::pollSites, loopSigs), its frame's
-             // callee-saved pairs, and each loop's OSR code (nullptr: it failed to compile)
-             std::vector<std::pair<u32, int>> pollSites; std::vector<uint64_t> loopSigs; int pairs = 0, fpairs = 0;
-             std::vector<std::pair<int, u32*>> osr;
+             // callee-saved pairs, each loop's enclosing loop, each loop's way into OSR code (nullptr: it failed to
+             // compile), and the OSR code (one compile has ways into several loops: opt.cpp optOSR)
+             std::vector<std::pair<u32, int>> pollSites; std::vector<uint64_t> loopSigs; std::vector<int> loopOuter; int pairs = 0, fpairs = 0;
+             std::vector<std::pair<int, u32*>> osr; std::vector<u32*> osrCode;
              std::vector<LambdaSite> lambdas;  // (Fun::lambdaSites, positions from text's start)
              // a lambda's own (key: its map key; text from its parameters): its captures, as locals of a stand-in
              // for the function it was made in, with what tier 1 knew of them (declared types; a captured self's class)
@@ -40,7 +41,8 @@ struct Tier { std::string name, text, file; int line = 0, cls = -1, sym = -1; bo
              std::map<int, uint8_t> shapes, shapesSeen; std::set<int> vecBad; int learned = 0; };
 void seedHot(Tier* t, const std::string& key);  // a hot counter starting nearly hot: t was in tier 2 before, or fut --warm's profile saw it there
 bool optTierUp(Tier& t, u32 numArgs);  // opt.cpp: the optimizing tier (unless FUT_OPT=0; wasm: optWasm)
-u32* optOSR(Tier& t, int loop);        // opt.cpp: t optimized, entered at loop `loop` from a tier-1 frame (or nullptr)
+u32* optOSR(Tier& t, int loop);        // opt.cpp: t optimized, entered at loop `loop` from a tier-1 frame (or nullptr; other loops' ways in: t.osr)
+void osrDrop(Tier& t);                 // compile.cpp: t's OSR code goes
 extern std::unordered_map<std::string, Tier> tiers;  // by owner; nodes are stable, so tier-1 code embeds their address
 struct Pend { u32* stub; Fn* fn; int arity; Code k; std::string owner; bool lambda; Tier tier; uint64_t env = 0; };  // body to install + stub to repoint
 struct At { const char* p; int line; std::string file; const char* src; };  // a place in the source, for errors found later

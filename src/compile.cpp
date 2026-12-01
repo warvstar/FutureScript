@@ -1021,7 +1021,7 @@ struct Compiler : Gen, Namespaces {
     mix(F->nreg), mix(F->nfreg), mix(F->depth);
     for (auto& l : F->locals) mix(l.sym), mix(l.home);
     lp.ord = F->inl ? -1 : (int)F->loopSigs.size();  // (an inlined callee's loop: no OSR into it, nor REENTER)
-    if (!F->inl) F->loopSigs.push_back(sig);
+    if (!F->inl) F->loopSigs.push_back(sig), F->loopOuter.push_back(F->loop ? F->loop->ord : -1);
     lp.outer = F->loop, lp.label = F->loopLabel, F->loopLabel = -1;
     lp.tries = F->tries.size(), lp.atomics = F->atomics, lp.handles = F->handles, loopBegin(lp);
   }
@@ -3225,7 +3225,7 @@ struct Compiler : Gen, Namespaces {
       pend.back().tier.arithSites = std::move(f.arithSites);
       pend.back().tier.callSites = std::move(f.callSites);
       Tier& nt = pend.back().tier;
-      nt.pollSites = std::move(f.pollSites), nt.loopSigs = std::move(f.loopSigs), nt.pairs = (f.maxreg + 1) / 2, nt.fpairs = (f.maxfreg + 1) / 2;
+      nt.pollSites = std::move(f.pollSites), nt.loopSigs = std::move(f.loopSigs), nt.loopOuter = std::move(f.loopOuter), nt.pairs = (f.maxreg + 1) / 2, nt.fpairs = (f.maxfreg + 1) / 2;
       for (LambdaSite s : f.lambdaSites) {  // (pointers into this source to offsets into the text)
         auto off = [&](ptrdiff_t p) { return p - (ptrdiff_t)sp.start; };
         s.lxAt = off(s.lxAt), s.prevAt = off(s.prevAt), s.curAt = off(s.curAt), s.prevEndAt = off(s.prevEndAt), s.startAt = off(s.startAt);
@@ -5250,6 +5250,9 @@ struct Compiler : Gen, Namespaces {
     Code& k = pend[0].k;
     bool guarded = !f.guard.empty();
     size_t last = k.c.size() - 1;
+#if FUT_OPT_TU
+    osrAt = k.osrAt;
+#endif
     u32* body = jitInstall(k);
 #if FUT_OPT_TU
     if (osrLoop >= 0) return osrCode = body, jitCollect(), true;  // (entered only by OSR: tierUpSampled)
@@ -5323,7 +5326,7 @@ struct Compiler : Gen, Namespaces {
       } else if (!p.lambda) {  // a new tier-1 body: any tier-2 version of the old one goes
         Tier& t = tiers[p.owner];
         if (t.fast) jitRetire(t.fast);
-        for (auto [l, c] : t.osr) if (c) jitRetire(c);
+        osrDrop(t);
         t = std::move(p.tier), t.stub = p.stub, t.body = body;
       }
       if (p.fn) setShape(p.fn, p.arity);
@@ -5347,8 +5350,7 @@ struct Compiler : Gen, Namespaces {
     for (auto& [owner, t] : tiers)  // optimized code that inlined a function whose body changed goes: calls take tier 1
       if (t.fast && std::any_of(t.inlined.begin(), t.inlined.end(), [&](auto& n) { return std::find(changedBodies.begin(), changedBodies.end(), n) != changedBodies.end(); })) {
         patchStub(t.stub, t.body), jitRetire(t.fast), t.fast = nullptr, t.samples = 0, t.inlined.clear(), seedHot(&t, owner);
-        for (auto [l, c] : t.osr) if (c) jitRetire(c);
-        t.osr.clear();
+        osrDrop(t);
       }
     for (auto& [q, d] : shifts) {
       Rec& r = recs[q];
@@ -5405,8 +5407,7 @@ struct Compiler : Gen, Namespaces {
     clearICs();  // method tables or arities may have changed
     for (auto& [o, t] : tiers) {  // optimized code that stores to a cached slot: a field may have got a type (or invariants)
       if (t.fast && t.specStores) patchStub(t.stub, t.body), jitRetire(t.fast), t.fast = nullptr, t.specStores = false, t.samples = 0;
-      for (auto [l, c] : t.osr) if (c) jitRetire(c);  // (OSR code: compiled again if wanted)
-      t.osr.clear();
+      osrDrop(t);  // (OSR code: compiled again if wanted)
     }
     fix(chunk);
     out.chunk = jitInstall(chunk);
@@ -5465,14 +5466,17 @@ void tierDeopt(void* p, uint64_t code, V v, V) {
     if (!t.noSpec.insert(tick).second && t.shapesSeen[tick] == now) t.vecBad.insert(tick);
     t.shapesSeen[tick] = now, (learns ? t.learned : t.recompiles)++, t.fails.clear();
     if (verbose) fprintf(stderr, "[fut] opt: %s deopts at %d (line %d%s): compiled again\n", t.name.c_str(), tick, at, which >= 0 ? ", an operand" : "");
-    for (auto [l, c] : t.osr) if (c) jitRetire(c);
-    t.osr.clear();
+    osrDrop(t);
     if (!t.fast) return;
     patchStub(t.stub, t.body), jitRetire(t.fast), t.fast = nullptr, t.samples = 0;
   }
   tierUp(p, ((Tier*)p)->spec);
 }
 #endif
+void osrDrop(Tier& t) {
+  for (u32* c : t.osrCode) jitRetire(c);
+  t.osrCode.clear(), t.osr.clear();
+}
 u32 hotCalls() {
 #if __wasm__
   return hotAt;
@@ -5569,7 +5573,8 @@ u32* tierOSR(void* p, int loop) {
   if (it == t.osr.end()) {
     ImageScope image;
     JitBatch writable;
-    t.osr.push_back({loop, optOSR(t, loop)}), it = t.osr.end() - 1;
+    if (!optOSR(t, loop)) t.osr.push_back({loop, nullptr});  // (and other loops' ways in, from the same compile)
+    it = std::find_if(t.osr.begin(), t.osr.end(), [&](auto& o) { return o.first == loop; });
   }
   return it->second;
 }
@@ -5612,7 +5617,8 @@ void tierUpSampled(void* ra) {
     ProfActivity compiling(ACT_COMPILE, hit->name.c_str());
     ImageScope image;
     JitBatch writable;
-    hit->osr.push_back({loop, optOSR(*hit, loop)}), it = hit->osr.end() - 1;
+    if (!optOSR(*hit, loop)) hit->osr.push_back({loop, nullptr});  // (and other loops' ways in, from the same compile)
+    it = std::find_if(hit->osr.begin(), hit->osr.end(), [&](auto& o) { return o.first == loop; });
   }
   vm->osr = it->second;  // (nullptr: it didn't compile)
 #endif

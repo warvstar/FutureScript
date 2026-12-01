@@ -66,7 +66,8 @@ enum Op : uint8_t {
   ELEM,       // element b (a number C_INBOUNDS checked) of elements a; sub 1: of bytes a (true or false); flags 1: b
               // is a raw integer; flags 2 (bytes): the byte itself, 0 or 1
   SETELEM,    // element b of elements a = args[0]; sub 1: of bytes a (args[0] true or false); flags 1 as ELEM's
-  OSRLOAD,    // OSR's entry (Func::osrBlock): what tier 1's frame held in location k (vm->osrBuf, filled by the stub)
+  OSRLOAD,    // OSR's way into a loop (Block::osrEntry): what tier 1's frame held in location k (vm->osrBuf, filled by
+              // the stub); k = -1, in the entry block: which loop it was in (the loop's Loop::ord)
   // try { } catch: the catch is entered from wherever a throw inside happens (a landing: a block of its own with no
   // predecessors, Func::landings), with nothing in registers but x0, the value thrown. So while a try is open each
   // location written (a frame slot below Func::tryLimit) is also kept in the frame (TSTORE), and read back there.
@@ -139,6 +140,7 @@ struct Block {
   bool landing = false;  // a try's catch, entered by a throw (TRYBEGIN)
   bool generic = false;  // pass 2's generic copy (gen_ir.h), or an edge into it: guards enter it anywhere
   bool unlikely = false; // the less likely way of two that meet (laid out after where they meet: lower_a64.h chain())
+  bool osrEntry = false; // OSR: a loop's way in from a tier-1 frame (reading a location there gives what the frame holds)
   std::unordered_map<int, int> defs, incomplete;    // variable -> value (incomplete: phis awaiting the seal)
 };
 inline bool isTerm(Op o) { return o == JMP || o == BRANCH || o == RET; }
@@ -151,9 +153,11 @@ struct Func {
   bool coldBlocks = false;  // new blocks are cold (the generic copy: see gen_ir.h)
   std::vector<u32> guard;  // arguments checked to be numbers on entry (a failed check runs the tier-1 body)
   bool calls = false;      // calls compiled code (the entry checks the stack)
-  // OSR (on-stack replacement): the entry block (0) is a loop's way in from a tier-1 frame, whose callee-saved pairs
-  // the stub restores; reading a location there gives what that frame holds (OSRLOAD). -1: an ordinary function.
+  // OSR (on-stack replacement): the entry block (0) dispatches on which loop a tier-1 frame was in, to that loop's way
+  // in (osrEntries: Loop::ord, block), whose callee-saved pairs the stub restores; reading a location there gives what
+  // that frame holds (OSRLOAD). -1: an ordinary function.
   int osrBlock = -1, osrPairs = 0, osrFpairs = 0;
+  std::vector<std::pair<int, int>> osrEntries;
   int reSlots = 0;  // wasm: the frame slots tier 1 keeps past the argument window (REENTER writes them)
   int npar = 0;  // wasm: frame slots below this are the argument window's (OSRLOAD reads tier 1's frame above them)
   std::vector<int> landings;  // try's catches (blocks entered by a throw: TRYBEGIN), roots of the graph as block 0 is
@@ -192,6 +196,7 @@ struct Func {
   // ---- variables (Braun et al.) ----
   // Inlined code's locations are its own: past INL_VARS, one range per inlining level.
   static constexpr int INL_VARS = 1 << 20;
+  static constexpr int OSR_WHICH = 986;  // (OSR: which loop the tier-1 frame is in, read in the entry block)
   int varOff = 0;
   int mapVar(int var) const { return var + varOff; }
   void write(int var, int v) {
@@ -204,7 +209,8 @@ struct Func {
     if (auto it = blocks[b].defs.find(var); it != blocks[b].defs.end()) return R(it->second);
     int v;
     Block& B = blocks[b];
-    if (!B.sealed) v = make({.op = PHI}, b), blocks[b].incomplete[var] = v;
+    if (B.osrEntry) v = var >= INL_VARS ? 0 : osrLoad(var, b);
+    else if (!B.sealed) v = make({.op = PHI}, b), blocks[b].incomplete[var] = v;
     else if (B.preds.empty()) v = var >= INL_VARS ? 0 : b == osrBlock ? osrLoad(var, b) : B.landing ? landingLoad(var, b) : b == 0 && var < 8 ? param(var) : 0;
     else if (B.preds.size() == 1) v = readIn(var, B.preds[0]);
     else {
@@ -220,6 +226,7 @@ struct Func {
     return make({.op = PARAM, .k = i}, 0);
   }
   int osrLoad(int var, int b) {  // a home (x19..x25, d8..d15) or a frame slot; anything else isn't live at a loop's top
+    if (var == OSR_WHICH) return make({.op = OSRLOAD, .k = -1}, b);  // (which loop the frame is in: the entry's dispatch)
     bool d = var >= 208 && var < 216;
     if (!(var >= 19 && var <= 25) && !d && var < 1000) return 0;
     return make({.op = OSRLOAD, .ty = d ? NUM : ANY, .k = var}, b);
