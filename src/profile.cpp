@@ -668,6 +668,7 @@ PROFILE_EXPORT(fut_profile_record) void fut_profile_record(const char* json) {  
   std::lock_guard<std::mutex> lock(recordsMu);
   records += std::string(json) + "\n";
 }
+void profileNote(const std::string& json) { fut_profile_record(json.c_str()); }
 static V n_profileRecord(V m) {  // profileRecord({type: "parity", ...}): a record of the profile's, as JSON (nothing when not profiling)
   if (profilePass < 0) return NIL;
   if (!is(m, K::Map)) ERR("@argument profileRecord(record) expects a map, got %s", typeName(m));

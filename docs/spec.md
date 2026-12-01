@@ -15,6 +15,7 @@ fut map f.fut [--pub] [name...] where everything is: packages, files, declaratio
   --profile run.prof           and each fn's calls per frame, std/gpu's parity checks, and where std/gpu's buffers go
   --json                       one declaration per line, with a hash of its text
 fut explain [code]             an error code's rule and fix (no code: all codes)
+fut perf f.fut [--json] [--check]   native: what hot code does that it shouldn't (allocations, generic arithmetic, failing checks, unoptimized code), each with a code for fut explain; --check: exit 1 if any (docs/profile.md)
 fut --record log f.fut         run, logging what clock/random/key/readFile/env/exec/fetch returned; --replay log: rerun from it (sleeps skipped, prints checked, [replay] where it differs)
 fut --profile out f.fut        run, then write each function's calls, loop iterations and allocations (exact; keyed as fut map --json); --pass samples: time; --time f,g: those functions' calls timed; --replay log --evidence f: f in f64 and in f32 (docs/profile.md)
 fut --replay log --profile out --ablate f f.fut   what f costs: the replay with f's recorded results returned instead (f pure)

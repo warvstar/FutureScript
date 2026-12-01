@@ -1206,12 +1206,14 @@ def runner_codes(exe):
     src = "".join(p.read_text() for p in sorted((ROOT / "src").glob("*.[ch]*")) if p.name != "errors.cpp")
     used = set(re.findall(r'"@([a-z-]+) ', src)) | {"manifest"}  # pkg.cpp appends [manifest] itself
     used |= set(re.findall(r'"(gpu-[a-z]+)"', (ROOT / "src" / "gpu_flow.cpp").read_text()))  # warnings and notes
+    used |= set(re.findall(r'"(hot-[a-z]+)"', (ROOT / "src" / "main.cpp").read_text()))  # fut perf's findings
     table = (ROOT / "src" / "errors.cpp").read_text()
     registered = re.findall(r'\{"([a-z-]+)", "', table)
     tested = set(re.findall(r"\[([a-z-]+)\]", "".join((ROOT / "tests" / "specs" / f).read_text() for f in ["codes.fut", "codes_isolates.fut"])))
     exempt = {"not-in-interface": "needs packages: runner_packages checks it", "manifest": "needs a fut.pkg",
               "stale-call": "needs a hot reload", "memory": "needs memory to run out", "js": "needs JavaScript modules",
-              "isolate": "needs one isolate to fail while another runs", "replay": "needs fut --replay: runner_replay checks it"}
+              "isolate": "needs one isolate to fail while another runs", "replay": "needs fut --replay: runner_replay checks it",
+              **{c: "fut perf's finding: runner_perf checks it" for c in ("hot-alloc", "hot-generic", "hot-deopt", "hot-unoptimized")}}
     # every error the source raises states its code: a format string passed to ERR, rtError, fail or failAt starts "@code "
     uncoded = []
     for f in sorted((ROOT / "src").glob("*.[ch]*")):
@@ -1953,6 +1955,66 @@ def runner_osr_once(exe):
     return ok, f"{r.stdout}\n  {osr!r}\n  {r.stderr[-2000:]}"
 
 
+PERF_SRC = """class P { var x = 0  var y = 0 }
+class Q { var v = 0 }
+fn gone(n) {  // the optimizing tier makes no P
+  var s = 0
+  for i in 0..n { var p = P()  p.x = i  s += p.x }
+  return s
+}
+fn kept(n) {  // each Q escapes into the list
+  var out = []
+  for i in 0..n { out.push(Q()) }
+  return len(out)
+}
+fn mixed(xs) {  // strings and numbers through one +
+  var s = 0
+  for x in xs { s = s + x }
+  return s
+}
+class A { var v = 1 }
+fn get(o) { return o.v * 2 }
+fn go(o, n) { var s = 0  for i in 0..n { s = get(o) } return s }
+fn big(n) {
+  var xs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70]
+  var t = 0
+  for i in 0..n { t += xs[i % 70] }
+  return t
+}
+var t = 0
+for k in 0..3000 { t += gone(100) + kept(100) + big(100) }
+var xs = []
+for i in 0..1000 { xs.push(i % 2 == 0 ? i : "a") }
+var m = ""
+for k in 0..3000 { m = str(mixed(xs)) }
+var a = A()
+for k in 0..2000 { go(a, 10) }
+a.v = vec2f(1, 2)
+for k in 0..2000 { go(a, 10) }
+print(t)
+"""
+
+
+def runner_perf(exe):
+    """fut perf: what hot code does that it shouldn't, each with its code: allocations the optimizing tier doesn't
+    remove (and not those it does), arithmetic on values not always numbers, checks that kept failing, a function it
+    can't optimize; --json, --check, and nothing to say about a program that does none of it."""
+    if exe.suffix == ".wasm":
+        return True, ""  # (child runs: the native binary's)
+    d = ROOT / "build" / "perf"
+    tree(d, {"p.fut": PERF_SRC, "clean.fut": "fn sq(x) { return x * x }\nfn sum(n) { var s = 0  for i in 0..n { s += sq(i) } return s }\nvar s = 0\nfor k in 0..2000 { s += sum(100) }\nprint(s)\n"})
+    r = subprocess.run([str(exe), "perf", "--json", str(d / "p.fut")], capture_output=True, text=True, timeout=300)
+    got = [json.loads(l) for l in r.stdout.splitlines() if l.startswith("{")]
+    found = {(x["code"], x["line"]) for x in got if x.get("type") == "finding"}
+    want = {("hot-alloc", 10), ("hot-alloc", 15), ("hot-generic", 15), ("hot-deopt", 19), ("hot-unoptimized", 21)}
+    t = subprocess.run([str(exe), "perf", "--check", str(d / "p.fut")], capture_output=True, text=True, timeout=300)
+    c = subprocess.run([str(exe), "perf", "--check", str(d / "clean.fut")], capture_output=True, text=True, timeout=300)
+    e = subprocess.run([str(exe), "explain", "hot-alloc"], capture_output=True, text=True, timeout=60)
+    ok = (r.returncode == 0 and want <= found and ("hot-alloc", 5) not in found and t.returncode == 1 and "[hot-alloc]" in t.stdout
+          and c.returncode == 0 and c.stdout.startswith("nothing found in hot code") and e.stdout.startswith("hot-alloc: Warning"))
+    return ok, f"{sorted(found)}\n  {r.stderr[-1000:]}\n  check: {t.returncode} {t.stdout}\n  clean: {c.returncode} {c.stdout} {c.stderr[-500:]}"
+
+
 def runner_allocs_made(exe):
     """expect allocs: a failure names what the block made, by kind (an instance by its class)."""
     d = ROOT / "build" / "profile" / ("allocs_made" + exe.suffix)
@@ -2495,6 +2557,7 @@ RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fma
                 ("fut --profile: allocation sites and survival", runner_profile_sites),
                 ("expect allocs: a failure names what was made", runner_allocs_made),
                 ("OSR: one compile for several loops", runner_osr_once),
+                ("fut perf: bad patterns in hot code", runner_perf),
                 ("fut --profile --time f,g: exact times for chosen functions", runner_profile_time),
                 ("fut --profile: counters per frame, and gpu fns run on the CPU", runner_profile_counters),
                 ("fut --profile: std/gpu's uploads, readbacks and dispatches per frame", runner_profile_gpu),

@@ -627,6 +627,7 @@ struct ProfActivity {
 // lists them (fut --profile's hitch records). Lock-free; past 16384 in a run, dropped.
 void profileEvent(const char* kind, const char* name, double us);
 void profileFrame();    // a frame ended (present(), frameMark()): the profile's per-frame series
+void profileNote(const std::string& json);  // profile.cpp: a record of the profile's (when profiling)
 int profileCounter(const char* name);  // profile.cpp: a per-frame counter of the profile's, -1 when not profiling
 void profileAdd(int id, int64_t n);
 // add n to counter name (a literal) when profiling: its id found once

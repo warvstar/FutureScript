@@ -31,10 +31,12 @@ bool optTierUp(Tier& t, u32 numArgs) {
       if (!done && !c->inls.empty() && again < 32) { noInline.insert(c->inls.front().name); continue; }
       if (!done) {
         if (verbose) fprintf(stderr, "[fut] opt: %s stays in tier 2 (%s)\n", t.name.c_str(), err.c_str());
+        if (profilePass >= 0)  // (fut perf)
+          profileNote("{\"type\":\"unopt\",\"file\":" + quoteJson(t.file) + ",\"name\":" + quoteJson(t.name) + ",\"line\":" + std::to_string(t.line) + ",\"why\":" + quoteJson(err) + "}");
         return false;
       }
       if (job.ok) {
-        t.specStores = c->specStores, t.inlined = c->inlinedNames, t.spec = numArgs;
+        t.specStores = c->specStores, t.inlined = c->inlinedNames, t.spec = numArgs, t.optInl = c->inlSites;
         if (verbose) {
           std::string inl;
           for (auto& n : t.inlined) inl += (inl.empty() ? " (inlined " : ", ") + n;

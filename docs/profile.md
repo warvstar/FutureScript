@@ -59,6 +59,30 @@ In a test, `expect allocs { ... } == n` names what the block made when it fails:
     made 2 P, 1 list
 ```
 
+## fut perf: what hot code shouldn't do
+
+`fut perf f.fut [args]` runs the program twice (a counts pass, then a wall pass in which the optimizing tier says what it
+compiled) and reports lines in hot code (1% of all calls and loop iterations, or 1% of all allocations) that do what hot
+code shouldn't, each with a code `fut explain` describes:
+
+```
+f.fut:21: big isn't optimized: it has a long list (3000 calls, 300000 iterations) [hot-unoptimized]
+f.fut:10: 300000 Q made here, in kept (8% of all allocations), 100 lived through a collection [hot-alloc]
+f.fut:19: the optimized code for go kept failing a check here and was compiled again; its operand was an f32s of 2 (4000 calls, 40000 iterations) [hot-deopt]
+f.fut:15: `+` on values not always numbers: a call into the runtime each time, in mixed (3000 calls, 3000000 iterations) [hot-generic]
+```
+
+- `hot-alloc`: an allocation site the optimizing tier didn't remove. An instance that never escapes is scalarized and
+  isn't reported; one pushed into a list, returned, or made where the code stays unoptimized is.
+- `hot-generic`: arithmetic or a comparison on values that aren't always numbers.
+- `hot-deopt`: optimized code whose guard kept failing, with the shape it met.
+- `hot-unoptimized`: a hot fn the optimizing tier can't compile, or whose optimized code most calls pass over (an entry
+  guard failing), and allocations at the top level, which is never optimized.
+
+`--json` writes one finding per line and a summary; `--check` exits 1 when there is any finding, for CI. Which
+allocations the optimizing tier removed is read per line from its code, so two allocations on one line count together.
+Native only.
+
 ## frames
 
 `present()` ends a frame (a program that doesn't call it can call `frameMark()`). With frames, a profile also has

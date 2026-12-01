@@ -30,6 +30,7 @@ struct Tier { std::string name, text, file; int line = 0, cls = -1, sym = -1; bo
              bool inlinable = false;  // small, no lambdas or contract (the optimizing tier may compile it into a caller)
              bool inv = false;  // a method that checks its class's invariants when an outside call ends
              std::vector<std::string> inlined;  // the functions its optimized code inlined (a reload of one retires it)
+             std::vector<InlineSite> optInl;    // and where (Code::inl: a line's inlined function, for fut perf's deopts)
              bool lam = false, arrow = false; int lambdaName = -1, capCls = -1, capSelf = 0; std::string key, owner;
              std::vector<std::pair<int, LV>> caps; std::vector<Fun::Local> capLocals;
              // deopt feedback (natively): failures resuming the generic copy at each tick (tierDeopt); the ticks the

@@ -2524,7 +2524,7 @@ struct Compiler : Gen, Namespaces {
     static const int S_discard = intern("discard");
     if (gpuBody && at(T_ID) && cur.sym == S_discard && resolve(F, cur.sym).k == LV_NONE) return next(), false;  // (a fragment's: wgsl.cpp)
     if (at('{')) return block(), false;
-    if (F->profHome >= 0 && profilePass == PASS_COUNTS && !gpuBody) profLine(cur.line);  // (allocation sites: profile.cpp)
+    if ((F->profHome >= 0 || F->top) && profilePass == PASS_COUNTS && !gpuBody && !tiering) profLine(cur.line);  // (allocation sites: profile.cpp)
     if (at(T_ID) && cur.sym == S_parallel && peek().t == T_ID && peek().sym == K_for) return next(), parallelFor(), false;
     if (at(T_ID) && cur.sym == S_shared && peek().t == T_ID && peek().sym == K_var && !peek().nl) return next(), sharedVar(), false;
     if (at(T_ID) && cur.sym >= NKW && peek().t == ':') {  // outer: for x in xs { ... break outer }
@@ -5324,12 +5324,12 @@ struct Compiler : Gen, Namespaces {
       patchStub(p.stub, body);
       if (p.tier.lam) {  // a lambda's tier (its key is this compile's own)
         Tier& t = tiers[p.tier.key];
-        t = std::move(p.tier), t.stub = p.stub, t.body = body;
+        { int ic = t.hotIc; t = std::move(p.tier), t.stub = p.stub, t.body = body; if (t.hotIc < 0) t.hotIc = ic; }  // (its counter: hotCounter set it on this entry)
       } else if (!p.lambda) {  // a new tier-1 body: any tier-2 version of the old one goes
         Tier& t = tiers[p.owner];
         if (t.fast) jitRetire(t.fast);
         osrDrop(t);
-        t = std::move(p.tier), t.stub = p.stub, t.body = body;
+        { int ic = t.hotIc; t = std::move(p.tier), t.stub = p.stub, t.body = body; if (t.hotIc < 0) t.hotIc = ic; }  // (its counter: hotCounter set it on this entry)
       }
       if (p.fn) setShape(p.fn, p.arity);
       if (p.lambda && p.owner.ends_with(".inv@")) {  // a class's invariants, compiled every time: the old body goes
@@ -5468,6 +5468,13 @@ void tierDeopt(void* p, uint64_t code, V v, V) {
     if (!t.noSpec.insert(tick).second && t.shapesSeen[tick] == now) t.vecBad.insert(tick);
     t.shapesSeen[tick] = now, (learns ? t.learned : t.recompiles)++, t.fails.clear();
     if (verbose) fprintf(stderr, "[fut] opt: %s deopts at %d (line %d%s): compiled again\n", t.name.c_str(), tick, at, which >= 0 ? ", an operand" : "");
+    if (profilePass >= 0) {  // (fut perf: a check of the optimized code failed again and again, at a line of t's or of code it inlined)
+      int tag = at >> INL_SHIFT;
+      bool inl = tag && tag <= (int)t.optInl.size();
+      profileNote("{\"type\":\"deopt\",\"in\":" + quoteJson(t.name) + ",\"file\":" + quoteJson(inl ? t.optInl[tag - 1].file : t.file) +
+                  ",\"name\":" + quoteJson(inl ? t.optInl[tag - 1].name : t.name) + ",\"line\":" + std::to_string(at & ((1 << INL_SHIFT) - 1)) +
+                  ",\"shape\":" + std::to_string(now) + ",\"again\":" + std::to_string(t.recompiles + t.learned) + "}");
+    }
     osrDrop(t);
     if (!t.fast) return;
     patchStub(t.stub, t.body), jitRetire(t.fast), t.fast = nullptr, t.samples = 0;
@@ -5475,6 +5482,11 @@ void tierDeopt(void* p, uint64_t code, V v, V) {
   tierUp(p, ((Tier*)p)->spec);
 }
 #endif
+static void tierFailed(Tier& t) {  // it stays in tier 1
+  t.failed = true;
+  if (profilePass >= 0)  // (fut perf)
+    profileNote("{\"type\":\"unopt\",\"file\":" + quoteJson(t.file) + ",\"name\":" + quoteJson(t.name) + ",\"line\":" + std::to_string(t.line) + ",\"tier1\":true}");
+}
 void osrDrop(Tier& t) {
   for (u32* c : t.osrCode) jitRetire(c);
   t.osrCode.clear(), t.osr.clear();
@@ -5503,6 +5515,11 @@ std::string tierRecords() {
   for (auto& [k, t] : tiers) if (t.wasHot && !k.starts_with("fn@")) names.push_back(k);
   std::sort(names.begin(), names.end());
   for (auto& n : names) o += "{\"type\":\"tier\",\"name\":" + quoteJson(n) + "}\n";
+  if (profilePass == PASS_WALL)  // (fut perf) calls that ran a hot function's tier-1 body after it was hot: its optimized code's entry check failed, or it had none
+    for (auto& [k, t] : tiers)
+      if (uint64_t n = t.hotIc >= 0 && t.wasHot ? vm->ics[t.hotIc].val : 0; n > hotCalls())
+        o += "{\"type\":\"slowcalls\",\"file\":" + quoteJson(t.file) + ",\"name\":" + quoteJson(t.name) + ",\"n\":" + std::to_string(n - hotCalls()) +
+             ",\"spec\":" + std::to_string(t.spec) + (t.fast ? "" : ",\"none\":true") + "}\n";
   return o;
 }
 bool seedProfile(const std::string& path) {  // fut --warm run.prof: its {"type":"tier"} records
@@ -5557,11 +5574,11 @@ void tierUp(void* p, u32 numArgs) {
         delete c, c = new Compiler, j.ok = c->tier2(*j.t, j.m, j.assume, *j.notNum);
       }, &job);
       if (!done && c->violated >= 0 && again < 32) { notNum.insert(c->violated); continue; }
-      if (!done) return void(t.failed = true);  // something tier 2 does not handle (a lambda)
+      if (!done) return tierFailed(t);  // something tier 2 does not handle (a lambda)
       if (job.ok) return;
       break;
     }
-  t.failed = true;
+  tierFailed(t);
 }
 #if __wasm__
 // OSR on wasm: a tier-1 frame of tier p, going round loop `loop` (Loop::ord) after p tiered up, asks for the code

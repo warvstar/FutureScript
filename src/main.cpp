@@ -944,6 +944,131 @@ static int causalRuns(const std::string& out, const std::vector<std::string>& re
   if (!(std::ofstream(out) << first + recs)) return fprintf(stderr, "fut: cannot write %s\n", out.c_str()), 2;
   return 0;
 }
+// fut perf [--json] [--check] file.fut [args...]: what the program does in its hot code that it shouldn't, each
+// finding with a code (fut explain hot-alloc: its rule and fix). Two runs: the counts pass (each function's calls and
+// loop iterations, each allocation site), then one as the program runs unprofiled, where the optimizing tier notes
+// what its code still does (gen_ir.h optNotes: by line, where it may allocate, arithmetic on values of unknown
+// types; compile.cpp: checks that kept failing, functions it couldn't optimize). Hot: a function with 1% or more of
+// the steps (calls and iterations), an allocation site with 1% or more of the allocations (and 1000 or more).
+// --check: exit status 1 if there are any (CI).
+static std::string unq(const std::string& raw) {  // a JSON string's text
+  if (raw.size() < 2 || raw[0] != '"') return raw;
+  std::string o;
+  for (size_t i = 1; i + 1 < raw.size(); i++) o += raw[i] == '\\' && i + 2 < raw.size() ? raw[++i] : raw[i];
+  return o;
+}
+static int perfCommand(bool json, bool check, const std::vector<std::string>& rest) {
+  std::string tmp = "/tmp/fut-perf-" + std::to_string(getpid()), counts, wall;
+  std::vector<std::string> a = {"--pass", "counts"};
+  a.insert(a.end(), rest.begin(), rest.end());
+  if (int st = profileChild(a, tmp, true, counts, "fut perf")) return fprintf(stderr, "fut perf: the counting run failed\n"), st;
+  a[1] = "wall";
+  if (int st = profileChild(a, tmp, true, wall, "fut perf")) return fprintf(stderr, "fut perf: the second run failed\n"), st;
+  struct Fn { std::string file, name; int line = 0, end = 0; uint64_t steps = 0, calls = 0, iters = 0; };
+  std::vector<Fn> fns;
+  struct Site { std::string file, name, kind; int line; uint64_t count, survived; };
+  std::vector<Site> sites;
+  uint64_t steps = 0, allocs = 0;
+  std::istringstream ci(counts);
+  for (std::string l; std::getline(ci, l);) {
+    Flat f = flatJson(l);
+    std::string t = field(f, "type");
+    auto n = [&](const char* k) { return strtoull(field(f, k).c_str(), nullptr, 10); };
+    if (t == "\"profile\"") allocs = n("allocs");
+    else if (t == "\"fn\"") {
+      Fn x{unq(field(f, "file")), unq(field(f, "name")), (int)n("line"), (int)n("end"), n("calls") + n("iters"), n("calls"), n("iters")};
+      steps += x.steps, fns.push_back(x);
+    } else if (t == "\"allocsite\"")
+      sites.push_back({unq(field(f, "file")), unq(field(f, "name")), unq(field(f, "kind")), (int)n("line"), n("count"), n("survived")});
+  }
+  using At = std::pair<std::string, int>;  // file, line
+  std::set<At> code, alloc;
+  std::map<At, std::set<std::string>> generic;
+  std::map<std::string, std::string> unopt;  // function -> why
+  std::map<std::string, std::pair<uint64_t, unsigned>> slow;  // function -> calls of its tier-1 body once hot, the arguments its optimized code took to be numbers
+  struct Deopt { std::string file, name, in; int line, again; unsigned shape; };
+  std::vector<Deopt> deopts;
+  std::istringstream wi(wall);
+  for (std::string l; std::getline(wi, l);) {
+    Flat f = flatJson(l);
+    std::string t = field(f, "type");
+    At at{unq(field(f, "file")), atoi(field(f, "line").c_str())};
+    if (t == "\"opt\"") {
+      std::string w = unq(field(f, "what"));
+      (w == "code" ? code : alloc).insert(at);
+      if (w == "generic") generic[at].insert(unq(field(f, "op")));
+    } else if (t == "\"unopt\"") { std::string w = unq(field(f, "why")); unopt[unq(field(f, "name"))] = field(f, "tier1") == "true" ? "it stays in tier 1" : w.starts_with("opt: ") ? "it has " + w.substr(5) : w; }
+    else if (t == "\"slowcalls\"" && field(f, "none") != "true") slow[unq(field(f, "name"))] = {strtoull(field(f, "n").c_str(), nullptr, 10), (unsigned)atoi(field(f, "spec").c_str())};
+    else if (t == "\"deopt\"") deopts.push_back({at.first, unq(field(f, "name")), unq(field(f, "in")), at.second, atoi(field(f, "again").c_str()), (unsigned)atoi(field(f, "shape").c_str())});
+  }
+  auto hot = [&](const Fn& f) { return f.steps * 100 >= steps && f.steps >= 1000; };
+  auto fnAt = [&](const std::string& file, int line) -> const Fn* {  // the innermost function whose lines hold it
+    const Fn* best = nullptr;
+    for (auto& f : fns) if (f.file == file && f.line <= line && line <= f.end && (!best || f.line > best->line)) best = &f;
+    return best;
+  };
+  auto named = [&](const std::string& name) -> const Fn* { for (auto& f : fns) if (f.name == name) return &f; return nullptr; };
+  auto steps_ = [](const Fn* f) { return f ? "(" + std::to_string(f->calls) + " calls, " + std::to_string(f->iters) + " iterations)" : std::string(); };
+  struct Finding { const char* code; std::string file; int line; double weight; std::string msg; };
+  std::vector<Finding> out;
+  uint64_t minAllocs = std::max<uint64_t>(1000, allocs / 100);
+  std::string mainFile = rest[0];
+  auto skipped = [&](const Fn* f) { auto it = f ? slow.find(f->name) : slow.end(); return it != slow.end() && it->second.first * 10 >= f->calls; };
+  for (auto& s : sites) {
+    if (s.count < minAllocs) continue;
+    if (s.file.empty()) s.file = mainFile;  // (the program's top level: no function ran)
+    At at{s.file, s.line};
+    bool optimized = code.count(at) && !skipped(named(s.name));
+    if (optimized && !alloc.count(at)) continue;  // (the optimizing tier's code makes none here)
+    char pct[32];
+    snprintf(pct, sizeof pct, "%.0f%%", 100.0 * s.count / std::max<uint64_t>(allocs, 1));
+    out.push_back({"hot-alloc", s.file, s.line, (double)s.count, std::to_string(s.count) + " " + s.kind + " made here, in " + s.name + " (" + pct + " of all allocations), " +
+                   std::to_string(s.survived) + " lived through a collection" +
+                   (optimized ? "" : code.count(at) ? "; most calls ran its unoptimized code" : s.name == "(top)" ? "; the top level isn't optimized: move the loop into a function" : "; this line never ran optimized")});
+  }
+  for (auto& [at, ops] : generic) {
+    const Fn* f = fnAt(at.first, at.second);
+    if (!f || !hot(*f)) continue;
+    std::string o;
+    for (auto& op : ops) o += (o.empty() ? "`" : ", `") + op + "`";
+    out.push_back({"hot-generic", at.first, at.second, (double)f->steps, o + " on values not always numbers: a call into the runtime each time, in " + f->name + " " + steps_(f)});
+  }
+  std::set<std::tuple<std::string, int, std::string>> said;
+  for (auto& d : deopts) {
+    if (!said.insert({d.file, d.line, d.in}).second) continue;
+    const Fn* f = named(d.in);
+    auto shape = [](unsigned s) { return s == 1 ? std::string("a number") : s >= 2 && s <= 4 ? "an f32s of " + std::to_string(s) : s == 15 ? std::string("of mixed types") : std::string(); };
+    std::string why = shape(d.shape & 15).empty() ? "" : "; its operand was " + shape(d.shape & 15) + (shape(d.shape >> 4).empty() ? "" : " and " + shape(d.shape >> 4));
+    out.push_back({"hot-deopt", d.file, d.line, f ? (double)f->steps : 0, "the optimized code for " + d.in + (d.name != d.in ? " (" + d.name + ", inlined there)" : "") + " kept failing a check here and was compiled again" + why + " " + steps_(f)});
+  }
+  for (auto& [name, n] : slow) {
+    const Fn* f = named(name);
+    if (!f || !hot(*f) || !skipped(f) || unopt.count(name)) continue;
+    out.push_back({"hot-unoptimized", f->file, f->line, (double)f->steps, name + "'s optimized code is passed over on " + std::to_string(n.first) + " of its " +
+                   std::to_string(f->calls) + " calls: it was compiled for " + (n.second ? "numbers as the arguments that were numbers then" : "the arguments it was called with first") +
+                   ", and these calls pass something else"});
+  }
+  for (auto& [name, why] : unopt) {
+    const Fn* f = named(name);
+    if (!f || !hot(*f)) continue;
+    out.push_back({"hot-unoptimized", f->file, f->line, (double)f->steps, name + " isn't optimized: " + why + " " + steps_(f)});
+  }
+  static const std::map<std::string, int> order = {{"hot-unoptimized", 0}, {"hot-alloc", 1}, {"hot-deopt", 2}, {"hot-generic", 3}};
+  std::stable_sort(out.begin(), out.end(), [](auto& x, auto& y) { return order.at(x.code) != order.at(y.code) ? order.at(x.code) < order.at(y.code) : x.weight > y.weight; });
+  char cwd[PATH_MAX];
+  std::string here = getcwd(cwd, sizeof cwd) ? std::string(cwd) + "/" : "";
+  auto shown = [&](const std::string& f) { return !here.empty() && f.starts_with(here) ? f.substr(here.size()) : f; };
+  if (json) {
+    for (auto& x : out)
+      printf("{\"type\":\"finding\",\"code\":\"%s\",\"file\":%s,\"line\":%d,\"weight\":%.0f,\"message\":%s}\n", x.code, quoteJson(x.file).c_str(), x.line, x.weight, quoteJson(x.msg).c_str());
+    printf("{\"type\":\"perf\",\"findings\":%zu,\"steps\":%llu,\"allocs\":%llu}\n", out.size(), (unsigned long long)steps, (unsigned long long)allocs);
+  } else {
+    for (auto& x : out) printf("%s:%d: %s [%s]\n", shown(x.file).c_str(), x.line, x.msg.c_str(), x.code);
+    printf(out.empty() ? "nothing found in hot code (%llu steps, %llu allocations)\n" : "%zu in hot code: fut explain <code> for the rule and fix\n",
+           out.empty() ? (unsigned long long)steps : (unsigned long long)out.size(), (unsigned long long)allocs);
+  }
+  return check && !out.empty() ? 1 : 0;
+}
 // fut --profile out --gpu-ablate fragment,quarter f.fut: the program as it is, then with std/gpu's render pipelines
 // shading nothing (fragment) or the frame's draws covering a quarter of it (quarter); out gets the first run's
 // report, then {"type":"gpuAblation"} for each: frame times (and the GPU's, where it times passes) with and without
@@ -1040,6 +1165,16 @@ int main(int argc, char** argv) {
   if (argc > 1 && (std::string_view(argv[1]) == "check" || std::string_view(argv[1]) == "refs"))
     return inspectCommand(argc, argv, std::string_view(argv[1]) == "refs");
   if (argc > 1 && std::string(argv[1]) == "explain") return explain(argc > 2 ? argv[2] : nullptr);  // an error code's rule and fix
+  if (argc > 1 && std::string(argv[1]) == "perf") {  // fut perf [--json] [--check] file.fut [args...]: bad patterns in hot code
+    bool json = false, check = false;
+    int i = 2;
+    for (; i < argc && argv[i][0] == '-' && argv[i][1] == '-'; i++)
+      if (std::string(argv[i]) == "--json") json = true;
+      else if (std::string(argv[i]) == "--check") check = true;
+      else return fprintf(stderr, "fut perf: unknown option %s\n", argv[i]), 2;
+    if (i >= argc) return fputs("usage: fut perf [--json] [--check] file.fut [args...]\n", stderr), 2;
+    return perfCommand(json, check, std::vector<std::string>(argv + i, argv + argc));
+  }
   if (argc > 1 && std::string(argv[1]) == "worker") return workerCommand(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "init") return initCommand(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "profile" && argc == 6 && std::string(argv[2]) == "import" && std::string(argv[4]) == "-o")
@@ -1067,7 +1202,7 @@ int main(int argc, char** argv) {
                       "       fut bundle [-o App.app] file.fut   (a macOS app that runs it without its sources)\n"
                       "       fut --publish dir file.fut   (a patch in dir each time it changes: fut-run dir follows them)\n"
                       "       fut test [--changed] [--json] [--filter text] [--timeout s] [--jobs n] [--isolates n] [--seed n] file.fut...\n"
-                      "       fut check file.fut\n       fut refs file.fut Class.field [--writes]\n       fut init [dir]   (a new package)\n       fut api [--check] file.fut\n       fut map [--pub] [--json] [--effects] [--gpu] [--profile run.prof] [--budget n] file.fut [name...]\n       fut explain [code]\n       fut profile diff a.prof b.prof [--json]\n       fut profile import x.cpuprofile -o out.prof\n"
+                      "       fut check file.fut\n       fut refs file.fut Class.field [--writes]\n       fut init [dir]   (a new package)\n       fut api [--check] file.fut\n       fut map [--pub] [--json] [--effects] [--gpu] [--profile run.prof] [--budget n] file.fut [name...]\n       fut explain [code]\n       fut perf [--json] [--check] file.fut\n       fut profile diff a.prof b.prof [--json]\n       fut profile import x.cpuprofile -o out.prof\n"
                       "       fut fmt [--check] [--stdin] [file.fut | dir ...]\n"
                       "       fut lsp   (language server over stdio)\n       fut worker build ...   (Cloudflare Workers: node web/worker.mjs)\n";
   if (argc > 1 && std::string_view(argv[1]) == "fmt") return fmtCommand(argc - 2, argv + 2);
