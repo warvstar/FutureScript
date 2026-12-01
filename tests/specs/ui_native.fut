@@ -1,4 +1,4 @@
-// std/ui natively (native only: build.py's NATIVE_SPECS): its DOM module is JavaScript, which the native build
+// std/ui natively (native only: tools/run-tests.fut's NATIVE_SPECS): its DOM module is JavaScript, which the native build
 // can't load, so its externs compile to stubs. Importing it works, its pure functions run, and a DOM call raises
 // [host] naming where it runs.
 import "std/ui" as ui
