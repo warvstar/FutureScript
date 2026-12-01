@@ -207,6 +207,22 @@ void traceStart(const TestCase& t) {
   // The top level has run (its trace is every test's). Its method caches go, so each test's lookups miss once and are seen.
   if (traceOn && !icsCleared) clearICs(), icsCleared = true;
 }
+// The warm runner (main.cpp) runs test after test in one process: each starts from the trace the top level left.
+void traceWarm(bool start) {
+  static std::vector<uint64_t> top;
+  static std::set<std::pair<int64_t, int>> topLookups;
+  static bool topImpure;
+  if (start) {
+    top.assign(marks.begin(), marks.end()), topImpure = impure.load(std::memory_order_relaxed);
+    Locked l(lookMu);
+    topLookups = lookups;
+    return;
+  }
+  for (size_t i = 0; i < marks.size(); i++) marks[i] = i < top.size() ? top[i] : 0;
+  impure.store(topImpure, std::memory_order_relaxed), icsCleared = false;
+  Locked l(lookMu);
+  lookups = topLookups;
+}
 std::string traceReport(const TestCase& t) {
 #if __wasm__
   return "";

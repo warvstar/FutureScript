@@ -372,7 +372,8 @@ void imageUnwind(int depth);
 bool gcWanted();           // wasm: a collection waits for the next safepoint
 void gcCollect();
 void isolateMark(void (*mark)(V));  // the isolate's own roots kept by the runtime (rt.cpp)
-bool gcInImage(Obj*);      // compiled code's: shared by every isolate, never collected
+bool gcInImage(Obj*);
+bool gcMaybeOld(Obj*);    // false: made since the last collection (txn.cpp: a warm test's own objects)      // compiled code's: shared by every isolate, never collected
 // Frozen values (freeze(): freeze.cpp): copies in the frozen heap, which no isolate collects and every isolate reads;
 // reference counted (gc.cpp). A FreezeScope sends allocations there and holds its lock: ref() counts one more
 // reference on a frozen object (from one being built), hold() has the running isolate hold one.
@@ -760,8 +761,19 @@ bool saveFile(const std::string& path, const std::string* text);  // null text: 
 bool listDir(const std::string& path, std::vector<std::string>& out);  // a directory's entries, sorted (false: not one)
 extern std::vector<std::string> programArgs;  // what follows the program's file on the command line: args()
 std::string canonicalPath(const std::string& path);
+// fut test runs tests one after another in a warm process, each in a transaction that is always rolled back. Before
+// anything a rollback can't undo (io other than print and reads, isolates, channels, fibers, shared vars, freezing,
+// timing), a test there stops (testBail: to the runner, past any try) and runs again in a process of its own.
+inline jmp_buf* testBailJmp;
+#if __wasm__
+inline void testBail() {}  // (tests share one process there, in order)
+#else
+inline void testBail() { if (testBailJmp) longjmp(*testBailJmp, 3); }
+#endif
 #if !__wasm__
 extern bool deferTestLibraries, hasTestLibraries;
+uint64_t& rngState();  // random()'s generator (effects.cpp): the warm runner puts it back after each test
+void traceWarm(bool start);  // (testcache.cpp) start: keep the trace the top level left; else: put it back
 extern void (*enterNativeTest)();  // from a clean test child, exec before the first foreign call or host I/O
 #endif
 void* externLookup(const std::string& lib, const std::string& name, const char** err);  // an extern's function
@@ -949,6 +961,7 @@ void traceEnd();                                      // testsEnd: write the cac
 // ---- transactions (txn.cpp): atomic { } and hot reloads ----
 void txnInit();
 void txnBegin();
+void txnBeginTest();       // a warm test's (main.cpp): what it made itself isn't saved, and it always rolls back
 void txnCommit();
 void txnAbort();                // roll back the innermost
 void txnUnwind(u32 depth);      // roll back until depth are open

@@ -560,6 +560,7 @@ std::string waitFor(std::vector<Iso*>* q, const char* what, void* ra, double dea
 
 // ---- handles ----
 V handle(Shared* s, K k) {  // this isolate's handle on s (made, and holding a reference, the first time)
+  testBail();  // (a warm test: in a process of its own)
   if (!handles) handles = new std::unordered_map<Shared*, Obj*>;
   if (auto it = handles->find(s); it != handles->end()) return box(it->second);
   s->rc.fetch_add(1, std::memory_order_relaxed);
@@ -738,6 +739,7 @@ std::string doSend(ChanState* c, Msg&& msg, void* ra) {  // "" or the error
 }
 struct Deferred { ChanState* c; Msg m; void* ra; };
 V c_send(V ch, V v) {
+  testBail();  // (a warm test: in a process of its own)
   void* ra = RA();
   effRequire(EFF_CHAN, "send()", ra);
   isolatePoint();
@@ -767,6 +769,7 @@ void noWaitInTxn(const char* what, void* ra) {
 }
 // The next message (waiting for one unless `wait` is false), or END once the channel is closed and drained.
 V take(V ch, bool wait, const char* what, void* ra) {
+  testBail();  // (a warm test: in a process of its own)
   effRequire(EFF_CHAN, what, ra);
   if (wait) noWaitInTxn(what, ra);
   isolatePoint();
@@ -793,6 +796,7 @@ V c_recv(V ch) {
 }
 V c_tryRecv(V ch) { V v = take(ch, false, "tryRecv()", RA()); return v == END ? NIL : v; }
 V c_close(V ch) {
+  testBail();  // (a warm test: in a process of its own)
   effRequire(EFF_CHAN, "close()", RA());
   isolatePoint();
   ChanState* c = chanOf(ch);
@@ -805,6 +809,7 @@ V c_close(V ch) {
   return NIL;
 }
 V n_channel(V n) {
+  testBail();  // (a warm test: in a process of its own)
   if (!isNum(n) || num(n) < 0 || num(n) > 1e9 || num(n) != (double)(int64_t)num(n))
     ERR("@argument channel(n) expects how many values it may hold: a whole number, 0 or more (0: each send waits for a receiver)");
   ChanState* c = new ChanState;
@@ -922,6 +927,7 @@ bool background(Fn* fn) {  // a host builtin spawn runs as a background call
 }
 V spawnBuiltin(Fn* fn, V args, void* ra);
 V n_spawn(V f, V args) {
+  testBail();  // (a warm test: in a process of its own)
   void* ra = RA();
   effRequire(EFF_SPAWN, "spawn", ra);
   if (vm->txn) rtError(ra, "@atomic spawn inside atomic { }: an isolate, once started, can't be taken back (spawn after the block)");
@@ -989,6 +995,7 @@ bool launch(TaskState* t, void* ra) {  // start an isolate running t (it takes a
   return det;
 }
 V t_join(V tv) {
+  testBail();  // (a warm test: in a process of its own)
   void* ra = RA();
   effRequire(EFF_CHAN, "join()", ra);
   noWaitInTxn("join()", ra);
@@ -1127,6 +1134,7 @@ V spawnBuiltin(Fn* fn, V args, void* ra) {
   return h;
 }
 V t_cancel(V tv) {
+  testBail();  // (a warm test: in a process of its own)
   effRequire(EFF_CHAN, "cancel()", RA());
   TaskState* t = taskOf(tv);
   Locked l(chanMu);
@@ -1143,6 +1151,7 @@ V t_cancel(V tv) {
   return NIL;
 }
 V n_waitAny(V tasks, V secs) {
+  testBail();  // (a warm test: in a process of its own)
   void* ra = RA();
   effRequire(EFF_CHAN, "waitAny()", ra);
   if (!is(tasks, K::List)) rtError(ra, "@argument waitAny() expects a list of tasks, got %s", typeName(tasks));
@@ -1226,6 +1235,7 @@ void parWork(ParJob* j) {  // a parallel for's isolate: blocks of iterations unt
   parBody = false;
 }
 V n_parallel(V lo, V hi, V f, V writes) {
+  testBail();  // (a warm test: in a process of its own)
   void* ra = RA();
   if (parBody) rtError(ra, "@parallel a parallel for inside a parallel for's body: the outer one already uses every core (make the inner one a plain for)");
   if (vm->txn) rtError(ra, "@atomic parallel for inside atomic { }: its isolates' work can't be undone (run it after the block)");
@@ -1298,6 +1308,7 @@ V n_parallel(V lo, V hi, V f, V writes) {
   throwValue(e, ra);
 }
 V t_done(V tv) {
+  testBail();  // (a warm test: in a process of its own)
   effRequire(EFF_CHAN, "done()", RA());
   isolatePoint();
   Locked l(chanMu);

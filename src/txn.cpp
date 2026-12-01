@@ -16,6 +16,7 @@ struct Level {
   bool stm = false;              // the outermost atomic block: it commits shared vars (shared.cpp), or runs again
   EffState eff{};                // (stm) the effect state and innermost try it found, put back when it runs again
   void* handler = nullptr;
+  bool test = false;             // a warm test's (txnBeginTest): objects made since the last collection aren't saved
   bool contract = false;         // a spec's checks: no effects at all, and always rolled back; allowed/who as above
   uint64_t allocs = 0;           // (contract) gcAllocations() when it opened: what the checks allocate isn't counted
   uint64_t allowed = 0;
@@ -79,6 +80,10 @@ void txnBegin() {
   l.owner = fiberCur, l.globals.assign(vm->globals, vm->globals + globalCount());
   depthChanged();
 }
+// The warm runner collects once before its first test, so the state the top level left is all marked live; what a test
+// makes after that is gone once it rolls back, so writes to it needn't be saved. (Saving one anyway is only slower:
+// objects made since and marked by a collection during the test are.)
+void txnBeginTest() { txnBegin(), levels.back().test = true; }
 void txnCommit() {
   if (levels.empty()) return;
   Level top = std::move(levels.back());
@@ -114,6 +119,7 @@ void touchSlow(Obj* o) {
 }
 void txnTouch(Obj* o) {
   Level& l = levels.back();
+  if (l.test && !gcMaybeOld(o)) return;
   if (l.seen.insert(o).second) l.saved.push_back(save(o));
 }
 bool txnAtomic() {

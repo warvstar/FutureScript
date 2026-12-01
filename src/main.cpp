@@ -293,71 +293,165 @@ static int prepareNativeTests(bool runTop) {
   if (!WIFEXITED(st)) return fputs("fut test: native initialization crashed\n", stderr), 2;
   return WEXITSTATUS(st);
 }
+static bool writeAll(int fd, const std::string& s) {
+  for (size_t o = 0; o < s.size();) {
+    ssize_t n = write(fd, s.data() + o, s.size() - o);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+    o += n;
+  }
+  return true;
+}
+// A warm test (see testBail): its code in a transaction that is always rolled back, so the next test starts from the
+// state the top level left, as a forked process would. Its report, status first; "b" if it stopped before something
+// a rollback can't undo, to run again in a process of its own.
+static std::string warmTest(const TestCase& t, uint64_t rng) {
+  traceWarm(false), rngState() = rng;
+  std::string err;
+  errSink = &err;
+  void* code = testStart(t);
+  jmp_buf jb, *outer = errJmp;
+  void* handler = vm->handler;
+  u32 eff = effEnter();
+  txnBeginTest();
+  int st = 0;
+  errJmp = &jb, testBailJmp = &jb, vm->handler = nullptr;
+  if (int r = setjmp(jb)) st = r;
+  else vmCall(code);
+  testBailJmp = nullptr, errJmp = outer, vm->handler = handler;
+  txnUnwind(0), effLeave(eff);
+  if (st == 3) return errSink = nullptr, outSink = nullptr, "b";
+  st = finish(st, &err);
+  char status;
+  std::string text = testReport(t, st != 0, err, status);
+  errSink = nullptr;
+  return text.insert(text.begin(), status), text;
+}
+// A warm process: the test numbers it is sent, one after another; each report goes back with its length first.
+[[noreturn]] static void warmWorker(const std::vector<TestCase>& tests, int cmd, int rep) {
+  jitForked(), traceWarm(true), gcCollect();  // (all the top level left marked live: see txnBeginTest)
+  uint64_t rng = rngState();
+  for (u32 i;;) {
+    ssize_t n = read(cmd, &i, 4);
+    if (n < 0 && errno == EINTR) continue;
+    if (n != 4 || i >= tests.size()) break;
+    std::string r = warmTest(tests[i], rng);
+    u32 len = (u32)r.size();
+    if (!writeAll(rep, r.insert(0, (char*)&len, 4))) break;
+  }
+  fflush(nullptr);
+  _exit(0);
+}
+// A process running tests: a warm one (cmd >= 0: it takes test after test, idle when test < 0), or one test's own.
 struct TestProcess {
-  size_t index;
   pid_t pid;
-  int fd;
-  double deadline;
+  int fd, cmd = -1;
+  long test = -1;
+  double deadline = 0;
+  std::string buf;
 };
 struct TestResult {
   std::string report, error;
   bool done = false;
 };
-// Only the parent launches jobs. A forked test inherits the compiled program and top level as before.
-static void runProcesses(const std::vector<TestCase>& tests, int limit, const TestRun& opts, bool fresh, void* nativeTop) {
-  std::vector<TestProcess> active;
+// Only the parent launches jobs. A forked test inherits the compiled program and top level as before. Warm processes
+// (warm: no C libraries, no FUT_TEST_FORK) run the tests a rollback can undo, each test it can't in a process of its own.
+static void runProcesses(const std::vector<TestCase>& tests, int limit, const TestRun& opts, bool fresh, void* nativeTop, bool warm) {
+  std::vector<TestProcess> procs;
   std::vector<TestResult> results(tests.size());
+  std::deque<size_t> own;  // tests a warm process gave back: each runs in a process of its own
   size_t next = 0, printed = 0;
   fflush(nullptr);
-  while (printed < tests.size()) {
-    while (next < tests.size() && active.size() < (size_t)limit) {
-      size_t i = next++;
-      const auto& t = tests[i];
-      auto& result = results[i];
-      result.done = true;
-      if (!t.pending.empty() || t.name.find(opts.filter) == std::string::npos || traceCached(t)) continue;
-      int p[2];
-      if (pipe(p)) { result.error = "cannot create a pipe for the test process\n"; continue; }
-      // Siblings have no write ends to each other's report pipes. Exec closes inherited read ends.
-      fcntl(p[0], F_SETFD, FD_CLOEXEC);
-      NativeTestCommand cmd((int)i, p[1]);
-      pid_t pid;
-      if (fresh) {
-        posix_spawn_file_actions_t fa;
-        posix_spawn_file_actions_init(&fa);
-        posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
-        posix_spawn_file_actions_adddup2(&fa, 1, 2);
-        if (posix_spawn(&pid, cmd.exe, &fa, nullptr, cmd.args, environ)) pid = -1;
-        posix_spawn_file_actions_destroy(&fa);
-      } else pid = fork();
-      if (pid < 0) { close(p[0]), close(p[1]); result.error = "cannot start the test process\n"; continue; }
-      if (!pid) {
-        close(p[0]);
-        for (auto& sibling : active) close(sibling.fd);
-        std::string err;
-        errSink = &err;
-        int st = 0;
-        if (nativeTop) {
-          // The preflight showed top-level output once. Every native test executes its own top level.
-          int sink = open("/dev/null", O_WRONLY);
-          if (sink < 0 || dup2(sink, 1) < 0 || dup2(sink, 2) < 0) _exit(127);
-          close(sink);
-          nativeCommand = &cmd;
-          enterNativeTest = execNativeTest;
-        }
-        jitForked();
-        if (nativeTop) st = finish(run(nativeTop), &err);
-        void* code = testStart(t);
-        if (st) err = "the top level failed in the test's process: " + err;
-        else st = finish(run(code), &err);
-        sendReport(p[1], t, st, err);
-        _exit(0);
-      }
-      close(p[1]);
-      result.done = false;
-      active.push_back({i, pid, p[0], now() + opts.timeout});
+  auto pipeWas = signal(SIGPIPE, SIG_IGN);  // a process that died mid-handoff fails the write, not this one
+  auto busy = [&] { return (int)std::count_if(procs.begin(), procs.end(), [](auto& p) { return p.test >= 0; }); };
+  auto inChild = [&] {  // siblings have no ends of each other's pipes
+    signal(SIGPIPE, pipeWas);
+    for (auto& sibling : procs) {
+      close(sibling.fd);
+      if (sibling.cmd >= 0) close(sibling.cmd);
     }
-    // Reports, pending tests and cache updates remain in declaration order, whatever order the children finish.
+  };
+  auto startOwn = [&](size_t i) {  // test i in a process of its own
+    const auto& t = tests[i];
+    auto& result = results[i];
+    result.done = true;
+    int p[2];
+    if (pipe(p)) return void(result.error = "cannot create a pipe for the test process\n");
+    // Exec closes inherited read ends.
+    fcntl(p[0], F_SETFD, FD_CLOEXEC);
+    NativeTestCommand cmd((int)i, p[1]);
+    pid_t pid;
+    if (fresh) {
+      posix_spawn_file_actions_t fa;
+      posix_spawn_file_actions_init(&fa);
+      posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+      posix_spawn_file_actions_adddup2(&fa, 1, 2);
+      if (posix_spawn(&pid, cmd.exe, &fa, nullptr, cmd.args, environ)) pid = -1;
+      posix_spawn_file_actions_destroy(&fa);
+    } else pid = fork();
+    if (pid < 0) return close(p[0]), close(p[1]), void(result.error = "cannot start the test process\n");
+    if (!pid) {
+      close(p[0]);
+      inChild();
+      std::string err;
+      errSink = &err;
+      int st = 0;
+      if (nativeTop) {
+        // The preflight showed top-level output once. Every native test executes its own top level.
+        int sink = open("/dev/null", O_WRONLY);
+        if (sink < 0 || dup2(sink, 1) < 0 || dup2(sink, 2) < 0) _exit(127);
+        close(sink);
+        nativeCommand = &cmd;
+        enterNativeTest = execNativeTest;
+      }
+      jitForked();
+      if (nativeTop) st = finish(run(nativeTop), &err);
+      void* code = testStart(t);
+      if (st) err = "the top level failed in the test's process: " + err;
+      else st = finish(run(code), &err);
+      sendReport(p[1], t, st, err);
+      _exit(0);
+    }
+    close(p[1]);
+    result.done = false;
+    procs.push_back({pid, p[0], -1, (long)i, now() + opts.timeout});
+  };
+  auto startWarm = [&]() -> TestProcess* {
+    int c[2], r[2];
+    if (pipe(c)) return nullptr;
+    if (pipe(r)) return close(c[0]), close(c[1]), nullptr;
+    pid_t pid = fork();
+    if (pid < 0) return close(c[0]), close(c[1]), close(r[0]), close(r[1]), nullptr;
+    if (!pid) {
+      close(c[1]), close(r[0]);
+      inChild();
+      warmWorker(tests, c[0], r[1]);
+    }
+    close(c[0]), close(r[1]);
+    procs.push_back({pid, r[0], c[1]});
+    return &procs.back();
+  };
+  auto runnable = [&](size_t i) {
+    const auto& t = tests[i];
+    return t.pending.empty() && t.name.find(opts.filter) != std::string::npos && !traceCached(t);
+  };
+  while (printed < tests.size()) {
+    while (busy() < limit) {
+      if (!own.empty()) { startOwn(own.front()), own.pop_front(); continue; }
+      if (next >= tests.size()) break;
+      size_t i = next;
+      if (!runnable(i)) { results[next++].done = true; continue; }
+      if (!warm) { next++, startOwn(i); continue; }
+      TestProcess* w = nullptr;
+      for (auto& p : procs) if (p.cmd >= 0 && p.test < 0) { w = &p; break; }
+      if (!w && !(w = startWarm())) { warm = false; continue; }  // (no warm process: each in its own, as before)
+      u32 n = (u32)i;
+      if (!writeAll(w->cmd, std::string((char*)&n, 4))) { kill(w->pid, SIGKILL), w->test = (long)i; next++; continue; }  // (reaped below)
+      next++, w->test = (long)i, w->deadline = now() + opts.timeout;
+    }
+    if (next >= tests.size() && own.empty())  // nothing left to hand out: idle warm processes end
+      for (auto& p : procs) if (p.cmd >= 0 && p.test < 0) close(p.cmd), p.cmd = -2;
+    // Reports, pending tests and cache updates remain in declaration order, whatever order the processes finish.
     while (printed < next && results[printed].done) {
       auto& r = results[printed];
       auto& t = tests[printed++];
@@ -366,37 +460,60 @@ static void runProcesses(const std::vector<TestCase>& tests, int limit, const Te
       else testRecord(r.report[0], r.report.substr(1));
       r = {};
     }
-    if (active.empty()) continue;
+    if (procs.empty()) continue;
     std::vector<pollfd> fds;
-    double deadline = active[0].deadline;
-    for (auto& j : active) {
+    double deadline = 1e300;
+    for (auto& j : procs) {
       fds.push_back({j.fd, POLLIN, 0});
-      deadline = std::min(deadline, j.deadline);
+      if (j.test >= 0) deadline = std::min(deadline, j.deadline);
     }
-    int ready = poll(fds.data(), fds.size(), (int)(std::max(0., deadline - now()) * 1000) + 1);
+    int ready = poll(fds.data(), fds.size(), deadline == 1e300 ? -1 : (int)(std::max(0., deadline - now()) * 1000) + 1);
     if (ready < 0 && errno == EINTR) continue;
-    for (size_t i = active.size(); i-- > 0;) {
-      auto& j = active[i];
-      auto& r = results[j.index];
-      bool timeout = now() >= j.deadline;
+    for (size_t i = procs.size(); i-- > 0;) {
+      auto& j = procs[i];
+      bool timeout = j.test >= 0 && now() >= j.deadline;
       if (timeout) kill(j.pid, SIGKILL);
       else if (fds[i].revents) {
         char buf[8192];
         ssize_t n = read(j.fd, buf, sizeof buf);
-        if (n > 0) { r.report.append(buf, n); continue; }
         if (n < 0 && errno == EINTR) continue;
+        if (n > 0) {
+          j.buf.append(buf, n);
+          if (j.cmd == -1) continue;  // one test's own process: its report ends when it exits
+          for (u32 len; j.buf.size() >= 4 && j.buf.size() >= 4 + (len = *(u32*)j.buf.data());) {  // a warm process's reports
+            std::string r = j.buf.substr(4, len);
+            j.buf.erase(0, 4 + len);
+            if (j.test < 0) continue;
+            if (r == "b") own.push_back((size_t)j.test);
+            else results[j.test].report = std::move(r), results[j.test].done = true;
+            j.test = -1;
+          }
+          continue;
+        }
       } else continue;
+      // It ended (or timed out).
       close(j.fd);
+      if (j.cmd >= 0) close(j.cmd);
       int st = 0;
       while (waitpid(j.pid, &st, 0) < 0 && errno == EINTR) {}
-      char why[128] = {};
-      if (timeout) snprintf(why, sizeof why, "timed out after %g s\n", opts.timeout);
-      else if (WIFSIGNALED(st)) snprintf(why, sizeof why, "the test process crashed: %s\n", strsignal(WTERMSIG(st)));
-      else if (r.report.empty() || WEXITSTATUS(st)) snprintf(why, sizeof why, "the test process exited (status %d) without a report\n", WEXITSTATUS(st));
-      r.error = why, r.done = true;
-      active.erase(active.begin() + i);
+      if (j.test >= 0) {
+        auto& r = results[j.test];
+        if (j.cmd == -1) r.report = std::move(j.buf);
+        char why[128] = {};
+        if (timeout) snprintf(why, sizeof why, "timed out after %g s\n", opts.timeout);
+        else if (WIFSIGNALED(st)) snprintf(why, sizeof why, "the test process crashed: %s\n", strsignal(WTERMSIG(st)));
+        else if (j.cmd != -1 || r.report.empty() || WEXITSTATUS(st)) snprintf(why, sizeof why, "the test process exited (status %d) without a report\n", WEXITSTATUS(st));
+        r.error = why, r.done = true;
+      }
+      procs.erase(procs.begin() + i);
     }
   }
+  for (auto& p : procs) {  // (warm processes told to end)
+    close(p.fd);
+    if (p.cmd >= 0) close(p.cmd);
+    while (waitpid(p.pid, nullptr, 0) < 0 && errno == EINTR) {}
+  }
+  signal(SIGPIPE, pipeWas);
 }
 // fut test: the top level runs once, then each `test` block in order (main() is not called), each in its own process.
 static int runTests(const TestRun& o) {
@@ -458,7 +575,8 @@ static int runTests(const TestRun& o) {
     for (auto& d : c.packages)
       if (const Package* p = packageAt(d))
         for (auto& m : p->mods) fresh |= m.kind == "c";
-  runProcesses(c.tests, settings.jobs, o, fresh, hasTestLibraries ? c.chunk : nullptr);
+  bool warm = !fresh && !hasTestLibraries && !getenv("FUT_TEST_FORK");
+  runProcesses(c.tests, settings.jobs, o, fresh, hasTestLibraries ? c.chunk : nullptr, warm);
   jitRetire((u32*)c.chunk);
   errSink = nullptr;
   return api(testsEnd());

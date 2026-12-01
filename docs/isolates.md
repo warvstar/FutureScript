@@ -216,8 +216,9 @@ Each phase lands on its own, with every suite passing natively, in wasm and unde
   reference when the handle dies. A channel that holds a message holding itself is never freed (a cycle of counts).
 - **Printing.** A worker prints where its spawner's `print` goes outside any `expect prints { }` capture: stdout, or
   the test's output (`outBase`, appended under a lock).
-- **Tests fork.** `fut test` runs each test in a forked process. The top level's isolates are finished before the
-  tests fork, because a child process has only the thread that forked.
+- **Tests fork.** `fut test` forks after the top level: a test runs in a warm process that rolls it back after it, or,
+  once it reaches an isolate or a channel, in a forked process of its own. The top level's isolates are finished
+  before the tests fork, because a child process has only the thread that forked.
 - **Speed.** `bench/mandelbrot_par.fut` on 8 isolates: 57 ms, against 453 ms on one isolate and 16 ms for C on 8
   threads. The gap to C is the single-threaded one (the optimizing tier's job); the scaling is near-linear.
 

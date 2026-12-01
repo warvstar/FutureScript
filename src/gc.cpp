@@ -457,6 +457,13 @@ ScratchImage::~ScratchImage() { target = saved, heapFree(heap); }
 // (wasm: a compile error longjmps past ImageScope's destructor; where it lands puts the depth back)
 int imageDepth() { return imaging; }
 void imageUnwind(int depth) { if ((imaging = depth) == 0) target = cur; }
+// Could o have been live at the last collection? false only for an object in a heap page of this region whose bit
+// that collection didn't set: one made since (a warm test's own objects, which its rollback needn't put back).
+bool gcMaybeOld(Obj* o) {
+  uintptr_t p = (uintptr_t)o, b = (uintptr_t)base;
+  if (p < b || p >= b + REGION || owner((p - b) / PAGE) == imageHeap->id) return true;
+  return test(live, bitOf(p));
+}
 bool gcInImage(Obj* o) {
   uintptr_t p = (uintptr_t)o, b = (uintptr_t)base;
   return p >= b && p < b + REGION && owner((p - b) / PAGE) == imageHeap->id;

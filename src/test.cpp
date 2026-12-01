@@ -170,6 +170,7 @@ TLS std::vector<KindTrack*>* kindTracks;
 ISO_LOCAL(kindTracks);
 }  // namespace
 static V allocsBegin() {
+  testBail();  // (a warm test: in a process of its own, where stores and allocations compile as they would in the program)
   if (!kindTracks) kindTracks = new std::vector<KindTrack*>;
   double start = (double)gcAllocations();
   auto* t = new KindTrack;
@@ -256,6 +257,7 @@ static double cpuNow() { uint64_t ns = 0; return wasiClockTimeGet(3, 1, &ns) ? n
 static double cpuNow() { timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 #endif
 static V growsAt(V site, V clo, V growth, V byAllocs) {
+  testBail();  // (a warm test: in a process of its own)
   const ExpectSite& s = sites.at((size_t)num(site));
   Growth want;
   if (!is(growth, K::Str) || !parseGrowth(as<Str>(growth)->sv(), want))

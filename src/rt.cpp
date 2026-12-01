@@ -1059,6 +1059,7 @@ V fiberCall(Fiber* f) {
   return is(f->fn, K::Clo) ? vmCall(as<Clo>(f->fn)->fn->code, {f->fn, f->val}) : vmCall(as<Fn>(f->fn)->code, {f->val});
 }
 V newFiber(V fn) {
+  testBail();  // (a warm test: in a process of its own)
   Fn* f = is(fn, K::Clo) ? as<Clo>(fn)->fn : is(fn, K::Fn) ? as<Fn>(fn) : (ERR("@fiber fiber() expects a function"), nullptr);
   if (f->arity - is(fn, K::Clo) > 1) ERR("@arity a fiber's function takes at most one parameter (the first value sent)");
   Fiber* b = make<Fiber>();
@@ -1067,6 +1068,7 @@ V newFiber(V fn) {
   return box(b);
 }
 V fiberResume(V fv, V v) {  // run fv until it yields (giving the yielded value) or returns (its result)
+  testBail();  // (a warm test: in a process of its own)
   Fiber* f = as<Fiber>(fv);
   if (f->state == FIB_DONE) ERR("@fiber resume of a finished fiber");
   if (f->state == FIB_RUNNING) ERR("@fiber resume of a running fiber");
@@ -1093,6 +1095,7 @@ V fiberResume(V fv, V v) {  // run fv until it yields (giving the yielded value)
   return std::exchange(f->val, NIL);
 }
 V rt_yield(V v) {
+  testBail();  // (a warm test: in a process of its own)
   bool handled;
   V r = effYield(v, &handled);  // a handler answers in place; otherwise this code must be allowed to yield
   if (handled) return r;
