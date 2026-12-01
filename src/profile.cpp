@@ -960,9 +960,11 @@ void drain() {  // name what the ring holds (codeMu: no code is freed meanwhile)
     __atomic_store_n(&tail, tail + 1, __ATOMIC_RELEASE);
   }
 }
+std::atomic<bool> tickerStop;
+std::thread tickerThread;
 void ticker() {
   uint64_t rnd = 0x9e3779b97f4a7c15ull;
-  for (int tick = 0;; tick++) {
+  for (int tick = 0; !tickerStop.load(std::memory_order_relaxed); tick++) {
     rnd ^= rnd << 13, rnd ^= rnd >> 7, rnd ^= rnd << 17;
     double d = interval * (0.5 + double(rnd >> 11) / double(1ull << 53));  // 0.5x..1.5x
     timespec t{(time_t)d, (long)((d - (time_t)d) * 1e9)};
@@ -999,7 +1001,9 @@ bool profileStart(int pass, double every) {
     sa.sa_sigaction = onSample, sa.sa_flags = SA_SIGINFO | SA_RESTART;
     sigemptyset(&sa.sa_mask), sigaction(SIGPROF, &sa, nullptr);
     profileThread();
-    std::thread(ticker).detach();
+    tickerThread = std::thread(ticker);
+    // stopped at exit, before the static destructors: a ticker still draining would lock a destroyed mutex
+    atexit([] { tickerStop = true; tickerThread.join(); });
   }
   return true;
 }
