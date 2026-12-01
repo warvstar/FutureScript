@@ -1992,6 +1992,12 @@ for k in 0..2000 { go(a, 10) }
 a.v = vec2f(1, 2)
 for k in 0..2000 { go(a, 10) }
 print(t)
+fn wrapped(n) {  // a list literal, made each time
+  var out = []
+  for i in 0..n { out.push([i]) }
+  return len(out)
+}
+for k in 0..3000 { t += wrapped(100) }
 """
 
 
@@ -2006,7 +2012,7 @@ def runner_perf(exe):
     r = subprocess.run([str(exe), "perf", "--json", str(d / "p.fut")], capture_output=True, text=True, timeout=300)
     got = [json.loads(l) for l in r.stdout.splitlines() if l.startswith("{")]
     found = {(x["code"], x["line"]) for x in got if x.get("type") == "finding"}
-    want = {("hot-alloc", 10), ("hot-alloc", 15), ("hot-generic", 15), ("hot-deopt", 19), ("hot-unoptimized", 21)}
+    want = {("hot-alloc", 10), ("hot-alloc", 40), ("hot-alloc", 15), ("hot-generic", 15), ("hot-deopt", 19), ("hot-unoptimized", 21)}
     t = subprocess.run([str(exe), "perf", "--check", str(d / "p.fut")], capture_output=True, text=True, timeout=300)
     c = subprocess.run([str(exe), "perf", "--check", str(d / "clean.fut")], capture_output=True, text=True, timeout=300)
     e = subprocess.run([str(exe), "explain", "hot-alloc"], capture_output=True, text=True, timeout=60)

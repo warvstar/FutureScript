@@ -396,7 +396,7 @@ struct Gen : CState {
         int op = i.op == ir::BIN && i.flags != 3 ? i.sub : i.op == ir::BRANCH && i.sub == ir::C_CMP && i.flags != 3 ? (int)i.k : -1;
         if (op == O_EQ || op == O_NE) op = -1;  // (== on anything is cheap)
         const char* kind = op >= 0 ? "generic" : i.op == ir::NEWINST || i.op == ir::VECMAKE || i.op == ir::CONSTRUCT ? "new"
-                         : i.op == ir::CALL || i.op == ir::CALLW ? "call" : i.op == ir::HELPER ? helperKind(i.sub)
+                         : i.op == ir::CALL || i.op == ir::CALLW ? "call" : i.op == ir::HELPER || i.op == ir::COLLECT ? helperKind(i.sub)
                          : i.op == ir::FIELD || i.op == ir::INDEX ? "access" : i.op == ir::BIN && i.flags != 3 ? "generic" : nullptr;
         if (kind) o.alloc.insert({line, kind});
         if (op >= 0 && op < 16) o.generic.insert({line, std::string(ops[op]) + ":" + (i.flags & 1 ? "b" : i.flags & 2 ? "a" : "ab")});
