@@ -10,7 +10,7 @@ python3 build.py test          # language tests, tests/specs/*.fut via `fut test
 python3 build.py test contracts # only the tests whose name contains a word given (all run in parallel, ~7s in all)
 python3 build.py test --debug  # same, under ASan/UBSan
 python3 build.py fuzz 1000     # mutate the tests; any crash or sanitizer report fails
-python3 bench/run.py           # fut (native and wasm) against the same kernels in C (clang -O2) -> bench/results.md
+build/fut bench/run.fut        # fut (native and wasm) against the same kernels in C (clang -O2) -> bench/results.md
 python3 bench/web/run.py       # std/ui against React, Solid and plain DOM in Chrome (npm install there first) -> bench/web/results.md
 build/fut file.fut             # run
 build/fut test file.fut        # run its `test` blocks (--json: one JSON object per line; --filter text; --timeout s)

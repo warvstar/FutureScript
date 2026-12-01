@@ -237,7 +237,7 @@ fib) is what that can't reach: it needs speculation on fields and elements, and 
 
 ## Why
 
-`bench/run.py`, best of 5, M2 Max, against clang -O2:
+`bench/run.fut`, best of 5, M2 Max, against clang -O2:
 
 | Benchmark   | C (ms) | fut (ms) | vs C  | What the time goes to |
 |-------------|-------:|---------:|------:|-----------------------|
