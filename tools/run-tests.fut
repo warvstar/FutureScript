@@ -352,7 +352,7 @@ fn codesJob(target: Target): Job {
     var dup = len(registered) != len(lists.unique(registered))
     var missing = {unregistered: lists.sort(unregistered), unused: lists.sort(unused), untested: lists.sort(untested), dup: dup, uncoded: unc}
     var ok = len(unregistered) == 0 && len(unused) == 0 && len(untested) == 0 && !dup && len(unc) == 0 &&
-             e.code == 0 && startsWith(e.out, "index: ") && e.out.has("\nfix: ") && u.code == 1
+      e.code == 0 && startsWith(e.out, "index: ") && e.out.has("\nfix: ") && u.code == 1
     return [name, ok, "{json(missing)}\n  explain: {json(e.out)} {json(e.err)} / {u.code}"]
   })
 }
