@@ -739,7 +739,41 @@ static int inspectCommand(int argc, char** argv, bool refs) {
 // measures another's overhead. Their reports go to out, one after another; they must end in the same state (a
 // profiler that changed the run would show here), else the exit status is 1.
 namespace {
-using prof::Flat, prof::flatJson, prof::field, prof::unflat, prof::unq;
+using Flat = std::vector<std::pair<std::string, std::string>>;  // a flat JSON object: key, raw value
+Flat flatJson(const std::string& l) {
+  Flat o;
+  size_t i = l.find('{');
+  if (i == std::string::npos) return o;
+  auto str = [&](size_t& k) {  // a string from l[k] == '"'; k past it; raw
+    size_t a = k++;
+    while (k < l.size() && l[k] != '"') k += l[k] == '\\' ? 2 : 1;
+    return l.substr(a, ++k - a);
+  };
+  for (size_t k = i + 1; k < l.size();) {
+    while (k < l.size() && (l[k] == ',' || l[k] == ' ')) k++;
+    if (k >= l.size() || l[k] != '"') break;
+    std::string key = str(k);
+    key = key.substr(1, key.size() - 2);
+    k++;  // ':'
+    size_t a = k;
+    if (l[k] == '"') str(k);
+    else for (int d = 0; k < l.size() && (d || (l[k] != ',' && l[k] != '}')); k++) d += (l[k] == '{' || l[k] == '[') - (l[k] == '}' || l[k] == ']');
+    o.push_back({key, l.substr(a, k - a)});
+  }
+  return o;
+}
+std::string field(const Flat& f, const std::string& k) { for (auto& [a, b] : f) if (a == k) return b; return ""; }
+std::string unflat(const Flat& f) {
+  std::string o = "{";
+  for (auto& [k, v] : f) o += (o.size() > 1 ? "," : "") + ("\"" + k + "\":" + v);
+  return o + "}";
+}
+std::string unq(const std::string& raw) {  // a JSON string's text
+  if (raw.size() < 2 || raw[0] != '"') return raw;
+  std::string o;
+  for (size_t i = 1; i + 1 < raw.size(); i++) o += raw[i] == '\\' && i + 2 < raw.size() ? raw[++i] : raw[i];
+  return o;
+}
 // n sample reports as one: the counts summed, by function, line and stack (frames: the first run's)
 std::string mergeSamples(const std::vector<std::string>& reports) {
   Flat head;
@@ -1089,13 +1123,8 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string(argv[1]) == "perf") return perfCommand(argc, argv);  // bad patterns in hot code (std/tools/perf.fut)
   if (argc > 1 && std::string(argv[1]) == "worker") return workerCommand(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "init") return initCommand(argc, argv);
-  if (argc > 1 && std::string(argv[1]) == "profile" && argc == 6 && std::string(argv[2]) == "import" && std::string(argv[4]) == "-o")
-    return profileImport(argv[3], argv[5]);  // fut profile import x.cpuprofile -o out.prof
-  if (argc > 1 && std::string(argv[1]) == "profile") {  // fut profile diff a.prof b.prof [--json]
-    bool json = argc > 5 && std::string(argv[5]) == "--json";
-    if (argc < 5 || std::string(argv[2]) != "diff" || (argc > 5 && !json)) return fputs("usage: fut profile diff a.prof b.prof [--json]\n       fut profile import x.cpuprofile -o out.prof\n", stderr), 2;
-    return profileDiff(argv[3], argv[4], json);
-  }
+  if (argc > 1 && std::string(argv[1]) == "profile")  // fut profile diff a.prof b.prof [--json] | import x.cpuprofile -o out.prof (std/tools/profile.fut)
+    return runTool("profile", [&] { std::vector<std::string> a = {"--"}; a.insert(a.end(), argv + 2, argv + argc); return a; }());
   if (argc > 1 && std::string(argv[1]) == "bundle") return bundleCommand(argc, argv);
   bool watch = false, asmMode = false, testMode = argc > 1 && std::string(argv[1]) == "test";
   bool apiMode = argc > 1 && std::string(argv[1]) == "api", apiCheck = false;

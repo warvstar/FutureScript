@@ -627,23 +627,6 @@ struct ProfActivity {
 // lists them (fut --profile's hitch records). Lock-free; past 16384 in a run, dropped.
 void profileEvent(const char* kind, const char* name, double us);
 void profileFrame();    // a frame ended (present(), frameMark()): the profile's per-frame series
-namespace prof {  // profile_read.cpp: reading a profile's records
-using Flat = std::vector<std::pair<std::string, std::string>>;  // a flat JSON object: key, raw value
-Flat flatJson(const std::string& l);
-std::string field(const Flat& f, const std::string& k);  // its raw value ("" if none)
-std::string unflat(const Flat& f);
-std::string unq(const std::string& raw);  // a JSON string's text
-struct Rec {
-  std::string pass, type;  // the pass it's in (its header's), its type
-  Flat f;
-  std::string str(const char* k) const;
-  double num(const char* k) const;
-  uint64_t count(const char* k) const;
-  bool has(const char* k) const;
-};
-std::vector<Rec> records(const std::string& text);
-std::vector<std::string> passes(const std::vector<Rec>& recs);  // in order
-}  // namespace prof
 void profileNote(const std::string& json);  // profile.cpp: a record of the profile's (when profiling)
 int profileCounter(const char* name);  // profile.cpp: a per-frame counter of the profile's, -1 when not profiling
 void profileAdd(int id, int64_t n);
@@ -736,10 +719,8 @@ void causalPay();   // where an isolate's work reaches others (frames, channels,
 std::string ablateDump();                // the results kept (ablateAs 0), as text
 bool ablateLoad(const std::string& s);   // and back (ablateAs 1)
 void profileEvidence(double r64, double r32);  // profile.cpp: a call's two results
-int profileDiff(const std::string& a, const std::string& b, bool asJson);
 double profileSlowestFrame();  // the slowest frame's ms so far (0: none)
 void recordDrop();  // --record's log not kept (fut --keep-if-slower: nothing slow happened)
-int profileImport(const std::string& in, const std::string& out);  // fut profile import x.cpuprofile -o out.prof  // fut profile diff a.prof b.prof (api.cpp)
 bool mapProfile(const std::string& path);  // fut map --profile run.prof: each function's counts beside it (api.cpp)
 struct Compiled {
   void* chunk = nullptr;

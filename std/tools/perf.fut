@@ -28,13 +28,14 @@ fn sorted(l: list, before: fn): list {
   return out
 }
 
-// x to 4 significant digits, as text (whole numbers as they are)
-pub fn num(x: num): str {
+// x to 4 significant digits (or digits), as text (whole numbers as they are)
+pub fn num(x: num, digits?: num): str {
   if x == floor(x) && x < 1e15 && x > -1e15 { return str(int(x)) }
+  var hi = 10 ** (digits ?? 4)
   var m = x < 0 ? -x : x
   var e = 0
-  while m >= 10000 { m /= 10  e += 1 }
-  while m < 1000 { m *= 10  e -= 1 }
+  while m >= hi { m /= 10  e += 1 }
+  while m < hi / 10 { m *= 10  e -= 1 }
   var r = floor(m + 0.5)
   r = e >= 0 ? r * 10 ** e : r / 10 ** -e  // (one exact power of ten: the nearest double to the digits)
   return str(x < 0 ? -r : r)

@@ -108,7 +108,8 @@ An agent's loop: `fut perf --json --save before.prof f.fut > before.json`, chang
 `fut perf --json --baseline before.json f.fut`, and keep the change if its finding is fixed and nothing new came.
 
 Which allocations the optimizing tier removed is read per line from its code, so two allocations on one line count
-together. Native only.
+together. The runs are native only; the report is a fut program, std/tools/perf.fut, which fut perf runs on the
+profile (`fut std/tools/perf.fut -- [--json] [--baseline b] run.prof` anywhere fut runs, wasm too).
 
 ## frames
 
@@ -375,6 +376,9 @@ them. `fut profile import x.cpuprofile -o out.prof` (Chrome's Performance panel 
 one into a samples pass: each fut function's `self` and `total` and its stacks, the rest (fut's runtime,
 JavaScript, the browser) counted `outside`. Such a profile has names but no files or hashes; `fut profile diff`
 matches it to a native one by name.
+
+`fut profile diff` and `import` are fut programs, std/tools/profile.fut (`fut profile ...` runs it; it finds std/
+beside build/ or at $FUT_STD).
 
 **Players' sessions.** `fut --record s.log --profile s.prof --pass wall --keep-if-slower 50 game.fut` costs a
 session what recording and the wall pass do (no per-function instrumentation; frame times, counters and events),
