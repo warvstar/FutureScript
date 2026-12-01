@@ -95,3 +95,6 @@ pub fn lines(text: str): list {
   if len(l) > 0 && l[len(l) - 1] == "" { l.pop() }
   return l
 }
+
+pub fn startsWith(s: str, p: str): bool { return s.slice(0, len(p)) == p }
+pub fn endsWith(s: str, e: str): bool { return len(s) >= len(e) && s.slice(len(s) - len(e), len(s)) == e }

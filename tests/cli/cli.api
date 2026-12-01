@@ -6,6 +6,8 @@ pub fn all(recs: list, t: str): list
 // from's files and directories copied into to (made)
 pub fn copyTree(from: str, to: str)
 
+pub fn endsWith(s: str, e: str): bool
+
 pub fn exists(path: str): bool
 
 // the first of recs whose type is t ({}: none)
@@ -42,3 +44,5 @@ pub var ROOT
 
 // a directory of name's own, empty: /tmp/fut-cli-<pid>/name
 pub fn scratch(name: str): str
+
+pub fn startsWith(s: str, p: str): bool

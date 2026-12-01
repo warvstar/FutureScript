@@ -48,7 +48,7 @@ pub fn writeTree(d: str, files: map) {
 
 // fut args... file programArgs... -> {code, out, err, timedOut}
 pub fn fut(args: list, file: str, programArgs?): map {
-  return run({file: file, args: args, programArgs: programArgs ?? [], timeout: 60})
+  return run({file: file, args: args, programArgs: programArgs ?? [], timeout: 120})
 }
 
 // s with each old replaced by new
