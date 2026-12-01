@@ -21,6 +21,7 @@ const usage = "usage: node web/run.mjs [-w | -v] [--seed n] [--profile out] [fil
 let seed = 0, threads = 0, args = [], profile = "", timed = "";  // profile: --profile out (src/profile.cpp); timed: --time f,g  // args: what follows the program's file (args()); --seed n: which interleaving of a program's isolates; --threads n: the pool's size (fut-mt.wasm)
 for (let i = testing || api || map ? 1 : 0; i < argv.length && !explain; i++) {
   const a = argv[i];
+  if (!testing && !api && !map && file) { args = argv.slice(i + (a == "--")); break; }  // args(): all that follows the program's file, flags too (a "--" first dropped)
   if (map && a == "--pub") pub = true;
   else if (map && a == "--json") json = true;
   else if (map && a == "--effects") effects = true;
@@ -40,9 +41,7 @@ for (let i = testing || api || map ? 1 : 0; i < argv.length && !explain; i++) {
   }
   else if (a == "-w" && !testing) watch = verbose = true;
   else if (a == "-v") verbose = true;
-  else if (a == "--" && !testing && file) { args = argv.slice(i + 1); break; }
   else if (a[0] == "-") process.stderr.write(usage), process.exit(2);
-  else if (!testing && !api && file) { args = argv.slice(i); break; }
   else { file = resolve(a); if (testing) testFiles.push(file); }
 }
 if (profile && process.env.FUT_SPLIT) process.stderr.write("--profile: the program's own instance must compile it (no FUT_SPLIT)\n"), process.exit(2);

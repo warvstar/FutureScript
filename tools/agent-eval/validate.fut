@@ -1,6 +1,6 @@
 // Check that agent-eval tasks are sound: see AUTHORING.md.
 //
-//   fut tools/agent-eval/validate.fut ../fut-old . [TASK ...]   (OLD NEW: fut checkouts with build/fut built)
+//   fut tools/agent-eval/validate.fut --old ../fut-old --new . [TASK ...]   (fut checkouts with build/fut built)
 //
 // For each compiler: the starting tree (the project with its planted bug) fails the hidden tests, and its own tests pass
 // unless the bug is meant to be caught by them or by the compiler; the solved tree (ref.patch) passes them; and where
@@ -183,17 +183,13 @@ fn main() {
     } else if a[i] == "--new" {
       new = a[i + 1]
       i += 1
-    } else if (old == nil) {
-      old = a[i]
-    } else if (new == nil) {
-      new = a[i]
     } else {
       pats.push(a[i])
     }
     i += 1
   }
   if old == nil || new == nil {
-    printErr("usage: fut tools/agent-eval/validate.fut OLD NEW [TASK ...] (fut checkouts, each with build/fut)")
+    printErr("usage: fut tools/agent-eval/validate.fut --old ../fut-old --new . [TASK ...] (fut checkouts, each with build/fut)")
     exit(2)
   }
   var compilers = [["old", compiler(old)], ["new", compiler(new)]]

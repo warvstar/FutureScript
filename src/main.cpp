@@ -1037,6 +1037,10 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string_view(argv[1]) == "lsp") return argc == 2 ? lspCommand() : (fputs(usage, stderr), 2);
   for (int i = 1 + (testMode || apiMode || mapMode); i < argc; i++) {
     std::string a = argv[i];
+    if (!testMode && !apiMode && !mapMode && !path.empty()) {  // args(): all that follows the program's file, flags too (a "--" first dropped)
+      programArgs.assign(argv + i + (a == "--"), argv + argc);
+      break;
+    }
     if (mapMode) {
       if (a == "--pub") mapPub = true;
       else if (a == "--json") mapJson = true;
@@ -1109,9 +1113,7 @@ int main(int argc, char** argv) {
     else if (a == "-w" && !testMode) watch = verbose = true;
     else if (a == "-v") verbose = true;
     else if (a == "--asm") asmMode = true;
-    else if (a == "--" && !testMode && !path.empty()) { programArgs.assign(argv + i + 1, argv + argc); break; }
     else if (a[0] == '-') return fputs(usage, stderr), 2;
-    else if (!testMode && !apiMode && !mapMode && !path.empty()) { programArgs.assign(argv + i, argv + argc); break; }  // args()
     else {
       path = a;
       if (testMode) testFiles.push_back(path);

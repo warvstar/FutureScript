@@ -92,7 +92,7 @@ explainCode(code) -> {code, rule, fix} | nil   an error or warning code's rule a
 env(name) -> str | nil   environment() -> {NAME: value} all of them ({} in wasm)
 futPath() -> str | nil   the fut binary running this program (nil in wasm): exec([futPath(), "perf", f]) runs fut again
 programPath() -> str   the file fut was given (fut test: the test file), absolute: files beside it
-args() -> [str]   listDir(path) -> [str] | nil   the command line after the file (fut f.fut a b: ["a", "b"]; after --, flags too); a directory's entries, sorted
+args() -> [str]   listDir(path) -> [str] | nil   the command line after the file (fut f.fut a --b: ["a", "--b"]; fut's own flags go before the file; a "--" right after it is dropped); a directory's entries, sorted
 readFile(path) -> str | nil    writeFile(path, text)   appendFile(path, text)   (both make parent dirs; text: a str or a u8s)
 fileInfo(path) -> {kind: "file" | "dir" | "other", size, modified} | nil   (links followed; modified: s since 1970)
 makeDir(path)   (and its parents)   removeFile(path) -> bool   (a file or an empty dir; false: nothing there)

@@ -5,7 +5,7 @@ run against two builds of fut, an old and a new one, and the runs are graded wit
 
 ```
 python3 build.py                               # in each checkout being compared
-build/fut tools/agent-eval/validate.fut ../fut-old .
+build/fut tools/agent-eval/validate.fut --old ../fut-old --new .
 python3 tools/agent-eval/run.py --old ../fut-old --new . --models sonnet,haiku --reps 3 'AF*'
 build/fut tools/agent-eval/report.fut build/agent-eval
 ```

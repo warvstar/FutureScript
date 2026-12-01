@@ -52,7 +52,7 @@ test "fut test: tests first are pending, then pass; a filter; a compile error; t
   c.removeTree(d)
 }
 
-test "args() is the command line after the program's file (after --, flags too); listDir a directory's entries, sorted" {
+test "args() is the command line after the program's file, flags too (a -- right after it dropped); listDir a directory's entries, sorted" {
   var d = c.scratch("args")
   writeFile(d + "/dir/sub/x", "")
   writeFile(d + "/dir/b.txt", "")
@@ -62,5 +62,7 @@ test "args() is the command line after the program's file (after --, flags too);
   var a = c.fut([], f, ["x", "--y", "z w"])
   expect a.code == 0 && a.out == "[\"x\", \"--y\", \"z w\"]\n[\"a.fut\", \"b.txt\", \"sub\"]\nnil\n"
   expect c.startsWith(c.fut([], f, ["--", "-v"]).out, "[\"-v\"]\n") && c.startsWith(c.fut([], f).out, "[]\n")
+  expect c.startsWith(c.fut([], f, ["--old", "-v", "--", "-w"]).out, "[\"--old\", \"-v\", \"--\", \"-w\"]\n")
+  expect c.startsWith(c.fut([], f, ["--", "--", "x"]).out, "[\"--\", \"x\"]\n")
   c.removeTree(d)
 }
