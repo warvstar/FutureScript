@@ -257,6 +257,13 @@ def test(exe, only=()):
         last = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "no output"
         return f"{where}/{t.name} ({last})", r.returncode == 0, (r.stdout + r.stderr).strip().replace("\n", "\n  ")
 
+    def web(t):  # tests/web: native fut test drives Node's tools (web/site.mjs, web/worker.mjs, tools/wasm-reloc) on build/fut.wasm
+        if not OUT.exists():
+            return f"web/{t.name} (skipped: python3 build.py builds the fut that runs it)", True, ""
+        r = run_job([str(OUT), "test", "--timeout", "300", str(t)], timeout=600)
+        last = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "no output"
+        return f"web/{t.name} ({last})", r.returncode == 0, (r.stdout + r.stderr).strip().replace("\n", "\n  ")
+
     def check(name, fn, exe=exe):
         ok, detail = fn(exe)
         return name, ok, detail
@@ -279,6 +286,7 @@ def test(exe, only=()):
             + [("examples/" + t.name, lambda t=t: spec(t, "examples")) for t in sorted((ROOT / "examples").glob("*.fut"))
                if 'test "' in t.read_text() and not (exe.suffix == ".wasm" and t.name in NATIVE_SPECS)]  # examples with test blocks
             + [("commands/" + t.name, lambda t=t: spec(t, "commands")) for t in sorted((ROOT / "tests" / "commands").glob("*_test.fut"))]  # fut's commands through run(): native and wasm
+            + [("web/" + t.name, lambda t=t: web(t)) for t in sorted((ROOT / "tests" / "web").glob("*_test.fut")) if exe.name == "fut.wasm"]  # the Node tools around fut.wasm
             + [(n, lambda n=n, f=f: check(n, f)) for n, f in RUNNER_TESTS if exe.suffix != ".wasm" or f is not runner_lsp]
             + (isolateJobs(exe, 4) if exe == OUT else [])
             + [("patch: " + t.name, lambda t=t: patched(t)) for t in sorted((ROOT / "tests").glob("*.fut"))
@@ -639,59 +647,6 @@ HOT_TESTS = [("new collection fields on existing instances", hot_collection_noti
              ("isolates: each reloads, all commit or all roll back", hot_isolates)]
 
 
-def tree(d, files):  # write files {relative path: text} under d, afresh
-    shutil.rmtree(d, ignore_errors=True)
-    for name, text in files.items():
-        (d / name).parent.mkdir(parents=True, exist_ok=True)
-        (d / name).write_text(text)
-
-
-def runner_modules(exe):
-    """Foreign modules in a package: on wasm, a JS module (data copied, functions as callbacks, JS objects as
-    handles, Promises suspending the caller, exceptions as fut errors) and a wasm module, called from spawned
-    isolates too (in fut-mt.wasm, on other threads, each with the module loaded itself); a module declared main
-    (fut.pkg), which Node runs where it is called; natively, a C library, and a JS-only module's stub (it compiles; a call raises)."""
-    d = ROOT / "build" / "mods"
-    wasmb = bytes.fromhex("0061736d01000000011203" "60027f7f017f60027c7c017c60017e017e" "030403000102" "071303036164640000036d756c00010364626c0002"
-                          "0a1903" "0700200020016a0b070020002001a20b0700200020007c0b")
-    js = ("export const info = (m) => ({ keys: Object.keys(m), n: m.n * 2, list: [1, [2]], ok: true, none: null });\n"
-          "export const mapWith = (xs, f) => xs.map((x) => f(x));\n"
-          "export const later = (v) => new Promise((r) => setTimeout(() => r(v), 10));\n"
-          "export const boom = () => { throw new Error('kaboom'); };\n"
-          "class Counter { n = 0; inc() { return ++this.n; } }\n"
-          "export const counter = () => new Counter();\nexport const bump = (c) => c.inc();\n")
-    tree(d, {"app/fut.pkg": "name app\njs util ./util.js\njs page ./page.js main\nwasm m ./m.wasm\nc libm libm.dylib\n", "app/util.js": js,
-             "app/page.js": "export const where = () => 'here';\n", "bad/fut.pkg": "name bad\njs x ./x.js page\n", "bad/bad.fut": "print(1)\n"})
-    (d / "app" / "m.wasm").write_bytes(wasmb)
-    run = lambda f: subprocess.run([*runner(exe), str(d / "app" / f)], capture_output=True, text=True, timeout=60)
-    if exe.suffix != ".wasm":
-        (d / "app" / "c.fut").write_text("extern libm fn cbrt(num): num\nprint(cbrt(27))\n")
-        (d / "app" / "j.fut").write_text("extern util fn info(any): any\nprint(\"compiled\")\ninfo(1)\n")  # a stub: raises when called
-        c, j = run("c.fut"), run("j.fut")
-        ok = (c.stdout == "3\n" and j.returncode != 0 and j.stdout == "compiled\n"
-              and "util.info() is JavaScript (package app's util.js), which only the wasm build loads" in j.stderr and "add a C version" in j.stderr)
-        return ok, f"c: {c.stdout!r} {c.stderr!r}\n  js: {j.stderr!r}"
-    (d / "app" / "main.fut").write_text(
-        "extern util fn info(any): any\nextern util fn mapWith(any, fn): any\nextern util fn later(any): any\n"
-        "extern util fn boom(): void\nextern util fn counter(): any\nextern util fn bump(any): num\n"
-        "extern m fn add(int, int): int\nextern m fn dbl(long): long\n"
-        'print(info({"n": 21, "s": "x"}))\nprint(mapWith([1, 2], fn(x) { return x * 10 }))\nprint(later([true, nil]))\n'
-        'try { boom() } catch e { print(e) }\nvar c = counter()\nbump(c)\nprint(bump(c))\nprint(c)\n'
-        "print(add(2, 3))\nprint(dbl(4000000000))\n")
-    (d / "app" / "iso.fut").write_text(
-        "extern util fn info(any): any\nextern util fn mapWith(any, fn): any\nextern util fn later(any): any\n"
-        "extern util fn counter(): any\nextern util fn bump(any): num\nextern page fn where(): str\nextern m fn add(int, int): int\n"
-        "fn work(k) {\n  var c = counter()\n  bump(c)\n"
-        '  return [info({"n": k})["n"], mapWith([k], fn(x) { return x + 1 }), later(k), bump(c), where(), add(k, 1)]\n}\n'
-        "fn main() {\n  var ts = []\n  for k in 0..4 { ts.push(spawn work(k)) }\n  for t in ts { print(t.join()) }\n}\n")
-    r, i, bad = run("main.fut"), run("iso.fut"), subprocess.run([*runner(exe), str(d / "bad" / "bad.fut")], capture_output=True, text=True, timeout=60)
-    want = ['{keys: ["n", "s"], n: 42, list: [1, [2]], ok: true, none: nil}', "[10, 20]", "[true, nil]",
-            "boom(): kaboom", "2", "<js value>", "5", "8000000000"]
-    iwant = [f'[{2 * k}, [{k + 1}], {k}, 2, "here", {k + 1}]' for k in range(4)]
-    ok = r.stdout.splitlines() == want and i.stdout.splitlines() == iwant and "js <name> <file> [main]" in bad.stderr
-    return ok, f"got: {r.stdout!r}\n  stderr: {r.stderr!r}\n  isolates: {i.stdout!r} {i.stderr!r}\n  bad: {bad.stderr!r}"
-
-
 def runner_ts(exe):
     """tools/ts, the TypeScript translator (fut code): its tests, then each tools/ts/tests/run/*.ts translated and run
     prints what Node prints for it (a .out file stands in for Node where the TypeScript isn't erasable). Native only:
@@ -735,67 +690,6 @@ def runner_codes(exe):
     return ok, f"{missing}\n  explain: {e.stdout!r} {e.stderr!r} / {u.returncode}"
 
 
-def runner_worker(exe):
-    """Cloudflare Workers (web/worker.mjs): a serve bundle and libraries boot from a patch, with no sources, and answer
-    requests; test bundles (in shards, with run() children, std imports and std/ui's JavaScript module) boot each file
-    and child from a patch, with no sources, and pass; all under Node with code generation off as in a Worker. A module the patch installs that the bundle lacks fails loudly.
-    With wrangler on PATH, the serve bundle also answers a request in workerd (wrangler dev)."""
-    if exe.suffix != ".wasm" or exe.name == "fut-mt.wasm":
-        return True, "the single-thread wasm build only"
-    d, w = ROOT / "build" / "worker-check", str(ROOT / "web" / "worker.mjs")
-    shutil.rmtree(d, ignore_errors=True)
-    node = lambda *a: subprocess.run(["node", w, *a], capture_output=True, text=True, timeout=120)
-    b = node("build", str(ROOT / "examples" / "worker" / "hello.fut"), str(d / "serve"))
-    if b.returncode:
-        return False, "build: " + b.stderr
-    r1, r2 = node("run", str(d / "serve"), "/"), node("run", str(d / "serve"), "/echo", "--method", "POST", "--body", "hi")
-    if r1.stdout != '200 application/json\n{"hello":"from fut","hits":1}\n' or '"method":"POST"' not in r2.stdout or '"body":"hi"' not in r2.stdout:
-        return False, f"serve: {r1.stdout!r} {r1.stderr!r}\n  {r2.stdout!r} {r2.stderr!r}"
-    specs = [str(ROOT / "tests" / "specs" / f) for f in ("bits.fut", "try.fut", "err_arity.fut", "imports.fut", "isolates.fut", "keep.fut", "syntax2.fut")]
-    t = node("build", "--tests", "--shards", "2", "--root", str(ROOT / "tests"), str(d / "tests"), *specs)
-    m = json.loads((d / "tests" / "manifest.json").read_text()) if not t.returncode else {}
-    r = node("test", str(d / "tests"), "--json")
-    last = json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else {}
-    if t.returncode or len(m.get("shards", [])) != 2 or r.returncode or last.get("failed") or last.get("errors") or last.get("passed", 0) < 44:
-        return False, f"tests: {t.stdout}{t.stderr}\n  {r.stdout[-800:]}{r.stderr[-800:]}"
-    if [f for f in (d / "tests").rglob("*") if f.suffix in (".fut", ".txt")] or not list((d / "tests").glob("shard-*/p/*.bin")):
-        return False, "tests: a shard has sources, or no patches"
-    if not list((d / "tests").glob("shard-*/std/ui/dom.js")):  # keep.fut's std/ui externs: its JavaScript module goes in
-        return False, "tests: no shard has std/ui's dom.js"
-    lib = subprocess.run(["node", "--test", str(ROOT / "tests" / "worker-program.mjs")], capture_output=True, text=True, timeout=120)
-    if lib.returncode:  # libraries (--library, --durable): no sources, booted from a patch
-        return False, "library: " + (lib.stdout + lib.stderr)[-1500:]
-    if [f for f in (d / "serve").rglob("*") if f.suffix in (".fut", ".txt")] or not (d / "serve" / "patch.bin").exists():
-        return False, "serve: the bundle has sources, or no patch"
-    bj = d / "serve" / "bundle.json"  # a patch whose module isn't in the bundle: a clear 500
-    bundle = json.loads(bj.read_text())
-    gone = bundle["modules"].pop()
-    bj.write_text(json.dumps(bundle))
-    bad = node("run", str(d / "serve"), "/")
-    if not bad.stdout.startswith("500") or f"module {gone} is not in the bundle" not in bad.stdout:
-        return False, f"mismatch: {bad.stdout!r} {bad.stderr!r}"
-    if not shutil.which("wrangler"):
-        return True, ""
-    bundle["modules"].append(gone)
-    bj.write_text(json.dumps(bundle))
-    import socket
-    with socket.socket() as so:
-        so.bind(("127.0.0.1", 0))
-        port = so.getsockname()[1]
-    p = subprocess.Popen(["wrangler", "dev", "--port", str(port)], cwd=d / "serve", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        import urllib.request
-        for _ in range(120):
-            try:
-                body = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5).read().decode()
-                return body == '{"hello":"from fut","hits":1}', f"wrangler dev: {body!r}"
-            except OSError:
-                time.sleep(0.5)
-        return False, "wrangler dev did not answer"
-    finally:
-        p.terminate()
-
-
 def runner_fmath(exe):
     """std/math's functions (src/fmath.cpp) against the platform's libm: within 1 ulp over random arguments in every
     range, exact where exact is representable (tools/fmathcheck.cpp)."""
@@ -810,90 +704,6 @@ def runner_fmath(exe):
     return r.returncode == 0, r.stdout
 
 
-def runner_site(exe):
-    """web/site.mjs: a page's program as a static site, its first view prerendered. The site's own files (files.json, its JavaScript modules, fut.js
-    and fut.wasm) run it, here under Node with std/ui's document of its own; a program that doesn't compile fails the
-    build."""
-    if exe.suffix != ".wasm" or exe.name == "fut-mt.wasm":
-        return True, "the single-thread wasm build only"
-    d = ROOT / "build" / "site-check"
-    shutil.rmtree(d, ignore_errors=True)
-    b = subprocess.run(["node", str(ROOT / "web" / "site.mjs"), "--title", "Tasks <&>", str(ROOT / "examples" / "views.fut"), str(d / "ok")],
-                       capture_output=True, text=True, timeout=120)
-    if b.returncode:
-        return False, "build: " + b.stderr
-    files = json.loads((d / "ok" / "files.json").read_text())
-    html = (d / "ok" / "index.html").read_text()
-    if "/app/views.fut" not in files or "/std/ui/ui.fut" not in files or not (d / "ok" / "std" / "ui" / "dom.js").exists():
-        return False, f"files: {sorted(files)}"
-    if "<title>Tasks &lt;&amp;&gt;</title>" not in html or '"/app/views.fut"' not in html or "<style data-prerendered>" not in html \
-            or '<div id="ui"><div class="column page"><div class="text title">' not in html:
-        return False, "index.html: " + html[:400]
-    run = """
-import { readFileSync } from "node:fs";
-import { createFut } from "%s/fut.js";
-const at = (p) => new URL("%s/" + p, "file://");
-const files = JSON.parse(readFileSync(at("files.json"), "utf8")), enc = new TextEncoder(), err = [];
-const fut = await createFut({ wasm: readFileSync(at("fut.wasm")), std: "/std", verbose: false,
-  read: (p) => (files[p] == null ? null : enc.encode(files[p])), importModule: (p) => import(at(p.slice(1)).href),
-  write: (fd, b) => err.push(Buffer.from(b).toString()) });
-const st = await fut.run("/app/views.fut", false);
-const dom = await import(at("std/ui/dom.js").href);
-console.log(st, dom.html(dom.query("body")).length, err.join(""));
-""" % (d / "ok", d / "ok")
-    r = subprocess.run(["node", "--input-type=module", "-e", run], capture_output=True, text=True, timeout=120)
-    if r.returncode or not r.stdout.startswith("0 ") or int(r.stdout.split()[1]) < 500:
-        return False, f"run: {r.stdout!r} {r.stderr[-1500:]!r}"
-    (d / "bad.fut").write_text('import "std/ui"\nvar x = \n')
-    bad = subprocess.run(["node", str(ROOT / "web" / "site.mjs"), str(d / "bad.fut"), str(d / "bad")], capture_output=True, text=True, timeout=120)
-    if bad.returncode != 2 or "did not compile" not in bad.stderr:
-        return False, f"a broken program: {bad.returncode} {bad.stderr!r}"
-    return True, ""
-
-
-def runner_reloc(exe):
-    """Reloads compiled by a server (tools/wasm-reloc): a client that has no sources applies the server's patches and
-    ends up as a client that compiled them, in state and output; and the server's code and state are the compiling
-    client's, whatever its program did meanwhile."""
-    if exe.name != "fut.wasm":
-        return True, "fut.wasm only"
-    cases = sorted((ROOT / "tools" / "wasm-reloc" / "cases").glob("step*.fut"))
-    # and a last step with more new bodies than a 4096-byte block of cells holds, made after the client has run
-    big = ROOT / "build" / "reloc-many.fut"
-    big.write_text(cases[-1].read_text() + "".join(f"fn many{i}(x) {{ return x * {i} }}\n" for i in range(4300)))
-    tool = str(ROOT / "tools" / "wasm-reloc" / "reloc.mjs")
-    r = subprocess.run(["node", tool, *map(str, cases), str(big)], capture_output=True, text=True, timeout=300)
-    if r.returncode:
-        return False, (r.stdout + r.stderr).strip()
-    for ex in ("hello-ui", "views"):  # real programs (std's ui, its DOM externs): load, add a function, take it out
-        src = (ROOT / "examples" / f"{ex}.fut").read_text()
-        edited = ROOT / "build" / f"reloc-{ex}.fut"
-        edited.write_text(src + "\nfn relocExtra(x) { return x * 7 }\nvar relocV = print(\"extra {relocExtra(6)}\")\n")
-        r = subprocess.run(["node", tool, str(ROOT / "examples" / f"{ex}.fut"), str(edited), str(ROOT / "examples" / f"{ex}.fut")], capture_output=True, text=True, timeout=300)
-        if r.returncode:
-            return False, f"{ex}: " + (r.stdout + r.stderr).strip()
-    # what a run alone does, a server doesn't: a first run that fails isn't undone, and a missing method's call (caught)
-    # interns no symbol, so the next compile numbers its names as the client's runtime does (src/rt.cpp, rtInit)
-    runs = [ROOT / "build" / f"reloc-run{i}.fut" for i in range(3)]
-    runs[0].write_text('var z = nil\nprint("first")\nz.foo()\n')
-    runs[1].write_text('var z = nil\ntry { z.foo() } catch e { print("caught") }\n')
-    runs[2].write_text(runs[1].read_text() + 'fn brandNew(q) { return q + 1 }\nprint(brandNew(41))\n')
-    r = subprocess.run(["node", tool, "--loose", *map(str, runs)], capture_output=True, text=True, timeout=300)
-    if r.returncode:
-        return False, "runs: " + (r.stdout + r.stderr).strip()
-    # the live relay streaming patches: a publisher's chain, a page following it, one that joins late, a new chain
-    r = subprocess.run(["node", str(ROOT / "tools" / "wasm-reloc" / "relay-check.mjs")], capture_output=True, text=True, timeout=300)
-    if r.returncode:
-        return False, "relay: " + (r.stdout + r.stderr).strip()
-    # web/site.mjs --patches: a site without sources shows what the one with them shows
-    r = subprocess.run(["node", str(ROOT / "tools" / "wasm-reloc" / "site-check.mjs"), str(ROOT / "examples" / "hello-ui.fut")], capture_output=True, text=True, timeout=300)
-    if r.returncode:
-        return False, "site --patches: " + (r.stdout + r.stderr).strip()
-    # web/patch-serve.mjs: a client with no sources, its edits, a rollback and a compile error, over HTTP
-    r = subprocess.run(["node", str(ROOT / "tools" / "wasm-reloc" / "serve-test.mjs")], capture_output=True, text=True, timeout=120)
-    return r.returncode == 0, "patch-serve: " + (r.stdout + r.stderr).strip()
-
-
 def runner_lsp(exe):
     r = subprocess.run([sys.executable, str(ROOT / "tests" / "lsp_test.py"), str(exe)],
                        capture_output=True, text=True, timeout=60)
@@ -901,13 +711,9 @@ def runner_lsp(exe):
 
 
 RUNNER_TESTS = [("std/math: within 1 ulp of libm, exact cases exact", runner_fmath),
-                ("wasm reloads: a client without sources applies a server's patches", runner_reloc),
                 ("fut lsp: diagnostics, navigation, rename and editor features over stdio", runner_lsp),
-                ("foreign modules: js, wasm, c", runner_modules),
                 ("tools/ts: the TypeScript translator's tests, and its output against Node's", runner_ts),
-                ("error codes: registered, used, raised, explained", runner_codes),
-                ("web/site.mjs: a page as a static site that runs from its own files", runner_site),
-                ("Cloudflare Workers: serve, libraries and test shards from patches", runner_worker)]
+                ("error codes: registered, used, raised, explained", runner_codes)]
 
 
 def fuzz(exe, n=300, seed=None):

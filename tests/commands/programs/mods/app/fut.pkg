@@ -1,0 +1,5 @@
+name app
+js util ./util.js
+js page ./page.js main
+wasm m ./m.wasm
+c libm libm.dylib
