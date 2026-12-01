@@ -90,6 +90,7 @@ enum Op : uint8_t {
   VECLANE,    // number k of f32s a (a C_VEC branch dominating it checked a), as a double
   F32R,       // number a rounded to the nearest f32 (as storing it in an f32s does)
   VECMAKE,    // an f32s of args (numbers, each an f32 already): k of them; pure, made only if something uses it
+  VECSET,     // number k of f32s a (a C_VEC branch dominating it checked a, and C_NOTXN) = number b, rounded to an f32
   JMP,     // succ[0]
   BRANCH,  // sub: Cond; true: succ[0], false: succ[1]
   RET,     // a

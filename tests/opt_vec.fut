@@ -26,7 +26,7 @@ for i in 0..3000 { r = third(vec2f(1, i)) }
 print(r)  // expect: 0.3333333432674408
 
 // a vector that went somewhere may have changed: its fields are read again
-fn bump(v) { v[0] = v[0] + 100 }
+fn bump(v) { v.x = v.x + 100 }
 fn escapes(a) {
   var s = a * 2
   bump(s)

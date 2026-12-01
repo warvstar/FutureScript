@@ -663,6 +663,9 @@ struct LowerWasm : Passes {
         if (!live) return;
         push(i.a, I32), mem(I32_LOAD, 2, BUF_P), mem(F32_LOAD, 2, u32(4 * i.k)), op(F64_PROMOTE_F32);
         return def(v);
+      case ir::VECSET:  // (a's checks, C_VEC and C_NOTXN, dominate)
+        push(i.a, I32), mem(I32_LOAD, 2, BUF_P), push(i.b, F64), op(F32_DEMOTE_F64), mem(F32_STORE, 2, u32(4 * i.k));
+        return;
       case ir::F32R: if (!live) return; push(i.a, F64), op(F32_DEMOTE_F64), op(F64_PROMOTE_F32); return def(v);
       case ir::VECMAKE:  // vec2f..vec4f of the numbers (n_vec2..: they're f32s already)
         if (!live) return;

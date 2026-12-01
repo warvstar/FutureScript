@@ -468,7 +468,9 @@ A guard that fails rebuilds tier 1's state at that operation and continues in ti
   carried round) and reads the numbers of those that go nowhere that could change them, and `Passes::sinkVecs` makes
   one used only on cold ways (a failure carrying it into pass 2) there. A field read `v.x` whose tier-1 slow path
   only ever saw vectors (`fieldSaw`: maps leave the cache empty too) is checked to be an f32s that has it (`C_VEC`
-  flags 1) and read straight. Learning a vector at a tick
+  flags 1) and read straight; a store `v.x = e` whose slow path only saw vectors is checked the same, and not in a
+  transaction (`C_NOTXN`), and stores e straight, rounded to an f32 (`VECSET`): 67 to 12 ms for 4M stores, half
+  `v[1] = e`'s (`tests/vec_store.fut`). Learning a vector at a tick
   doesn't count against the 4 recompiles (up to 16 more); if its checks fail 4 times again with the same shapes, the
   tick goes generic (`Tier::vecBad`). A class's `a*x + b*y + o` test on vec4f fields: 595 to 19 ms for 2M calls, no
   f32s made; rpghero's `Frustum.intersectsBox`: 804 to 33 ns a call (`tests/opt_vec.fut`). On wasm, which has no

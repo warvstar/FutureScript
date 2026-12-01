@@ -545,7 +545,7 @@ struct Passes {
           if (f.fwd[v] >= 0) continue;
           Ins& i = f.ins[v];
           if (i.op == ir::BRANCH && i.sub == ir::C_POLL) { polls.push_back((int)b); continue; }
-          if (!(pure(i) || i.op == ir::SETSLOT || i.op == ir::SETELEM || i.op == ir::REENTER || (i.op == ir::BRANCH && i.sub == ir::C_ENTRY))) { ok = false; break; }
+          if (!(pure(i) || i.op == ir::SETSLOT || i.op == ir::SETELEM || i.op == ir::VECSET || i.op == ir::REENTER || (i.op == ir::BRANCH && i.sub == ir::C_ENTRY))) { ok = false; break; }
         }
       }
       if (!ok || polls.empty()) continue;
@@ -951,7 +951,7 @@ struct Passes {
           Ins& i = f.ins[v];
           if (i.op == ir::LISTPUSH) { ok = ok && push < 0, push = v; continue; }
           // (REENTER: wasm's way into OSR code goes on here untouched, or leaves the frame)
-          bool fine = pure(i) || i.op == ir::SETELEM || i.op == ir::SETSLOT || i.op == ir::GSTORE || i.op == ir::JMP || i.op == ir::REENTER ||
+          bool fine = pure(i) || i.op == ir::SETELEM || i.op == ir::SETSLOT || i.op == ir::VECSET || i.op == ir::GSTORE || i.op == ir::JMP || i.op == ir::REENTER ||
                       (i.op == ir::BRANCH && (i.sub != ir::C_CMP || i.flags == 3));
           if (!fine) { ok = false; break; }
         }
@@ -1155,7 +1155,7 @@ struct Passes {
         case ir::UNDEF: case ir::CONST: case ir::PARAM: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::NOT:
         case ir::ADDI: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::GLOAD: case ir::GSTORE: case ir::NUMOF: case ir::VMLOAD:
         case ir::SLOTS: case ir::GETSLOT: case ir::SETSLOT: case ir::LISTBASE: case ir::LISTLEN: case ir::LISTEND: case ir::ELEM:
-        case ir::SETELEM: case ir::TSTORE: case ir::TLOAD: case ir::F32R: case ir::VECLANE: case ir::VECMAKE: case ir::JMP: case ir::RET: return false;
+        case ir::SETELEM: case ir::TSTORE: case ir::TLOAD: case ir::F32R: case ir::VECLANE: case ir::VECMAKE: case ir::VECSET: case ir::JMP: case ir::RET: return false;
         case ir::BIN: return i.flags != 3;
         case ir::BRANCH: return i.sub == ir::C_CMP && i.flags != 3;
         default: return true;

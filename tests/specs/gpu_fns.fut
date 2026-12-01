@@ -166,7 +166,7 @@ test "structs, matrices and v.x = e: the same on the CPU as in WGSL" {
   expect w.wgsl.has("var l_m: mat3x3f = (gpu_fns_turn(l_a) * gpu_fns_turn(0.0));")
   expect w.wgsl.has("return Box((l_m * l_p), l_size, l_b.lit);")
   expect wgsl(turn).wgsl.has("var l_c: f32 = cos(l_a);\n  var l_s: f32 = sin(l_a);")
-  expect err(fn() { var v = vec2f(1, 2)  v.x = 3 }).has("cannot set field 'x' on f32s")  // only in a gpu fn
+  var v = vec2f(1, 2)  var u = v  v.x = 3  expect u.x == 3  // (outside a gpu fn: in place, as v[0] = 3)
 }
 
 test "structs and matrices: what doesn't mean the same on both is a compile error" {

@@ -125,7 +125,7 @@ f64s(n | list | buf)  f32s  u32s  i32s  u8s   packed numbers (64/32-bit float, 3
                          u8s(s): a str's bytes; b.text(): a str of b's bytes, as they are (no UTF-8 decoding)
                          An extern's ptr param gets the bytes; sending one moves it (the sender's handle dies)
 vec2f(x, y)  vec3f  vec4f   an f32s of 2/3/4, also types; vec3f(0) every component; vec4f(v.xyz, 1) joins numbers and
-                         vectors; unpack4x8unorm(u32) -> vec4f of its bytes / 255; f32Bits(x) -> u32 (x as an f32, its bits) f32FromBits(u) countOneBits(u) countLeadingZeros(u) (32 for 0), WGSL's; v.x .y .z .w (.r .g .b .a), swizzles v.xy v.zyx -> new;
+                         vectors; unpack4x8unorm(u32) -> vec4f of its bytes / 255; f32Bits(x) -> u32 (x as an f32, its bits) f32FromBits(u) countOneBits(u) countLeadingZeros(u) (32 for 0), WGSL's; v.x .y .z .w (.r .g .b .a), swizzles v.xy v.zyx -> new; `v.x = e` `v.y += e` `v.zx = w` (w an f32s of as many; each component once) set it in place, as `v[i] = e` does (a gpu fn's: a new vector);
                          + - * / % on f32s elementwise (with same-length f32s or a number) -> new; v.length() v.dot(w)
                          v.distance(w) v.normalize() v.cross(w)
 ```

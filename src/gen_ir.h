@@ -458,6 +458,19 @@ struct Gen : CState {
     for (int i : at) l.push_back(add({.op = ir::VECLANE, .ty = ir::NUM, .a = o, .k = i}));
     return wr(0, l.size() == 1 ? l[0] : vecMake(l)), true;
   }
+  // v.x = e where tier 1's store only ever saw vectors (fieldSaw): checked to be an f32s that has it (a failure
+  // resumes pass 2 here), and stored straight, rounded to an f32
+  bool vecWrite(int64_t sym) {
+    std::vector<int> at = swizzle(sym, 4);
+    if (at.size() != 1) return false;  // (v.xy = w: the generic store)
+    int o = rd(0), v = rd(2);
+    fn.line = line();
+    guard({.sub = ir::C_VEC, .flags = 1, .a = o, .k = at[0] + 1});
+    targets[seq - 1].push_back(fn.branch({.sub = ir::C_NOTXN})), specStores = true;
+    v = guardNum(v);
+    add({.op = ir::VECSET, .a = o, .b = v, .k = at[0]});
+    return specStoreAt = seq, wr(0, v), true;
+  }
   static std::vector<int> swizzle(int64_t sym, int w) {  // the numbers v.x, v.zy names, of an f32s of w (none: not one)
     const std::string& nm = symName((int)sym);
     std::vector<int> at;
@@ -764,7 +777,7 @@ struct Gen : CState {
     tick();
     std::vector<IC> cs = fieldCache(sym, set);
     if (!set && pass == 1 && vecField(sym)) return;
-    if (!set && fieldNever && vecRead(sym)) return;
+    if (fieldNever && (set ? vecWrite(sym) : vecRead(sym))) return;
     if (!cs.empty()) {
       auto fail = [&](ir::Ins b) { targets[seq - 1].push_back(fn.branch(b)); };
       int o = rd(0);

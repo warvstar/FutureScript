@@ -672,6 +672,7 @@ void isolateMark(void (*mark)(V)) {
 }
 static V rt_geti(V a, V i);
 static V rt_seti(V a, V i, V v);
+static V vecSetField(V o, uint64_t s, V v);
 void* boundCode;
 // o.m as a value: a closure over [o, m] whose function takes what m does (less self) and runs boundCode, which calls
 // m's code with o as self. A new one each time (m's parameters may change on a reload).
@@ -729,7 +730,9 @@ void reshape(Class* c) {
 static V rt_setf(V o, uint64_t s, V v, IC* ic) {
   bool outside = s & SETF_OUTSIDE;
   s &= ~SETF_OUTSIDE;
+  if (ic) noteSaw(ic, o);
   if (is(o, K::Map)) return rt_seti(o, mapKey(s), v);
+  if (isF32s(o)) return vecSetField(o, s, v);
   if (!is(o, K::Inst)) ERR("@no-field cannot set field '%s' on %s", symName(s).c_str(), typeName(o));
   Inst* in = as<Inst>(o);
   touch(in);  // in a transaction: saved before its first change (the cache isn't filled, so every store comes here)
@@ -1352,6 +1355,26 @@ static V vecField(V o, uint64_t s) {
   double d[4];
   for (int i = 0; i < k; i++) d[i] = ((float*)b->p)[at[i]];
   return vecOf(d, (size_t)k);
+}
+// v.x = e, v.zy = w: an f32s's components set in place, as v[i] = e sets one (each rounded to an f32). (A gpu fn's
+// v.x = e makes a copy instead: vec@set.)
+static V vecSetField(V o, uint64_t s, V v) {
+  int at[4], k = swizzle((int)s, at);
+  Buf* b = bufLive(o);
+  if (k < 0) ERR("@no-field cannot set field '%s' on %s", symName(s).c_str(), typeName(o));
+  for (int i = 0; i < k; i++) {
+    if ((size_t)at[i] >= b->n) ERR("@no-field .%s of an f32s of %zu: it has no %c to set", symName(s).c_str(), b->n, symName(s)[i]);
+    for (int j = 0; j < i; j++)
+      if (at[j] == at[i]) ERR("@no-field .%s names %c twice: a store sets each component once", symName(s).c_str(), symName(s)[i]);
+  }
+  if (k == 1) return rt_seti(o, box((double)at[0]), v);
+  if (!isF32s(v) || as<Buf>(v)->n != (size_t)k)
+    ERR("@type .%s = expects an f32s of %d (vec%df), got %s", symName(s).c_str(), k, k, isF32s(v) ? ("an f32s of " + std::to_string(as<Buf>(v)->n)).c_str() : typeName(v));
+  float t[4];
+  memcpy(t, bufLive(v)->p, (size_t)k * sizeof(float));  // (first: v may be o, as in v.xy = v.yx)
+  touch(obj(o));
+  for (int i = 0; i < k; i++) ((float*)b->p)[at[i]] = t[i];
+  return v;
 }
 static Buf* vecArg(V v, const char* f, size_t n = 0) {
   if (!isF32s(v)) ERR("@argument %s() expects an f32s, got %s", f, typeName(v));
