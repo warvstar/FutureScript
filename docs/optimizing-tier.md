@@ -477,6 +477,21 @@ A guard that fails rebuilds tier 1's state at that operation and continues in ti
   deopt feedback, the shapes come from tier 1 (below), and a failed `C_VEC` goes on in pass 2: a vec3f step and
   length in a loop, 387 to 150 ms for 2M calls.
 
+- **Instances that go nowhere.** A construction `C(args)` whose cache in tier 1 saw class C (it is filled only for a
+  class with no collection fields to make, and an init that takes the arguments as given: `ctorSites`) is inlined
+  (`inlineConstruct`): a check of the class by its id (`C_CLASS`: a class object belongs to its isolate, its id to
+  them all), a new instance with every slot `ABSENT` (`NEWINST`, `rt_newinst`), then init's body with self = it, the
+  instance the result. Pass 2 does the same behind a test of the class, else constructs; the instance is carried
+  across init in a variable of its own (`NEWV`), as a failure in init resumes pass 2 in its copy. A field read of it
+  whose cache never held a class (a field only its default) reads its class's slot. `Passes::scalarize` then takes
+  apart a `NEWINST` that goes nowhere: on the ways that run, all that uses it reads or sets its slots or checks its
+  header (the one it was made with). Each slot becomes values, the last set before a read or `ABSENT` (a phi where
+  ways meet, as SSA construction makes them), its header checks go, and a copy is made only on cold ways that take
+  it (a failure carrying it into pass 2), with its slots as they are there (`sinkVecs`' way). One that goes
+  somewhere (returned, kept, passed, compared, a phi on the ways that run) is made as before, without the generic
+  construction. `P(a, b).dot(P(b, a))` with a default field read: 47 to 12 ms for 2M calls, no allocation
+  (`tests/opt_escape.fut`, `tests/specs/escape.fut`: `expect allocs` of a hot function).
+
 - **Tier 1's feedback, before any deopt.** Tier 1's slow path for `+ - * /` and `< <= > >=` (natively and on
   wasm; not in patches, which have no tier 2) passes rt_binop an inline cache for its site, whose `icSaw` byte notes
   its operands' shapes as `Tier::shapes` keeps them (`arithSite`, `Fun::arithSites` in parse order; `gen_ir.h

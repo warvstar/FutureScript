@@ -652,6 +652,12 @@ struct Lower : Passes {
         E(andaddr(9, a)), E(ldr(9, 9, offsetof(Buf, p))), E(ldrsi(d, 9, 4 * (u32)i.k)), E(fcvtds(d, d)), putD(v, d);
         return;
       }
+      case ir::NEWINST: {  // rt_newinst, the helper saving what's live (unused: none made)
+        if (dead) return;
+        auto live = saveLive();
+        args({i.a}), call(H_NEWINST), restoreLive(live);
+        return putX(v, 0);
+      }
       case ir::VECSET: {  // (a's checks, C_VEC and C_NOTXN, dominate)
         u32 a = getX(i.a, 9), d = getD(i.b, 16);
         E(andaddr(9, a)), E(ldr(9, 9, offsetof(Buf, p))), E(fcvtsd(17, d)), E(strsi(17, 9, 4 * (u32)i.k));
@@ -1160,6 +1166,13 @@ struct Lower : Passes {
         E(i.flags & 1 ? ldrh(10, 9) : ldrb(10, 9)), E(cmpwi(10, (u32)i.k)), cc = EQ;
         break;
       }
+      case ir::C_CLASS: {  // an object, a class, of id k
+        u32 a = getX(i.a, 12);
+        E(mvn(9, a)), E(tstptr(9)), branchTo(bcond(NE), fl), E(andaddr(9, a));
+        E(ldrb(10, 9)), E(cmpwi(10, (u32)K::Class)), branchTo(bcond(NE), fl);
+        E(ldrw(10, 9, offsetof(Class, id))), imm(11, (uint64_t)i.k), E(cmpw(10, 11)), cc = EQ;
+        break;
+      }
       case ir::C_VEC: {  // an object, a buffer, of f32s (et 'f'), not gone, of k
         u32 a = getX(i.a, 12);
         E(mvn(9, a)), E(tstptr(9)), branchTo(bcond(NE), fl), E(andaddr(9, a));
@@ -1302,7 +1315,7 @@ struct Lower : Passes {
 
   void dump() {
     static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "bin", "neg", "not", "addi", "iadd", "intof", "fofi", "gload", "gstore", "call", "helper", "poll",
-                                  "field", "index", "callw", "construct", "listpush", "listend", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "trybegin", "tryend", "tstore", "tload", "caught", "fuel", "capload", "capstore", "effin", "inventer", "invleave", "reenter", "veclane", "f32r", "vecmake", "vecset", "jmp", "branch", "ret"};
+                                  "field", "index", "callw", "construct", "listpush", "listend", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "trybegin", "tryend", "tstore", "tload", "caught", "fuel", "capload", "capstore", "effin", "inventer", "invleave", "reenter", "veclane", "f32r", "vecmake", "newinst", "vecset", "jmp", "branch", "ret"};
     for (int b : order) {
       fprintf(stderr, "b%d [%d..%d] preds", b, bstart[b], bend[b]);
       for (int p : f.blocks[b].preds) fprintf(stderr, " b%d", p);

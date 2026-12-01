@@ -595,6 +595,7 @@ struct Gen : CState {
   void constructCall(int base, int n) {  // window[0] = the class
     Jumps miss;
     u32 lo = icAt(4);
+    F->ctorSites.push_back(lastIC);  // (the optimizing tier's feedback)
     ld(0, base), E(ldr(9, 4, lo)), E(cmp(0, 9)), miss.push_back(E(bcond(NE)));
     E(andaddr(9, 0)), E(addi(17, 9, CLS_IHDR)), E(ldar(17, 17));  // x17: the header, first (see reshape)
     E(ldr(10, 9, CLS_IRUN));                                      // w10: run offset; x10 >> 32: cell size

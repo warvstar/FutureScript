@@ -913,6 +913,20 @@ static void* padded(Fn* f, V* w, int have) {
   return padStub(f->arity);
 #endif
 }
+// A new instance of class c, every slot ABSENT, as rt_prep makes one before its init (the optimizing tier's NEWINST,
+// whose code checked c is a class with no collection fields' initializers: its construction's cache was filled)
+static V rt_newinst(V c) {
+  Class* k = as<Class>(c);
+  if (!__atomic_load_n(&k->ihdr, __ATOMIC_ACQUIRE)) {
+    Locked g(layoutMu);
+    reshape(k);
+  }
+  u32 cap = instCap(k);
+  Inst* in = make<Inst>(cap * 8);
+  in->cls = k, in->cid = k->id, in->nslots = (uint16_t)cap, in->slots = in->inl();
+  for (V* p = in->slots; p < in->slots + cap; p++) __atomic_store_n(p, ABSENT, __ATOMIC_RELAXED);
+  return box(in);
+}
 static void* rt_prep(V* w, uint64_t n, uint64_t sym, V sup, IC* ic) {
   V r = w[0];
   Fn* f = nullptr;
@@ -1759,6 +1773,7 @@ void rtInit() {
   h[H_PRINTARGS] = (void*)rt_printArgs;
   h[H_FILL] = (void*)rt_fill, h[H_STRESS] = (void*)rt_stress;
   h[H_VEC2] = (void*)n_vec2, h[H_VEC3] = (void*)n_vec3, h[H_VEC4] = (void*)n_vec4;  // (the optimizing tier's VECMAKE)
+  h[H_NEWINST] = (void*)rt_newinst;
   memcpy(vm->helpers, h, sizeof h);  // H_FFI and H_HOT: platformInit
   vm->helpers[H_FORMAT] = (void*)rt_format;
   profileInit();

@@ -30,6 +30,7 @@ INTERP_SLOW = {"ui_test.fut", "lists_test.fut", "strings_test.fut", "js_test.fut
 NATIVE_SPECS = {"gpu_test.fut", "gpu_particles.fut", "gpu_shader.fut", "ui_native.fut"}  # specs only the native build runs (std/gpu: Dawn, as a C library; ui_native: std/ui's DOM stubs)
 GPU_SPECS = {"gpu_test.fut", "gpu_particles.fut", "gpu_shader.fut"}  # these need build/libfutgpu.dylib (python3 build.py gpu)
 WASM_SPECS = {"hello_ui.fut", "ui_test.fut", "views.fut", "garden.fut", "dashboard.fut", "templates.fut", "components.fut", "keep.fut", "inspect.fut"}  # std/ui is the DOM's (a JavaScript module): the wasm build only
+OPT_SPECS = {"escape.fut"}  # specs of what the optimizing tier does: not where there is none (split: patches; interpreted)
 
 
 def build(debug=False, wasm=False, tsan=False, threads=False):
@@ -281,12 +282,12 @@ def test(exe, only=()):
             + ([("split: hot reload: " + n, lambda n=n, f=f: check("split: hot reload: " + n, f, split)) for n, f in HOT_TESTS]
                + [("split: " + t.name, lambda t=t: ("split: " + t.name, *program(t, split)[1:])) for t in sorted((ROOT / "tests").glob("*.fut")) if threaded(t)]
                + [("split: specs/" + t.name, lambda t=t: ("split: " + (r := spec(t, "specs", split))[0], *r[1:]))
-                  for t in sorted((ROOT / "tests" / "specs").glob("*.fut")) if t.name not in NATIVE_SPECS and threaded(t)]
+                  for t in sorted((ROOT / "tests" / "specs").glob("*.fut")) if t.name not in NATIVE_SPECS | OPT_SPECS and threaded(t)]
                + [("split: std/" + t.name, lambda t=t: ("split: " + (r := spec(t, "std", split))[0], *r[1:]))
                   for t in sorted((ROOT / "std").glob("*/*_test.fut")) if t.name not in NATIVE_SPECS and threaded(t)]
                if split else [])
             + ([("interpreted: specs/" + t.name, lambda t=t: ("interpreted: " + (r := spec(t, "specs", interp))[0], *r[1:]))
-                for t in sorted((ROOT / "tests" / "specs").glob("*.fut")) if t.name not in NATIVE_SPECS | INTERP_SLOW]
+                for t in sorted((ROOT / "tests" / "specs").glob("*.fut")) if t.name not in NATIVE_SPECS | INTERP_SLOW | OPT_SPECS]
                + [("interpreted: std/" + t.name, lambda t=t: ("interpreted: " + (r := spec(t, "std", interp))[0], *r[1:]))
                   for t in sorted((ROOT / "std").glob("*/*_test.fut")) if t.name not in NATIVE_SPECS | INTERP_SLOW]
                if interp else []))  # the plain native build: wasm runs one isolate (docs/isolates.md,

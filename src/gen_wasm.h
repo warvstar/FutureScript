@@ -566,6 +566,7 @@ struct Gen : CState {
   void ld32(u32 addr, u32 off = 0) { get(addr), mem(I32_LOAD, 2, off); }
   void constructCall(int base, int n) {
     u32 ic = vo(&vm->ics[cache()]);
+    F->ctorSites.push_back(lastIC);  // (the optimizing tier's feedback)
     open(BLOCK), open(BLOCK);  // $done, $miss
     ld(0, base), get(R0), vmb(), mem(I64_LOAD, 3, ic), op(I64_NE), br(BR_IF, F->blocks, UNLIKELY);
     addr(0), set(T2);                                                                     // T2 = the class

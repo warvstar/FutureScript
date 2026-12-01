@@ -90,6 +90,8 @@ enum Op : uint8_t {
   VECLANE,    // number k of f32s a (a C_VEC branch dominating it checked a), as a double
   F32R,       // number a rounded to the nearest f32 (as storing it in an f32s does)
   VECMAKE,    // an f32s of args (numbers, each an f32 already): k of them; pure, made only if something uses it
+  NEWINST,    // a new instance of class a (a C_CLASS branch dominating it checked a), its slots ABSENT; k: its header
+              // as the compile saw it (rt_newinst; Passes::scalarize takes apart one that goes nowhere)
   VECSET,     // number k of f32s a (a C_VEC branch dominating it checked a, and C_NOTXN) = number b, rounded to an f32
   JMP,     // succ[0]
   BRANCH,  // sub: Cond; true: succ[0], false: succ[1]
@@ -117,6 +119,7 @@ enum Cond : uint8_t {
              // batchChecks); the false edge goes to them, one by one
   C_ICMP,    // k: O_EQ..O_GE; a, b raw integers (a loop counter's copy and its bound: Passes::intIndices)
   C_VEC,     // a is a live f32s of k numbers (flags 1: of k or more)
+  C_CLASS,   // a is the class whose id is k
 };
 struct Ins {
   Op op;

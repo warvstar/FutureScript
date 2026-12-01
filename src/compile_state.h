@@ -18,7 +18,7 @@ inline uint64_t fnv(const char* a, const char* b) {
 struct Tier { std::string name, text, file; int line = 0, cls = -1, sym = -1; bool init = false; u32 *stub = nullptr, *body = nullptr, *fast = nullptr; Fn* fn = nullptr; bool failed = false; int samples = 0;
   int hotIc = -1;        // its tier-1 body's call counter (an inline cache's word), or -1
   bool wasHot = false;   // it has been in tier 2: a body compiled again (a reload) starts nearly hot (seedHot)
-             std::vector<FieldSite> fieldSites, callSites; std::vector<int> indexSites; std::vector<ArithSite> arithSites; bool specStores = false;  // specStores: opt code assumes stores' caches (reload retires it)
+             std::vector<FieldSite> fieldSites, callSites; std::vector<int> indexSites, ctorSites; std::vector<ArithSite> arithSites; bool specStores = false;  // specStores: opt code assumes stores' caches (reload retires it)
              // on-stack replacement: tier 1's back-edge safepoints and loops (Fun::pollSites, loopSigs), its frame's
              // callee-saved pairs, and each loop's OSR code (nullptr: it failed to compile)
              std::vector<std::pair<u32, int>> pollSites; std::vector<uint64_t> loopSigs; int pairs = 0, fpairs = 0;

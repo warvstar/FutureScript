@@ -21,11 +21,13 @@ struct Gen : CState {
   // the poll epoch, and a change resumes pass 2 before the call (which makes it). Only a new call needs the check:
   // one under way goes on in the code it began in, as a call does (Passes::quietEpochs keeps the checks some code may
   // have run before). ----
-  struct Inl { std::string name; std::vector<int> args, rets; int tag, off; bool speculate; size_t fieldN, indexN, callN, arithN; int result = 0; };
+  struct Inl { std::string name; std::vector<int> args, rets; int tag, off; bool speculate; size_t fieldN, indexN, callN, arithN, ctorN; int result = 0; };
   std::map<int, std::pair<void*, uint64_t>> inlinedAt;  // pass 1's inlined calls, by the tick before them: the Tier, and
                                                        // for a method, the receiver's header
   using Ways = std::vector<std::pair<void*, std::vector<uint64_t>>>;  // a polymorphic call's: each Tier, its headers
   std::map<int, Ways> inlinedWays;       // pass 1's inlined polymorphic calls, by the tick before them
+  struct CtorAt { void* init; u32 id; uint64_t hdr; Class* cls; };  // init's Tier (none: no init), the class: its id, header
+  std::map<int, CtorAt> ctorAt;          // pass 1's inlined constructions, by the tick before them (inlineConstruct)
   bool noTick = false;                   // (pass 2's call where it inlined: no ticks, as pass 1 had none)
   std::vector<Inl> inls;                 // the inlined calls being compiled, outermost first
   std::vector<InlineSite> inlSites;      // every one this pass, for stack traces (Code::inl)
@@ -44,14 +46,14 @@ struct Gen : CState {
   }
   void inlineBegin(const std::string& nm, const std::string& file, std::vector<int> args) {
     inlSites.push_back({nm, file, line()});
-    inls.push_back({nm, std::move(args), {}, int(inlSites.size()) << INL_SHIFT, fn.varOff, speculate, fieldN, indexN, callN, arithN});
-    fn.varOff = int(inls.size()) * ir::Func::INL_VARS, fieldN = indexN = callN = arithN = 0;
+    inls.push_back({nm, std::move(args), {}, int(inlSites.size()) << INL_SHIFT, fn.varOff, speculate, fieldN, indexN, callN, arithN, ctorN});
+    fn.varOff = int(inls.size()) * ir::Func::INL_VARS, fieldN = indexN = callN = arithN = ctorN = 0;
     if (std::find(inlinedNames.begin(), inlinedNames.end(), nm) == inlinedNames.end()) inlinedNames.push_back(nm);
   }
   void inlineEnd() {  // (finish() joined its returns, the result in x0)
     Inl i = std::move(inls.back());
     inls.pop_back();
-    fn.varOff = i.off, speculate = i.speculate, fieldN = i.fieldN, indexN = i.indexN, callN = i.callN, arithN = i.arithN;
+    fn.varOff = i.off, speculate = i.speculate, fieldN = i.fieldN, indexN = i.indexN, callN = i.callN, arithN = i.arithN, ctorN = i.ctorN;
     wr(0, i.result);
   }
   void afterCall() { tick(); }  // a resume point
@@ -148,13 +150,13 @@ struct Gen : CState {
   void beginFun() {
     if (F->inl) return void(rets.swap(inls.back().rets));  // (its returns join at its end: finish())
     if (pass == 2 && !generic) {  // the generic copy: from a block nothing reaches but its guards
-      generic = true, rets.clear(), window = -1, seq = 0, fieldN = 0, indexN = 0, callN = 0, arithN = 0, tryN = 0, tryOrd.clear(), tryLimits.clear(), fn.tryLimit = 0;
+      generic = true, rets.clear(), window = -1, seq = 0, fieldN = 0, indexN = 0, callN = 0, arithN = 0, ctorN = 0, tryN = 0, tryOrd.clear(), tryLimits.clear(), fn.tryLimit = 0;
       fn.coldBlocks = true, fn.cur = fn.newBlock(true, false);
       return;
     }
     if (building) no("a nested function");
-    fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear(), listSeen.clear(), fieldN = 0, specStores = false, indexN = 0, callN = 0, arithN = 0, pollFails.clear(), entryFails.clear();
-    inls.clear(), inlSites.clear(), inlinedNames.clear(), inlinedAt.clear(), inlinedWays.clear();
+    fn = ir::Func(), building = true, rets.clear(), window = -1, seq = 0, targets.clear(), listSeen.clear(), fieldN = 0, specStores = false, indexN = 0, callN = 0, arithN = 0, ctorN = 0, pollFails.clear(), entryFails.clear();
+    inls.clear(), inlSites.clear(), inlinedNames.clear(), inlinedAt.clear(), inlinedWays.clear(), ctorAt.clear(), newInstClass.clear();
     tryN = 0, tryOrd.clear(), tryLimits.clear(), loopDepth.clear(), reentryJ.clear(), reentryAt.clear(), loopNest = 0;
     if (unspec) speculate = true, unspec = false;
     if (osrLoop >= 0)  // OSR: the entry waits for that loop (loopBegin); the code before it runs in tier 1, not here
@@ -731,7 +733,16 @@ struct Gen : CState {
     wr(0, add(std::move(c))), F->depth = base, F->calls = true;
     afterCall();
   }
+  // A construction's cache in tier 1 (the next of its ctorSites: the same parse), or 0; constructCall counts it
+  size_t ctorN = 0;
+  std::map<int, Class*> newInstClass;  // each NEWINST's class (this compile's: fieldCache)
+  int ctorSite() {
+    if (!ctorFeedback || ctorN >= ctorFeedback->size()) return 0;
+    int ic = (*ctorFeedback)[ctorN];
+    return ic > 0 && ic < MAXIC ? ic : 0;
+  }
   void constructCall(int base, int n) {
+    ctorN++;
     fn.line = line();
     wr(0, add({.op = ir::CONSTRUCT, .ic = cache(), .args = slots(base, n + 1)})), F->depth = base, F->calls = true;
     afterCall();
@@ -746,6 +757,7 @@ struct Gen : CState {
   int specStoreAt = -1;  // the tick after the last store made straight to a slot (no invariants: see invPendingBegin)
   static constexpr int FIELDV = 991;  // the variable a polymorphic read's ways meet in
   static constexpr int DEFV = 988;    // and a slot's value or its default (fieldDefault)
+  static constexpr int NEWV = 987;    // an inlined construction's instance, across its init (newInstance)
   int fieldIc = 0;  // (fieldCache: tier 1's cache at this site)
   bool fieldNever = false;  // (fieldCache: tier 1's read here has only seen vectors, f32s of 2..4: fieldSaw)
   std::vector<IC> fieldCache(int64_t sym, bool set) {
@@ -762,7 +774,14 @@ struct Gen : CState {
       return (uint32_t)c.val < 4096 && !(set && (c.val >> 33 & 1));  // bit 33: invariants to check
     };
     IC c = vm->ics[s.ic];
-    if (!usable(c)) return {};
+    if (!usable(c)) {  // (a read of an instance made here: its class's slot, though the cache never held one)
+      auto it = set ? newInstClass.end() : newInstClass.find(fn.R(fn.read(0)));
+      if (it == newInstClass.end()) return {};
+      uint64_t h = (uint64_t)fn.ins[it->first].k;
+      int slot = it->second->layout.find((int)sym);
+      if (slot < 0 || (uint64_t)slot >= (h >> 16 & 0xffff)) return {};
+      return {IC{h, (uint64_t)slot}};
+    }
     std::vector<IC> cs{c};
     if (::optSwitch("FUT_OPT_NOPOLY")) return cs;
     for (const IC& p : polyIC(s.ic)) {

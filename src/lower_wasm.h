@@ -204,7 +204,7 @@ struct LowerWasm : Passes {
     switch (i.op) {
       case ir::CALL: case ir::CALLW: case ir::CONSTRUCT: case ir::HELPER: case ir::POLL: case ir::FIELD: case ir::INDEX:
       case ir::LISTPUSH: case ir::COLLECT: case ir::NEG: case ir::TYPECHK: case ir::FUEL: case ir::EFFIN: case ir::CAPSTORE:
-      case ir::INVENTER: case ir::REENTER: case ir::VECMAKE: return true;
+      case ir::INVENTER: case ir::REENTER: case ir::VECMAKE: case ir::NEWINST: return true;
       case ir::BIN: return !(i.flags == 3 && i.sub != O_MOD && i.sub < O_BAND);
       case ir::BRANCH: return (i.sub == ir::C_CMP && i.flags != 3) || i.sub == ir::C_POLL;
       default: return false;
@@ -663,6 +663,10 @@ struct LowerWasm : Passes {
         if (!live) return;
         push(i.a, I32), mem(I32_LOAD, 2, BUF_P), mem(F32_LOAD, 2, u32(4 * i.k)), op(F64_PROMOTE_F32);
         return def(v);
+      case ir::NEWINST:  // rt_newinst (unused: none made)
+        if (!live) return;
+        push(i.a, I64), callH(H_NEWINST);
+        return def(v);
       case ir::VECSET:  // (a's checks, C_VEC and C_NOTXN, dominate)
         push(i.a, I32), mem(I32_LOAD, 2, BUF_P), push(i.b, F64), op(F32_DEMOTE_F64), mem(F32_STORE, 2, u32(4 * i.k));
         return;
@@ -873,6 +877,13 @@ struct LowerWasm : Passes {
         addr(R0), mem(I32_LOAD16_U, 1, BUF_ET), i32c('f'), op(I32_EQ), open(IF, I32);
         addr(R0), mem(I32_LOAD, 2, BUF_N), i32c((int32_t)i.k), op(i.flags & 1 ? I32_GE_U : I32_EQ);
         op(ELSE), i32c(0), close();
+        op(ELSE), i32c(0), close();
+        op(ELSE), i32c(0), close();
+        return;
+      case ir::C_CLASS:  // an object, a class, of id k
+        push(i.a, I64), set(R0), isPtr(R0, true), open(IF, I32);
+        addr(R0), mem(I32_LOAD8_U, 0, 0), i32c((int32_t)K::Class), op(I32_EQ), open(IF, I32);
+        addr(R0), mem(I32_LOAD, 2, offsetof(Class, id)), i32c((int32_t)i.k), op(I32_EQ);
         op(ELSE), i32c(0), close();
         op(ELSE), i32c(0), close();
         return;

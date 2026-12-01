@@ -1187,6 +1187,9 @@ struct Compiler : Gen, Namespaces {
     int n = exprList(')', false, tiering ? nullptr : &args, &origins, true);
     if (n < 0) return spreadCall(base, 0), effRecord('c', cls, std::move(origins));
     if (!tiering) callSites.push_back({-1, std::move(args), file, srcStart, cls, at, line});  // checked once every class is known
+#if FUT_OPT_TU
+    if (inlineConstruct(base, n)) return effRecord('c', cls, std::move(origins));
+#endif
     constructCall(base, n);
     effRecord('c', cls, std::move(origins));
   }
@@ -1343,6 +1346,57 @@ struct Compiler : Gen, Namespaces {
     inlineBody(*t, slots(base, n + 1));
     return true;
   }
+  // C(args) where tier 1's cache saw class C (filled only for a class with no collection fields to make, and an init
+  // that takes them all): behind a check of the class (a failure resumes pass 2 before it), a new instance (NEWINST)
+  // and init's body with self = it; the instance is the result, which Passes::scalarize takes apart where it goes
+  // nowhere. Pass 2 does the same behind a test of the class, else constructs.
+  bool inlineConstruct(int base, int n) {
+    tick();
+    if (generic) {
+      auto at = ctorAt.find(seq - 1);
+      if (at == ctorAt.end()) return false;
+      Tier* t = (Tier*)at->second.init;
+      Cond miss{fn.branch({.sub = ir::C_CLASS, .a = fn.read(1000 + base), .k = at->second.id})};
+      if (t) miss.push_back(fn.branch({.sub = ir::C_EPOCH, .flags = 1, .k = pollEpoch}));
+      newInstance(t, base, n, at->second.hdr, at->second.cls);
+      Cond done{fn.jumpFwd()};
+      fn.label(miss);
+      noTick = true, constructCall(base, n), noTick = false;
+      fn.label(done);
+      F->calls = true;
+      tick();
+      return true;
+    }
+    int ic = ctorSite();
+    if (!ic || stepsOn || pass != 1 || !speculate) return false;
+    const IC& c = vm->ics[ic];
+    if (c.key == ~0ull || !c.val || !is((V)c.key, K::Class)) return false;  // (EMPTY: never filled)
+    Class* k = as<Class>((V)c.key);
+    Tier* t = nullptr;
+    if (k->find(S_init)) {
+      for (auto& [q, u] : tiers)
+        if (u.stub == (u32*)c.val && u.cls >= 0 && u.init) t = inlinable(u) ? &u : nullptr;
+      if (!t) return false;
+    } else if (n) return false;
+    ctorN++;  // (constructCall's count of the sites, as it isn't called)
+    uint64_t hdr = __atomic_load_n(&k->ihdr, __ATOMIC_ACQUIRE);
+    ctorAt[seq - 1] = {t, k->id, hdr, k};
+    targets[seq - 1].push_back(fn.branch({.sub = ir::C_CLASS, .a = fn.read(1000 + base), .k = k->id}));
+    if (t) beforeInline();
+    newInstance(t, base, n, hdr, k);
+    afterCall();
+    return true;
+  }
+  void newInstance(Tier* t, int base, int n, uint64_t hdr, Class* k) {
+    int o = Gen::add({.op = ir::NEWINST, .a = fn.read(1000 + base), .k = (int64_t)hdr});
+    newInstClass[o] = k;
+    std::vector<int> args = slots(base, n + 1);
+    args[0] = o;
+    F->depth = base;
+    fn.write(NEWV, o);  // (read back after init: a failure in it resumes pass 2 in its copy, past pass 2's NEWINST)
+    if (t) inlineBody(*t, std::move(args), false);
+    wr(0, fn.read(NEWV));
+  }
   // pass 2 where pass 1 inlined a polymorphic call: each way's body behind its headers' tests, in pass 1's order (so
   // their ticks are pass 1's), and the call if a poll ran code or none matched
   bool inlineWays(const Ways& ways, int base, int n, int sym) {
@@ -1377,7 +1431,7 @@ struct Compiler : Gen, Namespaces {
     const char *sEnd = prevEnd, *sSrc = srcStart;
     std::string sFile = file;
     auto sFF = fieldFeedback;
-    auto sIF = indexFeedback;
+    auto sIF = indexFeedback, sKF = ctorFeedback;
     auto sAF = arithFeedback;
     auto sCF = callFeedback;
     auto sLF = lambdaFeedback;
@@ -1387,14 +1441,14 @@ struct Compiler : Gen, Namespaces {
     int sPin = pinLine;
     inlineBegin(nm, t.file, std::move(args));
     srcStart = t.text.c_str(), lx = Lexer{srcStart, t.line}, file = t.file, pinLine = 0, hasLit = false;
-    fieldFeedback = &t.fieldSites, indexFeedback = &t.indexSites, arithFeedback = &t.arithSites, callFeedback = &t.callSites, lambdaFeedback = nullptr;
+    fieldFeedback = &t.fieldSites, indexFeedback = &t.indexSites, ctorFeedback = &t.ctorSites, arithFeedback = &t.arithSites, callFeedback = &t.callSites, lambdaFeedback = nullptr;
     next(), next(), next();  // fn name (
     Fun g;
     g.inl = true, g.self = F->self;
-    bool calls = (function(g, t.cls, false, nm, t.stub, t.fn), g.calls);
+    bool calls = (function(g, t.cls, t.init, nm, t.stub, t.fn), g.calls);
     inlineEnd();
     lx = sLx, prev = sPrev, cur = sCur, prevEnd = sEnd, srcStart = sSrc, file = sFile, pinLine = sPin, hasLit = sLit, lit = sLitV;
-    fieldFeedback = sFF, indexFeedback = sIF, arithFeedback = sAF, callFeedback = sCF, lambdaFeedback = sLF, lambdaN = sLN;
+    fieldFeedback = sFF, indexFeedback = sIF, ctorFeedback = sKF, arithFeedback = sAF, callFeedback = sCF, lambdaFeedback = sLF, lambdaN = sLN;
     F->calls = F->calls || calls;
     if (after) afterCall();
   }
@@ -3166,7 +3220,7 @@ struct Compiler : Gen, Namespaces {
     if (tier && (f.lambda || spans[nm].end)) {
       Span sp = f.lambda ? Span{textAt, prevEnd, textLine} : spans[nm];
       pend.back().tier = {nm, std::string(sp.start, sp.end), file, sp.line, cls, cls < 0 && !f.lambda ? intern(nm) : -1, init, stub, nullptr, nullptr, fn, false};
-      pend.back().tier.fieldSites = std::move(f.fieldSites), pend.back().tier.indexSites = std::move(f.indexSites);
+      pend.back().tier.fieldSites = std::move(f.fieldSites), pend.back().tier.indexSites = std::move(f.indexSites), pend.back().tier.ctorSites = std::move(f.ctorSites);
       pend.back().tier.arithSites = std::move(f.arithSites);
       pend.back().tier.callSites = std::move(f.callSites);
       Tier& nt = pend.back().tier;
@@ -3178,7 +3232,7 @@ struct Compiler : Gen, Namespaces {
         nt.lambdas.push_back(std::move(s));
       }
       nt.inv = inv;
-      if (!f.lambda && !inv && !init && !f.noRegs && !edecl && !spec && f.lambdaSites.empty() && sp.end - sp.start < 600) {
+      if (!f.lambda && !inv && !f.noRegs && !edecl && !spec && f.lambdaSites.empty() && sp.end - sp.start < 600) {  // (init too: inlineConstruct)
         auto word = [&](const char* w) {  // (a whole word anywhere in it: forms inlining leaves out)
           for (size_t at = nt.text.find(w), n = strlen(w); at != std::string::npos; at = nt.text.find(w, at + 1))
             if ((at == 0 || !idc(nt.text[at - 1])) && (at + n >= nt.text.size() || !idc(nt.text[at + n]))) return true;
@@ -5171,7 +5225,7 @@ struct Compiler : Gen, Namespaces {
 #if FUT_OPT_TU
     osrTier = &t;
 #endif
-    notNum = nonNumbers, tiering = true, file = owner = t.file, fieldFeedback = &t.fieldSites, indexFeedback = &t.indexSites, arithFeedback = &t.arithSites, callFeedback = &t.callSites, lambdaFeedback = &t.lambdas;
+    notNum = nonNumbers, tiering = true, file = owner = t.file, fieldFeedback = &t.fieldSites, indexFeedback = &t.indexSites, ctorFeedback = &t.ctorSites, arithFeedback = &t.arithSites, callFeedback = &t.callSites, lambdaFeedback = &t.lambdas;
     std::deque<Fun> passes;  // (the optimizing tier may parse twice: gen_ir.h's again())
     for (;;) {
       srcStart = t.text.c_str(), lx = Lexer{srcStart, t.line};
