@@ -34,7 +34,7 @@ var INTERP_SLOW = ["ui_test.fut", "lists_test.fut", "strings_test.fut", "js_test
 var NATIVE_SPECS = ["isolation.fut", "runs_test.fut", "gpu_test.fut", "gpu_particles.fut", "gpu_shader.fut", "ui_native.fut"]
 var GPU_SPECS = ["gpu_test.fut", "gpu_particles.fut", "gpu_shader.fut", "gpu_profile_test.fut"]  // these need build/libfutgpu.dylib (python3 build.py gpu)
 // std/ui is the DOM's (a JavaScript module): the wasm build only
-var WASM_SPECS = ["hello_ui.fut", "ui_test.fut", "views.fut", "garden.fut", "dashboard.fut", "templates.fut", "components.fut", "keep.fut", "inspect.fut"]
+var WASM_SPECS = ["hello_ui.fut", "ui_test.fut", "views.fut", "garden.fut", "dashboard.fut", "templates.fut", "components.fut", "keep.fut", "inspect.fut", "mount_into.fut"]
 var OPT_SPECS = ["escape.fut"]  // specs of what the optimizing tier does: not where there is none (split: patches; interpreted)
 
 fn has(l: list, x): bool { return lists.contains(l, x) }

@@ -530,6 +530,8 @@ view Greeting {                 // an element per line, children in braces
 mount(Greeting)                 // into #ui (else the body), with fut's theme
 ```
 
+`mount(Card, "#card")` shows a view in one element of a page that is otherwise someone else's, with no theme of fut's; a save redraws it there with the new code, as it does a whole page, so a file of views needs no `reload()` of its own.
+
 - **Elements:** any HTML tag, or fut's own: `row` and `column` (flex, with gaps), `text`, `field` (a labelled text box), `check` (a labelled checkbox). `.name` adds a class; `.name: cond` adds it while cond is true. `name: value` sets an attribute. `bind: s` ties a `field`, `check` or `input` to state `s`, both ways. `on click { ... }` handles an event, given as `e`.
 - **Children:** text and expressions (shown and kept current), elements, other views (`Row(t)`), calls (`ui.lineChart(...)`: the result is shown and kept current), `if`/`else`, and `for x in list key k { ... }`, which keeps one view per key, as `ui.each` does. `var x = e` and assignments are statements. A view's arguments are read once: pass a function (`Tile(fn() { return total() })`) for a value that changes.
 - **State in a view or function:** `state x = v` inside one is that instance's own signal, as a top-level one is the page's. A table view keeps its sort order and search text this way. `state x = e` takes e as the signal when e is one: `state theme = ui.persist("theme", "light")`, `state total = r.computed(fn() { ... })`.
