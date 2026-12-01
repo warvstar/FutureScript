@@ -1196,6 +1196,7 @@ def runner_codes(exe):
     src = "".join(p.read_text() for p in sorted((ROOT / "src").glob("*.[ch]*")) if p.name != "errors.cpp")
     used = set(re.findall(r'"@([a-z-]+) ', src)) | {"manifest"}  # pkg.cpp appends [manifest] itself
     used |= set(re.findall(r'"(gpu-[a-z]+)"', (ROOT / "src" / "gpu_flow.cpp").read_text()))  # warnings and notes
+    used |= set(re.findall(r'"(slow-[a-z]+)"', (ROOT / "src" / "compile.cpp").read_text()))  # slow-path notes (Compiler::slow)
     table = (ROOT / "src" / "errors.cpp").read_text()
     registered = re.findall(r'\{"([a-z-]+)", "', table)
     tested = set(re.findall(r"\[([a-z-]+)\]", "".join((ROOT / "tests" / "specs" / f).read_text() for f in ["codes.fut", "codes_isolates.fut"])))
@@ -1615,7 +1616,8 @@ def runner_refs(exe):
         missing = run("refs", src, "Game.missing")
         src.write_text(src.read_text().replace("g.pointer.hover", "g.pointer.hovre"))
         bad = run("check", src)
-        ok = (check.returncode == 0 and not check.stdout and not check.stderr and writes.returncode == 0
+        ok = (check.returncode == 0 and not check.stdout and check.stderr.endswith("note: parameter 'dynamic' has no type: code using it checks what it holds [slow-untyped]\n")
+              and check.stderr.count("\n") == 1 and writes.returncode == 0
               and writes.stdout.splitlines() == [f"{src.resolve()}:6:5: write Pointer.hover",
                                                   f"{src.resolve()}:8:11: possible write Pointer.hover"]
               and missing.returncode == 2 and bad.returncode == 1 and "[no-field]" in bad.stderr)

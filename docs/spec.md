@@ -182,7 +182,11 @@ expect out == ["hi", "p"]
 fn say() { print("x") }                    // declares nothing: runs under its caller's effects
 fn bad() ! { say() }                       // fn bad() ! { print("x") } is a compile error [effect]
 expect throws { bad() }
+fast fn dot(a: f64s, b: f64s): num { var s: num = 0 for i in 0..a.len() { s += a[i] * b[i] } return s }
+expect dot(f64s(2), f64s(2)) == 0          // fast: its slow paths are compile errors (below)
 ```
+
+Slow paths: in a function whose signature has a type, `fut check` and the LSP note what the compiler can't make fast (speculation may still): an untyped parameter or var [slow-untyped]; in a loop, a typed var or parameter given a value of unknown type, checked each time [slow-check], a call of a value or a method on a receiver of unknown class [slow-call], a list or map literal, a closure or an interpolation [slow-alloc]. std's are left out unless it is the file checked. `fast fn` (contextual; `pub fast fn` too) makes them compile errors, everywhere it is compiled.
 
 A value whose type shows where it is written (a literal, `C(...)`, a typed var, param or field, a call with a declared result (a fn's, or a method's on a known class), `x` in `for x in` a `list<T>` (a `map<K, V>`'s keys), `xs[i]`, or a match-bound variant field) that the declared type can never take is a compile error, at a call of a fn, a constructor (its `init`) or a method of a known class; any other is checked when it runs. On a known list or str, a member it lacks (`out.has(x)`, `s.length`) is a compile error naming the fut spelling. A list or map that passes `list<T>`/`map<K, V>` keeps that type for good: any later store into it, through any reference, throws unless it fits, and later checks of it cost nothing. A union or a failed check doesn't do this; `slice()` makes an unchecked copy. A shape is checked only when the value crosses the boundary, so a map can change after it passes; use a class to keep fields checked.
 

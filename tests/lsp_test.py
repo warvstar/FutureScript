@@ -461,7 +461,9 @@ fn use(g: Game, o: Other, unknown) {
 }
 """
     client.open(model.as_uri(), nested)
-    assert client.diagnostics(model.as_uri(), 1) == []
+    notes = client.diagnostics(model.as_uri(), 1)  # a function with a type somewhere: its untyped parameter is a slow path
+    assert [(d["code"], d["severity"], d["range"]["start"]) for d in notes] == [
+        ("slow-untyped", 3, {"line": 4, "character": nested.splitlines()[4].index("unknown")})], notes
     field = loc(model, nested, 0, "hover")
     assert request("definition", model, nested, 6, "hover", "g.pointer.") == field
     assert request("definition", model, nested, 6, "hover") == field

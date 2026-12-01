@@ -1,6 +1,6 @@
 # Typing: one meaning per type, fast where typed
 
-Status: decided (Dec 2026): decisions 1-4 below as recommended. Step 1 done (see Progress); step 2 next. Goal: types stay optional, and where they are written they give
+Status: decided (Dec 2026): decisions 1-4 below as recommended. Steps 1 and 2 done (see Progress); step 3 next. Goal: types stay optional, and where they are written they give
 machine code with no boxes, no speculation and no checks inside, with the same meaning in a plain fn and a gpu fn.
 This reverses two non-goals of `docs/optimizing-tier.md` ("Integer types in the language", and escape analysis for
 the one case of immutable values); update that file when step 3 lands.
@@ -225,6 +225,17 @@ Step 1, done (optimizing tier, arm64, x86_64 and wasm; `docs/optimizing-tier.md`
   bound is rarely known). Inlining, which drops checks of known values, covers the calls where it would matter.
 
 Step 1 is done.
+
+Step 2, done: notes and `fast fn`.
+- `fut check` and the LSP note slow paths in a function whose signature has a type (std's only in the file checked):
+  `slow-untyped` (a parameter, or a var whose value's type isn't known either), and in a loop `slow-check` (a typed
+  var or parameter given a value of unknown type), `slow-call` (a call of a value; a method on a receiver of unknown
+  class, `push` and `self` aside), `slow-alloc` (list and map literals, closures, interpolation). A note that hangs on
+  a static type waits for `checkClasses()` and is dropped when the type turns out known (`reportSlows()`).
+- `fast fn` (contextual, as `gpu`; `pub fast fn` too) makes its notes errors, in every compile, not only check
+  (`tests/specs/codes.fut`; the LSP's in `tests/lsp_test.py`). Lambdas, tests and tiering's recompiles say nothing.
+- Not yet: `slow-scalar` (wants the vectorizer's reasons; with step 5). The table's "an untyped vector op" waits for
+  vectors (step 4).
 
 ## Migration
 

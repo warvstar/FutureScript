@@ -854,6 +854,30 @@ struct Compiler : Gen, Namespaces {
   bool acceptsNow(uint64_t t, V v) { return hasNamed(t) ? typeAccepts(resolveNow(t), v) || hasNamed(resolveNow(t)) : typeAccepts(t, v); }
   // A number type: num, or a whole-number one (u32 i32 u64 i64). Every store to a place of one is checked, so a value
   // read from it is a number.
+  // Slow paths made visible (docs/typing.md): where the compiler can't prove what a function's code works on, a note
+  // (fut check, the language server), in functions whose signature has a type; in a `fast fn`, an error in any
+  // compile. One with a path waits for checkClasses to know the value's type: a known one says nothing.
+  struct Slow { At at; std::string code, msg; int path; bool fast; };
+  std::vector<Slow> slows;
+  bool fastNext = false;  // the fn being declared was written `fast fn`
+  static bool fastFn(const Tok& a, const Tok& b) {
+    static const int fast = intern("fast");
+    return a.t == T_ID && a.sym == fast && b.t == T_ID && b.sym == K_fn && !b.nl;
+  }
+  void slow(const char* p, int line, const char* code, std::string msg, int path = 0) {
+    if (F && F->slowNotes && !tiering) slows.push_back({At{p, line, file, srcStart}, code, std::move(msg), path, F->fast});
+  }
+  void reportSlows() {
+    for (auto& s : slows) {
+      if (s.path) {
+        uint64_t t = resolveNow(paths[s.path].type);
+        if (s.code == "slow-check" ? numType(t) : t && t != TY_ANY && !(t & TY_OPT)) continue;
+      }
+      if (s.fast) diagnoseHere(s.at, ("@" + s.code + " %s (a fast fn has no slow paths)").c_str(), s.msg);
+      else file = s.at.file, srcStart = s.at.src, warn(s.at.p, s.at.line, s.code, s.msg, 3);
+    }
+    slows.clear();
+  }
   static bool numType(uint64_t t) {
     if (t == TY_NUM) return true;
     const TypeDesc* d = (t & 15) == TY_EXT && !(t & TY_OPT) ? typeDesc(t) : nullptr;
@@ -1459,6 +1483,7 @@ struct Compiler : Gen, Namespaces {
       if (*p == '\\' && p + 1 < e) {
         p = escape(p + 1, e, lit, line);
       } else if (*p == '{') {
+        if (F && F->loop && p == std::find(t.p, e, '{')) slow(t.p, t.line, "slow-alloc", "interpolation makes a new string each time round the loop");
         flush(true);  // always start from a string, so `"{x}"` is a string even when x is a number
         int s = slot();
         const char* start = p;
@@ -1488,7 +1513,7 @@ struct Compiler : Gen, Namespaces {
     if (t.sym == S_atomic || t.sym == S_handle) return n.t == '{';
     if (t.sym == S_parallel || t.sym == S_shared) return n.t == T_ID && (n.sym == K_for || n.sym == K_var);
     return where == Top && (t.sym == K_import || t.sym == K_class || t.sym == K_extern ||
-                            (pubDecl(n) && t.sym == S_pub) || gpuFn(t, n) || gpuVar(t, n) ||
+                            (pubDecl(n) && t.sym == S_pub) || gpuFn(t, n) || gpuVar(t, n) || fastFn(t, n) ||
                             t.sym == S_enum || t.sym == S_effect || t.sym == S_type || t.sym == S_test);
   }
   // Replay the tokens from the boundary, including braces the failed parse had already consumed.
@@ -1688,6 +1713,7 @@ struct Compiler : Gen, Namespaces {
       lamStart = t.p, lamEnd = prevEnd;
       return s.fn;
     }
+    if (F->loop && parVar < 0) slow(t.p, t.line, "slow-alloc", "a closure is made each time round the loop");
     Fun f;
     f.parent = F, f.lambda = true, f.arrow = arrow, f.lambdaName = sym, f.parVar = parVar;
     if (nav) f.lambdaSymbol = binding;
@@ -1998,8 +2024,10 @@ struct Compiler : Gen, Namespaces {
       case T_NUM: return imm(0, box(t.n)), NUM;
       case T_STR: return strLit(t), typedValue(TY_STR);
       case '(': { LV v; v.num = expr(1, &v.path); return expect(')'), v; }
-      case '{': return mapLit(), literalEnd = prevEnd, typedValue(TY_MAP);
-      case '[': { int base = F->depth, n = exprList(']', false, nullptr, nullptr, true); return n >= 0 ? collect(base, n, H_LIST) : void(), literalEnd = prevEnd, typedValue(TY_LIST); }
+      case '{': if (F->loop) slow(t.p, t.line, "slow-alloc", "a map literal makes a new map each time round the loop");
+        return mapLit(), literalEnd = prevEnd, typedValue(TY_MAP);
+      case '[': if (F->loop) slow(t.p, t.line, "slow-alloc", "a list literal makes a new list each time round the loop");
+      { int base = F->depth, n = exprList(']', false, nullptr, nullptr, true); return n >= 0 ? collect(base, n, H_LIST) : void(), literalEnd = prevEnd, typedValue(TY_LIST); }
       case T_ID: break;
       case T_SPREAD: failAt(t.p, t.line, "@syntax ...xs spreads a list into a call's arguments or a list's items, not here");
       default: failAt(t.p, t.line, t.t == T_EOF ? "@syntax unexpected end of file" : "@syntax unexpected '%c'", t.t);
@@ -2240,6 +2268,8 @@ struct Compiler : Gen, Namespaces {
         if (optional) no = nonNilCond(), thenBegin(no);
         v = {LV_FIELD, 0, s}, v.own = own, v.path = path;
         if (at('(') && !cur.nl) {
+          if (F->loop && s != S_push && self < 0)
+            slow(ft.p, ft.line, "slow-call", "." + symName(s) + "() on a value whose type isn't known here: the method is found when it runs", recv);
           std::vector<int> origins;
           std::vector<ArgVal> args;
           next(), s == S_push ? pushCall(&origins) : call(s, false, &origins, recv ? &args : nullptr), v = {};
@@ -2279,6 +2309,7 @@ struct Compiler : Gen, Namespaces {
             v.b = base.k == LV_CAP ? base.a + 1 : -(base.a + 1), v.own = true, parBase = varName(base);
         }
       } else if (at('(') && !cur.nl) {
+        if (F->loop) slow(cur.p, cur.line, "slow-call", "a call of a value: what it calls is found when it runs");
         std::vector<int> origins;
         bool budget = effCallOf(v);
         next(), load(v), call(0, false, budget ? &origins : nullptr), v = {};
@@ -2516,6 +2547,8 @@ struct Compiler : Gen, Namespaces {
           if (inherit) path = vpath;
           if (ty.code && num && (ty.code & 15) != TY_NUM && ((ty.code & 15) <= TY_CLS || (ty.code & 15) == TY_BUF)) diagnose(v.p, v.line, "@type %s is %s, but its initial value is a number", what.c_str(), ty.text.c_str());
           else if (checked && !num) expects.push_back({ty.code, 0, -1, {vpath, false, v.p, v.line}, what, file, srcStart});
+          if (!top && init && !annotated && !num) slow(n.p, n.line, "slow-untyped", "var '" + symName(s) + "' has no type, nor does its value: code using it checks what it holds", path);
+          if (F->loop && numType(ty.code) && !num) slow(v.p, v.line, "slow-check", what + " is checked each time round the loop: its value's type isn't known here", vpath);
           checkType(ty, what, num);
           if (top) {
             int sym = qualify(s);
@@ -2978,6 +3011,7 @@ struct Compiler : Gen, Namespaces {
       bool checked = op < 0 && ty.first && !tiering;
       bool num = checked ? expr(1, &a.path) : value(t.num);
       if (checked) a.num = num, expects.push_back({ty.first, 0, -1, a, typeSiteWhat(ty.second), file, srcStart});
+      if (F->loop && numType(ty.first) && !num) slow(a.p, a.line, "slow-check", "'" + varName(v) + "' is checked each time round the loop: its value's type isn't known here", a.path);
       storeCheck(ty, num);
       if (v.k == LV_LOCAL) {
         stl(0, v.a);
@@ -3052,6 +3086,8 @@ struct Compiler : Gen, Namespaces {
     if (cls < 0 && !f.lambda && !f.test) f.stub = stub;
     std::vector<int> homes;
     std::vector<std::pair<int, Ty>> ptys;  // each declared parameter's symbol and type
+    std::vector<Tok> ptoks;                // (the declared ones' names, for notes)
+    bool typedSig = false;
     int opt = 0;                           // how many of the last are optional (`b?`)
     bool rest = false;                     // the last is ...xs: the arguments past the others, in a list
     bool edecl = false;                    // declared effects, their bits and their text (`! io, clock`)
@@ -3085,7 +3121,8 @@ struct Compiler : Gen, Namespaces {
           if (optional) opt++;
           else if (opt && !rest) failAt(param.p, param.line, "@syntax a required parameter can't follow an optional one: put '%s' before them, or make it optional too", name(s));
           std::string_view written;
-          ptys.push_back({s, declaredType(written)});
+          ptys.push_back({s, declaredType(written)}), ptoks.push_back(param);
+          typedSig |= ptys.back().second.code != 0;
           if (Ty& t = ptys.back().second; optional && t.code && t.code != TY_ANY && !(t.code & TY_OPT)) t.code |= TY_OPT, t.text += "?";
           if (nav) {
             int id = f.locals.back().symbol = indexLocal(param, "parameter", written);
@@ -3107,6 +3144,7 @@ struct Compiler : Gen, Namespaces {
         if (init) failAt(c.p, c.line, "@class init can't declare a result type: it returns the new instance");
         if (gpuBody && gpuStage == GPU_FRAGMENT && !(r.code & TY_OPT)) r.code |= TY_OPT, r.text += "?";  // (nil: discarded)
         f.retTy = r.code, f.retSite = typeSite("the result of " + display(nm), r.text);
+        typedSig |= r.code != 0;
       }
       if (at('!')) {  // declared effects: ! io, clock (an empty set: performs nothing)
         next(), edecl = true, etext = "!";
@@ -3140,6 +3178,10 @@ struct Compiler : Gen, Namespaces {
         g.eff = edecl, g.effMask = emask, g.effText = etext, g.opt = opt, g.rest = rest;
       }
     }
+    f.slowNotes = !tiering && !f.lambda && !f.test && (f.fast || (editorCheck && typedSig && (!inStd(file) || file == files[0])));
+    for (size_t i = 0; i < ptoks.size(); i++)
+      if (!ptys[ptys.size() - ptoks.size() + i].second.code)
+        slow(ptoks[i].p, ptoks[i].line, "slow-untyped", "parameter '" + symName(ptoks[i].sym) + "' has no type: code using it checks what it holds");
     int arity = (int)homes.size();
     if (arity > 64) fail("@limit too many parameters");
     if (eff) {
@@ -3401,6 +3443,7 @@ struct Compiler : Gen, Namespaces {
     std::string q = symName(s);
     if (unchanged(q)) return fnDefs.push_back({s, recs[q].arity});
     Fun f;
+    f.fast = fastNext, fastNext = false;
     owner = q, fnDefs.push_back({s, function(f, -1, false, q, global(s).stub, nullptr) | lastOpt << 16});
   }
   // Scalar defaults are shared by all instances.
@@ -3920,7 +3963,7 @@ struct Compiler : Gen, Namespaces {
           Tok n = lex(s);
           Lexer s2 = s;
           Tok n2 = lex(s2);
-          pubNext = pubDecl(n) || gpuFn(n, n2) || gpuVar(n, n2);
+          pubNext = pubDecl(n) || gpuFn(n, n2) || gpuVar(n, n2) || fastFn(n, n2);
         } else if (t.t == T_ID && t.sym == K_extern && !depth) ext = true, externStart = t.p;
         else if (ext && afterKw && p.sym == K_fn) {
           declaration = externStart, ext = false;
@@ -4087,7 +4130,7 @@ struct Compiler : Gen, Namespaces {
     Lexer s = lx;
     s.next();
     Tok n2 = s.next();
-    return pubDecl(n) || gpuFn(n, n2) || gpuVar(n, n2);
+    return pubDecl(n) || gpuFn(n, n2) || gpuVar(n, n2) || fastFn(n, n2);
   }
   // gpu fn: also translated to WGSL (wgsl.cpp), after the whole program is compiled. gpu vertex fn, gpu fragment fn,
   // gpu compute(64) fn: an entry point of a GPU pipeline, of that stage.
@@ -4217,6 +4260,7 @@ struct Compiler : Gen, Namespaces {
       if (atPub()) next();
       if (skipInvalid(Top)) return;
       if (atKw(K_fn)) { next(), fnDecl(); if (trace) traceFn(item); return; }
+      if (at(T_ID) && fastFn(cur, peek())) { next(), next(), fastNext = true, fnDecl(), fastNext = false; if (trace) traceFn(item); return; }
       if (at(T_ID) && [&] { Lexer s = lx; return gpuFn(cur, s.next()); }()) { next(); if (skipInvalid(Top)) return; gpuDecl(); if (trace) traceFn(item); return; }
       if (atKw(K_class)) { next(), classDecl(); if (trace) traceClassDecl(item); return; }
       if (atKw(K_extern)) { next(), externDecl(); return; }
@@ -4319,6 +4363,7 @@ struct Compiler : Gen, Namespaces {
       if (traceOn) traceFiles();
     }
     checkClasses();
+    reportSlows();
     checkGpu();
     if (inferEffectsWanted && reports.empty()) inferEffects();
     for (auto& [sym, v] : varTypes) attempt([&] { globalType(sym); });

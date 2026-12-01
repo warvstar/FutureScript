@@ -25,6 +25,11 @@ test "compile errors" {
   expect err("fn f(" + ps + ") \{ }").has(" [limit]\n")
   expect err("gpu fn f(x: num): num \{ return [x] }").has(" [gpu]\n")
   expect err("gpu compute(64) fn f(c: ComputeIn) \{ if c.x > 1 \{ workgroupBarrier() } }").has(" [gpu-uniformity]\n")
+  // a fast fn's slow paths are errors (elsewhere, in a function whose signature has a type, notes: fut check)
+  expect err("fast fn f(x): num \{ return 1 }").has(" [slow-untyped]\n")
+  expect err("fast fn f(xs: list<num>, k: u32): u32 \{ var m = [xs] for i in 0..2 \{ k = m[0] } return k }").has(" [slow-check]\n")
+  expect err("fast fn f(g: fn, n: num): num \{ for i in 0..n \{ g() } return n }").has(" [slow-call]\n")
+  expect err("fast fn f(n: num): num \{ for i in 0..n \{ var t = [i] } return n }").has(" [slow-alloc]\n")
 }
 
 // What compiles but may cost, as fut check and the language server say it (warnings and notes): a gpu fn's wgsl(f).notes
