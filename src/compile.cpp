@@ -3204,12 +3204,14 @@ struct Compiler : Gen, Namespaces {
     std::string tierKey = f.lambda ? "fn@" + std::to_string((uintptr_t)stub) : nm;  // (a lambda's: each compile's its own)
     bool lamTier = f.parVar < 0 && !owner.ends_with(".inv@") && !lx.internal && *textAt == (f.arrow ? '{' : '(');  // (not a contract's)
     bool gpuRun = gpuBody && cls < 0 && !f.lambda && !f.test && !tiering && !nav && !editorCheck;
-    bool causal = causalSpeedup >= 0 && nm == causalName && cls < 0 && !f.lambda && !f.test && !tiering && !nav && !editorCheck && !gpuBody;
-    bool ablated = (ablateAs >= 0 && nm == ablateName || causal) && cls < 0 && !f.lambda && !f.test && !tiering && !nav && !editorCheck && !gpuBody;
-    if ((!f.lambda || lamTier) && !f.test && !tiering && !noTier && !editorCheck && !gpuRun && profId < 0 && !ablated)  // (timed, ablated: tier 1, never inlined)
+    // (causal: f's calls are timed in whatever tier runs them, tier 2's and code that inlines f too, so f runs as fast
+    // as it does unprofiled; ablated, timed: tier 1, never inlined)
+    bool causal = causalSpeedup >= 0 && nm == causalName && cls < 0 && !f.lambda && !f.test && !nav && !editorCheck && !gpuBody;
+    bool ablated = ablateAs >= 0 && nm == ablateName && cls < 0 && !f.lambda && !f.test && !tiering && !nav && !editorCheck && !gpuBody;
+    if ((!f.lambda || lamTier) && !f.test && !tiering && !noTier && !editorCheck && !gpuRun && profId < 0 && !ablated)
       hotCounter(tier = tierFor(tierKey), first, homes), seedHot(tier, tierKey);
     if (gpuRun) gpuCall(nm, ptys);
-    if (ablated) ablateCall(nm, ptys, causal);
+    if (ablated || causal) ablateCall(nm, ptys, causal);
     if (!evidenceName.empty() && nm == evidenceName && cls < 0 && !f.lambda && !f.test && !tiering && !nav && !editorCheck && !gpuBody) evidenceCall(nm, ptys);
     if (!f.arrow) block();
     else scope([&] { while (!accept('}')) at(T_EOF) ? fail("@syntax expected '}'") : item(Statement, [&] { stmt(); }); });

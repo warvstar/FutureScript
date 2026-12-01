@@ -2346,7 +2346,16 @@ def runner_profile_whatif(exe):
         recs = [json.loads(l) for l in p.read_text().splitlines() if '"causal"' in l] if p.exists() and c.returncode == 0 else []
         gains[f] = next((x["gain"] for x in recs if x["speedup"] == 50), None)
         out.append(f"{f}: {c.stderr} {recs!r}")
-    ok = (abl.get("calls") == 4000 and abl.get("sameEnd") is True and abl.get("share", 0) > 0.5
+    # f tiers up as it would unprofiled, its calls still timed (and in code that inlines it)
+    hot = d / "hot.fut"
+    hot.write_text("fn work(n) { var s = 0  for i in 0..n { s += (i * 7) % 13 } return s }\nfn step(k) { return work(200) + k }\n"
+                   "var total = 0\nfor f in 0..40 {\n  for k in 0..300 { total += step(k) }\n  frameMark()\n}\nprint(total)\n")
+    h = subprocess.run([str(exe), "-v", "--profile", str(d / "hot.prof"), "--pass", "wall", "--causal", "work", "--causal-as", "0.5", str(hot)],
+                       capture_output=True, text=True, timeout=120)
+    hrec = next((json.loads(l) for l in (d / "hot.prof").read_text().splitlines() if '"causal"' in l), {}) if (d / "hot.prof").exists() else {}
+    out.append(f"tiered: {h.stdout!r} {h.stderr[-600:]} {hrec!r}")
+    ok = (h.stdout == "16050000\n" and "tier 2: work" in h.stderr and hrec.get("calls") == 12000
+          and abl.get("calls") == 4000 and abl.get("sameEnd") is True and abl.get("share", 0) > 0.5
           and shaped.get("calls") == 500 and shaped.get("sameEnd") is True
           and impure.returncode != 0 and "isn't pure" in impure.stderr
           and gains["heavy"] is not None and gains["heavy"] > 0.4 and gains["side"] is not None and abs(gains["side"]) < 0.25)

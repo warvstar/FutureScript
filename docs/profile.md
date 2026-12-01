@@ -363,8 +363,10 @@ for f in 0..30 { var t = spawn heavy(400000)  side(100000)  t.join()  frameMark(
 
 `--causal heavy`: 50% faster gives about +95% frames per second; `--causal side`: about 0. Progress is counted in
 frames (`frameMark()`, `g.frame()`), so the program must mark them. It needs isolates on threads: a single-threaded
-program (and fut.wasm) gets nothing from it that ablation doesn't give. f runs in tier 1 in every run, the 0% one
-included, so the gains compare like with like. Times vary from run to run; a gain under a few percent is noise.
+program (and fut.wasm) gets nothing from it that ablation doesn't give. f runs as it does unprofiled: it tiers up
+as it would, and its optimized code times its calls, as does code that inlines it, so the delays are what f
+really costs, not what tier 1 would. (Only the main isolate is sampled: on a spawned one, f tiers up by its call
+count.) Times vary from run to run; a gain under a few percent is noise.
 
 **The GPU's part**: `fut --profile out --gpu-ablate fragment,quarter game.fut` runs the program as it is, then once
 per mode with std/gpu's work cut down: `fragment`, every render pipeline's fragment stage replaced by one writing
