@@ -21,7 +21,7 @@ import "std/math" as math
 // a meshlet's place in the words
 pub type Meshlet = {vertexOffset: u32, triangleOffset: u32, vertexCount: u32, triangleCount: u32}
 // a mesh's meshlets, a gpu fn's group
-pub type Meshlets = {meshlets: storage<list<u32>>, vertices: storage<list<u32>>, triangles: storage<list<u32>>, bounds: storage<list<num>>}
+pub type Meshlets = {meshlets: storage<list<u32>>, vertices: storage<list<u32>>, triangles: storage<list<u32>>, bounds: storage<list<f32>>}
 
 // meshlet i
 pub gpu fn meshlet(m: Meshlets, i: u32): Meshlet {

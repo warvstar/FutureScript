@@ -36,12 +36,12 @@ test "vec2f, vec3f and vec4f are types: an f32s of that length" {
   expect err(fn() { f(f32s(3)) }) == ""
 }
 
-gpu fn wave(x: num, t: num): num {
+gpu fn wave(x: f32, t: f32): f32 {
   var y = math.sin(x * 2 + t) ** 2
   for i in 0..3 { y += i % 2 }
   return x > 0 ? y : -y
 }
-gpu fn shade(uv: vec2f, t: num): vec4f {
+gpu fn shade(uv: vec2f, t: f32): vec4f {
   var c = uv * 0.5 + vec2f(wave(uv.x, t), 0)
   if c.length() > 1 { c = c.normalize() } else if c.x < 0 { c = -c }
   return vec4f(c.x, c.y, 0, 1)
@@ -67,14 +67,14 @@ test "wgsl(f): its WGSL, with the gpu fns it calls, and its signature" {
 }
 
 test "what the GPU doesn't have is a compile error, saying what to write" {
-  expect compileErr("gpu fn f(x): num \{ return x }").has("give each parameter of a gpu fn a type: x: num [gpu]")
-  expect compileErr("var K = 2\ngpu fn f(x: num): num \{ return x * K }").has("pass K in as a parameter")
-  expect compileErr("gpu fn f(x: num): num \{ print(x) return x }").has("print is not a gpu fn of this file")
-  expect compileErr("gpu fn f(x: num): num \{ return f(x) }").has("can't call itself")
+  expect compileErr("gpu fn f(x): f32 \{ return x }").has("give each parameter of a gpu fn a type: x: f32 [gpu]")
+  expect compileErr("var K = 2\ngpu fn f(x: f32): f32 \{ return x * K }").has("pass K in as a parameter")
+  expect compileErr("gpu fn f(x: f32): f32 \{ print(x) return x }").has("print is not a gpu fn of this file")
+  expect compileErr("gpu fn f(x: f32): f32 \{ return f(x) }").has("can't call itself")
   expect compileErr("gpu fn f(v: vec2f): vec2f \{ v.x = v return v }").has("a component is a number, not vec2f")
-  expect compileErr("gpu fn f(x: num): str \{ return \"\" }").has("not str")
-  expect compileErr("fn h(x) \{ return x }\ngpu fn f(x: num): num \{ return h(x) }").has("h is not a gpu fn of this file")
-  expect compileErr("import \"std/math\" as math\ngpu fn f(x: num): num \{ return math.hypot(x, x) }").has("not math.hypot")
+  expect compileErr("gpu fn f(x: f32): str \{ return \"\" }").has("not str")
+  expect compileErr("fn h(x) \{ return x }\ngpu fn f(x: f32): f32 \{ return h(x) }").has("h is not a gpu fn of this file")
+  expect compileErr("import \"std/math\" as math\ngpu fn f(x: f32): f32 \{ return math.hypot(x, x) }").has("not math.hypot")
 }
 
 test "u32 is a type: a whole number from 0 to 2^32 - 1" {
@@ -95,10 +95,10 @@ gpu var WEIGHTS = [0.25, 0.5]  // an f32 table
 gpu fn ink(row: u32, i: u32): u32 {
   return (INKS[row][i >> 3] >> ((7 - (i & 7)) * 4)) & MASK
 }
-gpu fn inkShade(row: u32, i: u32): num {
+gpu fn inkShade(row: u32, i: u32): f32 {
   var k = ink(row, i)            // a u32 local
   var w = WEIGHTS[i % 2]         // an f32 from a table
-  return k == 15 ? 1 : num(k) * w  // a u32 meets an f32 as num(k)
+  return k == 15 ? 1 : f32(k) * w  // a u32 meets an f32 as num(k)
 }
 
 test "u32s and gpu vars: bits on the CPU, as on the GPU" {
@@ -119,27 +119,27 @@ test "u32s and gpu vars: bits on the CPU, as on the GPU" {
 
 test "u32s and gpu vars: what doesn't mean the same on both is a compile error" {
   expect compileErr("gpu var T = [1, 2]\nfn f() \{ T = [3] }").has("T is a gpu var: it never changes")
-  expect compileErr("gpu var T = [1, 2]\ngpu fn f(i: u32): num \{ T = 1 return 0 }").has("T is a gpu var: it never changes")
-  expect compileErr("gpu var T = [[1, 2], [3]]\ngpu fn f(i: u32): num \{ return T[i][0] }").has("lists at one depth are one length")
-  expect compileErr("gpu var T = [[1, 2], 3]\ngpu fn f(i: u32): num \{ return T[i][0] }").has("numbers or lists, the same at every depth")
+  expect compileErr("gpu var T = [1, 2]\ngpu fn f(i: u32): f32 \{ T = 1 return 0 }").has("T is a gpu var: it never changes")
+  expect compileErr("gpu var T = [[1, 2], [3]]\ngpu fn f(i: u32): f32 \{ return T[i][0] }").has("lists at one depth are one length")
+  expect compileErr("gpu var T = [[1, 2], 3]\ngpu fn f(i: u32): f32 \{ return T[i][0] }").has("numbers or lists, the same at every depth")
   expect compileErr("gpu var T: list<u32> = [1, 0.5]\ngpu fn f(i: u32): u32 \{ return T[i] }").has("0.5 is not a u32")
   expect compileErr("gpu var T: list<u32> = [1, 2]\ngpu fn f(i: u32): u32 \{ return T }").has("T is a table: index it (T[i])")
-  expect compileErr("gpu var T = [1, 2]\ngpu fn f(i: u32): num \{ return T[i][0] }").has("indexes its gpu vars, lists, vectors and matrices, not f32")
-  expect compileErr("gpu var T = len([1])\ngpu fn f(): num \{ return T }").has("written out")
+  expect compileErr("gpu var T = [1, 2]\ngpu fn f(i: u32): f32 \{ return T[i][0] }").has("indexes its gpu vars, lists, vectors and matrices, not f32")
+  expect compileErr("gpu var T = len([1])\ngpu fn f(): f32 \{ return T }").has("written out")
   expect compileErr("gpu fn f(i: u32): u32 \{ var k = i  k = 0.5  return k }").has("k holds a u32")
   expect compileErr("gpu fn f(i: u32): u32 \{ return -1 }").has("-1.0 is not a u32")
-  expect compileErr("gpu fn f(x: num): num \{ if x \{ return 1 } return 0 }").has("conditions are bools")
+  expect compileErr("gpu fn f(x: f32): f32 \{ if x \{ return 1 } return 0 }").has("conditions are bools")
   expect compileErr("gpu fn f(a: vec2f, b: vec2f): bool \{ return a == b }").has("compare their fields")
-  expect compileErr("gpu fn f(x: num): num \{ return x.y }").has("f32 has no .y")
+  expect compileErr("gpu fn f(x: f32): f32 \{ return x.y }").has("f32 has no .y")
 }
 
 // Structs, matrices and setting one component, as a posed box needs them
 type Box = {center: vec3f, size: vec3f, lit: bool}
-gpu fn turn(a: num): mat3x3f {
+gpu fn turn(a: f32): mat3x3f {
   var c = math.cos(a); var s = math.sin(a)    // ; between statements, as on the CPU
   return mat3x3f(vec3f(c, 0, -s), vec3f(0, 1, 0), vec3f(s, 0, c))
 }
-gpu fn pose(b: Box, a: num, lift: num): Box {
+gpu fn pose(b: Box, a: f32, lift: f32): Box {
   var p = b.center
   p.y += lift                       // a new vector on the CPU: b.center doesn't change
   var m = turn(a) * turn(0)         // m * m
@@ -174,15 +174,15 @@ test "structs and matrices: what doesn't mean the same on both is a compile erro
   expect compileErr(box + "gpu fn f(b: B): B \{ b.c = vec3f(0, 0, 0) return b }").has("structs don't change in place")
   expect compileErr(box + "gpu fn f(b: B): B \{ return \{c: vec3f(0, 0, 0), d: 1} }").has("B has no field d")
   expect compileErr(box + "gpu fn f(b: B): B \{ return \{} }").has("c is missing")
-  expect compileErr(box + "gpu fn f(b: B): num \{ return b.d }").has("'d' is not a field of B")
-  expect compileErr("type B = \{c: str}\ngpu fn f(b: B): num \{ return 1 }").has("not str")
-  expect compileErr("type B = \{c: B}\ngpu fn f(b: B): num \{ return 1 }").has("can't hold itself")
+  expect compileErr(box + "gpu fn f(b: B): f32 \{ return b.d }").has("'d' is not a field of B")
+  expect compileErr("type B = \{c: str}\ngpu fn f(b: B): f32 \{ return 1 }").has("not str")
+  expect compileErr("type B = \{c: B}\ngpu fn f(b: B): f32 \{ return 1 }").has("can't hold itself")
   expect compileErr("gpu fn f(m: mat2x2f): mat2x2f \{ return m + m }").has("doesn't + them")
   expect compileErr("gpu fn f(m: mat2x2f, v: vec3f): vec3f \{ return m * v }").has("a vector of 2")
-  expect compileErr("gpu fn f(m: mat2x2f): num \{ return m.x }").has("index a matrix's columns")
+  expect compileErr("gpu fn f(m: mat2x2f): f32 \{ return m.x }").has("index a matrix's columns")
   expect compileErr("gpu fn f(m: mat2x2f): mat2x2f \{ m[0] = vec2f(1, 1) return m }").has("sets by index only a vector's components, and m is mat2x2f: make a new matrix")
-  expect compileErr("gpu fn f(v: vec2f): num \{ return v.z }").has("vec2f has no .z")
-  expect compileErr("gpu fn f(x: num): num \{ return x > 0 ? mat2x2f(vec2f(1, 0), vec2f(0, 1)) : x }").has("use if for mat2x2f")
+  expect compileErr("gpu fn f(v: vec2f): f32 \{ return v.z }").has("vec2f has no .z")
+  expect compileErr("gpu fn f(x: f32): f32 \{ return x > 0 ? mat2x2f(vec2f(1, 0), vec2f(0, 1)) : x }").has("use if for mat2x2f")
 }
 
 test "u32, mat and a struct of a file are types on the CPU too" {
@@ -193,7 +193,7 @@ test "u32, mat and a struct of a file are types on the CPU too" {
   expect err(fn() { pose({center: vec3f(0, 0, 0)}, 0, 0) }).has("must be Box")
 }
 
-gpu fn tint(part: u32, packed: u32, t: num): vec3f {
+gpu fn tint(part: u32, packed: u32, t: f32): vec3f {
   var rgb = vec3f(0)                     // one number for every component
   match part {
     0 { rgb = unpack4x8unorm(packed).rgb }
@@ -224,20 +224,20 @@ test "match, vector shorthands, unpack4x8unorm, mix and smoothstep: the same on 
 
 test "match and the shorthands: what doesn't mean the same on both is a compile error" {
   var m = "import \"std/math\" as math\n"
-  expect compileErr("gpu fn f(x: num): num \{ match x \{ 1 \{ return 1 } } return 0 }").has("matches a u32 or an i32 (WGSL's switch), not f32: declare it u32")
-  expect compileErr("gpu fn f(k: u32): num \{ match k \{ 1.5 \{ return 1 } } return 0 }").has("matches whole numbers from 0 to 4294967295")
-  expect compileErr("gpu fn f(k: u32): num \{ match k \{ 0..1000 \{ return 1 } } return 0 }").has("at most 256 numbers")
-  expect compileErr("gpu fn f(k: u32): num \{ while true \{ match k \{ 1 \{ break } } } return 0 }").has("match arm doesn't break its loop")
-  expect compileErr("gpu fn f(x: num): vec3f \{ return vec3f(x, x) }").has("vec3f() takes one number for every component")
+  expect compileErr("gpu fn f(x: f32): f32 \{ match x \{ 1 \{ return 1 } } return 0 }").has("matches a u32 or an i32 (WGSL's switch), not f32: declare it u32")
+  expect compileErr("gpu fn f(k: u32): f32 \{ match k \{ 1.5 \{ return 1 } } return 0 }").has("matches whole numbers from 0 to 4294967295")
+  expect compileErr("gpu fn f(k: u32): f32 \{ match k \{ 0..1000 \{ return 1 } } return 0 }").has("at most 256 numbers")
+  expect compileErr("gpu fn f(k: u32): f32 \{ while true \{ match k \{ 1 \{ break } } } return 0 }").has("match arm doesn't break its loop")
+  expect compileErr("gpu fn f(x: f32): vec3f \{ return vec3f(x, x) }").has("vec3f() takes one number for every component")
   expect compileErr(m + "gpu fn f(a: vec2f, b: vec3f): vec2f \{ return math.mix(a, b, 0.5) }").has("mix() blends values of one type")
-  expect compileErr(m + "gpu fn f(a: vec2f): num \{ return math.smoothstep(0, 1, a) }").has("smoothstep() takes numbers")
+  expect compileErr(m + "gpu fn f(a: vec2f): f32 \{ return math.smoothstep(0, 1, a) }").has("smoothstep() takes numbers")
 }
 
 // A gpu fn calls an imported file's gpu fns (x.name), reads its gpu vars and uses its types (x.Name). Their WGSL
 // comes along, named by that file's stem; a struct keeps its name.
-gpu fn bright(n: vec3f, k: u32): num {
+gpu fn bright(n: vec3f, k: u32): f32 {
   var sun: glow.Light = {dir: vec3f(0, 1, 0), power: 2}
-  return glow.lit(sun, n) * num(k % glow.LEVELS)
+  return glow.lit(sun, n) * f32(k % glow.LEVELS)
 }
 
 test "gpu fns, gpu vars and types of an imported file" {
@@ -250,7 +250,7 @@ test "gpu fns, gpu vars and types of an imported file" {
   expect w.wgsl.find("fn glow_lit") < w.wgsl.find("fn gpu_fns_bright")  // what it calls comes first
 }
 
-gpu fn ripple(p: vec2f, center: vec2f): num { return math.fract(p.distance(center) * 2) }
+gpu fn ripple(p: vec2f, center: vec2f): f32 { return math.fract(p.distance(center) * 2) }
 gpu fn cellOf(p: vec3f): vec3f { return math.fract(floor(p * 4) * 0.37) }
 
 test "math.fract, floor of a vector and v.distance(w): the same on the CPU as in WGSL" {
@@ -266,21 +266,21 @@ test "math.fract, floor of a vector and v.distance(w): the same on the CPU as in
 }
 
 // On the CPU a gpu fn runs as the GPU would: in f32, with u32 + and * that wrap and u32(x) that drops x's fraction.
-gpu fn third(x: num): num { return x / 3 }
-gpu fn wrapped(a: u32, b: u32, x: num): u32 {
+gpu fn third(x: f32): f32 { return x / 3 }
+gpu fn wrapped(a: u32, b: u32, x: f32): u32 {
   var k: u32 = x  // u32(x): the fraction dropped
   return a * b + k
 }
-gpu fn spare(x: num): num { return (x + 100000000) - 100000000 }
+gpu fn spare(x: f32): f32 { return (x + 100000000) - 100000000 }
 
 gpu fn swap(v: vec2f): vec2f {
   var p = v
   p = vec2f(p.y, p.x)  // the whole value, then the assignment, as in WGSL
   return p
 }
-gpu fn exact(): num { return (16777216 + 1) - 16777216 }  // literals alone: computed in double, as WGSL's abstract floats
-gpu fn exactBy(x: num): num { return (x + 1) - x }
-gpu fn square(x: num, y: num): num { return x ** 2 + x ** y }
+gpu fn exact(): f32 { return (16777216 + 1) - 16777216 }  // literals alone: computed in double, as WGSL's abstract floats
+gpu fn exactBy(x: f32): f32 { return (x + 1) - x }
+gpu fn square(x: f32, y: f32): f32 { return x ** 2 + x ** y }
 
 test "gpu fns on the CPU: f32 arithmetic and u32s that wrap" {
   expect third(1) == 0.3333333432674408 && third(1) != 1 / 3
@@ -291,19 +291,19 @@ test "gpu fns on the CPU: f32 arithmetic and u32s that wrap" {
   expect exact() == 1 && exactBy(16777216) == 0
   expect square(3, 1) == 12 && square(-3, 2) != square(-3, 2)  // x ** 2 is x * x; x ** y of a negative x is NaN, as GPUs give
   expect wgsl(square).wgsl.has("return ((l_x * l_x) + pow(l_x, l_y));")
-  expect compileErr("gpu fn f(x: num): num \{ if x > 0 \{ return 1 } }").has("can reach its end without returning")
-  expect compileErr("gpu fn f(x: num): num \{ while true \{ return 1 } }").has("can reach its end without returning")
+  expect compileErr("gpu fn f(x: f32): f32 \{ if x > 0 \{ return 1 } }").has("can reach its end without returning")
+  expect compileErr("gpu fn f(x: f32): f32 \{ while true \{ return 1 } }").has("can reach its end without returning")
   expect compileErr("gpu fn f(k: u32): u32 \{ return k << 32 }").has("shifts by 0 to 31, not 32")
 }
 
 // i32: whole numbers from -2^31 to 2^31 - 1, wrapping through + - * and unary -, as WGSL's i32
 gpu fn steps(a: i32, b: i32): i32 { return a - b * 3 }
-gpu fn half(x: num): i32 {
+gpu fn half(x: f32): i32 {
   var k: i32 = x  // i32(x): toward zero
   return -k >> 1  // >> keeps the sign
 }
-gpu fn spread(k: i32): num { return math.abs(k) + math.min(k, 2) + math.clamp(k, -1, 1) }
-gpu fn rings(k: i32): num {
+gpu fn spread(k: i32): f32 { return math.abs(k) + math.min(k, 2) + math.clamp(k, -1, 1) }
+gpu fn rings(k: i32): f32 {
   match k {
     -1 { return 10 }
     0, 1 { return 20 }
@@ -323,14 +323,14 @@ test "i32: signed whole numbers, the same on the CPU as in WGSL" {
   expect compileErr("gpu fn f(a: i32, b: u32): i32 \{ return a + b }").has("an i32 and a u32 don't mix")
   expect compileErr("gpu fn f(): i32 \{ var k: i32 = 3000000000; return k }").has("3000000000 is not an i32")
   // a u32 or i32 meeting an f32 is [mix]: convert one; a counter over literal bounds and whole literals adapt
-  expect compileErr("gpu fn f(a: u32, b: num): num \{ return a * b }").has("a u32 and an f32 (num) don't mix")
-  expect compileErr("gpu fn f(a: i32): num \{ return a + 0.5 }").has("don't mix")
-  expect run({source: "gpu fn f(a: u32, b: num): num \{ return num(a) * b }\nprint(f(3, 0.5))"}).out == "1.5\n"
+  expect compileErr("gpu fn f(a: u32, b: f32): f32 \{ return a * b }").has("a u32 and an f32 don't mix")
+  expect compileErr("gpu fn f(a: i32): f32 \{ return a + 0.5 }").has("don't mix")
+  expect run({source: "gpu fn f(a: u32, b: f32): f32 \{ return f32(a) * b }\nprint(f(3, 0.5))"}).out == "1.5\n"
   expect run({source: "gpu fn f(a: u32): u32 \{ var s: u32 = 0; for i in 0..4 \{ s += a * i }; return a > 2 ? s : 7 }\nprint(f(3))"}).out == "18\n"
 }
 
 // f32s(n), u32s(n) and i32s(n): a local list of n zeros; [a, b, c]: one of those values (WGSL's array<T, n>)
-gpu fn histogram(x: num): num {
+gpu fn histogram(x: f32): f32 {
   var counts = u32s(4)
   for i in 0..10 {
     var j: u32 = i * x
@@ -338,10 +338,10 @@ gpu fn histogram(x: num): num {
   }
   var weights = [0.5, 1, 2, 4]
   var s = 0
-  for i in 0..counts.len() { s += num(counts[i]) * weights[i] }
+  for i in 0..counts.len() { s += f32(counts[i]) * weights[i] }
   return s
 }
-gpu fn pick(i: u32): num {
+gpu fn pick(i: u32): f32 {
   var a = [1, 2, 3]
   return a[i]
 }
@@ -356,17 +356,17 @@ test "local lists: f32s(n), u32s(n), i32s(n) and [a, b], indexed and set" {
   expect corners() == vec3f(1, 1, 0)
   var w = wgsl(histogram).wgsl
   expect w.has("var l_counts: array<u32, 4> = array<u32, 4>();") && w.has("var l_weights: array<f32, 4> = array<f32, 4>(0.5, 1.0, 2.0, 4.0);")
-  expect compileErr("gpu fn f(): num \{ var a = [1, 2]; var b = a; return b[0] }").has("a is a list: a gpu fn reads its elements (a[i]) and its len(), and doesn't copy, pass or return it")
-  expect compileErr("gpu fn f(): num \{ var a = f32s(0); return a[0] }").has("f32s() in a gpu fn takes how many, a whole number from 1 to 65536")
+  expect compileErr("gpu fn f(): f32 \{ var a = [1, 2]; var b = a; return b[0] }").has("a is a list: a gpu fn reads its elements (a[i]) and its len(), and doesn't copy, pass or return it")
+  expect compileErr("gpu fn f(): f32 \{ var a = f32s(0); return a[0] }").has("f32s() in a gpu fn takes how many, a whole number from 1 to 65536")
   expect compileErr("gpu fn f(): u32 \{ var a: list<u32> = f32s(2); return a[0] }").has("this var is a list<u32>, and f32s() makes f32s")
-  expect compileErr("gpu fn f(): num \{ var a = [vec2f(0)]; a[0].x = 1; return a[0].y }").has("sets a vector's component or a list's whole element")
+  expect compileErr("gpu fn f(): f32 \{ var a = [vec2f(0)]; a[0].x = 1; return a[0].y }").has("sets a vector's component or a list's whole element")
   expect pick(2) == 3 && err(fn() { pick(3) }).has("index 3 of a list of 3 (") && err(fn() { pick(3) }).has("gpu_fns.fut:346, in gpu fn pick)")
 }
 
 // Entry points: gpu vertex fn, gpu fragment fn and gpu compute(x, y, z) fn take the GPU's built-ins (VertexIn,
 // FragmentIn, ComputeIn) and, between vertex and fragment, a struct with position: vec4f. Each runs on the CPU too.
-type Sky = {position: vec4f, h: num, tag: u32}
-type Two = {color: vec4f, glow: vec4f, depth: num}
+type Sky = {position: vec4f, h: f32, tag: u32}
+type Two = {color: vec4f, glow: vec4f, depth: f32}
 gpu vertex fn skyVs(v: VertexIn): Sky {
   var pts = [vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3)]
   var p = pts[v.index]
@@ -399,8 +399,8 @@ test "entry points: stages, their built-ins and what passes between them" {
   expect bad("gpu vertex fn f(i: u32): V \{ return \{position: vec4f(0), h: 0} }").has("a gpu vertex fn takes VertexIn, a struct of its vertex's values, and groups of resources, not i: u32")
   expect bad("gpu vertex fn f(v: VertexIn): vec4f \{ return vec4f(0) }").has("returns a struct with position: vec4f")
   expect bad("type B = \{position: vec4f, on: bool}\ngpu vertex fn f(v: VertexIn): B \{ return \{position: vec4f(0), on: true} }").has("on is a bool (make it a u32)")
-  expect bad("gpu fragment fn f(o: V): num \{ return 1 }").has("returns its pixel's color, a vec4f")
-  expect bad("gpu compute(64) fn f(c: ComputeIn): num \{ return 1 }").has("returns nothing")
+  expect bad("gpu fragment fn f(o: V): f32 \{ return 1 }").has("returns its pixel's color, a vec4f")
+  expect bad("gpu compute(64) fn f(c: ComputeIn): f32 \{ return 1 }").has("returns nothing")
   expect bad("gpu compute fn f(c: ComputeIn) \{ }").has("says its workgroup's size: gpu compute(64) fn")
   expect bad("gpu compute(0) fn f(c: ComputeIn) \{ }").has("each 1 to 1024")
 }
@@ -408,7 +408,7 @@ test "entry points: stages, their built-ins and what passes between them" {
 // A vertex's values from a vertex buffer: a vertex fn's struct of numbers and vectors. How a value passes between
 // stages: linear<T>, flat<T>, centroid<T>, sample<T> and invariant<vec4f> (position's), on the CPU a T.
 type Corner = {at: vec2f, shade: vec3f, id: u32}
-type Lit = {position: invariant<vec4f>, shade: linear<vec3f>, edge: linear<centroid<num>>, near: sample<num>, id: u32, k: flat<num>}
+type Lit = {position: invariant<vec4f>, shade: linear<vec3f>, edge: linear<centroid<f32>>, near: sample<f32>, id: u32, k: flat<f32>}
 gpu vertex fn cornerVs(c: Corner, v: VertexIn): Lit {
   return {position: vec4f(c.at, 0, 1), shade: c.shade, edge: c.at.x, near: 1, id: c.id + v.instance, k: 2}
 }
@@ -424,22 +424,22 @@ test "vertex buffers and interpolation: a vertex fn's struct of values, and how 
   expect wgsl(cornerVs).attributes == ["float32x2", "float32x3", "uint32"] && wgsl(skyVs).attributes == []
   var bad = fn(src) { return compileErr("type V = \{position: vec4f, h: num}\n" + src) }
   expect bad("type W = \{position: vec4f, n: linear<u32>}\ngpu fragment fn f(w: W): vec4f \{ return vec4f(0) }").has("a u32 isn't blended: it passes flat")
-  expect bad("type W = \{position: vec4f, n: flat<sample<num>>}\ngpu fragment fn f(w: W): vec4f \{ return vec4f(0) }").has("a flat value isn't sampled")
-  expect bad("type W = \{position: vec4f, n: invariant<num>}\ngpu fragment fn f(w: W): vec4f \{ return vec4f(0) }").has("invariant is position's")
+  expect bad("type W = \{position: vec4f, n: flat<sample<f32>>}\ngpu fragment fn f(w: W): vec4f \{ return vec4f(0) }").has("a flat value isn't sampled")
+  expect bad("type W = \{position: vec4f, n: invariant<f32>}\ngpu fragment fn f(w: W): vec4f \{ return vec4f(0) }").has("invariant is position's")
   expect bad("type W = \{position: linear<vec4f>}\ngpu fragment fn f(w: W): vec4f \{ return vec4f(0) }").has("position isn't blended")
-  expect bad("type W = \{position: vec4f, n: linear<flat<num>>}\ngpu fragment fn f(w: W): vec4f \{ return vec4f(0) }").has("n is linear already")
+  expect bad("type W = \{position: vec4f, n: linear<flat<f32>>}\ngpu fragment fn f(w: W): vec4f \{ return vec4f(0) }").has("n is linear already")
   expect bad("type W = \{position: vec4f, n: linear<mat2x2f>}\ngpu fragment fn f(w: W): vec4f \{ return vec4f(0) }").has("not mat2x2f")
   expect bad("type A = \{m: mat2x2f}\ngpu vertex fn f(a: A): V \{ return \{position: vec4f(0), h: 0} }").has("takes its vertex's values (from vertex buffers) as a struct of numbers and vectors")
-  expect bad("type A = \{x: num}\ngpu vertex fn f(a: A, b: A): V \{ return \{position: vec4f(0), h: 0} }").has("takes one struct of its vertex's values")
+  expect bad("type A = \{x: f32}\ngpu vertex fn f(a: A, b: A): V \{ return \{position: vec4f(0), h: 0} }").has("takes one struct of its vertex's values")
 }
 
 // Groups: resources an entry point reads and writes, a parameter's type. On the CPU a group is a map of its resources'
 // values, a storage list set in place.
-type Light = {color: vec4f, gain: num}
-type Mote = {at: vec2f, size: num, hits: u32}
+type Light = {color: vec4f, gain: f32}
+type Mote = {at: vec2f, size: f32, hits: u32}
 type Field = {light: uniform<Light>, motes: storage<list<Mote>>, total: storage<list<u32>>}
 type Look = {light: uniform<Light>}
-type Dot = {position: vec4f, size: num}
+type Dot = {position: vec4f, size: f32}
 gpu fn moteOf(f: Field, i: u32): Mote { return f.motes[i] }
 gpu vertex fn dotVs(v: VertexIn, f: Field): Dot {
   var m = moteOf(f, v.instance)
@@ -500,26 +500,26 @@ test "groups: resources an entry point reads and sets, on the CPU a map of their
   var bad = fn(src) { return compileErr("type L = \{c: vec4f}\ntype G = \{u: uniform<L>, s: storage<list<num>>}\n" + src) }
   expect bad("gpu fn i(g: G): u32 \{ return 0 }\ngpu fn f(g: G) \{ g.s[i(g)] = 1 }").has("an assignment's index calls no gpu fn")
   expect bad("gpu fn i(g: G): u32 \{ return 0 }\ngpu fn f(g: G) \{ var v = vec2f(0) v[i(g)] += 1 }").has("put it in a var first")
-  expect bad("type In = \{a: num}\ntype U = \{b: num, i: In}\ntype H = \{u: uniform<U>}\ngpu fn f(h: H) \{ }").has("u: a uniform's struct holds numbers, vectors and matrices")
+  expect bad("type In = \{a: f32}\ntype U = \{b: f32, i: In}\ntype H = \{u: uniform<U>}\ngpu fn f(h: H) \{ }").has("u: a uniform's struct holds numbers, vectors and matrices")
   expect bad("gpu fn f(g: G) \{ g.u }").has("expected '=': a gpu fn's statement g.name sets a storage buffer")
   expect bad("gpu fn f(g: G) \{ 3 }").has("a gpu fn's statements are var, assignment, a call")
   expect bad("gpu fn f(g: G) \{ g.u.c.x = 1 }").has("G.u is a uniform: the GPU only reads it")
   expect bad("type D = \{position: vec4f}\ngpu vertex fn f(v: VertexIn, g: G): D \{ g.s[0] = 1 return \{position: vec4f(0)} }").has("a gpu vertex fn reads storage buffers, and doesn't set them")
-  expect bad("gpu fn f(g: G): num \{ var h = g return 1 }").has("G is a group of resources: a gpu fn reads them (g.name) and passes the group on")
+  expect bad("gpu fn f(g: G): f32 \{ var h = g return 1 }").has("G is a group of resources: a gpu fn reads them (g.name) and passes the group on")
   expect bad("gpu fn f(g: G): G \{ return g }").has("G is a group of resources")
   expect bad("gpu fn f(g: G, h: G) \{ }").has("a gpu fn takes a group once")
-  expect bad("gpu fn f(g: G): num \{ return g.t[0] }").has("'t' is not a field of G")
-  expect bad("gpu fn f(g: G): num \{ var a = g.s return 1 }").has("g.s is a list: a gpu fn reads and sets its elements (g.s[i])")
-  expect bad("type M = \{a: num, u: uniform<L>}\ngpu fn f(m: M) \{ }").has("M has both")
+  expect bad("gpu fn f(g: G): f32 \{ return g.t[0] }").has("'t' is not a field of G")
+  expect bad("gpu fn f(g: G): f32 \{ var a = g.s return 1 }").has("g.s is a list: a gpu fn reads and sets its elements (g.s[i])")
+  expect bad("type M = \{a: f32, u: uniform<L>}\ngpu fn f(m: M) \{ }").has("M has both")
   expect bad("type B = \{on: bool}\ntype H = \{u: uniform<B>}\ngpu fn f(h: H) \{ }").has("u: a uniform holds numbers, vectors, matrices and structs of them: B's on is a bool (use a u32)")
   expect bad("gpu fn f(g: G) \{ g.s = 1 }").has("g.s is a list")
 }
 
 // A resource's value can be the bytes the GPU reads, laid out as WGSL lays out its type: gpuPack(f, "G.r", value)
 // makes them, gpuUnpack(f, "G.r", bytes) reads them back, and a gpu fn reads and sets them where they are.
-type Pad = {b: num, a: vec3f, m: mat3x3f, k: u32}
+type Pad = {b: f32, a: vec3f, m: mat3x3f, k: u32}
 type Pads = {pads: storage<list<Pad>>, one: uniform<Pad>}
-gpu fn padSum(p: Pads, i: u32): num { return p.pads[i].a.z + p.pads[i].m[2].y + p.one.b + num(p.pads.len()) }
+gpu fn padSum(p: Pads, i: u32): f32 { return p.pads[i].a.z + p.pads[i].m[2].y + p.one.b + f32(p.pads.len()) }
 gpu fn padSet(p: Pads, i: u32) { p.pads[i].k += 1; p.pads[i].m[1].x = 9 }
 
 test "packed resources: the bytes a GPU reads, laid out as WGSL lays them out, read and set on the CPU" {
@@ -549,7 +549,7 @@ test "packed resources: the bytes a GPU reads, laid out as WGSL lays them out, r
 // Atomics: a storage buffer's atomic<u32> and atomic<i32> (alone, a struct's fields, a list's elements), read and set
 // by their methods, each at once. On the CPU a number, and invocations run one after another.
 type Marks = {hits: atomic<u32>, low: atomic<i32>}
-type Bins = {c: storage<Marks>, bins: storage<list<atomic<u32>>>, vals: storage<list<num>>}
+type Bins = {c: storage<Marks>, bins: storage<list<atomic<u32>>>, vals: storage<list<f32>>}
 gpu fn bumpBin(t: Bins, b: u32): u32 { return t.bins[b].add(1) }
 gpu compute(64) fn binOf(id: ComputeIn, t: Bins) {
   if id.x >= t.vals.len() { return }
@@ -586,15 +586,15 @@ test "atomics: a storage buffer's, read and set at once by their methods" {
   expect bad("gpu fn f(c: C) \{ }").has("C holds atomics, which are a storage buffer's or workgroup memory's, never a parameter (pass its group)")
   expect bad("type U = \{u: uniform<C>}\ngpu fn f(u: U) \{ }").has("u: a uniform holds no atomics (the GPU only reads it): make it storage<T>")
   expect bad("type D = \{position: vec4f}\ngpu vertex fn v(i: VertexIn, t: T): D \{ t.l[0].add(1) return \{position: vec4f(0)} }").has("a gpu vertex fn doesn't use atomics")
-  expect bad("type A = \{n: storage<atomic<num>>}\ngpu fn f(a: A) \{ }").has("an atomic holds a u32, an i32, a u64 or an i64 (atomic<u32>), not f32")
+  expect bad("type A = \{n: storage<atomic<f32>>}\ngpu fn f(a: A) \{ }").has("an atomic holds a u32, an i32, a u64 or an i64 (atomic<u32>), not f32")
 }
 
 // f16: a half, and vec2h vec3h vec4h, each operation rounded to an f16 on the CPU (WGSL's enable f16)
-type Half = {h: f16, v: vec3h, n: num}
+type Half = {h: f16, v: vec3h, n: f32}
 type HalfBuf = {xs: storage<list<f16>>, h: storage<Half>}
 gpu fn halfOf(x: f16): f16 { return x * 3 + 0.1 }
 gpu fn halfMix(p: Half): vec3h { return p.v * p.h + vec3h(vec3f(p.n)) }
-gpu fn halfWide(x: f16, y: num): num { return x + y }
+gpu fn halfWide(x: f16, y: f32): f32 { return x + y }
 gpu fn halfBig(x: f16): f16 { return x * 2 }
 gpu fn halfStore(b: HalfBuf, i: u32) { b.xs[i] = b.xs[i] * 3 + b.h.h }
 
@@ -624,9 +624,9 @@ test "f16: halves and their vectors, each operation rounded to an f16" {
 
 // Workgroup memory, barriers and subgroups: a compute fn's workgroup runs together on the CPU (gpuDispatch), meeting
 // where the GPU's invocations meet
-type Scratch = {vals: workgroup<list<num>, 8>, count: workgroup<atomic<u32>>}
-type Spans = {ins: storage<list<num>>, outs: storage<list<num>>, ids: storage<list<u32>>}
-gpu fn neighbour(w: Scratch, i: u32): num {  // a helper reads workgroup memory, after its caller's barrier
+type Scratch = {vals: workgroup<list<f32>, 8>, count: workgroup<atomic<u32>>}
+type Spans = {ins: storage<list<f32>>, outs: storage<list<f32>>, ids: storage<list<u32>>}
+gpu fn neighbour(w: Scratch, i: u32): f32 {  // a helper reads workgroup memory, after its caller's barrier
   return w.vals[(i + 1) % 8]
 }
 gpu compute(8) fn rotate(c: ComputeIn, s: SubgroupIn, w: Scratch, io: Spans) {
@@ -670,8 +670,8 @@ test "workgroup memory, barriers and subgroups: a workgroup's invocations run to
   expect bad("type D = \{position: vec4f}\ngpu vertex fn v(i: VertexIn, w: W): D \{ return \{position: vec4f(0)} }").has("doesn't take workgroup memory (w: W)")
   expect bad("type D = \{position: vec4f}\ngpu fragment fn f(d: D): vec4f \{ workgroupBarrier() return vec4f(0) }").has("workgroupBarrier() is a compute fn's")
   expect bad("type D = \{position: vec4f}\ngpu fragment fn f(d: D): vec4f \{ return vec4f(subgroupAdd(1)) }").has("subgroupAdd() is a compute fn's here")
-  expect bad("type M = \{t: workgroup<num>, u: uniform<num>}\ngpu fn f(m: M) \{ }").has("a group of workgroup memory holds only workgroup<T>s")
-  expect bad("type M = \{t: workgroup<list<num>>}\ngpu fn f(m: M) \{ }").has("workgroup memory's list has a size, written out")
+  expect bad("type M = \{t: workgroup<f32>, u: uniform<f32>}\ngpu fn f(m: M) \{ }").has("a group of workgroup memory holds only workgroup<T>s")
+  expect bad("type M = \{t: workgroup<list<f32>>}\ngpu fn f(m: M) \{ }").has("workgroup memory's list has a size, written out")
   expect bad("gpu fn f(): u32 \{ return subgroupShuffle(1) }").has("subgroupShuffle")
   expect bad("gpu fn f(): u32 \{ return subgroupAnd(1.5) }").has("subgroupAnd() takes a u32 or an i32")
 }
@@ -681,7 +681,7 @@ test "workgroup memory, barriers and subgroups: a workgroup's invocations run to
 // what they rule out (an if's branch, a ?:'s side, a match's other arms) dropped, and with it the resources only that used.
 type Shade = {tint: uniform<vec4f>}
 type Cache = {parts: storage<list<vec4f>>}
-gpu fn tone(c: vec4f, mode: const<u32>, gain: const<num>): vec4f {
+gpu fn tone(c: vec4f, mode: const<u32>, gain: const<f32>): vec4f {
   var r = vec4f(1)
   match mode {
     0 { r = c * gain }
@@ -690,7 +690,7 @@ gpu fn tone(c: vec4f, mode: const<u32>, gain: const<num>): vec4f {
   }
   return r
 }
-type Fx = {position: vec4f, k: num}
+type Fx = {position: vec4f, k: f32}
 gpu vertex fn fxVs(v: VertexIn, ca: Cache, cached: const<bool>): Fx {
   var p = vec4f(0)
   if cached { p = ca.parts[v.index] } else if v.index > 2 { p = vec4f(1) }
@@ -701,7 +701,7 @@ gpu fragment fn fxFs(o: Fx, s: Shade, lit: const<bool>, mode: const<u32>): vec4f
   if lit && mode < 2 { c = s.tint.x * tone(c, mode, 2) }
   return tone(c, mode + 1, 0.5)
 }
-gpu fn twice(x: num): num { return tone(vec4f(x), 0, 2).x }
+gpu fn twice(x: f32): f32 { return tone(vec4f(x), 0, 2).x }
 
 test "const parameters: plain ones on the CPU, each set of values its own WGSL" {
   var shade = {tint: vec4f(3)}
@@ -725,10 +725,10 @@ test "const parameters: plain ones on the CPU, each set of values its own WGSL" 
   expect err(fn() { wgslFor(fxFs, {lit: 1, mode: 0}) }).has("fxFs's lit is a bool, got number")
   expect err(fn() { wgslFor(fxFs, {lit: true, mode: 0, more: 1}) }).has("none of these gpu fns takes const more")
   var bad = fn(src) { return compileErr(src) }
-  expect bad("gpu fn f(k: const<vec2f>): num \{ return 1 }").has("a const parameter is a bool, u32, i32 or num, not vec2f")
+  expect bad("gpu fn f(k: const<vec2f>): f32 \{ return 1 }").has("a const parameter is a bool, u32, i32 or f32, not vec2f")
   expect bad("gpu fn f(k: const<u32>): u32 \{ k = 2 return k }").has("k is const: its value is fixed when the shader is made")
   expect bad("gpu fn f(k: const<u32>): u32 \{ return k }\ngpu fn g(x: u32): u32 \{ return f(x) }").has("f's k is const: pass a value known when the shader is made")
-  expect bad("gpu fn f(k: const<num>): num \{ return k }\ngpu fn g(x: const<num>): num \{ return f(x / 2) }").has("f's k is const")
+  expect bad("gpu fn f(k: const<f32>): f32 \{ return k }\ngpu fn g(x: const<f32>): f32 \{ return f(x / 2) }").has("f's k is const")
 }
 
 // Immediates: immediate<T>, an entry point's parameter each draw sets (std/gpu's p.immediates), read by every stage of
@@ -739,7 +739,7 @@ gpu vertex fn pushVs(v: VertexIn, p: immediate<Push>): Pushed {
   return {position: vec4f(p.offset + vec2f(v.index, 0), 0, 1), c: p.tint}
 }
 gpu fragment fn pushFs(o: Pushed, p: immediate<Push>): vec4f { return o.c + vec4f(0, 0, 0, p.id) }
-gpu compute(4) fn pushRun(c: ComputeIn, s: Cache, k: immediate<num>) { s.parts[c.x] = vec4f(k) }
+gpu compute(4) fn pushRun(c: ComputeIn, s: Cache, k: immediate<f32>) { s.parts[c.x] = vec4f(k) }
 
 test "immediates: a var<immediate> in WGSL, a plain value on the CPU" {
   var push = {offset: vec2f(1, 2), tint: vec4f(0.5), id: 3}
@@ -753,8 +753,8 @@ test "immediates: a var<immediate> in WGSL, a plain value on the CPU" {
   expect wgsl(twice).immediate == nil
   expect gpuPack(pushVs, "immediate", push).bytes() == 48 && gpuUnpack(pushFs, "immediate", gpuPack(pushVs, "immediate", push)) == push
   var bad = fn(src) { return compileErr(src) }
-  expect bad("gpu fn f(k: immediate<num>): num \{ return k }").has("immediate<T> is an entry point's parameter (a gpu vertex, fragment or compute fn's): a gpu fn it calls takes a T")
-  expect bad("gpu compute(1) fn f(c: ComputeIn, a: immediate<num>, b: immediate<num>) \{}").has("a gpu fn takes one immediate<T>: put its values in one struct")
+  expect bad("gpu fn f(k: immediate<f32>): f32 \{ return k }").has("immediate<T> is an entry point's parameter (a gpu vertex, fragment or compute fn's): a gpu fn it calls takes a T")
+  expect bad("gpu compute(1) fn f(c: ComputeIn, a: immediate<f32>, b: immediate<f32>) \{}").has("a gpu fn takes one immediate<T>: put its values in one struct")
   expect bad("gpu compute(1) fn f(c: ComputeIn, a: immediate<bool>) \{}").has("an immediate<T> is a number, vector or matrix, or a struct of them, not bool")
 }
 
@@ -781,9 +781,9 @@ test "tables: textures by index, a list of images on the CPU, std/gpu's helpers 
   expect wgsl(spineLevels).tableOps == ["height", "levels"]
   expect err(fn() { shelfFs({position: vec4f(0), uv: vec2f(0.5), k: 0}, {books: red, nearest: {}}) }).has(".books must be list, got a map")
   var bad = fn(src) { return compileErr(src) }
-  expect bad("type T = \{t: table<sampler, 4>}\ngpu fn f(g: T): num \{ return 1 }").has("a table holds textures: table<texture2d, n> or table<texture2d<unfilterable>, n>")
-  expect bad("type T = \{t: table<texture2d>}\ngpu fn f(g: T): num \{ return 1 }").has("a table has a size, the most textures it holds, from 1 to 1024")
-  expect bad("type T = \{t: table<texture2d, 2>, u: table<texture2d, 2>}\ngpu fn f(g: T): num \{ return 1 }").has("a group has one table of textures")
+  expect bad("type T = \{t: table<sampler, 4>}\ngpu fn f(g: T): f32 \{ return 1 }").has("a table holds textures: table<texture2d, n> or table<texture2d<unfilterable>, n>")
+  expect bad("type T = \{t: table<texture2d>}\ngpu fn f(g: T): f32 \{ return 1 }").has("a table has a size, the most textures it holds, from 1 to 1024")
+  expect bad("type T = \{t: table<texture2d, 2>, u: table<texture2d, 2>}\ngpu fn f(g: T): f32 \{ return 1 }").has("a group has one table of textures")
   expect bad("type T = \{t: table<texture2d, 2>}\ngpu fn f(g: T): vec4f \{ var x = g.t return vec4f(0) }").has("t is a table of textures: a gpu fn reads one by its index")
   expect bad("type T = \{t: table<texture2d, 2>}\ngpu fn f(g: T): u32 \{ var x = g.t[0] return 0 }").has("a table's texture is read with its methods")
 }
@@ -791,8 +791,8 @@ test "tables: textures by index, a list of images on the CPU, std/gpu's helpers 
 gpu fn quot(a: u32, b: u32): u32 { return a / b }
 gpu fn row(v: u32): u32 { var k: u32 = v / 36 return k }
 gpu fn squot(a: i32, b: i32): i32 { return a / b }
-gpu fn ratio(v: u32): num { return num(v) / 36 }
-gpu fn wholeRatio(v: u32): num { return v / 36 }
+gpu fn ratio(v: u32): f32 { return f32(v) / 36 }
+gpu fn wholeRatio(v: u32): f32 { return v / 36 }
 
 test "a quotient of whole numbers wanted whole is their whole division, as u32(a / b) is in fut" {
   expect quot(4294967295, 3) == 1431655765 && quot(5, 0) == 5 && row(71) == 1 && row(72) == 2
@@ -810,7 +810,7 @@ gpu fn corner(face: u32, k: u32): vec3f {
   q[(axis + 2) % 3] += k >= 2 ? 1 : 0
   return q - 0.5
 }
-gpu fn glowOf(sun: glow.Light): num { return glow.lit(sun, vec3f(0, 1, 0)) + corner(0, 0).x }
+gpu fn glowOf(sun: glow.Light): f32 { return glow.lit(sun, vec3f(0, 1, 0)) + corner(0, 0).x }
 
 test "v[i] = e: a component by index, the same on the CPU as in WGSL" {
   expect corner(0, 0) == vec3f(-0.5, -0.5, -0.5)
@@ -833,7 +833,7 @@ test "wgsl([f, g]): several gpu fns in one shader, what they share declared once
 // Derivatives: how a fragment's value changes to the next pixel, from the quad of 4 pixels the GPU runs it on
 // (gpuQuad(f, lanes) on the CPU: (x, y), (x+1, y), (x, y+1), (x+1, y+1)). A pixel that discards still runs, as a helper,
 // for its neighbours' derivatives.
-type Ramp = {position: vec4f, t: num}
+type Ramp = {position: vec4f, t: f32}
 gpu fragment fn rampFs(r: Ramp, f: FragmentIn): vec4f {
   var v = f.coord.x * f.coord.y
   if r.t > 1 { discard }
@@ -844,7 +844,7 @@ gpu fragment fn splitFs(r: Ramp): vec4f {
   if r.t > 0.5 { return vec4f(d) }
   return vec4f(0)
 }
-gpu fn slope(x: num): num { return math.fwidth(x * x) }
+gpu fn slope(x: f32): f32 { return math.fwidth(x * x) }
 
 test "derivatives: a fragment's, from its quad of pixels; elsewhere 0" {
   var lane = fn(x, y, t) { return [{position: vec4f(0), t: t}, {coord: vec4f(x + 0.5, y + 0.5, 0, 1), front: true}] }
@@ -858,20 +858,20 @@ test "derivatives: a fragment's, from its quad of pixels; elsewhere 0" {
   expect even[0] == vec4f(2) && even[3] == vec4f(2)
   var mixed = gpuQuad(splitFs, [at(0), at(1), at(4), at(1)])
   expect mixed[0] == vec4f(0) && mixed[1] == vec4f(0) && mixed[2] == vec4f(4)
-  var inIf = compileErr("import \"std/math\" as math\ntype R = \{position: vec4f, t: num}\ngpu fragment fn f(r: R): vec4f \{\n  if r.t > 0.5 \{ return vec4f(math.dpdy(r.t)) }\n  return vec4f(0)\n}")
+  var inIf = compileErr("import \"std/math\" as math\ntype R = \{position: vec4f, t: f32}\ngpu fragment fn f(r: R): vec4f \{\n  if r.t > 0.5 \{ return vec4f(math.dpdy(r.t)) }\n  return vec4f(0)\n}")
   expect inIf.has("dpdy(), which takes derivatives from a quad of 4 invocations") && inIf.has("under the if at line 4") && inIf.has("[gpu-uniformity]")
   expect err(fn() { gpuQuad(splitFs, [at(0)]) }).has("lanes is a list of 4 pixels' arguments")
   expect err(fn() { gpuQuad(splitFs, [at(0), at(0), at(0), lane(0, 0, 0)]) }).has("each lane is a list of splitFs's 1 arguments")
   var w = wgsl(rampFs).wgsl
   expect w.has("dpdxFine(") && w.has("fwidthCoarse(") && w.has("dpdx(")
-  expect compileErr("import \"std/math\" as math\ngpu compute(64) fn f(c: ComputeIn) \{ var k = math.fwidth(num(c.x) * 1.5) }").has("math.fwidth() is a fragment's (it compares neighbouring pixels): this is a gpu compute fn")
+  expect compileErr("import \"std/math\" as math\ngpu compute(64) fn f(c: ComputeIn) \{ var k = math.fwidth(f32(c.x) * 1.5) }").has("math.fwidth() is a fragment's (it compares neighbouring pixels): this is a gpu compute fn")
 }
 
 // Textures and samplers: on the CPU a texture is an image ({width, height, format, levels: [each level's bytes]}) and a
 // sampler a map of its fields, read and filtered as WebGPU says.
 type Tex = {albedo: texture2d, smooth: sampler}
-gpu fn texAt(m: Tex, uv: vec2f, level: num): vec4f { return m.albedo.sampleLevel(m.smooth, uv, level) }
-gpu fn texGrad(m: Tex, uv: vec2f, d: num): vec4f { return m.albedo.sampleGrad(m.smooth, uv, vec2f(d, 0), vec2f(0, d)) }
+gpu fn texAt(m: Tex, uv: vec2f, level: f32): vec4f { return m.albedo.sampleLevel(m.smooth, uv, level) }
+gpu fn texGrad(m: Tex, uv: vec2f, d: f32): vec4f { return m.albedo.sampleGrad(m.smooth, uv, vec2f(d, 0), vec2f(0, d)) }
 gpu fn texel(m: Tex, x: u32, y: u32, level: u32): vec4f { return m.albedo.load(x, y, level) }
 gpu fn texSize(m: Tex, level: u32): u32 { return m.albedo.width(level) * 100 + m.albedo.height(level) * 10 + m.albedo.levels() }
 gpu fragment fn texFs(m: Tex, f: FragmentIn): vec4f { return m.albedo.sampleBias(m.smooth, f.coord.xy / 4, -1) }
@@ -915,7 +915,7 @@ test "textures: load, sample, filter and address as WebGPU does, on the CPU" {
 }
 
 // A fragment fn's colors, a pass's target each (g.pass({targets: [...]})), and its depth
-type Gbuf = {albedo: vec4f, normal: vec4f, depth: num}
+type Gbuf = {albedo: vec4f, normal: vec4f, depth: f32}
 gpu fragment fn gbufFs(f: FragmentIn): Gbuf { return {albedo: vec4f(1), normal: vec4f(0, 0, 1, 0), depth: f.coord.z} }
 gpu fragment fn plainFs(f: FragmentIn): vec4f { return f.coord }
 
@@ -941,7 +941,7 @@ gpu fragment fn idFs(f: FragmentIn): Ids { return {id: f.coord.x, shade: vec4f(1
 type IdTex = {t: texture2d<u32>}
 gpu fn idAt(d: IdTex, x: u32): u32 { return d.t.load(x, 0, 0) }
 type DepthTex = {t: texture2d<unfilterable>}
-gpu fn readDepth(d: DepthTex): num { return d.t.load(0, 0, 0).x }
+gpu fn readDepth(d: DepthTex): f32 { return d.t.load(0, 0, 0).x }
 
 // gpuDraw: a draw on the CPU. The triangles of a quad cover each pixel once (the top-left rule takes a shared edge's
 // pixels for one of them), and its picture is the pixels' fragments, depth-tested and blended.
@@ -949,8 +949,8 @@ type Hits = {hits: storage<list<u32>>}
 type Spot = {position: vec4f, tint: vec4f}
 gpu vertex fn spotVs(v: VertexIn): Spot {
   var corners = [vec2f(-1, -1), vec2f(1, -1), vec2f(1, 1), vec2f(-1, -1), vec2f(1, 1), vec2f(-1, 1)]
-  var p = corners[v.index % 6] * (0.5 + num(v.instance) * 0.25)
-  return {position: vec4f(p, 0.5 - num(v.instance) * 0.25, 1), tint: vec4f(v.instance, 0.5, 1 - num(v.instance), 0.5)}
+  var p = corners[v.index % 6] * (0.5 + f32(v.instance) * 0.25)
+  return {position: vec4f(p, 0.5 - f32(v.instance) * 0.25, 1), tint: vec4f(v.instance, 0.5, 1 - f32(v.instance), 0.5)}
 }
 gpu fragment fn countFs(s: Spot, h: Hits, f: FragmentIn): vec4f {
   var x: u32 = f.coord.x
@@ -984,8 +984,8 @@ test "gpuDraw: each pixel of a quad once; depth, blending and what it says is wr
 }
 
 // A word's bits: an f32's as a u32 and back (WGSL's bitcast), and a u32's bits counted
-type Bits = {bits: u32, back: num, ones: u32, zeros: u32}
-gpu fn bitsOf(x: num, u: u32): Bits { return {bits: f32Bits(x), back: f32FromBits(u), ones: countOneBits(u), zeros: countLeadingZeros(u)} }
+type Bits = {bits: u32, back: f32, ones: u32, zeros: u32}
+gpu fn bitsOf(x: f32, u: u32): Bits { return {bits: f32Bits(x), back: f32FromBits(u), ones: countOneBits(u), zeros: countLeadingZeros(u)} }
 
 test "bits: an f32's as a u32 and back, and a u32's counted, in plain code as in a gpu fn" {
   expect f32Bits(1.5) == 0x3fc00000 && f32FromBits(0x3fc00000) == 1.5 && f32FromBits(f32Bits(0.1)) == f32s([0.1])[0] && f32Bits(-0.0) == 0x80000000
@@ -995,16 +995,16 @@ test "bits: an f32's as a u32 and back, and a u32's counted, in plain code as in
   var w = wgsl(bitsOf).wgsl
   expect w.has("bitcast<u32>(l_x)") && w.has("bitcast<f32>(l_u)") && w.has("countOneBits(l_u)") && w.has("countLeadingZeros(l_u)")
   expect err(fn() { countOneBits(1.5) }).has("countOneBits() takes a u32")
-  expect compileErr("gpu fn f(x: num): u32 \{ return countOneBits(x) }").has("countOneBits() takes a u32")
+  expect compileErr("gpu fn f(x: f32): u32 \{ return countOneBits(x) }").has("countOneBits() takes a u32")
 }
 
 // Gangs: gpuDispatch runs up to 64 invocations at once (lanes: n; 1: one after another), each node for the lanes
 // that reach it, so divergent ifs, loops that break and continue at different times, early returns, switches and
 // lists read and set at each lane's own index give the bits one at a time gives
 type Mixed = {p: vec3f, k: u32, tag: i32}
-type GangIo = {xs: storage<list<num>>, ms: storage<list<Mixed>>, out: storage<list<num>>, words: storage<list<u32>>, count: storage<list<atomic<u32>>>, h: storage<list<f16>>}
+type GangIo = {xs: storage<list<f32>>, ms: storage<list<Mixed>>, out: storage<list<f32>>, words: storage<list<u32>>, count: storage<list<atomic<u32>>>, h: storage<list<f16>>}
 gpu var STEPS: list<list<u32>> = [[1, 2, 3], [5, 8, 13], [21, 34, 55]]
-gpu fn firstOver(x: num, limit: num): num {
+gpu fn firstOver(x: f32, limit: f32): f32 {
   var s = 0.0
   for i in 0..32 {
     s += x*i
@@ -1033,15 +1033,15 @@ gpu compute(16) fn gangs(c: ComputeIn, io: GangIo) {
   }
   var acc = 0.0
   for j in 0..8 {
-    if j >= num(top) { break }
-    acc += num(stack[j])*0.5
+    if j >= f32(top) { break }
+    acc += f32(stack[j])*0.5
   }
   var w = wobble(m.p*x, m.k + i)
   var ii: i32 = i
   var t = m.tag*(ii - 20) % 7
   var sel = x > 0.5 && (i & 1) == 1 ? w.length() : (x < 0.2 || m.k == 3 ? w.normalize().x : math.smoothstep(0.1, 0.9, x))
   var mat = mat3x3f(w, w.zxy, vec3f(1, 2, 3))*vec3f(x, 1, 2)
-  io.out[i] = acc + firstOver(x + 0.01, 3) + sel + num(t) + mat.dot(vec3f(0.25)) + num(STEPS[i % 3][(i/3) % 3]) + math.sin(x*9) + math.pow(x, 1.5)
+  io.out[i] = acc + firstOver(x + 0.01, 3) + sel + f32(t) + mat.dot(vec3f(0.25)) + f32(STEPS[i % 3][(i/3) % 3]) + math.sin(x*9) + math.pow(x, 1.5)
   var whole: u32 = acc
   io.words[i] = (i << 4) ^ (top*2654435761) + whole % 5 + countOneBits(i)
   if acc > 3 { io.count[0].add(1) }
@@ -1076,13 +1076,13 @@ test "gangs: invocations run at once, divergent, as one at a time does" {
 
 // a draw's vertices and fragments in gangs: three overlapping triangles, a fragment fn that loops, breaks and
 // discards by pixel, the same picture (and depth) whatever the gang's size
-type Wavy = {position: vec4f, uv: vec2f, shade: num}
+type Wavy = {position: vec4f, uv: vec2f, shade: f32}
 gpu vertex fn wavyVs(v: VertexIn): Wavy {
   var t = v.index / 3
   var k = v.index % 3
-  var a = num(t) * 2.1 + num(k) * 2.0944
-  var r = 0.9 - num(t) * 0.2
-  return {position: vec4f(math.cos(a) * r, math.sin(a) * r, 0.2 + num(t) * 0.25, 1), uv: vec2f(k == 1 ? 1 : 0, k == 2 ? 1 : 0), shade: num(t) * 0.3}
+  var a = f32(t) * 2.1 + f32(k) * 2.0944
+  var r = 0.9 - f32(t) * 0.2
+  return {position: vec4f(math.cos(a) * r, math.sin(a) * r, 0.2 + f32(t) * 0.25, 1), uv: vec2f(k == 1 ? 1 : 0, k == 2 ? 1 : 0), shade: f32(t) * 0.3}
 }
 gpu fragment fn wavyFs(w: Wavy, f: FragmentIn): vec4f {
   var s = 0.0
@@ -1119,8 +1119,8 @@ test "gangs: a draw's vertices and fragments, divergent and discarding, as one a
 
 // a workgroup a gang where its invocations meet: barriers, workgroup memory and subgroups' operations, the same bits
 // as one invocation at a time meeting there
-type Tree = {part: workgroup<list<num>, 32>}
-type TreeIo = {xs: storage<list<num>>, sums: storage<list<num>>, scans: storage<list<num>>, ids: storage<list<u32>>}
+type Tree = {part: workgroup<list<f32>, 32>}
+type TreeIo = {xs: storage<list<f32>>, sums: storage<list<f32>>, scans: storage<list<f32>>, ids: storage<list<u32>>}
 gpu compute(32) fn treeSum(c: ComputeIn, s: SubgroupIn, t: Tree, io: TreeIo) {
   var x = io.xs[c.x]
   t.part[c.local] = x
@@ -1212,9 +1212,9 @@ gpu compute(4) fn counted(c: ComputeIn, k: Counts) {
 }
 gpu fn twice64(x: u64): u64 { return x * 2 }
 gpu fn negated(x: i64): i64 { return -x }
-gpu fn wideFloat(x: u64): num { return x }
-gpu fn fromFloat(f: num): i64 { return f }
-gpu fn unsignedOf(f: num): u64 { return f }
+gpu fn wideFloat(x: u64): f32 { return x }
+gpu fn fromFloat(f: f32): i64 { return f }
+gpu fn unsignedOf(f: f32): u64 { return f }
 gpu fn halves(x: u64): u32 {
   var lo: u32 = x
   var hi: u32 = x >> 32
@@ -1256,16 +1256,16 @@ test "u64 and i64: 64-bit whole numbers, as WGSL's u32s make them" {
   var tw = wgsl(wideTally).wgsl
   expect tw.has("WideTally_total: array<atomic<u32>, 2>") && tw.has("let lo = atomicAdd(&WideTally_total[0], v.x);")
   expect compileErr("gpu fn f(a: u64, b: i32): u64 \{ return a + b }").has("a u64 and a i32 don't mix")
-  expect compileErr("gpu fn f(a: u64, b: num): u64 \{ return a * b }").has("a u64 and a f32 don't mix")
+  expect compileErr("gpu fn f(a: u64, b: f32): u64 \{ return a * b }").has("a u64 and a f32 don't mix")
   expect compileErr("gpu fn f(a: u64): u64 \{ return a << 64 }").has("a u64 shifts by 0 to 63")
-  expect compileErr("gpu fn f(a: u64): num \{ return sqrt(a) }").has("sqrt() takes floats (or i32s), not a u64")
+  expect compileErr("gpu fn f(a: u64): f32 \{ return sqrt(a) }").has("sqrt() takes floats (or i32s), not a u64")
   expect compileErr("type T = \{n: storage<atomic<u64>>}\ngpu compute(1) fn f(c: ComputeIn, t: T) \{ t.n.max(1) }").has("for the most of 64-bit values")
 }
 
 // Threads: gpuDispatch spreads the workgroups across the cores (threads: n; 1, one thread), each thread a range of them
 // with workgroup memory of its own; the same bits as one thread, atomics but in the order they come
-type Spread = {xs: storage<list<num>>, out: storage<list<num>>, words: storage<list<u32>>, hits: storage<list<atomic<u32>>>, next: storage<list<atomic<u32>>>, order: storage<list<u32>>, wide: storage<atomic<u64>>}
-type SpreadTile = {part: workgroup<list<num>, 64>}
+type Spread = {xs: storage<list<f32>>, out: storage<list<f32>>, words: storage<list<u32>>, hits: storage<list<atomic<u32>>>, next: storage<list<atomic<u32>>>, order: storage<list<u32>>, wide: storage<atomic<u64>>}
+type SpreadTile = {part: workgroup<list<f32>, 64>}
 gpu compute(64) fn spreadWork(c: ComputeIn, t: SpreadTile, io: Spread) {
   var x = io.xs[c.x]
   t.part[c.local] = x
@@ -1332,15 +1332,15 @@ test "threads: workgroups spread across the cores, the same bits as one thread" 
 // varies when it comes from a stage's inputs, from what invocations set, or from control flow that varies. Barriers,
 // subgroup operations and derivatives need uniform control flow; uniform<T> says a value is uniform, and the compiler
 // checks it. A gang works a uniform value out once for all its lanes, the same bits as each lane working it out.
-type UniIo = {xs: storage<list<num>>, ks: storage<list<num>>, out: storage<list<num>>}
-type UniPar = {scale: uniform<num>, n: uniform<u32>}
-gpu fn waves(x: num, k: uniform<num>, n: uniform<u32>): num {
+type UniIo = {xs: storage<list<f32>>, ks: storage<list<f32>>, out: storage<list<f32>>}
+type UniPar = {scale: uniform<f32>, n: uniform<u32>}
+gpu fn waves(x: f32, k: uniform<f32>, n: uniform<u32>): f32 {
   var acc = 0.0
-  for i in 0..n { acc += math.sin(k * num(i)) * x }  // (n uniform: every invocation loops as often)
+  for i in 0..n { acc += math.sin(k * f32(i)) * x }  // (n uniform: every invocation loops as often)
   return acc
 }
 gpu compute(16) fn uniWork(c: ComputeIn, io: UniIo, p: UniPar) {
-  var k: uniform<num> = p.scale * 1.25 + io.ks[2]  // read-only storage at a uniform place
+  var k: uniform<f32> = p.scale * 1.25 + io.ks[2]  // read-only storage at a uniform place
   var m = math.cos(k) * sqrt(k * k + 1.0)
   var x = io.xs[c.x]
   if x > 0.5 { x = x * m } else { x = waves(x, k, p.n) + m }
@@ -1364,13 +1364,13 @@ test "uniform and varying: what a gang works out once, the same bits; uniform<T>
   expect each[0][3] != 0 && math.abs(waves(2, 0.5, 3) - 2 * (math.sin(0.5) + math.sin(1))) < 1e-5  // on the CPU, a plain parameter
   var bad = fn(src) { return compileErr("import \"std/math\" as math\n" + src) }
   // a uniform<T> parameter given a varying value; a uniform var set from one, or under control flow that varies
-  var e = bad("gpu fn g(x: num, k: uniform<num>): num \{ return x * k }\ngpu compute(64) fn f(c: ComputeIn) \{ var y = g(1, c.x) }")
+  var e = bad("gpu fn g(x: f32, k: uniform<f32>): f32 \{ return x * k }\ngpu compute(64) fn f(c: ComputeIn) \{ var y = g(1, c.x) }")
   expect e.has("g's k is uniform<f32>, the same for every invocation, but c.x varies across invocations: it comes from c.x [gpu-uniformity]") && e.has(":3:")
   expect bad("gpu compute(64) fn f(c: ComputeIn) \{ var k: uniform<u32> = c.local * 2 }").has("k is uniform<u32>, the same for every invocation, but c.local * 2 varies")
   expect bad("gpu compute(64) fn f(c: ComputeIn) \{ var k: uniform<u32> = 0\n  if c.x > 2 \{ k = 1 } }").has("k is uniform<u32>, the same for every invocation, but it's under the if at line 3")
-  expect bad("gpu compute(64) fn f(c: ComputeIn) \{ var k: uniform<list<num>> = [1] }").has("uniform<T> holds a number")
+  expect bad("gpu compute(64) fn f(c: ComputeIn) \{ var k: uniform<list<f32>> = [1] }").has("uniform<T> holds a number")
   expect bad("gpu compute(64) fn f(c: uniform<ComputeIn>) \{ }").has("uniform<T> is a gpu fn's parameter, which its callers give")
-  expect bad("type G = \{a: uniform<num>}\ngpu fn f(g: uniform<G>) \{ }").has("a group is a parameter as it is")
+  expect bad("type G = \{a: uniform<f32>}\ngpu fn f(g: uniform<G>) \{ }").has("a group is a parameter as it is")
   // barriers and subgroup operations where control flow varies, here or in a fn called there; a varying loop's break
   expect bad("gpu fn meet() \{ workgroupBarrier() }\ngpu compute(64) fn f(c: ComputeIn) \{\n  if c.local == 0 \{ meet() } }").has("this call of meet() reaches workgroupBarrier(), which runs only in uniform control flow")
   expect bad("gpu compute(64) fn f(c: ComputeIn) \{\n  for i in 0..4 \{ if c.x > i \{ break }\n    workgroupBarrier() } }").has("workgroupBarrier(), which runs only in uniform control flow")
@@ -1385,14 +1385,14 @@ test "uniform and varying: what a gang works out once, the same bits; uniform<T>
 // lane, each operation a loop over them (SIMD). Divergent ifs, loops and returns, calls of gpu fns, switches, vectors'
 // components and storage lists (their bytes or fut lists) give the bits one invocation at a time gives, and an
 // index out of range the same error; what it can't make (atomics, local lists, u64s, f16s, textures) runs as above.
-type VecIo = {xs: storage<list<num>>, ps: storage<list<vec4f>>, out: storage<list<num>>, words: storage<list<u32>>, back: storage<list<vec4f>>}
-type VecPar = {scale: uniform<num>, n: uniform<u32>}
-gpu fn bump(x: num, k: u32): num {
+type VecIo = {xs: storage<list<f32>>, ps: storage<list<vec4f>>, out: storage<list<f32>>, words: storage<list<u32>>, back: storage<list<vec4f>>}
+type VecPar = {scale: uniform<f32>, n: uniform<u32>}
+gpu fn bump(x: f32, k: u32): f32 {
   var s = 0.0
   for j in 0..16 {
     if j % 3 == 2 { continue }
     s += x * j
-    if s > num(k) { return j }
+    if s > f32(k) { return j }
   }
   return -s
 }
@@ -1405,7 +1405,7 @@ gpu fn bits(n: u32): u32 {
   }
   return steps
 }
-gpu fn guarded(io: VecIo, k: u32): num {
+gpu fn guarded(io: VecIo, k: u32): f32 {
   if k >= 100 { return -1 }
   return io.xs[k]
 }
@@ -1427,7 +1427,7 @@ gpu compute(16) fn vecWork(c: ComputeIn, io: VecIo, p: VecPar) {
   var e = 0.0
   if x > 0.7 { e = bump(x, 5) } else if x > 0.3 { e = bump(x * 2, 3) + p.scale } else { e = sqrt(x) / 3 }
   e += guarded(io, i * 2) * 3 + guarded(io, i + 1)
-  io.out[i] = r + nb + e + num(t) + v.x * p.scale + floor(x * 7) + num(u) / 7
+  io.out[i] = r + nb + e + f32(t) + v.x * p.scale + floor(x * 7) + f32(u) / 7
   var tt: u32 = t + 10
   io.words[i] = w + bits(i + 1) * 65536 + tt
   io.back[i] = vec4f(v, r)
@@ -1461,10 +1461,10 @@ test "compiled gangs: a compute fn made into code for 64 invocations at once, th
 }
 
 // What may cost: wgsl(f).notes (fut check's warnings and notes, and the language server's), each {line, code, message, severity}
-type CostIo = {xs: storage<list<num>>, out: storage<list<num>>, hits: storage<list<atomic<u32>>>, big: storage<list<u64>>}
+type CostIo = {xs: storage<list<f32>>, out: storage<list<f32>>, hits: storage<list<atomic<u32>>>, big: storage<list<u64>>}
 gpu var COSTS = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5, 13.5, 14.5, 15.5, 16.5, 17.5, 18.5, 19.5, 20.5, 21.5, 22.5, 23.5, 24.5, 25.5, 26.5, 27.5, 28.5, 29.5, 30.5, 31.5]
 gpu var CORNERS = [1.0, 2.0, 3.0, 4.0]  // (a few values: no gather to speak of)
-gpu fn lumpy(x: num): num {
+gpu fn lumpy(x: f32): f32 {
   var a = x
   for i in 0..4 { a = math.sin(a) * 1.5 + math.cos(a * 2.0) - sqrt(math.abs(a) + 1.0) }
   return a
@@ -1475,7 +1475,7 @@ gpu compute(64) fn costly(c: ComputeIn, io: CostIo) {
   if io.xs[c.x] > 0.5 { r = lumpy(t) + lumpy(t + 1) } else { r = lumpy(t * 2) - lumpy(t - 1) }
   var n: u32 = 0
   while n < c.x % 7 { n += 1 }
-  io.out[c.x] = r + num(n)
+  io.out[c.x] = r + f32(n)
   io.hits[0].add(1)
   io.big[c.x] = io.big[c.x] / 3
 }

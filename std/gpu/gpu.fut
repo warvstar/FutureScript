@@ -919,7 +919,7 @@ class Kernel {
     var spec = {}
     var call = ""
     for i in first..info.names.len() {
-      if !{f32: 1, vec2f: 1, vec3f: 1, vec4f: 1}.has(info.types[i]) { throw "gpu {how}(): {name}'s parameter {info.names[i]} is a {info.types[i]}: the GPU takes num and vector args" }
+      if !{f32: 1, vec2f: 1, vec3f: 1, vec4f: 1}.has(info.types[i]) { throw "gpu {how}(): {name}'s parameter {info.names[i]} is a {info.types[i]}: the GPU takes f32 and vector args" }
       spec[info.names[i]] = info.types[i]
       call += ", args.{info.names[i]}"
     }

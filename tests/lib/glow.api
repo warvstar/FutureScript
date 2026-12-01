@@ -2,8 +2,8 @@
 
 pub gpu var LEVELS: u32
 
-pub type Light = {dir: vec3f, power: num}
+pub type Light = {dir: vec3f, power: f32}
 
-pub gpu fn lit(l: Light, n: vec3f): num
+pub gpu fn lit(l: Light, n: vec3f): f32
 
 pub fn plain(x: num): num

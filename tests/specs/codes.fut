@@ -23,7 +23,7 @@ test "compile errors" {
   var ps = "p0"
   for i in 1..65 { ps += ", p{i}" }
   expect err("fn f(" + ps + ") \{ }").has(" [limit]\n")
-  expect err("gpu fn f(x: num): num \{ return [x] }").has(" [gpu]\n")
+  expect err("gpu fn f(x: f32): f32 \{ return [x] }").has(" [gpu]\n")
   expect err("gpu compute(64) fn f(c: ComputeIn) \{ if c.x > 1 \{ workgroupBarrier() } }").has(" [gpu-uniformity]\n")
   // a fast fn's slow paths are errors (elsewhere, in a function whose signature has a type, notes: fut check)
   expect err("fast fn f(x): num \{ return 1 }").has(" [slow-untyped]\n")
@@ -37,9 +37,9 @@ test "compile errors" {
 }
 
 // What compiles but may cost, as fut check and the language server say it (warnings and notes): a gpu fn's wgsl(f).notes
-type CodeIo = {xs: storage<list<num>>, n: storage<list<atomic<u32>>>, w: storage<list<u64>>}
+type CodeIo = {xs: storage<list<f32>>, n: storage<list<atomic<u32>>>, w: storage<list<u64>>}
 gpu var CODE_T = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5, 13.5, 14.5, 15.5, 16.5, 17.5, 18.5, 19.5, 20.5, 21.5, 22.5, 23.5, 24.5, 25.5, 26.5, 27.5, 28.5, 29.5, 30.5, 31.5]
-gpu fn codeArm(x: num): num {
+gpu fn codeArm(x: f32): f32 {
   var a = x
   for i in 0..8 { a = math.sin(a) * 1.5 + math.cos(a * 2.0) - math.abs(a) * 0.5 + floor(a) }
   return a
@@ -53,10 +53,16 @@ gpu compute(256) fn codeCosts(c: ComputeIn, io: CodeIo) {
   io.xs[c.x] = r + subgroupAdd(r)
 }
 
+gpu fn oldHalf(x: num): f32 { return x / 2 }
+
 test "warnings and notes" {
   var codes = ""
   for n in wgsl(codeCosts).notes { codes += " [{n.code}]" }
   expect codes == " [gpu-serial] [gpu-gather] [gpu-divergence] [gpu-contention] [gpu-wide] [gpu-emulated]"
+  // num in a gpu fn is f32: a note at each, which fut check --fix renames
+  var old = ""
+  for n in wgsl(oldHalf).notes { old += " [{n.code}]" }
+  expect old == " [gpu-num]"
 }
 
 test "runtime errors" {

@@ -1740,6 +1740,7 @@ void rtInit() {
   // u32(x), i32(x): a number to that type as WGSL converts: a float truncated toward zero and saturated (NaN: 0); the
   // @wrap forms, for a value the compiler knows is whole (a u32, an i32, a literal), wrapped mod 2^32
   native<+[](V v) { return box(NUMARG(v, "num")); }>("num");
+  native<+[](V v) { return box((double)(float)NUMARG(v, "f32")); }>("f32");  // rounded to the nearest f32
   native<+[](V v) { return box(toInt32(NUMARG(v, "u32"), false, false)); }>("u32");
   native<+[](V v) { return box(toInt32(NUMARG(v, "i32"), true, false)); }>("i32");
   native<+[](V v) { return box(toInt32(NUMARG(v, "u32"), false, true)); }>("u32@wrap");

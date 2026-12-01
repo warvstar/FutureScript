@@ -1,4 +1,4 @@
-// The public interface of package rays 0.2.0 (rays.fut), written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of package rays 0.3.0 (rays.fut), written by `fut api`. `fut test` fails while it is out of date.
 
 pub gpu var ALL: u32
 
@@ -28,7 +28,7 @@ pub gpu fn occluded(s: RayScene, ray: Ray, mask: u32): bool
 pub gpu fn occludedOnly(s: RayScene, ray: Ray, mask: u32, kinds: const<u32>): bool
 
 // A ray from origin along dir (not normalized: t counts dirs), hitting things from max(tmin, 0) to tmax
-pub type Ray = {origin: vec3f, dir: vec3f, tmin: num, tmax: num}
+pub type Ray = {origin: vec3f, dir: vec3f, tmin: f32, tmax: f32}
 
 // the nearest thing a ray hits (a miss: t tmax, the rest 0). A triangle's: front its corners counter-clockwise seen
 // from the ray, in its geometry's space, u and v its b's and c's weights, tri its index there. A voxel's: where the ray
@@ -36,7 +36,7 @@ pub type Ray = {origin: vec3f, dir: vec3f, tmin: num, tmax: num}
 // the scene, id its own; cluster: the triangle's cluster in its geometry (of clusters: its index in them; of meshlets:
 // the meshlet's), local its index there (a geometry of triangles alone: cluster 0, local tri; a voxel's both 0);
 // normal: in the world, of length 1
-pub type RayHit = {hit: bool, t: num, u: num, v: num, front: bool, instance: u32, id: u32, tri: u32, cluster: u32, local: u32, normal: vec3f}
+pub type RayHit = {hit: bool, t: f32, u: f32, v: f32, front: bool, instance: u32, id: u32, tri: u32, cluster: u32, local: u32, normal: vec3f}
 
 // a scene's words, a gpu fn's group
 pub type RayScene = {words: storage<list<u32>>}

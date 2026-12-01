@@ -670,25 +670,46 @@ static int bundleCommand(int argc, char** argv) {
 
 // Both commands analyze the entry and its imports without executing the program.
 static int inspectCommand(int argc, char** argv, bool refs) {
-  bool writes = false;
+  bool writes = false, fix = false;
   std::vector<std::string> args;
   for (int i = 2; i < argc; i++) {
     if (refs && std::string_view(argv[i]) == "--writes") writes = true;
+    else if (!refs && std::string_view(argv[i]) == "--fix") fix = true;
     else if (argv[i][0] != '-') args.emplace_back(argv[i]);
     else return fprintf(stderr, "unknown option: %s\n", argv[i]), 2;
   }
   if (args.size() != (refs ? 2u : 1u))
-    return fputs(refs ? "usage: fut refs file.fut Class.field [--writes]\n" : "usage: fut check file.fut\n", stderr), 2;
+    return fputs(refs ? "usage: fut refs file.fut Class.field [--writes]\n" : "usage: fut check [--fix] file.fut\n", stderr), 2;
   rtInit();
   CompileCheck::Buffers buffers;
   CompileCheck check{buffers};
   check.referenceQuery = refs;
   auto diagnostics = compileDiagnostics(args[0], check);
   bool failed = false;
+  // --fix: what a note says to write instead, written (gpu-num: a gpu fn's num, f32), each file's from its end back
+  std::map<std::string, std::vector<std::pair<int, int>>> fixes;  // file -> (line, column)s
   for (const auto& d : diagnostics) {
+    if (fix && d.code == "gpu-num") { fixes[d.file].push_back({d.line, d.column}); continue; }
     if (refs && d.severity > 1) continue;
     fprintf(stderr, "%s:%d:%d: %s: %s [%s]\n", d.file.c_str(), d.line, d.column, d.severity == 1 ? "error" : d.severity == 2 ? "warning" : "note", d.message.c_str(), d.code.c_str());
     failed |= d.severity == 1;
+  }
+  for (auto& [path, at] : fixes) {
+    std::string text;
+    if (!readFile(path, text)) return fprintf(stderr, "fut check --fix: can't read %s\n", path.c_str()), 1;
+    std::vector<size_t> starts{0};
+    for (size_t i = 0; i < text.size(); i++) if (text[i] == '\n') starts.push_back(i + 1);
+    std::vector<size_t> offs;
+    for (auto [l, c] : at)
+      if (l >= 1 && (size_t)l <= starts.size() && text.compare(starts[l - 1] + c - 1, 3, "num") == 0) offs.push_back(starts[l - 1] + c - 1);
+    std::sort(offs.rbegin(), offs.rend());
+    offs.erase(std::unique(offs.begin(), offs.end()), offs.end());
+    for (size_t o : offs) text.replace(o, 3, "f32");
+    FILE* out = fopen(path.c_str(), "wb");
+    bool wrote = out && fwrite(text.data(), 1, text.size(), out) == text.size();
+    if (out) wrote &= fclose(out) == 0;
+    if (!wrote) return fprintf(stderr, "fut check --fix: can't write %s\n", path.c_str()), 1;
+    fprintf(stderr, "%s: %zu num%s in gpu fns now f32\n", path.c_str(), offs.size(), offs.size() == 1 ? "" : "s");
   }
   if (failed) return 1;  // (warnings and notes alone: it compiles)
   if (!refs) return 0;
@@ -744,7 +765,7 @@ int main(int argc, char** argv) {
                       "       fut bundle [-o App.app] file.fut   (a macOS app that runs it without its sources)\n"
                       "       fut --publish dir file.fut   (a patch in dir each time it changes: fut-run dir follows them)\n"
                       "       fut test [--changed] [--json] [--filter text] [--timeout s] [--jobs n] [--isolates n] [--seed n] file.fut...\n"
-                      "       fut check file.fut\n       fut refs file.fut Class.field [--writes]\n       fut init [dir]   (a new package)\n       fut api [--check] file.fut\n       fut map [--pub] [--json] [--effects] [--budget n] file.fut [name...]\n       fut explain [code]\n"
+                      "       fut check [--fix] file.fut\n       fut refs file.fut Class.field [--writes]\n       fut init [dir]   (a new package)\n       fut api [--check] file.fut\n       fut map [--pub] [--json] [--effects] [--budget n] file.fut [name...]\n       fut explain [code]\n"
                       "       fut fmt [--check] [--stdin] [file.fut | dir ...]\n"
                       "       fut lsp   (language server over stdio)\n       fut worker build ...   (Cloudflare Workers: node web/worker.mjs)\n";
   if (argc > 1 && std::string_view(argv[1]) == "fmt") return fmtCommand(argc - 2, argv + 2);

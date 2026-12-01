@@ -229,7 +229,7 @@ fn later() {
 
     # A gpu fn's performance warnings (severity 2) where they are, not on the files that import them; its uniformity errors.
     gpu = folder / "gpu.fut"
-    gather = ('type Io = {out: storage<list<num>>}\ngpu var T = [' + ", ".join(f"{i}.5" for i in range(32)) +
+    gather = ('type Io = {out: storage<list<f32>>}\ngpu var T = [' + ", ".join(f"{i}.5" for i in range(32)) +
               ']\ngpu compute(64) fn f(c: ComputeIn, io: Io) {\n  io.out[c.x] = T[c.x % 32]\n}\n')
     gpu.write_text(gather)
     client.open(gpu.as_uri(), gather)

@@ -42,7 +42,7 @@ CASES = [
 ]
 WAYS = ["t1", "opt", "call", "gang", "wgsl"]
 PLAIN, GPU = {"t1", "opt"}, {"call", "gang", "wgsl"}
-BUF = {"u32": "u32s", "i32": "i32s", "num": "f32s"}
+BUF = {"u32": "u32s", "i32": "i32s", "num": "f32s"}  # (a num case's gpu side is f32)
 
 
 def lit(v):
@@ -65,15 +65,20 @@ def plain_src(hot):
     return "\n".join(out) + "\n"
 
 
+def gpu_type(t):  # a gpu fn's float is f32: a case's num there
+    return "f32" if t == "num" else t
+
+
 def gpu_src(device):
     out = ["fn show(f) { try { return \"{f()}\" } catch e { return \"E\" } }"]
     if device:
         out += ['import "std/gpu" as gpu', "var g = gpu.open({headless: true, width: 8, height: 8})"]
     for i, (name, ps, res, body, rows, _) in enumerate(CASES):
         names, types = params(CASES[i])
-        out.append(f"gpu fn g{i}({ps}): {res} {{ {body} }}")
-        fields = ", ".join(f"{n}: storage<list<{t}>>" for n, t in zip(names, types))
-        out.append(f"type Io{i} = {{{fields}, out: storage<list<{res}>>}}")
+        gps = ", ".join(f"{n}: {gpu_type(t)}" for n, t in zip(names, types))
+        out.append(f"gpu fn g{i}({gps}): {gpu_type(res)} {{ {body} }}")
+        fields = ", ".join(f"{n}: storage<list<{gpu_type(t)}>>" for n, t in zip(names, types))
+        out.append(f"type Io{i} = {{{fields}, out: storage<list<{gpu_type(res)}>>}}")
         args = ", ".join(f"io.{n}[c.x]" for n in names)
         out.append(f"gpu compute(64) fn c{i}(c: ComputeIn, io: Io{i}) {{ if c.x < io.out.len() {{ io.out[c.x] = g{i}({args}) }} }}")
         n = len(rows)

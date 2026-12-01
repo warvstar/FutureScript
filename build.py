@@ -1195,7 +1195,7 @@ def runner_codes(exe):
     raised by tests/specs/codes.fut unless exempt below. fut explain prints a code's rule and fix."""
     src = "".join(p.read_text() for p in sorted((ROOT / "src").glob("*.[ch]*")) if p.name != "errors.cpp")
     used = set(re.findall(r'"@([a-z-]+) ', src)) | {"manifest"}  # pkg.cpp appends [manifest] itself
-    used |= set(re.findall(r'"(gpu-[a-z]+)"', (ROOT / "src" / "gpu_flow.cpp").read_text()))  # warnings and notes
+    used |= set(re.findall(r'"(gpu-[a-z]+)"', (ROOT / "src" / "gpu_flow.cpp").read_text() + (ROOT / "src" / "wgsl.cpp").read_text()))  # warnings and notes
     used |= set(re.findall(r'"(slow-[a-z]+)"', (ROOT / "src" / "compile.cpp").read_text()))  # slow-path notes (Compiler::slow)
     table = (ROOT / "src" / "errors.cpp").read_text()
     registered = re.findall(r'\{"([a-z-]+)", "', table)

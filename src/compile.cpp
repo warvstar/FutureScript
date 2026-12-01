@@ -708,7 +708,7 @@ struct Compiler : Gen, Namespaces {
       for (char et : {'d', 'f', 'u', 'i', 'b'}) if (symName(prev.sym) == bufName(et)) ty.code = TY_BUF | uint64_t(et) << 8;
       for (int n = 2; n <= 4; n++)  // vec2f ..., and vec2h ... (a gpu fn's f16s; on the CPU the same)
         if (symName(prev.sym) == "vec" + std::to_string(n) + "f" || symName(prev.sym) == "vec" + std::to_string(n) + "h") ty.code = TY_BUF | uint64_t('f') << 8 | uint64_t(n) << 16;
-      if (symName(prev.sym) == "f16") ty.code = TY_NUM;  // a gpu fn's half: on the CPU a num
+      if (symName(prev.sym) == "f16" || symName(prev.sym) == "f32") ty.code = TY_NUM;  // a gpu fn's half and float: in plain code a num (for now: docs/typing.md, step 3)
       if (symName(prev.sym) == "u32") {  // a whole number 0 <= n < 2^32: a gpu fn's u32
         TypeDesc d;
         d.k = 'w';
@@ -2144,9 +2144,9 @@ struct Compiler : Gen, Namespaces {
     if (g->kind == 'n' && at('(') && !cur.nl && symName(t.sym) == "print") return next(), printCall(t, *g), LV{};
     if (g->kind == 'n' && at('(') && !cur.nl)
       if (int size = vecSize(t.sym)) return next(), vecCall(*g, size), LV{};
-    if (static const int numSym = intern("num"); g->kind == 'n' && t.sym == numSym && at('(') && !cur.nl && oneArg()) {
-      next();  // num(x): a number as a num (a u32's or i32's value)
-      expr(), expect(')'), callNative("num", true);
+    if (static const int numSym = intern("num"), f32Sym = intern("f32"); g->kind == 'n' && (t.sym == numSym || t.sym == f32Sym) && at('(') && !cur.nl && oneArg()) {
+      next();  // num(x): a number as a num (a u32's or i32's value); f32(x): rounded to the nearest f32
+      expr(), expect(')'), callNative(t.sym == numSym ? "num" : "f32", true);
       LV v = NUM;
       return v.kind = 'n', v;
     }

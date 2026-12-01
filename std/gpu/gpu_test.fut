@@ -91,13 +91,13 @@ import "std/math" as math
 import "std/rays" as rays
 import "std/mesh" as mesh
 import "std/lists" as lists
-gpu fn scale(x: num, k: num, add: num): num { return x * k + add }
-gpu fn spin(v: vec2f, a: num): vec2f {
+gpu fn scale(x: f32, k: f32, add: f32): f32 { return x * k + add }
+gpu fn spin(v: vec2f, a: f32): vec2f {
   var c = math.cos(a)
   var s = math.sin(a)
   return vec2f(v.x * c - v.y * s, v.x * s + v.y * c)
 }
-gpu fn collatz(x: num): num {  // loops, ifs and % on the GPU
+gpu fn collatz(x: f32): f32 {  // loops, ifs and % on the GPU
   var n = x
   var steps = 0
   while n != 1 {
@@ -106,21 +106,21 @@ gpu fn collatz(x: num): num {  // loops, ifs and % on the GPU
   }
   return steps
 }
-gpu fn bands(uv: vec2f, color: vec3f, rows: num): vec4f {
+gpu fn bands(uv: vec2f, color: vec3f, rows: f32): vec4f {
   var row = floor(uv.y * rows)
   return row % 2 == 0 ? vec4f(color.x, color.y, color.z, 1) : vec4f(0, 0, 0, 1)
 }
 
 gpu var STEPS: list<u32> = [0x10, 0x3f, 0xff]
 gpu fn ink(i: u32): u32 { return i }
-gpu fn byRow(x: num, row: u32): num { return x + num(row) }
-gpu fn bits(x: num, row: num): num {  // u32s, bitwise operators and a table on the GPU
+gpu fn byRow(x: f32, row: u32): f32 { return x + f32(row) }
+gpu fn bits(x: f32, row: f32): f32 {  // u32s, bitwise operators and a table on the GPU
   var u: u32 = x
   return ((u << 2) ^ STEPS[row]) & 0xff
 }
 
-type Spin = {p: vec3f, w: num}
-gpu fn spun(v: vec4f, a: num): vec4f {  // a matrix, a struct and v.z += on the GPU
+type Spin = {p: vec3f, w: f32}
+gpu fn spun(v: vec4f, a: f32): vec4f {  // a matrix, a struct and v.z += on the GPU
   var c = math.cos(a)
   var s = math.sin(a)
   var m = mat3x3f(vec3f(c, s, 0), vec3f(-s, c, 0), vec3f(0, 0, 1))
@@ -131,7 +131,7 @@ gpu fn spun(v: vec4f, a: num): vec4f {  // a matrix, a struct and v.z += on the 
   return vec4f(r.x, r.y, r.z, q.w)
 }
 
-gpu fn sorted(x: num): num {  // match (a switch), vector shorthands, unpack4x8unorm, mix and smoothstep on the GPU
+gpu fn sorted(x: f32): f32 {  // match (a switch), vector shorthands, unpack4x8unorm, mix and smoothstep on the GPU
   var k: u32 = x
   var r = vec2f(0)
   match k {
@@ -144,7 +144,7 @@ gpu fn sorted(x: num): num {  // match (a switch), vector shorthands, unpack4x8u
 }
 
 gpu var OFFS: list<i32> = [-3, 4]
-gpu fn ints(x: num): num {  // i32s: floored %, >> keeping the sign, i32 abs/min/clamp/sign, & |, match and a table
+gpu fn ints(x: f32): f32 {  // i32s: floored %, >> keeping the sign, i32 abs/min/clamp/sign, & |, match and a table
   var k: i32 = x - 8
   var a = k % 3
   var b = (k * -7) >> 1
@@ -156,10 +156,10 @@ gpu fn ints(x: num): num {  // i32s: floored %, >> keeping the sign, i32 abs/min
     0 { e = 2 }
     else { e = 3 }
   }
-  return num(a + b * 10 + c * 100 + d * 1000 + OFFS[1] * k) + e * 10000
+  return f32(a + b * 10 + c * 100 + d * 1000 + OFFS[1] * k) + e * 10000
 }
 
-gpu fn sieve(x: num): num {  // local lists: of zeros, of numbers and of structs, read and set by index
+gpu fn sieve(x: f32): f32 {  // local lists: of zeros, of numbers and of structs, read and set by index
   var hits = i32s(8)
   var steps: list<Spin> = [{p: vec3f(1, 0, 0), w: 2}, {p: vec3f(0, 1, 0), w: -1}]
   var k: u32 = x
@@ -168,7 +168,7 @@ gpu fn sieve(x: num): num {  // local lists: of zeros, of numbers and of structs
     hits[(j * k) % 8] += 1
   }
   var s = 0
-  for i in 0..8 { s += num(hits[i]) * (i + 1) }
+  for i in 0..8 { s += f32(hits[i]) * (i + 1) }
   steps[1] = {p: steps[0].p * 3, w: steps[1].w + s}
   return steps[1].p.x + steps[1].w
 }
@@ -228,7 +228,7 @@ test "paint: a gpu fn colors each pixel" {
 }
 
 // Entry points: a gpu vertex fn and a gpu fragment fn are a render pipeline, a gpu compute fn a compute one
-type Tri = {position: vec4f, shade: num, corner: u32}
+type Tri = {position: vec4f, shade: f32, corner: u32}
 gpu vertex fn triVs(v: VertexIn): Tri {
   var pts = [vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3)]
   var p = pts[v.index]
@@ -236,7 +236,7 @@ gpu vertex fn triVs(v: VertexIn): Tri {
 }
 gpu fragment fn triFs(o: Tri, f: FragmentIn): vec4f {
   if f.coord.x < 8 { discard }  // the left strip keeps the clear color
-  return vec4f(o.shade, f.coord.y / 64, num(o.corner) * 0.25 + 0.25, 1)
+  return vec4f(o.shade, f.coord.y / 64, f32(o.corner) * 0.25 + 0.25, 1)
 }
 gpu compute(64) fn idle(c: ComputeIn) { var k = c.x * 2 }
 
@@ -260,8 +260,8 @@ test "entry points: a gpu vertex fn and fragment fn draw, as they compute on the
 }
 
 // A vertex's values from the buffer draw() is given: a vertex fn's struct of numbers and vectors, packed tight
-type Pt = {at: vec2f, shade: num}
-type Blend = {position: vec4f, shade: linear<num>, first: flat<num>}
+type Pt = {at: vec2f, shade: f32}
+type Blend = {position: vec4f, shade: linear<f32>, first: flat<f32>}
 gpu vertex fn ptVs(p: Pt): Blend { return {position: vec4f(p.at, 0, 1), shade: p.shade, first: p.shade} }
 gpu fragment fn ptFs(b: Blend): vec4f { return vec4f(b.shade, b.first, 0, 1) }
 
@@ -284,11 +284,11 @@ test "vertex buffers: a vertex fn's struct of values, from draw()'s buffer, and 
 }
 
 // Groups: what entry points read and set, a parameter's type: on the GPU a g.group of buffers, on the CPU a map of values
-type Tint = {color: vec4f, gain: num}
-type Spot = {at: vec2f, size: num, shade: num}
+type Tint = {color: vec4f, gain: f32}
+type Spot = {at: vec2f, size: f32, shade: f32}
 type Spots = {spots: storage<list<Spot>>}
 type Paint = {tint: uniform<Tint>}
-type Lit = {position: vec4f, shade: num}
+type Lit = {position: vec4f, shade: f32}
 gpu vertex fn spotVs(v: VertexIn, s: Spots): Lit {
   var sp = s.spots[v.index / 6]
   var corners = [vec2f(0, 0), vec2f(1, 0), vec2f(0, 1), vec2f(1, 0), vec2f(1, 1), vec2f(0, 1)]
@@ -302,8 +302,8 @@ gpu compute(8) fn grow(c: ComputeIn, k: Grow) {
   k.seen[c.x] += c.x + 1
 }
 
-type XY = {x: uniform<vec4f>, y: uniform<vec4f>, out: storage<list<num>>}
-type YX = {y: uniform<vec4f>, x: uniform<vec4f>, out: storage<list<num>>}
+type XY = {x: uniform<vec4f>, y: uniform<vec4f>, out: storage<list<f32>>}
+type YX = {y: uniform<vec4f>, x: uniform<vec4f>, out: storage<list<f32>>}
 gpu compute(1) fn readX(c: ComputeIn, g: XY) { g.out[0] = g.x.x }
 gpu compute(1) fn readX2(c: ComputeIn, g: YX) { g.out[0] = g.x.x }
 
@@ -384,10 +384,10 @@ test "packed resources: gpuPack's bytes, set on the GPU as on the CPU" {
 
 // Atomics: invocations add, take the least and claim a slot at once, on the GPU as one after another on the CPU
 type Stats = {count: atomic<u32>, low: atomic<i32>, first: atomic<u32>, claims: atomic<u32>}
-type Hist = {stats: storage<Stats>, bins: storage<list<atomic<u32>>>, vals: storage<list<num>>}
+type Hist = {stats: storage<Stats>, bins: storage<list<atomic<u32>>>, vals: storage<list<f32>>}
 gpu compute(64) fn tally(c: ComputeIn, h: Hist) {
   if c.x >= h.vals.len() { return }
-  var b: u32 = h.vals[c.x] * num(h.bins.len())
+  var b: u32 = h.vals[c.x] * f32(h.bins.len())
   h.bins[b].add(1)
   h.stats.count.add(1)
   var k: i32 = h.vals[c.x] * 1000
@@ -416,8 +416,8 @@ test "atomics: what many invocations add up to, on the GPU as on the CPU" {
 
 // Workgroup memory and barriers: each workgroup sums its 64 numbers in shared memory, halving at each barrier, and counts
 // its invocations with a shared atomic; gpuDispatch runs the workgroups on the CPU as the GPU does.
-type Tile = {sums: workgroup<list<num>, 64>, seen: workgroup<atomic<u32>>}
-type Sums = {vals: storage<list<num>>, sums: storage<list<num>>, seen: storage<list<u32>>}
+type Tile = {sums: workgroup<list<f32>, 64>, seen: workgroup<atomic<u32>>}
+type Sums = {vals: storage<list<f32>>, sums: storage<list<f32>>, seen: storage<list<u32>>}
 gpu compute(64) fn tileSum(c: ComputeIn, t: Tile, s: Sums) {
   t.sums[c.local] = s.vals[c.x]
   t.seen.add(1)
@@ -454,7 +454,7 @@ test "workgroup memory: barriers between a workgroup's invocations, on the GPU a
 // Subgroups: a compute fn's operations across its subgroup's invocations: the device's, or where it hasn't them (or
 // gpu.open({subgroups: false})), made of workgroup memory in subgroups of 32. The CPU's subgroups are as big as the
 // GPU says its are.
-type Lanes = {size: storage<list<u32>>, ops: storage<list<u32>>, sums: storage<list<num>>}
+type Lanes = {size: storage<list<u32>>, ops: storage<list<u32>>, sums: storage<list<f32>>}
 gpu compute(64) fn laneOps(c: ComputeIn, s: SubgroupIn, o: Lanes) {
   var n: u32 = subgroupAdd(1)
   var before: u32 = subgroupExclusiveAdd(1)
@@ -494,7 +494,7 @@ test "subgroups: their sums, scans, shuffles and votes, on the GPU as gpuDispatc
 
 // Made of workgroup memory, a subgroup's sums add in its order from 0, as the CPU's do: the same bits, floats too,
 // vectors and i32s, and a workgroup of 48 (a subgroup of 32 and one of 16)
-type Spread = {xs: storage<list<num>>, vs: storage<list<vec3f>>, is: storage<list<i32>>, out: storage<list<num>>, vout: storage<list<vec3f>>, iout: storage<list<i32>>}
+type Spread = {xs: storage<list<f32>>, vs: storage<list<vec3f>>, is: storage<list<i32>>, out: storage<list<f32>>, vout: storage<list<vec3f>>, iout: storage<list<i32>>}
 gpu compute(48) fn spread(c: ComputeIn, s: SubgroupIn, p: Spread) {
   var x = p.xs[c.x]
   var at = c.x * 8
@@ -505,7 +505,7 @@ gpu compute(48) fn spread(c: ComputeIn, s: SubgroupIn, p: Spread) {
   p.out[at + 4] = subgroupShuffleUp(x, 3)
   p.out[at + 5] = subgroupShuffleDown(x, 5)
   p.out[at + 6] = subgroupBroadcast(x, 7) + subgroupShuffle(x, (s.id * 5) % 40)
-  p.out[at + 7] = num(s.size) + num(s.id) * 0.5
+  p.out[at + 7] = f32(s.size) + f32(s.id) * 0.5
   p.vout[c.x] = subgroupAdd(p.vs[c.x]) + subgroupShuffleXor(p.vs[c.x], 2)
   p.iout[c.x] = subgroupMax(p.is[c.x]) * 1000 + subgroupXor(p.is[c.x]) + subgroupExclusiveAdd(p.is[c.x])
 }
@@ -545,7 +545,7 @@ test "subgroups made of workgroup memory: the CPU's bits, floats and all" {
 
 // 64-bit whole numbers: on the GPU a vec2u, done in u32s, the same words as the CPU's; a 64-bit atomic's adds and
 // subs carrying into its high half, exact once all are done
-type Big = {xs: storage<list<u64>>, ys: storage<list<i64>>, fs: storage<list<num>>, out: storage<list<u64>>, iout: storage<list<i64>>, back: storage<list<num>>, total: storage<atomic<u64>>, bits: storage<atomic<u64>>}
+type Big = {xs: storage<list<u64>>, ys: storage<list<i64>>, fs: storage<list<f32>>, out: storage<list<u64>>, iout: storage<list<i64>>, back: storage<list<f32>>, total: storage<atomic<u64>>, bits: storage<atomic<u64>>}
 gpu compute(64) fn bigOps(c: ComputeIn, w: Big) {
   var i = c.x
   var a = w.xs[i]
@@ -577,8 +577,8 @@ gpu compute(64) fn bigOps(c: ComputeIn, w: Big) {
   var fi: i64 = f * -0.75
   w.iout[j + 3] = fi
   w.iout[j + 4] = -s
-  var back: num = a
-  var sback: num = s
+  var back: f32 = a
+  var sback: f32 = s
   w.back[2 * i] = back
   w.back[2 * i + 1] = sback
   w.total.add(a)
@@ -624,7 +624,7 @@ test "u64 and i64: the GPU's words are the CPU's, and a 64-bit atomic's sums" {
 // f16: halves and vectors of them, each operation rounded to an f16 on the CPU, where the device has shader-f16. A GPU
 // may fuse a multiply and an add (rounding once), so the two agree within an f16's step or two. Their buffers hold 2
 // bytes a number (gpuPack and gpuUnpack lay them out), the same on both.
-type Halves = {ins: storage<list<f16>>, outs: storage<list<f16>>, vs: storage<list<vec4h>>, wide: storage<list<num>>}
+type Halves = {ins: storage<list<f16>>, outs: storage<list<f16>>, vs: storage<list<vec4h>>, wide: storage<list<f32>>}
 gpu fn halfStep(x: f16, k: f16): f16 { return x * k + 0.1 }
 gpu compute(64) fn halfOps(c: ComputeIn, h: Halves) {
   if c.x >= h.ins.len() { return }
@@ -634,7 +634,7 @@ gpu compute(64) fn halfOps(c: ComputeIn, h: Halves) {
   v.w = v.w * x
   h.outs[c.x] = y - x * 0.5 + math.abs(x)
   h.vs[c.x] = v
-  var m: num = y
+  var m: f32 = y
   h.wide[c.x] = m * 0.1 + x
 }
 
@@ -670,7 +670,7 @@ test "f16: halves rounded at each operation, and 2 bytes each in a buffer, on th
 
 // Ray scenes: a compute fn traces a ray each through a scene (std/rays' gpu fns, walking its words), on the GPU as on
 // the CPU
-type Shots = {rays: storage<list<rays.Ray>>, ts: storage<list<num>>, ids: storage<list<u32>>, seen: storage<list<u32>>, ns: storage<list<vec4f>>}
+type Shots = {rays: storage<list<rays.Ray>>, ts: storage<list<f32>>, ids: storage<list<u32>>, seen: storage<list<u32>>, ns: storage<list<vec4f>>}
 gpu compute(64) fn shoot(c: ComputeIn, w: rays.RayScene, s: Shots) {
   if c.x >= s.ts.len() { return }
   var r = s.rays[c.x]
@@ -921,7 +921,7 @@ test "meshlets: read and culled on the GPU as on the CPU, and traced as clusters
 }
 
 // Meshlets culled by a compute fn (std/mesh's cull) and drawn by drawIndirect: the frame the whole mesh draws
-type Shape = {positions: storage<list<num>>}
+type Shape = {positions: storage<list<f32>>}
 type Tris = {indices: storage<list<u32>>}
 type Tinted = {position: vec4f, c: vec3f}
 gpu fn litAt(s: Shape, i: u32, clip: mat4x4f): Tinted {
@@ -1044,11 +1044,11 @@ test "ray scenes: a fragment fn traces a ray each pixel, on the GPU as gpuDraw d
 }
 
 // Const parameters: each set of values its own pipeline, without the resources the values rule out
-type Out = {vals: storage<list<num>>}
-type Extra = {bias: storage<list<num>>}
+type Out = {vals: storage<list<f32>>}
+type Extra = {bias: storage<list<f32>>}
 gpu compute(4) fn fill(c: ComputeIn, o: Out, e: Extra, add: const<bool>, k: const<u32>) {
   if c.x >= o.vals.len() { return }
-  var v: num = c.x * (k + 1)
+  var v: f32 = c.x * (k + 1)
   if add { o.vals[c.x] = v + e.bias[c.x] } else { o.vals[c.x] = v * 0.5 }
 }
 
@@ -1078,7 +1078,7 @@ test "const parameters: a pipeline for each set of values, as the CPU runs them"
 
 // Derivatives: the GPU's quads of 4 pixels, and gpuQuad's on the CPU, compute the same. Fine ones are exact; a coarse
 // one is the quad's first row's or column's, or (WebGPU lets it be) the fine one.
-type Full = {position: vec4f, k: num}
+type Full = {position: vec4f, k: f32}
 gpu vertex fn fullVs(v: VertexIn): Full {
   var pts = [vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3)]
   return {position: vec4f(pts[v.index], 0, 1), k: 0.5}
@@ -1206,12 +1206,12 @@ test "textures: sample() picks mip levels from the quad's derivatives, as gpuQua
 
 // Passes: draws into textures (g.pass), which a later draw samples. A fragment fn's struct of colors goes to the
 // targets in order, and its depth to a depth32float texture.
-type Layers = {base: vec4f, glow: vec4f, depth: num}
+type Layers = {base: vec4f, glow: vec4f, depth: f32}
 gpu fragment fn layersFs(o: Full, f: FragmentIn): Layers {
   var d = f.coord.x / 64
   return {base: vec4f(f.coord.x / 16, f.coord.y / 16, 0.25, 1), glow: vec4f(-f.coord.x / 4, f.coord.y * 3.5, d, 1), depth: d}
 }
-type Far = {color: vec4f, depth: num}
+type Far = {color: vec4f, depth: f32}
 gpu fragment fn farFs(o: Full, f: FragmentIn): Far { return {color: vec4f(1, 0, 0, 1), depth: 0.99} }
 gpu fragment fn baseFs(o: Full, f: FragmentIn): vec4f { return vec4f(f.coord.x / 16, f.coord.y / 16, 0.25, 1) }
 type Seen = {base: texture2d<unfilterable>}
@@ -1294,17 +1294,17 @@ fn differ(a: u8s, b: u8s): map {  // how many pixels differ, and by how much at 
   }
   return {pixels: px, most: most}
 }
-type Persp = {position: vec4f, shade: num, uv: vec2f, corner: u32, flatShade: flat<num>, straight: linear<num>}
+type Persp = {position: vec4f, shade: f32, uv: vec2f, corner: u32, flatShade: flat<f32>, straight: linear<f32>}
 gpu vertex fn perspVs(v: VertexIn): Persp {
   var pts = [vec2f(-0.8, -0.7), vec2f(0.9, -0.3), vec2f(-0.2, 0.85), vec2f(-1.2, 0.9), vec2f(1.1, 1.2), vec2f(0.3, -1.4)]
   var p = pts[v.index]
-  var w = 1 + num(v.index) * 0.5
-  var z = 0.2 + 0.1 * num(v.index) + 0.3 * num(v.instance)
+  var w = 1 + f32(v.index) * 0.5
+  var z = 0.2 + 0.1 * f32(v.index) + 0.3 * f32(v.instance)
   return {position: vec4f(p * w, z * w, w), shade: p.x * 0.25 + 0.25, uv: p * 2, corner: v.index, flatShade: p.y, straight: p.x}
 }
 gpu fragment fn perspFs(o: Persp, f: FragmentIn): vec4f {
   if f.coord.x < 8 { discard }
-  return vec4f(o.shade, f.coord.y / 64 + num(o.straight) * 0.25, num(o.corner) * 0.125 + 0.25, f.front ? 0.75 : 0.5)
+  return vec4f(o.shade, f.coord.y / 64 + f32(o.straight) * 0.25, f32(o.corner) * 0.125 + 0.25, f.front ? 0.75 : 0.5)
 }
 type Ground = {position: vec4f, uv: vec2f}
 gpu vertex fn groundVs(v: VertexIn): Ground {
@@ -1385,8 +1385,8 @@ gpu fragment fn resolveFs(o: Full, s: IdsSeen, f: FragmentIn): vec4f {
   var x: u32 = f.coord.x / 4
   var y: u32 = f.coord.y / 4
   var id = s.ids.load(x, y, 0)
-  var tri: num = id >> 16
-  var at: num = id & 0xffff
+  var tri: f32 = id >> 16
+  var at: f32 = id & 0xffff
   return vec4f(tri * 0.25, at / 65536, s.ids.width(0) / 32, 1)
 }
 
@@ -1460,14 +1460,14 @@ test "record and replay: a frame's draws, drawn again on the CPU" {
 
 // Immediates: a few values each draw or run sets, read by every stage of its pipeline. The device's own where it has
 // them, else a uniform the draw binds after its groups; on the CPU a plain value.
-type Badge = {color: vec4f, at: vec2f, size: num, id: u32}
+type Badge = {color: vec4f, at: vec2f, size: f32, id: u32}
 type Lamp = {position: vec4f, tint: vec4f}
 type Gain = {gain: uniform<vec4f>}
 gpu vertex fn badgeVs(v: VertexIn, s: immediate<Badge>): Lamp {
   var corners = [vec2f(-1, -1), vec2f(1, -1), vec2f(-1, 1), vec2f(1, 1)]
   return {position: vec4f(s.at + corners[v.index] * s.size, 0.5, 1), tint: s.color}
 }
-gpu fragment fn badgeFs(o: Lamp, k: Gain, s: immediate<Badge>): vec4f { return o.tint * k.gain + vec4f(0, 0, num(s.id) * 0.125, 0) }
+gpu fragment fn badgeFs(o: Lamp, k: Gain, s: immediate<Badge>): vec4f { return o.tint * k.gain + vec4f(0, 0, f32(s.id) * 0.125, 0) }
 gpu vertex fn quadVs(v: VertexIn): Lamp {
   var corners = [vec2f(-1, -1), vec2f(1, -1), vec2f(-1, 1), vec2f(1, 1)]
   return {position: vec4f(corners[v.index], 0.5, 1), tint: vec4f(1)}
@@ -1538,7 +1538,7 @@ gpu vertex fn leafVs(v: VertexIn): Leaf {
 gpu fragment fn leafFs(o: Leaf, a: Album, f: FragmentIn): vec4f {
   var k: u32 = f.coord.x / 7  // 0 to 4: three textures, an empty slot, and one past the table
   var c = a.pics[k].sample(a.smooth, o.uv)
-  return vec4f(c.x, c.y, a.pics[k].load(0, 0, 0).z, num(a.pics[k].width(0)) / 8)
+  return vec4f(c.x, c.y, a.pics[k].load(0, 0, 0).z, f32(a.pics[k].width(0)) / 8)
 }
 gpu fragment fn pickFs(o: Leaf, a: Album, k: immediate<u32>): vec4f { return a.pics[k].sampleLevel(a.smooth, o.uv, 0) }
 type Album2 = {pics: table<texture2d, 4>}
@@ -1546,7 +1546,7 @@ gpu fragment fn twoTablesFs(o: Leaf, a: Album, b: Album2): vec4f { return a.pics
 type Rows = {pics: table<texture2d<unfilterable>, 3>}
 type Shelf = {pics: table<texture2d, 1024>, smooth: sampler}
 gpu fragment fn shelfFs(o: Leaf, a: Shelf): vec4f { return a.pics[7].sampleLevel(a.smooth, o.uv, 0) }
-gpu compute(1) fn peek(c: ComputeIn, r: Rows, o: Out) { o.vals[c.x] = r.pics[c.x].load(0, 0, 0).x + num(r.pics[c.x].levels()) }
+gpu compute(1) fn peek(c: ComputeIn, r: Rows, o: Out) { o.vals[c.x] = r.pics[c.x].load(0, 0, 0).x + f32(r.pics[c.x].levels()) }
 
 test "tables: a texture by its index, the device's resource table or a group in its place, as on the CPU" {
   var imgs = []
@@ -1607,5 +1607,5 @@ test "map and paint say what is wrong with a gpu fn's shape or args" {
   expect err(fn() { g.frame(0).paint(scale, [1, 2]) }).has("takes uv: vec2f")
   expect err(fn() { g.map(err, f32s(4), []) }).has("err is not a gpu fn")
   expect err(fn() { g.map(ink, f32s(4), [1]) }).has("ink takes and returns num, vec2f or vec4f")
-  expect err(fn() { g.map(byRow, f32s(4), [1]) }).has("byRow's parameter row is a u32: the GPU takes num and vector args")
+  expect err(fn() { g.map(byRow, f32s(4), [1]) }).has("byRow's parameter row is a u32: the GPU takes f32 and vector args")
 }

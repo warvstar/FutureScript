@@ -269,6 +269,12 @@ Step 3, under way:
   convert one"); whole literals, a `?:` of two, and a `for` counter over literal bounds adapt to what they meet. 29
   test lines changed, in gpu_fns.fut and std/gpu/gpu_test.fut (`num(k) * w`, `num(v.instance)`, `u32(k)`);
   std/rays and std/mesh needed none.
+- gpu fns: `num` is spelled `f32`. Each `num` a gpu fn reads (its signature, body, `num(x)`, gpu vars, the types it
+  uses, shared ones too) is a note, `gpu-num`, and `fut check --fix file.fut` renames them (a token's position from
+  the note, so no false matches). It renamed 230 in std, the examples and the tests (std/rays 30, std/mesh 1: their packages'
+  interfaces changed, so rays 0.3.0, mesh 0.5.0); the gpu sources inside test strings, the docs and the README by
+  hand. In plain code `f32` is a type (a number, as `f16`: rounding at boundaries comes with f32 in plain code) and
+  `f32(x)` rounds to the nearest f32. Error messages say f32. Next release: the note becomes an error.
 - Decided on the way: a local declared without a type and set from a bare literal (`var s = 0`) stays untyped (it
   adapts, checked); only declarations and conversions make kinds, so code that never wrote a u32 is unchanged.
 
@@ -277,7 +283,7 @@ Step 3, under way:
 | Change | What it breaks here | Tool |
 |---|---|---|
 | u32/i32 wrap in plain code | 1 line of plain code uses them (`tests/specs/gpu_fns.fut:81`); the boundary tests (`gpu_fns.fut:83-85`, `buffers.fut:38-46`) keep raising | none needed |
-| `num` is `f32` in gpu fns | 468 `: num`/`<num` in the 13 files with gpu fns (some of it plain code), and the `type`s CPU and GPU share (`std/rays/build.fut`, `mesh.fut`) | a rewrite in `fut fmt`; a note for a release, then an error |
+| `num` is `f32` in gpu fns | 230 in the 11 files with gpu fns, and 61 lines of gpu source in test strings (the rest of the estimate's 468 was plain code), and the `type`s CPU and GPU share (`std/rays`, `std/mesh`: their versions bumped) | done: `fut check --fix`; a note (`gpu-num`) for a release, then an error |
 | u32 `-` `/` integer in gpu fns | code that relied on `0 - 1` stopping at 0; `minus` becomes dead | a note on each u32 `-` for a release |
 | `[mix]` in gpu fns | implicit f32/u32 arithmetic: 29 test lines, none in std (f32-to-u32 stores still convert: see step 3's rest) | the error's fix |
 | Vectors stop being f32s | `std/rays/rays.fut:539-544` and `:1068` (check `typeOf == "f32s"`), `std/gpu/gpu.fut:128-130` (`Layout.pack`), `gpu_eval.cpp:596-613` (writes a storage vector in place for its holders); `typeOf`, printing, `==` | by hand; small |

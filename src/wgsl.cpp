@@ -195,6 +195,7 @@ struct GpuCtx {  // what one translation (a gpu fn and what it uses, from its fi
   std::vector<Key> busy;        // the types being read, so a struct can't hold itself
   int stage = 0;                // the gpu fn being translated: its stage (compile.h's GpuStage)
   int at = -1;                  // where the token just read starts (a byte of its file's source): a new node's place
+  std::vector<GpuInfo::Note> nums;  // each `num` read as a type or conversion: f32 in a gpu fn, which `fut check --fix` writes
   // VertexIn, FragmentIn, ComputeIn: what an entry point is given (compile.h's gpuInputShape, as structs)
   int input(const std::string& name) {
     for (size_t i = 0; i < u.structs.size(); i++) if (u.structs[i].name == name) return STRUCT + (int)i;
@@ -291,6 +292,15 @@ struct Tr {
     return m ? sh.module(*m) : nullptr;
   }
 
+  // `num` where a gpu fn means f32: a note, gpu-num, at the word (fut check --fix renames it)
+  void numNote(const Tok& t) {
+    GpuInfo::Note n;
+    n.file = home.path, n.at = (int)(t.p - home.src), n.line = t.line, n.code = "gpu-num", n.severity = 3;
+    n.message = "num is f32 in a gpu fn: write f32 (fut check --fix renames it)";
+    for (auto& o : sh.nums) if (o.file == n.file && o.at == n.at) return;
+    sh.nums.push_back(std::move(n));
+  }
+
   int type() {
     Tok t = cur;
     int s = ident();
@@ -305,7 +315,7 @@ struct Tr {
         if (g->types[i].sym == ts) return sh.strukt({g, i}, home, f);
       fail(f, n + " has no type " + symName(ts));
     }
-    if (at('?') || at('|')) fail(cur, "a gpu fn's types are num, u32, i32, bool, vectors, matrices and the file's structs (no ? or |)");
+    if (at('?') || at('|')) fail(cur, "a gpu fn's types are f32, u32, i32, bool, vectors, matrices and the file's structs (no ? or |)");
     if (n == "atomic" && at('<') && !cur.nl) {  // atomic<u32>, atomic<i32>: a storage buffer's or workgroup memory's, set by its methods
       next();
       Tok et = cur;
@@ -314,7 +324,7 @@ struct Tr {
       closeAngle();
       return e == I32 ? ATOMIC_I32 : e == U64 ? ATOMIC_U64 : e == I64 ? ATOMIC_I64 : ATOMIC_U32;
     }
-    if (n == "num" || n == "f32") return F32;
+    if (n == "num" || n == "f32") return n == "num" ? numNote(t) : void(), F32;
     if (n == "f16") return F16;
     if (n == "vec2h" || n == "vec3h" || n == "vec4h") return V2H + (n[3] - '2');
     if (n == "u32") return U32;
@@ -327,7 +337,7 @@ struct Tr {
     for (size_t i = 0; i < home.types.size(); i++)
       if (home.types[i].sym == s) return sh.strukt({&home, i}, home, t);
     if (gpuInputShape(n)) return sh.input(n);
-    fail(t, "a gpu fn's types are num, u32, i32, f16, bool, vec2f/3f/4f, vec2h/3h/4h, mat2x2f/3x3f/4x4f and types of {fields} (the file's, or x.Name of an import), not " + n);
+    fail(t, "a gpu fn's types are f32, u32, i32, f16, bool, vec2f/3f/4f, vec2h/3h/4h, mat2x2f/3x3f/4x4f and types of {fields} (the file's, or x.Name of an import), not " + n);
   }
 
   // e as a want: a whole literal becomes any kind of number, and the kinds of number become each other (see the top)
@@ -399,7 +409,7 @@ struct Tr {
     if (m.clash == numeric::SIGN_MIX) fail(op, "an i32 and a u32 don't mix: make one the other's kind (var k: i32 = u)");
     if (m.clash == numeric::FLOAT_MIX) {
       int i = isInt(l.t) ? l.t : r.t;
-      fail(op, std::string("@mix ") + (i == U32 ? "a u32" : "an i32") + " and an f32 (num) don't mix: convert one (num(k), or " + tyName(i) + "(x), which truncates)");
+      fail(op, std::string("@mix ") + (i == U32 ? "a u32" : "an i32") + " and an f32 don't mix: convert one (f32(k), or " + tyName(i) + "(x), which truncates)");
     }
     return tyOf(m.k);
   }
@@ -660,7 +670,7 @@ struct Tr {
         if (op != '=') v = binop(compound(op), {mkLocal(lv), lv.t}, v, o);
         if (lv.t == U32 && !lv.typed && v.t == F32)
           fail(vt, symName(s) + " holds a u32 (its first value was one), and this is an f32: declare it var " + symName(s) +
-                       ": num to hold fractions, or var " + symName(s) + ": u32 to keep whole numbers");
+                       ": f32 to hold fractions, or var " + symName(s) + ": u32 to keep whole numbers");
         int x = to(v, lv.t, vt);
         return sh.node(ASSIGN, VOID, {mkLocal(lv), x}, t.line);
       }
@@ -1314,7 +1324,7 @@ struct Tr {
         arity(t, n, a.size(), 1);
         auto& [e, at] = a[0];
         if (n == "f32Bits") {
-          if (!(e.t == F32 || e.t == WHOLE)) fail(at, "f32Bits() takes an f32 (num), got " + tyName(e.t));
+          if (!(e.t == F32 || e.t == WHOLE)) fail(at, "f32Bits() takes an f32, got " + tyName(e.t));
           return builtin(B_BITS, "bitcast<u32>", U32, {to(e, F32, at)});
         }
         if (!(e.t == U32 || e.t == WHOLE)) fail(at, n + "() takes a u32, got " + tyName(e.t));
@@ -1339,8 +1349,9 @@ struct Tr {
         return {sh.node(BUILTIN, VOID, {}, ln(), B_BARRIER, n == "storageBarrier", 0, n), VOID};
       }
       if (n.compare(0, 8, "subgroup") == 0) return subgroup(t, n, a);
-      if (n == "u32" || n == "i32" || n == "num") {  // a conversion: a float truncated and saturated, a whole number's bits
+      if (n == "u32" || n == "i32" || n == "num" || n == "f32") {  // a conversion: a float truncated and saturated, a whole number's bits
         arity(t, n, a.size(), 1);
+        if (n == "num") numNote(t);
         int want = n == "u32" ? U32 : n == "i32" ? I32 : F32;
         num(a[0].first, a[0].second);
         return {to(a[0].first, want, a[0].second), want};
@@ -1440,7 +1451,7 @@ struct Tr {
       do {
         Tok p = cur;
         int x = ident();
-        if (!accept(':')) fail(p, "give each parameter of a gpu fn a type: " + symName(x) + ": num");
+        if (!accept(':')) fail(p, "give each parameter of a gpu fn a type: " + symName(x) + ": f32");
         Tok pt = cur;
         bool cst = at(T_ID) && symName(cur.sym) == "const" && peek().t == '<';  // const<T>: fixed when the shader is made
         bool imm = at(T_ID) && symName(cur.sym) == "immediate" && peek().t == '<';  // immediate<T>: set with each draw
@@ -1466,7 +1477,7 @@ struct Tr {
         if (cst) {
           closeAngle();
           int ct = g.params.back();
-          if (ct != BOOL && ct != U32 && ct != I32 && ct != F32) fail(tt, "a const parameter is a bool, u32, i32 or num, not " + tyName(ct));
+          if (ct != BOOL && ct != U32 && ct != I32 && ct != F32) fail(tt, "a const parameter is a bool, u32, i32 or f32, not " + tyName(ct));
         }
         if (sh.holdsAtomic(g.params.back())) fail(tt, tyName(g.params.back()) + (isAtomic(g.params.back()) ? " is" : " holds atomics, which are") + " a storage buffer's or workgroup memory's, never a parameter (pass its group)");
         if (isGroup(g.params.back()) && std::count(g.params.begin(), g.params.end(), g.params.back()) > 1)
@@ -1567,12 +1578,12 @@ struct Tr {
     }
     if (entry == GPU_FRAGMENT) {
       int r = f.result;
-      if (r != V4 && r != U32 && !isStruct(r)) bad("returns its pixel's color, a vec4f (or a u32, for an r32uint target), or a struct of colors (and depth: num), not " + tyName(r));
+      if (r != V4 && r != U32 && !isStruct(r)) bad("returns its pixel's color, a vec4f (or a u32, for an r32uint target), or a struct of colors (and depth: f32), not " + tyName(r));
       if (isStruct(r)) {
         int colors = 0;
         for (auto& [fn, ft] : sh.u.structs[r - STRUCT].fields) {
           if (fn == "depth" && ft == F32) continue;
-          if (ft != V4 && ft != U32) bad("returns colors, each a vec4f or a u32 (an r32uint target's), and depth: num: " + fn + " is " + tyName(ft));
+          if (ft != V4 && ft != U32) bad("returns colors, each a vec4f or a u32 (an r32uint target's), and depth: f32: " + fn + " is " + tyName(ft));
           colors++;
         }
         if (colors > 8) bad("returns at most 8 colors");
@@ -1646,7 +1657,7 @@ struct Tr {
     st.name = symName(ident());
     expect('=');
     Tok t = cur;
-    if (!accept('{')) fail(t, "a gpu fn's struct is a type of {fields}: type " + st.name + " = {x: num, ...}");
+    if (!accept('{')) fail(t, "a gpu fn's struct is a type of {fields}: type " + st.name + " = {x: f32, ...}");
     Tok first;
     while (!accept('}')) {
       if (at(T_EOF)) fail(cur, "expected '}'");
@@ -1674,13 +1685,13 @@ struct Tr {
           closeAngle();
           if (isArray(elem)) fail(tt, "workgroup memory's list holds numbers, vectors, matrices or structs");
           if (!accept(',') || !at(T_NUM) || !whole(cur.n) || cur.n < 1 || cur.n > 65536)
-            fail(cur, "workgroup memory's list has a size, written out: workgroup<list<num>, 64>");
+            fail(cur, "workgroup memory's list has a size, written out: workgroup<list<f32>, 64>");
           b.ty = arrayOf(elem, (uint32_t)cur.n);
           next();
         } else b.ty = type();
         closeAngle();
         if (b.ty == VOID || b.ty == TABLE || isGroup(b.ty) || isResource(b.ty) || b.ty == BOOL)
-          fail(tt, "workgroup memory holds numbers, vectors, matrices, atomics and structs of them, or a list of those (workgroup<list<num>, 64>), not " + tyName(b.ty));
+          fail(tt, "workgroup memory holds numbers, vectors, matrices, atomics and structs of them, or a list of those (workgroup<list<f32>, 64>), not " + tyName(b.ty));
         b.id = st.name + "_" + b.name;
         group.bindings.push_back(b);
         st.fields.push_back({b.name, b.ty});
@@ -1809,10 +1820,10 @@ struct Tr {
         int s = ident();
         const std::string& n = symName(s);
         if (n == "list" && at('<')) { next(), want++; continue; }
-        if (n == "num" || n == "f32") g.elem = F32;
+        if (n == "num" || n == "f32") g.elem = F32, n == "num" ? numNote(t) : void();
         else if (n == "u32") g.elem = U32;
         else if (n == "i32") g.elem = I32;
-        else fail(t, "a gpu var's type is num, u32, i32, or a list<> of them, not " + n);
+        else fail(t, "a gpu var's type is f32, u32, i32, or a list<> of them, not " + n);
         break;
       }
       while (closes < (int)want) {
@@ -2751,6 +2762,7 @@ GpuInfo translate(const GpuFile& file, size_t i, const GpuModule& module, const 
   for (auto& n : u.nodes) if (n.op == CALL) n.a = fnAt[n.s];
   folds(u);
   GpuInfo r;
+  r.notes = std::move(sh.nums);
   flow(u, r, sh.stage, [&](const std::string& path, int at, int line, const std::string& m) {
     const GpuFile& g = *files[path];
     const char* p = g.src;

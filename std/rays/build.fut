@@ -373,11 +373,11 @@ pub fn voxels(r, size: num, levels: num, cells, points): map {
 // ---- triangles: a linear BVH ----
 
 type Box = {lo: vec3f, hi: vec3f}
-gpu fn orderly(x: num): u32 {  // an f32's bits, in its order as a u32
+gpu fn orderly(x: f32): u32 {  // an f32's bits, in its order as a u32
   var b = f32Bits(x)
   return (b & 0x80000000) != 0 ? b ^ 0xffffffff : b | 0x80000000
 }
-type TriBoxes = {pos: storage<list<num>>, idx: storage<list<u32>>, boxes: storage<list<num>>, bounds: storage<list<atomic<u32>>>}
+type TriBoxes = {pos: storage<list<f32>>, idx: storage<list<u32>>, boxes: storage<list<f32>>, bounds: storage<list<atomic<u32>>>}
 gpu fn corner(t: TriBoxes, i: u32): vec3f { return vec3f(t.pos[3 * i], t.pos[3 * i + 1], t.pos[3 * i + 2]) }
 // each triangle's box, and the bounds of their centres (twice: lo + hi)
 gpu compute(256) fn triBoxes(c: ComputeIn, t: TriBoxes, im: immediate<Args>) {
@@ -403,8 +403,8 @@ gpu compute(256) fn triBoxes(c: ComputeIn, t: TriBoxes, im: immediate<Args>) {
   t.bounds[4].max(orderly(q.y))
   t.bounds[5].max(orderly(q.z))
 }
-type TriCodes = {boxes: storage<list<num>>, keys: storage<list<u32>>, order: storage<list<u32>>}
-gpu fn cell10(q: num, lo: u32, scale: u32): u32 {
+type TriCodes = {boxes: storage<list<f32>>, keys: storage<list<u32>>, order: storage<list<u32>>}
+gpu fn cell10(q: f32, lo: u32, scale: u32): u32 {
   var v: u32 = math.min(math.max((q - f32FromBits(lo)) * f32FromBits(scale), 0), 1023)
   return v
 }
@@ -480,7 +480,7 @@ gpu compute(256) fn karras(c: ComputeIn, k: Karras, im: immediate<Args>) {
     k.inner[g1] = 2 * iu + 2
   }
 }
-type Refit = {kids: storage<list<u32>>, boxes: storage<list<num>>, order: storage<list<u32>>, ibox: storage<list<num>>, done: storage<list<u32>>}
+type Refit = {kids: storage<list<u32>>, boxes: storage<list<f32>>, order: storage<list<u32>>, ibox: storage<list<f32>>, done: storage<list<u32>>}
 gpu fn boxAt(r: Refit, leaf: bool, k: u32): Box {
   var p = 6 * k
   if leaf {
@@ -513,7 +513,7 @@ gpu compute(256) fn refit(c: ComputeIn, r: Refit, im: immediate<Args>) {
   r.ibox[p + 5] = math.max(a.hi.z, b.hi.z)
   r.done[i] = im.a
 }
-type Inner = {inner: storage<list<u32>>, ibox: storage<list<num>>, words: storage<list<u32>>}
+type Inner = {inner: storage<list<u32>>, ibox: storage<list<f32>>, words: storage<list<u32>>}
 // inner node i at its record: {lo, its children's address}, {hi, 0}
 gpu compute(256) fn putInner(c: ComputeIn, v: Inner, im: immediate<Args>) {
   var i = c.x + c.y * im.stride
@@ -528,7 +528,7 @@ gpu compute(256) fn putInner(c: ComputeIn, v: Inner, im: immediate<Args>) {
   v.words[p + 5] = f32Bits(v.ibox[b + 4])
   v.words[p + 6] = f32Bits(v.ibox[b + 5])
 }
-type Leaves = {leaf: storage<list<u32>>, order: storage<list<u32>>, boxes: storage<list<num>>, pos: storage<list<num>>, idx: storage<list<u32>>, words: storage<list<u32>>}
+type Leaves = {leaf: storage<list<u32>>, order: storage<list<u32>>, boxes: storage<list<f32>>, pos: storage<list<f32>>, idx: storage<list<u32>>, words: storage<list<u32>>}
 gpu fn vertex(v: Leaves, i: u32): vec3f { return vec3f(v.pos[3 * i], v.pos[3 * i + 1], v.pos[3 * i + 2]) }
 // leaf k (the k-th triangle in code order) at its record, {lo, its triangle's address}, {hi, 1}, and its triangle at
 // im.a + 3k: {a, its index}, {b - a}, {c - a}

@@ -4,10 +4,10 @@
 import "std/gpu"
 import "std/math" as math
 
-gpu fn mixc(a: vec3f, b: vec3f, t: num): vec3f { return a + (b - a) * math.clamp(t, 0, 1) }
+gpu fn mixc(a: vec3f, b: vec3f, t: f32): vec3f { return a + (b - a) * math.clamp(t, 0, 1) }
 
 // uv: (0, 0) top left to (1, 1) bottom right; sun: where the sun is, in uv; t: seconds
-gpu fn sea(uv: vec2f, sun: vec2f, t: num): vec4f {
+gpu fn sea(uv: vec2f, sun: vec2f, t: f32): vec4f {
   var horizon = 0.6
   var c = mixc(vec3f(0.1, 0.1, 0.3), vec3f(1, 0.5, 0.3), uv.y / horizon)  // sky: dark above, warm near the horizon
   if uv.y > horizon {                                                      // sea: waves, darker further down
