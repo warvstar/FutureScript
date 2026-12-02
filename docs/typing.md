@@ -583,7 +583,9 @@ Step 5, compiled GPU calls and dispatch
   outside the invocation range. On a gather failure the current store writes nothing. On a scatter failure
   writes from earlier lanes survive. These rules also apply to short buffers indexed by the invocation ID,
   including disjoint views whose fast range preflight rejected them. Small local arrays and vector components
-  can also be indexed and updated within those phases.
+  can also be indexed and updated within those phases. Packed storage assignments can target a vector component or
+  a matrix column, including a component selected within a column. These stores preserve padding and check each
+  index in lane order.
   Ordered kernels without helper calls or textures can also use ordinary integer lists. A mistyped element
   reports its original argument error in the same order as a bounds error, before the current store commits.
   The compiler can inline helpers that read storage without writing to it. A helper whose body returns one

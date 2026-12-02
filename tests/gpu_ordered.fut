@@ -257,6 +257,28 @@ var floatRecords = {a: packedFloats.as(u8s, 0, 64), b: packedFloats.as(u8s, 16, 
 gpuDispatch(copyFloats, {workgroups: 1, groups: {FloatRecords: floatRecords}, lanes: 4})
 print(packedFloats)  // expect: u32s[2, 100, 2141266757, 2147483648, 24, 101, 2141266757, 2147483648, 6, 102, 2143363909, 4288750405, 28, 103, 2139095040, 1065353216, 14, 104, 4286578688, 4290847557]
 
+type Channels = {raw: storage<list<u32>>, colors: storage<list<vec4f>>}
+gpu compute(4) fn shiftComponents(id: ComputeIn, io: Channels) {
+  io.colors[(id.x + 1) % 4].x = f32FromBits(io.raw[id.x * 4])
+  io.colors[id.x].w = io.colors[(id.x + 3) % 4].x
+}
+words = u32s(16)
+words[0] = 0x7fa12345
+words[4] = 0x80000000
+words[8] = 0x7fc12345
+words[12] = 0x3f800000
+gpuDispatch(shiftComponents, {workgroups: 1, groups: {Channels: {raw: words, colors: words.as(f32s)}}, lanes: 4})
+print([words[0], words[4], words[8], words[12], words[3], words[7], words[11], words[15]])  // expect: [1065353216, 2141266757, 2147483648, 2143363909, 2143363909, 1065353216, 2141266757, 2147483648]
+
+type Matrices = {data: storage<list<mat3x3f>>}
+gpu compute(4) fn writeMatrixComponents(id: ComputeIn, io: Matrices) {
+  io.data[0][id.x][2 - id.x % 3] = f32FromBits(0x7fa12345 + id.x)
+}
+words = u32s([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+try { gpuDispatch(writeMatrixComponents, {workgroups: 1, groups: {Matrices: {data: words.as(f32s)}}, lanes: 4}) }
+catch e { print(e.has("index 3 of a matrix of 3 columns")) }  // expect: true
+print(words)  // expect: u32s[1, 2, 2141266757, 4, 5, 2141266758, 7, 8, 2141266759, 10, 11, 12]
+
 type ScalarAlias = {head: storage<u32>, rest: storage<list<u32>>}
 gpu compute(4) fn scalarAlias(id: ComputeIn, io: ScalarAlias) {
   io.head = io.rest[id.x] + 10

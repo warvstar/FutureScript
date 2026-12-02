@@ -267,19 +267,21 @@ struct CpuLowering {
     return nullptr;
   }
   struct StoragePlace { Buffer* buffer = nullptr; int node = -1, offset = 0; };
-  StoragePlace storagePlace(int target) {
+  StoragePlace storagePlace(int target, std::vector<int>* subscripts = nullptr) {
     int offset = 0;
     for (;;) {
       const Node& n = unit.nodes[target];
       if (Buffer* b = storage(n)) return {b, target, offset};
-      if (n.op == INDEX) {
-        if (Buffer* b = storage(unit.nodes[unit.kid(n, 0)])) return {b, target, offset};
-        return {};
-      }
-      if (n.op != FIELD) return {};
+      if (n.op != FIELD && n.op != SWIZZLE && n.op != INDEX) return {};
       int base = unit.kid(n, 0), type = unit.nodes[base].ty;
-      if (!isStruct(type)) return {};
-      offset += cpuPackedFieldOffset(unit, type, n.a);
+      if (n.op == FIELD && isStruct(type)) offset += cpuPackedFieldOffset(unit, type, n.a);
+      else if (n.op == SWIZZLE && n.s.size() == 1 && isVec(type))
+        offset += component(n.s[0]) * byteSize(unit, n.ty);
+      else if (n.op == INDEX && isArray(type)) {
+        if (Buffer* b = storage(unit.nodes[base])) return {b, target, offset};
+        return {};
+      } else if (n.op == INDEX && subscripts && (isVec(type) || isMat(type))) subscripts->push_back(target);
+      else return {};
       target = base;
     }
   }
@@ -1604,7 +1606,8 @@ struct CpuLowering {
           lanes(active, [&] { store(target, expression(rhs)); });
           return active;
         }
-        StoragePlace place = storagePlace(target);
+        std::vector<int> subscripts;
+        StoragePlace place = storagePlace(target, &subscripts);
         if (!place.buffer || place.buffer->binding.uniform || place.buffer->binding.layout.hasHalf) return unsupported();
         std::vector<int> types;
         if (!cpuLeaves(unit, dst.ty, [&](int type) {
@@ -1627,13 +1630,25 @@ struct CpuLowering {
           Buffer& buffer = *place.buffer;
           orderedCommitting = true;
           int at = storageElement(place, true);
+          if (!supported) return;
+          int start = storageStart(buffer, at);
+          // Resolve the place from the resource outward, checking the outer
+          // storage index before a vector component or a matrix column.
+          for (auto it = subscripts.rbegin(); it != subscripts.rend() && supported; ++it) {
+            const Node& sub = unit.nodes[*it];
+            int type = unit.nodes[unit.kid(sub, 0)].ty;
+            CpuPackedLayout layout;
+            if (!cpuPackedLayout(unit, sub.ty, layout)) { unsupported(); break; }
+            int i = indexOf(size(type), scalarExpression(unit.kid(sub, 1)), *it);
+            int stride = layout.stride / buffer.binding.layout.addressUnit();
+            start = bits(O_ADD, start, stride == 1 ? i : bits(O_MUL, i, integer(stride)));
+          }
           orderedCommitting = false;
           if (!supported) return;
           if (buffer.boxed >= 0) {
             writeStorage(buffer, at, place.node, {loadOrdered(0, types[0])});
             return;
           }
-          int start = storageStart(buffer, at);
           for (size_t i = 0; i < types.size(); ++i) {
             int offset = storageOffset(buffer, start, leaves[leaf + i].offset);
             storeStorage(buffer, types[i], offset, loadOrdered((int)i, types[i]));
