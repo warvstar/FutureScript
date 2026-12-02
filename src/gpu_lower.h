@@ -311,15 +311,15 @@ struct CpuLowering {
       checkDispatchIndex(place, v, buffer.length);
       return v;
     }
+    if (orderedScratch >= 0 && !orderedTexture && frames.size() == 1) {
+      checkOrderedIndex(place, v, buffer.length);
+      return v;
+    }
     if (ir.R(v) == ir.R(invocation)) {
       buffer.atInvocation = true;
       return v;
     }
-    if (orderedScratch >= 0 && !orderedTexture) {
-      if (frames.size() != 1) return unsupported();
-      checkOrderedIndex(place, v, buffer.length);
-      return v;
-    }
+    if (orderedScratch >= 0 && !orderedTexture) return unsupported();
     const auto& b = buffer.binding;
     if (writes || unit.groups[b.group].bindings[b.field].written) return unsupported();
     const Node& index = unit.nodes[subscript];
@@ -1617,9 +1617,8 @@ struct CpuLowering {
         if (nextFaultSite != firstFaultSite) {
           // Report the first expression's failure, then the first lane at that
           // expression, before the next phase can commit a store.
-          int failed = ir.add({.op = ir::COLLECT, .sub = H_GPUSYNC, .k = (int64_t)CPU_SYNC_ORDERED_FAILED,
-                               .args = {orderedFault}});
-          int clean = compare(O_NE, failed, zero, U64);
+          int order = ir.add({.op = ir::ELEM, .flags = 1, .a = orderedFault, .b = zero});
+          int clean = ir.branch({.sub = ir::C_NEBITS, .a = order, .k = -1});
           ir.add({.op = ir::RET, .a = ir.konst(NIL)});
           ir.label(std::array<int, 1>{clean});
         }

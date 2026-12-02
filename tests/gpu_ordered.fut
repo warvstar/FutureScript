@@ -23,6 +23,12 @@ try { dispatch(words, 4, 6) }
 catch e { print(e.has("index 6 of a storage list of 6")) }  // expect: true
 print(words)  // expect: u32s[22, 24, 26, 28, 14, 24, 16, 8, 9]
 
+var separate = {a: u32s([1, 2, 3, 4, 5, 6, 7, 8]), b: u32s(6)}
+try { gpuDispatch(shift, {workgroups: 2, groups: {Words: separate}, lanes: 4}) }
+catch e { print(e.has("index 6 of a storage list of 6")) }  // expect: true
+print(separate.a)  // expect: u32s[22, 24, 26, 28, 5, 6, 7, 8]
+print(separate.b)  // expect: u32s[11, 12, 13, 14, 15, 16]
+
 gpu compute(4) fn branch(id: ComputeIn, io: Words) {
   var seed = io.a[id.x]
   if (id.x & 1) == 0 {

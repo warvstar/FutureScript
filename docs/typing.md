@@ -578,8 +578,8 @@ Step 5, compiled GPU calls and dispatch
   store's right-hand side for the active lanes before committing it. Local values and match selectors persist across phases, divergent branches run in
   source order, and loops track which lanes continue, break or return. Dynamic gathers and scatters can index
   outside the invocation range. On a gather failure the current store writes nothing. On a scatter failure
-  writes from earlier lanes survive. A short buffer indexed directly by the invocation ID can fall back before
-  the compiled path writes anything, preserving the original bounds error and partial writes.
+  writes from earlier lanes survive. These rules also apply to short buffers indexed by the invocation ID,
+  including disjoint views whose fast range preflight rejected them.
   The compiler can inline helpers that read storage without writing to it.
   A direct integer texture load can participate when its image shares backing bytes with a storage buffer.
   Texture bounds errors occur while reading the batch, before that assignment commits its writes.

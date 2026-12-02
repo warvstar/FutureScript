@@ -294,7 +294,6 @@ inline bool cpuCoordinated(const Unit& u, bool serial = false) {
 inline constexpr uint64_t CPU_SYNC_READ = UINT64_MAX, CPU_SYNC_WRITE = UINT64_MAX - 1, CPU_SYNC_BOUNDS = 1ull << 63;
 inline constexpr uint64_t CPU_SYNC_SOLO = 1ull << 62;
 inline constexpr uint64_t CPU_SYNC_ORDERED_BOUNDS = 3ull << 62;
-inline constexpr uint64_t CPU_SYNC_ORDERED_FAILED = UINT64_MAX - 2;
 inline constexpr uint64_t CPU_STORAGE_BOXED = 1ull << 32;
 inline constexpr uint64_t CPU_VALUE_INDEXED = 1ull << 32, CPU_VALUE_WRITE = 1ull << 33;
 inline constexpr uint64_t CPU_VALUE_F32_BITS = 1ull << 34;

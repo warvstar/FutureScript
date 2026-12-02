@@ -2280,8 +2280,9 @@ struct CpuDispatchMeetings {
   } failure;
 };
 struct CpuOrderedFault {
-  CpuDispatchMeetings::Failure failure;
+  // The compiled phase can test this word directly before committing writes.
   uint64_t order = UINT64_MAX;
+  CpuDispatchMeetings::Failure failure;
 };
 static V* cpuReadGroup(const Unit& u, V group, int type, V* out, bool effects = false) {
   if (!is(group, K::Map)) return nullptr;
@@ -3665,11 +3666,12 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
   V table = (V)(uintptr_t)values.data();
   V config = (V)(uintptr_t)resources.config.data();
   V frame[8] = {table, count, count, subgroup, 0, config};
-  if (ordered) {
+  auto runOrdered = [&] {
     CpuOrderedFault fault;
+    frame[1] = frame[2] = count;
     frame[6] = (V)(uintptr_t)&fault;
-    // Check the full dispatch before committing any subset of it. On a short
-    // buffer the evaluator reports the precise error and keeps its partial writes.
+    // Check ranges that still require preflight, such as storage reads in a
+    // helper. A rejected range has made no writes.
     if (vmEnter(orderedCode, frame) == ABSENT) return false;
     // Stage the current store, followed by locals, loop bounds and match selectors.
     Tmp scratch(2 * cpuOrderedScratchColumns(u, cpuOrderedStoreLeaves(u)) * CPU_DISPATCH_LANES);
@@ -3686,7 +3688,8 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
     }
     if (verbose) fprintf(stderr, "[fut] gpu CPU: ran ordered GPU batches\n");
     return true;
-  }
+  };
+  if (ordered) return runOrdered();
   if (!code) return false;
   // Check all ranges before any worker or workgroup can write.
   if ((coordinates || threads > 1 || !snapshots.empty()) && vmEnter(code, frame) == ABSENT) return false;
@@ -3747,7 +3750,10 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
     return true;
   }
   frame[2] = 0;
-  if (!serial) return vmEnter(code, frame) != ABSENT;
+  if (!serial) {
+    if (vmEnter(code, frame) != ABSENT) return true;
+    return orderedCode && threads == 1 && runOrdered();
+  }
   CpuDispatchMeetings ctx{u};
   frame[4] = (V)(uintptr_t)&ctx;
   if (vmEnter(code, frame) == ABSENT) return false;
@@ -4396,9 +4402,7 @@ V rt_gpuValue(V* args, uint64_t mode) {
 }
 
 V rt_gpuSync(V* args, uint64_t mode) {
-  if (mode == gpu::CPU_SYNC_ORDERED_FAILED)
-    return ((gpu::CpuOrderedFault*)(uintptr_t)args[0])->failure.node >= 0;
-  if (mode < gpu::CPU_SYNC_ORDERED_FAILED && (mode & gpu::CPU_SYNC_ORDERED_BOUNDS) == gpu::CPU_SYNC_ORDERED_BOUNDS) {
+  if (mode < gpu::CPU_SYNC_WRITE && (mode & gpu::CPU_SYNC_ORDERED_BOUNDS) == gpu::CPU_SYNC_ORDERED_BOUNDS) {
     auto& fault = *(gpu::CpuOrderedFault*)(uintptr_t)args[0];
     if (args[3] < fault.order) {
       fault.order = args[3];
