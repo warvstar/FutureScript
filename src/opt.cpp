@@ -55,7 +55,7 @@ void compileGpuCpu(GpuInfo& info) {
   };
   gpu::CpuLowering builder{*info.unit};
   if (builder.build()) info.cpuCode = install(builder.ir, info.name);
-  else if (!info.unit->fns.back().stage) {
+  else if (info.unit->fns.back().stage != GPU_COMPUTE) {
     gpu::CpuLowering effects{*info.unit};
     if (effects.build(true)) {
       info.cpuCode = install(effects.ir, info.name);

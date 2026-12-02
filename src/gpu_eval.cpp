@@ -2144,6 +2144,12 @@ struct CpuDispatchMeetings {
   std::vector<Run::Meet> lanes;
   Run::Met met;
   std::vector<int> nodes;
+  const V* fragmentDiscarded = nullptr;
+  uint64_t inactive = 0;
+  bool quiet = false;
+  bool fragmentMuted(int lane) const {
+    return fragmentDiscarded && (quiet || ((inactive >> lane) & 1) || fragmentDiscarded[lane]);
+  }
   struct Failure {
     int node = -1, function = -1;
     uint32_t index = 0, length = 0;
@@ -2235,6 +2241,7 @@ V gpuCall(V sym, V* args) {
       V value;
       if (effects) {
         CpuDispatchMeetings ctx{u};
+        if (fn.stage == GPU_FRAGMENT) ctx.fragmentDiscarded = &discarded;
         frame[6] = (V)(uintptr_t)&ctx;
         value = vmEnter(cpuCode, frame);
         ctx.failure.raise(u);
@@ -2343,13 +2350,26 @@ bool derivatives(const Unit& u) {  // whether any of its fns takes a derivative 
   return false;
 }
 struct CpuQuadTrace { const Run::Known& known; Run::Trace* traces; };
-static bool enterCpuQuad(const Unit& u, void* code, V* frame, bool trace) {
-  if (!trace) return vmEnter(code, frame) != ABSENT;
-  return traceQuad(u, [&](const Run::Known& known, Run::Trace* traces, bool) {
+static bool enterCpuQuad(const Unit& u, void* code, V* frame, bool trace, bool effects = false, uint64_t inactive = 0) {
+  std::optional<CpuDispatchMeetings> effectsCtx;
+  if (effects) {
+    effectsCtx.emplace(u);
+    effectsCtx->fragmentDiscarded = (const V*)(uintptr_t)frame[3];
+    effectsCtx->inactive = inactive;
+    frame[6] = (V)(uintptr_t)&*effectsCtx;
+  }
+  auto enter = [&] {
+    V result = vmEnter(code, frame);
+    if (effectsCtx) effectsCtx->failure.raise(u);
+    return result != ABSENT;
+  };
+  if (!trace) return enter();
+  return traceQuad(u, [&](const Run::Known& known, Run::Trace* traces, bool last) {
     CpuQuadTrace context{known, traces};
     frame[4] = (V)(uintptr_t)&context;
     std::fill_n((V*)(uintptr_t)frame[3], 4, 0);
-    return vmEnter(code, frame) != ABSENT;
+    if (effectsCtx) effectsCtx->quiet = !last;
+    return enter();
   });
 }
 
@@ -2358,7 +2378,8 @@ static bool enterCpuQuad(const Unit& u, void* code, V* frame, bool trace) {
 V n_gpuQuad(V f, V lanes) {
   if (!is(f, K::Fn)) ERR("@argument gpuQuad(f, lanes): f is a gpu fn, got %s", typeName(f));
   void* cpuCode;
-  std::shared_ptr<const Unit> p = gpuUnitOf(as<::Fn>(f)->name, &cpuCode);
+  bool effects;
+  std::shared_ptr<const Unit> p = gpuUnitOf(as<::Fn>(f)->name, &cpuCode, nullptr, nullptr, &effects);
   if (!p) ERR("@argument gpuQuad(): %s is not a gpu fn", symName(as<::Fn>(f)->name).c_str());
   const Unit& u = *p;
   const Fn& fn = u.fns.back();
@@ -2367,15 +2388,15 @@ V n_gpuQuad(V f, V lanes) {
   for (V a : as<List>(lanes)->v())
     if (!is(a, K::List) || as<List>(a)->size() != fn.types.size())
       ERR("@argument gpuQuad(): each lane is a list of %s's %ld arguments, got %s", fn.name.c_str(), (long)fn.types.size(), toStr(a, true).c_str());
-  if (cpuCode && fn.stage && (!WASM || !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED))) {
+  if (cpuCode && fn.stage && (!effects || !vm->txn) && (!WASM || !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED))) {
     V values[4 * MAX_CPU_LEAVES], result[4 * MAX_CPU_LEAVES], discarded[4]{};
     V* in = values;
     for (V a : as<List>(lanes)->v()) {
-      in = cpuArguments(u, as<List>(a)->v().data(), in);
+      in = cpuArguments(u, as<List>(a)->v().data(), in, effects);
       if (!in) break;
     }
     V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result, 4, (V)(uintptr_t)discarded, 0, (V)(uintptr_t)&u};
-    if (in && enterCpuQuad(u, cpuCode, frame, derivatives(u))) {
+    if (in && enterCpuQuad(u, cpuCode, frame, derivatives(u), effects)) {
       List* results = make<List>();
       volatile V keep = box(results);
       const V* out = result;
@@ -2469,14 +2490,14 @@ struct Vert { float clip[4]; W* w; };  // a vertex: its position, and its result
 struct CpuDrawBatch {
   struct Input { int type, word; V uniform = 0; };
   void* code = nullptr;
-  bool used = false;
+  bool used = false, effects = false;
   std::vector<Input> inputTypes;
   std::vector<int> outputTypes;
   std::vector<V> inputs, outputs;
 
   void setup(const Unit& u, void* entry, int lanes, const std::vector<W>& layout,
-             const std::vector<int>& offsets, const std::vector<V>& groups) {
-    code = entry, used = false;
+             const std::vector<int>& offsets, const std::vector<V>& groups, bool writes = false) {
+    code = entry, used = false, effects = writes;
     if (!code) return;
     inputTypes.clear(), outputTypes.clear();
     const Fn& fn = u.fns.back();
@@ -2486,7 +2507,7 @@ struct CpuDrawBatch {
         const auto& bindings = u.groups[type - GROUP].bindings;
         if (std::none_of(bindings.begin(), bindings.end(), [](const Binding& b) { return b.used; })) continue;
         V values[MAX_CPU_LEAVES];
-        V* end = cpuReadGroup(u, groups[layout[word]], type, values);
+        V* end = cpuReadGroup(u, groups[layout[word]], type, values, effects);
         if (!end) { code = nullptr; return; }
         for (V* v = values; v < end; ++v) inputTypes.push_back({VOID, -1, *v});
       } else cpuLeaves(u, type, [&](int leaf) {
@@ -2499,7 +2520,7 @@ struct CpuDrawBatch {
     inputs.resize(lanes * inputTypes.size()), outputs.resize(lanes * outputTypes.size());
   }
 
-  bool run(const Unit& u, const W* in, int iw, int lanes, W* out, int ow, Gang::M& gone, bool trace = false) {
+  bool run(const Unit& u, const W* in, int iw, int lanes, W* out, int ow, Gang::M& gone, bool trace = false, uint64_t inactive = 0) {
     if (!code || (WASM && vm->poll)) return false;
     V* dst = inputs.data();
     for (int lane = 0; lane < lanes; ++lane) {
@@ -2509,7 +2530,7 @@ struct CpuDrawBatch {
     }
     V discarded[64]{};
     V frame[8] = {(V)(uintptr_t)inputs.data(), (V)(uintptr_t)outputs.data(), (V)lanes, (V)(uintptr_t)discarded, 0, (V)(uintptr_t)&u};
-    if (!enterCpuQuad(u, code, frame, trace)) return false;
+    if (!enterCpuQuad(u, code, frame, trace, effects, inactive)) return false;
     const V* src = outputs.data();
     for (int lane = 0; lane < lanes; ++lane) {
       if (discarded[lane]) {
@@ -2521,7 +2542,7 @@ struct CpuDrawBatch {
       for (int t : outputTypes) {
         V v = *src++;
         // A float target can expose a NaN's payload as bytes.
-        if ((t == F32 || t == F16) && std::isnan(num(v))) return false;
+        if (!effects && (t == F32 || t == F16) && std::isnan(num(v))) return false;
         uint64_t bits = gpuLeaf(t, v);
         if (isWide(t)) put64(words, bits), words += 2;
         else *words++ = (W)bits;
@@ -2634,16 +2655,17 @@ V n_gpuDraw(V o) {
     memcpy(d->p, depth.data(), 4 * depth.size());
     return box(m);
   };
-  auto unitOf = [&](const char* k, int stage, const char* what, void** code) {
+  auto unitOf = [&](const char* k, int stage, const char* what, void** code, bool* effects = nullptr) {
     V f = opt(o, k);
-    std::shared_ptr<const Unit> p = is(f, K::Fn) ? gpuUnitOf(as<::Fn>(f)->name, code) : nullptr;
+    std::shared_ptr<const Unit> p = is(f, K::Fn) ? gpuUnitOf(as<::Fn>(f)->name, code, nullptr, nullptr, effects) : nullptr;
     if (!p || p->fns.back().stage != stage) ERR("@argument gpuDraw(): %s is a gpu %s fn, got %s", k, what, is(f, K::Fn) ? symName(as<::Fn>(f)->name).c_str() : typeName(f));
     return p;
   };
   if (opt(o, "vertex") == NIL && opt(o, "fragment") == NIL) return result();  // no draw: the picture, cleared
   void *vertexCode, *fragmentCode;
+  bool fragmentEffects;
   std::shared_ptr<const Unit> vp = unitOf("vertex", GPU_VERTEX, "vertex", &vertexCode),
-                              fp = unitOf("fragment", GPU_FRAGMENT, "fragment", &fragmentCode);
+                              fp = unitOf("fragment", GPU_FRAGMENT, "fragment", &fragmentCode, &fragmentEffects);
   const Unit &vu = *vp, &fu = *fp;
   const Fn &vf = vu.fns.back(), &ff = fu.fns.back();
   int count = (int)whole("count", -1, 0, 1 << 24), instances = (int)whole("instances", 1, 0, 1 << 20);
@@ -2776,8 +2798,11 @@ V n_gpuDraw(V o) {
     return std::any_of(g.bindings.begin(), g.bindings.end(), [](const Binding& b) { return b.written; });
   });
   if (vertexGroups && fragmentWrites) vertexCode = nullptr;
+  // A float attachment can expose a NaN payload, requiring the evaluator before any storage side effects run.
+  if (fragmentEffects && (vm->txn || std::any_of(targets.begin(), targets.end(), [](const Target& t) { return t.fmt > RG8 && t.fmt != R32U; })))
+    fragmentCode = nullptr;
   keep.vertexCpu.setup(vu, cpuBatches ? vertexCode : nullptr, lanes, vin, vat, keep.vgs);
-  keep.fragmentCpu.setup(fu, cpuBatches ? fragmentCode : nullptr, lanes, fin, fat, keep.fgs);
+  keep.fragmentCpu.setup(fu, cpuBatches ? fragmentCode : nullptr, lanes, fin, fat, keep.fgs, fragmentEffects);
 
   // one fragment's result, at pixel (x, y) of depth z (its own, if it writes one): tested, blended and written
   auto write = [&](int x, int y, float z, const W* out) {
@@ -2975,7 +3000,9 @@ V n_gpuDraw(V o) {
                 lane(qx + (l & 1), qy + (l >> 1), ls[l], zs[l]);
               }
               Gang::M gone = 0;
-              if (keep.fragmentCpu.run(fu, qins.data(), fw, 4, qouts.data(), ow, gone, true)) {
+              uint64_t inactive = 0;
+              for (int l = 0; l < 4; ++l) if (!ls[l].live) inactive |= 1ull << l;
+              if (keep.fragmentCpu.run(fu, qins.data(), fw, 4, qouts.data(), ow, gone, true, inactive)) {
                 for (int l = 0; l < 4; ++l) ls[l].ran = ls[l].live && !(gone >> l & 1);
               } else quad(fu, ls);
               for (int l = 0; l < 4; l++) if (ls[l].ran) write(qx + (l & 1), qy + (l >> 1), zs[l], ls[l].out);
@@ -3766,10 +3793,11 @@ V rt_gpuValue(V* args, uint64_t mode) {
   const auto* field = strict ? &u.nodes[indexed ? u.kid(u.nodes[site], 0) : site] : nullptr;
   auto name = [&] { return gpu::Run{u}.what(*field) + (indexed ? "[i]" : ""); };
   auto* ctx = strict ? (gpu::CpuDispatchMeetings*)(uintptr_t)args[3] : nullptr;
-  auto* meeting = ctx ? &ctx->lanes[(size_t)args[4]] : nullptr;
+  int lane = strict ? (int)args[4] : 0;
+  auto* meeting = ctx && !ctx->fragmentDiscarded ? &ctx->lanes[lane] : nullptr;
   bool replaying = meeting && (size_t)meeting->passed < ctx->met.size();
   int valueType = gpu::isAtomic(type) ? gpu::atomicOf(type) : type;
-  if (writing && ctx && (replaying || ctx->failure.node >= 0)) return NIL;
+  if (writing && ctx && (replaying || ctx->fragmentMuted(lane) || ctx->failure.node >= 0)) return NIL;
   if (!writing && replaying) {
     V* out = args;
     gpu::cpuLeaves(u, valueType, [&](int) {
@@ -3831,6 +3859,7 @@ V rt_gpuSync(V* args, uint64_t mode) {
     return NIL;
   }
   int lane = (int)args[1];
+  if (mode == gpu::CPU_SYNC_WRITE && ctx.fragmentDiscarded) return !ctx.fragmentMuted(lane);
   gpu::Run::Meet& m = ctx.lanes[lane];
   bool replaying = m.passed < (int)ctx.met.size();
   if (mode == gpu::CPU_SYNC_WRITE) return !replaying && ctx.failure.node < 0;

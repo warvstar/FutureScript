@@ -1648,6 +1648,32 @@ gpu fragment fn cutFs(f: FragmentIn): vec4f {
   return f.coord
 }
 gpu fragment fn tintFs(f: FragmentIn, s: Shade): vec4f { return f.coord * s.tint }
+gpu fragment fn effectFs(f: FragmentIn, hits: Hits): vec4f {
+  var dx = math.dpdx(f.coord.x)
+  var index = u32(f.coord.x) + 8 * u32(f.coord.y)
+  hits.hits[index] += 1
+  if f.coord.x > 1 { discard }
+  hits.hits[64] += 1
+  return vec4f(dx, 0, 0, 1)
+}
+test "compiled fragment stores run once and mute helper pixels after discard" {
+  var coords = [{coord: vec4f(0.5, 0.5, 0, 1), front: true}, {coord: vec4f(1.5, 0.5, 0, 1), front: true},
+                {coord: vec4f(0.5, 1.5, 0, 1), front: true}, {coord: vec4f(1.5, 1.5, 0, 1), front: true}]
+  var side = {hits: u32s(65)}
+  var results = gpuQuad(effectFs, [[coords[0], side], [coords[1], side], [coords[2], side], [coords[3], side]])
+  expect results == [vec4f(1, 0, 0, 1), nil, vec4f(1, 0, 0, 1), nil]
+  expect side.hits[0] == 1 && side.hits[1] == 1 && side.hits[8] == 1 && side.hits[9] == 1 && side.hits[64] == 2
+  var draws = fn(lanes, values) {
+    return gpuDraw({vertex: spotVs, fragment: effectFs, count: 6, width: 8, height: 8, groups: {Hits: {hits: values}}, lanes: lanes})
+  }
+  var a = u32s(65)
+  var b = u32s(65)
+  expect draws(16, a).colors[0].levels[0] == draws(1, b).colors[0].levels[0] && a == b
+  var total = 0
+  for h in a { total += h }
+  expect total == 16 && a[64] == 0
+}
+
 test "a pure fragment quad keeps its four input and result records in order" {
   var a = {coord: vec4f(1, 2, 0, 1), front: true}
   var b = {coord: vec4f(2, 2, 0, 1), front: true}

@@ -31,7 +31,7 @@ struct CpuLowering {
     int boxed = -1;
   };
   std::vector<Buffer> buffers;
-  bool readsResources = false, serialDispatch = false, coordinated = false, dispatching = false;
+  bool readsResources = false, serialDispatch = false, coordinated = false, dispatching = false, fragmentEffects = false;
   int invocation = -1, subgroupLane = -1, clippedLength = -1;
   int meetingContext = -1, workgroupLane = -1;
   int resourceUnit = -1;
@@ -284,7 +284,7 @@ struct CpuLowering {
     return typedArgument(meeting(CPU_SYNC_READ, {value}), type);
   }
   void storeStorage(const Buffer& buffer, int type, int at, int value) {
-    int muted = !coordinated ? -1 : ir.branch({.sub = ir::C_NEBITS, .a = meeting(CPU_SYNC_WRITE), .k = 0});
+    int muted = !coordinated && !fragmentEffects ? -1 : canStore();
     if (type == F16) helper(H_GPUMATH, {buffer.base, at, value, integer(MATH_STORE_HALF)});
     else {
       if (buffer.binding.layout.hasHalf) at = bits(O_SHR, at, integer(2), true);
@@ -297,6 +297,7 @@ struct CpuLowering {
     }
     if (muted >= 0) ir.label(std::array<int, 1>{muted});
   }
+  int canStore() { return ir.branch({.sub = ir::C_NEBITS, .a = meeting(CPU_SYNC_WRITE), .k = 0}); }
   Value synchronize(const Node& n, int node) {
     Value args;
     for (int i = 0; i < n.nk; ++i) {
@@ -391,8 +392,8 @@ struct CpuLowering {
     uint64_t mode = (uint32_t)resource.binding.element;
     if (unit.nodes[site].op == INDEX) mode |= CPU_VALUE_INDEXED;
     if (serialDispatch) {
-      args.push_back(coordinated ? meetingContext : integer(0));
-      args.push_back(coordinated ? workgroupLane : integer(0));
+      args.push_back(coordinated || fragmentEffects ? meetingContext : integer(0));
+      args.push_back(coordinated || fragmentEffects ? workgroupLane : integer(0));
       mode |= ((uint64_t)site + 1) << CPU_VALUE_SITE_SHIFT;
     }
     if (write) {
@@ -433,7 +434,7 @@ struct CpuLowering {
     ir.label(std::array<int, 1>{done});
   }
   Value derivative(int node, const Value& input, int count) {
-    if (invocation >= 0) return unsupportedValue();
+    if (dispatching) return unsupportedValue();
     if (derivativeContext < 0) return Value(count, number(0));
     std::vector<int> args{derivativeContext, fragmentLane};
     args.insert(args.end(), input.begin(), input.end());
@@ -802,6 +803,14 @@ struct CpuLowering {
     }
     store(base, whole);
   }
+  bool storageTarget(int target) {
+    for (;;) {
+      const Node& n = unit.nodes[target];
+      if (n.op == LOCAL || !n.nk) return false;
+      if (storage(n)) return true;
+      target = unit.kid(n, 0);
+    }
+  }
   void match(const Node& n) {
     int first = unit.kid(n, 0);
     int v = scalarExpression(first), type = unit.nodes[first].ty, fallback = -1;
@@ -840,7 +849,10 @@ struct CpuLowering {
         return;
       case ASSIGN: {
         Value v = expression(child(1));
+        if (!supported) return;
+        int muted = fragmentEffects && storageTarget(child(0)) ? canStore() : -1;
         store(child(0), v);
+        if (muted >= 0) ir.label(std::array<int, 1>{muted});
         return;
       }
       case RETURN: {
@@ -932,7 +944,8 @@ struct CpuLowering {
   bool build(bool effects = false) {
     if (unit.fns.empty()) return false;
     const Fn& root = unit.fns.back();
-    if (effects && root.stage) return false;
+    if (effects && root.stage && root.stage != GPU_FRAGMENT) return false;
+    fragmentEffects = effects && root.stage == GPU_FRAGMENT;
     bool writes = false;
     int resultLeaves = 0;
     if (!cpuLeaves(unit, root.result, [&](int) { return ++resultLeaves <= MAX_CPU_LEAVES; })) return false;
@@ -968,6 +981,7 @@ struct CpuLowering {
       head = ir.label(std::array<int, 0>{}, false);
       lane = ir.read(laneSlot);
       fragmentLane = lane;
+      if (fragmentEffects) workgroupLane = lane;
       stop = compare(O_LT, lane, lanes, U32);
     }
     auto offset = [&](int stride) { return root.stage ? bits(O_MUL, lane, integer(stride)) : -1; };
