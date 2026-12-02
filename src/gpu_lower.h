@@ -31,7 +31,7 @@ struct CpuLowering {
     int boxed = -1;
   };
   std::vector<Buffer> buffers;
-  bool readsResources = false, serialDispatch = false, coordinated = false;
+  bool readsResources = false, serialDispatch = false, coordinated = false, dispatching = false;
   int invocation = -1, subgroupLane = -1, clippedLength = -1;
   int meetingContext = -1, workgroupLane = -1;
   int resourceUnit = -1;
@@ -306,6 +306,24 @@ struct CpuLowering {
     if (!supported) return {0};
     int result = meeting((uint32_t)node, std::move(args));
     nextLane.push_back(ir.branch({.sub = ir::C_NEBITS, .a = result, .k = (int64_t)ABSENT}));
+    Value out;
+    cpuLeaves(unit, n.ty, [&](int type) {
+      int v = ir.add({.op = ir::ELEM, .flags = 1, .a = result, .b = integer((int)out.size())});
+      out.push_back(typedArgument(v, type));
+      return true;
+    });
+    return out;
+  }
+  Value soloSubgroup(const Node& n) {
+    if (n.b == S_ELECT) return {ir.konst(TRUE_)};
+    Value args;
+    for (int i = 0; i < n.nk; ++i) {
+      Value value = expression(unit.kid(n, i));
+      args.insert(args.end(), value.begin(), value.end());
+    }
+    if (!supported) return {0};
+    uint64_t mode = CPU_SYNC_SOLO | (uint64_t)n.nk << 16 | n.ty << 8 | n.b;
+    int result = ir.add({.op = ir::COLLECT, .sub = H_GPUSYNC, .k = (int64_t)mode, .args = std::move(args)});
     Value out;
     cpuLeaves(unit, n.ty, [&](int type) {
       int v = ir.add({.op = ir::ELEM, .flags = 1, .a = result, .b = integer((int)out.size())});
@@ -719,15 +737,13 @@ struct CpuLowering {
         if (n.a == B_ATOMIC) return atomic(n);
         if (isDerivative(n.a)) return derivative(index, child(0), count);
         if (isTextureOp(n.a)) return readTexture(n, index);
-        if (invocation >= 0) {
+        if (n.a == B_BARRIER) return coordinated ? synchronize(n, index) : Value{};
+        if (n.a == B_SUBGROUP) {
+          if (!dispatching) return soloSubgroup(n);
           // Every invocation's checked storage range is independent.
-          if (n.a == B_BARRIER) return coordinated ? synchronize(n, index) : Value{};
-          if (n.a == B_SUBGROUP && n.b == S_ELECT)
-            return {compareValue(O_EQ, subgroupLane, integer(0), U32)};
-          if (n.a == B_SUBGROUP) {
-            if (cpuIndependentSubgroup(unit, n)) return child(0);
-            if (coordinated) return synchronize(n, index);
-          }
+          if (n.b == S_ELECT) return {compareValue(O_EQ, subgroupLane, integer(0), U32)};
+          if (cpuIndependentSubgroup(unit, n)) return child(0);
+          return synchronize(n, index);
         }
         if (isMath(n.a) || n.a == B_COUNT_ONES || n.a == B_LEADING_ZEROS) return math(n, count);
         return unsupportedValue();
@@ -1011,6 +1027,7 @@ struct CpuLowering {
     if (root.stage != GPU_COMPUTE || (!serial && (root.size[1] != 1 || root.size[2] != 1)) ||
         !cpuDispatchBindings(unit, bindings, serial)) return false;
     serialDispatch = serial;
+    dispatching = true;
     coordinated = cpuCoordinated(unit, serial);
     ir.line = root.line;
     int resources = ir.param(0), count = ir.param(1), first = ir.param(2), subgroup = ir.param(3);

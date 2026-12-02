@@ -1748,6 +1748,14 @@ test "independent CPU lanes retain workgroup and subgroup boundaries" {
 }
 
 type CpuMeetings = {values: storage<list<u32>>, output: storage<list<u32>>}
+gpu fn cpuSoloSubgroup(x: vec2f, delta: u32): vec2f {
+  workgroupBarrier()
+  var first = subgroupElect()
+  var all = subgroupAll(x.x == 4)
+  var shuffled = subgroupShuffleDown(x, delta)
+  var exclusive = subgroupExclusiveMul(x)
+  return first && all ? shuffled + exclusive : vec2f(0)
+}
 gpu compute(6) fn cpuMeetings(id: ComputeIn, io: CpuMeetings) {
   var initial = io.values[id.x] + 1
   io.values[id.x] = initial
@@ -1761,6 +1769,8 @@ gpu compute(6) fn cpuMeetings(id: ComputeIn, io: CpuMeetings) {
   io.output[id.x] = scan + fromNext + (any ? 100 : 0)
 }
 test "compiled subgroup meetings replay reads and apply each write once" {
+  expect cpuSoloSubgroup(vec2f(4, 5), 0) == vec2f(5, 6)
+  expect cpuSoloSubgroup(vec2f(4, 5), 1) == vec2f(1, 1)
   var input = [1, 2, 3, 4, 0, 1, 1, 2, 3, 4, 0, 1]
   var a = {values: u32s(input), output: u32s(12)}
   var b = {values: u32s(input), output: u32s(12)}

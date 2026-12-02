@@ -1045,26 +1045,28 @@ struct Run {
   }
   // a subgroup's operation (n), for invocation me of the subgroup's invocations, each one's arguments in args
   void subgroupOp(const Node& n, const W* const* args, int m, int me, W* out) {
-    int t = n.ty, k = words(t);
     int xk = n.nk ? words(at(kid(n, 0)).ty) : 0;  // the first argument's words (then its id, mask or delta)
-    switch (n.b) {
+    subgroupValue(n.b, n.ty, words(n.ty), xk, args, m, me, out);
+  }
+  static void subgroupValue(int op, int t, int k, int xk, const W* const* args, int m, int me, W* out) {
+    switch (op) {
       case S_ELECT: *out = me == 0; return;
       case S_ALL: case S_ANY: {
         bool all = true, any = false;
         for (int i = 0; i < m; i++) all = all && args[i][0], any = any || args[i][0];
-        *out = n.b == S_ALL ? all : any;
+        *out = op == S_ALL ? all : any;
         return;
       }
       case S_BROADCAST_FIRST: memcpy(out, args[0], 4 * k); return;
       case S_BROADCAST: case S_SHUFFLE: case S_SHUFFLE_XOR: case S_SHUFFLE_UP: case S_SHUFFLE_DOWN: {
         int64_t d = args[me][xk];
-        int64_t from = n.b == S_SHUFFLE_XOR ? (me ^ d) : n.b == S_SHUFFLE_UP ? me - d : n.b == S_SHUFFLE_DOWN ? me + d : d;
+        int64_t from = op == S_SHUFFLE_XOR ? (me ^ d) : op == S_SHUFFLE_UP ? me - d : op == S_SHUFFLE_DOWN ? me + d : d;
         if (from >= 0 && from < m) memcpy(out, args[from], 4 * k);  // (else none's: 0)
         return;
       }
     }
     // a reduction over all of them, or a scan over those before me (exclusive) or up to me (inclusive), in their order
-    int b = n.b, end = m;
+    int b = op, end = m;
     if (b == S_EXCLUSIVE_ADD || b == S_EXCLUSIVE_MUL) end = me;
     if (b == S_INCLUSIVE_ADD || b == S_INCLUSIVE_MUL) end = me + 1;
     if (b == S_EXCLUSIVE_ADD || b == S_INCLUSIVE_ADD) b = S_ADD;
@@ -3812,6 +3814,17 @@ V rt_gpuValue(V* args, uint64_t mode) {
 }
 
 V rt_gpuSync(V* args, uint64_t mode) {
+  if (mode >> 62 == 1) {
+    int op = mode & 255, type = mode >> 8 & 255, operands = mode >> 16 & 255;
+    int width = gpu::isVec(type) ? gpu::size(type) : 1, leaf = gpu::isVec(type) ? gpu::elemOf(type) : type;
+    gpu::W in[5], out[4]{};
+    for (int i = 0; i < width; ++i) in[i] = (gpu::W)gpu::gpuLeaf(leaf, args[i]);
+    if (operands == 2) in[width] = (gpu::W)args[width];
+    const gpu::W* input = in;
+    gpu::Run::subgroupValue(op, type, width, width, &input, 1, 0, out);
+    for (int i = 0; i < width; ++i) args[i] = gpu::cpuLeaf(leaf, leaf == gpu::F16 ? gpu::roundHalf(out[i]) : out[i]);
+    return (V)(uintptr_t)args;
+  }
   auto& ctx = *(gpu::CpuDispatchMeetings*)(uintptr_t)args[0];
   if (mode < gpu::CPU_SYNC_WRITE && (mode & gpu::CPU_SYNC_BOUNDS)) {
     ctx.failure = {(int)(uint32_t)mode, (int)((mode ^ gpu::CPU_SYNC_BOUNDS) >> 32), (uint32_t)args[2], (uint32_t)args[3]};
