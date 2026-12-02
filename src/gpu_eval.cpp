@@ -145,6 +145,10 @@ float srgb(int c) {  // an sRGB byte, decoded to linear
   }
   return table[c];
 }
+enum class TextureBounds : uint8_t { None, Level, Texel };
+static const char* textureBoundsMessage(TextureBounds kind) {
+  return kind == TextureBounds::Level ? "level %ld of a texture of %ld" : "texel (%ld, %ld) of a texture whose level is smaller";
+}
 struct Sampler {
   bool magLinear = false, minLinear = false, mipLinear = false;
   int address[2] = {0, 0};  // 0 clamp-to-edge, 1 repeat, 2 mirror-repeat
@@ -901,13 +905,16 @@ struct Run : TypeLayout {
     float x0 = F(a[0]), x1 = F(a[1]), x2 = F(a[2]), y0 = F(b[0]), y1 = F(b[1]), y2 = F(b[2]);
     out[0] = B(x1 * y2 - x2 * y1), out[1] = B(x2 * y0 - x0 * y2), out[2] = B(x0 * y1 - x1 * y0);
   }
-  static float arith(int op, bool floored, float a, float b) {
+  // A bitcast can observe which NaN payload the CPU chooses. Use the same
+  // instructions in every scalar path, even for commutative operators.
+  [[gnu::noinline]] static W arithBits(int op, bool floored, W left, W right) {
+    float a = F(left), b = F(right);
     switch (op) {
-      case '+': return a + b;
-      case '-': return a - b;
-      case '*': return a * b;
-      case '/': return a / b;
-      default: return floored ? a - b * std::floor(a / b) : std::fmod(a, b);
+      case '+': return B(a + b);
+      case '-': return B(a - b);
+      case '*': return B(a * b);
+      case '/': return B(a / b);
+      default: return B(floored ? a - b * std::floor(a / b) : std::fmod(a, b));
     }
   }
   void binary(const Node& n, W* out) {
@@ -977,7 +984,7 @@ struct Run : TypeLayout {
     if (isMat(l.ty) || isMat(r.ty)) return matrix(l.ty, r.ty, a, b, out);
     int k = words(n.ty);
     bool sa = words(l.ty) == 1, sb = words(r.ty) == 1;
-    for (int i = 0; i < k; i++) out[i] = B(arith(op, n.b, F(a[sa ? 0 : i]), F(b[sb ? 0 : i])));
+    for (int i = 0; i < k; i++) out[i] = arithBits(op, n.b, a[sa ? 0 : i], b[sb ? 0 : i]);
   }
   void matrix(int lt, int rt, const W* a, const W* b, W* out) {  // m * v, v * m, m * m, m * k (columns)
     bool left = isMat(lt), right = isMat(rt), scalar = words(lt) == 1 || words(rt) == 1;
@@ -1079,13 +1086,16 @@ struct Run : TypeLayout {
       default: return math1(op, x);
     }
   }
+  [[gnu::noinline]] static W mathBits(int op, W a, W b, W c) {
+    return B(mathF32(op, F(a), F(b), F(c)));
+  }
   void mathOn(const Node& n, const W* a, const W* b, const W* c, W* out) {
     if (n.ty == I32) { *out = mathI32(n.a, a[0], n.nk > 1 ? b[0] : 0, n.nk > 2 ? c[0] : 0); return; }
     auto arg = [&](const W* w, int i, int which) {
-      return which >= n.nk ? 0.0f : F(words(at(kid(n, which)).ty) == 1 ? w[0] : w[i]);
+      return which >= n.nk ? W(0) : words(at(kid(n, which)).ty) == 1 ? w[0] : w[i];
     };
     for (int i = 0, k = words(n.ty); i < k; ++i)
-      out[i] = B(mathF32(n.a, arg(a, i, 0), arg(b, i, 1), arg(c, i, 2)));
+      out[i] = mathBits(n.a, arg(a, i, 0), arg(b, i, 1), arg(c, i, 2));
   }
 
   // An atomic's method, on the atomic where it is: read, changed and set at once (one invocation runs at a time here)
@@ -1344,7 +1354,7 @@ struct Run : TypeLayout {
   }
   // at level of detail lambda (log2 of texels per pixel): the mag filter at or below 0, else the min filter, on the
   // nearest level (half rounding down) or between the two around it
-  static void sampled(const Image& im, const Sampler& s, float u, float v, float lambda, float* o) {
+  [[gnu::noinline]] static void sampled(const Image& im, const Sampler& s, float u, float v, float lambda, float* o) {
     lambda = std::fmin(std::fmax(lambda, s.lodMin), s.lodMax);
     bool linear = lambda <= 0 ? s.magLinear : s.minLinear;
     float q = (float)(im.nlevels - 1), d = std::fmin(std::fmax(lambda, 0.0f), q);
@@ -1366,15 +1376,15 @@ struct Run : TypeLayout {
     if (n.a == B_TLEVELS) { *out = (W)im.nlevels; return; }
     if (n.a == B_TSIZE) {
       W l = u32At(1);
-      if (l >= (W)im.nlevels) fail(n, "level %ld of a texture of %ld", (long)l, (long)im.nlevels);
+      if (l >= (W)im.nlevels) fail(n, textureBoundsMessage(TextureBounds::Level), (long)l, (long)im.nlevels);
       *out = (W)(n.b ? im.height((int)l) : im.width((int)l));
       return;
     }
     float o[4];
     if (n.a == B_TLOAD) {
       W x = u32At(1), y = u32At(2), l = u32At(3);
-      if (l >= (W)im.nlevels) fail(n, "level %ld of a texture of %ld", (long)l, (long)im.nlevels);
-      if (x >= (W)im.width((int)l) || y >= (W)im.height((int)l)) fail(n, "texel (%ld, %ld) of a texture whose level is smaller", (long)x, (long)y);
+      if (l >= (W)im.nlevels) fail(n, textureBoundsMessage(TextureBounds::Level), (long)l, (long)im.nlevels);
+      if (x >= (W)im.width((int)l) || y >= (W)im.height((int)l)) fail(n, textureBoundsMessage(TextureBounds::Texel), (long)x, (long)y);
       if (im.fmt == R32U) { memcpy(out, im.levels[l] + ((size_t)y * im.width((int)l) + x) * 4, 4); return; }
       texel(im, (int)l, (int)x, (int)y, o);
     } else {
@@ -1794,17 +1804,21 @@ struct Gang {
     }
     Vals a = value(kid(n, 0), m), b = value(kid(n, 1), m);
     int k = words(n.ty), ka = words(lt), kb = words(rt);
-    if ((n.ty == F32 || isVec(n.ty)) && !isHalf(n.ty) && !isMat(lt) && !isMat(rt) && (lt == F32 || isVec(lt)) && (rt == F32 || isVec(rt))) {
+    if (n.ty == F32) {
+      each(m, [&](int l) { out[l] = Run::arithBits(op, n.b, a[l], b[l]); });
+      return;
+    }
+    if (isVec(n.ty) && !isHalf(n.ty) && (lt == F32 || isVec(lt)) && (rt == F32 || isVec(rt))) {
       for (int i = 0; i < k; i++) {
         const W* x = a.data() + (size_t)(ka == 1 ? 0 : i) * L;
         const W* y = b.data() + (size_t)(kb == 1 ? 0 : i) * L;
         W* o = out + (size_t)i * L;
-        switch (op) {  // (the same f32 operations as Run::arith)
+        switch (op) {
           case '+': each(m, [&](int l) { o[l] = B(F(x[l]) + F(y[l])); }); break;
           case '-': each(m, [&](int l) { o[l] = B(F(x[l]) - F(y[l])); }); break;
           case '*': each(m, [&](int l) { o[l] = B(F(x[l]) * F(y[l])); }); break;
           case '/': each(m, [&](int l) { o[l] = B(F(x[l]) / F(y[l])); }); break;
-          default: each(m, [&](int l) { o[l] = B(Run::arith(op, n.b, F(x[l]), F(y[l]))); });
+          default: each(m, [&](int l) { o[l] = Run::arithBits(op, n.b, x[l], y[l]); });
         }
       }
       return;
@@ -2311,11 +2325,15 @@ struct CpuDispatchMeetings {
     int node = -1, function = -1;
     uint32_t index = 0, length = 0;
     V invalidElement = ABSENT;
+    TextureBounds texture = TextureBounds::None;
     void raise(const Unit& u) const {
       if (node < 0) return;
       if (function < 0) divergentMeeting(u, node);
       else {
-        const Node& at = u.nodes[node], &base = u.nodes[u.kid(at, 0)];
+        const Node& at = u.nodes[node];
+        if (texture != TextureBounds::None)
+          Run::indexFail(u.fns[function], at, textureBoundsMessage(texture), index, length);
+        const Node& base = u.nodes[u.kid(at, 0)];
         if (invalidElement != ABSENT) {
           auto ignore = [](int, uint64_t) {};
           readLeaves(u, invalidElement, at.ty, [&] { return Run{u}.what(base) + "[i]"; }, ignore);
@@ -2377,16 +2395,16 @@ static V* cpuReadGroup(const Unit& u, V group, int type, V* out, bool effects = 
   }, effects);
   return ok ? out : nullptr;
 }
-static V* cpuArguments(const Unit& u, V* args, V* out, bool effects = false) {
+static V* cpuArguments(const Unit& u, V* args, V* out, const CpuEntries& cpu) {
   const Fn& fn = u.fns.back();
-  auto write = [&](int t, uint64_t bits) { *out++ = cpuLeaf(t, bits); };
+  auto write = [&](int t, uint64_t bits) { *out++ = cpuLeaf(cpu.rawArguments && t == F32 ? U32 : t, bits); };
   for (size_t i = 0; i < fn.types.size(); ++i) {
     int type = fn.types[i];
     if (isGroup(type)) {
       const Group& group = u.groups[type - GROUP];
       if (group.workgroup() && (args[i] == NIL || is(args[i], K::Map)))
         args[i] = workgroupOf(TypeLayout{u}, group, args[i]);
-      out = cpuReadGroup(u, args[i], type, out, effects);
+      out = cpuReadGroup(u, args[i], type, out, cpu.effects);
       if (!out) return nullptr;
     } else readLeaves(u, args[i], type, [&] { return "argument " + fn.params[i] + " of " + fn.name; }, write);
   }
@@ -2406,7 +2424,7 @@ V gpuCall(V sym, V* args) {
   const Fn& fn = u.fns.back();
   if (cpu.call && (!cpu.effects || !vm->txn) && (!WASM || !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED))) {
     V values[MAX_CPU_LEAVES]{}, result[MAX_CPU_LEAVES], discarded = 0;
-    if (cpuArguments(u, args, values, cpu.effects)) {
+    if (cpuArguments(u, args, values, cpu)) {
       bool expanded = cpuExpanded(u, fn);
       V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result, 1, (V)(uintptr_t)&discarded, 0, (V)(uintptr_t)&u};
       V value;
@@ -2572,7 +2590,7 @@ V n_gpuQuad(V f, V lanes) {
     V values[4 * MAX_CPU_LEAVES], result[4 * MAX_CPU_LEAVES], discarded[4]{};
     V* in = values;
     for (V a : as<List>(lanes)->v()) {
-      in = cpuArguments(u, as<List>(a)->v().data(), in, cpu.effects);
+      in = cpuArguments(u, as<List>(a)->v().data(), in, cpu);
       if (!in) break;
     }
     V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result, 4, (V)(uintptr_t)discarded, 0, (V)(uintptr_t)&u};
@@ -2669,8 +2687,8 @@ struct Vert { float clip[4]; W* w; };  // a vertex: its position, and its result
 
 struct CpuDrawBatch {
   struct Input { int type, word; V uniform = 0; };
-  void* code = nullptr;
-  bool used = false, effects = false, rawResult = false;
+  void* code = nullptr, *rawCode = nullptr;
+  bool used = false, usedRaw = false, effects = false, rawArguments = false, rawResult = false;
   std::vector<Input> inputTypes;
   std::vector<int> outputTypes;
   std::vector<V> inputs, outputs;
@@ -2678,7 +2696,8 @@ struct CpuDrawBatch {
   void setup(const Unit& u, const CpuEntries& cpu, int lanes, const std::vector<W>& layout,
              const std::vector<int>& offsets, const std::vector<V>& groups) {
     code = cpu.call, used = false, effects = cpu.effects, rawResult = cpu.rawResult;
-    if (!code) return;
+    rawCode = cpu.rawCall, usedRaw = false, rawArguments = cpu.rawArguments;
+    if (!code && !rawCode) return;
     inputTypes.clear(), outputTypes.clear();
     const Fn& fn = u.fns.back();
     for (size_t i = 0; i < fn.types.size(); ++i) {
@@ -2688,7 +2707,7 @@ struct CpuDrawBatch {
         if (std::none_of(bindings.begin(), bindings.end(), [](const Binding& b) { return b.used; })) continue;
         V values[MAX_CPU_LEAVES];
         V* end = cpuReadGroup(u, groups[layout[word]], type, values, effects);
-        if (!end) { code = nullptr; return; }
+        if (!end) { code = rawCode = nullptr; return; }
         for (V* v = values; v < end; ++v) inputTypes.push_back({VOID, -1, *v});
       } else cpuLeaves(u, type, [&](int leaf) {
         inputTypes.push_back({leaf, word});
@@ -2700,21 +2719,23 @@ struct CpuDrawBatch {
     inputs.resize(lanes * inputTypes.size()), outputs.resize(lanes * outputTypes.size());
   }
 
-  bool run(const Unit& u, const W* in, int iw, int lanes, W* out, int ow, Gang::M& gone, bool trace = false, uint64_t inactive = 0) {
-    if (!code || (WASM && vm->poll)) return false;
+  bool runEntry(const Unit& u, const W* in, int iw, int lanes, W* out, int ow, Gang::M& gone,
+                bool trace, uint64_t inactive, void* entry, bool rawInput, bool rawOutput) {
     V* dst = inputs.data();
     for (int lane = 0; lane < lanes; ++lane) {
       const W* src = in + (size_t)lane * iw;
       for (const Input& input : inputTypes)
-        *dst++ = input.word < 0 ? input.uniform : cpuLeaf(input.type, isWide(input.type) ? U64of(src + input.word) : src[input.word]);
+        *dst++ = input.word < 0 ? input.uniform : cpuLeaf(rawInput && input.type == F32 ? U32 : input.type,
+                                                         isWide(input.type) ? U64of(src + input.word) : src[input.word]);
     }
     V discarded[64]{};
     V frame[8] = {(V)(uintptr_t)inputs.data(), (V)(uintptr_t)outputs.data(), (V)lanes, (V)(uintptr_t)discarded, 0, (V)(uintptr_t)&u};
-    if (!enterCpuQuad(u, code, frame, trace, effects, inactive)) return false;
+    if (!enterCpuQuad(u, entry, frame, trace, effects, inactive)) return false;
     const V* src = outputs.data();
+    Gang::M rejected = 0;
     for (int lane = 0; lane < lanes; ++lane) {
       if (discarded[lane]) {
-        gone |= Gang::M(1) << lane;
+        rejected |= Gang::M(1) << lane;
         src += outputTypes.size();
         continue;
       }
@@ -2722,13 +2743,21 @@ struct CpuDrawBatch {
       for (int t : outputTypes) {
         V v = *src++;
         // A float target can expose a NaN's payload as bytes.
-        if (!effects && !rawResult && (t == F32 || t == F16) && std::isnan(num(v))) return false;
-        uint64_t bits = gpuLeaf(t, v, rawResult);
+        if (!effects && ((!rawOutput && t == F32) || t == F16) && std::isnan(num(v))) return false;
+        uint64_t bits = gpuLeaf(t, v, rawOutput);
         if (isWide(t)) put64(words, bits), words += 2;
         else *words++ = (W)bits;
       }
     }
-    return used = true;
+    gone |= rejected;
+    return true;
+  }
+
+  bool run(const Unit& u, const W* in, int iw, int lanes, W* out, int ow, Gang::M& gone, bool trace = false, uint64_t inactive = 0) {
+    if (WASM && vm->poll) return false;
+    if (code && runEntry(u, in, iw, lanes, out, ow, gone, trace, inactive, code, rawArguments, rawResult)) return used = true;
+    if (rawCode && runEntry(u, in, iw, lanes, out, ow, gone, trace, inactive, rawCode, true, true)) return used = usedRaw = true;
+    return false;
   }
 };
 
@@ -3068,7 +3097,7 @@ V n_gpuDraw(V o) {
   // A float attachment can expose a NaN payload, requiring the evaluator before any storage side effects run.
   if (fragmentCpu.effects && (vm->txn || (!fragmentCpu.rawResult &&
       std::any_of(targets.begin(), targets.end(), [](const Target& t) { return t.fmt > RG8 && t.fmt != R32U; })))) fragmentCpu.call = nullptr;
-  if (!cpuBatches) vertexCpu.call = fragmentCpu.call = nullptr;
+  if (!cpuBatches) vertexCpu.call = fragmentCpu.call = fragmentCpu.rawCall = nullptr;
   keep.vertexCpu.setup(vu, vertexCpu, lanes, vin, vat, keep.vgs);
   keep.fragmentCpu.setup(fu, fragmentCpu, lanes, fin, fat, keep.fgs);
 
@@ -3308,6 +3337,7 @@ V n_gpuDraw(V o) {
 
   if (verbose && keep.vertexCpu.used) fprintf(stderr, "[fut] gpu CPU: drew with compiled %s\n", vf.name.c_str());
   if (verbose && keep.fragmentCpu.used) fprintf(stderr, "[fut] gpu CPU: drew with compiled %s\n", ff.name.c_str());
+  if (verbose && keep.fragmentCpu.usedRaw) fprintf(stderr, "[fut] gpu CPU: drew with raw float entry for %s\n", ff.name.c_str());
   V pic = result();
   if (!profiling) return pic;
   // {vertex, fragment: each fn's report (detailReport), cost: f32s (each pixel's fragments' nodes, rows top first),
@@ -4106,44 +4136,61 @@ V n_gpuDispatch(V f, V o) {
   return NIL;
 }
 
-static uint64_t compiledMap(const Unit& u, void* code, float* data, const W* rest, int each,
-                            uint64_t elements, uint64_t first, uint64_t end) {
+static uint64_t compiledMap(const Unit& u, void* code, void* bitsCode, float* data, const W* rest, int each,
+                            uint64_t elements, uint64_t first, uint64_t end, bool& usedBits) {
   const Fn& fn = u.fns.back();
   bool expanded = cpuExpanded(u, fn);
-  V args[MAX_CPU_LEAVES]{}, result[4];
-  const W* word = rest + each;
-  V* next = args + each;
-  for (size_t i = 1; i < fn.types.size(); ++i) {
-    if (!cpuLeaves(u, fn.types[i], [&](int t) {
-      if ((t == F32 || t == F16) && std::isnan(F(*word))) return false;
-      *next++ = cpuLeaf(t, isWide(t) ? U64of(word) : *word);
-      word += isWide(t) ? 2 : 1;
-      return true;
-    })) return first;
-  }
-  V frame[8] = {(V)(uintptr_t)args, (V)(uintptr_t)result, 1, 0, 0, (V)(uintptr_t)&u};
-  float staged[4 * CPU_DISPATCH_LANES];
+  V args[MAX_CPU_LEAVES]{}, rawArgs[MAX_CPU_LEAVES]{};
+  auto prepare = [&](V* into, bool raw) {
+    const W* word = rest + each;
+    V* next = into + each;
+    for (size_t i = 1; i < fn.types.size(); ++i) {
+      if (!cpuLeaves(u, fn.types[i], [&](int t) {
+        if (((!raw && t == F32) || t == F16) && std::isnan(F(*word))) return false;
+        *next++ = cpuLeaf(raw && t == F32 ? U32 : t, isWide(t) ? U64of(word) : *word);
+        word += isWide(t) ? 2 : 1;
+        return true;
+      })) return false;
+    }
+    return true;
+  };
+  bool normal = code && prepare(args, false), raw = bitsCode && prepare(rawArgs, true);
+  if (!normal && !raw) return first;
+  W staged[4 * CPU_DISPATCH_LANES];
+  auto stage = [&](void* entry, V* into, bool bits, const float* begin, int count) {
+    V result[4];
+    bool frameEntry = bits || expanded;
+    V frame[8] = {(V)(uintptr_t)into, (V)(uintptr_t)result, 1, 0, 0, (V)(uintptr_t)&u};
+    for (int lane = 0; lane < count; ++lane) {
+      for (int c = 0; c < each; ++c) {
+        float value = begin[lane * each + c];
+        if (!bits && std::isnan(value)) return false;
+        into[c] = bits ? B(value) : box((double)value);
+      }
+      V value = vmEnter(entry, frameEntry ? frame : into);
+      if (value == ABSENT) return false;
+      for (int c = 0; c < each; ++c) {
+        V item = frameEntry ? result[c] : value;
+        if (bits) staged[lane * each + c] = (W)item;
+        else {
+          float x = (float)num(item);
+          if (std::isnan(x)) return false;
+          staged[lane * each + c] = B(x);
+        }
+      }
+    }
+    return true;
+  };
   for (; first < end; ++first) {
     uint64_t offset = first * CPU_DISPATCH_LANES;
     int count = (int)std::min<uint64_t>(CPU_DISPATCH_LANES, elements - offset);
     float* begin = data + offset * each;
-    for (int lane = 0; lane < count; ++lane) {
-      for (int c = 0; c < each; ++c) {
-        float value = begin[lane * each + c];
-        if (std::isnan(value)) return first;
-        args[c] = box((double)value);
-      }
-      V value = vmEnter(code, expanded ? frame : args);
-      if (value == ABSENT) return first;
-      for (int c = 0; c < each; ++c) {
-        float x = (float)num(expanded ? result[c] : value);
-        if (std::isnan(x)) return first;
-        staged[lane * each + c] = x;
-      }
+    if (!normal || !stage(code, args, false, begin, count)) {
+      if (!raw || !stage(bitsCode, rawArgs, true, begin, count)) return first;
+      usedBits = true;
     }
-    // A failed call or a NaN can require the original lane evaluator. Publish
-    // only complete batches so retrying sees the same arguments and storage.
-    memcpy(begin, staged, sizeof(float) * count * each);
+    // Publish only complete batches so either retry sees the same inputs.
+    memcpy(begin, staged, sizeof(W) * count * each);
   }
   return first;
 }
@@ -4165,7 +4212,7 @@ V n_gpuMap(V f, V data, V args, V o) {
   scratchReset();
   Run r0{u};
   int each = fn.types.empty() ? 0 : r0.words(fn.types[0]), aw = r0.argWords(last);
-  if ((fn.types.empty() || (fn.types[0] != F32 && fn.types[0] != V2 && fn.types[0] != V4)) || fn.result != fn.types[0])
+  if (!cpuMapSignature(fn))
     ERR("@argument gpuMap(): f is a gpu fn (x: T, ...): T, T a num, vec2f or vec4f; %s isn't", fn.name.c_str());
   List* a = as<List>(args);
   if (a->size() + 1 != fn.types.size()) ERR("@argument gpuMap(): %s takes %ld arguments after x, got %ld", fn.name.c_str(), (long)fn.types.size() - 1, (long)a->size());
@@ -4181,10 +4228,9 @@ V n_gpuMap(V f, V data, V args, V o) {
   float* x = (float*)b->p;
   uint64_t n = b->n / each, gangs = (n + 63) / 64;
   GpuStats* prof = profilePass >= 0 ? profileGpu(&u, fn.file, fn.name, fn.line) : nullptr;
-  // The crew runs without Fut safepoints. Direct compiled calls with loops
-  // can poll, so leave those functions on the evaluator for now.
-  bool useCode = cpu.call && !cpu.effects && profilePass < 0 && (!WASM || !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED)) &&
-      std::none_of(u.nodes.begin(), u.nodes.end(), [](const Node& node) { return node.op == WHILE || node.op == FOR; });
+  // The crew cannot run a Fut safepoint. Loop kernels use their dedicated entry.
+  void* code = cpuHasLoops(u) ? cpu.map : cpu.call;
+  bool useCode = (code || cpu.rawCall) && !cpu.effects && profilePass < 0 && (!WASM || !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED));
 #if GPU_THREADS
   const VM* caller = vm;
 #endif
@@ -4194,8 +4240,10 @@ V n_gpuMap(V f, V data, V args, V o) {
       bool worker = vm == nullptr && enterCompiledWorker(caller);
 #endif
       if (vm) {
-        uint64_t next = compiledMap(u, cpu.call, x, rest.data(), each, n, g0, g1);
-        if (verbose && next != g0) fprintf(stderr, "[fut] gpu CPU: ran compiled map batches\n");
+        bool usedBits = false;
+        uint64_t next = compiledMap(u, code, cpu.rawCall, x, rest.data(), each, n, g0, g1, usedBits);
+        if (verbose && next != g0) fprintf(stderr, "[fut] gpu CPU: ran compiled map batches for %s\n", fn.name.c_str());
+        if (verbose && usedBits) fprintf(stderr, "[fut] gpu CPU: ran raw map batches for %s\n", fn.name.c_str());
         g0 = next;
       }
 #if GPU_THREADS
@@ -4588,8 +4636,16 @@ V rt_gpuTexture(V* args, uint64_t mode) {
       return gpu::Run{*u}.what(u->nodes[u->kid(n, 0)]) + "[" + std::to_string(args[gpu::TEXTURE_INDEX_SLOT]) + "]";
     return gpu::Run{*u}.what(n);
   };
-  auto badIndex = [&](const char* fmt, long a, long b) {
-    if (u) gpu::Run::indexFail(u->fns[(size_t)args[gpu::TEXTURE_FN_SLOT]], u->nodes[site], fmt, a, b);
+  auto badIndex = [&](gpu::TextureBounds kind, uint32_t a, uint32_t b) {
+    int fn = u ? (int)args[gpu::TEXTURE_FN_SLOT] : -1;
+    if (mode & gpu::TEXTURE_ORDERED) {
+      auto& fault = *(gpu::CpuOrderedFault*)(uintptr_t)args[gpu::TEXTURE_FAULT_SLOT];
+      uint64_t order = args[gpu::TEXTURE_ORDER_SLOT];
+      if (order < fault.order) {
+        fault.order = order;
+        fault.failure = {.node = site, .function = fn, .index = a, .length = b, .texture = kind};
+      }
+    } else if (u) gpu::Run::indexFail(u->fns[fn], u->nodes[site], gpu::textureBoundsMessage(kind), a, b);
     return ABSENT;
   };
   gpu::Image image;
@@ -4599,16 +4655,16 @@ V rt_gpuTexture(V* args, uint64_t mode) {
   int op = mode & 255;
   if (op == gpu::B_TLEVELS) return image.nlevels;
   if (op == gpu::B_TSIZE) {
-    if (args[1] >= (V)image.nlevels) return badIndex("level %ld of a texture of %ld", args[1], image.nlevels);
+    if (args[1] >= (V)image.nlevels) return badIndex(gpu::TextureBounds::Level, args[1], image.nlevels);
     int level = (int)args[1];
     return mode & (1 << 8) ? image.height(level) : image.width(level);
   }
   float value[4];
   if (op == gpu::B_TLOAD) {
-    if (args[3] >= (V)image.nlevels) return badIndex("level %ld of a texture of %ld", args[3], image.nlevels);
+    if (args[3] >= (V)image.nlevels) return badIndex(gpu::TextureBounds::Level, args[3], image.nlevels);
     int level = (int)args[3];
     if (args[1] >= (V)image.width(level) || args[2] >= (V)image.height(level))
-      return badIndex("texel (%ld, %ld) of a texture whose level is smaller", args[1], args[2]);
+      return badIndex(gpu::TextureBounds::Texel, args[1], args[2]);
     int x = (int)args[1], y = (int)args[2];
     if (type == gpu::UTEXTURE) {
       u32 texel;
@@ -4630,13 +4686,16 @@ V rt_gpuTexture(V* args, uint64_t mode) {
     gpu::Run::sampled(image, sampler, f(2), f(3), lod, value);
   }
   // The result occupies the helper's four argument slots until the next call.
-  for (int i = 0; i < 4; ++i) args[i] = gpu::cpuLeaf(gpu::F32, gpu::B(value[i]));
+  int leaf = mode & gpu::TEXTURE_FLOAT_BITS ? gpu::U32 : gpu::F32;
+  for (int i = 0; i < 4; ++i) args[i] = gpu::cpuLeaf(leaf, gpu::B(value[i]));
   return (V)(uintptr_t)args;
 }
 
 V rt_gpumath(V a, V b, V c, V op) {
   if (op & gpu::MATH_F32_BITS)
-    return gpu::B(gpu::Run::arith((int)(op & 255), c != 0, gpu::F((u32)a), gpu::F((u32)b)));
+    return gpu::Run::arithBits((int)(op & 255), c != 0, (u32)a, (u32)b);
+  if (op & gpu::MATH_F32_BUILTIN_BITS)
+    return gpu::Run::mathBits((int)(op & 255), (u32)a, (u32)b, (u32)c);
   if (op == gpu::MATH_TABLE) {
     const auto& u = *(const gpu::Unit*)(uintptr_t)a;
     return gpu::cpuTableConstant(u.tables[(size_t)b], (size_t)c);

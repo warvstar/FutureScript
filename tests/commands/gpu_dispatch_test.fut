@@ -10,21 +10,26 @@ test "GPU dispatch preserves lane order in compiled batches" {
     if line.has("ordered batch stopped at a bounds error") { faults += 1 }
     if line.has("ordered batch stopped at an invalid storage element") { invalidElements += 1 }
   }
-  expect r.code == 0 && batches == 19 && faults == 6 && invalidElements == 1
+  expect r.code == 0 && batches == 22 && faults == 11 && invalidElements == 1
+  expect r.err.has("compiled floatPairs (ordered dispatch)")
+  expect r.err.has("compiled shadePair (ordered dispatch)") && r.err.has("compiled shadeFloatWords (ordered dispatch)")
 }
 
-test "GPU map uses compiled batches before a NaN or bounds error" {
+test "GPU map preserves NaN bits and commits complete batches" {
   var r = c.fut(["-v"], c.ROOT + "/tests/gpu_map.fut")
   var ranges = 0
   for line in c.lines(r.err) {
     if line.has("ran compiled map batches") { ranges += 1 }
   }
-  expect r.code == 0 && ranges >= 3
+  expect r.code == 0 && ranges >= 5
+  expect r.err.has("ran compiled map batches for converge") && r.err.has("ran compiled map batches for loopPick")
+  expect r.err.has("ran raw map batches for negate") && r.err.has("ran raw map batches for mapWords")
 }
 
-test "CPU draw compiles float attachments with exact bits and storage effects" {
+test "CPU draw compiles float attachments with exact bits" {
   var r = c.fut(["-v"], c.ROOT + "/tests/gpu_draw_bits.fut")
-  expect r.code == 0 && r.err.has("drew with compiled paintBits")
+  expect r.code == 0 && r.err.has("drew with compiled paintBits") && r.err.has("drew with compiled pureBits")
+  expect r.err.has("drew with raw float entry for passFlat")
 }
 
 test "ordered CPU profiling matches the evaluator's source counts" {

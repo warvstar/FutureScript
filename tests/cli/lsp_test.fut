@@ -153,7 +153,7 @@ test "fut lsp: diagnostics, hover, completion, outlines, imports, std, gpu warni
   for i in 0..32 { halves.push("{i}.5") }
   var gather = "type Io = \{out: storage<list<f32>>}\ngpu var T = [" + halves.join(", ") +
                "]\ngpu compute(64) fn f(c: ComputeIn, io: Io) \{\n  io.out[c.x] = T[c.x % 32]\n}\n"
-  var bitcast = strings.replace(gather, "\n}\n", "\n  var bits: u32 = f32Bits(io.out[c.x] + -io.out[c.x])\n}\n")
+  var bitcast = strings.replace(gather, "\n}\n", "\n  var bits: u32 = f32Bits(io.out[c.x] + vec2f(f32(c.x), 1.0).length())\n}\n")
   writeFile(gpu, bitcast)
   c.open(lsp.uri(gpu), bitcast)
   var notes = c.diagnostics(lsp.uri(gpu), 1)
@@ -171,7 +171,7 @@ test "fut lsp: diagnostics, hover, completion, outlines, imports, std, gpu warni
   var user = lsp.uri(folder + "/gpu-user.fut")
   c.open(user, "import \"./gpu.fut\"\n")
   expect c.diagnostics(user, 1) == []
-  c.change(lsp.uri(gpu), 2, strings.replace(bitcast, "+ -io.out[c.x]", "+ 1"))
+  c.change(lsp.uri(gpu), 2, strings.replace(bitcast, "vec2f(f32(c.x), 1.0).length()", "-io.out[c.x]"))
   var updated = c.diagnostics(lsp.uri(gpu), 2)
   expect len(updated) == 1 && updated[0].code == "gpu-gather"
   c.change(lsp.uri(gpu), 3, strings.replace(gather, "io.out[c.x] = T[c.x % 32]", "if c.x > 3 \{ workgroupBarrier() }"))
@@ -180,8 +180,7 @@ test "fut lsp: diagnostics, hover, completion, outlines, imports, std, gpu warni
   expect errors[0].code == "gpu-uniformity" && errors[0].severity == 1
   expect errors[0].range.start == {line: 3, character: 15}
   c.change(lsp.uri(gpu), 4, "gpu compute(4) fn f(c: ComputeIn) \{ var bits: u32 = f32Bits(f32(c.x) + 1) }\n")
-  var dispatchNotes = c.diagnostics(lsp.uri(gpu), 4)
-  expect len(dispatchNotes) == 1 && dispatchNotes[0].code == "gpu-cpu" && dispatchNotes[0].message.has("CPU dispatch")
+  expect c.diagnostics(lsp.uri(gpu), 4) == []
   c.change(lsp.uri(gpu), 5, "type Io = \{input: storage<list<f32>>, output: storage<list<f32>>}\n" +
     "gpu compute(4) fn f(c: ComputeIn, io: Io) \{ var color = io.input[c.x] io.output[c.x] = color * 2 }\n")
   expect c.diagnostics(lsp.uri(gpu), 5) == []

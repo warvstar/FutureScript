@@ -560,8 +560,9 @@ Step 5, compiled GPU calls and dispatch
   Direct calls with storage effects read uniforms and textures where they are used, including aliases of earlier writes.
   Fragment shaders can use the same storage path in direct calls and in CPU draws
   with integer or normalized color targets. Floating-point attachments can also use it when the fragment's
-  results can be compiled as raw words. Quad previews, out-of-triangle lanes and discarded helper lanes suppress
-  storage writes.
+  results can be compiled as raw words. Pure fragments that construct raw colors with `f32FromBits` can use the
+  same format for results and incoming varyings. Other eligible pure fragments retry with raw words if their results
+  contain a NaN. Quad previews, out-of-triangle lanes and discarded helper lanes suppress storage writes.
 - 1D dispatches with disjoint, word-aligned storage buffers can compile to a range loop. For parallel ranges,
   writable storage uses the invocation's global x index. Read-only storage can also use a constant index or a remainder
   with a constant divisor. A leading length guard can shorten the range
@@ -587,13 +588,17 @@ Step 5, compiled GPU calls and dispatch
   reports its original argument error in the same order as a bounds error, before the current store commits.
   The compiler can inline helpers that read storage without writing to it. A helper whose body returns one
   expression can report a dynamic bounds failure in source order across the batch.
-  A direct integer texture load can participate when its image shares backing bytes with a storage buffer.
-  Texture bounds errors occur while reading the batch, before that assignment commits its writes.
+  Ordered kernels can load and sample textures, including through texture tables, when levels share backing bytes
+  with a storage buffer. Within an expression, each texture operation and its arguments retain lane order. A bounds
+  error in a store's value occurs before the store commits any writes. If a texture decides the destination index,
+  its read sees earlier lanes' writes during that store. Float texels can keep their raw words through a packed
+  store, including signaling NaNs and signed zero.
   The previous dispatch bytecode in `gpu_vec.h` has been removed.
   Packing, subgroup operations and meeting state are shared by the compiler and evaluator.
-  CPU `gpuMap` reuses compiled calls for eligible scalar and vector kernels, including on workers. It stages each
-  batch so a NaN or bounds failure can use the evaluator with the original inputs. Maps with loops or profiling
-  still use the evaluator.
+  CPU `gpuMap` reuses compiled calls for eligible scalar and vector kernels, including on workers. Kernels that can
+  preserve raw f32 words retry a batch with that representation when ordinary compiled code encounters a NaN.
+  Staging keeps the inputs available if either compiled path needs the evaluator. Worker entries run without
+  safepoint polls. Profiled maps still use the evaluator.
   Cross-lane subgroup operations and barriers in these kernels use workgroup replay, which retains earlier
   reads and applies each write once. Packed workgroup lists, values and atomics are zeroed for each workgroup.
   Packed storage with data-dependent indexing and contended atomics can run in a compiled serial range.
@@ -601,17 +606,18 @@ Step 5, compiled GPU calls and dispatch
   preserving shared reference behavior for lists and maps. They also support images, texture tables, and samplers.
   Dispatches accept const and immediate parameters. Dynamic indices retain their source-located bounds errors.
 - Scalar storage bitcasts preserve raw f32 bits through packed reads, writes, selection and negation, including
-  record fields and serial gathers. Observed scalar arithmetic with a finite constant operand also preserves
-  the evaluator's rounding and NaN payload in compiled bitcasts and ordered stores. Packed copies and record
-  constructors in ordered stores keep raw f32 components through selection and swizzles, preserving signaling
-  NaNs, signed zero and layout padding. Scalar locals keep raw words when every assignment preserves them,
-  including across divergent branches.
+  record fields and serial gathers. Scalar math builtins use the evaluator's f32 operations on those same words.
+  Integer-to-f32 conversions can also feed bitcasts and raw render results after rounding. Observed scalar arithmetic
+  uses the same operation as the evaluator on raw operands, including when both carry NaN payloads. Packed copies and
+  record constructors in ordered stores keep raw f32 components through selection and swizzles, preserving signaling
+  NaNs, signed zero and layout padding. Scalar and aggregate locals keep raw words when every whole-value assignment
+  preserves them, including across divergent branches. Reading a component of such a value also preserves its bits.
 - Detailed `gpuDispatch` profiling can compile scalar packed kernels. Its source counts, lane fill and loop-trip
   histograms use the same active lanes and uniform expressions as the evaluator. Dispatch uses a separate instrumented
   entry point when the caller requests a profile.
 - Draws whose floating-point results cannot be kept as raw words, more general overlapping writes, other storage layouts,
   dispatch bitcasts after arbitrary floating-point expressions and functions beyond the compiler's size limit still use the existing evaluators.
-  More complex texture reads from levels backed by a writable buffer still use the evaluator.
+  Texture reads from levels backed by a writable buffer still use the evaluator when ordered dispatch is ineligible.
   Removing `Run` and `Gang` still requires preserving lane order for general overlapping effects and retaining
   raw f32 bits through arithmetic and floating-point render results. GPU profiling still uses the evaluator for
   draws, maps, and dispatches outside the compiled profiling subset.

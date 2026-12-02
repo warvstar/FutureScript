@@ -1,4 +1,6 @@
 // Run outside a test transaction so this exercises the compiled dispatch.
+import "std/math"
+
 type Words = {a: storage<list<u32>>, b: storage<list<u32>>}
 gpu compute(4) fn shift(id: ComputeIn, io: Words) {
   io.b[id.x] = io.a[id.x] + 10
@@ -105,22 +107,49 @@ type Floats = {a: storage<list<f32>>, b: storage<list<f32>>}
 gpu compute(4) fn floatShift(id: ComputeIn, io: Floats) {
   var value = io.a[id.x]
   if value > 0.0 { value = -(-value) }
-  io.b[id.x] = value * 2.0
+  io.b[id.x] = math.abs(value) * 2.0
   var shifted = io.b[id.x]
   io.a[id.x] = f32FromBits(f32Bits(shifted + 0.0))
 }
-fn floatWords(profile) {
+fn floatWords() {
   var bits = u32s([0x7fa12345, 0xffc12345, 0x80000000, 0x3f800000, 0x40000000])
   var views = {a: bits.as(f32s, 0, 4), b: bits.as(f32s, 4, 4)}
-  gpuDispatch(floatShift, {workgroups: 1, groups: {Floats: views}, lanes: 4, profile: profile})
+  gpuDispatch(floatShift, {workgroups: 1, groups: {Floats: views}, lanes: 4})
   return bits
 }
-var floats = floatWords(false)
-var reference = floatWords(true)
+var floats = floatWords()
+var reference
+atomic { reference = floatWords() }
 var different = 0
 for i in 0..floats.len() { if floats[i] != reference[i] { different += 1 } }
 print(different)  // expect: 0
 print([floats[2], floats[3], floats[4]])  // expect: [0, 1073741824, 1073741824]
+
+gpu compute(4) fn floatPairs(id: ComputeIn, io: Floats) {
+  var pair = vec2f(io.a[id.x], io.b[id.x])
+  var a = pair.x
+  var b = pair[1]
+  if id.x == 0 { io.b[id.x] = f32FromBits(f32Bits(a + b)) }
+  if id.x == 1 { io.b[id.x] = f32FromBits(f32Bits(a - b)) }
+  if id.x == 2 { io.b[id.x] = f32FromBits(f32Bits(a * b)) }
+  if id.x == 3 { io.b[id.x] = f32FromBits(f32Bits(a / b)) }
+  if id.x == 4 { io.b[id.x] = f32FromBits(f32Bits(a % b)) }
+  if id.x == 5 { io.b[id.x] = f32FromBits(f32Bits(math.min(a, b))) }
+  if id.x == 6 { io.b[id.x] = f32FromBits(f32Bits(math.clamp(a, b, 0.5))) }
+  if id.x == 7 { io.b[id.x] = f32FromBits(f32Bits(math.mix(a, b, 0.5))) }
+}
+fn pairWords() {
+  var bits = u32s([0x7fa12345, 0xffc23456, 0x7fc34567, 0xffa45678, 0x7fc56789, 0x7fa23456, 0, 0xffa45678,
+                   0xffc65432, 0x7fa76543, 0xffa87654, 0x7fc98765, 0xffaa9876, 0x80000000, 0x80000000, 0x7fc87654])
+  var views = {a: bits.as(f32s, 0, 8), b: bits.as(f32s, 32, 8)}
+  gpuDispatch(floatPairs, {workgroups: 2, groups: {Floats: views}, lanes: 4})
+  return bits.as(u32s, 32, 8)
+}
+var pairs = pairWords()
+atomic { reference = pairWords() }
+var mismatches = 0
+for i in 0..pairs.len() { if pairs[i] != reference[i] { mismatches += 1 } }
+print(mismatches)  // expect: 0
 
 type Image = {source: texture2d<u32>}
 type Pixels = {dest: storage<list<u32>>}
@@ -140,6 +169,64 @@ words = u32s([1, 2, 3, 4, 5, 6, 7, 8, 9])
 try { shadeWords(words, 6) }
 catch e { print(e.has("texel (6, 0) of a texture whose level is smaller")) }  // expect: true
 print(words)  // expect: u32s[1, 11, 12, 13, 14, 6, 7, 8, 9]
+
+type TexturePair = {source: texture2d<u32>, bias: texture2d<u32>}
+type TextureCoords = {ids: storage<list<u32>>}
+gpu fn biasAt(images: TexturePair, x: u32): u32 { return images.bias.load(x, 0, 0) }
+gpu compute(4) fn shadePair(id: ComputeIn, images: TexturePair, coords: TextureCoords, pixels: Pixels) {
+  pixels.dest[id.x] += 1
+  pixels.dest[id.x] = images.source.load(coords.ids[id.x], 0, 0) + biasAt(images, id.x)
+}
+fn shadePairWords(bits, sourceWidth, biasWidth, ids) {
+  var source = {width: sourceWidth, height: 1, format: "r32uint", levels: [bits.as(u32s, 0, 4)]}
+  var bias = {width: biasWidth, height: 1, format: "r32uint", levels: [u32s([10, 20, 30, 40])]}
+  gpuDispatch(shadePair, {workgroups: 1, groups: {TexturePair: {source: source, bias: bias},
+               TextureCoords: {ids: u32s(ids)}, Pixels: {dest: bits.as(u32s, 4, 4)}}, lanes: 4})
+}
+words = u32s([1, 2, 3, 4, 5])
+shadePairWords(words, 4, 4, [0, 1, 2, 3])
+print(words)  // expect: u32s[1, 11, 23, 34, 45]
+
+words = u32s([1, 2, 3, 4, 5])
+try { shadePairWords(words, 3, 1, [0, 1, 2, 3]) }
+catch e { print(e.has("texel (3, 0) of a texture whose level is smaller")) }  // expect: true
+print(words)  // expect: u32s[1, 3, 4, 5, 6]
+
+words = u32s([1, 2, 3, 4, 5])
+try { shadePairWords(words, 4, 1, [0, 1, 2, 3]) }
+catch e { print(e.has("texel (1, 0) of a texture whose level is smaller") && e.has("in gpu fn biasAt")) }  // expect: true
+print(words)  // expect: u32s[1, 3, 4, 5, 6]
+
+words = u32s([1, 2, 3, 4, 5])
+try { shadePairWords(words, 4, 4, [4, 1, 2]) }
+catch e { print(e.has("texel (4, 0) of a texture whose level is smaller")) }  // expect: true
+print(words)  // expect: u32s[1, 3, 4, 5, 6]
+
+gpu compute(4) fn textureScatter(id: ComputeIn, image: Image, pixels: Pixels) {
+  pixels.dest[image.source.load(id.x, 0, 0)] = id.x + 2
+}
+words = u32s([0, 1, 2, 8, 9])
+var indices = {source: {width: 3, height: 1, format: "r32uint", levels: [words.as(u32s, 0, 3)]}}
+try { gpuDispatch(textureScatter, {workgroups: 1, groups: {Image: indices, Pixels: {dest: words.as(u32s, 4, 4)}}, lanes: 4}) }
+catch e { print(e.has("texel (3, 0) of a texture whose level is smaller")) }  // expect: true
+print(words)  // expect: u32s[0, 2, 2, 4, 9]
+
+type FloatImages = {source: texture2d, images: table<texture2d, 2>, nearest: sampler}
+type ColorPixels = {dest: storage<list<vec4f>>}
+gpu compute(4) fn shadeFloatWords(id: ComputeIn, textures: FloatImages, pixels: ColorPixels) {
+  var color = textures.source.load(id.x, 0, 0)
+  var sample = textures.images[id.x % 2].sampleLevel(textures.nearest, vec2f(0.625, 0.5), 0)
+  pixels.dest[id.x] = vec4f(color.x, sample.x, color.zw)
+}
+words = u32s(17)
+words[0] = 0x7fa12345
+words[1] = 0x80000000
+words[2] = 0x40000000
+words[3] = 0x3f800000
+var floatImage = {width: 4, height: 1, format: "r32float", levels: [words.as(u32s, 0, 4)]}
+gpuDispatch(shadeFloatWords, {workgroups: 1, groups: {FloatImages: {source: floatImage, images: [floatImage, nil], nearest: {}},
+             ColorPixels: {dest: words.as(f32s, 4, 16)}}, lanes: 4})
+print([words[1], words[2], words[5], words[6], words[9], words[10], words[13]])  // expect: [2141266757, 1073741824, 2147483648, 0, 1073741824, 1073741824, 1065353216]
 
 type Record = {tag: u32, total: u64}
 type Records = {a: storage<list<Record>>, b: storage<list<Record>>}

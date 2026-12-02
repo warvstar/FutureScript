@@ -102,10 +102,12 @@ inline constexpr int MATH_I32 = 256;
 inline constexpr int MATH_CONVERT = 1 << 24;
 inline constexpr int MATH_LOAD_HALF = 1 << 25, MATH_STORE_HALF = 1 << 26;
 inline constexpr int MATH_TABLE = 1 << 27, CPU_INLINE_TABLE_SIZE = 32;
-inline constexpr int MATH_F32_BITS = 1 << 28;
+inline constexpr int MATH_F32_BITS = 1 << 28, MATH_F32_BUILTIN_BITS = 1 << 29;
 inline constexpr int QUAD_GRADIENT = 1 << 17;
 inline constexpr int TEXTURE_LOOKUP = 1 << 18, TEXTURE_TABLE_SLOT = 1 << 19;
+inline constexpr int TEXTURE_ORDERED = 1 << 20, TEXTURE_FLOAT_BITS = 1 << 21;
 inline constexpr int TEXTURE_CONTEXT_SLOT = 9, TEXTURE_FN_SLOT = 10, TEXTURE_INDEX_SLOT = 11;
+inline constexpr int TEXTURE_FAULT_SLOT = 12, TEXTURE_ORDER_SLOT = 13;
 
 struct Node {
   uint8_t op = 0;
@@ -331,13 +333,23 @@ uint64_t cpuScalarConstant(const Unit& u, int node);  // the evaluator's literal
 uint64_t cpuTableConstant(const Table& table, size_t index);
 struct CpuEntries {
   void* call = nullptr;
+  void* map = nullptr;  // loop body without safepoint polls, for gpuMap workers
+  void* rawCall = nullptr;  // optional fragment or map entry with raw f32 arguments and results
   void* range = nullptr;
   void* serial = nullptr;
   void* ordered = nullptr;
   void* profiled = nullptr;
   bool effects = false;
   bool rawResult = false;  // f32 result leaves are their original 32-bit words
+  bool rawArguments = false;  // non-resource f32 argument leaves use the same representation
 };
+inline bool cpuMapSignature(const Fn& fn) {
+  if (fn.types.empty() || fn.result != fn.types[0]) return false;
+  return fn.result == F32 || fn.result == V2 || fn.result == V4;
+}
+inline bool cpuHasLoops(const Unit& u) {
+  return std::any_of(u.nodes.begin(), u.nodes.end(), [](const Node& n) { return n.op == FOR || n.op == WHILE; });
+}
 }  // namespace gpu
 
 // The unit of a gpu fn (by its qualified symbol) the program has, or null (wgsl.cpp).
