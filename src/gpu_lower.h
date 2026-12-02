@@ -908,9 +908,11 @@ struct CpuLowering {
     return read(result, count);
   }
 
-  bool build() {
+  bool build(bool effects = false) {
     if (unit.fns.empty()) return false;
     const Fn& root = unit.fns.back();
+    if (effects && root.stage) return false;
+    bool writes = false;
     int resultLeaves = 0;
     if (!cpuLeaves(unit, root.result, [&](int) { return ++resultLeaves <= MAX_CPU_LEAVES; })) return false;
     int leaves = 0;
@@ -918,16 +920,24 @@ struct CpuLowering {
     for (int type : root.types) {
       if (isGroup(type)) {
         if (!cpuReadBindings(unit, type, [&](int, const Binding& b, const CpuPackedLayout&) {
+          if (effects && b.space != STORAGE) return false;
+          writes |= b.written;
           if (b.space == UNIFORM) return countLeaves(b.ty);
           readsResources = true;
           leaves += b.space == STORAGE ? 2 : 1;
           return leaves <= MAX_CPU_LEAVES;
-        })) return false;
+        }, effects)) return false;
       } else if (!countLeaves(type)) return false;
     }
     ir.line = root.line;
     bool expanded = cpuExpanded(root);
     int input = expanded ? ir.param(0) : -1, output = expanded ? ir.param(1) : -1;
+    if (effects) {
+      if (!writes) return false;
+      serialDispatch = true;
+      meetingContext = ir.param(6);
+      workgroupLane = subgroupLane = invocation = integer(0);
+    }
     int laneSlot = root.stage ? allocate(1) : -1, stop = -1, head = -1, lane = -1;
     if (root.stage) {
       int lanes = ir.param(2);
@@ -968,11 +978,11 @@ struct CpuLowering {
             buffers.back().boxed = bits(O_SHR, info, integer(32), true);
           }
           return true;
-        });
+        }, effects);
         args.push_back({ir.konst(NIL)});
       } else args.push_back(take(t));
     }
-    ir.npar = resourceUnit >= 0 ? 6 : root.stage ? (discardFlags >= 0 ? 5 : 3) : expanded ? 2 : at;
+    ir.npar = effects ? 7 : resourceUnit >= 0 ? 6 : root.stage ? (discardFlags >= 0 ? 5 : 3) : expanded ? 2 : at;
     Value result = call((int)unit.fns.size() - 1, args);
     if (!supported) return false;
     int ret = ir.konst(NIL);

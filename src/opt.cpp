@@ -22,7 +22,12 @@ bool gpuHasCpuLowering(const GpuInfo& info, const char** reason) {
   gpu::CpuLowering direct{*info.unit};
   if (direct.build()) return true;
   *reason = direct.fallback;
-  if (info.unit->fns.back().stage != GPU_COMPUTE) return false;
+  if (info.unit->fns.back().stage != GPU_COMPUTE) {
+    gpu::CpuLowering effects{*info.unit};
+    if (effects.build(true)) return true;
+    if (effects.fallback) *reason = effects.fallback;
+    return false;
+  }
   gpu::CpuLowering dispatch{*info.unit};
   if (dispatch.buildDispatch()) return true;
   gpu::CpuLowering serial{*info.unit};
@@ -50,6 +55,13 @@ void compileGpuCpu(GpuInfo& info) {
   };
   gpu::CpuLowering builder{*info.unit};
   if (builder.build()) info.cpuCode = install(builder.ir, info.name);
+  else if (!info.unit->fns.back().stage) {
+    gpu::CpuLowering effects{*info.unit};
+    if (effects.build(true)) {
+      info.cpuCode = install(effects.ir, info.name);
+      info.cpuEffects = true;
+    }
+  }
   if (info.unit->fns.back().stage == GPU_COMPUTE) {
     gpu::CpuLowering dispatch{*info.unit};
     if (dispatch.buildDispatch()) info.dispatchCode = install(dispatch.ir, info.name + " (dispatch)");

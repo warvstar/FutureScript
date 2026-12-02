@@ -208,7 +208,7 @@ inline bool cpuSamplerBinding(const Binding& b) { return b.space == SAMPLER_FILT
 inline bool cpuTableBinding(const Binding& b) { return b.space == TABLE_FLOAT || b.space == TABLE_UNFILTERABLE; }
 inline bool cpuTextureBinding(const Binding& b) { return cpuImageBinding(b) || cpuSamplerBinding(b) || cpuTableBinding(b); }
 template <class Bind>
-bool cpuReadBindings(const Unit& u, int groupType, Bind&& bind) {
+bool cpuReadBindings(const Unit& u, int groupType, Bind&& bind, bool effects = false) {
   const Group& group = u.groups[groupType - GROUP];
   if (group.workgroup()) return false;
   for (int i = 0; i < (int)group.bindings.size(); ++i) {
@@ -219,7 +219,7 @@ bool cpuReadBindings(const Unit& u, int groupType, Bind&& bind) {
       if (WASM && !ONE_THREAD) return false;
       if (b.space == STORAGE) {
         int element = isArray(b.ty) ? u.arrays[b.ty - ARRAY].elem : b.ty;
-        if (b.written || !cpuPackedLayout(u, element, layout)) return false;
+        if ((!effects && b.written) || !cpuPackedLayout(u, element, layout)) return false;
       } else if (!cpuTextureBinding(b)) return false;
     }
     if (!bind(i, b, std::move(layout))) return false;
@@ -296,4 +296,4 @@ uint64_t cpuTableConstant(const Table& table, size_t index);
 
 // The unit of a gpu fn (by its qualified symbol) the program has, or null (wgsl.cpp).
 std::shared_ptr<const gpu::Unit> gpuUnitOf(int sym, void** cpuCode = nullptr, void** dispatchCode = nullptr,
-                                          void** serialDispatchCode = nullptr);
+                                          void** serialDispatchCode = nullptr, bool* cpuEffects = nullptr);

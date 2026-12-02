@@ -548,6 +548,8 @@ Step 5, compiled GPU calls and dispatch
   derivative calculations, including the gradients for implicit texture levels and discarded helper pixels.
   Texture tables use the same opaque black image for empty slots.
   Fragment discard skips that lane's result.
+- Direct GPU functions with storage groups can compile reads, writes and atomics over packed buffers
+  and ordinary Fut values.
 - 1D dispatches with disjoint, word-aligned storage buffers can compile to a range loop. For parallel ranges,
   writable storage uses the invocation's global x index. Read-only storage can also use a constant index or a remainder
   with a constant divisor. A leading length guard can shorten the range

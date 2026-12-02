@@ -1826,6 +1826,11 @@ test "compiled CPU atomics retain wrapping, signed comparison and exchange resul
 }
 
 type CpuIndexed = {at: storage<list<u32>>, counts: storage<list<atomic<u32>>>, total: storage<atomic<i32>>, out: storage<list<u32>>}
+gpu fn cpuIncrement(io: CpuIndexed, index: u32): u32 {
+  var old = io.counts[index].add(1)
+  io.total.sub(1)
+  return old
+}
 gpu compute(4) fn cpuIndexed(id: ComputeIn, io: CpuIndexed) {
   var index = io.at[id.x]
   var old = io.counts[index].add(1)
@@ -1858,6 +1863,9 @@ test "compiled serial dispatch checks scattered atomic indices in source order" 
   a = {at: [1, 0, 1, 0, 0, 1, 1, 0], counts: [0, 0], total: 0, out: [0, 0, 0, 0, 0, 0, 0, 0]}
   gpuDispatch(cpuIndexed, {workgroups: 2, groups: {CpuIndexed: a}})
   expect a.counts == [4, 4] && a.total == -8 && a.out == [0, 0, 1, 1, 2, 2, 3, 3]
+  expect cpuIncrement(a, 1) == 4 && a.counts == [4, 5] && a.total == -9
+  expect err(fn() { cpuIncrement(a, 2) }).has("index 2 of a storage list of 2")
+  expect a.counts == [4, 5] && a.total == -9
 }
 
 type CpuGridInput = {bias: u32, base: u32}

@@ -2136,7 +2136,31 @@ static V* cpuUniform(const Unit& u, V value, int type, V* out) {
   auto write = [&](int t, uint64_t bits) { *out++ = cpuLeaf(t, bits); };
   return readLeaves(u, value, type, [] { return std::string{}; }, write, false) ? out : nullptr;
 }
-static V* cpuReadGroup(const Unit& u, V group, int type, V* out) {
+static void divergentMeeting(const Unit& u, int at);
+struct CpuDispatchMeetings {
+  const Unit& unit;
+  std::vector<Run::Meet> lanes;
+  Run::Met met;
+  std::vector<int> nodes;
+  struct Failure {
+    int node = -1, function = -1;
+    uint32_t index = 0, length = 0;
+    void raise(const Unit& u) const {
+      if (node < 0) return;
+      if (function < 0) divergentMeeting(u, node);
+      else {
+        const Node& at = u.nodes[node], &base = u.nodes[u.kid(at, 0)];
+        bool resource = base.op == FIELD && isGroup(u.nodes[u.kid(base, 0)].ty);
+        const char* fmt = resource ? "index %ld of a storage list of %ld"
+                        : isVec(base.ty) ? "index %ld of a vector of %ld"
+                        : isMat(base.ty) ? "index %ld of a matrix of %ld columns"
+                        : base.ty == TABLE ? "index %ld of a list of %ld (a gpu var's)" : "index %ld of a list of %ld";
+        Run::indexFail(u.fns[function], at, fmt, index, length);
+      }
+    }
+  } failure;
+};
+static V* cpuReadGroup(const Unit& u, V group, int type, V* out, bool effects = false) {
   if (!is(group, K::Map)) return nullptr;
   bool ok = cpuReadBindings(u, type, [&](int, const Binding& b, const CpuPackedLayout& layout) {
     V value = opt(group, b.name.c_str());
@@ -2158,6 +2182,7 @@ static V* cpuReadGroup(const Unit& u, V group, int type, V* out) {
     if (is(value, K::Buf)) {
       const Buf* buf = as<Buf>(value);
       if (buf->gone || buf->et == 'd' || ((uintptr_t)buf->p & 3)) return false;
+      if (b.written && (buf->frozenView || (buf->typed & FROZEN))) return false;
       uint64_t bytes = (uint64_t)buf->n * bufElem(buf->et);
       if (!array && bytes < (uint64_t)byteSize(u, b.ty)) return false;
       uint64_t count = array ? bytes / layout.stride : 1;
@@ -2169,19 +2194,19 @@ static V* cpuReadGroup(const Unit& u, V group, int type, V* out) {
     if (array ? !is(value, K::List) : value == NIL) return false;
     uint64_t count = array ? as<List>(value)->size() : 1;
     if (count > UINT32_MAX) return false;
-    *out++ = value;
+    *out++ = effects && !array ? group : value;
     *out++ = CPU_STORAGE_BOXED | count;
     return true;
-  });
+  }, effects);
   return ok ? out : nullptr;
 }
-static V* cpuArguments(const Unit& u, V* args, V* out) {
+static V* cpuArguments(const Unit& u, V* args, V* out, bool effects = false) {
   const Fn& fn = u.fns.back();
   auto write = [&](int t, uint64_t bits) { *out++ = cpuLeaf(t, bits); };
   for (size_t i = 0; i < fn.types.size(); ++i) {
     int type = fn.types[i];
     if (isGroup(type)) {
-      out = cpuReadGroup(u, args[i], type, out);
+      out = cpuReadGroup(u, args[i], type, out, effects);
       if (!out) return nullptr;
     } else readLeaves(u, args[i], type, [&] { return "argument " + fn.params[i] + " of " + fn.name; }, write);
   }
@@ -2195,16 +2220,23 @@ static V cpuResult(const Unit& u, const V*& values) {
 // nothing of its own)
 V gpuCall(V sym, V* args) {
   void* cpuCode;
-  std::shared_ptr<const Unit> p = gpuUnitOf((int)num(sym), &cpuCode);
+  bool effects;
+  std::shared_ptr<const Unit> p = gpuUnitOf((int)num(sym), &cpuCode, nullptr, nullptr, &effects);
   if (!p) ERR("@gpu %s has no translation: the program's gpu fns failed to compile", symName((int)num(sym)).c_str());
   const Unit& u = *p;
   const Fn& fn = u.fns.back();
-  if (cpuCode && (!WASM || !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED))) {
+  if (cpuCode && (!effects || !vm->txn) && (!WASM || !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED))) {
     V values[MAX_CPU_LEAVES]{}, result[MAX_CPU_LEAVES], discarded = 0;
-    if (cpuArguments(u, args, values)) {
+    if (cpuArguments(u, args, values, effects)) {
       bool expanded = cpuExpanded(fn);
       V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result, 1, (V)(uintptr_t)&discarded, 0, (V)(uintptr_t)&u};
-      V value = vmEnter(cpuCode, expanded ? frame : values);
+      V value;
+      if (effects) {
+        CpuDispatchMeetings ctx{u};
+        frame[6] = (V)(uintptr_t)&ctx;
+        value = vmEnter(cpuCode, frame);
+        ctx.failure.raise(u);
+      } else value = vmEnter(cpuCode, expanded ? frame : values);
       if (value != ABSENT) {
         const V* out = result;
         return discarded ? NIL : expanded ? cpuResult(u, out) : value;
@@ -3078,29 +3110,6 @@ static void divergentMeeting(const Unit& u, int at) {
   ERR("@gpu %s: the %s() at %s:%d runs in some of a workgroup's invocations and not others (WGSL meets there only in uniform control flow)",
       fn.name.c_str(), u.nodes[at].s.c_str(), fn.file.c_str(), u.nodes[at].line);
 }
-struct CpuDispatchMeetings {
-  const Unit& unit;
-  std::vector<Run::Meet> lanes;
-  Run::Met met;
-  std::vector<int> nodes;
-  struct Failure {
-    int node = -1, function = -1;
-    uint32_t index = 0, length = 0;
-    void raise(const Unit& u) const {
-      if (node < 0) return;
-      if (function < 0) divergentMeeting(u, node);
-      else {
-        const Node& at = u.nodes[node], &base = u.nodes[u.kid(at, 0)];
-        bool resource = base.op == FIELD && isGroup(u.nodes[u.kid(base, 0)].ty);
-        const char* fmt = resource ? "index %ld of a storage list of %ld"
-                        : isVec(base.ty) ? "index %ld of a vector of %ld"
-                        : isMat(base.ty) ? "index %ld of a matrix of %ld columns"
-                        : base.ty == TABLE ? "index %ld of a list of %ld (a gpu var's)" : "index %ld of a list of %ld";
-        Run::indexFail(u.fns[function], at, fmt, index, length);
-      }
-    }
-  } failure;
-};
 static V replayValue(CpuDispatchMeetings& ctx, Run::Meet& m) {
   if (m.read + 2 > m.reads.size()) {
     ctx.failure.node = ctx.nodes[m.passed];
