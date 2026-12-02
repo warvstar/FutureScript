@@ -248,6 +248,18 @@ inline bool cpuDispatchBindings(const Unit& u, std::vector<CpuDispatchBinding>& 
 
 // where invocations meet: a barrier, or a subgroup's operation (the CPU runs a workgroup's invocations together there)
 inline bool isSync(const Node& n) { return n.op == BUILTIN && (n.a == B_BARRIER || n.a == B_SUBGROUP); }
+inline bool cpuIndependentSubgroup(const Unit& u, const Node& n) {
+  if (n.b == S_ELECT) return true;
+  if (n.b != S_BROADCAST_FIRST) return false;
+  int arg = u.kid(n, 0);
+  return arg < (int)u.uniform.size() && u.uniform[arg];
+}
+inline bool cpuCoordinated(const Unit& u) {
+  for (const Node& n : u.nodes)
+    if (n.op == BUILTIN && n.a == B_SUBGROUP && !cpuIndependentSubgroup(u, n)) return true;
+  return false;
+}
+inline constexpr uint64_t CPU_SYNC_READ = UINT64_MAX, CPU_SYNC_WRITE = UINT64_MAX - 1;
 const char* tyName(const Unit& u, int t);
 int byteSize(const Unit& u, int t);  // its size in a buffer, as WGSL lays it out (gpu_eval.cpp)
 uint64_t cpuScalarConstant(const Unit& u, int node);  // the evaluator's literal and abstract-float rules

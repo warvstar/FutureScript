@@ -31,6 +31,7 @@ struct CpuLowering {
   std::vector<Buffer> buffers;
   bool readsResources = false;
   int invocation = -1, subgroupLane = -1, clippedLength = -1;
+  int meetingContext = -1, workgroupLane = -1;
   int fragmentLane = -1, discardFlags = -1, derivativeContext = -1;
   std::vector<int> nextLane;
 
@@ -237,6 +238,10 @@ struct CpuLowering {
     return word ? bits(O_ADD, start, integer(word)) : start;
   }
   static uint8_t storageType(int type) { return type == F32 ? 'f' : type == I32 ? 'i' : 'u'; }
+  int meeting(uint64_t mode, std::vector<int> args = {}) {
+    args.insert(args.begin(), {meetingContext, workgroupLane});
+    return ir.add({.op = ir::COLLECT, .sub = H_GPUSYNC, .k = (int64_t)mode, .args = std::move(args)});
+  }
   int loadStorage(const Buffer& buffer, int type, int at) {
     uint8_t et = storageType(type);
     auto word = [&](int index) {
@@ -244,17 +249,39 @@ struct CpuLowering {
       return et == 'f' ? v : unary(ir::INTOF, v);
     };
     int lo = word(at);
-    if (!isWide(type)) return lo;
-    int hi = word(bits(O_ADD, at, integer(1)));
-    return bits(O_BOR, lo, bits(O_SHL, hi, integer(32)));
+    if (isWide(type)) {
+      int hi = word(bits(O_ADD, at, integer(1)));
+      lo = bits(O_BOR, lo, bits(O_SHL, hi, integer(32)));
+    }
+    if (meetingContext < 0) return lo;
+    return typedArgument(meeting(CPU_SYNC_READ, {lo}), type);
   }
   void storeStorage(const Buffer& buffer, int type, int at, int value) {
+    int muted = meetingContext < 0 ? -1 : ir.branch({.sub = ir::C_NEBITS, .a = meeting(CPU_SYNC_WRITE), .k = 0});
     auto word = [&](int index, int v) {
       ir.add({.op = ir::SETELEM, .sub = storageType(type), .flags = 1,
               .a = buffer.base, .b = index, .args = {v}});
     };
     word(at, value);
     if (isWide(type)) word(bits(O_ADD, at, integer(1)), bits(O_SHR, value, integer(32), true));
+    if (muted >= 0) ir.label(std::array<int, 1>{muted});
+  }
+  Value synchronize(const Node& n, int node) {
+    Value args;
+    for (int i = 0; i < n.nk; ++i) {
+      Value value = expression(unit.kid(n, i));
+      args.insert(args.end(), value.begin(), value.end());
+    }
+    if (!supported) return {0};
+    int result = meeting((uint32_t)node, std::move(args));
+    nextLane.push_back(ir.branch({.sub = ir::C_NEBITS, .a = result, .k = (int64_t)ABSENT}));
+    Value out;
+    cpuLeaves(unit, n.ty, [&](int type) {
+      int v = ir.add({.op = ir::ELEM, .flags = 1, .a = result, .b = integer((int)out.size())});
+      out.push_back(typedArgument(v, type));
+      return true;
+    });
+    return out;
   }
   Value atomic(const Node& n) {
     const Node& place = unit.nodes[unit.kid(n, 0)];
@@ -599,12 +626,12 @@ struct CpuLowering {
         if (isTextureOp(n.a)) return readTexture(n, index);
         if (invocation >= 0) {
           // Every invocation's checked storage range is independent.
-          if (n.a == B_BARRIER) return {};
+          if (n.a == B_BARRIER) return meetingContext < 0 ? Value{} : synchronize(n, index);
           if (n.a == B_SUBGROUP && n.b == S_ELECT)
             return {compareValue(O_EQ, subgroupLane, integer(0), U32)};
-          if (n.a == B_SUBGROUP && n.b == S_BROADCAST_FIRST) {
-            int arg = unit.kid(n, 0);
-            if (arg < (int)unit.uniform.size() && unit.uniform[arg]) return child(0);
+          if (n.a == B_SUBGROUP) {
+            if (cpuIndependentSubgroup(unit, n)) return child(0);
+            if (meetingContext >= 0) return synchronize(n, index);
           }
         }
         if (isMath(n.a) || n.a == B_COUNT_ONES || n.a == B_LEADING_ZEROS) return math(n, count);
@@ -874,6 +901,7 @@ struct CpuLowering {
     if (root.stage != GPU_COMPUTE || !cpuDispatchBindings(unit, bindings)) return false;
     ir.line = root.line;
     int resources = ir.param(0), count = ir.param(1), first = ir.param(2), subgroup = ir.param(3);
+    if (cpuCoordinated(unit)) meetingContext = ir.param(4);
     for (size_t i = 0; i < bindings.size(); ++i) {
       int value = ir.add({.op = ir::ELEM, .flags = 1, .a = resources, .b = integer(2 * (int64_t)i)});
       int length = -1;
@@ -921,9 +949,10 @@ struct CpuLowering {
     auto subgroupType = [&](int t) { return isStruct(t) && unit.structs[t - STRUCT].name == "SubgroupIn"; };
     bool needsSubgroup = std::any_of(root.types.begin(), root.types.end(), subgroupType) ||
       std::any_of(unit.nodes.begin(), unit.nodes.end(), [](const Node& n) { return n.op == BUILTIN && n.a == B_SUBGROUP && n.b == S_ELECT; });
-    bool needsLocal = needsSubgroup ||
+    bool needsLocal = meetingContext >= 0 || needsSubgroup ||
       std::any_of(unit.nodes.begin(), unit.nodes.end(), [](const Node& n) { return n.op == FIELD && n.s == "local"; });
     int local = needsLocal ? helper(H_WDIV, {invocation, integer(root.size[0]), integer(2)}) : zero;
+    workgroupLane = local;
     if (needsSubgroup) subgroupLane = bits(O_BAND, local, bits(O_SUB, subgroup, integer(1)));
     std::vector<Value> args;
     for (int type : root.types) {
@@ -933,6 +962,7 @@ struct CpuLowering {
     }
     call((int)unit.fns.size() - 1, args);
     if (!supported) return false;
+    if (!nextLane.empty()) ir.label(nextLane);
     ir.write(counter, ir.add({.op = ir::IADD, .a = invocation, .b = integer(1)}));
     ir.jumpTo(head);
     ir.cur = preflight;
@@ -949,7 +979,7 @@ struct CpuLowering {
     ir.add({.op = ir::RET, .a = ir.konst(NIL)});
     ir.label(reject);
     ir.add({.op = ir::RET, .a = ir.konst(ABSENT)});
-    ir.npar = 4;
+    ir.npar = meetingContext < 0 ? 4 : 5;
     return true;
   }
 };

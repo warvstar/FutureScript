@@ -3036,6 +3036,63 @@ struct DispatchKeep {
   std::vector<int> typeAt;
   std::vector<DispatchOwn> owns;
 };
+static int finishMeeting(Run& r, Run::Meet* lanes, Run::Met& met, uint32_t size, uint32_t subgroup, int& mismatch) {
+  int x = lanes[0].node;
+  for (uint32_t l = 1; l < size; ++l) {
+    if (lanes[l].node == x) continue;
+    mismatch = x >= 0 ? x : lanes[l].node;
+    return -1;
+  }
+  if (x < 0) return -1;
+  const Node& n = r.u.nodes[x];
+  int k = n.a == B_SUBGROUP ? r.words(n.ty) : 0;
+  size_t at = met.w.size();
+  met.at.push_back({at, k});
+  met.w.resize(at + (size_t)k * size);
+  if (k) {
+    const W* args[128];
+    for (uint32_t first = 0; first < size; first += subgroup) {
+      uint32_t m = std::min(subgroup, size - first);
+      for (uint32_t i = 0; i < m; ++i) args[i] = lanes[first + i].args.data();
+      for (uint32_t i = 0; i < m; ++i) r.subgroupOp(n, args, (int)m, (int)i, met.w.data() + at + (size_t)(first + i) * k);
+    }
+  }
+  return x;
+}
+static void divergentMeeting(const Unit& u, int at) {
+  const Fn& fn = u.fns.back();
+  ERR("@gpu %s: the %s() at %s:%d runs in some of a workgroup's invocations and not others (WGSL meets there only in uniform control flow)",
+      fn.name.c_str(), u.nodes[at].s.c_str(), fn.file.c_str(), u.nodes[at].line);
+}
+struct CpuDispatchMeetings {
+  const Unit& unit;
+  std::vector<Run::Meet> lanes;
+  Run::Met met;
+  std::vector<int> nodes;
+  int mismatch = -1;
+};
+static int compiledWorkgroups(const Unit& u, void* code, V resources, uint64_t first, uint64_t end, uint32_t size, uint32_t subgroup) {
+  CpuDispatchMeetings ctx{u, std::vector<Run::Meet>(size)};
+  Run r{u};
+  for (; first < end; first += size) {
+    ctx.met.clear();
+    ctx.nodes.clear();
+    for (Run::Meet& m : ctx.lanes) m.reads.clear();
+    V frame[8] = {resources, first + size, first, subgroup, (V)(uintptr_t)&ctx};
+    for (;;) {
+      for (Run::Meet& m : ctx.lanes) m.read = 0, m.passed = 0, m.node = -1, m.args.clear();
+      vmEnter(code, frame);
+      if (ctx.mismatch >= 0) return ctx.mismatch;
+      for (const Run::Meet& m : ctx.lanes)
+        if ((size_t)m.passed < ctx.nodes.size()) return ctx.nodes[m.passed];
+      int node = finishMeeting(r, ctx.lanes.data(), ctx.met, size, subgroup, ctx.mismatch);
+      if (node < 0) break;
+      ctx.nodes.push_back(node);
+    }
+    if (ctx.mismatch >= 0) return ctx.mismatch;
+  }
+  return -1;
+}
 static bool compiledDispatch(const Unit& u, void* code, uint64_t workgroups, uint32_t size, uint32_t threads, uint32_t subgroup,
                              const std::vector<V>& groups, const std::vector<std::pair<int, int>>& given) {
   uint64_t count = workgroups * size;
@@ -3073,12 +3130,14 @@ static bool compiledDispatch(const Unit& u, void* code, uint64_t workgroups, uin
     } else if (!b.uniform) return false;
     if (b.uniform && !(nextUniform = cpuUniform(u, value, b.element, nextUniform))) return false;
   }
-  V frame[8] = {(V)(uintptr_t)values, count, 0, subgroup};
+  bool coordinates = cpuCoordinated(u);
+  V resources = (V)(uintptr_t)values;
+  V frame[8] = {resources, count, count, subgroup};
+  // Check all ranges before any worker or workgroup can write.
+  if ((coordinates || threads > 1) && vmEnter(code, frame) == ABSENT) return false;
 #if GPU_THREADS && !__wasm__
   if (threads > 1) {
-    frame[2] = count;
-    // Check all ranges before any worker can write. The later ranges only reduce the end index.
-    if (vmEnter(code, frame) == ABSENT) return false;
+    std::vector<int> mismatches(threads, -1);
     VM* caller = vm;
     auto part = [&](uint32_t t) {
       if (t) {
@@ -3092,19 +3151,30 @@ static bool compiledDispatch(const Unit& u, void* code, uint64_t workgroups, uin
           threadInit(), jitForked();
         } else vm = worker.get();
       }
-      V range[8] = {frame[0], size * (workgroups * (t + 1) / threads), size * (workgroups * t / threads), subgroup};
-      vmEnter(code, range);
+      uint64_t first = size * (workgroups * t / threads), end = size * (workgroups * (t + 1) / threads);
+      if (coordinates) mismatches[t] = compiledWorkgroups(u, code, resources, first, end, size, subgroup);
+      else {
+        V range[8] = {resources, end, first, subgroup};
+        vmEnter(code, range);
+      }
       if (t) vm = nullptr;
     };
     if (crewRun(threads, part)) {
+      for (int at : mismatches) if (at >= 0) divergentMeeting(u, at);
       if (verbose) fprintf(stderr, "[fut] gpu CPU: ran %u compiled dispatch ranges\n", threads);
       return true;
     }
-    frame[2] = 0;
   }
 #else
   if (threads > 1) return false;
 #endif
+  if (coordinates) {
+    int at = compiledWorkgroups(u, code, resources, 0, count, size, subgroup);
+    if (at >= 0) divergentMeeting(u, at);
+    if (verbose) fprintf(stderr, "[fut] gpu CPU: ran compiled workgroups with meetings\n");
+    return true;
+  }
+  frame[2] = 0;
   return vmEnter(code, frame) != ABSENT;
 }
 V n_gpuDispatch(V f, V o) {
@@ -3318,7 +3388,6 @@ V n_gpuDispatch(V f, V o) {
     for (uint32_t l = 0; l < size; l++) std::copy(in.begin(), in.end(), w.ins.begin() + l * iw);
     if (meets && w.lanes.size() < size) w.lanes.resize(size);
     Run::Met& met = w.met;
-    const W* args[256];
     for (uint64_t wi = w0; wi < w1; wi++) {
       uint32_t wx = (uint32_t)(wi % count[0]), wy = (uint32_t)(wi / count[0] % count[1]), wz = (uint32_t)(wi / ((uint64_t)count[0] * count[1]));
       fresh(w);  // this workgroup's memory
@@ -3349,24 +3418,11 @@ V n_gpuDispatch(V f, V o) {
           m.read = 0, m.passed = 0, m.node = -1, m.args.clear();
           run(l, &m, &met);
         }
-        int x = lanes[0].node;
-        for (uint32_t l = 1; l < size; l++)
-          if (lanes[l].node != x) {
-            int at = x >= 0 ? x : lanes[l].node;
-            ERR("@gpu %s: the %s() at %s:%d runs in some of a workgroup's invocations and not others (WGSL meets there only in uniform control flow)",
-                fn.name.c_str(), u.nodes[at].s.c_str(), fn.file.c_str(), u.nodes[at].line);
-          }
-        if (x < 0) break;  // the last run met nothing new: it ran to the end, for real
-        const Node& n = u.nodes[x];
-        int k = n.a == B_SUBGROUP ? std::max(1, rs.words(n.ty)) : 0;  // each invocation's result's words
-        size_t at = met.w.size();
-        met.at.push_back({at, k}), met.w.resize(at + (size_t)k * size);
-        if (n.a == B_SUBGROUP)
-          for (uint32_t first = 0; first < size; first += subgroup) {
-            uint32_t m = std::min(subgroup, size - first);
-            for (uint32_t i = 0; i < m; i++) args[i] = lanes[first + i].args.data();
-            for (uint32_t i = 0; i < m; i++) rs.subgroupOp(n, args, (int)m, (int)i, met.w.data() + at + (size_t)(first + i) * k);
-          }
+        int mismatch = -1;
+        if (finishMeeting(rs, lanes, met, size, subgroup, mismatch) < 0) {
+          if (mismatch >= 0) divergentMeeting(u, mismatch);
+          break;
+        }
       }
     }
   };
@@ -3557,6 +3613,54 @@ void frames(Unit& u) {
   }
 }
 }  // namespace gpu
+
+V rt_gpuSync(V* args, uint64_t mode) {
+  auto& ctx = *(gpu::CpuDispatchMeetings*)(uintptr_t)args[0];
+  int lane = (int)args[1];
+  gpu::Run::Meet& m = ctx.lanes[lane];
+  bool replaying = m.passed < (int)ctx.met.size();
+  if (mode == gpu::CPU_SYNC_WRITE) return !replaying && ctx.mismatch < 0;
+  if (mode == gpu::CPU_SYNC_READ) {
+    if (replaying) {
+      if (m.read + 2 > m.reads.size()) {
+        ctx.mismatch = ctx.nodes[m.passed];
+        return args[2];
+      }
+      V value = gpu::U64of(m.reads.data() + m.read);
+      m.read += 2;
+      return value;
+    }
+    m.reads.push_back((gpu::W)args[2]);
+    m.reads.push_back((gpu::W)(args[2] >> 32));
+    return args[2];
+  }
+  if (ctx.mismatch >= 0) return ABSENT;
+  const gpu::Node& n = ctx.unit.nodes[(int)mode];
+  if (replaying) {
+    size_t at = (size_t)m.passed++;
+    if (ctx.nodes[at] != (int)mode) {
+      ctx.mismatch = ctx.nodes[at];
+      return ABSENT;
+    }
+    if (n.ty != gpu::VOID) {
+      const gpu::W* known = ctx.met.of(at, lane);
+      size_t a = 0;
+      gpu::cpuLeaves(ctx.unit, n.ty, [&](int type) {
+        args[a++] = gpu::cpuLeaf(type, *known++);
+        return true;
+      });
+    }
+    return (V)(uintptr_t)args;
+  }
+  m.node = (int)mode;
+  size_t a = 2;
+  for (int i = 0; i < n.nk; ++i)
+    gpu::cpuLeaves(ctx.unit, ctx.unit.nodes[ctx.unit.kid(n, i)].ty, [&](int type) {
+      m.args.push_back((gpu::W)gpu::gpuLeaf(type, args[a++]));
+      return true;
+    });
+  return ABSENT;
+}
 
 V rt_gpuDerivative(V* args, uint64_t mode) {
   const auto* context = (const gpu::CpuQuadTrace*)(uintptr_t)args[0];

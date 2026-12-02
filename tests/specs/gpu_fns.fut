@@ -1743,6 +1743,33 @@ test "independent CPU lanes retain workgroup and subgroup boundaries" {
   expect a == b && a[0] == 1184 && a[1] == 161 && a[9] == 161 && a[10] == 1184
 }
 
+type CpuMeetings = {values: storage<list<u32>>, output: storage<list<u32>>}
+gpu compute(6) fn cpuMeetings(id: ComputeIn, io: CpuMeetings) {
+  var initial = io.values[id.x] + 1
+  io.values[id.x] = initial
+  var sum = subgroupAdd(initial)
+  io.values[id.x] = io.values[id.x] + sum
+  storageBarrier()
+  var next = io.values[id.x]
+  var scan = subgroupExclusiveAdd(next)
+  var fromNext = subgroupShuffleDown(next, 1)
+  var any = subgroupAny(next > 10)
+  io.output[id.x] = scan + fromNext + (any ? 100 : 0)
+}
+test "compiled subgroup meetings replay reads and apply each write once" {
+  var input = [1, 2, 3, 4, 0, 1, 1, 2, 3, 4, 0, 1]
+  var a = {values: u32s(input), output: u32s(12)}
+  var b = {values: u32s(input), output: u32s(12)}
+  gpuDispatch(cpuMeetings, {workgroups: 2, groups: {CpuMeetings: a}, subgroupSize: 4})
+  gpuDispatch(cpuMeetings, {workgroups: 2, groups: {CpuMeetings: b}, subgroupSize: 4, lanes: 1, threads: 1})
+  expect a.values == b.values && a.output == b.output
+  expect a.values == u32s([16, 17, 18, 19, 4, 5, 16, 17, 18, 19, 4, 5])
+  expect a.output == u32s([117, 134, 152, 151, 5, 4, 117, 134, 152, 151, 5, 4])
+  var c = {values: u32s(input), output: u32s(12)}
+  gpuDispatch(cpuMeetings, {workgroups: 2, groups: {CpuMeetings: c}, subgroupSize: 4, threads: 2})
+  expect c.values == b.values && c.output == b.output
+}
+
 type CpuAtomics = {unsigned: storage<list<atomic<u32>>>, signed: storage<list<atomic<i32>>>, old: storage<list<u32>>}
 gpu compute(4) fn cpuAtomics(id: ComputeIn, io: CpuAtomics) {
   var before = io.unsigned[id.x].add(1)
