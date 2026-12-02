@@ -541,13 +541,13 @@ Step 5, compiled GPU calls and dispatch
   The builder handles scalar, vector, matrix and struct values, small local arrays, indexing, swizzles,
   matrix products, vector methods, math built-ins, small constant tables, wide conversions, branches,
   match, loops and calls it can inline. Pure shader entry points can run directly, as a four-lane quad,
-  or as batches in CPU draws on native and single-threaded wasm.
+  or as batches in CPU draws on native and single-threaded wasm. Fragment discard skips that lane's result.
 - 1D dispatches with disjoint `f32s`, `i32s` and `u32s` storage buffers can compile to a range loop when
   each storage access uses the invocation's global x index. A leading length guard can shorten the range
   for a padded workgroup. Scalar f32, i32 and u32 uniforms can be numbers or matching buffers.
   The same buffer loop vectorizer handles eligible arithmetic. Native worker threads can each run a checked
   range of whole workgroups.
-- Draw shaders with resource access or discard, threaded wasm draws and dispatch, workgroup barriers,
+- Draw shaders with resource access, threaded wasm draws and dispatch, workgroup barriers,
   subgroups, texture access, atomic resources, other storage layouts and indexing patterns, derivatives,
   bitcasts and functions beyond the compiler's size limit still use the existing evaluators.
   `FUT_GPU_TREE=1` forces the evaluator for comparison on native

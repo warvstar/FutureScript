@@ -2109,14 +2109,14 @@ V gpuCall(V sym, V* args) {
   const Unit& u = *p;
   const Fn& fn = u.fns.back();
   if (cpuCode) {
-    V values[MAX_CPU_LEAVES]{}, result[MAX_CPU_LEAVES];
+    V values[MAX_CPU_LEAVES]{}, result[MAX_CPU_LEAVES], discarded = 0;
     cpuArguments(u, args, values);
     bool expanded = cpuExpanded(fn);
-    V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result, 1};
+    V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result, 1, (V)(uintptr_t)&discarded};
     V value = vmEnter(cpuCode, expanded ? frame : values);
     if (value != ABSENT) {
       const V* out = result;
-      return expanded ? cpuResult(u, out) : value;
+      return discarded ? NIL : expanded ? cpuResult(u, out) : value;
     }
   }
   scratchReset();
@@ -2225,15 +2225,20 @@ V n_gpuQuad(V f, V lanes) {
     if (!is(a, K::List) || as<List>(a)->size() != fn.types.size())
       ERR("@argument gpuQuad(): each lane is a list of %s's %ld arguments, got %s", fn.name.c_str(), (long)fn.types.size(), toStr(a, true).c_str());
   if (cpuCode && fn.stage) {
-    V values[4 * MAX_CPU_LEAVES], result[4 * MAX_CPU_LEAVES];
+    V values[4 * MAX_CPU_LEAVES], result[4 * MAX_CPU_LEAVES], discarded[4]{};
     V* in = values;
     for (V a : as<List>(lanes)->v()) in = cpuArguments(u, as<List>(a)->v().data(), in);
-    V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result, 4};
+    V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result, 4, (V)(uintptr_t)discarded};
     if (vmEnter(cpuCode, frame) != ABSENT) {
       List* results = make<List>();
       volatile V keep = box(results);
       const V* out = result;
-      for (int i = 0; i < 4; ++i) results->v().push_back(cpuResult(u, out));
+      for (int i = 0; i < 4; ++i) {
+        if (discarded[i]) {
+          cpuLeaves(u, fn.result, [&](int) { ++out; return true; });
+          results->v().push_back(NIL);
+        } else results->v().push_back(cpuResult(u, out));
+      }
       return keep;
     }
   }
@@ -2331,7 +2336,7 @@ struct CpuDrawBatch {
     inputs.resize(lanes * inputTypes.size()), outputs.resize(lanes * outputTypes.size());
   }
 
-  bool run(const W* in, int iw, int lanes, W* out, int ow) {
+  bool run(const W* in, int iw, int lanes, W* out, int ow, Gang::M& gone) {
     if (!code || (WASM && vm->poll)) return false;
     V* dst = inputs.data();
     for (int lane = 0; lane < lanes; ++lane) {
@@ -2342,10 +2347,16 @@ struct CpuDrawBatch {
         src += wide ? 2 : 1;
       }
     }
-    V frame[8] = {(V)(uintptr_t)inputs.data(), (V)(uintptr_t)outputs.data(), (V)lanes};
+    V discarded[64]{};
+    V frame[8] = {(V)(uintptr_t)inputs.data(), (V)(uintptr_t)outputs.data(), (V)lanes, (V)(uintptr_t)discarded};
     if (vmEnter(code, frame) == ABSENT) return false;
     const V* src = outputs.data();
     for (int lane = 0; lane < lanes; ++lane) {
+      if (discarded[lane]) {
+        gone |= Gang::M(1) << lane;
+        src += outputTypes.size();
+        continue;
+      }
       W* words = out + (size_t)lane * ow;
       for (int t : outputTypes) {
         V v = *src++;
@@ -2670,8 +2681,8 @@ V n_gpuDraw(V o) {
         if (packedVerts) memcpy(in + vat[vertexOf], bufLive(verts)->p + (size_t)i * vertexWords * 4, 4 * vertexWords);
         else if (vertexOf >= 0) wordsOf(vu, as<List>(verts)->v()[i], vf.types[vertexOf], in + vat[vertexOf], [&] { return "vertices[" + std::to_string(i) + "]"; });
       }
-      Gang::M none;
-      if (!keep.vertexCpu.run(vins.data(), vw, n, vouts.data(), VW))
+      Gang::M none = 0;
+      if (!keep.vertexCpu.run(vins.data(), vw, n, vouts.data(), VW, none))
         gang(vu, vrun, vins.data(), vw, n, vouts.data(), VW, none);
       for (int l = 0; l < n; l++) {
         Vert& v = vx[first + l];
@@ -2780,7 +2791,7 @@ V n_gpuDraw(V o) {
         auto flush = [&] {
           if (!nb) return;
           Gang::M gone = 0;
-          if (!keep.fragmentCpu.run(fins.data(), fw, nb, fouts.data(), ow))
+          if (!keep.fragmentCpu.run(fins.data(), fw, nb, fouts.data(), ow, gone))
             gang(fu, frun, fins.data(), fw, nb, fouts.data(), ow, gone);
           for (int l = 0; l < nb; l++) if (!(gone >> l & 1)) write(pxs[l], pys[l], pzs[l], fouts.data() + (size_t)l * ow);
           nb = 0;

@@ -24,6 +24,8 @@ struct CpuLowering {
   struct Buffer { CpuDispatchBinding binding; int base, length; };
   std::vector<Buffer> buffers;
   int invocation = -1;
+  int fragmentLane = -1, discardFlags = -1;
+  std::vector<int> discarded;
 
   bool live() const {
     return ir.blocks[ir.cur].live && !ir.blocks[ir.cur].ended;
@@ -516,7 +518,13 @@ struct CpuLowering {
       }
       case RETURN: {
         if (n.nk) write(frames.back().result, expression(child(0)));
-        frames.back().returns.push_back(ir.jumpFwd());
+        if (live()) frames.back().returns.push_back(ir.jumpFwd());
+        return;
+      }
+      case DISCARD: {
+        if (discardFlags < 0) { unsupported(); return; }
+        ir.add({.op = ir::SETELEM, .flags = 1, .a = discardFlags, .b = fragmentLane, .args = {integer(1)}});
+        discarded.push_back(ir.jumpFwd());
         return;
       }
       case IF: {
@@ -607,9 +615,11 @@ struct CpuLowering {
     int laneSlot = root.stage ? allocate(1) : -1, stop = -1, head = -1, lane = -1;
     if (root.stage) {
       int lanes = ir.param(2);
+      if (root.stage == GPU_FRAGMENT) discardFlags = ir.param(3);
       ir.write(laneSlot, integer(0));
       head = ir.label(std::array<int, 0>{}, false);
       lane = ir.read(laneSlot);
+      fragmentLane = lane;
       stop = compare(O_LT, lane, lanes, U32);
     }
     auto offset = [&](int stride) { return root.stage ? bits(O_MUL, lane, integer(stride)) : -1; };
@@ -631,19 +641,20 @@ struct CpuLowering {
       });
       args.push_back(std::move(arg));
     }
-    ir.npar = root.stage ? 3 : expanded ? 2 : at;
+    ir.npar = root.stage ? (discardFlags >= 0 ? 4 : 3) : expanded ? 2 : at;
     Value result = call((int)unit.fns.size() - 1, args);
     if (!supported) return false;
     int ret = ir.konst(NIL);
-    if (expanded) {
+    if (expanded && live()) {
       for (int i = 0; i < (int)result.size(); ++i)
         ir.add({.op = ir::SETELEM, .flags = 1, .a = output, .b = index(outputAt, i), .args = {result[i]}});
-    } else if (!result.empty()) {
+    } else if (!expanded && !result.empty()) {
       ret = result.front();
       if (isInt(root.result)) ret = unary(ir::FOFI, ret);
       if (isWide(root.result)) ret = helper(H_WIDE, {ret, integer(root.result == I64)});
     }
     if (root.stage) {
+      if (!discarded.empty()) ir.label(discarded);
       ir.write(laneSlot, bits(O_ADD, lane, integer(1)));
       ir.jumpTo(head);
       ir.seal(head);
