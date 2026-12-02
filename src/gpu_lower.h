@@ -35,7 +35,7 @@ struct CpuLowering {
   };
   std::vector<Buffer> buffers;
   bool readsResources = false, serialDispatch = false, coordinated = false, dispatching = false, fragmentEffects = false;
-  int invocation = -1, subgroupLane = -1, clippedLength = -1;
+  int invocation = -1, orderedGlobalX = -1, subgroupLane = -1, clippedLength = -1;
   int meetingContext = -1, workgroupLane = -1;
   int resourceUnit = -1;
   int fragmentLane = -1, discardFlags = -1, derivativeContext = -1;
@@ -325,7 +325,7 @@ struct CpuLowering {
       checkOrderedIndex(place, v, buffer.length);
       return v;
     }
-    if (ir.R(v) == ir.R(invocation)) {
+    if (ir.R(v) == ir.R(orderedGlobalX >= 0 ? orderedGlobalX : invocation)) {
       buffer.atInvocation = true;
       return v;
     }
@@ -1486,9 +1486,10 @@ struct CpuLowering {
 
   bool buildDispatch(CpuDispatchMode mode = CpuDispatchMode::Range, bool hasRange = false) {
     bool serial = mode == CpuDispatchMode::Serial, ordered = mode == CpuDispatchMode::Ordered;
+    bool grid = serial || ordered;
     const Fn& root = unit.fns.back();
     std::vector<CpuDispatchBinding> bindings;
-    if (root.stage != GPU_COMPUTE || (!serial && (root.size[1] != 1 || root.size[2] != 1)) ||
+    if (root.stage != GPU_COMPUTE || (!grid && (root.size[1] != 1 || root.size[2] != 1)) ||
         !cpuDispatchBindings(unit, bindings, serial || ordered)) return false;
     serialDispatch = serial;
     dispatching = true;
@@ -1524,7 +1525,8 @@ struct CpuLowering {
     if (ordered) orderedScratch = ir.param(4), orderedFault = ir.param(6);
     int config = ir.param(5), nextArg = CPU_CONFIG_LEAVES;
     auto configAt = [&](int offset) { return ir.add({.op = ir::ELEM, .flags = 1, .a = config, .b = integer(offset)}); };
-    int gridX = serial ? configAt(0) : -1, gridY = serial ? configAt(1) : -1;
+    int gridX = grid ? configAt(0) : -1, gridY = grid ? configAt(1) : -1;
+    int linearGrid = ordered && root.size[1] == 1 && root.size[2] == 1 ? configAt(3) : -1;
     if (serial || orderedTexture) resourceUnit = configAt(2);
     std::vector<Value> parameters(root.types.size());
     for (int i = 0; i < (int)root.types.size(); ++i) {
@@ -1601,12 +1603,21 @@ struct CpuLowering {
       workgroupLane = local;
       if (needsSubgroup) subgroupLane = bits(O_BAND, local, bits(O_SUB, subgroup, integer(1)));
       int x = invocation, y = zero, z = zero;
-      if (serial) {
+      auto coordinates = [&]() -> Value {
         int group = divide(invocation, groupSize), row = divide(group, gridX);
-        int localRow = divide(local, integer(sx));
-        x = bits(O_ADD, bits(O_MUL, remainder(group, gridX), integer(sx)), remainder(local, integer(sx)));
-        y = bits(O_ADD, bits(O_MUL, remainder(row, gridY), integer(sy)), remainder(localRow, integer(sy)));
-        z = bits(O_ADD, bits(O_MUL, divide(row, gridY), integer(sz)), divide(localRow, integer(sy)));
+        int offset = needsLocal ? local : remainder(invocation, groupSize);
+        int localRow = divide(offset, integer(sx));
+        return {
+          bits(O_ADD, bits(O_MUL, remainder(group, gridX), integer(sx)), remainder(offset, integer(sx))),
+          bits(O_ADD, bits(O_MUL, remainder(row, gridY), integer(sy)), remainder(localRow, integer(sy))),
+          bits(O_ADD, bits(O_MUL, divide(row, gridY), integer(sz)), divide(localRow, integer(sy)))
+        };
+      };
+      if (grid) {
+        Value ids = linearGrid < 0 ? coordinates() : select(compare(O_NE, linearGrid, zero, U32), 3,
+            [&] { return Value{invocation, zero, zero}; }, coordinates);
+        x = ids[0], y = ids[1], z = ids[2];
+        if (ordered) orderedGlobalX = x;
       }
       std::vector<Value> args;
       for (int i = 0; i < (int)root.types.size(); ++i) {
@@ -1671,7 +1682,10 @@ struct CpuLowering {
     ir.line = root.line;
     std::vector<int> reject;
     for (const Buffer& b : buffers) {
-      if (b.atInvocation) reject.push_back(compare(O_LE, count, b.length, U32));
+      if (b.atInvocation) {
+        int used = ordered ? bits(O_MUL, gridX, integer(sx)) : count;
+        reject.push_back(compare(O_LE, used, b.length, U32));
+      }
       if (b.prefix) reject.push_back(compare(O_LE, integer((int64_t)b.prefix), b.length, U32));
     }
     reject.push_back(ir.branch({.sub = ir::C_ENTRY}));

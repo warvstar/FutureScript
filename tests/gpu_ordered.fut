@@ -194,6 +194,25 @@ words = u32s([1, 2, 3, 4])
 gpuDispatch(reverseGroup, {workgroups: 1, groups: {InPlace: {data: words}}, lanes: 4})
 print(words)  // expect: u32s[4, 3, 2, 1]
 
+gpu compute(2, 2) fn gridShift(id: ComputeIn, io: Words) {
+  var index = id.x + 4 * id.y + 8 * id.z
+  io.b[index] = io.a[index] + 10
+  io.a[index] = io.b[index] + id.local
+}
+words = u32s(17)
+for i in 0..17 { words[i] = i + 1 }
+gpuDispatch(gridShift, {workgroups: [2, 1, 2], groups: {Words: {a: words.as(u32s, 0, 16), b: words.as(u32s, 4, 16)}}, lanes: 4})
+print(words)  // expect: u32s[11, 13, 22, 15, 14, 19, 28, 21, 28, 21, 30, 23, 22, 27, 36, 29, 26]
+
+gpu compute(2) fn slabShift(id: ComputeIn, io: Words) {
+  var index = id.x + 2 * id.y + 4 * id.z
+  io.b[index] = io.a[index] + 10
+  io.a[index] = io.b[index] + id.local
+}
+words = u32s([1, 2, 3, 4, 5, 6, 7, 8, 9])
+gpuDispatch(slabShift, {workgroups: [1, 2, 2], groups: {Words: {a: words.as(u32s, 0, 8), b: words.as(u32s, 4, 8)}}, lanes: 4})
+print(words)  // expect: u32s[11, 13, 13, 15, 24, 17, 17, 19, 18]
+
 gpu compute(4) fn gatherFault(id: ComputeIn, io: Words) {
   io.a[id.x] = io.a[id.x] + 10
   io.b[id.x] = io.a[id.x == 2 ? 9 : id.x] + io.b[id.x == 0 ? 8 : id.x]

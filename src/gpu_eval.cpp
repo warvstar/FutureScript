@@ -3535,6 +3535,7 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
   if (!cpuDispatchBindings(u, bindings, serial || orderedCode)) return false;
   CpuDispatchResources resources;
   resources.config[0] = grid[0], resources.config[1] = grid[1], resources.config[2] = (V)(uintptr_t)&u;
+  resources.config[3] = grid[1] == 1 && grid[2] == 1;
   const Fn& fn = u.fns.back();
   size_t nextArg = CPU_CONFIG_LEAVES;
   for (int i = 0; i < (int)fn.types.size(); ++i) {
@@ -3618,7 +3619,7 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
       for (const Extent& e : extents) {
         if ((!binding.written && !e.writes) || start >= e.end || e.start >= end) continue;
         bool array = !b.uniform && isArray(binding.ty);
-        if (!serial && array && e.array && start == e.start && stride == (uint64_t)bindings[e.binding].layout.stride) {
+        if (!serial && code && array && e.array && start == e.start && stride == (uint64_t)bindings[e.binding].layout.stride) {
           if (!ownElements.has_value()) ownElements = usesOwnStorageElements(u);
           if (*ownElements) continue;
         }
@@ -3875,8 +3876,9 @@ V n_gpuDispatch(V f, V o) {
   auto compiled = [&] {
     if (gang <= 1) return false;
     CpuDispatchMeetings::Failure orderedFailure;
-    if ((dispatchCode || orderedDispatchCode) && count[1] == 1 && count[2] == 1 &&
-        compiledDispatch(u, dispatchCode, orderedDispatchCode, false, workgroups, size, threads, subgroup, gang,
+    void* range = count[1] == 1 && count[2] == 1 ? dispatchCode : nullptr;
+    if ((range || orderedDispatchCode) &&
+        compiledDispatch(u, range, orderedDispatchCode, false, workgroups, size, threads, subgroup, gang,
                          count, in.data(), gs0, given, orderedFailure)) {
       orderedFailure.raise(u);
       return true;

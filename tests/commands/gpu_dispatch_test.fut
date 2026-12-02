@@ -8,7 +8,7 @@ test "GPU dispatch preserves lane order in compiled batches" {
     if line.has("ran ordered GPU batches") { batches += 1 }
     if line.has("ordered batch stopped at a storage bounds error") { faults += 1 }
   }
-  expect r.code == 0 && batches == 15 && faults == 4
+  expect r.code == 0 && batches == 17 && faults == 4
 }
 
 test "GPU map uses compiled batches before a NaN or bounds error" {

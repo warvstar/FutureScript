@@ -299,7 +299,7 @@ inline constexpr uint64_t CPU_VALUE_INDEXED = 1ull << 32, CPU_VALUE_WRITE = 1ull
 inline constexpr uint64_t CPU_VALUE_F32_BITS = 1ull << 34;
 inline constexpr uint64_t CPU_VALUE_FIELD = 1ull << 35;
 inline constexpr int CPU_VALUE_SITE_SHIFT = 36;
-inline constexpr int CPU_CONFIG_LEAVES = 3;
+inline constexpr int CPU_CONFIG_LEAVES = 4;
 inline constexpr int CPU_DISPATCH_LANES = 64;
 inline int cpuDispatchLocalWords(const Fn& fn) { return fn.frame.back() - fn.argWords; }
 inline int cpuOrderedStoreLeaves(const Unit& u) {
