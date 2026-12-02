@@ -57,7 +57,8 @@ enum : uint8_t {
   NUMBER_ADD = 0xc5, NUMBER_SUB, NUMBER_MUL, NUMBER_DIV,
   NUMBER_EQ, NUMBER_NE, NUMBER_LT, NUMBER_GT, NUMBER_LE, NUMBER_GE,
   NUMBER_FLOOR, NUMBER_NEG, NUMBER_DIV_FLOOR, NUMBER_NEG_DIV_FLOOR, WORD_LOAD,
-  CANONICAL_F32, CANONICAL_F64, CANONICAL_PROMOTE_F32
+  CANONICAL_F32, CANONICAL_F64, CANONICAL_PROMOTE_F32,
+  DIRECT_IF, GOTO, GOTO_IF, GOTO_TABLE, DIRECT_BR, DIRECT_BR_IF, DIRECT_BR_TABLE
 };
 enum WordOperand : uint8_t {
   WordLiteral, WordUnsignedLocal, WordSignedLocal, WordShiftLocal,
@@ -67,6 +68,12 @@ void setsp(void* p) { asm volatile("local.get %0\n\tglobal.set __stack_pointer" 
 void* getsp() { void* p; asm volatile("global.get __stack_pointer\n\tlocal.set %0" : "=r"(p)); return p; }
 
 constexpr u32 operandStack = UINT32_MAX;
+constexpr u32 noPc = UINT32_MAX;
+struct Jump {
+  u32 pc;
+  int height;
+  uint8_t arity;
+};
 struct NumberOp {
   L right;
   u32 left, destination;
@@ -91,7 +98,8 @@ struct IFn {
   std::vector<u32> elseAt;              // by pc of if: the pc after its else (0: none)
   std::vector<NumberOp> numberOps;      // predecoded operands of the compact numeric instructions
   std::vector<WordLoad> wordLoads;      // predecoded addresses and conversions of WORD_LOAD
-  std::vector<u32> branchTables;       // each table's count followed by its label depths and default
+  std::vector<u32> branchTables;       // count, entries (label depths, jump indices, or PCs), then default
+  std::vector<Jump> jumps;             // destinations for functions with no local catch
   u32 slot = 0;                         // its table slot (line tables, fut_where)
   bool ready = false;
 };
@@ -117,6 +125,12 @@ inline int64_t sleb(const uint8_t* c, u32& pc) {
 void skipImm(const uint8_t* c, u32& pc, uint8_t op) {  // past op's immediates
   switch (op) {
     case BLOCK: case LOOP: case IF: pc++; break;
+    case BR_TABLE: {
+      u32 count = uleb(c, pc);
+      for (u32 i = 0; i < count; ++i) uleb(c, pc);
+      uleb(c, pc);  // default
+      break;
+    }
     case TRY_TABLE: {
       pc++;
       for (u32 n = uleb(c, pc); n--;) { uint8_t k = c[pc++]; if (k < 2) uleb(c, pc); uleb(c, pc); }
@@ -344,16 +358,43 @@ bool compactCanonicalNaN(IFn& f, uint8_t op, u32 at, u32& pc, u32& out) {
   return true;
 }
 
+bool hasCatch(const std::vector<uint8_t>& code, u32 pc) {
+  while (pc < code.size()) {
+    uint8_t op = code[pc++];
+    if (op == TRY_TABLE) return true;
+    skipImm(code.data(), pc, op);
+  }
+  return false;
+}
+
 void prepare(IFn& f) {  // the locals' count and the compact instructions, with their control targets
   uint8_t* c = f.code.data();
   u32 pc = 0;
   f.nlocals = A0 + NA;
   for (u32 runs = uleb(c, pc); runs--;) f.nlocals += uleb(c, pc), pc++;
   f.start = pc;
+  const bool direct = !hasCatch(f.code, pc);
+  if (direct) f.jumps.push_back({noPc, 0, 1});  // the function's own label returns its result
   u32 out = pc;
-  f.side.resize(f.code.size()), f.elseAt.resize(f.code.size());
-  struct Block { u32 at; int height; uint8_t arity; };
+  f.side.resize(f.code.size());
+  if (!direct) f.elseAt.resize(f.code.size());
+  struct Block {
+    u32 at;
+    int height;
+    uint8_t arity;
+    u32 jump = 0, ifAt = noPc;
+    bool loop = false;
+  };
   std::vector<Block> open;
+  std::vector<u32> gotos, gotoTables;
+  auto label = [&](u32 depth) -> u32 {
+    if (!direct) return depth;
+    if (depth > open.size()) bad("branch depth", depth);
+    return depth == open.size() ? 0 : open[open.size() - 1 - depth].jump;
+  };
+  auto keepsStack = [&](u32 target, int height) {
+    return target && f.jumps[target].height + f.jumps[target].arity == height;
+  };
   int height = 0;
   int64_t lastConst = 0;
   uint8_t prev = 0;
@@ -365,12 +406,18 @@ void prepare(IFn& f) {  // the locals' count and the compact instructions, with 
     if ((op == LOCAL_SET || op == LOCAL_TEE) && !framed && c[pc] == FP) framed = true, f.frame = prev == I32_SUB ? (u32)lastConst : 0;  // FP = SP - size
     if (op != I32_CONST) prev = op;
     if (op == BR_TABLE) {
-      f.side[out] = (u32)f.branchTables.size();
+      u32 table = (u32)f.branchTables.size();
+      f.side[out] = table;
       u32 count = uleb(c, pc);
       f.branchTables.push_back(count);
-      for (u32 i = 0; i < count; ++i) f.branchTables.push_back(uleb(c, pc));
-      f.branchTables.push_back(uleb(c, pc));  // default
-      c[out++] = op;
+      bool raw = direct;
+      for (u32 i = 0; i <= count; ++i) {  // last entry is the default
+        u32 target = label(uleb(c, pc));
+        f.branchTables.push_back(target);
+        raw = raw && keepsStack(target, height - 1);
+      }
+      if (raw) gotoTables.push_back(table);
+      c[out++] = raw ? GOTO_TABLE : direct ? DIRECT_BR_TABLE : BR_TABLE;
       height = open.empty() ? 0 : open.back().height;
       continue;
     }
@@ -391,6 +438,47 @@ void prepare(IFn& f) {  // the locals' count and the compact instructions, with 
       height = std::max(base, height + delta);
       f.noperands = std::max(f.noperands, size_t(height));
       continue;
+    }
+    if (direct) {
+      // Outside try_table, the destination and the stack shape at each
+      // label are fixed. Only the conditional transfers need bytecode.
+      if (op == BLOCK || op == LOOP || op == IF) {
+        if (op == IF) height = std::max(base, height - 1);
+        uint8_t arity = arityOf(c[at + 1]);
+        bool loop = op == LOOP;
+        open.push_back({out, height, arity, (u32)f.jumps.size(), op == IF ? out : noPc, loop});
+        f.jumps.push_back({loop ? out : noPc, height, loop ? (uint8_t)0 : arity});
+        if (op == IF) c[out++] = DIRECT_IF;
+        continue;
+      }
+      if (op == ELSE) {
+        Block& b = open.back();
+        f.side[out] = b.jump;
+        gotos.push_back(out);
+        c[out++] = GOTO;
+        f.side[b.ifAt] = out;
+        b.ifAt = noPc;
+        height = b.height;
+        continue;
+      }
+      if (op == ENDOP && !open.empty()) {
+        Block b = open.back();
+        open.pop_back();
+        if (!b.loop) f.jumps[b.jump].pc = out;
+        if (b.ifAt != noPc) f.side[b.ifAt] = out;
+        height = b.height + b.arity;
+        continue;
+      }
+      if (op == BR || op == BR_IF) {
+        u32 next = at + 1;
+        u32 target = label(uleb(c, next));
+        f.side[out] = target;
+        bool raw = keepsStack(target, height - (op == BR_IF));
+        if (raw) gotos.push_back(out);
+        c[out++] = op == BR ? (raw ? GOTO : DIRECT_BR) : (raw ? GOTO_IF : DIRECT_BR_IF);
+        height = op == BR ? base : std::max(base, height - 1);
+        continue;
+      }
     }
     u32 offset = out;
     u32 first = at + 1, last = pc;
@@ -429,6 +517,11 @@ void prepare(IFn& f) {  // the locals' count and the compact instructions, with 
       height = base;
     }
     f.noperands = std::max(f.noperands, size_t(height));
+  }
+  for (u32 at : gotos) f.side[at] = f.jumps[f.side[at]].pc;
+  for (u32 at : gotoTables) {
+    u32* table = f.branchTables.data() + at;
+    for (u32 i = 0; i <= table[0]; ++i) table[1 + i] = f.jumps[table[1 + i]].pc;
   }
   f.code.resize(out);
   f.ready = true;
@@ -537,6 +630,36 @@ int run(Frame& fr, u32 pc, int base) {
     uint8_t op = c[pc++];
     switch (op) {
       case UNREACHABLE: __builtin_trap();
+      case DIRECT_IF: {
+        if (!(I)POP()) pc = f.side[pc - 1];
+        break;
+      }
+      case GOTO: pc = f.side[pc - 1]; break;
+      case GOTO_IF: {
+        if ((I)POP()) pc = f.side[pc - 1];
+        break;
+      }
+      case GOTO_TABLE: {
+        I index = (I)POP();
+        const u32* table = f.branchTables.data() + f.side[pc - 1];
+        pc = table[1 + std::min(index, table[0])];
+        break;
+      }
+      case DIRECT_BR: case DIRECT_BR_IF: case DIRECT_BR_TABLE: {
+        if (op == DIRECT_BR_IF && !(I)POP()) break;
+        u32 target = f.side[pc - 1];
+        if (op == DIRECT_BR_TABLE) {
+          I index = (I)POP();
+          const u32* table = f.branchTables.data() + target;
+          target = table[1 + std::min(index, table[0])];
+        }
+        const Jump& jump = f.jumps[target];
+        if (jump.pc == noPc) return fr.ret = TOP, fr.s = s, -1;
+        if (jump.arity) stk[jump.height] = TOP;
+        s = jump.height + jump.arity;
+        pc = jump.pc;
+        break;
+      }
       case BLOCK: case LOOP: {
         u32 at = pc - 1;
         uint8_t bt = c[pc++];
