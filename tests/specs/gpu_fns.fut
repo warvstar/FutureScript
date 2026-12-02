@@ -1504,11 +1504,8 @@ test "uniform and varying: what a gang works out once, the same bits; uniform<T>
   expect bad("type U = \{n: uniform<u32>}\ngpu compute(64) fn f(c: ComputeIn, u: U) \{\n  if u.n > 3 \{ workgroupBarrier() }\n  for i in 0..u.n \{ workgroupBarrier() } }\nprint(1)") == ""
 }
 
-// Compiled gangs: a compute fn whose invocations don't meet (no barriers, subgroups' operations or workgroup memory)
-// is made, once a dispatch starts, into code over all 64 of a gang's lanes at once: each variable's words lane after
-// lane, each operation a loop over them (SIMD). Divergent ifs, loops and returns, calls of gpu fns, switches, vectors'
-// components and storage lists (their bytes or fut lists) give the bits one invocation at a time gives, and an
-// index out of range the same error; what it can't make (atomics, local lists, u64s, f16s, textures) runs as above.
+// Compiled compute: divergent control flow, calls, swizzles and storage reads and writes give the same bits
+// and bounds errors as executing one invocation at a time.
 type VecIo = {xs: storage<list<f32>>, ps: storage<list<vec4f>>, out: storage<list<f32>>, words: storage<list<u32>>, back: storage<list<vec4f>>}
 type VecPar = {scale: uniform<f32>, n: uniform<u32>}
 gpu fn bump(x: f32, k: u32): f32 {
@@ -1561,7 +1558,7 @@ gpu compute(16) fn vecFail(c: ComputeIn, io: VecIo) {
   var y = io.xs[i] > 0.5 ? io.xs[i * 3] : 0.0
   io.out[i] = y
 }
-test "compiled gangs: a compute fn made into code for 64 invocations at once, the bits one at a time gives" {
+test "compiled compute agrees with single invocations across lane and thread counts" {
   var n = 16 * 9 + 0
   var each = []
   for lanes in [1, 64, 5, 16, 63] {  // (63: on 4 threads)

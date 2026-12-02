@@ -561,6 +561,7 @@ Step 5, compiled GPU calls and dispatch
   The compiler handles 32-bit and 64-bit atomic operations when each invocation owns its storage element.
   The same buffer loop vectorizer handles eligible arithmetic. Native worker threads can each run a checked
   range of whole workgroups. Independent ranges support subgroup IDs, election and uniform broadcast.
+  The previous dispatch bytecode in `gpu_vec.h` has been removed.
   Cross-lane subgroup operations and barriers in these kernels use workgroup replay, which retains earlier
   reads and applies each write once. Packed workgroup lists, values and atomics are zeroed for each workgroup.
   Packed storage with data-dependent indexing and contended atomics can run in a compiled serial range.

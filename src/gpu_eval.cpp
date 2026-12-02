@@ -1964,8 +1964,6 @@ struct Gang {
   }
 };
 
-#include "gpu_vec.h"
-
 // ---- between fut's values and words ----
 V opt(V m, const char* k);
 template <class Write>
@@ -3519,8 +3517,6 @@ V n_gpuDispatch(V f, V o) {
     Run r{u};
     r.gs = &w.groups, r.threaded = threaded, r.cache = threaded ? &w.cache : nullptr;
     int last = (int)u.fns.size() - 1, aw = r.argWords(last);
-    std::optional<Vec> vec;  // the fn compiled for a gang (when its invocations don't meet)
-    if (!meets && shared.empty() && !getenv("FUT_NOVEC")) vec.emplace(u, r);
     uint64_t total = w1 * size;
     for (uint64_t g0 = w0 * size; g0 < total;) {
       uint64_t wg = g0 / size, end = std::min<uint64_t>(total, g0 + gang);
@@ -3541,7 +3537,6 @@ V n_gpuDispatch(V f, V o) {
         }
         if (subgroupIn >= 0) args[(size_t)subgroupIn * n + k] = l % subgroup, args[(size_t)(subgroupIn + 1) * n + k] = subgroup;
       }
-      if (vec && vec->ok && vec->run(args.data(), n)) { g0 = end; continue; }
       Gang g(u, r, n);
       if (meets) g.sub = (int)subgroup;
       g.call(last, args.data(), n == 64 ? ~Gang::M(0) : (Gang::M(1) << n) - 1, out.data());
