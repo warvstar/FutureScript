@@ -8,6 +8,7 @@
 #include <bit>
 #include <cmath>
 #include <map>
+#include <optional>
 #include <set>
 #include <tuple>
 
@@ -1051,6 +1052,29 @@ struct Passes {
     if (changed) resolve(), reach(), prune();
     return changed;
   }
+  struct AffineIndex {
+    int64_t stride, offset;
+  };
+  // The supported expressions increase with the counter and have no
+  // intermediate value larger than the final index for a nonnegative counter.
+  std::optional<AffineIndex> affineIndex(int v, int counter, int depth = 4) {
+    v = R(v);
+    if (v == counter) return AffineIndex{1, 0};
+    const Ins& i = f.ins[v];
+    if (depth == 0 || i.op != ir::FBIN || (i.sub != O_ADD && i.sub != O_MUL)) return {};
+    for (auto [arg, literal] : {std::pair{R(i.a), R(i.b)}, std::pair{R(i.b), R(i.a)}}) {
+      if (!isConst(literal) || (literal && f.ins[literal].ty != ir::NUM)) continue;
+      double d = literal ? std::bit_cast<double>((uint64_t)f.ins[literal].k) : 0.0;
+      if (!(d >= 0 && d <= INT32_MAX && d == std::trunc(d)) || (i.sub == O_MUL && d < 1)) continue;
+      auto index = affineIndex(arg, counter, depth - 1);
+      if (!index) continue;
+      int64_t k = (int64_t)d;
+      if (i.sub == O_ADD) index->offset += k;
+      else index->stride *= k, index->offset *= k;
+      if (index->stride <= INT32_MAX && index->offset <= INT32_MAX) return index;
+    }
+    return {};
+  }
   bool intIndices() {
     reach();
     types();
@@ -1266,10 +1290,80 @@ struct Passes {
             if (std::find(lens.begin(), lens.end(), lr) == lens.end()) lens.push_back(lr);
             inRange.push_back(u);
           }
-          if (!lens.empty()) {
+          // Nonnegative affine subscripts into buffers, such as pixels[i * 4 + 3].
+          // One check per buffer covers the largest subscript with each stride.
+          struct Limit { int len; int64_t stride, offset; };
+          std::map<std::pair<int, int64_t>, Limit> affineLimits;
+          std::set<int> affineIndices;
+          if (testOp == O_LT) {
+            for (int b : rpo) {
+              if (!L.in[b] || !dominates(hs0, b)) continue;
+              int u = f.blocks[b].code.back();
+              const Ins& check = f.ins[u];
+              if (check.op != ir::BRANCH || check.sub != ir::C_INBOUNDS || (check.flags & 1)) continue;
+              int index = R(check.a), len = R(check.b);
+              if (index == p || f.ins[len].op != ir::BUFLEN || !invariant(L, len, none)) continue;
+              auto affine = affineIndex(index, p);
+              if (!affine) continue;
+              auto [it, fresh] = affineLimits.try_emplace({len, affine->stride}, Limit{len, affine->stride, affine->offset});
+              if (!fresh) it->second.offset = std::max(it->second.offset, affine->offset);
+              affineIndices.insert(index);
+              inRange.push_back(u);
+            }
+          }
+          if (!lens.empty() || !affineLimits.empty()) {
             if (!(whole(init) && num(init) >= 0))
               guard({.op = ir::BRANCH, .sub = ir::C_ICMP, .k = O_GE, .a = r0, .b = f.add({.op = ir::CONST, .ty = ir::ANY, .k = 0})});
             for (int lr : lens) guard({.op = ir::BRANCH, .sub = ir::C_ICMP, .k = testOp == O_LT ? O_LE : O_LT, .a = mr, .b = lr});
+          }
+          if (!affineLimits.empty()) {
+            auto rawConst = [&](int64_t k) { return f.add({.op = ir::CONST, .ty = ir::ANY, .flags = 2, .k = k}); };
+            // A buffer has at most 2^31 elements. Capping the exclusive
+            // limit here also keeps the entry guard's integer product in range.
+            guard({.op = ir::BRANCH, .sub = ir::C_INBOUNDS, .flags = 1, .a = mr, .b = rawConst((1ll << 31) + 1)});
+            int checkBlock = f.newBlock(true, true);
+            f.blocks[checkBlock].cold = f.blocks[checkBlock].generic = false;
+            f.cur = checkBlock, f.line = f.ins[p].line;
+            int one = rawConst(1);
+            int final = f.add({.op = ir::IADD, .flags = 1, .a = mr, .b = one});
+            std::vector<std::pair<int, int>> checks;
+            for (auto [key, range] : affineLimits) {
+              int idx = final;
+              if (range.stride != 1) idx = f.add({.op = ir::IBIN, .sub = O_MUL, .a = idx, .b = rawConst(range.stride)});
+              if (range.offset) idx = f.add({.op = ir::IADD, .a = idx, .b = rawConst(range.offset)});
+              int len = range.len;
+              if (!rawLen.count(len)) {
+                Ins l = f.ins[len];
+                l.sub |= 4, l.ty = ir::ANY;
+                rawLen[len] = put(l, l.block, len);
+              }
+              checks.emplace_back(idx, rawLen[len]);
+            }
+            f.add({.op = ir::JMP}), between(checkBlock);
+            for (auto [idx, len] : checks)
+              guard({.op = ir::BRANCH, .sub = ir::C_ICMP, .k = O_LT, .a = idx, .b = len});
+
+            std::map<int, int> rawIndices{{p, rp}};
+            auto lowerIndex = [&](auto&& self, int index) -> int {
+              auto [it, fresh] = rawIndices.try_emplace(index, -1);
+              if (!fresh) return it->second;
+              const Ins& i = f.ins[index];
+              int arg = R(i.a), literal = R(i.b), b = i.block;
+              uint8_t op = i.sub;
+              if (!isConst(literal)) std::swap(arg, literal);
+              int rawIndex = self(self, arg);
+              int k = put({.op = ir::CONST, .ty = ir::ANY, .flags = 2, .k = (int64_t)num(literal)}, b, index);
+              return it->second = put({.op = op == O_ADD ? ir::IADD : ir::IBIN, .sub = op, .a = rawIndex, .b = k}, b, k);
+            };
+            for (int index : affineIndices) lowerIndex(lowerIndex, index);
+            for (int b : rpo) {
+              if (!L.in[b] || !dominates(hs0, b)) continue;
+              for (int u : f.blocks[b].code) {
+                Ins& i = f.ins[u];
+                if (f.fwd[u] >= 0 || (i.op != ir::ELEM && i.op != ir::SETELEM) || (i.flags & 1) || i.sub <= 1) continue;
+                if (auto it = rawIndices.find(R(i.b)); it != rawIndices.end()) i.b = it->second, i.flags |= 1;
+              }
+            }
           }
         }
         if (drop) drops.push_back({p, rp, L.H, rawAdd});

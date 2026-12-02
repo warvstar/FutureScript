@@ -439,3 +439,32 @@ test "hot word loads preserve ordering and overlapping copies" {
   expect err(fn() { wordAfter(source, -2) }).has("index -1 out of range")
   expect err(fn() { wordAfter(source, 3) }).has("index 4 out of range")
 }
+
+fn readInterleaved(source: u32s, target: u32s, start: num, end: num) {
+  for i in start..end {
+    var index = 4 * i
+    var first: u32 = source[index]
+    var last: u32 = source[index + 3]
+    target[i] = first ^ last
+  }
+}
+
+test "hot affine buffer loops preserve bounds errors and overlapping writes" {
+  var source = u32s(36)
+  for i in 0..source.len() { source[i] = i }
+  var target = u32s(9)
+  for i in 0..200 { readInterleaved(source, target, 1, 9) }
+  expect target[0] == 0 && target[1] == 3 && target[8] == 3
+
+  target.fill(0xffffffff)
+  var short = source.as(u32s, 0, 25)
+  expect err(fn() { readInterleaved(short, target, 0, 9) }).has("index 27 out of range")
+  expect target[5] == 3 && target[6] == 0xffffffff
+  expect err(fn() { readInterleaved(source, target, -1, 9) }).has("index -4 out of range")
+  readInterleaved(source, target, 9, 9)
+  expect target[8] == 0xffffffff
+
+  var overlap = source.as(u32s, 16, 8)
+  readInterleaved(source, overlap, 0, overlap.len())
+  expect overlap[0] == 3 && overlap[1] == 4
+}
