@@ -558,8 +558,9 @@ Step 5, compiled GPU calls and dispatch
   and ordinary Fut values, including workgroup storage supplied to direct calls.
   Direct calls with storage effects read uniforms and textures where they are used, including aliases of earlier writes.
   Fragment shaders can use the same storage path in direct calls and in CPU draws
-  with integer or normalized color targets. Quad previews, out-of-triangle lanes and discarded helper lanes
-  suppress storage writes.
+  with integer or normalized color targets. Floating-point attachments can also use it when the fragment's
+  results can be compiled as raw words. Quad previews, out-of-triangle lanes and discarded helper lanes suppress
+  storage writes.
 - 1D dispatches with disjoint, word-aligned storage buffers can compile to a range loop. For parallel ranges,
   writable storage uses the invocation's global x index. Read-only storage can also use a constant index or a remainder
   with a constant divisor. A leading length guard can shorten the range
@@ -583,7 +584,8 @@ Step 5, compiled GPU calls and dispatch
   can also be indexed and updated within those phases.
   Ordered kernels without helper calls or textures can also use ordinary integer lists. A mistyped element
   reports its original argument error in the same order as a bounds error, before the current store commits.
-  The compiler can inline helpers that read storage without writing to it.
+  The compiler can inline helpers that read storage without writing to it. A helper whose body returns one
+  expression can report a dynamic bounds failure in source order across the batch.
   A direct integer texture load can participate when its image shares backing bytes with a storage buffer.
   Texture bounds errors occur while reading the batch, before that assignment commits its writes.
   The previous dispatch bytecode in `gpu_vec.h` has been removed.
@@ -603,7 +605,7 @@ Step 5, compiled GPU calls and dispatch
   constructors in ordered stores keep raw f32 components through selection and swizzles, preserving signaling
   NaNs, signed zero and layout padding. Scalar locals keep raw words when every assignment preserves them,
   including across divergent branches.
-- Draws that combine storage writes with floating-point attachments, more general overlapping writes, other storage layouts,
+- Draws whose floating-point results cannot be kept as raw words, more general overlapping writes, other storage layouts,
   dispatch bitcasts after arbitrary floating-point expressions and functions beyond the compiler's size limit still use the existing evaluators.
   More complex texture reads from levels backed by a writable buffer still use the evaluator.
   Removing `Run` and `Gang` still requires preserving lane order for general overlapping effects and retaining

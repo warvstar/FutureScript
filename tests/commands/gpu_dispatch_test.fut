@@ -10,7 +10,7 @@ test "GPU dispatch preserves lane order in compiled batches" {
     if line.has("ordered batch stopped at a bounds error") { faults += 1 }
     if line.has("ordered batch stopped at an invalid storage element") { invalidElements += 1 }
   }
-  expect r.code == 0 && batches == 19 && faults == 5 && invalidElements == 1
+  expect r.code == 0 && batches == 19 && faults == 6 && invalidElements == 1
 }
 
 test "GPU map uses compiled batches before a NaN or bounds error" {
@@ -20,4 +20,9 @@ test "GPU map uses compiled batches before a NaN or bounds error" {
     if line.has("ran compiled map batches") { ranges += 1 }
   }
   expect r.code == 0 && ranges >= 3
+}
+
+test "CPU draw compiles float attachments with exact bits and storage effects" {
+  var r = c.fut(["-v"], c.ROOT + "/tests/gpu_draw_bits.fut")
+  expect r.code == 0 && r.err.has("drew with compiled paintBits")
 }

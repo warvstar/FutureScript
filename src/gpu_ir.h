@@ -326,9 +326,15 @@ const char* tyName(const Unit& u, int t);
 int byteSize(const Unit& u, int t);  // its size in a buffer, as WGSL lays it out (gpu_eval.cpp)
 uint64_t cpuScalarConstant(const Unit& u, int node);  // the evaluator's literal and abstract-float rules
 uint64_t cpuTableConstant(const Table& table, size_t index);
+struct CpuEntries {
+  void* call = nullptr;
+  void* range = nullptr;
+  void* serial = nullptr;
+  void* ordered = nullptr;
+  bool effects = false;
+  bool rawResult = false;  // f32 result leaves are their original 32-bit words
+};
 }  // namespace gpu
 
 // The unit of a gpu fn (by its qualified symbol) the program has, or null (wgsl.cpp).
-std::shared_ptr<const gpu::Unit> gpuUnitOf(int sym, void** cpuCode = nullptr, void** dispatchCode = nullptr,
-                                          void** serialDispatchCode = nullptr, bool* cpuEffects = nullptr,
-                                          void** orderedDispatchCode = nullptr);
+std::shared_ptr<const gpu::Unit> gpuUnitOf(int sym, gpu::CpuEntries* cpu = nullptr);

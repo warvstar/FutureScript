@@ -1,0 +1,28 @@
+// Inspect float attachment bytes and storage effects outside a test transaction.
+type Clip = {position: vec4f}
+type Hits = {values: storage<list<u32>>}
+
+gpu vertex fn cover(v: VertexIn): Clip {
+  var corners = [vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3)]
+  return {position: vec4f(corners[v.index], 0, 1)}
+}
+gpu fragment fn paintBits(f: FragmentIn, hits: Hits): vec4f {
+  var index = u32(f.coord.x) + 4 * u32(f.coord.y)
+  hits.values[index] += 1
+  if f.coord.x > 2.0 { discard }
+  return vec4f(f32FromBits(0xffa12345), f32FromBits(0x80000000), 0.75, 1)
+}
+
+var counts = u32s(16)
+var pic = gpuDraw({vertex: cover, fragment: paintBits, count: 3, width: 4, height: 4,
+                   targets: ["rgba32float"], groups: {Hits: {values: counts}}, lanes: 4})
+var bits = pic.colors[0].levels[0].as(u32s)
+print([bits[0], bits[1], bits[2], bits[3], bits[8], bits[11]])  // expect: [4288750405, 2147483648, 1061158912, 1065353216, 0, 1065353216]
+print(counts)  // expect: u32s[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+
+var first = {coord: vec4f(0.5, 0.5, 0, 1), front: true}
+var last = {coord: vec4f(2.5, 0.5, 0, 1), front: true}
+var hits = {values: u32s(16)}
+var direct = paintBits(first, hits)
+var quad = gpuQuad(paintBits, [[first, hits], [last, hits], [first, hits], [last, hits]])
+print([f32Bits(direct.y), direct.z, f32Bits(quad[0].y), quad[1] == nil, hits.values[0], hits.values[2]])  // expect: [2147483648, 0.75, 2147483648, true, 3, 2]

@@ -258,6 +258,17 @@ try {
 } catch e { print(e.has("index 9 of a storage list of 4")) }  // expect: true
 print(words)  // expect: u32s[11, 12, 13, 14, 5]
 
+gpu fn gatherAt(io: Words, i: u32): u32 { return io.a[i] }
+gpu compute(4) fn helperFault(id: ComputeIn, io: Words) {
+  io.a[id.x] += 10
+  io.b[id.x] = gatherAt(io, id.x == 2 ? 9 : id.x) + io.b[id.x == 0 ? 8 : id.x]
+}
+words = u32s([1, 2, 3, 4, 5])
+try {
+  gpuDispatch(helperFault, {workgroups: 1, groups: {Words: {a: words.as(u32s, 0, 4), b: words.as(u32s, 4, 4)}}, lanes: 4})
+} catch e { print(e.has("index 9 of a storage list of 4") && e.has("in gpu fn gatherAt")) }  // expect: true
+print(words)  // expect: u32s[11, 12, 13, 14, 5]
+
 gpu compute(4) fn scatterFault(id: ComputeIn, io: Words) {
   io.b[id.x == 2 ? 9 : id.x] = io.a[id.x] + 10
   io.a[id.x] = io.b[id.x] * 2

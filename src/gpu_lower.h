@@ -35,6 +35,7 @@ struct CpuLowering {
   };
   std::vector<Buffer> buffers;
   bool readsResources = false, serialDispatch = false, coordinated = false, dispatching = false, fragmentEffects = false;
+  bool rawResult = false;
   int invocation = -1, orderedGlobalX = -1, subgroupLane = -1, clippedLength = -1;
   int meetingContext = -1, workgroupLane = -1;
   int resourceUnit = -1;
@@ -322,6 +323,18 @@ struct CpuLowering {
     recordOrderedFault(place, value, length);
     ir.label(std::array<int, 1>{good});
   }
+  bool orderedMayDeferFault() const {
+    if (orderedScratch < 0 || orderedTexture) return false;
+    if (orderedCommitting) return true;
+    // A helper that returns one expression has the same expression order in
+    // the compiled phase and in the evaluator. Loops and early returns need
+    // separate phases to rank failures across lanes.
+    for (size_t i = 1; i < frames.size(); ++i) {
+      const Node& body = unit.nodes[frames[i].fn->body];
+      if (body.nk != 1 || unit.nodes[unit.kid(body, 0)].op != RETURN) return false;
+    }
+    return true;
+  }
   int storageIndex(Buffer& buffer, int place, bool writes) {
     int subscript = unit.kid(unit.nodes[place], 1);
     int v = scalarExpression(subscript);
@@ -335,7 +348,7 @@ struct CpuLowering {
       checkDispatchIndex(place, v, buffer.length);
       return v;
     }
-    if (orderedScratch >= 0 && !orderedTexture && frames.size() == 1) {
+    if (orderedMayDeferFault()) {
       checkOrderedIndex(place, v, buffer.length);
       return v;
     }
@@ -702,7 +715,7 @@ struct CpuLowering {
   }
   // Stage f32 leaves as words. Widening them for an ordinary value operation
   // would change signaling NaNs before a byte-backed aggregate store.
-  Value orderedPackedValue(int index) {
+  Value packedFloatValue(int index) {
     const Node& n = unit.nodes[index];
     bool hasFloat = false;
     if (!cpuLeaves(unit, n.ty, [&](int type) { hasFloat |= type == F32; return true; })) return unsupportedValue();
@@ -714,13 +727,13 @@ struct CpuLowering {
     if (!supported || --remaining < 0) return unsupportedValue();
     int count = width(n.ty);
     if (!supported) return {0};
-    auto child = [&](int i) { return orderedPackedValue(unit.kid(n, i)); };
+    auto child = [&](int i) { return packedFloatValue(unit.kid(n, i)); };
     if (n.op == SELECT) {
       int other = test(scalarExpression(unit.kid(n, 0)));
       return select(other, count, [&] { return child(1); }, [&] { return child(2); });
     }
     StoragePlace place = storagePlace(index);
-    if (place.buffer && !place.buffer->binding.uniform && !place.buffer->binding.layout.hasAtomic) {
+    if (orderedScratch >= 0 && place.buffer && !place.buffer->binding.uniform && !place.buffer->binding.layout.hasAtomic) {
       const Buffer& buffer = *place.buffer;
       int first = storageLeaf(place), element = storageElement(place, false);
       const auto& leaves = buffer.binding.layout.leaves;
@@ -758,7 +771,7 @@ struct CpuLowering {
   int indexOf(int width, int v, int place) {
     int length = integer(width);
     if (serialDispatch) checkDispatchIndex(place, v, length);
-    else if (orderedScratch >= 0 && !orderedTexture && frames.size() == 1) {
+    else if (orderedMayDeferFault()) {
       const Node& base = unit.nodes[unit.kid(unit.nodes[place], 0)];
       if (base.ty == TABLE || (isArray(base.ty) && base.op != LOCAL)) return unsupported();
       checkOrderedIndex(place, v, length);
@@ -1168,7 +1181,10 @@ struct CpuLowering {
         return;
       }
       case RETURN: {
-        if (n.nk) write(frames.back().result, expression(child(0)));
+        if (n.nk) {
+          Value value = rawResult && frames.size() == 1 ? packedFloatValue(child(0)) : expression(child(0));
+          if (supported) write(frames.back().result, value);
+        }
         if (live()) frames.back().returns.push_back(ir.jumpFwd());
         return;
       }
@@ -1257,11 +1273,12 @@ struct CpuLowering {
     return read(result, count);
   }
 
-  bool build(bool effects = false) {
+  bool build(bool effects = false, bool raw = false) {
     if (unit.fns.empty()) return false;
     const Fn& root = unit.fns.back();
     if (effects && root.stage == GPU_VERTEX) return false;
     fragmentEffects = effects && root.stage == GPU_FRAGMENT;
+    rawResult = raw && fragmentEffects;
     bool writes = false;
     int resultLeaves = 0;
     if (!cpuLeaves(unit, root.result, [&](int) { return ++resultLeaves <= MAX_CPU_LEAVES; })) return false;
@@ -1449,7 +1466,7 @@ struct CpuLowering {
         const auto& leaves = place.buffer->binding.layout.leaves;
         if (leaf + types.size() > leaves.size()) return unsupported();
         lanes(active, [&] {
-          Value value = orderedPackedValue(rhs);
+          Value value = packedFloatValue(rhs);
           if (!supported) return;
           if (value.size() != types.size()) { unsupported(); return; }
           for (size_t i = 0; i < value.size(); ++i) saveOrdered((int)i, value[i]);

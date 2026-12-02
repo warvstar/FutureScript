@@ -2931,22 +2931,16 @@ static std::unordered_map<int, GpuInfo> gpuInfos;
 static void forget();  // what was made of the translations (below)
 void gpuInfoSet(int sym, GpuInfo i) {
   std::lock_guard g(gpuMu);
-  if (void* code = gpuInfos[sym].cpuCode) jitRetire((CodeUnit*)code);
-  if (void* code = gpuInfos[sym].dispatchCode) jitRetire((CodeUnit*)code);
-  if (void* code = gpuInfos[sym].serialDispatchCode) jitRetire((CodeUnit*)code);
-  if (void* code = gpuInfos[sym].orderedDispatchCode) jitRetire((CodeUnit*)code);
+  const auto& old = gpuInfos[sym].cpu;
+  for (void* code : {old.call, old.range, old.serial, old.ordered})
+    if (code) jitRetire((CodeUnit*)code);
   gpuInfos[sym] = std::move(i);
   forget();
 }
-std::shared_ptr<const gpu::Unit> gpuUnitOf(int sym, void** cpuCode, void** dispatchCode, void** serialDispatchCode,
-                                          bool* cpuEffects, void** orderedDispatchCode) {
+std::shared_ptr<const gpu::Unit> gpuUnitOf(int sym, gpu::CpuEntries* cpu) {
   std::lock_guard g(gpuMu);
   auto it = gpuInfos.find(sym);
-  if (cpuCode) *cpuCode = it == gpuInfos.end() ? nullptr : it->second.cpuCode;
-  if (dispatchCode) *dispatchCode = it == gpuInfos.end() ? nullptr : it->second.dispatchCode;
-  if (serialDispatchCode) *serialDispatchCode = it == gpuInfos.end() ? nullptr : it->second.serialDispatchCode;
-  if (cpuEffects) *cpuEffects = it != gpuInfos.end() && it->second.cpuEffects;
-  if (orderedDispatchCode) *orderedDispatchCode = it == gpuInfos.end() ? nullptr : it->second.orderedDispatchCode;
+  if (cpu) *cpu = it == gpuInfos.end() ? gpu::CpuEntries{} : it->second.cpu;
   return it == gpuInfos.end() ? nullptr : it->second.unit;
 }
 static void unitState(StateIO& io, std::shared_ptr<const gpu::Unit>& p) {
@@ -2994,11 +2988,15 @@ void gpuState(StateIO& io) {
     io.each(i.consts, [&](std::string& x) { io.str(x); }), io.each(i.lines, [&](std::string& x) { io.str(x); });
     io.each(i.where, [&](auto& w) { io.str(w.first), io.each(w.second, [&](std::string& x) { io.str(x); }); });
     unitState(io, i.unit), unitState(io, i.emitted);
-    io.bits(i.cpuCode), io.raw(i.cpuEffects), io.bits(i.dispatchCode), io.bits(i.serialDispatchCode), io.bits(i.orderedDispatchCode);
-    if (io.loading && i.cpuCode) i.cpuCode = (void*)codeIn((uintptr_t)i.cpuCode);
-    if (io.loading && i.dispatchCode) i.dispatchCode = (void*)codeIn((uintptr_t)i.dispatchCode);
-    if (io.loading && i.serialDispatchCode) i.serialDispatchCode = (void*)codeIn((uintptr_t)i.serialDispatchCode);
-    if (io.loading && i.orderedDispatchCode) i.orderedDispatchCode = (void*)codeIn((uintptr_t)i.orderedDispatchCode);
+    auto code = [&](void*& entry) {
+      io.bits(entry);
+      if (io.loading && entry) entry = (void*)codeIn((uintptr_t)entry);
+    };
+    code(i.cpu.call);
+    uint8_t flags = i.cpu.effects | (i.cpu.rawResult << 1);
+    io.raw(flags);
+    if (io.loading) i.cpu.effects = flags & 1, i.cpu.rawResult = flags & 2;
+    code(i.cpu.range), code(i.cpu.serial), code(i.cpu.ordered);
     io.each(i.notes, [&](GpuInfo::Note& n) {
       io.str(n.file), io.raw(n.at), io.raw(n.line), io.str(n.code), io.str(n.message), io.raw(n.severity);
       io.str(n.siteFile), io.str(n.through), io.raw(n.siteAt), io.raw(n.siteLine);
