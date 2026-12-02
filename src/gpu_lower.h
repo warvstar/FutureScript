@@ -21,7 +21,7 @@ struct CpuLowering {
   };
   std::vector<CallFrame> frames;
   std::vector<Loop> loops;
-  struct Buffer { CpuBufferBinding binding; int base, length; };
+  struct Buffer { CpuDispatchBinding binding; int base, length; };
   std::vector<Buffer> buffers;
   int invocation = -1;
 
@@ -356,6 +356,8 @@ struct CpuLowering {
         return out;
       }
       case FIELD: {
+        if (const Buffer* resource = storage(unit.nodes[index]); resource && resource->binding.uniform)
+          return {resource->base};
         if (!isStruct(type(0))) return unsupportedValue();
         Value v = child(0);
         return part(v, field(type(0), n.a), count);
@@ -365,7 +367,9 @@ struct CpuLowering {
         if (t == TABLE) return tableIndex(index);
         if (const Buffer* resource = storage(unit.nodes[unit.kid(n, 0)])) {
           if (!invocationIndex(unit.kid(n, 1))) return unsupportedValue();
-          return {ir.add({.op = ir::ELEM, .ty = ir::NUM, .sub = 'f', .flags = 1, .a = resource->base, .b = invocation})};
+          uint8_t et = resource->binding.bufferType();
+          int v = ir.add({.op = ir::ELEM, .ty = ir::NUM, .sub = et, .flags = 1, .a = resource->base, .b = invocation});
+          return {et == 'f' ? v : unary(ir::INTOF, v)};
         }
         if (!count || (!isVec(t) && !isMat(t) && !isArray(t))) return unsupportedValue();
         Value v = child(0);
@@ -441,7 +445,8 @@ struct CpuLowering {
     if (n.op == INDEX)
       if (const Buffer* resource = storage(unit.nodes[base])) {
         if (!invocationIndex(unit.kid(n, 1))) { unsupported(); return; }
-        ir.add({.op = ir::SETELEM, .sub = 'f', .flags = 1, .a = resource->base, .b = invocation, .args = {value.front()}});
+        ir.add({.op = ir::SETELEM, .sub = (uint8_t)resource->binding.bufferType(), .flags = 1,
+                .a = resource->base, .b = invocation, .args = {value.front()}});
         return;
       }
     if ((n.op == FIELD && !isStruct(type)) ||
@@ -649,14 +654,20 @@ struct CpuLowering {
 
   bool buildDispatch() {
     const Fn& root = unit.fns.back();
-    std::vector<CpuBufferBinding> bindings;
-    if (root.stage != GPU_COMPUTE || !cpuBufferBindings(unit, bindings)) return false;
+    std::vector<CpuDispatchBinding> bindings;
+    if (root.stage != GPU_COMPUTE || !cpuDispatchBindings(unit, bindings)) return false;
     ir.line = root.line;
     int resources = ir.param(0), count = ir.param(1);
     for (size_t i = 0; i < bindings.size(); ++i) {
       int obj = ir.add({.op = ir::ELEM, .flags = 1, .a = resources, .b = integer((int64_t)i)});
-      int length = ir.add({.op = ir::BUFLEN, .sub = 4, .a = obj});
-      buffers.push_back({bindings[i], ir.add({.op = ir::BUFBASE, .a = obj}), length});
+      int value = obj, length = -1;
+      if (!bindings[i].uniform) {
+        length = ir.add({.op = ir::BUFLEN, .sub = 4, .a = obj});
+        value = ir.add({.op = ir::BUFBASE, .a = obj});
+      } else if (bindings[i].element == F32) {
+        value = asFloat(ir.add({.op = ir::NUMOF, .flags = 1, .a = obj}));
+      }
+      buffers.push_back({bindings[i], value, length});
     }
     // A leading bounds guard can exclude a padded workgroup tail.
     const Node& body = unit.nodes[root.body];
@@ -680,7 +691,7 @@ struct CpuLowering {
       }
     }
     std::vector<int> reject;
-    for (const Buffer& b : buffers) reject.push_back(compare(O_LE, count, b.length, U32));
+    for (const Buffer& b : buffers) if (b.length >= 0) reject.push_back(compare(O_LE, count, b.length, U32));
     int counter = allocate(1), zero = integer(0);
     ir.write(counter, zero);
     reject.push_back(ir.branch({.sub = ir::C_ENTRY}));

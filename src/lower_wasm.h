@@ -827,12 +827,13 @@ struct LowerWasm : Passes {
           if (i.flags & 1) push(i.b, I64), op(I32_WRAP);
           else push(i.b, F64), op(I32_TRUNC_F64_U);
         };
-        if (i.sub > 1) {  // a buffer's number (Buf::et); a store, of a number to f64s or f32s (gen_ir.h)
+        if (i.sub > 1) {  // a buffer element (Buf::et)
           int sh = i.sub == 'd' ? 3 : i.sub == 'b' ? 0 : 2;
           push(i.a, I32), at();
           if (sh) i32c(sh), op(I32_SHL);
           op(I32_ADD);
           if (i.op == ir::SETELEM) {
+            if (i.sub == 'i' || i.sub == 'u') return push(i.args[0], I64), op(I32_WRAP), mem(I32_STORE, sh, 0);
             push(i.args[0], F64);
             if (i.sub == 'f') op(F32_DEMOTE_F64);
             return mem(i.sub == 'd' ? F64_STORE : F32_STORE, sh, 0);

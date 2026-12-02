@@ -569,17 +569,31 @@ struct Gen : CState {
     } else {
       double sym, op, idx;
       if (!kOf(a[2], sym) || !kOf(a[3], op) || !vecCan(a[1], n)) return false;
-      int k;
-      if (what == VH_SET) { int at[4]; if (swizzleAt((int)sym, at) != 1) return false; k = at[0]; }
-      else { if (!kOf(a[2], idx) || idx != std::trunc(idx) || idx < 0 || idx >= n) return false; k = (int)idx; }
+      int dest[4], count = 1;
+      if (what == VH_SET) {
+        count = swizzleAt((int)sym, dest);
+        unsigned seen = 0;
+        for (int j = 0; j < count; ++j) {
+          unsigned bit = 1u << dest[j];
+          if (seen & bit) return false;
+          seen |= bit;
+        }
+      } else {
+        if (!kOf(a[2], idx) || idx != std::trunc(idx) || idx < 0 || idx >= n) return false;
+        dest[0] = (int)idx;
+      }
+      bool scalar = count == 1 || (op >= 0 && numVal(a[4]));
+      if (!scalar && !vecCan(a[4], count)) return false;
       cs = vecComps(a[1], n);
-      int e = numArg(a[4]);
-      cs[k] = op < 0 ? f32Round(e) : vecComp((int)op, cs[k], e);
+      std::vector<int> rhs = scalar ? std::vector<int>(count, numArg(a[4])) : vecComps(a[4], count);
+      for (int j = 0; j < count; ++j) {
+        int k = dest[j];
+        cs[k] = op < 0 ? f32Round(rhs[j]) : vecComp((int)op, cs[k], rhs[j]);
+      }
     }
     return wr(0, vecMake(cs)), F->depth = base, afterCall(), true;  // (afterCall's tick: as pass 2's call has)
   }
-  // v.length(), v.dot(w), v.distance(w), v.normalize(), v.cross(w) (vecHint VH_METHOD): rt.cpp's, in doubles as there
-  // (sums from 0, in order; normalize divides each by the length and rounds; cross rounds each)
+  // Vector methods use the same f32 operation order as the runtime.
   bool vecMethodCall(int base, int sym) {
     int n = vecHint & 15, m = -1;
     if (vecHint >> 4 != VH_METHOD || !(pass == 1 && speculate)) return false;

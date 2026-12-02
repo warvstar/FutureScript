@@ -177,8 +177,8 @@ template <class R, class... A> struct FnRef<R(A...)> {
 };
 using Why = FnRef<std::string()>;  // what a value is, for an error: made only if there is one
 struct Run;
-void wordsOf(const Unit& u, Run& r, V v, int t, W* out, Why what);
-V valueOf(const Unit& u, Run& r, int t, const W* w);
+void wordsOf(const Unit& u, V v, int t, W* out, Why what);
+V valueOf(const Unit& u, int t, const W* w);
 
 // ---- scratch: a thread's words for values in flight. A stack: each Tmp takes words from its top and gives them back in
 // the reverse order (as locals go out of scope), in blocks that never move, so the runners below never malloc once a
@@ -421,7 +421,7 @@ struct Run {
           return readGroup(out, words(n.ty), [&] {
             V v = resource(n);
             if (uint8_t* p = whole(n, v)) return bytes(n.ty, p, out, true);
-            wordsOf(u, *this, v, n.ty, out, [&] { return what(n); });
+            wordsOf(u, v, n.ty, out, [&] { return what(n); });
           });
         Tmp s(words(b.ty));
         eval(kid(n, 0), s.data());
@@ -610,7 +610,7 @@ struct Run {
       }
       return old;
     }
-    return valueOf(u, *this, t, w);
+    return valueOf(u, t, w);
   }
   // x (a part of a storage resource) = w: what holds it read, changed and set, down to the resource
   void store(int x, const W* w) {
@@ -689,7 +689,7 @@ struct Run {
       return readGroup(out, words(n.ty), [&] {
         Elem e = storageAt(n);
         if (e.p) return bytes(n.ty, e.p, out, true);
-        wordsOf(u, *this, e.l->v()[e.i], n.ty, out, [&] { return what(b) + "[i]"; });
+        wordsOf(u, e.l->v()[e.i], n.ty, out, [&] { return what(b) + "[i]"; });
       });
     if (isArray(b.ty)) {  // a local list's element, read where it is
       W* e = element(n);
@@ -1947,81 +1947,98 @@ struct Gang {
 #include "gpu_vec.h"
 
 // ---- between fut's values and words ----
-void wordsOf(const Unit& u, Run& r, V v, int t, W* out, Why what) {
+template <class Write>
+static void readLeaves(const Unit& u, V v, int t, Why what, Write& write) {
   if (isAtomic(t)) t = atomicOf(t);  // (its number)
   auto bad = [&](const char* want) { ERR("@argument %s is %s, got %s", what().c_str(), want, typeName(v)); };
   if (isWide(t)) {  // a u64 or i64 (either kind's, in range), or a number whole and in range
     V w = toWide(v, t == I64);
     if (!w && t == U64) bad("a u64 (a whole number from 0 to 2^64 - 1)");
     if (!w) bad("an i64 (a whole number from -2^63 to 2^63 - 1)");
-    return put64(out, as<Wide>(w)->v);
+    return write(t, as<Wide>(w)->v);
   }
   if (t == F32 || t == F16 || isInt(t)) {
     if (!isNum(v)) bad(t == F32 || t == F16 ? "a number" : t == U32 ? "a u32" : "an i32");
     double d = num(v);
     if (t == U32 && !(d >= 0 && d <= 4294967295.0 && d == std::floor(d))) bad("a u32 (a whole number from 0 to 4294967295)");
     if (t == I32 && !(d >= -2147483648.0 && d <= 2147483647.0 && d == std::floor(d))) bad("an i32 (a whole number from -2147483648 to 2147483647)");
-    *out = t == F32 ? B((float)d) : t == F16 ? roundHalf(B((float)d)) : (W)(int64_t)d;
-    return;
+    return write(t, t == F32 ? B((float)d) : t == F16 ? roundHalf(B((float)d)) : (W)(int64_t)d);
   }
   if (t == BOOL) {
     if (v != TRUE_ && v != FALSE_) bad("a bool");
-    *out = v == TRUE_;
-    return;
+    return write(t, v == TRUE_);
   }
   if (isVec(t)) {
     int k = size(t);
     if (!isVecOf(v, k)) bad(tyName(u, t));
-    memcpy(out, as<::Vec>(v)->c, 4 * k);
-    if (isHalf(t)) for (int i = 0; i < k; i++) out[i] = roundHalf(out[i]);
+    const ::Vec* vec = as<::Vec>(v);
+    int elem = elemOf(t);
+    for (int i = 0; i < k; ++i) {
+      W bits = B(vec->c[i]);
+      write(elem, elem == F16 ? roundHalf(bits) : bits);
+    }
     return;
   }
   if (isMat(t)) {
     int k = size(t);
     float columns[16];
     if (!matColumns(v, k, columns)) bad(tyName(u, t));
-    memcpy(out, columns, sizeof(float) * k * k);
+    for (int i = 0; i < k * k; ++i) write(F32, B(columns[i]));
     return;
   }
   const Struct& st = u.structs[t - STRUCT];
-  int o = 0;
   for (auto& [name, ft] : st.fields) {
     V f;
     bool method = false;
     if (!fieldOf(v, intern(name), &f, &method) || method) ERR("@argument %s is a %s, which has a field %s: got %s", what().c_str(), st.name.c_str(), name.c_str(), toStr(v, true).c_str());
-    wordsOf(u, r, f, ft, out + o, [&] { return what() + "." + name; });
-    o += r.words(ft);
+    readLeaves(u, f, ft, [&] { return what() + "." + name; }, write);
   }
 }
-V valueOf(const Unit& u, Run& r, int t, const W* w) {
+void wordsOf(const Unit& u, V v, int t, W* out, Why what) {
+  auto write = [&](int type, uint64_t bits) {
+    if (isWide(type)) put64(out, bits), out += 2;
+    else *out++ = (W)bits;
+  };
+  readLeaves(u, v, t, what, write);
+}
+template <class Read>
+static V putLeaves(const Unit& u, int t, Read& read) {
   if (isAtomic(t)) t = atomicOf(t);
-  if (t == F32 || t == F16) return box((double)F(*w));
-  if (t == U32) return box((double)*w);
-  if (t == I32) return box((double)(int32_t)*w);
-  if (isWide(t)) return newWide(U64of(w), t == I64);
-  if (t == BOOL) return boxb(*w);
+  if (t == VOID) return NIL;
+  if (t == F32 || t == F16) return box((double)F((W)read(t)));
+  if (t == U32) return box((double)(W)read(t));
+  if (t == I32) return box((double)(int32_t)read(t));
+  if (isWide(t)) return newWide(read(t), t == I64);
+  if (t == BOOL) return boxb(read(t) != 0);
   if (isVec(t)) {
     float components[4];
-    memcpy(components, w, sizeof(float) * size(t));
+    for (int i = 0; i < size(t); ++i) components[i] = F((W)read(elemOf(t)));
     return newVec(components, size(t), isHalfVec(t));
   }
   if (isMat(t)) {
     int k = size(t);
     float columns[16];
-    memcpy(columns, w, sizeof(float) * k * k);
+    for (int i = 0; i < k * k; ++i) columns[i] = F((W)read(F32));
     return newMat(columns, k);
   }
   const Struct& st = u.structs[t - STRUCT];
   Map* m = make<Map>();
   volatile V keep = box(m);
   (void)keep;
-  int o = 0;
   for (auto& [name, ft] : st.fields) {
-    volatile V f = valueOf(u, r, ft, w + o);
+    volatile V f = putLeaves(u, ft, read);
     mapPut(m, name, (V)f);
-    o += r.words(ft);
   }
   return box(m);
+}
+V valueOf(const Unit& u, int t, const W* w) {
+  auto read = [&](int type) -> uint64_t {
+    if (!isWide(type)) return *w++;
+    uint64_t bits = U64of(w);
+    w += 2;
+    return bits;
+  };
+  return putLeaves(u, t, read);
 }
 
 // A group of workgroup memory (g), each of its resources the zeroed bytes it is (into m, a map, where it lacks them; m
@@ -2053,7 +2070,7 @@ void argsOf(Run& r, V* a, W* in, std::vector<V>& gs) {
       gs.push_back(a[i]);
       continue;
     }
-    wordsOf(u, r, a[i], fn.types[i], in + at, [&] { return "argument " + fn.params[i] + " of " + fn.name; });
+    wordsOf(u, a[i], fn.types[i], in + at, [&] { return "argument " + fn.params[i] + " of " + fn.name; });
   }
 }
 // a thread's groups for a call (kept: cleared, not freed, from call to call)
@@ -2063,35 +2080,22 @@ static std::vector<V>& callGroups(int i = 0) {
   return gs[i];
 }
 static V* cpuArguments(const Unit& u, V* args, V* out) {
-  scratchReset();
-  Run r{u};
   const Fn& fn = u.fns.back();
-  Tmp in(std::max(1, fn.argWords));
-  argsOf(r, args, in.data(), callGroups());
-  size_t at = 0;
-  for (int type : fn.types) cpuLeaves(u, type, [&](int t) {
-    const W* v = in.data() + at;
-    double value = t == F32 || t == F16 ? F(*v) : 0;
-    *out++ = t == BOOL ? boxb(*v) : t == I32 ? (V)(int64_t)(int32_t)*v : t == U32 ? (V)*v
-             : isWide(t) ? U64of(v) : std::isnan(value) ? 0x7ff8000000000000ull : box(value);
-    at += isWide(t) ? 2 : 1;
-    return true;
-  });
+  auto write = [&](int t, uint64_t bits) {
+    double value = t == F32 || t == F16 ? F((W)bits) : 0;
+    *out++ = t == BOOL ? boxb(bits != 0) : t == I32 ? (V)(int64_t)(int32_t)bits : t == U32 || isWide(t) ? bits
+           : std::isnan(value) ? 0x7ff8000000000000ull : box(value);
+  };
+  for (size_t i = 0; i < fn.types.size(); ++i)
+    readLeaves(u, args[i], fn.types[i], [&] { return "argument " + fn.params[i] + " of " + fn.name; }, write);
   return out;
 }
 static V cpuResult(const Unit& u, const V*& values) {
-  int type = u.fns.back().result;
-  if (type == VOID) return NIL;
-  W out[2 * MAX_CPU_LEAVES];
-  size_t at = 0;
-  cpuLeaves(u, type, [&](int t) {
+  auto read = [&](int t) -> uint64_t {
     V v = *values++;
-    if (isWide(t)) put64(out + at, v), at += 2;
-    else out[at++] = t == BOOL ? W(v == TRUE_) : isInt(t) ? W(v) : B((float)num(v));
-    return true;
-  });
-  Run r{u};
-  return valueOf(u, r, type, out);
+    return isWide(t) ? v : t == BOOL ? W(v == TRUE_) : isInt(t) ? W(v) : B((float)num(v));
+  };
+  return putLeaves(u, u.fns.back().result, read);
 }
 // gpu@call(sym, [args]), and gpu@callN(sym, a, b, ...) for a gpu fn of N parameters (no list to make: a call mallocs
 // nothing of its own)
@@ -2118,7 +2122,7 @@ V gpuCall(V sym, V* args) {
   argsOf(r, args, in.data(), callGroups());
   Tmp out(std::max(1, r.words(fn.result)));
   r.call((int)u.fns.size() - 1, in.data(), out.data());
-  return fn.result == VOID || r.discarded ? NIL : valueOf(u, r, fn.result, out.data());  // (a discarded fragment: nil)
+  return fn.result == VOID || r.discarded ? NIL : valueOf(u, fn.result, out.data());  // (a discarded fragment: nil)
 }
 V n_gpuCall(V sym, V args) { return gpuCall(sym, as<List>(args)->v().data()); }
 V n_gpuCall0(V s) { return gpuCall(s, nullptr); }
@@ -2243,11 +2247,8 @@ V n_gpuQuad(V f, V lanes) {
   List* l = make<List>();
   volatile V keep = box(l);
   (void)keep;
-  for (int i = 0; i < 4; i++) {
-    Run r{u};
-    r.gs = ls[i].gs;
-    l->v().push_back(fn.result != VOID && ls[i].ran ? valueOf(u, r, fn.result, ls[i].out) : NIL);
-  }
+  for (int i = 0; i < 4; ++i)
+    l->v().push_back(fn.result != VOID && ls[i].ran ? valueOf(u, fn.result, ls[i].out) : NIL);
   return box(l);
 }
 
@@ -2470,11 +2471,11 @@ V n_gpuDraw(V o) {
       } else if ((int)i == fn.immediate) {
         V c = opt(o, "immediates");
         if (c == NIL) ERR("@argument gpuDraw(): %s's %s is an immediate<%s>: give its value in immediates", fn.name.c_str(), fn.params[i].c_str(), tyName(u, fn.types[i]));
-        wordsOf(u, r, c, fn.types[i], in.data() + at.back(), [] { return std::string("immediates"); });
+        wordsOf(u, c, fn.types[i], in.data() + at.back(), [] { return std::string("immediates"); });
       } else if (fn.consts[i]) {
         V c = is(consts, K::Map) ? opt(consts, fn.params[i].c_str()) : NIL;
         if (c == NIL) ERR("@argument gpuDraw(): %s's %s is const: give its value in consts", fn.name.c_str(), fn.params[i].c_str());
-        wordsOf(u, r, c, fn.types[i], in.data() + at.back(), [&] { return "consts." + fn.params[i]; });
+        wordsOf(u, c, fn.types[i], in.data() + at.back(), [&] { return "consts." + fn.params[i]; });
       }
     }
   };
@@ -2612,7 +2613,7 @@ V n_gpuDraw(V o) {
         if (!vin.empty()) memcpy(in, vin.data(), 4 * vin.size());
         if (vertexIn >= 0) in[vat[vertexIn]] = (W)i, in[vat[vertexIn] + 1] = (W)inst;
         if (packedVerts) memcpy(in + vat[vertexOf], bufLive(verts)->p + (size_t)i * vertexWords * 4, 4 * vertexWords);
-        else if (vertexOf >= 0) wordsOf(vu, vrun, as<List>(verts)->v()[i], vf.types[vertexOf], in + vat[vertexOf], [&] { return "vertices[" + std::to_string(i) + "]"; });
+        else if (vertexOf >= 0) wordsOf(vu, as<List>(verts)->v()[i], vf.types[vertexOf], in + vat[vertexOf], [&] { return "vertices[" + std::to_string(i) + "]"; });
       }
       Gang::M none;
       gang(vu, vrun, vins.data(), vw, n, vouts.data(), VW, none);
@@ -2847,8 +2848,8 @@ struct DispatchKeep {
 static bool compiledDispatch(const Unit& u, void* code, uint64_t count,
                              const std::vector<V>& groups, const std::vector<std::pair<int, int>>& given) {
   if (vm->txn || count > UINT32_MAX) return false;
-  std::vector<CpuBufferBinding> bindings;
-  if (!cpuBufferBindings(u, bindings)) return false;
+  std::vector<CpuDispatchBinding> bindings;
+  if (!cpuDispatchBindings(u, bindings)) return false;
   V values[MAX_CPU_LEAVES];
   struct Extent { uint64_t start, end; bool writes; };
   std::vector<Extent> extents;
@@ -2858,15 +2859,29 @@ static bool compiledDispatch(const Unit& u, void* code, uint64_t count,
     if (group == given.end()) return false;
     const Binding& binding = u.groups[b.group].bindings[b.field];
     V value = opt(groups[group->first], binding.name.c_str());
-    if (!is(value, K::Buf)) return false;
-    const Buf* buf = as<Buf>(value);
-    if (buf->gone || buf->et != 'f' || buf->n > UINT32_MAX ||
-        (binding.written && (buf->frozenView || (buf->typed & FROZEN)))) return false;
-    uint64_t start = (uintptr_t)buf->p, end = start + 4 * std::min<uint64_t>(buf->n, count);
-    for (const Extent& e : extents)
-      if ((binding.written || e.writes) && start < e.end && e.start < end) return false;
-    extents.push_back({start, end, binding.written});
-    values[i] = value;
+    if (is(value, K::Buf)) {
+      const Buf* buf = as<Buf>(value);
+      if (buf->gone || buf->et != b.bufferType() || buf->n > UINT32_MAX ||
+          (binding.written && (buf->frozenView || (buf->typed & FROZEN)))) return false;
+      if (b.uniform && !buf->n) return false;
+      uint64_t start = (uintptr_t)buf->p, end = start + 4 * (b.uniform ? 1 : std::min<uint64_t>(buf->n, count));
+      for (const Extent& e : extents)
+        if ((binding.written || e.writes) && start < e.end && e.start < end) return false;
+      extents.push_back({start, end, binding.written});
+      if (b.uniform) value = bufGet(buf, 0);
+    } else if (!b.uniform) return false;
+    if (!b.uniform) values[i] = value;
+    else {
+      if (!isNum(value)) return false;
+      double n = num(value);
+      if (b.element == F32) values[i] = std::isnan(n) ? 0x7ff8000000000000ull : value;
+      else {
+        double lower = b.element == I32 ? INT32_MIN : 0;
+        double upper = b.element == I32 ? (double)INT32_MAX : (double)UINT32_MAX;
+        if (!(n >= lower && n <= upper && n == std::trunc(n))) return false;
+        values[i] = (V)(int64_t)n;
+      }
+    }
   }
   V frame[8] = {(V)(uintptr_t)values, count};
   return vmEnter(code, frame) != ABSENT;
@@ -2949,11 +2964,11 @@ V n_gpuDispatch(V f, V o) {
     } else if ((int)i == fn.immediate) {
       V c = opt(o, "immediates");
       if (c == NIL) ERR("@argument gpuDispatch(): %s's %s is an immediate<%s>: give its value in immediates", fn.name.c_str(), fn.params[i].c_str(), tyName(u, t));
-      wordsOf(u, r0, c, t, in.data() + at, [] { return std::string("immediates"); });
+      wordsOf(u, c, t, in.data() + at, [] { return std::string("immediates"); });
     } else if (fn.consts[i]) {
       V c = is(consts, K::Map) ? opt(consts, fn.params[i].c_str()) : NIL;
       if (c == NIL) ERR("@argument gpuDispatch(): %s's %s is const: give its value in consts", fn.name.c_str(), fn.params[i].c_str());
-      wordsOf(u, r0, c, t, in.data() + at, [&] { return "consts." + fn.params[i]; });
+      wordsOf(u, c, t, in.data() + at, [&] { return "consts." + fn.params[i]; });
     } else if (!strcmp(tyName(u, t), "SubgroupIn")) subgroupIn = at;
     else computeIn = at;
   }
@@ -3214,7 +3229,7 @@ V n_gpuPack(V f, V name, V value) {
   scratchReset();
   Tmp w(std::max(1, r.words(t)));
   for (size_t i = 0; i < n; i++) {
-    wordsOf(u, r, res.list ? as<List>(value)->v()[i] : value, t, w.data(), [&] { return std::string(what) + (res.list ? "[" + std::to_string(i) + "]" : ""); });
+    wordsOf(u, res.list ? as<List>(value)->v()[i] : value, t, w.data(), [&] { return std::string(what) + (res.list ? "[" + std::to_string(i) + "]" : ""); });
     r.bytes(t, out->p + i * each, w.data(), false);
   }
   return box(out);
@@ -3230,13 +3245,13 @@ V n_gpuUnpack(V f, V name, V buf) {
   if (!res.list && bytes < each) ERR("@argument gpuUnpack(): %s is %ld bytes, and these are %ld", toStr(name).c_str(), (long)each, (long)bytes);
   scratchReset();
   Tmp w(std::max(1, r.words(t)));
-  if (!res.list) return r.bytes(t, b->p, w.data(), true), valueOf(u, r, t, w.data());
+  if (!res.list) return r.bytes(t, b->p, w.data(), true), valueOf(u, t, w.data());
   List* l = make<List>();
   volatile V keep = box(l);
   (void)keep;
   for (size_t i = 0; i < bytes / each; i++) {
     r.bytes(t, b->p + i * each, w.data(), true);
-    volatile V v = valueOf(u, r, t, w.data());
+    volatile V v = valueOf(u, t, w.data());
     l->v().push_back((V)v);
   }
   return box(l);

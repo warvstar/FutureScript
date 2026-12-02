@@ -1195,14 +1195,15 @@ def runner_codes(exe):
     raised by tests/specs/codes.fut unless exempt below. fut explain prints a code's rule and fix."""
     src = "".join(p.read_text() for p in sorted((ROOT / "src").glob("*.[ch]*")) if p.name != "errors.cpp")
     used = set(re.findall(r'"@([a-z-]+) ', src)) | {"manifest"}  # pkg.cpp appends [manifest] itself
-    used |= set(re.findall(r'"(gpu-[a-z]+)"', (ROOT / "src" / "gpu_flow.cpp").read_text() + (ROOT / "src" / "wgsl.cpp").read_text()))  # warnings and notes
+    used |= set(re.findall(r'"(gpu-[a-z]+)"', "".join((ROOT / "src" / f).read_text() for f in ("gpu_flow.cpp", "wgsl.cpp", "compile.cpp"))))  # warnings and notes
     used |= set(re.findall(r'"(slow-[a-z]+)"', (ROOT / "src" / "compile.cpp").read_text()))  # slow-path notes (Compiler::slow)
     table = (ROOT / "src" / "errors.cpp").read_text()
     registered = re.findall(r'\{"([a-z-]+)", "', table)
     tested = set(re.findall(r"\[([a-z-]+)\]", "".join((ROOT / "tests" / "specs" / f).read_text() for f in ["codes.fut", "codes_isolates.fut"])))
     exempt = {"not-in-interface": "needs packages: runner_packages checks it", "manifest": "needs a fut.pkg",
               "stale-call": "needs a hot reload", "memory": "needs memory to run out", "js": "needs JavaScript modules",
-              "isolate": "needs one isolate to fail while another runs", "replay": "needs fut --replay: runner_replay checks it"}
+              "isolate": "needs one isolate to fail while another runs", "replay": "needs fut --replay: runner_replay checks it",
+              "gpu-cpu": "an editor note: tests/lsp_test.py checks it"}
     # every error the source raises states its code: a format string passed to ERR, rtError, fail or failAt starts "@code "
     uncoded = []
     for f in sorted((ROOT / "src").glob("*.[ch]*")):

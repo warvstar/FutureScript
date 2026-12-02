@@ -178,3 +178,14 @@ var a = vec4f(10, 20, 30, 40)
 var b = vec4f(1, 2, 3, 4)
 for r in 0..3000 { acrossCall(a, b, noop) }
 print(acrossCall(a, b, noop))  // expect: vec4f(99, 396, 891, 1584)
+
+fn swapPairs(v: vec4f, n: num): vec4f {
+  for i in 0..n {
+    v.yw = v.wy
+    v.xz += vec2f(1, 2)
+    v.yw *= 2
+  }
+  return v
+}
+for r in 0..3000 { swapPairs(vec4f(1, 2, 3, 4), 2) }
+print(swapPairs(vec4f(1, 2, 3, 4), 2))  // expect: vec4f(3, 8, 7, 16)

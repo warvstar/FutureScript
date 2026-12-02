@@ -80,7 +80,7 @@ enum Op : uint8_t {
               // is a raw integer; flags 2 (bytes): the byte itself, 0 or 1. sub 'd' 'f' 'i' 'u' 'b': of a buffer's
               // numbers of that type (BUFBASE), a number (an f32 NaN as the one NaN)
   SETELEM,    // element b of elements a = args[0]; sub 1: of bytes a (args[0] true or false); flags 1 as ELEM's; sub
-              // 'd' 'f': of a buffer's numbers (args[0] a number)
+              // 'd' 'f': of a buffer's numbers (args[0] a number); 'i' 'u': a raw 32-bit integer
   OSRLOAD,    // OSR's entry (Func::osrBlock): what tier 1's frame held in location k (vm->osrBuf, filled by the stub)
   // try { } catch: the catch is entered from wherever a throw inside happens (a landing: a block of its own with no
   // predecessors, Func::landings), with nothing in registers but x0, the value thrown. So while a try is open each

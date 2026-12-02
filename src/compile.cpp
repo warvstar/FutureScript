@@ -3286,7 +3286,7 @@ struct Compiler : Gen, Namespaces {
         imm(0, box((double)(o.t == '=' ? -1 : O_ADD + (o.t - T_ADDEQ)))), st(0, c);
         imm(0, box((double)f.sym)), st(0, b);
         load(lv), st(0, a);
-        if (int vn = gpuBody ? 0 : vecKind(kindOf(lv0)); vn && swizzleOf(f.sym, vn) == 1) vecHint = VH_SET << 4 | vn;
+        if (int vn = gpuBody ? 0 : vecKind(kindOf(lv0)); vn && swizzleOf(f.sym, vn)) vecHint = VH_SET << 4 | vn;
         internalCall(lenient ? "vec@put" : "vec@set", base, 4), vecHint = 0;
         vecStore(lv0);
         return false;
@@ -4915,7 +4915,14 @@ struct Compiler : Gen, Namespaces {
       };
       attempt([&] {
         gpuInfos.emplace_back(d.q, wgslOf(gpuFiles[d.file], d.i, module, fail));
-        for (auto& n : gpuInfos.back().second.notes) {  // its warnings and notes: in a file of std, at your call into it
+        const GpuInfo& info = gpuInfos.back().second;
+        if (editorCheck && (!inStd(d.file) || d.file == files[0]) && !gpuHasCpuLowering(info)) {
+          const GpuFile& g = gpuFiles[d.file];
+          const GpuFnSrc& fn = g.fns[d.i];
+          file = g.path, srcStart = g.src;
+          warn(fn.p, fn.line, "gpu-cpu", "CPU execution of " + info.name + "() uses the GPU evaluator", 3);
+        }
+        for (auto& n : info.notes) {  // its warnings and notes: in a file of std, at your call into it
           // (std's own loops and tables that vary are its design, which a call can't change: not said at the call)
           if (inStd(n.file) && (n.code == "gpu-divergence" || n.code == "gpu-gather")) continue;
           bool moved = inStd(n.file) && !n.siteFile.empty() && n.siteFile != n.file;

@@ -191,8 +191,12 @@ inline bool cpuExpanded(const Fn& f) {
   return false;
 }
 
-struct CpuBufferBinding { int group, field; };
-inline bool cpuBufferBindings(const Unit& u, std::vector<CpuBufferBinding>& out) {
+struct CpuDispatchBinding {
+  int group, field, element;
+  bool uniform;
+  char bufferType() const { return element == U32 ? 'u' : element == I32 ? 'i' : 'f'; }
+};
+inline bool cpuDispatchBindings(const Unit& u, std::vector<CpuDispatchBinding>& out) {
   const Fn& fn = u.fns.back();
   if (fn.size[1] != 1 || fn.size[2] != 1 || fn.result != VOID) return false;
   for (int t : fn.types) {
@@ -202,8 +206,11 @@ inline bool cpuBufferBindings(const Unit& u, std::vector<CpuBufferBinding>& out)
     for (int i = 0; i < (int)bindings.size(); ++i) {
       const Binding& b = bindings[i];
       if (!b.used) continue;
-      if (b.space != STORAGE || !isArray(b.ty) || u.arrays[b.ty - ARRAY].elem != F32 || out.size() == MAX_CPU_LEAVES) return false;
-      out.push_back({t - GROUP, i});
+      bool uniform = b.space == UNIFORM;
+      if ((!uniform && (b.space != STORAGE || !isArray(b.ty))) || out.size() == MAX_CPU_LEAVES) return false;
+      int elem = uniform ? b.ty : u.arrays[b.ty - ARRAY].elem;
+      if (elem != F32 && !isInt(elem)) return false;
+      out.push_back({t - GROUP, i, elem, uniform});
     }
   }
   return !out.empty();

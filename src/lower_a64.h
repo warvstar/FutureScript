@@ -652,6 +652,7 @@ struct Lower : Alloc {
   // A buffer's number: element x of base, of type i.sub (an f32 NaN made the one NaN: its bits widened may look boxed)
   void bufElem(Ins& i, int v, u32 base, u32 x) {
     if (i.op == ir::SETELEM) {
+      if (i.sub == 'i' || i.sub == 'u') return void(E(strwreg(getX(i.args[0], 12), base, x)));
       u32 val = getD(i.args[0], 16);
       if (i.sub == 'd') E(0xfc207800 | x << 16 | base << 5 | val);  // str d, [base, x, lsl #3]
       else E(fcvtsd(17, val)), E(strsreg(17, base, x));

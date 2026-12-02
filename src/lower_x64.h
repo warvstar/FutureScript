@@ -893,6 +893,7 @@ struct Lower : Alloc, Asm<Lower> {
   // A buffer's number: element x of base, of type i.sub (an f32 NaN made the one NaN: its bits widened may look boxed)
   void bufElem(Ins& i, int v, u32 base, u32 x) {
     if (i.op == ir::SETELEM) {
+      if (i.sub == 'i' || i.sub == 'u') return st32(mem(base, x, 2), getX(i.args[0], RAX));
       u32 val = getD(i.args[0], 1);
       if (i.sub == 'd') movsd(mem(base, x, 3), val);
       else cvtsd2ss(2, val), movss(mem(base, x, 2), 2);

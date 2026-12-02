@@ -474,7 +474,7 @@ struct Vec {
             W i = b[l];
             if (i >= e.len) r.fail(n, "index %ld of a storage list of %ld", (long)i, (long)e.len);
             W lo[64];
-            if (e.l) wordsOf(u, r, e.l->v()[i], e.ty, lo, [&] { return r.what(at(e.field)) + "[i]"; });
+            if (e.l) wordsOf(u, e.l->v()[i], e.ty, lo, [&] { return r.what(at(e.field)) + "[i]"; });
             else {
               uint8_t* p = e.p + (size_t)i * e.st;
               if (e.plain) { for (int w = 0; w < o.k; w++) memcpy(&d[w * L + l], p + 4 * w, 4); return; }

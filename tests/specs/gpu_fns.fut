@@ -1587,9 +1587,9 @@ test "a pure fragment quad keeps its four input and result records in order" {
   expect r[3].glow == vec4f(1) && r[3].depth == 0.5
 }
 
-type CpuBuffers = {input: storage<list<f32>>, output: storage<list<f32>>}
+type CpuBuffers = {input: storage<list<f32>>, output: storage<list<f32>>, weight: uniform<f32>}
 gpu compute(8) fn cpuScale(id: ComputeIn, io: CpuBuffers) {
-  if id.x < io.output.len() { io.output[id.x] = io.input[id.x] * 1.25 + 0.125 }
+  if id.x < io.output.len() { io.output[id.x] = io.input[id.x] * io.weight + 0.125 }
 }
 
 test "CPU buffer dispatch agrees with scalar dispatch and handles a padded workgroup" {
@@ -1597,15 +1597,29 @@ test "CPU buffer dispatch agrees with scalar dispatch and handles a padded workg
   for i in 0..24 { src[i] = i / 8 }
   var a = f32s(24)
   var b = f32s(24)
-  gpuDispatch(cpuScale, {workgroups: 3, groups: {CpuBuffers: {input: src, output: a}}, threads: 1})
-  gpuDispatch(cpuScale, {workgroups: 3, groups: {CpuBuffers: {input: src, output: b}}, threads: 1, lanes: 1})
+  gpuDispatch(cpuScale, {workgroups: 3, groups: {CpuBuffers: {input: src, output: a, weight: 1.25}}, threads: 1})
+  gpuDispatch(cpuScale, {workgroups: 3, groups: {CpuBuffers: {input: src, output: b, weight: 1.25}}, threads: 1, lanes: 1})
   expect a == b && a[23] == 3.71875
   var tail = f32s(13)
-  gpuDispatch(cpuScale, {workgroups: 2, groups: {CpuBuffers: {input: src, output: tail}}, threads: 1})
+  gpuDispatch(cpuScale, {workgroups: 2, groups: {CpuBuffers: {input: src, output: tail, weight: f32s([1.25])}}, threads: 1})
   expect tail == a.slice(0, 13)
   var shared = f32s([0, 1, 2, 3, 4, 5, 6, 7, 8])
   var aliasIn = shared.as(f32s, 0, 8)
   var aliasOut = shared.as(f32s, 4, 8)
-  gpuDispatch(cpuScale, {workgroups: 1, groups: {CpuBuffers: {input: aliasIn, output: aliasOut}}, threads: 1})
+  gpuDispatch(cpuScale, {workgroups: 1, groups: {CpuBuffers: {input: aliasIn, output: aliasOut, weight: 1.25}}, threads: 1})
   expect aliasOut[0] == 0.125 && aliasOut[7] == 8.875
+}
+
+type IntegerBuffers = {unsigned: storage<list<u32>>, signed: storage<list<i32>>}
+gpu compute(8) fn cpuWrap(id: ComputeIn, io: IntegerBuffers) {
+  if id.x < io.unsigned.len() {
+    io.unsigned[id.x] = io.unsigned[id.x] + 1
+    io.signed[id.x] = io.signed[id.x] - 1
+  }
+}
+test "CPU dispatch stores wrapping integers in their own buffer formats" {
+  var a = {unsigned: u32s([4294967295, 42, 0]), signed: i32s([-2147483648, -1, 0])}
+  gpuDispatch(cpuWrap, {workgroups: 1, groups: {IntegerBuffers: a}, threads: 1})
+  expect a.unsigned == u32s([0, 43, 1])
+  expect a.signed == i32s([2147483647, -2, -1])
 }

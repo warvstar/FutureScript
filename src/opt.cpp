@@ -17,6 +17,14 @@ namespace opt {
 #undef FUT_OPT_TU
 }
 
+bool gpuHasCpuLowering(const GpuInfo& info) {
+  if (!info.unit) return false;
+  gpu::CpuLowering direct{*info.unit};
+  if (direct.build()) return true;
+  gpu::CpuLowering dispatch{*info.unit};
+  return dispatch.buildDispatch();
+}
+
 void compileGpuCpu(GpuInfo& info) {
   if (!info.unit || optSwitch("FUT_GPU_TREE") || !jitRoom()) return;
   auto install = [&](ir::Func& f, const std::string& name) {

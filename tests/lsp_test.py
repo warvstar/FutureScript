@@ -233,9 +233,12 @@ fn later() {
               ']\ngpu compute(64) fn f(c: ComputeIn, io: Io) {\n  io.out[c.x] = T[c.x % 32]\n}\n')
     gpu.write_text(gather)
     client.open(gpu.as_uri(), gather)
-    [warning] = client.diagnostics(gpu.as_uri(), 1)
+    notes = {d["code"]: d for d in client.diagnostics(gpu.as_uri(), 1)}
+    assert set(notes) == {"gpu-cpu", "gpu-gather"}, notes
+    warning = notes["gpu-gather"]
     assert warning["code"] == "gpu-gather" and warning["severity"] == 2 and "explanation" in warning["data"], warning
     assert warning["range"]["start"] == {"line": 3, "character": 16}, warning
+    assert notes["gpu-cpu"]["severity"] == 3 and "evaluator" in notes["gpu-cpu"]["message"], notes
     user = (folder / "gpu-user.fut").as_uri()
     client.open(user, 'import "./gpu.fut"\n')
     assert client.diagnostics(user, 1) == []

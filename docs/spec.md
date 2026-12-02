@@ -108,7 +108,9 @@ screensize() -> [w, h]   what a window could fill: a page's viewport (CSS pixels
 f64s(n | list | buf)  f32s  u32s  i32s  u8s   packed numbers (64/32-bit float, 32-bit whole, byte), fixed length, outside the heap,
                          also types: b[i] (each store checked; f32 rounds), for x in b, len, slice(a, b), bytes(), fill(x), toList().
                          u8s(s): a str's bytes; b.text(): a str of b's bytes, as they are (no UTF-8 decoding)
-                         An extern's ptr param gets the bytes; sending one moves it (the sender's handle dies)
+                         b.as(u32s, at?, n?): shares the bytes as a little-endian view; at is an aligned byte offset
+                         relative to b, and n is the number of elements (all remaining bytes when omitted).
+                         An extern's ptr param gets the bytes. Sending a buffer invalidates its views on the sender.
 vec2f(x, y)  vec3f  vec4f   vectors of 2/3/4 f32s, also types: values (immutable, == by value, typeOf "vec3f", printed
                          vec3f(1, 2, 3)); len(v) v[i] for x in v; v.x = e, v[i] += e on a var make it a new vector
                          (a declared vecNf, or untyped and made by vecNf(...); a field's v: write the whole one); f32s(v)
@@ -116,6 +118,8 @@ vec2f(x, y)  vec3f  vec4f   vectors of 2/3/4 f32s, also types: values (immutable
                          vectors; unpack4x8unorm(u32) -> vec4f of its bytes / 255; f32Bits(x) -> u32 (x as an f32, its bits) f32FromBits(u) countOneBits(u) countLeadingZeros(u) (32 for 0), WGSL's; v.x .y .z .w (.r .g .b .a), swizzles v.xy v.zyx -> new;
                          + - * / % elementwise on vectors (with one of its size or a number) and on f32s (same length) -> new; v.length() v.dot(w)
                          v.distance(w) v.normalize() v.cross(w)
+f32x8(x)  f32x8(xs, i)    eight f32 lanes as an immutable value, also a type. Splat x or load eight elements from
+                         an f32s starting at i. Arithmetic rounds each lane to f32 and v.sum() adds the lanes in order.
 ```
 
 ## Functions, classes
