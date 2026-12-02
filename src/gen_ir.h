@@ -1269,9 +1269,9 @@ struct Gen : CState {
   void callWindow(int base, int n, int sym, bool super) {
     if (sym && !super) callN++;
     fn.line = line();
-    if (!super && vecHint) {  // (its tick in both passes: pass 2 resumes at the same count)
+    if (!sym && !super && vecHint) {  // (its tick in both passes: pass 2 resumes at the same count)
       tick();
-      if (sym ? vecMethodCall(base, sym) : vecCall(base)) return;
+      if (vecCall(base)) return;
     }
     ir::Ins c{.op = ir::CALLW, .flags = (uint8_t)super, .k = sym, .args = slots(base, n + 1)};
     if (sym && !super) c.ic = cache();

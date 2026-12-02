@@ -602,6 +602,7 @@ struct Gen : CState, Asm<Gen> {
   void constructCall(int base, int n) {  // window[0] = the class
     Jumps miss;
     int ic = cache();
+    F->ctorSites.push_back(lastIC);
     ld(0, base), alu(CMP, RDI, icM(ic)), miss.push_back(jcc(NE));
     addr(R10, RDI), Asm::ld(R11, mem(R10, CLS_IHDR));  // r11: the header, first (see reshape; x86_64 loads acquire)
     Asm::ld(RAX, mem(R10, CLS_IRUN));                   // eax: run offset; rax >> 32: cell size

@@ -81,6 +81,6 @@ test "nothing hot" {
 }
 
 test "numbers" {
-  expect perf.num(99.72999) == "99.73" && perf.num(0.0545299) == "0.05453" && perf.num(3000) == "3000"
+  expect perf.decimal(99.72999) == "99.73" && perf.decimal(0.0545299) == "0.05453" && perf.decimal(3000) == "3000"
   expect perf.pct(0.05) == "under 0.1%" && perf.pct(8.33) == "8.3%" && perf.pct(61.2) == "61%" && perf.pct(0) == "0%"
 }

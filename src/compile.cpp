@@ -1489,14 +1489,14 @@ struct Compiler : Gen, Namespaces {
     callWindow(base, n, S_push, false);
   }
   void call(int sym, bool super, std::vector<int>* origins = nullptr, std::vector<ArgVal>* vals = nullptr) {
-    int base = slot(), vm = std::exchange(vecMethod, 0);
+    int base = slot();
+    [[maybe_unused]] int vm = std::exchange(vecMethod, 0);
     st(0, base);
     int n = exprList(')', false, vals, origins, !super);
-    if (vm && n == (sym == vecSym(0) || sym == vecSym(3) || sym == vecSym(5) ? 0 : 1))
-      return vecHint = vm, callWindow(base, n, sym, super), vecHint = 0, void();
     if (n < 0) return spreadCall(base, sym);
 #if FUT_OPT_TU
-    if (!super && inlineMethod(sym, base, n)) return;
+    if (vm && n != (sym == vecSym(0) || sym == vecSym(3) || sym == vecSym(5) ? 0 : 1)) vm = 0;
+    if (!super && inlineMethod(sym, base, n, vm)) return;
 #endif
     callWindow(base, n, sym, super);
   }
@@ -1651,7 +1651,7 @@ struct Compiler : Gen, Namespaces {
   // pass 2 before the call, which makes it), m's body with self = r. Where it saw 2 to 4 classes (polyIC), each
   // one's m small: r's header tested against each, the cache's own class first, and that class's m inlined (classes
   // with the same m, one way); only the last test is a check. The ways join, then the tick after the call.
-  bool inlineMethod(int sym, int base, int n) {
+  bool inlineMethod(int sym, int base, int n, int vectorHint) {
     tick();
     if (!sym) return false;  // (a plain call: no method site, as callWindow counts them)
     if (generic) {  // pass 2: inlined where pass 1 did, behind its check of the receiver's class (else called)
@@ -1661,6 +1661,12 @@ struct Compiler : Gen, Namespaces {
       Tier& t = *(Tier*)at->second.first;
       Cond cls{headerTest(fn.read(1000 + base), at->second.second)};
       return inlineOrCall(t, slots(base, n + 1), base, cls, [&] { callWindow(base, n, sym, false); });
+    }
+    if (vectorHint) {
+      vecHint = vectorHint;
+      bool inlined = vecMethodCall(base, sym);
+      vecHint = 0;
+      if (inlined) return methodSiteTaken(), true;
     }
     int ic = 0;
     const IC* c = methodSite(sym, &ic);
