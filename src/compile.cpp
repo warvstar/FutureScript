@@ -1009,7 +1009,8 @@ struct Compiler : Gen, Namespaces {
     return a.t == T_ID && a.sym == fast && b.t == T_ID && b.sym == K_fn && !b.nl;
   }
   void slow(const char* p, int line, const char* code, std::string msg, int path = 0) {
-    if (F && F->slowNotes && !tiering) slows.push_back({At{p, line, file, srcStart}, code, std::move(msg), path, F->fast});
+    // Shader types and fallbacks are reported after the GPU unit is built.
+    if (F && F->slowNotes && !tiering && !gpuBody) slows.push_back({At{p, line, file, srcStart}, code, std::move(msg), path, F->fast});
   }
   void reportSlows() {
     for (auto& s : slows) {
