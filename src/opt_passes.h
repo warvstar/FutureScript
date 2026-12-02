@@ -2301,7 +2301,7 @@ struct Passes {
   // such phis) becomes a phi of each component; a component's read of a box (or of such a phi) is the number it holds,
   // a header check of one true; each other use gets a box made just before it (a phi's: at the end of the edge it comes
   // by). Boxes nothing uses go. Before the checks are hoisted and f32Kinds, so a loop's vector is its numbers, singles.
-  int vecBoxN(int v) { return v > 0 && f.ins[v].op == ir::HELPER && f.ins[v].sub >= H_VEC2 && f.ins[v].sub <= H_VEC4 ? f.ins[v].sub - H_VEC2 + 2 : 0; }
+  int vecBoxN(int v) { return v > 0 ? ir::vecBoxSize(f.ins[v]) : 0; }
   static int vecTypeN(int64_t t) { uint64_t r = typeResolve((uint64_t)t); return (r & 15) == TY_BUF && char(r >> 8) == 'f' ? int(r >> 16 & 255) : 0; }
   void vecBoxes() {
     reach();
@@ -2337,11 +2337,11 @@ struct Passes {
           else if (sz != c[p]) c[p] = sz, again = true;
         }
     }
-    std::map<int, std::array<int, 4>> cp;  // a phi of boxes -> its components' phis
+    std::map<int, std::array<int, F32_LANES>> cp;  // a phi of boxes -> its components' phis
     for (int b : rpo)
       for (int p : phis(b))
         if (c[p] >= 2) {
-          std::array<int, 4> r{};
+          std::array<int, F32_LANES> r{};
           auto& code = f.blocks[b].code;
           for (int k = c[p] - 1; k >= 0; k--) {
             f.ins.push_back({.op = ir::PHI, .ty = ir::NUM}), f.fwd.push_back(-1);
@@ -2359,10 +2359,21 @@ struct Passes {
         for (int k = 0; k < c[p]; k++) f.ins[r[k]].args.push_back(cp.count(a) ? cp.at(a)[k] : R(f.ins[a].args[k]));
       }
     }
+    // A pack of inline vector components can use the SSA components directly.
+    for (Ins& i : f.ins) {
+      if (i.op != ir::FPACK || !i.sub || f.ins[R(i.a)].op != ir::VECBASE) continue;
+      int source = R(f.ins[R(i.a)].a);
+      if (auto phi = cp.find(source); phi != cp.end() && c[source] >= i.sub)
+        i.args.assign(phi->second.begin(), phi->second.begin() + i.sub);
+      else if (vecBoxN(source) >= i.sub)
+        i.args.assign(f.ins[source].args.begin(), f.ins[source].args.begin() + i.sub);
+      else continue;
+      i.sub = 0;
+      i.a = -1;
+    }
     auto boxOf = [&](int p, int b, int before) {
-      Ins in{.op = ir::HELPER, .sub = (uint8_t)(H_VEC2 + c[p] - 2)};
-      for (int k = 0; k < c[p]; k++) in.args.push_back(cp.at(p)[k]);
-      return put(std::move(in), b, before);
+      auto& parts = cp.at(p);
+      return put(ir::vecBox({parts.begin(), parts.begin() + c[p]}), b, before);
     };
     auto edge = [&](int pred, int b) {  // the block on the edge pred -> b to put code in (split when pred branches)
       if (f.blocks[pred].succ[1] < 0) return pred;
@@ -2437,14 +2448,14 @@ struct Passes {
               for (size_t k = 0; k < f.ins[w].args.size(); k++) {
                 int pred = f.blocks[c2].preds[k];
                 if (R(f.ins[w].args[k]) != u || !coldB(pred) || f.blocks[pred].succ[1] >= 0) continue;
-                Ins in{.op = ir::HELPER, .sub = f.ins[u].sub, .args = f.ins[u].args};
+                Ins in = ir::vecBox(f.ins[u].args);
                 f.ins[w].args[k] = put(std::move(in), pred, -1);
               }
             } else if (coldB(c2)) {
               bool uses = false;
               operands(f.ins[w], [&](int& a) { uses |= R(a) == u; });
               if (!uses) continue;
-              Ins in{.op = ir::HELPER, .sub = f.ins[u].sub, .args = f.ins[u].args};
+              Ins in = ir::vecBox(f.ins[u].args);
               int cp2 = put(std::move(in), c2, w);
               operands(f.ins[w], [&](int& a) { if (R(a) == u) a = cp2; });
             }

@@ -534,7 +534,7 @@ Step 4, slice 8 (half vectors and half arithmetic)
 Step 4, slice 9 (packed vector arithmetic)
 - Pairwise f32 vector arithmetic uses packed registers on arm64, x86-64 and wasm. The optimizing IR
   can load a value's components directly and reuse the packed result of another arithmetic operation.
-  Swizzles, most loop phis, half vectors and eight-lane vectors still use their component or boxed forms.
+  Swizzles and most loop phis use component values. Half vectors use scalar rounding.
 
 Step 5, compiled GPU calls and dispatch
 - Pure GPU functions can lower from the typed GPU unit into the same optimizing IR as plain functions.
@@ -582,7 +582,8 @@ Step 6, SIMD buffer loops
 - `f32x8(0)` splats a single value and `f32x8(xs, i)` loads eight consecutive elements from an
   `f32s`. Eight numbers or a combination of vectors and numbers can also construct one. Lane
   arithmetic rounds to f32 and `v.sum()` adds the current lanes in order. This provides an explicit
-  way to group a floating-point reduction. It uses SIMD arithmetic with boxed values at present.
+  way to group a floating-point reduction. The optimizing tier can keep the accumulator unboxed,
+  with checked loads and arithmetic in two four-lane registers.
 
 ## Migration
 

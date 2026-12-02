@@ -1480,6 +1480,11 @@ V newVec(const float* c, int n, bool half) {
 static V rt_vec2(V x, V y) { float c[] = {(float)num(x), (float)num(y)}; return newVec(c, 2); }
 static V rt_vec3(V x, V y, V z) { float c[] = {(float)num(x), (float)num(y), (float)num(z)}; return newVec(c, 3); }
 static V rt_vec4(V x, V y, V z, V w) { float c[] = {(float)num(x), (float)num(y), (float)num(z), (float)num(w)}; return newVec(c, 4); }
+static V rt_vec8(const V* values, uint64_t) {
+  float lanes[F32_LANES];
+  for (int i = 0; i < F32_LANES; ++i) lanes[i] = (float)num(values[i]);
+  return newVec(lanes, F32_LANES);
+}
 static V vecOf(const double* xs, size_t n, bool half = false) {
   float c[F32_LANES];
   for (size_t i = 0; i < n; i++) c[i] = (float)(half ? roundF16(xs[i]) : xs[i]);
@@ -2134,6 +2139,7 @@ void rtInit() {
   h[H_FILL] = (void*)rt_fill, h[H_STRESS] = (void*)rt_stress, h[H_WIDE] = (void*)rt_wide, h[H_WDIV] = (void*)rt_wdiv;
   h[H_VEC2] = (void*)rt_vec2, h[H_VEC3] = (void*)rt_vec3, h[H_VEC4] = (void*)rt_vec4;
   h[H_GPUMATH] = (void*)rt_gpumath;
+  h[H_VEC8] = (void*)rt_vec8;
   h[H_SUM32] = (void*)rt_sum32;
   memcpy(vm->helpers, h, sizeof h);  // H_FFI and H_HOT: platformInit
   vm->helpers[H_FORMAT] = (void*)rt_format;

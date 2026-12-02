@@ -161,6 +161,15 @@ struct Ins {
   int ic = 0;
   std::vector<int> args;
 };
+inline int vecBoxSize(const Ins& box) {
+  if (box.op == COLLECT && box.sub == H_VEC8) return F32_LANES;
+  return box.op == HELPER && box.sub >= H_VEC2 && box.sub <= H_VEC4 ? box.sub - H_VEC2 + 2 : 0;
+}
+inline Ins vecBox(std::vector<int> components) {
+  size_t n = components.size();
+  if (n == F32_LANES) return {.op = COLLECT, .sub = H_VEC8, .k = F32_LANES, .args = std::move(components)};
+  return {.op = HELPER, .sub = uint8_t(H_VEC2 + n - 2), .args = std::move(components)};
+}
 struct Block {
   std::vector<int> code;  // phis first, then instructions, the terminator last
   std::vector<int> preds;
@@ -237,6 +246,12 @@ struct Func {
 
   int R(int v) const { while (v >= 0 && fwd[v] >= 0) v = fwd[v]; return v; }
   std::vector<int> packedBinary(int op, const std::vector<int>& left, const std::vector<int>& right) {
+    if (left.size() == F32_LANES) {
+      auto lo = packedBinary(op, {left.begin(), left.begin() + 4}, {right.begin(), right.begin() + 4});
+      auto hi = packedBinary(op, {left.begin() + 4, left.end()}, {right.begin() + 4, right.end()});
+      lo.insert(lo.end(), hi.begin(), hi.end());
+      return lo;
+    }
     auto pack = [&](const std::vector<int>& lanes) {
       const Ins& first = ins[R(lanes.front())];
       if (first.op == FLANE && first.sub == 0) {

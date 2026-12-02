@@ -74,6 +74,12 @@ fn lanesTotal(a: f32x8, b: f32x8): f32 {
   return (a + b).sum()
 }
 
+fn foldLanes(xs: f32s, chunks: num): f32 {
+  var totals: f32x8 = f32x8(0)
+  for i in 0..chunks { totals = totals + f32x8(xs, i * 8) * 0.5 }
+  return totals.sum()
+}
+
 test "f32x8 makes an explicit lane accumulator" {
   var xs = f32s([1, 2, 3, 4, 5, 6, 7, 8, 9])
   var v = f32x8(xs, 1)
@@ -87,6 +93,11 @@ test "f32x8 makes an explicit lane accumulator" {
   expect prior[7] == 9 && v[7] == 2 && v[0] == 2
   expect freeze(v) == v
   expect err(fn() { f32x8(xs, 2) }).has("needs eight elements")
+  var more = f32s(66)
+  for i in 0..more.len() { more[i] = i + 1 }
+  for i in 0..30 { expect foldLanes(more, 8) == 1040 }
+  expect foldLanes(more, 0) == 0
+  expect err(fn() { foldLanes(more, 9) }).has("needs eight elements")
 }
 
 test "a buffer type in annotations" {

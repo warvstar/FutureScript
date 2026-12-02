@@ -1302,11 +1302,11 @@ struct Compiler : Gen, Namespaces {
   // a vector's kind ('2' '3' '4': a declared vector's, or what the compiler takes one to be): its size, else 0
   // a vector's methods the optimizing tier computes: length, dot, distance, normalize, cross
   static int vecSym(int i) {
-    static const int s[] = {intern("length"), intern("dot"), intern("distance"), intern("normalize"), intern("cross")};
+    static const int s[] = {intern("length"), intern("dot"), intern("distance"), intern("normalize"), intern("cross"), intern("sum")};
     return s[i];
   }
-  static int vecKind(char k) { return k >= '2' && k <= '4' ? k - '0' : 0; }
-  static int vectorShape(char k) { return k == '8' ? F32_LANES : k >= 'A' && k <= 'C' ? k - 'A' + 12 : vecKind(k); }
+  static int vecKind(char k) { return (k >= '2' && k <= '4') || k == '8' ? k - '0' : 0; }
+  static int vectorShape(char k) { return k >= 'A' && k <= 'C' ? k - 'A' + 12 : vecKind(k); }
   static char vectorKind(int shape) { return shape >= 12 ? char('A' + shape - 12) : shape >= 2 ? char('0' + shape) : 0; }
   // v.x, v.zyx: the components a swizzle names, if each is below n (else 0)
   static int swizzleOf(int sym, int n) {
@@ -1494,7 +1494,8 @@ struct Compiler : Gen, Namespaces {
     int base = slot(), vm = std::exchange(vecMethod, 0);
     st(0, base);
     int n = exprList(')', false, vals, origins, !super);
-    if (vm && n == (sym == vecSym(0) || sym == vecSym(3) ? 0 : 1)) return vecHint = vm, callWindow(base, n, sym, super), vecHint = 0, void();
+    if (vm && n == (sym == vecSym(0) || sym == vecSym(3) || sym == vecSym(5) ? 0 : 1))
+      return vecHint = vm, callWindow(base, n, sym, super), vecHint = 0, void();
     if (n < 0) return spreadCall(base, sym);
 #if FUT_OPT_TU
     if (!super && inlineMethod(sym, base, n)) return;
@@ -1530,10 +1531,11 @@ struct Compiler : Gen, Namespaces {
     int base = slot();
     gmem(0, g.slot), st(0, base);
     int n = exprList(')');
-    if (n == 1 && size == F32_LANES) return callWindow(base, n, 0, false);
+    if (n == 1 && size == F32_LANES)
+      return vecHint = VH_FILL << 4 | size, callWindow(base, n, 0, false), vecHint = 0, void();
     if (n == 2 && size == F32_LANES) {
       gmem(0, findGlobal(intern("f32x8@load"))->slot), st(0, base);
-      return callWindow(base, n, 0, false);
+      return vecHint = VH_LOAD << 4 | size, callWindow(base, n, 0, false), vecHint = 0, void();
     }
     if (size != F32_LANES && n == size % 10) return vecHint = size < 10 ? VH_MAKE << 4 | size : 0, callWindow(base, n, 0, false), vecHint = 0, void();
     if (n == 1 && size < F32_LANES) {  // vec3f(x): vec@fill(x, 3), every component x (or vec@of's, when x isn't a number)
@@ -2723,7 +2725,8 @@ struct Compiler : Gen, Namespaces {
         // a value of no known kind: the hint's size is VH_ANY (the optimizing tier knows a typed vector field's)
         int vn = !optional && !gpuBody ? vecKind(kindOf(v)) : 0, vk = !optional && !gpuBody && !kindOf(v) ? VH_ANY : vn;
         int sw = vk && !isCall ? swizzleOf(s, vn ? vn : 4) : 0;
-        bool vmeth = vk && isCall && (s == vecSym(0) || s == vecSym(1) || s == vecSym(2) || s == vecSym(3) || (s == vecSym(4) && vk != 2 && vk != 4));
+        bool vmeth = vk && isCall && (s == vecSym(0) || s == vecSym(1) || s == vecSym(2) || s == vecSym(3) ||
+                                    s == vecSym(5) || (s == vecSym(4) && (vk == 3 || vk == VH_ANY)));
         load(v);
         Cond no;
         auto facts = F->facts;

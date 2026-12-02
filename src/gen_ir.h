@@ -470,12 +470,8 @@ struct Gen : CState {
   // vecHint), its components (numbers, each an f32) are computed on, and each result boxed (H_VEC2 .. H_VEC4);
   // Passes::vecBoxes keeps a loop's vector as its numbers. An operand's components are read behind a check of its
   // header (a failure resumes pass 2 here), so a wrong guess costs a deopt, not a wrong answer.
-  static int vecBoxSize(const ir::Ins& c) { return c.op == ir::HELPER && c.sub >= H_VEC2 && c.sub <= H_VEC4 ? c.sub - H_VEC2 + 2 : 0; }
-  int vecMake(const std::vector<int>& cs) {
-    ir::Ins in{.op = ir::HELPER, .sub = (uint8_t)(H_VEC2 + (int)cs.size() - 2)};
-    in.args = cs;
-    return add(std::move(in));
-  }
+  static int vecBoxSize(const ir::Ins& c) { return ir::vecBoxSize(c); }
+  int vecMake(const std::vector<int>& cs) { return add(ir::vecBox(cs)); }
   std::unordered_map<int, int> vecFields;  // a field read's value, of a field declared a vector of n: n
   int vecSize(int v) {  // a vector of n this code made or read from a field declared one: n, else 0
     v = fn.R(v);
@@ -496,7 +492,7 @@ struct Gen : CState {
     std::vector<int> out;
     if (c.op == ir::CONST) {
       const Vec* x = as<Vec>((V)c.k);
-      float k[4];
+      float k[F32_LANES];
       for (int i = 0; i < n; i++) k[i] = x->c[i];
       for (int i = 0; i < n; i++) out.push_back(fn.konst(box((double)k[i])));
       return out;
@@ -539,15 +535,53 @@ struct Gen : CState {
     if (!rn) rn = vecSize(b);
     if ((!ln && !rn) || (ln && rn && ln != rn)) return -1;
     int n = ln ? ln : rn;
+    if (n == F32_LANES && op == O_MOD) return -1;
     if ((ln && !vecCan(a, n)) || (rn && !vecCan(b, n))) return -1;
     if (op == O_EQ || op == O_NE) return ln && rn ? vecCompare(op, a, b, n) : -1;
     std::vector<int> x, y;
     if (ln) x = vecComps(a, n); else a = lnum ? a : guardNum(a);
     if (rn) y = vecComps(b, n); else b = rnum ? b : guardNum(b);
+    if (n == F32_LANES) {
+      if (!ln) x.assign(n, f32Round(a));
+      if (!rn) y.assign(n, f32Round(b));
+      return vecMake(ir::packedFloats() ? fn.packedBinary(op, x, y) : vecScalarOp(op, x, y));
+    }
     if (ln && rn && op <= O_DIV && ir::packedFloats()) return vecMake(fn.packedBinary(op, x, y));
     std::vector<int> r;
     for (int k = 0; k < n; k++) r.push_back(vecComp(op, ln ? x[k] : a, rn ? y[k] : b));
     return vecMake(r);
+  }
+  std::vector<int> vecScalarOp(int op, const std::vector<int>& x, const std::vector<int>& y) {
+    std::vector<int> r;
+    for (size_t k = 0; k < x.size(); ++k) r.push_back(vecComp(op, x[k], y[k]));
+    return r;
+  }
+  std::vector<int> loadLanes(int buffer, int index) {
+    auto check = [&](ir::Ins branch) { targets[seq - 1].push_back(fn.branch(branch)); };
+    check({.sub = ir::C_BUFET, .a = buffer, .k = 'f'});
+    int len = add({.op = ir::BUFLEN, .ty = ir::NUM, .a = buffer});
+    check({.sub = ir::C_INBOUNDS, .a = index, .b = len});
+    int at = add({.op = ir::INTOF, .a = index});
+    int last = add({.op = ir::IADD, .a = at, .b = rawK(F32_LANES - 1)});
+    int count = add({.op = ir::BUFLEN, .sub = 4, .a = buffer});
+    check({.sub = ir::C_INBOUNDS, .flags = 1, .a = last, .b = count});
+    int base = add({.op = ir::BUFBASE, .a = buffer});
+    std::vector<int> lanes;
+    if (ir::packedFloats()) {
+      int offset = add({.op = ir::IBIN, .sub = O_MUL, .a = at, .b = rawK(4)});
+      int lo = add({.op = ir::IADD, .a = base, .b = offset});
+      int hi = add({.op = ir::IADD, .a = lo, .b = rawK(16)});
+      for (int address : {lo, hi}) {
+        int pack = add({.op = ir::FPACK, .ty = ir::V128, .sub = 4, .a = address});
+        for (uint8_t lane = 0; lane < 4; ++lane) lanes.push_back(add({.op = ir::FLANE, .ty = ir::NUM, .sub = lane, .a = pack}));
+      }
+    } else {
+      for (int k = 0; k < F32_LANES; ++k) {
+        int i = k ? add({.op = ir::IADD, .a = at, .b = rawK(k)}) : at;
+        lanes.push_back(add({.op = ir::ELEM, .ty = ir::NUM, .sub = 'f', .flags = 1, .a = base, .b = i}));
+      }
+    }
+    return lanes;
   }
   static int swizzleAt(int sym, int* at) {  // v.x, v.zyx: the components' indices (compile.cpp's swizzleOf checked it)
     const std::string& s = symName(sym);
@@ -560,11 +594,13 @@ struct Gen : CState {
   bool vecCall(int base) {
     int what = vecHint >> 4, n = vecHint & 15;
     if (!what || what == VH_SWIZZLE || !(pass == 1 && speculate)) return false;
-    std::vector<int> a = slots(base, what == VH_MAKE ? n + 1 : what == VH_FILL ? 3 : 5);
+    int args = what == VH_MAKE ? n + 1 : what == VH_FILL ? (n == F32_LANES ? 2 : 3) : what == VH_LOAD ? 3 : 5;
+    std::vector<int> a = slots(base, args);
     auto numArg = [&](int v) { return numVal(v) ? v : guardNum(v); };
     auto kOf = [&](int v, double& d) { const ir::Ins& c = fn.ins[fn.R(v)]; return c.op == ir::CONST && isNum((V)c.k) ? (d = num((V)c.k), true) : false; };
     std::vector<int> cs;
-    if (what == VH_MAKE || what == VH_FILL) {
+    if (what == VH_LOAD) cs = loadLanes(a[1], numArg(a[2]));
+    else if (what == VH_MAKE || what == VH_FILL) {
       for (int k = 0; k < n; k++) cs.push_back(f32Round(numArg(a[what == VH_MAKE ? 1 + k : 1])));
     } else {
       double sym, op, idx;
@@ -597,7 +633,7 @@ struct Gen : CState {
   bool vecMethodCall(int base, int sym) {
     int n = vecHint & 15, m = -1;
     if (vecHint >> 4 != VH_METHOD || !(pass == 1 && speculate)) return false;
-    for (const char* nm : {"length", "dot", "distance", "normalize", "cross"}) { m++; if (sym == intern(nm)) break; }
+    for (const char* nm : {"length", "dot", "distance", "normalize", "cross", "sum"}) { m++; if (sym == intern(nm)) break; }
     bool two = m == 1 || m == 2 || m == 4;
     std::vector<int> a = slots(base, two ? 2 : 1);
     if (n == VH_ANY) n = vecSize(a[0]);  // (a receiver of no known kind: one this code knows is a vector, or the call)
@@ -608,7 +644,8 @@ struct Gen : CState {
     auto sum = [&](auto term) { int d = term(0); for (int k = 1; k < n; k++) d = f(O_ADD, d, term(k)); return d; };
     auto sq = [&](int k) { return f(O_MUL, x[k], x[k]); };
     int r;
-    if (m == 0) r = root(sum(sq));
+    if (m == 5) r = sum([&](int k) { return x[k]; });
+    else if (m == 0) r = root(sum(sq));
     else if (m == 1) r = sum([&](int k) { return f(O_MUL, x[k], y[k]); });
     else if (m == 2) r = root(sum([&](int k) { int e = f(O_SUB, x[k], y[k]); return f(O_MUL, e, e); }));
     else if (m == 3) {
