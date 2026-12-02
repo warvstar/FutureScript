@@ -43,6 +43,7 @@ struct CpuLowering {
   int orderedReturn = -1, orderedStoreLeaves = 0, nextOrderedColumn = 0;
   int orderedFault = -1, nextFaultSite = 0;
   bool orderedCommitting = false, orderedTexture = false;
+  std::vector<uint8_t> orderedFloatLocals;
   std::vector<int> orderedContinues, orderedFaultEdges;
   std::vector<int> nextLane;
 
@@ -105,17 +106,26 @@ struct CpuLowering {
   }
   Value readOrderedLocal(int id, int type) {
     int column = orderedLocalColumn(id);
+    if (orderedFloatLocals[id]) {
+      int word = loadOrdered(column, U32);
+      return {typedArgument(helper(H_GPUMATH, {word, -1, -1, integer(B_FROM_BITS)}), F32)};
+    }
     Value out;
     if (!cpuLeaves(unit, type, [&](int leaf) { out.push_back(loadOrdered(column++, leaf)); return true; }))
       return unsupportedValue();
     return out;
   }
-  void writeOrderedLocal(int id, const Value& value) {
+  void writeOrderedLocal(int id, int initializer) {
     if (!supported) return;
     const Fn& fn = *frames.back().fn;
     if (id < (int)fn.types.size()) { unsupported(); return; }
     int column = orderedLocalColumn(id);
     if (!cpuLeaves(unit, fn.slots[id].ty, [](int) { return true; })) { unsupported(); return; }
+    if (orderedFloatLocals[id]) {
+      saveOrdered(column, readFloatBits(initializer));
+      return;
+    }
+    Value value = expression(initializer);
     for (int v : value) saveOrdered(column++, v);
   }
   Value read(int base, int n) {
@@ -606,6 +616,8 @@ struct CpuLowering {
     const Node& n = unit.nodes[index];
     if (n.ty != F32) return false;
     if (constantFloat(index)) return observed;
+    if (n.op == LOCAL && frames.size() <= 1 && (size_t)n.a < orderedFloatLocals.size())
+      return orderedFloatLocals[n.a];
     if (n.op == BUILTIN && n.a == B_FROM_BITS) return true;
     if (n.op == NEG) return canReadFloatBits(unit.kid(n, 0), observed);
     if (n.op == SELECT) return canReadFloatBits(unit.kid(n, 1), observed) && canReadFloatBits(unit.kid(n, 2), observed);
@@ -623,6 +635,7 @@ struct CpuLowering {
     ir.line = n.line;
     if (constantFloat(index))
       return integer(std::bit_cast<uint32_t>((float)std::bit_cast<double>(cpuScalarConstant(unit, index))));
+    if (n.op == LOCAL) return loadOrdered(orderedLocalColumn(n.a), U32);
     if (n.op == BUILTIN) return scalarExpression(unit.kid(n, 0));
     if (n.op == NEG) return bits(O_BXOR, readFloatBits(unit.kid(n, 0)), integer(0x80000000));
     if (n.op == BIN) {
@@ -639,6 +652,31 @@ struct CpuLowering {
     if (!supported) return 0;
     int leaf = place.node == index ? -1 : storageLeaf(place);
     return readStorage(*place.buffer, element, place.node, true, leaf).front();
+  }
+  void prepareOrderedFloatLocals(const Fn& root) {
+    orderedFloatLocals.resize(root.slots.size());
+    for (size_t i = root.types.size(); i < root.slots.size(); ++i)
+      orderedFloatLocals[i] = root.slots[i].ty == F32;
+    std::vector<std::pair<int, int>> writes;
+    std::vector<int> todo{root.body};
+    while (!todo.empty()) {
+      const Node& n = unit.nodes[todo.back()];
+      todo.pop_back();
+      if (n.op == VAR && orderedFloatLocals[n.a]) writes.push_back({n.a, unit.kid(n, 0)});
+      if (n.op == FOR) orderedFloatLocals[n.a] = false;  // Its increment is emitted by the loop.
+      if (n.op == ASSIGN) {
+        const Node& target = unit.nodes[unit.kid(n, 0)];
+        if (target.op == LOCAL && orderedFloatLocals[target.a]) writes.push_back({target.a, unit.kid(n, 1)});
+      }
+      for (int i = 0; i < n.nk; ++i) todo.push_back(unit.kid(n, i));
+    }
+    // Keep raw words only for locals whose every assignment preserves them.
+    // A loop may refer to its own slot or another slot assigned later.
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (auto [slot, rhs] : writes) if (orderedFloatLocals[slot] && !canReadFloatBits(rhs, true))
+        orderedFloatLocals[slot] = false, changed = true;
+    }
   }
   // Stage f32 leaves as words. Widening them for an ordinary value operation
   // would change signaling NaNs before a byte-backed aggregate store.
@@ -1319,7 +1357,7 @@ struct CpuLowering {
         for (int i = 0; i < n.nk && supported; ++i) active = orderedStatement(child(i), active, lanes);
         return active;
       case VAR:
-        lanes(active, [&] { writeOrderedLocal(n.a, expression(child(0))); });
+        lanes(active, [&] { writeOrderedLocal(n.a, child(0)); });
         return active;
       case IF: {
         int rest = active, finished = integer(0);
@@ -1364,7 +1402,7 @@ struct CpuLowering {
         int target = child(0), rhs = child(1);
         const Node& dst = unit.nodes[target];
         if (dst.op == LOCAL) {
-          lanes(active, [&] { writeOrderedLocal(dst.a, expression(rhs)); });
+          lanes(active, [&] { writeOrderedLocal(dst.a, rhs); });
           return active;
         }
         StoragePlace place = storagePlace(target);
@@ -1405,7 +1443,7 @@ struct CpuLowering {
         int bound = counted ? nextOrderedColumn++ : -1;
         if (counted) {
           lanes(active, [&] { saveOrdered(bound, scalarExpression(child(1))); });
-          lanes(active, [&] { writeOrderedLocal(n.a, expression(child(0))); });
+          lanes(active, [&] { writeOrderedLocal(n.a, child(0)); });
         }
         int remainingLanes = allocate(1), continued = allocate(1);
         ir.write(remainingLanes, active);
@@ -1592,6 +1630,7 @@ struct CpuLowering {
     }
     else {
       ir.cur = entry = ir.newBlock(false, true);
+      prepareOrderedFloatLocals(root);
       int all = integer(-1);
       orderedReturn = allocate(1);
       ir.write(orderedReturn, integer(0));

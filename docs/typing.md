@@ -598,7 +598,8 @@ Step 5, compiled GPU calls and dispatch
   record fields and serial gathers. Observed scalar arithmetic with a finite constant operand also preserves
   the evaluator's rounding and NaN payload in compiled bitcasts and ordered stores. Packed copies and record
   constructors in ordered stores keep raw f32 components through selection and swizzles, preserving signaling
-  NaNs, signed zero and layout padding.
+  NaNs, signed zero and layout padding. Scalar locals keep raw words when every assignment preserves them,
+  including across divergent branches.
 - Draws that combine storage writes with floating-point attachments, more general overlapping writes, other storage layouts,
   dispatch bitcasts after arbitrary floating-point expressions and functions beyond the compiler's size limit still use the existing evaluators.
   More complex texture reads from levels backed by a writable buffer still use the evaluator.

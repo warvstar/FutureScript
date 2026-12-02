@@ -82,8 +82,11 @@ print(words)  // expect: u32s[23, 26, 29, 32, 14]
 
 type Floats = {a: storage<list<f32>>, b: storage<list<f32>>}
 gpu compute(4) fn floatShift(id: ComputeIn, io: Floats) {
-  io.b[id.x] = io.a[id.x] * 2.0
-  io.a[id.x] = f32FromBits(f32Bits(io.b[id.x] + 0.0))
+  var value = io.a[id.x]
+  if value > 0.0 { value = -(-value) }
+  io.b[id.x] = value * 2.0
+  var shifted = io.b[id.x]
+  io.a[id.x] = f32FromBits(f32Bits(shifted + 0.0))
 }
 fn floatWords(profile) {
   var bits = u32s([0x7fa12345, 0xffc12345, 0x80000000, 0x3f800000, 0x40000000])
