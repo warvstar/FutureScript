@@ -1772,6 +1772,10 @@ test "compiled subgroup meetings replay reads and apply each write once" {
   var c = {values: u32s(input), output: u32s(12)}
   gpuDispatch(cpuMeetings, {workgroups: 2, groups: {CpuMeetings: c}, subgroupSize: 4, threads: 2})
   expect c.values == b.values && c.output == b.output
+  c = {values: input, output: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]}
+  gpuDispatch(cpuMeetings, {workgroups: 2, groups: {CpuMeetings: c}, subgroupSize: 4})
+  expect c.values == [16, 17, 18, 19, 4, 5, 16, 17, 18, 19, 4, 5]
+  expect c.output == [117, 134, 152, 151, 5, 4, 117, 134, 152, 151, 5, 4]
 }
 
 type CpuTile = {values: workgroup<list<u32>, 4>, total: workgroup<atomic<u32>>}
@@ -1851,6 +1855,9 @@ test "compiled serial dispatch checks scattered atomic indices in source order" 
     gpuDispatch(cpuIndexed, {workgroups: 2, groups: {CpuIndexed: a}})
   }).has("CpuIndexed.at[i] is a u32")
   expect a.counts == u32s([1, 1]) && a.total[0] == -2
+  a = {at: [1, 0, 1, 0, 0, 1, 1, 0], counts: [0, 0], total: 0, out: [0, 0, 0, 0, 0, 0, 0, 0]}
+  gpuDispatch(cpuIndexed, {workgroups: 2, groups: {CpuIndexed: a}})
+  expect a.counts == [4, 4] && a.total == -8 && a.out == [0, 0, 1, 1, 2, 2, 3, 3]
 }
 
 type CpuGridInput = {bias: u32, base: u32}
@@ -1904,6 +1911,11 @@ test "compiled storage records share the packed field offsets and retain padding
   for r in gpuUnpack(cpuRecords, "CpuRecords.records", a) {
     expect r == {count: 0, point: vec3f(6, 1, 4), tag: i64(9007194959773697)}
   }
+  var other = {count: record.count, point: record.point, tag: record.tag}
+  var copies = [other, other, other, other]
+  gpuDispatch(cpuRecords, {workgroups: 1, groups: {CpuRecords: {records: records}}})
+  gpuDispatch(cpuRecords, {workgroups: 1, groups: {CpuRecords: {records: copies}}, lanes: 1})
+  expect records == copies && record.count == 3
 }
 
 type CpuHalfStorage = {samples: storage<list<f16>>, records: storage<list<Half>>}

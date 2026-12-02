@@ -281,8 +281,9 @@ inline bool cpuCoordinated(const Unit& u, bool serial = false) {
   return false;
 }
 inline constexpr uint64_t CPU_SYNC_READ = UINT64_MAX, CPU_SYNC_WRITE = UINT64_MAX - 1, CPU_SYNC_BOUNDS = 1ull << 63;
-inline constexpr uint64_t CPU_STORAGE_BOXED = 1ull << 32, CPU_READ_INDEXED = 1ull << 32;
-inline constexpr int CPU_DIAGNOSTIC_SHIFT = 33;
+inline constexpr uint64_t CPU_STORAGE_BOXED = 1ull << 32;
+inline constexpr uint64_t CPU_VALUE_INDEXED = 1ull << 32, CPU_VALUE_WRITE = 1ull << 33;
+inline constexpr int CPU_VALUE_SITE_SHIFT = 34;
 inline constexpr int CPU_CONFIG_LEAVES = 3;
 const char* tyName(const Unit& u, int t);
 int byteSize(const Unit& u, int t);  // its size in a buffer, as WGSL lays it out (gpu_eval.cpp)

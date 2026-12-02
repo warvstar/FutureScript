@@ -34,7 +34,7 @@ struct CpuLowering {
   bool readsResources = false, serialDispatch = false, coordinated = false;
   int invocation = -1, subgroupLane = -1, clippedLength = -1;
   int meetingContext = -1, workgroupLane = -1;
-  int readonlyUnit = -1;
+  int resourceUnit = -1;
   int fragmentLane = -1, discardFlags = -1, derivativeContext = -1;
   std::vector<int> nextLane;
 
@@ -324,12 +324,12 @@ struct CpuLowering {
     int b = n.nk > 2 ? scalarExpression(unit.kid(n, 2)) : -1;
     int element = place.op == INDEX ? storageIndex(*resource, target, true) : integer(0);
     if (!supported || (place.op != INDEX && !resource->binding.workgroupElements && !serialDispatch)) return unsupportedValue();
-    int at = storageStart(*resource, element), type = atomicOf(place.ty);
+    int type = atomicOf(place.ty);
     if (n.b == A_STORE) {
-      storeStorage(*resource, type, at, a);
+      writeStorage(*resource, element, target, {a});
       return {};
     }
-    int old = loadStorage(*resource, type, at);
+    int old = readStorage(*resource, element, target).front();
     int next = a, exchanged = -1;
     switch (n.b) {
       case A_LOAD: return {old};
@@ -349,7 +349,7 @@ struct CpuLowering {
       default: return unsupportedValue();
     }
     // Only independent or workgroup-private storage can run on multiple workers.
-    storeStorage(*resource, type, at, next);
+    writeStorage(*resource, element, target, {next});
     if (n.ty == VOID) return {};
     return exchanged < 0 ? Value{old} : Value{old, exchanged};
   }
@@ -368,16 +368,27 @@ struct CpuLowering {
       out.push_back(loadStorage(resource, leaf.type, storageOffset(resource, start, leaf.offset)));
     return out;
   }
+  int storageValue(const Buffer& resource, int index, int site, const Value* write = nullptr) {
+    Value args{resourceUnit, resource.base, index};
+    uint64_t mode = (uint32_t)resource.binding.element;
+    if (unit.nodes[site].op == INDEX) mode |= CPU_VALUE_INDEXED;
+    if (serialDispatch) {
+      args.push_back(coordinated ? meetingContext : integer(0));
+      args.push_back(coordinated ? workgroupLane : integer(0));
+      mode |= ((uint64_t)site + 1) << CPU_VALUE_SITE_SHIFT;
+    }
+    if (write) {
+      mode |= CPU_VALUE_WRITE;
+      args.insert(args.end(), write->begin(), write->end());
+    } else args.resize(std::max(args.size(), resource.binding.layout.leaves.size()), index);
+    return ir.add({.op = ir::COLLECT, .sub = H_GPUVALUE, .k = (int64_t)mode, .args = std::move(args)});
+  }
   Value readStorage(const Buffer& resource, int index, int site) {
     if (resource.boxed < 0) return readPacked(resource, index);
     const auto& leaves = resource.binding.layout.leaves;
     return select(compare(O_EQ, resource.boxed, integer(0), U32), (int)leaves.size(),
                   [&] { return readPacked(resource, index); }, [&] {
-      Value args{readonlyUnit, resource.base, index};
-      args.resize(std::max(args.size(), leaves.size()), index);
-      uint64_t type = (uint32_t)resource.binding.element | (unit.nodes[site].op == INDEX ? CPU_READ_INDEXED : 0);
-      if (serialDispatch) type |= ((uint64_t)site + 1) << CPU_DIAGNOSTIC_SHIFT;
-      int result = ir.add({.op = ir::COLLECT, .sub = H_GPUREAD, .k = (int64_t)type, .args = std::move(args)});
+      int result = storageValue(resource, index, site);
       if (!serialDispatch) require(ir.branch({.sub = ir::C_NEBITS, .a = result, .k = (int64_t)ABSENT}));
       Value out;
       for (size_t i = 0; i < leaves.size(); ++i) {
@@ -393,6 +404,15 @@ struct CpuLowering {
     if (leaves.size() != value.size()) { unsupported(); return; }
     for (size_t i = 0; i < leaves.size(); ++i)
       storeStorage(resource, leaves[i].type, storageOffset(resource, start, leaves[i].offset), value[i]);
+  }
+  void writeStorage(const Buffer& resource, int index, int site, const Value& value) {
+    if (resource.boxed < 0) return writePacked(resource, index, value);
+    int boxed = compare(O_EQ, resource.boxed, integer(0), U32);
+    writePacked(resource, index, value);
+    int done = ir.jumpFwd();
+    ir.label(std::array<int, 1>{boxed});
+    storageValue(resource, index, site, &value);
+    ir.label(std::array<int, 1>{done});
   }
   Value derivative(int node, const Value& input, int count) {
     if (invocation >= 0) return unsupportedValue();
@@ -720,14 +740,14 @@ struct CpuLowering {
     if (n.op == FIELD)
       if (const Buffer* resource = storage(n); resource && (resource->binding.workgroupElements || serialDispatch) &&
           !resource->binding.uniform && !isArray(n.ty)) {
-        writePacked(*resource, integer(0), value);
+        writeStorage(*resource, integer(0), target, value);
         return;
       }
     if (n.op == INDEX)
       if (Buffer* resource = storage(unit.nodes[base])) {
         int at = storageIndex(*resource, target, true);
         if (!supported) return;
-        writePacked(*resource, at, value);
+        writeStorage(*resource, at, target, value);
         return;
       }
     if ((n.op == FIELD && !isStruct(type)) ||
@@ -934,7 +954,7 @@ struct CpuLowering {
           if (b.space == UNIFORM) buffers.push_back({{t - GROUP, field, b.ty, true}, -1, -1, take(b.ty)});
           else if (b.space != STORAGE) buffers.push_back({{t - GROUP, field, b.ty, false}, argument(), -1});
           else {
-            if (readonlyUnit < 0) readonlyUnit = ir.param(5);
+            if (resourceUnit < 0) resourceUnit = ir.param(5);
             int base = argument(), info = argument(), length = width32(U32, info);
             int element = isArray(b.ty) ? unit.arrays[b.ty - ARRAY].elem : b.ty;
             buffers.push_back({{t - GROUP, field, element, false, std::move(layout)}, base, length});
@@ -945,7 +965,7 @@ struct CpuLowering {
         args.push_back({ir.konst(NIL)});
       } else args.push_back(take(t));
     }
-    ir.npar = readonlyUnit >= 0 ? 6 : root.stage ? (discardFlags >= 0 ? 5 : 3) : expanded ? 2 : at;
+    ir.npar = resourceUnit >= 0 ? 6 : root.stage ? (discardFlags >= 0 ? 5 : 3) : expanded ? 2 : at;
     Value result = call((int)unit.fns.size() - 1, args);
     if (!supported) return false;
     int ret = ir.konst(NIL);
@@ -981,7 +1001,7 @@ struct CpuLowering {
     int config = ir.param(5), nextArg = CPU_CONFIG_LEAVES;
     auto configAt = [&](int offset) { return ir.add({.op = ir::ELEM, .flags = 1, .a = config, .b = integer(offset)}); };
     int gridX = serial ? configAt(0) : -1, gridY = serial ? configAt(1) : -1;
-    if (serial) readonlyUnit = configAt(2);
+    if (serial) resourceUnit = configAt(2);
     std::vector<Value> parameters(root.types.size());
     for (int i = 0; i < (int)root.types.size(); ++i) {
       if (i != root.immediate && !root.consts[i]) continue;
@@ -1006,7 +1026,7 @@ struct CpuLowering {
       const auto& binding = bindings[i];
       const auto& source = unit.groups[binding.group].bindings[binding.field];
       int boxed = -1;
-      if (serial && source.space == STORAGE && !source.written) {
+      if (serial && source.space == STORAGE) {
         boxed = bits(O_SHR, length, integer(32), true);
         length = width32(U32, length);
       }

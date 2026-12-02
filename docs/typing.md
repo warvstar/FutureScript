@@ -560,11 +560,11 @@ Step 5, compiled GPU calls and dispatch
   Cross-lane subgroup operations and barriers in these kernels use workgroup replay, which retains earlier
   reads and applies each write once. Packed workgroup lists, values and atomics are zeroed for each workgroup.
   Packed storage with data-dependent indexing and contended atomics can run in a compiled serial range.
-  Serial ranges derive 3D invocation IDs from the workgroup grid and read ordinary Fut storage values.
+  Serial ranges derive 3D invocation IDs from the workgroup grid and read and write ordinary Fut storage values,
+  preserving shared reference behavior for lists and maps.
   Dispatches accept const and immediate parameters. Dynamic indices retain their source-located bounds errors.
 - Pure calls compile f32 bitcasts and use the evaluator when a NaN payload needs to be preserved.
-- Draw shaders that write storage, threaded wasm draws and dispatch, writes to unpacked storage values,
-  other storage layouts,
+- Draw shaders that write storage, threaded wasm draws and dispatch, other storage layouts,
   bitcasts in dispatch and functions beyond the compiler's size limit still use the existing evaluators.
   `FUT_GPU_TREE=1` forces the evaluator for comparison on native
   builds. The conformance suite runs both CPU call paths.

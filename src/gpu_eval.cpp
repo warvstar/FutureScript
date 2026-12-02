@@ -3101,6 +3101,19 @@ struct CpuDispatchMeetings {
     }
   } failure;
 };
+static V replayValue(CpuDispatchMeetings& ctx, Run::Meet& m) {
+  if (m.read + 2 > m.reads.size()) {
+    ctx.failure.node = ctx.nodes[m.passed];
+    return 0;
+  }
+  V value = U64of(m.reads.data() + m.read);
+  m.read += 2;
+  return value;
+}
+static void rememberValue(Run::Meet& m, V value) {
+  m.reads.push_back((W)value);
+  m.reads.push_back((W)(value >> 32));
+}
 struct CpuDispatchResources {
   std::array<V, 2 * MAX_CPU_LEAVES> bindings{};
   std::array<V, CPU_CONFIG_LEAVES + MAX_CPU_LEAVES> config{};  // grid, unit pointer, and const and immediate values
@@ -3159,6 +3172,7 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
   auto& values = resources.bindings;  // a uniform's leaves or a storage buffer's base and element count
   V uniformLeaves[MAX_CPU_LEAVES], *nextUniform = uniformLeaves;
   Run layout{u};
+  bool boxedWrites = false, aggregateUniform = false;
   struct Extent { uint64_t start, end; bool writes; };
   std::vector<Extent> extents;
   for (size_t i = 0; i < bindings.size(); ++i) {
@@ -3174,7 +3188,7 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
     auto group = std::find_if(given.begin(), given.end(), [&](const auto& g) { return g.second == b.group; });
     if (group == given.end()) return false;
     const Binding& binding = u.groups[b.group].bindings[b.field];
-    V value = opt(groups[group->first], binding.name.c_str());
+    V groupValue = groups[group->first], value = opt(groupValue, binding.name.c_str());
     if (b.uniform) values[2 * i] = (V)(uintptr_t)nextUniform;
     if (is(value, K::Buf)) {
       const Buf* buf = as<Buf>(value);
@@ -3199,16 +3213,21 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
         values[2 * i + 1] = elements;
       }
     } else if (!b.uniform) {
-      if (!serial || binding.written || isAtomic(b.element)) return false;
+      if (!serial) return false;
       bool array = isArray(binding.ty);
       if (array ? !is(value, K::List) : value == NIL) return false;
       uint64_t elements = array ? as<List>(value)->size() : 1;
       if (elements > UINT32_MAX) return false;
-      values[2 * i] = value;
+      values[2 * i] = array ? value : groupValue;
       values[2 * i + 1] = CPU_STORAGE_BOXED | elements;
+      boxedWrites |= binding.written;
+    } else {
+      aggregateUniform |= is(value, K::Map) || is(value, K::List);
     }
     if (b.uniform && !(nextUniform = cpuUniform(u, value, b.element, nextUniform))) return false;
   }
+  // An ordinary storage record can share a map with an aggregate uniform.
+  if (boxedWrites && aggregateUniform) return false;
   bool coordinates = cpuCoordinated(u, serial);
   if (serial) threads = 1;
   V table = (V)(uintptr_t)values.data();
@@ -3707,26 +3726,56 @@ void frames(Unit& u) {
 }
 }  // namespace gpu
 
-V rt_gpuRead(V* args, uint64_t mode) {
+V rt_gpuValue(V* args, uint64_t mode) {
   const auto& u = *(const gpu::Unit*)(uintptr_t)args[0];
-  V value = args[1];
-  bool indexed = mode & gpu::CPU_READ_INDEXED;
-  int site = (int)(mode >> gpu::CPU_DIAGNOSTIC_SHIFT) - 1;
+  bool indexed = mode & gpu::CPU_VALUE_INDEXED, writing = mode & gpu::CPU_VALUE_WRITE;
+  int type = (int)(uint32_t)mode, site = (int)(mode >> gpu::CPU_VALUE_SITE_SHIFT) - 1;
   bool strict = site >= 0;
+  const auto* field = strict ? &u.nodes[indexed ? u.kid(u.nodes[site], 0) : site] : nullptr;
+  auto name = [&] { return gpu::Run{u}.what(*field) + (indexed ? "[i]" : ""); };
+  auto* ctx = strict ? (gpu::CpuDispatchMeetings*)(uintptr_t)args[3] : nullptr;
+  auto* meeting = ctx ? &ctx->lanes[(size_t)args[4]] : nullptr;
+  bool replaying = meeting && (size_t)meeting->passed < ctx->met.size();
+  int valueType = gpu::isAtomic(type) ? gpu::atomicOf(type) : type;
+  if (writing && ctx && (replaying || ctx->failure.node >= 0)) return NIL;
+  if (!writing && replaying) {
+    V* out = args;
+    gpu::cpuLeaves(u, valueType, [&](int) {
+      *out++ = gpu::replayValue(*ctx, *meeting);
+      return true;
+    });
+    return (V)(uintptr_t)args;
+  }
+  V group = args[1], value = group;
+  List* list = nullptr;
+  size_t at = (size_t)args[2];
   if (indexed) {
-    List* list = as<List>(value);
-    size_t at = (size_t)args[2];
+    list = as<List>(value);
     if (at >= list->size()) {
       if (strict) gpu::Run::indexFail(u.fns.back(), u.nodes[site], "index %ld of a storage list of %ld", at, list->size());
       return ABSENT;
     }
     value = list->compact() ? boxb(list->bits[at]) : list->vals[at];
+  } else if (strict) value = gpu::Run::field(group, intern(field->s));
+  if (writing) {
+    gpu::W words[2 * gpu::MAX_CPU_LEAVES], *out = words;
+    V* parts = args + 5;
+    gpu::cpuLeaves(u, valueType, [&](int t) {
+      uint64_t bits = gpu::gpuLeaf(t, *parts++);
+      if (gpu::isWide(t)) gpu::put64(out, bits), out += 2;
+      else *out++ = (gpu::W)bits;
+      return true;
+    });
+    volatile V updated = gpu::Run{u}.update(value, type, words);
+    if (indexed) list->v()[at] = updated;
+    else if (updated != value) mapPut(as<Map>(group), field->s, updated);
+    return NIL;
   }
   V* out = args;
-  auto write = [&](int type, uint64_t bits) { *out++ = gpu::cpuLeaf(type, bits); };
-  auto name = [&] {
-    const gpu::Node& field = u.nodes[indexed ? u.kid(u.nodes[site], 0) : site];
-    return gpu::Run{u}.what(field) + (indexed ? "[i]" : "");
+  auto write = [&](int t, uint64_t bits) {
+    V v = gpu::cpuLeaf(t, bits);
+    *out++ = v;
+    if (meeting) gpu::rememberValue(*meeting, v);
   };
   if (!gpu::readLeaves(u, value, (int)(uint32_t)mode, name, write, strict)) return ABSENT;
   return (V)(uintptr_t)args;
@@ -3743,17 +3792,8 @@ V rt_gpuSync(V* args, uint64_t mode) {
   bool replaying = m.passed < (int)ctx.met.size();
   if (mode == gpu::CPU_SYNC_WRITE) return !replaying && ctx.failure.node < 0;
   if (mode == gpu::CPU_SYNC_READ) {
-    if (replaying) {
-      if (m.read + 2 > m.reads.size()) {
-        ctx.failure.node = ctx.nodes[m.passed];
-        return args[2];
-      }
-      V value = gpu::U64of(m.reads.data() + m.read);
-      m.read += 2;
-      return value;
-    }
-    m.reads.push_back((gpu::W)args[2]);
-    m.reads.push_back((gpu::W)(args[2] >> 32));
+    if (replaying) return gpu::replayValue(ctx, m);
+    gpu::rememberValue(m, args[2]);
     return args[2];
   }
   if (ctx.failure.node >= 0) return ABSENT;
