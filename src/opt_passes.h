@@ -771,6 +771,7 @@ struct Passes {
           if (ok) switch (i.op) {
             case ir::SLOTS: ok = headerOf(R(i.a)) >= 0; break;
             case ir::NUMOF: ok = (i.flags & 1) || at.conds.count(Key{ir::C_ISNUM, R(i.a), 0}); break;  // (1: proven)
+            case ir::INTOF: ok = i.sub == O_U32 || i.sub == O_I32; break;
             case ir::GETSLOT: {
               int s = R(i.a);  // its slots, of an object whose header (so its slot count) a check made sure of
               int64_t h = f.ins[s].op == ir::SLOTS ? headerOf(R(f.ins[s].a)) : -1;
@@ -1725,6 +1726,7 @@ struct Passes {
         const Ins& i = f.ins[R(v)];
         if (i.op == ir::IBIN && (i.sub == O_I32 || i.sub == O_U32)) return i.sub;
         if (i.op == ir::ELEM && wordType(i)) return i.sub == 'i' ? O_I32 : O_U32;
+        if (i.op == ir::INTOF && i.sub) return i.sub;
         if (i.op == ir::INTOF || i.op == ir::FOFI) return self(self, i.a, depth - 1);
         if (i.op != ir::PHI || i.args.empty() || i.block == L.H) return 0;
         int sign = self(self, i.args[0], depth - 1);
@@ -1852,6 +1854,11 @@ struct Passes {
         }
         return false;
       };
+      auto capture = [&](int v) {
+        int k = int(std::find(invs.begin(), invs.end(), v) - invs.begin());
+        if (k == (int)invs.size()) invs.push_back(v);
+        return k;
+      };
       auto operand = [&](int v, bool m = false) -> int {
         v = R(v);
         if (auto it = node.find(v); it != node.end()) return mask[it->second] == m ? it->second : (ok = false, -1);
@@ -1862,23 +1869,23 @@ struct Passes {
           n = {.op = VN::CONST, .k = v ? f.ins[v].k : 0};
         } else {
           if (ty[v] != ir::NUM || !invariant(L, v, none)) return ok = false, -1;
-          int k = int(std::find(invs.begin(), invs.end(), v) - invs.begin());
-          if (k == (int)invs.size()) invs.push_back(v);
           const Ins& cap = f.ins[v];
-          n = {.op = VN::INV, .sub = uint8_t(cap.op == ir::FROUND || (cap.op == ir::ELEM && cap.sub == 'f')), .k = k};
+          n = {.op = VN::INV, .sub = uint8_t(cap.op == ir::FROUND || (cap.op == ir::ELEM && cap.sub == 'f')), .k = capture(v)};
         }
         return node[v] = add(n);
       };
       auto num = [&](int v) { int n = operand(v); return n >= 0 && !numv[n] ? (ok = false, -1) : n; };
       auto wordNode = [&](int n) {
         const VN& i = vl.nodes[n];
-        return i.op == VN::WCONST || i.op == VN::WBIN || i.op == VN::WSEL ||
+        return i.op == VN::WCONST || i.op == VN::WINV || i.op == VN::WBIN || i.op == VN::WSEL ||
                (i.op == VN::LOAD && (i.sub == 'i' || i.sub == 'u'));
       };
       auto word = [&](int v) -> int {
         v = R(v);
         if (auto it = node.find(v); it != node.end()) return wordNode(it->second) ? it->second : (ok = false, -1);
         if (const Ins* c = rawConstant(v)) return node[v] = add({.op = VN::WCONST, .k = (uint32_t)c->k});
+        if (!inBody[v] && ty[v] == ir::ANY && invariant(L, v, none) && wordExtension(v))
+          return node[v] = add({.op = VN::WINV, .k = capture(v)});
         return ok = false, -1;
       };
       auto compare = [&](int op, int a, int b) {

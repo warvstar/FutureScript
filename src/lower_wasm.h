@@ -1270,6 +1270,7 @@ struct LowerWasm : Passes {
           op = {loop.words ? STORE : STORE_F64, 0, (uint8_t)n.k, reg(n.a), n.c < 0 ? 0 : u32(1 + reg(n.c))};
           break;
         case VN::WCONST: op.imm = (u32)n.k; break;
+        case VN::WINV: break;
         case VN::CONST: case VN::INV:
           if (n.op == VN::CONST && n.k == -1) { op.imm = UINT32_MAX; break; }
           op.op = SPLAT_F64;
@@ -1300,8 +1301,13 @@ struct LowerWasm : Passes {
           break;
         default: no("an unsupported buffer loop operand");
       }
+      u32 descriptor = bufferPlanOffset + sizeof(Plan) + count * sizeof(Node);
       get(FP), i64c(std::bit_cast<int64_t>(op));
-      mem(I64_STORE, 3, bufferPlanOffset + sizeof(Plan) + count * sizeof(Node));
+      mem(I64_STORE, 3, descriptor);
+      if (n.op == VN::WINV) {
+        get(FP), push(i.args[2 + loop.nbase + n.k], I32);
+        mem(I32_STORE, 2, descriptor + offsetof(Node, imm));
+      }
       ++count;
     }
     get(FP), i64c((int64_t)((uint64_t)(loop.words ? 4 : 2) << 32 | count));
@@ -1358,8 +1364,10 @@ struct LowerWasm : Passes {
     std::vector<u32> reg;
     for (const VN& node : loop.nodes) {
       reg.push_back(node.op == VN::STORE ? 0 : newLocal(V128));
-      if (node.op == VN::WCONST) {
-        i32c((int32_t)node.k), simd(17), set(reg.back());  // i32x4.splat
+      if (node.op == VN::WCONST || node.op == VN::WINV) {
+        if (node.op == VN::WCONST) i32c((int32_t)node.k);
+        else push(i.args[2 + loop.nbase + node.k], I32);
+        simd(17), set(reg.back());  // i32x4.splat
         continue;
       }
       if (node.op != VN::INV && node.op != VN::CONST) continue;

@@ -529,3 +529,29 @@ test "hot affine buffer loops preserve bounds errors and overlapping writes" {
   readInterleaved(source, overlap, 0, overlap.len())
   expect overlap[0] == 3 && overlap[1] == 4
 }
+
+fn scaleWords(out: u32s, source: u32s, bias: u32s, count: num, factor: u32) {
+  for i in 0..count { out[i] = source[i] * factor + bias[i] }
+}
+
+test "hot word loops broadcast the current checked scalar and keep the tail" {
+  var count = 67
+  var source = u32s(count)
+  var bias = u32s(count)
+  var out = u32s(count + 1)
+  source.fill(0xffffffff)
+  bias.fill(2)
+  for i in 0..200 {
+    scaleWords(out, source, bias, count, 3)
+    expect out[0] == 0xffffffff && out[count - 1] == 0xffffffff
+    scaleWords(out, source, bias, count, 0xfffffffd)
+    expect out[0] == 5 && out[count - 1] == 5
+  }
+  for i in 0..count { expect out[i] == 5 }
+  expect out[count] == 0
+  scaleWords(out, out, bias, count, 3)
+  for i in 0..count { expect out[i] == 17 }
+  var invalid = -count
+  expect err(fn() { scaleWords(out, source, bias, count, invalid) }).has("u32")
+  expect out[0] == 17
+}

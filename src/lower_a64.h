@@ -787,12 +787,15 @@ struct Lower : Alloc {
       if (node.op == VN::INV) splat(reg[j], getD(i.args[2 + loop.nbase + node.k], 17));
     }
     for (size_t j = 0; j < loop.nodes.size(); ++j) {
-      if (loop.nodes[j].op == VN::WCONST) {
-        imm(16, (u32)loop.nodes[j].k);
-        E(0x4e040e00 | 16 << 5 | reg[j]);  // dup vD.4s, w16
-      } else if (loop.nodes[j].op == VN::CONST) {
-        if (loop.nodes[j].k == -1) E(0x4f07e7e0 | reg[j]);  // mask with every lane set
-        else dimm(reg[j], loop.nodes[j].k), splat(reg[j], reg[j]);
+      const VN& node = loop.nodes[j];
+      if (node.op == VN::WCONST || node.op == VN::WINV) {
+        int r = 16;
+        if (node.op == VN::WCONST) imm(r, (u32)node.k);
+        else r = getX(i.args[2 + loop.nbase + node.k], r);
+        E(0x4e040c00 | r << 5 | reg[j]);  // dup vD.4s, wR
+      } else if (node.op == VN::CONST) {
+        if (node.k == -1) E(0x4f07e7e0 | reg[j]);  // mask with every lane set
+        else dimm(reg[j], node.k), splat(reg[j], reg[j]);
       }
     }
     if (!loop.words) dimm(19, 0x7ff8000000000000ull), splat(19, 19);

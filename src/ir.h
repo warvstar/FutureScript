@@ -45,7 +45,7 @@ enum Op : uint8_t {
   NOT,     // !a
   ADDI,    // a + k, as raw integers (an iteration index)
   IADD,    // a + b, as raw integers (a loop counter's whole-number copy: Passes::intIndices); flags 1: a - b
-  INTOF,   // number a (a whole one, checked: C_WHOLE) as a raw integer (flags 1: checked an int64 only, so maybe past 2^53)
+  INTOF,   // checked number a as a raw integer (sub: O_U32/O_I32 if checked by its type; flags 1: may pass 2^53)
   FOFI,    // raw integer a as a number (a loop counter's number, made from its raw copy: Passes::intIndices)
   GLOAD,   // k: global slot
   GSTORE,  // k: global slot; a
@@ -209,8 +209,9 @@ inline bool isTerm(Op o) { return o == JMP || o == BRANCH || o == RET; }
 // of b, the others' of c. CHECK: each lane of a is a number (not boxed), else VLOOP stops before this vector of
 // iterations (no store before it).
 struct VNode {
-  // Word operations keep the low 32 bits. A shift uses k for its immediate (bit 5: signed right shift).
-  enum Op : uint8_t { LOAD, INV, CONST, BIN, NEG, SQRT, STORE, CMP, AND, ANDN, OR, SEL, CHECK, ROUND, WCONST, WBIN, WCMP, WSEL, FLOOR } op;
+  // Word operations keep the low 32 bits. WINV uses k for the captured scalar index.
+  // A shift uses k for its immediate (bit 5: signed right shift).
+  enum Op : uint8_t { LOAD, INV, CONST, BIN, NEG, SQRT, STORE, CMP, AND, ANDN, OR, SEL, CHECK, ROUND, WCONST, WBIN, WCMP, WSEL, FLOOR, WINV } op;
   uint8_t sub = 0;
   int a = -1, b = -1, c = -1;
   int64_t k = 0;
@@ -226,7 +227,7 @@ struct VLoop {
     if (nzero || nnum) return false;
     for (const VNode& n : nodes) {
       if (words) {
-        if (n.op == VNode::WCONST || n.op == VNode::WBIN || n.op == VNode::WCMP || n.op == VNode::WSEL || n.op == VNode::SEL ||
+        if (n.op == VNode::WCONST || n.op == VNode::WINV || n.op == VNode::WBIN || n.op == VNode::WCMP || n.op == VNode::WSEL || n.op == VNode::SEL ||
             n.op == VNode::AND || n.op == VNode::ANDN || n.op == VNode::OR || (n.op == VNode::CONST && n.k == -1)) continue;
         if ((n.op == VNode::LOAD || n.op == VNode::STORE) && (n.sub == 'i' || n.sub == 'u') && n.c < 0) continue;
         return false;
@@ -276,7 +277,7 @@ struct VLoop {
       last[j] = j;
       for (int input : {n.a, n.b, n.c})
         if (input >= 0) last[input] = j;
-      if (n.op == VNode::INV || n.op == VNode::CONST || n.op == VNode::WCONST) {
+      if (n.op == VNode::INV || n.op == VNode::CONST || n.op == VNode::WCONST || n.op == VNode::WINV) {
         slots[j] = (int)ends.size();
         ends.push_back(count);
       }

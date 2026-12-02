@@ -463,7 +463,7 @@ struct Gen : CState {
     const ir::Ins& word = fn.ins[raw];
     return word.op == ir::IBIN && (word.sub == O_U32 || word.sub == O_I32) ? raw : -1;
   }
-  int rawWhole(int v) {
+  int rawWhole(int v, int checkedKind = 0) {
     v = fn.R(v);
     if (fn.ins[v].op == ir::I32NUM) return fn.R(fn.ins[v].a);
     if (int word = truncatedWord(v); word >= 0) return word;
@@ -471,8 +471,9 @@ struct Gen : CState {
       double d = num((V)c.k);
       if (d == std::trunc(d) && std::fabs(d) < 9007199254740992.0) return add({.op = ir::CONST, .ty = ir::ANY, .flags = 2, .k = (int64_t)d});
     }
-    targets[seq - 1].push_back(fn.branch({.sub = ir::C_WHOLE, .flags = 1, .a = v}));
-    return add({.op = ir::INTOF, .flags = 1, .a = v});  // (flags 1: an int64, maybe past 2^53)
+    if (!checkedKind) targets[seq - 1].push_back(fn.branch({.sub = ir::C_WHOLE, .flags = 1, .a = v}));
+    // A fixed-width operand has already passed its type check.
+    return add({.op = ir::INTOF, .sub = (uint8_t)checkedKind, .flags = uint8_t(!checkedKind), .a = v});
   }
   int numOp(int op, int& a, int& b, bool& lnum, bool& rnum) {
     if ((op != O_MOD && op < O_BAND) || op >= O_U32) return -1;  // (a u32's or i32's: rt_binop, for now)
@@ -811,7 +812,9 @@ struct Gen : CState {
     bool sign = op & O_I32, shift = base == O_SHL || base == O_SHR;
     if (op < O_U32 || base == O_DIV || base == O_MOD || !(pass == 1 && speculate)) return -1;
     a = lnum ? a : guardNum(a), b = rnum ? b : guardNum(b);
-    int x = rawWhole(a), y = rawWhole(b);
+    int kind = sign ? O_I32 : O_U32;
+    int x = rawWhole(a, kindSides & 1 ? kind : 0);
+    int y = rawWhole(b, !shift && (kindSides & 2) ? kind : 0);
     auto k = [&](int64_t c) { return add({.op = ir::CONST, .ty = ir::ANY, .k = c}); };
     auto inRange = [&](int v, bool known, bool count) {
       v = fn.R(v);
