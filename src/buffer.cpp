@@ -154,7 +154,19 @@ template <char ET> V n_buf(V a) {
 V b_fill(V b, V v) {  // b.fill(x) -> b: every element x
   Buf* h = live(b);
   touch(h);
-  for (size_t i = 0; i < h->n; i++) put(h->et, h->p, i, v);
+  if (!h->n) return b;
+  put(h->et, h->p, 0, v);
+  size_t element = bufElem(h->et);
+  if (element == 1) memset(h->p + 1, h->p[0], h->n - 1);
+  else {
+    // The first store checked and rounded the value. Repeat its exact bytes.
+    size_t bytes = h->n * element;
+    for (size_t filled = element; filled < bytes;) {
+      size_t count = std::min(filled, bytes - filled);
+      memcpy(h->p + filled, h->p, count);
+      filled += count;
+    }
+  }
   return b;
 }
 V b_toList(V b) {
