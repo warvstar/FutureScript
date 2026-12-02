@@ -3345,6 +3345,33 @@ static bool crewRun(uint32_t n, FnRef<void(uint32_t)> job) {
   pthread_mutex_unlock(&crew.one);
   return true;
 }
+static bool enterCompiledWorker(const VM* caller) {
+  static TLS std::unique_ptr<VM> worker;
+  if (!worker) {
+#if __wasm__
+    pthread_attr_t attrs;
+    void* stack;
+    size_t bytes;
+    if (pthread_getattr_np(pthread_self(), &attrs)) return false;
+    int err = pthread_attr_getstack(&attrs, &stack, &bytes);
+    pthread_attr_destroy(&attrs);
+    if (err || bytes <= (16 << 10)) return false;
+#endif
+    worker.reset(new VM);
+    vm = worker.get();
+    vm->poll = vm->txn = 0;
+    vm->handler = nullptr;
+    memcpy(vm->helpers, caller->helpers, sizeof vm->helpers);
+#if __wasm__
+    stackTop = (uintptr_t*)((char*)stack + bytes);
+    vm->limit = (char*)stack + (16 << 10);
+#else
+    threadInit(), jitForked();
+#endif
+  } else vm = worker.get();
+  vmSwitched();
+  return true;
+}
 #endif
 
 #if GPU_THREADS
@@ -3698,33 +3725,7 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
       }
     };
     auto part = [&](uint32_t t) {
-      if (t) {
-        // The compiled range only accesses validated buffers, registers and numeric helpers.
-        static TLS std::unique_ptr<VM> worker;
-        if (!worker) {
-#if __wasm__
-          pthread_attr_t attrs;
-          void* stack;
-          size_t bytes;
-          if (pthread_getattr_np(pthread_self(), &attrs)) { deferred[t] = 1; return; }
-          int err = pthread_attr_getstack(&attrs, &stack, &bytes);
-          pthread_attr_destroy(&attrs);
-          if (err || bytes <= (16 << 10)) { deferred[t] = 1; return; }
-#endif
-          worker.reset(new VM);
-          vm = worker.get();
-          vm->poll = vm->txn = 0;
-          vm->handler = nullptr;
-          memcpy(vm->helpers, caller->helpers, sizeof vm->helpers);
-#if __wasm__
-          stackTop = (uintptr_t*)((char*)stack + bytes);
-          vm->limit = (char*)stack + (16 << 10);
-#else
-          threadInit(), jitForked();
-#endif
-        } else vm = worker.get();
-        vmSwitched();
-      }
+      if (t && !enterCompiledWorker(caller)) { deferred[t] = 1; return; }
       run(t);
       if (t) vm = nullptr;
     };
@@ -4029,13 +4030,57 @@ V n_gpuDispatch(V f, V o) {
   return NIL;
 }
 
+static uint64_t compiledMap(const Unit& u, void* code, float* data, const W* rest, int each,
+                            uint64_t elements, uint64_t first, uint64_t end) {
+  const Fn& fn = u.fns.back();
+  bool expanded = cpuExpanded(u, fn);
+  V args[MAX_CPU_LEAVES]{}, result[4];
+  const W* word = rest + each;
+  V* next = args + each;
+  for (size_t i = 1; i < fn.types.size(); ++i) {
+    if (!cpuLeaves(u, fn.types[i], [&](int t) {
+      if ((t == F32 || t == F16) && std::isnan(F(*word))) return false;
+      *next++ = cpuLeaf(t, isWide(t) ? U64of(word) : *word);
+      word += isWide(t) ? 2 : 1;
+      return true;
+    })) return first;
+  }
+  V frame[8] = {(V)(uintptr_t)args, (V)(uintptr_t)result, 1, 0, 0, (V)(uintptr_t)&u};
+  float staged[4 * CPU_DISPATCH_LANES];
+  for (; first < end; ++first) {
+    uint64_t offset = first * CPU_DISPATCH_LANES;
+    int count = (int)std::min<uint64_t>(CPU_DISPATCH_LANES, elements - offset);
+    float* begin = data + offset * each;
+    for (int lane = 0; lane < count; ++lane) {
+      for (int c = 0; c < each; ++c) {
+        float value = begin[lane * each + c];
+        if (std::isnan(value)) return first;
+        args[c] = box((double)value);
+      }
+      V value = vmEnter(code, expanded ? frame : args);
+      if (value == ABSENT) return first;
+      for (int c = 0; c < each; ++c) {
+        float x = (float)num(expanded ? result[c] : value);
+        if (std::isnan(x)) return first;
+        staged[lane * each + c] = x;
+      }
+    }
+    // A failed call or a NaN can require the original lane evaluator. Publish
+    // only complete batches so retrying sees the same arguments and storage.
+    memcpy(begin, staged, sizeof(float) * count * each);
+  }
+  return first;
+}
+
 // gpuMap(f, data, args, o): f, a gpu fn (x: T, ...): T, over data (an f32s, T's numbers an element) in place, in
 // gangs on the CPU, and natively on the cores (o nil, or {threads: n}; by the work if not given); args are f's other
 // parameters, the same for every element. What g.map does on a GPU, where f is exact the same bits (std/gpu's placement runs it here).
 V n_gpuMap(V f, V data, V args, V o) {
   V threadsV = is(o, K::Map) ? opt(o, "threads") : NIL;
   if (!is(f, K::Fn)) ERR("@argument gpuMap(f, data, args): f is a gpu fn, got %s", typeName(f));
-  std::shared_ptr<const Unit> p = gpuUnitOf(as<::Fn>(f)->name);
+  void* code;
+  bool effects;
+  std::shared_ptr<const Unit> p = gpuUnitOf(as<::Fn>(f)->name, &code, nullptr, nullptr, &effects);
   if (!p || p->fns.back().stage != GPU_PLAIN) ERR("@argument gpuMap(): f is a gpu fn (not an entry), got %s", symName(as<::Fn>(f)->name).c_str());
   if (!is(data, K::Buf) || bufLive(data)->et != 'f') ERR("@argument gpuMap(f, data, args): data is an f32s, got %s", typeName(data));
   if (!is(args, K::List)) ERR("@argument gpuMap(f, data, args): args is a list, got %s", typeName(args));
@@ -4061,7 +4106,28 @@ V n_gpuMap(V f, V data, V args, V o) {
   float* x = (float*)b->p;
   uint64_t n = b->n / each, gangs = (n + 63) / 64;
   GpuStats* prof = profilePass >= 0 ? profileGpu(&u, fn.file, fn.name, fn.line) : nullptr;
+  // The crew runs without Fut safepoints. Direct compiled calls with loops
+  // can poll, so leave those functions on the evaluator for now.
+  bool useCode = code && !effects && profilePass < 0 && (!WASM || !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED)) &&
+      std::none_of(u.nodes.begin(), u.nodes.end(), [](const Node& node) { return node.op == WHILE || node.op == FOR; });
+#if GPU_THREADS
+  const VM* caller = vm;
+#endif
   auto run = [&](uint64_t g0, uint64_t g1) {  // gangs g0 .. g1
+    if (useCode) {
+#if GPU_THREADS
+      bool worker = vm == nullptr && enterCompiledWorker(caller);
+#endif
+      if (vm) {
+        uint64_t next = compiledMap(u, code, x, rest.data(), each, n, g0, g1);
+        if (verbose && next != g0) fprintf(stderr, "[fut] gpu CPU: ran compiled map batches\n");
+        g0 = next;
+      }
+#if GPU_THREADS
+      if (worker) vm = nullptr;
+#endif
+      if (g0 == g1) return;
+    }
     Run r{u};
     Tmp in((size_t)std::max(1, aw) * 64), out((size_t)each * 64);
     for (uint64_t g = g0; g < g1; g++) {

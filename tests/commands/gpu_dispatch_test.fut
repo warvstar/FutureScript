@@ -10,3 +10,12 @@ test "GPU dispatch preserves lane order in compiled batches" {
   }
   expect r.code == 0 && batches == 15 && faults == 2
 }
+
+test "GPU map uses compiled batches before a NaN or bounds error" {
+  var r = c.fut(["-v"], c.ROOT + "/tests/gpu_map.fut")
+  var ranges = 0
+  for line in c.lines(r.err) {
+    if line.has("ran compiled map batches") { ranges += 1 }
+  }
+  expect r.code == 0 && ranges >= 3
+}
