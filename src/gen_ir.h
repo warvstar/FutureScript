@@ -376,7 +376,9 @@ struct Gen : CState {
     fn.guard = F->guard, fn.calls = fn.calls || F->calls, fn.inlined = !inlinedNames.empty(), building = false, pass = 1, generic = false;
     fn.stub = F->stub, fn.deopt = deopt, fn.npar = F->npar, fn.reSlots = F->maxd - F->npar;
 #if __wasm__
-    Code k = lowerWasm(fn);
+    bool supported = true;
+    Code k = lowerWasm(fn, interpMode ? &supported : nullptr);
+    if (!supported) no("the Wasm interpreter does not support this body");
 #elif __x86_64__
     Code k = lowerX64(fn);
 #else

@@ -14,8 +14,9 @@
 //   compiler(write): what split's second instance is, made some other way: an object with its patch(file),
 //     testPatch(file, json), apiCheck(json) (and replPatch, revertPatch, for those), whose output goes to
 //     write(fd, text). A Cloudflare Worker's replays the patches web/worker.mjs made (worker-runtime.js).
-//   interp: bool -- compile nothing at all: fut.wasm interprets the code it compiles (src/interp.cpp), for one static
-//     Worker that runs any program; tryModule: tryCallBytes() as a WebAssembly.Module (compiled from them if absent)
+//   interp: bool -- execute the emitted bytecode with the interpreter in fut.wasm.
+//     tryModule: tryCallBytes() as a WebAssembly.Module (compiled from them if absent)
+//   interpOpt: bool -- allow the scalar optimizing tier in the single-threaded interpreter.
 //   fetch(url, init): the platform's fetch, for fut's fetch() and fetchAll() (default: globalThis.fetch)
 //           read(path): file bytes or null      write(fd, bytes): stdout (1) / stderr (2)
 //   verbose: bool                     getenv(name): string or undefined   window(w, h): bool, present(rgba, w, h): Promise
@@ -122,7 +123,7 @@ export function chanPut(ch, state, msg) {
 export const chanGet = (ch) => JSON.parse(new TextDecoder().decode(new Uint8Array(ch.data, 0, Atomics.load(ch.ctl, 1)).slice()));
 
 // A patch's tag (tools/wasm-reloc): what made it, which an instance that applies it must match: { build: fut.wasm's
-// "fut-build" section, heapMB, noTier, interp }, and sources: a hash of the files it was compiled from, and files,
+// "fut-build" section, heapMB, noTier, interp, interpOpt }, and sources: a hash of the files it was compiled from, and files,
 // their paths ("" and [] if it didn't compile). null if bytes isn't a patch. sourcesFresh(tag, read) tells a cache of
 // patches whether the files still are what it was compiled from (read(path): bytes, or null).
 export function patchTag(bytes) { return readTag(bytes)?.tag ?? null; }
@@ -738,7 +739,9 @@ export async function createFut(opts) {
     if (!t) throw new Error("not a fut patch, or one an older fut made: make it again");
     // (the build may differ, fut-run.wasm applying fut.wasm's patches, and so may the heap's size: the abi may not; an
     // unstamped one is not checked)
-    const own = ownTag(), diff = Object.keys(own).filter((k) => k != "build" && k != "heapMB" && t.tag[k] !== own[k] && !(k == "abi" && (!t.tag.abi || !own.abi)));
+    const own = ownTag(), received = { interpOpt: false, ...t.tag };
+    const diff = Object.keys(own).filter((k) =>
+      k != "build" && k != "heapMB" && received[k] !== own[k] && !(k == "abi" && (!received.abi || !own.abi)));
     if (diff.length) throw new Error(`this patch was made by ${tagText(t.tag)}, and this instance is ${tagText(own)} (${diff.join(", ")} differ): make it again with this fut.wasm and these options`);
     let i = t.at;
     const num = () => { let n = 0; for (let m = 1; ; m *= 128) { const c = wire[i++]; n += (c & 127) * m; if (c < 128) return n; } };
@@ -756,8 +759,10 @@ export async function createFut(opts) {
   }
   // What a patch's tag says of the instance that made it (patchTag), and of this one
   let buildId = "", abiId = "";  // (build.py stamps them: the module's hash, and that of what a patch depends on)
-  const ownTag = () => ({ build: buildId, abi: abiId, heapMB: opts.heapMB || 0, noTier: !!opts.noTier, interp: !!opts.interp });
-  const tagText = (t) => `fut.wasm ${t.build || "(unstamped)"}${t.abi ? ` (abi ${t.abi})` : ""} with ${t.heapMB ? "a " + t.heapMB + " MB" : "the default"} heap${t.noTier ? ", no tier 2" : ", tier 2"}${t.interp ? ", interpreting" : ""}`;
+  const optimizeInterpreter = () => !!(opts.interp && opts.interpOpt && !opts.noTier && (opts.opt ?? true) && !shared);
+  const ownTag = () => ({ build: buildId, abi: abiId, heapMB: opts.heapMB || 0, noTier: !!opts.noTier,
+    interp: !!opts.interp, interpOpt: optimizeInterpreter() });
+  const tagText = (t) => `fut.wasm ${t.build || "(unstamped)"}${t.abi ? ` (abi ${t.abi})` : ""} with ${t.heapMB ? "a " + t.heapMB + " MB" : "the default"} heap${t.noTier ? ", no tier 2" : ", tier 2"}${t.interp ? ", interpreting" : ""}${t.interpOpt ? ", optimizing within the interpreter" : ""}`;
   const fnv32 = (x) => { let h = 2166136261; for (const c of x) h = Math.imul(h ^ c, 16777619); return h >>> 0; };
   const withBytes = (b, f) => { const p = ex.fut_alloc(b.length); u8().set(b, p); try { return f(p); } finally { ex.fut_free(p); } };
   // A client without sources (tools/wasm-reloc): what it runs comes as patches (fut.patchArrived), each in the place
@@ -1056,7 +1061,10 @@ export async function createFut(opts) {
   if (opts.untimed) ex.fut_untimed(1);  // a Worker's clock moves only across I/O: expect grows can't time code there
   if (opts.move) ex.fut_move(...opts.move);  // (tools/wasm-reloc: [pages, cells, externs] further in, as another build's)
   if (opts.heapMB) ex.fut_heap(opts.heapMB);  // the heap's size (default 256 MB): a Cloudflare Worker has 128 MB in all
-  ex.fut_init((opts.verbose ? 1 : 0) | (opts.noTier ? 2 : 0) | (opts.interp ? 4 : 0) | (opts.opt ?? true ? 16 : 0) | (opts.hotTest ? 32 : 0) | (opts.osr === false ? 64 : 0) | (opts.profile === true ? 128 : 0)), (pollAt = ex.fut_poll());  // profile: fut --profile (true: counts)
+  ex.fut_init((opts.verbose ? 1 : 0) | (opts.noTier ? 2 : 0) | (opts.interp ? 4 : 0) | (opts.opt ?? true ? 16 : 0) |
+    (opts.hotTest ? 32 : 0) | (opts.osr === false ? 64 : 0) | (opts.profile === true ? 128 : 0) |
+    (optimizeInterpreter() ? 256 : 0));
+  pollAt = ex.fut_poll();
   if (opts.profile?.time) withStr(opts.profile.time, (p) => ex.fut_profile_time(p));  // {time: "f,g"}: those functions timed
   if (opts.std) withStr(opts.std, (p) => ex.fut_std(p));
   for (const a of opts.args ?? []) withStr(a, (p) => ex.fut_arg(p));  // args(): what follows the program's file

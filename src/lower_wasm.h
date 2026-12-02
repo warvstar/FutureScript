@@ -17,12 +17,15 @@
 #include "opt_passes.h"
 #include "wasm.h"
 
+bool interpSupportsOpcode(uint8_t op);
+
 namespace lower {
 using namespace wa;
 struct LowerWasm : Passes {
   Code k;
   int line = 0;
-  explicit LowerWasm(ir::Func& fn) : Passes(fn) {
+  bool* interpreted;
+  explicit LowerWasm(ir::Func& fn, bool* interpreted = nullptr) : Passes(fn), interpreted(interpreted) {
     numSlots = true, carryEnds = true, quietPolls = ONE_THREAD, f32Regs = true;
     vectorLanes = interpMode ? 0 : 2;
     vectorSums = !interpMode;
@@ -34,6 +37,10 @@ struct LowerWasm : Passes {
   // ---- emission ----
   void b(uint8_t x) { k.c.push_back(x); }
   void op(uint8_t o) {
+    if (interpreted && *interpreted && !interpSupportsOpcode(o)) {
+      *interpreted = false;
+      if (::verbose) fprintf(stderr, "[fut] interpreter: opcode 0x%x needs the baseline tier\n", o);
+    }
     auto& ln = k.lines;
     if (ln.empty() || ln.back().second != line) ln.push_back({(int)k.c.size(), line});
     b(o);
@@ -1441,4 +1448,4 @@ struct LowerWasm : Passes {
 };
 }  // namespace lower
 
-inline Code lowerWasm(ir::Func& f) { return lower::LowerWasm(f).run(); }
+inline Code lowerWasm(ir::Func& f, bool* interpreted = nullptr) { return lower::LowerWasm(f, interpreted).run(); }

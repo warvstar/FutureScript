@@ -6415,7 +6415,9 @@ void tierUp(void* p, u32 numArgs) {
   }
   if (optOn && optTierUp(t, numArgs)) return;
 #else
+  if (interpMode && !jitRoom()) return tierFailed(t);
   if (optWasm && optTierUp(t, numArgs)) return;
+  if (interpMode) return tierFailed(t);
 #endif
   static Compiler* c;  // on the heap, like `active` below
   std::set<int> notNum;  // a loop's locals that turned out not to be numbers on every iteration (loopTop)

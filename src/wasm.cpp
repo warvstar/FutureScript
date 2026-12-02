@@ -1107,10 +1107,12 @@ static CodeUnit* boundThunk() {
   return jitInstall(k);
 }
 EXPORT(fut_init) void futInit(int flags) {  // installs the natives' adapters
-  verbose = flags & 1, noTier = flags & 6, interpMode = flags & 4;
+  verbose = flags & 1, interpMode = flags & 4;
+  const bool interpOpt = flags & 256;
+  noTier = (flags & 2) || (interpMode && (!interpOpt || !(flags & 16) || !ONE_THREAD));
   stepsOn = flags & 8;  // count steps in all code, budget() or not (fuel.cpp)
   optWasm = flags & 16;
-  osrWasm = !(flags & 64);
+  osrWasm = !(flags & 64) && !interpMode;
   if (flags & 128) profileStart(PASS_COUNTS, 0);  // fut --profile: exact counts per function (profile.cpp), all in tier 1
   if (flags & 32) hotAt = 2;  // (testing the tiers: FUT_HOT in web/run.mjs)
   layout();

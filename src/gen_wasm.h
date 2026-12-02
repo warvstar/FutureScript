@@ -363,7 +363,7 @@ struct Gen : CState {
     get(T), op(I32_EQZ), open(IF, VOID, UNLIKELY);
     get(W), i32c(8 * F->hotFirst), op(I32_ADD), op(I64_EXTEND_U), set(R0 + 1);
     karg(0, slotOf(F->hotTier)), karg(2, F->hotN), helper(H_HOT);
-    if (!lp.tries && !lp.atomics && !lp.handles && lp.ord >= 0) {  // (not inside a wasm try: the call would leave it)
+    if (osrWasm && !lp.tries && !lp.atomics && !lp.handles && lp.ord >= 0) {  // (the tail call would leave a wasm try)
       karg(0, slotOf(F->hotTier)), karg(1, lp.ord), helper(H_OSR);
       get(R0), op(I32_WRAP), op(LOCAL_TEE), u(T), open(IF, VOID, UNLIKELY);
       for (int h = F->npar; h < F->depth && h < (int)F->wnum.size(); h++)

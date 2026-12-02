@@ -16,6 +16,7 @@
 // Only the scalar instructions the compiler emits are handled (plus the rest of the integer and f64 arithmetic);
 // anything else stops with a message.
 #include "wasm.h"
+#include "numeric.h"
 #include <alloca.h>
 #include <cmath>
 #include <map>
@@ -23,14 +24,34 @@
 #include <utility>
 
 using namespace wa;
+enum : uint8_t { THROW = 0x08, BR_TABLE = 0x0e, RETURN = 0x0f, TRUNC_SAT = 0xfc };
 bool interpMode;
 void* interpTop;  // the innermost interpreted frame (a Frame), for stack traces; each fiber keeps its own (wasm.cpp)
 u32 tryCallSlot;  // the host's try_call (also wasm.cpp's catchFut)
+
+bool interpSupportsOpcode(uint8_t op) {
+  if ((op >= 0x28 && op <= 0x3e) || (op >= I32_EQZ && op <= 0x8a) ||
+      (op >= F32_SQRT && op <= 0x95) || (op >= F64_ABS && op <= I32_WRAP && op != 0xa4 && op != 0xa5) ||
+      (op >= I32_TRUNC_F64_S && op <= 0xad) || (op >= I64_TRUNC_F64_S && op <= 0xb1) ||
+      (op >= F32_DEMOTE_F64 && op <= F64_PROMOTE_F32)) return true;
+  switch (op) {
+    case UNREACHABLE: case NOP: case BLOCK: case LOOP: case IF: case ELSE: case TRY_TABLE:
+    case ENDOP: case BR: case BR_IF: case BR_TABLE: case RETURN: case THROW:
+    case CALL: case CALL_INDIRECT: case RETURN_CALL_INDIRECT: case DROP: case SELECT:
+    case LOCAL_GET: case LOCAL_SET: case LOCAL_TEE: case GLOBAL_GET: case GLOBAL_SET:
+    case I32_CONST: case I64_CONST: case F32_CONST: case F64_CONST:
+    case F32_NEG: case F32_FLOOR: case I64_EXTEND32_S:
+    case I64_REINTERPRET: case F64_REINTERPRET: case TRUNC_SAT: return true;
+    default: return false;
+  }
+}
+
 namespace {
 using L = uint64_t;
 using I = uint32_t;
 bool memoryOp(uint8_t op) { return op >= 0x28 && op <= 0x3e; }
 constexpr uint8_t WORD_BINOP = 0x1d;  // internal opcode, installed during preparation
+constexpr uint8_t WORD_TRUNC_SAT = 0x1c;
 enum WordOperand : uint8_t {
   WordLiteral, WordUnsignedLocal, WordSignedLocal, WordShiftLocal,
   WordOperandMask = 3, WordSignedLeft = 4, WordSignedResult = 8
@@ -42,6 +63,7 @@ struct IFn {
   std::vector<uint8_t> code;            // locals declaration, then the instructions
   std::shared_ptr<std::vector<IFn*>> mod;  // the batch's bodies, by function index (`call` runs the body itself)
   u32 start = 0, nlocals = 0, frame = 0;  // where the instructions start; parameters + locals; its frame's size
+  size_t ncontrols = 0, noperands = 0;
   std::vector<u32> side;                // by pc: block exit, original call offset, or compact word's right operand
   std::vector<u32> elseAt;              // by pc of if: the pc after its else (0: none)
   u32 slot = 0;                         // its table slot (line tables, fut_where)
@@ -69,12 +91,18 @@ inline int64_t sleb(const uint8_t* c, u32& pc) {
 void skipImm(const uint8_t* c, u32& pc, uint8_t op) {  // past op's immediates
   switch (op) {
     case BLOCK: case LOOP: case IF: pc++; break;
+    case BR_TABLE: {
+      for (u32 n = uleb(c, pc); n--;) uleb(c, pc);
+      uleb(c, pc);
+      break;
+    }
     case TRY_TABLE: {
       pc++;
       for (u32 n = uleb(c, pc); n--;) { uint8_t k = c[pc++]; if (k < 2) uleb(c, pc); uleb(c, pc); }
       break;
     }
-    case BR: case BR_IF: case CALL: case LOCAL_GET: case LOCAL_SET: case LOCAL_TEE: case GLOBAL_GET: case GLOBAL_SET: uleb(c, pc); break;
+    case BR: case BR_IF: case CALL: case LOCAL_GET: case LOCAL_SET: case LOCAL_TEE: case GLOBAL_GET: case GLOBAL_SET:
+    case THROW: case TRUNC_SAT: uleb(c, pc); break;
     case CALL_INDIRECT: case RETURN_CALL_INDIRECT: uleb(c, pc), uleb(c, pc); break;
     case I32_CONST: case I64_CONST: sleb(c, pc); break;
     case F32_CONST: pc += 4; break;
@@ -83,6 +111,31 @@ void skipImm(const uint8_t* c, u32& pc, uint8_t op) {  // past op's immediates
       if (memoryOp(op)) uleb(c, pc), uleb(c, pc);  // loads and stores: align, offset
   }
 }
+
+struct TypeCall { L (*f)(u32, const L*); int n; bool ret; };
+TypeCall types[2 + NH];
+
+int stackDelta(const uint8_t* c, u32 pc, uint8_t op) {
+  if ((op >= I32_EQ && op <= I32_GE_U) || (op >= I64_EQ && op <= F64_GE) ||
+      (op >= I32_ADD && op <= 0x78) ||
+      (op >= I64_ADD && op <= 0x8a) || (op >= F32_ADD && op <= 0x95) ||
+      (op >= F64_ADD && op <= F64_COPYSIGN)) return -1;
+  if (op >= I32_STORE && op <= 0x3e) return -2;
+  switch (op) {
+    case LOCAL_GET: case GLOBAL_GET: case I32_CONST: case I64_CONST: case F32_CONST: case F64_CONST: return 1;
+    case IF: case BR_IF: case DROP: case LOCAL_SET: case GLOBAL_SET: return -1;
+    case SELECT: return -2;
+    case CALL: return 1 - int(A0 + NA);
+    case CALL_INDIRECT: {
+      u32 type = uleb(c, pc);
+      if (type >= 2 + NH) bad("call of type", type);
+      return int(types[type].ret) - types[type].n - 1;
+    }
+    default: return 0;
+  }
+}
+
+inline uint8_t arityOf(uint8_t bt) { return bt == VOID ? 0 : 1; }
 
 // Collapse a converted left operand, a literal or converted local, a
 // wrapping word operation, and the conversion back to a boxed number.
@@ -129,7 +182,9 @@ void prepare(IFn& f) {  // the locals' count and the compact instructions, with 
   f.start = pc;
   u32 out = pc;
   f.side.resize(f.code.size()), f.elseAt.resize(f.code.size());
-  std::vector<u32> open;
+  struct Block { u32 at; int height; uint8_t arity; };
+  std::vector<Block> open;
+  int height = 0;
   int64_t lastConst = 0;
   uint8_t prev = 0;
   bool framed = false;
@@ -159,22 +214,33 @@ void prepare(IFn& f) {  // the locals' count and the compact instructions, with 
     }
     // The compact stream only shortens, so writing cannot overwrite
     // an instruction whose operands have yet to be read.
-    c[out++] = op;
+    c[out++] = op == TRUNC_SAT ? WORD_TRUNC_SAT : op;
     memmove(c + out, c + first, last - first);
     out += last - first;
-    if (op == CALL || op == CALL_INDIRECT || op == RETURN_CALL_INDIRECT) f.side[offset] = at;
+    if (op == CALL || op == CALL_INDIRECT || op == RETURN_CALL_INDIRECT || op == THROW) f.side[offset] = at;
+    // After an unconditional transfer the remaining instructions in the
+    // block are unreachable and may have a polymorphic operand stack.
+    int base = open.empty() ? 0 : open.back().height;
+    height = std::max(base, height + stackDelta(c, offset + 1, op));
     if (op == BLOCK || op == LOOP || op == IF || op == TRY_TABLE) {
-      open.push_back(offset);
-      if (open.size() >= 90) bad("blocks nested too deeply in one function:", (unsigned)open.size());
-    }
-    else if (op == ELSE) f.elseAt[open.back()] = out, open.push_back(offset);  // the else's own entry: its end
-    else if (op == ENDOP) {
+      open.push_back({offset, height, arityOf(c[offset + 1])});
+      f.ncontrols = std::max(f.ncontrols, open.size());
+      // The caught value goes through the operand stack on its way out.
+      if (op == TRY_TABLE) f.noperands = std::max(f.noperands, size_t(height) + 1);
+    } else if (op == ELSE) {
+      f.elseAt[open.back().at] = out;
+      height = base;
+    } else if (op == ENDOP) {
       if (open.empty()) break;  // the function's end
-      u32 b = open.back();
+      Block b = open.back();
       open.pop_back();
-      f.side[b] = out;
-      if (c[b] == ELSE) f.side[open.back()] = out, open.pop_back();  // the if, too
+      f.side[b.at] = out;
+      height = b.height + b.arity;
+    } else if (op == BR || op == BR_TABLE || op == RETURN || op == THROW ||
+               op == RETURN_CALL_INDIRECT || op == UNREACHABLE) {
+      height = base;
     }
+    f.noperands = std::max(f.noperands, size_t(height));
   }
   f.code.resize(out);
   f.ready = true;
@@ -195,8 +261,6 @@ const Sig sigs[] = {
     {"ii:l", call<L, I, I>}, {"lll:l", call<L, L, L, L>}, {"llll:l", call<L, L, L, L, L>}, {"lli:l", call<L, L, L, I>}, {"lil:l", call<L, L, I, L>},
     {"llli:l", call<L, L, L, L, I>}, {"illli:i", call<I, I, L, L, L, I>}, {"ii:i", call<I, I, I>}, {"iillll:l", call<L, I, I, L, L, L, L>},
 };
-struct TypeCall { L (*f)(u32, const L*); int n; bool ret; };
-TypeCall types[2 + NH];
 void callTypesInit() {
   auto find = [](const char* s) {
     for (auto& g : sigs) if (!strcmp(g.s, s)) return TypeCall{g.f, int(strchr(s, ':') - s), strchr(s, ':')[1] != 0};
@@ -209,15 +273,13 @@ void callTypesInit() {
 
 // ---- running a body ----
 struct Ctl { u32 cont; int height; uint8_t arity; bool loop; };
-constexpr int NSTK = 96, NCTL = 96;  // operand stack (shallow: gen_wasm keeps values in locals) and block nesting (prepare checks it)
-struct Frame { IFn* f; L* loc; L stk[NSTK]; int s; Ctl ctl[NCTL]; int nctl; L ret; Frame* prev; u32 pc; };
+struct Frame { IFn* f; L* loc; L* stk; int s; Ctl* ctl; int nctl; L ret; Frame* prev; u32 pc; };
 struct TryCtx { L payload; Frame* fr; u32 pc; int base; };  // payload first: try_call stores it at the context
 int run(Frame& fr, u32 pc, int base);
 L enter(IFn& f, V* w, L a0, L a1, L a2, L a3);
 int tryBody(TryCtx* t) { int r = run(*t->fr, t->pc, t->base); return r == -1 ? -3 : r; }  // -1 from try_call: caught
 using TryCall = int (*)(u32 cb, TryCtx* ctx);
 
-inline uint8_t arityOf(uint8_t bt) { return bt == VOID ? 0 : 1; }
 template <class T> inline T ld(I a) { T v; memcpy(&v, (void*)(uintptr_t)a, sizeof v); return v; }
 template <class T> inline void st(I a, T v) { memcpy((void*)(uintptr_t)a, &v, sizeof v); }
 inline double fd(L x) { return std::bit_cast<double>(x); }
@@ -246,6 +308,7 @@ int run(Frame& fr, u32 pc, int base) {
   const uint8_t* c = f.code.data();
   L* loc = fr.loc;
   L* stk = fr.stk;
+  Ctl* ctl = fr.ctl;
   int s = fr.s;
 #define POP() stk[--s]
 #define PUSH(v) (stk[s++] = (L)(v))
@@ -264,7 +327,7 @@ int run(Frame& fr, u32 pc, int base) {
     int t = fr.nctl - 1 - (int)n;
     if (t < base) return fr.s = s, 1 + (base - 1 - t);
     if (t < 0) return fr.ret = stk[s - 1], fr.s = s, -1;  // the function's own label: return
-    Ctl& k = fr.ctl[t];
+    Ctl& k = ctl[t];
     if (k.loop) { s = k.height, fr.nctl = t + 1, pc = k.cont; return -2; }
     if (k.arity) stk[k.height] = stk[s - 1];
     s = k.height + k.arity, fr.nctl = t, pc = k.cont;
@@ -278,15 +341,14 @@ int run(Frame& fr, u32 pc, int base) {
       case BLOCK: case LOOP: {
         u32 at = pc - 1;
         uint8_t bt = c[pc++];
-        fr.ctl[fr.nctl++] = {op == LOOP ? at : f.side[at], s, op == LOOP ? (uint8_t)0 : arityOf(bt), op == LOOP};
-        if (op == LOOP) fr.ctl[fr.nctl - 1].cont = pc;  // a branch to a loop starts its body again
+        ctl[fr.nctl++] = {op == LOOP ? pc : f.side[at], s, op == LOOP ? (uint8_t)0 : arityOf(bt), op == LOOP};
         break;
       }
       case IF: {
         u32 at = pc - 1;
         uint8_t bt = c[pc++];
         I cond = (I)POP();
-        fr.ctl[fr.nctl++] = {f.side[at], s, arityOf(bt), false};
+        ctl[fr.nctl++] = {f.side[at], s, arityOf(bt), false};
         if (!cond) {
           if (f.elseAt[at]) pc = f.elseAt[at];
           else pc = f.side[at], fr.nctl--;
@@ -294,7 +356,7 @@ int run(Frame& fr, u32 pc, int base) {
         break;
       }
       case ELSE: {  // the then-arm ended: skip the else-arm
-        pc = fr.ctl[--fr.nctl].cont;
+        pc = ctl[--fr.nctl].cont;
         break;
       }
       case ENDOP:
@@ -317,7 +379,7 @@ int run(Frame& fr, u32 pc, int base) {
         }
         if (!caught) bad("try_table without a catch", 0);
         int height = s, here = fr.nctl;
-        fr.ctl[fr.nctl++] = {f.side[at], s, arityOf(bt), false};
+        ctl[fr.nctl++] = {f.side[at], s, arityOf(bt), false};
         fr.s = s;
         TryCtx t{0, &fr, pc, here};
         int r = ((TryCall)(uintptr_t)tryCallSlot)(wa::slotOf((void*)tryBody), &t);
@@ -335,7 +397,7 @@ int run(Frame& fr, u32 pc, int base) {
         if (b != -2) return b;
         break;
       }
-      case 0x0f: return fr.ret = TOP, fr.s = s, -1;  // return
+      case RETURN: return fr.ret = TOP, fr.s = s, -1;
       case CALL: case CALL_INDIRECT: case RETURN_CALL_INDIRECT: {
         u32 type = 0, slot;
         fr.pc = f.side[pc - 1];  // the call offset in the original line table
@@ -351,8 +413,8 @@ int run(Frame& fr, u32 pc, int base) {
         TypeCall& tc = types[type];
         s -= tc.n;
         L r = tc.f(slot, stk + s);
-        if (tc.ret) PUSH(r);
         if (op == RETURN_CALL_INDIRECT) return fr.ret = r, fr.s = s, -1;
+        if (tc.ret) PUSH(r);
         break;
       }
       case 0x1a: s--; break;  // drop
@@ -515,7 +577,31 @@ int run(Frame& fr, u32 pc, int base) {
       UNARY(F32_DEMOTE_F64, sf((float)fd(a)))
       UNARY(F64_PROMOTE_F32, df((double)fs(a)))
       UNARY(I64_EXTEND32_S, (int64_t)(int32_t)(I)a)
-      default: bad("instruction", op);
+      default:  // Keep optimizer-only instructions out of the hot dispatch.
+        switch (op) {
+          case BR_TABLE: {
+            u32 count = uleb(c, pc), selector = (I)POP();
+            for (u32 n = std::min(selector, count); n--;) uleb(c, pc);
+            int r = branch(uleb(c, pc));
+            if (r != -2) return r;
+            break;
+          }
+          case THROW: {  // throw the Fut tag (the optimizer's rethrow path)
+            fr.pc = f.side[pc - 1];
+            u32 tag = uleb(c, pc);
+            if (tag) bad("throw tag", tag);
+            throwValue(POP(), nullptr);
+          }
+          case WORD_TRUNC_SAT: {
+            u32 sub = uleb(c, pc);
+            if (sub != 2 && sub != 3) bad("numeric subopcode", sub);
+            double value = numeric::truncate32(fd(TOP), sub == 2);
+            TOP = (I)(int64_t)value;
+            break;
+          }
+          default: bad("instruction", op);
+        }
+        break;
     }
   }
 #undef POP
@@ -534,7 +620,9 @@ __attribute__((noinline)) L enter(IFn& f, V* w, L a0, L a1, L a2, L a3) {
   uintptr_t region = (uintptr_t)alloca(f.frame + 16);  // the body's frame: [SP - frame, SP)
   memset(loc, 0, f.nlocals * sizeof(L));
   Frame fr;
-  fr.f = &f, fr.loc = loc, fr.s = 0, fr.nctl = 0, fr.ret = 0, fr.prev = (Frame*)interpTop, fr.pc = f.start;
+  fr.f = &f, fr.loc = loc, fr.stk = (L*)alloca(f.noperands * sizeof(L)), fr.s = 0;
+  fr.ctl = (Ctl*)alloca(f.ncontrols * sizeof(Ctl));
+  fr.nctl = 0, fr.ret = 0, fr.prev = (Frame*)interpTop, fr.pc = f.start;
   interpTop = &fr;
   loc[W] = (I)(uintptr_t)w, loc[A0] = a0, loc[A0 + 1] = a1, loc[A0 + 2] = a2, loc[A0 + 3] = a3;
   loc[SP] = (I)((region + f.frame + 15) & ~(uintptr_t)15);
