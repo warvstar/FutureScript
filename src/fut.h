@@ -329,6 +329,7 @@ V newWide(uint64_t v, bool sign);
 // Where u64(k) is wanted (sign: i64): v as one, a number whole and in range, or one of the other kind in range; 0
 // where v is none such (a check fails)
 V toWide(V v, bool sign);
+bool wideBits(V v, bool sign, uint64_t* bits);
 V wideBinop(V a, V b, int op, bool adapt);  // a or b a Wide (rt_binop: adapt, op | O_W64: a number side converts)
 double wideNum(const Wide*);                // the nearest double
 std::string wideText(const Wide*);

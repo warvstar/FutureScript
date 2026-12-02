@@ -20,15 +20,19 @@ static bool wholeBits(double d, bool sign, uint64_t* out) {
   if (!(d >= 0 && d < 18446744073709551616.0)) return false;
   return *out = d >= 9223372036854775808.0 ? (uint64_t)(d - 9223372036854775808.0) + (1ull << 63) : (uint64_t)d, true;
 }
-V toWide(V v, bool sign) {
+bool wideBits(V v, bool sign, uint64_t* bits) {
   if (is(v, K::Wide)) {
-    Wide* w = as<Wide>(v);
-    if (w->sign() == sign) return v;
-    if (w->v >> 63) return 0;  // (a u64 past 2^63 isn't an i64, nor a negative i64 a u64)
-    return newWide(w->v, sign);
+    const Wide* w = as<Wide>(v);
+    if (w->sign() != sign && (w->v >> 63)) return false;
+    *bits = w->v;
+    return true;
   }
-  uint64_t b;
-  return isNum(v) && wholeBits(num(v), sign, &b) ? newWide(b, sign) : 0;
+  return isNum(v) && wholeBits(num(v), sign, bits);
+}
+V toWide(V v, bool sign) {
+  if (is(v, K::Wide) && as<Wide>(v)->sign() == sign) return v;
+  uint64_t bits;
+  return wideBits(v, sign, &bits) ? newWide(bits, sign) : 0;
 }
 double wideNum(const Wide* w) { return w->sign() ? (double)(int64_t)w->v : (double)w->v; }
 std::string wideText(const Wide* w) { return w->sign() ? std::to_string((int64_t)w->v) : std::to_string(w->v); }

@@ -1974,9 +1974,10 @@ static bool readLeaves(const Unit& u, V v, int t, Why what, Write& write, bool s
     return false;
   };
   if (isWide(t)) {  // a u64 or i64 (either kind's, in range), or a number whole and in range
-    V w = toWide(v, t == I64);
-    if (!w) return bad(t == U64 ? "a u64 (a whole number from 0 to 2^64 - 1)" : "an i64 (a whole number from -2^63 to 2^63 - 1)");
-    write(t, as<Wide>(w)->v);
+    uint64_t bits;
+    if (!wideBits(v, t == I64, &bits))
+      return bad(t == U64 ? "a u64 (a whole number from 0 to 2^64 - 1)" : "an i64 (a whole number from -2^63 to 2^63 - 1)");
+    write(t, bits);
     return true;
   }
   if (t == F32 || t == F16 || isInt(t)) {
