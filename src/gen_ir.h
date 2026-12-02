@@ -112,7 +112,7 @@ struct Gen : CState {
   bool numVal(int v) {
     v = fn.R(v);
     ir::Ins& i = fn.ins[v];
-    return i.ty == ir::NUM && (i.op == ir::CONST || i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::FFLOOR || i.op == ir::FROUND || i.op == ir::NUMOF ||
+    return i.ty == ir::NUM && (i.op == ir::CONST || i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::FFLOOR || i.op == ir::FROUND || i.op == ir::NUMOF || i.op == ir::I32NUM ||
                                i.op == ir::F32R || i.op == ir::VECLANE || i.op == ir::FMOD || i.op == ir::FOFI);
   }
   int guardNum(int v, int which = -1) {  // v, checked to be a number (pass 1); a failure resumes pass 2 at this tick
@@ -456,6 +456,7 @@ struct Gen : CState {
   // integers. -1: not here (a BIN, rt_binop's).
   int rawWhole(int v) {
     v = fn.R(v);
+    if (fn.ins[v].op == ir::I32NUM) return fn.R(fn.ins[v].a);
     if (const ir::Ins& c = fn.ins[v]; c.op == ir::CONST && isNum((V)c.k)) {
       double d = num((V)c.k);
       if (d == std::trunc(d) && std::fabs(d) < 9007199254740992.0) return add({.op = ir::CONST, .ty = ir::ANY, .flags = 2, .k = (int64_t)d});
@@ -993,6 +994,10 @@ struct Gen : CState {
   void notOp() { wr(0, add({.op = ir::NOT, .a = rd(0)})); }
   void sqrtNum() { wr(0, add({.op = ir::FSQRT, .ty = ir::NUM, .a = rd(0)})); }
   void floorNum() { wr(0, add({.op = ir::FFLOOR, .ty = ir::NUM, .a = rd(0)})); }
+  void truncateSignedWord() {
+    int input = provenNum(rd(0)), word = add({.op = ir::FTOI32, .a = input});
+    wr(0, add({.op = ir::I32NUM, .ty = ir::NUM, .a = word, .b = input}));
+  }
   Cond unsignedWordRange() {
     int v = provenNum(rd(0));
     // The runtime handles saturation, NaN and truncation to signed zero.

@@ -401,6 +401,7 @@ struct Lower : Alloc {
         E(fcvtzs(d, a)), putX(v, d);
         return;
       }
+      case ir::FTOI32: case ir::I32NUM: return no("a wasm signed-word cast");
       case ir::FOFI: {
         if (dead) return;
         u32 a = getX(i.a, 9), d = dstD(v);

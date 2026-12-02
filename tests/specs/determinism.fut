@@ -62,18 +62,25 @@ test "scalar floor preserves rounding and the elementwise fallback" {
 
 fn toSignedWord(x: f32): i32 { return i32(x) }
 fn toUnsignedWord(x: f32): u32 { return u32(x) }
+fn offsetSignedWord(x: f32, offset: i32): i32 { return i32(x) + offset }
 
 test "hot f32 casts keep saturation, NaN and negative zero" {
   for i in 0..2000 {
     var x: f32 = f32(i) + 0.75
     expect toSignedWord(x) == i && toUnsignedWord(x) == i
+    expect toSignedWord(-x) == -i
+    expect offsetSignedWord(-x, 1) == 1 - i
   }
   expect toSignedWord(4294967296.0) == 2147483647
   expect toUnsignedWord(4294967296.0) == 4294967295
   expect toSignedWord(-4294967296.0) == -2147483648
+  expect toSignedWord(f32FromBits(0x7f800000)) == 2147483647
+  expect toSignedWord(f32FromBits(0xff800000)) == -2147483648
+  expect offsetSignedWord(f32FromBits(0x7f800000), 1) == -2147483648
   expect toUnsignedWord(-4294967296.0) == 0
   expect toSignedWord(f32FromBits(0x7fc00000)) == 0 && toUnsignedWord(f32FromBits(0x7fc00000)) == 0
   expect f32Bits(toSignedWord(-0.25)) == 0x80000000 && f32Bits(toUnsignedWord(-0.25)) == 0x80000000
+  expect f32Bits(toSignedWord(f32FromBits(0x80000000))) == 0x80000000
 }
 
 test "a chaotic loop: any difference in any bit would grow until it showed" {

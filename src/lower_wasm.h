@@ -265,7 +265,7 @@ struct LowerWasm : Passes {
       if (i.op == ir::IADD || (i.op == ir::BRANCH && i.sub == ir::C_ICMP)) konst(i.a), konst(i.b);
       else if (i.op == ir::BRANCH && i.sub == ir::C_INBOUNDS && (i.flags & 1)) konst(i.a), konst(i.b);
       else if ((i.op == ir::ELEM || i.op == ir::SETELEM) && (i.flags & 1)) konst(i.b);
-      else if (i.op == ir::ADDI || i.op == ir::FOFI) konst(i.a);
+      else if (i.op == ir::ADDI || i.op == ir::FOFI || i.op == ir::I32NUM) konst(i.a);
       else if (i.op == ir::LISTPUSH) for (int a : i.args) konst(a);
     }
     for (bool again = true; again;) {
@@ -273,7 +273,7 @@ struct LowerWasm : Passes {
       for (size_t v = 1; v < n; v++) {
         if (raw[v] || f.fwd[v] >= 0) continue;
         const ir::Ins& i = f.ins[v];
-        bool r = i.op == ir::IADD || i.op == ir::ADDI || i.op == ir::INTOF || i.op == ir::LISTEND ||
+        bool r = i.op == ir::IADD || i.op == ir::ADDI || i.op == ir::INTOF || i.op == ir::FTOI32 || i.op == ir::LISTEND ||
                  (i.op == ir::LISTPUSH && !i.args.empty());
         if (i.op == ir::PHI) for (int a : i.args) if (a > 0 && raw[R(a)]) r = true;
         if (!r) continue;
@@ -711,6 +711,16 @@ struct LowerWasm : Passes {
       case ir::ADDI: if (!live) return; push(i.a, I64), i64c(i.k), op(I64_ADD); return def(v);
       case ir::IADD: if (!live) return; push(i.a, I64), push(i.b, I64), op(i.flags & 1 ? I64_SUB : I64_ADD); return def(v);
       case ir::INTOF: if (!live) return; push(i.a, F64), op(I64_TRUNC_F64_S); return def(v);  // (C_WHOLE checked it)
+      case ir::FTOI32:
+        if (!live) return;
+        push(i.a, F64), op(0xfc), u(2), op(I64_EXTEND_S);  // i32.trunc_sat_f64_s
+        return def(v);
+      case ir::I32NUM:
+        if (!live) return;
+        push(i.a, I64), op(F64_CONVERT_I64_S);
+        push(i.b, F64), f64c(0), push(i.b, F64), push(i.b, F64), op(F64_EQ), op(SELECT);
+        op(F64_COPYSIGN);  // using +0 as the sign source for a NaN
+        return def(v);
       case ir::FOFI: if (!live || reOnly[v]) return; push(i.a, I64), op(F64_CONVERT_I64_S); return def(v);
       case ir::GLOAD: if (!live) return; vmb(), mem(I64_LOAD, 3, vo(&vm->globals[i.k])); return def(v);
       case ir::GSTORE: vmb(), push(i.a, I64), mem(I64_STORE, 3, vo(&vm->globals[i.k])); return;

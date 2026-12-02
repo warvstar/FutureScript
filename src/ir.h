@@ -125,6 +125,8 @@ enum Op : uint8_t {
   JMP,     // succ[0]
   BRANCH,  // sub: Cond; true: succ[0], false: succ[1]
   RET,     // a
+  FTOI32,  // a number truncated and saturated to a raw signed 32-bit integer; NaN gives zero
+  I32NUM,  // raw signed word a as a number; retain the sign of its original input b for a zero result
 };
 inline bool packedFloats() {
 #if __wasm__

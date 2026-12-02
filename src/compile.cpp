@@ -2618,6 +2618,10 @@ struct Compiler : Gen, Namespaces {
       expect(')');
       const char* builtin = u ? (wrap ? "u32@wrap" : "u32") : (wrap ? "i32@wrap" : "i32");
 #if FUT_OPT_TU
+#if __wasm__
+      if (number && !wrap && !u) truncateSignedWord();
+      else
+#endif
       if (number && !wrap && u) {
         Cond at = unsignedWordRange();
         thenBegin(at), truncateUnsignedWord();
