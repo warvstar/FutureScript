@@ -48,6 +48,7 @@ struct CpuLowering {
   }
   Value unsupportedValue(const char* reason = nullptr) { unsupported(reason); return {0}; }
   int width(int type) {
+    if (isGroup(type)) return 1;  // resource bindings are resolved by group type
     if (isArray(type)) {
       const Array& a = unit.arrays[type - ARRAY];
       int n = width(a.elem);
