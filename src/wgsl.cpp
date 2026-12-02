@@ -167,16 +167,31 @@ const char* const INT64 = "fn fut_add64(a: vec2u, b: vec2u) -> vec2u { let lo = 
   "}\n"
   "fn fut_i64_i32(x: i32) -> vec2u { return vec2u(bitcast<u32>(x), select(0u, 0xffffffffu, x < 0i)); }\n"
   "fn fut_u64_f32(f: f32) -> vec2u {\n"
-  "  let t = clamp(trunc(f), 0.0, 18446742974197923840.0); let h = floor(t / 4294967296.0);\n"
+  "  if f != f || f <= 0.0 { return vec2u(0u); }\n"
+  "  if f >= 18446744073709551616.0 { return vec2u(0xffffffffu); }\n"
+  "  let t = trunc(f); let h = floor(t / 4294967296.0);\n"
   "  return vec2u(u32(t - h * 4294967296.0), u32(h));\n"
   "}\n"
   "fn fut_i64_f32(f: f32) -> vec2u {\n"
-  "  let t = clamp(trunc(f), -9223372036854775808.0, 9223371487098961920.0); let m = abs(t); let h = floor(m / 4294967296.0);\n"
+  "  if f != f { return vec2u(0u); }\n"
+  "  if f >= 9223372036854775808.0 { return vec2u(0xffffffffu, 0x7fffffffu); }\n"
+  "  if f <= -9223372036854775808.0 { return vec2u(0u, 0x80000000u); }\n"
+  "  let t = trunc(f); let m = abs(t); let h = floor(m / 4294967296.0);\n"
   "  let v = vec2u(u32(m - h * 4294967296.0), u32(h));\n"
   "  return select(v, fut_neg64(v), t < 0.0);\n"
   "}\n"
-  "fn fut_f32_u64(a: vec2u) -> f32 { return f32(a.y) * 4294967296.0 + f32(a.x); }\n"
-  "fn fut_f32_i64(a: vec2u) -> f32 { return f32(bitcast<i32>(a.y)) * 4294967296.0 + f32(a.x); }\n";
+  "fn fut_f32_u64(a: vec2u) -> f32 {\n"
+  "  if a.y == 0u { return f32(a.x); }\n"
+  "  let shift = 40u - countLeadingZeros(a.y); var top = fut_u64_shr(a, shift).x;\n"
+  "  let tail = fut_sub64(a, fut_shl64(vec2u(top, 0u), shift));\n"
+  "  let midpoint = fut_shl64(vec2u(1u, 0u), shift - 1u);\n"
+  "  if fut_u64_lt(midpoint, tail) || (fut_eq64(tail, midpoint) && (top & 1u) != 0u) { top += 1u; }\n"
+  "  return f32(top) * bitcast<f32>((127u + shift) << 23u);\n"
+  "}\n"
+  "fn fut_f32_i64(a: vec2u) -> f32 {\n"
+  "  let magnitude = fut_f32_u64(fut_i64_abs(a));\n"
+  "  return select(magnitude, -magnitude, bitcast<i32>(a.y) < 0i);\n"
+  "}\n";
 
 
 // A gpu var as its translation reads it: its place among the unit's tables, and its shape (no dims: a number).
@@ -1349,10 +1364,10 @@ struct Tr {
         return {sh.node(BUILTIN, VOID, {}, ln(), B_BARRIER, n == "storageBarrier", 0, n), VOID};
       }
       if (n.compare(0, 8, "subgroup") == 0) return subgroup(t, n, a);
-      if (n == "u32" || n == "i32" || n == "num" || n == "f32") {  // a conversion: a float truncated and saturated, a whole number's bits
+      if (n == "u32" || n == "i32" || n == "u64" || n == "i64" || n == "num" || n == "f32") {
         arity(t, n, a.size(), 1);
         if (n == "num") numNote(t);
-        int want = n == "u32" ? U32 : n == "i32" ? I32 : F32;
+        int want = n == "u32" ? U32 : n == "i32" ? I32 : n == "u64" ? U64 : n == "i64" ? I64 : F32;
         num(a[0].first, a[0].second);
         return {to(a[0].first, want, a[0].second), want};
       }

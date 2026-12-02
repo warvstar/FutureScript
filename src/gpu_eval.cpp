@@ -77,7 +77,7 @@ uint64_t litBits(double n, int t) {  // a literal's bits (a u64's past 2^63 too)
   return n >= 9223372036854775808.0 ? (uint64_t)(n - 9223372036854775808.0) + (1ull << 63) : (uint64_t)n;
 }
 // a conversion where one side is 64-bit: between them the same bits; from a u32 widened, an i32 sign-extended; from an
-// f32 toward zero within range; to a u32 or i32 the low word; to an f32 f32(high) * 2^32 + f32(low), each rounded
+// f32 toward zero with saturation; to a u32 or i32 the low word; to an f32 the nearest representable value
 void conv64(int to, int from, const W* in, W* out) {
   if (isWide(to)) {
     if (isWide(from)) { out[0] = in[0], out[1] = in[1]; return; }
@@ -86,13 +86,13 @@ void conv64(int to, int from, const W* in, W* out) {
     float f = F(in[0]);
     if (f != f) { put64(out, 0); return; }
     float t = std::trunc(f);
-    if (to == U64) put64(out, t <= 0 ? 0 : t >= 18446742974197923840.0f ? 18446742974197923840ull : (uint64_t)t);
-    else put64(out, (uint64_t)(t <= -9223372036854775808.0f ? INT64_MIN : t >= 9223371487098961920.0f ? 9223371487098961920ll : (int64_t)t));
+    if (to == U64) put64(out, t <= 0 ? 0 : t >= 0x1p64f ? UINT64_MAX : (uint64_t)t);
+    else put64(out, (uint64_t)(t <= -0x1p63f ? INT64_MIN : t >= 0x1p63f ? INT64_MAX : (int64_t)t));
     return;
   }
   if (to == U32 || to == I32) { out[0] = in[0]; return; }
-  float hi = from == I64 ? (float)(int32_t)in[1] : (float)in[1];
-  out[0] = B(hi * 4294967296.0f + (float)in[0]);
+  uint64_t bits = U64of(in);
+  out[0] = B(from == I64 ? (float)(int64_t)bits : (float)bits);
 }
 // a binary operation on 64-bit numbers (t: the operands' type), WGSL's way for x / 0 and x % 0; an i64's / toward
 // zero, its % floored; shifts by their count's low 6 bits

@@ -1,11 +1,12 @@
 # Typing: one meaning per type, fast where typed
 
-Status: decided (Dec 2026): decisions 1-4 below as recommended. Steps 1 and 2 done (see Progress); step 3 under way; step 3.5 done. Goal: types stay optional, and where they are written they give
+Status (Dec 2026): decisions 1-4 below are accepted. The implementation status is in Progress below.
+Goal: types stay optional, and where they are written they give
 machine code with no boxes, no speculation and no checks inside, with the same meaning in a plain fn and a gpu fn.
 This reverses two non-goals of `docs/optimizing-tier.md` ("Integer types in the language", and escape analysis for
 the one case of immutable values); update that file when step 3 lands.
 
-## Where it stands (read from the code, Dec 2026)
+## Starting point (Dec 2026)
 
 - **Annotations cost; they don't pay.** Only `num` speeds anything up. Every other type is a C call to `rt_typechk`
   on each check (`gen_a64.h:534-538`, `types.cpp:310-313`). A `var k: u32` gets an x-register home where a `num` gets
@@ -550,6 +551,8 @@ Step 5, compiled GPU calls and dispatch
   builds. The conformance suite runs both CPU call paths.
 - `fut check` and the language server report `[gpu-cpu]` when a GPU function requires the evaluator.
   Compiled calls and the evaluator share the argument and result checks and convert their layouts directly.
+- GPU `u64(x)` and `i64(x)` accept explicit casts. On the CPU and in WGSL, f32 casts to wide integers
+  truncate and saturate at the integer limits, and wide integer casts to f32 round once to nearest.
 
 Step 6, buffer views
 - `b.as(u32s, at?, n?)` shares the backing allocation. The byte offset is relative to the current view.
