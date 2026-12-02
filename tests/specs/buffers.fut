@@ -451,19 +451,23 @@ fn readInterleaved(source: u32s, target: u32s, start: num, end: num) {
 
 test "hot affine buffer loops preserve bounds errors and overlapping writes" {
   var source = u32s(36)
-  for i in 0..source.len() { source[i] = i }
+  for i in 0..source.len() { source[i] = 0xf0000000 + i * i * 32769 }
   var target = u32s(9)
   for i in 0..200 { readInterleaved(source, target, 1, 9) }
-  expect target[0] == 0 && target[1] == 3 && target[8] == 3
+  expect target[0] == 0
+  for i in 1..9 {
+    expect target[i] == (source[i * 4] ^ source[i * 4 + 3])
+  }
 
   target.fill(0xffffffff)
   var short = source.as(u32s, 0, 25)
   expect err(fn() { readInterleaved(short, target, 0, 9) }).has("index 27 out of range")
-  expect target[5] == 3 && target[6] == 0xffffffff
+  expect target[5] == (source[20] ^ source[23]) && target[6] == 0xffffffff
   expect err(fn() { readInterleaved(source, target, -1, 9) }).has("index -4 out of range")
   readInterleaved(source, target, 9, 9)
   expect target[8] == 0xffffffff
 
+  for i in 0..source.len() { source[i] = i }
   var overlap = source.as(u32s, 16, 8)
   readInterleaved(source, overlap, 0, overlap.len())
   expect overlap[0] == 3 && overlap[1] == 4

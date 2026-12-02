@@ -199,7 +199,7 @@ struct Block {
 inline bool isTerm(Op o) { return o == JMP || o == BRANCH || o == RET; }
 
 // A vectorized loop's body (VLOOP): its values in order, each lane i's own. LOAD: element i of buffer args[2 + k] (sub:
-// ELEM's, 0 a list's values; STORE's sub likewise);
+// ELEM's, 0 a list's values; STORE's sub likewise). For interleaved word loads the index is (i << strideShift) + offset.
 // INV: number args[2 + nbase + k], the same in each lane; CONST: k's bits; BIN: a op b (sub O_ADD..O_DIV); NEG, SQRT:
 // of a; STORE: element i of buffer args[2 + k] = a, in the lanes of mask c (-1: all), with b an optional prior load
 // of those bytes. Masks (each lane all ones or all
@@ -208,10 +208,11 @@ inline bool isTerm(Op o) { return o == JMP || o == BRANCH || o == RET; }
 // iterations (no store before it).
 struct VNode {
   // Word operations keep the low 32 bits. A shift uses k for its immediate (bit 5: signed right shift).
-  enum Op : uint8_t { LOAD, INV, CONST, BIN, NEG, SQRT, STORE, CMP, AND, ANDN, OR, SEL, CHECK, ROUND, WCONST, WBIN } op;
+  enum Op : uint8_t { LOAD, INV, CONST, BIN, NEG, SQRT, STORE, CMP, AND, ANDN, OR, SEL, CHECK, ROUND, WCONST, WBIN, WCMP, WSEL } op;
   uint8_t sub = 0;
   int a = -1, b = -1, c = -1;
   int64_t k = 0;
+  uint8_t strideShift = 0, offset = 0;
 };
 struct VLoop {
   std::vector<VNode> nodes;
@@ -223,7 +224,8 @@ struct VLoop {
     if (nzero || nnum) return false;
     for (const VNode& n : nodes) {
       if (words) {
-        if (n.op == VNode::WCONST || n.op == VNode::WBIN) continue;
+        if (n.op == VNode::WCONST || n.op == VNode::WBIN || n.op == VNode::WCMP || n.op == VNode::WSEL || n.op == VNode::SEL ||
+            n.op == VNode::AND || n.op == VNode::ANDN || n.op == VNode::OR || (n.op == VNode::CONST && n.k == -1)) continue;
         if ((n.op == VNode::LOAD || n.op == VNode::STORE) && (n.sub == 'i' || n.sub == 'u') && n.c < 0) continue;
         return false;
       }
@@ -245,6 +247,37 @@ struct VLoop {
       if (n.op == VNode::LOAD || n.op == VNode::STORE)
         out[n.k] = n.sub == 'b' ? 0 : n.sub && n.sub != 'd' ? 2 : 3;
     return out;
+  }
+  std::vector<int> stepScales() const {
+    auto out = scales();
+    for (const VNode& n : nodes)
+      if (n.op == VNode::LOAD && n.strideShift) out[n.k] = 2 + n.strideShift;
+    return out;
+  }
+  // The constants and invariants live across all batches. Other values
+  // can give up their register after their last use in each packet.
+  std::vector<int> registerSlots() const {
+    int count = (int)nodes.size();
+    std::vector<int> last(count), slots(count, -1), ends;
+    for (int j = 0; j < count; ++j) {
+      const VNode& n = nodes[j];
+      last[j] = j;
+      for (int input : {n.a, n.b, n.c})
+        if (input >= 0) last[input] = j;
+      if (n.op == VNode::INV || n.op == VNode::CONST || n.op == VNode::WCONST) {
+        slots[j] = (int)ends.size();
+        ends.push_back(count);
+      }
+    }
+    for (int j = 0; j < count; ++j) {
+      if (slots[j] >= 0 || nodes[j].op == VNode::STORE) continue;
+      int k = 0;
+      while (k < (int)ends.size() && ends[k] >= j) ++k;
+      slots[j] = k;
+      if (k == (int)ends.size()) ends.push_back(last[j]);
+      else ends[k] = last[j];
+    }
+    return slots;
   }
   std::vector<char> canonicalLoads() const {
     std::vector<char> needed(nodes.size());

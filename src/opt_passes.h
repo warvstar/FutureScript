@@ -1713,6 +1713,28 @@ struct Passes {
       if (preds.size() != 2 || ph.args.size() != 2) continue;
       int step = R(ph.args[il]);
       if (f.ins[step].op != ir::IADD || R(f.ins[step].a) != p || !isConst(R(f.ins[step].b)) || f.ins[R(f.ins[step].b)].k != 1) continue;
+      auto wordType = [](const Ins& i) { return i.sub == 'i' || i.sub == 'u'; };
+      auto rawConstant = [&](int v) -> const Ins* {
+        if (v <= 0) return nullptr;
+        const Ins& i = f.ins[R(v)];
+        return i.op == ir::CONST && i.ty == ir::ANY ? &i : nullptr;
+      };
+      auto extension = [&](auto&& self, int v, int depth) -> int {
+        if (v <= 0 || depth == 0) return 0;
+        const Ins& i = f.ins[R(v)];
+        if (i.op == ir::IBIN && (i.sub == O_I32 || i.sub == O_U32)) return i.sub;
+        if (i.op == ir::ELEM && wordType(i)) return i.sub == 'i' ? O_I32 : O_U32;
+        if (i.op == ir::INTOF || i.op == ir::FOFI) return self(self, i.a, depth - 1);
+        if (i.op != ir::PHI || i.args.empty() || i.block == L.H) return 0;
+        int sign = self(self, i.args[0], depth - 1);
+        for (int a : i.args) if (self(self, a, depth - 1) != sign) return 0;
+        return sign;
+      };
+      auto wordExtension = [&](int v) { return extension(extension, v, 6); };
+      auto wordBounds = [&](const Ins& t) {
+        const Ins* bound = rawConstant(t.b);
+        return bufferOnlyVectors && (t.flags & 1) && bound && bound->k >= 4294967296ll && wordExtension(t.a) == O_U32;
+      };
       // the body: the blocks from the head's true way to the latch, by the ways a vector of iterations may take: no
       // way round but the latch's, no way out but where a check fails (the safepoint's, an epoch's, a number's: the
       // loop's own iterations take those). Ways that part (a compare of numbers) and meet again: each lane goes both
@@ -1726,6 +1748,7 @@ struct Passes {
         if (t.op != ir::BRANCH) return {};
         switch (t.sub) {
           case ir::C_POLL: case ir::C_EPOCH: case ir::C_ISNUM: return {s0};
+          case ir::C_INBOUNDS: return wordBounds(t) ? std::vector<int>{s0} : std::vector<int>{};
           case ir::C_CMP: return t.flags == 3 && t.k >= O_EQ && t.k <= O_GE ? std::vector<int>{s0, s1} : std::vector<int>{};
           case ir::C_TRUTHY: return {s0, s1};
           case ir::C_NONZERO: {
@@ -1787,16 +1810,47 @@ struct Passes {
         return true;
       };
       ir::VLoop vl;
-      std::vector<int> bases, invs;
+      std::vector<std::pair<int, int>> bases;  // address and stride shift
+      std::vector<int> invs;
       std::vector<char> inBody(f.ins.size(), 0), mask, numv;  // mask: the node is a mask (each lane all ones or all
                                                               // zeros); numv: a number's (not a list's value unchecked)
       std::vector<int> zeros, nums;  // lists' bits, which VLOOP checks are null; values from before the loop it checks
                                      // are numbers
-      std::map<int, int> loaded;  // base -> its element's node, since the last store
+      std::map<std::pair<int, int>, int> loaded;  // base and offset -> its element's node, since the last store
+      std::map<int, AffineIndex> subscripts{{p, {1, 0}}};
+      int boxedCounter = -1;
+      for (int u : hc)
+        if (f.ins[u].op == ir::FOFI && R(f.ins[u].a) == p) boxedCounter = u;
       std::map<int, int> node;  // value -> its node
       using VN = ir::VNode;
       auto add = [&](VN n, bool m = false, bool num = true) { vl.nodes.push_back(n), mask.push_back(m), numv.push_back(!m && num); return (int)vl.nodes.size() - 1; };
-      auto baseOf = [&](int v) { v = R(v); auto at = std::find(bases.begin(), bases.end(), v); if (at != bases.end()) return int(at - bases.begin()); bases.push_back(v); return (int)bases.size() - 1; };
+      auto baseOf = [&](int v, int shift = 0) {
+        auto base = std::pair{R(v), shift};
+        auto at = std::find(bases.begin(), bases.end(), base);
+        if (at != bases.end()) return int(at - bases.begin());
+        bases.push_back(base);
+        return int(bases.size()) - 1;
+      };
+      auto trackSubscript = [&](int v, const Ins& i) {
+        if (!bufferOnlyVectors) return false;
+        // The scalar resume may still use the original boxed subscript.
+        if (i.op == ir::FBIN && boxedCounter >= 0 && affineIndex(v, boxedCounter)) return true;
+        if ((i.op != ir::IADD && !(i.op == ir::IBIN && i.sub == O_MUL)) ||
+            (i.op == ir::IADD && (i.flags & 1))) return false;
+        for (auto [a, b] : {std::pair{R(i.a), R(i.b)}, std::pair{R(i.b), R(i.a)}}) {
+          auto at = subscripts.find(a);
+          const Ins* c = rawConstant(b);
+          if (at == subscripts.end() || !c || c->k < 0 || c->k > 4) continue;
+          AffineIndex ix = at->second;
+          if (i.op == ir::IADD) ix.offset += c->k;
+          else ix.stride *= c->k, ix.offset *= c->k;
+          if ((ix.stride == 1 || ix.stride == 2 || ix.stride == 4) && ix.offset < 4) {
+            subscripts.emplace(v, ix);
+            return true;
+          }
+        }
+        return false;
+      };
       auto operand = [&](int v, bool m = false) -> int {
         v = R(v);
         if (auto it = node.find(v); it != node.end()) return mask[it->second] == m ? it->second : (ok = false, -1);
@@ -1815,16 +1869,10 @@ struct Passes {
         return node[v] = add(n);
       };
       auto num = [&](int v) { int n = operand(v); return n >= 0 && !numv[n] ? (ok = false, -1) : n; };
-      auto wordType = [](const Ins& i) { return i.sub == 'i' || i.sub == 'u'; };
       auto wordNode = [&](int n) {
         const VN& i = vl.nodes[n];
-        return i.op == VN::WCONST || i.op == VN::WBIN ||
+        return i.op == VN::WCONST || i.op == VN::WBIN || i.op == VN::WSEL ||
                (i.op == VN::LOAD && (i.sub == 'i' || i.sub == 'u'));
-      };
-      auto rawConstant = [&](int v) -> const Ins* {
-        if (v <= 0) return nullptr;
-        const Ins& i = f.ins[R(v)];
-        return i.op == ir::CONST && i.ty == ir::ANY ? &i : nullptr;
       };
       auto word = [&](int v) -> int {
         v = R(v);
@@ -1832,14 +1880,11 @@ struct Passes {
         if (const Ins* c = rawConstant(v)) return node[v] = add({.op = VN::WCONST, .k = (uint32_t)c->k});
         return ok = false, -1;
       };
-      auto wordExtension = [&](int v) {
-        const Ins& i = f.ins[R(v)];
-        if (i.op == ir::IBIN && (i.sub == O_I32 || i.sub == O_U32)) return (int)i.sub;
-        if (i.op == ir::INTOF) {
-          const Ins& x = f.ins[R(i.a)];
-          if (x.op == ir::ELEM && wordType(x)) return x.sub == 'i' ? O_I32 : O_U32;
-        }
-        return 0;
+      auto compare = [&](int op, int a, int b) {
+        int sign = bufferOnlyVectors && (op == O_EQ || op == O_NE) ? wordExtension(a) : 0;
+        if (sign && sign == wordExtension(b))
+          return add({.op = VN::WCMP, .sub = (uint8_t)op, .a = word(a), .b = word(b)}, true);
+        return add({.op = VN::CMP, .sub = (uint8_t)op, .a = num(a), .b = num(b)}, true);
       };
       auto shiftCount = [&](int v) -> int {
         const Ins& i = f.ins[R(v)];
@@ -1885,8 +1930,10 @@ struct Passes {
             next[0] = f.blocks[b].succ[0];
             if ((bufferOnlyVectors || !(i.flags & 1)) &&
                 std::find(vl.epochs.begin(), vl.epochs.end(), i.k) == vl.epochs.end()) vl.epochs.push_back(i.k);
+          } else if (i.op == ir::BRANCH && i.sub == ir::C_INBOUNDS && wordBounds(i)) {
+            next[0] = f.blocks[b].succ[0];
           } else if (i.op == ir::BRANCH && i.sub == ir::C_CMP && i.flags == 3 && i.k >= O_EQ && i.k <= O_GE) {
-            cond = add({.op = VN::CMP, .sub = (uint8_t)i.k, .a = num(i.a), .b = num(i.b)}, true);
+            cond = compare(i.k, i.a, i.b);
             next[0] = f.blocks[b].succ[0], next[1] = f.blocks[b].succ[1];
           } else if (i.op == ir::BRANCH && i.sub == ir::C_TRUTHY) {
             cond = operand(i.a, true);
@@ -1901,7 +1948,7 @@ struct Passes {
           } else if (i.op == ir::BRANCH && i.sub == ir::C_NONZERO) {
             next[0] = ways(b)[0];
             if (std::find(zeros.begin(), zeros.end(), R(i.a)) == zeros.end()) zeros.push_back(R(i.a));
-          } else if (u == step || i.op == ir::REENTER) continue;
+          } else if (u == step || i.op == ir::REENTER || trackSubscript(u, i)) continue;
           // Wasm reentry takes the boxed counter. Leave its conversion to the scalar tail.
           else if (i.op == ir::FOFI && (R(i.a) == p || R(i.a) == step)) continue;
           else if (i.op == ir::NUMOF && std::find(nums.begin(), nums.end(), R(i.a)) != nums.end()) {
@@ -1914,30 +1961,45 @@ struct Passes {
             else node[u] = it->second;
           }
           else if (i.op == ir::BIN && i.flags == 3 && i.sub >= O_EQ && i.sub <= O_GE)
-            node[u] = add({.op = VN::CMP, .sub = i.sub, .a = num(i.a), .b = num(i.b)}, true);
+            node[u] = compare(i.sub, i.a, i.b);
           else if (i.op == ir::PHI) {
             auto& ps = f.blocks[b].preds;
             if (ps.size() != i.args.size()) { ok = false; break; }
             int v = -2;  // (a number if each way's is)
             for (size_t k = ps.size(); k-- > 0;) {
               if (std::find(from[b].begin(), from[b].end(), ps[k]) == from[b].end()) continue;
-              int x = operand(i.args[k]), m = em(ps[k], b);
+              auto found = node.find(R(i.args[k]));
+              bool masked = found != node.end() && mask[found->second];
+              int x = operand(i.args[k], masked), m = em(ps[k], b);
               if (!ok) break;
-              v = v == -2 || m < 0 ? x : add({.op = VN::SEL, .a = m, .b = x, .c = v}, false, numv[x] && numv[v]);
+              if (v == -2 || m < 0) v = x;
+              else {
+                if (mask[v] != masked) { ok = false; break; }
+                auto op = bufferOnlyVectors && wordNode(x) && wordNode(v) ? VN::WSEL : VN::SEL;
+                v = add({.op = op, .a = m, .b = x, .c = v}, masked, numv[x] && numv[v]);
+              }
             }
             if (v < 0) ok = false;
             else node[u] = v;
           } else if (i.op == ir::ELEM) {  // a buffer's numbers, or a list's values (numbers once a check says so)
-            if (!strchr("dfiub", i.sub) || !(i.flags & 1) || R(i.b) != p || !invariant(L, i.a, none)) ok = false;  // (strchr: sub 0 too)
-            else if (int k = baseOf(i.a); loaded.count(k)) node[u] = loaded[k];  // (read again: the same, no store between)
-            else node[u] = loaded[k] = add({.op = VN::LOAD, .sub = i.sub, .k = k}, false, i.sub != 0);
+            auto ix = subscripts.find(R(i.b));
+            if (!strchr("dfiub", i.sub) || !(i.flags & 1) || ix == subscripts.end() || !invariant(L, i.a, none)) ok = false;
+            else {
+              auto [stride, offset] = ix->second;
+              if ((stride != 1 || offset != 0) && (!wordType(i) || offset >= stride)) { ok = false; break; }
+              uint8_t shift = std::countr_zero((uint64_t)stride);
+              int k = baseOf(i.a, shift);
+              auto [at, fresh] = loaded.try_emplace({k, (int)offset}, -1);
+              if (fresh) at->second = add({.op = VN::LOAD, .sub = i.sub, .k = k, .strideShift = shift, .offset = (uint8_t)offset}, false, i.sub != 0);
+              node[u] = at->second;
+            }
           } else if (i.op == ir::SETELEM) {  // (a number in a list's values: no write barrier)
             bool intStore = bufferOnlyVectors && wordType(i) && bmask[b] < 0;
             if ((!strchr("df", i.sub) && !intStore) || (i.sub == 'f' && bmask[b] >= 0 && !bufferOnlyVectors) ||
                 !(i.flags & 1) || R(i.b) != p || !invariant(L, i.a, none)) ok = false;
             else {
               int k = baseOf(i.a), m = bmask[b], old = -1;
-              if (bufferOnlyVectors && m >= 0 && loaded.count(k) && vl.nodes[loaded[k]].sub == i.sub) old = loaded[k];
+              if (auto at = loaded.find({k, 0}); bufferOnlyVectors && m >= 0 && at != loaded.end() && vl.nodes[at->second].sub == i.sub) old = at->second;
               add({.op = VN::STORE, .sub = i.sub, .a = intStore ? word(i.args[0]) : num(i.args[0]), .b = old, .c = m, .k = k});
               vl.words |= intStore;
               stores++, loaded.clear();  // another base may refer to the same bytes
@@ -2015,10 +2077,15 @@ struct Passes {
       bool rounded = std::any_of(vl.nodes.begin(), vl.nodes.end(), [](const VN& v) { return v.op == VN::ROUND; });
       if (!vl.words && singlePrecision(vl, bufferOnlyVectors)) vl.single = true;
       else if (rounded) continue;
-      if (bufferOnlyVectors && (!vl.bufferOnly() || vl.nodes.size() > 22 || invs.size() > 4)) continue;
+      if (bufferOnlyVectors) {
+        if (!vl.bufferOnly() || invs.size() > 4) continue;
+        const auto slots = vl.registerSlots();
+        bool interleaved = std::any_of(vl.nodes.begin(), vl.nodes.end(), [](const VN& n) { return n.strideShift; });
+        if (*std::max_element(slots.begin(), slots.end()) >= (interleaved ? 18 : 22)) continue;
+      }
       // VLOOP at the end of P; the loop starts where it stops
       std::vector<int> args{R(ph.args[ip]), bound};
-      for (int b : bases) args.push_back(b);
+      for (auto [address, shift] : bases) args.push_back(address);
       for (int v : invs) args.push_back(v);
       for (int v : zeros) args.push_back(v);
       for (int v : nums) args.push_back(v);

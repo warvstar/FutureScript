@@ -1233,15 +1233,16 @@ struct LowerWasm : Passes {
     push(i.args[0], I64), set(current);
     push(i.args[1], I64), set(limit);
     std::vector<int> scale = loop.scales();
+    std::vector<int> stepScale = loop.stepScales();
     std::vector<char> canonical = loop.canonicalLoads();
     std::vector<bool> writes(loop.nbase);
     for (const VN& node : loop.nodes) if (node.op == VN::STORE) writes[node.k] = true;
     auto base = [&](int k) { push(i.args[2 + k], I32); };
     auto extent = [&](int k) {
-      base(k), op(I64_EXTEND_U), get(limit), i64c(scale[k]), op(I64_SHL), op(I64_ADD);
+      base(k), op(I64_EXTEND_U), get(limit), i64c(stepScale[k]), op(I64_SHL), op(I64_ADD);
     };
     auto address = [&](int k) {
-      base(k), get(current), op(I32_WRAP), i32c(scale[k]), op(I32_SHL), op(I32_ADD);
+      base(k), get(current), op(I32_WRAP), i32c(stepScale[k]), op(I32_SHL), op(I32_ADD);
     };
     open(BLOCK);
     int done = nest();
@@ -1253,7 +1254,8 @@ struct LowerWasm : Passes {
         if (a == b || (writes[b] && b < a)) continue;
         base(b), op(I64_EXTEND_U), extent(a), op(I64_LT_U);
         base(a), op(I64_EXTEND_U), extent(b), op(I64_LT_U), op(I32_AND);
-        if (scale[a] == scale[b]) base(a), base(b), op(I32_NE), op(I32_AND);
+        if (scale[a] == scale[b] && scale[a] == stepScale[a] && scale[b] == stepScale[b])
+          base(a), base(b), op(I32_NE), op(I32_AND);
         brA(BR_IF, done);
       }
     }
@@ -1295,9 +1297,19 @@ struct LowerWasm : Passes {
           if (loop.words) get(cursor[node.k]);
           else address((int)node.k);
         };
-        auto offset = [&] { return (copy * lanes) << scale[node.k]; };
+        auto offset = [&] { return (copy * lanes) << stepScale[node.k]; };
         switch (node.op) {
           case VN::LOAD:
+            if (node.strideShift) {
+              int start = offset() + 4 * node.offset;
+              at(), mem(I32_LOAD, 2, start), simd(17);  // i32x4.splat
+              set(reg[j]);
+              for (int lane = 1; lane < 4; ++lane) {
+                at(), get(reg[j]), io(86, 2, start + (lane << stepScale[node.k])), b(lane);  // v128.load32_lane
+                set(reg[j]);
+              }
+              break;
+            }
             at(), io(narrow ? LOAD64_ZERO : LOAD, scale[node.k], offset());
             if (narrow) simd(PROMOTE);
             if (!loop.words && canonical[j]) tee(reg[j]), get(nan), get(reg[j]), get(reg[j]), simd(eq), simd(SELECT_LANES);
@@ -1321,7 +1333,8 @@ struct LowerWasm : Passes {
           case VN::AND: get(reg[node.a]), get(reg[node.b]), simd(AND), set(reg[j]); break;
           case VN::ANDN: get(reg[node.b]), get(reg[node.a]), simd(AND_NOT), set(reg[j]); break;
           case VN::OR: get(reg[node.a]), get(reg[node.b]), simd(OR), set(reg[j]); break;
-          case VN::SEL: get(reg[node.b]), get(reg[node.c]), get(reg[node.a]), simd(SELECT_LANES), set(reg[j]); break;
+          case VN::SEL: case VN::WSEL: get(reg[node.b]), get(reg[node.c]), get(reg[node.a]), simd(SELECT_LANES), set(reg[j]); break;
+          case VN::WCMP: get(reg[node.a]), get(reg[node.b]), simd(node.sub == O_EQ ? 55 : 56), set(reg[j]); break;
           case VN::BIN: get(reg[node.a]), get(reg[node.b]), simd(add + node.sub), set(reg[j]); break;
           case VN::WBIN:
             get(reg[node.a]);
@@ -1349,7 +1362,7 @@ struct LowerWasm : Passes {
       vmb(), mem(I32_LOAD, 2, vo(&vm->poll)), brA(BR_IF, done);
       for (int copy = 0; copy < copies; ++copy) packet(copy);
       for (size_t k = 0; k < cursor.size(); ++k)
-        get(cursor[k]), i32c(count << scale[k]), op(I32_ADD), set(cursor[k]);
+        get(cursor[k]), i32c(count << stepScale[k]), op(I32_ADD), set(cursor[k]);
       get(current), i64c(count), op(I64_ADD), set(current);
       op(BR), u(0), close();
     };

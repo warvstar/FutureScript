@@ -725,20 +725,19 @@ struct Lower : Alloc {
     int lanes = loop.single || loop.words ? 4 : 2;
     u32 wide = loop.single ? 0 : 1u << 22;
     std::vector<int> scale = loop.scales();
+    std::vector<int> stepScale = loop.stepScales();
     std::vector<char> canonical = loop.canonicalLoads();
     std::vector<bool> writes(loop.nbase);
     std::vector<u32> reg(loop.nodes.size());
-    size_t next = 0;
+    const auto slots = loop.registerSlots();
     for (size_t j = 0; j < loop.nodes.size(); ++j) {
       const VN& n = loop.nodes[j];
-      if (n.op == VN::INV) reg[j] = registers[next++];
       if (n.op == VN::STORE) writes[n.k] = true;
+      else reg[j] = registers[slots[j]];
     }
-    for (size_t j = 0; j < loop.nodes.size(); ++j)
-      if (loop.nodes[j].op != VN::INV) reg[j] = registers[next++];
 
     auto addr = [&](u32 dest, int k, u32 at) {
-      E(0x8b000000 | at << 16 | (u32)scale[k] << 10 | base[k] << 5 | dest);  // add xD, xBase, xAt, lsl #scale
+      E(0x8b000000 | at << 16 | (u32)stepScale[k] << 10 | base[k] << 5 | dest);  // add xD, xBase, xAt, lsl #stepScale
     };
     auto splat = [&](u32 d, u32 s) {
       if (loop.single) E(fcvtsd(d, s)), s = d;
@@ -756,7 +755,8 @@ struct Lower : Alloc {
       for (int b = 0; b < loop.nbase; ++b) {
         if (a == b || (writes[b] && b < a)) continue;
         int identical = -1;
-        if (scale[a] == scale[b]) E(cmp(base[a], base[b])), identical = E(bcond(EQ));
+        if (scale[a] == scale[b] && scale[a] == stepScale[a] && scale[b] == stepScale[b])
+          E(cmp(base[a], base[b])), identical = E(bcond(EQ));
         addr(16, a, 1), E(cmp(base[b], 16));
         int after = E(bcond(HS));
         addr(16, b, 1), E(cmp(base[a], 16)), exits.push_back(E(bcond(LO)));
@@ -766,7 +766,7 @@ struct Lower : Alloc {
     }
     for (size_t j = 0; j < loop.nodes.size(); ++j) {
       const VN& node = loop.nodes[j];
-      if (node.op == VN::INV) splat(reg[j], getD(i.args[2 + loop.nbase + node.k], 18));
+      if (node.op == VN::INV) splat(reg[j], getD(i.args[2 + loop.nbase + node.k], 17));
     }
     for (size_t j = 0; j < loop.nodes.size(); ++j) {
       if (loop.nodes[j].op == VN::WCONST) {
@@ -785,8 +785,31 @@ struct Lower : Alloc {
         u32 d = reg[j];
         switch (n.op) {
           case VN::LOAD: {
-            u32 off = (copy * lanes) << scale[n.k], b = base[n.k];
-            if (!loop.single && n.sub == 'f')
+            u32 off = (copy * lanes) << stepScale[n.k], b = base[n.k];
+            if (n.strideShift) {
+              // A full consecutive set of loads needs exactly one LD4.
+              // Otherwise load only the requested words, including the last packet.
+              bool group = n.strideShift == 2 && n.offset == 0 && j + 3 < loop.nodes.size();
+              for (int lane = 1; group && lane < 4; ++lane) {
+                const VN& other = loop.nodes[j + lane];
+                group = other.op == VN::LOAD && other.k == n.k && other.offset == lane;
+              }
+              if (group) {
+                E(addi(17, b, off));
+                E(0x4c400800 | 17 << 5 | 28);  // ld4 {v28.4s-v31.4s}, [x17]
+                for (u32 lane = 0; lane < 4; ++lane) {
+                  u32 src = 28 + lane;
+                  E(0x4ea01c00 | src << 16 | src << 5 | reg[j + lane]);
+                }
+                j += 3;
+              } else {
+                for (u32 lane = 0; lane < 4; ++lane) {
+                  u32 wordOff = off + (((lane << n.strideShift) + n.offset) << 2);
+                  E(0xb9400000 | (wordOff / 4) << 10 | b << 5 | 16);  // ldr w16
+                  E(0x4e041c00 | lane << 19 | 16 << 5 | d);  // ins vD.s[lane], w16
+                }
+              }
+            } else if (!loop.single && n.sub == 'f')
               E(ldrdi(d, b, off)), E(0x0e617800 | d << 5 | d);  // fcvtl
             else E(0x3dc00000 | (off / 16) << 10 | b << 5 | d);  // ldr q
             if (!loop.words && canonical[j]) {
@@ -824,9 +847,13 @@ struct Lower : Alloc {
           case VN::AND: E(0x4e201c00 | reg[n.b] << 16 | reg[n.a] << 5 | d); break;
           case VN::ANDN: E(0x4e601c00 | reg[n.a] << 16 | reg[n.b] << 5 | d); break;
           case VN::OR: E(0x4ea01c00 | reg[n.b] << 16 | reg[n.a] << 5 | d); break;
-          case VN::SEL:
+          case VN::SEL: case VN::WSEL:
             E(0x4ea01c00 | reg[n.a] << 16 | reg[n.a] << 5 | d);  // copy the mask
             E(0x6e601c00 | reg[n.c] << 16 | reg[n.b] << 5 | d);  // bsl
+            break;
+          case VN::WCMP:
+            E(0x6ea08c00 | reg[n.b] << 16 | reg[n.a] << 5 | d);  // cmeq vD.4s
+            if (n.sub == O_NE) E(0x6e205800 | d << 5 | d);
             break;
           case VN::BIN: {
             static constexpr u32 op[] = {0x4e20d400, 0x4ea0d400, 0x6e20dc00, 0x6e20fc00};
@@ -862,7 +889,7 @@ struct Lower : Alloc {
       int shortBatch = E(bcond(GT));
       E(ldrw(16, 28, 0)), exits.push_back(E(cbzw(16) | 1u << 24));
       for (int c = 0; c < copies; ++c) packet(c);
-      for (int b = 0; b < loop.nbase; ++b) E(addi(base[b], base[b], count << scale[b]));
+      for (int b = 0; b < loop.nbase; ++b) E(addi(base[b], base[b], count << stepScale[b]));
       E(addi(0, 0, count)), patchTo(E(B), top);
       patchHere(shortBatch);
     };
