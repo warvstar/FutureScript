@@ -640,6 +640,55 @@ struct CpuLowering {
     int leaf = place.node == index ? -1 : storageLeaf(place);
     return readStorage(*place.buffer, element, place.node, true, leaf).front();
   }
+  // Stage f32 leaves as words. Widening them for an ordinary value operation
+  // would change signaling NaNs before a byte-backed aggregate store.
+  Value orderedPackedValue(int index) {
+    const Node& n = unit.nodes[index];
+    bool hasFloat = false;
+    if (!cpuLeaves(unit, n.ty, [&](int type) { hasFloat |= type == F32; return true; })) return unsupportedValue();
+    if (!hasFloat) return expression(index);
+    if (n.ty == F32) {
+      if (!canReadFloatBits(index, true)) return unsupportedValue();
+      return {readFloatBits(index)};
+    }
+    if (!supported || --remaining < 0) return unsupportedValue();
+    int count = width(n.ty);
+    if (!supported) return {0};
+    auto child = [&](int i) { return orderedPackedValue(unit.kid(n, i)); };
+    if (n.op == SELECT) {
+      int other = test(scalarExpression(unit.kid(n, 0)));
+      return select(other, count, [&] { return child(1); }, [&] { return child(2); });
+    }
+    StoragePlace place = storagePlace(index);
+    if (place.buffer && !place.buffer->binding.uniform && !place.buffer->binding.layout.hasAtomic) {
+      const Buffer& buffer = *place.buffer;
+      int first = storageLeaf(place), element = storageElement(place, false);
+      const auto& leaves = buffer.binding.layout.leaves;
+      if (!supported || first + count > (int)leaves.size()) return unsupportedValue();
+      int start = storageStart(buffer, element);
+      Value out;
+      for (int i = first; i < first + count; ++i) {
+        const auto& leaf = leaves[i];
+        out.push_back(loadStorage(buffer, leaf.type == F32 ? U32 : leaf.type, storageOffset(buffer, start, leaf.offset)));
+      }
+      return out;
+    }
+    if (n.op == SWIZZLE) {
+      Value in = child(0), out;
+      if (!supported) return {0};
+      for (char c : n.s) out.push_back(in[component(c)]);
+      return out;
+    }
+    bool constructor = n.op == BUILTIN && (n.a == B_VEC || n.a == B_MAT);
+    if (n.op != STRUCT_ && !constructor) return unsupportedValue();
+    Value out;
+    for (int i = 0; i < n.nk && supported; ++i) {
+      Value v = child(i);
+      out.insert(out.end(), v.begin(), v.end());
+    }
+    if (constructor && out.size() == 1) out.resize(count, out.front());
+    return out;
+  }
   void require(int bad) {
     int done = ir.jumpFwd();
     ir.label(std::array<int, 1>{bad});
@@ -1320,11 +1369,10 @@ struct CpuLowering {
         }
         StoragePlace place = storagePlace(target);
         if (!place.buffer || place.buffer->binding.uniform || place.buffer->binding.layout.hasHalf) return unsupported();
-        bool raw = dst.ty == F32 && canReadFloatBits(rhs, true);
         std::vector<int> types;
         if (!cpuLeaves(unit, dst.ty, [&](int type) {
-          if (!isInt(type) && !isWide(type) && !raw) return false;
-          types.push_back(raw ? U32 : type);
+          if (!isInt(type) && !isWide(type) && type != F32) return false;
+          types.push_back(type == F32 ? U32 : type);
           return true;
         }) || types.empty() || (int)types.size() > orderedStoreLeaves) return unsupported();
         int leaf = storageLeaf(place);
@@ -1332,7 +1380,7 @@ struct CpuLowering {
         const auto& leaves = place.buffer->binding.layout.leaves;
         if (leaf + types.size() > leaves.size()) return unsupported();
         lanes(active, [&] {
-          Value value = raw ? Value{readFloatBits(rhs)} : expression(rhs);
+          Value value = orderedPackedValue(rhs);
           if (!supported) return;
           if (value.size() != types.size()) { unsupported(); return; }
           for (size_t i = 0; i < value.size(); ++i) saveOrdered((int)i, value[i]);

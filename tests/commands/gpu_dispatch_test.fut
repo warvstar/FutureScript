@@ -8,5 +8,5 @@ test "overlapping GPU dispatch uses compiled batches" {
     if line.has("ran ordered batches over overlapping storage") { batches += 1 }
     if line.has("ordered batch stopped at a storage bounds error") { faults += 1 }
   }
-  expect r.code == 0 && batches == 13 && faults == 2
+  expect r.code == 0 && batches == 14 && faults == 2
 }

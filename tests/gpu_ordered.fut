@@ -122,6 +122,24 @@ var recordsIo = {a: packed.as(u8s, 0, 64), b: packed.as(u8s, 16, 64)}
 gpuDispatch(records, {workgroups: 1, groups: {Records: recordsIo}, lanes: 4})
 print(packed)  // expect: u32s[22, 100, 31, 0, 24, 101, 131, 0, 26, 102, 132, 0, 28, 103, 133, 0, 14, 104, 134, 0]
 
+type FloatRecord = {key: u32, uv: vec2f}
+type FloatRecords = {a: storage<list<FloatRecord>>, b: storage<list<FloatRecord>>}
+gpu compute(4) fn copyFloats(id: ComputeIn, io: FloatRecords) {
+  var even = (id.x & 1) == 0
+  io.b[id.x] = {key: even ? io.a[id.x].key : io.a[id.x].key + 10, uv: even ? io.a[id.x].uv : io.a[id.x].uv.yx}
+  io.a[id.x].key = io.b[id.x].key * 2
+}
+var packedFloats = u32s([
+  1, 100, 0x7fa12345, 0x80000000,
+  2, 101, 0xffa12345, 0x7fc12345,
+  3, 102, 0x7f800000, 0x3f800000,
+  4, 103, 0xffc12345, 0xff800000,
+  5, 104, 0, 0
+])
+var floatRecords = {a: packedFloats.as(u8s, 0, 64), b: packedFloats.as(u8s, 16, 64)}
+gpuDispatch(copyFloats, {workgroups: 1, groups: {FloatRecords: floatRecords}, lanes: 4})
+print(packedFloats)  // expect: u32s[2, 100, 2141266757, 2147483648, 24, 101, 2141266757, 2147483648, 6, 102, 2143363909, 4288750405, 28, 103, 2139095040, 1065353216, 14, 104, 4286578688, 4290847557]
+
 type ScalarAlias = {head: storage<u32>, rest: storage<list<u32>>}
 gpu compute(4) fn scalarAlias(id: ComputeIn, io: ScalarAlias) {
   io.head = io.rest[id.x] + 10

@@ -573,7 +573,7 @@ Step 5, compiled GPU calls and dispatch
   range of whole workgroups. Views with the same base and stride can share a range when each invocation uses
   only its own element. Independent ranges support subgroup IDs, election and uniform broadcast.
   A single-store kernel can run over overlapping buffer views by snapshotting each batch's inputs before it writes.
-  Packed scalar and whole-number record stores through overlapping views can also compile. Their code evaluates each
+  Packed scalar, vector and record stores through overlapping views can also compile. Their code evaluates each
   store's right-hand side for the active lanes before committing it. Local values and match selectors persist across phases, divergent branches run in
   source order, and loops track which lanes continue, break or return. Dynamic gathers and scatters can index
   outside the invocation range. On a gather failure the current store writes nothing. On a scatter failure
@@ -592,7 +592,9 @@ Step 5, compiled GPU calls and dispatch
   Dispatches accept const and immediate parameters. Dynamic indices retain their source-located bounds errors.
 - Scalar storage bitcasts preserve raw f32 bits through packed reads, writes, selection and negation, including
   record fields and serial gathers. Observed scalar arithmetic with a finite constant operand also preserves
-  the evaluator's rounding and NaN payload in compiled bitcasts and ordered stores.
+  the evaluator's rounding and NaN payload in compiled bitcasts and ordered stores. Packed copies and record
+  constructors in ordered stores keep raw f32 components through selection and swizzles, preserving signaling
+  NaNs, signed zero and layout padding.
 - Draws that combine storage writes with floating-point attachments, more general overlapping writes, other storage layouts,
   dispatch bitcasts after arbitrary floating-point expressions and functions beyond the compiler's size limit still use the existing evaluators.
   More complex texture reads from levels backed by a writable buffer still use the evaluator.
