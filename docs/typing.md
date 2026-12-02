@@ -542,8 +542,8 @@ Step 5, compiled GPU calls and dispatch
   The builder handles scalar, vector, matrix and struct values, small local arrays, indexing, swizzles,
   matrix products, vector methods, math built-ins, small constant tables, wide conversions, branches,
   match, loops and calls it can inline. Shader entry points with value arguments, uniforms and read-only packed
-  scalar, vector, matrix or struct lists can run directly, as a four-lane quad, or in CPU draw batches on native and
-  single-threaded wasm. Read-only packed storage checks dynamic indices.
+  scalar, vector, matrix or struct storage can run directly, as a four-lane quad, or in CPU draw batches on native and
+  single-threaded wasm. Read-only storage accepts packed buffers and ordinary Fut values, with dynamic bounds checks.
   Texture loads, dimensions and sampling share the evaluator's image and sampler checks. Compiled quads use its
   derivative calculations, including the gradients for implicit texture levels and discarded helper pixels.
   Texture tables use the same opaque black image for empty slots.

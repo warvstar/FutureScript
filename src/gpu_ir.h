@@ -215,8 +215,10 @@ bool cpuReadBindings(const Unit& u, int groupType, Bind&& bind) {
     CpuPackedLayout layout;
     if (b.space != UNIFORM) {
       if (WASM && !ONE_THREAD) return false;
-      if (!cpuImageBinding(b) && !cpuSamplerBinding(b) && !cpuTableBinding(b) && (b.space != STORAGE || b.written || !isArray(b.ty) ||
-          !cpuPackedLayout(u, u.arrays[b.ty - ARRAY].elem, layout))) return false;
+      if (b.space == STORAGE) {
+        int element = isArray(b.ty) ? u.arrays[b.ty - ARRAY].elem : b.ty;
+        if (b.written || !cpuPackedLayout(u, element, layout)) return false;
+      } else if (!cpuImageBinding(b) && !cpuSamplerBinding(b) && !cpuTableBinding(b)) return false;
     }
     if (!bind(i, b, std::move(layout))) return false;
   }
@@ -279,6 +281,7 @@ inline bool cpuCoordinated(const Unit& u, bool serial = false) {
   return false;
 }
 inline constexpr uint64_t CPU_SYNC_READ = UINT64_MAX, CPU_SYNC_WRITE = UINT64_MAX - 1, CPU_SYNC_BOUNDS = 1ull << 63;
+inline constexpr uint64_t CPU_STORAGE_BOXED = 1ull << 32, CPU_READ_INDEXED = 1ull << 32;
 const char* tyName(const Unit& u, int t);
 int byteSize(const Unit& u, int t);  // its size in a buffer, as WGSL lays it out (gpu_eval.cpp)
 uint64_t cpuScalarConstant(const Unit& u, int node);  // the evaluator's literal and abstract-float rules

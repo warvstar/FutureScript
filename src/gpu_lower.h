@@ -28,11 +28,13 @@ struct CpuLowering {
     Value uniformValue;
     bool atInvocation = false;
     uint64_t prefix = 0;
+    int boxed = -1;
   };
   std::vector<Buffer> buffers;
   bool readsResources = false, serialDispatch = false, coordinated = false;
   int invocation = -1, subgroupLane = -1, clippedLength = -1;
   int meetingContext = -1, workgroupLane = -1;
+  int readonlyUnit = -1;
   int fragmentLane = -1, discardFlags = -1, derivativeContext = -1;
   std::vector<int> nextLane;
 
@@ -365,6 +367,24 @@ struct CpuLowering {
       out.push_back(loadStorage(resource, leaf.type, storageOffset(resource, start, leaf.offset)));
     return out;
   }
+  Value readStorage(const Buffer& resource, int index, bool array) {
+    if (resource.boxed < 0) return readPacked(resource, index);
+    const auto& leaves = resource.binding.layout.leaves;
+    return select(compare(O_EQ, resource.boxed, integer(0), U32), (int)leaves.size(),
+                  [&] { return readPacked(resource, index); }, [&] {
+      Value args{readonlyUnit, resource.base, index};
+      args.resize(std::max(args.size(), leaves.size()), index);
+      uint64_t type = (uint32_t)resource.binding.element | (array ? CPU_READ_INDEXED : 0);
+      int result = ir.add({.op = ir::COLLECT, .sub = H_GPUREAD, .k = (int64_t)type, .args = std::move(args)});
+      require(ir.branch({.sub = ir::C_NEBITS, .a = result, .k = (int64_t)ABSENT}));
+      Value out;
+      for (size_t i = 0; i < leaves.size(); ++i) {
+        int v = ir.add({.op = ir::ELEM, .flags = 1, .a = result, .b = integer((int64_t)i)});
+        out.push_back(typedArgument(v, leaves[i].type));
+      }
+      return out;
+    });
+  }
   void writePacked(const Buffer& resource, int index, const Value& value) {
     int start = storageStart(resource, index);
     const auto& leaves = resource.binding.layout.leaves;
@@ -586,7 +606,8 @@ struct CpuLowering {
       case FIELD: {
         if (const Buffer* resource = storage(n)) {
           if (resource->binding.uniform) return resource->uniformValue;
-          if ((resource->binding.workgroupElements || serialDispatch) && !isArray(n.ty)) return readPacked(*resource, integer(0));
+          if ((resource->binding.workgroupElements || serialDispatch || resource->boxed >= 0) && !isArray(n.ty))
+            return readStorage(*resource, integer(0), false);
         }
         if (!isStruct(type(0))) return unsupportedValue();
         Value v = child(0);
@@ -598,7 +619,7 @@ struct CpuLowering {
         if (Buffer* resource = storage(unit.nodes[unit.kid(n, 0)])) {
           int at = storageIndex(*resource, index, false);
           if (!supported) return {0};
-          return readPacked(*resource, at);
+          return readStorage(*resource, at, true);
         }
         if (!count || (!isVec(t) && !isMat(t) && !isArray(t))) return unsupportedValue();
         Value v = child(0);
@@ -911,15 +932,18 @@ struct CpuLowering {
           if (b.space == UNIFORM) buffers.push_back({{t - GROUP, field, b.ty, true}, -1, -1, take(b.ty)});
           else if (b.space != STORAGE) buffers.push_back({{t - GROUP, field, b.ty, false}, argument(), -1});
           else {
-            int base = argument(), length = argument();
-            buffers.push_back({{t - GROUP, field, unit.arrays[b.ty - ARRAY].elem, false, std::move(layout)}, base, length});
+            if (readonlyUnit < 0) readonlyUnit = ir.param(5);
+            int base = argument(), info = argument(), length = width32(U32, info);
+            int element = isArray(b.ty) ? unit.arrays[b.ty - ARRAY].elem : b.ty;
+            buffers.push_back({{t - GROUP, field, element, false, std::move(layout)}, base, length});
+            buffers.back().boxed = bits(O_SHR, info, integer(32), true);
           }
           return true;
         });
         args.push_back({ir.konst(NIL)});
       } else args.push_back(take(t));
     }
-    ir.npar = root.stage ? (discardFlags >= 0 ? 5 : 3) : expanded ? 2 : at;
+    ir.npar = readonlyUnit >= 0 ? 6 : root.stage ? (discardFlags >= 0 ? 5 : 3) : expanded ? 2 : at;
     Value result = call((int)unit.fns.size() - 1, args);
     if (!supported) return false;
     int ret = ir.konst(NIL);

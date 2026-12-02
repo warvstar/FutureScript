@@ -2142,6 +2142,7 @@ void rtInit() {
   h[H_GPUTEX] = (void*)rt_gpuTexture;
   h[H_GPUDERIV] = (void*)rt_gpuDerivative;
   h[H_GPUSYNC] = (void*)rt_gpuSync;
+  h[H_GPUREAD] = (void*)rt_gpuRead;
   h[H_SUM32] = (void*)rt_sum32;
   memcpy(vm->helpers, h, sizeof h);  // H_FFI and H_HOT: platformInit
   vm->helpers[H_FORMAT] = (void*)rt_format;

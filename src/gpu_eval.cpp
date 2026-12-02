@@ -2153,13 +2153,23 @@ static V* cpuReadGroup(const Unit& u, V group, int type, V* out) {
       *out++ = value;
       return true;
     }
-    if (!is(value, K::Buf)) return false;
-    const Buf* buf = as<Buf>(value);
-    if (buf->gone || buf->et == 'd' || ((uintptr_t)buf->p & 3)) return false;
-    uint64_t count = (uint64_t)buf->n * bufElem(buf->et) / layout.stride;
+    bool array = isArray(b.ty);
+    if (is(value, K::Buf)) {
+      const Buf* buf = as<Buf>(value);
+      if (buf->gone || buf->et == 'd' || ((uintptr_t)buf->p & 3)) return false;
+      uint64_t bytes = (uint64_t)buf->n * bufElem(buf->et);
+      if (!array && bytes < (uint64_t)byteSize(u, b.ty)) return false;
+      uint64_t count = array ? bytes / layout.stride : 1;
+      if (count > UINT32_MAX) return false;
+      *out++ = (V)(uintptr_t)buf->p;
+      *out++ = count;
+      return true;
+    }
+    if (array ? !is(value, K::List) : value == NIL) return false;
+    uint64_t count = array ? as<List>(value)->size() : 1;
     if (count > UINT32_MAX) return false;
-    *out++ = (V)(uintptr_t)buf->p;
-    *out++ = count;
+    *out++ = value;
+    *out++ = CPU_STORAGE_BOXED | count;
     return true;
   });
   return ok ? out : nullptr;
@@ -2192,7 +2202,7 @@ V gpuCall(V sym, V* args) {
     V values[MAX_CPU_LEAVES]{}, result[MAX_CPU_LEAVES], discarded = 0;
     if (cpuArguments(u, args, values)) {
       bool expanded = cpuExpanded(fn);
-      V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result, 1, (V)(uintptr_t)&discarded};
+      V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result, 1, (V)(uintptr_t)&discarded, 0, (V)(uintptr_t)&u};
       V value = vmEnter(cpuCode, expanded ? frame : values);
       if (value != ABSENT) {
         const V* out = result;
@@ -2329,7 +2339,7 @@ V n_gpuQuad(V f, V lanes) {
       in = cpuArguments(u, as<List>(a)->v().data(), in);
       if (!in) break;
     }
-    V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result, 4, (V)(uintptr_t)discarded};
+    V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result, 4, (V)(uintptr_t)discarded, 0, (V)(uintptr_t)&u};
     if (in && enterCpuQuad(u, cpuCode, frame, derivatives(u))) {
       List* results = make<List>();
       volatile V keep = box(results);
@@ -2463,7 +2473,7 @@ struct CpuDrawBatch {
         *dst++ = input.word < 0 ? input.uniform : cpuLeaf(input.type, isWide(input.type) ? U64of(src + input.word) : src[input.word]);
     }
     V discarded[64]{};
-    V frame[8] = {(V)(uintptr_t)inputs.data(), (V)(uintptr_t)outputs.data(), (V)lanes, (V)(uintptr_t)discarded};
+    V frame[8] = {(V)(uintptr_t)inputs.data(), (V)(uintptr_t)outputs.data(), (V)lanes, (V)(uintptr_t)discarded, 0, (V)(uintptr_t)&u};
     if (!enterCpuQuad(u, code, frame, trace)) return false;
     const V* src = outputs.data();
     for (int lane = 0; lane < lanes; ++lane) {
@@ -3683,6 +3693,20 @@ void frames(Unit& u) {
   }
 }
 }  // namespace gpu
+
+V rt_gpuRead(V* args, uint64_t mode) {
+  const auto& u = *(const gpu::Unit*)(uintptr_t)args[0];
+  V value = args[1];
+  if (mode & gpu::CPU_READ_INDEXED) {
+    List* list = as<List>(value);
+    if (list->compact() || args[2] >= list->size()) return ABSENT;
+    value = list->vals[(size_t)args[2]];
+  }
+  V* out = args;
+  auto write = [&](int type, uint64_t bits) { *out++ = gpu::cpuLeaf(type, bits); };
+  if (!gpu::readLeaves(u, value, (int)(uint32_t)mode, [] { return std::string{}; }, write, false)) return ABSENT;
+  return (V)(uintptr_t)args;
+}
 
 V rt_gpuSync(V* args, uint64_t mode) {
   auto& ctx = *(gpu::CpuDispatchMeetings*)(uintptr_t)args[0];

@@ -1081,14 +1081,15 @@ test "CPU vertex uniforms can observe aliased fragment storage between instances
   expect pixels[0] == 0 && pixels[1] == 128 && draw.depth[0] == 0.25
 }
 
-type CpuCorners = {points: storage<list<vec3f>>}
+type CpuCorners = {points: storage<list<vec3f>>, offset: storage<vec3f>}
+gpu fn storedPoint(source: CpuCorners, at: u32): vec3f { return source.points[at] + source.offset }
 gpu vertex fn storedVs(v: VertexIn, source: CpuCorners): Spot {
-  return {position: vec4f(source.points[v.index], 1), tint: vec4f(0.25, 0.5, 0.75, 1)}
+  return {position: vec4f(storedPoint(source, v.index), 1), tint: vec4f(0.25, 0.5, 0.75, 1)}
 }
 gpu fragment fn storedFs(s: Spot): vec4f { return s.tint }
-test "CPU vertex batches read packed storage with dynamic bounds" {
-  var points = gpuPack(storedVs, "CpuCorners.points", [vec3f(-1, -1, 0.5), vec3f(3, -1, 0.5), vec3f(-1, 3, 0.5)])
-  var source = {points: points}
+test "CPU shader calls and vertex batches read packed storage and ordinary values" {
+  var points = [vec3f(-1, -1, 0.5), vec3f(3, -1, 0.5), vec3f(-1, 3, 0.5)]
+  var source = {points: gpuPack(storedVs, "CpuCorners.points", points), offset: gpuPack(storedVs, "CpuCorners.offset", vec3f(0))}
   expect storedVs({index: 2, instance: 0}, source).position == vec4f(-1, 3, 0.5, 1)
   expect err(fn() { storedVs({index: 3, instance: 0}, source) }).has("index 3")
   var draw = fn(lanes) {
@@ -1096,6 +1097,9 @@ test "CPU vertex batches read packed storage with dynamic bounds" {
   }
   var a = draw(7).colors[0].levels[0]
   expect a == draw(1).colors[0].levels[0] && a[0] == 64 && a[1] == 128 && a[2] == 191
+  source = {points: points, offset: vec3f(0)}
+  expect storedPoint(source, 2) == vec3f(-1, 3, 0.5) && draw(7).colors[0].levels[0] == a
+  expect err(fn() { storedPoint({points: [17], offset: vec3f(0)}, 0) }).has("vec3f")
 }
 
 // A word's bits: an f32's as a u32 and back (WGSL's bitcast), and a u32's bits counted
