@@ -694,6 +694,11 @@ struct Lower : Alloc {
       else E(fcvtsd(17, val)), E(strsreg(17, base, x));
       return;
     }
+    if (i.flags & ir::ELEM_RAW_WORD) {
+      u32 d = dstX(v);
+      E(i.sub == 'i' ? ldrswreg(d, base, x) : i.sub == 'u' ? ldrwreg(d, base, x) : ldrbreg(d, base, x));
+      return putX(v, d);
+    }
     u32 d = dstD(v);
     switch (i.sub) {
       case 'd': case 'f': {

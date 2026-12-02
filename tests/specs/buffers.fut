@@ -330,3 +330,37 @@ test "fixed-width stores preserve wrapped words and checked buffer writes" {
   expect err(fn() { storeWords(unsigned, signed, 0, 0, 2049) }).has("index 2048 out of range")
   expect err(fn() { storeWords(freeze(unsigned), signed, 0, 0, 1) }).has("frozen")
 }
+
+fn transferWords(source: u32s, target: u32s, signed: i32s, count: num): num {
+  var ordered = 0
+  for i in 0..count {
+    var word: u32 = source[i]
+    if word > source[0] && signed[i] < signed[0] { ordered += 1 }
+    target[i] = word
+  }
+  return ordered
+}
+
+fn wordAfter(words: u32s, index: i32): u32 { return words[index + 1] }
+
+fn copyWords(source: u32s, target: u32s, count: num) {
+  for i in 0..count { target[i] = source[i] }
+}
+
+test "hot word loads preserve ordering and overlapping copies" {
+  var source = u32s([0x7fffffff, 0xffffffff, 0x80000000, 0])
+  var signed = i32s([0, -2147483648, 2147483647, -1])
+  var target = u32s(4)
+  for i in 0..200 { expect transferWords(source, target, signed, 4) == 1 }
+  expect target == source
+  var backing = u32s(65)
+  var other = u32s(64)
+  backing[0] = 0xffffffff
+  for i in 0..200 { copyWords(backing, other, 64) }
+  copyWords(backing.as(u32s, 0, 64), backing.as(u32s, 4, 64), 64)
+  for word in backing { expect word == 0xffffffff }
+  expect err(fn() { transferWords(source, target, signed, 5) }).has("index 4 out of range")
+  for i in 0..200 { expect wordAfter(source, 1) == 0x80000000 }
+  expect err(fn() { wordAfter(source, -2) }).has("index -1 out of range")
+  expect err(fn() { wordAfter(source, 3) }).has("index 4 out of range")
+}

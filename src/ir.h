@@ -128,6 +128,7 @@ enum Op : uint8_t {
   FTOI32,  // a number truncated and saturated to a raw signed 32-bit integer; NaN gives zero
   I32NUM,  // raw signed word a as a number; retain the sign of its original input b for a zero result
 };
+inline constexpr uint8_t ELEM_RAW_WORD = 4;  // for an i32s, u32s or u8s load: return the raw integer
 inline bool packedFloats() {
 #if __wasm__
   return !::interpMode;

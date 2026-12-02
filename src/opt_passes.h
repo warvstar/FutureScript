@@ -822,6 +822,7 @@ struct Passes {
         case ir::CONST: s = isSmallK(v, false); break;
         case ir::INTOF: s = !(i.flags & 1); break;
         case ir::FTOI32: s = true; break;
+        case ir::ELEM: s = i.flags & ir::ELEM_RAW_WORD; break;
         case ir::IBIN:
           if (i.sub == O_U32 || i.sub == O_I32) s = true;  // (32 bits)
           else if (i.sub <= O_MUL) s = false;            // (+ - * may pass 2^53: always wrapped after)
@@ -857,6 +858,48 @@ struct Passes {
       }
     if (changed) resolve(), reach(), prune();
     return changed;
+  }
+  // Keep one checked load at its original position. Only uses that need the
+  // language's numeric representation read the conversion after it.
+  void rawBufferWords() {
+    int n = (int)f.ins.size();
+    std::vector<int> raw(n, 0), comparisons;
+    auto load = [&](int v) {
+      if (v <= 0) return 0;
+      v = R(v);
+      const Ins& i = f.ins[v];
+      return i.op == ir::ELEM && (i.sub == 'i' || i.sub == 'u' || i.sub == 'b') ? v : 0;
+    };
+    for (int b : rpo)
+      for (int v : f.blocks[b].code) {
+        if (f.fwd[v] >= 0) continue;
+        const Ins& i = f.ins[v];
+        if (i.op == ir::INTOF) {
+          if (int a = load(i.a)) raw[a] = -1;
+        } else if (i.op == ir::BRANCH && i.sub == ir::C_CMP && i.flags == 3) {
+          int a = load(i.a), c = load(i.b);
+          if (a && c) raw[a] = raw[c] = -1, comparisons.push_back(v);
+        }
+      }
+    bool changed = false;
+    for (int v = 1; v < n; ++v) {
+      if (raw[v] != -1) continue;
+      Ins elem = f.ins[v];
+      int b = elem.block, line = elem.line;
+      elem.flags |= ir::ELEM_RAW_WORD, elem.ty = ir::ANY;
+      int word = raw[v] = (int)f.ins.size();
+      f.ins.push_back(std::move(elem)), f.fwd.push_back(-1);
+      auto& code = f.blocks[b].code;
+      code.insert(std::find(code.begin(), code.end(), v), word);
+      f.ins[v] = {.op = ir::FOFI, .ty = ir::NUM, .block = b, .line = line, .a = word};
+      changed = true;
+    }
+    if (!changed) return;
+    for (int v : comparisons) {
+      Ins& i = f.ins[v];
+      i.sub = ir::C_ICMP, i.flags = 0, i.a = raw[R(i.a)], i.b = raw[R(i.b)];
+    }
+    rawFolds();
   }
   // Checks of what a u32's or i32's arithmetic already proves: its result (FOFI of IBIN O_U32 / O_I32), constants and
   // phis of those are whole and in that type's range, so a C_WHOLE of one and a comparison with the range's ends (a
@@ -975,6 +1018,35 @@ struct Passes {
       int ra = raw(x, t.a), rb = raw(y, t.b);
       Ins& tt = f.ins[f.blocks[b].code.back()];  // (rawK may have moved f.ins)
       tt.sub = ir::C_ICMP, tt.flags = 0, tt.a = ra, tt.b = rb, changed = true;
+    }
+    // For a checked word index, the unsigned bounds test also rejects negative
+    // indices. Keep the original length for any uses that need it as a number.
+    std::map<int, int> rawLengths;
+    for (int b : rpo) {
+      for (int u : f.blocks[b].code) {
+        if (f.fwd[u] >= 0) continue;
+        Ins& i = f.ins[u];
+        if ((i.op == ir::ELEM || i.op == ir::SETELEM) && i.sub > 1 && !(i.flags & 1)) {
+          int index = rawOf(i.b);
+          if (index >= 0) i.b = index, i.flags |= 1, changed = true;
+        }
+      }
+      int branch = f.blocks[b].code.back();
+      const Ins& t = f.ins[branch];
+      if (t.op != ir::BRANCH || t.sub != ir::C_INBOUNDS || (t.flags & 1)) continue;
+      int index = rawOf(t.a), len = R(t.b);
+      if (index < 0 || f.ins[len].op != ir::BUFLEN || (f.ins[len].sub & 4)) continue;
+      auto [it, fresh] = rawLengths.try_emplace(len, (int)f.ins.size());
+      if (fresh) {
+        Ins rawLen = f.ins[len];
+        rawLen.sub |= 4, rawLen.ty = ir::ANY;
+        int block = rawLen.block;
+        f.ins.push_back(std::move(rawLen)), f.fwd.push_back(-1);
+        auto& code = f.blocks[block].code;
+        code.insert(std::find(code.begin(), code.end(), len), it->second);
+      }
+      Ins& guard = f.ins[branch];
+      guard.a = index, guard.b = it->second, guard.flags |= 1, changed = true;
     }
     if (changed) resolve(), reach(), prune();
     return changed;
@@ -2392,7 +2464,7 @@ struct Passes {
     for (size_t v = 0; v < f.ins.size(); v++) {
       Ins& i = f.ins[v];
       if (i.op == ir::VECLANE || i.op == ir::F32R || i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::FFLOOR || i.op == ir::FROUND || i.op == ir::FWIDEN || i.op == ir::FMOD || i.op == ir::PHI || i.op == ir::NUMOF || i.op == ir::FOFI || i.op == ir::I32NUM || (i.op == ir::LISTLEN && !(i.sub & 4)) ||
-          (i.op == ir::BUFLEN && !(i.sub & 4)) || (i.op == ir::ELEM && i.sub > 1)) ty[v] = ir::NUM;
+          (i.op == ir::BUFLEN && !(i.sub & 4)) || (i.op == ir::ELEM && i.sub > 1 && !(i.flags & ir::ELEM_RAW_WORD))) ty[v] = ir::NUM;
       else if (i.op == ir::CONST || i.op == ir::OSRLOAD || i.op == ir::FPACK || i.op == ir::FPACKOP || i.op == ir::FLANE) ty[v] = i.ty;
       else if (i.op == ir::GETSLOT && slotNum.count((int)v)) ty[v] = ir::NUM;
       else if (i.op == ir::PARAM) ty[v] = std::find(f.guard.begin(), f.guard.end(), (u32)i.k) != f.guard.end() ? ir::NUM : ir::ANY;
@@ -2907,6 +2979,7 @@ struct Passes {
     if (!::optSwitch("FUT_OPT_NORAWFOLD")) rawFolds();
     if (!::optSwitch("FUT_OPT_NORANGE") && rangeFolds() && !::optSwitch("FUT_OPT_NORAWFOLD")) rawFolds();
     if ((vectorLanes || vectorSums) && !::optSwitch("FUT_OPT_NOVEC")) vectorize();
+    if (!::optSwitch("FUT_OPT_NORAWFOLD")) rawBufferWords();
     if (!::optSwitch("FUT_OPT_NOTHREAD")) threadBranches();
     if (!::optSwitch("FUT_OPT_NOFILL")) fillLoops();
     if (!::optSwitch("FUT_OPT_NOQUIET")) quietEpochs();

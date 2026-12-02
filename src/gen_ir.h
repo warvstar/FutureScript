@@ -1490,6 +1490,8 @@ struct Gen : CState {
       const ir::Ins& bits = fn.ins[raw];
       if (bits.op == ir::IBIN && bits.sub == (et == 'i' ? O_I32 : O_U32)) return word = raw, et;
     }
+    if (val.op == ir::ELEM && (val.sub == et || val.sub == 'b'))
+      return word = add({.op = ir::INTOF, .flags = 1, .a = fn.R(rd(2))}), et;
     if (val.op == ir::CONST && isNum((V)val.k)) {
       double d = num((V)val.k), lo = et == 'i' ? -2147483648.0 : 0.0;
       if (d >= lo && d < lo + 4294967296.0 && d == std::trunc(d)) return word = rawK((int64_t)d), et;

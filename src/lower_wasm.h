@@ -274,6 +274,7 @@ struct LowerWasm : Passes {
         if (raw[v] || f.fwd[v] >= 0) continue;
         const ir::Ins& i = f.ins[v];
         bool r = i.op == ir::IADD || i.op == ir::ADDI || i.op == ir::INTOF || i.op == ir::FTOI32 || i.op == ir::LISTEND ||
+                 (i.op == ir::ELEM && (i.flags & ir::ELEM_RAW_WORD)) ||
                  (i.op == ir::LISTPUSH && !i.args.empty());
         if (i.op == ir::PHI) for (int a : i.args) if (a > 0 && raw[R(a)]) r = true;
         if (!r) continue;
@@ -895,6 +896,11 @@ struct LowerWasm : Passes {
             push(i.args[0], F64);
             if (i.sub == 'f') op(F32_DEMOTE_F64);
             return mem(i.sub == 'd' ? F64_STORE : F32_STORE, sh, 0);
+          }
+          if (i.flags & ir::ELEM_RAW_WORD) {
+            mem(i.sub == 'b' ? I32_LOAD8_U : I32_LOAD, sh, 0);
+            op(i.sub == 'i' ? I64_EXTEND_S : I64_EXTEND_U);
+            return def(v);
           }
           switch (i.sub) {
             case 'd': case 'f': {

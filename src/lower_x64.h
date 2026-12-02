@@ -926,6 +926,13 @@ struct Lower : Alloc, Asm<Lower> {
       else cvtsd2ss(2, val), movss(mem(base, x, 2), 2);
       return;
     }
+    if (i.flags & ir::ELEM_RAW_WORD) {
+      u32 d = dstX(v);
+      if (i.sub == 'i') lds32(d, mem(base, x, 2));
+      else if (i.sub == 'u') ld32(d, mem(base, x, 2));
+      else ld8(d, mem(base, x, 0));
+      return putX(v, d);
+    }
     u32 d = dstD(v);
     switch (i.sub) {
       case 'd': case 'f': {
