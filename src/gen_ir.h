@@ -547,6 +547,34 @@ struct Gen : CState {
     }
     return wr(0, vecMake(cs)), F->depth = base, afterCall(), true;  // (afterCall's tick: as pass 2's call has)
   }
+  // v.length(), v.dot(w), v.distance(w), v.normalize(), v.cross(w) (vecHint VH_METHOD): rt.cpp's, in doubles as there
+  // (sums from 0, in order; normalize divides each by the length and rounds; cross rounds each)
+  bool vecMethodCall(int base, int sym) {
+    int n = vecHint & 15, m = -1;
+    if (vecHint >> 4 != VH_METHOD || !(pass == 1 && speculate)) return false;
+    for (const char* nm : {"length", "dot", "distance", "normalize", "cross"}) { m++; if (sym == intern(nm)) break; }
+    bool two = m == 1 || m == 2 || m == 4;
+    std::vector<int> a = slots(base, two ? 2 : 1);
+    if (!vecCan(a[0], n) || (two && !vecCan(a[1], n))) return false;
+    std::vector<int> x = vecComps(a[0], n), y = two ? vecComps(a[1], n) : std::vector<int>{};
+    auto f = [&](int o, int l, int r) { return add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)o, .a = l, .b = r}); };
+    auto sum = [&](auto term) { int d = fn.konst(box(0.0)); for (int k = 0; k < n; k++) d = f(O_ADD, d, term(k)); return d; };
+    auto sq = [&](int k) { return f(O_MUL, x[k], x[k]); };
+    int r;
+    if (m == 0) r = add({.op = ir::FSQRT, .ty = ir::NUM, .a = sum(sq)});
+    else if (m == 1) r = sum([&](int k) { return f(O_MUL, x[k], y[k]); });
+    else if (m == 2) r = add({.op = ir::FSQRT, .ty = ir::NUM, .a = sum([&](int k) { int e = f(O_SUB, x[k], y[k]); return f(O_MUL, e, e); })});
+    else if (m == 3) {
+      int l = add({.op = ir::FSQRT, .ty = ir::NUM, .a = sum(sq)});
+      std::vector<int> c;
+      for (int k = 0; k < n; k++) c.push_back(f32Round(f(O_DIV, x[k], l)));
+      r = vecMake(c);
+    } else {
+      auto t = [&](int i, int j) { return f32Round(f(O_SUB, f(O_MUL, x[i], y[j]), f(O_MUL, x[j], y[i]))); };
+      r = vecMake({t(1, 2), t(2, 0), t(0, 1)});
+    }
+    return wr(0, r), F->depth = base, afterCall(), true;
+  }
   int typedOp(int op, int a, int b, bool lnum, bool rnum) {
     if (op & O_W64) return wideOp(op, a, b, lnum, rnum);
     int base = op & 31;
@@ -602,6 +630,11 @@ struct Gen : CState {
   void neg(bool num) {
     tick();
     int a = rd(0);
+    if (int n = vecSides & 15; n && pass == 1 && speculate && vecCan(a, n)) {  // -v: 0 - each, rounded (rt_binop's)
+      std::vector<int> c = vecComps(a, n);
+      for (int& x : c) x = f32Round(add({.op = ir::FBIN, .ty = ir::NUM, .sub = O_SUB, .a = fn.konst(box(0.0)), .b = x}));
+      return wr(0, vecMake(c));
+    }
     if (num) a = provenNum(a);
     if (!num && pass == 1 && speculate) a = guardNum(a), num = true;
     wr(0, add({.op = num ? ir::FNEG : ir::NEG, .ty = num ? ir::NUM : ir::ANY, .a = a}));
@@ -871,9 +904,9 @@ struct Gen : CState {
   void callWindow(int base, int n, int sym, bool super) {
     if (sym && !super) callN++;
     fn.line = line();
-    if (!sym && !super && vecHint) {  // (its tick in both passes: pass 2 resumes at the same count)
+    if (!super && vecHint) {  // (its tick in both passes: pass 2 resumes at the same count)
       tick();
-      if (vecCall(base)) return;
+      if (sym ? vecMethodCall(base, sym) : vecCall(base)) return;
     }
     ir::Ins c{.op = ir::CALLW, .flags = (uint8_t)super, .k = sym, .args = slots(base, n + 1)};
     if (sym && !super) c.ic = cache();

@@ -1296,6 +1296,11 @@ struct Compiler : Gen, Namespaces {
     return 0;
   }
   // a vector's kind ('2' '3' '4': a declared vector's, or what the compiler takes one to be): its size, else 0
+  // a vector's methods the optimizing tier computes: length, dot, distance, normalize, cross
+  static int vecSym(int i) {
+    static const int s[] = {intern("length"), intern("dot"), intern("distance"), intern("normalize"), intern("cross")};
+    return s[i];
+  }
   static int vecKind(char k) { return k >= '2' && k <= '4' ? k - '0' : 0; }
   // v.x, v.zyx: the components a swizzle names, if each is below n (else 0)
   static int swizzleOf(int sym, int n) {
@@ -1474,9 +1479,10 @@ struct Compiler : Gen, Namespaces {
     callWindow(base, n, S_push, false);
   }
   void call(int sym, bool super, std::vector<int>* origins = nullptr, std::vector<ArgVal>* vals = nullptr) {
-    int base = slot();
+    int base = slot(), vm = std::exchange(vecMethod, 0);
     st(0, base);
     int n = exprList(')', false, vals, origins, !super);
+    if (vm && n == (sym == vecSym(0) || sym == vecSym(3) ? 0 : 1)) return vecHint = vm, callWindow(base, n, sym, super), vecHint = 0, void();
     if (n < 0) return spreadCall(base, sym);
 #if FUT_OPT_TU
     if (!super && inlineMethod(sym, base, n)) return;
@@ -2684,7 +2690,8 @@ struct Compiler : Gen, Namespaces {
         if (v.k == LV_LOCAL && !optional) nilUse(v.a, ft.p, ft.line, isCall ? "a method is called on it" : "a field is read");
         int path = memberPath(v, ft, isCall);
         bool own = v.k == LV_LOCAL && F->cls >= 0 && v.a == F->selfHome;
-        int vn = !optional && !isCall && !gpuBody ? vecKind(kindOf(v)) : 0, sw = vn ? swizzleOf(s, vn) : 0;
+        int vn = !optional && !gpuBody ? vecKind(kindOf(v)) : 0, sw = vn && !isCall ? swizzleOf(s, vn) : 0;
+        bool vmeth = vn && isCall && (s == vecSym(0) || s == vecSym(1) || s == vecSym(2) || s == vecSym(3) || (s == vecSym(4) && vn == 3));
         load(v);
         Cond no;
         auto facts = F->facts;
@@ -2697,7 +2704,9 @@ struct Compiler : Gen, Namespaces {
             slow(ft.p, ft.line, "slow-call", "." + symName(s) + "() on a value whose type isn't known here: the method is found when it runs", recv);
           std::vector<int> origins;
           std::vector<ArgVal> args;
+          if (vmeth) vecMethod = VH_METHOD << 4 | vn;
           next(), s == S_push ? pushCall(&origins) : call(s, false, &origins, recv ? &args : nullptr), v = {};
+          if (vmeth && (s == vecSym(3) || s == vecSym(4))) v.kind = char('0' + vn);  // (a vector's)
           if (recv) paths.push_back({recv, CALL, 0, s}), v.path = int(paths.size()) - 1;
           if (recv) callSites.push_back({s, std::move(args), file, srcStart, -1, ft.p, ft.line, recv});
           effRecord('m', s, std::move(origins), self, receiver);
@@ -2763,7 +2772,8 @@ struct Compiler : Gen, Namespaces {
       }
       bool num = operand();
       char k = ek;
-      neg(num);
+      vecSides = vecKind(k), neg(num), vecSides = 0;
+      if (vecKind(k)) { LV v; return v.kind = k, v; }  // -v: a vector's
       LV v = num ? NUM : LV{};
       return v.kind = k == 'Q' || k == 'J' ? k : 0, v;  // (-k of a u64 wraps: rt_binop's 0 - k)
     }

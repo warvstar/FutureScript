@@ -52,3 +52,20 @@ print([drift(20), ops(50), setAt(30), turn(20), escape(5000), changes(10), nan(3
 var g = vec2f(1, 2)
 for i in 0..100000 { g = g * 1.00001 + vec2f(0.5) g.y = g.x }
 print(g)  // expect: vec2f(85915.82, 85915.82)
+// -v and a vector's methods (length, dot, distance, normalize, cross) on components, in doubles as the runtime
+fn meth(n) {
+  var a = vec3f(1, 2, 3)
+  var b = vec3f(-0.5, 0.25, 2)
+  var s = 0
+  for i in 0..n {
+    a = (a + b.cross(a) * 0.01).normalize() * 3
+    s += a.length() + a.dot(b) - a.distance(b)
+    b = -b + vec3f(0, 0.001, 0)
+  }
+  return [a, b, s]
+}
+fn two(n) { var v = vec2f(3, 4) var s = 0 for i in 0..n { s += v.length() + v.normalize().x  v = -v * 1.001 } return [v, s] }
+fn zero() { var v = vec3f(0) return [v.normalize(), (-v).x, vec3f(0, -0, 0).length()] }
+for r in 0..3000 { meth(10) two(10) zero() }
+print(meth(100000))  // expect: [vec3f(2.0561743, 2.1758766, 0.19418496), vec3f(-0.5, 0.25, 2), -63811.00743590586]
+print([meth(30), two(30), zero()])  // expect: [[vec3f(0.80884135, 1.6079404, 2.400063), vec3f(-0.5, 0.25, 2), -10.644609892789013], [vec2f(3.0913172, 4.121756), 152.19543758630752], [vec3f((0/0), (0/0), (0/0)), 0, 0]]

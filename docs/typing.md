@@ -467,9 +467,18 @@ Step 4, slice 2 (vectors unboxed in the optimizing tier, every arch):
 - `p = p + d * 0.5; p.x += 0.0001` on vec3fs, a million steps in one call: 91 -> 8 ms natively (304 before slice 1),
   12.6 ms x86_64 under Rosetta. On wasm about 80 ms, level with the same loop written in f32 scalars there (60 ms:
   wasm's OSR'd loop is the limit). Benchmarks level. `tests/opt_vecval.fut`, deopt stress included.
-- Not yet: vectors as call arguments and results, fields and list elements (each a box, its read a check); `-v`,
-  comparisons, `length()`/`dot()` and the other methods, matrices (the helper); SIMD registers (the components are
-  scalars); vec2h .. vec4h (their constructors round to f16 in the runtime).
+- Not yet: vectors as call arguments and results, fields and list elements (each a box, its read a check);
+  comparisons, matrices (the helper); SIMD registers (the components are scalars); vec2h .. vec4h (their
+  constructors round to f16 in the runtime).
+
+Step 4, slice 3 (`-v` and the vector methods on components):
+- `-v` is each component's `0 - c`, rounded. `v.length()`, `v.dot(w)`, `v.distance(w)` (nums: sums in the
+  runtime's order from 0, then FSQRT) and `v.normalize()`, `v.cross(w)` on a vec3f (vectors, their components
+  rounded) compute on components when the receiver's kind is a vector (`vecMethod` -> `VH_METHOD`); any other
+  receiver, or a wrong guess, takes the call or the deopt as before. Both passes tick the same at the call.
+- A loop of `length`/`dot`/`normalize`/`cross` on vec3fs: 517 -> 30 ms natively, 78 ms x86_64, 318 ms wasm. Benchmarks
+  level. `tests/opt_vecval.fut` (results checked against `FUT_OPT=0`, NaN for a zero vector's normalize included).
+- Not yet: the same list as slice 2's.
 ## Migration
 
 | Change | What it breaks here | Tool |

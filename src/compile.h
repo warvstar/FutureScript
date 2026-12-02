@@ -266,7 +266,7 @@ inline int opOf(int t) { return BIN[t].second; }
 
 // ---------------- compiler state ----------------
 enum { LV_NONE = -1, LV_VAL, LV_LOCAL, LV_GLOBAL, LV_FIELD, LV_INDEX, LV_CAP, LV_SHARED, LV_BAD };  // LV_SHARED: a shared var (a: its cell)
-enum { VH_MAKE = 1, VH_FILL, VH_SWIZZLE, VH_SET, VH_AT };  // vecHint's: vecNf(x, y, z), vec@fill(x, n), v.xy, vec@set/put, vec@at/putAt
+enum { VH_MAKE = 1, VH_FILL, VH_SWIZZLE, VH_SET, VH_AT, VH_METHOD };  // vecHint's: vecNf(x, y, z), vec@fill(x, n), v.xy, vec@set/put, vec@at/putAt, v.dot(w) ...
 struct LV { int k = LV_VAL, a = 0, b = 0; bool ro = false, num = false, own = false; int path = 0; char et = 0, kind = 0, vecOf = 0; };  // vecOf: LV_FIELD of a value the compiler takes to be a vector of that size (a swizzle's hint)  // kind: a value's numeric kind (Compiler::kindOf)  // et: LV_INDEX of a var declared a buffer: its Buf::et  // own: self.name  // a not-yet-loaded place, so `x = ...` can store
 constexpr LV NUM{LV_VAL, 0, 0, false, true};  // a value known to be a number
 struct Jumps {  // a few forward branches to patch to one place (no heap allocation)
@@ -392,7 +392,7 @@ struct CState {
   bool hasLit = false;
   // the optimizing tier's hints that a value is a vector (gen_ir.h; the other generators ignore them): vecSides, a
   // binop's sides' sizes (left | right << 4, 0 not one); vecHint, what the next call or field is (VH_*) << 4 | size
-  int vecSides = 0, vecHint = 0;
+  int vecSides = 0, vecHint = 0, vecMethod = 0;  // vecMethod: the next call() is a vector's method (vecHint's, for its callWindow)
   int kindSides = 0;  // a u32's, i32's or f32's operator (op | O_U32/O_I32/O_F32): 1 its left side's type is known, 2 its right's (the optimizing tier checks the others); a u64's or i64's (O_W64): 4 an i64's, 8 and 16 its left's, right's a u64 or i64 (sidesOf)
   double lit = 0;
   int pinLine = 0;  // nonzero: the line code is attributed to (a spec's clauses, compiled into the function they describe)
