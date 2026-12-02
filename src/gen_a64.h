@@ -523,6 +523,10 @@ struct Gen : CState {
         patch(isU), E(lsri(16, 12, 32)), miss.push_back(E(cbnzx(16)));
         patch(d), patch(nw);
       }
+      {  // bit 36: an f32's, rounded to the nearest f32
+        int nf = E(tbzhi(11, 36));
+        E(fmovdx(16, 2)), E(fcvtsd(16, 16)), E(fcvtds(16, 16)), E(fmovxd(2, 16)), patch(nf);
+      }
       E(tbz33(11, 2)), E(str(0, 28, EOFF + 32));  // bit 33: a store from outside to a class with invariants (vm->invObj)
       E(strregw(2, 10, 11)), E(mov(0, 2));
     }

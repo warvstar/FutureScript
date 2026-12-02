@@ -141,6 +141,7 @@ template <class D> struct Asm {
   void movsd(M m, u32 x) { rm(0xf2, 0, {0x0f, 0x11}, x, m); }
   void movapd(u32 x, u32 y) { rr(0x66, 0, {0x0f, 0x28}, x, y); }
   void floorsd(u32 x, u32 y) { rr(0x66, 0, {0x0f, 0x3a, 0x0b}, x, y), b(9); }  // roundsd x, y, 9: floor (SSE4.1)
+  void floorss(u32 x, u32 y) { rr(0x66, 0, {0x0f, 0x3a, 0x0a}, x, y), b(9); }  // roundss x, y, 9: a single's floor
 
   // ---- AVX: packed doubles, 4 at once (width 256: VEX, ymm0..15) or 8 (512: EVEX, zmm0..31). pp 1: 66; mm 1: 0F,
   // 2: 0F38. v: the second source (vvvv; 0 when there is none). X, B: the index's and base's (or rm's) upper bits. ----

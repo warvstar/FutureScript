@@ -289,7 +289,7 @@ struct Lower : Alloc, Asm<Lower> {
       case ir::FNEG: {
         if (dead) return;
         u32 a = getD(i.a, 0), d = dstD(v);
-        imm(RAX, 0x8000000000000000ull), movq(1, RAX);
+        imm(RAX, i.ty == ir::F32 ? 0x80000000ull : 0x8000000000000000ull), movq(1, RAX);  // (F32: a single's sign)
         if (d != a) movapd(d, a);
         xorpd(d, 1);
         return putD(v, d);
@@ -298,6 +298,12 @@ struct Lower : Alloc, Asm<Lower> {
         if (dead) return;
         u32 a = getD(i.a, 0), d = dstD(v);
         sd(SQRTSD, d, a);
+        return putD(v, d);
+      }
+      case ir::FFLOOR: {
+        if (dead) return;
+        u32 a = getD(i.a, 0), d = dstD(v);
+        i.ty == ir::F32 ? floorss(d, a) : floorsd(d, a);
         return putD(v, d);
       }
       case ir::FROUND: {

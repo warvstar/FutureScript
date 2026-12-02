@@ -28,6 +28,7 @@ enum Op : uint8_t {
   PHI,     // args: one per predecessor, in order
   FBIN,    // sub: O_ADD..O_DIV; a, b numbers
   FNEG, FSQRT,
+  FFLOOR,  // floor(a), a number (ty F32: of a single)
   FROUND,  // a, a number, rounded to the nearest f32 (an f32's store and arithmetic); ty F32: made a single;
            // flags 1: a is an f32 by its type already (no code: Passes::prepare drops it unless f32Kinds uses it)
   FWIDEN,  // a, a single (ty F32), as the number (exact)

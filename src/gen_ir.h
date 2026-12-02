@@ -109,7 +109,7 @@ struct Gen : CState {
   bool numVal(int v) {
     v = fn.R(v);
     ir::Ins& i = fn.ins[v];
-    return i.ty == ir::NUM && (i.op == ir::CONST || i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::FROUND || i.op == ir::NUMOF ||
+    return i.ty == ir::NUM && (i.op == ir::CONST || i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::FFLOOR || i.op == ir::FROUND || i.op == ir::NUMOF ||
                                i.op == ir::FMOD || i.op == ir::FOFI);
   }
   int guardNum(int v) {  // v, checked to be a number (pass 1); a failure resumes pass 2 at this tick
@@ -469,14 +469,20 @@ struct Gen : CState {
   int typedOp(int op, int a, int b, bool lnum, bool rnum) {
     if (op & O_W64) return wideOp(op, a, b, lnum, rnum);
     int base = op & 31;
-    if ((op & O_F32) == O_F32) {  // an f32's + - * /: each side rounded, then the result (% and a string's +: rt_binop)
-      if (base > O_DIV || !(pass == 1 && speculate)) return -1;
+    if ((op & O_F32) == O_F32) {  // an f32's + - * / %: each side rounded, then each step (a string's +: rt_binop)
+      if (base > O_MOD || !(pass == 1 && speculate)) return -1;
       auto side = [&](int v, bool num, bool f32) {  // (an f32's side: rounded already)
         v = num ? v : guardNum(v);
         return f32 ? f32Known(v) : f32Round(v);
       };
       int x = side(a, lnum, kindSides & 1), y = side(b, rnum, kindSides & 2);
-      return f32Round(add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)base, .a = x, .b = y}));
+      auto f = [&](int o, int l, int r) { return add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)o, .a = l, .b = r}); };
+      if (base == O_MOD) {  // x - y * floor(x / y), each step an f32's (rt.cpp's f32Binop; floor's exact)
+        int q = f32Round(f(O_DIV, x, y));
+        int fl = add({.op = ir::FFLOOR, .ty = ir::NUM, .a = q});
+        return f32Round(f(O_SUB, x, f32Round(f(O_MUL, y, fl))));
+      }
+      return f32Round(f(base, x, y));
     }
     bool sign = op & O_I32, shift = base == O_SHL || base == O_SHR;
     if (op < O_U32 || base == O_DIV || base == O_MOD || !(pass == 1 && speculate)) return -1;
@@ -819,6 +825,8 @@ struct Gen : CState {
     fn.line = line();
     tick();
     std::vector<IC> cs = fieldCache(sym, set);
+    auto isF32 = [](const IC& c) { return (c.val >> 36 & 1) != 0; };  // an f32 field's store: the number rounded
+    if (set && std::any_of(cs.begin(), cs.end(), isF32) && !std::all_of(cs.begin(), cs.end(), isF32)) cs.clear();  // (some f32, some not)
     if (!cs.empty()) {
       auto fail = [&](ir::Ins b) { targets[seq - 1].push_back(fn.branch(b)); };
       int o = rd(0);
@@ -831,6 +839,7 @@ struct Gen : CState {
         fail({.sub = ir::C_CMP, .flags = 3, .a = v, .b = fn.konst(box(u32 ? 0.0 : -2147483648.0)), .k = O_GE});
         fail({.sub = ir::C_CMP, .flags = 3, .a = v, .b = fn.konst(box(i32 ? 2147483648.0 : 4294967296.0)), .k = O_LT});
       }
+      if (set && isF32(cs[0])) v = f32Round(v);
       if (set) fail({.sub = ir::C_NOTXN}), specStores = true;
       // the ways: one a slot, and whether the slots are inline (no INST_OUT in the header: SLOTS loads nothing)
       auto wayOf = [](const IC& c) { return (uint64_t)(uint32_t)c.val | (c.key >> 8 & INST_OUT ? 1ull << 32 : 0); };

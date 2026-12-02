@@ -317,6 +317,13 @@ Step 3, under way:
   after it (exact). The 5M-round loop: 28 -> 10.6 ms entered at a call, level with num; 23 -> 14 entered by OSR.
   `FUT_OPT_NOF32` turns it off. Not yet: wasm (its f32s stay doubles, rounded each step), `%` (the helper), FNEG and
   FSQRT, f32 fields' stores, and buffers' f32 elements (read as doubles).
+- Then: wasm has the F32 kind too (f32 locals, f32.add .. f32.div, f32.demote; FWIDEN's NaN made the one NaN): the
+  5M-round loop 42 -> 14 ms (num 11), OSR-entered 45 -> 15. FNEG and the new FFLOOR of an F32 are F32 (exact). An
+  f32's `%` is inline, `x - y * floor(x / y)` each step rounded (rt.cpp's f32Binop; FFLOOR: frintm, roundsd/roundss,
+  f64.floor), in singles: a `%` loop 90 -> 40 ms. An f32 field's store is cached (bit 36 of the slot: tier 1 rounds
+  the number inline, a64, x64 and wasm; the optimizing tier an FROUND then SETSLOT, where a site's classes all agree):
+  a field-update loop 84 -> 35 ms (a num field's 26). Not yet: FSQRT (`sqrt` gives a num), and buffers' f32 elements
+  (read as doubles).
 - u32 and i32 counters raw (every arch): since u32/i32 arithmetic wraps, a loop's `i += 1` on an `i32` was a number
   made integer, added, sign-extended and made a number again each time round (fcvtzs/scvtf on the dependency chain),
   and its store checked whole and in range: typed mandelbrot 200 ms against 115 untyped, natively and on wasm.

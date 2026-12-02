@@ -22,7 +22,7 @@ using namespace wa;
 struct LowerWasm : Passes {
   Code k;
   int line = 0;
-  explicit LowerWasm(ir::Func& fn) : Passes(fn) { numSlots = true, carryEnds = true, quietPolls = ONE_THREAD; }
+  explicit LowerWasm(ir::Func& fn) : Passes(fn) { numSlots = true, carryEnds = true, quietPolls = ONE_THREAD, f32Regs = true; }
   enum : uint8_t { RETURN_ = 0x0f, DROP = 0x1a, BR_TABLE = 0x0e, F64_SQRT = 0x9f, THROW = 0x08, I32_MUL = 0x6c };
   enum { NOHINT = -1, UNLIKELY = 0, LIKELY = 1 };
 
@@ -70,7 +70,7 @@ struct LowerWasm : Passes {
   uint8_t wty(int v) {
     ir::Op o = f.ins[v].op;
     if (o == ir::SLOTS || o == ir::LISTBASE || o == ir::BUFBASE) return I32;
-    return ty[v] == ir::NUM ? F64 : I64;
+    return ty[v] == ir::NUM ? (f.ins[v].ty == ir::F32 ? F32 : F64) : I64;  // (F32: Passes::f32Kinds' singles)
   }
   u32 sumL = 0;  // an f64 (C_ORDERED)
   u32 fT = 0;    // an f64 (an f32s's number, to make its NaN the one NaN)
@@ -80,6 +80,7 @@ struct LowerWasm : Passes {
     if (isConst(v)) {
       uint64_t bits = v ? (uint64_t)f.ins[v].k : 0;
       if (want == F64) return f64c(bits);
+      if (want == F32) { op(F32_CONST); for (int i = 0; i < 4; i++) b(uint8_t(bits >> (8 * i))); return; }  // (a single's bits)
       if (v && want == I64 && (f.ins[v].flags & 2)) return i64c((int64_t)bits);  // (a raw integer, never an object's bits)
       if (want == I32) return i32c((int32_t)bits);
       return vconst(bits);
@@ -88,6 +89,7 @@ struct LowerWasm : Passes {
     get((u32)loc[v]);
     uint8_t have = wty(v);
     if (have == want) return;
+    if (have == F32 || want == F32) no("a single read as another type");  // (f32Kinds widens each such use: FWIDEN)
     if (have == F64 && want == I64) op(I64_REINTERPRET);
     else if (have == I64 && want == F64) op(F64_REINTERPRET);
     else if (have == I64 && want == I32) op(I32_WRAP);
@@ -434,6 +436,10 @@ struct LowerWasm : Passes {
         f(), f64c(0x41e0000000000000), f64c(0x41f0000000000000), bit(8), op(SELECT), op(F64_LT), op(I32_AND);
         op(I32_EQZ), op(I32_AND), brA(BR_IF, nest(), UNLIKELY);
       }
+      // 16: an f32 field, the number rounded (gen_wasm.h)
+      vmb(), mem(I32_LOAD, 2, io + 12), i32c(16), op(I32_AND), open(IF, VOID);
+      get(R0 + 2), op(F64_REINTERPRET), op(F32_DEMOTE_F64), op(F64_PROMOTE_F32), op(I64_REINTERPRET), set(R0 + 2);
+      isNumber(R0 + 2), op(I32_EQZ), open(IF, VOID, UNLIKELY), i64c(0x7ff8000000000000ll), set(R0 + 2), close(), close();
       vmb(), mem(I32_LOAD, 2, io + 12), i32c(2), op(I32_AND), open(IF, VOID, UNLIKELY), vmb(), get(R0), mem(I64_STORE, 3, vo(&vm->invObj)), close();
     }
     addr(R0), mem(I32_LOAD, 2, INST_SLOTS), vmb(), mem(I32_LOAD, 2, io + 8), i32c(3), op(I32_SHL), op(I32_ADD), set(T);
@@ -611,13 +617,32 @@ struct LowerWasm : Passes {
     bool live = loc[v] >= 0;
     switch (i.op) {
       case ir::UNDEF: case ir::CONST: case ir::PARAM: case ir::PHI: return;
-      case ir::FBIN: if (!live) return; push(i.a, F64), push(i.b, F64), op(F64_ADD + i.sub); return def(v);
-      case ir::FNEG: if (!live) return; push(i.a, F64), op(F64_NEG); return def(v);
+      case ir::FBIN:
+        if (!live) return;
+        if (i.ty == ir::F32) return push(i.a, F32), push(i.b, F32), op(F32_ADD + i.sub), def(v);  // (f32.add .. f32.div)
+        push(i.a, F64), push(i.b, F64), op(F64_ADD + i.sub);
+        return def(v);
+      case ir::FNEG:
+        if (!live) return;
+        if (i.ty == ir::F32) return push(i.a, F32), op(F32_NEG), def(v);
+        push(i.a, F64), op(F64_NEG);
+        return def(v);
       case ir::FSQRT: if (!live) return; push(i.a, F64), op(F64_SQRT); return def(v);
+      case ir::FFLOOR:
+        if (!live) return;
+        if (i.ty == ir::F32) return push(i.a, F32), op(F32_FLOOR), def(v);
+        push(i.a, F64), op(F64_FLOOR);
+        return def(v);
       case ir::FROUND:  // (a NaN canonical: wasm may give any)
         if (!live) return;
+        if (i.ty == ir::F32) return push(i.a, F64), op(F32_DEMOTE_F64), def(v);  // (a single: its NaN made the one NaN when widened)
         if (!fT) fT = newLocal(F64);
         push(i.a, F64), op(F32_DEMOTE_F64), op(F64_PROMOTE_F32), op(LOCAL_TEE), u(fT), f64c(0x7ff8000000000000ull), get(fT), get(fT), op(F64_EQ), op(SELECT);
+        return def(v);
+      case ir::FWIDEN:  // a single as the number (a NaN canonical, as FROUND's)
+        if (!live) return;
+        if (!fT) fT = newLocal(F64);
+        push(i.a, F32), op(F64_PROMOTE_F32), op(LOCAL_TEE), u(fT), f64c(0x7ff8000000000000ull), get(fT), get(fT), op(F64_EQ), op(SELECT);
         return def(v);
       case ir::FMOD:  // a - b * floor(a / b), as rt_binop
         if (!live) return;

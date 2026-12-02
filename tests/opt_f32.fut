@@ -29,3 +29,21 @@ print(chain(3000000, 0.75))  // expect: 0.3999999463558197
 for r in 0..2000 { chain(50, 0.75) quot(20, 1.1) seen(30, 1.25) mixK(10, 0.5, 0.25) }
 print([chain(50, 0.75), chain(3, 1.5), quot(20, 1.1), quot(5, 0), seen(30, 1.25), seen(40000, 1.0001)])  // expect: [0.3999997675418854, 0.4749999940395355, -2.660832166671753, 1e309, [26, 3.2670130729675293, [1.6335065364837646]], [26669, 3.842926263809204, [1.921463131904602]]]
 print([mixK(10, 0.5, 0.25), mixK(10, 0.5, 1 / 3), tryIt(fn() { return mixK(10, 0.5, "x") })])  // expect: [0.49951171875, 0.666015625, "var 's' must be f32, got the string \"0x\""]
+// - and % in singles too (wasm's f32 locals as well): % as each step an f32's, floor exact; and an f32 field's store,
+// rounded inline (tier 1 too), a site of f32 and other fields' classes taking the helper
+fn ng(n, k: f32): f32 { var s: f32 = 1 for i in 0..n { s = -s * k + 0.5 } return s }
+fn md(a: f32, b: f32): f32 { return a % b }
+fn mds(n, k: f32): f32 { var s: f32 = 1 for i in 0..n { s = (s * k + 0.5) % 7 } return s }
+class Pf { var x: f32 = 0 }
+class Qf { var x: f32 = 0 var y = 1 }
+class Rf { var x = 0 }
+fn put(p, v) { p.x = v return p.x }
+var pf = Pf()
+var qf = Qf()
+for r in 0..3000 { ng(5, 0.9) md(r, 7) mds(5, 1.5) put(pf, r * 0.1) put(qf, r) }
+var mo = []
+for a in [7.5, -7.5, -0, 1e30, 16777217, 0.1] { for b in [7.5, -1e-30, 0, 1 / 0, 3] { mo.push(md(a, b)) } }
+print([ng(1000, 0.999), mds(1000, 1.001), mo])  // expect: [0.5258546471595764, 0.4972419738769531, [0, 0, (0/0), (0/0), 1.5, 0, 0, (0/0), (0/0), 1.5, 0, 0, (0/0), (0/0), 0, 0, -1e309, (0/0), (0/0), 0, 1, 0, (0/0), (0/0), 1, 0.10000000149011612, 0, (0/0), (0/0), 0.10000000149011612]]
+var fo = []
+for v in [0.1, 1e40, -1e40, 0 / 0, 16777217, -0, 1e-50] { fo.push(put(pf, v)) fo.push(put(qf, v)) }
+print([fo, put(Rf(), 0.1), tryIt(fn() { return put(pf, "s") })])  // expect: [[0.10000000149011612, 0.10000000149011612, 1e309, 1e309, -1e309, -1e309, (0/0), (0/0), 16777216, 16777216, -0, -0, 0, 0], 0.1, "field 'x' of Pf must be f32, got the string \"s\""]

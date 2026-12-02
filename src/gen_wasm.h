@@ -473,6 +473,10 @@ struct Gen : CState {
         f(), op(F64_CONST), f64(2147483648.0), op(F64_CONST), f64(4294967296.0), bit(8), op(SELECT), op(F64_LT), op(I32_AND);
         op(I32_EQZ), op(I32_AND), br(BR_IF, F->blocks, UNLIKELY);
       }
+      // 16: an f32 field, the number rounded to the nearest f32 (a NaN wasm gives: the one NaN)
+      vmb(), mem(I32_LOAD, 2, ic + 12), i32c(16), op(I32_AND), open(IF, VOID);
+      get(R0 + 2), op(F64_REINTERPRET), op(F32_DEMOTE_F64), op(F64_PROMOTE_F32), op(I64_REINTERPRET), set(R0 + 2);
+      isNumber(2), op(I32_EQZ), open(IF, VOID, UNLIKELY), i64c(0x7ff8000000000000ll), set(R0 + 2), close(), close();
       vmb(), mem(I32_LOAD, 2, ic + 12), i32c(2), op(I32_AND), open(IF, VOID, UNLIKELY), vmb(), get(R0), mem(I64_STORE, 3, vo(&vm->invObj)), close();
     }
     addr(0), mem(I32_LOAD, 2, INST_SLOTS), vmb(), mem(I32_LOAD, 2, ic + 8), i32c(3), op(I32_SHL), op(I32_ADD), set(T);  // the slot (low half)

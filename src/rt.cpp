@@ -790,11 +790,14 @@ static V rt_setf(V o, uint64_t s, V v, IC* ic) {
   bool inv = outside && in->cls->find(invariantSym());
   if (inv) vm->invObj = o;
   // A number field's store sites check inline (bit 32 of the slot: a number; bit 34: whole, 0..2^32, or with bit 35
-  // -2^31..2^31: a u32's or i32's); other typed fields' stores come here.
+  // -2^31..2^31: a u32's or i32's; bit 36: an f32's, the number rounded to the nearest f32); other typed fields'
+  // stores come here.
   char whole = ty ? wholeType(ty->type) : 0;
   if (whole != 'w' && whole != 'j') whole = 0;
-  if (ic && !vm->txn && (!ty || ty->type == TY_NUM || whole))
-    icFill(ic, {header(in), i | (ty ? 1ull << 32 : 0) | (inv ? 1ull << 33 : 0) | (whole ? 1ull << 34 : 0) | (whole == 'j' ? 1ull << 35 : 0)});
+  bool f32 = ty && f32Type(ty->type);
+  if (ic && !vm->txn && (!ty || ty->type == TY_NUM || whole || f32))
+    icFill(ic, {header(in), i | (ty ? 1ull << 32 : 0) | (inv ? 1ull << 33 : 0) | (whole ? 1ull << 34 : 0) | (whole == 'j' ? 1ull << 35 : 0) |
+                               (f32 ? 1ull << 36 : 0)});
   return in->slots[i] = v;
 }
 #define INDEX(i, n) (isNum(i) && num(i) >= 0 && num(i) < (n) ? (size_t)num(i) : \

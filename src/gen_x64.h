@@ -472,6 +472,9 @@ struct Gen : CState, Asm<Gen> {
         patch(isU), mov(RAX, RCX), shift(SHR, RAX, 32), test(RAX, RAX), miss.push_back(jcc(NE));
         patch(d), patch(nw);
       }
+      bt(R11, 36);  // an f32's, rounded to the nearest f32
+      int nf = jcc(AE);
+      movq(0, RDX), cvtsd2ss(0, 0), cvtss2sd(0, 0), movqx(RDX, 0), patch(nf);
       bt(R11, 33);  // a store from outside to a class with invariants (vm->invObj)
       int own = jcc(AE);
       Asm::st(mem(R15, EOFF + 32), RDI), patch(own);

@@ -203,7 +203,7 @@ struct Passes {
   // alone (no number is ABSENT), its failure resuming at the read as the first check's did (the pure work runs again).
   static bool pure(const Ins& i) {
     switch (i.op) {
-      case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::FROUND: case ir::FWIDEN: case ir::FMOD: case ir::IBIN: case ir::NUMOF: case ir::GETSLOT:
+      case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::FFLOOR: case ir::FROUND: case ir::FWIDEN: case ir::FMOD: case ir::IBIN: case ir::NUMOF: case ir::GETSLOT:
       case ir::SLOTS: case ir::ADDI: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::GLOAD: case ir::NOT: case ir::JMP: case ir::LISTBASE: case ir::LISTLEN:
       case ir::ELEM: case ir::BUFBASE: case ir::BUFLEN: case ir::WIDEV: return true;
       case ir::BIN: return i.flags == 3;
@@ -1449,7 +1449,7 @@ struct Passes {
           if (f.fwd[v] >= 0) continue;
           Ins& i = f.ins[v];
           switch (i.op) {
-            case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::FROUND: case ir::FWIDEN: case ir::FMOD: case ir::IBIN: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::NOT:
+            case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::FFLOOR: case ir::FROUND: case ir::FWIDEN: case ir::FMOD: case ir::IBIN: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::NOT:
             case ir::JMP: case ir::RET: break;
             case ir::NUMOF: ok = ok && (i.flags & 1); break;  // (proven: no check, no way out)
             case ir::BIN: ok = ok && i.flags == 3; break;
@@ -1467,7 +1467,7 @@ struct Passes {
     // the check before the first inlined fib; it keeps those after a call)
     auto runs = [&](const Ins& i) {
       switch (i.op) {
-        case ir::UNDEF: case ir::CONST: case ir::PARAM: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::FROUND: case ir::FWIDEN: case ir::FMOD: case ir::IBIN: case ir::NOT:
+        case ir::UNDEF: case ir::CONST: case ir::PARAM: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::FFLOOR: case ir::FROUND: case ir::FWIDEN: case ir::FMOD: case ir::IBIN: case ir::NOT:
         case ir::ADDI: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::GLOAD: case ir::GSTORE: case ir::NUMOF: case ir::VMLOAD:
         case ir::SLOTS: case ir::GETSLOT: case ir::SETSLOT: case ir::LISTBASE: case ir::LISTLEN: case ir::LISTEND: case ir::ELEM:
         case ir::SETELEM: case ir::BUFBASE: case ir::BUFLEN: case ir::TSTORE: case ir::TLOAD: case ir::JMP: case ir::RET: return false;
@@ -1808,7 +1808,7 @@ struct Passes {
     }
     for (size_t v = 0; v < f.ins.size(); v++) {
       Ins& i = f.ins[v];
-      if (i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::FROUND || i.op == ir::FWIDEN || i.op == ir::FMOD || i.op == ir::PHI || i.op == ir::NUMOF || i.op == ir::FOFI || (i.op == ir::LISTLEN && !(i.sub & 4)) ||
+      if (i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::FFLOOR || i.op == ir::FROUND || i.op == ir::FWIDEN || i.op == ir::FMOD || i.op == ir::PHI || i.op == ir::NUMOF || i.op == ir::FOFI || (i.op == ir::LISTLEN && !(i.sub & 4)) ||
           (i.op == ir::BUFLEN && !(i.sub & 4)) || (i.op == ir::ELEM && i.sub > 1)) ty[v] = ir::NUM;
       else if (i.op == ir::CONST || i.op == ir::OSRLOAD) ty[v] = i.ty;
       else if (i.op == ir::GETSLOT && slotNum.count((int)v)) ty[v] = ir::NUM;
@@ -1852,12 +1852,13 @@ struct Passes {
     }
     resolve();
   }
-  // f32s in single registers (f32Regs: a64, x64): an f32's + - * / is rounded each step (FROUND(FBIN(a, b)), a and b
+  // f32s in single registers (f32Regs: a64, x64, wasm's f32 locals): an f32's + - * / is rounded each step (FROUND(FBIN(a, b)), a and b
   // f32s), which in a double and then rounded is the same as computed in single (a double's 53 bits hold an f32's
   // + - * / exactly enough: no double rounding error), so such a chain is computed in singles, with no conversions
   // between steps. A value becomes F32 (its d-register's low 32 bits a single) when it is: an FROUND (of a number:
   // narrowed, fcvt; of an F32: that value), an FBIN of + - * / whose every use is an FROUND and whose sides are F32 or
-  // constants that are f32s, a phi of those. Whatever else uses one reads it through an FWIDEN made just after it.
+  // constants that are f32s, an FNEG or FFLOOR of an F32 (exact), a phi of those. Whatever else uses one reads it through an
+  // FWIDEN made just after it.
   bool f32Regs = false;
   void f32Kinds() {
     reach();
@@ -1878,6 +1879,7 @@ struct Passes {
         if (i.op == ir::FROUND) c[u] = 1, anyRound = true;
         else if (i.op == ir::PHI && ty[u] == ir::NUM) c[u] = 1;
         else if (i.op == ir::FBIN && i.sub <= O_DIV) c[u] = 1;
+        else if (i.op == ir::FNEG || i.op == ir::FFLOOR) c[u] = 1;  // (exact: an F32's negation or floor is one, whatever uses it)
       }
     if (!anyRound) return;
     auto exactK = [&](int v) {  // a number constant that is an f32
@@ -1895,6 +1897,8 @@ struct Passes {
         if (i.op == ir::FBIN) {
           ok = side(i.a) && side(i.b) && !users[v].empty();
           for (int u : users[v]) ok = ok && f.ins[u].op == ir::FROUND;
+        } else if (i.op == ir::FNEG || i.op == ir::FFLOOR) {
+          ok = R(i.a) > 0 && c[R(i.a)];
         } else {  // (a phi every use of which rounds it may be one too: its other values narrowed as they come in)
           bool some = false, undef = false, rounded = !users[v].empty();
           for (int a : i.args) { if (!side(a)) ok = false; if (R(a) > 0 && c[R(a)]) some = true; if (R(a) <= 0) undef = true; }
@@ -1948,13 +1952,15 @@ struct Passes {
         i.ty = ir::F32;
         int a = single(i.a), b = single(i.b);
         f.ins[v].a = a, f.ins[v].b = b;
+      } else if (i.op == ir::FNEG || i.op == ir::FFLOOR) {
+        i.ty = ir::F32, i.a = R(i.a);
       } else {
         i.ty = ir::F32;
         for (size_t k = 0; k < i.args.size(); k++) { int a = single(i.args[k]); f.ins[v].args[k] = a; }
       }
     }
     resolve();
-    auto aware = [&](int u) { return (f.ins[u].op == ir::FBIN || f.ins[u].op == ir::PHI) && f.ins[u].ty == ir::F32; };
+    auto aware = [&](int u) { return (f.ins[u].op == ir::FBIN || f.ins[u].op == ir::PHI || f.ins[u].op == ir::FNEG || f.ins[u].op == ir::FFLOOR) && f.ins[u].ty == ir::F32; };
     for (int v = 1; v < n; v++) {
       if (!c[v] || f.fwd[v] >= 0) continue;
       std::vector<int> others;

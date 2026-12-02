@@ -245,10 +245,10 @@ struct Lower : Alloc {
         E(farith(i.sub, d, a, b) & ~(i.ty == ir::F32 ? 1u << 22 : 0u)), putD(v, d);  // (F32: fadd s, ...)
         return;
       }
-      case ir::FNEG: case ir::FSQRT: {
+      case ir::FNEG: case ir::FSQRT: case ir::FFLOOR: {
         if (dead) return;
-        u32 a = getD(i.a, 0), d = dstD(v);
-        E(i.op == ir::FNEG ? fneg(d, a) : fsqrt(d, a)), putD(v, d);
+        u32 a = getD(i.a, 0), d = dstD(v), s = i.ty == ir::F32 ? 1u << 22 : 0u;  // (F32: fneg s, frintm s)
+        E(i.op == ir::FNEG ? fneg(d, a) & ~s : i.op == ir::FFLOOR ? frintm(d, a) & ~s : fsqrt(d, a)), putD(v, d);  // (F32: fneg s)
         return;
       }
       case ir::FROUND: {
