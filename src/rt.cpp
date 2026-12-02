@@ -804,8 +804,13 @@ static V rt_getf(V o, uint64_t s, IC* ic) {
   if (is(o, K::Inst)) {
     Inst* in = as<Inst>(o);
     if (u32 i = (u32)in->cls->layout.find((int)s); i < in->nslots && in->slots[i] != ABSENT) {
-      if (ic) icFill(ic, {header(in), i}), vecSlotSeen(in, (int64_t)s, i);
-      return in->slots[i];
+      V result = in->slots[i];
+      if (ic) {
+        uint64_t size = is(result, K::Vec) ? as<Vec>(result)->n() : 0;
+        icFill(ic, {header(in), i | (size << 32)});
+        vecSlotSeen(in, (int64_t)s, i);
+      }
+      return result;
     }
     if (const V* d = in->cls->declared((int)s)) return *d;  // never assigned (or declared since it was made): the default
     if (Fn* m = in->cls->find((int)s); m && (int)s != invariantSym()) return boundMethod(o, m);  // a method, as a value

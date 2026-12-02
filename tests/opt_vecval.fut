@@ -126,3 +126,38 @@ fn bodiesE(n) {
 for r in 0..3000 { bodiesE(1) either(Pt(r, 1)) either(vec2f(r, 1)) flat(Flat()) caught(fn() { badZ(Flat()) }) caught(fn() { badDot(Body(vec3f(1)), r) }) }
 print([bodiesE(1000), either(Pt(2, 3)), either(vec3f(3, 4, 0)), flat(Flat())])  // expect: [46828.023631261894, [2, 5], [3, 5], [5, vec2f(4, 3), 25]]
 print([caught(fn() { badZ(Flat()) }), caught(fn() { badDot(Body(vec3f(1)), 2) }), caught(fn() { badDot(Body(vec3f(1)), vec2f(1)) })])  // expect: [".z of a vec2f: it has no z", "dot() expects a vector, got number", "dot() on vectors of different sizes: vec3f and vec2f"]
+
+// Comparison and component operations on vectors reached through typed lists and untyped fields.
+class Moving { var pos fn init(p) { self.pos = p } }
+fn looseLength(o) { return (o.pos + 1).length() }
+fn looseAdd(o) { return o.pos + 1 }
+fn listVec(xs: list<vec3f>, i) { var p = xs[i] return [p.yx, p.dot(xs[0])] }
+fn sameVec(a: vec3f, b: vec3f) {
+  if a == b { return [true, a != b] }
+  return [false, a != b]
+}
+fn freshEq(v) {
+  var a = vec3f(v, -0, 2)
+  var b = vec3f(v, 0, 2)
+  return [a == b, a != b, a == a]
+}
+var loose = Moving(vec3f(0))
+var vectors: list<vec3f> = [vec3f(1, 2, 3), vec3f(4, 5, 6)]
+for r in 0..3000 {
+  looseLength(loose)
+  looseAdd(loose)
+  listVec(vectors, r % 2)
+  sameVec(vectors[0], vectors[r % 2])
+  freshEq(r)
+}
+print([looseLength(loose), listVec(vectors, 1), sameVec(vectors[0], vectors[0]), sameVec(vectors[0], vectors[1])])  // expect: [1.7320508075688772, [vec2f(5, 4), 32], [true, false], [false, true]]
+loose.pos = 2
+print([looseAdd(loose), freshEq(0), freshEq(0 / 0)])  // expect: [3, [true, false, true], [false, true, true]]
+var nanVec = vec3f(0 / 0, 0, 0)
+print([sameVec(nanVec, nanVec), sameVec(nanVec, vec3f(0 / 0, 0, 0))])  // expect: [[true, false], [false, true]]
+
+// A matrix boundary must keep the conversion even after tiering or inlining.
+fn changeColumn(m: mat2x2f): mat2x2f { m[1] = vec2f(3, 4) return m }
+var legacy = [vec2f(1, 2), vec2f(0)]
+for r in 0..3000 { changeColumn(legacy) }
+print([changeColumn(legacy), legacy])  // expect: [mat2x2f(vec2f(1, 2), vec2f(3, 4)), [vec2f(1, 2), vec2f(0, 0)]]

@@ -511,7 +511,7 @@ struct Gen : CState {
     F->fieldSites.push_back({sym, lastIC, set});
     isObject(miss);
     E(ldr(10, 9, 0)), E(ldr(11, ic, lo)), E(cmp(10, 11)), miss.push_back(E(bcond(NE)));  // same class and slot count
-    E(ldr(11, ic, lo + 8)), E(ldr(10, 9, INST_SLOTS));
+    E(set ? ldr(11, ic, lo + 8) : ldrw(11, ic, lo + 8)), E(ldr(10, 9, INST_SLOTS));
     if (set) {  // bit 32 of the slot: a `num` field (rt_setf), so the value must be a number
       E(tbz32(11, 4)), E(mvn(12, 2)), E(tstq(12)), miss.push_back(E(bcond(EQ)));
       {  // bit 34: a u32's (bit 35: an i32's) whole and in range

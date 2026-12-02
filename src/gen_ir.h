@@ -510,14 +510,37 @@ struct Gen : CState {
     int x = o == O_MOD ? add({.op = ir::FMOD, .ty = ir::NUM, .a = l, .b = r}) : add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)o, .a = l, .b = r});
     return f32Round(x);
   }
+  int vecCompare(int op, int a, int b, int n) {
+    std::vector<int> x = vecComps(a, n), y = vecComps(b, n);
+    int same = fn.konst(boxb(op == O_EQ)), different = fn.konst(boxb(op == O_NE));
+    a = fn.R(a), b = fn.R(b);
+    if (a == b) return same;
+    Jumps join, mismatch;
+    if (!vecBoxSize(fn.ins[a]) || !vecBoxSize(fn.ins[b])) {
+      // The runtime's identity check precedes component equality, including for a vector containing NaN.
+      int compare = fn.branch({.sub = ir::C_ICMP, .a = a, .b = b, .k = O_EQ});
+      join.push_back(fn.jumpFwd());
+      fn.label(std::array<int, 1>{compare});
+    }
+    for (int k = 0; k < n; k++)
+      mismatch.push_back(fn.branch({.sub = ir::C_CMP, .flags = 3, .a = x[k], .b = y[k], .k = O_EQ}));
+    join.push_back(fn.jumpFwd());
+    int unequal = fn.label(mismatch);
+    join.push_back(fn.jumpFwd());
+    int j = fn.label(join);
+    std::vector<int> args;
+    for (int pred : fn.blocks[j].preds) args.push_back(pred == unequal ? different : same);
+    return fn.make({.op = ir::PHI, .args = std::move(args)}, j);
+  }
   int vecOp(int op, int a, int b, bool lnum, bool rnum) {
-    if (!(pass == 1 && speculate) || op > O_MOD) return -1;
+    if (!(pass == 1 && speculate) || op > O_NE) return -1;
     int ln = vecSides & 15, rn = vecSides >> 4 & 15;
     if (!ln) ln = vecSize(a);
     if (!rn) rn = vecSize(b);
     if ((!ln && !rn) || (ln && rn && ln != rn)) return -1;
     int n = ln ? ln : rn;
     if ((ln && !vecCan(a, n)) || (rn && !vecCan(b, n))) return -1;
+    if (op == O_EQ || op == O_NE) return ln && rn ? vecCompare(op, a, b, n) : -1;
     std::vector<int> x, y;
     if (ln) x = vecComps(a, n); else a = lnum ? a : guardNum(a);
     if (rn) y = vecComps(b, n); else b = rnum ? b : guardNum(b);
@@ -679,6 +702,8 @@ struct Gen : CState {
     int a = rd(0), b = lit1();
     if (lnum) a = provenNum(a);
     if (rnum) b = provenNum(b);
+    if (op == O_EQ || op == O_NE)
+      if (int v = vecOp(op, a, b, lnum, rnum); v >= 0) return one(fn.branch({.sub = ir::C_TRUTHY, .a = v}));
     if (specOk(op)) a = lnum ? a : guardNum(a), b = rnum ? b : guardNum(b), lnum = rnum = true;
     return one(fn.branch({.sub = ir::C_CMP, .flags = uint8_t(lnum | rnum << 1), .a = a, .b = b, .k = op}));
   }
@@ -1024,9 +1049,13 @@ struct Gen : CState {
         fn.label(joins);
         if (!set) v = fn.read(FIELDV);
       }
-      if (!set) {  // a field each class declares a vector of n (rt.cpp's vecSlot): taken as one, as vecSides says
-        int n = vecSlot(cs[0].key, (uint32_t)cs[0].val);
-        for (const IC& c : cs) if (vecSlot(c.key, (uint32_t)c.val) != n) n = 0;
+      if (!set) {
+        auto size = [](const IC& c) {
+          if (int n = vecSlot(c.key, (uint32_t)c.val)) return n;
+          return int(c.val >> 32);  // the vector size observed when this cache entry was filled
+        };
+        int n = size(cs[0]);
+        for (const IC& c : cs) if (size(c) != n) n = 0;
         if (n) vecFields[fn.R(v)] = n;
       }
       if (set) specStoreAt = seq;

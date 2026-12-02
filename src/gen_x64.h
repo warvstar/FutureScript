@@ -456,7 +456,9 @@ struct Gen : CState, Asm<Gen> {
     F->fieldSites.push_back({sym, lastIC, set});
     isObject(miss);
     Asm::ld(R10, mem(RAX)), alu(CMP, R10, icM(ic)), miss.push_back(jcc(NE));  // same class and slot count
-    Asm::ld(R11, icM(ic, 8)), Asm::ld(R10, mem(RAX, INST_SLOTS));
+    if (set) Asm::ld(R11, icM(ic, 8));
+    else ld32(R11, icM(ic, 8));
+    Asm::ld(R10, mem(RAX, INST_SLOTS));
     if (set) {  // bit 32 of the slot: a `num` field (rt_setf), so the value must be a number
       bt(R11, 32);
       int any = jcc(AE);

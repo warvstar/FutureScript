@@ -2746,7 +2746,11 @@ struct Compiler : Gen, Namespaces {
           v = {};
         } else {
           expect(']'), v = {LV_INDEX, t}, v.path = addPath(elemOf, AT);
-          if (uint64_t d = typeResolve(varType(F, base).first); (d & 15) == TY_BUF && !(d & TY_OPT) && !(d >> 16 & 255)) v.et = char(d >> 8);
+          uint64_t d = typeResolve(varType(F, base).first);
+          if ((d & 15) == TY_BUF && !(d & TY_OPT) && !(d >> 16 & 255)) v.et = char(d >> 8);
+          if (!(d & TY_OPT))
+            if (const TypeDesc* t = typeDesc(d); t && t->k == 'L')
+              if (char k = kindOfType(t->elem); vecKind(k)) v.kind = k;
           if (F->parVar >= 0 && (base.k == LV_CAP || base.k == LV_GLOBAL))  // from outside a parallel for's body
             v.b = base.k == LV_CAP ? base.a + 1 : -(base.a + 1), v.own = true, parBase = varName(base);
         }
@@ -2990,11 +2994,14 @@ struct Compiler : Gen, Namespaces {
       if (kop & O_W64) op = kop;
       else if (at('{') || at(T_AND) || at(T_OR)) {
         int rh = rHome;
+        vecSides = vecKind(lk) | vecKind(rKind) << 4;
         Cond c = compareCond(op, lnum, rnum);
+        vecSides = 0;
         return proveOperands(op, lnum, rnum, lh, rh), c;
       }
       if (kop & O_W64) kindSides = sidesOf(lk, rKind);
-      binop(op, lnum, rnum), kindSides = 0, proveOperands(op, lnum, rnum, lh, rHome);
+      vecSides = vecKind(lk) | vecKind(rKind) << 4;
+      binop(op, lnum, rnum), kindSides = vecSides = 0, proveOperands(op, lnum, rnum, lh, rHome);
       lnum = false, lh = NOH;
     }
     binRest(prec(T_AND) + 1, lnum, lh);
@@ -3079,7 +3086,11 @@ struct Compiler : Gen, Namespaces {
           if (init) meet(ty.code);
           bool num = init ? expr(1, inherit || checked ? &vpath : nullptr) : (imm(0, NIL), false);
           char initKind = ek;
-          int valueKindHint = !ty.code && init && v.t == T_ID ? valueConstructor(v.sym) : 0;
+          int valueKindHint = 0;
+          if (!ty.code && init) {
+            valueKindHint = vecKind(initKind);
+            if (!valueKindHint && v.t == T_ID) valueKindHint = valueConstructor(v.sym);
+          }
           unmeet();
           if (init) intPlace(ty.code, v.p, v.line, what);
           if (inherit) path = vpath;

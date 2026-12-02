@@ -835,7 +835,9 @@ struct Lower : Alloc, Asm<Lower> {
     std::vector<int> miss;
     isObject(miss, RDI);
     ld(R10, mem(RAX)), alu(CMP, R10, icM(i.ic)), miss.push_back(jcc(NE));  // same class and slot count
-    ld(R11, icM(i.ic, 8)), ld(R10, mem(RAX, INST_SLOTS));
+    if (set) ld(R11, icM(i.ic, 8));
+    else ld32(R11, icM(i.ic, 8));
+    ld(R10, mem(RAX, INST_SLOTS));
     if (set) {  // bit 32 of the slot: a `num` field, so the value must be a number
       bt(R11, 32);
       int any = jcc(AE);

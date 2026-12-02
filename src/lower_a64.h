@@ -637,7 +637,7 @@ struct Lower : Alloc {
     u32 lo = icPage(17, i.ic);
     isObject(miss);
     E(ldr(10, 9, 0)), E(ldr(11, 17, lo)), E(cmp(10, 11)), miss.push_back(E(bcond(NE)));
-    E(ldr(11, 17, lo + 8)), E(ldr(10, 9, INST_SLOTS));
+    E(set ? ldr(11, 17, lo + 8) : ldrw(11, 17, lo + 8)), E(ldr(10, 9, INST_SLOTS));
     if (set) {
       E(tbz32(11, 4)), E(mvn(12, 2)), E(tstq(12)), miss.push_back(E(bcond(EQ)));
       {  // bit 34: a u32's (bit 35: an i32's) whole and in range

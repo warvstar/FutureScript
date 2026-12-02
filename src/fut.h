@@ -942,9 +942,9 @@ inline char wholeType(uint64_t t) {  // u32 'w', i32 'j', u64 'Q', i64 'J' (not 
   const TypeDesc* d = (t & 15) == TY_EXT && !(t & TY_OPT) ? typeDesc(t) : nullptr;
   return d && (d->k == 'w' || d->k == 'j' || d->k == 'Q' || d->k == 'J') ? d->k : 0;
 }
-inline bool convertingType(uint64_t t) {  // f32, u64, i64 (optional too): a check gives another value (typeConvert)
+inline bool convertingType(uint64_t t) {  // a check can give another value (typeConvert)
   const TypeDesc* d = t ? typeDesc(typeResolve(t) & ~TY_OPT) : nullptr;
-  return d && (d->k == 'g' || d->k == 'Q' || d->k == 'J');
+  return d && (d->k == 'g' || d->k == 'Q' || d->k == 'J' || d->k == 'X');
 }
 inline bool f32Type(uint64_t t) {  // f32 (not optional, not by a name): a number, rounded to the nearest f32 where it is stored
   const TypeDesc* d = (t & 15) == TY_EXT && !(t & TY_OPT) ? typeDesc(t) : nullptr;

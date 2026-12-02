@@ -516,6 +516,12 @@ Step 4, slice 6 (matrix values)
   converts at a matrix parameter or store. Plain arithmetic on legacy lists of columns retains its behavior.
 - Packing, JSON, freeze, isolate messages and image serialization handle the matrix value kind.
 
+Step 4, slice 7 (vector comparisons and typed list reads)
+- Hot vector equality compares components and preserves the runtime's equality rule for two references to the same
+  vector containing NaN. The compiler passes vector element types through `xs[i]` for a `list<vecNf>`.
+- The optimizing tier can use the vector size observed at an untyped field read. Later reads check the actual
+  value, so the same field can still hold a number or a different vector size.
+
 Step 6, buffer views
 - `b.as(u32s, at?, n?)` shares the backing allocation. The byte offset is relative to the current view.
   The start must be aligned, and an omitted element count consumes all remaining bytes if they fit exactly.
