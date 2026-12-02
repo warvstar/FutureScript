@@ -158,6 +158,18 @@ test "f64s hold any number, and fill, toList, bytes" {
   expect err(fn() { i32s(2).fill(0.5) }).has("whole numbers")
 }
 
+test "allEqual compares buffer elements, including after a full batch" {
+  var words = u32s(257).fill(0xffffffff)
+  expect words.allEqual() && u8s(0).allEqual()
+  words[256] = 0
+  expect !words.allEqual() && words.as(u32s, 0, 256).allEqual()
+  words[128] = 0
+  expect !words.as(u32s, 0, 256).allEqual()
+  expect i32s([-2, -2]).allEqual() && u8s([255, 255]).allEqual()
+  expect f64s([0.0, -0.0]).allEqual() && f32s([-0.0, 0.0]).allEqual()
+  expect !f32s([0 / 0]).allEqual()
+}
+
 test "every type indexes inline in hot loops, reads and checked stores" {
   var d = f64s(500)
   var w = i32s(500)
@@ -329,6 +341,33 @@ test "fixed-width stores preserve wrapped words and checked buffer writes" {
   expect signed[0] == -2147483648 && signed[1] == 2147483647 && signed[2047] == 2147481601
   expect err(fn() { storeWords(unsigned, signed, 0, 0, 2049) }).has("index 2048 out of range")
   expect err(fn() { storeWords(freeze(unsigned), signed, 0, 0, 1) }).has("frozen")
+}
+
+fn storeSelectedWords(bytes: u8s, words: u32s, signed: i32s, source: f64s, alternate: num, count: num) {
+  for i in 0..count {
+    var value = i == 0 ? alternate : source[i]
+    if i == 0 { bytes[i] = value }
+    else if i == 1 { words[i] = value }
+    else { signed[i] = value }
+  }
+}
+
+test "checked integer stores accept selected values without truncating them" {
+  var bytes = u8s(1)
+  var words = u32s(2)
+  var signed = i32s(3)
+  var source = f64s([0, 4294967295, -2147483648])
+  for i in 0..200 { storeSelectedWords(bytes, words, signed, source, 255, 3) }
+  expect bytes[0] == 255 && words[1] == 4294967295 && signed[2] == -2147483648
+  expect err(fn() { storeSelectedWords(bytes, words, signed, source, 256, 3) }).has("whole numbers from 0 to 255")
+  storeSelectedWords(bytes, words, signed, source, -0.0, 3)
+  expect bytes[0] == 0
+  source[1] = 0.5
+  expect err(fn() { storeSelectedWords(bytes, words, signed, source, 0, 3) }).has("whole numbers from 0 to 4294967295")
+  source[1] = 0
+  source[2] = 2147483648
+  expect err(fn() { storeSelectedWords(bytes, words, signed, source, 0, 3) }).has("whole numbers from -2147483648 to 2147483647")
+  expect signed[2] == -2147483648
 }
 
 fn transferWords(source: u32s, target: u32s, signed: i32s, count: num): num {

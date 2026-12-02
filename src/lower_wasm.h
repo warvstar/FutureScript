@@ -892,7 +892,8 @@ struct LowerWasm : Passes {
           if (sh) i32c(sh), op(I32_SHL);
           op(I32_ADD);
           if (i.op == ir::SETELEM) {
-            if (i.sub == 'i' || i.sub == 'u') return push(i.args[0], I64), op(I32_WRAP), mem(I32_STORE, sh, 0);
+            if (i.sub == 'i' || i.sub == 'u' || i.sub == 'b')
+              return push(i.args[0], I64), op(I32_WRAP), mem(i.sub == 'b' ? I32_STORE8 : I32_STORE, sh, 0);
             push(i.args[0], F64);
             if (i.sub == 'f') op(F32_DEMOTE_F64);
             return mem(i.sub == 'd' ? F64_STORE : F32_STORE, sh, 0);

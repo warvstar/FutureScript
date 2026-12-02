@@ -174,6 +174,30 @@ V b_fill(V b, V v) {  // b.fill(x) -> b: every element x
   }
   return b;
 }
+template<class T> bool allEqual(const Buf& b) {
+  if (!b.n) return true;
+  const T first = readElement<T>(b.p, 0);
+  // Check a batch at a time so a dense comparison can use SIMD and still
+  // bail early when the data varies.
+  constexpr size_t batch = 128;
+  size_t i = 0;
+  for (size_t limit = b.n / batch * batch; i < limit; i += batch) {
+    bool differs = false;
+    for (size_t j = 0; j < batch; ++j) differs |= readElement<T>(b.p, i + j) != first;
+    if (differs) return false;
+  }
+  for (; i < b.n; ++i) if (readElement<T>(b.p, i) != first) return false;
+  return true;
+}
+V b_allEqual(V b) {
+  const Buf& h = *live(b);
+  switch (h.et) {
+    case 'd': return boxb(allEqual<double>(h));
+    case 'f': return boxb(allEqual<float>(h));
+    case 'u': case 'i': return boxb(allEqual<uint32_t>(h));
+    default: return boxb(allEqual<uint8_t>(h));
+  }
+}
 V b_toList(V b) {
   volatile V held = b;
   (void)held;
@@ -361,7 +385,8 @@ V bufLend(BufRef ref) {
 }
 void bufInit() {
   native<n_buf<'d'>>("f64s"), native<n_buf<'f'>>("f32s"), native<n_buf<'u'>>("u32s"), native<n_buf<'i'>>("i32s"), native<n_buf<'b'>>("u8s");
-  method<b_fill>(K::Buf, intern("fill")), method<b_toList>(K::Buf, intern("toList")), method<b_slice>(K::Buf, intern("slice")),
+  method<b_fill>(K::Buf, intern("fill")), method<b_allEqual>(K::Buf, intern("allEqual")),
+      method<b_toList>(K::Buf, intern("toList")), method<b_slice>(K::Buf, intern("slice")),
       method<b_bytes>(K::Buf, intern("bytes")), method<b_text>(K::Buf, intern("text"));
   method<b_as>(K::Buf, intern("as"), 2);
 }

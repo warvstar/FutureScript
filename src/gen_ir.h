@@ -1482,21 +1482,21 @@ struct Gen : CState {
     int et = indexEt;
     if (!bufType(et) || ::optSwitch("FUT_OPT_NODECLBUF")) return 0;
     if (!set || et == 'd' || et == 'f') return et;
-    if (et != 'i' && et != 'u') return 0;
     // Reuse the raw word from a fixed-width expression when the store cannot overflow.
     const ir::Ins& val = fn.ins[fn.R(rd(2))];
     if (val.op == ir::FOFI) {
       int raw = fn.R(val.a);
       const ir::Ins& bits = fn.ins[raw];
-      if (bits.op == ir::IBIN && bits.sub == (et == 'i' ? O_I32 : O_U32)) return word = raw, et;
+      if (et != 'b' && bits.op == ir::IBIN && bits.sub == (et == 'i' ? O_I32 : O_U32)) return word = raw, et;
     }
     if (val.op == ir::ELEM && (val.sub == et || val.sub == 'b'))
       return word = add({.op = ir::INTOF, .flags = 1, .a = fn.R(rd(2))}), et;
     if (val.op == ir::CONST && isNum((V)val.k)) {
       double d = num((V)val.k), lo = et == 'i' ? -2147483648.0 : 0.0;
-      if (d >= lo && d < lo + 4294967296.0 && d == std::trunc(d)) return word = rawK((int64_t)d), et;
+      if (d >= lo && d < lo + (et == 'b' ? 256.0 : 4294967296.0) && d == std::trunc(d))
+        return word = rawK((int64_t)d), et;
     }
-    return 0;
+    return pass == 1 && speculate ? et : 0;
   }
   void bufDeclared(bool set, int et, int word) {
     bool spec = pass == 1 && speculate;
@@ -1517,6 +1517,12 @@ struct Gen : CState {
     if (set) check({.sub = ir::C_NOTXN});
     int base = add({.op = ir::BUFBASE, .a = l}), n = add({.op = ir::BUFLEN, .ty = ir::NUM, .a = l});
     check({.sub = ir::C_INBOUNDS, .a = x, .b = n});
+    if (set && word < 0 && (et == 'i' || et == 'u' || et == 'b')) {
+      check({.sub = ir::C_WHOLE, .a = v});
+      word = add({.op = ir::INTOF, .a = v});
+      int biased = et == 'i' ? add({.op = ir::IBIN, .sub = O_ADD, .a = word, .b = rawK(2147483648LL)}) : word;
+      check({.sub = ir::C_INBOUNDS, .flags = 1, .a = biased, .b = rawK(et == 'b' ? 256 : 4294967296LL)});
+    }
     if (set) add({.op = ir::SETELEM, .sub = (uint8_t)et, .a = base, .b = x, .args = {word < 0 ? v : word}});
     else fn.write(ELEMV, add({.op = ir::ELEM, .ty = ir::NUM, .sub = (uint8_t)et, .a = base, .b = x}));
     if (!cold.empty()) {

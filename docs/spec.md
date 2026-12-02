@@ -137,6 +137,7 @@ touches() -> [{id, x, y}]   fingers down, in window pixels, oldest first (a page
 screensize() -> [w, h]   what a window could fill: a page's viewport (CSS pixels), natively the screen's free part; window(w, h) again resizes
 f64s(n | list | buf)  f32s  u32s  i32s  u8s   packed numbers (64/32-bit float, 32-bit whole, byte), fixed length, outside the heap,
                          also types: b[i] (each store checked; f32 rounds), for x in b, len, slice(a, b), bytes(), fill(x), toList().
+                         b.allEqual(): true if empty or every element compares equal to its first element.
                          u8s(s): a str's bytes; b.text(): a str of b's bytes, as they are (no UTF-8 decoding)
                          b.as(u32s, at?, n?): shares the bytes as a little-endian view; at is an aligned byte offset
                          relative to b, and n is the number of elements (all remaining bytes when omitted).
