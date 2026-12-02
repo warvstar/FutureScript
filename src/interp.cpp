@@ -167,6 +167,16 @@ int run(Frame& fr, u32 pc, int base) {
 #define POP() stk[--s]
 #define PUSH(v) (stk[s++] = (L)(v))
 #define TOP stk[s - 1]
+  // Keep arithmetic and memory operations in the main dispatch. A second
+  // dispatch through opcode ranges is expensive on every interpreted access.
+#define UNARY(opcode, value) case opcode: { L a = TOP; TOP = (L)(value); break; }
+#define BINARY(opcode, operand, value) case opcode: { operand b = (operand)POP(); operand a = (operand)POP(); PUSH(value); break; }
+#define DIVIDE(opcode, operand, value) case opcode: { \
+  operand b = (operand)POP(); operand a = (operand)POP(); if (!b) __builtin_trap(); PUSH(value); break; }
+#define LOAD(opcode, type, cast) case opcode: { \
+  uleb(c, pc); I offset = uleb(c, pc); TOP = (L)(cast)ld<type>((I)TOP + offset); break; }
+#define STORE(opcode, type) case opcode: { \
+  uleb(c, pc); I offset = uleb(c, pc); L value = POP(); I addr = (I)POP(); st<type>(addr + offset, (type)value); break; }
   auto branch = [&](u32 n) -> int {  // to the n-th enclosing label: -2 to go on at pc, else run's result
     int t = fr.nctl - 1 - (int)n;
     if (t < base) return fr.s = s, 1 + (base - 1 - t);
@@ -274,162 +284,153 @@ int run(Frame& fr, u32 pc, int base) {
       case I64_CONST: PUSH(sleb(c, pc)); break;
       case F32_CONST: { I v; memcpy(&v, c + pc, 4), pc += 4, PUSH(v); break; }
       case F64_CONST: { L v; memcpy(&v, c + pc, 8), pc += 8, PUSH(v); break; }
-      case F32_NEG: TOP = (I)TOP ^ 0x80000000u; break;
-      case F32_FLOOR: TOP = sf(std::floor(fs(TOP))); break;
-      case F32_SQRT: TOP = sf(std::sqrt(fs(TOP))); break;
-      case I64_EXTEND32_S: TOP = (L)(int64_t)(int32_t)(I)TOP; break;
-      default:
-        if (op >= 0x28 && op <= 0x3e) {  // memory
-          uleb(c, pc);
-          u32 off = uleb(c, pc);
-          if (op >= 0x36) {
-            L v = POP();
-            I a = (I)POP() + off;
-            switch (op) {
-              case 0x36: st<I>(a, (I)v); break;
-              case 0x37: case 0x39: st<L>(a, v); break;
-              case 0x38: st<uint32_t>(a, (uint32_t)v); break;  // f32.store (an f32 is its bits, in the low half)
-              case 0x3a: case 0x3c: st<uint8_t>(a, (uint8_t)v); break;
-              case 0x3b: case 0x3d: st<uint16_t>(a, (uint16_t)v); break;
-              case 0x3e: st<I>(a, (I)v); break;
-              default: bad("store", op);
-            }
-          } else {
-            I a = (I)POP() + off;
-            switch (op) {
-              case 0x28: PUSH(ld<I>(a)); break;
-              case 0x29: case 0x2b: PUSH(ld<L>(a)); break;
-              case 0x2a: PUSH((L)ld<uint32_t>(a)); break;  // f32.load
-              case 0x2c: PUSH((I)(int32_t)ld<int8_t>(a)); break;
-              case 0x2d: PUSH(ld<uint8_t>(a)); break;
-              case 0x2e: PUSH((I)(int32_t)ld<int16_t>(a)); break;
-              case 0x2f: PUSH(ld<uint16_t>(a)); break;
-              case 0x30: PUSH((int64_t)ld<int8_t>(a)); break;
-              case 0x31: PUSH(ld<uint8_t>(a)); break;
-              case 0x32: PUSH((int64_t)ld<int16_t>(a)); break;
-              case 0x33: PUSH(ld<uint16_t>(a)); break;
-              case 0x34: PUSH((int64_t)ld<int32_t>(a)); break;
-              case 0x35: PUSH(ld<I>(a)); break;
-              default: bad("load", op);
-            }
-          }
-          break;
-        }
-        if (op >= 0x45 && op <= 0x4f) {  // i32 comparisons
-          if (op == I32_EQZ) { TOP = (I)TOP == 0; break; }
-          I b = (I)POP(), a = (I)POP();
-          int32_t x = (int32_t)a, y = (int32_t)b;
-          bool r = op == 0x46 ? a == b : op == 0x47 ? a != b : op == 0x48 ? x < y : op == 0x49 ? a < b : op == 0x4a ? x > y
-                 : op == 0x4b ? a > b : op == 0x4c ? x <= y : op == 0x4d ? a <= b : op == 0x4e ? x >= y : a >= b;
-          PUSH(r);
-          break;
-        }
-        if (op >= 0x50 && op <= 0x5a) {  // i64 comparisons
-          if (op == 0x50) { TOP = TOP == 0; break; }
-          L b = POP(), a = POP();
-          int64_t x = (int64_t)a, y = (int64_t)b;
-          bool r = op == 0x51 ? a == b : op == 0x52 ? a != b : op == 0x53 ? x < y : op == 0x54 ? a < b : op == 0x55 ? x > y
-                 : op == 0x56 ? a > b : op == 0x57 ? x <= y : op == 0x58 ? a <= b : op == 0x59 ? x >= y : a >= b;
-          PUSH(r);
-          break;
-        }
-        if (op >= 0x5b && op <= 0x60) {  // f32 comparisons
-          float b = fs(POP()), a = fs(POP());
-          bool r = op == 0x5b ? a == b : op == 0x5c ? a != b : op == 0x5d ? a < b : op == 0x5e ? a > b : op == 0x5f ? a <= b : a >= b;
-          PUSH(r);
-          break;
-        }
-        if (op >= 0x61 && op <= 0x66) {  // f64 comparisons
-          double b = fd(POP()), a = fd(POP());
-          bool r = op == 0x61 ? a == b : op == 0x62 ? a != b : op == 0x63 ? a < b : op == 0x64 ? a > b : op == 0x65 ? a <= b : a >= b;
-          PUSH(r);
-          break;
-        }
-        if (op >= 0x67 && op <= 0x78) {  // i32 arithmetic
-          if (op <= 0x69) { I a = (I)TOP; TOP = op == 0x67 ? (a ? __builtin_clz(a) : 32) : op == 0x68 ? (a ? __builtin_ctz(a) : 32) : __builtin_popcount(a); break; }
-          I b = (I)POP(), a = (I)POP(), r;
-          switch (op) {
-            case 0x6a: r = a + b; break;
-            case 0x6b: r = a - b; break;
-            case 0x6c: r = a * b; break;
-            case 0x6d: if (!b) __builtin_trap(); r = (I)((int32_t)a / (int32_t)b); break;
-            case 0x6e: if (!b) __builtin_trap(); r = a / b; break;
-            case 0x6f: if (!b) __builtin_trap(); r = b == (I)-1 ? 0 : (I)((int32_t)a % (int32_t)b); break;
-            case 0x70: if (!b) __builtin_trap(); r = a % b; break;
-            case 0x71: r = a & b; break;
-            case 0x72: r = a | b; break;
-            case 0x73: r = a ^ b; break;
-            case 0x74: r = a << (b & 31); break;
-            case 0x75: r = (I)((int32_t)a >> (b & 31)); break;
-            case 0x76: r = a >> (b & 31); break;
-            case 0x77: r = (a << (b & 31)) | (a >> ((32 - (b & 31)) & 31)); break;
-            default: r = (a >> (b & 31)) | (a << ((32 - (b & 31)) & 31)); break;
-          }
-          PUSH(r);
-          break;
-        }
-        if (op >= 0x79 && op <= 0x8a) {  // i64 arithmetic
-          if (op <= 0x7b) { L a = TOP; TOP = op == 0x79 ? (a ? __builtin_clzll(a) : 64) : op == 0x7a ? (a ? __builtin_ctzll(a) : 64) : __builtin_popcountll(a); break; }
-          L b = POP(), a = POP(), r;
-          switch (op) {
-            case 0x7c: r = a + b; break;
-            case 0x7d: r = a - b; break;
-            case 0x7e: r = a * b; break;
-            case 0x7f: if (!b) __builtin_trap(); r = (L)((int64_t)a / (int64_t)b); break;
-            case 0x80: if (!b) __builtin_trap(); r = a / b; break;
-            case 0x81: if (!b) __builtin_trap(); r = b == (L)-1 ? 0 : (L)((int64_t)a % (int64_t)b); break;
-            case 0x82: if (!b) __builtin_trap(); r = a % b; break;
-            case 0x83: r = a & b; break;
-            case 0x84: r = a | b; break;
-            case 0x85: r = a ^ b; break;
-            case 0x86: r = a << (b & 63); break;
-            case 0x87: r = (L)((int64_t)a >> (b & 63)); break;
-            case 0x88: r = a >> (b & 63); break;
-            case 0x89: r = (a << (b & 63)) | (a >> ((64 - (b & 63)) & 63)); break;
-            default: r = (a >> (b & 63)) | (a << ((64 - (b & 63)) & 63)); break;
-          }
-          PUSH(r);
-          break;
-        }
-        if (op >= F32_ADD && op <= F32_ADD + O_DIV) {
-          float b = fs(POP()), a = fs(POP());
-          PUSH(sf(op == F32_ADD ? a + b : op == F32_ADD + O_SUB ? a - b : op == F32_ADD + O_MUL ? a * b : a / b));
-          break;
-        }
-        if (op >= 0x99 && op <= 0x9f) {  // f64 unary
-          double a = fd(TOP);
-          TOP = df(op == 0x99 ? std::fabs(a) : op == 0x9a ? -a : op == 0x9b ? std::ceil(a) : op == 0x9c ? std::floor(a)
-                   : op == 0x9d ? std::trunc(a) : op == 0x9e ? std::nearbyint(a) : std::sqrt(a));
-          break;
-        }
-        if (op >= 0xa0 && op <= 0xa6) {  // f64 binary
-          double b = fd(POP()), a = fd(POP());
-          PUSH(df(op == 0xa0 ? a + b : op == 0xa1 ? a - b : op == 0xa2 ? a * b : op == 0xa3 ? a / b
-                  : op == 0xa4 ? std::fmin(a, b) : op == 0xa5 ? std::fmax(a, b) : std::copysign(a, b)));
-          break;
-        }
-        switch (op) {  // conversions
-          case 0xa7: TOP = (I)TOP; break;                                  // i32.wrap_i64
-          case 0xaa: TOP = (I)(int32_t)fd(TOP); break;                     // i32.trunc_f64_s
-          case 0xab: TOP = (I)fd(TOP); break;                              // i32.trunc_f64_u
-          case 0xac: TOP = (L)(int64_t)(int32_t)(I)TOP; break;             // i64.extend_i32_s
-          case 0xad: TOP = (L)(I)TOP; break;                               // i64.extend_i32_u
-          case 0xb0: TOP = (L)(int64_t)fd(TOP); break;                     // i64.trunc_f64_s
-          case 0xb1: TOP = (L)fd(TOP); break;                              // i64.trunc_f64_u
-          case 0xb7: TOP = df((double)(int32_t)(I)TOP); break;             // f64.convert_i32_s
-          case 0xb8: TOP = df((double)(I)TOP); break;                      // f64.convert_i32_u
-          case 0xb9: TOP = df((double)(int64_t)TOP); break;                // f64.convert_i64_s
-          case 0xba: TOP = df((double)TOP); break;                         // f64.convert_i64_u
-          case F32_DEMOTE_F64: TOP = sf((float)fd(TOP)); break;
-          case F64_PROMOTE_F32: TOP = df((double)fs(TOP)); break;
-          case 0xbd: case 0xbf: break;                                     // reinterpret: the same bits
-          default: bad("instruction", op);
-        }
+      LOAD(I32_LOAD, I, I)
+      LOAD(I64_LOAD, L, L)
+      LOAD(F32_LOAD, I, I)
+      LOAD(F64_LOAD, L, L)
+      LOAD(0x2c, int8_t, I)    // i32.load8_s
+      LOAD(I32_LOAD8_U, uint8_t, I)
+      LOAD(0x2e, int16_t, I)   // i32.load16_s
+      LOAD(I32_LOAD16_U, uint16_t, I)
+      LOAD(0x30, int8_t, int64_t)
+      LOAD(0x31, uint8_t, L)
+      LOAD(0x32, int16_t, int64_t)
+      LOAD(0x33, uint16_t, L)
+      LOAD(0x34, int32_t, int64_t)
+      LOAD(0x35, I, L)
+      STORE(I32_STORE, I)
+      STORE(I64_STORE, L)
+      STORE(F32_STORE, I)
+      STORE(F64_STORE, L)
+      STORE(I32_STORE8, uint8_t)
+      STORE(0x3b, uint16_t)   // i32.store16
+      STORE(0x3c, uint8_t)    // i64.store8
+      STORE(0x3d, uint16_t)
+      STORE(0x3e, I)
+
+      UNARY(I32_EQZ, (I)a == 0)
+      BINARY(I32_EQ, I, a == b)
+      BINARY(I32_NE, I, a != b)
+      BINARY(0x48, int32_t, a < b)
+      BINARY(I32_LT_U, I, a < b)
+      BINARY(0x4a, int32_t, a > b)
+      BINARY(I32_GT_U, I, a > b)
+      BINARY(0x4c, int32_t, a <= b)
+      BINARY(0x4d, I, a <= b)
+      BINARY(0x4e, int32_t, a >= b)
+      BINARY(I32_GE_U, I, a >= b)
+
+      UNARY(0x50, a == 0)    // i64.eqz
+      BINARY(I64_EQ, L, a == b)
+      BINARY(I64_NE, L, a != b)
+      BINARY(I64_LT_S, int64_t, a < b)
+      BINARY(I64_LT_U, L, a < b)
+      BINARY(I64_GT_S, int64_t, a > b)
+      BINARY(0x56, L, a > b)
+      BINARY(I64_LE_S, int64_t, a <= b)
+      BINARY(0x58, L, a <= b)
+      BINARY(I64_GE_S, int64_t, a >= b)
+      BINARY(0x5a, L, a >= b)
+
+      BINARY(F32_EQ, I, fs(a) == fs(b))
+      BINARY(F32_EQ + 1, I, fs(a) != fs(b))
+      BINARY(F32_EQ + 2, I, fs(a) < fs(b))
+      BINARY(F32_EQ + 3, I, fs(a) > fs(b))
+      BINARY(F32_EQ + 4, I, fs(a) <= fs(b))
+      BINARY(F32_EQ + 5, I, fs(a) >= fs(b))
+      BINARY(F64_EQ, L, fd(a) == fd(b))
+      BINARY(F64_NE, L, fd(a) != fd(b))
+      BINARY(F64_LT, L, fd(a) < fd(b))
+      BINARY(F64_GT, L, fd(a) > fd(b))
+      BINARY(F64_LE, L, fd(a) <= fd(b))
+      BINARY(F64_GE, L, fd(a) >= fd(b))
+
+      UNARY(0x67, (I)a ? __builtin_clz((I)a) : 32)    // i32.clz
+      UNARY(0x68, (I)a ? __builtin_ctz((I)a) : 32)
+      UNARY(0x69, __builtin_popcount((I)a))
+      BINARY(I32_ADD, I, a + b)
+      BINARY(I32_SUB, I, a - b)
+      BINARY(0x6c, I, a * b)
+      DIVIDE(0x6d, I, (I)((int32_t)a / (int32_t)b))
+      DIVIDE(0x6e, I, a / b)
+      DIVIDE(0x6f, I, b == (I)-1 ? 0 : (I)((int32_t)a % (int32_t)b))
+      DIVIDE(0x70, I, a % b)
+      BINARY(I32_AND, I, a & b)
+      BINARY(I32_OR, I, a | b)
+      BINARY(I32_XOR, I, a ^ b)
+      BINARY(I32_SHL, I, a << (b & 31))
+      BINARY(0x75, I, (I)((int32_t)a >> (b & 31)))
+      BINARY(I32_SHR_U, I, a >> (b & 31))
+      BINARY(0x77, I, (a << (b & 31)) | (a >> ((32 - (b & 31)) & 31)))
+      BINARY(0x78, I, (a >> (b & 31)) | (a << ((32 - (b & 31)) & 31)))
+
+      UNARY(0x79, a ? __builtin_clzll(a) : 64)    // i64.clz
+      UNARY(0x7a, a ? __builtin_ctzll(a) : 64)
+      UNARY(0x7b, __builtin_popcountll(a))
+      BINARY(I64_ADD, L, a + b)
+      BINARY(I64_SUB, L, a - b)
+      BINARY(I64_MUL, L, a * b)
+      DIVIDE(0x7f, L, (L)((int64_t)a / (int64_t)b))
+      DIVIDE(0x80, L, a / b)
+      DIVIDE(0x81, L, b == (L)-1 ? 0 : (L)((int64_t)a % (int64_t)b))
+      DIVIDE(0x82, L, a % b)
+      BINARY(I64_AND, L, a & b)
+      BINARY(I64_OR, L, a | b)
+      BINARY(I64_XOR, L, a ^ b)
+      BINARY(I64_SHL, L, a << (b & 63))
+      BINARY(I64_SHR_S, L, (L)((int64_t)a >> (b & 63)))
+      BINARY(I64_SHR_U, L, a >> (b & 63))
+      BINARY(0x89, L, (a << (b & 63)) | (a >> ((64 - (b & 63)) & 63)))
+      BINARY(0x8a, L, (a >> (b & 63)) | (a << ((64 - (b & 63)) & 63)))
+
+      UNARY(F32_NEG, (I)a ^ 0x80000000u)
+      UNARY(F32_FLOOR, sf(std::floor(fs(a))))
+      UNARY(F32_SQRT, sf(std::sqrt(fs(a))))
+      BINARY(F32_ADD, I, sf(fs(a) + fs(b)))
+      BINARY(F32_ADD + int(O_SUB), I, sf(fs(a) - fs(b)))
+      BINARY(F32_ADD + int(O_MUL), I, sf(fs(a) * fs(b)))
+      BINARY(F32_ADD + int(O_DIV), I, sf(fs(a) / fs(b)))
+      UNARY(F64_ABS, df(std::fabs(fd(a))))
+      UNARY(F64_NEG, df(-fd(a)))
+      UNARY(0x9b, df(std::ceil(fd(a))))
+      UNARY(F64_FLOOR, df(std::floor(fd(a))))
+      UNARY(F64_TRUNC, df(std::trunc(fd(a))))
+      UNARY(0x9e, df(std::nearbyint(fd(a))))
+      UNARY(0x9f, df(std::sqrt(fd(a))))
+      BINARY(F64_ADD, L, df(fd(a) + fd(b)))
+      BINARY(F64_ADD + int(O_SUB), L, df(fd(a) - fd(b)))
+      BINARY(F64_ADD + int(O_MUL), L, df(fd(a) * fd(b)))
+      BINARY(F64_ADD + int(O_DIV), L, df(fd(a) / fd(b)))
+      BINARY(0xa4, L, df(std::fmin(fd(a), fd(b))))
+      BINARY(0xa5, L, df(std::fmax(fd(a), fd(b))))
+      BINARY(F64_COPYSIGN, L, df(std::copysign(fd(a), fd(b))))
+
+      UNARY(I32_WRAP, (I)a)
+      UNARY(I32_TRUNC_F64_S, (I)(int32_t)fd(a))
+      UNARY(I32_TRUNC_F64_U, (I)fd(a))
+      UNARY(I64_EXTEND_S, (int64_t)(int32_t)(I)a)
+      UNARY(I64_EXTEND_U, (I)a)
+      UNARY(I64_TRUNC_F64_S, (int64_t)fd(a))
+      UNARY(0xb1, (L)fd(a))
+      UNARY(F64_CONVERT_I32_S, df((double)(int32_t)(I)a))
+      UNARY(F64_CONVERT_I32_U, df((double)(I)a))
+      UNARY(F64_CONVERT_I64_S, df((double)(int64_t)a))
+      UNARY(0xba, df((double)a))
+      UNARY(F32_DEMOTE_F64, sf((float)fd(a)))
+      UNARY(F64_PROMOTE_F32, df((double)fs(a)))
+      UNARY(I64_EXTEND32_S, (int64_t)(int32_t)(I)a)
+      case I64_REINTERPRET: case F64_REINTERPRET: break;
+      default: bad("instruction", op);
     }
   }
 #undef POP
 #undef PUSH
 #undef TOP
+#undef UNARY
+#undef BINARY
+#undef DIVIDE
+#undef LOAD
+#undef STORE
 }
 
 __attribute__((noinline)) L enter(IFn& f, V* w, L a0, L a1, L a2, L a3) {
