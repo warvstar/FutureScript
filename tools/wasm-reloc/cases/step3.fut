@@ -55,7 +55,7 @@ fn f28(x) { return x + 28 }
 fn f29(x) { return x + 29 }
 fn f30(x) { return x + 30 }
 fn f31(x) { return x + 31 }
-fn f32(x) { return x + 32 }
+fn f32x(x) { return x + 32 }
 fn f33(x) { return x + 33 }
 fn f34(x) { return x + 34 }
 fn f35(x) { return x + 35 }
