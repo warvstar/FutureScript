@@ -298,6 +298,8 @@ inline size_t bufElem(char et) { return et == 'd' ? 8 : et == 'b' ? 1 : 4; }
 const char* bufName(char et);  // "f32s"
 V bufGet(const Buf* b, size_t i);  // (i < n)
 Buf* newBuf(char et, size_t n);    // zeroed
+V borrowHostBytes(uint8_t* bytes, size_t n);  // caller owns the bytes until releaseHostBytes
+void releaseHostBytes(V borrowed);           // invalidates the buffer and its views
 V bufIndex(V b, V i);              // b[i], and b[i] = v (rt_geti, rt_seti)
 V bufStore(V b, V i, V v);
 size_t bufLength(V b);             // len(): raises if it was sent

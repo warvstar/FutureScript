@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and test fut.   python3 build.py [build | debug | wasm [--threads] | test [--debug | --wasm | --wasm-mt] [NAME...] | tsan [N] [NAME...] | fuzz [N [SEED]] | gpu [--check] | clean]"""
+"""Build and test fut.   python3 build.py [build | debug | node | wasm [--threads] | test [--debug | --wasm | --wasm-mt] [NAME...] | tsan [N] [NAME...] | fuzz [N [SEED]] | gpu [--check] | clean]"""
 import hashlib, os, shutil, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -35,11 +35,13 @@ NOT_NATIVE_RUN = COMPILER | {"main", "lsp"}  # what build/fut-run leaves out (sr
 NOT_RUN = COMPILER | {"interp"}  # what fut-run.wasm leaves out (client.cpp stands in for it): it neither compiles nor interprets
 
 
-def build(debug=False, wasm=False, tsan=False, threads=False):
+def build(debug=False, wasm=False, tsan=False, threads=False, node=False):
     """Compile each src/*.cpp to its own object in parallel (only stale ones), then link.
     wasm and threads: fut-mt.wasm, whose isolates run on threads (web workers) over shared memory."""
-    kind = ("wasm-mt" if threads else "wasm") if wasm else "debug" if debug else "tsan" if tsan else ""
+    kind = "node" if node else ("wasm-mt" if threads else "wasm") if wasm else "debug" if debug else "tsan" if tsan else ""
     out = ROOT / "build" / ("fut-mt.wasm" if threads else "fut.wasm") if wasm else OUT.with_name("fut-" + kind) if kind else OUT
+    if node:
+        out = out.with_suffix(".node")
     objdir = ROOT / "build" / ("obj-" + kind if kind else "obj")
     objdir.mkdir(parents=True, exist_ok=True)
     opt = {"wasm": ["-O2", *WASM_FLAGS], "wasm-mt": ["-O2", *WASM_MT_FLAGS], "debug": ["-O1", "-g", "-fsanitize=address,undefined"],
@@ -48,12 +50,22 @@ def build(debug=False, wasm=False, tsan=False, threads=False):
         opt = [*opt, *NATIVE_FLAGS]
     cxx = str(LLVM) if wasm else "clang++"
     skip = NATIVE_ONLY if wasm else WASM_ONLY
+    if node:
+        skip |= {"main.cpp", "lsp.cpp"}
+        node_headers = os.environ.get("NODE_API_INCLUDE")
+        if not node_headers and (node_exe := shutil.which("node")):
+            node_headers = Path(node_exe).resolve().parent.parent / "include" / "node"
+        if not node_headers or not (Path(node_headers) / "node_api.h").is_file():
+            sys.exit("Set NODE_API_INCLUDE to the directory containing node_api.h")
+        opt += ["-fPIC", "-fvisibility=hidden", "-DNAPI_VERSION=8", f"-I{node_headers}", f"-I{ROOT / 'src'}"]
     stamp, flags = objdir / "flags", " ".join([cxx, *FLAGS, *opt])  # a change of flags rebuilds; an edit to this script does not
     shared = max(p.stat().st_mtime for p in (ROOT / "src").glob("*.h"))
     fresh = stamp.exists() and stamp.read_text() == flags
     objs = [(c, objdir / (c.stem + ".o")) for c in sorted((ROOT / "src").glob("*.cpp")) if c.name not in skip | {"client.cpp", "run.cpp"}]
     if not wasm:  # the sources' stamp, which a native patch carries (src/patch.cpp): fut and fut-run take each other's
         objs.append(native_stamp(objdir, kind))
+    if node:
+        objs.append((ROOT / "web" / "native-host.cpp", objdir / "native-host.o"))
     deps = {"opt": ROOT / "src" / "compile.cpp"}  # opt.cpp includes compile.cpp
     newest = lambda c: max(c.stat().st_mtime, deps[c.stem].stat().st_mtime if c.stem in deps else 0)
     stale = [(c, o) for c, o in objs if not fresh or not o.exists() or o.stat().st_mtime < max(shared, newest(c))]
@@ -67,13 +79,15 @@ def build(debug=False, wasm=False, tsan=False, threads=False):
     stamp.write_text(flags)
     if stale or not out.exists():
         link = (WASM_MT_LINK if threads else WASM_LINK) if wasm else NATIVE_LINK
+        if node:
+            link = [*link, "-shared", *([] if LINUX else ["-undefined", "dynamic_lookup"])]
         subprocess.run([cxx, *(o for o in opt if o not in ("-mllvm", "-wasm-enable-sjlj")), *(str(o) for _, o in objs), *link, "-o", str(out)], check=True)
         if wasm:
             stamp_build(out, threads)
     if kind == "wasm":
         small(objs, cc, shared)
         client(objs, cc, objdir, opt)
-    if not wasm:
+    if not wasm and not node:
         native_run(objs, cc, objdir, opt, out)
     return out
 
@@ -267,6 +281,8 @@ if __name__ == "__main__":
         install(sys.argv[2] if len(sys.argv) > 2 else None)
     elif cmd == "wasm":
         build(wasm=True, threads="--threads" in sys.argv)
+    elif cmd == "node":
+        build(node=True)
     elif cmd == "ui":
         subprocess.run([sys.executable, ROOT / "std/uisurface/build.py"], check=True)
     elif cmd == "gpu":

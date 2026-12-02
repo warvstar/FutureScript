@@ -20,10 +20,11 @@ struct BufData {
   char et;
   size_t n;
   uint8_t* d;
+  bool borrowed = false;
 };
 
 namespace {
-enum { LIVE, SENT, ELSEWHERE, AT, AT_ALIAS, READONLY };
+enum { LIVE, SENT, ELSEWHERE, AT, AT_ALIAS, READONLY, HOST_EXPIRED };
 void unlink(Buf* b) {
   if (!b->previous) return;
   *b->previous = b->next;
@@ -40,7 +41,10 @@ BufData* alloc(char et, size_t n) {
   return s;
 }
 void release(BufData* s) {
-  if (s && s->rc.fetch_sub(1, std::memory_order_acq_rel) == 1) free(s->d), delete s;
+  if (s && s->rc.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    if (!s->borrowed) free(s->d);
+    delete s;
+  }
 }
 V handle(BufRef ref, bool owner = true) {
   Buf* b = make<Buf>();
@@ -64,6 +68,7 @@ Buf* live(V v) {  // a handle that still reaches its buffer
   if (b->gone == AT_ALIAS) ERR("@parallel this view overlaps a buffer written by the parallel for at a different offset or element width");
   if (b->gone == SENT) ERR("@send this buffer was sent to another isolate: sending a buffer moves it (send back what you still need)");
   if (b->gone == ELSEWHERE) ERR("@send this buffer belongs to another isolate: a spawned isolate's globals don't take their buffers (pass one as an argument to move it)");
+  if (b->gone == HOST_EXPIRED) ERR("@host this buffer's host call has ended");
   return b;
 }
 size_t whole(V i, size_t n) {  // b[i]: as a list's index (rt.cpp's INDEX)
@@ -224,6 +229,13 @@ V b_as(V b, V kind, V at, V length) {
 }  // namespace
 
 Buf* newBuf(char et, size_t n) { return as<Buf>(handle(alloc(et, n))); }
+V borrowHostBytes(uint8_t* bytes, size_t n) {
+  if (n > (1ull << 31)) ERR("@host the borrowed buffer is larger than 2^31 bytes");
+  static uint8_t empty;
+  BufData* s = new BufData;
+  s->et = 'b', s->n = n, s->d = n ? bytes : &empty, s->holder = isolateId(), s->borrowed = true;
+  return handle(s);
+}
 const char* bufName(char et) { return et == 'd' ? "f64s" : et == 'f' ? "f32s" : et == 'u' ? "u32s" : et == 'i' ? "i32s" : "u8s"; }
 V bufGet(const Buf* b, size_t i) { return read(b->et, b->p, i); }
 V bufIndex(V b, V i) {
@@ -253,12 +265,22 @@ void bufFree(Obj* o) {
   unlink(b);
   release(std::exchange(b->s, nullptr));
 }
+void releaseHostBytes(V borrowed) {
+  BufData* s = as<Buf>(borrowed)->s;
+  s->rc.fetch_add(1, std::memory_order_relaxed);
+  while (Buf* alias = s->handles) {
+    bufFree(alias);
+    alias->p = nullptr, alias->n = 0, alias->gone = HOST_EXPIRED;
+  }
+  release(s);
+}
 BufRef bufView(V v) {
   Buf* b = live(v);
   return {b->s, (size_t)(b->p - b->s->d), b->n, b->et};
 }
 BufRef bufTake(Obj* o) {
   Buf* b = live(box(o));
+  if (b->s->borrowed) ERR("@host a buffer borrowed from a host call can't be sent to another isolate");
   if (o->typed & FROZEN) ERR("@parallel a parallel for's body can't send a buffer from outside it");
   if (vm->txn) ERR("@atomic a buffer can't be sent inside atomic { }: sending moves it, which can't be undone (send it after the block)");
   b->s->rc.fetch_add(1, std::memory_order_relaxed);
@@ -312,6 +334,7 @@ bool bufParallelCompatible(BufRef a, BufRef b) {
 }
 BufRef bufShare(Obj* o, const std::vector<BufRef>& writes) {
   BufRef ref = bufView(box(o));
+  if (ref.data->borrowed) ERR("@host a buffer borrowed from a host call can't be shared with parallel iterations");
   ref.access = READONLY;
   for (BufRef w : writes) {
     if (!overlaps(ref, w)) continue;
