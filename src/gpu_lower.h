@@ -651,8 +651,14 @@ struct CpuLowering {
     const Node& n = unit.nodes[index];
     return n.ty == F32 && (n.op == LIT || n.op == GVAR || unit.folds[index]);
   }
-  bool finiteFloatConstant(int index) const {
-    return constantFloat(index) && std::isfinite(std::bit_cast<double>(cpuScalarConstant(unit, index)));
+  bool integerToFloat(const Node& n) const {
+    if (n.op != CONV || n.ty != F32) return false;
+    int from = unit.nodes[unit.kid(n, 0)].ty;
+    return isInt(from) || isWide(from);
+  }
+  bool knownFiniteFloat(int index) const {
+    return integerToFloat(unit.nodes[index]) ||
+        (constantFloat(index) && std::isfinite(std::bit_cast<double>(cpuScalarConstant(unit, index))));
   }
   // Lower bit-preserving operations in integer registers. Widening a signaling NaN to f64 would quiet it.
   bool canReadFloatBits(int index, bool observed = false) {
@@ -663,16 +669,13 @@ struct CpuLowering {
       return orderedFloatLocals[n.a];
     if (n.op == BUILTIN)
       return n.a == B_FROM_BITS || (observed && n.nk == 1 && isMath(n.a) && canReadFloatBits(unit.kid(n, 0), true));
-    if (observed && n.op == CONV) {
-      int from = unit.nodes[unit.kid(n, 0)].ty;
-      return isInt(from) || isWide(from);
-    }
+    if (observed && integerToFloat(n)) return true;
     if (n.op == NEG) return canReadFloatBits(unit.kid(n, 0), observed);
     if (n.op == SELECT) return canReadFloatBits(unit.kid(n, 1), observed) && canReadFloatBits(unit.kid(n, 2), observed);
     if (observed && n.op == BIN) {
       int left = unit.kid(n, 0), right = unit.kid(n, 1), op = operatorOf(n.a);
       // A finite operand leaves only one incoming payload to propagate.
-      return op >= O_ADD && op <= O_MOD && (finiteFloatConstant(left) || finiteFloatConstant(right)) &&
+      return op >= O_ADD && op <= O_MOD && (knownFiniteFloat(left) || knownFiniteFloat(right)) &&
           canReadFloatBits(left, true) && canReadFloatBits(right, true);
     }
     return scalarF32Storage(index).buffer != nullptr;
@@ -1322,7 +1325,7 @@ struct CpuLowering {
     const Fn& root = unit.fns.back();
     if (effects && root.stage == GPU_VERTEX) return false;
     fragmentEffects = effects && root.stage == GPU_FRAGMENT;
-    rawResult = raw && fragmentEffects;
+    rawResult = raw && root.stage == GPU_FRAGMENT;
     bool writes = false;
     int resultLeaves = 0;
     if (!cpuLeaves(unit, root.result, [&](int) { return ++resultLeaves <= MAX_CPU_LEAVES; })) return false;

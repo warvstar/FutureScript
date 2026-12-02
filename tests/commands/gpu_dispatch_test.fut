@@ -23,9 +23,9 @@ test "GPU map uses compiled batches before a NaN or bounds error" {
   expect r.err.has("ran compiled map batches for converge") && r.err.has("ran compiled map batches for loopPick")
 }
 
-test "CPU draw compiles float attachments with exact bits and storage effects" {
+test "CPU draw compiles float attachments with exact bits" {
   var r = c.fut(["-v"], c.ROOT + "/tests/gpu_draw_bits.fut")
-  expect r.code == 0 && r.err.has("drew with compiled paintBits")
+  expect r.code == 0 && r.err.has("drew with compiled paintBits") && r.err.has("drew with compiled pureBits")
 }
 
 test "ordered CPU profiling matches the evaluator's source counts" {

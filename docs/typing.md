@@ -560,8 +560,8 @@ Step 5, compiled GPU calls and dispatch
   Direct calls with storage effects read uniforms and textures where they are used, including aliases of earlier writes.
   Fragment shaders can use the same storage path in direct calls and in CPU draws
   with integer or normalized color targets. Floating-point attachments can also use it when the fragment's
-  results can be compiled as raw words. Quad previews, out-of-triangle lanes and discarded helper lanes suppress
-  storage writes.
+  results can be compiled as raw words. Pure fragments that construct raw colors with `f32FromBits` can use the
+  same result format. Quad previews, out-of-triangle lanes and discarded helper lanes suppress storage writes.
 - 1D dispatches with disjoint, word-aligned storage buffers can compile to a range loop. For parallel ranges,
   writable storage uses the invocation's global x index. Read-only storage can also use a constant index or a remainder
   with a constant divisor. A leading length guard can shorten the range
@@ -603,9 +603,10 @@ Step 5, compiled GPU calls and dispatch
 - Scalar storage bitcasts preserve raw f32 bits through packed reads, writes, selection and negation, including
   record fields and serial gathers. Unary math builtins use the evaluator's f32 operations on those same words.
   Integer-to-f32 conversions can also feed bitcasts and raw render results after rounding. Observed scalar arithmetic
-  with a finite constant operand preserves the evaluator's rounding and NaN payload in compiled bitcasts and ordered stores. Packed copies and record
-  constructors in ordered stores keep raw f32 components through selection and swizzles, preserving signaling
-  NaNs, signed zero and layout padding. Scalar locals keep raw words when every assignment preserves them,
+  with a finite literal or an integer-to-f32 operand preserves the evaluator's rounding and NaN payload in compiled
+  bitcasts and ordered stores. Packed copies and record constructors in ordered stores keep raw f32 components through
+  selection and swizzles, preserving signaling NaNs, signed zero and layout padding. Scalar locals keep raw words
+  when every assignment preserves them,
   including across divergent branches.
 - Detailed `gpuDispatch` profiling can compile scalar packed kernels. Its source counts, lane fill and loop-trip
   histograms use the same active lanes and uniform expressions as the evaluator. Dispatch uses a separate instrumented

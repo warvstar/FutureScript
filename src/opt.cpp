@@ -17,6 +17,12 @@ namespace opt {
 #undef FUT_OPT_TU
 }
 
+static bool hasFragmentBitcast(const gpu::Unit& unit) {
+  return unit.fns.back().stage == GPU_FRAGMENT && std::any_of(unit.nodes.begin(), unit.nodes.end(), [](const gpu::Node& n) {
+    return n.op == gpu::BUILTIN && n.a == gpu::B_FROM_BITS;
+  });
+}
+
 bool gpuHasCpuLowering(const GpuInfo& info, const char** reason) {
   if (!info.unit) return false;
   if (info.unit->fns.back().stage == GPU_COMPUTE) {
@@ -28,6 +34,10 @@ bool gpuHasCpuLowering(const GpuInfo& info, const char** reason) {
     if (ordered.buildDispatch(gpu::CpuDispatchMode::Ordered)) return true;
     *reason = serial.fallback ? serial.fallback : range.fallback;
     return false;
+  }
+  if (hasFragmentBitcast(*info.unit)) {
+    gpu::CpuLowering raw{*info.unit};
+    if (raw.build(false, true)) return true;
   }
   gpu::CpuLowering direct{*info.unit};
   if (direct.build()) return true;
@@ -75,10 +85,20 @@ void compileGpuCpu(GpuInfo& info) {
   auto install = [&](ir::Func& f, const std::string& name) {
     return installGpuBody(f, *info.unit, name);
   };
-  gpu::CpuLowering builder{*info.unit};
-  if (builder.build()) info.cpu.call = install(builder.ir, info.name);
-  else {
-    if (info.unit->fns.back().stage == GPU_FRAGMENT) {
+  const gpu::Fn& root = info.unit->fns.back();
+  if (hasFragmentBitcast(*info.unit)) {
+    gpu::CpuLowering raw{*info.unit};
+    if (raw.build(false, true)) {
+      info.cpu.call = install(raw.ir, info.name);
+      info.cpu.rawResult = true;
+    }
+  }
+  if (!info.cpu.call) {
+    gpu::CpuLowering builder{*info.unit};
+    if (builder.build()) info.cpu.call = install(builder.ir, info.name);
+  }
+  if (!info.cpu.call) {
+    if (root.stage == GPU_FRAGMENT) {
       gpu::CpuLowering raw{*info.unit};
       if (raw.build(true, true)) {
         info.cpu.call = install(raw.ir, info.name);
@@ -93,7 +113,6 @@ void compileGpuCpu(GpuInfo& info) {
       }
     }
   }
-  const gpu::Fn& root = info.unit->fns.back();
   if (root.stage == GPU_COMPUTE) {
     gpu::CpuLowering dispatch{*info.unit};
     if (dispatch.buildDispatch()) info.cpu.range = install(dispatch.ir, info.name + " (dispatch)");

@@ -28,3 +28,11 @@ var hits = {values: u32s(16)}
 var direct = paintBits(first, hits)
 var quad = gpuQuad(paintBits, [[first, hits], [last, hits], [first, hits], [last, hits]])
 print([f32Bits(direct.y), direct.z, f32Bits(quad[0].y), quad[1] == nil, hits.values[0], hits.values[2]])  // expect: [2147483648, 0.75, 2147483648, true, 3, 2]
+
+gpu fragment fn pureBits(f: FragmentIn): vec4f {
+  return vec4f(f32FromBits(0xffa12345), f32FromBits(0x80000000), f32(u32(f.coord.x)) + f32(u32(f.coord.y)), 1)
+}
+pic = gpuDraw({vertex: cover, fragment: pureBits, count: 3, width: 4, height: 4,
+               targets: ["rgba32float"], lanes: 4})
+bits = pic.colors[0].levels[0].as(u32s)
+print([bits[0], bits[1], bits[2], bits[6], bits[18]])  // expect: [4288750405, 2147483648, 0, 1065353216, 1065353216]
