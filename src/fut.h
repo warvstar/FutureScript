@@ -143,8 +143,9 @@ inline V boxb(bool b) { return b ? TRUE_ : FALSE_; }
 
 // ---- heap objects (no vtables: JIT code reads Inst fields at fixed offsets) ----
 enum class K : uint8_t { Str, List, Fn, Class, Inst, Map, Clo, Fiber, Ref, Chan, Task, Buf, Wide, Vec, Free = 0xff };
-// For an Inst, `nslots` and `cid` (its class id) are in the header and are zero for every other kind, so one
-// 64-bit compare of the header checks kind, class and slot count together (the field inline cache).
+// For an Inst, `nslots` and `cid` (its class id) are in the header, so one 64-bit compare of the header checks kind,
+// class and slot count together (the field inline cache). `cid` is zero for every other kind: the method cache
+// compares it alone. (A Wide's sign and a Vec's size are in `nslots`.)
 // `zero` stays 0 for that compare (mark bits live in the GC's side bitmap, not here).
 // typed: bit 0, a list or map that has its element type (types.cpp); FROZEN, a parallel for's copy of a value from
 // outside its body, which it may read and not change (touch raises). The inline stores test it along with the kind
@@ -309,10 +310,10 @@ inline TLS bool parBody;     // this isolate runs a parallel for's body
 const void* isolateId();  // the running isolate's identity (isolate.cpp)
 std::vector<V>* gcBuilding(std::vector<V>*);  // objects being built (GC roots until set back): the old list (isolate.cpp)
 void freezeInit();  // freeze, thaw, isFrozen (freeze.cpp)
-// A u64 or an i64 (docs/typing.md): its 64 bits exactly, immutable, compared by value (cid: 0 a u64, 1 an i64). Every
+// A u64 or an i64 (docs/typing.md): its 64 bits exactly, immutable, compared by value (nslots: 0 a u64, 1 an i64). Every
 // u64 and i64 plain code holds is one (typeOf "u64", "i64"): where such a type is stored (a typed var, parameter,
 // result, field) a number converts to one, whole and in range; their arithmetic makes new ones (wide.cpp).
-struct Wide : Obj { static constexpr K KIND = K::Wide; uint64_t v; bool sign() const { return cid; } };
+struct Wide : Obj { static constexpr K KIND = K::Wide; uint64_t v; bool sign() const { return nslots; } };
 V newWide(uint64_t v, bool sign);
 // Where u64(k) is wanted (sign: i64): v as one, a number whole and in range, or one of the other kind in range; 0
 // where v is none such (a check fails)
@@ -323,9 +324,9 @@ std::string wideText(const Wide*);
 bool wideEqual(V a, V b);                   // a is a Wide: b the same whole number (a Wide of either kind, a number)
 u32 wideHash(const Wide*);                  // as a number of its value hashes, where one holds it exactly
 // A vector, vec2f .. vec4f (docs/typing.md, step 4): a value, as in gpu fns: immutable, no identity, == by value, its
-// components f32s inline (cid: how many, 2 to 4). vec2h .. vec4h are ones whose components are f16s' values (on the
+// components f32s inline (nslots: how many, 2 to 4). vec2h .. vec4h are ones whose components are f16s' values (on the
 // CPU the same kind: typeOf "vec3f"). v.x = e on a variable makes a new one; f32s(v) converts.
-struct Vec : Obj { static constexpr K KIND = K::Vec; float c[4]; int n() const { return (int)cid; } };
+struct Vec : Obj { static constexpr K KIND = K::Vec; float c[4]; int n() const { return (int)nslots; } };
 V newVec(const float* c, int n);
 void wideInit();                            // u64(x), i64(x)
 struct Clo : Obj { static constexpr K KIND = K::Clo; Fn* fn; u32 n; V* env() { return (V*)(this + 1); } };
@@ -367,7 +368,7 @@ std::string jsonNumber(double d);  // a finite number as JSON writes it (shortes
 constexpr int LIST_V = offsetof(List, vals), LIST_B = offsetof(List, bits);
 constexpr int BUF_ET = offsetof(Buf, et), BUF_N = offsetof(Buf, n), BUF_P = offsetof(Buf, p);
 constexpr int VEC_C = offsetof(Vec, c);  // a vector's components (the optimizing tier's VECBASE)
-inline uint64_t vecHeader(int n) { return (uint64_t)K::Vec | (uint64_t)n << 32; }  // a vector of n's header word (C_HDR)
+inline uint64_t vecHeader(int n) { return (uint64_t)K::Vec | (uint64_t)n << 16; }  // a vector of n's header word (C_HDR)
 constexpr int LIST_ETYPE = offsetof(List, etype), MAP_ETYPE = offsetof(Map, etype), INST_CLS = offsetof(Inst, cls);
 inline bool vecCount;
 constexpr int INST_SLOTS = offsetof(Inst, slots), CLO_ENV = sizeof(Clo), CLS_IHDR = offsetof(Class, ihdr), CLS_IRUN = offsetof(Class, irun);
@@ -375,7 +376,7 @@ constexpr int INST_SLOTS = offsetof(Inst, slots), CLO_ENV = sizeof(Clo), CLS_IHD
 inline Obj* obj(V v) { return (Obj*)(v & ADDR); }
 inline V box(Obj* o) { return (V)o | PTR; }
 inline bool is(V v, K k) { return isObj(v) && obj(v)->kind == k; }
-inline bool isVecOf(V v, int n = 0) { return is(v, K::Vec) && (!n || (int)obj(v)->cid == n); }  // a vector (of n)
+inline bool isVecOf(V v, int n = 0) { return is(v, K::Vec) && (!n || (int)obj(v)->nslots == n); }  // a vector (of n)
 template <class T> T* as(V v) { return (T*)obj(v); }
 // Small objects are rounded up to a size class; each 64KB page holds cells of one class. Bigger ones get pages of their own.
 inline constexpr u32 sizeClasses[] = {16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192, 16384};

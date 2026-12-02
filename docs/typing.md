@@ -494,9 +494,21 @@ Step 4, slice 4 (vectors in typed fields and through typed parameters):
   176 -> 119 ms. A million calls of an inlined typed vector fn: 43 -> 6 ms natively (19 not inlined), wasm 91 ->
   62 ms. Benchmarks level. `tests/opt_vecval.fut`: fields, a same-named untyped field holding a number, the errors a
   wrong value gives, deopt stress.
-- Not yet: an untyped field holding vectors (the guess is a number's: a deopt, then generic code), a vector field's
-  swizzle or method (the hints come from the compiler, which doesn't know the field's type), list elements,
+- Not yet: an untyped field holding vectors (the guess is a number's: a deopt, then generic code), list elements,
   comparisons, matrices, SIMD registers, vec2h .. vec4h.
+
+Step 4, slice 5 (swizzles and methods of values the optimizing tier knows are vectors):
+- On a value of no kind the compiler knows (a typed vector field's, as `b.pos.x`, `b.vel.length()`), a swizzle or
+  vector method gets a hint of size `VH_ANY`: gen_ir computes it on components where it knows the value a vector of n
+  (a box it made, a typed field's read: `vecSize`), with the swizzle's letters checked against n; else the field read
+  or call as ever. Both passes tick the same at those calls.
+- A bug this found, from slice 1: a method call's cache compares the header's class id alone, and a Vec kept its
+  size there (and a Wide its sign), so `o.length()` at a site that cached class 3's method ran it on a vec3f. Both
+  now keep theirs in `nslots` (vecHeader: the size at bit 16), and `cid` is zero for every kind but Inst.
+- 8 bodies' `b.vel.length()`, `.dot`, `.normalize().x`, `.xz.y` a step: 85 -> 13 ms natively, 17 ms x86_64, 66 ms
+  wasm. Benchmarks level. `tests/opt_vecval.fut`: a class with x, y and its own length() at the same sites as
+  vectors, a vec2f field's `.z` and a dot() of a number or another size (the errors as before).
+- Not yet: the same as slice 4's.
 ## Migration
 
 | Change | What it breaks here | Tool |

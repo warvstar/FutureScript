@@ -562,7 +562,8 @@ struct Gen : CState {
     for (const char* nm : {"length", "dot", "distance", "normalize", "cross"}) { m++; if (sym == intern(nm)) break; }
     bool two = m == 1 || m == 2 || m == 4;
     std::vector<int> a = slots(base, two ? 2 : 1);
-    if (!vecCan(a[0], n) || (two && !vecCan(a[1], n))) return false;
+    if (n == VH_ANY) n = vecSize(a[0]);  // (a receiver of no known kind: one this code knows is a vector, or the call)
+    if (!n || (m == 4 && n != 3) || !vecCan(a[0], n) || (two && !vecCan(a[1], n))) return false;
     std::vector<int> x = vecComps(a[0], n), y = two ? vecComps(a[1], n) : std::vector<int>{};
     auto f = [&](int o, int l, int r) { return add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)o, .a = l, .b = r}); };
     auto sum = [&](auto term) { int d = fn.konst(box(0.0)); for (int k = 0; k < n; k++) d = f(O_ADD, d, term(k)); return d; };
@@ -960,9 +961,11 @@ struct Gen : CState {
     fn.line = line();
     tick();
     std::vector<IC> cs = fieldCache(sym, set);
-    if (!set && vecHint >> 4 == VH_SWIZZLE && pass == 1 && speculate && vecCan(rd(0), vecHint & 15)) {  // v.x, v.xy
-      int at[4], k = swizzleAt((int)sym, at);
-      std::vector<int> c = vecComps(rd(0), vecHint & 15), r;
+    int swn = vecHint >> 4 == VH_SWIZZLE ? (vecHint & 15) == VH_ANY ? vecSize(rd(0)) : vecHint & 15 : 0;
+    int at[4], k = swn ? swizzleAt((int)sym, at) : 0;
+    for (int i = 0; i < k; i++) if (at[i] >= swn) swn = 0;  // (v.z of a vec2f: the field's error)
+    if (!set && swn && pass == 1 && speculate && vecCan(rd(0), swn)) {  // v.x, v.xy
+      std::vector<int> c = vecComps(rd(0), swn), r;
       for (int i = 0; i < k; i++) r.push_back(c[at[i]]);
       return wr(0, k == 1 ? r[0] : vecMake(r));
     }

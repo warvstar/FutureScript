@@ -286,7 +286,7 @@ const char* typeName(V v) {
   if (!isObj(v)) return v == NIL ? "nil" : "bool";
   if (obj(v)->kind == K::Buf) return bufName(((Buf*)obj(v))->et);
   if (obj(v)->kind == K::Wide) return ((Wide*)obj(v))->sign() ? "i64" : "u64";
-  if (obj(v)->kind == K::Vec) { static const char* vn[] = {"vec2f", "vec3f", "vec4f"}; return vn[obj(v)->cid - 2]; }
+  if (obj(v)->kind == K::Vec) { static const char* vn[] = {"vec2f", "vec3f", "vec4f"}; return vn[obj(v)->nslots - 2]; }
   static const char* n[] = {"string", "list", "function", "class", "instance", "map", "function", "fiber", "js value", "channel", "task"};
   return n[(int)obj(v)->kind];
 }
@@ -1389,7 +1389,7 @@ static V l_slice(V l, V a, V b) {
 static bool isF32s(V v) { return is(v, K::Buf) && bufLive(v)->et == 'f'; }  // (a dead handle raises)
 V newVec(const float* c, int n) {
   Vec* v = make<Vec>();
-  v->cid = (u32)n;
+  v->nslots = (uint16_t)n;
   for (int i = 0; i < n; i++) v->c[i] = c[i] != c[i] ? NAN : c[i];  // (a NaN as the one NaN: compiled code reads it so)
   return box(v);
 }

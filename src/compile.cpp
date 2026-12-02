@@ -2690,23 +2690,25 @@ struct Compiler : Gen, Namespaces {
         if (v.k == LV_LOCAL && !optional) nilUse(v.a, ft.p, ft.line, isCall ? "a method is called on it" : "a field is read");
         int path = memberPath(v, ft, isCall);
         bool own = v.k == LV_LOCAL && F->cls >= 0 && v.a == F->selfHome;
-        int vn = !optional && !gpuBody ? vecKind(kindOf(v)) : 0, sw = vn && !isCall ? swizzleOf(s, vn) : 0;
-        bool vmeth = vn && isCall && (s == vecSym(0) || s == vecSym(1) || s == vecSym(2) || s == vecSym(3) || (s == vecSym(4) && vn == 3));
+        // a value of no known kind: the hint's size is VH_ANY (the optimizing tier knows a typed vector field's)
+        int vn = !optional && !gpuBody ? vecKind(kindOf(v)) : 0, vk = !optional && !gpuBody && !kindOf(v) ? VH_ANY : vn;
+        int sw = vk && !isCall ? swizzleOf(s, vn ? vn : 4) : 0;
+        bool vmeth = vk && isCall && (s == vecSym(0) || s == vecSym(1) || s == vecSym(2) || s == vecSym(3) || (s == vecSym(4) && vk != 2 && vk != 4));
         load(v);
         Cond no;
         auto facts = F->facts;
         bool live = F->live;
         if (optional) no = nonNilCond(), thenBegin(no);
         v = {LV_FIELD, 0, s}, v.own = own, v.path = path;
-        if (sw) v.vecOf = (char)vn, v.kind = sw > 1 ? char('0' + sw) : 0;  // v.x: a component; v.xy: a vector
+        if (sw) v.vecOf = (char)vk, v.kind = vn && sw > 1 ? char('0' + sw) : 0;  // v.x: a component; v.xy: a vector
         if (at('(') && !cur.nl) {
           if (F->loop && s != S_push && self < 0)
             slow(ft.p, ft.line, "slow-call", "." + symName(s) + "() on a value whose type isn't known here: the method is found when it runs", recv);
           std::vector<int> origins;
           std::vector<ArgVal> args;
-          if (vmeth) vecMethod = VH_METHOD << 4 | vn;
+          if (vmeth) vecMethod = VH_METHOD << 4 | vk;
           next(), s == S_push ? pushCall(&origins) : call(s, false, &origins, recv ? &args : nullptr), v = {};
-          if (vmeth && (s == vecSym(3) || s == vecSym(4))) v.kind = char('0' + vn);  // (a vector's)
+          if (vmeth && vn && (s == vecSym(3) || s == vecSym(4))) v.kind = char('0' + vn);  // (a vector's)
           if (recv) paths.push_back({recv, CALL, 0, s}), v.path = int(paths.size()) - 1;
           if (recv) callSites.push_back({s, std::move(args), file, srcStart, -1, ft.p, ft.line, recv});
           effRecord('m', s, std::move(origins), self, receiver);

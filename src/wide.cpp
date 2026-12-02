@@ -7,7 +7,7 @@
 
 V newWide(uint64_t v, bool sign) {
   Wide* w = make<Wide>();
-  w->v = v, w->cid = sign;
+  w->v = v, w->nslots = sign;
   return box(w);
 }
 // A number's bits as a u64 or i64, if it is whole and in range

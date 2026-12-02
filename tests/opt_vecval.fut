@@ -102,3 +102,27 @@ print(bodies(20000))  // expect: vec3f(120.16772, -1932.6729, 39.84502)
 print([mids(100000), mids(7), mixed()])  // expect: [[vec3f(99998, 0, -1), vec2f(6.75, 3.375)], [vec3f(5.0234375, 0.015625, -0.96875), vec2f(6.75, 3.375)], [vec3f(1, 1, 1), 2]]
 print(caught(fn() { wrong(Body(vec3f(0))) }))  // expect: field 'vel' of Body must be vec3f, got the number 3
 print(caught(fn() { wrongArg(2) }))  // expect: argument 'a' of mid() must be vec3f, got the number 2
+// A swizzle or method of a value whose kind the compiler doesn't know (a typed vector field's): the optimizing tier's
+// when it knows the value a vector, else the field read or call as ever
+// (Pt.length at a site a vec3f reaches too: a method cache compares the class id, which a vector's size once shared)
+class Pt { var x var y fn init(x, y) { self.x = x self.y = y } fn length() { return self.x + self.y } }
+class Flat { var at: vec2f fn init() { self.at = vec2f(3, 4) } }
+fn energy(bs) {
+  var s = 0
+  for b in bs { s += b.vel.length() * 0.5 + b.pos.y + b.vel.dot(b.pos) + b.pos.normalize().x + b.vel.xz.y + b.pos.cross(b.vel).z }
+  return s
+}
+fn either(o) { return [o.x, o.length()] }
+fn flat(f) { return [f.at.length(), f.at.yx, f.at.dot(f.at)] }
+fn badZ(f) { return f.at.z }
+fn badDot(b, w) { return b.pos.dot(w) }
+fn bodiesE(n) {
+  var bs = []
+  for i in 0..4 { bs.push(Body(vec3f(i, 1, 2))) bs[i].pos = vec3f(1, i, 3) }
+  var s = 0
+  for k in 0..n { s += energy(bs) }
+  return s
+}
+for r in 0..3000 { bodiesE(1) either(Pt(r, 1)) either(vec2f(r, 1)) flat(Flat()) caught(fn() { badZ(Flat()) }) caught(fn() { badDot(Body(vec3f(1)), r) }) }
+print([bodiesE(1000), either(Pt(2, 3)), either(vec3f(3, 4, 0)), flat(Flat())])  // expect: [46828.023631261894, [2, 5], [3, 5], [5, vec2f(4, 3), 25]]
+print([caught(fn() { badZ(Flat()) }), caught(fn() { badDot(Body(vec3f(1)), 2) }), caught(fn() { badDot(Body(vec3f(1)), vec2f(1)) })])  // expect: [".z of a vec2f: it has no z", "dot() expects a vector, got number", "dot() on vectors of different sizes: vec3f and vec2f"]
