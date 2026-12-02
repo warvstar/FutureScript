@@ -632,7 +632,7 @@ static bool isF32s(V v);
 static V elementwise(V a, V b, int op);
 static int matSize(V v);
 static V matMul(V a, V b, int ma, int mb);
-static V matWith(V a, V i, V op, V v);
+static V matWith(V a, V i, int op, V v);
 static V vecField(V o, uint64_t s);
 static double toInt32(double x, bool sign, bool wrap) {  // (u32() and i32())
   if (wrap && x == std::trunc(x) && std::fabs(x) < 18446744073709551616.0) {
@@ -1514,9 +1514,14 @@ static V laneArithmetic(const Vec* x, const Vec* y, V a, V b, int op) {
   memcpy(lanes, &result, sizeof lanes);
   return newVec(lanes, F32_LANES);
 }
+template <class N>
+static float componentArithmetic(N p, N q, int op) {
+  return (float)(op == O_ADD ? p + q : op == O_SUB ? p - q : op == O_MUL ? p * q :
+                 op == O_DIV ? p / q : p - q * std::floor(p / q));
+}
 static V elementwise(V a, V b, int op) {
   static const char* ops[] = {"+", "-", "*", "/", "%"};
-  auto f = [&](double p, double q) { return (float)(op == O_ADD ? p + q : op == O_SUB ? p - q : op == O_MUL ? p * q : op == O_DIV ? p / q : p - q * std::floor(p / q)); };
+  auto f = [&](double p, double q) { return componentArithmetic(p, q, op); };
   if (is(a, K::Vec) || is(b, K::Vec)) {  // a vector's: with one of its size, or a number
     Vec *x = is(a, K::Vec) ? as<Vec>(a) : nullptr, *y = is(b, K::Vec) ? as<Vec>(b) : nullptr;
     if ((!x && !isNum(a)) || (!y && !isNum(b))) ERR("@operand bad operands for '%s': %s and %s", ops[op], typeName(a), typeName(b));
@@ -1531,7 +1536,7 @@ static V elementwise(V a, V b, int op) {
       float p = x ? 0 : (float)roundF16(num(a)), q = y ? 0 : (float)roundF16(num(b));
       for (int i = 0; i < n; i++) {
         float l = x ? x->c[i] : p, r = y ? y->c[i] : q;
-        c[i] = op == O_ADD ? l + r : op == O_SUB ? l - r : op == O_MUL ? l * r : op == O_DIV ? l / r : l - r * std::floor(l / r);
+        c[i] = componentArithmetic(l, r, op);
       }
     } else {
       for (int i = 0; i < n; i++) c[i] = f(x ? x->c[i] : num(a), y ? y->c[i] : num(b));
@@ -1729,20 +1734,30 @@ static V n_countOneBits(V x) { return box((double)std::popcount(u32Arg(x, "count
 static V n_countLeadingZeros(V x) { return box((double)std::countl_zero(u32Arg(x, "countLeadingZeros"))); }
 // v.x = e, v[i] = e on a variable: v becomes a new vector with that component changed (op: -1 for =, else O_ADD.. for
 // += ..), so a vector another variable also holds never changes, as in gpu fns. k: the component's index.
-static V vecWith(V v, int k, V op, V x) {
+static V vecWith(V v, int k, int op, V x) {
   Vec* b = as<Vec>(v);
   double old = b->c[k], val = vnum(x, "a component's assignment");
   if (b->half()) val = roundF16(val);
-  int o = (int)num(op);
-  double r = o < 0 ? val : o == O_ADD ? old + val : o == O_SUB ? old - val : o == O_MUL ? old * val : old / val;
+  float r = op < 0 ? (float)val : componentArithmetic(old, val, op);
   float c[F32_LANES];
   for (int i = 0; i < b->n(); i++) c[i] = b->c[i];
-  c[k] = (float)r;
+  c[k] = r;
   return newVec(c, b->n(), b->half());
 }
-static V n_vecSet(V v, V f, V op, V x) {
+static bool compoundComponents(float* parts, const int* indices, int count, bool half, int op, V rhs) {
+  const Vec* vector = is(rhs, K::Vec) ? as<Vec>(rhs) : nullptr;
+  if (vector ? (vector->n() != count || vector->half() != half) : !isNum(rhs)) return false;
+  double scalar = vector ? 0 : half ? roundF16(num(rhs)) : num(rhs);
+  for (int i = 0; i < count; ++i) {
+    float& dst = parts[indices ? indices[i] : i];
+    double value = vector ? vector->c[i] : scalar;
+    dst = half ? componentArithmetic(dst, (float)value, op) : componentArithmetic((double)dst, value, op);
+  }
+  return true;
+}
+static V vecSwizzleUpdate(V v, int sym, int op, V x) {
   Vec* b = vecArg(v, "a component's assignment");
-  int sym = (int)num(f), at[4], count = swizzle(sym, at);
+  int at[4], count = swizzle(sym, at);
   int used = 0;
   if (count < 1) ERR("@no-field a %s has no component '%s' to set", typeName(v), symName(sym).c_str());
   for (int i = 0; i < count; i++) {
@@ -1755,12 +1770,13 @@ static V n_vecSet(V v, V f, V op, V x) {
   int n = b->n();
   bool half = b->half();
   std::copy_n(b->c, n, c);
-  if (num(op) >= 0) {
+  if (op >= 0) {
+    if (compoundComponents(c, at, count, half, op, x)) return newVec(c, n, half);
     float prior[4];
     for (int i = 0; i < count; i++) prior[i] = c[at[i]];
     volatile V keep = x;
     V selected = newVec(prior, count, half);
-    x = rt_binop(selected, keep, (int)num(op));
+    x = rt_binop(selected, keep, op);
   }
   if (!isVecOf(x, count))
     ERR("@type '.%s' requires a vector of %d components, got %s", symName(sym).c_str(), count, typeName(x));
@@ -1768,23 +1784,23 @@ static V n_vecSet(V v, V f, V op, V x) {
   return newVec(c, n, half);
 }
 // the same on an untyped local made a vector, which may since hold anything: an object's field or element is set
-static V n_vecPut(V v, V f, V op, V x) {
-  if (is(v, K::Vec)) return n_vecSet(v, f, op, x);
+static V n_vecPut(V v, V f, V mode, V x) {
+  int flags = (int)num(mode), op = vecUpdateOp(flags), sym = (int)num(f);
+  if ((flags & VEC_UPDATE_STRICT) || is(v, K::Vec)) return vecSwizzleUpdate(v, sym, op, x);
   volatile V keep[] = {v, x};
   (void)keep;
-  rt_setf(v, (uint64_t)num(f), num(op) < 0 ? x : rt_binop(rt_getf(v, (uint64_t)num(f), nullptr), x, (uint64_t)num(op)), nullptr);
+  rt_setf(v, sym, op < 0 ? x : rt_binop(rt_getf(v, sym, nullptr), x, op), nullptr);
   return v;
 }
-static V n_vecAt(V v, V i, V op, V x);
-static V n_vecPutAt(V v, V i, V op, V x) {
-  if (is(v, K::Vec) || is(v, K::Mat)) return n_vecAt(v, i, op, x);
-  volatile V keep[] = {v, i, x};
-  (void)keep;
-  rt_seti(v, i, num(op) < 0 ? x : rt_binop(rt_geti(v, i), x, (uint64_t)num(op)));
-  return v;
-}
-static V n_vecAt(V v, V i, V op, V x) {
+static V n_vecPutAt(V v, V i, V mode, V x) {
+  int flags = (int)num(mode), op = vecUpdateOp(flags);
   if (is(v, K::Mat)) return matWith(v, i, op, x);
+  if (!(flags & VEC_UPDATE_STRICT) && !is(v, K::Vec)) {
+    volatile V keep[] = {v, i, x};
+    (void)keep;
+    rt_seti(v, i, op < 0 ? x : rt_binop(rt_geti(v, i), x, op));
+    return v;
+  }
   Vec* b = vecArg(v, "a component's assignment");
   double k = vnum(i, "a component's index");
   if (k != std::trunc(k) || k < 0 || k >= (double)b->n()) ERR("@index a %s has no component %s", typeName(v), toStr(i, true).c_str());
@@ -1814,15 +1830,16 @@ bool matColumns(V v, int n, float* out) {
   }
   return true;
 }
-static V matWith(V a, V i, V op, V v) {
+static V matWith(V a, V i, int op, V v) {
   const Mat* m = as<Mat>(a);
   int n = m->n(), col = (int)INDEX(i, (size_t)n);
   float c[16];
   std::copy_n(m->c, n * n, c);
-  if (num(op) >= 0) {
+  if (op >= 0) {
+    if (compoundComponents(c + col * n, nullptr, n, false, op, v)) return newMat(c, n);
     volatile V keep[] = {a, v};
     V old = newVec(c + col * n, n);
-    v = rt_binop(old, keep[1], (int)num(op));
+    v = rt_binop(old, keep[1], op);
   }
   if (!isVecOf(v, n)) ERR("@type a %s column must be a vec%df, got %s", typeName(a), n, typeName(v));
   std::copy_n(as<Vec>(v)->c, n, c + col * n);
@@ -2178,7 +2195,7 @@ void rtInit() {
   method<+[](V f) { return boxb(as<Fiber>(f)->state == FIB_DONE); }>(K::Fiber, S_done);
   method<l_push>(K::List, S_push), method<l_pop>(K::List, S_pop), method<n_len>(K::List, S_len);
   method<n_len>(K::Str, S_len), method<n_len>(K::Map, S_len), method<n_len>(K::Buf, S_len);
-  native<n_vec2>("vec2f"), native<n_vec3>("vec3f"), native<n_vec4>("vec4f"), native<n_vecSet>("vec@set"), native<n_vecAt>("vec@at");
+  native<n_vec2>("vec2f"), native<n_vec3>("vec3f"), native<n_vec4>("vec4f");
   native<n_vecPut>("vec@put"), native<n_vecPutAt>("vec@putAt");
   native<n_vecFill>("vec@fill");
   native<n_vecOf>("vec@of"), native<n_unpack4x8unorm>("unpack4x8unorm");

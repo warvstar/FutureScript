@@ -589,7 +589,7 @@ struct Gen : CState {
     for (size_t k = 0; k < s.size(); k++) at[k] = int(strchr(set, s[k]) - set);
     return (int)s.size();
   }
-  // vecNf(x, y, z), vec@fill(x, n), vec@set(v, f, op, e), vec@at(v, i, op, e) (vecHint): its components, boxed (the
+  // vecNf(x, y, z), vec@fill(x, n), vec@put(v, f, op, e), vec@putAt(v, i, op, e) (vecHint): its components, boxed (the
   // caller ticked)
   bool vecCall(int base) {
     int what = vecHint >> 4, n = vecHint & 15;
@@ -603,8 +603,9 @@ struct Gen : CState {
     else if (what == VH_MAKE || what == VH_FILL) {
       for (int k = 0; k < n; k++) cs.push_back(f32Round(numArg(a[what == VH_MAKE ? 1 + k : 1])));
     } else {
-      double sym, op, idx;
-      if (!kOf(a[3], op) || !vecCan(a[1], n)) return false;
+      double sym, mode, idx;
+      if (!kOf(a[3], mode) || !vecCan(a[1], n)) return false;
+      int op = vecUpdateOp((int)mode);
       int dest[4], count = 1, dynamic = -1;
       if (what == VH_SET) {
         if (!kOf(a[2], sym)) return false;

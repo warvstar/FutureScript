@@ -502,6 +502,9 @@ constexpr int O_U32 = 32, O_I32 = 64, O_F32 = 96;  // (O_F32: an f32's, rounded 
 // compiler knows what it meets, so a local proved a number by an operator (proveOperands) stays one.
 constexpr int O_W64 = 128;
 constexpr int O_F16 = 256;
+constexpr int VEC_UPDATE_STRICT = 1 << 8;
+inline int vecUpdateMode(int op, bool strict) { return (op + 1) | (strict ? VEC_UPDATE_STRICT : 0); }
+inline int vecUpdateOp(int mode) { return (mode & ~VEC_UPDATE_STRICT) - 1; }
 constexpr int MAXG = 1 << 16;
 // Per-site inline cache. key: the receiver's header word (methods compare only its class id); val: slot or code.
 struct alignas(16) IC { uint64_t key; uint64_t val; };

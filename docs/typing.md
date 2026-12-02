@@ -537,6 +537,8 @@ Step 4, slice 9 (packed vector arithmetic)
   Swizzles and most loop phis use component values. Half vectors use scalar rounding.
   Dynamic reads and updates of known vectors select their components in registers. Reads keep the language's
   truncating index behavior and updates check that the index is whole.
+  Vector and matrix replacement share the update helpers. Compound swizzles and column updates allocate
+  only the replacement value in the runtime.
 
 Step 5, compiled GPU calls and dispatch
 - Pure GPU functions can lower from the typed GPU unit into the same optimizing IR as plain functions.

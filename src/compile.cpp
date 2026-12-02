@@ -3282,11 +3282,11 @@ struct Compiler : Gen, Namespaces {
         next(), next(), next(), next();
         int base = slot(), a = slot(), b = slot(), c = slot(), e = slot();
         expr(), st(0, e);
-        imm(0, box((double)(o.t == '=' ? -1 : O_ADD + (o.t - T_ADDEQ)))), st(0, c);
+        imm(0, box((double)vecUpdateMode(o.t == '=' ? -1 : O_ADD + (o.t - T_ADDEQ), !lenient))), st(0, c);
         imm(0, box((double)f.sym)), st(0, b);
         load(lv), st(0, a);
         if (int vn = gpuBody ? 0 : vecKind(kindOf(lv0)); vn && swizzleOf(f.sym, vn)) vecHint = VH_SET << 4 | vn;
-        internalCall(lenient ? "vec@put" : "vec@set", base, 4), vecHint = 0;
+        internalCall("vec@put", base, 4), vecHint = 0;
         vecStore(lv0);
         return false;
       }
@@ -3302,7 +3302,7 @@ struct Compiler : Gen, Namespaces {
         int op = look.next().t;
         return op == '=' || (op >= T_ADDEQ && op <= T_DIVEQ);
       };
-      if (isValueVar(lv, true) && (gpuBody || assignedIndex())) {  // v[i] = e: v = vec@at(v, i, op, e)
+      if (isValueVar(lv, true) && (gpuBody || assignedIndex())) {  // v[i] = e: replace the value with an updated vector or matrix
         LV lv0 = lv;
         next(), next();
         int base = slot(), a = slot(), b = slot(), c = slot(), e = slot();
@@ -3312,10 +3312,10 @@ struct Compiler : Gen, Namespaces {
         if (op != '=' && (op < T_ADDEQ || op > T_DIVEQ)) fail("@gpu expected '=': a gpu fn's statement v[i] sets a vector's component or a list's whole element (v[i] = e)");
         next();
         expr(), st(0, e);
-        imm(0, box((double)(op == '=' ? -1 : O_ADD + (op - T_ADDEQ)))), st(0, c);
+        imm(0, box((double)vecUpdateMode(op == '=' ? -1 : O_ADD + (op - T_ADDEQ), !lenient))), st(0, c);
         load(lv), st(0, a);
         if (int vn = gpuBody ? 0 : vecKind(kindOf(lv0))) vecHint = VH_AT << 4 | vn;
-        internalCall(lenient ? "vec@putAt" : "vec@at", base, 4), vecHint = 0;
+        internalCall("vec@putAt", base, 4), vecHint = 0;
         vecStore(lv0);
         return false;
       }
