@@ -804,7 +804,7 @@ struct Gen : CState {
       if (L.home < F->depth && pass == 1 && speculate) {  // a vector (declared, or vecNf(...) made it): unboxed here too
         uint64_t r = L.ty ? typeResolve(L.ty) : 0;
         int n = (r & 15) == TY_BUF && char(r >> 8) == 'f' && !(r & TY_OPT) ? int(r >> 16 & 255) : !L.ty ? L.vec : 0;
-        if (n >= 2 && n <= 4 && !::optSwitch("FUT_OPT_NOVECBOX")) {
+        if (((n >= 2 && n <= 4) || n == F32_LANES) && !::optSwitch("FUT_OPT_NOVECBOX")) {
           int v = fn.read(hv(L.home));
           if (vecCan(v, n)) fn.write(hv(L.home), vecMake(vecComps(v, n)));
           continue;
