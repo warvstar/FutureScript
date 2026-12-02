@@ -1720,3 +1720,22 @@ test "compiled CPU atomics retain wrapping, signed comparison and exchange resul
   expect a.signed == i32s([-9, -8, -7, -7, -7, -7, -7, -7])
   expect a.old == u32s([4294967295, 42, 4, 6, 1, 2, 3, 4])
 }
+
+type CpuGather = {table: storage<list<f32>>, output: storage<list<f32>>}
+gpu compute(8) fn cpuGather(id: ComputeIn, io: CpuGather) {
+  if id.x < io.output.len() {
+    var add = id.x < io.table.len() ? io.table[1] : 0
+    io.output[id.x] = io.table[id.x % 3] + add
+  }
+}
+test "compiled CPU gathers check a read-only prefix before writing" {
+  var table = f32s([1, 2, 4])
+  var a = f32s(19)
+  var b = f32s(19)
+  gpuDispatch(cpuGather, {workgroups: 3, groups: {CpuGather: {table: table, output: a}}, threads: 3})
+  gpuDispatch(cpuGather, {workgroups: 3, groups: {CpuGather: {table: table, output: b}}, threads: 1, lanes: 1})
+  expect a == b && a[0] == 3 && a[2] == 6 && a[3] == 1 && a[18] == 1
+  expect err(fn() {
+    gpuDispatch(cpuGather, {workgroups: 1, groups: {CpuGather: {table: f32s([1, 2]), output: a}}, threads: 1})
+  }).has("index 2")
+}

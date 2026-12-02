@@ -543,8 +543,9 @@ Step 5, compiled GPU calls and dispatch
   matrix products, vector methods, math built-ins, small constant tables, wide conversions, branches,
   match, loops and calls it can inline. Pure shader entry points can run directly, as a four-lane quad,
   or as batches in CPU draws on native and single-threaded wasm. Fragment discard skips that lane's result.
-- 1D dispatches with disjoint, word-aligned storage buffers can compile to a range loop when
-  each storage access uses the invocation's global x index. A leading length guard can shorten the range
+- 1D dispatches with disjoint, word-aligned storage buffers can compile to a range loop. Writable storage
+  uses the invocation's global x index. Read-only storage can also use a constant index or a remainder
+  with a constant divisor. A leading length guard can shorten the range
   for a padded workgroup. Scalar f32, i32 and u32 uniforms can be numbers or their packed bytes.
   Scalar, vector and matrix storage uses WGSL strides and preserves padding words.
   The compiler handles 32-bit atomic operations when each invocation owns its storage element.

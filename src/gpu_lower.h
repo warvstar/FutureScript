@@ -21,9 +21,14 @@ struct CpuLowering {
   };
   std::vector<CallFrame> frames;
   std::vector<Loop> loops;
-  struct Buffer { CpuDispatchBinding binding; int base, length; };
+  struct Buffer {
+    CpuDispatchBinding binding;
+    int base, length;
+    bool atInvocation = false;
+    uint64_t prefix = 0;
+  };
   std::vector<Buffer> buffers;
-  int invocation = -1, subgroupLane = -1;
+  int invocation = -1, subgroupLane = -1, clippedLength = -1;
   int fragmentLane = -1, discardFlags = -1;
   std::vector<int> discarded;
 
@@ -184,20 +189,37 @@ struct CpuLowering {
     if (!supported) return {0};
     return Value(v.begin() + offset, v.begin() + offset + count);
   }
-  const Buffer* storage(const Node& n) {
+  Buffer* storage(const Node& n) {
     if (n.op != FIELD || !n.nk) return nullptr;
     int group = unit.nodes[unit.kid(n, 0)].ty;
     if (!isGroup(group)) return nullptr;
-    for (const Buffer& b : buffers)
+    for (Buffer& b : buffers)
       if (b.binding.group == group - GROUP && b.binding.field == n.a) return &b;
     return nullptr;
   }
-  bool invocationIndex(int subscript) {
-    return ir.R(scalarExpression(subscript)) == ir.R(invocation);
+  int storageIndex(Buffer& buffer, int subscript, bool writes) {
+    int v = scalarExpression(subscript);
+    if (!supported) return 0;
+    if (ir.R(v) == ir.R(invocation)) {
+      buffer.atInvocation = true;
+      return v;
+    }
+    const auto& b = buffer.binding;
+    if (writes || unit.groups[b.group].bindings[b.field].written) return unsupported();
+    const Node& index = unit.nodes[subscript];
+    uint64_t prefix = 0;
+    if (index.op == LIT && index.ty == U32) prefix = (uint64_t)index.n + 1;
+    if (index.op == BIN && index.a == '%' && index.ty == U32) {
+      const Node& divisor = unit.nodes[unit.kid(index, 1)];
+      if (divisor.op == LIT && divisor.ty == U32) prefix = std::max<uint64_t>(1, (uint64_t)divisor.n);
+    }
+    if (!prefix) return unsupported();
+    buffer.prefix = std::max(buffer.prefix, prefix);
+    return v;
   }
-  int storageStart(const Buffer& buffer) {
+  int storageStart(const Buffer& buffer, int index) {
     int stride = buffer.binding.stride();
-    return stride == 1 ? invocation : bits(O_MUL, invocation, integer(stride));
+    return stride == 1 ? index : bits(O_MUL, index, integer(stride));
   }
   int storageWord(const Buffer& buffer, int start, int lane) {
     return lane ? bits(O_ADD, start, integer(buffer.binding.wordOf(lane))) : start;
@@ -214,11 +236,12 @@ struct CpuLowering {
   Value atomic(const Node& n) {
     const Node& place = unit.nodes[unit.kid(n, 0)];
     if (invocation < 0 || place.op != INDEX || (place.ty != ATOMIC_U32 && place.ty != ATOMIC_I32)) return unsupportedValue();
-    const Buffer* resource = storage(unit.nodes[unit.kid(place, 0)]);
+    Buffer* resource = storage(unit.nodes[unit.kid(place, 0)]);
     if (!resource) return unsupportedValue();
     int a = n.nk > 1 ? scalarExpression(unit.kid(n, 1)) : -1;
     int b = n.nk > 2 ? scalarExpression(unit.kid(n, 2)) : -1;
-    if (!invocationIndex(unit.kid(place, 1)) || !supported) return unsupportedValue();
+    storageIndex(*resource, unit.kid(place, 1), true);
+    if (!supported) return {0};
     if (n.b == A_STORE) {
       storeStorage(*resource, invocation, a);
       return {};
@@ -387,8 +410,7 @@ struct CpuLowering {
         Value b = child(1);
         int op = operatorOf(n.a);
         if (!supported || op < 0) return unsupportedValue();
-        if (op == O_LT && invocation >= 0 && ir.R(a.front()) == ir.R(invocation) &&
-            std::any_of(buffers.begin(), buffers.end(), [&](const Buffer& resource) { return resource.length == ir.R(b.front()); }))
+        if (op == O_LT && clippedLength >= 0 && ir.R(a.front()) == ir.R(invocation) && ir.R(b.front()) == clippedLength)
           return {ir.konst(TRUE_)};
         if (op >= O_EQ && op <= O_GE) return {compareValue(op, a.front(), b.front(), type(0))};
         if (isMat(type(0)) || isMat(type(1))) return product(a, b, type(0), type(1));
@@ -420,9 +442,10 @@ struct CpuLowering {
       case INDEX: {
         int t = type(0);
         if (t == TABLE) return tableIndex(index);
-        if (const Buffer* resource = storage(unit.nodes[unit.kid(n, 0)])) {
-          if (!invocationIndex(unit.kid(n, 1))) return unsupportedValue();
-          int start = storageStart(*resource);
+        if (Buffer* resource = storage(unit.nodes[unit.kid(n, 0)])) {
+          int at = storageIndex(*resource, unit.kid(n, 1), false);
+          if (!supported) return {0};
+          int start = storageStart(*resource, at);
           Value out;
           for (int i = 0; i < count; ++i) out.push_back(loadStorage(*resource, storageWord(*resource, start, i)));
           return out;
@@ -520,9 +543,10 @@ struct CpuLowering {
     int base = unit.kid(n, 0);
     int type = unit.nodes[base].ty;
     if (n.op == INDEX)
-      if (const Buffer* resource = storage(unit.nodes[base])) {
-        if (!invocationIndex(unit.kid(n, 1))) { unsupported(); return; }
-        int start = storageStart(*resource);
+      if (Buffer* resource = storage(unit.nodes[base])) {
+        int at = storageIndex(*resource, unit.kid(n, 1), true);
+        if (!supported) return;
+        int start = storageStart(*resource, at);
         for (int i = 0; i < (int)value.size(); ++i) storeStorage(*resource, storageWord(*resource, start, i), value[i]);
         return;
       }
@@ -770,18 +794,18 @@ struct CpuLowering {
             if (guarded && id.op == LOCAL && id.a < (int)root.types.size() &&
                 isStruct(id.ty) && unit.structs[id.ty - STRUCT].name == "ComputeIn") {
               int length = guarded->length;
+              clippedLength = length;
               count = choose(compare(O_LE, count, length, U32), [&] { return count; }, [&] { return length; });
             }
           }
         }
       }
     }
-    std::vector<int> reject;
-    for (const Buffer& b : buffers) if (b.length >= 0) reject.push_back(compare(O_LE, count, b.length, U32));
     int counter = allocate(1), zero = integer(0);
     ir.write(counter, first);
-    reject.push_back(ir.branch({.sub = ir::C_ENTRY}));
-    int head = ir.label(std::array<int, 0>{}, false);
+    // The loop records the ranges it actually accesses before the entry checks are emitted.
+    int preflight = ir.cur, head = ir.newBlock(false, true);
+    ir.cur = head;
     invocation = ir.read(counter);
     int done = compare(O_LT, invocation, count, U32);
     auto subgroupType = [&](int t) { return isStruct(t) && unit.structs[t - STRUCT].name == "SubgroupIn"; };
@@ -800,6 +824,15 @@ struct CpuLowering {
     call((int)unit.fns.size() - 1, args);
     if (!supported) return false;
     ir.write(counter, ir.add({.op = ir::IADD, .a = invocation, .b = integer(1)}));
+    ir.jumpTo(head);
+    ir.cur = preflight;
+    ir.line = root.line;
+    std::vector<int> reject;
+    for (const Buffer& b : buffers) {
+      if (b.atInvocation) reject.push_back(compare(O_LE, count, b.length, U32));
+      if (b.prefix) reject.push_back(compare(O_LE, integer((int64_t)b.prefix), b.length, U32));
+    }
+    reject.push_back(ir.branch({.sub = ir::C_ENTRY}));
     ir.jumpTo(head);
     ir.seal(head);
     ir.label(std::array<int, 1>{done});

@@ -2925,7 +2925,7 @@ static bool compiledDispatch(const Unit& u, void* code, uint64_t workgroups, uin
       uint64_t bytes = (uint64_t)buf->n * bufElem(buf->et), stride = 4 * b.stride();
       uint64_t start = (uintptr_t)buf->p;
       if (b.uniform ? bytes < 4 : (start & 3) || bytes / stride > UINT32_MAX) return false;
-      uint64_t end = start + (b.uniform ? 4 : std::min(bytes, count * stride));
+      uint64_t end = start + (b.uniform ? 4 : binding.written ? std::min(bytes, count * stride) : bytes);
       for (const Extent& e : extents)
         if ((binding.written || e.writes) && start < e.end && e.start < end) return false;
       extents.push_back({start, end, binding.written});
