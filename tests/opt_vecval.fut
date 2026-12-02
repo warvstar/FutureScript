@@ -69,3 +69,36 @@ fn zero() { var v = vec3f(0) return [v.normalize(), (-v).x, vec3f(0, -0, 0).leng
 for r in 0..3000 { meth(10) two(10) zero() }
 print(meth(100000))  // expect: [vec3f(2.0561743, 2.1758766, 0.19418496), vec3f(-0.5, 0.25, 2), -63811.00743590586]
 print([meth(30), two(30), zero()])  // expect: [[vec3f(0.80884135, 1.6079404, 2.400063), vec3f(-0.5, 0.25, 2), -10.644609892789013], [vec2f(3.0913172, 4.121756), 152.19543758630752], [vec3f((0/0), (0/0), (0/0)), 0, 0]]
+// Vectors in typed fields (read as a vector of that size, stored behind a check of the header) and through typed
+// parameters and results (an inlined call's boxes and their type checks go)
+class Body {
+  var pos: vec3f
+  var vel: vec3f
+  fn init(v) { self.pos = vec3f(0) self.vel = v }
+}
+class Loose { var pos fn init() { self.pos = 1 } }  // a field of the same name, untyped, holding a number
+fn fall(b, dt) {
+  b.vel = b.vel + vec3f(0, -9.8, 0) * dt
+  b.pos = b.pos + b.vel * dt
+}
+fn nudge(b) { b.pos = b.pos + 1 return b.pos }
+fn mid(a: vec3f, b: vec3f): vec3f { return (a + b) * 0.5 }
+fn wide(a: vec2f, k): vec2f { var s = a for i in 0..k { s = s.yx * 1.5 } return s }
+fn bodies(n) {
+  var bs = []
+  for i in 0..8 { bs.push(Body(vec3f(i, 1, 2))) }
+  for k in 0..n { for b in bs { fall(b, 0.001) } }
+  var s = vec3f(0)
+  for b in bs { s = mid(s, b.pos) }
+  return s
+}
+fn mids(n) { var a = vec3f(1, 2, 3) for i in 0..n { a = mid(a, vec3f(i, 0, -1)) } return [a, wide(vec2f(1, 2), 3)] }
+fn mixed() { return [nudge(Body(vec3f(0))), nudge(Loose())] }
+fn wrong(b) { b.vel = 3 }
+fn wrongArg(x) { return mid(x, x) }
+fn caught(f) { try { f() } catch e { return e } return nil }
+for r in 0..3000 { bodies(2) mids(10) mixed() caught(fn() { wrong(Body(vec3f(0))) }) caught(fn() { wrongArg(r) }) }
+print(bodies(20000))  // expect: vec3f(120.16772, -1932.6729, 39.84502)
+print([mids(100000), mids(7), mixed()])  // expect: [[vec3f(99998, 0, -1), vec2f(6.75, 3.375)], [vec3f(5.0234375, 0.015625, -0.96875), vec2f(6.75, 3.375)], [vec3f(1, 1, 1), 2]]
+print(caught(fn() { wrong(Body(vec3f(0))) }))  // expect: field 'vel' of Body must be vec3f, got the number 3
+print(caught(fn() { wrongArg(2) }))  // expect: argument 'a' of mid() must be vec3f, got the number 2

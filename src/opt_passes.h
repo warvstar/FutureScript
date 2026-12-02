@@ -2125,6 +2125,7 @@ struct Passes {
   // a header check of one true; each other use gets a box made just before it (a phi's: at the end of the edge it comes
   // by). Boxes nothing uses go. Before the checks are hoisted and f32Kinds, so a loop's vector is its numbers, singles.
   int vecBoxN(int v) { return v > 0 && f.ins[v].op == ir::HELPER && f.ins[v].sub >= H_VEC2 && f.ins[v].sub <= H_VEC4 ? f.ins[v].sub - H_VEC2 + 2 : 0; }
+  static int vecTypeN(int64_t t) { uint64_t r = typeResolve((uint64_t)t); return (r & 15) == TY_BUF ? int(r >> 16 & 255) : 0; }  // a vecNf type's n
   void vecBoxes() {
     reach();
     int n = (int)f.ins.size();
@@ -2208,6 +2209,7 @@ struct Passes {
         if (f.fwd[u] >= 0 || cp.count(u)) continue;
         Ins& i = f.ins[u];
         if (i.op == ir::BRANCH && i.sub == ir::C_HDR && cp.count(R(i.a)) && hdrOf(i, c[R(i.a)])) { foldAt.push_back(b); continue; }
+        if (i.op == ir::TYPECHK && cp.count(R(i.a)) && vecTypeN(i.k) == c[R(i.a)]) { f.fwd[u] = 0; continue; }  // (a vector of that size)
         if (i.op == ir::PHI) {
           bool vecPhi = false;
           for (auto& [p, r] : cp) for (int k = 0; k < c[p]; k++) vecPhi |= r[k] == u;
@@ -2240,6 +2242,7 @@ struct Passes {
           int bx = R(f.ins[R(i.a)].a), x = R(i.b), sz = vecBoxN(bx);
           if (sz && f.ins[x].op == ir::CONST && f.ins[x].k >= 0 && f.ins[x].k < sz) f.fwd[u] = R(f.ins[bx].args[(size_t)f.ins[x].k]);
         } else if (i.op == ir::BRANCH && i.sub == ir::C_HDR && vecBoxN(R(i.a)) && hdrOf(i, vecBoxN(R(i.a)))) foldAt.push_back(b);
+        else if (i.op == ir::TYPECHK && vecBoxN(R(i.a)) && vecTypeN(i.k) == vecBoxN(R(i.a))) f.fwd[u] = 0;
       }
     for (int b : foldAt) fold(b, 0);
     resolve(), reach(), prune();

@@ -527,6 +527,7 @@ constexpr u32 OSROFF = IOFF(MAXIC);  // (native) vm->osr; vm->osrBuf just after 
 constexpr u32 PADOFF = OSROFF + 8 + 8 * 64;  // (native) vm->padTo; vm->padBuf just after it
 int newIC(bool set = false);  // set: a field store's, which must miss while a transaction is open
 std::vector<IC> polyIC(int i);  // the (header, val) pairs a polymorphic cache has held (2 to 4), or none
+int vecSlot(uint64_t key, u32 slot);  // a class's slot (its instances' header, the slot) declared a vector of n: n, else 0
 void discardICs(int first);  // an unpublished compile's slots, under codeMu
 extern u32 icEpoch;  // bumped whenever method tables may have changed
 void clearICs();

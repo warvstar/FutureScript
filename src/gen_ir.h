@@ -476,6 +476,13 @@ struct Gen : CState {
     in.args = cs;
     return add(std::move(in));
   }
+  std::unordered_map<int, int> vecFields;  // a field read's value, of a field declared a vector of n: n
+  int vecSize(int v) {  // a vector of n this code made or read from a field declared one: n, else 0
+    v = fn.R(v);
+    if (int n = vecBoxSize(fn.ins[v])) return n;
+    auto it = vecFields.find(v);
+    return it == vecFields.end() ? 0 : it->second;
+  }
   bool vecCan(int v, int n) {  // (no code: whether vecComps can take v)
     const ir::Ins& c = fn.ins[fn.R(v)];
     if (vecBoxSize(c)) return vecBoxSize(c) == n;
@@ -506,8 +513,8 @@ struct Gen : CState {
   int vecOp(int op, int a, int b, bool lnum, bool rnum) {
     if (!(pass == 1 && speculate) || op > O_MOD) return -1;
     int ln = vecSides & 15, rn = vecSides >> 4 & 15;
-    if (!ln) ln = vecBoxSize(fn.ins[fn.R(a)]);
-    if (!rn) rn = vecBoxSize(fn.ins[fn.R(b)]);
+    if (!ln) ln = vecSize(a);
+    if (!rn) rn = vecSize(b);
     if ((!ln && !rn) || (ln && rn && ln != rn)) return -1;
     int n = ln ? ln : rn;
     if ((ln && !vecCan(a, n)) || (rn && !vecCan(b, n))) return -1;
@@ -961,11 +968,16 @@ struct Gen : CState {
     }
     auto isF32 = [](const IC& c) { return (c.val >> 36 & 1) != 0; };  // an f32 field's store: the number rounded
     if (set && std::any_of(cs.begin(), cs.end(), isF32) && !std::all_of(cs.begin(), cs.end(), isF32)) cs.clear();  // (some f32, some not)
+    auto vecOf = [](const IC& c) { return c.val >> 37 & 1 ? int(c.val >> 38 & 7) : 0; };
+    if (set && !cs.empty() && std::any_of(cs.begin(), cs.end(), [&](const IC& c) { return vecOf(c) != vecOf(cs[0]); })) cs.clear();  // (vectors of one size, or none)
     if (!cs.empty()) {
       auto fail = [&](ir::Ins b) { targets[seq - 1].push_back(fn.branch(b)); };
       int o = rd(0);
       int v = set ? rd(2) : -1;
-      if (set && std::any_of(cs.begin(), cs.end(), [](const IC& c) { return c.val >> 32 & 1; })) v = guardNum(v);  // a number field
+      int vn = set && (cs[0].val >> 37 & 1) ? int(cs[0].val >> 38 & 7) : 0;  // a vector field's (rt_setf): a vector of vn
+      if (set && vn) {
+        if (vecSize(v) != vn) targets[seq - 1].push_back(fn.branch({.sub = ir::C_HDR, .a = v, .b = add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)vecHeader(vn)})}));
+      } else if (set && std::any_of(cs.begin(), cs.end(), [](const IC& c) { return c.val >> 32 & 1; })) v = guardNum(v);  // a number field
       if (set && std::any_of(cs.begin(), cs.end(), [](const IC& c) { return c.val >> 34 & 1; })) {  // a u32's or i32's: whole, in range
         bool i32 = false, u32 = false;  // (a site of both: what both take)
         for (const IC& c : cs) if (c.val >> 34 & 1) (c.val >> 35 & 1 ? i32 : u32) = true;
@@ -1008,6 +1020,11 @@ struct Gen : CState {
       if (slotKs.size() > 1) {
         fn.label(joins);
         if (!set) v = fn.read(FIELDV);
+      }
+      if (!set) {  // a field each class declares a vector of n (rt.cpp's vecSlot): taken as one, as vecSides says
+        int n = vecSlot(cs[0].key, (uint32_t)cs[0].val);
+        for (const IC& c : cs) if (vecSlot(c.key, (uint32_t)c.val) != n) n = 0;
+        if (n) vecFields[fn.R(v)] = n;
       }
       if (set) specStoreAt = seq;
       return wr(0, v);
@@ -1181,6 +1198,16 @@ struct Gen : CState {
       return wr(0, f32Round(v));
     }
     if (numFast && numVal(v)) return;
+    if (uint64_t r = typeResolve(t); (r & 15) == TY_BUF && (r >> 16 & 255) && !(r & TY_OPT)) {  // a vector of n: its header
+      uint64_t n = r >> 16 & 255;
+      if (vecBoxSize(fn.ins[fn.R(v)]) == (int)n) return;  // (a box this code made)
+      std::vector<int> bad{fn.branch({.sub = ir::C_HDR, .a = v, .b = add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)vecHeader((int)n)})})};
+      int ok = fn.jumpFwd();
+      fn.label(bad), fn.blocks[fn.cur].cold = true;
+      add({.op = ir::TYPECHK, .a = v, .k = (int64_t)t, .k2 = site});
+      fn.label(std::vector<int>{ok, fn.jumpFwd()});
+      return;
+    }
     if (ObjCheck c = objCheck(t); c.kind && (c.et < 0 || bufType(c.et))) {
       // a buffer of those numbers, or a list or map that passed this type before and keeps it (fut.h): inline, the
       // helper on a cold way for anything else (it raises, or takes a list or map that fits)

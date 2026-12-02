@@ -6,6 +6,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdarg>
+#include <map>
 #include <unordered_map>
 #include <unordered_set>
 #include <time.h>
@@ -129,6 +130,25 @@ std::vector<IC> polyIC(int i) {
   Locked g(icMu);
   auto it = polys.find(i);
   return it == polys.end() ? std::vector<IC>{} : it->second;
+}
+// Fields declared a vector (`var pos: vec3f`): their (class, slot), recorded as a read site's cache is filled, which
+// the optimizing tier reads (vecSlot) to take such a field's value as a vector (still behind a check of its header)
+static std::map<std::pair<uint64_t, u32>, uint8_t> vecSlots;  // (under icMu)
+static uint64_t slotClass(uint64_t key) { return key & ~((uint64_t)INST_OUT << 8); }
+int vecSlot(uint64_t key, u32 slot) {
+  Locked g(icMu);
+  auto it = vecSlots.find({slotClass(key), slot});
+  return it == vecSlots.end() ? 0 : it->second;
+}
+static void vecSlotSeen(Inst* in, int64_t s, u32 i) {
+  const Class::FieldType* ty = in->cls->typed((int)s);
+  if (!ty) return;
+  uint64_t t = typeResolve(ty->type);
+  if ((t & 15) != TY_BUF || !(t >> 16 & 255)) return;
+  Locked g(icMu);
+  uint64_t h;
+  memcpy(&h, in, 8);
+  vecSlots.try_emplace({slotClass(h), i}, (uint8_t)(t >> 16 & 255));
 }
 static void polyClear(int first) {  // (under icMu)
   std::erase_if(polys, [&](auto& e) { return e.first >= first; });
@@ -756,7 +776,7 @@ static V rt_getf(V o, uint64_t s, IC* ic) {
   if (is(o, K::Inst)) {
     Inst* in = as<Inst>(o);
     if (u32 i = (u32)in->cls->layout.find((int)s); i < in->nslots && in->slots[i] != ABSENT) {
-      if (ic) icFill(ic, {header(in), i});
+      if (ic) icFill(ic, {header(in), i}), vecSlotSeen(in, (int64_t)s, i);
       return in->slots[i];
     }
     if (const V* d = in->cls->declared((int)s)) return *d;  // never assigned (or declared since it was made): the default
@@ -819,10 +839,13 @@ static V rt_setf(V o, uint64_t s, V v, IC* ic) {
   // stores come here.
   char whole = ty ? wholeType(ty->type) : 0;
   if (whole != 'w' && whole != 'j') whole = 0;
+  // A vector's (bits 32 and 37, its size in 38..40): tier 1's stores, taking it for a number's, miss and come here;
+  // the optimizing tier's check the value is a vector of that size.
   bool f32 = ty && f32Type(ty->type);
-  if (ic && !vm->txn && (!ty || ty->type == TY_NUM || whole || f32))
+  uint64_t vt = ty ? typeResolve(ty->type) : 0, vn = (vt & 15) == TY_BUF ? vt >> 16 & 255 : 0;
+  if (ic && !vm->txn && (!ty || ty->type == TY_NUM || whole || f32 || vn))
     icFill(ic, {header(in), i | (ty ? 1ull << 32 : 0) | (inv ? 1ull << 33 : 0) | (whole ? 1ull << 34 : 0) | (whole == 'j' ? 1ull << 35 : 0) |
-                               (f32 ? 1ull << 36 : 0)});
+                               (f32 ? 1ull << 36 : 0) | (vn ? 1ull << 37 | vn << 38 : 0)});
   return in->slots[i] = v;
 }
 #define INDEX(i, n) (isNum(i) && num(i) >= 0 && num(i) < (n) ? (size_t)num(i) : \

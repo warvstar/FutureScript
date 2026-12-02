@@ -479,6 +479,24 @@ Step 4, slice 3 (`-v` and the vector methods on components):
 - A loop of `length`/`dot`/`normalize`/`cross` on vec3fs: 517 -> 30 ms natively, 78 ms x86_64, 318 ms wasm. Benchmarks
   level. `tests/opt_vecval.fut` (results checked against `FUT_OPT=0`, NaN for a zero vector's normalize included).
 - Not yet: the same list as slice 2's.
+
+Step 4, slice 4 (vectors in typed fields and through typed parameters):
+- A field declared a vector (`var pos: vec3f`): a read site's cache filled from one records its (class, slot)
+  (rt.cpp's `vecSlot`), and the optimizing tier takes the slot's value as a vector of that size, read behind its
+  header check as any. Its store sites' caches fill too (bits 32 and 37, the size in 38..40): tier 1, taking it
+  for a number's, still misses to `rt_setf`; the optimizing tier stores straight to the slot behind a check of the
+  value's header (none for a box it made). A site whose classes differ in it takes the generic way.
+- A parameter or result declared a vector: its type check is the header's, inline (the helper on a cold way), and
+  none for a box the code made; `vecBoxes` drops a check of a box or a phi of boxes of that size. So an inlined
+  `fn mid(a: vec3f, b: vec3f): vec3f` makes no box a call.
+- 8 bodies stepped `b.vel = b.vel + g * dt; b.pos = b.pos + b.vel * dt` (untyped `b`), a million steps: 130 -> 27 ms
+  natively (tier 1's 111; before, the optimizing tier guessed the field a number and deopted), 97 ms x86_64, wasm
+  176 -> 119 ms. A million calls of an inlined typed vector fn: 43 -> 6 ms natively (19 not inlined), wasm 91 ->
+  62 ms. Benchmarks level. `tests/opt_vecval.fut`: fields, a same-named untyped field holding a number, the errors a
+  wrong value gives, deopt stress.
+- Not yet: an untyped field holding vectors (the guess is a number's: a deopt, then generic code), a vector field's
+  swizzle or method (the hints come from the compiler, which doesn't know the field's type), list elements,
+  comparisons, matrices, SIMD registers, vec2h .. vec4h.
 ## Migration
 
 | Change | What it breaks here | Tool |
