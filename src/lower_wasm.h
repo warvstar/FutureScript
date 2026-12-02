@@ -16,6 +16,7 @@
 #pragma once
 #include "opt_passes.h"
 #include "wasm.h"
+#include "word_loop.h"
 
 bool interpSupportsOpcode(uint8_t op);
 
@@ -27,7 +28,8 @@ struct LowerWasm : Passes {
   bool* interpreted;
   explicit LowerWasm(ir::Func& fn, bool* interpreted = nullptr) : Passes(fn), interpreted(interpreted) {
     numSlots = true, carryEnds = true, quietPolls = ONE_THREAD, f32Regs = true;
-    vectorLanes = interpMode ? 0 : 2;
+    wordOnlyVectors = interpMode && interpreted;
+    vectorLanes = !interpMode || wordOnlyVectors ? 2 : 0;
     vectorSums = !interpMode;
     bufferOnlyVectors = true;
   }
@@ -384,6 +386,7 @@ struct LowerWasm : Passes {
 
   // ---- the frame: FP = sp - size; from FP up, the argument window, the collector's slots, invariant records ----
   int wslots = 0, invBase = 0, tryBase = 0, copyBase = 0, size = 0;
+  u32 wordPlanOffset = 0;
   std::map<int64_t, int> invAt, copyAt;  // an invariant record (tier 1's slot); a location's copy for try's catches
   bool anyTry = false;
   // A try's record, six words: vm->txn, vm->allowed, vm->hstack, vm->who (and budgets), vm->inv as it began; the
@@ -406,6 +409,12 @@ struct LowerWasm : Passes {
       }
     invBase = nslots, tryBase = invBase + 2 * (int)invAt.size(), copyBase = tryBase + 6 * tries;
     int words = wslots + copyBase + (int)copyAt.size();
+    if (wordOnlyVectors && !f.vloops.empty()) {
+      size_t count = 0;
+      for (const auto& loop : f.vloops) count = std::max(count, loop.nodes.size());
+      wordPlanOffset = u32(words * 8);
+      words += (sizeof(wordloop::Plan) + count * sizeof(wordloop::Node)) / 8;
+    }
     if (words > 4000) no("a frame that large");
     size = (words * 8 + 15) & ~15;
     if (!size && f.calls) size = 16;  // (keeps the stack check, for recursion)
@@ -1219,6 +1228,54 @@ struct LowerWasm : Passes {
   }
 
   // ---- the function ----
+  void wordLoop(const ir::VLoop& loop, const Ins& i, u32 current, u32 limit) {
+    using VN = ir::VNode;
+    using namespace wordloop;
+    const auto slots = loop.registerSlots();
+    auto reg = [&](int j) { return j < 0 ? uint8_t(0) : (uint8_t)slots[j]; };
+    for (int p = 0; p < loop.nbase; ++p) {
+      get(FP), push(i.args[2 + p], I32);
+      mem(I32_STORE, 2, wordPlanOffset + offsetof(Plan, bases) + u32(p * 4));
+    }
+    u32 count = 0;
+    for (size_t j = 0; j < loop.nodes.size(); ++j) {
+      const VN& n = loop.nodes[j];
+      Node op{SPLAT, n.op == VN::STORE ? uint8_t(0) : reg((int)j), reg(n.a), reg(n.b), 0};
+      switch (n.op) {
+        case VN::LOAD:
+          op = {LOAD, op.dst, (uint8_t)n.k, n.strideShift, n.offset};
+          if (loop.interleavedLoad4(j)) {
+            op = {LOAD4, op.dst, op.a, reg(j + 1), u32(reg(j + 2) | (reg(j + 3) << 8))};
+            j += 3;
+          }
+          break;
+        case VN::STORE: op = {STORE, 0, (uint8_t)n.k, reg(n.a), 0}; break;
+        case VN::CONST: case VN::WCONST: op.imm = (u32)n.k; break;
+        case VN::WCMP: op.op = n.sub == O_EQ ? EQ : NE; break;
+        case VN::AND: op.op = AND; break;
+        case VN::ANDN: op.op = AND_NOT; break;
+        case VN::OR: op.op = OR; break;
+        case VN::SEL: case VN::WSEL: op.op = wordloop::SELECT, op.imm = reg(n.c); break;
+        case VN::WBIN:
+          if (n.sub == O_SHL || n.sub == O_SHR) {
+            op.op = n.sub == O_SHL ? SHL : n.k & 32 ? SHR_S : SHR_U;
+            op.imm = n.k & 31;
+          } else {
+            static constexpr wordloop::Op arithmetic[] = {ADD, SUB, MUL};
+            static constexpr wordloop::Op bitwise[] = {AND, OR, XOR};
+            op.op = n.sub <= O_MUL ? arithmetic[n.sub] : bitwise[n.sub - O_BAND];
+          }
+          break;
+        default: no("an unsupported word loop operand");
+      }
+      get(FP), i64c(std::bit_cast<int64_t>(op));
+      mem(I64_STORE, 3, wordPlanOffset + sizeof(Plan) + count * sizeof(Node));
+      ++count;
+    }
+    get(FP), i64c(count), mem(I64_STORE, 3, wordPlanOffset + offsetof(Plan, count));
+    get(FP), i32c((int32_t)wordPlanOffset), op(I32_ADD), op(I64_EXTEND_U);
+    get(current), get(limit), callH(H_WORDLOOP), set(current);
+  }
   void vectorLoop(const Ins& i, int v) {
     const ir::VLoop& loop = f.vloops[i.k];
     using VN = ir::VNode;
@@ -1229,7 +1286,7 @@ struct LowerWasm : Passes {
     int add = loop.single ? 228 : 240, neg = loop.single ? 225 : 237, sqrt = loop.single ? 227 : 239;
     auto simd = [&](int code) { op(0xfd), u(code); };
     auto io = [&](int code, int align, int offset = 0) { simd(code), u(align), u(offset); };
-    u32 current = newLocal(I64), limit = newLocal(I64), nan = newLocal(V128);
+    u32 current = newLocal(I64), limit = newLocal(I64);
     push(i.args[0], I64), set(current);
     push(i.args[1], I64), set(limit);
     std::vector<int> scale = loop.scales();
@@ -1259,6 +1316,12 @@ struct LowerWasm : Passes {
         brA(BR_IF, done);
       }
     }
+    if (wordOnlyVectors) {
+      wordLoop(loop, i, current, limit);
+      close(), get(current), def(v);
+      return;
+    }
+    u32 nan = newLocal(V128);
     std::vector<u32> reg;
     for (const VN& node : loop.nodes) {
       reg.push_back(node.op == VN::STORE ? 0 : newLocal(V128));

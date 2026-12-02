@@ -16,7 +16,7 @@
 //     write(fd, text). A Cloudflare Worker's replays the patches web/worker.mjs made (worker-runtime.js).
 //   interp: bool -- execute the emitted bytecode with the interpreter in fut.wasm.
 //     tryModule: tryCallBytes() as a WebAssembly.Module (compiled from them if absent)
-//   interpOpt: bool -- allow the scalar optimizing tier in the single-threaded interpreter.
+//   interpOpt: bool -- allow supported optimizing-tier code in the single-threaded interpreter.
 //   fetch(url, init): the platform's fetch, for fut's fetch() and fetchAll() (default: globalThis.fetch)
 //           read(path): file bytes or null      write(fd, bytes): stdout (1) / stderr (2)
 //   verbose: bool                     getenv(name): string or undefined   window(w, h): bool, present(rgba, w, h): Promise

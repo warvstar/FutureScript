@@ -27,6 +27,7 @@ struct Passes {
   int vectorLanes = 0;  // the lowering runs VLOOP this many doubles at a time
   bool vectorSums = false;
   bool bufferOnlyVectors = false;
+  bool wordOnlyVectors = false;  // the static Wasm runner handles only word plans
   bool quietPolls = false;  // nothing but the code itself sets the poll bits (wasm's one thread: pollsOut())  // the lowering reads a slot that is checked to be a number into a d-register (types())
 
   // ---- 0. speculation's clean-up: a checked value replaces its operand wherever the check dominates; operations
@@ -2074,6 +2075,7 @@ struct Passes {
       }
       if (bases.size() > 4 || invs.size() > 8 || vl.nodes.size() > 64) continue;
       vl.nbase = (int)bases.size(), vl.nzero = (int)zeros.size(), vl.nnum = (int)nums.size();
+      if (wordOnlyVectors && !vl.words) continue;
       bool rounded = std::any_of(vl.nodes.begin(), vl.nodes.end(), [](const VN& v) { return v.op == VN::ROUND; });
       if (!vl.words && singlePrecision(vl, bufferOnlyVectors)) vl.single = true;
       else if (rounded) continue;

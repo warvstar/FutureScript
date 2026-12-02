@@ -789,12 +789,7 @@ struct Lower : Alloc {
             if (n.strideShift) {
               // A full consecutive set of loads needs exactly one LD4.
               // Otherwise load only the requested words, including the last packet.
-              bool group = n.strideShift == 2 && n.offset == 0 && j + 3 < loop.nodes.size();
-              for (int lane = 1; group && lane < 4; ++lane) {
-                const VN& other = loop.nodes[j + lane];
-                group = other.op == VN::LOAD && other.k == n.k && other.offset == lane;
-              }
-              if (group) {
+              if (loop.interleavedLoad4(j)) {
                 E(addi(17, b, off));
                 E(0x4c400800 | 17 << 5 | 28);  // ld4 {v28.4s-v31.4s}, [x17]
                 for (u32 lane = 0; lane < 4; ++lane) {
@@ -805,7 +800,7 @@ struct Lower : Alloc {
               } else {
                 for (u32 lane = 0; lane < 4; ++lane) {
                   u32 wordOff = off + (((lane << n.strideShift) + n.offset) << 2);
-                  E(0xb9400000 | (wordOff / 4) << 10 | b << 5 | 16);  // ldr w16
+                  E(ldrw(16, b, wordOff));
                   E(0x4e041c00 | lane << 19 | 16 << 5 | d);  // ins vD.s[lane], w16
                 }
               }

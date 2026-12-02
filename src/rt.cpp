@@ -12,6 +12,8 @@
 #include <unordered_set>
 #include <time.h>
 #if __wasm__
+#include "word_loop.h"
+#include <wasm_simd128.h>
 extern "C" __attribute__((import_module("host"), import_name("pow"))) double host_pow(double, double);
 #else
 #include <sys/mman.h>
@@ -1276,6 +1278,85 @@ static V rt_sum32(V address, int64_t start, int64_t limit, V initial) {
   }
   return (V(taken) << 32) | sum;
 }
+
+#if __wasm__
+// Run one decoded operation over several packets at a time. The compiler
+// leaves an incomplete packet and pending safepoints to the scalar loop.
+__attribute__((target("simd128")))
+static V rt_wordLoop(V address, int64_t start, int64_t limit) {
+  using namespace wordloop;
+  const auto& plan = *(const Plan*)(uintptr_t)address;
+  const auto* code = (const Node*)(&plan + 1);
+  constexpr int packetsPerBatch = 16, lanes = 4;
+  v128_t slots[maxSlots][packetsPerBatch];
+  int64_t current = start;
+  while (current >= 0 && limit - current >= lanes && !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED)) {
+    int packets = (int)std::min<int64_t>((limit - current) / lanes, packetsPerBatch);
+    for (uint64_t pc = 0; pc < plan.count; ++pc) {
+      const Node& n = code[pc];
+      v128_t* out = slots[n.dst];
+      const v128_t* a = slots[n.a];
+      const v128_t* b = slots[n.b];
+#define WORDMAP(opcode, expr) case opcode: for (int q = 0; q < packets; ++q) out[q] = expr; break
+      switch (n.op) {
+        case LOAD: {
+          int stride = 1 << n.b;
+          const u32* in = (const u32*)(uintptr_t)plan.bases[n.a] + current * stride + n.imm;
+          if (stride == 1) {
+            for (int q = 0; q < packets; ++q) out[q] = wasm_v128_load(in + q * lanes);
+          } else {
+            for (int q = 0; q < packets; ++q, in += lanes * stride)
+              out[q] = wasm_i32x4_make(in[0], in[stride], in[2 * stride], in[3 * stride]);
+          }
+          break;
+        }
+        case LOAD4: {
+          const u32* in = (const u32*)(uintptr_t)plan.bases[n.a] + current * 4;
+          v128_t* one = slots[n.b];
+          v128_t* two = slots[n.imm & 255];
+          v128_t* three = slots[n.imm >> 8];
+          for (int q = 0; q < packets; ++q, in += lanes * 4) {
+            v128_t p0 = wasm_v128_load(in), p1 = wasm_v128_load(in + 4);
+            v128_t p2 = wasm_v128_load(in + 8), p3 = wasm_v128_load(in + 12);
+            v128_t low02 = wasm_i32x4_shuffle(p0, p1, 0, 4, 2, 6);
+            v128_t high02 = wasm_i32x4_shuffle(p2, p3, 0, 4, 2, 6);
+            v128_t low13 = wasm_i32x4_shuffle(p0, p1, 1, 5, 3, 7);
+            v128_t high13 = wasm_i32x4_shuffle(p2, p3, 1, 5, 3, 7);
+            out[q] = wasm_i32x4_shuffle(low02, high02, 0, 1, 4, 5);
+            one[q] = wasm_i32x4_shuffle(low13, high13, 0, 1, 4, 5);
+            two[q] = wasm_i32x4_shuffle(low02, high02, 2, 3, 6, 7);
+            three[q] = wasm_i32x4_shuffle(low13, high13, 2, 3, 6, 7);
+          }
+          break;
+        }
+        case STORE: {
+          u32* dst = (u32*)(uintptr_t)plan.bases[n.a] + current;
+          for (int q = 0; q < packets; ++q) wasm_v128_store(dst + q * lanes, b[q]);
+          break;
+        }
+        WORDMAP(SPLAT, wasm_i32x4_splat(n.imm));
+        WORDMAP(ADD, wasm_i32x4_add(a[q], b[q]));
+        WORDMAP(SUB, wasm_i32x4_sub(a[q], b[q]));
+        WORDMAP(MUL, wasm_i32x4_mul(a[q], b[q]));
+        WORDMAP(AND, wasm_v128_and(a[q], b[q]));
+        WORDMAP(AND_NOT, wasm_v128_andnot(b[q], a[q]));
+        WORDMAP(OR, wasm_v128_or(a[q], b[q]));
+        WORDMAP(XOR, wasm_v128_xor(a[q], b[q]));
+        WORDMAP(SHL, wasm_i32x4_shl(a[q], n.imm));
+        WORDMAP(SHR_S, wasm_i32x4_shr(a[q], n.imm));
+        WORDMAP(SHR_U, wasm_u32x4_shr(a[q], n.imm));
+        WORDMAP(EQ, wasm_i32x4_eq(a[q], b[q]));
+        WORDMAP(NE, wasm_i32x4_ne(a[q], b[q]));
+        WORDMAP(SELECT, wasm_v128_bitselect(b[q], slots[n.imm][q], a[q]));
+      }
+#undef WORDMAP
+    }
+    current += lanes * packets;
+  }
+  return current;
+}
+#endif
+
 // FUT_DEOPT_STRESS=N[,seed]: 0 one time in N, at random, which fails the guard it precedes (Passes::stressGuards)
 static V rt_wide(int64_t v, int64_t sign) { return newWide((uint64_t)v, sign); }
 // H_WDIV: a u64's or i64's / or % on raw integers (how: 1 an i64's, 2 %), as bin64: x / 0 is x, x % 0 is 0, an i64's
@@ -2320,6 +2401,9 @@ void rtInit() {
   h[H_GPUVALUE] = (void*)rt_gpuValue;
   h[H_STACK_ONLY] = (void*)rt_stack_only;
   h[H_SUM32] = (void*)rt_sum32;
+#if __wasm__
+  h[H_WORDLOOP] = (void*)rt_wordLoop;
+#endif
   h[H_NEWINST] = (void*)rt_newinst;
   h[H_BUFVEC2] = (void*)rt_bufvec2, h[H_BUFVEC3] = (void*)rt_bufvec3, h[H_BUFVEC4] = (void*)rt_bufvec4;
   memcpy(vm->helpers, h, sizeof h);  // H_FFI and H_HOT: platformInit

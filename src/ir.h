@@ -254,6 +254,16 @@ struct VLoop {
       if (n.op == VNode::LOAD && n.strideShift) out[n.k] = 2 + n.strideShift;
     return out;
   }
+  bool interleavedLoad4(size_t j) const {
+    const VNode& first = nodes[j];
+    if (first.op != VNode::LOAD || first.strideShift != 2 || first.offset != 0 || j + 3 >= nodes.size())
+      return false;
+    for (int lane = 1; lane < 4; ++lane) {
+      const VNode& other = nodes[j + lane];
+      if (other.op != VNode::LOAD || other.k != first.k || other.offset != lane) return false;
+    }
+    return true;
+  }
   // The constants and invariants live across all batches. Other values
   // can give up their register after their last use in each packet.
   std::vector<int> registerSlots() const {

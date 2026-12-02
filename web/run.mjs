@@ -68,7 +68,7 @@ const fut = await createFut({
     interp: !!process.env.FUT_INTERP,  // FUT_INTERP=1: interpret the compiled code (as a static Cloudflare Worker would)
   }),
   wasm: readFileSync(wasmPath),
-  interpOpt: !!process.env.FUT_INTERP_OPT,  // use the scalar optimizer before interpreting hot functions
+  interpOpt: !!process.env.FUT_INTERP_OPT,  // optimize hot functions before interpreting them
   profile: timed ? { time: timed } : !!profile,
   opt: process.env.FUT_OPT !== "0",  // the optimizing tier (src/lower_wasm.h) before tier 2, unless FUT_OPT=0 (as natively)
   hotTest: !!process.env.FUT_HOT,
