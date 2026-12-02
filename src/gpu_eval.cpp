@@ -2225,7 +2225,7 @@ struct Lane {
   W* out = nullptr;                     // its result's words (as many as the result's, and 1 at least)
   bool ran = false;                     // it ran to a result: live, and didn't discard
 };
-void quad(const Unit& u, std::array<Lane, 4>& lanes) {
+static bool traceQuad(const Unit& u, FnRef<bool(const Run::Known&, Run::Trace*, bool)> run) {
   const Fn& fn = u.fns.back();
   struct Quad { Run::Known known; Run::Trace traces[4]; };  // (a thread's, kept: cleared, not freed)
   static TLS Quad* q;
@@ -2235,16 +2235,9 @@ void quad(const Unit& u, std::array<Lane, 4>& lanes) {
   known.clear();
   auto where = [&](int x) { return fn.file + ":" + std::to_string(u.nodes[x].line); };
   for (bool last = false;; ) {
-    for (int l = 0; l < 4; l++) {
-      traces[l].clear();
-      Run r{u};
-      r.gs = lanes[l].gs;
-      r.lane = l, r.trace = &traces[l], r.known = &known, r.quiet = !last, r.helper = !lanes[l].live;
-      memset(lanes[l].out, 0, 4 * std::max(1, r.words(fn.result)));
-      r.call((int)u.fns.size() - 1, lanes[l].in, lanes[l].out);
-      lanes[l].ran = last && !r.helper;
-    }
-    if (last) return;
+    for (int l = 0; l < 4; ++l) traces[l].clear();
+    if (!run(known, traces, last)) return false;
+    if (last) return true;
     size_t i = known.size(), most = 0;
     for (int l = 0; l < 4; l++) most = std::max(most, traces[l].nodes.size());
     for (int l = 1; l < 4; l++)  // the lanes agree on the derivatives they've called so far (those known exactly)
@@ -2277,10 +2270,34 @@ void quad(const Unit& u, std::array<Lane, 4>& lanes) {
     }
   }
 }
+void quad(const Unit& u, std::array<Lane, 4>& lanes) {
+  const Fn& fn = u.fns.back();
+  traceQuad(u, [&](const Run::Known& known, Run::Trace* traces, bool last) {
+    for (int l = 0; l < 4; ++l) {
+      Run r{u};
+      r.gs = lanes[l].gs;
+      r.lane = l, r.trace = &traces[l], r.known = &known, r.quiet = !last, r.helper = !lanes[l].live;
+      memset(lanes[l].out, 0, 4 * std::max(1, r.words(fn.result)));
+      r.call((int)u.fns.size() - 1, lanes[l].in, lanes[l].out);
+      lanes[l].ran = last && !r.helper;
+    }
+    return true;
+  });
+}
 bool derivatives(const Unit& u) {  // whether any of its fns takes a derivative (then its fragments run in quads)
   for (const Node& n : u.nodes)
     if (n.op == BUILTIN && (isDerivative(n.a) || implicitLod(n.a))) return true;
   return false;
+}
+struct CpuQuadTrace { const Run::Known& known; Run::Trace* traces; };
+static bool enterCpuQuad(const Unit& u, void* code, V* frame, bool trace) {
+  if (!trace) return vmEnter(code, frame) != ABSENT;
+  return traceQuad(u, [&](const Run::Known& known, Run::Trace* traces, bool) {
+    CpuQuadTrace context{known, traces};
+    frame[4] = (V)(uintptr_t)&context;
+    std::fill_n((V*)(uintptr_t)frame[3], 4, 0);
+    return vmEnter(code, frame) != ABSENT;
+  });
 }
 
 // gpuQuad(f, [args, args, args, args]): the gpu fn f run on a quad of 4 pixels (quad above), each given its arguments.
@@ -2305,7 +2322,7 @@ V n_gpuQuad(V f, V lanes) {
       if (!in) break;
     }
     V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result, 4, (V)(uintptr_t)discarded};
-    if (in && vmEnter(cpuCode, frame) != ABSENT) {
+    if (in && enterCpuQuad(u, cpuCode, frame, derivatives(u))) {
       List* results = make<List>();
       volatile V keep = box(results);
       const V* out = result;
@@ -2429,7 +2446,7 @@ struct CpuDrawBatch {
     inputs.resize(lanes * inputTypes.size()), outputs.resize(lanes * outputTypes.size());
   }
 
-  bool run(const W* in, int iw, int lanes, W* out, int ow, Gang::M& gone) {
+  bool run(const Unit& u, const W* in, int iw, int lanes, W* out, int ow, Gang::M& gone, bool trace = false) {
     if (!code || (WASM && vm->poll)) return false;
     V* dst = inputs.data();
     for (int lane = 0; lane < lanes; ++lane) {
@@ -2439,7 +2456,7 @@ struct CpuDrawBatch {
     }
     V discarded[64]{};
     V frame[8] = {(V)(uintptr_t)inputs.data(), (V)(uintptr_t)outputs.data(), (V)lanes, (V)(uintptr_t)discarded};
-    if (vmEnter(code, frame) == ABSENT) return false;
+    if (!enterCpuQuad(u, code, frame, trace)) return false;
     const V* src = outputs.data();
     for (int lane = 0; lane < lanes; ++lane) {
       if (discarded[lane]) {
@@ -2778,7 +2795,7 @@ V n_gpuDraw(V o) {
         else if (vertexOf >= 0) wordsOf(vu, as<List>(verts)->v()[i], vf.types[vertexOf], in + vat[vertexOf], [&] { return "vertices[" + std::to_string(i) + "]"; });
       }
       Gang::M none = 0;
-      if (!keep.vertexCpu.run(vins.data(), vw, n, vouts.data(), VW, none))
+      if (!keep.vertexCpu.run(vu, vins.data(), vw, n, vouts.data(), VW, none))
         gang(vu, vrun, vins.data(), vw, n, vouts.data(), VW, none);
       for (int l = 0; l < n; l++) {
         Vert& v = vx[first + l];
@@ -2887,7 +2904,7 @@ V n_gpuDraw(V o) {
         auto flush = [&] {
           if (!nb) return;
           Gang::M gone = 0;
-          if (!keep.fragmentCpu.run(fins.data(), fw, nb, fouts.data(), ow, gone))
+          if (!keep.fragmentCpu.run(fu, fins.data(), fw, nb, fouts.data(), ow, gone))
             gang(fu, frun, fins.data(), fw, nb, fouts.data(), ow, gone);
           for (int l = 0; l < nb; l++) if (!(gone >> l & 1)) write(pxs[l], pys[l], pzs[l], fouts.data() + (size_t)l * ow);
           nb = 0;
@@ -2904,7 +2921,10 @@ V n_gpuDraw(V o) {
                 ls[l].in = qins.data() + (size_t)l * fw, ls[l].out = qouts.data() + (size_t)l * ow;
                 lane(qx + (l & 1), qy + (l >> 1), ls[l], zs[l]);
               }
-              quad(fu, ls);
+              Gang::M gone = 0;
+              if (keep.fragmentCpu.run(fu, qins.data(), fw, 4, qouts.data(), ow, gone, true)) {
+                for (int l = 0; l < 4; ++l) ls[l].ran = ls[l].live && !(gone >> l & 1);
+              } else quad(fu, ls);
               for (int l = 0; l < 4; l++) if (ls[l].ran) write(qx + (l & 1), qy + (l >> 1), zs[l], ls[l].out);
               continue;
             }
@@ -3505,6 +3525,25 @@ void frames(Unit& u) {
 }
 }  // namespace gpu
 
+V rt_gpuDerivative(V* args, uint64_t mode) {
+  const auto* context = (const gpu::CpuQuadTrace*)(uintptr_t)args[0];
+  int inputs = mode >> 32 & 255, results = mode >> 40 & 255;
+  if (!context) {
+    std::fill_n(args, results, box(0.0));
+    return (V)(uintptr_t)args;
+  }
+  int lane = (int)args[1];
+  gpu::Run::Trace& trace = context->traces[lane];
+  size_t i = trace.nodes.size();
+  trace.nodes.push_back((int)(uint32_t)mode);
+  for (int k = 0; k < inputs; ++k) trace.w.push_back(gpu::B((float)num(args[2 + k])));
+  trace.at.push_back((int)trace.w.size());
+  if (i >= context->known.size()) return ABSENT;
+  const gpu::W* known = context->known.of(i, lane);
+  for (int k = 0; k < results; ++k) args[k] = gpu::cpuLeaf(gpu::F32, known[k]);
+  return (V)(uintptr_t)args;
+}
+
 V rt_gpuTexture(V* args, uint64_t mode) {
   gpu::Image image;
   int type = mode & (1 << 16) ? gpu::UTEXTURE : gpu::TEXTURE;
@@ -3534,7 +3573,10 @@ V rt_gpuTexture(V* args, uint64_t mode) {
     auto f = [&](int i) { return (float)num(args[i]); };
     float lod = -INFINITY;
     if (op == gpu::B_TSAMPLE_LEVEL) lod = f(4);
-    else if (op == gpu::B_TSAMPLE_GRAD) lod = gpu::Run::lod(image, f(4), f(5), f(6), f(7));
+    else if (op == gpu::B_TSAMPLE_GRAD || mode & gpu::QUAD_GRADIENT) {
+      lod = gpu::Run::lod(image, f(4), f(5), f(6), f(7));
+      if (op == gpu::B_TSAMPLE_BIAS) lod += f(8);
+    }
     else if (op == gpu::B_TSAMPLE_BIAS) lod += f(4);
     gpu::Run::sampled(image, sampler, f(2), f(3), lod, value);
   }

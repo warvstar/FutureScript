@@ -100,6 +100,7 @@ inline bool implicitLod(int b) { return b == B_TSAMPLE || b == B_TSAMPLE_BIAS; }
 inline bool isMath(int b) { return b >= B_SQRT && b <= B_FRACT; }
 inline constexpr int MATH_I32 = 256;
 inline constexpr int MATH_CONVERT = 1 << 24;
+inline constexpr int QUAD_GRADIENT = 1 << 17;
 
 struct Node {
   uint8_t op = 0;

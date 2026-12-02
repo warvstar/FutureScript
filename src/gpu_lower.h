@@ -31,8 +31,8 @@ struct CpuLowering {
   std::vector<Buffer> buffers;
   bool readsResources = false;
   int invocation = -1, subgroupLane = -1, clippedLength = -1;
-  int fragmentLane = -1, discardFlags = -1;
-  std::vector<int> discarded;
+  int fragmentLane = -1, discardFlags = -1, derivativeContext = -1;
+  std::vector<int> nextLane;
 
   bool live() const {
     return ir.blocks[ir.cur].live && !ir.blocks[ir.cur].ended;
@@ -281,29 +281,48 @@ struct CpuLowering {
     storeStorage(*resource, invocation, next);
     return exchanged < 0 ? Value{old} : Value{old, exchanged};
   }
-  Value readTexture(const Node& n) {
+  Value floatParts(int pointer, int count) {
+    Value values;
+    for (int i = 0; i < count; ++i) {
+      int part = ir.add({.op = ir::ELEM, .flags = 1, .a = pointer, .b = integer(i)});
+      values.push_back(typedArgument(part, F32));
+    }
+    return values;
+  }
+  Value derivative(int node, const Value& input, int count) {
+    if (invocation >= 0) return unsupportedValue();
+    if (derivativeContext < 0) return Value(count, number(0));
+    std::vector<int> args{derivativeContext, fragmentLane};
+    args.insert(args.end(), input.begin(), input.end());
+    uint64_t mode = (uint32_t)node | (uint64_t(input.size()) << 32) | (uint64_t(count) << 40);
+    int result = ir.add({.op = ir::COLLECT, .sub = H_GPUDERIV, .k = (int64_t)mode, .args = std::move(args)});
+    nextLane.push_back(ir.branch({.sub = ir::C_NEBITS, .a = result, .k = (int64_t)ABSENT}));
+    return floatParts(result, count);
+  }
+  Value readTexture(const Node& n, int node) {
     const Buffer* resource = storage(unit.nodes[unit.kid(n, 0)]);
     if (!resource || (resource->binding.element != TEXTURE && resource->binding.element != UTEXTURE)) return unsupportedValue();
     std::vector<int> args{resource->base};
+    int mode = n.a | (n.b << 8) | ((resource->binding.element == UTEXTURE) << 16);
     if (n.a == B_TSAMPLE_LEVEL || n.a == B_TSAMPLE_GRAD || implicitLod(n.a)) {
       const Buffer* sampler = storage(unit.nodes[unit.kid(n, 1)]);
-      if (!sampler || sampler->binding.element != SAMPLER || (implicitLod(n.a) && unit.fns.back().stage)) return unsupportedValue();
+      if (!sampler || sampler->binding.element != SAMPLER) return unsupportedValue();
       args.push_back(sampler->base);
-      for (int i = 2; i < n.nk; ++i) {
+      Value uv = expression(unit.kid(n, 2));
+      args.insert(args.end(), uv.begin(), uv.end());
+      if (implicitLod(n.a) && derivativeContext >= 0) {
+        Value slopes = derivative(node, uv, 4);
+        args.insert(args.end(), slopes.begin(), slopes.end());
+        mode |= QUAD_GRADIENT;
+      }
+      for (int i = 3; i < n.nk; ++i) {
         Value parts = expression(unit.kid(n, i));
         args.insert(args.end(), parts.begin(), parts.end());
       }
     } else for (int i = 1; i < n.nk; ++i) args.push_back(scalarExpression(unit.kid(n, i)));
-    int mode = n.a | (n.b << 8) | ((resource->binding.element == UTEXTURE) << 16);
     int result = ir.add({.op = ir::COLLECT, .sub = H_GPUTEX, .k = mode, .args = std::move(args)});
     require(ir.branch({.sub = ir::C_NEBITS, .a = result, .k = (int64_t)ABSENT}));
-    if (n.ty != V4) return {result};
-    Value value;
-    for (int i = 0; i < 4; ++i) {
-      int part = ir.add({.op = ir::ELEM, .flags = 1, .a = result, .b = integer(i)});
-      value.push_back(typedArgument(part, F32));
-    }
-    return value;
+    return n.ty == V4 ? floatParts(result, 4) : Value{result};
   }
   int scalarExpression(int index) { return expression(index).front(); }
   void require(int bad) {
@@ -553,7 +572,8 @@ struct CpuLowering {
         if (n.a == B_LENGTH)
           if (const Buffer* resource = storage(unit.nodes[unit.kid(n, 0)])) return {resource->length};
         if (n.a == B_ATOMIC) return atomic(n);
-        if (isTextureOp(n.a)) return readTexture(n);
+        if (isDerivative(n.a)) return derivative(index, child(0), count);
+        if (isTextureOp(n.a)) return readTexture(n, index);
         if (invocation >= 0) {
           // Every invocation's checked storage range is independent.
           if (n.a == B_BARRIER) return {};
@@ -660,7 +680,8 @@ struct CpuLowering {
       case DISCARD: {
         if (discardFlags < 0) { unsupported(); return; }
         ir.add({.op = ir::SETELEM, .flags = 1, .a = discardFlags, .b = fragmentLane, .args = {integer(1)}});
-        discarded.push_back(ir.jumpFwd());
+        // In a quad, discarded pixels continue as helpers for neighboring derivatives.
+        nextLane.push_back(ir.branch({.sub = ir::C_NONZERO, .a = derivativeContext}));
         return;
       }
       case IF: {
@@ -760,7 +781,7 @@ struct CpuLowering {
     int laneSlot = root.stage ? allocate(1) : -1, stop = -1, head = -1, lane = -1;
     if (root.stage) {
       int lanes = ir.param(2);
-      if (root.stage == GPU_FRAGMENT) discardFlags = ir.param(3);
+      if (root.stage == GPU_FRAGMENT) discardFlags = ir.param(3), derivativeContext = ir.param(4);
       ir.write(laneSlot, integer(0));
       head = ir.label(std::array<int, 0>{}, false);
       lane = ir.read(laneSlot);
@@ -798,7 +819,7 @@ struct CpuLowering {
         args.push_back({ir.konst(NIL)});
       } else args.push_back(take(t));
     }
-    ir.npar = root.stage ? (discardFlags >= 0 ? 4 : 3) : expanded ? 2 : at;
+    ir.npar = root.stage ? (discardFlags >= 0 ? 5 : 3) : expanded ? 2 : at;
     Value result = call((int)unit.fns.size() - 1, args);
     if (!supported) return false;
     int ret = ir.konst(NIL);
@@ -811,7 +832,7 @@ struct CpuLowering {
       if (isWide(root.result)) ret = helper(H_WIDE, {ret, integer(root.result == I64)});
     }
     if (root.stage) {
-      if (!discarded.empty()) ir.label(discarded);
+      if (!nextLane.empty()) ir.label(nextLane);
       ir.write(laneSlot, bits(O_ADD, lane, integer(1)));
       ir.jumpTo(head);
       ir.seal(head);
