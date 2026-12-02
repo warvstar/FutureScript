@@ -299,6 +299,7 @@ inline constexpr uint64_t CPU_VALUE_FIELD = 1ull << 35;
 inline constexpr int CPU_VALUE_SITE_SHIFT = 36;
 inline constexpr int CPU_CONFIG_LEAVES = 3;
 inline constexpr int CPU_DISPATCH_LANES = 64;
+inline int cpuDispatchLocalWords(const Fn& fn) { return fn.frame.back() - fn.argWords; }
 const char* tyName(const Unit& u, int t);
 int byteSize(const Unit& u, int t);  // its size in a buffer, as WGSL lays it out (gpu_eval.cpp)
 uint64_t cpuScalarConstant(const Unit& u, int node);  // the evaluator's literal and abstract-float rules

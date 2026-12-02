@@ -3630,8 +3630,9 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
     // Check the full dispatch before committing any subset of it. On a short
     // buffer the evaluator reports the precise error and keeps its partial writes.
     if (vmEnter(orderedCode, frame) == ABSENT) return false;
-    std::array<V, CPU_DISPATCH_LANES> staged;
-    frame[4] = (V)(uintptr_t)staged.data();
+    // One column for staged scalar stores, then one per local frame word.
+    std::vector<V> scratch((1 + cpuDispatchLocalWords(fn)) * CPU_DISPATCH_LANES);
+    frame[4] = (V)(uintptr_t)scratch.data();
     for (uint64_t first = 0; first < count; first += lanes) {
       frame[1] = std::min<uint64_t>(count, first + lanes);
       frame[2] = first;

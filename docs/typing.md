@@ -573,9 +573,10 @@ Step 5, compiled GPU calls and dispatch
   range of whole workgroups. Views with the same base and stride can share a range when each invocation uses
   only its own element. Independent ranges support subgroup IDs, election and uniform broadcast.
   A single-store kernel can run over overlapping buffer views by snapshotting each batch's inputs before it writes.
-  Straight-line scalar stores through shifted views can also compile. Their code evaluates each store's right-hand
-  side for the whole batch before committing that store. A short buffer falls back to the evaluator before the
-  compiled path writes anything, preserving the original bounds error and any partial writes.
+  Scalar stores through shifted views can also compile. Their code evaluates each store's right-hand side for
+  the active lanes before committing it. Local values persist across phases, and divergent branches run in
+  source order. A short buffer falls back to the evaluator before the compiled path writes anything,
+  preserving the original bounds error and any partial writes.
   The previous dispatch bytecode in `gpu_vec.h` has been removed.
   Packing, subgroup operations and meeting state are shared by the compiler and evaluator.
   Cross-lane subgroup operations and barriers in these kernels use workgroup replay, which retains earlier

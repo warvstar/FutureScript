@@ -39,6 +39,7 @@ struct CpuLowering {
   int meetingContext = -1, workgroupLane = -1;
   int resourceUnit = -1;
   int fragmentLane = -1, discardFlags = -1, derivativeContext = -1;
+  int orderedScratch = -1, orderedLane = -1;
   std::vector<int> nextLane;
 
   bool live() const {
@@ -85,6 +86,33 @@ struct CpuLowering {
   int slot(int id) const {
     const auto& frame = frames.back();
     return frame.base + frame.fn->frame[id];
+  }
+  int orderedLocalColumn(int id) const {
+    const Fn& fn = *frames.back().fn;
+    return 1 + fn.frame[id] - fn.argWords;
+  }
+  int orderedIndex(int column) { return bits(O_ADD, orderedLane, integer(column * CPU_DISPATCH_LANES)); }
+  void saveOrdered(int column, int value) {
+    ir.add({.op = ir::SETELEM, .flags = 1, .a = orderedScratch, .b = orderedIndex(column), .args = {value}});
+  }
+  int loadOrdered(int column, int type) {
+    int value = ir.add({.op = ir::ELEM, .flags = 1, .a = orderedScratch, .b = orderedIndex(column)});
+    return typedArgument(value, type);
+  }
+  Value readOrderedLocal(int id, int type) {
+    int column = orderedLocalColumn(id);
+    Value out;
+    if (!cpuLeaves(unit, type, [&](int leaf) { out.push_back(loadOrdered(column++, leaf)); return true; }))
+      return unsupportedValue();
+    return out;
+  }
+  void writeOrderedLocal(int id, const Value& value) {
+    if (!supported) return;
+    const Fn& fn = *frames.back().fn;
+    if (id < (int)fn.types.size()) { unsupported(); return; }
+    int column = orderedLocalColumn(id);
+    if (!cpuLeaves(unit, fn.slots[id].ty, [](int) { return true; })) { unsupported(); return; }
+    for (int v : value) saveOrdered(column++, v);
   }
   Value read(int base, int n) {
     Value value;
@@ -699,7 +727,9 @@ struct CpuLowering {
       return {isInt(n.ty) || isWide(n.ty) ? integer((int64_t)constant) : ir.konst(constant)};
     }
     switch (n.op) {
-      case LOCAL: return read(slot(n.a), count);
+      case LOCAL:
+        if (orderedLane >= 0 && n.a >= (int)frames.back().fn->types.size()) return readOrderedLocal(n.a, n.ty);
+        return read(slot(n.a), count);
       case CONV: return {convert(one(0), type(0), n.ty)};
       case NEG: {
         Value a = child(0);
@@ -1160,6 +1190,64 @@ struct CpuLowering {
     return true;
   }
 
+  // Each phase visits the active lanes of a batch in order. Its scratch columns
+  // keep local values across phases and stage a storage assignment's RHS.
+  template <class Lanes>
+  void orderedStatement(int index, int active, Lanes& lanes) {
+    if (!supported || --remaining < 0) { unsupported(); return; }
+    const Node& n = unit.nodes[index];
+    auto child = [&](int i) { return unit.kid(n, i); };
+    switch (n.op) {
+      case BLOCK:
+        for (int i = 0; i < n.nk && supported; ++i) orderedStatement(child(i), active, lanes);
+        return;
+      case VAR:
+        lanes(active, [&] { writeOrderedLocal(n.a, expression(child(0))); });
+        return;
+      case IF: {
+        int rest = active;
+        for (int i = 0; i < n.nk - n.b && supported; i += 2) {
+          int selected = allocate(1);
+          ir.write(selected, integer(0));
+          lanes(rest, [&] {
+            int cond = scalarExpression(child(i)), before = ir.read(selected);
+            ir.write(selected, choose(test(cond), [&] {
+              return bits(O_BOR, before, bits(O_SHL, integer(1), orderedLane));
+            }, [&] { return before; }));
+          });
+          int yes = ir.read(selected);
+          orderedStatement(child(i + 1), yes, lanes);
+          rest = bits(O_BAND, rest, bits(O_BXOR, yes, integer(-1)));
+        }
+        if (n.b) orderedStatement(child(n.nk - 1), rest, lanes);
+        return;
+      }
+      case ASSIGN: {
+        int target = child(0), rhs = child(1);
+        const Node& dst = unit.nodes[target];
+        if (dst.op == LOCAL) {
+          lanes(active, [&] { writeOrderedLocal(dst.a, expression(rhs)); });
+          return;
+        }
+        Buffer* buffer = dst.op == INDEX ? storage(unit.nodes[unit.kid(dst, 0)]) : nullptr;
+        if (!buffer || buffer->binding.uniform || buffer->binding.layout.leaves.size() != 1) { unsupported(); return; }
+        bool raw = dst.ty == F32 && canReadFloatBits(rhs);
+        if (!raw && !isInt(dst.ty) && !isWide(dst.ty)) { unsupported(); return; }
+        lanes(active, [&] {
+          int value = raw ? readFloatBits(rhs) : scalarExpression(rhs);
+          if (supported) saveOrdered(0, value);
+        });
+        if (!supported) return;
+        lanes(active, [&] {
+          int at = storageIndex(*buffer, target, true);
+          if (supported) writeStorage(*buffer, at, target, {loadOrdered(0, raw ? U32 : dst.ty)}, raw);
+        });
+        return;
+      }
+      default: unsupported(); return;
+    }
+  }
+
   bool buildDispatch(CpuDispatchMode mode = CpuDispatchMode::Range) {
     bool serial = mode == CpuDispatchMode::Serial, ordered = mode == CpuDispatchMode::Ordered;
     const Fn& root = unit.fns.back();
@@ -1171,16 +1259,18 @@ struct CpuLowering {
     coordinated = cpuCoordinated(unit, serial);
     const Node& body = unit.nodes[root.body];
     if (ordered) {
-      if (coordinated || body.nk < 2 || unit.fns.size() != 1) return false;
-      for (int i = 0; i < body.nk; ++i)
-        if (unit.nodes[unit.kid(body, i)].op != ASSIGN) return false;
-      for (const Node& n : unit.nodes)
+      if (coordinated || unit.fns.size() != 1 || cpuDispatchLocalWords(root) > MAX_CPU_LEAVES) return false;
+      int assignments = 0;
+      for (const Node& n : unit.nodes) {
         if (isSync(n) || (n.op == BUILTIN && n.a == B_ATOMIC)) return false;
+        assignments += n.op == ASSIGN;
+      }
+      if (assignments < 2) return false;
     }
     ir.line = root.line;
     int resources = ir.param(0), count = ir.param(1), first = ir.param(2), subgroup = ir.param(3);
     if (serial || coordinated) meetingContext = ir.param(4);
-    int staged = ordered ? ir.param(4) : -1;
+    if (ordered) orderedScratch = ir.param(4);
     int config = ir.param(5), nextArg = CPU_CONFIG_LEAVES;
     auto configAt = [&](int offset) { return ir.add({.op = ir::ELEM, .flags = 1, .a = config, .b = integer(offset)}); };
     int gridX = serial ? configAt(0) : -1, gridY = serial ? configAt(1) : -1;
@@ -1216,7 +1306,7 @@ struct CpuLowering {
       buffers.push_back({binding, value, length, std::move(uniform), false, 0, boxed});
     }
     // A leading bounds guard can exclude a padded workgroup tail.
-    if (!serial && body.nk == 1) {
+    if (!serial && !ordered && body.nk == 1) {
       const Node& stmt = unit.nodes[unit.kid(body, 0)];
       if (stmt.op == IF && stmt.nk == 2) {
         const Node& cond = unit.nodes[unit.kid(stmt, 0)];
@@ -1284,38 +1374,26 @@ struct CpuLowering {
     };
     if (!ordered) range([&](const auto& args) { call((int)unit.fns.size() - 1, args); });
     else {
-      auto lanes = [&](auto run) {
+      int all = integer(-1);
+      auto lanes = [&](int active, auto run) {
         range([&](const std::vector<Value>& args) {
+          orderedLane = bits(O_SUB, invocation, first);
+          int idle = -1;
+          if (active != all) {
+            int bit = bits(O_SHL, integer(1), orderedLane);
+            idle = ir.branch({.sub = ir::C_NONZERO, .a = bits(O_BAND, active, bit)});
+          }
           frames.push_back({&root, allocate(root.frame.back()), 0, {}});
           for (size_t i = 0; i < args.size(); ++i) write(slot((int)i), args[i]);
-          run(bits(O_SUB, invocation, first));
+          run();
           frames.pop_back();
+          orderedLane = -1;
+          if (idle >= 0) ir.label(std::array<int, 1>{idle});
         });
       };
-      for (int i = 0; i < body.nk && supported; ++i) {
-        const Node& stmt = unit.nodes[unit.kid(body, i)];
-        int target = unit.kid(stmt, 0), rhs = unit.kid(stmt, 1);
-        const Node& dst = unit.nodes[target];
-        if (dst.op != INDEX) return false;
-        Buffer* buffer = storage(unit.nodes[unit.kid(dst, 0)]);
-        if (!buffer || buffer->binding.uniform || buffer->binding.layout.leaves.size() != 1) return false;
-        bool raw = dst.ty == F32 && canReadFloatBits(rhs);
-        if (!raw && !isInt(dst.ty) && !isWide(dst.ty)) return false;
-        // Reads in a batch see the buffer before any lane commits this assignment.
-        lanes([&](int lane) {
-          int value = raw ? readFloatBits(rhs) : scalarExpression(rhs);
-          if (supported) ir.add({.op = ir::SETELEM, .flags = 1, .a = staged, .b = lane, .args = {value}});
-        });
-        if (!supported) return false;
-        lanes([&](int lane) {
-          int index = storageIndex(*buffer, target, true);
-          if (!supported) return;
-          int value = ir.add({.op = ir::ELEM, .flags = 1, .a = staged, .b = lane});
-          writeStorage(*buffer, index, target, {value}, raw);
-        });
-      }
+      orderedStatement(root.body, all, lanes);
     }
-    if (!supported) return false;
+    if (!supported || firstHead < 0) return false;
     ir.add({.op = ir::RET, .a = ir.konst(NIL)});
     ir.cur = preflight;
     ir.line = root.line;
