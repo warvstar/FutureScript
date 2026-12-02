@@ -1446,7 +1446,7 @@ struct CpuLowering {
     }
   }
 
-  bool buildDispatch(CpuDispatchMode mode = CpuDispatchMode::Range) {
+  bool buildDispatch(CpuDispatchMode mode = CpuDispatchMode::Range, bool hasRange = false) {
     bool serial = mode == CpuDispatchMode::Serial, ordered = mode == CpuDispatchMode::Ordered;
     const Fn& root = unit.fns.back();
     std::vector<CpuDispatchBinding> bindings;
@@ -1457,8 +1457,11 @@ struct CpuLowering {
     coordinated = cpuCoordinated(unit, serial);
     const Node& body = unit.nodes[root.body];
     if (ordered) {
-      if (coordinated || std::count_if(bindings.begin(), bindings.end(),
-                     [](const auto& binding) { return !binding.uniform; }) < 2) return false;
+      if (coordinated || (hasRange && std::count_if(bindings.begin(), bindings.end(),
+                     [](const auto& binding) { return !binding.uniform; }) < 2)) return false;
+      if (std::none_of(bindings.begin(), bindings.end(), [&](const auto& binding) {
+            return unit.groups[binding.group].bindings[binding.field].written;
+          })) return false;
       orderedStoreLeaves = cpuOrderedStoreLeaves(unit);
       if (cpuOrderedScratchColumns(unit, orderedStoreLeaves) > (size_t)orderedStoreLeaves + MAX_CPU_LEAVES) return false;
       for (size_t i = 0; i + 1 < unit.fns.size(); ++i)
@@ -1475,7 +1478,7 @@ struct CpuLowering {
         }
         assignments += n.op == ASSIGN || n.op == FOR || n.op == WHILE;
       }
-      if (assignments < (orderedTexture ? 1 : 2)) return false;
+      if (hasRange && assignments < (orderedTexture ? 1 : 2)) return false;
     }
     ir.line = root.line;
     int resources = ir.param(0), count = ir.param(1), first = ir.param(2), subgroup = ir.param(3);

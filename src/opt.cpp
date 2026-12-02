@@ -71,7 +71,7 @@ void compileGpuCpu(GpuInfo& info) {
     if (serial.buildDispatch(gpu::CpuDispatchMode::Serial)) info.serialDispatchCode = install(serial.ir, info.name + " (serial dispatch)");
     if (jitRoom()) {
       gpu::CpuLowering ordered{*info.unit};
-      if (ordered.buildDispatch(gpu::CpuDispatchMode::Ordered))
+      if (ordered.buildDispatch(gpu::CpuDispatchMode::Ordered, info.dispatchCode != nullptr))
         info.orderedDispatchCode = install(ordered.ir, info.name + " (ordered dispatch)");
     }
   }

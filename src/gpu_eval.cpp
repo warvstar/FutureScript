@@ -3527,7 +3527,9 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
   std::vector<size_t> snapshots;
   std::vector<std::pair<uint64_t, uint64_t>> imageReads;
   std::optional<bool> ownElements;
-  bool ordered = false;
+  // Data-dependent indices can alias other lanes of the same binding even
+  // when none of the supplied views overlap.
+  bool ordered = !code && orderedCode && threads == 1;
   auto addImage = [&](V value, int type) {
     Image image;
     if (!Run::readImage(value, type, image, [] { return std::string{}; }, false)) return false;
@@ -3655,7 +3657,7 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
         return true;
       }
     }
-    if (verbose) fprintf(stderr, "[fut] gpu CPU: ran ordered batches over overlapping storage\n");
+    if (verbose) fprintf(stderr, "[fut] gpu CPU: ran ordered GPU batches\n");
     return true;
   }
   if (!code) return false;

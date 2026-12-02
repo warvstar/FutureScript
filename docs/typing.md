@@ -573,7 +573,8 @@ Step 5, compiled GPU calls and dispatch
   range of whole workgroups. Views with the same base and stride can share a range when each invocation uses
   only its own element. Independent ranges support subgroup IDs, election and uniform broadcast.
   A single-store kernel can run over overlapping buffer views by snapshotting each batch's inputs before it writes.
-  Packed scalar, vector and record stores through overlapping views can also compile. Their code evaluates each
+  Packed scalar, vector and record stores through overlapping views can also compile, including when lanes
+  overlap within a single view. Their code evaluates each
   store's right-hand side for the active lanes before committing it. Local values and match selectors persist across phases, divergent branches run in
   source order, and loops track which lanes continue, break or return. Dynamic gathers and scatters can index
   outside the invocation range. On a gather failure the current store writes nothing. On a scatter failure

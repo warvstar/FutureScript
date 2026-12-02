@@ -177,6 +177,14 @@ words = u32s([1, 2, 3, 4, 5, 6, 7, 8])
 gpuDispatch(distantScatter, {workgroups: 1, groups: {Words: {a: words, b: words.as(u32s, 16, 4)}}, lanes: 4})
 print(words)  // expect: u32s[1, 2, 3, 4, 30, 32, 34, 36]
 
+type InPlace = {data: storage<list<u32>>}
+gpu compute(4) fn reverseGroup(id: ComputeIn, io: InPlace) {
+  io.data[id.x] = io.data[3 - id.x]
+}
+words = u32s([1, 2, 3, 4])
+gpuDispatch(reverseGroup, {workgroups: 1, groups: {InPlace: {data: words}}, lanes: 4})
+print(words)  // expect: u32s[4, 3, 2, 1]
+
 gpu compute(4) fn gatherFault(id: ComputeIn, io: Words) {
   io.a[id.x] = io.a[id.x] + 10
   io.b[id.x] = io.a[id.x == 2 ? 9 : id.x] + io.b[id.x == 0 ? 8 : id.x]
