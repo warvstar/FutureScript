@@ -577,6 +577,8 @@ Step 5, compiled GPU calls and dispatch
   the active lanes before committing it. Local values persist across phases, divergent branches run in
   source order, and loops track which lanes continue, break or return. A short buffer falls back to the
   evaluator before the compiled path writes anything, preserving the original bounds error and partial writes.
+  A direct integer texture load can participate when its image shares backing bytes with a storage buffer.
+  Texture bounds errors occur while reading the batch, before that assignment commits its writes.
   The previous dispatch bytecode in `gpu_vec.h` has been removed.
   Packing, subgroup operations and meeting state are shared by the compiler and evaluator.
   Cross-lane subgroup operations and barriers in these kernels use workgroup replay, which retains earlier
@@ -590,7 +592,7 @@ Step 5, compiled GPU calls and dispatch
   the evaluator's rounding and NaN payload in compiled bitcasts and ordered stores.
 - Draws that combine storage writes with floating-point attachments, more general overlapping writes, other storage layouts,
   dispatch bitcasts after arbitrary floating-point expressions and functions beyond the compiler's size limit still use the existing evaluators.
-  This includes texture levels backed by the same bytes a dispatch writes.
+  More complex texture reads from levels backed by a writable buffer still use the evaluator.
   Removing `Run` and `Gang` still requires preserving lane order for general overlapping effects and retaining
   raw f32 bits through arithmetic and floating-point render results. Per-node GPU profiling also uses the evaluator
   to count source operations and occupied lanes.

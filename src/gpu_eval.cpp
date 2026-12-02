@@ -3499,7 +3499,7 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
   if (vm->txn || workgroups > UINT32_MAX / size) return false;
   uint64_t count = workgroups * size;
   std::vector<CpuDispatchBinding> bindings;
-  if (!cpuDispatchBindings(u, bindings, serial)) return false;
+  if (!cpuDispatchBindings(u, bindings, serial || orderedCode)) return false;
   CpuDispatchResources resources;
   resources.config[0] = grid[0], resources.config[1] = grid[1], resources.config[2] = (V)(uintptr_t)&u;
   const Fn& fn = u.fns.back();
@@ -3620,7 +3620,10 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
   for (const Extent& extent : extents)
     if (extent.writes)
       for (auto [start, end] : imageReads)
-        if (extent.start < end && start < extent.end) return false;
+        if (extent.start < end && start < extent.end) {
+          if (!orderedCode || threads != 1) return false;
+          ordered = true;
+        }
   bool coordinates = cpuCoordinated(u, serial);
   if (serial) threads = 1;
   V table = (V)(uintptr_t)values.data();
@@ -3631,7 +3634,7 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
     // buffer the evaluator reports the precise error and keeps its partial writes.
     if (vmEnter(orderedCode, frame) == ABSENT) return false;
     // Stage the current store, followed by locals and saved loop bounds.
-    std::vector<V> scratch(cpuOrderedScratchColumns(u) * CPU_DISPATCH_LANES);
+    Tmp scratch(2 * cpuOrderedScratchColumns(u) * CPU_DISPATCH_LANES);
     frame[4] = (V)(uintptr_t)scratch.data();
     for (uint64_t first = 0; first < count; first += lanes) {
       frame[1] = std::min<uint64_t>(count, first + lanes);

@@ -241,7 +241,7 @@ struct CpuDispatchBinding {
   CpuPackedLayout layout;
   uint32_t workgroupElements = 0;
 };
-inline bool cpuDispatchBindings(const Unit& u, std::vector<CpuDispatchBinding>& out, bool serial) {
+inline bool cpuDispatchBindings(const Unit& u, std::vector<CpuDispatchBinding>& out, bool allowTextures) {
   const Fn& fn = u.fns.back();
   if (fn.result != VOID) return false;
   int uniformLeaves = 0, parameterLeaves = 0;
@@ -259,7 +259,7 @@ inline bool cpuDispatchBindings(const Unit& u, std::vector<CpuDispatchBinding>& 
       if (!b.used) continue;
       bool uniform = b.space == UNIFORM;
       bool array = isArray(b.ty), shared = b.space == WORKGROUP;
-      bool texture = serial && cpuTextureBinding(b);
+      bool texture = allowTextures && cpuTextureBinding(b);
       if ((!uniform && !shared && !texture && b.space != STORAGE) || out.size() == MAX_CPU_LEAVES) return false;
       int elem = array && !uniform ? u.arrays[b.ty - ARRAY].elem : b.ty;
       CpuPackedLayout layout;

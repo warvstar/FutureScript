@@ -534,12 +534,13 @@ struct CpuLowering {
     const Buffer* resource = storage(source.op == INDEX ? unit.nodes[unit.kid(source, 0)] : source);
     if (!resource) return unsupportedValue();
     int image = resource->base, slot = -1;
+    bool strict = serialDispatch || orderedScratch >= 0;
     uint64_t mode = n.a | (n.b << 8) | ((source.ty == UTEXTURE) << 16);
     if (source.op == INDEX) {
       if (resource->binding.element != TEXTURES) return unsupportedValue();
       slot = scalarExpression(unit.kid(source, 1));
       image = ir.add({.op = ir::COLLECT, .sub = H_GPUTEX, .k = TEXTURE_LOOKUP, .args = {image, slot}});
-      if (!serialDispatch) require(ir.branch({.sub = ir::C_NEBITS, .a = image, .k = (int64_t)ABSENT}));
+      if (!strict) require(ir.branch({.sub = ir::C_NEBITS, .a = image, .k = (int64_t)ABSENT}));
       mode |= TEXTURE_TABLE_SLOT;
     } else if (resource->binding.element != TEXTURE && resource->binding.element != UTEXTURE) return unsupportedValue();
     std::vector<int> args{image};
@@ -559,7 +560,7 @@ struct CpuLowering {
         args.insert(args.end(), parts.begin(), parts.end());
       }
     } else for (int i = 1; i < n.nk; ++i) args.push_back(scalarExpression(unit.kid(n, i)));
-    if (serialDispatch) {
+    if (strict) {
       args.resize(TEXTURE_INDEX_SLOT + 1, integer(0));
       args[TEXTURE_CONTEXT_SLOT] = resourceUnit;
       args[TEXTURE_FN_SLOT] = integer(frames.back().fn - unit.fns.data());
@@ -567,7 +568,7 @@ struct CpuLowering {
       mode |= ((uint64_t)node + 1) << 32;
     }
     int result = ir.add({.op = ir::COLLECT, .sub = H_GPUTEX, .k = (int64_t)mode, .args = std::move(args)});
-    if (!serialDispatch) require(ir.branch({.sub = ir::C_NEBITS, .a = result, .k = (int64_t)ABSENT}));
+    if (!strict) require(ir.branch({.sub = ir::C_NEBITS, .a = result, .k = (int64_t)ABSENT}));
     return n.ty == V4 ? floatParts(result, 4) : Value{result};
   }
   int scalarExpression(int index) { return expression(index).front(); }
@@ -1324,19 +1325,26 @@ struct CpuLowering {
     const Fn& root = unit.fns.back();
     std::vector<CpuDispatchBinding> bindings;
     if (root.stage != GPU_COMPUTE || (!serial && (root.size[1] != 1 || root.size[2] != 1)) ||
-        !cpuDispatchBindings(unit, bindings, serial)) return false;
+        !cpuDispatchBindings(unit, bindings, serial || ordered)) return false;
     serialDispatch = serial;
     dispatching = true;
     coordinated = cpuCoordinated(unit, serial);
     const Node& body = unit.nodes[root.body];
+    bool orderedTexture = false;
     if (ordered) {
       if (coordinated || unit.fns.size() != 1 || cpuOrderedScratchColumns(unit) > 1 + MAX_CPU_LEAVES) return false;
       int assignments = 0;
       for (const Node& n : unit.nodes) {
         if (isSync(n) || (n.op == BUILTIN && n.a == B_ATOMIC)) return false;
+        if (n.op == BUILTIN && isTextureOp(n.a)) {
+          // One direct integer texture load preserves which source error is reported
+          // first, even when the phase visits multiple lanes.
+          if (orderedTexture || n.a != B_TLOAD || n.ty != U32 || unit.nodes[unit.kid(n, 0)].op != FIELD) return false;
+          orderedTexture = true;
+        }
         assignments += n.op == ASSIGN || n.op == FOR || n.op == WHILE;
       }
-      if (assignments < 2) return false;
+      if (assignments < (orderedTexture ? 1 : 2)) return false;
     }
     ir.line = root.line;
     int resources = ir.param(0), count = ir.param(1), first = ir.param(2), subgroup = ir.param(3);
@@ -1345,7 +1353,7 @@ struct CpuLowering {
     int config = ir.param(5), nextArg = CPU_CONFIG_LEAVES;
     auto configAt = [&](int offset) { return ir.add({.op = ir::ELEM, .flags = 1, .a = config, .b = integer(offset)}); };
     int gridX = serial ? configAt(0) : -1, gridY = serial ? configAt(1) : -1;
-    if (serial) resourceUnit = configAt(2);
+    if (serial || orderedTexture) resourceUnit = configAt(2);
     std::vector<Value> parameters(root.types.size());
     for (int i = 0; i < (int)root.types.size(); ++i) {
       if (i != root.immediate && !root.consts[i]) continue;
@@ -1488,7 +1496,7 @@ struct CpuLowering {
     ir.seal(entry);
     ir.label(reject);
     ir.add({.op = ir::RET, .a = ir.konst(ABSENT)});
-    ir.npar = serial || nextArg > CPU_CONFIG_LEAVES ? 6 : ordered || coordinated ? 5 : 4;
+    ir.npar = serial || orderedTexture || nextArg > CPU_CONFIG_LEAVES ? 6 : ordered || coordinated ? 5 : 4;
     return true;
   }
 };

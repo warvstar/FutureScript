@@ -78,3 +78,22 @@ var different = 0
 for i in 0..floats.len() { if floats[i] != reference[i] { different += 1 } }
 print(different)  // expect: 0
 print([floats[2], floats[3], floats[4]])  // expect: [0, 1073741824, 1073741824]
+
+type Image = {source: texture2d<u32>}
+type Pixels = {dest: storage<list<u32>>}
+gpu compute(4) fn shade(id: ComputeIn, image: Image, pixels: Pixels) {
+  pixels.dest[id.x] = image.source.load(id.x, 0, 0) + 10
+}
+fn shadeWords(bits, width) {
+  var image = {source: {width: width, height: 1, format: "r32uint", levels: [bits.as(u8s, 0, width * 4)]}}
+  var pixels = {dest: bits.as(u32s, 4, 8)}
+  gpuDispatch(shade, {workgroups: 2, groups: {Image: image, Pixels: pixels}, lanes: 4})
+}
+words = u32s([1, 2, 3, 4, 5, 6, 7, 8, 9])
+shadeWords(words, 8)
+print(words)  // expect: u32s[1, 11, 12, 13, 14, 24, 16, 17, 18]
+
+words = u32s([1, 2, 3, 4, 5, 6, 7, 8, 9])
+try { shadeWords(words, 6) }
+catch e { print(e.has("texel (6, 0) of a texture whose level is smaller")) }  // expect: true
+print(words)  // expect: u32s[1, 11, 12, 13, 14, 6, 7, 8, 9]
