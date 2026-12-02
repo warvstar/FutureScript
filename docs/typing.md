@@ -577,6 +577,7 @@ Step 5, compiled GPU calls and dispatch
   the active lanes before committing it. Local values persist across phases, divergent branches run in
   source order, and loops track which lanes continue, break or return. A short buffer falls back to the
   evaluator before the compiled path writes anything, preserving the original bounds error and partial writes.
+  The compiler can inline helpers that read storage without writing to it.
   A direct integer texture load can participate when its image shares backing bytes with a storage buffer.
   Texture bounds errors occur while reading the batch, before that assignment commits its writes.
   The previous dispatch bytecode in `gpu_vec.h` has been removed.

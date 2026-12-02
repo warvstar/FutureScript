@@ -61,6 +61,19 @@ words = u32s([1, 2, 3, 4, 5, 6, 7, 8, 9])
 gpuDispatch(loop, {workgroups: 2, groups: {Words: {a: words.as(u32s, 0, 8), b: words.as(u32s, 4, 8)}}, threads: 1, lanes: 4})
 print(words)  // expect: u32s[22, 117, 116, 58, 118, 99, 98, 48, 47]
 
+gpu fn score(io: Words, i: u32, seed: u32): u32 {
+  var value = io.b[i] * 2
+  return value + seed
+}
+gpu compute(4) fn withHelper(id: ComputeIn, io: Words) {
+  var seed = io.a[id.x]
+  io.b[id.x] = seed + 10
+  io.a[id.x] = score(io, id.x, seed)
+}
+words = u32s([1, 2, 3, 4, 5])
+gpuDispatch(withHelper, {workgroups: 1, groups: {Words: {a: words.as(u32s, 0, 4), b: words.as(u32s, 4, 4)}}, lanes: 4})
+print(words)  // expect: u32s[23, 26, 29, 32, 14]
+
 type Floats = {a: storage<list<f32>>, b: storage<list<f32>>}
 gpu compute(4) fn floatShift(id: ComputeIn, io: Floats) {
   io.b[id.x] = io.a[id.x] * 2.0

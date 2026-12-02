@@ -751,7 +751,8 @@ struct CpuLowering {
     }
     switch (n.op) {
       case LOCAL:
-        if (orderedLane >= 0 && n.a >= (int)frames.back().fn->types.size()) return readOrderedLocal(n.a, n.ty);
+        if (orderedLane >= 0 && frames.size() == 1 && n.a >= (int)frames.back().fn->types.size())
+          return readOrderedLocal(n.a, n.ty);
         return read(slot(n.a), count);
       case CONV: return {convert(one(0), type(0), n.ty)};
       case NEG: {
@@ -961,9 +962,16 @@ struct CpuLowering {
     for (;;) {
       const Node& n = unit.nodes[target];
       if (n.op == LOCAL || !n.nk) return false;
-      if (storage(n)) return true;
+      if (n.op == FIELD && isGroup(unit.nodes[unit.kid(n, 0)].ty)) return true;
       target = unit.kid(n, 0);
     }
+  }
+  bool writesStorage(int index) {
+    const Node& n = unit.nodes[index];
+    if (n.op == ASSIGN && storageTarget(unit.kid(n, 0))) return true;
+    for (int i = 0; i < n.nk; ++i)
+      if (writesStorage(unit.kid(n, i))) return true;
+    return false;
   }
   void match(const Node& n) {
     int first = unit.kid(n, 0);
@@ -1332,14 +1340,17 @@ struct CpuLowering {
     const Node& body = unit.nodes[root.body];
     bool orderedTexture = false;
     if (ordered) {
-      if (coordinated || unit.fns.size() != 1 || cpuOrderedScratchColumns(unit) > 1 + MAX_CPU_LEAVES) return false;
+      if (coordinated || cpuOrderedScratchColumns(unit) > 1 + MAX_CPU_LEAVES) return false;
+      for (size_t i = 0; i + 1 < unit.fns.size(); ++i)
+        if (writesStorage(unit.fns[i].body)) return false;
       int assignments = 0;
       for (const Node& n : unit.nodes) {
         if (isSync(n) || (n.op == BUILTIN && n.a == B_ATOMIC)) return false;
         if (n.op == BUILTIN && isTextureOp(n.a)) {
           // One direct integer texture load preserves which source error is reported
           // first, even when the phase visits multiple lanes.
-          if (orderedTexture || n.a != B_TLOAD || n.ty != U32 || unit.nodes[unit.kid(n, 0)].op != FIELD) return false;
+          if (orderedTexture || unit.fns.size() != 1 || n.a != B_TLOAD || n.ty != U32 ||
+              unit.nodes[unit.kid(n, 0)].op != FIELD) return false;
           orderedTexture = true;
         }
         assignments += n.op == ASSIGN || n.op == FOR || n.op == WHILE;

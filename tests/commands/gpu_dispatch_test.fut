@@ -6,5 +6,5 @@ test "overlapping GPU dispatch uses compiled batches" {
   for line in c.lines(r.err) {
     if line.has("ran ordered batches over overlapping storage") { batches += 1 }
   }
-  expect r.code == 0 && batches == 7
+  expect r.code == 0 && batches == 8
 }
