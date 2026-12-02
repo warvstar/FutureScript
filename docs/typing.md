@@ -561,8 +561,8 @@ Step 5, compiled GPU calls and dispatch
   Fragment shaders can use the same storage path in direct calls and in CPU draws
   with integer or normalized color targets. Floating-point attachments can also use it when the fragment's
   results can be compiled as raw words. Pure fragments that construct raw colors with `f32FromBits` can use the
-  same format for results and incoming varyings. Quad previews, out-of-triangle lanes and discarded helper lanes
-  suppress storage writes.
+  same format for results and incoming varyings. Other eligible pure fragments retry with raw words if their results
+  contain a NaN. Quad previews, out-of-triangle lanes and discarded helper lanes suppress storage writes.
 - 1D dispatches with disjoint, word-aligned storage buffers can compile to a range loop. For parallel ranges,
   writable storage uses the invocation's global x index. Read-only storage can also use a constant index or a remainder
   with a constant divisor. A leading length guard can shorten the range

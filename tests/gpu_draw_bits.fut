@@ -43,14 +43,15 @@ gpu vertex fn giveFlat(v: VertexIn): FlatClip {
   return {position: vec4f(corners[v.index], 0, 1), payload: f32FromBits(0x7fa43210)}
 }
 gpu fragment fn passFlat(f: FragmentIn, v: FlatClip): vec4f {
-  var channels = vec4f(v.payload, f32FromBits(0x80000000), f.coord.xy)
+  var channels = vec4f(v.payload, -0.0, f.coord.xy)
+  if f.coord.x > 3.0 { discard }
   if f.coord.x > 1.0 { channels = channels.yxwz }
   return vec4f(channels[u32(f.coord.y) % 2], channels.y, channels.zw)
 }
 pic = gpuDraw({vertex: giveFlat, fragment: passFlat, count: 3, width: 4, height: 4,
                targets: ["rgba32float"], lanes: 4})
 bits = pic.colors[0].levels[0].as(u32s)
-print([bits[0], bits[1], bits[4], bits[5], bits[16], bits[17], bits[2], bits[7]])  // expect: [2141467152, 2147483648, 2147483648, 2141467152, 2147483648, 2147483648, 1056964608, 1069547520]
+print([bits[0], bits[1], bits[4], bits[5], bits[16], bits[17], bits[2], bits[7], bits[12]])  // expect: [2141467152, 2147483648, 2147483648, 2141467152, 2147483648, 2147483648, 1056964608, 1069547520, 0]
 
 var varying = {position: vec4f(0), payload: 0.25}
 var color = passFlat(first, varying)

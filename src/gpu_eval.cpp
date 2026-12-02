@@ -2679,8 +2679,8 @@ struct Vert { float clip[4]; W* w; };  // a vertex: its position, and its result
 
 struct CpuDrawBatch {
   struct Input { int type, word; V uniform = 0; };
-  void* code = nullptr;
-  bool used = false, effects = false, rawResult = false;
+  void* code = nullptr, *rawCode = nullptr;
+  bool used = false, usedRaw = false, effects = false, rawArguments = false, rawResult = false;
   std::vector<Input> inputTypes;
   std::vector<int> outputTypes;
   std::vector<V> inputs, outputs;
@@ -2688,7 +2688,8 @@ struct CpuDrawBatch {
   void setup(const Unit& u, const CpuEntries& cpu, int lanes, const std::vector<W>& layout,
              const std::vector<int>& offsets, const std::vector<V>& groups) {
     code = cpu.call, used = false, effects = cpu.effects, rawResult = cpu.rawResult;
-    if (!code) return;
+    rawCode = cpu.rawCall, usedRaw = false, rawArguments = cpu.rawArguments;
+    if (!code && !rawCode) return;
     inputTypes.clear(), outputTypes.clear();
     const Fn& fn = u.fns.back();
     for (size_t i = 0; i < fn.types.size(); ++i) {
@@ -2698,10 +2699,10 @@ struct CpuDrawBatch {
         if (std::none_of(bindings.begin(), bindings.end(), [](const Binding& b) { return b.used; })) continue;
         V values[MAX_CPU_LEAVES];
         V* end = cpuReadGroup(u, groups[layout[word]], type, values, effects);
-        if (!end) { code = nullptr; return; }
+        if (!end) { code = rawCode = nullptr; return; }
         for (V* v = values; v < end; ++v) inputTypes.push_back({VOID, -1, *v});
       } else cpuLeaves(u, type, [&](int leaf) {
-        inputTypes.push_back({cpu.rawArguments && leaf == F32 ? U32 : leaf, word});
+        inputTypes.push_back({leaf, word});
         word += isWide(leaf) ? 2 : 1;
         return true;
       });
@@ -2710,21 +2711,23 @@ struct CpuDrawBatch {
     inputs.resize(lanes * inputTypes.size()), outputs.resize(lanes * outputTypes.size());
   }
 
-  bool run(const Unit& u, const W* in, int iw, int lanes, W* out, int ow, Gang::M& gone, bool trace = false, uint64_t inactive = 0) {
-    if (!code || (WASM && vm->poll)) return false;
+  bool runEntry(const Unit& u, const W* in, int iw, int lanes, W* out, int ow, Gang::M& gone,
+                bool trace, uint64_t inactive, void* entry, bool rawInput, bool rawOutput) {
     V* dst = inputs.data();
     for (int lane = 0; lane < lanes; ++lane) {
       const W* src = in + (size_t)lane * iw;
       for (const Input& input : inputTypes)
-        *dst++ = input.word < 0 ? input.uniform : cpuLeaf(input.type, isWide(input.type) ? U64of(src + input.word) : src[input.word]);
+        *dst++ = input.word < 0 ? input.uniform : cpuLeaf(rawInput && input.type == F32 ? U32 : input.type,
+                                                         isWide(input.type) ? U64of(src + input.word) : src[input.word]);
     }
     V discarded[64]{};
     V frame[8] = {(V)(uintptr_t)inputs.data(), (V)(uintptr_t)outputs.data(), (V)lanes, (V)(uintptr_t)discarded, 0, (V)(uintptr_t)&u};
-    if (!enterCpuQuad(u, code, frame, trace, effects, inactive)) return false;
+    if (!enterCpuQuad(u, entry, frame, trace, effects, inactive)) return false;
     const V* src = outputs.data();
+    Gang::M rejected = 0;
     for (int lane = 0; lane < lanes; ++lane) {
       if (discarded[lane]) {
-        gone |= Gang::M(1) << lane;
+        rejected |= Gang::M(1) << lane;
         src += outputTypes.size();
         continue;
       }
@@ -2732,13 +2735,21 @@ struct CpuDrawBatch {
       for (int t : outputTypes) {
         V v = *src++;
         // A float target can expose a NaN's payload as bytes.
-        if (!effects && !rawResult && (t == F32 || t == F16) && std::isnan(num(v))) return false;
-        uint64_t bits = gpuLeaf(t, v, rawResult);
+        if (!effects && ((!rawOutput && t == F32) || t == F16) && std::isnan(num(v))) return false;
+        uint64_t bits = gpuLeaf(t, v, rawOutput);
         if (isWide(t)) put64(words, bits), words += 2;
         else *words++ = (W)bits;
       }
     }
-    return used = true;
+    gone |= rejected;
+    return true;
+  }
+
+  bool run(const Unit& u, const W* in, int iw, int lanes, W* out, int ow, Gang::M& gone, bool trace = false, uint64_t inactive = 0) {
+    if (WASM && vm->poll) return false;
+    if (code && runEntry(u, in, iw, lanes, out, ow, gone, trace, inactive, code, rawArguments, rawResult)) return used = true;
+    if (rawCode && runEntry(u, in, iw, lanes, out, ow, gone, trace, inactive, rawCode, true, true)) return used = usedRaw = true;
+    return false;
   }
 };
 
@@ -3078,7 +3089,7 @@ V n_gpuDraw(V o) {
   // A float attachment can expose a NaN payload, requiring the evaluator before any storage side effects run.
   if (fragmentCpu.effects && (vm->txn || (!fragmentCpu.rawResult &&
       std::any_of(targets.begin(), targets.end(), [](const Target& t) { return t.fmt > RG8 && t.fmt != R32U; })))) fragmentCpu.call = nullptr;
-  if (!cpuBatches) vertexCpu.call = fragmentCpu.call = nullptr;
+  if (!cpuBatches) vertexCpu.call = fragmentCpu.call = fragmentCpu.rawCall = nullptr;
   keep.vertexCpu.setup(vu, vertexCpu, lanes, vin, vat, keep.vgs);
   keep.fragmentCpu.setup(fu, fragmentCpu, lanes, fin, fat, keep.fgs);
 
@@ -3318,6 +3329,7 @@ V n_gpuDraw(V o) {
 
   if (verbose && keep.vertexCpu.used) fprintf(stderr, "[fut] gpu CPU: drew with compiled %s\n", vf.name.c_str());
   if (verbose && keep.fragmentCpu.used) fprintf(stderr, "[fut] gpu CPU: drew with compiled %s\n", ff.name.c_str());
+  if (verbose && keep.fragmentCpu.usedRaw) fprintf(stderr, "[fut] gpu CPU: drew with raw float entry for %s\n", ff.name.c_str());
   V pic = result();
   if (!profiling) return pic;
   // {vertex, fragment: each fn's report (detailReport), cost: f32s (each pixel's fragments' nodes, rows top first),
@@ -4210,7 +4222,7 @@ V n_gpuMap(V f, V data, V args, V o) {
   GpuStats* prof = profilePass >= 0 ? profileGpu(&u, fn.file, fn.name, fn.line) : nullptr;
   // The crew cannot run a Fut safepoint. Loop kernels use their dedicated entry.
   void* code = cpuHasLoops(u) ? cpu.map : cpu.call;
-  bool useCode = (code || cpu.mapBits) && !cpu.effects && profilePass < 0 && (!WASM || !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED));
+  bool useCode = (code || cpu.rawCall) && !cpu.effects && profilePass < 0 && (!WASM || !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED));
 #if GPU_THREADS
   const VM* caller = vm;
 #endif
@@ -4221,7 +4233,7 @@ V n_gpuMap(V f, V data, V args, V o) {
 #endif
       if (vm) {
         bool usedBits = false;
-        uint64_t next = compiledMap(u, code, cpu.mapBits, x, rest.data(), each, n, g0, g1, usedBits);
+        uint64_t next = compiledMap(u, code, cpu.rawCall, x, rest.data(), each, n, g0, g1, usedBits);
         if (verbose && next != g0) fprintf(stderr, "[fut] gpu CPU: ran compiled map batches for %s\n", fn.name.c_str());
         if (verbose && usedBits) fprintf(stderr, "[fut] gpu CPU: ran raw map batches for %s\n", fn.name.c_str());
         g0 = next;

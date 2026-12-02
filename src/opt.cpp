@@ -124,6 +124,13 @@ void compileGpuCpu(GpuInfo& info) {
         info.cpu.ordered = install(ordered.ir, info.name + " (ordered dispatch)");
     }
     if (jitRoom()) info.cpu.profiled = compileGpuProfile(*info.unit);
+  } else if (root.stage == GPU_FRAGMENT && info.cpu.call && !info.cpu.effects && !info.cpu.rawResult && jitRoom()) {
+    bool floatResult = false;
+    gpu::cpuLeaves(*info.unit, root.result, [&](int type) { floatResult |= type == gpu::F32; return true; });
+    if (floatResult) {
+      gpu::CpuLowering raw{*info.unit};
+      if (raw.build(false, true)) info.cpu.rawCall = install(raw.ir, info.name + " (raw CPU draw)");
+    }
   } else if (root.stage == GPU_PLAIN && !info.cpu.effects && gpu::cpuMapSignature(root) &&
              std::none_of(root.types.begin(), root.types.end(), gpu::isGroup)) {
     if (info.cpu.call && gpu::cpuHasLoops(*info.unit) && jitRoom()) {
@@ -133,7 +140,7 @@ void compileGpuCpu(GpuInfo& info) {
     }
     if (jitRoom()) {
       gpu::CpuLowering map{*info.unit};
-      if (map.buildRawMap()) info.cpu.mapBits = install(map.ir, info.name + " (raw CPU map)");
+      if (map.buildRawMap()) info.cpu.rawCall = install(map.ir, info.name + " (raw CPU map)");
     }
   }
 }

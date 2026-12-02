@@ -332,7 +332,7 @@ uint64_t cpuTableConstant(const Table& table, size_t index);
 struct CpuEntries {
   void* call = nullptr;
   void* map = nullptr;  // loop body without safepoint polls, for gpuMap workers
-  void* mapBits = nullptr;  // always uses a frame with raw f32 arguments and results
+  void* rawCall = nullptr;  // optional fragment or map entry with raw f32 arguments and results
   void* range = nullptr;
   void* serial = nullptr;
   void* ordered = nullptr;

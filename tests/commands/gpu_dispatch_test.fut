@@ -28,7 +28,7 @@ test "GPU map preserves NaN bits and commits complete batches" {
 test "CPU draw compiles float attachments with exact bits" {
   var r = c.fut(["-v"], c.ROOT + "/tests/gpu_draw_bits.fut")
   expect r.code == 0 && r.err.has("drew with compiled paintBits") && r.err.has("drew with compiled pureBits")
-  expect r.err.has("drew with compiled passFlat")
+  expect r.err.has("drew with raw float entry for passFlat")
 }
 
 test "ordered CPU profiling matches the evaluator's source counts" {
