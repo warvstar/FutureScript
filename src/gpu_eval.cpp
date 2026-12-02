@@ -901,13 +901,16 @@ struct Run : TypeLayout {
     float x0 = F(a[0]), x1 = F(a[1]), x2 = F(a[2]), y0 = F(b[0]), y1 = F(b[1]), y2 = F(b[2]);
     out[0] = B(x1 * y2 - x2 * y1), out[1] = B(x2 * y0 - x0 * y2), out[2] = B(x0 * y1 - x1 * y0);
   }
-  static float arith(int op, bool floored, float a, float b) {
+  // A bitcast can observe which NaN payload the CPU chooses. Use the same
+  // instructions in every scalar path, even for commutative operators.
+  [[gnu::noinline]] static W arithBits(int op, bool floored, W left, W right) {
+    float a = F(left), b = F(right);
     switch (op) {
-      case '+': return a + b;
-      case '-': return a - b;
-      case '*': return a * b;
-      case '/': return a / b;
-      default: return floored ? a - b * std::floor(a / b) : std::fmod(a, b);
+      case '+': return B(a + b);
+      case '-': return B(a - b);
+      case '*': return B(a * b);
+      case '/': return B(a / b);
+      default: return B(floored ? a - b * std::floor(a / b) : std::fmod(a, b));
     }
   }
   void binary(const Node& n, W* out) {
@@ -977,7 +980,7 @@ struct Run : TypeLayout {
     if (isMat(l.ty) || isMat(r.ty)) return matrix(l.ty, r.ty, a, b, out);
     int k = words(n.ty);
     bool sa = words(l.ty) == 1, sb = words(r.ty) == 1;
-    for (int i = 0; i < k; i++) out[i] = B(arith(op, n.b, F(a[sa ? 0 : i]), F(b[sb ? 0 : i])));
+    for (int i = 0; i < k; i++) out[i] = arithBits(op, n.b, a[sa ? 0 : i], b[sb ? 0 : i]);
   }
   void matrix(int lt, int rt, const W* a, const W* b, W* out) {  // m * v, v * m, m * m, m * k (columns)
     bool left = isMat(lt), right = isMat(rt), scalar = words(lt) == 1 || words(rt) == 1;
@@ -1794,17 +1797,21 @@ struct Gang {
     }
     Vals a = value(kid(n, 0), m), b = value(kid(n, 1), m);
     int k = words(n.ty), ka = words(lt), kb = words(rt);
-    if ((n.ty == F32 || isVec(n.ty)) && !isHalf(n.ty) && !isMat(lt) && !isMat(rt) && (lt == F32 || isVec(lt)) && (rt == F32 || isVec(rt))) {
+    if (n.ty == F32) {
+      each(m, [&](int l) { out[l] = Run::arithBits(op, n.b, a[l], b[l]); });
+      return;
+    }
+    if (isVec(n.ty) && !isHalf(n.ty) && (lt == F32 || isVec(lt)) && (rt == F32 || isVec(rt))) {
       for (int i = 0; i < k; i++) {
         const W* x = a.data() + (size_t)(ka == 1 ? 0 : i) * L;
         const W* y = b.data() + (size_t)(kb == 1 ? 0 : i) * L;
         W* o = out + (size_t)i * L;
-        switch (op) {  // (the same f32 operations as Run::arith)
+        switch (op) {
           case '+': each(m, [&](int l) { o[l] = B(F(x[l]) + F(y[l])); }); break;
           case '-': each(m, [&](int l) { o[l] = B(F(x[l]) - F(y[l])); }); break;
           case '*': each(m, [&](int l) { o[l] = B(F(x[l]) * F(y[l])); }); break;
           case '/': each(m, [&](int l) { o[l] = B(F(x[l]) / F(y[l])); }); break;
-          default: each(m, [&](int l) { o[l] = B(Run::arith(op, n.b, F(x[l]), F(y[l]))); });
+          default: each(m, [&](int l) { o[l] = Run::arithBits(op, n.b, x[l], y[l]); });
         }
       }
       return;
@@ -4635,7 +4642,7 @@ V rt_gpuTexture(V* args, uint64_t mode) {
 
 V rt_gpumath(V a, V b, V c, V op) {
   if (op & gpu::MATH_F32_BITS)
-    return gpu::B(gpu::Run::arith((int)(op & 255), c != 0, gpu::F((u32)a), gpu::F((u32)b)));
+    return gpu::Run::arithBits((int)(op & 255), c != 0, (u32)a, (u32)b);
   if (op & gpu::MATH_F32_BUILTIN_BITS)
     return gpu::B(gpu::Run::mathF32((int)(op & 255), gpu::F((u32)a), gpu::F((u32)b), gpu::F((u32)c)));
   if (op == gpu::MATH_TABLE) {

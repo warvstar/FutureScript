@@ -153,7 +153,7 @@ test "fut lsp: diagnostics, hover, completion, outlines, imports, std, gpu warni
   for i in 0..32 { halves.push("{i}.5") }
   var gather = "type Io = \{out: storage<list<f32>>}\ngpu var T = [" + halves.join(", ") +
                "]\ngpu compute(64) fn f(c: ComputeIn, io: Io) \{\n  io.out[c.x] = T[c.x % 32]\n}\n"
-  var bitcast = strings.replace(gather, "\n}\n", "\n  var bits: u32 = f32Bits(io.out[c.x] + -io.out[c.x])\n}\n")
+  var bitcast = strings.replace(gather, "\n}\n", "\n  var bits: u32 = f32Bits(io.out[c.x] + vec2f(f32(c.x), 1.0).length())\n}\n")
   writeFile(gpu, bitcast)
   c.open(lsp.uri(gpu), bitcast)
   var notes = c.diagnostics(lsp.uri(gpu), 1)
@@ -171,7 +171,7 @@ test "fut lsp: diagnostics, hover, completion, outlines, imports, std, gpu warni
   var user = lsp.uri(folder + "/gpu-user.fut")
   c.open(user, "import \"./gpu.fut\"\n")
   expect c.diagnostics(user, 1) == []
-  c.change(lsp.uri(gpu), 2, strings.replace(bitcast, "+ -io.out[c.x]", "+ 1"))
+  c.change(lsp.uri(gpu), 2, strings.replace(bitcast, "vec2f(f32(c.x), 1.0).length()", "-io.out[c.x]"))
   var updated = c.diagnostics(lsp.uri(gpu), 2)
   expect len(updated) == 1 && updated[0].code == "gpu-gather"
   c.change(lsp.uri(gpu), 3, strings.replace(gather, "io.out[c.x] = T[c.x % 32]", "if c.x > 3 \{ workgroupBarrier() }"))

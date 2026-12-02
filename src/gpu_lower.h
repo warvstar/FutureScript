@@ -656,10 +656,6 @@ struct CpuLowering {
     int from = unit.nodes[unit.kid(n, 0)].ty;
     return isInt(from) || isWide(from);
   }
-  bool knownFiniteFloat(int index) const {
-    return integerToFloat(unit.nodes[index]) ||
-        (constantFloat(index) && std::isfinite(std::bit_cast<double>(cpuScalarConstant(unit, index))));
-  }
   // Lower bit-preserving operations in integer registers. Widening a signaling NaN to f64 would quiet it.
   bool canReadFloatBits(int index, bool observed = false) {
     const Node& n = unit.nodes[index];
@@ -674,9 +670,7 @@ struct CpuLowering {
     if (n.op == SELECT) return canReadFloatBits(unit.kid(n, 1), observed) && canReadFloatBits(unit.kid(n, 2), observed);
     if (observed && n.op == BIN) {
       int left = unit.kid(n, 0), right = unit.kid(n, 1), op = operatorOf(n.a);
-      // A finite operand leaves only one incoming payload to propagate.
-      return op >= O_ADD && op <= O_MOD && (knownFiniteFloat(left) || knownFiniteFloat(right)) &&
-          canReadFloatBits(left, true) && canReadFloatBits(right, true);
+      return op >= O_ADD && op <= O_MOD && canReadFloatBits(left, true) && canReadFloatBits(right, true);
     }
     return scalarF32Storage(index).buffer != nullptr;
   }
