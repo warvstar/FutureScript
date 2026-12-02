@@ -215,6 +215,20 @@ words = u32s([1, 2, 3, 4])
 gpuDispatch(reverseGroup, {workgroups: 1, groups: {InPlace: {data: words}}, lanes: 4})
 print(words)  // expect: u32s[4, 3, 2, 1]
 
+var ordinary = [1, 2, 3, 4]
+gpuDispatch(reverseGroup, {workgroups: 1, groups: {InPlace: {data: ordinary}}, lanes: 4})
+print(ordinary)  // expect: [4, 3, 2, 1]
+
+gpu compute(4) fn invalidList(id: ComputeIn, io: Words) {
+  io.a[id.x] = 10 + id.x
+  io.b[id.x] = io.b[id.x] + io.a[id.x == 0 ? 8 : id.x]
+}
+var lists = {a: [1, 2, 3, 4], b: [1, 2, "bad", 4]}
+try { gpuDispatch(invalidList, {workgroups: 1, groups: {Words: lists}, lanes: 4}) }
+catch e { print(e.has("Words.b[i] is a u32")) }  // expect: true
+print(lists.a)  // expect: [10, 11, 12, 13]
+print(lists.b[2])  // expect: bad
+
 gpu compute(2, 2) fn gridShift(id: ComputeIn, io: Words) {
   var index = id.x + 4 * id.y + 8 * id.z
   io.b[index] = io.a[index] + 10

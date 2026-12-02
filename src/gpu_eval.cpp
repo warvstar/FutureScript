@@ -2264,11 +2264,17 @@ struct CpuDispatchMeetings {
   struct Failure {
     int node = -1, function = -1;
     uint32_t index = 0, length = 0;
+    V invalidElement = ABSENT;
     void raise(const Unit& u) const {
       if (node < 0) return;
       if (function < 0) divergentMeeting(u, node);
       else {
         const Node& at = u.nodes[node], &base = u.nodes[u.kid(at, 0)];
+        if (invalidElement != ABSENT) {
+          auto ignore = [](int, uint64_t) {};
+          readLeaves(u, invalidElement, at.ty, [&] { return Run{u}.what(base) + "[i]"; }, ignore);
+          return;
+        }
         bool resource = base.op == FIELD && isGroup(u.nodes[u.kid(base, 0)].ty);
         const char* fmt = resource ? "index %ld of a storage list of %ld"
                         : isVec(base.ty) ? "index %ld of a vector of %ld"
@@ -3556,6 +3562,7 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
   std::vector<size_t> snapshots;
   std::vector<std::pair<uint64_t, uint64_t>> imageReads;
   std::optional<bool> ownElements;
+  bool canOrderBoxed = orderedCode && threads == 1 && cpuOrderedBoxedLists(u);
   // Data-dependent indices can alias other lanes of the same binding even
   // when none of the supplied views overlap.
   bool ordered = !code && orderedCode && threads == 1;
@@ -3639,8 +3646,11 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
         values[2 * i + 1] = elements;
       }
     } else if (!b.uniform) {
-      if (!serial) return false;
       bool array = isArray(binding.ty);
+      if (!serial) {
+        if (!canOrderBoxed || !array || !isInt(b.element)) return false;
+        ordered = true;
+      }
       if (array ? !is(value, K::List) : value == NIL) return false;
       uint64_t elements = array ? as<List>(value)->size() : 1;
       if (elements > UINT32_MAX) return false;
@@ -3683,7 +3693,8 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
       vmEnter(orderedCode, frame);
       if (fault.failure.node >= 0) {
         orderedFailure = fault.failure;
-        if (verbose) fprintf(stderr, "[fut] gpu CPU: ordered batch stopped at a bounds error\n");
+        if (verbose) fprintf(stderr, "[fut] gpu CPU: ordered batch stopped at %s\n",
+                             fault.failure.invalidElement == ABSENT ? "a bounds error" : "an invalid storage element");
         return true;
       }
     }
@@ -4408,8 +4419,13 @@ V rt_gpuSync(V* args, uint64_t mode) {
     auto& fault = *(gpu::CpuOrderedFault*)(uintptr_t)args[0];
     if (args[3] < fault.order) {
       fault.order = args[3];
-      fault.failure = {(int)(uint32_t)mode, (int)((mode ^ gpu::CPU_SYNC_ORDERED_BOUNDS) >> 32),
-                       (uint32_t)args[1], (uint32_t)args[2]};
+      int function = (int)((mode & ~(gpu::CPU_SYNC_ORDERED_BOUNDS | gpu::CPU_SYNC_ORDERED_TYPE)) >> 32);
+      fault.failure = {(int)(uint32_t)mode, function, (uint32_t)args[1], (uint32_t)args[2]};
+      if (mode & gpu::CPU_SYNC_ORDERED_TYPE) {
+        const List* list = as<List>(args[1]);
+        size_t index = args[2];
+        fault.failure.invalidElement = list->compact() ? boxb(list->bits[index]) : list->vals[index];
+      }
     }
     return NIL;
   }

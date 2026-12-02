@@ -4,11 +4,13 @@ test "GPU dispatch preserves lane order in compiled batches" {
   var r = c.fut(["-v"], c.ROOT + "/tests/gpu_ordered.fut")
   var batches = 0
   var faults = 0
+  var invalidElements = 0
   for line in c.lines(r.err) {
     if line.has("ran ordered GPU batches") { batches += 1 }
     if line.has("ordered batch stopped at a bounds error") { faults += 1 }
+    if line.has("ordered batch stopped at an invalid storage element") { invalidElements += 1 }
   }
-  expect r.code == 0 && batches == 18 && faults == 5
+  expect r.code == 0 && batches == 19 && faults == 5 && invalidElements == 1
 }
 
 test "GPU map uses compiled batches before a NaN or bounds error" {

@@ -305,18 +305,21 @@ struct CpuLowering {
     ir.add({.op = ir::RET, .a = ir.konst(NIL)});
     ir.label(std::array<int, 1>{good});
   }
-  void checkOrderedIndex(int place, int value, int length) {
-    int bad = compare(O_LT, value, length, U64);
-    int good = ir.jumpFwd();
-    ir.label(std::array<int, 1>{bad});
+  void recordOrderedFault(int place, int value, int length, uint64_t kind = 0) {
     uint64_t function = frames.back().fn - unit.fns.data();
     int order = orderedCommitting ? integer(0) :
         bits(O_BOR, integer(int64_t(nextFaultSite++) * CPU_DISPATCH_LANES), orderedLane);
-    uint64_t mode = CPU_SYNC_ORDERED_BOUNDS | function << 32 | (uint32_t)place;
+    uint64_t mode = CPU_SYNC_ORDERED_BOUNDS | kind | function << 32 | (uint32_t)place;
     ir.add({.op = ir::COLLECT, .sub = H_GPUSYNC, .k = (int64_t)mode,
             .args = {orderedFault, value, length, order}});
     if (orderedCommitting) ir.add({.op = ir::RET, .a = ir.konst(NIL)});
     else orderedFaultEdges.push_back(ir.jumpFwd());
+  }
+  void checkOrderedIndex(int place, int value, int length) {
+    int bad = compare(O_LT, value, length, U64);
+    int good = ir.jumpFwd();
+    ir.label(std::array<int, 1>{bad});
+    recordOrderedFault(place, value, length);
     ir.label(std::array<int, 1>{good});
   }
   int storageIndex(Buffer& buffer, int place, bool writes) {
@@ -503,7 +506,7 @@ struct CpuLowering {
     uint64_t mode = (uint32_t)resource.binding.element;
     if (unit.nodes[site].op == INDEX) mode |= CPU_VALUE_INDEXED;
     if (rawF32) mode |= CPU_VALUE_F32_BITS;
-    if (serialDispatch) {
+    if (serialDispatch || (orderedScratch >= 0 && write)) {
       args.push_back(coordinated || fragmentEffects ? meetingContext : integer(0));
       args.push_back(coordinated || fragmentEffects ? workgroupLane : integer(0));
       mode |= ((uint64_t)site + 1) << CPU_VALUE_SITE_SHIFT;
@@ -534,7 +537,15 @@ struct CpuLowering {
     if (resource.boxed < 0) return packed();
     return select(compare(O_EQ, resource.boxed, integer(0), U32), count, packed, [&] {
       int result = storageValue(resource, index, site, nullptr, rawF32, leaf);
-      if (!serialDispatch) require(ir.branch({.sub = ir::C_NEBITS, .a = result, .k = (int64_t)ABSENT}));
+      if (!serialDispatch) {
+        int bad = ir.branch({.sub = ir::C_NEBITS, .a = result, .k = (int64_t)ABSENT});
+        if (orderedScratch >= 0) {
+          int good = ir.jumpFwd();
+          ir.label(std::array<int, 1>{bad});
+          recordOrderedFault(site, resource.base, index, CPU_SYNC_ORDERED_TYPE);
+          ir.label(std::array<int, 1>{good});
+        } else require(bad);
+      }
       Value out;
       for (int i = 0; i < count; ++i) {
         int v = ir.add({.op = ir::ELEM, .flags = 1, .a = result, .b = integer(i)});
@@ -1450,6 +1461,10 @@ struct CpuLowering {
           int at = storageElement(place, true);
           orderedCommitting = false;
           if (!supported) return;
+          if (buffer.boxed >= 0) {
+            writeStorage(buffer, at, place.node, {loadOrdered(0, types[0])});
+            return;
+          }
           int start = storageStart(buffer, at);
           for (size_t i = 0; i < types.size(); ++i) {
             int offset = storageOffset(buffer, start, leaves[leaf + i].offset);
@@ -1547,7 +1562,8 @@ struct CpuLowering {
     auto configAt = [&](int offset) { return ir.add({.op = ir::ELEM, .flags = 1, .a = config, .b = integer(offset)}); };
     int gridX = grid ? configAt(0) : -1, gridY = grid ? configAt(1) : -1;
     int linearGrid = ordered && root.size[1] == 1 && root.size[2] == 1 ? configAt(3) : -1;
-    if (serial || orderedTexture) resourceUnit = configAt(2);
+    bool orderedBoxed = ordered && cpuOrderedBoxedLists(unit);
+    if (serial || orderedTexture || orderedBoxed) resourceUnit = configAt(2);
     std::vector<Value> parameters(root.types.size());
     for (int i = 0; i < (int)root.types.size(); ++i) {
       if (i != root.immediate && !root.consts[i]) continue;
@@ -1572,7 +1588,7 @@ struct CpuLowering {
       const auto& binding = bindings[i];
       const auto& source = unit.groups[binding.group].bindings[binding.field];
       int boxed = -1;
-      if (serial && source.space == STORAGE) {
+      if ((serial || (orderedBoxed && isArray(source.ty) && isInt(binding.element))) && source.space == STORAGE) {
         boxed = bits(O_SHR, length, integer(32), true);
         length = width32(U32, length);
       }
@@ -1688,7 +1704,7 @@ struct CpuLowering {
           // Report the first expression's failure, then the first lane at that
           // expression, before the next phase can commit a store.
           int order = ir.add({.op = ir::ELEM, .flags = 1, .a = orderedFault, .b = zero});
-          int clean = ir.branch({.sub = ir::C_NEBITS, .a = order, .k = -1});
+          int clean = compare(O_NE, order, integer(-1), U64);
           ir.add({.op = ir::RET, .a = ir.konst(NIL)});
           ir.label(std::array<int, 1>{clean});
         }

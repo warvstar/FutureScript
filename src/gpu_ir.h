@@ -294,12 +294,18 @@ inline bool cpuCoordinated(const Unit& u, bool serial = false) {
 inline constexpr uint64_t CPU_SYNC_READ = UINT64_MAX, CPU_SYNC_WRITE = UINT64_MAX - 1, CPU_SYNC_BOUNDS = 1ull << 63;
 inline constexpr uint64_t CPU_SYNC_SOLO = 1ull << 62;
 inline constexpr uint64_t CPU_SYNC_ORDERED_BOUNDS = 3ull << 62;
+inline constexpr uint64_t CPU_SYNC_ORDERED_TYPE = 1ull << 61;
 inline constexpr uint64_t CPU_STORAGE_BOXED = 1ull << 32;
 inline constexpr uint64_t CPU_VALUE_INDEXED = 1ull << 32, CPU_VALUE_WRITE = 1ull << 33;
 inline constexpr uint64_t CPU_VALUE_F32_BITS = 1ull << 34;
 inline constexpr uint64_t CPU_VALUE_FIELD = 1ull << 35;
 inline constexpr int CPU_VALUE_SITE_SHIFT = 36;
 inline constexpr int CPU_CONFIG_LEAVES = 4;
+inline bool cpuOrderedBoxedLists(const Unit& u) {
+  return u.fns.size() == 1 && std::none_of(u.nodes.begin(), u.nodes.end(), [](const Node& n) {
+    return n.op == BUILTIN && isTextureOp(n.a);
+  });
+}
 inline constexpr int CPU_DISPATCH_LANES = 64;
 inline int cpuDispatchLocalWords(const Fn& fn) { return fn.frame.back() - fn.argWords; }
 inline int cpuOrderedStoreLeaves(const Unit& u) {

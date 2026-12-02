@@ -581,6 +581,8 @@ Step 5, compiled GPU calls and dispatch
   writes from earlier lanes survive. These rules also apply to short buffers indexed by the invocation ID,
   including disjoint views whose fast range preflight rejected them. Small local arrays and vector components
   can also be indexed and updated within those phases.
+  Ordered kernels without helper calls or textures can also use ordinary integer lists. A mistyped element
+  reports its original argument error in the same order as a bounds error, before the current store commits.
   The compiler can inline helpers that read storage without writing to it.
   A direct integer texture load can participate when its image shares backing bytes with a storage buffer.
   Texture bounds errors occur while reading the batch, before that assignment commits its writes.
