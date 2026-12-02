@@ -733,22 +733,13 @@ struct Compiler : Gen, Namespaces {
   static char wideOf(uint64_t t) { char w = t ? wholeType(t) : 0; return w == 'Q' || w == 'J' ? w : 0; }
   bool wideLit(const Tok& t, bool neg, char want, bool make = true) {
     if (!want) return false;
-    const char* p = t.p;
-    uint64_t u = 0;
-    bool hex = p[0] == '0' && (p[1] | 32) == 'x';
-    if (hex) p += 2;
-    for (;; p++) {
-      int d = dig(*p) ? *p - '0' : hex && (*p | 32) >= 'a' && (*p | 32) <= 'f' ? (*p | 32) - 'a' + 10 : -1;
-      if (d < 0) break;
-      if (u > (~0ull - d) / (hex ? 16 : 10)) return false;  // (past 2^64: a number)
-      u = u * (hex ? 16 : 10) + d;
-    }
-    if (!hex && (*p == '.' || *p == 'e' || *p == 'E')) return false;
-    if (u < (1ull << 53)) return false;
+    auto magnitude = numeric::integerLiteral({t.p, (size_t)t.len});
+    if (!magnitude || *magnitude < (1ull << 53)) return false;
+    uint64_t u = *magnitude;
     double d = (double)u;
     if (d < 18446744073709551616.0 && (uint64_t)d == u) return false;  // (a double holds it: 2^60, say)
     if (want == 'Q' ? neg : neg ? u > (1ull << 63) : u >> 63)
-      failAt(t.p, t.line, "@mix %s%.*s isn't %s, which it meets here", neg ? "-" : "", int(p - t.p), t.p, want == 'Q' ? "a u64" : "an i64");
+      failAt(t.p, t.line, "@mix %s%.*s isn't %s, which it meets here", neg ? "-" : "", t.len, t.p, want == 'Q' ? "a u64" : "an i64");
     if (make) consts.push_back(newWide(neg ? 0 - u : u, want == 'J'));
     return true;
   }

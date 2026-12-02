@@ -92,11 +92,11 @@ struct Lexer {
     if (p == end || !*p) return k.t = T_EOF, k;
     if (dig(*p)) {
       if (*p == '0' && (p[1] | 32) == 'x' && (dig(p[2]) || ((p[2] | 32) >= 'a' && (p[2] | 32) <= 'f')))  // 0xRRGGBB
-        return k.n = (double)strtoull(p, (char**)&p, 16), k.t = T_NUM, k;
+        return k.n = (double)strtoull(p, (char**)&p, 16), k.len = int(p - k.p), k.t = T_NUM, k;
       while (dig(*p)) k.n = k.n * 10 + (*p++ - '0');
       if ((*p == '.' && dig(p[1])) || *p == 'e' || *p == 'E') k.n = strtod(k.p, (char**)&p);
       else if (p - k.p > 15) k.n = strtod(std::string(k.p, p).c_str(), nullptr);  // round the whole decimal token once
-      return k.t = T_NUM, k;
+      return k.len = int(p - k.p), k.t = T_NUM, k;
     }
     if (idc(*p)) {
       while (idc(*p) || dig(*p) || (internal && *p == '@')) p++;

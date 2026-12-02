@@ -5,7 +5,11 @@
 //
 // gpu fns' `num` is f32 for now (docs/typing.md, step 3).
 #pragma once
+#include <charconv>
 #include <cmath>
+#include <cstdint>
+#include <optional>
+#include <string_view>
 
 namespace numeric {
 // LIT: a whole-number literal, not yet given a kind (it takes the kind of what it meets).
@@ -13,6 +17,15 @@ enum Kind { F32, F16, U32, I32, U64, I64, LIT, OTHER };
 inline bool isInt(Kind k) { return k == U32 || k == I32; }
 inline bool isWide(Kind k) { return k == U64 || k == I64; }
 inline bool isWhole(double n) { return n == std::trunc(n) && std::fabs(n) < 9007199254740992.0; }
+inline std::optional<uint64_t> integerLiteral(std::string_view text) {
+  bool hex = text.starts_with("0x") || text.starts_with("0X");
+  if (hex) text.remove_prefix(2);
+  uint64_t value;
+  const char* end = text.data() + text.size();
+  auto [p, error] = std::from_chars(text.data(), end, value, hex ? 16 : 10);
+  if (error != std::errc{} || p != end) return {};
+  return value;
+}
 
 // The operators, as the rules tell them apart.
 enum Op { ADD, SUB, MUL, DIV, MOD, AND, OR, XOR, SHL, SHR, CMP };

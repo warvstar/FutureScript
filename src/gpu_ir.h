@@ -109,6 +109,7 @@ struct Node {
   int line = 0;       // in its fn's file
   int at = -1;        // where it starts there: a byte of the file's source (-1: not known)
   double n = 0;
+  uint64_t bits = 0;  // LIT: a wide value, or a large integer token's magnitude before it meets a type
   std::string s;
 };
 // attrs: each field's WGSL attributes where it passes between stages (@interpolate(linear), @invariant), or ""

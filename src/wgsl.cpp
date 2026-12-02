@@ -294,6 +294,22 @@ struct Tr {
   int ln() { return prev.line; }
   template <class... A> int mk(uint8_t op, int ty, std::initializer_list<int> kids, A... a) { return sh.node(op, ty, kids, ln(), a...); }
   int mkLit(double n, int ty, bool paren = false) { return sh.node(LIT, ty, {}, ln(), paren, 0, n); }
+  static constexpr int POSITIVE_INTEGER = 1, NEGATIVE_INTEGER = 2;
+  E numberLiteral(const Tok& t, bool negative = false) {
+    double value = negative ? -t.n : t.n;
+    int ty = whole(value) ? WHOLE : F32;
+    int at = mkLit(value, ty, negative);
+    if (ty == WHOLE) return {at, ty, value};
+    if (auto exact = numeric::integerLiteral({t.p, (size_t)t.len})) {
+      sh.u.nodes[at].b = negative ? NEGATIVE_INTEGER : POSITIVE_INTEGER;
+      sh.u.nodes[at].bits = *exact;
+    }
+    return {at, ty};
+  }
+  bool exactInteger(const E& e) const {
+    const Node& n = sh.u.nodes[e.x];
+    return n.op == LIT && n.b;
+  }
   int mkLocal(const Local& l) { return sh.node(LOCAL, l.t, {}, ln(), l.slot); }
 
   // The file an import names (import "./x.fut" as x), if it has gpu fns, gpu vars or types.
@@ -383,10 +399,16 @@ struct Tr {
       if (!isI32(e.n)) fail(t, std::to_string((long long)e.n) + " is not an i32 (a whole number from -2147483648 to 2147483647)");
       return mkLit(e.n, I32);
     }
-    if (isWide(want) && e.t == WHOLE) {  // (a number past 2^53 is fut's nearest double, a whole number still)
-      if (!numeric::fits(e.n, kindOf(want)))
-        fail(t, lit(e.n) + (want == U64 ? " is not a u64 (a whole number from 0 to 2^64 - 1)" : " is not an i64 (a whole number from -2^63 to 2^63 - 1)"));
-      return mkLit(e.n, want);
+    if (isWide(want) && (e.t == WHOLE || exactInteger(e))) {
+      const Node& n = sh.u.nodes[e.x];
+      bool negative = e.t == WHOLE ? e.n < 0 : n.b == NEGATIVE_INTEGER;
+      uint64_t magnitude = e.t == WHOLE ? (uint64_t)std::fabs(e.n) : n.bits;
+      if (want == U64 ? negative : negative ? magnitude > (1ull << 63) : magnitude >> 63)
+        fail(t, (negative ? "-" : "") + std::to_string(magnitude) +
+            (want == U64 ? " is not a u64 (a whole number from 0 to 2^64 - 1)" : " is not an i64 (a whole number from -2^63 to 2^63 - 1)"));
+      int at = mkLit(n.n, want);
+      sh.u.nodes[at].bits = negative ? 0 - magnitude : magnitude;
+      return at;
     }
     if (isWide(want) || isWide(e.t)) {  // between them and u32s, i32s and f32s (not f16s)
       int o = isWide(want) ? e.t : want;
@@ -416,7 +438,10 @@ struct Tr {
   // The kind of number two scalars meet in: f16 if either is (and the other is no f32 but a literal), else f32 if either
   // is, else i32 or u32 if either is (not both), else f32.
   int kind(const E& l, const E& r, const Tok& op) {
-    numeric::Meet m = numeric::meet({kindOf(l.adapt ? WHOLE : l.t), flit(l)}, {kindOf(r.adapt ? WHOLE : r.t), flit(r)});
+    auto operand = [&](const E& e, const E& other) {
+      return numeric::Operand{kindOf(e.adapt || (isWide(other.t) && exactInteger(e)) ? WHOLE : e.t), flit(e)};
+    };
+    numeric::Meet m = numeric::meet(operand(l, r), operand(r, l));
     if (m.clash == numeric::WIDE_MIX) {
       int w = isWide(l.t) ? l.t : r.t, o = isWide(l.t) ? r.t : l.t;
       fail(op, "a " + tyName(w) + " and a " + tyName(o) + " don't mix: make one the other's kind (var k: " + tyName(w) + " = x)");
@@ -966,11 +991,19 @@ struct Tr {
     if (accept('-')) {
       if (at(T_NUM) && peek().t != T_POW) {
         next();
-        double n = -prev.n;
-        return whole(n) ? E{mkLit(n, WHOLE, true), WHOLE, n} : E{mkLit(n, F32, true), F32};
+        return numberLiteral(prev, true);
       }
       E u = unary();
       if (u.t == WHOLE) return {mkLit(-u.n, WHOLE, true), WHOLE, -u.n};
+      if (exactInteger(u)) {
+        const Node& n = sh.u.nodes[u.x];
+        uint64_t magnitude = n.bits;
+        int sign = n.b == NEGATIVE_INTEGER ? POSITIVE_INTEGER : NEGATIVE_INTEGER;
+        int at = mkLit(-n.n, F32, true);
+        sh.u.nodes[at].b = sign;
+        sh.u.nodes[at].bits = magnitude;
+        return {at, F32};
+      }
       if (isVec(u.t) || u.t == I32 || u.t == F16 || isWide(u.t)) return {mk(NEG, u.t, {u.x}), u.t};
       num(u, t);
       return {mk(NEG, F32, {to(u, F32, t)}), F32};
@@ -1046,7 +1079,7 @@ struct Tr {
   E postfix() {
     Tok t = cur;
     E v;
-    if (accept(T_NUM)) v = whole(prev.n) ? E{mkLit(prev.n, WHOLE), WHOLE, prev.n} : E{mkLit(prev.n, F32), F32};
+    if (accept(T_NUM)) v = numberLiteral(prev);
     else if (accept('(')) v = expr(), expect(')');
     else if (atKw(K_true) || atKw(K_false)) next(), v = {mkLit(prev.sym == K_true, BOOL), BOOL};
     else if (at(T_ID) && cur.sym >= NKW) next(), v = named(t);
@@ -2018,7 +2051,7 @@ struct Wgsl {
         if (n.ty == U32) return u32Lit(n.n);
         if (n.ty == I32) return n.a ? "(" + i32Lit(n.n) + ")" : i32Lit(n.n);
         if (isWide(n.ty)) {
-          uint64_t b = n.ty == I64 ? (uint64_t)(int64_t)n.n : n.n >= 9223372036854775808.0 ? (uint64_t)(n.n - 9223372036854775808.0) + (1ull << 63) : (uint64_t)n.n;
+          uint64_t b = n.bits;
           return "vec2u(" + u32Lit((double)(uint32_t)b) + ", " + u32Lit((double)(uint32_t)(b >> 32)) + ")";
         }
         if (n.ty == F16) return n.a ? "(" + lit(n.n) + "h)" : lit(n.n) + "h";
@@ -2833,7 +2866,7 @@ static void unitState(StateIO& io, std::shared_ptr<const gpu::Unit>& p) {
   io.raw(has);
   if (!has) return;
   gpu::Unit u = io.loading ? gpu::Unit{} : *p;
-  io.each(u.nodes, [&](gpu::Node& n) { io.raw(n.op), io.raw(n.ty), io.raw(n.a), io.raw(n.b), io.raw(n.k), io.raw(n.nk), io.raw(n.line), io.raw(n.n), io.str(n.s); });
+  io.each(u.nodes, [&](gpu::Node& n) { io.raw(n.op), io.raw(n.ty), io.raw(n.a), io.raw(n.b), io.raw(n.k), io.raw(n.nk), io.raw(n.line), io.raw(n.n), io.raw(n.bits), io.str(n.s); });
   io.pods(u.kids), io.pods(u.vals), io.pods(u.folds), io.pods(u.uniform);
   io.each(u.structs, [&](gpu::Struct& s) {
     io.str(s.name), io.each(s.fields, [&](auto& f) { io.str(f.first), io.raw(f.second); }), io.each(s.attrs, [&](std::string& a) { io.str(a); });

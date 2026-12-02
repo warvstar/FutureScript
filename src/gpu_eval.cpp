@@ -72,10 +72,6 @@ W toU32(float f) {  // WGSL's u32(f): toward zero, within 0 .. the largest f32 b
 // ---- 64-bit whole numbers: two words, low then high (WGSL's vec2u, as wgsl.cpp's fut_int64 does them) ----
 uint64_t U64of(const W* w) { return w[0] | (uint64_t)w[1] << 32; }
 void put64(W* w, uint64_t v) { w[0] = (W)v, w[1] = (W)(v >> 32); }
-uint64_t litBits(double n, int t) {  // a literal's bits (a u64's past 2^63 too)
-  if (t == I64) return (uint64_t)(int64_t)n;
-  return n >= 9223372036854775808.0 ? (uint64_t)(n - 9223372036854775808.0) + (1ull << 63) : (uint64_t)n;
-}
 // a conversion where one side is 64-bit: between them the same bits; from a u32 widened, an i32 sign-extended; from an
 // f32 toward zero with saturation; to a u32 or i32 the low word; to an f32 the nearest representable value
 void conv64(int to, int from, const W* in, W* out) {
@@ -405,7 +401,7 @@ struct Run {
     if (n.op != LIT && u.folds[x]) { *out = n.ty == BOOL ? (W)(fold(x) != 0) : B((float)fold(x)); return; }
     switch (n.op) {
       case LIT:
-        if (isWide(n.ty)) return put64(out, litBits(n.n, n.ty));
+        if (isWide(n.ty)) return put64(out, n.bits);
         *out = n.ty == BOOL || isInt(n.ty) ? (W)(int64_t)n.n : B(lit(n.n));
         return;
       case LOCAL: memcpy(out, fr->w + (*fr->at)[n.a], 4 * words(n.ty)); return;
@@ -1508,7 +1504,7 @@ struct Gang {
     switch (n.op) {
       case LIT: {
         W w[2] = {n.ty == BOOL || isInt(n.ty) ? (W)(int64_t)n.n : B(lit(n.n)), 0};
-        if (isWide(n.ty)) put64(w, litBits(n.n, n.ty));
+        if (isWide(n.ty)) put64(w, n.bits);
         return broadcast(m, w, isWide(n.ty) ? 2 : 1, out);
       }
       case GVAR: {
@@ -3392,8 +3388,8 @@ V n_ones(V x) { return n_filled(x, 1); }  // an exclusive product's
 }  // namespace
 uint64_t cpuScalarConstant(const Unit& u, int index) {
   const Node& n = u.nodes[index];
+  if (isWide(n.ty)) return n.bits;
   double d = n.op == GVAR ? u.tables[n.a].vals[0] : n.op == LIT ? n.n : Run{u}.fold(index);
-  if (isWide(n.ty)) return litBits(d, n.ty);
   if (n.ty == BOOL) return boxb(d != 0);
   if (n.ty == U32) return (uint32_t)(int64_t)d;
   if (n.ty == I32) return (uint64_t)(int64_t)(int32_t)(int64_t)d;

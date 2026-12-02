@@ -371,8 +371,9 @@ Step 3, under way:
   OSR's entry checked a u64 local to be a number (tier 1 marks its slot as one) and then a Wide, so it failed every
   time and the loop stayed in tier 1: a u64 loop in one long call 72 -> 1.4 ns a step. Not yet: fields, lists and gpu
   buffers of u64 (each a box), and a u64 passed or returned (boxed at the call).
-- Not yet for u64/i64: a literal past 2^53 as a call's argument rounds (`f(u64(...))` is exact;
-  the compiler doesn't know the callee's types there), in a list literal argument too. No `u64s` buffer.
+- A literal past 2^53 retains its exact value at a known 64-bit function boundary, including within
+  list and shape literals. GPU functions read the same integer token and carry its exact words into WGSL.
+  Calls whose parameter types are unknown still need `u64(...)` or `i64(...)` for exact literals. No `u64s` buffer.
 - The float-int boundary and what lists, maps and shapes hold (the rules above): a float into an integer place
   converts when it runs if whole; an f32 or a fraction there is a compile error (`intPlace`: a typed var's value or
   store, a typed fn's result; not in gpu fns, whose `var k: u32 = x` truncates as WGSL's conversion does). A list or
