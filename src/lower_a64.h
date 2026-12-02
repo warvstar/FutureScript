@@ -264,6 +264,12 @@ struct Lower : Alloc {
         E(fcvtds(d, a)), putD(v, d);
         return;
       }
+      case ir::WIDEV: {
+        if (dead) return;
+        u32 a = getX(i.a, 9), d = dstX(v);
+        E(andaddr(9, a)), E(ldr(d, 9, 8));
+        return putX(v, d);
+      }
       case ir::FMOD: {  // a - b * floor(a / b), as rt_binop (d17: the scratch between)
         if (dead) return;
         u32 a = getD(i.a, 0), b = getD(i.b, 1), d = dstD(v);
@@ -275,7 +281,7 @@ struct Lower : Alloc {
         u32 a = getX(i.a, 9), b = getX(i.b, 10), d = dstX(v);
         if (i.sub == O_U32 || i.sub == O_I32) E(i.sub == O_U32 ? uxtw(d, a) : sxtw(d, a));
         else if (i.sub <= O_MUL) E(i.sub == O_ADD ? addr(d, a, b) : i.sub == O_SUB ? sub(d, a, b) : mulr(d, a, b));
-        else E(i.sub == O_BAND ? andr(d, a, b) : i.sub == O_BOR ? orr(d, a, b) : i.sub == O_BXOR ? eor(d, a, b) : i.sub == O_SHL ? lslv(d, a, b) : asrv(d, a, b));
+        else E(i.sub == O_BAND ? andr(d, a, b) : i.sub == O_BOR ? orr(d, a, b) : i.sub == O_BXOR ? eor(d, a, b) : i.sub == O_SHL ? lslv(d, a, b) : i.flags & 2 ? lsrv(d, a, b) : asrv(d, a, b));
         putX(v, d);
         return;
       }

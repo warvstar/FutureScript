@@ -346,8 +346,18 @@ Step 3, under way:
   compiler knows the u64 (`var k: u64`), a literal or untyped number adapts; where it can't, adapting would make `x + 1`
   mean two things, and tier 1 proves an operand of `<` or `&` a number when the other side is one (`proveOperands`),
   which a silent adapt would break. `==` and `-k` work either way. `expect` compares as typed code does.
-- Not yet for u64/i64: every operation allocates a box (an FNV-64 loop: one box per step); the IR I64 kind keeps them
-  in registers, boxing where one escapes. A literal past 2^53 as a call's argument rounds (`f(u64(...))` is exact;
+- u64 and i64 raw in the optimizing tier (every arch): a u64's or i64's `+ - * & | ^ << >>` (`op | O_W64`) is an
+  IBIN on the 64 bits (flags 2: `>>` unsigned, a u64's), its result boxed by a HELPER H_WIDE {raw, sign} (`wideOp` in
+  gen_ir.h). Each side: a Wide constant or a whole number constant in range is a raw constant; a box's raw value; a
+  value typed u64/i64 checked a Wide (C_KIND) and read (WIDEV); anything else checked a whole number (a u64's at or
+  above 0). Shift counts are taken mod 64. `Passes::wideBoxes` then keeps phis of boxes of one sign raw (each use of
+  one: its raw copy, a check that it is a Wide folded true, or a box made just there: before the user, or at the end of
+  a phi's predecessor), and drops boxes nothing uses; OSR's entry and native re-entry check a u64/i64 local once
+  (`typedInts`). On wasm a box only REENTER reads is made in its rare call's way. An FNV-64 loop over a string: 177 ->
+  47 ms natively (what remains is `s.byte`), 516 -> 99 on wasm; with a constant byte, 7 ms native, 367 -> 17 wasm.
+  `FUT_OPT_NOWIDE` turns it off. Not yet: `/` and `%` (the helper), comparisons (`<` on two u64s takes the helper),
+  fields, lists and gpu buffers of u64 (each a box), and a u64 passed or returned (boxed at the call).
+- Not yet for u64/i64: a literal past 2^53 as a call's argument rounds (`f(u64(...))` is exact;
   the compiler doesn't know the callee's types there), in a list literal argument too. No `u64s` buffer.
 - The float-int boundary and what lists, maps and shapes hold (the rules above): a float into an integer place
   converts when it runs if whole; an f32 or a fraction there is a compile error (`intPlace`: a typed var's value or

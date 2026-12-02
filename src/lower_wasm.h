@@ -80,6 +80,7 @@ struct LowerWasm : Passes {
     if (isConst(v)) {
       uint64_t bits = v ? (uint64_t)f.ins[v].k : 0;
       if (want == F64) return f64c(bits);
+      if (v && want == I64 && (f.ins[v].flags & 2)) return i64c((int64_t)bits);  // (a raw integer, never an object's bits)
       if (want == I32) return i32c((int32_t)bits);
       return vconst(bits);
     }
@@ -198,7 +199,28 @@ struct LowerWasm : Passes {
     if (i.op == ir::PHI) return;
     if (i.a > 0) fn(R(i.a));
     if (i.b > 0) fn(R(i.b));
-    for (int a : i.args) if (a > 0) fn(R(a));
+    for (int a : i.args)
+      if (a > 0) {
+        fn(R(a));
+        if (i.op == ir::REENTER && reBox[R(a)]) for (int x : f.ins[R(a)].args) if (x > 0) fn(R(x));  // (made there)
+      }
+  }
+  // A u64's or i64's box (H_WIDE) only REENTERs use: made in their rare call's way, not each time round
+  std::vector<char> reBox;
+  void reBoxes() {
+    size_t n = f.ins.size();
+    reBox.assign(n, 0);
+    std::vector<char> other(n, 0), byRe(n, 0);
+    for (size_t v = 1; v < n; v++) {
+      const Ins& i = f.ins[v];
+      if (f.fwd[v] >= 0 || i.block < 0) continue;
+      auto mark = [&](int a) { if (a > 0) (i.op == ir::REENTER ? byRe : other)[R(a)] = 1; };
+      if (i.a > 0) mark(i.a);
+      if (i.b > 0) mark(i.b);
+      for (int a : i.args) mark(a);
+    }
+    for (size_t v = 1; v < n; v++)
+      reBox[v] = f.fwd[v] < 0 && f.ins[v].op == ir::HELPER && f.ins[v].sub == H_WIDE && byRe[v] && !other[v];
   }
   // Safepoints: where the collector may run (a call, a helper, the slow path of a generic operation)
   static bool gcPoint(const Ins& i) {
@@ -223,6 +245,7 @@ struct LowerWasm : Passes {
   std::map<int, std::vector<int>> dEntry;    // a D block entered from S -> the values made in S it stores
   int nslots = 0;
   void liveness() {
+    reBoxes();
     size_t n = f.ins.size(), nw = (n + 63) / 64, nb = f.blocks.size();
     using Set = std::vector<uint64_t>;
     auto on = [](Set& s, int v) { s[v >> 6] |= 1ull << (v & 63); };
@@ -605,9 +628,10 @@ struct LowerWasm : Passes {
         if (i.sub == O_U32) push(i.a, I64), i64c(0xffffffff), op(I64_AND);
         else if (i.sub == O_I32) push(i.a, I64), op(I64_EXTEND32_S);
         else push(i.a, I64), push(i.b, I64), op(i.sub == O_ADD ? I64_ADD : i.sub == O_SUB ? I64_SUB : i.sub == O_MUL ? I64_MUL : i.sub == O_BAND ? I64_AND
-                                                 : i.sub == O_BOR ? I64_OR : i.sub == O_BXOR ? I64_XOR : i.sub == O_SHL ? I64_SHL : I64_SHR_S);
+                                                 : i.sub == O_BOR ? I64_OR : i.sub == O_BXOR ? I64_XOR : i.sub == O_SHL ? I64_SHL : i.flags & 2 ? I64_SHR_U : I64_SHR_S);
         return def(v);
       case ir::NUMOF: if (!live) return; push(i.a, F64); return def(v);
+      case ir::WIDEV: if (!live) return; push(i.a, I64), set(R0), addr(R0), mem(I64_LOAD, 3, 8); return def(v);
       case ir::BIN:
         if (i.flags == 3 && i.sub >= O_EQ && i.sub <= O_GE) {
           if (!live) return;
@@ -644,6 +668,7 @@ struct LowerWasm : Passes {
         callH(i.sub);
         return def(v);
       case ir::HELPER: {
+        if (reBox[v]) return;  // (REENTER makes it)
         const char* s = HSIG[i.sub];
         for (int j = 0; s[j] != ':'; j++) j < (int)i.args.size() ? push(i.args[j], s[j] == 'i' ? I32 : I64) : (void)(s[j] == 'i' ? i32c(0) : i64c(0));
         callH(i.sub);
@@ -787,7 +812,14 @@ struct LowerWasm : Passes {
         u32 c = reL.at(v), base = f.osrBlock >= 0 ? SP : FP;
         get(c), i32c(1), op(I32_ADD), op(LOCAL_TEE), u(c), i32c(0xffff), op(I32_AND), op(I32_EQZ), open(IF, VOID, UNLIKELY);
         // (the code first: it compiled only if this loop's frame is tier 1's, which then has room for what goes there)
-        rareStores(v), i32c((int32_t)(uintptr_t)i.k), i32c((int32_t)i.k2), callH(H_OSR), op(LOCAL_TEE), u(T), open(IF, VOID, UNLIKELY);
+        rareStores(v);
+        for (int a : i.args)  // (each stored for the collector as made: the next may run it, or H_OSR)
+          if (a > 0 && reBox[R(a)]) {
+            int x = R(a);
+            push(f.ins[x].args[0], I64), push(f.ins[x].args[1], I64), callH(H_WIDE), set((u32)loc[x]);
+            if (slot[x] >= 0) spill(x);
+          }
+        i32c((int32_t)(uintptr_t)i.k), i32c((int32_t)i.k2), callH(H_OSR), op(LOCAL_TEE), u(T), open(IF, VOID, UNLIKELY);
         for (int s = 0; s < (int)i.args.size(); s++) {
           int a = R(i.args[s]);
           s < f.npar ? get(W) : get(base);

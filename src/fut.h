@@ -441,7 +441,7 @@ const std::string& symName(int);
 
 // ---- the VM block pinned in x28; JIT code reaches helpers and globals with one ldr ----
 enum Helper { H_POLL, H_STACK, H_BINOP, H_GETF, H_SETF, H_GETI, H_SETI, H_PREP, H_LIST, H_ITER, H_NUMCHK, H_UNDEF,
-              H_MAP, H_CLOSURE, H_STALE, H_ECHO, H_FFI, H_YIELD, H_HOT, H_THROW, H_CAPSET, H_TXUNWIND, H_TYPECHK, H_EFFECT, H_INVENTER, H_PRINTARGS, H_FORMAT, H_FUEL, H_BUDGET, H_OSR, H_FILL, H_STRESS, H_DEOPT, NH };
+              H_MAP, H_CLOSURE, H_STALE, H_ECHO, H_FFI, H_YIELD, H_HOT, H_THROW, H_CAPSET, H_TXUNWIND, H_TYPECHK, H_EFFECT, H_INVENTER, H_PRINTARGS, H_FORMAT, H_FUEL, H_BUDGET, H_OSR, H_FILL, H_STRESS, H_DEOPT, H_WIDE, NH };
 struct FormatSpec {
   static constexpr uint16_t noPrecision = UINT16_MAX, maxPrecision = 1000;
   enum { Sign = 1, Zero = 2, Group = 4 };
@@ -1138,6 +1138,7 @@ constexpr u32 orr(u32 d, u32 n, u32 m) { return 0xaa000000 | m << 16 | n << 5 | 
 constexpr u32 eor(u32 d, u32 n, u32 m) { return 0xca000000 | m << 16 | n << 5 | d; }
 constexpr u32 lslv(u32 d, u32 n, u32 m) { return 0x9ac02000 | m << 16 | n << 5 | d; }  // d = n << (m & 63)
 constexpr u32 asrv(u32 d, u32 n, u32 m) { return 0x9ac02800 | m << 16 | n << 5 | d; }  // d = n >> (m & 63), signed
+constexpr u32 lsrv(u32 d, u32 n, u32 m) { return 0x9ac02400 | m << 16 | n << 5 | d; }  // d = n >> (m & 63), unsigned
 constexpr u32 frintm(u32 d, u32 n) { return 0x1e654000 | n << 5 | d; }                 // d = floor(n)
 constexpr u32 ldar(u32 t, u32 n) { return 0xc8dffc00 | n << 5 | t; }  // load-acquire
 constexpr u32 fneg(u32 d, u32 n) { return 0x1e614000 | n << 5 | d; }

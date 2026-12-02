@@ -313,6 +313,12 @@ struct Lower : Alloc, Asm<Lower> {
         cvtss2sd(d, a);
         return putD(v, d);
       }
+      case ir::WIDEV: {
+        if (dead) return;
+        u32 a = getX(i.a, RAX), d = dstX(v);
+        addr(R11, a), ld(d, mem(R11, 8));
+        return putX(v, d);
+      }
       case ir::FMOD: {  // a - b * floor(a / b), as rt_binop (xmm2: the scratch between)
         if (dead) return;
         u32 a = getD(i.a, 0), b = getD(i.b, 1), d = dstD(v);
@@ -328,7 +334,7 @@ struct Lower : Alloc, Asm<Lower> {
         if (i.sub == O_U32) mov32(R11, R11);
         else if (i.sub == O_I32) rr(0, 1, {0x63}, R11, R11);  // movsxd
         else if (i.sub == O_MUL) rr(0, 1, {0x0f, 0xaf}, R11, b);  // imul r11, b
-        else if (i.sub == O_SHL || i.sub == O_SHR) mov(RCX, b), shiftCl(i.sub == O_SHL ? SHL : SAR, R11);
+        else if (i.sub == O_SHL || i.sub == O_SHR) mov(RCX, b), shiftCl(i.sub == O_SHL ? SHL : i.flags & 2 ? SHR : SAR, R11);
         else alu(i.sub == O_ADD ? ADD : i.sub == O_SUB ? SUB : i.sub == O_BAND ? AND : i.sub == O_BOR ? OR : XOR, R11, b);
         mov(d, R11);
         return putX(v, d);

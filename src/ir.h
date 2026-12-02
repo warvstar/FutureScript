@@ -33,7 +33,8 @@ enum Op : uint8_t {
   FWIDEN,  // a, a single (ty F32), as the number (exact)
   FMOD,    // a % b, numbers, as rt_binop: a - b * floor(a / b) (no fused multiply)
   IBIN,    // sub: O_BAND..O_SHR; a, b raw integers (INTOF of whole numbers, C_WHOLE checked; a shift's b in 0..63,
-           // C_INBOUNDS checked), as rt_binop computes them in 64 bits; a raw integer (FOFI makes it the number).
+           // C_INBOUNDS checked), as rt_binop computes them in 64 bits; a raw integer (FOFI makes it the number); flags 2:
+           // O_SHR unsigned (a u64's).
            // Also O_ADD O_SUB O_MUL (64 bits, wrapping), and O_U32 / O_I32: a's low 32 bits, as a u32 / an i32 (b unused)
   BIN,    // sub: any operator, as rt_binop; flags: 1 a is a number, 2 b is; a number fast path inline
   NEG,     // -a, a maybe not a number (rt_binop raises)
@@ -95,6 +96,8 @@ enum Op : uint8_t {
   REENTER,    // wasm, at a back-edge of loop k2 (Loop::ord) of tier k: now and then, the code compiled to be entered at
               // that loop's top (OSR), given args, the frame slots' values as tier 1 keeps them: so that code V8
               // compiled again (optimized) is entered while this call goes on (lower_wasm.h)
+  WIDEV,      // the 64 bits of Wide a (a C_KIND branch dominating it checked a is one), a raw integer; H_WIDE (a HELPER:
+              // args {raw, sign}) boxes one (Passes::wideBoxes keeps a u64 or i64 raw between)
   BUFBASE,    // buffer a's numbers (a raw address; a C_KIND branch dominating it checked a is a buffer)
   BUFLEN,     // buffer a's length (its numbers), a number; sub 4: as a raw integer
   VLOOP,      // a loop's iterations from args[0] (a raw integer) while below args[1], several at once (Func::vloops[k]:

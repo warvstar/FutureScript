@@ -1047,6 +1047,7 @@ static V rt_fill(V l, V v, int64_t i, int64_t n) {
   return l;
 }
 // FUT_DEOPT_STRESS=N[,seed]: 0 one time in N, at random, which fails the guard it precedes (Passes::stressGuards)
+static V rt_wide(int64_t v, int64_t sign) { return newWide((uint64_t)v, sign); }  // H_WIDE: the optimizing tier's u64 or i64, boxed
 static V rt_stress() {
 #if __wasm__
   return 1;
@@ -1776,7 +1777,7 @@ void rtInit() {
                  (void*)rt_seti, (void*)rt_prep, (void*)rt_list, (void*)rt_iter, (void*)rt_numchk, (void*)rt_undef,
                  (void*)rt_map, (void*)rt_closure, (void*)rt_stale, (void*)rt_echo, nullptr, (void*)rt_yield, nullptr, (void*)rt_throw};
   h[H_PRINTARGS] = (void*)rt_printArgs;
-  h[H_FILL] = (void*)rt_fill, h[H_STRESS] = (void*)rt_stress;
+  h[H_FILL] = (void*)rt_fill, h[H_STRESS] = (void*)rt_stress, h[H_WIDE] = (void*)rt_wide;
   memcpy(vm->helpers, h, sizeof h);  // H_FFI and H_HOT: platformInit
   vm->helpers[H_FORMAT] = (void*)rt_format;
   identCode = callable<+[](V self) { return self; }>();

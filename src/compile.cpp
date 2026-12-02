@@ -1236,7 +1236,7 @@ struct Compiler : Gen, Namespaces {
       if (!rKind && rt.t == T_ID && prev.p == rt.p) heldMix(op, rh, lk, opTok);
     }
     int kop = typedOp(op, lk, rKind, res, opTok);
-    kindSides = typedKind(lk) | typedKind(rKind) << 1;
+    kindSides = sidesOf(lk, rKind);
     binop(kop, lnum, rnum), proveOperands(kop, lnum, rnum, lh, rh), kindSides = 0;
     ek = res;
     // a number: arithmetic on numbers; a u32's, i32's or f32's operator; & | ^ << >> with a number side (two u64s give one)
@@ -1251,6 +1251,11 @@ struct Compiler : Gen, Namespaces {
   static bool intKind(char k) { return k == 'w' || k == 'j'; }
   static bool wideKind(char k) { return k == 'Q' || k == 'J'; }
   static bool typedKind(char k) { return intKind(k) || k == 'g'; }  // an operator with such a side is its type's
+  // compile.h kindSides: 1, 2 the left's, right's type known (u32, i32, f32); 4 an i64's operator; 8, 16 the left, the
+  // right a u64 or i64 by its type
+  static int sidesOf(char l, char r) {
+    return typedKind(l) | typedKind(r) << 1 | (l == 'J' || (!wideKind(l) && r == 'J')) << 2 | wideKind(l) << 3 | wideKind(r) << 4;
+  }
   static const char* kindName(char k) {
     return k == 'w' ? "u32" : k == 'j' ? "i32" : k == 'g' ? "f32" : k == 'Q' ? "u64" : k == 'J' ? "i64" : "num";
   }
@@ -3487,7 +3492,7 @@ struct Compiler : Gen, Namespaces {
       wantWide = 0;
       char res;
       if (int kop = typedOp(op, lk, rKind, res, opTok); kop != op) {  // a u32's or i32's: wraps (rt_binop)
-        kindSides = typedKind(lk) | typedKind(rKind) << 1;
+        kindSides = sidesOf(lk, rKind);
         ldl(0, v.a), binop(kop, v.num, false), kindSides = 0, storeCheck(ty, false), stl(0, v.a);
         if (!(kop & O_W64)) prove(v.a);  // (a u64's gives a u64)
         return;

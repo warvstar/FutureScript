@@ -399,8 +399,63 @@ struct Gen : CState {
     if (i.op == ir::FROUND || i.op == ir::CONST) return v;
     return add({.op = ir::FROUND, .ty = ir::NUM, .flags = 1, .a = v});
   }
+  // A raw 64-bit integer constant (flags 2: never a value's bits, so lower_wasm.h doesn't take it for an object's)
+  int rawK(int64_t k) { return add({.op = ir::CONST, .ty = ir::ANY, .flags = 2, .k = k}); }
+  // A u64's or i64's + - * & | ^ << >> where pass 1 speculates: on raw integers, boxed after (H_WIDE; Passes::wideBoxes
+  // drops the boxes a later use unboxes, and keeps loops' values raw). A side the compiler knows is a u64 or i64 is a
+  // Wide (C_KIND checked: a failure is pass 2), a u32 or i32 a whole number, a literal its bits; anything else (an
+  // untyped side, which converts when it runs), / and %: rt_binop.
+  int wideOp(int op, int a, int b, bool lnum, bool rnum) {
+    int base = op & 31;
+    bool sign = kindSides & 4, shift = base == O_SHL || base == O_SHR;
+    if (!(pass == 1 && speculate) || !(base <= O_MUL || (base >= O_BAND && base <= O_SHR)) || base == O_DIV || base == O_MOD) return -1;
+    auto side = [&](int v, bool wide, bool known, bool proven, bool count) -> int {
+      v = fn.R(v);
+      const ir::Ins& c = fn.ins[v];
+      if (c.op == ir::CONST && c.ty != ir::NUM && !(c.flags & 2) && is((V)c.k, K::Wide)) {
+        const Wide* w = (const Wide*)obj((V)c.k);
+        return count || w->sign() == sign ? rawK((int64_t)w->v) : -1;
+      }
+      if (c.op == ir::CONST && isNum((V)c.k)) {
+        double d = num((V)c.k);
+        if (d != std::trunc(d)) return -1;
+        if (count) return d >= 0 && d < 64 ? rawK((int64_t)d) : -1;
+        if (sign) return d >= -9223372036854775808.0 && d < 9223372036854775808.0 ? rawK((int64_t)d) : -1;
+        return d >= 0 && d < 18446744073709551616.0 ? rawK((int64_t)(uint64_t)d) : -1;
+      }
+      if (wide) {
+        if (c.op == ir::HELPER && c.sub == H_WIDE) return c.args[0];
+        targets[seq - 1].push_back(fn.branch({.sub = ir::C_KIND, .a = v, .k = (int64_t)K::Wide}));
+        return add({.op = ir::WIDEV, .a = v});
+      }
+      int x = proven ? v : guardNum(v);
+      if (known) return rawWhole(x);  // (a u32 or i32: whole, and in range by its type)
+      // an untyped side, which rt_binop converts: a number, whole, in an i64's range (a u64's: 0 to 2^63); a count,
+      // any whole number (mod 64); else pass 2, which converts it or raises
+      if (!sign && !count) targets[seq - 1].push_back(fn.branch({.sub = ir::C_CMP, .flags = 3, .a = x, .b = fn.konst(box(0.0)), .k = O_GE}));
+      return rawWhole(x);
+    };
+    // (a side that can't be taken is found before any code: the left's tried first only when the right's can be too)
+    auto can = [&](int v, bool wide, bool known, bool count) {
+      const ir::Ins& c = fn.ins[fn.R(v)];
+      if (c.op == ir::CONST) {
+        if (c.ty != ir::NUM && !(c.flags & 2) && is((V)c.k, K::Wide)) return count || ((const Wide*)obj((V)c.k))->sign() == sign;
+        if (!isNum((V)c.k)) return false;
+        double d = num((V)c.k);
+        return d == std::trunc(d) && (count ? d >= 0 && d < 64 : sign ? d >= -9223372036854775808.0 && d < 9223372036854775808.0 : d >= 0 && d < 18446744073709551616.0);
+      }
+      return true;
+    };
+    bool lw = kindSides & 8, rw = kindSides & 16, lk = kindSides & 1, rk = kindSides & 2;
+    if (shift && !lw) return -1;
+    if (!can(a, lw, lk, false) || !can(b, rw, rk, shift)) return -1;
+    int x = side(a, lw, lk, lnum, false), y = side(b, rw, rk, rnum, shift);
+    if (shift) y = add({.op = ir::IBIN, .sub = O_BAND, .a = y, .b = rawK(63)});
+    int r = add({.op = ir::IBIN, .sub = (uint8_t)base, .flags = uint8_t(base == O_SHR && !sign ? 2 : 0), .a = x, .b = y});
+    return add({.op = ir::HELPER, .sub = (uint8_t)H_WIDE, .args = {r, rawK(sign)}});
+  }
   int typedOp(int op, int a, int b, bool lnum, bool rnum) {
-    if (op & O_W64) return -1;  // (a u64's or i64's: rt_binop)
+    if (op & O_W64) return wideOp(op, a, b, lnum, rnum);
     int base = op & 31;
     if ((op & O_F32) == O_F32) {  // an f32's + - * /: each side rounded, then the result (% and a string's +: rt_binop)
       if (base > O_DIV || !(pass == 1 && speculate)) return -1;
@@ -522,11 +577,19 @@ struct Gen : CState {
   void ifEnd(int e) { if (e >= 0) fn.label(std::array<int, 1>{e}); }
   // Where a loop is entered from tier 1's frame or pass 2 (OSR, re-entry): a local declared u32 or i32, checked once to
   // be one (whole, in range, not -0; a failure: pass 2 here), is given as that type's arithmetic gives it, so the
-  // loop's phi of it is a raw integer (Passes::rangeFolds), the number made from it only where used
+  // loop's phi of it is a raw integer (Passes::rangeFolds), the number made from it only where used; a u64's or i64's
+  // Wide is unboxed and boxed again, so its phi is raw too (Passes::wideBoxes)
   void typedInts() {
     for (const auto& L : F->locals) {
       if (L.home >= F->depth || (L.ty & TY_OPT) || (L.ty & 15) != TY_EXT) continue;
       const TypeDesc* d = typeDesc(L.ty);
+      if (d && (d->k == 'Q' || d->k == 'J')) {  // a u64 or i64: a Wide (checked), boxed again here, so it is raw after
+        int v = fn.read(hv(L.home));
+        targets[seq - 1].push_back(fn.branch({.sub = ir::C_KIND, .a = v, .k = (int64_t)K::Wide}));
+        int x = add({.op = ir::WIDEV, .a = v});
+        fn.write(hv(L.home), add({.op = ir::HELPER, .sub = (uint8_t)H_WIDE, .args = {x, rawK(d->k == 'J')}}));
+        continue;
+      }
       if (!d || (d->k != 'w' && d->k != 'j')) continue;
       bool i32 = d->k == 'j';
       int v = guardNum(fn.read(hv(L.home)));
@@ -944,6 +1007,11 @@ struct Gen : CState {
     char whole = wholeType(t);
     if (whole == 'w' || whole == 'j') tick();
     int v = rd(0);
+    if (char w = wholeType(t); (w == 'Q' || w == 'J')) {  // a box this code made of that kind is one already
+      const ir::Ins& c = fn.ins[fn.R(v)];
+      if (c.op == ir::HELPER && c.sub == H_WIDE && fn.ins[fn.R(c.args[1])].k == (w == 'J')) return;
+      if (c.op == ir::CONST && c.ty != ir::NUM && !(c.flags & 2) && is((V)c.k, K::Wide) && ((const Wide*)obj((V)c.k))->sign() == (w == 'J')) return;
+    }
     if (convertingType(t) && !f32Type(t)) {  // (a u64, an i64, a u64? or f32?: the value the helper gives)
       auto k = [&](int64_t c) { return add({.op = ir::CONST, .ty = ir::ANY, .k = c}); };
       return wr(0, add({.op = ir::HELPER, .sub = (uint8_t)H_TYPECHK, .args = {v, k((int64_t)t), k(site)}}));

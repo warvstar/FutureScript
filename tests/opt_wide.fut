@@ -67,3 +67,16 @@ print(keyed({k: 4294967296, w: 0.1}))  // expect: [0, 0.10000000149011612]
 var made = [1, 2]
 print(tryIt(fn() { return total(made) }))  // expect: argument 'xs' of total() must be list<u64>: [0] must be u64, got the number 1 (a number inside a list, map or shape stays as it is, since other code may hold it too: write the literal where the type is, var xs: list<u64> = [...], or convert each, lists.map(xs, u64))
 print([total([u64(1), u64(2)]), typeOf(made[0]), tryIt(fn() { ks.push(-1) })])  // expect: [3, "number", "cannot store the number -1 in this list: it has been list<u64> since it passed as var 'ks', so what it holds must be u64"]
+// in the optimizing tier a u64's or i64's + - * & | ^ << >> is on raw integers, the box made only where a value is
+// used as one (a loop's values raw): the same values at the edges, an untyped side (a number, or a Wide: pass 2), a box
+// each time one escapes, entered mid-loop (OSR) too
+fn mixU(n, x): u64 { var h: u64 = 18446744073709551557 for i in 0..n { h = (h ^ x) * 0x100000001b3 + (h >> 61) - (h << 3) | 1 } return h }
+fn mixI(n, x): i64 { var h: i64 = -9223372036854775807 for i in 0..n { h = (h + x) * 3 & (h >> 2) ^ (h << 65) } return h }
+fn shifts(a: u64, b: i64, k) { return [a >> k, b >> k, a << k, b << k] }
+fn keep(n) { var h: u64 = 1 var out = [] for i in 0..n { h = h * 3 + i out.push(h) } return [h, out[n - 1], typeOf(out[0])] }
+for r in 0..3000 { mixU(5, r) mixI(5, r) shifts(r, -r, r % 70) keep(4) }
+print([mixU(10, 7), mixI(10, -3), mixU(3, u64(18446744073709551615)), mixI(4, i64(-5))])  // expect: [7055947625796597673, -4611686018427386752, 667469533803255935, 7782220156096217106]
+print([shifts(18446744073709551615, -9223372036854775808, 63), shifts(1, -1, 64), shifts(1, -1, 65), keep(50)])  // expect: [[1, -1, 9223372036854775808, 0], [1, -1, 1, -1], [0, -1, 2, -2], [12172405140888050850, 12172405140888050850, "u64"]]
+print([tryIt(fn() { return mixU(3, 1.5) }), tryIt(fn() { return mixU(3, -1) }), tryIt(fn() { return mixU(3, "s") })])  // expect: ["the right side of ^ must be a u64 (it meets one), got the number 1.5", "the right side of ^ must be a u64 (it meets one), got the number -1", "bad operands for '^': u64 and string"]
+fn longW(n) { var h: u64 = 7 var g: i64 = -7 var c = 0 while c < n { h = h * 6364136223846793005 + 1442695040888963407 g = g * 3 - c c += 1 } return [h, g] }
+print(longW(300000))  // expect: [2327791245126927335, 137720857258396425]

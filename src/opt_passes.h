@@ -205,7 +205,7 @@ struct Passes {
     switch (i.op) {
       case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::FROUND: case ir::FWIDEN: case ir::FMOD: case ir::IBIN: case ir::NUMOF: case ir::GETSLOT:
       case ir::SLOTS: case ir::ADDI: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::GLOAD: case ir::NOT: case ir::JMP: case ir::LISTBASE: case ir::LISTLEN:
-      case ir::ELEM: case ir::BUFBASE: case ir::BUFLEN: return true;
+      case ir::ELEM: case ir::BUFBASE: case ir::BUFLEN: case ir::WIDEV: return true;
       case ir::BIN: return i.flags == 3;
       case ir::BRANCH: return (i.sub != ir::C_CMP || i.flags == 3) && i.sub != ir::C_POLL && i.sub != ir::C_ENTRY && i.sub != ir::C_EPOCH;
       default: return false;
@@ -558,7 +558,7 @@ struct Passes {
     // A phi in that range of such results and constants (an i32 counter): its raw copy, the number made from it (so
     // INTOF of it folds: rawFolds), and its comparisons with constants or such results on the raw integers
     auto rawK = [&](int64_t k) {
-      f.ins.push_back({.op = ir::CONST, .ty = ir::ANY, .k = k}), f.fwd.push_back(-1);
+      f.ins.push_back({.op = ir::CONST, .ty = ir::ANY, .flags = 2, .k = k}), f.fwd.push_back(-1);
       int c = (int)f.ins.size() - 1;
       f.ins[c].block = 0, f.ins[c].line = f.line;
       auto& code = f.blocks[0].code;
@@ -1829,7 +1829,7 @@ struct Passes {
     std::map<std::pair<int64_t, int>, int> first;
     for (int v = 1; v < (int)f.ins.size(); v++)
       if (f.ins[v].op == ir::CONST && f.fwd[v] < 0)
-        if (auto [it, fresh] = first.try_emplace({f.ins[v].k, f.ins[v].ty}, v); !fresh) f.fwd[v] = it->second;
+        if (auto [it, fresh] = first.try_emplace({f.ins[v].k, f.ins[v].ty | (f.ins[v].flags & 2) << 4}, v); !fresh) f.fwd[v] = it->second;
   }
   void prune() {  // edges from blocks nothing reaches go, and their phi arguments (OSR: the code before the loop)
     for (size_t b = 0; b < f.blocks.size(); b++) {
@@ -1970,6 +1970,146 @@ struct Passes {
       }
     }
   }
+  // u64s and i64s raw (after split(): an edge into phis from a branch has a block of its own). gen_ir.h's wideOp
+  // computes on raw integers and boxes each result (H_WIDE); here a box's unboxing (WIDEV) is the raw value it boxed, a
+  // check that it is a Wide true, and a phi of boxes (or of such phis) of one sign a raw phi: each other use of it is
+  // given a box of its own made just before it (a phi's: at the end of the block it comes from). A box nothing uses goes.
+  bool isBox(int v) { return v > 0 && f.ins[v].op == ir::HELPER && f.ins[v].sub == H_WIDE && f.ins[v].args.size() == 2; }
+  void wideBoxes() {
+    reach();
+    int n = (int)f.ins.size();
+    bool any = false;
+    for (int v = 1; v < n && !any; v++) any = f.fwd[v] < 0 && isBox(v);
+    if (!any) return;
+    // a box: H_WIDE's; or a Wide constant; or a u64's or i64's type check (H_TYPECHK gives the Wide it stores)
+    auto wideConst = [&](int v) { const Ins& i = f.ins[v]; return v > 0 && i.op == ir::CONST && i.ty == ir::ANY && !(i.flags & 2) && is((V)i.k, K::Wide); };
+    auto checked = [&](int v) -> char {
+      const Ins& i = f.ins[v];
+      if (v <= 0 || i.op != ir::HELPER || i.sub != H_TYPECHK || i.args.size() < 2 || f.ins[R(i.args[1])].op != ir::CONST) return 0;
+      char w = wholeType((uint64_t)f.ins[R(i.args[1])].k);
+      return w == 'Q' || w == 'J' ? w : 0;
+    };
+    auto boxy = [&](int v) { return isBox(v) || wideConst(v) || checked(v); };
+    auto signOf = [&](int box) -> int64_t {
+      if (isBox(box)) return f.ins[R(f.ins[box].args[1])].k;
+      if (wideConst(box)) return ((const Wide*)obj((V)f.ins[box].k))->sign();
+      return checked(box) == 'J';
+    };
+    std::map<int, int> rawOf;  // a box -> the raw value it holds (made for constants and checks)
+    auto put = [&](Ins in, int b, int before) {  // before: a value in b (-1: before its terminator)
+      in.block = b, in.line = before >= 0 ? f.ins[before].line : f.line;
+      f.ins.push_back(std::move(in)), f.fwd.push_back(-1);
+      int v = (int)f.ins.size() - 1;
+      auto& code = f.blocks[b].code;
+      auto it = before >= 0 ? std::find(code.begin(), code.end(), before) : code.end() - 1;
+      code.insert(it, v);
+      return v;
+    };
+    std::vector<int64_t> c(n, -1);  // a phi of boxes: its sign (-2: not known yet)
+    for (int b : rpo) for (int p : phis(b)) c[p] = -2;
+    for (bool again = true; again;) {
+      again = false;
+      for (int b : rpo)
+        for (int p : phis(b)) {
+          if (c[p] == -1) continue;
+          int64_t sg = c[p];
+          bool ok = true;
+          for (int a : f.ins[p].args) {
+            a = R(a);
+            int64_t s2 = boxy(a) ? signOf(a) : a > 0 && a < n && f.ins[a].op == ir::PHI ? c[a] : -1;
+            if (s2 == -1) { ok = false; break; }
+            if (s2 >= 0) { if (sg == -2) sg = s2; else if (sg != s2) { ok = false; break; } }
+          }
+          if (!ok) c[p] = -1, again = true;
+          else if (sg != c[p]) c[p] = sg, again = true;
+        }
+    }
+    std::map<int, int> rp;  // a phi of boxes -> its raw copy
+    for (int b : rpo)
+      for (int p : phis(b))
+        if (c[p] >= 0) {
+          f.ins.push_back({.op = ir::PHI, .ty = ir::ANY}), f.fwd.push_back(-1);
+          int r = (int)f.ins.size() - 1;
+          f.ins[r].block = b, f.ins[r].line = f.ins[p].line;
+          auto& code = f.blocks[b].code;
+          code.insert(std::find(code.begin(), code.end(), p) + 1, r);
+          rp[p] = r;
+        }
+    auto rawBox = [&](int a) {  // the raw value box a holds
+      if (isBox(a)) return R(f.ins[a].args[0]);
+      if (auto it = rawOf.find(a); it != rawOf.end()) return it->second;
+      if (wideConst(a))
+        return rawOf[a] = put({.op = ir::CONST, .ty = ir::ANY, .flags = 2, .k = (int64_t)((const Wide*)obj((V)f.ins[a].k))->v}, 0, -1);
+      int b = f.ins[a].block;  // (a check's result: its bits, read just after it)
+      auto& code = f.blocks[b].code;
+      auto it = std::find(code.begin(), code.end(), a);
+      int next = it + 1 != code.end() ? *(it + 1) : -1;
+      return rawOf[a] = put({.op = ir::WIDEV, .a = a}, b, next);
+    };
+    for (auto [p, r] : rp) {
+      std::vector<int> args = f.ins[p].args;  // (a copy: rawBox may move f.ins)
+      for (int a : args) { a = R(a); int x = rp.count(a) ? rp.at(a) : rawBox(a); f.ins[r].args.push_back(x); }
+    }
+    std::map<int64_t, int> signK;
+    auto signConst = [&](int64_t sg) {
+      if (auto it = signK.find(sg); it != signK.end()) return it->second;
+      return signK[sg] = put({.op = ir::CONST, .ty = ir::ANY, .flags = 2, .k = sg}, 0, -1);
+    };
+    auto operands = [&](Ins& i, auto fn) {
+      if (i.op != ir::PHI) { if (i.a > 0) fn(i.a); if (i.b > 0) fn(i.b); }
+      for (int& a : i.args) if (a > 0) fn(a);
+    };
+    // each use of a phi of boxes: the raw copy (an unboxing), true (a check it is a Wide), or a box of its own
+    std::vector<int> foldAt;
+    for (int b : rpo) {
+      std::vector<int> code = f.blocks[b].code;
+      for (int u : code) {
+        if (f.fwd[u] >= 0 || rp.count(u)) continue;
+        Ins& i = f.ins[u];
+        if (i.op == ir::WIDEV && rp.count(R(i.a))) { f.fwd[u] = rp[R(i.a)]; continue; }
+        if (i.op == ir::BRANCH && i.sub == ir::C_KIND && i.k == (int64_t)K::Wide && rp.count(R(i.a))) { foldAt.push_back(b); continue; }
+        if (i.op == ir::PHI) {
+          for (size_t k = 0; k < f.ins[u].args.size(); k++) {  // (not i: put() may move f.ins)
+            int a = R(f.ins[u].args[k]);
+            if (!rp.count(a)) continue;
+            int pred = f.blocks[b].preds[k];
+            int box = put({.op = ir::HELPER, .sub = (uint8_t)H_WIDE, .args = {rp[a], signConst(c[a])}}, pred, -1);
+            f.ins[u].args[k] = box;
+          }
+          continue;
+        }
+        std::map<int, int> boxed;
+        std::vector<int> need;
+        operands(i, [&](int& a) { if (rp.count(R(a))) need.push_back(R(a)); });
+        for (int p : need)
+          if (!boxed.count(p)) boxed[p] = put({.op = ir::HELPER, .sub = (uint8_t)H_WIDE, .args = {rp[p], signConst(c[p])}}, b, u);
+        if (!need.empty()) operands(f.ins[u], [&](int& a) { if (auto it = boxed.find(R(a)); it != boxed.end()) a = it->second; });
+      }
+    }
+    for (auto [p, r] : rp) f.fwd[p] = r;  // (no use is left: the raw copy, only so R() of it is defined)
+    resolve();
+    // an unboxing of a box: what it boxed; a check that a box is a Wide: true
+    for (int b : rpo)
+      for (int u : f.blocks[b].code) {
+        if (f.fwd[u] >= 0) continue;
+        Ins& i = f.ins[u];
+        if (i.op == ir::WIDEV && isBox(R(i.a))) f.fwd[u] = R(f.ins[R(i.a)].args[0]);
+        else if (i.op == ir::BRANCH && i.sub == ir::C_KIND && i.k == (int64_t)K::Wide && isBox(R(i.a))) foldAt.push_back(b);
+      }
+    for (int b : foldAt) fold(b, 0);
+    resolve(), reach(), prune();
+    // boxes nothing uses
+    for (bool again = true; again;) {
+      again = false;
+      std::vector<int> uses(f.ins.size(), 0);
+      for (int b : rpo)
+        for (int u : f.blocks[b].code)
+          if (f.fwd[u] < 0) operands(f.ins[u], [&](int& a) { uses[R(a)]++; });
+      for (int b : rpo)
+        for (int u : f.blocks[b].code)
+          if (f.fwd[u] < 0 && isBox(u) && !uses[u]) f.fwd[u] = 0, again = true;
+    }
+  }
   void prepare() {  // everything up to the lowering's own steps
     if (!f.inlined)  // the checks before inlined code have nothing to guard (but pass 2's into pass 1's loop: gen_ir.h reenter)
       for (size_t b = 0; b < f.blocks.size(); b++)
@@ -2000,7 +2140,9 @@ struct Passes {
     if (numSlots && !::optSwitch("FUT_OPT_NOBATCH")) types(true), batchChecks();
     if (f32Regs && !::optSwitch("FUT_OPT_NOF32")) f32Kinds();
     if (::optSwitch("FUT_DEOPT_STRESS")) reach(), stressGuards();
-    split(), layout(), types(true);
+    split();
+    if (!::optSwitch("FUT_OPT_NOWIDE")) wideBoxes();
+    layout(), types(true);
   }
 };
 }  // namespace lower
