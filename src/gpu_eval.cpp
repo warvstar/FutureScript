@@ -3630,8 +3630,8 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
     // Check the full dispatch before committing any subset of it. On a short
     // buffer the evaluator reports the precise error and keeps its partial writes.
     if (vmEnter(orderedCode, frame) == ABSENT) return false;
-    // One column for staged scalar stores, then one per local frame word.
-    std::vector<V> scratch((1 + cpuDispatchLocalWords(fn)) * CPU_DISPATCH_LANES);
+    // Stage the current store, followed by locals and saved loop bounds.
+    std::vector<V> scratch(cpuOrderedScratchColumns(u) * CPU_DISPATCH_LANES);
     frame[4] = (V)(uintptr_t)scratch.data();
     for (uint64_t first = 0; first < count; first += lanes) {
       frame[1] = std::min<uint64_t>(count, first + lanes);
@@ -3641,6 +3641,7 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
     if (verbose) fprintf(stderr, "[fut] gpu CPU: ran ordered batches over overlapping storage\n");
     return true;
   }
+  if (!code) return false;
   // Check all ranges before any worker or workgroup can write.
   if ((coordinates || threads > 1 || !snapshots.empty()) && vmEnter(code, frame) == ABSENT) return false;
   if (!snapshots.empty()) {
@@ -3847,7 +3848,7 @@ V n_gpuDispatch(V f, V o) {
   threads = (uint32_t)std::min<uint64_t>(threads, std::max<uint64_t>(workgroups, 1));
   auto compiled = [&] {
     if (gang <= 1) return false;
-    if (dispatchCode && count[1] == 1 && count[2] == 1 &&
+    if ((dispatchCode || orderedDispatchCode) && count[1] == 1 && count[2] == 1 &&
         compiledDispatch(u, dispatchCode, orderedDispatchCode, false, workgroups, size, threads, subgroup, gang, count, in.data(), gs0, given)) return true;
     return serialDispatchCode &&
         compiledDispatch(u, serialDispatchCode, nullptr, true, workgroups, size, threads, subgroup, gang, count, in.data(), gs0, given);
