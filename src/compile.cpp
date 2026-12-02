@@ -2093,7 +2093,10 @@ struct Compiler : Gen, Namespaces {
     Tok n = peek();
     return !n.nl && n.t != '=' && n.t != '.' && n.t != T_EOF && n.t != '{' && !(n.t >= T_ADDEQ && n.t <= T_DIVEQ);
   }
-  struct MatchAt { Tok at; int subject, esym = -1; std::vector<bool> seen; bool nums = false; std::vector<std::pair<double, double>> taken; };
+  // lits: the subject's declared type is a union of literals (type Method = "GET" | "POST"): with no else, the arms
+  // must hold each (strLits, numLits; shown as typeName), as an enum's must hold each variant
+  struct MatchAt { Tok at; int subject, esym = -1; std::vector<bool> seen; bool nums = false, strs = false; std::vector<std::pair<double, double>> taken;
+                   std::vector<std::string> strTaken, strLits; std::vector<double> numLits; bool lits = false; std::string typeName; };
   void callRt2(const char* nm, int subject, int cls) {  // nm(subject, the class cls)
     int base = slot();
     ldl(0, subject), st(0, slot()), gmem(0, global(cls).slot), st(0, slot());
@@ -2101,7 +2104,11 @@ struct Compiler : Gen, Namespaces {
   }
   void matchStmt() {
     MatchAt m{prev, 0};
+    Tok first = cur;
     expr();
+    if (!tiering && first.t == T_ID && prev.p == first.p)  // a variable alone: its declared type may list its values
+      if (LV v = resolve(F, first.sym); v.k == LV_LOCAL || v.k == LV_GLOBAL || v.k == LV_CAP)
+        if (uint64_t t = varType(F, v).first) literalsOf(t, m);
     scope([&] {
       m.subject = home();
       stl(0, m.subject), F->locals.push_back({-1, m.subject});
@@ -2109,14 +2116,41 @@ struct Compiler : Gen, Namespaces {
       matchArms(m);
     });
   }
+  void literalsOf(uint64_t t, MatchAt& m) {
+    uint64_t r = resolveNow(t) & ~TY_OPT;
+    const TypeDesc* d = typeDesc(r);
+    if (!d) return;
+    std::vector<uint64_t> alts = d->k == 'u' ? d->alts : std::vector<uint64_t>{r};
+    for (uint64_t a : alts) {
+      const TypeDesc* x = typeDesc(resolveNow(a) & ~TY_OPT);
+      if (!x || x->k != 'l' || x->lit == 'v') return m.strLits.clear(), m.numLits.clear(), void();  // (nil, true, false: not listed)
+      x->lit == 's' ? m.strLits.push_back(x->s) : m.numLits.push_back(x->n);
+    }
+    m.lits = true, m.typeName = typeText(t & ~TY_OPT);
+  }
+  // A match with no else, on a union of literals: the values no arm holds
+  std::string missingLits(const MatchAt& m) {
+    std::string miss;
+    for (auto& v : m.strLits)
+      if (std::find(m.strTaken.begin(), m.strTaken.end(), v) == m.strTaken.end()) add(miss, "\"" + v + "\"");
+    for (double v : m.numLits) {
+      bool held = false;
+      for (auto [lo, hi] : m.taken) held |= lo == hi ? v == lo : v >= lo && v < hi;
+      if (!held) add(miss, toStr(box(v)));
+    }
+    return miss;
+  }
   void matchArms(MatchAt& m) {
-    if (bool end = accept('}'); end || (atKw(K_else) && (m.esym >= 0 || m.nums))) {
+    if (bool end = accept('}'); end || (atKw(K_else) && (m.esym >= 0 || m.nums || m.strs))) {
       if (!end) {
         next(), block();
         if (!accept('}')) fail("@syntax the else arm is the last arm of a match: expected '}'");
         return;
       }
-      if (m.nums) return;  // no arm holds the number: nothing happens
+      if (m.lits && (m.nums || m.strs))
+        if (std::string miss = missingLits(m); !miss.empty())
+          failAt(m.at.p, m.at.line, "@match match on %s misses %s: add an arm for each, or else { }", m.typeName.c_str(), miss.c_str());
+      if (m.nums || m.strs) return;  // no arm holds the value: nothing happens
       if (m.esym < 0) failAt(m.at.p, m.at.line, "@syntax a match needs arms: Variant(fields) { ... }");
       std::string miss;
       for (size_t i = 0; i < m.seen.size(); i++) if (!m.seen[i]) add(miss, symName(enumDefs[m.esym].vs[i].raw));
@@ -2125,6 +2159,7 @@ struct Compiler : Gen, Namespaces {
       return;
     }
     if (m.nums || (m.esym < 0 && (at(T_NUM) || (at('-') && peek().t == T_NUM)))) return numArms(m);
+    if (m.strs || (m.esym < 0 && at(T_STR))) return strArms(m);
     Tok pt = cur;
     int esym = -1;
     if (at(T_ID) && peekIs('.')) {  // Shape.Circle, geom.Shape.Circle
@@ -2188,6 +2223,40 @@ struct Compiler : Gen, Namespaces {
       }
       block();
     });
+    auto f1 = F->facts;
+    bool l1 = F->live;
+    int e = elseBegin(no, true);
+    F->facts = f0, F->live = true;
+    matchArms(m);
+    ifEnd(e);
+    if (!l1) return;
+    if (!F->live) return (void)(F->facts = f1, F->live = true);
+    F->facts &= f1;
+  }
+  // match s { "a" { } "b", "c" { } else { } }: an arm holds strings (plain text), and runs when the value == one
+  void strArms(MatchAt& m) {
+    m.strs = true;
+    std::vector<std::string> vs;
+    do {
+      Tok vt = cur;
+      if (!at(T_STR)) fail("@syntax a match on strings has arms of strings (\"a\"), several (\"a\", \"b\"), then else");
+      std::string v(cur.p, (size_t)cur.len);
+      if (v.find('{') != std::string::npos || v.find('\\') != std::string::npos) fail("@syntax a match arm's string is plain text: no escapes or {");
+      next();
+      if (std::find(m.strTaken.begin(), m.strTaken.end(), v) != m.strTaken.end())
+        failAt(vt.p, vt.line, "@duplicate an earlier arm of this match already holds \"%s\"", v.c_str());
+      vs.push_back(v), m.strTaken.push_back(v);
+    } while (accept(','));
+    std::vector<int> ors;
+    for (size_t i = 0; i < vs.size(); i++) {  // the value == a || the value == b ...
+      if (i) ors.push_back(shortBegin(false));
+      ldl(0, m.subject), konst(vs[i], 1), binop(O_EQ);
+    }
+    for (size_t i = ors.size(); i-- > 0;) shortEnd(ors[i]);
+    Cond no = truthyCond();
+    thenBegin(no);
+    auto f0 = F->facts;
+    scope([&] { block(); });
     auto f1 = F->facts;
     bool l1 = F->live;
     int e = elseBegin(no, true);

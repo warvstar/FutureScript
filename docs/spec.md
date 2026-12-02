@@ -160,7 +160,7 @@ var e: Expr.Num = Expr.Num(3)      // Expr and Expr.Num are types; e.v reads a f
 match e { Expr.Num(_) { } else { } }   // _ skips a field; Num alone binds none; else takes the rest
 ```
 
-`match` is a statement. A value that is no variant of the enum raises [match]. On a number, arms are numbers and ranges: `match k { 0 { } 1, 2 { } 4..8 { } else { } }` (a..b excludes b; first arm holding k runs; no arm and no else: nothing runs; a number in two arms is [duplicate]). Variants with no fields are single values. Adding a variant to a pub enum is a breaking change.
+`match` is a statement. A value that is no variant of the enum raises [match]. On a number, arms are numbers and ranges: `match k { 0 { } 1, 2 { } 4..8 { } else { } }` (a..b excludes b; first arm holding k runs; no arm and no else: nothing runs; a number in two arms is [duplicate]); on a string, arms are plain strings: `match m { "GET" { } "POST", "PUT" { } else { } }`. On a variable whose declared type is a union of literals (`type Method = "GET" | "POST"`, `type Dir = 0 | 1 | 2 | 3`), a match with no else must hold each value, or a compile error names those missing [match]. Variants with no fields are single values. Adding a variant to a pub enum is a breaking change.
 
 `class` and `enum` declarations are top level only. A nested `fn g(x) { ... }` declares a local closure that can call itself by name. `main()` runs after top level; `reload()` after each hot reload. Arity is checked. Overrides keep param count and types.
 

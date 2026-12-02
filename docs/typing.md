@@ -368,6 +368,13 @@ Step 3, under way:
   Only locals and parameters: fields and call results declared `T?` aren't tracked (a field can change between the
   check and the use). In this repo: one place in std/image relied on a mode implying a table was there; it checks
   now.
+- Step 3.5, slice 3 (exhaustive match). Already there: a match on an enum with no else must hold every variant
+  [match]. Added: arms of plain strings (`"a", "b" { }`, as number arms: `==`, first holding it runs, nothing runs
+  if none does), and on a variable (local, parameter, global, capture) whose declared type is a union of string or
+  number literals, a match with no else must hold each literal (number ranges count) [match], naming those missing.
+  A subject that is any other expression, or of a type that isn't such a union (nil, true or false among them), is
+  not checked: no arm holding it runs nothing, as before. An arm for a value the union doesn't have isn't an error
+  (it never runs, but nothing is wrong when it doesn't).
 ## Migration
 
 | Change | What it breaks here | Tool |

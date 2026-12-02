@@ -76,6 +76,11 @@ test "compile errors" {
     "fn m(x: num?)\n  requires x == nil || x >= 0\n\{ return 1 }\n" +
     "fn n(x) \{ return x.v }\nfn o(s: str?) \{ return s + \"!\" }"
   expect err(narrowed) == ""
+  // a match with no else on a union of literals holds each of them, as one on an enum holds each variant [match]
+  expect err("type M = \"GET\" | \"POST\" | \"PUT\"\nfn f(m: M) \{ match m \{ \"GET\" \{ } } }").has("match on M misses \"POST\", \"PUT\": add an arm for each, or else \{ } [match]")
+  expect err("type D = 0 | 1 | 2\nfn f(d: D) \{ match d \{ 0 \{ } 2 \{ } } }").has("match on D misses 1")
+  expect err("type M = \"a\" | \"b\"\nfn f(m: M) \{ match m \{ \"a\", \"b\" \{ } } }\nfn g(m: M) \{ match m \{ \"a\" \{ } else \{ } } }\nfn h(s) \{ match s \{ \"x\" \{ } } }") == ""
+  expect run({source: "fn f(s) \{ match s \{ \"a\", \"b\" \{ return 1 } \"c\" \{ return 2 } else \{ return 3 } } }\nprint(f(\"b\"), f(\"c\"), f(\"z\"), f(4))"}).out == "1 2 3 3\n"
   // a literal argument takes its parameter's type: exact past 2^53, in a list or shape too (a fn declared after the call)
   expect run({source: "print(g(18446744073709551615, [18446744073709551614], \{k: 9007199254740993}))\nfn g(a: u64, xs: list<u64>, p: \{k: u64}) \{ return [a, xs[0], p.k] }"}).out == "[18446744073709551615, 18446744073709551614, 9007199254740993]\n"
 }
