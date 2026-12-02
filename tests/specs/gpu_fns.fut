@@ -1746,6 +1746,18 @@ test "CPU buffer dispatch agrees with scalar dispatch and handles a padded workg
   expect aliasOut[3] == 3.875 && aliasOut[4] == 4.96875 && aliasOut[7] == 8.875
 }
 
+type CpuInPlace = {a: storage<list<u32>>, b: storage<list<u32>>}
+gpu compute(4) fn cpuInPlace(id: ComputeIn, io: CpuInPlace) {
+  io.a[id.x] = io.a[id.x] + 10
+  io.b[id.x] = io.b[id.x] * 2
+}
+test "compiled workers can use aliased views of the same elements" {
+  var a = u32s([0, 1, 2, 3, 4, 5, 6, 7])
+  var b = a.as(u8s)
+  gpuDispatch(cpuInPlace, {workgroups: 2, groups: {CpuInPlace: {a: a, b: b}}, threads: 2})
+  expect a == u32s([20, 22, 24, 26, 28, 30, 32, 34])
+}
+
 type IntegerBuffers = {unsigned: storage<list<u32>>, signed: storage<list<i32>>}
 gpu compute(8) fn cpuWrap(id: ComputeIn, io: IntegerBuffers) {
   if id.x < io.unsigned.len() {
@@ -1966,6 +1978,17 @@ test "compiled texture dispatch shares image codecs and source-located bounds er
     gpuDispatch(cpuTextureDispatch, {workgroups: 1, groups: {IdTex: image, Shelf: shelf, CpuImageResults: a}, lanes: 2})
   }).has("texel (2, 0) of a texture whose level is smaller")
   expect a.ids == u32s([7, 8, 0, 0])
+}
+
+gpu compute(4) fn cpuTextureOverlap(id: ComputeIn, image: IdTex, output: CpuTileOutput) {
+  output.values[id.x] = image.t.load(id.x, 0, 0) + 10
+}
+test "a texture alias reads each batch before overlapping writes" {
+  var pixels = u32s([1, 2, 3, 4, 5])
+  var image = {t: {width: 4, height: 1, format: "r32uint", levels: [pixels.as(u8s, 0, 16)]}}
+  var output = {values: pixels.as(u32s, 4, 4)}
+  gpuDispatch(cpuTextureOverlap, {workgroups: 1, groups: {IdTex: image, CpuTileOutput: output}})
+  expect pixels == u32s([1, 11, 12, 13, 14])
 }
 
 gpu var CpuLookup = [

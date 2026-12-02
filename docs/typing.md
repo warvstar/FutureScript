@@ -566,7 +566,8 @@ Step 5, compiled GPU calls and dispatch
   Packed and ordinary Fut record fields can contain atomics alongside other scalar fields.
   Updates to ordinary records preserve the identity of a shared map.
   The same buffer loop vectorizer handles eligible arithmetic. Native and wasm workers can each run a checked
-  range of whole workgroups. Independent ranges support subgroup IDs, election and uniform broadcast.
+  range of whole workgroups. Views with the same base and stride can share a range when each invocation uses
+  only its own element. Independent ranges support subgroup IDs, election and uniform broadcast.
   A single-store kernel can run over overlapping buffer views by snapshotting each batch's inputs before it writes.
   The previous dispatch bytecode in `gpu_vec.h` has been removed.
   Cross-lane subgroup operations and barriers in these kernels use workgroup replay, which retains earlier

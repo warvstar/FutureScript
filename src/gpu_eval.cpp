@@ -3192,13 +3192,9 @@ static CpuDispatchMeetings::Failure compiledWorkgroups(const Unit& u, void* code
   }
   return {};
 }
-static bool readsBeforeOneStore(const Unit& u) {
+static bool usesOwnStorageElements(const Unit& u) {
   const Fn& fn = u.fns.back();
-  int stores = 0;
   for (const Node& n : u.nodes) {
-    if (n.op == ASSIGN && ++stores > 1) return false;
-    if (n.op == CALL || n.op == FOR || n.op == WHILE || isSync(n) ||
-        (n.op == BUILTIN && (n.a == B_ATOMIC || isTextureOp(n.a)))) return false;
     if (n.op != INDEX) continue;
     const Node& base = u.nodes[u.kid(n, 0)];
     if (base.op != FIELD || !isGroup(u.nodes[u.kid(base, 0)].ty)) continue;
@@ -3208,7 +3204,16 @@ static bool readsBeforeOneStore(const Unit& u) {
     if (id.op != LOCAL || id.a >= (int)fn.types.size() ||
         !isStruct(id.ty) || u.structs[id.ty - STRUCT].name != "ComputeIn") return false;
   }
-  return stores == 1;
+  return true;
+}
+static bool readsBeforeOneStore(const Unit& u) {
+  int stores = 0;
+  for (const Node& n : u.nodes) {
+    if (n.op == ASSIGN && ++stores > 1) return false;
+    if (n.op == CALL || n.op == FOR || n.op == WHILE || isSync(n) ||
+        (n.op == BUILTIN && (n.a == B_ATOMIC || isTextureOp(n.a)))) return false;
+  }
+  return stores == 1 && usesOwnStorageElements(u);
 }
 static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t workgroups, uint32_t size,
                              uint32_t threads, uint32_t subgroup, uint32_t lanes,
@@ -3235,9 +3240,21 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
   V uniformLeaves[MAX_CPU_LEAVES], *nextUniform = uniformLeaves;
   Run layout{u};
   bool boxedWrites = false, aggregateUniform = false, textures = false;
-  struct Extent { uint64_t start, end; size_t binding; bool writes; };
+  struct Extent { uint64_t start, end; size_t binding; bool writes, array; };
   std::vector<Extent> extents;
   std::vector<size_t> snapshots;
+  std::vector<std::pair<uint64_t, uint64_t>> imageReads;
+  std::optional<bool> ownElements;
+  auto addImage = [&](V value, int type) {
+    Image image;
+    if (!Run::readImage(value, type, image, [] { return std::string{}; }, false)) return false;
+    for (size_t level = 0; level < image.nlevels; ++level) {
+      uint64_t start = (uintptr_t)image.levels[level];
+      uint64_t bytes = (uint64_t)image.width((int)level) * image.height((int)level) * image.texel;
+      imageReads.push_back({start, start + bytes});
+    }
+    return true;
+  };
   for (size_t i = 0; i < bindings.size(); ++i) {
     const auto& b = bindings[i];
     if (b.workgroupElements) {
@@ -3261,14 +3278,8 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
         if (!is(value, K::List)) return false;
         List* list = as<List>(value);
         if (list->compact()) return false;
-        for (V image : list->vals) {
-          Image decoded;
-          if (image != NIL && !Run::readImage(image, TEXTURE, decoded, name, false)) return false;
-        }
-      } else {
-        Image image;
-        if (!Run::readImage(value, binding.ty, image, name, false)) return false;
-      }
+        for (V image : list->vals) if (image != NIL && !addImage(image, TEXTURE)) return false;
+      } else if (!addImage(value, binding.ty)) return false;
       values[2 * i] = value;
       textures = true;
       continue;
@@ -3291,12 +3302,17 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
       uint64_t end = start + extent;
       for (const Extent& e : extents) {
         if ((!binding.written && !e.writes) || start >= e.end || e.start >= end) continue;
+        bool array = !b.uniform && isArray(binding.ty);
+        if (!serial && array && e.array && start == e.start && stride == (uint64_t)bindings[e.binding].layout.stride) {
+          if (!ownElements.has_value()) ownElements = usesOwnStorageElements(u);
+          if (*ownElements) continue;
+        }
         if (serial || threads != 1 || b.uniform || bindings[e.binding].uniform || (binding.written && e.writes)) return false;
         if (snapshots.empty() && !readsBeforeOneStore(u)) return false;
         size_t read = binding.written ? e.binding : i;
         if (std::find(snapshots.begin(), snapshots.end(), read) == snapshots.end()) snapshots.push_back(read);
       }
-      extents.push_back({start, end, i, binding.written});
+      extents.push_back({start, end, i, binding.written, !b.uniform && isArray(binding.ty)});
       if (!b.uniform) {
         values[2 * i] = start;
         values[2 * i + 1] = elements;
@@ -3317,6 +3333,11 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
   }
   // An ordinary storage record can share a map with a uniform or an image.
   if (boxedWrites && (aggregateUniform || textures)) return false;
+  // A later lane must see the pixels from before an overlapping batch store.
+  for (const Extent& extent : extents)
+    if (extent.writes)
+      for (auto [start, end] : imageReads)
+        if (extent.start < end && start < extent.end) return false;
   bool coordinates = cpuCoordinated(u, serial);
   if (serial) threads = 1;
   V table = (V)(uintptr_t)values.data();
