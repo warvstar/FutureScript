@@ -46,6 +46,20 @@ test "exact where exact is representable" {
   expect [math.sin(0), math.cos(0), math.log(1), math.exp(0), math.atan2(0, -1)] == [0, 1, 0, 1, math.pi]
 }
 
+fn floorScalar(x: f32): num { return floor(x) }
+fn floorValue(x) { return floor(x) }
+
+test "scalar floor preserves rounding and the elementwise fallback" {
+  for i in 0..2000 {
+    var x: f32 = f32(i) / 2 - 500.25
+    var expected = i % 2 == 0 ? i / 2 - 501 : (i - 1) / 2 - 500
+    expect floorScalar(x) == expected && floorValue(x) == expected
+  }
+  expect f32Bits(floorScalar(-0.0)) == 0x80000000
+  expect floorValue(vec2f(-0.25, 1.75)) == vec2f(-1, 1)
+  expect throws { floorValue([-0.25, 1.75]) } == "floor() expects a number or a vector, got list"
+}
+
 test "a chaotic loop: any difference in any bit would grow until it showed" {
   var v = 0.123456789
   var w = 0.5

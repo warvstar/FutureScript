@@ -2612,15 +2612,18 @@ struct Compiler : Gen, Namespaces {
       LV v = typedValue(0);
       return v.kind = u ? 'Q' : 'J', v;
     }
-    if (static const int sqrtSym = intern("sqrt"); g->kind == 'n' && t.sym == sqrtSym && at('(') && !cur.nl && oneArg()) {
-      next();  // sqrt(x): a square root instruction when x is a number; else (a list, a vector: each element's) the builtin's
+    if (static const int sqrtSym = intern("sqrt"), floorSym = intern("floor");
+        g->kind == 'n' && (t.sym == sqrtSym || t.sym == floorSym) && at('(') && !cur.nl && oneArg()) {
+      next();  // Scalars have machine instructions, and vectors use the elementwise builtin.
+      bool floor = t.sym == floorSym;
+      auto scalar = [&] { if (floor) floorNum(); else sqrtNum(); };
       bool num = expr();
       expect(')');
-      if (num) return sqrtNum(), NUM;
+      if (num) return scalar(), NUM;
       Cond c = numberCond();
-      thenBegin(c), sqrtNum();
+      thenBegin(c), scalar();
       int e = elseBegin(c, true);
-      callNative("sqrt", true), ifEnd(e);
+      callNative(floor ? "floor" : "sqrt", true), ifEnd(e);
       return LV{};
     }
     if (static const int lenSym = intern("len"); g->kind == 'n' && t.sym == lenSym && at('(') && !cur.nl && oneArg()) {

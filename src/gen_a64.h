@@ -304,6 +304,11 @@ struct Gen : CState {
     if (d < 0) E(fmovdx(0, 0)), d = 0;
     E(0x1e61c000 | u32(d) << 5), E(fmovxd(0, 0)), noteMirror({.d = {0, -1}});  // fsqrt d0, d
   }
+  void floorNum() {
+    int d = mir(0);
+    if (d < 0) E(fmovdx(0, 0)), d = 0;
+    E(frintm(0, d)), E(fmovxd(0, 0)), noteMirror({.d = {0, -1}});
+  }
   Cond nonNilCond() { Jumps no; E(cmp(0, 27)), no.push_back(E(bcond(EQ))); return no; }
   Cond truthyCond() { Jumps no; falsy(), no.push_back(E(bcond(EQ))); return no; }
   void thenBegin(Cond&) {}

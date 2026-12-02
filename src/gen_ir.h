@@ -992,6 +992,7 @@ struct Gen : CState {
   }
   void notOp() { wr(0, add({.op = ir::NOT, .a = rd(0)})); }
   void sqrtNum() { wr(0, add({.op = ir::FSQRT, .ty = ir::NUM, .a = rd(0)})); }
+  void floorNum() { wr(0, add({.op = ir::FFLOOR, .ty = ir::NUM, .a = rd(0)})); }
   void fpAssign(int h, int op, bool rnum, bool lnum) {  // local h op= x1 (or the literal)
     tick();
     uint8_t fed = arithFed(op);

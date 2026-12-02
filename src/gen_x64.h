@@ -246,6 +246,7 @@ struct Gen : CState, Asm<Gen> {
   void condDone(Jumps& yes) { for (int j : yes) patch(j); }
   Cond numberCond() { return Jumps(notNumber(RDI)); }  // rdi a number?
   void sqrtNum() { movq(0, RDI), sd(SQRTSD, 0, 0), movqx(RDI, 0); }  // rdi = sqrt(rdi), a number
+  void floorNum() { movq(0, RDI), floorsd(0, 0), movqx(RDI, 0); }
   Cond nonNilCond() { alu(CMP, RDI, R14); return Jumps(jcc(E)); }
   Cond truthyCond() { falsy(); return Jumps(jcc(E)); }
   void thenBegin(Cond&) {}

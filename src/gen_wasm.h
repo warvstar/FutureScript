@@ -276,6 +276,7 @@ struct Gen : CState {
   void condDone(Jumps&) {}
   Cond numberCond() { return isNumber(0), Cond{}; }
   void sqrtNum() { get(R0), op(F64_REINTERPRET), op(0x9f), op(I64_REINTERPRET), set(R0); }  // f64.sqrt
+  void floorNum() { get(R0), op(F64_REINTERPRET), op(F64_FLOOR), op(I64_REINTERPRET), set(R0); }
   Cond listCond() { return i32c(0), Cond{}; }  // (len: the builtin, always)
   void listLen() {}
   Cond nonNilCond() { return get(R0), i64c(NIL), op(I64_NE), Cond{}; }
