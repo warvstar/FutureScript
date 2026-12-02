@@ -56,7 +56,7 @@ constexpr uint8_t WORD_TRUNC_SAT = 0x1c;
 enum : uint8_t {
   NUMBER_ADD = 0xc5, NUMBER_SUB, NUMBER_MUL, NUMBER_DIV,
   NUMBER_EQ, NUMBER_NE, NUMBER_LT, NUMBER_GT, NUMBER_LE, NUMBER_GE,
-  NUMBER_FLOOR, NUMBER_NEG, NUMBER_DIV_FLOOR, NUMBER_NEG_DIV_FLOOR
+  NUMBER_FLOOR, NUMBER_NEG, NUMBER_DIV_FLOOR, NUMBER_NEG_DIV_FLOOR, WORD_LOAD
 };
 enum WordOperand : uint8_t {
   WordLiteral, WordUnsignedLocal, WordSignedLocal, WordShiftLocal,
@@ -72,6 +72,14 @@ struct NumberOp {
   u32 quotient = operandStack;
   bool literal;
 };
+enum class IndexKind : uint8_t { None, Word, Number };
+enum class LoadResult : uint8_t { Word, SignedWord, SignedNumber, UnsignedNumber };
+struct WordLoad {
+  u32 base, index, offset, destination;
+  uint8_t shift;
+  IndexKind indexKind;
+  LoadResult result;
+};
 struct IFn {
   std::vector<uint8_t> code;            // locals declaration, then the instructions
   std::shared_ptr<std::vector<IFn*>> mod;  // the batch's bodies, by function index (`call` runs the body itself)
@@ -80,6 +88,7 @@ struct IFn {
   std::vector<u32> side;                // by pc: block exit, original call offset, or compact word's right operand
   std::vector<u32> elseAt;              // by pc of if: the pc after its else (0: none)
   std::vector<NumberOp> numberOps;      // predecoded operands of the compact numeric instructions
+  std::vector<WordLoad> wordLoads;      // predecoded addresses and conversions of WORD_LOAD
   std::vector<u32> branchTables;       // each table's count followed by its label depths and default
   u32 slot = 0;                         // its table slot (line tables, fut_where)
   bool ready = false;
@@ -147,6 +156,10 @@ int stackDelta(const uint8_t* c, u32 pc, uint8_t op) {
 
 inline uint8_t arityOf(uint8_t bt) { return bt == VOID ? 0 : 1; }
 
+void skipReinterpret(const std::vector<uint8_t>& c, u32& p) {
+  while (p < c.size() && (c[p] == I64_REINTERPRET || c[p] == F64_REINTERPRET)) ++p;
+}
+
 // Collapse a converted left operand, a literal or converted local, a
 // wrapping word operation, and the conversion back to a boxed number.
 bool compactWord(IFn& f, uint8_t left, u32& pc, u32& out) {
@@ -195,10 +208,7 @@ uint8_t binaryNumber(uint8_t op) {
 bool compactNumber(IFn& f, uint8_t op, u32 first, u32& pc, u32& out, int& delta) {
   uint8_t* c = f.code.data();
   u32 next = pc;
-  auto skipReinterpret = [&](u32& p) {
-    while (p < f.code.size() && (c[p] == I64_REINTERPRET || c[p] == F64_REINTERPRET)) ++p;
-  };
-  skipReinterpret(next);
+  skipReinterpret(f.code, next);
   if (next >= f.code.size()) return false;
   NumberOp ins{0, operandStack, operandStack, operandStack, false};
   uint8_t math = c[next++];
@@ -214,10 +224,10 @@ bool compactNumber(IFn& f, uint8_t op, u32 first, u32& pc, u32& out, int& delta)
     ins.left = uleb(c, first);
     if (math == LOCAL_GET) ins.right = uleb(c, next);
     else ins.literal = true, memcpy(&ins.right, c + next, sizeof(L)), next += sizeof(L);
-    skipReinterpret(next);
+    skipReinterpret(f.code, next);
     if (next >= f.code.size() || !(compact = binaryNumber(c[next++]))) return false;
   }
-  skipReinterpret(next);
+  skipReinterpret(f.code, next);
   if (compact == NUMBER_DIV && next < f.code.size()) {
     // Optimized code often names the quotient in a local before flooring
     // it. Keep that local's value when the following get can be folded in.
@@ -226,17 +236,17 @@ bool compactNumber(IFn& f, uint8_t op, u32 first, u32& pc, u32& out, int& delta)
       ++after;
       quotient = uleb(c, after);
       if (after >= f.code.size() || c[after++] != LOCAL_GET || uleb(c, after) != quotient) after = next;
-      skipReinterpret(after);
+      skipReinterpret(f.code, after);
     }
     if (after < f.code.size() && c[after] == F64_FLOOR) {
       compact = NUMBER_DIV_FLOOR;
       ins.quotient = quotient;
       next = after + 1;
-      skipReinterpret(next);
+      skipReinterpret(f.code, next);
       if (next < f.code.size() && c[next] == F64_NEG) {
         compact = NUMBER_NEG_DIV_FLOOR;
         ++next;
-        skipReinterpret(next);
+        skipReinterpret(f.code, next);
       }
     }
   }
@@ -248,6 +258,52 @@ bool compactNumber(IFn& f, uint8_t op, u32 first, u32& pc, u32& out, int& delta)
   f.side[out] = (u32)f.numberOps.size();
   f.numberOps.push_back(ins);
   c[out++] = compact;
+  pc = next;
+  return true;
+}
+
+// Fold a local address or a base plus a scaled local index into its load.
+// Any buffer guards have already executed as separate instructions.
+bool compactWordLoad(IFn& f, u32 first, u32& pc, u32& out, int& delta) {
+  uint8_t* c = f.code.data();
+  const u32 size = (u32)f.code.size();
+  u32 next = pc;
+  WordLoad load{uleb(c, first), 0, 0, operandStack, 0, IndexKind::None, LoadResult::Word};
+  skipReinterpret(f.code, next);
+  if (next < size && c[next] == I32_WRAP) ++next;
+  if (next < size && c[next] == LOCAL_GET) {
+    ++next;
+    load.index = uleb(c, next);
+    load.indexKind = IndexKind::Word;
+    skipReinterpret(f.code, next);
+    if (next < size && c[next] == I32_WRAP) ++next;
+    else if (next < size && c[next] == I32_TRUNC_F64_U) load.indexKind = IndexKind::Number, ++next;
+    if (next < size && c[next] == I32_CONST) {
+      ++next;
+      load.shift = (I)sleb(c, next) & 31;
+      if (next >= size || c[next++] != I32_SHL) return false;
+    }
+    if (next >= size || c[next++] != I32_ADD) return false;
+  }
+  if (next >= size || c[next++] != I32_LOAD) return false;
+  uleb(c, next);  // alignment
+  load.offset = uleb(c, next);
+  if (next < size) {
+    uint8_t conversion = c[next];
+    if (conversion == I64_EXTEND_U) ++next;
+    else if (conversion == I64_EXTEND_S) load.result = LoadResult::SignedWord, ++next;
+    else if (conversion == F64_CONVERT_I32_S) load.result = LoadResult::SignedNumber, ++next;
+    else if (conversion == F64_CONVERT_I32_U) load.result = LoadResult::UnsignedNumber, ++next;
+  }
+  skipReinterpret(f.code, next);
+  if (next < size && c[next] == LOCAL_SET) {
+    ++next;
+    load.destination = uleb(c, next);
+  }
+  delta = load.destination == operandStack;
+  f.side[out] = (u32)f.wordLoads.size();
+  f.wordLoads.push_back(load);
+  c[out++] = WORD_LOAD;
   pc = next;
   return true;
 }
@@ -293,7 +349,8 @@ void prepare(IFn& f) {  // the locals' count and the compact instructions, with 
     if ((op == I32_TRUNC_F64_S || op == I32_TRUNC_F64_U) && compactWord(f, op, pc, out)) continue;
     int base = open.empty() ? 0 : open.back().height;
     int delta = 0;
-    if ((op == LOCAL_GET || op == F64_CONST) && compactNumber(f, op, at + 1, pc, out, delta)) {
+    if ((op == LOCAL_GET && compactWordLoad(f, at + 1, pc, out, delta)) ||
+        ((op == LOCAL_GET || op == F64_CONST) && compactNumber(f, op, at + 1, pc, out, delta))) {
       height = std::max(base, height + delta);
       f.noperands = std::max(f.noperands, size_t(height));
       continue;
@@ -538,6 +595,26 @@ int run(Frame& fr, u32 pc, int base) {
       NUMBER(NUMBER_NEG, df(-a))
       NUMBER(NUMBER_DIV_FLOOR, df(floorQuotient(n, loc, a, b)))
       NUMBER(NUMBER_NEG_DIV_FLOOR, df(-floorQuotient(n, loc, a, b)))
+      case WORD_LOAD: {
+        const WordLoad& load = f.wordLoads[f.side[pc - 1]];
+        I address = (I)loc[load.base] + load.offset;
+        if (load.indexKind != IndexKind::None) {
+          L raw = loc[load.index];
+          I index = load.indexKind == IndexKind::Number ? (I)fd(raw) : (I)raw;
+          address += index << load.shift;
+        }
+        I word = ld<I>(address);
+        L result = word;
+        switch (load.result) {
+          case LoadResult::Word: break;
+          case LoadResult::SignedWord: result = (int64_t)(int32_t)word; break;
+          case LoadResult::SignedNumber: result = df((double)(int32_t)word); break;
+          case LoadResult::UnsignedNumber: result = df((double)word); break;
+        }
+        if (load.destination == operandStack) PUSH(result);
+        else loc[load.destination] = result;
+        break;
+      }
       case WORD_BINOP: {
         I b = f.side[pc - 1];
         uint8_t mode = c[pc++], math = c[pc++];
