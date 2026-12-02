@@ -19,7 +19,7 @@ namespace opt {
 
 void compileGpuCpu(GpuInfo& info) {
   if (!info.unit || optSwitch("FUT_GPU_TREE")) return;
-  gpu::ScalarLowering builder{*info.unit};
+  gpu::CpuLowering builder{*info.unit};
   if (!builder.build()) return;
   Code code =
 #if __wasm__

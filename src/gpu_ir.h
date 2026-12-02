@@ -97,6 +97,8 @@ enum AtomicOp { A_LOAD, A_STORE, A_ADD, A_SUB, A_MAX, A_MIN, A_AND, A_OR, A_XOR,
 inline bool isDerivative(int b) { return b >= B_DPDX && b <= B_FWIDTH; }
 inline bool isTextureOp(int b) { return b >= B_TSAMPLE && b <= B_TLEVELS; }
 inline bool implicitLod(int b) { return b == B_TSAMPLE || b == B_TSAMPLE_BIAS; }  // a level from the quad's derivatives
+inline bool isMath(int b) { return b >= B_SQRT && b <= B_FRACT; }
+inline constexpr int MATH_I32 = 256;
 
 struct Node {
   uint8_t op = 0;
@@ -161,6 +163,31 @@ struct Unit {
   std::vector<uint8_t> uniform;
   int kid(const Node& n, int i) const { return kids[n.k + i]; }
 };
+
+// Values in compiled CPU calls use the same scalar order as the evaluator, with one
+// native word for each 64-bit scalar. Resource handles and arrays need a separate ABI.
+inline bool cpuScalar(int t) { return isScalar(t) || isWide(t) || t == BOOL; }
+inline constexpr int MAX_CPU_LEAVES = 64;
+template <class Leaf>
+bool cpuLeaves(const Unit& u, int t, Leaf&& leaf) {
+  if (cpuScalar(t)) return leaf(t);
+  if (t == VOID) return true;
+  if (isVec(t) || isMat(t)) {
+    int count = size(t) * (isMat(t) ? size(t) : 1);
+    for (int i = 0; i < count; ++i) if (!leaf(elemOf(t))) return false;
+    return true;
+  }
+  if (!isStruct(t)) return false;
+  for (const auto& f : u.structs[t - STRUCT].fields)
+    if (!cpuLeaves(u, f.second, leaf)) return false;
+  return true;
+}
+inline bool cpuExpanded(const Fn& f) {
+  if (f.result != VOID && !cpuScalar(f.result)) return true;
+  if (f.types.size() > 8) return true;
+  for (int t : f.types) if (!cpuScalar(t)) return true;
+  return false;
+}
 
 // where invocations meet: a barrier, or a subgroup's operation (the CPU runs a workgroup's invocations together there)
 inline bool isSync(const Node& n) { return n.op == BUILTIN && (n.a == B_BARRIER || n.a == B_SUBGROUP); }

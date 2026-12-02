@@ -2087,6 +2087,7 @@ void rtInit() {
   h[H_PRINTARGS] = (void*)rt_printArgs;
   h[H_FILL] = (void*)rt_fill, h[H_STRESS] = (void*)rt_stress, h[H_WIDE] = (void*)rt_wide, h[H_WDIV] = (void*)rt_wdiv;
   h[H_VEC2] = (void*)rt_vec2, h[H_VEC3] = (void*)rt_vec3, h[H_VEC4] = (void*)rt_vec4;
+  h[H_GPUMATH] = (void*)rt_gpumath;
   memcpy(vm->helpers, h, sizeof h);  // H_FFI and H_HOT: platformInit
   vm->helpers[H_FORMAT] = (void*)rt_format;
   identCode = callable<+[](V self) { return self; }>();

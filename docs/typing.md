@@ -528,11 +528,14 @@ Step 4, slice 8 (half vectors and half arithmetic)
   components. Arithmetic with two vectors of different precisions asks for an explicit conversion.
 - A swizzle assignment on a vector variable builds a replacement value. Each destination component may appear once.
 
-Step 5, scalar GPU calls
-- Pure scalar GPU functions can lower from the typed GPU unit into the same optimizing IR as plain functions.
-  The builder handles scalar locals, branches, loops, arithmetic, conversions and calls it can inline.
-- GPU entry points, aggregates, resource access, and other unsupported built-ins still use the GPU evaluator.
-  `FUT_GPU_TREE=1` forces that evaluator for comparison. The conformance suite runs both CPU call paths.
+Step 5, compiled GPU calls
+- Pure GPU functions can lower from the typed GPU unit into the same optimizing IR as plain functions.
+  The builder handles scalar, vector, matrix and struct values, small local arrays, indexing, swizzles,
+  matrix products, vector methods, math built-ins, branches, match, loops and calls it can inline.
+- Entry points and dispatch still use the GPU evaluators. Resource access, table lookups, bitcasts,
+  some wide conversions and functions beyond the compiler's size limit also use the evaluator.
+  `FUT_GPU_TREE=1` forces the evaluator for comparison on native builds. The conformance suite runs
+  both CPU call paths.
 
 Step 6, buffer views
 - `b.as(u32s, at?, n?)` shares the backing allocation. The byte offset is relative to the current view.

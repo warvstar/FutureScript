@@ -911,42 +911,37 @@ struct Run {
     mathOn(n, a, b, c, out);
   }
   // a math builtin (sqrt ... mix smoothstep clamp, min max abs sign of i32s), of its arguments' words
-  static bool isMath(int b) {
-    switch (b) {
-      case B_SQRT: case B_FLOOR: case B_TRUNC: case B_CEIL: case B_ABS: case B_SIGN: case B_FRACT: case B_ACOS: case B_ASIN:
-      case B_ATAN: case B_COS: case B_SIN: case B_TAN: case B_EXP: case B_LOG: case B_LOG2: case B_ATAN2: case B_POW:
-      case B_MIN: case B_MAX: case B_CLAMP: case B_MIX: case B_SMOOTHSTEP: return true;
+  static bool isMath(int b) { return gpu::isMath(b); }
+  static W mathI32(int op, W a, W b, W c) {
+    int32_t x = (int32_t)a, y = (int32_t)b, z = (int32_t)c;
+    switch (op) {
+      case B_ABS: return x < 0 ? 0u - a : a;
+      case B_MIN: return (W)std::min(x, y);
+      case B_MAX: return (W)std::max(x, y);
+      case B_CLAMP: return (W)std::min(std::max(x, y), z);
+      case B_SIGN: return (W)(x > 0 ? 1 : x < 0 ? -1 : 0);
     }
-    return false;
+    return 0;
+  }
+  static float mathF32(int op, float x, float y, float z) {
+    switch (op) {
+      case B_MIX: return x * (1.0f - z) + y * z;
+      case B_SMOOTHSTEP: {
+        float t = std::fmin(std::fmax((z - x) / (y - x), 0.0f), 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+      }
+      case B_CLAMP: return std::fmin(std::fmax(x, y), z);
+      case B_ATAN2: case B_POW: case B_MIN: case B_MAX: return math2(op, x, y);
+      default: return math1(op, x);
+    }
   }
   void mathOn(const Node& n, const W* a, const W* b, const W* c, W* out) {
-    int k = words(n.ty);
-    if (n.ty == I32) {  // abs min max clamp sign of i32s
-      int32_t x = (int32_t)a[0], y = (int32_t)b[0], z = (int32_t)c[0];
-      switch (n.a) {
-        case B_ABS: *out = x < 0 ? 0u - a[0] : a[0]; return;
-        case B_MIN: *out = (W)std::min(x, y); return;
-        case B_MAX: *out = (W)std::max(x, y); return;
-        case B_CLAMP: *out = (W)std::min(std::max(x, y), z); return;
-        case B_SIGN: *out = (W)(x > 0 ? 1 : x < 0 ? -1 : 0); return;
-      }
-    }
-    auto arg = [&](const W* w, int i, int which) { return F(words(at(kid(n, which)).ty) == 1 ? w[0] : w[i]); };
-    for (int i = 0; i < k; i++) {
-      float x = arg(a, i, 0);
-      switch (n.a) {
-        case B_MIX: { float y = arg(b, i, 1), t = arg(c, i, 2); out[i] = B(x * (1.0f - t) + y * t); break; }
-        case B_SMOOTHSTEP: {
-          float lo = x, hi = arg(b, i, 1), v = arg(c, i, 2);
-          float t = std::fmin(std::fmax((v - lo) / (hi - lo), 0.0f), 1.0f);
-          out[i] = B(t * t * (3.0f - 2.0f * t));
-          break;
-        }
-        case B_CLAMP: out[i] = B(std::fmin(std::fmax(x, arg(b, i, 1)), arg(c, i, 2))); break;
-        case B_ATAN2: case B_POW: case B_MIN: case B_MAX: out[i] = B(math2(n.a, x, arg(b, i, 1))); break;
-        default: out[i] = B(math1(n.a, x));
-      }
-    }
+    if (n.ty == I32) { *out = mathI32(n.a, a[0], n.nk > 1 ? b[0] : 0, n.nk > 2 ? c[0] : 0); return; }
+    auto arg = [&](const W* w, int i, int which) {
+      return which >= n.nk ? 0.0f : F(words(at(kid(n, which)).ty) == 1 ? w[0] : w[i]);
+    };
+    for (int i = 0, k = words(n.ty); i < k; ++i)
+      out[i] = B(mathF32(n.a, arg(a, i, 0), arg(b, i, 1), arg(c, i, 2)));
   }
 
   // An atomic's method, on the atomic where it is: read, changed and set at once (one invocation runs at a time here)
@@ -2074,22 +2069,45 @@ V gpuCall(V sym, V* args) {
   std::shared_ptr<const Unit> p = gpuUnitOf((int)num(sym), &cpuCode);
   if (!p) ERR("@gpu %s has no translation: the program's gpu fns failed to compile", symName((int)num(sym)).c_str());
   const Unit& u = *p;
+  const Fn& fn = u.fns.back();
+  if (cpuCode) {
+    V values[MAX_CPU_LEAVES]{}, result[MAX_CPU_LEAVES];
+    {
+      scratchReset();
+      Run r{u};
+      Tmp in(std::max(1, fn.argWords));
+      argsOf(r, args, in.data(), callGroups());
+      size_t at = 0, n = 0;
+      for (int type : fn.types) cpuLeaves(u, type, [&](int t) {
+        const W* v = in.data() + at;
+        double value = t == F32 || t == F16 ? F(*v) : 0;
+        values[n++] = t == BOOL ? boxb(*v) : t == I32 ? (V)(int64_t)(int32_t)*v : t == U32 ? (V)*v
+                     : isWide(t) ? U64of(v) : std::isnan(value) ? 0x7ff8000000000000ull : box(value);
+        at += isWide(t) ? 2 : 1;
+        return true;
+      });
+    }
+    bool expanded = cpuExpanded(fn);
+    V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result};
+    V value = vmEnter(cpuCode, expanded ? frame : values);
+    if (value != ABSENT) {
+      if (!expanded || fn.result == VOID) return value;
+      W out[2 * MAX_CPU_LEAVES];
+      size_t at = 0, n = 0;
+      cpuLeaves(u, fn.result, [&](int t) {
+        V v = result[n++];
+        if (isWide(t)) put64(out + at, v), at += 2;
+        else out[at++] = t == BOOL ? W(v == TRUE_) : isInt(t) ? W(v) : B((float)num(v));
+        return true;
+      });
+      Run r{u};
+      return valueOf(u, r, fn.result, out);
+    }
+  }
   scratchReset();
   Run r{u};
-  const Fn& fn = u.fns.back();
   Tmp in(std::max(1, fn.argWords));
   argsOf(r, args, in.data(), callGroups());
-  if (cpuCode) {
-    V values[8]{};
-    for (size_t i = 0, at = 0; i < fn.types.size(); ++i) {
-      int t = fn.types[i];
-      const W* value = in.data() + at;
-      values[i] = t == BOOL ? boxb(*value) : t == I32 ? (V)(int64_t)(int32_t)*value : t == U32 ? (V)*value
-                 : isWide(t) ? U64of(value) : box((double)F(*value));
-      at += r.words(t);
-    }
-    return vmEnter(cpuCode, values);
-  }
   Tmp out(std::max(1, r.words(fn.result)));
   r.call((int)u.fns.size() - 1, in.data(), out.data());
   return fn.result == VOID || r.discarded ? NIL : valueOf(u, r, fn.result, out.data());  // (a discarded fragment: nil)
@@ -3201,6 +3219,14 @@ void frames(Unit& u) {
   }
 }
 }  // namespace gpu
+
+V rt_gpumath(V a, V b, V c, V op) {
+  if (op & gpu::MATH_I32) return (V)(int64_t)(int32_t)gpu::Run::mathI32(op & 255, (u32)a, (u32)b, (u32)c);
+  if (op == gpu::B_COUNT_ONES) return std::popcount((u32)a);
+  if (op == gpu::B_LEADING_ZEROS) return std::countl_zero((u32)a);
+  double value = gpu::Run::mathF32((int)op, (float)num(a), (float)num(b), (float)num(c));
+  return std::isnan(value) ? 0x7ff8000000000000ull : box(value);
+}
 
 void gpuEvalInit() {
   native<gpu::n_gpuCall>("gpu@call"), native<gpu::n_gpuCall0>("gpu@call0"), native<gpu::n_gpuCall1>("gpu@call1"),

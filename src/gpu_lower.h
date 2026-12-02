@@ -1,16 +1,18 @@
-// Lower the scalar subset of a typed GPU unit into the regular optimizing IR.
+// Lower a pure typed GPU unit into the regular optimizing IR.
 // Returning false leaves the unit available to the existing GPU evaluator.
 #pragma once
 #include "gpu_ir.h"
 
 namespace gpu {
-struct ScalarLowering {
+struct CpuLowering {
   const Unit& unit;
   ir::Func ir;
   int variable = 1000;
   int remaining = 1600;
   bool supported = true;
+  using Value = std::vector<int>;
   struct CallFrame {
+    const Fn* fn;
     int base, result;
     std::vector<int> returns;
   };
@@ -20,15 +22,24 @@ struct ScalarLowering {
   std::vector<CallFrame> frames;
   std::vector<Loop> loops;
 
-  static bool scalar(int type) {
-    return isScalar(type) || isWide(type) || type == BOOL;
-  }
   bool live() const {
     return ir.blocks[ir.cur].live && !ir.blocks[ir.cur].ended;
   }
   int unsupported() { supported = false; return 0; }
-  int integer(int64_t bits) { return ir.add({.op = ir::CONST, .k = bits}); }
-  int number(double value) { return ir.konst(box(value)); }
+  Value unsupportedValue() { unsupported(); return {0}; }
+  int width(int type) {
+    if (isArray(type)) {
+      const Array& a = unit.arrays[type - ARRAY];
+      int n = width(a.elem);
+      if (!a.n || !n || a.n > (uint32_t)(MAX_CPU_LEAVES / n)) return unsupported();
+      return n * (int)a.n;
+    }
+    int n = 0;
+    if (!cpuLeaves(unit, type, [&](int) { return ++n <= MAX_CPU_LEAVES; })) unsupported();
+    return n;
+  }
+  int integer(int64_t bits) { return ir.add({.op = ir::CONST, .flags = 2, .k = bits}); }
+  int number(double value) { return ir.konst(std::isnan(value) ? 0x7ff8000000000000ull : box(value)); }
   int unary(ir::Op op, int v) { return ir.add({.op = op, .a = v}); }
   int bits(int op, int a, int b, bool unsign = false) {
     return ir.add({.op = ir::IBIN, .sub = (uint8_t)op, .flags = uint8_t(unsign ? 2 : 0), .a = a, .b = b});
@@ -41,6 +52,23 @@ struct ScalarLowering {
   int asHalf(int v) { return helper(H_BINOP, {v, number(1), integer(O_F16 | O_MUL)}); }
   int fp(int op, int a, int b) {
     return asFloat(ir.add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)op, .a = a, .b = b}));
+  }
+  int slot(int id) const {
+    const auto& frame = frames.back();
+    return frame.base + frame.fn->frame[id];
+  }
+  Value read(int base, int n) {
+    Value value;
+    for (int i = 0; i < n; ++i) value.push_back(ir.read(base + i));
+    return value;
+  }
+  void write(int base, const Value& value) {
+    for (int i = 0; i < (int)value.size(); ++i) ir.write(base + i, value[i]);
+  }
+  int allocate(int n) {
+    int base = variable;
+    variable += n;
+    return base;
   }
   static int operatorOf(int token) {
     switch (token) {
@@ -126,50 +154,282 @@ struct ScalarLowering {
     return fp(O_SUB, a, fp(O_MUL, b, unary(ir::FFLOOR, quotient)));
   }
 
-  int expression(int index) {
-    if (!supported || --remaining < 0) return unsupported();
+  Value select(int other, int count, auto yes, auto no) {
+    int result = allocate(count);
+    write(result, yes());
+    int done = ir.jumpFwd();
+    ir.label(std::array<int, 1>{other});
+    write(result, no());
+    ir.label(std::array<int, 1>{done});
+    return read(result, count);
+  }
+  int component(char c) {
+    std::string_view xyzw = "xyzw", rgba = "rgba";
+    size_t at = xyzw.find(c);
+    return (int)(at == xyzw.npos ? rgba.find(c) : at);
+  }
+  int field(int type, int index) {
+    int at = 0;
+    for (int i = 0; i < index; ++i) at += width(unit.structs[type - STRUCT].fields[i].second);
+    return at;
+  }
+  Value part(const Value& v, int offset, int count) {
+    if (!supported) return {0};
+    return Value(v.begin() + offset, v.begin() + offset + count);
+  }
+  int scalarExpression(int index) { return expression(index).front(); }
+  int indexOf(int width, int v) {
+    // Bail to the evaluator for an out-of-bounds index, which reports the source location.
+    int bad = compare(O_LT, v, integer(width), U64);
+    int done = ir.jumpFwd();
+    ir.label(std::array<int, 1>{bad});
+    ir.add({.op = ir::RET, .a = ir.konst(ABSENT)});
+    ir.label(std::array<int, 1>{done});
+    return v;
+  }
+  Value indexed(const Value& v, int i, int count, int stride) {
+    i = indexOf(count, i);
+    auto get = [&](auto&& self, int at) -> Value {
+      if (at + 1 == count) return part(v, at * stride, stride);
+      return select(compare(O_EQ, i, integer(at), U32), stride,
+                    [&] { return part(v, at * stride, stride); }, [&] { return self(self, at + 1); });
+    };
+    return get(get, 0);
+  }
+  int dot(const Value& a, const Value& b, int start, int step, int offset, int count) {
+    int sum = fp(O_MUL, a[start], b[offset]);
+    for (int i = 1; i < count; ++i) sum = fp(O_ADD, sum, fp(O_MUL, a[start + i * step], b[offset + i]));
+    return sum;
+  }
+  Value product(const Value& a, const Value& b, int left, int right) {
+    bool lm = isMat(left), rm = isMat(right);
+    int count = size(lm ? left : right);
+    Value out;
+    if (a.size() == 1 || b.size() == 1) {
+      for (int i = 0; i < count * count; ++i)
+        out.push_back(fp(O_MUL, a[lm ? i : 0], b[rm ? i : 0]));
+    } else {
+      for (int col = 0; col < (lm && rm ? count : 1); ++col)
+        for (int row = 0; row < count; ++row)
+          out.push_back(dot(a, b, lm ? row : 0, lm ? count : 1, rm ? (lm ? col : row) * count : 0, count));
+    }
+    return out;
+  }
+  int sqrt(int v) { return asFloat(unary(ir::FSQRT, v)); }
+  Value method(const Node& n, Value a, const Value& b) {
+    int count = (int)a.size();
+    if (n.s == "dot") return {dot(a, b, 0, 1, 0, count)};
+    if (n.s == "distance")
+      for (int i = 0; i < count; ++i) a[i] = fp(O_SUB, a[i], b[i]);
+    if (n.s == "length" || n.s == "distance") return {sqrt(dot(a, a, 0, 1, 0, count))};
+    if (n.s == "normalize") {
+      int length = sqrt(dot(a, a, 0, 1, 0, count));
+      for (int& c : a) c = fp(O_DIV, c, length);
+      return a;
+    }
+    if (n.s != "cross" || count != 3) return unsupportedValue();
+    Value out;
+    for (int i = 0; i < 3; ++i) {
+      int j = (i + 1) % 3, k = (i + 2) % 3;
+      out.push_back(fp(O_SUB, fp(O_MUL, a[j], b[k]), fp(O_MUL, a[k], b[j])));
+    }
+    return out;
+  }
+
+  Value expression(int index) {
+    if (!supported || --remaining < 0) return unsupportedValue();
+    const Node& n = unit.nodes[index];
+    Value out = evaluate(index);
+    if (supported && isHalf(n.ty) && n.op == METHOD)
+      for (int& v : out) v = asHalf(v);
+    return out;
+  }
+  Value math(const Node& n, int count) {
+    std::array<Value, 3> args;
+    for (int i = 0; i < n.nk; ++i) args[i] = expression(unit.kid(n, i));
+    if (!supported) return {0};
+    int zero = number(0), key = integer(n.a | (n.ty == I32 ? MATH_I32 : 0));
+    auto get = [&](int i, int c) {
+      return i >= n.nk ? zero : args[i][args[i].size() == 1 ? 0 : c];
+    };
+    Value out;
+    for (int i = 0; i < count; ++i) {
+      int v = helper(H_GPUMATH, {get(0, i), get(1, i), get(2, i), key});
+      if (isHalf(n.ty)) v = asHalf(v);
+      out.push_back(v);
+    }
+    return out;
+  }
+  Value evaluate(int index) {
     const Node& n = unit.nodes[index];
     ir.line = n.line;
-    if (n.ty != VOID && !scalar(n.ty)) return unsupported();
+    int count = width(n.ty);
+    if (!supported) return {0};
+    if ((remaining -= count / 4) < 0) return unsupportedValue();
     auto child = [&](int at) { return expression(unit.kid(n, at)); };
+    auto one = [&](int at) { return scalarExpression(unit.kid(n, at)); };
     auto type = [&](int at) { return unit.nodes[unit.kid(n, at)].ty; };
     if (n.op == LIT || n.op == GVAR || unit.folds[index]) {
       uint64_t constant = cpuScalarConstant(unit, index);
-      return isInt(n.ty) || isWide(n.ty) ? integer((int64_t)constant) : ir.konst(constant);
+      return {isInt(n.ty) || isWide(n.ty) ? integer((int64_t)constant) : ir.konst(constant)};
     }
     switch (n.op) {
-      case LOCAL: return ir.read(frames.back().base + n.a);
-      case CONV: return convert(child(0), type(0), n.ty);
+      case LOCAL: return read(slot(n.a), count);
+      case CONV: return {convert(one(0), type(0), n.ty)};
       case NEG: {
-        int a = child(0);
-        if (isInt(n.ty) || isWide(n.ty)) return arithmetic(O_SUB, integer(0), a, n.ty, false);
-        return unary(ir::FNEG, a);
+        Value a = child(0);
+        if (isInt(n.ty) || isWide(n.ty)) return {arithmetic(O_SUB, integer(0), a.front(), n.ty, false)};
+        for (int& v : a) v = unary(ir::FNEG, v);
+        return a;
       }
-      case NOT: return unary(ir::NOT, child(0));
-      case SELECT: return choose(test(child(0)), [&] { return child(1); }, [&] { return child(2); });
+      case NOT: return {unary(ir::NOT, one(0))};
+      case SELECT: return select(test(one(0)), count, [&] { return child(1); }, [&] { return child(2); });
       case BIN: {
-        int a = child(0);
-        if (n.a == T_AND) return choose(test(a), [&] { return child(1); }, [&] { return ir.konst(FALSE_); });
-        if (n.a == T_OR) return choose(test(a), [&] { return ir.konst(TRUE_); }, [&] { return child(1); });
-        int b = child(1), op = operatorOf(n.a);
-        if (op < 0) return unsupported();
-        if (op >= O_EQ && op <= O_GE) return compareValue(op, a, b, type(0));
-        return arithmetic(op, a, b, n.ty, n.b);
+        Value a = child(0);
+        if (n.a == T_AND) return {choose(test(a.front()), [&] { return one(1); }, [&] { return ir.konst(FALSE_); })};
+        if (n.a == T_OR) return {choose(test(a.front()), [&] { return ir.konst(TRUE_); }, [&] { return one(1); })};
+        Value b = child(1);
+        int op = operatorOf(n.a);
+        if (!supported || op < 0) return unsupportedValue();
+        if (op >= O_EQ && op <= O_GE) return {compareValue(op, a.front(), b.front(), type(0))};
+        if (isMat(type(0)) || isMat(type(1))) return product(a, b, type(0), type(1));
+        Value out;
+        int t = isVec(n.ty) ? elemOf(n.ty) : n.ty;
+        for (int i = 0; i < count; ++i)
+          out.push_back(arithmetic(op, a[a.size() == 1 ? 0 : i], b[b.size() == 1 ? 0 : i], t, n.b));
+        return out;
+      }
+      case SWIZZLE: {
+        Value v = child(0);
+        if (!supported) return {0};
+        Value out;
+        for (char c : n.s) out.push_back(v[component(c)]);
+        return out;
+      }
+      case FIELD: {
+        if (!isStruct(type(0))) return unsupportedValue();
+        Value v = child(0);
+        return part(v, field(type(0), n.a), count);
+      }
+      case INDEX: {
+        int t = type(0);
+        if (!count || (!isVec(t) && !isMat(t) && !isArray(t))) return unsupportedValue();
+        Value v = child(0);
+        int index = one(1);
+        if (!supported) return {0};
+        return indexed(v, index, (int)v.size() / count, count);
+      }
+      case METHOD: {
+        Value a = child(0), b = n.nk > 1 ? child(1) : Value{};
+        return supported ? method(n, std::move(a), b) : Value{0};
       }
       case CALL: {
-        std::vector<int> args;
+        std::vector<Value> args;
         for (int i = 0; i < n.nk; ++i) args.push_back(child(i));
         return call(n.a, args);
       }
+      case STRUCT_: case ARRAY_:
       case BUILTIN:
-        if (n.a == B_FLOOR) return unary(ir::FFLOOR, child(0));
-        if (n.a == B_SQRT && n.ty == F16) return asHalf(asFloat(unary(ir::FSQRT, child(0))));
-        if (n.a == B_SQRT && n.ty == F32) return asFloat(unary(ir::FSQRT, child(0)));
-        return unsupported();
-      default: return unsupported();
+        if (n.op != BUILTIN || n.a == B_VEC || n.a == B_MAT) {
+          Value out;
+          for (int i = 0; i < n.nk; ++i) {
+            Value v = child(i);
+            out.insert(out.end(), v.begin(), v.end());
+          }
+          if (n.op == BUILTIN && out.size() == 1) out.resize(count, out.front());
+          if (n.op == ARRAY_ && out.empty()) {
+            const Array& a = unit.arrays[n.ty - ARRAY];
+            Value elem;
+            if (!cpuLeaves(unit, a.elem, [&](int t) {
+              elem.push_back(t == BOOL ? ir.konst(FALSE_) : integer(0));
+              return true;
+            })) return unsupportedValue();
+            for (uint32_t i = 0; i < a.n; ++i) out.insert(out.end(), elem.begin(), elem.end());
+          }
+          if (n.op == BUILTIN && isHalf(n.ty) && supported)
+            for (int& v : out) v = asHalf(v);
+          return out;
+        }
+        if (n.a == B_FLOOR || n.a == B_SQRT) {
+          Value out = child(0);
+          for (int& v : out) {
+            v = n.a == B_FLOOR ? unary(ir::FFLOOR, v) : sqrt(v);
+            if (isHalf(n.ty)) v = asHalf(v);
+          }
+          return out;
+        }
+        if (n.a == B_UNPACK) {
+          int v = one(0), mask = integer(255), scale = number(255);
+          Value out;
+          for (int i = 0; i < 4; ++i) {
+            int byte = bits(O_BAND, bits(O_SHR, v, integer(8 * i), true), mask);
+            out.push_back(fp(O_DIV, unary(ir::FOFI, byte), scale));
+          }
+          return out;
+        }
+        if (isMath(n.a) || n.a == B_COUNT_ONES || n.a == B_LEADING_ZEROS) return math(n, count);
+        return unsupportedValue();
+      default: return unsupportedValue();
     }
   }
 
+  void store(int target, const Value& value) {
+    if (!supported) return;
+    const Node& n = unit.nodes[target];
+    if (n.op == LOCAL) {
+      write(slot(n.a), value);
+      return;
+    }
+    int base = unit.kid(n, 0);
+    int type = unit.nodes[base].ty;
+    if ((n.op == FIELD && !isStruct(type)) ||
+        (n.op == INDEX && !isVec(type) && !isMat(type) && !isArray(type))) { unsupported(); return; }
+    if (n.op != FIELD && n.op != INDEX && n.op != SWIZZLE) { unsupported(); return; }
+    Value whole = expression(base);
+    if (!supported) return;
+    if (n.op == SWIZZLE) {
+      for (size_t i = 0; i < n.s.size(); ++i) whole[component(n.s[i])] = value[i];
+    } else if (n.op == FIELD) {
+      std::copy(value.begin(), value.end(), whole.begin() + field(type, n.a));
+    } else {
+      int at = scalarExpression(unit.kid(n, 1));
+      if (!supported) return;
+      int stride = (int)value.size();
+      if (!stride) { unsupported(); return; }
+      int count = (int)whole.size() / stride;
+      at = indexOf(count, at);
+      for (int i = 0; i < count; ++i) {
+        Value old = part(whole, i * stride, stride);
+        Value next = select(compare(O_EQ, at, integer(i), U32), stride, [&] { return value; }, [&] { return old; });
+        std::copy(next.begin(), next.end(), whole.begin() + i * stride);
+      }
+    }
+    store(base, whole);
+  }
+  void match(const Node& n) {
+    int first = unit.kid(n, 0);
+    int v = scalarExpression(first), type = unit.nodes[first].ty, fallback = -1;
+    std::vector<int> done;
+    for (int i = 1; i < n.nk && supported; ++i) {
+      const Node& arm = unit.nodes[unit.kid(n, i)];
+      int body = unit.kid(arm, 0);
+      if (arm.b < 0) { fallback = body; continue; }
+      if ((remaining -= arm.b) < 0) { unsupported(); return; }
+      std::vector<int> matches;
+      for (int j = 0; j < arm.b; ++j) {
+        int next = compare(O_EQ, v, integer((int64_t)unit.vals[arm.a + j]), type);
+        matches.push_back(ir.jumpFwd());
+        ir.label(std::array<int, 1>{next});
+      }
+      int skip = ir.jumpFwd();
+      ir.label(matches);
+      statement(body);
+      if (live()) done.push_back(ir.jumpFwd());
+      ir.label(std::array<int, 1>{skip});
+    }
+    if (fallback >= 0) statement(fallback);
+    ir.label(done);
+  }
   void statement(int index) {
     if (!supported || !live() || --remaining < 0) { if (remaining < 0) supported = false; return; }
     const Node& n = unit.nodes[index];
@@ -180,25 +440,22 @@ struct ScalarLowering {
         for (int i = 0; i < n.nk; ++i) statement(child(i));
         return;
       case VAR:
-        if (!scalar(n.ty)) { unsupported(); return; }
-        ir.write(frames.back().base + n.a, expression(child(0)));
+        write(slot(n.a), expression(child(0)));
         return;
       case ASSIGN: {
-        const Node& target = unit.nodes[child(0)];
-        if (target.op != LOCAL || !scalar(target.ty)) { unsupported(); return; }
-        ir.write(frames.back().base + target.a, expression(child(1)));
+        Value v = expression(child(1));
+        store(child(0), v);
         return;
       }
       case RETURN: {
-        int v = n.nk ? expression(child(0)) : ir.konst(NIL);
-        ir.write(frames.back().result, v);
+        if (n.nk) write(frames.back().result, expression(child(0)));
         frames.back().returns.push_back(ir.jumpFwd());
         return;
       }
       case IF: {
         std::vector<int> done;
         for (int i = 0; i + 1 < n.nk; i += 2) {
-          int otherwise = test(expression(child(i)));
+          int otherwise = test(scalarExpression(child(i)));
           statement(child(i + 1));
           if (live()) done.push_back(ir.jumpFwd());
           ir.label(std::array<int, 1>{otherwise});
@@ -209,13 +466,14 @@ struct ScalarLowering {
       }
       case FOR: case WHILE: {
         bool forLoop = n.op == FOR;
-        int slot = frames.back().base + n.a, bound = 0;
+        int indexSlot = forLoop ? slot(n.a) : -1, bound = 0;
         if (forLoop) {
-          bound = expression(child(1));
-          ir.write(slot, expression(child(0)));
+          int first = scalarExpression(child(0));
+          bound = scalarExpression(child(1));
+          ir.write(indexSlot, first);
         }
         int head = ir.label(std::array<int, 0>{}, false);
-        int done = forLoop ? compare(O_LT, ir.read(slot), bound, n.ty) : test(expression(child(0)));
+        int done = forLoop ? compare(O_LT, ir.read(indexSlot), bound, n.ty) : test(scalarExpression(child(0)));
         loops.push_back({});
         statement(child(forLoop ? 2 : 1));
         Loop loop = std::move(loops.back());
@@ -224,7 +482,7 @@ struct ScalarLowering {
         if (live()) {
           if (forLoop) {
             int one = isInt(n.ty) ? integer(1) : number(1);
-            ir.write(slot, arithmetic(O_ADD, ir.read(slot), one, n.ty, false));
+            ir.write(indexSlot, arithmetic(O_ADD, ir.read(indexSlot), one, n.ty, false));
           }
           ir.add({.op = ir::POLL});
           ir.jumpTo(head);
@@ -236,46 +494,68 @@ struct ScalarLowering {
       }
       case BREAK: loops.back().breaks.push_back(ir.jumpFwd()); return;
       case CONTINUE: loops.back().continues.push_back(ir.jumpFwd()); return;
+      case SWITCH: return match(n);
       case CALL: case BUILTIN: expression(index); return;
       default: unsupported(); return;
     }
   }
-  int call(int id, const std::vector<int>& args) {
+  Value call(int id, const std::vector<Value>& args) {
     const Fn& f = unit.fns[id];
-    if (!supported || frames.size() >= 12 || (f.result != VOID && !scalar(f.result))) return unsupported();
-    int base = variable;
-    variable += (int)f.slots.size();
-    int result = variable++;
-    frames.push_back({base, result, {}});
-    for (size_t i = 0; i < args.size(); ++i) ir.write(base + (int)i, args[i]);
+    if (!supported || frames.size() >= 12) return unsupportedValue();
+    int count = width(f.result);
+    if (!supported) return {0};
+    int base = allocate(f.frame.back()), result = allocate(count);
+    frames.push_back({&f, base, result, {}});
+    for (size_t i = 0; i < args.size(); ++i) write(slot((int)i), args[i]);
     statement(f.body);
-    if (live()) ir.write(result, ir.konst(NIL));
+    if (live() && count) {
+      frames.pop_back();
+      return unsupportedValue();
+    }
     ir.label(frames.back().returns);
     frames.pop_back();
-    return ir.read(result);
+    return read(result, count);
   }
 
   bool build() {
     if (unit.fns.empty()) return false;
     const Fn& root = unit.fns.back();
-    if (root.stage || root.types.size() > 8) return false;
+    if (root.stage) return false;
+    int resultLeaves = 0;
+    if (!cpuLeaves(unit, root.result, [&](int) { return ++resultLeaves <= MAX_CPU_LEAVES; })) return false;
     ir.line = root.line;
-    std::vector<int> args;
+    bool expanded = cpuExpanded(root);
+    int input = expanded ? ir.param(0) : -1, output = expanded ? ir.param(1) : -1;
+    int at = 0;
+    std::vector<Value> args;
     for (int t : root.types) {
-      if (!scalar(t)) return false;
-      int v = ir.param((int)args.size());
-      if (isScalar(t) && !isInt(t)) {
-        if (t == F32) v = asFloat(ir.add({.op = ir::NUMOF, .flags = 1, .a = v}));
-        else v = ir.add({.op = ir::NUMOF, .flags = 1, .a = v});
-      }
-      args.push_back(v);
+      Value arg;
+      if (!cpuLeaves(unit, t, [&](int leaf) {
+        if (at >= MAX_CPU_LEAVES) return false;
+        int v = expanded ? ir.add({.op = ir::ELEM, .flags = 1, .a = input, .b = integer(at)}) : ir.param(at);
+        ++at;
+        if (isScalar(leaf) && !isInt(leaf)) {
+          v = ir.add({.op = ir::NUMOF, .flags = 1, .a = v});
+          if (leaf == F32) v = asFloat(v);
+        }
+        arg.push_back(v);
+        return true;
+      })) return false;
+      args.push_back(std::move(arg));
     }
-    ir.npar = (int)args.size();
-    int result = call((int)unit.fns.size() - 1, args);
+    ir.npar = expanded ? 2 : at;
+    Value result = call((int)unit.fns.size() - 1, args);
     if (!supported) return false;
-    if (isInt(root.result)) result = unary(ir::FOFI, result);
-    if (isWide(root.result)) result = helper(H_WIDE, {result, integer(root.result == I64)});
-    ir.add({.op = ir::RET, .a = result});
+    int ret = ir.konst(NIL);
+    if (expanded) {
+      for (int i = 0; i < (int)result.size(); ++i)
+        ir.add({.op = ir::SETELEM, .flags = 1, .a = output, .b = integer(i), .args = {result[i]}});
+    } else if (!result.empty()) {
+      ret = result.front();
+      if (isInt(root.result)) ret = unary(ir::FOFI, ret);
+      if (isWide(root.result)) ret = helper(H_WIDE, {ret, integer(root.result == I64)});
+    }
+    ir.add({.op = ir::RET, .a = ret});
     return true;
   }
 };
