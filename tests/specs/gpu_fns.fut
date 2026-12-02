@@ -1983,6 +1983,24 @@ test "compiled texture dispatch shares image codecs and source-located bounds er
 gpu compute(4) fn cpuTextureOverlap(id: ComputeIn, image: IdTex, output: CpuTileOutput) {
   output.values[id.x] = image.t.load(id.x, 0, 0) + 10
 }
+type CpuChanged = {value: storage<u32>}
+type CpuObserved = {value: uniform<u32>}
+gpu fn cpuObserveWrite(changed: CpuChanged, observed: CpuObserved): u32 {
+  changed.value = changed.value + 1
+  return observed.value
+}
+gpu fn cpuObservePixel(image: IdTex, output: CpuTileOutput): u32 {
+  output.values[0] = 42
+  return image.t.load(0, 0, 0)
+}
+test "direct shader calls read uniforms and textures after aliased writes" {
+  var direct = {value: 10}
+  expect cpuObserveWrite(direct, direct) == 11 && direct.value == 11
+  var packed = u32s([20])
+  expect cpuObserveWrite({value: packed}, {value: packed.as(u8s)}) == 21 && packed[0] == 21
+  var image = {t: {width: 1, height: 1, format: "r32uint", levels: [packed]}}
+  expect cpuObservePixel(image, {values: packed}) == 42 && packed[0] == 42
+}
 test "a texture alias reads each batch before overlapping writes" {
   var pixels = u32s([1, 2, 3, 4, 5])
   var image = {t: {width: 4, height: 1, format: "r32uint", levels: [pixels.as(u8s, 0, 16)]}}
@@ -2043,6 +2061,24 @@ test "serial gathers and direct calls bitcast packed and ordinary f32 storage" {
   gpuDispatch(cpuGatherBits, {workgroups: 1, groups: {CpuBitBuffers: boxed}})
   expect boxed.bits == u32s([0x40400000, 0x3fa00000, 0x80000000, 0x40000000])
   expect cpuReadBits(boxed, 2) == 0x80000000
+}
+
+type BitSample = {tag: u32, value: f32}
+type BitRow = {sample: BitSample}
+type BitRows = {from: storage<list<BitRow>>, to: storage<list<BitRow>>}
+gpu compute(4) fn cpuCopySample(id: ComputeIn, rows: BitRows) {
+  rows.to[id.x].sample.value = f32FromBits(f32Bits(rows.from[id.x].sample.value))
+}
+test "compiled bitcasts preserve raw float fields without replacing the record" {
+  var from = u32s([10, 0x7fa12345, 20, 0xffc12345, 30, 0x80000000, 40, 0x3fa00000])
+  var to = u32s([1, 0, 2, 0, 3, 0, 4, 0])
+  gpuDispatch(cpuCopySample, {workgroups: 1, groups: {BitRows: {from: from, to: to}}})
+  expect to == u32s([1, 0x7fa12345, 2, 0xffc12345, 3, 0x80000000, 4, 0x3fa00000])
+  var boxed = {sample: {tag: 10, value: 2.5}}
+  var target = {sample: {tag: 11, value: 0}}
+  var sample = target.sample
+  cpuCopySample({x: 0, y: 0, z: 0, local: 0}, {from: [boxed], to: [target]})
+  expect sample.value == 2.5 && sample.tag == 11
 }
 
 type CpuWideBuffers = {counts: storage<list<atomic<u64>>>, prior: storage<list<u64>>}

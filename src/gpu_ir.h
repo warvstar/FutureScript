@@ -223,8 +223,8 @@ bool cpuReadBindings(const Unit& u, int groupType, Bind&& bind, bool effects = f
     const Binding& b = group.bindings[i];
     if (!b.used) continue;
     CpuPackedLayout layout;
-    if (b.space != UNIFORM) {
-      if (cpuStorageBinding(b)) {
+    if (b.space != UNIFORM || effects) {
+      if (cpuStorageBinding(b) || b.space == UNIFORM) {
         int element = isArray(b.ty) ? u.arrays[b.ty - ARRAY].elem : b.ty;
         if ((!effects && b.written) || !cpuPackedLayout(u, element, layout)) return false;
       } else if (!cpuTextureBinding(b)) return false;

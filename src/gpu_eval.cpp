@@ -2173,7 +2173,8 @@ static V* cpuReadGroup(const Unit& u, V group, int type, V* out, bool effects = 
   if (!is(group, K::Map)) return nullptr;
   bool ok = cpuReadBindings(u, type, [&](int, const Binding& b, const CpuPackedLayout& layout) {
     V value = opt(group, b.name.c_str());
-    if (b.space == UNIFORM) {
+    // A direct shader's writes can alias a uniform through bytes or a shared Fut map.
+    if (b.space == UNIFORM && !effects) {
       out = cpuUniform(u, value, b.ty, out);
       return out != nullptr;
     }
@@ -3248,9 +3249,9 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
   auto addImage = [&](V value, int type) {
     Image image;
     if (!Run::readImage(value, type, image, [] { return std::string{}; }, false)) return false;
-    for (size_t level = 0; level < image.nlevels; ++level) {
+    for (int level = 0; level < image.nlevels; ++level) {
       uint64_t start = (uintptr_t)image.levels[level];
-      uint64_t bytes = (uint64_t)image.width((int)level) * image.height((int)level) * image.texel;
+      uint64_t bytes = (uint64_t)image.width(level) * image.height(level) * image.texel;
       imageReads.push_back({start, start + bytes});
     }
     return true;

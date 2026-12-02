@@ -287,12 +287,14 @@ struct CpuLowering {
   int storageOffset(const Buffer& buffer, int start, int offset) {
     return offset ? bits(O_ADD, start, integer(offset / buffer.binding.layout.addressUnit())) : start;
   }
-  Buffer* scalarF32Storage(int target) {
-    const Node& place = unit.nodes[target];
-    if (place.ty != F32) return nullptr;
-    Buffer* buffer = place.op == INDEX ? storage(unit.nodes[unit.kid(place, 0)]) : storage(place);
-    if (!buffer || buffer->binding.uniform || buffer->binding.element != F32) return nullptr;
-    return place.op == INDEX || serialDispatch || buffer->binding.workgroupElements || buffer->boxed >= 0 ? buffer : nullptr;
+  StoragePlace scalarF32Storage(int target) {
+    if (unit.nodes[target].ty != F32) return {};
+    StoragePlace place = storagePlace(target);
+    Buffer* buffer = place.buffer;
+    if (!buffer || buffer->binding.uniform) return {};
+    if (unit.nodes[place.node].op == INDEX || serialDispatch || buffer->binding.workgroupElements || buffer->boxed >= 0)
+      return place;
+    return {};
   }
   static uint8_t storageType(int type) { return type == F32 ? 'f' : type == I32 ? 'i' : 'u'; }
   int meeting(uint64_t mode, std::vector<int> args = {}) {
@@ -794,10 +796,12 @@ struct CpuLowering {
           if (n.a == B_BITS) {
             if (source.op == BUILTIN && source.a == B_FROM_BITS)
               return {scalarExpression(unit.kid(source, 0))};
-            if (Buffer* buffer = scalarF32Storage(operand)) {
-              int index = source.op == INDEX ? storageIndex(*buffer, operand, false) : integer(0);
+            StoragePlace place = scalarF32Storage(operand);
+            if (place.buffer) {
+              int index = unit.nodes[place.node].op == INDEX ? storageIndex(*place.buffer, place.node, false) : integer(0);
               if (!supported) return {0};
-              return readStorage(*buffer, index, operand, true);
+              int leaf = place.node == operand ? -1 : storageLeaf(place);
+              return readStorage(*place.buffer, index, place.node, true, leaf);
             }
           }
           if (invocation >= 0) return unsupportedValue("dispatch uses a bitcast that can expose an f32 NaN payload");
@@ -931,13 +935,14 @@ struct CpuLowering {
         const Node& rhs = unit.nodes[child(1)];
         if (rhs.op == BUILTIN && rhs.a == B_FROM_BITS) {
           int target = child(0);
-          if (Buffer* buffer = scalarF32Storage(target)) {
+          StoragePlace place = scalarF32Storage(target);
+          if (place.buffer) {
             int value = scalarExpression(unit.kid(rhs, 0));
             if (!supported) return;
             int muted = fragmentEffects ? canStore() : -1;
-            StoragePlace place{buffer, target};
             int index = storageElement(place, true);
-            if (supported) writeStorage(*buffer, index, target, {value}, true);
+            int leaf = place.node == target ? -1 : storageLeaf(place);
+            if (supported) writeStorage(*place.buffer, index, place.node, {value}, true, leaf);
             if (muted >= 0) ir.label(std::array<int, 1>{muted});
             return;
           }
@@ -1052,11 +1057,11 @@ struct CpuLowering {
     for (int type : root.types) {
       if (isGroup(type)) {
         if (!cpuReadBindings(unit, type, [&](int, const Binding& b, const CpuPackedLayout&) {
-          if (effects && !cpuStorageBinding(b)) return false;
+          if (fragmentEffects && !cpuStorageBinding(b)) return false;
           writes |= b.written;
-          if (b.space == UNIFORM) return countLeaves(b.ty);
+          if (b.space == UNIFORM && !effects) return countLeaves(b.ty);
           readsResources = true;
-          leaves += cpuStorageBinding(b) ? 2 : 1;
+          leaves += cpuTextureBinding(b) ? 1 : 2;
           return leaves <= MAX_CPU_LEAVES;
         }, effects)) return false;
       } else if (!countLeaves(type)) return false;
@@ -1102,8 +1107,8 @@ struct CpuLowering {
     for (int t : root.types) {
       if (isGroup(t)) {
         cpuReadBindings(unit, t, [&](int field, const Binding& b, CpuPackedLayout layout) {
-          if (b.space == UNIFORM) buffers.push_back({{t - GROUP, field, b.ty, true}, -1, -1, take(b.ty)});
-          else if (!cpuStorageBinding(b)) buffers.push_back({{t - GROUP, field, b.ty, false}, argument(), -1});
+          if (b.space == UNIFORM && !effects) buffers.push_back({{t - GROUP, field, b.ty, true}, -1, -1, take(b.ty)});
+          else if (cpuTextureBinding(b)) buffers.push_back({{t - GROUP, field, b.ty, false}, argument(), -1});
           else {
             if (resourceUnit < 0) resourceUnit = ir.param(5);
             int base = argument(), info = argument(), length = width32(U32, info);
