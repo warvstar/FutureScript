@@ -19,7 +19,8 @@ inline const char* optSwitch(const char* name) {
 #endif
 }
 namespace ir {
-enum Ty : uint8_t { ANY, NUM };  // a boxed value in an x-register / a number, the same bits, in a d-register
+enum Ty : uint8_t { ANY, NUM, F32 };  // a boxed value in an x-register / a number, the same bits, in a d-register /
+// (Ins::ty of FBIN, FROUND and PHI only, set by Passes::f32Kinds) an f32 as a single, in a d-register's low 32 bits
 enum Op : uint8_t {
   UNDEF,   // a location read before anything was written to it
   CONST,   // k: the bits (a value, or a raw integer)
@@ -27,7 +28,9 @@ enum Op : uint8_t {
   PHI,     // args: one per predecessor, in order
   FBIN,    // sub: O_ADD..O_DIV; a, b numbers
   FNEG, FSQRT,
-  FROUND,  // a, a number, rounded to the nearest f32 (an f32's store and arithmetic)
+  FROUND,  // a, a number, rounded to the nearest f32 (an f32's store and arithmetic); ty F32: made a single;
+           // flags 1: a is an f32 by its type already (no code: Passes::prepare drops it unless f32Kinds uses it)
+  FWIDEN,  // a, a single (ty F32), as the number (exact)
   FMOD,    // a % b, numbers, as rt_binop: a - b * floor(a / b) (no fused multiply)
   IBIN,    // sub: O_BAND..O_SHR; a, b raw integers (INTOF of whole numbers, C_WHOLE checked; a shift's b in 0..63,
            // C_INBOUNDS checked), as rt_binop computes them in 64 bits; a raw integer (FOFI makes it the number).

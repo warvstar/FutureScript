@@ -134,6 +134,7 @@ template <class D> struct Asm {
   void xorpd(u32 x, u32 y) { rr(0x66, 0, {0x0f, 0x57}, x, y); }
   void cvtsi2sd(u32 x, u32 r) { rr(0xf2, 1, {0x0f, 0x2a}, x, r); }   // x = (double)(int64) r
   void cvttsd2si(u32 r, u32 x) { rr(0xf2, 1, {0x0f, 0x2c}, r, x); }  // r = (int64) x, truncating (0x8000... if out of range)
+  void ss(Sd op, u32 x, u32 y) { rr(0xf3, 0, {0x0f, op}, x, y); }  // the single's (an f32 in the low 32 bits)
   void cvtss2sd(u32 x, u32 y) { rr(0xf3, 0, {0x0f, 0x5a}, x, y); }
   void cvtsd2ss(u32 x, u32 y) { rr(0xf2, 0, {0x0f, 0x5a}, x, y); }
   void movsd(u32 x, M m) { rm(0xf2, 0, {0x0f, 0x10}, x, m); }

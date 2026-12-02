@@ -38,7 +38,7 @@ struct Alloc : Passes {
   int here = 0;  // the instruction being emitted's position
   bool scratch(Loc l) const { return l.k == Loc::X ? m.xs.at(l.n) >= 0 : l.k == Loc::D && m.ds.at(l.n) >= 0; }
 
-  Alloc(ir::Func& fn, const Machine& mach) : Passes(fn), m(mach) { numSlots = !::optSwitch("FUT_OPT_NONUMSLOTS"), carryEnds = true; }
+  Alloc(ir::Func& fn, const Machine& mach) : Passes(fn), m(mach) { numSlots = !::optSwitch("FUT_OPT_NONUMSLOTS"), carryEnds = true, f32Regs = true; }
 
   // ---- 3. liveness and intervals ----
   // Only calls to compiled code clobber the allocated registers: a helper (a safepoint, a generic operation's slow
@@ -309,7 +309,7 @@ struct Alloc : Passes {
 
   // The IR as allocated (FUT_OPT_IR)
   void dump() {
-    static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "fmod", "ibin", "bin", "neg", "not", "addi", "iadd", "intof", "fofi", "gload", "gstore", "call", "helper", "poll",
+    static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "fround", "fwiden", "fmod", "ibin", "bin", "neg", "not", "addi", "iadd", "intof", "fofi", "gload", "gstore", "call", "helper", "poll",
                                   "field", "index", "callw", "construct", "listpush", "listend", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "trybegin", "tryend", "tstore", "tload", "caught", "fuel", "capload", "capstore", "effin", "inventer", "invleave", "reenter", "bufbase", "buflen", "vloop", "jmp", "branch", "ret"};
     for (int b : order) {
       fprintf(stderr, "b%d [%d..%d] preds", b, bstart[b], bend[b]);
@@ -320,7 +320,7 @@ struct Alloc : Passes {
         Ins& i = f.ins[v];
         fprintf(stderr, "  v%d = %s.%d a=v%d b=v%d k=%lld args", v, names[i.op], i.sub, i.a, i.b, (long long)i.k);
         for (int a : i.args) fprintf(stderr, " v%d", a);
-        fprintf(stderr, "  %s [%d,%d] loc %d:%d\n", ty[v] == ir::NUM ? "num" : "any", from[v], to[v], (int)loc[v].k, loc[v].n);
+        fprintf(stderr, "  %s [%d,%d] loc %d:%d\n", ty[v] == ir::NUM ? (i.ty == ir::F32 ? "f32" : "num") : "any", from[v], to[v], (int)loc[v].k, loc[v].n);
       }
     }
   }

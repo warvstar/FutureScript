@@ -203,7 +203,7 @@ struct Passes {
   // alone (no number is ABSENT), its failure resuming at the read as the first check's did (the pure work runs again).
   static bool pure(const Ins& i) {
     switch (i.op) {
-      case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::FROUND: case ir::FMOD: case ir::IBIN: case ir::NUMOF: case ir::GETSLOT:
+      case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::FROUND: case ir::FWIDEN: case ir::FMOD: case ir::IBIN: case ir::NUMOF: case ir::GETSLOT:
       case ir::SLOTS: case ir::ADDI: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::GLOAD: case ir::NOT: case ir::JMP: case ir::LISTBASE: case ir::LISTLEN:
       case ir::ELEM: case ir::BUFBASE: case ir::BUFLEN: return true;
       case ir::BIN: return i.flags == 3;
@@ -1331,7 +1331,7 @@ struct Passes {
           if (f.fwd[v] >= 0) continue;
           Ins& i = f.ins[v];
           switch (i.op) {
-            case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::FROUND: case ir::FMOD: case ir::IBIN: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::NOT:
+            case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::FROUND: case ir::FWIDEN: case ir::FMOD: case ir::IBIN: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::NOT:
             case ir::JMP: case ir::RET: break;
             case ir::NUMOF: ok = ok && (i.flags & 1); break;  // (proven: no check, no way out)
             case ir::BIN: ok = ok && i.flags == 3; break;
@@ -1349,7 +1349,7 @@ struct Passes {
     // the check before the first inlined fib; it keeps those after a call)
     auto runs = [&](const Ins& i) {
       switch (i.op) {
-        case ir::UNDEF: case ir::CONST: case ir::PARAM: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::FROUND: case ir::FMOD: case ir::IBIN: case ir::NOT:
+        case ir::UNDEF: case ir::CONST: case ir::PARAM: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::FROUND: case ir::FWIDEN: case ir::FMOD: case ir::IBIN: case ir::NOT:
         case ir::ADDI: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::GLOAD: case ir::GSTORE: case ir::NUMOF: case ir::VMLOAD:
         case ir::SLOTS: case ir::GETSLOT: case ir::SETSLOT: case ir::LISTBASE: case ir::LISTLEN: case ir::LISTEND: case ir::ELEM:
         case ir::SETELEM: case ir::BUFBASE: case ir::BUFLEN: case ir::TSTORE: case ir::TLOAD: case ir::JMP: case ir::RET: return false;
@@ -1690,7 +1690,7 @@ struct Passes {
     }
     for (size_t v = 0; v < f.ins.size(); v++) {
       Ins& i = f.ins[v];
-      if (i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::FROUND || i.op == ir::FMOD || i.op == ir::PHI || i.op == ir::NUMOF || i.op == ir::FOFI || (i.op == ir::LISTLEN && !(i.sub & 4)) ||
+      if (i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::FROUND || i.op == ir::FWIDEN || i.op == ir::FMOD || i.op == ir::PHI || i.op == ir::NUMOF || i.op == ir::FOFI || (i.op == ir::LISTLEN && !(i.sub & 4)) ||
           (i.op == ir::BUFLEN && !(i.sub & 4)) || (i.op == ir::ELEM && i.sub > 1)) ty[v] = ir::NUM;
       else if (i.op == ir::CONST || i.op == ir::OSRLOAD) ty[v] = i.ty;
       else if (i.op == ir::GETSLOT && slotNum.count((int)v)) ty[v] = ir::NUM;
@@ -1734,6 +1734,126 @@ struct Passes {
     }
     resolve();
   }
+  // f32s in single registers (f32Regs: a64, x64): an f32's + - * / is rounded each step (FROUND(FBIN(a, b)), a and b
+  // f32s), which in a double and then rounded is the same as computed in single (a double's 53 bits hold an f32's
+  // + - * / exactly enough: no double rounding error), so such a chain is computed in singles, with no conversions
+  // between steps. A value becomes F32 (its d-register's low 32 bits a single) when it is: an FROUND (of a number:
+  // narrowed, fcvt; of an F32: that value), an FBIN of + - * / whose every use is an FROUND and whose sides are F32 or
+  // constants that are f32s, a phi of those. Whatever else uses one reads it through an FWIDEN made just after it.
+  bool f32Regs = false;
+  void f32Kinds() {
+    reach();
+    types();
+    int n = (int)f.ins.size();
+    std::vector<std::vector<int>> users(n);
+    auto operands = [&](const Ins& i, auto fn) {
+      if (i.op != ir::PHI) { if (i.a > 0) fn(R(i.a)); if (i.b > 0) fn(R(i.b)); }
+      for (int a : i.args) if (a > 0) fn(R(a));
+    };
+    std::vector<char> c(n, 0);  // a candidate
+    bool anyRound = false;
+    for (int b : rpo)
+      for (int u : f.blocks[b].code) {
+        if (f.fwd[u] >= 0) continue;
+        operands(f.ins[u], [&](int o) { users[o].push_back(u); });
+        Ins& i = f.ins[u];
+        if (i.op == ir::FROUND) c[u] = 1, anyRound = true;
+        else if (i.op == ir::PHI && ty[u] == ir::NUM) c[u] = 1;
+        else if (i.op == ir::FBIN && i.sub <= O_DIV) c[u] = 1;
+      }
+    if (!anyRound) return;
+    auto exactK = [&](int v) {  // a number constant that is an f32
+      if (v <= 0 || f.ins[v].op != ir::CONST || f.ins[v].ty != ir::NUM) return false;
+      double d = std::bit_cast<double>((uint64_t)f.ins[v].k);
+      return d != d || (double)(float)d == d;
+    };
+    auto side = [&](int v) { v = R(v); return (v > 0 && c[v]) || exactK(v); };
+    for (bool again = true; again;) {
+      again = false;
+      for (int v = 1; v < n; v++) {
+        if (!c[v] || f.ins[v].op == ir::FROUND) continue;
+        Ins& i = f.ins[v];
+        bool ok = true;
+        if (i.op == ir::FBIN) {
+          ok = side(i.a) && side(i.b) && !users[v].empty();
+          for (int u : users[v]) ok = ok && f.ins[u].op == ir::FROUND;
+        } else {  // (a phi every use of which rounds it may be one too: its other values narrowed as they come in)
+          bool some = false, undef = false, rounded = !users[v].empty();
+          for (int a : i.args) { if (!side(a)) ok = false; if (R(a) > 0 && c[R(a)]) some = true; if (R(a) <= 0) undef = true; }
+          for (int u : users[v]) rounded = rounded && f.ins[u].op == ir::FROUND;
+          ok = !undef && (ok || rounded) && (some || rounded);
+        }
+        if (!ok) c[v] = 0, again = true;
+      }
+    }
+    auto after = [&](Ins in, int v) {  // a new value just after v (after the phis, for a phi)
+      int b = f.ins[v].block;
+      in.block = b, in.line = f.ins[v].line;
+      f.ins.push_back(std::move(in)), f.fwd.push_back(-1);
+      int w = (int)f.ins.size() - 1;
+      auto& code = f.blocks[b].code;
+      auto it = std::find(code.begin(), code.end(), v) + 1;
+      while (f.ins[v].op == ir::PHI && it != code.end() && f.ins[*it].op == ir::PHI) ++it;
+      code.insert(it, w);
+      return w;
+    };
+    std::map<int, int> narrowed;  // a value a phi narrows as it comes in -> its single
+    std::map<uint32_t, int> singles;  // a constant's single, in a d-register's low bits (made at the entry's end)
+    auto single = [&](int v) {
+      v = R(v);
+      if (c[v]) return v;
+      if (!exactK(v) && f.ins[v].op != ir::CONST) {  // (a phi's value that isn't one: every use rounds the phi)
+        if (auto it = narrowed.find(v); it != narrowed.end()) return it->second;
+        return narrowed[v] = after({.op = ir::FROUND, .ty = ir::F32, .a = v}, v);
+      }
+      float x = (float)std::bit_cast<double>((uint64_t)f.ins[v].k);
+      uint32_t bits = std::bit_cast<uint32_t>(x);
+      if (auto it = singles.find(bits); it != singles.end()) return it->second;
+      f.ins.push_back({.op = ir::CONST, .ty = ir::NUM, .k = (int64_t)bits}), f.fwd.push_back(-1);
+      int k = (int)f.ins.size() - 1;
+      f.ins[k].block = 0, f.ins[k].line = f.line;
+      auto& code = f.blocks[0].code;
+      code.insert(code.end() - 1, k);
+      return singles[bits] = k;
+    };
+    for (int v = 1; v < n; v++) {
+      if (!c[v]) continue;
+      Ins& i = f.ins[v];
+      if (i.op == ir::FROUND) {
+        int a = R(i.a);
+        bool used = !(i.flags & 1);  // (a type's f32 is narrowed only for a single's use)
+        for (int u : users[v]) used = used || (c[u] && f.ins[u].op != ir::FROUND);
+        if (a > 0 && c[a]) f.fwd[v] = a;
+        else if (used) i.ty = ir::F32;
+        else f.fwd[v] = a, c[v] = 0;
+      } else if (i.op == ir::FBIN) {
+        i.ty = ir::F32;
+        int a = single(i.a), b = single(i.b);
+        f.ins[v].a = a, f.ins[v].b = b;
+      } else {
+        i.ty = ir::F32;
+        for (size_t k = 0; k < i.args.size(); k++) { int a = single(i.args[k]); f.ins[v].args[k] = a; }
+      }
+    }
+    resolve();
+    auto aware = [&](int u) { return (f.ins[u].op == ir::FBIN || f.ins[u].op == ir::PHI) && f.ins[u].ty == ir::F32; };
+    for (int v = 1; v < n; v++) {
+      if (!c[v] || f.fwd[v] >= 0) continue;
+      std::vector<int> others;
+      std::function<void(int)> collect = [&](int u) {  // (an aliased FROUND's users are v's)
+        if (f.fwd[u] >= 0 && f.ins[u].op == ir::FROUND) { for (int w : users[u]) collect(w); return; }
+        if (!aware(u) && std::find(others.begin(), others.end(), u) == others.end()) others.push_back(u);
+      };
+      for (int u : users[v]) collect(u);
+      if (others.empty()) continue;
+      int w = after({.op = ir::FWIDEN, .ty = ir::NUM, .a = v}, v);
+      for (int u : others) {
+        Ins& i = f.ins[u];
+        if (i.op != ir::PHI) { if (i.a > 0 && R(i.a) == v) i.a = w; if (i.b > 0 && R(i.b) == v) i.b = w; }
+        for (int& a : i.args) if (a > 0 && R(a) == v) a = w;
+      }
+    }
+  }
   void prepare() {  // everything up to the lowering's own steps
     if (!f.inlined)  // the checks before inlined code have nothing to guard (but pass 2's into pass 1's loop: gen_ir.h reenter)
       for (size_t b = 0; b < f.blocks.size(); b++)
@@ -1741,6 +1861,8 @@ struct Passes {
           Ins& t = f.ins[f.blocks[b].code.back()];
           if (t.op == ir::BRANCH && t.sub == ir::C_EPOCH && !(t.flags & 1)) fold((int)b, 0);
         }
+    if (!f32Regs || ::optSwitch("FUT_OPT_NOF32"))  // (an FROUND of a type's f32: nothing to do without f32Kinds)
+      for (size_t v = 1; v < f.ins.size(); v++) if (f.ins[v].op == ir::FROUND && (f.ins[v].flags & 1) && f.fwd[v] < 0) f.fwd[v] = f.ins[v].a;
     sameConsts(), resolve(), reach(), prune(), speculated();
     for (int round = 0; round < 4 && !::optSwitch("FUT_OPT_NOHOIST"); round++) {
       bool g = hoistGuards();
@@ -1759,6 +1881,7 @@ struct Passes {
     if (!::optSwitch("FUT_OPT_NOQUIET")) quietEpochs();
     if (carryEnds && !::optSwitch("FUT_OPT_NOPUSHEND")) pushEnds();
     if (numSlots && !::optSwitch("FUT_OPT_NOBATCH")) types(true), batchChecks();
+    if (f32Regs && !::optSwitch("FUT_OPT_NOF32")) f32Kinds();
     if (::optSwitch("FUT_DEOPT_STRESS")) reach(), stressGuards();
     split(), layout(), types(true);
   }

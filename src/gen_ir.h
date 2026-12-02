@@ -392,6 +392,13 @@ struct Gen : CState {
     if (i.op == ir::CONST && isNum((V)i.k)) return fn.konst(box((double)(float)num((V)i.k)));
     return add({.op = ir::FROUND, .ty = ir::NUM, .a = v});
   }
+  // v, an f32 by its type (rounded where it was stored): an FROUND flagged so (no code but in Passes::f32Kinds, whose
+  // singles it lets a loop's f32 phi be, its value from OSR's entry too)
+  int f32Known(int v) {
+    const ir::Ins& i = fn.ins[fn.R(v)];
+    if (i.op == ir::FROUND || i.op == ir::CONST) return v;
+    return add({.op = ir::FROUND, .ty = ir::NUM, .flags = 1, .a = v});
+  }
   int typedOp(int op, int a, int b, bool lnum, bool rnum) {
     if (op & O_W64) return -1;  // (a u64's or i64's: rt_binop)
     int base = op & 31;
@@ -399,7 +406,7 @@ struct Gen : CState {
       if (base > O_DIV || !(pass == 1 && speculate)) return -1;
       auto side = [&](int v, bool num, bool f32) {  // (an f32's side: rounded already)
         v = num ? v : guardNum(v);
-        return f32 ? v : f32Round(v);
+        return f32 ? f32Known(v) : f32Round(v);
       };
       int x = side(a, lnum, kindSides & 1), y = side(b, rnum, kindSides & 2);
       return f32Round(add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)base, .a = x, .b = y}));

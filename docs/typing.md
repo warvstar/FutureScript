@@ -308,6 +308,15 @@ Step 3, under way:
 - Not yet for f32: an f32 field's store always takes the helper. A loop of f32 arithmetic is about 3x a num loop optimized (5M rounds
   of `s = s * k + 0.5`: 32 against 11 ms): each rounding is a double-float-double conversion on the dependency chain;
   the IR F32 kind (f32s in single registers, rounding free) removes it.
+- The IR F32 kind (a64, x64): `Passes::f32Kinds` computes a chain of an f32's `+ - * /` in singles (fadd s / addss),
+  the same bits as each step done in a double and rounded (53 bits hold an f32's + - * / with no double rounding
+  error). A value is F32 (a single in its d-register's low 32 bits) when it is an FROUND (of a number: one fcvt), an
+  FBIN whose every use rounds it and whose sides are F32 or constants that are f32s, or a phi of those, or a phi every
+  use of which rounds it (its other values narrowed as they come in: OSR's entry). An f32 operand the compiler knows by
+  its type is an FROUND flagged so (no code anywhere else). Anything else reading an F32 reads an FWIDEN made just
+  after it (exact). The 5M-round loop: 28 -> 10.6 ms entered at a call, level with num; 23 -> 14 entered by OSR.
+  `FUT_OPT_NOF32` turns it off. Not yet: wasm (its f32s stay doubles, rounded each step), `%` (the helper), FNEG and
+  FSQRT, f32 fields' stores, and buffers' f32 elements (read as doubles).
 - Decided on the way: a local declared without a type and set from a bare literal (`var s = 0`) stays untyped (it
   adapts, checked); only declarations and conversions make kinds, so code that never wrote a u32 is unchanged.
 - Plain code: u64 and i64 are exact. Each value is a `Wide` (`fut.h`, `src/wide.cpp`): an immutable box of the 64

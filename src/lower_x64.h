@@ -276,12 +276,13 @@ struct Lower : Alloc, Asm<Lower> {
       case ir::FBIN: {
         if (dead) return;
         u32 a = getD(i.a, 0), b = getD(i.b, 1), d = dstD(v);
+        auto op = [&](u32 x, u32 y) { i.ty == ir::F32 ? ss(ARITH[i.sub], x, y) : sd(ARITH[i.sub], x, y); };  // (F32: addss ...)
         if (d == b && d != a) {
-          if (i.sub == O_ADD || i.sub == O_MUL) sd(ARITH[i.sub], d, a);
-          else movapd(1, b), a != 0 ? movapd(0, a) : (void)0, sd(ARITH[i.sub], 0, 1), d = 0;
+          if (i.sub == O_ADD || i.sub == O_MUL) op(d, a);
+          else movapd(1, b), a != 0 ? movapd(0, a) : (void)0, op(0, 1), d = 0;
         } else {
           if (d != a) movapd(d, a);
-          sd(ARITH[i.sub], d, b);
+          op(d, b);
         }
         return putD(v, d);
       }
@@ -302,7 +303,14 @@ struct Lower : Alloc, Asm<Lower> {
       case ir::FROUND: {
         if (dead) return;
         u32 a = getD(i.a, 0), d = dstD(v);
-        cvtsd2ss(d, a), cvtss2sd(d, d);
+        cvtsd2ss(d, a);
+        if (i.ty != ir::F32) cvtss2sd(d, d);
+        return putD(v, d);
+      }
+      case ir::FWIDEN: {
+        if (dead) return;
+        u32 a = getD(i.a, 0), d = dstD(v);
+        cvtss2sd(d, a);
         return putD(v, d);
       }
       case ir::FMOD: {  // a - b * floor(a / b), as rt_binop (xmm2: the scratch between)
