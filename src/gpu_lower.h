@@ -29,7 +29,7 @@ struct CpuLowering {
     uint64_t prefix = 0;
   };
   std::vector<Buffer> buffers;
-  bool readsStorage = false;
+  bool readsResources = false;
   int invocation = -1, subgroupLane = -1, clippedLength = -1;
   int fragmentLane = -1, discardFlags = -1;
   std::vector<int> discarded;
@@ -285,7 +285,15 @@ struct CpuLowering {
     const Buffer* resource = storage(unit.nodes[unit.kid(n, 0)]);
     if (!resource || (resource->binding.element != TEXTURE && resource->binding.element != UTEXTURE)) return unsupportedValue();
     std::vector<int> args{resource->base};
-    for (int i = 1; i < n.nk; ++i) args.push_back(scalarExpression(unit.kid(n, i)));
+    if (n.a == B_TSAMPLE_LEVEL || n.a == B_TSAMPLE_GRAD || implicitLod(n.a)) {
+      const Buffer* sampler = storage(unit.nodes[unit.kid(n, 1)]);
+      if (!sampler || sampler->binding.element != SAMPLER || (implicitLod(n.a) && unit.fns.back().stage)) return unsupportedValue();
+      args.push_back(sampler->base);
+      for (int i = 2; i < n.nk; ++i) {
+        Value parts = expression(unit.kid(n, i));
+        args.insert(args.end(), parts.begin(), parts.end());
+      }
+    } else for (int i = 1; i < n.nk; ++i) args.push_back(scalarExpression(unit.kid(n, i)));
     int mode = n.a | (n.b << 8) | ((resource->binding.element == UTEXTURE) << 16);
     int result = ir.add({.op = ir::COLLECT, .sub = H_GPUTEX, .k = mode, .args = std::move(args)});
     require(ir.branch({.sub = ir::C_NEBITS, .a = result, .k = (int64_t)ABSENT}));
@@ -545,7 +553,7 @@ struct CpuLowering {
         if (n.a == B_LENGTH)
           if (const Buffer* resource = storage(unit.nodes[unit.kid(n, 0)])) return {resource->length};
         if (n.a == B_ATOMIC) return atomic(n);
-        if (n.a == B_TLOAD || n.a == B_TSIZE || n.a == B_TLEVELS) return readTexture(n);
+        if (isTextureOp(n.a)) return readTexture(n);
         if (invocation >= 0) {
           // Every invocation's checked storage range is independent.
           if (n.a == B_BARRIER) return {};
@@ -696,7 +704,7 @@ struct CpuLowering {
             ir.write(indexSlot, arithmetic(O_ADD, ir.read(indexSlot), one, n.ty, false));
           }
           // Shader batches also run while the CPU rasterizer holds its scratch space.
-          if (invocation < 0 && !unit.fns.back().stage && !readsStorage) ir.add({.op = ir::POLL});
+          if (invocation < 0 && !unit.fns.back().stage && !readsResources) ir.add({.op = ir::POLL});
           ir.jumpTo(head);
         }
         ir.seal(head);
@@ -740,8 +748,8 @@ struct CpuLowering {
       if (isGroup(type)) {
         if (!cpuReadBindings(unit, type, [&](int, const Binding& b) {
           if (b.space == UNIFORM) return countLeaves(b.ty);
-          readsStorage = true;
-          leaves += cpuImageBinding(b) ? 1 : 2;
+          readsResources = true;
+          leaves += b.space == STORAGE ? 2 : 1;
           return leaves <= MAX_CPU_LEAVES;
         })) return false;
       } else if (!countLeaves(type)) return false;
@@ -780,7 +788,7 @@ struct CpuLowering {
       if (isGroup(t)) {
         cpuReadBindings(unit, t, [&](int field, const Binding& b) {
           if (b.space == UNIFORM) buffers.push_back({{t - GROUP, field, b.ty, true}, -1, -1, take(b.ty)});
-          else if (cpuImageBinding(b)) buffers.push_back({{t - GROUP, field, b.ty, false}, argument(), -1});
+          else if (b.space != STORAGE) buffers.push_back({{t - GROUP, field, b.ty, false}, argument(), -1});
           else {
             int base = argument(), length = argument();
             buffers.push_back({{t - GROUP, field, unit.arrays[b.ty - ARRAY].elem, false}, base, length});

@@ -1144,20 +1144,34 @@ struct Run {
     return true;
   }
   Sampler sampler(const Node& s) {
+    Sampler sm;
+    readSampler(resource(s), sm, [&] { return what(s); });
+    return sm;
+  }
+  static bool readSampler(V v, Sampler& sm, Why name, bool strict = true) {
     static const int FILTER = intern("filter"), MAG = intern("mag"), MIN = intern("min"), MIPMAP = intern("mipmap"), ADDRESS = intern("address"),
                      ADDRESS_U = intern("addressU"), ADDRESS_V = intern("addressV"), LOD_MIN = intern("lodMin"), LOD_MAX = intern("lodMax");
-    V v = resource(s);
-    if (!is(v, K::Map)) ERR("@argument %s is a sampler: on the CPU a map of its fields ({filter: \"linear\", address: \"repeat\", ...}), got %s", what(s).c_str(), typeName(v));
-    Sampler sm;
+    if (!is(v, K::Map)) {
+      if (strict) ERR("@argument %s is a sampler: on the CPU a map of its fields ({filter: \"linear\", address: \"repeat\", ...}), got %s", name().c_str(), typeName(v));
+      return false;
+    }
+    bool ok = true;
     auto str = [&](int k, std::string_view d) -> std::string_view {
       V x = field(v, k);
       if (x == NIL) return d;
-      if (!is(x, K::Str)) ERR("@argument %s.%s is a string, got %s", what(s).c_str(), symName(k).c_str(), typeName(x));
+      if (!is(x, K::Str)) {
+        if (strict) ERR("@argument %s.%s is a string, got %s", name().c_str(), symName(k).c_str(), typeName(x));
+        ok = false;
+        return d;
+      }
       return as<Str>(x)->sv();
     };
     auto filter = [&](int k, std::string_view d) {
       std::string_view x = str(k, d);
-      if (x != "nearest" && x != "linear") ERR("@argument %s.%s is \"nearest\" or \"linear\", not \"%.*s\"", what(s).c_str(), symName(k).c_str(), (int)x.size(), x.data());
+      if (x != "nearest" && x != "linear") {
+        if (strict) ERR("@argument %s.%s is \"nearest\" or \"linear\", not \"%.*s\"", name().c_str(), symName(k).c_str(), (int)x.size(), x.data());
+        ok = false;
+      }
       return x == "linear";
     };
     auto address = [&](int k, std::string_view d) {
@@ -1165,7 +1179,9 @@ struct Run {
       if (x == "clamp" || x == "clamp-to-edge") return 0;
       if (x == "repeat") return 1;
       if (x == "mirror" || x == "mirror-repeat") return 2;
-      ERR("@argument %s.%s is \"clamp\", \"repeat\" or \"mirror\", not \"%.*s\"", what(s).c_str(), symName(k).c_str(), (int)x.size(), x.data());
+      if (strict) ERR("@argument %s.%s is \"clamp\", \"repeat\" or \"mirror\", not \"%.*s\"", name().c_str(), symName(k).c_str(), (int)x.size(), x.data());
+      ok = false;
+      return 0;
     };
     std::string_view all = filter(FILTER, "nearest") ? "linear" : "nearest";
     sm.magLinear = filter(MAG, all), sm.minLinear = filter(MIN, all), sm.mipLinear = filter(MIPMAP, "nearest");
@@ -1174,7 +1190,7 @@ struct Run {
     V lo = field(v, LOD_MIN), hi = field(v, LOD_MAX);
     if (lo != NIL) sm.lodMin = (float)num(lo);
     if (hi != NIL) sm.lodMax = (float)num(hi);
-    return sm;
+    return ok;
   }
   static void texel(const Image& im, int l, int x, int y, float* o) {  // decoded, missing channels 0 (alpha 1)
     const uint8_t* p = im.levels[l] + ((size_t)y * im.width(l) + x) * im.texel;
@@ -2123,7 +2139,7 @@ static V* cpuReadGroup(const Unit& u, V group, int type, V* out) {
       out = cpuUniform(u, value, b.ty, out);
       return out != nullptr;
     }
-    if (cpuImageBinding(b)) {
+    if (cpuImageBinding(b) || cpuSamplerBinding(b)) {
       if (!is(value, K::Map)) return false;
       *out++ = value;
       return true;
@@ -3500,17 +3516,28 @@ V rt_gpuTexture(V* args, uint64_t mode) {
     int level = (int)args[1];
     return mode & (1 << 8) ? image.height(level) : image.width(level);
   }
-  if (args[3] >= (V)image.nlevels) return ABSENT;
-  int level = (int)args[3];
-  if (args[1] >= (V)image.width(level) || args[2] >= (V)image.height(level)) return ABSENT;
-  int x = (int)args[1], y = (int)args[2];
-  if (type == gpu::UTEXTURE) {
-    u32 value;
-    memcpy(&value, image.levels[level] + ((size_t)y * image.width(level) + x) * 4, 4);
-    return value;
-  }
   float value[4];
-  gpu::Run::texel(image, level, x, y, value);
+  if (op == gpu::B_TLOAD) {
+    if (args[3] >= (V)image.nlevels) return ABSENT;
+    int level = (int)args[3];
+    if (args[1] >= (V)image.width(level) || args[2] >= (V)image.height(level)) return ABSENT;
+    int x = (int)args[1], y = (int)args[2];
+    if (type == gpu::UTEXTURE) {
+      u32 texel;
+      memcpy(&texel, image.levels[level] + ((size_t)y * image.width(level) + x) * 4, 4);
+      return texel;
+    }
+    gpu::Run::texel(image, level, x, y, value);
+  } else {
+    gpu::Sampler sampler;
+    if (!gpu::Run::readSampler(args[1], sampler, [] { return std::string{}; }, false)) return ABSENT;
+    auto f = [&](int i) { return (float)num(args[i]); };
+    float lod = -INFINITY;
+    if (op == gpu::B_TSAMPLE_LEVEL) lod = f(4);
+    else if (op == gpu::B_TSAMPLE_GRAD) lod = gpu::Run::lod(image, f(4), f(5), f(6), f(7));
+    else if (op == gpu::B_TSAMPLE_BIAS) lod += f(4);
+    gpu::Run::sampled(image, sampler, f(2), f(3), lod, value);
+  }
   // The result occupies the helper's four argument slots until the next call.
   for (int i = 0; i < 4; ++i) args[i] = gpu::cpuLeaf(gpu::F32, gpu::B(value[i]));
   return (V)(uintptr_t)args;

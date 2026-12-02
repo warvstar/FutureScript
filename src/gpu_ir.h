@@ -193,6 +193,7 @@ inline bool cpuExpanded(const Fn& f) {
 }
 inline bool cpuStorage32(int t) { return t == F32 || isInt(t) || isMat(t) || (isVec(t) && !isHalfVec(t)); }
 inline bool cpuImageBinding(const Binding& b) { return b.space == TEX_FLOAT || b.space == TEX_UNFILTERABLE || b.space == TEX_UINT; }
+inline bool cpuSamplerBinding(const Binding& b) { return b.space == SAMPLER_FILTERING || b.space == SAMPLER_NONFILTERING; }
 template <class Bind>
 bool cpuReadBindings(const Unit& u, int groupType, Bind&& bind) {
   const Group& group = u.groups[groupType - GROUP];
@@ -202,7 +203,7 @@ bool cpuReadBindings(const Unit& u, int groupType, Bind&& bind) {
     if (!b.used) continue;
     if (b.space != UNIFORM) {
       if (WASM && !ONE_THREAD) return false;
-      if (!cpuImageBinding(b) && (b.space != STORAGE || b.written || !isArray(b.ty) ||
+      if (!cpuImageBinding(b) && !cpuSamplerBinding(b) && (b.space != STORAGE || b.written || !isArray(b.ty) ||
           !cpuStorage32(u.arrays[b.ty - ARRAY].elem))) return false;
     }
     if (!bind(i, b)) return false;
