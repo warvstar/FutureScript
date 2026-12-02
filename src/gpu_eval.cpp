@@ -3421,6 +3421,8 @@ V rt_gpumath(V a, V b, V c, V op) {
     return gpu::isWide(to) ? gpu::U64of(output) : box((double)gpu::F(output[0]));
   }
   if (op & gpu::MATH_I32) return (V)(int64_t)(int32_t)gpu::Run::mathI32(op & 255, (u32)a, (u32)b, (u32)c);
+  if (op == gpu::B_BITS) return gpu::B((float)num(a));
+  if (op == gpu::B_FROM_BITS) return box((double)gpu::F((u32)a));
   if (op == gpu::B_COUNT_ONES) return std::popcount((u32)a);
   if (op == gpu::B_LEADING_ZEROS) return std::countl_zero((u32)a);
   double value = gpu::Run::mathF32((int)op, (float)num(a), (float)num(b), (float)num(c));

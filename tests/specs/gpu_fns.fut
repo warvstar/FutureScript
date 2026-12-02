@@ -1062,12 +1062,15 @@ test "gpuDraw keeps pixel, depth and integer attachments identical in compiled b
 // A word's bits: an f32's as a u32 and back (WGSL's bitcast), and a u32's bits counted
 type Bits = {bits: u32, back: f32, ones: u32, zeros: u32}
 gpu fn bitsOf(x: f32, u: u32): Bits { return {bits: f32Bits(x), back: f32FromBits(u), ones: countOneBits(u), zeros: countLeadingZeros(u)} }
+gpu fn sameBits(u: u32): u32 { return f32Bits(f32FromBits(u)) }
 
 test "bits: an f32's as a u32 and back, and a u32's counted, in plain code as in a gpu fn" {
   expect f32Bits(1.5) == 0x3fc00000 && f32FromBits(0x3fc00000) == 1.5 && f32FromBits(f32Bits(0.1)) == f32s([0.1])[0] && f32Bits(-0.0) == 0x80000000
   expect countOneBits(0xff00ff) == 16 && countLeadingZeros(1) == 31 && countLeadingZeros(0) == 32 && countOneBits(0) == 0
   expect bitsOf(1.5, 0x80000001) == {bits: 0x3fc00000, back: f32FromBits(0x80000001), ones: 2, zeros: 0}
   expect bitsOf(0.1, 255) == {bits: f32Bits(0.1), back: f32FromBits(255), ones: 8, zeros: 24}
+  for bits in [0, 0x80000000, 1, 0x7f800000, 0x7fa12345, 0xffc12345] { expect sameBits(bits) == bits }
+  expect bitsOf(f32FromBits(0x7fc12345), 0).bits == 0x7fc12345
   var w = wgsl(bitsOf).wgsl
   expect w.has("bitcast<u32>(l_x)") && w.has("bitcast<f32>(l_u)") && w.has("countOneBits(l_u)") && w.has("countLeadingZeros(l_u)")
   expect err(fn() { countOneBits(1.5) }).has("countOneBits() takes a u32")

@@ -196,14 +196,16 @@ struct CpuLowering {
     return ir.R(scalarExpression(subscript)) == ir.R(invocation);
   }
   int scalarExpression(int index) { return expression(index).front(); }
-  int indexOf(int width, int v) {
-    if (invocation >= 0) return unsupported();  // a dispatch may already have written a buffer
-    // Bail to the evaluator for an out-of-bounds index, which reports the source location.
-    int bad = compare(O_LT, v, integer(width), U64);
+  void require(int bad) {
     int done = ir.jumpFwd();
     ir.label(std::array<int, 1>{bad});
     ir.add({.op = ir::RET, .a = ir.konst(ABSENT)});
     ir.label(std::array<int, 1>{done});
+  }
+  int indexOf(int width, int v) {
+    if (invocation >= 0) return unsupported();  // a dispatch may already have written a buffer
+    // The evaluator reports the source location of an out-of-bounds index.
+    require(compare(O_LT, v, integer(width), U64));
     return v;
   }
   Value indexed(const Value& v, int i, int count, int stride) {
@@ -426,6 +428,16 @@ struct CpuLowering {
             out.push_back(fp(O_DIV, unary(ir::FOFI, byte), scale));
           }
           return out;
+        }
+        if (n.a == B_BITS || n.a == B_FROM_BITS) {
+          if (invocation >= 0) return unsupportedValue();
+          int v = one(0);
+          // The evaluator retains the original f32 NaN bits, including signaling payloads.
+          int valid = n.a == B_BITS ? compare(O_EQ, v, v, F32)
+              : compare(O_LE, bits(O_BAND, v, integer(0x7fffffff)), integer(0x7f800000), U32);
+          require(valid);
+          int cast = helper(H_GPUMATH, {v, -1, -1, integer(n.a)});
+          return {n.a == B_FROM_BITS ? asFloat(cast) : cast};
         }
         if (n.a == B_LENGTH)
           if (const Buffer* resource = storage(unit.nodes[unit.kid(n, 0)])) return {resource->length};
