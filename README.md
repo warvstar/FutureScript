@@ -37,7 +37,7 @@ and on Linux `window()` raises). x86_64 is in progress: [docs/x86-64.md](docs/x8
 `fut fmt` defaults to the current directory. Use `fut fmt --stdin` to format text on standard input and print the result.
 The formatter normalizes spacing and two-space indentation while preserving line breaks between tokens, comments, and string literals.
 
-Agents: [docs/spec.md](docs/spec.md) is the whole language in about 6 KB; every example in it runs as a test.
+Agents: [docs/spec.md](docs/spec.md) is the whole language in about 6 KB; every example in it runs as a test. Run `fut check main.fut` before the tests: it runs nothing, and it lists every compile-time error at once (a call that can never pass [mix] or [arity], a `T?` used as a T before a check [nil], a match missing an arm [match]), each naming its fix.
 
 ## Editor support
 

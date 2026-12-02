@@ -1,6 +1,6 @@
 # Typing: one meaning per type, fast where typed
 
-Status: decided (Dec 2026): decisions 1-4 below as recommended. Steps 1 and 2 done (see Progress); step 3 under way; step 3.5's slices 1-4 done. Goal: types stay optional, and where they are written they give
+Status: decided (Dec 2026): decisions 1-4 below as recommended. Steps 1 and 2 done (see Progress); step 3 under way; step 3.5 done. Goal: types stay optional, and where they are written they give
 machine code with no boxes, no speculation and no checks inside, with the same meaning in a plain fn and a gpu fn.
 This reverses two non-goals of `docs/optimizing-tier.md` ("Integer types in the language", and escape analysis for
 the one case of immutable values); update that file when step 3 lands.
@@ -384,6 +384,9 @@ Step 3, under way:
   fragment fn's result made optional, deliberate `x.y` on nil in error tests: each would be an error on code that
   runs), and top-level vars (globals any fn may assign). Other kinds (str, list, class) of untyped locals aren't
   inferred: their checks already come from the value where it's written.
+- Step 3.5, slice 5 (`fut check`). It compiles the entry and its imports without running top-level code, and the
+  compiler goes on past an error, so it lists every [mix], [arity], [nil] and [match] (and the rest) in one run, each
+  with its fix; exit 1 if any. README and spec say agents run it before the tests.
 ## Migration
 
 | Change | What it breaks here | Tool |

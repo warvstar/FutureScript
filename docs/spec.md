@@ -7,7 +7,7 @@ fut f.fut                      run: top level, then main() if defined
 fut test f.fut                 test blocks + contract property tests + .api check. exit 0 pass, 1 fail/pending, 2 compile error
   --json                       one JSON object per line: each test, each compile error, then a summary
   --filter text  --changed     only tests named text / only tests whose inputs changed since the last run
-fut check f.fut                native: check the entry and its imports without running top-level code (and gpu fns' warnings and notes; --fix: rename a gpu fn's num to f32)
+fut check f.fut                native: check the entry and its imports without running top-level code (every compile error at once, each naming its fix, and gpu fns' warnings and notes; --fix: rename a gpu fn's num to f32); agents: run it before the tests
 fut refs f.fut C.field [--writes]  native: resolved field uses and possible same-name dynamic uses
 fut map f.fut [--pub] [name...] where everything is: packages, files, declarations, line ranges (less past --budget, 64k tokens; names: parts and globs too)
   --effects                    and what each fn that declares none does (`// 3-5, does io`)
