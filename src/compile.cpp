@@ -2596,10 +2596,19 @@ struct Compiler : Gen, Namespaces {
     }
     if (static const int u32Sym = intern("u32"), i32Sym = intern("i32"); g->kind == 'n' && (t.sym == u32Sym || t.sym == i32Sym) && at('(') && !cur.nl && oneArg()) {
       next();  // u32(x), i32(x): a whole value (a u32, an i32, a literal) wraps; any other number truncates and saturates
-      expr();
+      [[maybe_unused]] bool number = expr();
       bool wrap = intKind(ek) || ek == 'l', u = t.sym == u32Sym;
       expect(')');
-      callNative(u ? (wrap ? "u32@wrap" : "u32") : (wrap ? "i32@wrap" : "i32"), true);
+      const char* builtin = u ? (wrap ? "u32@wrap" : "u32") : (wrap ? "i32@wrap" : "i32");
+#if FUT_OPT_TU
+      if (number && !wrap && u) {
+        Cond at = unsignedWordRange();
+        thenBegin(at), truncateUnsignedWord();
+        int slow = elseBegin(at, true);
+        callNative(builtin, true), ifEnd(slow);
+      } else
+#endif
+      callNative(builtin, true);
       LV v = NUM;
       return v.kind = u ? 'w' : 'j', v;
     }

@@ -993,6 +993,20 @@ struct Gen : CState {
   void notOp() { wr(0, add({.op = ir::NOT, .a = rd(0)})); }
   void sqrtNum() { wr(0, add({.op = ir::FSQRT, .ty = ir::NUM, .a = rd(0)})); }
   void floorNum() { wr(0, add({.op = ir::FFLOOR, .ty = ir::NUM, .a = rd(0)})); }
+  Cond unsignedWordRange() {
+    int v = provenNum(rd(0));
+    // The runtime handles saturation, NaN and truncation to signed zero.
+    coldElse = true;
+    Cond outside(fn.branch({.sub = ir::C_CMP, .flags = 3, .a = v, .b = fn.konst(box(0.0)), .k = O_GT}));
+    outside.push_back(fn.branch({.sub = ir::C_CMP, .flags = 3, .a = v,
+                                 .b = fn.konst(box(4294967296.0)), .k = O_LT}));
+    return outside;
+  }
+  void truncateUnsignedWord() {
+    int v = add({.op = ir::INTOF, .flags = 1, .a = provenNum(rd(0))});
+    int word = add({.op = ir::IBIN, .sub = O_U32, .a = v, .b = v});
+    wr(0, add({.op = ir::FOFI, .ty = ir::NUM, .a = word}));
+  }
   void fpAssign(int h, int op, bool rnum, bool lnum) {  // local h op= x1 (or the literal)
     tick();
     uint8_t fed = arithFed(op);

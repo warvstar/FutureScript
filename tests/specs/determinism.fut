@@ -60,6 +60,22 @@ test "scalar floor preserves rounding and the elementwise fallback" {
   expect throws { floorValue([-0.25, 1.75]) } == "floor() expects a number or a vector, got list"
 }
 
+fn toSignedWord(x: f32): i32 { return i32(x) }
+fn toUnsignedWord(x: f32): u32 { return u32(x) }
+
+test "hot f32 casts keep saturation, NaN and negative zero" {
+  for i in 0..2000 {
+    var x: f32 = f32(i) + 0.75
+    expect toSignedWord(x) == i && toUnsignedWord(x) == i
+  }
+  expect toSignedWord(4294967296.0) == 2147483647
+  expect toUnsignedWord(4294967296.0) == 4294967295
+  expect toSignedWord(-4294967296.0) == -2147483648
+  expect toUnsignedWord(-4294967296.0) == 0
+  expect toSignedWord(f32FromBits(0x7fc00000)) == 0 && toUnsignedWord(f32FromBits(0x7fc00000)) == 0
+  expect f32Bits(toSignedWord(-0.25)) == 0x80000000 && f32Bits(toUnsignedWord(-0.25)) == 0x80000000
+}
+
 test "a chaotic loop: any difference in any bit would grow until it showed" {
   var v = 0.123456789
   var w = 0.5
