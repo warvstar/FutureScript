@@ -42,10 +42,8 @@ bool gpuHasCpuLowering(const GpuInfo& info, const char** reason) {
   return false;
 }
 
-void compileGpuCpu(GpuInfo& info) {
-  if (!info.unit || optSwitch("FUT_GPU_TREE") || !jitRoom()) return;
-  auto install = [&](ir::Func& f, const std::string& name) {
-    Code code =
+static CodeUnit* installGpuBody(ir::Func& f, const gpu::Unit& u, const std::string& name) {
+  Code code =
 #if __wasm__
       lowerWasm(f);
 #elif __x86_64__
@@ -53,11 +51,30 @@ void compileGpuCpu(GpuInfo& info) {
 #else
       lowerA64(f);
 #endif
-    code.name = name;
-    code.file = info.unit->fns.back().file;
-    CodeUnit* body = jitInstall(code);
-    if (verbose) fprintf(stderr, "[fut] gpu CPU: compiled %s\n", name.c_str());
-    return body;
+  code.name = name;
+  code.file = u.fns.back().file;
+  CodeUnit* body = jitInstall(code);
+  if (verbose) fprintf(stderr, "[fut] gpu CPU: compiled %s\n", name.c_str());
+  return body;
+}
+
+CodeUnit* compileGpuProfile(const gpu::Unit& u) {
+  if (optSwitch("FUT_GPU_TREE") || !jitRoom()) return nullptr;
+  struct Job { const gpu::Unit& unit; CodeUnit* entry = nullptr; } job{u};
+  std::string error;
+  bool built = guardCompile([](void* data) {
+    auto& job = *static_cast<Job*>(data);
+    gpu::CpuLowering profile{job.unit};
+    if (profile.buildDispatch(gpu::CpuDispatchMode::Ordered, false, true))
+      job.entry = installGpuBody(profile.ir, job.unit, job.unit.fns.back().name + " (profiled dispatch)");
+  }, &job, &error);
+  return built ? job.entry : nullptr;
+}
+
+void compileGpuCpu(GpuInfo& info) {
+  if (!info.unit || optSwitch("FUT_GPU_TREE") || !jitRoom()) return;
+  auto install = [&](ir::Func& f, const std::string& name) {
+    return installGpuBody(f, *info.unit, name);
   };
   gpu::CpuLowering builder{*info.unit};
   if (builder.build()) info.cpu.call = install(builder.ir, info.name);

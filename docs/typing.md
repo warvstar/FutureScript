@@ -606,12 +606,15 @@ Step 5, compiled GPU calls and dispatch
   constructors in ordered stores keep raw f32 components through selection and swizzles, preserving signaling
   NaNs, signed zero and layout padding. Scalar locals keep raw words when every assignment preserves them,
   including across divergent branches.
+- Detailed `gpuDispatch` profiling can compile scalar packed kernels. Its source counts, lane fill and loop-trip
+  histograms use the same active lanes and uniform expressions as the evaluator. The compiler adds that instrumentation
+  when the caller requests a profile.
 - Draws whose floating-point results cannot be kept as raw words, more general overlapping writes, other storage layouts,
   dispatch bitcasts after arbitrary floating-point expressions and functions beyond the compiler's size limit still use the existing evaluators.
   More complex texture reads from levels backed by a writable buffer still use the evaluator.
   Removing `Run` and `Gang` still requires preserving lane order for general overlapping effects and retaining
-  raw f32 bits through arithmetic and floating-point render results. Per-node GPU profiling also uses the evaluator
-  to count source operations and occupied lanes.
+  raw f32 bits through arithmetic and floating-point render results. GPU profiling still uses the evaluator for
+  draws, maps, and dispatches outside the compiled profiling subset.
   `FUT_GPU_TREE=1` forces the evaluator for comparison on native
   builds. The conformance suite runs both CPU call paths.
 - `fut check` and the language server report `[gpu-cpu]` when a GPU function or compute dispatch requires the evaluator.

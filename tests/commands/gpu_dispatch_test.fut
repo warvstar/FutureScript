@@ -26,3 +26,10 @@ test "CPU draw compiles float attachments with exact bits and storage effects" {
   var r = c.fut(["-v"], c.ROOT + "/tests/gpu_draw_bits.fut")
   expect r.code == 0 && r.err.has("drew with compiled paintBits")
 }
+
+test "ordered CPU profiling matches the evaluator's source counts" {
+  var r = c.fut(["-v"], c.ROOT + "/tests/gpu_profile_ordered.fut")
+  var profiles = 0
+  for line in c.lines(r.err) { if line.has("profiled ordered GPU batches") { profiles += 1 } }
+  expect r.code == 0 && r.out == "true\ntrue\n" && profiles == 2
+}

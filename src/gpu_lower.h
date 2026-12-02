@@ -43,6 +43,7 @@ struct CpuLowering {
   int orderedScratch = -1, orderedLane = -1;
   int orderedReturn = -1, orderedStoreLeaves = 0, nextOrderedColumn = 0;
   int orderedFault = -1, nextFaultSite = 0;
+  int profileContext = -1, profileParent = -1, profileSites = 0;
   bool orderedCommitting = false, orderedTexture = false;
   std::vector<uint8_t> orderedFloatLocals;
   std::vector<int> orderedContinues, orderedFaultEdges;
@@ -329,13 +330,19 @@ struct CpuLowering {
     // A helper that returns one expression has the same expression order in
     // the compiled phase and in the evaluator. Loops and early returns need
     // separate phases to rank failures across lanes.
-    for (size_t i = 1; i < frames.size(); ++i) {
-      const Node& body = unit.nodes[frames[i].fn->body];
-      if (body.nk != 1 || unit.nodes[unit.kid(body, 0)].op != RETURN) return false;
-    }
+    for (size_t i = 1; i < frames.size(); ++i)
+      if (!singleReturn(*frames[i].fn)) return false;
     return true;
   }
+  bool singleReturn(const Fn& fn) const {
+    const Node& body = unit.nodes[fn.body];
+    return body.nk == 1 && unit.nodes[unit.kid(body, 0)].op == RETURN;
+  }
   int storageIndex(Buffer& buffer, int place, bool writes) {
+    if (profileContext >= 0 && !orderedCommitting) {
+      const Node& resource = unit.nodes[unit.kid(unit.nodes[place], 0)];
+      profileExpression(unit.kid(resource, 0));
+    }
     int subscript = unit.kid(unit.nodes[place], 1);
     int v = scalarExpression(subscript);
     if (!supported) return 0;
@@ -666,6 +673,13 @@ struct CpuLowering {
   }
   int readFloatBits(int index) {
     if (!supported || --remaining < 0) return unsupported();
+    int outer = profileParent;
+    if (profileContext >= 0 && !orderedCommitting) profileParent = profileExpression(index);
+    int result = evaluateFloatBits(index);
+    profileParent = outer;
+    return result;
+  }
+  int evaluateFloatBits(int index) {
     const Node& n = unit.nodes[index];
     ir.line = n.line;
     if (constantFloat(index))
@@ -858,12 +872,25 @@ struct CpuLowering {
     }
     return out;
   }
+  int profileExpression(int node) {
+    int site = profileSites++;
+    ir.add({.op = ir::COLLECT, .sub = H_GPUSYNC, .k = (int64_t)(CPU_PROFILE_NODE | (uint32_t)node),
+            .args = {profileContext, orderedLane, integer(site), integer(profileParent)}});
+    return site;
+  }
+  void profileLoop(int node, int active, CpuProfileLoop step) {
+    if (profileContext >= 0) ir.add({.op = ir::COLLECT, .sub = H_GPUSYNC, .k = (int64_t)(CPU_PROFILE_LOOP | (uint32_t)node),
+                                    .args = {profileContext, active, integer((int)step)}});
+  }
 
   Value expression(int index) {
     if (!supported) return {0};
     if (--remaining < 0) return unsupportedValue("its inlined body exceeds the CPU compiler's size limit");
     const Node& n = unit.nodes[index];
+    int outer = profileParent;
+    if (profileContext >= 0 && !orderedCommitting) profileParent = profileExpression(index);
     Value out = evaluate(index);
+    profileParent = outer;
     if (supported && isHalf(n.ty) && n.op == METHOD)
       for (int& v : out) v = asHalf(v);
     return out;
@@ -1491,6 +1518,7 @@ struct CpuLowering {
         return active;
       }
       case WHILE: case FOR: {
+        profileLoop(index, active, CpuProfileLoop::Enter);
         bool counted = n.op == FOR;
         int bound = counted ? nextOrderedColumn++ : -1;
         if (counted) {
@@ -1506,6 +1534,7 @@ struct CpuLowering {
           return compareValue(O_LT, counter, stop, n.ty);
         });
         int done = ir.branch({.sub = ir::C_NONZERO, .a = go});
+        profileLoop(index, go, CpuProfileLoop::Iterate);
         ir.write(continued, integer(0));
         orderedContinues.push_back(continued);
         int next = orderedStatement(child(counted ? 2 : 1), go, lanes);
@@ -1520,6 +1549,7 @@ struct CpuLowering {
         ir.jumpTo(head);
         ir.seal(head);
         ir.label(std::array<int, 1>{done});
+        profileLoop(index, active, CpuProfileLoop::Leave);
         return removeLanes(active, ir.read(orderedReturn));
       }
       case BREAK: return integer(0);
@@ -1536,13 +1566,14 @@ struct CpuLowering {
     }
   }
 
-  bool buildDispatch(CpuDispatchMode mode = CpuDispatchMode::Range, bool hasRange = false) {
+  bool buildDispatch(CpuDispatchMode mode = CpuDispatchMode::Range, bool hasRange = false, bool profile = false) {
     bool serial = mode == CpuDispatchMode::Serial, ordered = mode == CpuDispatchMode::Ordered;
     bool grid = serial || ordered;
     const Fn& root = unit.fns.back();
     std::vector<CpuDispatchBinding> bindings;
     if (root.stage != GPU_COMPUTE || (!grid && (root.size[1] != 1 || root.size[2] != 1)) ||
         !cpuDispatchBindings(unit, bindings, serial || ordered)) return false;
+    if (profile && !canProfileDispatch(bindings)) return false;
     serialDispatch = serial;
     dispatching = true;
     coordinated = cpuCoordinated(unit, serial);
@@ -1575,11 +1606,12 @@ struct CpuLowering {
     int resources = ir.param(0), count = ir.param(1), first = ir.param(2), subgroup = ir.param(3);
     if (serial || coordinated) meetingContext = ir.param(4);
     if (ordered) orderedScratch = ir.param(4), orderedFault = ir.param(6);
+    if (profile) profileContext = ir.param(7);
     int config = ir.param(5), nextArg = CPU_CONFIG_LEAVES;
     auto configAt = [&](int offset) { return ir.add({.op = ir::ELEM, .flags = 1, .a = config, .b = integer(offset)}); };
     int gridX = grid ? configAt(0) : -1, gridY = grid ? configAt(1) : -1;
     int linearGrid = ordered && root.size[1] == 1 && root.size[2] == 1 ? configAt(3) : -1;
-    bool orderedBoxed = ordered && cpuOrderedBoxedLists(unit);
+    bool orderedBoxed = ordered && !profile && cpuOrderedBoxedLists(unit);
     if (serial || orderedTexture || orderedBoxed) resourceUnit = configAt(2);
     std::vector<Value> parameters(root.types.size());
     for (int i = 0; i < (int)root.types.size(); ++i) {
@@ -1725,6 +1757,8 @@ struct CpuLowering {
           ir.add({.op = ir::RET, .a = ir.konst(NIL)});
           ir.label(std::array<int, 1>{clean});
         }
+        if (profile) ir.add({.op = ir::COLLECT, .sub = H_GPUSYNC, .k = (int64_t)CPU_PROFILE_FLUSH,
+                            .args = {profileContext}});
         if (empty >= 0) ir.label(std::array<int, 1>{empty});
       };
       orderedStatement(root.body, all, lanes);
@@ -1746,7 +1780,46 @@ struct CpuLowering {
     ir.seal(entry);
     ir.label(reject);
     ir.add({.op = ir::RET, .a = ir.konst(ABSENT)});
-    ir.npar = ordered ? 7 : serial || nextArg > CPU_CONFIG_LEAVES ? 6 : coordinated ? 5 : 4;
+    ir.npar = profile ? 8 : ordered ? 7 : serial || nextArg > CPU_CONFIG_LEAVES ? 6 : coordinated ? 5 : 4;
+    return true;
+  }
+  bool canProfileDispatch(const std::vector<CpuDispatchBinding>& bindings) const {
+    if (std::any_of(bindings.begin(), bindings.end(), [&](const auto& b) {
+      const Binding& source = unit.groups[b.group].bindings[b.field];
+      return source.space != STORAGE || !isArray(source.ty) || (!isInt(b.element) && b.element != F32);
+    })) return false;
+    std::vector<int> todo;
+    for (const Fn& fn : unit.fns) {
+      if (&fn != &unit.fns.back() && !singleReturn(fn)) return false;
+      todo.push_back(fn.body);
+    }
+    while (!todo.empty()) {
+      const Node& n = unit.nodes[todo.back()];
+      todo.pop_back();
+      if (n.ty != VOID && n.ty != BOOL && n.ty != F32 && !isInt(n.ty) && !isGroup(n.ty) && !isArray(n.ty) &&
+          !(isStruct(n.ty) && unit.structs[n.ty - STRUCT].name == "ComputeIn")) return false;
+      switch (n.op) {
+        case BLOCK: case VAR: case IF: case SWITCH: case ARM: case RETURN:
+        case WHILE: case FOR: case BREAK: case CONTINUE:
+        case LIT: case LOCAL: case FIELD: case NEG: case NOT: case BIN: case SELECT: case CONV: case CALL:
+          break;
+        case BUILTIN:
+          if (!isMath(n.a) && n.a != B_BITS && n.a != B_FROM_BITS && n.a != B_COUNT_ONES && n.a != B_LEADING_ZEROS) return false;
+          break;
+        case INDEX: {
+          const Node& base = unit.nodes[unit.kid(n, 0)];
+          if (base.op != FIELD || !isGroup(unit.nodes[unit.kid(base, 0)].ty)) return false;
+          break;
+        }
+        case ASSIGN: {
+          int op = unit.nodes[unit.kid(n, 0)].op;
+          if (op != LOCAL && op != INDEX) return false;
+          break;
+        }
+        default: return false;
+      }
+      for (int i = 0; i < n.nk; ++i) todo.push_back(unit.kid(n, i));
+    }
     return true;
   }
 };

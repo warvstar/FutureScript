@@ -13,6 +13,8 @@ u32 tierUpFor(void*, u32) { return 0; }
 std::string tierRecords() { return ""; }  // (no tier 2 here)
 unsigned tierCalls() { return 0; }
 CodeUnit* tierOSR(void*, int) { return nullptr; }  // (its server's tiers)
+namespace gpu { struct Unit; }
+CodeUnit* compileGpuProfile(const gpu::Unit&) { return nullptr; }
 std::string sourcesHash() { return ""; }
 void rollbackReload(const std::vector<int>&) { txnAbort(), fprintf(stderr, "[fut] reload rolled back its data; %s\n", NONE); }
 bool revertReload(const std::vector<int>&, std::string* err) { return *err = NONE, false; }

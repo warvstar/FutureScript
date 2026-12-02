@@ -244,12 +244,57 @@ struct GpuDetail {
     invocations = helpers = helperNodes = 0;
   }
 };
+static int log2Bucket(uint64_t n) { return n == 0 ? 0 : std::min(17, 1 + (int)std::bit_width(n) - 1); }
+// The compiled phase visits lanes individually. Merge its events back into
+// the source expression masks, including the single-lane work of uniform arguments.
+struct CpuOrderedProfile {
+  struct Site {
+    uint64_t seen = 0, children = 0;
+    int node = -1, parent = -1;
+  };
+  struct Loop { uint64_t active; std::array<uint32_t, CPU_DISPATCH_LANES> trips{}; };
+  GpuDetail* detail;
+  uint32_t lanes = 0;
+  std::vector<Site> sites;
+  std::unordered_map<int, Loop> loops;
+  void trace(int node, int lane, int at, int parent) {
+    if ((size_t)at >= sites.size()) sites.resize(at + 1);
+    Site& site = sites[at];
+    site.seen |= 1ull << lane;
+    site.node = node, site.parent = parent;
+  }
+  void flush() {
+    const Unit& u = *detail->u;
+    for (Site& site : sites) {
+      uint64_t mask = site.parent < 0 ? site.seen : site.seen & sites[site.parent].children;
+      site.children = mask;
+      if (!mask) continue;
+      int node = site.node, live = std::popcount(mask);
+      detail->evals[node]++;
+      detail->slots[node] += lanes;
+      detail->live[node] += live;
+      if ((size_t)node < u.uniform.size() && u.uniform[node] && u.nodes[node].op > GVAR) site.children = mask & -mask;
+    }
+    for (Site& site : sites) site.seen = 0;
+  }
+  void loop(int node, uint64_t active, CpuProfileLoop step) {
+    uint64_t mask = lanes == CPU_DISPATCH_LANES ? active : active & ((1ull << lanes) - 1);
+    if (step == CpuProfileLoop::Enter) { loops[node] = {mask}; return; }
+    Loop& loop = loops.at(node);
+    if (step == CpuProfileLoop::Leave) mask = loop.active;
+    for (; mask; mask &= mask - 1) {
+      int lane = std::countr_zero(mask);
+      if (step == CpuProfileLoop::Iterate) loop.trips[lane]++;
+      else detail->trips[node][log2Bucket(loop.trips[lane])]++;
+    }
+    if (step == CpuProfileLoop::Leave) loops.erase(node);
+  }
+};
 static TLS GpuDetail* detailNow[2];  // the units a profiled call is running (null: none)
 static GpuDetail* detailOf(const Unit* u) {
   for (GpuDetail* d : detailNow) if (d && d->u == u) return d;
   return nullptr;
 }
-static int log2Bucket(uint64_t n) { return n == 0 ? 0 : std::min(17, 1 + (int)std::bit_width(n) - 1); }
 
 struct TypeLayout {
   const Unit& u;
@@ -3533,7 +3578,7 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
                              uint32_t threads, uint32_t subgroup, uint32_t lanes,
                              const uint32_t* grid, const W* input, const std::vector<V>& groups,
                              const std::vector<std::pair<int, int>>& given,
-                             CpuDispatchMeetings::Failure& orderedFailure) {
+                             CpuDispatchMeetings::Failure& orderedFailure, CpuOrderedProfile* profile = nullptr) {
   if (vm->txn || workgroups > UINT32_MAX / size) return false;
   uint64_t count = workgroups * size;
   std::vector<CpuDispatchBinding> bindings;
@@ -3561,7 +3606,7 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
   std::vector<size_t> snapshots;
   std::vector<std::pair<uint64_t, uint64_t>> imageReads;
   std::optional<bool> ownElements;
-  bool canOrderBoxed = orderedCode && threads == 1 && cpuOrderedBoxedLists(u);
+  bool canOrderBoxed = !profile && orderedCode && threads == 1 && cpuOrderedBoxedLists(u);
   // Data-dependent indices can alias other lanes of the same binding even
   // when none of the supplied views overlap.
   bool ordered = !code && orderedCode && threads == 1;
@@ -3680,6 +3725,7 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
     CpuOrderedFault fault;
     frame[1] = frame[2] = count;
     frame[6] = (V)(uintptr_t)&fault;
+    frame[7] = (V)(uintptr_t)profile;
     // Check ranges that still require preflight, such as storage reads in a
     // helper. A rejected range has made no writes.
     if (vmEnter(orderedCode, frame) == ABSENT) return false;
@@ -3689,6 +3735,7 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
     for (uint64_t first = 0; first < count; first += lanes) {
       frame[1] = std::min<uint64_t>(count, first + lanes);
       frame[2] = first;
+      if (profile) profile->lanes = (uint32_t)(frame[1] - first);
       vmEnter(orderedCode, frame);
       if (fault.failure.node >= 0) {
         orderedFailure = fault.failure;
@@ -3697,7 +3744,7 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
         return true;
       }
     }
-    if (verbose) fprintf(stderr, "[fut] gpu CPU: ran ordered GPU batches\n");
+    if (verbose) fprintf(stderr, "[fut] gpu CPU: %s ordered GPU batches\n", profile ? "profiled" : "ran");
     return true;
   };
   if (ordered) return runOrdered();
@@ -3897,7 +3944,8 @@ V n_gpuDispatch(V f, V o) {
         compiledDispatch(u, cpu.serial, nullptr, true, workgroups, size, threads, subgroup, gang,
                          count, in.data(), gs0, given, orderedFailure);
   };
-  if (opt(o, "profile") != TRUE_ && profilePass < 0 && compiled()) return NIL;
+  bool profiling = opt(o, "profile") == TRUE_;
+  if (!profiling && profilePass < 0 && compiled()) return NIL;
 #if GPU_THREADS
   for (auto [gi, t] : given)  // (a uniform's map or a texture's image is read by name, which may make a value too)
     for (const Binding& b : u.groups[t].bindings) {
@@ -3906,12 +3954,25 @@ V n_gpuDispatch(V f, V o) {
       if (fieldOf(gs0[gi], intern(b.name), &v, &method) && !method && !is(v, K::Buf)) threads = 1;
     }
 #endif
-  bool profiling = opt(o, "profile") == TRUE_;  // what each fut line of f cost (the result: detailReport's)
   if (profiling) threads = 1;
   static TLS GpuDetail* cdt;
   if (profiling) {
     if (!cdt) cdt = new GpuDetail;
     cdt->reset(u), cdt->invocations = workgroups * size;
+    if (gang > 1 && !vm->txn && profilePass < 0 && (!WASM || !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED))) {
+      if (CodeUnit* entry = compileGpuProfile(u)) {
+        CpuDispatchMeetings::Failure failure;
+        bool ran;
+        {
+          CpuOrderedProfile profile{cdt};
+          ran = compiledDispatch(u, nullptr, entry, false, workgroups, size, 1, subgroup, gang,
+                                 count, in.data(), gs0, given, failure, &profile);
+        }
+        jitRetire(entry);
+        failure.raise(u);
+        if (ran) return detailReport(*cdt);
+      }
+    }
   }
   DetailScope detail(profiling ? cdt : nullptr, nullptr);
 
@@ -4413,6 +4474,19 @@ V rt_gpuValue(V* args, uint64_t mode) {
 }
 
 V rt_gpuSync(V* args, uint64_t mode) {
+  if (mode == gpu::CPU_PROFILE_FLUSH) {
+    ((gpu::CpuOrderedProfile*)(uintptr_t)args[0])->flush();
+    return NIL;
+  }
+  if ((mode >> 32) == gpu::CPU_PROFILE_NODE >> 32) {
+    ((gpu::CpuOrderedProfile*)(uintptr_t)args[0])->trace((int)(uint32_t)mode, (int)args[1],
+                                                        (int)args[2], (int)args[3]);
+    return NIL;
+  }
+  if ((mode >> 32) == gpu::CPU_PROFILE_LOOP >> 32) {
+    ((gpu::CpuOrderedProfile*)(uintptr_t)args[0])->loop((int)(uint32_t)mode, args[1], (gpu::CpuProfileLoop)args[2]);
+    return NIL;
+  }
   if (mode < gpu::CPU_SYNC_WRITE && (mode & gpu::CPU_SYNC_ORDERED_BOUNDS) == gpu::CPU_SYNC_ORDERED_BOUNDS) {
     auto& fault = *(gpu::CpuOrderedFault*)(uintptr_t)args[0];
     if (args[3] < fault.order) {

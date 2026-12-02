@@ -295,6 +295,9 @@ inline constexpr uint64_t CPU_SYNC_READ = UINT64_MAX, CPU_SYNC_WRITE = UINT64_MA
 inline constexpr uint64_t CPU_SYNC_SOLO = 1ull << 62;
 inline constexpr uint64_t CPU_SYNC_ORDERED_BOUNDS = 3ull << 62;
 inline constexpr uint64_t CPU_SYNC_ORDERED_TYPE = 1ull << 61;
+inline constexpr uint64_t CPU_PROFILE_NODE = 1ull << 61, CPU_PROFILE_FLUSH = 3ull << 60;
+inline constexpr uint64_t CPU_PROFILE_LOOP = CPU_PROFILE_NODE | (1ull << 59);
+enum class CpuProfileLoop { Enter, Iterate, Leave };
 inline constexpr uint64_t CPU_STORAGE_BOXED = 1ull << 32;
 inline constexpr uint64_t CPU_VALUE_INDEXED = 1ull << 32, CPU_VALUE_WRITE = 1ull << 33;
 inline constexpr uint64_t CPU_VALUE_F32_BITS = 1ull << 34;

@@ -202,6 +202,7 @@ struct GpuInfo {  // name: as fut calls it. decls: each struct, const and fn of 
 };
 void compileGpuCpu(GpuInfo&);
 bool gpuHasCpuLowering(const GpuInfo&, const char** reason);
+CodeUnit* compileGpuProfile(const gpu::Unit&);
 // fail(file, p, line, message) reports what the GPU can't do, and does not return (a compile error)
 struct GpuFile;
 using GpuFail = std::function<void(const GpuFile&, const char*, int, const std::string&)>;  // where, in that file's source
