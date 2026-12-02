@@ -26,7 +26,7 @@ struct LowerWasm : Passes {
     numSlots = true, carryEnds = true, quietPolls = ONE_THREAD, f32Regs = true;
     vectorLanes = interpMode ? 0 : 2;
     vectorSums = !interpMode;
-    straightVectors = true;
+    bufferOnlyVectors = true;
   }
   enum : uint8_t { RETURN_ = 0x0f, DROP = 0x1a, BR_TABLE = 0x0e, F64_SQRT = 0x9f, THROW = 0x08, I32_MUL = 0x6c, V128 = 0x7b };
   enum { NOHINT = -1, UNLIKELY = 0, LIKELY = 1 };
@@ -1198,7 +1198,8 @@ struct LowerWasm : Passes {
   void vectorLoop(const Ins& i, int v) {
     const ir::VLoop& loop = f.vloops[i.k];
     using VN = ir::VNode;
-    enum { LOAD = 0, STORE = 11, STORE64_LANE = 91, LOAD64_ZERO = 93, DEMOTE = 94, PROMOTE = 95, SELECT_LANES = 82 };
+    enum { LOAD = 0, STORE = 11, CONST = 12, AND = 78, AND_NOT = 79, OR = 80, SELECT_LANES = 82,
+           STORE64_LANE = 91, LOAD64_ZERO = 93, DEMOTE = 94, PROMOTE = 95 };
     int lanes = loop.single ? 4 : 2;
     int splat = loop.single ? 19 : 20, eq = loop.single ? 65 : 71;
     int add = loop.single ? 228 : 240, neg = loop.single ? 225 : 237, sqrt = loop.single ? 227 : 239;
@@ -1208,6 +1209,7 @@ struct LowerWasm : Passes {
     push(i.args[0], I64), set(current);
     push(i.args[1], I64), set(limit);
     std::vector<int> scale = loop.scales();
+    std::vector<char> canonical = loop.canonicalLoads();
     std::vector<bool> writes(loop.nbase);
     for (const VN& node : loop.nodes) if (node.op == VN::STORE) writes[node.k] = true;
     auto base = [&](int k) { push(i.args[2 + k], I32); };
@@ -1234,6 +1236,12 @@ struct LowerWasm : Passes {
     for (const VN& node : loop.nodes) {
       reg.push_back(node.op == VN::STORE ? 0 : newLocal(V128));
       if (node.op != VN::INV && node.op != VN::CONST) continue;
+      if (node.op == VN::CONST && node.k == -1) {
+        simd(CONST);
+        for (int i = 0; i < 16; ++i) b(255);
+        set(reg.back());
+        continue;
+      }
       if (node.op == VN::INV) push(i.args[2 + loop.nbase + node.k], F64);
       else f64c(node.k);
       if (loop.single) op(F32_DEMOTE_F64);
@@ -1253,13 +1261,28 @@ struct LowerWasm : Passes {
         case VN::LOAD:
           address((int)node.k), io(narrow ? LOAD64_ZERO : LOAD, scale[node.k]);
           if (narrow) simd(PROMOTE);
-          tee(reg[j]), get(nan), get(reg[j]), get(reg[j]), simd(eq), simd(SELECT_LANES), set(reg[j]);
+          if (canonical[j]) tee(reg[j]), get(nan), get(reg[j]), get(reg[j]), simd(eq), simd(SELECT_LANES);
+          set(reg[j]);
           break;
         case VN::STORE:
           address((int)node.k), get(reg[node.a]);
+          if (node.c >= 0) {
+            if (node.b >= 0 && !canonical[node.b]) get(reg[node.b]);
+            else address((int)node.k), io(LOAD, scale[node.k]);
+            get(reg[node.c]), simd(SELECT_LANES);
+          }
           if (narrow) simd(DEMOTE), io(STORE64_LANE, scale[node.k]), b(0);
           else io(STORE, scale[node.k]);
           break;
+        case VN::CMP: {
+          static constexpr int offset[] = {0, 1, 2, 4, 3, 5};
+          get(reg[node.a]), get(reg[node.b]), simd(eq + offset[node.sub - O_EQ]), set(reg[j]);
+          break;
+        }
+        case VN::AND: get(reg[node.a]), get(reg[node.b]), simd(AND), set(reg[j]); break;
+        case VN::ANDN: get(reg[node.b]), get(reg[node.a]), simd(AND_NOT), set(reg[j]); break;
+        case VN::OR: get(reg[node.a]), get(reg[node.b]), simd(OR), set(reg[j]); break;
+        case VN::SEL: get(reg[node.b]), get(reg[node.c]), get(reg[node.a]), simd(SELECT_LANES), set(reg[j]); break;
         case VN::BIN: get(reg[node.a]), get(reg[node.b]), simd(add + node.sub), set(reg[j]); break;
         case VN::NEG: get(reg[node.a]), simd(neg), set(reg[j]); break;
         case VN::SQRT: get(reg[node.a]), simd(sqrt), set(reg[j]); break;

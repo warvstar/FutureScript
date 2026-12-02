@@ -198,7 +198,8 @@ inline bool isTerm(Op o) { return o == JMP || o == BRANCH || o == RET; }
 // A vectorized loop's body (VLOOP): its values in order, each lane i's own. LOAD: element i of buffer args[2 + k] (sub:
 // ELEM's, 0 a list's values; STORE's sub likewise);
 // INV: number args[2 + nbase + k], the same in each lane; CONST: k's bits; BIN: a op b (sub O_ADD..O_DIV); NEG, SQRT:
-// of a; STORE: element i of buffer args[2 + k] = a, in the lanes of mask c (-1: all). Masks (each lane all ones or all
+// of a; STORE: element i of buffer args[2 + k] = a, in the lanes of mask c (-1: all), with b an optional prior load
+// of those bytes. Masks (each lane all ones or all
 // zeros): CMP: a op b (sub O_EQ..O_GE, false when unordered but for O_NE); AND, OR; ANDN: ~a & b. SEL: mask a's lanes
 // of b, the others' of c. CHECK: each lane of a is a number (not boxed), else VLOOP stops before this vector of
 // iterations (no store before it).
@@ -214,14 +215,16 @@ struct VLoop {
   int nbase = 0, nzero = 0, nnum = 0;  // args after the invariants: nzero values VLOOP checks are 0 (lists' bits),
                                        // then nnum it checks are numbers; else it does nothing
   std::vector<int64_t> epochs;  // its C_EPOCH checks' (no poll runs code in it: each true at its start, or it does nothing)
-  bool straight() const {
+  bool bufferOnly() const {
     if (nzero || nnum || !epochs.empty()) return false;
     for (const VNode& n : nodes) {
       switch (n.op) {
         case VNode::LOAD: case VNode::STORE:
-          if (n.c >= 0 || (n.sub != 'f' && n.sub != 'd')) return false;
+          if (n.sub != 'f' && n.sub != 'd') return false;
+          if (n.op == VNode::STORE && n.c >= 0 && n.sub == 'f' && !single) return false;
           break;
-        case VNode::INV: case VNode::CONST: case VNode::BIN: case VNode::NEG: case VNode::SQRT: break;
+        case VNode::INV: case VNode::CONST: case VNode::BIN: case VNode::NEG: case VNode::SQRT:
+        case VNode::CMP: case VNode::AND: case VNode::ANDN: case VNode::OR: case VNode::SEL: break;
         default: return false;
       }
     }
@@ -233,6 +236,17 @@ struct VLoop {
       if (n.op == VNode::LOAD || n.op == VNode::STORE)
         out[n.k] = n.sub == 'b' ? 0 : n.sub && n.sub != 'd' ? 2 : 3;
     return out;
+  }
+  std::vector<char> canonicalLoads() const {
+    std::vector<char> needed(nodes.size());
+    for (const VNode& n : nodes) {
+      // Comparisons already treat every NaN the same. A store's prior load preserves bits.
+      if (n.op == VNode::CMP) continue;
+      if (n.a >= 0) needed[n.a] = true;
+      if (n.b >= 0 && n.op != VNode::STORE) needed[n.b] = true;
+      if (n.c >= 0) needed[n.c] = true;
+    }
+    return needed;
   }
 };
 struct Func {

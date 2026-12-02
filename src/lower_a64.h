@@ -57,7 +57,7 @@ struct Lower : Alloc {
     const char* simd = getenv("FUT_SIMD");
     vectorLanes = simd && *simd == '0' ? 0 : 2;
     vectorSums = vectorLanes != 0;
-    straightVectors = true;
+    bufferOnlyVectors = true;
   }
 
 
@@ -709,7 +709,7 @@ struct Lower : Alloc {
     }
     putD(v, d);
   }
-  // A straight-line buffer loop, with two doubles or four singles at a time in NEON registers.
+  // A buffer loop, with two doubles or four singles at a time in NEON registers.
   void vectorLoop(const Ins& i, int v) {
     const ir::VLoop& loop = f.vloops[i.k];
     using VN = ir::VNode;
@@ -718,6 +718,7 @@ struct Lower : Alloc {
     int lanes = loop.single ? 4 : 2;
     u32 wide = loop.single ? 0 : 1u << 22;
     std::vector<int> scale = loop.scales();
+    std::vector<char> canonical = loop.canonicalLoads();
     std::vector<bool> writes(loop.nbase);
     std::vector<u32> reg(loop.nodes.size());
     size_t next = 0;
@@ -760,7 +761,10 @@ struct Lower : Alloc {
       if (node.op == VN::INV) splat(reg[j], getD(i.args[2 + loop.nbase + node.k], 18));
     }
     for (size_t j = 0; j < loop.nodes.size(); ++j)
-      if (loop.nodes[j].op == VN::CONST) dimm(reg[j], loop.nodes[j].k), splat(reg[j], reg[j]);
+      if (loop.nodes[j].op == VN::CONST) {
+        if (loop.nodes[j].k == -1) E(0x4f07e7e0 | reg[j]);  // mask with every lane set
+        else dimm(reg[j], loop.nodes[j].k), splat(reg[j], reg[j]);
+      }
     dimm(19, 0x7ff8000000000000ull), splat(19, 19);
     E(subi(2, 1, lanes));
     int top = (int)k.c.size();
@@ -775,15 +779,42 @@ struct Lower : Alloc {
           if (!loop.single && n.sub == 'f')
             E(ldrdi(d, 16, 0)), E(0x0e617800 | d << 5 | d);  // fcvtl
           else E(0x3dc00000 | 16 << 5 | d);  // ldr q
-          E(0x4e20e400 | wide | d << 16 | d << 5 | 17);  // ordered lanes
-          E(0x6ee01c00 | 17 << 16 | 19 << 5 | d);        // replace NaN lanes
+          if (canonical[j]) {
+            E(0x4e20e400 | wide | d << 16 | d << 5 | 17);  // ordered lanes
+            E(0x6ee01c00 | 17 << 16 | 19 << 5 | d);        // replace NaN lanes
+          }
           break;
         }
         case VN::STORE:
           addr(16, (int)n.k, 0);
           if (!loop.single && n.sub == 'f')
             E(0x0e616800 | reg[n.a] << 5 | 17), E(strdi(17, 16, 0));  // fcvtn
-          else E(0x3d800000 | 16 << 5 | reg[n.a]);  // str q
+          else if (n.c < 0) E(0x3d800000 | 16 << 5 | reg[n.a]);  // str q
+          else {
+            if (n.b >= 0 && !canonical[n.b]) {
+              E(0x4ea01c00 | reg[n.c] << 16 | reg[n.c] << 5 | 17);
+              E(0x6e601c00 | reg[n.b] << 16 | reg[n.a] << 5 | 17);  // bsl with original bytes
+            } else {
+              E(0x3dc00000 | 16 << 5 | 17);
+              E(0x6ea01c00 | reg[n.c] << 16 | reg[n.a] << 5 | 17);  // replace active lanes
+            }
+            E(0x3d800000 | 16 << 5 | 17);
+          }
+          break;
+        case VN::CMP: {
+          static constexpr u32 op[] = {0x4e20e400, 0x4e20e400, 0x6ea0e400, 0x6e20e400, 0x6ea0e400, 0x6e20e400};
+          u32 a = reg[n.a], b = reg[n.b];
+          if (n.sub == O_LT || n.sub == O_LE) std::swap(a, b);
+          E(op[n.sub - O_EQ] | wide | b << 16 | a << 5 | d);
+          if (n.sub == O_NE) E(0x6e205800 | d << 5 | d);
+          break;
+        }
+        case VN::AND: E(0x4e201c00 | reg[n.b] << 16 | reg[n.a] << 5 | d); break;
+        case VN::ANDN: E(0x4e601c00 | reg[n.a] << 16 | reg[n.b] << 5 | d); break;
+        case VN::OR: E(0x4ea01c00 | reg[n.b] << 16 | reg[n.a] << 5 | d); break;
+        case VN::SEL:
+          E(0x4ea01c00 | reg[n.a] << 16 | reg[n.a] << 5 | d);  // copy the mask
+          E(0x6e601c00 | reg[n.c] << 16 | reg[n.b] << 5 | d);  // bsl
           break;
         case VN::BIN: {
           static constexpr u32 op[] = {0x4e20d400, 0x4ea0d400, 0x6e20dc00, 0x6e20fc00};

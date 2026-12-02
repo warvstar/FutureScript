@@ -25,7 +25,7 @@ struct Passes {
   bool numSlots = false;
   int vectorLanes = 0;  // the lowering runs VLOOP this many doubles at a time
   bool vectorSums = false;
-  bool straightVectors = false;
+  bool bufferOnlyVectors = false;
   bool quietPolls = false;  // nothing but the code itself sets the poll bits (wasm's one thread: pollsOut())  // the lowering reads a slot that is checked to be a number into a d-register (types())
 
   // ---- 0. speculation's clean-up: a checked value replaces its operand wherever the check dominates; operations
@@ -592,7 +592,10 @@ struct Passes {
     };
     int prev = e, cur = L.P;
     for (int steps = 0; cur >= 0 && !head(cur, prev); steps++) {
-      if (steps > 64 || (f.blocks[cur].succ[1] >= 0 && f.blocks[cur].succ[1] != L.T)) return false;
+      if (steps > 64) return false;
+      int miss = f.blocks[cur].succ[1];
+      // Hoisted guards can record a deopt before jumping to the same resume point.
+      if (miss >= 0 && miss != L.T && !(noting(miss) && f.blocks[miss].succ[0] == L.T)) return false;
       prev = cur, cur = f.blocks[cur].succ[0];
     }
     if (cur < 0 || prev == e) return false;
@@ -1726,9 +1729,14 @@ struct Passes {
             if (!strchr("dfiub", i.sub) || !(i.flags & 1) || R(i.b) != p || !invariant(L, i.a, none)) ok = false;  // (strchr: sub 0 too)
             else if (int k = baseOf(i.a); loaded.count(k)) node[u] = loaded[k];  // (read again: the same, no store between)
             else node[u] = loaded[k] = add({.op = VN::LOAD, .sub = i.sub, .k = k}, false, i.sub != 0);
-          } else if (i.op == ir::SETELEM) {  // (a number in a list's values: no write barrier; f32s: not under a mask)
-            if (!strchr("df", i.sub) || (i.sub == 'f' && bmask[b] >= 0) || !(i.flags & 1) || R(i.b) != p || !invariant(L, i.a, none)) ok = false;
-            else add({.op = VN::STORE, .sub = i.sub, .a = num(i.args[0]), .c = bmask[b], .k = baseOf(i.a)}), stores++, loaded.clear();  // (another base may be the same one)
+          } else if (i.op == ir::SETELEM) {  // (a number in a list's values: no write barrier)
+            if (!strchr("df", i.sub) || (i.sub == 'f' && bmask[b] >= 0 && !bufferOnlyVectors) || !(i.flags & 1) || R(i.b) != p || !invariant(L, i.a, none)) ok = false;
+            else {
+              int k = baseOf(i.a), m = bmask[b], old = -1;
+              if (bufferOnlyVectors && m >= 0 && loaded.count(k) && vl.nodes[loaded[k]].sub == i.sub) old = loaded[k];
+              add({.op = VN::STORE, .sub = i.sub, .a = num(i.args[0]), .b = old, .c = m, .k = k});
+              stores++, loaded.clear();  // another base may refer to the same bytes
+            }
           } else if (i.op == ir::FROUND) node[u] = add({.op = VN::ROUND, .a = num(i.a)});
           else if (i.op == ir::FBIN && i.sub <= O_DIV) node[u] = add({.op = VN::BIN, .sub = i.sub, .a = num(i.a), .b = num(i.b)});
           else if (i.op == ir::FNEG) node[u] = add({.op = VN::NEG, .a = num(i.a)});
@@ -1783,9 +1791,9 @@ struct Passes {
       if (bases.size() > 4 || invs.size() > 8 || vl.nodes.size() > 64) continue;
       vl.nbase = (int)bases.size(), vl.nzero = (int)zeros.size(), vl.nnum = (int)nums.size();
       bool rounded = std::any_of(vl.nodes.begin(), vl.nodes.end(), [](const VN& v) { return v.op == VN::ROUND; });
-      if (singlePrecision(vl)) vl.single = true;
+      if (singlePrecision(vl, bufferOnlyVectors)) vl.single = true;
       else if (rounded) continue;
-      if (straightVectors && (!vl.straight() || vl.nodes.size() > 22 || invs.size() > 4)) continue;
+      if (bufferOnlyVectors && (!vl.bufferOnly() || vl.nodes.size() > 22 || invs.size() > 4)) continue;
       // VLOOP at the end of P; the loop starts where it stops
       std::vector<int> args{R(ph.args[ip]), bound};
       for (int b : bases) args.push_back(b);
@@ -1807,7 +1815,7 @@ struct Passes {
   }
   // A single-precision operation may replace a double operation when its inputs already fit in f32
   // and every use of its result rounds it before another operation consumes it.
-  static bool singlePrecision(ir::VLoop& loop) {
+  static bool singlePrecision(ir::VLoop& loop, bool masks) {
     using VN = ir::VNode;
     if (loop.nzero || loop.nnum) return false;
     std::vector<char> exact(loop.nodes.size(), false);
@@ -1819,7 +1827,7 @@ struct Passes {
           exact[i] = true;
           break;
         case VN::STORE:
-          if (n.sub != 'f' || n.c >= 0) return false;
+          if (n.sub != 'f' || (n.c >= 0 && !masks)) return false;
           break;
         case VN::INV: exact[i] = n.sub != 0; break;
         case VN::CONST: {
@@ -1838,6 +1846,16 @@ struct Passes {
         case VN::SQRT:
           if (!exact[n.a]) return false;
           break;
+        case VN::CMP:
+          if (!masks || !exact[n.a] || !exact[n.b]) return false;
+          break;
+        case VN::AND: case VN::ANDN: case VN::OR:
+          if (!masks) return false;
+          break;
+        case VN::SEL:
+          if (!masks) return false;
+          exact[i] = exact[n.b] && exact[n.c];
+          break;
         default: return false;
       }
     }
@@ -1851,6 +1869,7 @@ struct Passes {
       }
       if (node.a >= 0) node.a = index[node.a];
       if (node.b >= 0) node.b = index[node.b];
+      if (node.c >= 0) node.c = index[node.c];
       index[i] = (int)kept.size();
       kept.push_back(node);
     }
