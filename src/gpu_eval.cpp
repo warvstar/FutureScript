@@ -2915,13 +2915,13 @@ struct DispatchKeep {
   std::vector<int> typeAt;
   std::vector<DispatchOwn> owns;
 };
-static bool compiledDispatch(const Unit& u, void* code, uint64_t workgroups, uint32_t size, uint32_t threads,
+static bool compiledDispatch(const Unit& u, void* code, uint64_t workgroups, uint32_t size, uint32_t threads, uint32_t subgroup,
                              const std::vector<V>& groups, const std::vector<std::pair<int, int>>& given) {
   uint64_t count = workgroups * size;
   if (vm->txn || count > UINT32_MAX) return false;
   std::vector<CpuDispatchBinding> bindings;
   if (!cpuDispatchBindings(u, bindings)) return false;
-  V values[MAX_CPU_LEAVES];
+  V values[2 * MAX_CPU_LEAVES]{};  // a uniform's value or a storage buffer's base and element count
   struct Extent { uint64_t start, end; bool writes; };
   std::vector<Extent> extents;
   for (size_t i = 0; i < bindings.size(); ++i) {
@@ -2932,29 +2932,37 @@ static bool compiledDispatch(const Unit& u, void* code, uint64_t workgroups, uin
     V value = opt(groups[group->first], binding.name.c_str());
     if (is(value, K::Buf)) {
       const Buf* buf = as<Buf>(value);
-      if (buf->gone || buf->et != b.bufferType() || buf->n > UINT32_MAX ||
+      if (buf->gone || buf->et == 'd' ||
           (binding.written && (buf->frozenView || (buf->typed & FROZEN)))) return false;
-      if (b.uniform && !buf->n) return false;
-      uint64_t start = (uintptr_t)buf->p, end = start + 4 * (b.uniform ? 1 : std::min<uint64_t>(buf->n, count));
+      uint64_t bytes = (uint64_t)buf->n * bufElem(buf->et), stride = 4 * b.stride();
+      uint64_t start = (uintptr_t)buf->p;
+      if (b.uniform ? bytes < 4 : (start & 3) || bytes / stride > UINT32_MAX) return false;
+      uint64_t end = start + (b.uniform ? 4 : std::min(bytes, count * stride));
       for (const Extent& e : extents)
         if ((binding.written || e.writes) && start < e.end && e.start < end) return false;
       extents.push_back({start, end, binding.written});
-      if (b.uniform) value = bufGet(buf, 0);
-    } else if (!b.uniform) return false;
-    if (!b.uniform) values[i] = value;
-    else {
+      if (b.uniform) {
+        W bits;
+        memcpy(&bits, buf->p, sizeof bits);
+        values[2 * i] = cpuLeaf(b.element, bits);
+      } else {
+        values[2 * i] = start;
+        values[2 * i + 1] = bytes / stride;
+      }
+    } else {
+      if (!b.uniform) return false;
       if (!isNum(value)) return false;
       double n = num(value);
-      if (b.element == F32) values[i] = std::isnan(n) ? 0x7ff8000000000000ull : value;
+      if (b.element == F32) values[2 * i] = std::isnan(n) ? 0x7ff8000000000000ull : value;
       else {
         double lower = b.element == I32 ? INT32_MIN : 0;
         double upper = b.element == I32 ? (double)INT32_MAX : (double)UINT32_MAX;
         if (!(n >= lower && n <= upper && n == std::trunc(n))) return false;
-        values[i] = (V)(int64_t)n;
+        values[2 * i] = (V)(int64_t)n;
       }
     }
   }
-  V frame[8] = {(V)(uintptr_t)values, count};
+  V frame[8] = {(V)(uintptr_t)values, count, 0, subgroup};
 #if GPU_THREADS && !__wasm__
   if (threads > 1) {
     frame[2] = count;
@@ -2973,7 +2981,7 @@ static bool compiledDispatch(const Unit& u, void* code, uint64_t workgroups, uin
           threadInit(), jitForked();
         } else vm = worker.get();
       }
-      V range[8] = {frame[0], size * (workgroups * (t + 1) / threads), size * (workgroups * t / threads)};
+      V range[8] = {frame[0], size * (workgroups * (t + 1) / threads), size * (workgroups * t / threads), subgroup};
       vmEnter(code, range);
       if (t) vm = nullptr;
     };
@@ -3101,7 +3109,7 @@ V n_gpuDispatch(V f, V o) {
   threads = (uint32_t)std::min<uint64_t>(threads, std::max<uint64_t>(workgroups, 1));
 #if GPU_THREADS && !__wasm__
   if (dispatchCode && count[1] == 1 && count[2] == 1 && gang > 1 &&
-      compiledDispatch(u, dispatchCode, workgroups, size, threads, gs0, given)) return NIL;
+      compiledDispatch(u, dispatchCode, workgroups, size, threads, subgroup, gs0, given)) return NIL;
 #endif
 #if GPU_THREADS
   for (auto [gi, t] : given)  // (a uniform's map or a texture's image is read by name, which may make a value too)
@@ -3113,7 +3121,7 @@ V n_gpuDispatch(V f, V o) {
 #endif
 #if !GPU_THREADS || __wasm__
   if (dispatchCode && count[1] == 1 && count[2] == 1 && gang > 1 &&
-      compiledDispatch(u, dispatchCode, workgroups, size, threads, gs0, given)) return NIL;
+      compiledDispatch(u, dispatchCode, workgroups, size, threads, subgroup, gs0, given)) return NIL;
 #endif
 
   // a thread's groups: the call's, and workgroup memory of its own (zeroed for each workgroup it runs)

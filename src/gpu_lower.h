@@ -23,7 +23,7 @@ struct CpuLowering {
   std::vector<Loop> loops;
   struct Buffer { CpuDispatchBinding binding; int base, length; };
   std::vector<Buffer> buffers;
-  int invocation = -1;
+  int invocation = -1, subgroupLane = -1;
   int fragmentLane = -1, discardFlags = -1;
   std::vector<int> discarded;
 
@@ -194,6 +194,13 @@ struct CpuLowering {
   }
   bool invocationIndex(int subscript) {
     return ir.R(scalarExpression(subscript)) == ir.R(invocation);
+  }
+  int storageStart(const Buffer& buffer) {
+    int stride = buffer.binding.stride();
+    return stride == 1 ? invocation : bits(O_MUL, invocation, integer(stride));
+  }
+  int storageWord(const Buffer& buffer, int start, int lane) {
+    return lane ? bits(O_ADD, start, integer(buffer.binding.wordOf(lane))) : start;
   }
   int scalarExpression(int index) { return expression(index).front(); }
   void require(int bad) {
@@ -372,8 +379,14 @@ struct CpuLowering {
         if (const Buffer* resource = storage(unit.nodes[unit.kid(n, 0)])) {
           if (!invocationIndex(unit.kid(n, 1))) return unsupportedValue();
           uint8_t et = resource->binding.bufferType();
-          int v = ir.add({.op = ir::ELEM, .ty = ir::NUM, .sub = et, .flags = 1, .a = resource->base, .b = invocation});
-          return {et == 'f' ? v : unary(ir::INTOF, v)};
+          int start = storageStart(*resource);
+          Value out;
+          for (int i = 0; i < count; ++i) {
+            int at = storageWord(*resource, start, i);
+            int v = ir.add({.op = ir::ELEM, .ty = ir::NUM, .sub = et, .flags = 1, .a = resource->base, .b = at});
+            out.push_back(et == 'f' ? v : unary(ir::INTOF, v));
+          }
+          return out;
         }
         if (!count || (!isVec(t) && !isMat(t) && !isArray(t))) return unsupportedValue();
         Value v = child(0);
@@ -441,6 +454,16 @@ struct CpuLowering {
         }
         if (n.a == B_LENGTH)
           if (const Buffer* resource = storage(unit.nodes[unit.kid(n, 0)])) return {resource->length};
+        if (invocation >= 0) {
+          // Every invocation's checked storage range is independent.
+          if (n.a == B_BARRIER) return {};
+          if (n.a == B_SUBGROUP && n.b == S_ELECT)
+            return {compareValue(O_EQ, subgroupLane, integer(0), U32)};
+          if (n.a == B_SUBGROUP && n.b == S_BROADCAST_FIRST) {
+            int arg = unit.kid(n, 0);
+            if (arg < (int)unit.uniform.size() && unit.uniform[arg]) return child(0);
+          }
+        }
         if (isMath(n.a) || n.a == B_COUNT_ONES || n.a == B_LEADING_ZEROS) return math(n, count);
         return unsupportedValue();
       default: return unsupportedValue();
@@ -459,8 +482,12 @@ struct CpuLowering {
     if (n.op == INDEX)
       if (const Buffer* resource = storage(unit.nodes[base])) {
         if (!invocationIndex(unit.kid(n, 1))) { unsupported(); return; }
-        ir.add({.op = ir::SETELEM, .sub = (uint8_t)resource->binding.bufferType(), .flags = 1,
-                .a = resource->base, .b = invocation, .args = {value.front()}});
+        int start = storageStart(*resource);
+        for (int i = 0; i < (int)value.size(); ++i) {
+          int at = storageWord(*resource, start, i);
+          ir.add({.op = ir::SETELEM, .sub = (uint8_t)resource->binding.bufferType(), .flags = 1,
+                  .a = resource->base, .b = at, .args = {value[i]}});
+        }
         return;
       }
     if ((n.op == FIELD && !isStruct(type)) ||
@@ -681,15 +708,14 @@ struct CpuLowering {
     std::vector<CpuDispatchBinding> bindings;
     if (root.stage != GPU_COMPUTE || !cpuDispatchBindings(unit, bindings)) return false;
     ir.line = root.line;
-    int resources = ir.param(0), count = ir.param(1), first = ir.param(2);
+    int resources = ir.param(0), count = ir.param(1), first = ir.param(2), subgroup = ir.param(3);
     for (size_t i = 0; i < bindings.size(); ++i) {
-      int obj = ir.add({.op = ir::ELEM, .flags = 1, .a = resources, .b = integer((int64_t)i)});
-      int value = obj, length = -1;
+      int value = ir.add({.op = ir::ELEM, .flags = 1, .a = resources, .b = integer(2 * (int64_t)i)});
+      int length = -1;
       if (!bindings[i].uniform) {
-        length = ir.add({.op = ir::BUFLEN, .sub = 4, .a = obj});
-        value = ir.add({.op = ir::BUFBASE, .a = obj});
+        length = ir.add({.op = ir::ELEM, .flags = 1, .a = resources, .b = integer(2 * (int64_t)i + 1)});
       } else if (bindings[i].element == F32) {
-        value = asFloat(ir.add({.op = ir::NUMOF, .flags = 1, .a = obj}));
+        value = asFloat(ir.add({.op = ir::NUMOF, .flags = 1, .a = value}));
       }
       buffers.push_back({bindings[i], value, length});
     }
@@ -722,14 +748,18 @@ struct CpuLowering {
     int head = ir.label(std::array<int, 0>{}, false);
     invocation = ir.read(counter);
     int done = compare(O_LT, invocation, count, U32);
-    bool needsLocal = std::any_of(unit.nodes.begin(), unit.nodes.end(), [](const Node& n) { return n.op == FIELD && n.s == "local"; });
+    auto subgroupType = [&](int t) { return isStruct(t) && unit.structs[t - STRUCT].name == "SubgroupIn"; };
+    bool needsSubgroup = std::any_of(root.types.begin(), root.types.end(), subgroupType) ||
+      std::any_of(unit.nodes.begin(), unit.nodes.end(), [](const Node& n) { return n.op == BUILTIN && n.a == B_SUBGROUP && n.b == S_ELECT; });
+    bool needsLocal = needsSubgroup ||
+      std::any_of(unit.nodes.begin(), unit.nodes.end(), [](const Node& n) { return n.op == FIELD && n.s == "local"; });
+    int local = needsLocal ? helper(H_WDIV, {invocation, integer(root.size[0]), integer(2)}) : zero;
+    if (needsSubgroup) subgroupLane = bits(O_BAND, local, bits(O_SUB, subgroup, integer(1)));
     std::vector<Value> args;
     for (int type : root.types) {
       if (isGroup(type)) args.push_back({zero});
-      else {
-        int local = needsLocal ? helper(H_WDIV, {invocation, integer(root.size[0]), integer(2)}) : zero;
-        args.push_back({invocation, zero, zero, local});
-      }
+      else if (subgroupType(type)) args.push_back({subgroupLane, subgroup});
+      else args.push_back({invocation, zero, zero, local});
     }
     call((int)unit.fns.size() - 1, args);
     if (!supported) return false;
@@ -740,7 +770,7 @@ struct CpuLowering {
     ir.add({.op = ir::RET, .a = ir.konst(NIL)});
     ir.label(reject);
     ir.add({.op = ir::RET, .a = ir.konst(ABSENT)});
-    ir.npar = 3;
+    ir.npar = 4;
     return true;
   }
 };

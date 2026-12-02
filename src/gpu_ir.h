@@ -195,12 +195,16 @@ struct CpuDispatchBinding {
   int group, field, element;
   bool uniform;
   char bufferType() const { return element == U32 ? 'u' : element == I32 ? 'i' : 'f'; }
+  int rows() const { return isVec(element) || isMat(element) ? size(element) : 1; }
+  int columnWords() const { return rows() == 3 ? 4 : rows(); }
+  int stride() const { return columnWords() * (isMat(element) ? rows() : 1); }
+  int wordOf(int lane) const { return (lane / rows()) * columnWords() + lane % rows(); }
 };
 inline bool cpuDispatchBindings(const Unit& u, std::vector<CpuDispatchBinding>& out) {
   const Fn& fn = u.fns.back();
   if (fn.size[1] != 1 || fn.size[2] != 1 || fn.result != VOID) return false;
   for (int t : fn.types) {
-    if (isStruct(t) && u.structs[t - STRUCT].name == "ComputeIn") continue;
+    if (isStruct(t) && (u.structs[t - STRUCT].name == "ComputeIn" || u.structs[t - STRUCT].name == "SubgroupIn")) continue;
     if (!isGroup(t) || u.groups[t - GROUP].workgroup()) return false;
     const auto& bindings = u.groups[t - GROUP].bindings;
     for (int i = 0; i < (int)bindings.size(); ++i) {
@@ -209,7 +213,8 @@ inline bool cpuDispatchBindings(const Unit& u, std::vector<CpuDispatchBinding>& 
       bool uniform = b.space == UNIFORM;
       if ((!uniform && (b.space != STORAGE || !isArray(b.ty))) || out.size() == MAX_CPU_LEAVES) return false;
       int elem = uniform ? b.ty : u.arrays[b.ty - ARRAY].elem;
-      if (elem != F32 && !isInt(elem)) return false;
+      bool floatAggregate = isMat(elem) || (isVec(elem) && !isHalfVec(elem));
+      if (elem != F32 && !isInt(elem) && (uniform || !floatAggregate)) return false;
       out.push_back({t - GROUP, i, elem, uniform});
     }
   }

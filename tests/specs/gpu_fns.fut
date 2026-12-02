@@ -1635,6 +1635,10 @@ test "CPU buffer dispatch agrees with scalar dispatch and handles a padded workg
   var tail = f32s(13)
   gpuDispatch(cpuScale, {workgroups: 3, groups: {CpuBuffers: {input: src, output: tail, weight: f32s([1.25])}}, threads: 3})
   expect tail == a.slice(0, 13)
+  var packedOut = u8s(13 * 4)
+  var packedWeight = gpuPack(cpuScale, "CpuBuffers.weight", 1.25)
+  gpuDispatch(cpuScale, {workgroups: 2, groups: {CpuBuffers: {input: src.as(u8s), output: packedOut, weight: packedWeight}}, threads: 2})
+  expect packedOut.as(f32s) == tail
   var shared = f32s([0, 1, 2, 3, 4, 5, 6, 7, 8])
   var aliasIn = shared.as(f32s, 0, 8)
   var aliasOut = shared.as(f32s, 4, 8)
@@ -1657,4 +1661,40 @@ test "CPU dispatch stores wrapping integers in their own buffer formats" {
   var b = {unsigned: u32s(22), signed: i32s(22)}
   gpuDispatch(cpuWrap, {workgroups: 3, groups: {IntegerBuffers: b}, threads: 3})
   for i in 0..22 { expect b.unsigned[i] == 1 + i % 8 && b.signed[i] == -1 }
+}
+
+type CpuAggregates = {vectors: storage<list<vec3f>>, matrices: storage<list<mat3x3f>>}
+gpu compute(8) fn cpuAggregates(id: ComputeIn, io: CpuAggregates) {
+  if id.x < io.vectors.len() {
+    io.vectors[id.x] = io.vectors[id.x].zyx + vec3f(10)
+    io.matrices[id.x] = io.matrices[id.x] * 2
+  }
+}
+test "CPU dispatch keeps WGSL padding in vector and matrix storage" {
+  var values = f32s([1, 2, 3, 99, 4, 5, 6, 98, 7, 8, 9, 97, 96, 95])
+  var matrices = f32s(48)
+  for i in 0..48 { matrices[i] = i + 1 }
+  var a = {vectors: values, matrices: matrices}
+  var b = {vectors: values.slice(0, 14), matrices: matrices.slice(0, 48)}
+  gpuDispatch(cpuAggregates, {workgroups: 3, groups: {CpuAggregates: a}, threads: 3})
+  gpuDispatch(cpuAggregates, {workgroups: 3, groups: {CpuAggregates: b}, threads: 1, lanes: 1})
+  expect a.vectors == b.vectors && a.matrices == b.matrices
+  expect a.vectors == f32s([13, 12, 11, 99, 16, 15, 14, 98, 19, 18, 17, 97, 96, 95])
+  for i in 0..48 { expect a.matrices[i] == (i + 1) * (i < 36 && i % 4 != 3 ? 2 : 1) }
+}
+
+type CpuLanes = {output: storage<list<u32>>, bias: uniform<u32>}
+gpu compute(10) fn cpuLanes(id: ComputeIn, lane: SubgroupIn, io: CpuLanes) {
+  var first = subgroupElect()
+  var bias = subgroupBroadcastFirst(io.bias)
+  workgroupBarrier()
+  io.output[id.x] = lane.id + lane.size * 32 + bias + (first ? 1024 : 0)
+  storageBarrier()
+}
+test "independent CPU lanes retain workgroup and subgroup boundaries" {
+  var a = u32s(20)
+  var b = u32s(20)
+  gpuDispatch(cpuLanes, {workgroups: 2, groups: {CpuLanes: {output: a, bias: 32}}, subgroupSize: 4, threads: 2})
+  gpuDispatch(cpuLanes, {workgroups: 2, groups: {CpuLanes: {output: b, bias: 32}}, subgroupSize: 4, threads: 1, lanes: 1})
+  expect a == b && a[0] == 1184 && a[1] == 161 && a[9] == 161 && a[10] == 1184
 }
