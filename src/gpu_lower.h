@@ -657,7 +657,7 @@ struct CpuLowering {
     std::vector<CpuDispatchBinding> bindings;
     if (root.stage != GPU_COMPUTE || !cpuDispatchBindings(unit, bindings)) return false;
     ir.line = root.line;
-    int resources = ir.param(0), count = ir.param(1);
+    int resources = ir.param(0), count = ir.param(1), first = ir.param(2);
     for (size_t i = 0; i < bindings.size(); ++i) {
       int obj = ir.add({.op = ir::ELEM, .flags = 1, .a = resources, .b = integer((int64_t)i)});
       int value = obj, length = -1;
@@ -693,7 +693,7 @@ struct CpuLowering {
     std::vector<int> reject;
     for (const Buffer& b : buffers) if (b.length >= 0) reject.push_back(compare(O_LE, count, b.length, U32));
     int counter = allocate(1), zero = integer(0);
-    ir.write(counter, zero);
+    ir.write(counter, first);
     reject.push_back(ir.branch({.sub = ir::C_ENTRY}));
     int head = ir.label(std::array<int, 0>{}, false);
     invocation = ir.read(counter);
@@ -716,7 +716,7 @@ struct CpuLowering {
     ir.add({.op = ir::RET, .a = ir.konst(NIL)});
     ir.label(reject);
     ir.add({.op = ir::RET, .a = ir.konst(ABSENT)});
-    ir.npar = 2;
+    ir.npar = 3;
     return true;
   }
 };

@@ -2845,8 +2845,9 @@ struct DispatchKeep {
   std::vector<int> typeAt;
   std::vector<DispatchOwn> owns;
 };
-static bool compiledDispatch(const Unit& u, void* code, uint64_t count,
+static bool compiledDispatch(const Unit& u, void* code, uint64_t workgroups, uint32_t size, uint32_t threads,
                              const std::vector<V>& groups, const std::vector<std::pair<int, int>>& given) {
+  uint64_t count = workgroups * size;
   if (vm->txn || count > UINT32_MAX) return false;
   std::vector<CpuDispatchBinding> bindings;
   if (!cpuDispatchBindings(u, bindings)) return false;
@@ -2884,6 +2885,37 @@ static bool compiledDispatch(const Unit& u, void* code, uint64_t count,
     }
   }
   V frame[8] = {(V)(uintptr_t)values, count};
+#if GPU_THREADS && !__wasm__
+  if (threads > 1) {
+    frame[2] = count;
+    // Check all ranges before any worker can write. The later ranges only reduce the end index.
+    if (vmEnter(code, frame) == ABSENT) return false;
+    VM* caller = vm;
+    auto part = [&](uint32_t t) {
+      if (t) {
+        // The compiled range only accesses validated buffers, registers and numeric helpers.
+        static TLS std::unique_ptr<VM> worker;
+        if (!worker) {
+          worker.reset(new VM);
+          vm = worker.get();
+          vm->poll = vm->txn = 0;
+          memcpy(vm->helpers, caller->helpers, sizeof vm->helpers);
+          threadInit(), jitForked();
+        } else vm = worker.get();
+      }
+      V range[8] = {frame[0], size * (workgroups * (t + 1) / threads), size * (workgroups * t / threads)};
+      vmEnter(code, range);
+      if (t) vm = nullptr;
+    };
+    if (crewRun(threads, part)) {
+      if (verbose) fprintf(stderr, "[fut] gpu CPU: ran %u compiled dispatch ranges\n", threads);
+      return true;
+    }
+    frame[2] = 0;
+  }
+#else
+  if (threads > 1) return false;
+#endif
   return vmEnter(code, frame) != ABSENT;
 }
 V n_gpuDispatch(V f, V o) {
@@ -2993,18 +3025,26 @@ V n_gpuDispatch(V f, V o) {
 #endif
     threads = (uint32_t)std::clamp<uint64_t>(workgroups * size / 4096, 1, (uint64_t)std::clamp(cores, 1L, 64L));
   }
+#else
+  threads = 1;
+#endif
+  threads = (uint32_t)std::min<uint64_t>(threads, std::max<uint64_t>(workgroups, 1));
+#if GPU_THREADS && !__wasm__
+  if (dispatchCode && count[1] == 1 && count[2] == 1 && gang > 1 &&
+      compiledDispatch(u, dispatchCode, workgroups, size, threads, gs0, given)) return NIL;
+#endif
+#if GPU_THREADS
   for (auto [gi, t] : given)  // (a uniform's map or a texture's image is read by name, which may make a value too)
     for (const Binding& b : u.groups[t].bindings) {
       V v;
       bool method = false;
       if (fieldOf(gs0[gi], intern(b.name), &v, &method) && !method && !is(v, K::Buf)) threads = 1;
     }
-#else
-  threads = 1;
 #endif
-  threads = (uint32_t)std::min<uint64_t>(threads, std::max<uint64_t>(workgroups, 1));
-  if (dispatchCode && count[1] == 1 && count[2] == 1 && threads == 1 && gang > 1 &&
-      compiledDispatch(u, dispatchCode, workgroups * size, gs0, given)) return NIL;
+#if !GPU_THREADS || __wasm__
+  if (dispatchCode && count[1] == 1 && count[2] == 1 && gang > 1 &&
+      compiledDispatch(u, dispatchCode, workgroups, size, threads, gs0, given)) return NIL;
+#endif
 
   // a thread's groups: the call's, and workgroup memory of its own (zeroed for each workgroup it runs)
   using Own = DispatchOwn;
