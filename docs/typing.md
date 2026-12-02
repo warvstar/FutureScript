@@ -427,9 +427,10 @@ Step 3, under way:
   fragment fn's result made optional, deliberate `x.y` on nil in error tests: each would be an error on code that
   runs), and top-level vars (globals any fn may assign). Other kinds (str, list, class) of untyped locals aren't
   inferred: their checks already come from the value where it's written.
-- A local with no later assignment keeps a known `u32`, `i32`, `f32` or `f16` initializer's kind for subsequent
-  operators. An `f32` comparison rounds an adapting literal or numeric operand to f32 before comparing, as
-  in a shader. Reassigned locals can declare a type to keep that kind across stores.
+- A local keeps a known `u32`, `i32`, `f32` or `f16` initializer's kind for subsequent operators, including
+  compound updates with fitting literals where the compiler can see all writes. Assignments that replace the value
+  or use an unknown operand leave the local dynamic. An `f32` comparison rounds an adapting literal or numeric
+  operand to f32 before comparing, as in a shader.
 - Step 3.5, slice 5 (`fut check`). It compiles the entry and its imports without running top-level code, and the
   compiler goes on past an error, so it lists every [mix], [arity], [nil] and [match] (and the rest) in one run, each
   with its fix; exit 1 if any. README and spec say agents run it before the tests.
