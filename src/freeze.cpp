@@ -30,7 +30,7 @@ struct Check {
   void operator()(V v, int depth) {
     if (!isObj(v) || !err.empty()) return;
     Obj* o = obj(v);
-    if (o->kind == K::Str || o->kind == K::Wide || o->kind == K::Vec || gcFrozen(o) || image(o)) return;  // (copied where it is found)
+    if (o->kind == K::Str || o->kind == K::Wide || o->kind == K::Vec || o->kind == K::Mat || gcFrozen(o) || image(o)) return;  // (copied where it is found)
     if (o->typed & DONE) return void(o->typed |= TWICE);
     if (o->typed & PATH) return fail("@frozen freeze() can't copy a value that contains itself (a frozen value has no cycles)");
     if (depth > MAX_DEPTH) return fail("@frozen freeze() can't copy a value nested more than %d deep", MAX_DEPTH);
@@ -73,6 +73,7 @@ struct Copy {  // (inside a FreezeScope: what it makes is frozen)
       case K::Str: r = box(newStr(((Str*)o)->sv())); break;
       case K::Wide: r = newWide(((Wide*)o)->v, ((Wide*)o)->sign()); break;
       case K::Vec: r = newVec(((Vec*)o)->c, ((Vec*)o)->n()); break;
+      case K::Mat: r = newMat(((Mat*)o)->c, ((Mat*)o)->n()); break;
       case K::List: {
         auto& src = ((List*)o)->v();
         List* l = make<List>();
@@ -149,6 +150,7 @@ struct Thaw {
       case K::Str: return v;  // (a string never changes: a frozen one is shared as it is)
       case K::Wide: return newWide(((Wide*)o)->v, ((Wide*)o)->sign());
       case K::Vec: return newVec(((Vec*)o)->c, ((Vec*)o)->n());
+      case K::Mat: return newMat(((Mat*)o)->c, ((Mat*)o)->n());
       case K::List: {
         List* l = make<List>();
         keep.push_back(r = made[o] = box(l));

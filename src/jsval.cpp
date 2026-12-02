@@ -85,6 +85,21 @@ static void enc(V v, std::string& o, int depth, bool references) {
   switch (x->kind) {
     case K::Str: return quote(((Str*)x)->sv(), o);
     case K::Wide: o += wideText((Wide*)x); return;
+    case K::Mat: {
+      const Mat* m = (Mat*)x;
+      o += '[';
+      for (int c = 0; c < m->n(); c++) {
+        if (c) o += ',';
+        o += '[';
+        for (int r = 0; r < m->n(); r++) {
+          if (r) o += ',';
+          enc(box((double)m->column(c)[r]), o, depth + 1, references);
+        }
+        o += ']';
+      }
+      o += ']';
+      return;
+    }
     case K::Vec: {  // [1, 2, 3]: its components
       o += '[';
       for (int i = 0; i < ((Vec*)x)->n(); i++) o += (i ? ", " : ""), o += toStr(box((double)((Vec*)x)->c[i]));

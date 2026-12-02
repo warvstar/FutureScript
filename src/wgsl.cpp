@@ -727,23 +727,23 @@ struct Tr {
           int x = to(v, et, vt);
           return sh.node(ASSIGN, VOID, {elt(), x}, t.line);
         }
-        if (!isVec(l->t)) fail(t, "a gpu fn sets by index only a vector's components, and " + symName(vs) + " is " + tyName(l->t) + (isMat(l->t) ? ": make a new matrix" : ""));
+        if (!isVec(l->t) && !isMat(l->t)) fail(t, "a gpu fn sets by index on vectors, matrices and lists, and " + symName(vs) + " is " + tyName(l->t));
         Local lv = *l;
+        int et = isMat(lv.t) ? V2 + size(lv.t) - 2 : elemOf(lv.t);
         next();
         Tok it = cur;
         E i = expr();
         pureIndex(i.x, it);
         expect(']');
         Tok o = cur;
-        if (!assigns(o.t)) fail(o, "expected '=': a gpu fn's statement v[i] sets a vector's component or a list's whole element (v[i] = e)");
+        if (!assigns(o.t)) fail(o, "expected an assignment to the indexed value (v[i] = e)");
         next();
         Tok vt = cur;
-        E v = expr();
+        E v = value(o.t == '=' ? et : -1);
         int ix = to(i, U32, it);
-        int et = elemOf(lv.t);
         auto comp = [&] { return mk(INDEX, et, {mkLocal(lv), ix}); };
         if (o.t != '=') v = binop(compound(o.t), {comp(), et}, v, o);
-        if (isVec(v.t)) fail(vt, "a component is a number, not " + tyName(v.t));
+        if (isVec(lv.t) && isVec(v.t)) fail(vt, "a component is a number, not " + tyName(v.t));
         int x = to(v, et, vt);
         return sh.node(ASSIGN, VOID, {comp(), x}, t.line);
       }

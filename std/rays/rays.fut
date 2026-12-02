@@ -1060,7 +1060,8 @@ pub fn scene(d): map {
       }
       var t = x.transform
       if t != nil {
-        if typeOf(t) != "list" || t.len() != 4 { throw "rays.scene: an instance's transform is a mat4x4f (4 columns), got {typeOf(t)}" }
+        var kind = typeOf(t)
+        if (kind != "mat4x4f" && kind != "list") || t.len() != 4 { throw "rays.scene: an instance's transform is a mat4x4f (4 columns), got {kind}" }
         var m = []
         for r in 0..3 { for col in 0..4 { m.push(0) } }
         for col in 0..4 {

@@ -287,6 +287,7 @@ const char* typeName(V v) {
   if (obj(v)->kind == K::Buf) return bufName(((Buf*)obj(v))->et);
   if (obj(v)->kind == K::Wide) return ((Wide*)obj(v))->sign() ? "i64" : "u64";
   if (obj(v)->kind == K::Vec) { static const char* vn[] = {"vec2f", "vec3f", "vec4f"}; return vn[obj(v)->nslots - 2]; }
+  if (obj(v)->kind == K::Mat) { static const char* mn[] = {"mat2x2f", "mat3x3f", "mat4x4f"}; return mn[obj(v)->nslots - 2]; }
   static const char* n[] = {"string", "list", "function", "class", "instance", "map", "function", "fiber", "js value", "channel", "task"};
   return n[(int)obj(v)->kind];
 }
@@ -375,6 +376,23 @@ static void render(std::string& out, V v, bool quote, std::unordered_set<Obj*>& 
     case K::Wide: out += wideText(as<Wide>(v)); return;
     case K::Chan: out += "<channel>"; return;
     case K::Task: out += "<task>"; return;
+    case K::Mat: {
+      const Mat* m = as<Mat>(v);
+      out += typeName(v), out += '(';
+      for (int col = 0; col < m->n(); col++) {
+        if (col) out += ", ";
+        out += "vec" + std::to_string(m->n()) + "f(";
+        for (int row = 0; row < m->n(); row++) {
+          if (row) out += ", ";
+          char t[32];
+          *std::to_chars(t, t + sizeof t - 1, m->column(col)[row]).ptr = 0;
+          out += numberText(strtod(t, nullptr));
+        }
+        out += ')';
+      }
+      out += ')';
+      return;
+    }
     case K::Vec: {  // vec3f(1, 0.1, 2): as the call that makes it, each f32 with the fewest digits that give it back
       out += typeName(v), out += '(';
       for (int i = 0; i < as<Vec>(v)->n(); i++) {
@@ -479,11 +497,15 @@ static inline bool equal(V a, V b) {
     for (int i = 0; i < as<Vec>(a)->n(); i++) if (as<Vec>(a)->c[i] != as<Vec>(b)->c[i]) return false;
     return true;
   }
+  if (ka == K::Mat && kb == K::Mat) {
+    const Mat *x = as<Mat>(a), *y = as<Mat>(b);
+    return x->n() == y->n() && std::equal(x->c, x->c + x->n() * x->n(), y->c);
+  }
   return false;
 }
-static u32 vecHash(const Vec* v) {  // (-0 as 0: they are ==)
-  u32 h = (u32)v->n();
-  for (int i = 0; i < v->n(); i++) h = h * 0x9E3779B1u ^ std::bit_cast<u32>(v->c[i] == 0 ? 0.0f : v->c[i]);
+static u32 componentHash(const float* components, int n) {  // -0 and 0 hash alike
+  u32 h = (u32)n;
+  for (int i = 0; i < n; i++) h = h * 0x9E3779B1u ^ std::bit_cast<u32>(components[i] == 0 ? 0.0f : components[i]);
   return h;
 }
 V variantField(Inst* in, int s) {
@@ -505,7 +527,11 @@ static u32* mapSlot(Map* m, V k) {  // k's index slot, else the slot to insert i
   static u32 none = 0;  // for an empty index; never written, as mapSet grows the index first
   if (m->idx.empty()) return &none;
   bool small = isNum(k) && std::fabs(num(k)) < 1e9 && num(k) == (int)num(k);  // includes -0.0, the same key as 0
-  u32 h = is(k, K::Str) ? as<Str>(k)->hash : is(k, K::Wide) ? wideHash(as<Wide>(k)) : is(k, K::Vec) ? vecHash(as<Vec>(k)) : small ? (u32)(int)num(k) : (u32)((k * 0x9E3779B97F4A7C15ull) >> 32), *tomb = nullptr;
+  u32 h = is(k, K::Str) ? as<Str>(k)->hash : is(k, K::Wide) ? wideHash(as<Wide>(k))
+           : is(k, K::Vec) ? componentHash(as<Vec>(k)->c, as<Vec>(k)->n())
+           : is(k, K::Mat) ? componentHash(as<Mat>(k)->c, as<Mat>(k)->n() * as<Mat>(k)->n())
+           : small ? (u32)(int)num(k) : (u32)((k * 0x9E3779B97F4A7C15ull) >> 32);
+  u32* tomb = nullptr;
   for (size_t mask = m->idx.size() - 1;; h++) {
     u32* s = &m->idx[h & mask];
     if (!*s) return tomb ? tomb : s;
@@ -599,6 +625,7 @@ static bool isF32s(V v);
 static V elementwise(V a, V b, int op);
 static int matSize(V v);
 static V matMul(V a, V b, int ma, int mb);
+static V matWith(V a, V i, V op, V v);
 static V vecField(V o, uint64_t s);
 static double toInt32(double x, bool sign, bool wrap) {  // (u32() and i32())
   if (wrap && x == std::trunc(x) && std::fabs(x) < 18446744073709551616.0) {
@@ -722,7 +749,7 @@ static V rt_binop(V a, V b, uint64_t op) {
     int c = as<Str>(a)->sv().compare(as<Str>(b)->sv());
     return boxb(op == O_LT ? c < 0 : op == O_LE ? c <= 0 : op == O_GT ? c > 0 : c >= 0);
   }
-  if (op == O_MUL && (is(a, K::List) || is(b, K::List)))
+  if (op == O_MUL && (is(a, K::Mat) || is(b, K::Mat) || is(a, K::List) || is(b, K::List)))
     if (int ma = matSize(a), mb = matSize(b); ma || mb) return matMul(a, b, ma, mb);
   if (op <= O_MOD && (is(a, K::Vec) || is(b, K::Vec) || isF32s(a) || isF32s(b))) return elementwise(a, b, (int)op);
   ERR("@operand bad operands for '%s': %s and %s", ops[op], typeName(a), typeName(b));
@@ -869,6 +896,10 @@ void mapPut(Map* m, std::string_view k, V v) {
 static V rt_geti(V a, V i) {
   if (is(a, K::Buf)) return bufIndex(a, i);
   if (is(a, K::Vec)) return box((double)as<Vec>(a)->c[INDEX(i, (size_t)as<Vec>(a)->n())]);
+  if (is(a, K::Mat)) {
+    const Mat* m = as<Mat>(a);
+    return newVec(m->column(INDEX(i, (size_t)m->n())), m->n());
+  }
   if (is(a, K::Map)) {
     long e = mapFind(as<Map>(a), i);
     return e < 0 ? NIL : as<Map>(a)->e[e].second;
@@ -885,6 +916,8 @@ static V rt_seti(V a, V i, V v) {
   if (is(a, K::Buf)) return touch(obj(a)), bufStore(a, i, v);
   if (is(a, K::Vec))
     ERR("@type a vector is a value, and doesn't change: v[i] = e on a variable declared one (var v: %s) makes it a new one; else write the whole vector", typeName(a));
+  if (is(a, K::Mat))
+    ERR("@type a matrix is a value, and doesn't change: m[i] = e on a variable declared one (var m: %s) makes it a new one; else write the whole matrix", typeName(a));
   if (is(a, K::Map)) {
     if (obj(a)->typed & FRESH) obj(a)->typed &= ~FRESH;
     if (obj(a)->typed & 1) v = typeWrite(obj(a), i, v, RA());
@@ -910,6 +943,10 @@ static V rt_iter(V c, uint64_t i) {
   }
   if (is(c, K::Buf)) return i < bufLive(c)->n ? bufGet(as<Buf>(c), i) : END;
   if (is(c, K::Vec)) return i < (uint64_t)as<Vec>(c)->n() ? box((double)as<Vec>(c)->c[i]) : END;
+  if (is(c, K::Mat)) {
+    const Mat* m = as<Mat>(c);
+    return i < (uint64_t)m->n() ? newVec(m->column((int)i), m->n()) : END;
+  }
   if (is(c, K::Map)) return i < as<Map>(c)->e.size() ? as<Map>(c)->e[i].first : END;
   if (is(c, K::Chan)) return chanNext(c, RA());  // each value received, until it is closed and drained
   if (is(c, K::Fiber)) {  // each yielded value; the fiber's return value ends the loop
@@ -1308,6 +1345,7 @@ static V n_len(V v) {
   if (is(v, K::Map)) return box((double)as<Map>(v)->e.size());
   if (is(v, K::Buf)) return box((double)bufLength(v));
   if (is(v, K::Vec)) return box((double)as<Vec>(v)->n());
+  if (is(v, K::Mat)) return box((double)as<Mat>(v)->n());
   ERR("@argument len() of %s", typeName(v));
 }
 double now() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
@@ -1388,9 +1426,11 @@ static V l_slice(V l, V a, V b) {
 // with a vector of the same size or a number; on f32s too (any length), which stay buffers.
 static bool isF32s(V v) { return is(v, K::Buf) && bufLive(v)->et == 'f'; }  // (a dead handle raises)
 V newVec(const float* c, int n) {
+  float components[4];
+  for (int i = 0; i < n; i++) components[i] = c[i];
   Vec* v = make<Vec>();
   v->nslots = (uint16_t)n;
-  for (int i = 0; i < n; i++) v->c[i] = c[i] != c[i] ? NAN : c[i];  // (a NaN as the one NaN: compiled code reads it so)
+  for (int i = 0; i < n; i++) v->c[i] = components[i] != components[i] ? NAN : components[i];  // compiled code reads a canonical NaN
   return box(v);
 }
 // H_VEC2 .. H_VEC4: the optimizing tier's vector, its components numbers that are f32s already
@@ -1597,27 +1637,81 @@ static V n_vecPut(V v, V f, V op, V x) {
 }
 static V n_vecAt(V v, V i, V op, V x);
 static V n_vecPutAt(V v, V i, V op, V x) {
-  if (is(v, K::Vec)) return n_vecAt(v, i, op, x);
+  if (is(v, K::Vec) || is(v, K::Mat)) return n_vecAt(v, i, op, x);
   volatile V keep[] = {v, i, x};
   (void)keep;
   rt_seti(v, i, num(op) < 0 ? x : rt_binop(rt_geti(v, i), x, (uint64_t)num(op)));
   return v;
 }
 static V n_vecAt(V v, V i, V op, V x) {
+  if (is(v, K::Mat)) return matWith(v, i, op, x);
   Vec* b = vecArg(v, "a component's assignment");
   double k = vnum(i, "a component's index");
   if (k != std::trunc(k) || k < 0 || k >= (double)b->n()) ERR("@index a %s has no component %s", typeName(v), toStr(i, true).c_str());
   return vecWith(v, (int)k, op, x);
 }
-// Matrices, as gpu fns use them: mat2x2f(c0, c1), mat3x3f, mat4x4f are lists of their n columns, each a vector of n
-// (m[i] is a column). m * v, v * m (v as a row), m * m and m * k multiply as WGSL does.
+V newMat(const float* c, int n) {
+  float components[16]{};
+  std::copy_n(c, n * n, components);
+  Mat* m = make<Mat>();
+  m->nslots = (uint16_t)n;
+  std::copy_n(components, 16, m->c);
+  return box(m);
+}
+bool matColumns(V v, int n, float* out) {
+  if (is(v, K::Mat)) {
+    const Mat* m = as<Mat>(v);
+    if (m->n() != n) return false;
+    if (out) std::copy_n(m->c, n * n, out);
+    return true;
+  }
+  if (!is(v, K::List)) return false;
+  auto& columns = as<List>(v)->v();
+  if (columns.size() != (size_t)n) return false;
+  for (int i = 0; i < n; i++) {
+    if (!isVecOf(columns[i], n)) return false;
+    if (out) std::copy_n(as<Vec>(columns[i])->c, n, out + i * n);
+  }
+  return true;
+}
+static V matWith(V a, V i, V op, V v) {
+  const Mat* m = as<Mat>(a);
+  int n = m->n(), col = (int)INDEX(i, (size_t)n);
+  float c[16];
+  std::copy_n(m->c, n * n, c);
+  if (num(op) >= 0) {
+    volatile V keep[] = {a, v};
+    V old = newVec(c + col * n, n);
+    v = rt_binop(old, keep[1], (int)num(op));
+  }
+  if (!isVecOf(v, n)) ERR("@type a %s column must be a vec%df, got %s", typeName(a), n, typeName(v));
+  std::copy_n(as<Vec>(v)->c, n, c + col * n);
+  return newMat(c, n);
+}
+// The terms and the running sum both round to f32. The GPU evaluator uses the same order.
+void matProduct(const float* a, const float* b, float* out, int n, bool leftMat, bool rightMat, bool scalar) {
+  if (scalar) {
+    const float* m = leftMat ? a : b;
+    float s = leftMat ? *b : *a;
+    for (int i = 0; i < n * n; i++) out[i] = m[i] * s;
+    return;
+  }
+  for (int col = 0; col < (rightMat && leftMat ? n : 1); col++) {
+    for (int row = 0; row < n; row++) {
+      int aStart = leftMat ? row : 0, aStep = leftMat ? n : 1;
+      int bStart = rightMat ? (leftMat ? col : row) * n : 0;
+      float sum = a[aStart] * b[bStart];
+      for (int k = 1; k < n; k++) sum += a[aStart + k * aStep] * b[bStart + k];
+      out[col * n + row] = sum;
+    }
+  }
+}
+// Plain lists of columns retain their existing multiplication behavior.
 static int matSize(V v) {
+  if (is(v, K::Mat)) return as<Mat>(v)->n();
   if (!is(v, K::List)) return 0;
-  auto& c = as<List>(v)->v();
-  size_t n = c.size();
-  if (n < 2 || n > 4) return 0;
-  for (V x : c) if (!isVecOf(x, (int)n)) return 0;
-  return (int)n;
+  size_t n = as<List>(v)->size();
+  return n >= 2 && n <= 4 && matColumns(v, (int)n) ? (int)n : 0;
 }
 static double matAt(V m, int col, int row) { return as<Vec>(as<List>(m)->v()[(size_t)col])->c[row]; }
 static V matOf(const double* d, int n) {  // its columns, one after another
@@ -1631,6 +1725,23 @@ static V matOf(const double* d, int n) {  // its columns, one after another
   return box(l);
 }
 static V matMul(V a, V b, int ma, int mb) {
+  if (is(a, K::Mat) || is(b, K::Mat)) {
+    if (ma && mb && ma != mb) ERR("@operand '*' on matrices of different sizes: %dx%d and %dx%d", ma, ma, mb, mb);
+    int n = ma ? ma : mb;
+    V other = ma ? b : a;
+    bool scalar = isNum(other);
+    if (!(ma && mb) && !scalar && !isVecOf(other, n))
+      ERR("@operand '*' multiplies a %dx%d matrix by a vector of %d, a matrix of its size or a number, not %s", n, n, n, typeName(other));
+    float x[16], y[16], out[16];
+    if (ma) matColumns(a, n, x);
+    else if (scalar) x[0] = (float)num(a);
+    else std::copy_n(as<Vec>(a)->c, n, x);
+    if (mb) matColumns(b, n, y);
+    else if (scalar) y[0] = (float)num(b);
+    else std::copy_n(as<Vec>(b)->c, n, y);
+    matProduct(x, y, out, n, ma, mb, scalar);
+    return (ma && mb) || scalar ? newMat(out, n) : newVec(out, n);
+  }
   double d[16];
   if (ma && mb) {
     if (ma != mb) ERR("@operand '*' on matrices of different sizes: %dx%d and %dx%d", ma, ma, mb, mb);
@@ -1660,11 +1771,14 @@ static V matMul(V a, V b, int ma, int mb) {
 }
 static V matMake(std::initializer_list<V> cols, const char* f) {
   size_t n = cols.size();
-  for (V c : cols)
+  float values[16];
+  size_t i = 0;
+  for (V c : cols) {
     if (!isVecOf(c, (int)n)) ERR("@argument %s() takes its %zu columns, each a vector of %zu, got %s", f, n, n, typeName(c));
-  List* l = make<List>();
-  for (V c : cols) l->v().push_back(c);
-  return box(l);
+    std::copy_n(as<Vec>(c)->c, n, values + i);
+    i += n;
+  }
+  return newMat(values, (int)n);
 }
 static V n_mat2(V a, V b) { return matMake({a, b}, "mat2x2f"); }
 static V n_mat3(V a, V b, V c) { return matMake({a, b, c}, "mat3x3f"); }
@@ -1921,6 +2035,7 @@ void rtInit() {
   native<n_f32Bits>("f32Bits"), native<n_f32FromBits>("f32FromBits"), native<n_countOneBits>("countOneBits"), native<n_countLeadingZeros>("countLeadingZeros");
   native<n_vec2h>("vec2h"), native<n_vec3h>("vec3h"), native<n_vec4h>("vec4h"), native<n_f16>("f16");
   native<n_mat2>("mat2x2f"), native<n_mat3>("mat3x3f"), native<n_mat4>("mat4x4f");
+  method<n_len>(K::Mat, S_len);
   method<v_length>(K::Vec, intern("length")), method<v_dot>(K::Vec, intern("dot")), method<v_distance>(K::Vec, intern("distance"));
   method<v_normalize>(K::Vec, intern("normalize")), method<v_cross>(K::Vec, intern("cross")), method<n_len>(K::Vec, S_len);
   gfxInit();

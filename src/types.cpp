@@ -141,11 +141,7 @@ static bool accepts(uint64_t t, V v, int depth, Tags* tags = nullptr, Where at =
                                         : at != IN && isNum(v) && num(v) >= 0 && num(v) < 18446744073709551616.0 && num(v) == std::trunc(num(v));
         case 'J': return is(v, K::Wide) ? as<Wide>(v)->sign() || !(as<Wide>(v)->v >> 63)
                                         : at != IN && isNum(v) && num(v) >= -9223372036854775808.0 && num(v) < 9223372036854775808.0 && num(v) == std::trunc(num(v));
-        case 'X': {  // a matrix: a list of its n columns, each a vector of n
-          if (!is(v, K::List) || as<List>(v)->v().size() != (size_t)d->n) return false;
-          for (V c : as<List>(v)->v()) if (!isVecOf(c, d->n)) return false;
-          return true;
-        }
+        case 'X': return is(v, K::Mat) ? as<Mat>(v)->n() == d->n : at != IN && matColumns(v, d->n);
         case 'L': {
           if (!is(v, K::List)) return false;
           List* l = as<List>(v);
@@ -356,6 +352,10 @@ V typeConvert(uint64_t t, V v) {
   if (!d) return v;
   if (d->k == 'g' && isNum(v)) return box((double)(float)num(v));
   if (d->k == 'Q' || d->k == 'J') if (V w = toWide(v, d->k == 'J')) return w;
+  if (d->k == 'X' && is(v, K::List)) {
+    float columns[16];
+    if (matColumns(v, d->n, columns)) return newMat(columns, d->n);
+  }
   return v;
 }
 static V rt_typechk(V v, uint64_t t, uint64_t site) {  // compiled code: checks v, then keeps what it gives (typeConvert)

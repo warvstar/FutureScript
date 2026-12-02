@@ -552,6 +552,7 @@ void imageState(StateIO& io) {
         case K::Clo: construct<Clo>(o); break;
         case K::Wide: construct<Wide>(o); break;
         case K::Vec: construct<Vec>(o); break;
+        case K::Mat: construct<Mat>(o); break;
         default: stateFail("an image object of kind " + std::to_string((int)kind));
       }
       classCount = classes;
@@ -596,6 +597,7 @@ void imageState(StateIO& io) {
       }
       case K::Wide: io.raw(((Wide*)o)->v); break;
       case K::Vec: io.raw(((Vec*)o)->c); break;
+      case K::Mat: io.raw(((Mat*)o)->c); break;
       case K::Clo: {
         Clo* c = (Clo*)o;
         io.raw(c->fn), io.raw(c->n);

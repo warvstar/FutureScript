@@ -123,6 +123,11 @@ pub class Layout {
         var n = SIZES[self.kinds[f]]
         if n == 1 {
           try { out[at] = v } catch e { throw "[{i}].{self.names[f]} must be a number ({self.kinds[f]}), got {v}" }
+        } else if n == 16 && typeOf(v) == "mat4x4f" {
+          for c in 0..4 {
+            var col = v[c]
+            for r in 0..4 { out[at + 4 * c + r] = col[r] }
+          }
         } else {
           var ok = false
           try { ok = v.len() == n } catch e { }

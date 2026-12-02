@@ -40,6 +40,11 @@ static bool same(V a, V b, std::string& at, std::string& what, Compared& active)
   if (isNum(a) && isNum(b)) return num(a) == num(b);
   if (is(a, K::Str) && is(b, K::Str)) return as<Str>(a)->sv() == as<Str>(b)->sv();
   if (is(a, K::Wide) || is(b, K::Wide)) return is(a, K::Wide) ? wideEqual(a, b) : wideEqual(b, a);  // (by value)
+  if (is(a, K::Mat) || is(b, K::Mat)) {
+    if (!is(a, K::Mat) || !is(b, K::Mat)) return false;
+    const Mat *x = as<Mat>(a), *y = as<Mat>(b);
+    return x->n() == y->n() && std::equal(x->c, x->c + x->n() * x->n(), y->c);
+  }
   if (is(a, K::Vec) || is(b, K::Vec)) {  // (by value)
     if (!is(a, K::Vec) || !is(b, K::Vec) || as<Vec>(a)->n() != as<Vec>(b)->n()) return false;
     for (int i = 0; i < as<Vec>(a)->n(); i++) if (as<Vec>(a)->c[i] != as<Vec>(b)->c[i]) return false;

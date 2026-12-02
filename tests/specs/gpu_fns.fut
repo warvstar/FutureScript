@@ -153,6 +153,10 @@ gpu fn pose(b: Box, a: f32, lift: f32): Box {
   if b.lit { size.x = size.x * 2 }
   return {center: m * p, size: size, lit: b.lit}
 }
+gpu fn setColumn(m: mat2x2f, i: u32, col: vec2f): mat2x2f {
+  m[i] = col
+  return m
+}
 
 test "structs, matrices and v.x = e: the same on the CPU as in WGSL" {
   var b = {center: vec3f(1, 0, 0), size: vec3f(1, 2, 3), lit: true}
@@ -196,7 +200,6 @@ test "structs and matrices: what doesn't mean the same on both is a compile erro
   expect compileErr("gpu fn f(m: mat2x2f): mat2x2f \{ return m + m }").has("doesn't + them")
   expect compileErr("gpu fn f(m: mat2x2f, v: vec3f): vec3f \{ return m * v }").has("a vector of 2")
   expect compileErr("gpu fn f(m: mat2x2f): f32 \{ return m.x }").has("index a matrix's columns")
-  expect compileErr("gpu fn f(m: mat2x2f): mat2x2f \{ m[0] = vec2f(1, 1) return m }").has("sets by index only a vector's components, and m is mat2x2f: make a new matrix")
   expect compileErr("gpu fn f(v: vec2f): f32 \{ return v.z }").has("vec2f has no .z")
   expect compileErr("gpu fn f(x: f32): f32 \{ return x > 0 ? mat2x2f(vec2f(1, 0), vec2f(0, 1)) : x }").has("use if for mat2x2f")
 }
@@ -207,6 +210,32 @@ test "u32, mat and a struct of a file are types on the CPU too" {
   expect err(fn() { f([vec2f(1, 0)]) }).has("must be mat2x2f")
   expect err(fn() { mat2x2f(vec2f(1, 0), vec3f(0, 1, 0)) }).has("each a vector of 2")
   expect err(fn() { pose({center: vec3f(0, 0, 0)}, 0, 0) }).has("must be Box")
+}
+
+test "matrix columns are immutable values on the CPU and in GPU functions" {
+  var x = vec2f(1, 2)
+  var y = vec2f(3, 4)
+  var original = mat2x2f(x, y)
+  var m: mat2x2f = original
+  m[0] = y
+  expect m == mat2x2f(y, y) && original[0] == x
+  expect setColumn(original, 0, y) == m && original[0] == x
+  expect wgsl(setColumn).wgsl.has("l_m[l_i] = l_col;")
+  var inferred = mat2x2f(x, y)
+  inferred[1] += x
+  expect inferred == mat2x2f(x, vec2f(4, 6))
+  expect typeOf(original) == "mat2x2f" && original.len() == 2
+  expect freeze(original) == original && parseJson(json(original)) == [[1, 2], [3, 4]]
+  var keys = {}
+  keys[original] = true
+  expect keys[mat2x2f(x, y)]
+  var cols = []
+  for col in original { cols.push(col) }
+  expect cols == [x, y]
+  var legacy = [x, y]
+  var converted: mat2x2f = legacy
+  legacy[0] = y
+  expect converted == original
 }
 
 gpu fn tint(part: u32, packed: u32, t: f32): vec3f {
@@ -376,7 +405,7 @@ test "local lists: f32s(n), u32s(n), i32s(n) and [a, b], indexed and set" {
   expect compileErr("gpu fn f(): f32 \{ var a = f32s(0); return a[0] }").has("f32s() in a gpu fn takes how many, a whole number from 1 to 65536")
   expect compileErr("gpu fn f(): u32 \{ var a: list<u32> = f32s(2); return a[0] }").has("this var is a list<u32>, and f32s() makes f32s")
   expect compileErr("gpu fn f(): f32 \{ var a = [vec2f(0)]; a[0].x = 1; return a[0].y }").has("sets a vector's component or a list's whole element")
-  expect pick(2) == 3 && err(fn() { pick(3) }).has("index 3 of a list of 3 (") && err(fn() { pick(3) }).has("gpu_fns.fut:362, in gpu fn pick)")
+  expect pick(2) == 3 && err(fn() { pick(3) }).has("index 3 of a list of 3 (") && err(fn() { pick(3) }).has("gpu_fns.fut:391, in gpu fn pick)")
 }
 
 // Entry points: gpu vertex fn, gpu fragment fn and gpu compute(x, y, z) fn take the GPU's built-ins (VertexIn,

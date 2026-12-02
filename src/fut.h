@@ -142,7 +142,7 @@ inline V box(double d) { return std::bit_cast<V>(d); }
 inline V boxb(bool b) { return b ? TRUE_ : FALSE_; }
 
 // ---- heap objects (no vtables: JIT code reads Inst fields at fixed offsets) ----
-enum class K : uint8_t { Str, List, Fn, Class, Inst, Map, Clo, Fiber, Ref, Chan, Task, Buf, Wide, Vec, Free = 0xff };
+enum class K : uint8_t { Str, List, Fn, Class, Inst, Map, Clo, Fiber, Ref, Chan, Task, Buf, Wide, Vec, Mat, Free = 0xff };
 // For an Inst, `nslots` and `cid` (its class id) are in the header, so one 64-bit compare of the header checks kind,
 // class and slot count together (the field inline cache). `cid` is zero for every other kind: the method cache
 // compares it alone. (A Wide's sign and a Vec's size are in `nslots`.)
@@ -328,6 +328,16 @@ u32 wideHash(const Wide*);                  // as a number of its value hashes, 
 // CPU the same kind: typeOf "vec3f"). v.x = e on a variable makes a new one; f32s(v) converts.
 struct Vec : Obj { static constexpr K KIND = K::Vec; float c[4]; int n() const { return (int)nslots; } };
 V newVec(const float* c, int n);
+// An immutable square f32 matrix, stored in column-major order.
+struct Mat : Obj {
+  static constexpr K KIND = K::Mat;
+  float c[16];
+  int n() const { return nslots; }
+  const float* column(int i) const { return c + i * n(); }
+};
+V newMat(const float* c, int n);
+bool matColumns(V v, int n, float* out = nullptr);  // legacy matrix arguments expressed as a list of columns
+void matProduct(const float* a, const float* b, float* out, int n, bool leftMat, bool rightMat, bool scalar);
 void wideInit();                            // u64(x), i64(x)
 struct Clo : Obj { static constexpr K KIND = K::Clo; Fn* fn; u32 n; V* env() { return (V*)(this + 1); } };
 // A fiber runs a function on a stack of its own; `yield` switches back to whoever resumed it.

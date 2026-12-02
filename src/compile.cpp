@@ -687,12 +687,12 @@ struct Compiler : Gen, Namespaces {
     }
     return v;
   }
-  // Whether a value of type t may hold a number a check converts (an f32, u64 or i64, anywhere inside)
+  // Whether checking t may convert a value inside a fresh container.
   static bool converts(uint64_t t, int depth = 0) {
     const TypeDesc* d = t && depth < 8 ? typeDesc(typeResolve(t) & ~TY_OPT) : nullptr;
     if (!d) return false;
     switch (d->k) {
-      case 'g': case 'Q': case 'J': return true;
+      case 'g': case 'Q': case 'J': case 'X': return true;
       case 'L': case 'M': return converts(d->elem, depth + 1);
       case 's': for (auto& [f, ft] : d->fields) if (converts(ft, depth + 1)) return true; return false;
       case 'u': for (uint64_t a : d->alts) if (converts(a, depth + 1)) return true; return false;
@@ -854,7 +854,7 @@ struct Compiler : Gen, Namespaces {
         d.k = symName(prev.sym) == "u64" ? 'Q' : 'J';
         ty.code = typeIntern(std::string(1, d.k), d);
       }
-      for (int n = 2; n <= 4; n++)  // mat2x2f ...: a list of n columns, each a vecNf
+      for (int n = 2; n <= 4; n++)  // mat2x2f ...: a matrix value of n columns
         if (symName(prev.sym) == "mat" + std::to_string(n) + "x" + std::to_string(n) + "f") {
           TypeDesc d;
           d.k = 'X', d.n = n;
@@ -1290,9 +1290,9 @@ struct Compiler : Gen, Namespaces {
     if (v.k == LV_LOCAL || v.k == LV_GLOBAL || v.k == LV_CAP)
       if (char k = kindOfType(varType(F, v).first)) return k;
     if (v.k == LV_LOCAL)  // an untyped local vecNf(...) made: a vector's, a hint (the optimizing tier checks it)
-      for (auto i = F->locals.rbegin(); i != F->locals.rend(); ++i) if (i->home == v.a) return i->vec ? char('0' + i->vec) : 0;
+      for (auto i = F->locals.rbegin(); i != F->locals.rend(); ++i) if (i->home == v.a) return i->vec >= 2 ? char('0' + i->vec) : 0;
     if (v.k == LV_GLOBAL)
-      if (auto it = vecGlobals.find(v.b); it != vecGlobals.end()) return char('0' + it->second);
+      if (auto it = vecGlobals.find(v.b); it != vecGlobals.end() && it->second >= 2) return char('0' + it->second);
     return 0;
   }
   // a vector's kind ('2' '3' '4': a declared vector's, or what the compiler takes one to be): its size, else 0
@@ -1505,6 +1505,11 @@ struct Compiler : Gen, Namespaces {
     const std::string& n = symName(sym);
     if (n.size() != 5 || n.compare(0, 3, "vec") != 0 || n[3] < '2' || n[3] > '4' || (n[4] != 'f' && n[4] != 'h')) return 0;
     return n[3] - '0' + (n[4] == 'h' ? 10 : 0);
+  }
+  static int valueConstructor(int sym) {
+    if (int n = vecSize(sym)) return n % 10;
+    const std::string& name = symName(sym);
+    return name == "mat2x2f" || name == "mat3x3f" || name == "mat4x4f" ? 1 : 0;
   }
   // vec3f(x, y, z) calls the native; any other count, like vec3f(0) or vec3f(v.xy, 1), goes through vec@of(size, args),
   // which spreads one number to every component, or joins numbers and vectors as WGSL's constructors do.
@@ -3074,6 +3079,7 @@ struct Compiler : Gen, Namespaces {
           if (init) meet(ty.code);
           bool num = init ? expr(1, inherit || checked ? &vpath : nullptr) : (imm(0, NIL), false);
           char initKind = ek;
+          int valueKindHint = !ty.code && init && v.t == T_ID ? valueConstructor(v.sym) : 0;
           unmeet();
           if (init) intPlace(ty.code, v.p, v.line, what);
           if (inherit) path = vpath;
@@ -3087,7 +3093,7 @@ struct Compiler : Gen, Namespaces {
             if (nav && init && v.p == nav->ctorStart && prevEnd == nav->ctorEnd)
               if (int id = Navigation::get(nav->globals, sym); id >= 0) nav->constructors[id] = nav->ctorClass;
             if (gpuFreeze) gpuFreeze = false, callNative("freeze", true);
-            if (!ty.code && init && v.t == T_ID && vecSize(v.sym)) vecGlobals[sym] = vecSize(v.sym) % 10;
+            if (valueKindHint) vecGlobals[sym] = valueKindHint;
             else vecGlobals.erase(sym);
             return gmem(0, global(sym).slot, true), false;
           }
@@ -3100,7 +3106,7 @@ struct Compiler : Gen, Namespaces {
             it->path = 0, it->made = false;
             effAssigned(s);
             it->ty = ty.code, it->site = site, it->num = isNum;
-            it->vec = !ty.code && init && v.t == T_ID ? char(vecSize(v.sym) % 10) : 0;
+            it->vec = (char)valueKindHint;
             setNil(it->home, (ty.code & TY_OPT) && (!init || nilValue(v)));
             if (nav) {
               it->symbol = indexLocal(n, "var", written, it->symbol);
@@ -3112,7 +3118,7 @@ struct Compiler : Gen, Namespaces {
           if (stl(0, h), num) prove(h);
           char valueKind = initKind;
           F->locals.push_back({s, h, isNum, ty.code, site});
-          F->locals.back().vec = !ty.code && init && v.t == T_ID ? char(vecSize(v.sym) % 10) : 0;
+          F->locals.back().vec = (char)valueKindHint;
           F->locals.back().path = addPath(path, -1), F->locals.back().made = made;
           setNil(h, !tiering && (ty.code & TY_OPT) && (!init || nilValue(v)));
           if (!ty.code && init && !tiering) {  // untyped: what its value is known to be, for checks only (what runs is unchanged)
@@ -3196,14 +3202,20 @@ struct Compiler : Gen, Namespaces {
     // v.x = e, v[i] = e (v a local vector: any in a gpu fn's body, else one declared a vector): v = a new vector with
     // that changed (a vector is a value, docs/typing.md)
     bool lenient = false;  // an untyped var vec3f(...) made: vec@put, which sets an object's field if it holds one
-    auto isVecVar = [&](LV lv) {
+    auto isValueVar = [&](LV lv, bool indexed) {
       if ((lv.k != LV_LOCAL && lv.k != LV_GLOBAL && lv.k != LV_CAP) || lv.ro || F->parVar >= 0) return false;
       if (gpuBody) return lv.k == LV_LOCAL;
       uint64_t d = typeResolve(varType(F, lv).first);
       if ((d & 15) == TY_BUF && !(d & TY_OPT) && (d >> 16 & 255)) return true;
-      if (lv.k == LV_GLOBAL) return lenient = vecGlobals.count(lv.b) > 0;
+      if (indexed && !(d & TY_OPT))
+        if (const TypeDesc* t = typeDesc(d); t && t->k == 'X') return true;
+      if (lv.k == LV_GLOBAL) {
+        auto it = vecGlobals.find(lv.b);
+        return lenient = it != vecGlobals.end() && (indexed || it->second >= 2);
+      }
       if (lv.k == LV_LOCAL)
-        for (auto& l : F->locals) if (l.home == lv.a && l.sym == cur.sym && l.vec) return lenient = true;
+        for (auto& l : F->locals)
+          if (l.home == lv.a && l.sym == cur.sym && (indexed ? l.vec : l.vec >= 2)) return lenient = true;
       return false;
     };
     auto vecStore = [&](LV lv) {
@@ -3224,7 +3236,7 @@ struct Compiler : Gen, Namespaces {
       Lexer s = lx;
       Tok d = s.next(), f = s.next(), o = s.next();
       LV lv = d.t == '.' && f.t == T_ID && (o.t == '=' || (o.t >= T_ADDEQ && o.t <= T_DIVEQ)) ? vecVar() : LV{LV_NONE};
-      if (isVecVar(lv)) {
+      if (isValueVar(lv, false)) {
         LV lv0 = lv;
         next(), next(), next(), next();
         int base = slot(), a = slot(), b = slot(), c = slot(), e = slot();
@@ -3238,7 +3250,18 @@ struct Compiler : Gen, Namespaces {
         return false;
       }
       lv = d.t == '[' ? vecVar() : LV{LV_NONE};
-      if (isVecVar(lv)) {  // v[i] = e: v = vec@at(v, i, op, e)
+      auto assignedIndex = [&] {
+        Lexer look = lx;
+        look.next();  // '['
+        for (int depth = 1; depth;) {
+          Tok t = look.next();
+          if (t.t == T_EOF) return false;
+          depth += (t.t == '[') - (t.t == ']');
+        }
+        int op = look.next().t;
+        return op == '=' || (op >= T_ADDEQ && op <= T_DIVEQ);
+      };
+      if (isValueVar(lv, true) && (gpuBody || assignedIndex())) {  // v[i] = e: v = vec@at(v, i, op, e)
         LV lv0 = lv;
         next(), next();
         int base = slot(), a = slot(), b = slot(), c = slot(), e = slot();
@@ -4756,7 +4779,7 @@ struct Compiler : Gen, Namespaces {
     return a.t == T_ID && a.sym == gpu && b.t == T_ID && b.sym == K_var && !b.nl;
   }
   std::unordered_set<int> gpuVarSyms;  // qualified: they can't be assigned
-  std::unordered_map<int, int> vecGlobals;  // qualified: untyped top-level vars vecNf(...) made: N (v.x = e makes a new vector)
+  std::unordered_map<int, int> vecGlobals;  // qualified: untyped vars initialized by a vector constructor (2..4) or matrix constructor (1)
   bool gpuFreeze = false;               // the top-level var being compiled is a gpu var: freeze its value
   struct GpuDecl { std::string file; const char* src; size_t i; int q; };
   std::unordered_map<std::string, GpuFile> gpuFiles;  // by file: its gpu fns, gpu vars and types

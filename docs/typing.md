@@ -509,6 +509,13 @@ Step 4, slice 5 (swizzles and methods of values the optimizing tier knows are ve
   wasm. Benchmarks level. `tests/opt_vecval.fut`: a class with x, y and its own length() at the same sites as
   vectors, a vec2f field's `.z` and a dot() of a number or another size (the errors as before).
 - Not yet: the same as slice 4's.
+Step 4, slice 6 (matrix values)
+- `mat2x2f`, `mat3x3f` and `mat4x4f` store their columns inline. Indexing and iteration return vectors. Column
+  assignment on a matrix variable creates a new value, and equality and map keys use the component values.
+- Plain code and the CPU GPU evaluator share the f32 matrix multiplication order. A list of vectors still
+  converts at a matrix parameter or store. Plain arithmetic on legacy lists of columns retains its behavior.
+- Packing, JSON, freeze, isolate messages and image serialization handle the matrix value kind.
+
 ## Migration
 
 | Change | What it breaks here | Tool |

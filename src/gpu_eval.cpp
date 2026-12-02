@@ -596,8 +596,7 @@ struct Run {
     if (bytes < (size_t)sizeB(n.ty)) ERR("@argument %s is %ld bytes: a %s is %d", what(n).c_str(), (long)bytes, tyName(u, n.ty), sizeB(n.ty));
     return p;
   }
-  // old, a fut value of type t, set to w where it is (a struct's fields, a matrix's columns), so whatever else
-  // holds it sees it set, as it would see a storage buffer; what can't be (a number) is a new value, which the caller puts
+  // Update a storage map in place; scalar, vector and matrix values are replaced by the caller.
   V update(V old, int t, const W* w) {
     if (isStruct(t) && is(old, K::Map)) {
       int o = 0;
@@ -608,15 +607,6 @@ struct Run {
         volatile V nf = update(f, ft, w + o);
         if ((V)nf != f) mapPut(as<Map>(old), name, (V)nf);
         o += words(ft);
-      }
-      return old;
-    }
-    if (isMat(t) && is(old, K::List) && as<List>(old)->v().size() == (size_t)size(t)) {
-      int k = size(t);
-      for (int c = 0; c < k; c++) {
-        V col = as<List>(old)->v()[c];
-        volatile V nc = update(col, V2 + k - 2, w + c * k);
-        as<List>(old)->v()[c] = nc;
       }
       return old;
     }
@@ -846,32 +836,13 @@ struct Run {
     for (int i = 0; i < k; i++) out[i] = B(arith(op, n.b, F(a[sa ? 0 : i]), F(b[sb ? 0 : i])));
   }
   void matrix(int lt, int rt, const W* a, const W* b, W* out) {  // m * v, v * m, m * m, m * k (columns)
-    if (isMat(lt) && isMat(rt)) {
-      int k = size(lt);
-      for (int c = 0; c < k; c++) mulMV(k, a, b + c * k, out + c * k);
-      return;
-    }
-    if (isMat(lt) && isVec(rt)) return mulMV(size(lt), a, b, out);
-    if (isVec(lt) && isMat(rt)) {
-      int k = size(rt);
-      for (int c = 0; c < k; c++) {
-        float s = F(a[0]) * F(b[c * k]);
-        for (int i = 1; i < k; i++) s = s + F(a[i]) * F(b[c * k + i]);
-        out[c] = B(s);
-      }
-      return;
-    }
-    const W* m = isMat(lt) ? a : b;
-    float s = F(isMat(lt) ? b[0] : a[0]);
-    int k = size(isMat(lt) ? lt : rt);
-    for (int i = 0; i < k * k; i++) out[i] = B(F(m[i]) * s);
-  }
-  static void mulMV(int k, const W* m, const W* v, W* out) {
-    for (int row = 0; row < k; row++) {
-      float s = F(m[row]) * F(v[0]);
-      for (int c = 1; c < k; c++) s = s + F(m[c * k + row]) * F(v[c]);
-      out[row] = B(s);
-    }
+    bool left = isMat(lt), right = isMat(rt), scalar = words(lt) == 1 || words(rt) == 1;
+    int k = size(left ? lt : rt);
+    float x[16], y[16], product[16];
+    memcpy(x, a, sizeof(float) * words(lt));
+    memcpy(y, b, sizeof(float) * words(rt));
+    matProduct(x, y, product, k, left, right, scalar);
+    memcpy(out, product, sizeof(float) * ((left && right) || scalar ? k * k : k));
   }
   static float math1(int b, float x) {
     switch (b) {
@@ -1348,7 +1319,7 @@ struct Run {
           memcpy(slot(t.a), w.data(), 4 * k);
           return NEXT;
         }
-        const Node& v = at(kid(t, 0));  // the local vector, or list
+        const Node& v = at(kid(t, 0));
         if (isArray(v.ty)) {
           int k = words(t.ty);
           Tmp w(k);
@@ -1362,10 +1333,13 @@ struct Run {
           c = W(p - "xyzw");
         } else {
           c = evalU(kid(t, 1));
-          if (c >= (W)size(v.ty)) fail(t, "index %ld of a vector of %ld", (long)c, (long)size(v.ty));
+          if (c >= (W)size(v.ty))
+            fail(t, isMat(v.ty) ? "index %ld of a matrix of %ld columns" : "index %ld of a vector of %ld", (long)c, (long)size(v.ty));
         }
-        W val = evalU(kid(n, 1));
-        slot(v.a)[c] = val;
+        int k = words(t.ty);
+        Tmp value(k);
+        eval(kid(n, 1), value.data());
+        memcpy(slot(v.a) + (size_t)c * k, value.data(), sizeof(W) * k);
         return NEXT;
       }
       case IF: {
@@ -1933,7 +1907,7 @@ struct Gang {
       each(m, [&](int l) { W* s = slotOf(l, t.a); for (int i = 0; i < k; i++) s[i] = v[(size_t)i * L + l]; });
       return;
     }
-    const Node& b = at(kid(t, 0));  // the local vector, or list
+    const Node& b = at(kid(t, 0));
     if (isArray(b.ty)) {
       const Array& a = u.arrays[b.ty - ARRAY];
       Vals i = value(kid(t, 1), m);
@@ -1951,9 +1925,13 @@ struct Gang {
       if (t.op == SWIZZLE) c = W(strchr("xyzw", t.s[0]) - "xyzw");
       else {
         c = i[l];
-        if (c >= (W)size(b.ty)) { LaneRun lr(*this, l); r.fail(t, "index %ld of a vector of %ld", (long)c, (long)size(b.ty)); }
+        if (c >= (W)size(b.ty)) {
+          LaneRun lr(*this, l);
+          r.fail(t, isMat(b.ty) ? "index %ld of a matrix of %ld columns" : "index %ld of a vector of %ld", (long)c, (long)size(b.ty));
+        }
       }
-      slotOf(l, b.a)[c] = v[l];
+      W* dst = slotOf(l, b.a) + (size_t)c * k;
+      for (int w = 0; w < k; w++) dst[w] = v[(size_t)w * L + l];
     });
   }
   // fn f for the lanes in m: its arguments' words lane by lane, and its result's into out
@@ -2005,12 +1983,9 @@ void wordsOf(const Unit& u, Run& r, V v, int t, W* out, Why what) {
   }
   if (isMat(t)) {
     int k = size(t);
-    if (!is(v, K::List) || as<List>(v)->v().size() != (size_t)k) bad(tyName(u, t));
-    for (int c = 0; c < k; c++) {
-      V col = as<List>(v)->v()[c];
-      if (!isVecOf(col, k)) bad(tyName(u, t));
-      memcpy(out + c * k, as<::Vec>(col)->c, 4 * k);
-    }
+    float columns[16];
+    if (!matColumns(v, k, columns)) bad(tyName(u, t));
+    memcpy(out, columns, sizeof(float) * k * k);
     return;
   }
   const Struct& st = u.structs[t - STRUCT];
@@ -2033,14 +2008,9 @@ V valueOf(const Unit& u, Run& r, int t, const W* w) {
   if (isVec(t)) return newVec((const float*)w, size(t));
   if (isMat(t)) {
     int k = size(t);
-    List* l = make<List>();
-    volatile V keep = box(l);
-    (void)keep;
-    for (int c = 0; c < k; c++) {
-      volatile V col = valueOf(u, r, V2 + k - 2, w + c * k);
-      l->v().push_back((V)col);
-    }
-    return box(l);
+    float columns[16];
+    memcpy(columns, w, sizeof(float) * k * k);
+    return newMat(columns, k);
   }
   const Struct& st = u.structs[t - STRUCT];
   Map* m = make<Map>();
