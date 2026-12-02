@@ -41,6 +41,7 @@ const ErrCode codes[] = {
     {"limit", "A fixed limit is exceeded (parameters, fields, effects).", "Pass a map or list instead of more parameters; split the class or effect."},
     // compile time or run time
     {"mix", "An operator meets numbers of two known types that differ (a u32 and an i32, a u32 and a num), or a u32 or i32 meets a number that isn't whole.", "Convert one side: u32(x) and i32(x) truncate a num (and wrap a whole number); num(x) makes a num of a u32 or i32."},
+    {"nil", "A local or parameter declared T? (it may be nil) is used as a T (a field, a method, an index, an operator, or passed or stored where a T is declared) where no check of it has ruled nil out.", "Check it first (if x != nil { ... }, or if x == nil { return }), give a default (x ?? d), use x?.f, or declare it T if it is never nil."},
     {"type", "A value doesn't have the declared type of a parameter, result, field or var.", "Pass or store a value of that type, or change the declaration (T? allows nil)."},
     {"atomic", "Something that can't be undone (io, yield) happens inside atomic { }.", "Do it after the block, or handle the io inside the block."},
     {"effect", "A function performs or calls something its declared effects don't allow (a compile error where the operation or the declaring fn is called directly; otherwise when it runs).", "Add the effect to the declaration (and its callers'), or handle it. `fut map --effects file.fut` shows what each function does."},

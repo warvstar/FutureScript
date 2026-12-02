@@ -1198,6 +1198,7 @@ fn decodeBlock(r: Jpg, c: Comp, bi: num, mode: num, ss: num, se: num, al: num, b
     var stride = c.bw * 8
     var by = floor(bi / c.bw)
     var bx = bi - by * c.bw
+    if fq == nil { throw "jpeg: a sequential block without its quantization table" }  // (a progressive scan has none: mode isn't 0)
     idct(block, 0, fq, c.plane, by * 8 * stride + bx * 8, stride, ws)
     return
   }

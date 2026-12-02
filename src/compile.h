@@ -279,9 +279,13 @@ struct Jumps {  // a few forward branches to patch to one place (no heap allocat
 // A loop being compiled. brk/cont/exit: branches to patch (arm64); depth: its blocks' nesting (wasm).
 // at, out: the locals proven numbers at its top, and where it exits (its top's, and each break's); assumed: those it
 // assigns that tier 2 took to stay numbers (loopTop), which every back-edge must show again (assumeHeld)
+// Facts: bit home + 128, the local is proven to hold a number; bit home + NILBIT, a local declared T? may hold nil
+// here (no check of it since it was set: an error to use it as a T, [nil]). Joins keep what holds on every path.
+using Facts = std::bitset<2048>;
+constexpr int NILBIT = 1024 + 128;
 struct Loop { std::vector<int> brk, cont; Jumps exit; size_t tries = 0; int top = 0, contAt = 0, depth = 0, atomics = 0, handles = 0, ord = -1;
               Loop* outer = nullptr; int label = -1;  // the loop around it; `name: for`: name
-              std::bitset<1024> at, out; std::vector<std::pair<int, int>> assumed; };
+              Facts at, out; std::vector<std::pair<int, int>> assumed; };
 constexpr int HOT = 1000;  // calls before a function is compiled again (tier 2)
 struct TryAt { int r = 0, pc = 0, done = 0; };  // a try being compiled: its record's first slot, branches to patch
 struct FieldSite { int64_t sym; int ic; bool set; };  // a field access tier 1 compiled, and its inline cache (opt's feedback)
@@ -320,7 +324,7 @@ struct Fun {  // per-function emission state
   std::vector<LambdaSite> lambdaSites;          // tier 1: the lambdas made directly in it, in order (positions: pointers)
   bool init = false, top = false, lambda = false, calls = false, test = false;  // test: a `test` block's body (no parameters)
   bool arrow = false;  // a lambda written `{ n -> body }` (expect grows): one parameter, inside its braces
-  std::bitset<1024> facts;  // locals proven to hold numbers here, by home + 128 (see proveOperands)
+  Facts facts;  // locals proven to hold numbers here, by home + 128 (see proveOperands); those that may be nil (NILBIT)
   bool live = true;        // false after return/break/continue, until the next join point
   Loop* loop = nullptr;
   int loopLabel = -1;  // `name: for`/`name: while`: the loop about to start takes it
@@ -442,4 +446,6 @@ struct CState {
   bool proven(Fun* f, int h) { return tracked(h) && f->facts[h + 128]; }
   void prove(int h) { if (tracked(h)) F->facts[h + 128] = true; }
   void unprove(int h) { if (tracked(h)) F->facts[h + 128] = false; }
+  bool mayBeNil(int h) { return tracked(h) && F->facts[h + NILBIT]; }
+  void setNil(int h, bool may) { if (tracked(h)) F->facts[h + NILBIT] = may; }
 };

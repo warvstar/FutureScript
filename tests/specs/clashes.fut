@@ -27,7 +27,7 @@ test "no error where some value could pass" {
   expect compileErr("fn g(x: num | str) \{ }\nfn f() \{ g(1) g(\"a\") }") == ""                     // a union that has it
   expect compileErr("type U = \{name: str}\nfn g(u: U) \{ }\nfn f() \{ g(\{name: \"a\"}) }") == ""  // a map may be the shape
   expect compileErr("fn g(n: num) \{ }\nfn f(v) \{ g(v) g(v + 1) g(v.x) }") == ""                   // not known
-  expect compileErr("fn g(n: num) \{ }\nfn f(v: num?) \{ g(v) }") == ""                             // may be a number
+  expect compileErr("fn g(n: num) \{ }\nfn f(v: num?) \{ if v != nil \{ g(v) } }") == ""            // checked first ([nil] without)
   expect compileErr("fn g(n: num) \{ }\nfn f(s) \{ var x = \"a\" x = s g(x) }") == ""               // assigned again
   expect compileErr("fn f(): num? \{ return }") == ""
 }

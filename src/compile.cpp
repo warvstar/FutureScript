@@ -230,7 +230,7 @@ struct Compiler : Gen, Namespaces {
   std::unordered_map<uint64_t, std::string> effBitNames;  // a user effect's bit -> its name, as first declared
   // Values whose static type is known where they meet a declared type: a literal, a constructor, or something declared
   // (a typed var, parameter or field). Checked once every type is known; a clash no value could pass is an error.
-  struct ArgVal { int path = 0; bool num = false; const char* p = nullptr; int line = 0; char kind = 0; bool isLit = false; double lit = 0; std::string litText; };  // path: its type; num: a number; kind: its number kind (ek); lit: a literal's value (isLit)
+  struct ArgVal { int path = 0; bool num = false; const char* p = nullptr; int line = 0; char kind = 0; bool isLit = false; double lit = 0; std::string litText; int nilSym = -1; std::string nilType; };  // nilSym: a local alone that may be nil (its declared type nilType)  // path: its type; num: a number; kind: its number kind (ek); lit: a literal's value (isLit)
   struct CallSite { int callee; std::vector<ArgVal> args; std::string file; const char* src; int cls = -1; const char* at = nullptr; int line = 0; int recv = 0; };  // a direct call of a top-level fn, (cls >= 0) a constructor's, or (recv: the receiver's type path) a method's, callee its name
   struct Expect { uint64_t type; int typePath, field; ArgVal value; std::string what, file; const char* src; };  // typePath: a field's
   std::vector<CallSite> callSites;
@@ -1161,6 +1161,9 @@ struct Compiler : Gen, Namespaces {
   void loopTop(Loop& lp) {
     auto had = F->facts;
     F->facts.reset();
+    if (!tiering)  // a local the loop never assigns may be nil on every pass as it was before it
+      for (auto& l : F->locals)
+        if (tracked(l.home) && had[l.home + NILBIT] && !assignedIn(l.sym)) setNil(l.home, true);
     if (F->tier2)
       for (auto& l : F->locals)
         if (tracked(l.home) && had[l.home + 128]) {
@@ -1189,9 +1192,20 @@ struct Compiler : Gen, Namespaces {
   bool rhs(int op, int p = 0, bool lnum = false, int lh = NOH, char lk = 0) {  // lh: the left operand's local, if any; lk: its kind
     Tok opTok = cur;
     wantWide = wideKind(lk) ? lk : 0;
+    Tok rt = cur;
     bool rnum = right(p, true, lh, op);
     wantWide = 0;
     int rh = rHome;
+    nilCompare(op, lh, rt);
+    if (op != O_EQ && op != O_NE && !tiering) {  // nil meets an operator: an error when it runs (but + with a string)
+      auto numeric = [&](int h) {
+        for (auto i = F->locals.rbegin(); i != F->locals.rend(); ++i)
+          if (i->home == h) return i->ty && numType(resolveNow(i->ty) & ~TY_OPT);
+        return false;
+      };
+      if (op != O_ADD || numeric(lh)) nilUse(lh, opTok.p, opTok.line, "an operator needs a value");
+      if (rh != NOH && rt.t == T_ID && prev.p == rt.p && (op != O_ADD || numeric(rh))) nilUse(rh, rt.p, rt.line, "an operator needs a value");
+    }
     char res;
     int kop = typedOp(op, lk, rKind, res, opTok);
     kindSides = typedKind(lk) | typedKind(rKind) << 1;
@@ -1347,6 +1361,7 @@ struct Compiler : Gen, Namespaces {
         if (first.t == T_NUM && prev.p == first.p) a.isLit = true, a.lit = first.n;  // (a literal alone, or -literal)
         else if (first.t == '-' && prev.t == T_NUM && prev.p == first.p + 1) a.isLit = true, a.lit = -prev.n;
         if (a.isLit && !tiering) a.litText.assign(first.p, prevEnd);
+        nilArg(a, first);
         unmeet();
         if (all >= 0) {  // spread@add(list, value, all of it?)
           int v = slot();
@@ -2514,6 +2529,7 @@ struct Compiler : Gen, Namespaces {
         bool isCall = at('(') && !cur.nl;
         int receiver = inferEffectsWanted && !tiering && isCall ? valuePath(v) : 0, self = selfClass(F, v);
         int recv = !tiering && isCall && s != S_push ? valuePath(v) : 0;  // its type, if known: the method's params are checked
+        if (v.k == LV_LOCAL && !optional) nilUse(v.a, ft.p, ft.line, isCall ? "a method is called on it" : "a field is read");
         int path = memberPath(v, ft, isCall);
         bool own = v.k == LV_LOCAL && F->cls >= 0 && v.a == F->selfHome;
         load(v);
@@ -2544,6 +2560,7 @@ struct Compiler : Gen, Namespaces {
       } else if (at('[') && !cur.nl) {
         LV base = v;
         int elemOf = tiering ? 0 : valuePath(v);
+        if (v.k == LV_LOCAL) nilUse(v.a, cur.p, cur.line, "is indexed");
         next(), load(v);
         int t = slot();
         st(0, t);
@@ -2650,12 +2667,15 @@ struct Compiler : Gen, Namespaces {
   // Precedence climbing; the left operand is in x0. num/h: whether it is a number / the local it came from.
   void binRest(int minp, bool& num, int& h) {
     for (int t, p; (p = prec(t = cur.t)) && p >= minp && !(t == '-' && cur.nl); h = NOH) {
+      NilTest nt = takeNilTest();
       next();
       if (t == '?') {
         Cond no = truthyCond();
         thenBegin(no);
         auto facts = F->facts;
+        narrow(facts, nt, false);
         bool live = F->live;
+        narrow(F->facts, nt, true);
         bool yes = ternaryBranch();
         char yk = ek;
         if (!accept(':')) fail("@syntax write a ternary as 'condition ? yes : no'");
@@ -2683,6 +2703,7 @@ struct Compiler : Gen, Namespaces {
         int j = shortBegin(t == T_AND);
         auto f = F->facts;  // the right side may not run
         bool live = F->live;
+        narrow(F->facts, nt, t == T_AND);  // (x != nil && x.f, x == nil || x.f)
         expr(p + 1), shortEnd(j), num = false, F->facts = f, F->live = live, ek = 0;
       } else {
         num = rhs(opOf(t), comparison(p) ? 4 : p, num, h, ek);
@@ -2708,7 +2729,7 @@ struct Compiler : Gen, Namespaces {
   // An if/while condition. Its comparisons compile to compares and branches, and && and || between its terms to
   // more branches (true falls through), so no boolean is built: unless a ternary at its own level makes it a value
   // (`a || b ? c : d {`), when it's compiled as one and tested. elseFacts: what holds where it's false.
-  std::bitset<1024> elseFacts;
+  Facts elseFacts;
   Cond cond() {
     if (ternaryAhead()) {
       int lh;
@@ -2718,14 +2739,17 @@ struct Compiler : Gen, Namespaces {
     }
     Cond no;
     Jumps yes;
-    std::bitset<1024> whenTrue;  // what holds where it's true: at each branch to the body, and falling through
+    Facts whenTrue;  // what holds where it's true: at each branch to the body, and falling through
     for (bool firstGroup = true;; firstGroup = false) {  // terms joined by &&, in groups joined by ||
-      std::bitset<1024> whenFalse;  // what holds at this group's branches out
+      Facts whenFalse;  // what holds at this group's branches out
       for (bool first = true;; first = false) {
         if (!first) andBegin();
         Cond t = condTerm();
+        NilTest nt = takeNilTest();
+        Facts termFalse = F->facts;
+        narrow(F->facts, nt, true), narrow(termFalse, nt, false);
         first ? (void)(no = t) : andEnd(no, t);
-        whenFalse = first ? F->facts : whenFalse & F->facts;
+        whenFalse = first ? termFalse : whenFalse & termFalse;
         if (!accept(T_AND)) break;
       }
       if (!firstGroup) orEnd();
@@ -2734,6 +2758,45 @@ struct Compiler : Gen, Namespaces {
       orBegin(no, yes), F->facts = whenFalse;
     }
     return condDone(yes), no;
+  }
+  // ---- nil (docs/typing.md, step 3.5): a local declared T? may be nil until a check of it (facts' NILBIT) ----
+  // The test the operand just compiled made of a local, if one: x == nil, x != nil, or x alone as a condition. Taken
+  // (takeNilTest) by what follows it at once: && and ?: and || and an if's or while's branches narrow x by it.
+  struct NilTest { int h = NOH; bool whenTrue = false; const char* end = nullptr; } nilTest;  // whenTrue: x isn't nil where the test is true
+  NilTest takeNilTest() { NilTest t = std::exchange(nilTest, {}); return t.end == prevEnd ? t : NilTest{}; }
+  void narrow(Facts& f, const NilTest& t, bool truth) { if (t.h != NOH && t.whenTrue == truth && tracked(t.h)) f[t.h + NILBIT] = false; }
+  void nilCompare(int op, int lh, const Tok& rt) {  // after `x == <right>`: a nil test when the right side was nil alone
+    if (!tiering && lh != NOH && (op == O_EQ || op == O_NE) && rt.t == T_ID && rt.sym == K_nil && prev.p == rt.p) nilTest = {lh, op == O_NE, prevEnd};
+  }
+  // x0 holds local h, used as a T (its field or method, an index, arithmetic): an error if it may be nil
+  int inClauses = 0;  // a contract's clauses: their parts compile on their own (check), so no nil test narrows them
+  void nilUse(int h, const char* p, int line, const char* how) {
+    if (tiering || h == NOH || !mayBeNil(h) || gpuBody || inClauses) return;
+    std::string n = "it", t;
+    for (auto i = F->locals.rbegin(); i != F->locals.rend(); ++i)
+      if (i->home == h) { n = symName(i->sym), t = i->ty ? typeText(i->ty) : ""; break; }
+    setNil(h, false);  // (once: the next use reports nothing new)
+    diagnose(p, line, "@nil '%s' may be nil (it is %s) and %s: %s", n.c_str(), t.c_str(), how, nilFix(n).c_str());
+  }
+  void nilArg(ArgVal& a, const Tok& first) {  // a value going where a type is checked later (an argument, a result, a store)
+    if (int h = inClauses ? NOH : nilLocal(first); h != NOH)
+      for (auto i = F->locals.rbegin(); i != F->locals.rend(); ++i)
+        if (i->home == h) { a.nilSym = i->sym, a.nilType = i->ty ? typeText(i->ty) : ""; break; }
+  }
+  std::string nilText(const ArgVal& a) {  // "'x' may be nil (it is T?): <the fix>"
+    std::string n = symName(a.nilSym);
+    return "'" + n + "' may be nil (it is " + a.nilType + "): " + nilFix(n);
+  }
+  std::string nilFix(const std::string& n) {
+    return "check it first (if " + n + " != nil { ... }, or if " + n + " == nil { return }), give a default (" + n + " ?? d), or use " + n + "?.f";
+  }
+  bool nilValue(const Tok& first) {  // was the value from first to here nil alone, or a local that may be nil?
+    return !tiering && ((first.t == T_ID && first.sym == K_nil && prev.p == first.p) || nilLocal(first) != NOH);
+  }
+  int nilLocal(const Tok& first) {  // the local an expression from first to here was alone, if it may be nil
+    if (tiering || first.t != T_ID || prev.p != first.p) return NOH;
+    LV v = resolve(F, first.sym);
+    return v.k == LV_LOCAL && mayBeNil(v.a) ? v.a : NOH;
   }
   Cond condTerm() {  // a comparison, or a value tested for truth: what binds tighter than &&
     int lh;
@@ -2745,8 +2808,11 @@ struct Compiler : Gen, Namespaces {
       next();
       int op = opOf(t);
       wantWide = wideKind(lk) ? lk : 0;
+      Tok rt = cur;
       bool rnum = right(4, true, lh, op);
       wantWide = 0;
+      nilCompare(op, lh, rt);
+      if (op != O_EQ && op != O_NE) nilUse(lh, opTok.p, opTok.line, "an operator needs a value");
       int kop = typedOp(op, lk, rKind, res, opTok);  // (a comparison: [mix] only; a u64's in rt_binop)
       singleComparison();
       if (kop & O_W64) op = kop;
@@ -2759,6 +2825,7 @@ struct Compiler : Gen, Namespaces {
       lnum = false, lh = NOH;
     }
     binRest(prec(T_AND) + 1, lnum, lh);
+    if (lh != NOH && !tiering) nilTest = {lh, true, prevEnd};  // `if x {`: true only if x isn't nil
     return truthyCond();
   }
   bool oneArg() {  // at '(': does one argument follow?
@@ -2794,6 +2861,7 @@ struct Compiler : Gen, Namespaces {
     size_t nl = F->locals.size(), outer = F->scopeAt;
     int d = F->depth, r = F->nreg, fr = F->nfreg;
     F->scope++, F->scopeAt = nl, body();
+    for (size_t i = nl; i < F->locals.size(); i++) setNil(F->locals[i].home, false);  // (its home may be another's next)
     F->scope--, F->scopeAt = outer, F->locals.resize(nl), F->depth = d, F->nreg = r, F->nfreg = fr;
   }
   void block() {
@@ -2861,6 +2929,7 @@ struct Compiler : Gen, Namespaces {
             it->path = 0, it->made = false;
             effAssigned(s);
             it->ty = ty.code, it->site = site, it->num = isNum;
+            setNil(it->home, (ty.code & TY_OPT) && (!init || nilValue(v)));
             if (nav) {
               it->symbol = indexLocal(n, "var", written, it->symbol);
               if (it->symbol >= 0) nav->reassigned.insert(it->symbol);
@@ -2871,6 +2940,7 @@ struct Compiler : Gen, Namespaces {
           if (stl(0, h), num) prove(h);
           F->locals.push_back({s, h, isNum, ty.code, site});
           F->locals.back().path = addPath(path, -1), F->locals.back().made = made;
+          setNil(h, !tiering && (ty.code & TY_OPT) && (!init || nilValue(v)));
           if (nav) {
             int id = F->locals.back().symbol = indexLocal(n, "var", written);
             if (id >= 0 && init && v.p == nav->ctorStart && prevEnd == nav->ctorEnd) nav->constructors[id] = nav->ctorClass;
@@ -2894,11 +2964,12 @@ struct Compiler : Gen, Namespaces {
           if (F->parVar >= 0) failAt(prev.p, prev.line, "@parallel a parallel for's body can't return: every iteration runs (write each result to a buffer at [i])");
         {
           ArgVal rv{0, false, cur.p, cur.line};
+          Tok first = cur;
           bool bare = at('}') || at(T_EOF) || cur.nl, typed = F->retTy && !tiering && !gpuBody;
           if (!bare) meet(F->retTy);
           bool n = bare ? (imm(0, NIL), false) : expr(1, typed ? &rv.path : nullptr);
           unmeet();
-          if (typed && !bare) intPlace(F->retTy, rv.p, rv.line, typeSiteWhat(F->retSite));
+          if (typed && !bare) intPlace(F->retTy, rv.p, rv.line, typeSiteWhat(F->retSite)), nilArg(rv, first);
           if (typed) {
             if (bare) rv.path = typedValue(TY_NILLIT).path, rv.p = prev.p, rv.line = prev.line;
             rv.num = n, expects.push_back({F->retTy, 0, -1, rv, typeSiteWhat(F->retSite), file, srcStart});
@@ -3322,17 +3393,19 @@ struct Compiler : Gen, Namespaces {
       LV t = v;
       if (op >= 0) load(t);
       ArgVal a{0, false, cur.p, cur.line};
+      Tok first = cur;
       bool checked = op < 0 && ty.first && !tiering;
       if (checked) meet(ty.first);
       bool num = checked ? expr(1, &a.path) : value(t.num);
       unmeet();
-      if (checked) intPlace(ty.first, a.p, a.line, "'" + varName(v) + "'");
+      if (checked) intPlace(ty.first, a.p, a.line, "'" + varName(v) + "'"), nilArg(a, first);
       if (checked) a.num = num, expects.push_back({ty.first, 0, -1, a, typeSiteWhat(ty.second), file, srcStart});
       if (F->loop && numType(ty.first) && !num) slow(a.p, a.line, "slow-check", "'" + varName(v) + "' is checked each time round the loop: its value's type isn't known here", a.path);
       storeCheck(ty, num);
       if (v.k == LV_LOCAL) {
         stl(0, v.a);
         if (num) prove(v.a);
+        setNil(v.a, op < 0 && (ty.first & TY_OPT) && nilValue(first));
       } else if (v.k == LV_GLOBAL) gmem(0, v.a, true);
       else capStore(v.a);
     } else if (v.k == LV_FIELD) {
@@ -3449,6 +3522,8 @@ struct Compiler : Gen, Namespaces {
             if (f.lambdaName == s) nav->collision(f.lambdaSymbol, id);
           }
           if (at('=')) failAt(cur.p, cur.line, defaultArgument);
+          if (Ty& t = ptys.back().second; t.code && t.code != TY_ANY && (t.code & TY_OPT) && !tiering && tracked(h))
+            f.facts[h + NILBIT] = true;  // (T?: nil until it is checked)
           if (Ty& t = ptys.back().second; t.code && t.code != TY_ANY)  // stores to it are checked too
             f.locals.back().ty = t.code, f.locals.back().num = numType(t.code), f.locals.back().site = typeSite("argument '" + symName(s) + "' of " + display(nm), t.text);
         } while (accept(','));
@@ -3599,9 +3674,9 @@ struct Compiler : Gen, Namespaces {
   template <class B> void clauses(const std::vector<Fun::Local>& names, int line, B body) {
     auto saved = std::move(F->locals);
     size_t sa = F->scopeAt;
-    F->locals = names, F->scopeAt = 0, pinLine = line;
+    F->locals = names, F->scopeAt = 0, pinLine = line, inClauses++;
     body();
-    F->locals = std::move(saved), F->scopeAt = sa, pinLine = 0;
+    F->locals = std::move(saved), F->scopeAt = sa, pinLine = 0, inClauses--;
   }
   // One condition, compiled to inline checks: each `&&` part on its own, so a failure names the part and its values
   // (one check, if the condition has a `||` or ternary outside brackets). A false part calls contract@fail, which raises.
@@ -5352,6 +5427,9 @@ struct Compiler : Gen, Namespaces {
                        who, typeText(d), staticText(v));
         else if (std::string m = kindClash(s.types[i], c.args[i].kind, c.args[i].isLit ? &c.args[i].lit : nullptr, c.args[i].litText); !m.empty())
           diagnoseHere(At{c.args[i].p, c.args[i].line, c.file, c.src}, "@mix argument '%s' of %s is %s", symName(s.params[i]), who, m);
+        else if (c.args[i].nilSym >= 0 && s.types[i] && contradicts(s.types[i], TY_NILLIT, related))
+          diagnoseHere(At{c.args[i].p, c.args[i].line, c.file, c.src}, "@nil %s", "argument '" + symName(s.params[i]) + "' of " + who + " is " +
+                       typeText(s.types[i]) + ", and " + nilText(c.args[i]));
       }
     }
     for (auto& e : expects) {
@@ -5369,6 +5447,8 @@ struct Compiler : Gen, Namespaces {
       }
       if (uint64_t v = valueType(e.value); contradicts(d, v, related))
         diagnoseHere(At{e.value.p, e.value.line, e.file, e.src}, "@type %s must be %s, got %s", what, typeText(d), staticText(v));
+      else if (e.value.nilSym >= 0 && d && contradicts(d, TY_NILLIT, related))
+        diagnoseHere(At{e.value.p, e.value.line, e.file, e.src}, "@nil %s", what + " is " + typeText(d) + ", and " + nilText(e.value));
     }
     // Fields: in a class that declares its fields (or inherits declared ones), self.name must be one of them.
     for (auto& u : fieldUses) {

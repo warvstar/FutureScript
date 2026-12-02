@@ -354,6 +354,20 @@ Step 3, under way:
   `Sig` tier 1 published, so both compile a literal the same. Not yet: a method's literal arguments (its receiver's
   class is known to tier 1's paths only) and an inherited `init`'s keep the old rule (a number, converted at the
   boundary).
+- Step 3.5, slice 2 (nil). The facts that prove locals numbers (`Fun::facts`, now 2048 bits) also hold, at
+  `home + NILBIT`, the locals declared `T?` that may be nil here: set at a parameter's entry, by `var x: T?` with no
+  value or a nil one, and by storing nil or another such local; cleared by any other store and by a check. A check is
+  a nil test the compiler sees (`NilTest`: `x == nil`, `x != nil`, `x` alone as a condition), narrowing the branches
+  of `if`/`while` (through `cond`'s true and false facts), `&&`, `||` and `?:`; `if x == nil { return }` leaves the
+  else facts after it, as joins already did. Joins keep what holds on every path, so a bit survives only where every
+  path may be nil: when the compiler can't tell (a try, an atomic block, a loop that assigns it, a closure's capture)
+  the bit goes and nothing is reported. A loop keeps the bits of locals it never assigns. A use as a T is `[nil]`
+  (`nilUse`: a field or method, an index, an ordering or arithmetic operator, `+` only on a declared number); one that
+  goes where a T is declared (an argument of a known fn, a result, a typed store) is checked with the call checks at
+  the end (`nilArg`, `contradicts(d, nil)`). Contract clauses compile their parts on their own and aren't checked.
+  Only locals and parameters: fields and call results declared `T?` aren't tracked (a field can change between the
+  check and the use). In this repo: one place in std/image relied on a mode implying a table was there; it checks
+  now.
 ## Migration
 
 | Change | What it breaks here | Tool |

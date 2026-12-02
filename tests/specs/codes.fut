@@ -55,6 +55,27 @@ test "compile errors" {
   expect err("fn f(k: i64) \{ return k }\nf(9223372036854775808)").has("and 9223372036854775808 isn't one")
   // ... and what may pass compiles: a num (whole when it runs), an untyped value, a literal that fits
   expect err("fn f(k: u32) \{ return k }\nvar n: num = 3\nvar u = 1.5\nprint(f(n), f(3), f(n / 3 * 3))\ntry \{ f(u) } catch e \{ }") == ""
+  // nil: a local declared T? used as a T before a check of it [nil]; a check, a default or ?. narrows it
+  expect err("class N \{ var v = 1 }\nfn f(x: N?) \{ return x.v }").has("'x' may be nil (it is N?) and a field is read: check it first (if x != nil \{ ... }")
+  expect err("fn f(x: num?) \{ return x * 2 }").has("'x' may be nil (it is num?) and an operator needs a value")
+  expect err("fn f(x: list?) \{ return x[0] }").has(" [nil]\n")
+  expect err("fn g(n: num) \{ }\nfn f(x: num?) \{ g(x) }").has("argument 'n' of g() is num, and 'x' may be nil (it is num?)")
+  expect err("class N \{ }\nfn f(x: N?): N \{ return x }").has("the result of f() is N, and 'x' may be nil")
+  expect err("fn f(x: num?) \{ var y: num? = x\n y = nil\n return y + 1 }").has(" [nil]\n")
+  var narrowed = "class N \{ var v = 1 }\nfn g(n: N) \{ return n.v }\n" +
+    "fn a(x: N?) \{ if x != nil \{ return x.v } return 0 }\n" +
+    "fn b(x: N?) \{ if x == nil \{ return 0 }\n return g(x) }\n" +
+    "fn c(x: N?) \{ return x != nil && x.v > 0 }\n" +
+    "fn d(x: N?) \{ return x == nil ? 0 : x.v }\n" +
+    "fn e(x: N?) \{ return x == nil || x.v > 0 }\n" +
+    "fn h(x: num?) \{ return (x ?? 0) + 1 }\n" +
+    "fn i(x: N?) \{ return x?.v }\n" +
+    "fn j(x: N?, xs: list) \{ if x == nil \{ return 0 }\n var t = 0\n for k in xs \{ t += x.v }\n return t }\n" +
+    "fn k(x: N?) \{ var y: N? = x\n y = N()\n return y.v }\n" +
+    "fn l(x: N?) \{ if x \{ return x.v } return 0 }\n" +
+    "fn m(x: num?)\n  requires x == nil || x >= 0\n\{ return 1 }\n" +
+    "fn n(x) \{ return x.v }\nfn o(s: str?) \{ return s + \"!\" }"
+  expect err(narrowed) == ""
   // a literal argument takes its parameter's type: exact past 2^53, in a list or shape too (a fn declared after the call)
   expect run({source: "print(g(18446744073709551615, [18446744073709551614], \{k: 9007199254740993}))\nfn g(a: u64, xs: list<u64>, p: \{k: u64}) \{ return [a, xs[0], p.k] }"}).out == "[18446744073709551615, 18446744073709551614, 9007199254740993]\n"
 }
