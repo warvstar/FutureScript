@@ -52,6 +52,7 @@ using I = uint32_t;
 bool memoryOp(uint8_t op) { return op >= 0x28 && op <= 0x3e; }
 constexpr uint8_t WORD_BINOP = 0x1d;  // internal opcode, installed during preparation
 constexpr uint8_t WORD_TRUNC_SAT = 0x1c;
+constexpr uint8_t NUMBER_OP = 0x16;
 enum WordOperand : uint8_t {
   WordLiteral, WordUnsignedLocal, WordSignedLocal, WordShiftLocal,
   WordOperandMask = 3, WordSignedLeft = 4, WordSignedResult = 8
@@ -59,6 +60,13 @@ enum WordOperand : uint8_t {
 void setsp(void* p) { asm volatile("local.get %0\n\tglobal.set __stack_pointer" : : "r"(p)); }
 void* getsp() { void* p; asm volatile("global.get __stack_pointer\n\tlocal.set %0" : "=r"(p)); return p; }
 
+constexpr u32 operandStack = UINT32_MAX;
+struct NumberOp {
+  L right;
+  u32 left, destination;
+  uint8_t op;
+  bool literal;
+};
 struct IFn {
   std::vector<uint8_t> code;            // locals declaration, then the instructions
   std::shared_ptr<std::vector<IFn*>> mod;  // the batch's bodies, by function index (`call` runs the body itself)
@@ -66,6 +74,7 @@ struct IFn {
   size_t ncontrols = 0, noperands = 0;
   std::vector<u32> side;                // by pc: block exit, original call offset, or compact word's right operand
   std::vector<u32> elseAt;              // by pc of if: the pc after its else (0: none)
+  std::vector<NumberOp> numberOps;      // predecoded operands of NUMBER_OP
   u32 slot = 0;                         // its table slot (line tables, fut_where)
   bool ready = false;
 };
@@ -174,6 +183,49 @@ bool compactWord(IFn& f, uint8_t left, u32& pc, u32& out) {
   return true;
 }
 
+bool binaryNumber(uint8_t op) {
+  return (op >= F64_ADD && op <= F64_ADD + 3) || (op >= F64_EQ && op <= F64_GE);
+}
+
+// Read operands directly from locals and write the result directly to its
+// local when possible. The fused operation still rounds at the same point.
+bool compactNumber(IFn& f, uint8_t op, u32 first, u32& pc, u32& out, int& delta) {
+  uint8_t* c = f.code.data();
+  u32 next = pc;
+  auto skipReinterpret = [&] {
+    while (next < f.code.size() && (c[next] == I64_REINTERPRET || c[next] == F64_REINTERPRET)) ++next;
+  };
+  skipReinterpret();
+  if (next >= f.code.size()) return false;
+  NumberOp ins{0, operandStack, operandStack, 0, false};
+  uint8_t math = c[next++];
+  if (math == F64_FLOOR && op == LOCAL_GET) {
+    ins.left = uleb(c, first);
+  } else if (binaryNumber(math)) {
+    if (op == LOCAL_GET) ins.right = uleb(c, first);
+    else ins.literal = true, memcpy(&ins.right, c + first, sizeof(L));
+  } else {
+    if (op != LOCAL_GET || (math != LOCAL_GET && math != F64_CONST)) return false;
+    ins.left = uleb(c, first);
+    if (math == LOCAL_GET) ins.right = uleb(c, next);
+    else ins.literal = true, memcpy(&ins.right, c + next, sizeof(L)), next += sizeof(L);
+    skipReinterpret();
+    if (next >= f.code.size() || !binaryNumber(math = c[next++])) return false;
+  }
+  ins.op = math;
+  skipReinterpret();
+  if (next < f.code.size() && c[next] == LOCAL_SET) {
+    ++next;
+    ins.destination = uleb(c, next);
+  }
+  delta = (ins.destination == operandStack) - (ins.left == operandStack);
+  f.side[out] = (u32)f.numberOps.size();
+  f.numberOps.push_back(ins);
+  c[out++] = NUMBER_OP;
+  pc = next;
+  return true;
+}
+
 void prepare(IFn& f) {  // the locals' count and the compact instructions, with their control targets
   uint8_t* c = f.code.data();
   u32 pc = 0;
@@ -203,6 +255,13 @@ void prepare(IFn& f) {  // the locals' count and the compact instructions, with 
       if (uleb(c, after) == 0) { pc = after; continue; }
     }
     if ((op == I32_TRUNC_F64_S || op == I32_TRUNC_F64_U) && compactWord(f, op, pc, out)) continue;
+    int base = open.empty() ? 0 : open.back().height;
+    int delta = 0;
+    if ((op == LOCAL_GET || op == F64_CONST) && compactNumber(f, op, at + 1, pc, out, delta)) {
+      height = std::max(base, height + delta);
+      f.noperands = std::max(f.noperands, size_t(height));
+      continue;
+    }
     u32 offset = out;
     u32 first = at + 1, last = pc;
     // Memory operations need their offsets. The interpreter already
@@ -220,7 +279,6 @@ void prepare(IFn& f) {  // the locals' count and the compact instructions, with 
     if (op == CALL || op == CALL_INDIRECT || op == RETURN_CALL_INDIRECT || op == THROW) f.side[offset] = at;
     // After an unconditional transfer the remaining instructions in the
     // block are unreachable and may have a polymorphic operand stack.
-    int base = open.empty() ? 0 : open.back().height;
     height = std::max(base, height + stackDelta(c, offset + 1, op));
     if (op == BLOCK || op == LOOP || op == IF || op == TRY_TABLE) {
       open.push_back({offset, height, arityOf(c[offset + 1])});
@@ -298,6 +356,22 @@ inline I wordBinop(uint8_t op, I a, I b) {
     case 0x75: return (I)((int32_t)a >> (b & 31));
     case I32_SHR_U: return a >> (b & 31);
     default: bad("compact word op", op);
+  }
+}
+inline L numberOp(uint8_t op, double a, double b) {
+  switch (op) {
+    case F64_ADD: return df(a + b);
+    case F64_ADD + 1: return df(a - b);
+    case F64_ADD + 2: return df(a * b);
+    case F64_ADD + 3: return df(a / b);
+    case F64_EQ: return a == b;
+    case F64_NE: return a != b;
+    case F64_LT: return a < b;
+    case F64_GT: return a > b;
+    case F64_LE: return a <= b;
+    case F64_GE: return a >= b;
+    case F64_FLOOR: return df(std::floor(a));
+    default: bad("compact number op", op);
   }
 }
 
@@ -419,6 +493,15 @@ int run(Frame& fr, u32 pc, int base) {
       }
       case 0x1a: s--; break;  // drop
       case SELECT: { I k = (I)POP(); L b = POP(), a = POP(); PUSH(k ? a : b); break; }
+      case NUMBER_OP: {
+        const NumberOp& n = f.numberOps[f.side[pc - 1]];
+        L a = n.left == operandStack ? POP() : loc[n.left];
+        L b = n.literal ? n.right : loc[n.right];
+        L value = numberOp(n.op, fd(a), fd(b));
+        if (n.destination == operandStack) PUSH(value);
+        else loc[n.destination] = value;
+        break;
+      }
       case WORD_BINOP: {
         I b = f.side[pc - 1];
         uint8_t mode = c[pc++], math = c[pc++];
