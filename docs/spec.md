@@ -138,6 +138,7 @@ screensize() -> [w, h]   what a window could fill: a page's viewport (CSS pixels
 f64s(n | list | buf)  f32s  u32s  i32s  u8s   packed numbers (64/32-bit float, 32-bit whole, byte), fixed length, outside the heap,
                          also types: b[i] (each store checked; f32 rounds), for x in b, len, slice(a, b), bytes(), fill(x), toList().
                          b.allEqual(): true if empty or every element compares equal to its first element.
+                         b.fill(x, start?, end?): fill [start, end), clamped as in slice(). The default is the entire buffer.
                          b.fillPattern(buffer): repeat a buffer of the same type through b, preserving its element bits.
                          An overlapping pattern uses its original contents. The last repetition can be partial.
                          u8s(s): a str's bytes; b.text(): a str of b's bytes, as they are (no UTF-8 decoding)

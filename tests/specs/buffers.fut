@@ -158,6 +158,19 @@ test "f64s hold any number, and fill, toList, bytes" {
   expect err(fn() { i32s(2).fill(0.5) }).has("whole numbers")
 }
 
+test "fill repeats a value in a clamped half-open range" {
+  var words = u32s([1, 2, 3, 4, 5])
+  words.fill(0xffffffff, 1, 3)
+  expect words.toList() == [1, 0xffffffff, 0xffffffff, 4, 5]
+  words.fill(9, 4)
+  words.fill(7, -3, 1)
+  words.fill(99, 8, 22)
+  expect words.toList() == [7, 0xffffffff, 0xffffffff, 4, 9]
+  expect errorOf(fn() { words.fill(0, 0.5, 4) }).has("whole number")
+  expect errorOf(fn() { atomic { words.fill(0, 2, 4); throw "rolled back" } }).has("rolled back")
+  expect words[2] == 0xffffffff
+}
+
 test "fillPattern repeats the original bits even when the pattern overlaps" {
   var words = u32s([0x80000000, 0x7fa12345, 3, 4, 5, 6])
   var pattern = words.as(f32s, 0, 2)

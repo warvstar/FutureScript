@@ -163,14 +163,21 @@ void repeatBytes(uint8_t* bytes, size_t filled, size_t length) {
     filled += count;
   }
 }
-V b_fill(V b, V v) {  // b.fill(x) -> b: every element x
+V b_fill(V b, V v, V at, V end) {  // b.fill(x, start?, end?) -> b
   Buf* h = live(b);
+  size_t first = at == NIL ? 0 : clamp(at, h->n, "fill()");
+  size_t last = end == NIL ? h->n : clamp(end, h->n, "fill()");
   touch(h);
-  if (!h->n) return b;
-  put(h->et, h->p, 0, v);
+  if (first >= last) return b;
+  size_t count = last - first;
   size_t element = bufElem(h->et);
-  if (element == 1) memset(h->p + 1, h->p[0], h->n - 1);
-  else repeatBytes(h->p, element, h->n * element);
+  uint8_t* bytes = h->p + first * element;
+  put(h->et, bytes, 0, v);
+  if (element == 1) memset(bytes + 1, bytes[0], count - 1);
+  else if (element == 4 && count <= 64) {
+    const uint32_t word = readElement<uint32_t>(bytes, 0);
+    for (size_t i = 1; i < count; ++i) writeElement(bytes, i, word);
+  } else repeatBytes(bytes, element, count * element);
   return b;
 }
 V b_fillPattern(V b, V pattern) {
@@ -401,7 +408,7 @@ V bufLend(BufRef ref) {
 }
 void bufInit() {
   native<n_buf<'d'>>("f64s"), native<n_buf<'f'>>("f32s"), native<n_buf<'u'>>("u32s"), native<n_buf<'i'>>("i32s"), native<n_buf<'b'>>("u8s");
-  method<b_fill>(K::Buf, intern("fill")), method<b_fillPattern>(K::Buf, intern("fillPattern")),
+  method<b_fill>(K::Buf, intern("fill"), 2), method<b_fillPattern>(K::Buf, intern("fillPattern")),
       method<b_allEqual>(K::Buf, intern("allEqual")),
       method<b_toList>(K::Buf, intern("toList")), method<b_slice>(K::Buf, intern("slice")),
       method<b_bytes>(K::Buf, intern("bytes")), method<b_text>(K::Buf, intern("text"));
