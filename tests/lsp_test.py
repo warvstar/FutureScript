@@ -229,7 +229,7 @@ fn later() {
 
     # A gpu fn's performance warnings (severity 2) where they are, not on the files that import them; its uniformity errors.
     gpu = folder / "gpu.fut"
-    gather = ('type Io = {out: storage<list<f32>>}\ngpu var T = [' + ", ".join(f"{i}.5" for i in range(32)) +
+    gather = ('type Io = {out: storage<list<f32>>}\ngpu var T = [' + ", ".join(f"{i}.5" for i in range(33)) +
               ']\ngpu compute(64) fn f(c: ComputeIn, io: Io) {\n  io.out[c.x] = T[c.x % 32]\n}\n')
     gpu.write_text(gather)
     client.open(gpu.as_uri(), gather)
@@ -238,12 +238,16 @@ fn later() {
     warning = notes["gpu-gather"]
     assert warning["code"] == "gpu-gather" and warning["severity"] == 2 and "explanation" in warning["data"], warning
     assert warning["range"]["start"] == {"line": 3, "character": 16}, warning
-    assert notes["gpu-cpu"]["severity"] == 3 and "evaluator" in notes["gpu-cpu"]["message"], notes
+    cpu = notes["gpu-cpu"]
+    assert cpu["severity"] == 3 and "evaluator because a constant table has more than 32 elements" in cpu["message"], cpu
     user = (folder / "gpu-user.fut").as_uri()
     client.open(user, 'import "./gpu.fut"\n')
     assert client.diagnostics(user, 1) == []
-    client.change(gpu.as_uri(), 2, gather.replace("io.out[c.x] = T[c.x % 32]", "if c.x > 3 { workgroupBarrier() }"))
-    [error] = client.diagnostics(gpu.as_uri(), 2)
+    client.change(gpu.as_uri(), 2, gather.replace(", 32.5]", "]"))
+    [gather_note] = client.diagnostics(gpu.as_uri(), 2)
+    assert gather_note["code"] == "gpu-gather", gather_note
+    client.change(gpu.as_uri(), 3, gather.replace("io.out[c.x] = T[c.x % 32]", "if c.x > 3 { workgroupBarrier() }"))
+    [error] = client.diagnostics(gpu.as_uri(), 3)
     assert error["code"] == "gpu-uniformity" and error["severity"] == 1 and error["range"]["start"] == {"line": 3, "character": 15}, error
 
     # Malformed or very deeply nested source must leave the protocol process alive.

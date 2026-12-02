@@ -4910,11 +4910,14 @@ struct Compiler : Gen, Namespaces {
       attempt([&] {
         gpuInfos.emplace_back(d.q, wgslOf(gpuFiles[d.file], d.i, module, fail));
         const GpuInfo& info = gpuInfos.back().second;
-        if (editorCheck && (!inStd(d.file) || d.file == files[0]) && !gpuHasCpuLowering(info)) {
+        const char* fallback = nullptr;
+        if (editorCheck && (!inStd(d.file) || d.file == files[0]) && !gpuHasCpuLowering(info, &fallback)) {
           const GpuFile& g = gpuFiles[d.file];
           const GpuFnSrc& fn = g.fns[d.i];
           file = g.path, srcStart = g.src;
-          warn(fn.p, fn.line, "gpu-cpu", "CPU execution of " + info.name + "() uses the GPU evaluator", 3);
+          std::string reason = "CPU execution of " + info.name + "() uses the GPU evaluator";
+          if (fallback) reason += std::string(" because ") + fallback;
+          warn(fn.p, fn.line, "gpu-cpu", reason, 3);
         }
         for (auto& n : info.notes) {  // its warnings and notes: in a file of std, at your call into it
           // (std's own loops and tables that vary are its design, which a call can't change: not said at the call)

@@ -17,14 +17,18 @@ namespace opt {
 #undef FUT_OPT_TU
 }
 
-bool gpuHasCpuLowering(const GpuInfo& info) {
+bool gpuHasCpuLowering(const GpuInfo& info, const char** reason) {
   if (!info.unit) return false;
   gpu::CpuLowering direct{*info.unit};
   if (direct.build()) return true;
+  *reason = direct.fallback;
+  if (info.unit->fns.back().stage != GPU_COMPUTE) return false;
   gpu::CpuLowering dispatch{*info.unit};
   if (dispatch.buildDispatch()) return true;
   gpu::CpuLowering serial{*info.unit};
-  return serial.buildDispatch(true);
+  if (serial.buildDispatch(true)) return true;
+  if (serial.fallback) *reason = serial.fallback;
+  return false;
 }
 
 void compileGpuCpu(GpuInfo& info) {

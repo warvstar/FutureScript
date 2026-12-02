@@ -10,6 +10,7 @@ struct CpuLowering {
   int variable = 1000;
   int remaining = 1600;
   bool supported = true;
+  const char* fallback = nullptr;
   using Value = std::vector<int>;
   struct CallFrame {
     const Fn* fn;
@@ -38,8 +39,12 @@ struct CpuLowering {
   bool live() const {
     return ir.blocks[ir.cur].live && !ir.blocks[ir.cur].ended;
   }
-  int unsupported() { supported = false; return 0; }
-  Value unsupportedValue() { unsupported(); return {0}; }
+  int unsupported(const char* reason = nullptr) {
+    if (!fallback) fallback = reason;
+    supported = false;
+    return 0;
+  }
+  Value unsupportedValue(const char* reason = nullptr) { unsupported(reason); return {0}; }
   int width(int type) {
     if (isArray(type)) {
       const Array& a = unit.arrays[type - ARRAY];
@@ -444,7 +449,8 @@ struct CpuLowering {
     if (n->op != GVAR) return unsupportedValue();
     const Table& table = unit.tables[n->a];
     int count = (int)table.vals.size();
-    if (!count || count > 32 || subscripts.size() != table.dims.size() || (remaining -= count) < 0) return unsupportedValue();
+    if (count > 32) return unsupportedValue("a constant table has more than 32 elements");
+    if (!count || subscripts.size() != table.dims.size() || (remaining -= count) < 0) return unsupportedValue();
     int flat = integer(0);
     for (size_t i = 0; i < subscripts.size(); ++i) {
       int dim = (int)table.dims[i];
@@ -500,7 +506,8 @@ struct CpuLowering {
   }
 
   Value expression(int index) {
-    if (!supported || --remaining < 0) return unsupportedValue();
+    if (!supported) return {0};
+    if (--remaining < 0) return unsupportedValue("its inlined body exceeds the CPU compiler's size limit");
     const Node& n = unit.nodes[index];
     Value out = evaluate(index);
     if (supported && isHalf(n.ty) && n.op == METHOD)
@@ -648,7 +655,7 @@ struct CpuLowering {
           return out;
         }
         if (n.a == B_BITS || n.a == B_FROM_BITS) {
-          if (invocation >= 0) return unsupportedValue();
+          if (invocation >= 0) return unsupportedValue("dispatch uses a bitcast that can expose an f32 NaN payload");
           int v = one(0);
           // The evaluator retains the original f32 NaN bits, including signaling payloads.
           int valid = n.a == B_BITS ? compare(O_EQ, v, v, F32)
