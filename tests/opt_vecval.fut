@@ -52,7 +52,7 @@ print([drift(20), ops(50), setAt(30), turn(20), escape(5000), changes(10), nan(3
 var g = vec2f(1, 2)
 for i in 0..100000 { g = g * 1.00001 + vec2f(0.5) g.y = g.x }
 print(g)  // expect: vec2f(85915.82, 85915.82)
-// -v and a vector's methods (length, dot, distance, normalize, cross) on components, in doubles as the runtime
+// -v and a vector's methods (length, dot, distance, normalize, cross) on components, rounded to f32 as in GPU functions
 fn meth(n) {
   var a = vec3f(1, 2, 3)
   var b = vec3f(-0.5, 0.25, 2)
@@ -67,8 +67,8 @@ fn meth(n) {
 fn two(n) { var v = vec2f(3, 4) var s = 0 for i in 0..n { s += v.length() + v.normalize().x  v = -v * 1.001 } return [v, s] }
 fn zero() { var v = vec3f(0) return [v.normalize(), (-v).x, vec3f(0, -0, 0).length()] }
 for r in 0..3000 { meth(10) two(10) zero() }
-print(meth(100000))  // expect: [vec3f(2.0561743, 2.1758766, 0.19418496), vec3f(-0.5, 0.25, 2), -63811.00743590586]
-print([meth(30), two(30), zero()])  // expect: [[vec3f(0.80884135, 1.6079404, 2.400063), vec3f(-0.5, 0.25, 2), -10.644609892789013], [vec2f(3.0913172, 4.121756), 152.19543758630752], [vec3f((0/0), (0/0), (0/0)), 0, 0]]
+print(meth(100000))  // expect: [vec3f(2.0561516, 2.1758986, 0.19418174), vec3f(-0.5, 0.25, 2), -63811.00225767493]
+print([meth(30), two(30), zero()])  // expect: [[vec3f(0.80884176, 1.607941, 2.4000626), vec3f(-0.5, 0.25, 2), -10.644615054130554], [vec2f(3.0913172, 4.121756), 152.19543862342834], [vec3f((0/0), (0/0), (0/0)), 0, 0]]
 // Vectors in typed fields (read as a vector of that size, stored behind a check of the header) and through typed
 // parameters and results (an inlined call's boxes and their type checks go)
 class Body {
@@ -124,7 +124,7 @@ fn bodiesE(n) {
   return s
 }
 for r in 0..3000 { bodiesE(1) either(Pt(r, 1)) either(vec2f(r, 1)) flat(Flat()) caught(fn() { badZ(Flat()) }) caught(fn() { badDot(Body(vec3f(1)), r) }) }
-print([bodiesE(1000), either(Pt(2, 3)), either(vec3f(3, 4, 0)), flat(Flat())])  // expect: [46828.023631261894, [2, 5], [3, 5], [5, vec2f(4, 3), 25]]
+print([bodiesE(1000), either(Pt(2, 3)), either(vec3f(3, 4, 0)), flat(Flat())])  // expect: [46828.02374660969, [2, 5], [3, 5], [5, vec2f(4, 3), 25]]
 print([caught(fn() { badZ(Flat()) }), caught(fn() { badDot(Body(vec3f(1)), 2) }), caught(fn() { badDot(Body(vec3f(1)), vec2f(1)) })])  // expect: [".z of a vec2f: it has no z", "dot() expects a vector, got number", "dot() on vectors of different sizes: vec3f and vec2f"]
 
 // Comparison and component operations on vectors reached through typed lists and untyped fields.
@@ -150,7 +150,7 @@ for r in 0..3000 {
   sameVec(vectors[0], vectors[r % 2])
   freshEq(r)
 }
-print([looseLength(loose), listVec(vectors, 1), sameVec(vectors[0], vectors[0]), sameVec(vectors[0], vectors[1])])  // expect: [1.7320508075688772, [vec2f(5, 4), 32], [true, false], [false, true]]
+print([looseLength(loose), listVec(vectors, 1), sameVec(vectors[0], vectors[0]), sameVec(vectors[0], vectors[1])])  // expect: [1.7320507764816284, [vec2f(5, 4), 32], [true, false], [false, true]]
 loose.pos = 2
 print([looseAdd(loose), freshEq(0), freshEq(0 / 0)])  // expect: [3, [true, false, true], [false, true, true]]
 var nanVec = vec3f(0 / 0, 0, 0)
@@ -167,3 +167,14 @@ fn takeHalf(v: vec2h): vec2h { v.yx = v.xy + 0.0001 return v }
 fn widenHalf(v: vec2f): vec2f { return v * 2 }
 for r in 0..3000 { takeHalf(vec2f(1.0009765625, 3)) widenHalf(vec2h(r, 4)) }
 print([takeHalf(vec2f(1.0009765625, 3)), widenHalf(vec2h(1, 4))])  // expect: [vec2h(3, 1.0009766), vec2f(2, 8)]
+
+fn acrossCall(a: vec4f, b: vec4f, f: fn): vec4f {
+  var sum = a + b
+  f()
+  return sum * (a - b)
+}
+fn noop() {}
+var a = vec4f(10, 20, 30, 40)
+var b = vec4f(1, 2, 3, 4)
+for r in 0..3000 { acrossCall(a, b, noop) }
+print(acrossCall(a, b, noop))  // expect: vec4f(99, 396, 891, 1584)

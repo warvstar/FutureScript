@@ -16,7 +16,6 @@
 #pragma once
 #include "opt_passes.h"
 #include "wasm.h"
-extern bool interpMode;
 
 namespace lower {
 using namespace wa;
@@ -29,7 +28,7 @@ struct LowerWasm : Passes {
     vectorSums = !interpMode;
     straightVectors = true;
   }
-  enum : uint8_t { RETURN_ = 0x0f, DROP = 0x1a, BR_TABLE = 0x0e, F64_SQRT = 0x9f, THROW = 0x08, I32_MUL = 0x6c };
+  enum : uint8_t { RETURN_ = 0x0f, DROP = 0x1a, BR_TABLE = 0x0e, F64_SQRT = 0x9f, THROW = 0x08, I32_MUL = 0x6c, V128 = 0x7b };
   enum { NOHINT = -1, UNLIKELY = 0, LIKELY = 1 };
 
   // ---- emission ----
@@ -76,6 +75,7 @@ struct LowerWasm : Passes {
   uint8_t wty(int v) {
     ir::Op o = f.ins[v].op;
     if (o == ir::SLOTS || o == ir::LISTBASE || o == ir::BUFBASE || o == ir::VECBASE) return I32;
+    if (ty[v] == ir::V128) return V128;
     return ty[v] == ir::NUM ? (f.ins[v].ty == ir::F32 ? F32 : F64) : I64;  // (F32: Passes::f32Kinds' singles)
   }
   u32 sumL = 0;  // an f64 (C_ORDERED)
@@ -95,7 +95,7 @@ struct LowerWasm : Passes {
     get((u32)loc[v]);
     uint8_t have = wty(v);
     if (have == want) return;
-    if (have == F32 || want == F32) no("a single read as another type");  // (f32Kinds widens each such use: FWIDEN)
+    if (have == F32 || want == F32 || have == V128 || want == V128) no("a floating-point value read as another type");
     if (have == F64 && want == I64) op(I64_REINTERPRET);
     else if (have == I64 && want == F64) op(F64_REINTERPRET);
     else if (have == I64 && want == I32) op(I32_WRAP);
@@ -717,6 +717,29 @@ struct LowerWasm : Passes {
         return;
       }
       case ir::FIELD: field(i), get(R0); return def(v);
+      case ir::FPACK:
+        if (!live) return;
+        if (i.a >= 0) {
+          if (i.sub == 3) push(i.a, I32);  // base is also the first operand of load32_lane
+          push(i.a, I32), op(0xfd), u(i.sub == 4 ? 0 : 93), u(2), u(0);
+          if (i.sub == 3) op(0xfd), u(86), u(2), u(8), b(2);
+          return def(v);
+        }
+        op(0xfd), u(12);  // v128.const
+        for (int j = 0; j < 16; ++j) b(0);
+        for (size_t j = 0; j < i.args.size(); ++j) {
+          push(i.args[j], F64), op(F32_DEMOTE_F64);
+          op(0xfd), u(32), b((uint8_t)j);  // f32x4.replace_lane
+        }
+        return def(v);
+      case ir::FPACKOP:
+        if (!live) return;
+        push(i.a, V128), push(i.b, V128), op(0xfd), u(228 + i.sub);
+        return def(v);
+      case ir::FLANE:
+        if (!live) return;
+        push(i.a, V128), op(0xfd), u(31), b(i.sub), op(F64_PROMOTE_F32);
+        return def(v);
       case ir::VLOOP: return vectorLoop(i, v);
       case ir::INDEX: index(i), get(R0); return def(v);
       case ir::LISTPUSH:
@@ -1106,7 +1129,6 @@ struct LowerWasm : Passes {
   void vectorLoop(const Ins& i, int v) {
     const ir::VLoop& loop = f.vloops[i.k];
     using VN = ir::VNode;
-    enum : uint8_t { V128 = 0x7b };
     enum { LOAD = 0, STORE = 11, STORE64_LANE = 91, LOAD64_ZERO = 93, DEMOTE = 94, PROMOTE = 95, SELECT_LANES = 82 };
     int lanes = loop.single ? 4 : 2;
     int splat = loop.single ? 19 : 20, eq = loop.single ? 65 : 71;

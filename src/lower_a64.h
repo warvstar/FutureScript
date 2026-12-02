@@ -115,6 +115,25 @@ struct Lower : Alloc {
       if (copied(v)) ty[v] != ir::NUM ? (void)E(fmovxd(copyReg[v], d)) : d != (u32)copyReg[v] ? (void)E(fmovdd(copyReg[v], d)) : (void)0;
     }
   }
+  void packedMem(bool load, u32 q, u32 off) {
+    u32 base = SP;
+    if (off >= 65536) {
+      E(addi(9, SP, off & 4095)), E(addhi(9, 9, off >> 12));
+      base = 9, off = 0;
+    }
+    E((load ? 0x3dc00000u : 0x3d800000u) | (off >> 4) << 10 | base << 5 | q);
+  }
+  u32 getPacked(int v, u32 tmp) {
+    Loc l = loc[v];
+    if (l.k == Loc::D) return l.n;
+    packedMem(true, tmp, slotOff(l.n));
+    return tmp;
+  }
+  void putPacked(int v, u32 q) {
+    Loc l = loc[v];
+    if (l.k == Loc::MEM) packedMem(false, q, slotOff(l.n));
+    else if ((u32)l.n != q) E(0x4ea01c00u | q << 16 | q << 5 | (u32)l.n);  // mov vD.16b, vQ.16b
+  }
 
   // Parallel moves: values into locations, all at once (a cycle goes through x17).
   struct Move { Loc dst; int v; Loc src; };
@@ -182,14 +201,20 @@ struct Lower : Alloc {
     std::vector<Loc> live;
     for (size_t v = 1; v < loc.size(); v++)
       if (scratch(loc[v]) && liveAt((int)v, here))
-        live.push_back(loc[v]);
+        live.push_back(ty[v] == ir::V128 ? Loc{Loc::PACKED_SAVE, loc[v].n} : loc[v]);
     for (size_t v = 1; v < copyReg.size(); v++)
       if (copyReg[v] >= 0 && liveAt(int(copyReg.size() + v), here)) live.push_back({ty[v] == ir::NUM ? Loc::D : Loc::X, copyReg[v]});
-    for (size_t i = 0; i < live.size(); i++) E(live[i].k == Loc::X ? str(live[i].n, SP, u32(8 * (wslots + i))) : strdi(live[i].n, SP, u32(8 * (wslots + i))));
+    for (size_t i = 0; i < live.size(); i++) {
+      if (live[i].k == Loc::PACKED_SAVE) packedMem(false, live[i].n, packedSaveOff(live[i].n));
+      else E(live[i].k == Loc::X ? str(live[i].n, SP, u32(8 * (wslots + i))) : strdi(live[i].n, SP, u32(8 * (wslots + i))));
+    }
     return live;
   }
   void restoreLive(const std::vector<Loc>& live) {
-    for (size_t i = 0; i < live.size(); i++) E(live[i].k == Loc::X ? ldr(live[i].n, SP, u32(8 * (wslots + i))) : ldrdi(live[i].n, SP, u32(8 * (wslots + i))));
+    for (size_t i = 0; i < live.size(); i++) {
+      if (live[i].k == Loc::PACKED_SAVE) packedMem(true, live[i].n, packedSaveOff(live[i].n));
+      else E(live[i].k == Loc::X ? ldr(live[i].n, SP, u32(8 * (wslots + i))) : ldrdi(live[i].n, SP, u32(8 * (wslots + i))));
+    }
   }
   void call(int h) { E(ldr(16, 28, HOFF(h))), E(blr(16)); }
   void helper(int h) { auto live = saveLive(); call(h), restoreLive(live); }
@@ -244,6 +269,39 @@ struct Lower : Alloc {
         if (!isConst(v) && loc[v].k != Loc::NONE) moveConst(loc[v], v);  // a hoisted constant
         return;
       case ir::UNDEF: case ir::PARAM: case ir::PHI: return;
+      case ir::FPACK: {
+        if (dead) return;
+        if (i.a >= 0) {
+          u32 base = getX(i.a, 9);
+          if (i.sub == 4) E(0x3dc00000u | base << 5 | 16u);  // ldr q16, [base]
+          else {
+            E(ldrdi(16, base, 0));  // loads two lanes and zeros the upper half
+            if (i.sub == 3) E(0xbd400000u | 2u << 10 | base << 5 | 17u), E(0x6e140630u);
+          }
+          return putPacked(v, 16);
+        }
+        E(0x6e301e10);  // eor v16.16b, v16.16b, v16.16b
+        for (u32 lane = 0; lane < i.args.size(); ++lane) {
+          u32 d = getD(i.args[lane], 17);
+          E(fcvtsd(17, d));
+          E(0x6e040400u | lane << 19 | 17u << 5 | 16u);  // ins v16.s[lane], v17.s[0]
+        }
+        return putPacked(v, 16);
+      }
+      case ir::FPACKOP: {
+        if (dead) return;
+        static constexpr u32 ops[] = {0x4e20d400u, 0x4ea0d400u, 0x6e20dc00u, 0x6e20fc00u};
+        u32 a = getPacked(i.a, 0), b = getPacked(i.b, 1), d = dstD(v);
+        E(ops[i.sub] | b << 16 | a << 5 | d);
+        return putPacked(v, d);
+      }
+      case ir::FLANE: {
+        if (dead) return;
+        u32 a = getPacked(i.a, 0), d = dstD(v);
+        E(0x5e040400u | u32(i.sub) << 19 | a << 5 | 16u);  // mov s16, vA.s[lane]
+        E(fcvtds(d, 16));
+        return putD(v, d);
+      }
       case ir::FBIN: {
         if (dead) return;
         u32 a = getD(i.a, 0), b = getD(i.b, 1), d = dstD(v);
@@ -1083,7 +1141,7 @@ struct Lower : Alloc {
     for (int ph : ps) if (loc[ph].k != Loc::NONE) ms.push_back({loc[ph], R(f.ins[ph].args[idx]), {}});
     parallel(ms);
   }
-  int frame() { return (((wslots + m.nsave + spills) * 8 + 15) & ~15) + 16 * ((maxX + 1) / 2 + (maxD + 1) / 2); }
+  int frame() { return (((spillBase() + spills) * 8 + 15) & ~15) + 16 * ((maxX + 1) / 2 + (maxD + 1) / 2); }
   void epilogue() {
     int pairs = (maxX + 1) / 2, fpairs = (maxD + 1) / 2;
     for (int i = 0; i < pairs; i++) E(ldp_off(19 + 2 * i, 20 + 2 * i, 29, -16 * (i + 1)));

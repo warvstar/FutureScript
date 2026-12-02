@@ -293,6 +293,11 @@ struct CpuLowering {
         if (!supported || op < 0) return unsupportedValue();
         if (op >= O_EQ && op <= O_GE) return {compareValue(op, a.front(), b.front(), type(0))};
         if (isMat(type(0)) || isMat(type(1))) return product(a, b, type(0), type(1));
+        if (isVec(n.ty) && !isHalf(n.ty) && op <= O_DIV && ir::packedFloats()) {
+          if (a.size() == 1) a.resize(count, a.front());
+          if (b.size() == 1) b.resize(count, b.front());
+          return ir.packedBinary(op, a, b);
+        }
         Value out;
         int t = isVec(n.ty) ? elemOf(n.ty) : n.ty;
         for (int i = 0; i < count; ++i)

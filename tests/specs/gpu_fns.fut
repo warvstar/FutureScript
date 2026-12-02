@@ -1568,3 +1568,11 @@ test "what may cost: gathers, divergence, contention, 64-bit division, serial wo
   expect "{said(together)}" == "{["gpu-serial note", "gpu-emulated note"]}" && "{said(elected)}" == "{["gpu-divergence warning", "gpu-emulated note"]}"
   expect wgsl(uniWork).notes.len() == 0 && wgsl(rotate).notes.len() == 1
 }
+
+gpu fn orderedDot(a: vec3f, b: vec3f): f32 { return a.dot(b) }
+test "vector products round in the same order on the CPU and in GPU functions" {
+  var a = vec3f(16777216, 1, -16777216)
+  var b = vec3f(1)
+  expect f32Bits(a.dot(b)) == f32Bits(orderedDot(a, b))
+  expect a.dot(b) == 0
+}

@@ -12,7 +12,7 @@
 
 namespace lower {
 using ir::Ins;
-struct Loc { enum K : uint8_t { NONE, X, D, MEM } k = NONE; int n = 0; bool operator==(const Loc&) const = default; };
+struct Loc { enum K : uint8_t { NONE, X, D, MEM, PACKED_SAVE } k = NONE; int n = 0; bool operator==(const Loc&) const = default; };
 struct Pool {  // registers, in the order they are taken
   const int* r;
   size_t n;
@@ -33,7 +33,15 @@ struct Alloc : Passes {
   // the spill slots, then the callee-saved registers.
   int spills = 0, maxX = 0, maxD = 0;  // frame slots for spills; how many of m.xc, m.dc are used
   int wslots = 0;
-  u32 slotOff(int n) const { return u32(8 * (wslots + m.nsave + n)); }
+  bool hasPacked = false;
+  std::vector<int> packedScratch;
+  int packedSaveBase() const { return (wslots + m.nsave + 1) & ~1; }
+  int spillBase() const { return hasPacked ? packedSaveBase() + 2 * (int)packedScratch.size() : wslots + m.nsave; }
+  u32 slotOff(int n) const { return u32(8 * (spillBase() + n)); }
+  u32 packedSaveOff(int reg) const {
+    int slot = (int)(std::find(packedScratch.begin(), packedScratch.end(), reg) - packedScratch.begin());
+    return u32(8 * (packedSaveBase() + 2 * slot));
+  }
   bool anyCall = false;
   int here = 0;  // the instruction being emitted's position
   bool scratch(Loc l) const { return l.k == Loc::X ? m.xs.at(l.n) >= 0 : l.k == Loc::D && m.ds.at(l.n) >= 0; }
@@ -209,6 +217,7 @@ struct Alloc : Passes {
   // ---- 4. linear scan ----
   void windows() {  // the largest window an instruction passes in memory
     anyCall = f.calls;
+    hasPacked = std::find(ty.begin(), ty.end(), ir::V128) != ty.end();
     for (auto& i : f.ins) {
       if (i.op == ir::CALLW || i.op == ir::CONSTRUCT || i.op == ir::COLLECT || i.op == ir::CALL)
         wslots = std::max(wslots, (int)i.args.size());
@@ -233,7 +242,7 @@ struct Alloc : Passes {
       return true;
     };
     for (int v : vs) {
-      bool num = ty[v] == ir::NUM, crosses = spansCall(v);
+      bool wide = ty[v] == ir::V128, num = wide || ty[v] == ir::NUM, crosses = spansCall(v);
       auto& in = num ? inD : inX;
       int got = -1;
       auto take = [&](const Pool& p) { for (size_t i = 0; i < p.n && got < 0; i++) if (fits(in[p.r[i]], v)) got = p.r[i]; };
@@ -243,16 +252,23 @@ struct Alloc : Passes {
         if (int h = hint[v]; h >= 0 && (loc[h].k == Loc::X || loc[h].k == Loc::D) && (loc[h].k == Loc::D) == num && fits(in[loc[h].n], v))
           got = loc[h].n;
         take(num ? ds : xs);
-        take(num ? dc : xc);
+        if (!wide) take(num ? dc : xc);
       }
       if (got < 0) {
         int sl = -1;
-        for (int i = 0; i < (int)inSlot.size() && sl < 0; i++) if (fits(inSlot[i], v)) sl = i;
-        if (sl < 0) sl = (int)inSlot.size(), inSlot.emplace_back();
-        inSlot[sl].push_back(v), loc[v] = {Loc::MEM, sl};
+        for (int i = 0; i < (int)inSlot.size() && sl < 0; i++)
+          if (fits(inSlot[i], v) && (!wide || (!(i & 1) && i + 1 < (int)inSlot.size() && fits(inSlot[i + 1], v)))) sl = i;
+        if (sl < 0) {
+          sl = wide ? ((int)inSlot.size() + 1) & ~1 : (int)inSlot.size();
+          inSlot.resize(sl + (wide ? 2 : 1));
+        }
+        inSlot[sl].push_back(v);
+        if (wide) inSlot[sl + 1].push_back(v);
+        loc[v] = {Loc::MEM, sl};
         continue;
       }
       in[got].push_back(v), loc[v] = {num ? Loc::D : Loc::X, got};
+      if (wide && std::find(packedScratch.begin(), packedScratch.end(), got) == packedScratch.end()) packedScratch.push_back(got);
       if (int c = (num ? dc : xc).at(got); c >= 0) (num ? maxD : maxX) = std::max(num ? maxD : maxX, c + 1);
     }
     spills = (int)inSlot.size();
@@ -275,7 +291,7 @@ struct Alloc : Passes {
     rng.resize(2 * n);
     for (int v : vs) {
       ir::Op o = f.ins[v].op;
-      if (loc[v].k != Loc::MEM || o == ir::PHI || o == ir::CONST || o == ir::UNDEF) continue;
+      if (loc[v].k != Loc::MEM || ty[v] == ir::V128 || o == ir::PHI || o == ir::CONST || o == ir::UNDEF) continue;
       auto it = std::upper_bound(outs.begin(), outs.end(), from[v]);
       int c = it == outs.end() ? INT_MAX : *it;
       for (int c0 = -1; c0 != c;) {  // (again while it shrinks: a block passed may be entered from past the new end, a loop's back-edge)
@@ -310,7 +326,7 @@ struct Alloc : Passes {
   // The IR as allocated (FUT_OPT_IR)
   void dump() {
     static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "ffloor", "fround", "fwiden", "fmod", "ibin", "bin", "neg", "not", "addi", "iadd", "intof", "fofi", "gload", "gstore", "call", "helper", "poll",
-                                  "field", "index", "callw", "construct", "listpush", "listend", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "trybegin", "tryend", "tstore", "tload", "caught", "fuel", "capload", "capstore", "effin", "inventer", "invleave", "reenter", "widev", "bufbase", "buflen", "vecbase", "vloop", "jmp", "branch", "ret"};
+                                  "field", "index", "callw", "construct", "listpush", "listend", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "trybegin", "tryend", "tstore", "tload", "caught", "fuel", "capload", "capstore", "effin", "inventer", "invleave", "reenter", "widev", "bufbase", "buflen", "vecbase", "fpack", "fpackop", "flane", "vloop", "jmp", "branch", "ret"};
     for (int b : order) {
       fprintf(stderr, "b%d [%d..%d] preds", b, bstart[b], bend[b]);
       for (int p : f.blocks[b].preds) fprintf(stderr, " b%d", p);
@@ -320,7 +336,7 @@ struct Alloc : Passes {
         Ins& i = f.ins[v];
         fprintf(stderr, "  v%d = %s.%d a=v%d b=v%d k=%lld args", v, names[i.op], i.sub, i.a, i.b, (long long)i.k);
         for (int a : i.args) fprintf(stderr, " v%d", a);
-        fprintf(stderr, "  %s [%d,%d] loc %d:%d\n", ty[v] == ir::NUM ? (i.ty == ir::F32 ? "f32" : "num") : "any", from[v], to[v], (int)loc[v].k, loc[v].n);
+        fprintf(stderr, "  %s [%d,%d] loc %d:%d\n", ty[v] == ir::V128 ? "v128" : ty[v] == ir::NUM ? (i.ty == ir::F32 ? "f32" : "num") : "any", from[v], to[v], (int)loc[v].k, loc[v].n);
       }
     }
   }

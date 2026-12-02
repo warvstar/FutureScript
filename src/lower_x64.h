@@ -105,6 +105,19 @@ struct Lower : Alloc, Asm<Lower> {
       if (copied(v)) ty[v] != ir::NUM ? movqx(copyReg[v], x) : x != (u32)copyReg[v] ? movapd(copyReg[v], x) : (void)0;
     }
   }
+  void loadPacked(u32 x, M from) { rm(0, 0, {0x0f, 0x10}, x, from); }
+  void storePacked(M to, u32 x) { rm(0, 0, {0x0f, 0x11}, x, to); }
+  u32 getPacked(int v, u32 tmp) {
+    Loc l = loc[v];
+    if (l.k == Loc::D) return l.n;
+    loadPacked(tmp, slot(l.n));
+    return tmp;
+  }
+  void putPacked(int v, u32 x) {
+    Loc l = loc[v];
+    if (l.k == Loc::MEM) storePacked(slot(l.n), x);
+    else if ((u32)l.n != x) movapd(l.n, x);
+  }
 
   // Parallel moves: values into locations, all at once (a cycle goes through r10).
   struct Move { Loc dst; int v; Loc src; };
@@ -172,14 +185,22 @@ struct Lower : Alloc, Asm<Lower> {
   std::vector<Loc> saveLive() {
     std::vector<Loc> live;
     for (size_t v = 1; v < loc.size(); v++)
-      if (scratch(loc[v]) && liveAt((int)v, here)) live.push_back(loc[v]);
+      if (scratch(loc[v]) && liveAt((int)v, here)) live.push_back(ty[v] == ir::V128 ? Loc{Loc::PACKED_SAVE, loc[v].n} : loc[v]);
     for (size_t v = 1; v < copyReg.size(); v++)
       if (copyReg[v] >= 0 && liveAt(int(copyReg.size() + v), here)) live.push_back({ty[v] == ir::NUM ? Loc::D : Loc::X, copyReg[v]});
-    for (size_t i = 0; i < live.size(); i++) live[i].k == Loc::X ? st(win(wslots + (int)i), live[i].n) : movsd(win(wslots + (int)i), live[i].n);
+    for (size_t i = 0; i < live.size(); i++) {
+      if (live[i].k == Loc::PACKED_SAVE) storePacked(mem(RSP, (int32_t)packedSaveOff(live[i].n)), live[i].n);
+      else if (live[i].k == Loc::X) st(win(wslots + (int)i), live[i].n);
+      else movsd(win(wslots + (int)i), live[i].n);
+    }
     return live;
   }
   void restoreLive(const std::vector<Loc>& live) {
-    for (size_t i = 0; i < live.size(); i++) live[i].k == Loc::X ? ld(live[i].n, win(wslots + (int)i)) : movsd(live[i].n, win(wslots + (int)i));
+    for (size_t i = 0; i < live.size(); i++) {
+      if (live[i].k == Loc::PACKED_SAVE) loadPacked(live[i].n, mem(RSP, (int32_t)packedSaveOff(live[i].n)));
+      else if (live[i].k == Loc::X) ld(live[i].n, win(wslots + (int)i));
+      else movsd(live[i].n, win(wslots + (int)i));
+    }
   }
   void callH(int h) { call(mem(R15, HOFF(h))); }
   void helper(int h) { auto live = saveLive(); callH(h), restoreLive(live); }
@@ -277,6 +298,42 @@ struct Lower : Alloc, Asm<Lower> {
         if (!isConst(v) && loc[v].k != Loc::NONE) moveConst(loc[v], v);  // a hoisted constant
         return;
       case ir::UNDEF: case ir::PARAM: case ir::PHI: return;
+      case ir::FPACK: {
+        if (dead) return;
+        if (i.a >= 0) {
+          u32 base = getX(i.a, RAX);
+          if (i.sub == 4) loadPacked(0, mem(base));
+          else {
+            movsd(0, mem(base));  // loads two lanes and zeros the upper half
+            if (i.sub == 3) movss(1, mem(base, 8)), rr(0x66, 0, {0x0f, 0x3a, 0x21}, 0, 1), b(32);
+          }
+          return putPacked(v, 0);
+        }
+        xorpd(0, 0);
+        for (u32 lane = 0; lane < i.args.size(); ++lane) {
+          cvtsd2ss(1, getD(i.args[lane], 1));
+          rr(0x66, 0, {0x0f, 0x3a, 0x21}, 0, 1), b(uint8_t(lane << 4));  // insertps
+        }
+        return putPacked(v, 0);
+      }
+      case ir::FPACKOP: {
+        if (dead) return;
+        u32 a = getPacked(i.a, 0), b = getPacked(i.b, 1);
+        if (a != 0) movapd(0, a);
+        rr(0, 0, {0x0f, ARITH[i.sub]}, 0, b);
+        return putPacked(v, 0);
+      }
+      case ir::FLANE: {
+        if (dead) return;
+        u32 a = getPacked(i.a, 0), d = dstD(v);
+        if (i.sub) {
+          if (a != 0) movapd(0, a);
+          rr(0, 0, {0x0f, 0xc6}, 0, 0), b(i.sub);  // shufps: the selected lane goes in lane zero
+          a = 0;
+        }
+        cvtss2sd(d, a);
+        return putD(v, d);
+      }
       case ir::FBIN: {
         if (dead) return;
         u32 a = getD(i.a, 0), b = getD(i.b, 1), d = dstD(v);
@@ -1197,7 +1254,7 @@ struct Lower : Alloc, Asm<Lower> {
     parallel(ms);
   }
   // The frame: rbp, then the callee-saved registers used, then (from rsp up) the window, the save area, the spills
-  int frame() { return (((wslots + m.nsave + spills) * 8 + 15) & ~15) + ((maxX * 8 + 15) & ~15); }
+  int frame() { return (((spillBase() + spills) * 8 + 15) & ~15) + ((maxX * 8 + 15) & ~15); }
   void epilogue() {
     for (int j = 0; j < maxX; j++) ld(m.xc.r[j], mem(RBP, -8 * (j + 1)));
     leave(), ret();
@@ -1283,7 +1340,7 @@ struct Lower : Alloc, Asm<Lower> {
     prepare();
     if (!::optSwitch("FUT_OPT_NOCHAIN")) chain();
     hoistConsts(), windows(), intervals(), allocate();
-    if (wslots + m.nsave + spills > 0x0fffffff / 8) no("a frame that large");
+    if (spillBase() + spills > 0x0fffffff / 8) no("a frame that large");
     if (getenv("FUT_OPT_IR")) dump();
     line = f.ins.size() > 1 ? f.ins[1].line : 0;
     if (f.osrBlock >= 0) osrStub();

@@ -208,6 +208,7 @@ struct Passes {
       case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::FFLOOR: case ir::FROUND: case ir::FWIDEN: case ir::FMOD: case ir::IBIN: case ir::NUMOF: case ir::GETSLOT:
       case ir::SLOTS: case ir::ADDI: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::GLOAD: case ir::NOT: case ir::JMP: case ir::LISTBASE: case ir::LISTLEN:
       case ir::ELEM: case ir::BUFBASE: case ir::BUFLEN: case ir::WIDEV: case ir::VECBASE: return true;
+      case ir::FPACK: case ir::FPACKOP: case ir::FLANE: return true;
       case ir::BIN: return i.flags == 3;
       case ir::BRANCH: return (i.sub != ir::C_CMP || i.flags == 3) && i.sub != ir::C_POLL && i.sub != ir::C_ENTRY && i.sub != ir::C_EPOCH;
       default: return false;
@@ -1986,7 +1987,7 @@ struct Passes {
       Ins& i = f.ins[v];
       if (i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::FFLOOR || i.op == ir::FROUND || i.op == ir::FWIDEN || i.op == ir::FMOD || i.op == ir::PHI || i.op == ir::NUMOF || i.op == ir::FOFI || (i.op == ir::LISTLEN && !(i.sub & 4)) ||
           (i.op == ir::BUFLEN && !(i.sub & 4)) || (i.op == ir::ELEM && i.sub > 1)) ty[v] = ir::NUM;
-      else if (i.op == ir::CONST || i.op == ir::OSRLOAD) ty[v] = i.ty;
+      else if (i.op == ir::CONST || i.op == ir::OSRLOAD || i.op == ir::FPACK || i.op == ir::FPACKOP || i.op == ir::FLANE) ty[v] = i.ty;
       else if (i.op == ir::GETSLOT && slotNum.count((int)v)) ty[v] = ir::NUM;
       else if (i.op == ir::PARAM) ty[v] = std::find(f.guard.begin(), f.guard.end(), (u32)i.k) != f.guard.end() ? ir::NUM : ir::ANY;
     }

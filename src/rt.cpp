@@ -1606,21 +1606,18 @@ static float dotF32(const float* a, const float* b, int n) {
   for (int i = 1; i < n; i++) sum += a[i] * b[i];
   return sum;
 }
-static double vdot(Vec* a, Vec* b, const char* f) {
+static float vdot(Vec* a, Vec* b, const char* f) {
   checkVectorPair(a, b, f);
-  if (a->half()) return dotF32(a->c, b->c, a->n());
-  double d = 0;
-  for (int i = 0; i < a->n(); i++) d += (double)a->c[i] * b->c[i];
-  return d;
+  return dotF32(a->c, b->c, a->n());
 }
 static V v_length(V v) {
   Vec* b = vecArg(v, "length");
-  double d = vdot(b, b, "length");
-  return box(b->half() ? roundF16(std::sqrt((float)d)) : std::sqrt(d));
+  float d = std::sqrt(vdot(b, b, "length"));
+  return box(b->half() ? roundF16(d) : d);
 }
 static V v_dot(V v, V w) {
   Vec* a = vecArg(v, "dot");
-  double d = vdot(a, vecArg(w, "dot"), "dot");
+  float d = vdot(a, vecArg(w, "dot"), "dot");
   return box(a->half() ? roundF16(d) : d);
 }
 static V v_sum(V v) {
@@ -1632,40 +1629,25 @@ static V v_sum(V v) {
 static V v_distance(V v, V w) {
   Vec *a = vecArg(v, "distance"), *b = vecArg(w, "distance");
   checkVectorPair(a, b, "distance");
-  if (a->half()) {
-    float d[4];
-    for (int i = 0; i < a->n(); i++) d[i] = a->c[i] - b->c[i];
-    return box(roundF16(std::sqrt(dotF32(d, d, a->n()))));
-  }
-  double d = 0;
-  for (int i = 0; i < a->n(); i++) {
-    double e = (double)a->c[i] - b->c[i];
-    d += e * e;
-  }
-  return box(std::sqrt(d));
+  float d[F32_LANES];
+  for (int i = 0; i < a->n(); i++) d[i] = a->c[i] - b->c[i];
+  float distance = std::sqrt(dotF32(d, d, a->n()));
+  return box(a->half() ? roundF16(distance) : distance);
 }
 static V v_normalize(V v) {
   Vec* b = vecArg(v, "normalize");
-  if (b->half()) {
-    float out[4], length = std::sqrt(dotF32(b->c, b->c, b->n()));
-    int n = b->n();
-    for (int i = 0; i < n; i++) out[i] = b->c[i] / length;
-    return newVec(out, n, true);
-  }
-  double l = std::sqrt(vdot(b, b, "normalize"));
-  return elementwise(v, box(l), O_DIV);
+  float out[F32_LANES], length = std::sqrt(dotF32(b->c, b->c, b->n()));
+  int n = b->n();
+  for (int i = 0; i < n; i++) out[i] = b->c[i] / length;
+  return newVec(out, n, b->half());
 }
 static V v_cross(V v, V w) {
   Vec* x = vecArg(v, "cross", 3);
   Vec* y = vecArg(w, "cross", 3);
   checkVectorPair(x, y, "cross");
   const float *a = x->c, *b = y->c;
-  if (x->half()) {
-    float c[] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
-    return newVec(c, 3, true);
-  }
-  double d[] = {(double)a[1] * b[2] - (double)a[2] * b[1], (double)a[2] * b[0] - (double)a[0] * b[2], (double)a[0] * b[1] - (double)a[1] * b[0]};
-  return vecOf(d, 3);
+  float c[] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+  return newVec(c, 3, x->half());
 }
 // vec3f(0), vec4f(v.xyz, 1): one number for every component, or numbers and vectors whose components add up to n
 static V n_f32x8(V v) {

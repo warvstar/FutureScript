@@ -527,6 +527,13 @@ Step 4, slice 8 (half vectors and half arithmetic)
   arithmetic, swizzles, calls, isolate messages and freeze. Typed vector boundaries convert between f16 and f32
   components. Arithmetic with two vectors of different precisions asks for an explicit conversion.
 - A swizzle assignment on a vector variable builds a replacement value. Each destination component may appear once.
+- Vector length, dot, distance, normalize and cross use f32 intermediates in plain and GPU functions.
+  Plain vector methods used to accumulate in f64, so values near rounding boundaries can change.
+
+Step 4, slice 9 (packed vector arithmetic)
+- Pairwise f32 vector arithmetic uses packed registers on arm64, x86-64 and wasm. The optimizing IR
+  can load a value's components directly and reuse the packed result of another arithmetic operation.
+  Swizzles, most loop phis, half vectors and eight-lane vectors still use their component or boxed forms.
 
 Step 5, compiled GPU calls
 - Pure GPU functions can lower from the typed GPU unit into the same optimizing IR as plain functions.

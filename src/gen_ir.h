@@ -544,6 +544,7 @@ struct Gen : CState {
     std::vector<int> x, y;
     if (ln) x = vecComps(a, n); else a = lnum ? a : guardNum(a);
     if (rn) y = vecComps(b, n); else b = rnum ? b : guardNum(b);
+    if (ln && rn && op <= O_DIV && ir::packedFloats()) return vecMake(fn.packedBinary(op, x, y));
     std::vector<int> r;
     for (int k = 0; k < n; k++) r.push_back(vecComp(op, ln ? x[k] : a, rn ? y[k] : b));
     return vecMake(r);
@@ -588,20 +589,21 @@ struct Gen : CState {
     if (n == VH_ANY) n = vecSize(a[0]);  // (a receiver of no known kind: one this code knows is a vector, or the call)
     if (!n || (m == 4 && n != 3) || !vecCan(a[0], n) || (two && !vecCan(a[1], n))) return false;
     std::vector<int> x = vecComps(a[0], n), y = two ? vecComps(a[1], n) : std::vector<int>{};
-    auto f = [&](int o, int l, int r) { return add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)o, .a = l, .b = r}); };
-    auto sum = [&](auto term) { int d = fn.konst(box(0.0)); for (int k = 0; k < n; k++) d = f(O_ADD, d, term(k)); return d; };
+    auto f = [&](int o, int l, int r) { return vecComp(o, l, r); };
+    auto root = [&](int v) { return f32Round(add({.op = ir::FSQRT, .ty = ir::NUM, .a = v})); };
+    auto sum = [&](auto term) { int d = term(0); for (int k = 1; k < n; k++) d = f(O_ADD, d, term(k)); return d; };
     auto sq = [&](int k) { return f(O_MUL, x[k], x[k]); };
     int r;
-    if (m == 0) r = add({.op = ir::FSQRT, .ty = ir::NUM, .a = sum(sq)});
+    if (m == 0) r = root(sum(sq));
     else if (m == 1) r = sum([&](int k) { return f(O_MUL, x[k], y[k]); });
-    else if (m == 2) r = add({.op = ir::FSQRT, .ty = ir::NUM, .a = sum([&](int k) { int e = f(O_SUB, x[k], y[k]); return f(O_MUL, e, e); })});
+    else if (m == 2) r = root(sum([&](int k) { int e = f(O_SUB, x[k], y[k]); return f(O_MUL, e, e); }));
     else if (m == 3) {
-      int l = add({.op = ir::FSQRT, .ty = ir::NUM, .a = sum(sq)});
+      int l = root(sum(sq));
       std::vector<int> c;
-      for (int k = 0; k < n; k++) c.push_back(f32Round(f(O_DIV, x[k], l)));
+      for (int k = 0; k < n; k++) c.push_back(f(O_DIV, x[k], l));
       r = vecMake(c);
     } else {
-      auto t = [&](int i, int j) { return f32Round(f(O_SUB, f(O_MUL, x[i], y[j]), f(O_MUL, x[j], y[i]))); };
+      auto t = [&](int i, int j) { return f(O_SUB, f(O_MUL, x[i], y[j]), f(O_MUL, x[j], y[i])); };
       r = vecMake({t(1, 2), t(2, 0), t(0, 1)});
     }
     return wr(0, r), F->depth = base, afterCall(), true;

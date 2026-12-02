@@ -18,8 +18,11 @@ inline const char* optSwitch(const char* name) {
   return getenv(name);
 #endif
 }
+#if __wasm__
+extern bool interpMode;
+#endif
 namespace ir {
-enum Ty : uint8_t { ANY, NUM, F32 };  // a boxed value in an x-register / a number, the same bits, in a d-register /
+enum Ty : uint8_t { ANY, NUM, F32, V128 };  // a boxed value in an x-register, a number in a float register, or packed singles
 // (Ins::ty of FBIN, FROUND and PHI only, set by Passes::f32Kinds) an f32 as a single, in a d-register's low 32 bits
 enum Op : uint8_t {
   UNDEF,   // a location read before anything was written to it
@@ -103,6 +106,9 @@ enum Op : uint8_t {
   BUFLEN,     // buffer a's length (its numbers), a number; sub 4: as a raw integer
   VECBASE,    // vector a's components (a raw address, ELEM 'f' reads them; a C_HDR branch dominating it checked a is a
               // Vec of that size); H_VEC2 .. H_VEC4 (HELPERs: args the components, f32s' numbers) make one
+  FPACK,      // args: 2..4 numbers, or sub components loaded from vector base a, packed into an f32x4 register
+  FPACKOP,    // sub: O_ADD..O_DIV, elementwise on packed a and b
+  FLANE,      // sub: the lane of packed a, as a number
   VLOOP,      // a loop's iterations from args[0] (a raw integer) while below args[1], several at once (Func::vloops[k]:
               // Passes::vectorize); args[2..]: its buffers' numbers (BUFBASE) or lists' values (LISTBASE), then the
               // numbers it reads that the loop doesn't change, then lists' bits (VLoop::nzero). Where it stopped (a
@@ -111,6 +117,14 @@ enum Op : uint8_t {
   BRANCH,  // sub: Cond; true: succ[0], false: succ[1]
   RET,     // a
 };
+inline bool packedFloats() {
+#if __wasm__
+  return !::interpMode;
+#else
+  const char* simd = optSwitch("FUT_SIMD");
+  return !simd || *simd != '0';
+#endif
+}
 enum Cond : uint8_t {
   C_CMP,     // k: O_EQ..O_GE; a, b; flags as BIN's
   C_TRUTHY,  // a is not nil or false
@@ -222,6 +236,37 @@ struct Func {
   Func() { ins.push_back({.op = UNDEF}), fwd.push_back(-1), newBlock(true, true); }  // value 0: UNDEF (in no block)
 
   int R(int v) const { while (v >= 0 && fwd[v] >= 0) v = fwd[v]; return v; }
+  std::vector<int> packedBinary(int op, const std::vector<int>& left, const std::vector<int>& right) {
+    auto pack = [&](const std::vector<int>& lanes) {
+      const Ins& first = ins[R(lanes.front())];
+      if (first.op == FLANE && first.sub == 0) {
+        int source = R(first.a);
+        size_t j = 1;
+        for (; j < lanes.size(); ++j) {
+          const Ins& lane = ins[R(lanes[j])];
+          if (lane.op != FLANE || lane.sub != j || R(lane.a) != source) break;
+        }
+        if (j == lanes.size()) return source;
+      }
+      if (first.op == ELEM && first.sub == 'f' && ins[R(first.a)].op == VECBASE) {
+        int base = R(first.a);
+        size_t j = 0;
+        for (; j < lanes.size(); ++j) {
+          const Ins& lane = ins[R(lanes[j])];
+          if (lane.op != ELEM || lane.sub != 'f' || !(lane.flags & 1) || R(lane.a) != base) break;
+          const Ins& index = ins[R(lane.b)];
+          if (index.op != CONST || index.k != (int64_t)j) break;
+        }
+        if (j == lanes.size()) return add({.op = FPACK, .ty = V128, .sub = (uint8_t)j, .a = base});
+      }
+      return add({.op = FPACK, .ty = V128, .args = lanes});
+    };
+    int a = pack(left), b = pack(right);
+    int result = add({.op = FPACKOP, .ty = V128, .sub = (uint8_t)op, .a = a, .b = b});
+    std::vector<int> out;
+    for (size_t j = 0; j < left.size(); ++j) out.push_back(add({.op = FLANE, .ty = NUM, .sub = (uint8_t)j, .a = result}));
+    return out;
+  }
   int newBlock(bool sealed, bool live) {
     blocks.push_back({}), blocks.back().sealed = sealed, blocks.back().live = live, blocks.back().cold = blocks.back().generic = coldBlocks;
     return (int)blocks.size() - 1;
