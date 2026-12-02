@@ -153,7 +153,7 @@ print(Shape.Circle(2))          // Shape.Circle(2)
 
 Types are optional. Code without them is as dynamic as ever. Where one is written, on a parameter, a result, a declared field or a var, it is checked at run time at that boundary.
 
-`num` is double precision. `f32` and `f16` round to their own precision. `u32`, `i32`, `u64` and `i64` wrap in arithmetic. Literals adapt to a known machine operand, so `pixel & 255` works when `pixel` is a `u32`. Use a cast such as `f32(index)` to combine values of different known kinds. A local with a known fixed-width initializer can keep its kind without an annotation when it has no later assignments.
+In plain code `num` is double precision. `f32` and `f16` round to their own precision. In GPU functions `num` is an alias for `f32`. `u32`, `i32`, `u64` and `i64` wrap in arithmetic. Literals adapt to a known machine operand, so `pixel & 255` works when `pixel` is a `u32`. Use a cast such as `f32(index)` to combine values of different known kinds. A local can infer its kind from a fixed-width initializer and keep it through compound updates with fitting literals, such as `count += 1`.
 
 `fut check` and the language server point out operations the compiler cannot prove cheap in annotated functions. Use `fast fn` to turn those diagnostics into errors for a specific function.
 
