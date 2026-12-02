@@ -98,3 +98,16 @@ test "hot float32 bit conversion preserves numeric behavior" {
   expect singleBits(f32FromBits(0x7fc12345)) == 0x7fc12345
   expect throws { dynamicSingleBits("x") } == "f32Bits() expects numbers, got string"
 }
+
+fn singleFromWord(x: u32): num { return f32FromBits(x) }
+fn singleFromDynamic(x): num { return f32FromBits(x) }
+
+test "hot float32 bit decoding preserves subnormals, NaNs and the input check" {
+  for i in 0..32 { expect singleFromWord(0x3f800000) == 1 }
+  expect singleFromWord(1) == 2 ** -149
+  expect f32Bits(singleFromWord(0x80000000)) == 0x80000000
+  expect singleFromWord(0x7f800000) == 1 / 0
+  expect singleFromWord(0xff800000) == -1 / 0
+  expect f32Bits(singleFromWord(0x7fc12345)) == 0x7fc12345
+  expect throws { singleFromDynamic(-1) } == "f32FromBits() takes a u32, a whole number from 0 to 4294967295, got -1"
+}

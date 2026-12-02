@@ -509,6 +509,13 @@ struct Lower : Alloc, Asm<Lower> {
         movdx(result, 1);
         return putX(v, result);
       }
+      case ir::FROMF32BITS: {
+        if (dead) return;
+        u32 bits = getX(i.a, RAX), result = dstD(v);
+        movd(result, bits);
+        cvtss2sd(result, result);
+        return putD(v, result);
+      }
       case ir::F32R: {
         if (dead) return;
         u32 src = getD(i.a, 0), dst = dstD(v);

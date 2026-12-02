@@ -2643,6 +2643,18 @@ struct Compiler : Gen, Namespaces {
       return v.kind = u ? 'Q' : 'J', v;
     }
 #if FUT_OPT_TU
+    if (static const int fromBitsSym = intern("f32FromBits");
+        g->kind == 'n' && t.sym == fromBitsSym && at('(') && !cur.nl && oneArg()) {
+      next();
+      expr();
+      bool unsignedWord = ek == 'w';
+      expect(')');
+      if (unsignedWord) {
+        int slow = f32FromWord();
+        callNative("f32FromBits", true), ifEnd(slow);
+      } else callNative("f32FromBits", true);
+      return LV{};
+    }
     if (static const int bitsSym = intern("f32Bits");
         g->kind == 'n' && t.sym == bitsSym && at('(') && !cur.nl && oneArg()) {
       next();

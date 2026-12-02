@@ -113,7 +113,7 @@ struct Gen : CState {
     v = fn.R(v);
     ir::Ins& i = fn.ins[v];
     return i.ty == ir::NUM && (i.op == ir::CONST || i.op == ir::FBIN || i.op == ir::FNEG || i.op == ir::FSQRT || i.op == ir::FFLOOR || i.op == ir::FROUND || i.op == ir::NUMOF || i.op == ir::I32NUM ||
-                               i.op == ir::F32R || i.op == ir::VECLANE || i.op == ir::FMOD || i.op == ir::FOFI);
+                               i.op == ir::F32R || i.op == ir::FROMF32BITS || i.op == ir::VECLANE || i.op == ir::FMOD || i.op == ir::FOFI);
   }
   int guardNum(int v, int which = -1) {  // v, checked to be a number (pass 1); a failure resumes pass 2 at this tick
     if (numVal(v)) return v;
@@ -999,6 +999,15 @@ struct Gen : CState {
   void f32BitsNum() {
     int bits = add({.op = ir::F32BITS, .a = provenNum(rd(0))});
     wr(0, add({.op = ir::FOFI, .ty = ir::NUM, .a = bits}));
+  }
+  int f32FromWord() {
+    int bits = add({.op = ir::INTOF, .flags = 1, .a = provenNum(rd(0))});
+    int magnitude = add({.op = ir::IBIN, .sub = O_BAND, .a = bits, .b = rawK(0x7fffffff)});
+    // The builtin handles NaN payloads and their boxed representation.
+    coldElse = true;
+    Cond nan(fn.branch({.sub = ir::C_ICMP, .a = magnitude, .b = rawK(0x7f800000), .k = O_LE}));
+    wr(0, add({.op = ir::FROMF32BITS, .ty = ir::NUM, .a = bits}));
+    return elseBegin(nan, true);
   }
   void truncateSignedWord() {
     int input = provenNum(rd(0)), word = add({.op = ir::FTOI32, .a = input});

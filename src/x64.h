@@ -128,6 +128,7 @@ template <class D> struct Asm {
 
   // ---- SSE2 scalar doubles ----
   void movq(u32 x, u32 r) { rr(0x66, 1, {0x0f, 0x6e}, x, r); }    // xmm x = r's bits
+  void movd(u32 x, u32 r) { rr(0x66, 0, {0x0f, 0x6e}, x, r); }    // xmm x = r's low 32 bits
   void movqx(u32 r, u32 x) { rr(0x66, 1, {0x0f, 0x7e}, x, r); }   // r = xmm x's bits
   void movdx(u32 r, u32 x) { rr(0x66, 0, {0x0f, 0x7e}, x, r); }   // r = xmm x's low 32 bits
   void sd(Sd op, u32 x, u32 y) { rr(0xf2, 0, {0x0f, op}, x, y); }  // x = x op y (sqrt: x = sqrt(y))

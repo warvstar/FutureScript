@@ -41,7 +41,7 @@ bool interpSupportsOpcode(uint8_t op) {
     case LOCAL_GET: case LOCAL_SET: case LOCAL_TEE: case GLOBAL_GET: case GLOBAL_SET:
     case I32_CONST: case I64_CONST: case F32_CONST: case F64_CONST:
     case F32_NEG: case F32_FLOOR: case I64_EXTEND32_S:
-    case I32_REINTERPRET_F32: case I64_REINTERPRET: case F64_REINTERPRET: case TRUNC_SAT: return true;
+    case I32_REINTERPRET_F32: case F32_REINTERPRET_I32: case I64_REINTERPRET: case F64_REINTERPRET: case TRUNC_SAT: return true;
     default: return false;
   }
 }
@@ -424,7 +424,7 @@ void prepare(IFn& f) {  // the locals' count and the compact instructions, with 
     skipImm(c, pc, op);
     // Values on the interpreter stack already carry their exact bits. A
     // compiled frame's SP synchronization is also redundant here.
-    if (op == NOP || op == I32_REINTERPRET_F32 || op == I64_REINTERPRET || op == F64_REINTERPRET) continue;
+    if (op == NOP || op == I32_REINTERPRET_F32 || op == F32_REINTERPRET_I32 || op == I64_REINTERPRET || op == F64_REINTERPRET) continue;
     if ((op == LOCAL_TEE || op == F64_PROMOTE_F32) && compactCanonicalNaN(f, op, at, pc, out)) continue;
     if (op == LOCAL_GET && c[at + 1] == FP && pc < f.code.size() && c[pc] == GLOBAL_SET) {
       u32 after = pc + 1;
