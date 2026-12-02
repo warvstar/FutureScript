@@ -41,7 +41,9 @@ struct CpuLowering {
   int fragmentLane = -1, discardFlags = -1, derivativeContext = -1;
   int orderedScratch = -1, orderedLane = -1;
   int orderedReturn = -1, orderedStoreLeaves = 0, nextOrderedColumn = 0;
-  std::vector<int> orderedContinues;
+  int orderedFault = -1, nextFaultSite = 0;
+  bool orderedCommitting = false, orderedTexture = false;
+  std::vector<int> orderedContinues, orderedFaultEdges;
   std::vector<int> nextLane;
 
   bool live() const {
@@ -282,6 +284,20 @@ struct CpuLowering {
     ir.add({.op = ir::RET, .a = ir.konst(NIL)});
     ir.label(std::array<int, 1>{good});
   }
+  void checkOrderedIndex(int place, int value, int length) {
+    int bad = compare(O_LT, value, length, U64);
+    int good = ir.jumpFwd();
+    ir.label(std::array<int, 1>{bad});
+    uint64_t function = frames.back().fn - unit.fns.data();
+    int order = orderedCommitting ? integer(0) :
+        bits(O_BOR, integer(int64_t(nextFaultSite++) * CPU_DISPATCH_LANES), orderedLane);
+    uint64_t mode = CPU_SYNC_ORDERED_BOUNDS | function << 32 | (uint32_t)place;
+    ir.add({.op = ir::COLLECT, .sub = H_GPUSYNC, .k = (int64_t)mode,
+            .args = {orderedFault, value, length, order}});
+    if (orderedCommitting) ir.add({.op = ir::RET, .a = ir.konst(NIL)});
+    else orderedFaultEdges.push_back(ir.jumpFwd());
+    ir.label(std::array<int, 1>{good});
+  }
   int storageIndex(Buffer& buffer, int place, bool writes) {
     int subscript = unit.kid(unit.nodes[place], 1);
     int v = scalarExpression(subscript);
@@ -297,6 +313,11 @@ struct CpuLowering {
     }
     if (ir.R(v) == ir.R(invocation)) {
       buffer.atInvocation = true;
+      return v;
+    }
+    if (orderedScratch >= 0 && !orderedTexture) {
+      if (frames.size() != 1) return unsupported();
+      checkOrderedIndex(place, v, buffer.length);
       return v;
     }
     const auto& b = buffer.binding;
@@ -1319,7 +1340,9 @@ struct CpuLowering {
         if (!supported) return active;
         lanes(active, [&] {
           Buffer& buffer = *place.buffer;
+          orderedCommitting = true;
           int at = storageElement(place, true);
+          orderedCommitting = false;
           if (!supported) return;
           int start = storageStart(buffer, at);
           for (size_t i = 0; i < types.size(); ++i) {
@@ -1385,12 +1408,11 @@ struct CpuLowering {
     dispatching = true;
     coordinated = cpuCoordinated(unit, serial);
     const Node& body = unit.nodes[root.body];
-    bool orderedTexture = false;
     if (ordered) {
       if (coordinated || std::count_if(bindings.begin(), bindings.end(),
                      [](const auto& binding) { return !binding.uniform; }) < 2) return false;
       orderedStoreLeaves = cpuOrderedStoreLeaves(unit);
-      if (cpuOrderedScratchColumns(unit, orderedStoreLeaves) > orderedStoreLeaves + MAX_CPU_LEAVES) return false;
+      if (cpuOrderedScratchColumns(unit, orderedStoreLeaves) > (size_t)orderedStoreLeaves + MAX_CPU_LEAVES) return false;
       for (size_t i = 0; i + 1 < unit.fns.size(); ++i)
         if (writesStorage(unit.fns[i].body)) return false;
       int assignments = 0;
@@ -1410,7 +1432,7 @@ struct CpuLowering {
     ir.line = root.line;
     int resources = ir.param(0), count = ir.param(1), first = ir.param(2), subgroup = ir.param(3);
     if (serial || coordinated) meetingContext = ir.param(4);
-    if (ordered) orderedScratch = ir.param(4);
+    if (ordered) orderedScratch = ir.param(4), orderedFault = ir.param(6);
     int config = ir.param(5), nextArg = CPU_CONFIG_LEAVES;
     auto configAt = [&](int offset) { return ir.add({.op = ir::ELEM, .flags = 1, .a = config, .b = integer(offset)}); };
     int gridX = serial ? configAt(0) : -1, gridY = serial ? configAt(1) : -1;
@@ -1525,6 +1547,7 @@ struct CpuLowering {
       nextOrderedColumn = orderedStoreLeaves + cpuDispatchLocalWords(root);
       auto lanes = [&](int active, auto run) {
         int empty = active == all ? -1 : ir.branch({.sub = ir::C_NONZERO, .a = active});
+        int firstFaultSite = nextFaultSite;
         range([&](const std::vector<Value>& args) {
           orderedLane = bits(O_SUB, invocation, first);
           int idle = -1;
@@ -1537,8 +1560,18 @@ struct CpuLowering {
           run();
           frames.pop_back();
           orderedLane = -1;
-          if (idle >= 0) ir.label(std::array<int, 1>{idle});
+          if (idle >= 0) orderedFaultEdges.push_back(idle);
+          if (!orderedFaultEdges.empty()) ir.label(orderedFaultEdges), orderedFaultEdges.clear();
         });
+        if (nextFaultSite != firstFaultSite) {
+          // Report the first expression's failure, then the first lane at that
+          // expression, before the next phase can commit a store.
+          int failed = ir.add({.op = ir::COLLECT, .sub = H_GPUSYNC, .k = (int64_t)CPU_SYNC_ORDERED_FAILED,
+                               .args = {orderedFault}});
+          int clean = compare(O_NE, failed, zero, U64);
+          ir.add({.op = ir::RET, .a = ir.konst(NIL)});
+          ir.label(std::array<int, 1>{clean});
+        }
         if (empty >= 0) ir.label(std::array<int, 1>{empty});
       };
       orderedStatement(root.body, all, lanes);
@@ -1557,7 +1590,7 @@ struct CpuLowering {
     ir.seal(entry);
     ir.label(reject);
     ir.add({.op = ir::RET, .a = ir.konst(ABSENT)});
-    ir.npar = serial || orderedTexture || nextArg > CPU_CONFIG_LEAVES ? 6 : ordered || coordinated ? 5 : 4;
+    ir.npar = ordered ? 7 : serial || nextArg > CPU_CONFIG_LEAVES ? 6 : coordinated ? 5 : 4;
     return true;
   }
 };

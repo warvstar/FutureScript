@@ -2279,6 +2279,10 @@ struct CpuDispatchMeetings {
     }
   } failure;
 };
+struct CpuOrderedFault {
+  CpuDispatchMeetings::Failure failure;
+  uint64_t order = UINT64_MAX;
+};
 static V* cpuReadGroup(const Unit& u, V group, int type, V* out, bool effects = false) {
   if (!is(group, K::Map)) return nullptr;
   bool ok = cpuReadBindings(u, type, [&](int, const Binding& b, const CpuPackedLayout& layout) {
@@ -3495,7 +3499,8 @@ static bool readsBeforeOneStore(const Unit& u) {
 static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool serial, uint64_t workgroups, uint32_t size,
                              uint32_t threads, uint32_t subgroup, uint32_t lanes,
                              const uint32_t* grid, const W* input, const std::vector<V>& groups,
-                             const std::vector<std::pair<int, int>>& given) {
+                             const std::vector<std::pair<int, int>>& given,
+                             CpuDispatchMeetings::Failure& orderedFailure) {
   if (vm->txn || workgroups > UINT32_MAX / size) return false;
   uint64_t count = workgroups * size;
   std::vector<CpuDispatchBinding> bindings;
@@ -3575,7 +3580,9 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
       } else {
         elements = bytes / stride;
         if ((start & 3) || elements > UINT32_MAX) return false;
-        if (!serial && binding.written) extent = std::min(bytes, count * stride);
+        // A range kernel only writes at its own invocation index. An ordered
+        // kernel with a dynamic target can reach elements beyond that range.
+        if (!serial && code && binding.written) extent = std::min(bytes, count * stride);
       }
       uint64_t end = start + extent;
       for (const Extent& e : extents) {
@@ -3630,6 +3637,8 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
   V config = (V)(uintptr_t)resources.config.data();
   V frame[8] = {table, count, count, subgroup, 0, config};
   if (ordered) {
+    CpuOrderedFault fault;
+    frame[6] = (V)(uintptr_t)&fault;
     // Check the full dispatch before committing any subset of it. On a short
     // buffer the evaluator reports the precise error and keeps its partial writes.
     if (vmEnter(orderedCode, frame) == ABSENT) return false;
@@ -3640,6 +3649,11 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
       frame[1] = std::min<uint64_t>(count, first + lanes);
       frame[2] = first;
       vmEnter(orderedCode, frame);
+      if (fault.failure.node >= 0) {
+        orderedFailure = fault.failure;
+        if (verbose) fprintf(stderr, "[fut] gpu CPU: ordered batch stopped at a storage bounds error\n");
+        return true;
+      }
     }
     if (verbose) fprintf(stderr, "[fut] gpu CPU: ran ordered batches over overlapping storage\n");
     return true;
@@ -3851,10 +3865,16 @@ V n_gpuDispatch(V f, V o) {
   threads = (uint32_t)std::min<uint64_t>(threads, std::max<uint64_t>(workgroups, 1));
   auto compiled = [&] {
     if (gang <= 1) return false;
+    CpuDispatchMeetings::Failure orderedFailure;
     if ((dispatchCode || orderedDispatchCode) && count[1] == 1 && count[2] == 1 &&
-        compiledDispatch(u, dispatchCode, orderedDispatchCode, false, workgroups, size, threads, subgroup, gang, count, in.data(), gs0, given)) return true;
+        compiledDispatch(u, dispatchCode, orderedDispatchCode, false, workgroups, size, threads, subgroup, gang,
+                         count, in.data(), gs0, given, orderedFailure)) {
+      orderedFailure.raise(u);
+      return true;
+    }
     return serialDispatchCode &&
-        compiledDispatch(u, serialDispatchCode, nullptr, true, workgroups, size, threads, subgroup, gang, count, in.data(), gs0, given);
+        compiledDispatch(u, serialDispatchCode, nullptr, true, workgroups, size, threads, subgroup, gang,
+                         count, in.data(), gs0, given, orderedFailure);
   };
   if (opt(o, "profile") != TRUE_ && profilePass < 0 && compiled()) return NIL;
 #if GPU_THREADS
@@ -4308,6 +4328,17 @@ V rt_gpuValue(V* args, uint64_t mode) {
 }
 
 V rt_gpuSync(V* args, uint64_t mode) {
+  if (mode == gpu::CPU_SYNC_ORDERED_FAILED)
+    return ((gpu::CpuOrderedFault*)(uintptr_t)args[0])->failure.node >= 0;
+  if (mode < gpu::CPU_SYNC_ORDERED_FAILED && (mode & gpu::CPU_SYNC_ORDERED_BOUNDS) == gpu::CPU_SYNC_ORDERED_BOUNDS) {
+    auto& fault = *(gpu::CpuOrderedFault*)(uintptr_t)args[0];
+    if (args[3] < fault.order) {
+      fault.order = args[3];
+      fault.failure = {(int)(uint32_t)mode, (int)((mode ^ gpu::CPU_SYNC_ORDERED_BOUNDS) >> 32),
+                       (uint32_t)args[1], (uint32_t)args[2]};
+    }
+    return NIL;
+  }
   if (mode >> 62 == 1) {
     int op = mode & 255, type = mode >> 8 & 255, operands = mode >> 16 & 255;
     int width = gpu::isVec(type) ? gpu::size(type) : 1, leaf = gpu::isVec(type) ? gpu::elemOf(type) : type;

@@ -142,3 +142,39 @@ gpu compute(4) fn matched(id: ComputeIn, io: Words) {
 words = u32s([1, 2, 3, 4, 5])
 gpuDispatch(matched, {workgroups: 1, groups: {Words: {a: words.as(u32s, 0, 4), b: words.as(u32s, 4, 4)}}, lanes: 4})
 print(words)  // expect: u32s[22, 62, 26, 66, 33]
+
+gpu compute(4) fn gatherScatter(id: ComputeIn, io: Words) {
+  io.b[3 - id.x] = io.a[3 - id.x] + 10
+  io.a[id.x] = io.b[id.x] * 2
+}
+words = u32s([1, 2, 3, 4, 5])
+gpuDispatch(gatherScatter, {workgroups: 1, groups: {Words: {a: words.as(u32s, 0, 4), b: words.as(u32s, 4, 4)}}, lanes: 4})
+print(words)  // expect: u32s[22, 24, 26, 28, 14]
+
+gpu compute(4) fn distantScatter(id: ComputeIn, io: Words) {
+  io.a[id.x + 4] = io.b[(id.x + 3) % 4] + 10
+  io.b[id.x] = io.a[(id.x + 1) % 4 + 4] * 2
+}
+words = u32s([1, 2, 3, 4, 5, 6, 7, 8])
+gpuDispatch(distantScatter, {workgroups: 1, groups: {Words: {a: words, b: words.as(u32s, 16, 4)}}, lanes: 4})
+print(words)  // expect: u32s[1, 2, 3, 4, 30, 32, 34, 36]
+
+gpu compute(4) fn gatherFault(id: ComputeIn, io: Words) {
+  io.a[id.x] = io.a[id.x] + 10
+  io.b[id.x] = io.a[id.x == 2 ? 9 : id.x] + io.b[id.x == 0 ? 8 : id.x]
+}
+words = u32s([1, 2, 3, 4, 5])
+try {
+  gpuDispatch(gatherFault, {workgroups: 1, groups: {Words: {a: words.as(u32s, 0, 4), b: words.as(u32s, 4, 4)}}, lanes: 4})
+} catch e { print(e.has("index 9 of a storage list of 4")) }  // expect: true
+print(words)  // expect: u32s[11, 12, 13, 14, 5]
+
+gpu compute(4) fn scatterFault(id: ComputeIn, io: Words) {
+  io.b[id.x == 2 ? 9 : id.x] = io.a[id.x] + 10
+  io.a[id.x] = io.b[id.x] * 2
+}
+words = u32s([1, 2, 3, 4, 5])
+try {
+  gpuDispatch(scatterFault, {workgroups: 1, groups: {Words: {a: words.as(u32s, 0, 4), b: words.as(u32s, 4, 4)}}, lanes: 4})
+} catch e { print(e.has("index 9 of a storage list of 4")) }  // expect: true
+print(words)  // expect: u32s[1, 11, 12, 4, 5]
