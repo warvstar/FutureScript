@@ -104,6 +104,14 @@ struct CpuLowering {
     int value = ir.add({.op = ir::ELEM, .flags = 1, .a = orderedScratch, .b = orderedIndex(column)});
     return typedArgument(value, type);
   }
+  template <class Leaf>
+  bool orderedLocalLeaves(int type, Leaf& leaf) {
+    if (!isArray(type)) return cpuLeaves(unit, type, leaf);
+    const Array& array = unit.arrays[type - ARRAY];
+    for (uint32_t i = 0; i < array.n; ++i)
+      if (!orderedLocalLeaves(array.elem, leaf)) return false;
+    return true;
+  }
   Value readOrderedLocal(int id, int type) {
     int column = orderedLocalColumn(id);
     if (orderedFloatLocals[id]) {
@@ -111,22 +119,25 @@ struct CpuLowering {
       return {typedArgument(helper(H_GPUMATH, {word, -1, -1, integer(B_FROM_BITS)}), F32)};
     }
     Value out;
-    if (!cpuLeaves(unit, type, [&](int leaf) { out.push_back(loadOrdered(column++, leaf)); return true; }))
-      return unsupportedValue();
+    auto load = [&](int leaf) { out.push_back(loadOrdered(column++, leaf)); return true; };
+    if (!orderedLocalLeaves(type, load)) return unsupportedValue();
     return out;
+  }
+  void saveOrderedLocal(int id, const Value& value) {
+    if (!supported) return;
+    if (id < (int)frames.back().fn->types.size()) { unsupported(); return; }
+    int column = orderedLocalColumn(id);
+    for (int v : value) saveOrdered(column++, v);
   }
   void writeOrderedLocal(int id, int initializer) {
     if (!supported) return;
     const Fn& fn = *frames.back().fn;
     if (id < (int)fn.types.size()) { unsupported(); return; }
-    int column = orderedLocalColumn(id);
-    if (!cpuLeaves(unit, fn.slots[id].ty, [](int) { return true; })) { unsupported(); return; }
     if (orderedFloatLocals[id]) {
-      saveOrdered(column, readFloatBits(initializer));
+      saveOrdered(orderedLocalColumn(id), readFloatBits(initializer));
       return;
     }
-    Value value = expression(initializer);
-    for (int v : value) saveOrdered(column++, v);
+    saveOrderedLocal(id, expression(initializer));
   }
   Value read(int base, int n) {
     Value value;
@@ -736,7 +747,11 @@ struct CpuLowering {
   int indexOf(int width, int v, int place) {
     int length = integer(width);
     if (serialDispatch) checkDispatchIndex(place, v, length);
-    else if (invocation >= 0) return unsupported();
+    else if (orderedScratch >= 0 && !orderedTexture && frames.size() == 1) {
+      const Node& base = unit.nodes[unit.kid(unit.nodes[place], 0)];
+      if (base.ty == TABLE || (isArray(base.ty) && base.op != LOCAL)) return unsupported();
+      checkOrderedIndex(place, v, length);
+    } else if (invocation >= 0) return unsupported();
     else require(compare(O_LT, v, length, U64));
     return v;
   }
@@ -1016,7 +1031,8 @@ struct CpuLowering {
     if (!supported) return;
     const Node& n = unit.nodes[target];
     if (n.op == LOCAL) {
-      write(slot(n.a), value);
+      if (orderedLane >= 0 && frames.size() == 1) saveOrderedLocal(n.a, value);
+      else write(slot(n.a), value);
       return;
     }
     int base = unit.kid(n, 0);
@@ -1403,6 +1419,10 @@ struct CpuLowering {
         const Node& dst = unit.nodes[target];
         if (dst.op == LOCAL) {
           lanes(active, [&] { writeOrderedLocal(dst.a, rhs); });
+          return active;
+        }
+        if (!storageTarget(target)) {
+          lanes(active, [&] { store(target, expression(rhs)); });
           return active;
         }
         StoragePlace place = storagePlace(target);

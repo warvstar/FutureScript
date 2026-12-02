@@ -67,6 +67,27 @@ words = u32s([1, 2, 3, 4, 5, 6, 7, 8, 9])
 gpuDispatch(loop, {workgroups: 2, groups: {Words: {a: words.as(u32s, 0, 8), b: words.as(u32s, 4, 8)}}, threads: 1, lanes: 4})
 print(words)  // expect: u32s[22, 117, 116, 58, 118, 99, 98, 48, 47]
 
+gpu compute(4) fn localStage(id: ComputeIn, io: Words) {
+  var weights = u32s(3)
+  weights[id.x % 3] = io.a[id.x] + 10
+  io.b[id.x] = weights[id.x % 3]
+  io.a[id.x] = io.b[id.x] * 2
+}
+words = u32s([1, 2, 3, 4, 5])
+gpuDispatch(localStage, {workgroups: 1, groups: {Words: {a: words.as(u32s, 0, 4), b: words.as(u32s, 4, 4)}}, lanes: 4})
+print(words)  // expect: u32s[22, 24, 26, 28, 14]
+
+gpu compute(4) fn localFault(id: ComputeIn, io: Words) {
+  var weights = u32s(2)
+  io.a[id.x] += 10
+  weights[id.x % 3] = io.b[id.x]
+  io.b[id.x] = weights[0]
+}
+words = u32s([1, 2, 3, 4, 5])
+try { gpuDispatch(localFault, {workgroups: 1, groups: {Words: {a: words.as(u32s, 0, 4), b: words.as(u32s, 4, 4)}}, lanes: 4}) }
+catch e { print(e.has("index 2 of a list of 2")) }  // expect: true
+print(words)  // expect: u32s[11, 12, 13, 14, 5]
+
 gpu fn score(io: Words, i: u32, seed: u32): u32 {
   var value = io.b[i] * 2
   return value + seed

@@ -3683,7 +3683,7 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
       vmEnter(orderedCode, frame);
       if (fault.failure.node >= 0) {
         orderedFailure = fault.failure;
-        if (verbose) fprintf(stderr, "[fut] gpu CPU: ordered batch stopped at a storage bounds error\n");
+        if (verbose) fprintf(stderr, "[fut] gpu CPU: ordered batch stopped at a bounds error\n");
         return true;
       }
     }
