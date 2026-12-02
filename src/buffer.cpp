@@ -156,6 +156,13 @@ template <char ET> V n_buf(V a) {
   }
   ERR("@argument %s() expects a length, a list%s or a buffer, got %s", bufName(ET), ET == 'b' ? ", a str" : "", typeName(a));
 }
+void repeatBytes(uint8_t* bytes, size_t filled, size_t length) {
+  while (filled < length) {
+    size_t count = std::min(filled, length - filled);
+    memcpy(bytes + filled, bytes, count);
+    filled += count;
+  }
+}
 V b_fill(V b, V v) {  // b.fill(x) -> b: every element x
   Buf* h = live(b);
   touch(h);
@@ -163,14 +170,23 @@ V b_fill(V b, V v) {  // b.fill(x) -> b: every element x
   put(h->et, h->p, 0, v);
   size_t element = bufElem(h->et);
   if (element == 1) memset(h->p + 1, h->p[0], h->n - 1);
+  else repeatBytes(h->p, element, h->n * element);
+  return b;
+}
+V b_fillPattern(V b, V pattern) {
+  Buf* dst = live(b);
+  if (!is(pattern, K::Buf)) ERR("@argument fillPattern() expects a buffer of the same type");
+  const Buf* src = live(pattern);
+  if (src->et != dst->et) ERR("@argument fillPattern() expects a buffer of the same type");
+  if (dst->n && !src->n) ERR("@argument fillPattern() expects a nonempty pattern for a nonempty buffer");
+  touch(dst);
+  if (!dst->n) return b;
+  size_t element = bufElem(dst->et), length = dst->n * element;
+  size_t head = std::min(src->n, dst->n) * element;
+  if (head == 1) memset(dst->p, src->p[0], length);
   else {
-    // The first store checked and rounded the value. Repeat its exact bytes.
-    size_t bytes = h->n * element;
-    for (size_t filled = element; filled < bytes;) {
-      size_t count = std::min(filled, bytes - filled);
-      memcpy(h->p + filled, h->p, count);
-      filled += count;
-    }
+    memmove(dst->p, src->p, head);  // the pattern can overlap its destination
+    repeatBytes(dst->p, head, length);
   }
   return b;
 }
@@ -385,7 +401,8 @@ V bufLend(BufRef ref) {
 }
 void bufInit() {
   native<n_buf<'d'>>("f64s"), native<n_buf<'f'>>("f32s"), native<n_buf<'u'>>("u32s"), native<n_buf<'i'>>("i32s"), native<n_buf<'b'>>("u8s");
-  method<b_fill>(K::Buf, intern("fill")), method<b_allEqual>(K::Buf, intern("allEqual")),
+  method<b_fill>(K::Buf, intern("fill")), method<b_fillPattern>(K::Buf, intern("fillPattern")),
+      method<b_allEqual>(K::Buf, intern("allEqual")),
       method<b_toList>(K::Buf, intern("toList")), method<b_slice>(K::Buf, intern("slice")),
       method<b_bytes>(K::Buf, intern("bytes")), method<b_text>(K::Buf, intern("text"));
   method<b_as>(K::Buf, intern("as"), 2);

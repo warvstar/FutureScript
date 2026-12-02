@@ -158,6 +158,18 @@ test "f64s hold any number, and fill, toList, bytes" {
   expect err(fn() { i32s(2).fill(0.5) }).has("whole numbers")
 }
 
+test "fillPattern repeats the original bits even when the pattern overlaps" {
+  var words = u32s([0x80000000, 0x7fa12345, 3, 4, 5, 6])
+  var pattern = words.as(f32s, 0, 2)
+  var output = words.as(f32s, 4, 5)
+  output.fillPattern(pattern)
+  expect words.toList() == [0x80000000, 0x80000000, 0x7fa12345, 0x80000000, 0x7fa12345, 0x80000000]
+  expect errorOf(fn() { words.fillPattern(u8s(2)) }).has("same type")
+  expect errorOf(fn() { words.fillPattern(u32s(0)) }).has("nonempty pattern")
+  expect errorOf(fn() { atomic { words.fillPattern(u32s([9])); throw "rolled back" } }).has("rolled back")
+  expect words[2] == 0x7fa12345
+}
+
 test "allEqual compares buffer elements, including after a full batch" {
   var words = u32s(257).fill(0xffffffff)
   expect words.allEqual() && u8s(0).allEqual()
