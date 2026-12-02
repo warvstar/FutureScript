@@ -7,6 +7,7 @@
 #include "compile.h"
 #include "wasm.h"
 using namespace wa;
+extern bool interpMode;
 
 struct Gen : CState {
   struct Cond {};  // a condition is an i32 left on the wasm stack
@@ -396,6 +397,9 @@ struct Gen : CState {
   // which a NaN (any non-number) fails; a fraction truncates, as in rt_geti. A buffer of any type too (buffer.cpp).
   // Else, and for stores inside a transaction (which save the list or buffer first), the helper.
   void index(bool store) {
+    // The interpreter pays for each bytecode instruction. Let a single
+    // runtime call perform the typed buffer checks and access.
+    if (interpMode && indexEt) return helper(store ? H_SETI : H_GETI);
     int ic = cache();  // its key is zeroed when the index isn't a list's fast path (the optimizing tier's feedback)
     F->indexSites.push_back(ic);
     auto missed = [&] { vmb(), i64c(0), mem(I64_STORE, 3, vo(&vm->ics[ic])); };
