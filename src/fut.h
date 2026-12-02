@@ -148,9 +148,12 @@ enum class K : uint8_t { Str, List, Fn, Class, Inst, Map, Clo, Fiber, Ref, Chan,
 // `zero` stays 0 for that compare (mark bits live in the GC's side bitmap, not here).
 // typed: bit 0, a list or map that has its element type (types.cpp); FROZEN, a parallel for's copy of a value from
 // outside its body, which it may read and not change (touch raises). The inline stores test it along with the kind
-// (and the field cache's key holds it), so a store to either goes to its helper.
+// (and the field cache's key holds it), so a store to either goes to its helper. FRESH: a list or map a literal made
+// where it meets a type (a call's argument, a typed var's value, a typed fn's result), which nothing else holds yet: a
+// check may convert the numbers in it in place (an f32 rounded, a u64 or i64 made one; types.cpp). A store clears it.
 struct Obj { K kind; uint8_t typed; uint16_t nslots; u32 cid; };
-constexpr uint8_t FROZEN = 0x80;
+constexpr uint8_t FROZEN = 0x80, FRESH = 0x04;
+constexpr uint64_t LIT_FRESH = 1 << 20;  // H_LIST's and H_MAP's count | this: the literal is FRESH
 struct Str : Obj {
   static constexpr K KIND = K::Str;
   u32 len, hash;
@@ -929,12 +932,13 @@ inline ObjCheck objCheck(uint64_t t) {
     return {int(d->k == 'L' ? K::List : K::Map), -1, d->k == 'L' ? LIST_ETYPE : MAP_ETYPE, r};
   return {};
 }                          // a named type's definition (TY_OPT kept); else t
+V* mapField(Map* m, int sym);                               // m's value under the key named sym, if any (rt.cpp)
 bool fieldOf(V o, int sym, V* out, bool* method);          // o's field or key named sym, or its method (rt.cpp)
 bool typeAccepts(uint64_t type, V v, int site = -1);  // site: a check at run time, which gives the lists and maps it passes their element type
 // v, which passed type t, as t stores it: an f32 rounded to the nearest f32, a u64 or i64 made a Wide (a number, or the
 // other kind's); else v itself
 V typeConvert(uint64_t t, V v);
-void typeWrite(Obj* o, V key, V v, void* ra);  // a store into a list or map that has its element type
+V typeWrite(Obj* o, V key, V v, void* ra);  // a store into a list or map that has its element type: v as it stores it
 int typeSite(const std::string& what, const std::string& type);  // what a check names when it fails: its number
 const std::string& typeSiteWhat(int site);                        // ... and back: "argument 'n' of half()"
 [[noreturn]] void typeFail(int site, V v, void* ra, uint64_t type = 0);  // type: to say which part failed

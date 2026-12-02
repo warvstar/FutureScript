@@ -695,6 +695,10 @@ ISO_LOCAL(charStrs);
 static V cached(V& slot, std::string_view s) { return slot ? slot : (slot = box(newStr(s))); }
 static V mapKey(uint64_t s) { return cached(growAt(keyStrs, s), symName(s)); }
 // What a shape type checks: o's field or key named s, if it has one (a map's key; an instance's field, or its method).
+V* mapField(Map* m, int s) {  // its value under the key named s, if it has one
+  long i = mapFind(m, mapKey((uint64_t)s));
+  return i >= 0 ? &m->e[i].second : nullptr;
+}
 bool fieldOf(V o, int s, V* out, bool* method) {
   if (is(o, K::Map)) {
     long i = mapFind(as<Map>(o), mapKey((uint64_t)s));
@@ -828,7 +832,8 @@ static V rt_geti(V a, V i) {
 static V rt_seti(V a, V i, V v) {
   if (is(a, K::Buf)) return touch(obj(a)), bufStore(a, i, v);
   if (is(a, K::Map)) {
-    if (obj(a)->typed & 1) typeWrite(obj(a), i, v, RA());
+    if (obj(a)->typed & FRESH) obj(a)->typed &= ~FRESH;
+    if (obj(a)->typed & 1) v = typeWrite(obj(a), i, v, RA());
     return touch(obj(a)), mapSet(as<Map>(a), i, v), v;
   }
   if (!is(a, K::List)) ERR("@index cannot assign into %s", typeName(a));
@@ -839,7 +844,8 @@ static V rt_seti(V a, V i, V v) {
   }
   auto& l = as<List>(a)->v();
   size_t at = INDEX(i, l.size());
-  if (obj(a)->typed & 1) typeWrite(obj(a), NIL, v, RA());
+  if (obj(a)->typed & FRESH) obj(a)->typed &= ~FRESH;
+  if (obj(a)->typed & 1) v = typeWrite(obj(a), NIL, v, RA());
   return touch(obj(a)), l[at] = v;
 }
 static V rt_iter(V c, uint64_t i) {
@@ -858,13 +864,16 @@ static V rt_iter(V c, uint64_t i) {
   if (!is(c, K::Str)) ERR("@not-iterable cannot iterate over %s", typeName(c));
   return i < as<Str>(c)->len ? char1(c, i) : END;
 }
+// A list or map literal of n values (pairs); n | LIT_FRESH: one made where it meets a type (FRESH)
 static V rt_list(V* w, uint64_t n) {
   List* l = make<List>();
+  if (n & LIT_FRESH) l->typed |= FRESH, n &= ~LIT_FRESH;
   l->v().assign(w, w + n);
   return box(l);
 }
 static V rt_map(V* w, uint64_t n) {
   Map* m = make<Map>();
+  if (n & LIT_FRESH) m->typed |= FRESH, n &= ~LIT_FRESH;
   for (uint64_t i = 0; i < n; i++) mapSet(m, w[2 * i], w[2 * i + 1]);
   return box(m);
 }
@@ -1688,7 +1697,8 @@ static double sqrtOf(double x) { return std::sqrt(x); }
 static V n_floor(V v) { return eachOf<floorOf>(v, "floor"); }
 static V n_sqrt(V v) { return eachOf<sqrtOf>(v, "sqrt"); }
 static V l_push(V l, V v) {
-  if (obj(l)->typed & 1) typeWrite(obj(l), NIL, v, RA());
+  if (obj(l)->typed & FRESH) obj(l)->typed &= ~FRESH;  // (a list pushed onto is in use: no longer a literal's)
+  if (obj(l)->typed & 1) v = typeWrite(obj(l), NIL, v, RA());
   touch(obj(l));
   List* o = as<List>(l);
   // true or false onto an empty list with no room: it holds bytes while it holds only those (List)

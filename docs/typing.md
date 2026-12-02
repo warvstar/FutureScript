@@ -59,7 +59,16 @@ boundary, trusted inside; slow paths are visible. Made precise:
     checked like a boundary; a str under `+` still concatenates.
   - At a boundary (argument, return, typed var or field, buffer element, `list<T>`) a value of another type converts:
     to an integer type it must be whole and in range, else `[type]` (today's check, kept); to f32 or f16 it rounds.
-    A known float going into an integer place is a compile error: write `u32(x)`, so truncation is always visible.
+    A num going into an integer place converts when it runs, if whole (Julia's rule: `var n: num = 6` passes to a u32
+    parameter; 2.5 raises). An f32, or a literal that isn't whole, going into one is a compile error: write `u32(x)`,
+    so truncation is always visible. (Go, Rust and Swift make a num there an error too; it would flag every num
+    counter that reaches a u32, for no truncation it prevents.)
+  - Inside a list, map or shape (Julia's and Dart's rule, not a deep copy): a literal written where the type is
+    converts in place, since nothing else holds it yet (a call's argument, a typed var's value, a typed fn's result:
+    `sum([1, 2])`, `var ks: list<u64> = [2 ** 63, 18446744073709551615]`); a list or map that keeps its type converts
+    what is stored into it; anything else is checked, not converted, since other code may hold it: a number in a
+    `list<u64>` raises, naming the fix (write the literal there, or `lists.map(xs, u64)`). An f32 inside one may be
+    any number (f32 arithmetic rounds it when it meets it, as a gpu fn's storage reads it).
   - `num(x) f32(x) f16(x) u32(x) i32(x) u64(x) i64(x)` convert as WGSL does: float to integer truncates toward zero
     and saturates; integer to integer wraps.
 - **Arithmetic.** Integer `+ - *` wrap, `/` truncates toward zero, `%` floored as fut's, shifts mask by the width,
@@ -284,8 +293,7 @@ Step 3, under way:
   across the CPU ways bit for bit; the device's f32 differs where WGSL lets it (it contracted `a * b + c` into an fma,
   and divides to 2.5 ulp), so those cases show the device's values and don't compare them. `num_arith` stays split:
   plain num is f64 by design.
-- Not yet for f32: a value inside a shape or `list<f32>` is checked to be a number, not rounded (that would copy it);
-  an f32 field's store always takes the helper. A loop of f32 arithmetic is about 3x a num loop optimized (5M rounds
+- Not yet for f32: an f32 field's store always takes the helper. A loop of f32 arithmetic is about 3x a num loop optimized (5M rounds
   of `s = s * k + 0.5`: 32 against 11 ms): each rounding is a double-float-double conversion on the dependency chain;
   the IR F32 kind (f32s in single registers, rounding free) removes it.
 - Decided on the way: a local declared without a type and set from a bare literal (`var s = 0`) stays untyped (it
@@ -308,8 +316,18 @@ Step 3, under way:
   mean two things, and tier 1 proves an operand of `<` or `&` a number when the other side is one (`proveOperands`),
   which a silent adapt would break. `==` and `-k` work either way. `expect` compares as typed code does.
 - Not yet for u64/i64: every operation allocates a box (an FNV-64 loop: one box per step); the IR I64 kind keeps them
-  in registers, boxing where one escapes. A literal past 2^53 as a call's argument rounds (`f(u64(...))` is exact). A
-  number inside a `list<u64>` or a shape passes, not converted (as f32's). No `u64s` buffer.
+  in registers, boxing where one escapes. A literal past 2^53 as a call's argument rounds (`f(u64(...))` is exact;
+  the compiler doesn't know the callee's types there), in a list literal argument too. No `u64s` buffer.
+- The float-int boundary and what lists, maps and shapes hold (the rules above): a float into an integer place
+  converts when it runs if whole; an f32 or a fraction there is a compile error (`intPlace`: a typed var's value or
+  store, a typed fn's result; not in gpu fns, whose `var k: u32 = x` truncates as WGSL's conversion does). A list or
+  map literal where it meets a type is made `FRESH` (`fut.h`; `rt_list`/`rt_map` take `n | LIT_FRESH`, so no extra
+  call), and the compiler gives its items' literals their element or field types (exact u64s). The check
+  (`types.cpp`'s `accepts`, `TOP`/`IN`/`LIT`) converts a FRESH one's numbers in place once it passes and clears the
+  flag; a store clears it too. Inside anything else a u64 or i64 must be a Wide already. A typed list's or map's store
+  converts (`typeWrite` gives the value stored). A literal only marks itself where a type it meets may convert
+  (`converts`), or as a call's argument (whose callee's types the compiler doesn't know). Benchmarks level.
+  `tests/opt_wide.fut`, `tests/specs/codes.fut`.
 
 ## Migration
 

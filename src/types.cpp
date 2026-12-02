@@ -77,8 +77,14 @@ static bool isFnType(uint64_t t) { t = typeResolve(t) & ~TY_OPT; return t == TY_
 // check passes are tagged once the whole check has: tags collects them. An alternative of a union tags nothing,
 // since a value could pass more than one.
 using Tags = std::vector<std::pair<Obj*, uint64_t>>;
-// depth: compound types nest (and named ones recurse), so data nested deeper than this is taken on trust.
-static bool accepts(uint64_t t, V v, int depth, Tags* tags = nullptr) {
+// Where a value is: at the boundary itself (TOP: a number there converts, typeConvert), inside a list, map or shape
+// (IN: what it holds must already be what the type says, since others may hold it too: a u64 there is a Wide), or
+// inside one a literal just made (LIT, FRESH: it converts in place once the check passes).
+enum Where { TOP, IN, LIT };
+static Where inside(Obj* o) { return o->typed & FRESH ? LIT : IN; }
+// depth: compound types nest (and named ones recurse), so data nested deeper than this is taken on trust. lits: the
+// literals' containers that passed (to convert in place).
+static bool accepts(uint64_t t, V v, int depth, Tags* tags = nullptr, Where at = TOP, Tags* lits = nullptr) {
   if (v == NIL && (t & TY_OPT)) return true;
   switch (t & 15) {
     case TY_ANY: return true;
@@ -98,7 +104,7 @@ static bool accepts(uint64_t t, V v, int depth, Tags* tags = nullptr) {
     }
     case TY_NAMED: {
       uint64_t r = typeResolve(t);
-      return (r & 15) != TY_NAMED && (depth > 64 || accepts(r, v, depth + 1, tags));
+      return (r & 15) != TY_NAMED && (depth > 64 || accepts(r | (t & TY_OPT), v, depth + 1, tags, at, lits));
     }
     case TY_EXT: {
       const TypeDesc* d = typeDesc(t);
@@ -106,7 +112,7 @@ static bool accepts(uint64_t t, V v, int depth, Tags* tags = nullptr) {
       if (depth > 64) return true;
       switch (d->k) {
         case 'u':
-          for (uint64_t a : d->alts) if (accepts(a, v, depth + 1)) return true;
+          for (uint64_t a : d->alts) if (accepts(a, v, depth + 1, nullptr, at)) return true;
           return false;
         case 'l':
           if (d->lit == 's') return is(v, K::Str) && as<Str>(v)->sv() == d->s;
@@ -114,23 +120,27 @@ static bool accepts(uint64_t t, V v, int depth, Tags* tags = nullptr) {
           return v == d->v;
         case 's': {
           if (!is(v, K::Map) && !is(v, K::Inst)) return false;
+          Where in = inside(obj(v));
           for (auto& [f, ft] : d->fields) {
             V x = NIL;
             bool m = false, has = fieldOf(v, f, &x, &m);
             if (m) { if (isFnType(ft)) continue; return false; }  // a method: what a fn (or any) field asks for
-            if (!accepts(ft, has ? x : NIL, depth + 1, tags)) return false;
+            if (!accepts(ft, has ? x : NIL, depth + 1, tags, in, lits)) return false;
           }
+          if (lits && in == LIT) lits->push_back({obj(v), t});
           return true;
         }
-        case 'g': return isNum(v);  // (an f32: any number, rounded where it is stored)
+        // an f32: any number, rounded where it is stored (inside another's list or shape it stays as it is: a number
+        // all the same, which f32 arithmetic rounds when it meets it, as a gpu fn's storage reads it)
+        case 'g': return isNum(v);
         case 'w': return isNum(v) && num(v) >= 0 && num(v) < 4294967296.0 && num(v) == std::trunc(num(v));
         case 'j': return isNum(v) && num(v) >= -2147483648.0 && num(v) < 2147483648.0 && num(v) == std::trunc(num(v));
         // a u64 or i64: one (or the other kind's, in range), or a number whole and in range, which converts where it is
-        // stored (typeConvert; one inside a list or a shape is left a number)
+        // stored (typeConvert), or inside a literal's list, map or shape (which converts it in place)
         case 'Q': return is(v, K::Wide) ? !as<Wide>(v)->sign() || !(as<Wide>(v)->v >> 63)
-                                        : isNum(v) && num(v) >= 0 && num(v) < 18446744073709551616.0 && num(v) == std::trunc(num(v));
+                                        : at != IN && isNum(v) && num(v) >= 0 && num(v) < 18446744073709551616.0 && num(v) == std::trunc(num(v));
         case 'J': return is(v, K::Wide) ? as<Wide>(v)->sign() || !(as<Wide>(v)->v >> 63)
-                                        : isNum(v) && num(v) >= -9223372036854775808.0 && num(v) < 9223372036854775808.0 && num(v) == std::trunc(num(v));
+                                        : at != IN && isNum(v) && num(v) >= -9223372036854775808.0 && num(v) < 9223372036854775808.0 && num(v) == std::trunc(num(v));
         case 'X': {  // a matrix: a list of its n columns, each an f32s of n
           if (!is(v, K::List) || as<List>(v)->v().size() != (size_t)d->n) return false;
           for (V c : as<List>(v)->v()) if (!is(c, K::Buf) || as<Buf>(c)->et != 'f' || as<Buf>(c)->n != (size_t)d->n) return false;
@@ -141,8 +151,10 @@ static bool accepts(uint64_t t, V v, int depth, Tags* tags = nullptr) {
           List* l = as<List>(v);
           uint64_t code = typeResolve(t) & ~TY_OPT;
           if ((l->typed & 1) && l->etype == code) return true;
-          for (V x : l->v()) if (!accepts(d->elem, x, depth + 1, tags)) return false;
+          Where in = inside(l);
+          for (V x : l->v()) if (!accepts(d->elem, x, depth + 1, tags, in, lits)) return false;
           if (tags && !(l->typed & (1 | FROZEN))) tags->push_back({l, code});  // (a frozen one never changes: nothing to check)
+          if (lits && in == LIT) lits->push_back({l, code});
           return true;
         }
         case 'M': {
@@ -150,9 +162,11 @@ static bool accepts(uint64_t t, V v, int depth, Tags* tags = nullptr) {
           Map* m = as<Map>(v);
           uint64_t code = typeResolve(t) & ~TY_OPT;
           if ((m->typed & 1) && m->etype == code) return true;
+          Where in = inside(m);
           for (auto& [k, x] : m->e)
-            if (!accepts(d->key, k, depth + 1, tags) || !accepts(d->elem, x, depth + 1, tags)) return false;
+            if (!accepts(d->key, k, depth + 1, tags, IN) || !accepts(d->elem, x, depth + 1, tags, in, lits)) return false;
           if (tags && !(m->typed & (1 | FROZEN))) tags->push_back({m, code});
+          if (lits && in == LIT) lits->push_back({m, code});
           return true;
         }
       }
@@ -161,10 +175,23 @@ static bool accepts(uint64_t t, V v, int depth, Tags* tags = nullptr) {
   }
   return false;
 }
+// A literal's container that passed: its numbers as the type stores them (inner ones first: lits is in that order)
+static void convertLit(Obj* o, uint64_t t) {
+  o->typed &= ~FRESH;
+  const TypeDesc* d = typeDesc(t);
+  if (!d) return;
+  if (d->k == 'L') for (V& x : ((List*)o)->v()) x = typeConvert(d->elem, x);
+  else if (d->k == 'M') for (auto& [k, x] : ((Map*)o)->e) x = typeConvert(d->elem, x);
+  else if (d->k == 's' && o->kind == K::Map)
+    for (auto& [f, ft] : d->fields)
+      if (V* x = mapField((Map*)o, f)) *x = typeConvert(ft, *x);
+}
 bool typeAccepts(uint64_t t, V v, int site) {
   if (site < 0) return accepts(t, v, 0);
-  Tags tags;
-  if (!accepts(t, v, 0, &tags)) return false;
+  Tags tags, lits;
+  if (!accepts(t, v, 0, &tags, TOP, &lits)) return false;
+  for (auto [o, code] : lits) convertLit(o, code);
+  if (isObj(v) && (obj(v)->typed & FRESH)) obj(v)->typed &= ~FRESH;  // (a literal that passed is held now)
   for (auto [o, code] : tags) {
     o->typed |= 1;
     if (o->kind == K::List) ((List*)o)->etype = code, ((List*)o)->esite = site;
@@ -243,16 +270,25 @@ static std::string why(uint64_t t, V v, int depth, const std::string& at) {
   if (!d || depth > 8 || (v == NIL && (t & TY_OPT))) return "";
   auto inner = [&](uint64_t et, V x, const std::string& here) {
     std::string w = why(et, x, depth + 1, here);
-    return w.empty() ? here + " must be " + typeText(et) + ", got " + describe(x) : w;
+    if (!w.empty()) return w;
+    w = here + " must be " + typeText(et) + ", got " + describe(x);
+    const TypeDesc* ed = isNum(x) ? typeDesc(typeResolve(et) & ~TY_OPT) : nullptr;
+    if (ed && (ed->k == 'Q' || ed->k == 'J') && accepts(et, x, 0)) {  // (one it would convert at the boundary)
+      const char* k = ed->k == 'Q' ? "u64" : "i64";
+      w += std::string(" (a number inside a list, map or shape stays as it is, since other code may hold it too: write the ") +
+           "literal where the type is, var xs: list<" + k + "> = [...], or convert each, lists.map(xs, " + k + "))";
+    }
+    return w;
   };
   if (d->k == 's' && (is(v, K::Map) || is(v, K::Inst))) {
+    Where in = inside(obj(v));
     for (auto& [f, ft] : d->fields) {
       V x = NIL;
       bool m = false, has = fieldOf(v, f, &x, &m);
       if (m && isFnType(ft)) continue;
       std::string here = at + "." + symName(f);
       if (m) return here + " is a method, but the type wants " + typeText(ft);
-      if (accepts(ft, has ? x : NIL, 0)) continue;
+      if (accepts(ft, has ? x : NIL, 0, nullptr, in)) continue;
       if (has) return inner(ft, x, here);
       std::string near;
       if (is(v, K::Map))
@@ -264,13 +300,13 @@ static std::string why(uint64_t t, V v, int depth, const std::string& at) {
   if (d->k == 'L' && is(v, K::List)) {
     auto& l = as<List>(v)->v();
     for (size_t i = 0; i < l.size(); i++)
-      if (!accepts(d->elem, l[i], 0)) return inner(d->elem, l[i], at + "[" + std::to_string(i) + "]");
+      if (!accepts(d->elem, l[i], 0, nullptr, inside(obj(v)))) return inner(d->elem, l[i], at + "[" + std::to_string(i) + "]");
   }
   if (d->k == 'M' && is(v, K::Map))
     for (auto& [k, x] : as<Map>(v)->e) {
       std::string here = at + "[" + toStr(k, true) + "]";
-      if (!accepts(d->key, k, 0)) return "the key " + toStr(k, true) + (at.empty() ? "" : " of " + at) + " must be " + typeText(d->key);
-      if (!accepts(d->elem, x, 0)) return inner(d->elem, x, here);
+      if (!accepts(d->key, k, 0, nullptr, IN)) return "the key " + toStr(k, true) + (at.empty() ? "" : " of " + at) + " must be " + typeText(d->key);
+      if (!accepts(d->elem, x, 0, nullptr, inside(obj(v)))) return inner(d->elem, x, here);
     }
   if (d->k == 'u' && !accepts(t, v, 0)) {  // the alternative of the value's own kind, when only one fits that kind
     const TypeDesc* only = nullptr;
@@ -299,17 +335,17 @@ void typeFail(int site, V v, void* ra, uint64_t t) {
   rtError(ra, "@type %s must be %s, got %s", s.what.c_str(), want.c_str(), describe(v).c_str());
 }
 // A store into a list (key nil) or map that has its element type. The value stored gets tagged as a check would.
-void typeWrite(Obj* o, V key, V v, void* ra) {
+V typeWrite(Obj* o, V key, V v, void* ra) {
   bool list = o->kind == K::List;
   uint64_t code = list ? ((List*)o)->etype : ((Map*)o)->etype;
   int site = list ? ((List*)o)->esite : ((Map*)o)->esite;
   const TypeDesc* d = typeDesc(code);
-  if (!d) return;
+  if (!d) return v;
   auto since = [&] { return "it has been " + typeText(code) + " since it passed as " + sites[site].what; };
   if (!list && !accepts(d->key, key, 0))
     rtError(ra, "@type cannot use %s as a key of this map: %s, so its keys must be %s", describe(key).c_str(), since().c_str(),
             typeText(d->key).c_str());
-  if (typeAccepts(d->elem, v, site)) return;
+  if (typeAccepts(d->elem, v, site)) return typeConvert(d->elem, v);  // (a number stored converts, as at any boundary)
   std::string w = why(d->elem, v, 0, "");
   rtError(ra, "@type cannot store %s in this %s: %s, so what it holds must be %s%s", describe(v).c_str(), list ? "list" : "map",
           since().c_str(), typeText(d->elem).c_str(), (w.empty() ? "" : " (" + w + ")").c_str());

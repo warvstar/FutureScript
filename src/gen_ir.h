@@ -215,9 +215,10 @@ struct Gen : CState {
     if (window >= 0) {  // collect(base, n, h): x0 = &slot[base], x1 = n
       int n = fn.R(rd(1));
       if (h != H_LIST && h != H_MAP && h != H_PRINTARGS) no("a helper over slots");
-      if (fn.ins[n].op != ir::CONST || fn.ins[n].k > 64) no("a long list");
+      int64_t count = fn.ins[n].k & ~(int64_t)LIT_FRESH;  // (k keeps LIT_FRESH, for the helper)
+      if (fn.ins[n].op != ir::CONST || count > 64) no("a long list");
       ir::Ins c{.op = ir::COLLECT, .sub = (uint8_t)h, .k = fn.ins[n].k};  // (a map's n: pairs)
-      for (int i = 0; i < (int)fn.ins[n].k * (h == H_MAP ? 2 : 1); i++) c.args.push_back(fn.read(1000 + window + i));
+      for (int i = 0; i < (int)count * (h == H_MAP ? 2 : 1); i++) c.args.push_back(fn.read(1000 + window + i));
       window = -1;
       return wr(0, add(std::move(c)));
     }

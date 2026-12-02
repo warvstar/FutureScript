@@ -629,6 +629,36 @@ struct Compiler : Gen, Namespaces {
   // Any other stays a number (one that fits converts exactly where it is stored; with nothing to meet, a literal is a
   // num, rounded once).
   char wantWide = 0;  // what the next literal meets, if a u64 or i64: primary() takes it (unary()'s -, simpleOperand())
+  // A list or map literal where it meets a type (litMark: a call's argument, a typed var's value, a typed fn's result)
+  // is made FRESH, so the check converts its numbers in place (types.cpp); litType: that type, when the compiler
+  // knows it, whose element (or field) types its items' literals meet in turn (exact u64s). primary() takes both.
+  bool litMark = false;
+  uint64_t litType = 0;
+  struct LitIn { bool mark = false, known = false; uint64_t t = 0; } litIn;  // a literal's items (exprList takes it)
+  // Whether a value of type t may hold a number a check converts (an f32, u64 or i64, anywhere inside)
+  static bool converts(uint64_t t, int depth = 0) {
+    const TypeDesc* d = t && depth < 8 ? typeDesc(typeResolve(t) & ~TY_OPT) : nullptr;
+    if (!d) return false;
+    switch (d->k) {
+      case 'g': case 'Q': case 'J': return true;
+      case 'L': case 'M': return converts(d->elem, depth + 1);
+      case 's': for (auto& [f, ft] : d->fields) if (converts(ft, depth + 1)) return true; return false;
+      case 'u': for (uint64_t a : d->alts) if (converts(a, depth + 1)) return true; return false;
+    }
+    return false;
+  }
+  // the next value meets type t (a literal's item: of a known type, or else (outer 0) one a call may check)
+  void meet(uint64_t t, bool known = true) { wantWide = wideOf(t), litMark = known ? converts(t) : true, litType = t; }
+  void unmeet() { wantWide = 0, litMark = false, litType = 0; }
+  // x0 (of kind ek) goes where integer type t is stored: an f32, or a literal that isn't whole, is a compile error (a
+  // num converts when it runs, if whole: docs/typing.md), so truncation is always written (u32(x))
+  void intPlace(uint64_t t, const char* p, int line, const std::string& what) {
+    char w = t && !tiering && !gpuBody ? wholeType(t) : 0;  // (a gpu fn: wgsl.cpp's rules)
+    if (!w || (ek != 'g' && ek != 'f')) return;
+    const char* k = kindName(w);
+    if (ek == 'g') failAt(p, line, "@mix %s is %s, and an f32 isn't one: convert it (%s(x) truncates)", what.c_str(), k, k);
+    failAt(p, line, "@mix %s is %s, and this number isn't whole", what.c_str(), k);
+  }
   static char wideOf(uint64_t t) { char w = t ? wholeType(t) : 0; return w == 'Q' || w == 'J' ? w : 0; }
   bool wideLit(const Tok& t, bool neg, char want, bool make = true) {
     if (!want) return false;
@@ -1257,6 +1287,8 @@ struct Compiler : Gen, Namespaces {
   // window), and the result is -1
   int exprList(int close, bool keepLast = false, std::vector<ArgVal>* vals = nullptr, std::vector<int>* origins = nullptr, bool spread = false) {
     int n = 0, start = F->depth, all = -1;  // all: the slot of the list, once a ... is met
+    LitIn li = std::exchange(litIn, {});
+    if (close == ')') li = {true, false, 0};  // (a call's argument: its callee may check it)
     if (!accept(close)) {
       do {
         bool many = at(T_SPREAD);
@@ -1265,7 +1297,9 @@ struct Compiler : Gen, Namespaces {
         if (many && all < 0) collect(start, n, H_LIST), st(0, all = slot());  // the values so far
         ArgVal a{0, false, cur.p, cur.line};
         Tok first = cur;
+        if (li.mark && !many) meet(li.t, li.known);
         a.num = expr(1, vals ? &a.path : nullptr);
+        unmeet();
         if (all >= 0) {  // spread@add(list, value, all of it?)
           int v = slot();
           st(0, v);
@@ -1809,18 +1843,25 @@ struct Compiler : Gen, Namespaces {
     return close;
   }
   void collect(int base, int n, int h) { addsp(0, base), imm(1, n), helper(h), F->depth = base; }  // list/map from slots
-  void mapLit() {  // {key: value, name: value}; a bare name before ':' is a string key, keywords too ({class: "x"}),
+  // mark, lt: what it meets (litMark, litType): a map's values or a shape's fields meet their types
+  void mapLit(bool mark = false, uint64_t lt = 0) {  // {key: value, name: value}; a bare name before ':' is a string key, keywords too ({class: "x"}),
     int base = F->depth, n = 0;  // except the ones that are values (true false nil self)
+    const TypeDesc* d = lt ? typeDesc(typeResolve(lt) & ~TY_OPT) : nullptr;
     if (!accept('}')) {
       do {
         bool value = atKw(K_true) || atKw(K_false) || atKw(K_nil) || atKw(K_self);
-        if (at(T_ID) && !value && peekIs(':')) next(), konst(symName(prev.sym));
+        int key = -1;
+        if (at(T_ID) && !value && peekIs(':')) next(), key = prev.sym, konst(symName(prev.sym));
         else expr();
-        st(0, slot()), expect(':'), expr(), st(0, slot()), n++;
+        st(0, slot()), expect(':');
+        uint64_t vt = d && d->k == 'M' ? d->elem : 0;
+        if (d && d->k == 's' && key >= 0) for (auto& [f, ft] : d->fields) if (f == key) vt = ft;
+        if (mark) meet(vt, lt != 0);
+        expr(), unmeet(), st(0, slot()), n++;
       } while (accept(','));
       expect('}');
     }
-    collect(base, n, H_MAP);
+    collect(base, n | (mark && n ? (int)LIT_FRESH : 0), H_MAP);
   }
   Fn* lambda(const Tok& t, bool arrow = false, int sym = -1, int parVar = -1, int binding = -1) {  // fn(params) { body }: captures enclosing locals by value into the closure
     if (tiering) {  // tier 1 compiled it: the same closure of its Fn, and the parse goes on past its body
@@ -2144,6 +2185,8 @@ struct Compiler : Gen, Namespaces {
   // ---- expressions: result in x0 ----
   LV primary() {
     char want = std::exchange(wantWide, 0);
+    bool mark = std::exchange(litMark, false);
+    uint64_t lt = std::exchange(litType, 0);
     next();
     Tok t = prev;
     const char* start = t.p;
@@ -2157,9 +2200,15 @@ struct Compiler : Gen, Namespaces {
       case T_STR: return strLit(t), typedValue(TY_STR);
       case '(': { LV v; v.num = expr(1, &v.path), v.kind = ek; return expect(')'), v; }
       case '{': if (F->loop) slow(t.p, t.line, "slow-alloc", "a map literal makes a new map each time round the loop");
-        return mapLit(), literalEnd = prevEnd, typedValue(TY_MAP);
+        return mapLit(mark, lt), literalEnd = prevEnd, typedValue(TY_MAP);
       case '[': if (F->loop) slow(t.p, t.line, "slow-alloc", "a list literal makes a new list each time round the loop");
-      { int base = F->depth, n = exprList(']', false, nullptr, nullptr, true); return n >= 0 ? collect(base, n, H_LIST) : void(), literalEnd = prevEnd, typedValue(TY_LIST); }
+      {
+        const TypeDesc* d = lt ? typeDesc(typeResolve(lt) & ~TY_OPT) : nullptr;
+        litIn = {mark, lt != 0, d && d->k == 'L' ? d->elem : 0};
+        int base = F->depth, n = exprList(']', false, nullptr, nullptr, true);
+        if (n >= 0) collect(base, n | (mark && n ? (int)LIT_FRESH : 0), H_LIST);
+        return literalEnd = prevEnd, typedValue(TY_LIST);
+      }
       case T_ID: break;
       case T_SPREAD: failAt(t.p, t.line, "@syntax ...xs spreads a list into a call's arguments or a list's items, not here");
       default: failAt(t.p, t.line, t.t == T_EOF ? "@syntax unexpected end of file" : "@syntax unexpected '%c'", t.t);
@@ -2736,9 +2785,10 @@ struct Compiler : Gen, Namespaces {
           Tok v = cur;
           int path = 0, vpath = 0;
           bool inherit = !top && !annotated, checked = init && ty.code && !tiering;  // inherit: an untyped local takes the value's type
-          wantWide = init ? wideOf(ty.code) : 0;
+          if (init) meet(ty.code);
           bool num = init ? expr(1, inherit || checked ? &vpath : nullptr) : (imm(0, NIL), false);
-          wantWide = 0;
+          unmeet();
+          if (init) intPlace(ty.code, v.p, v.line, what);
           if (inherit) path = vpath;
           if (ty.code && num && (ty.code & 15) != TY_NUM && ((ty.code & 15) <= TY_CLS || (ty.code & 15) == TY_BUF)) diagnose(v.p, v.line, "@type %s is %s, but its initial value is a number", what.c_str(), ty.text.c_str());
           else if (checked && !num) expects.push_back({ty.code, 0, -1, {vpath, false, v.p, v.line}, what, file, srcStart});
@@ -2795,9 +2845,10 @@ struct Compiler : Gen, Namespaces {
         {
           ArgVal rv{0, false, cur.p, cur.line};
           bool bare = at('}') || at(T_EOF) || cur.nl, typed = F->retTy && !tiering && !gpuBody;
-          wantWide = bare ? 0 : wideOf(F->retTy);
+          if (!bare) meet(F->retTy);
           bool n = bare ? (imm(0, NIL), false) : expr(1, typed ? &rv.path : nullptr);
-          wantWide = 0;
+          unmeet();
+          if (typed && !bare) intPlace(F->retTy, rv.p, rv.line, typeSiteWhat(F->retSite));
           if (typed) {
             if (bare) rv.path = typedValue(TY_NILLIT).path, rv.p = prev.p, rv.line = prev.line;
             rv.num = n, expects.push_back({F->retTy, 0, -1, rv, typeSiteWhat(F->retSite), file, srcStart});
@@ -3207,9 +3258,9 @@ struct Compiler : Gen, Namespaces {
     }
     auto value = [&](bool lnum = false) {
       if (op >= 0) return rhs(op, 0, lnum, v.k == LV_LOCAL ? v.a : NOH, lk);
-      wantWide = wideOf(ty.first);
+      meet(ty.first);
       bool n = expr();
-      return wantWide = 0, n;
+      return unmeet(), n;
     };
     if (v.k == LV_SHARED) {
       LV t = v;
@@ -3222,9 +3273,10 @@ struct Compiler : Gen, Namespaces {
       if (op >= 0) load(t);
       ArgVal a{0, false, cur.p, cur.line};
       bool checked = op < 0 && ty.first && !tiering;
-      if (checked) wantWide = wideOf(ty.first);
+      if (checked) meet(ty.first);
       bool num = checked ? expr(1, &a.path) : value(t.num);
-      wantWide = 0;
+      unmeet();
+      if (checked) intPlace(ty.first, a.p, a.line, "'" + varName(v) + "'");
       if (checked) a.num = num, expects.push_back({ty.first, 0, -1, a, typeSiteWhat(ty.second), file, srcStart});
       if (F->loop && numType(ty.first) && !num) slow(a.p, a.line, "slow-check", "'" + varName(v) + "' is checked each time round the loop: its value's type isn't known here", a.path);
       storeCheck(ty, num);

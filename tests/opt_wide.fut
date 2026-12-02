@@ -48,3 +48,20 @@ fn maybe(x: u64?) { return x }
 var mw = []
 for r in 0..3000 { mw.push(maybe(r % 2 == 0 ? r : nil)) }
 print([typeOf(mw[2998]), mw[2999], typeOf(maybe(3))])  // expect: ["u64", nil, "u64"]
+// lists, maps and shapes: a literal written where the type is converts (exact past 2^53 where the compiler knows the
+// type); a typed list's stores convert; a number inside one built elsewhere is not a u64, and raises
+fn total(xs: list<u64>): u64 {
+  var s: u64 = 0
+  for x in xs { s += x }
+  return s
+}
+fn keyed(p: {k: u64, w: f32}) { return [p.k * p.k, p.w] }
+var ks: list<u64> = [1, 18446744073709551615]
+var nest: map<str, list<i64>> = {a: [-9223372036854775808, 5]}
+var tot = []
+for r in 0..3000 { tot.push(total([r, 4294967296])) ks.push(r) }
+print([ks[1], typeOf(ks[0]), typeOf(ks[3001]), tot[2999], nest["a"][0], typeOf(nest["a"][1])])  // expect: [18446744073709551615, "u64", "u64", 4294970295, -9223372036854775808, "i64"]
+print(keyed({k: 4294967296, w: 0.1}))  // expect: [0, 0.10000000149011612]
+var made = [1, 2]
+print(tryIt(fn() { return total(made) }))  // expect: argument 'xs' of total() must be list<u64>: [0] must be u64, got the number 1 (a number inside a list, map or shape stays as it is, since other code may hold it too: write the literal where the type is, var xs: list<u64> = [...], or convert each, lists.map(xs, u64))
+print([total([u64(1), u64(2)]), typeOf(made[0]), tryIt(fn() { ks.push(-1) })])  // expect: [3, "number", "cannot store the number -1 in this list: it has been list<u64> since it passed as var 'ks', so what it holds must be u64"]

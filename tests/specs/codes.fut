@@ -43,6 +43,10 @@ test "compile errors" {
   expect err("fn f(a: f32) \{ return a & 1 }").has("& | ^ << >> take whole numbers, and an f32 isn't one")
   expect err("fn f(a: u32, b: num) \{ return a * b }").has(" [mix]\n")
   expect err("fn f(a: u32) \{ return a % 4294967296 }").has("wrap already")
+  // a float into an integer place: an f32 or a fraction is a compile error (a num converts when it runs, if whole)
+  expect err("fn f(x: f32) \{ var k: u32 = x return k }").has("var 'k' is u32, and an f32 isn't one: convert it (u32(x) truncates)")
+  expect err("fn f(x: f32): i64 \{ return x }").has("the result of f() is i64, and an f32 isn't one")
+  expect err("fn f() \{ var k: u64 = 0 k = 2.5 return k }").has("'k' is u64, and this number isn't whole")
 }
 
 // What compiles but may cost, as fut check and the language server say it (warnings and notes): a gpu fn's wgsl(f).notes
