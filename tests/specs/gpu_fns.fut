@@ -615,6 +615,9 @@ test "atomics: a storage buffer's, read and set at once by their methods" {
   var packed = {c: gpuPack(binOf, "Bins.c", {hits: 0, low: 0}), bins: u32s(4), vals: t.vals}
   for i in 0..5 { binOf({x: i, y: 0, z: 0, local: i}, packed) }
   expect gpuUnpack(binOf, "Bins.c", packed.c) == {hits: 102, low: -4} && packed.bins[0] == 257 && packed.bins[3] == 2
+  var batch = {c: gpuPack(binOf, "Bins.c", {hits: 0, low: 0}), bins: u32s(4), vals: f32s(t.vals)}
+  gpuDispatch(binOf, {workgroups: 1, groups: {Bins: batch}})
+  expect batch.c == packed.c && batch.bins == packed.bins
   var w = wgsl(binOf)
   expect w.wgsl.has("var<storage, read_write> Bins_c: Marks;") && w.wgsl.has("var<storage, read_write> Bins_bins: array<atomic<u32>>;")
   expect w.wgsl.has("struct Marks \{\n  hits: atomic<u32>,\n  low: atomic<i32>,\n}") && w.wgsl.has("return atomicAdd(&Bins_bins[l_b], 1u);")

@@ -330,6 +330,12 @@ struct Run {
     return 4;
   }
   int strideB(int t) { return roundUp(alignB(t), sizeB(t)); }  // an array's element's
+  int fieldB(int t, int field) {
+    const auto& fields = u.structs[t - STRUCT].fields;
+    int offset = 0;
+    for (int i = 0; i < field; ++i) offset = roundUp(alignB(fields[i].second), offset) + sizeB(fields[i].second);
+    return roundUp(alignB(fields[field].second), offset);
+  }
   int sizeB(int t) {
     if (isHalf(t)) return 2 * words(t);
     if (isWide(t) || t == ATOMIC_U64 || t == ATOMIC_I64) return 8;
@@ -649,10 +655,7 @@ struct Run {
     uint8_t* p = isStruct(b.ty) || isArray(b.ty) ? addr(kid(n, 0)) : nullptr;
     if (!p) return nullptr;
     if (n.op == FIELD) {
-      const auto& fs = u.structs[b.ty - STRUCT].fields;
-      int o = 0;
-      for (int k = 0; k < n.a; k++) o = roundUp(alignB(fs[k].second), o) + sizeB(fs[k].second);
-      return p + roundUp(alignB(fs[n.a].second), o);
+      return p + fieldB(b.ty, n.a);
     }
     W i = evalU(kid(n, 1));
     if (i >= u.arrays[b.ty - ARRAY].n) fail(n, "index %ld of a list of %ld", (long)i, (long)u.arrays[b.ty - ARRAY].n);
@@ -2198,6 +2201,8 @@ static V* cpuReadGroup(const Unit& u, V group, int type, V* out, bool effects = 
       return true;
     }
     if (array ? !is(value, K::List) : value == NIL) return false;
+    int element = array ? u.arrays[b.ty - ARRAY].elem : b.ty;
+    if (layout.hasAtomic && isStruct(element)) return false;
     uint64_t count = array ? as<List>(value)->size() : 1;
     if (count > UINT32_MAX) return false;
     *out++ = effects && !array ? group : value;
@@ -3271,6 +3276,7 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
       }
     } else if (!b.uniform) {
       if (!serial) return false;
+      if (b.layout.hasAtomic && isStruct(b.element)) return false;
       bool array = isArray(binding.ty);
       if (array ? !is(value, K::List) : value == NIL) return false;
       uint64_t elements = array ? as<List>(value)->size() : 1;
@@ -3738,6 +3744,7 @@ uint64_t cpuTableConstant(const Table& t, size_t index) {
   return box((double)lit(d));
 }
 int byteSize(const Unit& u, int t) { return Run{u}.sizeB(t); }
+int cpuPackedFieldOffset(const Unit& u, int t, int field) { return Run{u}.fieldB(t, field); }
 bool cpuPackedLayout(const Unit& u, int type, CpuPackedLayout& out) {
   Run layout{u};
   auto leaf = [&](int t, int offset) {
@@ -3747,6 +3754,10 @@ bool cpuPackedLayout(const Unit& u, int type, CpuPackedLayout& out) {
     return true;
   };
   auto visit = [&](auto&& self, int t, int offset) -> bool {
+    if (isAtomic(t)) {
+      out.hasAtomic = true;
+      return leaf(atomicOf(t), offset);
+    }
     if (t == F32 || t == F16 || isInt(t) || isWide(t)) return leaf(t, offset);
     if (isVec(t)) {
       int type = elemOf(t), bytes = layout.sizeB(type);
@@ -3764,7 +3775,7 @@ bool cpuPackedLayout(const Unit& u, int type, CpuPackedLayout& out) {
     } else return false;
     return true;
   };
-  if (isAtomic(type) ? !leaf(atomicOf(type), 0) : !visit(visit, type, 0)) return false;
+  if (!visit(visit, type, 0)) return false;
   out.stride = layout.strideB(type);
   return out.stride > 0 && !out.leaves.empty();
 }

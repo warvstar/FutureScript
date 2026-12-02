@@ -213,6 +213,28 @@ struct CpuLowering {
       if (b.binding.group == group - GROUP && b.binding.field == n.a) return &b;
     return nullptr;
   }
+  struct StoragePlace { Buffer* buffer = nullptr; int node = -1, offset = 0; };
+  StoragePlace storagePlace(int target) {
+    int offset = 0;
+    for (;;) {
+      const Node& n = unit.nodes[target];
+      if (Buffer* b = storage(n)) return {b, target, offset};
+      if (n.op == INDEX) {
+        if (Buffer* b = storage(unit.nodes[unit.kid(n, 0)])) return {b, target, offset};
+        return {};
+      }
+      if (n.op != FIELD) return {};
+      int base = unit.kid(n, 0), type = unit.nodes[base].ty;
+      if (!isStruct(type)) return {};
+      offset += cpuPackedFieldOffset(unit, type, n.a);
+      target = base;
+    }
+  }
+  int storageElement(const StoragePlace& p, bool writes) {
+    if (unit.nodes[p.node].op == INDEX) return storageIndex(*p.buffer, p.node, writes);
+    if (!p.buffer->binding.workgroupElements && !serialDispatch) return unsupported();
+    return integer(0);
+  }
   void checkDispatchIndex(int place, int value, int length) {
     int bad = compare(O_LT, value, length, U64);
     int good = ir.jumpFwd();
@@ -337,18 +359,25 @@ struct CpuLowering {
     int target = unit.kid(n, 0);
     const Node& place = unit.nodes[target];
     if (invocation < 0 || !isAtomic(place.ty)) return unsupportedValue();
-    Buffer* resource = place.op == INDEX ? storage(unit.nodes[unit.kid(place, 0)]) : storage(place);
+    StoragePlace path = storagePlace(target);
+    Buffer* resource = path.buffer;
     if (!resource) return unsupportedValue();
     int a = n.nk > 1 ? scalarExpression(unit.kid(n, 1)) : -1;
     int b = n.nk > 2 ? scalarExpression(unit.kid(n, 2)) : -1;
-    int element = place.op == INDEX ? storageIndex(*resource, target, true) : integer(0);
-    if (!supported || (place.op != INDEX && !resource->binding.workgroupElements && !serialDispatch)) return unsupportedValue();
+    int element = storageElement(path, true);
+    if (!supported) return {0};
     int type = atomicOf(place.ty);
+    int fieldAt = path.node == target ? -1 : storageOffset(*resource, storageStart(*resource, element), path.offset);
+    auto write = [&](int value) {
+      if (fieldAt < 0) writeStorage(*resource, element, target, {value});
+      else storeStorage(*resource, type, fieldAt, value);
+    };
     if (n.b == A_STORE) {
-      writeStorage(*resource, element, target, {a});
+      if (fieldAt < 0 && resource->boxed >= 0) readStorage(*resource, element, target);
+      write(a);
       return {};
     }
-    int old = readStorage(*resource, element, target).front();
+    int old = fieldAt < 0 ? readStorage(*resource, element, target).front() : loadStorage(*resource, type, fieldAt);
     int next = a, exchanged = -1;
     switch (n.b) {
       case A_LOAD: return {old};
@@ -368,7 +397,7 @@ struct CpuLowering {
       default: return unsupportedValue();
     }
     // Only independent or workgroup-private storage can run on multiple workers.
-    writeStorage(*resource, element, target, {next});
+    write(next);
     if (n.ty == VOID) return {};
     return exchanged < 0 ? Value{old} : Value{old, exchanged};
   }
@@ -662,6 +691,15 @@ struct CpuLowering {
           if ((resource->binding.workgroupElements || serialDispatch || resource->boxed >= 0) && !isArray(n.ty))
             return readStorage(*resource, integer(0), index);
         }
+        if (count == 1 && cpuScalar(n.ty) && isStruct(type(0))) {
+          StoragePlace place = storagePlace(index);
+          if (place.buffer && place.buffer->binding.layout.hasAtomic) {
+            int element = storageElement(place, false);
+            if (!supported) return {0};
+            int start = storageStart(*place.buffer, element);
+            return {loadStorage(*place.buffer, n.ty, storageOffset(*place.buffer, start, place.offset))};
+          }
+        }
         if (!isStruct(type(0))) return unsupportedValue();
         Value v = child(0);
         return part(v, field(type(0), n.a), count);
@@ -779,6 +817,16 @@ struct CpuLowering {
         writeStorage(*resource, at, target, value);
         return;
       }
+    if (n.op == FIELD && value.size() == 1 && cpuScalar(n.ty) && isStruct(type)) {
+      StoragePlace place = storagePlace(target);
+      if (place.buffer && place.buffer->binding.layout.hasAtomic) {
+        int element = storageElement(place, true);
+        if (!supported) return;
+        int start = storageStart(*place.buffer, element);
+        storeStorage(*place.buffer, n.ty, storageOffset(*place.buffer, start, place.offset), value[0]);
+        return;
+      }
+    }
     if ((n.op == FIELD && !isStruct(type)) ||
         (n.op == INDEX && !isVec(type) && !isMat(type) && !isArray(type))) { unsupported(); return; }
     if (n.op != FIELD && n.op != INDEX && n.op != SWIZZLE) { unsupported(); return; }
@@ -944,7 +992,7 @@ struct CpuLowering {
   bool build(bool effects = false) {
     if (unit.fns.empty()) return false;
     const Fn& root = unit.fns.back();
-    if (effects && root.stage && root.stage != GPU_FRAGMENT) return false;
+    if (effects && root.stage == GPU_VERTEX) return false;
     fragmentEffects = effects && root.stage == GPU_FRAGMENT;
     bool writes = false;
     int resultLeaves = 0;

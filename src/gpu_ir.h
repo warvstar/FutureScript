@@ -205,11 +205,12 @@ inline bool cpuExpanded(const Unit& u, const Fn& f) {
 struct CpuPackedLeaf { int type, offset; };  // byte offset within a packed element
 struct CpuPackedLayout {
   int stride = 0;  // in bytes
-  bool hasHalf = false;
+  bool hasHalf = false, hasAtomic = false;
   std::vector<CpuPackedLeaf> leaves;
   int addressUnit() const { return hasHalf ? 1 : 4; }
 };
 bool cpuPackedLayout(const Unit& u, int type, CpuPackedLayout& out);
+int cpuPackedFieldOffset(const Unit& u, int type, int field);
 inline bool cpuImageBinding(const Binding& b) { return b.space == TEX_FLOAT || b.space == TEX_UNFILTERABLE || b.space == TEX_UINT; }
 inline bool cpuSamplerBinding(const Binding& b) { return b.space == SAMPLER_FILTERING || b.space == SAMPLER_NONFILTERING; }
 inline bool cpuTableBinding(const Binding& b) { return b.space == TABLE_FLOAT || b.space == TABLE_UNFILTERABLE; }
