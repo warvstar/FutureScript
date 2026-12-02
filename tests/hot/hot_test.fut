@@ -13,6 +13,20 @@ test "methods, errors, main restart: a patched method; a syntax error keeps the 
   expect r.err.has("restarting") && r.err.has("error: unexpected")
 }
 
+test "tests: a save reruns the tests it changed, or all of them if it changed code, each rolled back" {
+  if h.SPLIT { return }  // (a split program's instance applies patches; the tests to rerun aren't in them yet)
+  fn t(sq, nine, writes?) { return h.program("tested", {SQ: sq, NINE: nine, DIR: "/nonexistent", WRITES: writes ?? ""}) }
+  // An edited test alone: it runs (and fails); code changed: all run, and "counts" passes again each time (its
+  // n += 1 was rolled back); a test that writes a file is left to fut test.
+  var r = h.live([["a.fut", t("x * x", 9)]],
+                 [["a.fut", t("x * x", 10), "failed"], ["a.fut", t("x * x + 1", 9), "tests:"], ["a.fut", t("x * x", 9), "tests:"],
+                  ["a.fut", t("x * x", 9, "test \"writes\" \{ note() }"), "tests:"]], {ready: "up", timeout: 0.5})
+  expect r.err.has("[fut] FAIL    squares (a.fut:4)\n") && r.err.has("    sq(3) is 9\n")
+  expect r.err.has("changed test \"squares\" (") && r.err.has("[fut] tests: 0 passed, 1 failed (")
+  expect r.err.has("[fut] tests: 1 passed, 1 failed (") && r.err.has("[fut] tests: 2 passed (")
+  expect r.err.has("changed test \"writes\"")
+}
+
 test "imports, no-op, hook, stale arity: an import's edit patches in, reload() runs after it; a stale call is an error" {
   var main = h.program("stale_main")
   var fixed = h.replaced(main, "f(1)", "f(1, 7)")

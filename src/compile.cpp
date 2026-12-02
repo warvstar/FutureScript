@@ -127,12 +127,15 @@ Sources installed, replaced;
 const Sources* overlay;
 std::unordered_map<int, uint64_t> varText;
 std::unordered_map<std::string, u32*> invBodies;
+std::vector<u32*> testBodies;                          // -w: the test bodies the last compile installed
+std::unordered_map<std::string, uint64_t> testsSeen;  // -w: each test's hash, as the last compile had it
 #endif
 
 struct Compiler : Gen, Namespaces {
   Compiler() : Namespaces(installedNames) {}
   Fun lamOuter;  // tiering a lambda: the stand-in for the function it was made in (Tier::capLocals)
   bool reload = false, echo = false, tiering = false, topTry = false, testing = false;  // testing: compile `test` blocks
+  bool watching = false;  // -w (watchTests): test blocks compiled for a reload to run, not for fut test
   std::vector<TestCase> tests;
   std::string owner;
   Navigation* nav = nullptr;
@@ -258,7 +261,7 @@ struct Compiler : Gen, Namespaces {
   std::vector<int> inits;                   // top-level vars initialised by this chunk
   struct Extern { int sym; void* fn; std::string sig; char ret; bool pure, rt = false; std::string stub; };  // pure: declared `!`, performs nothing; rt: fn is the runtime's Fn; stub: what a call raises (a module this build doesn't load)
   std::vector<Extern> externs;
-  std::string patched, added, removed, reset;  // for the reload log
+  std::string patched, added, removed, reset, retested;  // for the reload log
   std::vector<std::string> changedBodies;      // functions whose body this compile replaced or moved
   std::unordered_map<std::string, std::vector<int>> pubs;  // file -> its top-level names marked `pub`
   std::vector<char> pubSym;                                 // by (prefixed) symbol: declared `pub`
@@ -3730,6 +3733,7 @@ struct Compiler : Gen, Namespaces {
     function(f, -1, false, "test \"" + nm + "\"", stub, nullptr);
     if (tc.pending.empty()) tc.code = stub;
     else pend.resize(np), rewind(after);
+    if (watching && tc.code) pend.back().owner = "test@";  // (its body: the last one function() added; see testBodies)
     testMissing = missing, owner = std::move(so), testRefs = std::move(sr);
     tests.push_back(std::move(tc));
   }
@@ -4486,7 +4490,7 @@ struct Compiler : Gen, Namespaces {
     top.top = true, top.noRegs = topTry, top.k.name = "<top>", top.k.file = path, F = &top;
     topLevel();
     if (!modulesPending.empty()) compileFail("waiting for the host to load modules", false);
-    if (testing && !editorCheck && reports.empty()) {
+    if (testing && !watching && !editorCheck && reports.empty()) {
       todosPending(), specProperties();
       if (traceOn) traceFiles();
     }
@@ -5317,6 +5321,8 @@ struct Compiler : Gen, Namespaces {
     }
     auto fix = [&](Code& k) { for (auto& [i, t] : k.rel) if (auto it = remap.find(t); it != remap.end()) t = it->second; };
     std::unordered_map<std::string, std::vector<u32*>> lambdas;
+    for (u32* b : testBodies) jitRetire(b);  // -w: the last compile's tests (they ran after it, and run no more)
+    testBodies.clear();
     for (auto& p : pend) {
       if (auto it = remap.find(p.stub); it != remap.end()) p.stub = (u32*)it->second;
       fix(p.k);
@@ -5338,6 +5344,7 @@ struct Compiler : Gen, Namespaces {
         old = body;
         continue;
       }
+      if (p.owner == "test@") { testBodies.push_back(body); continue; }
       if (p.lambda) { lambdas[p.owner].push_back(body); continue; }
       Span& sp = spans.at(p.owner);
       uint64_t text = fnv(sp.start, sp.end);
@@ -5414,8 +5421,21 @@ struct Compiler : Gen, Namespaces {
     fix(chunk);
     out.chunk = jitInstall(chunk);
     jitCollect();
-    out.log = patched.empty() && added.empty() && removed.empty() && reset.empty() ? "no code changes" : "";
-    for (auto [label, list] : {std::pair{"patched ", &patched}, {"added ", &added}, {"removed ", &removed}, {"reset ", &reset}})
+    bool changed = !(patched.empty() && added.empty() && removed.empty() && reset.empty());
+    if (watching) {  // -w: after a reload, the tests it changed, or all of them if it changed code they may call
+      std::unordered_map<std::string, uint64_t> now;
+      for (size_t i = 0; i < out.tests.size(); i++) {
+        const TestCase& t = out.tests[i];
+        auto was = testsSeen.find(t.name);
+        bool edited = was == testsSeen.end() || was->second != t.hash;
+        if (reload && edited) add(retested, "test \"" + t.name + "\"");
+        if (reload && t.code && (changed || edited)) out.rerun.push_back((int)i);
+        now[t.name] = t.hash;
+      }
+      testsSeen = std::move(now);
+    }
+    out.log = changed || !retested.empty() ? "" : "no code changes";
+    for (auto [label, list] : {std::pair{"patched ", &patched}, {"added ", &added}, {"removed ", &removed}, {"reset ", &reset}, {"changed ", &retested}})
       if (!list->empty()) out.log += (out.log.empty() ? "" : "; ") + (label + *list);
     out.log += collectionNotes;
     if (!echo) {
@@ -5700,7 +5720,7 @@ Compiled compile(const std::string& path, bool reload, bool echo, const std::str
   ImageScope image;     // what it makes, compiled code points at, in every isolate
   JitBatch writable;
   auto c = std::make_unique<Compiler>();
-  c->reload = reload, c->echo = echo, c->testing = tests;
+  c->reload = reload, c->echo = echo, c->testing = tests || (watchTests && !echo), c->watching = !tests && watchTests && !echo;
   c->collectErrors = !echo, c->stageGlobals = true;
   CompileJob j{*c, path, text};
   std::string err;

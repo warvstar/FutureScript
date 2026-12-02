@@ -733,6 +733,7 @@ struct Compiled {
   std::vector<std::string> files;
   std::vector<std::pair<std::string, std::string>> sources;  // each file compiled and its text
   std::vector<TestCase> tests;
+  std::vector<int> rerun;    // -w: the tests to run after this reload (it changed them, or code they may call)
   std::vector<int> newVars;  // top-level vars it initialized for the first time
   std::vector<ApiUnit> apis;  // the interface files its sources have
   std::vector<std::string> packages;  // directories of the packages it uses (fut map)
@@ -905,6 +906,9 @@ void gcRegion(size_t bytes);  // the heap's size, before the runtime starts (was
 V binopValue(V a, V b, int op);  // a op b, as the language computes it (raises on bad operands)
 struct TestRun { bool json = false; std::string filter; double timeout = 10; int isolates = 0, shard = 0, shards = 0; bool changed = false; };
 bool testChosen(const TestRun& o, const TestCase& t);  // --filter and --shard i/n: (index: its place in the run)
+void retestBegin();  // -w: the tests a reload may affect (Compiled::rerun), and how they went
+void retestResult(const TestCase& t, int st, const std::string& err);  // st: 0 ran, 1 threw, 3 left to fut test
+void retestEnd();
 extern std::string mainFile;  // the program's file: run() finds relative files next to it
 void mapPut(Map*, std::string_view key, V v);
 void mapSet(Map*, V key, V v);
@@ -953,6 +957,7 @@ void reportTopError(const std::string& msg);
 // defines the hashes a trace is checked against: "f:" functions and methods, "v:" top-level vars, "t:" each file's
 // other top-level code, and classes (their fields, superclass and invariants).
 inline bool traceOn;
+inline bool watchTests;  // -w: a file's test blocks compile too, and a save reruns those it may affect (Compiled::rerun)
 uint64_t* traceMark(const std::string& owner);        // the word a body of owner sets on entry (stable)
 void traceRef(const std::string& owner, int sym);     // owner's code names top-level sym ("<top>": top-level code)
 void traceLookup(int64_t cls, int sym);               // a call resolved method sym on an instance of class cls

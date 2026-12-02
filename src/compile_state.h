@@ -111,6 +111,8 @@ extern std::map<std::pair<int, int>, Fn*> methodFns;  // (class sym, method sym)
 // declares all its names that way, and other files reach its `pub` ones as alias.name. In a file imported plainly,
 // `pub` names are global. The program's own file has no prefix: its names are global.
 inline std::string base(const std::string& path) { return path.substr(path.rfind('/') + 1); }
+extern std::vector<u32*> testBodies;
+extern std::unordered_map<std::string, uint64_t> testsSeen;
 extern std::unordered_map<std::string, u32*> invBodies;  // each class's hidden invariant method, installed
 extern std::vector<std::string> modulesPending;
 struct Namespaces {

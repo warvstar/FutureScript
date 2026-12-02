@@ -159,6 +159,33 @@ static void evalInbox() {
   inbox.clear(), pthread_mutex_unlock(&watchMu);
   for (auto& l : lines) replBuf += l, eval(l.size() > 1);  // an empty line gives up on unfinished input
 }
+// -w: after a reload, the tests it may have changed the outcome of (Compiled::rerun), each in the program as it now
+// is and in a transaction that is rolled back, so the program goes on as if they had not run. A test that does what
+// a rollback can't undo (writes a file, starts an isolate) is left to fut test.
+static void retest(const Compiled& c) {
+  if (c.rerun.empty()) return;
+  retestBegin();
+  for (int i : c.rerun) {
+    const TestCase& t = c.tests[i];
+    std::string err;
+    errSink = &err;
+    void* code = testStart(t);
+    jmp_buf jb, *outer = errJmp;
+    void* handler = vm->handler;
+    u32 eff = effEnter(), depth = vm->txn;
+    txnBegin();
+    int st = 0;
+    errJmp = &jb, testBailJmp = &jb, vm->handler = nullptr;
+    if (int r = setjmp(jb)) st = r;
+    else vmCall(code);
+    testBailJmp = nullptr, errJmp = outer, vm->handler = handler;
+    txnUnwind(depth), effLeave(eff);
+    if (st != 3) st = finish(st, &err);
+    errSink = nullptr;
+    retestResult(t, st, err);
+  }
+  retestEnd();
+}
 // Runs at a safepoint (loop back-edge) on the main thread when a watched file changed or a line was typed, or while
 // it waits on a channel or a task (isolateNudge). Inside a transaction (atomic { }) both wait for it to end.
 // With isolates running, a reload stops them first (each at a poll or where it waits), so no code runs while it is
@@ -195,6 +222,7 @@ static void hotReload() {
   }
   txnCommit();
   if (stopped) isolatesVerdict(true);
+  retest(c);
   if (c.mainChanged && inMain) c = {}, longjmp(*errJmp, 2);  // unwind and rerun main()
 }
 static long long stamp() {
@@ -1214,6 +1242,7 @@ int main(int argc, char** argv) {
   }
   if (asmMode) return dumpAsm();
   watched = {path};
+  watchTests = watch;
   Compiled c = load(false);
   if (topts.isolates && !watch) return c.chunk ? startIsolates(c, topts.isolates) : 1;
   if (watch) {  // started after the first load, so the baseline covers every imported file

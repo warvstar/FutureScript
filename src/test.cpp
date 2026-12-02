@@ -758,6 +758,25 @@ void testFinish(const TestCase& t, bool err, const std::string& e) {
   testRecord(code, text);
 }
 
+// -w: after a reload, the tests it may affect (Compiled::rerun), each run in the program and rolled back (retest in
+// main.cpp and fut.js): what failed, as fut test says it, then one line for them all.
+static int rePassed, reFailed, reSkipped;
+static double reT0;
+void retestBegin() { rePassed = reFailed = reSkipped = 0, reT0 = now(); }
+void retestResult(const TestCase& t, int st, const std::string& err) {  // st: 0 ran to its end, 1 threw, 3 left to fut test
+  if (st == 3) return void((outSink = nullptr, endCaptures(), reSkipped++));
+  char status;
+  std::string text = testReport(t, st != 0, err, status);
+  if (status == 'p') return void(rePassed++);
+  reFailed++, fflush(stdout), fprintf(stderr, "[fut] %s", text.c_str());
+}
+void retestEnd() {
+  std::string s = "tests: " + std::to_string(rePassed) + " passed";
+  if (reFailed) s += ", " + std::to_string(reFailed) + " failed";
+  if (reSkipped) s += ", " + std::to_string(reSkipped) + " left to fut test (they do what a rollback can't undo)";
+  fflush(stdout), fprintf(stderr, "[fut] %s (%.2f ms)\n", s.c_str(), (now() - reT0) * 1e3), fflush(stderr);
+}
+
 int testsEnd() {
   double ms = (now() - tAll) * 1e3;
   char b[256];

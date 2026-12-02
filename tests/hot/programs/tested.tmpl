@@ -1,0 +1,10 @@
+var n = 0
+fn sq(x) { return @SQ@ }
+fn note() { writeFile("@DIR@/note.txt", "x") }
+test "squares" { expect sq(3) == @NINE@ }
+test "counts" { n += 1; expect n == 1 }
+@WRITES@
+fn main() {
+  print("up")
+  while true { sleep(0.02) }
+}

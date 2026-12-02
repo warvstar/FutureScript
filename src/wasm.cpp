@@ -1219,6 +1219,14 @@ EXPORT(fut_test_start) int futTestStart(int i) { return (int)wa::slotOf(testStar
 EXPORT(fut_test_finish) void futTestFinish(int i, int errored, const char* err) { testFinish(last.tests[i], errored, err); }
 EXPORT(fut_test_top_error) void futTestTopError(const char* err) { reportTopError(err); }
 EXPORT(fut_tests_end) int futTestsEnd() { return testsEnd(); }
+// -w (fut.js's run with watch): test blocks compile too, and after a reload the host runs those it may affect, each
+// rolled back (retest in fut.js and main.cpp)
+EXPORT(fut_watch_tests) void futWatchTests(int on) { watchTests = on; }
+EXPORT(fut_retest_count) int futRetestCount() { return (int)last.rerun.size(); }
+EXPORT(fut_retest_begin) void futRetestBegin() { retestBegin(); }
+EXPORT(fut_retest_start) int futRetestStart(int k) { return (int)wa::slotOf(testStart(last.tests[last.rerun[k]])); }
+EXPORT(fut_retest_finish) void futRetestFinish(int k, int errored, const char* err) { retestResult(last.tests[last.rerun[k]], errored, err); }
+EXPORT(fut_retest_end) void futRetestEnd() { retestEnd(); }
 // The last compile's interfaces: mode 0 reports them as text, 1 as JSON, 2 writes them (fut api); the number
 EXPORT(fut_explain) int futExplain(const char* code) { int r = explain(*code ? code : nullptr); return fflush(stdout), fflush(stderr), r; }
 EXPORT(fut_api) int futApi(int mode, const char* program) {

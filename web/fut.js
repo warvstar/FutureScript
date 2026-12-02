@@ -858,7 +858,27 @@ export async function createFut(opts) {
     }
     ex.fut_retire(c), ex.fut_txn_commit(), problem(null);
     if (stopped) ex.fut_isolates_verdict(1);
+    await retest();
     if (restart) throw new Restart();
+  }
+  // -w: after a reload, the tests it may have changed the outcome of, each in the program as it now is and in a
+  // transaction that is rolled back, so the program goes on as if they had not run (main.cpp's retest)
+  async function retest() {
+    const n = ex.fut_retest_count?.() ?? 0;
+    if (!n) return;
+    ex.fut_retest_begin();
+    for (let k = 0; k < n; k++) {
+      const s = ex.fut_retest_start(k), depth = ex.fut_txn_depth();
+      let err = null;
+      ex.fut_txn_begin();
+      try { await call(s); } catch (e) {
+        if (e instanceof Restart || e instanceof Exit) throw (ex.fut_txn_unwind(depth), e);
+        err = errorText(e);
+      }
+      ex.fut_txn_unwind(depth);
+      withStr(err ?? "", (p) => ex.fut_retest_finish(k, err != null ? 1 : 0, p));
+    }
+    ex.fut_retest_end();
   }
   async function runCode(slot) {  // 0 ok, 1 runtime error, 2 restart requested
     try { return await call(slot), 0; } catch (e) {
@@ -1179,6 +1199,7 @@ export async function createFut(opts) {
     type(line) { inbox.push(line), poke(); },      // a line typed into the running program
     async run(file, watch) {  // exit status
       path = file;
+      ex.fut_watch_tests?.(watch ? 1 : 0);  // -w: a save reruns the tests it may affect (retest)
       try {
         let c = await load(false);
         if (!c && opts.fallback?.()) c = await load(false);  // (a page's live sources don't compile here: its own)
