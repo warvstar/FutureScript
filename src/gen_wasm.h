@@ -309,16 +309,25 @@ struct Gen : CState {
   }
   void profCatch() { if (F->profHome >= 0) mv(1, 0), larg(0, (u32)F->profHome), helper(H_PROFTO); }
   void profLine(int line) { karg(0, (u32)line), helper(H_PROFLINE); }  // the counts pass: a statement's line, for allocation sites
-  // With the optimizing tier: a frame that goes round its loops 10 x HOT times tiers its function up (wasm has no
-  // sampler; and a function with no parameters has no call counter), for its next call; and then carries on in
-  // that function's code compiled to be entered at this loop's top (OSR: compile.cpp tierOSR), if it compiled.
+  // With the optimizing tier: a frame that does half the loop budget records a batch in the function's
+  // per-isolate cache. Two batches, possibly from different calls, tier it up (wasm has no sampler).
+  // This preserves the single-call budget and leaves small calls to the normal call counter. If it compiled,
+  // the current frame carries on in that function's code entered at this loop's top (OSR: compile.cpp tierOSR).
   // Its homes are where they are here (gen_ir.h home(), Fun::loopSigs): the ones caching numbers go to their frame
   // slots, which hold the rest already, and a tail call gives it this frame's arguments and, as its stack pointer,
   // this frame (lower_wasm.h OSRLOAD), which stays put below the caller's while that code runs.
   void loopCount(Loop& lp) {
     if (!optWasm || !F->hotTier) return;
-    if (F->loopL < 0) F->loopL = L0 + (int)F->k.wlocals.size(), F->k.wlocals.push_back(I32);
-    get(F->loopL), i32c(1), op(I32_ADD), op(LOCAL_TEE), u(F->loopL), i32c(hotAt * 10), op(I32_EQ), open(IF, VOID, UNLIKELY);
+    if (F->loopL < 0) {
+      F->loopL = L0 + (int)F->k.wlocals.size(), F->k.wlocals.push_back(I32);
+      F->loopIc = cache();
+    }
+    get(F->loopL), i32c(1), op(I32_ADD), op(LOCAL_TEE), u(F->loopL), i32c(5 * hotAt), op(I32_EQ), open(IF, VOID, UNLIKELY);
+    i32c(0), set(F->loopL);
+    u32 counter = vo(&vm->ics[F->loopIc].val);
+    // Consume the pair so a later frame that falls back to this tier can still enter OSR.
+    vmb(), vmb(), mem(I32_LOAD, 2, counter), i32c(1), op(I32_XOR), op(LOCAL_TEE), u(T), mem(I32_STORE, 2, counter);
+    get(T), op(I32_EQZ), open(IF, VOID, UNLIKELY);
     get(W), i32c(8 * F->hotFirst), op(I32_ADD), op(I64_EXTEND_U), set(R0 + 1);
     karg(0, slotOf(F->hotTier)), karg(2, F->hotN), helper(H_HOT);
     if (!lp.tries && !lp.atomics && !lp.handles && lp.ord >= 0) {  // (not inside a wasm try: the call would leave it)
@@ -330,7 +339,7 @@ struct Gen : CState {
       for (u32 a = A0 + 1; a < A0 + NA; a++) get(a);
       get(T), op(RETURN_CALL_INDIRECT), u(0), u(0), close();
     }
-    close();
+    close(), close();
   }
   void loopEnd(Loop&) { close(), close(); }
   void jump(Loop& lp, bool brk) { br(BR, brk ? lp.depth : lp.depth + 2); }

@@ -379,7 +379,7 @@ struct Fun {  // per-function emission state
   std::string effWho, effText;
   int fuelL = -1;  // wasm: an i64 local the step count passes through (gen_wasm.h fuel())
   void* hotTier = nullptr;  // wasm: its tier, whose loops count their iterations (gen_wasm.h loopBack)
-  int hotFirst = 0, hotN = 0, loopL = -1;
+  int hotFirst = 0, hotN = 0, loopL = -1, loopIc = -1;
   // fut --profile (profile.cpp): where the shadow stack's depth after its entry is kept (arm64: a slot; wasm: a
   // local), for a catch to cut the stack back to; -1: not counted. profIters: the word its back-edges add 1 to.
   int profHome = -1;

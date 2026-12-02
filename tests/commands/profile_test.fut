@@ -162,3 +162,10 @@ test "OSR: one compile has ways into a function's several outermost loops" {
     expect r.code == 0 && r.out.has("991552") && bad == []
   }
 }
+
+test "Wasm OSR: medium loops tier up across calls" {
+  if !c.WASM { return }
+  var r = c.fut(["-v"], prog("osr_repeated.fut"))
+  expect r.code == 0 && r.out == "17997000\n17997000\n"
+  expect r.err.has("OSR into sum, loop 0")
+}
