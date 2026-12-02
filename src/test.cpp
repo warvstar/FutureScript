@@ -1,6 +1,8 @@
 // Tests: the expect@ native behind `expect`, and the runner behind `fut test` (shared by the native and wasm drivers).
 #include "fut.h"
 #include <cmath>
+#include <map>
+#include <algorithm>
 
 // Shared by every isolate: tier-up registers sites again while others run, so a deque (its elements never move) and a
 // lock around growth and lookup.
@@ -122,6 +124,8 @@ static std::vector<std::string> details(const ExpectSite& s, const Failure& f) {
   return d;
 }
 
+static TLS std::string* allocsMade;  // what the last expect allocs block made, for a failure (allocsEnd)
+ISO_LOCAL(allocsMade);
 // expect@(site, left, right): checks left op right (or left's truthiness); a failure is recorded and raised.
 static V expectAt(V site, V l, V r) {
   const ExpectSite& s = siteAt((size_t)num(site));
@@ -144,6 +148,7 @@ static V expectAt(V site, V l, V r) {
   f.set = true, f.site = (int)num(site);
   if (l != ABSENT) f.left = toStr(l, true);
   if (s.op >= 0) f.right = toStr(r, true);
+  if (s.left == "allocs { ... }" && allocsMade && !allocsMade->empty() && f.what.empty()) f.at.clear(), f.what = *allocsMade;  // ("made 2 list, 1 P")
   std::string msg = "expect failed: " + oneLine(s.text);
   auto d = details(s, f);
   for (size_t i = 0; i < d.size(); i++) msg += (i ? ", " : " (") + d[i] + (i + 1 == d.size() ? ")" : "");
@@ -167,8 +172,45 @@ static V contractFail(V site, V l, V r, V who) {
   ERR(s.contract.ends_with(": requires") ? "@requires %s" : s.contract.ends_with(": ensures") ? "@ensures %s" : "@invariant %s", msg.c_str());
 }
 // expect allocs { ... }: allocs@begin() before the block, allocs@end(what it returned) after: objects allocated between.
-static V allocsBegin() { return box((double)gcAllocations()); }
-static V allocsEnd(V start) { return box((double)gcAllocations() - num(start)); }
+// What the block made, by kind, is kept for a failure to name ("made 2 list, 1 P"): a tracker on the heap for each
+// block running (one a throw left is taken off by the next block outside it to end).
+namespace {
+struct KindTrack : GcTrack {
+  double start;
+  std::map<uint32_t, uint64_t> n;
+  void made(Obj* o, size_t) override { n[allocKind(o)]++; }
+};
+TLS std::vector<KindTrack*>* kindTracks;
+ISO_LOCAL(kindTracks);
+}  // namespace
+static V allocsBegin() {
+  testBail();  // (a warm test: in a process of its own, where stores and allocations compile as they would in the program)
+  if (!kindTracks) kindTracks = new std::vector<KindTrack*>;
+  double start = (double)gcAllocations();
+  auto* t = new KindTrack;
+  t->start = start, gcTrack(t), kindTracks->push_back(t);
+  return box(start);
+}
+static V allocsEnd(V start) {
+  double made = (double)gcAllocations() - num(start);
+  if (!allocsMade) allocsMade = new std::string;
+  allocsMade->clear();
+  while (kindTracks && !kindTracks->empty()) {
+    KindTrack* t = kindTracks->back();
+    kindTracks->pop_back(), gcUntrack(t);
+    bool mine = t->start == num(start);
+    if (mine) {
+      std::vector<std::pair<uint64_t, uint32_t>> by;
+      for (auto [k, c] : t->n) by.push_back({c, k});
+      std::stable_sort(by.begin(), by.end(), [](auto& a, auto& b) { return a.first > b.first; });
+      for (size_t i = 0; i < by.size() && i < 6; i++) *allocsMade += (i ? ", " : "made ") + std::to_string(by[i].first) + " " + allocKindName(by[i].second);
+      if (by.size() > 6) *allocsMade += ", ...";
+    }
+    delete t;
+    if (mine) break;
+  }
+  return box(made);
+}
 
 // expect grows [allocs] { n -> ... } like "n^2": grows@(site, body, growth, by allocations). The growth is an upper
 // bound: n^k, optionally times log n ("1", "log n", "n", "n log n", "n^2", ...). The body runs for sizes n that double,
@@ -229,6 +271,7 @@ static double cpuNow() { uint64_t ns = 0; return wasiClockTimeGet(3, 1, &ns) ? n
 static double cpuNow() { timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 #endif
 static V growsAt(V site, V clo, V growth, V byAllocs) {
+  testBail();  // (a warm test: in a process of its own)
   const ExpectSite& s = sites.at((size_t)num(site));
   Growth want;
   if (!is(growth, K::Str) || !parseGrowth(as<Str>(growth)->sv(), want))
@@ -567,15 +610,16 @@ static V captureBegin() { captures.push_back(new Capture{outSink, {}}), outSink 
 static V captureEnd() { return box(newStr(popCapture())); }
 static V captureAbort(V e) { popCapture(), throwValue(e, RA()); }  // the block threw: stop capturing, rethrow
 
-// run(file) or run({file, source, args, timeout}): run fut as a child process; {code, out, err, timedOut}.
-// A relative file is found next to the program being run; source is written to a temporary file. The timeout is
+// run(file) or run({file, source, args, programArgs, env, cwd, input, timeout}): run fut as a child process; {code,
+// out, err, timedOut}. args are fut's (before the file: "test", "--json", ...), programArgs the program's (args());
+// env's names are set in this program's environment; input is its stdin. A relative file is found next to the
+// program being run; source is written to a temporary file. The timeout is
 // there to catch a hang, so under FUT_UNTIMED (build.py tsan: the sanitizer and N isolates per core, each child too)
 // it's 10 times longer: a child that takes 12 s there isn't hung.
 static V n_run(V o) {
-  std::string file, src;
-  bool hasSrc = false;
-  std::vector<std::string> args;
-  double timeout = 10;
+  RunSpec q;
+  std::string& file = q.file;
+  double& timeout = q.timeout;
   auto strOf = [](V v, const char* what) {
     if (!is(v, K::Str)) ERR("@argument run(): %s must be a string, got %s", what, typeName(v));
     return std::string(as<Str>(v)->sv());
@@ -585,19 +629,23 @@ static V n_run(V o) {
     for (auto& [k, v] : as<Map>(o)->e) {
       std::string key = strOf(k, "an option name");
       if (key == "file") file = strOf(v, "file");
-      else if (key == "source") src = strOf(v, "source"), hasSrc = true;
+      else if (key == "source") q.source = strOf(v, "source"), q.hasSource = true;
+      else if (key == "cwd") q.cwd = strOf(v, "cwd");
+      else if (key == "input") q.input = strOf(v, "input"), q.hasInput = true;
+      else if (key == "programArgs" && is(v, K::List)) for (V a : as<List>(v)->v()) q.programArgs.push_back(strOf(a, "each of programArgs"));
+      else if (key == "env" && is(v, K::Map)) for (auto& [n, x] : as<Map>(v)->e) q.env.push_back({strOf(n, "an env name"), strOf(x, "an env value")});
       else if (key == "timeout") timeout = isNum(v) && num(v) > 0 ? num(v) : (ERR("@argument run(): timeout must be a positive number"), 0.0);
-      else if (key == "args" && is(v, K::List)) for (V a : as<List>(v)->v()) args.push_back(strOf(a, "each of args"));
-      else ERR("@argument run(): unknown option '%s' (file, source, args, timeout)", key.c_str());
+      else if (key == "args" && is(v, K::List)) for (V a : as<List>(v)->v()) q.args.push_back(strOf(a, "each of args"));
+      else ERR("@argument run(): unknown option '%s' (file, source, args, programArgs, env, cwd, input, timeout)", key.c_str());
     }
-  } else ERR("@argument run() expects a file name or {file, source, args, timeout}, got %s", typeName(o));
-  if (hasSrc == !file.empty()) ERR("@argument run(): give exactly one of file and source");
+  } else ERR("@argument run() expects a file name or {file, source, args, programArgs, env, cwd, input, timeout}, got %s", typeName(o));
+  if (q.hasSource == !file.empty()) ERR("@argument run(): give exactly one of file and source");
   if (!file.empty() && file[0] != '/') file = canonicalPath(mainFile.substr(0, mainFile.rfind('/') + 1) + file);
   ProcResult r;
 #if !__wasm__
   if (getenv("FUT_UNTIMED")) timeout *= 10;
 #endif
-  if (!runProcess(args, file, hasSrc ? &src : nullptr, timeout, r)) ERR("@host run(): could not start fut");
+  if (!runProcess(q, r)) ERR("@host run(): could not start fut");
   Map* m = make<Map>();
   volatile V keep = box(m);  // on the stack while the strings below allocate
   (void)keep;
@@ -633,17 +681,25 @@ static std::string testLocation(const std::string& file, int line) {
   auto dir = mainFile.substr(0, mainFile.rfind('/') + 1);
   return (file.starts_with(dir) ? file.substr(dir.size()) : file) + ":" + std::to_string(line);
 }
-static void emit(const std::string& s) { fflush(stdout), fwrite(s.data(), 1, s.size(), stdout), fflush(stdout); }
+static bool batched;  // testsBatched: the runner flushes before it waits, not each line
+void testsBatched(bool on) { if (!(batched = on)) fflush(stdout); }
+static void emit(const std::string& s) {
+  if (batched) return void(fwrite(s.data(), 1, s.size(), stdout));
+  fflush(stdout), fwrite(s.data(), 1, s.size(), stdout), fflush(stdout);
+}
 // --changed is terse: passes are counted, not listed; in text, what failed follows the summary line.
 static void say(const std::string& s, bool pass) {
   if (!opts.changed) emit(s);
   else if (!pass) opts.json ? emit(s) : (void)(later += s);
 }
 
+bool testChosen(const TestRun& o, const TestCase& t) {
+  return (o.filter.empty() || t.name.find(o.filter) != std::string::npos) && (o.shards <= 1 || t.index % o.shards == o.shard - 1);
+}
 void testsBegin(const TestRun& o) { opts = o, passed = failed = errored = pending = cachedPasses = 0, later.clear(), tAll = now(), traceBegin(o); }
 
 void* testStart(const TestCase& t) {
-  if (!opts.filter.empty() && t.name.find(opts.filter) == std::string::npos) return nullptr;
+  if (!testChosen(opts, t)) return nullptr;
   if (!t.pending.empty()) {
     pending++;
     if (opts.json) say("{\"type\":\"test\",\"name\":" + json(t.name) + ",\"file\":" + json(t.file) + ",\"line\":" + std::to_string(t.line) +
@@ -716,15 +772,36 @@ void testFinish(const TestCase& t, bool err, const std::string& e) {
   testRecord(code, text);
 }
 
+// -w: after a reload, the tests it may affect (Compiled::rerun), each run in the program and rolled back (retest in
+// main.cpp and fut.js): what failed, as fut test says it, then one line for them all.
+static int rePassed, reFailed, reSkipped;
+static double reT0;
+void retestBegin() { rePassed = reFailed = reSkipped = 0, reT0 = now(); }
+void retestResult(const TestCase& t, int st, const std::string& err) {  // st: 0 ran to its end, 1 threw, 3 left to fut test
+  if (st == 3) return void((outSink = nullptr, endCaptures(), reSkipped++));
+  char status;
+  std::string text = testReport(t, st != 0, err, status);
+  if (status == 'p') return void(rePassed++);
+  reFailed++, fflush(stdout), fprintf(stderr, "[fut] %s", text.c_str());
+}
+void retestEnd() {
+  std::string s = "tests: " + std::to_string(rePassed) + " passed";
+  if (reFailed) s += ", " + std::to_string(reFailed) + " failed";
+  if (reSkipped) s += ", " + std::to_string(reSkipped) + " left to fut test (they do what a rollback can't undo)";
+  fflush(stdout), fprintf(stderr, "[fut] %s (%.2f ms)\n", s.c_str(), (now() - reT0) * 1e3), fflush(stderr);
+}
+
 int testsEnd() {
   double ms = (now() - tAll) * 1e3;
   char b[256];
   traceEnd();
   if (opts.changed) {  // "12 run, 340 cached, 0 failed", then what failed
     int ran = passed + failed + errored;
-    if (opts.json) snprintf(b, sizeof b, "{\"type\":\"summary\",\"run\":%d,\"cached\":%d,\"passed\":%d,\"failed\":%d,\"errors\":%d,\"pending\":%d,\"ms\":%.3f}\n",
-                            ran, cachedPasses, passed, failed, errored, pending, ms);
-    else snprintf(b, sizeof b, "%d run, %d cached, %d failed%s (%.1f ms)\n", ran, cachedPasses, failed + errored,
+    int shared = traceSharedHits();  // (cached by passes another machine recorded: --cache)
+    if (opts.json) snprintf(b, sizeof b, "{\"type\":\"summary\",\"run\":%d,\"cached\":%d,\"shared\":%d,\"passed\":%d,\"failed\":%d,\"errors\":%d,\"pending\":%d,\"ms\":%.3f}\n",
+                            ran, cachedPasses, shared, passed, failed, errored, pending, ms);
+    else snprintf(b, sizeof b, "%d run, %d cached%s, %d failed%s (%.1f ms)\n", ran, cachedPasses,
+                  shared ? (" (" + std::to_string(shared) + " shared)").c_str() : "", failed + errored,
                   pending ? (", " + std::to_string(pending) + " pending").c_str() : "", ms);
     emit(b + later);
     return failed || errored || pending ? 1 : 0;

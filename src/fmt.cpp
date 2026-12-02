@@ -90,14 +90,26 @@ void classify(std::string_view src, std::vector<Piece>& pieces) {
   const Piece none{T_EOF, 0, 0};
   const Piece* prev = &none;
   const Piece* beforePrev = &none;
+  size_t signature = NoToken;  // in a fn's signature (its depth): a ? there is an optional type's, not a ternary's
   for (size_t i = 0; i < pieces.size(); i++) {
     Piece& p = pieces[i];
     if (p.kind == Comment) continue;
+    // A new statement or declaration cannot finish the prior one's optional type, comparison or signature.
+    if (p.kind == ';' || (p.newline && p.kind == T_ID && (prefixWord(p.text(src)) ||
+        is(p.text(src), {"fn", "pub", "class", "test", "type", "enum", "import", "effect", "extern", "override"})))) {
+      groups.back().questions.clear();
+      groups.back().angles.clear();
+      signature = NoToken;
+    }
+    if (p.kind == T_ID && p.text(src) == "fn" && signature == NoToken) signature = groups.size();
+    if (p.kind == '{' && groups.size() == signature) signature = NoToken;
     const Piece& next = i + 1 < pieces.size() ? pieces[i + 1] : none;
     const Piece& afterNext = i + 2 < pieces.size() ? pieces[i + 2] : none;
     int left = prev->kind, right = next.kind;
     auto word = prev->text(src);
     auto& group = groups.back();
+    // a ternary's ? (not an optional type's, which ends a value): a - or ! after it is unary
+    bool ternaryQuestion = prev->kind == '?' && !group.questions.empty() && &pieces[group.questions.back()] == prev;
     if (p.kind == '(' || p.kind == '[' || p.kind == '{') {
       if (p.kind == '{') {
         bool key = (right == T_ID || right == T_STR || right == T_NUM) && afterNext.kind == ':';
@@ -112,7 +124,7 @@ void classify(std::string_view src, std::vector<Piece>& pieces) {
       groups.pop_back();
     } else if (p.kind == '?') {
       p.space = Spacing::Optional;
-      if (!next.newline && valueStart(right) && !is(next.text(src), {"requires", "ensures"}))
+      if (!next.newline && valueStart(right) && !is(next.text(src), {"requires", "ensures"}) && signature == NoToken)
         group.questions.push_back(i);
     } else if (p.kind == ':') {
       if (beforePrev->text(src) == "class") p.space = Spacing::Inherits;
@@ -128,13 +140,8 @@ void classify(std::string_view src, std::vector<Piece>& pieces) {
         pieces[group.angles.back()].space = p.space = Spacing::Generic;
         group.angles.pop_back();
       }
-    } else if (p.kind == '~' || ((p.kind == '-' || p.kind == '!') && (p.newline || !valueEnd(*prev, src)))) {
+    } else if (p.kind == '~' || ((p.kind == '-' || p.kind == '!') && (p.newline || !valueEnd(*prev, src) || ternaryQuestion))) {
       p.space = Spacing::Unary;
-    }
-    // A new statement or argument cannot finish the prior statement's optional type or comparison.
-    if (p.kind == ';' || (p.newline && p.kind == T_ID && prefixWord(p.text(src)))) {
-      groups.back().questions.clear();
-      groups.back().angles.clear();
     }
     beforePrev = prev;
     prev = &p;
@@ -241,6 +248,7 @@ std::string formatPieces(std::string_view src, const std::vector<Piece>& pieces,
   };
   std::vector<Indent> groups;
   size_t indent = 0, column = 0, oldColumn = 0;
+  size_t lineBase = 0;  // the indent this line's openers take: its own, or that of a group it closes that began on an earlier line
   std::string out;
   out.reserve(src.size() + 1);
   const Piece* prev = nullptr;
@@ -253,15 +261,16 @@ std::string formatPieces(std::string_view src, const std::vector<Piece>& pieces,
     oldColumn = advanceColumn(oldColumn, gap);
     bool inBlock = groups.empty() || pieces[groups.back().open].space == Spacing::Block;
     size_t base = groups.empty() ? 0 : groups.back().base + 2;
+    size_t closed = NoToken;
     if (p.open != NoToken) {
-      base = groups.back().base;
+      base = closed = groups.back().base;
       groups.pop_back();
     } else if (!groups.empty() && groups.back().originalAlign == oldColumn && groups.back().align) {
       base = groups.back().align;
     }
     if (p.verbatim && newline != NoToken) {
       out += gap;
-      indent = column = oldColumn;
+      indent = column = lineBase = oldColumn;
     } else if (!prev || newline != NoToken) {
       if (prev) {
         size_t first = gap.find('\n');
@@ -277,7 +286,7 @@ std::string formatPieces(std::string_view src, const std::vector<Piece>& pieces,
       else if (inBlock && p.open == NoToken && p.kind != Comment && prevCode && binary(prevCode->kind) &&
                prevCode->space == Spacing::Normal) indent += 2;
       out.append(indent, ' ');
-      column = indent;
+      column = lineBase = indent;
     } else {
       auto space = p.verbatim ? gap : gapBefore(src, *prev, p, views);
       out += space;
@@ -288,7 +297,8 @@ std::string formatPieces(std::string_view src, const std::vector<Piece>& pieces,
         groups.back().align = column;
       }
     }
-    if (p.kind == '(' || p.kind == '[' || p.kind == '{') groups.push_back({i, indent});
+    if (closed != NoToken) lineBase = std::min(lineBase, closed);
+    if (p.kind == '(' || p.kind == '[' || p.kind == '{') groups.push_back({i, lineBase});
     auto word = p.text(src);
     out += word;
     column = advanceColumn(column, word);

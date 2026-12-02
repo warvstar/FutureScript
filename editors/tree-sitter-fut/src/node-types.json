@@ -7127,6 +7127,10 @@
     "named": false
   },
   {
+    "type": "steps",
+    "named": false
+  },
+  {
     "type": "string_content",
     "named": true
   },

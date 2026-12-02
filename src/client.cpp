@@ -10,6 +10,8 @@ static const char* NONE = "this fut.wasm runs patches and has no compiler (build
 Compiled compile(const std::string&, bool, bool, const std::string*, bool) { fprintf(stderr, "fut: %s\n", NONE); return {}; }
 void tierUp(void* t, u32 m) { tierElsewhere(t, m); }  // (its server compiles it: fut.js opts.hot)
 u32 tierUpFor(void*, u32) { return 0; }
+std::string tierRecords() { return ""; }  // (no tier 2 here)
+unsigned tierCalls() { return 0; }
 CodeUnit* tierOSR(void*, int) { return nullptr; }  // (its server's tiers)
 std::string sourcesHash() { return ""; }
 void rollbackReload(const std::vector<int>&) { txnAbort(), fprintf(stderr, "[fut] reload rolled back its data; %s\n", NONE); }
@@ -18,6 +20,7 @@ std::vector<ApiIssue> checkInterfaces(const Compiled&) { return {}; }
 int reportInterfaces(const std::vector<ApiIssue>&, bool, const std::string&) { return 0; }
 int writeInterfaces(const Compiled&, const std::string&) { return fprintf(stderr, "fut: %s\n", NONE), 1; }
 int printMap(const Compiled&, bool, bool, const std::string&, const std::string&, long) { return fprintf(stderr, "fut: %s\n", NONE), 1; }
+bool mapShowsEffects;
 // fut test --changed's traces (testcache.cpp): none, so every test runs
 void traceLookup(int64_t, int) {}
 void traceImpure() {}
@@ -28,6 +31,8 @@ void traceStart(const TestCase&) {}
 std::string traceReport(const TestCase&) { return ""; }
 void traceResult(char, const std::string&) {}
 void traceEnd() {}
+void traceShared(const std::string&) {}
+int traceSharedHits() { return 0; }
 // the interpreter (interp.cpp): never on (fut_init's flag 4 says it's missing)
 bool interpMode;
 void* interpTop;

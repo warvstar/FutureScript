@@ -16,24 +16,35 @@ inline uint64_t fnv(const char* a, const char* b) {
 }
 // A function's source and where it is installed, so it can be compiled again once it is hot.
 struct Tier { std::string name, text, file; int line = 0, cls = -1, sym = -1; bool init = false; CodeUnit *stub = nullptr, *body = nullptr, *fast = nullptr; Fn* fn = nullptr; bool failed = false; int samples = 0;
-             std::vector<FieldSite> fieldSites, callSites; std::vector<int> indexSites; bool specStores = false;  // specStores: opt code assumes stores' caches (reload retires it)
+  int hotIc = -1;        // its tier-1 body's call counter (an inline cache's word), or -1
+  bool wasHot = false;   // it has been in tier 2: a body compiled again (a reload) starts nearly hot (seedHot)
+             std::vector<FieldSite> fieldSites, callSites; std::vector<int> indexSites, ctorSites; std::vector<ArithSite> arithSites; bool specStores = false;  // specStores: opt code assumes stores' caches (reload retires it)
              // on-stack replacement: tier 1's back-edge safepoints and loops (Fun::pollSites, loopSigs), its frame's
-             // callee-saved pairs, and each loop's OSR code (nullptr: it failed to compile)
-             std::vector<std::pair<u32, int>> pollSites; std::vector<uint64_t> loopSigs; int pairs = 0, fpairs = 0;
-             std::vector<std::pair<int, CodeUnit*>> osr;
+             // callee-saved pairs, each loop's enclosing loop, each loop's way into OSR code (nullptr: it failed to
+             // compile), and the OSR code (one compile has ways into several loops: opt.cpp optOSR)
+             std::vector<std::pair<u32, int>> pollSites; std::vector<uint64_t> loopSigs; std::vector<int> loopOuter; int pairs = 0, fpairs = 0;
+             std::vector<std::pair<int, CodeUnit*>> osr; std::vector<CodeUnit*> osrCode;
              std::vector<LambdaSite> lambdas;  // (Fun::lambdaSites, positions from text's start)
              // a lambda's own (key: its map key; text from its parameters): its captures, as locals of a stand-in
              // for the function it was made in, with what tier 1 knew of them (declared types; a captured self's class)
              bool inlinable = false;  // small, no lambdas or contract (the optimizing tier may compile it into a caller)
              bool inv = false;  // a method that checks its class's invariants when an outside call ends
              std::vector<std::string> inlined;  // the functions its optimized code inlined (a reload of one retires it)
+             std::vector<InlineSite> optInl;    // and where (Code::inl: a line's inlined function, for fut perf's deopts)
              bool lam = false, arrow = false; int lambdaName = -1, capCls = -1, capSelf = 0; std::string key, owner;
              std::vector<std::pair<int, LV>> caps; std::vector<Fun::Local> capLocals;
              // deopt feedback (natively): failures resuming the generic copy at each tick (tierDeopt); the ticks the
              // next compile speculates nothing at; recompiles so far; the arguments it was compiled for
-             std::map<int, int> fails; std::set<int> noSpec; int recompiles = 0; u32 spec = 0; };
+             std::map<int, int> fails; std::set<int> noSpec; int recompiles = 0; u32 spec = 0;
+             // what an operation's operands were where their checks failed, by tick (a nibble each, a's low: see
+             // tierDeopt), so the next compile takes vectors apart there (gen_ir.h vecOp); the shapes when the tick
+             // was last compiled again; and the ticks where taking them apart failed too
+             std::map<int, uint8_t> shapes, shapesSeen; std::set<int> vecBad; int learned = 0; };
+void seedHot(Tier* t, const std::string& key);  // a hot counter starting nearly hot: t was in tier 2 before, or fut --warm's profile saw it there
 bool optTierUp(Tier& t, u32 numArgs);  // opt.cpp: the optimizing tier (unless FUT_OPT=0; wasm: optWasm)
-CodeUnit* optOSR(Tier& t, int loop);        // opt.cpp: t optimized, entered at loop `loop` from a tier-1 frame (or nullptr)
+CodeUnit* optOSR(Tier& t, int loop);        // opt.cpp: t optimized, entered at loop `loop` from a tier-1 frame (or nullptr; other loops' ways in: t.osr)
+void osrDrop(Tier& t);                 // compile.cpp: t's OSR code goes
+void tierStays(const Tier& t, const std::string& why);  // compile.cpp: t isn't optimized (why; "": it stays in tier 1): -v's line, the profile's record
 extern std::unordered_map<std::string, Tier> tiers;  // by owner; nodes are stable, so tier-1 code embeds their address
 struct Pend { CodeUnit* stub; Fn* fn; int arity; Code k; std::string owner; bool lambda; Tier tier; uint64_t env = 0; };  // body to install + stub to repoint
 struct At { const char* p; int line; std::string file; const char* src; };  // a place in the source, for errors found later
@@ -109,6 +120,8 @@ extern std::map<std::pair<int, int>, Fn*> methodFns;  // (class sym, method sym)
 // declares all its names that way, and other files reach its `pub` ones as alias.name. In a file imported plainly,
 // `pub` names are global. The program's own file has no prefix: its names are global.
 inline std::string base(const std::string& path) { return path.substr(path.rfind('/') + 1); }
+extern std::vector<CodeUnit*> testBodies;
+extern std::unordered_map<std::string, uint64_t> testsSeen;
 extern std::unordered_map<std::string, CodeUnit*> invBodies;  // each class's hidden invariant method, installed
 extern std::vector<std::string> modulesPending;
 struct Namespaces {

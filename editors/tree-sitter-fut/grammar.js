@@ -9,7 +9,7 @@ const KEYWORDS = [
 
 const CONTEXTUAL = [
   'as', 'test', 'expect', 'throws', 'prints', 'pub', 'override', 'atomic',
-  'effect', 'handle', 'with', 'requires', 'ensures', 'invariant', 'allocs',
+  'effect', 'handle', 'with', 'requires', 'ensures', 'invariant', 'allocs', 'steps',
   'grows', 'like', 'spawn', 'type', 'enum', 'match', 'parallel', 'shared',
   'gpu', 'state', 'view', 'on', 'key',
 ];
@@ -336,7 +336,7 @@ module.exports = grammar({
       seq(field('growth', $.expect_growth), 'like', field('expected', $._expression)),
     ))),
 
-    expect_capture: $ => seq(choice('throws', 'prints', 'allocs'), field('body', $.block)),
+    expect_capture: $ => seq(choice('throws', 'prints', 'allocs', 'steps'), field('body', $.block)),
 
     expect_growth: $ => seq(
       'grows', optional('allocs'), '{', field('size', $.identifier), '->',

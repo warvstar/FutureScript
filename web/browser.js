@@ -4,7 +4,7 @@
 // and canvas, and runs the JavaScript they proxy to it (opts.proxy in fut.js): calls come in on each worker's channel
 // while the worker waits; a fut function the page's JavaScript calls during one runs on that worker at once (the
 // page spins until it returns), and one it calls later (an event's handler) is queued on the root, which runs it at
-// its next safepoint. Needs a cross-origin isolated page (SharedArrayBuffer: web/serve.mjs sends the headers) and
+// its next safepoint. Needs a cross-origin isolated page (SharedArrayBuffer: fut serve sends the headers) and
 // JSPI.
 //
 // startFut(o): o = {wasm (fut-mt.wasm's bytes), std, verbose, serve, proxy, poolSize, seed, write(fd, bytes),

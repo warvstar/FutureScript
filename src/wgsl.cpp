@@ -34,6 +34,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <unordered_map>
 #include <set>
 #include <mutex>
 
@@ -1511,6 +1512,12 @@ struct Tr {
       do {
         Tok p = cur;
         int x = ident();
+        if (gpuGuessTypes && !at(':')) {  // fut map --gpu, of a plain fn: an untyped parameter as a num
+          if (at('=') || at('?')) fail(cur, "its parameter " + symName(x) + " is optional: a gpu fn's are all given");
+          g.params.push_back(F32), g.names.push_back(symName(x)), g.consts.push_back(0), g.uniforms.push_back(0);
+          if (syms) syms->push_back(x);
+          continue;
+        }
         if (!accept(':')) fail(p, "give each parameter of a gpu fn a type: " + symName(x) + ": f32");
         Tok pt = cur;
         bool cst = at(T_ID) && symName(cur.sym) == "const" && peek().t == '<';  // const<T>: fixed when the shader is made
@@ -1545,6 +1552,18 @@ struct Tr {
         if (syms) syms->push_back(x);
       } while (accept(','));
       expect(')');
+    }
+    if (gpuGuessTypes && !at(':')) {  // a plain fn's result: a num if it returns a value
+      Lexer s = lx;
+      int depth = 0;
+      for (Tok t = cur; t.t != T_EOF; t = s.next()) {
+        if (t.t == '{') depth++;
+        else if (t.t == '}' && --depth <= 0) break;
+        else if (t.t == T_ID && t.sym == K_return && depth > 0) {
+          Tok v = s.next();
+          if (v.t != '}' && !v.nl && v.t != T_EOF) { g.result = F32; break; }
+        }
+      }
     }
     if (accept(':')) {
       Tok rt = cur;
@@ -2853,6 +2872,58 @@ GpuInfo specialized(const GpuInfo& f, const std::vector<double>& vals) {
 }  // namespace gpu
 
 GpuInfo wgslOf(const GpuFile& file, size_t i, const GpuModule& module, const GpuFail& fail) { return gpu::translate(file, i, module, fail); }
+bool gpuGuessTypes;
+
+// How alike a gpu fn's results are on the CPU (gpu_eval.cpp: exact f32) and on a GPU: 0 the same bits; 1 within a
+// tolerance (WGSL lets a GPU fuse a * b + c, and its divisions, square roots, sin, exp, pow, ... may be an ulp or a few
+// off; a sampler's filtering); 2 they depend on the order invocations run in (a float sum across a subgroup, an
+// atomic's exchange). why and line: the first thing that makes it so, of the worst kind.
+int gpuExactness(const gpu::Unit& u, std::string& why, std::string& file, int& line) {
+  using namespace gpu;
+  int worst = 0;
+  auto see = [&](int k, const gpu::Node& n, const std::string& w) {
+    if (k <= worst) return;
+    worst = k, why = w, line = n.line;
+  };
+  auto isFloat = [](int t) { return t == F32 || t == F16 || isVec(t) || isMat(t); };
+  for (const gpu::Fn& f : u.fns) {
+    int before = worst;
+    std::vector<int> todo{f.body};
+    while (!todo.empty()) {
+      int x = todo.back();
+      todo.pop_back();
+      if (x < 0) continue;
+      const gpu::Node& n = u.nodes[x];
+      for (int i = 0; i < n.nk; i++) todo.push_back(u.kid(n, i));
+      if (n.op == gpu::BUILTIN) {
+        switch (n.a) {
+          case B_SQRT: case B_POW: case B_SMOOTHSTEP: case B_ACOS: case B_ASIN: case B_ATAN: case B_ATAN2: case B_COS: case B_EXP:
+          case B_LOG: case B_LOG2: case B_SIN: case B_TAN:
+            see(1, n, n.s + "(), which a GPU computes to within a few ulps, not exactly"); break;
+          case B_MIX: if (isFloat(n.ty)) see(1, n, "mix(), whose multiply-add a GPU may fuse"); break;
+          case B_TSAMPLE: case B_TSAMPLE_LEVEL: case B_TSAMPLE_BIAS: case B_TSAMPLE_GRAD: see(1, n, "a texture's " + n.s + "(), filtered as each GPU filters"); break;
+          case B_DPDX: case B_DPDY: case B_FWIDTH: if (n.b == 0) see(1, n, n.s + "(), fine or coarse as the GPU likes"); break;
+          case B_SUBGROUP:
+            if (isFloat(n.ty) && (n.b == S_ADD || n.b == S_MUL || (n.b >= S_EXCLUSIVE_ADD && n.b <= S_INCLUSIVE_MUL)))
+              see(2, n, n.s + "() of floats, summed in the order the GPU's lanes are");
+            break;
+          case B_ATOMIC:
+            if (n.b == A_EXCHANGE || n.b == A_COMPARE_EXCHANGE || n.b == A_STORE) see(2, n, "an atomic's " + n.s + "(): which invocation's comes last is the GPU's order");
+            break;
+        }
+      } else if (n.op == gpu::METHOD && (n.s == "length" || n.s == "normalize" || n.s == "distance")) {
+        see(1, n, n.s + "(), a square root a GPU computes to within a few ulps");
+      } else if (n.op == gpu::BIN && isFloat(n.ty)) {
+        if (n.s == "/") see(1, n, "a division of floats, which a GPU computes to within a few ulps");
+        else if (n.s == "+" || n.s == "-")
+          for (int i = 0; i < 2; i++)
+            if (const gpu::Node& k = u.nodes[u.kid(n, i)]; k.op == gpu::BIN && k.s == "*" && isFloat(k.ty)) { see(1, n, "a * b " + n.s + " c, which a GPU may fuse into one rounding"); break; }
+      }
+    }
+    if (worst > before) file = f.file;
+  }
+  return worst;
+}
 
 // ---- what the runtime keeps: each gpu fn's translation, by its function's name ----
 static Mutex gpuMu;
@@ -3061,6 +3132,8 @@ static V wgslOf1(const GpuInfo& i) {
   for (auto& n : i.names) names->v().push_back(box(newStr(n)));
   for (auto& t : i.types) types->v().push_back(box(newStr(t)));
   mapPut(m, "wgsl", box(newStr(i.wgsl))), mapPut(m, "entry", box(newStr(i.entry))), mapPut(m, "name", box(newStr(i.name))), mapPut(m, "result", box(newStr(i.result)));
+  if (i.unit && !i.unit->fns.empty())  // where it is declared
+    mapPut(m, "file", box(newStr(i.unit->fns.back().file))), mapPut(m, "line", box((double)i.unit->fns.back().line));
   mapPut(m, "names", box(names)), mapPut(m, "types", box(types)), mapPut(m, "lines", linesValue(i.lines));
   mapPut(m, "enables", box(newStr(i.enables)));  // what its WGSL needs first, before any WGSL of yours
   if (i.enables.find("subgroups") != std::string::npos)  // its WGSL for a device without subgroups: in workgroup memory
@@ -3087,6 +3160,12 @@ static V wgslOf1(const GpuInfo& i) {
     mapPut(m, "attributes", box(as));
     for (auto& a : i.attributes) as->v().push_back(box(newStr(a)));
   }
+  if (i.unit) {  // how alike its results are on the CPU and a GPU (gpuExactness): "exact", "tolerance" or "order", and why
+    std::string why, file;
+    int line = 0, k = gpuExactness(*i.unit, why, file, line);
+    mapPut(m, "exact", box(newStr(k == 0 ? "exact" : k == 1 ? "tolerance" : "order")));
+    if (k) mapPut(m, "exactWhy", box(newStr(why + " (line " + std::to_string(line) + ")")));
+  }
   // what the uniformity analysis says it may cost (fut check's warnings and notes): {line, code, message, severity, file}
   List* ns = make<List>();
   mapPut(m, "notes", box(ns));
@@ -3102,11 +3181,41 @@ static V wgslOf1(const GpuInfo& i) {
   mapPut(m, "groups", groupsValue(bound));
   return box(m);
 }
+// wgsl(f) and wgsl([f, g]) are frozen, made once for each set of compiled fns (their units: a reload makes new ones),
+// so a frame that asks again (std/gpu's kernel(), a check for a reload) gets them at the cost of a lookup
+struct Made { V v; std::vector<std::shared_ptr<const gpu::Unit>> units; };  // (held: no other unit takes their address)
+static std::unordered_map<std::string, Made> wgslMade;  // (gpuMu) the fns' names and units -> the frozen value
 static V n_wgsl(V f) {
-  if (!is(f, K::List)) return wgslOf1(gpuInfoOf(f));
-  std::vector<GpuInfo> infos;
-  for (V x : as<List>(f)->v()) infos.push_back(gpuInfoOf(x));
-  return wgslOfAll(infos);
+  bool one = !is(f, K::List);
+  std::vector<V> fs;
+  if (one) fs.push_back(f);
+  else for (V x : as<List>(f)->v()) fs.push_back(x);
+  std::string key = one ? "1" : "n";
+  {  // (without copying their infos: a frame may ask each time)
+    std::lock_guard g(gpuMu);
+    bool all = true;
+    for (V x : fs) {
+      auto it = is(x, K::Fn) ? gpuInfos.find(as<Fn>(x)->name) : gpuInfos.end();
+      if (it == gpuInfos.end()) { all = false; break; }
+      char b[48];
+      snprintf(b, sizeof b, " %d@%zx", as<Fn>(x)->name, (size_t)(uintptr_t)it->second.unit.get());
+      key += b;
+    }
+    auto it = all ? wgslMade.find(key) : wgslMade.end();
+    if (it != wgslMade.end()) return frozenHold(obj(it->second.v)), it->second.v;
+  }
+  std::vector<GpuInfo> infos;  // (raises what isn't a gpu fn)
+  for (V x : fs) infos.push_back(gpuInfoOf(x));
+  V v = freezeValue(one ? wgslOf1(infos[0]) : wgslOfAll(infos));  // (the running isolate holds it)
+  std::lock_guard g(gpuMu);
+  if (wgslMade.size() >= 512) {  // (reloads left these behind)
+    for (auto& [k, x] : wgslMade) frozenRelease(obj(x.v));
+    wgslMade.clear();
+  }
+  Made m{v, {}};
+  for (auto& i : infos) m.units.push_back(i.unit);
+  if (wgslMade.emplace(key, std::move(m)).second) frozenRef(obj(v));
+  return v;
 }
 // wgslFor(f, {name: value}), wgslFor([f, g], {...}): wgsl's, each fn for these values of its const parameters (each
 // takes the values of those it has, by name), what they rule out dropped. Each set of values is made once.

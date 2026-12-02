@@ -1,0 +1,3 @@
+name tw
+version 0.1.0
+c tw ../lib/libtwice.dylib

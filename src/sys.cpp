@@ -7,14 +7,56 @@
 //   exec(cmd)         a process: cmd is [argv...] or {cmd: [argv...], cwd, input, timeout}; -> {code, out, err, timedOut}
 //   execAll(cmds)     the processes at once; -> their results, in order
 //   readFile(path)    its text, or nil if there's no such file;  writeFile(path, text) makes the directories it needs
-//   env(name)         an environment variable, or nil
+//   env(name)         an environment variable, or nil;  environment() all of them, a map
+//   futPath()         the fut binary running this program (a tool or test runs it again)
 //   appendFile fileInfo makeDir removeFile realPath cwd   files and directories
 //   readLine()        stdin's next line;  printErr(v) as print, to stderr;  exit(code)
 //   startProcess(cmd) a process left running -> its pid; readOutput(pid) what it wrote since, waitProcess(pid) its end,
-//                     killProcess(pid, signal); processId(); waitSignal(names) the next of those signals
+//                     killProcess(pid, signal); processId(); waitSignal(names) the next of those signals;
+//                     with pipeInput: true, writeInput(pid, text) to its stdin and closeInput(pid) to end it
 // (time(), json() and parseJson() are in rt.cpp: the wasm build has them too)
 #include "fut.h"
+#define CURL_DISABLE_TYPECHECK  // (its checking macros would stand in for curl_easy_setopt, which is ours below)
 #include <curl/curl.h>
+#include <dlfcn.h>
+// libcurl, loaded the first time a request is made: linked, it would load CoreFoundation into every fut process,
+// about 8M instructions (a millisecond or two) at each start, which fut check and fut test mostly are.
+namespace lazycurl {
+struct Api {
+  decltype(&::curl_easy_init) easy_init;
+  decltype(&::curl_easy_setopt) easy_setopt;
+  decltype(&::curl_easy_perform) easy_perform;
+  decltype(&::curl_easy_getinfo) easy_getinfo;
+  decltype(&::curl_easy_strerror) easy_strerror;
+  decltype(&::curl_easy_cleanup) easy_cleanup;
+  decltype(&::curl_slist_append) slist_append;
+  decltype(&::curl_slist_free_all) slist_free_all;
+};
+static const Api* api() {
+  static const Api* a = [] () -> const Api* {
+    void* h = dlopen("/usr/lib/libcurl.4.dylib", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return nullptr;
+    auto global = (decltype(&::curl_global_init))dlsym(h, "curl_global_init");
+    static Api x{(decltype(x.easy_init))dlsym(h, "curl_easy_init"), (decltype(x.easy_setopt))dlsym(h, "curl_easy_setopt"),
+                 (decltype(x.easy_perform))dlsym(h, "curl_easy_perform"), (decltype(x.easy_getinfo))dlsym(h, "curl_easy_getinfo"),
+                 (decltype(x.easy_strerror))dlsym(h, "curl_easy_strerror"), (decltype(x.easy_cleanup))dlsym(h, "curl_easy_cleanup"),
+                 (decltype(x.slist_append))dlsym(h, "curl_slist_append"), (decltype(x.slist_free_all))dlsym(h, "curl_slist_free_all")};
+    if (!global || !x.easy_init || !x.easy_setopt || !x.easy_perform || !x.easy_getinfo || !x.easy_strerror || !x.easy_cleanup ||
+        !x.slist_append || !x.slist_free_all || global(CURL_GLOBAL_DEFAULT))
+      return nullptr;
+    return &x;
+  }();
+  return a;
+}
+}  // namespace lazycurl
+#define curl_easy_init lazycurl::api()->easy_init
+#define curl_easy_setopt lazycurl::api()->easy_setopt
+#define curl_easy_perform lazycurl::api()->easy_perform
+#define curl_easy_getinfo lazycurl::api()->easy_getinfo
+#define curl_easy_strerror lazycurl::api()->easy_strerror
+#define curl_easy_cleanup lazycurl::api()->easy_cleanup
+#define curl_slist_append lazycurl::api()->slist_append
+#define curl_slist_free_all lazycurl::api()->slist_free_all
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -98,6 +140,7 @@ Req own(const FetchRequest& q) {
 }
 Req ownRequest(V v, const char* fn) { return own(fetchRequest(v, fn)); }
 void perform(const Req& q, Res& r, const std::atomic<bool>* cancel = nullptr) {  // on any thread
+  if (!lazycurl::api()) return void(r.error = "could not load libcurl (/usr/lib/libcurl.4.dylib)");
   CURL* c = curl_easy_init();
   if (!c) return void(r.error = "could not start a request");
   curl_slist* hs = nullptr;
@@ -129,6 +172,17 @@ void perform(const Req& q, Res& r, const std::atomic<bool>* cancel = nullptr) { 
   else curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &r.status);
   curl_slist_free_all(hs), curl_easy_cleanup(c);
 }
+}  // namespace
+// fut test's shared cache (testcache.cpp): one request, outside any program.
+bool httpCall(const std::string& method, const std::string& url, const std::string& body,
+              const std::vector<std::pair<std::string, std::string>>& headers, long& status, std::string& out, std::string& err) {
+  Req q{url, method, body, method == "PUT" || method == "POST", headers, 10, 5};
+  Res r;
+  perform(q, r);
+  status = r.status, out = std::move(r.body), err = std::move(r.error);
+  return err.empty();
+}
+namespace {
 V resultOf(const Res& r) {
   Map* m = make<Map>();
   volatile V keep = box(m);
@@ -171,6 +225,7 @@ struct Cmd {
   std::string cwd, input;
   double timeout = 600;
   bool hasInput = false, hasEnv = false, group = false;  // group: the process leads a new process group
+  bool pipeInput = false;  // (startProcess) stdin a pipe that writeInput writes and closeInput closes
 };
 
 Cmd cmdOf(V v, const char* fn) {
@@ -188,21 +243,23 @@ Cmd cmdOf(V v, const char* fn) {
     else if (key == "input") c.input = bytesViewArg(x, fn, "input"), c.hasInput = true;
     else if (key == "timeout") c.timeout = numArg(x, fn, "timeout");
     else if (key == "group") c.group = truthy(x);
+    else if (key == "pipeInput" && fn == std::string_view("startProcess")) c.pipeInput = truthy(x);
     else if (key == "env") {
       if (!is(x, K::Map)) ERR("@argument %s(): env must be a map of names to strings, got %s", fn, typeName(x));
       c.hasEnv = true;
       for (auto& [n, val] : as<Map>(x)->e)
         if (val != NIL) c.env.push_back(strArg(n, fn, "an environment name") + "=" + strArg(val, fn, "an environment value"));
-    } else ERR("@argument %s(): unknown option '%s' (cmd, cwd, env, input, timeout, group)", fn, key.c_str());
+    } else ERR("@argument %s(): unknown option '%s' (cmd, cwd, env, input, timeout, group%s)", fn, key.c_str(),
+               fn == std::string_view("startProcess") ? ", pipeInput" : "");
   }
   if (c.argv.empty()) ERR("@argument %s(): no cmd", fn);
+  if (c.pipeInput && c.hasInput) ERR("@argument %s(): input or pipeInput, not both (writeInput writes a piped stdin)", fn);
   return c;
 }
-// Starts c: stdin its input (or /dev/null), stdout and stderr pipes whose read ends go in out and err. Only those fds
-// reach it (so another process's pipe can't stay open in it), and signals fut ignores are the default again in it.
-// 0, or posix_spawn's error (why says what failed).
-int launch(const Cmd& c, pid_t& pid, int& out, int& err, std::string& why, bool searchPath) {  // on any thread
-  // stdin: an open file the child is handed (never a path it opens: no race with removing it)
+// Starts c: stdin its input (or /dev/null; or, pipeInput, a pipe whose write end goes in *pipeIn), stdout and stderr pipes
+// whose read ends go in out and err. Only those fds reach it (so another process's pipe can't stay open in it), and
+// signals fut ignores are the default again in it. 0, or posix_spawn's error (why says what failed).
+int launch(const Cmd& c, pid_t& pid, int& out, int& err, std::string& why, bool searchPath, int* pipeIn = nullptr) {  // on any thread
   int in = -1;
   if (c.hasInput) {
     char t[] = "/tmp/fut-exec-XXXXXX";
@@ -217,10 +274,15 @@ int launch(const Cmd& c, pid_t& pid, int& out, int& err, std::string& why, bool 
   int po[2], pe[2];
   if (pipe(po)) return close(in), why = "no pipe", -1;
   if (pipe(pe)) return close(in), close(po[0]), close(po[1]), why = "no pipe", -1;
-  for (int fd : {po[0], pe[0]}) fcntl(fd, F_SETFD, FD_CLOEXEC);
+  int pi[2] = {-1, -1};
+  if (c.pipeInput && pipe(pi)) return close(in), close(po[0]), close(po[1]), close(pe[0]), close(pe[1]), why = "no pipe", -1;
+  for (int fd : {po[0], pe[0], pi[1]}) if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+#if __APPLE__
+  if (pi[1] >= 0) fcntl(pi[1], F_SETNOSIGPIPE, 1);
+#endif
   posix_spawn_file_actions_t fa;
   posix_spawn_file_actions_init(&fa);
-  posix_spawn_file_actions_adddup2(&fa, in, 0);
+  posix_spawn_file_actions_adddup2(&fa, c.pipeInput ? pi[0] : in, 0);
   posix_spawn_file_actions_adddup2(&fa, po[1], 1), posix_spawn_file_actions_adddup2(&fa, pe[1], 2);
   posix_spawnattr_t at;
   posix_spawnattr_init(&at);
@@ -245,7 +307,12 @@ int launch(const Cmd& c, pid_t& pid, int& out, int& err, std::string& why, bool 
   int rc = spawn(&pid, av[0], &fa, &at, av.data(), c.hasEnv ? ev.data() : environ);
   posix_spawn_file_actions_destroy(&fa), posix_spawnattr_destroy(&at);
   close(in), close(po[1]), close(pe[1]);
-  if (rc) return close(po[0]), close(pe[0]), why = "could not start '" + c.argv[0] + "': " + strerror(rc), rc;
+  if (pi[0] >= 0) close(pi[0]);
+  if (rc) {
+    if (pi[1] >= 0) close(pi[1]);
+    return close(po[0]), close(pe[0]), why = "could not start '" + c.argv[0] + "': " + strerror(rc), rc;
+  }
+  if (pipeIn) *pipeIn = pi[1];
   return out = po[0], err = pe[0], 0;
 }
 bool spawnOne(const Cmd& c, ProcResult& o, bool searchPath = true, const std::atomic<bool>* cancel = nullptr) {  // on any thread
@@ -271,8 +338,8 @@ V outOf(const ProcResult& o) {
 V n_exec(V cmd) { ProcResult o; spawnOne(cmdOf(cmd, "exec"), o); return outOf(o); }
 V n_execAll(V cmds) { return batch<Cmd, ProcResult>(cmds, "execAll", cmdOf, [](const Cmd& c, ProcResult& o) { spawnOne(c, o); }, outOf); }
 
-// ---- processes left running: startProcess, readOutput, waitProcess, killProcess ----
-struct Proc { int out = -1, err = -1; bool ended = false; int status = 0; };
+// ---- processes left running: startProcess, readOutput, writeInput, closeInput, waitProcess, killProcess ----
+struct Proc { int out = -1, err = -1, in = -1; bool ended = false; int status = 0; };
 std::mutex procMu;
 std::unordered_map<int, Proc>& procs() { static auto* m = new std::unordered_map<int, Proc>; return *m; }
 const std::pair<const char*, int> SIGNALS[] = {{"SIGHUP", SIGHUP}, {"SIGINT", SIGINT}, {"SIGQUIT", SIGQUIT}, {"SIGKILL", SIGKILL},
@@ -295,12 +362,49 @@ int pidArg(V v, const char* fn) {
 V n_startProcess(V cmd) {
   Cmd c = cmdOf(cmd, "startProcess");
   pid_t pid;
-  int out, err;
+  int out, err, in = -1;
   std::string why;
-  if (launch(c, pid, out, err, why, true)) ERR("@host startProcess(): %s", why.c_str());
+  if (launch(c, pid, out, err, why, true, &in)) ERR("@host startProcess(): %s", why.c_str());
   std::lock_guard<std::mutex> l(procMu);
-  procs()[pid] = {out, err};
+  procs()[pid] = {out, err, in};
   return box((double)pid);
+}
+// writeInput(pid, text): text (a str or a u8s) to the stdin of a process started with pipeInput, all of it (waiting
+// while the pipe is full); false once that stdin is closed or the process has stopped reading it. The write goes to
+// a dup of the fd, made under the lock, so a closeInput meanwhile can't hand the number to something else.
+V n_writeInput(V pid, V text) {
+  int p = pidArg(pid, "writeInput");
+  std::string_view b = bytesViewArg(text, "writeInput", "the text");
+  int fd = -1;
+  bool known;
+  {
+    std::lock_guard<std::mutex> l(procMu);
+    auto it = procs().find(p);
+    known = it != procs().end();
+    if (known && it->second.in >= 0) fd = dup(it->second.in);
+  }
+  if (!known) ERR("@argument writeInput(): %d isn't a process startProcess started", p);
+  if (fd < 0) return boxb(false);
+  size_t at = 0;
+  while (at < b.size()) {
+    ssize_t k = write(fd, b.data() + at, b.size() - at);
+    if (k > 0) at += (size_t)k;
+    else if (k < 0 && errno == EINTR) continue;
+    else break;  // EPIPE: it closed its stdin, or ended
+  }
+  close(fd);
+  return boxb(at == b.size());
+}
+// closeInput(pid): ends a piped stdin (the process reads EOF); false if there was none open.
+V n_closeInput(V pid) {
+  int p = pidArg(pid, "closeInput"), fd = -1;
+  {
+    std::lock_guard<std::mutex> l(procMu);
+    auto it = procs().find(p);
+    if (it != procs().end()) fd = it->second.in, it->second.in = -1;
+  }
+  if (fd >= 0) close(fd);
+  return boxb(fd >= 0);
 }
 // What the process wrote since the last call (waiting until it writes something): false once both pipes are closed
 // (or it isn't one startProcess started), or when cancelled.
@@ -519,6 +623,8 @@ template <class Q, class Parse> void listArg(V v, const char* fn, std::vector<Q>
   for (V x : as<List>(v)->v()) out.push_back(parse(x, fn));
 }
 }  // namespace
+BgJob* serveJob(const std::string& name, const V* args);  // accept, fileChanges (serve.cpp)
+void serveInit();
 BgJob* bgJob(const std::string& name, const V* args) {
   if (name == "fetch" || name == "fetchAll") {
     auto j = std::make_unique<FetchJob>();
@@ -544,7 +650,7 @@ BgJob* bgJob(const std::string& name, const V* args) {
     j->secs = num(args[0]) > 0 ? num(args[0]) : 0;
     return j;
   }
-  return nullptr;
+  return serveJob(name, args);
 }
 namespace {
 
@@ -575,6 +681,18 @@ V n_writeFile(V path, V text) {
   }
   fclose(f);
   return NIL;
+}
+V n_environment() {
+  Map* m = make<Map>();
+  volatile V keep = box(m);  // on the stack while the strings below allocate
+  (void)keep;
+  for (char** e = environ; *e; e++)
+    if (const char* eq = strchr(*e, '=')) mapPut(m, std::string_view(*e, eq - *e), str(eq + 1));
+  return box(m);
+}
+V n_futPath() {
+  std::string exe = exePath();
+  return exe.empty() ? NIL : str(exe);
 }
 V n_env(V name) {
   const char* v = getenv(strArg(name, "env", "the name").c_str());
@@ -686,10 +804,11 @@ struct LineJob : BgJob {
 BgJob* lineJob() { return new LineJob; }
 }  // namespace
 
-bool runProcess(const std::vector<std::string>& args, const std::string& file, const std::string* source, double timeout, ProcResult& r) {
+bool runProcess(const RunSpec& q, ProcResult& r) {
   std::string exe = exePath();
   if (exe.empty()) return false;
-  std::string path = file, tmp;
+  std::string path = q.file, tmp;
+  const std::string* source = q.hasSource ? &q.source : nullptr;
   if (source) {
     char t[] = "/tmp/fut-run-XXXXXX.fut";
     int fd = mkstemps(t, 4);
@@ -699,21 +818,35 @@ bool runProcess(const std::vector<std::string>& args, const std::string& file, c
     if (!ok) return unlink(t), false;
   }
   Cmd cmd;
-  cmd.argv = {exe}, cmd.timeout = timeout;
-  cmd.argv.insert(cmd.argv.end(), args.begin(), args.end());
+  cmd.argv = {exe}, cmd.timeout = q.timeout, cmd.cwd = q.cwd, cmd.input = q.input, cmd.hasInput = q.hasInput;
+  cmd.argv.insert(cmd.argv.end(), q.args.begin(), q.args.end());
   cmd.argv.push_back(path);
+  cmd.argv.insert(cmd.argv.end(), q.programArgs.begin(), q.programArgs.end());
+  if (!q.env.empty()) {  // this program's environment, with q.env's names set
+    cmd.hasEnv = true;
+    for (char** e = environ; *e; e++) {
+      std::string_view kv = *e;
+      bool replaced = false;
+      for (auto& [k, v] : q.env) replaced = replaced || (kv.size() > k.size() && kv.substr(0, k.size()) == k && kv[k.size()] == '=');
+      if (!replaced) cmd.env.push_back(std::string(kv));
+    }
+    for (auto& [k, v] : q.env) cmd.env.push_back(k + "=" + v);
+  }
   bool ok = spawnOne(cmd, r, false);
   if (!tmp.empty()) unlink(tmp.c_str());
   return ok;
 }
 
+void sysPreload() { lazycurl::api(); }
 void sysInit() {
-  curl_global_init(CURL_GLOBAL_DEFAULT);
   native<n_fetch>("fetch"), native<n_fetchAll>("fetchAll"), native<n_exec>("exec"), native<n_execAll>("execAll");
   native<n_readFile>("readFile"), native<n_writeFile>("writeFile"), native<n_env>("env");
+  native<n_environment>("environment"), native<n_futPath>("futPath");
   native<n_appendFile>("appendFile"), native<n_makeDir>("makeDir"), native<n_removeFile>("removeFile");
   native<n_fileInfo>("fileInfo"), native<n_realPath>("realPath"), native<n_cwd>("cwd");
   native<n_readLine>("readLine"), native<+[](V code) -> V { n_exit(code); }>("exit"), native<n_printErr>("printErr");
   native<n_startProcess>("startProcess"), native<n_readOutput>("readOutput"), native<n_waitProcess>("waitProcess");
   native<n_killProcess>("killProcess"), native<n_processId>("processId"), native<n_waitSignal>("waitSignal");
+  native<n_writeInput>("writeInput"), native<n_closeInput>("closeInput");
+  serveInit();
 }

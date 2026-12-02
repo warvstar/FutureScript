@@ -2,7 +2,9 @@
 // reaping. What depends on the machine's code (switching stacks, branches, the runtime's own trampolines) is
 // arch.h's; what depends on the OS (making code writable and visible to instruction fetch, a thread's stack) is here.
 #include "arch.h"
+#include <errno.h>
 #include <algorithm>
+#include <set>
 #include <cmath>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -11,6 +13,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <map>
+#include <set>
 #if __APPLE__
 #include <libkern/OSCacheControl.h>
 #include <mach-o/dyld.h>
@@ -49,6 +52,21 @@ static std::string frameDesc(uintptr_t ra) {
 static void eachFrame(const std::string& d, std::vector<std::string>& fr) {  // (frameDesc's lines, one per frame)
   for (size_t at = 0, nl; at < d.size(); at = nl + 1) nl = d.find('\n', at), fr.push_back(d.substr(at, nl + 1 - at));
 }
+// The fut frames at instruction pc (codeMu held), innermost first (code inlined there gives one per function): how
+// many, up to max. For the sampler (profile.cpp), which records pcs in a signal handler and names them here later.
+int codeFrames(uintptr_t pc, CodeFrame* out, int max) {
+  auto it = lineTabs.upper_bound((CodeUnit*)pc);
+  if (it == lineTabs.begin() || (CodeUnit*)pc >= (--it)->second.hi || it->second.file.empty() || max <= 0) return 0;
+  int line = 0, n = 0;
+  for (auto [i, l] : it->second.lines) if (it->first + i <= (CodeUnit*)pc) line = l;
+  for (; line >> INL_SHIFT && n < 64 && n + 1 < max; n++) {
+    const InlineSite& s = it->second.inl.at(size_t(line >> INL_SHIFT) - 1);
+    out[n] = {&s.name, &s.file, line & ((1 << INL_SHIFT) - 1)};
+    line = s.callLine;
+  }
+  out[n++] = {&it->second.name, &it->second.file, line};
+  return n;
+}
 CodeUnit* codeStartOf(void* pc) {  // the start of the compiled code holding pc, or nullptr (codeMu held)
   auto it = lineTabs.upper_bound((CodeUnit*)pc);
   if (it == lineTabs.begin() || (CodeUnit*)pc >= (--it)->second.hi) return nullptr;
@@ -80,6 +98,23 @@ static void __asan_handle_no_return() {}
 static TLS std::string fiberTrace;  // frames of a fiber that ended with an error, printed if nothing catches it
 ISO_LOCAL(fiberTrace);
 void traceAdd(const std::string& frames) { fiberTrace += frames; }
+// profileSite(): the nearest fut frame in another file than the innermost one's (a library's caller), "file:line"
+std::string callSite() {
+  std::vector<std::string> fr;
+  {
+    Locked code(codeMu);
+    eachReturnAddress([&](uintptr_t r) { if (auto d = frameDesc(r); !d.empty()) eachFrame(d, fr); });
+  }
+  auto at = [](const std::string& l) {  // "  at f (file:line)\n" -> file:line
+    size_t a = l.rfind('('), b = l.rfind(')');
+    return a == std::string::npos || b == std::string::npos || b < a ? std::string() : l.substr(a + 1, b - a - 1);
+  };
+  auto fileOf = [](const std::string& fl) { return fl.substr(0, fl.rfind(':')); };
+  if (fr.empty()) return "";
+  std::string first = fileOf(at(fr[0]));
+  for (auto& l : fr) if (std::string fl = at(l); !fl.empty() && fileOf(fl) != first) return fl;
+  return "";
+}
 [[noreturn]] void throwValue(V v, void* ra) {
   if (auto* h = (Handler*)vm->handler)  // the transactions opened inside the try roll back before its handler runs
     vm->handler = h->prev, txnUnwind((u32)h->txn), budgetUnwind(u32(h->who >> 32)), effLoad({h->allowed, h->hstack, (u32)h->who, h->inv}), fiberTrace.clear(), __asan_handle_no_return(), arch::enterHandler(h, v, vm);
@@ -208,8 +243,24 @@ void restartMain() { longjmp(*errJmp, 2); }
 // ---------------- executable memory ----------------
 static uint8_t* jit;
 static size_t jitUsed;
-constexpr size_t JIT_SIZE = 128 << 20;  // one region keeps every direct call and branch within reach (arm64's: +-128MB)
-static std::map<CodeUnit*, size_t> freeBlocks;  // reclaimed code: address -> bytes
+// One region keeps every bl/b within reach (+-128MB). Its size is what a fork costs on macOS (a MAP_JIT region's
+// every page, used or not: 1.7 ms at 128 MB, 0.8 at 32), so fut test, which forks, reserves less (jitReserve).
+static size_t JIT_SIZE = 128 << 20;
+void (*jitFull)();  // (fut test's parent) out of room: run again with all of it
+void jitReserve(size_t bytes) {
+  if (const char* mb = getenv("FUT_JIT_MB"); mb && atoi(mb) > 0) bytes = std::min<size_t>(atoi(mb), 128) << 20;
+  JIT_SIZE = bytes;
+}
+bool inJitCode(uintptr_t p) { return jit && p >= (uintptr_t)jit && p < (uintptr_t)jit + JIT_SIZE; }
+// Reclaimed code, by address (to merge neighbours) and by size (to find the smallest that fits, lowest address
+// first among equals: deterministic, as a patch's layout must be), each in log time.
+static std::map<CodeUnit*, size_t> freeBlocks;           // address -> bytes
+static std::set<std::pair<size_t, CodeUnit*>> freeSizes;  // (bytes, address), the same blocks
+static size_t freeBytes;
+static void freeAdd(CodeUnit* p, size_t n) { freeBlocks[p] = n, freeSizes.insert({n, p}), freeBytes += n; }
+static void freeDrop(std::map<CodeUnit*, size_t>::iterator it) {
+  freeSizes.erase({it->second, it->first}), freeBytes -= it->second, freeBlocks.erase(it);
+}
 static std::vector<CodeUnit*> retired;
 static uint8_t* fixedJit;  // where the JIT's area goes, for a patch (patchLayout)
 static bool keepRetired;   // retired code stays (patches: jitFixedAt)
@@ -254,15 +305,16 @@ void jitWrite(CodeUnit* p, const void* src, size_t n) {
 }
 static CodeUnit* jitAlloc(size_t n) {
   size_t bytes = (n * sizeof(CodeUnit) + 15) & ~size_t(15);
-  for (auto it = freeBlocks.begin(); it != freeBlocks.end(); ++it)
-    if (it->second >= bytes) {
-      CodeUnit* p = it->first;
-      size_t rest = it->second - bytes;
-      freeBlocks.erase(it);
-      if (rest) freeBlocks[p + bytes / sizeof(CodeUnit)] = rest;
-      return p;
-    }
-  if (jitUsed + bytes > JIT_SIZE) fputs("fut: out of JIT memory\n", stderr), exit(1);
+  if (auto f = freeSizes.lower_bound({bytes, nullptr}); f != freeSizes.end()) {
+    auto [n, p] = *f;
+    freeDrop(freeBlocks.find(p));
+    if (n > bytes) freeAdd(p + bytes / sizeof(CodeUnit), n - bytes);
+    return p;
+  }
+  if (jitUsed + bytes > JIT_SIZE) {
+    if (jitFull) jitFull();
+    fprintf(stderr, "fut: out of JIT memory (%zu MB; FUT_JIT_MB=128 gives the most)\n", JIT_SIZE >> 20), exit(1);
+  }
   return (CodeUnit*)(jit + (jitUsed += bytes) - bytes);
 }
 // Direct calls go straight to a function's body rather than through its stub (saving a taken branch per
@@ -272,11 +324,11 @@ static std::map<CodeUnit*, CodeUnit*> callSites;  // site -> the stub it stands 
 static void jitFree(CodeUnit* p, size_t bytes) {
   callSites.erase(callSites.lower_bound(p), callSites.lower_bound(p + bytes / sizeof(CodeUnit)));
   arch::fillTrap(p, bytes);
-  auto it = freeBlocks.emplace(p, bytes).first;
-  if (auto nx = std::next(it); nx != freeBlocks.end() && it->first + it->second / sizeof(CodeUnit) == nx->first)
-    it->second += nx->second, freeBlocks.erase(nx);
-  if (it != freeBlocks.begin())
-    if (auto pv = std::prev(it); pv->first + pv->second / sizeof(CodeUnit) == it->first) pv->second += it->second, freeBlocks.erase(it);
+  auto nx = freeBlocks.lower_bound(p);
+  if (nx != freeBlocks.end() && p + bytes / sizeof(CodeUnit) == nx->first) bytes += nx->second, nx = (freeDrop(nx), freeBlocks.lower_bound(p));
+  if (nx != freeBlocks.begin())
+    if (auto pv = std::prev(nx); pv->first + pv->second / sizeof(CodeUnit) == p) p = pv->first, bytes += pv->second, freeDrop(pv);
+  freeAdd(p, bytes);
 }
 static void listing(const Code& k) {  // --asm: an assembler file of the code's units, with function/line labels
   if (k.file.empty()) return;
@@ -292,8 +344,21 @@ static void listing(const Code& k) {  // --asm: an assembler file of the code's 
     s += b;
   }
 }
+// FUT_PERF_MAP=1: each body installed, a line of /tmp/perf-<pid>.map ("start size name"), which samply, perf and
+// other profilers read to name JIT code; a later line for the same range (code reused) wins, as they read it
+static void perfMap(CodeUnit* p, size_t words, const std::string& name, const std::string& file) {
+  static FILE* f = [] {
+    const char* on = getenv("FUT_PERF_MAP");
+    if (!on || !*on || !strcmp(on, "0")) return (FILE*)nullptr;
+    return fopen(("/tmp/perf-" + std::to_string(getpid()) + ".map").c_str(), "w");
+  }();
+  if (!f) return;
+  fprintf(f, "%lx %lx %s (%s)\n", (unsigned long)(uintptr_t)p, (unsigned long)(words * sizeof(CodeUnit)), name.empty() ? "?" : name.c_str(), file.c_str());
+  fflush(f);
+}
 CodeUnit* jitInstall(Code& k) {
   CodeUnit* p = jitAlloc(k.c.size());
+  perfMap(p, k.c.size(), k.name, k.file);
   for (auto [i, t] : k.rel) callSites[p + i] = (CodeUnit*)t, arch::linkCall(&k.c[i], p + i, arch::stubTarget((CodeUnit*)t));
   jitWrite(p, k.c.data(), k.c.size());
   if (asmListing) listing(k);
@@ -302,9 +367,7 @@ CodeUnit* jitInstall(Code& k) {
 }
 void jitRetire(CodeUnit* body) { retired.push_back(body); }
 size_t jitLive() {
-  size_t f = 0;
-  for (auto& [p, n] : freeBlocks) f += n;
-  return jitUsed - f;
+  return jitUsed - freeBytes;
 }
 void jitCollect() {  // free retired code that no frame on the stack will return into; relink direct calls
   std::vector<uintptr_t> ras;
@@ -409,7 +472,7 @@ void* externLookup(const std::string& lib, const std::string& name, const char**
 void sleepFor(double s) {
   fflush(stdout);  // live loops sleep every frame; keep piped output flowing
   timespec t{(time_t)s, (long)((s - (time_t)s) * 1e9)};
-  nanosleep(&t, nullptr);
+  while (nanosleep(&t, &t) == -1 && errno == EINTR) {}  // (a signal: the profiler's sampler, say)
 }
 void threadInit() {  // this thread's stack, for the GC and the JIT's overflow checks
   pthread_t self = pthread_self();
@@ -466,7 +529,10 @@ void jitPatchState(StateIO& io) {  // the code, as it is, and its tables
   std::vector<std::pair<CodeUnit*, size_t>> fb(freeBlocks.begin(), freeBlocks.end());
   std::vector<std::pair<CodeUnit*, CodeUnit*>> cs(callSites.begin(), callSites.end());
   io.pods(fb), io.pods(cs), io.pods(retired), io.pods(unusedStubs), io.raw(pool), io.raw(poolEnd);
-  if (io.loading) freeBlocks = {fb.begin(), fb.end()}, callSites = {cs.begin(), cs.end()};
+  if (io.loading) {
+    freeBlocks.clear(), freeSizes.clear(), freeBytes = 0, callSites = {cs.begin(), cs.end()};
+    for (auto [p, n] : fb) freeAdd(p, n);
+  }
   io.section("lines");
   std::vector<CodeUnit*> at;
   for (auto& [p, t] : lineTabs) at.push_back(p);

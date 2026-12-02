@@ -1,5 +1,6 @@
 // fut: a tiny class-based language that JIT-compiles straight to arm64 and hot-reloads by patching machine code.
 #pragma once
+#include <set>
 #include <atomic>
 #include <bit>
 #include <csetjmp>
@@ -412,6 +413,21 @@ constexpr int NCLS = sizeof sizeClasses / sizeof *sizeClasses;
 constexpr int sizeClass(size_t bytes) { int c = 0; while (c < NCLS && sizeClasses[c] < bytes) c++; return c; }  // NCLS: large
 void* gcAlloc(size_t bytes);
 uint64_t gcAllocations();  // objects the program allocated so far (not counting gcUncounted)
+// Each object the running isolate makes, told to the trackers on its heap (innermost first): JIT code's too, as
+// they're read off the runs it bumps, so not as each is made but at gcFlushNew (and when a run is retired, as a
+// collection does first). collected(): a collection marked what's reachable, gcSurvives says which.
+struct GcTrack {
+  GcTrack* prev = nullptr;
+  virtual void made(Obj* o, size_t bytes) = 0;
+  virtual void collected() {}
+  virtual ~GcTrack() = default;
+};
+void gcTrack(GcTrack* t);    // on the running isolate's heap
+void gcUntrack(GcTrack* t);  // (what was made before it goes to t first)
+void gcFlushNew();
+bool gcSurvives(Obj* o);     // in collected()
+uint32_t allocKind(Obj* o);  // profile.cpp: its kind, an instance's class or a buffer's element type: as allocKindName says
+std::string allocKindName(uint32_t k);  // "list", "P", "f32s"
 extern TLS uint64_t gcUncounted;  // objects allocated for contracts' bookkeeping, which `expect allocs` doesn't count
 // Heaps: one per isolate, plus the image (never collected), where what compiled code points at is allocated:
 // constants, functions, classes. Allocation goes to the image while an ImageScope is alive (compiling, startup).
@@ -432,7 +448,8 @@ void imageUnwind(int depth);
 bool gcWanted();           // wasm: a collection waits for the next safepoint
 void gcCollect();
 void isolateMark(void (*mark)(V));  // the isolate's own roots kept by the runtime (rt.cpp)
-bool gcInImage(Obj*);      // compiled code's: shared by every isolate, never collected
+bool gcInImage(Obj*);
+bool gcMaybeOld(Obj*);    // false: made since the last collection (txn.cpp: a warm test's own objects)      // compiled code's: shared by every isolate, never collected
 // Frozen values (freeze(): freeze.cpp): copies in the frozen heap, which no isolate collects and every isolate reads;
 // reference counted (gc.cpp). A FreezeScope sends allocations there and holds its lock: ref() counts one more
 // reference on a frozen object (from one being built), hold() has the running isolate hold one.
@@ -480,7 +497,7 @@ const std::string& symName(int);
 enum Helper { H_POLL, H_STACK, H_BINOP, H_GETF, H_SETF, H_GETI, H_SETI, H_PREP, H_LIST, H_ITER, H_NUMCHK, H_UNDEF,
               H_MAP, H_CLOSURE, H_STALE, H_ECHO, H_FFI, H_YIELD, H_HOT, H_THROW, H_CAPSET, H_TXUNWIND, H_TYPECHK, H_EFFECT, H_INVENTER, H_PRINTARGS, H_FORMAT, H_FUEL, H_BUDGET, H_OSR, H_FILL, H_STRESS, H_DEOPT,
               H_WIDE, H_WDIV, H_VEC2, H_VEC3, H_VEC4, H_GPUMATH, H_SUM32, H_VEC8, H_GPUTEX, H_GPUDERIV, H_GPUSYNC, H_GPUVALUE,
-              H_STACK_ONLY, NH };
+              H_STACK_ONLY, H_PROFIN, H_PROFOUT, H_PROFTO, H_NEWINST, H_PROFLINE, H_BUFVEC2, H_BUFVEC3, H_BUFVEC4, NH };
 V rt_gpumath(V a, V b, V c, V op);
 V rt_gpuTexture(V* args, uint64_t op);
 V rt_gpuDerivative(V* args, uint64_t op);
@@ -502,6 +519,7 @@ constexpr int O_U32 = 32, O_I32 = 64, O_F32 = 96;  // (O_F32: an f32's, rounded 
 // compiler knows what it meets, so a local proved a number by an operator (proveOperands) stays one.
 constexpr int O_W64 = 128;
 constexpr int O_F16 = 256;
+constexpr int O_SITE_SHIFT = 9;  // inline cache number above the operator and its type
 constexpr int VEC_UPDATE_STRICT = 1 << 8;
 inline int vecUpdateMode(int op, bool strict) { return (op + 1) | (strict ? VEC_UPDATE_STRICT : 0); }
 inline int vecUpdateOp(int mode) { return (mode & ~VEC_UPDATE_STRICT) - 1; }
@@ -565,12 +583,18 @@ constexpr u32 VM_HANDLER = 16;
 constexpr u32 IOFF(int i) { return (GOFF(MAXG) + 15) / 16 * 16 + 16 * i; }
 constexpr u32 OSROFF = IOFF(MAXIC);  // (native) vm->osr; vm->osrBuf just after it
 constexpr u32 PADOFF = OSROFF + 8 + 8 * 64;  // (native) vm->padTo; vm->padBuf just after it
+uint8_t valueShape(V v);  // 1 a number, 2..4 an f32s of that many, 15 anything else (arithmetic feedback)
+void noteShape(uint8_t* s, int which, V v);  // operand which's nibble in s: v's shape (15 once it was two)
+uint8_t arithShapes(int ic);  // an arithmetic site's operand shapes, as rt_binop noted them in its cache's byte
+bool fieldDefault(int ic, uint64_t header, V* out);  // the default a field read there returned for instances with that header
+uint8_t fieldSaw(int ic);  // what a field read's slow path has seen there: 1 an instance, 2 a map, 4 a vector, 8 else
 int newIC(bool set = false);  // set: a field store's, which must miss while a transaction is open
 std::vector<IC> polyIC(int i);  // the (header, val) pairs a polymorphic cache has held (2 to 4), or none
 int vecSlot(uint64_t key, u32 slot);  // a class's slot (its instances' header, the slot) declared a vector of n: n, else 0
 void discardICs(int first);  // an unpublished compile's slots, under codeMu
 extern u32 icEpoch;  // bumped whenever method tables may have changed
 void clearICs();
+void icLogReset();  // the warm test runner: empty the caches filled since the last call (all, the first time)
 void reshape(Class*);  // after its layout grew: what JIT constructors allocate for it
 
 struct Global { int slot = -1, cell = -1; char kind = 'v'; CodeUnit* stub = nullptr; Obj* o = nullptr; bool inited = false; uint64_t type = 0; int typeSite = -1; };  // kind: v f c n(ative); type: a var's declared type
@@ -648,11 +672,14 @@ using Word = CodeUnit;
 struct InlineSite { std::string name, file; int callLine; };
 constexpr int INL_SHIFT = 24;
 struct Code { std::vector<Word> c; std::vector<std::pair<int, void*>> rel; std::vector<std::pair<int, int>> lines; std::string name, file;
-             std::vector<uint8_t> wlocals, relKind; std::vector<std::pair<int, uint8_t>> hints; std::vector<InlineSite> inl; };  // wasm: extra locals, rel kinds, branch hints
+             std::vector<uint8_t> wlocals, relKind; std::vector<std::pair<int, uint8_t>> hints; std::vector<InlineSite> inl;  // wasm: extra locals, rel kinds, branch hints
+             std::vector<std::pair<int, int>> osrAt; };  // OSR code: each loop's way in (Loop::ord, where: natively, its stub)
 CodeUnit* jitInstall(Code&);
 struct JitBatch { JitBatch(); ~JitBatch(); };  // hold code writable across many writes; one icache flush at the end
 void jitRetire(CodeUnit* body);     // body was replaced; free it once no frame returns into it
 void jitCollect();
+void jitReserve(size_t bytes);  // before rtInit: the JIT region's size (FUT_JIT_MB overrides; at most 128 MB)
+extern void (*jitFull)();       // called when it's full, before giving up
 void jitForked();  // in a child after fork(): put this thread's view of JIT memory back in execute mode
 size_t jitLive();  // bytes of machine code currently allocated
 size_t jitRoom();  // how many more bodies the next install can take (the interpreter's trampolines), else SIZE_MAX
@@ -666,6 +693,54 @@ void tierUp(void* tier, u32 numArgs);  // compile a hot function again (numArgs:
 CodeUnit* tierOSR(void* tier, int loop);    // wasm: the optimized code a tier-1 frame in that loop carries on in, or nullptr
 void tierUpSampled(void* ra);          // a loop in the tier-1 code at ra was running when the sampler ticked
 CodeUnit* codeStartOf(void* pc);            // the compiled code holding pc (codeMu held)
+struct CodeFrame { const std::string *name, *file; int line; };
+int codeFrames(uintptr_t pc, CodeFrame* out, int max);  // the fut frames at instruction pc, innermost first (codeMu held)
+bool inJitCode(uintptr_t p);
+enum { PASS_COUNTS, PASS_SAMPLES, PASS_WALL, PASS_TIME };
+bool profileWants(const std::string& name);  // compile: does this function get profile hooks
+void profileTime(const std::string& names);  // --pass time: the functions to time ("f,Class.m")
+std::string stateFingerprint();  // the program's state by content (profile.cpp)
+extern int profilePass;  // -1: not profiling
+bool profileStart(int pass, double every);  // before the program compiles; false: not on this platform
+// What a sampled thread is doing besides running code (--pass samples tells them apart): set for a scope.
+enum { ACT_RUN, ACT_COMPILE, ACT_GC };
+uint8_t* profileActivitySlot();  // this thread's, or null (not sampled)
+double profileBegin(uint8_t what);  // an activity's start (now()), or -1: not profiling, or already in one of its kind
+void profileEnd(uint8_t what, const char* name, double t0);  // its event for the frame it ended in (profileEvent)
+// what is timed too, when profiling: a collection, a compile (name: what, "reload" for a reload's), as an event
+struct ProfActivity {
+  uint8_t* a;
+  uint8_t old = 0, what;
+  double t0;
+  const char* name = nullptr;  // (a literal, or a name kept until the scope ends)
+  explicit ProfActivity(uint8_t what, const char* name = nullptr, bool timed = true)
+      : a(profileActivitySlot()), what(what), t0(timed && profilePass >= 0 ? profileBegin(what) : -1), name(name) {
+    if (a) old = *a, *a = what;
+  }
+  ~ProfActivity() {
+    if (a) *a = old;
+    if (t0 >= 0) profileEnd(what, name, t0);
+  }
+};
+// an event of the frame it happens in (kind: gc, compile, reload, pipeline, ...; name: what): a slow frame's record
+// lists them (fut --profile's hitch records). Lock-free; past 16384 in a run, dropped.
+void profileEvent(const char* kind, const char* name, double us);
+void profileFrame();    // a frame ended (present(), frameMark()): the profile's per-frame series
+void profileNote(const std::string& json);  // profile.cpp: a record of the profile's (when profiling)
+int profileCounter(const char* name);  // profile.cpp: a per-frame counter of the profile's, -1 when not profiling
+void profileAdd(int id, int64_t n);
+// add n to counter name (a literal) when profiling: its id found once
+#define PROFILE_COUNT(name, n) \
+  do { \
+    if (profilePass >= 0) { static int id_ = profileCounter(name); profileAdd(id_, (int64_t)(n)); } \
+  } while (0)
+// a gpu fn's runs on the CPU (gpu_eval.cpp), for the profile: invocations; of those, run in a gang of lanes, the nodes
+// it evaluated, its lanes then and those live (laneFill: how much of the gang divergence leaves working); nodes it
+// evaluated a lane at a time; gathers (an index into a table or local list that varies across the lanes); and
+// invocations run one at a time (a workgroup that meets at barriers or subgroup operations, larger than a gang)
+struct GpuStats { std::atomic<uint64_t> invocations{0}, nodes{0}, slots{0}, live{0}, byLane{0}, gathers{0}, alone{0}; };
+GpuStats* profileGpu(const void* unit, const std::string& file, const std::string& name, int line);  // null unless profiling
+void profileThread();  // a thread that runs isolates: the sampler samples it (fut --profile --pass samples)
 // Code a server compiled (tools/wasm-reloc) names its tiers by the server's address: a client that has no such tier
 // (fut-run.wasm, or fut.wasm applying patches) tells its host (tierElsewhere, fut.js opts.hot), whose server compiles
 // it (tierUpFor, fut_tier_up: 1 if it did; 0 for anything not its tier, since a client sent it) into a patch.
@@ -673,7 +748,12 @@ void tierElsewhere(void* tier, u32 numArgs);
 u32 tierUpFor(void* tier, u32 numArgs);
 extern bool verbose;
 extern bool noTier;  // no tier 2: no code compiled while the program runs (a Cloudflare Worker can't compile any)
-void tierDeopt(void* tier, uint64_t tick);  // optimized code resumed its generic copy at tick (compile.cpp)
+void tierDeopt(void* tier, uint64_t code, V v, V);  // optimized code resumed its generic copy at a tick, or a check of v failed (compile.cpp)
+void icPreset(int ic, uint64_t val);  // an inline cache's word (a hot counter's), in every isolate
+extern std::set<std::string> seedNames;  // fut --warm run.prof: the functions the profiled run took to tier 2
+std::string tierRecords();  // {"type":"tier","name"} for each function that went to tier 2 (a profile's)
+unsigned tierCalls();       // the calls that take a function to tier 2 (hotCalls), or 0 where there's no tier 2
+bool seedProfile(const std::string& path);
 extern u32 hotAt;     // calls before a function tiers up (compile.h HOT; fut_init's flag 32 makes it 2, for tests)
 extern bool optWasm, osrWasm;  // osrWasm: and OSR (flag 64 turns it off: fut.js opts.osr = false, FUT_NO_OSR in web/run.mjs); optWasm: tiering tries the optimizing tier first (fut_init's flag 16: fut.js sets it unless opts.opt is false; natively it is on unless FUT_OPT=0)
 // an extern fn. sig/ret: d(ouble) i(nt) l(ong) p(ointer) s(tring) v(oid); stub: set for a module this build doesn't load
@@ -688,7 +768,7 @@ V vmEnter(void* code, V* args);  // args: 8 values
 extern std::string* asmListing;
 extern bool inferEffectsWanted;  // fut map: the compile works out what each function does (Compiled::effects)
 
-struct TestCase { std::string name, file, pending; int line = 0; void* code = nullptr; uint64_t hash = 0; };  // a `test "name" { }` block
+struct TestCase { std::string name, file, pending; int line = 0; void* code = nullptr; uint64_t hash = 0; int index = 0; };  // a `test "name" { }` block
 // (hash: of its source, name included: fut test --changed)
 // An interface file: the `pub` declarations of a file outside any package, or a package's surface (its root file's,
 // and those it re-exports), with the package's name and version.
@@ -703,6 +783,44 @@ struct FnEffects {
   bool unknown = false;
   std::vector<std::string> may, via;  // what it may do besides, through calls of these method names on values of unknown class
 };
+// A function's deep hash: of its text and the text of every function it may call, followed as fut map --effects
+// follows calls (a method call: each class's method of that name it may reach). open: it (or a function it reaches)
+// calls a value it can't follow or a parameter, so code the hash doesn't cover may run too. Numbers measured for it hold while its deep hash does.
+struct FnDeep { std::string file, name; int line = 0, end = 0; std::string hash, deep; bool open = false; };  // hash: fut map's
+// fut map --gpu: a top-level function as the GPU would take it. kind 0: a gpu fn; 1: a plain fn the GPU could run as
+// it is (its untyped numbers as f32s); 2: one it couldn't, for why (at whyFile:whyLine). exact (kinds 0 and 1):
+// gpuExactness's, for why exactWhy (at exactFile:exactLine).
+struct GpuFit {
+  std::string file, name;
+  int line = 0, kind = 0;
+  std::string why, whyFile;
+  int whyLine = 0, exact = 0;
+  std::string exactWhy, exactFile;
+  int exactLine = 0;
+};
+extern bool gpuFitWanted;  // fut map --gpu
+// fut --replay log --profile out --evidence f: each call of the plain fn f also runs as the gpu fn it could be (in f32,
+// gpu_eval.cpp), its result beside f's; evidenceAs 1: the f32 result in place of f's (a run to see where the state parts)
+extern std::string evidenceName;
+extern int evidenceAs;
+// fut --replay log --profile out --ablate f: f's body begins `if ablate@in() { return ablate@keep(f(args)) }` (ablateAs
+// 0: each result kept) or `if ablate@in() { return ablate@next() }` (1: f doesn't run, the kept results come back in
+// order): two runs of the replay, the time f's work costs the second doesn't (profile.cpp)
+extern std::string ablateName;
+extern int ablateAs;
+// fut --profile out --causal f: f's body begins `if causal@in() { return causal@out(f(args)) }`, timing each call; with
+// causalSpeedup s, every other thread is held up s times as long (as Coz does), so the program runs as it would if f
+// were s faster, measured at its frames (profile.cpp)
+extern std::string causalName;
+extern double causalSpeedup;
+void causalWoke();  // an isolate woken by another: it was waiting, so it owes no delay for that time
+void causalPay();   // where an isolate's work reaches others (frames, channels, its end): first, the delay it owes
+std::string ablateDump();                // the results kept (ablateAs 0), as text
+bool ablateLoad(const std::string& s);   // and back (ablateAs 1)
+void profileEvidence(double r64, double r32);  // profile.cpp: a call's two results
+double profileSlowestFrame();  // the slowest frame's ms so far (0: none)
+void recordDrop();  // --record's log not kept (fut --keep-if-slower: nothing slow happened)
+bool mapProfile(const std::string& path);  // fut map --profile run.prof: each function's counts beside it (api.cpp)
 struct Compiled {
   void* chunk = nullptr;
   bool mainChanged = false;
@@ -710,10 +828,13 @@ struct Compiled {
   std::vector<std::string> files;
   std::vector<std::pair<std::string, std::string>> sources;  // each file compiled and its text
   std::vector<TestCase> tests;
+  std::vector<int> rerun;    // -w: the tests to run after this reload (it changed them, or code they may call)
   std::vector<int> newVars;  // top-level vars it initialized for the first time
   std::vector<ApiUnit> apis;  // the interface files its sources have
   std::vector<std::string> packages;  // directories of the packages it uses (fut map)
   std::vector<FnEffects> effects;     // what each function that declares no effects does (fut map)
+  std::vector<FnDeep> deep;           // each named function's deep hash (fut map, fut --profile)
+  std::vector<GpuFit> gpuFit;         // fut map --gpu: each top-level function as the GPU would take it
 };
 struct CompileError : std::runtime_error {  // atEnd: the source ended too early (the REPL reads more)
   bool atEnd;
@@ -747,8 +868,21 @@ template <class Stat> const auto& statModified(const Stat& st) {  // a struct st
   return st.st_mtim;
 #endif
 }  // the running binary's file, links resolved ("" if unknown; native only)
+// fut test runs tests one after another in a warm process, each in a transaction that is always rolled back. Before
+// anything a rollback can't undo (io other than print and reads, isolates, channels, fibers, shared vars, freezing,
+// timing), a test there stops (testBail: to the runner, past any try) and runs again in a process of its own.
+inline jmp_buf* testBailJmp;
+#if __wasm__
+inline void testBail() {}  // (tests share one process there, in order)
+#else
+inline void testBail() { if (testBailJmp) longjmp(*testBailJmp, 3); }
+#endif
 #if !__wasm__
 extern bool deferTestLibraries, hasTestLibraries;
+uint64_t& rngState();  // random()'s generator (effects.cpp): the warm runner puts it back after each test
+void traceWarm(bool start);
+bool traceNames(const char* name);  // (testcache.cpp) does any code compiled name the top-level name?
+void sysPreload();  // (sys.cpp) libcurl, and so the Objective-C runtime, loaded now  // (testcache.cpp) start: keep the trace the top level left; else: put it back
 extern void (*enterNativeTest)();  // from a clean test child, exec before the first foreign call or host I/O
 #endif
 void* externLookup(const std::string& lib, const std::string& name, const char** err);  // an extern's function
@@ -772,6 +906,17 @@ std::string replayLog();
 void fuelInit();   // fuel.cpp: steps, budget(n, f)
 extern bool stepsOn;  // compile step counting into code: once a program names budget or stepCount (or the host asks)
 u32 budgetDepth();
+// profile.cpp: fut --profile (natively; fut_init's flag 128 in wasm). With profOn, code counts its calls, loop
+// iterations and allocations per function, and nothing tiers up.
+extern bool profOn;
+void profileInit();
+u32 profileEntry(const std::string& file, const std::string& name, int line, int end, const std::string& hash);
+void profileSpan(u32 id, int end, const std::string& hash);
+uint64_t* profileIters(u32 id);  // the word each back-edge of the function adds 1 to
+std::string profileReport();     // JSON lines: a header, then each function that ran
+std::string lineHash(std::string_view src, int line, int end);
+extern bool mapShowsEffects;  // fut map --effects: what each function does (without it, inference only for deep hashes)
+void profileDeep(const std::vector<FnDeep>& deep);  // after a compile: the deep hashes of the functions it compiled  // fut map's "hash": FNV-1a over lines line..end
 void budgetUnwind(u32 depth);
 u32 budgetFiberEnter();
 void budgetFiberLeave(u32 outer);
@@ -859,10 +1004,18 @@ std::string_view strViewArg(V, const char* fn, const char* what);
 std::string_view bytesViewArg(V, const char* fn, const char* what);  // a str or a u8s
 double numArg(V, const char* fn, const char* what);
 FetchRequest fetchRequest(V, const char* fn);
+bool httpCall(const std::string& method, const std::string& url, const std::string& body,  // native: one request
+              const std::vector<std::pair<std::string, std::string>>& headers, long& status, std::string& out, std::string& err);
+void traceShared(const std::string& at);  // fut test: the shared cache of passes (--cache dir|url), "" for none
+int traceSharedHits();                    // tests it cached
 void sysInit();  // fetch, exec, files, env (Wasm has fetch and fetchAll through its host)
 void gcRegion(size_t bytes);  // the heap's size, before the runtime starts (wasm reserves it all: a Worker has 128 MB)
 V binopValue(V a, V b, int op);  // a op b, as the language computes it (raises on bad operands)
-struct TestRun { bool json = false; std::string filter; double timeout = 10; int isolates = 0; bool changed = false; };
+struct TestRun { bool json = false; std::string filter; double timeout = 10; int isolates = 0, shard = 0, shards = 0; bool changed = false; };
+bool testChosen(const TestRun& o, const TestCase& t);  // --filter and --shard i/n: (index: its place in the run)
+void retestBegin();  // -w: the tests a reload may affect (Compiled::rerun), and how they went
+void retestResult(const TestCase& t, int st, const std::string& err);  // st: 0 ran, 1 threw, 3 left to fut test
+void retestEnd();
 extern std::string mainFile;  // the program's file: run() finds relative files next to it
 void mapPut(Map*, std::string_view key, V v);
 void mapSet(Map*, V key, V v);
@@ -885,13 +1038,24 @@ BgJob* bgJob(const std::string& name, const V* args);
 bool replayActive();      // fut --record / --replay: background calls run at spawn, so the log has them in order
 // spawn of a builtin operation: true if a handler answered (out: its result); else checks the call is allowed here
 int effSpawnOp(Fn* f, V* args, int n, V* out, void* ra);
-bool runProcess(const std::vector<std::string>& args, const std::string& file, const std::string* source, double timeout, ProcResult&);
+// run(): fut (args, the file or a temporary one holding source, programArgs) with env added to this program's
+// environment, in cwd, input as its stdin
+struct RunSpec {
+  std::vector<std::string> args, programArgs;
+  std::vector<std::pair<std::string, std::string>> env;
+  std::string file, source, cwd, input;
+  bool hasSource = false, hasInput = false;
+  double timeout = 10;
+  bool extras() const { return !programArgs.empty() || !env.empty() || !cwd.empty() || hasInput; }
+};
+bool runProcess(const RunSpec&, ProcResult&);
 void testsBegin(const TestRun&);
 void* testStart(const TestCase&);                         // the code to call, or null (pending or filtered out: reported)
 void testFinish(const TestCase&, bool errored, const std::string& err);  // after a call: err = message + trace
 std::string testReport(const TestCase&, bool errored, const std::string& err, char& code, const std::string* output = nullptr);  // testFinish's two halves:
 void testRecord(char code, const std::string& text);                                         // (an isolated test's child reports)
 int testsEnd();
+void testsBatched(bool on);  // reports written as they come, flushed only when the runner waits (and when off)
 void reportCompileError(const std::string& msg);          // fut test: in the chosen format
 void reportTopError(const std::string& msg);
 // ---- fut test --changed (testcache.cpp): what each test used, so one whose inputs are unchanged need not run ----
@@ -900,6 +1064,7 @@ void reportTopError(const std::string& msg);
 // defines the hashes a trace is checked against: "f:" functions and methods, "v:" top-level vars, "t:" each file's
 // other top-level code, and classes (their fields, superclass and invariants).
 inline bool traceOn;
+inline bool watchTests;  // -w: a file's test blocks compile too, and a save reruns those it may affect (Compiled::rerun)
 uint64_t* traceMark(const std::string& owner);        // the word a body of owner sets on entry (stable)
 void traceRef(const std::string& owner, int sym);     // owner's code names top-level sym ("<top>": top-level code)
 void traceLookup(int64_t cls, int sym);               // a call resolved method sym on an instance of class cls
@@ -919,6 +1084,7 @@ void traceEnd();                                      // testsEnd: write the cac
 // ---- transactions (txn.cpp): atomic { } and hot reloads ----
 void txnInit();
 void txnBegin();
+void txnBeginTest();       // a warm test's (main.cpp): what it made itself isn't saved, and it always rolls back
 void txnCommit();
 void txnAbort();                // roll back the innermost
 void txnUnwind(u32 depth);      // roll back until depth are open
@@ -1108,6 +1274,8 @@ void noteRaised(V msg, const std::string& text, const char* code);  // rtError: 
 const char* raisedCode(V v);          // the code of a runtime error's message value, or null (a value the program threw)
 std::string errorLine(V v);           // its text, then " [code]" if it has one
 std::string splitCode(std::string& line);  // takes a trailing " [code]" off a message line: the code, or ""
+const char* codeRule(std::string_view code);  // errors.cpp: a code's rule, its fix ("": no such code)
+const char* codeFix(std::string_view code);
 int explain(const char* code);        // fut explain [code]
 std::string errorExplanation(std::string_view code);
 

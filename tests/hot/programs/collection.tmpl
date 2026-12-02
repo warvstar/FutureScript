@@ -1,0 +1,3 @@
+class State { var ready = false }
+var existing = State()
+fn main() { while !existing.ready { sleep(0.01) } }

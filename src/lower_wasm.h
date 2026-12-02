@@ -89,7 +89,7 @@ struct LowerWasm : Passes {
       if (want == F32) { op(F32_CONST); for (int i = 0; i < 4; i++) b(uint8_t(bits >> (8 * i))); return; }  // (a single's bits)
       if (v && want == I64 && (f.ins[v].flags & 2)) return i64c((int64_t)bits);  // (a raw integer, never an object's bits)
       if (want == I32) return i32c((int32_t)bits);
-      return vconst(bits);
+      return v && (size_t)v < raw.size() && raw[v] ? i64c((int64_t)bits) : vconst(bits);
     }
     if (loc[v] < 0) no("a value with no place");
     get((u32)loc[v]);
@@ -235,7 +235,7 @@ struct LowerWasm : Passes {
     switch (i.op) {
       case ir::CALL: case ir::CALLW: case ir::CONSTRUCT: case ir::HELPER: case ir::POLL: case ir::FIELD: case ir::INDEX:
       case ir::LISTPUSH: case ir::COLLECT: case ir::NEG: case ir::TYPECHK: case ir::FUEL: case ir::EFFIN: case ir::CAPSTORE:
-      case ir::INVENTER: case ir::REENTER: return true;
+      case ir::INVENTER: case ir::REENTER: case ir::VECMAKE: case ir::NEWINST: return true;
       case ir::BIN: return !(i.flags == 3 && i.sub != O_MOD && i.sub < O_BAND);
       case ir::BRANCH: return (i.sub == ir::C_CMP && i.flags != 3) || i.sub == ir::C_POLL;
       default: return false;
@@ -252,6 +252,36 @@ struct LowerWasm : Passes {
   std::map<int, std::vector<int>> rareLive;  // a poll (or fuel) -> the boxed values live across it
   std::map<int, std::vector<int>> dEntry;    // a D block entered from S -> the values made in S it stores
   int nslots = 0;
+  // Raw integers (a loop counter's copy, a bytes' end, and the constants they start from or meet): no GC values, so
+  // never rooted, and a constant among them is its bits, though they may look like a boxed object's (-1 does).
+  std::vector<char> raw;
+  void rawValues() {
+    size_t n = f.ins.size();
+    raw.assign(n, 0);
+    auto konst = [&](int a) { if (a > 0 && f.ins[R(a)].op == ir::CONST) raw[R(a)] = 1; };
+    for (size_t v = 1; v < n; v++) {  // the raw operands of raw operations
+      if (f.fwd[v] >= 0) continue;
+      const ir::Ins& i = f.ins[v];
+      if (i.op == ir::IADD || (i.op == ir::BRANCH && i.sub == ir::C_ICMP)) konst(i.a), konst(i.b);
+      else if (i.op == ir::BRANCH && i.sub == ir::C_INBOUNDS && (i.flags & 1)) konst(i.a), konst(i.b);
+      else if ((i.op == ir::ELEM || i.op == ir::SETELEM) && (i.flags & 1)) konst(i.b);
+      else if (i.op == ir::ADDI || i.op == ir::FOFI) konst(i.a);
+      else if (i.op == ir::LISTPUSH) for (int a : i.args) konst(a);
+    }
+    for (bool again = true; again;) {
+      again = false;
+      for (size_t v = 1; v < n; v++) {
+        if (raw[v] || f.fwd[v] >= 0) continue;
+        const ir::Ins& i = f.ins[v];
+        bool r = i.op == ir::IADD || i.op == ir::ADDI || i.op == ir::INTOF || i.op == ir::LISTEND ||
+                 (i.op == ir::LISTPUSH && !i.args.empty());
+        if (i.op == ir::PHI) for (int a : i.args) if (a > 0 && raw[R(a)]) r = true;
+        if (!r) continue;
+        raw[v] = 1, again = true;
+        if (i.op == ir::PHI) for (int a : i.args) konst(a);
+      }
+    }
+  }
   void liveness() {
     reBoxes();
     size_t n = f.ins.size(), nw = (n + 63) / 64, nb = f.blocks.size();
@@ -293,7 +323,8 @@ struct LowerWasm : Passes {
     std::vector<char> proven(n, 0);  // a number the parser proved one (a call to a function that returns numbers)
     for (size_t v = 0; v < n; v++) if (f.ins[v].op == ir::NUMOF && (f.ins[v].flags & 1) && f.fwd[v] < 0) proven[R(f.ins[v].a)] = 1;
     // (an argument: the caller's window holds it; a proven number holds nothing)
-    auto boxed = [&](int v) { return tracked(v) && ty[v] == ir::ANY && f.ins[v].op != ir::PARAM && wty(v) == I64 && !proven[v]; };
+    rawValues();
+    auto boxed = [&](int v) { return tracked(v) && ty[v] == ir::ANY && f.ins[v].op != ir::PARAM && wty(v) == I64 && !proven[v] && !raw[v]; };
     for (int b : rpo) {
       Set live = out[b];
       auto& code = f.blocks[b].code;
@@ -710,6 +741,23 @@ struct LowerWasm : Passes {
         return def(v);
       }
       case ir::POLL: return pollIf(v);
+      case ir::VECLANE:  // number k of f32s a (its C_VEC dominates), as an f64
+        if (!live) return;
+        push(i.a, I32), mem(I32_LOAD, 2, BUF_P), mem(F32_LOAD, 2, u32(4 * i.k)), op(F64_PROMOTE_F32);
+        return def(v);
+      case ir::NEWINST:  // rt_newinst (unused: none made)
+        if (!live) return;
+        push(i.a, I64), callH(H_NEWINST);
+        return def(v);
+      case ir::VECSET:  // (a's checks, C_VEC and C_NOTXN, dominate)
+        push(i.a, I32), mem(I32_LOAD, 2, BUF_P), push(i.b, F64), op(F32_DEMOTE_F64), mem(F32_STORE, 2, u32(4 * i.k));
+        return;
+      case ir::F32R: if (!live) return; push(i.a, F64), op(F32_DEMOTE_F64), op(F64_PROMOTE_F32); return def(v);
+      case ir::VECMAKE:  // vec2f..vec4f of the numbers (n_vec2..: they're f32s already)
+        if (!live) return;
+        for (int a : i.args) push(a, I64);
+        callH(H_BUFVEC2 + (int)i.k - 2);
+        return def(v);
       case ir::FUEL: {
         u32 at = vo(&vm->fuel);
         vmb(), vmb(), mem(I64_LOAD, 3, at), i64c(1), op(I64_SUB), tee(R0), mem(I64_STORE, 3, at);
@@ -892,13 +940,14 @@ struct LowerWasm : Passes {
           else push(a, I64);
           mem(I64_STORE, 3, u32(8 * (s < f.npar ? s : s - f.npar)));
         }
-        get(W), get(base);
-        for (u32 a = 0; a < NA; a++) i64c(0);
+        get(W), get(base), i64c(i.k2);  // (the first argument: which loop, for its entry block's dispatch)
+        for (u32 a = 1; a < NA; a++) i64c(0);
         get(T), op(RETURN_CALL_INDIRECT), u(0), u(0), close(), close();
         return;
       }
       case ir::OSRLOAD: {  // a home in tier 1's frame (its FP: this code's SP) or the argument window (gen_wasm.h base)
         if (!live) return;
+        if (i.k < 0) return get(A0), def(v);  // which loop (the caller's first argument: gen_wasm.h loopCount, REENTER)
         int sl = (int)i.k - 1000;
         sl < f.npar ? (get(W), mem(I64_LOAD, 3, 8 * sl)) : (get(SP), mem(I64_LOAD, 3, 8 * (sl - f.npar)));
         if (wty(v) == F64) op(F64_REINTERPRET);
@@ -974,6 +1023,23 @@ struct LowerWasm : Passes {
         return;
       }
       case ir::C_NOTXN: return vmb(), mem(I32_LOAD, 2, vo(&vm->txn)), op(I32_EQZ);
+      case ir::C_VEC:  // an object, a buffer, of f32s (et 'f'), not gone (the byte after et), of k (flags 1: k or more)
+        push(i.a, I64), set(R0), isPtr(R0, true), open(IF, I32);
+        addr(R0), mem(I32_LOAD8_U, 0, 0), i32c((int32_t)K::Buf), op(I32_EQ), open(IF, I32);
+        addr(R0), mem(I32_LOAD16_U, 1, BUF_ET), i32c('f'), op(I32_EQ), open(IF, I32);
+        addr(R0), mem(I32_LOAD, 2, BUF_N), i32c((int32_t)i.k), op(i.flags & 1 ? I32_GE_U : I32_EQ);
+        if (i.flags & 2) addr(R0), mem(I32_LOAD8_U, 0, 1), i32c(FROZEN), op(I32_AND), op(I32_EQZ), op(I32_AND);
+        op(ELSE), i32c(0), close();
+        op(ELSE), i32c(0), close();
+        op(ELSE), i32c(0), close();
+        return;
+      case ir::C_CLASS_ID:  // an object, a class, of id k
+        push(i.a, I64), set(R0), isPtr(R0, true), open(IF, I32);
+        addr(R0), mem(I32_LOAD8_U, 0, 0), i32c((int32_t)K::Class), op(I32_EQ), open(IF, I32);
+        addr(R0), mem(I32_LOAD, 2, offsetof(Class, id)), i32c((int32_t)i.k), op(I32_EQ);
+        op(ELSE), i32c(0), close();
+        op(ELSE), i32c(0), close();
+        return;
       case ir::C_KIND:
         push(i.a, I64), set(R0), isPtr(R0, true), open(IF, I32);
         addr(R0), mem(i.flags & 1 ? I32_LOAD16_U : I32_LOAD8_U, i.flags & 1 ? 1 : 0, 0), i32c((int32_t)i.k), op(I32_EQ);
@@ -1285,6 +1351,7 @@ struct LowerWasm : Passes {
     op(UNREACHABLE);
     if (anyTry) close(), op(UNREACHABLE), close(), catchAll(), close(), op(UNREACHABLE);
     op(ENDOP);
+    for (auto [l, b] : f.osrEntries) k.osrAt.push_back({l, 0});  // (one function: the caller says which loop)
     return std::move(k);
   }
 };

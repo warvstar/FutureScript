@@ -40,6 +40,11 @@ const ErrCode codes[] = {
     {"slow-call", "Note (an error in a fast fn): in a loop, a call of a value, or a method of a value whose type isn't known, is found when it runs.", "Call a named fn, or give the receiver a type (b: Body) so the method is known."},
     {"slow-alloc", "Note (an error in a fast fn): in a loop, a list or map literal, a closure or an interpolated string allocates each time round.", "Make it once before the loop and reuse it, or write into a buffer."},
     {"slow-scalar", "Note (an error in a fast fn): a store in a range loop indexes a typed floating-point buffer with a different expression than the loop counter.", "Index the buffer with the loop counter so SIMD lanes address distinct elements."},
+    // fut perf: what hot code does that it shouldn't (warnings, from a profiled run)
+    {"hot-alloc", "Warning: hot code allocates here, many times, and the optimizing tier doesn't remove it. Each object costs the allocation, and a collection later; an object nothing keeps is pure waste, and one that is kept grows the heap.", "Reuse an object or a buffer made once outside the loop (clear it, overwrite its fields), use numbers or vectors in place of small lists, return several results in an object the caller owns, or keep the object from escaping (a local instance whose fields are only read and written there costs nothing once the function is optimized). expect allocs { ... } == 0 in a test keeps it fixed."},
+    {"hot-generic", "Warning: optimized code does arithmetic or a comparison here on values it can't assume are numbers (it saw other types there), so each one is a call into the runtime instead of an instruction.", "Keep the values numbers: don't mix strings, nil or lists into a variable or field that holds numbers, convert once (num(x)) where they come in, or give the variable a type (var x: num)."},
+    {"hot-deopt", "Warning: the optimized code assumed something here (a type, a class, a shape) that kept turning out false, so it went back to slower code and was compiled again, maybe with less speculation.", "Make the values at that line the same kind every time: one class for objects that meet there, numbers or vectors but not both, fields set in init and not added later."},
+    {"hot-unoptimized", "Warning: a hot function isn't compiled by the optimizing tier (the message gives the construct it can't compile yet), so it runs in slower code.", "Move the construct the message names out of the hot function into one called rarely, or restructure it; otherwise the function runs as it is, slower."},
     {"limit", "A fixed limit is exceeded (parameters, fields, effects).", "Pass a map or list instead of more parameters; split the class or effect."},
     // compile time or run time
     {"mix", "An operator meets numbers of two known types that differ (a u32 and an i32, a u32 and a num), or a u32 or i32 meets a number that isn't whole.", "Convert one side: u32(x) and i32(x) truncate a num (and wrap a whole number); num(x) makes a num of a u32 or i32."},
@@ -70,7 +75,7 @@ const ErrCode codes[] = {
     {"channel", "A channel was used after it was closed.", "Stop receiving once recv() reports the end; close a channel once."},
     {"parallel", "A parallel for's body did something that would make its result depend on which isolate ran which iteration: assigned a variable from outside it, changed a value from outside it, reached a buffer it writes at an index other than its own, or performed an effect.", "Write each iteration's result to a buffer at [i], and combine the results after the loop."},
     {"frozen", "A frozen value (freeze() made it) was changed, or freeze() was given something it can't copy: a channel, task, fiber or js value, a value that contains itself, or one nested too deep.", "Change a copy: thaw(v) gives one you may change. Freeze plain data without cycles."},
-    {"spawn", "spawn was given something it can't run, or the build can't run isolates.", "spawn a fut function, or one of the host builtins that run in the background (fetch, fetchAll, exec, execAll, sleep, readLine, readOutput, waitProcess, waitSignal)."},
+    {"spawn", "spawn was given something it can't run, or the build can't run isolates.", "spawn a fut function, or one of the host builtins that run in the background (fetch, fetchAll, exec, execAll, sleep, readLine, readOutput, waitProcess, waitSignal, httpAccept, fileChanges)."},
     {"cancelled", "The task was cancelled (t.cancel()): join() has no result to give.", "Don't join a task you cancelled, or check done() and keep track of which you cancelled."},
     {"isolate", "This isolate was stopped because the isolate that started it ended with an error.", "Fix the error the other isolate reported."},
     {"replay", "A run under fut --replay asked for something other than what the recorded run did at that point, or printed something else.", "The program changed since the recording, or did something the log can't repeat (isolates' timing): record it again."},
@@ -121,6 +126,8 @@ std::string errorExplanation(std::string_view code) {
   const ErrCode* k = find(code);
   return k ? std::string(k->rule) + "\n\nFix: " + k->fix : "";
 }
+const char* codeRule(std::string_view code) { const ErrCode* k = find(code); return k ? k->rule : ""; }
+const char* codeFix(std::string_view code) { const ErrCode* k = find(code); return k ? k->fix : ""; }
 int explain(const char* code) {
   if (!code) {
     for (auto& k : codes) printf("%-17s %s\n", k.code, k.rule);

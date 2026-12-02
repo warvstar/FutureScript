@@ -14,9 +14,9 @@
 #endif
 
 namespace {
-const char* const NAMES[] = {"clock", "time", "random", "key", "mousex", "mousey", "mousedown", "readFile", "env", "args", "listDir", "fileInfo", "realPath", "cwd", "readLine",
-                             "exec", "execAll", "fetch", "fetchAll", "sleep", "print", "startProcess", "readOutput", "waitProcess",
-                             "killProcess", "processId", "waitSignal"};
+const char* const NAMES[] = {"clock", "time", "random", "key", "mousex", "mousey", "mousedown", "readFile", "env", "environment", "futPath", "args", "listDir", "fileInfo", "realPath", "cwd", "readLine",
+                             "exec", "execAll", "fetch", "fetchAll", "sleep", "print", "startProcess", "readOutput", "writeInput", "closeInput", "waitProcess",
+                             "killProcess", "processId", "waitSignal", "httpListen", "httpAccept", "httpRespond", "httpRespondPart", "httpClose", "watchFiles", "fileChanges", "unwatchFiles"};
 constexpr int N = sizeof NAMES / sizeof *NAMES;
 struct Wrapped { const char* name; void* orig; int arity; };
 Wrapped wrapped[N];
@@ -45,7 +45,7 @@ V through(int i, V* a) {
     at++;
     if (print) {
       std::string now = quoted(textOf(a[0]));
-      if (now != rest) diverged("it prints " + now + ", the recording printed " + rest);
+      if (now != rest && evidenceAs != 1) diverged("it prints " + now + ", the recording printed " + rest);  // (--evidence's f32 run: its prints may differ)
     } else if (sleep) return NIL;
     else if (rest != "!") return fromJs(rest);
     return vmEnter(w.orig, a);  // print, or an operation that raised when recorded
@@ -92,6 +92,8 @@ bool replayEnded() { return !replaying || at >= lines.size() || divergedOnce; }
 
 #ifndef __wasm__  // the wasm host reads and writes the log itself (fut_replay_begin, fut_replay_log)
 static std::string logPath;
+bool recordDropped;  // fut --keep-if-slower: the session had no slow frame, so its log isn't kept
+void recordDrop() { recordDropped = true; }
 bool replayStart(const char* path, bool record) {
   logPath = path;
   std::string log;
@@ -102,6 +104,7 @@ bool replayStart(const char* path, bool record) {
   }
   replayBegin(log, record);
   atexit([] {  // also after an uncaught error, which exits
+    if (recording && recordDropped) return (void)remove(logPath.c_str());
     if (recording) std::ofstream(logPath) << replayLog();
     else if (!replayEnded()) fprintf(stderr, "fut: the replay ended before the recording did (%zu of %zu operations)\n", at, lines.size());
   });

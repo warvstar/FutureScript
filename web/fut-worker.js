@@ -3,7 +3,7 @@
 // thread is a worker, the root too: the page's own thread can't wait (Atomics.wait), and fut's threads do. What only
 // the page has goes there as messages (output, the canvas, starting threads), or as calls it runs while this thread
 // waits (opts.main: the JavaScript fut.pkg declares main, as std/ui's DOM functions are; see fut.js).
-import { channel, createFut } from "./fut.js";
+import { channel, createFut, runInInstance } from "./fut.js";
 
 const ch = channel();
 const presents = new Map(), stamps = new Map();
@@ -20,7 +20,10 @@ function read(p) {  // fut reads files synchronously
   for (let i = 0; i < b.length; i++) b[i] = x.responseText.charCodeAt(i) & 0xff;
   return b;
 }
+let oneThread = null;  // fut.wasm, for run()'s children (each one instance on this thread)
+const childWasm = () => (oneThread ??= fetch("/build/fut.wasm").then((r) => r.arrayBuffer()));
 function options(cfg, pending) {
+  const importModule = (p, stamp) => import(p + "?v=" + stamp);
   return {
     std: cfg.std, verbose: cfg.verbose, serve: cfg.serve, poolSize: cfg.poolSize, proxy: cfg.proxy, seed: cfg.seed,
     cores: navigator.hardwareConcurrency,
@@ -28,7 +31,8 @@ function options(cfg, pending) {
     write: (fd, b) => postMessage({ write: [fd, b.slice()] }),
     problem: (text) => postMessage({ problem: text ?? "" }),
     files: (f) => postMessage({ files: f }),
-    importModule: (p, stamp) => import(p + "?v=" + stamp),
+    importModule,
+    run: runInInstance({ wasm: childWasm, read, importModule, std: cfg.std }),  // run(): fut in another instance
     stamp: (p) => stamps.get(p) ?? 0,
     window: (w, h) => (postMessage({ window: [w, h] }), true),
     present: (rgba, w, h) => new Promise((res) => {

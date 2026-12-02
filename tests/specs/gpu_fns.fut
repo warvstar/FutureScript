@@ -2190,3 +2190,13 @@ test "compiled CPU dispatch reads aggregate uniforms from values and packed byte
   for i in 0..13 { expect a.slice(4*i, 4*i + 4) == f32s([1, 5, 11, 0]) }
   gpuDispatch(cpuUniforms, {workgroups: 1, groups: {CpuParameters: {params: {}, output: f32s(0)}}})
 }
+
+// wgsl(f) and wgsl([f, g]) are frozen and made once for the fns as compiled: asking each frame costs a lookup
+test "wgsl: made once, frozen" {
+  var a = wgsl(wave)
+  expect isFrozen(a) && isFrozen(wgsl([wave, shade]))
+  var same = 0
+  for i in 0..3 { if wgsl(wave).wgsl == a.wgsl && wgsl([wave, shade]).entries.len() == 2 { same += 1 } }
+  expect same == 3
+  expect err(fn() { a.wgsl = "" }).len() > 0
+}

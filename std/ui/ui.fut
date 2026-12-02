@@ -1152,15 +1152,17 @@ fn brief(v, depth) {  // v, cut down to what a glance takes in: 20 items a list 
 var themed = false
 var shown = nil
 var shownView = nil
+var shownAt = nil
 // Show the page again, built by the code as it is now: after a reload (a file with views does this in its reload()
 // unless it has its own). The state is kept, a view's own too (by its view and name, in the order made).
 pub fn refresh() {
-  if shownView != nil { show(shownView) }
+  if shownView != nil { show(shownView, shownAt) }
 }
-// Show view() on the page (web/index.html's #ui, else the body), with fut's theme under the page's own styles. The
+// Show view() on the page (web/index.html's #ui, else the body), with fut's theme under the page's own styles; or in
+// target (a selector or a node), a part of a page that is someone else's, with no theme: `mount(Card, "#card")`. The
 // page shown before (as a reload shows it again) is taken down first: its effects and timers stop.
-pub fn show(view: fn): fn {
-  if !themed { themed = true base(THEME) }
+pub fn show(view: fn, target?): fn {
+  if !themed && target == nil { themed = true base(THEME) }
   watchStates()
   r.keepLocals()  // (before the page goes: its states' values, for the new page's)
   if shown != nil { shown() }
@@ -1169,10 +1171,12 @@ pub fn show(view: fn): fn {
     pageSheets = sheets
     sheets = []
   }
-  var target = query("#ui")
-  if target == nil { target = "body" }
   shownView = view
-  shown = mount(target, fn() { return [view(), toasts()] })
+  shownAt = target
+  var at = target
+  if at == nil { at = query("#ui") }
+  if at == nil { at = "body" }
+  shown = mount(at, fn() { return [view(), toasts()] })
   return shown
 }
 

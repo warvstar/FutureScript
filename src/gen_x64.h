@@ -83,6 +83,9 @@ struct Gen : CState, Asm<Gen> {
     rel(a.out().data() + skip, a.pos() - skip);
   }
   void fuel() { fuelIn(*this); }
+  void profIn(u32 id) { F->profIters = profileIters(id), imm(0, (V)id), helper(H_PROFIN), st(0, F->profHome = slot()); }
+  void profCatch() { if (F->profHome >= 0) mv(1, 0), ld(0, F->profHome), helper(H_PROFTO); }
+  void profLine(int line) { imm(0, (V)line), helper(H_PROFLINE); }
   void ret() { if (F->init) ldl(0, F->selfHome); F->rets.push_back(jmp()), F->live = false; }
 
   // The prologue is prepended once the frame size and the callee-saved registers used are known:
@@ -103,6 +106,7 @@ struct Gen : CState, Asm<Gen> {
     for (int r : F->rets) patch(r);
     if (F->retTy) typeCheck(F->retTy, F->retSite, F->retTy == TY_NUM);  // the result, outside every try: see Fun::retTy
     if (F->exit) F->live = true, F->facts.reset(), F->exit();          // its spec's exit checks (they may use the frame)
+    if (F->profHome >= 0) helper(H_PROFOUT);
     if (F->maxd > 4000) fail("@limit function too large");
     if (F->noRegs) F->maxreg = NLOC;
     int saves = F->maxreg;
@@ -261,6 +265,11 @@ struct Gen : CState, Asm<Gen> {
   // loop's, pollSites), and the way into optimized code (OSR) if the sampler put one at vm->osr (tierUpSampled): its
   // stub carries this frame over (lower_x64.h osrStub).
   void loopBack(Loop& lp) {
+    if (F->profIters) {
+      immP(RAX, (V)(uintptr_t)F->profIters);
+      b(0xf0);  // lock add qword ptr [rax], 1
+      alui(ADD, mem(RAX, 0), 1);
+    }
     if (stepsOn) fuel();
     if (F->tier2 || lp.ord < 0 || !F->tries.empty()) return poll(), void(patch(jmp(), lp.top));  // (a try's record is in the frame)
     alui(CMP, mem(R15, 0), 0, false);

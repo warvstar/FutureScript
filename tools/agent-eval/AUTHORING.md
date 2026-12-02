@@ -34,7 +34,7 @@ Planted-bug tasks (`"kind": "planted"`) also have `bug.patch`, applied before th
 
 ## Validation
 
-`python3 tools/agent-eval/validate.py --old OLD --new NEW [TASK ...]` must print `ok` for each task. For both
+`fut tools/agent-eval/validate.fut --old OLD --new NEW [TASK ...]` must print `ok` for each task. For both
 compilers it checks that:
 
 - the starting tree's own tests pass;

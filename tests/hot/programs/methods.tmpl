@@ -1,0 +1,6 @@
+class Gen { fn value() { return @V@ } }
+fn main() { var g = Gen() var last = 0
+  while true { var v = g.value()
+    if v != last { print("{v}@TAG@") last = v }
+    if v == 3 { return }
+    sleep(0.01) } }

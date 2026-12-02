@@ -40,7 +40,7 @@ fn f12(x) { return x + 12 }
 fn f13(x) { return x + 13 }
 fn f14(x) { return x + 14 }
 fn f15(x) { return x + 15 }
-fn f16(x) { return x + 16 }
+fn f16x(x) { return x + 16 }
 fn f17(x) { return x + 17 }
 fn f18(x) { return x + 18 }
 fn f19(x) { return x + 19 }

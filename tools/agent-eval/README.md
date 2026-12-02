@@ -5,9 +5,9 @@ run against two builds of fut, an old and a new one, and the runs are graded wit
 
 ```
 python3 build.py                               # in each checkout being compared
-python3 tools/agent-eval/validate.py --old ../fut-old --new .
+build/fut tools/agent-eval/validate.fut --old ../fut-old --new .
 python3 tools/agent-eval/run.py --old ../fut-old --new . --models sonnet,haiku --reps 3 'AF*'
-python3 tools/agent-eval/report.py build/agent-eval
+build/fut tools/agent-eval/report.fut build/agent-eval
 ```
 
 Each run is a headless Claude Code agent (`claude -p`). It starts with a copy of the task's project, that compiler's
@@ -27,7 +27,7 @@ $0.20–0.40 on Sonnet and $0.03 on Haiku.
   - **Feature** tasks (`AF1`–`DF3`) start from the clean project and ask for a larger feature. They measure what
     agents run into on ordinary work.
 
-`AUTHORING.md` describes how to write a task; `validate.py` checks one.
+`AUTHORING.md` describes how to write a task; `validate.fut` checks one. validate.fut and report.fut are fut programs; run.py stays Python.
 
 ## What a run records (`result.json`)
 
@@ -41,7 +41,7 @@ $0.20–0.40 on Sonnet and $0.03 on Haiku.
 
 - **Tasks written against the checks:** the planted bugs were chosen so that a check reports them, which shows what
   happens once such a bug exists, not how often one appears. The feature tasks were written without the check list.
-- **Small samples:** reps of one task aren't independent, so read results per task (`report.py --by-task`).
+- **Small samples:** reps of one task aren't independent, so read results per task (`report.fut build/agent-eval --by-task`).
 
 ## Results so far
 

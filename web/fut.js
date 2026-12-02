@@ -19,7 +19,8 @@
 //   fetch(url, init): the platform's fetch, for fut's fetch() and fetchAll() (default: globalThis.fetch)
 //           read(path): file bytes or null      write(fd, bytes): stdout (1) / stderr (2)
 //   verbose: bool                     getenv(name): string or undefined   window(w, h): bool, present(rgba, w, h): Promise
-//   run(args, file, source, timeout): {code, out, err, timedOut}, or a Promise of it -- fut in a child process (run()), if possible
+//   run(args, file, source, timeout, extras): {code, out, err, timedOut}, or a Promise of it -- fut in a child process (run()), if
+//                     possible; extras {programArgs, env, cwd, input} (or null) only where run.extras is true
 //   save(path, text): bool -- write a file (text null: remove it), for `fut api`
 //   importModule(path, stamp): Promise of a JS module's namespace (stamp: change it to load the file again)
 //   stamp(path): anything that changes when the file does (a modification time), for reloading modules
@@ -103,7 +104,8 @@ export function jsonCodec(fnOf, refOf, refGet) {
 //   meanwhile (that fut function calls the page too)
 // A JS module that exports `fut` (an object) gets what its host can give it there (by whoever loads it: this thread's
 // host, or the page's, browser.js): memory, fut's WebAssembly.Memory, in which a ptr argument is an address (good
-// during the call; shared in fut-mt.wasm, so the page sees it too), and screen (opts.screen).
+// during the call; shared in fut-mt.wasm, so the page sees it too), screen (opts.screen), and count(name, n), which
+// adds to a counter of fut --profile's (this thread's host only: on the page's thread a module counts nothing).
 export function giveHost(m, host) {
   if (m?.fut && typeof m.fut == "object") Object.assign(m.fut, host);
 }
@@ -171,6 +173,31 @@ function memoryImport(bytes) {
   return null;
 }
 
+// opts.run for a host that can't start processes (a page): fut in another instance of the same module, on this
+// thread. base: the options each child starts from (wasm, or a function giving it; read, std, importModule, ...); args as a child process's
+// ("test", --json, --filter text, --seed n; --threads n is one thread here). A child that never waits can't be
+// stopped from this thread, so its timeout only marks it.
+export function runInInstance(base) {
+  let n = 0;
+  return async (args, file, source, timeout) => {
+    const dec = new TextDecoder(), out = [], err = [], path = source != null ? `/tmp/fut-run-${++n}.fut` : file;
+    const read = (p) => (source != null && p == path ? new TextEncoder().encode(source) : base.read(p));
+    let seed = 0, code = 1, timedOut = false, ended, tid;
+    args = args.filter((a, i) => {
+      if (a == "--seed" || a == "--threads") return a == "--seed" && (seed = +args[i + 1]), false;
+      return !(i > 0 && (args[i - 1] == "--seed" || args[i - 1] == "--threads"));
+    });
+    const exited = new Promise((r) => (ended = r)), timer = new Promise((r) => (tid = setTimeout(() => r((timedOut = true), -1), timeout * 1000)));
+    try {
+      if (args.length && args[0] != "test") throw new Error(`run() with args ${JSON.stringify(args)}: a page runs a program, or its tests (args: ["test", ...])`);
+      const fut = await createFut({ ...base, wasm: await (typeof base.wasm == "function" ? base.wasm() : base.wasm), read, seed, verbose: false, pending: undefined, write: (fd, b) => (fd == 2 ? err : out).push(typeof b == "string" ? b : dec.decode(b)), exit: (c) => ended(c), problem: undefined, files: undefined, run: runInInstance(base) });
+      const fi = args.indexOf("--filter");
+      const ran = args[0] == "test" ? fut.test(path, args.includes("--json"), fi > 0 ? args[fi + 1] : "") : fut.run(path, false);
+      code = await Promise.race([ran, exited, timer]);
+    } catch (e) { err.push(`fut: ${e?.message ?? e}\n`); } finally { clearTimeout(tid); }
+    return { code, out: out.join(""), err: err.join(""), timedOut };
+  };
+}
 export async function createFut(opts) {
   const enc = new TextEncoder(), dec = new TextDecoder();
   // opts.split: the instance that compiles (its stderr, apart from [fut] lines, comes out with its patch)
@@ -212,6 +239,13 @@ export async function createFut(opts) {
     try { return f(p); } finally { ex.fut_free(p); }
   }
   const str = (v) => cstr(ex.fut_str(v));
+  const counterIds = new Map();
+  function profileCount(name, n) {  // a JS module's per-frame counter (gpu.js's): src/profile.cpp's, when profiling
+    let id = counterIds.get(name);
+    if (id === undefined) counterIds.set(name, (id = withStr(name, (p) => ex.fut_profile_counter(p))));
+    if (id >= 0) ex.fut_profile_add(id, BigInt(n));
+    return id >= 0;  // (whether fut is profiling)
+  }
   Error.stackTraceLimit = 64;
 
   // ---- WASI: just what the C library uses ----
@@ -336,7 +370,7 @@ export async function createFut(opts) {
       } else if (kind.startsWith("js")) {
         if (!opts.importModule) throw new Error("this host cannot load JavaScript modules");
         exports = await opts.importModule(file, stamp);
-        if (!patching) giveHost(exports, { memory: mem, screen });  // (opts.split's compiler: the program's instance does)
+        if (!patching) giveHost(exports, { memory: mem, screen, count: profileCount });  // (opts.split's compiler: the program's instance does)
       } else {
         const bytes = opts.read(file);
         if (!bytes) throw new Error("cannot read it");
@@ -826,7 +860,27 @@ export async function createFut(opts) {
     }
     ex.fut_retire(c), ex.fut_txn_commit(), problem(null);
     if (stopped) ex.fut_isolates_verdict(1);
+    await retest();
     if (restart) throw new Restart();
+  }
+  // -w: after a reload, the tests it may have changed the outcome of, each in the program as it now is and in a
+  // transaction that is rolled back, so the program goes on as if they had not run (main.cpp's retest)
+  async function retest() {
+    const n = ex.fut_retest_count?.() ?? 0;
+    if (!n) return;
+    ex.fut_retest_begin();
+    for (let k = 0; k < n; k++) {
+      const s = ex.fut_retest_start(k), depth = ex.fut_txn_depth();
+      let err = null;
+      ex.fut_txn_begin();
+      try { await call(s); } catch (e) {
+        if (e instanceof Restart || e instanceof Exit) throw (ex.fut_txn_unwind(depth), e);
+        err = errorText(e);
+      }
+      ex.fut_txn_unwind(depth);
+      withStr(err ?? "", (p) => ex.fut_retest_finish(k, err != null ? 1 : 0, p));
+    }
+    ex.fut_retest_end();
   }
   async function runCode(slot) {  // 0 ok, 1 runtime error, 2 restart requested
     try { return await call(slot), 0; } catch (e) {
@@ -944,9 +998,11 @@ export async function createFut(opts) {
     sleep: S((s) => (flush(), new Promise((r) => setTimeout(r, Math.max(0, s * 1000))))),
     poll: S(() => (ffiDepth ? void (pollLater = true) : hostPoll())),  // not inside a callback: after the extern call
     hot: (t, m) => opts.hot?.(t >>> 0, m),  // a hot function a server compiled: its tier 2 is the server's to compile
-    run: S(async (argsP, srcP, timeout) => {  // run(): fut in a child process, if the host can (opts.run)
-      const args = cstr(argsP).split("\n"), file = args.pop();
-      const r = await opts.run?.(args, file, srcP ? cstr(srcP) : null, timeout);
+    run: S(async (argsP, srcP, timeout, xP) => {  // run(): fut in a child process, if the host can (opts.run)
+      const args = cstr(argsP).split("\n"), file = args.pop(), x = xP ? JSON.parse(cstr(xP)) : null;
+      const r = x && !opts.run?.extras  // (programArgs, env, cwd, input: a host that starts processes)
+        ? { code: 1, out: "", err: "fut: run(): programArgs, env, cwd and input need a host that starts processes (Node, or the native build)\n", timedOut: false }
+        : await opts.run?.(args, file, srcP ? cstr(srcP) : null, timeout, x);
       if (!r) return -1;
       const out = enc.encode(r.out), err = enc.encode(r.err), head = enc.encode(`${r.code} ${r.timedOut ? 1 : 0} ${out.length}\n`);
       held = new Uint8Array(head.length + out.length + err.length);
@@ -1000,7 +1056,8 @@ export async function createFut(opts) {
   if (opts.untimed) ex.fut_untimed(1);  // a Worker's clock moves only across I/O: expect grows can't time code there
   if (opts.move) ex.fut_move(...opts.move);  // (tools/wasm-reloc: [pages, cells, externs] further in, as another build's)
   if (opts.heapMB) ex.fut_heap(opts.heapMB);  // the heap's size (default 256 MB): a Cloudflare Worker has 128 MB in all
-  ex.fut_init((opts.verbose ? 1 : 0) | (opts.noTier ? 2 : 0) | (opts.interp ? 4 : 0) | (opts.opt ?? true ? 16 : 0) | (opts.hotTest ? 32 : 0) | (opts.osr === false ? 64 : 0)), (pollAt = ex.fut_poll());
+  ex.fut_init((opts.verbose ? 1 : 0) | (opts.noTier ? 2 : 0) | (opts.interp ? 4 : 0) | (opts.opt ?? true ? 16 : 0) | (opts.hotTest ? 32 : 0) | (opts.osr === false ? 64 : 0) | (opts.profile === true ? 128 : 0)), (pollAt = ex.fut_poll());  // profile: fut --profile (true: counts)
+  if (opts.profile?.time) withStr(opts.profile.time, (p) => ex.fut_profile_time(p));  // {time: "f,g"}: those functions timed
   if (opts.std) withStr(opts.std, (p) => ex.fut_std(p));
   for (const a of opts.args ?? []) withStr(a, (p) => ex.fut_arg(p));  // args(): what follows the program's file
   if (opts.poolSize) ex.fut_threads(opts.poolSize);  // fut-mt.wasm: at most this many threads run isolates (default cores)
@@ -1144,6 +1201,7 @@ export async function createFut(opts) {
     type(line) { inbox.push(line), poke(); },      // a line typed into the running program
     async run(file, watch) {  // exit status
       path = file;
+      ex.fut_watch_tests?.(watch ? 1 : 0);  // -w: a save reruns the tests it may affect (retest)
       try {
         let c = await load(false);
         if (!c && opts.fallback?.()) c = await load(false);  // (a page's live sources don't compile here: its own)
@@ -1201,13 +1259,14 @@ export async function createFut(opts) {
     },
     async map(file, pub, json, only, effects, budget = 64000) {  // only: names, space-separated; budget: tokens (0: no limit)  // fut map: the packages, files and declarations the program uses; exit status
       path = file;
-      ex.fut_infer_effects(effects ? 1 : 0);  // --effects: and what each function does
+      ex.fut_infer_effects((effects ? 1 : 0) | (json ? 2 : 0));  // --effects: and what each function does (--json: its deep hash)
       if (!(await compileWith(() => withStr(path, (p) => ex.fut_compile(p, 0, 0, 0, 0))))) return 2;
       const n = withStr(only ?? "", (o) => withStr(path, (p) => ex.fut_map(pub ? 1 : 0, json ? 1 : 0, o, p, budget)));
       if (!n && only) write(2, `nothing matches '${only}'\n`);
       return !n && only ? 1 : 0;
     },
     explain(code) { return withStr(code ?? "", (c) => ex.fut_explain(c)); },  // fut explain [code]: an error code's rule and fix
+    profileReport() { return cstr(ex.fut_profile_report()); },  // opts.profile: the counts so far, as fut --profile writes them
     async line(l) {  // REPL without a program: returns the next prompt
       (replBuf += l), await evalRepl(l.length > 1);
       return replBuf ? ". " : "> ";

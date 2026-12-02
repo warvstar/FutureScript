@@ -142,9 +142,10 @@ pub fn respond(url: str, res)
 // 100,000 costs what a screenful does. A row is drawn again when the item at its place changes.
 pub fn rows(items, height: num, view: fn, props): any
 
-// Show view() on the page (web/index.html's #ui, else the body), with fut's theme under the page's own styles. The
+// Show view() on the page (web/index.html's #ui, else the body), with fut's theme under the page's own styles; or in
+// target (a selector or a node), a part of a page that is someone else's, with no theme: `mount(Card, "#card")`. The
 // page shown before (as a reload shows it again) is taken down first: its effects and timers stop.
-pub fn show(view: fn): fn
+pub fn show(view: fn, target?): fn
 
 // A size in bytes as people read it: 940 B, 12 KB, 3.4 MB.
 pub fn size(bytes: num): str

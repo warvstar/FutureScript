@@ -69,6 +69,7 @@ struct Gen : CState {
   void barg(u32 r, V v) { pa[r] = {'b', (int64_t)v}; }  // a constant value, which may be an image object's (relocated)
   void varg(u32 r, u32 o) { pa[r] = {'v', o}; }       // an address in the VM block, by its offset
   void warg(u32 r, int s) { pa[r] = {'w', s}; }       // the address of slot s
+  void larg(u32 r, u32 l) { pa[r] = {'l', l}; }       // an i64 local
   void helper(int h) {  // result in r0
     syncSp();
     const char* s = HSIG[h];
@@ -78,6 +79,7 @@ struct Gen : CState {
       else if (pa[i].k == 'b') vconst((V)pa[i].v), w ? op(I32_WRAP) : void();
       else if (pa[i].k == 'v') vmb(), i32c((int32_t)pa[i].v), op(I32_ADD), w ? void() : op(I64_EXTEND_U);
       else if (pa[i].k == 'w') window((int)pa[i].v), w ? void() : op(I64_EXTEND_U);
+      else if (pa[i].k == 'l') get((u32)pa[i].v), w ? op(I32_WRAP) : void();
       else get(R0 + i), w ? op(I32_WRAP) : void();
       pa[i] = {};
     }
@@ -160,6 +162,7 @@ struct Gen : CState {
       vmb(), get(F->effHome), mem(I64_STORE, 3, vo(&vm->allowed));
       vmb(), get(F->effHome + 1), op(I32_WRAP), mem(I32_STORE, 2, vo(&vm->who));
     }
+    if (F->profHome >= 0) helper(H_PROFOUT);  // fut --profile: off the shadow stack (r0: the result)
     get(R0), op(ENDOP);
     Code& k = F->k;
     std::vector<uint8_t> body = std::move(k.c);
@@ -217,9 +220,9 @@ struct Gen : CState {
   }
 
   // ---- operators: r0 = left, r1 = right (or the literal `lit`). Two numbers: inline; anything else: rt_binop ----
-  void slowOp(int op) {
+  void slowOp(int op, int site = 0) {  // (site: the cache rt_binop notes its operands' shapes at)
     if (hasLit) barg(1, box(lit));
-    karg(2, op), helper(H_BINOP);
+    karg(2, op | (uint64_t)site << O_SITE_SHIFT), helper(H_BINOP);
   }
   bool checks(bool lnum, bool rnum) {  // leaves "both are numbers" (i32) if that needs checking
     bool l = !lnum, r = !rnum && !hasLit;
@@ -237,7 +240,8 @@ struct Gen : CState {
   }
   void binop(int o, bool lnum = false, bool rnum = false) {
     if (o >= O_BAND || o == O_MOD) return slowOp(o), (void)(hasLit = false);  // integer operators and %: in rt_binop
-    if (checks(lnum, rnum)) open(IF, I64, LIKELY), fast(o), op(ELSE), slowOp(o), get(R0), close();
+    int site = arithSite(o, lnum, rnum);
+    if (checks(lnum, rnum)) open(IF, I64, LIKELY), fast(o), op(ELSE), slowOp(o, site), get(R0), close();
     else fast(o);
     set(R0), hasLit = false;
   }
@@ -259,7 +263,8 @@ struct Gen : CState {
   // ---- conditions and control flow (structured: blocks, and br to the depth they were opened at) ----
   Cond compareCond(int o, bool lnum, bool rnum) {
     auto cmp = [&] { operands(), op(CMP[o - O_EQ]); };
-    if (checks(lnum, rnum)) open(IF, I32, LIKELY), cmp(), op(ELSE), slowOp(o), truthy(), close();
+    int site = arithSite(o, lnum, rnum);
+    if (checks(lnum, rnum)) open(IF, I32, LIKELY), cmp(), op(ELSE), slowOp(o, site), truthy(), close();
     else cmp();
     return hasLit = false, Cond{};
   }
@@ -284,7 +289,25 @@ struct Gen : CState {
   void exitIfEnd(Loop& lp) { get(R0), i64c(END), op(I64_EQ), br(BR_IF, lp.depth, UNLIKELY); }
   void bodyBegin(Loop&) { open(BLOCK); }
   void contHere(Loop&) { close(); }
-  void loopBack(Loop& lp) { if (stepsOn) fuel(); loopCount(lp), poll(), br(BR, lp.depth + 1); }
+  void loopBack(Loop& lp) { if (stepsOn) fuel(); profLoop(), loopCount(lp), poll(), br(BR, lp.depth + 1); }
+  // fut --profile (profile.cpp): a back-edge adds 1 to its function's iters (atomically where isolates share memory)
+  void profLoop() {
+    if (!F->profIters) return;
+    int32_t at = (int32_t)(uintptr_t)F->profIters;
+#if __wasm__ && !ONE_THREAD
+    i32c(at), i64c(1), op(ATOMIC), u(I64_ATOMIC_RMW_ADD), u(3), u(0), op(DROP);
+#else
+    i32c(at), i32c(at), mem(I64_LOAD, 3, 0), i64c(1), op(I64_ADD), mem(I64_STORE, 3, 0);
+#endif
+  }
+  // The entry counts the call and pushes the function on the isolate's shadow stack, its depth then kept in a local
+  // for a catch to cut the stack back to (r0: the value caught); finish() pops it.
+  void profIn(u32 id) {
+    F->profIters = profileIters(id), F->profHome = (int)(L0 + F->k.wlocals.size()), F->k.wlocals.push_back(I64);
+    karg(0, id), helper(H_PROFIN), get(R0), set((u32)F->profHome);
+  }
+  void profCatch() { if (F->profHome >= 0) mv(1, 0), larg(0, (u32)F->profHome), helper(H_PROFTO); }
+  void profLine(int line) { karg(0, (u32)line), helper(H_PROFLINE); }  // the counts pass: a statement's line, for allocation sites
   // With the optimizing tier: a frame that goes round its loops 10 x HOT times tiers its function up (wasm has no
   // sampler; and a function with no parameters has no call counter), for its next call; and then carries on in
   // that function's code compiled to be entered at this loop's top (OSR: compile.cpp tierOSR), if it compiled.
@@ -302,8 +325,8 @@ struct Gen : CState {
       get(R0), op(I32_WRAP), op(LOCAL_TEE), u(T), open(IF, VOID, UNLIKELY);
       for (int h = F->npar; h < F->depth && h < (int)F->wnum.size(); h++)
         if (F->wnum[h] && h < (int)F->wlocf.size() && F->wlocf[h] >= 0) base(h), get(L0 + F->wlocf[h]), op(I64_REINTERPRET), mem(I64_STORE, 3, off(h));
-      get(W), get(FP);
-      for (u32 a = A0; a < A0 + NA; a++) get(a);
+      get(W), get(FP), i64c(lp.ord);  // (the first argument: which loop, for its entry block's dispatch)
+      for (u32 a = A0 + 1; a < A0 + NA; a++) get(a);
       get(T), op(RETURN_CALL_INDIRECT), u(0), u(0), close();
     }
     close();
@@ -347,12 +370,13 @@ struct Gen : CState {
   bool isFReg(int h) { return h >= 0 && h < (int)F->wnum.size() && F->wnum[h]; }
   void fpAssign(int h, int o, bool rnum, bool lnum) {  // local h op= r1 (or the literal): two numbers stay in the f64 local
     u32 L = wl(h);
+    int site = arithSite(o, lnum, rnum);
     auto right = [&] { hasLit ? (op(F64_CONST), f64(lit)) : (get(R0 + 1), op(F64_REINTERPRET)); };
     if (lnum && rnum) return get(L), right(), op(F64_ADD + o), set(L), void(hasLit = false);  // (known numbers: no check)
     get(L), get(L), op(F64_EQ);  // a number (a NaN takes the slow path, which handles it too)
     if (!rnum && !hasLit) isNumber(1), op(I32_AND);
     open(IF, VOID, LIKELY), get(L), hasLit ? (op(F64_CONST), f64(lit)) : (get(R0 + 1), op(F64_REINTERPRET)), op(F64_ADD + o), set(L);
-    op(ELSE), get(L), op(I64_REINTERPRET), set(R0), slowOp(o);
+    op(ELSE), get(L), op(I64_REINTERPRET), set(R0), slowOp(o, site);
     get(R0), op(F64_REINTERPRET), set(L), base(h), get(R0), mem(I64_STORE, 3, off(h)), close();
     hasLit = false;
   }
@@ -591,6 +615,7 @@ struct Gen : CState {
   void ld32(u32 addr, u32 off = 0) { get(addr), mem(I32_LOAD, 2, off); }
   void constructCall(int base, int n) {
     u32 ic = vo(&vm->ics[cache()]);
+    F->ctorSites.push_back(lastIC);  // (the optimizing tier's feedback)
     open(BLOCK), open(BLOCK);  // $done, $miss
     ld(0, base), get(R0), vmb(), mem(I64_LOAD, 3, ic), op(I64_NE), br(BR_IF, F->blocks, UNLIKELY);
     addr(0), set(T2);                                                                     // T2 = the class
@@ -647,6 +672,7 @@ struct Gen : CState {
     F->hotTier = tier, F->hotFirst = first, F->hotN = std::min((int)homes.size() - first, 7);
     if ((int)homes.size() == first) return;
     u32 ic = vo(&vm->ics[cache()]);
+    ((Tier*)tier)->hotIc = lastIC;
     vmb(), vmb(), mem(I64_LOAD, 3, ic + 8), i64c(1), op(I64_ADD), op(LOCAL_TEE), u(R0), mem(I64_STORE, 3, ic + 8);
     get(R0), i64c(hotAt), op(I64_EQ), open(IF, VOID, UNLIKELY);
     get(W), i32c(8 * first), op(I32_ADD), op(I64_EXTEND_U), set(R0 + 1);

@@ -170,6 +170,7 @@ struct Gen : CState {
     for (int r : F->rets) patch(r);
     if (F->retTy) typeCheck(F->retTy, F->retSite, F->retTy == TY_NUM);  // the result, outside every try: see Fun::retTy
     if (F->exit) F->live = true, F->facts.reset(), F->exit();          // its spec's exit checks (they may use the frame)
+    if (F->profHome >= 0) helper(H_PROFOUT);                            // fut --profile: off the shadow stack (x0: the result)
     if (F->maxd > 4000) fail("@limit function too large");
     if (F->noRegs) F->maxreg = 7, F->maxfreg = 8;
     int pairs = (F->maxreg + 1) / 2, fpairs = (F->maxfreg + 1) / 2;  // x19.. then d8.. pairs, just below x29
@@ -224,22 +225,23 @@ struct Gen : CState {
     if (l < 0) l = rd == 0 ? 2 : 0, E(fmovdx(l, 0));
     return {(u32)l, d1Right(rd)};
   }
-  void slowOp(const Jumps& slow, int op) {  // the rt_binop path, reached by the branches in slow
+  void slowOp(const Jumps& slow, int op, int site = 0) {  // the rt_binop path, reached by the branches in slow
     for (int j : slow) patch(j);
     if (hasLit) imm(1, box(lit));
-    imm(2, op), helper(H_BINOP);
+    imm(2, op | (uint64_t)site << O_SITE_SHIFT), helper(H_BINOP);  // (site: the cache its operands' shapes are noted at)
   }
   void binop(int op, bool lnum = false, bool rnum = false) {  // lnum/rnum: x0/x1 known to be numbers
     if (op >= O_BAND) return slowOp({}, op), (void)(hasLit = false);  // integer operators: in rt_binop
     Jumps slow;
     int done = -1;
+    int site = arithSite(op, lnum, rnum);
     if (op != O_MOD) {
       auto [l, r] = numCheck(slow, lnum, rnum);
       if (op <= O_DIV) E(farith(op, 0, l, r)), E(fmovxd(0, 0));
       else E(fcmp(l, r)), E(addi(10, 27, 1)), E(cinc(0, 10, CC[op - O_EQ]));
       if (slow.n) done = E(B);
     }
-    if (op == O_MOD || slow.n) slowOp(slow, op);
+    if (op == O_MOD || slow.n) slowOp(slow, op, site);
     if (done >= 0 && op <= O_DIV) E(fmovdx(0, 0));  // both ways in, d0 = x0
     if (done >= 0) patch(done);
     if (op <= O_DIV) noteMirror({.d = {0, -1}});
@@ -262,11 +264,12 @@ struct Gen : CState {
   // ---- conditions and control flow ----
   Cond compareCond(int op, bool lnum, bool rnum) {  // `a < b {`: compare and branch, no boolean built
     Jumps no, slow;
+    int site = arithSite(op, lnum, rnum);
     auto [l, r] = numCheck(slow, lnum, rnum);
     E(fcmp(l, r)), no.push_back(E(bcond(CC[op - O_EQ] ^ 1)));
     if (slow.n) {
       int yes = E(B);
-      slowOp(slow, op), falsy(), no.push_back(E(bcond(EQ))), patch(yes);
+      slowOp(slow, op, site), falsy(), no.push_back(E(bcond(EQ))), patch(yes);
     }
     return hasLit = false, no;
   }
@@ -320,6 +323,7 @@ struct Gen : CState {
   // vm->osr (tierUpSampled): its stub carries this frame over.
   void loopBack(Loop& lp) {
     if (stepsOn) fuel();
+    if (F->profIters) imm(16, (V)(uintptr_t)F->profIters), E(movz(17, 1, 0)), E(0xF8200000 | 17 << 16 | 16 << 5 | 31);  // stadd x17, [x16]
     if (F->tier2 || lp.ord < 0 || !F->tries.empty()) return poll(), void(patch(E(B), lp.top));  // (a try's record is in the frame)
     E(ldrw(16, 28, 0)), E(cbzw(16) | 8 << 5), helper(H_POLL);
     F->pollSites.push_back({(u32)F->k.c.size(), lp.ord});
@@ -350,6 +354,11 @@ struct Gen : CState {
   }
   void tryCatch(TryAt& t) { ld(9, t.r), E(str(9, 28, VM_HANDLER)), t.done = E(B), patch(t.pc); }  // unlink; the handler
   void tryEnd(TryAt& t) { patch(t.done); }
+  // fut --profile (profile.cpp): the entry counts the call and pushes the function on the isolate's shadow stack, its
+  // depth then kept for a catch here to cut the stack back to (x0: the value caught); finish() pops it.
+  void profIn(u32 id) { F->profIters = profileIters(id), imm(0, (V)id), helper(H_PROFIN), st(0, F->profHome = slot()); }
+  void profCatch() { if (F->profHome >= 0) E(mov(1, 0)), ld(0, F->profHome), helper(H_PROFTO); }
+  void profLine(int line) { imm(0, (V)line), helper(H_PROFLINE); }  // the counts pass: a statement's line, for allocation sites
   // for x in a..b: the counter and end live in d8..d15 while free, so the loop-carried chain is one fadd
   void rangeTest(Loop& lp, int a, int b, int v) {
     u32 c = fload(a, 0);
@@ -365,6 +374,7 @@ struct Gen : CState {
   void fpAssign(int h, int op, bool rnum, bool lnum) {  // local in d-register h op= x1 (lnum, rnum: known numbers)
     u32 d = dOf(h);
     int rd = mir(1);
+    int site = arithSite(op, lnum, rnum);
     if (lnum && rnum) return (void)E(farith(op, d, d, d1Right(rd))), void(hasLit = false);
     Jumps slow;
     E(fmovxd(9, d)), E(mvn(9, 9)), E(tstq(9)), slow.push_back(E(bcond(EQ)));  // off the d -> d dependency chain
@@ -372,7 +382,7 @@ struct Gen : CState {
     E(farith(op, d, d, d1Right(rd)));
     int done = E(B);
     for (int j : slow) patch(j);
-    E(fmovxd(0, d)), slowOp({}, op), E(fmovdx(d, 0)), patch(done);
+    E(fmovxd(0, d)), slowOp({}, op, site), E(fmovdx(d, 0)), patch(done);
     hasLit = false;
   }
 
@@ -633,6 +643,7 @@ struct Gen : CState {
   void constructCall(int base, int n) {  // window[0] = the class
     Jumps miss;
     u32 lo = icAt(4);
+    F->ctorSites.push_back(lastIC);  // (the optimizing tier's feedback)
     ld(0, base), E(ldr(9, 4, lo)), E(cmp(0, 9)), miss.push_back(E(bcond(NE)));
     E(andaddr(9, 0)), E(addi(17, 9, CLS_IHDR)), E(ldar(17, 17));  // x17: the header, first (see reshape)
     E(ldr(10, 9, CLS_IRUN));                                      // w10: run offset; x10 >> 32: cell size
@@ -673,7 +684,8 @@ struct Gen : CState {
   // Each function counts its calls; at HOT, rt_hot sees which arguments are numbers and calls tierUp.
   void hotCounter(void* tier, int first, const std::vector<int>& homes) {
     u32 lo = icAt(16);
-    static const u32 hot = getenv("FUT_HOT") ? (u32)std::clamp(atoi(getenv("FUT_HOT")), 1, 4095) : HOT;  // (testing tiers)
+    ((Tier*)tier)->hotIc = lastIC;
+    u32 hot = hotCalls();
     E(ldr(17, 16, lo + 8)), E(addi(17, 17, 1)), E(str(17, 16, lo + 8)), E(cmpi(17, hot));
     int j = E(bcond(NE));
     for (int i = first; i < (int)homes.size() && i - first < 7; i++) ldl(1 + i - first, homes[i]);

@@ -489,6 +489,33 @@ struct Lower : Alloc, Asm<Lower> {
         callH(i.sub), restoreLive(live);
         return putX(v, RAX);
       }
+      case ir::VECLANE: {
+        if (dead) return;
+        addr(R10, getX(i.a, R10)), ld(R10, mem(R10, offsetof(Buf, p)));
+        u32 dst = dstD(v);
+        movss(dst, mem(R10, 4 * (int32_t)i.k)), cvtss2sd(dst, dst);
+        return putD(v, dst);
+      }
+      case ir::VECSET: {
+        u32 src = getD(i.b, 0);
+        addr(R10, getX(i.a, R10)), ld(R10, mem(R10, offsetof(Buf, p)));
+        cvtsd2ss(1, src), movss(mem(R10, 4 * (int32_t)i.k), 1);
+        return;
+      }
+      case ir::F32R: {
+        if (dead) return;
+        u32 src = getD(i.a, 0), dst = dstD(v);
+        cvtsd2ss(dst, src), cvtss2sd(dst, dst);
+        return putD(v, dst);
+      }
+      case ir::VECMAKE: case ir::NEWINST: {
+        if (dead) return;
+        auto live = saveLive();
+        if (i.op == ir::NEWINST) mov(RDI, getX(i.a, RDI)), callH(H_NEWINST);
+        else args(i.args), callH(H_BUFVEC2 + (int)i.k - 2);
+        restoreLive(live);
+        return putX(v, RAX);
+      }
       case ir::NUMOF: {
         if (dead) return;
         u32 d = dstD(v), a = getD(i.a, d);
@@ -623,7 +650,7 @@ struct Lower : Alloc, Asm<Lower> {
       }
       case ir::OSRLOAD: {  // (in the entry, after the prologue: the stub before it filled vm->osrBuf)
         if (dead) return;
-        M at = mem(R15, int32_t(OSROFF + 8 + 8 * (std::find(osrVals.begin(), osrVals.end(), v) - osrVals.begin())));
+        M at = mem(R15, int32_t(OSROFF + 8 + (i.k < 0 ? 0 : osrAt.at(v))));
         if (loc[v].k == Loc::D) movsd(loc[v].n, at);
         else { u32 d = dstX(v); ld(d, at), putX(v, d); }
         return;
@@ -1205,6 +1232,21 @@ struct Lower : Alloc, Asm<Lower> {
         ld(R10, mem(RAX, INST_CLS)), imm(R11, (uint64_t)i.k), alu(CMP, R10, R11), cc = {E};
         break;
       }
+      case ir::C_CLASS_ID: case ir::C_VEC: {
+        u32 a = getX(i.a, R11);
+        mov(RAX, a), shift(SHR, RAX, 50), alui(CMP, RAX, 0x3fff, false), branchTo(jcc(NE), fl), addr(RAX, a);
+        ld8(R10, mem(RAX)), alui(CMP, R10, (int32_t)(i.sub == ir::C_VEC ? K::Buf : K::Class), false), branchTo(jcc(NE), fl);
+        if (i.sub == ir::C_VEC) {
+          ld16(R10, mem(RAX, offsetof(Buf, et))), alui(CMP, R10, 'f', false), branchTo(jcc(NE), fl);
+          if (i.flags & 2) ld8(R10, mem(RAX, 1)), alui(AND, R10, FROZEN, false), branchTo(jcc(NE), fl);
+          ld(R10, mem(RAX, offsetof(Buf, n))), alui(CMP, R10, (int32_t)i.k);
+          cc = {i.flags & 1 ? AE : E};
+        } else {
+          ld32(R10, mem(RAX, offsetof(Class, id))), alui(CMP, R10, (int32_t)i.k, false);
+          cc = {E};
+        }
+        break;
+      }
       case ir::C_ETYPE: {  // (kind and flags in one halfword, then the etype)
         u32 a = getX(i.a, R11);
         mov(RAX, a), shift(SHR, RAX, 50), alui(CMP, RAX, 0x3fff, false), branchTo(jcc(NE), fl), addr(RAX, a);
@@ -1264,20 +1306,30 @@ struct Lower : Alloc, Asm<Lower> {
   // loopBack): what the entry reads (OSRLOAD) from tier 1's homes (rbx, r12, r13: variables 19..21) and frame slots to
   // vm->osrBuf, then tier 1's caller's registers back, and its frame gone. The prologue then makes this code's frame
   // in its place, as if called.
-  std::vector<int> osrVals;
+  std::map<int, int> osrAt;
   void osrStub() {
-    for (int v : f.blocks[0].code) if (f.ins[v].op == ir::OSRLOAD && f.fwd[v] < 0) osrVals.push_back(v);
-    if (osrVals.size() > OSRMAX) no("OSR: too many values live at the loop's top");
-    sti(mem(R15, OSROFF), 0);  // vm->osr = 0: taken
-    for (size_t j = 0; j < osrVals.size(); j++) {
-      int var = (int)f.ins[osrVals[j]].k;
-      M at = mem(R15, int32_t(OSROFF + 8 + 8 * j));
-      if (var >= 1000) ld(RAX, mem(RSP, 8 * (var - 1000))), st(at, RAX);
-      else if (var >= 19 && var < 19 + (int)m.xc.n) st(at, m.xc.r[var - 19]);
-      else no("OSR: a value tier 1 keeps elsewhere");
+    std::vector<int> toPrologue;
+    for (auto [loop, block] : f.osrEntries) {
+      std::vector<int> values;
+      for (int v : f.blocks[block].code)
+        if (f.ins[v].op == ir::OSRLOAD && f.fwd[v] < 0 && f.ins[v].k >= 0) values.push_back(v);
+      if (values.size() + 1 > OSRMAX) no("OSR: too many values live at the loop's top");
+      k.osrAt.push_back({loop, cur()});
+      sti(mem(R15, OSROFF), 0);
+      sti(mem(R15, OSROFF + 8), loop);
+      for (size_t j = 0; j < values.size(); ++j) {
+        int var = (int)f.ins[values[j]].k, at = 8 * (int)(j + 1);
+        osrAt[values[j]] = at;
+        M slot = mem(R15, OSROFF + 8 + at);
+        if (var >= 1000) ld(RAX, mem(RSP, 8 * (var - 1000))), st(slot, RAX);
+        else if (var >= 19 && var < 19 + (int)m.xc.n) st(slot, m.xc.r[var - 19]);
+        else no("OSR: a value tier 1 keeps elsewhere");
+      }
+      for (int j = 0; j < f.osrPairs; j++) ld(m.xc.r[j], mem(RBP, -8 * (j + 1)));
+      leave();
+      toPrologue.push_back(jmp());
     }
-    for (int j = 0; j < f.osrPairs; j++) ld(m.xc.r[j], mem(RBP, -8 * (j + 1)));  // (x86_64: the count of homes saved)
-    leave();
+    for (int branch : toPrologue) patchHere(branch);
   }
   void prologue() {
     here = 0;  // (the parameters' copies: copied())

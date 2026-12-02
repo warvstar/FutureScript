@@ -148,7 +148,7 @@ anything breaks.
    layout, or a buffer of known kind, so `bufSite`'s hoisting works from a declaration without feedback, wasm
    included. Inline `& | ^ << >> %` when both operands are proven whole. Inline `for x in xs` over a typed buffer.
    ~~Add the unchecked entry~~ (dropped: see Progress). Measure: typed variants of the bench kernels (sieve on u8s, a u32 hash, nbody with typed
-   fields) in `bench/run.py`, native and wasm.
+   fields) in `bench/run.fut`, native and wasm.
 2. **Notes and `fast fn`.** `warn()` at the points where the plain compiler picks a slow path, under `editorCheck`
    only (tiering compiles functions again), with std's notes filtered as `checkGpu` does (`compile.cpp:4164`). Codes
    in `errors.cpp`; tests in `tests/specs/codes.fut` and `tests/lsp_test.py`.
@@ -223,7 +223,7 @@ Step 1, done (optimizing tier, arm64, x86_64 and wasm; `docs/optimizing-tier.md`
 
 - Checks of a buffer type (`a: f64s`) inline in the optimizing tier (kind, element type); of `list<T>` and
   `map<K, V>`, a collection that passed the type before (it keeps it) inline (`C_ETYPE`), others still the helper.
-- Typed bench kernels: `bench/<name>_typed.fut`, run as "fut typed" and "fut wasm typed" (`bench/run.py`). nbody
+- Typed bench kernels: `bench/<name>_typed.fut`, run as "fut typed" and "fut wasm typed" (`bench/run.fut`). nbody
   typed (num fields and parameters, `list<Body>`) 30 -> 12.6 ms natively, now level with untyped (12.2); on wasm
   14.0 against 12.7, where tier 1 still asks the helper for `list<T>`. mandelbrot typed level. (The findings' "wasm
   nbody 20x C" is stale: it is 1.7x now.)
@@ -262,7 +262,7 @@ Step 3, under way:
 - The numeric rules in one place, `src/numeric.h`: the kind two operands meet in, the kind arithmetic is computed in,
   `&`/`|`/`^`/shift kinds, shift counts and which literals fit. `Tr` reads them (no meaning changed: its WGSL and
   every gpu test are as before); the plain compiler will.
-- The conformance test, `tests/conformance.py` (in `build.py test`, native): 19 typed expressions, each run five
+- The conformance test, `tests/conformance.py` (in the native test suite): 19 typed expressions, each run five
   ways: tier 1, the optimizing tier, a gpu fn called on the CPU, a gpu compute fn under `gpuDispatch`, and that fn on
   the GPU when `build/libfutgpu.dylib` is built. Each case says whether its ways agree ("same") or plain and gpu
   differ ("split"); within a side they always agree. Today 6 agree and 13 split: plain u32/i32 `+ - * <<` raise where

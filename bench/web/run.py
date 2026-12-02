@@ -118,9 +118,9 @@ async def memory_app(chromium, app):
 
 async def run_repo(chromium, root, apps, a):
     subprocess.run(["node", "build.mjs"], cwd=root / "bench" / "web", check=True)
-    server = await asyncio.create_subprocess_exec("node", "web/serve.mjs", str(PORT), cwd=root, stdout=asyncio.subprocess.PIPE)
+    server = await asyncio.create_subprocess_exec(str(root / "build" / "fut"), "serve", str(PORT), cwd=root, stderr=asyncio.subprocess.PIPE)
     try:
-        ready = await asyncio.wait_for(server.stdout.readline(), timeout=10)
+        ready = await asyncio.wait_for(server.stderr.readline(), timeout=10)
         if not ready.startswith(b"fut: http://"):
             raise RuntimeError(f"the benchmark server did not start on port {PORT}")
         browser = await chromium.launch(channel="chrome", args=CHROME_ARGS)

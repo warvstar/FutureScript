@@ -1,0 +1,8 @@
+fn tag(x@P@) { return @BODY@ }
+fn show(i) { return tag(1) }
+fn main() { var last = ""
+  while true { var v = ""
+    for i in 0..2000 { v = show(i) }
+    if v != last { print(v) last = v }
+    if v == "b1nil" { return }
+    sleep(0.01) } }

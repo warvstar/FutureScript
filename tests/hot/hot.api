@@ -1,0 +1,25 @@
+// The public interface of hot.fut, written by `fut api`. `fut test` fails while it is out of date.
+
+// text's lines, without the empty one after a last newline
+pub fn lines(text: str): list
+
+// files[0][0] run with -w, files ([[name, text]...]) beside it, and edits ([name, text, until?]: see programs/live.fut)
+// made as it runs -> {out, err}. o: {ready, settle (s, 0.4), timeout (s to end after the last edit, 6), flags}
+pub fn live(files: list, edits: list, o?): map
+
+// programs/name.tmpl with each @KEY@ made subs[KEY]
+pub fn program(name: str, subs?): str
+
+// s with each old made new
+pub fn replaced(s: str, old: str, new: str): str
+
+pub var SPLIT
+
+pub fn startsWith(s: str, p: str): bool
+
+pub var TARGET
+
+pub var WASM
+
+// s's words (split on spaces and line breaks), as Python's split()
+pub fn words(s: str): list

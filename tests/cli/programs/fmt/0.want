@@ -1,0 +1,4 @@
+fn add(x, y) {
+  var m = {x: x, y: y}  // keep  this  
+  return m.x + m.y
+}

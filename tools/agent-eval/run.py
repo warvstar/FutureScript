@@ -5,11 +5,11 @@
 --old/--new are fut checkouts with a built build/fut (each run sees that checkout's docs/spec.md as SPEC.md and its
 std). TASK is a task id or a glob (default: every task). Each task is a project (projects/<P>) plus, in tasks/<id>/:
 task.txt (the prompt), hidden.fut (tests appended to main.fut to grade), meta.json, and optionally bug.patch (a
-planted bug, applied before the agent starts) and ref.patch (a correct solution, used by validate.py).
+planted bug, applied before the agent starts) and ref.patch (a correct solution, used by validate.fut).
 
 A run passes when every test passes with hidden.fut appended. Results go to --out (default build/agent-eval):
 one folder per run (work/, stream.jsonl, result.json) and results.json; runs already there are reused, so an
-interrupted run resumes. report.py summarizes them.
+interrupted run resumes. report.fut summarizes them (fut tools/agent-eval/report.fut OUT).
 """
 import argparse, fnmatch, json, os, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -187,7 +187,7 @@ def main():
         every = {(r['task'], r['compiler'], r['model'], r['rep']): r for r in json.load(open(f'{a.out}/results.json'))}
     every.update({(r['task'], r['compiler'], r['model'], r['rep']): r for r in results})
     json.dump(sorted(every.values(), key=lambda r: (r['task'], r['model'], r['compiler'], r['rep'])), open(f'{a.out}/results.json', 'w'), indent=1)
-    print(f'{len(results)} runs; python3 {os.path.relpath(HERE)}/report.py {os.path.relpath(a.out)}')
+    print(f'{len(results)} runs; fut {os.path.relpath(HERE)}/report.fut {os.path.relpath(a.out)}')
 
 
 if __name__ == '__main__':

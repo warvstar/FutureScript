@@ -198,6 +198,13 @@ static V invokeHandler(V a0, V a1, V a2, V a3, V a4, V a5, V a6, V a7) {  // eff
   return callHandler(p.clo, p.rec, p.op, args, p.n);
 }
 static void* invokeCode;
+// What a warm test may do in place: what changes nothing outside the heap, or only random()'s generator (put back
+// after each test). print is captured.
+static bool undoable(const OpInfo& o) {
+  static const std::set<std::string> reads = {"env()", "environment()", "futPath()", "args()", "cwd()", "readFile()", "listDir()",
+                                              "fileInfo()", "realPath()", "time()", "clock()", "random()", "seed()"};
+  return reads.count(o.name);
+}
 
 void* effPrep(Fn* f, V* w, uint64_t n) {
   int op = f->op;
@@ -226,6 +233,7 @@ void* effPrep(Fn* f, V* w, uint64_t n) {
   if (enterNativeTest && !o.user && (o.effect == EFF_IO || o.name == "sleep()") &&
       op != printOp && o.name != "env()" && o.name != "readFile()") enterNativeTest();
 #endif
+  if (testBailJmp && !o.user && op != printOp && !undoable(o)) testBail();
   if (traceOn && op != printOp && (o.effect & (EFF_IO | EFF_CLOCK | EFF_RANDOM))) traceImpure();  // (print: captured under fut test)
   if (o.user) rtError(RA(), "@unhandled %s was performed, but nothing handles it (handle { ... } with %s { ... })", what.c_str(), o.name.substr(0, o.name.size() - 1).append("...)").c_str());
   memmove(w, w + 1, n * 8);
@@ -234,6 +242,7 @@ void* effPrep(Fn* f, V* w, uint64_t n) {
 // spawn b(args) of a builtin operation (isolate.cpp): a handler for b answers it now; else b must be allowed here,
 // and runs in the background (or at spawn).
 int effSpawnOp(Fn* f, V* args, int n, V* out, void* ra) {
+  testBail();
   int op = f->op;
   OpInfo& o = ops[op];
   V clo, rec;
@@ -306,6 +315,7 @@ static V rt_inventer(V self, uint64_t* rec) {
 
 static TLS uint64_t rng;  // this isolate's generator
 ISO_LOCAL(rng);
+uint64_t& rngState() { return rng; }
 // seed(n): random() from now on gives the sequence n fixes, the same on every platform (integer arithmetic only).
 static V n_seed(V v) {
   if (!isNum(v) || num(v) != std::trunc(num(v)) || std::fabs(num(v)) > 0x1p53) ERR("@argument seed() expects a whole number, got %s", toStr(v, true).c_str());
@@ -333,8 +343,8 @@ void effectsInit() {
            {"print", EFF_IO}, {"run", EFF_IO}, {"window", EFF_IO}, {"present", EFF_IO}, {"clear", EFF_IO}, {"rect", EFF_IO},
            {"circle", EFF_IO}, {"key", EFF_IO}, {"mousex", EFF_IO}, {"mousey", EFF_IO}, {"mousedown", EFF_IO}, {"touches", EFF_IO}, {"screensize", EFF_IO},
            {"fetch", EFF_IO}, {"fetchAll", EFF_IO}, {"exec", EFF_IO}, {"execAll", EFF_IO}, {"readFile", EFF_IO},
-           {"writeFile", EFF_IO}, {"env", EFF_IO}, {"args", EFF_IO}, {"listDir", EFF_IO}, {"appendFile", EFF_IO}, {"makeDir", EFF_IO},
-           {"removeFile", EFF_IO}, {"fileInfo", EFF_IO}, {"realPath", EFF_IO}, {"cwd", EFF_IO}, {"readLine", EFF_IO}, {"exit", EFF_IO}, {"printErr", EFF_IO}, {"startProcess", EFF_IO}, {"readOutput", EFF_IO}, {"waitProcess", EFF_IO}, {"killProcess", EFF_IO}, {"processId", EFF_IO}, {"waitSignal", EFF_IO}, {"time", EFF_CLOCK}, {"clock", EFF_CLOCK}, {"sleep", EFF_CLOCK}, {"random", EFF_RANDOM}, {"seed", EFF_RANDOM}}) {
+           {"writeFile", EFF_IO}, {"env", EFF_IO}, {"environment", EFF_IO}, {"futPath", EFF_IO}, {"args", EFF_IO}, {"listDir", EFF_IO}, {"appendFile", EFF_IO}, {"makeDir", EFF_IO},
+           {"removeFile", EFF_IO}, {"fileInfo", EFF_IO}, {"realPath", EFF_IO}, {"cwd", EFF_IO}, {"readLine", EFF_IO}, {"exit", EFF_IO}, {"printErr", EFF_IO}, {"startProcess", EFF_IO}, {"readOutput", EFF_IO}, {"writeInput", EFF_IO}, {"closeInput", EFF_IO}, {"waitProcess", EFF_IO}, {"killProcess", EFF_IO}, {"processId", EFF_IO}, {"waitSignal", EFF_IO}, {"httpListen", EFF_IO}, {"httpAccept", EFF_IO}, {"httpRespond", EFF_IO}, {"httpRespondPart", EFF_IO}, {"httpClose", EFF_IO}, {"watchFiles", EFF_IO}, {"fileChanges", EFF_IO}, {"unwatchFiles", EFF_IO}, {"time", EFF_CLOCK}, {"clock", EFF_CLOCK}, {"sleep", EFF_CLOCK}, {"random", EFF_RANDOM}, {"seed", EFF_RANDOM}}) {
     int sym = intern(name);
     Global* g = findGlobal(sym);
     if (!g || !g->o || g->o->kind != K::Fn) continue;

@@ -358,6 +358,7 @@ void ready(Iso* i) {  // runnable: queue it (chanMu held)
 #if !ONE_THREAD
 void* worker(void* p) {  // a pool thread: runs the isolates given to it, each until it waits, yields or ends
   Sched* w = (Sched*)p;
+  profileThread();
 #ifdef FUT_TSAN
   loopTsan = __tsan_get_current_fiber();
 #endif
@@ -502,6 +503,10 @@ pthread_t mainThread = pthread_self();  // (static initialization runs on it)
 // deadline (now()), if not 0: it may end then, setting timedOut. bg: what it waits for ends by itself (a background
 // call): such a wait, and one with a deadline that real time ends, don't count toward a deadlock.
 std::string waitFor(std::vector<Iso*>* q, const char* what, void* ra, double deadline = 0, bool bg = false) {
+  struct Blocked {  // the profile's isolate.blockedUs: time spent waiting on another isolate (not a background call)
+    double t0;
+    ~Blocked() { if (t0 > 0) PROFILE_COUNT("isolate.blockedUs", (now() - t0) * 1e6); }
+  } blocked{profilePass >= 0 && !bg ? now() : 0};
   Iso* m = self();
   if (m->stop) return m->stopWhy ? m->stopWhy : STOPPED;
   if (q) q->push_back(m);
@@ -555,12 +560,14 @@ std::string waitFor(std::vector<Iso*>* q, const char* what, void* ra, double dea
   if (q) std::erase(*q, m);
   if (m->stop) return m->stopWhy ? m->stopWhy : STOPPED;
   if (!m->dead.empty()) m->deadlocked = true;
+  causalWoke();
   return std::exchange(m->dead, {});
 }
 [[noreturn]] void raise(const std::string& msg, void* ra) { throwValue(box(newStr(msg)), ra); }
 
 // ---- handles ----
 V handle(Shared* s, K k) {  // this isolate's handle on s (made, and holding a reference, the first time)
+  testBail();  // (a warm test: in a process of its own)
   if (!handles) handles = new std::unordered_map<Shared*, Obj*>;
   if (auto it = handles->find(s); it != handles->end()) return box(it->second);
   s->rc.fetch_add(1, std::memory_order_relaxed);
@@ -750,6 +757,7 @@ std::string doSend(ChanState* c, Msg&& msg, void* ra) {  // "" or the error
   Locked l(chanMu);
   if (c->closed) return "send() on a closed channel";
   if (c->cap) {
+    if (c->q.size() >= c->cap) PROFILE_COUNT("chan.full", 1);  // a send that waits for room
     while (c->q.size() >= c->cap && !c->closed)
       if (std::string e = waitFor(&c->sendq, "send()", ra); !e.empty()) return e;
     if (c->closed) return "send() on a closed channel";
@@ -765,11 +773,14 @@ std::string doSend(ChanState* c, Msg&& msg, void* ra) {  // "" or the error
 }
 struct Deferred { ChanState* c; Msg m; void* ra; };
 V c_send(V ch, V v) {
+  testBail();  // (a warm test: in a process of its own)
   void* ra = RA();
   effRequire(EFF_CHAN, "send()", ra);
   isolatePoint();
   ChanState* c = chanOf(ch);
   Msg m = encode(v);
+  PROFILE_COUNT("isolate.sends", 1);
+  PROFILE_COUNT("isolate.sendBytes", m.b.size());
   if (vm->txn) {  // inside atomic { } (or a reload): sent when it commits, never if it rolls back
     c->rc.fetch_add(1, std::memory_order_relaxed);
     txnAfter(
@@ -792,6 +803,7 @@ void noWaitInTxn(const char* what, void* ra) {
 }
 // The next message (waiting for one unless `wait` is false), or END once the channel is closed and drained.
 V take(V ch, bool wait, const char* what, void* ra) {
+  testBail();  // (a warm test: in a process of its own)
   effRequire(EFF_CHAN, what, ra);
   if (wait) noWaitInTxn(what, ra);
   isolatePoint();
@@ -818,6 +830,7 @@ V c_recv(V ch) {
 }
 V c_tryRecv(V ch) { V v = take(ch, false, "tryRecv()", RA()); return v == END ? NIL : v; }
 V c_close(V ch) {
+  testBail();  // (a warm test: in a process of its own)
   effRequire(EFF_CHAN, "close()", RA());
   isolatePoint();
   ChanState* c = chanOf(ch);
@@ -830,6 +843,7 @@ V c_close(V ch) {
   return NIL;
 }
 V n_channel(V n) {
+  testBail();  // (a warm test: in a process of its own)
   if (!isNum(n) || num(n) < 0 || num(n) > 1e9 || num(n) != (double)(int64_t)num(n))
     ERR("@argument channel(n) expects how many values it may hold: a whole number, 0 or more (0: each send waits for a receiver)");
   ChanState* c = new ChanState;
@@ -907,6 +921,7 @@ void isoEntry() {  // the bottom frame of every spawned isolate's stack
   } else isoRun(&run);
 #endif
   errJmp = nullptr, errValue = nullptr, errSink = nullptr, outSink = nullptr;
+  causalPay();  // (before its result reaches whoever joins it)
   Iso* r = m->root;
   {
     Locked l(chanMu);
@@ -940,19 +955,20 @@ bool launch(TaskState* t, void* ra);
 V n_cores();
 bool background(Fn* fn) {  // a host builtin spawn runs as a background call
   static const int names[] = {intern("fetch"), intern("fetchAll"), intern("exec"), intern("execAll"), intern("sleep"), intern("readLine"),
-                              intern("readOutput"), intern("waitProcess"), intern("waitSignal")};
+                              intern("readOutput"), intern("waitProcess"), intern("waitSignal"), intern("httpAccept"), intern("fileChanges")};
   for (int n : names) if ((int)fn->name == n) return true;
   return false;
 }
 V spawnBuiltin(Fn* fn, V args, void* ra);
 V n_spawn(V f, V args) {
+  testBail();  // (a warm test: in a process of its own)
   void* ra = RA();
   effRequire(EFF_SPAWN, "spawn", ra);
   if (vm->txn) rtError(ra, "@atomic spawn inside atomic { }: an isolate, once started, can't be taken back (spawn after the block)");
   Fn* fn = is(f, K::Clo) ? as<Clo>(f)->fn : is(f, K::Fn) ? as<Fn>(f) : nullptr;
   if (!fn) rtError(ra, "@spawn spawn expects a function to call, got %s", typeName(f));
   if (fn->op && background(fn)) return spawnBuiltin(fn, args, ra);
-  if (fn->op || !fn->code) rtError(ra, "@spawn spawn: %s is a builtin that can't run in the background (fetch, fetchAll, exec, execAll, sleep, readLine, readOutput, waitProcess and waitSignal can); spawn a function that calls it", symName(fn->name).c_str());
+  if (fn->op || !fn->code) rtError(ra, "@spawn spawn: %s is a builtin that can't run in the background (fetch, fetchAll, exec, execAll, sleep, readLine, readOutput, waitProcess, waitSignal, httpAccept and fileChanges can); spawn a function that calls it", symName(fn->name).c_str());
   size_t n = as<List>(args)->v().size();
   int want = fn->arity - is(f, K::Clo);
   if (!arityFits(fn, (int)n + is(f, K::Clo))) {
@@ -980,6 +996,8 @@ V n_spawn(V f, V args) {
   w.raw((u32)ng), w.moving = false;
   for (int i = 0; i < ng; i++) w.put(vm->globals[i]);
   w.sent();
+  PROFILE_COUNT("isolate.spawns", 1);
+  PROFILE_COUNT("isolate.spawnBytes", w.m.b.size());  // its arguments and every global, copied
   TaskState* t = new TaskState;  // one reference for the isolate, one for this handle
   t->start = std::move(w.m), t->at = WASM_OR(hereWhere(), codeWhere(ra)), t->allowed = vm->allowed, t->who = vm->who, t->out = outBase();
   V h = handle(t, K::Task);
@@ -1011,6 +1029,7 @@ bool launch(TaskState* t, void* ra) {  // start an isolate running t (it takes a
   return det;
 }
 V t_join(V tv) {
+  testBail();  // (a warm test: in a process of its own)
   void* ra = RA();
   effRequire(EFF_CHAN, "join()", ra);
   noWaitInTxn("join()", ra);
@@ -1108,6 +1127,7 @@ void* bgRun(void* p) {
 #endif
 struct CallNow { void* code; V* a; V r; };
 V spawnBuiltin(Fn* fn, V args, void* ra) {
+  PROFILE_COUNT("isolate.background", 1);  // a host call on a thread of its own (fetch, exec, sleep, ...)
   std::string name = symName(fn->name);
   auto& v = as<List>(args)->v();
   int n = (int)v.size();
@@ -1148,6 +1168,7 @@ V spawnBuiltin(Fn* fn, V args, void* ra) {
   return h;
 }
 V t_cancel(V tv) {
+  testBail();  // (a warm test: in a process of its own)
   effRequire(EFF_CHAN, "cancel()", RA());
   TaskState* t = taskOf(tv);
   Locked l(chanMu);
@@ -1164,6 +1185,7 @@ V t_cancel(V tv) {
   return NIL;
 }
 V n_waitAny(V tasks, V secs) {
+  testBail();  // (a warm test: in a process of its own)
   void* ra = RA();
   effRequire(EFF_CHAN, "waitAny()", ra);
   if (!is(tasks, K::List)) rtError(ra, "@argument waitAny() expects a list of tasks, got %s", typeName(tasks));
@@ -1247,6 +1269,7 @@ void parWork(ParJob* j) {  // a parallel for's isolate: blocks of iterations unt
   parBody = false;
 }
 V n_parallel(V lo, V hi, V f, V writes) {
+  testBail();  // (a warm test: in a process of its own)
   void* ra = RA();
   if (parBody) rtError(ra, "@parallel a parallel for inside a parallel for's body: the outer one already uses every core (make the inner one a plain for)");
   if (vm->txn) rtError(ra, "@atomic parallel for inside atomic { }: its isolates' work can't be undone (run it after the block)");
@@ -1321,6 +1344,7 @@ V n_parallel(V lo, V hi, V f, V writes) {
   throwValue(e, ra);
 }
 V t_done(V tv) {
+  testBail();  // (a warm test: in a process of its own)
   effRequire(EFF_CHAN, "done()", RA());
   isolatePoint();
   Locked l(chanMu);
@@ -1505,6 +1529,7 @@ void isolateYield() {
 #endif
 }
 void isolatePoint() {
+  causalPay();
   Iso* m = me;
   if (!m || !m->sched || !m->sched->det || locksHeld) return;
   Sched* s = m->sched;

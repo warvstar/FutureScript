@@ -246,6 +246,17 @@ What exists:
   copies tier 1's homes and frame slots into the buffer, puts back the callee-saved registers tier 1 saved, drops
   tier 1's frame and falls into the prologue. The parse puts locals where tier 1 did, which each loop's signature
   (its homes, `Fun::loopSigs`) checks.
+- **One OSR compile, several loops.** The same compile has ways into the function's other outermost loops too
+  (`Gen::osrMore`: none around the loop asked for, and none another compile has a way into yet), so a function with
+  several hot loops compiles once, not once a loop. Each loop's way in is a block of its own
+  (`Block::osrEntry`, whose reads are `OSRLOAD`s), and block 0 dispatches to it on which loop the frame was in
+  (`OSRLOAD` -1): natively each loop has a stub, which says which in `vm->osrBuf[0]`; on wasm the caller passes it
+  as the first argument. Only loops none of which is inside another: a way into an inner loop as well as into the
+  one around it would enter that one's body without passing its head. Natively this is for a frame that comes to
+  a loop after another frame's compile (`tests/osr.fut` phases: two compiles before, one now); on wasm, OSR code
+  that carries on in itself at each loop it reaches (`REENTER`) asked for a compile per loop (three loops: three
+  compiles before, one now). If a loop's way in stops the compile, it's compiled again for the one asked for alone.
+  `FUT_OPT_OSR1=1` compiles one loop's each.
 - Testing: `FUT_HOT=2 python3 build.py test` (and `--debug`) tiers nearly everything up at its second call;
   `tests/tiers.fut` makes each guard fail. `FUT_TIER_ASM=1` disassembles what tiering compiles, `FUT_OPT_IR=1`
   prints the IR, `FUT_OPT_NOSPEC=1`, `FUT_OPT_NOHOIST=1` and `FUT_OPT_NOINLINE=1` turn those parts off.
@@ -262,7 +273,7 @@ fib) is what that can't reach: it needs speculation on fields and elements, and 
 
 ## Why
 
-`bench/run.py`, best of 5, M2 Max, against clang -O2:
+`bench/run.fut`, best of 5, M2 Max, against clang -O2:
 
 | Benchmark   | C (ms) | fut (ms) | vs C  | What the time goes to |
 |-------------|-------:|---------:|------:|-----------------------|
@@ -493,6 +504,52 @@ A guard that fails rebuilds tier 1's state at that operation and continues in ti
   that go into each other make cycles of phis that pass one value round: `Func::redundantPhis` (Braun et al.,
   redundant phi SCCs) makes them that value. Not on wasm, whose lowering would emit the re-entered loop again in its
   dispatcher.
+
+- **Vectors taken apart.** A check of an arithmetic operand that fails first notes what the operand was
+  (`gen_ir.h guard`: a number, an f32s of 2 to 4, or anything else; `Tier::shapes`), counted at that operation's
+  tick even where `mergeChecks` or a hoisted copy of the check resumes at an earlier one. A recompile where vec2f to
+  vec4f were seen works on their numbers: an operand checked to be such an f32s (`C_VEC`) gives its numbers
+  (`VECLANE`), each result is rounded to an f32 (`F32R`) as `elementwise` stores it, and `vec2f(x, y)`..`vec4f` of
+  numbers are their numbers too. The f32s (`VECMAKE`) is made only where something keeps it: `v.x` and `v.zy` of one
+  nothing else has yet read its numbers (`freshVec`), `Passes::vecPhis` takes phis of them apart (a loop's vector,
+  carried round) and reads the numbers of those that go nowhere that could change them, and `Passes::sinkVecs` makes
+  one used only on cold ways (a failure carrying it into pass 2) there. A field read `v.x` whose tier-1 slow path
+  only ever saw vectors (`fieldSaw`: maps leave the cache empty too) is checked to be an f32s that has it (`C_VEC`
+  flags 1) and read straight; a store `v.x = e` whose slow path only saw vectors is checked the same, and not in a
+  transaction (`C_NOTXN`), and stores e straight, rounded to an f32 (`VECSET`): 67 to 12 ms for 4M stores, half
+  `v[1] = e`'s (`tests/vec_store.fut`). Learning a vector at a tick
+  doesn't count against the 4 recompiles (up to 16 more); if its checks fail 4 times again with the same shapes, the
+  tick goes generic (`Tier::vecBad`). A class's `a*x + b*y + o` test on vec4f fields: 595 to 19 ms for 2M calls, no
+  f32s made; rpghero's `Frustum.intersectsBox`: 804 to 33 ns a call (`tests/opt_vec.fut`). On wasm, which has no
+  deopt feedback, the shapes come from tier 1 (below), and a failed `C_VEC` goes on in pass 2: a vec3f step and
+  length in a loop, 387 to 150 ms for 2M calls.
+
+- **Instances that go nowhere.** A construction `C(args)` whose cache in tier 1 saw class C (it is filled only for a
+  class with no collection fields to make, and an init that takes the arguments as given: `ctorSites`) is inlined
+  (`inlineConstruct`): a check of the class by its id (`C_CLASS`: a class object belongs to its isolate, its id to
+  them all), a new instance with every slot `ABSENT` (`NEWINST`, `rt_newinst`), then init's body with self = it, the
+  instance the result. Pass 2 does the same behind a test of the class, else constructs; the instance is carried
+  across init in a variable of its own (`NEWV`), as a failure in init resumes pass 2 in its copy. A field read of it
+  whose cache never held a class (a field only its default) reads its class's slot. `Passes::scalarize` then takes
+  apart a `NEWINST` that goes nowhere: on the ways that run, all that uses it reads or sets its slots or checks its
+  header (the one it was made with). Each slot becomes values, the last set before a read or `ABSENT` (a phi where
+  ways meet, as SSA construction makes them), its header checks go, and a copy is made only on cold ways that take
+  it (a failure carrying it into pass 2), with its slots as they are there (`sinkVecs`' way). One that goes
+  somewhere (returned, kept, passed, compared, a phi on the ways that run) is made as before, without the generic
+  construction. `P(a, b).dot(P(b, a))` with a default field read: 47 to 12 ms for 2M calls, no allocation
+  (`tests/opt_escape.fut`, `tests/specs/escape.fut`: `expect allocs` of a hot function).
+
+- **Tier 1's feedback, before any deopt.** Tier 1's slow path for `+ - * /` and `< <= > >=` (natively and on
+  wasm; not in patches, which have no tier 2) passes rt_binop an inline cache for its site, whose `icSaw` byte notes
+  its operands' shapes as `Tier::shapes` keeps them (`arithSite`, `Fun::arithSites` in parse order; `gen_ir.h
+  arithFed`). A cache's index, not a pointer, so code that a patch moves elsewhere still names it. The first compile then takes vectors apart
+  where tier 1 saw them, and doesn't check an operand to be a number where tier 1 saw something else there (a string
+  joined, a list compared): no recompile learns either one check at a time. A field read's slow path also notes
+  what it saw (`fieldSaw`) and the declared default it returned for a field never assigned (`fieldDefault`: a
+  number, bool or nil, by instance header), and the optimizing tier reads such a slot's `ABSENT` as that default, not
+  a failure: each new instance of `class B { var made = 0 }` had deopted `self.made + 1` until it was assigned.
+  `-v` names each deopt's line. rpghero's `bench_render`: 73 recompiles to 21; `std/mesh`'s `meshlets`: 4 to 0
+  (`tests/opt_feedback.fut`).
 
 Precise deoptimization at the failing operation means nothing runs twice. Effects that happened before the guard
 stay done, and tier 1 carries on from the exact operation.

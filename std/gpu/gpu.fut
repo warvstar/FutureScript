@@ -42,6 +42,8 @@ extern gpu fn fg_write(long, long, ptr, long)
 extern gpu fn fg_writeAt(long, long, long, ptr, long)
 extern gpu fn fg_copy(long, long, long, long, long, long)
 extern gpu fn fg_read(long, long, ptr, long): long
+extern gpu fn fg_site(long, long, str)
+extern gpu fn fg_label(long, long, str)
 extern gpu fn fg_shader(long, str): long
 extern gpu fn fg_compute(long, long, str, str): long
 extern gpu fn fg_render(long, long, str, str, str, int, str): long
@@ -199,8 +201,10 @@ pub class Texture {
     self.h = check(fg_texture(g.h, self.width, self.height, self.format, self.levels), "gpu texture")
     if img != nil { for l in 0..self.levels { self.write(img.levels[l], l) } }
     if img != nil && g.recording { self.cpu = img }
+    if img == nil { self.dirty = true }
   }
   var cpu  // while g records: its image, as the CPU replays it (if it was made from one)
+  var dirty = false  // the GPU (or a write while g didn't record) changed it since cpu: a replay reads it back
   fn bytesAt(level: num): num { return levelSize(self.width, level) * levelSize(self.height, level) * self.texel }
   // replace a level's texels (rows top first, packed tight)
   fn write(data, level: num) {
@@ -209,6 +213,11 @@ pub class Texture {
     if bytes < self.bytesAt(level) { throw "gpu texture write(): level {level} is {self.bytesAt(level)} bytes, got {bytes}" }
     fg_texwrite(self.g.h, self.h, level, data, bytes)
     checked("gpu texture write")
+    if !self.g.recording || self.cpu == nil || self.dirty { self.dirty = true return }
+    var ls = []
+    for l in 0..self.cpu.levels.len() { ls.push(l == level ? data.slice(0, data.len()) : self.cpu.levels[l]) }
+    self.cpu = {width: self.width, height: self.height, format: self.format, levels: ls}
+    self.g.rec.wrote(self)
   }
   // a level's texels, back from the GPU: into a new u8s, or into `into` (packed numbers of the level's size)
   fn read(level: num, into) {
@@ -274,17 +283,24 @@ pub class Buffer {
   var h = 0
   var bytes = 0
   var cpu  // while g records: what it holds, as the CPU replays it (each write over the ones before)
+  var dirty = false  // the GPU (or a write while g didn't record) changed it since cpu: a replay reads it back
   fn init(g, data, usage: num) {  // data: f32s, u32s, i32s or u8s; or a number of bytes, all 0
     self.g = g
     if typeOf(data) == "number" {
       self.bytes = data
       self.h = check(fg_buffer(g.h, nil, data, usage), "gpu buffer")
+      self.site()
       if g.recording { self.cpu = u8s(data) }
       return
     }
     self.bytes = data.bytes()
     self.h = check(fg_buffer(g.h, data, self.bytes, usage), "gpu buffer")
+    self.site()
     self.keep(data)
+  }
+  fn site() {  // when profiling: the code that made it, so a profile can say where its data goes
+    var s = profileSite()
+    if s != nil { fg_site(self.g.h, self.h, s) }
   }
   // replace its contents, from the start (no more than it holds)
   fn write(data: f32s | u32s | i32s | u8s) {
@@ -293,13 +309,24 @@ pub class Buffer {
     checked("gpu write")
     self.keep(data)
   }
-  fn keep(data) {
-    if !self.g.recording { return }
-    if self.cpu != nil && typeOf(self.cpu) == typeOf(data) && self.cpu.len() > data.len() {
+  fn keep(data) { self.keepAt(0, data) }
+  // what it holds after the CPU wrote data at byte at: while g records, the CPU's copy; else it is out of date
+  fn keepAt(at: num, data) {
+    if !self.g.recording { self.dirty = true return }
+    if at == 0 && (self.cpu == nil || self.dirty || data.bytes() >= self.bytes) && data.bytes() == self.bytes {
+      self.cpu = data.slice(0, data.len())
+    } else if self.cpu != nil && !self.dirty && typeOf(self.cpu) == typeOf(data) && at % (data.bytes() / data.len()) == 0 {
       var c = self.cpu.slice(0, self.cpu.len())
-      for i in 0..data.len() { c[i] = data[i] }
+      var k = at / (data.bytes() / data.len())
+      for i in 0..data.len() { c[k + i] = data[i] }
       self.cpu = c
-    } else { self.cpu = data.slice(0, data.len()) }
+    } else {
+      var c = self.cpu != nil && !self.dirty ? self.cpu.slice(0, self.cpu.len()) : self.g.rec.fromGpu(self)
+      for i in 0..data.bytes() { setByteAt(c, at + i, byteAt(data, i)) }
+      self.cpu = c
+    }
+    self.dirty = false
+    self.g.rec.wrote(self)
   }
   // its contents, back from the GPU: into a new f32s, or into `into` (a buffer no bigger than this one)
   fn read(into) {
@@ -310,8 +337,10 @@ pub class Buffer {
   // bytes of it from `from` into dst at `to` (each a multiple of 4), on the GPU
   fn copyTo(dst: Buffer, from: num, to: num, bytes: num) {
     if from + bytes > self.bytes || to + bytes > dst.bytes { throw "gpu copyTo(): {bytes} bytes from {from} of {self.bytes} into {to} of {dst.bytes}" }
+    if self.g.recording { self.g.rec.copy(self, from, dst, to, bytes) }
     fg_copy(self.g.h, self.h, from, dst.h, to, bytes)
     checked("gpu copyTo")
+    dst.dirty = true
   }
   fn free() { if self.h != 0 { fg_release(self.h) self.h = 0 } }
 }
@@ -482,6 +511,12 @@ pub class Pipeline {
   var immFn
   var immSize = 0
   var table  // its table of textures: {group, name, float, size, native: the device's resource table, layout: else its group's}
+  var bound  // a WGSL compute pipeline's buffers (its bind list; a map's, its data)
+  // the buffers it may have set on the GPU: their CPU copies out of date
+  fn dirties() {
+    if self.groups != nil { for gr in self.groups { if !isa(gr, Scene) { for n in gr.res { var r = gr.res[n] if isa(r, Buffer) { r.dirty = true } } } } }
+    if self.bound != nil { for b in self.bound { if isa(b, Buffer) && !isa(b, Uniform) { b.dirty = true } } }
+  }
   fn binds(): str { return self.bindsWith(self.bind) }
   fn bindsWith(bind: num): str {
     if self.layouts == nil { return "{bind}" }
@@ -551,7 +586,7 @@ pub class Frame {
   // paints all see the args of its last paint of f.
   fn paint(f, args: list): Frame {
     self.latest("paint")
-    if self.g.recording { self.g.draws.push({error: "paint() isn't replayed"}) }
+    if self.g.recording { self.g.rec.paint(self, f, args) }
     var k = self.g.kernel(f, "paint")
     k.setArgs(args, 1)
     var p = k.p.on(self)
@@ -562,22 +597,24 @@ pub class Frame {
   // draw count vertices from buf (nil: the vertex shader makes them from its vertex_index)
   fn draw(p: Pipeline, buf, count: num): Frame {
     self.latest("draw")
-    if self.g.recording && self.formats == "" { self.g.recorded(p, buf, count) }
+    if self.g.recording { self.g.rec.draw(self, p, buf, count, nil) }
     var v = p.on(self)
     setImmediates(p, "draw")
     fg_draw(self.g.h, v[0], p.bindsWith(v[1]), buf == nil ? 0 : buf.h, count)
     checked("gpu draw")
+    p.dirties()
     return self
   }
   // draw as many vertices (and instances) as args says, a storage buffer a compute fn may have written: 4 u32s from
   // byte at, {vertices, instances, first vertex, first instance}, as WebGPU's drawIndirect reads them
   fn drawIndirect(p: Pipeline, buf, args: Buffer, at: num): Frame {
     self.latest("drawIndirect")
-    if self.g.recording && self.formats == "" { self.g.draws.push({error: "drawIndirect() isn't replayed (its count is the GPU's)"}) }
+    if self.g.recording { self.g.rec.draw(self, p, buf, 0, [args, at]) }
     var v = p.on(self)
     setImmediates(p, "drawIndirect")
     fg_drawind(self.g.h, v[0], p.bindsWith(v[1]), buf == nil ? 0 : buf.h, args.h, at)
     checked("gpu drawIndirect")
+    p.dirties()
     return self
   }
 }
@@ -591,8 +628,9 @@ pub class Gpu {
   var kernels  // the pipelines made for gpu fns
   var layouts  // a group's binding types -> its layout
   var frames = 0  // the frames and passes begun
-  var recording = false  // g.record(true): the frame's draws, which replay() draws again on the CPU
-  var draws
+  var recording = false  // g.record(true): the frame's work, which replay() does again on the CPU (gpuDraw, gpuDispatch)
+  var draws  // (its ops)
+  var rec
   var clear = 0
   var immMax = 0  // the most bytes of immediates the device takes (0: none, so a uniform stands in for them)
   var tables = false  // a render pipeline's table of textures is the device's resource table (gpu.open's bindless)
@@ -601,49 +639,43 @@ pub class Gpu {
   var sampledMax = 16  // the most textures a shader stage may bind (a table's fallback binds its size + 1)
   var blankTex
   var builder  // its runner (g.runner())
+  var parity = 0  // gpu.open({parity: n}): every nth map() also runs on the CPU, its bits compared with the GPU's
+  var parityRuns = 0
+  var parityLog  // by gpu fn: {file, line, checks, elements, differ, maxUlps}
+  var place = "auto"  // gpu.open({place}): where map() runs f over an f32s (see onCpu)
+  var placeBelow = 65536
+  var cpuMaps = 0  // the map()s it ran on the CPU
   // the 1 x 1 opaque black texture in a table's empty slots, as the device's resource table's read
   fn blank(): Texture {
     if self.blankTex == nil { self.blankTex = Texture(self, {width: 1, height: 1, data: u8s([0, 0, 0, 255])}) }
     return self.blankTex
   }
-  // record(true): from now on keep the contents of what it makes and the draws of each frame (into the frame, not a
-  // pass's textures), so replay() can draw the frame again on the CPU (gpuDraw) to set beside g.pixels()
+  // record(true): from now on keep what each frame does on the GPU (its draws, into the frame and into passes'
+  // textures, its dispatches, paints and drawIndirects, the CPU's writes between them), so replay() can do the frame
+  // again on the CPU (gpuDraw, gpuDispatch) to set beside g.pixels(), and profile it
   fn record(on: bool): Gpu {
     self.recording = on
-    self.draws = []
+    self.rec = Recorder(self)
+    self.draws = self.rec.ops
     return self
   }
-  fn recorded(p: Pipeline, buf, count: num) {
-    if p.cpu == nil { self.draws.push({error: "a WGSL pipeline isn't replayed (only gpu fns' are)"}) return }
-    var o = {}
-    for k in p.cpu { o[k] = p.cpu[k] }
-    o.groups = []
-    if p.groups != nil { for gr in p.groups { o.groups.push(gr.cpu()) } }
-    if buf != nil {
-      if buf.cpu == nil { throw "gpu replay: a vertex buffer made before g.record(true)" }
-      o.vertices = buf.cpu
-    }
-    o.count = count
-    if p.immSize > 0 { o.immediates = p.immediates }
-    self.draws.push(o)
-  }
-  // the frame's draws so far, drawn again on the CPU (gpuDraw): {width, height, colors: [image], depth}
-  fn replay(): map {
+  // the frame recorded last (with the passes and dispatches before it), done again on the CPU: its picture {width,
+  // height, colors: [image], depth}, with passes: each pass's picture. o: nil, or {profile: true}: then also profile: a
+  // report for each dispatch's and draw's fns (gpuDispatch's and gpuDraw's profile: true), and cost and shaded: the
+  // frame's pixels' nodes and fragments over all its draws
+  fn replay(o?): map {
     if !self.recording { throw "gpu replay(): call g.record(true) before the frame" }
-    var pic = gpuDraw({width: self.width, height: self.height, clear: self.clear})
-    for d in self.draws {
-      if d.error != nil { throw "gpu replay(): {d.error}" }
-      var o = {}
-      for k in d { o[k] = d[k] }
-      o.into = pic
-      pic = gpuDraw(o)
-    }
-    return pic
+    return self.rec.replay(o != nil && o.profile == true)
   }
   fn init(o: map) {
     self.shaders = {}
     self.kernels = {}
     self.layouts = {}
+    self.parity = o.parity || 0
+    self.parityLog = {}
+    self.place = o.place || (o.parity ? "gpu" : "auto")  // (a parity check compares the GPU's maps)
+    if self.place != "gpu" && self.place != "cpu" && self.place != "auto" { throw "gpu.open(): place is \"gpu\", \"cpu\" or \"auto\", got {self.place}" }
+    self.placeBelow = o.placeBelow || 65536
     self.headless = o.headless == true
     self.width = o.width || 256
     self.height = o.height || 256
@@ -706,7 +738,8 @@ pub class Gpu {
   fn uniformOf(data: f32s | u32s | i32s | u8s): Uniform { return Uniform(self, data, 4) }
   // {shader: wgsl, entry: "main", bind: [buffers, in binding order], size: its @workgroup_size (64)}; or entry: a
   // gpu compute fn, whose WGSL comes along (after shader's, if given) and whose workgroup is its own, and groups: a
-  // g.group for each group it takes, in order, and consts: its const parameters' values ({name: value}, wgslFor's)
+  // g.group for each group it takes, in order, and consts: its const parameters' values ({name: value}, wgslFor's);
+  // label: its name in fut --profile's pass times (a gpu fn's own name otherwise, else nothing)
   fn compute(o: map): Pipeline {
     var p = Pipeline()
     p.g = self
@@ -734,6 +767,10 @@ pub class Gpu {
     var first = info == nil ? "" : enables(self, info, "compute pipeline", true)  // (before everything)
     p.h = check(fg_compute(self.h, shaderAt(self, first + src, first + (o.shader || ""), lines), entry, layouts), "gpu compute pipeline")
     p.bind = bindings(self, p.h, o.bind)
+    p.bound = o.bind
+    if info != nil { p.cpu = {entry: o.entry, consts: o.consts} }
+    var label = o.label || (info == nil ? nil : info.name)  // (the profile's pass times: its gpu fn's name)
+    if label != nil { fg_label(self.h, p.h, label) }
     return p
   }
   // {shader: wgsl, vertex: "vs", fragment: "fs", layout: its vertices' Layout (nil: no vertex buffer),
@@ -758,6 +795,7 @@ pub class Gpu {
     var layouts = ""
     var lines = nil
     var both = nil
+    var label = o.label  // its gpu fns' names, for the profile's pass times
     if typeOf(o.vertex) == "function" || typeOf(o.fragment) == "function" {
       isFn(o.vertex, "vertex", "render pipeline: vertex")
       isFn(o.fragment, "fragment", "render pipeline: fragment")
@@ -793,12 +831,14 @@ pub class Gpu {
         frameAttrs += "depth24plus"
       }
       p.cpu = {vertex: o.vertex, fragment: o.fragment, consts: o.consts, depth: o.depth == true, blend: o.blend == true, draw: top}
+      label = o.label || "{v.name}/{f.name}"
     }
     var first = both == nil ? "" : enables(self, both, "render pipeline", false)  // (before everything)
     var shader = shaderAt(self, first + src, first + (before || ""), lines)
     var flags = tops[top] + (o.depth == true ? 8 : 0) + (o.blend == true ? 16 : 0)
     p.made = [shader, vs, fs, attrs, flags, layouts, o.bind]
     p.h = check(fg_render(self.h, shader, vs, fs, frameAttrs || attrs, flags, layouts), "gpu render pipeline")
+    if label != nil { fg_label(self.h, p.h, label) }
     p.bind = bindings(self, p.h, o.bind)
     return p
   }
@@ -808,9 +848,12 @@ pub class Gpu {
     var w = [1, 1, 1]
     for i in 0..workgroups.len() { w[i] = workgroups[i] }
     for x in w { if typeOf(x) != "number" || x < 0 || x > 65535 || x != floor(x) { throw "gpu dispatch(): each of workgroups is a whole number to 65535, got {x}" } }
+    if self.recording { self.rec.dispatch(p, w) }
     setImmediates(p, "dispatch")
     fg_dispatch(self.h, p.h, p.binds(), w[0], w[1], w[2])
     checked("gpu dispatch")
+    p.dirties()
+    if self.recording { self.rec.dispatched(p) }
   }
   // a storage buffer of bytes, all 0
   fn zeros(bytes: num): Buffer { return Buffer(self, bytes, 9) }
@@ -823,15 +866,19 @@ pub class Gpu {
   fn run(p: Pipeline, n: num) {
     var groups = int((n + p.size - 1) / p.size)
     if groups > 65535 { throw "gpu run(): {n} items is {groups} workgroups, more than 65535 (a bigger @workgroup_size?)" }
+    if self.recording { self.rec.dispatch(p, [groups, 1, 1]) }
     setImmediates(p, "run")
     fg_dispatch(self.h, p.h, p.binds(), groups, 1, 1)
     checked("gpu run")
+    p.dirties()
+    if self.recording { self.rec.dispatched(p) }
   }
   // begin a frame cleared to 0xRRGGBB; present() shows it (or pixels(), headless)
   fn frame(rgb: num): Frame {
+    if self.recording { self.rec.frame(rgb) self.draws = self.rec.ops }
     check(fg_frame(self.h, rgb), "gpu frame")
+    if self.headless && self.frames > 0 { frameMark() }  // (the last frame ended: a window's present() says so)
     self.frames += 1
-    if self.recording { self.draws = [] self.clear = rgb }
     var f = Frame()
     f.g = self
     f.n = self.frames
@@ -855,7 +902,10 @@ pub class Gpu {
     if o.depth != nil && !isa(o.depth, Texture) { throw "gpu pass(): depth is a depth32float texture (g.texture), got {typeOf(o.depth)}" }
     formats += o.depth == nil ? "depth24plus" : o.depth.format
     var rgb = o.keep == true ? -1 : o.clear == nil ? 0 : o.clear
+    if self.recording { self.rec.beginPass(ts, o.depth, rgb, formats) self.draws = self.rec.ops }
     check(fg_frameto(self.h, hs, o.depth == nil ? 0 : o.depth.h, rgb), "gpu pass")
+    for t in ts { t.dirty = true }
+    if o.depth != nil { o.depth.dirty = true }
     self.frames += 1
     var f = Frame()
     f.g = self
@@ -869,12 +919,69 @@ pub class Gpu {
   // storage Buffer, which stays on the GPU, or an f32s, which goes there and back.
   fn map(f, data, args: list) {
     var k = self.kernel(f, "map")
-    if isa(data, Buffer) { k.map(data, args) return }
+    if typeOf(data) == "f32s" && self.onCpu(k, data.len()) {
+      gpuMap(f, data, args, nil)
+      self.cpuMaps += 1
+      profileCount("gpu.mapsOnCpu", 1)
+      return
+    }
+    var check = false
+    if self.parity > 0 {
+      check = self.parityRuns % self.parity == 0
+      self.parityRuns += 1
+    }
+    var before = nil
+    if check { before = isa(data, Buffer) ? data.read(nil) : data.slice(0, data.len()) }
+    if isa(data, Buffer) {
+      k.map(data, args)
+      if check { self.parityCheck(f, k, before, data.read(nil), args) }
+      return
+    }
     if typeOf(data) != "f32s" { throw "gpu map(): data is a storage Buffer or an f32s, got {typeOf(data)}" }
     var buf = self.storage(data)
     k.map(buf, args)
     buf.read(data)
     buf.free()
+    if check { self.parityCheck(f, k, before, data, args) }
+  }
+  // whether map() runs f over an f32s of n numbers on the CPU (gpuMap: in gangs, on the cores) rather than sending
+  // it to the GPU and back: gpu.open({place: "cpu"}) always; {place: "auto"} (the default, but with parity: n) where f
+  // is exact (wgsl(f).exact: the same bits on both) and n is below placeBelow (65536 by default), where the trip
+  // costs more than the work, and no frame is being recorded (g.record); {place: "gpu"} never. A Buffer's map stays
+  // on the GPU. Not timing but f, n and the options decide, so a replay places it the same.
+  fn onCpu(k: Kernel, n: num): bool {
+    return self.place == "cpu" || self.place == "auto" && !self.recording && k.info.exact == "exact" && n < self.placeBelow
+  }
+  // gpu.open({parity: n})'s check of a map(): f run on the CPU (exact f32, as gpuDispatch runs it) over before, each
+  // element's bits beside after's (the GPU's); parityLog[f's name] adds it up, and fut --profile gets a record of it
+  fn parityCheck(f, k: Kernel, before: f32s, after: f32s, args: list) {
+    var each = k.each
+    var n = floor(before.len() / each)
+    var differ = 0
+    var worst = 0
+    var far = 0  // the largest difference
+    for i in 0..n {
+      var x = each == 1 ? before[i] : each == 2 ? vec2f(before[2 * i], before[2 * i + 1]) : vec4f(before[4 * i], before[4 * i + 1], before[4 * i + 2], before[4 * i + 3])
+      var y = callWith(f, x, args)
+      for c in 0..each {
+        var want = each == 1 ? y : y[c]
+        var got = after[i * each + c]
+        var u = ulpsApart(want, got)
+        if u > 0 { differ += 1 }
+        if u > worst { worst = u }
+        var d = want > got ? want - got : got - want
+        if u > 0 && d == d && d > far { far = d }
+      }
+    }
+    var name = k.info.name
+    if !self.parityLog.has(name) { self.parityLog[name] = {file: k.info.file, line: k.info.line, checks: 0, elements: 0, differ: 0, maxUlps: 0, maxDiff: 0} }
+    var log = self.parityLog[name]
+    log.checks += 1
+    log.elements += n * each
+    log.differ += differ
+    if worst > log.maxUlps { log.maxUlps = worst }
+    if far > log.maxDiff { log.maxDiff = far }
+    profileRecord({type: "parity", file: k.info.file, name: name, line: k.info.line, elements: n * each, differ: differ, maxUlps: worst, maxDiff: far})
   }
   // the pipeline for a gpu fn, made once: "map" (see map) or "paint" (see Frame.paint)
   fn kernel(f, how: str) {
@@ -889,6 +996,28 @@ pub class Gpu {
     check(fg_pixels(self.h, out), "gpu pixels")
     return out
   }
+}
+
+// f(x, ...args) on the CPU
+fn callWith(f, x, a: list) {
+  var n = a.len()
+  if n == 0 { return f(x) }
+  if n == 1 { return f(x, a[0]) }
+  if n == 2 { return f(x, a[0], a[1]) }
+  if n == 3 { return f(x, a[0], a[1], a[2]) }
+  if n == 4 { return f(x, a[0], a[1], a[2], a[3]) }
+  if n == 5 { return f(x, a[0], a[1], a[2], a[3], a[4]) }
+  return f(x, a[0], a[1], a[2], a[3], a[4], a[5])
+}
+gpu fn bitsOf(x: num): u32 { return f32Bits(x) }
+// how many f32s apart a and b are (0: the same bits, or -0 and 0, or both NaN)
+fn ulpsApart(a, b) {
+  if a != a || b != b { return a != a && b != b ? 0 : 4294967296 }
+  var x = bitsOf(a)
+  var y = bitsOf(b)
+  var ox = x >= 2147483648 ? 4294967296 - x : x + 2147483648
+  var oy = y >= 2147483648 ? 4294967296 - y : y + 2147483648
+  return ox > oy ? ox - oy : oy - ox
 }
 
 // A gpu fn's pipeline: f's WGSL (wgsl(f)) inside a compute shader (map) or a fragment shader over the whole frame
@@ -944,7 +1073,7 @@ class Kernel {
   if (id.x < arrayLength(&data)) \{ data[id.x] = {info.entry}(data[id.x]{call}); }
 }
 "
-      self.p = g.compute({shader: wgsl, bind: []})
+      self.p = g.compute({shader: wgsl, bind: [], label: info.name})
     } else {
       wgsl += "struct Out \{ @builtin(position) pos: vec4f, @location(0) uv: vec2f }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> Out \{
@@ -956,7 +1085,7 @@ class Kernel {
 }
 @fragment fn fs(o: Out) -> @location(0) vec4f \{ return {info.entry}(o.uv{call}); }
 "
-      self.p = g.render({shader: wgsl, bind: self.u == nil ? [] : [self.u]})
+      self.p = g.render({shader: wgsl, bind: self.u == nil ? [] : [self.u], label: info.name})
     }
   }
   fn setArgs(args: list, first: num) {
@@ -972,6 +1101,7 @@ class Kernel {
     var key = "{buf.h}"
     if !self.binds.has(key) { self.binds[key] = bindings(self.g, self.p.h, self.u == nil ? [buf] : [buf, self.u]) }
     self.p.bind = self.binds[key]
+    self.p.bound = [buf]
     self.g.run(self.p, buf.bytes / 4 / self.each)
   }
 }
@@ -1052,6 +1182,7 @@ pub class Runner {
   fn write(b: Buffer, at: num, data: u32s) {
     fg_writeAt(self.g.h, b.h, 4 * at, data, data.bytes())
     checked("gpu write")
+    b.keepAt(4 * at, data)
   }
   fn free(b: Buffer) { b.free() }
   fn local(b) { return nil }
@@ -1157,15 +1288,360 @@ fn bindings(g, pipeline: num, list) {
   return check(fg_bind(g.h, pipeline, h[0], h[1], h[2], h[3], h[4]), "gpu bind group")
 }
 
+// g.record(true)'s log: what each frame did on the GPU, which replay() does again on the CPU. A frame's log is the
+// passes and dispatches before its g.frame(), the frame and its draws; the CPU's writes go in as they happen. A buffer or
+// texture's contents go in where it is first used: its CPU copy, or (one the GPU changed since: dirty) read back from the
+// GPU then. What a WGSL pipeline does can't run on the CPU: a WGSL dispatch's buffers are read back after it, and a pass
+// a WGSL pipeline drew into, its textures after it (each a wait for the GPU, while recording).
+class Recorder {
+  var g
+  var ops
+  var seen    // a resource's key -> true: what it holds is in ops (or a pass of ops makes it)
+  var framed = false  // ops holds a frame
+  var cut = -1  // where the next frame's work starts, if a pass or dispatch came after the frame's draws
+  var pass      // the pass being recorded
+  fn init(g) {
+    self.g = g
+    self.ops = []
+    self.seen = {}
+  }
+  fn key(r): str { return isa(r, Texture) ? "t{r.h}" : "b{r.h}" }
+  // a pass or dispatch: after the frame's draws, the next frame's work begins (unless another draw into the frame follows)
+  fn between() {
+    if self.framed && self.cut < 0 {
+      self.cut = self.ops.len()
+      self.seen = {}  // (its resources noted afresh where it first uses them)
+    }
+  }
+  // r (a Buffer or Texture) as ops have it: its key, what it holds noted where it is first used
+  fn use(r): str {
+    var k = self.key(r)
+    if !self.seen.has(k) {
+      if r.cpu == nil || r.dirty { self.readBack(r) } else { self.ops.push({op: "data", key: k, value: r.cpu}) }
+      self.seen[k] = true
+    }
+    return k
+  }
+  // what r holds on the GPU now
+  fn fromGpu(r) {
+    if isa(r, Texture) {
+      if r.format == "depth32float" { throw "gpu replay: a depth texture the GPU drew isn't read back: draw it in the replay (a pass of the frame recorded)" }
+      return r.image()
+    }
+    return r.read(r.cpu != nil ? r.cpu.slice(0, r.cpu.len()) : u8s(r.bytes))
+  }
+  fn readBack(r) {
+    var v = self.fromGpu(r)
+    if self.g.recording { r.cpu = v r.dirty = false }
+    self.ops.push({op: "data", key: self.key(r), value: v, gpu: true})
+    self.seen[self.key(r)] = true
+  }
+  // a CPU write: what r holds from here on (r.cpu, after it)
+  fn wrote(r) { var k = self.key(r) if self.seen.has(k) { self.ops.push({op: "data", key: k, value: r.cpu}) } }
+  fn group(gr): map {  // a group's resources: keys to look up as the replay has them then (or values)
+    if isa(gr, Scene) { return {fixed: gr.cpu()} }
+    var out = {}
+    for n in gr.res {
+      var r = gr.res[n]
+      if typeOf(r) == "list" {
+        var ks = []
+        for x in r { ks.push(self.use(x)) }
+        out[n] = {keys: ks}
+      } else if isa(r, Sampler) { out[n] = {value: r.desc} } else { out[n] = {key: self.use(r)} }
+    }
+    return out
+  }
+  fn groups(p: Pipeline): list {
+    var gs = []
+    if p.groups != nil { for gr in p.groups { gs.push(self.group(gr)) } }
+    return gs
+  }
+  fn frame(rgb: num) {
+    self.endPass()
+    if self.framed {  // the last frame's log ends: this one's holds what came after its draws
+      self.ops = self.cut >= 0 ? self.ops.slice(self.cut, self.ops.len()) : []
+      if self.cut < 0 { self.seen = {} }
+    }
+    self.cut = -1
+    self.ops.push({op: "frame", clear: rgb, width: self.g.width, height: self.g.height})
+    self.framed = true
+  }
+  fn beginPass(ts: list, depth, rgb: num, formats: str) {
+    self.endPass()
+    self.between()
+    var keys = []
+    for t in ts {
+      if rgb == -1 { keys.push(self.use(t)) } else {
+        keys.push(self.key(t))
+        self.seen[self.key(t)] = true
+      }
+    }
+    var dk = nil
+    if depth != nil {
+      dk = rgb == -1 ? self.use(depth) : self.key(depth)
+      self.seen[dk] = true
+    }
+    var fs = formats.split(" ")
+    self.pass = {op: "pass", targets: keys, textures: ts, depth: dk, clear: rgb, width: ts[0].width, height: ts[0].height, formats: fs.slice(0, fs.len() - 1), gpu: false}
+    self.ops.push(self.pass)
+  }
+  fn endPass() {
+    var p = self.pass
+    if p == nil { return }
+    self.pass = nil
+    if p.gpu { for t in p.textures { self.readBack(t) } }  // (a WGSL pipeline drew there: the GPU's)
+  }
+  fn draw(f: Frame, p: Pipeline, buf, count: num, indirect) {
+    if f.formats == "" { self.cut = -1 }  // (a draw into the frame: what came before is the frame's)
+    if p.cpu == nil {
+      if f.formats == "" { self.ops.push({op: "error", error: "a WGSL pipeline isn't replayed into the frame (into a pass's textures it is: read back from the GPU)"}) }
+      else if self.pass != nil { self.pass.gpu = true }
+      return
+    }
+    var o = {op: "draw", p: p.cpu, groups: self.groups(p), count: count}
+    if buf != nil { o.vertices = self.use(buf) }
+    if indirect != nil { o.indirect = {key: self.use(indirect[0]), at: indirect[1]} }
+    if p.immSize > 0 { o.immediates = p.immediates }
+    self.ops.push(o)
+  }
+  fn paint(f: Frame, fun, args: list) {
+    if f.formats == "" { self.cut = -1 }
+    self.ops.push({op: "paint", f: fun, args: args.slice(0, args.len())})
+  }
+  fn dispatch(p: Pipeline, w: list) {
+    self.between()
+    if p.cpu == nil { return }  // (a WGSL one's buffers: read back after it, dispatched())
+    var o = {op: "dispatch", f: p.cpu.entry, consts: p.cpu.consts, groups: self.groups(p), workgroups: w}
+    if p.immSize > 0 { o.immediates = p.immediates }
+    self.ops.push(o)
+  }
+  fn dispatched(p: Pipeline) {
+    if p.cpu != nil || p.bound == nil { return }
+    for b in p.bound { if isa(b, Buffer) && !isa(b, Uniform) { self.readBack(b) } }
+  }
+  fn copy(src: Buffer, from: num, dst: Buffer, to: num, bytes: num) {
+    self.between()
+    self.ops.push({op: "copy", from: self.use(src), at: from, to: self.use(dst), into: to, bytes: bytes})
+  }
+
+  fn replay(profile: bool): map { return Replay(profile).run(self.ops) }
+}
+// a replay of a Recorder's ops on the CPU: what each resource holds as it goes (state, by key), the pictures drawn into
+class Replay {
+  var profile = false
+  var state
+  var frame  // the frame's picture
+  var pic    // what draws go into: the frame's picture, or the pass's
+  var pass
+  var passes
+  var reports
+  var cost
+  var shaded
+  fn init(profile: bool) {
+    self.profile = profile
+    self.state = {}
+    self.passes = []
+    self.reports = []
+  }
+  fn look(k: str) {
+    if !self.state.has(k) { throw "gpu replay(): {k} has no contents (made before g.record(true)?)" }
+    return self.state[k]
+  }
+  fn groupsOf(gs: list): list {
+    var out = []
+    for gr in gs {
+      if gr.fixed != nil { out.push(gr.fixed) continue }
+      var m = {}
+      for n in gr {
+        var r = gr[n]
+        if r.keys != nil {
+          var l = []
+          for k in r.keys { l.push(self.look(k)) }
+          m[n] = l
+        } else if r.key != nil { m[n] = self.look(r.key) } else { m[n] = r.value }
+      }
+      out.push(m)
+    }
+    return out
+  }
+  fn endPass() {
+    var p = self.pass
+    if p == nil { return }
+    if !p.gpu {
+      for i in 0..p.targets.len() { self.state[p.targets[i]] = self.pic.colors[i] }
+      if p.depth != nil { self.state[p.depth] = image({width: p.width, height: p.height, format: "depth32float", data: self.pic.depth}) }
+      self.passes.push(self.pic)
+    }
+    self.pass = nil
+    self.pic = self.frame
+  }
+  fn run(ops: list): map {
+    for i in 0..ops.len() { self.step(i, ops[i]) }
+    self.endPass()
+    var out = self.frame != nil ? self.frame : self.passes.len() > 0 ? self.passes[self.passes.len() - 1] : nil
+    if out == nil { throw "gpu replay(): nothing drawn since g.record(true)" }
+    out.passes = self.passes
+    if self.profile {
+      out.profile = self.reports
+      if self.cost != nil {
+        out.cost = self.cost
+        out.shaded = self.shaded
+      }
+      for r in self.reports {
+        for stage in ["compute", "vertex", "fragment"] {
+          var x = r[stage]
+          if x != nil { profileRecord({type: "gpuReplay", op: r.op, kind: r.kind, stage: stage, name: x.name, file: x.file, line: x.line, invocations: x.invocations, nodes: x.nodes, laneFill: x.laneFill, gathers: x.gathers, lines: x.lines, loops: x.loops}) }
+        }
+      }
+    }
+    return out
+  }
+  fn step(i: num, op: map) {
+    var kind = op.op
+    if kind == "data" {
+      self.state[op.key] = copied(op.value)
+      return
+    }
+    if kind == "error" { throw "gpu replay(): {op.error}" }
+    if kind == "frame" {
+      self.endPass()
+      self.frame = gpuDraw({width: op.width, height: op.height, clear: op.clear})
+      self.pic = self.frame
+      if self.profile {
+        self.cost = f32s(op.width * op.height)
+        self.shaded = u32s(op.width * op.height)
+      }
+      return
+    }
+    if kind == "pass" {
+      self.endPass()
+      self.pass = op
+      if op.gpu {
+        self.pic = nil
+        return
+      }
+      if op.clear == -1 {
+        var cs = []
+        for k in op.targets { cs.push(self.look(k)) }
+        var depth = op.depth != nil ? f32s(self.look(op.depth).levels[0]) : f32s(op.width * op.height)
+        if op.depth == nil { depth.fill(1) }
+        self.pic = {width: op.width, height: op.height, colors: cs, depth: depth}
+      } else {
+        self.pic = gpuDraw({width: op.width, height: op.height, targets: op.formats, clear: op.clear})
+      }
+      return
+    }
+    if kind == "copy" {
+      var a = self.look(op.from)
+      var b = self.look(op.to)
+      for j in 0..op.bytes { setByteAt(b, op.into + j, byteAt(a, op.at + j)) }
+      return
+    }
+    if kind == "dispatch" {
+      var r = gpuDispatch(op.f, {workgroups: op.workgroups, groups: self.groupsOf(op.groups), consts: op.consts, immediates: op.immediates, profile: self.profile})
+      if self.profile { self.reports.push({op: i, kind: "dispatch", compute: r}) }
+      return
+    }
+    if self.pass != nil && self.pass.gpu { return }  // (the GPU's textures, read back after it)
+    if self.pic == nil { throw "gpu replay(): a draw before its frame or pass (g.record(true) came between them?)" }
+    if kind == "paint" {
+      paintOn(self.pic, op.f, op.args)
+      return
+    }
+    var d = {}  // a draw
+    for k in op.p { d[k] = op.p[k] }
+    d.groups = self.groupsOf(op.groups)
+    d.count = op.count
+    d.into = self.pic
+    d.profile = self.profile
+    if op.vertices != nil { d.vertices = self.look(op.vertices) }
+    if op.immediates != nil { d.immediates = op.immediates }
+    if op.indirect != nil {
+      var b = self.look(op.indirect.key)
+      var at = op.indirect.at
+      d.count = wordAt(b, at)
+      d.instances = wordAt(b, at + 4)
+      d.first = wordAt(b, at + 8)
+      d.firstInstance = wordAt(b, at + 12)
+    }
+    self.pic = gpuDraw(d)
+    if self.pass == nil { self.frame = self.pic }
+    if self.profile {
+      var pr = self.pic.profile
+      self.reports.push({op: i, kind: "draw", into: self.pass == nil ? "frame" : "pass", vertex: pr.vertex, fragment: pr.fragment, fragments: pr.fragments, helpers: pr.helpers})
+      if self.pass == nil {
+        self.cost = self.cost + pr.cost
+        for j in 0..self.shaded.len() { self.shaded[j] += pr.shaded[j] }
+      }
+    }
+  }
+}
+// a copy of a recorded value (a replay sets them in place): packed numbers, an image, or a fixed one as it is
+fn copied(v) {
+  var t = typeOf(v)
+  if t == "f32s" || t == "u32s" || t == "i32s" || t == "u8s" { return v.slice(0, v.len()) }
+  if t == "map" && v.levels != nil {
+    var ls = []
+    for l in v.levels { ls.push(l.slice(0, l.len())) }
+    return {width: v.width, height: v.height, format: v.format, levels: ls}
+  }
+  return v
+}
+// paint(f, args) on the CPU: f(uv, ...args) for each pixel's center, into an rgba8unorm or bgra8unorm picture's first color
+fn paintOn(pic: map, f, args: list) {
+  var im = pic.colors[0]
+  if im.format != "rgba8unorm" && im.format != "bgra8unorm" { throw "gpu replay(): paint() into {im.format} isn't replayed (rgba8unorm and bgra8unorm are)" }
+  var px = im.levels[0]
+  var w = im.width
+  var h = im.height
+  var swap = im.format == "bgra8unorm"
+  for y in 0..h {
+    for x in 0..w {
+      var c = callWith(f, vec2f((x + 0.5) / w, (y + 0.5) / h), args)
+      var at = (y * w + x) * 4
+      for k in 0..4 {
+        var v = c[swap && k != 3 ? 2 - k : k]
+        v = v != v || v < 0 ? 0 : v > 1 ? 1 : v
+        px[at + k] = floor(v * 255 + 0.5)
+      }
+    }
+  }
+}
+// byte i of packed numbers x (little-endian, as the GPU has them), and setting it
+fn byteAt(x, i: num): num {
+  var t = typeOf(x)
+  if t == "u8s" { return x[i] }
+  var k = floor(i / 4)
+  var w = t == "f32s" ? f32Bits(x[k]) : t == "i32s" && x[k] < 0 ? x[k] + 4294967296 : x[k]
+  return floor(w / SHIFTS[i % 4]) % 256
+}
+fn setByteAt(x, i: num, v: num) {
+  var t = typeOf(x)
+  if t == "u8s" { x[i] = v return }
+  var k = floor(i / 4)
+  var w = t == "f32s" ? f32Bits(x[k]) : t == "i32s" && x[k] < 0 ? x[k] + 4294967296 : x[k]
+  var s = SHIFTS[i % 4]
+  w = w - (floor(w / s) % 256) * s + v * s
+  if t == "f32s" { x[k] = f32FromBits(w) } else if t == "i32s" { x[k] = w >= 2147483648 ? w - 4294967296 : w } else { x[k] = w }
+}
+var SHIFTS = [1, 256, 65536, 16777216]
+// the u32 at byte at of packed numbers x
+fn wordAt(x, at: num): num {
+  if typeOf(x) == "u32s" && at % 4 == 0 { return x[at / 4] }
+  return byteAt(x, at) + byteAt(x, at + 1) * 256 + byteAt(x, at + 2) * 65536 + byteAt(x, at + 3) * 16777216
+}
+
 var opened = {}
 // the GPU: on the window (open it with window(w, h) first), or {headless: true, width, height} (256 x 256 by
 // default); immediates: false to have a uniform stand in for immediates where the device has them; subgroups: false
 // to make a compute fn's subgroups of workgroup memory (as where it hasn't them); bindless: true for
-// the device's resource tables where it has them (Dawn's, experimental), for a render pipeline's table of textures.
+// the device's resource tables where it has them (Dawn's, experimental), for a render pipeline's table of textures;
+// place: "auto" (the default) runs map() over a small f32s on the CPU where its fn is exact, "cpu" always, "gpu"
+// never (Gpu.onCpu).
 // Opening it again, as a reloaded program does, gives the same one.
 pub fn open(opts): Gpu {
   var o = opts || {}
-  var key = "{o.headless == true} {o.width} {o.height} {o.immediates != false} {o.bindless == true} {o.subgroups != false}"
+  var key = "{o.headless == true} {o.width} {o.height} {o.immediates != false} {o.bindless == true} {o.subgroups != false} {o.parity || 0} {o.place || (o.parity ? "gpu" : "auto")} {o.placeBelow || 65536}"
   if !opened.has(key) { opened[key] = Gpu(o) }
   return opened[key]
 }

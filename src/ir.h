@@ -81,7 +81,8 @@ enum Op : uint8_t {
               // numbers of that type (BUFBASE), a number (an f32 NaN as the one NaN)
   SETELEM,    // element b of elements a = args[0]; sub 1: of bytes a (args[0] true or false); flags 1 as ELEM's; sub
               // 'd' 'f': of a buffer's numbers (args[0] a number); 'i' 'u': a raw 32-bit integer
-  OSRLOAD,    // OSR's entry (Func::osrBlock): what tier 1's frame held in location k (vm->osrBuf, filled by the stub)
+  OSRLOAD,    // OSR's way into a loop (Block::osrEntry): what tier 1's frame held in location k (vm->osrBuf, filled by
+              // the stub); k = -1, in the entry block: which loop it was in (the loop's Loop::ord)
   // try { } catch: the catch is entered from wherever a throw inside happens (a landing: a block of its own with no
   // predecessors, Func::landings), with nothing in registers but x0, the value thrown. So while a try is open each
   // location written (a frame slot below Func::tryLimit) is also kept in the frame (TSTORE), and read back there.
@@ -113,6 +114,14 @@ enum Op : uint8_t {
               // Passes::vectorize); args[2..]: its buffers' numbers (BUFBASE) or lists' values (LISTBASE), then the
               // numbers it reads that the loop doesn't change, then lists' bits (VLoop::nzero). Where it stopped (a
               // raw integer): the loop itself does the rest
+  // vectors (vec2f..vec4f: f32s of 2 to 4) taken apart into their numbers, where the deopt feedback saw them
+  // (gen_ir.h vecOp): no f32s is made unless one escapes
+  VECLANE,    // number k of f32s a (a C_VEC branch dominating it checked a), as a double
+  F32R,       // number a rounded to the nearest f32 (as storing it in an f32s does)
+  VECMAKE,    // an f32s of args (numbers, each an f32 already): k of them; pure, made only if something uses it
+  NEWINST,    // a new instance of class a (a C_CLASS branch dominating it checked a), its slots ABSENT; k: its header
+              // as the compile saw it (rt_newinst; Passes::scalarize takes apart one that goes nowhere)
+  VECSET,     // number k of f32s a (a C_VEC branch dominating it checked a, and C_NOTXN) = number b, rounded to an f32
   JMP,     // succ[0]
   BRANCH,  // sub: Cond; true: succ[0], false: succ[1]
   RET,     // a
@@ -151,6 +160,8 @@ enum Cond : uint8_t {
   C_ETYPE,   // a is a list (k2 K::List) or map (K::Map) that passed type k (list<T>, map<K, V>) and keeps it: its byte
              // of flags is 1 (typed alone), its etype k (types.cpp's accepts: such a one takes the type with no look)
   C_CLASS,   // a is an instance of class k (its Class's address: ObjCheck)
+  C_VEC,     // a is a live f32s of k numbers (flags 1: of k or more, flags 2: writable)
+  C_CLASS_ID,// a is an instance of class id k
 };
 struct Ins {
   Op op;
@@ -179,6 +190,7 @@ struct Block {
   bool landing = false;  // a try's catch, entered by a throw (TRYBEGIN)
   bool generic = false;  // pass 2's generic copy (gen_ir.h), or an edge into it: guards enter it anywhere
   bool unlikely = false; // the less likely way of two that meet (laid out after where they meet: lower_a64.h chain())
+  bool osrEntry = false; // OSR: a loop's way in from a tier-1 frame (reading a location there gives what the frame holds)
   std::unordered_map<int, int> defs, incomplete;    // variable -> value (incomplete: phis awaiting the seal)
 };
 inline bool isTerm(Op o) { return o == JMP || o == BRANCH || o == RET; }
@@ -232,9 +244,11 @@ struct Func {
   std::vector<u32> guard;  // arguments checked to be numbers on entry (a failed check runs the tier-1 body)
   bool calls = false;      // calls compiled code (the entry checks the stack)
   bool entryPoll = true;   // wasm: the host can hold scratch across a GPU kernel's synchronous entry
-  // OSR (on-stack replacement): the entry block (0) is a loop's way in from a tier-1 frame, whose callee-saved pairs
-  // the stub restores; reading a location there gives what that frame holds (OSRLOAD). -1: an ordinary function.
+  // OSR (on-stack replacement): the entry block (0) dispatches on which loop a tier-1 frame was in, to that loop's way
+  // in (osrEntries: Loop::ord, block), whose callee-saved pairs the stub restores; reading a location there gives what
+  // that frame holds (OSRLOAD). -1: an ordinary function.
   int osrBlock = -1, osrPairs = 0, osrFpairs = 0;
+  std::vector<std::pair<int, int>> osrEntries;
   int reSlots = 0;  // wasm: the frame slots tier 1 keeps past the argument window (REENTER writes them)
   int npar = 0;  // wasm: frame slots below this are the argument window's (OSRLOAD reads tier 1's frame above them)
   std::vector<VLoop> vloops;  // VLOOP's bodies
@@ -311,6 +325,7 @@ struct Func {
   // ---- variables (Braun et al.) ----
   // Inlined code's locations are its own: past INL_VARS, one range per inlining level.
   static constexpr int INL_VARS = 1 << 20;
+  static constexpr int OSR_WHICH = 986;  // (OSR: which loop the tier-1 frame is in, read in the entry block)
   int varOff = 0;
   int mapVar(int var) const { return var + varOff; }
   void write(int var, int v) {
@@ -323,7 +338,8 @@ struct Func {
     if (auto it = blocks[b].defs.find(var); it != blocks[b].defs.end()) return R(it->second);
     int v;
     Block& B = blocks[b];
-    if (!B.sealed) v = make({.op = PHI}, b), blocks[b].incomplete[var] = v;
+    if (B.osrEntry) v = var >= INL_VARS ? 0 : osrLoad(var, b);
+    else if (!B.sealed) v = make({.op = PHI}, b), blocks[b].incomplete[var] = v;
     else if (B.preds.empty()) v = var >= INL_VARS ? 0 : b == osrBlock ? osrLoad(var, b) : B.landing ? landingLoad(var, b) : b == 0 && var < 8 ? param(var) : 0;
     else if (B.preds.size() == 1) v = readIn(var, B.preds[0]);
     else {
@@ -339,6 +355,7 @@ struct Func {
     return make({.op = PARAM, .k = i}, 0);
   }
   int osrLoad(int var, int b) {  // a home (x19..x25, d8..d15) or a frame slot; anything else isn't live at a loop's top
+    if (var == OSR_WHICH) return make({.op = OSRLOAD, .k = -1}, b);  // (which loop the frame is in: the entry's dispatch)
     bool d = var >= 208 && var < 216;
     if (!(var >= 19 && var <= 25) && !d && var < 1000) return 0;
     return make({.op = OSRLOAD, .ty = d ? NUM : ANY, .k = var}, b);

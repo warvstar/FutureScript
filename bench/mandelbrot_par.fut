@@ -1,4 +1,4 @@
-// mandelbrot.fut's kernel over THREADS isolates (run.py sets it): each takes every THREADS-th row, like the C
+// mandelbrot.fut's kernel over THREADS isolates (run.fut sets it): each takes every THREADS-th row, like the C
 // version's threads, and join() brings back its sum.
 fn pixel(cx, cy) {
   var x = 0.0

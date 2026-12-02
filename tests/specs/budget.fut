@@ -82,3 +82,12 @@ test "arguments" {
   expect throws { budget(10, 3) } == "budget() expects a function to run, got number"
   expect throws { budget(10, fn(x) { }) } == "budget()'s function must take no parameters"
 }
+
+test "expect steps: the steps a block took, exactly" {
+  expect steps { spin(10) } == 11            // the call, and ten back-edges
+  expect steps { } == 0
+  expect steps { budget(100, fn() { spin(5) }) } == 7   // the budget's function: its call, spin's, five back-edges
+  var n = 0
+  expect steps { n = spin(3) } <= 4
+  expect n == 3
+}

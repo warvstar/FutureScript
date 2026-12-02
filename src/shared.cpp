@@ -57,6 +57,7 @@ void parallelCheck(const char* what) {
 }
 
 V n_get(V i) {  // shared@get(cell): its value
+  testBail();  // (a warm test: in a process of its own)
   parallelCheck("read");
   Cell& c = cell(i);
   if (!txnAtomic()) {
@@ -73,6 +74,7 @@ V n_get(V i) {  // shared@get(cell): its value
   return l.hold(v), v;
 }
 V n_set(V i, V v) {  // shared@set(cell, value): inside atomic { }, a frozen copy of value, committed with the block
+  testBail();  // (a warm test: in a process of its own)
   parallelCheck("assign");
   Cell& c = cell(i);
   if (!txnAtomic())
@@ -87,6 +89,7 @@ V n_set(V i, V v) {  // shared@set(cell, value): inside atomic { }, a frozen cop
   return f;
 }
 V n_init(V i, V v) {  // shared@init(cell, value): its declaration. Only the first one sets it: a reload keeps it
+  testBail();  // (a warm test: in a process of its own)
   Cell& c = cell(i);
   V f = freezeValue(v);
   FrozenLock l;

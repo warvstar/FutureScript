@@ -1,0 +1,5 @@
+import "std/ui"
+view V {
+  button .some-name.col-md-1 id: "v" on click { n += 1 }
+  text 1+n
+}

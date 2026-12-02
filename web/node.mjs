@@ -2,9 +2,9 @@
 // build) gives it too, on a worker of its own (web/thread.mjs): the same files, output and child processes. cfg is
 // plain data (it crosses to workers): {verbose, seed, threads, interp, std}.
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker, threadId } from "node:worker_threads";
 
@@ -26,19 +26,21 @@ export function nodeOptions(cfg) {
     read(p) { try { return readFileSync(p); } catch { return null; } },
     list(p) { try { return readdirSync(p); } catch { return null; } },
     args: cfg.args,
-    save(p, text) { try { return text == null ? rmSync(p) : (mkdirSync(dirname(p), { recursive: true }), writeFileSync(p, text)), true; } catch { return false; } },
+    save(p, text) { try { return text == null ? (statSync(p).isDirectory() ? rmdirSync(p) : rmSync(p)) : (mkdirSync(dirname(p), { recursive: true }), writeFileSync(p, text)), true; } catch { return false; } },  // (null: remove it, an empty directory too)
     write: writeAll,
     getenv: (n) => process.env[n],
     importModule: (p, stamp) => import(pathToFileURL(p).href + "?v=" + (stamp ?? 0)),  // a new URL loads it again
     stamp(p) { try { return statSync(p).mtimeMs; } catch { return 0; } },
-    run(args, file, source, timeout) {  // run(): run.mjs again, in a child process
+    run: Object.assign((args, file, source, timeout, x) => {  // run(): run.mjs again, in a child process
       let tmp = null;
       if (source != null) writeFileSync((tmp = join(tmpdir(), `fut-run-${process.pid}-${threadId}-${runs++}.fut`)), source), (file = tmp);
-      const r = spawnSync(process.execPath, [runMjs, ...args, file], { timeout: timeout * 1000, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" });
+      const r = spawnSync(process.execPath, [runMjs, ...args, file, ...(x?.programArgs ?? [])], { timeout: timeout * 1000, encoding: "utf8",
+        stdio: [x?.input != null ? "pipe" : "ignore", "pipe", "pipe"], input: x?.input, cwd: x?.cwd,
+        env: { ...process.env, ...(process.env.FUT_WASM && { FUT_WASM: resolve(process.env.FUT_WASM) }), ...x?.env } });  // (another cwd: its path absolute)
       if (tmp) unlinkSync(tmp);
       const timedOut = r.error?.code == "ETIMEDOUT";
       return { code: r.status ?? 128 + (r.signal == "SIGKILL" ? 9 : r.signal == "SIGTERM" ? 15 : 6), out: r.stdout ?? "", err: r.stderr ?? "", timedOut };
-    },
+    }, { extras: true }),
     threads: {  // fut-mt.wasm asks for a thread: a worker, which instantiates it over the same memory
       start(thread) { new Worker(new URL("./thread.mjs", import.meta.url), { workerData: { cfg, thread } }).unref(); },
     },

@@ -36,7 +36,7 @@
 (import_declaration ["pub" "import" "as"] @keyword)
 (test_declaration "test" @keyword)
 (expect_statement ["expect" "like"] @keyword)
-(expect_capture ["throws" "prints" "allocs"] @keyword)
+(expect_capture ["throws" "prints" "allocs" "steps"] @keyword)
 (expect_growth ["grows" "allocs"] @keyword)
 (contract_clause ["requires" "ensures"] @keyword)
 (invariant_clause "invariant" @keyword)

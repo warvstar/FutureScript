@@ -1,0 +1,7 @@
+import "lib.fut"
+fn reload() { print("hook") }
+fn spin() { var last = 0
+  while true { var r = f(1)
+    if r != last { print(r) last = r }
+    sleep(0.01) } }
+fn main() { spin() }

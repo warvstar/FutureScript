@@ -25,6 +25,12 @@ using ir::Ins;
 constexpr u32 ldrdi(u32 t, u32 n, u32 off) { return 0xfd400000 | (off / 8) << 10 | n << 5 | t; }  // ldr d, [n, #off]
 constexpr u32 strdi(u32 t, u32 n, u32 off) { return 0xfd000000 | (off / 8) << 10 | n << 5 | t; }
 constexpr u32 fsqrt(u32 d, u32 n) { return 0x1e61c000 | n << 5 | d; }
+constexpr u32 ldrsi(u32 t, u32 n, u32 off) { return 0xbd400000 | (off / 4) << 10 | n << 5 | t; }  // ldr s, [n, #off]
+constexpr u32 strsi(u32 t, u32 n, u32 off) { return 0xbd000000 | (off / 4) << 10 | n << 5 | t; }  // str s, [n, #off]
+constexpr u32 ldrhi(u32 t, u32 n, u32 off) { return 0x79400000 | (off / 2) << 10 | n << 5 | t; }  // ldrh w, [n, #off]
+constexpr u32 fcvtds(u32 d, u32 n) { return 0x1e22c000 | n << 5 | d; }  // d = (double) s
+constexpr u32 fcvtsd(u32 d, u32 n) { return 0x1e624000 | n << 5 | d; }  // s = (float) d, to nearest
+static_assert(offsetof(Buf, gone) == offsetof(Buf, et) + 1 && offsetof(Buf, et) % 2 == 0);
 constexpr u32 CC[] = {EQ, NE, MI, LS, GT, GE};  // O_EQ..O_GE after fcmp (false when unordered), as gen_a64.h
 inline int fimm8(double v) {
   uint64_t b = std::bit_cast<uint64_t>(v), e = b >> 52 & 0x7ff;
@@ -442,6 +448,35 @@ struct Lower : Alloc {
         call(i.sub), restoreLive(live);
         return putX(v, 0);
       }
+      case ir::VECLANE: {  // (a's check, C_VEC, dominates)
+        if (dead) return;
+        u32 a = getX(i.a, 9), d = dstD(v);
+        E(andaddr(9, a)), E(ldr(9, 9, offsetof(Buf, p))), E(ldrsi(d, 9, 4 * (u32)i.k)), E(fcvtds(d, d)), putD(v, d);
+        return;
+      }
+      case ir::NEWINST: {  // rt_newinst, the helper saving what's live (unused: none made)
+        if (dead) return;
+        auto live = saveLive();
+        args({i.a}), call(H_NEWINST), restoreLive(live);
+        return putX(v, 0);
+      }
+      case ir::VECSET: {  // (a's checks, C_VEC and C_NOTXN, dominate)
+        u32 a = getX(i.a, 9), d = getD(i.b, 16);
+        E(andaddr(9, a)), E(ldr(9, 9, offsetof(Buf, p))), E(fcvtsd(17, d)), E(strsi(17, 9, 4 * (u32)i.k));
+        return;
+      }
+      case ir::F32R: {
+        if (dead) return;
+        u32 a = getD(i.a, 16), d = dstD(v);
+        E(fcvtsd(d, a)), E(fcvtds(d, d)), putD(v, d);
+        return;
+      }
+      case ir::VECMAKE: {  // vec2f..vec4f of the numbers (n_vec2..: they're f32s already), the helper saving what's live
+        if (dead) return;
+        auto live = saveLive();
+        args(i.args), call(H_BUFVEC2 + (int)i.k - 2), restoreLive(live);
+        return putX(v, 0);
+      }
       case ir::NUMOF: {
         if (dead) return;
         u32 d = dstD(v), a = getD(i.a, d);
@@ -563,9 +598,9 @@ struct Lower : Alloc {
         putX(v, d);
         return;
       }
-      case ir::OSRLOAD: {  // (in the entry, after the prologue: the stub before it filled vm->osrBuf)
+      case ir::OSRLOAD: {  // (in a way in, after the prologue: the stub before it filled vm->osrBuf)
         if (dead) return;
-        u32 j = 8 * u32(std::find(osrVals.begin(), osrVals.end(), v) - osrVals.begin());
+        u32 j = i.k < 0 ? 0 : osrAt.at(v);  // (-1: which loop, first)
         E(addi(9, 28, (OSROFF + 8) & 0xfff)), E(addhi(9, 9, (OSROFF + 8) >> 12));
         if (loc[v].k == Loc::D) E(ldrdi(loc[v].n, 9, j));
         else { u32 d = dstX(v); E(ldr(d, 9, j)), putX(v, d); }
@@ -1097,6 +1132,22 @@ struct Lower : Alloc {
         E(i.flags & 1 ? ldrh(10, 9) : ldrb(10, 9)), E(cmpwi(10, (u32)i.k)), cc = EQ;
         break;
       }
+      case ir::C_CLASS_ID: {  // an object, a class, of id k
+        u32 a = getX(i.a, 12);
+        E(mvn(9, a)), E(tstptr(9)), branchTo(bcond(NE), fl), E(andaddr(9, a));
+        E(ldrb(10, 9)), E(cmpwi(10, (u32)K::Class)), branchTo(bcond(NE), fl);
+        E(ldrw(10, 9, offsetof(Class, id))), imm(11, (uint64_t)i.k), E(cmpw(10, 11)), cc = EQ;
+        break;
+      }
+      case ir::C_VEC: {  // an object, a buffer, of f32s (et 'f'), not gone, of k
+        u32 a = getX(i.a, 12);
+        E(mvn(9, a)), E(tstptr(9)), branchTo(bcond(NE), fl), E(andaddr(9, a));
+        E(ldrb(10, 9)), E(cmpwi(10, (u32)K::Buf)), branchTo(bcond(NE), fl);
+        E(ldrhi(10, 9, offsetof(Buf, et))), E(cmpwi(10, 'f')), branchTo(bcond(NE), fl);
+        if (i.flags & 2) E(ldrh(10, 9)), E(movz(11, FROZEN << 8, 0)), E(andr(10, 10, 11)), E(cmpi(10, 0)), branchTo(bcond(NE), fl);
+        E(ldr(10, 9, offsetof(Buf, n))), E(cmpi(10, (u32)i.k)), cc = i.flags & 1 ? HS : EQ;
+        break;
+      }
       case ir::C_INBOUNDS: {
         if (i.flags & 1) { u32 x = getX(i.a, 9), n = getX(i.b, 10); E(cmp(x, n)), cc = LO; break; }  // (unsigned: no negatives)
         u32 x = getD(i.a, 16), n = getD(i.b, 17);
@@ -1149,24 +1200,35 @@ struct Lower : Alloc {
     for (int i = 0; i < fpairs; i++) E(ldpd(8 + 2 * i, 9 + 2 * i, 29, -16 * (pairs + i + 1)));
     E(addi(SP, 29, 0)), E(ldp_post(29, 30)), E(RET);
   }
-  // OSR's stub, ahead of the prologue, run in place of the rest of a tier-1 frame's loop safepoint (gen_a64.h
-  // loopBack): what the entry reads (OSRLOAD) from tier 1's homes and frame slots to vm->osrBuf, then tier 1's
-  // caller's registers back, and its frame gone. The prologue then makes this code's frame in its place.
-  std::vector<int> osrVals;
+  // OSR's stubs, ahead of the prologue, each run in place of the rest of a tier-1 frame's loop safepoint (gen_a64.h
+  // loopBack), one for each loop it has a way into (Func::osrEntries): which loop, and what that way in reads
+  // (OSRLOAD) from tier 1's homes and frame slots, to vm->osrBuf; then tier 1's caller's registers back, and its frame
+  // gone. The prologue then makes this code's frame in its place, and the entry block dispatches on which loop.
+  std::map<int, u32> osrAt;  // an OSRLOAD -> where in vm->osrBuf its value is
   void osrStub() {
-    for (int v : f.blocks[0].code) if (f.ins[v].op == ir::OSRLOAD && f.fwd[v] < 0) osrVals.push_back(v);
-    if (osrVals.size() > OSRMAX) no("OSR: too many values live at the loop's top");
-    E(addi(16, 28, OSROFF & 0xfff)), E(addhi(16, 16, OSROFF >> 12)), E(str(31, 16, 0));  // vm->osr = 0: taken
-    for (size_t j = 0; j < osrVals.size(); j++) {
-      int var = (int)f.ins[osrVals[j]].k;
-      u32 at = u32(8 + 8 * j);
-      if (var >= 1000) E(ldr(17, SP, 8 * u32(var - 1000))), E(str(17, 16, at));
-      else if (var >= 200) E(strdi(u32(var - 200), 16, at));
-      else E(str((u32)var, 16, at));
+    std::vector<int> toPrologue;
+    for (size_t e = 0; e < f.osrEntries.size(); e++) {
+      auto [loop, b] = f.osrEntries[e];
+      std::vector<int> vals;
+      for (int v : f.blocks[b].code) if (f.ins[v].op == ir::OSRLOAD && f.fwd[v] < 0 && f.ins[v].k >= 0) vals.push_back(v);
+      if (vals.size() + 1 > OSRMAX) no("OSR: too many values live at the loop's top");
+      k.osrAt.push_back({loop, (int)k.c.size()});
+      E(addi(16, 28, OSROFF & 0xfff)), E(addhi(16, 16, OSROFF >> 12)), E(str(31, 16, 0));  // vm->osr = 0: taken
+      E(movz(17, (u32)loop, 0)), E(str(17, 16, 8));                                        // vm->osrBuf[0]: which loop
+      for (size_t j = 0; j < vals.size(); j++) {
+        int var = (int)f.ins[vals[j]].k;
+        u32 at = u32(16 + 8 * j);
+        osrAt[vals[j]] = at - 8;
+        if (var >= 1000) E(ldr(17, SP, 8 * u32(var - 1000))), E(str(17, 16, at));
+        else if (var >= 200) E(strdi(u32(var - 200), 16, at));
+        else E(str((u32)var, 16, at));
+      }
+      for (int i = 0; i < f.osrPairs; i++) E(ldp_off(19 + 2 * i, 20 + 2 * i, 29, -16 * (i + 1)));
+      for (int i = 0; i < f.osrFpairs; i++) E(ldpd(8 + 2 * i, 9 + 2 * i, 29, -16 * (f.osrPairs + i + 1)));
+      E(addi(SP, 29, 0)), E(ldp_post(29, 30));
+      if (e + 1 < f.osrEntries.size()) toPrologue.push_back(E(B));
     }
-    for (int i = 0; i < f.osrPairs; i++) E(ldp_off(19 + 2 * i, 20 + 2 * i, 29, -16 * (i + 1)));
-    for (int i = 0; i < f.osrFpairs; i++) E(ldpd(8 + 2 * i, 9 + 2 * i, 29, -16 * (f.osrPairs + i + 1)));
-    E(addi(SP, 29, 0)), E(ldp_post(29, 30));
+    for (int j : toPrologue) patchHere(j);
   }
   void prologue() {
     here = 0;  // (the parameters' copies: copied())

@@ -1,8 +1,9 @@
-// The public interface of package gpu 0.8.0 (gpu.fut), written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of package gpu 0.12.2 (gpu.fut), written by `fut api`. `fut test` fails while it is out of date.
 
 pub class Buffer {
   var bytes = 0
   var cpu
+  var dirty = false
   var g
   var h = 0
   // bytes of it from `from` into dst at `to` (each a multiple of 4), on the GPU
@@ -10,8 +11,11 @@ pub class Buffer {
   fn free()
   fn init(g, data, usage: num)
   fn keep(data)
+  // what it holds after the CPU wrote data at byte at: while g records, the CPU's copy; else it is out of date
+  fn keepAt(at: num, data)
   // its contents, back from the GPU: into a new f32s, or into `into` (a buffer no bigger than this one)
   fn read(into)
+  fn site()
   // replace its contents, from the start (no more than it holds)
   fn write(data: f32s | u32s | i32s | u8s)
 }
@@ -38,6 +42,7 @@ pub class Gpu {
   var blankTex
   var builder
   var clear = 0
+  var cpuMaps = 0
   var draws
   var f16 = false
   var frames = 0
@@ -47,6 +52,12 @@ pub class Gpu {
   var immMax = 0
   var kernels
   var layouts
+  var parity = 0
+  var parityLog
+  var parityRuns = 0
+  var place = "auto"
+  var placeBelow = 65536
+  var rec
   var recording = false
   var sampledMax = 16
   var shaders
@@ -57,7 +68,8 @@ pub class Gpu {
   fn blank(): Texture
   // {shader: wgsl, entry: "main", bind: [buffers, in binding order], size: its @workgroup_size (64)}; or entry: a
   // gpu compute fn, whose WGSL comes along (after shader's, if given) and whose workgroup is its own, and groups: a
-  // g.group for each group it takes, in order, and consts: its const parameters' values ({name: value}, wgslFor's)
+  // g.group for each group it takes, in order, and consts: its const parameters' values ({name: value}, wgslFor's);
+  // label: its name in fut --profile's pass times (a gpu fn's own name otherwise, else nothing)
   fn compute(o: map): Pipeline
   // run a compute pipeline's workgroups: [x, y, z] (each up to 65535)
   fn dispatch(p: Pipeline, workgroups: list)
@@ -74,6 +86,15 @@ pub class Gpu {
   // element is that many numbers of data); f's other parameters get args, the same for every element. data is a
   // storage Buffer, which stays on the GPU, or an f32s, which goes there and back.
   fn map(f, data, args: list)
+  // whether map() runs f over an f32s of n numbers on the CPU (gpuMap: in gangs, on the cores) rather than sending
+  // it to the GPU and back: gpu.open({place: "cpu"}) always; {place: "auto"} (the default, but with parity: n) where f
+  // is exact (wgsl(f).exact: the same bits on both) and n is below placeBelow (65536 by default), where the trip
+  // costs more than the work, and no frame is being recorded (g.record); {place: "gpu"} never. A Buffer's map stays
+  // on the GPU. Not timing but f, n and the options decide, so a replay places it the same.
+  fn onCpu(k: Kernel, n: num): bool
+  // gpu.open({parity: n})'s check of a map(): f run on the CPU (exact f32, as gpuDispatch runs it) over before, each
+  // element's bits beside after's (the GPU's); parityLog[f's name] adds it up, and fut --profile gets a record of it
+  fn parityCheck(f, k: Kernel, before: f32s, after: f32s, args: list)
   // begin a pass that draws into textures instead of the frame, until the next g.frame() or g.pass(): {target: a
   // texture, or targets: [textures] for a fragment fn returning a struct of colors (a target each, in order), depth: a
   // depth32float texture (nil: a depth buffer of its own), clear: 0xRRGGBB (0 if nil), or keep: true to draw over what
@@ -81,10 +102,10 @@ pub class Gpu {
   fn pass(o: map): Frame
   // headless: the frame as u8s, 4 per pixel (r, g, b, a), rows top first
   fn pixels(): u8s
-  // record(true): from now on keep the contents of what it makes and the draws of each frame (into the frame, not a
-  // pass's textures), so replay() can draw the frame again on the CPU (gpuDraw) to set beside g.pixels()
+  // record(true): from now on keep what each frame does on the GPU (its draws, into the frame and into passes'
+  // textures, its dispatches, paints and drawIndirects, the CPU's writes between them), so replay() can do the frame
+  // again on the CPU (gpuDraw, gpuDispatch) to set beside g.pixels(), and profile it
   fn record(on: bool): Gpu
-  fn recorded(p: Pipeline, buf, count: num)
   // {shader: wgsl, vertex: "vs", fragment: "fs", layout: its vertices' Layout (nil: no vertex buffer),
   //  bind: [buffers, in binding order], draw: "triangles" | "points" | "lines" | "strip" | "linestrip",
   //  depth: true (test z from 0 to 1), blend: true (source-over, straight alpha)}; or vertex: a gpu vertex fn and
@@ -93,8 +114,11 @@ pub class Gpu {
   //  vectors gets each vertex's from the buffer draw() is given, packed tight in its fields' order; consts: their const
   //  parameters' values ({name: value}: each takes those it has; wgslFor's)
   fn render(o: map): Pipeline
-  // the frame's draws so far, drawn again on the CPU (gpuDraw): {width, height, colors: [image], depth}
-  fn replay(): map
+  // the frame recorded last (with the passes and dispatches before it), done again on the CPU: its picture {width,
+  // height, colors: [image], depth}, with passes: each pass's picture. o: nil, or {profile: true}: then also profile: a
+  // report for each dispatch's and draw's fns (gpuDispatch's and gpuDraw's profile: true), and cost and shaded: the
+  // frame's pixels' nodes and fragments over all its draws
+  fn replay(o?): map
   // run a compute pipeline over n items: ceil(n / size) workgroups
   fn run(p: Pipeline, n: num)
   // the runner rays.build builds geometries on here: rays.build(g.runner(), d), their words staying on the GPU
@@ -163,12 +187,15 @@ pub fn layout(spec: map): Layout
 // the GPU: on the window (open it with window(w, h) first), or {headless: true, width, height} (256 x 256 by
 // default); immediates: false to have a uniform stand in for immediates where the device has them; subgroups: false
 // to make a compute fn's subgroups of workgroup memory (as where it hasn't them); bindless: true for
-// the device's resource tables where it has them (Dawn's, experimental), for a render pipeline's table of textures.
+// the device's resource tables where it has them (Dawn's, experimental), for a render pipeline's table of textures;
+// place: "auto" (the default) runs map() over a small f32s on the CPU where its fn is exact, "cpu" always, "gpu"
+// never (Gpu.onCpu).
 // Opening it again, as a reloaded program does, gives the same one.
 pub fn open(opts): Gpu
 
 pub class Pipeline {
   var bind = 0
+  var bound
   var colors
   var colorTypes
   var cpu
@@ -186,6 +213,8 @@ pub class Pipeline {
   var variants
   fn binds(): str
   fn bindsWith(bind: num): str
+  // the buffers it may have set on the GPU: their CPU copies out of date
+  fn dirties()
   fn free()
   // the pipeline and its bind group for what f draws into: made for a pass's targets the first time they're drawn
   fn on(f: Frame): list
@@ -232,6 +261,7 @@ pub class Scene : Group {
 // A texture on the GPU, a group's texture2d. Its texels go up with write() and come back with read() or image().
 pub class Texture {
   var cpu
+  var dirty = false
   var format = ""
   var g
   var h = 0

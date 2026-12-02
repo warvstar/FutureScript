@@ -1,0 +1,19 @@
+// The public interface of web.fut, written by `fut api`. `fut test` fails while it is out of date.
+
+pub fn endsWith(s: str, e: str): bool
+
+// "" when r's command succeeded, else what it said (expect w.failed(r) == "" shows it)
+pub fn failed(r: map): str
+
+// path's files under dir, each relative to it
+pub fn files(dir: str): list
+
+// node with args -> {code, out, err, timedOut}; o: {cwd, timeout}
+pub fn node(args: list, o?): map
+
+pub var ROOT
+
+// a directory of name's own, empty
+pub fn scratch(name: str): str
+
+pub fn startsWith(s: str, p: str): bool

@@ -4,13 +4,17 @@
 // for fg_error(). Each call that makes or submits something runs inside its own error scopes, so a validation error
 // is reported by the call that caused it. Calls are serialized by one lock (isolates may call from their threads).
 // Window mode reaches AppKit through the Objective-C runtime, as src/gfx.cpp does, and does not link against fut:
-// fut_on_present is looked up with dlsym.
+// fut_on_present is looked up with dlsym, as are fut_profile_counter and fut_profile_add (what a profile counts).
 #include <webgpu/webgpu.h>
+#include <chrono>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -92,15 +96,40 @@ struct Ctx {
   WGPUBindGroupLayout immLayout = nullptr;
   WGPUBuffer immBuf = nullptr;
   WGPUBindGroup immBind = nullptr;
+  // fut --profile, where the device has timestamp-query: each pass's GPU time. Passes take slots of the current set;
+  // a full set, or a frame's end, resolves it into a buffer mapped without waiting (the set after it goes on), and
+  // its times are added up when the map is done (stampsTake)
+  static constexpr uint32_t STAMPS = 256, SETS = 4;
+  struct Stamps {
+    WGPUQuerySet qs = nullptr;
+    WGPUBuffer resolve = nullptr, read = nullptr;
+    uint32_t n = 0;
+    int name[STAMPS];        // each pass's pipeline's name (stampNames), -1 a clearing pass
+    uint64_t frame[STAMPS];  // and the frame it was in
+    WGPUFuture mapped{};
+    bool pending = false;
+    std::atomic<bool> ready{false};
+  };
+  bool stamps = false;
+  Stamps* sets = nullptr;
+  uint32_t cur = 0;
 };
 struct Obj {
   Kind kind;
   int64_t g;  // the context it belongs to (itself for a context)
   void* p;
   uint64_t size = 0;  // buffers
+  bool readBack = false;  // buffers: the CPU has read it (fg_read)
+  bool made = false;      // buffers: made with data (the CPU's first write)
+  // when fut is profiling, a buffer's flow (fg_site gave it its site): what the CPU wrote and read, the dispatches and
+  // draws that bound it; a bind group's buffers
+  struct Flow { std::string site; uint64_t cpuWrites = 0, cpuWriteBytes = 0, cpuReads = 0, dispatches = 0, draws = 0, frames = 0, lastFrame = 0; };
+  std::shared_ptr<Flow> flow;
+  std::vector<int64_t> bufs;
   uint32_t imm = 0;   // pipelines: the bytes of immediates each draw or dispatch sets
   bool immUniform = false;  // and whether they are a uniform (bound after its groups, as group immGroup) rather than the device's
   uint32_t immGroup = 0;
+  int stampName = -1;  // pipelines: their name's index (stampNames), for timestamps
 };
 struct Tex {  // a texture, the view a group binds, the view a pass draws into (level 0), and a resource table's (made when one wants it)
   WGPUTexture t = nullptr;
@@ -156,6 +185,275 @@ static void releaseObj(const Obj& o) {
   }
 }
 
+// ---- what a profile counts (fut --profile: each frame's, and in all), when fut is profiling: else nothing
+enum { C_UPLOADS, C_UPLOAD_BYTES, C_READBACKS, C_READ_BYTES, C_READ_WAIT_US, C_DISPATCHES, C_DRAWS, C_SUBMITS, C_BUFFERS, C_BUFFERS_READ, C_PIPELINES, C_PIPELINE_US, C_PASSES, C_PASS_US, C_N };
+static const char* counterNames[C_N] = {"gpu.uploads", "gpu.uploadBytes", "gpu.readbacks", "gpu.readBytes", "gpu.readWaitUs",
+                                        "gpu.dispatches", "gpu.draws", "gpu.submits", "gpu.buffers", "gpu.buffersRead",
+                                        "gpu.pipelines", "gpu.pipelineUs", "gpu.passes", "gpu.passUs"};
+static int counters[C_N];
+static void (*profileAdd)(int, int64_t);
+static void count(int k, int64_t n) {
+  static bool looked;
+  if (!looked) {
+    looked = true;
+    auto counter = (int (*)(const char*))dlsym(RTLD_DEFAULT, "fut_profile_counter");
+    auto add = (void (*)(int, int64_t))dlsym(RTLD_DEFAULT, "fut_profile_add");
+    if (counter && add && counter(counterNames[0]) >= 0) {
+      for (int i = 0; i < C_N; i++) counters[i] = counter(counterNames[i]);
+      profileAdd = add;
+    }
+  }
+  if (profileAdd) profileAdd(counters[k], n);
+}
+// a buffer's flow, as a profile record: {"type":"buffer","site":"file:line","bytes",...}
+static void (*profileRecordFn)(const char*);
+static uint64_t submitted;  // fg_frame's: the frames begun
+struct SiteFlow {  // the buffers one site made, summed (held: those never freed, still held as the program exits)
+  uint64_t buffers = 0, bytes = 0, cpuWrites = 0, cpuWriteBytes = 0, cpuReads = 0, dispatches = 0, draws = 0, framesMax = 0, held = 0, heldBytes = 0;
+};
+static std::map<std::string, SiteFlow>* siteFlows;
+static void flowRecord(const Obj& o, bool held = false) {  // a buffer done with (or held at exit): into its site's sums
+  if (o.kind != BUF || !o.flow || !profileRecordFn) return;
+  const Obj::Flow& f = *o.flow;
+  if (!siteFlows) siteFlows = new std::map<std::string, SiteFlow>;
+  SiteFlow& s = (*siteFlows)[f.site];
+  s.buffers++, s.bytes += o.size, s.cpuWrites += f.cpuWrites, s.cpuWriteBytes += f.cpuWriteBytes, s.cpuReads += f.cpuReads;
+  s.dispatches += f.dispatches, s.draws += f.draws, s.framesMax = std::max(s.framesMax, f.frames);
+  if (held) s.held++, s.heldBytes += o.size;
+}
+static void flowUse(Obj& o, bool dispatch) {  // a buffer bound by a dispatch or a draw
+  if (!o.flow) return;
+  (dispatch ? o.flow->dispatches : o.flow->draws)++;
+  if (o.flow->lastFrame != submitted + 1) o.flow->lastFrame = submitted + 1, o.flow->frames++;
+}
+static void flowBinds(const char* binds, bool dispatch) {  // the buffers of these bind groups ("h0 h1 ...") bound
+  if (!profileRecordFn || !binds) return;
+  for (const char* p = binds; *p;) {
+    char* end;
+    long long h = strtoll(p, &end, 10);
+    if (end == p) break;
+    p = end;
+    auto it = objs.find(h);
+    if (it == objs.end()) continue;
+    for (int64_t b : it->second.bufs)
+      if (auto bi = objs.find(b); bi != objs.end()) flowUse(bi->second, dispatch);
+  }
+}
+static void flowExit() {  // as the program exits: the buffers still held
+  std::lock_guard<std::recursive_mutex> lock_(mu);
+  for (auto& [h, o] : objs) flowRecord(o, true);
+  if (!siteFlows) return;
+  for (auto& [site, f] : *siteFlows) {  // {"type":"buffer","site":"file:line",...}: what the buffers made there did
+    char b[600];
+    snprintf(b, sizeof b, "{\"type\":\"buffer\",\"site\":\"%s\",\"buffers\":%llu,\"bytes\":%llu,\"cpuWrites\":%llu,\"cpuWriteBytes\":%llu,\"cpuReads\":%llu,\"dispatches\":%llu,\"draws\":%llu,\"frames\":%llu,\"held\":%llu,\"heldBytes\":%llu}",
+             site.c_str(), (unsigned long long)f.buffers, (unsigned long long)f.bytes, (unsigned long long)f.cpuWrites, (unsigned long long)f.cpuWriteBytes,
+             (unsigned long long)f.cpuReads, (unsigned long long)f.dispatches, (unsigned long long)f.draws, (unsigned long long)f.framesMax,
+             (unsigned long long)f.held, (unsigned long long)f.heldBytes);
+    profileRecordFn(b);
+  }
+}
+// a buffer's site (std/gpu's, from profileSite(): the code that made it), when fut is profiling
+API void fg_site(int64_t g, int64_t buf, const char* site) {
+  LOCK;
+  Obj* b = ctx(g) ? get(g, buf, BUF) : nullptr;
+  if (!b || !site || !*site) return;
+  if (!profileRecordFn) {
+    if (!(profileRecordFn = (void (*)(const char*))dlsym(RTLD_DEFAULT, "fut_profile_record"))) return;
+    atexit(flowExit);
+  }
+  b->flow = std::make_shared<Obj::Flow>();
+  b->flow->site = site;
+  if (b->made) b->flow->cpuWrites = 1, b->flow->cpuWriteBytes = b->size;
+}
+static int64_t nowUs() { return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+// a shader's or pipeline's compile, for the profile: an event of the frame it's in (a slow frame's record lists it)
+static void compiled(const char* name, int64_t t0) {
+  int64_t us = nowUs() - t0;
+  count(C_PIPELINES, 1), count(C_PIPELINE_US, us);
+  static auto event = (void (*)(const char*, const char*, double))dlsym(RTLD_DEFAULT, "fut_profile_event");
+  if (event) event("pipeline", name, (double)us);
+}
+
+// ---- each pass's GPU time (fut --profile, where the device has timestamp-query): {"type":"gpuPass"} per pipeline
+struct PassSum { uint64_t n = 0; double us = 0, maxUs = 0; };
+static std::vector<std::string> stampNames;  // pipelines' names, by index
+static std::vector<PassSum> passSums;        // and their passes' times
+static std::vector<double> frameGpuUs;       // each frame's passes, summed (by frame number)
+static int stampName(const std::string& name) {  // (made with the pipeline, not per pass)
+  for (size_t i = 0; i < stampNames.size(); i++) if (stampNames[i] == name) return (int)i;
+  stampNames.push_back(name), passSums.emplace_back();
+  return (int)stampNames.size() - 1;
+}
+static bool profiling() {  // fut is profiling (count's lookup)
+  count(C_SUBMITS, 0);
+  return profileAdd != nullptr;
+}
+static void stampsTake(Ctx::Stamps& s) {  // a set's map is done: its times into the sums
+  auto* t = (const uint64_t*)wgpuBufferGetConstMappedRange(s.read, 0, (size_t)s.n * 16);
+  double all = 0;
+  for (uint32_t i = 0; t && i < s.n; i++) {
+    if (t[2 * i + 1] < t[2 * i]) continue;  // (a GPU's clock may reset: dropped)
+    double us = (t[2 * i + 1] - t[2 * i]) / 1000.0;
+    all += us;
+    if (s.name[i] >= 0) {
+      PassSum& p = passSums[s.name[i]];
+      p.n++, p.us += us, p.maxUs = std::max(p.maxUs, us);
+    }
+    if (s.frame[i] >= frameGpuUs.size()) frameGpuUs.resize(s.frame[i] + 1);
+    frameGpuUs[s.frame[i]] += us;
+  }
+  wgpuBufferUnmap(s.read);
+  count(C_PASSES, s.n), count(C_PASS_US, (int64_t)all);  // (in the frame they come back in, as gpu.js's)
+  s.n = 0, s.pending = false, s.ready = false;
+}
+static void stampsPoll(Ctx* c, bool all) {  // the sets whose maps are done (all: waiting for each)
+  if (!c->stamps) return;
+  wgpuInstanceProcessEvents(c->inst);
+  for (uint32_t i = 0; i < Ctx::SETS; i++) {
+    Ctx::Stamps& s = c->sets[i];
+    if (s.pending && !s.ready && all) {
+      WGPUFutureWaitInfo w{s.mapped, false};
+      wgpuInstanceWaitAny(c->inst, 1, &w, UINT64_MAX);
+    }
+    if (s.pending && s.ready) stampsTake(s);
+  }
+}
+static void stampsFlush(Ctx* c) {  // the current set resolved and mapped; the next one becomes current
+  if (!c->stamps) return;
+  Ctx::Stamps& s = c->sets[c->cur];
+  if (!s.n || s.pending) return;
+  WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(c->dev, nullptr);
+  wgpuCommandEncoderResolveQuerySet(enc, s.qs, 0, s.n * 2, s.resolve, 0);
+  wgpuCommandEncoderCopyBufferToBuffer(enc, s.resolve, 0, s.read, 0, (uint64_t)s.n * 16);
+  WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+  wgpuQueueSubmit(c->queue, 1, &cmd);
+  wgpuCommandBufferRelease(cmd), wgpuCommandEncoderRelease(enc);
+  WGPUBufferMapCallbackInfo cb{nullptr, WGPUCallbackMode_AllowProcessEvents,
+                               [](WGPUMapAsyncStatus, WGPUStringView, void* u, void*) { ((Ctx::Stamps*)u)->ready = true; }, &s, nullptr};
+  s.mapped = wgpuBufferMapAsync(s.read, WGPUMapMode_Read, 0, (size_t)s.n * 16, cb), s.pending = true;
+  c->cur = (c->cur + 1) % Ctx::SETS;
+  if (c->sets[c->cur].pending) {  // (every set still mapping: wait for the oldest)
+    WGPUFutureWaitInfo w{c->sets[c->cur].mapped, false};
+    wgpuInstanceWaitAny(c->inst, 1, &w, UINT64_MAX);
+    wgpuInstanceProcessEvents(c->inst);
+    if (c->sets[c->cur].ready) stampsTake(c->sets[c->cur]);
+  }
+}
+// the next pass's timestamp writes (into w), or nullptr when not timing
+static const WGPUPassTimestampWrites* stampFor(Ctx* c, int name, WGPUPassTimestampWrites& w) {
+  if (!c->stamps) return nullptr;
+  if (c->sets[c->cur].n == Ctx::STAMPS || c->sets[c->cur].pending) stampsFlush(c);
+  Ctx::Stamps& s = c->sets[c->cur];
+  if (s.pending) return nullptr;  // (it couldn't be freed: this pass untimed)
+  uint32_t i = s.n++;
+  static auto futFrame = (uint32_t (*)())dlsym(RTLD_DEFAULT, "fut_profile_frame");
+  s.name[i] = name, s.frame[i] = futFrame ? futFrame() : submitted;
+  w = WGPU_PASS_TIMESTAMP_WRITES_INIT;
+  w.querySet = s.qs, w.beginningOfPassWriteIndex = 2 * i, w.endOfPassWriteIndex = 2 * i + 1;
+  return &w;
+}
+static void stampsOpen(Ctx* c) {  // (the device has timestamp-query, and fut is profiling)
+  c->sets = new Ctx::Stamps[Ctx::SETS];
+  for (uint32_t i = 0; i < Ctx::SETS; i++) {
+    WGPUQuerySetDescriptor qd = WGPU_QUERY_SET_DESCRIPTOR_INIT;
+    qd.type = WGPUQueryType_Timestamp, qd.count = Ctx::STAMPS * 2;
+    c->sets[i].qs = wgpuDeviceCreateQuerySet(c->dev, &qd);
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = Ctx::STAMPS * 16, bd.usage = WGPUBufferUsage_QueryResolve | WGPUBufferUsage_CopySrc;
+    c->sets[i].resolve = wgpuDeviceCreateBuffer(c->dev, &bd);
+    bd.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+    c->sets[i].read = wgpuDeviceCreateBuffer(c->dev, &bd);
+  }
+  c->stamps = true;
+}
+static void stampsClose(Ctx* c) {
+  if (!c->sets) return;
+  stampsFlush(c), stampsPoll(c, true);
+  for (uint32_t i = 0; i < Ctx::SETS; i++) {
+    Ctx::Stamps& s = c->sets[i];
+    if (s.qs) wgpuQuerySetRelease(s.qs);
+    if (s.resolve) wgpuBufferRelease(s.resolve);
+    if (s.read) wgpuBufferRelease(s.read);
+  }
+  delete[] c->sets, c->sets = nullptr, c->stamps = false;
+}
+static std::string gpuDeviceInfo;  // {"type":"gpuDevice"}: what it can time (stampsReport)
+// Dawn's Metal device's counter sets (Apple's GPUs: timestamp only) and where it may sample them: Dawn's timestamp
+// queries are those counters at pass boundaries; finer ones (per stage, per draw) would need our own Metal encoding
+namespace dawn::native::metal { __attribute__((weak_import)) void* GetMTLDevice(WGPUDevice); }
+static std::string deviceInfo(Ctx* c) {
+  std::string name, sets, at;
+  WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
+  if (wgpuAdapterGetInfo(c->adapter, &info) == WGPUStatus_Success) name = str(info.device);
+  wgpuAdapterInfoFreeMembers(info);
+  if (&dawn::native::metal::GetMTLDevice) {
+    Pool pool;
+    if (id dev = dawn::native::metal::GetMTLDevice(c->dev)) {
+      id arr = msg(dev, "counterSets");
+      unsigned long n = arr ? msg<unsigned long>(arr, "count") : 0;
+      for (unsigned long i = 0; i < n; i++) {
+        id nm = msg(msg(arr, "objectAtIndex:", i), "name");
+        sets += std::string(sets.empty() ? "" : ",") + "\"" + msg<const char*>(nm, "UTF8String") + "\"";
+      }
+      const char* points[] = {"stage", "draw", "blit", "dispatch", "tileDispatch"};  // MTLCounterSamplingPoint
+      for (unsigned long i = 0; i < 5; i++)
+        if (msg<bool>(dev, "supportsCounterSampling:", i)) at += std::string(at.empty() ? "" : ",") + "\"" + points[i] + "\"";
+    }
+  }
+  std::string clean;
+  for (char ch : name) if (ch != '"' && ch != '\\') clean += ch;
+  return "{\"type\":\"gpuDevice\",\"name\":\"" + clean + "\",\"timestamps\":\"per pass\",\"quantized\":false,\"metalCounterSets\":[" + sets +
+         "],\"metalSampleAt\":[" + at + "]}";
+}
+static void stampsReport();
+static void stampsExit() {  // the contexts still open: their last times, then the records
+  std::lock_guard<std::recursive_mutex> lock_(mu);
+  for (auto& [h, o] : objs)
+    if (o.kind == CTX) {
+      Ctx* c = (Ctx*)o.p;
+      stampsFlush(c), stampsPoll(c, true);
+    }
+  stampsReport();
+}
+static void stampsReport() {  // as the program exits: each pipeline's passes, and frames' GPU time
+  static auto record = (void (*)(const char*))dlsym(RTLD_DEFAULT, "fut_profile_record");
+  if (!record) return;
+  if (!gpuDeviceInfo.empty()) record(gpuDeviceInfo.c_str());
+  for (size_t i = 0; i < passSums.size(); i++) {
+    const PassSum& p = passSums[i];
+    if (!p.n) continue;
+    char b[400];
+    snprintf(b, sizeof b, "{\"type\":\"gpuPass\",\"name\":\"%s\",\"passes\":%llu,\"ms\":%.4f,\"meanUs\":%.2f,\"maxUs\":%.2f}", stampNames[i].c_str(),
+             (unsigned long long)p.n, p.us / 1000, p.us / p.n, p.maxUs);
+    record(b);
+  }
+  std::vector<double> fs;
+  for (double us : frameGpuUs) if (us > 0) fs.push_back(us);
+  if (fs.empty()) return;
+  std::sort(fs.begin(), fs.end());
+  char b[300];
+  snprintf(b, sizeof b, "{\"type\":\"gpuFrames\",\"n\":%zu,\"us\":{\"p50\":%.1f,\"p95\":%.1f,\"max\":%.1f}}", fs.size(), fs[fs.size() / 2],
+           fs[std::min(fs.size() - 1, fs.size() * 95 / 100)], fs.back());
+  record(b);
+}
+
+// a pipeline's name in the profile's pass times: its gpu fn's (else its entry point's)
+API void fg_label(int64_t g, int64_t pipeline, const char* name) {
+  LOCK;
+  Ctx* c = ctx(g);
+  Obj* p = c ? get(g, pipeline, COMPUTE, RENDER) : nullptr;
+  if (p && c->stamps && name && *name) p->stampName = stampName(name);
+}
+// FUT_GPU_ABLATE (fut --gpu-ablate's runs): 1 fragment (render pipelines shade nothing), 2 quarter (the frame's draws
+// cover a quarter of its pixels), else 0
+static int gpuAblate() {
+  static int a = [] {
+    const char* e = getenv("FUT_GPU_ABLATE");
+    return !e ? 0 : !strcmp(e, "fragment") ? 1 : !strcmp(e, "quarter") ? 2 : 0;
+  }();
+  return a;
+}
+
 // ---- waiting and error scopes
 static bool wait(Ctx* c, WGPUFuture f) {
   WGPUFutureWaitInfo w{f, false};
@@ -191,12 +489,15 @@ template <class F> static bool scoped(Ctx* c, F f) {  // run f inside error scop
   return !m.empty() ? fail(m) : ok;
 }
 static bool submit(Ctx* c, WGPUCommandEncoder enc) {
+  count(C_SUBMITS, 1);
   WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
   wgpuQueueSubmit(c->queue, 1, &cmd);
   wgpuCommandBufferRelease(cmd), wgpuCommandEncoderRelease(enc);
   return true;
 }
-static bool mapRead(Ctx* c, WGPUBuffer b, uint64_t size) {
+static bool mapRead(Ctx* c, WGPUBuffer b, uint64_t size) {  // (a readback: the CPU waits for the GPU's work so far)
+  count(C_READBACKS, 1);
+  struct Waited { int64_t t0; ~Waited() { if (profileAdd) count(C_READ_WAIT_US, nowUs() - t0); } } waited{profileAdd ? nowUs() : 0};
   std::string m;
   bool ok = false;
   WGPUBufferMapCallbackInfo cb{nullptr, WGPUCallbackMode_WaitAnyOnly,
@@ -349,7 +650,11 @@ static bool pass(Ctx* c, WGPURenderPipeline pipe, const std::vector<WGPUBindGrou
   da.depthClearValue = 1;
   WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
   rp.colorAttachmentCount = as.size(), rp.colorAttachments = as.data(), rp.depthStencilAttachment = &da;
+  WGPUPassTimestampWrites tw;
+  if (po) rp.timestampWrites = stampFor(c, po->stampName, tw);
   WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(enc, &rp);
+  if (pipe && gpuAblate() == 2 && !c->onTex)  // FUT_GPU_ABLATE=quarter: the frame's draws shade its top-left quarter
+    wgpuRenderPassEncoderSetViewport(p, 0, 0, c->w / 2.f, c->h / 2.f, 0, 1);
   if (pipe) {
     wgpuRenderPassEncoderSetPipeline(p, pipe);
     for (size_t i = 0; i < binds.size(); i++)
@@ -375,6 +680,8 @@ static bool clearFrame(Ctx* c) {  // a frame with no draws still clears
   c->onTex = on;
   return c->cleared = ok, ok;
 }
+static void stampsFlush(Ctx* c);
+static void stampsPoll(Ctx* c, bool all);
 static void endFrame(Ctx* c) {  // window: present and give the texture back
   if (!c->frame || c->headless) return;
   clearFrame(c);
@@ -382,6 +689,7 @@ static void endFrame(Ctx* c) {  // window: present and give the texture back
     Pool pool;
     wgpuSurfacePresent(c->surface);
   }
+  stampsFlush(c), stampsPoll(c, false);
   wgpuTextureViewRelease(c->texView), wgpuTextureRelease(c->tex);
   c->texView = nullptr, c->tex = nullptr, c->frame = false;
 }
@@ -395,7 +703,9 @@ static void onPresent(void* arg) {  // registered with fut's present(): each fra
 }
 
 // ---- opening and closing
+static void stampsClose(Ctx* c);
 static void closeCtx(Ctx* c) {
+  stampsClose(c);
   if (c->frame && !c->headless) wgpuTextureViewRelease(c->texView), wgpuTextureRelease(c->tex);
   if (c->targetView) wgpuTextureViewRelease(c->targetView);
   if (c->target) wgpuTextureRelease(c->target);
@@ -493,8 +803,15 @@ static bool openDevice(Ctx* c) {
   std::vector<WGPUFeatureName> features;  // what the adapter has of those gpu fns may use (f16, subgroups)
   for (WGPUFeatureName f : {WGPUFeatureName_ShaderF16, WGPUFeatureName_Subgroups})
     if (wgpuAdapterHasFeature(c->adapter, f)) features.push_back(f);
+  // fut --profile: each pass timed, where the adapter can, to the GPU's own resolution (Dawn rounds to 100 us unless told not to)
+  const char* exact[] = {"timestamp_quantization"};
+  if (profiling() && wgpuAdapterHasFeature(c->adapter, WGPUFeatureName_TimestampQuery)) {
+    features.push_back(WGPUFeatureName_TimestampQuery);
+    toggles.disabledToggleCount = 1, toggles.disabledToggles = exact, dd.nextInChain = &toggles.chain;
+  }
   size_t plain = features.size();
   if (c->wantTables) features.push_back(tableFeature), dd.nextInChain = &toggles.chain;
+  else toggles.enabledToggleCount = 0;
   dd.requiredFeatureCount = features.size(), dd.requiredFeatures = features.data();
   WGPURequestDeviceCallbackInfo dcb{nullptr, WGPUCallbackMode_WaitAnyOnly,
                                     [](WGPURequestDeviceStatus s, WGPUDevice d, WGPUStringView msg, void* u1, void* u2) {
@@ -504,12 +821,18 @@ static bool openDevice(Ctx* c) {
                                     &c->dev, &m};
   if (!wait(c, wgpuAdapterRequestDevice(c->adapter, &dd, dcb))) return false;
   if (!c->dev && c->wantTables) {  // no resource tables here: the device without them
-    dd.requiredFeatureCount = plain, dd.nextInChain = nullptr, m.clear();
+    dd.requiredFeatureCount = plain, toggles.enabledToggleCount = 0, m.clear();
+    if (!toggles.disabledToggleCount) dd.nextInChain = nullptr;
     if (!wait(c, wgpuAdapterRequestDevice(c->adapter, &dd, dcb))) return false;
   }
   if (!c->dev) return fail("could not open the GPU device" + (m.empty() ? "" : ": " + m));
   c->queue = wgpuDeviceGetQueue(c->dev);
   c->tables = wgpuDeviceHasFeature(c->dev, tableFeature);
+  if (wgpuDeviceHasFeature(c->dev, WGPUFeatureName_TimestampQuery)) {
+    stampsOpen(c);
+    static bool reported;
+    if (!reported) reported = true, gpuDeviceInfo = deviceInfo(c), atexit(stampsExit);
+  }
   c->f16 = wgpuDeviceHasFeature(c->dev, WGPUFeatureName_ShaderF16);
   if (wgpuDeviceHasFeature(c->dev, WGPUFeatureName_Subgroups)) {
     WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
@@ -580,9 +903,9 @@ API void fg_release(int64_t hd) {
   if (it == objs.end()) return (void)fail(hd > 0 && hd < nextId ? "already released" : "not a GPU handle");
   Obj o = it->second;
   objs.erase(it);
-  if (o.kind != CTX) return releaseObj(o);
+  if (o.kind != CTX) return flowRecord(o), releaseObj(o);
   for (auto i = objs.begin(); i != objs.end();)  // everything it made goes with it
-    if (i->second.g == hd) releaseObj(i->second), i = objs.erase(i);
+    if (i->second.g == hd) flowRecord(i->second), releaseObj(i->second), i = objs.erase(i);
     else ++i;
   if (hd == windowCtx) {
     windowCtx = 0;
@@ -616,7 +939,11 @@ API int64_t fg_buffer(int64_t g, const void* data, int64_t bytes, int usage) {
     return true;
   });
   if (!ok) return b ? wgpuBufferRelease(b) : void(), 0;
-  return add(BUF, g, b, d.size);
+  count(C_BUFFERS, 1);
+  if (d.mappedAtCreation) count(C_UPLOADS, 1), count(C_UPLOAD_BYTES, bytes);
+  int64_t h = add(BUF, g, b, d.size);
+  objs[h].made = d.mappedAtCreation;
+  return h;
 }
 
 API void fg_write(int64_t g, int64_t buf, const void* data, int64_t bytes) {
@@ -626,6 +953,8 @@ API void fg_write(int64_t g, int64_t buf, const void* data, int64_t bytes) {
   if (!b || bytes <= 0) return;
   if (!data) return (void)fail("fg_write: no data");
   if ((uint64_t)bytes > b->size) return (void)fail("fg_write: " + std::to_string(bytes) + " bytes into a buffer of " + std::to_string(b->size));
+  count(C_UPLOADS, 1), count(C_UPLOAD_BYTES, bytes);
+  if (b->flow) b->flow->cpuWrites++, b->flow->cpuWriteBytes += bytes;
   scoped(c, [&] {
     if (bytes % 4 == 0) return wgpuQueueWriteBuffer(c->queue, (WGPUBuffer)b->p, 0, data, bytes), true;
     std::vector<uint8_t> padded((bytes + 3) / 4 * 4);  // writes are whole words: the last one's tail is zeroed
@@ -643,6 +972,8 @@ API void fg_writeAt(int64_t g, int64_t buf, int64_t offset, const void* data, in
   if (!data) return (void)fail("fg_writeAt: no data");
   if (offset < 0 || offset % 4) return (void)fail("fg_writeAt: an offset is a multiple of 4, got " + std::to_string(offset));
   if ((uint64_t)(offset + bytes) > b->size) return (void)fail("fg_writeAt: " + std::to_string(bytes) + " bytes from " + std::to_string(offset) + " into a buffer of " + std::to_string(b->size));
+  count(C_UPLOADS, 1), count(C_UPLOAD_BYTES, bytes);
+  if (b->flow) b->flow->cpuWrites++, b->flow->cpuWriteBytes += bytes;
   scoped(c, [&] {
     if (bytes % 4 == 0) return wgpuQueueWriteBuffer(c->queue, (WGPUBuffer)b->p, offset, data, bytes), true;
     std::vector<uint8_t> padded((bytes + 3) / 4 * 4);
@@ -677,6 +1008,9 @@ API int64_t fg_read(int64_t g, int64_t buf, void* out, int64_t bytes) {
   if (bytes < 0 || (uint64_t)bytes > b->size) return fail("fg_read: " + std::to_string(bytes) + " bytes from a buffer of " + std::to_string(b->size)), -1;
   if (bytes == 0) return 0;
   if (!out) return fail("fg_read: nowhere to read into"), -1;
+  count(C_READ_BYTES, bytes);
+  if (!b->readBack) b->readBack = true, count(C_BUFFERS_READ, 1);
+  if (b->flow) b->flow->cpuReads++;
   uint64_t size = ((uint64_t)bytes + 3) / 4 * 4;
   WGPUBuffer st = nullptr;
   bool ok = scoped(c, [&] {
@@ -705,6 +1039,7 @@ API int64_t fg_shader(int64_t g, const char* wgsl) {
   WGPUShaderModuleDescriptor d = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
   d.nextInChain = &src.chain;
   push(c);
+  int64_t t0 = nowUs();
   WGPUShaderModule m = wgpuDeviceCreateShaderModule(c->dev, &d);
   std::string scopeErr = pop(c), msgs;  // the compiler's messages say where; the scope's error is the fallback
   WGPUCompilationInfoCallbackInfo cb{nullptr, WGPUCallbackMode_WaitAnyOnly,
@@ -719,6 +1054,7 @@ API int64_t fg_shader(int64_t g, const char* wgsl) {
                                      },
                                      &msgs, nullptr};
   if (m) wait(c, wgpuShaderModuleGetCompilationInfo(m, cb));
+  compiled("shader", t0);
   if (m && msgs.empty() && scopeErr.empty()) return add(SHADER, g, m);
   if (m) wgpuShaderModuleRelease(m);
   return fail(!msgs.empty() ? msgs : !scopeErr.empty() ? scopeErr : "fg_shader: could not compile"), 0;
@@ -735,11 +1071,14 @@ API int64_t fg_compute(int64_t g, int64_t shader, const char* entry, const char*
   bool uniform;
   if (!pipelineLayout(c, g, layouts, d.layout, "fg_compute: layouts", imm, uniform, group)) return 0;
   WGPUComputePipeline p = nullptr;
+  int64_t t0 = nowUs();
   bool ok = scoped(c, [&] { return (p = wgpuDeviceCreateComputePipeline(c->dev, &d)) != nullptr; });
+  compiled(entry ? entry : "compute", t0);
   if (d.layout) wgpuPipelineLayoutRelease(d.layout);
   if (!ok) return p ? wgpuComputePipelineRelease(p) : void(), 0;
   int64_t h = add(COMPUTE, g, p);
   objs[h].imm = imm, objs[h].immUniform = uniform, objs[h].immGroup = group;
+  if (c->stamps) objs[h].stampName = stampName(entry && *entry ? entry : "compute");
   return h;
 }
 
@@ -828,6 +1167,21 @@ API int64_t fg_render(int64_t g, int64_t shader, const char* vs, const char* fs,
   for (auto& t : ts) if (blend && t.format != WGPUTextureFormat_R32Uint) t.blend = &sourceOver;  // (whole numbers don't blend)
   WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
   frag.module = (WGPUShaderModule)s->p, frag.entryPoint = sv(fs), frag.targetCount = ts.size(), frag.targets = ts.data();
+  WGPUShaderModule null = nullptr;
+  if (gpuAblate() == 1) {  // FUT_GPU_ABLATE=fragment: a fragment stage that does nothing but write 0s
+    std::string w = "struct FutNull {", body;
+    for (size_t i = 0; i < ts.size(); i++) {
+      bool u = ts[i].format == WGPUTextureFormat_R32Uint;
+      w += " @location(" + std::to_string(i) + ") c" + std::to_string(i) + (u ? ": u32," : ": vec4f,");
+      body += (body.empty() ? "" : ", ") + std::string(u ? "0u" : "vec4f(0)");
+    }
+    w += " }\n@fragment fn futNull() -> FutNull { return FutNull(" + body + "); }\n";
+    WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
+    src.code = {w.c_str(), w.size()};
+    WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    md.nextInChain = &src.chain;
+    if ((null = wgpuDeviceCreateShaderModule(c->dev, &md))) frag.module = null, frag.entryPoint = sv("futNull");
+  }
   WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
   d.vertex.module = (WGPUShaderModule)s->p, d.vertex.entryPoint = sv(vs);
   d.vertex.bufferCount = va.empty() ? 0 : 1, d.vertex.buffers = &vb;
@@ -841,11 +1195,15 @@ API int64_t fg_render(int64_t g, int64_t shader, const char* vs, const char* fs,
   bool uniform;
   if (!pipelineLayout(c, g, layouts, d.layout, "fg_render: layouts", imm, uniform, group)) return 0;
   WGPURenderPipeline p = nullptr;
+  int64_t t0 = nowUs();
   bool ok = scoped(c, [&] { return (p = wgpuDeviceCreateRenderPipeline(c->dev, &d)) != nullptr; });
+  compiled("render", t0);
+  if (null) wgpuShaderModuleRelease(null);
   if (d.layout) wgpuPipelineLayoutRelease(d.layout);
   if (!ok) return p ? wgpuRenderPipelineRelease(p) : void(), 0;
   int64_t h = add(RENDER, g, p);
   objs[h].imm = imm, objs[h].immUniform = uniform, objs[h].immGroup = group;
+  if (c->stamps) objs[h].stampName = stampName(std::string(vs && *vs ? vs : "vs") + "/" + (fs && *fs ? fs : "fs"));
   return h;
 }
 
@@ -892,6 +1250,7 @@ API int64_t fg_group(int64_t g, int64_t layout, const char* resources) {
   Obj* l = c ? get(g, layout, LAYOUT) : nullptr;
   if (!l) return 0;
   std::vector<WGPUBindGroupEntry> entries;
+  std::vector<int64_t> held;  // its buffers
   for (const char* p = resources ? resources : ""; *p;) {
     while (*p == ' ') p++;
     if (!*p) break;
@@ -906,7 +1265,7 @@ API int64_t fg_group(int64_t g, int64_t layout, const char* resources) {
     if (o.g != g) return fail(at + ": it belongs to another GPU context"), 0;
     WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
     e.binding = (uint32_t)entries.size();
-    if (o.kind == BUF) e.buffer = (WGPUBuffer)o.p, e.offset = 0, e.size = WGPU_WHOLE_SIZE;
+    if (o.kind == BUF) e.buffer = (WGPUBuffer)o.p, e.offset = 0, e.size = WGPU_WHOLE_SIZE, held.push_back(h);
     else if (o.kind == TEX) e.textureView = ((Tex*)o.p)->v;
     else if (o.kind == SAMPLER) e.sampler = (WGPUSampler)o.p;
     else return fail(at + ": a " + kindName(o.kind) + " isn't a buffer, texture or sampler"), 0;
@@ -917,7 +1276,9 @@ API int64_t fg_group(int64_t g, int64_t layout, const char* resources) {
   WGPUBindGroup bg = nullptr;
   if (!scoped(c, [&] { return (bg = wgpuDeviceCreateBindGroup(c->dev, &d)) != nullptr; }))
     return bg ? wgpuBindGroupRelease(bg) : void(), 0;
-  return add(BIND, g, bg);
+  int64_t h = add(BIND, g, bg);
+  objs[h].bufs = std::move(held);
+  return h;
 }
 
 // ---- textures and samplers
@@ -984,6 +1345,7 @@ API void fg_texwrite(int64_t g, int64_t tex, int lv, const void* data, int64_t b
   uint64_t want = (uint64_t)w * h * t->texel;
   if (t->format == WGPUTextureFormat_Depth32Float) return (void)fail("fg_texwrite: a depth32float texture is drawn into (as a frame's depth), not written");
   if (!data || (uint64_t)bytes < want) return (void)fail("fg_texwrite: level " + std::to_string(lv) + " is " + std::to_string(want) + " bytes, got " + std::to_string(bytes));
+  count(C_UPLOADS, 1), count(C_UPLOAD_BYTES, want);
   scoped(c, [&] {
     WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     dst.texture = t->t, dst.mipLevel = lv;
@@ -1003,6 +1365,7 @@ API int64_t fg_texread(int64_t g, int64_t tex, int lv, void* out, int64_t bytes)
   uint32_t row = w * t->texel, stride = (row + 255) / 256 * 256;
   if (!out || (uint64_t)bytes < (uint64_t)row * h) return fail("fg_texread: level " + std::to_string(lv) + " is " + std::to_string((uint64_t)row * h) + " bytes"), -1;
   uint64_t size = (uint64_t)stride * h;
+  count(C_READ_BYTES, (int64_t)row * h);
   WGPUBuffer st = nullptr;
   bool ok = scoped(c, [&] {
     st = staging(c, size);
@@ -1074,7 +1437,9 @@ API int64_t fg_bind(int64_t g, int64_t pipeline, int64_t b0, int64_t b1, int64_t
     return bg != nullptr;
   });
   if (!ok) return bg ? wgpuBindGroupRelease(bg) : void(), 0;
-  return add(BIND, g, bg);
+  int64_t h = add(BIND, g, bg);
+  for (uint32_t i = 0; i < 5 && bs[i]; i++) objs[h].bufs.push_back(bs[i]);
+  return h;
 }
 
 // binds: the bind groups, "h0 h1 ...", group i the i-th (0: none)
@@ -1086,9 +1451,14 @@ API void fg_dispatch(int64_t g, int64_t pipeline, const char* binds, int x, int 
   if (!p || !handles(g, binds, BIND, bs, "fg_dispatch: group")) return;
   if (x < 0 || y < 0 || z < 0) return (void)fail("fg_dispatch: negative workgroup counts");
   if (!immFor(c, p, "fg_dispatch")) return;
+  count(C_DISPATCHES, 1);
+  flowBinds(binds, true);
   scoped(c, [&] {
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(c->dev, nullptr);
-    WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(enc, nullptr);
+    WGPUComputePassDescriptor cd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+    WGPUPassTimestampWrites tw;
+    cd.timestampWrites = stampFor(c, p->stampName, tw);
+    WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(enc, &cd);
     wgpuComputePassEncoderSetPipeline(pass, (WGPUComputePipeline)p->p);
     for (size_t i = 0; i < bs.size(); i++)
       if (bs[i]) wgpuComputePassEncoderSetBindGroup(pass, (uint32_t)i, (WGPUBindGroup)bs[i], 0, nullptr);
@@ -1158,6 +1528,7 @@ API void fg_immediates(int64_t g, const void* data, int64_t bytes) {
 }
 
 API int fg_frame(int64_t g, int rgb) {
+  submitted++;
   LOCK;
   Ctx* c = ctx(g);
   if (!c) return 0;
@@ -1219,6 +1590,10 @@ static void drawWith(int64_t g, int64_t pipeline, const char* binds, int64_t vbu
   std::vector<WGPUBindGroup> groups;
   for (void* b : bs) groups.push_back((WGPUBindGroup)b);
   if (!immFor(c, p, what)) return;
+  ::count(C_DRAWS, 1);
+  flowBinds(hs.c_str(), false);
+  if (v) flowUse(*v, false);
+  if (a) flowUse(*a, false);
   if (scoped(c, [&] { return pass(c, (WGPURenderPipeline)p->p, groups, v ? (WGPUBuffer)v->p : nullptr, count, p, table, a ? (WGPUBuffer)a->p : nullptr, (uint64_t)argsAt); }))
     (c->onTex ? c->texCleared : c->cleared) = true;
 }
@@ -1275,7 +1650,7 @@ API void fg_present(int64_t g) {
   LOCK;
   Ctx* c = ctx(g);
   if (!c) return;
-  if (c->headless) clearFrame(c);
+  if (c->headless) clearFrame(c), stampsFlush(c), stampsPoll(c, false);
   else endFrame(c);
 }
 
@@ -1288,6 +1663,7 @@ API int64_t fg_pixels(int64_t g, void* out) {
   if (!clearFrame(c)) return -1;
   uint32_t row = c->w * 4, stride = (row + 255) / 256 * 256;  // copies take rows 256-byte aligned
   uint64_t size = (uint64_t)stride * c->h;
+  count(C_READ_BYTES, (int64_t)row * c->h);
   WGPUBuffer st = nullptr;
   bool ok = scoped(c, [&] {
     st = staging(c, size);

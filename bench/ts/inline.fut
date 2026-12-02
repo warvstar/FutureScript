@@ -11,7 +11,7 @@ fn kernel() {
     if m != 0 && h < 0 { m -= 7 }
     if m != 0 && m == m { acc += 1 }
     var s = h << 3
-    if s > 2147483647 || s < -2147483648 { s = js.i32(s) }
+    if s > 2147483647 || s < -2147483648 { s = js.asInt32(s) }
     acc = acc ^ s
   }
   return acc

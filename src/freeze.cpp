@@ -118,6 +118,7 @@ struct Copy {  // (inside a FreezeScope: what it makes is frozen)
 };
 
 V n_freeze(V v) {
+  testBail();  // (a warm test: in a process of its own)
   if (!isObj(v) || image(obj(v)) || gcFrozen(obj(v))) return v;
   V r;
   std::string e;
@@ -194,6 +195,7 @@ struct Thaw {
   }
 };
 V n_thaw(V v) {
+  testBail();  // (a warm test: in a process of its own)
   volatile V held = v;
   (void)held;
   V r;

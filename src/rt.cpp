@@ -25,6 +25,13 @@ void (*pollHook)();
 u32 pollEpoch;
 std::string* asmListing;
 bool inferEffectsWanted;
+bool gpuFitWanted;
+std::string evidenceName;  // fut --evidence f
+int evidenceAs;            // 0: f's own result (and the f32 one beside it); 1: the f32 one in its place
+std::string ablateName;    // fut --ablate f
+std::string causalName;    // fut --causal f
+double causalSpeedup = -1; // its run's virtual speedup of f (0..1), or -1
+int ablateAs = -1;         // 0: f runs, its results kept; 1: f doesn't run, the kept results returned in order
 bool verbose, noTier, optWasm, osrWasm = true;
 u32 hotAt = 1000;  // (compile.h HOT)
 static_assert(offsetof(Obj, cid) == 4 && sizeof(Str) == 16 && sizeof(Obj) == 8 && offsetof(Class, isize) == CLS_IRUN + 4);
@@ -108,8 +115,15 @@ extern "C" void AnnotateIgnoreWritesBegin(const char*, int), AnnotateIgnoreWrite
 // INST_OUT: its first, made before the layout had its fields, often has; they count as the class.)
 static std::unordered_map<int, std::vector<IC>> polys;  // (under icMu)
 static uint8_t polyMega[MAXIC];
+// What each field read's slow path has seen (by its cache's index; any isolate's, racy: feedback only): SAW_* bits,
+// so the optimizing tier tells a site that only reads vectors (v.x) from one reading maps, whose caches stay empty too;
+// and 16 once it returned a default (noteDefault)
+static uint8_t icSaw[MAXIC];
 static bool instKey(uint64_t k) { return (k & (0xffff & ~((uint64_t)INST_OUT << 8))) == (uint64_t)K::Inst && (k >> 16 & 0xffff) != 0xffff; }
+static std::vector<int>* icLog;  // (the warm test runner) the caches filled since icLogReset
+static void icLogged(IC* ic) { if (icLog) icLog->push_back(int(ic - vm->ics)); }
 static void icFill(IC* ic, IC v) {
+  icLogged(ic);
   IC old = *ic;
   *ic = v;
   long i = ic - vm->ics;
@@ -151,10 +165,37 @@ static void vecSlotSeen(Inst* in, int64_t s, u32 i) {
   memcpy(&h, in, 8);
   vecSlots.try_emplace({slotClass(h), i}, (uint8_t)(t >> 16 & 255));
 }
+// Field reads' slow paths that returned a declared default (a field never assigned: its slot ABSENT), by cache: each
+// instance header and the default, a number, bool or nil (the optimizing tier reads the slot and takes that when ABSENT)
+static std::unordered_map<int, std::vector<std::pair<uint64_t, V>>> defaults;  // (under icMu)
+static void noteDefault(IC* ic, uint64_t h, V d) {
+  ptrdiff_t i = ic - vm->ics;
+  if (i <= 0 || i >= MAXIC || isObj(d) || (__atomic_load_n(&icSaw[i], __ATOMIC_RELAXED) & 16)) return;  // (16: noted)
+  __atomic_fetch_or(&icSaw[i], 16, __ATOMIC_RELAXED);
+  Locked g(icMu);
+  auto& ds = defaults[(int)i];
+  for (auto& [k, v] : ds) if (k == h) return;
+  if (ds.size() < 4) ds.push_back({h, d});
+}
+bool fieldDefault(int ic, uint64_t header, V* out) {
+  Locked g(icMu);
+  auto it = defaults.find(ic);
+  if (it != defaults.end())
+    for (auto& [k, v] : it->second) if (k == header) return *out = v, true;
+  return false;
+}
 static void polyClear(int first) {  // (under icMu)
   std::erase_if(polys, [&](auto& e) { return e.first >= first; });
-  if (first < MAXIC) memset(polyMega + first, 0, MAXIC - first);
+  std::erase_if(defaults, [&](auto& e) { return e.first >= first; });
+  if (first < MAXIC) memset(polyMega + first, 0, MAXIC - first), memset(icSaw + first, 0, MAXIC - first);
 }
+void icPreset(int ic, uint64_t val) {
+  Locked g(icMu);
+  TSAN_UNSEEN_BEGIN();
+  for (VM* v : vms) v->ics[ic].val = val;
+  TSAN_UNSEEN_END();
+}
+std::set<std::string> seedNames;
 int newIC(bool set) {
   Locked g(icMu);
   if (nics == MAXIC) compileFail("too many inline caches", false);
@@ -165,6 +206,7 @@ int newIC(bool set) {
   // are hidden from it (and only these).
   TSAN_UNSEEN_BEGIN();
   for (VM* v : vms) v->ics[nics].key = EMPTY, v->ics[nics].val = 0;
+  __atomic_store_n(&icSaw[nics], 0, __ATOMIC_RELAXED);
   TSAN_UNSEEN_END();
   return nics++;
 }
@@ -182,6 +224,13 @@ static void newGlobalSlot(int slot) {
   for (VM* v : vms) v->globals[slot] = NIL;
   TSAN_UNSEEN_END();
   nextGlobal = slot + 1;
+}
+// Before each warm test (testcache.cpp): its lookups must miss once to be traced, as in a process of its own, so the
+// caches filled since the last one go (all of them the first time). Only those: clearing all is O(program) a test.
+void icLogReset() {
+  if (!icLog) return clearICs(), void(icLog = new std::vector<int>);
+  for (int i : *icLog) vm->ics[i].key = EMPTY;
+  icLog->clear();
 }
 void clearSetICs() { Locked g(icMu); for (int i : setICs) vm->ics[i].key = EMPTY; }
 u32 icEpoch = 1;
@@ -634,6 +683,7 @@ static int matSize(V v);
 static V matMul(V a, V b, int ma, int mb);
 static V matWith(V a, V i, int op, V v);
 static V vecField(V o, uint64_t s);
+static V bufferVectorField(V o, uint64_t s);
 static double toInt32(double x, bool sign, bool wrap) {  // (u32() and i32())
   if (wrap && x == std::trunc(x) && std::fabs(x) < 18446744073709551616.0) {
     double r = std::fmod(x, 4294967296.0);
@@ -716,7 +766,23 @@ static V typedBinop(V a, V b, uint64_t op) {
 // untyped one is checked here), and the result wraps. / truncates (x / 0 is x), % is floored (x % 0 is 0), a shift's
 // count is taken mod 32, >> of an i32 keeps the sign. A string under + still concatenates.
 static V typedBinop(V a, V b, uint64_t op);
+// What a value is, as arithmetic feedback keeps it (a nibble): 1 a number, 2..4 an f32s of that many (a vector), 15
+// anything else
+uint8_t valueShape(V v) {
+  if (isNum(v)) return 1;
+  if (!is(v, K::Buf)) return 15;
+  Buf* b = as<Buf>(v);
+  return b->et == 'f' && !b->gone && b->n >= 2 && b->n <= 4 ? (uint8_t)b->n : 15;
+}
+// Operand `which`'s nibble in s: v's shape, or 15 once it has been two (racy between isolates: feedback only)
+void noteShape(uint8_t* s, int which, V v) {
+  uint8_t sh = __atomic_load_n(s, __ATOMIC_RELAXED);
+  int was = sh >> (4 * which) & 15, now = valueShape(v);
+  if (was != now) __atomic_store_n(s, uint8_t((sh & ~(15 << (4 * which))) | (was ? 15 : now) << (4 * which)), __ATOMIC_RELAXED);
+}
 static V rt_binop(V a, V b, uint64_t op) {
+  if (u32 ic = u32(op >> O_SITE_SHIFT); ic && ic < MAXIC) noteShape(&icSaw[ic], 0, a), noteShape(&icSaw[ic], 1, b);
+  op &= (1u << O_SITE_SHIFT) - 1;
   static const char* ops[] = {"+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&", "|", "^", "<<", ">>"};
   if (op & O_W64) {  // (a string under + still concatenates)
     if ((op & 31) == O_ADD && (is(a, K::Str) || is(b, K::Str))) return rt_binop(a, b, O_ADD);
@@ -801,6 +867,7 @@ void isolateMark(void (*mark)(V)) {
 }
 static V rt_geti(V a, V i);
 static V rt_seti(V a, V i, V v);
+static V vecSetField(V o, uint64_t s, V v);
 void* boundCode;
 // o.m as a value: a closure over [o, m] whose function takes what m does (less self) and runs boundCode, which calls
 // m's code with o as self. A new one each time (m's parameters may change on a reload).
@@ -813,7 +880,17 @@ static V boundMethod(V o, Fn* m) {
   c->fn = b, c->n = 2, c->env()[0] = o, c->env()[1] = box(m);
   return box(c);
 }
+enum { SAW_INST = 1, SAW_MAP = 2, SAW_VEC = 4, SAW_OTHER = 8 };
+uint8_t arithShapes(int ic) { return ic > 0 && ic < MAXIC ? __atomic_load_n(&icSaw[ic], __ATOMIC_RELAXED) : 0; }
+uint8_t fieldSaw(int ic) { return ic > 0 && ic < MAXIC ? __atomic_load_n(&icSaw[ic], __ATOMIC_RELAXED) & 15 : 0; }
+static void noteSaw(IC* ic, V o) {
+  ptrdiff_t i = ic - vm->ics;
+  if (i <= 0 || i >= MAXIC) return;
+  uint8_t b = is(o, K::Inst) ? SAW_INST : is(o, K::Map) ? SAW_MAP : is(o, K::Buf) && valueShape(o) - 2u < 3 ? SAW_VEC : SAW_OTHER;
+  if (!(icSaw[i] & b)) __atomic_fetch_or(&icSaw[i], b, __ATOMIC_RELAXED);
+}
 static V rt_getf(V o, uint64_t s, IC* ic) {
+  if (ic) noteSaw(ic, o);
   if (is(o, K::Map)) return rt_geti(o, mapKey(s));
   if (is(o, K::Inst)) {
     Inst* in = as<Inst>(o);
@@ -826,11 +903,15 @@ static V rt_getf(V o, uint64_t s, IC* ic) {
       }
       return result;
     }
-    if (const V* d = in->cls->declared((int)s)) return *d;  // never assigned (or declared since it was made): the default
+    if (const V* d = in->cls->declared((int)s)) {  // never assigned (or declared since it was made): the default
+      if (ic) noteDefault(ic, header(in), *d);
+      return *d;
+    }
     if (Fn* m = in->cls->find((int)s); m && (int)s != invariantSym()) return boundMethod(o, m);  // a method, as a value
     if (in->cls->closed()) ERR("@no-field %s has no field '%s'", symName(in->cls->name).c_str(), symName(s).c_str());
   }
   if (is(o, K::Vec)) return vecField(o, s);
+  if (isF32s(o)) return bufferVectorField(o, s);
   if (isObj(o) && !is(o, K::Inst))
     if (Fn* m = builtin(obj(o)->kind, s)) return boundMethod(o, m);  // xs.push as a value
   std::string hint = is(o, K::List) || is(o, K::Str) ? memberHint(obj(o)->kind, symName(s), false, is(o, K::List) ? "l" : "s") : "";
@@ -850,10 +931,12 @@ void reshape(Class* c) {
 static V rt_setf(V o, uint64_t s, V v, IC* ic) {
   bool outside = s & SETF_OUTSIDE;
   s &= ~SETF_OUTSIDE;
+  if (ic) noteSaw(ic, o);
   if (is(o, K::Map)) return rt_seti(o, mapKey(s), v);
   if (is(o, K::Vec))  // (a variable's: the compiler makes v.x = e v = a new vector, where it knows v is one)
     ERR("@type a vector is a value, and doesn't change: v.%s = e on a variable declared one (var v: %s) makes it a new one; else write the whole vector (%s(...))",
         symName(s).c_str(), typeName(o), typeName(o));
+  if (isF32s(o)) return vecSetField(o, s, v);
   if (!is(o, K::Inst)) ERR("@no-field cannot set field '%s' on %s", symName(s).c_str(), typeName(o));
   Inst* in = as<Inst>(o);
   touch(in);  // in a transaction: saved before its first change (the cache isn't filled, so every store comes here)
@@ -1065,6 +1148,20 @@ static void* padded(Fn* f, V* w, int have) {
   return padStub(f->arity);
 #endif
 }
+// A new instance of class c, every slot ABSENT, as rt_prep makes one before its init (the optimizing tier's NEWINST,
+// whose code checked c is a class with no collection fields' initializers: its construction's cache was filled)
+static V rt_newinst(V c) {
+  Class* k = as<Class>(c);
+  if (!__atomic_load_n(&k->ihdr, __ATOMIC_ACQUIRE)) {
+    Locked g(layoutMu);
+    reshape(k);
+  }
+  u32 cap = instCap(k);
+  Inst* in = make<Inst>(cap * 8);
+  in->cls = k, in->cid = k->id, in->nslots = (uint16_t)cap, in->slots = in->inl();
+  for (V* p = in->slots; p < in->slots + cap; p++) __atomic_store_n(p, ABSENT, __ATOMIC_RELAXED);
+  return box(in);
+}
 static void* rt_prep(V* w, uint64_t n, uint64_t sym, V sup, IC* ic) {
   V r = w[0];
   Fn* f = nullptr;
@@ -1080,7 +1177,7 @@ static void* rt_prep(V* w, uint64_t n, uint64_t sym, V sup, IC* ic) {
     else if (is(r, K::Inst)) f = as<Inst>(r)->cls->find(sym);
     else if (isObj(r)) f = builtin(obj(r)->kind, sym);
     if (!f && (int)sym == invariantSym()) {  // no invariant to check: the receiver is the result
-      if (ic && is(r, K::Inst) && !sup) *ic = {header(obj(r)), (uint64_t)identCode};
+      if (ic && is(r, K::Inst) && !sup) *ic = {header(obj(r)), (uint64_t)identCode}, icLogged(ic);
       return identCode;
     }
     if (!f) {
@@ -1225,6 +1322,7 @@ V fiberCall(Fiber* f) {
   return is(f->fn, K::Clo) ? vmCall(as<Clo>(f->fn)->fn->code, {f->fn, f->val}) : vmCall(as<Fn>(f->fn)->code, {f->val});
 }
 V newFiber(V fn) {
+  testBail();  // (a warm test: in a process of its own)
   Fn* f = is(fn, K::Clo) ? as<Clo>(fn)->fn : is(fn, K::Fn) ? as<Fn>(fn) : (ERR("@fiber fiber() expects a function"), nullptr);
   if (f->arity - is(fn, K::Clo) > 1) ERR("@arity a fiber's function takes at most one parameter (the first value sent)");
   Fiber* b = make<Fiber>();
@@ -1233,6 +1331,7 @@ V newFiber(V fn) {
   return box(b);
 }
 V fiberResume(V fv, V v) {  // run fv until it yields (giving the yielded value) or returns (its result)
+  testBail();  // (a warm test: in a process of its own)
   Fiber* f = as<Fiber>(fv);
   if (f->state == FIB_DONE) ERR("@fiber resume of a finished fiber");
   if (f->state == FIB_RUNNING) ERR("@fiber resume of a running fiber");
@@ -1259,6 +1358,7 @@ V fiberResume(V fv, V v) {  // run fv until it yields (giving the yielded value)
   return std::exchange(f->val, NIL);
 }
 V rt_yield(V v) {
+  testBail();  // (a warm test: in a process of its own)
   bool handled;
   V r = effYield(v, &handled);  // a handler answers in place; otherwise this code must be allowed to yield
   if (handled) return r;
@@ -1330,7 +1430,8 @@ static void rt_poll() {
   if (isolateCancelled()) __atomic_store_n(&vm->poll, 0, __ATOMIC_RELAXED), ERR("@cancelled cancelled: this isolate's task was cancelled (t.cancel())");
   if (isolateStopped()) __atomic_store_n(&vm->poll, 0, __ATOMIC_RELAXED), ERR("@isolate stopped: the isolate that started this one ended with an error");
   u32 bits = __atomic_load_n(&vm->poll, __ATOMIC_RELAXED);
-  if (bits & ~(8u | 128u)) __atomic_fetch_add(&pollEpoch, 1u, __ATOMIC_RELAXED);  // code may run here (see fut.h)
+  if (bits & 256) __atomic_fetch_and(&vm->poll, ~256u, __ATOMIC_RELAXED), causalPay();  // (fut --causal: see profile.cpp)
+  if (bits & ~(8u | 128u | 256u)) __atomic_fetch_add(&pollEpoch, 1u, __ATOMIC_RELAXED);  // code may run here (see fut.h)
   if (bits & 16) isolateReloadPoint();  // a reload stops this isolate
   if (bits & 8) isolateYield();         // a pool isolate's turn is up
   if (bits & 64) isolateExitPoint();     // (wasm threads) a worker thread asked the main one to end the process
@@ -1601,6 +1702,40 @@ static V vecField(V o, uint64_t s) {
   for (int i = 0; i < k; i++) c[i] = b->c[at[i]];
   return newVec(c, k, b->half());
 }
+static V bufferVectorField(V o, uint64_t s) {
+  int at[4], count = swizzle((int)s, at);
+  Buf* b = bufLive(o);
+  if (count < 0) ERR("@no-field %s has no field '%s'", typeName(o), symName(s).c_str());
+  float values[4];
+  for (int i = 0; i < count; ++i) {
+    if ((size_t)at[i] >= b->n)
+      ERR("@no-field .%s of an f32s of %zu: it has no %c", symName(s).c_str(), b->n, symName(s)[i]);
+    values[i] = reinterpret_cast<const float*>(b->p)[at[i]];
+  }
+  if (count == 1) return box((double)values[0]);
+  Buf* result = newBuf('f', count);
+  memcpy(result->p, values, count * sizeof(float));
+  return box(result);
+}
+// v.x = e, v.zy = w: an f32s's components set in place, as v[i] = e sets one (each rounded to an f32). (A gpu fn's
+// v.x = e makes a copy instead: vec@set.)
+static V vecSetField(V o, uint64_t s, V v) {
+  int at[4], k = swizzle((int)s, at);
+  Buf* b = bufLive(o);
+  if (k < 0) ERR("@no-field cannot set field '%s' on %s", symName(s).c_str(), typeName(o));
+  for (int i = 0; i < k; i++) {
+    if ((size_t)at[i] >= b->n) ERR("@no-field .%s of an f32s of %zu: it has no %c to set", symName(s).c_str(), b->n, symName(s)[i]);
+    for (int j = 0; j < i; j++)
+      if (at[j] == at[i]) ERR("@no-field .%s names %c twice: a store sets each component once", symName(s).c_str(), symName(s)[i]);
+  }
+  if (k == 1) return rt_seti(o, box((double)at[0]), v);
+  if (!isF32s(v) || as<Buf>(v)->n != (size_t)k)
+    ERR("@type .%s = expects an f32s of %d (vec%df), got %s", symName(s).c_str(), k, k, isF32s(v) ? ("an f32s of " + std::to_string(as<Buf>(v)->n)).c_str() : typeName(v));
+  float t[4];
+  memcpy(t, bufLive(v)->p, (size_t)k * sizeof(float));  // (first: v may be o, as in v.xy = v.yx)
+  for (int i = 0; i < k; i++) rt_seti(o, box((double)at[i]), box((double)t[i]));
+  return v;
+}
 static Vec* vecArg(V v, const char* f, int n = 0) {
   if (!is(v, K::Vec)) ERR("@argument %s() expects a vector, got %s", f, typeName(v));
   if (n && as<Vec>(v)->n() != n) ERR("@argument %s() expects a vec%df, got a %s", f, n, typeName(v));
@@ -1660,6 +1795,15 @@ static V v_cross(V v, V w) {
   return newVec(c, 3, x->half());
 }
 // vec3f(0), vec4f(v.xyz, 1): one number for every component, or numbers and vectors whose components add up to n
+static V makeBufferVector(std::initializer_list<V> values) {
+  Buf* buffer = newBuf('f', values.size());
+  float* out = reinterpret_cast<float*>(buffer->p);
+  for (V value : values) *out++ = (float)num(value);
+  return box(buffer);
+}
+static V rt_bufvec2(V x, V y) { return makeBufferVector({x, y}); }
+static V rt_bufvec3(V x, V y, V z) { return makeBufferVector({x, y, z}); }
+static V rt_bufvec4(V x, V y, V z, V w) { return makeBufferVector({x, y, z, w}); }
 static V n_f32x8(V v) {
   if (isVecOf(v, F32_LANES)) return v;
   float x = (float)vnum(v, "f32x8");
@@ -2050,6 +2194,16 @@ static V n_parseJson(V s) {
   if (!is(s, K::Str)) ERR("@argument parseJson() expects a string, got %s", typeName(s));
   return fromJs(std::string(as<Str>(s)->sv()), false);
 }
+// explainCode(code) -> {code, rule, fix} | nil: an error or warning code's (fut explain's), for tools written in fut
+static V n_explainCode(V c) {
+  if (!is(c, K::Str)) ERR("@argument explainCode() expects a string, got %s", typeName(c));
+  std::string code(as<Str>(c)->sv());
+  const char* rule = codeRule(code);
+  if (!*rule) return NIL;
+  Map* m = make<Map>();
+  mapPut(m, "code", box(newStr(code))), mapPut(m, "rule", box(newStr(rule))), mapPut(m, "fix", box(newStr(codeFix(code))));
+  return box(m);
+}
 static V n_sleep(V v) { return sleepFor(NUMARG(v, "sleep")), NIL; }
 // floor and sqrt of a number, or of each of a vector's (an f32s') numbers, as WGSL's
 template <double (*F)(double)> static V eachOf(V v, const char* f) {
@@ -2163,8 +2317,11 @@ void rtInit() {
   h[H_GPUVALUE] = (void*)rt_gpuValue;
   h[H_STACK_ONLY] = (void*)rt_stack_only;
   h[H_SUM32] = (void*)rt_sum32;
+  h[H_NEWINST] = (void*)rt_newinst;
+  h[H_BUFVEC2] = (void*)rt_bufvec2, h[H_BUFVEC3] = (void*)rt_bufvec3, h[H_BUFVEC4] = (void*)rt_bufvec4;
   memcpy(vm->helpers, h, sizeof h);  // H_FFI and H_HOT: platformInit
   vm->helpers[H_FORMAT] = (void*)rt_format;
+  profileInit();
   identCode = callable<+[](V self) { return self; }>();
   platformInit();
   txnInit();
@@ -2189,7 +2346,7 @@ void rtInit() {
   native<+[](V v) { return box(is(v, K::Wide) ? (double)(int32_t)as<Wide>(v)->v : toInt32(NUMARG(v, "i32"), true, true)); }>("i32@wrap");
   wideInit();
   native<n_floor>("floor"), native<n_sqrt>("sqrt"), native<newFiber>("fiber");
-  native<n_time>("time"), native<n_json>("json"), native<n_parseJson>("parseJson");
+  native<n_time>("time"), native<n_json>("json"), native<n_parseJson>("parseJson"), native<n_explainCode>("explainCode"), native<+[]() -> V { return box(newStr(canonicalPath(mainFile))); }>("programPath");
   native<n_args>("args"), native<n_listDir>("listDir"); native<n_arity>("arity"), native<n_spreadCall>("call@spread"), native<n_spreadAdd>("spread@add"), native<n_spreadPrint>("spread@print");
   method<+[](V f) { return fiberResume(f, NIL); }>(K::Fiber, S_resume), method<fiberResume>(K::Fiber, S_send);
   method<+[](V f) { return boxb(as<Fiber>(f)->state == FIB_DONE); }>(K::Fiber, S_done);

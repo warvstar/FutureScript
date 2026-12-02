@@ -55,6 +55,8 @@ FORWARD(int64_t, 0, fg_buffer, (int64_t g, const void* data, int64_t bytes, int 
 FORWARD_VOID(fg_write, (int64_t g, int64_t buf, const void* data, int64_t bytes), (g, buf, data, bytes))
 FORWARD_VOID(fg_writeAt, (int64_t g, int64_t buf, int64_t offset, const void* data, int64_t bytes), (g, buf, offset, data, bytes))
 FORWARD_VOID(fg_copy, (int64_t g, int64_t src, int64_t srcOffset, int64_t dst, int64_t dstOffset, int64_t bytes), (g, src, srcOffset, dst, dstOffset, bytes))
+FORWARD_VOID(fg_site, (int64_t g, int64_t buf, const char* site), (g, buf, site))
+FORWARD_VOID(fg_label, (int64_t g, int64_t pipeline, const char* name), (g, pipeline, name))
 FORWARD(int64_t, -1, fg_read, (int64_t g, int64_t buf, void* out, int64_t bytes), (g, buf, out, bytes))
 FORWARD(int, 0, fg_frameto, (int64_t g, const char* colors, int64_t depth, int rgb), (g, colors, depth, rgb))
 FORWARD(int64_t, 0, fg_texture, (int64_t g, int w, int h, const char* format, int levels), (g, w, h, format, levels))

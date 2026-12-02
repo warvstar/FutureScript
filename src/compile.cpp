@@ -131,12 +131,15 @@ Sources installed, replaced;
 const Sources* overlay;
 std::unordered_map<int, uint64_t> varText;
 std::unordered_map<std::string, CodeUnit*> invBodies;
+std::vector<CodeUnit*> testBodies;                          // -w: the test bodies the last compile installed
+std::unordered_map<std::string, uint64_t> testsSeen;  // -w: each test's hash, as the last compile had it
 #endif
 
 struct Compiler : Gen, Namespaces {
   Compiler() : Namespaces(installedNames) {}
   Fun lamOuter;  // tiering a lambda: the stand-in for the function it was made in (Tier::capLocals)
   bool reload = false, echo = false, tiering = false, topTry = false, testing = false;  // testing: compile `test` blocks
+  bool watching = false;  // -w (watchTests): test blocks compiled for a reload to run, not for fut test
   std::vector<TestCase> tests;
   std::string owner;
   Navigation* nav = nullptr;
@@ -262,7 +265,7 @@ struct Compiler : Gen, Namespaces {
   std::vector<int> inits;                   // top-level vars initialised by this chunk
   struct Extern { int sym; void* fn; std::string sig; char ret; bool pure, rt = false; std::string stub; };  // pure: declared `!`, performs nothing; rt: fn is the runtime's Fn; stub: what a call raises (a module this build doesn't load)
   std::vector<Extern> externs;
-  std::string patched, added, removed, reset;  // for the reload log
+  std::string patched, added, removed, reset, retested;  // for the reload log
   std::vector<std::string> changedBodies;      // functions whose body this compile replaced or moved
   std::unordered_map<std::string, std::vector<int>> pubs;  // file -> its top-level names marked `pub`
   std::vector<char> pubSym;                                 // by (prefixed) symbol: declared `pub`
@@ -1193,7 +1196,7 @@ struct Compiler : Gen, Namespaces {
     mix(F->nreg), mix(F->nfreg), mix(F->depth);
     for (auto& l : F->locals) mix(l.sym), mix(l.home);
     lp.ord = F->inl ? -1 : (int)F->loopSigs.size();  // (an inlined callee's loop: no OSR into it, nor REENTER)
-    if (!F->inl) F->loopSigs.push_back(sig);
+    if (!F->inl) F->loopSigs.push_back(sig), F->loopOuter.push_back(F->loop ? F->loop->ord : -1);
     lp.outer = F->loop, lp.label = F->loopLabel, F->loopLabel = -1;
     lp.tries = F->tries.size(), lp.atomics = F->atomics, lp.handles = F->handles, loopBegin(lp);
   }
@@ -1553,6 +1556,9 @@ struct Compiler : Gen, Namespaces {
     int n = exprList(')', false, tiering ? nullptr : &args, &origins, true);
     if (n < 0) return spreadCall(base, 0), effRecord('c', cls, std::move(origins));
     if (!tiering) callSites.push_back({-1, std::move(args), file, srcStart, cls, at, line});  // checked once every class is known
+#if FUT_OPT_TU
+    if (inlineConstruct(base, n)) return effRecord('c', cls, std::move(origins));
+#endif
     constructCall(base, n);
     effRecord('c', cls, std::move(origins));
   }
@@ -1711,6 +1717,57 @@ struct Compiler : Gen, Namespaces {
     inlineBody(*t, slots(base, n + 1));
     return true;
   }
+  // C(args) where tier 1's cache saw class C (filled only for a class with no collection fields to make, and an init
+  // that takes them all): behind a check of the class (a failure resumes pass 2 before it), a new instance (NEWINST)
+  // and init's body with self = it; the instance is the result, which Passes::scalarize takes apart where it goes
+  // nowhere. Pass 2 does the same behind a test of the class, else constructs.
+  bool inlineConstruct(int base, int n) {
+    tick();
+    if (generic) {
+      auto at = ctorAt.find(seq - 1);
+      if (at == ctorAt.end()) return false;
+      Tier* t = (Tier*)at->second.init;
+      Cond miss{fn.branch({.sub = ir::C_CLASS_ID, .a = fn.read(1000 + base), .k = at->second.id})};
+      if (t) miss.push_back(fn.branch({.sub = ir::C_EPOCH, .flags = 1, .k = pollEpoch}));
+      newInstance(t, base, n, at->second.hdr, at->second.cls);
+      Cond done{fn.jumpFwd()};
+      fn.label(miss);
+      noTick = true, constructCall(base, n), noTick = false;
+      fn.label(done);
+      F->calls = true;
+      tick();
+      return true;
+    }
+    int ic = ctorSite();
+    if (!ic || stepsOn || pass != 1 || !speculate) return false;
+    const IC& c = vm->ics[ic];
+    if (c.key == ~0ull || !c.val || !is((V)c.key, K::Class)) return false;  // (EMPTY: never filled)
+    Class* k = as<Class>((V)c.key);
+    Tier* t = nullptr;
+    if (k->find(S_init)) {
+      for (auto& [q, u] : tiers)
+        if (u.stub == (CodeUnit*)c.val && u.cls >= 0 && u.init) t = inlinable(u) ? &u : nullptr;
+      if (!t) return false;
+    } else if (n) return false;
+    ctorN++;  // (constructCall's count of the sites, as it isn't called)
+    uint64_t hdr = __atomic_load_n(&k->ihdr, __ATOMIC_ACQUIRE);
+    ctorAt[seq - 1] = {t, k->id, hdr, k};
+    targets[seq - 1].push_back(fn.branch({.sub = ir::C_CLASS_ID, .a = fn.read(1000 + base), .k = k->id}));
+    if (t) beforeInline();
+    newInstance(t, base, n, hdr, k);
+    afterCall();
+    return true;
+  }
+  void newInstance(Tier* t, int base, int n, uint64_t hdr, Class* k) {
+    int o = Gen::add({.op = ir::NEWINST, .a = fn.read(1000 + base), .k = (int64_t)hdr});
+    newInstClass[o] = k;
+    std::vector<int> args = slots(base, n + 1);
+    args[0] = o;
+    F->depth = base;
+    fn.write(NEWV, o);  // (read back after init: a failure in it resumes pass 2 in its copy, past pass 2's NEWINST)
+    if (t) inlineBody(*t, std::move(args), false);
+    wr(0, fn.read(NEWV));
+  }
   // pass 2 where pass 1 inlined a polymorphic call: each way's body behind its headers' tests, in pass 1's order (so
   // their ticks are pass 1's), and the call if a poll ran code or none matched
   bool inlineWays(const Ways& ways, int base, int n, int sym) {
@@ -1745,7 +1802,8 @@ struct Compiler : Gen, Namespaces {
     const char *sEnd = prevEnd, *sSrc = srcStart;
     std::string sFile = file;
     auto sFF = fieldFeedback;
-    auto sIF = indexFeedback;
+    auto sIF = indexFeedback, sKF = ctorFeedback;
+    auto sAF = arithFeedback;
     auto sCF = callFeedback;
     auto sLF = lambdaFeedback;
     size_t sLN = lambdaN;
@@ -1754,14 +1812,14 @@ struct Compiler : Gen, Namespaces {
     int sPin = pinLine;
     inlineBegin(nm, t.file, std::move(args));
     srcStart = t.text.c_str(), lx = Lexer{srcStart, t.line}, file = t.file, pinLine = 0, hasLit = false;
-    fieldFeedback = &t.fieldSites, indexFeedback = &t.indexSites, callFeedback = &t.callSites, lambdaFeedback = nullptr;
+    fieldFeedback = &t.fieldSites, indexFeedback = &t.indexSites, ctorFeedback = &t.ctorSites, arithFeedback = &t.arithSites, callFeedback = &t.callSites, lambdaFeedback = nullptr;
     next(), next(), next();  // fn name (
     Fun g;
     g.inl = true, g.self = F->self;
-    bool calls = (function(g, t.cls, false, nm, t.stub, t.fn), g.calls);
+    bool calls = (function(g, t.cls, t.init, nm, t.stub, t.fn), g.calls);
     inlineEnd();
     lx = sLx, prev = sPrev, cur = sCur, prevEnd = sEnd, srcStart = sSrc, file = sFile, pinLine = sPin, hasLit = sLit, lit = sLitV;
-    fieldFeedback = sFF, indexFeedback = sIF, callFeedback = sCF, lambdaFeedback = sLF, lambdaN = sLN;
+    fieldFeedback = sFF, indexFeedback = sIF, ctorFeedback = sKF, arithFeedback = sAF, callFeedback = sCF, lambdaFeedback = sLF, lambdaN = sLN;
     F->calls = F->calls || calls;
     if (after) afterCall();
   }
@@ -3085,6 +3143,7 @@ struct Compiler : Gen, Namespaces {
     static const int S_discard = intern("discard");
     if (gpuBody && at(T_ID) && cur.sym == S_discard && resolve(F, cur.sym).k == LV_NONE) return next(), false;  // (a fragment's: wgsl.cpp)
     if (at('{')) return block(), false;
+    if ((F->profHome >= 0 || F->top) && profilePass == PASS_COUNTS && !gpuBody && !tiering) profLine(cur.line);  // (allocation sites: profile.cpp)
     if (at(T_ID) && cur.sym == S_parallel && peek().t == T_ID && peek().sym == K_for) return next(), parallelFor(), false;
     if (at(T_ID) && cur.sym == S_shared && peek().t == T_ID && peek().sym == K_var && !peek().nl) return next(), sharedVar(), false;
     if (at(T_ID) && cur.sym >= NKW && peek().t == ':') {  // outer: for x in xs { ... break outer }
@@ -3352,7 +3411,7 @@ struct Compiler : Gen, Namespaces {
   template <class After> TryAt tryBlock(After after) {
     TryAt t = tryBegin();
     F->tries.push_back(t.r), block(), F->tries.pop_back();
-    after(), tryCatch(t);
+    after(), tryCatch(t), profCatch();
     F->facts.reset(), F->live = true, F->depth = t.r;
     return t;
   }
@@ -3500,15 +3559,17 @@ struct Compiler : Gen, Namespaces {
     ExpectSite s{file, "", "", "", line};
     const char* start = tokStart(cur);
     bool throws = s.throws = atKw(S_throws) && peekIs('{'), prints = atKw(S_prints) && peekIs('{'), lnum = false;
-    bool allocs = atKw(S_allocs) && peekIs('{');
+    static const int stepsSym = intern("steps");
+    bool steps = cur.t == T_ID && cur.sym == stepsSym && peekIs('{');
+    bool allocs = (atKw(S_allocs) && peekIs('{')) || steps;
     int lh = NOH;
-    if (allocs) {  // how many objects the block allocated (gcAllocations)
+    if (allocs) {  // how many objects the block allocated (gcAllocations), or steps it took (fuel.cpp)
       next();
-      callNative("allocs@begin", false);
+      callNative(steps ? "steps@begin" : "allocs@begin", false);
       int a = slot();
       st(0, a), block(), ld(0, a), F->depth = a;
-      callNative("allocs@end", true);
-      s.left = "allocs { ... }";
+      callNative(steps ? "steps@end" : "allocs@end", true);
+      s.left = steps ? "steps { ... }" : "allocs { ... }";
     } else if (prints) {  // what print() wrote inside, as a string; a throw stops the capture and goes on
       next();
       callNative("capture@begin", false);
@@ -3531,7 +3592,7 @@ struct Compiler : Gen, Namespaces {
       singleComparison();
       s.op = opOf(t), s.right.assign(rs, prevEnd);
       if (prec(cur.t) && !(part && at(T_AND))) {  // `expect a == b || c`: one condition, checked for truthiness
-        if (throws || prints || allocs) fail("@syntax expect %s { } compares with one value", throws ? "throws" : prints ? "prints" : "allocs");
+        if (throws || prints || allocs) fail("@syntax expect %s { } compares with one value", throws ? "throws" : prints ? "prints" : steps ? "steps" : "allocs");
         mv(1, 0), ld(0, ls), binop(s.op);
         bool n = false;
         int h = NOH;
@@ -3540,7 +3601,7 @@ struct Compiler : Gen, Namespaces {
     } else if (!throws && !prints && !allocs) binRest(part ? 3 : 1, lnum, lh), st(0, ls), s.left.assign(start, prevEnd), imm(0, NIL);
     else imm(0, NIL);
     st(0, slot());
-    s.text = throws || prints || allocs ? (throws ? "throws { ... }" : prints ? "prints { ... }" : "allocs { ... }") + std::string(afterLeft, prevEnd)
+    s.text = throws || prints || allocs ? (throws ? "throws { ... }" : prints ? "prints { ... }" : steps ? "steps { ... }" : "allocs { ... }") + std::string(afterLeft, prevEnd)
                                         : std::string(start, prevEnd);
     imm(0, box((double)expectSite(std::move(s)))), st(0, siteAt);
     callWindow(base, 3, 0, false);
@@ -3862,6 +3923,7 @@ struct Compiler : Gen, Namespaces {
     }
     for (int i = 0; i < arity; i++) param(i, homes[i]);
     if (traceOn && !editorCheck && !f.test && !(f.lambda && owner.empty())) traceTouch(traceMark(f.lambda ? owner : nm));  // fut test: it ran
+    int profId = profilePass >= 0 && !f.test && !tiering && !editorCheck && !nav && profileWants(f.lambda ? (owner.empty() ? std::string("fn") : owner) + "@" + std::to_string(textLine) : nm) ? profileFn(f.lambda, nm, textLine) : -1;
     for (int i = first; i < arity && i < ARG_REGS; i++)
       if (f.spec >> (i - first) & 1) f.guard.push_back(i), prove(homes[i]);
     for (size_t i = 0; i < ptys.size(); i++) {  // tier 2: a number parameter its entry guard proved needs no check
@@ -3878,22 +3940,30 @@ struct Compiler : Gen, Namespaces {
     std::string tierKey = f.lambda ? "fn@" + std::to_string((uintptr_t)stub) : nm;  // (a lambda's: each compile's its own)
     bool lamTier = f.parVar < 0 && !owner.ends_with(".inv@") && !lx.internal && *textAt == (f.arrow ? '{' : '(');  // (not a contract's)
     bool gpuRun = gpuBody && cls < 0 && !f.lambda && !f.test && !tiering && !nav && !editorCheck;
-    if ((!f.lambda || lamTier) && !f.test && !tiering && !noTier && !editorCheck && !gpuRun)
-      hotCounter(tier = tierFor(tierKey), first, homes);
+    // (causal: f's calls are timed in whatever tier runs them, tier 2's and code that inlines f too, so f runs as fast
+    // as it does unprofiled; ablated, timed: tier 1, never inlined)
+    bool causal = causalSpeedup >= 0 && nm == causalName && cls < 0 && !f.lambda && !f.test && !nav && !editorCheck && !gpuBody;
+    bool ablated = ablateAs >= 0 && nm == ablateName && cls < 0 && !f.lambda && !f.test && !tiering && !nav && !editorCheck && !gpuBody;
+    if ((!f.lambda || lamTier) && !f.test && !tiering && !noTier && !editorCheck && !gpuRun && profId < 0 && !ablated)
+      hotCounter(tier = tierFor(tierKey), first, homes), seedHot(tier, tierKey);
     if (gpuRun) gpuCall(nm, ptys);
+    if (ablated || causal) ablateCall(nm, ptys, causal);
+    if (!evidenceName.empty() && nm == evidenceName && cls < 0 && !f.lambda && !f.test && !tiering && !nav && !editorCheck && !gpuBody) evidenceCall(nm, ptys);
     if (!f.arrow) block();
     else scope([&] { while (!accept('}')) at(T_EOF) ? fail("@syntax expected '}'") : item(Statement, [&] { stmt(); }); });
     if (f.live) f.retNum = false;  // can end without a return: returns nil
+    if (profId >= 0 && f.lambda) profileSpan(profId, textLine + (int)std::count(textAt, prevEnd, '\n'), lineHash(lineOf(textAt), prevEnd));
     lastOpt = opt | rest << 8;  // (after the body: a lambda in it sets its own)
     if (f.inl) return finish(), F = outer, arity;  // (inlined: its code is in the caller's)
     pend.push_back({stub, fn, arity | opt << 16 | rest << 24, finish(), owner, f.lambda || f.test, {}, envFor(file)});  // a test body is installed like a lambda; arity: as shapeOf
     if (tier && (f.lambda || spans[nm].end)) {
       Span sp = f.lambda ? Span{textAt, prevEnd, textLine} : spans[nm];
       pend.back().tier = {nm, std::string(sp.start, sp.end), file, sp.line, cls, cls < 0 && !f.lambda ? intern(nm) : -1, init, stub, nullptr, nullptr, fn, false};
-      pend.back().tier.fieldSites = std::move(f.fieldSites), pend.back().tier.indexSites = std::move(f.indexSites);
+      pend.back().tier.fieldSites = std::move(f.fieldSites), pend.back().tier.indexSites = std::move(f.indexSites), pend.back().tier.ctorSites = std::move(f.ctorSites);
+      pend.back().tier.arithSites = std::move(f.arithSites);
       pend.back().tier.callSites = std::move(f.callSites);
       Tier& nt = pend.back().tier;
-      nt.pollSites = std::move(f.pollSites), nt.loopSigs = std::move(f.loopSigs), nt.pairs = (f.maxreg + 1) / 2, nt.fpairs = (f.maxfreg + 1) / 2;
+      nt.pollSites = std::move(f.pollSites), nt.loopSigs = std::move(f.loopSigs), nt.loopOuter = std::move(f.loopOuter), nt.pairs = (f.maxreg + 1) / 2, nt.fpairs = (f.maxfreg + 1) / 2;
 #if __x86_64__
       nt.pairs = f.maxreg;  // (x86_64 saves its homes one at a time: OSR's stub restores exactly those)
 #endif
@@ -3915,7 +3985,7 @@ struct Compiler : Gen, Namespaces {
         }
         return n;
       };
-      if (!f.lambda && !inv && !init && !f.noRegs && !edecl && !spec && f.lambdaSites.empty() && sp.end - sp.start - f.typeChars - commentChars() < 600) {
+      if (!f.lambda && !inv && !f.noRegs && !edecl && !spec && f.lambdaSites.empty() && sp.end - sp.start - f.typeChars - commentChars() < 600) {
         auto word = [&](const char* w) {  // (a whole word anywhere in it: forms inlining leaves out)
           for (size_t at = nt.text.find(w), n = strlen(w); at != std::string::npos; at = nt.text.find(w, at + 1))
             if ((at == 0 || !idc(nt.text[at - 1])) && (at + n >= nt.text.size() || !idc(nt.text[at + n]))) return true;
@@ -4099,6 +4169,22 @@ struct Compiler : Gen, Namespaces {
     }
     pend.push_back({(CodeUnit*)fn->code, fn, 2, finish(), q, true, {}, envFor(file)});
     F = outer;
+  }
+  // fut --profile: the function's entry in the profile (profile.cpp), counted from here. A named function's is
+  // keyed by its lines' hash, as fut map's; a lambda's, named owner@line, gets its hash once its body is compiled.
+  const char* lineOf(const char* p) { while (p > srcStart && p[-1] != '\n') p--; return p; }
+  static std::string lineHash(const char* a, const char* b) {  // lines a.. through the one b is on, as fut map hashes them
+    while (*b && *b != '\n') b++;
+    return ::lineHash(std::string_view(a, b - a + (*b == '\n')), 1, 1 << 30);
+  }
+  int profileFn(bool lambda, const std::string& nm, int line) {
+    u32 id;
+    if (lambda) id = profileEntry(file, (owner.empty() ? std::string("fn") : owner) + "@" + std::to_string(line), line, line, "");
+    else {
+      Span& sp = spans[nm];
+      id = sp.end ? profileEntry(file, nm, sp.line, sp.endLine, lineHash(lineOf(sp.start), sp.end - 1)) : profileEntry(file, nm, cur.line, cur.line, "");
+    }
+    return profIn(id), (int)id;
   }
   bool unchanged(const std::string& q) {  // incremental reload: skip a body whose text and environment match
     present.push_back(q);
@@ -4397,6 +4483,7 @@ struct Compiler : Gen, Namespaces {
     function(f, -1, false, "test \"" + nm + "\"", stub, nullptr);
     if (tc.pending.empty()) tc.code = stub;
     else pend.resize(np), rewind(after);
+    if (watching && tc.code) pend.back().owner = "test@";  // (its body: the last one function() added; see testBodies)
     testMissing = missing, owner = std::move(so), testRefs = std::move(sr);
     tests.push_back(std::move(tc));
   }
@@ -4634,7 +4721,8 @@ struct Compiler : Gen, Namespaces {
         topTry |= tryWord(t) && open.empty();  // a try in top-level code
         if (!editorCheck && t.t == T_ID && !stepsOn) {  // names budget or stepCount: instrument the code (fuel.cpp)
           static const int b = intern("budget"), c = intern("stepCount");
-          stepsOn = t.sym == b || t.sym == c;
+          static const int st = intern("steps");
+          stepsOn = t.sym == b || t.sym == c || (t.sym == st && p.t == T_ID && p.sym == S_expect);  // (and expect steps { })
         }
         if (t.t == T_ID && t.sym == S_pub && !depth) {
           Lexer s = L;
@@ -4854,6 +4942,34 @@ struct Compiler : Gen, Namespaces {
     stmt();
     lx = outer, cur = c, prev = p, prevEnd = pe;
   }
+  // fut --evidence f: f's body begins `if gpu@evidenceIn() { var r = f(args); return gpu@evidence(f@f32, r, [args]) }`:
+  // the outer call runs f again (its own body this time), then the f32 translation (gpuFits registers it as f@f32)
+  std::deque<std::string> evidenceCalls;
+  void evidenceCall(const std::string& nm, const std::vector<std::pair<int, Ty>>& ptys) {
+    std::string args;
+    for (auto& [s, ty] : ptys) args += (args.empty() ? "" : ", ") + symName(s);
+    std::string base = nm.substr(nm.rfind('.') + 1), sym = std::to_string(intern(nm + "@f32"));
+    const std::string& src = evidenceCalls.emplace_back("if gpu@evidenceIn() { return gpu@evidence(" + sym + ", " + base + "(" + args + "), [" + args + "]) }\n");
+    Lexer outer = lx;
+    Tok c = cur, p = prev;
+    const char* pe = prevEnd;
+    lx = Lexer{src.c_str(), cur.line, true}, next();
+    stmt();
+    lx = outer, cur = c, prev = p, prevEnd = pe;
+  }
+  void ablateCall(const std::string& nm, const std::vector<std::pair<int, Ty>>& ptys, bool causal) {
+    std::string args;
+    for (auto& [s, ty] : ptys) args += (args.empty() ? "" : ", ") + symName(s);
+    std::string base = nm.substr(nm.rfind('.') + 1);
+    const std::string& src = evidenceCalls.emplace_back(causal ? "if causal@in() { return causal@out(" + base + "(" + args + ")) }\n" : ablateAs == 0 ? "if ablate@in() { return ablate@keep(" + base + "(" + args + ")) }\n"
+                                                                      : "if ablate@in() { return ablate@next() }\n");
+    Lexer outer = lx;
+    Tok c = cur, p = prev;
+    const char* pe = prevEnd;
+    lx = Lexer{src.c_str(), cur.line, true}, next();
+    stmt();
+    lx = outer, cur = c, prev = p, prevEnd = pe;
+  }
   std::vector<GpuDecl> gpuDecls;
   std::vector<std::pair<int, GpuInfo>> gpuInfos;
   void gpuDecl() {  // at `fn`, or the stage before it
@@ -4882,8 +4998,11 @@ struct Compiler : Gen, Namespaces {
     fs.push_back(d);
     gpuDecls.push_back({file, srcStart, fs.size() - 1, qualify(n.sym)});
   }
+  struct GpuCand { std::string file; const char* src; GpuFnSrc d; };
+  std::vector<GpuCand> gpuCands;  // fut map --gpu: the top-level plain fns
+  std::vector<GpuFit> gpuFitOut;
   void checkGpu() {
-    if (gpuDecls.empty()) return;
+    if (gpuDecls.empty() && gpuCands.empty()) return;
     std::unordered_set<std::string> stems;
     for (auto& path : gpuOrder) {  // each file's name as a WGSL identifier, made unique: its gpu fns are stem_name
       GpuFile& g = gpuFiles[path];
@@ -4943,6 +5062,92 @@ struct Compiler : Gen, Namespaces {
         }
       });
     }
+    if ((gpuFitWanted || !evidenceName.empty()) && reports.empty()) gpuFits(module);
+  }
+  // fut map --gpu: each gpu fn's exactness, and whether each plain top-level fn could be one: the translator's own
+  // verdict on it (its first error is why not), with its untyped parameters and result as nums
+  void gpuFits(const GpuModule& module) {
+    auto exactOf = [](GpuFit& g, const GpuInfo& r) {
+      if (r.unit) g.exact = gpuExactness(*r.unit, g.exactWhy, g.exactFile, g.exactLine);
+    };
+    for (size_t k = 0; k < gpuDecls.size() && k < gpuInfos.size(); k++) {
+      const GpuFnSrc& f = gpuFiles[gpuDecls[k].file].fns[gpuDecls[k].i];
+      GpuFit g{gpuDecls[k].file, symName(f.sym), f.line, 0};
+      exactOf(g, gpuInfos[k].second);
+      gpuFitOut.push_back(std::move(g));
+    }
+    std::unordered_map<std::string, GpuFile> cand;  // each file's gpu decls, and after its gpu fns, its plain fns
+    std::unordered_map<std::string, size_t> real;   // how many of a file's fns are gpu fns
+    for (auto& c : gpuCands) {
+      auto [it, fresh] = cand.try_emplace(c.file);
+      if (fresh) {
+        if (auto g = gpuFiles.find(c.file); g != gpuFiles.end()) it->second = g->second;
+        it->second.path = c.file, it->second.src = c.src;
+        if (auto a = aliases.find(c.file); a != aliases.end()) it->second.aliases = &a->second;
+        if (it->second.stem.empty()) it->second.stem = "p" + std::to_string(cand.size());
+        real[c.file] = it->second.fns.size();
+      }
+      it->second.fns.push_back(c.d);
+    }
+    GpuModule cmod = [&](const std::string& m) -> const GpuFile* {
+      if (m == "math") return module(m);  // (std/math's functions are the GPU's own)
+      for (auto& [ip, pre] : nsOf)
+        if (pre == m)
+          if (auto it = cand.find(ip); it != cand.end()) return &it->second;
+      if (auto root = pkgRootOf.find(m); root != pkgRootOf.end())
+        if (auto it = cand.find(root->second); it != cand.end()) return &it->second;
+      return module(m);
+    };
+    struct No { std::string file, msg; int line; };
+#if __wasm__  // (no exceptions: a longjmp, as a compile error's)
+    static No noErr;
+    static jmp_buf* noJmp;
+    GpuFail no = [](const GpuFile& in, const char*, int line, const std::string& m) {
+      noErr = No{in.path, m.size() > 1 && m[0] == '@' && m.find(' ') != std::string::npos ? m.substr(m.find(' ') + 1) : m, line};
+      longjmp(*noJmp, 1);
+    };
+#else
+    GpuFail no = [](const GpuFile& in, const char*, int line, const std::string& m) {
+      throw No{in.path, m.size() > 1 && m[0] == '@' && m.find(' ') != std::string::npos ? m.substr(m.find(' ') + 1) : m, line};
+    };
+#endif
+    gpuGuessTypes = true;
+    struct Back { ~Back() { gpuGuessTypes = false; } } back;
+    for (auto& c : gpuCands) {
+      GpuFile& f = cand[c.file];
+      size_t i = real[c.file];
+      while (i < f.fns.size() && f.fns[i].p != c.d.p) i++;
+      GpuFit g{c.file, symName(c.d.sym), c.d.line, 1};
+      std::string was = file;
+      file = c.file;
+      bool evidence = !evidenceName.empty() && qualify(c.d.sym) == intern(evidenceName);
+      file = was;
+      if (!gpuFitWanted && !evidence) continue;
+      auto couldnt = [&](const No& e) {
+        if (evidence) gpuGuessTypes = false, file = c.file, srcStart = c.src, failAt(c.d.p, c.d.line, "@gpu --evidence %s: it couldn't be a gpu fn: %s (%s:%d)", evidenceName.c_str(), e.msg.c_str(), e.file.c_str(), e.line);
+        g.kind = 2, g.why = e.msg, g.whyFile = e.file, g.whyLine = e.line;
+      };
+      auto fit = [&] {
+        GpuInfo info = wgslOf(f, i, cmod, no);
+        exactOf(g, info);
+        if (evidence) gpuInfos.emplace_back(intern(evidenceName + "@f32"), std::move(info));
+      };
+#if __wasm__
+      jmp_buf jb;
+      noJmp = &jb;
+      if (setjmp(jb)) couldnt(noErr);
+      else fit();
+#else
+      try {
+        fit();
+      } catch (No& e) {
+        couldnt(e);
+      } catch (std::exception& e) {
+        g.kind = 2, g.why = e.what(), g.whyFile = c.file, g.whyLine = c.d.line;
+      }
+#endif
+      gpuFitOut.push_back(std::move(g));
+    }
   }
   void topLevel() {
     while (!at(T_EOF)) item(Top, [&] {
@@ -4950,7 +5155,12 @@ struct Compiler : Gen, Namespaces {
       bool trace = traceOn && testing && !editorCheck;
       if (atPub()) next();
       if (skipInvalid(Top)) return;
-      if (atKw(K_fn)) { next(), fnDecl(); if (trace) traceFn(item); return; }
+      if (atKw(K_fn)) {
+        if ((gpuFitWanted || !evidenceName.empty()) && peek().t == T_ID) gpuCands.push_back({file, srcStart, {peek().sym, cur.p, cur.line}});
+        next(), fnDecl();
+        if (trace) traceFn(item);
+        return;
+      }
       if (at(T_ID) && fastFn(cur, peek())) { next(), next(), fastNext = true, fnDecl(), fastNext = false; if (trace) traceFn(item); return; }
       if (at(T_ID) && [&] { Lexer s = lx; return gpuFn(cur, s.next()); }()) { next(); if (skipInvalid(Top)) return; gpuDecl(); if (trace) traceFn(item); return; }
       if (atKw(K_class)) { next(), classDecl(); if (trace) traceClassDecl(item); return; }
@@ -5049,7 +5259,7 @@ struct Compiler : Gen, Namespaces {
     top.top = true, top.noRegs = topTry, top.k.name = "<top>", top.k.file = path, F = &top;
     topLevel();
     if (!modulesPending.empty()) compileFail("waiting for the host to load modules", false);
-    if (testing && !editorCheck && reports.empty()) {
+    if (testing && !watching && !editorCheck && reports.empty()) {
       todosPending(), specProperties();
       if (traceOn) traceFiles();
     }
@@ -5389,6 +5599,7 @@ struct Compiler : Gen, Namespaces {
   // names), apart from what it does for sure. A call of a name no class has as a method may be a map's function (it
   // can't be followed). Channel and task methods do chan, and send may resume a fiber's code.
   std::vector<FnEffects> inferred;
+  std::vector<FnDeep> deepHashes;
   void inferEffects() {
     std::unordered_map<int, int> superOf;
     std::unordered_map<int, std::vector<std::pair<int, std::string>>> named;  // method -> (class, its EffFn key)
@@ -5500,6 +5711,47 @@ struct Compiler : Gen, Namespaces {
       if (!o.may.empty()) for (int m : x.via) o.via.push_back(symName(m));
       for (size_t j = 0; j < e.params.size() && j < 64; j++) if (x.calls >> j & 1) o.params.push_back(symName(e.params[j]));
       inferred.push_back(std::move(o));
+    }
+    // Deep hashes: each function's text, and that of everything it reaches through the calls followed above
+    std::unordered_map<std::string, uint64_t> own;
+    auto textOf = [&](const std::string& k) -> uint64_t {
+      auto [it, fresh] = own.try_emplace(k, 0);
+      if (fresh) {
+        auto sp = spans.find(k);
+        it->second = sp != spans.end() && sp->second.end ? fnv(sp->second.start, sp->second.end) : fnv(k.data(), k.data() + k.size());
+      }
+      return it->second;
+    };
+    for (auto& [k, e] : effFns) {
+      if (k.find('@') != std::string::npos) continue;
+      std::set<std::string> seen{k};
+      std::vector<std::string> todo{k}, to;
+      bool open = false;
+      while (!todo.empty()) {
+        std::string at = std::move(todo.back());
+        todo.pop_back();
+        auto it = effFns.find(at);
+        if (it == effFns.end()) continue;
+        open |= it->second.unknown || it->second.calls;  // (calls a parameter: what runs is the caller's)
+        for (auto& c : it->second.sites) {
+          R x;
+          bool sure;
+          to.clear(), callees(c, x, to, sure), open |= x.unknown;
+          for (auto& n : to) if (seen.insert(n).second) todo.push_back(n);
+        }
+      }
+      uint64_t h = 1469598103934665603ull;
+      for (auto& n : seen) {  // (sorted: the same set gives the same hash)
+        for (unsigned char ch : n) h = (h ^ ch) * 1099511628211ull;
+        h = (h ^ textOf(n)) * 1099511628211ull;
+      }
+      char hex[17];
+      snprintf(hex, sizeof hex, "%016llx", (unsigned long long)h);
+      auto sp = spans.find(k);
+      auto src = sources.find(e.file);
+      bool known = sp != spans.end() && sp->second.end && src != sources.end();
+      int line = known ? sp->second.line : e.line, end = known ? sp->second.endLine : e.line;
+      deepHashes.push_back({e.file, k, line, end, known ? ::lineHash(src->second.code(), line, end) : "", std::string(hex, 12), open});
     }
   }
   void checkClasses() {
@@ -5759,7 +6011,7 @@ struct Compiler : Gen, Namespaces {
 #if FUT_OPT_TU
     osrTier = &t;
 #endif
-    notNum = nonNumbers, tiering = true, file = owner = t.file, fieldFeedback = &t.fieldSites, indexFeedback = &t.indexSites, callFeedback = &t.callSites, lambdaFeedback = &t.lambdas;
+    notNum = nonNumbers, tiering = true, file = owner = t.file, fieldFeedback = &t.fieldSites, indexFeedback = &t.indexSites, ctorFeedback = &t.ctorSites, arithFeedback = &t.arithSites, callFeedback = &t.callSites, lambdaFeedback = &t.lambdas;
     std::deque<Fun> passes;  // (the optimizing tier may parse twice: gen_ir.h's again())
     for (;;) {
       srcStart = t.text.c_str(), lx = Lexer{srcStart, t.line};
@@ -5783,6 +6035,9 @@ struct Compiler : Gen, Namespaces {
     Code& k = pend[0].k;
     bool guarded = !f.guard.empty();
     size_t last = k.c.size() - STUB_UNITS;  // (where a guarded body's deopt branch starts)
+#if FUT_OPT_TU
+    osrAt = k.osrAt;
+#endif
     CodeUnit* body = jitInstall(k);
 #if FUT_OPT_TU
     if (osrLoop >= 0) return osrCode = body, jitCollect(), true;  // (entered only by OSR: tierUpSampled)
@@ -5815,7 +6070,8 @@ struct Compiler : Gen, Namespaces {
       gpuInfoSet(q, std::move(info));
     }
     Compiled out;
-    out.files = files, out.tests = std::move(tests), out.effects = std::move(inferred);
+    out.files = files, out.tests = std::move(tests), out.effects = std::move(inferred), out.deep = std::move(deepHashes), out.gpuFit = std::move(gpuFitOut);
+    if (profilePass >= 0) profileDeep(out.deep);
     for (auto& f : files) out.sources.push_back({f, sources.at(f).code()});
     for (auto& f : files) {  // interfaces: a file's outside packages; a package's (its root's, with re-exports) inside
       if (f.empty() || f[0] == '<') continue;
@@ -5847,6 +6103,8 @@ struct Compiler : Gen, Namespaces {
     }
     auto fix = [&](Code& k) { for (auto& [i, t] : k.rel) if (auto it = remap.find(t); it != remap.end()) t = it->second; };
     std::unordered_map<std::string, std::vector<CodeUnit*>> lambdas;
+    for (CodeUnit* b : testBodies) jitRetire(b);  // -w: the last compile's tests (they ran after it, and run no more)
+    testBodies.clear();
     for (auto& p : pend) {
       if (auto it = remap.find(p.stub); it != remap.end()) p.stub = (CodeUnit*)it->second;
       fix(p.k);
@@ -5854,12 +6112,12 @@ struct Compiler : Gen, Namespaces {
       patchStub(p.stub, body);
       if (p.tier.lam) {  // a lambda's tier (its key is this compile's own)
         Tier& t = tiers[p.tier.key];
-        t = std::move(p.tier), t.stub = p.stub, t.body = body;
+        { int ic = t.hotIc; t = std::move(p.tier), t.stub = p.stub, t.body = body; if (t.hotIc < 0) t.hotIc = ic; }  // (its counter: hotCounter set it on this entry)
       } else if (!p.lambda) {  // a new tier-1 body: any tier-2 version of the old one goes
         Tier& t = tiers[p.owner];
         if (t.fast) jitRetire(t.fast);
-        for (auto [l, c] : t.osr) if (c) jitRetire(c);
-        t = std::move(p.tier), t.stub = p.stub, t.body = body;
+        osrDrop(t);
+        { int ic = t.hotIc; t = std::move(p.tier), t.stub = p.stub, t.body = body; if (t.hotIc < 0) t.hotIc = ic; }  // (its counter: hotCounter set it on this entry)
       }
       if (p.fn) setShape(p.fn, p.arity);
       if (p.lambda && p.owner.ends_with(".inv@")) {  // a class's invariants, compiled every time: the old body goes
@@ -5868,6 +6126,7 @@ struct Compiler : Gen, Namespaces {
         old = body;
         continue;
       }
+      if (p.owner == "test@") { testBodies.push_back(body); continue; }
       if (p.lambda) { lambdas[p.owner].push_back(body); continue; }
       Span& sp = spans.at(p.owner);
       uint64_t text = fnv(sp.start, sp.end);
@@ -5881,9 +6140,8 @@ struct Compiler : Gen, Namespaces {
     for (auto& [q, d] : shifts) changedBodies.push_back(q);  // (inlined code has its lines)
     for (auto& [owner, t] : tiers)  // optimized code that inlined a function whose body changed goes: calls take tier 1
       if (t.fast && std::any_of(t.inlined.begin(), t.inlined.end(), [&](auto& n) { return std::find(changedBodies.begin(), changedBodies.end(), n) != changedBodies.end(); })) {
-        patchStub(t.stub, t.body), jitRetire(t.fast), t.fast = nullptr, t.samples = 0, t.inlined.clear();
-        for (auto [l, c] : t.osr) if (c) jitRetire(c);
-        t.osr.clear();
+        patchStub(t.stub, t.body), jitRetire(t.fast), t.fast = nullptr, t.samples = 0, t.inlined.clear(), seedHot(&t, owner);
+        osrDrop(t);
       }
     for (auto& [q, d] : shifts) {
       Rec& r = recs[q];
@@ -5940,14 +6198,26 @@ struct Compiler : Gen, Namespaces {
     clearICs();  // method tables or arities may have changed
     for (auto& [o, t] : tiers) {  // optimized code that stores to a cached slot: a field may have got a type (or invariants)
       if (t.fast && t.specStores) patchStub(t.stub, t.body), jitRetire(t.fast), t.fast = nullptr, t.specStores = false, t.samples = 0;
-      for (auto [l, c] : t.osr) if (c) jitRetire(c);  // (OSR code: compiled again if wanted)
-      t.osr.clear();
+      osrDrop(t);  // (OSR code: compiled again if wanted)
     }
     fix(chunk);
     out.chunk = jitInstall(chunk);
     jitCollect();
-    out.log = patched.empty() && added.empty() && removed.empty() && reset.empty() ? "no code changes" : "";
-    for (auto [label, list] : {std::pair{"patched ", &patched}, {"added ", &added}, {"removed ", &removed}, {"reset ", &reset}})
+    bool changed = !(patched.empty() && added.empty() && removed.empty() && reset.empty());
+    if (watching) {  // -w: after a reload, the tests it changed, or all of them if it changed code they may call
+      std::unordered_map<std::string, uint64_t> now;
+      for (size_t i = 0; i < out.tests.size(); i++) {
+        const TestCase& t = out.tests[i];
+        auto was = testsSeen.find(t.name);
+        bool edited = was == testsSeen.end() || was->second != t.hash;
+        if (reload && edited) add(retested, "test \"" + t.name + "\"");
+        if (reload && t.code && (changed || edited)) out.rerun.push_back((int)i);
+        now[t.name] = t.hash;
+      }
+      testsSeen = std::move(now);
+    }
+    out.log = changed || !retested.empty() ? "" : "no code changes";
+    for (auto [label, list] : {std::pair{"patched ", &patched}, {"added ", &added}, {"removed ", &removed}, {"reset ", &reset}, {"changed ", &retested}})
       if (!list->empty()) out.log += (out.log.empty() ? "" : "; ") + (label + *list);
     out.log += collectionNotes;
     if (!echo) {
@@ -5973,29 +6243,115 @@ u32 tierUpFor(void* p, u32 numArgs) {
 #if !__wasm__
 // Optimized code resumed its generic copy at `tick` (gen_ir.h tick: each failing check's way in). A tick that fails
 // DEOPTS times retires the code (and t's OSR code), which is compiled again now, with nothing speculated at that tick
-// (Tier::noSpec): up to RECOMPILES times, then the code stays as it is. A call under way goes on in the code it began in.
-void tierDeopt(void* p, uint64_t tick) {
+// (Tier::noSpec), or where its operands were vectors, with them taken apart (Tier::shapes, gen_ir.h vecOp): up to
+// RECOMPILES times, then the code stays as it is. A call under way goes on in the code it began in.
+// code: the tick, its line (bits 40.., for -v), and (bits 32..39) 1 + which operand of the operation there failed
+// its check, v (gen_ir.h guard): that check's way notes v's shape and counts the failure at the tick, and the resume
+// point's own count that follows is skipped (it may be an earlier tick's: Passes::mergeChecks)
+static thread_local bool noted = false;
+void tierDeopt(void* p, uint64_t code, V v, V) {
   constexpr int DEOPTS = 4, RECOMPILES = 4;
+  int tick = (int)(uint32_t)code, which = int(code >> 32 & 255) - 1, at = int(code >> 40);  // at: its line (verbose)
+  constexpr int LEARNS = 16;  // (compiles again to take vectors apart where they were first seen: not counted)
+  if (which < 0 && std::exchange(noted, false)) return;
   {
     Locked code(codeMu);
     Tier& t = *(Tier*)p;
-    if (++t.fails[(int)tick] != DEOPTS || t.recompiles >= RECOMPILES) return;
-    t.noSpec.insert((int)tick), t.recompiles++, t.fails.clear();
-    if (verbose) fprintf(stderr, "[fut] opt: %s deopts at %d: compiled again\n", t.name.c_str(), (int)tick);
-    for (auto [l, c] : t.osr) if (c) jitRetire(c);
-    t.osr.clear();
+    if (which >= 0) {  // (a nibble each: 0 nothing noted, 1 a number, 2..4 an f32s of that many, 15 anything else or mixed)
+      noted = true;
+      noteShape(&t.shapes[tick], which, v);
+    }
+    auto sh = t.shapes.find(tick);
+    uint8_t now = sh == t.shapes.end() ? 0 : sh->second;
+    auto vec = [](uint8_t s) { return (s & 15) - 2u < 3 || (s >> 4) - 2u < 3; };
+    bool learns = vec(now) && !t.noSpec.count(tick) && t.learned < LEARNS;
+    if (++t.fails[tick] != DEOPTS || (t.recompiles >= RECOMPILES && !learns)) return;
+    // (its checks failed again: nothing taken apart there either, unless the operands' shapes changed since)
+    if (!t.noSpec.insert(tick).second && t.shapesSeen[tick] == now) t.vecBad.insert(tick);
+    t.shapesSeen[tick] = now, (learns ? t.learned : t.recompiles)++, t.fails.clear();
+    if (verbose || profilePass >= 0) {  // (-v; fut perf: a check of the optimized code failed again and again, at a line of t's or of code it inlined)
+      int tag = at >> INL_SHIFT;
+      bool inl = tag && tag <= (int)t.optInl.size();
+      if (verbose)
+        fprintf(stderr, "[fut] opt: %s deopts at %d (line %d%s%s%s): compiled again\n", t.name.c_str(), tick, at & ((1 << INL_SHIFT) - 1), inl ? " of " : "",
+                inl ? t.optInl[tag - 1].name.c_str() : "", which >= 0 ? ", an operand" : "");
+      if (profilePass >= 0) profileNote("{\"type\":\"deopt\",\"in\":" + quoteJson(t.name) + ",\"file\":" + quoteJson(inl ? t.optInl[tag - 1].file : t.file) +
+                  ",\"name\":" + quoteJson(inl ? t.optInl[tag - 1].name : t.name) + ",\"line\":" + std::to_string(at & ((1 << INL_SHIFT) - 1)) +
+                  ",\"shape\":" + std::to_string(now) + ",\"again\":" + std::to_string(t.recompiles + t.learned) + "}");
+    }
+    osrDrop(t);
     if (!t.fast) return;
     patchStub(t.stub, t.body), jitRetire(t.fast), t.fast = nullptr, t.samples = 0;
   }
   tierUp(p, ((Tier*)p)->spec);
 }
 #endif
+void tierStays(const Tier& t, const std::string& why) {
+  if (verbose) fprintf(stderr, why.empty() ? "[fut] tier 2: %s stays in tier 1\n" : "[fut] opt: %s stays in tier 2 (%s)\n", t.name.c_str(), why.c_str());
+  if (profilePass >= 0 && !t.name.empty())  // (fut perf; not the top level's chunks)
+    profileNote("{\"type\":\"unopt\",\"file\":" + quoteJson(t.file) + ",\"name\":" + quoteJson(t.name) + ",\"line\":" + std::to_string(t.line) +
+                (why.empty() ? ",\"tier1\":true" : ",\"why\":" + quoteJson(why)) + "}");
+}
+static void tierFailed(Tier& t) {  // it stays in tier 1
+  t.failed = true;
+  tierStays(t, "");
+}
+void osrDrop(Tier& t) {
+  for (CodeUnit* c : t.osrCode) jitRetire(c);
+  t.osrCode.clear(), t.osr.clear();
+}
+u32 hotCalls() {
+#if __wasm__
+  return hotAt;
+#else
+  static const u32 hot = getenv("FUT_HOT") ? (u32)std::clamp(atoi(getenv("FUT_HOT")), 1, 4095) : HOT;  // (testing tiers)
+  return hot;
+#endif
+}
+// A tier-1 body's call counter, set SEED_CALLS short of tier 2, when its function was in tier 2 before this body (a
+// reload compiled it again; or the tier 2 code that inlined a changed callee went) or fut --warm's profile saw it go
+// there: hot code gets fast again after a live update in a few calls, not a thousand. Which code runs changes; what
+// it does doesn't.
+void seedHot(Tier* t, const std::string& key) {
+  if (!t || t->hotIc < 0 || (!t->wasHot && !seedNames.count(key))) return;
+  icPreset(t->hotIc, hotCalls() > SEED_CALLS ? hotCalls() - SEED_CALLS : 0);
+}
+unsigned tierCalls() { return hotCalls(); }
+std::string tierRecords() {
+  Locked code(codeMu);
+  std::string o;
+  std::vector<std::string> names;
+  for (auto& [k, t] : tiers) if (t.wasHot && !k.starts_with("fn@")) names.push_back(k);
+  std::sort(names.begin(), names.end());
+  for (auto& n : names) o += "{\"type\":\"tier\",\"name\":" + quoteJson(n) + "}\n";
+  if (profilePass == PASS_WALL)  // (fut perf) calls that ran a hot function's tier-1 body after it was hot: its optimized code's entry check failed, or it had none
+    for (auto& [k, t] : tiers)
+      if (uint64_t n = t.hotIc >= 0 && t.wasHot ? vm->ics[t.hotIc].val : 0; n > hotCalls())
+        o += "{\"type\":\"slowcalls\",\"file\":" + quoteJson(t.file) + ",\"name\":" + quoteJson(t.name) + ",\"n\":" + std::to_string(n - hotCalls()) +
+             ",\"spec\":" + std::to_string(t.spec) + (t.fast ? "" : ",\"none\":true") + "}\n";
+  return o;
+}
+bool seedProfile(const std::string& path) {  // fut --warm run.prof: its {"type":"tier"} records
+  std::string text;
+  if (!readFile(path, text)) return false;
+  static const std::string tag = "{\"type\":\"tier\",\"name\":\"";
+  for (size_t at = 0; (at = text.find(tag, at)) != std::string::npos;) {
+    at += tag.size();
+    size_t end = text.find('"', at);
+    if (end == std::string::npos) break;
+    seedNames.insert(text.substr(at, end - at));
+  }
+  return true;
+}
 void tierUp(void* p, u32 numArgs) {
+  ProfActivity act(ACT_COMPILE);
   Locked code(codeMu);
 #if __wasm__
   if (!tierKnown(p)) return tierElsewhere(p, numArgs);
 #endif
   Tier& t = *(Tier*)p;
+  act.name = t.name.c_str();
+  struct Hot { Tier& t; ~Hot() { if (t.fast) t.wasHot = true; } } hot{t};
   if (t.fast || t.failed || !t.body) return;  // (another isolate may have just compiled it)
   ImageScope image;
   JitBatch writable;
@@ -6027,11 +6383,11 @@ void tierUp(void* p, u32 numArgs) {
         delete c, c = new Compiler, j.ok = c->tier2(*j.t, j.m, j.assume, *j.notNum);
       }, &job);
       if (!done && c->violated >= 0 && again < 32) { notNum.insert(c->violated); continue; }
-      if (!done) return void(t.failed = true);  // something tier 2 does not handle (a lambda)
+      if (!done) return tierFailed(t);  // something tier 2 does not handle (a lambda)
       if (job.ok) return;
       break;
     }
-  t.failed = true;
+  tierFailed(t);
 }
 #if __wasm__
 // OSR on wasm: a tier-1 frame of tier p, going round loop `loop` (Loop::ord) after p tiered up, asks for the code
@@ -6045,7 +6401,8 @@ CodeUnit* tierOSR(void* p, int loop) {
   if (it == t.osr.end()) {
     ImageScope image;
     JitBatch writable;
-    t.osr.push_back({loop, optOSR(t, loop)}), it = t.osr.end() - 1;
+    if (!optOSR(t, loop)) t.osr.push_back({loop, nullptr});  // (and other loops' ways in, from the same compile)
+    it = std::find_if(t.osr.begin(), t.osr.end(), [&](auto& o) { return o.first == loop; });
   }
   return it->second;
 }
@@ -6067,6 +6424,7 @@ static void startSampler() {
   }).detach();
 }
 void tierUpSampled(void* ra) {
+  ProfActivity act(ACT_COMPILE, nullptr, false);  // (timed where it compiles: most samples don't)
   Locked code(codeMu);
   CodeUnit* start = codeStartOf(ra);
   if (!start) return;
@@ -6084,9 +6442,11 @@ void tierUpSampled(void* ra) {
   if (loop < 0) return;
   auto it = std::find_if(hit->osr.begin(), hit->osr.end(), [&](auto& o) { return o.first == loop; });
   if (it == hit->osr.end()) {
+    ProfActivity compiling(ACT_COMPILE, hit->name.c_str());
     ImageScope image;
     JitBatch writable;
-    hit->osr.push_back({loop, optOSR(*hit, loop)}), it = hit->osr.end() - 1;
+    if (!optOSR(*hit, loop)) hit->osr.push_back({loop, nullptr});  // (and other loops' ways in, from the same compile)
+    it = std::find_if(hit->osr.begin(), hit->osr.end(), [&](auto& o) { return o.first == loop; });
   }
   vm->osr = it->second;  // (nullptr: it didn't compile)
 #endif
@@ -6134,6 +6494,7 @@ std::string sourcesHash() {  // FNV-1a, 64 bits, over each file's path and text 
   return out;
 }
 Compiled compile(const std::string& path, bool reload, bool echo, const std::string* text, bool tests) {
+  ProfActivity act(ACT_COMPILE, reload ? "reload" : nullptr);
   Locked code(codeMu);  // one compile at a time, whichever isolate asks (tierUp too)
 #if !__wasm__
   startSampler();
@@ -6141,7 +6502,7 @@ Compiled compile(const std::string& path, bool reload, bool echo, const std::str
   ImageScope image;     // what it makes, compiled code points at, in every isolate
   JitBatch writable;
   auto c = std::make_unique<Compiler>();
-  c->reload = reload, c->echo = echo, c->testing = tests;
+  c->reload = reload, c->echo = echo, c->testing = tests || (watchTests && !echo), c->watching = !tests && watchTests && !echo;
   c->collectErrors = !echo, c->stageGlobals = true;
   CompileJob j{*c, path, text};
   std::string err;

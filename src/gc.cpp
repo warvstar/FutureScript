@@ -65,6 +65,9 @@ struct Heap {
   std::unordered_set<Obj*> held;       // frozen objects it holds a reference on (see frozenReconcile)
   size_t inUse = 0, limit = initialLimit();
   uint64_t allocated = 0;        // objects allocated from retired runs, and large ones (see gcAllocations)
+  GcTrack* track = nullptr;      // gcTrack: told of what's made since seen[c] (and the large objects in bigNew)
+  uintptr_t seen[NCLS] = {};
+  std::vector<std::pair<Obj*, size_t>> bigNew;
 };
 
 namespace {
@@ -143,13 +146,24 @@ size_t nextFree(int c, size_t from, size_t lim, size_t g0) {  // first free cell
       return std::min(lim, (w << 6) + std::countr_zero(m));
   return lim;
 }
+void tell(Heap& h, Obj* o, size_t bytes) { for (GcTrack* t = h.track; t; t = t->prev) t->made(o, bytes); }
+void flushRun(Heap& h, int c) {  // (tracked) what was made from runs[c] since it was last looked at
+  for (uintptr_t p = h.seen[c]; p < h.runs[c].cur; p += sizeClasses[c]) tell(h, (Obj*)p, sizeClasses[c]);
+  h.seen[c] = h.runs[c].cur;
+}
+void flushNew(Heap& h) {
+  for (int c = 0; c < NCLS; c++) flushRun(h, c);
+  for (size_t i = 0; i < h.bigNew.size(); i++) tell(h, h.bigNew[i].first, h.bigNew[i].second);  // (made() may allocate: no iterators)
+  h.bigNew.clear();
+}
 void retire(Heap& h, int c) {  // the current run is done with: what was allocated from it is now in `live`
+  if (h.track) flushRun(h, c);
   h.allocated += (h.runs[c].cur - h.runStart[c]) / sizeClasses[c];
   setCells(c, h.runStart[c], h.runs[c].cur);
   h.runStart[c] = h.runs[c].cur = h.runs[c].end = 0;
 }
 void startRun(Heap& h, int c, size_t page, size_t from, size_t to) {  // granules within the page
-  h.runStart[c] = h.runs[c].cur = (uintptr_t)addr(page) + from * GRAN, h.runs[c].end = (uintptr_t)addr(page) + to * GRAN;
+  h.runStart[c] = h.runs[c].cur = h.seen[c] = (uintptr_t)addr(page) + from * GRAN, h.runs[c].end = (uintptr_t)addr(page) + to * GRAN;
 }
 bool nextRun(Heap& h, int c) {  // point runs[c] at the next free run in a page of class c that has live objects
   size_t k = sizeClasses[c] / GRAN, end = PAGE / sizeClasses[c] * k;  // granules: one cell, the whole cells
@@ -310,9 +324,11 @@ void frozenReconcile(Heap& h) {
 }
 
 void collect(Heap& h) {
+  ProfActivity act(ACT_GC);
   Heap& g = h;
   G = &h;
   for (int c = 0; c < NCLS; c++) retire(h, c), h.scans[c] = {}, h.avail[c].clear();
+  if (h.track) flushNew(h);
   // JIT locals live in callee-saved registers (x19..x25, d8..d15). Each is either still in its register
   // (setjmp saves it) or was spilled by some C++ frame on the way here, this one included: its prologue
   // may save them below its frame pointer and reuse the registers. So scan from sp, not the frame pointer.
@@ -347,6 +363,7 @@ void collect(Heap& h) {
     trace(g, o);
   }
   frozenReconcile(h);
+  for (GcTrack* t = h.track; t; t = t->prev) t->collected();
   std::erase_if(h.owners, [](Obj* o) { return !marked(o) && (finalize(o), true); });
   h.inUse = 0;
   std::vector<u32> keep;
@@ -360,6 +377,16 @@ void collect(Heap& h) {
     if (p.type == 1 && used < PAGE / sizeClasses[p.cls]) h.avail[p.cls].push_back(i);
   }
   h.mine = std::move(keep);
+  if (act.t0 >= 0) {  // (profiling) the event's name: the heap it left, in the pages that still hold live objects, and
+    // the malloc'd memory the live lists, maps and buffers hold besides (their elements: outside the pages)
+    size_t held = 0;
+    for (Obj* o : h.owners)
+      if (o->kind == K::List) held += ((List*)o)->vals.capacity() * sizeof(V) + ((List*)o)->bits.capacity();
+      else if (o->kind == K::Map) held += ((Map*)o)->e.capacity() * sizeof(std::pair<V, V>) + ((Map*)o)->idx.capacity() * sizeof(u32);
+      else if (o->kind == K::Buf && !((Buf*)o)->gone) held += ((Buf*)o)->n * bufElem(((Buf*)o)->et);  // (shared: each isolate's handle counts it)
+    static thread_local char kept[64];
+    snprintf(kept, sizeof kept, "%zu KB kept, %zu KB in lists, maps and buffers", h.inUse * PAGE / 1024, held / 1024), act.name = kept;
+  }
   for (auto& a : h.avail) std::sort(a.rbegin(), a.rend());  // allocate from low addresses up
   {
     Locked lock(pageMu);
@@ -434,6 +461,13 @@ ScratchImage::~ScratchImage() { target = saved, heapFree(heap); }
 // (wasm: a compile error longjmps past ImageScope's destructor; where it lands puts the depth back)
 int imageDepth() { return imaging; }
 void imageUnwind(int depth) { if ((imaging = depth) == 0) target = cur; }
+// Could o have been live at the last collection? false only for an object in a heap page of this region whose bit
+// that collection didn't set: one made since (a warm test's own objects, which its rollback needn't put back).
+bool gcMaybeOld(Obj* o) {
+  uintptr_t p = (uintptr_t)o, b = (uintptr_t)base;
+  if (p < b || p >= b + REGION || owner((p - b) / PAGE) == imageHeap->id) return true;
+  return test(live, bitOf(p));
+}
 bool gcInImage(Obj* o) {
   uintptr_t p = (uintptr_t)o, b = (uintptr_t)base;
   return p >= b && p < b + REGION && owner((p - b) / PAGE) == imageHeap->id;
@@ -480,6 +514,21 @@ uint64_t gcAllocations() {
   return n;
 }
 void gcCollect() { cur->wanted = false, collect(*cur); }
+void gcTrack(GcTrack* t) {
+  Heap& h = *cur;
+  if (h.track) flushNew(h);
+  else for (int c = 0; c < NCLS; c++) h.seen[c] = h.runs[c].cur;
+  t->prev = h.track, h.track = t;
+}
+void gcUntrack(GcTrack* t) {
+  Heap& h = *cur;
+  flushNew(h);
+  for (GcTrack** at = &h.track; *at; at = &(*at)->prev)
+    if (*at == t) { *at = t->prev; break; }
+  if (!h.track) h.bigNew.clear();
+}
+void gcFlushNew() { if (cur->track) flushNew(*cur); }
+bool gcSurvives(Obj* o) { return marked(o); }
 bool gcWanted() { return cur->wanted; }
 
 static void* allocLarge(Heap& h, size_t bytes) {
@@ -504,7 +553,10 @@ static std::vector<std::pair<Obj*, u32>> imageObjs;  // everything allocated in 
 void* gcAlloc(size_t bytes) {
   Heap& h = H();
   void* p;
-  if (bytes > sizeClasses[NCLS - 1]) p = allocLarge(h, bytes);
+  if (bytes > sizeClasses[NCLS - 1]) {
+    p = allocLarge(h, bytes);
+    if (h.track) h.bigNew.push_back({(Obj*)p, bytes});  // (told once it's made: its kind isn't set yet)
+  }
   else {
     int c = classOf[(bytes + 15) / 16];
     Run& r = h.runs[c];

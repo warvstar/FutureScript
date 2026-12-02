@@ -50,7 +50,8 @@ HOST(cores) int host_cores();                                 // threads the hos
 HOST(sleep) void host_sleep(double seconds);                   // suspending
 HOST(poll) void host_poll();                                   // suspending: run typed lines, reload changed files
 HOST(hot) void host_hot(u32 tier, u32 numArgs);                // a hot tier-1 body a server compiled: tierElsewhere
-HOST(run) int host_run(const char* args, const char* source, double timeout);  // suspending: run(): the result's length (in take), -1: none
+HOST(run) int host_run(const char* args, const char* source, double timeout, const char* extras);  // suspending: run(): the result's
+                                                               // length (in take), -1: none. extras: JSON {programArgs, env, cwd, input}, or null
 HOST(fetch) int host_fetch(const char* reqs);                  // suspending: HTTP requests (a JSON list), at once; their
                                                                // results' JSON length (in take), -1: the host has no fetch
 }
@@ -253,10 +254,58 @@ static V n_writeFile(V path, V text) {
   if (!saveFile(p, &s)) ERR("@host writeFile(): could not write '%s'", p.c_str());
   return NIL;
 }
+static V n_removeFile(V path) {  // a file or an empty directory, through the host's save; false: nothing removed
+  std::string p(strViewArg(path, "removeFile", "the path"));
+  return boxb(saveFile(p, nullptr));
+}
 static V n_env(V name) { strViewArg(name, "env", "the name"); return NIL; }
+static V n_environment() { return box(make<Map>()); }  // (no environment here)
+static V n_futPath() { return NIL; }
+static V n_printErr(V v) {  // as sys.cpp's: to stderr (the host's console.error, or node's stderr)
+  std::string t = is(v, K::Str) ? std::string(as<Str>(v)->sv()) : toStr(v);
+  t.push_back('\n');
+  fflush(stdout), fwrite(t.data(), 1, t.size(), stderr), fflush(stderr);
+  return NIL;
+}
+static V n_readLine() { return NIL; }  // (a page has no stdin: the end of input at once)
+static V n_cwd() { return box(newStr("/")); }  // (a page's files are at its root)
+[[noreturn]] static V n_exit(V code) {  // as sys.cpp's: the host ends the run (WASI proc_exit)
+  if (!isNum(code) || num(code) != floor(num(code)) || num(code) < 0 || num(code) > 255)
+    ERR("@argument exit() expects a whole number from 0 to 255, got %s", toStr(code).c_str());
+  fflush(nullptr);
+  exit((int)num(code));
+}
+// Processes and signals: a page has none (std/js's Node process names them, so they must exist)
+[[noreturn]] static void noProcesses(const char* fn) { ERR("@host %s(): this build can't start processes or take signals (the native one can)", fn); }
+static V n_exec(V) { noProcesses("exec"); }
+static V n_execAll(V) { noProcesses("execAll"); }
+static V n_startProcess(V) { noProcesses("startProcess"); }
+static V n_readOutput(V) { noProcesses("readOutput"); }
+static V n_writeInput(V, V) { noProcesses("writeInput"); }
+static V n_closeInput(V) { noProcesses("closeInput"); }
+static V n_waitProcess(V) { noProcesses("waitProcess"); }
+static V n_killProcess(V, V) { noProcesses("killProcess"); }
+static V n_waitSignal(V) { noProcesses("waitSignal"); }
+static V n_processId() { return box(1.0); }  // (the page's one program)
+// Serving HTTP and watching files: the native build's (src/serve.cpp)
+[[noreturn]] static void noServing(const char* fn) { ERR("@host %s(): this build can't serve HTTP or watch files (the native one can)", fn); }
+static V n_listen(V) { noServing("httpListen"); }
+static V n_accept(V) { noServing("httpAccept"); }
+static V n_respond(V, V) { noServing("httpRespond"); }
+static V n_respondPart(V, V) { noServing("httpRespondPart"); }
+static V n_closeServer(V) { noServing("httpClose"); }
+static V n_watchFiles(V) { noServing("watchFiles"); }
+static V n_fileChanges(V) { noServing("fileChanges"); }
+static V n_unwatchFiles(V) { noServing("unwatchFiles"); }
 void sysInit() {
-  native<n_fetch>("fetch"), native<n_fetchAll>("fetchAll"), native<n_env>("env");
-  native<n_readFile>("readFile"), native<n_writeFile>("writeFile");
+  native<n_fetch>("fetch"), native<n_fetchAll>("fetchAll"), native<n_env>("env"); native<n_environment>("environment"), native<n_futPath>("futPath");
+  native<n_readFile>("readFile"), native<n_writeFile>("writeFile"), native<n_removeFile>("removeFile");
+  native<n_printErr>("printErr"), native<n_readLine>("readLine"), native<n_cwd>("cwd"), native<n_exit>("exit");
+  native<n_exec>("exec"), native<n_execAll>("execAll"), native<n_startProcess>("startProcess"), native<n_readOutput>("readOutput");
+  native<n_writeInput>("writeInput"), native<n_closeInput>("closeInput");
+  native<n_waitProcess>("waitProcess"), native<n_killProcess>("killProcess"), native<n_waitSignal>("waitSignal"), native<n_processId>("processId");
+  native<n_listen>("httpListen"), native<n_accept>("httpAccept"), native<n_respond>("httpRespond"), native<n_respondPart>("httpRespondPart");
+  native<n_closeServer>("httpClose"), native<n_watchFiles>("watchFiles"), native<n_fileChanges>("fileChanges"), native<n_unwatchFiles>("unwatchFiles");
 }
 void patchStub(CodeUnit* stub, void* target) { ops.push_back((int32_t)wa::slotOf(stub)), ops.push_back((int32_t)wa::slotOf(target)); }
 void jitRetire(CodeUnit* body) { Locked code(codeMu); retired.push_back(wa::slotOf(body)); }  // (fut_retire: the host)
@@ -665,10 +714,20 @@ std::string canonicalPath(const std::string& p) {  // resolve . and .. (the host
 void sleepFor(double s) { fflush(stdout), host_sleep(s); }
 // The host runs fut in a child process (Node: web/run.mjs again). args: one per line, the file (empty: source) last.
 // Its answer: "code timedOut outBytes\n" then stdout and stderr.
-bool runProcess(const std::vector<std::string>& args, const std::string& file, const std::string* source, double timeout, ProcResult& r) {
-  std::string a;
-  for (auto& x : args) a += x + "\n";
-  int n = host_run((a + file).c_str(), source ? source->c_str() : nullptr, timeout);
+bool runProcess(const RunSpec& q, ProcResult& r) {
+  std::string a, x;
+  for (auto& s : q.args) a += s + "\n";
+  if (q.extras()) {
+    x = "{\"programArgs\":[";
+    for (size_t i = 0; i < q.programArgs.size(); i++) x += (i ? "," : "") + quoteJson(q.programArgs[i]);
+    x += "],\"env\":{";
+    for (size_t i = 0; i < q.env.size(); i++) x += (i ? "," : "") + quoteJson(q.env[i].first) + ":" + quoteJson(q.env[i].second);
+    x += "}";
+    if (!q.cwd.empty()) x += ",\"cwd\":" + quoteJson(q.cwd);
+    if (q.hasInput) x += ",\"input\":" + quoteJson(q.input);
+    x += "}";
+  }
+  int n = host_run((a + q.file).c_str(), q.hasSource ? q.source.c_str() : nullptr, q.timeout, x.empty() ? nullptr : x.c_str());
   if (n < 0) return false;
   std::string res(n, 0);
   host_take(res.data());
@@ -888,7 +947,8 @@ EXPORT(fut_state_sections) const char* futStateSections() {
 }
 // A patch: what a compile changed, for a client that has no sources (and doesn't compile) to apply. The state
 // after the compile, the modules it installed, and what fut_compile returns and the host then reads.
-struct PatchInfo { u32 chunk; bool mainChanged; std::string log; std::vector<int> newVars; std::vector<TestCase> tests; };
+struct PatchInfo { u32 chunk; bool mainChanged; std::string log; std::vector<int> newVars; std::vector<TestCase> tests; bool tier = false; };
+static bool tierPatching = false;  // the patch to make is a tier-up's: the last compile's results (its tests) stay
 static void patchWalk(StateIO& io, PatchInfo& c) {
   stateWalk(io);
   io.section("install");
@@ -905,7 +965,7 @@ static void patchWalk(StateIO& io, PatchInfo& c) {
     io.pods(x.ops), io.pods(x.relocs), io.pods(x.relocSlots), io.raw(x.bodies), io.pods(x.addrs);
   });
   io.section("compiled");
-  io.raw(c.chunk), io.raw(c.mainChanged), io.str(c.log), io.pods(c.newVars);
+  io.raw(c.chunk), io.raw(c.mainChanged), io.str(c.log), io.pods(c.newVars), io.raw(c.tier);
   io.each(c.tests, [&](TestCase& t) { io.str(t.name), io.str(t.file), io.str(t.pending), io.raw(t.line), io.bits(t.code), io.raw(t.hash); });
 }
 // a server, from now on; modules: whether its patches carry the modules' bytes (else only their keys)
@@ -914,6 +974,7 @@ EXPORT(fut_patch_record) void futPatchRecord(int modules) { recordInstalls = tru
 EXPORT(fut_patch) const uint8_t* futPatch(u32* len, u32 chunk) {
   Locked code(codeMu);
   PatchInfo c{chunk, chunk && last.mainChanged, chunk ? last.log : "", chunk ? last.newVars : std::vector<int>{}, chunk ? last.tests : std::vector<TestCase>{}};
+  c.tier = std::exchange(tierPatching, false);
   saved = {}, patchWalk(saved, c), installs.clear(), *len = (u32)saved.b.size();
   return saved.b.data();
 }
@@ -995,6 +1056,7 @@ EXPORT(fut_patch_apply) u32 futPatchApply(const uint8_t* p, u32 len) {
     if (!o.empty()) tableInstall(nullptr, 0, o.data(), (u32)o.size() / 2);
   }
   installs.clear();
+  if (c.tier) return 0;  // (a tier-up's code: what the last compile returned, as its tests, stays)
   u32 chunk = slotIn(c.chunk);
   if (chunk) chunkSlots.insert(chunk);
   // A tier patch installs code while a test may still be running. Its test list
@@ -1014,6 +1076,7 @@ EXPORT(fut_revert_patch) const uint8_t* futRevertPatch(u32* len) {
   std::string err;
   if (!revertReload(last.newVars, &err)) fprintf(stderr, "[fut] the previous code did not compile again: %s\n", err.c_str());
   PatchInfo c{0, false, "", {}};
+  c.tier = std::exchange(tierPatching, false);
   saved = {}, patchWalk(saved, c), installs.clear(), *len = (u32)saved.b.size();
   return saved.b.data();
 }
@@ -1048,6 +1111,7 @@ EXPORT(fut_init) void futInit(int flags) {  // installs the natives' adapters
   stepsOn = flags & 8;  // count steps in all code, budget() or not (fuel.cpp)
   optWasm = flags & 16;
   osrWasm = !(flags & 64);
+  if (flags & 128) profileStart(PASS_COUNTS, 0);  // fut --profile: exact counts per function (profile.cpp), all in tier 1
   if (flags & 32) hotAt = 2;  // (testing the tiers: FUT_HOT in web/run.mjs)
   layout();
   if (interpMode) interpInit();
@@ -1118,12 +1182,14 @@ EXPORT(fut_pin_fn) int futPinFn(const char* nm) {  // a top-level fn, pinned for
 EXPORT(fut_call) V futCall(int slot) { return vmCall((void*)(uintptr_t)slot); }
 EXPORT(fut_retire) void futRetire(int slot) { jitRetire((CodeUnit*)(uintptr_t)slot); }
 void tierElsewhere(void* t, u32 m) { host_hot((u32)(uintptr_t)t, m); }
-EXPORT(fut_tier_up) u32 futTierUp(u32 t, u32 m) { return tierUpFor((void*)(uintptr_t)t, m & 127); }
+EXPORT(fut_tier_up) u32 futTierUp(u32 t, u32 m) { return tierPatching = true, tierUpFor((void*)(uintptr_t)t, m & 127); }
 // n slots for a client's own code, which a server's patches know nothing of (tools/wasm-reloc: a client whose
 // function table differs from the server's)
 EXPORT(fut_slots_take) void futSlotsTake(int n) { Locked code(codeMu); while (n-- > 0) tableInstall(nullptr, 0, std::vector<int32_t>{(int32_t)slot(), (int32_t)undefSlot}.data(), 1); }
 EXPORT(fut_replay_begin) void futReplayBegin(const char* log, int record) { replayBegin(log, record); }  // see replay.cpp
 EXPORT(fut_replay_log) const char* futReplayLog() { return (text = replayLog()).c_str(); }
+EXPORT(fut_profile_report) const char* futProfileReport() { return (text = profileReport()).c_str(); }  // --profile
+EXPORT(fut_profile_time) void futProfileTime(const char* names) { profileTime(names), profileStart(PASS_TIME, 0); }  // --time f,g
 EXPORT(fut_str) const char* futStr(V v) { return (text = toStr(v)).c_str(); }
 EXPORT(fut_error_line) const char* futErrorLine(V v) { return (text = errorLine(v)).c_str(); }  // with its [code]
 // The program ended (failed: with an error): wait for the isolates it started (stopping them if it failed). "" or
@@ -1156,6 +1222,14 @@ EXPORT(fut_test_start) int futTestStart(int i) { return (int)wa::slotOf(testStar
 EXPORT(fut_test_finish) void futTestFinish(int i, int errored, const char* err) { testFinish(last.tests[i], errored, err); }
 EXPORT(fut_test_top_error) void futTestTopError(const char* err) { reportTopError(err); }
 EXPORT(fut_tests_end) int futTestsEnd() { return testsEnd(); }
+// -w (fut.js's run with watch): test blocks compile too, and after a reload the host runs those it may affect, each
+// rolled back (retest in fut.js and main.cpp)
+EXPORT(fut_watch_tests) void futWatchTests(int on) { watchTests = on; }
+EXPORT(fut_retest_count) int futRetestCount() { return (int)last.rerun.size(); }
+EXPORT(fut_retest_begin) void futRetestBegin() { retestBegin(); }
+EXPORT(fut_retest_start) int futRetestStart(int k) { return (int)wa::slotOf(testStart(last.tests[last.rerun[k]])); }
+EXPORT(fut_retest_finish) void futRetestFinish(int k, int errored, const char* err) { retestResult(last.tests[last.rerun[k]], errored, err); }
+EXPORT(fut_retest_end) void futRetestEnd() { retestEnd(); }
 // The last compile's interfaces: mode 0 reports them as text, 1 as JSON, 2 writes them (fut api); the number
 EXPORT(fut_explain) int futExplain(const char* code) { int r = explain(*code ? code : nullptr); return fflush(stdout), fflush(stderr), r; }
 EXPORT(fut_api) int futApi(int mode, const char* program) {
@@ -1164,7 +1238,7 @@ EXPORT(fut_api) int futApi(int mode, const char* program) {
 EXPORT(fut_poll) u32* futPoll() { return &vm->poll; }
 // fut map: the declarations of the last compile; the number shown. fut_infer_effects first: the next compiles work out
 // what each function does too (Compiled::effects).
-EXPORT(fut_infer_effects) void futInferEffects(int on) { inferEffectsWanted = on; }
+EXPORT(fut_infer_effects) void futInferEffects(int on) { inferEffectsWanted = on, mapShowsEffects = on & 1; }  // 1: --effects; 2: --json (deep hashes)
 EXPORT(fut_map) int futMap(int pub, int json, const char* query, const char* program, int budget) { return printMap(last, pub, json, query, program, budget); }
 // A fut function JavaScript holds (pinned as id), called with args (a JSON array): its result as JSON text. An
 // error in it propagates as a fut exception. Called directly while an extern call is in progress (a callback, as

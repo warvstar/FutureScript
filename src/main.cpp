@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <spawn.h>
 #include <filesystem>
+#include <fstream>
 #include <set>
 #include <sstream>
 extern char** environ;
@@ -153,6 +154,33 @@ static void evalInbox() {
   inbox.clear(), pthread_mutex_unlock(&watchMu);
   for (auto& l : lines) replBuf += l, eval(l.size() > 1);  // an empty line gives up on unfinished input
 }
+// -w: after a reload, the tests it may have changed the outcome of (Compiled::rerun), each in the program as it now
+// is and in a transaction that is rolled back, so the program goes on as if they had not run. A test that does what
+// a rollback can't undo (writes a file, starts an isolate) is left to fut test.
+static void retest(const Compiled& c) {
+  if (c.rerun.empty()) return;
+  retestBegin();
+  for (int i : c.rerun) {
+    const TestCase& t = c.tests[i];
+    std::string err;
+    errSink = &err;
+    void* code = testStart(t);
+    jmp_buf jb, *outer = errJmp;
+    void* handler = vm->handler;
+    u32 eff = effEnter(), depth = vm->txn;
+    txnBegin();
+    int st = 0;
+    errJmp = &jb, testBailJmp = &jb, vm->handler = nullptr;
+    if (int r = setjmp(jb)) st = r;
+    else vmCall(code);
+    testBailJmp = nullptr, errJmp = outer, vm->handler = handler;
+    txnUnwind(depth), effLeave(eff);
+    if (st != 3) st = finish(st, &err);
+    errSink = nullptr;
+    retestResult(t, st, err);
+  }
+  retestEnd();
+}
 // Runs at a safepoint (loop back-edge) on the main thread when a watched file changed or a line was typed, or while
 // it waits on a channel or a task (isolateNudge). Inside a transaction (atomic { }) both wait for it to end.
 // With isolates running, a reload stops them first (each at a poll or where it waits), so no code runs while it is
@@ -189,6 +217,7 @@ static void hotReload() {
   }
   txnCommit();
   if (stopped) isolatesVerdict(true);
+  retest(c);
   if (c.mainChanged && inMain) c = {}, longjmp(*errJmp, 2);  // unwind and rerun main()
 }
 static long long stamp() {
@@ -212,9 +241,11 @@ static bool preflight, bindOnly;
 static int childTest = -1, childFd = -1;
 static TestRun childOpts;
 static int jobOverride;
+static const char* cacheOverride;  // fut test --cache
 struct TestSettings {
   int jobs = 1;
   bool deferred = false;
+  std::string cache;  // the shared cache: a directory or an http(s) URL
 };
 static int positiveCount(const std::string& s) {
   char* end;
@@ -237,8 +268,12 @@ static TestSettings testSettings() {
           settings.jobs = value == "auto" ? std::max(1L, sysconf(_SC_NPROCESSORS_ONLN)) : positiveCount(value);
           if (settings.jobs) continue;
         } else if (key == "native-libraries" && value == "on-call") { settings.deferred = true; continue; }
+        else if (key == "cache") {  // a directory is the package's (relative to it)
+          settings.cache = value.find("://") != std::string::npos || value[0] == '/' ? value : pkg->dir + "/" + value;
+          continue;
+        }
       }
-      compileFail(pkg->dir + "/fut.test:" + std::to_string(n) + ": error: expected jobs auto, jobs <positive count>, or native-libraries on-call", false);
+      compileFail(pkg->dir + "/fut.test:" + std::to_string(n) + ": error: expected jobs auto, jobs <positive count>, native-libraries on-call, or cache <directory or URL>", false);
     }
   }
   if (jobOverride) settings.jobs = jobOverride;
@@ -286,71 +321,215 @@ static int prepareNativeTests(bool runTop) {
   if (!WIFEXITED(st)) return fputs("fut test: native initialization crashed\n", stderr), 2;
   return WEXITSTATUS(st);
 }
+static bool writeAll(int fd, const std::string& s) {
+  for (size_t o = 0; o < s.size();) {
+    ssize_t n = write(fd, s.data() + o, s.size() - o);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+    o += n;
+  }
+  return true;
+}
+// A warm test (see testBail): its code in a transaction that is always rolled back, so the next test starts from the
+// state the top level left, as a forked process would. Its report, status first; "b" if it stopped before something
+// a rollback can't undo, to run again in a process of its own.
+static std::string warmTest(const TestCase& t, uint64_t rng) {
+  traceWarm(false), rngState() = rng;
+  std::string err;
+  errSink = &err;
+  void* code = testStart(t);
+  jmp_buf jb, *outer = errJmp;
+  void* handler = vm->handler;
+  u32 eff = effEnter();
+  txnBeginTest();
+  int st = 0;
+  errJmp = &jb, testBailJmp = &jb, vm->handler = nullptr;
+  if (int r = setjmp(jb)) st = r;
+  else vmCall(code);
+  testBailJmp = nullptr, errJmp = outer, vm->handler = handler;
+  txnUnwind(0), effLeave(eff);
+  if (st == 3) return errSink = nullptr, outSink = nullptr, "b";
+  st = finish(st, &err);
+  char status;
+  std::string text = testReport(t, st != 0, err, status);
+  errSink = nullptr;
+  return text.insert(text.begin(), status), text;
+}
+// A warm process: the test numbers it is sent, one after another; each report goes back with its length first.
+[[noreturn]] static void warmWorker(const std::vector<TestCase>& tests, int cmd, int rep) {
+  jitForked(), traceWarm(true), gcCollect();  // (all the top level left marked live: see txnBeginTest)
+  uint64_t rng = rngState();
+  std::string in;  // test numbers read and not yet run (each report goes as soon as it's made: a later test may hang)
+  for (size_t at = 0;;) {
+    if (in.size() - at < 4) {
+      in.erase(0, at), at = 0;
+      char b[4096];
+      ssize_t n = read(cmd, b, sizeof b);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) break;
+      in.append(b, n);
+      continue;
+    }
+    u32 i;
+    memcpy(&i, in.data() + at, 4), at += 4;
+    if (i >= tests.size()) break;
+    std::string r = warmTest(tests[i], rng);
+    u32 len = (u32)r.size();
+    if (!writeAll(rep, r.insert(0, (char*)&len, 4))) break;
+  }
+  fflush(nullptr);
+  _exit(0);
+}
+// A process running tests: a warm one (cmd >= 0), with the tests handed to it in order (the first is running), or one
+// test's own (cmd -1, queue its one test).
 struct TestProcess {
-  size_t index;
   pid_t pid;
-  int fd;
-  double deadline;
+  int fd, cmd = -1;
+  std::deque<size_t> queue;
+  double deadline = 0;  // the first of the queue's
+  std::string buf;
 };
 struct TestResult {
   std::string report, error;
   bool done = false;
 };
-// Only the parent launches jobs. A forked test inherits the compiled program and top level as before.
-static void runProcesses(const std::vector<TestCase>& tests, int limit, const TestRun& opts, bool fresh, void* nativeTop) {
-  std::vector<TestProcess> active;
+// Only the parent launches jobs. A forked test inherits the compiled program and top level as before. Warm processes
+// (warm: no C libraries, no FUT_TEST_FORK) run the tests a rollback can undo, each test it can't in a process of its
+// own. Each warm process has up to AHEAD tests handed to it at once, so it goes from one to the next without waiting.
+static void runProcesses(const std::vector<TestCase>& tests, int limit, const TestRun& opts, bool fresh, void* nativeTop, bool warm) {
+  constexpr size_t AHEAD = 64;
+  std::vector<TestProcess> procs;
   std::vector<TestResult> results(tests.size());
+  std::deque<size_t> own;    // tests a warm process gave back: each runs in a process of its own
+  std::deque<size_t> again;  // tests handed to a warm process that ended before it reached them (in order)
   size_t next = 0, printed = 0;
   fflush(nullptr);
-  while (printed < tests.size()) {
-    while (next < tests.size() && active.size() < (size_t)limit) {
-      size_t i = next++;
-      const auto& t = tests[i];
-      auto& result = results[i];
-      result.done = true;
-      if (!t.pending.empty() || t.name.find(opts.filter) == std::string::npos || traceCached(t)) continue;
-      int p[2];
-      if (pipe(p)) { result.error = "cannot create a pipe for the test process\n"; continue; }
-      // Siblings have no write ends to each other's report pipes. Exec closes inherited read ends.
-      fcntl(p[0], F_SETFD, FD_CLOEXEC);
-      NativeTestCommand cmd((int)i, p[1]);
-      pid_t pid;
-      if (fresh) {
-        posix_spawn_file_actions_t fa;
-        posix_spawn_file_actions_init(&fa);
-        posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
-        posix_spawn_file_actions_adddup2(&fa, 1, 2);
-        if (posix_spawn(&pid, cmd.exe, &fa, nullptr, cmd.args, environ)) pid = -1;
-        posix_spawn_file_actions_destroy(&fa);
-      } else pid = fork();
-      if (pid < 0) { close(p[0]), close(p[1]); result.error = "cannot start the test process\n"; continue; }
-      if (!pid) {
-        close(p[0]);
-        for (auto& sibling : active) close(sibling.fd);
-        std::string err;
-        errSink = &err;
-        int st = 0;
-        if (nativeTop) {
-          // The preflight showed top-level output once. Every native test executes its own top level.
-          int sink = open("/dev/null", O_WRONLY);
-          if (sink < 0 || dup2(sink, 1) < 0 || dup2(sink, 2) < 0) _exit(127);
-          close(sink);
-          nativeCommand = &cmd;
-          enterNativeTest = execNativeTest;
-        }
-        jitForked();
-        if (nativeTop) st = finish(run(nativeTop), &err);
-        void* code = testStart(t);
-        if (st) err = "the top level failed in the test's process: " + err;
-        else st = finish(run(code), &err);
-        sendReport(p[1], t, st, err);
-        _exit(0);
-      }
-      close(p[1]);
-      result.done = false;
-      active.push_back({i, pid, p[0], now() + opts.timeout});
+  auto pipeWas = signal(SIGPIPE, SIG_IGN);  // a process that died mid-handoff fails the write, not this one
+  testsBatched(true);
+  auto count = [&](bool warmOnes) { return (int)std::count_if(procs.begin(), procs.end(), [&](auto& p) { return (p.cmd != -1) == warmOnes; }); };
+  jitFull = nullptr;  // (what it prints from here can't be taken back)
+  auto inChild = [&] {  // siblings have no ends of each other's pipes
+    signal(SIGPIPE, pipeWas);
+    for (auto& sibling : procs) {
+      close(sibling.fd);
+      if (sibling.cmd >= 0) close(sibling.cmd);
     }
-    // Reports, pending tests and cache updates remain in declaration order, whatever order the children finish.
+  };
+  auto startOwn = [&](size_t i) {  // test i in a process of its own
+    const auto& t = tests[i];
+    auto& result = results[i];
+    result.done = true;
+    int p[2];
+    if (pipe(p)) return void(result.error = "cannot create a pipe for the test process\n");
+    // Exec closes inherited read ends.
+    fcntl(p[0], F_SETFD, FD_CLOEXEC);
+    NativeTestCommand cmd((int)i, p[1]);
+    pid_t pid;
+    if (fresh) {
+      posix_spawn_file_actions_t fa;
+      posix_spawn_file_actions_init(&fa);
+      posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+      posix_spawn_file_actions_adddup2(&fa, 1, 2);
+      if (posix_spawn(&pid, cmd.exe, &fa, nullptr, cmd.args, environ)) pid = -1;
+      posix_spawn_file_actions_destroy(&fa);
+    } else fflush(nullptr), pid = fork();  // (what's printed and not yet flushed isn't the child's to print)
+    if (pid < 0) return close(p[0]), close(p[1]), void(result.error = "cannot start the test process\n");
+    if (!pid) {
+      close(p[0]);
+      inChild();
+      std::string err;
+      errSink = &err;
+      int st = 0;
+      if (nativeTop) {
+        // The preflight showed top-level output once. Every native test executes its own top level.
+        int sink = open("/dev/null", O_WRONLY);
+        if (sink < 0 || dup2(sink, 1) < 0 || dup2(sink, 2) < 0) _exit(127);
+        close(sink);
+        nativeCommand = &cmd;
+        enterNativeTest = execNativeTest;
+      }
+      jitForked();
+      if (nativeTop) st = finish(run(nativeTop), &err);
+      void* code = testStart(t);
+      if (st) err = "the top level failed in the test's process: " + err;
+      else st = finish(run(code), &err);
+      sendReport(p[1], t, st, err);
+      _exit(0);
+    }
+    close(p[1]);
+    result.done = false;
+    procs.push_back({pid, p[0], -1, {i}, now() + opts.timeout});
+  };
+  auto startWarm = [&]() -> bool {
+    int c[2], r[2];
+    if (pipe(c)) return false;
+    if (pipe(r)) return close(c[0]), close(c[1]), false;
+    fflush(nullptr);
+    pid_t pid = fork();
+    if (pid < 0) return close(c[0]), close(c[1]), close(r[0]), close(r[1]), false;
+    if (!pid) {
+      close(c[1]), close(r[0]);
+      inChild();
+      warmWorker(tests, c[0], r[1]);
+    }
+    close(c[0]), close(r[1]);
+    procs.push_back({pid, r[0], c[1]});
+    return true;
+  };
+  auto runnable = [&](size_t i) {
+    const auto& t = tests[i];
+    return t.pending.empty() && testChosen(opts, t) && !traceCached(t);
+  };
+  auto ended = [&](TestProcess& j, bool timeout) {  // j's process ended (or timed out): what it was running failed
+    close(j.fd);
+    if (j.cmd >= 0) close(j.cmd);
+    int st = 0;
+    while (waitpid(j.pid, &st, 0) < 0 && errno == EINTR) {}
+    if (j.queue.empty()) return;
+    size_t first = j.queue.front();
+    j.queue.pop_front();
+    auto& r = results[first];
+    if (j.cmd == -1) r.report = std::move(j.buf);
+    char why[128] = {};
+    if (timeout) snprintf(why, sizeof why, "timed out after %g s\n", opts.timeout);
+    else if (WIFSIGNALED(st)) snprintf(why, sizeof why, "the test process crashed: %s\n", strsignal(WTERMSIG(st)));
+    else if (j.cmd != -1 || r.report.empty() || WEXITSTATUS(st)) snprintf(why, sizeof why, "the test process exited (status %d) without a report\n", WEXITSTATUS(st));
+    r.error = why, r.done = true;
+    again.insert(again.end(), j.queue.begin(), j.queue.end()), std::sort(again.begin(), again.end());
+  };
+  while (printed < tests.size()) {
+    while (!own.empty() && count(false) < limit) startOwn(own.front()), own.pop_front();
+    for (;;) {  // hand out tests: to the warm process with the fewest, while it has fewer than AHEAD
+      size_t i;
+      if (!again.empty()) i = again.front();
+      else {
+        while (next < tests.size() && !runnable(next)) results[next++].done = true;
+        if (next >= tests.size()) break;
+        i = next;
+      }
+      if (!warm) {
+        if (count(false) >= limit) break;
+        again.empty() ? (void)next++ : again.pop_front();
+        startOwn(i);
+        continue;
+      }
+      TestProcess* w = nullptr;
+      for (auto& p : procs)
+        if (p.cmd >= 0 && (!w || p.queue.size() < w->queue.size())) w = &p;
+      if ((!w || !w->queue.empty()) && count(true) < limit) {
+        if (!startWarm()) { warm = false; continue; }  // (no warm process: each in its own, as before)
+        w = &procs.back();
+      }
+      if (!w || w->queue.size() >= AHEAD) break;
+      u32 n = (u32)i;
+      if (!writeAll(w->cmd, std::string((char*)&n, 4))) { kill(w->pid, SIGKILL), close(w->cmd), w->cmd = -2; continue; }  // (reaped below)
+      again.empty() ? (void)next++ : again.pop_front();
+      if (w->queue.empty()) w->deadline = now() + opts.timeout;
+      w->queue.push_back(i);
+    }
+    if (next >= tests.size() && own.empty() && again.empty())  // nothing left to hand out: idle warm processes end
+      for (auto& p : procs) if (p.cmd >= 0 && p.queue.empty()) close(p.cmd), p.cmd = -2;
+    // Reports, pending tests and cache updates remain in declaration order, whatever order the processes finish.
     while (printed < next && results[printed].done) {
       auto& r = results[printed];
       auto& t = tests[printed++];
@@ -359,41 +538,61 @@ static void runProcesses(const std::vector<TestCase>& tests, int limit, const Te
       else testRecord(r.report[0], r.report.substr(1));
       r = {};
     }
-    if (active.empty()) continue;
+    if (procs.empty()) continue;
     std::vector<pollfd> fds;
-    double deadline = active[0].deadline;
-    for (auto& j : active) {
+    double deadline = 1e300;
+    for (auto& j : procs) {
       fds.push_back({j.fd, POLLIN, 0});
-      deadline = std::min(deadline, j.deadline);
+      if (!j.queue.empty()) deadline = std::min(deadline, j.deadline);
     }
-    int ready = poll(fds.data(), fds.size(), (int)(std::max(0., deadline - now()) * 1000) + 1);
+    int ready = poll(fds.data(), fds.size(), 0);  // (what's ready now, else flush what's printed and wait)
+    if (ready == 0) fflush(stdout), ready = poll(fds.data(), fds.size(), deadline == 1e300 ? -1 : (int)(std::max(0., deadline - now()) * 1000) + 1);
     if (ready < 0 && errno == EINTR) continue;
-    for (size_t i = active.size(); i-- > 0;) {
-      auto& j = active[i];
-      auto& r = results[j.index];
-      bool timeout = now() >= j.deadline;
+    for (size_t i = procs.size(); i-- > 0;) {
+      auto& j = procs[i];
+      bool timeout = !j.queue.empty() && now() >= j.deadline;
       if (timeout) kill(j.pid, SIGKILL);
       else if (fds[i].revents) {
-        char buf[8192];
+        char buf[65536];
         ssize_t n = read(j.fd, buf, sizeof buf);
-        if (n > 0) { r.report.append(buf, n); continue; }
         if (n < 0 && errno == EINTR) continue;
+        if (n > 0) {
+          j.buf.append(buf, n);
+          if (j.cmd == -1) continue;  // one test's own process: its report ends when it exits
+          size_t at = 0;
+          for (u32 len; j.buf.size() - at >= 4 && j.buf.size() - at >= 4 + (len = *(u32*)(j.buf.data() + at));) {  // a warm process's reports
+            std::string r = j.buf.substr(at + 4, len);
+            at += 4 + len;
+            if (j.queue.empty()) continue;
+            size_t t = j.queue.front();
+            j.queue.pop_front(), j.deadline = now() + opts.timeout;
+            if (r == "b") own.push_back(t);
+            else results[t].report = std::move(r), results[t].done = true;
+          }
+          j.buf.erase(0, at);
+          continue;
+        }
       } else continue;
-      close(j.fd);
-      int st = 0;
-      while (waitpid(j.pid, &st, 0) < 0 && errno == EINTR) {}
-      char why[128] = {};
-      if (timeout) snprintf(why, sizeof why, "timed out after %g s\n", opts.timeout);
-      else if (WIFSIGNALED(st)) snprintf(why, sizeof why, "the test process crashed: %s\n", strsignal(WTERMSIG(st)));
-      else if (r.report.empty() || WEXITSTATUS(st)) snprintf(why, sizeof why, "the test process exited (status %d) without a report\n", WEXITSTATUS(st));
-      r.error = why, r.done = true;
-      active.erase(active.begin() + i);
+      ended(j, timeout);
+      procs.erase(procs.begin() + i);
     }
   }
+  for (auto& p : procs) {  // (warm processes told to end)
+    close(p.fd);
+    if (p.cmd >= 0) close(p.cmd);
+    while (waitpid(p.pid, nullptr, 0) < 0 && errno == EINTR) {}
+  }
+  signal(SIGPIPE, pipeWas), testsBatched(false);
 }
 // fut test: the top level runs once, then each `test` block in order (main() is not called), each in its own process.
+static char** mainArgv;
 static int runTests(const TestRun& o) {
   testsBegin(o);
+  if (childTest < 0 && !preflight && !getenv("FUT_JIT_MB"))  // out of room compiling: again, with all of it
+    jitFull = [] {
+      std::string exe = exePath();
+      if (!exe.empty()) fflush(nullptr), setenv("FUT_JIT_MB", "128", 1), execv(exe.c_str(), mainArgv);
+    };
   // Keep native libraries and their constructors out of the forking process. A fresh exec validates
   // every binding and runs the real top level; a test that touches the host execs before doing so.
   TestSettings settings;
@@ -401,8 +600,12 @@ static int runTests(const TestRun& o) {
   try {
     if (childTest < 0 && !preflight && !o.isolates) settings = testSettings();
     deferTestLibraries = settings.deferred;
+    const char* env = getenv("FUT_TEST_CACHE");
+    std::string shared = cacheOverride ? cacheOverride : env && *env ? env : settings.cache;
+    if (childTest < 0 && !preflight && shared != "none") traceShared(shared);
     c = compile(path, false, false, nullptr, true);
   } catch (std::exception& e) { return reportCompileError(e.what()), 2; }
+  for (size_t i = 0; i < c.tests.size(); i++) c.tests[i].index = (int)i;
   if (preflight) {
     if (bindOnly) return 0;
     std::string err;
@@ -451,7 +654,12 @@ static int runTests(const TestRun& o) {
     for (auto& d : c.packages)
       if (const Package* p = packageAt(d))
         for (auto& m : p->mods) fresh |= m.kind == "c";
-  runProcesses(c.tests, settings.jobs, o, fresh, hasTestLibraries ? c.chunk : nullptr);
+  // libcurl and AppKit load when first used, and with them the Objective-C runtime, which won't start in a process
+  // forked from one with threads: a program that may fetch or open a window has it loaded here, before the forks.
+  for (const char* f : {"fetch", "fetchAll", "window"})
+    if (traceNames(f)) { sysPreload(); break; }
+  bool warm = !fresh && !hasTestLibraries && !getenv("FUT_TEST_FORK");
+  runProcesses(c.tests, settings.jobs, o, fresh, hasTestLibraries ? c.chunk : nullptr, warm);
   jitRetire((CodeUnit*)c.chunk);
   errSink = nullptr;
   return api(testsEnd());
@@ -506,10 +714,11 @@ static int initCommand(int argc, char** argv) {
   return 0;
 }
 
-// fut map [--pub] [--json] [--effects] [--budget n] file.fut [name...]: the packages, files and declarations the program uses
+// fut map [--pub] [--json] [--effects] [--gpu] [--profile run.prof] [--budget n] file.fut [name...]: the packages, files
+// and declarations the program uses (--gpu: and which functions are, or could be, gpu fns; --profile: their counts)
 static int mapCommand(bool pubOnly, bool json, bool effects, long budget, const std::string& query) {
   Compiled c;
-  inferEffectsWanted = effects;  // --effects: and what each function does
+  inferEffectsWanted = effects || json, mapShowsEffects = effects;  // --effects: and what each function does (--json: for each one's deep hash)
   try {
     c = compile(path, false, false);
   } catch (std::exception& e) {  // the map anyway, from the source: what the imports reach
@@ -742,15 +951,104 @@ static int inspectCommand(int argc, char** argv, bool refs) {
   return 0;
 }
 
+
+static std::string profileTimeNames;  // --time f,g (the time pass of --passes)
+static bool evidenceChild;            // --evidence-as: a run of std/tools/runs.fut's evidence()
+static std::string ablateFile;        // --ablate-file: where the first of ablate()'s runs keeps f's results for the second
+static std::string causalSpeedups = "0,25,50,75,100";
+static std::string gpuAblateModes, gpuAblateAs;
+// std/tools/<name>.fut run with args (this binary, its output the command's): fut's tools written in fut. replace:
+// in this process's place (a long-running tool: a signal sent to this pid reaches it)
+static int runTool(const char* name, const std::vector<std::string>& args, bool replace = false) {
+  std::string tool = stdRoot + "/tools/" + name + ".fut";
+  struct stat st;
+  if (stdRoot.empty() || stat(tool.c_str(), &st)) return fprintf(stderr, "fut %s: can't find %s (std/ beside build/, or $FUT_STD)\n", name, tool.c_str()), 2;
+  std::string exe = exePath();
+  if (exe.empty()) return fprintf(stderr, "fut %s: where is this binary?\n", name), 2;
+  std::vector<std::string> a = {exe, tool};
+  a.insert(a.end(), args.begin(), args.end());
+  std::vector<char*> av;
+  for (auto& x : a) av.push_back(x.data());
+  av.push_back(nullptr);
+  pid_t pid;
+  fflush(nullptr);
+  if (replace) return execv(exe.c_str(), av.data()), perror(name), 2;
+  if (int e = posix_spawn(&pid, exe.c_str(), nullptr, nullptr, av.data(), environ)) return errno = e, perror(name), 2;
+  int ws;
+  while (waitpid(pid, &ws, 0) < 0) if (errno != EINTR) return perror(name), 2;
+  return WIFEXITED(ws) ? WEXITSTATUS(ws) : 2;
+}
+// fut perf [--json] [--check] [--baseline report.json] [--replay log] [--repeat n] [--save run.prof] (file.fut
+// [args...] | run.prof): bad patterns in hot code, std/tools/perf.fut's report from a counts, a wall and a samples pass
+// (std/tools/runs.fut's, of the replay when given), or from a profile that has them
+static int perfCommand(int argc, char** argv) {
+  bool json = false, check = false;
+  std::string baseline, replay, save, repeat = "1";
+  int i = 2;
+  for (; i < argc && argv[i][0] == '-' && argv[i][1] == '-'; i++) {
+    std::string a = argv[i];
+    if (a == "--json") json = true;
+    else if (a == "--check") check = true;
+    else if (a == "--baseline" && i + 1 < argc) baseline = argv[++i];
+    else if (a == "--replay" && i + 1 < argc) replay = argv[++i];
+    else if (a == "--save" && i + 1 < argc) save = argv[++i];
+    else if (a == "--repeat" && i + 1 < argc) repeat = std::to_string(std::max(1, atoi(argv[++i])));
+    else return fprintf(stderr, "fut perf: unknown option %s\n", argv[i]), 2;
+  }
+  if (i >= argc) return fputs("usage: fut perf [--json] [--check] [--baseline report.json] [--replay log] [--repeat n] [--save run.prof] (file.fut [args...] | run.prof)\n", stderr), 2;
+  std::string target = argv[i];
+  bool given = target.ends_with(".prof");
+  std::string prof = given ? target : !save.empty() ? save : "/tmp/fut-perf-" + std::to_string(getpid()) + ".prof";
+  if (!given) {  // the passes (of the replay, when given, so all three do the same work)
+    unlink(prof.c_str());  // (so only these runs' profile is reported)
+    std::vector<std::string> a = {"--", "passes", "--profile", prof, "--passes", "counts,wall,samples", "--repeat", repeat, "--quiet", "--name", "fut perf"};
+    if (replay.empty()) a.push_back("--lenient");
+    a.push_back("--");
+    if (!replay.empty()) a.push_back("--replay"), a.push_back(replay);
+    a.insert(a.end(), argv + i, argv + argc);
+    struct stat st;
+    if (int s = runTool("runs", a); s > 1 || stat(prof.c_str(), &st)) return s ? s : 1;
+  }
+  std::vector<std::string> a = {"--"};
+  if (json) a.push_back("--json");
+  if (check) a.push_back("--check");
+  if (!baseline.empty()) a.push_back("--baseline"), a.push_back(baseline);
+  if (!given) a.push_back("--main"), a.push_back(target);
+  a.push_back(prof);
+  int st = runTool("perf", a);
+  if (prof != target && prof != save) unlink(prof.c_str());
+  return st;
+}
+// fut --profile out --passes ... | --evidence f | --ablate f | --causal f | --gpu-ablate m ... file.fut: the runs, by
+// std/tools/runs.fut; rest: the arguments each run gets (theirs dropped)
+static int profileRuns(const char* mode, const std::string& out, std::vector<std::string> opts, int argc, char** argv, std::set<std::string> drop) {
+  std::vector<std::string> a = {"--", mode, "--profile", out};
+  a.insert(a.end(), opts.begin(), opts.end());
+  a.push_back("--");
+  drop.insert({"--profile", "--pass"});
+  for (int i = 1; i < argc; i++) {
+    if (drop.count(argv[i]) && i + 1 < argc) i++;
+    else a.push_back(argv[i]);
+  }
+  return runTool("runs", a);
+}
+int fsWatchRun(const char* dir);  // fswatch.cpp
 int main(int argc, char** argv) {
+  mainArgv = argv;
+  if (argc == 3 && std::string_view(argv[1]) == "--watch-files") return fsWatchRun(argv[2]);  // (watchFiles' process)
   onCrash();
   findStd();
   if (argc > 1 && (std::string_view(argv[1]) == "check" || std::string_view(argv[1]) == "refs"))
     return inspectCommand(argc, argv, std::string_view(argv[1]) == "refs");
   if (argc > 1 && std::string(argv[1]) == "explain") return explain(argc > 2 ? argv[2] : nullptr);  // an error code's rule and fix
+  if (argc > 1 && std::string(argv[1]) == "perf") return perfCommand(argc, argv);  // bad patterns in hot code (std/tools/perf.fut)
   if (argc > 1 && std::string(argv[1]) == "worker") return workerCommand(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "init") return initCommand(argc, argv);
+  if (argc > 1 && std::string(argv[1]) == "profile")  // fut profile diff a.prof b.prof [--json] | import x.cpuprofile -o out.prof (std/tools/profile.fut)
+    return runTool("profile", [&] { std::vector<std::string> a = {"--"}; a.insert(a.end(), argv + 2, argv + argc); return a; }());
   if (argc > 1 && std::string(argv[1]) == "bundle") return bundleCommand(argc, argv);
+  if (argc > 1 && std::string(argv[1]) == "serve")  // fut serve [port]: the browser's dev server (std/tools/serve.fut)
+    return runTool("serve", std::vector<std::string>(argv + 2, argv + argc), true);
   bool watch = false, asmMode = false, testMode = argc > 1 && std::string(argv[1]) == "test";
   bool apiMode = argc > 1 && std::string(argv[1]) == "api", apiCheck = false;
   bool mapMode = argc > 1 && std::string(argv[1]) == "map", mapPub = false, mapJson = false, mapEffects = false;
@@ -758,25 +1056,36 @@ int main(int argc, char** argv) {
   long mapBudget = 64000;  // tokens: past it, fut map shows less (top-level declarations, files, packages)
   TestRun topts;
   std::vector<std::string> testFiles;
-  std::string replayLog, savePatch, runPatch, publishDir;
+  std::string replayLog, savePatch, runPatch, publishDir, profilePath;
+  int profilePassWanted = PASS_COUNTS, profileRepeat = 1;
+  std::vector<std::string> profilePassList;  // --passes
   bool record = false;
-  const char* usage = "usage: fut [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log] [file.fut]   (no file: REPL)\n"
+  static double keepIfSlower = 0;  // a player's session: its log and profile kept only if a frame took this many ms
+  const char* usage = "usage: fut [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log | --profile out [--pass counts|samples|wall | --time f,g] [--passes p,q --repeat n]] [--warm run.prof] [--keep-if-slower ms] [--ablate f] [--causal f [--speedups 0,25,..]] [--gpu-ablate fragment,quarter] [file.fut]   (no file: REPL)\n"
                       "       fut --save-patch out file.fut   (the program compiled: this binary runs it with fut --patch out)\n"
                       "       fut bundle [-o App.app] file.fut   (a macOS app that runs it without its sources)\n"
                       "       fut --publish dir file.fut   (a patch in dir each time it changes: fut-run dir follows them)\n"
-                      "       fut test [--changed] [--json] [--filter text] [--timeout s] [--jobs n] [--isolates n] [--seed n] file.fut...\n"
-                      "       fut check [--fix] file.fut\n       fut refs file.fut Class.field [--writes]\n       fut init [dir]   (a new package)\n       fut api [--check] file.fut\n       fut map [--pub] [--json] [--effects] [--budget n] file.fut [name...]\n       fut explain [code]\n"
+                      "       fut test [--changed] [--json] [--filter text] [--shard i/n] [--cache dir|url] [--timeout s] [--jobs n] [--isolates n] [--seed n] file.fut...\n"
+                      "       fut check [--fix] file.fut\n       fut refs file.fut Class.field [--writes]\n       fut init [dir]   (a new package)\n       fut api [--check] file.fut\n       fut map [--pub] [--json] [--effects] [--gpu] [--profile run.prof] [--budget n] file.fut [name...]\n       fut explain [code]\n       fut perf [--json] [--check] [--baseline report.json] [--replay log] file.fut | run.prof\n       fut profile diff a.prof b.prof [--json]\n       fut profile import x.cpuprofile -o out.prof\n"
                       "       fut fmt [--check] [--stdin] [file.fut | dir ...]\n"
+                      "       fut serve [port]   (the browser: http://localhost:8000/?file=file.fut)\n"
                       "       fut lsp   (language server over stdio)\n       fut worker build ...   (Cloudflare Workers: node web/worker.mjs)\n";
   if (argc > 1 && std::string_view(argv[1]) == "fmt") return fmtCommand(argc - 2, argv + 2);
   if (argc > 1 && std::string_view(argv[1]) == "lsp") return argc == 2 ? lspCommand() : (fputs(usage, stderr), 2);
   for (int i = 1 + (testMode || apiMode || mapMode); i < argc; i++) {
     std::string a = argv[i];
+    if (!testMode && !apiMode && !mapMode && !path.empty()) {  // args(): all that follows the program's file, flags too (a "--" first dropped)
+      programArgs.assign(argv + i + (a == "--"), argv + argc);
+      break;
+    }
     if (mapMode) {
       if (a == "--pub") mapPub = true;
       else if (a == "--json") mapJson = true;
       else if (a == "--effects") mapEffects = true;
-      else if (a == "--budget" && i + 1 < argc) {  // tokens: 64000, 64k, or 0 (no limit)
+      else if (a == "--gpu") gpuFitWanted = true;
+      else if (a == "--profile" && i + 1 < argc) {
+        if (!mapProfile(argv[++i])) return fprintf(stderr, "fut map: can't read the profile %s\n", argv[i]), 2;
+      } else if (a == "--budget" && i + 1 < argc) {  // tokens: 64000, 64k, or 0 (no limit)
         char* end;
         mapBudget = strtol(argv[++i], &end, 10) * (*end == 'k' || *end == 'K' ? 1000 : 1);
         if (end == argv[i] || mapBudget < 0 || (*end && strcmp(end, "k") && strcmp(end, "K"))) return fputs(usage, stderr), 2;
@@ -795,6 +1104,11 @@ int main(int argc, char** argv) {
       if (!(jobOverride = positiveCount(argv[++i]))) return fputs(usage, stderr), 2;
     } else if (testMode && a == "--json") topts.json = true;
     else if (testMode && a == "--filter" && i + 1 < argc) topts.filter = argv[++i];
+    else if (testMode && a == "--cache" && i + 1 < argc) cacheOverride = argv[++i];
+    else if (testMode && a == "--shard" && i + 1 < argc) {  // --shard 2/4: the second of 4 parts, every 4th test
+      if (sscanf(argv[++i], "%d/%d", &topts.shard, &topts.shards) != 2 || topts.shards < 1 || topts.shard < 1 || topts.shard > topts.shards)
+        return fprintf(stderr, "fut: --shard takes i/n, 1 <= i <= n (got %s)\n", argv[i]), 2;
+    }
     else if (testMode && a == "--changed") topts.changed = true;
     else if (testMode && (a == "--test-top" || a == "--test-bind")) preflight = true, bindOnly = a == "--test-bind";
     else if (testMode && a == "--test-child" && i + 1 < argc && sscanf(argv[i + 1], "%d:%d", &childTest, &childFd) == 2) i++;
@@ -802,19 +1116,81 @@ int main(int argc, char** argv) {
     else if (a == "--save-patch" && i + 1 < argc && !testMode && !WASM) savePatch = argv[++i];
     else if (a == "--patch" && i + 1 < argc && !testMode && !WASM) runPatch = argv[++i];
     else if (a == "--publish" && i + 1 < argc && !testMode && !WASM) publishDir = argv[++i];
+    else if (a == "--keep-if-slower" && i + 1 < argc && !testMode) keepIfSlower = atof(argv[++i]);
     else if ((a == "--record" || a == "--replay") && i + 1 < argc && !testMode) record = a == "--record", replayLog = argv[++i];
+    else if (a == "--profile" && i + 1 < argc && !testMode) profilePath = argv[++i];
+    else if (a == "--warm" && i + 1 < argc && !testMode) {  // a profile's functions that went to tier 2 start nearly hot
+      if (!seedProfile(argv[++i])) return fprintf(stderr, "fut: can't read the profile %s\n", argv[i]), 2;
+    }
+    else if (a == "--pass" && i + 1 < argc && !testMode) {  // what --profile measures: counts (exact), samples (time)
+      std::string p = argv[++i];
+      if (p == "counts") profilePassWanted = PASS_COUNTS;
+      else if (p == "samples") profilePassWanted = PASS_SAMPLES;
+      else if (p == "wall") profilePassWanted = PASS_WALL;
+      else if (p == "time") profilePassWanted = PASS_TIME;
+      else return fprintf(stderr, "fut: --pass counts, samples, wall or time, not %s\n", p.c_str()), 2;
+    } else if (a == "--evidence" && i + 1 < argc && !testMode) evidenceName = argv[++i];
+    else if (a == "--ablate" && i + 1 < argc && !testMode) ablateName = argv[++i];
+    else if (a == "--causal" && i + 1 < argc && !testMode) causalName = argv[++i];
+    else if (a == "--causal-as" && i + 1 < argc && !testMode) causalSpeedup = atof(argv[++i]);
+    else if (a == "--speedups" && i + 1 < argc && !testMode) causalSpeedups = argv[++i];
+    else if (a == "--gpu-ablate" && i + 1 < argc && !testMode) gpuAblateModes = argv[++i];
+    else if (a == "--gpu-ablate-as" && i + 1 < argc && !testMode) gpuAblateAs = argv[++i], setenv("FUT_GPU_ABLATE", argv[i], 1);  // a run of runs.fut's gpuAblate (std/gpu reads it)
+    else if (a == "--ablate-as" && i + 1 < argc && !testMode) ablateAs = atoi(argv[++i]);
+    else if (a == "--ablate-file" && i + 1 < argc && !testMode) ablateFile = argv[++i];
+    else if (a == "--evidence-as" && i + 1 < argc && !testMode) evidenceAs = atoi(argv[++i]), evidenceChild = noTier = true;  // (every call of f checked: tier 2 would inline it)
+    else if (a == "--time" && i + 1 < argc && !testMode) {  // --pass time: these functions
+      profileTime(profileTimeNames = argv[++i]), profilePassWanted = PASS_TIME;
+    } else if (a == "--passes" && i + 1 < argc && !testMode) {
+      std::stringstream ps(argv[++i]);
+      for (std::string p; std::getline(ps, p, ',');)
+        if (p == "counts" || p == "samples" || p == "wall" || p == "time") profilePassList.push_back(p);
+        else return fprintf(stderr, "fut: --passes takes counts, samples, wall and time, not %s\n", p.c_str()), 2;
+    } else if (a == "--repeat" && i + 1 < argc && atoi(argv[i + 1]) > 0 && !testMode) profileRepeat = atoi(argv[++i]);
     else if (a == "-w" && !testMode) watch = verbose = true;
     else if (a == "-v") verbose = true;
     else if (a == "--asm") asmMode = true;
-    else if (a == "--" && !testMode && !path.empty()) { programArgs.assign(argv + i + 1, argv + argc); break; }
     else if (a[0] == '-') return fputs(usage, stderr), 2;
-    else if (!testMode && !apiMode && !mapMode && !path.empty()) { programArgs.assign(argv + i, argv + argc); break; }  // args()
     else {
       path = a;
       if (testMode) testFiles.push_back(path);
     }
   }
   if (testMode && !isolateSeed) isolateSeed = 1;
+  if (testMode) jitReserve(32 << 20);  // (it forks: a smaller JIT region forks faster. Peak in this repo's suite: 3 MB)
+  if (!ablateName.empty() && ablateAs < 0) {  // two runs, f's results kept and returned (runs.fut's ablate)
+    if (profilePath.empty() || replayLog.empty() || record)
+      return fputs("fut: --ablate f runs the program twice: give --profile out and --replay log (only a replay does the same work again)\n", stderr), 2;
+    return profileRuns("ablate", profilePath, {"--name", ablateName}, argc, argv, {"--ablate"});
+  }
+  if (!gpuAblateModes.empty() && gpuAblateAs.empty()) {  // the program as it is, then each mode (runs.fut's gpuAblate)
+    if (profilePath.empty() || record) return fputs("fut: --gpu-ablate fragment,quarter runs the program once for each: give --profile out\n", stderr), 2;
+    return profileRuns("gpu-ablate", profilePath, {"--modes", gpuAblateModes}, argc, argv, {"--gpu-ablate"});
+  }
+  if (!causalName.empty() && causalSpeedup < 0) {  // a run for each speedup (runs.fut's causal)
+    if (profilePath.empty() || record) return fputs("fut: --causal f runs the program once for each speedup: give --profile out\n", stderr), 2;
+    return profileRuns("causal", profilePath, {"--name", causalName, "--speedups", causalSpeedups}, argc, argv, {"--causal", "--speedups"});
+  }
+  if (ablateAs >= 0) {  // a run of runs.fut's ablate: keep f's results, or return them
+    static std::string kept = ablateFile;
+    if (ablateAs == 0) atexit([] { std::ofstream(kept, std::ios::binary) << ablateDump(); });
+    else if (std::string s; !readFile(kept, s) || !ablateLoad(s)) return fprintf(stderr, "fut --ablate: can't read %s's kept results\n", ablateName.c_str()), 2;
+  }
+  if (!evidenceName.empty() && !evidenceChild) {  // two runs, f's results and f32's (runs.fut's evidence)
+    if (profilePath.empty() || replayLog.empty() || record)
+      return fputs("fut: --evidence f runs the program twice: give --profile out and --replay log (only a replay does the same work again)\n", stderr), 2;
+    return profileRuns("evidence", profilePath, {"--name", evidenceName}, argc, argv, {"--evidence"});
+  }
+  if (!profilePassList.empty()) {  // several passes, each a run of its own (runs.fut's passes)
+    if (std::count(profilePassList.begin(), profilePassList.end(), "time") && profileTimeNames.empty())
+      return fputs("fut: --passes ...,time times the functions --time f,g names\n", stderr), 2;
+    if (profilePath.empty() || replayLog.empty() || record)
+      return fputs("fut: --passes runs the program once per pass: give --profile out and --replay log (only a replay does the same work again)\n", stderr), 2;
+    std::string list;
+    for (auto& p : profilePassList) list += (list.empty() ? "" : ",") + p;
+    return profileRuns("passes", profilePath, {"--passes", list, "--repeat", std::to_string(profileRepeat), "--time", profileTimeNames}, argc, argv,
+                       {"--passes", "--repeat", "--time"});
+  }
   if (testFiles.size() > 1) {
     int result = 0;
     for (auto& file : testFiles) {
@@ -860,9 +1236,22 @@ int main(int argc, char** argv) {
   if (apiMode) return apiCommand(apiCheck);
   if (path.empty()) return repl();
   if (!replayLog.empty() && (watch || topts.isolates)) return fputs("fut: --record and --replay run one isolate, without -w\n", stderr), 2;
+  if (keepIfSlower > 0 && (profilePath.empty() || !record))
+    return fputs("fut: --keep-if-slower ms keeps a session's --record log and --profile only if a frame was that slow: give both\n", stderr), 2;
   if (!replayLog.empty() && !replayStart(replayLog.c_str(), record)) return 2;
+  if (profilePassWanted == PASS_TIME && !profileWants("") && profilePath.empty()) return fputs("fut: --time f,g times those functions for --profile out\n", stderr), 2;
+  if (!profilePath.empty()) {  // exact counts per function (profile.cpp), written as the program exits, however it exits
+    static std::string out = profilePath;
+    if (!std::ofstream(out)) return fprintf(stderr, "fut: cannot write %s\n", out.c_str()), 2;
+    profileStart(profilePassWanted, 0);
+    atexit([] {
+      if (keepIfSlower > 0 && profileSlowestFrame() < keepIfSlower) return recordDrop(), (void)remove(out.c_str());
+      std::ofstream(out) << profileReport();
+    });
+  }
   if (asmMode) return dumpAsm();
   watched = {path};
+  watchTests = watch;
   Compiled c = load(false);
   if (topts.isolates && !watch) return c.chunk ? startIsolates(c, topts.isolates) : 1;
   if (watch) {  // started after the first load, so the baseline covers every imported file

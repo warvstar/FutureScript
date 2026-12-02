@@ -1,0 +1,3 @@
+var m=x<0?-x:x
+var n=x?!y:-x
+fn g(a:num?) {}
