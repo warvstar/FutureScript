@@ -1643,6 +1643,7 @@ test "vector products round in the same order on the CPU and in GPU functions" {
 }
 
 gpu fn discardRight(x: f32) { if x > 1.5 { discard } }
+gpu fn standaloneCut(x: f32): vec2f { discardRight(x) return vec2f(x) }
 gpu fragment fn cutFs(f: FragmentIn): vec4f {
   discardRight(f.coord.x)
   return f.coord
@@ -1684,6 +1685,8 @@ test "a pure fragment quad keeps its four input and result records in order" {
   expect r[3].glow == vec4f(1) && r[3].depth == 0.5
   expect gpuQuad(cutFs, [[a], [b], [c], [d]]) == [a.coord, nil, c.coord, nil]
   expect cutFs(a) == a.coord && cutFs(b) == nil
+  expect standaloneCut(1) == vec2f(1)
+  expect err(fn() { standaloneCut(2) }).has("result of standaloneCut() must be vec2f, got nil")
   var aTint = {tint: vec4f(2)}
   var bTint = {tint: gpuPack(tintFs, "Shade.tint", vec4f(3))}
   expect tintFs(a, aTint) == a.coord * 2

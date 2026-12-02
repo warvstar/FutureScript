@@ -910,7 +910,11 @@ struct CpuLowering {
         return;
       }
       case DISCARD: {
-        if (discardFlags < 0) { unsupported(); return; }
+        if (discardFlags < 0) {
+          if (unit.fns.back().stage) unsupported();
+          else ir.add({.op = ir::RET, .a = ir.konst(END)});
+          return;
+        }
         ir.add({.op = ir::SETELEM, .flags = 1, .a = discardFlags, .b = fragmentLane, .args = {integer(1)}});
         // In a quad, discarded pixels continue as helpers for neighboring derivatives.
         nextLane.push_back(ir.branch({.sub = ir::C_NONZERO, .a = derivativeContext}));

@@ -256,8 +256,7 @@ Step 2, done: notes and `fast fn`.
   a static type waits for `checkClasses()` and is dropped when the type turns out known (`reportSlows()`).
 - `fast fn` (contextual, as `gpu`; `pub fast fn` too) makes its notes errors, in every compile, not only check
   (`tests/specs/codes.fut`; the LSP's in `tests/lsp_test.py`). Lambdas, tests and tiering's recompiles say nothing.
-- Not yet: `slow-scalar` (wants the vectorizer's reasons; with step 5). The table's "an untyped vector op" waits for
-  vectors (step 4).
+- `slow-scalar` reports typed stores that prevent buffer-loop vectorization. See step 6 below.
 
 Step 3, under way:
 - The numeric rules in one place, `src/numeric.h`: the kind two operands meet in, the kind arithmetic is computed in,

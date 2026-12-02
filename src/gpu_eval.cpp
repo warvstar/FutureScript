@@ -2256,7 +2256,7 @@ V gpuCall(V sym, V* args) {
       } else value = vmEnter(cpuCode, expanded ? frame : values);
       if (value != ABSENT) {
         const V* out = result;
-        return discarded ? NIL : expanded ? cpuResult(u, out) : value;
+        return discarded || value == END ? NIL : expanded ? cpuResult(u, out) : value;
       }
     }
   }
