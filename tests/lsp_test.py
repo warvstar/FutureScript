@@ -229,21 +229,22 @@ fn later() {
 
     # A gpu fn's performance warnings (severity 2) where they are, not on the files that import them; its uniformity errors.
     gpu = folder / "gpu.fut"
-    gather = ('type Io = {out: storage<list<f32>>}\ngpu var T = [' + ", ".join(f"{i}.5" for i in range(33)) +
+    gather = ('type Io = {out: storage<list<f32>>}\ngpu var T = [' + ", ".join(f"{i}.5" for i in range(32)) +
               ']\ngpu compute(64) fn f(c: ComputeIn, io: Io) {\n  io.out[c.x] = T[c.x % 32]\n}\n')
-    gpu.write_text(gather)
-    client.open(gpu.as_uri(), gather)
+    bitcast = gather.replace("\n}\n", "\n  var bits: u32 = f32Bits(io.out[c.x])\n}\n")
+    gpu.write_text(bitcast)
+    client.open(gpu.as_uri(), bitcast)
     notes = {d["code"]: d for d in client.diagnostics(gpu.as_uri(), 1)}
     assert set(notes) == {"gpu-cpu", "gpu-gather"}, notes
     warning = notes["gpu-gather"]
     assert warning["code"] == "gpu-gather" and warning["severity"] == 2 and "explanation" in warning["data"], warning
     assert warning["range"]["start"] == {"line": 3, "character": 16}, warning
     cpu = notes["gpu-cpu"]
-    assert cpu["severity"] == 3 and "evaluator because a constant table has more than 32 elements" in cpu["message"], cpu
+    assert cpu["severity"] == 3 and "evaluator because dispatch uses a bitcast" in cpu["message"], cpu
     user = (folder / "gpu-user.fut").as_uri()
     client.open(user, 'import "./gpu.fut"\n')
     assert client.diagnostics(user, 1) == []
-    client.change(gpu.as_uri(), 2, gather.replace(", 32.5]", "]"))
+    client.change(gpu.as_uri(), 2, gather)
     [gather_note] = client.diagnostics(gpu.as_uri(), 2)
     assert gather_note["code"] == "gpu-gather", gather_note
     client.change(gpu.as_uri(), 3, gather.replace("io.out[c.x] = T[c.x % 32]", "if c.x > 3 { workgroupBarrier() }"))

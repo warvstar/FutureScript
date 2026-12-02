@@ -101,6 +101,7 @@ inline bool isMath(int b) { return b >= B_SQRT && b <= B_FRACT; }
 inline constexpr int MATH_I32 = 256;
 inline constexpr int MATH_CONVERT = 1 << 24;
 inline constexpr int MATH_LOAD_HALF = 1 << 25, MATH_STORE_HALF = 1 << 26;
+inline constexpr int MATH_TABLE = 1 << 27, CPU_INLINE_TABLE_SIZE = 32;
 inline constexpr int QUAD_GRADIENT = 1 << 17;
 inline constexpr int TEXTURE_LOOKUP = 1 << 18, TEXTURE_TABLE_SLOT = 1 << 19;
 inline constexpr int TEXTURE_CONTEXT_SLOT = 9, TEXTURE_FN_SLOT = 10, TEXTURE_INDEX_SLOT = 11;
@@ -188,10 +189,16 @@ bool cpuLeaves(const Unit& u, int t, Leaf&& leaf) {
     if (!cpuLeaves(u, f.second, leaf)) return false;
   return true;
 }
-inline bool cpuExpanded(const Fn& f) {
+inline bool cpuUsesLargeTable(const Unit& u) {
+  for (const Table& table : u.tables)
+    if (table.vals.size() > CPU_INLINE_TABLE_SIZE) return true;
+  return false;
+}
+inline bool cpuExpanded(const Unit& u, const Fn& f) {
   if (f.stage) return true;
   if (f.result != VOID && !cpuScalar(f.result)) return true;
   if (f.types.size() > 8) return true;
+  if (cpuUsesLargeTable(u)) return true;
   for (int t : f.types) if (!cpuScalar(t)) return true;
   return false;
 }

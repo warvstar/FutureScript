@@ -1914,6 +1914,24 @@ test "compiled texture dispatch shares image codecs and source-located bounds er
   expect a.ids == u32s([7, 8, 0, 0])
 }
 
+gpu var CpuLookup = [
+  [0.25, 1.25, 2.25, 3.25, 4.25, 5.25, 6.25, 7.25, 8.25],
+  [10.25, 11.25, 12.25, 13.25, 14.25, 15.25, 16.25, 17.25, 18.25],
+  [20.25, 21.25, 22.25, 23.25, 24.25, 25.25, 26.25, 27.25, 28.25],
+  [30.25, 31.25, 32.25, 33.25, 34.25, 35.25, 36.25, 37.25, 38.25]
+]
+gpu fn cpuLookup(row: u32, column: u32): f32 { return CpuLookup[row][column] }
+gpu compute(4) fn cpuLookupDispatch(id: ComputeIn, output: CpuTileOutput) {
+  output.values[id.x] = u32(cpuLookup(id.x, 8))
+}
+test "compiled constant tables keep their dimensions and literal precision" {
+  expect cpuLookup(0, 5) == 5.25 && cpuLookup(3, 8) == 38.25
+  expect err(fn() { cpuLookup(3, 9) }).has("index 9 of a list of 9")
+  var output = {values: u32s(4)}
+  gpuDispatch(cpuLookupDispatch, {workgroups: 1, groups: {CpuTileOutput: output}})
+  expect output.values == u32s([8, 18, 28, 38])
+}
+
 type CpuWideBuffers = {counts: storage<list<atomic<u64>>>, prior: storage<list<u64>>}
 gpu compute(4) fn cpuWideStorage(id: ComputeIn, state: CpuWideBuffers) {
   state.prior[id.x] = state.counts[id.x].load()

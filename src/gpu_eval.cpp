@@ -2230,7 +2230,7 @@ V gpuCall(V sym, V* args) {
   if (cpuCode && (!effects || !vm->txn) && (!WASM || !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED))) {
     V values[MAX_CPU_LEAVES]{}, result[MAX_CPU_LEAVES], discarded = 0;
     if (cpuArguments(u, args, values, effects)) {
-      bool expanded = cpuExpanded(fn);
+      bool expanded = cpuExpanded(u, fn);
       V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result, 1, (V)(uintptr_t)&discarded, 0, (V)(uintptr_t)&u};
       V value;
       if (effects) {
@@ -3950,6 +3950,10 @@ V rt_gpuTexture(V* args, uint64_t mode) {
 }
 
 V rt_gpumath(V a, V b, V c, V op) {
+  if (op == gpu::MATH_TABLE) {
+    const auto& u = *(const gpu::Unit*)(uintptr_t)a;
+    return gpu::cpuTableConstant(u.tables[(size_t)b], (size_t)c);
+  }
   if (op == gpu::MATH_LOAD_HALF || op == gpu::MATH_STORE_HALF) {
     auto* p = (uint8_t*)(uintptr_t)a + b;
     uint16_t bits;

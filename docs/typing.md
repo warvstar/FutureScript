@@ -540,7 +540,7 @@ Step 4, slice 9 (packed vector arithmetic)
 Step 5, compiled GPU calls and dispatch
 - Pure GPU functions can lower from the typed GPU unit into the same optimizing IR as plain functions.
   The builder handles scalar, vector, matrix and struct values, small local arrays, indexing, swizzles,
-  matrix products, vector methods, math built-ins, small constant tables, wide conversions, branches,
+  matrix products, vector methods, math built-ins, constant tables, wide conversions, branches,
   match, loops and calls it can inline. Shader entry points with value arguments, uniforms and read-only packed
   scalar, vector, matrix or struct storage can run directly, as a four-lane quad, or in CPU draw batches on native and
   single-threaded wasm. Read-only storage accepts packed buffers and ordinary Fut values, with dynamic bounds checks.

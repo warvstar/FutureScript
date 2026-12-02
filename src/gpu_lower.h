@@ -516,8 +516,7 @@ struct CpuLowering {
     if (n->op != GVAR) return unsupportedValue();
     const Table& table = unit.tables[n->a];
     int count = (int)table.vals.size();
-    if (count > 32) return unsupportedValue("a constant table has more than 32 elements");
-    if (!count || subscripts.size() != table.dims.size() || (remaining -= count) < 0) return unsupportedValue();
+    if (!count || subscripts.size() != table.dims.size()) return unsupportedValue();
     int flat = integer(0);
     for (size_t i = 0; i < subscripts.size(); ++i) {
       int dim = (int)table.dims[i];
@@ -525,6 +524,12 @@ struct CpuLowering {
       int sub = indexOf(dim, scalarExpression(unit.kid(unit.nodes[place], 1)), place);
       flat = bits(O_ADD, bits(O_MUL, flat, integer(dim)), sub);
     }
+    if (!supported) return {0};
+    if (count > CPU_INLINE_TABLE_SIZE) {
+      int v = helper(H_GPUMATH, {resourceUnit, integer(n->a), flat, integer(MATH_TABLE)});
+      return {typedArgument(v, table.elem)};
+    }
+    if ((remaining -= count) < 0) return unsupportedValue("its inlined body exceeds the CPU compiler's size limit");
     Value values;
     for (int i = 0; i < count; ++i) {
       uint64_t k = cpuTableConstant(table, i);
@@ -946,7 +951,8 @@ struct CpuLowering {
       } else if (!countLeaves(type)) return false;
     }
     ir.line = root.line;
-    bool expanded = cpuExpanded(root);
+    bool expanded = cpuExpanded(unit, root);
+    if (cpuUsesLargeTable(unit)) resourceUnit = ir.param(5);
     int input = expanded ? ir.param(0) : -1, output = expanded ? ir.param(1) : -1;
     if (effects) {
       if (!writes) return false;
