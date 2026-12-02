@@ -204,20 +204,26 @@ inline bool isTerm(Op o) { return o == JMP || o == BRANCH || o == RET; }
 // of b, the others' of c. CHECK: each lane of a is a number (not boxed), else VLOOP stops before this vector of
 // iterations (no store before it).
 struct VNode {
-  enum Op : uint8_t { LOAD, INV, CONST, BIN, NEG, SQRT, STORE, CMP, AND, ANDN, OR, SEL, CHECK, ROUND } op;
+  // Word operations keep the low 32 bits. A shift uses k for its immediate (bit 5: signed right shift).
+  enum Op : uint8_t { LOAD, INV, CONST, BIN, NEG, SQRT, STORE, CMP, AND, ANDN, OR, SEL, CHECK, ROUND, WCONST, WBIN } op;
   uint8_t sub = 0;
   int a = -1, b = -1, c = -1;
   int64_t k = 0;
 };
 struct VLoop {
   std::vector<VNode> nodes;
-  bool single = false;
+  bool single = false, words = false;
   int nbase = 0, nzero = 0, nnum = 0;  // args after the invariants: nzero values VLOOP checks are 0 (lists' bits),
                                        // then nnum it checks are numbers; else it does nothing
   std::vector<int64_t> epochs;  // its C_EPOCH checks' (no poll runs code in it: each true at its start, or it does nothing)
   bool bufferOnly() const {
-    if (nzero || nnum || !epochs.empty()) return false;
+    if (nzero || nnum) return false;
     for (const VNode& n : nodes) {
+      if (words) {
+        if (n.op == VNode::WCONST || n.op == VNode::WBIN) continue;
+        if ((n.op == VNode::LOAD || n.op == VNode::STORE) && (n.sub == 'i' || n.sub == 'u') && n.c < 0) continue;
+        return false;
+      }
       switch (n.op) {
         case VNode::LOAD: case VNode::STORE:
           if (n.sub != 'f' && n.sub != 'd') return false;

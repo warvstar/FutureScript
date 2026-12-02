@@ -715,7 +715,7 @@ struct Lower : Alloc {
     using VN = ir::VNode;
     static constexpr u32 registers[] = {0, 1, 16, 18, 2, 3, 4, 5, 6, 7, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
     static constexpr u32 base[] = {9, 10, 11, 12};
-    int lanes = loop.single ? 4 : 2;
+    int lanes = loop.single || loop.words ? 4 : 2;
     u32 wide = loop.single ? 0 : 1u << 22;
     std::vector<int> scale = loop.scales();
     std::vector<char> canonical = loop.canonicalLoads();
@@ -739,7 +739,8 @@ struct Lower : Alloc {
     };
     E(mov(0, getX(i.args[0], 0))), E(mov(1, getX(i.args[1], 1)));
     E(sub(2, 1, 0)), E(cmpi(2, 2 * lanes));
-    int small = E(bcond(LT));
+    std::vector<int> skip{E(bcond(LT))};
+    for (int64_t epoch : loop.epochs) epochIs((u32)epoch), skip.push_back(E(bcond(NE)));
     auto saved = saveLive();
     for (int k = 0; k < loop.nbase; ++k) E(mov(base[k], getX(i.args[2 + k], base[k])));
     std::vector<int> exits;
@@ -760,12 +761,16 @@ struct Lower : Alloc {
       const VN& node = loop.nodes[j];
       if (node.op == VN::INV) splat(reg[j], getD(i.args[2 + loop.nbase + node.k], 18));
     }
-    for (size_t j = 0; j < loop.nodes.size(); ++j)
-      if (loop.nodes[j].op == VN::CONST) {
+    for (size_t j = 0; j < loop.nodes.size(); ++j) {
+      if (loop.nodes[j].op == VN::WCONST) {
+        imm(16, (u32)loop.nodes[j].k);
+        E(0x4e040e00 | 16 << 5 | reg[j]);  // dup vD.4s, w16
+      } else if (loop.nodes[j].op == VN::CONST) {
         if (loop.nodes[j].k == -1) E(0x4f07e7e0 | reg[j]);  // mask with every lane set
         else dimm(reg[j], loop.nodes[j].k), splat(reg[j], reg[j]);
       }
-    dimm(19, 0x7ff8000000000000ull), splat(19, 19);
+    }
+    if (!loop.words) dimm(19, 0x7ff8000000000000ull), splat(19, 19);
     for (int b = 0; b < loop.nbase; ++b) addr(base[b], b, 0);
     auto packet = [&](int copy) {
       for (size_t j = 0; j < loop.nodes.size(); ++j) {
@@ -777,7 +782,7 @@ struct Lower : Alloc {
             if (!loop.single && n.sub == 'f')
               E(ldrdi(d, b, off)), E(0x0e617800 | d << 5 | d);  // fcvtl
             else E(0x3dc00000 | (off / 16) << 10 | b << 5 | d);  // ldr q
-            if (canonical[j]) {
+            if (!loop.words && canonical[j]) {
               E(0x4e20e400 | wide | d << 16 | d << 5 | 17);  // ordered lanes
               E(0x6ee01c00 | 17 << 16 | 19 << 5 | d);        // replace NaN lanes
             }
@@ -821,6 +826,21 @@ struct Lower : Alloc {
             E(op[n.sub] | wide | reg[n.b] << 16 | reg[n.a] << 5 | d);
             break;
           }
+          case VN::WBIN: {
+            u32 a = reg[n.a];
+            if (n.sub == O_SHL || n.sub == O_SHR) {
+              u32 count = n.k & 31;
+              u32 bits = n.sub == O_SHL ? 0x4f005400 | (32 + count) << 16
+                       : (n.k & 32 ? 0x4f000400 : 0x6f000400) | (64 - count) << 16;
+              E(bits | a << 5 | d);
+            } else {
+              static constexpr u32 arithmetic[] = {0x4ea08400, 0x6ea08400, 0x4ea09c00};
+              static constexpr u32 bitwise[] = {0x4e201c00, 0x4ea01c00, 0x6e201c00};
+              u32 bits = n.sub <= O_MUL ? arithmetic[n.sub] : bitwise[n.sub - O_BAND];
+              E(bits | reg[n.b] << 16 | a << 5 | d);
+            }
+            break;
+          }
           case VN::NEG: E(0x6ea0f800 | wide | reg[n.a] << 5 | d); break;
           case VN::SQRT: E(0x6ea1f800 | wide | reg[n.a] << 5 | d); break;
           default: break;
@@ -843,7 +863,7 @@ struct Lower : Alloc {
     batches(1);
     for (int exit : exits) patchHere(exit);
     restoreLive(saved);
-    patchHere(small);
+    for (int exit : skip) patchHere(exit);
     putX(v, 0);
   }
   // C(args): tier 1's constructCall. On an inline cache hit the instance is allocated here (see gen_a64.h).

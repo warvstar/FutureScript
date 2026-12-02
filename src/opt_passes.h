@@ -1648,6 +1648,40 @@ struct Passes {
         return node[v] = add(n);
       };
       auto num = [&](int v) { int n = operand(v); return n >= 0 && !numv[n] ? (ok = false, -1) : n; };
+      auto wordType = [](const Ins& i) { return i.sub == 'i' || i.sub == 'u'; };
+      auto wordNode = [&](int n) {
+        const VN& i = vl.nodes[n];
+        return i.op == VN::WCONST || i.op == VN::WBIN ||
+               (i.op == VN::LOAD && (i.sub == 'i' || i.sub == 'u'));
+      };
+      auto rawConstant = [&](int v) -> const Ins* {
+        if (v <= 0) return nullptr;
+        const Ins& i = f.ins[R(v)];
+        return i.op == ir::CONST && i.ty == ir::ANY ? &i : nullptr;
+      };
+      auto word = [&](int v) -> int {
+        v = R(v);
+        if (auto it = node.find(v); it != node.end()) return wordNode(it->second) ? it->second : (ok = false, -1);
+        if (const Ins* c = rawConstant(v)) return node[v] = add({.op = VN::WCONST, .k = (uint32_t)c->k});
+        return ok = false, -1;
+      };
+      auto wordExtension = [&](int v) {
+        const Ins& i = f.ins[R(v)];
+        if (i.op == ir::IBIN && (i.sub == O_I32 || i.sub == O_U32)) return (int)i.sub;
+        if (i.op == ir::INTOF) {
+          const Ins& x = f.ins[R(i.a)];
+          if (x.op == ir::ELEM && wordType(x)) return x.sub == 'i' ? O_I32 : O_U32;
+        }
+        return 0;
+      };
+      auto shiftCount = [&](int v) -> int {
+        const Ins& i = f.ins[R(v)];
+        if (const Ins* c = rawConstant(v); c && (uint64_t)c->k < 32) return (int)c->k;
+        if (i.op != ir::IBIN || i.sub != O_BAND) return -1;
+        const Ins* a = rawConstant(i.a);
+        const Ins* b = rawConstant(i.b);
+        return a && b && (uint64_t)(a->k & b->k) < 32 ? (int)(a->k & b->k) : -1;
+      };
       int ones = -1;  // all lanes (a mask's not: ~m & ones)
       auto both = [&](int op, int x, int y) {  // masks: -1 is every lane
         if (op == VN::AND && x < 0) return y;
@@ -1682,7 +1716,8 @@ struct Passes {
             if (f.blocks[b].succ[1] >= 0 && L.in[f.blocks[b].succ[1]]) ok = false;
           } else if (i.op == ir::BRANCH && i.sub == ir::C_EPOCH) {
             next[0] = f.blocks[b].succ[0];
-            if (!(i.flags & 1)) vl.epochs.push_back(i.k);
+            if ((bufferOnlyVectors || !(i.flags & 1)) &&
+                std::find(vl.epochs.begin(), vl.epochs.end(), i.k) == vl.epochs.end()) vl.epochs.push_back(i.k);
           } else if (i.op == ir::BRANCH && i.sub == ir::C_CMP && i.flags == 3 && i.k >= O_EQ && i.k <= O_GE) {
             cond = add({.op = VN::CMP, .sub = (uint8_t)i.k, .a = num(i.a), .b = num(i.b)}, true);
             next[0] = f.blocks[b].succ[0], next[1] = f.blocks[b].succ[1];
@@ -1730,13 +1765,33 @@ struct Passes {
             else if (int k = baseOf(i.a); loaded.count(k)) node[u] = loaded[k];  // (read again: the same, no store between)
             else node[u] = loaded[k] = add({.op = VN::LOAD, .sub = i.sub, .k = k}, false, i.sub != 0);
           } else if (i.op == ir::SETELEM) {  // (a number in a list's values: no write barrier)
-            if (!strchr("df", i.sub) || (i.sub == 'f' && bmask[b] >= 0 && !bufferOnlyVectors) || !(i.flags & 1) || R(i.b) != p || !invariant(L, i.a, none)) ok = false;
+            bool intStore = bufferOnlyVectors && wordType(i) && bmask[b] < 0;
+            if ((!strchr("df", i.sub) && !intStore) || (i.sub == 'f' && bmask[b] >= 0 && !bufferOnlyVectors) ||
+                !(i.flags & 1) || R(i.b) != p || !invariant(L, i.a, none)) ok = false;
             else {
               int k = baseOf(i.a), m = bmask[b], old = -1;
               if (bufferOnlyVectors && m >= 0 && loaded.count(k) && vl.nodes[loaded[k]].sub == i.sub) old = loaded[k];
-              add({.op = VN::STORE, .sub = i.sub, .a = num(i.args[0]), .b = old, .c = m, .k = k});
+              add({.op = VN::STORE, .sub = i.sub, .a = intStore ? word(i.args[0]) : num(i.args[0]), .b = old, .c = m, .k = k});
+              vl.words |= intStore;
               stores++, loaded.clear();  // another base may refer to the same bytes
             }
+          } else if (bufferOnlyVectors && i.op == ir::INTOF && wordExtension(u)) {
+            node[u] = word(i.a);
+          } else if (bufferOnlyVectors && i.op == ir::FOFI && wordExtension(i.a)) {
+            node[u] = word(i.a);
+          } else if (bufferOnlyVectors && i.op == ir::IBIN) {
+            if (i.sub == O_U32 || i.sub == O_I32) node[u] = word(i.a);
+            else if (i.sub == O_SHL || i.sub == O_SHR) {
+              int count = shiftCount(i.b), extension = wordExtension(i.a);
+              if (count < 0 || (i.sub == O_SHR && !extension)) ok = false;
+              else {
+                int a = word(i.a);
+                int shift = count | (i.sub == O_SHR && extension == O_I32 ? 32 : 0);
+                node[u] = count ? add({.op = VN::WBIN, .sub = i.sub, .a = a, .k = shift}) : a;
+              }
+            } else if (i.sub <= O_MUL || i.sub == O_BAND || i.sub == O_BOR || i.sub == O_BXOR)
+              node[u] = add({.op = VN::WBIN, .sub = i.sub, .a = word(i.a), .b = word(i.b)});
+            else ok = false;
           } else if (i.op == ir::FROUND) node[u] = add({.op = VN::ROUND, .a = num(i.a)});
           else if (i.op == ir::FBIN && i.sub <= O_DIV) node[u] = add({.op = VN::BIN, .sub = i.sub, .a = num(i.a), .b = num(i.b)});
           else if (i.op == ir::FNEG) node[u] = add({.op = VN::NEG, .a = num(i.a)});
@@ -1791,7 +1846,7 @@ struct Passes {
       if (bases.size() > 4 || invs.size() > 8 || vl.nodes.size() > 64) continue;
       vl.nbase = (int)bases.size(), vl.nzero = (int)zeros.size(), vl.nnum = (int)nums.size();
       bool rounded = std::any_of(vl.nodes.begin(), vl.nodes.end(), [](const VN& v) { return v.op == VN::ROUND; });
-      if (singlePrecision(vl, bufferOnlyVectors)) vl.single = true;
+      if (!vl.words && singlePrecision(vl, bufferOnlyVectors)) vl.single = true;
       else if (rounded) continue;
       if (bufferOnlyVectors && (!vl.bufferOnly() || vl.nodes.size() > 22 || invs.size() > 4)) continue;
       // VLOOP at the end of P; the loop starts where it stops
@@ -1808,7 +1863,8 @@ struct Passes {
       f.ins[p].args[ip] = vlp;
       any = true;
       if (::verbose)
-        fprintf(stderr, "[fut] opt: the loop at line %d vectorized (%s)\n", line & 0xffffff, f.vloops.back().single ? "f32" : "f64");
+        fprintf(stderr, "[fut] opt: the loop at line %d vectorized (%s)\n", line & 0xffffff,
+                f.vloops.back().words ? "i32" : f.vloops.back().single ? "f32" : "f64");
     }
     if (any) reach();
     return any;
