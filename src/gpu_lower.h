@@ -539,6 +539,32 @@ struct CpuLowering {
     return n.ty == V4 ? floatParts(result, 4) : Value{result};
   }
   int scalarExpression(int index) { return expression(index).front(); }
+  // Lower bit-preserving operations in integer registers. Widening a signaling NaN to f64 would quiet it.
+  bool canReadFloatBits(int index) {
+    const Node& n = unit.nodes[index];
+    if (n.ty != F32 || unit.folds[index]) return false;
+    if (n.op == BUILTIN && n.a == B_FROM_BITS) return true;
+    if (n.op == NEG) return canReadFloatBits(unit.kid(n, 0));
+    if (n.op == SELECT) return canReadFloatBits(unit.kid(n, 1)) && canReadFloatBits(unit.kid(n, 2));
+    return scalarF32Storage(index).buffer != nullptr;
+  }
+  int readFloatBits(int index) {
+    if (!supported || --remaining < 0) return unsupported();
+    const Node& n = unit.nodes[index];
+    ir.line = n.line;
+    if (n.op == BUILTIN) return scalarExpression(unit.kid(n, 0));
+    if (n.op == NEG) return bits(O_BXOR, readFloatBits(unit.kid(n, 0)), integer(0x80000000));
+    if (n.op == SELECT) {
+      int other = test(scalarExpression(unit.kid(n, 0)));
+      return choose(other, [&] { return readFloatBits(unit.kid(n, 1)); },
+                           [&] { return readFloatBits(unit.kid(n, 2)); });
+    }
+    StoragePlace place = scalarF32Storage(index);
+    int element = unit.nodes[place.node].op == INDEX ? storageIndex(*place.buffer, place.node, false) : integer(0);
+    if (!supported) return 0;
+    int leaf = place.node == index ? -1 : storageLeaf(place);
+    return readStorage(*place.buffer, element, place.node, true, leaf).front();
+  }
   void require(int bad) {
     int done = ir.jumpFwd();
     ir.label(std::array<int, 1>{bad});
@@ -792,18 +818,7 @@ struct CpuLowering {
         }
         if (n.a == B_BITS || n.a == B_FROM_BITS) {
           int operand = unit.kid(n, 0);
-          const Node& source = unit.nodes[operand];
-          if (n.a == B_BITS) {
-            if (source.op == BUILTIN && source.a == B_FROM_BITS)
-              return {scalarExpression(unit.kid(source, 0))};
-            StoragePlace place = scalarF32Storage(operand);
-            if (place.buffer) {
-              int index = unit.nodes[place.node].op == INDEX ? storageIndex(*place.buffer, place.node, false) : integer(0);
-              if (!supported) return {0};
-              int leaf = place.node == operand ? -1 : storageLeaf(place);
-              return readStorage(*place.buffer, index, place.node, true, leaf);
-            }
-          }
+          if (n.a == B_BITS && canReadFloatBits(operand)) return {readFloatBits(operand)};
           if (invocation >= 0) return unsupportedValue("dispatch uses a bitcast that can expose an f32 NaN payload");
           int v = one(0);
           // The evaluator retains the original f32 NaN bits, including signaling payloads.
@@ -932,12 +947,11 @@ struct CpuLowering {
         write(slot(n.a), expression(child(0)));
         return;
       case ASSIGN: {
-        const Node& rhs = unit.nodes[child(1)];
-        if (rhs.op == BUILTIN && rhs.a == B_FROM_BITS) {
+        if (canReadFloatBits(child(1))) {
           int target = child(0);
           StoragePlace place = scalarF32Storage(target);
           if (place.buffer) {
-            int value = scalarExpression(unit.kid(rhs, 0));
+            int value = readFloatBits(child(1));
             if (!supported) return;
             int muted = fragmentEffects ? canStore() : -1;
             int index = storageElement(place, true);

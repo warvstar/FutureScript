@@ -2042,6 +2042,20 @@ test "compiled dispatch bitcasts packed f32 values without changing NaN payloads
   expect a.to.as(u32s) == b.to.as(u32s) && a.to.as(u32s) == from
 }
 
+gpu compute(4) fn cpuSelectBits(id: ComputeIn, buffers: CpuBitBuffers) {
+  buffers.bits[id.x] = f32Bits(id.x < 2 ? -buffers.from[id.x] : buffers.from[id.x])
+  buffers.to[id.x] = id.x < 2 ? f32FromBits(buffers.bits[id.x]) : -buffers.from[id.x]
+}
+test "compiled selection and negation retain signaling NaN payloads" {
+  var words = u32s([0x7fa12345, 0xffc12345, 0x80000000, 0x40000000])
+  var compiled = {from: words.as(f32s), to: f32s(4), bits: u32s(4)}
+  var scalar = {from: words.as(f32s), to: f32s(4), bits: u32s(4)}
+  gpuDispatch(cpuSelectBits, {workgroups: 1, groups: {CpuBitBuffers: compiled}})
+  gpuDispatch(cpuSelectBits, {workgroups: 1, groups: {CpuBitBuffers: scalar}, lanes: 1})
+  expect compiled.bits == scalar.bits && compiled.bits == u32s([0xffa12345, 0x7fc12345, 0x80000000, 0x40000000])
+  expect compiled.to.as(u32s) == scalar.to.as(u32s) && compiled.to.as(u32s) == u32s([0xffa12345, 0x7fc12345, 0, 0xc0000000])
+}
+
 gpu compute(4) fn cpuGatherBits(id: ComputeIn, buffers: CpuBitBuffers) {
   buffers.bits[id.x] = f32Bits(buffers.from[3 - id.x])
   buffers.to[id.x] = f32FromBits(buffers.bits[id.x])

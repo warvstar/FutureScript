@@ -1,9 +1,8 @@
 """Conformance: each typed expression below runs every way fut runs it, and must give the same bits.
 
-Ways: t1 (a plain fn, tier 1: FUT_OPT=0), opt (the optimizing tier: FUT_HOT=1, called until it tiers up), call (a gpu
-fn called on the CPU through the installed backend), tree (the GPU tree evaluator forced on), gang (a gpu compute
-fn under gpuDispatch: gpu_vec's lanes), wgsl (the same
-compute fn on the GPU through std/gpu, when build/libfutgpu.dylib is built: python3 build.py gpu).
+Ways: t1 (plain tier 1), opt (plain optimizing tier), call (GPU function called on the CPU), dispatch (CPU compute
+dispatch), tree (the same call with the evaluator forced on), lanes (the same dispatch with the evaluator forced on),
+wgsl (the same compute fn on the GPU through std/gpu, when the device bridge is built: python3 build.py gpu).
 
 Each case says how its ways agree today: "same" (all of them), or "split" (the plain ways, t1 and opt, agree with
 each other and the gpu ways with each other, but not across). Step 3 of docs/typing.md (one meaning per type) turned
@@ -59,8 +58,8 @@ CASES = [
     ("f32_as_u32", "a: f32", "u32", "return u32(a)", [(-1.5,), (1.9,), (4294967040.0,), (4294967296.0,), (1e30,)], "same"),
     ("f32_as_i32", "a: f32", "i32", "return i32(a)", [(-1e30,), (-2.9,), (2147483520.0,), (2147483648.0,), (1e30,)], "same"),
 ]
-WAYS = ["t1", "opt", "call", "tree", "gang", "wgsl"]
-PLAIN, GPU = {"t1", "opt"}, {"call", "tree", "gang", "wgsl"}
+WAYS = ["t1", "opt", "call", "tree", "dispatch", "lanes", "wgsl"]
+PLAIN, GPU = {"t1", "opt"}, {"call", "tree", "dispatch", "lanes", "wgsl"}
 BUF = {"u32": "u32s", "i32": "i32s", "f32": "f32s", "num": "f32s", "u64": "u32s", "i64": "u32s"}  # (a num case's gpu side is f32)
 WIDE = {"u64", "i64"}  # a buffer's two words each, low then high
 
@@ -126,7 +125,7 @@ def gpu_src(device):
         out.append(f"var io{i} = {{{', '.join(f'{nm}: in{i}.{nm}' for nm in names)}, out: {BUF[res]}({size(res)})}}")
         out.append(f"gpuDispatch(c{i}, {{workgroups: 1, groups: {{Io{i}: io{i}}}}})")
         at = (lambda b: f"{{{b}[2 * j]}}:{{{b}[2 * j + 1]}}") if res in WIDE else (lambda b: f"{{{b}[j]}}")  # (words: main joins them)
-        out.append(f"for j in 0..{n} {{ print(\"{name} \" + \"{{j}} gang \" + \"{at(f'io{i}.out')}\") }}")
+        out.append(f"for j in 0..{n} {{ print(\"{name} \" + \"{{j}} dispatch \" + \"{at(f'io{i}.out')}\") }}")
         if device:
             grp = ", ".join(f"{nm}: g.storage(in{i}.{nm})" for nm in names)
             out.append(f"var ob{i} = g.storage({BUF[res]}({size(res)}))")
@@ -154,7 +153,8 @@ def main(exe, show=False):
                 ("opt", run(exe, plain_src(True), {"FUT_HOT": "1"}, d, "opt.fut")),
                 (None, run(exe, gpu_src(device), {"FUT_STD": str(ROOT / "std")}, d, "gpu.fut"))]
         tree = run(exe, gpu_src(False), {"FUT_GPU_TREE": "1"}, d, "tree.fut")
-        outs.append((None, "\n".join(line.replace(" call ", " tree ", 1) for line in tree.splitlines() if " call " in line)))
+        outs.append((None, "\n".join(line.replace(" call ", " tree ", 1).replace(" dispatch ", " lanes ", 1)
+                                     for line in tree.splitlines())))
     for way, text in outs:
         for line in text.splitlines():
             parts = line.split(" ")
@@ -173,6 +173,9 @@ def main(exe, show=False):
         seen = set()
         for j, row in enumerate(rows):
             r = got.get((name, j), {})
+            expected = set(WAYS) if device else set(WAYS) - {"wgsl"}
+            if set(r) != expected:
+                bad.append(f"{name} {row}: expected results from {sorted(expected)}, got {r}")
             ways = [w for w in WAYS if w in r]
             plain = {r[w] for w in ways if w in PLAIN}
             gpu = {r[w] for w in ways if w in GPU and not (agree == "cpu" and w == "wgsl")}

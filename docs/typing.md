@@ -578,13 +578,15 @@ Step 5, compiled GPU calls and dispatch
   Serial ranges derive 3D invocation IDs from the workgroup grid and read and write ordinary Fut storage values,
   preserving shared reference behavior for lists and maps. They also support images, texture tables, and samplers.
   Dispatches accept const and immediate parameters. Dynamic indices retain their source-located bounds errors.
-- Pure calls compile f32 bitcasts and use the evaluator when a NaN payload needs to be preserved.
-  Scalar storage bitcasts preserve raw f32 bits through packed reads and writes, including record fields and serial gathers.
+- Scalar storage bitcasts preserve raw f32 bits through packed reads, writes, selection and negation, including
+  record fields and serial gathers. Other pure calls with bitcasts use the evaluator when a NaN payload needs
+  to be preserved.
 - Draws that combine storage writes with floating-point attachments, more general overlapping writes, other storage layouts,
   dispatch bitcasts after arbitrary floating-point expressions and functions beyond the compiler's size limit still use the existing evaluators.
   This includes texture levels backed by the same bytes a dispatch writes.
   Removing `Run` and `Gang` still requires preserving lane order for general overlapping effects and retaining
-  raw f32 bits through arithmetic and floating-point render results.
+  raw f32 bits through arithmetic and floating-point render results. Per-node GPU profiling also uses the evaluator
+  to count source operations and occupied lanes.
   `FUT_GPU_TREE=1` forces the evaluator for comparison on native
   builds. The conformance suite runs both CPU call paths.
 - `fut check` and the language server report `[gpu-cpu]` when a GPU function or compute dispatch requires the evaluator.
