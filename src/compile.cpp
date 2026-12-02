@@ -4920,7 +4920,8 @@ struct Compiler : Gen, Namespaces {
           const GpuFile& g = gpuFiles[d.file];
           const GpuFnSrc& fn = g.fns[d.i];
           file = g.path, srcStart = g.src;
-          std::string reason = "CPU execution of " + info.name + "() uses the GPU evaluator";
+          const char* mode = info.stage == "compute" ? "CPU dispatch of " : "CPU execution of ";
+          std::string reason = mode + info.name + "() uses the GPU evaluator";
           if (fallback) reason += std::string(" because ") + fallback;
           warn(fn.p, fn.line, "gpu-cpu", reason, 3);
         }

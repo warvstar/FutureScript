@@ -250,6 +250,9 @@ fn later() {
     client.change(gpu.as_uri(), 3, gather.replace("io.out[c.x] = T[c.x % 32]", "if c.x > 3 { workgroupBarrier() }"))
     [error] = client.diagnostics(gpu.as_uri(), 3)
     assert error["code"] == "gpu-uniformity" and error["severity"] == 1 and error["range"]["start"] == {"line": 3, "character": 15}, error
+    client.change(gpu.as_uri(), 4, "gpu compute(4) fn f(c: ComputeIn) { var bits: u32 = f32Bits(f32(c.x) + 1) }\n")
+    [note] = client.diagnostics(gpu.as_uri(), 4)
+    assert note["code"] == "gpu-cpu" and "CPU dispatch" in note["message"], note
 
     # Malformed or very deeply nested source must leave the protocol process alive.
     deep = (folder / "deep.fut").as_uri()

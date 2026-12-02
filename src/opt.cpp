@@ -19,18 +19,20 @@ namespace opt {
 
 bool gpuHasCpuLowering(const GpuInfo& info, const char** reason) {
   if (!info.unit) return false;
+  if (info.unit->fns.back().stage == GPU_COMPUTE) {
+    gpu::CpuLowering range{*info.unit};
+    if (range.buildDispatch()) return true;
+    gpu::CpuLowering serial{*info.unit};
+    if (serial.buildDispatch(true)) return true;
+    *reason = serial.fallback ? serial.fallback : range.fallback;
+    return false;
+  }
   gpu::CpuLowering direct{*info.unit};
   if (direct.build()) return true;
   *reason = direct.fallback;
   gpu::CpuLowering effects{*info.unit};
   if (effects.build(true)) return true;
   if (effects.fallback) *reason = effects.fallback;
-  if (info.unit->fns.back().stage != GPU_COMPUTE) return false;
-  gpu::CpuLowering dispatch{*info.unit};
-  if (dispatch.buildDispatch()) return true;
-  gpu::CpuLowering serial{*info.unit};
-  if (serial.buildDispatch(true)) return true;
-  if (serial.fallback) *reason = serial.fallback;
   return false;
 }
 

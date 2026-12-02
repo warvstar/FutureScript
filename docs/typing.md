@@ -553,6 +553,7 @@ Step 5, compiled GPU calls and dispatch
   Fragment discard skips that lane's result.
 - Direct GPU functions with storage groups can compile reads, writes and atomics over packed buffers
   and ordinary Fut values, including workgroup storage supplied to direct calls.
+  Direct calls with storage effects read uniforms and textures where they are used, including aliases of earlier writes.
   Fragment shaders can use the same storage path in direct calls and in CPU draws
   with integer or normalized color targets. Quad previews, out-of-triangle lanes and discarded helper lanes
   suppress storage writes.
@@ -577,12 +578,13 @@ Step 5, compiled GPU calls and dispatch
   preserving shared reference behavior for lists and maps. They also support images, texture tables, and samplers.
   Dispatches accept const and immediate parameters. Dynamic indices retain their source-located bounds errors.
 - Pure calls compile f32 bitcasts and use the evaluator when a NaN payload needs to be preserved.
-  Direct scalar storage bitcasts preserve raw f32 bits through packed reads and writes, including serial gathers.
+  Scalar storage bitcasts preserve raw f32 bits through packed reads and writes, including record fields and serial gathers.
 - Draws that combine storage writes with floating-point attachments, more general overlapping writes, other storage layouts,
   dispatch bitcasts after arbitrary floating-point expressions and functions beyond the compiler's size limit still use the existing evaluators.
+  This includes texture levels backed by the same bytes a dispatch writes.
   `FUT_GPU_TREE=1` forces the evaluator for comparison on native
   builds. The conformance suite runs both CPU call paths.
-- `fut check` and the language server report `[gpu-cpu]` when a GPU function requires the evaluator.
+- `fut check` and the language server report `[gpu-cpu]` when a GPU function or compute dispatch requires the evaluator.
   Compiled calls and the evaluator share the argument and result checks and convert their layouts directly.
 - GPU `u64(x)` and `i64(x)` accept explicit casts. On the CPU and in WGSL, f32 casts to wide integers
   truncate and saturate at the integer limits, and wide integer casts to f32 round once to nearest.
