@@ -75,6 +75,7 @@ struct IFn {
   std::vector<u32> side;                // by pc: block exit, original call offset, or compact word's right operand
   std::vector<u32> elseAt;              // by pc of if: the pc after its else (0: none)
   std::vector<NumberOp> numberOps;      // predecoded operands of NUMBER_OP
+  std::vector<u32> branchTables;       // each table's count followed by its label depths and default
   u32 slot = 0;                         // its table slot (line tables, fut_where)
   bool ready = false;
 };
@@ -100,11 +101,6 @@ inline int64_t sleb(const uint8_t* c, u32& pc) {
 void skipImm(const uint8_t* c, u32& pc, uint8_t op) {  // past op's immediates
   switch (op) {
     case BLOCK: case LOOP: case IF: pc++; break;
-    case BR_TABLE: {
-      for (u32 n = uleb(c, pc); n--;) uleb(c, pc);
-      uleb(c, pc);
-      break;
-    }
     case TRY_TABLE: {
       pc++;
       for (u32 n = uleb(c, pc); n--;) { uint8_t k = c[pc++]; if (k < 2) uleb(c, pc); uleb(c, pc); }
@@ -246,6 +242,16 @@ void prepare(IFn& f) {  // the locals' count and the compact instructions, with 
     if (op == I32_CONST) { u32 q = pc; lastConst = sleb(c, q); }
     if ((op == LOCAL_SET || op == LOCAL_TEE) && !framed && c[pc] == FP) framed = true, f.frame = prev == I32_SUB ? (u32)lastConst : 0;  // FP = SP - size
     if (op != I32_CONST) prev = op;
+    if (op == BR_TABLE) {
+      f.side[out] = (u32)f.branchTables.size();
+      u32 count = uleb(c, pc);
+      f.branchTables.push_back(count);
+      for (u32 i = 0; i < count; ++i) f.branchTables.push_back(uleb(c, pc));
+      f.branchTables.push_back(uleb(c, pc));  // default
+      c[out++] = op;
+      height = open.empty() ? 0 : open.back().height;
+      continue;
+    }
     skipImm(c, pc, op);
     // Values on the interpreter stack already carry their exact bits. A
     // compiled frame's SP synchronization is also redundant here.
@@ -294,7 +300,7 @@ void prepare(IFn& f) {  // the locals' count and the compact instructions, with 
       open.pop_back();
       f.side[b.at] = out;
       height = b.height + b.arity;
-    } else if (op == BR || op == BR_TABLE || op == RETURN || op == THROW ||
+    } else if (op == BR || op == RETURN || op == THROW ||
                op == RETURN_CALL_INDIRECT || op == UNREACHABLE) {
       height = base;
     }
@@ -663,9 +669,9 @@ int run(Frame& fr, u32 pc, int base) {
       default:  // Keep optimizer-only instructions out of the hot dispatch.
         switch (op) {
           case BR_TABLE: {
-            u32 count = uleb(c, pc), selector = (I)POP();
-            for (u32 n = std::min(selector, count); n--;) uleb(c, pc);
-            int r = branch(uleb(c, pc));
+            const u32* table = f.branchTables.data() + f.side[pc - 1];
+            u32 selector = (I)POP();
+            int r = branch(table[1 + std::min(selector, table[0])]);
             if (r != -2) return r;
             break;
           }
