@@ -1841,6 +1841,16 @@ test "compiled serial dispatch checks scattered atomic indices in source order" 
     gpuDispatch(cpuIndexed, {workgroups: 2, groups: {CpuIndexed: a}})
   }).has("index 2 of a storage list of 2")
   expect a.counts == u32s([1, 2]) && a.total[0] == -3
+  a = args([1, 0, 1, 0, 0, 1, 1, 0])
+  a.at = [1, 0, 1, 0, 0, 1, 1, 0]
+  gpuDispatch(cpuIndexed, {workgroups: 2, groups: {CpuIndexed: a}})
+  expect a.out == b.out && a.counts == b.counts && a.total == b.total
+  a = args([1, 0, 1, 0, 0, 1, 1, 0])
+  a.at = [1, 0, "bad", 0, 0, 1, 1, 0]
+  expect err(fn() {
+    gpuDispatch(cpuIndexed, {workgroups: 2, groups: {CpuIndexed: a}})
+  }).has("CpuIndexed.at[i] is a u32")
+  expect a.counts == u32s([1, 1]) && a.total[0] == -2
 }
 
 type CpuGridInput = {bias: u32, base: u32}

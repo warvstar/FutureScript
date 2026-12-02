@@ -3102,7 +3102,7 @@ struct CpuDispatchMeetings {
 };
 struct CpuDispatchResources {
   std::array<V, 2 * MAX_CPU_LEAVES> bindings{};
-  std::array<V, 2 + MAX_CPU_LEAVES> config{};  // x and y workgroup counts, then const and immediate values
+  std::array<V, CPU_CONFIG_LEAVES + MAX_CPU_LEAVES> config{};  // grid, unit pointer, and const and immediate values
   std::vector<size_t> shared;
   size_t words = 0;
 };
@@ -3143,9 +3143,9 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
   std::vector<CpuDispatchBinding> bindings;
   if (!cpuDispatchBindings(u, bindings)) return false;
   CpuDispatchResources resources;
-  resources.config[0] = grid[0], resources.config[1] = grid[1];
+  resources.config[0] = grid[0], resources.config[1] = grid[1], resources.config[2] = (V)(uintptr_t)&u;
   const Fn& fn = u.fns.back();
-  size_t nextArg = 2;
+  size_t nextArg = CPU_CONFIG_LEAVES;
   for (int i = 0; i < (int)fn.types.size(); ++i) {
     if (i != fn.immediate && !fn.consts[i]) continue;
     const W* words = input + fn.frame[i];
@@ -3197,7 +3197,15 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
         values[2 * i] = start;
         values[2 * i + 1] = elements;
       }
-    } else if (!b.uniform) return false;
+    } else if (!b.uniform) {
+      if (!serial || binding.written || isAtomic(b.element)) return false;
+      bool array = isArray(binding.ty);
+      if (array ? !is(value, K::List) : value == NIL) return false;
+      uint64_t elements = array ? as<List>(value)->size() : 1;
+      if (elements > UINT32_MAX) return false;
+      values[2 * i] = value;
+      values[2 * i + 1] = CPU_STORAGE_BOXED | elements;
+    }
     if (b.uniform && !(nextUniform = cpuUniform(u, value, b.element, nextUniform))) return false;
   }
   bool coordinates = cpuCoordinated(u, serial);
@@ -3256,9 +3264,8 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
 }
 V n_gpuDispatch(V f, V o) {
   if (!is(f, K::Fn)) ERR("@argument gpuDispatch(f, o): f is a gpu compute fn, got %s", typeName(f));
-  void* dispatchCode;
-  bool serial;
-  std::shared_ptr<const Unit> p = gpuUnitOf(as<::Fn>(f)->name, nullptr, &dispatchCode, &serial);
+  void *dispatchCode, *serialDispatchCode;
+  std::shared_ptr<const Unit> p = gpuUnitOf(as<::Fn>(f)->name, nullptr, &dispatchCode, &serialDispatchCode);
   if (!p || p->fns.back().stage != GPU_COMPUTE) ERR("@argument gpuDispatch(): f is a gpu compute fn, got %s", symName(as<::Fn>(f)->name).c_str());
   scratchReset();
   if (!is(o, K::Map)) ERR("@argument gpuDispatch(f, o): o is a map ({workgroups, groups, ...}), got %s", typeName(o));
@@ -3366,9 +3373,15 @@ V n_gpuDispatch(V f, V o) {
   threads = 1;
 #endif
   threads = (uint32_t)std::min<uint64_t>(threads, std::max<uint64_t>(workgroups, 1));
+  auto compiled = [&] {
+    if (gang <= 1) return false;
+    if (dispatchCode && count[1] == 1 && count[2] == 1 &&
+        compiledDispatch(u, dispatchCode, false, workgroups, size, threads, subgroup, count, in.data(), gs0, given)) return true;
+    return serialDispatchCode &&
+        compiledDispatch(u, serialDispatchCode, true, workgroups, size, threads, subgroup, count, in.data(), gs0, given);
+  };
 #if GPU_THREADS && !__wasm__
-  if (dispatchCode && (serial || (count[1] == 1 && count[2] == 1)) && gang > 1 &&
-      compiledDispatch(u, dispatchCode, serial, workgroups, size, threads, subgroup, count, in.data(), gs0, given)) return NIL;
+  if (compiled()) return NIL;
 #endif
 #if GPU_THREADS
   for (auto [gi, t] : given)  // (a uniform's map or a texture's image is read by name, which may make a value too)
@@ -3379,8 +3392,7 @@ V n_gpuDispatch(V f, V o) {
     }
 #endif
 #if !GPU_THREADS || __wasm__
-  if (dispatchCode && (serial || (count[1] == 1 && count[2] == 1)) && gang > 1 &&
-      compiledDispatch(u, dispatchCode, serial, workgroups, size, threads, subgroup, count, in.data(), gs0, given)) return NIL;
+  if (compiled()) return NIL;
 #endif
 
   // a thread's groups: the call's, and workgroup memory of its own (zeroed for each workgroup it runs)
@@ -3697,14 +3709,25 @@ void frames(Unit& u) {
 V rt_gpuRead(V* args, uint64_t mode) {
   const auto& u = *(const gpu::Unit*)(uintptr_t)args[0];
   V value = args[1];
-  if (mode & gpu::CPU_READ_INDEXED) {
+  bool indexed = mode & gpu::CPU_READ_INDEXED;
+  int site = (int)(mode >> gpu::CPU_DIAGNOSTIC_SHIFT) - 1;
+  bool strict = site >= 0;
+  if (indexed) {
     List* list = as<List>(value);
-    if (list->compact() || args[2] >= list->size()) return ABSENT;
-    value = list->vals[(size_t)args[2]];
+    size_t at = (size_t)args[2];
+    if (at >= list->size()) {
+      if (strict) gpu::Run::indexFail(u.fns.back(), u.nodes[site], "index %ld of a storage list of %ld", at, list->size());
+      return ABSENT;
+    }
+    value = list->compact() ? boxb(list->bits[at]) : list->vals[at];
   }
   V* out = args;
   auto write = [&](int type, uint64_t bits) { *out++ = gpu::cpuLeaf(type, bits); };
-  if (!gpu::readLeaves(u, value, (int)(uint32_t)mode, [] { return std::string{}; }, write, false)) return ABSENT;
+  auto name = [&] {
+    const gpu::Node& field = u.nodes[indexed ? u.kid(u.nodes[site], 0) : site];
+    return gpu::Run{u}.what(field) + (indexed ? "[i]" : "");
+  };
+  if (!gpu::readLeaves(u, value, (int)(uint32_t)mode, name, write, strict)) return ABSENT;
   return (V)(uintptr_t)args;
 }
 

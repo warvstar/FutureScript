@@ -53,13 +53,8 @@ void compileGpuCpu(GpuInfo& info) {
   if (info.unit->fns.back().stage == GPU_COMPUTE) {
     gpu::CpuLowering dispatch{*info.unit};
     if (dispatch.buildDispatch()) info.dispatchCode = install(dispatch.ir, info.name + " (dispatch)");
-    else {
-      gpu::CpuLowering serial{*info.unit};
-      if (serial.buildDispatch(true)) {
-        info.dispatchCode = install(serial.ir, info.name + " (dispatch)");
-        info.cpuSerialDispatch = true;
-      }
-    }
+    gpu::CpuLowering serial{*info.unit};
+    if (serial.buildDispatch(true)) info.serialDispatchCode = install(serial.ir, info.name + " (serial dispatch)");
   }
 }
 

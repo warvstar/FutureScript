@@ -368,16 +368,17 @@ struct CpuLowering {
       out.push_back(loadStorage(resource, leaf.type, storageOffset(resource, start, leaf.offset)));
     return out;
   }
-  Value readStorage(const Buffer& resource, int index, bool array) {
+  Value readStorage(const Buffer& resource, int index, int site) {
     if (resource.boxed < 0) return readPacked(resource, index);
     const auto& leaves = resource.binding.layout.leaves;
     return select(compare(O_EQ, resource.boxed, integer(0), U32), (int)leaves.size(),
                   [&] { return readPacked(resource, index); }, [&] {
       Value args{readonlyUnit, resource.base, index};
       args.resize(std::max(args.size(), leaves.size()), index);
-      uint64_t type = (uint32_t)resource.binding.element | (array ? CPU_READ_INDEXED : 0);
+      uint64_t type = (uint32_t)resource.binding.element | (unit.nodes[site].op == INDEX ? CPU_READ_INDEXED : 0);
+      if (serialDispatch) type |= ((uint64_t)site + 1) << CPU_DIAGNOSTIC_SHIFT;
       int result = ir.add({.op = ir::COLLECT, .sub = H_GPUREAD, .k = (int64_t)type, .args = std::move(args)});
-      require(ir.branch({.sub = ir::C_NEBITS, .a = result, .k = (int64_t)ABSENT}));
+      if (!serialDispatch) require(ir.branch({.sub = ir::C_NEBITS, .a = result, .k = (int64_t)ABSENT}));
       Value out;
       for (size_t i = 0; i < leaves.size(); ++i) {
         int v = ir.add({.op = ir::ELEM, .flags = 1, .a = result, .b = integer((int64_t)i)});
@@ -608,7 +609,7 @@ struct CpuLowering {
         if (const Buffer* resource = storage(n)) {
           if (resource->binding.uniform) return resource->uniformValue;
           if ((resource->binding.workgroupElements || serialDispatch || resource->boxed >= 0) && !isArray(n.ty))
-            return readStorage(*resource, integer(0), false);
+            return readStorage(*resource, integer(0), index);
         }
         if (!isStruct(type(0))) return unsupportedValue();
         Value v = child(0);
@@ -620,7 +621,7 @@ struct CpuLowering {
         if (Buffer* resource = storage(unit.nodes[unit.kid(n, 0)])) {
           int at = storageIndex(*resource, index, false);
           if (!supported) return {0};
-          return readStorage(*resource, at, true);
+          return readStorage(*resource, at, index);
         }
         if (!count || (!isVec(t) && !isMat(t) && !isArray(t))) return unsupportedValue();
         Value v = child(0);
@@ -977,9 +978,10 @@ struct CpuLowering {
     ir.line = root.line;
     int resources = ir.param(0), count = ir.param(1), first = ir.param(2), subgroup = ir.param(3);
     if (serial || coordinated) meetingContext = ir.param(4);
-    int config = ir.param(5), nextArg = 2;
+    int config = ir.param(5), nextArg = CPU_CONFIG_LEAVES;
     auto configAt = [&](int offset) { return ir.add({.op = ir::ELEM, .flags = 1, .a = config, .b = integer(offset)}); };
     int gridX = serial ? configAt(0) : -1, gridY = serial ? configAt(1) : -1;
+    if (serial) readonlyUnit = configAt(2);
     std::vector<Value> parameters(root.types.size());
     for (int i = 0; i < (int)root.types.size(); ++i) {
       if (i != root.immediate && !root.consts[i]) continue;
@@ -1001,7 +1003,14 @@ struct CpuLowering {
       } else {
         length = ir.add({.op = ir::ELEM, .flags = 1, .a = resources, .b = integer(2 * (int64_t)i + 1)});
       }
-      buffers.push_back({bindings[i], value, length, std::move(uniform)});
+      const auto& binding = bindings[i];
+      const auto& source = unit.groups[binding.group].bindings[binding.field];
+      int boxed = -1;
+      if (serial && source.space == STORAGE && !source.written) {
+        boxed = bits(O_SHR, length, integer(32), true);
+        length = width32(U32, length);
+      }
+      buffers.push_back({binding, value, length, std::move(uniform), false, 0, boxed});
     }
     // A leading bounds guard can exclude a padded workgroup tail.
     const Node& body = unit.nodes[root.body];
@@ -1079,7 +1088,7 @@ struct CpuLowering {
     ir.add({.op = ir::RET, .a = ir.konst(NIL)});
     ir.label(reject);
     ir.add({.op = ir::RET, .a = ir.konst(ABSENT)});
-    ir.npar = serial || nextArg > 2 ? 6 : meetingContext >= 0 ? 5 : 4;
+    ir.npar = serial || nextArg > CPU_CONFIG_LEAVES ? 6 : meetingContext >= 0 ? 5 : 4;
     return true;
   }
 };
