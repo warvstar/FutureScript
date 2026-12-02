@@ -548,8 +548,8 @@ Step 5, compiled GPU calls and dispatch
   derivative calculations, including the gradients for implicit texture levels and discarded helper pixels.
   Texture tables use the same opaque black image for empty slots.
   Fragment discard skips that lane's result.
-- 1D dispatches with disjoint, word-aligned storage buffers can compile to a range loop. Writable storage
-  uses the invocation's global x index. Read-only storage can also use a constant index or a remainder
+- 1D dispatches with disjoint, word-aligned storage buffers can compile to a range loop. For parallel ranges,
+  writable storage uses the invocation's global x index. Read-only storage can also use a constant index or a remainder
   with a constant divisor. A leading length guard can shorten the range
   for a padded workgroup. Scalar, vector, matrix and struct uniforms can be Fut values or their packed bytes.
   Packed scalars, vectors, matrices and structs use the same WGSL layout as `gpuPack` and preserve padding words.
@@ -558,10 +558,11 @@ Step 5, compiled GPU calls and dispatch
   range of whole workgroups. Independent ranges support subgroup IDs, election and uniform broadcast.
   Cross-lane subgroup operations and barriers in these kernels use workgroup replay, which retains earlier
   reads and applies each write once. Packed workgroup lists, values and atomics are zeroed for each workgroup.
-  Dynamic indices into workgroup lists keep their source-located bounds errors.
+  Packed storage with data-dependent indexing and contended atomics can run in a compiled serial range.
+  Dynamic indices retain their source-located bounds errors.
 - Pure calls compile f32 bitcasts and use the evaluator when a NaN payload needs to be preserved.
-- Draw shaders that write storage, threaded wasm draws and dispatch, contended storage atomics,
-  other storage layouts and indexing patterns,
+- Draw shaders that write storage, threaded wasm draws and dispatch, unpacked storage values,
+  multidimensional dispatches, other storage layouts,
   bitcasts in dispatch and functions beyond the compiler's size limit still use the existing evaluators.
   `FUT_GPU_TREE=1` forces the evaluator for comparison on native
   builds. The conformance suite runs both CPU call paths.

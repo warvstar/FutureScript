@@ -29,7 +29,7 @@ struct CpuLowering {
     uint64_t prefix = 0;
   };
   std::vector<Buffer> buffers;
-  bool readsResources = false;
+  bool readsResources = false, serialDispatch = false, coordinated = false;
   int invocation = -1, subgroupLane = -1, clippedLength = -1;
   int meetingContext = -1, workgroupLane = -1;
   int fragmentLane = -1, discardFlags = -1, derivativeContext = -1;
@@ -205,6 +205,15 @@ struct CpuLowering {
       if (b.binding.group == group - GROUP && b.binding.field == n.a) return &b;
     return nullptr;
   }
+  void checkDispatchIndex(int place, int value, int length) {
+    int bad = compare(O_LT, value, length, U64);
+    int good = ir.jumpFwd();
+    ir.label(std::array<int, 1>{bad});
+    uint64_t function = frames.back().fn - unit.fns.data();
+    meeting(CPU_SYNC_BOUNDS | function << 32 | (uint32_t)place, {value, length});
+    ir.add({.op = ir::RET, .a = ir.konst(NIL)});
+    ir.label(std::array<int, 1>{good});
+  }
   int storageIndex(Buffer& buffer, int place, bool writes) {
     int subscript = unit.kid(unit.nodes[place], 1);
     int v = scalarExpression(subscript);
@@ -214,14 +223,8 @@ struct CpuLowering {
       require(compare(O_LT, v, buffer.length, U64));
       return v;
     }
-    if (buffer.binding.workgroupElements) {
-      int bad = compare(O_LT, v, buffer.length, U64);
-      int good = ir.jumpFwd();
-      ir.label(std::array<int, 1>{bad});
-      uint64_t function = frames.back().fn - unit.fns.data();
-      meeting(CPU_SYNC_BOUNDS | function << 32 | (uint32_t)place, {v, buffer.length});
-      ir.add({.op = ir::RET, .a = ir.konst(NIL)});
-      ir.label(std::array<int, 1>{good});
+    if (buffer.binding.workgroupElements || serialDispatch) {
+      checkDispatchIndex(place, v, buffer.length);
       return v;
     }
     if (ir.R(v) == ir.R(invocation)) {
@@ -264,11 +267,11 @@ struct CpuLowering {
       int hi = word(bits(O_ADD, at, integer(1)));
       lo = bits(O_BOR, lo, bits(O_SHL, hi, integer(32)));
     }
-    if (meetingContext < 0) return lo;
+    if (!coordinated) return lo;
     return typedArgument(meeting(CPU_SYNC_READ, {lo}), type);
   }
   void storeStorage(const Buffer& buffer, int type, int at, int value) {
-    int muted = meetingContext < 0 ? -1 : ir.branch({.sub = ir::C_NEBITS, .a = meeting(CPU_SYNC_WRITE), .k = 0});
+    int muted = !coordinated ? -1 : ir.branch({.sub = ir::C_NEBITS, .a = meeting(CPU_SYNC_WRITE), .k = 0});
     auto word = [&](int index, int v) {
       ir.add({.op = ir::SETELEM, .sub = storageType(type), .flags = 1,
               .a = buffer.base, .b = index, .args = {v}});
@@ -303,7 +306,7 @@ struct CpuLowering {
     int a = n.nk > 1 ? scalarExpression(unit.kid(n, 1)) : -1;
     int b = n.nk > 2 ? scalarExpression(unit.kid(n, 2)) : -1;
     int element = place.op == INDEX ? storageIndex(*resource, target, true) : integer(0);
-    if (!supported || (place.op != INDEX && !resource->binding.workgroupElements)) return unsupportedValue();
+    if (!supported || (place.op != INDEX && !resource->binding.workgroupElements && !serialDispatch)) return unsupportedValue();
     int at = storageStart(*resource, element), type = atomicOf(place.ty);
     if (n.b == A_STORE) {
       storeStorage(*resource, type, at, a);
@@ -328,7 +331,7 @@ struct CpuLowering {
         break;
       default: return unsupportedValue();
     }
-    // Workgroup storage is private to this worker. Other bindings give each invocation its own element.
+    // Only independent or workgroup-private storage can run on multiple workers.
     storeStorage(*resource, type, at, next);
     if (n.ty == VOID) return {};
     return exchanged < 0 ? Value{old} : Value{old, exchanged};
@@ -406,14 +409,15 @@ struct CpuLowering {
     ir.add({.op = ir::RET, .a = ir.konst(ABSENT)});
     ir.label(std::array<int, 1>{done});
   }
-  int indexOf(int width, int v) {
-    if (invocation >= 0) return unsupported();  // a dispatch may already have written a buffer
-    // The evaluator reports the source location of an out-of-bounds index.
-    require(compare(O_LT, v, integer(width), U64));
+  int indexOf(int width, int v, int place) {
+    int length = integer(width);
+    if (serialDispatch) checkDispatchIndex(place, v, length);
+    else if (invocation >= 0) return unsupported();
+    else require(compare(O_LT, v, length, U64));
     return v;
   }
-  Value indexed(const Value& v, int i, int count, int stride) {
-    i = indexOf(count, i);
+  Value indexed(const Value& v, int i, int count, int stride, int place) {
+    i = indexOf(count, i, place);
     auto get = [&](auto&& self, int at) -> Value {
       if (at + 1 == count) return part(v, at * stride, stride);
       return select(compare(O_EQ, i, integer(at), U32), stride,
@@ -425,7 +429,7 @@ struct CpuLowering {
     std::vector<int> subscripts;
     const Node* n = &unit.nodes[index];
     while (n->op == INDEX) {
-      subscripts.push_back(unit.kid(*n, 1));
+      subscripts.push_back((int)(n - unit.nodes.data()));
       n = &unit.nodes[unit.kid(*n, 0)];
     }
     if (n->op != GVAR) return unsupportedValue();
@@ -435,7 +439,8 @@ struct CpuLowering {
     int flat = integer(0);
     for (size_t i = 0; i < subscripts.size(); ++i) {
       int dim = (int)table.dims[i];
-      int sub = indexOf(dim, scalarExpression(subscripts[subscripts.size() - 1 - i]));
+      int place = subscripts[subscripts.size() - 1 - i];
+      int sub = indexOf(dim, scalarExpression(unit.kid(unit.nodes[place], 1)), place);
       flat = bits(O_ADD, bits(O_MUL, flat, integer(dim)), sub);
     }
     Value values;
@@ -443,7 +448,7 @@ struct CpuLowering {
       uint64_t k = cpuTableConstant(table, i);
       values.push_back(isInt(table.elem) ? integer((int64_t)k) : ir.konst(k));
     }
-    return indexed(values, flat, count, 1);
+    return indexed(values, flat, count, 1, index);
   }
   int dot(const Value& a, const Value& b, int start, int step, int offset, int count) {
     int sum = fp(O_MUL, a[start], b[offset]);
@@ -565,7 +570,7 @@ struct CpuLowering {
       case FIELD: {
         if (const Buffer* resource = storage(n)) {
           if (resource->binding.uniform) return resource->uniformValue;
-          if (resource->binding.workgroupElements && !isArray(n.ty)) return readPacked(*resource, integer(0));
+          if ((resource->binding.workgroupElements || serialDispatch) && !isArray(n.ty)) return readPacked(*resource, integer(0));
         }
         if (!isStruct(type(0))) return unsupportedValue();
         Value v = child(0);
@@ -581,9 +586,9 @@ struct CpuLowering {
         }
         if (!count || (!isVec(t) && !isMat(t) && !isArray(t))) return unsupportedValue();
         Value v = child(0);
-        int index = one(1);
+        int subscript = one(1);
         if (!supported) return {0};
-        return indexed(v, index, (int)v.size() / count, count);
+        return indexed(v, subscript, (int)v.size() / count, count, index);
       }
       case METHOD: {
         Value a = child(0), b = n.nk > 1 ? child(1) : Value{};
@@ -650,12 +655,12 @@ struct CpuLowering {
         if (isTextureOp(n.a)) return readTexture(n, index);
         if (invocation >= 0) {
           // Every invocation's checked storage range is independent.
-          if (n.a == B_BARRIER) return meetingContext < 0 ? Value{} : synchronize(n, index);
+          if (n.a == B_BARRIER) return coordinated ? synchronize(n, index) : Value{};
           if (n.a == B_SUBGROUP && n.b == S_ELECT)
             return {compareValue(O_EQ, subgroupLane, integer(0), U32)};
           if (n.a == B_SUBGROUP) {
             if (cpuIndependentSubgroup(unit, n)) return child(0);
-            if (meetingContext >= 0) return synchronize(n, index);
+            if (coordinated) return synchronize(n, index);
           }
         }
         if (isMath(n.a) || n.a == B_COUNT_ONES || n.a == B_LEADING_ZEROS) return math(n, count);
@@ -674,7 +679,8 @@ struct CpuLowering {
     int base = unit.kid(n, 0);
     int type = unit.nodes[base].ty;
     if (n.op == FIELD)
-      if (const Buffer* resource = storage(n); resource && resource->binding.workgroupElements && !isArray(n.ty)) {
+      if (const Buffer* resource = storage(n); resource && (resource->binding.workgroupElements || serialDispatch) &&
+          !resource->binding.uniform && !isArray(n.ty)) {
         writePacked(*resource, integer(0), value);
         return;
       }
@@ -700,7 +706,7 @@ struct CpuLowering {
       int stride = (int)value.size();
       if (!stride) { unsupported(); return; }
       int count = (int)whole.size() / stride;
-      at = indexOf(count, at);
+      at = indexOf(count, at, target);
       for (int i = 0; i < count; ++i) {
         Value old = part(whole, i * stride, stride);
         Value next = select(compare(O_EQ, at, integer(i), U32), stride, [&] { return value; }, [&] { return old; });
@@ -920,13 +926,15 @@ struct CpuLowering {
     return true;
   }
 
-  bool buildDispatch() {
+  bool buildDispatch(bool serial = false) {
     const Fn& root = unit.fns.back();
     std::vector<CpuDispatchBinding> bindings;
     if (root.stage != GPU_COMPUTE || !cpuDispatchBindings(unit, bindings)) return false;
+    serialDispatch = serial;
+    coordinated = cpuCoordinated(unit, serial);
     ir.line = root.line;
     int resources = ir.param(0), count = ir.param(1), first = ir.param(2), subgroup = ir.param(3);
-    if (cpuCoordinated(unit)) meetingContext = ir.param(4);
+    if (serial || coordinated) meetingContext = ir.param(4);
     for (size_t i = 0; i < bindings.size(); ++i) {
       int value = ir.add({.op = ir::ELEM, .flags = 1, .a = resources, .b = integer(2 * (int64_t)i)});
       int length = -1;
@@ -944,7 +952,7 @@ struct CpuLowering {
     }
     // A leading bounds guard can exclude a padded workgroup tail.
     const Node& body = unit.nodes[root.body];
-    if (body.nk == 1) {
+    if (!serial && body.nk == 1) {
       const Node& stmt = unit.nodes[unit.kid(body, 0)];
       if (stmt.op == IF && stmt.nk == 2) {
         const Node& cond = unit.nodes[unit.kid(stmt, 0)];
@@ -974,7 +982,7 @@ struct CpuLowering {
     auto subgroupType = [&](int t) { return isStruct(t) && unit.structs[t - STRUCT].name == "SubgroupIn"; };
     bool needsSubgroup = std::any_of(root.types.begin(), root.types.end(), subgroupType) ||
       std::any_of(unit.nodes.begin(), unit.nodes.end(), [](const Node& n) { return n.op == BUILTIN && n.a == B_SUBGROUP && n.b == S_ELECT; });
-    bool needsLocal = meetingContext >= 0 || needsSubgroup ||
+    bool needsLocal = coordinated || needsSubgroup ||
       std::any_of(unit.nodes.begin(), unit.nodes.end(), [](const Node& n) { return n.op == FIELD && n.s == "local"; });
     int local = needsLocal ? helper(H_WDIV, {invocation, integer(root.size[0]), integer(2)}) : zero;
     workgroupLane = local;

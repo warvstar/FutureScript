@@ -22,7 +22,9 @@ bool gpuHasCpuLowering(const GpuInfo& info) {
   gpu::CpuLowering direct{*info.unit};
   if (direct.build()) return true;
   gpu::CpuLowering dispatch{*info.unit};
-  return dispatch.buildDispatch();
+  if (dispatch.buildDispatch()) return true;
+  gpu::CpuLowering serial{*info.unit};
+  return serial.buildDispatch(true);
 }
 
 void compileGpuCpu(GpuInfo& info) {
@@ -47,6 +49,13 @@ void compileGpuCpu(GpuInfo& info) {
   else if (info.unit->fns.back().stage == GPU_COMPUTE) {
     gpu::CpuLowering dispatch{*info.unit};
     if (dispatch.buildDispatch()) info.dispatchCode = install(dispatch.ir, info.name + " (dispatch)");
+    else {
+      gpu::CpuLowering serial{*info.unit};
+      if (serial.buildDispatch(true)) {
+        info.dispatchCode = install(serial.ir, info.name + " (dispatch)");
+        info.cpuSerialDispatch = true;
+      }
+    }
   }
 }
 

@@ -177,6 +177,7 @@ struct GpuInfo {  // name: as fut calls it. decls: each struct, const and fn of 
   std::shared_ptr<const gpu::Unit> unit;  // its typed form, which the CPU runs (gpu_eval.cpp)
   void* cpuCode = nullptr;               // an installed body from the shared optimizing IR
   void* dispatchCode = nullptr;          // its compiled CPU dispatch, with checked storage buffers
+  bool cpuSerialDispatch = false;        // data-dependent storage access can overlap between workgroups
   std::string stage, main;                // an entry point's: vertex, fragment or compute, and its WGSL entry point
   std::string varyings;                   // a vertex entry's result, or a fragment entry's input: the struct's name
   int size = 1;                           // a compute entry's workgroup: how many invocations

@@ -3078,7 +3078,15 @@ struct CpuDispatchMeetings {
     void raise(const Unit& u) const {
       if (node < 0) return;
       if (function < 0) divergentMeeting(u, node);
-      else Run::indexFail(u.fns[function], u.nodes[node], "index %ld of a storage list of %ld", index, length);
+      else {
+        const Node& at = u.nodes[node], &base = u.nodes[u.kid(at, 0)];
+        bool resource = base.op == FIELD && isGroup(u.nodes[u.kid(base, 0)].ty);
+        const char* fmt = resource ? "index %ld of a storage list of %ld"
+                        : isVec(base.ty) ? "index %ld of a vector of %ld"
+                        : isMat(base.ty) ? "index %ld of a matrix of %ld columns"
+                        : base.ty == TABLE ? "index %ld of a list of %ld (a gpu var's)" : "index %ld of a list of %ld";
+        Run::indexFail(u.fns[function], at, fmt, index, length);
+      }
     }
   } failure;
 };
@@ -3115,7 +3123,7 @@ static CpuDispatchMeetings::Failure compiledWorkgroups(const Unit& u, void* code
   }
   return {};
 }
-static bool compiledDispatch(const Unit& u, void* code, uint64_t workgroups, uint32_t size, uint32_t threads, uint32_t subgroup,
+static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t workgroups, uint32_t size, uint32_t threads, uint32_t subgroup,
                              const std::vector<V>& groups, const std::vector<std::pair<int, int>>& given) {
   uint64_t count = workgroups * size;
   if (vm->txn || count > UINT32_MAX) return false;
@@ -3146,21 +3154,28 @@ static bool compiledDispatch(const Unit& u, void* code, uint64_t workgroups, uin
       if (buf->gone || buf->et == 'd' ||
           (binding.written && (buf->frozenView || (buf->typed & FROZEN)))) return false;
       uint64_t bytes = (uint64_t)buf->n * bufElem(buf->et), stride = 4 * b.layout.stride;
-      uint64_t start = (uintptr_t)buf->p;
-      uint64_t extent = b.uniform ? (uint64_t)layout.sizeB(b.element) : binding.written ? std::min(bytes, count * stride) : bytes;
-      if (b.uniform ? bytes < extent : (start & 3) || bytes / stride > UINT32_MAX) return false;
+      uint64_t start = (uintptr_t)buf->p, extent = bytes, elements = 1;
+      if (b.uniform || !isArray(binding.ty)) {
+        extent = layout.sizeB(b.element);
+        if (bytes < extent || (!b.uniform && (start & 3))) return false;
+      } else {
+        elements = bytes / stride;
+        if ((start & 3) || elements > UINT32_MAX) return false;
+        if (!serial && binding.written) extent = std::min(bytes, count * stride);
+      }
       uint64_t end = start + extent;
       for (const Extent& e : extents)
         if ((binding.written || e.writes) && start < e.end && e.start < end) return false;
       extents.push_back({start, end, binding.written});
       if (!b.uniform) {
         values[2 * i] = start;
-        values[2 * i + 1] = bytes / stride;
+        values[2 * i + 1] = elements;
       }
     } else if (!b.uniform) return false;
     if (b.uniform && !(nextUniform = cpuUniform(u, value, b.element, nextUniform))) return false;
   }
-  bool coordinates = cpuCoordinated(u);
+  bool coordinates = cpuCoordinated(u, serial);
+  if (serial) threads = 1;
   V table = (V)(uintptr_t)values.data();
   V frame[8] = {table, count, count, subgroup};
   // Check all ranges before any worker or workgroup can write.
@@ -3204,12 +3219,19 @@ static bool compiledDispatch(const Unit& u, void* code, uint64_t workgroups, uin
     return true;
   }
   frame[2] = 0;
-  return vmEnter(code, frame) != ABSENT;
+  if (!serial) return vmEnter(code, frame) != ABSENT;
+  CpuDispatchMeetings ctx{u};
+  frame[4] = (V)(uintptr_t)&ctx;
+  if (vmEnter(code, frame) == ABSENT) return false;
+  ctx.failure.raise(u);
+  if (verbose) fprintf(stderr, "[fut] gpu CPU: ran compiled serial dispatch\n");
+  return true;
 }
 V n_gpuDispatch(V f, V o) {
   if (!is(f, K::Fn)) ERR("@argument gpuDispatch(f, o): f is a gpu compute fn, got %s", typeName(f));
   void* dispatchCode;
-  std::shared_ptr<const Unit> p = gpuUnitOf(as<::Fn>(f)->name, nullptr, &dispatchCode);
+  bool serial;
+  std::shared_ptr<const Unit> p = gpuUnitOf(as<::Fn>(f)->name, nullptr, &dispatchCode, &serial);
   if (!p || p->fns.back().stage != GPU_COMPUTE) ERR("@argument gpuDispatch(): f is a gpu compute fn, got %s", symName(as<::Fn>(f)->name).c_str());
   scratchReset();
   if (!is(o, K::Map)) ERR("@argument gpuDispatch(f, o): o is a map ({workgroups, groups, ...}), got %s", typeName(o));
@@ -3319,7 +3341,7 @@ V n_gpuDispatch(V f, V o) {
   threads = (uint32_t)std::min<uint64_t>(threads, std::max<uint64_t>(workgroups, 1));
 #if GPU_THREADS && !__wasm__
   if (dispatchCode && count[1] == 1 && count[2] == 1 && gang > 1 &&
-      compiledDispatch(u, dispatchCode, workgroups, size, threads, subgroup, gs0, given)) return NIL;
+      compiledDispatch(u, dispatchCode, serial, workgroups, size, threads, subgroup, gs0, given)) return NIL;
 #endif
 #if GPU_THREADS
   for (auto [gi, t] : given)  // (a uniform's map or a texture's image is read by name, which may make a value too)
@@ -3331,7 +3353,7 @@ V n_gpuDispatch(V f, V o) {
 #endif
 #if !GPU_THREADS || __wasm__
   if (dispatchCode && count[1] == 1 && count[2] == 1 && gang > 1 &&
-      compiledDispatch(u, dispatchCode, workgroups, size, threads, subgroup, gs0, given)) return NIL;
+      compiledDispatch(u, dispatchCode, serial, workgroups, size, threads, subgroup, gs0, given)) return NIL;
 #endif
 
   // a thread's groups: the call's, and workgroup memory of its own (zeroed for each workgroup it runs)
@@ -3645,6 +3667,10 @@ void frames(Unit& u) {
 
 V rt_gpuSync(V* args, uint64_t mode) {
   auto& ctx = *(gpu::CpuDispatchMeetings*)(uintptr_t)args[0];
+  if (mode < gpu::CPU_SYNC_WRITE && (mode & gpu::CPU_SYNC_BOUNDS)) {
+    ctx.failure = {(int)(uint32_t)mode, (int)((mode ^ gpu::CPU_SYNC_BOUNDS) >> 32), (uint32_t)args[2], (uint32_t)args[3]};
+    return NIL;
+  }
   int lane = (int)args[1];
   gpu::Run::Meet& m = ctx.lanes[lane];
   bool replaying = m.passed < (int)ctx.met.size();
@@ -3664,10 +3690,6 @@ V rt_gpuSync(V* args, uint64_t mode) {
     return args[2];
   }
   if (ctx.failure.node >= 0) return ABSENT;
-  if (mode & gpu::CPU_SYNC_BOUNDS) {
-    ctx.failure = {(int)(uint32_t)mode, (int)((mode ^ gpu::CPU_SYNC_BOUNDS) >> 32), (uint32_t)args[2], (uint32_t)args[3]};
-    return NIL;
-  }
   const gpu::Node& n = ctx.unit.nodes[(int)mode];
   if (replaying) {
     size_t at = (size_t)m.passed++;

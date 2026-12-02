@@ -236,7 +236,7 @@ inline bool cpuDispatchBindings(const Unit& u, std::vector<CpuDispatchBinding>& 
       if (!b.used) continue;
       bool uniform = b.space == UNIFORM;
       bool array = isArray(b.ty), shared = b.space == WORKGROUP;
-      if ((!uniform && !shared && (b.space != STORAGE || !array)) || out.size() == MAX_CPU_LEAVES) return false;
+      if ((!uniform && !shared && b.space != STORAGE) || out.size() == MAX_CPU_LEAVES) return false;
       int elem = array && !uniform ? u.arrays[b.ty - ARRAY].elem : b.ty;
       CpuPackedLayout layout;
       if (uniform) {
@@ -257,11 +257,14 @@ inline bool cpuIndependentSubgroup(const Unit& u, const Node& n) {
   int arg = u.kid(n, 0);
   return arg < (int)u.uniform.size() && u.uniform[arg];
 }
-inline bool cpuCoordinated(const Unit& u) {
+inline bool cpuCoordinated(const Unit& u, bool serial = false) {
   for (int t : u.fns.back().types)
     if (isGroup(t) && u.groups[t - GROUP].workgroup()) return true;
-  for (const Node& n : u.nodes)
-    if (n.op == BUILTIN && n.a == B_SUBGROUP && !cpuIndependentSubgroup(u, n)) return true;
+  for (const Node& n : u.nodes) {
+    if (n.op != BUILTIN) continue;
+    if (n.a == B_BARRIER && serial) return true;
+    if (n.a == B_SUBGROUP && !cpuIndependentSubgroup(u, n)) return true;
+  }
   return false;
 }
 inline constexpr uint64_t CPU_SYNC_READ = UINT64_MAX, CPU_SYNC_WRITE = UINT64_MAX - 1, CPU_SYNC_BOUNDS = 1ull << 63;
@@ -272,4 +275,5 @@ uint64_t cpuTableConstant(const Table& table, size_t index);
 }  // namespace gpu
 
 // The unit of a gpu fn (by its qualified symbol) the program has, or null (wgsl.cpp).
-std::shared_ptr<const gpu::Unit> gpuUnitOf(int sym, void** cpuCode = nullptr, void** dispatchCode = nullptr);
+std::shared_ptr<const gpu::Unit> gpuUnitOf(int sym, void** cpuCode = nullptr, void** dispatchCode = nullptr,
+                                          bool* cpuSerialDispatch = nullptr);

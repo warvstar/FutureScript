@@ -1817,6 +1817,28 @@ test "compiled CPU atomics retain wrapping, signed comparison and exchange resul
   expect a.old == u32s([4294967295, 42, 4, 6, 1, 2, 3, 4])
 }
 
+type CpuIndexed = {at: storage<list<u32>>, counts: storage<list<atomic<u32>>>, total: storage<atomic<i32>>, out: storage<list<u32>>}
+gpu compute(4) fn cpuIndexed(id: ComputeIn, io: CpuIndexed) {
+  var index = io.at[id.x]
+  var old = io.counts[index].add(1)
+  io.total.sub(1)
+  io.out[id.x] = old
+}
+test "compiled serial dispatch checks scattered atomic indices in source order" {
+  var args = fn(indices) { return {at: u32s(indices), counts: u32s(2), total: i32s([0]), out: u32s(8)} }
+  var a = args([1, 0, 1, 0, 0, 1, 1, 0])
+  var b = args([1, 0, 1, 0, 0, 1, 1, 0])
+  gpuDispatch(cpuIndexed, {workgroups: 2, groups: {CpuIndexed: a}, threads: 2})
+  gpuDispatch(cpuIndexed, {workgroups: 2, groups: {CpuIndexed: b}, threads: 1, lanes: 1})
+  expect a.out == b.out && a.counts == b.counts && a.total == b.total
+  expect a.out == u32s([0, 0, 1, 1, 2, 2, 3, 3]) && a.counts == u32s([4, 4]) && a.total[0] == -8
+  a = args([1, 0, 1, 2, 0, 0, 0, 0])
+  expect err(fn() {
+    gpuDispatch(cpuIndexed, {workgroups: 2, groups: {CpuIndexed: a}})
+  }).has("index 2 of a storage list of 2")
+  expect a.counts == u32s([1, 2]) && a.total[0] == -3
+}
+
 type CpuWideBuffers = {counts: storage<list<atomic<u64>>>, prior: storage<list<u64>>}
 gpu compute(4) fn cpuWideStorage(id: ComputeIn, state: CpuWideBuffers) {
   state.prior[id.x] = state.counts[id.x].load()
