@@ -3302,33 +3302,56 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
   V frame[8] = {table, count, count, subgroup, 0, config};
   // Check all ranges before any worker or workgroup can write.
   if ((coordinates || threads > 1) && vmEnter(code, frame) == ABSENT) return false;
-#if GPU_THREADS && !__wasm__
+#if GPU_THREADS
   if (threads > 1) {
     std::vector<CpuDispatchMeetings::Failure> failed(threads);
+    std::vector<uint8_t> deferred(threads);
     VM* caller = vm;
-    auto part = [&](uint32_t t) {
-      if (t) {
-        // The compiled range only accesses validated buffers, registers and numeric helpers.
-        static TLS std::unique_ptr<VM> worker;
-        if (!worker) {
-          worker.reset(new VM);
-          vm = worker.get();
-          vm->poll = vm->txn = 0;
-          memcpy(vm->helpers, caller->helpers, sizeof vm->helpers);
-          threadInit(), jitForked();
-        } else vm = worker.get();
-      }
+    auto run = [&](uint32_t t) {
       uint64_t first = size * (workgroups * t / threads), end = size * (workgroups * (t + 1) / threads);
       if (coordinates) failed[t] = compiledWorkgroups(u, code, resources, first, end, size, subgroup);
       else {
         V range[8] = {table, end, first, subgroup, 0, config};
         vmEnter(code, range);
       }
+    };
+    auto part = [&](uint32_t t) {
+      if (t) {
+        // The compiled range only accesses validated buffers, registers and numeric helpers.
+        static TLS std::unique_ptr<VM> worker;
+        if (!worker) {
+#if __wasm__
+          pthread_attr_t attrs;
+          void* stack;
+          size_t bytes;
+          if (pthread_getattr_np(pthread_self(), &attrs)) { deferred[t] = 1; return; }
+          int err = pthread_attr_getstack(&attrs, &stack, &bytes);
+          pthread_attr_destroy(&attrs);
+          if (err || bytes <= (16 << 10)) { deferred[t] = 1; return; }
+#endif
+          worker.reset(new VM);
+          vm = worker.get();
+          vm->poll = vm->txn = 0;
+          vm->handler = nullptr;
+          memcpy(vm->helpers, caller->helpers, sizeof vm->helpers);
+#if __wasm__
+          stackTop = (uintptr_t*)((char*)stack + bytes);
+          vm->limit = (char*)stack + (16 << 10);
+#else
+          threadInit(), jitForked();
+#endif
+        } else vm = worker.get();
+        vmSwitched();
+      }
+      run(t);
       if (t) vm = nullptr;
     };
     if (crewRun(threads, part)) {
+      uint32_t workers = threads;
+      for (uint32_t t = 1; t < threads; ++t)
+        if (deferred[t]) run(t), --workers;
       for (const auto& failure : failed) failure.raise(u);
-      if (verbose) fprintf(stderr, "[fut] gpu CPU: ran %u compiled dispatch ranges\n", threads);
+      if (verbose) fprintf(stderr, "[fut] gpu CPU: ran %u compiled dispatch ranges on %u workers\n", threads, workers);
       return true;
     }
   }
@@ -3467,9 +3490,7 @@ V n_gpuDispatch(V f, V o) {
     return serialDispatchCode &&
         compiledDispatch(u, serialDispatchCode, true, workgroups, size, threads, subgroup, count, in.data(), gs0, given);
   };
-#if GPU_THREADS && !__wasm__
   if (compiled()) return NIL;
-#endif
 #if GPU_THREADS
   for (auto [gi, t] : given)  // (a uniform's map or a texture's image is read by name, which may make a value too)
     for (const Binding& b : u.groups[t].bindings) {
@@ -3477,9 +3498,6 @@ V n_gpuDispatch(V f, V o) {
       bool method = false;
       if (fieldOf(gs0[gi], intern(b.name), &v, &method) && !method && !is(v, K::Buf)) threads = 1;
     }
-#endif
-#if !GPU_THREADS || __wasm__
-  if (compiled()) return NIL;
 #endif
 
   // a thread's groups: the call's, and workgroup memory of its own (zeroed for each workgroup it runs)
