@@ -428,6 +428,12 @@ struct Lower : Alloc {
         putX(v, d);
         return;
       }
+      case ir::VECBASE: {
+        if (dead) return;
+        u32 a = getX(i.a, 9), d = dstX(v);
+        E(andaddr(d, a)), E(addi(d, d, VEC_C));
+        return putX(v, d);
+      }
       case ir::GETSLOT: {
         if (dead) return;
         u32 s = getX(i.a, 10);

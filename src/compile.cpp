@@ -1236,8 +1236,8 @@ struct Compiler : Gen, Namespaces {
       if (!rKind && rt.t == T_ID && prev.p == rt.p) heldMix(op, rh, lk, opTok);
     }
     int kop = typedOp(op, lk, rKind, res, opTok);
-    kindSides = sidesOf(lk, rKind);
-    binop(kop, lnum, rnum), proveOperands(kop, lnum, rnum, lh, rh), kindSides = 0;
+    kindSides = sidesOf(lk, rKind), vecSides = vecKind(lk) | vecKind(rKind) << 4;
+    binop(kop, lnum, rnum), proveOperands(kop, lnum, rnum, lh, rh), kindSides = vecSides = 0;
     ek = res;
     // a number: arithmetic on numbers; a u32's, i32's or f32's operator; & | ^ << >> with a number side (two u64s give one)
     return (lnum && rnum && op <= O_MOD) || (kop >= O_BAND && !(kop & O_W64) && (kop >= O_U32 || lnum || rnum));
@@ -1266,6 +1266,7 @@ struct Compiler : Gen, Namespaces {
     if (!t) return 0;
     uint64_t r = typeResolve(t);
     if (r == TY_NUM) return 'n';
+    if ((r & 15) == TY_BUF && (r >> 16 & 255)) return char('0' + (r >> 16 & 255));  // a vector's: '2' '3' '4'
     if (f32Type(r)) return 'g';
     return wholeType(r);
   }
@@ -1286,7 +1287,25 @@ struct Compiler : Gen, Namespaces {
   }
   char kindOf(const LV& v) {
     if (v.kind) return v.kind;
-    if (v.k == LV_LOCAL || v.k == LV_GLOBAL || v.k == LV_CAP) return kindOfType(varType(F, v).first);
+    if (v.k == LV_LOCAL || v.k == LV_GLOBAL || v.k == LV_CAP)
+      if (char k = kindOfType(varType(F, v).first)) return k;
+    if (v.k == LV_LOCAL)  // an untyped local vecNf(...) made: a vector's, a hint (the optimizing tier checks it)
+      for (auto i = F->locals.rbegin(); i != F->locals.rend(); ++i) if (i->home == v.a) return i->vec ? char('0' + i->vec) : 0;
+    if (v.k == LV_GLOBAL)
+      if (auto it = vecGlobals.find(v.b); it != vecGlobals.end()) return char('0' + it->second);
+    return 0;
+  }
+  // a vector's kind ('2' '3' '4': a declared vector's, or what the compiler takes one to be): its size, else 0
+  static int vecKind(char k) { return k >= '2' && k <= '4' ? k - '0' : 0; }
+  // v.x, v.zyx: the components a swizzle names, if each is below n (else 0)
+  static int swizzleOf(int sym, int n) {
+    const std::string& s = symName(sym);
+    if (s.empty() || s.size() > 4) return 0;
+    for (const char* set : {"xyzw", "rgba"}) {
+      size_t k = 0;
+      for (; k < s.size(); k++) { const char* c = strchr(set, s[k]); if (!c || !s[k] || c - set >= n) break; }
+      if (k == s.size()) return (int)k;
+    }
     return 0;
   }
   // The operator for op on operands of kinds l and r: a u32's or i32's (op | O_U32 or O_I32) where either is one, or op.
@@ -1294,6 +1313,10 @@ struct Compiler : Gen, Namespaces {
   int typedOp(int op, char l, char r, char& res, const Tok& at) {
     bool cmp = op >= O_EQ && op <= O_GE, shift = op == O_SHL || op == O_SHR;
     if (gpuBody) return res = 0, op;  // (a gpu fn's body: wgsl.cpp's Tr has its rules; this compile only checks names)
+    if (vecKind(l) || vecKind(r)) {  // a vector's (or what the compiler takes for one): elementwise, as it runs; no [mix]
+      res = !cmp && op <= O_MOD && (!vecKind(l) || !vecKind(r) || l == r) ? (vecKind(l) ? l : r) : 0;
+      return op;
+    }
     auto plain = [](char k) { return k == 'n' || k == 'l' || k == 'f'; };
     if (wideKind(l) || wideKind(r)) {  // a u64's or i64's (a Wide's): op | O_W64, a number on the other side converts
       // A u64 meets u64s, u32s and whole literals, an i64 i64s, i32s and literals (numeric.h's meet); a shift's count
@@ -1381,7 +1404,7 @@ struct Compiler : Gen, Namespaces {
       case LV_GLOBAL: gmem(0, v.a); break;
       case LV_CAP: capLoad(v.a); break;
       case LV_SHARED: imm(0, box((double)v.a)), callNative("shared@get", true); break;
-      case LV_FIELD: field(v.b, false); break;
+      case LV_FIELD: vecHint = v.vecOf ? VH_SWIZZLE << 4 | v.vecOf : 0, field(v.b, false), vecHint = 0; break;
       case LV_INDEX: mv(1, 0), ld(0, v.a), F->depth--, indexEt = v.et, index(false), indexEt = 0; break;  // index in x0, object in slot a
     }
     v.k = LV_VAL;
@@ -1483,7 +1506,12 @@ struct Compiler : Gen, Namespaces {
     int base = slot();
     gmem(0, g.slot), st(0, base);
     int n = exprList(')');
-    if (n == size % 10) return callWindow(base, n, 0, false);
+    if (n == size % 10) return vecHint = size < 10 ? VH_MAKE << 4 | size : 0, callWindow(base, n, 0, false), vecHint = 0, void();
+    if (n == 1 && size < 10) {  // vec3f(x): vec@fill(x, 3), every component x (or vec@of's, when x isn't a number)
+      imm(0, box((double)size)), st(0, slot());
+      gmem(0, findGlobal(intern("vec@fill"))->slot), st(0, base);
+      return vecHint = VH_FILL << 4 | size, callWindow(base, 2, 0, false), vecHint = 0, void();
+    }
     collect(base + 1, n, H_LIST), st(0, slot());
     imm(0, box((double)size)), st(0, slot());
     gmem(0, findGlobal(intern("vec@of"))->slot), st(0, base), callWindow(base, 2, 0, false);
@@ -2457,7 +2485,11 @@ struct Compiler : Gen, Namespaces {
     if (static const int fiber = intern("fiber"); g->kind == 'n' && t.sym == fiber) fibers = true;
     if (g->kind == 'n' && at('(') && !cur.nl && symName(t.sym) == "print") return next(), printCall(t, *g), LV{};
     if (g->kind == 'n' && at('(') && !cur.nl)
-      if (int size = vecSize(t.sym)) return next(), vecCall(*g, size), LV{};
+      if (int size = vecSize(t.sym)) {
+        next(), vecCall(*g, size);
+        LV v;
+        return v.kind = char('0' + size % 10), v;
+      }
     if (static const int numSym = intern("num"), f32Sym = intern("f32"); g->kind == 'n' && (t.sym == numSym || t.sym == f32Sym) && at('(') && !cur.nl && oneArg()) {
       next();  // num(x): a number as a num (a u32's or i32's value); f32(x): rounded to the nearest f32
       expr(), expect(')'), callNative(t.sym == numSym ? "num" : "f32", true);
@@ -2652,12 +2684,14 @@ struct Compiler : Gen, Namespaces {
         if (v.k == LV_LOCAL && !optional) nilUse(v.a, ft.p, ft.line, isCall ? "a method is called on it" : "a field is read");
         int path = memberPath(v, ft, isCall);
         bool own = v.k == LV_LOCAL && F->cls >= 0 && v.a == F->selfHome;
+        int vn = !optional && !isCall && !gpuBody ? vecKind(kindOf(v)) : 0, sw = vn ? swizzleOf(s, vn) : 0;
         load(v);
         Cond no;
         auto facts = F->facts;
         bool live = F->live;
         if (optional) no = nonNilCond(), thenBegin(no);
         v = {LV_FIELD, 0, s}, v.own = own, v.path = path;
+        if (sw) v.vecOf = (char)vn, v.kind = sw > 1 ? char('0' + sw) : 0;  // v.x: a component; v.xy: a vector
         if (at('(') && !cur.nl) {
           if (F->loop && s != S_push && self < 0)
             slow(ft.p, ft.line, "slow-call", "." + symName(s) + "() on a value whose type isn't known here: the method is found when it runs", recv);
@@ -3041,7 +3075,7 @@ struct Compiler : Gen, Namespaces {
             if (nav && init && v.p == nav->ctorStart && prevEnd == nav->ctorEnd)
               if (int id = Navigation::get(nav->globals, sym); id >= 0) nav->constructors[id] = nav->ctorClass;
             if (gpuFreeze) gpuFreeze = false, callNative("freeze", true);
-            if (!ty.code && init && v.t == T_ID && vecSize(v.sym)) vecGlobals.insert(sym);
+            if (!ty.code && init && v.t == T_ID && vecSize(v.sym)) vecGlobals[sym] = vecSize(v.sym) % 10;
             else vecGlobals.erase(sym);
             return gmem(0, global(sym).slot, true), false;
           }
@@ -3054,7 +3088,7 @@ struct Compiler : Gen, Namespaces {
             it->path = 0, it->made = false;
             effAssigned(s);
             it->ty = ty.code, it->site = site, it->num = isNum;
-            it->vec = !ty.code && init && v.t == T_ID && vecSize(v.sym);
+            it->vec = !ty.code && init && v.t == T_ID ? char(vecSize(v.sym) % 10) : 0;
             setNil(it->home, (ty.code & TY_OPT) && (!init || nilValue(v)));
             if (nav) {
               it->symbol = indexLocal(n, "var", written, it->symbol);
@@ -3066,7 +3100,7 @@ struct Compiler : Gen, Namespaces {
           if (stl(0, h), num) prove(h);
           char valueKind = initKind;
           F->locals.push_back({s, h, isNum, ty.code, site});
-          F->locals.back().vec = !ty.code && init && v.t == T_ID && vecSize(v.sym);
+          F->locals.back().vec = !ty.code && init && v.t == T_ID ? char(vecSize(v.sym) % 10) : 0;
           F->locals.back().path = addPath(path, -1), F->locals.back().made = made;
           setNil(h, !tiering && (ty.code & TY_OPT) && (!init || nilValue(v)));
           if (!ty.code && init && !tiering) {  // untyped: what its value is known to be, for checks only (what runs is unchanged)
@@ -3186,7 +3220,8 @@ struct Compiler : Gen, Namespaces {
         imm(0, box((double)(o.t == '=' ? -1 : O_ADD + (o.t - T_ADDEQ)))), st(0, c);
         imm(0, box((double)f.sym)), st(0, b);
         load(lv), st(0, a);
-        internalCall(lenient ? "vec@put" : "vec@set", base, 4);
+        if (int vn = gpuBody ? 0 : vecKind(kindOf(lv0)); vn && swizzleOf(f.sym, vn) == 1) vecHint = VH_SET << 4 | vn;
+        internalCall(lenient ? "vec@put" : "vec@set", base, 4), vecHint = 0;
         vecStore(lv0);
         return false;
       }
@@ -3203,7 +3238,8 @@ struct Compiler : Gen, Namespaces {
         expr(), st(0, e);
         imm(0, box((double)(op == '=' ? -1 : O_ADD + (op - T_ADDEQ)))), st(0, c);
         load(lv), st(0, a);
-        internalCall(lenient ? "vec@putAt" : "vec@at", base, 4);
+        if (int vn = gpuBody ? 0 : vecKind(kindOf(lv0))) vecHint = VH_AT << 4 | vn;
+        internalCall(lenient ? "vec@putAt" : "vec@at", base, 4), vecHint = 0;
         vecStore(lv0);
         return false;
       }
@@ -4708,7 +4744,7 @@ struct Compiler : Gen, Namespaces {
     return a.t == T_ID && a.sym == gpu && b.t == T_ID && b.sym == K_var && !b.nl;
   }
   std::unordered_set<int> gpuVarSyms;  // qualified: they can't be assigned
-  std::unordered_set<int> vecGlobals;  // qualified: untyped top-level vars vec3f(...) made (v.x = e makes a new vector)
+  std::unordered_map<int, int> vecGlobals;  // qualified: untyped top-level vars vecNf(...) made: N (v.x = e makes a new vector)
   bool gpuFreeze = false;               // the top-level var being compiled is a gpu var: freeze its value
   struct GpuDecl { std::string file; const char* src; size_t i; int q; };
   std::unordered_map<std::string, GpuFile> gpuFiles;  // by file: its gpu fns, gpu vars and types

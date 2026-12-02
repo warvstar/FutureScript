@@ -101,6 +101,8 @@ enum Op : uint8_t {
               // args {raw, sign}) boxes one (Passes::wideBoxes keeps a u64 or i64 raw between)
   BUFBASE,    // buffer a's numbers (a raw address; a C_KIND branch dominating it checked a is a buffer)
   BUFLEN,     // buffer a's length (its numbers), a number; sub 4: as a raw integer
+  VECBASE,    // vector a's components (a raw address, ELEM 'f' reads them; a C_HDR branch dominating it checked a is a
+              // Vec of that size); H_VEC2 .. H_VEC4 (HELPERs: args the components, f32s' numbers) make one
   VLOOP,      // a loop's iterations from args[0] (a raw integer) while below args[1], several at once (Func::vloops[k]:
               // Passes::vectorize); args[2..]: its buffers' numbers (BUFBASE) or lists' values (LISTBASE), then the
               // numbers it reads that the loop doesn't change, then lists' bits (VLoop::nzero). Where it stopped (a

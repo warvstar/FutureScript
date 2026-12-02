@@ -205,7 +205,7 @@ struct Passes {
     switch (i.op) {
       case ir::CONST: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::FFLOOR: case ir::FROUND: case ir::FWIDEN: case ir::FMOD: case ir::IBIN: case ir::NUMOF: case ir::GETSLOT:
       case ir::SLOTS: case ir::ADDI: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::GLOAD: case ir::NOT: case ir::JMP: case ir::LISTBASE: case ir::LISTLEN:
-      case ir::ELEM: case ir::BUFBASE: case ir::BUFLEN: case ir::WIDEV: return true;
+      case ir::ELEM: case ir::BUFBASE: case ir::BUFLEN: case ir::WIDEV: case ir::VECBASE: return true;
       case ir::BIN: return i.flags == 3;
       case ir::BRANCH: return (i.sub != ir::C_CMP || i.flags == 3) && i.sub != ir::C_POLL && i.sub != ir::C_ENTRY && i.sub != ir::C_EPOCH;
       default: return false;
@@ -1470,7 +1470,7 @@ struct Passes {
         case ir::UNDEF: case ir::CONST: case ir::PARAM: case ir::PHI: case ir::FBIN: case ir::FNEG: case ir::FSQRT: case ir::FFLOOR: case ir::FROUND: case ir::FWIDEN: case ir::FMOD: case ir::IBIN: case ir::NOT:
         case ir::ADDI: case ir::IADD: case ir::INTOF: case ir::FOFI: case ir::GLOAD: case ir::GSTORE: case ir::NUMOF: case ir::VMLOAD:
         case ir::SLOTS: case ir::GETSLOT: case ir::SETSLOT: case ir::LISTBASE: case ir::LISTLEN: case ir::LISTEND: case ir::ELEM:
-        case ir::SETELEM: case ir::BUFBASE: case ir::BUFLEN: case ir::TSTORE: case ir::TLOAD: case ir::JMP: case ir::RET: return false;
+        case ir::SETELEM: case ir::BUFBASE: case ir::BUFLEN: case ir::VECBASE: case ir::TSTORE: case ir::TLOAD: case ir::JMP: case ir::RET: return false;
         case ir::BIN: return i.flags != 3;
         case ir::BRANCH: return i.sub == ir::C_CMP && i.flags != 3;
         default: return true;
@@ -1662,7 +1662,7 @@ struct Passes {
       }
       int64_t k = i.op == ir::GETSLOT ? i.k : i.op == ir::ELEM ? R(i.b) : i.op == ir::LISTBASE || i.op == ir::LISTLEN || i.op == ir::BUFLEN ? i.sub : 0;
       switch (i.op) {
-        case ir::SLOTS: case ir::GETSLOT: case ir::LISTBASE: case ir::LISTLEN: case ir::ELEM: case ir::BUFBASE: case ir::BUFLEN: {
+        case ir::SLOTS: case ir::GETSLOT: case ir::LISTBASE: case ir::LISTLEN: case ir::ELEM: case ir::BUFBASE: case ir::BUFLEN: case ir::VECBASE: {
           Key key{i.op, R(i.a), k};
           if (auto it = s.vals.find(key); it != s.vals.end()) {
             if (apply) f.fwd[u] = it->second, changed = true;
@@ -2118,6 +2118,171 @@ struct Passes {
           if (f.fwd[u] < 0 && isBox(u) && !uses[u]) f.fwd[u] = 0, again = true;
     }
   }
+  // Vectors kept as their components (docs/typing.md, step 4): gen_ir.h computes a vector's arithmetic, swizzles and
+  // v.x = e on its components (numbers, each an f32) and boxes each result (H_VEC2 .. H_VEC4), reading an operand's
+  // components behind a check of its header (C_HDR) as ELEM 'f' of its VECBASE. Here a phi of boxes of one size (or of
+  // such phis) becomes a phi of each component; a component's read of a box (or of such a phi) is the number it holds,
+  // a header check of one true; each other use gets a box made just before it (a phi's: at the end of the edge it comes
+  // by). Boxes nothing uses go. Before the checks are hoisted and f32Kinds, so a loop's vector is its numbers, singles.
+  int vecBoxN(int v) { return v > 0 && f.ins[v].op == ir::HELPER && f.ins[v].sub >= H_VEC2 && f.ins[v].sub <= H_VEC4 ? f.ins[v].sub - H_VEC2 + 2 : 0; }
+  void vecBoxes() {
+    reach();
+    int n = (int)f.ins.size();
+    bool any = false;
+    for (int v = 1; v < n && !any; v++) any = f.fwd[v] < 0 && vecBoxN(v);
+    if (!any) return;
+    auto put = [&](Ins in, int b, int before) {  // before: a value in b (-1: before its terminator)
+      in.block = b, in.line = before >= 0 ? f.ins[before].line : f.line;
+      f.ins.push_back(std::move(in)), f.fwd.push_back(-1);
+      int v = (int)f.ins.size() - 1;
+      auto& code = f.blocks[b].code;
+      auto it = before >= 0 ? std::find(code.begin(), code.end(), before) : code.end() - 1;
+      code.insert(it, v);
+      return v;
+    };
+    std::vector<int> c(n, -1);  // a phi of boxes: its size (-2: not known yet)
+    for (int b : rpo) for (int p : phis(b)) c[p] = -2;
+    for (bool again = true; again;) {
+      again = false;
+      for (int b : rpo)
+        for (int p : phis(b)) {
+          if (c[p] == -1) continue;
+          int sz = c[p];
+          bool ok = true;
+          for (int a : f.ins[p].args) {
+            a = R(a);
+            int s2 = vecBoxN(a) ? vecBoxN(a) : a > 0 && a < n && f.ins[a].op == ir::PHI ? c[a] : -1;
+            if (s2 == -1) { ok = false; break; }
+            if (s2 >= 0) { if (sz == -2) sz = s2; else if (sz != s2) { ok = false; break; } }
+          }
+          if (!ok) c[p] = -1, again = true;
+          else if (sz != c[p]) c[p] = sz, again = true;
+        }
+    }
+    std::map<int, std::array<int, 4>> cp;  // a phi of boxes -> its components' phis
+    for (int b : rpo)
+      for (int p : phis(b))
+        if (c[p] >= 2) {
+          std::array<int, 4> r{};
+          auto& code = f.blocks[b].code;
+          for (int k = c[p] - 1; k >= 0; k--) {
+            f.ins.push_back({.op = ir::PHI, .ty = ir::NUM}), f.fwd.push_back(-1);
+            r[k] = (int)f.ins.size() - 1;
+            f.ins[r[k]].block = b, f.ins[r[k]].line = f.ins[p].line;
+            code.insert(std::find(code.begin(), code.end(), p) + 1, r[k]);
+          }
+          cp[p] = r;
+        }
+    if (cp.empty() && !any) return;
+    for (auto& [p, r] : cp) {
+      std::vector<int> args = f.ins[p].args;
+      for (int a : args) {
+        a = R(a);
+        for (int k = 0; k < c[p]; k++) f.ins[r[k]].args.push_back(cp.count(a) ? cp.at(a)[k] : R(f.ins[a].args[k]));
+      }
+    }
+    auto boxOf = [&](int p, int b, int before) {
+      Ins in{.op = ir::HELPER, .sub = (uint8_t)(H_VEC2 + c[p] - 2)};
+      for (int k = 0; k < c[p]; k++) in.args.push_back(cp.at(p)[k]);
+      return put(std::move(in), b, before);
+    };
+    auto edge = [&](int pred, int b) {  // the block on the edge pred -> b to put code in (split when pred branches)
+      if (f.blocks[pred].succ[1] < 0) return pred;
+      int e = f.newBlock(true, true);
+      f.cur = e, f.add({.op = ir::JMP}), f.blocks[e].generic = f.blocks[b].generic;
+      f.blocks[e].succ[0] = b, f.blocks[e].preds = {pred};
+      f.blocks[pred].succ[f.blocks[pred].succ[0] == b ? 0 : 1] = e;
+      for (int& q : f.blocks[b].preds) if (q == pred) { q = e; break; }
+      return e;
+    };
+    auto operands = [&](Ins& i, auto fn) {
+      if (i.op != ir::PHI) { if (i.a > 0) fn(i.a); if (i.b > 0) fn(i.b); }
+      for (int& a : i.args) if (a > 0) fn(a);
+    };
+    auto hdrOf = [&](const Ins& i, int sz) { int h = R(i.b); return h > 0 && f.ins[h].op == ir::CONST && (uint64_t)f.ins[h].k == vecHeader(sz); };
+    std::vector<int> foldAt;
+    std::vector<int> order = rpo;
+    for (int b : order) {
+      std::vector<int> code = f.blocks[b].code;
+      for (int u : code) {
+        if (f.fwd[u] >= 0 || cp.count(u)) continue;
+        Ins& i = f.ins[u];
+        if (i.op == ir::BRANCH && i.sub == ir::C_HDR && cp.count(R(i.a)) && hdrOf(i, c[R(i.a)])) { foldAt.push_back(b); continue; }
+        if (i.op == ir::PHI) {
+          bool vecPhi = false;
+          for (auto& [p, r] : cp) for (int k = 0; k < c[p]; k++) vecPhi |= r[k] == u;
+          if (vecPhi) continue;
+          for (size_t k = 0; k < f.ins[u].args.size(); k++) {
+            int a = R(f.ins[u].args[k]);
+            if (!cp.count(a)) continue;
+            int pred = f.blocks[b].preds[k];
+            int box = boxOf(a, edge(pred, b), -1);
+            f.ins[u].args[k] = box;
+          }
+          continue;
+        }
+        std::map<int, int> boxed;
+        std::vector<int> need;
+        operands(i, [&](int& a) { if (cp.count(R(a))) need.push_back(R(a)); });
+        for (int p : need)
+          if (!boxed.count(p)) boxed[p] = boxOf(p, b, u);
+        if (!need.empty()) operands(f.ins[u], [&](int& a) { if (auto it = boxed.find(R(a)); it != boxed.end()) a = it->second; });
+      }
+    }
+    for (auto& [p, r] : cp) f.fwd[p] = r[0];  // (no use is left: only so R() of it is defined)
+    resolve();
+    // a component's read of a box: the number it holds; a header check of a box: true
+    for (int b : rpo)
+      for (int u : f.blocks[b].code) {
+        if (f.fwd[u] >= 0) continue;
+        Ins& i = f.ins[u];
+        if (i.op == ir::ELEM && i.sub == 'f' && (i.flags & 1) && f.ins[R(i.a)].op == ir::VECBASE) {
+          int bx = R(f.ins[R(i.a)].a), x = R(i.b), sz = vecBoxN(bx);
+          if (sz && f.ins[x].op == ir::CONST && f.ins[x].k >= 0 && f.ins[x].k < sz) f.fwd[u] = R(f.ins[bx].args[(size_t)f.ins[x].k]);
+        } else if (i.op == ir::BRANCH && i.sub == ir::C_HDR && vecBoxN(R(i.a)) && hdrOf(i, vecBoxN(R(i.a)))) foldAt.push_back(b);
+      }
+    for (int b : foldAt) fold(b, 0);
+    resolve(), reach(), prune();
+    // a box of hot code that cold code uses (pass 2's, where a check fails): a copy made there, so the hot code makes
+    // none when nothing else needs it (its components are there: they dominate the use)
+    auto coldB = [&](int b) { return f.blocks[b].cold || f.blocks[b].generic; };
+    for (int b : std::vector<int>(rpo)) {
+      if (coldB(b)) continue;
+      for (int u : std::vector<int>(f.blocks[b].code)) {
+        if (f.fwd[u] >= 0 || !vecBoxN(u)) continue;
+        for (int c2 : std::vector<int>(rpo))
+          for (int w : std::vector<int>(f.blocks[c2].code)) {
+            if (f.fwd[w] >= 0 || w == u) continue;
+            if (f.ins[w].op == ir::PHI) {
+              for (size_t k = 0; k < f.ins[w].args.size(); k++) {
+                int pred = f.blocks[c2].preds[k];
+                if (R(f.ins[w].args[k]) != u || !coldB(pred) || f.blocks[pred].succ[1] >= 0) continue;
+                Ins in{.op = ir::HELPER, .sub = f.ins[u].sub, .args = f.ins[u].args};
+                f.ins[w].args[k] = put(std::move(in), pred, -1);
+              }
+            } else if (coldB(c2)) {
+              bool uses = false;
+              operands(f.ins[w], [&](int& a) { uses |= R(a) == u; });
+              if (!uses) continue;
+              Ins in{.op = ir::HELPER, .sub = f.ins[u].sub, .args = f.ins[u].args};
+              int cp2 = put(std::move(in), c2, w);
+              operands(f.ins[w], [&](int& a) { if (R(a) == u) a = cp2; });
+            }
+          }
+      }
+    }
+    // boxes (and their components' addresses) nothing uses
+    for (bool again = true; again;) {
+      again = false;
+      std::vector<int> uses(f.ins.size(), 0);
+      for (int b : rpo)
+        for (int u : f.blocks[b].code)
+          if (f.fwd[u] < 0) operands(f.ins[u], [&](int& a) { uses[R(a)]++; });
+      for (int b : rpo)
+        for (int u : f.blocks[b].code)
+          if (f.fwd[u] < 0 && (vecBoxN(u) || f.ins[u].op == ir::VECBASE) && !uses[u]) f.fwd[u] = 0, again = true;
+    }
+  }
   void prepare() {  // everything up to the lowering's own steps
     if (!f.inlined)  // the checks before inlined code have nothing to guard (but pass 2's into pass 1's loop: gen_ir.h reenter)
       for (size_t b = 0; b < f.blocks.size(); b++)
@@ -2127,7 +2292,9 @@ struct Passes {
         }
     if (!f32Regs || ::optSwitch("FUT_OPT_NOF32"))  // (an FROUND of a type's f32: nothing to do without f32Kinds)
       for (size_t v = 1; v < f.ins.size(); v++) if (f.ins[v].op == ir::FROUND && (f.ins[v].flags & 1) && f.fwd[v] < 0) f.fwd[v] = f.ins[v].a;
-    sameConsts(), resolve(), reach(), prune(), speculated();
+    sameConsts(), resolve(), reach(), prune();
+    if (!::optSwitch("FUT_OPT_NOVECBOX")) vecBoxes();
+    speculated();
     for (int round = 0; round < 4 && !::optSwitch("FUT_OPT_NOHOIST"); round++) {
       bool g = hoistGuards();
       if (g) speculated();

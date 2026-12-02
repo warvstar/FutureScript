@@ -366,6 +366,8 @@ std::string jsonNumber(double d);  // a finite number as JSON writes it (shortes
 // pointers (macOS's libc++) or as counts (wasm's). rtInit checks which. LIST_B: a compact list's bytes (List).
 constexpr int LIST_V = offsetof(List, vals), LIST_B = offsetof(List, bits);
 constexpr int BUF_ET = offsetof(Buf, et), BUF_N = offsetof(Buf, n), BUF_P = offsetof(Buf, p);
+constexpr int VEC_C = offsetof(Vec, c);  // a vector's components (the optimizing tier's VECBASE)
+inline uint64_t vecHeader(int n) { return (uint64_t)K::Vec | (uint64_t)n << 32; }  // a vector of n's header word (C_HDR)
 constexpr int LIST_ETYPE = offsetof(List, etype), MAP_ETYPE = offsetof(Map, etype), INST_CLS = offsetof(Inst, cls);
 inline bool vecCount;
 constexpr int INST_SLOTS = offsetof(Inst, slots), CLO_ENV = sizeof(Clo), CLS_IHDR = offsetof(Class, ihdr), CLS_IRUN = offsetof(Class, irun);
@@ -447,7 +449,7 @@ const std::string& symName(int);
 
 // ---- the VM block pinned in x28; JIT code reaches helpers and globals with one ldr ----
 enum Helper { H_POLL, H_STACK, H_BINOP, H_GETF, H_SETF, H_GETI, H_SETI, H_PREP, H_LIST, H_ITER, H_NUMCHK, H_UNDEF,
-              H_MAP, H_CLOSURE, H_STALE, H_ECHO, H_FFI, H_YIELD, H_HOT, H_THROW, H_CAPSET, H_TXUNWIND, H_TYPECHK, H_EFFECT, H_INVENTER, H_PRINTARGS, H_FORMAT, H_FUEL, H_BUDGET, H_OSR, H_FILL, H_STRESS, H_DEOPT, H_WIDE, H_WDIV, NH };
+              H_MAP, H_CLOSURE, H_STALE, H_ECHO, H_FFI, H_YIELD, H_HOT, H_THROW, H_CAPSET, H_TXUNWIND, H_TYPECHK, H_EFFECT, H_INVENTER, H_PRINTARGS, H_FORMAT, H_FUEL, H_BUDGET, H_OSR, H_FILL, H_STRESS, H_DEOPT, H_WIDE, H_WDIV, H_VEC2, H_VEC3, H_VEC4, NH };
 struct FormatSpec {
   static constexpr uint16_t noPrecision = UINT16_MAX, maxPrecision = 1000;
   enum { Sign = 1, Zero = 2, Group = 4 };

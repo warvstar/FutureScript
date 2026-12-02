@@ -266,7 +266,8 @@ inline int opOf(int t) { return BIN[t].second; }
 
 // ---------------- compiler state ----------------
 enum { LV_NONE = -1, LV_VAL, LV_LOCAL, LV_GLOBAL, LV_FIELD, LV_INDEX, LV_CAP, LV_SHARED, LV_BAD };  // LV_SHARED: a shared var (a: its cell)
-struct LV { int k = LV_VAL, a = 0, b = 0; bool ro = false, num = false, own = false; int path = 0; char et = 0, kind = 0; };  // kind: a value's numeric kind (Compiler::kindOf)  // et: LV_INDEX of a var declared a buffer: its Buf::et  // own: self.name  // a not-yet-loaded place, so `x = ...` can store
+enum { VH_MAKE = 1, VH_FILL, VH_SWIZZLE, VH_SET, VH_AT };  // vecHint's: vecNf(x, y, z), vec@fill(x, n), v.xy, vec@set/put, vec@at/putAt
+struct LV { int k = LV_VAL, a = 0, b = 0; bool ro = false, num = false, own = false; int path = 0; char et = 0, kind = 0, vecOf = 0; };  // vecOf: LV_FIELD of a value the compiler takes to be a vector of that size (a swizzle's hint)  // kind: a value's numeric kind (Compiler::kindOf)  // et: LV_INDEX of a var declared a buffer: its Buf::et  // own: self.name  // a not-yet-loaded place, so `x = ...` can store
 constexpr LV NUM{LV_VAL, 0, 0, false, true};  // a value known to be a number
 struct Jumps {  // a few forward branches to patch to one place (no heap allocation)
   int v[12], n = 0;
@@ -301,7 +302,7 @@ struct LambdaSite {
 };
 struct Fun {  // per-function emission state
   Code k;
-  struct Local { int sym, home; bool num = false; uint64_t ty = 0; int site = -1, symbol = -1, path = 0; bool made = false; char holds = 0; bool vec = false; };  // vec: an untyped one made by vec3f(...) (v.x = e makes it a new vector)  // home: frame slot (>= 0) or arm64 register; symbol: editor declaration; made: holds a lambda made here (inferred effects)
+  struct Local { int sym, home; bool num = false; uint64_t ty = 0; int site = -1, symbol = -1, path = 0; bool made = false; char holds = 0; char vec = 0; };  // vec: an untyped one made by vecNf(...): N (v.x = e makes it a new vector; its kind a vector's)  // home: frame slot (>= 0) or arm64 register; symbol: editor declaration; made: holds a lambda made here (inferred effects)
   std::vector<Local> locals;                          // num: always holds a number (a range loop variable); holds: an untyped one never assigned again holds a u64 ('Q') or i64 ('J'), for checks only
   std::vector<std::pair<int, LV>> caps;     // lambda captures: (sym, where it lives in the parent)
   Fun* parent = nullptr;
@@ -389,6 +390,9 @@ struct CState {
   SourcePosition sourcePosition(const char* at, int line) const;
   // A number-literal right operand is not loaded into a register; the binop fast path uses it directly.
   bool hasLit = false;
+  // the optimizing tier's hints that a value is a vector (gen_ir.h; the other generators ignore them): vecSides, a
+  // binop's sides' sizes (left | right << 4, 0 not one); vecHint, what the next call or field is (VH_*) << 4 | size
+  int vecSides = 0, vecHint = 0;
   int kindSides = 0;  // a u32's, i32's or f32's operator (op | O_U32/O_I32/O_F32): 1 its left side's type is known, 2 its right's (the optimizing tier checks the others); a u64's or i64's (O_W64): 4 an i64's, 8 and 16 its left's, right's a u64 or i64 (sidesOf)
   double lit = 0;
   int pinLine = 0;  // nonzero: the line code is attributed to (a spec's clauses, compiled into the function they describe)

@@ -1367,9 +1367,13 @@ static bool isF32s(V v) { return is(v, K::Buf) && bufLive(v)->et == 'f'; }  // (
 V newVec(const float* c, int n) {
   Vec* v = make<Vec>();
   v->cid = (u32)n;
-  for (int i = 0; i < n; i++) v->c[i] = c[i];
+  for (int i = 0; i < n; i++) v->c[i] = c[i] != c[i] ? NAN : c[i];  // (a NaN as the one NaN: compiled code reads it so)
   return box(v);
 }
+// H_VEC2 .. H_VEC4: the optimizing tier's vector, its components numbers that are f32s already
+static V rt_vec2(V x, V y) { float c[] = {(float)num(x), (float)num(y)}; return newVec(c, 2); }
+static V rt_vec3(V x, V y, V z) { float c[] = {(float)num(x), (float)num(y), (float)num(z)}; return newVec(c, 3); }
+static V rt_vec4(V x, V y, V z, V w) { float c[] = {(float)num(x), (float)num(y), (float)num(z), (float)num(w)}; return newVec(c, 4); }
 static V vecOf(const double* xs, size_t n) {
   float c[4];
   for (size_t i = 0; i < n; i++) c[i] = (float)xs[i];
@@ -1509,6 +1513,18 @@ static V n_vecOf(V args, V size) {  // size: 2 to 4 (vec2f ...), or 12 to 14 for
   }
   if (k != n) ERR("@argument %s() takes one number for every component, or numbers and vectors of %d components in all, got %d", name, n, k);
   return vecOf(d, n);
+}
+// vec3f(x): vec@fill(x, 3), every component x; anything else as vec@of takes it (a vector of 3 itself)
+static V n_vecFill(V x, V size) {
+  int n = (int)num(size);
+  if (isNum(x)) { double d[] = {num(x), num(x), num(x), num(x)}; return vecOf(d, n); }
+  volatile V keep = x;
+  (void)keep;
+  List* l = make<List>();
+  volatile V hold = box(l);
+  (void)hold;
+  l->v().push_back(x);
+  return n_vecOf(box(l), size);
 }
 // unpack4x8unorm(x): the 4 bytes of a u32, low byte first, each as a number from 0 to 1 (WGSL's)
 static V n_unpack4x8unorm(V x) {
@@ -1842,6 +1858,7 @@ void rtInit() {
                  (void*)rt_map, (void*)rt_closure, (void*)rt_stale, (void*)rt_echo, nullptr, (void*)rt_yield, nullptr, (void*)rt_throw};
   h[H_PRINTARGS] = (void*)rt_printArgs;
   h[H_FILL] = (void*)rt_fill, h[H_STRESS] = (void*)rt_stress, h[H_WIDE] = (void*)rt_wide, h[H_WDIV] = (void*)rt_wdiv;
+  h[H_VEC2] = (void*)rt_vec2, h[H_VEC3] = (void*)rt_vec3, h[H_VEC4] = (void*)rt_vec4;
   memcpy(vm->helpers, h, sizeof h);  // H_FFI and H_HOT: platformInit
   vm->helpers[H_FORMAT] = (void*)rt_format;
   identCode = callable<+[](V self) { return self; }>();
@@ -1876,6 +1893,7 @@ void rtInit() {
   method<n_len>(K::Str, S_len), method<n_len>(K::Map, S_len), method<n_len>(K::Buf, S_len);
   native<n_vec2>("vec2f"), native<n_vec3>("vec3f"), native<n_vec4>("vec4f"), native<n_vecSet>("vec@set"), native<n_vecAt>("vec@at");
   native<n_vecPut>("vec@put"), native<n_vecPutAt>("vec@putAt");
+  native<n_vecFill>("vec@fill");
   native<n_vecOf>("vec@of"), native<n_unpack4x8unorm>("unpack4x8unorm");
   native<n_f32Bits>("f32Bits"), native<n_f32FromBits>("f32FromBits"), native<n_countOneBits>("countOneBits"), native<n_countLeadingZeros>("countLeadingZeros");
   native<n_vec2h>("vec2h"), native<n_vec3h>("vec3h"), native<n_vec4h>("vec4h"), native<n_f16>("f16");

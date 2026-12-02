@@ -69,7 +69,7 @@ struct LowerWasm : Passes {
   std::vector<int> loc;  // value -> its local (-1: none)
   uint8_t wty(int v) {
     ir::Op o = f.ins[v].op;
-    if (o == ir::SLOTS || o == ir::LISTBASE || o == ir::BUFBASE) return I32;
+    if (o == ir::SLOTS || o == ir::LISTBASE || o == ir::BUFBASE || o == ir::VECBASE) return I32;
     return ty[v] == ir::NUM ? (f.ins[v].ty == ir::F32 ? F32 : F64) : I64;  // (F32: Passes::f32Kinds' singles)
   }
   u32 sumL = 0;  // an f64 (C_ORDERED)
@@ -207,7 +207,8 @@ struct LowerWasm : Passes {
         if (i.op == ir::REENTER && reBox[R(a)]) for (int x : f.ins[R(a)].args) if (x > 0) fn(R(x));  // (made there)
       }
   }
-  // A u64's or i64's box (H_WIDE) only REENTERs use: made in their rare call's way, not each time round
+  // A u64's or i64's box (H_WIDE), or a vector's (H_VEC2 .. H_VEC4), only REENTERs use: made in their rare call's way,
+  // not each time round
   std::vector<char> reBox;
   void reBoxes() {
     size_t n = f.ins.size();
@@ -222,7 +223,7 @@ struct LowerWasm : Passes {
       for (int a : i.args) mark(a);
     }
     for (size_t v = 1; v < n; v++)
-      reBox[v] = f.fwd[v] < 0 && f.ins[v].op == ir::HELPER && f.ins[v].sub == H_WIDE && byRe[v] && !other[v];
+      reBox[v] = f.fwd[v] < 0 && f.ins[v].op == ir::HELPER && (f.ins[v].sub == H_WIDE || (f.ins[v].sub >= H_VEC2 && f.ins[v].sub <= H_VEC4)) && byRe[v] && !other[v];
   }
   // Safepoints: where the collector may run (a call, a helper, the slow path of a generic operation)
   static bool gcPoint(const Ins& i) {
@@ -761,6 +762,10 @@ struct LowerWasm : Passes {
         if (i.flags & 1) push(i.a, I32), i32c(sizeof(Inst)), op(I32_ADD);
         else push(i.a, I32), mem(I32_LOAD, 2, INST_SLOTS);
         return def(v);
+      case ir::VECBASE:
+        if (!live) return;
+        push(i.a, I32), i32c(VEC_C), op(I32_ADD);
+        return def(v);
       case ir::GETSLOT:  // (a number's an f64: types())
         if (!live) return;
         push(i.a, I32), mem(wty(v) == F64 ? F64_LOAD : I64_LOAD, 3, u32(8 * i.k));
@@ -841,7 +846,8 @@ struct LowerWasm : Passes {
         for (int a : i.args)  // (each stored for the collector as made: the next may run it, or H_OSR)
           if (a > 0 && reBox[R(a)]) {
             int x = R(a);
-            push(f.ins[x].args[0], I64), push(f.ins[x].args[1], I64), callH(H_WIDE), set((u32)loc[x]);
+            for (int y : f.ins[x].args) push(y, I64);
+            callH(f.ins[x].sub), set((u32)loc[x]);
             if (slot[x] >= 0) spill(x);
           }
         i32c((int32_t)(uintptr_t)i.k), i32c((int32_t)i.k2), callH(H_OSR), op(LOCAL_TEE), u(T), open(IF, VOID, UNLIKELY);

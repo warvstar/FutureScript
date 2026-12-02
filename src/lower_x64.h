@@ -485,6 +485,12 @@ struct Lower : Alloc, Asm<Lower> {
         else addr(R10, a), ld(d, mem(R10, INST_SLOTS));
         return putX(v, d);
       }
+      case ir::VECBASE: {
+        if (dead) return;
+        u32 a = getX(i.a, RAX), d = dstX(v);
+        addr(d, a), alui(ADD, d, (int32_t)VEC_C);
+        return putX(v, d);
+      }
       case ir::GETSLOT: {
         if (dead) return;
         u32 s = getX(i.a, R10);

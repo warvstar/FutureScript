@@ -449,6 +449,27 @@ Step 4, slice 1 (vectors as values, in the runtime; every tier through its helpe
 - Not yet: an IR vector kind (step 4b: components in registers, no cell per operation); matrices as values (still
   lists, so `m[0] = v` changes a shared one); a field's `v.x = e`; a typed field or list element of vectors still
   checks the kind through the helper.
+
+Step 4, slice 2 (vectors unboxed in the optimizing tier, every arch):
+- The compiler knows a value is a vector the way it knows a u32: a kind ('2' '3' '4') for a declared vector (var,
+  parameter, global), a vecNf(...) call, an untyped var a vecNf(...) call made (a guess: nothing it decides depends on
+  it but the optimizing tier's speculation), and the result of arithmetic or a swizzle on one. No [mix] comes of it.
+  It passes the optimizing tier hints (`compile.h`'s `vecSides`, `vecHint`; the other generators ignore them).
+- gen_ir.h then computes on components, numbers that are each an f32: `+ - * / %` elementwise (in doubles, then
+  rounded: the runtime's bits), `v.x` and swizzles, `vecNf(x, y, z)` and `vec3f(x)` (now `vec@fill`), and
+  `v.x = e` / `v[k] op= e` with a constant k, boxing each result (H_VEC2 .. H_VEC4). An operand it can't see made is
+  read behind a check of its header (C_HDR: a Vec of that size) as ELEM 'f' of its VECBASE; a failure resumes pass 2
+  there, so a wrong guess costs a deopt, never a wrong answer. OSR's entry unboxes such a local once (`typedInts`).
+- `Passes::vecBoxes` (before checks are hoisted and f32Kinds): a phi of boxes of one size is a phi of each component,
+  a component's read of a box the number it boxed, a header check of one true; a box hot code makes only for pass 2
+  is made where pass 2 is entered instead. So a loop's vector is its components, singles after f32Kinds, with no box
+  a step. On wasm a box only REENTER reads is made in its rare way, as a u64's.
+- `p = p + d * 0.5; p.x += 0.0001` on vec3fs, a million steps in one call: 91 -> 8 ms natively (304 before slice 1),
+  12.6 ms x86_64 under Rosetta. On wasm about 80 ms, level with the same loop written in f32 scalars there (60 ms:
+  wasm's OSR'd loop is the limit). Benchmarks level. `tests/opt_vecval.fut`, deopt stress included.
+- Not yet: vectors as call arguments and results, fields and list elements (each a box, its read a check); `-v`,
+  comparisons, `length()`/`dot()` and the other methods, matrices (the helper); SIMD registers (the components are
+  scalars); vec2h .. vec4h (their constructors round to f16 in the runtime).
 ## Migration
 
 | Change | What it breaks here | Tool |

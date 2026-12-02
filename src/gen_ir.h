@@ -466,6 +466,87 @@ struct Gen : CState {
                 : add({.op = ir::IBIN, .sub = (uint8_t)base, .flags = uint8_t(base == O_SHR && !sign ? 2 : 0), .a = x, .b = y});
     return add({.op = ir::HELPER, .sub = (uint8_t)H_WIDE, .args = {r, rawK(sign)}});
   }
+  // ---- vectors (docs/typing.md, step 4): where the compiler takes a value to be a vector (compile.h's vecSides and
+  // vecHint), its components (numbers, each an f32) are computed on, and each result boxed (H_VEC2 .. H_VEC4);
+  // Passes::vecBoxes keeps a loop's vector as its numbers. An operand's components are read behind a check of its
+  // header (a failure resumes pass 2 here), so a wrong guess costs a deopt, not a wrong answer.
+  static int vecBoxSize(const ir::Ins& c) { return c.op == ir::HELPER && c.sub >= H_VEC2 && c.sub <= H_VEC4 ? c.sub - H_VEC2 + 2 : 0; }
+  int vecMake(const std::vector<int>& cs) {
+    ir::Ins in{.op = ir::HELPER, .sub = (uint8_t)(H_VEC2 + (int)cs.size() - 2)};
+    in.args = cs;
+    return add(std::move(in));
+  }
+  bool vecCan(int v, int n) {  // (no code: whether vecComps can take v)
+    const ir::Ins& c = fn.ins[fn.R(v)];
+    if (vecBoxSize(c)) return vecBoxSize(c) == n;
+    if (c.op == ir::CONST) return !(c.flags & 2) && c.ty != ir::NUM && isVecOf((V)c.k, n);
+    return !numVal(v);
+  }
+  std::vector<int> vecComps(int v, int n) {  // v's components, v a vector of n (vecCan first)
+    v = fn.R(v);
+    const ir::Ins& c = fn.ins[v];
+    if (vecBoxSize(c) == n) return std::vector<int>(c.args.begin(), c.args.end());
+    std::vector<int> out;
+    if (c.op == ir::CONST) {
+      const Vec* x = as<Vec>((V)c.k);
+      float k[4];
+      for (int i = 0; i < n; i++) k[i] = x->c[i];
+      for (int i = 0; i < n; i++) out.push_back(fn.konst(box((double)k[i])));
+      return out;
+    }
+    targets[seq - 1].push_back(fn.branch({.sub = ir::C_HDR, .a = v, .b = add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)vecHeader(n)})}));
+    int base = add({.op = ir::VECBASE, .a = v});
+    for (int i = 0; i < n; i++) out.push_back(add({.op = ir::ELEM, .ty = ir::NUM, .sub = 'f', .flags = 1, .a = base, .b = rawK(i)}));
+    return out;
+  }
+  int vecComp(int o, int l, int r) {  // a component of an elementwise op: in doubles, then rounded (rt.cpp's elementwise)
+    int x = o == O_MOD ? add({.op = ir::FMOD, .ty = ir::NUM, .a = l, .b = r}) : add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)o, .a = l, .b = r});
+    return f32Round(x);
+  }
+  int vecOp(int op, int a, int b, bool lnum, bool rnum) {
+    if (!(pass == 1 && speculate) || op > O_MOD) return -1;
+    int ln = vecSides & 15, rn = vecSides >> 4 & 15;
+    if (!ln) ln = vecBoxSize(fn.ins[fn.R(a)]);
+    if (!rn) rn = vecBoxSize(fn.ins[fn.R(b)]);
+    if ((!ln && !rn) || (ln && rn && ln != rn)) return -1;
+    int n = ln ? ln : rn;
+    if ((ln && !vecCan(a, n)) || (rn && !vecCan(b, n))) return -1;
+    std::vector<int> x, y;
+    if (ln) x = vecComps(a, n); else a = lnum ? a : guardNum(a);
+    if (rn) y = vecComps(b, n); else b = rnum ? b : guardNum(b);
+    std::vector<int> r;
+    for (int k = 0; k < n; k++) r.push_back(vecComp(op, ln ? x[k] : a, rn ? y[k] : b));
+    return vecMake(r);
+  }
+  static int swizzleAt(int sym, int* at) {  // v.x, v.zyx: the components' indices (compile.cpp's swizzleOf checked it)
+    const std::string& s = symName(sym);
+    const char* set = strchr("xyzw", s[0]) ? "xyzw" : "rgba";
+    for (size_t k = 0; k < s.size(); k++) at[k] = int(strchr(set, s[k]) - set);
+    return (int)s.size();
+  }
+  // vecNf(x, y, z), vec@fill(x, n), vec@set(v, f, op, e), vec@at(v, i, op, e) (vecHint): its components, boxed (the
+  // caller ticked)
+  bool vecCall(int base) {
+    int what = vecHint >> 4, n = vecHint & 15;
+    if (!what || what == VH_SWIZZLE || !(pass == 1 && speculate)) return false;
+    std::vector<int> a = slots(base, what == VH_MAKE ? n + 1 : what == VH_FILL ? 3 : 5);
+    auto numArg = [&](int v) { return numVal(v) ? v : guardNum(v); };
+    auto kOf = [&](int v, double& d) { const ir::Ins& c = fn.ins[fn.R(v)]; return c.op == ir::CONST && isNum((V)c.k) ? (d = num((V)c.k), true) : false; };
+    std::vector<int> cs;
+    if (what == VH_MAKE || what == VH_FILL) {
+      for (int k = 0; k < n; k++) cs.push_back(f32Round(numArg(a[what == VH_MAKE ? 1 + k : 1])));
+    } else {
+      double sym, op, idx;
+      if (!kOf(a[2], sym) || !kOf(a[3], op) || !vecCan(a[1], n)) return false;
+      int k;
+      if (what == VH_SET) { int at[4]; if (swizzleAt((int)sym, at) != 1) return false; k = at[0]; }
+      else { if (!kOf(a[2], idx) || idx != std::trunc(idx) || idx < 0 || idx >= n) return false; k = (int)idx; }
+      cs = vecComps(a[1], n);
+      int e = numArg(a[4]);
+      cs[k] = op < 0 ? f32Round(e) : vecComp((int)op, cs[k], e);
+    }
+    return wr(0, vecMake(cs)), F->depth = base, afterCall(), true;  // (afterCall's tick: as pass 2's call has)
+  }
   int typedOp(int op, int a, int b, bool lnum, bool rnum) {
     if (op & O_W64) return wideOp(op, a, b, lnum, rnum);
     int base = op & 31;
@@ -509,6 +590,7 @@ struct Gen : CState {
     int a = rd(0), b = lit1();
     if (lnum) a = provenNum(a);
     if (rnum) b = provenNum(b);
+    if (int r = vecOp(op, a, b, lnum, rnum); r >= 0) return wr(0, r);
     if (int r = typedOp(op, a, b, lnum, rnum); r >= 0) return wr(0, r);
     if (int r = numOp(op, a, b, lnum, rnum); r >= 0) return wr(0, r);
     if (specOk(op)) a = lnum ? a : guardNum(a), b = rnum ? b : guardNum(b), lnum = rnum = true;
@@ -599,6 +681,15 @@ struct Gen : CState {
   // Wide is unboxed and boxed again, so its phi is raw too (Passes::wideBoxes)
   void typedInts() {
     for (const auto& L : F->locals) {
+      if (L.home < F->depth && pass == 1 && speculate) {  // a vector (declared, or vecNf(...) made it): unboxed here too
+        uint64_t r = L.ty ? typeResolve(L.ty) : 0;
+        int n = (r & 15) == TY_BUF && !(r & TY_OPT) ? int(r >> 16 & 255) : !L.ty ? L.vec : 0;
+        if (n >= 2 && n <= 4 && !::optSwitch("FUT_OPT_NOVECBOX")) {
+          int v = fn.read(hv(L.home));
+          if (vecCan(v, n)) fn.write(hv(L.home), vecMake(vecComps(v, n)));
+          continue;
+        }
+      }
       if (L.home >= F->depth || (L.ty & TY_OPT) || (L.ty & 15) != TY_EXT) continue;
       const TypeDesc* d = typeDesc(L.ty);
       if (d && (d->k == 'Q' || d->k == 'J')) {  // a u64 or i64: a Wide (checked), boxed again here, so it is raw after
@@ -780,6 +871,10 @@ struct Gen : CState {
   void callWindow(int base, int n, int sym, bool super) {
     if (sym && !super) callN++;
     fn.line = line();
+    if (!sym && !super && vecHint) {  // (its tick in both passes: pass 2 resumes at the same count)
+      tick();
+      if (vecCall(base)) return;
+    }
     ir::Ins c{.op = ir::CALLW, .flags = (uint8_t)super, .k = sym, .args = slots(base, n + 1)};
     if (sym && !super) c.ic = cache();
     if (super) c.k2 = global(F->cls).slot;
@@ -825,6 +920,12 @@ struct Gen : CState {
     fn.line = line();
     tick();
     std::vector<IC> cs = fieldCache(sym, set);
+    if (!set && vecHint >> 4 == VH_SWIZZLE && pass == 1 && speculate && vecCan(rd(0), vecHint & 15)) {  // v.x, v.xy
+      int at[4], k = swizzleAt((int)sym, at);
+      std::vector<int> c = vecComps(rd(0), vecHint & 15), r;
+      for (int i = 0; i < k; i++) r.push_back(c[at[i]]);
+      return wr(0, k == 1 ? r[0] : vecMake(r));
+    }
     auto isF32 = [](const IC& c) { return (c.val >> 36 & 1) != 0; };  // an f32 field's store: the number rounded
     if (set && std::any_of(cs.begin(), cs.end(), isF32) && !std::all_of(cs.begin(), cs.end(), isF32)) cs.clear();  // (some f32, some not)
     if (!cs.empty()) {
