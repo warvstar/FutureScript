@@ -2932,7 +2932,7 @@ static void forget();  // what was made of the translations (below)
 void gpuInfoSet(int sym, GpuInfo i) {
   std::lock_guard g(gpuMu);
   const auto& old = gpuInfos[sym].cpu;
-  for (void* code : {old.call, old.range, old.serial, old.ordered, old.profiled, old.map})
+  for (void* code : {old.call, old.range, old.serial, old.ordered, old.profiled, old.map, old.mapBits})
     if (code) jitRetire((CodeUnit*)code);
   gpuInfos[sym] = std::move(i);
   forget();
@@ -2994,12 +2994,14 @@ void gpuState(StateIO& io) {
     };
     code(i.cpu.call);
     uint8_t flags = i.cpu.effects | (i.cpu.rawResult << 1) |
-        ((i.cpu.profiled != nullptr) << 2) | ((i.cpu.map != nullptr) << 3) | (i.cpu.rawArguments << 4);
+        ((i.cpu.profiled != nullptr) << 2) | ((i.cpu.map != nullptr) << 3) | (i.cpu.rawArguments << 4) |
+        ((i.cpu.mapBits != nullptr) << 5);
     io.raw(flags);
     if (io.loading) i.cpu.effects = flags & 1, i.cpu.rawResult = flags & 2, i.cpu.rawArguments = flags & 16;
     code(i.cpu.range), code(i.cpu.serial), code(i.cpu.ordered);
     if (flags & 4) code(i.cpu.profiled);
     if (flags & 8) code(i.cpu.map);
+    if (flags & 32) code(i.cpu.mapBits);
     io.each(i.notes, [&](GpuInfo::Note& n) {
       io.str(n.file), io.raw(n.at), io.raw(n.line), io.str(n.code), io.str(n.message), io.raw(n.severity);
       io.str(n.siteFile), io.str(n.through), io.raw(n.siteAt), io.raw(n.siteLine);

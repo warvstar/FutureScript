@@ -7,6 +7,19 @@ bits[65] = 0x80000000
 gpuMap(negate, bits.as(f32s), [], {threads: 1})
 print([bits[0], bits[63], bits[64], bits[65]])  // expect: [3212836864, 2147483648, 4288750405, 0]
 
+gpu fn mapWords(x: vec2f, mask: u32, rounds: u32): vec2f {
+  var shifted = x
+  for i in 0..rounds { shifted = vec2f(f32FromBits(f32Bits(shifted.y) ^ mask), shifted.x) }
+  return shifted
+}
+bits = u32s(258)
+bits[0] = 0x7fa12345
+bits[1] = 0x80000000
+bits[256] = 0x3f800000
+bits[257] = 0xffc12345
+gpuMap(mapWords, bits.as(f32s), [0x80000000, 1], {threads: 2})
+print([bits[0], bits[1], bits[2], bits[3], bits[256], bits[257]])  // expect: [0, 2141266757, 2147483648, 0, 2143363909, 1065353216]
+
 gpu fn pick(x: f32): f32 { return vec2f(3, 5)[u32(x)] }
 var values = f32s(68)
 values[65] = 2

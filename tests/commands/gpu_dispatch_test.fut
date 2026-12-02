@@ -14,7 +14,7 @@ test "GPU dispatch preserves lane order in compiled batches" {
   expect r.err.has("compiled floatPairs (ordered dispatch)")
 }
 
-test "GPU map uses compiled batches before a NaN or bounds error" {
+test "GPU map preserves NaN bits and commits complete batches" {
   var r = c.fut(["-v"], c.ROOT + "/tests/gpu_map.fut")
   var ranges = 0
   for line in c.lines(r.err) {
@@ -22,6 +22,7 @@ test "GPU map uses compiled batches before a NaN or bounds error" {
   }
   expect r.code == 0 && ranges >= 5
   expect r.err.has("ran compiled map batches for converge") && r.err.has("ran compiled map batches for loopPick")
+  expect r.err.has("ran raw map batches for negate") && r.err.has("ran raw map batches for mapWords")
 }
 
 test "CPU draw compiles float attachments with exact bits" {

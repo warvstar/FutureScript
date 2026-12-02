@@ -124,11 +124,17 @@ void compileGpuCpu(GpuInfo& info) {
         info.cpu.ordered = install(ordered.ir, info.name + " (ordered dispatch)");
     }
     if (jitRoom()) info.cpu.profiled = compileGpuProfile(*info.unit);
-  } else if (root.stage == GPU_PLAIN && info.cpu.call && !info.cpu.effects && gpu::cpuMapSignature(root) &&
-             gpu::cpuHasLoops(*info.unit) && jitRoom() && std::none_of(root.types.begin(), root.types.end(), gpu::isGroup)) {
-    gpu::CpuLowering map{*info.unit};
-    map.pollLoops = false;
-    if (map.build()) info.cpu.map = install(map.ir, info.name + " (CPU map)");
+  } else if (root.stage == GPU_PLAIN && !info.cpu.effects && gpu::cpuMapSignature(root) &&
+             std::none_of(root.types.begin(), root.types.end(), gpu::isGroup)) {
+    if (info.cpu.call && gpu::cpuHasLoops(*info.unit) && jitRoom()) {
+      gpu::CpuLowering map{*info.unit};
+      map.pollLoops = false;
+      if (map.build()) info.cpu.map = install(map.ir, info.name + " (CPU map)");
+    }
+    if (jitRoom()) {
+      gpu::CpuLowering map{*info.unit};
+      if (map.buildRawMap()) info.cpu.mapBits = install(map.ir, info.name + " (raw CPU map)");
+    }
   }
 }
 

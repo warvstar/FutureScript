@@ -4116,44 +4116,61 @@ V n_gpuDispatch(V f, V o) {
   return NIL;
 }
 
-static uint64_t compiledMap(const Unit& u, void* code, float* data, const W* rest, int each,
-                            uint64_t elements, uint64_t first, uint64_t end) {
+static uint64_t compiledMap(const Unit& u, void* code, void* bitsCode, float* data, const W* rest, int each,
+                            uint64_t elements, uint64_t first, uint64_t end, bool& usedBits) {
   const Fn& fn = u.fns.back();
   bool expanded = cpuExpanded(u, fn);
-  V args[MAX_CPU_LEAVES]{}, result[4];
-  const W* word = rest + each;
-  V* next = args + each;
-  for (size_t i = 1; i < fn.types.size(); ++i) {
-    if (!cpuLeaves(u, fn.types[i], [&](int t) {
-      if ((t == F32 || t == F16) && std::isnan(F(*word))) return false;
-      *next++ = cpuLeaf(t, isWide(t) ? U64of(word) : *word);
-      word += isWide(t) ? 2 : 1;
-      return true;
-    })) return first;
-  }
-  V frame[8] = {(V)(uintptr_t)args, (V)(uintptr_t)result, 1, 0, 0, (V)(uintptr_t)&u};
-  float staged[4 * CPU_DISPATCH_LANES];
+  V args[MAX_CPU_LEAVES]{}, rawArgs[MAX_CPU_LEAVES]{};
+  auto prepare = [&](V* into, bool raw) {
+    const W* word = rest + each;
+    V* next = into + each;
+    for (size_t i = 1; i < fn.types.size(); ++i) {
+      if (!cpuLeaves(u, fn.types[i], [&](int t) {
+        if (((!raw && t == F32) || t == F16) && std::isnan(F(*word))) return false;
+        *next++ = cpuLeaf(raw && t == F32 ? U32 : t, isWide(t) ? U64of(word) : *word);
+        word += isWide(t) ? 2 : 1;
+        return true;
+      })) return false;
+    }
+    return true;
+  };
+  bool normal = code && prepare(args, false), raw = bitsCode && prepare(rawArgs, true);
+  if (!normal && !raw) return first;
+  W staged[4 * CPU_DISPATCH_LANES];
+  auto stage = [&](void* entry, V* into, bool bits, const float* begin, int count) {
+    V result[4];
+    bool frameEntry = bits || expanded;
+    V frame[8] = {(V)(uintptr_t)into, (V)(uintptr_t)result, 1, 0, 0, (V)(uintptr_t)&u};
+    for (int lane = 0; lane < count; ++lane) {
+      for (int c = 0; c < each; ++c) {
+        float value = begin[lane * each + c];
+        if (!bits && std::isnan(value)) return false;
+        into[c] = bits ? B(value) : box((double)value);
+      }
+      V value = vmEnter(entry, frameEntry ? frame : into);
+      if (value == ABSENT) return false;
+      for (int c = 0; c < each; ++c) {
+        V item = frameEntry ? result[c] : value;
+        if (bits) staged[lane * each + c] = (W)item;
+        else {
+          float x = (float)num(item);
+          if (std::isnan(x)) return false;
+          staged[lane * each + c] = B(x);
+        }
+      }
+    }
+    return true;
+  };
   for (; first < end; ++first) {
     uint64_t offset = first * CPU_DISPATCH_LANES;
     int count = (int)std::min<uint64_t>(CPU_DISPATCH_LANES, elements - offset);
     float* begin = data + offset * each;
-    for (int lane = 0; lane < count; ++lane) {
-      for (int c = 0; c < each; ++c) {
-        float value = begin[lane * each + c];
-        if (std::isnan(value)) return first;
-        args[c] = box((double)value);
-      }
-      V value = vmEnter(code, expanded ? frame : args);
-      if (value == ABSENT) return first;
-      for (int c = 0; c < each; ++c) {
-        float x = (float)num(expanded ? result[c] : value);
-        if (std::isnan(x)) return first;
-        staged[lane * each + c] = x;
-      }
+    if (!normal || !stage(code, args, false, begin, count)) {
+      if (!raw || !stage(bitsCode, rawArgs, true, begin, count)) return first;
+      usedBits = true;
     }
-    // A failed call or a NaN can require the original lane evaluator. Publish
-    // only complete batches so retrying sees the same arguments and storage.
-    memcpy(begin, staged, sizeof(float) * count * each);
+    // Publish only complete batches so either retry sees the same inputs.
+    memcpy(begin, staged, sizeof(W) * count * each);
   }
   return first;
 }
@@ -4193,7 +4210,7 @@ V n_gpuMap(V f, V data, V args, V o) {
   GpuStats* prof = profilePass >= 0 ? profileGpu(&u, fn.file, fn.name, fn.line) : nullptr;
   // The crew cannot run a Fut safepoint. Loop kernels use their dedicated entry.
   void* code = cpuHasLoops(u) ? cpu.map : cpu.call;
-  bool useCode = code && !cpu.effects && profilePass < 0 && (!WASM || !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED));
+  bool useCode = (code || cpu.mapBits) && !cpu.effects && profilePass < 0 && (!WASM || !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED));
 #if GPU_THREADS
   const VM* caller = vm;
 #endif
@@ -4203,8 +4220,10 @@ V n_gpuMap(V f, V data, V args, V o) {
       bool worker = vm == nullptr && enterCompiledWorker(caller);
 #endif
       if (vm) {
-        uint64_t next = compiledMap(u, code, x, rest.data(), each, n, g0, g1);
+        bool usedBits = false;
+        uint64_t next = compiledMap(u, code, cpu.mapBits, x, rest.data(), each, n, g0, g1, usedBits);
         if (verbose && next != g0) fprintf(stderr, "[fut] gpu CPU: ran compiled map batches for %s\n", fn.name.c_str());
+        if (verbose && usedBits) fprintf(stderr, "[fut] gpu CPU: ran raw map batches for %s\n", fn.name.c_str());
         g0 = next;
       }
 #if GPU_THREADS

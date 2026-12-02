@@ -36,6 +36,7 @@ struct CpuLowering {
   std::vector<Buffer> buffers;
   bool readsResources = false, serialDispatch = false, coordinated = false, dispatching = false, fragmentEffects = false;
   bool rawResult = false;
+  bool rawMap = false;
   bool pollLoops = true;
   int invocation = -1, orderedGlobalX = -1, subgroupLane = -1, clippedLength = -1;
   int meetingContext = -1, workgroupLane = -1;
@@ -1386,12 +1387,17 @@ struct CpuLowering {
     return read(result, count);
   }
 
+  bool buildRawMap() {
+    rawMap = true;
+    pollLoops = false;
+    return build(false, true);
+  }
   bool build(bool effects = false, bool raw = false) {
     if (unit.fns.empty()) return false;
     const Fn& root = unit.fns.back();
     if (effects && root.stage == GPU_VERTEX) return false;
     fragmentEffects = effects && root.stage == GPU_FRAGMENT;
-    rawResult = raw && root.stage == GPU_FRAGMENT;
+    rawResult = raw && (root.stage == GPU_FRAGMENT || rawMap);
     bool writes = false;
     int resultLeaves = 0;
     if (!cpuLeaves(unit, root.result, [&](int) { return ++resultLeaves <= MAX_CPU_LEAVES; })) return false;
@@ -1410,7 +1416,7 @@ struct CpuLowering {
       } else if (!countLeaves(type)) return false;
     }
     ir.line = root.line;
-    bool expanded = cpuExpanded(unit, root);
+    bool expanded = rawMap || cpuExpanded(unit, root);
     if (cpuUsesLargeTable(unit)) resourceUnit = ir.param(5);
     int input = expanded ? ir.param(0) : -1, output = expanded ? ir.param(1) : -1;
     if (effects) {
