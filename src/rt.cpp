@@ -289,6 +289,7 @@ const char* typeName(V v) {
   if (obj(v)->kind == K::Vec) {
     static const char* names[][3] = {{"vec2f", "vec3f", "vec4f"}, {"vec2h", "vec3h", "vec4h"}};
     const Vec* x = as<Vec>(v);
+    if (x->n() == F32_LANES) return "f32x8";
     return names[x->half()][x->n() - 2];
   }
   if (obj(v)->kind == K::Mat) { static const char* mn[] = {"mat2x2f", "mat3x3f", "mat4x4f"}; return mn[obj(v)->nslots - 2]; }
@@ -820,7 +821,7 @@ static V rt_getf(V o, uint64_t s, IC* ic) {
     if (u32 i = (u32)in->cls->layout.find((int)s); i < in->nslots && in->slots[i] != ABSENT) {
       V result = in->slots[i];
       if (ic) {
-        uint64_t size = is(result, K::Vec) && !as<Vec>(result)->half() ? as<Vec>(result)->n() : 0;
+        uint64_t size = is(result, K::Vec) && !as<Vec>(result)->half() && as<Vec>(result)->n() <= 4 ? as<Vec>(result)->n() : 0;
         icFill(ic, {header(in), i | (size << 32)});
         vecSlotSeen(in, (int64_t)s, i);
       }
@@ -1464,9 +1465,9 @@ static V l_slice(V l, V a, V b) {
 // with a vector of the same size or a number; on f32s too (any length), which stay buffers.
 static bool isF32s(V v) { return is(v, K::Buf) && bufLive(v)->et == 'f'; }  // (a dead handle raises)
 V newVec(const float* c, int n, bool half) {
-  float components[4];
+  float components[F32_LANES];
   for (int i = 0; i < n; i++) components[i] = c[i];
-  Vec* v = make<Vec>();
+  Vec* v = make<Vec>(sizeof(float) * n);
   v->nslots = (uint16_t)n;
   if (half) v->typed = VEC_HALF;
   for (int i = 0; i < n; i++) {
@@ -1480,9 +1481,33 @@ static V rt_vec2(V x, V y) { float c[] = {(float)num(x), (float)num(y)}; return 
 static V rt_vec3(V x, V y, V z) { float c[] = {(float)num(x), (float)num(y), (float)num(z)}; return newVec(c, 3); }
 static V rt_vec4(V x, V y, V z, V w) { float c[] = {(float)num(x), (float)num(y), (float)num(z), (float)num(w)}; return newVec(c, 4); }
 static V vecOf(const double* xs, size_t n, bool half = false) {
-  float c[4];
+  float c[F32_LANES];
   for (size_t i = 0; i < n; i++) c[i] = (float)(half ? roundF16(xs[i]) : xs[i]);
   return newVec(c, (int)n, half);
+}
+
+#if __wasm__
+__attribute__((target("simd128")))
+#endif
+static V laneArithmetic(const Vec* x, const Vec* y, V a, V b, int op) {
+  using Lanes = float __attribute__((ext_vector_type(F32_LANES)));
+  Lanes p, q, result;
+  if (x) memcpy(&p, x->c, sizeof p);
+  else for (int i = 0; i < F32_LANES; ++i) p[i] = (float)num(a);
+  if (y) memcpy(&q, y->c, sizeof q);
+  else for (int i = 0; i < F32_LANES; ++i) q[i] = (float)num(b);
+  switch (op) {
+    case O_ADD: result = p + q; break;
+    case O_SUB: result = p - q; break;
+    case O_MUL: result = p * q; break;
+    case O_DIV: result = p / q; break;
+    default:
+      for (int i = 0; i < F32_LANES; ++i) result[i] = p[i] - q[i] * std::floor(p[i] / q[i]);
+      break;
+  }
+  float lanes[F32_LANES];
+  memcpy(lanes, &result, sizeof lanes);
+  return newVec(lanes, F32_LANES);
 }
 static V elementwise(V a, V b, int op) {
   static const char* ops[] = {"+", "-", "*", "/", "%"};
@@ -1494,6 +1519,7 @@ static V elementwise(V a, V b, int op) {
     if (x && y && x->half() != y->half())
       ERR("@mix '%s' on a %s and a %s: convert one (%s(v))", ops[op], typeName(a), typeName(b), typeName(a));
     int n = x ? x->n() : y->n();
+    if (n == F32_LANES) return laneArithmetic(x, y, a, b, op);
     bool half = x ? x->half() : y->half();
     float c[4];
     if (half) {
@@ -1597,6 +1623,12 @@ static V v_dot(V v, V w) {
   double d = vdot(a, vecArg(w, "dot"), "dot");
   return box(a->half() ? roundF16(d) : d);
 }
+static V v_sum(V v) {
+  Vec* a = vecArg(v, "sum");
+  float total = a->c[0];
+  for (int i = 1; i < a->n(); ++i) total += a->c[i];
+  return box(a->half() ? roundF16(total) : total);
+}
 static V v_distance(V v, V w) {
   Vec *a = vecArg(v, "distance"), *b = vecArg(w, "distance");
   checkVectorPair(a, b, "distance");
@@ -1636,13 +1668,28 @@ static V v_cross(V v, V w) {
   return vecOf(d, 3);
 }
 // vec3f(0), vec4f(v.xyz, 1): one number for every component, or numbers and vectors whose components add up to n
-static V n_vecOf(V args, V size) {  // size: 2 to 4 (vec2f ...), or 12 to 14 for vec2h ... (each number an f16)
+static V n_f32x8(V v) {
+  if (isVecOf(v, F32_LANES)) return v;
+  float x = (float)vnum(v, "f32x8");
+  float lanes[F32_LANES];
+  std::fill_n(lanes, F32_LANES, x);
+  return newVec(lanes, F32_LANES);
+}
+static V n_f32x8Load(V xs, V i) {
+  if (!isF32s(xs)) ERR("@argument f32x8(xs, i) takes an f32s buffer and a starting index");
+  Buf* b = bufLive(xs);
+  size_t at = INDEX(i, (size_t)b->n);
+  if (b->n - at < F32_LANES) ERR("@index f32x8 needs eight elements from index %zu in f32s of length %zu", at, b->n);
+  return newVec((const float*)b->p + at, F32_LANES);
+}
+static V n_vecOf(V args, V size) {  // size: 2 to 4 (vec2f ...), 8 for f32x8, or 12 to 14 for vec2h ...
   int n = (int)num(size) % 10;
   bool h = num(size) > 10;
   char name[] = "vec?f";
   name[3] = char('0' + n), name[4] = h ? 'h' : 'f';
+  const char* label = n == F32_LANES ? "f32x8" : name;
   const std::vector<V>& a = as<List>(args)->v();
-  double d[4];
+  double d[F32_LANES];
   if (a.size() == 1 && isNum(a[0])) {
     for (int i = 0; i < n; i++) d[i] = num(a[0]);
     return vecOf(d, n, h);
@@ -1654,11 +1701,11 @@ static V n_vecOf(V args, V size) {  // size: 2 to 4 (vec2f ...), or 12 to 14 for
       k++;
       continue;
     }
-    if (!is(x, K::Vec)) ERR("@argument %s() takes numbers and vectors, got %s", name, typeName(x));
+    if (!is(x, K::Vec)) ERR("@argument %s() takes numbers and vectors, got %s", label, typeName(x));
     Vec* b = as<Vec>(x);
     for (int i = 0; i < b->n(); i++, k++) if (k < n) d[k] = b->c[i];
   }
-  if (k != n) ERR("@argument %s() takes one number for every component, or numbers and vectors of %d components in all, got %d", name, n, k);
+  if (k != n) ERR("@argument %s() takes one number for every component, or numbers and vectors of %d components in all, got %d", label, n, k);
   return vecOf(d, n, h);
 }
 // vec3f(x): vec@fill(x, 3), every component x; anything else as vec@of takes it (a vector of 3 itself)
@@ -1701,7 +1748,7 @@ static V vecWith(V v, int k, V op, V x) {
   if (b->half()) val = roundF16(val);
   int o = (int)num(op);
   double r = o < 0 ? val : o == O_ADD ? old + val : o == O_SUB ? old - val : o == O_MUL ? old * val : old / val;
-  float c[4];
+  float c[F32_LANES];
   for (int i = 0; i < b->n(); i++) c[i] = b->c[i];
   c[k] = (float)r;
   return newVec(c, b->n(), b->half());
@@ -1717,7 +1764,7 @@ static V n_vecSet(V v, V f, V op, V x) {
     used |= 1 << at[i];
   }
   if (count == 1) return vecWith(v, at[0], op, x);
-  float c[4];
+  float c[F32_LANES];
   int n = b->n();
   bool half = b->half();
   std::copy_n(b->c, n, c);
@@ -2004,7 +2051,7 @@ static V n_sleep(V v) { return sleepFor(NUMARG(v, "sleep")), NIL; }
 template <double (*F)(double)> static V eachOf(V v, const char* f) {
   if (isNum(v)) return box(F(num(v)));
   if (is(v, K::Vec)) {
-    float c[4];
+    float c[F32_LANES];
     for (int i = 0; i < as<Vec>(v)->n(); i++) c[i] = (float)F(as<Vec>(v)->c[i]);
     return newVec(c, as<Vec>(v)->n(), as<Vec>(v)->half());
   }
@@ -2144,6 +2191,7 @@ void rtInit() {
   native<n_vecOf>("vec@of"), native<n_unpack4x8unorm>("unpack4x8unorm");
   native<n_f32Bits>("f32Bits"), native<n_f32FromBits>("f32FromBits"), native<n_countOneBits>("countOneBits"), native<n_countLeadingZeros>("countLeadingZeros");
   native<n_vec2h>("vec2h"), native<n_vec3h>("vec3h"), native<n_vec4h>("vec4h"), native<n_f16>("f16");
+  native<n_f32x8>("f32x8"), native<n_f32x8Load>("f32x8@load"), method<v_sum>(K::Vec, intern("sum"));
   native<n_mat2>("mat2x2f"), native<n_mat3>("mat3x3f"), native<n_mat4>("mat4x4f");
   method<n_len>(K::Mat, S_len);
   method<v_length>(K::Vec, intern("length")), method<v_dot>(K::Vec, intern("dot")), method<v_distance>(K::Vec, intern("distance"));

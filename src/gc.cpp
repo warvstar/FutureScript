@@ -596,7 +596,11 @@ void imageState(StateIO& io) {
         break;
       }
       case K::Wide: io.raw(((Wide*)o)->v); break;
-      case K::Vec: io.raw(((Vec*)o)->c); break;
+      case K::Vec: {
+        Vec* v = (Vec*)o;
+        for (int j = 0; j < v->n(); ++j) io.raw(v->c[j]);
+        break;
+      }
       case K::Mat: io.raw(((Mat*)o)->c); break;
       case K::Clo: {
         Clo* c = (Clo*)o;

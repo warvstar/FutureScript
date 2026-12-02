@@ -242,7 +242,10 @@ std::string typeText(uint64_t t) {
     case TY_MAP: return "map" + q;
     case TY_FN: return "fn" + q;
     case TY_CLS: case TY_NAMED: return symName(int(t >> 8)) + q;
-    case TY_BUF: return ((t >> 16 & 255) ? "vec" + std::to_string(t >> 16 & 255) + char(t >> 8) : std::string(bufName(char(t >> 8)))) + q;
+    case TY_BUF: {
+      int n = int(t >> 16 & 255);
+      return (n == F32_LANES ? std::string("f32x8") : n ? "vec" + std::to_string(n) + char(t >> 8) : bufName(char(t >> 8))) + q;
+    }
   }
   const TypeDesc* d = typeDesc(t);
   if (!d) return "?";

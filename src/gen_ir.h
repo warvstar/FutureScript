@@ -1057,7 +1057,7 @@ struct Gen : CState {
         };
         int n = size(cs[0]);
         for (const IC& c : cs) if (size(c) != n) n = 0;
-        if (n) vecFields[fn.R(v)] = n;
+        if (n >= 2 && n <= 4) vecFields[fn.R(v)] = n;
       }
       if (set) specStoreAt = seq;
       return wr(0, v);

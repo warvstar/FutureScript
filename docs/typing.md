@@ -556,6 +556,10 @@ Step 6, SIMD buffer loops
 - A range loop that adds elements of a `u32s` or `i32s` buffer to a matching wrapping accumulator
   can sum the checked range in SIMD. It resumes scalar iterations when a safepoint is pending.
   Floating-point reductions still add in source order.
+- `f32x8(0)` splats a single value and `f32x8(xs, i)` loads eight consecutive elements from an
+  `f32s`. Eight numbers or a combination of vectors and numbers can also construct one. Lane
+  arithmetic rounds to f32 and `v.sum()` adds the current lanes in order. This provides an explicit
+  way to group a floating-point reduction. It uses SIMD arithmetic with boxed values at present.
 
 ## Migration
 

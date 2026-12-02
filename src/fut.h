@@ -336,9 +336,10 @@ bool wideEqual(V a, V b);                   // a is a Wide: b the same whole num
 u32 wideHash(const Wide*);                  // as a number of its value hashes, where one holds it exactly
 // Vectors are immutable values. Their inline components are f32 words, also able to represent any f16 exactly.
 constexpr uint8_t VEC_HALF = 2;
+constexpr int F32_LANES = 8;
 struct Vec : Obj {
   static constexpr K KIND = K::Vec;
-  float c[4];
+  float c[];
   int n() const { return nslots; }
   bool half() const { return typed & VEC_HALF; }
 };

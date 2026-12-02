@@ -70,6 +70,25 @@ test "typed buffer sums wrap and check the whole range" {
   expect err(fn() { sumUnsigned(us, 518) }).has("index 517 out of range")
 }
 
+fn lanesTotal(a: f32x8, b: f32x8): f32 {
+  return (a + b).sum()
+}
+
+test "f32x8 makes an explicit lane accumulator" {
+  var xs = f32s([1, 2, 3, 4, 5, 6, 7, 8, 9])
+  var v = f32x8(xs, 1)
+  expect typeOf(v) == "f32x8" && len(v) == 8
+  expect lanesTotal(v, f32x8(2)) == 60
+  expect f32s(v * 2) == f32s([4, 6, 8, 10, 12, 14, 16, 18])
+  expect f32x8(1, 2, 3, 4, 5, 6, 7, 8)[7] == 8
+  var prior = v
+  v[7] = 2
+  xs[1] = 90
+  expect prior[7] == 9 && v[7] == 2 && v[0] == 2
+  expect freeze(v) == v
+  expect err(fn() { f32x8(xs, 2) }).has("needs eight elements")
+}
+
 test "a buffer type in annotations" {
   expect total(f32s([1, 2])) == 3
   expect err(fn() { total(u32s([1])) }).has("must be f32s, got")

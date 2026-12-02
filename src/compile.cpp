@@ -1306,7 +1306,7 @@ struct Compiler : Gen, Namespaces {
     return s[i];
   }
   static int vecKind(char k) { return k >= '2' && k <= '4' ? k - '0' : 0; }
-  static int vectorShape(char k) { return k >= 'A' && k <= 'C' ? k - 'A' + 12 : vecKind(k); }
+  static int vectorShape(char k) { return k == '8' ? F32_LANES : k >= 'A' && k <= 'C' ? k - 'A' + 12 : vecKind(k); }
   static char vectorKind(int shape) { return shape >= 12 ? char('A' + shape - 12) : shape >= 2 ? char('0' + shape) : 0; }
   // v.x, v.zyx: the components a swizzle names, if each is below n (else 0)
   static int swizzleOf(int sym, int n) {
@@ -1515,6 +1515,7 @@ struct Compiler : Gen, Namespaces {
   }
   static int vecSize(int sym) {  // vec2f, vec3f, vec4f: 2, 3, 4; vec2h, vec3h, vec4h (f16s): 12, 13, 14
     const std::string& n = symName(sym);
+    if (n == "f32x8") return F32_LANES;
     if (n.size() != 5 || n.compare(0, 3, "vec") != 0 || n[3] < '2' || n[3] > '4' || (n[4] != 'f' && n[4] != 'h')) return 0;
     return n[3] - '0' + (n[4] == 'h' ? 10 : 0);
   }
@@ -1529,8 +1530,13 @@ struct Compiler : Gen, Namespaces {
     int base = slot();
     gmem(0, g.slot), st(0, base);
     int n = exprList(')');
-    if (n == size % 10) return vecHint = size < 10 ? VH_MAKE << 4 | size : 0, callWindow(base, n, 0, false), vecHint = 0, void();
-    if (n == 1 && size < 10) {  // vec3f(x): vec@fill(x, 3), every component x (or vec@of's, when x isn't a number)
+    if (n == 1 && size == F32_LANES) return callWindow(base, n, 0, false);
+    if (n == 2 && size == F32_LANES) {
+      gmem(0, findGlobal(intern("f32x8@load"))->slot), st(0, base);
+      return callWindow(base, n, 0, false);
+    }
+    if (size != F32_LANES && n == size % 10) return vecHint = size < 10 ? VH_MAKE << 4 | size : 0, callWindow(base, n, 0, false), vecHint = 0, void();
+    if (n == 1 && size < F32_LANES) {  // vec3f(x): vec@fill(x, 3), every component x (or vec@of's, when x isn't a number)
       imm(0, box((double)size)), st(0, slot());
       gmem(0, findGlobal(intern("vec@fill"))->slot), st(0, base);
       return vecHint = VH_FILL << 4 | size, callWindow(base, 2, 0, false), vecHint = 0, void();

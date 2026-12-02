@@ -605,7 +605,8 @@ struct Writer {
       case K::Wide: m.b += 'w', raw((uint8_t)((Wide*)o)->sign()), raw(((Wide*)o)->v); break;
       case K::Vec: {
         const Vec* vector = (Vec*)o;
-        m.b += '4', raw((uint8_t)(vector->n() | (vector->half() ? 8 : 0)));
+        uint8_t shape = vector->n() == F32_LANES ? 16 : (uint8_t)(vector->n() | (vector->half() ? 8 : 0));
+        m.b += '4', raw(shape);
         for (int i = 0; i < vector->n(); i++) raw(vector->c[i]);
         break;
       }
@@ -718,8 +719,8 @@ struct Reader {
       }
       case 'w': { bool sign = raw<uint8_t>(); return keep(obj(newWide(raw<uint64_t>(), sign))); }
       case '4': {
-        int shape = raw<uint8_t>(), n = shape & 7;
-        float c[4];
+        int shape = raw<uint8_t>(), n = shape == 16 ? F32_LANES : shape & 7;
+        float c[F32_LANES];
         for (int i = 0; i < n; i++) c[i] = raw<float>();
         return keep(obj(newVec(c, n, shape & 8)));
       }
