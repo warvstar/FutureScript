@@ -12,6 +12,7 @@
 // bytes the GPU reads (an f32s, u32s, i32s or u8s), laid out as WGSL lays it out (gpuPack makes them).
 #pragma clang fp contract(off)
 #include "compile.h"
+#include "numeric.h"
 #include <bit>
 #include <cmath>
 #include <array>
@@ -57,17 +58,8 @@ double litD(double n) {  // a literal as its WGSL reads it: written to 9 digits 
 float lit(double n) { return (float)litD(n); }  // and as an f32
 // WGSL's pow(x, y) is exp2(y * log2(x)): with x < 0 (or 0 and y <= 0) there is no result, and GPUs give NaN
 double pow(double x, double y) { return x < 0 || (x == 0 && y <= 0) ? NAN : fmath::pow(x, y); }
-W toI32(float f) {  // WGSL's i32(f): toward zero, within -2^31 .. the largest f32 below 2^31
-  if (f != f) return 0;
-  if (f <= -2147483648.0f) return 0x80000000u;
-  if (f >= 2147483520.0f) return 2147483520u;
-  return (W)(int32_t)f;
-}
-W toU32(float f) {  // WGSL's u32(f): toward zero, within 0 .. the largest f32 below 2^32
-  if (!(f > 0)) return 0;
-  if (f >= 4294967040.0f) return 4294967040u;
-  return (W)f;
-}
+W toI32(float f) { return (W)(int32_t)numeric::truncate32(f, true); }
+W toU32(float f) { return (W)numeric::truncate32(f, false); }
 
 // ---- 64-bit whole numbers: two words, low then high (WGSL's vec2u, as wgsl.cpp's fut_int64 does them) ----
 uint64_t U64of(const W* w) { return w[0] | (uint64_t)w[1] << 32; }

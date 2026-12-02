@@ -1,6 +1,7 @@
 // Runtime: symbols, values, errors, helpers called from compiled code, natives. Portable: the arm64 half
 // (executable memory, stack traces, fibers, C calls) is in jit.cpp, the WebAssembly half in wasm.cpp.
 #include "fut.h"
+#include "numeric.h"
 #include <algorithm>
 #include <charconv>
 #include <bit>
@@ -639,9 +640,7 @@ static double toInt32(double x, bool sign, bool wrap) {  // (u32() and i32())
     if (r < 0) r += 4294967296.0;
     return sign && r >= 2147483648.0 ? r - 4294967296.0 : r;
   }
-  if (x != x) return 0;
-  x = std::trunc(x);
-  return sign ? std::clamp(x, -2147483648.0, 2147483647.0) : std::clamp(x, 0.0, 4294967295.0);
+  return numeric::truncate32(x, sign);
 }
 static V rt_binop(V a, V b, uint64_t op);
 // An f32's + - * / % (op | O_F32): each side a number, rounded to an f32 (a literal's, an untyped one's), and each step

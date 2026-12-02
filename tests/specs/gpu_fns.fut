@@ -331,7 +331,7 @@ test "gpu fns on the CPU: f32 arithmetic and u32s that wrap" {
   expect third(1) == 0.3333333432674408 && third(1) != 1 / 3
   expect spare(1) == 0 && spare(8) == 8  // 100000001 rounds to 100000000 in f32
   expect wrapped(5, 1, 2.75) == 7 && wrapped(65536, 65536, 3.5) == 3 && wrapped(65535, 65537, 1) == 0  // 2^32 wraps to 0
-  expect wgsl(wrapped).wgsl.has("var l_k: u32 = u32(l_x);")
+  expect wgsl(wrapped).wgsl.has("var l_k: u32 = fut_u32_f32(l_x);")
   expect swap(vec2f(1, 2)) == vec2f(2, 1)
   expect exact() == 1 && exactBy(16777216) == 0
   expect square(3, 1) == 12 && square(-3, 2) != square(-3, 2)  // x ** 2 is x * x; x ** y of a negative x is NaN, as GPUs give
@@ -363,7 +363,7 @@ test "i32: signed whole numbers, the same on the CPU as in WGSL" {
   expect rings(-1) == 10 && rings(1) == 20 && rings(7) == 30
   var w = wgsl(steps).wgsl
   expect w.has("fn gpu_fns_steps(p_a: i32, p_b: i32) -> i32") && w.has("return (l_a - (l_b * 3i));")
-  expect wgsl(half).wgsl.has("var l_k: i32 = i32(l_x);")
+  expect wgsl(half).wgsl.has("var l_k: i32 = fut_i32_f32(l_x);")
   expect wgsl(rings).wgsl.has("case -1i:")
   expect compileErr("gpu fn f(a: i32, b: u32): i32 \{ return a + b }").has("an i32 and a u32 don't mix")
   expect compileErr("gpu fn f(): i32 \{ var k: i32 = 3000000000; return k }").has("3000000000 is not an i32")

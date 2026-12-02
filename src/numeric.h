@@ -5,6 +5,7 @@
 //
 // gpu fns' `num` is f32 for now (docs/typing.md, step 3).
 #pragma once
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -25,6 +26,11 @@ inline std::optional<uint64_t> integerLiteral(std::string_view text) {
   auto [p, error] = std::from_chars(text.data(), end, value, hex ? 16 : 10);
   if (error != std::errc{} || p != end) return {};
   return value;
+}
+inline double truncate32(double value, bool sign) {
+  if (std::isnan(value)) return 0;
+  double whole = std::trunc(value);
+  return sign ? std::clamp(whole, -2147483648.0, 2147483647.0) : std::clamp(whole, 0.0, 4294967295.0);
 }
 
 // The operators, as the rules tell them apart.

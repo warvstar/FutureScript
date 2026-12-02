@@ -97,6 +97,18 @@ double toHalf(double x) {
 }
 // fut's % takes the sign of the divisor; WGSL's on i32s, the dividend's
 const char* const IMOD = "fn fut_imod(a: i32, b: i32) -> i32 {\n  let r = a % b;\n  return select(r, r + b, r != 0i && ((r < 0i) != (b < 0i)));\n}\n";
+const char* const INT32_CAST = R"WGSL(fn fut_u32_f32(x: f32) -> u32 {
+  if !(x > 0.0) { return 0u; }
+  if x >= 4294967296.0 { return 4294967295u; }
+  return u32(x);
+}
+fn fut_i32_f32(x: f32) -> i32 {
+  if x != x { return 0i; }
+  if x <= -2147483648.0 { return -2147483647i - 1i; }
+  if x >= 2147483648.0 { return 2147483647i; }
+  return i32(x);
+}
+)WGSL";
 
 const char* const TY_NAMES[] = {"f32", "u32", "bool", "vec2f", "vec3f", "vec4f", "mat2x2f", "mat3x3f", "mat4x4f", "f32", "a table", "nothing", "i32", "texture_2d<f32>", "sampler", "a table of textures", "atomic<u32>", "atomic<i32>", "f16", "vec2h", "vec3h", "vec4h", "texture_2d<u32>", "u64", "i64", "atomic<u64>", "atomic<i64>"};
 // a type as WGSL writes it: a 64-bit whole number a vec2u, its atomic two atomic<u32>s
@@ -2104,6 +2116,7 @@ struct Wgsl {
           if (n.ty == I32) return "bitcast<i32>((" + k(0) + ").x)";
           return std::string(from == U64 ? "fut_f32_u64(" : "fut_f32_i64(") + k(0) + ")";
         }
+        if (from == F32 && isInt(n.ty)) return "fut_" + ty(n.ty) + "_f32(" + k(0) + ")";
         return ty(n.ty) + "(" + k(0) + ")";
       }
       case CALL: {  // (a group isn't passed: its resources are the shader's)
@@ -2544,11 +2557,7 @@ struct Spec {
         if (!k.ok) return no();
         int from = u.nodes[kid(0)].ty;
         if (n.ty == F32) return yes((double)(float)k.n);
-        if (from == F32) {  // toward zero, within range (gpu_eval.cpp's toU32, toI32)
-          if (k.n != k.n) return yes(0);
-          if (n.ty == U32) return yes(!(k.n > 0) ? 0 : k.n >= 4294967040.0 ? 4294967040.0 : std::trunc(k.n));
-          return yes(k.n <= -2147483648.0 ? -2147483648.0 : k.n >= 2147483520.0 ? 2147483520.0 : std::trunc(k.n));
-        }
+        if (from == F32) return yes(numeric::truncate32(k.n, n.ty == I32));
         return yes(wrap(k.n, n.ty));
       }
       case SELECT: { Known c = known(kid(0)); return c.ok ? known(kid(c.n ? 1 : 2)) : no(); }
@@ -2739,6 +2748,8 @@ void emit(const Unit& u, GpuInfo& r, bool open) {
   for (auto& g : u.tables) { std::string s = w.table(g); decls += s, r.decls.push_back({g.id, s}); }
   if (std::any_of(u.nodes.begin(), u.nodes.end(), [](const Node& n) { return n.op == BIN && n.b && n.ty == I32; }))
     decls += IMOD, r.decls.push_back({"fut_imod", IMOD});
+  if (std::any_of(u.nodes.begin(), u.nodes.end(), [&](const Node& n) { return n.op == CONV && isInt(n.ty) && u.nodes[u.kid(n, 0)].ty == F32; }))
+    decls += INT32_CAST, r.decls.push_back({"fut_int32_cast", INT32_CAST});
   if (std::any_of(u.nodes.begin(), u.nodes.end(), [&](const Node& n) { return isWide(n.ty) || (n.nk && isWide(u.nodes[u.kid(n, 0)].ty)); }))
     decls += INT64, r.decls.push_back({"fut_int64", INT64});
   std::vector<Bound> bound;
