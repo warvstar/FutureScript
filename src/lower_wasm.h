@@ -700,6 +700,10 @@ struct LowerWasm : Passes {
         if (!fT) fT = newLocal(F64);
         push(i.a, F32), op(F64_PROMOTE_F32), op(LOCAL_TEE), u(fT), f64c(0x7ff8000000000000ull), get(fT), get(fT), op(F64_EQ), op(SELECT);
         return def(v);
+      case ir::F32BITS:
+        if (!live) return;
+        push(i.a, F64), op(F32_DEMOTE_F64), op(I32_REINTERPRET_F32), op(I64_EXTEND_U);
+        return def(v);
       case ir::FMOD:  // a - b * floor(a / b), as rt_binop
         if (!live) return;
         push(i.a, F64), push(i.b, F64), push(i.a, F64), push(i.b, F64), op(F64_ADD + O_DIV), op(F64_FLOOR), op(F64_ADD + O_MUL), op(F64_ADD + O_SUB);

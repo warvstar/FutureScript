@@ -333,6 +333,13 @@ struct Lower : Alloc {
         E(fcvtds(d, a)), putD(v, d);
         return;
       }
+      case ir::F32BITS: {
+        if (dead) return;
+        u32 value = getD(i.a, 0), result = dstX(v);
+        E(fcvtsd(17, value));
+        E(fmovxd(result, 17) ^ 0x80400000u);  // fmov wResult, s17
+        return putX(v, result);
+      }
       case ir::WIDEV: {
         if (dead) return;
         u32 a = getX(i.a, 9), d = dstX(v);

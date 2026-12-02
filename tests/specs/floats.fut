@@ -81,3 +81,20 @@ test "hot floor divisions preserve the quotient, NaNs and signed zero" {
   expect 1 / floorDivision(-0.0, 2) == -1 / 0
   expect 1 / negatedFloorDivision(0, 2) == -1 / 0
 }
+
+fn singleBits(x: num): num { return f32Bits(x) }
+fn singleBitsPlus(x: num): num { return f32Bits(x) + 4294967295 }
+fn dynamicSingleBits(x): num { return f32Bits(x) }
+
+test "hot float32 bit conversion preserves numeric behavior" {
+  for i in 0..32 {
+    expect singleBits(1 + 2 ** -24) == 0x3f800000
+    expect singleBitsPlus(-0.0) == 6442450943
+    expect dynamicSingleBits(1) == 0x3f800000
+  }
+  expect singleBits(2 ** -149) == 1
+  expect singleBits(-0.0) == 0x80000000
+  expect singleBits(1 / 0) == 0x7f800000
+  expect singleBits(f32FromBits(0x7fc12345)) == 0x7fc12345
+  expect throws { dynamicSingleBits("x") } == "f32Bits() expects numbers, got string"
+}

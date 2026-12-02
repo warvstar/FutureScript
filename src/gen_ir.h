@@ -996,6 +996,10 @@ struct Gen : CState {
   void notOp() { wr(0, add({.op = ir::NOT, .a = rd(0)})); }
   void sqrtNum() { wr(0, add({.op = ir::FSQRT, .ty = ir::NUM, .a = rd(0)})); }
   void floorNum() { wr(0, add({.op = ir::FFLOOR, .ty = ir::NUM, .a = rd(0)})); }
+  void f32BitsNum() {
+    int bits = add({.op = ir::F32BITS, .a = provenNum(rd(0))});
+    wr(0, add({.op = ir::FOFI, .ty = ir::NUM, .a = bits}));
+  }
   void truncateSignedWord() {
     int input = provenNum(rd(0)), word = add({.op = ir::FTOI32, .a = input});
     wr(0, add({.op = ir::I32NUM, .ty = ir::NUM, .a = word, .b = input}));

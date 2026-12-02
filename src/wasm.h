@@ -12,7 +12,7 @@ enum : uint8_t {
   F64_GT = 0x64, F64_LE = 0x65, F64_GE = 0x66, I32_ADD = 0x6a, I32_SUB = 0x6b, I32_AND = 0x71, I32_OR = 0x72, I32_XOR = 0x73, I32_SHL = 0x74, I32_SHR_U = 0x76,
   I64_ADD = 0x7c, I64_SUB = 0x7d, I64_MUL = 0x7e, I64_EXTEND32_S = 0xc4, I64_AND = 0x83, I64_OR = 0x84, I64_XOR = 0x85, I64_SHL = 0x86, I64_SHR_S = 0x87, I64_SHR_U = 0x88, F64_NEG = 0x9a, F64_ADD = 0xa0, I32_WRAP = 0xa7, I64_EXTEND_U = 0xad, I64_REINTERPRET = 0xbd, I32_TRUNC_F64_U = 0xab, F64_CONVERT_I32_U = 0xb8,
   F64_CONVERT_I32_S = 0xb7, I32_TRUNC_F64_S = 0xaa, F64_TRUNC = 0x9d, F64_FLOOR = 0x9c, I64_TRUNC_F64_S = 0xb0, F64_ABS = 0x99, F64_COPYSIGN = 0xa6, I64_EXTEND_S = 0xac,
-  F64_REINTERPRET = 0xbf, VOID = 0x40, I32 = 0x7f, I64 = 0x7e, F64 = 0x7c, F32 = 0x7d, F32_CONST = 0x43, F32_ADD = 0x92, F32_NEG = 0x8c, F32_SQRT = 0x91, F32_FLOOR = 0x8e,
+  I32_REINTERPRET_F32 = 0xbc, F64_REINTERPRET = 0xbf, VOID = 0x40, I32 = 0x7f, I64 = 0x7e, F64 = 0x7c, F32 = 0x7d, F32_CONST = 0x43, F32_ADD = 0x92, F32_NEG = 0x8c, F32_SQRT = 0x91, F32_FLOOR = 0x8e,
 };
 // Every function has the same locals: the frame, 18 i64 "registers", four i32 temporaries; then one i64 or f64
 // per frame slot it uses as a local's home, caching that local.

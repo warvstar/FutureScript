@@ -2642,6 +2642,17 @@ struct Compiler : Gen, Namespaces {
       LV v = typedValue(0);
       return v.kind = u ? 'Q' : 'J', v;
     }
+#if FUT_OPT_TU
+    if (static const int bitsSym = intern("f32Bits");
+        g->kind == 'n' && t.sym == bitsSym && at('(') && !cur.nl && oneArg()) {
+      next();
+      bool number = expr();
+      expect(')');
+      if (number) f32BitsNum();
+      else callNative("f32Bits", true);
+      return NUM;
+    }
+#endif
     if (static const int sqrtSym = intern("sqrt"), floorSym = intern("floor");
         g->kind == 'n' && (t.sym == sqrtSym || t.sym == floorSym) && at('(') && !cur.nl && oneArg()) {
       next();  // Scalars have machine instructions, and vectors use the elementwise builtin.
