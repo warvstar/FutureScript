@@ -126,7 +126,6 @@ print(different)  // expect: 0
 print([floats[2], floats[3], floats[4]])  // expect: [0, 1073741824, 1073741824]
 
 gpu compute(4) fn floatPairs(id: ComputeIn, io: Floats) {
-  if id.x >= 5 { return }
   var a = io.a[id.x]
   var b = io.b[id.x]
   if id.x == 0 { io.b[id.x] = f32FromBits(f32Bits(a + b)) }
@@ -134,18 +133,22 @@ gpu compute(4) fn floatPairs(id: ComputeIn, io: Floats) {
   if id.x == 2 { io.b[id.x] = f32FromBits(f32Bits(a * b)) }
   if id.x == 3 { io.b[id.x] = f32FromBits(f32Bits(a / b)) }
   if id.x == 4 { io.b[id.x] = f32FromBits(f32Bits(a % b)) }
+  if id.x == 5 { io.b[id.x] = f32FromBits(f32Bits(math.min(a, b))) }
+  if id.x == 6 { io.b[id.x] = f32FromBits(f32Bits(math.clamp(a, b, 0.5))) }
+  if id.x == 7 { io.b[id.x] = f32FromBits(f32Bits(math.mix(a, b, 0.5))) }
 }
 fn pairWords() {
-  var bits = u32s([0x7fa12345, 0xffc23456, 0x7fc34567, 0xffa45678, 0x7fc56789,
-                   0xffc65432, 0x7fa76543, 0xffa87654, 0x7fc98765, 0xffaa9876])
-  var views = {a: bits.as(f32s, 0, 5), b: bits.as(f32s, 20, 5)}
+  var bits = u32s([0x7fa12345, 0xffc23456, 0x7fc34567, 0xffa45678, 0x7fc56789, 0x7fa23456, 0, 0xffa45678,
+                   0xffc65432, 0x7fa76543, 0xffa87654, 0x7fc98765, 0xffaa9876, 0x80000000, 0x80000000, 0x7fc87654])
+  var views = {a: bits.as(f32s, 0, 8), b: bits.as(f32s, 32, 8)}
   gpuDispatch(floatPairs, {workgroups: 2, groups: {Floats: views}, lanes: 4})
-  return bits.as(u32s, 20, 5)
+  return bits.as(u32s, 32, 8)
 }
 var pairs = pairWords()
 atomic { reference = pairWords() }
-print([pairs[0] == reference[0], pairs[1] == reference[1], pairs[2] == reference[2],
-       pairs[3] == reference[3], pairs[4] == reference[4]])  // expect: [true, true, true, true, true]
+var mismatches = 0
+for i in 0..pairs.len() { if pairs[i] != reference[i] { mismatches += 1 } }
+print(mismatches)  // expect: 0
 
 type Image = {source: texture2d<u32>}
 type Pixels = {dest: storage<list<u32>>}

@@ -38,7 +38,7 @@ print(json(compiled) == json(reference))  // expect: true
 type Floats = {a: storage<list<f32>>, b: storage<list<f32>>}
 gpu compute(4) fn profiledBits(id: ComputeIn, io: Floats) {
   var old = io.a[id.x]
-  io.b[id.x] = math.abs(old) * 2.0
+  io.b[id.x] = math.mix(math.abs(old), old, 0.25) * 2.0
   if f32Bits(old) != 0 { io.a[id.x] = f32FromBits(f32Bits(io.b[id.x])) }
 }
 fn profileFloats() {

@@ -601,7 +601,7 @@ Step 5, compiled GPU calls and dispatch
   preserving shared reference behavior for lists and maps. They also support images, texture tables, and samplers.
   Dispatches accept const and immediate parameters. Dynamic indices retain their source-located bounds errors.
 - Scalar storage bitcasts preserve raw f32 bits through packed reads, writes, selection and negation, including
-  record fields and serial gathers. Unary math builtins use the evaluator's f32 operations on those same words.
+  record fields and serial gathers. Scalar math builtins use the evaluator's f32 operations on those same words.
   Integer-to-f32 conversions can also feed bitcasts and raw render results after rounding. Observed scalar arithmetic
   uses the same operation as the evaluator on raw operands, including when both carry NaN payloads. Packed copies and
   record constructors in ordered stores keep raw f32 components through selection and swizzles, preserving signaling

@@ -663,8 +663,13 @@ struct CpuLowering {
     if (constantFloat(index)) return observed;
     if (n.op == LOCAL && frames.size() <= 1 && (size_t)n.a < orderedFloatLocals.size())
       return orderedFloatLocals[n.a];
-    if (n.op == BUILTIN)
-      return n.a == B_FROM_BITS || (observed && n.nk == 1 && isMath(n.a) && canReadFloatBits(unit.kid(n, 0), true));
+    if (n.op == BUILTIN) {
+      if (n.a == B_FROM_BITS) return true;
+      if (!observed || !isMath(n.a)) return false;
+      for (int i = 0; i < n.nk; ++i)
+        if (!canReadFloatBits(unit.kid(n, i), true)) return false;
+      return true;
+    }
     if (observed && integerToFloat(n)) return true;
     if (n.op == NEG) return canReadFloatBits(unit.kid(n, 0), observed);
     if (n.op == SELECT) return canReadFloatBits(unit.kid(n, 1), observed) && canReadFloatBits(unit.kid(n, 2), observed);
@@ -691,8 +696,10 @@ struct CpuLowering {
     if (n.op == BUILTIN) {
       int operand = unit.kid(n, 0);
       if (n.a == B_FROM_BITS) return scalarExpression(operand);
-      int value = readFloatBits(operand), zero = integer(0);
-      return helper(H_GPUMATH, {value, zero, zero, integer(MATH_F32_BUILTIN_BITS | n.a)});
+      int a = readFloatBits(operand);
+      int b = n.nk > 1 ? readFloatBits(unit.kid(n, 1)) : integer(0);
+      int c = n.nk > 2 ? readFloatBits(unit.kid(n, 2)) : integer(0);
+      return helper(H_GPUMATH, {a, b, c, integer(MATH_F32_BUILTIN_BITS | n.a)});
     }
     if (n.op == CONV) {
       // An integer conversion cannot produce a NaN. The rounded number can

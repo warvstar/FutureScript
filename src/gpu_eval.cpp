@@ -1082,13 +1082,16 @@ struct Run : TypeLayout {
       default: return math1(op, x);
     }
   }
+  [[gnu::noinline]] static W mathBits(int op, W a, W b, W c) {
+    return B(mathF32(op, F(a), F(b), F(c)));
+  }
   void mathOn(const Node& n, const W* a, const W* b, const W* c, W* out) {
     if (n.ty == I32) { *out = mathI32(n.a, a[0], n.nk > 1 ? b[0] : 0, n.nk > 2 ? c[0] : 0); return; }
     auto arg = [&](const W* w, int i, int which) {
-      return which >= n.nk ? 0.0f : F(words(at(kid(n, which)).ty) == 1 ? w[0] : w[i]);
+      return which >= n.nk ? W(0) : words(at(kid(n, which)).ty) == 1 ? w[0] : w[i];
     };
     for (int i = 0, k = words(n.ty); i < k; ++i)
-      out[i] = B(mathF32(n.a, arg(a, i, 0), arg(b, i, 1), arg(c, i, 2)));
+      out[i] = mathBits(n.a, arg(a, i, 0), arg(b, i, 1), arg(c, i, 2));
   }
 
   // An atomic's method, on the atomic where it is: read, changed and set at once (one invocation runs at a time here)
@@ -4644,7 +4647,7 @@ V rt_gpumath(V a, V b, V c, V op) {
   if (op & gpu::MATH_F32_BITS)
     return gpu::Run::arithBits((int)(op & 255), c != 0, (u32)a, (u32)b);
   if (op & gpu::MATH_F32_BUILTIN_BITS)
-    return gpu::B(gpu::Run::mathF32((int)(op & 255), gpu::F((u32)a), gpu::F((u32)b), gpu::F((u32)c)));
+    return gpu::Run::mathBits((int)(op & 255), (u32)a, (u32)b, (u32)c);
   if (op == gpu::MATH_TABLE) {
     const auto& u = *(const gpu::Unit*)(uintptr_t)a;
     return gpu::cpuTableConstant(u.tables[(size_t)b], (size_t)c);
