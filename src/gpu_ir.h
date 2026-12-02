@@ -99,6 +99,7 @@ inline bool isTextureOp(int b) { return b >= B_TSAMPLE && b <= B_TLEVELS; }
 inline bool implicitLod(int b) { return b == B_TSAMPLE || b == B_TSAMPLE_BIAS; }  // a level from the quad's derivatives
 inline bool isMath(int b) { return b >= B_SQRT && b <= B_FRACT; }
 inline constexpr int MATH_I32 = 256;
+inline constexpr int MATH_CONVERT = 1 << 24;
 
 struct Node {
   uint8_t op = 0;
@@ -183,10 +184,29 @@ bool cpuLeaves(const Unit& u, int t, Leaf&& leaf) {
   return true;
 }
 inline bool cpuExpanded(const Fn& f) {
+  if (f.stage) return true;
   if (f.result != VOID && !cpuScalar(f.result)) return true;
   if (f.types.size() > 8) return true;
   for (int t : f.types) if (!cpuScalar(t)) return true;
   return false;
+}
+
+struct CpuBufferBinding { int group, field; };
+inline bool cpuBufferBindings(const Unit& u, std::vector<CpuBufferBinding>& out) {
+  const Fn& fn = u.fns.back();
+  if (fn.size[1] != 1 || fn.size[2] != 1 || fn.result != VOID) return false;
+  for (int t : fn.types) {
+    if (isStruct(t) && u.structs[t - STRUCT].name == "ComputeIn") continue;
+    if (!isGroup(t) || u.groups[t - GROUP].workgroup()) return false;
+    const auto& bindings = u.groups[t - GROUP].bindings;
+    for (int i = 0; i < (int)bindings.size(); ++i) {
+      const Binding& b = bindings[i];
+      if (!b.used) continue;
+      if (b.space != STORAGE || !isArray(b.ty) || u.arrays[b.ty - ARRAY].elem != F32 || out.size() == MAX_CPU_LEAVES) return false;
+      out.push_back({t - GROUP, i});
+    }
+  }
+  return !out.empty();
 }
 
 // where invocations meet: a barrier, or a subgroup's operation (the CPU runs a workgroup's invocations together there)
@@ -194,7 +214,8 @@ inline bool isSync(const Node& n) { return n.op == BUILTIN && (n.a == B_BARRIER 
 const char* tyName(const Unit& u, int t);
 int byteSize(const Unit& u, int t);  // its size in a buffer, as WGSL lays it out (gpu_eval.cpp)
 uint64_t cpuScalarConstant(const Unit& u, int node);  // the evaluator's literal and abstract-float rules
+uint64_t cpuTableConstant(const Table& table, size_t index);
 }  // namespace gpu
 
 // The unit of a gpu fn (by its qualified symbol) the program has, or null (wgsl.cpp).
-std::shared_ptr<const gpu::Unit> gpuUnitOf(int sym, void** cpuCode = nullptr);
+std::shared_ptr<const gpu::Unit> gpuUnitOf(int sym, void** cpuCode = nullptr, void** dispatchCode = nullptr);

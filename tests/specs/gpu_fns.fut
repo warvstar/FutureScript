@@ -1576,3 +1576,36 @@ test "vector products round in the same order on the CPU and in GPU functions" {
   expect f32Bits(a.dot(b)) == f32Bits(orderedDot(a, b))
   expect a.dot(b) == 0
 }
+
+test "a pure fragment quad keeps its four input and result records in order" {
+  var a = {coord: vec4f(1, 2, 0, 1), front: true}
+  var b = {coord: vec4f(2, 2, 0, 1), front: true}
+  var c = {coord: vec4f(1, 3, 0, 1), front: true}
+  var d = {coord: vec4f(2, 3, 0, 1), front: true}
+  var r = gpuQuad(twoFs, [[a], [b], [c], [d]])
+  expect r[0].color == a.coord && r[1].color == b.coord && r[2].color == c.coord && r[3].color == d.coord
+  expect r[3].glow == vec4f(1) && r[3].depth == 0.5
+}
+
+type CpuBuffers = {input: storage<list<f32>>, output: storage<list<f32>>}
+gpu compute(8) fn cpuScale(id: ComputeIn, io: CpuBuffers) {
+  if id.x < io.output.len() { io.output[id.x] = io.input[id.x] * 1.25 + 0.125 }
+}
+
+test "CPU buffer dispatch agrees with scalar dispatch and handles a padded workgroup" {
+  var src = f32s(24)
+  for i in 0..24 { src[i] = i / 8 }
+  var a = f32s(24)
+  var b = f32s(24)
+  gpuDispatch(cpuScale, {workgroups: 3, groups: {CpuBuffers: {input: src, output: a}}, threads: 1})
+  gpuDispatch(cpuScale, {workgroups: 3, groups: {CpuBuffers: {input: src, output: b}}, threads: 1, lanes: 1})
+  expect a == b && a[23] == 3.71875
+  var tail = f32s(13)
+  gpuDispatch(cpuScale, {workgroups: 2, groups: {CpuBuffers: {input: src, output: tail}}, threads: 1})
+  expect tail == a.slice(0, 13)
+  var shared = f32s([0, 1, 2, 3, 4, 5, 6, 7, 8])
+  var aliasIn = shared.as(f32s, 0, 8)
+  var aliasOut = shared.as(f32s, 4, 8)
+  gpuDispatch(cpuScale, {workgroups: 1, groups: {CpuBuffers: {input: aliasIn, output: aliasOut}}, threads: 1})
+  expect aliasOut[0] == 0.125 && aliasOut[7] == 8.875
+}

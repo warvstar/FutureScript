@@ -2802,13 +2802,15 @@ static void forget();  // what was made of the translations (below)
 void gpuInfoSet(int sym, GpuInfo i) {
   std::lock_guard g(gpuMu);
   if (void* code = gpuInfos[sym].cpuCode) jitRetire((CodeUnit*)code);
+  if (void* code = gpuInfos[sym].dispatchCode) jitRetire((CodeUnit*)code);
   gpuInfos[sym] = std::move(i);
   forget();
 }
-std::shared_ptr<const gpu::Unit> gpuUnitOf(int sym, void** cpuCode) {
+std::shared_ptr<const gpu::Unit> gpuUnitOf(int sym, void** cpuCode, void** dispatchCode) {
   std::lock_guard g(gpuMu);
   auto it = gpuInfos.find(sym);
   if (cpuCode) *cpuCode = it == gpuInfos.end() ? nullptr : it->second.cpuCode;
+  if (dispatchCode) *dispatchCode = it == gpuInfos.end() ? nullptr : it->second.dispatchCode;
   return it == gpuInfos.end() ? nullptr : it->second.unit;
 }
 static void unitState(StateIO& io, std::shared_ptr<const gpu::Unit>& p) {
@@ -2856,8 +2858,9 @@ void gpuState(StateIO& io) {
     io.each(i.consts, [&](std::string& x) { io.str(x); }), io.each(i.lines, [&](std::string& x) { io.str(x); });
     io.each(i.where, [&](auto& w) { io.str(w.first), io.each(w.second, [&](std::string& x) { io.str(x); }); });
     unitState(io, i.unit), unitState(io, i.emitted);
-    io.bits(i.cpuCode);
+    io.bits(i.cpuCode), io.bits(i.dispatchCode);
     if (io.loading && i.cpuCode) i.cpuCode = (void*)codeIn((uintptr_t)i.cpuCode);
+    if (io.loading && i.dispatchCode) i.dispatchCode = (void*)codeIn((uintptr_t)i.dispatchCode);
     io.each(i.notes, [&](GpuInfo::Note& n) {
       io.str(n.file), io.raw(n.at), io.raw(n.line), io.str(n.code), io.str(n.message), io.raw(n.severity);
       io.str(n.siteFile), io.str(n.through), io.raw(n.siteAt), io.raw(n.siteLine);

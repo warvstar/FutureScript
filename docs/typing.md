@@ -535,14 +535,18 @@ Step 4, slice 9 (packed vector arithmetic)
   can load a value's components directly and reuse the packed result of another arithmetic operation.
   Swizzles, most loop phis, half vectors and eight-lane vectors still use their component or boxed forms.
 
-Step 5, compiled GPU calls
+Step 5, compiled GPU calls and dispatch
 - Pure GPU functions can lower from the typed GPU unit into the same optimizing IR as plain functions.
   The builder handles scalar, vector, matrix and struct values, small local arrays, indexing, swizzles,
-  matrix products, vector methods, math built-ins, branches, match, loops and calls it can inline.
-- Entry points and dispatch still use the GPU evaluators. Resource access, table lookups, bitcasts,
-  some wide conversions and functions beyond the compiler's size limit also use the evaluator.
-  `FUT_GPU_TREE=1` forces the evaluator for comparison on native builds. The conformance suite runs
-  both CPU call paths.
+  matrix products, vector methods, math built-ins, small constant tables, wide conversions, branches,
+  match, loops and calls it can inline. Pure shader entry points can run directly or as a four-lane quad.
+- Single-threaded 1D dispatches with disjoint `f32s` storage buffers can compile to a range loop when
+  each storage access uses the invocation's global x index. A leading length guard can shorten the range
+  for a padded workgroup. The same buffer loop vectorizer handles eligible arithmetic.
+- Drawing, threaded dispatch, workgroup barriers, subgroups, texture access, atomic resources, other
+  storage layouts and indexing patterns, derivatives, bitcasts and functions beyond the compiler's size
+  limit still use the existing evaluators. `FUT_GPU_TREE=1` forces the evaluator for comparison on native
+  builds. The conformance suite runs both CPU call paths.
 
 Step 6, buffer views
 - `b.as(u32s, at?, n?)` shares the backing allocation. The byte offset is relative to the current view.

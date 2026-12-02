@@ -21,6 +21,9 @@ struct CpuLowering {
   };
   std::vector<CallFrame> frames;
   std::vector<Loop> loops;
+  struct Buffer { CpuBufferBinding binding; int base, length; };
+  std::vector<Buffer> buffers;
+  int invocation = -1;
 
   bool live() const {
     return ir.blocks[ir.cur].live && !ir.blocks[ir.cur].ended;
@@ -116,7 +119,9 @@ struct CpuLowering {
     if (isWide(from) || isWide(to)) {
       if (isInt(to)) return width32(to, v);
       if (isWide(to) && (isWide(from) || isInt(from))) return v;
-      return unsupported();
+      int mode = MATH_CONVERT | (from << 8) | (to << 16);
+      int out = helper(H_GPUMATH, {v, -1, -1, integer(mode)});
+      return to == F16 ? asHalf(out) : out;
     }
     if (isInt(to) && isInt(from)) return width32(to, v);
     if (to == F16 || to == F32) {
@@ -177,8 +182,20 @@ struct CpuLowering {
     if (!supported) return {0};
     return Value(v.begin() + offset, v.begin() + offset + count);
   }
+  const Buffer* storage(const Node& n) {
+    if (n.op != FIELD || !n.nk) return nullptr;
+    int group = unit.nodes[unit.kid(n, 0)].ty;
+    if (!isGroup(group)) return nullptr;
+    for (const Buffer& b : buffers)
+      if (b.binding.group == group - GROUP && b.binding.field == n.a) return &b;
+    return nullptr;
+  }
+  bool invocationIndex(int subscript) {
+    return ir.R(scalarExpression(subscript)) == ir.R(invocation);
+  }
   int scalarExpression(int index) { return expression(index).front(); }
   int indexOf(int width, int v) {
+    if (invocation >= 0) return unsupported();  // a dispatch may already have written a buffer
     // Bail to the evaluator for an out-of-bounds index, which reports the source location.
     int bad = compare(O_LT, v, integer(width), U64);
     int done = ir.jumpFwd();
@@ -195,6 +212,30 @@ struct CpuLowering {
                     [&] { return part(v, at * stride, stride); }, [&] { return self(self, at + 1); });
     };
     return get(get, 0);
+  }
+  Value tableIndex(int index) {
+    std::vector<int> subscripts;
+    const Node* n = &unit.nodes[index];
+    while (n->op == INDEX) {
+      subscripts.push_back(unit.kid(*n, 1));
+      n = &unit.nodes[unit.kid(*n, 0)];
+    }
+    if (n->op != GVAR) return unsupportedValue();
+    const Table& table = unit.tables[n->a];
+    int count = (int)table.vals.size();
+    if (!count || count > 32 || subscripts.size() != table.dims.size() || (remaining -= count) < 0) return unsupportedValue();
+    int flat = integer(0);
+    for (size_t i = 0; i < subscripts.size(); ++i) {
+      int dim = (int)table.dims[i];
+      int sub = indexOf(dim, scalarExpression(subscripts[subscripts.size() - 1 - i]));
+      flat = bits(O_ADD, bits(O_MUL, flat, integer(dim)), sub);
+    }
+    Value values;
+    for (int i = 0; i < count; ++i) {
+      uint64_t k = cpuTableConstant(table, i);
+      values.push_back(isInt(table.elem) ? integer((int64_t)k) : ir.konst(k));
+    }
+    return indexed(values, flat, count, 1);
   }
   int dot(const Value& a, const Value& b, int start, int step, int offset, int count) {
     int sum = fp(O_MUL, a[start], b[offset]);
@@ -291,6 +332,9 @@ struct CpuLowering {
         Value b = child(1);
         int op = operatorOf(n.a);
         if (!supported || op < 0) return unsupportedValue();
+        if (op == O_LT && invocation >= 0 && ir.R(a.front()) == ir.R(invocation) &&
+            std::any_of(buffers.begin(), buffers.end(), [&](const Buffer& resource) { return resource.length == ir.R(b.front()); }))
+          return {ir.konst(TRUE_)};
         if (op >= O_EQ && op <= O_GE) return {compareValue(op, a.front(), b.front(), type(0))};
         if (isMat(type(0)) || isMat(type(1))) return product(a, b, type(0), type(1));
         if (isVec(n.ty) && !isHalf(n.ty) && op <= O_DIV && ir::packedFloats()) {
@@ -318,6 +362,11 @@ struct CpuLowering {
       }
       case INDEX: {
         int t = type(0);
+        if (t == TABLE) return tableIndex(index);
+        if (const Buffer* resource = storage(unit.nodes[unit.kid(n, 0)])) {
+          if (!invocationIndex(unit.kid(n, 1))) return unsupportedValue();
+          return {ir.add({.op = ir::ELEM, .ty = ir::NUM, .sub = 'f', .flags = 1, .a = resource->base, .b = invocation})};
+        }
         if (!count || (!isVec(t) && !isMat(t) && !isArray(t))) return unsupportedValue();
         Value v = child(0);
         int index = one(1);
@@ -372,6 +421,8 @@ struct CpuLowering {
           }
           return out;
         }
+        if (n.a == B_LENGTH)
+          if (const Buffer* resource = storage(unit.nodes[unit.kid(n, 0)])) return {resource->length};
         if (isMath(n.a) || n.a == B_COUNT_ONES || n.a == B_LEADING_ZEROS) return math(n, count);
         return unsupportedValue();
       default: return unsupportedValue();
@@ -387,6 +438,12 @@ struct CpuLowering {
     }
     int base = unit.kid(n, 0);
     int type = unit.nodes[base].ty;
+    if (n.op == INDEX)
+      if (const Buffer* resource = storage(unit.nodes[base])) {
+        if (!invocationIndex(unit.kid(n, 1))) { unsupported(); return; }
+        ir.add({.op = ir::SETELEM, .sub = 'f', .flags = 1, .a = resource->base, .b = invocation, .args = {value.front()}});
+        return;
+      }
     if ((n.op == FIELD && !isStruct(type)) ||
         (n.op == INDEX && !isVec(type) && !isMat(type) && !isArray(type))) { unsupported(); return; }
     if (n.op != FIELD && n.op != INDEX && n.op != SWIZZLE) { unsupported(); return; }
@@ -460,7 +517,15 @@ struct CpuLowering {
       case IF: {
         std::vector<int> done;
         for (int i = 0; i + 1 < n.nk; i += 2) {
-          int otherwise = test(scalarExpression(child(i)));
+          int condition = scalarExpression(child(i));
+          const ir::Ins& known = ir.ins[ir.R(condition)];
+          if (known.op == ir::CONST) {
+            if (!truthy((V)known.k)) continue;
+            statement(child(i + 1));
+            ir.label(done);
+            return;
+          }
+          int otherwise = test(condition);
           statement(child(i + 1));
           if (live()) done.push_back(ir.jumpFwd());
           ir.label(std::array<int, 1>{otherwise});
@@ -489,7 +554,7 @@ struct CpuLowering {
             int one = isInt(n.ty) ? integer(1) : number(1);
             ir.write(indexSlot, arithmetic(O_ADD, ir.read(indexSlot), one, n.ty, false));
           }
-          ir.add({.op = ir::POLL});
+          if (invocation < 0) ir.add({.op = ir::POLL});
           ir.jumpTo(head);
         }
         ir.seal(head);
@@ -525,19 +590,31 @@ struct CpuLowering {
   bool build() {
     if (unit.fns.empty()) return false;
     const Fn& root = unit.fns.back();
-    if (root.stage) return false;
     int resultLeaves = 0;
     if (!cpuLeaves(unit, root.result, [&](int) { return ++resultLeaves <= MAX_CPU_LEAVES; })) return false;
+    int leaves = 0;
+    for (int t : root.types)
+      if (!cpuLeaves(unit, t, [&](int) { return ++leaves <= MAX_CPU_LEAVES; })) return false;
     ir.line = root.line;
     bool expanded = cpuExpanded(root);
     int input = expanded ? ir.param(0) : -1, output = expanded ? ir.param(1) : -1;
+    int laneSlot = root.stage ? allocate(1) : -1, stop = -1, head = -1, lane = -1;
+    if (root.stage) {
+      int lanes = ir.param(2);
+      ir.write(laneSlot, integer(0));
+      head = ir.label(std::array<int, 0>{}, false);
+      lane = ir.read(laneSlot);
+      stop = compare(O_LT, lane, lanes, U32);
+    }
+    auto offset = [&](int stride) { return root.stage ? bits(O_MUL, lane, integer(stride)) : -1; };
+    auto index = [&](int base, int at) { return base < 0 ? integer(at) : bits(O_ADD, base, integer(at)); };
+    int inputAt = offset(leaves), outputAt = offset(resultLeaves);
     int at = 0;
     std::vector<Value> args;
     for (int t : root.types) {
       Value arg;
-      if (!cpuLeaves(unit, t, [&](int leaf) {
-        if (at >= MAX_CPU_LEAVES) return false;
-        int v = expanded ? ir.add({.op = ir::ELEM, .flags = 1, .a = input, .b = integer(at)}) : ir.param(at);
+      cpuLeaves(unit, t, [&](int leaf) {
+        int v = expanded ? ir.add({.op = ir::ELEM, .flags = 1, .a = input, .b = index(inputAt, at)}) : ir.param(at);
         ++at;
         if (isScalar(leaf) && !isInt(leaf)) {
           v = ir.add({.op = ir::NUMOF, .flags = 1, .a = v});
@@ -545,22 +622,90 @@ struct CpuLowering {
         }
         arg.push_back(v);
         return true;
-      })) return false;
+      });
       args.push_back(std::move(arg));
     }
-    ir.npar = expanded ? 2 : at;
+    ir.npar = root.stage ? 3 : expanded ? 2 : at;
     Value result = call((int)unit.fns.size() - 1, args);
     if (!supported) return false;
     int ret = ir.konst(NIL);
     if (expanded) {
       for (int i = 0; i < (int)result.size(); ++i)
-        ir.add({.op = ir::SETELEM, .flags = 1, .a = output, .b = integer(i), .args = {result[i]}});
+        ir.add({.op = ir::SETELEM, .flags = 1, .a = output, .b = index(outputAt, i), .args = {result[i]}});
     } else if (!result.empty()) {
       ret = result.front();
       if (isInt(root.result)) ret = unary(ir::FOFI, ret);
       if (isWide(root.result)) ret = helper(H_WIDE, {ret, integer(root.result == I64)});
     }
+    if (root.stage) {
+      ir.write(laneSlot, bits(O_ADD, lane, integer(1)));
+      ir.jumpTo(head);
+      ir.seal(head);
+      ir.label(std::array<int, 1>{stop});
+    }
     ir.add({.op = ir::RET, .a = ret});
+    return true;
+  }
+
+  bool buildDispatch() {
+    const Fn& root = unit.fns.back();
+    std::vector<CpuBufferBinding> bindings;
+    if (root.stage != GPU_COMPUTE || !cpuBufferBindings(unit, bindings)) return false;
+    ir.line = root.line;
+    int resources = ir.param(0), count = ir.param(1);
+    for (size_t i = 0; i < bindings.size(); ++i) {
+      int obj = ir.add({.op = ir::ELEM, .flags = 1, .a = resources, .b = integer((int64_t)i)});
+      int length = ir.add({.op = ir::BUFLEN, .sub = 4, .a = obj});
+      buffers.push_back({bindings[i], ir.add({.op = ir::BUFBASE, .a = obj}), length});
+    }
+    // A leading bounds guard can exclude a padded workgroup tail.
+    const Node& body = unit.nodes[root.body];
+    if (body.nk == 1) {
+      const Node& stmt = unit.nodes[unit.kid(body, 0)];
+      if (stmt.op == IF && stmt.nk == 2) {
+        const Node& cond = unit.nodes[unit.kid(stmt, 0)];
+        if (cond.op == BIN && cond.a == '<') {
+          const Node& field = unit.nodes[unit.kid(cond, 0)];
+          const Node& len = unit.nodes[unit.kid(cond, 1)];
+          if (field.op == FIELD && field.s == "x" && len.op == BUILTIN && len.a == B_LENGTH) {
+            const Node& id = unit.nodes[unit.kid(field, 0)];
+            const Buffer* guarded = storage(unit.nodes[unit.kid(len, 0)]);
+            if (guarded && id.op == LOCAL && id.a < (int)root.types.size() &&
+                isStruct(id.ty) && unit.structs[id.ty - STRUCT].name == "ComputeIn") {
+              int length = guarded->length;
+              count = choose(compare(O_LE, count, length, U32), [&] { return count; }, [&] { return length; });
+            }
+          }
+        }
+      }
+    }
+    std::vector<int> reject;
+    for (const Buffer& b : buffers) reject.push_back(compare(O_LE, count, b.length, U32));
+    int counter = allocate(1), zero = integer(0);
+    ir.write(counter, zero);
+    reject.push_back(ir.branch({.sub = ir::C_ENTRY}));
+    int head = ir.label(std::array<int, 0>{}, false);
+    invocation = ir.read(counter);
+    int done = compare(O_LT, invocation, count, U32);
+    bool needsLocal = std::any_of(unit.nodes.begin(), unit.nodes.end(), [](const Node& n) { return n.op == FIELD && n.s == "local"; });
+    std::vector<Value> args;
+    for (int type : root.types) {
+      if (isGroup(type)) args.push_back({zero});
+      else {
+        int local = needsLocal ? helper(H_WDIV, {invocation, integer(root.size[0]), integer(2)}) : zero;
+        args.push_back({invocation, zero, zero, local});
+      }
+    }
+    call((int)unit.fns.size() - 1, args);
+    if (!supported) return false;
+    ir.write(counter, ir.add({.op = ir::IADD, .a = invocation, .b = integer(1)}));
+    ir.jumpTo(head);
+    ir.seal(head);
+    ir.label(std::array<int, 1>{done});
+    ir.add({.op = ir::RET, .a = ir.konst(NIL)});
+    ir.label(reject);
+    ir.add({.op = ir::RET, .a = ir.konst(ABSENT)});
+    ir.npar = 2;
     return true;
   }
 };

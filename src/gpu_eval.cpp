@@ -2062,6 +2062,37 @@ static std::vector<V>& callGroups(int i = 0) {
   if (!gs) gs = new std::vector<V>[4];
   return gs[i];
 }
+static V* cpuArguments(const Unit& u, V* args, V* out) {
+  scratchReset();
+  Run r{u};
+  const Fn& fn = u.fns.back();
+  Tmp in(std::max(1, fn.argWords));
+  argsOf(r, args, in.data(), callGroups());
+  size_t at = 0;
+  for (int type : fn.types) cpuLeaves(u, type, [&](int t) {
+    const W* v = in.data() + at;
+    double value = t == F32 || t == F16 ? F(*v) : 0;
+    *out++ = t == BOOL ? boxb(*v) : t == I32 ? (V)(int64_t)(int32_t)*v : t == U32 ? (V)*v
+             : isWide(t) ? U64of(v) : std::isnan(value) ? 0x7ff8000000000000ull : box(value);
+    at += isWide(t) ? 2 : 1;
+    return true;
+  });
+  return out;
+}
+static V cpuResult(const Unit& u, const V*& values) {
+  int type = u.fns.back().result;
+  if (type == VOID) return NIL;
+  W out[2 * MAX_CPU_LEAVES];
+  size_t at = 0;
+  cpuLeaves(u, type, [&](int t) {
+    V v = *values++;
+    if (isWide(t)) put64(out + at, v), at += 2;
+    else out[at++] = t == BOOL ? W(v == TRUE_) : isInt(t) ? W(v) : B((float)num(v));
+    return true;
+  });
+  Run r{u};
+  return valueOf(u, r, type, out);
+}
 // gpu@call(sym, [args]), and gpu@callN(sym, a, b, ...) for a gpu fn of N parameters (no list to make: a call mallocs
 // nothing of its own)
 V gpuCall(V sym, V* args) {
@@ -2072,36 +2103,13 @@ V gpuCall(V sym, V* args) {
   const Fn& fn = u.fns.back();
   if (cpuCode) {
     V values[MAX_CPU_LEAVES]{}, result[MAX_CPU_LEAVES];
-    {
-      scratchReset();
-      Run r{u};
-      Tmp in(std::max(1, fn.argWords));
-      argsOf(r, args, in.data(), callGroups());
-      size_t at = 0, n = 0;
-      for (int type : fn.types) cpuLeaves(u, type, [&](int t) {
-        const W* v = in.data() + at;
-        double value = t == F32 || t == F16 ? F(*v) : 0;
-        values[n++] = t == BOOL ? boxb(*v) : t == I32 ? (V)(int64_t)(int32_t)*v : t == U32 ? (V)*v
-                     : isWide(t) ? U64of(v) : std::isnan(value) ? 0x7ff8000000000000ull : box(value);
-        at += isWide(t) ? 2 : 1;
-        return true;
-      });
-    }
+    cpuArguments(u, args, values);
     bool expanded = cpuExpanded(fn);
-    V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result};
+    V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result, 1};
     V value = vmEnter(cpuCode, expanded ? frame : values);
     if (value != ABSENT) {
-      if (!expanded || fn.result == VOID) return value;
-      W out[2 * MAX_CPU_LEAVES];
-      size_t at = 0, n = 0;
-      cpuLeaves(u, fn.result, [&](int t) {
-        V v = result[n++];
-        if (isWide(t)) put64(out + at, v), at += 2;
-        else out[at++] = t == BOOL ? W(v == TRUE_) : isInt(t) ? W(v) : B((float)num(v));
-        return true;
-      });
-      Run r{u};
-      return valueOf(u, r, fn.result, out);
+      const V* out = result;
+      return expanded ? cpuResult(u, out) : value;
     }
   }
   scratchReset();
@@ -2199,7 +2207,8 @@ bool derivatives(const Unit& u) {  // whether any of its fns takes a derivative 
 // Its results, each nil where that pixel discarded.
 V n_gpuQuad(V f, V lanes) {
   if (!is(f, K::Fn)) ERR("@argument gpuQuad(f, lanes): f is a gpu fn, got %s", typeName(f));
-  std::shared_ptr<const Unit> p = gpuUnitOf(as<::Fn>(f)->name);
+  void* cpuCode;
+  std::shared_ptr<const Unit> p = gpuUnitOf(as<::Fn>(f)->name, &cpuCode);
   if (!p) ERR("@argument gpuQuad(): %s is not a gpu fn", symName(as<::Fn>(f)->name).c_str());
   const Unit& u = *p;
   const Fn& fn = u.fns.back();
@@ -2208,6 +2217,19 @@ V n_gpuQuad(V f, V lanes) {
   for (V a : as<List>(lanes)->v())
     if (!is(a, K::List) || as<List>(a)->size() != fn.types.size())
       ERR("@argument gpuQuad(): each lane is a list of %s's %ld arguments, got %s", fn.name.c_str(), (long)fn.types.size(), toStr(a, true).c_str());
+  if (cpuCode && fn.stage) {
+    V values[4 * MAX_CPU_LEAVES], result[4 * MAX_CPU_LEAVES];
+    V* in = values;
+    for (V a : as<List>(lanes)->v()) in = cpuArguments(u, as<List>(a)->v().data(), in);
+    V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result, 4};
+    if (vmEnter(cpuCode, frame) != ABSENT) {
+      List* results = make<List>();
+      volatile V keep = box(results);
+      const V* out = result;
+      for (int i = 0; i < 4; ++i) results->v().push_back(cpuResult(u, out));
+      return keep;
+    }
+  }
   scratchReset();
   std::array<Lane, 4> ls;
   int iw = std::max(1, fn.argWords), ow = std::max(1, Run{u}.words(fn.result));
@@ -2822,9 +2844,37 @@ struct DispatchKeep {
   std::vector<int> typeAt;
   std::vector<DispatchOwn> owns;
 };
+static bool compiledDispatch(const Unit& u, void* code, uint64_t count,
+                             const std::vector<V>& groups, const std::vector<std::pair<int, int>>& given) {
+  if (vm->txn || count > UINT32_MAX) return false;
+  std::vector<CpuBufferBinding> bindings;
+  if (!cpuBufferBindings(u, bindings)) return false;
+  V values[MAX_CPU_LEAVES];
+  struct Extent { uint64_t start, end; bool writes; };
+  std::vector<Extent> extents;
+  for (size_t i = 0; i < bindings.size(); ++i) {
+    const auto& b = bindings[i];
+    auto group = std::find_if(given.begin(), given.end(), [&](const auto& g) { return g.second == b.group; });
+    if (group == given.end()) return false;
+    const Binding& binding = u.groups[b.group].bindings[b.field];
+    V value = opt(groups[group->first], binding.name.c_str());
+    if (!is(value, K::Buf)) return false;
+    const Buf* buf = as<Buf>(value);
+    if (buf->gone || buf->et != 'f' || buf->n > UINT32_MAX ||
+        (binding.written && (buf->frozenView || (buf->typed & FROZEN)))) return false;
+    uint64_t start = (uintptr_t)buf->p, end = start + 4 * std::min<uint64_t>(buf->n, count);
+    for (const Extent& e : extents)
+      if ((binding.written || e.writes) && start < e.end && e.start < end) return false;
+    extents.push_back({start, end, binding.written});
+    values[i] = value;
+  }
+  V frame[8] = {(V)(uintptr_t)values, count};
+  return vmEnter(code, frame) != ABSENT;
+}
 V n_gpuDispatch(V f, V o) {
   if (!is(f, K::Fn)) ERR("@argument gpuDispatch(f, o): f is a gpu compute fn, got %s", typeName(f));
-  std::shared_ptr<const Unit> p = gpuUnitOf(as<::Fn>(f)->name);
+  void* dispatchCode;
+  std::shared_ptr<const Unit> p = gpuUnitOf(as<::Fn>(f)->name, nullptr, &dispatchCode);
   if (!p || p->fns.back().stage != GPU_COMPUTE) ERR("@argument gpuDispatch(): f is a gpu compute fn, got %s", symName(as<::Fn>(f)->name).c_str());
   scratchReset();
   if (!is(o, K::Map)) ERR("@argument gpuDispatch(f, o): o is a map ({workgroups, groups, ...}), got %s", typeName(o));
@@ -2938,6 +2988,8 @@ V n_gpuDispatch(V f, V o) {
   threads = 1;
 #endif
   threads = (uint32_t)std::min<uint64_t>(threads, std::max<uint64_t>(workgroups, 1));
+  if (dispatchCode && count[1] == 1 && count[2] == 1 && threads == 1 && gang > 1 &&
+      compiledDispatch(u, dispatchCode, workgroups * size, gs0, given)) return NIL;
 
   // a thread's groups: the call's, and workgroup memory of its own (zeroed for each workgroup it runs)
   using Own = DispatchOwn;
@@ -3197,8 +3249,10 @@ V n_same2(V x, V) { return x; }
 V n_elect() { return TRUE_; }
 V n_filled(V x, float v) {  // x's shape (a number, or a vector), each number v
   if (!is(x, K::Vec)) return box((double)v);
-  float c[4] = {v, v, v, v};
-  return newVec(c, as<::Vec>(x)->n(), as<::Vec>(x)->half());
+  int n = as<::Vec>(x)->n();
+  float c[F32_LANES];
+  std::fill_n(c, n, v);
+  return newVec(c, n, as<::Vec>(x)->half());
 }
 V n_none(V x) { return n_filled(x, 0); }  // an exclusive add's, of none before it
 V n_ones(V x) { return n_filled(x, 1); }  // an exclusive product's
@@ -3212,6 +3266,12 @@ uint64_t cpuScalarConstant(const Unit& u, int index) {
   if (n.ty == I32) return (uint64_t)(int64_t)(int32_t)(int64_t)d;
   float f = n.op == LIT || n.op == GVAR ? lit(d) : (float)d;
   return box((double)(n.ty == F16 ? F(roundHalf(B(f))) : f));
+}
+uint64_t cpuTableConstant(const Table& t, size_t index) {
+  double d = t.vals[index];
+  if (t.elem == U32) return (uint32_t)(int64_t)d;
+  if (t.elem == I32) return (uint64_t)(int64_t)(int32_t)(int64_t)d;
+  return box((double)lit(d));
 }
 int byteSize(const Unit& u, int t) { return Run{u}.sizeB(t); }
 void frames(Unit& u) {
@@ -3227,6 +3287,14 @@ void frames(Unit& u) {
 }  // namespace gpu
 
 V rt_gpumath(V a, V b, V c, V op) {
+  if (op & gpu::MATH_CONVERT) {
+    int from = (int)(op >> 8 & 255), to = (int)(op >> 16 & 255);
+    gpu::W input[2], output[2];
+    if (gpu::isWide(from)) gpu::put64(input, a);
+    else input[0] = gpu::B((float)num(a));
+    gpu::conv64(to, from, input, output);
+    return gpu::isWide(to) ? gpu::U64of(output) : box((double)gpu::F(output[0]));
+  }
   if (op & gpu::MATH_I32) return (V)(int64_t)(int32_t)gpu::Run::mathI32(op & 255, (u32)a, (u32)b, (u32)c);
   if (op == gpu::B_COUNT_ONES) return std::popcount((u32)a);
   if (op == gpu::B_LEADING_ZEROS) return std::countl_zero((u32)a);

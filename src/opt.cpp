@@ -18,22 +18,28 @@ namespace opt {
 }
 
 void compileGpuCpu(GpuInfo& info) {
-  if (!info.unit || optSwitch("FUT_GPU_TREE")) return;
-  gpu::CpuLowering builder{*info.unit};
-  if (!builder.build()) return;
-  Code code =
+  if (!info.unit || optSwitch("FUT_GPU_TREE") || !jitRoom()) return;
+  auto install = [&](ir::Func& f, const std::string& name) {
+    Code code =
 #if __wasm__
-    lowerWasm(builder.ir);
+      lowerWasm(f);
 #elif __x86_64__
-    lowerX64(builder.ir);
+      lowerX64(f);
 #else
-    lowerA64(builder.ir);
+      lowerA64(f);
 #endif
-  if (!jitRoom()) return;
-  code.name = info.name;
-  code.file = info.unit->fns.back().file;
-  info.cpuCode = jitInstall(code);
-  if (verbose) fprintf(stderr, "[fut] gpu CPU: compiled %s\n", info.name.c_str());
+    code.name = name;
+    code.file = info.unit->fns.back().file;
+    CodeUnit* body = jitInstall(code);
+    if (verbose) fprintf(stderr, "[fut] gpu CPU: compiled %s\n", name.c_str());
+    return body;
+  };
+  gpu::CpuLowering builder{*info.unit};
+  if (builder.build()) info.cpuCode = install(builder.ir, info.name);
+  else if (info.unit->fns.back().stage == GPU_COMPUTE) {
+    gpu::CpuLowering dispatch{*info.unit};
+    if (dispatch.buildDispatch()) info.dispatchCode = install(dispatch.ir, info.name + " (dispatch)");
+  }
 }
 
 // t optimized, as tier 2 would compile it (the same entry guard and loop assumptions). False: it stays for tier 2.
