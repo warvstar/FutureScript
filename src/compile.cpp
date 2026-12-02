@@ -165,6 +165,7 @@ struct Compiler : Gen, Namespaces {
   decltype(tiers) newTiers;
   std::vector<CodeUnit*> newStubs;
   bool published = false;
+  bool needsSteps = false;  // the source refers to step counting, with no instrumented code yet
   std::string* testMissing = nullptr;
   std::unordered_map<const char*, const char*> invalidDecls;  // declaration start -> failed prescan token
   std::unordered_set<std::string> unavailableModules;
@@ -2583,6 +2584,10 @@ struct Compiler : Gen, Namespaces {
       return {};
     }
     if (!g) return undefined(t), imm(0, NIL), LV{LV_BAD};
+    if (!editorCheck && !stepsOn && g->kind == 'n') {
+      static const int budget = intern("budget"), count = intern("stepCount");
+      needsSteps |= t.sym == budget || t.sym == count;
+    }
     if (traceOn && !tiering && !editorCheck) traceRef(!refKey.empty() ? refKey : !owner.empty() ? owner : testRefs, t.sym);
     if (pubContract && g->kind != 'n' && !(t.sym < (int)pubSym.size() && pubSym[t.sym]))  // the .api shows the clause, not the name
       failAt(t.p, t.line, "@private %s can only use what its readers can see, and '%s' is private: make it pub, or write the condition without it",
@@ -3629,6 +3634,7 @@ struct Compiler : Gen, Namespaces {
     bool throws = s.throws = atKw(S_throws) && peekIs('{'), prints = atKw(S_prints) && peekIs('{'), lnum = false;
     static const int stepsSym = intern("steps");
     bool steps = cur.t == T_ID && cur.sym == stepsSym && peekIs('{');
+    if (steps && !editorCheck && !stepsOn) needsSteps = true;
     bool allocs = (atKw(S_allocs) && peekIs('{')) || steps;
     int lh = NOH;
     if (allocs) {  // how many objects the block allocated (gcAllocations), or steps it took (fuel.cpp)
@@ -4787,11 +4793,6 @@ struct Compiler : Gen, Namespaces {
       if (attempt([&] {
         bool afterKw = p.t == T_ID && t.t == T_ID && t.sym >= NKW;
         topTry |= tryWord(t) && open.empty();  // a try in top-level code
-        if (!editorCheck && t.t == T_ID && !stepsOn) {  // names budget or stepCount: instrument the code (fuel.cpp)
-          static const int b = intern("budget"), c = intern("stepCount");
-          static const int st = intern("steps");
-          stepsOn = t.sym == b || t.sym == c || (t.sym == st && p.t == T_ID && p.sym == S_expect);  // (and expect steps { })
-        }
         if (t.t == T_ID && t.sym == S_pub && !depth) {
           Lexer s = L;
           Tok n = lex(s);
@@ -5337,6 +5338,7 @@ struct Compiler : Gen, Namespaces {
     if (inferEffectsWanted && reports.empty()) inferEffects();
     for (auto& [sym, v] : varTypes) attempt([&] { globalType(sym); });
     if (editorCheck || !reports.empty()) return {};
+    if (needsSteps) return {};  // retry with instrumentation before publishing any code
     // The interpreter gives each live body one of a fixed number of trampolines: a compile that needs more than are
     // free fails here, before it changes anything (the bodies it replaces keep theirs: they may still be running)
     size_t need = pend.size() + 1;  // its bodies, the top level, and a stale thunk for each fn whose arity changed
@@ -6571,27 +6573,35 @@ Compiled compile(const std::string& path, bool reload, bool echo, const std::str
 #endif
   ImageScope image;     // what it makes, compiled code points at, in every isolate
   JitBatch writable;
-  auto c = std::make_unique<Compiler>();
-  c->reload = reload, c->echo = echo, c->testing = tests || (watchTests && !echo), c->watching = !tests && watchTests && !echo;
-  c->collectErrors = !echo, c->stageGlobals = true;
-  CompileJob j{*c, path, text};
-  std::string err;
-  bool atEnd = false;
-  bool ok = compileInput(j, err, atEnd);
-  if (ok && c->reports.empty()) return std::move(j.out);
-  if (c->collectErrors && !c->reports.empty() && c->failureText.empty()) {
-    std::string diags = c->diagnosticText();
-    if (!err.empty()) diags += "\n" + err;
-    err = std::move(diags);
-  }
-  c.reset();
+  const bool alreadyCounting = stepsOn;
+  for (;;) {
+    auto c = std::make_unique<Compiler>();
+    c->reload = reload, c->echo = echo, c->testing = tests || (watchTests && !echo), c->watching = !tests && watchTests && !echo;
+    c->collectErrors = !echo, c->stageGlobals = true;
+    CompileJob j{*c, path, text};
+    std::string err;
+    bool atEnd = false;
+    bool ok = compileInput(j, err, atEnd);
+    if (ok && c->reports.empty()) {
+      if (!c->needsSteps) return std::move(j.out);
+      stepsOn = true;
+      continue;
+    }
+    if (!c->published) stepsOn = alreadyCounting;
+    if (c->collectErrors && !c->reports.empty() && c->failureText.empty()) {
+      std::string diags = c->diagnosticText();
+      if (!err.empty()) diags += "\n" + err;
+      err = std::move(diags);
+    }
+    c.reset();
 #if __wasm__
-  static TLS std::string failure;
-  failure = std::move(err);
-  compileFail(failure, atEnd);
+    static TLS std::string failure;
+    failure = std::move(err);
+    compileFail(failure, atEnd);
 #else
-  compileFail(err, atEnd);
+    compileFail(err, atEnd);
 #endif
+  }
 }
 static CompileDiagnostic inputDiagnostic(std::string_view text) {
   CompileDiagnostic d;

@@ -908,7 +908,7 @@ bool replayStart(const char* path, bool record);  // replay.cpp: fut --record / 
 void replayBegin(const std::string& log, bool record);  // the same with the log's text (wasm hosts)
 std::string replayLog();
 void fuelInit();   // fuel.cpp: steps, budget(n, f)
-extern bool stepsOn;  // compile step counting into code: once a program names budget or stepCount (or the host asks)
+extern bool stepsOn;  // compile step counting into code when a program uses it, or the host asks
 u32 budgetDepth();
 // profile.cpp: fut --profile (natively; fut_init's flag 128 in wasm). With profOn, code counts its calls, loop
 // iterations and allocations per function, and nothing tiers up.
