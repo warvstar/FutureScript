@@ -62,3 +62,22 @@ test "comparisons read the FP registers too" {
   while x * x + y * y < 100 { x = x * 1.5 y = -y * 1.5 n += 1 }
   expect n == 4 && y > 0
 }
+
+fn floorDivision(x: num, y: num): num { return floor(x / y) }
+fn negatedFloorDivision(x: num, y: num): num { return -floor(x / y) }
+fn floorAndQuotient(x: num, y: num): num {
+  var quotient: num = x / y
+  return floor(quotient) + quotient
+}
+
+test "hot floor divisions preserve the quotient, NaNs and signed zero" {
+  for i in 0..24 {
+    expect floorDivision(i, 4) == floor(i / 4)
+    expect negatedFloorDivision(-i, 4) == -floor(-i / 4)
+    expect floorAndQuotient(i, 4) == floor(i / 4) + i / 4
+  }
+  expect floorDivision(0, 0) != floorDivision(0, 0)
+  expect floorDivision(1, 0) == 1 / 0
+  expect 1 / floorDivision(-0.0, 2) == -1 / 0
+  expect 1 / negatedFloorDivision(0, 2) == -1 / 0
+}

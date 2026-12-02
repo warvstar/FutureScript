@@ -52,7 +52,12 @@ using I = uint32_t;
 bool memoryOp(uint8_t op) { return op >= 0x28 && op <= 0x3e; }
 constexpr uint8_t WORD_BINOP = 0x1d;  // internal opcode, installed during preparation
 constexpr uint8_t WORD_TRUNC_SAT = 0x1c;
-constexpr uint8_t NUMBER_OP = 0x16;
+// Internal opcodes. These bytes do not occur as instructions in emitted Wasm.
+enum : uint8_t {
+  NUMBER_ADD = 0xc5, NUMBER_SUB, NUMBER_MUL, NUMBER_DIV,
+  NUMBER_EQ, NUMBER_NE, NUMBER_LT, NUMBER_GT, NUMBER_LE, NUMBER_GE,
+  NUMBER_FLOOR, NUMBER_NEG, NUMBER_DIV_FLOOR, NUMBER_NEG_DIV_FLOOR
+};
 enum WordOperand : uint8_t {
   WordLiteral, WordUnsignedLocal, WordSignedLocal, WordShiftLocal,
   WordOperandMask = 3, WordSignedLeft = 4, WordSignedResult = 8
@@ -64,7 +69,7 @@ constexpr u32 operandStack = UINT32_MAX;
 struct NumberOp {
   L right;
   u32 left, destination;
-  uint8_t op;
+  u32 quotient = operandStack;
   bool literal;
 };
 struct IFn {
@@ -74,7 +79,7 @@ struct IFn {
   size_t ncontrols = 0, noperands = 0;
   std::vector<u32> side;                // by pc: block exit, original call offset, or compact word's right operand
   std::vector<u32> elseAt;              // by pc of if: the pc after its else (0: none)
-  std::vector<NumberOp> numberOps;      // predecoded operands of NUMBER_OP
+  std::vector<NumberOp> numberOps;      // predecoded operands of the compact numeric instructions
   std::vector<u32> branchTables;       // each table's count followed by its label depths and default
   u32 slot = 0;                         // its table slot (line tables, fut_where)
   bool ready = false;
@@ -179,8 +184,10 @@ bool compactWord(IFn& f, uint8_t left, u32& pc, u32& out) {
   return true;
 }
 
-bool binaryNumber(uint8_t op) {
-  return (op >= F64_ADD && op <= F64_ADD + 3) || (op >= F64_EQ && op <= F64_GE);
+uint8_t binaryNumber(uint8_t op) {
+  if (op >= F64_ADD && op <= F64_ADD + 3) return NUMBER_ADD + (op - F64_ADD);
+  if (op >= F64_EQ && op <= F64_GE) return NUMBER_EQ + (op - F64_EQ);
+  return 0;
 }
 
 // Read operands directly from locals and write the result directly to its
@@ -188,16 +195,18 @@ bool binaryNumber(uint8_t op) {
 bool compactNumber(IFn& f, uint8_t op, u32 first, u32& pc, u32& out, int& delta) {
   uint8_t* c = f.code.data();
   u32 next = pc;
-  auto skipReinterpret = [&] {
-    while (next < f.code.size() && (c[next] == I64_REINTERPRET || c[next] == F64_REINTERPRET)) ++next;
+  auto skipReinterpret = [&](u32& p) {
+    while (p < f.code.size() && (c[p] == I64_REINTERPRET || c[p] == F64_REINTERPRET)) ++p;
   };
-  skipReinterpret();
+  skipReinterpret(next);
   if (next >= f.code.size()) return false;
-  NumberOp ins{0, operandStack, operandStack, 0, false};
+  NumberOp ins{0, operandStack, operandStack, operandStack, false};
   uint8_t math = c[next++];
-  if (math == F64_FLOOR && op == LOCAL_GET) {
+  uint8_t compact = binaryNumber(math);
+  if ((math == F64_FLOOR || math == F64_NEG) && op == LOCAL_GET) {
     ins.left = uleb(c, first);
-  } else if (binaryNumber(math)) {
+    compact = math == F64_FLOOR ? NUMBER_FLOOR : NUMBER_NEG;
+  } else if (compact) {
     if (op == LOCAL_GET) ins.right = uleb(c, first);
     else ins.literal = true, memcpy(&ins.right, c + first, sizeof(L));
   } else {
@@ -205,11 +214,32 @@ bool compactNumber(IFn& f, uint8_t op, u32 first, u32& pc, u32& out, int& delta)
     ins.left = uleb(c, first);
     if (math == LOCAL_GET) ins.right = uleb(c, next);
     else ins.literal = true, memcpy(&ins.right, c + next, sizeof(L)), next += sizeof(L);
-    skipReinterpret();
-    if (next >= f.code.size() || !binaryNumber(math = c[next++])) return false;
+    skipReinterpret(next);
+    if (next >= f.code.size() || !(compact = binaryNumber(c[next++]))) return false;
   }
-  ins.op = math;
-  skipReinterpret();
+  skipReinterpret(next);
+  if (compact == NUMBER_DIV && next < f.code.size()) {
+    // Optimized code often names the quotient in a local before flooring
+    // it. Keep that local's value when the following get can be folded in.
+    u32 after = next, quotient = operandStack;
+    if (c[after] == LOCAL_SET) {
+      ++after;
+      quotient = uleb(c, after);
+      if (after >= f.code.size() || c[after++] != LOCAL_GET || uleb(c, after) != quotient) after = next;
+      skipReinterpret(after);
+    }
+    if (after < f.code.size() && c[after] == F64_FLOOR) {
+      compact = NUMBER_DIV_FLOOR;
+      ins.quotient = quotient;
+      next = after + 1;
+      skipReinterpret(next);
+      if (next < f.code.size() && c[next] == F64_NEG) {
+        compact = NUMBER_NEG_DIV_FLOOR;
+        ++next;
+        skipReinterpret(next);
+      }
+    }
+  }
   if (next < f.code.size() && c[next] == LOCAL_SET) {
     ++next;
     ins.destination = uleb(c, next);
@@ -217,7 +247,7 @@ bool compactNumber(IFn& f, uint8_t op, u32 first, u32& pc, u32& out, int& delta)
   delta = (ins.destination == operandStack) - (ins.left == operandStack);
   f.side[out] = (u32)f.numberOps.size();
   f.numberOps.push_back(ins);
-  c[out++] = NUMBER_OP;
+  c[out++] = compact;
   pc = next;
   return true;
 }
@@ -348,6 +378,11 @@ template <class T> inline T ld(I a) { T v; memcpy(&v, (void*)(uintptr_t)a, sizeo
 template <class T> inline void st(I a, T v) { memcpy((void*)(uintptr_t)a, &v, sizeof v); }
 inline double fd(L x) { return std::bit_cast<double>(x); }
 inline L df(double d) { return std::bit_cast<L>(d); }
+inline double floorQuotient(const NumberOp& n, L* loc, double a, double b) {
+  double q = a / b;
+  if (n.quotient != operandStack) loc[n.quotient] = df(q);
+  return std::floor(q);
+}
 inline float fs(L x) { return std::bit_cast<float>((I)x); }
 inline I sf(float f) { return std::bit_cast<I>(f); }
 inline I wordBinop(uint8_t op, I a, I b) {
@@ -364,23 +399,6 @@ inline I wordBinop(uint8_t op, I a, I b) {
     default: bad("compact word op", op);
   }
 }
-inline L numberOp(uint8_t op, double a, double b) {
-  switch (op) {
-    case F64_ADD: return df(a + b);
-    case F64_ADD + 1: return df(a - b);
-    case F64_ADD + 2: return df(a * b);
-    case F64_ADD + 3: return df(a / b);
-    case F64_EQ: return a == b;
-    case F64_NE: return a != b;
-    case F64_LT: return a < b;
-    case F64_GT: return a > b;
-    case F64_LE: return a <= b;
-    case F64_GE: return a >= b;
-    case F64_FLOOR: return df(std::floor(a));
-    default: bad("compact number op", op);
-  }
-}
-
 // Runs from pc until the function returns (-1), execution leaves the control entry `base` (falls out of its end or
 // branches to it: 0), or a branch goes past it (1 + how many entries further out).
 int run(Frame& fr, u32 pc, int base) {
@@ -403,6 +421,13 @@ int run(Frame& fr, u32 pc, int base) {
   I offset = uleb(c, pc); TOP = (L)(cast)ld<type>((I)TOP + offset); break; }
 #define STORE(opcode, type) case opcode: { \
   I offset = uleb(c, pc); L value = POP(); I addr = (I)POP(); st<type>(addr + offset, (type)value); break; }
+#define NUMBER(opcode, value) case opcode: { \
+  const NumberOp& n = f.numberOps[f.side[pc - 1]]; \
+  double a = fd(n.left == operandStack ? POP() : loc[n.left]); \
+  [[maybe_unused]] double b = fd(n.literal ? n.right : loc[n.right]); \
+  L result = (L)(value); \
+  if (n.destination == operandStack) PUSH(result); else loc[n.destination] = result; \
+  break; }
   auto branch = [&](u32 n) -> int {  // to the n-th enclosing label: -2 to go on at pc, else run's result
     int t = fr.nctl - 1 - (int)n;
     if (t < base) return fr.s = s, 1 + (base - 1 - t);
@@ -499,15 +524,20 @@ int run(Frame& fr, u32 pc, int base) {
       }
       case 0x1a: s--; break;  // drop
       case SELECT: { I k = (I)POP(); L b = POP(), a = POP(); PUSH(k ? a : b); break; }
-      case NUMBER_OP: {
-        const NumberOp& n = f.numberOps[f.side[pc - 1]];
-        L a = n.left == operandStack ? POP() : loc[n.left];
-        L b = n.literal ? n.right : loc[n.right];
-        L value = numberOp(n.op, fd(a), fd(b));
-        if (n.destination == operandStack) PUSH(value);
-        else loc[n.destination] = value;
-        break;
-      }
+      NUMBER(NUMBER_ADD, df(a + b))
+      NUMBER(NUMBER_SUB, df(a - b))
+      NUMBER(NUMBER_MUL, df(a * b))
+      NUMBER(NUMBER_DIV, df(a / b))
+      NUMBER(NUMBER_EQ, a == b)
+      NUMBER(NUMBER_NE, a != b)
+      NUMBER(NUMBER_LT, a < b)
+      NUMBER(NUMBER_GT, a > b)
+      NUMBER(NUMBER_LE, a <= b)
+      NUMBER(NUMBER_GE, a >= b)
+      NUMBER(NUMBER_FLOOR, df(std::floor(a)))
+      NUMBER(NUMBER_NEG, df(-a))
+      NUMBER(NUMBER_DIV_FLOOR, df(floorQuotient(n, loc, a, b)))
+      NUMBER(NUMBER_NEG_DIV_FLOOR, df(-floorQuotient(n, loc, a, b)))
       case WORD_BINOP: {
         I b = f.side[pc - 1];
         uint8_t mode = c[pc++], math = c[pc++];
@@ -701,6 +731,7 @@ int run(Frame& fr, u32 pc, int base) {
 #undef DIVIDE
 #undef LOAD
 #undef STORE
+#undef NUMBER
 }
 
 __attribute__((noinline)) L enter(IFn& f, V* w, L a0, L a1, L a2, L a3) {
