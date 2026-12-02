@@ -29,6 +29,7 @@ u32 tryCallSlot;  // the host's try_call (also wasm.cpp's catchFut)
 namespace {
 using L = uint64_t;
 using I = uint32_t;
+bool memoryOp(uint8_t op) { return op >= 0x28 && op <= 0x3e; }
 void setsp(void* p) { asm volatile("local.get %0\n\tglobal.set __stack_pointer" : : "r"(p)); }
 void* getsp() { void* p; asm volatile("global.get __stack_pointer\n\tlocal.set %0" : "=r"(p)); return p; }
 
@@ -36,7 +37,7 @@ struct IFn {
   std::vector<uint8_t> code;            // locals declaration, then the instructions
   std::shared_ptr<std::vector<IFn*>> mod;  // the batch's bodies, by function index (`call` runs the body itself)
   u32 start = 0, nlocals = 0, frame = 0;  // where the instructions start; parameters + locals; its frame's size
-  std::vector<u32> side;                // by pc of block / loop / if / else / try_table: the pc after its end
+  std::vector<u32> side;                // by pc: the exit of a control block, or original source offset of a call
   std::vector<u32> elseAt;              // by pc of if: the pc after its else (0: none)
   u32 slot = 0;                         // its table slot (line tables, fut_where)
   bool ready = false;
@@ -74,16 +75,17 @@ void skipImm(const uint8_t* c, u32& pc, uint8_t op) {  // past op's immediates
     case F32_CONST: pc += 4; break;
     case F64_CONST: pc += 8; break;
     default:
-      if (op >= 0x28 && op <= 0x3e) uleb(c, pc), uleb(c, pc);  // loads and stores: align, offset
+      if (memoryOp(op)) uleb(c, pc), uleb(c, pc);  // loads and stores: align, offset
   }
 }
-void prepare(IFn& f) {  // the locals' count, and where each block ends
-  const uint8_t* c = f.code.data();
+void prepare(IFn& f) {  // the locals' count and the compact instructions, with their control targets
+  uint8_t* c = f.code.data();
   u32 pc = 0;
   f.nlocals = A0 + NA;
   for (u32 runs = uleb(c, pc); runs--;) f.nlocals += uleb(c, pc), pc++;
   f.start = pc;
-  f.side.assign(f.code.size(), 0), f.elseAt.assign(f.code.size(), 0);
+  u32 out = pc;
+  f.side.resize(f.code.size()), f.elseAt.resize(f.code.size());
   std::vector<u32> open;
   int64_t lastConst = 0;
   uint8_t prev = 0;
@@ -95,19 +97,42 @@ void prepare(IFn& f) {  // the locals' count, and where each block ends
     if ((op == LOCAL_SET || op == LOCAL_TEE) && !framed && c[pc] == FP) framed = true, f.frame = prev == I32_SUB ? (u32)lastConst : 0;  // FP = SP - size
     if (op != I32_CONST) prev = op;
     skipImm(c, pc, op);
+    // Values on the interpreter stack already carry their exact bits. A
+    // compiled frame's SP synchronization is also redundant here.
+    if (op == NOP || op == I64_REINTERPRET || op == F64_REINTERPRET) continue;
+    if (op == LOCAL_GET && c[at + 1] == FP && pc < f.code.size() && c[pc] == GLOBAL_SET) {
+      u32 after = pc + 1;
+      if (uleb(c, after) == 0) { pc = after; continue; }
+    }
+    u32 offset = out;
+    u32 first = at + 1, last = pc;
+    // Memory operations need their offsets. The interpreter already
+    // supports unaligned accesses and uses the one function table.
+    if (memoryOp(op)) uleb(c, first);
+    if (op == CALL_INDIRECT || op == RETURN_CALL_INDIRECT) {
+      last = first;
+      uleb(c, last);
+    }
+    // The compact stream only shortens, so writing cannot overwrite
+    // an instruction whose operands have yet to be read.
+    c[out++] = op;
+    memmove(c + out, c + first, last - first);
+    out += last - first;
+    if (op == CALL || op == CALL_INDIRECT || op == RETURN_CALL_INDIRECT) f.side[offset] = at;
     if (op == BLOCK || op == LOOP || op == IF || op == TRY_TABLE) {
-      open.push_back(at);
+      open.push_back(offset);
       if (open.size() >= 90) bad("blocks nested too deeply in one function:", (unsigned)open.size());
     }
-    else if (op == ELSE) f.elseAt[open.back()] = pc, open.push_back(at);  // the else's own entry: its end
+    else if (op == ELSE) f.elseAt[open.back()] = out, open.push_back(offset);  // the else's own entry: its end
     else if (op == ENDOP) {
       if (open.empty()) break;  // the function's end
       u32 b = open.back();
       open.pop_back();
-      f.side[b] = pc;
-      if (f.code[b] == ELSE) f.side[open.back()] = pc, open.pop_back();  // the if, too
+      f.side[b] = out;
+      if (c[b] == ELSE) f.side[open.back()] = out, open.pop_back();  // the if, too
     }
   }
+  f.code.resize(out);
   f.ready = true;
 }
 
@@ -174,9 +199,9 @@ int run(Frame& fr, u32 pc, int base) {
 #define DIVIDE(opcode, operand, value) case opcode: { \
   operand b = (operand)POP(); operand a = (operand)POP(); if (!b) __builtin_trap(); PUSH(value); break; }
 #define LOAD(opcode, type, cast) case opcode: { \
-  uleb(c, pc); I offset = uleb(c, pc); TOP = (L)(cast)ld<type>((I)TOP + offset); break; }
+  I offset = uleb(c, pc); TOP = (L)(cast)ld<type>((I)TOP + offset); break; }
 #define STORE(opcode, type) case opcode: { \
-  uleb(c, pc); I offset = uleb(c, pc); L value = POP(); I addr = (I)POP(); st<type>(addr + offset, (type)value); break; }
+  I offset = uleb(c, pc); L value = POP(); I addr = (I)POP(); st<type>(addr + offset, (type)value); break; }
   auto branch = [&](u32 n) -> int {  // to the n-th enclosing label: -2 to go on at pc, else run's result
     int t = fr.nctl - 1 - (int)n;
     if (t < base) return fr.s = s, 1 + (base - 1 - t);
@@ -192,7 +217,6 @@ int run(Frame& fr, u32 pc, int base) {
     uint8_t op = c[pc++];
     switch (op) {
       case UNREACHABLE: __builtin_trap();
-      case NOP: break;
       case BLOCK: case LOOP: {
         u32 at = pc - 1;
         uint8_t bt = c[pc++];
@@ -256,7 +280,7 @@ int run(Frame& fr, u32 pc, int base) {
       case 0x0f: return fr.ret = TOP, fr.s = s, -1;  // return
       case CALL: case CALL_INDIRECT: case RETURN_CALL_INDIRECT: {
         u32 type = 0, slot;
-        fr.pc = pc - 1;  // where a stack trace sees this frame: the call
+        fr.pc = f.side[pc - 1];  // the call offset in the original line table
         if (op == CALL) {  // a body of this batch: (window, sp, a0..a3)
           IFn& g = *(*f.mod)[uleb(c, pc)];
           s -= A0 + NA;
@@ -264,7 +288,7 @@ int run(Frame& fr, u32 pc, int base) {
           PUSH(r);
           break;
         }
-        type = uleb(c, pc), uleb(c, pc), slot = (u32)POP();
+        type = uleb(c, pc), slot = (u32)POP();
         if (type >= 2 + NH) bad("call of type", type);
         TypeCall& tc = types[type];
         s -= tc.n;
@@ -419,7 +443,6 @@ int run(Frame& fr, u32 pc, int base) {
       UNARY(F32_DEMOTE_F64, sf((float)fd(a)))
       UNARY(F64_PROMOTE_F32, df((double)fs(a)))
       UNARY(I64_EXTEND32_S, (int64_t)(int32_t)(I)a)
-      case I64_REINTERPRET: case F64_REINTERPRET: break;
       default: bad("instruction", op);
     }
   }
