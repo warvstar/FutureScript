@@ -588,8 +588,11 @@ Step 5, compiled GPU calls and dispatch
   reports its original argument error in the same order as a bounds error, before the current store commits.
   The compiler can inline helpers that read storage without writing to it. A helper whose body returns one
   expression can report a dynamic bounds failure in source order across the batch.
-  A direct integer texture load can participate when its image shares backing bytes with a storage buffer.
-  Texture bounds errors occur while reading the batch, before that assignment commits its writes.
+  Ordered kernels can load and sample textures, including through texture tables, when levels share backing bytes
+  with a storage buffer. Within an expression, each texture operation and its arguments retain lane order. A bounds
+  error in a store's value occurs before the store commits any writes. If a texture decides the destination index,
+  its read sees earlier lanes' writes during that store. Float texels can keep their raw words through a packed
+  store, including signaling NaNs and signed zero.
   The previous dispatch bytecode in `gpu_vec.h` has been removed.
   Packing, subgroup operations and meeting state are shared by the compiler and evaluator.
   CPU `gpuMap` reuses compiled calls for eligible scalar and vector kernels, including on workers. Kernels that can
@@ -614,7 +617,7 @@ Step 5, compiled GPU calls and dispatch
   entry point when the caller requests a profile.
 - Draws whose floating-point results cannot be kept as raw words, more general overlapping writes, other storage layouts,
   dispatch bitcasts after arbitrary floating-point expressions and functions beyond the compiler's size limit still use the existing evaluators.
-  More complex texture reads from levels backed by a writable buffer still use the evaluator.
+  Texture reads from levels backed by a writable buffer still use the evaluator when ordered dispatch is ineligible.
   Removing `Run` and `Gang` still requires preserving lane order for general overlapping effects and retaining
   raw f32 bits through arithmetic and floating-point render results. GPU profiling still uses the evaluator for
   draws, maps, and dispatches outside the compiled profiling subset.

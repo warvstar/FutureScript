@@ -170,6 +170,64 @@ try { shadeWords(words, 6) }
 catch e { print(e.has("texel (6, 0) of a texture whose level is smaller")) }  // expect: true
 print(words)  // expect: u32s[1, 11, 12, 13, 14, 6, 7, 8, 9]
 
+type TexturePair = {source: texture2d<u32>, bias: texture2d<u32>}
+type TextureCoords = {ids: storage<list<u32>>}
+gpu fn biasAt(images: TexturePair, x: u32): u32 { return images.bias.load(x, 0, 0) }
+gpu compute(4) fn shadePair(id: ComputeIn, images: TexturePair, coords: TextureCoords, pixels: Pixels) {
+  pixels.dest[id.x] += 1
+  pixels.dest[id.x] = images.source.load(coords.ids[id.x], 0, 0) + biasAt(images, id.x)
+}
+fn shadePairWords(bits, sourceWidth, biasWidth, ids) {
+  var source = {width: sourceWidth, height: 1, format: "r32uint", levels: [bits.as(u32s, 0, 4)]}
+  var bias = {width: biasWidth, height: 1, format: "r32uint", levels: [u32s([10, 20, 30, 40])]}
+  gpuDispatch(shadePair, {workgroups: 1, groups: {TexturePair: {source: source, bias: bias},
+               TextureCoords: {ids: u32s(ids)}, Pixels: {dest: bits.as(u32s, 4, 4)}}, lanes: 4})
+}
+words = u32s([1, 2, 3, 4, 5])
+shadePairWords(words, 4, 4, [0, 1, 2, 3])
+print(words)  // expect: u32s[1, 11, 23, 34, 45]
+
+words = u32s([1, 2, 3, 4, 5])
+try { shadePairWords(words, 3, 1, [0, 1, 2, 3]) }
+catch e { print(e.has("texel (3, 0) of a texture whose level is smaller")) }  // expect: true
+print(words)  // expect: u32s[1, 3, 4, 5, 6]
+
+words = u32s([1, 2, 3, 4, 5])
+try { shadePairWords(words, 4, 1, [0, 1, 2, 3]) }
+catch e { print(e.has("texel (1, 0) of a texture whose level is smaller") && e.has("in gpu fn biasAt")) }  // expect: true
+print(words)  // expect: u32s[1, 3, 4, 5, 6]
+
+words = u32s([1, 2, 3, 4, 5])
+try { shadePairWords(words, 4, 4, [4, 1, 2]) }
+catch e { print(e.has("texel (4, 0) of a texture whose level is smaller")) }  // expect: true
+print(words)  // expect: u32s[1, 3, 4, 5, 6]
+
+gpu compute(4) fn textureScatter(id: ComputeIn, image: Image, pixels: Pixels) {
+  pixels.dest[image.source.load(id.x, 0, 0)] = id.x + 2
+}
+words = u32s([0, 1, 2, 8, 9])
+var indices = {source: {width: 3, height: 1, format: "r32uint", levels: [words.as(u32s, 0, 3)]}}
+try { gpuDispatch(textureScatter, {workgroups: 1, groups: {Image: indices, Pixels: {dest: words.as(u32s, 4, 4)}}, lanes: 4}) }
+catch e { print(e.has("texel (3, 0) of a texture whose level is smaller")) }  // expect: true
+print(words)  // expect: u32s[0, 2, 2, 4, 9]
+
+type FloatImages = {source: texture2d, images: table<texture2d, 2>, nearest: sampler}
+type ColorPixels = {dest: storage<list<vec4f>>}
+gpu compute(4) fn shadeFloatWords(id: ComputeIn, textures: FloatImages, pixels: ColorPixels) {
+  var color = textures.source.load(id.x, 0, 0)
+  var sample = textures.images[id.x % 2].sampleLevel(textures.nearest, vec2f(0.625, 0.5), 0)
+  pixels.dest[id.x] = vec4f(color.x, sample.x, color.zw)
+}
+words = u32s(17)
+words[0] = 0x7fa12345
+words[1] = 0x80000000
+words[2] = 0x40000000
+words[3] = 0x3f800000
+var floatImage = {width: 4, height: 1, format: "r32float", levels: [words.as(u32s, 0, 4)]}
+gpuDispatch(shadeFloatWords, {workgroups: 1, groups: {FloatImages: {source: floatImage, images: [floatImage, nil], nearest: {}},
+             ColorPixels: {dest: words.as(f32s, 4, 16)}}, lanes: 4})
+print([words[1], words[2], words[5], words[6], words[9], words[10], words[13]])  // expect: [2141266757, 1073741824, 2147483648, 0, 1073741824, 1073741824, 1065353216]
+
 type Record = {tag: u32, total: u64}
 type Records = {a: storage<list<Record>>, b: storage<list<Record>>}
 gpu compute(4) fn records(id: ComputeIn, io: Records) {

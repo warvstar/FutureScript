@@ -105,7 +105,9 @@ inline constexpr int MATH_TABLE = 1 << 27, CPU_INLINE_TABLE_SIZE = 32;
 inline constexpr int MATH_F32_BITS = 1 << 28, MATH_F32_BUILTIN_BITS = 1 << 29;
 inline constexpr int QUAD_GRADIENT = 1 << 17;
 inline constexpr int TEXTURE_LOOKUP = 1 << 18, TEXTURE_TABLE_SLOT = 1 << 19;
+inline constexpr int TEXTURE_ORDERED = 1 << 20, TEXTURE_FLOAT_BITS = 1 << 21;
 inline constexpr int TEXTURE_CONTEXT_SLOT = 9, TEXTURE_FN_SLOT = 10, TEXTURE_INDEX_SLOT = 11;
+inline constexpr int TEXTURE_FAULT_SLOT = 12, TEXTURE_ORDER_SLOT = 13;
 
 struct Node {
   uint8_t op = 0;

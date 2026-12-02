@@ -145,6 +145,10 @@ float srgb(int c) {  // an sRGB byte, decoded to linear
   }
   return table[c];
 }
+enum class TextureBounds : uint8_t { None, Level, Texel };
+static const char* textureBoundsMessage(TextureBounds kind) {
+  return kind == TextureBounds::Level ? "level %ld of a texture of %ld" : "texel (%ld, %ld) of a texture whose level is smaller";
+}
 struct Sampler {
   bool magLinear = false, minLinear = false, mipLinear = false;
   int address[2] = {0, 0};  // 0 clamp-to-edge, 1 repeat, 2 mirror-repeat
@@ -1350,7 +1354,7 @@ struct Run : TypeLayout {
   }
   // at level of detail lambda (log2 of texels per pixel): the mag filter at or below 0, else the min filter, on the
   // nearest level (half rounding down) or between the two around it
-  static void sampled(const Image& im, const Sampler& s, float u, float v, float lambda, float* o) {
+  [[gnu::noinline]] static void sampled(const Image& im, const Sampler& s, float u, float v, float lambda, float* o) {
     lambda = std::fmin(std::fmax(lambda, s.lodMin), s.lodMax);
     bool linear = lambda <= 0 ? s.magLinear : s.minLinear;
     float q = (float)(im.nlevels - 1), d = std::fmin(std::fmax(lambda, 0.0f), q);
@@ -1372,15 +1376,15 @@ struct Run : TypeLayout {
     if (n.a == B_TLEVELS) { *out = (W)im.nlevels; return; }
     if (n.a == B_TSIZE) {
       W l = u32At(1);
-      if (l >= (W)im.nlevels) fail(n, "level %ld of a texture of %ld", (long)l, (long)im.nlevels);
+      if (l >= (W)im.nlevels) fail(n, textureBoundsMessage(TextureBounds::Level), (long)l, (long)im.nlevels);
       *out = (W)(n.b ? im.height((int)l) : im.width((int)l));
       return;
     }
     float o[4];
     if (n.a == B_TLOAD) {
       W x = u32At(1), y = u32At(2), l = u32At(3);
-      if (l >= (W)im.nlevels) fail(n, "level %ld of a texture of %ld", (long)l, (long)im.nlevels);
-      if (x >= (W)im.width((int)l) || y >= (W)im.height((int)l)) fail(n, "texel (%ld, %ld) of a texture whose level is smaller", (long)x, (long)y);
+      if (l >= (W)im.nlevels) fail(n, textureBoundsMessage(TextureBounds::Level), (long)l, (long)im.nlevels);
+      if (x >= (W)im.width((int)l) || y >= (W)im.height((int)l)) fail(n, textureBoundsMessage(TextureBounds::Texel), (long)x, (long)y);
       if (im.fmt == R32U) { memcpy(out, im.levels[l] + ((size_t)y * im.width((int)l) + x) * 4, 4); return; }
       texel(im, (int)l, (int)x, (int)y, o);
     } else {
@@ -2321,11 +2325,15 @@ struct CpuDispatchMeetings {
     int node = -1, function = -1;
     uint32_t index = 0, length = 0;
     V invalidElement = ABSENT;
+    TextureBounds texture = TextureBounds::None;
     void raise(const Unit& u) const {
       if (node < 0) return;
       if (function < 0) divergentMeeting(u, node);
       else {
-        const Node& at = u.nodes[node], &base = u.nodes[u.kid(at, 0)];
+        const Node& at = u.nodes[node];
+        if (texture != TextureBounds::None)
+          Run::indexFail(u.fns[function], at, textureBoundsMessage(texture), index, length);
+        const Node& base = u.nodes[u.kid(at, 0)];
         if (invalidElement != ABSENT) {
           auto ignore = [](int, uint64_t) {};
           readLeaves(u, invalidElement, at.ty, [&] { return Run{u}.what(base) + "[i]"; }, ignore);
@@ -4628,8 +4636,16 @@ V rt_gpuTexture(V* args, uint64_t mode) {
       return gpu::Run{*u}.what(u->nodes[u->kid(n, 0)]) + "[" + std::to_string(args[gpu::TEXTURE_INDEX_SLOT]) + "]";
     return gpu::Run{*u}.what(n);
   };
-  auto badIndex = [&](const char* fmt, long a, long b) {
-    if (u) gpu::Run::indexFail(u->fns[(size_t)args[gpu::TEXTURE_FN_SLOT]], u->nodes[site], fmt, a, b);
+  auto badIndex = [&](gpu::TextureBounds kind, uint32_t a, uint32_t b) {
+    int fn = u ? (int)args[gpu::TEXTURE_FN_SLOT] : -1;
+    if (mode & gpu::TEXTURE_ORDERED) {
+      auto& fault = *(gpu::CpuOrderedFault*)(uintptr_t)args[gpu::TEXTURE_FAULT_SLOT];
+      uint64_t order = args[gpu::TEXTURE_ORDER_SLOT];
+      if (order < fault.order) {
+        fault.order = order;
+        fault.failure = {.node = site, .function = fn, .index = a, .length = b, .texture = kind};
+      }
+    } else if (u) gpu::Run::indexFail(u->fns[fn], u->nodes[site], gpu::textureBoundsMessage(kind), a, b);
     return ABSENT;
   };
   gpu::Image image;
@@ -4639,16 +4655,16 @@ V rt_gpuTexture(V* args, uint64_t mode) {
   int op = mode & 255;
   if (op == gpu::B_TLEVELS) return image.nlevels;
   if (op == gpu::B_TSIZE) {
-    if (args[1] >= (V)image.nlevels) return badIndex("level %ld of a texture of %ld", args[1], image.nlevels);
+    if (args[1] >= (V)image.nlevels) return badIndex(gpu::TextureBounds::Level, args[1], image.nlevels);
     int level = (int)args[1];
     return mode & (1 << 8) ? image.height(level) : image.width(level);
   }
   float value[4];
   if (op == gpu::B_TLOAD) {
-    if (args[3] >= (V)image.nlevels) return badIndex("level %ld of a texture of %ld", args[3], image.nlevels);
+    if (args[3] >= (V)image.nlevels) return badIndex(gpu::TextureBounds::Level, args[3], image.nlevels);
     int level = (int)args[3];
     if (args[1] >= (V)image.width(level) || args[2] >= (V)image.height(level))
-      return badIndex("texel (%ld, %ld) of a texture whose level is smaller", args[1], args[2]);
+      return badIndex(gpu::TextureBounds::Texel, args[1], args[2]);
     int x = (int)args[1], y = (int)args[2];
     if (type == gpu::UTEXTURE) {
       u32 texel;
@@ -4670,7 +4686,8 @@ V rt_gpuTexture(V* args, uint64_t mode) {
     gpu::Run::sampled(image, sampler, f(2), f(3), lod, value);
   }
   // The result occupies the helper's four argument slots until the next call.
-  for (int i = 0; i < 4; ++i) args[i] = gpu::cpuLeaf(gpu::F32, gpu::B(value[i]));
+  int leaf = mode & gpu::TEXTURE_FLOAT_BITS ? gpu::U32 : gpu::F32;
+  for (int i = 0; i < 4; ++i) args[i] = gpu::cpuLeaf(leaf, gpu::B(value[i]));
   return (V)(uintptr_t)args;
 }
 
