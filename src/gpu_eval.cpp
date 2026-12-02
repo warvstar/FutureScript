@@ -2217,6 +2217,11 @@ static V* cpuArguments(const Unit& u, V* args, V* out, bool effects = false) {
   for (size_t i = 0; i < fn.types.size(); ++i) {
     int type = fn.types[i];
     if (isGroup(type)) {
+      const Group& group = u.groups[type - GROUP];
+      if (group.workgroup() && (args[i] == NIL || is(args[i], K::Map))) {
+        Run r{u};
+        args[i] = workgroupOf(r, group, args[i]);
+      }
       out = cpuReadGroup(u, args[i], type, out, effects);
       if (!out) return nullptr;
     } else readLeaves(u, args[i], type, [&] { return "argument " + fn.params[i] + " of " + fn.name; }, write);

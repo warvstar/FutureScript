@@ -215,16 +215,16 @@ inline bool cpuImageBinding(const Binding& b) { return b.space == TEX_FLOAT || b
 inline bool cpuSamplerBinding(const Binding& b) { return b.space == SAMPLER_FILTERING || b.space == SAMPLER_NONFILTERING; }
 inline bool cpuTableBinding(const Binding& b) { return b.space == TABLE_FLOAT || b.space == TABLE_UNFILTERABLE; }
 inline bool cpuTextureBinding(const Binding& b) { return cpuImageBinding(b) || cpuSamplerBinding(b) || cpuTableBinding(b); }
+inline bool cpuStorageBinding(const Binding& b) { return b.space == STORAGE || b.space == WORKGROUP; }
 template <class Bind>
 bool cpuReadBindings(const Unit& u, int groupType, Bind&& bind, bool effects = false) {
   const Group& group = u.groups[groupType - GROUP];
-  if (group.workgroup()) return false;
   for (int i = 0; i < (int)group.bindings.size(); ++i) {
     const Binding& b = group.bindings[i];
     if (!b.used) continue;
     CpuPackedLayout layout;
     if (b.space != UNIFORM) {
-      if (b.space == STORAGE) {
+      if (cpuStorageBinding(b)) {
         int element = isArray(b.ty) ? u.arrays[b.ty - ARRAY].elem : b.ty;
         if ((!effects && b.written) || !cpuPackedLayout(u, element, layout)) return false;
       } else if (!cpuTextureBinding(b)) return false;

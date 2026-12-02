@@ -1003,11 +1003,11 @@ struct CpuLowering {
     for (int type : root.types) {
       if (isGroup(type)) {
         if (!cpuReadBindings(unit, type, [&](int, const Binding& b, const CpuPackedLayout&) {
-          if (effects && b.space != STORAGE) return false;
+          if (effects && !cpuStorageBinding(b)) return false;
           writes |= b.written;
           if (b.space == UNIFORM) return countLeaves(b.ty);
           readsResources = true;
-          leaves += b.space == STORAGE ? 2 : 1;
+          leaves += cpuStorageBinding(b) ? 2 : 1;
           return leaves <= MAX_CPU_LEAVES;
         }, effects)) return false;
       } else if (!countLeaves(type)) return false;
@@ -1054,7 +1054,7 @@ struct CpuLowering {
       if (isGroup(t)) {
         cpuReadBindings(unit, t, [&](int field, const Binding& b, CpuPackedLayout layout) {
           if (b.space == UNIFORM) buffers.push_back({{t - GROUP, field, b.ty, true}, -1, -1, take(b.ty)});
-          else if (b.space != STORAGE) buffers.push_back({{t - GROUP, field, b.ty, false}, argument(), -1});
+          else if (!cpuStorageBinding(b)) buffers.push_back({{t - GROUP, field, b.ty, false}, argument(), -1});
           else {
             if (resourceUnit < 0) resourceUnit = ir.param(5);
             int base = argument(), info = argument(), length = width32(U32, info);

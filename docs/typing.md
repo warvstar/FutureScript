@@ -549,7 +549,8 @@ Step 5, compiled GPU calls and dispatch
   Texture tables use the same opaque black image for empty slots.
   Fragment discard skips that lane's result.
 - Direct GPU functions with storage groups can compile reads, writes and atomics over packed buffers
-  and ordinary Fut values. Fragment shaders can use the same storage path in direct calls and in CPU draws
+  and ordinary Fut values, including workgroup storage supplied to direct calls.
+  Fragment shaders can use the same storage path in direct calls and in CPU draws
   with integer or normalized color targets. Quad previews, out-of-triangle lanes and discarded helper lanes
   suppress storage writes.
 - 1D dispatches with disjoint, word-aligned storage buffers can compile to a range loop. For parallel ranges,
