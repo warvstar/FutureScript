@@ -1459,8 +1459,25 @@ struct Gen : CState {
   // and on wasm too, behind checks of the index (and a store's value, and that the buffer isn't frozen); where one
   // fails, the generic INDEX on a cold way, whose result is a number too. Where pass 1 speculates, those fail to pass 2
   // (so they can leave loops).
-  int declaredBuf(bool set) { return bufType(indexEt) && (!set || indexEt == 'd' || indexEt == 'f') && !::optSwitch("FUT_OPT_NODECLBUF") ? indexEt : 0; }
-  void bufDeclared(bool set, int et) {
+  int declaredBuf(bool set, int& word) {
+    int et = indexEt;
+    if (!bufType(et) || ::optSwitch("FUT_OPT_NODECLBUF")) return 0;
+    if (!set || et == 'd' || et == 'f') return et;
+    if (et != 'i' && et != 'u') return 0;
+    // Reuse the raw word from a fixed-width expression when the store cannot overflow.
+    const ir::Ins& val = fn.ins[fn.R(rd(2))];
+    if (val.op == ir::FOFI) {
+      int raw = fn.R(val.a);
+      const ir::Ins& bits = fn.ins[raw];
+      if (bits.op == ir::IBIN && bits.sub == (et == 'i' ? O_I32 : O_U32)) return word = raw, et;
+    }
+    if (val.op == ir::CONST && isNum((V)val.k)) {
+      double d = num((V)val.k), lo = et == 'i' ? -2147483648.0 : 0.0;
+      if (d >= lo && d < lo + 4294967296.0 && d == std::trunc(d)) return word = rawK((int64_t)d), et;
+    }
+    return 0;
+  }
+  void bufDeclared(bool set, int et, int word) {
     bool spec = pass == 1 && speculate;
     std::vector<int> cold;
     auto check = [&](ir::Ins b) { (spec ? targets[seq - 1] : cold).push_back(fn.branch(b)); };
@@ -1471,7 +1488,7 @@ struct Gen : CState {
       return check({.sub = ir::C_ISNUM, .a = a}), add({.op = ir::NUMOF, .ty = ir::NUM, .a = a});
     };
     x = num(x);
-    if (set) v = num(v);
+    if (set && word < 0) v = num(v);
     // (it is one: these never fail, but keep memory safe if a reload ever changed what a var holds, and let BUFBASE
     // leave a loop; a store's: and not frozen)
     check({.sub = ir::C_KIND, .flags = set, .a = l, .k = (int64_t)K::Buf});
@@ -1479,7 +1496,7 @@ struct Gen : CState {
     if (set) check({.sub = ir::C_NOTXN});
     int base = add({.op = ir::BUFBASE, .a = l}), n = add({.op = ir::BUFLEN, .ty = ir::NUM, .a = l});
     check({.sub = ir::C_INBOUNDS, .a = x, .b = n});
-    if (set) add({.op = ir::SETELEM, .sub = (uint8_t)et, .a = base, .b = x, .args = {v}});
+    if (set) add({.op = ir::SETELEM, .sub = (uint8_t)et, .a = base, .b = x, .args = {word < 0 ? v : word}});
     else fn.write(ELEMV, add({.op = ir::ELEM, .ty = ir::NUM, .sub = (uint8_t)et, .a = base, .b = x}));
     if (!cold.empty()) {
       int ok = fn.jumpFwd();
@@ -1515,7 +1532,8 @@ struct Gen : CState {
         return wr(0, fn.read(ELEMV));
       }
     }
-    if (int et = list || bufSite(set) ? 0 : declaredBuf(set)) return bufDeclared(set, et);
+    int word = -1;
+    if (int et = list || bufSite(set) ? 0 : declaredBuf(set, word)) return bufDeclared(set, et, word);
     if (int et = list ? 0 : bufSite(set)) {
       auto fail = [&](ir::Ins b) { targets[seq - 1].push_back(fn.branch(b)); };
       int l = rd(0), x = guardNum(rd(1)), v = set ? guardNum(rd(2)) : -1;

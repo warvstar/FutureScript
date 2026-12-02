@@ -314,3 +314,19 @@ test "parallel for can write a view at its own index" {
     parallel for i in 0..3 { first[i] = bytes[i] }
   }).has("different offset or element width")
 }
+fn storeWords(unsigned: u32s, signed: i32s, value: u32, delta: i32, count: num) {
+  for i in 0..count {
+    unsigned[i] = value + u32(i)
+    signed[i] = delta - i32(i)
+  }
+}
+
+test "fixed-width stores preserve wrapped words and checked buffer writes" {
+  var unsigned = u32s(2048)
+  var signed = i32s(2048)
+  for j in 0..16 { storeWords(unsigned, signed, 0xffffffff, -2147483648, 2048) }
+  expect unsigned[0] == 4294967295 && unsigned[1] == 0 && unsigned[2047] == 2046
+  expect signed[0] == -2147483648 && signed[1] == 2147483647 && signed[2047] == 2147481601
+  expect err(fn() { storeWords(unsigned, signed, 0, 0, 2049) }).has("index 2048 out of range")
+  expect err(fn() { storeWords(freeze(unsigned), signed, 0, 0, 1) }).has("frozen")
+}
