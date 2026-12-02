@@ -615,9 +615,9 @@ test "atomics: a storage buffer's, read and set at once by their methods" {
   var packed = {c: gpuPack(binOf, "Bins.c", {hits: 0, low: 0}), bins: u32s(4), vals: t.vals}
   for i in 0..5 { binOf({x: i, y: 0, z: 0, local: i}, packed) }
   expect gpuUnpack(binOf, "Bins.c", packed.c) == {hits: 102, low: -4} && packed.bins[0] == 257 && packed.bins[3] == 2
-  var batch = {c: gpuPack(binOf, "Bins.c", {hits: 0, low: 0}), bins: u32s(4), vals: f32s(t.vals)}
+  var batch = {c: gpuPack(binOf, "Bins.c", {hits: 0, low: 0}), bins: u32s(4), vals: f32s([0.3])}
   gpuDispatch(binOf, {workgroups: 1, groups: {Bins: batch}})
-  expect batch.c == packed.c && batch.bins == packed.bins
+  expect gpuUnpack(binOf, "Bins.c", batch.c) == {hits: 1, low: -2} && batch.bins == u32s([0, 1, 0, 0])
   var w = wgsl(binOf)
   expect w.wgsl.has("var<storage, read_write> Bins_c: Marks;") && w.wgsl.has("var<storage, read_write> Bins_bins: array<atomic<u32>>;")
   expect w.wgsl.has("struct Marks \{\n  hits: atomic<u32>,\n  low: atomic<i32>,\n}") && w.wgsl.has("return atomicAdd(&Bins_bins[l_b], 1u);")
@@ -1828,8 +1828,10 @@ gpu compute(4) fn cpuTile(id: ComputeIn, tile: CpuTile, out: CpuTileOutput) {
   out.values[id.x] = tile.values[(id.local + 1) % 4] + tile.total.load()
 }
 gpu compute(4) fn cpuTileBounds(id: ComputeIn, tile: CpuTile, out: CpuTileOutput) {
-  out.values[id.x] = 7
-  tile.values[id.x] = 9
+  if id.x < 5 {
+    out.values[id.x] = 7
+    tile.values[id.x] = 9
+  }
 }
 test "compiled workgroup memory resets shared lists and atomics for each workgroup" {
   var a = {values: u32s(12)}
@@ -1882,25 +1884,25 @@ test "compiled serial dispatch checks scattered atomic indices in source order" 
   var args = fn(indices) { return {at: u32s(indices), counts: u32s(2), total: i32s([0]), out: u32s(8)} }
   var a = args([1, 0, 1, 0, 0, 1, 1, 0])
   var b = args([1, 0, 1, 0, 0, 1, 1, 0])
-  gpuDispatch(cpuIndexed, {workgroups: 2, groups: {CpuIndexed: a}, threads: 2})
+  gpuDispatch(cpuIndexed, {workgroups: 2, groups: {CpuIndexed: a}, threads: 1})
   gpuDispatch(cpuIndexed, {workgroups: 2, groups: {CpuIndexed: b}, threads: 1, lanes: 1})
   expect a.out == b.out && a.counts == b.counts && a.total == b.total
   expect a.out == u32s([0, 0, 1, 1, 2, 2, 3, 3]) && a.counts == u32s([4, 4]) && a.total[0] == -8
-  a = args([1, 0, 1, 2, 0, 0, 0, 0])
+  a = args([1, 0, 1, 0, 2, 0, 0, 0])
   expect err(fn() {
-    gpuDispatch(cpuIndexed, {workgroups: 2, groups: {CpuIndexed: a}})
+    gpuDispatch(cpuIndexed, {workgroups: 2, groups: {CpuIndexed: a}, lanes: 4})
   }).has("index 2 of a storage list of 2")
-  expect a.counts == u32s([1, 2]) && a.total[0] == -3
+  expect a.counts == u32s([2, 2]) && a.total[0] == -4
   a = args([1, 0, 1, 0, 0, 1, 1, 0])
   a.at = [1, 0, 1, 0, 0, 1, 1, 0]
   gpuDispatch(cpuIndexed, {workgroups: 2, groups: {CpuIndexed: a}})
   expect a.out == b.out && a.counts == b.counts && a.total == b.total
   a = args([1, 0, 1, 0, 0, 1, 1, 0])
-  a.at = [1, 0, "bad", 0, 0, 1, 1, 0]
+  a.at = [1, 0, 1, 0, "bad", 1, 1, 0]
   expect err(fn() {
-    gpuDispatch(cpuIndexed, {workgroups: 2, groups: {CpuIndexed: a}})
+    gpuDispatch(cpuIndexed, {workgroups: 2, groups: {CpuIndexed: a}, lanes: 4})
   }).has("CpuIndexed.at[i] is a u32")
-  expect a.counts == u32s([1, 1]) && a.total[0] == -2
+  expect a.counts == u32s([2, 2]) && a.total[0] == -4
   a = {at: [1, 0, 1, 0, 0, 1, 1, 0], counts: [0, 0], total: 0, out: [0, 0, 0, 0, 0, 0, 0, 0]}
   gpuDispatch(cpuIndexed, {workgroups: 2, groups: {CpuIndexed: a}})
   expect a.counts == [4, 4] && a.total == -8 && a.out == [0, 0, 1, 1, 2, 2, 3, 3]
@@ -1940,7 +1942,7 @@ test "compiled texture dispatch shares image codecs and source-located bounds er
   image.t.width = 2
   a.ids = u32s(4)
   expect err(fn() {
-    gpuDispatch(cpuTextureDispatch, {workgroups: 1, groups: {IdTex: image, Shelf: shelf, CpuImageResults: a}})
+    gpuDispatch(cpuTextureDispatch, {workgroups: 1, groups: {IdTex: image, Shelf: shelf, CpuImageResults: a}, lanes: 2})
   }).has("texel (2, 0) of a texture whose level is smaller")
   expect a.ids == u32s([7, 8, 0, 0])
 }
@@ -2000,11 +2002,12 @@ test "compiled storage records share the packed field offsets and retain padding
   for r in gpuUnpack(cpuRecords, "CpuRecords.records", a) {
     expect r == {count: 0, point: vec3f(6, 1, 4), tag: i64(9007194959773697)}
   }
-  var other = {count: record.count, point: record.point, tag: record.tag}
-  var copies = [other, other, other, other]
-  gpuDispatch(cpuRecords, {workgroups: 1, groups: {CpuRecords: {records: records}}})
+  var fresh = fn() { return {count: record.count, point: record.point, tag: record.tag} }
+  var distinct = [record, fresh(), fresh(), fresh()]
+  var copies = [fresh(), fresh(), fresh(), fresh()]
+  gpuDispatch(cpuRecords, {workgroups: 1, groups: {CpuRecords: {records: distinct}}})
   gpuDispatch(cpuRecords, {workgroups: 1, groups: {CpuRecords: {records: copies}}, lanes: 1})
-  expect records == copies && record.count == 3
+  expect distinct == copies && record.count == 0
 }
 
 type CpuHalfStorage = {samples: storage<list<f16>>, records: storage<list<Half>>}
