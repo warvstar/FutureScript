@@ -56,7 +56,7 @@ constexpr uint8_t WORD_TRUNC_SAT = 0x1c;
 enum : uint8_t {
   NUMBER_ADD = 0xc5, NUMBER_SUB, NUMBER_MUL, NUMBER_DIV,
   NUMBER_EQ, NUMBER_NE, NUMBER_LT, NUMBER_GT, NUMBER_LE, NUMBER_GE,
-  NUMBER_FLOOR, NUMBER_NEG, NUMBER_DIV_FLOOR, NUMBER_NEG_DIV_FLOOR, WORD_LOAD,
+  NUMBER_FLOOR, NUMBER_NEG, NUMBER_DIV_FLOOR, NUMBER_NEG_DIV_FLOOR, NUMBER_ADD_FLOOR, NUMBER_NEG_ADD_FLOOR, WORD_LOAD,
   CANONICAL_F32, CANONICAL_F64, CANONICAL_PROMOTE_F32,
   DIRECT_IF, GOTO, GOTO_IF, GOTO_TABLE, DIRECT_BR, DIRECT_BR_IF, DIRECT_BR_TABLE
 };
@@ -77,17 +77,18 @@ struct Jump {
 struct NumberOp {
   L right;
   u32 left, destination;
-  u32 quotient = operandStack;
   bool literal;
+  u32 unrounded = operandStack;
 };
 enum class IndexKind : uint8_t { None, Word, Number };
-enum class LoadResult : uint8_t { Word, SignedWord, SignedNumber, UnsignedNumber };
+enum class LoadResult : uint8_t { Word, SignedWord, SignedNumber, UnsignedNumber, Double, CanonicalDouble };
 struct WordLoad {
   u32 base, index, offset, destination;
   uint8_t shift;
   IndexKind indexKind;
   LoadResult result;
   bool byte;
+  u32 temporary = operandStack;
 };
 struct IFn {
   std::vector<uint8_t> code;            // locals declaration, then the instructions
@@ -226,7 +227,7 @@ bool compactNumber(IFn& f, uint8_t op, u32 first, u32& pc, u32& out, int& delta)
   u32 next = pc;
   skipReinterpret(f.code, next);
   if (next >= f.code.size()) return false;
-  NumberOp ins{0, operandStack, operandStack, operandStack, false};
+  NumberOp ins{0, operandStack, operandStack, false};
   uint8_t math = c[next++];
   uint8_t compact = binaryNumber(math);
   if ((math == F64_FLOOR || math == F64_NEG) && op == LOCAL_GET) {
@@ -244,23 +245,22 @@ bool compactNumber(IFn& f, uint8_t op, u32 first, u32& pc, u32& out, int& delta)
     if (next >= f.code.size() || !(compact = binaryNumber(c[next++]))) return false;
   }
   skipReinterpret(f.code, next);
-  if (compact == NUMBER_DIV && next < f.code.size()) {
-    // Optimized code often names the quotient in a local before flooring
-    // it. Keep that local's value when the following get can be folded in.
-    u32 after = next, quotient = operandStack;
+  if ((compact == NUMBER_ADD || compact == NUMBER_DIV) && next < f.code.size()) {
+    // Keep any local holding the unrounded result when folding its get.
+    u32 after = next, unrounded = operandStack;
     if (c[after] == LOCAL_SET) {
       ++after;
-      quotient = uleb(c, after);
-      if (after >= f.code.size() || c[after++] != LOCAL_GET || uleb(c, after) != quotient) after = next;
+      unrounded = uleb(c, after);
+      if (after >= f.code.size() || c[after++] != LOCAL_GET || uleb(c, after) != unrounded) after = next;
       skipReinterpret(f.code, after);
     }
     if (after < f.code.size() && c[after] == F64_FLOOR) {
-      compact = NUMBER_DIV_FLOOR;
-      ins.quotient = quotient;
+      compact = compact == NUMBER_ADD ? NUMBER_ADD_FLOOR : NUMBER_DIV_FLOOR;
+      ins.unrounded = unrounded;
       next = after + 1;
       skipReinterpret(f.code, next);
       if (next < f.code.size() && c[next] == F64_NEG) {
-        compact = NUMBER_NEG_DIV_FLOOR;
+        compact = compact == NUMBER_ADD_FLOOR ? NUMBER_NEG_ADD_FLOOR : NUMBER_NEG_DIV_FLOOR;
         ++next;
         skipReinterpret(f.code, next);
       }
@@ -277,6 +277,8 @@ bool compactNumber(IFn& f, uint8_t op, u32 first, u32& pc, u32& out, int& delta)
   pc = next;
   return true;
 }
+
+uint8_t canonicalNaN(const std::vector<uint8_t>& code, u32& next, u32& temporary);
 
 // Fold a local address or a base plus a scaled local index into its load.
 // Any buffer guards have already executed as separate instructions.
@@ -303,16 +305,22 @@ bool compactWordLoad(IFn& f, u32 first, u32& pc, u32& out, int& delta) {
   }
   if (next >= size) return false;
   uint8_t op = c[next++];
-  if (op != I32_LOAD && op != I32_LOAD8_U && op != F32_LOAD) return false;
+  if (op != I32_LOAD && op != I32_LOAD8_U && op != F32_LOAD && op != F64_LOAD) return false;
   load.byte = op == I32_LOAD8_U;
+  if (op == F64_LOAD) load.result = LoadResult::Double;
   uleb(c, next);  // alignment
   load.offset = uleb(c, next);
-  if (next < size) {
+  if (op != F64_LOAD && next < size) {
     uint8_t conversion = c[next];
     if (conversion == I64_EXTEND_U) ++next;
     else if (conversion == I64_EXTEND_S) load.result = LoadResult::SignedWord, ++next;
     else if (conversion == F64_CONVERT_I32_S) load.result = LoadResult::SignedNumber, ++next;
     else if (conversion == F64_CONVERT_I32_U) load.result = LoadResult::UnsignedNumber, ++next;
+  }
+  if (op == F64_LOAD) {
+    u32 after = next;
+    if (canonicalNaN(f.code, after, load.temporary) == CANONICAL_F64)
+      next = after, load.result = LoadResult::CanonicalDouble;
   }
   skipReinterpret(f.code, next);
   if (next < size && c[next] == LOCAL_SET) {
@@ -329,33 +337,32 @@ bool compactWordLoad(IFn& f, u32 first, u32& pc, u32& out, int& delta) {
 
 // Canonical NaNs keep their numeric representation even when a byte view
 // has written bits that overlap runtime tags. Preserve the tee's local.
-bool compactCanonicalNaN(IFn& f, uint8_t op, u32 at, u32& pc, u32& out) {
-  uint8_t* c = f.code.data();
-  u32 next = at + 1;
-  if (op == F64_PROMOTE_F32) {
-    if (next >= f.code.size() || c[next++] != LOCAL_TEE) return false;
-  }
-  u32 temporary = uleb(c, next);
-  auto take = [&](uint8_t expected) { return next < f.code.size() && c[next++] == expected; };
-  if (next >= f.code.size()) return false;
-  bool single = c[next] == F32_CONST;
+uint8_t canonicalNaN(const std::vector<uint8_t>& code, u32& next, u32& temporary) {
+  const uint8_t* c = code.data();
+  u32 at = next;
+  auto take = [&](uint8_t expected) { return at < code.size() && c[at++] == expected; };
+  if (at >= code.size()) return 0;
+  bool promote = c[at] == F64_PROMOTE_F32;
+  if (promote) ++at;
+  if (!take(LOCAL_TEE)) return 0;
+  temporary = uleb(c, at);
+  if (at >= code.size()) return 0;
+  bool single = c[at] == F32_CONST;
   if (single) {
-    if (op != LOCAL_TEE || ++next + sizeof(I) > f.code.size()) return false;
+    if (promote || ++at + sizeof(I) > code.size()) return 0;
     I bits;
-    memcpy(&bits, c + next, sizeof(bits)), next += sizeof(bits);
-    if (bits != 0x7fc00000u) return false;
+    memcpy(&bits, c + at, sizeof(bits)), at += sizeof(bits);
+    if (bits != 0x7fc00000u) return 0;
   } else {
-    if (!take(F64_CONST) || next + sizeof(L) > f.code.size()) return false;
+    if (!take(F64_CONST) || at + sizeof(L) > code.size()) return 0;
     L bits;
-    memcpy(&bits, c + next, sizeof(bits)), next += sizeof(bits);
-    if (bits != 0x7ff8000000000000ull) return false;
+    memcpy(&bits, c + at, sizeof(bits)), at += sizeof(bits);
+    if (bits != 0x7ff8000000000000ull) return 0;
   }
-  if (!take(LOCAL_GET) || uleb(c, next) != temporary || !take(LOCAL_GET) || uleb(c, next) != temporary ||
-      !take(single ? F32_EQ : F64_EQ) || !take(SELECT)) return false;
-  f.side[out] = temporary;
-  c[out++] = single ? CANONICAL_F32 : op == F64_PROMOTE_F32 ? CANONICAL_PROMOTE_F32 : CANONICAL_F64;
-  pc = next;
-  return true;
+  if (!take(LOCAL_GET) || uleb(c, at) != temporary || !take(LOCAL_GET) || uleb(c, at) != temporary ||
+      !take(single ? F32_EQ : F64_EQ) || !take(SELECT)) return 0;
+  next = at;
+  return single ? CANONICAL_F32 : promote ? CANONICAL_PROMOTE_F32 : CANONICAL_F64;
 }
 
 bool hasCatch(const std::vector<uint8_t>& code, u32 pc) {
@@ -425,7 +432,15 @@ void prepare(IFn& f) {  // the locals' count and the compact instructions, with 
     // Values on the interpreter stack already carry their exact bits. A
     // compiled frame's SP synchronization is also redundant here.
     if (op == NOP || op == I32_REINTERPRET_F32 || op == F32_REINTERPRET_I32 || op == I64_REINTERPRET || op == F64_REINTERPRET) continue;
-    if ((op == LOCAL_TEE || op == F64_PROMOTE_F32) && compactCanonicalNaN(f, op, at, pc, out)) continue;
+    if (op == LOCAL_TEE || op == F64_PROMOTE_F32) {
+      u32 next = at, temporary;
+      if (uint8_t compact = canonicalNaN(f.code, next, temporary)) {
+        f.side[out] = temporary;
+        c[out++] = compact;
+        pc = next;
+        continue;
+      }
+    }
     if (op == LOCAL_GET && c[at + 1] == FP && pc < f.code.size() && c[pc] == GLOBAL_SET) {
       u32 after = pc + 1;
       if (uleb(c, after) == 0) { pc = after; continue; }
@@ -565,10 +580,12 @@ template <class T> inline T ld(I a) { T v; memcpy(&v, (void*)(uintptr_t)a, sizeo
 template <class T> inline void st(I a, T v) { memcpy((void*)(uintptr_t)a, &v, sizeof v); }
 inline double fd(L x) { return std::bit_cast<double>(x); }
 inline L df(double d) { return std::bit_cast<L>(d); }
-inline double floorQuotient(const NumberOp& n, L* loc, double a, double b) {
-  double q = a / b;
-  if (n.quotient != operandStack) loc[n.quotient] = df(q);
-  return std::floor(q);
+inline L canonicalDouble(L bits) {
+  return (bits & 0x7fffffffffffffffull) > 0x7ff0000000000000ull ? 0x7ff8000000000000ull : bits;
+}
+inline double floorNumber(const NumberOp& n, L* loc, double result) {
+  if (n.unrounded != operandStack) loc[n.unrounded] = df(result);
+  return std::floor(result);
 }
 inline float fs(L x) { return std::bit_cast<float>((I)x); }
 inline I sf(float f) { return std::bit_cast<I>(f); }
@@ -753,8 +770,10 @@ int run(Frame& fr, u32 pc, int base) {
       NUMBER(NUMBER_GE, a >= b)
       NUMBER(NUMBER_FLOOR, df(std::floor(a)))
       NUMBER(NUMBER_NEG, df(-a))
-      NUMBER(NUMBER_DIV_FLOOR, df(floorQuotient(n, loc, a, b)))
-      NUMBER(NUMBER_NEG_DIV_FLOOR, df(-floorQuotient(n, loc, a, b)))
+      NUMBER(NUMBER_DIV_FLOOR, df(floorNumber(n, loc, a / b)))
+      NUMBER(NUMBER_NEG_DIV_FLOOR, df(-floorNumber(n, loc, a / b)))
+      NUMBER(NUMBER_ADD_FLOOR, df(floorNumber(n, loc, a + b)))
+      NUMBER(NUMBER_NEG_ADD_FLOOR, df(-floorNumber(n, loc, a + b)))
       case WORD_LOAD: {
         const WordLoad& load = f.wordLoads[f.side[pc - 1]];
         I address = (I)loc[load.base] + load.offset;
@@ -763,13 +782,18 @@ int run(Frame& fr, u32 pc, int base) {
           I index = load.indexKind == IndexKind::Number ? (I)fd(raw) : (I)raw;
           address += index << load.shift;
         }
-        I word = load.byte ? ld<uint8_t>(address) : ld<I>(address);
+        bool wide = load.result == LoadResult::Double || load.result == LoadResult::CanonicalDouble;
+        L word = wide ? ld<L>(address) : load.byte ? ld<uint8_t>(address) : ld<I>(address);
         L result = word;
         switch (load.result) {
-          case LoadResult::Word: break;
+          case LoadResult::Word: case LoadResult::Double: break;
+          case LoadResult::CanonicalDouble:
+            loc[load.temporary] = word;
+            result = canonicalDouble(word);
+            break;
           case LoadResult::SignedWord: result = (int64_t)(int32_t)word; break;
           case LoadResult::SignedNumber: result = df((double)(int32_t)word); break;
-          case LoadResult::UnsignedNumber: result = df((double)word); break;
+          case LoadResult::UnsignedNumber: result = df((double)(I)word); break;
         }
         if (load.destination == operandStack) PUSH(result);
         else loc[load.destination] = result;
@@ -784,7 +808,7 @@ int run(Frame& fr, u32 pc, int base) {
       case CANONICAL_F64: case CANONICAL_PROMOTE_F32: {
         L raw = op == CANONICAL_PROMOTE_F32 ? df((double)fs(TOP)) : TOP;
         loc[f.side[pc - 1]] = raw;
-        TOP = (raw & 0x7fffffffffffffffull) > 0x7ff0000000000000ull ? 0x7ff8000000000000ull : raw;
+        TOP = canonicalDouble(raw);
         break;
       }
       case WORD_BINOP: {

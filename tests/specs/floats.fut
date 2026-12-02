@@ -82,6 +82,22 @@ test "hot floor divisions preserve the quotient, NaNs and signed zero" {
   expect 1 / negatedFloorDivision(0, 2) == -1 / 0
 }
 
+fn negatedFloorSum(x: num, y: num): num { return -floor(x + y) }
+fn floorAndSum(x: num, y: num): num {
+  var sum: num = x + y
+  return floor(sum) + sum
+}
+
+test "hot floor sums preserve the sum, NaNs and signed zero" {
+  for i in 0..24 {
+    expect negatedFloorSum(i, -0.125) == 1 - i
+    expect floorAndSum(i, 0.125) == 2 * i + 0.125
+  }
+  expect 1 / negatedFloorSum(0.0, 0.0) == -1 / 0
+  expect 1 / negatedFloorSum(-0.0, -0.0) == 1 / 0
+  expect floorAndSum(1 / 0, -1 / 0) != floorAndSum(1 / 0, -1 / 0)
+}
+
 fn singleBits(x: num): num { return f32Bits(x) }
 fn singleBitsPlus(x: num): num { return f32Bits(x) + 4294967295 }
 fn dynamicSingleBits(x): num { return f32Bits(x) }
