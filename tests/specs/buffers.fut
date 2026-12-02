@@ -327,6 +327,25 @@ fn transform32(x: f32s, y: f32s, n: num, k: f32) {
 }
 fn first64(x: f64s): num { return x[0] }
 
+fn floorRows(source: f64s, target: f64s, count: num, start: num, step: num, divisor: num) {
+  for i in 0..count { target[i] = floor((start + source[i] * step) / divisor) }
+}
+
+test "SIMD floor loops preserve signed zero, a scalar tail and overlap order" {
+  var source = f64s(36)
+  var target = f64s(35)
+  source[0] = -0.0
+  source[1] = 0 / 0
+  for i in 2..source.len() { source[i] = (i - 18) * 1.375 }
+  target.fill(123)
+  for i in 0..1001 { floorRows(source, target, 33, -0.0, 1, 2) }
+  expect 1 / target[0] < 0 && target[1] != target[1] && target[33] == 123
+  for i in 2..33 { expect target[i] == floor(source[i] / 2) }
+  source[0] = 10.25
+  floorRows(source, source.as(f64s, 8), 33, 0, 2, 1)
+  expect source[1] == 20 && source[2] == 40 && source[33] == 20 * 2 ** 32
+}
+
 test "SIMD buffer loops keep the scalar result and handle a tail" {
   var a = f32s(131)
   var b = f32s(131)

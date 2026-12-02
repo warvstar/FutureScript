@@ -208,7 +208,7 @@ inline bool isTerm(Op o) { return o == JMP || o == BRANCH || o == RET; }
 // iterations (no store before it).
 struct VNode {
   // Word operations keep the low 32 bits. A shift uses k for its immediate (bit 5: signed right shift).
-  enum Op : uint8_t { LOAD, INV, CONST, BIN, NEG, SQRT, STORE, CMP, AND, ANDN, OR, SEL, CHECK, ROUND, WCONST, WBIN, WCMP, WSEL } op;
+  enum Op : uint8_t { LOAD, INV, CONST, BIN, NEG, SQRT, STORE, CMP, AND, ANDN, OR, SEL, CHECK, ROUND, WCONST, WBIN, WCMP, WSEL, FLOOR } op;
   uint8_t sub = 0;
   int a = -1, b = -1, c = -1;
   int64_t k = 0;
@@ -234,7 +234,7 @@ struct VLoop {
           if (n.sub != 'f' && n.sub != 'd') return false;
           if (n.op == VNode::STORE && n.c >= 0 && n.sub == 'f' && !single) return false;
           break;
-        case VNode::INV: case VNode::CONST: case VNode::BIN: case VNode::NEG: case VNode::SQRT:
+        case VNode::INV: case VNode::CONST: case VNode::BIN: case VNode::NEG: case VNode::SQRT: case VNode::FLOOR:
         case VNode::CMP: case VNode::AND: case VNode::ANDN: case VNode::OR: case VNode::SEL: break;
         default: return false;
       }

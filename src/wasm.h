@@ -30,7 +30,7 @@ inline const char* const HSIG[NH] = {
     "ll:l", "lll:l", "ll:l", "lll:l", "llll:l", "llll:l", "llll:l", "il:l",    // WIDE .. VEC8
     "il:l", "il:l", "il:l", "il:l", ":",                                     // GPUTEX .. STACK_ONLY
     "l:l", "l:l", "ll:l", "l:l", "l:",                                        // PROFIN .. PROFLINE
-    "ll:l", "lll:l", "llll:l", "lll:l"};                                        // BUFVEC2 .. WORDLOOP
+    "ll:l", "lll:l", "llll:l", "lll:l"};                                        // BUFVEC2 .. BUFFERLOOP
 inline void uleb(std::vector<uint8_t>& o, uint64_t v) {
   do o.push_back(uint8_t((v & 0x7f) | (v > 0x7f ? 0x80 : 0))), v >>= 7;
   while (v);

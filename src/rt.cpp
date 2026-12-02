@@ -12,7 +12,7 @@
 #include <unordered_set>
 #include <time.h>
 #if __wasm__
-#include "word_loop.h"
+#include "buffer_loop.h"
 #include <wasm_simd128.h>
 extern "C" __attribute__((import_module("host"), import_name("pow"))) double host_pow(double, double);
 #else
@@ -1283,21 +1283,23 @@ static V rt_sum32(V address, int64_t start, int64_t limit, V initial) {
 // Run one decoded operation over several packets at a time. The compiler
 // leaves an incomplete packet and pending safepoints to the scalar loop.
 __attribute__((target("simd128")))
-static V rt_wordLoop(V address, int64_t start, int64_t limit) {
-  using namespace wordloop;
+static V rt_bufferLoop(V address, int64_t start, int64_t limit) {
+  using namespace bufferloop;
   const auto& plan = *(const Plan*)(uintptr_t)address;
   const auto* code = (const Node*)(&plan + 1);
-  constexpr int packetsPerBatch = 16, lanes = 4;
+  constexpr int packetsPerBatch = 16;
+  int lanes = (int)plan.lanes;
   v128_t slots[maxSlots][packetsPerBatch];
+  const v128_t nan = wasm_i64x2_splat(0x7ff8000000000000ll);
   int64_t current = start;
   while (current >= 0 && limit - current >= lanes && !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED)) {
     int packets = (int)std::min<int64_t>((limit - current) / lanes, packetsPerBatch);
-    for (uint64_t pc = 0; pc < plan.count; ++pc) {
+    for (uint32_t pc = 0; pc < plan.count; ++pc) {
       const Node& n = code[pc];
       v128_t* out = slots[n.dst];
       const v128_t* a = slots[n.a];
       const v128_t* b = slots[n.b];
-#define WORDMAP(opcode, expr) case opcode: for (int q = 0; q < packets; ++q) out[q] = expr; break
+#define MAP_PACKET(opcode, expr) case opcode: for (int q = 0; q < packets; ++q) out[q] = expr; break
       switch (n.op) {
         case LOAD: {
           int stride = 1 << n.b;
@@ -1334,22 +1336,53 @@ static V rt_wordLoop(V address, int64_t start, int64_t limit) {
           for (int q = 0; q < packets; ++q) wasm_v128_store(dst + q * lanes, b[q]);
           break;
         }
-        WORDMAP(SPLAT, wasm_i32x4_splat(n.imm));
-        WORDMAP(ADD, wasm_i32x4_add(a[q], b[q]));
-        WORDMAP(SUB, wasm_i32x4_sub(a[q], b[q]));
-        WORDMAP(MUL, wasm_i32x4_mul(a[q], b[q]));
-        WORDMAP(AND, wasm_v128_and(a[q], b[q]));
-        WORDMAP(AND_NOT, wasm_v128_andnot(b[q], a[q]));
-        WORDMAP(OR, wasm_v128_or(a[q], b[q]));
-        WORDMAP(XOR, wasm_v128_xor(a[q], b[q]));
-        WORDMAP(SHL, wasm_i32x4_shl(a[q], n.imm));
-        WORDMAP(SHR_S, wasm_i32x4_shr(a[q], n.imm));
-        WORDMAP(SHR_U, wasm_u32x4_shr(a[q], n.imm));
-        WORDMAP(EQ, wasm_i32x4_eq(a[q], b[q]));
-        WORDMAP(NE, wasm_i32x4_ne(a[q], b[q]));
-        WORDMAP(SELECT, wasm_v128_bitselect(b[q], slots[n.imm][q], a[q]));
+        case LOAD_F64: {
+          const double* src = (const double*)(uintptr_t)plan.bases[n.a] + current;
+          for (int q = 0; q < packets; ++q) {
+            v128_t value = wasm_v128_load(src + q * 2);
+            out[q] = n.imm ? wasm_v128_bitselect(value, nan, wasm_f64x2_eq(value, value)) : value;
+          }
+          break;
+        }
+        case STORE_F64: {
+          double* dst = (double*)(uintptr_t)plan.bases[n.a] + current;
+          for (int q = 0; q < packets; ++q, dst += 2) {
+            v128_t value = b[q];
+            if (n.imm) value = wasm_v128_bitselect(value, wasm_v128_load(dst), slots[n.imm - 1][q]);
+            wasm_v128_store(dst, value);
+          }
+          break;
+        }
+        MAP_PACKET(SPLAT, wasm_i32x4_splat(n.imm));
+        MAP_PACKET(ADD, wasm_i32x4_add(a[q], b[q]));
+        MAP_PACKET(SUB, wasm_i32x4_sub(a[q], b[q]));
+        MAP_PACKET(MUL, wasm_i32x4_mul(a[q], b[q]));
+        MAP_PACKET(AND, wasm_v128_and(a[q], b[q]));
+        MAP_PACKET(AND_NOT, wasm_v128_andnot(b[q], a[q]));
+        MAP_PACKET(OR, wasm_v128_or(a[q], b[q]));
+        MAP_PACKET(XOR, wasm_v128_xor(a[q], b[q]));
+        MAP_PACKET(SHL, wasm_i32x4_shl(a[q], n.imm));
+        MAP_PACKET(SHR_S, wasm_i32x4_shr(a[q], n.imm));
+        MAP_PACKET(SHR_U, wasm_u32x4_shr(a[q], n.imm));
+        MAP_PACKET(EQ, wasm_i32x4_eq(a[q], b[q]));
+        MAP_PACKET(NE, wasm_i32x4_ne(a[q], b[q]));
+        MAP_PACKET(SELECT, wasm_v128_bitselect(b[q], slots[n.imm][q], a[q]));
+        MAP_PACKET(SPLAT_F64, wasm_i64x2_splat(plan.constants[n.dst]));
+        MAP_PACKET(ADD_F64, wasm_f64x2_add(a[q], b[q]));
+        MAP_PACKET(SUB_F64, wasm_f64x2_sub(a[q], b[q]));
+        MAP_PACKET(MUL_F64, wasm_f64x2_mul(a[q], b[q]));
+        MAP_PACKET(DIV_F64, wasm_f64x2_div(a[q], b[q]));
+        MAP_PACKET(NEG_F64, wasm_f64x2_neg(a[q]));
+        MAP_PACKET(SQRT_F64, wasm_f64x2_sqrt(a[q]));
+        MAP_PACKET(FLOOR_F64, wasm_f64x2_floor(a[q]));
+        MAP_PACKET(EQ_F64, wasm_f64x2_eq(a[q], b[q]));
+        MAP_PACKET(NE_F64, wasm_f64x2_ne(a[q], b[q]));
+        MAP_PACKET(LT_F64, wasm_f64x2_lt(a[q], b[q]));
+        MAP_PACKET(GT_F64, wasm_f64x2_gt(a[q], b[q]));
+        MAP_PACKET(LE_F64, wasm_f64x2_le(a[q], b[q]));
+        MAP_PACKET(GE_F64, wasm_f64x2_ge(a[q], b[q]));
       }
-#undef WORDMAP
+#undef MAP_PACKET
     }
     current += lanes * packets;
   }
@@ -2402,7 +2435,7 @@ void rtInit() {
   h[H_STACK_ONLY] = (void*)rt_stack_only;
   h[H_SUM32] = (void*)rt_sum32;
 #if __wasm__
-  h[H_WORDLOOP] = (void*)rt_wordLoop;
+  h[H_BUFFERLOOP] = (void*)rt_bufferLoop;
 #endif
   h[H_NEWINST] = (void*)rt_newinst;
   h[H_BUFVEC2] = (void*)rt_bufvec2, h[H_BUFVEC3] = (void*)rt_bufvec3, h[H_BUFVEC4] = (void*)rt_bufvec4;

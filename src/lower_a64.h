@@ -872,6 +872,7 @@ struct Lower : Alloc {
           }
           case VN::NEG: E(0x6ea0f800 | wide | reg[n.a] << 5 | d); break;
           case VN::SQRT: E(0x6ea1f800 | wide | reg[n.a] << 5 | d); break;
+          case VN::FLOOR: E(0x4e219800 | wide | reg[n.a] << 5 | d); break;
           default: break;
         }
       }
