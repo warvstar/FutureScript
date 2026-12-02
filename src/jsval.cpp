@@ -84,7 +84,13 @@ static void enc(V v, std::string& o, int depth, bool references) {
   if (!references && (x->kind == K::Fn || x->kind == K::Clo || x->kind == K::Ref)) ERR("@argument json() expects data");
   switch (x->kind) {
     case K::Str: return quote(((Str*)x)->sv(), o);
-    case K::Wide: o += wideText((Wide*)x); return;  // (its digits exactly: JavaScript's JSON.parse reads past 2^53 to the nearest)
+    case K::Wide: o += wideText((Wide*)x); return;
+    case K::Vec: {  // [1, 2, 3]: its components
+      o += '[';
+      for (int i = 0; i < ((Vec*)x)->n(); i++) o += (i ? ", " : ""), o += toStr(box((double)((Vec*)x)->c[i]));
+      o += ']';
+      return;
+    }  // (its digits exactly: JavaScript's JSON.parse reads past 2^53 to the nearest)
     case K::List: {
       o += '[';
       bool first = true;

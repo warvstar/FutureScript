@@ -429,6 +429,26 @@ Step 3, under way:
 - Step 3.5, slice 5 (`fut check`). It compiles the entry and its imports without running top-level code, and the
   compiler goes on past an error, so it lists every [mix], [arity], [nil] and [match] (and the rest) in one run, each
   with its fix; exit 1 if any. README and spec say agents run it before the tests.
+
+Step 4, slice 1 (vectors as values, in the runtime; every tier through its helpers):
+- A vector is its own kind, `Vec` (`fut.h`: its f32s inline, cid its size), no longer an f32s: immutable, `==` by
+  value (and as a map key: `vecHash`), `typeOf` "vec3f", printed `vec3f(1, 0.1, 2)` (each f32's shortest digits),
+  json `[1, 0.1, 2]`. `len(v)`, `v[i]`, `for x in v`, swizzles, `v.length()` and the rest, elementwise `+ - * / %`
+  and `floor`/`sqrt` as before; `f32s(v)` converts. vec2h .. vec4h are the same kind on the CPU, their components
+  rounded to f16s. A matrix stays a list of its columns, each a `Vec`. freeze copies one (or shares it where it is
+  found), isolates send it (tag '4'), images keep it.
+- `v.x = e`, `v.x += e`, `v[i] = e` on a variable make it a new vector, as gpu fns already did: a local, global or
+  captured var declared a vector (`vec@set`/`vec@at`), or an untyped one whose value is a vecNf(...) call
+  (`vec@put`/`vec@putAt`, which set an object's field or element instead if it has since been given one). A vector
+  another variable holds doesn't change. Elsewhere (`box.p.x = 3`, a var of unknown value) it raises
+  "a vector is a value", saying what to write. A gpu fn's storage write gives its group a new vector, so a variable
+  that held the old one keeps it (`gpu_eval.cpp`'s `update` no longer writes in place); the one test relying on that
+  changed.
+- A loop `p = p + d * 0.5; p.x += 0.0001` on vec3fs 304 -> 91 ms (a `Vec` is one small cell; an f32s was a handle
+  and a malloc'd buffer). Benchmarks level. `tests/specs/gpu_fns.fut`.
+- Not yet: an IR vector kind (step 4b: components in registers, no cell per operation); matrices as values (still
+  lists, so `m[0] = v` changes a shared one); a field's `v.x = e`; a typed field or list element of vectors still
+  checks the kind through the helper.
 ## Migration
 
 | Change | What it breaks here | Tool |
@@ -437,7 +457,7 @@ Step 3, under way:
 | `num` is `f32` in gpu fns | 230 in the 11 files with gpu fns, and 61 lines of gpu source in test strings (the rest of the estimate's 468 was plain code), and the `type`s CPU and GPU share (`std/rays`, `std/mesh`: their versions bumped) | done: `fut check --fix`; a note (`gpu-num`) for a release, then an error |
 | u32 `-` `/` integer in gpu fns | code that relied on `0 - 1` stopping at 0; `minus` becomes dead | a note on each u32 `-` for a release |
 | `[mix]` in gpu fns | implicit f32/u32 arithmetic: 29 test lines, none in std (f32-to-u32 stores still convert: see step 3's rest) | the error's fix |
-| Vectors stop being f32s | `std/rays/rays.fut:539-544` and `:1068` (check `typeOf == "f32s"`), `std/gpu/gpu.fut:128-130` (`Layout.pack`), `gpu_eval.cpp:596-613` (writes a storage vector in place for its holders); `typeOf`, printing, `==` | by hand; small |
+| Vectors stop being f32s | `std/rays/rays.fut:540` and `:1068` (checked `typeOf == "f32s"`), `gpu_eval.cpp`'s `update` (wrote a storage vector in place for its holders), 6 lines of `tests/specs/gpu_fns.fut`; `Layout.pack` reads `v.len()` and `v[j]`, which work | done, by hand |
 | Exact u64/i64 | `typeOf` says `"u64"`; untyped `k + 1` raises; `opt_typed.fut`'s sum took `num(...)` | done; the error says how |
 | Builtins `u32() i32() f32() num()` | `bench/ts/js.fut:15` defines `i32`, `tools/wasm-reloc/cases/*` define `f32` | check user fns may shadow builtins |
 

@@ -142,7 +142,7 @@ inline V box(double d) { return std::bit_cast<V>(d); }
 inline V boxb(bool b) { return b ? TRUE_ : FALSE_; }
 
 // ---- heap objects (no vtables: JIT code reads Inst fields at fixed offsets) ----
-enum class K : uint8_t { Str, List, Fn, Class, Inst, Map, Clo, Fiber, Ref, Chan, Task, Buf, Wide, Free = 0xff };
+enum class K : uint8_t { Str, List, Fn, Class, Inst, Map, Clo, Fiber, Ref, Chan, Task, Buf, Wide, Vec, Free = 0xff };
 // For an Inst, `nslots` and `cid` (its class id) are in the header and are zero for every other kind, so one
 // 64-bit compare of the header checks kind, class and slot count together (the field inline cache).
 // `zero` stays 0 for that compare (mark bits live in the GC's side bitmap, not here).
@@ -322,6 +322,11 @@ double wideNum(const Wide*);                // the nearest double
 std::string wideText(const Wide*);
 bool wideEqual(V a, V b);                   // a is a Wide: b the same whole number (a Wide of either kind, a number)
 u32 wideHash(const Wide*);                  // as a number of its value hashes, where one holds it exactly
+// A vector, vec2f .. vec4f (docs/typing.md, step 4): a value, as in gpu fns: immutable, no identity, == by value, its
+// components f32s inline (cid: how many, 2 to 4). vec2h .. vec4h are ones whose components are f16s' values (on the
+// CPU the same kind: typeOf "vec3f"). v.x = e on a variable makes a new one; f32s(v) converts.
+struct Vec : Obj { static constexpr K KIND = K::Vec; float c[4]; int n() const { return (int)cid; } };
+V newVec(const float* c, int n);
 void wideInit();                            // u64(x), i64(x)
 struct Clo : Obj { static constexpr K KIND = K::Clo; Fn* fn; u32 n; V* env() { return (V*)(this + 1); } };
 // A fiber runs a function on a stack of its own; `yield` switches back to whoever resumed it.
@@ -368,6 +373,7 @@ constexpr int INST_SLOTS = offsetof(Inst, slots), CLO_ENV = sizeof(Clo), CLS_IHD
 inline Obj* obj(V v) { return (Obj*)(v & ADDR); }
 inline V box(Obj* o) { return (V)o | PTR; }
 inline bool is(V v, K k) { return isObj(v) && obj(v)->kind == k; }
+inline bool isVecOf(V v, int n = 0) { return is(v, K::Vec) && (!n || (int)obj(v)->cid == n); }  // a vector (of n)
 template <class T> T* as(V v) { return (T*)obj(v); }
 // Small objects are rounded up to a size class; each 64KB page holds cells of one class. Bigger ones get pages of their own.
 inline constexpr u32 sizeClasses[] = {16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 4096, 8192, 16384};

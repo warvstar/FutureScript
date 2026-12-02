@@ -596,7 +596,7 @@ struct Run {
     if (bytes < (size_t)sizeB(n.ty)) ERR("@argument %s is %ld bytes: a %s is %d", what(n).c_str(), (long)bytes, tyName(u, n.ty), sizeB(n.ty));
     return p;
   }
-  // old, a fut value of type t, set to w where it is (a struct's fields, a vector's or matrix's numbers), so whatever else
+  // old, a fut value of type t, set to w where it is (a struct's fields, a matrix's columns), so whatever else
   // holds it sees it set, as it would see a storage buffer; what can't be (a number) is a new value, which the caller puts
   V update(V old, int t, const W* w) {
     if (isStruct(t) && is(old, K::Map)) {
@@ -609,10 +609,6 @@ struct Run {
         if ((V)nf != f) mapPut(as<Map>(old), name, (V)nf);
         o += words(ft);
       }
-      return old;
-    }
-    if (isVec(t) && is(old, K::Buf) && as<Buf>(old)->et == 'f' && as<Buf>(old)->n == (size_t)size(t)) {
-      memcpy(as<Buf>(old)->p, w, 4 * size(t));
       return old;
     }
     if (isMat(t) && is(old, K::List) && as<List>(old)->v().size() == (size_t)size(t)) {
@@ -2002,8 +1998,8 @@ void wordsOf(const Unit& u, Run& r, V v, int t, W* out, Why what) {
   }
   if (isVec(t)) {
     int k = size(t);
-    if (!is(v, K::Buf) || as<Buf>(v)->et != 'f' || as<Buf>(v)->n != (size_t)k) bad(tyName(u, t));
-    memcpy(out, as<Buf>(v)->p, 4 * k);
+    if (!isVecOf(v, k)) bad(tyName(u, t));
+    memcpy(out, as<::Vec>(v)->c, 4 * k);
     if (isHalf(t)) for (int i = 0; i < k; i++) out[i] = roundHalf(out[i]);
     return;
   }
@@ -2012,8 +2008,8 @@ void wordsOf(const Unit& u, Run& r, V v, int t, W* out, Why what) {
     if (!is(v, K::List) || as<List>(v)->v().size() != (size_t)k) bad(tyName(u, t));
     for (int c = 0; c < k; c++) {
       V col = as<List>(v)->v()[c];
-      if (!is(col, K::Buf) || as<Buf>(col)->et != 'f' || as<Buf>(col)->n != (size_t)k) bad(tyName(u, t));
-      memcpy(out + c * k, as<Buf>(col)->p, 4 * k);
+      if (!isVecOf(col, k)) bad(tyName(u, t));
+      memcpy(out + c * k, as<::Vec>(col)->c, 4 * k);
     }
     return;
   }
@@ -2034,11 +2030,7 @@ V valueOf(const Unit& u, Run& r, int t, const W* w) {
   if (t == I32) return box((double)(int32_t)*w);
   if (isWide(t)) return newWide(U64of(w), t == I64);
   if (t == BOOL) return boxb(*w);
-  if (isVec(t)) {
-    Buf* b = newBuf('f', size(t));
-    memcpy(b->p, w, 4 * size(t));
-    return box(b);
-  }
+  if (isVec(t)) return newVec((const float*)w, size(t));
   if (isMat(t)) {
     int k = size(t);
     List* l = make<List>();
@@ -3194,10 +3186,9 @@ V n_same(V x) { return x; }
 V n_same2(V x, V) { return x; }
 V n_elect() { return TRUE_; }
 V n_filled(V x, float v) {  // x's shape (a number, or a vector), each number v
-  if (!is(x, K::Buf)) return box((double)v);
-  Buf* b = newBuf('f', as<Buf>(x)->n);
-  for (size_t i = 0; i < b->n; i++) ((float*)b->p)[i] = v;
-  return box(b);
+  if (!is(x, K::Vec)) return box((double)v);
+  float c[4] = {v, v, v, v};
+  return newVec(c, as<::Vec>(x)->n());
 }
 V n_none(V x) { return n_filled(x, 0); }  // an exclusive add's, of none before it
 V n_ones(V x) { return n_filled(x, 1); }  // an exclusive product's

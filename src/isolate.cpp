@@ -603,6 +603,7 @@ struct Writer {
     switch (o->kind) {
       case K::Str: m.b += 's', raw(((Str*)o)->len), m.b.append(((Str*)o)->sv()); break;
       case K::Wide: m.b += 'w', raw((uint8_t)((Wide*)o)->sign()), raw(((Wide*)o)->v); break;
+      case K::Vec: m.b += '4', raw((uint8_t)((Vec*)o)->n()); for (int i = 0; i < ((Vec*)o)->n(); i++) raw(((Vec*)o)->c[i]); break;
       case K::List: {
         auto& l = ((List*)o)->v();
         m.b += 'l', raw((u32)l.size());
@@ -705,6 +706,7 @@ struct Reader {
         return r;
       }
       case 'w': { bool sign = raw<uint8_t>(); return keep(obj(newWide(raw<uint64_t>(), sign))); }
+      case '4': { int n = raw<uint8_t>(); float c[4] = {}; for (int i = 0; i < n && i < 4; i++) c[i] = raw<float>(); return keep(obj(newVec(c, n))); }
       case 'B': { V h = bufGive(m.bufs[raw<u32>()]); return keep(obj(h)); }
       case 'D': return keep(obj(bufElsewhere()));
       case 'L': { V h = bufLend(m.bufs[raw<u32>()]); return keep(obj(h)); }

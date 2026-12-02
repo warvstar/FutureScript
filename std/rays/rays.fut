@@ -537,7 +537,7 @@ fn geometryOf(words: u32s, kind: str, structure: str, count: num, nodes: num, cl
 }
 
 fn pointOf(p, what: str, out: f64s, at: num) {
-  if typeOf(p) != "f32s" || p.len() != 3 { throw "{what} is a vec3f, got {typeOf(p)}" }
+  if typeOf(p) != "vec3f" { throw "{what} is a vec3f, got {typeOf(p)}" }
   for k in 0..3 {
     if !finite(p[k]) { throw "{what} isn't finite" }
     out[at + k] = p[k]
@@ -1065,7 +1065,7 @@ pub fn scene(d): map {
         for r in 0..3 { for col in 0..4 { m.push(0) } }
         for col in 0..4 {
           var cv = t[col]
-          if typeOf(cv) != "f32s" || cv.len() != 4 { throw "rays.scene: an instance's transform is a mat4x4f (4 columns of 4), got {typeOf(cv)}" }
+          if typeOf(cv) != "vec4f" { throw "rays.scene: an instance's transform is a mat4x4f (4 columns of 4), got {typeOf(cv)}" }
           for r in 0..3 { m[4 * r + col] = cv[r] }
         }
         var det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8])

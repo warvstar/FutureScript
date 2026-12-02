@@ -106,6 +106,11 @@ template <char ET> V n_buf(V a) {
     for (size_t i = 0; i < s->n; i++) put(ET, as<Buf>(h)->p, i, bufGet(s, i));
     return h;
   }
+  if (is(a, K::Vec)) {  // f32s(v): a vector's components
+    V h = handle(alloc(ET, as<Vec>(a)->n()));
+    for (int i = 0; i < as<Vec>(a)->n(); i++) put(ET, as<Buf>(h)->p, (size_t)i, box((double)as<Vec>(a)->c[i]));
+    return h;
+  }
   if (ET == 'b' && is(a, K::Str)) {  // u8s(s): its bytes, as they are
     std::string_view t = as<Str>(a)->sv();
     V h = handle(alloc(ET, t.size()));

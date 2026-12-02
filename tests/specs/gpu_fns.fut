@@ -9,7 +9,7 @@ fn compileErr(src) { return run({source: src}).err }
 test "vectors: made, read, swizzled, and computed elementwise" {
   var a = vec2f(1, 2)
   var b = vec2f(3, 5)
-  expect a + b == vec2f(4, 7)  // (a top-level == compares contents; inside && it asks: the same object?)
+  expect a + b == vec2f(4, 7)  // (a vector is a value: == compares its components, anywhere)
   expect a * 2 == vec2f(2, 4)
   expect 1 - a == vec2f(0, -1)
   expect -b == vec2f(-3, -5)
@@ -24,16 +24,22 @@ test "vectors: made, read, swizzled, and computed elementwise" {
   expect vec3f(3, 0, 4).length() == 5 && a.dot(b) == 13
   expect vec2f(3, 4).normalize() == vec2f(0.6, 0.8)
   expect vec3f(1, 0, 0).cross(vec3f(0, 1, 0)) == vec3f(0, 0, 1)
-  expect err(fn() { a.z }).has(".z of an f32s of 2")
-  expect err(fn() { a + c }).has("f32s of different lengths: 2 and 4")
+  expect a == vec2f(1, 2) && a != vec2f(1, 3) && typeOf(a) == "vec2f" && "{c}" == "vec4f(1, 2, 3, 4)"
+  var each = []
+  for x in a { each.push(x * 10) }
+  expect len(c) == 4 && c[3] == 4 && each == [10, 20] && f32s(a) == f32s([1, 2])
+  expect {vec2f(1, 2): "k"}[a] == "k"  // (by value, as a map's key too)
+  expect freeze({p: a}).p == a && json(a) == "[1, 2]"
+  expect err(fn() { a.z }).has(".z of a vec2f: it has no z")
+  expect err(fn() { a + c }).has("vectors of different sizes: vec2f and vec4f")
   expect err(fn() { a.q }).has("has no field 'q'")
 }
 
-test "vec2f, vec3f and vec4f are types: an f32s of that length" {
+test "vec2f, vec3f and vec4f are types: a vector of that size" {
   var f = fn(v: vec3f): vec3f { return v * 2 }
   expect f(vec3f(1, 2, 3)) == vec3f(2, 4, 6)
   expect err(fn() { f(vec2f(1, 2)) }).has("must be vec3f")
-  expect err(fn() { f(f32s(3)) }) == ""
+  expect err(fn() { f(f32s(3)) }).has("must be vec3f")  // (an f32s is a buffer: f32s(v) and vec3f(...) convert)
 }
 
 gpu fn wave(x: f32, t: f32): f32 {
@@ -166,7 +172,17 @@ test "structs, matrices and v.x = e: the same on the CPU as in WGSL" {
   expect w.wgsl.has("var l_m: mat3x3f = (gpu_fns_turn(l_a) * gpu_fns_turn(0.0));")
   expect w.wgsl.has("return Box((l_m * l_p), l_size, l_b.lit);")
   expect wgsl(turn).wgsl.has("var l_c: f32 = cos(l_a);\n  var l_s: f32 = sin(l_a);")
-  expect err(fn() { var v = vec2f(1, 2)  v.x = 3 }).has("cannot set field 'x' on f32s")  // only in a gpu fn
+  // v.x = e on a variable: it becomes a new vector, as in a gpu fn; a vector another variable holds doesn't change
+  var v = vec2f(1, 2)
+  var u = v
+  v.x = 3
+  v[1] += 1
+  expect v == vec2f(3, 3) && u == vec2f(1, 2)
+  var t: vec3f = vec3f(0)
+  t.z = 5
+  expect t == vec3f(0, 0, 5)
+  var bx = {p: vec2f(1, 2)}
+  expect err(fn() { bx.p.x = 3 }).has("a vector is a value")  // (a field's: write bx.p = vec2f(3, bx.p.y))
 }
 
 test "structs and matrices: what doesn't mean the same on both is a compile error" {
@@ -260,7 +276,7 @@ test "math.fract, floor of a vector and v.distance(w): the same on the CPU as in
   expect cellOf(vec3f(0.3, 0.6, -0.1)) == math.fract(vec3f(1, 2, -1) * 0.37)
   expect wgsl(cellOf).wgsl.has("return fract((floor((l_p * 4.0)) * 0.37));")
   expect vec2f(3, 4).distance(vec2f(0, 0)) == 5 && vec3f(1, 2, 3).distance(vec3f(1, 2, 3)) == 0
-  expect err(fn() { vec2f(0, 0).distance(vec3f(0, 0, 0)) }).has("different lengths")
+  expect err(fn() { vec2f(0, 0).distance(vec3f(0, 0, 0)) }).has("different sizes")
   expect ripple(vec2f(3, 4), vec2f(0, 0.5)) == 0.2195444107055664  // in f32, as the GPU has it (in doubles, 0.2195444572...)
   expect wgsl(ripple).wgsl.has("return fract((distance(l_p, l_center) * 2.0));")
 }
@@ -360,7 +376,7 @@ test "local lists: f32s(n), u32s(n), i32s(n) and [a, b], indexed and set" {
   expect compileErr("gpu fn f(): f32 \{ var a = f32s(0); return a[0] }").has("f32s() in a gpu fn takes how many, a whole number from 1 to 65536")
   expect compileErr("gpu fn f(): u32 \{ var a: list<u32> = f32s(2); return a[0] }").has("this var is a list<u32>, and f32s() makes f32s")
   expect compileErr("gpu fn f(): f32 \{ var a = [vec2f(0)]; a[0].x = 1; return a[0].y }").has("sets a vector's component or a list's whole element")
-  expect pick(2) == 3 && err(fn() { pick(3) }).has("index 3 of a list of 3 (") && err(fn() { pick(3) }).has("gpu_fns.fut:346, in gpu fn pick)")
+  expect pick(2) == 3 && err(fn() { pick(3) }).has("index 3 of a list of 3 (") && err(fn() { pick(3) }).has("gpu_fns.fut:362, in gpu fn pick)")
 }
 
 // Entry points: gpu vertex fn, gpu fragment fn and gpu compute(x, y, z) fn take the GPU's built-ins (VertexIn,
@@ -493,7 +509,7 @@ test "groups: resources an entry point reads and sets, on the CPU a map of their
   var mean = tally.mean
   var k = {tally: tally, n: 4, motes: [mote]}
   keep({x: 0, y: 0, z: 0, local: 0}, k)
-  expect tally == {count: 6, mean: vec2f(0, 3)} && mean == vec2f(0, 3)  // set where they are
+  expect tally == {count: 6, mean: vec2f(0, 3)} && mean == vec2f(0, 0)  // set where they are (a vector is a value: mean keeps its own)
   expect mote.hits == 10 && k.n == 6  // (a number is set in the group)
   var kw = wgsl(keep).wgsl
   expect kw.has("  gpu_fns_note(0u);\n  gpu_fns_take();\n") && kw.has("var<storage, read_write> Keep_n: u32;")

@@ -2696,7 +2696,7 @@ struct Compiler : Gen, Namespaces {
           v = {};
         } else {
           expect(']'), v = {LV_INDEX, t}, v.path = addPath(elemOf, AT);
-          if (uint64_t d = typeResolve(varType(F, base).first); (d & 15) == TY_BUF && !(d & TY_OPT)) v.et = char(d >> 8);
+          if (uint64_t d = typeResolve(varType(F, base).first); (d & 15) == TY_BUF && !(d & TY_OPT) && !(d >> 16 & 255)) v.et = char(d >> 8);
           if (F->parVar >= 0 && (base.k == LV_CAP || base.k == LV_GLOBAL))  // from outside a parallel for's body
             v.b = base.k == LV_CAP ? base.a + 1 : -(base.a + 1), v.own = true, parBase = varName(base);
         }
@@ -3041,6 +3041,8 @@ struct Compiler : Gen, Namespaces {
             if (nav && init && v.p == nav->ctorStart && prevEnd == nav->ctorEnd)
               if (int id = Navigation::get(nav->globals, sym); id >= 0) nav->constructors[id] = nav->ctorClass;
             if (gpuFreeze) gpuFreeze = false, callNative("freeze", true);
+            if (!ty.code && init && v.t == T_ID && vecSize(v.sym)) vecGlobals.insert(sym);
+            else vecGlobals.erase(sym);
             return gmem(0, global(sym).slot, true), false;
           }
           int site = ty.code ? typeSite(what, ty.text) : -1;
@@ -3052,6 +3054,7 @@ struct Compiler : Gen, Namespaces {
             it->path = 0, it->made = false;
             effAssigned(s);
             it->ty = ty.code, it->site = site, it->num = isNum;
+            it->vec = !ty.code && init && v.t == T_ID && vecSize(v.sym);
             setNil(it->home, (ty.code & TY_OPT) && (!init || nilValue(v)));
             if (nav) {
               it->symbol = indexLocal(n, "var", written, it->symbol);
@@ -3063,6 +3066,7 @@ struct Compiler : Gen, Namespaces {
           if (stl(0, h), num) prove(h);
           char valueKind = initKind;
           F->locals.push_back({s, h, isNum, ty.code, site});
+          F->locals.back().vec = !ty.code && init && v.t == T_ID && vecSize(v.sym);
           F->locals.back().path = addPath(path, -1), F->locals.back().made = made;
           setNil(h, !tiering && (ty.code & TY_OPT) && (!init || nilValue(v)));
           if (!ty.code && init && !tiering) {  // untyped: what its value is known to be, for checks only (what runs is unchanged)
@@ -3143,23 +3147,52 @@ struct Compiler : Gen, Namespaces {
         case S_handle: if (peekIs('{') && !peek().nl) return next(), handleStmt(), false; break;
         case S_match: if (isMatch()) return next(), matchStmt(), false; break;
       }
-    if (gpuBody && at(T_ID) && cur.sym >= NKW) {  // v.x = e, v[i] = e (v a local vector): v = a copy with that changed
+    // v.x = e, v[i] = e (v a local vector: any in a gpu fn's body, else one declared a vector): v = a new vector with
+    // that changed (a vector is a value, docs/typing.md)
+    bool lenient = false;  // an untyped var vec3f(...) made: vec@put, which sets an object's field if it holds one
+    auto isVecVar = [&](LV lv) {
+      if ((lv.k != LV_LOCAL && lv.k != LV_GLOBAL && lv.k != LV_CAP) || lv.ro || F->parVar >= 0) return false;
+      if (gpuBody) return lv.k == LV_LOCAL;
+      uint64_t d = typeResolve(varType(F, lv).first);
+      if ((d & 15) == TY_BUF && !(d & TY_OPT) && (d >> 16 & 255)) return true;
+      if (lv.k == LV_GLOBAL) return lenient = vecGlobals.count(lv.b) > 0;
+      if (lv.k == LV_LOCAL)
+        for (auto& l : F->locals) if (l.home == lv.a && l.sym == cur.sym && l.vec) return lenient = true;
+      return false;
+    };
+    auto vecStore = [&](LV lv) {
+      if (lv.k == LV_LOCAL) {
+        if (Fun::Local* l = pathLocal(F, lv)) effAssigned(l->sym);
+        stl(0, lv.a);
+      } else if (lv.k == LV_GLOBAL) gmem(0, lv.a, true);
+      else effAssigned(F->caps[lv.a].first), capStore(lv.a);
+    };
+    auto vecVar = [&]() {  // the variable cur names: a local or captured one, else a top-level var
+      LV lv = resolve(F, cur.sym);
+      if (lv.k != LV_NONE || gpuBody) return lv;
+      int q = qualify(cur.sym);
+      Global* g = findGlobal(q);
+      return g && g->kind == 'v' && !gpuVarSyms.count(q) ? LV{LV_GLOBAL, g->slot, q, false} : LV{LV_NONE};
+    };
+    if (at(T_ID) && cur.sym >= NKW) {
       Lexer s = lx;
       Tok d = s.next(), f = s.next(), o = s.next();
-      LV lv = d.t == '.' && f.t == T_ID && (o.t == '=' || (o.t >= T_ADDEQ && o.t <= T_DIVEQ)) ? resolve(F, cur.sym) : LV{LV_NONE};
-      if (lv.k == LV_LOCAL) {
+      LV lv = d.t == '.' && f.t == T_ID && (o.t == '=' || (o.t >= T_ADDEQ && o.t <= T_DIVEQ)) ? vecVar() : LV{LV_NONE};
+      if (isVecVar(lv)) {
+        LV lv0 = lv;
         next(), next(), next(), next();
         int base = slot(), a = slot(), b = slot(), c = slot(), e = slot();
         expr(), st(0, e);
         imm(0, box((double)(o.t == '=' ? -1 : O_ADD + (o.t - T_ADDEQ)))), st(0, c);
         imm(0, box((double)f.sym)), st(0, b);
-        ldl(0, lv.a), st(0, a);
-        internalCall("vec@set", base, 4);
-        stl(0, lv.a);
+        load(lv), st(0, a);
+        internalCall(lenient ? "vec@put" : "vec@set", base, 4);
+        vecStore(lv0);
         return false;
       }
-      lv = d.t == '[' ? resolve(F, cur.sym) : LV{LV_NONE};
-      if (lv.k == LV_LOCAL) {  // v[i] = e: v = vec@at(v, i, op, e)
+      lv = d.t == '[' ? vecVar() : LV{LV_NONE};
+      if (isVecVar(lv)) {  // v[i] = e: v = vec@at(v, i, op, e)
+        LV lv0 = lv;
         next(), next();
         int base = slot(), a = slot(), b = slot(), c = slot(), e = slot();
         expr(), st(0, b);
@@ -3169,9 +3202,9 @@ struct Compiler : Gen, Namespaces {
         next();
         expr(), st(0, e);
         imm(0, box((double)(op == '=' ? -1 : O_ADD + (op - T_ADDEQ)))), st(0, c);
-        ldl(0, lv.a), st(0, a);
-        internalCall("vec@at", base, 4);
-        stl(0, lv.a);
+        load(lv), st(0, a);
+        internalCall(lenient ? "vec@putAt" : "vec@at", base, 4);
+        vecStore(lv0);
         return false;
       }
     }
@@ -3442,7 +3475,7 @@ struct Compiler : Gen, Namespaces {
       char et = 0;  // `for x in xs`, xs a var declared a buffer: its Buf::et (the optimizing tier's indexEt)
       if (cur.t == T_ID && peek().t == '{')
         if (LV r = resolve(F, cur.sym); r.k == LV_LOCAL || r.k == LV_CAP)
-          if (uint64_t d = typeResolve(varType(F, r).first); (d & 15) == TY_BUF && !(d & TY_OPT)) et = char(d >> 8);
+          if (uint64_t d = typeResolve(varType(F, r).first); (d & 15) == TY_BUF && !(d & TY_OPT) && !(d >> 16 & 255)) et = char(d >> 8);
       bool num = expr(1, tiering ? nullptr : &each);
       Loop lp;
       if (accept(T_DOTDOT)) {  // the bounds must be numbers (checked unless known)
@@ -4675,6 +4708,7 @@ struct Compiler : Gen, Namespaces {
     return a.t == T_ID && a.sym == gpu && b.t == T_ID && b.sym == K_var && !b.nl;
   }
   std::unordered_set<int> gpuVarSyms;  // qualified: they can't be assigned
+  std::unordered_set<int> vecGlobals;  // qualified: untyped top-level vars vec3f(...) made (v.x = e makes a new vector)
   bool gpuFreeze = false;               // the top-level var being compiled is a gpu var: freeze its value
   struct GpuDecl { std::string file; const char* src; size_t i; int q; };
   std::unordered_map<std::string, GpuFile> gpuFiles;  // by file: its gpu fns, gpu vars and types

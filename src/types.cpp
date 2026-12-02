@@ -93,7 +93,7 @@ static bool accepts(uint64_t t, V v, int depth, Tags* tags = nullptr, Where at =
     case TY_BOOL: return v == TRUE_ || v == FALSE_;
     case TY_LIST: return is(v, K::List);
     case TY_MAP: return is(v, K::Map);
-    case TY_BUF: return is(v, K::Buf) && as<Buf>(v)->et == char(t >> 8) && (!(t >> 16 & 255) || as<Buf>(v)->n == (t >> 16 & 255));  // vec2f: an f32s of 2
+    case TY_BUF: return (t >> 16 & 255) ? isVecOf(v, int(t >> 16 & 255)) : is(v, K::Buf) && as<Buf>(v)->et == char(t >> 8);  // vec2f: a Vec of 2
     case TY_FN: return is(v, K::Fn) || is(v, K::Clo);
     case TY_CLS: {
       if (!is(v, K::Inst)) return false;
@@ -141,9 +141,9 @@ static bool accepts(uint64_t t, V v, int depth, Tags* tags = nullptr, Where at =
                                         : at != IN && isNum(v) && num(v) >= 0 && num(v) < 18446744073709551616.0 && num(v) == std::trunc(num(v));
         case 'J': return is(v, K::Wide) ? as<Wide>(v)->sign() || !(as<Wide>(v)->v >> 63)
                                         : at != IN && isNum(v) && num(v) >= -9223372036854775808.0 && num(v) < 9223372036854775808.0 && num(v) == std::trunc(num(v));
-        case 'X': {  // a matrix: a list of its n columns, each an f32s of n
+        case 'X': {  // a matrix: a list of its n columns, each a vector of n
           if (!is(v, K::List) || as<List>(v)->v().size() != (size_t)d->n) return false;
-          for (V c : as<List>(v)->v()) if (!is(c, K::Buf) || as<Buf>(c)->et != 'f' || as<Buf>(c)->n != (size_t)d->n) return false;
+          for (V c : as<List>(v)->v()) if (!isVecOf(c, d->n)) return false;
           return true;
         }
         case 'L': {
