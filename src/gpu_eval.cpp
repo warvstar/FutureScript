@@ -3194,7 +3194,26 @@ static CpuDispatchMeetings::Failure compiledWorkgroups(const Unit& u, void* code
   }
   return {};
 }
-static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t workgroups, uint32_t size, uint32_t threads, uint32_t subgroup,
+static bool readsBeforeOneStore(const Unit& u) {
+  const Fn& fn = u.fns.back();
+  int stores = 0;
+  for (const Node& n : u.nodes) {
+    if (n.op == ASSIGN && ++stores > 1) return false;
+    if (n.op == CALL || n.op == FOR || n.op == WHILE || isSync(n) ||
+        (n.op == BUILTIN && (n.a == B_ATOMIC || isTextureOp(n.a)))) return false;
+    if (n.op != INDEX) continue;
+    const Node& base = u.nodes[u.kid(n, 0)];
+    if (base.op != FIELD || !isGroup(u.nodes[u.kid(base, 0)].ty)) continue;
+    const Node& index = u.nodes[u.kid(n, 1)];
+    if (index.op != FIELD || index.s != "x") return false;
+    const Node& id = u.nodes[u.kid(index, 0)];
+    if (id.op != LOCAL || id.a >= (int)fn.types.size() ||
+        !isStruct(id.ty) || u.structs[id.ty - STRUCT].name != "ComputeIn") return false;
+  }
+  return stores == 1;
+}
+static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t workgroups, uint32_t size,
+                             uint32_t threads, uint32_t subgroup, uint32_t lanes,
                              const uint32_t* grid, const W* input, const std::vector<V>& groups,
                              const std::vector<std::pair<int, int>>& given) {
   if (vm->txn || workgroups > UINT32_MAX / size) return false;
@@ -3218,8 +3237,9 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
   V uniformLeaves[MAX_CPU_LEAVES], *nextUniform = uniformLeaves;
   Run layout{u};
   bool boxedWrites = false, aggregateUniform = false, textures = false;
-  struct Extent { uint64_t start, end; bool writes; };
+  struct Extent { uint64_t start, end; size_t binding; bool writes; };
   std::vector<Extent> extents;
+  std::vector<size_t> snapshots;
   for (size_t i = 0; i < bindings.size(); ++i) {
     const auto& b = bindings[i];
     if (b.workgroupElements) {
@@ -3271,9 +3291,14 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
         if (!serial && binding.written) extent = std::min(bytes, count * stride);
       }
       uint64_t end = start + extent;
-      for (const Extent& e : extents)
-        if ((binding.written || e.writes) && start < e.end && e.start < end) return false;
-      extents.push_back({start, end, binding.written});
+      for (const Extent& e : extents) {
+        if ((!binding.written && !e.writes) || start >= e.end || e.start >= end) continue;
+        if (serial || threads != 1 || b.uniform || bindings[e.binding].uniform || (binding.written && e.writes)) return false;
+        if (snapshots.empty() && !readsBeforeOneStore(u)) return false;
+        size_t read = binding.written ? e.binding : i;
+        if (std::find(snapshots.begin(), snapshots.end(), read) == snapshots.end()) snapshots.push_back(read);
+      }
+      extents.push_back({start, end, i, binding.written});
       if (!b.uniform) {
         values[2 * i] = start;
         values[2 * i + 1] = elements;
@@ -3301,7 +3326,28 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
   V config = (V)(uintptr_t)resources.config.data();
   V frame[8] = {table, count, count, subgroup, 0, config};
   // Check all ranges before any worker or workgroup can write.
-  if ((coordinates || threads > 1) && vmEnter(code, frame) == ABSENT) return false;
+  if ((coordinates || threads > 1 || !snapshots.empty()) && vmEnter(code, frame) == ABSENT) return false;
+  if (!snapshots.empty()) {
+    struct Copy { size_t binding; V base; std::vector<W> bytes; };
+    std::vector<Copy> copies;
+    for (size_t i : snapshots) copies.push_back({i, values[2 * i]});
+    for (uint64_t first = 0; first < count; first += lanes) {
+      uint64_t end = std::min<uint64_t>(count, first + lanes);
+      for (Copy& copy : copies) {
+        size_t i = copy.binding, stride = bindings[i].layout.stride;
+        uint64_t length = values[2 * i + 1], at = std::min(first, length) * stride, stop = std::min(end, length) * stride;
+        size_t bytes = (size_t)(stop - at);
+        copy.bytes.resize((bytes + sizeof(W) - 1) / sizeof(W));
+        if (bytes) memcpy(copy.bytes.data(), (const void*)(uintptr_t)(copy.base + at), bytes);
+        // The range still indexes with global invocation IDs.
+        values[2 * i] = (V)(uintptr_t)copy.bytes.data() - at;
+      }
+      frame[1] = end, frame[2] = first;
+      vmEnter(code, frame);
+    }
+    if (verbose) fprintf(stderr, "[fut] gpu CPU: ran compiled batches over overlapping storage\n");
+    return true;
+  }
 #if GPU_THREADS
   if (threads > 1) {
     std::vector<CpuDispatchMeetings::Failure> failed(threads);
@@ -3486,9 +3532,9 @@ V n_gpuDispatch(V f, V o) {
   auto compiled = [&] {
     if (gang <= 1) return false;
     if (dispatchCode && count[1] == 1 && count[2] == 1 &&
-        compiledDispatch(u, dispatchCode, false, workgroups, size, threads, subgroup, count, in.data(), gs0, given)) return true;
+        compiledDispatch(u, dispatchCode, false, workgroups, size, threads, subgroup, gang, count, in.data(), gs0, given)) return true;
     return serialDispatchCode &&
-        compiledDispatch(u, serialDispatchCode, true, workgroups, size, threads, subgroup, count, in.data(), gs0, given);
+        compiledDispatch(u, serialDispatchCode, true, workgroups, size, threads, subgroup, gang, count, in.data(), gs0, given);
   };
   if (compiled()) return NIL;
 #if GPU_THREADS

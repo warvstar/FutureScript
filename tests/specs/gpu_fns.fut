@@ -1718,6 +1718,11 @@ test "CPU buffer dispatch agrees with scalar dispatch and handles a padded workg
   var aliasOut = shared.as(f32s, 4, 8)
   gpuDispatch(cpuScale, {workgroups: 1, groups: {CpuBuffers: {input: aliasIn, output: aliasOut, weight: 1.25}}, threads: 1})
   expect aliasOut[0] == 0.125 && aliasOut[7] == 8.875
+  shared = f32s([0, 1, 2, 3, 4, 5, 6, 7, 8])
+  aliasIn = shared.as(f32s, 0, 8)
+  aliasOut = shared.as(f32s, 4, 8)
+  gpuDispatch(cpuScale, {workgroups: 1, groups: {CpuBuffers: {input: aliasIn, output: aliasOut, weight: 1.25}}, threads: 1, lanes: 4})
+  expect aliasOut[3] == 3.875 && aliasOut[4] == 4.96875 && aliasOut[7] == 8.875
 }
 
 type IntegerBuffers = {unsigned: storage<list<u32>>, signed: storage<list<i32>>}

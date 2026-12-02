@@ -563,8 +563,9 @@ Step 5, compiled GPU calls and dispatch
   This includes f16 scalars and vectors in mixed-width records.
   The compiler handles 32-bit and 64-bit atomic operations when each invocation owns its storage element.
   Packed record fields can contain atomics alongside other scalar fields.
-  The same buffer loop vectorizer handles eligible arithmetic. Native worker threads can each run a checked
+  The same buffer loop vectorizer handles eligible arithmetic. Native and wasm workers can each run a checked
   range of whole workgroups. Independent ranges support subgroup IDs, election and uniform broadcast.
+  A single-store kernel can run over overlapping buffer views by snapshotting each batch's inputs before it writes.
   The previous dispatch bytecode in `gpu_vec.h` has been removed.
   Cross-lane subgroup operations and barriers in these kernels use workgroup replay, which retains earlier
   reads and applies each write once. Packed workgroup lists, values and atomics are zeroed for each workgroup.
@@ -573,7 +574,7 @@ Step 5, compiled GPU calls and dispatch
   preserving shared reference behavior for lists and maps. They also support images, texture tables, and samplers.
   Dispatches accept const and immediate parameters. Dynamic indices retain their source-located bounds errors.
 - Pure calls compile f32 bitcasts and use the evaluator when a NaN payload needs to be preserved.
-- Draws that combine storage writes with floating-point attachments, multiworker wasm dispatch, other storage layouts,
+- Draws that combine storage writes with floating-point attachments, more general overlapping writes, other storage layouts,
   bitcasts in dispatch and functions beyond the compiler's size limit still use the existing evaluators.
   `FUT_GPU_TREE=1` forces the evaluator for comparison on native
   builds. The conformance suite runs both CPU call paths.
