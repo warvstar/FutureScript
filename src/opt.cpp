@@ -93,7 +93,8 @@ void compileGpuCpu(GpuInfo& info) {
       }
     }
   }
-  if (info.unit->fns.back().stage == GPU_COMPUTE) {
+  const gpu::Fn& root = info.unit->fns.back();
+  if (root.stage == GPU_COMPUTE) {
     gpu::CpuLowering dispatch{*info.unit};
     if (dispatch.buildDispatch()) info.cpu.range = install(dispatch.ir, info.name + " (dispatch)");
     gpu::CpuLowering serial{*info.unit};
@@ -104,6 +105,11 @@ void compileGpuCpu(GpuInfo& info) {
         info.cpu.ordered = install(ordered.ir, info.name + " (ordered dispatch)");
     }
     if (jitRoom()) info.cpu.profiled = compileGpuProfile(*info.unit);
+  } else if (root.stage == GPU_PLAIN && info.cpu.call && !info.cpu.effects && gpu::cpuMapSignature(root) &&
+             gpu::cpuHasLoops(*info.unit) && jitRoom() && std::none_of(root.types.begin(), root.types.end(), gpu::isGroup)) {
+    gpu::CpuLowering map{*info.unit};
+    map.pollLoops = false;
+    if (map.build()) info.cpu.map = install(map.ir, info.name + " (CPU map)");
   }
 }
 

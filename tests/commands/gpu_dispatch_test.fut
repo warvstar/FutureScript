@@ -19,7 +19,8 @@ test "GPU map uses compiled batches before a NaN or bounds error" {
   for line in c.lines(r.err) {
     if line.has("ran compiled map batches") { ranges += 1 }
   }
-  expect r.code == 0 && ranges >= 3
+  expect r.code == 0 && ranges >= 5
+  expect r.err.has("ran compiled map batches for converge") && r.err.has("ran compiled map batches for loopPick")
 }
 
 test "CPU draw compiles float attachments with exact bits and storage effects" {

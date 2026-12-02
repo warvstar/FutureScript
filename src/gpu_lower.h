@@ -36,6 +36,7 @@ struct CpuLowering {
   std::vector<Buffer> buffers;
   bool readsResources = false, serialDispatch = false, coordinated = false, dispatching = false, fragmentEffects = false;
   bool rawResult = false;
+  bool pollLoops = true;
   int invocation = -1, orderedGlobalX = -1, subgroupLane = -1, clippedLength = -1;
   int meetingContext = -1, workgroupLane = -1;
   int resourceUnit = -1;
@@ -1283,7 +1284,7 @@ struct CpuLowering {
             ir.write(indexSlot, arithmetic(O_ADD, ir.read(indexSlot), one, n.ty, false));
           }
           // Shader batches also run while the CPU rasterizer holds its scratch space.
-          if (invocation < 0 && !unit.fns.back().stage && !readsResources) ir.add({.op = ir::POLL});
+          if (pollLoops && invocation < 0 && !unit.fns.back().stage && !readsResources) ir.add({.op = ir::POLL});
           ir.jumpTo(head);
         }
         ir.seal(head);

@@ -331,6 +331,7 @@ uint64_t cpuScalarConstant(const Unit& u, int node);  // the evaluator's literal
 uint64_t cpuTableConstant(const Table& table, size_t index);
 struct CpuEntries {
   void* call = nullptr;
+  void* map = nullptr;  // loop body without safepoint polls, for gpuMap workers
   void* range = nullptr;
   void* serial = nullptr;
   void* ordered = nullptr;
@@ -338,6 +339,13 @@ struct CpuEntries {
   bool effects = false;
   bool rawResult = false;  // f32 result leaves are their original 32-bit words
 };
+inline bool cpuMapSignature(const Fn& fn) {
+  if (fn.types.empty() || fn.result != fn.types[0]) return false;
+  return fn.result == F32 || fn.result == V2 || fn.result == V4;
+}
+inline bool cpuHasLoops(const Unit& u) {
+  return std::any_of(u.nodes.begin(), u.nodes.end(), [](const Node& n) { return n.op == FOR || n.op == WHILE; });
+}
 }  // namespace gpu
 
 // The unit of a gpu fn (by its qualified symbol) the program has, or null (wgsl.cpp).

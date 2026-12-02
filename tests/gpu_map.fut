@@ -18,3 +18,25 @@ gpu fn offset(x: vec2f, by: vec2f): vec2f { return x + by }
 values = f32s(256)
 gpuMap(offset, values, [vec2f(8, 9)], {threads: 2})
 print([values[0], values[1], values[254], values[255]])  // expect: [8, 9, 8, 9]
+
+gpu fn converge(x: f32, rounds: u32): f32 {
+  var value = x
+  for i in 0..rounds { value = value * 2.0 - 1.0 }
+  return value
+}
+values = f32s(129)
+values[0] = 1
+values[128] = 3
+gpuMap(converge, values, [3], {threads: 2})
+print([values[0], values[63], values[64], values[127], values[128]])  // expect: [1, -7, -7, -7, 17]
+
+gpu fn loopPick(x: f32): f32 {
+  var value = x
+  for i in 0..u32(2) { value = vec2f(0, 1)[u32(value)] }
+  return value + 3
+}
+values = f32s(129)
+values[65] = 2
+try { gpuMap(loopPick, values, [], {threads: 1}) }
+catch e { print(e.has("index 2 of a vector of 2")) }  // expect: true
+print([values[0], values[63], values[64], values[65], values[128]])  // expect: [3, 3, 0, 2, 0]

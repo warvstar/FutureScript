@@ -592,8 +592,8 @@ Step 5, compiled GPU calls and dispatch
   The previous dispatch bytecode in `gpu_vec.h` has been removed.
   Packing, subgroup operations and meeting state are shared by the compiler and evaluator.
   CPU `gpuMap` reuses compiled calls for eligible scalar and vector kernels, including on workers. It stages each
-  batch so a NaN or bounds failure can use the evaluator with the original inputs. Maps with loops or profiling
-  still use the evaluator.
+  batch so a NaN or bounds failure can use the evaluator with the original inputs. Loop kernels have a dedicated
+  compiled entry without safepoint polls. Profiled maps still use the evaluator.
   Cross-lane subgroup operations and barriers in these kernels use workgroup replay, which retains earlier
   reads and applies each write once. Packed workgroup lists, values and atomics are zeroed for each workgroup.
   Packed storage with data-dependent indexing and contended atomics can run in a compiled serial range.

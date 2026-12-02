@@ -4165,7 +4165,7 @@ V n_gpuMap(V f, V data, V args, V o) {
   scratchReset();
   Run r0{u};
   int each = fn.types.empty() ? 0 : r0.words(fn.types[0]), aw = r0.argWords(last);
-  if ((fn.types.empty() || (fn.types[0] != F32 && fn.types[0] != V2 && fn.types[0] != V4)) || fn.result != fn.types[0])
+  if (!cpuMapSignature(fn))
     ERR("@argument gpuMap(): f is a gpu fn (x: T, ...): T, T a num, vec2f or vec4f; %s isn't", fn.name.c_str());
   List* a = as<List>(args);
   if (a->size() + 1 != fn.types.size()) ERR("@argument gpuMap(): %s takes %ld arguments after x, got %ld", fn.name.c_str(), (long)fn.types.size() - 1, (long)a->size());
@@ -4181,10 +4181,9 @@ V n_gpuMap(V f, V data, V args, V o) {
   float* x = (float*)b->p;
   uint64_t n = b->n / each, gangs = (n + 63) / 64;
   GpuStats* prof = profilePass >= 0 ? profileGpu(&u, fn.file, fn.name, fn.line) : nullptr;
-  // The crew runs without Fut safepoints. Direct compiled calls with loops
-  // can poll, so leave those functions on the evaluator for now.
-  bool useCode = cpu.call && !cpu.effects && profilePass < 0 && (!WASM || !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED)) &&
-      std::none_of(u.nodes.begin(), u.nodes.end(), [](const Node& node) { return node.op == WHILE || node.op == FOR; });
+  // The crew cannot run a Fut safepoint. Loop kernels use their dedicated entry.
+  void* code = cpuHasLoops(u) ? cpu.map : cpu.call;
+  bool useCode = code && !cpu.effects && profilePass < 0 && (!WASM || !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED));
 #if GPU_THREADS
   const VM* caller = vm;
 #endif
@@ -4194,8 +4193,8 @@ V n_gpuMap(V f, V data, V args, V o) {
       bool worker = vm == nullptr && enterCompiledWorker(caller);
 #endif
       if (vm) {
-        uint64_t next = compiledMap(u, cpu.call, x, rest.data(), each, n, g0, g1);
-        if (verbose && next != g0) fprintf(stderr, "[fut] gpu CPU: ran compiled map batches\n");
+        uint64_t next = compiledMap(u, code, x, rest.data(), each, n, g0, g1);
+        if (verbose && next != g0) fprintf(stderr, "[fut] gpu CPU: ran compiled map batches for %s\n", fn.name.c_str());
         g0 = next;
       }
 #if GPU_THREADS
