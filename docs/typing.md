@@ -317,6 +317,16 @@ Step 3, under way:
   after it (exact). The 5M-round loop: 28 -> 10.6 ms entered at a call, level with num; 23 -> 14 entered by OSR.
   `FUT_OPT_NOF32` turns it off. Not yet: wasm (its f32s stay doubles, rounded each step), `%` (the helper), FNEG and
   FSQRT, f32 fields' stores, and buffers' f32 elements (read as doubles).
+- u32 and i32 counters raw (every arch): since u32/i32 arithmetic wraps, a loop's `i += 1` on an `i32` was a number
+  made integer, added, sign-extended and made a number again each time round (fcvtzs/scvtf on the dependency chain),
+  and its store checked whole and in range: typed mandelbrot 200 ms against 115 untyped, natively and on wasm.
+  `Passes::rangeFolds`: what a u32's or i32's arithmetic gives (FOFI of IBIN O_U32 / O_I32), constants, and phis of
+  those are known whole and in range, so C_WHOLE and range checks of them fold; such a phi is kept a raw integer (the
+  number made from it where used: INTOF of it folds), and its comparisons with constants are C_ICMP. Where a loop is
+  entered from tier 1's frame (OSR) or pass 2 (native re-entry), a local declared u32 or i32 is checked once to be one
+  (`typedInts`), so its phi is raw there too. Typed mandelbrot 119 ms natively, 118 on wasm, level; an OSR-entered i32
+  counter loop 176 -> 68 ms (untyped 66). Raw constants stay at or above 0 (wasm's constants take a negative one's
+  bits for an object's). `FUT_OPT_NORANGE` turns it off.
 - Decided on the way: a local declared without a type and set from a bare literal (`var s = 0`) stays untyped (it
   adapts, checked); only declarations and conversions make kinds, so code that never wrote a u32 is unchanged.
 - Plain code: u64 and i64 are exact. Each value is a `Wide` (`fut.h`, `src/wide.cpp`): an immutable box of the 64

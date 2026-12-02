@@ -28,3 +28,20 @@ var j: i32 = 2147483640
 for i in 0..10 { j *= 2 }
 print([k, j, u32(-1.5), u32(1e10), i32(3e9), u32(j), i32(4294967295), num(k) + 0.5])  // expect: [4, -8192, 0, 1410065408, -1294967296, 4294959104, -1, 4.5]
 // (a whole literal wraps as a whole number does: u32(1e10); a number that isn't whole truncates and saturates: u32(-1.5))
+// a u32's or i32's counter in a loop is kept a raw integer (its checks of whole and in range folded, its compares on
+// the integers): the same values at the edges, and a deopt mid-loop resumes with the right one
+fn upI(from: i32, n) { var i: i32 = from var c = 0 while c < n { i += 1 c += 1 } return i }
+fn downU(from: u32, n) { var k: u32 = from var c = 0 while c < n { k -= 1 c += 1 } return k }
+fn below(lim: i32) { var i: i32 = -0 var s = 0 while i < lim { s += i i += 1 } return [i, s] }
+fn adds(n, x) { var i: i32 = 0 var t = 0 while i < n { t += x i += 1 } return [i, t] }
+for r in 0..3000 { upI(5, 20) downU(5, 20) below(30) adds(10, 1) }
+print([upI(2147483640, 10), downU(3, 5), below(5), below(0), adds(4, 0.5)])  // expect: [-2147483646, 4294967294, [5, 10], [-0, 0], [4, 2]]
+print(adds(3, "a"))  // expect: [3, "0aaa"]
+fn sg(x) { var s = 1 if x < 0 { s = -1 } return s * 3 }  // (a phi of constants below 0 stays a number: on wasm a raw -1 isn't one)
+for r in 0..3000 { sg(r - 1500) }
+print([sg(-5), sg(5)])  // expect: [-3, 3]
+// entered mid-loop (OSR, called once): the counter checked once to be an i32 or u32 where the loop is entered
+fn longI(n) { var i: i32 = 2147483000 var c = 0 var s = 0.5 while c < n { s = s * 0.5 + 1 i += 1 c += 1 } return [i, s] }
+fn longU(n) { var k: u32 = 5 var z: i32 = -0 var c = 0 while c < n { k -= 3 c += 1 } return [k, z, c] }
+print(longI(400000))  // expect: [-2147084296, 2]
+print(longU(400000))  // expect: [4293767301, -0, 400000]

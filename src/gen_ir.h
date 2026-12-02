@@ -520,6 +520,25 @@ struct Gen : CState {
     return e;
   }
   void ifEnd(int e) { if (e >= 0) fn.label(std::array<int, 1>{e}); }
+  // Where a loop is entered from tier 1's frame or pass 2 (OSR, re-entry): a local declared u32 or i32, checked once to
+  // be one (whole, in range, not -0; a failure: pass 2 here), is given as that type's arithmetic gives it, so the
+  // loop's phi of it is a raw integer (Passes::rangeFolds), the number made from it only where used
+  void typedInts() {
+    for (const auto& L : F->locals) {
+      if (L.home >= F->depth || (L.ty & TY_OPT) || (L.ty & 15) != TY_EXT) continue;
+      const TypeDesc* d = typeDesc(L.ty);
+      if (!d || (d->k != 'w' && d->k != 'j')) continue;
+      bool i32 = d->k == 'j';
+      int v = guardNum(fn.read(hv(L.home)));
+      auto check = [&](ir::Ins b) { targets[seq - 1].push_back(fn.branch(b)); };
+      check({.sub = ir::C_NEBITS, .a = v, .k = (int64_t)0x8000000000000000ull});
+      check({.sub = ir::C_CMP, .flags = 3, .a = v, .b = fn.konst(box(i32 ? -2147483648.0 : 0.0)), .k = O_GE});
+      check({.sub = ir::C_CMP, .flags = 3, .a = v, .b = fn.konst(box(i32 ? 2147483648.0 : 4294967296.0)), .k = O_LT});
+      int x = rawWhole(v);
+      x = add({.op = ir::IBIN, .sub = (uint8_t)(i32 ? O_I32 : O_U32), .a = x, .b = x});
+      fn.write(hv(L.home), add({.op = ir::FOFI, .ty = ir::NUM, .a = x}));
+    }
+  }
   std::map<int, std::vector<int>> entryFails;  // (as pollFails: kept if there is a pass 2)
   void loopBegin(Loop& lp) {
     fn.line = line();
@@ -535,11 +554,12 @@ struct Gen : CState {
       for (int s = 0; s < F->depth && s + 128 < (int)F->facts.size(); s++)
         if (F->facts[s + 128] || isFReg(s)) fn.write(1000 + s, guardNum(fn.read(1000 + s)));
 #endif
+      typedInts();
       in.push_back(fn.jumpFwd()), fn.label(in), osrIn = true;
     }
 #if !__wasm__
     if (reentryOn && osrLoop >= 0 && !loopNest && !lp.tries && !lp.atomics && !lp.handles) {  // (an outermost loop: see reenter)
-      if (pass == 1 && fn.blocks[fn.cur].live && !fn.blocks[fn.cur].ended) reentryJ[seq - 1] = fn.label(std::array<int, 0>{}, false);
+      if (pass == 1 && fn.blocks[fn.cur].live && !fn.blocks[fn.cur].ended) reentryJ[seq - 1] = fn.label(std::array<int, 0>{}, false), typedInts();
       else if (pass == 2) if (auto it = reentryJ.find(seq - 1); it != reentryJ.end()) reentryAt[&lp] = it->second;
     }
 #endif

@@ -521,6 +521,122 @@ struct Passes {
     if (changed) resolve(), reach(), prune();
     return changed;
   }
+  // Checks of what a u32's or i32's arithmetic already proves: its result (FOFI of IBIN O_U32 / O_I32), constants and
+  // phis of those are whole and in that type's range, so a C_WHOLE of one and a comparison with the range's ends (a
+  // typed var's store, a typed result) are true. (A phi starts in range and is dropped when a value isn't: fixpoint.)
+  bool rangeFolds() {
+    int n = (int)f.ins.size();
+    std::vector<char> in(n, 0);  // 1: an i32's range, 2: a u32's, 4: whole (|v| < 2^53)
+    auto direct = [&](int v) -> int {
+      const Ins& i = f.ins[v];
+      if (i.op == ir::CONST && i.ty == ir::NUM) {
+        double d = std::bit_cast<double>((uint64_t)i.k);
+        if (!(d == std::trunc(d) && std::abs(d) < 9007199254740992.0) || (d == 0 && std::signbit(d))) return 0;  // (-0: no raw integer)
+        return 4 | (d >= -2147483648.0 && d < 2147483648.0 ? 1 : 0) | (d >= 0 && d < 4294967296.0 ? 2 : 0);
+      }
+      if (i.op == ir::FOFI) {
+        const Ins& r = f.ins[R(i.a)];
+        return r.op == ir::IBIN && r.sub == O_I32 ? 5 : r.op == ir::IBIN && r.sub == O_U32 ? 6 : 0;
+      }
+      return 0;
+    };
+    bool anyPhi = false;
+    for (int b : rpo)
+      for (int v : f.blocks[b].code)
+        if (f.fwd[v] < 0) in[v] = f.ins[v].op == ir::PHI ? (anyPhi = true, 7) : direct(v);
+    for (bool again = anyPhi; again;) {
+      again = false;
+      for (int b : rpo)
+        for (int v : f.blocks[b].code) {
+          if (f.fwd[v] >= 0 || f.ins[v].op != ir::PHI || !in[v]) continue;
+          int k = in[v];
+          for (int a : f.ins[v].args) k &= R(a) <= 0 ? 0 : f.ins[R(a)].op == ir::PHI ? in[R(a)] : direct(R(a));  // (a constant may be in no block)
+          if (k != in[v]) in[v] = (char)k, again = true;
+        }
+    }
+    bool changed = false;
+    // A phi in that range of such results and constants (an i32 counter): its raw copy, the number made from it (so
+    // INTOF of it folds: rawFolds), and its comparisons with constants or such results on the raw integers
+    auto rawK = [&](int64_t k) {
+      f.ins.push_back({.op = ir::CONST, .ty = ir::ANY, .k = k}), f.fwd.push_back(-1);
+      int c = (int)f.ins.size() - 1;
+      f.ins[c].block = 0, f.ins[c].line = f.line;
+      auto& code = f.blocks[0].code;
+      code.insert(code.end() - 1, c);
+      return c;
+    };
+    std::set<int> smallRaw;  // raw integers in an i32's or u32's range
+    for (int b : rpo)
+      for (int p : phis(b)) {
+        if (!(in[p] & 3)) continue;
+        bool ok = true;
+        for (int a : f.ins[p].args) {
+          const Ins& i = f.ins[R(a)];
+          ok = ok && R(a) > 0 && (i.op == ir::FOFI || (i.op == ir::CONST && i.ty == ir::NUM && std::bit_cast<double>((uint64_t)i.k) >= 0));
+        }
+        if (!ok) continue;
+        std::vector<int> args;
+        for (int a : f.ins[p].args) {
+          const Ins& i = f.ins[R(a)];
+          args.push_back(i.op == ir::FOFI ? R(i.a) : rawK((int64_t)std::bit_cast<double>((uint64_t)i.k)));
+        }
+        f.ins.push_back({.op = ir::PHI, .ty = ir::ANY, .args = args}), f.fwd.push_back(-1);
+        int rp = (int)f.ins.size() - 1;
+        f.ins[rp].block = b, f.ins[rp].line = f.ins[p].line;
+        auto& code = f.blocks[b].code;
+        code.insert(std::find(code.begin(), code.end(), p) + 1, rp);
+        f.ins.push_back({.op = ir::FOFI, .ty = ir::NUM, .a = rp}), f.fwd.push_back(-1);
+        int nv = (int)f.ins.size() - 1;
+        f.ins[nv].block = b, f.ins[nv].line = f.ins[p].line;
+        auto it = code.begin();
+        while (it != code.end() && f.ins[*it].op == ir::PHI) ++it;
+        code.insert(it, nv);
+        f.fwd[p] = nv, smallRaw.insert(rp), changed = true;
+      }
+    if (changed) resolve();
+    auto rawOf = [&](int v) -> int {
+      v = R(v);
+      if (v <= 0) return -1;
+      const Ins& i = f.ins[v];
+      if (i.op == ir::FOFI) {
+        int x = R(i.a);
+        const Ins& r = f.ins[x];
+        return smallRaw.count(x) || (r.op == ir::IBIN && (r.sub == O_I32 || r.sub == O_U32)) ? x : -1;
+      }
+      if (i.op == ir::CONST && i.ty == ir::NUM) {
+        double d = std::bit_cast<double>((uint64_t)i.k);
+        return d == std::trunc(d) && d >= 0 && d < 9007199254740992.0 && !std::signbit(d) ? -2 : -1;  // (a raw constant below 0: wasm's
+        // constants take such bits for an object's)
+      }
+      return -1;
+    };
+    for (int b : rpo) {
+      Ins& t = f.ins[f.blocks[b].code.back()];
+      if (t.op != ir::BRANCH || t.a < 0) continue;
+      int a = R(t.a), k = a <= 0 || a >= n ? 0 : f.ins[a].op == ir::PHI ? in[a] : direct(a);
+      if (!k) continue;
+      bool yes = false;
+      if (t.sub == ir::C_WHOLE) yes = k & 4;
+      else if (t.sub == ir::C_CMP && t.flags == 3 && t.b >= 0 && f.ins[R(t.b)].op == ir::CONST) {
+        double x = std::bit_cast<double>((uint64_t)f.ins[R(t.b)].k);
+        if (t.k == O_GE) yes = (x == -2147483648.0 && (k & 3)) || (x == 0 && (k & 2));
+        else if (t.k == O_LT) yes = (x == 2147483648.0 && (k & 1)) || (x == 4294967296.0 && (k & 3));
+      }
+      if (yes) fold(b, 0), changed = true;
+    }
+    for (int b : rpo) {
+      Ins& t = f.ins[f.blocks[b].code.back()];
+      if (t.op != ir::BRANCH || t.sub != ir::C_CMP || t.flags != 3) continue;
+      int x = rawOf(t.a), y = rawOf(t.b);
+      if (x == -1 || y == -1 || (x == -2 && y == -2)) continue;
+      auto raw = [&](int r, int v) { return r >= 0 ? r : rawK((int64_t)std::bit_cast<double>((uint64_t)f.ins[R(v)].k)); };
+      int ra = raw(x, t.a), rb = raw(y, t.b);
+      Ins& tt = f.ins[f.blocks[b].code.back()];  // (rawK may have moved f.ins)
+      tt.sub = ir::C_ICMP, tt.flags = 0, tt.a = ra, tt.b = rb, changed = true;
+    }
+    if (changed) resolve(), reach(), prune();
+    return changed;
+  }
   bool intIndices() {
     reach();
     types();
@@ -1875,6 +1991,7 @@ struct Passes {
     if (quietPolls && !::optSwitch("FUT_OPT_NOPOLLSOUT")) pollsOut();
     if (!::optSwitch("FUT_OPT_NOINTS")) intIndices();
     if (!::optSwitch("FUT_OPT_NORAWFOLD")) rawFolds();
+    if (!::optSwitch("FUT_OPT_NORANGE") && rangeFolds() && !::optSwitch("FUT_OPT_NORAWFOLD")) rawFolds();
     if (vectorLanes && !::optSwitch("FUT_OPT_NOVEC")) vectorize();
     if (!::optSwitch("FUT_OPT_NOTHREAD")) threadBranches();
     if (!::optSwitch("FUT_OPT_NOFILL")) fillLoops();
