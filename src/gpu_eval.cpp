@@ -2793,8 +2793,7 @@ V n_gpuDraw(V o) {
     if (r32u && blend) ERR("@argument gpuDraw(): an r32uint target holds whole numbers, which don't blend: draw into it without blend");
   }
   bool quads = derivatives(fu);
-  // A threaded wasm prologue can enter a safepoint, so keep the rasterizer's scratch with the evaluator there.
-  bool cpuBatches = lanes > 1 && (!WASM || ONE_THREAD);
+  bool cpuBatches = lanes > 1;
   // The fragment stage can write bytes shared with a vertex uniform between instances.
   bool vertexGroups = std::any_of(vf.types.begin(), vf.types.end(), isGroup);
   bool fragmentWrites = std::any_of(fu.groups.begin(), fu.groups.end(), [](const Group& g) {

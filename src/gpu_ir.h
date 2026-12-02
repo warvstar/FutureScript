@@ -224,7 +224,6 @@ bool cpuReadBindings(const Unit& u, int groupType, Bind&& bind, bool effects = f
     if (!b.used) continue;
     CpuPackedLayout layout;
     if (b.space != UNIFORM) {
-      if (WASM && !ONE_THREAD) return false;
       if (b.space == STORAGE) {
         int element = isArray(b.ty) ? u.arrays[b.ty - ARRAY].elem : b.ty;
         if ((!effects && b.written) || !cpuPackedLayout(u, element, layout)) return false;

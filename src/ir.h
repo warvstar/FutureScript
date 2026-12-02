@@ -231,6 +231,7 @@ struct Func {
   bool coldBlocks = false;  // new blocks are cold (the generic copy: see gen_ir.h)
   std::vector<u32> guard;  // arguments checked to be numbers on entry (a failed check runs the tier-1 body)
   bool calls = false;      // calls compiled code (the entry checks the stack)
+  bool entryPoll = true;   // wasm: the host can hold scratch across a GPU kernel's synchronous entry
   // OSR (on-stack replacement): the entry block (0) is a loop's way in from a tier-1 frame, whose callee-saved pairs
   // the stub restores; reading a location there gives what that frame holds (OSRLOAD). -1: an ordinary function.
   int osrBlock = -1, osrPairs = 0, osrFpairs = 0;

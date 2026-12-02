@@ -7,6 +7,7 @@ namespace gpu {
 struct CpuLowering {
   const Unit& unit;
   ir::Func ir;
+  explicit CpuLowering(const Unit& u) : unit(u) { ir.entryPoll = false; }
   int variable = 1000;
   int remaining = 1600;
   bool supported = true;

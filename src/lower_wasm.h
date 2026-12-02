@@ -1232,8 +1232,11 @@ struct LowerWasm : Passes {
     if (size) i32c(size), op(I32_SUB);
     set(FP);
     if (size) {  // FP < limit, or a safepoint wanted: one load and compare (see rt_stack)
-      get(FP), op(I64_EXTEND_U), vmb(), mem(I64_LOAD, 3, vo(&vm->limit)), op(I64_LT_U);
-      open(IF, VOID, UNLIKELY), get(FP), op(GLOBAL_SET), u(0), i32c((int32_t)slotOf(vm->helpers[H_STACK])), op(CALL_INDIRECT), u(1 + H_STACK), u(0), close();
+      get(FP);
+      if (f.entryPoll) op(I64_EXTEND_U), vmb(), mem(I64_LOAD, 3, vo(&vm->limit)), op(I64_LT_U);
+      else vmb(), mem(I32_LOAD, 2, vo(&vm->limit)), op(I32_LT_U);
+      int stack = f.entryPoll ? H_STACK : H_STACK_ONLY;
+      open(IF, VOID, UNLIKELY), get(FP), op(GLOBAL_SET), u(0), i32c((int32_t)slotOf(vm->helpers[stack])), op(CALL_INDIRECT), u(1 + stack), u(0), close();
     }
     for (int v : f.blocks[0].code)
       if (f.ins[v].op == ir::PARAM && f.fwd[v] < 0 && loc[v] >= 0) {

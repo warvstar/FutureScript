@@ -1203,10 +1203,11 @@ static V rt_stress() {
 }
 static V rt_numchk(V v) { return isNum(v) ? v : (ERR("@operand expected a number, got %s", typeName(v)), v); }
 static void rt_poll();
+static void rt_stack_only() { ERR("@stack-overflow stack overflow"); }
 static void rt_stack() {  // wasm: the entry check also fails while a safepoint is wanted (gen_wasm.h)
   char here;
   if (WASM && vm->poll && &here + 256 >= (char*)vm->limit) return rt_poll();
-  ERR("@stack-overflow stack overflow");
+  rt_stack_only();
 }
 static void rt_undef() { ERR("@not-callable call to undefined function"); }
 static void rt_stale(uint64_t sym, void* ra) {
@@ -2143,6 +2144,7 @@ void rtInit() {
   h[H_GPUDERIV] = (void*)rt_gpuDerivative;
   h[H_GPUSYNC] = (void*)rt_gpuSync;
   h[H_GPUVALUE] = (void*)rt_gpuValue;
+  h[H_STACK_ONLY] = (void*)rt_stack_only;
   h[H_SUM32] = (void*)rt_sum32;
   memcpy(vm->helpers, h, sizeof h);  // H_FFI and H_HOT: platformInit
   vm->helpers[H_FORMAT] = (void*)rt_format;

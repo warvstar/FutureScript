@@ -543,7 +543,7 @@ Step 5, compiled GPU calls and dispatch
   matrix products, vector methods, math built-ins, constant tables, wide conversions, branches,
   match, loops and calls it can inline. Shader entry points with value arguments, uniforms and read-only packed
   scalar, vector, matrix or struct storage can run directly, as a four-lane quad, or in CPU draw batches on native and
-  single-threaded wasm. Read-only storage accepts packed buffers and ordinary Fut values, with dynamic bounds checks.
+  wasm. Read-only storage accepts packed buffers and ordinary Fut values, with dynamic bounds checks.
   Texture loads, dimensions and sampling share the evaluator's image and sampler checks. Compiled quads use its
   derivative calculations, including the gradients for implicit texture levels and discarded helper pixels.
   Texture tables use the same opaque black image for empty slots.
@@ -570,7 +570,7 @@ Step 5, compiled GPU calls and dispatch
   preserving shared reference behavior for lists and maps. They also support images, texture tables, and samplers.
   Dispatches accept const and immediate parameters. Dynamic indices retain their source-located bounds errors.
 - Pure calls compile f32 bitcasts and use the evaluator when a NaN payload needs to be preserved.
-- Draws that combine storage writes with floating-point attachments, threaded wasm draws and dispatch, other storage layouts,
+- Draws that combine storage writes with floating-point attachments, multiworker wasm dispatch, other storage layouts,
   bitcasts in dispatch and functions beyond the compiler's size limit still use the existing evaluators.
   `FUT_GPU_TREE=1` forces the evaluator for comparison on native
   builds. The conformance suite runs both CPU call paths.
