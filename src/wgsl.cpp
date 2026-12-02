@@ -2994,9 +2994,9 @@ void gpuState(StateIO& io) {
     };
     code(i.cpu.call);
     uint8_t flags = i.cpu.effects | (i.cpu.rawResult << 1) |
-        ((i.cpu.profiled != nullptr) << 2) | ((i.cpu.map != nullptr) << 3);
+        ((i.cpu.profiled != nullptr) << 2) | ((i.cpu.map != nullptr) << 3) | (i.cpu.rawArguments << 4);
     io.raw(flags);
-    if (io.loading) i.cpu.effects = flags & 1, i.cpu.rawResult = flags & 2;
+    if (io.loading) i.cpu.effects = flags & 1, i.cpu.rawResult = flags & 2, i.cpu.rawArguments = flags & 16;
     code(i.cpu.range), code(i.cpu.serial), code(i.cpu.ordered);
     if (flags & 4) code(i.cpu.profiled);
     if (flags & 8) code(i.cpu.map);

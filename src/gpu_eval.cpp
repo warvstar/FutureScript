@@ -2387,16 +2387,16 @@ static V* cpuReadGroup(const Unit& u, V group, int type, V* out, bool effects = 
   }, effects);
   return ok ? out : nullptr;
 }
-static V* cpuArguments(const Unit& u, V* args, V* out, bool effects = false) {
+static V* cpuArguments(const Unit& u, V* args, V* out, const CpuEntries& cpu) {
   const Fn& fn = u.fns.back();
-  auto write = [&](int t, uint64_t bits) { *out++ = cpuLeaf(t, bits); };
+  auto write = [&](int t, uint64_t bits) { *out++ = cpuLeaf(cpu.rawArguments && t == F32 ? U32 : t, bits); };
   for (size_t i = 0; i < fn.types.size(); ++i) {
     int type = fn.types[i];
     if (isGroup(type)) {
       const Group& group = u.groups[type - GROUP];
       if (group.workgroup() && (args[i] == NIL || is(args[i], K::Map)))
         args[i] = workgroupOf(TypeLayout{u}, group, args[i]);
-      out = cpuReadGroup(u, args[i], type, out, effects);
+      out = cpuReadGroup(u, args[i], type, out, cpu.effects);
       if (!out) return nullptr;
     } else readLeaves(u, args[i], type, [&] { return "argument " + fn.params[i] + " of " + fn.name; }, write);
   }
@@ -2416,7 +2416,7 @@ V gpuCall(V sym, V* args) {
   const Fn& fn = u.fns.back();
   if (cpu.call && (!cpu.effects || !vm->txn) && (!WASM || !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED))) {
     V values[MAX_CPU_LEAVES]{}, result[MAX_CPU_LEAVES], discarded = 0;
-    if (cpuArguments(u, args, values, cpu.effects)) {
+    if (cpuArguments(u, args, values, cpu)) {
       bool expanded = cpuExpanded(u, fn);
       V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result, 1, (V)(uintptr_t)&discarded, 0, (V)(uintptr_t)&u};
       V value;
@@ -2582,7 +2582,7 @@ V n_gpuQuad(V f, V lanes) {
     V values[4 * MAX_CPU_LEAVES], result[4 * MAX_CPU_LEAVES], discarded[4]{};
     V* in = values;
     for (V a : as<List>(lanes)->v()) {
-      in = cpuArguments(u, as<List>(a)->v().data(), in, cpu.effects);
+      in = cpuArguments(u, as<List>(a)->v().data(), in, cpu);
       if (!in) break;
     }
     V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result, 4, (V)(uintptr_t)discarded, 0, (V)(uintptr_t)&u};
@@ -2701,7 +2701,7 @@ struct CpuDrawBatch {
         if (!end) { code = nullptr; return; }
         for (V* v = values; v < end; ++v) inputTypes.push_back({VOID, -1, *v});
       } else cpuLeaves(u, type, [&](int leaf) {
-        inputTypes.push_back({leaf, word});
+        inputTypes.push_back({cpu.rawArguments && leaf == F32 ? U32 : leaf, word});
         word += isWide(leaf) ? 2 : 1;
         return true;
       });

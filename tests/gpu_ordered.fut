@@ -126,8 +126,9 @@ print(different)  // expect: 0
 print([floats[2], floats[3], floats[4]])  // expect: [0, 1073741824, 1073741824]
 
 gpu compute(4) fn floatPairs(id: ComputeIn, io: Floats) {
-  var a = io.a[id.x]
-  var b = io.b[id.x]
+  var pair = vec2f(io.a[id.x], io.b[id.x])
+  var a = pair.x
+  var b = pair[1]
   if id.x == 0 { io.b[id.x] = f32FromBits(f32Bits(a + b)) }
   if id.x == 1 { io.b[id.x] = f32FromBits(f32Bits(a - b)) }
   if id.x == 2 { io.b[id.x] = f32FromBits(f32Bits(a * b)) }

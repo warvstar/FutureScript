@@ -90,7 +90,7 @@ void compileGpuCpu(GpuInfo& info) {
     gpu::CpuLowering raw{*info.unit};
     if (raw.build(false, true)) {
       info.cpu.call = install(raw.ir, info.name);
-      info.cpu.rawResult = true;
+      info.cpu.rawArguments = info.cpu.rawResult = true;
     }
   }
   if (!info.cpu.call) {
@@ -102,7 +102,7 @@ void compileGpuCpu(GpuInfo& info) {
       gpu::CpuLowering raw{*info.unit};
       if (raw.build(true, true)) {
         info.cpu.call = install(raw.ir, info.name);
-        info.cpu.effects = info.cpu.rawResult = true;
+        info.cpu.rawArguments = info.cpu.effects = info.cpu.rawResult = true;
       }
     }
     if (!info.cpu.call) {

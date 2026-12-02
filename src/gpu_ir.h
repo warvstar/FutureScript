@@ -338,6 +338,7 @@ struct CpuEntries {
   void* profiled = nullptr;
   bool effects = false;
   bool rawResult = false;  // f32 result leaves are their original 32-bit words
+  bool rawArguments = false;  // non-resource f32 argument leaves use the same representation
 };
 inline bool cpuMapSignature(const Fn& fn) {
   if (fn.types.empty() || fn.result != fn.types[0]) return false;

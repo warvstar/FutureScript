@@ -46,7 +46,7 @@ struct CpuLowering {
   int orderedFault = -1, nextFaultSite = 0;
   int profileContext = -1, profileParent = -1, profileSites = 0;
   bool orderedCommitting = false, orderedTexture = false;
-  std::vector<uint8_t> orderedFloatLocals;
+  std::vector<uint8_t> rawFloatLocals;
   std::vector<int> orderedContinues, orderedFaultEdges;
   std::vector<int> nextLane;
 
@@ -87,6 +87,7 @@ struct CpuLowering {
   int helper(Helper what, std::initializer_list<int> args) {
     return ir.add({.op = ir::HELPER, .sub = (uint8_t)what, .args = std::vector<int>(args)});
   }
+  int fromFloatBits(int word) { return typedArgument(helper(H_GPUMATH, {word, -1, -1, integer(B_FROM_BITS)}), F32); }
   int asHalf(int v) { return helper(H_BINOP, {v, number(1), integer(O_F16 | O_MUL)}); }
   int fp(int op, int a, int b) {
     return asFloat(ir.add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)op, .a = a, .b = b}));
@@ -117,10 +118,6 @@ struct CpuLowering {
   }
   Value readOrderedLocal(int id, int type) {
     int column = orderedLocalColumn(id);
-    if (orderedFloatLocals[id]) {
-      int word = loadOrdered(column, U32);
-      return {typedArgument(helper(H_GPUMATH, {word, -1, -1, integer(B_FROM_BITS)}), F32)};
-    }
     Value out;
     auto load = [&](int leaf) { out.push_back(loadOrdered(column++, leaf)); return true; };
     if (!orderedLocalLeaves(type, load)) return unsupportedValue();
@@ -136,11 +133,7 @@ struct CpuLowering {
     if (!supported) return;
     const Fn& fn = *frames.back().fn;
     if (id < (int)fn.types.size()) { unsupported(); return; }
-    if (orderedFloatLocals[id]) {
-      saveOrdered(orderedLocalColumn(id), readFloatBits(initializer));
-      return;
-    }
-    saveOrderedLocal(id, expression(initializer));
+    saveOrderedLocal(id, rawFloatLocal(id) ? packedFloatValue(initializer) : expression(initializer));
   }
   Value read(int base, int n) {
     Value value;
@@ -656,13 +649,51 @@ struct CpuLowering {
     int from = unit.nodes[unit.kid(n, 0)].ty;
     return isInt(from) || isWide(from);
   }
+  bool hasFloatLeaves(int type) const {
+    bool hasFloat = false;
+    return cpuLeaves(unit, type, [&](int leaf) { hasFloat |= leaf == F32; return true; }) && hasFloat;
+  }
+  bool rawFloatLocal(int id) const {
+    return frames.size() <= 1 && (size_t)id < rawFloatLocals.size() && rawFloatLocals[id];
+  }
+  Value readRawFloatLocal(int id, int type) {
+    if (orderedLane < 0 || id < (int)frames.back().fn->types.size()) return read(slot(id), width(type));
+    int column = orderedLocalColumn(id);
+    Value out;
+    cpuLeaves(unit, type, [&](int leaf) { out.push_back(loadOrdered(column++, leaf == F32 ? U32 : leaf)); return true; });
+    return out;
+  }
+  bool packedProjection(const Node& n) const {
+    if (n.op == SWIZZLE) return true;
+    if (n.op != FIELD && n.op != INDEX) return false;
+    int base = unit.nodes[unit.kid(n, 0)].ty;
+    return n.op == FIELD ? isStruct(base) : isVec(base) || isMat(base);
+  }
+  bool packedConstructor(const Node& n) const {
+    return n.op == STRUCT_ || (n.op == BUILTIN && (n.a == B_VEC || n.a == B_MAT));
+  }
+  bool orderedPackedRead(const StoragePlace& place) const {
+    return orderedScratch >= 0 && place.buffer && !place.buffer->binding.uniform && !place.buffer->binding.layout.hasAtomic;
+  }
+  bool canReadPackedFloat(int index) {
+    const Node& n = unit.nodes[index];
+    if (n.ty == F32) return canReadFloatBits(index, true);
+    if (!hasFloatLeaves(n.ty)) return true;
+    if (n.op == LOCAL) return rawFloatLocal(n.a);
+    if (n.op == SELECT) return canReadPackedFloat(unit.kid(n, 1)) && canReadPackedFloat(unit.kid(n, 2));
+    if (orderedPackedRead(storagePlace(index))) return true;
+    if (packedProjection(n)) return canReadPackedFloat(unit.kid(n, 0));
+    if (!packedConstructor(n)) return false;
+    for (int i = 0; i < n.nk; ++i)
+      if (!canReadPackedFloat(unit.kid(n, i))) return false;
+    return true;
+  }
   // Lower bit-preserving operations in integer registers. Widening a signaling NaN to f64 would quiet it.
   bool canReadFloatBits(int index, bool observed = false) {
     const Node& n = unit.nodes[index];
     if (n.ty != F32) return false;
     if (constantFloat(index)) return observed;
-    if (n.op == LOCAL && frames.size() <= 1 && (size_t)n.a < orderedFloatLocals.size())
-      return orderedFloatLocals[n.a];
+    if (n.op == LOCAL) return rawFloatLocal(n.a);
     if (n.op == BUILTIN) {
       if (n.a == B_FROM_BITS) return true;
       if (!observed || !isMath(n.a)) return false;
@@ -677,7 +708,7 @@ struct CpuLowering {
       int left = unit.kid(n, 0), right = unit.kid(n, 1), op = operatorOf(n.a);
       return op >= O_ADD && op <= O_MOD && canReadFloatBits(left, true) && canReadFloatBits(right, true);
     }
-    return scalarF32Storage(index).buffer != nullptr;
+    return scalarF32Storage(index).buffer || (packedProjection(n) && canReadPackedFloat(unit.kid(n, 0)));
   }
   int readFloatBits(int index) {
     if (!supported || --remaining < 0) return unsupported();
@@ -692,7 +723,7 @@ struct CpuLowering {
     ir.line = n.line;
     if (constantFloat(index))
       return integer(std::bit_cast<uint32_t>((float)std::bit_cast<double>(cpuScalarConstant(unit, index))));
-    if (n.op == LOCAL) return loadOrdered(orderedLocalColumn(n.a), U32);
+    if (n.op == LOCAL) return readRawFloatLocal(n.a, F32).front();
     if (n.op == BUILTIN) {
       int operand = unit.kid(n, 0);
       if (n.a == B_FROM_BITS) return scalarExpression(operand);
@@ -718,25 +749,30 @@ struct CpuLowering {
                            [&] { return readFloatBits(unit.kid(n, 2)); });
     }
     StoragePlace place = scalarF32Storage(index);
+    if (!place.buffer) return projectPackedFloat(index, 1).front();
     int element = unit.nodes[place.node].op == INDEX ? storageIndex(*place.buffer, place.node, false) : integer(0);
     if (!supported) return 0;
     int leaf = place.node == index ? -1 : storageLeaf(place);
     return readStorage(*place.buffer, element, place.node, true, leaf).front();
   }
-  void prepareOrderedFloatLocals(const Fn& root) {
-    orderedFloatLocals.resize(root.slots.size());
-    for (size_t i = root.types.size(); i < root.slots.size(); ++i)
-      orderedFloatLocals[i] = root.slots[i].ty == F32;
+  bool prepareFloatLocals(const Fn& root) {
+    rawFloatLocals.resize(root.slots.size());
+    for (size_t i = rawResult ? 0 : root.types.size(); i < root.slots.size(); ++i)
+      rawFloatLocals[i] = hasFloatLeaves(root.slots[i].ty);
     std::vector<std::pair<int, int>> writes;
     std::vector<int> todo{root.body};
     while (!todo.empty()) {
       const Node& n = unit.nodes[todo.back()];
       todo.pop_back();
-      if (n.op == VAR && orderedFloatLocals[n.a]) writes.push_back({n.a, unit.kid(n, 0)});
-      if (n.op == FOR) orderedFloatLocals[n.a] = false;  // Its increment is emitted by the loop.
+      if (n.op == VAR && rawFloatLocals[n.a]) writes.push_back({n.a, unit.kid(n, 0)});
+      if (n.op == FOR) rawFloatLocals[n.a] = false;  // Its increment is emitted by the loop.
       if (n.op == ASSIGN) {
-        const Node& target = unit.nodes[unit.kid(n, 0)];
-        if (target.op == LOCAL && orderedFloatLocals[target.a]) writes.push_back({target.a, unit.kid(n, 1)});
+        const Node* target = &unit.nodes[unit.kid(n, 0)];
+        if (target->op == LOCAL) writes.push_back({target->a, unit.kid(n, 1)});
+        else if (!storageTarget(unit.kid(n, 0))) {
+          while (packedProjection(*target)) target = &unit.nodes[unit.kid(*target, 0)];
+          if (target->op == LOCAL) rawFloatLocals[target->a] = false;
+        }
       }
       for (int i = 0; i < n.nk; ++i) todo.push_back(unit.kid(n, i));
     }
@@ -744,9 +780,28 @@ struct CpuLowering {
     // A loop may refer to its own slot or another slot assigned later.
     for (bool changed = true; changed;) {
       changed = false;
-      for (auto [slot, rhs] : writes) if (orderedFloatLocals[slot] && !canReadFloatBits(rhs, true))
-        orderedFloatLocals[slot] = false, changed = true;
+      for (auto [slot, rhs] : writes) if (rawFloatLocals[slot] && !canReadPackedFloat(rhs))
+        rawFloatLocals[slot] = false, changed = true;
     }
+    // The raw entry's parameters must agree with its ABI even if a shader writes to one.
+    if (rawResult) for (size_t i = 0; i < root.types.size(); ++i)
+      if (hasFloatLeaves(root.types[i]) && !rawFloatLocals[i]) return false;
+    return true;
+  }
+  Value projectPackedFloat(int index, int count) {
+    const Node& n = unit.nodes[index];
+    int base = unit.kid(n, 0);
+    Value in = packedFloatValue(base);
+    if (!supported) return {0};
+    if (n.op == FIELD) return part(in, field(unit.nodes[base].ty, n.a), count);
+    if (n.op == INDEX) {
+      int subscript = scalarExpression(unit.kid(n, 1));
+      if (!supported) return {0};
+      return indexed(in, subscript, (int)in.size() / count, count, index);
+    }
+    Value out;
+    for (char c : n.s) out.push_back(in[component(c)]);
+    return out;
   }
   // Stage f32 leaves as words. Widening them for an ordinary value operation
   // would change signaling NaNs before a byte-backed aggregate store.
@@ -763,12 +818,13 @@ struct CpuLowering {
     int count = width(n.ty);
     if (!supported) return {0};
     auto child = [&](int i) { return packedFloatValue(unit.kid(n, i)); };
+    if (n.op == LOCAL && rawFloatLocal(n.a)) return readRawFloatLocal(n.a, n.ty);
     if (n.op == SELECT) {
       int other = test(scalarExpression(unit.kid(n, 0)));
       return select(other, count, [&] { return child(1); }, [&] { return child(2); });
     }
     StoragePlace place = storagePlace(index);
-    if (orderedScratch >= 0 && place.buffer && !place.buffer->binding.uniform && !place.buffer->binding.layout.hasAtomic) {
+    if (orderedPackedRead(place)) {
       const Buffer& buffer = *place.buffer;
       int first = storageLeaf(place), element = storageElement(place, false);
       const auto& leaves = buffer.binding.layout.leaves;
@@ -781,20 +837,14 @@ struct CpuLowering {
       }
       return out;
     }
-    if (n.op == SWIZZLE) {
-      Value in = child(0), out;
-      if (!supported) return {0};
-      for (char c : n.s) out.push_back(in[component(c)]);
-      return out;
-    }
-    bool constructor = n.op == BUILTIN && (n.a == B_VEC || n.a == B_MAT);
-    if (n.op != STRUCT_ && !constructor) return unsupportedValue();
+    if (packedProjection(n)) return projectPackedFloat(index, count);
+    if (!packedConstructor(n)) return unsupportedValue();
     Value out;
     for (int i = 0; i < n.nk && supported; ++i) {
       Value v = child(i);
       out.insert(out.end(), v.begin(), v.end());
     }
-    if (constructor && out.size() == 1) out.resize(count, out.front());
+    if (n.op == BUILTIN && out.size() == 1) out.resize(count, out.front());
     return out;
   }
   void require(int bad) {
@@ -947,6 +997,16 @@ struct CpuLowering {
     }
     switch (n.op) {
       case LOCAL:
+        if (rawFloatLocal(n.a)) {
+          Value out = readRawFloatLocal(n.a, n.ty);
+          size_t at = 0;
+          cpuLeaves(unit, n.ty, [&](int leaf) {
+            if (leaf == F32) out[at] = fromFloatBits(out[at]);
+            ++at;
+            return true;
+          });
+          return out;
+        }
         if (orderedLane >= 0 && frames.size() == 1 && n.a >= (int)frames.back().fn->types.size())
           return readOrderedLocal(n.a, n.ty);
         return read(slot(n.a), count);
@@ -1204,9 +1264,14 @@ struct CpuLowering {
         for (int i = 0; i < n.nk; ++i) statement(child(i));
         return;
       case VAR:
-        write(slot(n.a), expression(child(0)));
+        write(slot(n.a), rawFloatLocal(n.a) ? packedFloatValue(child(0)) : expression(child(0)));
         return;
       case ASSIGN: {
+        const Node& targetNode = unit.nodes[child(0)];
+        if (targetNode.op == LOCAL && rawFloatLocal(targetNode.a)) {
+          write(slot(targetNode.a), packedFloatValue(child(1)));
+          return;
+        }
         if (canReadFloatBits(child(1))) {
           int target = child(0);
           StoragePlace place = scalarF32Storage(target);
@@ -1374,10 +1439,10 @@ struct CpuLowering {
       int slot = at++;
       return expanded ? ir.add({.op = ir::ELEM, .flags = 1, .a = input, .b = index(inputAt, slot)}) : ir.param(slot);
     };
-    auto take = [&](int type) {
+    auto take = [&](int type, bool raw = false) {
       Value parts;
       cpuLeaves(unit, type, [&](int leaf) {
-        parts.push_back(typedArgument(argument(), leaf));
+        parts.push_back(typedArgument(argument(), raw && leaf == F32 ? U32 : leaf));
         return true;
       });
       return parts;
@@ -1397,9 +1462,10 @@ struct CpuLowering {
           return true;
         }, effects);
         args.push_back({ir.konst(NIL)});
-      } else args.push_back(take(t));
+      } else args.push_back(take(t, rawResult));
     }
     ir.npar = effects ? 7 : resourceUnit >= 0 ? 6 : root.stage ? (discardFlags >= 0 ? 5 : 3) : expanded ? 2 : at;
+    if (rawResult && !prepareFloatLocals(root)) return false;
     Value result = call((int)unit.fns.size() - 1, args);
     if (!supported) return false;
     int ret = ir.konst(NIL);
@@ -1747,7 +1813,7 @@ struct CpuLowering {
     }
     else {
       ir.cur = entry = ir.newBlock(false, true);
-      prepareOrderedFloatLocals(root);
+      if (!prepareFloatLocals(root)) return false;
       int all = integer(-1);
       orderedReturn = allocate(1);
       ir.write(orderedReturn, integer(0));
