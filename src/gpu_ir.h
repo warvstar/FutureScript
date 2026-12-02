@@ -294,7 +294,8 @@ inline constexpr uint64_t CPU_SYNC_READ = UINT64_MAX, CPU_SYNC_WRITE = UINT64_MA
 inline constexpr uint64_t CPU_SYNC_SOLO = 1ull << 62;
 inline constexpr uint64_t CPU_STORAGE_BOXED = 1ull << 32;
 inline constexpr uint64_t CPU_VALUE_INDEXED = 1ull << 32, CPU_VALUE_WRITE = 1ull << 33;
-inline constexpr int CPU_VALUE_SITE_SHIFT = 34;
+inline constexpr uint64_t CPU_VALUE_F32_BITS = 1ull << 34;
+inline constexpr int CPU_VALUE_SITE_SHIFT = 35;
 inline constexpr int CPU_CONFIG_LEAVES = 3;
 const char* tyName(const Unit& u, int t);
 int byteSize(const Unit& u, int t);  // its size in a buffer, as WGSL lays it out (gpu_eval.cpp)

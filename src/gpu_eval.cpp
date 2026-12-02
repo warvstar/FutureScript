@@ -3862,6 +3862,7 @@ void frames(Unit& u) {
 V rt_gpuValue(V* args, uint64_t mode) {
   const auto& u = *(const gpu::Unit*)(uintptr_t)args[0];
   bool indexed = mode & gpu::CPU_VALUE_INDEXED, writing = mode & gpu::CPU_VALUE_WRITE;
+  bool rawF32 = mode & gpu::CPU_VALUE_F32_BITS;
   int type = (int)(uint32_t)mode, site = (int)(mode >> gpu::CPU_VALUE_SITE_SHIFT) - 1;
   bool strict = site >= 0;
   const auto* field = strict ? &u.nodes[indexed ? u.kid(u.nodes[site], 0) : site] : nullptr;
@@ -3895,7 +3896,7 @@ V rt_gpuValue(V* args, uint64_t mode) {
     gpu::W words[2 * gpu::MAX_CPU_LEAVES], *out = words;
     V* parts = args + 5;
     gpu::cpuLeaves(u, valueType, [&](int t) {
-      uint64_t bits = gpu::gpuLeaf(t, *parts++);
+      uint64_t bits = rawF32 ? (uint32_t)*parts++ : gpu::gpuLeaf(t, *parts++);
       if (gpu::isWide(t)) gpu::put64(out, bits), out += 2;
       else *out++ = (gpu::W)bits;
       return true;
@@ -3907,7 +3908,7 @@ V rt_gpuValue(V* args, uint64_t mode) {
   }
   V* out = args;
   auto write = [&](int t, uint64_t bits) {
-    V v = gpu::cpuLeaf(t, bits);
+    V v = gpu::cpuLeaf(rawF32 ? gpu::U32 : t, bits);
     *out++ = v;
     if (meeting) gpu::rememberValue(*meeting, v);
   };

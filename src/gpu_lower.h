@@ -282,6 +282,12 @@ struct CpuLowering {
   int storageOffset(const Buffer& buffer, int start, int offset) {
     return offset ? bits(O_ADD, start, integer(offset / buffer.binding.layout.addressUnit())) : start;
   }
+  Buffer* scalarF32Storage(int target) {
+    const Node& place = unit.nodes[target];
+    if (place.ty != F32) return nullptr;
+    Buffer* buffer = place.op == INDEX ? storage(unit.nodes[unit.kid(place, 0)]) : storage(place);
+    return buffer && !buffer->binding.uniform && buffer->binding.element == F32 ? buffer : nullptr;
+  }
   static uint8_t storageType(int type) { return type == F32 ? 'f' : type == I32 ? 'i' : 'u'; }
   int meeting(uint64_t mode, std::vector<int> args = {}) {
     args.insert(args.begin(), {meetingContext, workgroupLane});
@@ -410,17 +416,18 @@ struct CpuLowering {
     }
     return values;
   }
-  Value readPacked(const Buffer& resource, int index) {
+  Value readPacked(const Buffer& resource, int index, bool rawF32) {
     int start = storageStart(resource, index);
     Value out;
     for (const auto& leaf : resource.binding.layout.leaves)
-      out.push_back(loadStorage(resource, leaf.type, storageOffset(resource, start, leaf.offset)));
+      out.push_back(loadStorage(resource, rawF32 ? U32 : leaf.type, storageOffset(resource, start, leaf.offset)));
     return out;
   }
-  int storageValue(const Buffer& resource, int index, int site, const Value* write = nullptr) {
+  int storageValue(const Buffer& resource, int index, int site, const Value* write, bool rawF32) {
     Value args{resourceUnit, resource.base, index};
     uint64_t mode = (uint32_t)resource.binding.element;
     if (unit.nodes[site].op == INDEX) mode |= CPU_VALUE_INDEXED;
+    if (rawF32) mode |= CPU_VALUE_F32_BITS;
     if (serialDispatch) {
       args.push_back(coordinated || fragmentEffects ? meetingContext : integer(0));
       args.push_back(coordinated || fragmentEffects ? workgroupLane : integer(0));
@@ -432,35 +439,35 @@ struct CpuLowering {
     } else args.resize(std::max(args.size(), resource.binding.layout.leaves.size()), index);
     return ir.add({.op = ir::COLLECT, .sub = H_GPUVALUE, .k = (int64_t)mode, .args = std::move(args)});
   }
-  Value readStorage(const Buffer& resource, int index, int site) {
-    if (resource.boxed < 0) return readPacked(resource, index);
+  Value readStorage(const Buffer& resource, int index, int site, bool rawF32 = false) {
+    if (resource.boxed < 0) return readPacked(resource, index, rawF32);
     const auto& leaves = resource.binding.layout.leaves;
     return select(compare(O_EQ, resource.boxed, integer(0), U32), (int)leaves.size(),
-                  [&] { return readPacked(resource, index); }, [&] {
-      int result = storageValue(resource, index, site);
+                  [&] { return readPacked(resource, index, rawF32); }, [&] {
+      int result = storageValue(resource, index, site, nullptr, rawF32);
       if (!serialDispatch) require(ir.branch({.sub = ir::C_NEBITS, .a = result, .k = (int64_t)ABSENT}));
       Value out;
       for (size_t i = 0; i < leaves.size(); ++i) {
         int v = ir.add({.op = ir::ELEM, .flags = 1, .a = result, .b = integer((int64_t)i)});
-        out.push_back(typedArgument(v, leaves[i].type));
+        out.push_back(typedArgument(v, rawF32 ? U32 : leaves[i].type));
       }
       return out;
     });
   }
-  void writePacked(const Buffer& resource, int index, const Value& value) {
+  void writePacked(const Buffer& resource, int index, const Value& value, bool rawF32) {
     int start = storageStart(resource, index);
     const auto& leaves = resource.binding.layout.leaves;
     if (leaves.size() != value.size()) { unsupported(); return; }
     for (size_t i = 0; i < leaves.size(); ++i)
-      storeStorage(resource, leaves[i].type, storageOffset(resource, start, leaves[i].offset), value[i]);
+      storeStorage(resource, rawF32 ? U32 : leaves[i].type, storageOffset(resource, start, leaves[i].offset), value[i]);
   }
-  void writeStorage(const Buffer& resource, int index, int site, const Value& value) {
-    if (resource.boxed < 0) return writePacked(resource, index, value);
+  void writeStorage(const Buffer& resource, int index, int site, const Value& value, bool rawF32 = false) {
+    if (resource.boxed < 0) return writePacked(resource, index, value, rawF32);
     int boxed = compare(O_EQ, resource.boxed, integer(0), U32);
-    writePacked(resource, index, value);
+    writePacked(resource, index, value, rawF32);
     int done = ir.jumpFwd();
     ir.label(std::array<int, 1>{boxed});
-    storageValue(resource, index, site, &value);
+    storageValue(resource, index, site, &value, rawF32);
     ir.label(std::array<int, 1>{done});
   }
   Value derivative(int node, const Value& input, int count) {
@@ -768,6 +775,17 @@ struct CpuLowering {
           return out;
         }
         if (n.a == B_BITS || n.a == B_FROM_BITS) {
+          int operand = unit.kid(n, 0);
+          const Node& source = unit.nodes[operand];
+          if (n.a == B_BITS) {
+            if (source.op == BUILTIN && source.a == B_FROM_BITS)
+              return {scalarExpression(unit.kid(source, 0))};
+            if (Buffer* buffer = scalarF32Storage(operand)) {
+              int index = source.op == INDEX ? storageIndex(*buffer, operand, false) : integer(0);
+              if (!supported) return {0};
+              return readStorage(*buffer, index, operand, true);
+            }
+          }
           if (invocation >= 0) return unsupportedValue("dispatch uses a bitcast that can expose an f32 NaN payload");
           int v = one(0);
           // The evaluator retains the original f32 NaN bits, including signaling payloads.
@@ -897,6 +915,20 @@ struct CpuLowering {
         write(slot(n.a), expression(child(0)));
         return;
       case ASSIGN: {
+        const Node& rhs = unit.nodes[child(1)];
+        if (rhs.op == BUILTIN && rhs.a == B_FROM_BITS) {
+          int target = child(0);
+          if (Buffer* buffer = scalarF32Storage(target)) {
+            int value = scalarExpression(unit.kid(rhs, 0));
+            if (!supported) return;
+            int muted = fragmentEffects ? canStore() : -1;
+            StoragePlace place{buffer, target};
+            int index = storageElement(place, true);
+            if (supported) writeStorage(*buffer, index, target, {value}, true);
+            if (muted >= 0) ir.label(std::array<int, 1>{muted});
+            return;
+          }
+        }
         Value v = expression(child(1));
         if (!supported) return;
         int muted = fragmentEffects && storageTarget(child(0)) ? canStore() : -1;

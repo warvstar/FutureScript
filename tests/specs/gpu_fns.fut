@@ -1968,6 +1968,42 @@ test "compiled constant tables keep their dimensions and literal precision" {
   expect output.values == u32s([8, 18, 28, 38])
 }
 
+type CpuBitBuffers = {from: storage<list<f32>>, to: storage<list<f32>>, bits: storage<list<u32>>}
+gpu compute(4) fn cpuCopyBits(id: ComputeIn, buffers: CpuBitBuffers) {
+  buffers.bits[id.x] = f32Bits(buffers.from[id.x])
+  buffers.to[id.x] = f32FromBits(buffers.bits[id.x])
+}
+test "compiled dispatch bitcasts packed f32 values without changing NaN payloads" {
+  var from = u32s([0x7fa12345, 0xffc12345, 0x80000000, 0x40000000])
+  var a = {from: from.as(f32s), to: f32s(4), bits: u32s(4)}
+  var b = {from: from.as(f32s), to: f32s(4), bits: u32s(4)}
+  gpuDispatch(cpuCopyBits, {workgroups: 1, groups: {CpuBitBuffers: a}})
+  gpuDispatch(cpuCopyBits, {workgroups: 1, groups: {CpuBitBuffers: b}, lanes: 1})
+  expect a.bits == b.bits && a.bits == from
+  expect a.to.as(u32s) == b.to.as(u32s) && a.to.as(u32s) == from
+}
+
+gpu compute(4) fn cpuGatherBits(id: ComputeIn, buffers: CpuBitBuffers) {
+  buffers.bits[id.x] = f32Bits(buffers.from[3 - id.x])
+  buffers.to[id.x] = f32FromBits(buffers.bits[id.x])
+}
+gpu fn cpuReadBits(buffers: CpuBitBuffers, index: u32): u32 {
+  return f32Bits(buffers.to[index])
+}
+test "serial gathers and direct calls bitcast packed and ordinary f32 storage" {
+  var from = u32s([0x7fa12345, 0xffc12345, 0x80000000, 0x40000000]).as(f32s)
+  var packed = {from: from, to: f32s(4), bits: u32s(4)}
+  gpuDispatch(cpuGatherBits, {workgroups: 1, groups: {CpuBitBuffers: packed}})
+  var wanted = u32s([0x40000000, 0x80000000, 0xffc12345, 0x7fa12345])
+  expect packed.bits == wanted && packed.to.as(u32s) == wanted
+  expect cpuReadBits(packed, 3) == 0x7fa12345
+
+  var boxed = {from: [2, -0.0, 1.25, 3], to: [0, 0, 0, 0], bits: u32s(4)}
+  gpuDispatch(cpuGatherBits, {workgroups: 1, groups: {CpuBitBuffers: boxed}})
+  expect boxed.bits == u32s([0x40400000, 0x3fa00000, 0x80000000, 0x40000000])
+  expect cpuReadBits(boxed, 2) == 0x80000000
+}
+
 type CpuWideBuffers = {counts: storage<list<atomic<u64>>>, prior: storage<list<u64>>}
 gpu compute(4) fn cpuWideStorage(id: ComputeIn, state: CpuWideBuffers) {
   state.prior[id.x] = state.counts[id.x].load()

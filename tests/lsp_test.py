@@ -231,7 +231,7 @@ fn later() {
     gpu = folder / "gpu.fut"
     gather = ('type Io = {out: storage<list<f32>>}\ngpu var T = [' + ", ".join(f"{i}.5" for i in range(32)) +
               ']\ngpu compute(64) fn f(c: ComputeIn, io: Io) {\n  io.out[c.x] = T[c.x % 32]\n}\n')
-    bitcast = gather.replace("\n}\n", "\n  var bits: u32 = f32Bits(io.out[c.x])\n}\n")
+    bitcast = gather.replace("\n}\n", "\n  var bits: u32 = f32Bits(io.out[c.x] + 1)\n}\n")
     gpu.write_text(bitcast)
     client.open(gpu.as_uri(), bitcast)
     notes = {d["code"]: d for d in client.diagnostics(gpu.as_uri(), 1)}
