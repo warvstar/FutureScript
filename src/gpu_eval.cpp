@@ -1935,52 +1935,62 @@ struct Gang {
 #include "gpu_vec.h"
 
 // ---- between fut's values and words ----
+V opt(V m, const char* k);
 template <class Write>
-static void readLeaves(const Unit& u, V v, int t, Why what, Write& write) {
+static bool readLeaves(const Unit& u, V v, int t, Why what, Write& write, bool strict = true) {
   if (isAtomic(t)) t = atomicOf(t);  // (its number)
-  auto bad = [&](const char* want) { ERR("@argument %s is %s, got %s", what().c_str(), want, typeName(v)); };
+  auto bad = [&](const char* want) {
+    if (strict) ERR("@argument %s is %s, got %s", what().c_str(), want, typeName(v));
+    return false;
+  };
   if (isWide(t)) {  // a u64 or i64 (either kind's, in range), or a number whole and in range
     V w = toWide(v, t == I64);
-    if (!w && t == U64) bad("a u64 (a whole number from 0 to 2^64 - 1)");
-    if (!w) bad("an i64 (a whole number from -2^63 to 2^63 - 1)");
-    return write(t, as<Wide>(w)->v);
+    if (!w) return bad(t == U64 ? "a u64 (a whole number from 0 to 2^64 - 1)" : "an i64 (a whole number from -2^63 to 2^63 - 1)");
+    write(t, as<Wide>(w)->v);
+    return true;
   }
   if (t == F32 || t == F16 || isInt(t)) {
-    if (!isNum(v)) bad(t == F32 || t == F16 ? "a number" : t == U32 ? "a u32" : "an i32");
+    if (!isNum(v)) return bad(t == F32 || t == F16 ? "a number" : t == U32 ? "a u32" : "an i32");
     double d = num(v);
-    if (t == U32 && !(d >= 0 && d <= 4294967295.0 && d == std::floor(d))) bad("a u32 (a whole number from 0 to 4294967295)");
-    if (t == I32 && !(d >= -2147483648.0 && d <= 2147483647.0 && d == std::floor(d))) bad("an i32 (a whole number from -2147483648 to 2147483647)");
-    return write(t, t == F32 ? B((float)d) : t == F16 ? roundHalf(B((float)d)) : (W)(int64_t)d);
+    if (t == U32 && !(d >= 0 && d <= 4294967295.0 && d == std::floor(d))) return bad("a u32 (a whole number from 0 to 4294967295)");
+    if (t == I32 && !(d >= -2147483648.0 && d <= 2147483647.0 && d == std::floor(d))) return bad("an i32 (a whole number from -2147483648 to 2147483647)");
+    write(t, t == F32 ? B((float)d) : t == F16 ? roundHalf(B((float)d)) : (W)(int64_t)d);
+    return true;
   }
   if (t == BOOL) {
-    if (v != TRUE_ && v != FALSE_) bad("a bool");
-    return write(t, v == TRUE_);
+    if (v != TRUE_ && v != FALSE_) return bad("a bool");
+    write(t, v == TRUE_);
+    return true;
   }
   if (isVec(t)) {
     int k = size(t);
-    if (!isVecOf(v, k)) bad(tyName(u, t));
+    if (!isVecOf(v, k)) return bad(tyName(u, t));
     const ::Vec* vec = as<::Vec>(v);
     int elem = elemOf(t);
     for (int i = 0; i < k; ++i) {
       W bits = B(vec->c[i]);
       write(elem, elem == F16 ? roundHalf(bits) : bits);
     }
-    return;
+    return true;
   }
   if (isMat(t)) {
     int k = size(t);
     float columns[16];
-    if (!matColumns(v, k, columns)) bad(tyName(u, t));
+    if (!matColumns(v, k, columns)) return bad(tyName(u, t));
     for (int i = 0; i < k * k; ++i) write(F32, B(columns[i]));
-    return;
+    return true;
   }
   const Struct& st = u.structs[t - STRUCT];
   for (auto& [name, ft] : st.fields) {
     V f;
     bool method = false;
-    if (!fieldOf(v, intern(name), &f, &method) || method) ERR("@argument %s is a %s, which has a field %s: got %s", what().c_str(), st.name.c_str(), name.c_str(), toStr(v, true).c_str());
-    readLeaves(u, f, ft, [&] { return what() + "." + name; }, write);
+    if (strict) {
+      if (!fieldOf(v, intern(name), &f, &method) || method)
+        ERR("@argument %s is a %s, which has a field %s: got %s", what().c_str(), st.name.c_str(), name.c_str(), toStr(v, true).c_str());
+    } else f = opt(v, name.c_str());
+    if (!readLeaves(u, f, ft, [&] { return what() + "." + name; }, write, strict)) return false;
   }
+  return true;
 }
 void wordsOf(const Unit& u, V v, int t, W* out, Why what) {
   auto write = [&](int type, uint64_t bits) {
@@ -2077,11 +2087,54 @@ static V cpuLeaf(int t, uint64_t bits) {
 static uint64_t gpuLeaf(int t, V v) {
   return isWide(t) ? v : t == BOOL ? W(v == TRUE_) : isInt(t) ? W(v) : B((float)num(v));
 }
+static V* cpuUniform(const Unit& u, V value, int type, V* out) {
+  if (is(value, K::Buf)) {
+    const Buf* bytes = as<Buf>(value);
+    Run layout{u};
+    if (bytes->gone || bytes->et == 'd' || (uint64_t)bytes->n * bufElem(bytes->et) < (uint64_t)layout.sizeB(type)) return nullptr;
+    W words[2 * MAX_CPU_LEAVES];
+    layout.bytes(type, bytes->p, words, true);
+    const W* in = words;
+    cpuLeaves(u, type, [&](int t) {
+      *out++ = cpuLeaf(t, isWide(t) ? U64of(in) : in[0]);
+      in += isWide(t) ? 2 : 1;
+      return true;
+    });
+    return out;
+  }
+  auto write = [&](int t, uint64_t bits) { *out++ = cpuLeaf(t, bits); };
+  return readLeaves(u, value, type, [] { return std::string{}; }, write, false) ? out : nullptr;
+}
+static V* cpuReadGroup(const Unit& u, V group, int type, V* out) {
+  if (!is(group, K::Map)) return nullptr;
+  bool ok = cpuReadBindings(u, type, [&](int i, const Binding& b) {
+    V value = opt(group, b.name.c_str());
+    if (b.space == UNIFORM) {
+      out = cpuUniform(u, value, b.ty, out);
+      return out != nullptr;
+    }
+    if (!is(value, K::Buf)) return false;
+    const Buf* buf = as<Buf>(value);
+    if (buf->gone || buf->et == 'd' || ((uintptr_t)buf->p & 3)) return false;
+    CpuDispatchBinding layout{type - GROUP, i, u.arrays[b.ty - ARRAY].elem, false};
+    uint64_t count = (uint64_t)buf->n * bufElem(buf->et) / (4 * layout.stride());
+    if (count > UINT32_MAX) return false;
+    *out++ = (V)(uintptr_t)buf->p;
+    *out++ = count;
+    return true;
+  });
+  return ok ? out : nullptr;
+}
 static V* cpuArguments(const Unit& u, V* args, V* out) {
   const Fn& fn = u.fns.back();
   auto write = [&](int t, uint64_t bits) { *out++ = cpuLeaf(t, bits); };
-  for (size_t i = 0; i < fn.types.size(); ++i)
-    readLeaves(u, args[i], fn.types[i], [&] { return "argument " + fn.params[i] + " of " + fn.name; }, write);
+  for (size_t i = 0; i < fn.types.size(); ++i) {
+    int type = fn.types[i];
+    if (isGroup(type)) {
+      out = cpuReadGroup(u, args[i], type, out);
+      if (!out) return nullptr;
+    } else readLeaves(u, args[i], type, [&] { return "argument " + fn.params[i] + " of " + fn.name; }, write);
+  }
   return out;
 }
 static V cpuResult(const Unit& u, const V*& values) {
@@ -2096,15 +2149,16 @@ V gpuCall(V sym, V* args) {
   if (!p) ERR("@gpu %s has no translation: the program's gpu fns failed to compile", symName((int)num(sym)).c_str());
   const Unit& u = *p;
   const Fn& fn = u.fns.back();
-  if (cpuCode) {
+  if (cpuCode && (!WASM || !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED))) {
     V values[MAX_CPU_LEAVES]{}, result[MAX_CPU_LEAVES], discarded = 0;
-    cpuArguments(u, args, values);
-    bool expanded = cpuExpanded(fn);
-    V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result, 1, (V)(uintptr_t)&discarded};
-    V value = vmEnter(cpuCode, expanded ? frame : values);
-    if (value != ABSENT) {
-      const V* out = result;
-      return discarded ? NIL : expanded ? cpuResult(u, out) : value;
+    if (cpuArguments(u, args, values)) {
+      bool expanded = cpuExpanded(fn);
+      V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result, 1, (V)(uintptr_t)&discarded};
+      V value = vmEnter(cpuCode, expanded ? frame : values);
+      if (value != ABSENT) {
+        const V* out = result;
+        return discarded ? NIL : expanded ? cpuResult(u, out) : value;
+      }
     }
   }
   scratchReset();
@@ -2212,12 +2266,15 @@ V n_gpuQuad(V f, V lanes) {
   for (V a : as<List>(lanes)->v())
     if (!is(a, K::List) || as<List>(a)->size() != fn.types.size())
       ERR("@argument gpuQuad(): each lane is a list of %s's %ld arguments, got %s", fn.name.c_str(), (long)fn.types.size(), toStr(a, true).c_str());
-  if (cpuCode && fn.stage) {
+  if (cpuCode && fn.stage && (!WASM || !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED))) {
     V values[4 * MAX_CPU_LEAVES], result[4 * MAX_CPU_LEAVES], discarded[4]{};
     V* in = values;
-    for (V a : as<List>(lanes)->v()) in = cpuArguments(u, as<List>(a)->v().data(), in);
+    for (V a : as<List>(lanes)->v()) {
+      in = cpuArguments(u, as<List>(a)->v().data(), in);
+      if (!in) break;
+    }
     V frame[8] = {(V)(uintptr_t)values, (V)(uintptr_t)result, 4, (V)(uintptr_t)discarded};
-    if (vmEnter(cpuCode, frame) != ABSENT) {
+    if (in && vmEnter(cpuCode, frame) != ABSENT) {
       List* results = make<List>();
       volatile V keep = box(results);
       const V* out = result;
@@ -2309,17 +2366,34 @@ struct Target { int fmt, texel; std::vector<uint8_t> bytes; };
 struct Vert { float clip[4]; W* w; };  // a vertex: its position, and its result's words (the draw's scratch)
 
 struct CpuDrawBatch {
+  struct Input { int type, word; V uniform = 0; };
   void* code = nullptr;
   bool used = false;
-  std::vector<int> inputTypes, outputTypes;
+  std::vector<Input> inputTypes;
+  std::vector<int> outputTypes;
   std::vector<V> inputs, outputs;
 
-  void setup(const Unit& u, void* entry, int lanes) {
+  void setup(const Unit& u, void* entry, int lanes, const std::vector<W>& layout,
+             const std::vector<int>& offsets, const std::vector<V>& groups) {
     code = entry, used = false;
     if (!code) return;
     inputTypes.clear(), outputTypes.clear();
     const Fn& fn = u.fns.back();
-    for (int t : fn.types) cpuLeaves(u, t, [&](int ty) { inputTypes.push_back(ty); return true; });
+    for (size_t i = 0; i < fn.types.size(); ++i) {
+      int type = fn.types[i], word = offsets[i];
+      if (isGroup(type)) {
+        const auto& bindings = u.groups[type - GROUP].bindings;
+        if (std::none_of(bindings.begin(), bindings.end(), [](const Binding& b) { return b.used; })) continue;
+        V values[MAX_CPU_LEAVES];
+        V* end = cpuReadGroup(u, groups[layout[word]], type, values);
+        if (!end) { code = nullptr; return; }
+        for (V* v = values; v < end; ++v) inputTypes.push_back({VOID, -1, *v});
+      } else cpuLeaves(u, type, [&](int leaf) {
+        inputTypes.push_back({leaf, word});
+        word += isWide(leaf) ? 2 : 1;
+        return true;
+      });
+    }
     cpuLeaves(u, fn.result, [&](int ty) { outputTypes.push_back(ty); return true; });
     inputs.resize(lanes * inputTypes.size()), outputs.resize(lanes * outputTypes.size());
   }
@@ -2329,11 +2403,8 @@ struct CpuDrawBatch {
     V* dst = inputs.data();
     for (int lane = 0; lane < lanes; ++lane) {
       const W* src = in + (size_t)lane * iw;
-      for (int t : inputTypes) {
-        bool wide = isWide(t);
-        *dst++ = cpuLeaf(t, wide ? U64of(src) : src[0]);
-        src += wide ? 2 : 1;
-      }
+      for (const Input& input : inputTypes)
+        *dst++ = input.word < 0 ? input.uniform : cpuLeaf(input.type, isWide(input.type) ? U64of(src + input.word) : src[input.word]);
     }
     V discarded[64]{};
     V frame[8] = {(V)(uintptr_t)inputs.data(), (V)(uintptr_t)outputs.data(), (V)lanes, (V)(uintptr_t)discarded};
@@ -2598,8 +2669,14 @@ V n_gpuDraw(V o) {
   bool quads = derivatives(fu);
   // A threaded wasm prologue can enter a safepoint, so keep the rasterizer's scratch with the evaluator there.
   bool cpuBatches = lanes > 1 && (!WASM || ONE_THREAD);
-  keep.vertexCpu.setup(vu, cpuBatches ? vertexCode : nullptr, lanes);
-  keep.fragmentCpu.setup(fu, cpuBatches ? fragmentCode : nullptr, lanes);
+  // The fragment stage can write bytes shared with a vertex uniform between instances.
+  bool vertexGroups = std::any_of(vf.types.begin(), vf.types.end(), isGroup);
+  bool fragmentWrites = std::any_of(fu.groups.begin(), fu.groups.end(), [](const Group& g) {
+    return std::any_of(g.bindings.begin(), g.bindings.end(), [](const Binding& b) { return b.written; });
+  });
+  if (vertexGroups && fragmentWrites) vertexCode = nullptr;
+  keep.vertexCpu.setup(vu, cpuBatches ? vertexCode : nullptr, lanes, vin, vat, keep.vgs);
+  keep.fragmentCpu.setup(fu, cpuBatches ? fragmentCode : nullptr, lanes, fin, fat, keep.fgs);
 
   // one fragment's result, at pixel (x, y) of depth z (its own, if it writes one): tested, blended and written
   auto write = [&](int x, int y, float z, const W* out) {
@@ -2909,7 +2986,9 @@ static bool compiledDispatch(const Unit& u, void* code, uint64_t workgroups, uin
   if (vm->txn || count > UINT32_MAX) return false;
   std::vector<CpuDispatchBinding> bindings;
   if (!cpuDispatchBindings(u, bindings)) return false;
-  V values[2 * MAX_CPU_LEAVES]{};  // a uniform's value or a storage buffer's base and element count
+  V values[2 * MAX_CPU_LEAVES]{};  // a uniform's leaves or a storage buffer's base and element count
+  V uniformLeaves[MAX_CPU_LEAVES], *nextUniform = uniformLeaves;
+  Run layout{u};
   struct Extent { uint64_t start, end; bool writes; };
   std::vector<Extent> extents;
   for (size_t i = 0; i < bindings.size(); ++i) {
@@ -2918,37 +2997,25 @@ static bool compiledDispatch(const Unit& u, void* code, uint64_t workgroups, uin
     if (group == given.end()) return false;
     const Binding& binding = u.groups[b.group].bindings[b.field];
     V value = opt(groups[group->first], binding.name.c_str());
+    if (b.uniform) values[2 * i] = (V)(uintptr_t)nextUniform;
     if (is(value, K::Buf)) {
       const Buf* buf = as<Buf>(value);
       if (buf->gone || buf->et == 'd' ||
           (binding.written && (buf->frozenView || (buf->typed & FROZEN)))) return false;
       uint64_t bytes = (uint64_t)buf->n * bufElem(buf->et), stride = 4 * b.stride();
       uint64_t start = (uintptr_t)buf->p;
-      if (b.uniform ? bytes < 4 : (start & 3) || bytes / stride > UINT32_MAX) return false;
-      uint64_t end = start + (b.uniform ? 4 : binding.written ? std::min(bytes, count * stride) : bytes);
+      uint64_t extent = b.uniform ? (uint64_t)layout.sizeB(b.element) : binding.written ? std::min(bytes, count * stride) : bytes;
+      if (b.uniform ? bytes < extent : (start & 3) || bytes / stride > UINT32_MAX) return false;
+      uint64_t end = start + extent;
       for (const Extent& e : extents)
         if ((binding.written || e.writes) && start < e.end && e.start < end) return false;
       extents.push_back({start, end, binding.written});
-      if (b.uniform) {
-        W bits;
-        memcpy(&bits, buf->p, sizeof bits);
-        values[2 * i] = cpuLeaf(b.element, bits);
-      } else {
+      if (!b.uniform) {
         values[2 * i] = start;
         values[2 * i + 1] = bytes / stride;
       }
-    } else {
-      if (!b.uniform) return false;
-      if (!isNum(value)) return false;
-      double n = num(value);
-      if (b.element == F32) values[2 * i] = std::isnan(n) ? 0x7ff8000000000000ull : value;
-      else {
-        double lower = b.element == I32 ? INT32_MIN : 0;
-        double upper = b.element == I32 ? (double)INT32_MAX : (double)UINT32_MAX;
-        if (!(n >= lower && n <= upper && n == std::trunc(n))) return false;
-        values[2 * i] = (V)(int64_t)n;
-      }
-    }
+    } else if (!b.uniform) return false;
+    if (b.uniform && !(nextUniform = cpuUniform(u, value, b.element, nextUniform))) return false;
   }
   V frame[8] = {(V)(uintptr_t)values, count, 0, subgroup};
 #if GPU_THREADS && !__wasm__

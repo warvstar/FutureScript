@@ -191,6 +191,20 @@ inline bool cpuExpanded(const Fn& f) {
   for (int t : f.types) if (!cpuScalar(t)) return true;
   return false;
 }
+inline bool cpuStorage32(int t) { return t == F32 || isInt(t) || isMat(t) || (isVec(t) && !isHalfVec(t)); }
+template <class Bind>
+bool cpuReadBindings(const Unit& u, int groupType, Bind&& bind) {
+  const Group& group = u.groups[groupType - GROUP];
+  if (group.workgroup()) return false;
+  for (int i = 0; i < (int)group.bindings.size(); ++i) {
+    const Binding& b = group.bindings[i];
+    if (!b.used) continue;
+    if (b.space != UNIFORM && (b.space != STORAGE || b.written || !isArray(b.ty) ||
+        !cpuStorage32(u.arrays[b.ty - ARRAY].elem) || (WASM && !ONE_THREAD))) return false;
+    if (!bind(i, b)) return false;
+  }
+  return true;
+}
 
 struct CpuDispatchBinding {
   int group, field, element;
@@ -207,6 +221,7 @@ struct CpuDispatchBinding {
 inline bool cpuDispatchBindings(const Unit& u, std::vector<CpuDispatchBinding>& out) {
   const Fn& fn = u.fns.back();
   if (fn.size[1] != 1 || fn.size[2] != 1 || fn.result != VOID) return false;
+  int uniformLeaves = 0;
   for (int t : fn.types) {
     if (isStruct(t) && (u.structs[t - STRUCT].name == "ComputeIn" || u.structs[t - STRUCT].name == "SubgroupIn")) continue;
     if (!isGroup(t) || u.groups[t - GROUP].workgroup()) return false;
@@ -217,9 +232,10 @@ inline bool cpuDispatchBindings(const Unit& u, std::vector<CpuDispatchBinding>& 
       bool uniform = b.space == UNIFORM;
       if ((!uniform && (b.space != STORAGE || !isArray(b.ty))) || out.size() == MAX_CPU_LEAVES) return false;
       int elem = uniform ? b.ty : u.arrays[b.ty - ARRAY].elem;
-      bool floatAggregate = isMat(elem) || (isVec(elem) && !isHalfVec(elem));
       bool atomic32 = elem == ATOMIC_U32 || elem == ATOMIC_I32;
-      if (elem != F32 && !isInt(elem) && (uniform || (!floatAggregate && !atomic32))) return false;
+      if (uniform) {
+        if (!cpuLeaves(u, elem, [&](int) { return ++uniformLeaves <= MAX_CPU_LEAVES; })) return false;
+      } else if (!cpuStorage32(elem) && !atomic32) return false;
       out.push_back({t - GROUP, i, elem, uniform});
     }
   }

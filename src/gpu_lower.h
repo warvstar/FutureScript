@@ -24,10 +24,12 @@ struct CpuLowering {
   struct Buffer {
     CpuDispatchBinding binding;
     int base, length;
+    Value uniformValue;
     bool atInvocation = false;
     uint64_t prefix = 0;
   };
   std::vector<Buffer> buffers;
+  bool readsStorage = false;
   int invocation = -1, subgroupLane = -1, clippedLength = -1;
   int fragmentLane = -1, discardFlags = -1;
   std::vector<int> discarded;
@@ -56,6 +58,11 @@ struct CpuLowering {
   }
   int width32(int type, int v) { return bits(type == I32 ? O_I32 : O_U32, v, v); }
   int asFloat(int v) { return ir.add({.op = ir::FROUND, .ty = ir::NUM, .a = v}); }
+  int typedArgument(int raw, int type) {
+    if (type != F32 && type != F16) return raw;
+    int number = ir.add({.op = ir::NUMOF, .flags = 1, .a = raw});
+    return type == F32 ? asFloat(number) : number;
+  }
   int helper(Helper what, std::initializer_list<int> args) {
     return ir.add({.op = ir::HELPER, .sub = (uint8_t)what, .args = std::vector<int>(args)});
   }
@@ -200,6 +207,11 @@ struct CpuLowering {
   int storageIndex(Buffer& buffer, int subscript, bool writes) {
     int v = scalarExpression(subscript);
     if (!supported) return 0;
+    if (invocation < 0) {
+      if (writes) return unsupported();
+      require(compare(O_LT, v, buffer.length, U64));
+      return v;
+    }
     if (ir.R(v) == ir.R(invocation)) {
       buffer.atInvocation = true;
       return v;
@@ -434,7 +446,7 @@ struct CpuLowering {
       }
       case FIELD: {
         if (const Buffer* resource = storage(unit.nodes[index]); resource && resource->binding.uniform)
-          return {resource->base};
+          return resource->uniformValue;
         if (!isStruct(type(0))) return unsupportedValue();
         Value v = child(0);
         return part(v, field(type(0), n.a), count);
@@ -667,7 +679,7 @@ struct CpuLowering {
             ir.write(indexSlot, arithmetic(O_ADD, ir.read(indexSlot), one, n.ty, false));
           }
           // Shader batches also run while the CPU rasterizer holds its scratch space.
-          if (invocation < 0 && !unit.fns.back().stage) ir.add({.op = ir::POLL});
+          if (invocation < 0 && !unit.fns.back().stage && !readsStorage) ir.add({.op = ir::POLL});
           ir.jumpTo(head);
         }
         ir.seal(head);
@@ -706,8 +718,17 @@ struct CpuLowering {
     int resultLeaves = 0;
     if (!cpuLeaves(unit, root.result, [&](int) { return ++resultLeaves <= MAX_CPU_LEAVES; })) return false;
     int leaves = 0;
-    for (int t : root.types)
-      if (!cpuLeaves(unit, t, [&](int) { return ++leaves <= MAX_CPU_LEAVES; })) return false;
+    auto countLeaves = [&](int type) { return cpuLeaves(unit, type, [&](int) { return ++leaves <= MAX_CPU_LEAVES; }); };
+    for (int type : root.types) {
+      if (isGroup(type)) {
+        if (!cpuReadBindings(unit, type, [&](int, const Binding& b) {
+          if (b.space == UNIFORM) return countLeaves(b.ty);
+          readsStorage = true;
+          leaves += 2;
+          return leaves <= MAX_CPU_LEAVES;
+        })) return false;
+      } else if (!countLeaves(type)) return false;
+    }
     ir.line = root.line;
     bool expanded = cpuExpanded(root);
     int input = expanded ? ir.param(0) : -1, output = expanded ? ir.param(1) : -1;
@@ -726,19 +747,30 @@ struct CpuLowering {
     int inputAt = offset(leaves), outputAt = offset(resultLeaves);
     int at = 0;
     std::vector<Value> args;
-    for (int t : root.types) {
-      Value arg;
-      cpuLeaves(unit, t, [&](int leaf) {
-        int v = expanded ? ir.add({.op = ir::ELEM, .flags = 1, .a = input, .b = index(inputAt, at)}) : ir.param(at);
-        ++at;
-        if (isScalar(leaf) && !isInt(leaf)) {
-          v = ir.add({.op = ir::NUMOF, .flags = 1, .a = v});
-          if (leaf == F32) v = asFloat(v);
-        }
-        arg.push_back(v);
+    auto argument = [&] {
+      int slot = at++;
+      return expanded ? ir.add({.op = ir::ELEM, .flags = 1, .a = input, .b = index(inputAt, slot)}) : ir.param(slot);
+    };
+    auto take = [&](int type) {
+      Value parts;
+      cpuLeaves(unit, type, [&](int leaf) {
+        parts.push_back(typedArgument(argument(), leaf));
         return true;
       });
-      args.push_back(std::move(arg));
+      return parts;
+    };
+    for (int t : root.types) {
+      if (isGroup(t)) {
+        cpuReadBindings(unit, t, [&](int field, const Binding& b) {
+          if (b.space == UNIFORM) buffers.push_back({{t - GROUP, field, b.ty, true}, -1, -1, take(b.ty)});
+          else {
+            int base = argument(), length = argument();
+            buffers.push_back({{t - GROUP, field, unit.arrays[b.ty - ARRAY].elem, false}, base, length});
+          }
+          return true;
+        });
+        args.push_back({ir.konst(NIL)});
+      } else args.push_back(take(t));
     }
     ir.npar = root.stage ? (discardFlags >= 0 ? 4 : 3) : expanded ? 2 : at;
     Value result = call((int)unit.fns.size() - 1, args);
@@ -772,12 +804,17 @@ struct CpuLowering {
     for (size_t i = 0; i < bindings.size(); ++i) {
       int value = ir.add({.op = ir::ELEM, .flags = 1, .a = resources, .b = integer(2 * (int64_t)i)});
       int length = -1;
-      if (!bindings[i].uniform) {
+      Value uniform;
+      if (bindings[i].uniform) {
+        cpuLeaves(unit, bindings[i].element, [&](int type) {
+          int v = ir.add({.op = ir::ELEM, .flags = 1, .a = value, .b = integer((int64_t)uniform.size())});
+          uniform.push_back(typedArgument(v, type));
+          return true;
+        });
+      } else {
         length = ir.add({.op = ir::ELEM, .flags = 1, .a = resources, .b = integer(2 * (int64_t)i + 1)});
-      } else if (bindings[i].element == F32) {
-        value = asFloat(ir.add({.op = ir::NUMOF, .flags = 1, .a = value}));
       }
-      buffers.push_back({bindings[i], value, length});
+      buffers.push_back({bindings[i], value, length, std::move(uniform)});
     }
     // A leading bounds guard can exclude a padded workgroup tail.
     const Node& body = unit.nodes[root.body];

@@ -1040,15 +1040,15 @@ test "gpuDraw: each pixel of a quad once; depth, blending and what it says is wr
   expect err(fn() { gpuDraw({vertex: spotVs, fragment: countFs, count: 3, width: 2, height: 2, targets: ["depth32float"], groups: [{hits: hits}]}) }).has("a target's format is rgba8unorm")
 }
 
-gpu fragment fn shadeSpot(s: Spot, f: FragmentIn): Ids {
+gpu fragment fn shadeSpot(s: Spot, f: FragmentIn, tint: Shade): Ids {
   var shade = s.tint
   for i in 1..4 { shade = shade * 0.875 + vec4f(f.coord.x * 0.0078125) }
-  return {id: u32(f.coord.y) * 8 + u32(f.coord.x), shade: shade}
+  return {id: u32(f.coord.y) * 8 + u32(f.coord.x), shade: shade * tint.tint}
 }
 test "gpuDraw keeps pixel, depth and integer attachments identical in compiled batches" {
   var draw = fn(lanes) {
     return gpuDraw({vertex: spotVs, fragment: shadeSpot, count: 6, instances: 2, width: 8, height: 8,
-      targets: ["r32uint", "rgba8unorm"], depth: true, lanes: lanes})
+      targets: ["r32uint", "rgba8unorm"], groups: {Shade: {tint: vec4f(0.5, 1, 0.75, 1)}}, depth: true, lanes: lanes})
   }
   var a = draw(1)
   expect a.depth[27] == 0.25 && a.colors[0].levels[0].as(u32s)[27] == 27
@@ -1057,6 +1057,40 @@ test "gpuDraw keeps pixel, depth and integer attachments identical in compiled b
     expect a.depth == b.depth
     for i in 0..2 { expect a.colors[i].levels[0] == b.colors[i].levels[0] }
   }
+}
+
+type Ink = {values: storage<list<f32>>}
+gpu vertex fn inkVs(v: VertexIn, s: Shade): Spot {
+  var corners = [vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3)]
+  return {position: vec4f(corners[v.index], v.instance == 0 ? 0.5 : 0.25, 1), tint: s.tint}
+}
+gpu fragment fn inkFs(s: Spot, ink: Ink): vec4f {
+  ink.values[0] = 0
+  return s.tint
+}
+test "CPU vertex uniforms can observe aliased fragment storage between instances" {
+  var data = f32s([1, 0.5, 0.25, 1])
+  var draw = gpuDraw({vertex: inkVs, fragment: inkFs, count: 3, instances: 2, width: 2, height: 2,
+    groups: {Shade: {tint: data}, Ink: {values: data}}, depth: true})
+  var pixels = draw.colors[0].levels[0]
+  expect pixels[0] == 0 && pixels[1] == 128 && draw.depth[0] == 0.25
+}
+
+type CpuCorners = {points: storage<list<vec3f>>}
+gpu vertex fn storedVs(v: VertexIn, source: CpuCorners): Spot {
+  return {position: vec4f(source.points[v.index], 1), tint: vec4f(0.25, 0.5, 0.75, 1)}
+}
+gpu fragment fn storedFs(s: Spot): vec4f { return s.tint }
+test "CPU vertex batches read packed storage with dynamic bounds" {
+  var points = gpuPack(storedVs, "CpuCorners.points", [vec3f(-1, -1, 0.5), vec3f(3, -1, 0.5), vec3f(-1, 3, 0.5)])
+  var source = {points: points}
+  expect storedVs({index: 2, instance: 0}, source).position == vec4f(-1, 3, 0.5, 1)
+  expect err(fn() { storedVs({index: 3, instance: 0}, source) }).has("index 3")
+  var draw = fn(lanes) {
+    return gpuDraw({vertex: storedVs, fragment: storedFs, count: 3, width: 2, height: 2, groups: {CpuCorners: source}, lanes: lanes})
+  }
+  var a = draw(7).colors[0].levels[0]
+  expect a == draw(1).colors[0].levels[0] && a[0] == 64 && a[1] == 128 && a[2] == 191
 }
 
 // A word's bits: an f32's as a u32 and back (WGSL's bitcast), and a u32's bits counted
@@ -1604,6 +1638,7 @@ gpu fragment fn cutFs(f: FragmentIn): vec4f {
   discardRight(f.coord.x)
   return f.coord
 }
+gpu fragment fn tintFs(f: FragmentIn, s: Shade): vec4f { return f.coord * s.tint }
 test "a pure fragment quad keeps its four input and result records in order" {
   var a = {coord: vec4f(1, 2, 0, 1), front: true}
   var b = {coord: vec4f(2, 2, 0, 1), front: true}
@@ -1614,6 +1649,10 @@ test "a pure fragment quad keeps its four input and result records in order" {
   expect r[3].glow == vec4f(1) && r[3].depth == 0.5
   expect gpuQuad(cutFs, [[a], [b], [c], [d]]) == [a.coord, nil, c.coord, nil]
   expect cutFs(a) == a.coord && cutFs(b) == nil
+  var aTint = {tint: vec4f(2)}
+  var bTint = {tint: gpuPack(tintFs, "Shade.tint", vec4f(3))}
+  expect tintFs(a, aTint) == a.coord * 2
+  expect gpuQuad(tintFs, [[a, aTint], [b, bTint], [c, bTint], [d, aTint]]) == [a.coord * 2, b.coord * 3, c.coord * 3, d.coord * 2]
 }
 
 type CpuBuffers = {input: storage<list<f32>>, output: storage<list<f32>>, weight: uniform<f32>}
@@ -1738,4 +1777,24 @@ test "compiled CPU gathers check a read-only prefix before writing" {
   expect err(fn() {
     gpuDispatch(cpuGather, {workgroups: 1, groups: {CpuGather: {table: f32s([1, 2]), output: a}}, threads: 1})
   }).has("index 2")
+}
+
+type CpuTransform = {scale: vec3f, transform: mat3x3f, bias: i32}
+type CpuParameters = {params: uniform<CpuTransform>, output: storage<list<vec3f>>}
+gpu compute(8) fn cpuUniforms(id: ComputeIn, io: CpuParameters) {
+  if id.x < io.output.len() {
+    io.output[id.x] = io.params.transform * io.params.scale + vec3f(f32(io.params.bias))
+  }
+}
+test "compiled CPU dispatch reads aggregate uniforms from values and packed bytes" {
+  var transform = mat3x3f(vec3f(2, 0, 0), vec3f(0, 3, 0), vec3f(0, 0, 4))
+  var params = {scale: vec3f(1, 2, 3), transform: transform, bias: -1}
+  var packed = gpuPack(cpuUniforms, "CpuParameters.params", params)
+  var a = f32s(13 * 4)
+  var b = f32s(13 * 4)
+  gpuDispatch(cpuUniforms, {workgroups: 2, groups: {CpuParameters: {params: params, output: a}}, threads: 2})
+  gpuDispatch(cpuUniforms, {workgroups: 2, groups: {CpuParameters: {params: packed, output: b}}, threads: 1})
+  expect a == b
+  for i in 0..13 { expect a.slice(4*i, 4*i + 4) == f32s([1, 5, 11, 0]) }
+  gpuDispatch(cpuUniforms, {workgroups: 1, groups: {CpuParameters: {params: {}, output: f32s(0)}}})
 }
