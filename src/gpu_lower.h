@@ -236,6 +236,11 @@ struct CpuLowering {
     if (!p.buffer->binding.workgroupElements && !serialDispatch) return unsupported();
     return integer(0);
   }
+  int storageLeaf(const StoragePlace& place) {
+    const auto& leaves = place.buffer->binding.layout.leaves;
+    for (size_t i = 0; i < leaves.size(); ++i) if (leaves[i].offset == place.offset) return (int)i;
+    return unsupported();
+  }
   void checkDispatchIndex(int place, int value, int length) {
     int bad = compare(O_LT, value, length, U64);
     int good = ir.jumpFwd();
@@ -286,7 +291,8 @@ struct CpuLowering {
     const Node& place = unit.nodes[target];
     if (place.ty != F32) return nullptr;
     Buffer* buffer = place.op == INDEX ? storage(unit.nodes[unit.kid(place, 0)]) : storage(place);
-    return buffer && !buffer->binding.uniform && buffer->binding.element == F32 ? buffer : nullptr;
+    if (!buffer || buffer->binding.uniform || buffer->binding.element != F32) return nullptr;
+    return place.op == INDEX || serialDispatch || buffer->binding.workgroupElements || buffer->boxed >= 0 ? buffer : nullptr;
   }
   static uint8_t storageType(int type) { return type == F32 ? 'f' : type == I32 ? 'i' : 'u'; }
   int meeting(uint64_t mode, std::vector<int> args = {}) {
@@ -374,17 +380,16 @@ struct CpuLowering {
     int element = storageElement(path, true);
     if (!supported) return {0};
     int type = atomicOf(place.ty);
-    int fieldAt = path.node == target ? -1 : storageOffset(*resource, storageStart(*resource, element), path.offset);
+    int leaf = path.node == target ? -1 : storageLeaf(path);
     auto write = [&](int value) {
-      if (fieldAt < 0) writeStorage(*resource, element, target, {value});
-      else storeStorage(*resource, type, fieldAt, value);
+      writeStorage(*resource, element, path.node, {value}, false, leaf);
     };
     if (n.b == A_STORE) {
-      if (fieldAt < 0 && resource->boxed >= 0) readStorage(*resource, element, target);
+      if (leaf < 0 && resource->boxed >= 0) readStorage(*resource, element, path.node);
       write(a);
       return {};
     }
-    int old = fieldAt < 0 ? readStorage(*resource, element, target).front() : loadStorage(*resource, type, fieldAt);
+    int old = readStorage(*resource, element, path.node, false, leaf).front();
     int next = a, exchanged = -1;
     switch (n.b) {
       case A_LOAD: return {old};
@@ -416,14 +421,7 @@ struct CpuLowering {
     }
     return values;
   }
-  Value readPacked(const Buffer& resource, int index, bool rawF32) {
-    int start = storageStart(resource, index);
-    Value out;
-    for (const auto& leaf : resource.binding.layout.leaves)
-      out.push_back(loadStorage(resource, rawF32 ? U32 : leaf.type, storageOffset(resource, start, leaf.offset)));
-    return out;
-  }
-  int storageValue(const Buffer& resource, int index, int site, const Value* write, bool rawF32) {
+  int storageValue(const Buffer& resource, int index, int site, const Value* write, bool rawF32, int leaf) {
     Value args{resourceUnit, resource.base, index};
     uint64_t mode = (uint32_t)resource.binding.element;
     if (unit.nodes[site].op == INDEX) mode |= CPU_VALUE_INDEXED;
@@ -433,41 +431,58 @@ struct CpuLowering {
       args.push_back(coordinated || fragmentEffects ? workgroupLane : integer(0));
       mode |= ((uint64_t)site + 1) << CPU_VALUE_SITE_SHIFT;
     }
+    if (leaf >= 0) {
+      mode |= CPU_VALUE_FIELD;
+      args.resize(5, index);
+      args.push_back(integer(leaf));
+    }
     if (write) {
       mode |= CPU_VALUE_WRITE;
       args.insert(args.end(), write->begin(), write->end());
     } else args.resize(std::max(args.size(), resource.binding.layout.leaves.size()), index);
     return ir.add({.op = ir::COLLECT, .sub = H_GPUVALUE, .k = (int64_t)mode, .args = std::move(args)});
   }
-  Value readStorage(const Buffer& resource, int index, int site, bool rawF32 = false) {
-    if (resource.boxed < 0) return readPacked(resource, index, rawF32);
+  Value readStorage(const Buffer& resource, int index, int site, bool rawF32 = false, int leaf = -1) {
     const auto& leaves = resource.binding.layout.leaves;
-    return select(compare(O_EQ, resource.boxed, integer(0), U32), (int)leaves.size(),
-                  [&] { return readPacked(resource, index, rawF32); }, [&] {
-      int result = storageValue(resource, index, site, nullptr, rawF32);
+    int first = std::max(0, leaf), count = leaf < 0 ? (int)leaves.size() : 1;
+    auto packed = [&] {
+      int start = storageStart(resource, index);
+      Value out;
+      for (int i = first; i < first + count; ++i) {
+        const auto& part = leaves[i];
+        out.push_back(loadStorage(resource, rawF32 ? U32 : part.type, storageOffset(resource, start, part.offset)));
+      }
+      return out;
+    };
+    if (resource.boxed < 0) return packed();
+    return select(compare(O_EQ, resource.boxed, integer(0), U32), count, packed, [&] {
+      int result = storageValue(resource, index, site, nullptr, rawF32, leaf);
       if (!serialDispatch) require(ir.branch({.sub = ir::C_NEBITS, .a = result, .k = (int64_t)ABSENT}));
       Value out;
-      for (size_t i = 0; i < leaves.size(); ++i) {
-        int v = ir.add({.op = ir::ELEM, .flags = 1, .a = result, .b = integer((int64_t)i)});
-        out.push_back(typedArgument(v, rawF32 ? U32 : leaves[i].type));
+      for (int i = 0; i < count; ++i) {
+        int v = ir.add({.op = ir::ELEM, .flags = 1, .a = result, .b = integer(i)});
+        out.push_back(typedArgument(v, rawF32 ? U32 : leaves[first + i].type));
       }
       return out;
     });
   }
-  void writePacked(const Buffer& resource, int index, const Value& value, bool rawF32) {
-    int start = storageStart(resource, index);
+  void writeStorage(const Buffer& resource, int index, int site, const Value& value, bool rawF32 = false, int leaf = -1) {
     const auto& leaves = resource.binding.layout.leaves;
-    if (leaves.size() != value.size()) { unsupported(); return; }
-    for (size_t i = 0; i < leaves.size(); ++i)
-      storeStorage(resource, rawF32 ? U32 : leaves[i].type, storageOffset(resource, start, leaves[i].offset), value[i]);
-  }
-  void writeStorage(const Buffer& resource, int index, int site, const Value& value, bool rawF32 = false) {
-    if (resource.boxed < 0) return writePacked(resource, index, value, rawF32);
+    int first = std::max(0, leaf), count = leaf < 0 ? (int)leaves.size() : 1;
+    if (count != (int)value.size()) { unsupported(); return; }
+    auto packed = [&] {
+      int start = storageStart(resource, index);
+      for (int i = 0; i < count; ++i) {
+        const auto& part = leaves[first + i];
+        storeStorage(resource, rawF32 ? U32 : part.type, storageOffset(resource, start, part.offset), value[i]);
+      }
+    };
+    if (resource.boxed < 0) return packed();
     int boxed = compare(O_EQ, resource.boxed, integer(0), U32);
-    writePacked(resource, index, value, rawF32);
+    packed();
     int done = ir.jumpFwd();
     ir.label(std::array<int, 1>{boxed});
-    storageValue(resource, index, site, &value, rawF32);
+    storageValue(resource, index, site, &value, rawF32, leaf);
     ir.label(std::array<int, 1>{done});
   }
   Value derivative(int node, const Value& input, int count) {
@@ -704,8 +719,7 @@ struct CpuLowering {
           if (place.buffer && place.buffer->binding.layout.hasAtomic) {
             int element = storageElement(place, false);
             if (!supported) return {0};
-            int start = storageStart(*place.buffer, element);
-            return {loadStorage(*place.buffer, n.ty, storageOffset(*place.buffer, start, place.offset))};
+            return readStorage(*place.buffer, element, place.node, false, storageLeaf(place));
           }
         }
         if (!isStruct(type(0))) return unsupportedValue();
@@ -841,8 +855,7 @@ struct CpuLowering {
       if (place.buffer && place.buffer->binding.layout.hasAtomic) {
         int element = storageElement(place, true);
         if (!supported) return;
-        int start = storageStart(*place.buffer, element);
-        storeStorage(*place.buffer, n.ty, storageOffset(*place.buffer, start, place.offset), value[0]);
+        writeStorage(*place.buffer, element, place.node, value, false, storageLeaf(place));
         return;
       }
     }

@@ -563,7 +563,8 @@ Step 5, compiled GPU calls and dispatch
   Packed scalars, vectors, matrices and structs use the same WGSL layout as `gpuPack` and preserve padding.
   This includes f16 scalars and vectors in mixed-width records.
   The compiler handles 32-bit and 64-bit atomic operations when each invocation owns its storage element.
-  Packed record fields can contain atomics alongside other scalar fields.
+  Packed and ordinary Fut record fields can contain atomics alongside other scalar fields.
+  Updates to ordinary records preserve the identity of a shared map.
   The same buffer loop vectorizer handles eligible arithmetic. Native and wasm workers can each run a checked
   range of whole workgroups. Independent ranges support subgroup IDs, election and uniform broadcast.
   A single-store kernel can run over overlapping buffer views by snapshotting each batch's inputs before it writes.

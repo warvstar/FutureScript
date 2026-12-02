@@ -2201,8 +2201,6 @@ static V* cpuReadGroup(const Unit& u, V group, int type, V* out, bool effects = 
       return true;
     }
     if (array ? !is(value, K::List) : value == NIL) return false;
-    int element = array ? u.arrays[b.ty - ARRAY].elem : b.ty;
-    if (layout.hasAtomic && isStruct(element)) return false;
     uint64_t count = array ? as<List>(value)->size() : 1;
     if (count > UINT32_MAX) return false;
     *out++ = effects && !array ? group : value;
@@ -3305,7 +3303,6 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
       }
     } else if (!b.uniform) {
       if (!serial) return false;
-      if (b.layout.hasAtomic && isStruct(b.element)) return false;
       bool array = isArray(binding.ty);
       if (array ? !is(value, K::List) : value == NIL) return false;
       uint64_t elements = array ? as<List>(value)->size() : 1;
@@ -3863,6 +3860,7 @@ V rt_gpuValue(V* args, uint64_t mode) {
   const auto& u = *(const gpu::Unit*)(uintptr_t)args[0];
   bool indexed = mode & gpu::CPU_VALUE_INDEXED, writing = mode & gpu::CPU_VALUE_WRITE;
   bool rawF32 = mode & gpu::CPU_VALUE_F32_BITS;
+  int leaf = mode & gpu::CPU_VALUE_FIELD ? (int)args[5] : -1;
   int type = (int)(uint32_t)mode, site = (int)(mode >> gpu::CPU_VALUE_SITE_SHIFT) - 1;
   bool strict = site >= 0;
   const auto* field = strict ? &u.nodes[indexed ? u.kid(u.nodes[site], 0) : site] : nullptr;
@@ -3874,6 +3872,10 @@ V rt_gpuValue(V* args, uint64_t mode) {
   int valueType = gpu::isAtomic(type) ? gpu::atomicOf(type) : type;
   if (writing && ctx && (replaying || ctx->fragmentMuted(lane) || ctx->failure.node >= 0)) return NIL;
   if (!writing && replaying) {
+    if (leaf >= 0) {
+      args[0] = gpu::replayValue(*ctx, *meeting);
+      return (V)(uintptr_t)args;
+    }
     V* out = args;
     gpu::cpuLeaves(u, valueType, [&](int) {
       *out++ = gpu::replayValue(*ctx, *meeting);
@@ -3895,10 +3897,17 @@ V rt_gpuValue(V* args, uint64_t mode) {
   if (writing) {
     gpu::W words[2 * gpu::MAX_CPU_LEAVES], *out = words;
     V* parts = args + 5;
-    gpu::cpuLeaves(u, valueType, [&](int t) {
-      uint64_t bits = rawF32 ? (uint32_t)*parts++ : gpu::gpuLeaf(t, *parts++);
+    auto append = [&](int t, uint64_t bits) {
       if (gpu::isWide(t)) gpu::put64(out, bits), out += 2;
       else *out++ = (gpu::W)bits;
+    };
+    auto input = [&](int t, V v) -> uint64_t { return rawF32 ? (uint32_t)v : gpu::gpuLeaf(t, v); };
+    if (leaf >= 0) {
+      int atLeaf = 0;
+      auto replace = [&](int t, uint64_t bits) { append(t, atLeaf++ == leaf ? input(t, parts[1]) : bits); };
+      gpu::readLeaves(u, value, type, name, replace);
+    } else gpu::cpuLeaves(u, valueType, [&](int t) {
+      append(t, input(t, *parts++));
       return true;
     });
     volatile V updated = gpu::Run{u}.update(value, type, words);
@@ -3907,7 +3916,9 @@ V rt_gpuValue(V* args, uint64_t mode) {
     return NIL;
   }
   V* out = args;
+  int atLeaf = 0;
   auto write = [&](int t, uint64_t bits) {
+    if (leaf >= 0 && atLeaf++ != leaf) return;
     V v = gpu::cpuLeaf(rawF32 ? gpu::U32 : t, bits);
     *out++ = v;
     if (meeting) gpu::rememberValue(*meeting, v);

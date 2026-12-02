@@ -1335,6 +1335,24 @@ gpu compute(4) fn counted(c: ComputeIn, k: Counts) {
   k.c.sum.add(k.c.last)
   k.c.n = 7
 }
+type CounterRows = {rows: storage<list<Counted>>}
+gpu compute(4) fn countRows(c: ComputeIn, k: CounterRows) {
+  var row = c.x % 2
+  k.rows[row].sum.add(k.rows[row].last)
+  workgroupBarrier()
+  k.rows[row].n = 7
+}
+test "compiled atomic fields retain shared maps in ordinary GPU storage" {
+  var first = {n: 1, sum: u64(9007199254740993), last: u64(2)}
+  var second = {n: 3, sum: u64(18446744073709551615), last: u64(1)}
+  var rows = [first, second]
+  gpuDispatch(countRows, {workgroups: 1, groups: {CounterRows: {rows: rows}}})
+  expect first.n == 7 && first.sum == u64(9007199254740997) && first.last == 2
+  expect second.n == 7 && second.sum == 1 && second.last == 1
+  var single = {n: 2, sum: u64(4294967295), last: u64(3)}
+  counted({x: 0, y: 0, z: 0, local: 0}, {c: single})
+  expect single.n == 7 && single.sum == u64(4294967298) && single.last == 3
+}
 gpu fn twice64(x: u64): u64 { return x * 2 }
 gpu fn negated(x: i64): i64 { return -x }
 gpu fn wideFloat(x: u64): f32 { return x }
