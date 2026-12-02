@@ -79,7 +79,10 @@ struct Span { const char *start = nullptr, *end = nullptr; int line = 0, endLine
   std::string file;
   const char* src = nullptr;
   std::vector<uint64_t> types;
-  bool typesRead = false; };
+  bool typesRead = false;
+  const char* resultAt = nullptr;  // its result's type as written (after `:`), read as types are
+  int resultLine = 0;
+  uint64_t result = 0; };
 // A contract's clause: where its condition starts, and whether it calls anything (then the checks run in a
 // transaction that always rolls back, with no effects allowed: checking a contract changes nothing).
 struct Clause { At at; bool calls = false; };

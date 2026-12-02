@@ -81,6 +81,12 @@ test "compile errors" {
   expect err("type D = 0 | 1 | 2\nfn f(d: D) \{ match d \{ 0 \{ } 2 \{ } } }").has("match on D misses 1")
   expect err("type M = \"a\" | \"b\"\nfn f(m: M) \{ match m \{ \"a\", \"b\" \{ } } }\nfn g(m: M) \{ match m \{ \"a\" \{ } else \{ } } }\nfn h(s) \{ match s \{ \"x\" \{ } } }") == ""
   expect run({source: "fn f(s) \{ match s \{ \"a\", \"b\" \{ return 1 } \"c\" \{ return 2 } else \{ return 3 } } }\nprint(f(\"b\"), f(\"c\"), f(\"z\"), f(4))"}).out == "1 2 3 3\n"
+  // an untyped local never reassigned holds what its value is known to be (a u64 or i64 made, or a fn's declared result)
+  expect err("fn t() \{ var k = u64(5)\n return k + 1 }").has("'k' holds a u64 and meets a number here, which raises when it runs: declare it (var k: u64 = ...)")
+  expect err("fn h(): i64 \{ return 1 }\nfn t() \{ var k = h()\n return k * 0.5 }").has("'k' holds an i64")
+  expect err("fn g(n: num) \{ return n }\nfn t() \{ var k = u64(5)\n return g(k) }").has("a u64 isn't a number")
+  // ... and correct untyped code gets nothing: reassigned, a number, both sides u64, a maybe-nil result left to the runtime
+  expect err("class N \{ var v = 1 }\nfn f(): N? \{ return nil }\nfn t() \{ var k = u64(5)\n k = 3\n var m = 5\n var w = u64(2)\n var a = f()\n expect a != nil\n var x = nil\n try \{ x.y } catch e \{ }\n return [k + 1, m + 0.5, w + u64(1), a.v] }") == ""
   // a literal argument takes its parameter's type: exact past 2^53, in a list or shape too (a fn declared after the call)
   expect run({source: "print(g(18446744073709551615, [18446744073709551614], \{k: 9007199254740993}))\nfn g(a: u64, xs: list<u64>, p: \{k: u64}) \{ return [a, xs[0], p.k] }"}).out == "[18446744073709551615, 18446744073709551614, 9007199254740993]\n"
 }

@@ -1,6 +1,6 @@
 # Typing: one meaning per type, fast where typed
 
-Status: decided (Dec 2026): decisions 1-4 below as recommended. Steps 1 and 2 done (see Progress); step 3 under way. Goal: types stay optional, and where they are written they give
+Status: decided (Dec 2026): decisions 1-4 below as recommended. Steps 1 and 2 done (see Progress); step 3 under way; step 3.5's slices 1-4 done. Goal: types stay optional, and where they are written they give
 machine code with no boxes, no speculation and no checks inside, with the same meaning in a plain fn and a gpu fn.
 This reverses two non-goals of `docs/optimizing-tier.md` ("Integer types in the language", and escape analysis for
 the one case of immutable values); update that file when step 3 lands.
@@ -375,6 +375,15 @@ Step 3, under way:
   A subject that is any other expression, or of a type that isn't such a union (nil, true or false among them), is
   not checked: no arm holding it runs nothing, as before. An arm for a value the union doesn't have isn't an error
   (it never runs, but nothing is wrong when it doesn't).
+- Step 3.5, slice 4 (untyped locals). Already there: an untyped local made from a number literal is proven a number
+  (the facts), and a literal meeting a declared u64/i64 adapts. Added: an untyped local of a fn, never assigned after
+  its `var`, whose value is a u64 or i64 (`u64(x)`, `i64(x)`, a typed value, a call of a fn or method with a declared
+  u64/i64 result) holds that kind for checks only: meeting a number under an operator, or passed where a num is
+  declared, is [mix], which `rt_binop` and the argument check would raise every time it ran. What runs is unchanged.
+  Not done, on purpose: nil facts for untyped locals (`var img = decode(..)` then `expect img != nil`, a gpu
+  fragment fn's result made optional, deliberate `x.y` on nil in error tests: each would be an error on code that
+  runs), and top-level vars (globals any fn may assign). Other kinds (str, list, class) of untyped locals aren't
+  inferred: their checks already come from the value where it's written.
 ## Migration
 
 | Change | What it breaks here | Tool |

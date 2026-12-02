@@ -642,15 +642,39 @@ struct Compiler : Gen, Namespaces {
   uint64_t paramType(const std::string& q, size_t i) {
     if (auto it = spans.find(q); it != spans.end() && !tiering && !nav) {
       Span& sp = it->second;
-      if (!sp.typesRead) {
-        sp.typesRead = true, sp.types.assign(sp.typeAt.size(), 0);
-        for (size_t k = 0; k < sp.typeAt.size(); k++)
-          if (auto [at, line] = sp.typeAt[k]; at) detour(sp.file, sp.src, at, line, [&] { sp.types[k] = type().code; });
-      }
+      readTypes(sp);
+      if (i == (size_t)-1) return sp.result;
       return i < sp.types.size() && sp.types[i] != TY_ANY ? sp.types[i] : 0;
     }
-    if (auto it = sigs.find(q); it != sigs.end() && i + 1 < it->second.types.size()) return it->second.types[i];
+    if (auto it = sigs.find(q); it != sigs.end() && (i == (size_t)-1 || i + 1 < it->second.types.size()))
+      return i == (size_t)-1 ? it->second.types.back() : it->second.types[i];
     return 0;
+  }
+  struct LastCall { int sym = -1; const char *from = nullptr, *to = nullptr; } lastCall;  // the last direct call of a top-level fn
+  // The declared result of the expression from first to here, when it was a call of a top-level fn alone (0: not known)
+  uint64_t callResult(const Tok& first) {
+    return !tiering && lastCall.from == first.p && lastCall.to == prevEnd ? resultType(symName(lastCall.sym)) : 0;
+  }
+  // Might the rest of the enclosing block (from cur) assign to sym? (conservative: any `sym =` or `sym op=` in it)
+  bool assignedLater(int sym) {
+    Lexer s = lx;
+    int d = 0;
+    for (Tok p = cur, n; p.t != T_EOF && p.t != T_ERR; p = n) {
+      if (p.t == '{') d++;
+      else if (p.t == '}' && d-- == 0) return false;
+      n = s.next();
+      if (p.t == T_ID && p.sym == sym && (n.t == '=' || (n.t >= T_ADDEQ && n.t <= T_DIVEQ))) return true;
+    }
+    return false;
+  }
+  uint64_t resultType(const std::string& q) { return paramType(q, (size_t)-1); }  // its declared result's (0: none)
+  void readTypes(Span& sp) {
+    if (sp.typesRead) return;
+    sp.typesRead = true, sp.types.assign(sp.typeAt.size(), 0);
+    for (size_t k = 0; k < sp.typeAt.size(); k++)
+      if (auto [at, line] = sp.typeAt[k]; at) detour(sp.file, sp.src, at, line, [&] { sp.types[k] = type().code; });
+    if (sp.resultAt) detour(sp.file, sp.src, sp.resultAt, sp.resultLine, [&] { sp.result = type().code; });
+    if (sp.result == TY_ANY) sp.result = 0;
   }
   std::vector<uint64_t> paramTypes(const std::string& q) {
     std::vector<uint64_t> v;
@@ -1207,6 +1231,10 @@ struct Compiler : Gen, Namespaces {
       if (rh != NOH && rt.t == T_ID && prev.p == rt.p && (op != O_ADD || numeric(rh))) nilUse(rh, rt.p, rt.line, "an operator needs a value");
     }
     char res;
+    if (!tiering && !gpuBody) {
+      if (!lk) heldMix(op, lh, rKind, opTok);
+      if (!rKind && rt.t == T_ID && prev.p == rt.p) heldMix(op, rh, lk, opTok);
+    }
     int kop = typedOp(op, lk, rKind, res, opTok);
     kindSides = typedKind(lk) | typedKind(rKind) << 1;
     binop(kop, lnum, rnum), proveOperands(kop, lnum, rnum, lh, rh), kindSides = 0;
@@ -1235,6 +1263,21 @@ struct Compiler : Gen, Namespaces {
     if (r == TY_NUM) return 'n';
     if (f32Type(r)) return 'g';
     return wholeType(r);
+  }
+  char held(int h) {  // what an untyped local holds for sure ('Q', 'J': Local::holds)
+    if (h == NOH || tiering) return 0;
+    for (auto i = F->locals.rbegin(); i != F->locals.rend(); ++i) if (i->home == h) return i->holds;
+    return 0;
+  }
+  // An untyped local that holds a u64 or i64 meets a number under an operator: rt_binop raises, every time
+  void heldMix(int op, int h, char other, const Tok& at) {
+    char k = held(h);
+    if (!k || op == O_EQ || op == O_NE || !(other == 'l' || other == 'f' || other == 'n' || intKind(other) || other == 'g')) return;
+    std::string n;
+    for (auto i = F->locals.rbegin(); i != F->locals.rend(); ++i) if (i->home == h) { n = symName(i->sym); break; }
+    failAt(at.p, at.line, "@mix '%s' holds %s and meets %s here, which raises when it runs: declare it (var %s: %s = ...), and "
+           "a literal or untyped number meeting it adapts, or convert this side (%s(x))", n.c_str(), aKind(k), other == 'l' || other == 'f' ? "a number" : aKind(other),
+           n.c_str(), kindName(k), kindName(k));
   }
   char kindOf(const LV& v) {
     if (v.kind) return v.kind;
@@ -1358,6 +1401,8 @@ struct Compiler : Gen, Namespaces {
         Tok first = cur;
         if (li.mark && !many) close == ')' && (size_t)n < wants.size() && wants[n] ? meet(wants[n]) : meet(li.t, li.known);
         a.num = expr(1, vals ? &a.path : nullptr), a.kind = ek;
+        if (!a.kind && first.t == T_ID && prev.p == first.p && !tiering)
+          if (LV lv = resolve(F, first.sym); lv.k == LV_LOCAL) a.kind = held(lv.a);
         if (first.t == T_NUM && prev.p == first.p) a.isLit = true, a.lit = first.n;  // (a literal alone, or -literal)
         else if (first.t == '-' && prev.t == T_NUM && prev.p == first.p + 1) a.isLit = true, a.lit = -prev.n;
         if (a.isLit && !tiering) a.litText.assign(first.p, prevEnd);
@@ -1470,6 +1515,7 @@ struct Compiler : Gen, Namespaces {
     std::vector<int> origins;
     argTypes = paramTypes(symName(t.sym));
     int opt = 0, base = F->depth, n = exprList(')', true, tiering ? nullptr : &args, &origins, true);
+    lastCall = {t.sym, t.p, prevEnd};
     bool rest = false;
     int a = arityOf(t.sym, g, &opt, &rest), named = a - rest;  // named: the parameters before ...rest
     effRecord('f', t.sym, std::move(origins));
@@ -2845,7 +2891,7 @@ struct Compiler : Gen, Namespaces {
     for (auto i = F->locals.rbegin(); i != F->locals.rend(); ++i)
       if (i->home == h) { n = symName(i->sym), t = i->ty ? typeText(i->ty) : ""; break; }
     setNil(h, false);  // (once: the next use reports nothing new)
-    diagnose(p, line, "@nil '%s' may be nil (it is %s) and %s: %s", n.c_str(), t.c_str(), how, nilFix(n).c_str());
+    diagnose(p, line, "@nil '%s' may be nil%s and %s: %s", n.c_str(), (t.empty() ? std::string(" here") : " (it is " + t + ")").c_str(), how, nilFix(n).c_str());
   }
   void nilArg(ArgVal& a, const Tok& first) {  // a value going where a type is checked later (an argument, a result, a store)
     if (int h = inClauses ? NOH : nilLocal(first); h != NOH)
@@ -2854,7 +2900,7 @@ struct Compiler : Gen, Namespaces {
   }
   std::string nilText(const ArgVal& a) {  // "'x' may be nil (it is T?): <the fix>"
     std::string n = symName(a.nilSym);
-    return "'" + n + "' may be nil (it is " + a.nilType + "): " + nilFix(n);
+    return "'" + n + "' may be nil" + (a.nilType.empty() ? std::string(" here") : " (it is " + a.nilType + ")") + ": " + nilFix(n);
   }
   std::string nilFix(const std::string& n) {
     return "check it first (if " + n + " != nil { ... }, or if " + n + " == nil { return }), give a default (" + n + " ?? d), or use " + n + "?.f";
@@ -2882,6 +2928,7 @@ struct Compiler : Gen, Namespaces {
       wantWide = 0;
       nilCompare(op, lh, rt);
       if (op != O_EQ && op != O_NE) nilUse(lh, opTok.p, opTok.line, "an operator needs a value");
+      if (!lk && !tiering && !gpuBody) heldMix(op, lh, rKind, opTok);
       int kop = typedOp(op, lk, rKind, res, opTok);  // (a comparison: [mix] only; a u64's in rt_binop)
       singleComparison();
       if (kop & O_W64) op = kop;
@@ -2974,6 +3021,7 @@ struct Compiler : Gen, Namespaces {
           bool inherit = !top && !annotated, checked = init && ty.code && !tiering;  // inherit: an untyped local takes the value's type
           if (init) meet(ty.code);
           bool num = init ? expr(1, inherit || checked ? &vpath : nullptr) : (imm(0, NIL), false);
+          char initKind = ek;
           unmeet();
           if (init) intPlace(ty.code, v.p, v.line, what);
           if (inherit) path = vpath;
@@ -3007,9 +3055,16 @@ struct Compiler : Gen, Namespaces {
           }
           int h = num || isNum ? fhome() : home();
           if (stl(0, h), num) prove(h);
+          char valueKind = initKind;
           F->locals.push_back({s, h, isNum, ty.code, site});
           F->locals.back().path = addPath(path, -1), F->locals.back().made = made;
           setNil(h, !tiering && (ty.code & TY_OPT) && (!init || nilValue(v)));
+          if (!ty.code && init && !tiering) {  // untyped: what its value is known to be, for checks only (what runs is unchanged)
+            uint64_t r = callResult(v);
+            // (no nil facts: an untyped local is left to the runtime, since expect, contracts and deliberate errors guard it)
+            char w = wideKind(valueKind) ? valueKind : r && !(r & TY_OPT) ? wideOf(r) : 0;
+            if (w && !assignedLater(s)) F->locals.back().holds = w;
+          }
           if (nav) {
             int id = F->locals.back().symbol = indexLocal(n, "var", written);
             if (id >= 0 && init && v.p == nav->ctorStart && prevEnd == nav->ctorEnd) nav->constructors[id] = nav->ctorClass;
@@ -4407,6 +4462,7 @@ struct Compiler : Gen, Namespaces {
         last = a.t;
       }
       if (after) *after = s;
+      if (Lexer r = s; sp && lex(r).t == ':') sp->resultAt = r.p, sp->resultLine = r.line;
       if (Lexer r = s; retNum && lex(r).t == ':') {
         Tok a = lex(r), b = lex(r);
         static const std::set<std::string> nums{"num", "u32", "i32", "u64", "i64"};
