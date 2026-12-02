@@ -362,7 +362,7 @@ struct Gen : CState {
     v = fn.R(v);
     if (const ir::Ins& c = fn.ins[v]; c.op == ir::CONST && isNum((V)c.k)) {
       double d = num((V)c.k);
-      if (d == std::trunc(d) && std::fabs(d) < 9007199254740992.0) return add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)d});
+      if (d == std::trunc(d) && std::fabs(d) < 9007199254740992.0) return add({.op = ir::CONST, .ty = ir::ANY, .flags = 2, .k = (int64_t)d});
     }
     targets[seq - 1].push_back(fn.branch({.sub = ir::C_WHOLE, .flags = 1, .a = v}));
     return add({.op = ir::INTOF, .flags = 1, .a = v});  // (flags 1: an int64, maybe past 2^53)

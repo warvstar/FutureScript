@@ -792,7 +792,7 @@ struct Passes {
           if (raw.count(v)) r = raw[v];
           else if (int k = knownRaw(v, L); k >= 0) r = k;
           else if (int c = onePast(v); c >= 0) r = f.add({.op = ir::IADD, .a = raw[c], .b = f.add({.op = ir::CONST, .ty = ir::ANY, .k = 1})});
-          else if (whole(v)) r = f.add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)num(v)});
+          else if (whole(v)) r = f.add({.op = ir::CONST, .ty = ir::ANY, .flags = 2, .k = (int64_t)num(v)});
           else if (lenOf(v)) {
             if (!rawLen.count(v)) {
               Ins l = f.ins[v];

@@ -54,3 +54,13 @@ fn tri(n) { var s = 0 for i in 0..n { for j in i + 1..n { s += j - i } } return 
 fn big(a) { var s = 0 for i in a..a + 3 { var j = i + 1 while j < a + 4 { s += j - i j += 1 } } return s }
 for r in 0..300 { pairs(xs) tri(7) big(5) }
 print("{pairs(xs)} {tri(7)} {tri(7.5)} {big(9007199254740988)} {big(-2.5)}")  // expect: 870 56 84 10 10
+// A raw negative loop bound can have the same high bits as a boxed pointer.
+fn belowZero(xs: list): num {
+  var total = xs[0]
+  for i in -1..2 { if i < 0 { continue } total += i }
+  return total
+}
+fn allBits(x: num): num { return x | -1 }
+var signedBits = 0
+for r in 0..300 { signedBits += belowZero([1, 2]) + allBits(r) }
+print(signedBits)  // expect: 300
