@@ -456,9 +456,17 @@ struct Gen : CState {
   // % and the integer operators on numbers inline: % always (it never raises on numbers); & | ^ << >> where pass 1
   // speculates, each operand checked whole and an int64 and a shift's count 0..63, as raw
   // integers. -1: not here (a BIN, rt_binop's).
+  int truncatedWord(int v) {
+    const ir::Ins& value = fn.ins[fn.R(v)];
+    if (value.op != ir::FOFI) return -1;
+    int raw = fn.R(value.a);
+    const ir::Ins& word = fn.ins[raw];
+    return word.op == ir::IBIN && (word.sub == O_U32 || word.sub == O_I32) ? raw : -1;
+  }
   int rawWhole(int v) {
     v = fn.R(v);
     if (fn.ins[v].op == ir::I32NUM) return fn.R(fn.ins[v].a);
+    if (int word = truncatedWord(v); word >= 0) return word;
     if (const ir::Ins& c = fn.ins[v]; c.op == ir::CONST && isNum((V)c.k)) {
       double d = num((V)c.k);
       if (d == std::trunc(d) && std::fabs(d) < 9007199254740992.0) return add({.op = ir::CONST, .ty = ir::ANY, .flags = 2, .k = (int64_t)d});
@@ -1000,8 +1008,32 @@ struct Gen : CState {
     int bits = add({.op = ir::F32BITS, .a = provenNum(rd(0))});
     wr(0, add({.op = ir::FOFI, .ty = ir::NUM, .a = bits}));
   }
+  struct WordBits { u32 ones, possible; };
+  // Low-word facts for the integer expressions we already lowered. An
+  // unfamiliar value, or one beyond the analysis budget, has every bit possible.
+  WordBits wordBits(int v, int& remaining) {
+    if (remaining == 0 || v <= 0) return {0, UINT32_MAX};
+    --remaining;
+    const ir::Ins& i = fn.ins[fn.R(v)];
+    if (i.op == ir::CONST && i.ty == ir::ANY) return {(u32)i.k, (u32)i.k};
+    if (i.op != ir::IBIN) return {0, UINT32_MAX};
+    if (i.sub == O_U32 || i.sub == O_I32) return wordBits(i.a, remaining);
+    if (i.sub != O_BAND && i.sub != O_BOR && i.sub != O_SHL) return {0, UINT32_MAX};
+    WordBits a = wordBits(i.a, remaining), b = wordBits(i.b, remaining);
+    if (i.sub == O_BAND) return {a.ones & b.ones, a.possible & b.possible};
+    if (i.sub == O_BOR) return {a.ones | b.ones, a.possible | b.possible};
+    if (b.ones == b.possible && b.ones < 32) return {a.ones << b.ones, a.possible << b.ones};
+    return {0, UINT32_MAX};
+  }
   int f32FromWord() {
-    int bits = add({.op = ir::INTOF, .flags = 1, .a = provenNum(rd(0))});
+    int value = provenNum(rd(0));
+    int bits = truncatedWord(value);
+    if (bits < 0) bits = add({.op = ir::INTOF, .flags = 1, .a = value});
+    int remaining = 64;
+    if ((wordBits(bits, remaining).possible & 0x7f800000) != 0x7f800000) {
+      wr(0, add({.op = ir::FROMF32BITS, .ty = ir::NUM, .a = bits}));
+      return -1;
+    }
     int magnitude = add({.op = ir::IBIN, .sub = O_BAND, .a = bits, .b = rawK(0x7fffffff)});
     // The builtin handles NaN payloads and their boxed representation.
     coldElse = true;

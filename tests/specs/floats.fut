@@ -111,3 +111,25 @@ test "hot float32 bit decoding preserves subnormals, NaNs and the input check" {
   expect f32Bits(singleFromWord(0x7fc12345)) == 0x7fc12345
   expect throws { singleFromDynamic(-1) } == "f32FromBits() takes a u32, a whole number from 0 to 4294967295, got -1"
 }
+
+fn maskedFloatWord(bits: u32): num {
+  var word: u32 = ((bits & 0x8000) << 16) | ((bits & 0x7fff) << 13)
+  var value: f32 = f32FromBits(word)
+  return value * f32(5.1922968585348276e33)
+}
+
+fn decodedWithoutSign(bits: u32): num {
+  var word: u32 = bits & 0x7fffffff
+  return f32FromBits(word)
+}
+
+test "hot masked bitcasts keep signed zero and check masks that still allow NaNs" {
+  for i in 0..32 {
+    expect maskedFloatWord(0x3c00) == 1
+    expect decodedWithoutSign(0xbf800000) == 1
+  }
+  expect maskedFloatWord(1) == 2 ** -24
+  expect 1 / maskedFloatWord(0x8000) == -1 / 0
+  expect maskedFloatWord(0xbbff) == -(1 - 2 ** -11)
+  expect f32Bits(decodedWithoutSign(0xffc12345)) == 0x7fc12345
+}

@@ -513,7 +513,7 @@ struct Lower : Alloc, Asm<Lower> {
         if (dead) return;
         u32 bits = getX(i.a, RAX), result = dstD(v);
         movd(result, bits);
-        cvtss2sd(result, result);
+        if (i.ty != ir::F32) cvtss2sd(result, result);
         return putD(v, result);
       }
       case ir::F32R: {

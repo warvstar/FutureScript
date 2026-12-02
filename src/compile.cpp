@@ -2651,6 +2651,7 @@ struct Compiler : Gen, Namespaces {
       expect(')');
       if (unsignedWord) {
         int slow = f32FromWord();
+        if (slow < 0) return NUM;
         callNative("f32FromBits", true), ifEnd(slow);
       } else callNative("f32FromBits", true);
       return LV{};

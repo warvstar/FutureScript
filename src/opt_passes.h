@@ -2679,7 +2679,7 @@ struct Passes {
   // + - * / exactly enough: no double rounding error), so such a chain is computed in singles, with no conversions
   // between steps. A value becomes F32 (its d-register's low 32 bits a single) when it is: an FROUND (of a number:
   // narrowed, fcvt; of an F32: that value), an FBIN of + - * / whose every use is an FROUND and whose sides are F32 or
-  // constants that are f32s, an FNEG or FFLOOR of an F32 (exact), an f32s load used by these operations, or a phi of
+  // constants that are f32s, an FNEG or FFLOOR of an F32 (exact), a bitcast or f32s load used by these operations, or a phi of
   // those. Whatever else uses one reads it through an
   // FWIDEN made just after it.
   bool f32Regs = false;
@@ -2703,7 +2703,7 @@ struct Passes {
         else if (i.op == ir::PHI && ty[u] == ir::NUM) c[u] = 1;
         else if (i.op == ir::FBIN && i.sub <= O_DIV) c[u] = 1;
         else if (i.op == ir::FNEG || i.op == ir::FFLOOR) c[u] = 1;  // (exact: an F32's negation or floor is one, whatever uses it)
-        else if (i.op == ir::ELEM && i.sub == 'f') c[u] = 1;
+        else if (i.op == ir::FROMF32BITS || (i.op == ir::ELEM && i.sub == 'f')) c[u] = 1;
       }
     if (!anyRound) return;
     auto exactK = [&](int v) {  // a number constant that is an f32
@@ -2723,7 +2723,7 @@ struct Passes {
           for (int u : users[v]) ok = ok && f.ins[u].op == ir::FROUND;
         } else if (i.op == ir::FNEG || i.op == ir::FFLOOR) {
           ok = R(i.a) > 0 && c[R(i.a)];
-        } else if (i.op == ir::ELEM) {
+        } else if (i.op == ir::ELEM || i.op == ir::FROMF32BITS) {
           ok = std::any_of(users[v].begin(), users[v].end(), [&](int u) { return c[u]; });
         } else {  // (a phi every use of which rounds it may be one too: its other values narrowed as they come in)
           bool some = false, undef = false, rounded = !users[v].empty();
@@ -2781,7 +2781,7 @@ struct Passes {
         f.ins[v].a = a, f.ins[v].b = b;
       } else if (i.op == ir::FNEG || i.op == ir::FFLOOR) {
         i.ty = ir::F32, i.a = R(i.a);
-      } else if (i.op == ir::ELEM) {
+      } else if (i.op == ir::ELEM || i.op == ir::FROMF32BITS) {
         i.ty = ir::F32;
       } else {
         i.ty = ir::F32;

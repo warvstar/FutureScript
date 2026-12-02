@@ -344,7 +344,7 @@ struct Lower : Alloc {
         if (dead) return;
         u32 bits = getX(i.a, 9), result = dstD(v);
         E(fmovdx(result, bits) ^ 0x80400000u);  // fmov sResult, wBits
-        E(fcvtds(result, result));
+        if (i.ty != ir::F32) E(fcvtds(result, result));
         return putD(v, result);
       }
       case ir::WIDEV: {

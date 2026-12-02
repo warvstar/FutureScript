@@ -706,7 +706,8 @@ struct LowerWasm : Passes {
         return def(v);
       case ir::FROMF32BITS:
         if (!live) return;
-        push(i.a, I32), op(F32_REINTERPRET_I32), op(F64_PROMOTE_F32);
+        push(i.a, I32), op(F32_REINTERPRET_I32);
+        if (i.ty != ir::F32) op(F64_PROMOTE_F32);
         return def(v);
       case ir::FMOD:  // a - b * floor(a / b), as rt_binop
         if (!live) return;
