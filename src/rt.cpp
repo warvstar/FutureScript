@@ -144,7 +144,7 @@ static void vecSlotSeen(Inst* in, int64_t s, u32 i) {
   const Class::FieldType* ty = in->cls->typed((int)s);
   if (!ty) return;
   uint64_t t = typeResolve(ty->type);
-  if ((t & 15) != TY_BUF || !(t >> 16 & 255)) return;
+  if ((t & 15) != TY_BUF || char(t >> 8) != 'f' || !(t >> 16 & 255)) return;
   Locked g(icMu);
   uint64_t h;
   memcpy(&h, in, 8);
@@ -286,7 +286,11 @@ const char* typeName(V v) {
   if (!isObj(v)) return v == NIL ? "nil" : "bool";
   if (obj(v)->kind == K::Buf) return bufName(((Buf*)obj(v))->et);
   if (obj(v)->kind == K::Wide) return ((Wide*)obj(v))->sign() ? "i64" : "u64";
-  if (obj(v)->kind == K::Vec) { static const char* vn[] = {"vec2f", "vec3f", "vec4f"}; return vn[obj(v)->nslots - 2]; }
+  if (obj(v)->kind == K::Vec) {
+    static const char* names[][3] = {{"vec2f", "vec3f", "vec4f"}, {"vec2h", "vec3h", "vec4h"}};
+    const Vec* x = as<Vec>(v);
+    return names[x->half()][x->n() - 2];
+  }
   if (obj(v)->kind == K::Mat) { static const char* mn[] = {"mat2x2f", "mat3x3f", "mat4x4f"}; return mn[obj(v)->nslots - 2]; }
   static const char* n[] = {"string", "list", "function", "class", "instance", "map", "function", "fiber", "js value", "channel", "task"};
   return n[(int)obj(v)->kind];
@@ -641,11 +645,11 @@ static double toInt32(double x, bool sign, bool wrap) {  // (u32() and i32())
 static V rt_binop(V a, V b, uint64_t op);
 // An f32's + - * / % (op | O_F32): each side a number, rounded to an f32 (a literal's, an untyped one's), and each step
 // rounded as the GPU's f32 arithmetic is (% floored: a - b * floor(a / b), as gpu fns compute it).
-static V f32Binop(V a, V b, int o) {
-  static const char* ops[] = {"+", "-", "*", "/", "%"};
+static V floatBinop(V a, V b, int o, bool half = false) {
+  static const char* ops[] = {"+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">="};
   auto side = [&](V v, const char* which) -> float {
-    if (!isNum(v)) ERR("@type the %s side of %s must be an f32 (it meets one), got %s", which, ops[o], typeName(v));
-    return (float)num(v);
+    if (!isNum(v)) ERR("@type the %s side of %s must be an %s (it meets one), got %s", which, ops[o], half ? "f16" : "f32", typeName(v));
+    return (float)(half ? roundF16(num(v)) : num(v));
   };
   float x = side(a, "left"), y = side(b, "right"), r;
   switch (o) {
@@ -653,15 +657,25 @@ static V f32Binop(V a, V b, int o) {
     case O_SUB: r = x - y; break;
     case O_MUL: r = x * y; break;
     case O_DIV: r = x / y; break;
+    case O_EQ: return boxb(x == y);
+    case O_NE: return boxb(x != y);
+    case O_LT: return boxb(x < y);
+    case O_LE: return boxb(x <= y);
+    case O_GT: return boxb(x > y);
+    case O_GE: return boxb(x >= y);
     default: { float q = std::floor(x / y), m = y * q; r = x - m; }
   }
-  return box((double)r);
+  return box(half ? roundF16(r) : (double)r);
 }
 static V typedBinop(V a, V b, uint64_t op) {
   static const char* ops[] = {"+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&", "|", "^", "<<", ">>"};
   int o = int(op & 31);
   if (o == O_ADD && (is(a, K::Str) || is(b, K::Str))) return rt_binop(a, b, O_ADD);
-  if ((op & O_F32) == O_F32) return f32Binop(a, b, o);
+  if (op & O_F16) {
+    if (is(a, K::Vec) || is(b, K::Vec) || ((o == O_EQ || o == O_NE) && (!isNum(a) || !isNum(b)))) return rt_binop(a, b, o);
+    return floatBinop(a, b, o, true);
+  }
+  if ((op & O_F32) == O_F32) return floatBinop(a, b, o);
   bool sign = op & O_I32;
   const char* ty = sign ? "i32" : "u32";
   auto side = [&](V v, const char* which) -> int64_t {
@@ -806,7 +820,7 @@ static V rt_getf(V o, uint64_t s, IC* ic) {
     if (u32 i = (u32)in->cls->layout.find((int)s); i < in->nslots && in->slots[i] != ABSENT) {
       V result = in->slots[i];
       if (ic) {
-        uint64_t size = is(result, K::Vec) ? as<Vec>(result)->n() : 0;
+        uint64_t size = is(result, K::Vec) && !as<Vec>(result)->half() ? as<Vec>(result)->n() : 0;
         icFill(ic, {header(in), i | (size << 32)});
         vecSlotSeen(in, (int64_t)s, i);
       }
@@ -875,7 +889,8 @@ static V rt_setf(V o, uint64_t s, V v, IC* ic) {
   // A vector's (bits 32 and 37, its size in 38..40): tier 1's stores, taking it for a number's, miss and come here;
   // the optimizing tier's check the value is a vector of that size.
   bool f32 = ty && f32Type(ty->type);
-  uint64_t vt = ty ? typeResolve(ty->type) : 0, vn = (vt & 15) == TY_BUF ? vt >> 16 & 255 : 0;
+  uint64_t vt = ty ? typeResolve(ty->type) : 0;
+  uint64_t vn = (vt & 15) == TY_BUF && char(vt >> 8) == 'f' && !(vt & TY_OPT) ? vt >> 16 & 255 : 0;
   if (ic && !vm->txn && (!ty || ty->type == TY_NUM || whole || f32 || vn))
     icFill(ic, {header(in), i | (ty ? 1ull << 32 : 0) | (inv ? 1ull << 33 : 0) | (whole ? 1ull << 34 : 0) | (whole == 'j' ? 1ull << 35 : 0) |
                                (f32 ? 1ull << 36 : 0) | (vn ? 1ull << 37 | vn << 38 : 0)});
@@ -1431,22 +1446,26 @@ static V l_slice(V l, V a, V b) {
 // (also y z w, or r g b a) reads one; v.xy, v.zyx, ... make a vector of those. Arithmetic on vectors is elementwise,
 // with a vector of the same size or a number; on f32s too (any length), which stay buffers.
 static bool isF32s(V v) { return is(v, K::Buf) && bufLive(v)->et == 'f'; }  // (a dead handle raises)
-V newVec(const float* c, int n) {
+V newVec(const float* c, int n, bool half) {
   float components[4];
   for (int i = 0; i < n; i++) components[i] = c[i];
   Vec* v = make<Vec>();
   v->nslots = (uint16_t)n;
-  for (int i = 0; i < n; i++) v->c[i] = components[i] != components[i] ? NAN : components[i];  // compiled code reads a canonical NaN
+  if (half) v->typed = VEC_HALF;
+  for (int i = 0; i < n; i++) {
+    float x = components[i];
+    v->c[i] = x != x ? NAN : half ? (float)roundF16(x) : x;  // compiled code reads a canonical NaN
+  }
   return box(v);
 }
 // H_VEC2 .. H_VEC4: the optimizing tier's vector, its components numbers that are f32s already
 static V rt_vec2(V x, V y) { float c[] = {(float)num(x), (float)num(y)}; return newVec(c, 2); }
 static V rt_vec3(V x, V y, V z) { float c[] = {(float)num(x), (float)num(y), (float)num(z)}; return newVec(c, 3); }
 static V rt_vec4(V x, V y, V z, V w) { float c[] = {(float)num(x), (float)num(y), (float)num(z), (float)num(w)}; return newVec(c, 4); }
-static V vecOf(const double* xs, size_t n) {
+static V vecOf(const double* xs, size_t n, bool half = false) {
   float c[4];
-  for (size_t i = 0; i < n; i++) c[i] = (float)xs[i];
-  return newVec(c, (int)n);
+  for (size_t i = 0; i < n; i++) c[i] = (float)(half ? roundF16(xs[i]) : xs[i]);
+  return newVec(c, (int)n, half);
 }
 static V elementwise(V a, V b, int op) {
   static const char* ops[] = {"+", "-", "*", "/", "%"};
@@ -1455,10 +1474,21 @@ static V elementwise(V a, V b, int op) {
     Vec *x = is(a, K::Vec) ? as<Vec>(a) : nullptr, *y = is(b, K::Vec) ? as<Vec>(b) : nullptr;
     if ((!x && !isNum(a)) || (!y && !isNum(b))) ERR("@operand bad operands for '%s': %s and %s", ops[op], typeName(a), typeName(b));
     if (x && y && x->n() != y->n()) ERR("@operand '%s' on vectors of different sizes: %s and %s", ops[op], typeName(a), typeName(b));
+    if (x && y && x->half() != y->half())
+      ERR("@mix '%s' on a %s and a %s: convert one (%s(v))", ops[op], typeName(a), typeName(b), typeName(a));
     int n = x ? x->n() : y->n();
+    bool half = x ? x->half() : y->half();
     float c[4];
-    for (int i = 0; i < n; i++) c[i] = f(x ? x->c[i] : num(a), y ? y->c[i] : num(b));
-    return newVec(c, n);
+    if (half) {
+      float p = x ? 0 : (float)roundF16(num(a)), q = y ? 0 : (float)roundF16(num(b));
+      for (int i = 0; i < n; i++) {
+        float l = x ? x->c[i] : p, r = y ? y->c[i] : q;
+        c[i] = op == O_ADD ? l + r : op == O_SUB ? l - r : op == O_MUL ? l * r : op == O_DIV ? l / r : l - r * std::floor(l / r);
+      }
+    } else {
+      for (int i = 0; i < n; i++) c[i] = f(x ? x->c[i] : num(a), y ? y->c[i] : num(b));
+    }
+    return newVec(c, n, half);
   }
   Buf *x = isF32s(a) ? as<Buf>(a) : nullptr, *y = isF32s(b) ? as<Buf>(b) : nullptr;
   if ((!x && !isNum(a)) || (!y && !isNum(b))) ERR("@operand bad operands for '%s': %s and %s", ops[op], typeName(a), typeName(b));
@@ -1476,7 +1506,7 @@ static double vnum(V v, const char* f) {
   return num(v);
 }
 // x as the nearest f16 (ties to even): 11 significant bits, subnormal below 2^-14, past 65504 infinite (a gpu fn's f16)
-static double toHalf(double x) {
+double roundF16(double x) {
   if (!std::isfinite(x) || x == 0) return x;
   int e;
   std::frexp(x, &e);
@@ -1484,15 +1514,10 @@ static double toHalf(double x) {
   double h = std::ldexp(std::nearbyint(std::ldexp(x, -q)), q);
   return std::fabs(h) > 65504 ? std::copysign(INFINITY, x) : h;
 }
-static V n_f16(V x) { return box(toHalf(vnum(x, "f16"))); }
-static V halves(V v) {  // a vector's numbers, each as an f16 (vec2h ...: made here, so nothing else holds it yet)
-  Vec* b = as<Vec>(v);
-  for (int i = 0; i < b->n(); i++) b->c[i] = (float)toHalf(b->c[i]);
-  return v;
-}
-static V n_vec2h(V x, V y) { double d[] = {toHalf(vnum(x, "vec2h")), toHalf(vnum(y, "vec2h"))}; return halves(vecOf(d, 2)); }
-static V n_vec3h(V x, V y, V z) { double d[] = {toHalf(vnum(x, "vec3h")), toHalf(vnum(y, "vec3h")), toHalf(vnum(z, "vec3h"))}; return halves(vecOf(d, 3)); }
-static V n_vec4h(V x, V y, V z, V w) { double d[] = {toHalf(vnum(x, "vec4h")), toHalf(vnum(y, "vec4h")), toHalf(vnum(z, "vec4h")), toHalf(vnum(w, "vec4h"))}; return halves(vecOf(d, 4)); }
+static V n_f16(V x) { return box(roundF16(vnum(x, "f16"))); }
+static V n_vec2h(V x, V y) { double d[] = {vnum(x, "vec2h"), vnum(y, "vec2h")}; return vecOf(d, 2, true); }
+static V n_vec3h(V x, V y, V z) { double d[] = {vnum(x, "vec3h"), vnum(y, "vec3h"), vnum(z, "vec3h")}; return vecOf(d, 3, true); }
+static V n_vec4h(V x, V y, V z, V w) { double d[] = {vnum(x, "vec4h"), vnum(y, "vec4h"), vnum(z, "vec4h"), vnum(w, "vec4h")}; return vecOf(d, 4, true); }
 static V n_vec2(V x, V y) { double d[] = {vnum(x, "vec2f"), vnum(y, "vec2f")}; return vecOf(d, 2); }
 static V n_vec3(V x, V y, V z) { double d[] = {vnum(x, "vec3f"), vnum(y, "vec3f"), vnum(z, "vec3f")}; return vecOf(d, 3); }
 static V n_vec4(V x, V y, V z, V w) { double d[] = {vnum(x, "vec4f"), vnum(y, "vec4f"), vnum(z, "vec4f"), vnum(w, "vec4f")}; return vecOf(d, 4); }
@@ -1521,24 +1546,48 @@ static V vecField(V o, uint64_t s) {
   if (k == 1) return box((double)b->c[at[0]]);
   float c[4];
   for (int i = 0; i < k; i++) c[i] = b->c[at[i]];
-  return newVec(c, k);
+  return newVec(c, k, b->half());
 }
 static Vec* vecArg(V v, const char* f, int n = 0) {
   if (!is(v, K::Vec)) ERR("@argument %s() expects a vector, got %s", f, typeName(v));
   if (n && as<Vec>(v)->n() != n) ERR("@argument %s() expects a vec%df, got a %s", f, n, typeName(v));
   return as<Vec>(v);
 }
+static void checkVectorPair(Vec* a, Vec* b, const char* f) {
+  if (a->n() != b->n()) ERR("@argument %s() on vectors of different sizes: %s and %s", f, typeName(box(a)), typeName(box(b)));
+  if (a->half() != b->half())
+    ERR("@mix %s() on a %s and a %s: convert one (%s(v))", f, typeName(box(a)), typeName(box(b)), typeName(box(a)));
+}
+static float dotF32(const float* a, const float* b, int n) {
+  float sum = a[0] * b[0];
+  for (int i = 1; i < n; i++) sum += a[i] * b[i];
+  return sum;
+}
 static double vdot(Vec* a, Vec* b, const char* f) {
-  if (a->n() != b->n()) ERR("@argument %s() on vectors of different sizes: vec%df and vec%df", f, a->n(), b->n());
+  checkVectorPair(a, b, f);
+  if (a->half()) return dotF32(a->c, b->c, a->n());
   double d = 0;
   for (int i = 0; i < a->n(); i++) d += (double)a->c[i] * b->c[i];
   return d;
 }
-static V v_length(V v) { Vec* b = vecArg(v, "length"); return box(std::sqrt(vdot(b, b, "length"))); }
-static V v_dot(V v, V w) { return box(vdot(vecArg(v, "dot"), vecArg(w, "dot"), "dot")); }
+static V v_length(V v) {
+  Vec* b = vecArg(v, "length");
+  double d = vdot(b, b, "length");
+  return box(b->half() ? roundF16(std::sqrt((float)d)) : std::sqrt(d));
+}
+static V v_dot(V v, V w) {
+  Vec* a = vecArg(v, "dot");
+  double d = vdot(a, vecArg(w, "dot"), "dot");
+  return box(a->half() ? roundF16(d) : d);
+}
 static V v_distance(V v, V w) {
   Vec *a = vecArg(v, "distance"), *b = vecArg(w, "distance");
-  if (a->n() != b->n()) ERR("@argument distance() on vectors of different sizes: vec%df and vec%df", a->n(), b->n());
+  checkVectorPair(a, b, "distance");
+  if (a->half()) {
+    float d[4];
+    for (int i = 0; i < a->n(); i++) d[i] = a->c[i] - b->c[i];
+    return box(roundF16(std::sqrt(dotF32(d, d, a->n()))));
+  }
   double d = 0;
   for (int i = 0; i < a->n(); i++) {
     double e = (double)a->c[i] - b->c[i];
@@ -1548,11 +1597,24 @@ static V v_distance(V v, V w) {
 }
 static V v_normalize(V v) {
   Vec* b = vecArg(v, "normalize");
+  if (b->half()) {
+    float out[4], length = std::sqrt(dotF32(b->c, b->c, b->n()));
+    int n = b->n();
+    for (int i = 0; i < n; i++) out[i] = b->c[i] / length;
+    return newVec(out, n, true);
+  }
   double l = std::sqrt(vdot(b, b, "normalize"));
   return elementwise(v, box(l), O_DIV);
 }
 static V v_cross(V v, V w) {
-  float *a = vecArg(v, "cross", 3)->c, *b = vecArg(w, "cross", 3)->c;
+  Vec* x = vecArg(v, "cross", 3);
+  Vec* y = vecArg(w, "cross", 3);
+  checkVectorPair(x, y, "cross");
+  const float *a = x->c, *b = y->c;
+  if (x->half()) {
+    float c[] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+    return newVec(c, 3, true);
+  }
   double d[] = {(double)a[1] * b[2] - (double)a[2] * b[1], (double)a[2] * b[0] - (double)a[0] * b[2], (double)a[0] * b[1] - (double)a[1] * b[0]};
   return vecOf(d, 3);
 }
@@ -1562,12 +1624,11 @@ static V n_vecOf(V args, V size) {  // size: 2 to 4 (vec2f ...), or 12 to 14 for
   bool h = num(size) > 10;
   char name[] = "vec?f";
   name[3] = char('0' + n), name[4] = h ? 'h' : 'f';
-  if (h) return halves(n_vecOf(args, box((double)n)));
   const std::vector<V>& a = as<List>(args)->v();
   double d[4];
   if (a.size() == 1 && isNum(a[0])) {
     for (int i = 0; i < n; i++) d[i] = num(a[0]);
-    return vecOf(d, n);
+    return vecOf(d, n, h);
   }
   int k = 0;
   for (V x : a) {
@@ -1581,7 +1642,7 @@ static V n_vecOf(V args, V size) {  // size: 2 to 4 (vec2f ...), or 12 to 14 for
     for (int i = 0; i < b->n(); i++, k++) if (k < n) d[k] = b->c[i];
   }
   if (k != n) ERR("@argument %s() takes one number for every component, or numbers and vectors of %d components in all, got %d", name, n, k);
-  return vecOf(d, n);
+  return vecOf(d, n, h);
 }
 // vec3f(x): vec@fill(x, 3), every component x; anything else as vec@of takes it (a vector of 3 itself)
 static V n_vecFill(V x, V size) {
@@ -1620,18 +1681,40 @@ static V n_countLeadingZeros(V x) { return box((double)std::countl_zero(u32Arg(x
 static V vecWith(V v, int k, V op, V x) {
   Vec* b = as<Vec>(v);
   double old = b->c[k], val = vnum(x, "a component's assignment");
+  if (b->half()) val = roundF16(val);
   int o = (int)num(op);
   double r = o < 0 ? val : o == O_ADD ? old + val : o == O_SUB ? old - val : o == O_MUL ? old * val : old / val;
   float c[4];
   for (int i = 0; i < b->n(); i++) c[i] = b->c[i];
   c[k] = (float)r;
-  return newVec(c, b->n());
+  return newVec(c, b->n(), b->half());
 }
 static V n_vecSet(V v, V f, V op, V x) {
   Vec* b = vecArg(v, "a component's assignment");
-  int at[4];
-  if (swizzle((int)num(f), at) != 1 || at[0] >= b->n()) ERR("@no-field a %s has no component '%s' to set", typeName(v), symName((int)num(f)).c_str());
-  return vecWith(v, at[0], op, x);
+  int sym = (int)num(f), at[4], count = swizzle(sym, at);
+  int used = 0;
+  if (count < 1) ERR("@no-field a %s has no component '%s' to set", typeName(v), symName(sym).c_str());
+  for (int i = 0; i < count; i++) {
+    if (at[i] >= b->n()) ERR("@no-field a %s has no component '%s' to set", typeName(v), symName(sym).c_str());
+    if (used & (1 << at[i])) ERR("@no-field cannot assign '.%s': a swizzle assignment sets each component once", symName(sym).c_str());
+    used |= 1 << at[i];
+  }
+  if (count == 1) return vecWith(v, at[0], op, x);
+  float c[4];
+  int n = b->n();
+  bool half = b->half();
+  std::copy_n(b->c, n, c);
+  if (num(op) >= 0) {
+    float prior[4];
+    for (int i = 0; i < count; i++) prior[i] = c[at[i]];
+    volatile V keep = x;
+    V selected = newVec(prior, count, half);
+    x = rt_binop(selected, keep, (int)num(op));
+  }
+  if (!isVecOf(x, count))
+    ERR("@type '.%s' requires a vector of %d components, got %s", symName(sym).c_str(), count, typeName(x));
+  for (int i = 0; i < count; i++) c[at[i]] = as<Vec>(x)->c[i];
+  return newVec(c, n, half);
 }
 // the same on an untyped local made a vector, which may since hold anything: an object's field or element is set
 static V n_vecPut(V v, V f, V op, V x) {
@@ -1906,7 +1989,7 @@ template <double (*F)(double)> static V eachOf(V v, const char* f) {
   if (is(v, K::Vec)) {
     float c[4];
     for (int i = 0; i < as<Vec>(v)->n(); i++) c[i] = (float)F(as<Vec>(v)->c[i]);
-    return newVec(c, as<Vec>(v)->n());
+    return newVec(c, as<Vec>(v)->n(), as<Vec>(v)->half());
   }
   if (!is(v, K::Buf) || !isF32s(v)) ERR("@argument %s() expects a number or a vector, got %s", f, typeName(v));
   Buf* b = as<Buf>(v);

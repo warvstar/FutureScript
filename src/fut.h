@@ -334,11 +334,16 @@ double wideNum(const Wide*);                // the nearest double
 std::string wideText(const Wide*);
 bool wideEqual(V a, V b);                   // a is a Wide: b the same whole number (a Wide of either kind, a number)
 u32 wideHash(const Wide*);                  // as a number of its value hashes, where one holds it exactly
-// A vector, vec2f .. vec4f (docs/typing.md, step 4): a value, as in gpu fns: immutable, no identity, == by value, its
-// components f32s inline (nslots: how many, 2 to 4). vec2h .. vec4h are ones whose components are f16s' values (on the
-// CPU the same kind: typeOf "vec3f"). v.x = e on a variable makes a new one; f32s(v) converts.
-struct Vec : Obj { static constexpr K KIND = K::Vec; float c[4]; int n() const { return (int)nslots; } };
-V newVec(const float* c, int n);
+// Vectors are immutable values. Their inline components are f32 words, also able to represent any f16 exactly.
+constexpr uint8_t VEC_HALF = 2;
+struct Vec : Obj {
+  static constexpr K KIND = K::Vec;
+  float c[4];
+  int n() const { return nslots; }
+  bool half() const { return typed & VEC_HALF; }
+};
+double roundF16(double x);
+V newVec(const float* c, int n, bool half = false);
 // An immutable square f32 matrix, stored in column-major order.
 struct Mat : Obj {
   static constexpr K KIND = K::Mat;
@@ -389,7 +394,7 @@ std::string jsonNumber(double d);  // a finite number as JSON writes it (shortes
 constexpr int LIST_V = offsetof(List, vals), LIST_B = offsetof(List, bits);
 constexpr int BUF_ET = offsetof(Buf, et), BUF_N = offsetof(Buf, n), BUF_P = offsetof(Buf, p);
 constexpr int VEC_C = offsetof(Vec, c);  // a vector's components (the optimizing tier's VECBASE)
-inline uint64_t vecHeader(int n) { return (uint64_t)K::Vec | (uint64_t)n << 16; }  // a vector of n's header word (C_HDR)
+inline uint64_t vecHeader(int n, bool half = false) { return (uint64_t)K::Vec | (uint64_t)n << 16 | (half ? uint64_t(VEC_HALF) << 8 : 0); }
 constexpr int LIST_ETYPE = offsetof(List, etype), MAP_ETYPE = offsetof(Map, etype), INST_CLS = offsetof(Inst, cls);
 inline bool vecCount;
 constexpr int INST_SLOTS = offsetof(Inst, slots), CLO_ENV = sizeof(Clo), CLS_IHDR = offsetof(Class, ihdr), CLS_IRUN = offsetof(Class, irun);
@@ -487,6 +492,7 @@ constexpr int O_U32 = 32, O_I32 = 64, O_F32 = 96;  // (O_F32: an f32's, rounded 
 // (whole and in range, else [type]). Without it, a u64 meeting a number raises: an untyped value adapts only where the
 // compiler knows what it meets, so a local proved a number by an operator (proveOperands) stays one.
 constexpr int O_W64 = 128;
+constexpr int O_F16 = 256;
 constexpr int MAXG = 1 << 16;
 // Per-site inline cache. key: the receiver's header word (methods compare only its class id); val: slot or code.
 struct alignas(16) IC { uint64_t key; uint64_t val; };
@@ -943,12 +949,18 @@ inline char wholeType(uint64_t t) {  // u32 'w', i32 'j', u64 'Q', i64 'J' (not 
   return d && (d->k == 'w' || d->k == 'j' || d->k == 'Q' || d->k == 'J') ? d->k : 0;
 }
 inline bool convertingType(uint64_t t) {  // a check can give another value (typeConvert)
-  const TypeDesc* d = t ? typeDesc(typeResolve(t) & ~TY_OPT) : nullptr;
-  return d && (d->k == 'g' || d->k == 'Q' || d->k == 'J' || d->k == 'X');
+  t = typeResolve(t) & ~TY_OPT;
+  if ((t & 15) == TY_BUF && (t >> 16 & 255)) return true;
+  const TypeDesc* d = typeDesc(t);
+  return d && (d->k == 'g' || d->k == 'h' || d->k == 'Q' || d->k == 'J' || d->k == 'X');
 }
 inline bool f32Type(uint64_t t) {  // f32 (not optional, not by a name): a number, rounded to the nearest f32 where it is stored
   const TypeDesc* d = (t & 15) == TY_EXT && !(t & TY_OPT) ? typeDesc(t) : nullptr;
   return d && d->k == 'g';
+}
+inline bool f16Type(uint64_t t) {
+  const TypeDesc* d = (t & 15) == TY_EXT && !(t & TY_OPT) ? typeDesc(t) : nullptr;
+  return d && d->k == 'h';
 }
 // A check of type t that compiled code makes inline (not optional): a buffer of these numbers, any length (et >= 0), or
 // a list or map that passed t before and keeps it (byte of flags 1, its etype at off: types.cpp's accepts). kind 0:

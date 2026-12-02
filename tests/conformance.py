@@ -1,7 +1,8 @@
 """Conformance: each typed expression below runs every way fut runs it, and must give the same bits.
 
 Ways: t1 (a plain fn, tier 1: FUT_OPT=0), opt (the optimizing tier: FUT_HOT=1, called until it tiers up), call (a gpu
-fn called on the CPU: gpu_eval's Run), gang (a gpu compute fn under gpuDispatch: gpu_vec's lanes), wgsl (the same
+fn called on the CPU through the installed backend), tree (the GPU tree evaluator forced on), gang (a gpu compute
+fn under gpuDispatch: gpu_vec's lanes), wgsl (the same
 compute fn on the GPU through std/gpu, when build/libfutgpu.dylib is built: python3 build.py gpu).
 
 Each case says how its ways agree today: "same" (all of them), or "split" (the plain ways, t1 and opt, agree with
@@ -50,8 +51,8 @@ CASES = [
     ("u64_shift", "a: u64, b: u32", "u64", "return (a << b) ^ (a >> b)", [(18446744073709551615, 4), (1, 63), (12345678901234567, 17)], "same"),
     ("i64_ops", "a: i64, b: i64", "i64", "return a / b - a % b", [(-7, 2), (-9223372036854775808, -1), (9223372036854775807, -3)], "same"),
 ]
-WAYS = ["t1", "opt", "call", "gang", "wgsl"]
-PLAIN, GPU = {"t1", "opt"}, {"call", "gang", "wgsl"}
+WAYS = ["t1", "opt", "call", "tree", "gang", "wgsl"]
+PLAIN, GPU = {"t1", "opt"}, {"call", "tree", "gang", "wgsl"}
 BUF = {"u32": "u32s", "i32": "i32s", "f32": "f32s", "num": "f32s", "u64": "u32s", "i64": "u32s"}  # (a num case's gpu side is f32)
 WIDE = {"u64", "i64"}  # a buffer's two words each, low then high
 
@@ -144,6 +145,8 @@ def main(exe, show=False):
         outs = [("t1", run(exe, plain_src(False), {"FUT_OPT": "0"}, d, "t1.fut")),
                 ("opt", run(exe, plain_src(True), {"FUT_HOT": "1"}, d, "opt.fut")),
                 (None, run(exe, gpu_src(device), {"FUT_STD": str(ROOT / "std")}, d, "gpu.fut"))]
+        tree = run(exe, gpu_src(False), {"FUT_GPU_TREE": "1"}, d, "tree.fut")
+        outs.append((None, "\n".join(line.replace(" call ", " tree ", 1) for line in tree.splitlines() if " call " in line)))
     for way, text in outs:
         for line in text.splitlines():
             parts = line.split(" ")

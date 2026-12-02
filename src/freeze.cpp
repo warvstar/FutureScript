@@ -72,7 +72,7 @@ struct Copy {  // (inside a FreezeScope: what it makes is frozen)
     switch (o->kind) {
       case K::Str: r = box(newStr(((Str*)o)->sv())); break;
       case K::Wide: r = newWide(((Wide*)o)->v, ((Wide*)o)->sign()); break;
-      case K::Vec: r = newVec(((Vec*)o)->c, ((Vec*)o)->n()); break;
+      case K::Vec: r = newVec(((Vec*)o)->c, ((Vec*)o)->n(), ((Vec*)o)->half()); break;
       case K::Mat: r = newMat(((Mat*)o)->c, ((Mat*)o)->n()); break;
       case K::List: {
         auto& src = ((List*)o)->v();
@@ -149,7 +149,7 @@ struct Thaw {
     switch (o->kind) {
       case K::Str: return v;  // (a string never changes: a frozen one is shared as it is)
       case K::Wide: return newWide(((Wide*)o)->v, ((Wide*)o)->sign());
-      case K::Vec: return newVec(((Vec*)o)->c, ((Vec*)o)->n());
+      case K::Vec: return newVec(((Vec*)o)->c, ((Vec*)o)->n(), ((Vec*)o)->half());
       case K::Mat: return newMat(((Mat*)o)->c, ((Mat*)o)->n());
       case K::List: {
         List* l = make<List>();

@@ -93,7 +93,10 @@ static bool accepts(uint64_t t, V v, int depth, Tags* tags = nullptr, Where at =
     case TY_BOOL: return v == TRUE_ || v == FALSE_;
     case TY_LIST: return is(v, K::List);
     case TY_MAP: return is(v, K::Map);
-    case TY_BUF: return (t >> 16 & 255) ? isVecOf(v, int(t >> 16 & 255)) : is(v, K::Buf) && as<Buf>(v)->et == char(t >> 8);  // vec2f: a Vec of 2
+    case TY_BUF:
+      if (int n = int(t >> 16 & 255))
+        return isVecOf(v, n) && (at != IN || as<Vec>(v)->half() == (char(t >> 8) == 'h'));
+      return is(v, K::Buf) && as<Buf>(v)->et == char(t >> 8);
     case TY_FN: return is(v, K::Fn) || is(v, K::Clo);
     case TY_CLS: {
       if (!is(v, K::Inst)) return false;
@@ -132,7 +135,7 @@ static bool accepts(uint64_t t, V v, int depth, Tags* tags = nullptr, Where at =
         }
         // an f32: any number, rounded where it is stored (inside another's list or shape it stays as it is: a number
         // all the same, which f32 arithmetic rounds when it meets it, as a gpu fn's storage reads it)
-        case 'g': return isNum(v);
+        case 'g': case 'h': return isNum(v);
         case 'w': return isNum(v) && num(v) >= 0 && num(v) < 4294967296.0 && num(v) == std::trunc(num(v));
         case 'j': return isNum(v) && num(v) >= -2147483648.0 && num(v) < 2147483648.0 && num(v) == std::trunc(num(v));
         // a u64 or i64: one (or the other kind's, in range), or a number whole and in range, which converts where it is
@@ -239,7 +242,7 @@ std::string typeText(uint64_t t) {
     case TY_MAP: return "map" + q;
     case TY_FN: return "fn" + q;
     case TY_CLS: case TY_NAMED: return symName(int(t >> 8)) + q;
-    case TY_BUF: return ((t >> 16 & 255) ? "vec" + std::to_string(t >> 16 & 255) + "f" : std::string(bufName(char(t >> 8)))) + q;
+    case TY_BUF: return ((t >> 16 & 255) ? "vec" + std::to_string(t >> 16 & 255) + char(t >> 8) : std::string(bufName(char(t >> 8)))) + q;
   }
   const TypeDesc* d = typeDesc(t);
   if (!d) return "?";
@@ -249,6 +252,7 @@ std::string typeText(uint64_t t) {
     case 'l': return (d->lit == 's' ? "\"" + d->s + "\"" : d->lit == 'n' ? toStr(box(d->n)) : toStr(d->v)) + q;
     case 's': for (auto& [f, ft] : d->fields) o += (o.empty() ? "" : ", ") + symName(f) + ": " + typeText(ft); return "{" + o + "}" + q;
     case 'g': return "f32" + q;
+    case 'h': return "f16" + q;
     case 'w': return "u32" + q;
     case 'j': return "i32" + q;
     case 'Q': return "u64" + q;
@@ -348,9 +352,16 @@ V typeWrite(Obj* o, V key, V v, void* ra) {
 }
 V typeConvert(uint64_t t, V v) {
   if (v == NIL || !t) return v;
-  const TypeDesc* d = typeDesc(typeResolve(t) & ~TY_OPT);
+  t = typeResolve(t) & ~TY_OPT;
+  if ((t & 15) == TY_BUF && (t >> 16 & 255) && is(v, K::Vec)) {
+    const Vec* x = as<Vec>(v);
+    bool half = char(t >> 8) == 'h';
+    if (x->half() != half) return newVec(x->c, x->n(), half);
+  }
+  const TypeDesc* d = typeDesc(t);
   if (!d) return v;
   if (d->k == 'g' && isNum(v)) return box((double)(float)num(v));
+  if (d->k == 'h' && isNum(v)) return box(roundF16(num(v)));
   if (d->k == 'Q' || d->k == 'J') if (V w = toWide(v, d->k == 'J')) return w;
   if (d->k == 'X' && is(v, K::List)) {
     float columns[16];

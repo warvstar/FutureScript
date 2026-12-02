@@ -603,7 +603,12 @@ struct Writer {
     switch (o->kind) {
       case K::Str: m.b += 's', raw(((Str*)o)->len), m.b.append(((Str*)o)->sv()); break;
       case K::Wide: m.b += 'w', raw((uint8_t)((Wide*)o)->sign()), raw(((Wide*)o)->v); break;
-      case K::Vec: m.b += '4', raw((uint8_t)((Vec*)o)->n()); for (int i = 0; i < ((Vec*)o)->n(); i++) raw(((Vec*)o)->c[i]); break;
+      case K::Vec: {
+        const Vec* vector = (Vec*)o;
+        m.b += '4', raw((uint8_t)(vector->n() | (vector->half() ? 8 : 0)));
+        for (int i = 0; i < vector->n(); i++) raw(vector->c[i]);
+        break;
+      }
       case K::Mat: {
         const Mat* matrix = (Mat*)o;
         m.b += 'M', raw((uint8_t)matrix->n());
@@ -712,7 +717,12 @@ struct Reader {
         return r;
       }
       case 'w': { bool sign = raw<uint8_t>(); return keep(obj(newWide(raw<uint64_t>(), sign))); }
-      case '4': { int n = raw<uint8_t>(); float c[4] = {}; for (int i = 0; i < n && i < 4; i++) c[i] = raw<float>(); return keep(obj(newVec(c, n))); }
+      case '4': {
+        int shape = raw<uint8_t>(), n = shape & 7;
+        float c[4];
+        for (int i = 0; i < n; i++) c[i] = raw<float>();
+        return keep(obj(newVec(c, n, shape & 8)));
+      }
       case 'M': {
         int n = raw<uint8_t>();
         float columns[16];

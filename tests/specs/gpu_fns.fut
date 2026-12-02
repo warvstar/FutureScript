@@ -638,6 +638,7 @@ test "atomics: a storage buffer's, read and set at once by their methods" {
 type Half = {h: f16, v: vec3h, n: f32}
 type HalfBuf = {xs: storage<list<f16>>, h: storage<Half>}
 gpu fn halfOf(x: f16): f16 { return x * 3 + 0.1 }
+fn halfOnHost(x: f16): f16 { return x * 3 + 0.1 }
 gpu fn halfMix(p: Half): vec3h { return p.v * p.h + vec3h(vec3f(p.n)) }
 gpu fn halfWide(x: f16, y: f32): f32 { return x + y }
 gpu fn halfBig(x: f16): f16 { return x * 2 }
@@ -646,7 +647,18 @@ gpu fn halfStore(b: HalfBuf, i: u32) { b.xs[i] = b.xs[i] * 3 + b.h.h }
 test "f16: halves and their vectors, each operation rounded to an f16" {
   expect halfOf(0.1) == 0.39990234375 && f16(0.1) == 0.0999755859375 && f16(65519) == 65504
   expect halfOf(139.375) == 418  // 418.125 rounds to even, and 418.1 to 418: each step its own rounding
+  for x in [0.1, 139.375, -0.1, 40000] { expect halfOnHost(x) == halfOf(x) }
+  var adapted = f16(0.1) == 0.1
+  expect adapted && f16(0.1) + f32(0.1) == halfWide(0.1, 0.1)
   expect halfMix({h: 0.5, v: vec3h(1, 2, 3), n: 0.1}) == vec3f(0.60009765625, 1.099609375, 1.599609375)
+  expect typeOf(halfMix({h: 0.5, v: vec3h(1, 2, 3), n: 0.1})) == "vec3h"
+  expect typeOf(freeze(vec3h(1)).yz) == "vec2h"
+  var h = vec2h(1.0009765625, 3)
+  var kept = h
+  h.yx += vec2h(0.0001, 0.0001)
+  expect h == kept
+  h.xy = vec2h(2, 3)
+  expect h == vec2h(2, 3) && kept == vec2h(1.0009765625, 3)
   expect halfWide(0.1, 0.1) == f32s([0.0999755859375 + 0.1])[0]  // the f16 widened, then an f32's sum
   expect halfBig(40000) == 1 / 0
   expect vec2h(0.1, 1.0001) == vec2f(0.0999755859375, 1)

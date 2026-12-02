@@ -2125,7 +2125,7 @@ struct Passes {
   // a header check of one true; each other use gets a box made just before it (a phi's: at the end of the edge it comes
   // by). Boxes nothing uses go. Before the checks are hoisted and f32Kinds, so a loop's vector is its numbers, singles.
   int vecBoxN(int v) { return v > 0 && f.ins[v].op == ir::HELPER && f.ins[v].sub >= H_VEC2 && f.ins[v].sub <= H_VEC4 ? f.ins[v].sub - H_VEC2 + 2 : 0; }
-  static int vecTypeN(int64_t t) { uint64_t r = typeResolve((uint64_t)t); return (r & 15) == TY_BUF ? int(r >> 16 & 255) : 0; }  // a vecNf type's n
+  static int vecTypeN(int64_t t) { uint64_t r = typeResolve((uint64_t)t); return (r & 15) == TY_BUF && char(r >> 8) == 'f' ? int(r >> 16 & 255) : 0; }
   void vecBoxes() {
     reach();
     int n = (int)f.ins.size();

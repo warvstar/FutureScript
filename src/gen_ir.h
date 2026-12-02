@@ -486,7 +486,7 @@ struct Gen : CState {
   bool vecCan(int v, int n) {  // (no code: whether vecComps can take v)
     const ir::Ins& c = fn.ins[fn.R(v)];
     if (vecBoxSize(c)) return vecBoxSize(c) == n;
-    if (c.op == ir::CONST) return !(c.flags & 2) && c.ty != ir::NUM && isVecOf((V)c.k, n);
+    if (c.op == ir::CONST) return !(c.flags & 2) && c.ty != ir::NUM && isVecOf((V)c.k, n) && !as<Vec>((V)c.k)->half();
     return !numVal(v);
   }
   std::vector<int> vecComps(int v, int n) {  // v's components, v a vector of n (vecCan first)
@@ -607,6 +607,7 @@ struct Gen : CState {
     return wr(0, r), F->depth = base, afterCall(), true;
   }
   int typedOp(int op, int a, int b, bool lnum, bool rnum) {
+    if (op & O_F16) return add({.op = ir::HELPER, .sub = H_BINOP, .args = {a, b, rawK(op)}});
     if (op & O_W64) return wideOp(op, a, b, lnum, rnum);
     int base = op & 31;
     if ((op & O_F32) == O_F32) {  // an f32's + - * / %: each side rounded, then each step (a string's +: rt_binop)
@@ -749,7 +750,7 @@ struct Gen : CState {
     for (const auto& L : F->locals) {
       if (L.home < F->depth && pass == 1 && speculate) {  // a vector (declared, or vecNf(...) made it): unboxed here too
         uint64_t r = L.ty ? typeResolve(L.ty) : 0;
-        int n = (r & 15) == TY_BUF && !(r & TY_OPT) ? int(r >> 16 & 255) : !L.ty ? L.vec : 0;
+        int n = (r & 15) == TY_BUF && char(r >> 8) == 'f' && !(r & TY_OPT) ? int(r >> 16 & 255) : !L.ty ? L.vec : 0;
         if (n >= 2 && n <= 4 && !::optSwitch("FUT_OPT_NOVECBOX")) {
           int v = fn.read(hv(L.home));
           if (vecCan(v, n)) fn.write(hv(L.home), vecMake(vecComps(v, n)));
@@ -1221,25 +1222,26 @@ struct Gen : CState {
       if (c.op == ir::HELPER && c.sub == H_WIDE && fn.ins[fn.R(c.args[1])].k == (w == 'J')) return;
       if (c.op == ir::CONST && c.ty != ir::NUM && !(c.flags & 2) && is((V)c.k, K::Wide) && ((const Wide*)obj((V)c.k))->sign() == (w == 'J')) return;
     }
-    if (convertingType(t) && !f32Type(t)) {  // (a u64, an i64, a u64? or f32?: the value the helper gives)
-      auto k = [&](int64_t c) { return add({.op = ir::CONST, .ty = ir::ANY, .k = c}); };
-      return wr(0, add({.op = ir::HELPER, .sub = (uint8_t)H_TYPECHK, .args = {v, k((int64_t)t), k(site)}}));
+    auto arg = [&](int64_t c) { return add({.op = ir::CONST, .ty = ir::ANY, .k = c}); };
+    if (uint64_t r = typeResolve(t); (r & 15) == TY_BUF && (r >> 16 & 255) && !(r & TY_OPT)) {
+      int n = int(r >> 16 & 255);
+      bool half = char(r >> 8) == 'h';
+      if (!half && vecBoxSize(fn.ins[fn.R(v)]) == n) return;
+      int other = fn.branch({.sub = ir::C_HDR, .a = v, .b = arg((int64_t)vecHeader(n, half))});
+      int ok = fn.jumpFwd();
+      fn.label(std::array<int, 1>{other}), fn.blocks[fn.cur].cold = true;
+      wr(0, add({.op = ir::HELPER, .sub = (uint8_t)H_TYPECHK, .args = {v, arg((int64_t)t), arg(site)}}));
+      fn.label(std::array<int, 2>{ok, fn.jumpFwd()});
+      return;
+    }
+    if (convertingType(t) && !f32Type(t)) {
+      return wr(0, add({.op = ir::HELPER, .sub = (uint8_t)H_TYPECHK, .args = {v, arg((int64_t)t), arg(site)}}));
     }
     if (f32Type(t)) {  // an f32: a number (the helper raises for anything else), rounded to the nearest f32
       if (!numVal(v)) add({.op = ir::TYPECHK, .flags = 1, .a = v, .k = (int64_t)t, .k2 = site}), v = add({.op = ir::NUMOF, .ty = ir::NUM, .flags = 1, .a = v});
       return wr(0, f32Round(v));
     }
     if (numFast && numVal(v)) return;
-    if (uint64_t r = typeResolve(t); (r & 15) == TY_BUF && (r >> 16 & 255) && !(r & TY_OPT)) {  // a vector of n: its header
-      uint64_t n = r >> 16 & 255;
-      if (vecBoxSize(fn.ins[fn.R(v)]) == (int)n) return;  // (a box this code made)
-      std::vector<int> bad{fn.branch({.sub = ir::C_HDR, .a = v, .b = add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)vecHeader((int)n)})})};
-      int ok = fn.jumpFwd();
-      fn.label(bad), fn.blocks[fn.cur].cold = true;
-      add({.op = ir::TYPECHK, .a = v, .k = (int64_t)t, .k2 = site});
-      fn.label(std::vector<int>{ok, fn.jumpFwd()});
-      return;
-    }
     if (ObjCheck c = objCheck(t); c.kind && (c.et < 0 || bufType(c.et))) {
       // a buffer of those numbers, or a list or map that passed this type before and keeps it (fut.h): inline, the
       // helper on a cold way for anything else (it raises, or takes a list or map that fits)

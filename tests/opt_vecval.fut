@@ -48,7 +48,7 @@ fn halves(n) {
 }
 print(drift(1000000))  // expect: vec3f(594.87445, 991.14154, 1496.26)
 for r in 0..2000 { drift(20) ops(20) setAt(20) turn(10) escape(20) changes(10) nan(5) halves(5) }
-print([drift(20), ops(50), setAt(30), turn(20), escape(5000), changes(10), nan(3), halves(10)])  // expect: [vec3f(0.011999998, 0.020000001, 0.029999996), [vec4f(56.80606, 52.970863, 53.133724, 50.473473), 1510.1632876992226], vec2f(16, 31), vec3f(1.9800944, 1.9800944, 1.9800944), [5, vec2f(4001, 4002), vec2f(5000, 5001)], 20, [vec3f((0/0), 1, 2), true, "(0/0)"], vec2f(1.0019767, 3.000999)]
+print([drift(20), ops(50), setAt(30), turn(20), escape(5000), changes(10), nan(3), halves(10)])  // expect: [vec3f(0.011999998, 0.020000001, 0.029999996), [vec4f(56.80606, 52.970863, 53.133724, 50.473473), 1510.1632876992226], vec2f(16, 31), vec3f(1.9800944, 1.9800944, 1.9800944), [5, vec2f(4001, 4002), vec2f(5000, 5001)], 20, [vec3f((0/0), 1, 2), true, "(0/0)"], vec2h(1.0009766, 3)]
 var g = vec2f(1, 2)
 for i in 0..100000 { g = g * 1.00001 + vec2f(0.5) g.y = g.x }
 print(g)  // expect: vec2f(85915.82, 85915.82)
@@ -161,3 +161,9 @@ fn changeColumn(m: mat2x2f): mat2x2f { m[1] = vec2f(3, 4) return m }
 var legacy = [vec2f(1, 2), vec2f(0)]
 for r in 0..3000 { changeColumn(legacy) }
 print([changeColumn(legacy), legacy])  // expect: [mat2x2f(vec2f(1, 2), vec2f(3, 4)), [vec2f(1, 2), vec2f(0, 0)]]
+
+// Half-vector precision survives a typed boundary, swizzles and arithmetic after tiering.
+fn takeHalf(v: vec2h): vec2h { v.yx = v.xy + 0.0001 return v }
+fn widenHalf(v: vec2f): vec2f { return v * 2 }
+for r in 0..3000 { takeHalf(vec2f(1.0009765625, 3)) widenHalf(vec2h(r, 4)) }
+print([takeHalf(vec2f(1.0009765625, 3)), widenHalf(vec2h(1, 4))])  // expect: [vec2h(3, 1.0009766), vec2f(2, 8)]

@@ -175,6 +175,7 @@ struct GpuInfo {  // name: as fut calls it. decls: each struct, const and fn of 
   std::vector<std::string> names, types;
   std::vector<std::pair<std::string, std::string>> decls;
   std::shared_ptr<const gpu::Unit> unit;  // its typed form, which the CPU runs (gpu_eval.cpp)
+  void* cpuCode = nullptr;               // an installed body from the shared optimizing IR
   std::string stage, main;                // an entry point's: vertex, fragment or compute, and its WGSL entry point
   std::string varyings;                   // a vertex entry's result, or a fragment entry's input: the struct's name
   int size = 1;                           // a compute entry's workgroup: how many invocations
@@ -199,6 +200,7 @@ struct GpuInfo {  // name: as fut calls it. decls: each struct, const and fn of 
   };
   std::vector<Note> notes;
 };
+void compileGpuCpu(GpuInfo&);
 // fail(file, p, line, message) reports what the GPU can't do, and does not return (a compile error)
 struct GpuFile;
 using GpuFail = std::function<void(const GpuFile&, const char*, int, const std::string&)>;  // where, in that file's source

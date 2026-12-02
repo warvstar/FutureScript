@@ -10,10 +10,30 @@
 #else
 #include "lower_a64.h"
 #endif
+#include "gpu_lower.h"
 namespace opt {
 #define FUT_OPT_TU 1
 #include "compile.cpp"
 #undef FUT_OPT_TU
+}
+
+void compileGpuCpu(GpuInfo& info) {
+  if (!info.unit || optSwitch("FUT_GPU_TREE")) return;
+  gpu::ScalarLowering builder{*info.unit};
+  if (!builder.build()) return;
+  Code code =
+#if __wasm__
+    lowerWasm(builder.ir);
+#elif __x86_64__
+    lowerX64(builder.ir);
+#else
+    lowerA64(builder.ir);
+#endif
+  if (!jitRoom()) return;
+  code.name = info.name;
+  code.file = info.unit->fns.back().file;
+  info.cpuCode = jitInstall(code);
+  if (verbose) fprintf(stderr, "[fut] gpu CPU: compiled %s\n", info.name.c_str());
 }
 
 // t optimized, as tier 2 would compile it (the same entry guard and loop assumptions). False: it stays for tier 2.

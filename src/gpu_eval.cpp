@@ -2005,7 +2005,11 @@ V valueOf(const Unit& u, Run& r, int t, const W* w) {
   if (t == I32) return box((double)(int32_t)*w);
   if (isWide(t)) return newWide(U64of(w), t == I64);
   if (t == BOOL) return boxb(*w);
-  if (isVec(t)) return newVec((const float*)w, size(t));
+  if (isVec(t)) {
+    float components[4];
+    memcpy(components, w, sizeof(float) * size(t));
+    return newVec(components, size(t), isHalfVec(t));
+  }
   if (isMat(t)) {
     int k = size(t);
     float columns[16];
@@ -2066,7 +2070,8 @@ static std::vector<V>& callGroups(int i = 0) {
 // gpu@call(sym, [args]), and gpu@callN(sym, a, b, ...) for a gpu fn of N parameters (no list to make: a call mallocs
 // nothing of its own)
 V gpuCall(V sym, V* args) {
-  std::shared_ptr<const Unit> p = gpuUnitOf((int)num(sym));
+  void* cpuCode;
+  std::shared_ptr<const Unit> p = gpuUnitOf((int)num(sym), &cpuCode);
   if (!p) ERR("@gpu %s has no translation: the program's gpu fns failed to compile", symName((int)num(sym)).c_str());
   const Unit& u = *p;
   scratchReset();
@@ -2074,6 +2079,17 @@ V gpuCall(V sym, V* args) {
   const Fn& fn = u.fns.back();
   Tmp in(std::max(1, fn.argWords));
   argsOf(r, args, in.data(), callGroups());
+  if (cpuCode) {
+    V values[8]{};
+    for (size_t i = 0, at = 0; i < fn.types.size(); ++i) {
+      int t = fn.types[i];
+      const W* value = in.data() + at;
+      values[i] = t == BOOL ? boxb(*value) : t == I32 ? (V)(int64_t)(int32_t)*value : t == U32 ? (V)*value
+                 : isWide(t) ? U64of(value) : box((double)F(*value));
+      at += r.words(t);
+    }
+    return vmEnter(cpuCode, values);
+  }
   Tmp out(std::max(1, r.words(fn.result)));
   r.call((int)u.fns.size() - 1, in.data(), out.data());
   return fn.result == VOID || r.discarded ? NIL : valueOf(u, r, fn.result, out.data());  // (a discarded fragment: nil)
@@ -3158,11 +3174,21 @@ V n_elect() { return TRUE_; }
 V n_filled(V x, float v) {  // x's shape (a number, or a vector), each number v
   if (!is(x, K::Vec)) return box((double)v);
   float c[4] = {v, v, v, v};
-  return newVec(c, as<::Vec>(x)->n());
+  return newVec(c, as<::Vec>(x)->n(), as<::Vec>(x)->half());
 }
 V n_none(V x) { return n_filled(x, 0); }  // an exclusive add's, of none before it
 V n_ones(V x) { return n_filled(x, 1); }  // an exclusive product's
 }  // namespace
+uint64_t cpuScalarConstant(const Unit& u, int index) {
+  const Node& n = u.nodes[index];
+  double d = n.op == GVAR ? u.tables[n.a].vals[0] : n.op == LIT ? n.n : Run{u}.fold(index);
+  if (isWide(n.ty)) return litBits(d, n.ty);
+  if (n.ty == BOOL) return boxb(d != 0);
+  if (n.ty == U32) return (uint32_t)(int64_t)d;
+  if (n.ty == I32) return (uint64_t)(int64_t)(int32_t)(int64_t)d;
+  float f = n.op == LIT || n.op == GVAR ? lit(d) : (float)d;
+  return box((double)(n.ty == F16 ? F(roundHalf(B(f))) : f));
+}
 int byteSize(const Unit& u, int t) { return Run{u}.sizeB(t); }
 void frames(Unit& u) {
   Run r{u};

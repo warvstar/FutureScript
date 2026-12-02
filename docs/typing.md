@@ -522,6 +522,18 @@ Step 4, slice 7 (vector comparisons and typed list reads)
 - The optimizing tier can use the vector size observed at an untyped field read. Later reads check the actual
   value, so the same field can still hold a number or a different vector size.
 
+Step 4, slice 8 (half vectors and half arithmetic)
+- `f16` rounds at plain function boundaries and through arithmetic. `vecNh` retains its precision through
+  arithmetic, swizzles, calls, isolate messages and freeze. Typed vector boundaries convert between f16 and f32
+  components. Arithmetic with two vectors of different precisions asks for an explicit conversion.
+- A swizzle assignment on a vector variable builds a replacement value. Each destination component may appear once.
+
+Step 5, scalar GPU calls
+- Pure scalar GPU functions can lower from the typed GPU unit into the same optimizing IR as plain functions.
+  The builder handles scalar locals, branches, loops, arithmetic, conversions and calls it can inline.
+- GPU entry points, aggregates, resource access, and other unsupported built-ins still use the GPU evaluator.
+  `FUT_GPU_TREE=1` forces that evaluator for comparison. The conformance suite runs both CPU call paths.
+
 Step 6, buffer views
 - `b.as(u32s, at?, n?)` shares the backing allocation. The byte offset is relative to the current view.
   The start must be aligned, and an omitted element count consumes all remaining bytes if they fit exactly.

@@ -166,7 +166,8 @@ struct Unit {
 inline bool isSync(const Node& n) { return n.op == BUILTIN && (n.a == B_BARRIER || n.a == B_SUBGROUP); }
 const char* tyName(const Unit& u, int t);
 int byteSize(const Unit& u, int t);  // its size in a buffer, as WGSL lays it out (gpu_eval.cpp)
+uint64_t cpuScalarConstant(const Unit& u, int node);  // the evaluator's literal and abstract-float rules
 }  // namespace gpu
 
 // The unit of a gpu fn (by its qualified symbol) the program has, or null (wgsl.cpp).
-std::shared_ptr<const gpu::Unit> gpuUnitOf(int sym);
+std::shared_ptr<const gpu::Unit> gpuUnitOf(int sym, void** cpuCode = nullptr);

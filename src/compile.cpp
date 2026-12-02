@@ -689,10 +689,13 @@ struct Compiler : Gen, Namespaces {
   }
   // Whether checking t may convert a value inside a fresh container.
   static bool converts(uint64_t t, int depth = 0) {
-    const TypeDesc* d = t && depth < 8 ? typeDesc(typeResolve(t) & ~TY_OPT) : nullptr;
+    if (!t || depth >= 8) return false;
+    t = typeResolve(t) & ~TY_OPT;
+    if ((t & 15) == TY_BUF && (t >> 16 & 255)) return true;
+    const TypeDesc* d = typeDesc(t);
     if (!d) return false;
     switch (d->k) {
-      case 'g': case 'Q': case 'J': case 'X': return true;
+      case 'g': case 'h': case 'Q': case 'J': case 'X': return true;
       case 'L': case 'M': return converts(d->elem, depth + 1);
       case 's': for (auto& [f, ft] : d->fields) if (converts(ft, depth + 1)) return true; return false;
       case 'u': for (uint64_t a : d->alts) if (converts(a, depth + 1)) return true; return false;
@@ -713,11 +716,11 @@ struct Compiler : Gen, Namespaces {
   std::string kindClash(uint64_t t, char k, const double* lit = nullptr, const std::string& litText = "") {
     if (!t || !k) return "";
     uint64_t r = resolveNow(t) & ~TY_OPT;
-    char w = r == TY_NUM ? 'n' : f32Type(r) ? 'g' : wholeType(r);
+    char w = r == TY_NUM ? 'n' : f32Type(r) ? 'g' : f16Type(r) ? 'h' : wholeType(r);
     if (!w) return "";
     std::string n = kindName(w);
-    if (!wideKind(w) && w != 'n' && w != 'g' && !intKind(w)) return "";
-    if ((intKind(w) || wideKind(w)) && k == 'g') return n + ", and an f32 isn't one: convert it (" + n + "(x) truncates)";
+    if ((intKind(w) || wideKind(w)) && (k == 'g' || k == 'h'))
+      return n + ", and " + aKind(k) + " isn't one: convert it (" + n + "(x) truncates)";
     if ((intKind(w) || wideKind(w)) && k == 'f') return n + ", and this number isn't whole";
     if (lit && k == 'l' && (intKind(w) || wideKind(w)) &&
         !numeric::fits(*lit, w == 'w' ? numeric::U32 : w == 'j' ? numeric::I32 : w == 'Q' ? numeric::U64 : numeric::I64))
@@ -831,13 +834,12 @@ struct Compiler : Gen, Namespaces {
       static const char* const kinds[] = {"any", "num", "str", "bool", "list", "map"};
       for (int i = 0; i < 6; i++) if (symName(prev.sym) == kinds[i]) ty.code = TY_ANY + i;
       for (char et : {'d', 'f', 'u', 'i', 'b'}) if (symName(prev.sym) == bufName(et)) ty.code = TY_BUF | uint64_t(et) << 8;
-      for (int n = 2; n <= 4; n++)  // vec2f ..., and vec2h ... (a gpu fn's f16s; on the CPU the same)
-        if (symName(prev.sym) == "vec" + std::to_string(n) + "f" || symName(prev.sym) == "vec" + std::to_string(n) + "h") ty.code = TY_BUF | uint64_t('f') << 8 | uint64_t(n) << 16;
-      if (symName(prev.sym) == "f16") ty.code = TY_NUM;  // a gpu fn's half: on the CPU a num
-      if (symName(prev.sym) == "f32") {  // a number rounded to the nearest f32 where it is stored; its arithmetic rounds
+      if (int vector = vecSize(prev.sym))
+        ty.code = TY_BUF | uint64_t(vector > 10 ? 'h' : 'f') << 8 | uint64_t(vector % 10) << 16;
+      if (symName(prev.sym) == "f32" || symName(prev.sym) == "f16") {
         TypeDesc d;
-        d.k = 'g';
-        ty.code = typeIntern("g", d);
+        d.k = symName(prev.sym) == "f32" ? 'g' : 'h';
+        ty.code = typeIntern(std::string(1, d.k), d);
       }
       if (symName(prev.sym) == "u32") {  // a whole number 0 <= n < 2^32: a gpu fn's u32
         TypeDesc d;
@@ -1013,7 +1015,7 @@ struct Compiler : Gen, Namespaces {
   static bool numType(uint64_t t) {
     if (t == TY_NUM) return true;
     const TypeDesc* d = (t & 15) == TY_EXT && !(t & TY_OPT) ? typeDesc(t) : nullptr;
-    return d && (d->k == 'w' || d->k == 'j' || d->k == 'g');  // (a u64 or i64 is a Wide, not a number)
+    return d && (d->k == 'w' || d->k == 'j' || d->k == 'g' || d->k == 'h');
   }
   void checkType(const Ty& ty, const std::string& what, bool known = false) {  // x0 must have type ty (known: it is a number)
     if (ty.code && !(known && (ty.code & 15) == TY_NUM)) typeCheck(ty.code, typeSite(what, ty.text), ty.code == TY_NUM);
@@ -1240,7 +1242,7 @@ struct Compiler : Gen, Namespaces {
     binop(kop, lnum, rnum), proveOperands(kop, lnum, rnum, lh, rh), kindSides = vecSides = 0;
     ek = res;
     // a number: arithmetic on numbers; a u32's, i32's or f32's operator; & | ^ << >> with a number side (two u64s give one)
-    return (lnum && rnum && op <= O_MOD) || (kop >= O_BAND && !(kop & O_W64) && (kop >= O_U32 || lnum || rnum));
+    return (lnum && rnum && op <= O_MOD) || (kop >= O_BAND && !(kop & O_W64) && (op <= O_MOD || op >= O_BAND) && (kop >= O_U32 || lnum || rnum));
   }
   // ---- numeric kinds (docs/typing.md): what the compiler knows of a value's number type ----
   // 'g' an f32, 'w' a u32, 'j' an i32, 'Q' a u64, 'J' an i64 (by a declaration), 'n' a num (declared, or arithmetic on
@@ -1257,17 +1259,19 @@ struct Compiler : Gen, Namespaces {
     return typedKind(l) | typedKind(r) << 1 | (l == 'J' || (!wideKind(l) && r == 'J')) << 2 | wideKind(l) << 3 | wideKind(r) << 4;
   }
   static const char* kindName(char k) {
-    return k == 'w' ? "u32" : k == 'j' ? "i32" : k == 'g' ? "f32" : k == 'Q' ? "u64" : k == 'J' ? "i64" : "num";
+    return k == 'w' ? "u32" : k == 'j' ? "i32" : k == 'g' ? "f32" : k == 'h' ? "f16" : k == 'Q' ? "u64" : k == 'J' ? "i64" : "num";
   }
   static const char* aKind(char k) {
-    return k == 'j' ? "an i32" : k == 'w' ? "a u32" : k == 'g' ? "an f32" : k == 'Q' ? "a u64" : k == 'J' ? "an i64" : "a num";
+    return k == 'j' ? "an i32" : k == 'w' ? "a u32" : k == 'g' ? "an f32" : k == 'h' ? "an f16" : k == 'Q' ? "a u64" : k == 'J' ? "an i64" : "a num";
   }
   char kindOfType(uint64_t t) {
     if (!t) return 0;
     uint64_t r = typeResolve(t);
     if (r == TY_NUM) return 'n';
-    if ((r & 15) == TY_BUF && (r >> 16 & 255)) return char('0' + (r >> 16 & 255));  // a vector's: '2' '3' '4'
+    if ((r & 15) == TY_BUF && (r >> 16 & 255))
+      return vectorKind(int(r >> 16 & 255) + (char(r >> 8) == 'h' ? 10 : 0));
     if (f32Type(r)) return 'g';
+    if (f16Type(r)) return 'h';
     return wholeType(r);
   }
   char held(int h) {  // what an untyped local holds for sure ('Q', 'J': Local::holds)
@@ -1290,9 +1294,9 @@ struct Compiler : Gen, Namespaces {
     if (v.k == LV_LOCAL || v.k == LV_GLOBAL || v.k == LV_CAP)
       if (char k = kindOfType(varType(F, v).first)) return k;
     if (v.k == LV_LOCAL)  // an untyped local vecNf(...) made: a vector's, a hint (the optimizing tier checks it)
-      for (auto i = F->locals.rbegin(); i != F->locals.rend(); ++i) if (i->home == v.a) return i->vec >= 2 ? char('0' + i->vec) : 0;
+      for (auto i = F->locals.rbegin(); i != F->locals.rend(); ++i) if (i->home == v.a) return vectorKind(i->vec);
     if (v.k == LV_GLOBAL)
-      if (auto it = vecGlobals.find(v.b); it != vecGlobals.end() && it->second >= 2) return char('0' + it->second);
+      if (auto it = vecGlobals.find(v.b); it != vecGlobals.end()) return vectorKind(it->second);
     return 0;
   }
   // a vector's kind ('2' '3' '4': a declared vector's, or what the compiler takes one to be): its size, else 0
@@ -1302,6 +1306,8 @@ struct Compiler : Gen, Namespaces {
     return s[i];
   }
   static int vecKind(char k) { return k >= '2' && k <= '4' ? k - '0' : 0; }
+  static int vectorShape(char k) { return k >= 'A' && k <= 'C' ? k - 'A' + 12 : vecKind(k); }
+  static char vectorKind(int shape) { return shape >= 12 ? char('A' + shape - 12) : shape >= 2 ? char('0' + shape) : 0; }
   // v.x, v.zyx: the components a swizzle names, if each is below n (else 0)
   static int swizzleOf(int sym, int n) {
     const std::string& s = symName(sym);
@@ -1318,8 +1324,8 @@ struct Compiler : Gen, Namespaces {
   int typedOp(int op, char l, char r, char& res, const Tok& at) {
     bool cmp = op >= O_EQ && op <= O_GE, shift = op == O_SHL || op == O_SHR;
     if (gpuBody) return res = 0, op;  // (a gpu fn's body: wgsl.cpp's Tr has its rules; this compile only checks names)
-    if (vecKind(l) || vecKind(r)) {  // a vector's (or what the compiler takes for one): elementwise, as it runs; no [mix]
-      res = !cmp && op <= O_MOD && (!vecKind(l) || !vecKind(r) || l == r) ? (vecKind(l) ? l : r) : 0;
+    if (int lv = vectorShape(l), rv = vectorShape(r); lv || rv) {
+      res = !cmp && op <= O_MOD && (!lv || !rv || l == r) ? (lv ? l : r) : 0;
       return op;
     }
     auto plain = [](char k) { return k == 'n' || k == 'l' || k == 'f'; };
@@ -1329,7 +1335,7 @@ struct Compiler : Gen, Namespaces {
       char k = shift ? l : wideKind(l) ? l : r, o = shift ? r : wideKind(l) ? r : l;
       if (shift && !wideKind(l)) {  // (a u64 count: its left side's shift)
         if (intKind(l)) failAt(at.p, at.line, "@mix a %s's shift count is a u32: convert it (u32(k))", kindName(l));
-        if (l == 'n' || l == 'f' || l == 'g') failAt(at.p, at.line, "@mix << and >> take whole numbers, and %s isn't one: convert it", aKind(l));
+        if (l == 'n' || l == 'f' || l == 'g' || l == 'h') failAt(at.p, at.line, "@mix << and >> take whole numbers, and %s isn't one: convert it", aKind(l));
         res = 0;
         return op | O_W64;
       }
@@ -1344,6 +1350,12 @@ struct Compiler : Gen, Namespaces {
         failAt(at.p, at.line, "@mix %.17g isn't %s, which it meets here", lit, aKind(k));
       res = cmp ? 0 : k;
       return op | O_W64;
+    }
+    if ((l == 'h' || r == 'h') && l != 'g' && r != 'g') {
+      if (l == 'n' || r == 'n') failAt(at.p, at.line, "@mix an f16 and a num don't mix: convert one (f16(x) rounds it, num(k) makes a num of it)");
+      if (op >= O_BAND) failAt(at.p, at.line, "@mix & | ^ << >> take whole numbers, and an f16 isn't one: convert it (u32(x) truncates)");
+      res = cmp ? 0 : 'h';
+      return op | O_F16;
     }
     if (l == 'g' || r == 'g') {  // an f32's: each side rounded to an f32, and the result (a literal or untyped side adapts)
       char o = l == 'g' ? r : l;
@@ -1507,7 +1519,7 @@ struct Compiler : Gen, Namespaces {
     return n[3] - '0' + (n[4] == 'h' ? 10 : 0);
   }
   static int valueConstructor(int sym) {
-    if (int n = vecSize(sym)) return n % 10;
+    if (int n = vecSize(sym)) return n;
     const std::string& name = symName(sym);
     return name == "mat2x2f" || name == "mat3x3f" || name == "mat4x4f" ? 1 : 0;
   }
@@ -2499,13 +2511,14 @@ struct Compiler : Gen, Namespaces {
       if (int size = vecSize(t.sym)) {
         next(), vecCall(*g, size);
         LV v;
-        return v.kind = char('0' + size % 10), v;
+        return v.kind = vectorKind(size), v;
       }
-    if (static const int numSym = intern("num"), f32Sym = intern("f32"); g->kind == 'n' && (t.sym == numSym || t.sym == f32Sym) && at('(') && !cur.nl && oneArg()) {
-      next();  // num(x): a number as a num (a u32's or i32's value); f32(x): rounded to the nearest f32
-      expr(), expect(')'), callNative(t.sym == numSym ? "num" : "f32", true);
+    if (static const int numSym = intern("num"), f32Sym = intern("f32"), f16Sym = intern("f16");
+        g->kind == 'n' && (t.sym == numSym || t.sym == f32Sym || t.sym == f16Sym) && at('(') && !cur.nl && oneArg()) {
+      next();
+      expr(), expect(')'), callNative(symName(t.sym).c_str(), true);
       LV v = NUM;
-      return v.kind = t.sym == numSym ? 'n' : 'g', v;
+      return v.kind = t.sym == numSym ? 'n' : t.sym == f32Sym ? 'g' : 'h', v;
     }
     if (static const int u32Sym = intern("u32"), i32Sym = intern("i32"); g->kind == 'n' && (t.sym == u32Sym || t.sym == i32Sym) && at('(') && !cur.nl && oneArg()) {
       next();  // u32(x), i32(x): a whole value (a u32, an i32, a literal) wraps; any other number truncates and saturates
@@ -2750,7 +2763,7 @@ struct Compiler : Gen, Namespaces {
           if ((d & 15) == TY_BUF && !(d & TY_OPT) && !(d >> 16 & 255)) v.et = char(d >> 8);
           if (!(d & TY_OPT))
             if (const TypeDesc* t = typeDesc(d); t && t->k == 'L')
-              if (char k = kindOfType(t->elem); vecKind(k)) v.kind = k;
+              if (char k = kindOfType(t->elem); vectorShape(k)) v.kind = k;
           if (F->parVar >= 0 && (base.k == LV_CAP || base.k == LV_GLOBAL))  // from outside a parallel for's body
             v.b = base.k == LV_CAP ? base.a + 1 : -(base.a + 1), v.own = true, parBase = varName(base);
         }
@@ -2784,9 +2797,9 @@ struct Compiler : Gen, Namespaces {
       bool num = operand();
       char k = ek;
       vecSides = vecKind(k), neg(num), vecSides = 0;
-      if (vecKind(k)) { LV v; return v.kind = k, v; }  // -v: a vector's
+      if (vectorShape(k)) { LV v; return v.kind = k, v; }
       LV v = num ? NUM : LV{};
-      return v.kind = k == 'Q' || k == 'J' ? k : 0, v;  // (-k of a u64 wraps: rt_binop's 0 - k)
+      return v.kind = k == 'Q' || k == 'J' || k == 'h' ? k : 0, v;
     }
     if (accept('!')) return operand(), notOp(), LV{};
     if (accept('~')) {
@@ -2991,7 +3004,7 @@ struct Compiler : Gen, Namespaces {
       if (!lk && !tiering && !gpuBody) heldMix(op, lh, rKind, opTok);
       int kop = typedOp(op, lk, rKind, res, opTok);  // (a comparison: [mix] only; a u64's in rt_binop)
       singleComparison();
-      if (kop & O_W64) op = kop;
+      if (kop & (O_W64 | O_F16)) op = kop;
       else if (at('{') || at(T_AND) || at(T_OR)) {
         int rh = rHome;
         vecSides = vecKind(lk) | vecKind(rKind) << 4;
@@ -3088,7 +3101,7 @@ struct Compiler : Gen, Namespaces {
           char initKind = ek;
           int valueKindHint = 0;
           if (!ty.code && init) {
-            valueKindHint = vecKind(initKind);
+            valueKindHint = vectorShape(initKind);
             if (!valueKindHint && v.t == T_ID) valueKindHint = valueConstructor(v.sym);
           }
           unmeet();
@@ -4790,7 +4803,7 @@ struct Compiler : Gen, Namespaces {
     return a.t == T_ID && a.sym == gpu && b.t == T_ID && b.sym == K_var && !b.nl;
   }
   std::unordered_set<int> gpuVarSyms;  // qualified: they can't be assigned
-  std::unordered_map<int, int> vecGlobals;  // qualified: untyped vars initialized by a vector constructor (2..4) or matrix constructor (1)
+  std::unordered_map<int, int> vecGlobals;  // qualified: guesses from value constructors (matrix 1, f32 vector 2..4, f16 vector 12..14)
   bool gpuFreeze = false;               // the top-level var being compiled is a gpu var: freeze its value
   struct GpuDecl { std::string file; const char* src; size_t i; int q; };
   std::unordered_map<std::string, GpuFile> gpuFiles;  // by file: its gpu fns, gpu vars and types
@@ -5765,7 +5778,10 @@ struct Compiler : Gen, Namespaces {
     mainFile = installedNames.entryPath;
     methodFns.merge(newMethods), tiers.merge(newTiers);
     for (auto [s, h] : varText) ::varText[s] = h;
-    for (auto& [q, info] : gpuInfos) gpuInfoSet(q, std::move(info));
+    for (auto& [q, info] : gpuInfos) {
+      compileGpuCpu(info);
+      gpuInfoSet(q, std::move(info));
+    }
     Compiled out;
     out.files = files, out.tests = std::move(tests), out.effects = std::move(inferred);
     for (auto& f : files) out.sources.push_back({f, sources.at(f).code()});
