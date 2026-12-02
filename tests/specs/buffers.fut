@@ -171,6 +171,17 @@ test "fill repeats a value in a clamped half-open range" {
   expect words[2] == 0xffffffff
 }
 
+test "fillStrided steps through interleaved elements" {
+  var words = u32s([1, 2, 3, 4, 5, 6, 7, 8])
+  words.fillStrided(99, 1, 8, 3)
+  expect words.toList() == [1, 99, 3, 4, 99, 6, 7, 99]
+  words.fillStrided(5, -2, 100, 1e20)
+  expect words.toList() == [5, 99, 3, 4, 99, 6, 7, 99]
+  expect errorOf(fn() { words.fillStrided(0, 0, 8, 0) }).has("positive whole number")
+  expect errorOf(fn() { atomic { words.fillStrided(0, 0, 8, 2); throw "rolled back" } }).has("rolled back")
+  expect words.toList() == [5, 99, 3, 4, 99, 6, 7, 99]
+}
+
 test "fillPattern repeats the original bits even when the pattern overlaps" {
   var words = u32s([0x80000000, 0x7fa12345, 3, 4, 5, 6])
   var pattern = words.as(f32s, 0, 2)

@@ -180,6 +180,29 @@ V b_fill(V b, V v, V at, V end) {  // b.fill(x, start?, end?) -> b
   } else repeatBytes(bytes, element, count * element);
   return b;
 }
+V b_fillStrided(V b, V v, V at, V end, V stride) {
+  double distance = isNum(stride) ? num(stride) : 0;
+  if (distance < 1 || !std::isfinite(distance) || distance != std::trunc(distance))
+    ERR("@argument fillStrided(): stride must be a positive whole number");
+  if (distance == 1) return b_fill(b, v, at, end);
+  Buf* h = live(b);
+  size_t first = at == NIL ? 0 : clamp(at, h->n, "fillStrided()");
+  size_t last = end == NIL ? h->n : clamp(end, h->n, "fillStrided()");
+  touch(h);
+  if (first >= last) return b;
+  size_t count = last - first;
+  size_t step = (size_t)std::min(distance, double(count));
+  size_t element = bufElem(h->et);
+  uint8_t* bytes = h->p + first * element;
+  put(h->et, bytes, 0, v);
+  if (element == 4) {
+    const uint32_t word = readElement<uint32_t>(bytes, 0);
+    for (size_t i = step; i < count; i += step) writeElement(bytes, i, word);
+  } else {
+    for (size_t i = step; i < count; i += step) memcpy(bytes + i * element, bytes, element);
+  }
+  return b;
+}
 V b_fillPattern(V b, V pattern) {
   Buf* dst = live(b);
   if (!is(pattern, K::Buf)) ERR("@argument fillPattern() expects a buffer of the same type");
@@ -408,7 +431,8 @@ V bufLend(BufRef ref) {
 }
 void bufInit() {
   native<n_buf<'d'>>("f64s"), native<n_buf<'f'>>("f32s"), native<n_buf<'u'>>("u32s"), native<n_buf<'i'>>("i32s"), native<n_buf<'b'>>("u8s");
-  method<b_fill>(K::Buf, intern("fill"), 2), method<b_fillPattern>(K::Buf, intern("fillPattern")),
+  method<b_fill>(K::Buf, intern("fill"), 2), method<b_fillStrided>(K::Buf, intern("fillStrided")),
+      method<b_fillPattern>(K::Buf, intern("fillPattern")),
       method<b_allEqual>(K::Buf, intern("allEqual")),
       method<b_toList>(K::Buf, intern("toList")), method<b_slice>(K::Buf, intern("slice")),
       method<b_bytes>(K::Buf, intern("bytes")), method<b_text>(K::Buf, intern("text"));
