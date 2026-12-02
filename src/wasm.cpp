@@ -997,9 +997,12 @@ EXPORT(fut_patch_apply) u32 futPatchApply(const uint8_t* p, u32 len) {
   installs.clear();
   u32 chunk = slotIn(c.chunk);
   if (chunk) chunkSlots.insert(chunk);
+  // A tier patch installs code while a test may still be running. Its test list
+  // belongs to the source patch that scheduled it.
+  if (chunk) for (auto& t : c.tests) t.code = (void*)codeIn((uintptr_t)t.code);
+  else c.tests = std::move(last.tests);
   last = {};
   last.chunk = (void*)(uintptr_t)chunk, last.mainChanged = c.mainChanged, last.log = c.log, last.newVars = c.newVars;
-  for (auto& t : c.tests) t.code = (void*)codeIn((uintptr_t)t.code);  // (fut test, compiled by the server)
   last.tests = std::move(c.tests);
   return chunk;
 }

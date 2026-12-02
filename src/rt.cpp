@@ -207,7 +207,7 @@ void symbolsState(StateIO& io) {  // names in id order (a client interns the new
     io.str(s);
     if (io.loading && (i < (u32)nnames.load() ? symName((int)i) != s : intern(s) != (int)i)) stateFail("symbol " + std::to_string(i) + " is not " + s);
   }
-  if (io.loading && (u32)nnames.load() != n) stateFail("the client has symbols the server lacks");
+  if (io.loading && (u32)nnames.load() != n) stateFail("the client has symbols the server lacks, starting at '" + symName((int)n) + "'");
 }
 extern bool stepsOn;
 static void externsState(StateIO& io);

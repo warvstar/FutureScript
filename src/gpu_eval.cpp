@@ -2238,7 +2238,13 @@ V n_gpuQuad(V f, V lanes) {
 V opt(V m, const char* k) {
   V v;
   bool method = false;
-  return fieldOf(m, intern(k), &v, &method) && !method ? v : NIL;
+  int sym = symFind(k);
+  if (sym >= 0) return fieldOf(m, sym, &v, &method) && !method ? v : NIL;
+  // Runtime option lookups must leave the compiler's symbol numbering unchanged.
+  if (is(m, K::Map))
+    for (const auto& [key, value] : as<Map>(m)->e)
+      if (is(key, K::Str) && as<Str>(key)->sv() == k) return value;
+  return NIL;
 }
 uint16_t halfOf(float f) {  // an f32 as a float16, rounded to nearest even
   uint32_t x;
@@ -3229,6 +3235,11 @@ V rt_gpumath(V a, V b, V c, V op) {
 }
 
 void gpuEvalInit() {
+  // Images and samplers look up these fields per sample. The client and compiler
+  // reserve the same ids before either starts parsing or running source.
+  for (const char* field : {"width", "height", "format", "levels", "filter", "mag", "min",
+                            "mipmap", "address", "addressU", "addressV", "lodMin", "lodMax"})
+    intern(field);
   native<gpu::n_gpuCall>("gpu@call"), native<gpu::n_gpuCall0>("gpu@call0"), native<gpu::n_gpuCall1>("gpu@call1"),
       native<gpu::n_gpuCall2>("gpu@call2"), native<gpu::n_gpuCall3>("gpu@call3"), native<gpu::n_gpuCall4>("gpu@call4"),
       native<gpu::n_gpuCall5>("gpu@call5"), native<gpu::n_gpuPack>("gpuPack"), native<gpu::n_gpuUnpack>("gpuUnpack");
