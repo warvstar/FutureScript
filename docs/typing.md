@@ -557,10 +557,11 @@ Step 5, compiled GPU calls and dispatch
   The same buffer loop vectorizer handles eligible arithmetic. Native worker threads can each run a checked
   range of whole workgroups. Independent ranges support subgroup IDs, election and uniform broadcast.
   Cross-lane subgroup operations and barriers in these kernels use workgroup replay, which retains earlier
-  reads and applies each write once.
+  reads and applies each write once. Packed workgroup lists, values and atomics are zeroed for each workgroup.
+  Dynamic indices into workgroup lists keep their source-located bounds errors.
 - Pure calls compile f32 bitcasts and use the evaluator when a NaN payload needs to be preserved.
-- Draw shaders that write storage, threaded wasm draws and dispatch, barriers over shared memory,
-  shared atomics, other storage layouts and indexing patterns,
+- Draw shaders that write storage, threaded wasm draws and dispatch, contended storage atomics,
+  other storage layouts and indexing patterns,
   bitcasts in dispatch and functions beyond the compiler's size limit still use the existing evaluators.
   `FUT_GPU_TREE=1` forces the evaluator for comparison on native
   builds. The conformance suite runs both CPU call paths.

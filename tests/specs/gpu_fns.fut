@@ -1770,6 +1770,31 @@ test "compiled subgroup meetings replay reads and apply each write once" {
   expect c.values == b.values && c.output == b.output
 }
 
+type CpuTile = {values: workgroup<list<u32>, 4>, total: workgroup<atomic<u32>>}
+type CpuTileOutput = {values: storage<list<u32>>}
+gpu compute(4) fn cpuTile(id: ComputeIn, tile: CpuTile, out: CpuTileOutput) {
+  tile.values[id.local] = id.x + 1
+  tile.total.add(id.x + 1)
+  workgroupBarrier()
+  out.values[id.x] = tile.values[(id.local + 1) % 4] + tile.total.load()
+}
+gpu compute(4) fn cpuTileBounds(id: ComputeIn, tile: CpuTile, out: CpuTileOutput) {
+  out.values[id.x] = 7
+  tile.values[id.x] = 9
+}
+test "compiled workgroup memory resets shared lists and atomics for each workgroup" {
+  var a = {values: u32s(12)}
+  var b = {values: u32s(12)}
+  gpuDispatch(cpuTile, {workgroups: 3, groups: {CpuTileOutput: a}, threads: 2})
+  gpuDispatch(cpuTile, {workgroups: 3, groups: {CpuTileOutput: b}, threads: 1, lanes: 1})
+  expect a.values == b.values && a.values == u32s([12, 13, 14, 11, 32, 33, 34, 31, 52, 53, 54, 51])
+  a.values = u32s(12)
+  expect err(fn() {
+    gpuDispatch(cpuTileBounds, {workgroups: 3, groups: {CpuTileOutput: a}, threads: 1})
+  }).has("index 4 of a storage list of 4")
+  expect a.values == u32s([7, 7, 7, 7, 7, 0, 0, 0, 0, 0, 0, 0])
+}
+
 type CpuAtomics = {unsigned: storage<list<atomic<u32>>>, signed: storage<list<atomic<i32>>>, old: storage<list<u32>>}
 gpu compute(4) fn cpuAtomics(id: ComputeIn, io: CpuAtomics) {
   var before = io.unsigned[id.x].add(1)

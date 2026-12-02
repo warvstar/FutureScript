@@ -205,12 +205,23 @@ struct CpuLowering {
       if (b.binding.group == group - GROUP && b.binding.field == n.a) return &b;
     return nullptr;
   }
-  int storageIndex(Buffer& buffer, int subscript, bool writes) {
+  int storageIndex(Buffer& buffer, int place, bool writes) {
+    int subscript = unit.kid(unit.nodes[place], 1);
     int v = scalarExpression(subscript);
     if (!supported) return 0;
     if (invocation < 0) {
       if (writes) return unsupported();
       require(compare(O_LT, v, buffer.length, U64));
+      return v;
+    }
+    if (buffer.binding.workgroupElements) {
+      int bad = compare(O_LT, v, buffer.length, U64);
+      int good = ir.jumpFwd();
+      ir.label(std::array<int, 1>{bad});
+      uint64_t function = frames.back().fn - unit.fns.data();
+      meeting(CPU_SYNC_BOUNDS | function << 32 | (uint32_t)place, {v, buffer.length});
+      ir.add({.op = ir::RET, .a = ir.konst(NIL)});
+      ir.label(std::array<int, 1>{good});
       return v;
     }
     if (ir.R(v) == ir.R(invocation)) {
@@ -284,15 +295,16 @@ struct CpuLowering {
     return out;
   }
   Value atomic(const Node& n) {
-    const Node& place = unit.nodes[unit.kid(n, 0)];
-    if (invocation < 0 || place.op != INDEX || !isAtomic(place.ty)) return unsupportedValue();
-    Buffer* resource = storage(unit.nodes[unit.kid(place, 0)]);
+    int target = unit.kid(n, 0);
+    const Node& place = unit.nodes[target];
+    if (invocation < 0 || !isAtomic(place.ty)) return unsupportedValue();
+    Buffer* resource = place.op == INDEX ? storage(unit.nodes[unit.kid(place, 0)]) : storage(place);
     if (!resource) return unsupportedValue();
     int a = n.nk > 1 ? scalarExpression(unit.kid(n, 1)) : -1;
     int b = n.nk > 2 ? scalarExpression(unit.kid(n, 2)) : -1;
-    storageIndex(*resource, unit.kid(place, 1), true);
-    if (!supported) return {0};
-    int at = storageStart(*resource, invocation), type = atomicOf(place.ty);
+    int element = place.op == INDEX ? storageIndex(*resource, target, true) : integer(0);
+    if (!supported || (place.op != INDEX && !resource->binding.workgroupElements)) return unsupportedValue();
+    int at = storageStart(*resource, element), type = atomicOf(place.ty);
     if (n.b == A_STORE) {
       storeStorage(*resource, type, at, a);
       return {};
@@ -316,7 +328,7 @@ struct CpuLowering {
         break;
       default: return unsupportedValue();
     }
-    // This binding is disjoint from the others and every invocation owns one element.
+    // Workgroup storage is private to this worker. Other bindings give each invocation its own element.
     storeStorage(*resource, type, at, next);
     if (n.ty == VOID) return {};
     return exchanged < 0 ? Value{old} : Value{old, exchanged};
@@ -328,6 +340,20 @@ struct CpuLowering {
       values.push_back(typedArgument(part, F32));
     }
     return values;
+  }
+  Value readPacked(const Buffer& resource, int index) {
+    int start = storageStart(resource, index);
+    Value out;
+    for (const auto& leaf : resource.binding.layout.leaves)
+      out.push_back(loadStorage(resource, leaf.type, storageWord(start, leaf.word)));
+    return out;
+  }
+  void writePacked(const Buffer& resource, int index, const Value& value) {
+    int start = storageStart(resource, index);
+    const auto& leaves = resource.binding.layout.leaves;
+    if (leaves.size() != value.size()) { unsupported(); return; }
+    for (size_t i = 0; i < leaves.size(); ++i)
+      storeStorage(resource, leaves[i].type, storageWord(start, leaves[i].word), value[i]);
   }
   Value derivative(int node, const Value& input, int count) {
     if (invocation >= 0) return unsupportedValue();
@@ -537,8 +563,10 @@ struct CpuLowering {
         return out;
       }
       case FIELD: {
-        if (const Buffer* resource = storage(unit.nodes[index]); resource && resource->binding.uniform)
-          return resource->uniformValue;
+        if (const Buffer* resource = storage(n)) {
+          if (resource->binding.uniform) return resource->uniformValue;
+          if (resource->binding.workgroupElements && !isArray(n.ty)) return readPacked(*resource, integer(0));
+        }
         if (!isStruct(type(0))) return unsupportedValue();
         Value v = child(0);
         return part(v, field(type(0), n.a), count);
@@ -547,13 +575,9 @@ struct CpuLowering {
         int t = type(0);
         if (t == TABLE) return tableIndex(index);
         if (Buffer* resource = storage(unit.nodes[unit.kid(n, 0)])) {
-          int at = storageIndex(*resource, unit.kid(n, 1), false);
+          int at = storageIndex(*resource, index, false);
           if (!supported) return {0};
-          int start = storageStart(*resource, at);
-          Value out;
-          for (const auto& leaf : resource->binding.layout.leaves)
-            out.push_back(loadStorage(*resource, leaf.type, storageWord(start, leaf.word)));
-          return out;
+          return readPacked(*resource, at);
         }
         if (!count || (!isVec(t) && !isMat(t) && !isArray(t))) return unsupportedValue();
         Value v = child(0);
@@ -649,15 +673,16 @@ struct CpuLowering {
     }
     int base = unit.kid(n, 0);
     int type = unit.nodes[base].ty;
+    if (n.op == FIELD)
+      if (const Buffer* resource = storage(n); resource && resource->binding.workgroupElements && !isArray(n.ty)) {
+        writePacked(*resource, integer(0), value);
+        return;
+      }
     if (n.op == INDEX)
       if (Buffer* resource = storage(unit.nodes[base])) {
-        int at = storageIndex(*resource, unit.kid(n, 1), true);
+        int at = storageIndex(*resource, target, true);
         if (!supported) return;
-        int start = storageStart(*resource, at);
-        const auto& leaves = resource->binding.layout.leaves;
-        if (leaves.size() != value.size()) { unsupported(); return; }
-        for (size_t i = 0; i < leaves.size(); ++i)
-          storeStorage(*resource, leaves[i].type, storageWord(start, leaves[i].word), value[i]);
+        writePacked(*resource, at, value);
         return;
       }
     if ((n.op == FIELD && !isStruct(type)) ||

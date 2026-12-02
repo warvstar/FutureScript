@@ -373,10 +373,13 @@ struct Run {
   }
   const Node& at(int x) { return u.nodes[x]; }
   int kid(const Node& n, int i) { return u.kid(n, i); }
-  [[noreturn]] void fail(const Node& n, const char* fmt, long a = 0, long b = 0) {
+  [[noreturn]] static void indexFail(const Fn& fn, const Node& n, const char* fmt, long a, long b) {
     char m[256];
     snprintf(m, sizeof m, fmt, a, b);
-    ERR("@index %s (%s:%d, in gpu fn %s)", m, fr->fn->file.c_str(), n.line, fr->fn->name.c_str());
+    ERR("@index %s (%s:%d, in gpu fn %s)", m, fn.file.c_str(), n.line, fn.name.c_str());
+  }
+  [[noreturn]] void fail(const Node& n, const char* fmt, long a = 0, long b = 0) {
+    indexFail(*fr->fn, n, fmt, a, b);
   }
 
   // ---- expressions: x's value into out ----
@@ -3069,29 +3072,48 @@ struct CpuDispatchMeetings {
   std::vector<Run::Meet> lanes;
   Run::Met met;
   std::vector<int> nodes;
-  int mismatch = -1;
+  struct Failure {
+    int node = -1, function = -1;
+    uint32_t index = 0, length = 0;
+    void raise(const Unit& u) const {
+      if (node < 0) return;
+      if (function < 0) divergentMeeting(u, node);
+      else Run::indexFail(u.fns[function], u.nodes[node], "index %ld of a storage list of %ld", index, length);
+    }
+  } failure;
 };
-static int compiledWorkgroups(const Unit& u, void* code, V resources, uint64_t first, uint64_t end, uint32_t size, uint32_t subgroup) {
+struct CpuDispatchResources {
+  std::array<V, 2 * MAX_CPU_LEAVES> bindings{};
+  std::vector<size_t> shared;
+  size_t words = 0;
+};
+static CpuDispatchMeetings::Failure compiledWorkgroups(const Unit& u, void* code, const CpuDispatchResources& resources,
+                                                      uint64_t first, uint64_t end, uint32_t size, uint32_t subgroup) {
+  if (first >= end) return {};
   CpuDispatchMeetings ctx{u, std::vector<Run::Meet>(size)};
   Run r{u};
+  std::vector<W> scratch(resources.words);
+  auto bindings = resources.bindings;
+  for (size_t i : resources.shared) bindings[2 * i] = (V)(uintptr_t)(scratch.data() + bindings[2 * i]);
   for (; first < end; first += size) {
+    std::fill(scratch.begin(), scratch.end(), 0);
     ctx.met.clear();
     ctx.nodes.clear();
     for (Run::Meet& m : ctx.lanes) m.reads.clear();
-    V frame[8] = {resources, first + size, first, subgroup, (V)(uintptr_t)&ctx};
+    V frame[8] = {(V)(uintptr_t)bindings.data(), first + size, first, subgroup, (V)(uintptr_t)&ctx};
     for (;;) {
       for (Run::Meet& m : ctx.lanes) m.read = 0, m.passed = 0, m.node = -1, m.args.clear();
       vmEnter(code, frame);
-      if (ctx.mismatch >= 0) return ctx.mismatch;
+      if (ctx.failure.node >= 0) return ctx.failure;
       for (const Run::Meet& m : ctx.lanes)
-        if ((size_t)m.passed < ctx.nodes.size()) return ctx.nodes[m.passed];
-      int node = finishMeeting(r, ctx.lanes.data(), ctx.met, size, subgroup, ctx.mismatch);
+        if ((size_t)m.passed < ctx.nodes.size()) return {ctx.nodes[m.passed]};
+      int node = finishMeeting(r, ctx.lanes.data(), ctx.met, size, subgroup, ctx.failure.node);
       if (node < 0) break;
       ctx.nodes.push_back(node);
     }
-    if (ctx.mismatch >= 0) return ctx.mismatch;
+    if (ctx.failure.node >= 0) return ctx.failure;
   }
-  return -1;
+  return {};
 }
 static bool compiledDispatch(const Unit& u, void* code, uint64_t workgroups, uint32_t size, uint32_t threads, uint32_t subgroup,
                              const std::vector<V>& groups, const std::vector<std::pair<int, int>>& given) {
@@ -3099,13 +3121,21 @@ static bool compiledDispatch(const Unit& u, void* code, uint64_t workgroups, uin
   if (vm->txn || count > UINT32_MAX) return false;
   std::vector<CpuDispatchBinding> bindings;
   if (!cpuDispatchBindings(u, bindings)) return false;
-  V values[2 * MAX_CPU_LEAVES]{};  // a uniform's leaves or a storage buffer's base and element count
+  CpuDispatchResources resources;
+  auto& values = resources.bindings;  // a uniform's leaves or a storage buffer's base and element count
   V uniformLeaves[MAX_CPU_LEAVES], *nextUniform = uniformLeaves;
   Run layout{u};
   struct Extent { uint64_t start, end; bool writes; };
   std::vector<Extent> extents;
   for (size_t i = 0; i < bindings.size(); ++i) {
     const auto& b = bindings[i];
+    if (b.workgroupElements) {
+      values[2 * i] = resources.words;
+      values[2 * i + 1] = b.workgroupElements;
+      resources.words += (size_t)b.workgroupElements * b.layout.stride;
+      resources.shared.push_back(i);
+      continue;
+    }
     auto group = std::find_if(given.begin(), given.end(), [&](const auto& g) { return g.second == b.group; });
     if (group == given.end()) return false;
     const Binding& binding = u.groups[b.group].bindings[b.field];
@@ -3131,13 +3161,13 @@ static bool compiledDispatch(const Unit& u, void* code, uint64_t workgroups, uin
     if (b.uniform && !(nextUniform = cpuUniform(u, value, b.element, nextUniform))) return false;
   }
   bool coordinates = cpuCoordinated(u);
-  V resources = (V)(uintptr_t)values;
-  V frame[8] = {resources, count, count, subgroup};
+  V table = (V)(uintptr_t)values.data();
+  V frame[8] = {table, count, count, subgroup};
   // Check all ranges before any worker or workgroup can write.
   if ((coordinates || threads > 1) && vmEnter(code, frame) == ABSENT) return false;
 #if GPU_THREADS && !__wasm__
   if (threads > 1) {
-    std::vector<int> mismatches(threads, -1);
+    std::vector<CpuDispatchMeetings::Failure> failed(threads);
     VM* caller = vm;
     auto part = [&](uint32_t t) {
       if (t) {
@@ -3152,15 +3182,15 @@ static bool compiledDispatch(const Unit& u, void* code, uint64_t workgroups, uin
         } else vm = worker.get();
       }
       uint64_t first = size * (workgroups * t / threads), end = size * (workgroups * (t + 1) / threads);
-      if (coordinates) mismatches[t] = compiledWorkgroups(u, code, resources, first, end, size, subgroup);
+      if (coordinates) failed[t] = compiledWorkgroups(u, code, resources, first, end, size, subgroup);
       else {
-        V range[8] = {resources, end, first, subgroup};
+        V range[8] = {table, end, first, subgroup};
         vmEnter(code, range);
       }
       if (t) vm = nullptr;
     };
     if (crewRun(threads, part)) {
-      for (int at : mismatches) if (at >= 0) divergentMeeting(u, at);
+      for (const auto& failure : failed) failure.raise(u);
       if (verbose) fprintf(stderr, "[fut] gpu CPU: ran %u compiled dispatch ranges\n", threads);
       return true;
     }
@@ -3169,8 +3199,7 @@ static bool compiledDispatch(const Unit& u, void* code, uint64_t workgroups, uin
   if (threads > 1) return false;
 #endif
   if (coordinates) {
-    int at = compiledWorkgroups(u, code, resources, 0, count, size, subgroup);
-    if (at >= 0) divergentMeeting(u, at);
+    compiledWorkgroups(u, code, resources, 0, count, size, subgroup).raise(u);
     if (verbose) fprintf(stderr, "[fut] gpu CPU: ran compiled workgroups with meetings\n");
     return true;
   }
@@ -3619,11 +3648,11 @@ V rt_gpuSync(V* args, uint64_t mode) {
   int lane = (int)args[1];
   gpu::Run::Meet& m = ctx.lanes[lane];
   bool replaying = m.passed < (int)ctx.met.size();
-  if (mode == gpu::CPU_SYNC_WRITE) return !replaying && ctx.mismatch < 0;
+  if (mode == gpu::CPU_SYNC_WRITE) return !replaying && ctx.failure.node < 0;
   if (mode == gpu::CPU_SYNC_READ) {
     if (replaying) {
       if (m.read + 2 > m.reads.size()) {
-        ctx.mismatch = ctx.nodes[m.passed];
+        ctx.failure.node = ctx.nodes[m.passed];
         return args[2];
       }
       V value = gpu::U64of(m.reads.data() + m.read);
@@ -3634,12 +3663,16 @@ V rt_gpuSync(V* args, uint64_t mode) {
     m.reads.push_back((gpu::W)(args[2] >> 32));
     return args[2];
   }
-  if (ctx.mismatch >= 0) return ABSENT;
+  if (ctx.failure.node >= 0) return ABSENT;
+  if (mode & gpu::CPU_SYNC_BOUNDS) {
+    ctx.failure = {(int)(uint32_t)mode, (int)((mode ^ gpu::CPU_SYNC_BOUNDS) >> 32), (uint32_t)args[2], (uint32_t)args[3]};
+    return NIL;
+  }
   const gpu::Node& n = ctx.unit.nodes[(int)mode];
   if (replaying) {
     size_t at = (size_t)m.passed++;
     if (ctx.nodes[at] != (int)mode) {
-      ctx.mismatch = ctx.nodes[at];
+      ctx.failure.node = ctx.nodes[at];
       return ABSENT;
     }
     if (n.ty != gpu::VOID) {

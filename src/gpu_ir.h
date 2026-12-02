@@ -221,6 +221,7 @@ struct CpuDispatchBinding {
   int group, field, element;
   bool uniform;
   CpuPackedLayout layout;
+  uint32_t workgroupElements = 0;
 };
 inline bool cpuDispatchBindings(const Unit& u, std::vector<CpuDispatchBinding>& out) {
   const Fn& fn = u.fns.back();
@@ -228,19 +229,21 @@ inline bool cpuDispatchBindings(const Unit& u, std::vector<CpuDispatchBinding>& 
   int uniformLeaves = 0;
   for (int t : fn.types) {
     if (isStruct(t) && (u.structs[t - STRUCT].name == "ComputeIn" || u.structs[t - STRUCT].name == "SubgroupIn")) continue;
-    if (!isGroup(t) || u.groups[t - GROUP].workgroup()) return false;
+    if (!isGroup(t)) return false;
     const auto& bindings = u.groups[t - GROUP].bindings;
     for (int i = 0; i < (int)bindings.size(); ++i) {
       const Binding& b = bindings[i];
       if (!b.used) continue;
       bool uniform = b.space == UNIFORM;
-      if ((!uniform && (b.space != STORAGE || !isArray(b.ty))) || out.size() == MAX_CPU_LEAVES) return false;
-      int elem = uniform ? b.ty : u.arrays[b.ty - ARRAY].elem;
+      bool array = isArray(b.ty), shared = b.space == WORKGROUP;
+      if ((!uniform && !shared && (b.space != STORAGE || !array)) || out.size() == MAX_CPU_LEAVES) return false;
+      int elem = array && !uniform ? u.arrays[b.ty - ARRAY].elem : b.ty;
       CpuPackedLayout layout;
       if (uniform) {
         if (!cpuLeaves(u, elem, [&](int) { return ++uniformLeaves <= MAX_CPU_LEAVES; })) return false;
       } else if (!cpuPackedLayout(u, elem, layout)) return false;
-      out.push_back({t - GROUP, i, elem, uniform, std::move(layout)});
+      uint32_t sharedElements = shared ? array ? u.arrays[b.ty - ARRAY].n : 1 : 0;
+      out.push_back({t - GROUP, i, elem, uniform, std::move(layout), sharedElements});
     }
   }
   return !out.empty();
@@ -255,11 +258,13 @@ inline bool cpuIndependentSubgroup(const Unit& u, const Node& n) {
   return arg < (int)u.uniform.size() && u.uniform[arg];
 }
 inline bool cpuCoordinated(const Unit& u) {
+  for (int t : u.fns.back().types)
+    if (isGroup(t) && u.groups[t - GROUP].workgroup()) return true;
   for (const Node& n : u.nodes)
     if (n.op == BUILTIN && n.a == B_SUBGROUP && !cpuIndependentSubgroup(u, n)) return true;
   return false;
 }
-inline constexpr uint64_t CPU_SYNC_READ = UINT64_MAX, CPU_SYNC_WRITE = UINT64_MAX - 1;
+inline constexpr uint64_t CPU_SYNC_READ = UINT64_MAX, CPU_SYNC_WRITE = UINT64_MAX - 1, CPU_SYNC_BOUNDS = 1ull << 63;
 const char* tyName(const Unit& u, int t);
 int byteSize(const Unit& u, int t);  // its size in a buffer, as WGSL lays it out (gpu_eval.cpp)
 uint64_t cpuScalarConstant(const Unit& u, int node);  // the evaluator's literal and abstract-float rules
