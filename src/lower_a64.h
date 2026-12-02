@@ -50,6 +50,7 @@ struct Lower : Alloc {
   explicit Lower(ir::Func& fn) : Alloc(fn, machine()) {
     const char* simd = getenv("FUT_SIMD");
     vectorLanes = simd && *simd == '0' ? 0 : 2;
+    vectorSums = vectorLanes != 0;
     straightVectors = true;
   }
 

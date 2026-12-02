@@ -47,6 +47,28 @@ test "stores are checked" {
 
 fn id(v) { return v }
 fn total(xs: f32s): num { var t = 0 for x in xs { t += x } return t }
+fn sumUnsigned(xs: u32s, n: num): u32 {
+  var sum: u32 = 0
+  for i in 0..n { sum += xs[i] }
+  return sum
+}
+fn sumSigned(xs: i32s, n: num): i32 {
+  var sum: i32 = 0
+  for i in 0..n { sum += xs[i] }
+  return sum
+}
+
+test "typed buffer sums wrap and check the whole range" {
+  var us = u32s(517)
+  var is = i32s(517)
+  for i in 0..517 { us[i] = 4294967295; is[i] = -2147483647 }
+  for r in 0..25 {
+    expect sumUnsigned(us, 517) == 4294966779
+    expect sumSigned(is, 517) == -2147483131
+  }
+  expect sumUnsigned(us, 0) == 0 && sumSigned(is, 2) == 2
+  expect err(fn() { sumUnsigned(us, 518) }).has("index 517 out of range")
+}
 
 test "a buffer type in annotations" {
   expect total(f32s([1, 2])) == 3

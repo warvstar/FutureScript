@@ -26,6 +26,7 @@ struct LowerWasm : Passes {
   explicit LowerWasm(ir::Func& fn) : Passes(fn) {
     numSlots = true, carryEnds = true, quietPolls = ONE_THREAD, f32Regs = true;
     vectorLanes = interpMode ? 0 : 2;
+    vectorSums = !interpMode;
     straightVectors = true;
   }
   enum : uint8_t { RETURN_ = 0x0f, DROP = 0x1a, BR_TABLE = 0x0e, F64_SQRT = 0x9f, THROW = 0x08, I32_MUL = 0x6c };
@@ -1153,7 +1154,7 @@ struct LowerWasm : Passes {
     get(limit), i64c(lanes), op(I64_SUB), set(limit);
     open(LOOP);
     get(current), get(limit), op(I64_GT_S), brA(BR_IF, done);
-    vmb(), mem(I32_LOAD, 2, 0), brA(BR_IF, done);
+    vmb(), mem(I32_LOAD, 2, vo(&vm->poll)), brA(BR_IF, done);
     for (size_t j = 0; j < loop.nodes.size(); ++j) {
       const VN& node = loop.nodes[j];
       bool narrow = !loop.single && node.sub == 'f';

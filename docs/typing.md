@@ -553,6 +553,9 @@ Step 6, SIMD buffer loops
   different bases or strides. The scalar tail also handles leftover elements and pending safepoints.
 - A typed floating-point buffer store indexed by an expression other than the range counter reports
   `[slow-scalar]`. In a `fast fn` this is a compile error.
+- A range loop that adds elements of a `u32s` or `i32s` buffer to a matching wrapping accumulator
+  can sum the checked range in SIMD. It resumes scalar iterations when a safepoint is pending.
+  Floating-point reductions still add in source order.
 
 ## Migration
 

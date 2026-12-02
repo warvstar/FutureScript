@@ -477,7 +477,7 @@ const std::string& symName(int);
 // ---- the VM block pinned in x28; JIT code reaches helpers and globals with one ldr ----
 enum Helper { H_POLL, H_STACK, H_BINOP, H_GETF, H_SETF, H_GETI, H_SETI, H_PREP, H_LIST, H_ITER, H_NUMCHK, H_UNDEF,
               H_MAP, H_CLOSURE, H_STALE, H_ECHO, H_FFI, H_YIELD, H_HOT, H_THROW, H_CAPSET, H_TXUNWIND, H_TYPECHK, H_EFFECT, H_INVENTER, H_PRINTARGS, H_FORMAT, H_FUEL, H_BUDGET, H_OSR, H_FILL, H_STRESS, H_DEOPT,
-              H_WIDE, H_WDIV, H_VEC2, H_VEC3, H_VEC4, H_GPUMATH, NH };
+              H_WIDE, H_WDIV, H_VEC2, H_VEC3, H_VEC4, H_GPUMATH, H_SUM32, NH };
 V rt_gpumath(V a, V b, V c, V op);
 struct FormatSpec {
   static constexpr uint16_t noPrecision = UINT16_MAX, maxPrecision = 1000;

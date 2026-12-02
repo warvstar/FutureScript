@@ -146,6 +146,8 @@ int main(int argc, char** argv) {  // argv[1]: a directory for its files
       {"vmovups ymmword ptr [r11 + 4*rax + 0x20], ymm18", [](Enc& a) { a.evex = true, a.vmovups(256, mem(R11, RAX, 2, 32), 18); }},
       {"vcmpunordpd ymm1, ymm5, ymm5; vblendvpd ymm5, ymm5, ymm7, ymm1", [](Enc& a) { a.vcanon(256, 5, 7, 1); }},
       {"vcmpunordpd k1, zmm21, zmm21; vblendmpd zmm21 {k1}, zmm21, zmm7", [](Enc& a) { a.vcanon(512, 21, 7, 1); }},
+      {"vcmpunordps ymm1, ymm5, ymm5; vblendvps ymm5, ymm5, ymm7, ymm1", [](Enc& a) { a.vcanonps(256, 5, 7, 1); }},
+      {"vcmpunordps k1, zmm21, zmm21; vblendmps zmm21 {k1}, zmm21, zmm7", [](Enc& a) { a.vcanonps(512, 21, 7, 1); }},
       {"vcmpltpd k3, zmm4, zmm21", [](Enc& a) { a.kcmppd(3, O_LT, 4, 21); }},
       {"kandw k1, k2, k3", [](Enc& a) { a.klogic(0, 1, 2, 3); }},
       {"kandnw k4, k5, k6", [](Enc& a) { a.evex = true, a.klogic(1, 4, 5, 6); }},

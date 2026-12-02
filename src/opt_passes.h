@@ -23,7 +23,8 @@ struct Passes {
   explicit Passes(ir::Func& fn) : f(fn) {}
   bool carryEnds = false;  // the lowering carries a list's end through a loop that pushes onto it (pushEnds())
   bool numSlots = false;
-  int vectorLanes = 0;  // the lowering runs VLOOP this many numbers at a time (0: no vectorize())
+  int vectorLanes = 0;  // the lowering runs VLOOP this many doubles at a time
+  bool vectorSums = false;
   bool straightVectors = false;
   bool quietPolls = false;  // nothing but the code itself sets the poll bits (wasm's one thread: pollsOut())  // the lowering reads a slot that is checked to be a number into a d-register (types())
 
@@ -302,7 +303,7 @@ struct Passes {
   bool invariant(Loop& L, int v, const std::vector<char>& moved) {  // defined before L (or moved out of it)
     if (v < 0) return true;
     v = R(v);
-    if (v == 0 || f.ins[v].op == ir::CONST || moved[v]) return true;
+    if (v == 0 || f.ins[v].op == ir::CONST || (v < (int)moved.size() && moved[v])) return true;
     int b = f.ins[v].block;
     return b >= 0 && b < (int)rpoAt.size() && !L.in[b] && dominates(b, L.P);
   }
@@ -538,6 +539,11 @@ struct Passes {
       if (i.op == ir::FOFI) {
         const Ins& r = f.ins[R(i.a)];
         return r.op == ir::IBIN && r.sub == O_I32 ? 5 : r.op == ir::IBIN && r.sub == O_U32 ? 6 : 0;
+      }
+      if (i.op == ir::ELEM) {
+        if (i.sub == 'i') return 5;
+        if (i.sub == 'u') return 6;
+        if (i.sub == 'b') return 7;
       }
       return 0;
     };
@@ -933,6 +939,105 @@ struct Passes {
     if (any) reach();
     return any;
   }
+  bool vectorizeSum(Loop& loop, const std::vector<char>& none) {
+    const auto& head = f.blocks[loop.H];
+    const Ins& check = f.ins[head.code.back()];
+    if (check.op != ir::BRANCH || check.sub != ir::C_ICMP || check.flags || check.k != O_LT) return false;
+    if (head.preds.size() != 2 || head.succ[0] < 0 || head.succ[1] < 0 || loop.in[head.succ[1]]) return false;
+    int counter = R(check.a), limit = R(check.b), sum = -1;
+    int entry = head.preds[0] != loop.P, back = 1 - entry;
+    const Ins& p = f.ins[counter];
+    if (p.op != ir::PHI || p.block != loop.H || p.args.size() != 2 || !invariant(loop, limit, none)) return false;
+    int step = R(p.args[back]);
+    const Ins& increment = f.ins[step];
+    if (increment.op != ir::IADD || increment.flags || R(increment.a) != counter ||
+        !isConst(R(increment.b)) || f.ins[R(increment.b)].k != 1) return false;
+    for (int v : head.code) {
+      if (f.fwd[v] >= 0 || v == counter || v == head.code.back() || f.ins[v].op == ir::FOFI) continue;
+      if (f.ins[v].op != ir::PHI || sum >= 0) return false;
+      sum = v;
+    }
+    if (sum < 0 || f.ins[sum].args.size() != 2) return false;
+    int result = R(f.ins[sum].args[back]);
+    const Ins& narrow = f.ins[result];
+    if (narrow.op != ir::IBIN || (narrow.sub != O_U32 && narrow.sub != O_I32)) return false;
+    int add = R(narrow.a);
+    const Ins& plus = f.ins[add];
+    if (plus.op != ir::IBIN || plus.sub != O_ADD) return false;
+    int raw = R(plus.a) == sum ? R(plus.b) : R(plus.b) == sum ? R(plus.a) : -1;
+    if (raw < 0 || f.ins[raw].op != ir::INTOF) return false;
+    int load = R(f.ins[raw].a);
+    const Ins& elem = f.ins[load];
+    if (elem.op != ir::ELEM || !(elem.flags & 1) || R(elem.b) != counter ||
+        elem.sub != (narrow.sub == O_U32 ? 'u' : 'i') || !invariant(loop, elem.a, none)) return false;
+    if (!everyIteration(loop, elem.block) || !everyIteration(loop, narrow.block)) return false;
+
+    // Only the counter and sum can be carried across skipped iterations. In range
+    // guards on the element are redundant because its buffer has the same type.
+    int64_t low = elem.sub == 'u' ? 0 : INT32_MIN;
+    int64_t high = elem.sub == 'u' ? (int64_t)UINT32_MAX : INT32_MAX;
+    int shifted = -1;
+    for (int b = head.succ[0], visited = 0; b != loop.H; b = f.blocks[b].succ[0]) {
+      if (b < 0 || !loop.in[b] || ++visited > (int)loop.in.size()) return false;
+      for (int v : f.blocks[b].code) {
+        if (f.fwd[v] >= 0 || v == step || v == load || v == raw || v == add || v == result) continue;
+        const Ins& i = f.ins[v];
+        if (i.op == ir::CONST || i.op == ir::JMP || i.op == ir::REENTER) continue;
+        if (i.op == ir::FOFI && (R(i.a) == step || R(i.a) == result)) continue;
+        if (elem.sub == 'i' && i.op == ir::IBIN && i.sub == O_ADD && R(i.a) == raw &&
+            isConst(R(i.b)) && f.ins[R(i.b)].k == 2147483648ll) {
+          shifted = v;
+          continue;
+        }
+        if (i.op != ir::BRANCH || (f.blocks[b].succ[1] >= 0 && loop.in[f.blocks[b].succ[1]])) return false;
+        if (i.sub == ir::C_POLL) continue;
+        if (i.sub == ir::C_WHOLE && R(i.a) == load) continue;
+        if (shifted >= 0 && i.sub == ir::C_INBOUNDS && (i.flags & 1) && R(i.a) == shifted &&
+            isConst(R(i.b)) && f.ins[R(i.b)].k >= 4294967296ll) continue;
+        if (R(i.a) == raw && i.b >= 0 && isConst(R(i.b))) {
+          int64_t bound = f.ins[R(i.b)].k;
+          if (i.sub == ir::C_INBOUNDS && (i.flags & 1) && low >= 0 && high < bound) continue;
+          if (i.sub == ir::C_ICMP && !(i.flags & 2) && ((i.k == O_GE && low >= bound) || (i.k == O_LT && high < bound))) continue;
+        }
+        return false;
+      }
+    }
+    for (int b : rpo) {
+      if (loop.in[b] || dominates(head.succ[0], b)) continue;
+      for (int v : f.blocks[b].code) {
+        if (f.fwd[v] >= 0) continue;
+        auto escapes = [&](int a) {
+          if (a < 0) return false;
+          a = R(a);
+          return a == load || a == raw || a == add || a == result || a == step || a == shifted ||
+                 (f.ins[a].op == ir::FOFI && R(f.ins[a].a) == result);
+        };
+        const Ins& i = f.ins[v];
+        if (escapes(i.a) || escapes(i.b)) return false;
+        for (size_t k = 0; k < i.args.size(); ++k) {
+          if (i.op == ir::PHI && k < f.blocks[b].preds.size() && dominates(head.succ[0], f.blocks[b].preds[k])) continue;
+          if (escapes(i.args[k])) return false;
+        }
+      }
+    }
+
+    int start = R(p.args[entry]), initial = R(f.ins[sum].args[entry]);
+    int address = R(elem.a), type = narrow.sub, line = check.line;
+    auto emit = [&](Ins i) {
+      i.line = line;
+      int v = f.make(std::move(i), loop.P);
+      auto& code = f.blocks[loop.P].code;
+      std::swap(code[code.size() - 2], code.back());
+      return v;
+    };
+    int packed = emit({.op = ir::HELPER, .sub = H_SUM32, .args = {address, start, limit, initial}});
+    int shift = emit({.op = ir::CONST, .flags = 2, .k = 32});
+    int done = emit({.op = ir::IBIN, .sub = O_SHR, .flags = 2, .a = packed, .b = shift});
+    f.ins[counter].args[entry] = emit({.op = ir::IADD, .a = start, .b = done});
+    f.ins[sum].args[entry] = emit({.op = ir::IBIN, .sub = (uint8_t)type, .a = packed, .b = packed});
+    if (::verbose) fprintf(stderr, "[fut] opt: the sum at line %d vectorized (%s)\n", line & 0xffffff, type == O_U32 ? "u32" : "i32");
+    return true;
+  }
   // A loop whose one push (flags 1, bytes first, its value unused) is onto a list from before the loop, with
   // nothing else in it that could change the list (no call; only stores, pure operations, tests, safepoints): the
   // bytes' end is loaded before the loop (LISTEND) and carried in a phi, each push taking it and making the next.
@@ -1083,6 +1188,8 @@ struct Passes {
     for (size_t e = 0; e < nb0; e++) {
       Loop L;
       if (!loopAt((int)e, L) || L.latches.size() != 1) continue;
+      if (vectorSums && vectorizeSum(L, none)) { any = true; continue; }
+      if (!vectorLanes) continue;
       auto& hc = f.blocks[L.H].code;
       Ins& t = f.ins[hc.back()];
       if (t.op != ir::BRANCH || t.sub != ir::C_ICMP || (t.flags & 2)) continue;
@@ -1362,7 +1469,7 @@ struct Passes {
       f.ins[p].args[ip] = vlp;
       any = true;
       if (::verbose)
-        fprintf(stderr, "[fut] opt: the loop at line %d vectorized (%s)\n", line, f.vloops.back().single ? "f32" : "f64");
+        fprintf(stderr, "[fut] opt: the loop at line %d vectorized (%s)\n", line & 0xffffff, f.vloops.back().single ? "f32" : "f64");
     }
     if (any) reach();
     return any;
@@ -2379,7 +2486,7 @@ struct Passes {
     if (!::optSwitch("FUT_OPT_NOINTS")) intIndices();
     if (!::optSwitch("FUT_OPT_NORAWFOLD")) rawFolds();
     if (!::optSwitch("FUT_OPT_NORANGE") && rangeFolds() && !::optSwitch("FUT_OPT_NORAWFOLD")) rawFolds();
-    if (vectorLanes && !::optSwitch("FUT_OPT_NOVEC")) vectorize();
+    if ((vectorLanes || vectorSums) && !::optSwitch("FUT_OPT_NOVEC")) vectorize();
     if (!::optSwitch("FUT_OPT_NOTHREAD")) threadBranches();
     if (!::optSwitch("FUT_OPT_NOFILL")) fillLoops();
     if (!::optSwitch("FUT_OPT_NOQUIET")) quietEpochs();

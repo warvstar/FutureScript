@@ -26,7 +26,11 @@ struct Lower : Alloc, Asm<Lower> {
     static const Machine m{{xs, std::size(xs)}, {xc, std::size(xc)}, {ds, std::size(ds)}, {nullptr, 0}, 14, cheapConst};
     return m;
   }
-  explicit Lower(ir::Func& fn) : Alloc(fn, machine()) { vectorLanes = simdLanes(); }
+  explicit Lower(ir::Func& fn) : Alloc(fn, machine()) {
+    vectorLanes = simdLanes();
+    const char* simd = getenv("FUT_SIMD");
+    vectorSums = !simd || *simd != '0';
+  }
   // How many doubles a VLOOP does at once: 8 with AVX-512 (F, DQ and VL: vpmovm2q, EVEX's 256-bit forms), 4 with
   // AVX2, else none (FUT_SIMD=0, 4 or 8: at most that many; never more than the CPU has)
   static int simdLanes() {

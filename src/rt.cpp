@@ -1159,6 +1159,23 @@ static V rt_fill(V l, V v, int64_t i, int64_t n) {
   }
   return l;
 }
+// The optimizer has checked the input range. Summing unsigned words makes each
+// chunk associative, including sums that wrap in signed Fut code.
+#if __wasm__
+__attribute__((target("simd128")))
+#endif
+static V rt_sum32(V address, int64_t start, int64_t limit, V initial) {
+  if (start >= limit) return (u32)initial;
+  const u32* data = (const u32*)(uintptr_t)address + start;
+  u32 remaining = (u32)std::min<int64_t>(limit - start, UINT32_MAX);
+  u32 taken = 0, sum = (u32)initial;
+  while (taken < remaining && !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED)) {
+    u32 count = std::min<u32>(remaining - taken, 256);
+    for (u32 i = 0; i < count; ++i) sum += data[taken + i];
+    taken += count;
+  }
+  return (V(taken) << 32) | sum;
+}
 // FUT_DEOPT_STRESS=N[,seed]: 0 one time in N, at random, which fails the guard it precedes (Passes::stressGuards)
 static V rt_wide(int64_t v, int64_t sign) { return newWide((uint64_t)v, sign); }
 // H_WDIV: a u64's or i64's / or % on raw integers (how: 1 an i64's, 2 %), as bin64: x / 0 is x, x % 0 is 0, an i64's
@@ -2088,6 +2105,7 @@ void rtInit() {
   h[H_FILL] = (void*)rt_fill, h[H_STRESS] = (void*)rt_stress, h[H_WIDE] = (void*)rt_wide, h[H_WDIV] = (void*)rt_wdiv;
   h[H_VEC2] = (void*)rt_vec2, h[H_VEC3] = (void*)rt_vec3, h[H_VEC4] = (void*)rt_vec4;
   h[H_GPUMATH] = (void*)rt_gpumath;
+  h[H_SUM32] = (void*)rt_sum32;
   memcpy(vm->helpers, h, sizeof h);  // H_FFI and H_HOT: platformInit
   vm->helpers[H_FORMAT] = (void*)rt_format;
   identCode = callable<+[](V self) { return self; }>();
