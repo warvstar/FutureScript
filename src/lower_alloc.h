@@ -79,30 +79,45 @@ struct Alloc : Passes {
       for (int v : f.blocks[b].code)
         if (callsOut(f.ins[v]) && !f.blocks[b].cold) calls_.push_back(pos[v]);
     std::sort(calls_.begin(), calls_.end());
-    std::vector<std::vector<bool>> in(f.blocks.size(), std::vector<bool>(n)), out = in;
-    for (bool again = true; again;) {
+    using Bits = std::vector<uint64_t>;
+    size_t words = (n + 63) / 64, blocks = f.blocks.size();
+    auto mask = [](int v) { return 1ull << (v & 63); };
+    auto has = [&](const Bits& bits, int v) { return (bits[v >> 6] & mask(v)) != 0; };
+    std::vector<Bits> in(blocks, Bits(words)), out = in;
+    std::vector<std::vector<int>> defs(blocks), reads(blocks);
+    std::vector<std::array<std::vector<int>, 2>> incoming(blocks);
+    Bits defined(words), live(words);
+    for (int b : order) {
+      std::fill(defined.begin(), defined.end(), 0);
+      for (int v : f.blocks[b].code) {
+        if (f.fwd[v] >= 0) continue;
+        uses(f.ins[v], [&](int a) { if (tracked(a) && !has(defined, a)) reads[b].push_back(a); });
+        if (tracked(v)) defs[b].push_back(v), defined[v >> 6] |= mask(v);
+      }
+      for (int e = 0; e < 2; ++e) {
+        int s = f.blocks[b].succ[e];
+        if (s < 0) continue;
+        int idx = int(std::find(f.blocks[s].preds.begin(), f.blocks[s].preds.end(), b) - f.blocks[s].preds.begin());
+        for (int ph : phis(s))
+          if (int a = R(f.ins[ph].args[idx]); tracked(a)) incoming[b][e].push_back(a);
+      }
+    }
+    for (bool first = true, again = true; again; first = false) {
       again = false;
       for (int oi = (int)order.size() - 1; oi >= 0; oi--) {
         int b = order[oi];
-        std::vector<bool> live(n);
-        for (int s : f.blocks[b].succ) {  // what each successor takes in, less its phis, and their values from here
+        std::fill(live.begin(), live.end(), 0);
+        for (int e = 0; e < 2; ++e) {
+          int s = f.blocks[b].succ[e];
           if (s < 0) continue;
-          std::vector<bool> takes = in[s];
-          int idx = int(std::find(f.blocks[s].preds.begin(), f.blocks[s].preds.end(), b) - f.blocks[s].preds.begin());
-          auto ps = phis(s);
-          for (int ph : ps) takes[ph] = false;  // (all first: a phi may be another's value, as when two swap)
-          for (int ph : ps)
-            if (int a = R(f.ins[ph].args[idx]); tracked(a)) takes[a] = true;
-          for (size_t v = 0; v < n; v++) if (takes[v]) live[v] = true;
+          // The successor's live-ins exclude its phi definitions. Each edge adds its own phi operands.
+          for (size_t w = 0; w < words; ++w) live[w] |= in[s][w];
+          for (int a : incoming[b][e]) live[a >> 6] |= mask(a);
         }
+        if (!first && live == out[b]) continue;
         if (live != out[b]) out[b] = live, again = true;
-        auto& code = f.blocks[b].code;
-        for (int i = (int)code.size() - 1; i >= 0; i--) {
-          int v = code[i];
-          if (f.fwd[v] >= 0) continue;
-          live[v] = false;
-          uses(f.ins[v], [&](int a) { if (tracked(a)) live[a] = true; });
-        }
+        for (int v : defs[b]) live[v >> 6] &= ~mask(v);
+        for (int v : reads[b]) live[v >> 6] |= mask(v);
         if (live != in[b]) in[b] = live, again = true;
       }
     }
@@ -113,15 +128,15 @@ struct Alloc : Passes {
     for (int b : order) {
       for (int v : f.blocks[b].code)
         if (f.fwd[v] < 0) uses(f.ins[v], [&](int a) { if (tracked(a)) last[a] = pos[v]; });
-      for (size_t v = 1; v < n; v++) {
-        if (!tracked((int)v)) continue;
-        bool def = f.ins[v].block == b && pos[v] >= 0;
-        if (!in[b][v] && !def) continue;
-        int s = in[b][v] ? bstart[b] : f.ins[v].op == ir::PARAM ? 0 : pos[v];
-        int e = out[b][v] ? bend[b] + 1 : std::max(s, f.ins[v].block == b || in[b][v] ? last[v] : s);
-        if (last[v] < s && !out[b][v]) e = s;
+      auto range = [&](int v, int s) {
+        int e = has(out[b], v) ? bend[b] + 1 : std::max(s, last[v]);
         rng[v].push_back({s, e});
-      }
+      };
+      for (size_t w = 0; w < words; ++w)
+        for (uint64_t bits = in[b][w]; bits; bits &= bits - 1)
+          range((int)(64 * w + std::countr_zero(bits)), bstart[b]);
+      for (int v : defs[b])
+        if (f.ins[v].block == b && !has(in[b], v)) range(v, f.ins[v].op == ir::PARAM ? 0 : pos[v]);
       for (int v : f.blocks[b].code) if (f.fwd[v] < 0) uses(f.ins[v], [&](int a) { if (tracked(a)) last[a] = -1; });
     }
     from.assign(n, -1), to.assign(n, -1);
