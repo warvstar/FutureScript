@@ -1087,14 +1087,13 @@ struct Run {
   }
 
   // ---- textures ----
-  V field(V m, int name) {
+  static V field(V m, int name) {
     V f;
     bool method = false;
     return fieldOf(m, name, &f, &method) && !method ? f : NIL;
   }
   // (their errors' strings made only for an error: these run at each sample)
   Image image(const Node& t) {  // t: a group's texture, or a table's (an INDEX of the table)
-    static const int WIDTH = intern("width"), HEIGHT = intern("height"), FORMAT = intern("format"), LEVELS = intern("levels");
     V v;
     W ti = 0;
     if (t.op == INDEX) {  // a table's: past its end, or an empty slot, opaque black (as a resource table's empty slot reads)
@@ -1111,27 +1110,38 @@ struct Run {
       }
     } else v = resource(t);
     auto name = [&] { return t.op == INDEX ? what(at(kid(t, 0))) + "[" + std::to_string(ti) + "]" : what(t); };
-    if (!is(v, K::Map)) ERR("@argument %s is a texture: on the CPU an image (gpu.image({width, height, format, data})), got %s", name().c_str(), typeName(v));
     Image im;
+    readImage(v, t.ty, im, name);
+    return im;
+  }
+  static bool readImage(V v, int type, Image& im, Why name, bool strict = true) {
+    static const int WIDTH = intern("width"), HEIGHT = intern("height"), FORMAT = intern("format"), LEVELS = intern("levels");
+    auto error = [&](auto message) { if (strict) message(); return false; };
+    if (!is(v, K::Map)) return error([&] { ERR("@argument %s is a texture: on the CPU an image (gpu.image({width, height, format, data})), got %s", name().c_str(), typeName(v)); });
     V wv = field(v, WIDTH), hv = field(v, HEIGHT), fv = field(v, FORMAT), lv = field(v, LEVELS);
-    if (!isNum(wv) || !isNum(hv) || num(wv) < 1 || num(hv) < 1) ERR("@argument %s: an image has a width and a height (whole numbers from 1)", name().c_str());
+    auto dimension = [](V x) { return isNum(x) && num(x) >= 1 && num(x) <= INT32_MAX; };
+    if (!dimension(wv) || !dimension(hv)) return error([&] { ERR("@argument %s: an image has a width and a height (whole numbers from 1)", name().c_str()); });
     im.w = (int)num(wv), im.h = (int)num(hv);
     std::string_view f = is(fv, K::Str) ? as<Str>(fv)->sv() : std::string_view();
     im.fmt = -1;
     for (int i = 0; i < (int)(sizeof FORMATS / sizeof *FORMATS); i++) if (f == FORMATS[i].name) im.fmt = i, im.texel = FORMATS[i].bytes;
-    if (im.fmt < 0) ERR("@argument %s: an image's format is rgba8unorm, rgba8unorm-srgb, bgra8unorm, r8unorm, rg8unorm, rgba16float, r32float, rgba32float, r32uint, depth32float, ..., got %s", name().c_str(), toStr(fv, true).c_str());
-    if ((t.ty == UTEXTURE) != (im.fmt == R32U))
-      ERR("@argument %s is a %s, and its image is %s: %s", name().c_str(), t.ty == UTEXTURE ? "texture2d<u32>" : "texture2d", FORMATS[im.fmt].name, t.ty == UTEXTURE ? "a texture2d<u32> reads an r32uint image" : "an r32uint image is read by a texture2d<u32>");
-    if (!is(lv, K::List) || !as<List>(lv)->size()) ERR("@argument %s: an image has levels, a list of each mip level's bytes", name().c_str());
-    if (as<List>(lv)->size() > Image::MAX_LEVELS) ERR("@argument %s: an image has at most %d levels, got %ld", name().c_str(), Image::MAX_LEVELS, (long)as<List>(lv)->size());
+    if (im.fmt < 0) return error([&] { ERR("@argument %s: an image's format is rgba8unorm, rgba8unorm-srgb, bgra8unorm, r8unorm, rg8unorm, rgba16float, r32float, rgba32float, r32uint, depth32float, ..., got %s", name().c_str(), toStr(fv, true).c_str()); });
+    if ((type == UTEXTURE) != (im.fmt == R32U)) return error([&] {
+      ERR("@argument %s is a %s, and its image is %s: %s", name().c_str(), type == UTEXTURE ? "texture2d<u32>" : "texture2d", FORMATS[im.fmt].name, type == UTEXTURE ? "a texture2d<u32> reads an r32uint image" : "an r32uint image is read by a texture2d<u32>");
+    });
+    if (!is(lv, K::List) || !as<List>(lv)->size()) return error([&] { ERR("@argument %s: an image has levels, a list of each mip level's bytes", name().c_str()); });
+    if (as<List>(lv)->size() > Image::MAX_LEVELS) return error([&] { ERR("@argument %s: an image has at most %d levels, got %ld", name().c_str(), Image::MAX_LEVELS, (long)as<List>(lv)->size()); });
     for (size_t l = 0; l < as<List>(lv)->size(); l++) {
       V b = as<List>(lv)->v()[l];
-      size_t want = (size_t)im.width((int)l) * im.height((int)l) * im.texel;
-      if (!is(b, K::Buf) || bufLive(b)->n * bufElem(bufLive(b)->et) < want)
-        ERR("@argument %s: level %ld of a %dx%d %s image is %ld bytes", name().c_str(), (long)l, im.w, im.h, FORMATS[im.fmt].name, (long)want);
-      im.levels[im.nlevels++] = bufLive(b)->p;
+      uint64_t pixels = (uint64_t)im.width((int)l) * im.height((int)l);
+      if (pixels > SIZE_MAX / im.texel) return error([&] { ERR("@argument %s: level %ld is too large for a CPU image buffer", name().c_str(), (long)l); });
+      size_t want = (size_t)pixels * im.texel;
+      const Buf* buffer = is(b, K::Buf) ? strict ? bufLive(b) : as<Buf>(b) : nullptr;
+      if (!buffer || buffer->gone || buffer->n * bufElem(buffer->et) < want)
+        return error([&] { ERR("@argument %s: level %ld of a %dx%d %s image is %ld bytes", name().c_str(), (long)l, im.w, im.h, FORMATS[im.fmt].name, (long)want); });
+      im.levels[im.nlevels++] = buffer->p;
     }
-    return im;
+    return true;
   }
   Sampler sampler(const Node& s) {
     static const int FILTER = intern("filter"), MAG = intern("mag"), MIN = intern("min"), MIPMAP = intern("mipmap"), ADDRESS = intern("address"),
@@ -2112,6 +2122,11 @@ static V* cpuReadGroup(const Unit& u, V group, int type, V* out) {
     if (b.space == UNIFORM) {
       out = cpuUniform(u, value, b.ty, out);
       return out != nullptr;
+    }
+    if (cpuImageBinding(b)) {
+      if (!is(value, K::Map)) return false;
+      *out++ = value;
+      return true;
     }
     if (!is(value, K::Buf)) return false;
     const Buf* buf = as<Buf>(value);
@@ -3473,6 +3488,33 @@ void frames(Unit& u) {
   }
 }
 }  // namespace gpu
+
+V rt_gpuTexture(V* args, uint64_t mode) {
+  gpu::Image image;
+  int type = mode & (1 << 16) ? gpu::UTEXTURE : gpu::TEXTURE;
+  if (!gpu::Run::readImage(args[0], type, image, [] { return std::string{}; }, false)) return ABSENT;
+  int op = mode & 255;
+  if (op == gpu::B_TLEVELS) return image.nlevels;
+  if (op == gpu::B_TSIZE) {
+    if (args[1] >= (V)image.nlevels) return ABSENT;
+    int level = (int)args[1];
+    return mode & (1 << 8) ? image.height(level) : image.width(level);
+  }
+  if (args[3] >= (V)image.nlevels) return ABSENT;
+  int level = (int)args[3];
+  if (args[1] >= (V)image.width(level) || args[2] >= (V)image.height(level)) return ABSENT;
+  int x = (int)args[1], y = (int)args[2];
+  if (type == gpu::UTEXTURE) {
+    u32 value;
+    memcpy(&value, image.levels[level] + ((size_t)y * image.width(level) + x) * 4, 4);
+    return value;
+  }
+  float value[4];
+  gpu::Run::texel(image, level, x, y, value);
+  // The result occupies the helper's four argument slots until the next call.
+  for (int i = 0; i < 4; ++i) args[i] = gpu::cpuLeaf(gpu::F32, gpu::B(value[i]));
+  return (V)(uintptr_t)args;
+}
 
 V rt_gpumath(V a, V b, V c, V op) {
   if (op & gpu::MATH_CONVERT) {

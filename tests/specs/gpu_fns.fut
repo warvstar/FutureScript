@@ -931,6 +931,10 @@ gpu fn texAt(m: Tex, uv: vec2f, level: f32): vec4f { return m.albedo.sampleLevel
 gpu fn texGrad(m: Tex, uv: vec2f, d: f32): vec4f { return m.albedo.sampleGrad(m.smooth, uv, vec2f(d, 0), vec2f(0, d)) }
 gpu fn texel(m: Tex, x: u32, y: u32, level: u32): vec4f { return m.albedo.load(x, y, level) }
 gpu fn texSize(m: Tex, level: u32): u32 { return m.albedo.width(level) * 100 + m.albedo.height(level) * 10 + m.albedo.levels() }
+gpu fn texelPair(m: Tex): vec4f {
+  var first = m.albedo.load(1, 0, 0)
+  return first + m.albedo.load(1, 1, 0)
+}
 gpu fragment fn texFs(m: Tex, f: FragmentIn): vec4f { return m.albedo.sampleBias(m.smooth, f.coord.xy / 4, -1) }
 
 test "textures: load, sample, filter and address as WebGPU does, on the CPU" {
@@ -941,6 +945,7 @@ test "textures: load, sample, filter and address as WebGPU does, on the CPU" {
   var red = fn(n) { return vec4f(n / 255, 0, 0, 1) }
   expect texel({albedo: img, smooth: {}}, 1, 1, 0) == red(240) && texel({albedo: img, smooth: {}}, 0, 0, 1) == vec4f(30 / 255, 60 / 255, 90 / 255, 1)
   expect texSize({albedo: img, smooth: {}}, 0) == 222 && texSize({albedo: img, smooth: {}}, 1) == 112
+  expect texelPair({albedo: img, smooth: {}}) == red(80) + red(240)
   expect at({}, vec2f(0.75, 0.25), 0) == red(80) && at({}, vec2f(1.25, 0.25), 0) == red(80)  // nearest, clamped
   expect at({address: "repeat"}, vec2f(1.25, 0.25), 0) == red(0) && at({address: "mirror"}, vec2f(1.25, 0.25), 0) == red(80)
   expect math.abs(at({filter: "linear"}, vec2f(0.5, 0.5), 0).x - 120 / 255) < 1e-6  // the 4 texels' mean

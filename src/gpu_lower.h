@@ -281,6 +281,22 @@ struct CpuLowering {
     storeStorage(*resource, invocation, next);
     return exchanged < 0 ? Value{old} : Value{old, exchanged};
   }
+  Value readTexture(const Node& n) {
+    const Buffer* resource = storage(unit.nodes[unit.kid(n, 0)]);
+    if (!resource || (resource->binding.element != TEXTURE && resource->binding.element != UTEXTURE)) return unsupportedValue();
+    std::vector<int> args{resource->base};
+    for (int i = 1; i < n.nk; ++i) args.push_back(scalarExpression(unit.kid(n, i)));
+    int mode = n.a | (n.b << 8) | ((resource->binding.element == UTEXTURE) << 16);
+    int result = ir.add({.op = ir::COLLECT, .sub = H_GPUTEX, .k = mode, .args = std::move(args)});
+    require(ir.branch({.sub = ir::C_NEBITS, .a = result, .k = (int64_t)ABSENT}));
+    if (n.ty != V4) return {result};
+    Value value;
+    for (int i = 0; i < 4; ++i) {
+      int part = ir.add({.op = ir::ELEM, .flags = 1, .a = result, .b = integer(i)});
+      value.push_back(typedArgument(part, F32));
+    }
+    return value;
+  }
   int scalarExpression(int index) { return expression(index).front(); }
   void require(int bad) {
     int done = ir.jumpFwd();
@@ -529,6 +545,7 @@ struct CpuLowering {
         if (n.a == B_LENGTH)
           if (const Buffer* resource = storage(unit.nodes[unit.kid(n, 0)])) return {resource->length};
         if (n.a == B_ATOMIC) return atomic(n);
+        if (n.a == B_TLOAD || n.a == B_TSIZE || n.a == B_TLEVELS) return readTexture(n);
         if (invocation >= 0) {
           // Every invocation's checked storage range is independent.
           if (n.a == B_BARRIER) return {};
@@ -724,7 +741,7 @@ struct CpuLowering {
         if (!cpuReadBindings(unit, type, [&](int, const Binding& b) {
           if (b.space == UNIFORM) return countLeaves(b.ty);
           readsStorage = true;
-          leaves += 2;
+          leaves += cpuImageBinding(b) ? 1 : 2;
           return leaves <= MAX_CPU_LEAVES;
         })) return false;
       } else if (!countLeaves(type)) return false;
@@ -763,6 +780,7 @@ struct CpuLowering {
       if (isGroup(t)) {
         cpuReadBindings(unit, t, [&](int field, const Binding& b) {
           if (b.space == UNIFORM) buffers.push_back({{t - GROUP, field, b.ty, true}, -1, -1, take(b.ty)});
+          else if (cpuImageBinding(b)) buffers.push_back({{t - GROUP, field, b.ty, false}, argument(), -1});
           else {
             int base = argument(), length = argument();
             buffers.push_back({{t - GROUP, field, unit.arrays[b.ty - ARRAY].elem, false}, base, length});

@@ -544,6 +544,7 @@ Step 5, compiled GPU calls and dispatch
   match, loops and calls it can inline. Shader entry points with value arguments, uniforms and read-only packed
   scalar, vector or matrix lists can run directly, as a four-lane quad, or in CPU draw batches on native and
   single-threaded wasm. Read-only packed storage checks dynamic indices.
+  Explicit texture loads and texture dimensions use the same image checks and texel decoding as the evaluator.
   Fragment discard skips that lane's result.
 - 1D dispatches with disjoint, word-aligned storage buffers can compile to a range loop. Writable storage
   uses the invocation's global x index. Read-only storage can also use a constant index or a remainder
@@ -555,8 +556,8 @@ Step 5, compiled GPU calls and dispatch
   range of whole workgroups. Independent ranges support subgroup IDs, election, uniform broadcast and barriers
   without shared memory.
 - Pure calls compile f32 bitcasts and use the evaluator when a NaN payload needs to be preserved.
-- Draw shaders that write storage or access textures, threaded wasm draws and dispatch, barriers over shared memory,
-  cross-lane subgroup operations, texture access, shared or 64-bit atomics, other storage layouts and indexing patterns, derivatives,
+- Draw shaders that write storage, threaded wasm draws and dispatch, barriers over shared memory,
+  cross-lane subgroup operations, filtered texture sampling and tables, shared or 64-bit atomics, other storage layouts and indexing patterns, derivatives,
   bitcasts in dispatch and functions beyond the compiler's size limit still use the existing evaluators.
   `FUT_GPU_TREE=1` forces the evaluator for comparison on native
   builds. The conformance suite runs both CPU call paths.
