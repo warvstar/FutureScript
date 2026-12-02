@@ -411,7 +411,10 @@ struct Gen : CState {
       get(T3), i32c(et), op(I32_EQ), open(IF, VOID);
       if (et == 'd') {
         if (store) at(), get(R0 + 2), mem(I64_STORE, 3, 0), mv(0, 2);
-        else at(), mem(I64_LOAD, 3, 0), set(R0);
+        else {
+          at(), mem(F64_LOAD, 3, 0), at(), mem(F64_LOAD, 3, 0), op(F64_EQ), op(I32_EQZ), br(BR_IF, miss, UNLIKELY);
+          at(), mem(I64_LOAD, 3, 0), set(R0);
+        }
       } else if (et == 'f') {
         if (store) at(), val(), op(F32_DEMOTE_F64), mem(F32_STORE, 2, 0), mv(0, 2);
         else {
@@ -499,7 +502,7 @@ struct Gen : CState {
   void invPendingEnd(int) { close(); }
   void typeCheck(uint64_t t, int site, bool numFast) {  // r0 must have type t (a number: no call when numFast)
     if (f32Type(t)) {  // an f32: a number (the helper raises for anything else), rounded to the nearest f32
-      isNumber(0), op(I32_EQZ), open(IF, VOID, UNLIKELY), karg(1, (int64_t)t), karg(2, site), helper(H_TYPECHK), close();
+      if (!numFast) isNumber(0), op(I32_EQZ), open(IF, VOID, UNLIKELY), karg(1, (int64_t)t), karg(2, site), helper(H_TYPECHK), close();
       get(R0), op(F64_REINTERPRET), op(F32_DEMOTE_F64), op(F64_PROMOTE_F32), op(I64_REINTERPRET), set(R0);
       isNumber(0), op(I32_EQZ), open(IF, VOID, UNLIKELY), i64c(0x7ff8000000000000ll), set(R0), close();  // (a NaN wasm gave a tag's bits)
       return;

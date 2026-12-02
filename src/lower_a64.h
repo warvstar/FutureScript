@@ -47,7 +47,11 @@ struct Lower : Alloc {
     static const Machine m{{xs, std::size(xs)}, {xc, std::size(xc)}, {ds, std::size(ds)}, {dc, std::size(dc)}, 27, cheapConst};
     return m;
   }
-  explicit Lower(ir::Func& fn) : Alloc(fn, machine()) {}
+  explicit Lower(ir::Func& fn) : Alloc(fn, machine()) {
+    const char* simd = getenv("FUT_SIMD");
+    vectorLanes = simd && *simd == '0' ? 0 : 2;
+    straightVectors = true;
+  }
 
 
   // ---- 5. emission ----
@@ -534,6 +538,7 @@ struct Lower : Alloc {
       case ir::TLOAD: { if (dead) return; u32 d = dstX(v); E(ldr(d, SP, copyOff(i.k))), putX(v, d); return; }
       case ir::CAUGHT: if (!dead) putX(v, 0); return;
       case ir::FIELD: field(i); return putX(v, 0);
+      case ir::VLOOP: return vectorLoop(i, v);
       case ir::INDEX: index(i); return putX(v, 0);
       case ir::LISTPUSH:
         if (!i.args.empty()) return pushEnd(i, v);
@@ -595,9 +600,10 @@ struct Lower : Alloc {
     }
     u32 d = dstD(v);
     switch (i.sub) {
-      case 'd': E(0xfc607800 | x << 16 | base << 5 | d); break;  // ldr d, [base, x, lsl #3]
-      case 'f': {
-        E(ldrsreg(d, base, x)), E(fcvtds(d, d)), E(fcmp(d, d));
+      case 'd': case 'f': {
+        if (i.sub == 'd') E(0xfc607800 | x << 16 | base << 5 | d);  // ldr d, [base, x, lsl #3]
+        else E(ldrsreg(d, base, x)), E(fcvtds(d, d));
+        E(fcmp(d, d));
         int nan = E(bcond(VS)), back = (int)k.c.size();
         later([this, nan, back, d] { patchHere(nan), dimm(d, 0x7ff8000000000000ull), patchTo(E(B), back); });
         break;
@@ -607,6 +613,98 @@ struct Lower : Alloc {
       default: E(ldrbreg(9, base, x)), E(ucvtf(d, 9)); break;
     }
     putD(v, d);
+  }
+  // A straight-line buffer loop, with two doubles or four singles at a time in NEON registers.
+  void vectorLoop(const Ins& i, int v) {
+    const ir::VLoop& loop = f.vloops[i.k];
+    using VN = ir::VNode;
+    static constexpr u32 registers[] = {0, 1, 16, 18, 2, 3, 4, 5, 6, 7, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
+    static constexpr u32 base[] = {9, 10, 11, 12};
+    int lanes = loop.single ? 4 : 2;
+    u32 wide = loop.single ? 0 : 1u << 22;
+    std::vector<int> scale = loop.scales();
+    std::vector<bool> writes(loop.nbase);
+    std::vector<u32> reg(loop.nodes.size());
+    size_t next = 0;
+    for (size_t j = 0; j < loop.nodes.size(); ++j) {
+      const VN& n = loop.nodes[j];
+      if (n.op == VN::INV) reg[j] = registers[next++];
+      if (n.op == VN::STORE) writes[n.k] = true;
+    }
+    for (size_t j = 0; j < loop.nodes.size(); ++j)
+      if (loop.nodes[j].op != VN::INV) reg[j] = registers[next++];
+
+    auto addr = [&](u32 dest, int k, u32 at) {
+      E(0x8b000000 | at << 16 | (u32)scale[k] << 10 | base[k] << 5 | dest);  // add xD, xBase, xAt, lsl #scale
+    };
+    auto splat = [&](u32 d, u32 s) {
+      if (loop.single) E(fcvtsd(d, s)), s = d;
+      E((loop.single ? 0x4e040400 : 0x4e080400) | s << 5 | d);
+    };
+    E(mov(0, getX(i.args[0], 0))), E(mov(1, getX(i.args[1], 1)));
+    E(sub(2, 1, 0)), E(cmpi(2, 2 * lanes));
+    int small = E(bcond(LT));
+    auto saved = saveLive();
+    for (int k = 0; k < loop.nbase; ++k) E(mov(base[k], getX(i.args[2 + k], base[k])));
+    std::vector<int> exits;
+    for (int a = 0; a < loop.nbase; ++a) {
+      if (!writes[a]) continue;
+      for (int b = 0; b < loop.nbase; ++b) {
+        if (a == b || (writes[b] && b < a)) continue;
+        int identical = -1;
+        if (scale[a] == scale[b]) E(cmp(base[a], base[b])), identical = E(bcond(EQ));
+        addr(16, a, 1), E(cmp(base[b], 16));
+        int after = E(bcond(HS));
+        addr(16, b, 1), E(cmp(base[a], 16)), exits.push_back(E(bcond(LO)));
+        if (identical >= 0) patchHere(identical);
+        patchHere(after);
+      }
+    }
+    for (size_t j = 0; j < loop.nodes.size(); ++j) {
+      const VN& node = loop.nodes[j];
+      if (node.op == VN::INV) splat(reg[j], getD(i.args[2 + loop.nbase + node.k], 18));
+    }
+    for (size_t j = 0; j < loop.nodes.size(); ++j)
+      if (loop.nodes[j].op == VN::CONST) dimm(reg[j], loop.nodes[j].k), splat(reg[j], reg[j]);
+    dimm(19, 0x7ff8000000000000ull), splat(19, 19);
+    E(subi(2, 1, lanes));
+    int top = (int)k.c.size();
+    E(cmp(0, 2)), exits.push_back(E(bcond(GT)));
+    E(ldrw(16, 28, 0)), exits.push_back(E(cbzw(16) | 1u << 24));
+    for (size_t j = 0; j < loop.nodes.size(); ++j) {
+      const VN& n = loop.nodes[j];
+      u32 d = reg[j];
+      switch (n.op) {
+        case VN::LOAD: {
+          addr(16, (int)n.k, 0);
+          if (!loop.single && n.sub == 'f')
+            E(ldrdi(d, 16, 0)), E(0x0e617800 | d << 5 | d);  // fcvtl
+          else E(0x3dc00000 | 16 << 5 | d);  // ldr q
+          E(0x4e20e400 | wide | d << 16 | d << 5 | 17);  // ordered lanes
+          E(0x6ee01c00 | 17 << 16 | 19 << 5 | d);        // replace NaN lanes
+          break;
+        }
+        case VN::STORE:
+          addr(16, (int)n.k, 0);
+          if (!loop.single && n.sub == 'f')
+            E(0x0e616800 | reg[n.a] << 5 | 17), E(strdi(17, 16, 0));  // fcvtn
+          else E(0x3d800000 | 16 << 5 | reg[n.a]);  // str q
+          break;
+        case VN::BIN: {
+          static constexpr u32 op[] = {0x4e20d400, 0x4ea0d400, 0x6e20dc00, 0x6e20fc00};
+          E(op[n.sub] | wide | reg[n.b] << 16 | reg[n.a] << 5 | d);
+          break;
+        }
+        case VN::NEG: E(0x6ea0f800 | wide | reg[n.a] << 5 | d); break;
+        case VN::SQRT: E(0x6ea1f800 | wide | reg[n.a] << 5 | d); break;
+        default: break;
+      }
+    }
+    E(addi(0, 0, lanes)), patchTo(E(B), top);
+    for (int exit : exits) patchHere(exit);
+    restoreLive(saved);
+    patchHere(small);
+    putX(v, 0);
   }
   // C(args): tier 1's constructCall. On an inline cache hit the instance is allocated here (see gen_a64.h).
   void construct(int n, int ic) {
@@ -700,7 +798,7 @@ struct Lower : Alloc {
       switch (et) {
         case 'd':
           if (set) E(strreg(2, 11, 10)), E(mov(0, 2));
-          else E(ldrreg(0, 11, 10));
+          else E(ldrreg(16, 11, 10)), E(fmovdx(16, 16)), E(fcmp(16, 16)), typeMiss.push_back(E(bcond(VS))), E(fmovxd(0, 16));
           break;
         case 'f':
           if (set) E(fcvtsd(18, 18)), E(strsreg(18, 11, 10)), E(mov(0, 2));

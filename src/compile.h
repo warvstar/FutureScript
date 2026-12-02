@@ -270,7 +270,7 @@ inline int opOf(int t) { return BIN[t].second; }
 enum { LV_NONE = -1, LV_VAL, LV_LOCAL, LV_GLOBAL, LV_FIELD, LV_INDEX, LV_CAP, LV_SHARED, LV_BAD };  // LV_SHARED: a shared var (a: its cell)
 enum { VH_MAKE = 1, VH_FILL, VH_SWIZZLE, VH_SET, VH_AT, VH_METHOD };  // (a size of VH_ANY: not known here; the optimizing tier asks what it knows of the value)
 constexpr int VH_ANY = 15;  // vecHint's: vecNf(x, y, z), vec@fill(x, n), v.xy, vec@set/put, vec@at/putAt, v.dot(w) ...
-struct LV { int k = LV_VAL, a = 0, b = 0; bool ro = false, num = false, own = false; int path = 0; char et = 0, kind = 0, vecOf = 0; };  // vecOf: LV_FIELD of a value the compiler takes to be a vector of that size (a swizzle's hint)  // kind: a value's numeric kind (Compiler::kindOf)  // et: LV_INDEX of a var declared a buffer: its Buf::et  // own: self.name  // a not-yet-loaded place, so `x = ...` can store
+struct LV { int k = LV_VAL, a = 0, b = 0; bool ro = false, num = false, own = false; int path = 0; char et = 0, kind = 0, vecOf = 0; bool atCounter = false; };  // vecOf: LV_FIELD of a value the compiler takes to be a vector of that size (a swizzle's hint)  // kind: a value's numeric kind (Compiler::kindOf)  // et: LV_INDEX of a var declared a buffer: its Buf::et  // own: self.name  // a not-yet-loaded place, so `x = ...` can store
 constexpr LV NUM{LV_VAL, 0, 0, false, true};  // a value known to be a number
 struct Jumps {  // a few forward branches to patch to one place (no heap allocation)
   int v[12], n = 0;
@@ -289,6 +289,7 @@ using Facts = std::bitset<2048>;
 constexpr int NILBIT = 1024 + 128;
 struct Loop { std::vector<int> brk, cont; Jumps exit; size_t tries = 0; int top = 0, contAt = 0, depth = 0, atomics = 0, handles = 0, ord = -1;
               Loop* outer = nullptr; int label = -1;  // the loop around it; `name: for`: name
+              int counter = 0, counterSymbol = -1;  // a range loop's index local
               Facts at, out; std::vector<std::pair<int, int>> assumed; };
 constexpr int HOT = 1000;  // calls before a function is compiled again (tier 2)
 struct TryAt { int r = 0, pc = 0, done = 0; };  // a try being compiled: its record's first slot, branches to patch

@@ -543,6 +543,14 @@ Step 6, buffer views
 - The x86-64 vectorizer checks address ranges and element widths. Store-to-load forwarding already clears
   all cached element reads on an element store.
 
+Step 6, SIMD buffer loops
+- Typed f32 loops use 8 lanes on AVX2, 16 on AVX-512, and 4 on NEON and wasm SIMD. F64 loops use 4, 8,
+  and 2 lanes respectively. The NEON and wasm lowerings handle straight-line floating-point buffer loops.
+- The loop checks byte ranges before vector stores and uses scalar iterations for overlapping ranges with
+  different bases or strides. The scalar tail also handles leftover elements and pending safepoints.
+- A typed floating-point buffer store indexed by an expression other than the range counter reports
+  `[slow-scalar]`. In a `fast fn` this is a compile error.
+
 ## Migration
 
 | Change | What it breaks here | Tool |

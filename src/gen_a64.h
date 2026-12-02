@@ -436,7 +436,7 @@ struct Gen : CState {
       switch (et) {
         case 'd':
           if (set) E(strreg(2, 11, 10)), E(mov(0, 2));
-          else E(ldrreg(0, 11, 10));
+          else E(ldrreg(16, 11, 10)), E(fmovdx(16, 16)), E(fcmp(16, 16)), typeMiss.push_back(E(bcond(VS))), E(fmovxd(0, 16));
           break;
         case 'f':
           if (set) E(fcvtsd(18, 18)), E(strsreg(18, 11, 10)), E(mov(0, 2));
@@ -546,9 +546,11 @@ struct Gen : CState {
   void invPendingEnd(int j) { patch(j); }
   void typeCheck(uint64_t t, int site, bool numFast) {  // x0 must have type t (a number: no call when numFast)
     if (f32Type(t)) {  // an f32: a number (the helper raises for anything else), rounded to the nearest f32
-      int skip = (E(mvn(9, 0)), E(tstq(9)), E(bcond(NE)));
-      imm(1, t), imm(2, (V)site), helper(H_TYPECHK);
-      patch(skip);
+      if (!numFast) {
+        int skip = (E(mvn(9, 0)), E(tstq(9)), E(bcond(NE)));
+        imm(1, t), imm(2, (V)site), helper(H_TYPECHK);
+        patch(skip);
+      }
       int d = mir(0);
       if (d < 0) E(fmovdx(0, 0)), d = 0;
       E(fcvtsd(0, d)), E(fcvtds(0, 0)), E(fmovxd(0, 0)), noteMirror({.d = {0, -1}});

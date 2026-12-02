@@ -24,6 +24,7 @@ struct Passes {
   bool carryEnds = false;  // the lowering carries a list's end through a loop that pushes onto it (pushEnds())
   bool numSlots = false;
   int vectorLanes = 0;  // the lowering runs VLOOP this many numbers at a time (0: no vectorize())
+  bool straightVectors = false;
   bool quietPolls = false;  // nothing but the code itself sets the poll bits (wasm's one thread: pollsOut())  // the lowering reads a slot that is checked to be a number into a d-register (types())
 
   // ---- 0. speculation's clean-up: a checked value replaces its operand wherever the check dominates; operations
@@ -1087,9 +1088,15 @@ struct Passes {
       if (t.op != ir::BRANCH || t.sub != ir::C_ICMP || (t.flags & 2)) continue;
       int body = f.blocks[L.H].succ[0], out = f.blocks[L.H].succ[1];
       if (body < 0 || out < 0 || !L.in[body] || L.in[out]) continue;
-      int p = -1, nphi = 0, nlive = 0;
-      for (int u : hc) if (f.fwd[u] < 0) nlive++, f.ins[u].op == ir::PHI ? (void)(p = u, nphi++) : (void)0;
-      if (nphi != 1 || nlive != 2) continue;
+      int p = -1;
+      bool simpleHead = true;
+      for (int u : hc) {
+        if (f.fwd[u] >= 0 || u == hc.back()) continue;
+        const Ins& i = f.ins[u];
+        if (i.op == ir::PHI && p < 0) p = u;
+        else if (i.op != ir::FOFI || R(i.a) != p) simpleHead = false;
+      }
+      if (p < 0 || !simpleHead) continue;
       int bound = t.k == O_LT && R(t.a) == p ? R(t.b) : t.k == O_GT && R(t.b) == p ? R(t.a) : -1;
       if (bound < 0 || !invariant(L, bound, none)) continue;
       auto& preds = f.blocks[L.H].preds;
@@ -1194,7 +1201,8 @@ struct Passes {
           if (ty[v] != ir::NUM || !invariant(L, v, none)) return ok = false, -1;
           int k = int(std::find(invs.begin(), invs.end(), v) - invs.begin());
           if (k == (int)invs.size()) invs.push_back(v);
-          n = {.op = VN::INV, .k = k};
+          const Ins& cap = f.ins[v];
+          n = {.op = VN::INV, .sub = uint8_t(cap.op == ir::FROUND || (cap.op == ir::ELEM && cap.sub == 'f')), .k = k};
         }
         return node[v] = add(n);
       };
@@ -1250,7 +1258,9 @@ struct Passes {
           } else if (i.op == ir::BRANCH && i.sub == ir::C_NONZERO) {
             next[0] = ways(b)[0];
             if (std::find(zeros.begin(), zeros.end(), R(i.a)) == zeros.end()) zeros.push_back(R(i.a));
-          } else if (u == step) continue;
+          } else if (u == step || i.op == ir::REENTER) continue;
+          // Wasm reentry takes the boxed counter. Leave its conversion to the scalar tail.
+          else if (i.op == ir::FOFI && (R(i.a) == p || R(i.a) == step)) continue;
           else if (i.op == ir::NUMOF && std::find(nums.begin(), nums.end(), R(i.a)) != nums.end()) {
             int v = R(i.a), k = int(std::find(invs.begin(), invs.end(), v) - invs.begin());
             if (k == (int)invs.size()) invs.push_back(v);
@@ -1281,7 +1291,8 @@ struct Passes {
           } else if (i.op == ir::SETELEM) {  // (a number in a list's values: no write barrier; f32s: not under a mask)
             if (!strchr("df", i.sub) || (i.sub == 'f' && bmask[b] >= 0) || !(i.flags & 1) || R(i.b) != p || !invariant(L, i.a, none)) ok = false;
             else add({.op = VN::STORE, .sub = i.sub, .a = num(i.args[0]), .c = bmask[b], .k = baseOf(i.a)}), stores++, loaded.clear();  // (another base may be the same one)
-          } else if (i.op == ir::FBIN && i.sub <= O_DIV) node[u] = add({.op = VN::BIN, .sub = i.sub, .a = num(i.a), .b = num(i.b)});
+          } else if (i.op == ir::FROUND) node[u] = add({.op = VN::ROUND, .a = num(i.a)});
+          else if (i.op == ir::FBIN && i.sub <= O_DIV) node[u] = add({.op = VN::BIN, .sub = i.sub, .a = num(i.a), .b = num(i.b)});
           else if (i.op == ir::FNEG) node[u] = add({.op = VN::NEG, .a = num(i.a)});
           else if (i.op == ir::FSQRT) node[u] = add({.op = VN::SQRT, .a = num(i.a)});
           else ok = false;
@@ -1333,22 +1344,80 @@ struct Passes {
       }
       if (bases.size() > 4 || invs.size() > 8 || vl.nodes.size() > 64) continue;
       vl.nbase = (int)bases.size(), vl.nzero = (int)zeros.size(), vl.nnum = (int)nums.size();
+      bool rounded = std::any_of(vl.nodes.begin(), vl.nodes.end(), [](const VN& v) { return v.op == VN::ROUND; });
+      if (singlePrecision(vl)) vl.single = true;
+      else if (rounded) continue;
+      if (straightVectors && (!vl.straight() || vl.nodes.size() > 22 || invs.size() > 4)) continue;
       // VLOOP at the end of P; the loop starts where it stops
       std::vector<int> args{R(ph.args[ip]), bound};
       for (int b : bases) args.push_back(b);
       for (int v : invs) args.push_back(v);
       for (int v : zeros) args.push_back(v);
       for (int v : nums) args.push_back(v);
+      int line = t.line;
       int vlp = f.make({.op = ir::VLOOP, .ty = ir::ANY, .k = (int64_t)f.vloops.size(), .args = args}, L.P);
       auto& pc = f.blocks[L.P].code;
       std::swap(pc[pc.size() - 1], pc[pc.size() - 2]);  // (before P's jump)
       f.vloops.push_back(std::move(vl));
-      ph.args[ip] = vlp;
+      f.ins[p].args[ip] = vlp;
       any = true;
-      if (::verbose) fprintf(stderr, "[fut] opt: the loop at line %d vectorized\n", t.line);
+      if (::verbose)
+        fprintf(stderr, "[fut] opt: the loop at line %d vectorized (%s)\n", line, f.vloops.back().single ? "f32" : "f64");
     }
     if (any) reach();
     return any;
+  }
+  // A single-precision operation may replace a double operation when its inputs already fit in f32
+  // and every use of its result rounds it before another operation consumes it.
+  static bool singlePrecision(ir::VLoop& loop) {
+    using VN = ir::VNode;
+    if (loop.nzero || loop.nnum) return false;
+    std::vector<char> exact(loop.nodes.size(), false);
+    for (size_t i = 0; i < loop.nodes.size(); ++i) {
+      const VN& n = loop.nodes[i];
+      switch (n.op) {
+        case VN::LOAD:
+          if (n.sub != 'f') return false;
+          exact[i] = true;
+          break;
+        case VN::STORE:
+          if (n.sub != 'f' || n.c >= 0) return false;
+          break;
+        case VN::INV: exact[i] = n.sub != 0; break;
+        case VN::CONST: {
+          double value = std::bit_cast<double>((uint64_t)n.k);
+          exact[i] = (double)(float)value == value;
+          break;
+        }
+        case VN::ROUND: exact[i] = true; break;
+        case VN::NEG:
+          if (!exact[n.a]) return false;
+          exact[i] = true;
+          break;
+        case VN::BIN:
+          if (!exact[n.a] || !exact[n.b]) return false;
+          break;
+        case VN::SQRT:
+          if (!exact[n.a]) return false;
+          break;
+        default: return false;
+      }
+    }
+    std::vector<int> index(loop.nodes.size());
+    std::vector<VN> kept;
+    for (size_t i = 0; i < loop.nodes.size(); ++i) {
+      VN node = loop.nodes[i];
+      if (node.op == VN::ROUND) {
+        index[i] = index[node.a];
+        continue;
+      }
+      if (node.a >= 0) node.a = index[node.a];
+      if (node.b >= 0) node.b = index[node.b];
+      index[i] = (int)kept.size();
+      kept.push_back(node);
+    }
+    loop.nodes = std::move(kept);
+    return true;
   }
   // A branch on a phi, alone in its block (an element read's two ways meeting, then a test of it): each way that
   // jumps there tests its own value instead, and goes straight on. A test of a byte read (true or false) for truth

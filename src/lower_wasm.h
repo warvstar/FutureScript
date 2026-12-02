@@ -16,13 +16,18 @@
 #pragma once
 #include "opt_passes.h"
 #include "wasm.h"
+extern bool interpMode;
 
 namespace lower {
 using namespace wa;
 struct LowerWasm : Passes {
   Code k;
   int line = 0;
-  explicit LowerWasm(ir::Func& fn) : Passes(fn) { numSlots = true, carryEnds = true, quietPolls = ONE_THREAD, f32Regs = true; }
+  explicit LowerWasm(ir::Func& fn) : Passes(fn) {
+    numSlots = true, carryEnds = true, quietPolls = ONE_THREAD, f32Regs = true;
+    vectorLanes = interpMode ? 0 : 2;
+    straightVectors = true;
+  }
   enum : uint8_t { RETURN_ = 0x0f, DROP = 0x1a, BR_TABLE = 0x0e, F64_SQRT = 0x9f, THROW = 0x08, I32_MUL = 0x6c };
   enum { NOHINT = -1, UNLIKELY = 0, LIKELY = 1 };
 
@@ -711,6 +716,7 @@ struct LowerWasm : Passes {
         return;
       }
       case ir::FIELD: field(i), get(R0); return def(v);
+      case ir::VLOOP: return vectorLoop(i, v);
       case ir::INDEX: index(i), get(R0); return def(v);
       case ir::LISTPUSH:
         if (!i.args.empty()) return pushEnd(i, v);
@@ -808,10 +814,11 @@ struct LowerWasm : Passes {
             return mem(i.sub == 'd' ? F64_STORE : F32_STORE, sh, 0);
           }
           switch (i.sub) {
-            case 'd': mem(F64_LOAD, 3, 0); break;
-            case 'f': {  // (a NaN as the one NaN a number may be)
+            case 'd': case 'f': {
               if (!fT) fT = newLocal(F64);
-              mem(F32_LOAD, 2, 0), op(F64_PROMOTE_F32), op(LOCAL_TEE), u(fT), f64c(0x7ff8000000000000ull), get(fT), get(fT), op(F64_EQ), op(SELECT);
+              if (i.sub == 'd') mem(F64_LOAD, 3, 0);
+              else mem(F32_LOAD, 2, 0), op(F64_PROMOTE_F32);
+              op(LOCAL_TEE), u(fT), f64c(0x7ff8000000000000ull), get(fT), get(fT), op(F64_EQ), op(SELECT);
               break;
             }
             case 'i': mem(I32_LOAD, 2, 0), op(F64_CONVERT_I32_S); break;
@@ -1095,6 +1102,84 @@ struct LowerWasm : Passes {
   }
 
   // ---- the function ----
+  void vectorLoop(const Ins& i, int v) {
+    const ir::VLoop& loop = f.vloops[i.k];
+    using VN = ir::VNode;
+    enum : uint8_t { V128 = 0x7b };
+    enum { LOAD = 0, STORE = 11, STORE64_LANE = 91, LOAD64_ZERO = 93, DEMOTE = 94, PROMOTE = 95, SELECT_LANES = 82 };
+    int lanes = loop.single ? 4 : 2;
+    int splat = loop.single ? 19 : 20, eq = loop.single ? 65 : 71;
+    int add = loop.single ? 228 : 240, neg = loop.single ? 225 : 237, sqrt = loop.single ? 227 : 239;
+    auto simd = [&](int code) { op(0xfd), u(code); };
+    auto io = [&](int code, int align) { simd(code), u(align), u(0); };
+    u32 current = newLocal(I64), limit = newLocal(I64), nan = newLocal(V128);
+    push(i.args[0], I64), set(current);
+    push(i.args[1], I64), set(limit);
+    std::vector<int> scale = loop.scales();
+    std::vector<bool> writes(loop.nbase);
+    for (const VN& node : loop.nodes) if (node.op == VN::STORE) writes[node.k] = true;
+    auto base = [&](int k) { push(i.args[2 + k], I32); };
+    auto extent = [&](int k) {
+      base(k), op(I64_EXTEND_U), get(limit), i64c(scale[k]), op(I64_SHL), op(I64_ADD);
+    };
+    auto address = [&](int k) {
+      base(k), get(current), op(I32_WRAP), i32c(scale[k]), op(I32_SHL), op(I32_ADD);
+    };
+    open(BLOCK);
+    int done = nest();
+    get(limit), get(current), op(I64_SUB), i64c(2 * lanes), op(I64_LT_S), brA(BR_IF, done);
+    for (int a = 0; a < loop.nbase; ++a) {
+      if (!writes[a]) continue;
+      for (int b = 0; b < loop.nbase; ++b) {
+        if (a == b || (writes[b] && b < a)) continue;
+        base(b), op(I64_EXTEND_U), extent(a), op(I64_LT_U);
+        base(a), op(I64_EXTEND_U), extent(b), op(I64_LT_U), op(I32_AND);
+        if (scale[a] == scale[b]) base(a), base(b), op(I32_NE), op(I32_AND);
+        brA(BR_IF, done);
+      }
+    }
+    std::vector<u32> reg;
+    for (const VN& node : loop.nodes) {
+      reg.push_back(node.op == VN::STORE ? 0 : newLocal(V128));
+      if (node.op != VN::INV && node.op != VN::CONST) continue;
+      if (node.op == VN::INV) push(i.args[2 + loop.nbase + node.k], F64);
+      else f64c(node.k);
+      if (loop.single) op(F32_DEMOTE_F64);
+      simd(splat), set(reg.back());
+    }
+    f64c(0x7ff8000000000000ull);
+    if (loop.single) op(F32_DEMOTE_F64);
+    simd(splat), set(nan);
+    get(limit), i64c(lanes), op(I64_SUB), set(limit);
+    open(LOOP);
+    get(current), get(limit), op(I64_GT_S), brA(BR_IF, done);
+    vmb(), mem(I32_LOAD, 2, 0), brA(BR_IF, done);
+    for (size_t j = 0; j < loop.nodes.size(); ++j) {
+      const VN& node = loop.nodes[j];
+      bool narrow = !loop.single && node.sub == 'f';
+      switch (node.op) {
+        case VN::LOAD:
+          address((int)node.k), io(narrow ? LOAD64_ZERO : LOAD, scale[node.k]);
+          if (narrow) simd(PROMOTE);
+          tee(reg[j]), get(nan), get(reg[j]), get(reg[j]), simd(eq), simd(SELECT_LANES), set(reg[j]);
+          break;
+        case VN::STORE:
+          address((int)node.k), get(reg[node.a]);
+          if (narrow) simd(DEMOTE), io(STORE64_LANE, scale[node.k]), b(0);
+          else io(STORE, scale[node.k]);
+          break;
+        case VN::BIN: get(reg[node.a]), get(reg[node.b]), simd(add + node.sub), set(reg[j]); break;
+        case VN::NEG: get(reg[node.a]), simd(neg), set(reg[j]); break;
+        case VN::SQRT: get(reg[node.a]), simd(sqrt), set(reg[j]); break;
+        default: break;
+      }
+    }
+    get(current), i64c(lanes), op(I64_ADD), set(current);
+    op(BR), u(0);
+    close(), close();
+    get(current), def(v);
+  }
+
   void prologue() {
     // Replaced (reloaded): a direct call continues through the stub; except a failed guard of this code, which
     // enters the tier-1 body with the window's low bit set: it runs that body (gen_wasm.h finish).

@@ -38,6 +38,7 @@ const ErrCode codes[] = {
     {"slow-check", "Note (an error in a fast fn): a store to a number-typed var in a loop is checked each time round, because the value's type isn't known there.", "Type what the value comes from (a parameter, a list<num>, a field), so the check goes."},
     {"slow-call", "Note (an error in a fast fn): in a loop, a call of a value, or a method of a value whose type isn't known, is found when it runs.", "Call a named fn, or give the receiver a type (b: Body) so the method is known."},
     {"slow-alloc", "Note (an error in a fast fn): in a loop, a list or map literal, a closure or an interpolated string allocates each time round.", "Make it once before the loop and reuse it, or write into a buffer."},
+    {"slow-scalar", "Note (an error in a fast fn): a store in a range loop indexes a typed floating-point buffer with a different expression than the loop counter.", "Index the buffer with the loop counter so SIMD lanes address distinct elements."},
     {"limit", "A fixed limit is exceeded (parameters, fields, effects).", "Pass a map or list instead of more parameters; split the class or effect."},
     // compile time or run time
     {"mix", "An operator meets numbers of two known types that differ (a u32 and an i32, a u32 and a num), or a u32 or i32 meets a number that isn't whole.", "Convert one side: u32(x) and i32(x) truncate a num (and wrap a whole number); num(x) makes a num of a u32 or i32."},

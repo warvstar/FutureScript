@@ -2516,7 +2516,13 @@ struct Compiler : Gen, Namespaces {
     if (static const int numSym = intern("num"), f32Sym = intern("f32"), f16Sym = intern("f16");
         g->kind == 'n' && (t.sym == numSym || t.sym == f32Sym || t.sym == f16Sym) && at('(') && !cur.nl && oneArg()) {
       next();
-      expr(), expect(')'), callNative(symName(t.sym).c_str(), true);
+      bool number = expr();
+      expect(')');
+      if (number && t.sym == f32Sym) {
+        TypeDesc field;
+        field.k = 'g';
+        typeCheck(typeIntern("g", field), -1, true);
+      } else callNative(symName(t.sym).c_str(), true);
       LV v = NUM;
       return v.kind = t.sym == numSym ? 'n' : t.sym == f32Sym ? 'g' : 'h', v;
     }
@@ -2747,6 +2753,7 @@ struct Compiler : Gen, Namespaces {
         next(), load(v);
         int t = slot();
         st(0, t);
+        Tok indexToken = cur;
         if (at(':')) imm(0, box(0.0));
         else expr();
         if (accept(':')) {
@@ -2758,9 +2765,14 @@ struct Compiler : Gen, Namespaces {
           internalCall("slice@", t, 3);
           v = {};
         } else {
-          expect(']'), v = {LV_INDEX, t}, v.path = addPath(elemOf, AT);
+          bool counter = false;
+          if (F->slowNotes && F->loop && F->loop->counterSymbol >= 0 && indexToken.t == T_ID && prev.p == indexToken.p) {
+            LV indexVar = resolve(F, indexToken.sym);
+            counter = indexVar.k == LV_LOCAL && indexVar.a == F->loop->counter;
+          }
+          expect(']'), v = {LV_INDEX, t}, v.path = addPath(elemOf, AT), v.atCounter = counter;
           uint64_t d = typeResolve(varType(F, base).first);
-          if ((d & 15) == TY_BUF && !(d & TY_OPT) && !(d >> 16 & 255)) v.et = char(d >> 8);
+          if ((d & 15) == TY_BUF && !(d & TY_OPT) && !(d >> 16 & 255)) v.et = char(d >> 8), v.num = true;
           if (!(d & TY_OPT))
             if (const TypeDesc* t = typeDesc(d); t && t->k == 'L')
               if (char k = kindOfType(t->elem); vectorShape(k)) v.kind = k;
@@ -3581,6 +3593,7 @@ struct Compiler : Gen, Namespaces {
         int b = fhome();
         stn(0, b);
         int v = assignedIn(nm) ? home() : numHome();
+        lp.counter = v, lp.counterSymbol = nm;
         loopTop(lp);
         F->locals.push_back({nm, v, !assignedIn(nm)});
         if (nav) F->locals.back().symbol = symbol;
@@ -3684,6 +3697,9 @@ struct Compiler : Gen, Namespaces {
       }
       F->depth--;
     } else {  // object in slot v.a, index in x0
+      if (F->loop && F->loop->counterSymbol >= 0 && (v.et == 'd' || v.et == 'f') && !v.atCounter)
+        slow(cur.p, cur.line, "slow-scalar",
+             "buffer store uses an index other than the loop counter; index with '" + symName(F->loop->counterSymbol) + "' to enable SIMD");
       int i = slot();
       st(0, i);
       if (op >= 0) mv(1, 0), ld(0, v.a), indexEt = v.et, index(false), indexEt = 0;

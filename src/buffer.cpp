@@ -81,8 +81,11 @@ template <class T> void writeElement(uint8_t* p, size_t i, T value) {
 }
 V read(char et, const uint8_t* p, size_t i) {
   switch (et) {
-    case 'd': return box(readElement<double>(p, i));
-    case 'f': return box((double)readElement<float>(p, i));
+    case 'd': case 'f': {
+      double value = et == 'd' ? readElement<double>(p, i) : readElement<float>(p, i);
+      // A byte view can supply any NaN payload, including payloads reserved for tagged values.
+      return std::isnan(value) ? 0x7ff8000000000000ull : box(value);
+    }
     case 'u': return box((double)readElement<uint32_t>(p, i));
     case 'i': return box((double)readElement<int32_t>(p, i));
     default: return box((double)p[i]);

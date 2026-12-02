@@ -219,6 +219,34 @@ test "an optimized loop handles overlapping views in scalar order" {
   expect a[127] == 127 && a[31] == 31 && a[0] == 0
 }
 
+fn transform64(x: f64s, y: f64s, n: num, k: num) {
+  for i in 0..n { y[i] = x[i] * k + 0.125 }
+}
+fn transform32(x: f32s, y: f32s, n: num, k: f32) {
+  for i in 0..n { y[i] = f32(x[i]) * k + f32(0.125) }
+}
+fn first64(x: f64s): num { return x[0] }
+
+test "SIMD buffer loops keep the scalar result and handle a tail" {
+  var a = f32s(131)
+  var b = f32s(131)
+  var x = f64s(131)
+  var y = f64s(131)
+  for i in 0..131 { a[i] = i * 0.13  x[i] = a[i] }
+  for r in 0..2500 { transform32(a, b, 131, 1.0001)  transform64(x, y, 131, 1.0001) }
+  for i in 0..131 {
+    expect b[i] == f32(f32(a[i] * f32(1.0001)) + 0.125)
+    expect y[i] == x[i] * 1.0001 + 0.125
+  }
+  var raw = u32s([1, 0x7ffc0000])
+  var f = raw.as(f64s)
+  var value = f[0]
+  expect typeOf(value) == "number" && value != value
+  for r in 0..2500 { first64(x) }
+  value = first64(f)
+  expect typeOf(value) == "number" && value != value
+}
+
 test "parallel for can write a view at its own index" {
   var bytes = u8s(24)
   var first = bytes.as(u32s, 0, 3)

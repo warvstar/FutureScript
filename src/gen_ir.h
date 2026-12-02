@@ -1238,7 +1238,8 @@ struct Gen : CState {
       return wr(0, add({.op = ir::HELPER, .sub = (uint8_t)H_TYPECHK, .args = {v, arg((int64_t)t), arg(site)}}));
     }
     if (f32Type(t)) {  // an f32: a number (the helper raises for anything else), rounded to the nearest f32
-      if (!numVal(v)) add({.op = ir::TYPECHK, .flags = 1, .a = v, .k = (int64_t)t, .k2 = site}), v = add({.op = ir::NUMOF, .ty = ir::NUM, .flags = 1, .a = v});
+      if (numFast) v = provenNum(v);
+      else if (!numVal(v)) add({.op = ir::TYPECHK, .flags = 1, .a = v, .k = (int64_t)t, .k2 = site}), v = add({.op = ir::NUMOF, .ty = ir::NUM, .flags = 1, .a = v});
       return wr(0, f32Round(v));
     }
     if (numFast && numVal(v)) return;

@@ -30,6 +30,7 @@ test "compile errors" {
   expect err("fast fn f(xs: list<num>, k: u32): u32 \{ var m = [xs] for i in 0..2 \{ k = m[0] } return k }").has(" [slow-check]\n")
   expect err("fast fn f(g: fn, n: num): num \{ for i in 0..n \{ g() } return n }").has(" [slow-call]\n")
   expect err("fast fn f(n: num): num \{ for i in 0..n \{ var t = [i] } return n }").has(" [slow-alloc]\n")
+  expect err("fast fn f(xs: f32s, n: num) \{ for i in 0..n \{ xs[i + 1] = 0 } }").has(" [slow-scalar]\n")
   // numbers of two known types don't mix; a u32's and an i32's arithmetic wraps
   expect err("fn f(a: u32, b: i32) \{ return a + b }").has("a u32 and an i32 don't mix")
   expect err("fn f(a: f32, b: num) \{ return a * b }").has("an f32 and a num don't mix: convert one (f32(x) rounds it")

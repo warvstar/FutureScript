@@ -374,7 +374,7 @@ struct Gen : CState, Asm<Gen> {
       switch (et) {
         case 'd':
           if (set) Asm::st(mem(R11, RCX, 3), RDX), mov(RDI, RDX);
-          else Asm::ld(RDI, mem(R11, RCX, 3));
+          else movsd(0, mem(R11, RCX, 3)), ucomisd(0, 0), typeMiss.push_back(jcc(P)), movqx(RDI, 0);
           break;
         case 'f':
           if (set) cvtsd2ss(4, 4), movss(mem(R11, RCX, 2), 4), mov(RDI, RDX);
@@ -504,9 +504,11 @@ struct Gen : CState, Asm<Gen> {
   void invPendingEnd(int j) { patch(j); }
   void typeCheck(uint64_t t, int site, bool numFast) {  // rdi must have type t (a number: no call when numFast)
     if (f32Type(t)) {  // an f32: a number (the helper raises for anything else), rounded to the nearest f32
-      int skip = (numTest(RDI), jcc(NE));
-      imm(1, t), imm(2, (V)site), helper(H_TYPECHK);
-      patch(skip);
+      if (!numFast) {
+        int skip = (numTest(RDI), jcc(NE));
+        imm(1, t), imm(2, (V)site), helper(H_TYPECHK);
+        patch(skip);
+      }
       movq(0, RDI), cvtsd2ss(0, 0), cvtss2sd(0, 0), movqx(RDI, 0);
       return;
     }

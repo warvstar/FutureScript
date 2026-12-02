@@ -163,11 +163,13 @@ template <class D> struct Asm {
     vpre(width, pp, mm, w, reg, v, m.index != NOREG && (m.index >> 3 & 1), !m.rip && (m.base >> 3 & 1), aaa), b(op), modrm(reg, m, width == 512 || evex);
   }
   void vpd(int width, uint8_t op, u32 d, u32 a, u32 c) { vrr(width, 1, 1, width == 512, op, d, a, c); }  // 58 add, 59 mul, 5c sub, 5e div
+  void vps(int width, uint8_t op, u32 d, u32 a, u32 c) { vrr(width, 0, 1, 0, op, d, a, c); }
   void vsqrtpd(int width, u32 d, u32 a) { vrr(width, 1, 1, width == 512, 0x51, d, 0, a); }
   void vxorpd(int width, u32 d, u32 a, u32 c) { width == 512 ? vrr(width, 1, 1, 1, 0xef, d, a, c) : vrr(width, 1, 1, 0, 0x57, d, a, c); }  // (512: vpxorq)
   void vmovupd(int width, u32 x, M m) { vrm(width, 1, 1, width == 512, 0x10, x, 0, m); }
   void vmovupd(int width, M m, u32 x) { vrm(width, 1, 1, width == 512, 0x11, x, 0, m); }
   void vbroadcastsd(int width, u32 x, M m) { vrm(width, 1, 2, width == 512, 0x19, x, 0, m); }
+  void vbroadcastss(int width, u32 x, M m) { vrm(width, 1, 2, 0, 0x18, x, 0, m); }
   // masks: each lane all ones or all zeros (256: as vcmppd makes them; 512: made from k1, and back to k1 to blend)
   // vcmppd's predicates: false when unordered (a NaN) but for O_NE
   void vcmppd(int width, int op, u32 d, u32 a, u32 c) {
@@ -200,6 +202,11 @@ template <class D> struct Asm {
   void vpmovzxbd(int width, u32 d, M m) { vrm(width, 1, 2, 0, 0x31, d, 0, m); }
   void vcvtpd2ps(int width, u32 d, u32 s) { vrr(width, 1, 1, width == 512, 0x5a, d, 0, s); }
   void vmovups(int width, M m, u32 x) { vrm(width, 0, 1, 0, 0x11, x, 0, m); }
+  void vmovups(int width, u32 x, M m) { vrm(width, 0, 1, 0, 0x10, x, 0, m); }
+  void vcanonps(int width, u32 d, u32 q, u32 t) {
+    if (width == 512) vrr(512, 0, 1, 0, 0xc2, 1, d, d), b(3), vrr(512, 1, 2, 0, 0x65, d, d, q, 1);
+    else vrr(width, 0, 1, 0, 0xc2, t, d, d), b(3), vrr(width, 1, 3, 0, 0x4a, d, d, q), b(uint8_t((t & 15) << 4));
+  }
   void vcanon(int width, u32 d, u32 q, u32 t) {
     if (width == 512) vrr(512, 1, 1, 1, 0xc2, 1, d, d), b(3), vrr(512, 1, 2, 1, 0x65, d, d, q, 1);  // vcmpunordpd k1; vblendmpd
     else vrr(width, 1, 1, 0, 0xc2, t, d, d), b(3), vblend(width, d, t, q, d);

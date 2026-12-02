@@ -648,20 +648,21 @@ struct Lower : Alloc, Asm<Lower> {
   // does nothing (the loop does every iteration).
   void vloop(Ins& i, int v) {
     const ir::VLoop& vl = f.vloops[i.k];
-    int lanes = vectorLanes, width = lanes * 64, nregs = lanes == 8 ? 32 : 16;
+    int lanes = vectorLanes * (vl.single ? 2 : 1), width = vectorLanes * 64, nregs = width == 512 ? 32 : 16;
     size_t n = vl.nodes.size();
     using VN = ir::VNode;
     auto shared = [&](size_t j) { return vl.nodes[j].op == VN::INV || vl.nodes[j].op == VN::CONST; };
-    bool neg = false, masked = false, checks = false, f32in = false, u32in = false, f32out = false;
-    std::vector<int> last(n, -1), reg(n, -1), rz(n, -1), scale(4, 3);  // scale: log2 of a base's element size
+    bool neg = false, masked = false, checks = false, floatIn = false, u32in = false, f32out = false;
+    std::vector<int> last(n, -1), reg(n, -1), rz(n, -1), scale = vl.scales();
     for (size_t j = 0; j < n; j++) {
       const VN& d = vl.nodes[j];
       for (int o : {d.a, d.b, d.c}) if (o >= 0) last[o] = (int)j;
       neg |= d.op == VN::NEG;
       masked |= d.op == VN::STORE && d.c >= 0;
       checks |= d.op == VN::CHECK;
-      f32in |= d.op == VN::LOAD && d.sub == 'f', u32in |= d.op == VN::LOAD && d.sub == 'u', f32out |= d.op == VN::STORE && d.sub == 'f';
-      if (d.op == VN::LOAD || d.op == VN::STORE) scale[d.k] = d.sub == 'b' ? 0 : d.sub && d.sub != 'd' ? 2 : 3;
+      floatIn |= d.op == VN::LOAD && (d.sub == 'f' || d.sub == 'd');
+      u32in |= d.op == VN::LOAD && d.sub == 'u';
+      f32out |= d.op == VN::STORE && d.sub == 'f' && !vl.single;
     }
     // shared registers (numbers from before the loop, constants), then one copy's: a value's register free after its
     // last use
@@ -669,13 +670,14 @@ struct Lower : Alloc, Asm<Lower> {
     for (size_t j = 0; j < n; j++) if (shared(j)) reg[j] = nshared++, rz[j] = nrz++;
     std::vector<std::pair<int, uint64_t>> consts;  // (register, bits): broadcast from the red zone, after the nodes'
     auto constant = [&](bool want, uint64_t bits) { return want ? consts.push_back({nshared, bits}), nshared++ : -1; };
-    int sign = constant(neg, 0x8000000000000000ull), qnan = constant(checks, QNAN), nan = constant(f32in, 0x7ff8000000000000ull);
-    int two32 = constant(u32in && lanes == 4, 0x41f0000000000000ull);  // 2^32 (AVX2 has no u32 to double)
+    int sign = constant(neg, vl.single ? 0x80000000ull : 0x8000000000000000ull), qnan = constant(checks, QNAN);
+    int nan = constant(floatIn, vl.single ? 0x7fc00000ull : 0x7ff8000000000000ull);
+    int two32 = constant(u32in && width == 256, 0x41f0000000000000ull);  // 2^32 (AVX2 has no u32 to double)
     nrz += (int)consts.size();
     // scratch: a masked store's (the numbers there, the lanes not stored kept), a check's, a conversion's
-    int old = masked || checks || f32out || ((f32in || u32in) && lanes == 4) ? nshared++ : -1;
+    int old = masked || checks || f32out || ((floatIn || u32in) && width == 256) ? nshared++ : -1;
     // AVX-512: masks in k registers (k2..k7; k1 is the conversions' and checks' own), a pool of their own
-    bool kmode = lanes == 8;
+    bool kmode = width == 512 && !vl.single;
     auto isMask = [&](int j) { auto o = vl.nodes[j].op; return kmode && (o == VN::CMP || o == VN::AND || o == VN::ANDN || o == VN::OR); };
     std::vector<char> busy(nregs, 0), kbusy(6, 0);
     int peak = 0, kpeak = 0;
@@ -710,8 +712,15 @@ struct Lower : Alloc, Asm<Lower> {
       mov(R10, getX(i.args[after + vl.nzero + k], R10)), alu(AND, R10, R14), alu(CMP, R10, R14), skip.push_back(jcc(E));
     for (size_t j = 0; j < n; j++) {
       const VN& d = vl.nodes[j];
-      if (d.op == VN::INV) movsd(red(rz[j]), getD(i.args[2 + vl.nbase + d.k], 0));
-      else if (d.op == VN::CONST) imm(RDI, (uint64_t)d.k), st(red(rz[j]), RDI);
+      if (d.op == VN::INV) {
+        u32 src = getD(i.args[2 + vl.nbase + d.k], 0);
+        if (vl.single) cvtsd2ss(0, src), movss(red(rz[j]), 0);
+        else movsd(red(rz[j]), src);
+      } else if (d.op == VN::CONST) {
+        uint64_t bits = (uint64_t)d.k;
+        if (vl.single) bits = std::bit_cast<uint32_t>((float)std::bit_cast<double>(bits));
+        imm(RDI, bits), st(red(rz[j]), RDI);
+      }
     }
     for (size_t k = 0; k < consts.size(); k++) imm(RDI, consts[k].second), st(red(nrz - 1 - (int)k), RDI);
     for (int j = 0; j < vl.nbase; j++) mov(BASE[j], getX(i.args[2 + j], BASE[j]));
@@ -730,10 +739,14 @@ struct Lower : Alloc, Asm<Lower> {
         done.push_back(jmp());
         for (int at : fine) patchHere(at);
       }
-    for (size_t j = 0; j < n; j++) if (rz[j] >= 0) vbroadcastsd(width, reg[j], red(rz[j]));
-    for (size_t k = 0; k < consts.size(); k++) vbroadcastsd(width, consts[k].first, red(nrz - 1 - (int)k));
-    evex = lanes == 8;  // (half vectors: f32s, i32s, bytes)
-    int half = lanes == 8 ? 256 : 128;
+    auto broadcast = [&](int dst, M m) {
+      if (vl.single) vbroadcastss(width, dst, m);
+      else vbroadcastsd(width, dst, m);
+    };
+    for (size_t j = 0; j < n; j++) if (rz[j] >= 0) broadcast(reg[j], red(rz[j]));
+    for (size_t k = 0; k < consts.size(); k++) broadcast(consts[k].first, red(nrz - 1 - (int)k));
+    evex = width == 512;
+    int half = width / 2;
     static const uint8_t PD[] = {0x58, 0x5c, 0x59, 0x5e};
     // copy c of nodes [from, to): the vectors c*lanes along, its registers c*peak along. Each copy's checks come
     // before any copy's stores (nodes [0, pre)): a check failing stops VLOOP before the copies.
@@ -748,10 +761,14 @@ struct Lower : Alloc, Asm<Lower> {
         switch (d.op) {
           case VN::LOAD:
             switch (d.sub) {
-              case 'f': vcvtps2pd(width, R(j), at(d.k)), vcanon(width, R(j), nan, old); break;
+              case 'f':
+                if (vl.single) vmovups(width, R(j), at(d.k)), vcanonps(width, R(j), nan, old);
+                else vcvtps2pd(width, R(j), at(d.k)), vcanon(width, R(j), nan, old);
+                break;
+              case 'd': vmovupd(width, R(j), at(d.k)), vcanon(width, R(j), nan, old); break;
               case 'i': vcvtdq2pd(width, R(j), at(d.k)); break;
               case 'u':
-                if (lanes == 8) vcvtudq2pd(width, R(j), at(d.k));
+                if (width == 512) vcvtudq2pd(width, R(j), at(d.k));
                 else vcvtdq2pd(width, R(j), at(d.k)), vpd(width, 0x58, old, R(j), two32), vblend(width, R(j), R(j), old, R(j));  // (2^31 up: read as negative)
                 break;
               case 'b': vpmovzxbd(half, R(j), at(d.k)), vcvtdq2pd(width, R(j), R(j)); break;
@@ -759,7 +776,8 @@ struct Lower : Alloc, Asm<Lower> {
             }
             break;
           case VN::STORE:
-            if (d.sub == 'f') vcvtpd2ps(width, old, R(d.a)), vmovups(half, at(d.k), old);
+            if (vl.single) vmovups(width, at(d.k), R(d.a));
+            else if (d.sub == 'f') vcvtpd2ps(width, old, R(d.a)), vmovups(half, at(d.k), old);
             else if (d.c < 0) vmovupd(width, at(d.k), R(d.a));
             else if (kmode) vmovupdk(at(d.k), R(d.a), K(d.c));
             else vmovupd(width, old, at(d.k)), vblend(width, old, R(d.c), R(d.a), old), vmovupd(width, at(d.k), old);
@@ -772,9 +790,15 @@ struct Lower : Alloc, Asm<Lower> {
             break;
           case VN::SEL: kmode ? kblend(R(j), K(d.a), R(d.b), R(d.c)) : vblend(width, R(j), R(d.a), R(d.b), R(d.c)); break;
           case VN::CHECK: vanyboxed(width, R(d.a), qnan, old), done.push_back(jcc(NE)); break;
-          case VN::BIN: vpd(width, PD[d.sub], R(j), R(d.a), R(d.b)); break;
+          case VN::BIN:
+            if (vl.single) vps(width, PD[d.sub], R(j), R(d.a), R(d.b));
+            else vpd(width, PD[d.sub], R(j), R(d.a), R(d.b));
+            break;
           case VN::NEG: vxorpd(width, R(j), R(d.a), sign); break;
-          case VN::SQRT: vsqrtpd(width, R(j), R(d.a)); break;
+          case VN::SQRT:
+            if (vl.single) vps(width, 0x51, R(j), 0, R(d.a));
+            else vsqrtpd(width, R(j), R(d.a));
+            break;
           default: break;
         }
       }
@@ -815,9 +839,10 @@ struct Lower : Alloc, Asm<Lower> {
     }
     u32 d = dstD(v);
     switch (i.sub) {
-      case 'd': movsd(d, mem(base, x, 3)); break;
-      case 'f': {
-        movss(d, mem(base, x, 2)), cvtss2sd(d, d), ucomisd(d, d);
+      case 'd': case 'f': {
+        if (i.sub == 'd') movsd(d, mem(base, x, 3));
+        else movss(d, mem(base, x, 2)), cvtss2sd(d, d);
+        ucomisd(d, d);
         int nan = jcc(P), back = cur();
         later([this, nan, back, d] { patchHere(nan), dimm(d, 0x7ff8000000000000ull), patchTo(jmp(), back); });
         break;
@@ -908,7 +933,7 @@ struct Lower : Alloc, Asm<Lower> {
       switch (et) {
         case 'd':
           if (set) st(mem(R11, RCX, 3), RDX), mov(RAX, RDX);
-          else ld(RAX, mem(R11, RCX, 3));
+          else movsd(0, mem(R11, RCX, 3)), ucomisd(0, 0), typeMiss.push_back(jcc(P)), movqx(RAX, 0);
           break;
         case 'f':
           if (set) cvtsd2ss(2, 2), movss(mem(R11, RCX, 2), 2), mov(RAX, RDX);
