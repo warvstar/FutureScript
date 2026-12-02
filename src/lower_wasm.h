@@ -1204,7 +1204,7 @@ struct LowerWasm : Passes {
     int splat = loop.single ? 19 : 20, eq = loop.single ? 65 : 71;
     int add = loop.single ? 228 : 240, neg = loop.single ? 225 : 237, sqrt = loop.single ? 227 : 239;
     auto simd = [&](int code) { op(0xfd), u(code); };
-    auto io = [&](int code, int align) { simd(code), u(align), u(0); };
+    auto io = [&](int code, int align, int offset = 0) { simd(code), u(align), u(offset); };
     u32 current = newLocal(I64), limit = newLocal(I64), nan = newLocal(V128);
     push(i.args[0], I64), set(current);
     push(i.args[1], I64), set(limit);
@@ -1257,59 +1257,85 @@ struct LowerWasm : Passes {
       if (loop.single) op(F32_DEMOTE_F64);
       simd(splat), set(nan);
     }
-    get(limit), i64c(lanes), op(I64_SUB), set(limit);
-    open(LOOP);
-    get(current), get(limit), op(I64_GT_S), brA(BR_IF, done);
-    vmb(), mem(I32_LOAD, 2, vo(&vm->poll)), brA(BR_IF, done);
-    for (size_t j = 0; j < loop.nodes.size(); ++j) {
-      const VN& node = loop.nodes[j];
-      bool narrow = !loop.single && node.sub == 'f';
-      switch (node.op) {
-        case VN::LOAD:
-          address((int)node.k), io(narrow ? LOAD64_ZERO : LOAD, scale[node.k]);
-          if (narrow) simd(PROMOTE);
-          if (!loop.words && canonical[j]) tee(reg[j]), get(nan), get(reg[j]), get(reg[j]), simd(eq), simd(SELECT_LANES);
-          set(reg[j]);
-          break;
-        case VN::STORE:
-          address((int)node.k), get(reg[node.a]);
-          if (node.c >= 0) {
-            if (node.b >= 0 && !canonical[node.b]) get(reg[node.b]);
-            else address((int)node.k), io(LOAD, scale[node.k]);
-            get(reg[node.c]), simd(SELECT_LANES);
-          }
-          if (narrow) simd(DEMOTE), io(STORE64_LANE, scale[node.k]), b(0);
-          else io(STORE, scale[node.k]);
-          break;
-        case VN::CMP: {
-          static constexpr int offset[] = {0, 1, 2, 4, 3, 5};
-          get(reg[node.a]), get(reg[node.b]), simd(eq + offset[node.sub - O_EQ]), set(reg[j]);
-          break;
-        }
-        case VN::AND: get(reg[node.a]), get(reg[node.b]), simd(AND), set(reg[j]); break;
-        case VN::ANDN: get(reg[node.b]), get(reg[node.a]), simd(AND_NOT), set(reg[j]); break;
-        case VN::OR: get(reg[node.a]), get(reg[node.b]), simd(OR), set(reg[j]); break;
-        case VN::SEL: get(reg[node.b]), get(reg[node.c]), get(reg[node.a]), simd(SELECT_LANES), set(reg[j]); break;
-        case VN::BIN: get(reg[node.a]), get(reg[node.b]), simd(add + node.sub), set(reg[j]); break;
-        case VN::WBIN:
-          get(reg[node.a]);
-          if (node.sub == O_SHL || node.sub == O_SHR)
-            i32c(node.k & 31), simd(node.sub == O_SHL ? 171 : node.k & 32 ? 172 : 173);
-          else {
-            static constexpr int arithmetic[] = {174, 177, 181};
-            static constexpr int bitwise[] = {AND, OR, 81};
-            get(reg[node.b]), simd(node.sub <= O_MUL ? arithmetic[node.sub] : bitwise[node.sub - O_BAND]);
-          }
-          set(reg[j]);
-          break;
-        case VN::NEG: get(reg[node.a]), simd(neg), set(reg[j]); break;
-        case VN::SQRT: get(reg[node.a]), simd(sqrt), set(reg[j]); break;
-        default: break;
+    std::vector<u32> cursor;
+    if (loop.words)
+      for (int k = 0; k < loop.nbase; ++k) {
+        cursor.push_back(newLocal(I32));
+        address(k), set(cursor.back());
       }
+    auto packet = [&](int copy) {
+      for (size_t j = 0; j < loop.nodes.size(); ++j) {
+        const VN& node = loop.nodes[j];
+        bool narrow = !loop.single && node.sub == 'f';
+        auto at = [&] {
+          if (loop.words) get(cursor[node.k]);
+          else address((int)node.k);
+        };
+        auto offset = [&] { return (copy * lanes) << scale[node.k]; };
+        switch (node.op) {
+          case VN::LOAD:
+            at(), io(narrow ? LOAD64_ZERO : LOAD, scale[node.k], offset());
+            if (narrow) simd(PROMOTE);
+            if (!loop.words && canonical[j]) tee(reg[j]), get(nan), get(reg[j]), get(reg[j]), simd(eq), simd(SELECT_LANES);
+            set(reg[j]);
+            break;
+          case VN::STORE:
+            at(), get(reg[node.a]);
+            if (node.c >= 0) {
+              if (node.b >= 0 && !canonical[node.b]) get(reg[node.b]);
+              else at(), io(LOAD, scale[node.k], offset());
+              get(reg[node.c]), simd(SELECT_LANES);
+            }
+            if (narrow) simd(DEMOTE), io(STORE64_LANE, scale[node.k], offset()), b(0);
+            else io(STORE, scale[node.k], offset());
+            break;
+          case VN::CMP: {
+            static constexpr int offset[] = {0, 1, 2, 4, 3, 5};
+            get(reg[node.a]), get(reg[node.b]), simd(eq + offset[node.sub - O_EQ]), set(reg[j]);
+            break;
+          }
+          case VN::AND: get(reg[node.a]), get(reg[node.b]), simd(AND), set(reg[j]); break;
+          case VN::ANDN: get(reg[node.b]), get(reg[node.a]), simd(AND_NOT), set(reg[j]); break;
+          case VN::OR: get(reg[node.a]), get(reg[node.b]), simd(OR), set(reg[j]); break;
+          case VN::SEL: get(reg[node.b]), get(reg[node.c]), get(reg[node.a]), simd(SELECT_LANES), set(reg[j]); break;
+          case VN::BIN: get(reg[node.a]), get(reg[node.b]), simd(add + node.sub), set(reg[j]); break;
+          case VN::WBIN:
+            get(reg[node.a]);
+            if (node.sub == O_SHL || node.sub == O_SHR)
+              i32c(node.k & 31), simd(node.sub == O_SHL ? 171 : node.k & 32 ? 172 : 173);
+            else {
+              static constexpr int arithmetic[] = {174, 177, 181};
+              static constexpr int bitwise[] = {AND, OR, 81};
+              get(reg[node.b]), simd(node.sub <= O_MUL ? arithmetic[node.sub] : bitwise[node.sub - O_BAND]);
+            }
+            set(reg[j]);
+            break;
+          case VN::NEG: get(reg[node.a]), simd(neg), set(reg[j]); break;
+          case VN::SQRT: get(reg[node.a]), simd(sqrt), set(reg[j]); break;
+          default: break;
+        }
+      }
+    };
+    u32 last = newLocal(I64);
+    auto batches = [&](int copies, int tail) {
+      int count = copies * lanes;
+      get(limit), i64c(count), op(I64_SUB), set(last);
+      open(LOOP);
+      get(current), get(last), op(I64_GT_S), brA(BR_IF, tail);
+      vmb(), mem(I32_LOAD, 2, vo(&vm->poll)), brA(BR_IF, done);
+      for (int copy = 0; copy < copies; ++copy) packet(copy);
+      for (size_t k = 0; k < cursor.size(); ++k)
+        get(cursor[k]), i32c(count << scale[k]), op(I32_ADD), set(cursor[k]);
+      get(current), i64c(count), op(I64_ADD), set(current);
+      op(BR), u(0), close();
+    };
+    if (loop.words) {
+      open(BLOCK);
+      batches(4, nest());
+      close();
     }
-    get(current), i64c(lanes), op(I64_ADD), set(current);
-    op(BR), u(0);
-    close(), close();
+    batches(1, done);
+    close();
     get(current), def(v);
   }
 
