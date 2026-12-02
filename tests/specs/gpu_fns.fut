@@ -1892,6 +1892,32 @@ test "compiled storage records share the packed field offsets and retain padding
   }
 }
 
+type CpuHalfStorage = {samples: storage<list<f16>>, records: storage<list<Half>>}
+gpu compute(3) fn cpuHalfStorage(id: ComputeIn, io: CpuHalfStorage) {
+  var x = io.samples[id.x]
+  var sum = subgroupAdd(x)
+  var record = io.records[id.x]
+  io.records[id.x] = {h: sum + 0.00048828125, v: record.v * x, n: record.n + f32(x)}
+  io.samples[id.x] = x * 3
+}
+test "compiled packed halves share layout and round subgroup results" {
+  var make = fn() {
+    var r = {h: 0.25, v: vec3h(1, 2, 3), n: 7}
+    return {samples: gpuPack(cpuHalfStorage, "CpuHalfStorage.samples", [1, 0.00048828125, -0.5]),
+            records: gpuPack(cpuHalfStorage, "CpuHalfStorage.records", [r, r, r])}
+  }
+  var a = make()
+  var b = make()
+  a.records[3] = 77
+  b.records[3] = 77
+  gpuDispatch(cpuHalfStorage, {workgroups: 1, groups: {CpuHalfStorage: a}, subgroupSize: 2})
+  gpuDispatch(cpuHalfStorage, {workgroups: 1, groups: {CpuHalfStorage: b}, subgroupSize: 2, lanes: 1})
+  expect a.samples == b.samples && a.records == b.records && a.records[3] == 77
+  var out = gpuUnpack(cpuHalfStorage, "CpuHalfStorage.records", a.records)
+  expect out[0] == {h: 1, v: vec3h(1, 2, 3), n: 8}
+  expect gpuUnpack(cpuHalfStorage, "CpuHalfStorage.samples", a.samples) == [3, 0.00146484375, -1.5]
+}
+
 type CpuGather = {table: storage<list<f32>>, output: storage<list<f32>>}
 gpu compute(8) fn cpuGather(id: ComputeIn, io: CpuGather) {
   if id.x < io.output.len() {

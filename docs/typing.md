@@ -552,7 +552,8 @@ Step 5, compiled GPU calls and dispatch
   writable storage uses the invocation's global x index. Read-only storage can also use a constant index or a remainder
   with a constant divisor. A leading length guard can shorten the range
   for a padded workgroup. Scalar, vector, matrix and struct uniforms can be Fut values or their packed bytes.
-  Packed scalars, vectors, matrices and structs use the same WGSL layout as `gpuPack` and preserve padding words.
+  Packed scalars, vectors, matrices and structs use the same WGSL layout as `gpuPack` and preserve padding.
+  This includes f16 scalars and vectors in mixed-width records.
   The compiler handles 32-bit and 64-bit atomic operations when each invocation owns its storage element.
   The same buffer loop vectorizer handles eligible arithmetic. Native worker threads can each run a checked
   range of whole workgroups. Independent ranges support subgroup IDs, election and uniform broadcast.

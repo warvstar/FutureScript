@@ -2156,7 +2156,7 @@ static V* cpuReadGroup(const Unit& u, V group, int type, V* out) {
     if (!is(value, K::Buf)) return false;
     const Buf* buf = as<Buf>(value);
     if (buf->gone || buf->et == 'd' || ((uintptr_t)buf->p & 3)) return false;
-    uint64_t count = (uint64_t)buf->n * bufElem(buf->et) / (4 * layout.stride);
+    uint64_t count = (uint64_t)buf->n * bufElem(buf->et) / layout.stride;
     if (count > UINT32_MAX) return false;
     *out++ = (V)(uintptr_t)buf->p;
     *out++ = count;
@@ -3155,7 +3155,8 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
     if (b.workgroupElements) {
       values[2 * i] = resources.words;
       values[2 * i + 1] = b.workgroupElements;
-      resources.words += (size_t)b.workgroupElements * b.layout.stride;
+      size_t bytes = (size_t)b.workgroupElements * b.layout.stride;
+      resources.words += (bytes + sizeof(W) - 1) / sizeof(W);
       resources.shared.push_back(i);
       continue;
     }
@@ -3168,7 +3169,7 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
       const Buf* buf = as<Buf>(value);
       if (buf->gone || buf->et == 'd' ||
           (binding.written && (buf->frozenView || (buf->typed & FROZEN)))) return false;
-      uint64_t bytes = (uint64_t)buf->n * bufElem(buf->et), stride = 4 * b.layout.stride;
+      uint64_t bytes = (uint64_t)buf->n * bufElem(buf->et), stride = b.layout.stride;
       uint64_t start = (uintptr_t)buf->p, extent = bytes, elements = 1;
       if (b.uniform || !isArray(binding.ty)) {
         extent = layout.sizeB(b.element);
@@ -3645,13 +3646,15 @@ bool cpuPackedLayout(const Unit& u, int type, CpuPackedLayout& out) {
   Run layout{u};
   auto leaf = [&](int t, int offset) {
     if (out.leaves.size() == MAX_CPU_LEAVES) return false;
-    out.leaves.push_back({t, offset / 4});
+    out.leaves.push_back({t, offset});
+    out.hasHalf |= t == F16;
     return true;
   };
   auto visit = [&](auto&& self, int t, int offset) -> bool {
-    if (t == F32 || isInt(t) || isWide(t)) return leaf(t, offset);
-    if (isVec(t) && !isHalfVec(t)) {
-      for (int i = 0; i < size(t); ++i) if (!leaf(F32, offset + 4 * i)) return false;
+    if (t == F32 || t == F16 || isInt(t) || isWide(t)) return leaf(t, offset);
+    if (isVec(t)) {
+      int type = elemOf(t), bytes = layout.sizeB(type);
+      for (int i = 0; i < size(t); ++i) if (!leaf(type, offset + bytes * i)) return false;
     } else if (isMat(t)) {
       int column = vecOf(F32, size(t)), stride = layout.strideB(column);
       for (int i = 0; i < size(t); ++i) if (!self(self, column, offset + i * stride)) return false;
@@ -3666,7 +3669,7 @@ bool cpuPackedLayout(const Unit& u, int type, CpuPackedLayout& out) {
     return true;
   };
   if (isAtomic(type) ? !leaf(atomicOf(type), 0) : !visit(visit, type, 0)) return false;
-  out.stride = layout.strideB(type) / 4;
+  out.stride = layout.strideB(type);
   return out.stride > 0 && !out.leaves.empty();
 }
 void frames(Unit& u) {
@@ -3717,7 +3720,8 @@ V rt_gpuSync(V* args, uint64_t mode) {
       const gpu::W* known = ctx.met.of(at, lane);
       size_t a = 0;
       gpu::cpuLeaves(ctx.unit, n.ty, [&](int type) {
-        args[a++] = gpu::cpuLeaf(type, *known++);
+        gpu::W bits = *known++;
+        args[a++] = gpu::cpuLeaf(type, type == gpu::F16 ? gpu::roundHalf(bits) : bits);
         return true;
       });
     }
@@ -3801,6 +3805,17 @@ V rt_gpuTexture(V* args, uint64_t mode) {
 }
 
 V rt_gpumath(V a, V b, V c, V op) {
+  if (op == gpu::MATH_LOAD_HALF || op == gpu::MATH_STORE_HALF) {
+    auto* p = (uint8_t*)(uintptr_t)a + b;
+    uint16_t bits;
+    if (op == gpu::MATH_STORE_HALF) {
+      bits = gpu::halfOf((float)num(c));
+      memcpy(p, &bits, sizeof bits);
+      return NIL;
+    }
+    memcpy(&bits, p, sizeof bits);
+    return gpu::cpuLeaf(gpu::F16, gpu::B(gpu::half(bits)));
+  }
   if (op & gpu::MATH_CONVERT) {
     int from = (int)(op >> 8 & 255), to = (int)(op >> 16 & 255);
     gpu::W input[2], output[2];

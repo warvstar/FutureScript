@@ -245,11 +245,11 @@ struct CpuLowering {
     return v;
   }
   int storageStart(const Buffer& buffer, int index) {
-    int stride = buffer.binding.layout.stride;
+    int stride = buffer.binding.layout.stride / buffer.binding.layout.addressUnit();
     return stride == 1 ? index : bits(O_MUL, index, integer(stride));
   }
-  int storageWord(int start, int word) {
-    return word ? bits(O_ADD, start, integer(word)) : start;
+  int storageOffset(const Buffer& buffer, int start, int offset) {
+    return offset ? bits(O_ADD, start, integer(offset / buffer.binding.layout.addressUnit())) : start;
   }
   static uint8_t storageType(int type) { return type == F32 ? 'f' : type == I32 ? 'i' : 'u'; }
   int meeting(uint64_t mode, std::vector<int> args = {}) {
@@ -257,27 +257,36 @@ struct CpuLowering {
     return ir.add({.op = ir::COLLECT, .sub = H_GPUSYNC, .k = (int64_t)mode, .args = std::move(args)});
   }
   int loadStorage(const Buffer& buffer, int type, int at) {
-    uint8_t et = storageType(type);
-    auto word = [&](int index) {
-      int v = ir.add({.op = ir::ELEM, .ty = ir::NUM, .sub = et, .flags = 1, .a = buffer.base, .b = index});
-      return et == 'f' ? v : unary(ir::INTOF, v);
-    };
-    int lo = word(at);
-    if (isWide(type)) {
-      int hi = word(bits(O_ADD, at, integer(1)));
-      lo = bits(O_BOR, lo, bits(O_SHL, hi, integer(32)));
+    int value;
+    if (type == F16) value = typedArgument(helper(H_GPUMATH, {buffer.base, at, -1, integer(MATH_LOAD_HALF)}), F16);
+    else {
+      if (buffer.binding.layout.hasHalf) at = bits(O_SHR, at, integer(2), true);
+      uint8_t et = storageType(type);
+      auto word = [&](int index) {
+        int v = ir.add({.op = ir::ELEM, .ty = ir::NUM, .sub = et, .flags = 1, .a = buffer.base, .b = index});
+        return et == 'f' ? v : unary(ir::INTOF, v);
+      };
+      value = word(at);
+      if (isWide(type)) {
+        int hi = word(bits(O_ADD, at, integer(1)));
+        value = bits(O_BOR, value, bits(O_SHL, hi, integer(32)));
+      }
     }
-    if (!coordinated) return lo;
-    return typedArgument(meeting(CPU_SYNC_READ, {lo}), type);
+    if (!coordinated) return value;
+    return typedArgument(meeting(CPU_SYNC_READ, {value}), type);
   }
   void storeStorage(const Buffer& buffer, int type, int at, int value) {
     int muted = !coordinated ? -1 : ir.branch({.sub = ir::C_NEBITS, .a = meeting(CPU_SYNC_WRITE), .k = 0});
-    auto word = [&](int index, int v) {
-      ir.add({.op = ir::SETELEM, .sub = storageType(type), .flags = 1,
-              .a = buffer.base, .b = index, .args = {v}});
-    };
-    word(at, value);
-    if (isWide(type)) word(bits(O_ADD, at, integer(1)), bits(O_SHR, value, integer(32), true));
+    if (type == F16) helper(H_GPUMATH, {buffer.base, at, value, integer(MATH_STORE_HALF)});
+    else {
+      if (buffer.binding.layout.hasHalf) at = bits(O_SHR, at, integer(2), true);
+      auto word = [&](int index, int v) {
+        ir.add({.op = ir::SETELEM, .sub = storageType(type), .flags = 1,
+                .a = buffer.base, .b = index, .args = {v}});
+      };
+      word(at, value);
+      if (isWide(type)) word(bits(O_ADD, at, integer(1)), bits(O_SHR, value, integer(32), true));
+    }
     if (muted >= 0) ir.label(std::array<int, 1>{muted});
   }
   Value synchronize(const Node& n, int node) {
@@ -348,7 +357,7 @@ struct CpuLowering {
     int start = storageStart(resource, index);
     Value out;
     for (const auto& leaf : resource.binding.layout.leaves)
-      out.push_back(loadStorage(resource, leaf.type, storageWord(start, leaf.word)));
+      out.push_back(loadStorage(resource, leaf.type, storageOffset(resource, start, leaf.offset)));
     return out;
   }
   void writePacked(const Buffer& resource, int index, const Value& value) {
@@ -356,7 +365,7 @@ struct CpuLowering {
     const auto& leaves = resource.binding.layout.leaves;
     if (leaves.size() != value.size()) { unsupported(); return; }
     for (size_t i = 0; i < leaves.size(); ++i)
-      storeStorage(resource, leaves[i].type, storageWord(start, leaves[i].word), value[i]);
+      storeStorage(resource, leaves[i].type, storageOffset(resource, start, leaves[i].offset), value[i]);
   }
   Value derivative(int node, const Value& input, int count) {
     if (invocation >= 0) return unsupportedValue();

@@ -100,6 +100,7 @@ inline bool implicitLod(int b) { return b == B_TSAMPLE || b == B_TSAMPLE_BIAS; }
 inline bool isMath(int b) { return b >= B_SQRT && b <= B_FRACT; }
 inline constexpr int MATH_I32 = 256;
 inline constexpr int MATH_CONVERT = 1 << 24;
+inline constexpr int MATH_LOAD_HALF = 1 << 25, MATH_STORE_HALF = 1 << 26;
 inline constexpr int QUAD_GRADIENT = 1 << 17;
 inline constexpr int TEXTURE_LOOKUP = 1 << 18, TEXTURE_TABLE_SLOT = 1 << 19;
 
@@ -193,8 +194,13 @@ inline bool cpuExpanded(const Fn& f) {
   for (int t : f.types) if (!cpuScalar(t)) return true;
   return false;
 }
-struct CpuPackedLeaf { int type, word; };
-struct CpuPackedLayout { int stride = 0; std::vector<CpuPackedLeaf> leaves; };
+struct CpuPackedLeaf { int type, offset; };  // byte offset within a packed element
+struct CpuPackedLayout {
+  int stride = 0;  // in bytes
+  bool hasHalf = false;
+  std::vector<CpuPackedLeaf> leaves;
+  int addressUnit() const { return hasHalf ? 1 : 4; }
+};
 bool cpuPackedLayout(const Unit& u, int type, CpuPackedLayout& out);
 inline bool cpuImageBinding(const Binding& b) { return b.space == TEX_FLOAT || b.space == TEX_UNFILTERABLE || b.space == TEX_UINT; }
 inline bool cpuSamplerBinding(const Binding& b) { return b.space == SAMPLER_FILTERING || b.space == SAMPLER_NONFILTERING; }
