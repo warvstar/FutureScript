@@ -1,4 +1,6 @@
 // Inspect float attachment bytes and storage effects outside a test transaction.
+import "std/math"
+
 type Clip = {position: vec4f}
 type Hits = {values: storage<list<u32>>}
 
@@ -10,14 +12,14 @@ gpu fragment fn paintBits(f: FragmentIn, hits: Hits): vec4f {
   var index = u32(f.coord.x) + 4 * u32(f.coord.y)
   hits.values[index] += 1
   if f.coord.x > 2.0 { discard }
-  return vec4f(f32FromBits(0xffa12345), f32FromBits(0x80000000), 0.75, 1)
+  return vec4f(math.abs(f32FromBits(0xffa12345)), f32FromBits(0x80000000), 0.75, f32(u32(f.coord.x) + 1))
 }
 
 var counts = u32s(16)
 var pic = gpuDraw({vertex: cover, fragment: paintBits, count: 3, width: 4, height: 4,
                    targets: ["rgba32float"], groups: {Hits: {values: counts}}, lanes: 4})
 var bits = pic.colors[0].levels[0].as(u32s)
-print([bits[0], bits[1], bits[2], bits[3], bits[8], bits[11]])  // expect: [4288750405, 2147483648, 1061158912, 1065353216, 0, 1065353216]
+print([bits[0], bits[1], bits[2], bits[3], bits[7], bits[8], bits[11]])  // expect: [2141266757, 2147483648, 1061158912, 1065353216, 1073741824, 0, 1065353216]
 print(counts)  // expect: u32s[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
 
 var first = {coord: vec4f(0.5, 0.5, 0, 1), front: true}

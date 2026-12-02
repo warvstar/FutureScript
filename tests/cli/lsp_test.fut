@@ -180,8 +180,7 @@ test "fut lsp: diagnostics, hover, completion, outlines, imports, std, gpu warni
   expect errors[0].code == "gpu-uniformity" && errors[0].severity == 1
   expect errors[0].range.start == {line: 3, character: 15}
   c.change(lsp.uri(gpu), 4, "gpu compute(4) fn f(c: ComputeIn) \{ var bits: u32 = f32Bits(f32(c.x) + 1) }\n")
-  var dispatchNotes = c.diagnostics(lsp.uri(gpu), 4)
-  expect len(dispatchNotes) == 1 && dispatchNotes[0].code == "gpu-cpu" && dispatchNotes[0].message.has("CPU dispatch")
+  expect c.diagnostics(lsp.uri(gpu), 4) == []
   c.change(lsp.uri(gpu), 5, "type Io = \{input: storage<list<f32>>, output: storage<list<f32>>}\n" +
     "gpu compute(4) fn f(c: ComputeIn, io: Io) \{ var color = io.input[c.x] io.output[c.x] = color * 2 }\n")
   expect c.diagnostics(lsp.uri(gpu), 5) == []

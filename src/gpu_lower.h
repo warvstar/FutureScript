@@ -660,7 +660,12 @@ struct CpuLowering {
     if (constantFloat(index)) return observed;
     if (n.op == LOCAL && frames.size() <= 1 && (size_t)n.a < orderedFloatLocals.size())
       return orderedFloatLocals[n.a];
-    if (n.op == BUILTIN && n.a == B_FROM_BITS) return true;
+    if (n.op == BUILTIN)
+      return n.a == B_FROM_BITS || (observed && n.nk == 1 && isMath(n.a) && canReadFloatBits(unit.kid(n, 0), true));
+    if (observed && n.op == CONV) {
+      int from = unit.nodes[unit.kid(n, 0)].ty;
+      return isInt(from) || isWide(from);
+    }
     if (n.op == NEG) return canReadFloatBits(unit.kid(n, 0), observed);
     if (n.op == SELECT) return canReadFloatBits(unit.kid(n, 1), observed) && canReadFloatBits(unit.kid(n, 2), observed);
     if (observed && n.op == BIN) {
@@ -685,7 +690,18 @@ struct CpuLowering {
     if (constantFloat(index))
       return integer(std::bit_cast<uint32_t>((float)std::bit_cast<double>(cpuScalarConstant(unit, index))));
     if (n.op == LOCAL) return loadOrdered(orderedLocalColumn(n.a), U32);
-    if (n.op == BUILTIN) return scalarExpression(unit.kid(n, 0));
+    if (n.op == BUILTIN) {
+      int operand = unit.kid(n, 0);
+      if (n.a == B_FROM_BITS) return scalarExpression(operand);
+      int value = readFloatBits(operand), zero = integer(0);
+      return helper(H_GPUMATH, {value, zero, zero, integer(MATH_F32_BUILTIN_BITS | n.a)});
+    }
+    if (n.op == CONV) {
+      // An integer conversion cannot produce a NaN. The rounded number can
+      // pass through the ordinary float representation before its bitcast.
+      int value = evaluate(index).front();
+      return helper(H_GPUMATH, {value, -1, -1, integer(B_BITS)});
+    }
     if (n.op == NEG) return bits(O_BXOR, readFloatBits(unit.kid(n, 0)), integer(0x80000000));
     if (n.op == BIN) {
       int left = readFloatBits(unit.kid(n, 0)), right = readFloatBits(unit.kid(n, 1));
