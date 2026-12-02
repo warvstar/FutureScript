@@ -153,3 +153,84 @@ test "a spawned isolate's globals don't take their buffers" {
   G[0] = 5
   expect G[0] == 5
 }
+
+test "buffer views reinterpret an aligned range and share writes" {
+  var bytes = u8s([9, 8, 7, 6, 1, 2, 3, 4, 0, 0, 0, 0])
+  var words = bytes.as(u32s, 4, 2)
+  expect typeOf(words) == "u32s" && words[0] == 0x04030201
+  words[1] = 0x3f800000
+  expect bytes.as(f32s, 8)[0] == 1
+  expect words.as(u8s, 4)[3] == 63
+  expect words.as(u32s) == words && bytes.as(u8s, 12, 0).len() == 0
+  expect err(fn() { words.as(f64s, 0, 1) }).has("aligned to 8")
+  expect err(fn() { bytes.as(u32s, 4, 3) }).has("element count")
+  expect err(fn() { u8s(5).as(u32s) }).has("pass the element count")
+  expect err(fn() { bytes.as(u32s, 4.5) }).has("byte offset")
+  expect err(fn() { bytes.as(len) }).has("buffer constructor")
+  var readonly = freeze(bytes).as(u32s, 4)
+  expect readonly[1] == 0x3f800000
+  expect err(fn() { readonly[1] = 0 }).has("frozen")
+}
+
+test "overlapping buffer views roll back in write order" {
+  var bytes = u8s([1, 2, 3, 4, 5, 6, 7, 8])
+  var words = bytes.as(u32s)
+  try {
+    atomic {
+      bytes[0] = 9
+      atomic { words[0] = 0 }
+      bytes[1] = 10
+      throw "rollback"
+    }
+  } catch e { }
+  expect bytes == u8s([1, 2, 3, 4, 5, 6, 7, 8])
+}
+
+test "moving a view invalidates all sender aliases and preserves the receiver views" {
+  var bytes = u8s(12)
+  var words = bytes.as(u32s, 4)
+  var extra = bytes.as(f32s, 8)
+  var c = channel(1)
+  c.send({bytes: bytes, words: words})
+  expect err(fn() { bytes.len() }).has("was sent")
+  expect err(fn() { words[0] }).has("was sent")
+  expect err(fn() { extra.fill(1) }).has("was sent")
+  var m = c.recv()
+  m.words[1] = 0x3f800000
+  expect m.bytes.as(f32s, 8)[0] == 1
+  expect m.words.len() == 2 && m.bytes.len() == 12
+  var task = spawn fillWith(m.words, 7)
+  var result = task.join()
+  expect task.join() == result
+  c.send(result)
+  expect err(fn() { task.join() }).has("already received")
+  expect c.recv() == u32s([7, 7])
+}
+
+fn shiftAdd(src: f32s, dst: f32s, n: num) {
+  for i in 0..n { dst[i] = src[i] + 1 }
+}
+
+test "an optimized loop handles overlapping views in scalar order" {
+  var a = f32s(128)
+  var b = f32s(128)
+  for r in 0..2500 { shiftAdd(a, b, 128) }
+  shiftAdd(a.as(f32s, 0, 127), a.as(f32s, 4), 127)
+  expect a[127] == 127 && a[31] == 31 && a[0] == 0
+}
+
+test "parallel for can write a view at its own index" {
+  var bytes = u8s(24)
+  var first = bytes.as(u32s, 0, 3)
+  var last = bytes.as(u32s, 12, 3)
+  var same = bytes.as(i32s, 0, 3)
+  parallel for i in 0..3 { first[i] = i + 1  last[i] = same[i] * 10 }
+  expect first == u32s([1, 2, 3]) && last == u32s([10, 20, 30])
+  var shifted = bytes.as(u32s, 4, 3)
+  expect err(fn() {
+    parallel for i in 0..3 { first[i] = 1  shifted[i] = 2 }
+  }).has("overlaps another written buffer view")
+  expect err(fn() {
+    parallel for i in 0..3 { first[i] = bytes[i] }
+  }).has("different offset or element width")
+}

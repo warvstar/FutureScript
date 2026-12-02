@@ -10,17 +10,27 @@
 #include <cmath>
 #include <cstring>
 
+static_assert(std::endian::native == std::endian::little);
 struct BufData {
   std::atomic<int> rc{1};
-  std::atomic<const void*> holder;  // the isolate whose handles may use it; null while a message carries it
-  std::atomic<bool> writing{false};  // a parallel for's body writes it (its isolates' handles reach only [i])
+  Mutex transfer;
+  const void* holder;  // null while a message carries it
+  uint64_t move = 0;   // a task may retain old results after the receiver has moved the buffer again
+  Buf* handles = nullptr;  // owning isolate only; borrowed worker handles retain the data without joining this list
   char et;
   size_t n;
   uint8_t* d;
 };
 
 namespace {
-void point(Buf* b, BufData* s) { b->s = s, b->p = s ? s->d : nullptr, b->n = s ? s->n : 0; }
+enum { LIVE, SENT, ELSEWHERE, AT, AT_ALIAS, READONLY };
+void unlink(Buf* b) {
+  if (!b->previous) return;
+  *b->previous = b->next;
+  if (b->next) b->next->previous = b->previous;
+  b->previous = nullptr;
+  b->next = nullptr;
+}
 BufData* alloc(char et, size_t n) {
   if (n > (1ull << 31)) ERR("@argument %s(): %zu elements is more than a buffer holds (2^31)", bufName(et), n);
   uint8_t* d = (uint8_t*)calloc(n ? n : 1, bufElem(et));
@@ -32,15 +42,26 @@ BufData* alloc(char et, size_t n) {
 void release(BufData* s) {
   if (s && s->rc.fetch_sub(1, std::memory_order_acq_rel) == 1) free(s->d), delete s;
 }
-V handle(BufData* s) {
+V handle(BufRef ref, bool owner = true) {
   Buf* b = make<Buf>();
-  b->et = s->et, point(b, s);
+  BufData* s = ref.data;
+  b->et = ref.et, b->s = s, b->p = s->d + ref.offset, b->n = ref.length;
+  uint64_t hash = (uintptr_t)s + 0x9E3779B97F4A7C15ull * (ref.offset + 1);
+  hash ^= ref.length * 0xBF58476D1CE4E5B9ull + (unsigned char)ref.et;
+  b->hash = (u32)(hash ^ (hash >> 32));
+  if (owner) {
+    b->next = s->handles;
+    if (b->next) b->next->previous = &b->next;
+    b->previous = &s->handles;
+    s->handles = b;
+  }
   return box(b);
 }
-enum { LIVE, SENT, ELSEWHERE, AT };
+V handle(BufData* s) { return handle({s, 0, s->n, s->et}); }
 Buf* live(V v) {  // a handle that still reaches its buffer
   Buf* b = as<Buf>(v);
   if (b->gone == AT) ERR("@parallel a parallel for's body writes this buffer, so it may reach it only at [i] (its own iteration's element)");
+  if (b->gone == AT_ALIAS) ERR("@parallel this view overlaps a buffer written by the parallel for at a different offset or element width");
   if (b->gone == SENT) ERR("@send this buffer was sent to another isolate: sending a buffer moves it (send back what you still need)");
   if (b->gone == ELSEWHERE) ERR("@send this buffer belongs to another isolate: a spawned isolate's globals don't take their buffers (pass one as an argument to move it)");
   return b;
@@ -50,29 +71,37 @@ size_t whole(V i, size_t n) {  // b[i]: as a list's index (rt.cpp's INDEX)
   ERR("@index index %s out of range (len %zu)%s", toStr(i).c_str(), n,
       isNum(i) && num(i) < 0 ? "; use b[b.len() - 1] for the last element" : "");
 }
+template <class T> T readElement(const uint8_t* p, size_t i) {
+  T result;
+  memcpy(&result, p + i * sizeof(T), sizeof(T));
+  return result;
+}
+template <class T> void writeElement(uint8_t* p, size_t i, T value) {
+  memcpy(p + i * sizeof(T), &value, sizeof(T));
+}
 V read(char et, const uint8_t* p, size_t i) {
   switch (et) {
-    case 'd': return box(((const double*)p)[i]);
-    case 'f': return box((double)((const float*)p)[i]);
-    case 'u': return box((double)((const uint32_t*)p)[i]);
-    case 'i': return box((double)((const int32_t*)p)[i]);
+    case 'd': return box(readElement<double>(p, i));
+    case 'f': return box((double)readElement<float>(p, i));
+    case 'u': return box((double)readElement<uint32_t>(p, i));
+    case 'i': return box((double)readElement<int32_t>(p, i));
     default: return box((double)p[i]);
   }
 }
 void put(char et, uint8_t* p, size_t i, V v) {  // checked
   if (!isNum(v)) ERR("@type cannot store %s in %s: it holds numbers", typeName(v), bufName(et));
   double d = num(v);
-  if (et == 'd') return void(((double*)p)[i] = d);
-  if (et == 'f') return void(((float*)p)[i] = (float)d);
+  if (et == 'd') return writeElement(p, i, d);
+  if (et == 'f') return writeElement(p, i, (float)d);
   double lo = et == 'i' ? -2147483648.0 : 0, hi = et == 'u' ? 4294967295.0 : et == 'i' ? 2147483647.0 : 255;
   if (!(d >= lo && d <= hi && d == std::trunc(d)))
     ERR("@type cannot store %s in %s: it holds whole numbers from %.0f to %.0f", toStr(v).c_str(), bufName(et), lo, hi);
-  if (et == 'u') ((uint32_t*)p)[i] = (uint32_t)d;
-  else if (et == 'i') ((int32_t*)p)[i] = (int32_t)d;
+  if (et == 'u') writeElement(p, i, (uint32_t)d);
+  else if (et == 'i') writeElement(p, i, (int32_t)d);
   else p[i] = (uint8_t)d;
 }
 size_t own(Buf* h, V i) {  // a parallel for's handle on a buffer its body writes: b[i] only at the iteration's i
-  size_t at = whole(i, h->s->n);
+  size_t at = whole(i, h->lentLength);
   if (num(i) != parAt)
     ERR("@parallel a parallel for's body writes this buffer, so it may reach it only at [i] (here i is %s, and the index %s)",
         toStr(box(parAt)).c_str(), toStr(i).c_str());
@@ -147,6 +176,36 @@ V b_text(V b) {  // b.text(): a str of b's bytes, as they are (no decoding)
   return box(newStr(std::string_view((const char*)h->p, h->n * bufElem(h->et))));
 }
 V b_bytes(V b) { Buf* h = live(b); return box((double)(h->n * bufElem(h->et))); }
+V b_as(V b, V kind, V at, V length) {
+  Buf* source = live(b);
+  BufRef ref = bufView(b);
+  char et = 0;
+  for (char candidate : {'b', 'i', 'u', 'f', 'd'}) {
+    Global* builtin = findGlobal(intern(bufName(candidate)));
+    if (kind == box(builtin->o)) { et = candidate; break; }
+  }
+  if (!et) ERR("@argument as() expects a buffer constructor: u8s, i32s, u32s, f32s or f64s");
+  size_t bytes = ref.length * bufElem(ref.et), elem = bufElem(et);
+  auto count = [](V v, size_t limit, const char* what) {
+    if (!isNum(v) || !(num(v) >= 0 && num(v) <= (double)limit && num(v) == std::trunc(num(v))))
+      ERR("@argument as(): %s must be a whole number from 0 to %zu, got %s", what, limit, toStr(v, true).c_str());
+    return (size_t)num(v);
+  };
+  size_t offset = at == NIL ? 0 : count(at, bytes, "byte offset");
+  if ((ref.offset + offset) % elem) ERR("@argument as(): the start of a %s view must be aligned to %zu bytes", bufName(et), elem);
+  size_t remaining = bytes - offset;
+  if (length == NIL && remaining % elem)
+    ERR("@argument as(): %zu bytes remain, which isn't a whole number of %s elements; pass the element count", remaining, bufName(et));
+  size_t n = length == NIL ? remaining / elem : count(length, remaining / elem, "element count");
+  if (n > (1ull << 31)) ERR("@argument as(): %zu elements is more than a buffer holds (2^31)", n);
+  bool readonly = source->typed & FROZEN;
+  bool frozen = source->frozenView || gcFrozen(source);
+  ref.data->rc.fetch_add(1, std::memory_order_relaxed);
+  V result = handle({ref.data, ref.offset + offset, n, et}, !readonly);
+  if (readonly) obj(result)->typed |= FROZEN;
+  as<Buf>(result)->frozenView = frozen;
+  return result;
+}
 }  // namespace
 
 Buf* newBuf(char et, size_t n) { return as<Buf>(handle(alloc(et, n))); }
@@ -154,7 +213,7 @@ const char* bufName(char et) { return et == 'd' ? "f64s" : et == 'f' ? "f32s" : 
 V bufGet(const Buf* b, size_t i) { return read(b->et, b->p, i); }
 V bufIndex(V b, V i) {
   Buf* h = as<Buf>(b);
-  if (h->gone == AT) return read(h->et, h->s->d, own(h, i));
+  if (h->gone == AT) return read(h->et, h->p, own(h, i));
   h = live(b);
   return bufGet(h, whole(i, h->n));
 }
@@ -163,61 +222,108 @@ V bufStore(V b, V i, V v) {
   if (h->gone == AT) {
     size_t at = own(h, i);
     if (vm->txn) ERR("@parallel a parallel for's body can't write its buffer inside atomic { } (write it after the block)");
-    return put(h->et, h->s->d, at, v), v;
+    return put(h->et, h->p, at, v), v;
   }
   h = live(b);
   return put(h->et, h->p, whole(i, h->n), v), v;
 }
 Buf* bufLive(V b) { return live(b); }
-size_t bufLength(V b) { return as<Buf>(b)->gone == AT ? as<Buf>(b)->s->n : live(b)->n; }
+size_t bufLength(V b) {
+  Buf* h = as<Buf>(b);
+  return h->gone == AT || h->gone == AT_ALIAS ? h->lentLength : live(b)->n;
+}
 uint8_t* bufBytes(V b) { return live(b)->p; }
-void bufFree(Obj* o) { release(((Buf*)o)->s), point((Buf*)o, nullptr); }
-BufData* bufTake(Obj* o) {
+void bufFree(Obj* o) {
+  Buf* b = (Buf*)o;
+  unlink(b);
+  release(std::exchange(b->s, nullptr));
+}
+BufRef bufView(V v) {
+  Buf* b = live(v);
+  return {b->s, (size_t)(b->p - b->s->d), b->n, b->et};
+}
+BufRef bufTake(Obj* o) {
   Buf* b = live(box(o));
   if (o->typed & FROZEN) ERR("@parallel a parallel for's body can't send a buffer from outside it");
   if (vm->txn) ERR("@atomic a buffer can't be sent inside atomic { }: sending moves it, which can't be undone (send it after the block)");
-  return b->s->rc.fetch_add(1, std::memory_order_relaxed), b->s;
+  b->s->rc.fetch_add(1, std::memory_order_relaxed);
+  BufRef ref = bufView(box(o));
+  Locked lock(ref.data->transfer);
+  ref.move = ref.data->move + 1;
+  return ref;
 }
 void bufSent(Obj* o) {
   Buf* b = (Buf*)o;
-  if (b->gone) return;  // (the same handle twice in one message)
-  b->s->holder.store(nullptr, std::memory_order_release);
-  release(b->s), point(b, nullptr), b->gone = SENT;
+  if (b->gone) return;  // another view in the message already moved this backing
+  BufData* s = b->s;
+  Locked lock(s->transfer);
+  while (Buf* alias = s->handles) {
+    bufFree(alias);
+    alias->p = nullptr, alias->n = 0, alias->gone = SENT;
+  }
+  s->move++;
+  s->holder = nullptr;
 }
-V bufGive(BufData* s) {
-  const void *me = isolateId(), *none = nullptr;
-  if (!s->holder.compare_exchange_strong(none, me) && none != me)
+V bufGive(BufRef ref) {
+  BufData* s = ref.data;
+  const void* me = isolateId();
+  bool claim;
+  {
+    Locked lock(s->transfer);
+    claim = ref.move == s->move && (!s->holder || s->holder == me);
+    if (claim) s->holder = me;
+  }
+  if (!claim)
     ERR("@send this buffer was already received by another isolate (a task's result holding one can be joined by one isolate)");
   s->rc.fetch_add(1, std::memory_order_relaxed);
-  return handle(s);
+  return handle(ref);
 }
 V bufElsewhere() {
   Buf* b = make<Buf>();
-  point(b, nullptr), b->gone = ELSEWHERE;
+  b->gone = ELSEWHERE;
   return box(b);
 }
 void bufRelease(BufData* s) { release(s); }
-BufData* bufShare(Obj* o) {
-  Buf* b = live(box(o));
-  return b->s->rc.fetch_add(1, std::memory_order_relaxed), b->s;
+bool bufEqual(const Buf* a, const Buf* b) {
+  return a->s && a->s == b->s && a->p == b->p && a->et == b->et
+         && (a->gone ? a->lentLength : a->n) == (b->gone ? b->lentLength : b->n);
 }
-BufData* bufWriting(Obj* o, bool on) {
-  BufData* s = on ? live(box(o))->s : ((Buf*)o)->s;
-  if (s) s->writing.store(on, std::memory_order_relaxed);  // (the isolates it is lent to start after: their start orders it)
-  return s;
+static bool overlaps(BufRef a, BufRef b) {
+  return a.data == b.data && a.length && b.length && a.offset < b.offset + b.length * bufElem(b.et)
+         && b.offset < a.offset + a.length * bufElem(a.et);
 }
-V bufLend(BufData* s) {
-  s->rc.fetch_add(1, std::memory_order_relaxed);
-  if (!s->writing.load(std::memory_order_relaxed)) {
-    V h = handle(s);
-    return obj(h)->typed |= FROZEN, h;
+bool bufParallelCompatible(BufRef a, BufRef b) {
+  return !overlaps(a, b) || (a.offset == b.offset && bufElem(a.et) == bufElem(b.et));
+}
+BufRef bufShare(Obj* o, const std::vector<BufRef>& writes) {
+  BufRef ref = bufView(box(o));
+  ref.access = READONLY;
+  for (BufRef w : writes) {
+    if (!overlaps(ref, w)) continue;
+    if (!bufParallelCompatible(ref, w)) {
+      ref.access = AT_ALIAS;
+      break;
+    }
+    ref.access = AT;
   }
-  Buf* b = make<Buf>();  // n 0 here, so compiled code's b[i] always calls bufIndex / bufStore
-  b->et = s->et, point(b, nullptr), b->s = s, b->gone = AT;
-  return box(b);
+  ref.data->rc.fetch_add(1, std::memory_order_relaxed);
+  return ref;
+}
+V bufLend(BufRef ref) {
+  ref.data->rc.fetch_add(1, std::memory_order_relaxed);
+  V result = handle(ref, false);
+  Buf* b = as<Buf>(result);
+  if (ref.access == READONLY) b->typed |= FROZEN;
+  else {
+    b->gone = ref.access;
+    b->lentLength = b->n;
+    b->n = 0;  // compiled indexing takes the checked path
+  }
+  return result;
 }
 void bufInit() {
   native<n_buf<'d'>>("f64s"), native<n_buf<'f'>>("f32s"), native<n_buf<'u'>>("u32s"), native<n_buf<'i'>>("i32s"), native<n_buf<'b'>>("u8s");
   method<b_fill>(K::Buf, intern("fill")), method<b_toList>(K::Buf, intern("toList")), method<b_slice>(K::Buf, intern("slice")),
       method<b_bytes>(K::Buf, intern("bytes")), method<b_text>(K::Buf, intern("text"));
+  method<b_as>(K::Buf, intern("as"), 2);
 }

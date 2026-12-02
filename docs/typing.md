@@ -516,6 +516,15 @@ Step 4, slice 6 (matrix values)
   converts at a matrix parameter or store. Plain arithmetic on legacy lists of columns retains its behavior.
 - Packing, JSON, freeze, isolate messages and image serialization handle the matrix value kind.
 
+Step 6, buffer views
+- `b.as(u32s, at?, n?)` shares the backing allocation. The byte offset is relative to the current view.
+  The start must be aligned, and an omitted element count consumes all remaining bytes if they fit exactly.
+- A send invalidates every sender view and preserves the offset, length and element type of each view sent.
+  Atomic rollback restores overlapping writes in reverse order. Parallel writes to overlapping views require
+  the same offset and element width so each iteration owns the same bytes through either view.
+- The x86-64 vectorizer checks address ranges and element widths. Store-to-load forwarding already clears
+  all cached element reads on an element store.
+
 ## Migration
 
 | Change | What it breaks here | Tool |

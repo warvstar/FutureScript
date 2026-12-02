@@ -95,7 +95,8 @@ void txnAbort() {
   if (levels.empty()) return;
   Level& l = levels.back();
   if (l.stm) sharedAbort();
-  for (auto& s : l.saved) restore(s);
+  // Views may overlap. Restore the earliest saved bytes last.
+  for (auto it = l.saved.rbegin(); it != l.saved.rend(); ++it) restore(*it);
   std::copy(l.globals.begin(), l.globals.end(), vm->globals);
   for (auto& a : l.after) a.drop(a.p);
   levels.pop_back(), depthChanged();
@@ -104,7 +105,8 @@ void txnAfter(void (*run)(void*), void (*drop)(void*), void* p) { levels.back().
 void txnUnwind(u32 depth) { while (levels.size() > depth) txnAbort(); }
 void touchSlow(Obj* o) {
   if (o->typed & FROZEN) {
-    if (gcFrozen(o)) ERR("@frozen this %s is frozen (freeze() made it), so it never changes: thaw() gives a copy you may change", typeName(box(o)));
+    if (gcFrozen(o) || (o->kind == K::Buf && ((Buf*)o)->frozenView))
+      ERR("@frozen this %s is frozen (freeze() made it), so it never changes: thaw() gives a copy you may change", typeName(box(o)));
     if (o->kind == K::Buf)
       ERR("@parallel a parallel for's body can't change this buffer: it writes only buffers it names, as name[i] = ... in the body itself, and each only at [i]");
     ERR("@parallel a parallel for's body can't change this %s, from outside it: each iteration has a frozen copy (write each result to a buffer at [i])",

@@ -411,7 +411,7 @@ static void render(std::string& out, V v, bool quote, std::unordered_set<Obj*>& 
         if (i) out += ", ";
         if (b->et != 'f') { out += numberText(num(bufGet(b, i))); continue; }
         char t[32];
-        *std::to_chars(t, t + sizeof t - 1, ((float*)b->p)[i]).ptr = 0;
+        *std::to_chars(t, t + sizeof t - 1, (float)num(bufGet(b, i))).ptr = 0;
         out += numberText(strtod(t, nullptr));
       }
       out += ']';
@@ -489,7 +489,7 @@ static inline bool equal(V a, V b) {
   if (a == b) return true;
   K ka = isObj(a) ? obj(a)->kind : K::Free, kb = isObj(b) ? obj(b)->kind : K::Free;
   if (ka == K::Str && kb == K::Str) return as<Str>(a)->sv() == as<Str>(b)->sv();
-  if (ka == K::Buf && kb == K::Buf) return as<Buf>(a)->s && as<Buf>(a)->s == as<Buf>(b)->s;  // handles on one buffer
+  if (ka == K::Buf && kb == K::Buf) return bufEqual(as<Buf>(a), as<Buf>(b));
   if (ka == K::Wide) return wideEqual(a, b);  // (by value: a u64 and a number too)
   if (kb == K::Wide) return wideEqual(b, a);
   if (ka == K::Vec && kb == K::Vec) {  // by value: the same size, each component == (a NaN equals nothing)
@@ -530,6 +530,7 @@ static u32* mapSlot(Map* m, V k) {  // k's index slot, else the slot to insert i
   u32 h = is(k, K::Str) ? as<Str>(k)->hash : is(k, K::Wide) ? wideHash(as<Wide>(k))
            : is(k, K::Vec) ? componentHash(as<Vec>(k)->c, as<Vec>(k)->n())
            : is(k, K::Mat) ? componentHash(as<Mat>(k)->c, as<Mat>(k)->n() * as<Mat>(k)->n())
+           : is(k, K::Buf) ? as<Buf>(k)->hash
            : small ? (u32)(int)num(k) : (u32)((k * 0x9E3779B97F4A7C15ull) >> 32);
   u32* tomb = nullptr;
   for (size_t mask = m->idx.size() - 1;; h++) {
@@ -1953,10 +1954,10 @@ static V mapList(V m, bool keys) {
 }
 
 std::vector<void*> nativeCodes;  // each native's C++ function, in the order bound (patch.cpp: a patch names one so)
-static Fn* nativeFn(const char* name, void* f, int arity) {
+static Fn* nativeFn(const char* name, void* f, int arity, int optional = 0) {
   nativeCodes.push_back(f);
   Fn* o = make<Fn>();
-  o->code = f, o->arity = arity, o->name = intern(name);
+  o->code = f, o->arity = arity, o->name = intern(name), o->opt = optional;
   return o;
 }
 void native(const char* name, void* f, int arity) {
@@ -1964,7 +1965,9 @@ void native(const char* name, void* f, int arity) {
   g.kind = 'n';
   vm->globals[g.slot] = box(g.o = nativeFn(name, f, arity));
 }
-void method(K k, int sym, void* f, int arity) { consts.push_back(box(growAt(builtins[(int)k], sym) = nativeFn(symName(sym).c_str(), f, arity))); }
+void method(K k, int sym, void* f, int arity, int optional) {
+  consts.push_back(box(growAt(builtins[(int)k], sym) = nativeFn(symName(sym).c_str(), f, arity, optional)));
+}
 
 void rtInit() {
   {  // the list fast paths in JIT code read a std::vector directly (see LIST_V)

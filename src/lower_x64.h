@@ -724,7 +724,7 @@ struct Lower : Alloc, Asm<Lower> {
       for (int t = 0; t < vl.nbase && stored[s]; t++) {
         if (t == s || (stored[t] && t < s)) continue;
         std::vector<int> fine;
-        alu(CMP, BASE[s], BASE[t]), fine.push_back(jcc(E));
+        if (scale[s] == scale[t]) alu(CMP, BASE[s], BASE[t]), fine.push_back(jcc(E));
         lea(R8, mem(BASE[s], RCX, scale[s])), alu(CMP, BASE[t], R8), fine.push_back(jcc(AE));
         lea(R9, mem(BASE[t], RCX, scale[t])), alu(CMP, BASE[s], R9), fine.push_back(jcc(AE));
         done.push_back(jmp());

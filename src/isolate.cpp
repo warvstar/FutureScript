@@ -69,7 +69,7 @@ static void release(Shared* s) { if (s && s->rc.fetch_sub(1, std::memory_order_a
 struct Msg {
   std::string b;
   std::vector<Shared*> refs;
-  std::vector<BufData*> bufs;  // buffers it moves (buffer.cpp)
+  std::vector<BufRef> bufs;  // moved or lent views (buffer.cpp)
   std::vector<Obj*> frozen;    // frozen values it carries, by pointer (a reference on each)
   Msg() = default;
   Msg(Msg&& o) noexcept : b(std::move(o.b)), refs(std::move(o.refs)), bufs(std::move(o.bufs)), frozen(std::move(o.frozen)) {}
@@ -79,7 +79,7 @@ struct Msg {
   }
   ~Msg() {
     for (Shared* s : refs) release(s);
-    for (BufData* s : bufs) bufRelease(s);
+    for (BufRef ref : bufs) bufRelease(ref.data);
     for (Obj* o : frozen) frozenRelease(o);
   }
 };
@@ -583,7 +583,7 @@ struct Writer {
   u32 n = 0;
   int depth = 0;
   bool moving = true;        // false: buffers met go as dead handles (a spawned isolate's copy of the globals)
-  bool lending = false;      // buffers met are lent, not moved (a parallel for's: see bufLend)
+  const std::vector<BufRef>* lending = nullptr;  // a parallel loop's written views (including an empty set)
   std::vector<Obj*> moved;   // the sender's buffer handles, dead once the message is made (sent())
   void sent() { for (Obj* o : moved) bufSent(o); }
   template <class T> void raw(T x) { m.b.append((const char*)&x, sizeof x); }
@@ -643,7 +643,7 @@ struct Writer {
       }
       case K::Buf:  // moved, or lent (buffer.cpp)
         if (lending && ((Buf*)o)->gone) { m.b += 'D'; break; }  // (sent: dead in the copies too)
-        if (lending) { m.bufs.push_back(bufShare(o)), m.b += 'L', raw((u32)m.bufs.size() - 1); break; }
+        if (lending) { m.bufs.push_back(bufShare(o, *lending)), m.b += 'L', raw((u32)m.bufs.size() - 1); break; }
         if (!moving) { m.b += 'D'; break; }
         m.bufs.push_back(bufTake(o)), moved.push_back(o);
         m.b += 'B', raw((u32)m.bufs.size() - 1);
@@ -1245,7 +1245,7 @@ V n_parallel(V lo, V hi, V f, V writes) {
   if (b <= a) return NIL;
   Clo* c = as<Clo>(f);
   auto& w = as<List>(writes)->v();
-  std::vector<Obj*> written;
+  std::vector<BufRef> written;
   for (size_t k = 0; k + 1 < w.size(); k += 2) {
     int at = (int)num(w[k]);
     V v = at > 0 ? c->env()[at - 1] : vm->globals[-at - 1];
@@ -1253,13 +1253,17 @@ V n_parallel(V lo, V hi, V f, V writes) {
     if (!is(v, K::Buf))
       rtError(ra, "@parallel a parallel for's body writes %s[...], and %s is %s: the body writes only buffers (f64s, f32s, u32s, i32s, u8s), each at [i]",
               name.c_str(), name.c_str(), typeName(v));
-    bufLength(v);  // (raises if it was sent)
-    written.push_back(obj(v));
+    BufRef view = bufView(v);
+    if (obj(v)->typed & FROZEN) touch(obj(v));  // throws before workers start
+    for (BufRef other : written)
+      if (!bufParallelCompatible(view, other))
+        rtError(ra, "@parallel '%s' overlaps another written buffer view with a different offset or element width", name.c_str());
+    written.push_back(view);
   }
   ParJob* j = new ParJob;
   {
     Writer wr;
-    wr.lending = true;
+    wr.lending = &written;
     wr.put(f);
     j->ng = (u32)globalCount();
     wr.raw(j->ng);
@@ -1270,7 +1274,6 @@ V n_parallel(V lo, V hi, V f, V writes) {
   int64_t cores = std::max<int64_t>(1, (int64_t)num(n_cores()));
   int64_t workers = std::min<int64_t>({cores, j->n, 64});
   j->block = std::max<int64_t>(1, j->n / (workers * 8));
-  for (Obj* o : written) bufWriting(o, true);
   std::vector<TaskState*> ts;
   for (int64_t k = 0; k < workers; k++) {
     TaskState* t = new TaskState;  // one reference for the isolate, one for this loop
@@ -1285,7 +1288,6 @@ V n_parallel(V lo, V hi, V f, V writes) {
     for (TaskState* t : ts)
       while (!t->done && err.empty()) err = waitFor(&t->joiners, "parallel for", ra);
   }
-  for (Obj* o : written) bufWriting(o, false);
   if (!err.empty()) raise(err, ra);  // (its program is failing: its isolates are stopped too; j stays theirs)
   for (TaskState* t : ts) {
     if (t->failed) parFail(j, -1, std::move(t->result), t->trace, nullptr, true);  // (outside its iterations)

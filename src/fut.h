@@ -280,7 +280,19 @@ void sharedFree(Obj*);  // the GC found a channel or task handle dead
 // handle (a Buf, in its heap). p and n are the handle's view of it, which JIT code indexes; a dead handle's are
 // null and 0. Its bytes (never moved) are what a `ptr` argument of an extern fn receives.
 struct BufData;
-struct Buf : Obj { static constexpr K KIND = K::Buf; char et; uint8_t gone; size_t n; uint8_t* p; BufData* s; };
+struct Buf : Obj {
+  static constexpr K KIND = K::Buf;
+  char et;
+  uint8_t gone;
+  bool frozenView;
+  size_t n;
+  uint8_t* p;
+  BufData* s;
+  Buf* next;
+  Buf** previous;
+  size_t lentLength;
+  u32 hash;
+};
 inline size_t bufElem(char et) { return et == 'd' ? 8 : et == 'b' ? 1 : 4; }
 const char* bufName(char et);  // "f32s"
 V bufGet(const Buf* b, size_t i);  // (i < n)
@@ -291,20 +303,19 @@ size_t bufLength(V b);             // len(): raises if it was sent
 Buf* bufLive(V b);                 // b, if it reaches its numbers here; else raises
 uint8_t* bufBytes(V b);            // an extern's ptr argument
 void bufFree(Obj*);                // the GC found a handle dead
-// Sending one moves it: the message takes a reference (bufTake), and once the whole message is made the sender's
-// handle goes dead (bufSent); the receiver gets a handle on the same memory (bufGive). A buffer a spawned isolate's
-// copy of the globals holds is not sent: its copy is a dead handle (bufElsewhere).
-BufData* bufTake(Obj*);
+// Messages retain each view's shape and a reference to its backing allocation.
+struct BufRef { BufData* data; size_t offset, length; char et; uint8_t access = 0; uint64_t move = 0; };
+BufRef bufTake(Obj*);
 void bufSent(Obj*);
-V bufGive(BufData*);
+V bufGive(BufRef);
 V bufElsewhere();
 void bufRelease(BufData*);
-// A parallel for lends its buffers to its isolates (isolate.cpp's parallel@): each gets a handle on the same memory
-// (bufLend). One the body writes (bufWriting: marked while the loop runs) the body may reach only at [i], parAt: its
-// handle has length 0, so compiled code always calls the helpers, which check. Any other is read-only (FROZEN).
-BufData* bufShare(Obj*);
-BufData* bufWriting(Obj*, bool on);
-V bufLend(BufData*);
+bool bufEqual(const Buf* a, const Buf* b);
+// A parallel for lends views without transferring ownership. Workers can only reach a written view at [i].
+BufRef bufView(V);
+BufRef bufShare(Obj*, const std::vector<BufRef>& writes);
+bool bufParallelCompatible(BufRef a, BufRef b);
+V bufLend(BufRef);
 inline TLS double parAt;     // the iteration a parallel for's body runs (an isolate's: ISO_LOCAL)
 inline TLS bool parBody;     // this isolate runs a parallel for's body
 const void* isolateId();  // the running isolate's identity (isolate.cpp)
@@ -748,13 +759,16 @@ u32 budgetFiberEnter();
 void budgetFiberLeave(u32 outer);
 void budgetYieldCheck();
 void fmathInit();  // fmath.cpp: sin, cos, exp, log, pow, ... that give the same bits on every platform
-void method(K k, int sym, void* f, int arity);
+void method(K k, int sym, void* f, int arity, int optional = 0);
 bool builtinMethod(K k, int sym);   // does a k (list, str, ...) have the method sym
 std::string builtinMethods(K k);    // its methods, for messages
 std::string memberHint(K k, const std::string& name, bool call, const std::string& x);  // "; use x.len() ..." or ""
 // (JIT code passes a builtin's arguments in registers: as many as the machine has for them)
 template <auto f> void native(const char* name) { static_assert(WASM || nargs(f) <= ARG_REGS); native(name, callable<f>(), nargs(f)); }
-template <auto f> void method(K k, int sym) { static_assert(WASM || nargs(f) <= ARG_REGS); method(k, sym, callable<f>(), nargs(f)); }
+template <auto f> void method(K k, int sym, int optional = 0) {
+  static_assert(WASM || nargs(f) <= ARG_REGS);
+  method(k, sym, callable<f>(), nargs(f), optional);
+}
 void gpuInit();  // wgsl(f): a gpu fn's translation (wgsl.cpp)
 void gfxInit(), gfxPump();  // window, drawing, input (gfx.cpp)
 std::string toStr(V, bool quote = false);
