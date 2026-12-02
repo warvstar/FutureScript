@@ -30,6 +30,11 @@ namespace {
 using L = uint64_t;
 using I = uint32_t;
 bool memoryOp(uint8_t op) { return op >= 0x28 && op <= 0x3e; }
+constexpr uint8_t WORD_BINOP = 0x1d;  // internal opcode, installed during preparation
+enum WordOperand : uint8_t {
+  WordLiteral, WordUnsignedLocal, WordSignedLocal, WordShiftLocal,
+  WordOperandMask = 3, WordSignedLeft = 4, WordSignedResult = 8
+};
 void setsp(void* p) { asm volatile("local.get %0\n\tglobal.set __stack_pointer" : : "r"(p)); }
 void* getsp() { void* p; asm volatile("global.get __stack_pointer\n\tlocal.set %0" : "=r"(p)); return p; }
 
@@ -37,7 +42,7 @@ struct IFn {
   std::vector<uint8_t> code;            // locals declaration, then the instructions
   std::shared_ptr<std::vector<IFn*>> mod;  // the batch's bodies, by function index (`call` runs the body itself)
   u32 start = 0, nlocals = 0, frame = 0;  // where the instructions start; parameters + locals; its frame's size
-  std::vector<u32> side;                // by pc: the exit of a control block, or original source offset of a call
+  std::vector<u32> side;                // by pc: block exit, original call offset, or compact word's right operand
   std::vector<u32> elseAt;              // by pc of if: the pc after its else (0: none)
   u32 slot = 0;                         // its table slot (line tables, fut_where)
   bool ready = false;
@@ -78,6 +83,44 @@ void skipImm(const uint8_t* c, u32& pc, uint8_t op) {  // past op's immediates
       if (memoryOp(op)) uleb(c, pc), uleb(c, pc);  // loads and stores: align, offset
   }
 }
+
+// Collapse a converted left operand, a literal or converted local, a
+// wrapping word operation, and the conversion back to a boxed number.
+bool compactWord(IFn& f, uint8_t left, u32& pc, u32& out) {
+  uint8_t* c = f.code.data();
+  u32 next = pc;
+  if (next >= f.code.size()) return false;
+  u32 right;
+  uint8_t mode;
+  uint8_t source = c[next++];
+  if (source == I32_CONST) {
+    right = (I)sleb(c, next);
+    mode = WordLiteral;
+  } else if (source == LOCAL_GET) {
+    right = uleb(c, next);
+    if (next + 2 > f.code.size() || c[next++] != F64_REINTERPRET) return false;
+    uint8_t convert = c[next++];
+    if (convert == I32_TRUNC_F64_U) mode = WordUnsignedLocal;
+    else if (convert == I32_TRUNC_F64_S) mode = WordSignedLocal;
+    else if (convert == I64_TRUNC_F64_S && next < f.code.size() && c[next] == I32_WRAP)
+      next++, mode = WordShiftLocal;
+    else return false;
+  } else return false;
+  if (next + 2 > f.code.size()) return false;
+  uint8_t math = c[next++];
+  if (!((math >= I32_ADD && math <= 0x6c) || (math >= I32_AND && math <= I32_SHR_U))) return false;
+  uint8_t box = c[next++];
+  if (box != F64_CONVERT_I32_U && box != F64_CONVERT_I32_S) return false;
+  if (left == I32_TRUNC_F64_S) mode |= WordSignedLeft;
+  if (box == F64_CONVERT_I32_S) mode |= WordSignedResult;
+  f.side[out] = right;
+  c[out++] = WORD_BINOP;
+  c[out++] = mode;
+  c[out++] = math;
+  pc = next;
+  return true;
+}
+
 void prepare(IFn& f) {  // the locals' count and the compact instructions, with their control targets
   uint8_t* c = f.code.data();
   u32 pc = 0;
@@ -104,6 +147,7 @@ void prepare(IFn& f) {  // the locals' count and the compact instructions, with 
       u32 after = pc + 1;
       if (uleb(c, after) == 0) { pc = after; continue; }
     }
+    if ((op == I32_TRUNC_F64_S || op == I32_TRUNC_F64_U) && compactWord(f, op, pc, out)) continue;
     u32 offset = out;
     u32 first = at + 1, last = pc;
     // Memory operations need their offsets. The interpreter already
@@ -180,6 +224,20 @@ inline double fd(L x) { return std::bit_cast<double>(x); }
 inline L df(double d) { return std::bit_cast<L>(d); }
 inline float fs(L x) { return std::bit_cast<float>((I)x); }
 inline I sf(float f) { return std::bit_cast<I>(f); }
+inline I wordBinop(uint8_t op, I a, I b) {
+  switch (op) {
+    case I32_ADD: return a + b;
+    case I32_SUB: return a - b;
+    case 0x6c: return a * b;
+    case I32_AND: return a & b;
+    case I32_OR: return a | b;
+    case I32_XOR: return a ^ b;
+    case I32_SHL: return a << (b & 31);
+    case 0x75: return (I)((int32_t)a >> (b & 31));
+    case I32_SHR_U: return a >> (b & 31);
+    default: bad("compact word op", op);
+  }
+}
 
 // Runs from pc until the function returns (-1), execution leaves the control entry `base` (falls out of its end or
 // branches to it: 0), or a branch goes past it (1 + how many entries further out).
@@ -299,6 +357,20 @@ int run(Frame& fr, u32 pc, int base) {
       }
       case 0x1a: s--; break;  // drop
       case SELECT: { I k = (I)POP(); L b = POP(), a = POP(); PUSH(k ? a : b); break; }
+      case WORD_BINOP: {
+        I b = f.side[pc - 1];
+        uint8_t mode = c[pc++], math = c[pc++];
+        I a = mode & WordSignedLeft ? (I)(int32_t)fd(TOP) : (I)fd(TOP);
+        switch (mode & WordOperandMask) {
+          case WordUnsignedLocal: b = (I)fd(loc[b]); break;
+          case WordSignedLocal: b = (I)(int32_t)fd(loc[b]); break;
+          case WordShiftLocal: b = (I)(int64_t)fd(loc[b]); break;
+          case WordLiteral: break;
+        }
+        I value = wordBinop(math, a, b);
+        TOP = df(mode & WordSignedResult ? (double)(int32_t)value : (double)value);
+        break;
+      }
       case LOCAL_GET: PUSH(loc[uleb(c, pc)]); break;
       case LOCAL_SET: loc[uleb(c, pc)] = POP(); break;
       case LOCAL_TEE: loc[uleb(c, pc)] = TOP; break;

@@ -239,7 +239,39 @@ struct Gen : CState {
     if (o <= O_DIV) operands(), op(F64_ADD + o), op(I64_REINTERPRET);
     else i64c(TRUE_), i64c(FALSE_), operands(), op(CMP[o - O_EQ]), op(SELECT);
   }
+  bool wordBinop(int typed) {
+    int kind = typed & ~31, oper = typed & 31;
+    if ((kind != O_U32 && kind != O_I32) || !(kindSides & 1)) return false;
+    bool sign = kind == O_I32, shift = oper == O_SHL || oper == O_SHR;
+    if (hasLit) {
+      bool fits = numeric::fits(lit, sign ? numeric::I32 : numeric::U32);
+      if (shift) fits = numeric::fits(lit, numeric::I32) || numeric::fits(lit, numeric::U32);
+      if (!fits) return false;
+    } else if (!(kindSides & 2)) return false;
+
+    uint8_t instruction;
+    if (oper <= O_MUL) instruction = I32_ADD + oper;
+    else if (oper >= O_BAND && oper <= O_BXOR) instruction = I32_AND + (oper - O_BAND);
+    else if (oper == O_SHL) instruction = I32_SHL;
+    else if (oper == O_SHR) instruction = sign ? 0x75 : I32_SHR_U;  // i32.shr_s
+    else return false;
+
+    // Fixed-width inputs and fitting literals already passed language
+    // checks. Keep the generic operator for gradual operands and div/mod.
+    auto word = [&] (u32 slot) {
+      get(slot), op(F64_REINTERPRET), op(sign ? I32_TRUNC_F64_S : I32_TRUNC_F64_U);
+    };
+    word(R0);
+    if (hasLit) i32c(static_cast<int32_t>(static_cast<uint32_t>(static_cast<int64_t>(lit))));
+    else if (shift) {
+      // Counts can be signed or unsigned. The Wasm shift uses the low five bits.
+      get(R0 + 1), op(F64_REINTERPRET), op(I64_TRUNC_F64_S), op(I32_WRAP);
+    } else word(R0 + 1);
+    op(instruction), op(sign ? F64_CONVERT_I32_S : F64_CONVERT_I32_U), op(I64_REINTERPRET), set(R0);
+    return hasLit = false, true;
+  }
   void binop(int o, bool lnum = false, bool rnum = false) {
+    if (wordBinop(o)) return;
     if (o >= O_BAND || o == O_MOD) return slowOp(o), (void)(hasLit = false);  // integer operators and %: in rt_binop
     int site = arithSite(o, lnum, rnum);
     if (checks(lnum, rnum)) open(IF, I64, LIKELY), fast(o), op(ELSE), slowOp(o, site), get(R0), close();

@@ -18,3 +18,23 @@ test "a hash masked to 16 bits in a top-level loop" { expect h == 42714 }
 test "a fraction is an error" {
   expect throws { print(1.5 & 1) } == "'&' needs whole numbers, got 1.5 and 1"
 }
+
+fn mixWords(a: u32, b: u32): u32 {
+  var inverted = a ^ 0xffffffff
+  return ((inverted | 2) & b) * 3 + 1
+}
+fn signedShift(a: i32, count: u32): i32 { return (a - 1) >> count }
+fn unsignedShift(a: u32, count: i32): u32 { return a >> count }
+fn maskWord(a: u32, mask) { return a & mask }
+fn invalidWordShift(a: u32) { return a >> 4294967296 }
+
+test "typed word arithmetic wraps and shifts by the low five count bits" {
+  expect mixWords(0, 0xffffffff) == 0xfffffffe
+  expect mixWords(0xffffffff, 0xffffffff) == 7
+  expect signedShift(-2147483648, 32) == 2147483647
+  expect signedShift(-15, 0xffffffff) == -1
+  expect unsignedShift(0x80000000, -1) == 1
+  expect maskWord(15, 6) == 6
+  expect throws { maskWord(15, 1.5) } == "the right side of & must be u32 (it meets one), got the number 1.5"
+  expect throws { invalidWordShift(1) } == "the right side of >> must be a whole number (it meets one), got the number 4294967296"
+}
