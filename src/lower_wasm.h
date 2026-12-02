@@ -213,8 +213,7 @@ struct LowerWasm : Passes {
         if (i.op == ir::REENTER && reBox[R(a)]) for (int x : f.ins[R(a)].args) if (x > 0) fn(R(x));  // (made there)
       }
   }
-  // A u64's or i64's box (H_WIDE), or a vector's (H_VEC2 .. H_VEC4), only REENTERs use: made in their rare call's way,
-  // not each time round
+  // A wide integer or vector box used only by REENTER is made on that path.
   std::vector<char> reBox;
   void reBoxes() {
     size_t n = f.ins.size();
@@ -229,7 +228,7 @@ struct LowerWasm : Passes {
       for (int a : i.args) mark(a);
     }
     for (size_t v = 1; v < n; v++)
-      reBox[v] = f.fwd[v] < 0 && f.ins[v].op == ir::HELPER && (f.ins[v].sub == H_WIDE || (f.ins[v].sub >= H_VEC2 && f.ins[v].sub <= H_VEC4)) && byRe[v] && !other[v];
+      reBox[v] = f.fwd[v] < 0 && ((f.ins[v].op == ir::HELPER && f.ins[v].sub == H_WIDE) || ir::vecBoxSize(f.ins[v])) && byRe[v] && !other[v];
   }
   // Safepoints: where the collector may run (a call, a helper, the slow path of a generic operation)
   static bool gcPoint(const Ins& i) {
@@ -694,6 +693,7 @@ struct LowerWasm : Passes {
       case ir::CALLW: toWindow(i.args), callWindow((int)i.args.size() - 1, (int)i.k, i.flags & 1, i.ic, i.k2); return def(v);
       case ir::CONSTRUCT: toWindow(i.args), construct((int)i.args.size() - 1, i.ic); return def(v);
       case ir::COLLECT:
+        if (reBox[v]) return;  // (REENTER makes it)
         toWindow(i.args);
         if (i.sub == H_CLOSURE) vconst((uint64_t)i.k2), i64c(i.k), get(FP);  // rt_closure(fn, n, w)
         else get(FP), i64c(i.k);
@@ -878,8 +878,10 @@ struct LowerWasm : Passes {
         for (int a : i.args)  // (each stored for the collector as made: the next may run it, or H_OSR)
           if (a > 0 && reBox[R(a)]) {
             int x = R(a);
-            for (int y : f.ins[x].args) push(y, I64);
-            callH(f.ins[x].sub), set((u32)loc[x]);
+            const Ins& box = f.ins[x];
+            if (box.op == ir::COLLECT) toWindow(box.args), get(FP), i64c(box.k);
+            else for (int y : box.args) push(y, I64);
+            callH(box.sub), set((u32)loc[x]);
             if (slot[x] >= 0) spill(x);
           }
         i32c((int32_t)(uintptr_t)i.k), i32c((int32_t)i.k2), callH(H_OSR), op(LOCAL_TEE), u(T), open(IF, VOID, UNLIKELY);
