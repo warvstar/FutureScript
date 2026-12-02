@@ -2379,6 +2379,7 @@ struct Passes {
       if (f.blocks[pred].succ[1] < 0) return pred;
       int e = f.newBlock(true, true);
       f.cur = e, f.add({.op = ir::JMP}), f.blocks[e].generic = f.blocks[b].generic;
+      f.blocks[e].cold = f.blocks[b].cold;
       f.blocks[e].succ[0] = b, f.blocks[e].preds = {pred};
       f.blocks[pred].succ[f.blocks[pred].succ[0] == b ? 0 : 1] = e;
       for (int& q : f.blocks[b].preds) if (q == pred) { q = e; break; }
@@ -2447,9 +2448,9 @@ struct Passes {
             if (f.ins[w].op == ir::PHI) {
               for (size_t k = 0; k < f.ins[w].args.size(); k++) {
                 int pred = f.blocks[c2].preds[k];
-                if (R(f.ins[w].args[k]) != u || !coldB(pred) || f.blocks[pred].succ[1] >= 0) continue;
+                if (R(f.ins[w].args[k]) != u || (!coldB(c2) && (!coldB(pred) || f.blocks[pred].succ[1] >= 0))) continue;
                 Ins in = ir::vecBox(f.ins[u].args);
-                f.ins[w].args[k] = put(std::move(in), pred, -1);
+                f.ins[w].args[k] = put(std::move(in), edge(pred, c2), -1);
               }
             } else if (coldB(c2)) {
               bool uses = false;
