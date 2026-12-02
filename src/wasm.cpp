@@ -1276,6 +1276,21 @@ EXPORT(fut_apply) const char* futApply(int id, const char* args) {
   (void)keep;
   return (applied = toJs(r)).c_str();
 }
+// A fixed-arity numeric entry point for synchronous hosts. A plain NaN is
+// canonicalized before boxing so a host cannot supply Fut's tagged bits.
+EXPORT(fut_apply_numbers) double futApplyNumbers(int id, int count, double a, double b, double c, double d, double e, double f, double g) {
+  V pinned = jsPinned(id);
+  if (!is(pinned, K::Fn)) ERR("@js a numeric call needs a named Fut function");
+  Fn* fn = as<Fn>(pinned);
+  if (count < 0 || count > 7 || fn->arity != count || fn->rest)
+    ERR("@js a numeric call needs the function's exact number of parameters (at most seven, no rest parameter)");
+  const double inputs[] = {a, b, c, d, e, f, g};
+  V args[8] = {};
+  for (int i = 0; i < count; ++i) args[i] = std::isnan(inputs[i]) ? 0x7ff8000000000000ull : box(inputs[i]);
+  V result = vmEnter(fn->code, args);
+  if (!isNum(result)) ERR("@js a numeric call needs a numeric result");
+  return num(result);
+}
 EXPORT(fut_unpin) void futUnpin(int id) { jsUnpin(id); }
 // Transactions, for the host: a hot reload's top level and reload() hook run inside one (see hostPoll in fut.js),
 // and an error that reaches the host rolls back those opened since the call began.

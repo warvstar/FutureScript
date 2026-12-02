@@ -28,7 +28,8 @@ fn dispatch(arg) {
   if arg=="next" { count+=1 return count }
   if typeOf(arg)=="string" { return parseJson(arg) }
   return arg
-}`);
+}
+fn nonnumericResult(x) { return [x] }`);
   execFileSync(process.execPath, [worker, "build", "--library", "dispatch", "--heap-mb", "8", main, out]);
   execFileSync(process.execPath, [worker, "build", "--durable", "Room", "--binding", "ROOMS",
     fileURLToPath(new URL("../examples/worker/room.fut", import.meta.url)), room]);
@@ -47,6 +48,13 @@ fn dispatch(arg) {
   assert.equal(a.applySync("dispatch", ["next"]), 1);
   assert.equal(await a.apply("dispatch", ["next"]), 2);
   assert.equal(b.applySync("dispatch", ["next"]), 1);
+  assert.equal(a.applySyncNumbers("dispatch", 7), 7);
+  assert.equal(a.applySyncNumbers("dispatch", -0), -0);
+  assert(Number.isNaN(a.applySyncNumbers("dispatch", NaN)));
+  assert.throws(() => a.applySyncNumbers("dispatch"), /exact number of parameters/);
+  assert.throws(() => a.applySyncNumbers("dispatch", "7"), /at most seven numbers/);
+  assert.throws(() => a.applySyncNumbers("nonnumericResult", 7), /numeric result/);
+  assert.equal(a.applySyncNumbers("dispatch", 8), 8);
   const data = {self:{item:[null,0,false]}};
   assert.deepEqual(a.applySync("dispatch", [data]), data);
   const tagged = {nested:{"\0":"reserved"}};

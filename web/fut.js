@@ -1076,6 +1076,16 @@ export async function createFut(opts) {
     }
     return id;
   }
+  function applySynchronously(name, run) {
+    if (asyncCalls) throw new Error("a Fut call is already queued or suspended");
+    const id = namedFunction(name), sp = spG.value, txn = ex.fut_txn_depth(), eff = ex.fut_eff_enter();
+    ex.fut_sync(1);
+    try { return run(id); }
+    catch (e) {
+      spG.value = sp, ex.fut_txn_unwind(txn), opts.interp && ex.fut_interp_reset();
+      throw e instanceof Restart || e instanceof Exit ? e : new FutError(errorText(e));
+    } finally { ex.fut_sync(-1); ex.fut_eff_leave(eff); }
+  }
 
   return {
     exports: ex,
@@ -1185,14 +1195,13 @@ export async function createFut(opts) {
     // A library started with start() can participate in a synchronous host transaction. Its callback
     // cannot suspend or overlap an async apply(). Unwind the shadow stack if the callback throws.
     applySync(name, args) {
-      if (asyncCalls) throw new Error("a Fut call is already queued or suspended");
-      const id = namedFunction(name), sp = spG.value, txn = ex.fut_txn_depth(), eff = ex.fut_eff_enter();
-      ex.fut_sync(1);
-      try { return fromFut(cstr(withStr(toFut(args), p => ex.fut_apply(id, p)))); }
-      catch (e) {
-        spG.value = sp, ex.fut_txn_unwind(txn), opts.interp && ex.fut_interp_reset();
-        throw e instanceof Restart || e instanceof Exit ? e : new FutError(errorText(e));
-      } finally { ex.fut_sync(-1); ex.fut_eff_leave(eff); }
+      return applySynchronously(name, id => fromFut(cstr(withStr(toFut(args), p => ex.fut_apply(id, p)))));
+    },
+    // The same host transaction for a named, fixed-arity function with numeric inputs and output.
+    applySyncNumbers(name, ...args) {
+      if (args.length > 7 || args.some(arg => typeof arg !== "number"))
+        throw new TypeError("a numeric Fut call takes at most seven numbers");
+      return applySynchronously(name, id => ex.fut_apply_numbers(id, args.length, ...args));
     },
     changed() { (fileChanged = true), poke(); },   // a watched file changed
     // A client without sources: the next patch from the server, which run() (file null) starts from, and which
