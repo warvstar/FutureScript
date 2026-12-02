@@ -103,6 +103,7 @@ inline constexpr int MATH_CONVERT = 1 << 24;
 inline constexpr int MATH_LOAD_HALF = 1 << 25, MATH_STORE_HALF = 1 << 26;
 inline constexpr int QUAD_GRADIENT = 1 << 17;
 inline constexpr int TEXTURE_LOOKUP = 1 << 18, TEXTURE_TABLE_SLOT = 1 << 19;
+inline constexpr int TEXTURE_CONTEXT_SLOT = 9, TEXTURE_FN_SLOT = 10, TEXTURE_INDEX_SLOT = 11;
 
 struct Node {
   uint8_t op = 0;
@@ -205,6 +206,7 @@ bool cpuPackedLayout(const Unit& u, int type, CpuPackedLayout& out);
 inline bool cpuImageBinding(const Binding& b) { return b.space == TEX_FLOAT || b.space == TEX_UNFILTERABLE || b.space == TEX_UINT; }
 inline bool cpuSamplerBinding(const Binding& b) { return b.space == SAMPLER_FILTERING || b.space == SAMPLER_NONFILTERING; }
 inline bool cpuTableBinding(const Binding& b) { return b.space == TABLE_FLOAT || b.space == TABLE_UNFILTERABLE; }
+inline bool cpuTextureBinding(const Binding& b) { return cpuImageBinding(b) || cpuSamplerBinding(b) || cpuTableBinding(b); }
 template <class Bind>
 bool cpuReadBindings(const Unit& u, int groupType, Bind&& bind) {
   const Group& group = u.groups[groupType - GROUP];
@@ -218,7 +220,7 @@ bool cpuReadBindings(const Unit& u, int groupType, Bind&& bind) {
       if (b.space == STORAGE) {
         int element = isArray(b.ty) ? u.arrays[b.ty - ARRAY].elem : b.ty;
         if (b.written || !cpuPackedLayout(u, element, layout)) return false;
-      } else if (!cpuImageBinding(b) && !cpuSamplerBinding(b) && !cpuTableBinding(b)) return false;
+      } else if (!cpuTextureBinding(b)) return false;
     }
     if (!bind(i, b, std::move(layout))) return false;
   }
@@ -231,7 +233,7 @@ struct CpuDispatchBinding {
   CpuPackedLayout layout;
   uint32_t workgroupElements = 0;
 };
-inline bool cpuDispatchBindings(const Unit& u, std::vector<CpuDispatchBinding>& out) {
+inline bool cpuDispatchBindings(const Unit& u, std::vector<CpuDispatchBinding>& out, bool serial) {
   const Fn& fn = u.fns.back();
   if (fn.result != VOID) return false;
   int uniformLeaves = 0, parameterLeaves = 0;
@@ -249,12 +251,13 @@ inline bool cpuDispatchBindings(const Unit& u, std::vector<CpuDispatchBinding>& 
       if (!b.used) continue;
       bool uniform = b.space == UNIFORM;
       bool array = isArray(b.ty), shared = b.space == WORKGROUP;
-      if ((!uniform && !shared && b.space != STORAGE) || out.size() == MAX_CPU_LEAVES) return false;
+      bool texture = serial && cpuTextureBinding(b);
+      if ((!uniform && !shared && !texture && b.space != STORAGE) || out.size() == MAX_CPU_LEAVES) return false;
       int elem = array && !uniform ? u.arrays[b.ty - ARRAY].elem : b.ty;
       CpuPackedLayout layout;
       if (uniform) {
         if (!cpuLeaves(u, elem, [&](int) { return ++uniformLeaves <= MAX_CPU_LEAVES; })) return false;
-      } else if (!cpuPackedLayout(u, elem, layout)) return false;
+      } else if (!texture && !cpuPackedLayout(u, elem, layout)) return false;
       uint32_t sharedElements = shared ? array ? u.arrays[b.ty - ARRAY].n : 1 : 0;
       out.push_back({t - GROUP, i, elem, uniform, std::move(layout), sharedElements});
     }

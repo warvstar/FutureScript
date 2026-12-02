@@ -3155,7 +3155,7 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
   if (vm->txn || workgroups > UINT32_MAX / size) return false;
   uint64_t count = workgroups * size;
   std::vector<CpuDispatchBinding> bindings;
-  if (!cpuDispatchBindings(u, bindings)) return false;
+  if (!cpuDispatchBindings(u, bindings, serial)) return false;
   CpuDispatchResources resources;
   resources.config[0] = grid[0], resources.config[1] = grid[1], resources.config[2] = (V)(uintptr_t)&u;
   const Fn& fn = u.fns.back();
@@ -3172,7 +3172,7 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
   auto& values = resources.bindings;  // a uniform's leaves or a storage buffer's base and element count
   V uniformLeaves[MAX_CPU_LEAVES], *nextUniform = uniformLeaves;
   Run layout{u};
-  bool boxedWrites = false, aggregateUniform = false;
+  bool boxedWrites = false, aggregateUniform = false, textures = false;
   struct Extent { uint64_t start, end; bool writes; };
   std::vector<Extent> extents;
   for (size_t i = 0; i < bindings.size(); ++i) {
@@ -3189,6 +3189,27 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
     if (group == given.end()) return false;
     const Binding& binding = u.groups[b.group].bindings[b.field];
     V groupValue = groups[group->first], value = opt(groupValue, binding.name.c_str());
+    if (cpuTextureBinding(binding)) {
+      auto name = [] { return std::string{}; };
+      if (cpuSamplerBinding(binding)) {
+        Sampler sampler;
+        if (!Run::readSampler(value, sampler, name, false)) return false;
+      } else if (cpuTableBinding(binding)) {
+        if (!is(value, K::List)) return false;
+        List* list = as<List>(value);
+        if (list->compact()) return false;
+        for (V image : list->vals) {
+          Image decoded;
+          if (image != NIL && !Run::readImage(image, TEXTURE, decoded, name, false)) return false;
+        }
+      } else {
+        Image image;
+        if (!Run::readImage(value, binding.ty, image, name, false)) return false;
+      }
+      values[2 * i] = value;
+      textures = true;
+      continue;
+    }
     if (b.uniform) values[2 * i] = (V)(uintptr_t)nextUniform;
     if (is(value, K::Buf)) {
       const Buf* buf = as<Buf>(value);
@@ -3226,8 +3247,8 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
     }
     if (b.uniform && !(nextUniform = cpuUniform(u, value, b.element, nextUniform))) return false;
   }
-  // An ordinary storage record can share a map with an aggregate uniform.
-  if (boxedWrites && aggregateUniform) return false;
+  // An ordinary storage record can share a map with a uniform or an image.
+  if (boxedWrites && (aggregateUniform || textures)) return false;
   bool coordinates = cpuCoordinated(u, serial);
   if (serial) threads = 1;
   V table = (V)(uintptr_t)values.data();
@@ -3849,24 +3870,38 @@ V rt_gpuTexture(V* args, uint64_t mode) {
     if (!is(args[0], K::List)) return ABSENT;
     List* images = as<List>(args[0]);
     if (args[1] >= images->size()) return NIL;
-    return images->compact() ? ABSENT : images->v()[(size_t)args[1]];
+    size_t at = (size_t)args[1];
+    return images->compact() ? boxb(images->bits[at]) : images->vals[at];
   }
+  int site = (int)(mode >> 32) - 1;
+  const auto* u = site >= 0 ? (const gpu::Unit*)(uintptr_t)args[gpu::TEXTURE_CONTEXT_SLOT] : nullptr;
+  auto name = [&](int position) {
+    const gpu::Node& n = u->nodes[u->kid(u->nodes[site], position)];
+    if (n.op == gpu::INDEX)
+      return gpu::Run{*u}.what(u->nodes[u->kid(n, 0)]) + "[" + std::to_string(args[gpu::TEXTURE_INDEX_SLOT]) + "]";
+    return gpu::Run{*u}.what(n);
+  };
+  auto badIndex = [&](const char* fmt, long a, long b) {
+    if (u) gpu::Run::indexFail(u->fns[(size_t)args[gpu::TEXTURE_FN_SLOT]], u->nodes[site], fmt, a, b);
+    return ABSENT;
+  };
   gpu::Image image;
   int type = mode & (1 << 16) ? gpu::UTEXTURE : gpu::TEXTURE;
   if (args[0] == NIL && mode & gpu::TEXTURE_TABLE_SLOT) image = gpu::Run::blankImage();
-  else if (!gpu::Run::readImage(args[0], type, image, [] { return std::string{}; }, false)) return ABSENT;
+  else if (!gpu::Run::readImage(args[0], type, image, [&] { return name(0); }, u != nullptr)) return ABSENT;
   int op = mode & 255;
   if (op == gpu::B_TLEVELS) return image.nlevels;
   if (op == gpu::B_TSIZE) {
-    if (args[1] >= (V)image.nlevels) return ABSENT;
+    if (args[1] >= (V)image.nlevels) return badIndex("level %ld of a texture of %ld", args[1], image.nlevels);
     int level = (int)args[1];
     return mode & (1 << 8) ? image.height(level) : image.width(level);
   }
   float value[4];
   if (op == gpu::B_TLOAD) {
-    if (args[3] >= (V)image.nlevels) return ABSENT;
+    if (args[3] >= (V)image.nlevels) return badIndex("level %ld of a texture of %ld", args[3], image.nlevels);
     int level = (int)args[3];
-    if (args[1] >= (V)image.width(level) || args[2] >= (V)image.height(level)) return ABSENT;
+    if (args[1] >= (V)image.width(level) || args[2] >= (V)image.height(level))
+      return badIndex("texel (%ld, %ld) of a texture whose level is smaller", args[1], args[2]);
     int x = (int)args[1], y = (int)args[2];
     if (type == gpu::UTEXTURE) {
       u32 texel;
@@ -3876,7 +3911,7 @@ V rt_gpuTexture(V* args, uint64_t mode) {
     gpu::Run::texel(image, level, x, y, value);
   } else {
     gpu::Sampler sampler;
-    if (!gpu::Run::readSampler(args[1], sampler, [] { return std::string{}; }, false)) return ABSENT;
+    if (!gpu::Run::readSampler(args[1], sampler, [&] { return name(1); }, u != nullptr)) return ABSENT;
     auto f = [&](int i) { return (float)num(args[i]); };
     float lod = -INFINITY;
     if (op == gpu::B_TSAMPLE_LEVEL) lod = f(4);

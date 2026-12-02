@@ -1874,6 +1874,28 @@ test "compiled dispatch derives 3D invocation IDs and takes consts and immediate
   expect a.values[0] == 1 && a.values[2] == 21 && a.values[16] == 169 && a.values[63] == 645
 }
 
+type CpuImageResults = {ids: storage<list<u32>>, colors: storage<list<vec4f>>}
+gpu compute(4) fn cpuTextureDispatch(id: ComputeIn, image: IdTex, shelf: Shelf, result: CpuImageResults) {
+  result.ids[id.x] = result.ids[id.x] + image.t.load(id.x, 0, 0)
+  result.colors[id.x] = shelf.books[id.x].sampleLevel(shelf.nearest, vec2f(0.5), 0)
+}
+test "compiled texture dispatch shares image codecs and source-located bounds errors" {
+  var image = {t: {width: 4, height: 1, format: "r32uint", levels: [u32s([7, 8, 9, 4294967295])]}}
+  var shelf = {books: [{width: 1, height: 1, format: "rgba8unorm", levels: [u8s([255, 0, 0, 255])]}], nearest: {}}
+  var a = {ids: u32s(4), colors: f32s(16)}
+  var b = {ids: u32s(4), colors: f32s(16)}
+  gpuDispatch(cpuTextureDispatch, {workgroups: 1, groups: {IdTex: image, Shelf: shelf, CpuImageResults: a}})
+  gpuDispatch(cpuTextureDispatch, {workgroups: 1, groups: {IdTex: image, Shelf: shelf, CpuImageResults: b}, lanes: 1})
+  expect a.ids == b.ids && a.colors == b.colors && a.ids[3] == 4294967295
+  expect a.colors == f32s([1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1])
+  image.t.width = 2
+  a.ids = u32s(4)
+  expect err(fn() {
+    gpuDispatch(cpuTextureDispatch, {workgroups: 1, groups: {IdTex: image, Shelf: shelf, CpuImageResults: a}})
+  }).has("texel (2, 0) of a texture whose level is smaller")
+  expect a.ids == u32s([7, 8, 0, 0])
+}
+
 type CpuWideBuffers = {counts: storage<list<atomic<u64>>>, prior: storage<list<u64>>}
 gpu compute(4) fn cpuWideStorage(id: ComputeIn, state: CpuWideBuffers) {
   state.prior[id.x] = state.counts[id.x].load()

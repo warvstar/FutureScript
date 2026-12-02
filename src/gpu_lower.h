@@ -428,13 +428,13 @@ struct CpuLowering {
     const Node& source = unit.nodes[unit.kid(n, 0)];
     const Buffer* resource = storage(source.op == INDEX ? unit.nodes[unit.kid(source, 0)] : source);
     if (!resource) return unsupportedValue();
-    int image = resource->base;
-    int mode = n.a | (n.b << 8) | ((source.ty == UTEXTURE) << 16);
+    int image = resource->base, slot = -1;
+    uint64_t mode = n.a | (n.b << 8) | ((source.ty == UTEXTURE) << 16);
     if (source.op == INDEX) {
       if (resource->binding.element != TEXTURES) return unsupportedValue();
-      int slot = scalarExpression(unit.kid(source, 1));
+      slot = scalarExpression(unit.kid(source, 1));
       image = ir.add({.op = ir::COLLECT, .sub = H_GPUTEX, .k = TEXTURE_LOOKUP, .args = {image, slot}});
-      require(ir.branch({.sub = ir::C_NEBITS, .a = image, .k = (int64_t)ABSENT}));
+      if (!serialDispatch) require(ir.branch({.sub = ir::C_NEBITS, .a = image, .k = (int64_t)ABSENT}));
       mode |= TEXTURE_TABLE_SLOT;
     } else if (resource->binding.element != TEXTURE && resource->binding.element != UTEXTURE) return unsupportedValue();
     std::vector<int> args{image};
@@ -454,8 +454,15 @@ struct CpuLowering {
         args.insert(args.end(), parts.begin(), parts.end());
       }
     } else for (int i = 1; i < n.nk; ++i) args.push_back(scalarExpression(unit.kid(n, i)));
-    int result = ir.add({.op = ir::COLLECT, .sub = H_GPUTEX, .k = mode, .args = std::move(args)});
-    require(ir.branch({.sub = ir::C_NEBITS, .a = result, .k = (int64_t)ABSENT}));
+    if (serialDispatch) {
+      args.resize(TEXTURE_INDEX_SLOT + 1, integer(0));
+      args[TEXTURE_CONTEXT_SLOT] = resourceUnit;
+      args[TEXTURE_FN_SLOT] = integer(frames.back().fn - unit.fns.data());
+      if (slot >= 0) args[TEXTURE_INDEX_SLOT] = slot;
+      mode |= ((uint64_t)node + 1) << 32;
+    }
+    int result = ir.add({.op = ir::COLLECT, .sub = H_GPUTEX, .k = (int64_t)mode, .args = std::move(args)});
+    if (!serialDispatch) require(ir.branch({.sub = ir::C_NEBITS, .a = result, .k = (int64_t)ABSENT}));
     return n.ty == V4 ? floatParts(result, 4) : Value{result};
   }
   int scalarExpression(int index) { return expression(index).front(); }
@@ -992,7 +999,7 @@ struct CpuLowering {
     const Fn& root = unit.fns.back();
     std::vector<CpuDispatchBinding> bindings;
     if (root.stage != GPU_COMPUTE || (!serial && (root.size[1] != 1 || root.size[2] != 1)) ||
-        !cpuDispatchBindings(unit, bindings)) return false;
+        !cpuDispatchBindings(unit, bindings, serial)) return false;
     serialDispatch = serial;
     coordinated = cpuCoordinated(unit, serial);
     ir.line = root.line;

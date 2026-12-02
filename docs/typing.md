@@ -561,7 +561,7 @@ Step 5, compiled GPU calls and dispatch
   reads and applies each write once. Packed workgroup lists, values and atomics are zeroed for each workgroup.
   Packed storage with data-dependent indexing and contended atomics can run in a compiled serial range.
   Serial ranges derive 3D invocation IDs from the workgroup grid and read and write ordinary Fut storage values,
-  preserving shared reference behavior for lists and maps.
+  preserving shared reference behavior for lists and maps. They also support images, texture tables, and samplers.
   Dispatches accept const and immediate parameters. Dynamic indices retain their source-located bounds errors.
 - Pure calls compile f32 bitcasts and use the evaluator when a NaN payload needs to be preserved.
 - Draw shaders that write storage, threaded wasm draws and dispatch, other storage layouts,
