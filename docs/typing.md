@@ -160,6 +160,18 @@ anything breaks.
    - Plain code: wrapping integers, `f32`, the conversions, `[mix]`. u64/i64 get their box.
    - gpu fns: u32 `-` and `/` become integer operations (delete `minus`), counters typed by their bounds, `num`
      becomes `f32`, and implicit f32/u32 mixing becomes `[mix]`.
+3.5. **More compile-time errors, with no new annotations (before the IR I64/F32 kinds).** Decided (Dec 2026):
+   - Prefer checks that need no annotations; annotations stay optional everywhere. The value is in the checking.
+   - Never an error on code that would run correctly (the reason for the float-int rule): where the compiler can't be
+     sure, the check when it runs decides, or at most a `fut check` note.
+   - No type-level features (rich generics, conditional types): agents struggle with them.
+   - Every error names its fix, as `[mix]` does.
+   Slices: (1) calls of known fns, constructors and methods: argument count and types where the value's is known, and
+   literal arguments take the parameters' types; (2) nil: a `T?` used as a `T` without a check, narrowing after
+   `if x != nil`, `if x == nil { return }`, `x ?? d`; (3) exhaustive `match` over enums and unions of literals unless
+   there is a default arm; (4) untyped locals' types inferred from literals and known results, for the same checks,
+   with no change to what runs; (5) `fut check` reports all of these without running anything, and README and spec
+   tell agents to run it before tests.
 4. **Vectors and matrices as values.** A new immutable object kind with the components inline (one allocation
    instead of a handle and two mallocs, even in untyped code); an IR vector kind in SIMD registers; swizzles resolved
    at compile time.
@@ -329,6 +341,19 @@ Step 3, under way:
   (`converts`), or as a call's argument (whose callee's types the compiler doesn't know). Benchmarks level.
   `tests/opt_wide.fut`, `tests/specs/codes.fut`.
 
+- Step 3.5, slice 1 (calls of known fns). Already there: arity of a top-level fn's call (from the prescan), of a
+  constructor and of a known class's method; an argument whose static type no check of the parameter takes (a
+  literal, a constructor, something declared: `contradicts`). Added: number kinds (`kindClash`, the same rule as a
+  typed var's store and a typed fn's result): an f32, a fraction, or a literal out of the type's range going to a
+  u32/i32/u64/i64 parameter, and a u64 or i64 going to a num, f32, u32 or i32 one, are `[mix]`, naming the range or
+  the conversion. A num argument, an untyped one, and an f32 going to a num parameter still compile: the check decides
+  when it runs. Each is an early warning: a reloaded fn's own check at its boundary still runs. Literal arguments of a
+  top-level fn or a constructor (its own `init`) take the parameters' types as a typed var's value does (`meet`):
+  exact past 2^53, in a list or shape literal too. The prescan notes where each parameter's type is written
+  (`Span::typeAt`), read once when a call wants it (`paramType`); a tier's compile, which has no prescan, reads the
+  `Sig` tier 1 published, so both compile a literal the same. Not yet: a method's literal arguments (its receiver's
+  class is known to tier 1's paths only) and an inherited `init`'s keep the old rule (a number, converted at the
+  boundary).
 ## Migration
 
 | Change | What it breaks here | Tool |

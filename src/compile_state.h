@@ -73,7 +73,13 @@ struct TypedUse { int path, sym; At at; bool call; std::string var; };
 constexpr uint64_t TY_NILLIT = TY_OPT;  // a static type (never a declared one): the value nil, as written
 // A fn/method in the source. retNum: it declares `: num`, so a direct call's result is known to be a number.
 struct Span { const char *start = nullptr, *end = nullptr; int line = 0, endLine = 0, arity = 0, opt = 0; bool retNum = false, rest = false;  // opt: its optional parameters; rest: its last is ...xs
-  int shape() const { return arity | opt << 16 | rest << 24; } };
+  int shape() const { return arity | opt << 16 | rest << 24; }
+  // its parameters' types as written (where each starts, or null: none), read when a call first wants them (paramType)
+  std::vector<std::pair<const char*, int>> typeAt;
+  std::string file;
+  const char* src = nullptr;
+  std::vector<uint64_t> types;
+  bool typesRead = false; };
 // A contract's clause: where its condition starts, and whether it calls anything (then the checks run in a
 // transaction that always rolls back, with no effects allowed: checking a contract changes nothing).
 struct Clause { At at; bool calls = false; };

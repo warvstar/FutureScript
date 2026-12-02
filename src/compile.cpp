@@ -230,7 +230,7 @@ struct Compiler : Gen, Namespaces {
   std::unordered_map<uint64_t, std::string> effBitNames;  // a user effect's bit -> its name, as first declared
   // Values whose static type is known where they meet a declared type: a literal, a constructor, or something declared
   // (a typed var, parameter or field). Checked once every type is known; a clash no value could pass is an error.
-  struct ArgVal { int path = 0; bool num = false; const char* p = nullptr; int line = 0; };  // path: its type; num: a number
+  struct ArgVal { int path = 0; bool num = false; const char* p = nullptr; int line = 0; char kind = 0; bool isLit = false; double lit = 0; std::string litText; };  // path: its type; num: a number; kind: its number kind (ek); lit: a literal's value (isLit)
   struct CallSite { int callee; std::vector<ArgVal> args; std::string file; const char* src; int cls = -1; const char* at = nullptr; int line = 0; int recv = 0; };  // a direct call of a top-level fn, (cls >= 0) a constructor's, or (recv: the receiver's type path) a method's, callee its name
   struct Expect { uint64_t type; int typePath, field; ArgVal value; std::string what, file; const char* src; };  // typePath: a field's
   std::vector<CallSite> callSites;
@@ -635,6 +635,34 @@ struct Compiler : Gen, Namespaces {
   bool litMark = false;
   uint64_t litType = 0;
   struct LitIn { bool mark = false, known = false; uint64_t t = 0; } litIn;  // a literal's items (exprList takes it)
+  std::vector<uint64_t> argTypes;  // a known callee's parameters' types, for its arguments (exprList takes them)
+  // Parameter i's declared type of the function named q (0: none, or not known): from this compile's prescan (read
+  // once, where it is written), else from the last compile of it (a tier's compile has no prescan: tier 1's published
+  // what the prescan read, so both compile a literal the same).
+  uint64_t paramType(const std::string& q, size_t i) {
+    if (auto it = spans.find(q); it != spans.end() && !tiering && !nav) {
+      Span& sp = it->second;
+      if (!sp.typesRead) {
+        sp.typesRead = true, sp.types.assign(sp.typeAt.size(), 0);
+        for (size_t k = 0; k < sp.typeAt.size(); k++)
+          if (auto [at, line] = sp.typeAt[k]; at) detour(sp.file, sp.src, at, line, [&] { sp.types[k] = type().code; });
+      }
+      return i < sp.types.size() && sp.types[i] != TY_ANY ? sp.types[i] : 0;
+    }
+    if (auto it = sigs.find(q); it != sigs.end() && i + 1 < it->second.types.size()) return it->second.types[i];
+    return 0;
+  }
+  std::vector<uint64_t> paramTypes(const std::string& q) {
+    std::vector<uint64_t> v;
+    for (size_t i = 0; i < 64; i++) {
+      size_t n = 0;
+      if (auto it = spans.find(q); it != spans.end() && !tiering && !nav) n = it->second.typeAt.size();
+      else if (auto g = sigs.find(q); g != sigs.end()) n = g->second.types.size() - 1;
+      if (i >= n) break;
+      v.push_back(paramType(q, i));
+    }
+    return v;
+  }
   // Whether a value of type t may hold a number a check converts (an f32, u64 or i64, anywhere inside)
   static bool converts(uint64_t t, int depth = 0) {
     const TypeDesc* d = t && depth < 8 ? typeDesc(typeResolve(t) & ~TY_OPT) : nullptr;
@@ -653,11 +681,27 @@ struct Compiler : Gen, Namespaces {
   // x0 (of kind ek) goes where integer type t is stored: an f32, or a literal that isn't whole, is a compile error (a
   // num converts when it runs, if whole: docs/typing.md), so truncation is always written (u32(x))
   void intPlace(uint64_t t, const char* p, int line, const std::string& what) {
-    char w = t && !tiering && !gpuBody ? wholeType(t) : 0;  // (a gpu fn: wgsl.cpp's rules)
-    if (!w || (ek != 'g' && ek != 'f')) return;
-    const char* k = kindName(w);
-    if (ek == 'g') failAt(p, line, "@mix %s is %s, and an f32 isn't one: convert it (%s(x) truncates)", what.c_str(), k, k);
-    failAt(p, line, "@mix %s is %s, and this number isn't whole", what.c_str(), k);
+    if (t && !tiering && !gpuBody) if (std::string m = kindClash(t, ek); !m.empty()) failAt(p, line, "@mix %s is %s", what.c_str(), m.c_str());  // (a gpu fn: wgsl.cpp's rules)
+  }
+  // Why a value of number kind k can never be stored where type t is (k: ek's), as "u32, and ...: <the fix>"; "" when
+  // it may be (then the check when it runs decides). An f32 or a fraction where an integer goes, a u64 or i64 where a
+  // number goes (a Wide isn't one).
+  std::string kindClash(uint64_t t, char k, const double* lit = nullptr, const std::string& litText = "") {
+    if (!t || !k) return "";
+    uint64_t r = resolveNow(t) & ~TY_OPT;
+    char w = r == TY_NUM ? 'n' : f32Type(r) ? 'g' : wholeType(r);
+    if (!w) return "";
+    std::string n = kindName(w);
+    if (!wideKind(w) && w != 'n' && w != 'g' && !intKind(w)) return "";
+    if ((intKind(w) || wideKind(w)) && k == 'g') return n + ", and an f32 isn't one: convert it (" + n + "(x) truncates)";
+    if ((intKind(w) || wideKind(w)) && k == 'f') return n + ", and this number isn't whole";
+    if (lit && k == 'l' && (intKind(w) || wideKind(w)) &&
+        !numeric::fits(*lit, w == 'w' ? numeric::U32 : w == 'j' ? numeric::I32 : w == 'Q' ? numeric::U64 : numeric::I64))
+      return n + " (" + (w == 'w' ? "0 to 4294967295" : w == 'j' ? "-2147483648 to 2147483647" : w == 'Q' ? "0 to 18446744073709551615"
+                         : "-9223372036854775808 to 9223372036854775807") + "), and " + (litText.empty() ? toStr(box(*lit)) : litText) + " isn't one";
+    if (!wideKind(w) && wideKind(k))
+      return n + ", and " + aKind(k) + " isn't a number: convert it (" + (w == 'n' ? std::string("num(k) rounds") : n + "(k)") + ")";
+    return "";
   }
   static char wideOf(uint64_t t) { char w = t ? wholeType(t) : 0; return w == 'Q' || w == 'J' ? w : 0; }
   bool wideLit(const Tok& t, bool neg, char want, bool make = true) {
@@ -1288,6 +1332,7 @@ struct Compiler : Gen, Namespaces {
   int exprList(int close, bool keepLast = false, std::vector<ArgVal>* vals = nullptr, std::vector<int>* origins = nullptr, bool spread = false) {
     int n = 0, start = F->depth, all = -1;  // all: the slot of the list, once a ... is met
     LitIn li = std::exchange(litIn, {});
+    std::vector<uint64_t> wants = std::exchange(argTypes, {});
     if (close == ')') li = {true, false, 0};  // (a call's argument: its callee may check it)
     if (!accept(close)) {
       do {
@@ -1297,8 +1342,11 @@ struct Compiler : Gen, Namespaces {
         if (many && all < 0) collect(start, n, H_LIST), st(0, all = slot());  // the values so far
         ArgVal a{0, false, cur.p, cur.line};
         Tok first = cur;
-        if (li.mark && !many) meet(li.t, li.known);
-        a.num = expr(1, vals ? &a.path : nullptr);
+        if (li.mark && !many) close == ')' && (size_t)n < wants.size() && wants[n] ? meet(wants[n]) : meet(li.t, li.known);
+        a.num = expr(1, vals ? &a.path : nullptr), a.kind = ek;
+        if (first.t == T_NUM && prev.p == first.p) a.isLit = true, a.lit = first.n;  // (a literal alone, or -literal)
+        else if (first.t == '-' && prev.t == T_NUM && prev.p == first.p + 1) a.isLit = true, a.lit = -prev.n;
+        if (a.isLit && !tiering) a.litText.assign(first.p, prevEnd);
         unmeet();
         if (all >= 0) {  // spread@add(list, value, all of it?)
           int v = slot();
@@ -1382,6 +1430,7 @@ struct Compiler : Gen, Namespaces {
     gmem(0, g.slot), st(0, base);
     std::vector<int> origins;
     std::vector<ArgVal> args;
+    argTypes = paramTypes(symName(cls) + ".init");  // (its own init's: an inherited one's literals stay numbers)
     int n = exprList(')', false, tiering ? nullptr : &args, &origins, true);
     if (n < 0) return spreadCall(base, 0), effRecord('c', cls, std::move(origins));
     if (!tiering) callSites.push_back({-1, std::move(args), file, srcStart, cls, at, line});  // checked once every class is known
@@ -1404,6 +1453,7 @@ struct Compiler : Gen, Namespaces {
   void directCall(const Tok& t, Global& g) {  // known top-level fn: called through its stub; reloads repoint the stub
     std::vector<ArgVal> args;
     std::vector<int> origins;
+    argTypes = paramTypes(symName(t.sym));
     int opt = 0, base = F->depth, n = exprList(')', true, tiering ? nullptr : &args, &origins, true);
     bool rest = false;
     int a = arityOf(t.sym, g, &opt, &rest), named = a - rest;  // named: the parameters before ...rest
@@ -4192,9 +4242,10 @@ struct Compiler : Gen, Namespaces {
     bool ext = false;  // after `extern` (a C function: no body)
     // The parameters after a declaration's name: how many (a name after `(` or `,`; one after `:` is a type), and
     // whether its result is declared `: num` (and nothing else: `: num?` may be nil).
-    auto params = [&](bool* retNum = nullptr, Lexer* after = nullptr, int* opt = nullptr, bool* rest = nullptr) {
+    auto params = [&](bool* retNum = nullptr, Lexer* after = nullptr, int* opt = nullptr, bool* rest = nullptr, Span* sp = nullptr) {
       Lexer s = L;
       int n = 0, last = '(';
+      if (sp) sp->typeAt.clear();
       bool named = false;  // the last token was a parameter's name (a `?` after it: optional)
       if (lex(s).t != '(') return 0;
       for (int d = 1; d > 0; ) {  // a name after `(` or `,` at the parameters' own level (not inside a {shape})
@@ -4204,9 +4255,11 @@ struct Compiler : Gen, Namespaces {
         if (d == 1 && (a.t == '}' || (a.t == '{' && last != ':' && last != '|' && last != '<' && last != '(' && last != ','))) return n;
         if (d == 1 && a.nl && a.t == T_ID && (a.sym == K_var || a.sym == K_class || a.sym == K_import)) return n;
         if (d == 1 && a.t == '?' && named && opt) ++*opt;
+        if (d == 1 && a.t == ':' && sp && (named || last == '?') && !sp->typeAt.empty() && !sp->typeAt.back().first)
+          sp->typeAt.back() = {s.p, s.line};
         named = false;
         if ((d += nesting(a) + (a.t == '<') - (a.t == '>') - 2 * (a.t == T_SHR)) == 1 && a.t == T_ID && (last == '(' || last == ',' || last == T_SPREAD))
-          n++, named = true, rest && last == T_SPREAD && (*rest = true);
+          n++, named = true, rest && last == T_SPREAD && (*rest = true), sp && (sp->typeAt.push_back({nullptr, 0}), 0);
         last = a.t;
       }
       if (after) *after = s;
@@ -4270,7 +4323,8 @@ struct Compiler : Gen, Namespaces {
           if (spans.count(qn)) failAt(t.p, t.line, "@duplicate '%s' is already defined", qn.c_str());
           Span& sp = spans[qn];
           Lexer after = L;
-          int n = sp.arity = params(&sp.retNum, &after, &sp.opt, &sp.rest);
+          int n = sp.arity = params(&sp.retNum, &after, &sp.opt, &sp.rest, &sp);
+          sp.file = path, sp.src = src;
           open.push_back({qn, p.p, p.line, depth});
           if (!depth) declare(d, 'f', n | (sp.retNum ? 128 : 0));  // callers rely on a `: num` result
           if (nav) {
@@ -5291,10 +5345,14 @@ struct Compiler : Gen, Namespaces {
                      count + (count == "1" || count == "at least 1" ? " argument" : " arguments"), ps, std::to_string(c.args.size()));
         continue;
       }
-      for (size_t i = 0; i < c.args.size() && i < n && i + 1 < s.types.size(); i++)
+      for (size_t i = 0; i < c.args.size() && i < n && i + 1 < s.types.size(); i++) {
+        std::string who = c.cls >= 0 ? symName(c.cls) + "()" : c.recv ? callee + "()" : std::string(display(symName(c.callee)));
         if (uint64_t d = s.types[i], v = valueType(c.args[i]); contradicts(d, v, related))
           diagnoseHere(At{c.args[i].p, c.args[i].line, c.file, c.src}, "@type argument '%s' of %s must be %s, got %s", symName(s.params[i]),
-                       c.cls >= 0 ? symName(c.cls) + "()" : c.recv ? callee + "()" : std::string(display(symName(c.callee))), typeText(d), staticText(v));
+                       who, typeText(d), staticText(v));
+        else if (std::string m = kindClash(s.types[i], c.args[i].kind, c.args[i].isLit ? &c.args[i].lit : nullptr, c.args[i].litText); !m.empty())
+          diagnoseHere(At{c.args[i].p, c.args[i].line, c.file, c.src}, "@mix argument '%s' of %s is %s", symName(s.params[i]), who, m);
+      }
     }
     for (auto& e : expects) {
       uint64_t d = e.type;

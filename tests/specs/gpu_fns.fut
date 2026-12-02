@@ -1243,7 +1243,8 @@ test "u64 and i64: 64-bit whole numbers, as WGSL's u32s make them" {
   expect wideFloat(2 ** 40 + 1) == 2 ** 40 && wideFloat(12345) == 12345  // f32(high) * 2^32 + f32(low)
   expect fromFloat(-3.7) == -3 && fromFloat(1e30) == 9223371487098961920 && fromFloat(-1e30) == -(2 ** 63) && unsignedOf(-5) == 0
   expect halves(2 ** 33 + 7) == 2007 && joined(3, 9) == 3 * 2 ** 32 + 9
-  expect err(fn() { twice64(-1) }).has("must be u64, got the number -1")
+  var neg = -1  // (untyped: twice64(-1) itself is a compile error)
+  expect err(fn() { twice64(neg) }).has("must be u64, got the number -1")
   // a struct's 64-bit atomic is two atomic<u32>s aligned as a u64: at byte 8 here, as the CPU lays it out
   expect wgsl(counted).wgsl.has("  @align(8) sum: array<atomic<u32>, 2>,\n  last: vec2u,")
   var cb = gpuPack(counted, "Counts.c", {n: 1, sum: 2 ** 40, last: 3})

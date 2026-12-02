@@ -47,6 +47,16 @@ test "compile errors" {
   expect err("fn f(x: f32) \{ var k: u32 = x return k }").has("var 'k' is u32, and an f32 isn't one: convert it (u32(x) truncates)")
   expect err("fn f(x: f32): i64 \{ return x }").has("the result of f() is i64, and an f32 isn't one")
   expect err("fn f() \{ var k: u64 = 0 k = 2.5 return k }").has("'k' is u64, and this number isn't whole")
+  // a known fn's, constructor's or method's arguments: what can never pass is a compile error (the check still runs)
+  expect err("fn f(k: u32) \{ return k }\nvar x: f32 = 2\nf(x)").has("argument 'k' of f() is u32, and an f32 isn't one: convert it (u32(x) truncates)")
+  expect err("fn f(k: u32) \{ return k }\nf(-1)").has("argument 'k' of f() is u32 (0 to 4294967295), and -1 isn't one")
+  expect err("fn f(k: num) \{ return k }\nvar w: u64 = 2\nf(w)").has("argument 'k' of f() is num, and a u64 isn't a number: convert it (num(k) rounds)")
+  expect err("class C \{ fn init(k: i64) \{ } }\nC(0.5)").has("argument 'k' of C() is i64, and this number isn't whole")
+  expect err("fn f(k: i64) \{ return k }\nf(9223372036854775808)").has("and 9223372036854775808 isn't one")
+  // ... and what may pass compiles: a num (whole when it runs), an untyped value, a literal that fits
+  expect err("fn f(k: u32) \{ return k }\nvar n: num = 3\nvar u = 1.5\nprint(f(n), f(3), f(n / 3 * 3))\ntry \{ f(u) } catch e \{ }") == ""
+  // a literal argument takes its parameter's type: exact past 2^53, in a list or shape too (a fn declared after the call)
+  expect run({source: "print(g(18446744073709551615, [18446744073709551614], \{k: 9007199254740993}))\nfn g(a: u64, xs: list<u64>, p: \{k: u64}) \{ return [a, xs[0], p.k] }"}).out == "[18446744073709551615, 18446744073709551614, 9007199254740993]\n"
 }
 
 // What compiles but may cost, as fut check and the language server say it (warnings and notes): a gpu fn's wgsl(f).notes

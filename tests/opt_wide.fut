@@ -33,9 +33,11 @@ fn tryIt(f) { try { return f() } catch e { return e } }
 print(tryIt(fn() { return u + 1 }))  // expect: a u64 meets a number under '+': convert one (u64(x), or num(k)), or declare the untyped side's type, which a number then adapts to
 print([u + u64(1), u == big, -u, u & big])  // expect: [0, true, 1, 18446744073709551615]
 fn need(x: u64) { return x }
-print(tryIt(fn() { return need(-1) }))  // expect: argument 'x' of need() must be u64, got the number -1
+var neg = -1  // (untyped: need(-1) itself is a compile error, [mix])
+print(tryIt(fn() { return need(neg) }))  // expect: argument 'x' of need() must be u64, got the number -1
 print(tryIt(fn() { return need(i64(-1)) }))  // expect: argument 'x' of need() must be u64, got i64 -1
-print(tryIt(fn() { return iops(9223372036854775808, 1) }))  // expect: argument 'a' of iops() must be i64, got the number 9223372036854776000
+var over63 = 9223372036854775808
+print(tryIt(fn() { return iops(over63, 1) }))  // expect: argument 'a' of iops() must be i64, got the number 9223372036854776000
 class Acc { var total: u64 = 18446744073709551615 }
 var acc = Acc()
 print([acc.total, typeOf(acc.total)])  // expect: [18446744073709551615, "u64"]

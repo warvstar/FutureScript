@@ -11,15 +11,22 @@ var t = 0
 for r in 0..3000 { h = mix(h, r % 256) t += sum(xs, 4) + scale(r, 2) + num(wide(r, -r)[1]) + store(10) }
 print("{h} {t}")  // expect: 1466596749 4666500
 print("{wide(18446744073709549568, -9223372036854775808)} {wide(9223372036854775808, 9223372036854774784)}")  // expect: [18446744073709549568, -9223372036854775808] [9223372036854775808, 9223372036854774784]
-try { mix(-1, 2) } catch e { print(e) }  // expect: argument 'h' of mix() must be u32, got the number -1
-try { mix(1.5, 2) } catch e { print(e) }  // expect: argument 'h' of mix() must be u32, got the number 1.5
-try { mix(4294967296, 2) } catch e { print(e) }  // expect: argument 'h' of mix() must be u32, got the number 4294967296
+// (each bad value untyped: the literal itself in the call is a compile error, [mix])
+var neg = -1
+try { mix(neg, 2) } catch e { print(e) }  // expect: argument 'h' of mix() must be u32, got the number -1
+var frac = 1.5
+try { mix(frac, 2) } catch e { print(e) }  // expect: argument 'h' of mix() must be u32, got the number 1.5
+var big32 = 4294967296
+try { mix(big32, 2) } catch e { print(e) }  // expect: argument 'h' of mix() must be u32, got the number 4294967296
 try { mix("a", 2) } catch e { print(e) }  // expect: argument 'h' of mix() must be u32, got the string "a"
-try { sum(xs, 2147483648) } catch e { print(e) }  // expect: argument 'n' of sum() must be i32, got the number 2147483648
+var over32 = 2147483648
+try { sum(xs, over32) } catch e { print(e) }  // expect: argument 'n' of sum() must be i32, got the number 2147483648
 try { sum(xs, 0 / 0) } catch e { print(e) }  // expect: argument 'n' of sum() must be i32, got the number (0/0)
-try { wide(-1, 0) } catch e { print(e) }  // expect: argument 'a' of wide() must be u64, got the number -1
-try { wide(18446744073709551616, 0) } catch e { print(e) }  // expect: argument 'a' of wide() must be u64, got the number 18446744073709552000
-try { wide(0, 9223372036854775808) } catch e { print(e) }  // expect: argument 'b' of wide() must be i64, got the number 9223372036854776000
+try { wide(neg, 0) } catch e { print(e) }  // expect: argument 'a' of wide() must be u64, got the number -1
+var over64 = 18446744073709551616
+try { wide(over64, 0) } catch e { print(e) }  // expect: argument 'a' of wide() must be u64, got the number 18446744073709552000
+var over63 = 9223372036854775808
+try { wide(0, over63) } catch e { print(e) }  // expect: argument 'b' of wide() must be i64, got the number 9223372036854776000
 var sx = ["x"][0]
 try { scale(sx, 2) } catch e { print(e) }  // expect: argument 'x' of scale() must be num, got the string "x"
 fn over(n) { var k: u32 = 4294967290 for i in 0..n { k += 1 } return k }
