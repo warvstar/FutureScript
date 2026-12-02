@@ -3704,7 +3704,16 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
           if (!ownElements.has_value()) ownElements = usesOwnStorageElements(u);
           if (*ownElements) continue;
         }
-        if (serial || threads != 1 || b.uniform || bindings[e.binding].uniform) return false;
+        if (serial || threads != 1) return false;
+        if (b.uniform || bindings[e.binding].uniform) {
+          size_t uniform = b.uniform ? i : e.binding;
+          uint64_t address = b.uniform ? start : e.start;
+          if (!orderedCode || !bindings[uniform].layout.stride || (address & 3)) return false;
+          // The second uniform slot points to its live bytes when a store can change them.
+          values[2 * uniform + 1] = address;
+          ordered = true;
+          continue;
+        }
         if (orderedCode) {
           ordered = true;
           continue;

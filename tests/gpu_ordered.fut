@@ -279,6 +279,27 @@ try { gpuDispatch(writeMatrixComponents, {workgroups: 1, groups: {Matrices: {dat
 catch e { print(e.has("index 3 of a matrix of 3 columns")) }  // expect: true
 print(words)  // expect: u32s[1, 2, 2141266757, 4, 5, 2141266758, 7, 8, 2141266759, 10, 11, 12]
 
+type UniformOffset = {start: u32}
+type UniformAlias = {data: storage<list<u32>>, offset: uniform<UniformOffset>}
+gpu compute(4) fn shiftUniform(id: ComputeIn, io: UniformAlias) {
+  io.data[0] = 10 + id.x
+  io.data[id.x + 1] = io.offset.start + id.x
+}
+words = u32s([3, 4, 5, 6, 7])
+gpuDispatch(shiftUniform, {workgroups: 1, groups: {UniformAlias: {offset: words.as(u32s, 0, 1), data: words}}, lanes: 4})
+print(words)  // expect: u32s[13, 13, 14, 15, 16]
+
+words = u32s([3, 4, 5, 6, 7])
+gpuDispatch(shiftUniform, {workgroups: 1, groups: {UniformAlias: {offset: {start: 3}, data: words}}, lanes: 4})
+print(words)  // expect: u32s[13, 3, 4, 5, 6]
+
+gpu compute(4) fn scatterUniform(id: ComputeIn, io: UniformAlias) {
+  io.data[io.offset.start] = 1 + id.x
+}
+words = u32s([0, 4, 5, 6, 7])
+gpuDispatch(scatterUniform, {workgroups: 1, groups: {UniformAlias: {offset: words.as(u32s, 0, 1), data: words}}, lanes: 4})
+print(words)  // expect: u32s[1, 4, 5, 6, 7]
+
 type ScalarAlias = {head: storage<u32>, rest: storage<list<u32>>}
 gpu compute(4) fn scalarAlias(id: ComputeIn, io: ScalarAlias) {
   io.head = io.rest[id.x] + 10

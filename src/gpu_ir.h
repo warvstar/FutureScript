@@ -267,6 +267,7 @@ inline bool cpuDispatchBindings(const Unit& u, std::vector<CpuDispatchBinding>& 
       CpuPackedLayout layout;
       if (uniform) {
         if (!cpuLeaves(u, elem, [&](int) { return ++uniformLeaves <= MAX_CPU_LEAVES; })) return false;
+        if (!cpuPackedLayout(u, elem, layout)) layout = {};
       } else if (!texture && !cpuPackedLayout(u, elem, layout)) return false;
       uint32_t sharedElements = shared ? array ? u.arrays[b.ty - ARRAY].n : 1 : 0;
       out.push_back({t - GROUP, i, elem, uniform, std::move(layout), sharedElements});

@@ -586,6 +586,7 @@ Step 5, compiled GPU calls and dispatch
   can also be indexed and updated within those phases. Packed storage assignments can target a vector component or
   a matrix column, including a component selected within a column. These stores preserve padding and check each
   index in lane order.
+  When a packed uniform shares bytes with writable storage, ordered dispatch reads it at the point of use.
   Ordered kernels without helper calls or textures can also use ordinary integer lists. A mistyped element
   reports its original argument error in the same order as a bounds error, before the current store commits.
   The compiler can inline helpers that read storage without writing to it. A helper whose body returns one

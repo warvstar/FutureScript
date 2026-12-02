@@ -1084,7 +1084,12 @@ struct CpuLowering {
       }
       case FIELD: {
         if (const Buffer* resource = storage(n)) {
-          if (resource->binding.uniform) return resource->uniformValue;
+          if (resource->binding.uniform) {
+            if (orderedScratch < 0 || !resource->binding.layout.stride) return resource->uniformValue;
+            return select(compare(O_NE, resource->base, integer(0), U64), count,
+                          [&] { return readStorage(*resource, integer(0), index); },
+                          [&] { return resource->uniformValue; });
+          }
           if ((resource->binding.workgroupElements || serialDispatch || orderedScratch >= 0 || resource->boxed >= 0) && !isArray(n.ty))
             return readStorage(*resource, integer(0), index);
         }
@@ -1763,6 +1768,8 @@ struct CpuLowering {
           uniform.push_back(typedArgument(v, type));
           return true;
         });
+        if (ordered && bindings[i].layout.stride)
+          value = ir.add({.op = ir::ELEM, .flags = 1, .a = resources, .b = integer(2 * (int64_t)i + 1)});
       } else {
         length = ir.add({.op = ir::ELEM, .flags = 1, .a = resources, .b = integer(2 * (int64_t)i + 1)});
       }
