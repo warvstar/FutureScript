@@ -1143,10 +1143,14 @@ struct CpuLowering {
             for (int& v : out) v = asHalf(v);
           return out;
         }
-        if (n.a == B_FLOOR || n.a == B_SQRT) {
+        if (n.a == B_FLOOR || n.a == B_SQRT || n.a == B_FRACT) {
           Value out = child(0);
           for (int& v : out) {
-            v = n.a == B_FLOOR ? unary(ir::FFLOOR, v) : sqrt(v);
+            if (n.a == B_SQRT) v = sqrt(v);
+            else {
+              int floored = unary(ir::FFLOOR, v);
+              v = n.a == B_FRACT ? fp(O_SUB, v, floored) : floored;
+            }
             if (isHalf(n.ty)) v = asHalf(v);
           }
           return out;

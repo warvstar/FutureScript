@@ -57,3 +57,12 @@ var varying = {position: vec4f(0), payload: 0.25}
 var color = passFlat(first, varying)
 var colors = gpuQuad(passFlat, [[first, varying], [last, varying], [first, varying], [last, varying]])
 print([color.x, f32Bits(color.y), f32Bits(colors[1].x), colors[1].y])  // expect: [0.25, 2147483648, 2147483648, 0.25]
+
+gpu fragment fn fraction(f: FragmentIn): vec4f {
+  var p = f.coord.xy - vec2f(0.75)
+  return vec4f(math.fract(p.x), math.fract(p), math.fract(f.coord.y - 0.5))
+}
+pic = gpuDraw({vertex: cover, fragment: fraction, count: 3, width: 4, height: 4,
+               targets: ["rgba32float"], lanes: 4})
+bits = pic.colors[0].levels[0].as(u32s)
+print([bits[0], bits[1], bits[2], bits[3], bits[4], bits[5]])  // expect: [1061158912, 1061158912, 1061158912, 0, 1061158912, 1061158912]
