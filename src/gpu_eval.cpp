@@ -3959,19 +3959,16 @@ V n_gpuDispatch(V f, V o) {
   if (profiling) {
     if (!cdt) cdt = new GpuDetail;
     cdt->reset(u), cdt->invocations = workgroups * size;
-    if (gang > 1 && !vm->txn && profilePass < 0 && (!WASM || !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED))) {
-      if (CodeUnit* entry = compileGpuProfile(u)) {
-        CpuDispatchMeetings::Failure failure;
-        bool ran;
-        {
-          CpuOrderedProfile profile{cdt};
-          ran = compiledDispatch(u, nullptr, entry, false, workgroups, size, 1, subgroup, gang,
-                                 count, in.data(), gs0, given, failure, &profile);
-        }
-        jitRetire(entry);
-        failure.raise(u);
-        if (ran) return detailReport(*cdt);
+    if (cpu.profiled && gang > 1 && !vm->txn && profilePass < 0 && (!WASM || !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED))) {
+      CpuDispatchMeetings::Failure failure;
+      bool ran;
+      {
+        CpuOrderedProfile profile{cdt};
+        ran = compiledDispatch(u, nullptr, cpu.profiled, false, workgroups, size, 1, subgroup, gang,
+                               count, in.data(), gs0, given, failure, &profile);
       }
+      failure.raise(u);
+      if (ran) return detailReport(*cdt);
     }
   }
   DetailScope detail(profiling ? cdt : nullptr, nullptr);

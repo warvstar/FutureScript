@@ -334,6 +334,7 @@ struct CpuEntries {
   void* range = nullptr;
   void* serial = nullptr;
   void* ordered = nullptr;
+  void* profiled = nullptr;
   bool effects = false;
   bool rawResult = false;  // f32 result leaves are their original 32-bit words
 };

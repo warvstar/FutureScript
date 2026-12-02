@@ -607,8 +607,8 @@ Step 5, compiled GPU calls and dispatch
   NaNs, signed zero and layout padding. Scalar locals keep raw words when every assignment preserves them,
   including across divergent branches.
 - Detailed `gpuDispatch` profiling can compile scalar packed kernels. Its source counts, lane fill and loop-trip
-  histograms use the same active lanes and uniform expressions as the evaluator. The compiler adds that instrumentation
-  when the caller requests a profile.
+  histograms use the same active lanes and uniform expressions as the evaluator. Dispatch uses a separate instrumented
+  entry point when the caller requests a profile.
 - Draws whose floating-point results cannot be kept as raw words, more general overlapping writes, other storage layouts,
   dispatch bitcasts after arbitrary floating-point expressions and functions beyond the compiler's size limit still use the existing evaluators.
   More complex texture reads from levels backed by a writable buffer still use the evaluator.

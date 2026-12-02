@@ -15,8 +15,6 @@ std::string tierRecords() { return ""; }  // (no tier 2 here)
 unsigned tierCalls() { return 0; }
 void tierDeopt(void*, uint64_t, V, V) {}  // (no optimized code runs without the compiler)
 CodeUnit* tierOSR(void*, int) { return nullptr; }
-namespace gpu { struct Unit; }
-CodeUnit* compileGpuProfile(const gpu::Unit&) { return nullptr; }
 void traceLookup(int64_t, int) {}
 void traceImpure() {}
 void traceCalled(int) {}

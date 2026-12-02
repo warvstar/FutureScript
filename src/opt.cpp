@@ -58,8 +58,7 @@ static CodeUnit* installGpuBody(ir::Func& f, const gpu::Unit& u, const std::stri
   return body;
 }
 
-CodeUnit* compileGpuProfile(const gpu::Unit& u) {
-  if (optSwitch("FUT_GPU_TREE") || !jitRoom()) return nullptr;
+static CodeUnit* compileGpuProfile(const gpu::Unit& u) {
   struct Job { const gpu::Unit& unit; CodeUnit* entry = nullptr; } job{u};
   std::string error;
   bool built = guardCompile([](void* data) {
@@ -104,6 +103,7 @@ void compileGpuCpu(GpuInfo& info) {
       if (ordered.buildDispatch(gpu::CpuDispatchMode::Ordered, info.cpu.range != nullptr))
         info.cpu.ordered = install(ordered.ir, info.name + " (ordered dispatch)");
     }
+    if (jitRoom()) info.cpu.profiled = compileGpuProfile(*info.unit);
   }
 }
 
