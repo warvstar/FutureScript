@@ -110,3 +110,35 @@ words = u32s([1, 2, 3, 4, 5, 6, 7, 8, 9])
 try { shadeWords(words, 6) }
 catch e { print(e.has("texel (6, 0) of a texture whose level is smaller")) }  // expect: true
 print(words)  // expect: u32s[1, 11, 12, 13, 14, 6, 7, 8, 9]
+
+type Record = {tag: u32, total: u64}
+type Records = {a: storage<list<Record>>, b: storage<list<Record>>}
+gpu compute(4) fn records(id: ComputeIn, io: Records) {
+  io.b[id.x] = {tag: io.a[id.x].tag + 10, total: io.a[id.x].total + u64(100)}
+  io.a[id.x].tag = io.b[id.x].tag * 2
+}
+var packed = u32s([1, 100, 31, 0, 2, 101, 32, 0, 3, 102, 33, 0, 4, 103, 34, 0, 5, 104, 35, 0])
+var recordsIo = {a: packed.as(u8s, 0, 64), b: packed.as(u8s, 16, 64)}
+gpuDispatch(records, {workgroups: 1, groups: {Records: recordsIo}, lanes: 4})
+print(packed)  // expect: u32s[22, 100, 31, 0, 24, 101, 131, 0, 26, 102, 132, 0, 28, 103, 133, 0, 14, 104, 134, 0]
+
+type ScalarAlias = {head: storage<u32>, rest: storage<list<u32>>}
+gpu compute(4) fn scalarAlias(id: ComputeIn, io: ScalarAlias) {
+  io.head = io.rest[id.x] + 10
+  io.rest[id.x] = io.head + id.x
+  io.head = io.rest[id.x] * 2
+}
+words = u32s([1, 2, 3, 4])
+gpuDispatch(scalarAlias, {workgroups: 1, groups: {ScalarAlias: {head: words.as(u32s, 0, 1), rest: words}}, lanes: 4})
+print(words)  // expect: u32s[34, 15, 16, 17]
+
+gpu compute(4) fn matched(id: ComputeIn, io: Words) {
+  match io.a[id.x] % 2 {
+    1 { io.b[id.x] = io.a[id.x] + 10 }
+    0 { io.b[id.x] = io.a[id.x] + 20 }
+  }
+  io.a[id.x] = io.b[id.x] * 2
+}
+words = u32s([1, 2, 3, 4, 5])
+gpuDispatch(matched, {workgroups: 1, groups: {Words: {a: words.as(u32s, 0, 4), b: words.as(u32s, 4, 4)}}, lanes: 4})
+print(words)  // expect: u32s[22, 62, 26, 66, 33]

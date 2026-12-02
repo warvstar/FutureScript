@@ -3586,7 +3586,7 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
           if (*ownElements) continue;
         }
         if (serial || threads != 1 || b.uniform || bindings[e.binding].uniform) return false;
-        if (orderedCode && array && e.array) {
+        if (orderedCode) {
           ordered = true;
           continue;
         }
@@ -3633,8 +3633,8 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
     // Check the full dispatch before committing any subset of it. On a short
     // buffer the evaluator reports the precise error and keeps its partial writes.
     if (vmEnter(orderedCode, frame) == ABSENT) return false;
-    // Stage the current store, followed by locals and saved loop bounds.
-    Tmp scratch(2 * cpuOrderedScratchColumns(u) * CPU_DISPATCH_LANES);
+    // Stage the current store, followed by locals, loop bounds and match selectors.
+    Tmp scratch(2 * cpuOrderedScratchColumns(u, cpuOrderedStoreLeaves(u)) * CPU_DISPATCH_LANES);
     frame[4] = (V)(uintptr_t)scratch.data();
     for (uint64_t first = 0; first < count; first += lanes) {
       frame[1] = std::min<uint64_t>(count, first + lanes);
