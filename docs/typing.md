@@ -571,6 +571,7 @@ Step 5, compiled GPU calls and dispatch
   only its own element. Independent ranges support subgroup IDs, election and uniform broadcast.
   A single-store kernel can run over overlapping buffer views by snapshotting each batch's inputs before it writes.
   The previous dispatch bytecode in `gpu_vec.h` has been removed.
+  Packing, subgroup operations and meeting state are shared by the compiler and evaluator.
   Cross-lane subgroup operations and barriers in these kernels use workgroup replay, which retains earlier
   reads and applies each write once. Packed workgroup lists, values and atomics are zeroed for each workgroup.
   Packed storage with data-dependent indexing and contended atomics can run in a compiled serial range.
@@ -582,6 +583,8 @@ Step 5, compiled GPU calls and dispatch
 - Draws that combine storage writes with floating-point attachments, more general overlapping writes, other storage layouts,
   dispatch bitcasts after arbitrary floating-point expressions and functions beyond the compiler's size limit still use the existing evaluators.
   This includes texture levels backed by the same bytes a dispatch writes.
+  Removing `Run` and `Gang` still requires preserving lane order for general overlapping effects and retaining
+  raw f32 bits through arithmetic and floating-point render results.
   `FUT_GPU_TREE=1` forces the evaluator for comparison on native
   builds. The conformance suite runs both CPU call paths.
 - `fut check` and the language server report `[gpu-cpu]` when a GPU function or compute dispatch requires the evaluator.

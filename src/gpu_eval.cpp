@@ -228,78 +228,10 @@ struct Tmp {  // n words of scratch, zeroed
   size_t size() const { return n; }
 };
 
-struct Run {
+struct TypeLayout {
   const Unit& u;
-  const std::vector<V>* gs = nullptr;  // the groups the call was given (each a map), which a group's word indexes
-  V group(W g) const { return (*gs)[g]; }
-  enum Flow { NEXT, RET, BRK, CONT };
-  struct Frame { const Fn* fn; W* w; const std::vector<int>* at; W* ret; };  // w: its slots' words (a gang's: a lane's)
-  Frame* fr = nullptr;
-  int depth = 0;
-  bool discarded = false;  // a fragment's discard ran: nothing after it matters (a gpu fn changes nothing outside it)
-  // A quad's lane (gpuQuad): one of the 4 pixels a fragment runs beside, (x, y) (x+1, y) (x, y+1) (x+1, y+1). Its
-  // derivatives' arguments go in trace (with each one's node), and the first known.size() have their results there; at
-  // one not known yet, the run stops. A discard makes the lane a helper, which runs on (its neighbours' derivatives read it)
-  // and sets nothing; quiet: a run whose stores don't count either. lane < 0: a pixel alone, whose derivatives are 0.
-  struct Trace {  // (kept from run to run: cleared, its words not freed)
-    std::vector<int> nodes, at = {0};  // each derivative's node, and where its arguments start in w (and w's end)
-    std::vector<W> w;
-    void clear() { nodes.clear(), at.resize(1), w.clear(); }
-    const W* args(size_t i) const { return w.data() + at[i]; }
-    int argN(size_t i) const { return at[i + 1] - at[i]; }
-  };
-  struct Known {  // each derivative's results, each lane's (n words, lane after lane)
-    std::vector<W> w;
-    std::vector<std::pair<size_t, int>> at;
-    size_t size() const { return at.size(); }
-    const W* of(size_t i, int lane) const { return w.data() + at[i].first + (size_t)lane * at[i].second; }
-    void clear() { w.clear(), at.clear(); }
-  };
-  int lane = -1;
-  Trace* trace = nullptr;
-  const Known* known = nullptr;
-  bool helper = false, quiet = false;
-  // A workgroup's invocation (gpuDispatch) whose fns meet (isSync: a barrier, a subgroup's operation): like a quad's lane,
-  // it runs from its start again and again, each run up to the first meeting not yet met (where it stops, its arguments
-  // noted), until a run meets none. Up to the last meeting met, a run replays what ran before: its reads of groups are
-  // what they read then (reads), and it sets nothing; past it, it runs for real. met: each meeting's results, each
-  // invocation's (inv: this one's).
-  struct Meet {
-    std::vector<W> reads;  // its reads of groups (and atomics' results), in order, word after word, kept from run to run
-    size_t read = 0;       // a run's place in them
-    int passed = 0;                     // the meetings a run has passed
-    int node = -1;                      // where a run stopped (-1: it ran to its end), and the arguments there
-    std::vector<W> args;
-  };
-  struct Met {  // each meeting's results, each invocation's (n words, invocation after invocation)
-    std::vector<W> w;
-    std::vector<std::pair<size_t, int>> at;
-    size_t size() const { return at.size(); }
-    const W* of(size_t m, int inv) const { return w.data() + at[m].first + (size_t)inv * at[m].second; }
-    void clear() { w.clear(), at.clear(); }
-  };
-  Meet* meet = nullptr;
-  const Met* met = nullptr;
-  int inv = 0;
-  int storing = 0;  // in store(), whose reads (of what it sets) aren't the fn's
-  // on one of gpuDispatch's threads: its atomics take a lock (atomicMu), and its resources are those found before it
-  // started (cache: each group's, by node), as a lookup in a map may make a value, which only the fut thread may
-  bool threaded = false;
-  const std::vector<V>* cache = nullptr;
-  bool replaying() const { return meet && meet->passed < (int)met->size(); }
-  bool mute() const { return helper || quiet || discarded || replaying(); }  // its stores don't count (or it stopped)
-  // a read of a group's (k words into out, by get): a replay's, what it read before; else noted, for the replays to come
-  template <class Get> void readGroup(W* out, int k, Get&& get) {
-    if (replaying()) {
-      if (meet->read + k > meet->reads.size()) ERR("@gpu %s: a replay of a workgroup's invocation read what it didn't before", fr->fn->name.c_str());
-      memcpy(out, meet->reads.data() + meet->read, 4 * k), meet->read += k;
-      return;
-    }
-    get();
-    if (meet && !storing && !discarded) meet->reads.insert(meet->reads.end(), out, out + k);
-  }
 
-  int words(int t) {
+  int words(int t) const {
     if (isWide(t) || t == ATOMIC_U64 || t == ATOMIC_I64) return 2;
     if (isArray(t)) return words(u.arrays[t - ARRAY].elem) * (int)u.arrays[t - ARRAY].n;
     if (isGroup(t)) return 1;
@@ -315,7 +247,7 @@ struct Run {
   // WGSL's layout of a type in a buffer (uniform and storage alike for the types a resource can hold): its alignment,
   // its size, and its words to and from its bytes (padding left as it is)
   static int roundUp(int a, int n) { return (n + a - 1) / a * a; }
-  int alignB(int t) {
+  int alignB(int t) const {
     if (t == F16) return 2;
     if (isWide(t) || t == ATOMIC_U64 || t == ATOMIC_I64) return 8;
     if (isHalfVec(t)) return size(t) == 2 ? 4 : 8;
@@ -329,14 +261,14 @@ struct Run {
     if (isMat(t)) return alignB(V2 + size(t) - 2);
     return 4;
   }
-  int strideB(int t) { return roundUp(alignB(t), sizeB(t)); }  // an array's element's
-  int fieldB(int t, int field) {
+  int strideB(int t) const { return roundUp(alignB(t), sizeB(t)); }  // an array's element's
+  int fieldB(int t, int field) const {
     const auto& fields = u.structs[t - STRUCT].fields;
     int offset = 0;
     for (int i = 0; i < field; ++i) offset = roundUp(alignB(fields[i].second), offset) + sizeB(fields[i].second);
     return roundUp(alignB(fields[field].second), offset);
   }
-  int sizeB(int t) {
+  int sizeB(int t) const {
     if (isHalf(t)) return 2 * words(t);
     if (isWide(t) || t == ATOMIC_U64 || t == ATOMIC_I64) return 8;
     if (isArray(t)) return strideB(u.arrays[t - ARRAY].elem) * (int)u.arrays[t - ARRAY].n;
@@ -349,7 +281,7 @@ struct Run {
     if (isMat(t)) return size(t) * roundUp(alignB(V2 + size(t) - 2), 4 * size(t));
     return 4;
   }
-  void bytes(int t, uint8_t* p, W* w, bool load) {  // load: p's bytes into w; else w into p
+  void bytes(int t, uint8_t* p, W* w, bool load) const {  // load: p's bytes into w; else w into p
     auto move = [&](uint8_t* b, W* x, int n) { load ? memcpy(x, b, 4 * n) : memcpy(b, x, 4 * n); };
     if (isHalf(t)) {  // 2 bytes each
       for (int i = 0; i < words(t); i++) {
@@ -372,11 +304,135 @@ struct Run {
       for (int c = 0; c < k; c++) move(p + c * st, w + c * k, k);
     } else move(p, w, words(t));
   }
-  int fieldAt(int st, int i) {
+  int fieldAt(int st, int i) const {
     int n = 0;
     for (int k = 0; k < i; k++) n += words(u.structs[st].fields[k].second);
     return n;
   }
+};
+
+struct QuadTrace {  // (kept from run to run: cleared, its words not freed)
+  std::vector<int> nodes, at = {0};  // each derivative's node, and where its arguments start in w (and w's end)
+  std::vector<W> w;
+  void clear() { nodes.clear(), at.resize(1), w.clear(); }
+  const W* args(size_t i) const { return w.data() + at[i]; }
+  int argN(size_t i) const { return at[i + 1] - at[i]; }
+};
+struct QuadResults {  // each derivative's results, each lane's (n words, lane after lane)
+  std::vector<W> w;
+  std::vector<std::pair<size_t, int>> at;
+  size_t size() const { return at.size(); }
+  const W* of(size_t i, int lane) const { return w.data() + at[i].first + (size_t)lane * at[i].second; }
+  void clear() { w.clear(), at.clear(); }
+};
+
+struct MeetingLane {
+  std::vector<W> reads;  // its reads of groups (and atomics' results), in order, word after word, kept from run to run
+  size_t read = 0;       // a run's place in them
+  int passed = 0;                     // the meetings a run has passed
+  int node = -1;                      // where a run stopped (-1: it ran to its end), and the arguments there
+  std::vector<W> args;
+};
+struct MeetingResults {  // each meeting's results, each invocation's (n words, invocation after invocation)
+  std::vector<W> w;
+  std::vector<std::pair<size_t, int>> at;
+  size_t size() const { return at.size(); }
+  const W* of(size_t m, int inv) const { return w.data() + at[m].first + (size_t)inv * at[m].second; }
+  void clear() { w.clear(), at.clear(); }
+};
+
+static void subgroupValue(int op, int t, int k, int xk, const W* const* args, int m, int me, W* out) {
+  switch (op) {
+    case S_ELECT: *out = me == 0; return;
+    case S_ALL: case S_ANY: {
+      bool all = true, any = false;
+      for (int i = 0; i < m; i++) all = all && args[i][0], any = any || args[i][0];
+      *out = op == S_ALL ? all : any;
+      return;
+    }
+    case S_BROADCAST_FIRST: memcpy(out, args[0], 4 * k); return;
+    case S_BROADCAST: case S_SHUFFLE: case S_SHUFFLE_XOR: case S_SHUFFLE_UP: case S_SHUFFLE_DOWN: {
+      int64_t d = args[me][xk];
+      int64_t from = op == S_SHUFFLE_XOR ? (me ^ d) : op == S_SHUFFLE_UP ? me - d : op == S_SHUFFLE_DOWN ? me + d : d;
+      if (from >= 0 && from < m) memcpy(out, args[from], 4 * k);  // (else none's: 0)
+      return;
+    }
+  }
+  // a reduction over all of them, or a scan over those before me (exclusive) or up to me (inclusive), in their order
+  int b = op, end = m;
+  if (b == S_EXCLUSIVE_ADD || b == S_EXCLUSIVE_MUL) end = me;
+  if (b == S_INCLUSIVE_ADD || b == S_INCLUSIVE_MUL) end = me + 1;
+  if (b == S_EXCLUSIVE_ADD || b == S_INCLUSIVE_ADD) b = S_ADD;
+  if (b == S_EXCLUSIVE_MUL || b == S_INCLUSIVE_MUL) b = S_MUL;
+  bool f = t == F32 || t == F16 || isVec(t), s = t == I32;
+  for (int c = 0; c < k; c++) {
+    W acc = b == S_ADD || b == S_OR || b == S_XOR ? (f ? B(0.0f) : 0u) : b == S_MUL ? (f ? B(1.0f) : 1u) : b == S_AND ? ~0u
+          : b == S_MIN ? (f ? B(INFINITY) : s ? (W)INT32_MAX : ~0u) : (f ? B(-INFINITY) : s ? (W)INT32_MIN : 0u);
+    for (int i = 0; i < end; i++) {
+      W v = args[i][c];
+      switch (b) {
+        case S_ADD: acc = f ? B(F(acc) + F(v)) : acc + v; break;
+        case S_MUL: acc = f ? B(F(acc) * F(v)) : acc * v; break;
+        case S_MIN: acc = f ? B(std::fmin(F(acc), F(v))) : s ? (W)std::min((int32_t)acc, (int32_t)v) : std::min(acc, v); break;
+        case S_MAX: acc = f ? B(std::fmax(F(acc), F(v))) : s ? (W)std::max((int32_t)acc, (int32_t)v) : std::max(acc, v); break;
+        case S_AND: acc &= v; break;
+        case S_OR: acc |= v; break;
+        case S_XOR: acc ^= v; break;
+      }
+    }
+    out[c] = acc;
+  }
+}
+
+// a subgroup's operation (n), for invocation me of the subgroup's invocations, each one's arguments in args
+static void subgroupOp(const TypeLayout& layout, const Node& n, const W* const* args, int m, int me, W* out) {
+  int xk = n.nk ? layout.words(layout.u.nodes[layout.u.kid(n, 0)].ty) : 0;  // the first argument's words (then its id, mask or delta)
+  subgroupValue(n.b, n.ty, layout.words(n.ty), xk, args, m, me, out);
+}
+
+struct Run : TypeLayout {
+  explicit Run(const Unit& unit) : TypeLayout{unit} {}
+  const std::vector<V>* gs = nullptr;  // the groups the call was given (each a map), which a group's word indexes
+  V group(W g) const { return (*gs)[g]; }
+  enum Flow { NEXT, RET, BRK, CONT };
+  struct Frame { const Fn* fn; W* w; const std::vector<int>* at; W* ret; };  // w: its slots' words (a gang's: a lane's)
+  Frame* fr = nullptr;
+  int depth = 0;
+  bool discarded = false;  // a fragment's discard ran: nothing after it matters (a gpu fn changes nothing outside it)
+  // A quad's lane (gpuQuad): one of the 4 pixels a fragment runs beside, (x, y) (x+1, y) (x, y+1) (x+1, y+1). Its
+  // derivatives' arguments go in trace (with each one's node), and the first known.size() have their results there; at
+  // one not known yet, the run stops. A discard makes the lane a helper, which runs on (its neighbours' derivatives read it)
+  // and sets nothing; quiet: a run whose stores don't count either. lane < 0: a pixel alone, whose derivatives are 0.
+  int lane = -1;
+  QuadTrace* trace = nullptr;
+  const QuadResults* known = nullptr;
+  bool helper = false, quiet = false;
+  // A workgroup's invocation (gpuDispatch) whose fns meet (isSync: a barrier, a subgroup's operation): like a quad's lane,
+  // it runs from its start again and again, each run up to the first meeting not yet met (where it stops, its arguments
+  // noted), until a run meets none. Up to the last meeting met, a run replays what ran before: its reads of groups are
+  // what they read then (reads), and it sets nothing; past it, it runs for real. met: each meeting's results, each
+  // invocation's (inv: this one's).
+  MeetingLane* meet = nullptr;
+  const MeetingResults* met = nullptr;
+  int inv = 0;
+  int storing = 0;  // in store(), whose reads (of what it sets) aren't the fn's
+  // on one of gpuDispatch's threads: its atomics take a lock (atomicMu), and its resources are those found before it
+  // started (cache: each group's, by node), as a lookup in a map may make a value, which only the fut thread may
+  bool threaded = false;
+  const std::vector<V>* cache = nullptr;
+  bool replaying() const { return meet && meet->passed < (int)met->size(); }
+  bool mute() const { return helper || quiet || discarded || replaying(); }  // its stores don't count (or it stopped)
+  // a read of a group's (k words into out, by get): a replay's, what it read before; else noted, for the replays to come
+  template <class Get> void readGroup(W* out, int k, Get&& get) {
+    if (replaying()) {
+      if (meet->read + k > meet->reads.size()) ERR("@gpu %s: a replay of a workgroup's invocation read what it didn't before", fr->fn->name.c_str());
+      memcpy(out, meet->reads.data() + meet->read, 4 * k), meet->read += k;
+      return;
+    }
+    get();
+    if (meet && !storing && !discarded) meet->reads.insert(meet->reads.end(), out, out + k);
+  }
+
   const Node& at(int x) { return u.nodes[x]; }
   int kid(const Node& n, int i) { return u.kid(n, i); }
   [[noreturn]] static void indexFail(const Fn& fn, const Node& n, const char* fmt, long a, long b) {
@@ -1037,7 +1093,7 @@ struct Run {
     if (discarded) return;
     if (!meet) {
       const W* one = args.data();
-      if (n.a == B_SUBGROUP) subgroupOp(n, &one, 1, 0, out);
+      if (n.a == B_SUBGROUP) subgroupOp(*this, n, &one, 1, 0, out);
       return;
     }
     if (meet->passed < (int)met->size()) {
@@ -1046,54 +1102,6 @@ struct Run {
     }
     meet->node = int(&n - u.nodes.data()), meet->args.assign(args.begin(), args.end()), discarded = true;
   }
-  // a subgroup's operation (n), for invocation me of the subgroup's invocations, each one's arguments in args
-  void subgroupOp(const Node& n, const W* const* args, int m, int me, W* out) {
-    int xk = n.nk ? words(at(kid(n, 0)).ty) : 0;  // the first argument's words (then its id, mask or delta)
-    subgroupValue(n.b, n.ty, words(n.ty), xk, args, m, me, out);
-  }
-  static void subgroupValue(int op, int t, int k, int xk, const W* const* args, int m, int me, W* out) {
-    switch (op) {
-      case S_ELECT: *out = me == 0; return;
-      case S_ALL: case S_ANY: {
-        bool all = true, any = false;
-        for (int i = 0; i < m; i++) all = all && args[i][0], any = any || args[i][0];
-        *out = op == S_ALL ? all : any;
-        return;
-      }
-      case S_BROADCAST_FIRST: memcpy(out, args[0], 4 * k); return;
-      case S_BROADCAST: case S_SHUFFLE: case S_SHUFFLE_XOR: case S_SHUFFLE_UP: case S_SHUFFLE_DOWN: {
-        int64_t d = args[me][xk];
-        int64_t from = op == S_SHUFFLE_XOR ? (me ^ d) : op == S_SHUFFLE_UP ? me - d : op == S_SHUFFLE_DOWN ? me + d : d;
-        if (from >= 0 && from < m) memcpy(out, args[from], 4 * k);  // (else none's: 0)
-        return;
-      }
-    }
-    // a reduction over all of them, or a scan over those before me (exclusive) or up to me (inclusive), in their order
-    int b = op, end = m;
-    if (b == S_EXCLUSIVE_ADD || b == S_EXCLUSIVE_MUL) end = me;
-    if (b == S_INCLUSIVE_ADD || b == S_INCLUSIVE_MUL) end = me + 1;
-    if (b == S_EXCLUSIVE_ADD || b == S_INCLUSIVE_ADD) b = S_ADD;
-    if (b == S_EXCLUSIVE_MUL || b == S_INCLUSIVE_MUL) b = S_MUL;
-    bool f = t == F32 || t == F16 || isVec(t), s = t == I32;
-    for (int c = 0; c < k; c++) {
-      W acc = b == S_ADD || b == S_OR || b == S_XOR ? (f ? B(0.0f) : 0u) : b == S_MUL ? (f ? B(1.0f) : 1u) : b == S_AND ? ~0u
-            : b == S_MIN ? (f ? B(INFINITY) : s ? (W)INT32_MAX : ~0u) : (f ? B(-INFINITY) : s ? (W)INT32_MIN : 0u);
-      for (int i = 0; i < end; i++) {
-        W v = args[i][c];
-        switch (b) {
-          case S_ADD: acc = f ? B(F(acc) + F(v)) : acc + v; break;
-          case S_MUL: acc = f ? B(F(acc) * F(v)) : acc * v; break;
-          case S_MIN: acc = f ? B(std::fmin(F(acc), F(v))) : s ? (W)std::min((int32_t)acc, (int32_t)v) : std::min(acc, v); break;
-          case S_MAX: acc = f ? B(std::fmax(F(acc), F(v))) : s ? (W)std::max((int32_t)acc, (int32_t)v) : std::max(acc, v); break;
-          case S_AND: acc &= v; break;
-          case S_OR: acc |= v; break;
-          case S_XOR: acc ^= v; break;
-        }
-      }
-      out[c] = acc;
-    }
-  }
-
   // ---- textures ----
   static V field(V m, int name) {
     V f;
@@ -1714,7 +1722,7 @@ struct Gang {
         for (int i = 0; i < cnt; i++) args[i] = lanes.data() + (size_t)(first + i) * (xk + 1);
         for (int i = 0; i < cnt; i++) {
           std::fill(o.begin(), o.end(), 0);
-          r.subgroupOp(n, args, cnt, i, o.data());
+          subgroupOp(r, n, args, cnt, i, o.data());
           for (int w = 0; w < k; w++) out[(size_t)w * L + first + i] = o[w];
         }
       }
@@ -2075,7 +2083,7 @@ V valueOf(const Unit& u, int t, const W* w) {
 
 // A group of workgroup memory (g), each of its resources the zeroed bytes it is (into m, a map, where it lacks them; m
 // nil: a new map).
-V workgroupOf(Run& r, const Group& g, V m) {
+V workgroupOf(const TypeLayout& r, const Group& g, V m) {
   if (m == NIL) m = box(make<Map>());
   volatile V keep = m;
   (void)keep;
@@ -2124,7 +2132,7 @@ static uint64_t gpuLeaf(int t, V v) {
 static V* cpuUniform(const Unit& u, V value, int type, V* out) {
   if (is(value, K::Buf)) {
     const Buf* bytes = as<Buf>(value);
-    Run layout{u};
+    TypeLayout layout{u};
     if (bytes->gone || bytes->et == 'd' || (uint64_t)bytes->n * bufElem(bytes->et) < (uint64_t)layout.sizeB(type)) return nullptr;
     W words[2 * MAX_CPU_LEAVES];
     layout.bytes(type, bytes->p, words, true);
@@ -2142,8 +2150,8 @@ static V* cpuUniform(const Unit& u, V value, int type, V* out) {
 static void divergentMeeting(const Unit& u, int at);
 struct CpuDispatchMeetings {
   const Unit& unit;
-  std::vector<Run::Meet> lanes;
-  Run::Met met;
+  std::vector<MeetingLane> lanes;
+  MeetingResults met;
   std::vector<int> nodes;
   const V* fragmentDiscarded = nullptr;
   uint64_t inactive = 0;
@@ -2217,10 +2225,8 @@ static V* cpuArguments(const Unit& u, V* args, V* out, bool effects = false) {
     int type = fn.types[i];
     if (isGroup(type)) {
       const Group& group = u.groups[type - GROUP];
-      if (group.workgroup() && (args[i] == NIL || is(args[i], K::Map))) {
-        Run r{u};
-        args[i] = workgroupOf(r, group, args[i]);
-      }
+      if (group.workgroup() && (args[i] == NIL || is(args[i], K::Map)))
+        args[i] = workgroupOf(TypeLayout{u}, group, args[i]);
       out = cpuReadGroup(u, args[i], type, out, effects);
       if (!out) return nullptr;
     } else readLeaves(u, args[i], type, [&] { return "argument " + fn.params[i] + " of " + fn.name; }, write);
@@ -2292,13 +2298,13 @@ struct Lane {
   W* out = nullptr;                     // its result's words (as many as the result's, and 1 at least)
   bool ran = false;                     // it ran to a result: live, and didn't discard
 };
-static bool traceQuad(const Unit& u, FnRef<bool(const Run::Known&, Run::Trace*, bool)> run) {
+static bool traceQuad(const Unit& u, FnRef<bool(const QuadResults&, QuadTrace*, bool)> run) {
   const Fn& fn = u.fns.back();
-  struct Quad { Run::Known known; Run::Trace traces[4]; };  // (a thread's, kept: cleared, not freed)
+  struct Quad { QuadResults known; QuadTrace traces[4]; };  // (a thread's, kept: cleared, not freed)
   static TLS Quad* q;
   if (!q) q = new Quad;
-  Run::Known& known = q->known;
-  Run::Trace* traces = q->traces;
+  QuadResults& known = q->known;
+  QuadTrace* traces = q->traces;
   known.clear();
   auto where = [&](int x) { return fn.file + ":" + std::to_string(u.nodes[x].line); };
   for (bool last = false;; ) {
@@ -2339,7 +2345,7 @@ static bool traceQuad(const Unit& u, FnRef<bool(const Run::Known&, Run::Trace*, 
 }
 void quad(const Unit& u, std::array<Lane, 4>& lanes) {
   const Fn& fn = u.fns.back();
-  traceQuad(u, [&](const Run::Known& known, Run::Trace* traces, bool last) {
+  traceQuad(u, [&](const QuadResults& known, QuadTrace* traces, bool last) {
     for (int l = 0; l < 4; ++l) {
       Run r{u};
       r.gs = lanes[l].gs;
@@ -2356,7 +2362,7 @@ bool derivatives(const Unit& u) {  // whether any of its fns takes a derivative 
     if (n.op == BUILTIN && (isDerivative(n.a) || implicitLod(n.a))) return true;
   return false;
 }
-struct CpuQuadTrace { const Run::Known& known; Run::Trace* traces; };
+struct CpuQuadTrace { const QuadResults& known; QuadTrace* traces; };
 static bool enterCpuQuad(const Unit& u, void* code, V* frame, bool trace, bool effects = false, uint64_t inactive = 0) {
   std::optional<CpuDispatchMeetings> effectsCtx;
   if (effects) {
@@ -2371,7 +2377,7 @@ static bool enterCpuQuad(const Unit& u, void* code, V* frame, bool trace, bool e
     return result != ABSENT;
   };
   if (!trace) return enter();
-  return traceQuad(u, [&](const Run::Known& known, Run::Trace* traces, bool last) {
+  return traceQuad(u, [&](const QuadResults& known, QuadTrace* traces, bool last) {
     CpuQuadTrace context{known, traces};
     frame[4] = (V)(uintptr_t)&context;
     std::fill_n((V*)(uintptr_t)frame[3], 4, 0);
@@ -2418,7 +2424,7 @@ V n_gpuQuad(V f, V lanes) {
   }
   scratchReset();
   std::array<Lane, 4> ls;
-  int iw = std::max(1, fn.argWords), ow = std::max(1, Run{u}.words(fn.result));
+  int iw = std::max(1, fn.argWords), ow = std::max(1, TypeLayout{u}.words(fn.result));
   Tmp in((size_t)4 * iw), out((size_t)4 * ow);
   for (int l = 0; l < 4; l++) {
     Run r{u};
@@ -3038,7 +3044,7 @@ V n_gpuDraw(V o) {
 // workgroup) and SubgroupIn (its subgroup's invocations: subgroupSize of them, 32 unless given, in the order of their
 // local index). groups: its groups, in the pipeline's order (a list, as g.compute's groups) or by their type's name (a
 // map); each workgroup's memory is its own, zeroed. A workgroup whose fns meet (a barrier, a subgroup's operation) runs as
-// Run::Meet runs it; each meeting is in uniform control flow (WGSL's rule), so every invocation of a workgroup meets at
+// MeetingLane runs it; each meeting is in uniform control flow (WGSL's rule), so every invocation of a workgroup meets at
 // the same ones, in the same order.
 #if GPU_THREADS
 // gpuDispatch's crew: threads started as a dispatch first wants them and kept, each waiting for the next (in
@@ -3107,8 +3113,8 @@ struct DispatchOwn {  // what one of its threads runs with: its groups, and work
   std::vector<V> groups, cache;
   std::vector<std::pair<uint8_t*, size_t>> zero;
   std::vector<W> ins;
-  std::vector<Run::Meet> lanes;
-  Run::Met met;
+  std::vector<MeetingLane> lanes;
+  MeetingResults met;
 };
 struct DispatchKeep {
   std::vector<V> groups;
@@ -3117,7 +3123,7 @@ struct DispatchKeep {
   std::vector<int> typeAt;
   std::vector<DispatchOwn> owns;
 };
-static int finishMeeting(Run& r, Run::Meet* lanes, Run::Met& met, uint32_t size, uint32_t subgroup, int& mismatch) {
+static int finishMeeting(const TypeLayout& layout, MeetingLane* lanes, MeetingResults& met, uint32_t size, uint32_t subgroup, int& mismatch) {
   int x = lanes[0].node;
   for (uint32_t l = 1; l < size; ++l) {
     if (lanes[l].node == x) continue;
@@ -3125,8 +3131,8 @@ static int finishMeeting(Run& r, Run::Meet* lanes, Run::Met& met, uint32_t size,
     return -1;
   }
   if (x < 0) return -1;
-  const Node& n = r.u.nodes[x];
-  int k = n.a == B_SUBGROUP ? r.words(n.ty) : 0;
+  const Node& n = layout.u.nodes[x];
+  int k = n.a == B_SUBGROUP ? layout.words(n.ty) : 0;
   size_t at = met.w.size();
   met.at.push_back({at, k});
   met.w.resize(at + (size_t)k * size);
@@ -3135,7 +3141,7 @@ static int finishMeeting(Run& r, Run::Meet* lanes, Run::Met& met, uint32_t size,
     for (uint32_t first = 0; first < size; first += subgroup) {
       uint32_t m = std::min(subgroup, size - first);
       for (uint32_t i = 0; i < m; ++i) args[i] = lanes[first + i].args.data();
-      for (uint32_t i = 0; i < m; ++i) r.subgroupOp(n, args, (int)m, (int)i, met.w.data() + at + (size_t)(first + i) * k);
+      for (uint32_t i = 0; i < m; ++i) subgroupOp(layout, n, args, (int)m, (int)i, met.w.data() + at + (size_t)(first + i) * k);
     }
   }
   return x;
@@ -3145,7 +3151,7 @@ static void divergentMeeting(const Unit& u, int at) {
   ERR("@gpu %s: the %s() at %s:%d runs in some of a workgroup's invocations and not others (WGSL meets there only in uniform control flow)",
       fn.name.c_str(), u.nodes[at].s.c_str(), fn.file.c_str(), u.nodes[at].line);
 }
-static V replayValue(CpuDispatchMeetings& ctx, Run::Meet& m) {
+static V replayValue(CpuDispatchMeetings& ctx, MeetingLane& m) {
   if (m.read + 2 > m.reads.size()) {
     ctx.failure.node = ctx.nodes[m.passed];
     return 0;
@@ -3154,7 +3160,7 @@ static V replayValue(CpuDispatchMeetings& ctx, Run::Meet& m) {
   m.read += 2;
   return value;
 }
-static void rememberValue(Run::Meet& m, V value) {
+static void rememberValue(MeetingLane& m, V value) {
   m.reads.push_back((W)value);
   m.reads.push_back((W)(value >> 32));
 }
@@ -3167,8 +3173,8 @@ struct CpuDispatchResources {
 static CpuDispatchMeetings::Failure compiledWorkgroups(const Unit& u, void* code, const CpuDispatchResources& resources,
                                                       uint64_t first, uint64_t end, uint32_t size, uint32_t subgroup) {
   if (first >= end) return {};
-  CpuDispatchMeetings ctx{u, std::vector<Run::Meet>(size)};
-  Run r{u};
+  CpuDispatchMeetings ctx{u, std::vector<MeetingLane>(size)};
+  TypeLayout layout{u};
   std::vector<W> scratch(resources.words);
   auto bindings = resources.bindings;
   for (size_t i : resources.shared) bindings[2 * i] = (V)(uintptr_t)(scratch.data() + bindings[2 * i]);
@@ -3176,16 +3182,16 @@ static CpuDispatchMeetings::Failure compiledWorkgroups(const Unit& u, void* code
     std::fill(scratch.begin(), scratch.end(), 0);
     ctx.met.clear();
     ctx.nodes.clear();
-    for (Run::Meet& m : ctx.lanes) m.reads.clear();
+    for (MeetingLane& m : ctx.lanes) m.reads.clear();
     V frame[8] = {(V)(uintptr_t)bindings.data(), first + size, first, subgroup, (V)(uintptr_t)&ctx,
                   (V)(uintptr_t)resources.config.data()};
     for (;;) {
-      for (Run::Meet& m : ctx.lanes) m.read = 0, m.passed = 0, m.node = -1, m.args.clear();
+      for (MeetingLane& m : ctx.lanes) m.read = 0, m.passed = 0, m.node = -1, m.args.clear();
       vmEnter(code, frame);
       if (ctx.failure.node >= 0) return ctx.failure;
-      for (const Run::Meet& m : ctx.lanes)
+      for (const MeetingLane& m : ctx.lanes)
         if ((size_t)m.passed < ctx.nodes.size()) return {ctx.nodes[m.passed]};
-      int node = finishMeeting(r, ctx.lanes.data(), ctx.met, size, subgroup, ctx.failure.node);
+      int node = finishMeeting(layout, ctx.lanes.data(), ctx.met, size, subgroup, ctx.failure.node);
       if (node < 0) break;
       ctx.nodes.push_back(node);
     }
@@ -3239,7 +3245,7 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
   }
   auto& values = resources.bindings;  // a uniform's leaves or a storage buffer's base and element count
   V uniformLeaves[MAX_CPU_LEAVES], *nextUniform = uniformLeaves;
-  Run layout{u};
+  TypeLayout layout{u};
   bool boxedWrites = false, aggregateUniform = false, textures = false;
   struct Extent { uint64_t start, end; size_t binding; bool writes, array; };
   std::vector<Extent> extents;
@@ -3637,14 +3643,14 @@ V n_gpuDispatch(V f, V o) {
     }
   };
   // or an invocation at a time: those of a workgroup whose invocations meet run again and again, each up to the next
-  // meeting (Run::Meet)
+  // meeting (MeetingLane)
   auto alone = [&](Own& w, uint64_t w0, uint64_t w1, bool threaded) {
-    Run rs{u};
+    TypeLayout layout{u};
     size_t iw = std::max<size_t>(1, in.size());  // each invocation's arguments' words
     w.ins.resize((size_t)size * iw);
     for (uint32_t l = 0; l < size; l++) std::copy(in.begin(), in.end(), w.ins.begin() + l * iw);
     if (meets && w.lanes.size() < size) w.lanes.resize(size);
-    Run::Met& met = w.met;
+    MeetingResults& met = w.met;
     for (uint64_t wi = w0; wi < w1; wi++) {
       uint32_t wx = (uint32_t)(wi % count[0]), wy = (uint32_t)(wi / count[0] % count[1]), wz = (uint32_t)(wi / ((uint64_t)count[0] * count[1]));
       fresh(w);  // this workgroup's memory
@@ -3656,7 +3662,7 @@ V n_gpuDispatch(V f, V o) {
         }
         if (subgroupIn >= 0) a[subgroupIn] = l % subgroup, a[subgroupIn + 1] = subgroup;
       }
-      auto run = [&](uint32_t l, Run::Meet* m, const Run::Met* met) {
+      auto run = [&](uint32_t l, MeetingLane* m, const MeetingResults* met) {
         Run r{u};
         r.gs = &w.groups, r.meet = m, r.met = met, r.inv = (int)l, r.threaded = threaded, r.cache = threaded ? &w.cache : nullptr;
         W out[1];
@@ -3667,16 +3673,16 @@ V n_gpuDispatch(V f, V o) {
         continue;
       }
       met.clear();
-      Run::Meet* lanes = w.lanes.data();
+      MeetingLane* lanes = w.lanes.data();
       for (uint32_t l = 0; l < size; l++) lanes[l].reads.clear();
       for (;;) {
         for (uint32_t l = 0; l < size; l++) {
-          Run::Meet& m = lanes[l];
+          MeetingLane& m = lanes[l];
           m.read = 0, m.passed = 0, m.node = -1, m.args.clear();
           run(l, &m, &met);
         }
         int mismatch = -1;
-        if (finishMeeting(rs, lanes, met, size, subgroup, mismatch) < 0) {
+        if (finishMeeting(layout, lanes, met, size, subgroup, mismatch) < 0) {
           if (mismatch >= 0) divergentMeeting(u, mismatch);
           break;
         }
@@ -3756,7 +3762,7 @@ Res resOf(V f, V name, const char* who) {
 V n_gpuPack(V f, V name, V value) {
   Res res = resOf(f, name, "gpuPack");
   const Unit& u = *res.unit;
-  Run r{u};
+  TypeLayout r{u};
   int t = res.list ? u.arrays[res.ty - ARRAY].elem : res.ty;
   std::string_view what = as<Str>(name)->sv();
   size_t n = 1;
@@ -3779,7 +3785,7 @@ V n_gpuPack(V f, V name, V value) {
 V n_gpuUnpack(V f, V name, V buf) {
   Res res = resOf(f, name, "gpuUnpack");
   const Unit& u = *res.unit;
-  Run r{u};
+  TypeLayout r{u};
   int t = res.list ? u.arrays[res.ty - ARRAY].elem : res.ty;
   if (!is(buf, K::Buf) || as<Buf>(buf)->et == 'd') ERR("@argument gpuUnpack(): its bytes are an f32s, u32s, i32s or u8s, got %s", typeName(buf));
   Buf* b = bufLive(buf);
@@ -3830,10 +3836,10 @@ uint64_t cpuTableConstant(const Table& t, size_t index) {
   if (t.elem == I32) return (uint64_t)(int64_t)(int32_t)(int64_t)d;
   return box((double)lit(d));
 }
-int byteSize(const Unit& u, int t) { return Run{u}.sizeB(t); }
-int cpuPackedFieldOffset(const Unit& u, int t, int field) { return Run{u}.fieldB(t, field); }
+int byteSize(const Unit& u, int t) { return TypeLayout{u}.sizeB(t); }
+int cpuPackedFieldOffset(const Unit& u, int t, int field) { return TypeLayout{u}.fieldB(t, field); }
 bool cpuPackedLayout(const Unit& u, int type, CpuPackedLayout& out) {
-  Run layout{u};
+  TypeLayout layout{u};
   auto leaf = [&](int t, int offset) {
     if (out.leaves.size() == MAX_CPU_LEAVES) return false;
     out.leaves.push_back({t, offset});
@@ -3855,7 +3861,7 @@ bool cpuPackedLayout(const Unit& u, int type, CpuPackedLayout& out) {
     } else if (isStruct(t)) {
       int fieldOffset = 0;
       for (const auto& f : u.structs[t - STRUCT].fields) {
-        fieldOffset = Run::roundUp(layout.alignB(f.second), fieldOffset);
+        fieldOffset = TypeLayout::roundUp(layout.alignB(f.second), fieldOffset);
         if (!self(self, f.second, offset + fieldOffset)) return false;
         fieldOffset += layout.sizeB(f.second);
       }
@@ -3867,7 +3873,7 @@ bool cpuPackedLayout(const Unit& u, int type, CpuPackedLayout& out) {
   return out.stride > 0 && !out.leaves.empty();
 }
 void frames(Unit& u) {
-  Run r{u};
+  TypeLayout r{u};
   for (Fn& f : u.fns) {
     f.frame.clear(), f.argWords = 0;
     int o = 0;
@@ -3957,7 +3963,7 @@ V rt_gpuSync(V* args, uint64_t mode) {
     for (int i = 0; i < width; ++i) in[i] = (gpu::W)gpu::gpuLeaf(leaf, args[i]);
     if (operands == 2) in[width] = (gpu::W)args[width];
     const gpu::W* input = in;
-    gpu::Run::subgroupValue(op, type, width, width, &input, 1, 0, out);
+    gpu::subgroupValue(op, type, width, width, &input, 1, 0, out);
     for (int i = 0; i < width; ++i) args[i] = gpu::cpuLeaf(leaf, leaf == gpu::F16 ? gpu::roundHalf(out[i]) : out[i]);
     return (V)(uintptr_t)args;
   }
@@ -3968,7 +3974,7 @@ V rt_gpuSync(V* args, uint64_t mode) {
   }
   int lane = (int)args[1];
   if (mode == gpu::CPU_SYNC_WRITE && ctx.fragmentDiscarded) return !ctx.fragmentMuted(lane);
-  gpu::Run::Meet& m = ctx.lanes[lane];
+  gpu::MeetingLane& m = ctx.lanes[lane];
   bool replaying = m.passed < (int)ctx.met.size();
   if (mode == gpu::CPU_SYNC_WRITE) return !replaying && ctx.failure.node < 0;
   if (mode == gpu::CPU_SYNC_READ) {
@@ -4013,7 +4019,7 @@ V rt_gpuDerivative(V* args, uint64_t mode) {
     return (V)(uintptr_t)args;
   }
   int lane = (int)args[1];
-  gpu::Run::Trace& trace = context->traces[lane];
+  gpu::QuadTrace& trace = context->traces[lane];
   size_t i = trace.nodes.size();
   trace.nodes.push_back((int)(uint32_t)mode);
   for (int k = 0; k < inputs; ++k) trace.w.push_back(gpu::B((float)num(args[2 + k])));
