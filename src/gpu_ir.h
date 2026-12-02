@@ -298,6 +298,7 @@ inline constexpr uint64_t CPU_VALUE_F32_BITS = 1ull << 34;
 inline constexpr uint64_t CPU_VALUE_FIELD = 1ull << 35;
 inline constexpr int CPU_VALUE_SITE_SHIFT = 36;
 inline constexpr int CPU_CONFIG_LEAVES = 3;
+inline constexpr int CPU_DISPATCH_LANES = 64;
 const char* tyName(const Unit& u, int t);
 int byteSize(const Unit& u, int t);  // its size in a buffer, as WGSL lays it out (gpu_eval.cpp)
 uint64_t cpuScalarConstant(const Unit& u, int node);  // the evaluator's literal and abstract-float rules
@@ -306,4 +307,5 @@ uint64_t cpuTableConstant(const Table& table, size_t index);
 
 // The unit of a gpu fn (by its qualified symbol) the program has, or null (wgsl.cpp).
 std::shared_ptr<const gpu::Unit> gpuUnitOf(int sym, void** cpuCode = nullptr, void** dispatchCode = nullptr,
-                                          void** serialDispatchCode = nullptr, bool* cpuEffects = nullptr);
+                                          void** serialDispatchCode = nullptr, bool* cpuEffects = nullptr,
+                                          void** orderedDispatchCode = nullptr);

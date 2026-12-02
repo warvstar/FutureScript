@@ -23,7 +23,7 @@ bool gpuHasCpuLowering(const GpuInfo& info, const char** reason) {
     gpu::CpuLowering range{*info.unit};
     if (range.buildDispatch()) return true;
     gpu::CpuLowering serial{*info.unit};
-    if (serial.buildDispatch(true)) return true;
+    if (serial.buildDispatch(gpu::CpuDispatchMode::Serial)) return true;
     *reason = serial.fallback ? serial.fallback : range.fallback;
     return false;
   }
@@ -66,7 +66,12 @@ void compileGpuCpu(GpuInfo& info) {
     gpu::CpuLowering dispatch{*info.unit};
     if (dispatch.buildDispatch()) info.dispatchCode = install(dispatch.ir, info.name + " (dispatch)");
     gpu::CpuLowering serial{*info.unit};
-    if (serial.buildDispatch(true)) info.serialDispatchCode = install(serial.ir, info.name + " (serial dispatch)");
+    if (serial.buildDispatch(gpu::CpuDispatchMode::Serial)) info.serialDispatchCode = install(serial.ir, info.name + " (serial dispatch)");
+    if (info.dispatchCode && jitRoom()) {
+      gpu::CpuLowering ordered{*info.unit};
+      if (ordered.buildDispatch(gpu::CpuDispatchMode::Ordered))
+        info.orderedDispatchCode = install(ordered.ir, info.name + " (ordered dispatch)");
+    }
   }
 }
 

@@ -4,6 +4,8 @@
 #include "gpu_ir.h"
 
 namespace gpu {
+enum class CpuDispatchMode { Range, Serial, Ordered };
+
 struct CpuLowering {
   const Unit& unit;
   ir::Func ir;
@@ -1158,7 +1160,8 @@ struct CpuLowering {
     return true;
   }
 
-  bool buildDispatch(bool serial = false) {
+  bool buildDispatch(CpuDispatchMode mode = CpuDispatchMode::Range) {
+    bool serial = mode == CpuDispatchMode::Serial, ordered = mode == CpuDispatchMode::Ordered;
     const Fn& root = unit.fns.back();
     std::vector<CpuDispatchBinding> bindings;
     if (root.stage != GPU_COMPUTE || (!serial && (root.size[1] != 1 || root.size[2] != 1)) ||
@@ -1166,9 +1169,18 @@ struct CpuLowering {
     serialDispatch = serial;
     dispatching = true;
     coordinated = cpuCoordinated(unit, serial);
+    const Node& body = unit.nodes[root.body];
+    if (ordered) {
+      if (coordinated || body.nk < 2 || unit.fns.size() != 1) return false;
+      for (int i = 0; i < body.nk; ++i)
+        if (unit.nodes[unit.kid(body, i)].op != ASSIGN) return false;
+      for (const Node& n : unit.nodes)
+        if (isSync(n) || (n.op == BUILTIN && n.a == B_ATOMIC)) return false;
+    }
     ir.line = root.line;
     int resources = ir.param(0), count = ir.param(1), first = ir.param(2), subgroup = ir.param(3);
     if (serial || coordinated) meetingContext = ir.param(4);
+    int staged = ordered ? ir.param(4) : -1;
     int config = ir.param(5), nextArg = CPU_CONFIG_LEAVES;
     auto configAt = [&](int offset) { return ir.add({.op = ir::ELEM, .flags = 1, .a = config, .b = integer(offset)}); };
     int gridX = serial ? configAt(0) : -1, gridY = serial ? configAt(1) : -1;
@@ -1204,7 +1216,6 @@ struct CpuLowering {
       buffers.push_back({binding, value, length, std::move(uniform), false, 0, boxed});
     }
     // A leading bounds guard can exclude a padded workgroup tail.
-    const Node& body = unit.nodes[root.body];
     if (!serial && body.nk == 1) {
       const Node& stmt = unit.nodes[unit.kid(body, 0)];
       if (stmt.op == IF && stmt.nk == 2) {
@@ -1226,12 +1237,8 @@ struct CpuLowering {
       }
     }
     int counter = allocate(1), zero = integer(0);
-    ir.write(counter, first);
     // The loop records the ranges it actually accesses before the entry checks are emitted.
-    int preflight = ir.cur, head = ir.newBlock(false, true);
-    ir.cur = head;
-    invocation = ir.read(counter);
-    int done = compare(O_LT, invocation, count, U32);
+    int preflight = ir.cur, firstHead = -1;
     auto subgroupType = [&](int t) { return isStruct(t) && unit.structs[t - STRUCT].name == "SubgroupIn"; };
     bool needsSubgroup = std::any_of(root.types.begin(), root.types.end(), subgroupType) ||
       std::any_of(unit.nodes.begin(), unit.nodes.end(), [](const Node& n) { return n.op == BUILTIN && n.a == B_SUBGROUP && n.b == S_ELECT; });
@@ -1241,30 +1248,75 @@ struct CpuLowering {
     auto remainder = [&](int a, int b) { return helper(H_WDIV, {a, b, integer(2)}); };
     int sx = root.size[0], sy = root.size[1], sz = root.size[2];
     int groupSize = integer(sx * sy * sz);
-    int local = needsLocal ? remainder(invocation, groupSize) : zero;
-    workgroupLane = local;
-    if (needsSubgroup) subgroupLane = bits(O_BAND, local, bits(O_SUB, subgroup, integer(1)));
-    int x = invocation, y = zero, z = zero;
-    if (serial) {
-      int group = divide(invocation, groupSize), row = divide(group, gridX);
-      int localRow = divide(local, integer(sx));
-      x = bits(O_ADD, bits(O_MUL, remainder(group, gridX), integer(sx)), remainder(local, integer(sx)));
-      y = bits(O_ADD, bits(O_MUL, remainder(row, gridY), integer(sy)), remainder(localRow, integer(sy)));
-      z = bits(O_ADD, bits(O_MUL, divide(row, gridY), integer(sz)), divide(localRow, integer(sy)));
+    auto range = [&](auto run) {
+      ir.write(counter, first);
+      int head = ir.newBlock(false, true);
+      if (firstHead < 0) firstHead = head;
+      else ir.jumpTo(head);
+      ir.cur = head;
+      invocation = ir.read(counter);
+      int done = compare(O_LT, invocation, count, U32);
+      int local = needsLocal ? remainder(invocation, groupSize) : zero;
+      workgroupLane = local;
+      if (needsSubgroup) subgroupLane = bits(O_BAND, local, bits(O_SUB, subgroup, integer(1)));
+      int x = invocation, y = zero, z = zero;
+      if (serial) {
+        int group = divide(invocation, groupSize), row = divide(group, gridX);
+        int localRow = divide(local, integer(sx));
+        x = bits(O_ADD, bits(O_MUL, remainder(group, gridX), integer(sx)), remainder(local, integer(sx)));
+        y = bits(O_ADD, bits(O_MUL, remainder(row, gridY), integer(sy)), remainder(localRow, integer(sy)));
+        z = bits(O_ADD, bits(O_MUL, divide(row, gridY), integer(sz)), divide(localRow, integer(sy)));
+      }
+      std::vector<Value> args;
+      for (int i = 0; i < (int)root.types.size(); ++i) {
+        int type = root.types[i];
+        if (i == root.immediate || root.consts[i]) args.push_back(parameters[i]);
+        else if (isGroup(type)) args.push_back({zero});
+        else if (subgroupType(type)) args.push_back({subgroupLane, subgroup});
+        else args.push_back({x, y, z, local});
+      }
+      run(args);
+      if (!nextLane.empty()) ir.label(nextLane), nextLane.clear();
+      ir.write(counter, ir.add({.op = ir::IADD, .a = invocation, .b = integer(1)}));
+      ir.jumpTo(head);
+      if (head != firstHead) ir.seal(head);
+      ir.label(std::array<int, 1>{done});
+    };
+    if (!ordered) range([&](const auto& args) { call((int)unit.fns.size() - 1, args); });
+    else {
+      auto lanes = [&](auto run) {
+        range([&](const std::vector<Value>& args) {
+          frames.push_back({&root, allocate(root.frame.back()), 0, {}});
+          for (size_t i = 0; i < args.size(); ++i) write(slot((int)i), args[i]);
+          run(bits(O_SUB, invocation, first));
+          frames.pop_back();
+        });
+      };
+      for (int i = 0; i < body.nk && supported; ++i) {
+        const Node& stmt = unit.nodes[unit.kid(body, i)];
+        int target = unit.kid(stmt, 0), rhs = unit.kid(stmt, 1);
+        const Node& dst = unit.nodes[target];
+        if (dst.op != INDEX) return false;
+        Buffer* buffer = storage(unit.nodes[unit.kid(dst, 0)]);
+        if (!buffer || buffer->binding.uniform || buffer->binding.layout.leaves.size() != 1) return false;
+        bool raw = dst.ty == F32 && canReadFloatBits(rhs);
+        if (!raw && !isInt(dst.ty) && !isWide(dst.ty)) return false;
+        // Reads in a batch see the buffer before any lane commits this assignment.
+        lanes([&](int lane) {
+          int value = raw ? readFloatBits(rhs) : scalarExpression(rhs);
+          if (supported) ir.add({.op = ir::SETELEM, .flags = 1, .a = staged, .b = lane, .args = {value}});
+        });
+        if (!supported) return false;
+        lanes([&](int lane) {
+          int index = storageIndex(*buffer, target, true);
+          if (!supported) return;
+          int value = ir.add({.op = ir::ELEM, .flags = 1, .a = staged, .b = lane});
+          writeStorage(*buffer, index, target, {value}, raw);
+        });
+      }
     }
-    std::vector<Value> args;
-    for (int i = 0; i < (int)root.types.size(); ++i) {
-      int type = root.types[i];
-      if (i == root.immediate || root.consts[i]) args.push_back(std::move(parameters[i]));
-      else if (isGroup(type)) args.push_back({zero});
-      else if (subgroupType(type)) args.push_back({subgroupLane, subgroup});
-      else args.push_back({x, y, z, local});
-    }
-    call((int)unit.fns.size() - 1, args);
     if (!supported) return false;
-    if (!nextLane.empty()) ir.label(nextLane);
-    ir.write(counter, ir.add({.op = ir::IADD, .a = invocation, .b = integer(1)}));
-    ir.jumpTo(head);
+    ir.add({.op = ir::RET, .a = ir.konst(NIL)});
     ir.cur = preflight;
     ir.line = root.line;
     std::vector<int> reject;
@@ -1273,13 +1325,11 @@ struct CpuLowering {
       if (b.prefix) reject.push_back(compare(O_LE, integer((int64_t)b.prefix), b.length, U32));
     }
     reject.push_back(ir.branch({.sub = ir::C_ENTRY}));
-    ir.jumpTo(head);
-    ir.seal(head);
-    ir.label(std::array<int, 1>{done});
-    ir.add({.op = ir::RET, .a = ir.konst(NIL)});
+    ir.jumpTo(firstHead);
+    ir.seal(firstHead);
     ir.label(reject);
     ir.add({.op = ir::RET, .a = ir.konst(ABSENT)});
-    ir.npar = serial || nextArg > CPU_CONFIG_LEAVES ? 6 : meetingContext >= 0 ? 5 : 4;
+    ir.npar = serial || nextArg > CPU_CONFIG_LEAVES ? 6 : ordered || coordinated ? 5 : 4;
     return true;
   }
 };

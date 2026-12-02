@@ -3492,7 +3492,7 @@ static bool readsBeforeOneStore(const Unit& u) {
   }
   return stores == 1 && usesOwnStorageElements(u);
 }
-static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t workgroups, uint32_t size,
+static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool serial, uint64_t workgroups, uint32_t size,
                              uint32_t threads, uint32_t subgroup, uint32_t lanes,
                              const uint32_t* grid, const W* input, const std::vector<V>& groups,
                              const std::vector<std::pair<int, int>>& given) {
@@ -3522,6 +3522,7 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
   std::vector<size_t> snapshots;
   std::vector<std::pair<uint64_t, uint64_t>> imageReads;
   std::optional<bool> ownElements;
+  bool ordered = false;
   auto addImage = [&](V value, int type) {
     Image image;
     if (!Run::readImage(value, type, image, [] { return std::string{}; }, false)) return false;
@@ -3584,7 +3585,12 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
           if (!ownElements.has_value()) ownElements = usesOwnStorageElements(u);
           if (*ownElements) continue;
         }
-        if (serial || threads != 1 || b.uniform || bindings[e.binding].uniform || (binding.written && e.writes)) return false;
+        if (serial || threads != 1 || b.uniform || bindings[e.binding].uniform) return false;
+        if (orderedCode && array && e.array) {
+          ordered = true;
+          continue;
+        }
+        if (binding.written && e.writes) return false;
         if (snapshots.empty() && !readsBeforeOneStore(u)) return false;
         size_t read = binding.written ? e.binding : i;
         if (std::find(snapshots.begin(), snapshots.end(), read) == snapshots.end()) snapshots.push_back(read);
@@ -3620,6 +3626,20 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
   V table = (V)(uintptr_t)values.data();
   V config = (V)(uintptr_t)resources.config.data();
   V frame[8] = {table, count, count, subgroup, 0, config};
+  if (ordered) {
+    // Check the full dispatch before committing any subset of it. On a short
+    // buffer the evaluator reports the precise error and keeps its partial writes.
+    if (vmEnter(orderedCode, frame) == ABSENT) return false;
+    std::array<V, CPU_DISPATCH_LANES> staged;
+    frame[4] = (V)(uintptr_t)staged.data();
+    for (uint64_t first = 0; first < count; first += lanes) {
+      frame[1] = std::min<uint64_t>(count, first + lanes);
+      frame[2] = first;
+      vmEnter(orderedCode, frame);
+    }
+    if (verbose) fprintf(stderr, "[fut] gpu CPU: ran ordered batches over overlapping storage\n");
+    return true;
+  }
   // Check all ranges before any worker or workgroup can write.
   if ((coordinates || threads > 1 || !snapshots.empty()) && vmEnter(code, frame) == ABSENT) return false;
   if (!snapshots.empty()) {
@@ -3715,8 +3735,8 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
 }
 V n_gpuDispatch(V f, V o) {
   if (!is(f, K::Fn)) ERR("@argument gpuDispatch(f, o): f is a gpu compute fn, got %s", typeName(f));
-  void *dispatchCode, *serialDispatchCode;
-  std::shared_ptr<const Unit> p = gpuUnitOf(as<::Fn>(f)->name, nullptr, &dispatchCode, &serialDispatchCode);
+  void *dispatchCode, *serialDispatchCode, *orderedDispatchCode;
+  std::shared_ptr<const Unit> p = gpuUnitOf(as<::Fn>(f)->name, nullptr, &dispatchCode, &serialDispatchCode, nullptr, &orderedDispatchCode);
   if (!p || p->fns.back().stage != GPU_COMPUTE) ERR("@argument gpuDispatch(): f is a gpu compute fn, got %s", symName(as<::Fn>(f)->name).c_str());
   scratchReset();
   if (!is(o, K::Map)) ERR("@argument gpuDispatch(f, o): o is a map ({workgroups, groups, ...}), got %s", typeName(o));
@@ -3803,7 +3823,7 @@ V n_gpuDispatch(V f, V o) {
   bool meets = std::any_of(u.nodes.begin(), u.nodes.end(), [](const Node& n) { return isSync(n); });
   uint32_t sx = fn.size[0], sy = fn.size[1], size = sx * sy * fn.size[2];
   V lv = opt(o, "lanes");
-  uint32_t gang = lv == NIL ? 64 : whole(lv, 1, 64, "lanes");
+  uint32_t gang = lv == NIL ? CPU_DISPATCH_LANES : whole(lv, 1, CPU_DISPATCH_LANES, "lanes");
   uint64_t workgroups = (uint64_t)count[0] * count[1] * count[2];
 
   // Who runs the workgroups: one thread, or (threads, the cores by default) several, each a range of them. Several only
@@ -3827,9 +3847,9 @@ V n_gpuDispatch(V f, V o) {
   auto compiled = [&] {
     if (gang <= 1) return false;
     if (dispatchCode && count[1] == 1 && count[2] == 1 &&
-        compiledDispatch(u, dispatchCode, false, workgroups, size, threads, subgroup, gang, count, in.data(), gs0, given)) return true;
+        compiledDispatch(u, dispatchCode, orderedDispatchCode, false, workgroups, size, threads, subgroup, gang, count, in.data(), gs0, given)) return true;
     return serialDispatchCode &&
-        compiledDispatch(u, serialDispatchCode, true, workgroups, size, threads, subgroup, gang, count, in.data(), gs0, given);
+        compiledDispatch(u, serialDispatchCode, nullptr, true, workgroups, size, threads, subgroup, gang, count, in.data(), gs0, given);
   };
   if (opt(o, "profile") != TRUE_ && profilePass < 0 && compiled()) return NIL;
 #if GPU_THREADS
