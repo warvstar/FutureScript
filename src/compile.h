@@ -272,7 +272,7 @@ inline int opOf(int t) { return BIN[t].second; }
 
 // ---------------- compiler state ----------------
 enum { LV_NONE = -1, LV_VAL, LV_LOCAL, LV_GLOBAL, LV_FIELD, LV_INDEX, LV_CAP, LV_SHARED, LV_BAD };  // LV_SHARED: a shared var (a: its cell)
-enum { VH_MAKE = 1, VH_FILL, VH_SWIZZLE, VH_SET, VH_AT, VH_METHOD, VH_LOAD };  // (a size of VH_ANY: not known here; the optimizing tier asks what it knows of the value)
+enum { VH_MAKE = 1, VH_FILL, VH_SWIZZLE, VH_SET, VH_AT, VH_METHOD, VH_LOAD, VH_INDEX };  // (a size of VH_ANY: not known here; the optimizing tier asks what it knows of the value)
 constexpr int VH_ANY = 15;  // vecHint's: vecNf(x, y, z), vec@fill(x, n), v.xy, vec@set/put, vec@at/putAt, v.dot(w) ...
 struct LV { int k = LV_VAL, a = 0, b = 0; bool ro = false, num = false, own = false; int path = 0; char et = 0, kind = 0, vecOf = 0; bool atCounter = false; };  // vecOf: LV_FIELD of a value the compiler takes to be a vector of that size (a swizzle's hint)  // kind: a value's numeric kind (Compiler::kindOf)  // et: LV_INDEX of a var declared a buffer: its Buf::et  // own: self.name  // a not-yet-loaded place, so `x = ...` can store
 constexpr LV NUM{LV_VAL, 0, 0, false, true};  // a value known to be a number

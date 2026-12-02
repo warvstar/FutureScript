@@ -168,6 +168,17 @@ fn widenHalf(v: vec2f): vec2f { return v * 2 }
 for r in 0..3000 { takeHalf(vec2f(1.0009765625, 3)) widenHalf(vec2h(r, 4)) }
 print([takeHalf(vec2f(1.0009765625, 3)), widenHalf(vec2h(1, 4))])  // expect: [vec2h(3, 1.0009766), vec2f(2, 8)]
 
+fn indexedUpdate(n: num, shift: num): vec4f {
+  var v: vec4f = vec4f(1, 2, 3, 4)
+  for i in 0..n { v[(i + shift) % 4] += 1 }
+  return v
+}
+for i in 0..20 { indexedUpdate(5, 0) }
+print([indexedUpdate(7, 1), caught(fn() { indexedUpdate(2, 0.5) })])  // expect: [vec4f(2, 4, 5, 6), "a vec4f has no component 0.5"]
+fn indexedRead(v: vec4f, at: num): num { return v[at] }
+for i in 0..20 { indexedRead(vec4f(3, 5, 7, 9), i % 4) }
+print([indexedRead(vec4f(3, 5, 7, 9), 2), indexedRead(vec4f(3, 5, 7, 9), 1.9)])  // expect: [7, 5]
+
 fn acrossCall(a: vec4f, b: vec4f, f: fn): vec4f {
   var sum = a + b
   f()

@@ -604,9 +604,10 @@ struct Gen : CState {
       for (int k = 0; k < n; k++) cs.push_back(f32Round(numArg(a[what == VH_MAKE ? 1 + k : 1])));
     } else {
       double sym, op, idx;
-      if (!kOf(a[2], sym) || !kOf(a[3], op) || !vecCan(a[1], n)) return false;
-      int dest[4], count = 1;
+      if (!kOf(a[3], op) || !vecCan(a[1], n)) return false;
+      int dest[4], count = 1, dynamic = -1;
       if (what == VH_SET) {
+        if (!kOf(a[2], sym)) return false;
         count = swizzleAt((int)sym, dest);
         unsigned seen = 0;
         for (int j = 0; j < count; ++j) {
@@ -614,17 +615,37 @@ struct Gen : CState {
           if (seen & bit) return false;
           seen |= bit;
         }
-      } else {
-        if (!kOf(a[2], idx) || idx != std::trunc(idx) || idx < 0 || idx >= n) return false;
+      } else if (kOf(a[2], idx)) {
+        if (idx != std::trunc(idx) || idx < 0 || idx >= n) return false;
         dest[0] = (int)idx;
+      } else {
+        dynamic = numArg(a[2]);
+        auto fail = [&](ir::Ins guard) { targets[seq - 1].push_back(fn.branch(guard)); };
+        fail({.sub = ir::C_INBOUNDS, .a = dynamic, .b = fn.konst(box((double)n))});
+        fail({.sub = ir::C_WHOLE, .a = dynamic});
       }
       bool scalar = count == 1 || (op >= 0 && numVal(a[4]));
       if (!scalar && !vecCan(a[4], count)) return false;
       cs = vecComps(a[1], n);
       std::vector<int> rhs = scalar ? std::vector<int>(count, numArg(a[4])) : vecComps(a[4], count);
-      for (int j = 0; j < count; ++j) {
-        int k = dest[j];
-        cs[k] = op < 0 ? f32Round(rhs[j]) : vecComp((int)op, cs[k], rhs[j]);
+      if (dynamic >= 0) {
+        for (int k = 0; k < n; ++k) {
+          int old = cs[k];
+          int miss = fn.branch({.sub = ir::C_CMP, .flags = 3, .a = dynamic, .b = fn.konst(box((double)k)), .k = O_EQ});
+          int hit = fn.cur;
+          int value = op < 0 ? f32Round(rhs[0]) : vecComp((int)op, old, rhs[0]);
+          int done = fn.jumpFwd();
+          fn.label(std::array<int, 1>{miss});
+          int join = fn.label(std::array<int, 1>{done});
+          std::vector<int> incoming;
+          for (int pred : fn.blocks[join].preds) incoming.push_back(pred == hit ? value : old);
+          cs[k] = fn.make({.op = ir::PHI, .ty = ir::NUM, .args = std::move(incoming)}, join);
+        }
+      } else {
+        for (int j = 0; j < count; ++j) {
+          int k = dest[j];
+          cs[k] = op < 0 ? f32Round(rhs[j]) : vecComp((int)op, cs[k], rhs[j]);
+        }
       }
     }
     return wr(0, vecMake(cs)), F->depth = base, afterCall(), true;  // (afterCall's tick: as pass 2's call has)
@@ -1184,6 +1205,25 @@ struct Gen : CState {
     fn.line = line();
     tick();
     int list = listSite();
+    if (!set && pass == 1 && speculate) {
+      int value = rd(0), count = (vecHint >> 4) == VH_INDEX ? vecHint & 15 : vecSize(value);
+      if (count && vecCan(value, count)) {
+        int index = guardNum(rd(1));
+        targets[seq - 1].push_back(fn.branch({.sub = ir::C_INBOUNDS, .a = index, .b = fn.konst(box((double)count))}));
+        index = add({.op = ir::INTOF, .a = index});  // an index read truncates, as rt_geti does
+        std::vector<int> parts = vecComps(value, count);
+        Jumps found;
+        for (int k = 0; k + 1 < count; ++k) {
+          int next = fn.branch({.sub = ir::C_ICMP, .a = index, .b = rawK(k), .k = O_EQ});
+          fn.write(ELEMV, parts[k]);
+          found.push_back(fn.jumpFwd());
+          fn.label(std::array<int, 1>{next});
+        }
+        fn.write(ELEMV, parts.back());
+        fn.label(found);
+        return wr(0, fn.read(ELEMV));
+      }
+    }
     if (int et = list || bufSite(set) ? 0 : declaredBuf(set)) return bufDeclared(set, et);
     if (int et = list ? 0 : bufSite(set)) {
       auto fail = [&](ir::Ins b) { targets[seq - 1].push_back(fn.branch(b)); };

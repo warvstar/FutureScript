@@ -1413,7 +1413,11 @@ struct Compiler : Gen, Namespaces {
       case LV_CAP: capLoad(v.a); break;
       case LV_SHARED: imm(0, box((double)v.a)), callNative("shared@get", true); break;
       case LV_FIELD: vecHint = v.vecOf ? VH_SWIZZLE << 4 | v.vecOf : 0, field(v.b, false), vecHint = 0; break;
-      case LV_INDEX: mv(1, 0), ld(0, v.a), F->depth--, indexEt = v.et, index(false), indexEt = 0; break;  // index in x0, object in slot a
+      case LV_INDEX:  // index in x0, object in slot a
+        mv(1, 0), ld(0, v.a), F->depth--;
+        indexEt = v.et, vecHint = v.vecOf ? VH_INDEX << 4 | v.vecOf : 0;
+        index(false), indexEt = 0, vecHint = 0;
+        break;
     }
     v.k = LV_VAL;
   }
@@ -2771,6 +2775,7 @@ struct Compiler : Gen, Namespaces {
             counter = indexVar.k == LV_LOCAL && indexVar.a == F->loop->counter;
           }
           expect(']'), v = {LV_INDEX, t}, v.path = addPath(elemOf, AT), v.atCounter = counter;
+          if (!gpuBody) v.vecOf = (char)vecKind(kindOf(base));
           uint64_t d = typeResolve(varType(F, base).first);
           if ((d & 15) == TY_BUF && !(d & TY_OPT) && !(d >> 16 & 255)) v.et = char(d >> 8), v.num = true;
           if (!(d & TY_OPT))

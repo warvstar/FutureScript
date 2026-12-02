@@ -536,6 +536,8 @@ Step 4, slice 9 (packed vector arithmetic)
 - Pairwise f32 vector arithmetic uses packed registers on arm64, x86-64 and wasm. The optimizing IR
   can load a value's components directly and reuse the packed result of another arithmetic operation.
   Swizzles and most loop phis use component values. Half vectors use scalar rounding.
+  Dynamic reads and updates of known vectors select their components in registers. Reads keep the language's
+  truncating index behavior and updates check that the index is whole.
 
 Step 5, compiled GPU calls and dispatch
 - Pure GPU functions can lower from the typed GPU unit into the same optimizing IR as plain functions.
