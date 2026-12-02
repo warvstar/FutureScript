@@ -542,23 +542,24 @@ Step 5, compiled GPU calls and dispatch
   The builder handles scalar, vector, matrix and struct values, small local arrays, indexing, swizzles,
   matrix products, vector methods, math built-ins, small constant tables, wide conversions, branches,
   match, loops and calls it can inline. Shader entry points with value arguments, uniforms and read-only packed
-  scalar, vector or matrix lists can run directly, as a four-lane quad, or in CPU draw batches on native and
+  scalar, vector, matrix or struct lists can run directly, as a four-lane quad, or in CPU draw batches on native and
   single-threaded wasm. Read-only packed storage checks dynamic indices.
   Texture loads, dimensions and sampling share the evaluator's image and sampler checks. Compiled quads use its
   derivative calculations, including the gradients for implicit texture levels and discarded helper pixels.
+  Texture tables use the same opaque black image for empty slots.
   Fragment discard skips that lane's result.
 - 1D dispatches with disjoint, word-aligned storage buffers can compile to a range loop. Writable storage
   uses the invocation's global x index. Read-only storage can also use a constant index or a remainder
   with a constant divisor. A leading length guard can shorten the range
   for a padded workgroup. Scalar, vector, matrix and struct uniforms can be Fut values or their packed bytes.
-  Scalar, vector and matrix storage uses WGSL strides and preserves padding words.
-  The compiler handles 32-bit atomic operations when each invocation owns its storage element.
+  Packed scalars, vectors, matrices and structs use the same WGSL layout as `gpuPack` and preserve padding words.
+  The compiler handles 32-bit and 64-bit atomic operations when each invocation owns its storage element.
   The same buffer loop vectorizer handles eligible arithmetic. Native worker threads can each run a checked
   range of whole workgroups. Independent ranges support subgroup IDs, election, uniform broadcast and barriers
   without shared memory.
 - Pure calls compile f32 bitcasts and use the evaluator when a NaN payload needs to be preserved.
 - Draw shaders that write storage, threaded wasm draws and dispatch, barriers over shared memory,
-  cross-lane subgroup operations, texture tables, shared or 64-bit atomics, other storage layouts and indexing patterns,
+  cross-lane subgroup operations, shared atomics, other storage layouts and indexing patterns,
   bitcasts in dispatch and functions beyond the compiler's size limit still use the existing evaluators.
   `FUT_GPU_TREE=1` forces the evaluator for comparison on native
   builds. The conformance suite runs both CPU call paths.

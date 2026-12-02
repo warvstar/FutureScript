@@ -230,36 +230,48 @@ struct CpuLowering {
     return v;
   }
   int storageStart(const Buffer& buffer, int index) {
-    int stride = buffer.binding.stride();
+    int stride = buffer.binding.layout.stride;
     return stride == 1 ? index : bits(O_MUL, index, integer(stride));
   }
-  int storageWord(const Buffer& buffer, int start, int lane) {
-    return lane ? bits(O_ADD, start, integer(buffer.binding.wordOf(lane))) : start;
+  int storageWord(int start, int word) {
+    return word ? bits(O_ADD, start, integer(word)) : start;
   }
-  int loadStorage(const Buffer& buffer, int at) {
-    uint8_t et = buffer.binding.bufferType();
-    int v = ir.add({.op = ir::ELEM, .ty = ir::NUM, .sub = et, .flags = 1, .a = buffer.base, .b = at});
-    return et == 'f' ? v : unary(ir::INTOF, v);
+  static uint8_t storageType(int type) { return type == F32 ? 'f' : type == I32 ? 'i' : 'u'; }
+  int loadStorage(const Buffer& buffer, int type, int at) {
+    uint8_t et = storageType(type);
+    auto word = [&](int index) {
+      int v = ir.add({.op = ir::ELEM, .ty = ir::NUM, .sub = et, .flags = 1, .a = buffer.base, .b = index});
+      return et == 'f' ? v : unary(ir::INTOF, v);
+    };
+    int lo = word(at);
+    if (!isWide(type)) return lo;
+    int hi = word(bits(O_ADD, at, integer(1)));
+    return bits(O_BOR, lo, bits(O_SHL, hi, integer(32)));
   }
-  void storeStorage(const Buffer& buffer, int at, int value) {
-    ir.add({.op = ir::SETELEM, .sub = (uint8_t)buffer.binding.bufferType(), .flags = 1,
-            .a = buffer.base, .b = at, .args = {value}});
+  void storeStorage(const Buffer& buffer, int type, int at, int value) {
+    auto word = [&](int index, int v) {
+      ir.add({.op = ir::SETELEM, .sub = storageType(type), .flags = 1,
+              .a = buffer.base, .b = index, .args = {v}});
+    };
+    word(at, value);
+    if (isWide(type)) word(bits(O_ADD, at, integer(1)), bits(O_SHR, value, integer(32), true));
   }
   Value atomic(const Node& n) {
     const Node& place = unit.nodes[unit.kid(n, 0)];
-    if (invocation < 0 || place.op != INDEX || (place.ty != ATOMIC_U32 && place.ty != ATOMIC_I32)) return unsupportedValue();
+    if (invocation < 0 || place.op != INDEX || !isAtomic(place.ty)) return unsupportedValue();
     Buffer* resource = storage(unit.nodes[unit.kid(place, 0)]);
     if (!resource) return unsupportedValue();
     int a = n.nk > 1 ? scalarExpression(unit.kid(n, 1)) : -1;
     int b = n.nk > 2 ? scalarExpression(unit.kid(n, 2)) : -1;
     storageIndex(*resource, unit.kid(place, 1), true);
     if (!supported) return {0};
+    int at = storageStart(*resource, invocation), type = atomicOf(place.ty);
     if (n.b == A_STORE) {
-      storeStorage(*resource, invocation, a);
+      storeStorage(*resource, type, at, a);
       return {};
     }
-    int old = loadStorage(*resource, invocation);
-    int next = a, exchanged = -1, type = atomicOf(place.ty);
+    int old = loadStorage(*resource, type, at);
+    int next = a, exchanged = -1;
     switch (n.b) {
       case A_LOAD: return {old};
       case A_EXCHANGE: break;
@@ -278,7 +290,8 @@ struct CpuLowering {
       default: return unsupportedValue();
     }
     // This binding is disjoint from the others and every invocation owns one element.
-    storeStorage(*resource, invocation, next);
+    storeStorage(*resource, type, at, next);
+    if (n.ty == VOID) return {};
     return exchanged < 0 ? Value{old} : Value{old, exchanged};
   }
   Value floatParts(int pointer, int count) {
@@ -300,10 +313,19 @@ struct CpuLowering {
     return floatParts(result, count);
   }
   Value readTexture(const Node& n, int node) {
-    const Buffer* resource = storage(unit.nodes[unit.kid(n, 0)]);
-    if (!resource || (resource->binding.element != TEXTURE && resource->binding.element != UTEXTURE)) return unsupportedValue();
-    std::vector<int> args{resource->base};
-    int mode = n.a | (n.b << 8) | ((resource->binding.element == UTEXTURE) << 16);
+    const Node& source = unit.nodes[unit.kid(n, 0)];
+    const Buffer* resource = storage(source.op == INDEX ? unit.nodes[unit.kid(source, 0)] : source);
+    if (!resource) return unsupportedValue();
+    int image = resource->base;
+    int mode = n.a | (n.b << 8) | ((source.ty == UTEXTURE) << 16);
+    if (source.op == INDEX) {
+      if (resource->binding.element != TEXTURES) return unsupportedValue();
+      int slot = scalarExpression(unit.kid(source, 1));
+      image = ir.add({.op = ir::COLLECT, .sub = H_GPUTEX, .k = TEXTURE_LOOKUP, .args = {image, slot}});
+      require(ir.branch({.sub = ir::C_NEBITS, .a = image, .k = (int64_t)ABSENT}));
+      mode |= TEXTURE_TABLE_SLOT;
+    } else if (resource->binding.element != TEXTURE && resource->binding.element != UTEXTURE) return unsupportedValue();
+    std::vector<int> args{image};
     if (n.a == B_TSAMPLE_LEVEL || n.a == B_TSAMPLE_GRAD || implicitLod(n.a)) {
       const Buffer* sampler = storage(unit.nodes[unit.kid(n, 1)]);
       if (!sampler || sampler->binding.element != SAMPLER) return unsupportedValue();
@@ -502,7 +524,8 @@ struct CpuLowering {
           if (!supported) return {0};
           int start = storageStart(*resource, at);
           Value out;
-          for (int i = 0; i < count; ++i) out.push_back(loadStorage(*resource, storageWord(*resource, start, i)));
+          for (const auto& leaf : resource->binding.layout.leaves)
+            out.push_back(loadStorage(*resource, leaf.type, storageWord(start, leaf.word)));
           return out;
         }
         if (!count || (!isVec(t) && !isMat(t) && !isArray(t))) return unsupportedValue();
@@ -604,7 +627,10 @@ struct CpuLowering {
         int at = storageIndex(*resource, unit.kid(n, 1), true);
         if (!supported) return;
         int start = storageStart(*resource, at);
-        for (int i = 0; i < (int)value.size(); ++i) storeStorage(*resource, storageWord(*resource, start, i), value[i]);
+        const auto& leaves = resource->binding.layout.leaves;
+        if (leaves.size() != value.size()) { unsupported(); return; }
+        for (size_t i = 0; i < leaves.size(); ++i)
+          storeStorage(*resource, leaves[i].type, storageWord(start, leaves[i].word), value[i]);
         return;
       }
     if ((n.op == FIELD && !isStruct(type)) ||
@@ -767,7 +793,7 @@ struct CpuLowering {
     auto countLeaves = [&](int type) { return cpuLeaves(unit, type, [&](int) { return ++leaves <= MAX_CPU_LEAVES; }); };
     for (int type : root.types) {
       if (isGroup(type)) {
-        if (!cpuReadBindings(unit, type, [&](int, const Binding& b) {
+        if (!cpuReadBindings(unit, type, [&](int, const Binding& b, const CpuPackedLayout&) {
           if (b.space == UNIFORM) return countLeaves(b.ty);
           readsResources = true;
           leaves += b.space == STORAGE ? 2 : 1;
@@ -807,12 +833,12 @@ struct CpuLowering {
     };
     for (int t : root.types) {
       if (isGroup(t)) {
-        cpuReadBindings(unit, t, [&](int field, const Binding& b) {
+        cpuReadBindings(unit, t, [&](int field, const Binding& b, CpuPackedLayout layout) {
           if (b.space == UNIFORM) buffers.push_back({{t - GROUP, field, b.ty, true}, -1, -1, take(b.ty)});
           else if (b.space != STORAGE) buffers.push_back({{t - GROUP, field, b.ty, false}, argument(), -1});
           else {
             int base = argument(), length = argument();
-            buffers.push_back({{t - GROUP, field, unit.arrays[b.ty - ARRAY].elem, false}, base, length});
+            buffers.push_back({{t - GROUP, field, unit.arrays[b.ty - ARRAY].elem, false, std::move(layout)}, base, length});
           }
           return true;
         });

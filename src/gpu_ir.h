@@ -101,6 +101,7 @@ inline bool isMath(int b) { return b >= B_SQRT && b <= B_FRACT; }
 inline constexpr int MATH_I32 = 256;
 inline constexpr int MATH_CONVERT = 1 << 24;
 inline constexpr int QUAD_GRADIENT = 1 << 17;
+inline constexpr int TEXTURE_LOOKUP = 1 << 18, TEXTURE_TABLE_SLOT = 1 << 19;
 
 struct Node {
   uint8_t op = 0;
@@ -192,9 +193,12 @@ inline bool cpuExpanded(const Fn& f) {
   for (int t : f.types) if (!cpuScalar(t)) return true;
   return false;
 }
-inline bool cpuStorage32(int t) { return t == F32 || isInt(t) || isMat(t) || (isVec(t) && !isHalfVec(t)); }
+struct CpuPackedLeaf { int type, word; };
+struct CpuPackedLayout { int stride = 0; std::vector<CpuPackedLeaf> leaves; };
+bool cpuPackedLayout(const Unit& u, int type, CpuPackedLayout& out);
 inline bool cpuImageBinding(const Binding& b) { return b.space == TEX_FLOAT || b.space == TEX_UNFILTERABLE || b.space == TEX_UINT; }
 inline bool cpuSamplerBinding(const Binding& b) { return b.space == SAMPLER_FILTERING || b.space == SAMPLER_NONFILTERING; }
+inline bool cpuTableBinding(const Binding& b) { return b.space == TABLE_FLOAT || b.space == TABLE_UNFILTERABLE; }
 template <class Bind>
 bool cpuReadBindings(const Unit& u, int groupType, Bind&& bind) {
   const Group& group = u.groups[groupType - GROUP];
@@ -202,12 +206,13 @@ bool cpuReadBindings(const Unit& u, int groupType, Bind&& bind) {
   for (int i = 0; i < (int)group.bindings.size(); ++i) {
     const Binding& b = group.bindings[i];
     if (!b.used) continue;
+    CpuPackedLayout layout;
     if (b.space != UNIFORM) {
       if (WASM && !ONE_THREAD) return false;
-      if (!cpuImageBinding(b) && !cpuSamplerBinding(b) && (b.space != STORAGE || b.written || !isArray(b.ty) ||
-          !cpuStorage32(u.arrays[b.ty - ARRAY].elem))) return false;
+      if (!cpuImageBinding(b) && !cpuSamplerBinding(b) && !cpuTableBinding(b) && (b.space != STORAGE || b.written || !isArray(b.ty) ||
+          !cpuPackedLayout(u, u.arrays[b.ty - ARRAY].elem, layout))) return false;
     }
-    if (!bind(i, b)) return false;
+    if (!bind(i, b, std::move(layout))) return false;
   }
   return true;
 }
@@ -215,14 +220,7 @@ bool cpuReadBindings(const Unit& u, int groupType, Bind&& bind) {
 struct CpuDispatchBinding {
   int group, field, element;
   bool uniform;
-  char bufferType() const {
-    int t = isAtomic(element) ? atomicOf(element) : element;
-    return t == U32 ? 'u' : t == I32 ? 'i' : 'f';
-  }
-  int rows() const { return isVec(element) || isMat(element) ? size(element) : 1; }
-  int columnWords() const { return rows() == 3 ? 4 : rows(); }
-  int stride() const { return columnWords() * (isMat(element) ? rows() : 1); }
-  int wordOf(int lane) const { return (lane / rows()) * columnWords() + lane % rows(); }
+  CpuPackedLayout layout;
 };
 inline bool cpuDispatchBindings(const Unit& u, std::vector<CpuDispatchBinding>& out) {
   const Fn& fn = u.fns.back();
@@ -238,11 +236,11 @@ inline bool cpuDispatchBindings(const Unit& u, std::vector<CpuDispatchBinding>& 
       bool uniform = b.space == UNIFORM;
       if ((!uniform && (b.space != STORAGE || !isArray(b.ty))) || out.size() == MAX_CPU_LEAVES) return false;
       int elem = uniform ? b.ty : u.arrays[b.ty - ARRAY].elem;
-      bool atomic32 = elem == ATOMIC_U32 || elem == ATOMIC_I32;
+      CpuPackedLayout layout;
       if (uniform) {
         if (!cpuLeaves(u, elem, [&](int) { return ++uniformLeaves <= MAX_CPU_LEAVES; })) return false;
-      } else if (!cpuStorage32(elem) && !atomic32) return false;
-      out.push_back({t - GROUP, i, elem, uniform});
+      } else if (!cpuPackedLayout(u, elem, layout)) return false;
+      out.push_back({t - GROUP, i, elem, uniform, std::move(layout)});
     }
   }
   return !out.empty();

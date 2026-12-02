@@ -1092,6 +1092,12 @@ struct Run {
     bool method = false;
     return fieldOf(m, name, &f, &method) && !method ? f : NIL;
   }
+  static Image blankImage() {
+    static const uint8_t black[4] = {0, 0, 0, 255};
+    Image im;
+    im.w = im.h = 1, im.fmt = RGBA8, im.texel = 4, im.levels[0] = black, im.nlevels = 1;
+    return im;
+  }
   // (their errors' strings made only for an error: these run at each sample)
   Image image(const Node& t) {  // t: a group's texture, or a table's (an INDEX of the table)
     V v;
@@ -1102,12 +1108,7 @@ struct Run {
       ti = evalU(kid(t, 1));
       if (!is(l, K::List)) ERR("@argument %s is a table of textures: on the CPU a list of images, got %s", what(tb).c_str(), typeName(l));
       v = ti < as<List>(l)->size() ? as<List>(l)->v()[ti] : NIL;
-      if (v == NIL) {
-        static uint8_t black[4] = {0, 0, 0, 255};
-        Image im;
-        im.w = im.h = 1, im.fmt = RGBA8, im.texel = 4, im.levels[0] = black, im.nlevels = 1;
-        return im;
-      }
+      if (v == NIL) return blankImage();
     } else v = resource(t);
     auto name = [&] { return t.op == INDEX ? what(at(kid(t, 0))) + "[" + std::to_string(ti) + "]" : what(t); };
     Image im;
@@ -2133,7 +2134,7 @@ static V* cpuUniform(const Unit& u, V value, int type, V* out) {
 }
 static V* cpuReadGroup(const Unit& u, V group, int type, V* out) {
   if (!is(group, K::Map)) return nullptr;
-  bool ok = cpuReadBindings(u, type, [&](int i, const Binding& b) {
+  bool ok = cpuReadBindings(u, type, [&](int, const Binding& b, const CpuPackedLayout& layout) {
     V value = opt(group, b.name.c_str());
     if (b.space == UNIFORM) {
       out = cpuUniform(u, value, b.ty, out);
@@ -2144,11 +2145,15 @@ static V* cpuReadGroup(const Unit& u, V group, int type, V* out) {
       *out++ = value;
       return true;
     }
+    if (cpuTableBinding(b)) {
+      if (!is(value, K::List)) return false;
+      *out++ = value;
+      return true;
+    }
     if (!is(value, K::Buf)) return false;
     const Buf* buf = as<Buf>(value);
     if (buf->gone || buf->et == 'd' || ((uintptr_t)buf->p & 3)) return false;
-    CpuDispatchBinding layout{type - GROUP, i, u.arrays[b.ty - ARRAY].elem, false};
-    uint64_t count = (uint64_t)buf->n * bufElem(buf->et) / (4 * layout.stride());
+    uint64_t count = (uint64_t)buf->n * bufElem(buf->et) / (4 * layout.stride);
     if (count > UINT32_MAX) return false;
     *out++ = (V)(uintptr_t)buf->p;
     *out++ = count;
@@ -3053,7 +3058,7 @@ static bool compiledDispatch(const Unit& u, void* code, uint64_t workgroups, uin
       const Buf* buf = as<Buf>(value);
       if (buf->gone || buf->et == 'd' ||
           (binding.written && (buf->frozenView || (buf->typed & FROZEN)))) return false;
-      uint64_t bytes = (uint64_t)buf->n * bufElem(buf->et), stride = 4 * b.stride();
+      uint64_t bytes = (uint64_t)buf->n * bufElem(buf->et), stride = 4 * b.layout.stride;
       uint64_t start = (uintptr_t)buf->p;
       uint64_t extent = b.uniform ? (uint64_t)layout.sizeB(b.element) : binding.written ? std::min(bytes, count * stride) : bytes;
       if (b.uniform ? bytes < extent : (start & 3) || bytes / stride > UINT32_MAX) return false;
@@ -3513,6 +3518,34 @@ uint64_t cpuTableConstant(const Table& t, size_t index) {
   return box((double)lit(d));
 }
 int byteSize(const Unit& u, int t) { return Run{u}.sizeB(t); }
+bool cpuPackedLayout(const Unit& u, int type, CpuPackedLayout& out) {
+  Run layout{u};
+  auto leaf = [&](int t, int offset) {
+    if (out.leaves.size() == MAX_CPU_LEAVES) return false;
+    out.leaves.push_back({t, offset / 4});
+    return true;
+  };
+  auto visit = [&](auto&& self, int t, int offset) -> bool {
+    if (t == F32 || isInt(t) || isWide(t)) return leaf(t, offset);
+    if (isVec(t) && !isHalfVec(t)) {
+      for (int i = 0; i < size(t); ++i) if (!leaf(F32, offset + 4 * i)) return false;
+    } else if (isMat(t)) {
+      int column = vecOf(F32, size(t)), stride = layout.strideB(column);
+      for (int i = 0; i < size(t); ++i) if (!self(self, column, offset + i * stride)) return false;
+    } else if (isStruct(t)) {
+      int fieldOffset = 0;
+      for (const auto& f : u.structs[t - STRUCT].fields) {
+        fieldOffset = Run::roundUp(layout.alignB(f.second), fieldOffset);
+        if (!self(self, f.second, offset + fieldOffset)) return false;
+        fieldOffset += layout.sizeB(f.second);
+      }
+    } else return false;
+    return true;
+  };
+  if (isAtomic(type) ? !leaf(atomicOf(type), 0) : !visit(visit, type, 0)) return false;
+  out.stride = layout.strideB(type) / 4;
+  return out.stride > 0 && !out.leaves.empty();
+}
 void frames(Unit& u) {
   Run r{u};
   for (Fn& f : u.fns) {
@@ -3545,9 +3578,16 @@ V rt_gpuDerivative(V* args, uint64_t mode) {
 }
 
 V rt_gpuTexture(V* args, uint64_t mode) {
+  if (mode & gpu::TEXTURE_LOOKUP) {
+    if (!is(args[0], K::List)) return ABSENT;
+    List* images = as<List>(args[0]);
+    if (args[1] >= images->size()) return NIL;
+    return images->compact() ? ABSENT : images->v()[(size_t)args[1]];
+  }
   gpu::Image image;
   int type = mode & (1 << 16) ? gpu::UTEXTURE : gpu::TEXTURE;
-  if (!gpu::Run::readImage(args[0], type, image, [] { return std::string{}; }, false)) return ABSENT;
+  if (args[0] == NIL && mode & gpu::TEXTURE_TABLE_SLOT) image = gpu::Run::blankImage();
+  else if (!gpu::Run::readImage(args[0], type, image, [] { return std::string{}; }, false)) return ABSENT;
   int op = mode & 255;
   if (op == gpu::B_TLEVELS) return image.nlevels;
   if (op == gpu::B_TSIZE) {

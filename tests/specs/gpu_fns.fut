@@ -1765,6 +1765,45 @@ test "compiled CPU atomics retain wrapping, signed comparison and exchange resul
   expect a.old == u32s([4294967295, 42, 4, 6, 1, 2, 3, 4])
 }
 
+type CpuWideBuffers = {counts: storage<list<atomic<u64>>>, prior: storage<list<u64>>}
+gpu compute(4) fn cpuWideStorage(id: ComputeIn, state: CpuWideBuffers) {
+  state.prior[id.x] = state.counts[id.x].load()
+  state.counts[id.x].add(u64(1))
+}
+test "compiled wide CPU storage preserves both words and wraps atomics" {
+  var before = [4294967295, 4294967295, 4294967295, 0, 1, 2097152, 42, 2147483648]
+  var a = {counts: u32s(before), prior: u32s(8)}
+  var b = {counts: u32s(before), prior: u32s(8)}
+  gpuDispatch(cpuWideStorage, {workgroups: 1, groups: {CpuWideBuffers: a}})
+  gpuDispatch(cpuWideStorage, {workgroups: 1, groups: {CpuWideBuffers: b}, lanes: 1})
+  expect a.prior == u32s(before) && a.prior == b.prior
+  expect a.counts == u32s([0, 0, 0, 1, 2, 2097152, 43, 2147483648]) && a.counts == b.counts
+}
+
+type CpuRecord = {count: u32, point: vec3f, tag: i64}
+type CpuRecords = {records: storage<list<CpuRecord>>}
+gpu compute(4) fn cpuRecords(id: ComputeIn, state: CpuRecords) {
+  var record = state.records[id.x]
+  state.records[id.x] = {count: record.count + 1, point: record.point.zyx + vec3f(3), tag: record.tag - i64(4294967296)}
+}
+test "compiled storage records share the packed field offsets and retain padding" {
+  var record = {count: 4294967295, point: vec3f(1, -2, 3), tag: i64(9007199254740993)}
+  var records = [record, record, record, record]
+  var a = gpuPack(cpuRecords, "CpuRecords.records", records)
+  var b = gpuPack(cpuRecords, "CpuRecords.records", records)
+  var aWords = a.as(u32s)
+  var bWords = b.as(u32s)
+  expect aWords.len() == 48
+  for i in [1, 2, 3, 7, 10, 11] { aWords[i] = 1234; bWords[i] = 1234 }
+  gpuDispatch(cpuRecords, {workgroups: 1, groups: {CpuRecords: {records: a}}})
+  gpuDispatch(cpuRecords, {workgroups: 1, groups: {CpuRecords: {records: b}}, lanes: 1})
+  expect a == b
+  for i in [1, 2, 3, 7, 10, 11] { expect aWords[i] == 1234 }
+  for r in gpuUnpack(cpuRecords, "CpuRecords.records", a) {
+    expect r == {count: 0, point: vec3f(6, 1, 4), tag: i64(9007194959773697)}
+  }
+}
+
 type CpuGather = {table: storage<list<f32>>, output: storage<list<f32>>}
 gpu compute(8) fn cpuGather(id: ComputeIn, io: CpuGather) {
   if id.x < io.output.len() {
