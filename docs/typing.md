@@ -427,9 +427,10 @@ Step 3, under way:
   fragment fn's result made optional, deliberate `x.y` on nil in error tests: each would be an error on code that
   runs), and top-level vars (globals any fn may assign). Other kinds (str, list, class) of untyped locals aren't
   inferred: their checks already come from the value where it's written.
-- A local with no later assignment keeps a known `u32`, `i32`, `f32` or `f16` initializer's kind for subsequent
-  operators. An `f32` comparison rounds an adapting literal or numeric operand to f32 before comparing, as
-  in a shader. Reassigned locals can declare a type to keep that kind across stores.
+- A local keeps a known `u32`, `i32`, `f32` or `f16` initializer's kind for subsequent operators, including
+  compound updates with fitting literals where the compiler can see all writes. Assignments that replace the value
+  or use an unknown operand leave the local dynamic. An `f32` comparison rounds an adapting literal or numeric
+  operand to f32 before comparing, as in a shader.
 - Step 3.5, slice 5 (`fut check`). It compiles the entry and its imports without running top-level code, and the
   compiler goes on past an error, so it lists every [mix], [arity], [nil] and [match] (and the rest) in one run, each
   with its fix; exit 1 if any. README and spec say agents run it before the tests.
@@ -558,8 +559,9 @@ Step 5, compiled GPU calls and dispatch
   and ordinary Fut values, including workgroup storage supplied to direct calls.
   Direct calls with storage effects read uniforms and textures where they are used, including aliases of earlier writes.
   Fragment shaders can use the same storage path in direct calls and in CPU draws
-  with integer or normalized color targets. Quad previews, out-of-triangle lanes and discarded helper lanes
-  suppress storage writes.
+  with integer or normalized color targets. Floating-point attachments can also use it when the fragment's
+  results can be compiled as raw words. Quad previews, out-of-triangle lanes and discarded helper lanes suppress
+  storage writes.
 - 1D dispatches with disjoint, word-aligned storage buffers can compile to a range loop. For parallel ranges,
   writable storage uses the invocation's global x index. Read-only storage can also use a constant index or a remainder
   with a constant divisor. A leading length guard can shorten the range
@@ -573,15 +575,25 @@ Step 5, compiled GPU calls and dispatch
   range of whole workgroups. Views with the same base and stride can share a range when each invocation uses
   only its own element. Independent ranges support subgroup IDs, election and uniform broadcast.
   A single-store kernel can run over overlapping buffer views by snapshotting each batch's inputs before it writes.
-  Scalar stores through shifted views can also compile. Their code evaluates each store's right-hand side for
-  the active lanes before committing it. Local values persist across phases, divergent branches run in
-  source order, and loops track which lanes continue, break or return. A short buffer falls back to the
-  evaluator before the compiled path writes anything, preserving the original bounds error and partial writes.
-  The compiler can inline helpers that read storage without writing to it.
+  Packed scalar, vector and record stores through overlapping views can also compile for 1D and 3D dispatches,
+  including when lanes overlap within a single view. Their code evaluates each
+  store's right-hand side for the active lanes before committing it. Local values and match selectors persist across phases, divergent branches run in
+  source order, and loops track which lanes continue, break or return. Dynamic gathers and scatters can index
+  outside the invocation range. On a gather failure the current store writes nothing. On a scatter failure
+  writes from earlier lanes survive. These rules also apply to short buffers indexed by the invocation ID,
+  including disjoint views whose fast range preflight rejected them. Small local arrays and vector components
+  can also be indexed and updated within those phases.
+  Ordered kernels without helper calls or textures can also use ordinary integer lists. A mistyped element
+  reports its original argument error in the same order as a bounds error, before the current store commits.
+  The compiler can inline helpers that read storage without writing to it. A helper whose body returns one
+  expression can report a dynamic bounds failure in source order across the batch.
   A direct integer texture load can participate when its image shares backing bytes with a storage buffer.
   Texture bounds errors occur while reading the batch, before that assignment commits its writes.
   The previous dispatch bytecode in `gpu_vec.h` has been removed.
   Packing, subgroup operations and meeting state are shared by the compiler and evaluator.
+  CPU `gpuMap` reuses compiled calls for eligible scalar and vector kernels, including on workers. It stages each
+  batch so a NaN or bounds failure can use the evaluator with the original inputs. Maps with loops or profiling
+  still use the evaluator.
   Cross-lane subgroup operations and barriers in these kernels use workgroup replay, which retains earlier
   reads and applies each write once. Packed workgroup lists, values and atomics are zeroed for each workgroup.
   Packed storage with data-dependent indexing and contended atomics can run in a compiled serial range.
@@ -590,13 +602,19 @@ Step 5, compiled GPU calls and dispatch
   Dispatches accept const and immediate parameters. Dynamic indices retain their source-located bounds errors.
 - Scalar storage bitcasts preserve raw f32 bits through packed reads, writes, selection and negation, including
   record fields and serial gathers. Observed scalar arithmetic with a finite constant operand also preserves
-  the evaluator's rounding and NaN payload in compiled bitcasts and ordered stores.
-- Draws that combine storage writes with floating-point attachments, more general overlapping writes, other storage layouts,
+  the evaluator's rounding and NaN payload in compiled bitcasts and ordered stores. Packed copies and record
+  constructors in ordered stores keep raw f32 components through selection and swizzles, preserving signaling
+  NaNs, signed zero and layout padding. Scalar locals keep raw words when every assignment preserves them,
+  including across divergent branches.
+- Detailed `gpuDispatch` profiling can compile scalar packed kernels. Its source counts, lane fill and loop-trip
+  histograms use the same active lanes and uniform expressions as the evaluator. Dispatch uses a separate instrumented
+  entry point when the caller requests a profile.
+- Draws whose floating-point results cannot be kept as raw words, more general overlapping writes, other storage layouts,
   dispatch bitcasts after arbitrary floating-point expressions and functions beyond the compiler's size limit still use the existing evaluators.
   More complex texture reads from levels backed by a writable buffer still use the evaluator.
   Removing `Run` and `Gang` still requires preserving lane order for general overlapping effects and retaining
-  raw f32 bits through arithmetic and floating-point render results. Per-node GPU profiling also uses the evaluator
-  to count source operations and occupied lanes.
+  raw f32 bits through arithmetic and floating-point render results. GPU profiling still uses the evaluator for
+  draws, maps, and dispatches outside the compiled profiling subset.
   `FUT_GPU_TREE=1` forces the evaluator for comparison on native
   builds. The conformance suite runs both CPU call paths.
 - `fut check` and the language server report `[gpu-cpu]` when a GPU function or compute dispatch requires the evaluator.

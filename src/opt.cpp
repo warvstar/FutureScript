@@ -32,16 +32,18 @@ bool gpuHasCpuLowering(const GpuInfo& info, const char** reason) {
   gpu::CpuLowering direct{*info.unit};
   if (direct.build()) return true;
   *reason = direct.fallback;
+  if (info.unit->fns.back().stage == GPU_FRAGMENT) {
+    gpu::CpuLowering raw{*info.unit};
+    if (raw.build(true, true)) return true;
+  }
   gpu::CpuLowering effects{*info.unit};
   if (effects.build(true)) return true;
   if (effects.fallback) *reason = effects.fallback;
   return false;
 }
 
-void compileGpuCpu(GpuInfo& info) {
-  if (!info.unit || optSwitch("FUT_GPU_TREE") || !jitRoom()) return;
-  auto install = [&](ir::Func& f, const std::string& name) {
-    Code code =
+static CodeUnit* installGpuBody(ir::Func& f, const gpu::Unit& u, const std::string& name) {
+  Code code =
 #if __wasm__
       lowerWasm(f);
 #elif __x86_64__
@@ -49,31 +51,59 @@ void compileGpuCpu(GpuInfo& info) {
 #else
       lowerA64(f);
 #endif
-    code.name = name;
-    code.file = info.unit->fns.back().file;
-    CodeUnit* body = jitInstall(code);
-    if (verbose) fprintf(stderr, "[fut] gpu CPU: compiled %s\n", name.c_str());
-    return body;
+  code.name = name;
+  code.file = u.fns.back().file;
+  CodeUnit* body = jitInstall(code);
+  if (verbose) fprintf(stderr, "[fut] gpu CPU: compiled %s\n", name.c_str());
+  return body;
+}
+
+static CodeUnit* compileGpuProfile(const gpu::Unit& u) {
+  struct Job { const gpu::Unit& unit; CodeUnit* entry = nullptr; } job{u};
+  std::string error;
+  bool built = guardCompile([](void* data) {
+    auto& job = *static_cast<Job*>(data);
+    gpu::CpuLowering profile{job.unit};
+    if (profile.buildDispatch(gpu::CpuDispatchMode::Ordered, false, true))
+      job.entry = installGpuBody(profile.ir, job.unit, job.unit.fns.back().name + " (profiled dispatch)");
+  }, &job, &error);
+  return built ? job.entry : nullptr;
+}
+
+void compileGpuCpu(GpuInfo& info) {
+  if (!info.unit || optSwitch("FUT_GPU_TREE") || !jitRoom()) return;
+  auto install = [&](ir::Func& f, const std::string& name) {
+    return installGpuBody(f, *info.unit, name);
   };
   gpu::CpuLowering builder{*info.unit};
-  if (builder.build()) info.cpuCode = install(builder.ir, info.name);
+  if (builder.build()) info.cpu.call = install(builder.ir, info.name);
   else {
-    gpu::CpuLowering effects{*info.unit};
-    if (effects.build(true)) {
-      info.cpuCode = install(effects.ir, info.name);
-      info.cpuEffects = true;
+    if (info.unit->fns.back().stage == GPU_FRAGMENT) {
+      gpu::CpuLowering raw{*info.unit};
+      if (raw.build(true, true)) {
+        info.cpu.call = install(raw.ir, info.name);
+        info.cpu.effects = info.cpu.rawResult = true;
+      }
+    }
+    if (!info.cpu.call) {
+      gpu::CpuLowering effects{*info.unit};
+      if (effects.build(true)) {
+        info.cpu.call = install(effects.ir, info.name);
+        info.cpu.effects = true;
+      }
     }
   }
   if (info.unit->fns.back().stage == GPU_COMPUTE) {
     gpu::CpuLowering dispatch{*info.unit};
-    if (dispatch.buildDispatch()) info.dispatchCode = install(dispatch.ir, info.name + " (dispatch)");
+    if (dispatch.buildDispatch()) info.cpu.range = install(dispatch.ir, info.name + " (dispatch)");
     gpu::CpuLowering serial{*info.unit};
-    if (serial.buildDispatch(gpu::CpuDispatchMode::Serial)) info.serialDispatchCode = install(serial.ir, info.name + " (serial dispatch)");
+    if (serial.buildDispatch(gpu::CpuDispatchMode::Serial)) info.cpu.serial = install(serial.ir, info.name + " (serial dispatch)");
     if (jitRoom()) {
       gpu::CpuLowering ordered{*info.unit};
-      if (ordered.buildDispatch(gpu::CpuDispatchMode::Ordered))
-        info.orderedDispatchCode = install(ordered.ir, info.name + " (ordered dispatch)");
+      if (ordered.buildDispatch(gpu::CpuDispatchMode::Ordered, info.cpu.range != nullptr))
+        info.cpu.ordered = install(ordered.ir, info.name + " (ordered dispatch)");
     }
+    if (jitRoom()) info.cpu.profiled = compileGpuProfile(*info.unit);
   }
 }
 

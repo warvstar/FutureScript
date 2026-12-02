@@ -175,11 +175,7 @@ struct GpuInfo {  // name: as fut calls it. decls: each struct, const and fn of 
   std::vector<std::string> names, types;
   std::vector<std::pair<std::string, std::string>> decls;
   std::shared_ptr<const gpu::Unit> unit;  // its typed form, which the CPU runs (gpu_eval.cpp)
-  void* cpuCode = nullptr;               // an installed body from the shared optimizing IR
-  bool cpuEffects = false;               // its installed body can mutate storage
-  void* dispatchCode = nullptr;          // its compiled CPU dispatch, with checked storage buffers
-  void* serialDispatchCode = nullptr;    // dispatch with checked dynamic indices and a general workgroup grid
-  void* orderedDispatchCode = nullptr;   // phases that evaluate each store across a batch before committing it
+  gpu::CpuEntries cpu;                    // installed entries from the shared optimizing IR
   std::string stage, main;                // an entry point's: vertex, fragment or compute, and its WGSL entry point
   std::string varyings;                   // a vertex entry's result, or a fragment entry's input: the struct's name
   int size = 1;                           // a compute entry's workgroup: how many invocations
@@ -317,7 +313,7 @@ struct LambdaSite {
 };
 struct Fun {  // per-function emission state
   Code k;
-  struct Local { int sym, home; bool num = false; uint64_t ty = 0; int site = -1, symbol = -1, path = 0; bool made = false; char holds = 0; char vec = 0; char inferredNumber = 0; }; // inferredNumber: a fixed-width number from the initializer of a local with no further assignments
+  struct Local { int sym, home; bool num = false; uint64_t ty = 0; int site = -1, symbol = -1, path = 0; bool made = false; char holds = 0; char vec = 0; char inferredNumber = 0; }; // inferredNumber: a fixed-width number whose later assignments preserve its kind
   std::vector<Local> locals;                          // num: always holds a number (a range loop variable); holds: an untyped one never assigned again holds a u64 ('Q') or i64 ('J'), for checks only
   std::vector<std::pair<int, LV>> caps;     // lambda captures: (sym, where it lives in the parent)
   Fun* parent = nullptr;

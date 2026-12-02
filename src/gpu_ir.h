@@ -293,25 +293,52 @@ inline bool cpuCoordinated(const Unit& u, bool serial = false) {
 }
 inline constexpr uint64_t CPU_SYNC_READ = UINT64_MAX, CPU_SYNC_WRITE = UINT64_MAX - 1, CPU_SYNC_BOUNDS = 1ull << 63;
 inline constexpr uint64_t CPU_SYNC_SOLO = 1ull << 62;
+inline constexpr uint64_t CPU_SYNC_ORDERED_BOUNDS = 3ull << 62;
+inline constexpr uint64_t CPU_SYNC_ORDERED_TYPE = 1ull << 61;
+inline constexpr uint64_t CPU_PROFILE_NODE = 1ull << 61, CPU_PROFILE_FLUSH = 3ull << 60;
+inline constexpr uint64_t CPU_PROFILE_LOOP = CPU_PROFILE_NODE | (1ull << 59);
+enum class CpuProfileLoop { Enter, Iterate, Leave };
 inline constexpr uint64_t CPU_STORAGE_BOXED = 1ull << 32;
 inline constexpr uint64_t CPU_VALUE_INDEXED = 1ull << 32, CPU_VALUE_WRITE = 1ull << 33;
 inline constexpr uint64_t CPU_VALUE_F32_BITS = 1ull << 34;
 inline constexpr uint64_t CPU_VALUE_FIELD = 1ull << 35;
 inline constexpr int CPU_VALUE_SITE_SHIFT = 36;
-inline constexpr int CPU_CONFIG_LEAVES = 3;
+inline constexpr int CPU_CONFIG_LEAVES = 4;
+inline bool cpuOrderedBoxedLists(const Unit& u) {
+  return u.fns.size() == 1 && std::none_of(u.nodes.begin(), u.nodes.end(), [](const Node& n) {
+    return n.op == BUILTIN && isTextureOp(n.a);
+  });
+}
 inline constexpr int CPU_DISPATCH_LANES = 64;
 inline int cpuDispatchLocalWords(const Fn& fn) { return fn.frame.back() - fn.argWords; }
-inline size_t cpuOrderedScratchColumns(const Unit& u) {
-  return 1 + cpuDispatchLocalWords(u.fns.back()) +
-      std::count_if(u.nodes.begin(), u.nodes.end(), [](const Node& n) { return n.op == FOR; });
+inline int cpuOrderedStoreLeaves(const Unit& u) {
+  int most = 1;
+  for (const Node& n : u.nodes) {
+    if (n.op != ASSIGN) continue;
+    int count = 0;
+    if (cpuLeaves(u, u.nodes[u.kid(n, 0)].ty, [&](int) { return ++count <= MAX_CPU_LEAVES; }))
+      most = std::max(most, count);
+  }
+  return most;
+}
+inline size_t cpuOrderedScratchColumns(const Unit& u, int stores) {
+  return stores + cpuDispatchLocalWords(u.fns.back()) +
+      std::count_if(u.nodes.begin(), u.nodes.end(), [](const Node& n) { return n.op == FOR || n.op == SWITCH; });
 }
 const char* tyName(const Unit& u, int t);
 int byteSize(const Unit& u, int t);  // its size in a buffer, as WGSL lays it out (gpu_eval.cpp)
 uint64_t cpuScalarConstant(const Unit& u, int node);  // the evaluator's literal and abstract-float rules
 uint64_t cpuTableConstant(const Table& table, size_t index);
+struct CpuEntries {
+  void* call = nullptr;
+  void* range = nullptr;
+  void* serial = nullptr;
+  void* ordered = nullptr;
+  void* profiled = nullptr;
+  bool effects = false;
+  bool rawResult = false;  // f32 result leaves are their original 32-bit words
+};
 }  // namespace gpu
 
 // The unit of a gpu fn (by its qualified symbol) the program has, or null (wgsl.cpp).
-std::shared_ptr<const gpu::Unit> gpuUnitOf(int sym, void** cpuCode = nullptr, void** dispatchCode = nullptr,
-                                          void** serialDispatchCode = nullptr, bool* cpuEffects = nullptr,
-                                          void** orderedDispatchCode = nullptr);
+std::shared_ptr<const gpu::Unit> gpuUnitOf(int sym, gpu::CpuEntries* cpu = nullptr);

@@ -23,6 +23,12 @@ try { dispatch(words, 4, 6) }
 catch e { print(e.has("index 6 of a storage list of 6")) }  // expect: true
 print(words)  // expect: u32s[22, 24, 26, 28, 14, 24, 16, 8, 9]
 
+var separate = {a: u32s([1, 2, 3, 4, 5, 6, 7, 8]), b: u32s(6)}
+try { gpuDispatch(shift, {workgroups: 2, groups: {Words: separate}, lanes: 4}) }
+catch e { print(e.has("index 6 of a storage list of 6")) }  // expect: true
+print(separate.a)  // expect: u32s[22, 24, 26, 28, 5, 6, 7, 8]
+print(separate.b)  // expect: u32s[11, 12, 13, 14, 15, 16]
+
 gpu compute(4) fn branch(id: ComputeIn, io: Words) {
   var seed = io.a[id.x]
   if (id.x & 1) == 0 {
@@ -61,6 +67,27 @@ words = u32s([1, 2, 3, 4, 5, 6, 7, 8, 9])
 gpuDispatch(loop, {workgroups: 2, groups: {Words: {a: words.as(u32s, 0, 8), b: words.as(u32s, 4, 8)}}, threads: 1, lanes: 4})
 print(words)  // expect: u32s[22, 117, 116, 58, 118, 99, 98, 48, 47]
 
+gpu compute(4) fn localStage(id: ComputeIn, io: Words) {
+  var weights = u32s(3)
+  weights[id.x % 3] = io.a[id.x] + 10
+  io.b[id.x] = weights[id.x % 3]
+  io.a[id.x] = io.b[id.x] * 2
+}
+words = u32s([1, 2, 3, 4, 5])
+gpuDispatch(localStage, {workgroups: 1, groups: {Words: {a: words.as(u32s, 0, 4), b: words.as(u32s, 4, 4)}}, lanes: 4})
+print(words)  // expect: u32s[22, 24, 26, 28, 14]
+
+gpu compute(4) fn localFault(id: ComputeIn, io: Words) {
+  var weights = u32s(2)
+  io.a[id.x] += 10
+  weights[id.x % 3] = io.b[id.x]
+  io.b[id.x] = weights[0]
+}
+words = u32s([1, 2, 3, 4, 5])
+try { gpuDispatch(localFault, {workgroups: 1, groups: {Words: {a: words.as(u32s, 0, 4), b: words.as(u32s, 4, 4)}}, lanes: 4}) }
+catch e { print(e.has("index 2 of a list of 2")) }  // expect: true
+print(words)  // expect: u32s[11, 12, 13, 14, 5]
+
 gpu fn score(io: Words, i: u32, seed: u32): u32 {
   var value = io.b[i] * 2
   return value + seed
@@ -76,8 +103,11 @@ print(words)  // expect: u32s[23, 26, 29, 32, 14]
 
 type Floats = {a: storage<list<f32>>, b: storage<list<f32>>}
 gpu compute(4) fn floatShift(id: ComputeIn, io: Floats) {
-  io.b[id.x] = io.a[id.x] * 2.0
-  io.a[id.x] = f32FromBits(f32Bits(io.b[id.x] + 0.0))
+  var value = io.a[id.x]
+  if value > 0.0 { value = -(-value) }
+  io.b[id.x] = value * 2.0
+  var shifted = io.b[id.x]
+  io.a[id.x] = f32FromBits(f32Bits(shifted + 0.0))
 }
 fn floatWords(profile) {
   var bits = u32s([0x7fa12345, 0xffc12345, 0x80000000, 0x3f800000, 0x40000000])
@@ -110,3 +140,141 @@ words = u32s([1, 2, 3, 4, 5, 6, 7, 8, 9])
 try { shadeWords(words, 6) }
 catch e { print(e.has("texel (6, 0) of a texture whose level is smaller")) }  // expect: true
 print(words)  // expect: u32s[1, 11, 12, 13, 14, 6, 7, 8, 9]
+
+type Record = {tag: u32, total: u64}
+type Records = {a: storage<list<Record>>, b: storage<list<Record>>}
+gpu compute(4) fn records(id: ComputeIn, io: Records) {
+  io.b[id.x] = {tag: io.a[id.x].tag + 10, total: io.a[id.x].total + u64(100)}
+  io.a[id.x].tag = io.b[id.x].tag * 2
+}
+var packed = u32s([1, 100, 31, 0, 2, 101, 32, 0, 3, 102, 33, 0, 4, 103, 34, 0, 5, 104, 35, 0])
+var recordsIo = {a: packed.as(u8s, 0, 64), b: packed.as(u8s, 16, 64)}
+gpuDispatch(records, {workgroups: 1, groups: {Records: recordsIo}, lanes: 4})
+print(packed)  // expect: u32s[22, 100, 31, 0, 24, 101, 131, 0, 26, 102, 132, 0, 28, 103, 133, 0, 14, 104, 134, 0]
+
+type FloatRecord = {key: u32, uv: vec2f}
+type FloatRecords = {a: storage<list<FloatRecord>>, b: storage<list<FloatRecord>>}
+gpu compute(4) fn copyFloats(id: ComputeIn, io: FloatRecords) {
+  var even = (id.x & 1) == 0
+  io.b[id.x] = {key: even ? io.a[id.x].key : io.a[id.x].key + 10, uv: even ? io.a[id.x].uv : io.a[id.x].uv.yx}
+  io.a[id.x].key = io.b[id.x].key * 2
+}
+var packedFloats = u32s([
+  1, 100, 0x7fa12345, 0x80000000,
+  2, 101, 0xffa12345, 0x7fc12345,
+  3, 102, 0x7f800000, 0x3f800000,
+  4, 103, 0xffc12345, 0xff800000,
+  5, 104, 0, 0
+])
+var floatRecords = {a: packedFloats.as(u8s, 0, 64), b: packedFloats.as(u8s, 16, 64)}
+gpuDispatch(copyFloats, {workgroups: 1, groups: {FloatRecords: floatRecords}, lanes: 4})
+print(packedFloats)  // expect: u32s[2, 100, 2141266757, 2147483648, 24, 101, 2141266757, 2147483648, 6, 102, 2143363909, 4288750405, 28, 103, 2139095040, 1065353216, 14, 104, 4286578688, 4290847557]
+
+type ScalarAlias = {head: storage<u32>, rest: storage<list<u32>>}
+gpu compute(4) fn scalarAlias(id: ComputeIn, io: ScalarAlias) {
+  io.head = io.rest[id.x] + 10
+  io.rest[id.x] = io.head + id.x
+  io.head = io.rest[id.x] * 2
+}
+words = u32s([1, 2, 3, 4])
+gpuDispatch(scalarAlias, {workgroups: 1, groups: {ScalarAlias: {head: words.as(u32s, 0, 1), rest: words}}, lanes: 4})
+print(words)  // expect: u32s[34, 15, 16, 17]
+
+gpu compute(4) fn matched(id: ComputeIn, io: Words) {
+  match io.a[id.x] % 2 {
+    1 { io.b[id.x] = io.a[id.x] + 10 }
+    0 { io.b[id.x] = io.a[id.x] + 20 }
+  }
+  io.a[id.x] = io.b[id.x] * 2
+}
+words = u32s([1, 2, 3, 4, 5])
+gpuDispatch(matched, {workgroups: 1, groups: {Words: {a: words.as(u32s, 0, 4), b: words.as(u32s, 4, 4)}}, lanes: 4})
+print(words)  // expect: u32s[22, 62, 26, 66, 33]
+
+gpu compute(4) fn gatherScatter(id: ComputeIn, io: Words) {
+  io.b[3 - id.x] = io.a[3 - id.x] + 10
+  io.a[id.x] = io.b[id.x] * 2
+}
+words = u32s([1, 2, 3, 4, 5])
+gpuDispatch(gatherScatter, {workgroups: 1, groups: {Words: {a: words.as(u32s, 0, 4), b: words.as(u32s, 4, 4)}}, lanes: 4})
+print(words)  // expect: u32s[22, 24, 26, 28, 14]
+
+gpu compute(4) fn distantScatter(id: ComputeIn, io: Words) {
+  io.a[id.x + 4] = io.b[(id.x + 3) % 4] + 10
+  io.b[id.x] = io.a[(id.x + 1) % 4 + 4] * 2
+}
+words = u32s([1, 2, 3, 4, 5, 6, 7, 8])
+gpuDispatch(distantScatter, {workgroups: 1, groups: {Words: {a: words, b: words.as(u32s, 16, 4)}}, lanes: 4})
+print(words)  // expect: u32s[1, 2, 3, 4, 30, 32, 34, 36]
+
+type InPlace = {data: storage<list<u32>>}
+gpu compute(4) fn reverseGroup(id: ComputeIn, io: InPlace) {
+  io.data[id.x] = io.data[3 - id.x]
+}
+words = u32s([1, 2, 3, 4])
+gpuDispatch(reverseGroup, {workgroups: 1, groups: {InPlace: {data: words}}, lanes: 4})
+print(words)  // expect: u32s[4, 3, 2, 1]
+
+var ordinary = [1, 2, 3, 4]
+gpuDispatch(reverseGroup, {workgroups: 1, groups: {InPlace: {data: ordinary}}, lanes: 4})
+print(ordinary)  // expect: [4, 3, 2, 1]
+
+gpu compute(4) fn invalidList(id: ComputeIn, io: Words) {
+  io.a[id.x] = 10 + id.x
+  io.b[id.x] = io.b[id.x] + io.a[id.x == 0 ? 8 : id.x]
+}
+var lists = {a: [1, 2, 3, 4], b: [1, 2, "bad", 4]}
+try { gpuDispatch(invalidList, {workgroups: 1, groups: {Words: lists}, lanes: 4}) }
+catch e { print(e.has("Words.b[i] is a u32")) }  // expect: true
+print(lists.a)  // expect: [10, 11, 12, 13]
+print(lists.b[2])  // expect: bad
+
+gpu compute(2, 2) fn gridShift(id: ComputeIn, io: Words) {
+  var index = id.x + 4 * id.y + 8 * id.z
+  io.b[index] = io.a[index] + 10
+  io.a[index] = io.b[index] + id.local
+}
+words = u32s(17)
+for i in 0..17 { words[i] = i + 1 }
+gpuDispatch(gridShift, {workgroups: [2, 1, 2], groups: {Words: {a: words.as(u32s, 0, 16), b: words.as(u32s, 4, 16)}}, lanes: 4})
+print(words)  // expect: u32s[11, 13, 22, 15, 14, 19, 28, 21, 28, 21, 30, 23, 22, 27, 36, 29, 26]
+
+gpu compute(2) fn slabShift(id: ComputeIn, io: Words) {
+  var index = id.x + 2 * id.y + 4 * id.z
+  io.b[index] = io.a[index] + 10
+  io.a[index] = io.b[index] + id.local
+}
+words = u32s([1, 2, 3, 4, 5, 6, 7, 8, 9])
+gpuDispatch(slabShift, {workgroups: [1, 2, 2], groups: {Words: {a: words.as(u32s, 0, 8), b: words.as(u32s, 4, 8)}}, lanes: 4})
+print(words)  // expect: u32s[11, 13, 13, 15, 24, 17, 17, 19, 18]
+
+gpu compute(4) fn gatherFault(id: ComputeIn, io: Words) {
+  io.a[id.x] = io.a[id.x] + 10
+  io.b[id.x] = io.a[id.x == 2 ? 9 : id.x] + io.b[id.x == 0 ? 8 : id.x]
+}
+words = u32s([1, 2, 3, 4, 5])
+try {
+  gpuDispatch(gatherFault, {workgroups: 1, groups: {Words: {a: words.as(u32s, 0, 4), b: words.as(u32s, 4, 4)}}, lanes: 4})
+} catch e { print(e.has("index 9 of a storage list of 4")) }  // expect: true
+print(words)  // expect: u32s[11, 12, 13, 14, 5]
+
+gpu fn gatherAt(io: Words, i: u32): u32 { return io.a[i] }
+gpu compute(4) fn helperFault(id: ComputeIn, io: Words) {
+  io.a[id.x] += 10
+  io.b[id.x] = gatherAt(io, id.x == 2 ? 9 : id.x) + io.b[id.x == 0 ? 8 : id.x]
+}
+words = u32s([1, 2, 3, 4, 5])
+try {
+  gpuDispatch(helperFault, {workgroups: 1, groups: {Words: {a: words.as(u32s, 0, 4), b: words.as(u32s, 4, 4)}}, lanes: 4})
+} catch e { print(e.has("index 9 of a storage list of 4") && e.has("in gpu fn gatherAt")) }  // expect: true
+print(words)  // expect: u32s[11, 12, 13, 14, 5]
+
+gpu compute(4) fn scatterFault(id: ComputeIn, io: Words) {
+  io.b[id.x == 2 ? 9 : id.x] = io.a[id.x] + 10
+  io.a[id.x] = io.b[id.x] * 2
+}
+words = u32s([1, 2, 3, 4, 5])
+try {
+  gpuDispatch(scatterFault, {workgroups: 1, groups: {Words: {a: words.as(u32s, 0, 4), b: words.as(u32s, 4, 4)}}, lanes: 4})
+} catch e { print(e.has("index 9 of a storage list of 4")) }  // expect: true
+print(words)  // expect: u32s[1, 11, 12, 4, 5]

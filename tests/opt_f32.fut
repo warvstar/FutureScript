@@ -22,6 +22,13 @@ print([x, p.v, f32(16777217), num(x) * 2, x == 0.1, f32(1e40)])  // expect: [0.1
 fn same(a: f32, b) { var x = a if x != nil && x == b { return x == 0.1 } return false }
 for i in 0..3000 { same(0.1, 0.1) }
 print([same(0.1, 0.1), same(0.1, nil), same(0.1, 0.2)])  // expect: [true, false, false]
+fn inferredSum(start: f32, n) {
+  var t = start
+  for i in 0..n { t += 0.1 }
+  return t
+}
+for i in 0..3000 { inferredSum(0, 10) }
+print(inferredSum(0, 10))  // expect: 1.0000001192092896
 // in the optimizing tier (a64, x64) a chain of an f32's + - * / is computed in singles: the same bits as each step
 // rounded. Entered at a call, and at the loop's top (OSR); its value read as a number (a comparison, num(s), a list)
 fn chain(n, k: f32): f32 { var s: f32 = 0 for i in 0..n { s = s * k + 0.1 } return s }

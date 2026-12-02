@@ -1,10 +1,35 @@
 import "commands.fut" as c
 
-test "overlapping GPU dispatch uses compiled batches" {
+test "GPU dispatch preserves lane order in compiled batches" {
   var r = c.fut(["-v"], c.ROOT + "/tests/gpu_ordered.fut")
   var batches = 0
+  var faults = 0
+  var invalidElements = 0
   for line in c.lines(r.err) {
-    if line.has("ran ordered batches over overlapping storage") { batches += 1 }
+    if line.has("ran ordered GPU batches") { batches += 1 }
+    if line.has("ordered batch stopped at a bounds error") { faults += 1 }
+    if line.has("ordered batch stopped at an invalid storage element") { invalidElements += 1 }
   }
-  expect r.code == 0 && batches == 8
+  expect r.code == 0 && batches == 19 && faults == 6 && invalidElements == 1
+}
+
+test "GPU map uses compiled batches before a NaN or bounds error" {
+  var r = c.fut(["-v"], c.ROOT + "/tests/gpu_map.fut")
+  var ranges = 0
+  for line in c.lines(r.err) {
+    if line.has("ran compiled map batches") { ranges += 1 }
+  }
+  expect r.code == 0 && ranges >= 3
+}
+
+test "CPU draw compiles float attachments with exact bits and storage effects" {
+  var r = c.fut(["-v"], c.ROOT + "/tests/gpu_draw_bits.fut")
+  expect r.code == 0 && r.err.has("drew with compiled paintBits")
+}
+
+test "ordered CPU profiling matches the evaluator's source counts" {
+  var r = c.fut(["-v"], c.ROOT + "/tests/gpu_profile_ordered.fut")
+  var profiles = 0
+  for line in c.lines(r.err) { if line.has("profiled ordered GPU batches") { profiles += 1 } }
+  expect r.code == 0 && r.out == "true\ntrue\n" && profiles == 2
 }

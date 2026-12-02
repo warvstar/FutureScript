@@ -658,17 +658,33 @@ struct Compiler : Gen, Namespaces {
   uint64_t callResult(const Tok& first) {
     return !tiering && lastCall.from == first.p && lastCall.to == prevEnd ? resultType(symName(lastCall.sym)) : 0;
   }
-  // Might the rest of the enclosing block (from cur) assign to sym? (conservative: any `sym =` or `sym op=` in it)
-  bool assignedLater(int sym) {
+  static bool simpleOperandEnd(const Tok& next, int precedence) {
+    return next.t != '.' && next.t != T_OPT_DOT && next.t != T_POW &&
+        ((next.t != '(' && next.t != '[') || next.nl) && prec(next.t) <= precedence;
+  }
+  // A fixed-width local can keep its kind through a compound assignment with a
+  // literal that fits. A plain assignment or an unknown operand can change it.
+  bool assignedLater(int sym, char machine = 0) {
     Lexer s = lx;
     int d = 0;
+    bool closure = false, compound = false;
     for (Tok p = cur, n; p.t != T_EOF && p.t != T_ERR; p = n) {
       if (p.t == '{') d++;
-      else if (p.t == '}' && d-- == 0) return false;
+      else if (p.t == '}' && d-- == 0) break;
       n = s.next();
-      if (p.t == T_ID && p.sym == sym && (n.t == '=' || (n.t >= T_ADDEQ && n.t <= T_DIVEQ))) return true;
+      closure |= machine && ((p.t == T_ID && (p.sym == K_fn || p.sym == S_handle)) || (p.t == '-' && n.t == '>'));
+      if (p.t != T_ID || p.sym != sym) continue;
+      if (n.t == '=') return true;
+      if (n.t < T_ADDEQ || n.t > T_DIVEQ) continue;
+      if (!machine || closure) return true;
+      Lexer tail = s;
+      Tok value = tail.next(), end = tail.next();
+      if (value.t != T_NUM || !simpleOperandEnd(end, 0)) return true;
+      if ((machine == 'w' || machine == 'j') && !numeric::fits(value.n, machine == 'w' ? numeric::U32 : numeric::I32))
+        return true;
+      compound = true;
     }
-    return false;
+    return compound && closure;
   }
   uint64_t resultType(const std::string& q) { return paramType(q, (size_t)-1); }  // its declared result's (0: none)
   void readTypes(Span& sp) {
@@ -993,7 +1009,8 @@ struct Compiler : Gen, Namespaces {
     return a.t == T_ID && a.sym == fast && b.t == T_ID && b.sym == K_fn && !b.nl;
   }
   void slow(const char* p, int line, const char* code, std::string msg, int path = 0) {
-    if (F && F->slowNotes && !tiering) slows.push_back({At{p, line, file, srcStart}, code, std::move(msg), path, F->fast});
+    // Shader types and fallbacks are reported after the GPU unit is built.
+    if (F && F->slowNotes && !tiering && !gpuBody) slows.push_back({At{p, line, file, srcStart}, code, std::move(msg), path, F->fast});
   }
   void reportSlows() {
     for (auto& s : slows) {
@@ -2999,7 +3016,7 @@ struct Compiler : Gen, Namespaces {
   int simpleOperand(int p) {
     if (!at(T_NUM) && !(at(T_ID) && cur.sym >= NKW)) return 0;
     Tok n = peek();
-    if (n.t == '.' || n.t == T_OPT_DOT || n.t == T_POW || ((n.t == '(' || n.t == '[') && !n.nl) || prec(n.t) > p) return 0;
+    if (!simpleOperandEnd(n, p)) return 0;
     if (at(T_NUM) && wideLit(cur, false, wantWide, false)) return 0;  // (exact: a u64 of its own, primary()'s)
     if (at(T_NUM)) return hasLit = true, lit = cur.n, rKind = lit == std::trunc(lit) ? 'l' : 'f', next(), 2;
     LV v = resolve(F, cur.sym);
@@ -3195,7 +3212,7 @@ struct Compiler : Gen, Namespaces {
           bool num = init ? expr(1, inherit || checked ? &vpath : nullptr) : (imm(0, NIL), false);
           char initKind = ek;
           char inferredNumber = inherit && !gpuBody && (initKind == 'w' || initKind == 'j' || initKind == 'g' || initKind == 'h') &&
-                                !assignedLater(s) ? initKind : 0;
+                                !assignedLater(s, initKind) ? initKind : 0;
           int valueKindHint = 0;
           if (!ty.code && init) {
             valueKindHint = vectorShape(initKind);

@@ -45,3 +45,23 @@ fn longI(n) { var i: i32 = 2147483000 var c = 0 var s = 0.5 while c < n { s = s 
 fn longU(n) { var k: u32 = 5 var z: i32 = -0 var c = 0 while c < n { k -= 3 c += 1 } return [k, z, c] }
 print(longI(400000))  // expect: [-2147084296, 2]
 print(longU(400000))  // expect: [4293767301, -0, 400000]
+
+fn inferredCounter(start: u32, n) {
+  var count = start
+  for i in 0..n { count += 1 }
+  return count
+}
+fn dynamicCounter(start: u32, step) {
+  var count = start
+  count += step
+  return count
+}
+fn replacedCounter(start: u32) {
+  var count = start
+  count += 1
+  count = "done"
+  return count + "!"
+}
+print(inferredCounter(4294967295, 2))  // expect: 1
+for i in 0..3000 { inferredCounter(4294967295, 2) dynamicCounter(4294967295, 1) }
+print([inferredCounter(4294967295, 2), dynamicCounter(4294967295, 1), dynamicCounter(1, "x"), replacedCounter(4294967295)])  // expect: [1, 4294967296, "1x", "done!"]
