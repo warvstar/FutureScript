@@ -571,21 +571,41 @@ struct CpuLowering {
     return n.ty == V4 ? floatParts(result, 4) : Value{result};
   }
   int scalarExpression(int index) { return expression(index).front(); }
-  // Lower bit-preserving operations in integer registers. Widening a signaling NaN to f64 would quiet it.
-  bool canReadFloatBits(int index) {
+  bool constantFloat(int index) const {
     const Node& n = unit.nodes[index];
-    if (n.ty != F32 || unit.folds[index]) return false;
+    return n.ty == F32 && (n.op == LIT || n.op == GVAR || unit.folds[index]);
+  }
+  bool finiteFloatConstant(int index) const {
+    return constantFloat(index) && std::isfinite(std::bit_cast<double>(cpuScalarConstant(unit, index)));
+  }
+  // Lower bit-preserving operations in integer registers. Widening a signaling NaN to f64 would quiet it.
+  bool canReadFloatBits(int index, bool observed = false) {
+    const Node& n = unit.nodes[index];
+    if (n.ty != F32) return false;
+    if (constantFloat(index)) return observed;
     if (n.op == BUILTIN && n.a == B_FROM_BITS) return true;
-    if (n.op == NEG) return canReadFloatBits(unit.kid(n, 0));
-    if (n.op == SELECT) return canReadFloatBits(unit.kid(n, 1)) && canReadFloatBits(unit.kid(n, 2));
+    if (n.op == NEG) return canReadFloatBits(unit.kid(n, 0), observed);
+    if (n.op == SELECT) return canReadFloatBits(unit.kid(n, 1), observed) && canReadFloatBits(unit.kid(n, 2), observed);
+    if (observed && n.op == BIN) {
+      int left = unit.kid(n, 0), right = unit.kid(n, 1), op = operatorOf(n.a);
+      // A finite operand leaves only one incoming payload to propagate.
+      return op >= O_ADD && op <= O_MOD && (finiteFloatConstant(left) || finiteFloatConstant(right)) &&
+          canReadFloatBits(left, true) && canReadFloatBits(right, true);
+    }
     return scalarF32Storage(index).buffer != nullptr;
   }
   int readFloatBits(int index) {
     if (!supported || --remaining < 0) return unsupported();
     const Node& n = unit.nodes[index];
     ir.line = n.line;
+    if (constantFloat(index))
+      return integer(std::bit_cast<uint32_t>((float)std::bit_cast<double>(cpuScalarConstant(unit, index))));
     if (n.op == BUILTIN) return scalarExpression(unit.kid(n, 0));
     if (n.op == NEG) return bits(O_BXOR, readFloatBits(unit.kid(n, 0)), integer(0x80000000));
+    if (n.op == BIN) {
+      int left = readFloatBits(unit.kid(n, 0)), right = readFloatBits(unit.kid(n, 1));
+      return helper(H_GPUMATH, {left, right, integer(n.b), integer(MATH_F32_BITS | n.a)});
+    }
     if (n.op == SELECT) {
       int other = test(scalarExpression(unit.kid(n, 0)));
       return choose(other, [&] { return readFloatBits(unit.kid(n, 1)); },
@@ -852,7 +872,7 @@ struct CpuLowering {
         }
         if (n.a == B_BITS || n.a == B_FROM_BITS) {
           int operand = unit.kid(n, 0);
-          if (n.a == B_BITS && canReadFloatBits(operand)) return {readFloatBits(operand)};
+          if (n.a == B_BITS && canReadFloatBits(operand, true)) return {readFloatBits(operand)};
           if (invocation >= 0) return unsupportedValue("dispatch uses a bitcast that can expose an f32 NaN payload");
           int v = one(0);
           // The evaluator retains the original f32 NaN bits, including signaling payloads.
@@ -1240,7 +1260,7 @@ struct CpuLowering {
         }
         Buffer* buffer = dst.op == INDEX ? storage(unit.nodes[unit.kid(dst, 0)]) : nullptr;
         if (!buffer || buffer->binding.uniform || buffer->binding.layout.leaves.size() != 1) return unsupported();
-        bool raw = dst.ty == F32 && canReadFloatBits(rhs);
+        bool raw = dst.ty == F32 && canReadFloatBits(rhs, true);
         if (!raw && !isInt(dst.ty) && !isWide(dst.ty)) return unsupported();
         lanes(active, [&] {
           int value = raw ? readFloatBits(rhs) : scalarExpression(rhs);

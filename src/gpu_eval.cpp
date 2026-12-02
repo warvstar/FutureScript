@@ -4442,6 +4442,8 @@ V rt_gpuTexture(V* args, uint64_t mode) {
 }
 
 V rt_gpumath(V a, V b, V c, V op) {
+  if (op & gpu::MATH_F32_BITS)
+    return gpu::B(gpu::Run::arith((int)(op & 255), c != 0, gpu::F((u32)a), gpu::F((u32)b)));
   if (op == gpu::MATH_TABLE) {
     const auto& u = *(const gpu::Unit*)(uintptr_t)a;
     return gpu::cpuTableConstant(u.tables[(size_t)b], (size_t)c);

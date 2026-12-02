@@ -586,8 +586,8 @@ Step 5, compiled GPU calls and dispatch
   preserving shared reference behavior for lists and maps. They also support images, texture tables, and samplers.
   Dispatches accept const and immediate parameters. Dynamic indices retain their source-located bounds errors.
 - Scalar storage bitcasts preserve raw f32 bits through packed reads, writes, selection and negation, including
-  record fields and serial gathers. Other pure calls with bitcasts use the evaluator when a NaN payload needs
-  to be preserved.
+  record fields and serial gathers. Observed scalar arithmetic with a finite constant operand also preserves
+  the evaluator's rounding and NaN payload in compiled bitcasts and ordered stores.
 - Draws that combine storage writes with floating-point attachments, more general overlapping writes, other storage layouts,
   dispatch bitcasts after arbitrary floating-point expressions and functions beyond the compiler's size limit still use the existing evaluators.
   This includes texture levels backed by the same bytes a dispatch writes.
