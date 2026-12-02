@@ -151,7 +151,7 @@ anything breaks.
    fields) in `bench/run.fut`, native and wasm.
 2. **Notes and `fast fn`.** `warn()` at the points where the plain compiler picks a slow path, under `editorCheck`
    only (tiering compiles functions again), with std's notes filtered as `checkGpu` does (`compile.cpp:4164`). Codes
-   in `errors.cpp`; tests in `tests/specs/codes.fut` and `tests/lsp_test.py`.
+   in `errors.cpp`; tests in `tests/specs/codes.fut` and `tests/cli/lsp_test.fut`.
 3. **Machine scalars (the breaking step).**
    - First, before any meaning changes: the shared numeric rules module, with `Tr` moved onto it unchanged, and the
      conformance test (typed expressions run four ways: plain tier 1, the optimizing tier, the gpu interpreter, and
@@ -255,7 +255,7 @@ Step 2, done: notes and `fast fn`.
   class, `push` and `self` aside), `slow-alloc` (list and map literals, closures, interpolation). A note that hangs on
   a static type waits for `checkClasses()` and is dropped when the type turns out known (`reportSlows()`).
 - `fast fn` (contextual, as `gpu`; `pub fast fn` too) makes its notes errors, in every compile, not only check
-  (`tests/specs/codes.fut`; the LSP's in `tests/lsp_test.py`). Lambdas, tests and tiering's recompiles say nothing.
+  (`tests/specs/codes.fut`; the LSP's in `tests/cli/lsp_test.fut`). Lambdas, tests and tiering's recompiles say nothing.
 - `slow-scalar` reports typed stores that prevent buffer-loop vectorization. See step 6 below.
 
 Step 3, under way:

@@ -735,11 +735,11 @@ fn main() {
   }
   var jobs = wanted(testJobs(exe), a.slice(2, len(a)))
   var results = runAll(jobs, cores())
-  // the hot reloads are timed: one that failed under the whole run's load is run again alone before it counts
+  // Timed tests can miss their targets under the whole run's load. Retry them alone.
+  var timed = ["hot/hot_test.fut", "split: hot/hot_test.fut", "cli/causal_test.fut", "commands/profile_test.fut"]
   var retried = []
   for i in 0..len(jobs) {
-    var label = jobs[i].name
-    if !results[i][1] && (label == "hot/hot_test.fut" || label == "split: hot/hot_test.fut") {
+    if !results[i][1] && has(timed, jobs[i].name) {
       retried.push(results[i][0])
       results[i] = runAll([jobs[i]], 1)[0]
     }
