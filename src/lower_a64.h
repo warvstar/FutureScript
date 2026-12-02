@@ -766,67 +766,81 @@ struct Lower : Alloc {
         else dimm(reg[j], loop.nodes[j].k), splat(reg[j], reg[j]);
       }
     dimm(19, 0x7ff8000000000000ull), splat(19, 19);
-    E(subi(2, 1, lanes));
-    int top = (int)k.c.size();
-    E(cmp(0, 2)), exits.push_back(E(bcond(GT)));
-    E(ldrw(16, 28, 0)), exits.push_back(E(cbzw(16) | 1u << 24));
-    for (size_t j = 0; j < loop.nodes.size(); ++j) {
-      const VN& n = loop.nodes[j];
-      u32 d = reg[j];
-      switch (n.op) {
-        case VN::LOAD: {
-          addr(16, (int)n.k, 0);
-          if (!loop.single && n.sub == 'f')
-            E(ldrdi(d, 16, 0)), E(0x0e617800 | d << 5 | d);  // fcvtl
-          else E(0x3dc00000 | 16 << 5 | d);  // ldr q
-          if (canonical[j]) {
-            E(0x4e20e400 | wide | d << 16 | d << 5 | 17);  // ordered lanes
-            E(0x6ee01c00 | 17 << 16 | 19 << 5 | d);        // replace NaN lanes
-          }
-          break;
-        }
-        case VN::STORE:
-          addr(16, (int)n.k, 0);
-          if (!loop.single && n.sub == 'f')
-            E(0x0e616800 | reg[n.a] << 5 | 17), E(strdi(17, 16, 0));  // fcvtn
-          else if (n.c < 0) E(0x3d800000 | 16 << 5 | reg[n.a]);  // str q
-          else {
-            if (n.b >= 0 && !canonical[n.b]) {
-              E(0x4ea01c00 | reg[n.c] << 16 | reg[n.c] << 5 | 17);
-              E(0x6e601c00 | reg[n.b] << 16 | reg[n.a] << 5 | 17);  // bsl with original bytes
-            } else {
-              E(0x3dc00000 | 16 << 5 | 17);
-              E(0x6ea01c00 | reg[n.c] << 16 | reg[n.a] << 5 | 17);  // replace active lanes
+    for (int b = 0; b < loop.nbase; ++b) addr(base[b], b, 0);
+    auto packet = [&](int copy) {
+      for (size_t j = 0; j < loop.nodes.size(); ++j) {
+        const VN& n = loop.nodes[j];
+        u32 d = reg[j];
+        switch (n.op) {
+          case VN::LOAD: {
+            u32 off = (copy * lanes) << scale[n.k], b = base[n.k];
+            if (!loop.single && n.sub == 'f')
+              E(ldrdi(d, b, off)), E(0x0e617800 | d << 5 | d);  // fcvtl
+            else E(0x3dc00000 | (off / 16) << 10 | b << 5 | d);  // ldr q
+            if (canonical[j]) {
+              E(0x4e20e400 | wide | d << 16 | d << 5 | 17);  // ordered lanes
+              E(0x6ee01c00 | 17 << 16 | 19 << 5 | d);        // replace NaN lanes
             }
-            E(0x3d800000 | 16 << 5 | 17);
+            break;
           }
-          break;
-        case VN::CMP: {
-          static constexpr u32 op[] = {0x4e20e400, 0x4e20e400, 0x6ea0e400, 0x6e20e400, 0x6ea0e400, 0x6e20e400};
-          u32 a = reg[n.a], b = reg[n.b];
-          if (n.sub == O_LT || n.sub == O_LE) std::swap(a, b);
-          E(op[n.sub - O_EQ] | wide | b << 16 | a << 5 | d);
-          if (n.sub == O_NE) E(0x6e205800 | d << 5 | d);
-          break;
+          case VN::STORE: {
+            u32 off = (copy * lanes) << scale[n.k], b = base[n.k];
+            u32 qaddr = (off / 16) << 10 | b << 5;
+            if (!loop.single && n.sub == 'f')
+              E(0x0e616800 | reg[n.a] << 5 | 17), E(strdi(17, b, off));  // fcvtn
+            else if (n.c < 0) E(0x3d800000 | qaddr | reg[n.a]);  // str q
+            else {
+              if (n.b >= 0 && !canonical[n.b]) {
+                E(0x4ea01c00 | reg[n.c] << 16 | reg[n.c] << 5 | 17);
+                E(0x6e601c00 | reg[n.b] << 16 | reg[n.a] << 5 | 17);  // bsl with original bytes
+              } else {
+                E(0x3dc00000 | qaddr | 17);
+                E(0x6ea01c00 | reg[n.c] << 16 | reg[n.a] << 5 | 17);  // replace active lanes
+              }
+              E(0x3d800000 | qaddr | 17);
+            }
+            break;
+          }
+          case VN::CMP: {
+            static constexpr u32 op[] = {0x4e20e400, 0x4e20e400, 0x6ea0e400, 0x6e20e400, 0x6ea0e400, 0x6e20e400};
+            u32 a = reg[n.a], b = reg[n.b];
+            if (n.sub == O_LT || n.sub == O_LE) std::swap(a, b);
+            E(op[n.sub - O_EQ] | wide | b << 16 | a << 5 | d);
+            if (n.sub == O_NE) E(0x6e205800 | d << 5 | d);
+            break;
+          }
+          case VN::AND: E(0x4e201c00 | reg[n.b] << 16 | reg[n.a] << 5 | d); break;
+          case VN::ANDN: E(0x4e601c00 | reg[n.a] << 16 | reg[n.b] << 5 | d); break;
+          case VN::OR: E(0x4ea01c00 | reg[n.b] << 16 | reg[n.a] << 5 | d); break;
+          case VN::SEL:
+            E(0x4ea01c00 | reg[n.a] << 16 | reg[n.a] << 5 | d);  // copy the mask
+            E(0x6e601c00 | reg[n.c] << 16 | reg[n.b] << 5 | d);  // bsl
+            break;
+          case VN::BIN: {
+            static constexpr u32 op[] = {0x4e20d400, 0x4ea0d400, 0x6e20dc00, 0x6e20fc00};
+            E(op[n.sub] | wide | reg[n.b] << 16 | reg[n.a] << 5 | d);
+            break;
+          }
+          case VN::NEG: E(0x6ea0f800 | wide | reg[n.a] << 5 | d); break;
+          case VN::SQRT: E(0x6ea1f800 | wide | reg[n.a] << 5 | d); break;
+          default: break;
         }
-        case VN::AND: E(0x4e201c00 | reg[n.b] << 16 | reg[n.a] << 5 | d); break;
-        case VN::ANDN: E(0x4e601c00 | reg[n.a] << 16 | reg[n.b] << 5 | d); break;
-        case VN::OR: E(0x4ea01c00 | reg[n.b] << 16 | reg[n.a] << 5 | d); break;
-        case VN::SEL:
-          E(0x4ea01c00 | reg[n.a] << 16 | reg[n.a] << 5 | d);  // copy the mask
-          E(0x6e601c00 | reg[n.c] << 16 | reg[n.b] << 5 | d);  // bsl
-          break;
-        case VN::BIN: {
-          static constexpr u32 op[] = {0x4e20d400, 0x4ea0d400, 0x6e20dc00, 0x6e20fc00};
-          E(op[n.sub] | wide | reg[n.b] << 16 | reg[n.a] << 5 | d);
-          break;
-        }
-        case VN::NEG: E(0x6ea0f800 | wide | reg[n.a] << 5 | d); break;
-        case VN::SQRT: E(0x6ea1f800 | wide | reg[n.a] << 5 | d); break;
-        default: break;
       }
-    }
-    E(addi(0, 0, lanes)), patchTo(E(B), top);
+    };
+    auto batches = [&](int copies) {
+      int count = lanes * copies;
+      E(subi(2, 1, count));
+      int top = (int)k.c.size();
+      E(cmp(0, 2));
+      int shortBatch = E(bcond(GT));
+      E(ldrw(16, 28, 0)), exits.push_back(E(cbzw(16) | 1u << 24));
+      for (int c = 0; c < copies; ++c) packet(c);
+      for (int b = 0; b < loop.nbase; ++b) E(addi(base[b], base[b], count << scale[b]));
+      E(addi(0, 0, count)), patchTo(E(B), top);
+      patchHere(shortBatch);
+    };
+    batches(4);
+    batches(1);
     for (int exit : exits) patchHere(exit);
     restoreLive(saved);
     patchHere(small);
