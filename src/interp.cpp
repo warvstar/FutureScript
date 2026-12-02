@@ -13,7 +13,7 @@
 //    module the host instantiates (fut.js tryCallModule) that catches the fut tag and hands back its payload.
 //  - Suspension (JSPI): the interpreter is wasm, so fibers, sleep() and fetch() suspend through it as through
 //    compiled code.
-// Only the instructions gen_wasm.h and wasm.cpp emit are handled (plus the rest of the integer and f64 arithmetic);
+// Only the scalar instructions the compiler emits are handled (plus the rest of the integer and f64 arithmetic);
 // anything else stops with a message.
 #include "wasm.h"
 #include <alloca.h>
@@ -71,6 +71,7 @@ void skipImm(const uint8_t* c, u32& pc, uint8_t op) {  // past op's immediates
     case BR: case BR_IF: case CALL: case LOCAL_GET: case LOCAL_SET: case LOCAL_TEE: case GLOBAL_GET: case GLOBAL_SET: uleb(c, pc); break;
     case CALL_INDIRECT: case RETURN_CALL_INDIRECT: uleb(c, pc), uleb(c, pc); break;
     case I32_CONST: case I64_CONST: sleb(c, pc); break;
+    case F32_CONST: pc += 4; break;
     case F64_CONST: pc += 8; break;
     default:
       if (op >= 0x28 && op <= 0x3e) uleb(c, pc), uleb(c, pc);  // loads and stores: align, offset
@@ -152,6 +153,8 @@ template <class T> inline T ld(I a) { T v; memcpy(&v, (void*)(uintptr_t)a, sizeo
 template <class T> inline void st(I a, T v) { memcpy((void*)(uintptr_t)a, &v, sizeof v); }
 inline double fd(L x) { return std::bit_cast<double>(x); }
 inline L df(double d) { return std::bit_cast<L>(d); }
+inline float fs(L x) { return std::bit_cast<float>((I)x); }
+inline I sf(float f) { return std::bit_cast<I>(f); }
 
 // Runs from pc until the function returns (-1), execution leaves the control entry `base` (falls out of its end or
 // branches to it: 0), or a branch goes past it (1 + how many entries further out).
@@ -269,7 +272,12 @@ int run(Frame& fr, u32 pc, int base) {
       case GLOBAL_SET: uleb(c, pc), s--; break;  // ignored (see the top)
       case I32_CONST: PUSH((I)(int32_t)sleb(c, pc)); break;
       case I64_CONST: PUSH(sleb(c, pc)); break;
+      case F32_CONST: { I v; memcpy(&v, c + pc, 4), pc += 4, PUSH(v); break; }
       case F64_CONST: { L v; memcpy(&v, c + pc, 8), pc += 8, PUSH(v); break; }
+      case F32_NEG: TOP = (I)TOP ^ 0x80000000u; break;
+      case F32_FLOOR: TOP = sf(std::floor(fs(TOP))); break;
+      case F32_SQRT: TOP = sf(std::sqrt(fs(TOP))); break;
+      case I64_EXTEND32_S: TOP = (L)(int64_t)(int32_t)(I)TOP; break;
       default:
         if (op >= 0x28 && op <= 0x3e) {  // memory
           uleb(c, pc);
@@ -326,7 +334,7 @@ int run(Frame& fr, u32 pc, int base) {
           break;
         }
         if (op >= 0x5b && op <= 0x60) {  // f32 comparisons
-          float b = std::bit_cast<float>((uint32_t)POP()), a = std::bit_cast<float>((uint32_t)POP());
+          float b = fs(POP()), a = fs(POP());
           bool r = op == 0x5b ? a == b : op == 0x5c ? a != b : op == 0x5d ? a < b : op == 0x5e ? a > b : op == 0x5f ? a <= b : a >= b;
           PUSH(r);
           break;
@@ -383,6 +391,11 @@ int run(Frame& fr, u32 pc, int base) {
           PUSH(r);
           break;
         }
+        if (op >= F32_ADD && op <= F32_ADD + O_DIV) {
+          float b = fs(POP()), a = fs(POP());
+          PUSH(sf(op == F32_ADD ? a + b : op == F32_ADD + O_SUB ? a - b : op == F32_ADD + O_MUL ? a * b : a / b));
+          break;
+        }
         if (op >= 0x99 && op <= 0x9f) {  // f64 unary
           double a = fd(TOP);
           TOP = df(op == 0x99 ? std::fabs(a) : op == 0x9a ? -a : op == 0x9b ? std::ceil(a) : op == 0x9c ? std::floor(a)
@@ -407,8 +420,8 @@ int run(Frame& fr, u32 pc, int base) {
           case 0xb8: TOP = df((double)(I)TOP); break;                      // f64.convert_i32_u
           case 0xb9: TOP = df((double)(int64_t)TOP); break;                // f64.convert_i64_s
           case 0xba: TOP = df((double)TOP); break;                         // f64.convert_i64_u
-          case 0xb6: TOP = (L)std::bit_cast<uint32_t>((float)fd(TOP)); break;  // f32.demote_f64
-          case 0xbb: TOP = df((double)std::bit_cast<float>((uint32_t)TOP)); break;  // f64.promote_f32
+          case F32_DEMOTE_F64: TOP = sf((float)fd(TOP)); break;
+          case F64_PROMOTE_F32: TOP = df((double)fs(TOP)); break;
           case 0xbd: case 0xbf: break;                                     // reinterpret: the same bits
           default: bad("instruction", op);
         }
