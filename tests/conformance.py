@@ -42,6 +42,8 @@ CASES = [
     ("f32_div", "a: f32, b: f32", "f32", "return a / b", [(1, 3), (6, 2), (1, 0)], "cpu"),
     ("f32_mod", "a: f32, b: f32", "f32", "return a % b", [(7.5, 2), (-7.5, 2), (0.3, 0.1)], "cpu"),
     ("f32_lit", "a: f32", "f32", "return a * 0.1 - 0.3", [(3,), (1e10,)], "cpu"),
+    ("f32_cmp", "a: f32", "u32", "var x = a if x == 0.1 { return 1 } return x < 0.1 ? 2 : 0", [(0.1,), (0.09,), (1,)], "same"),
+    ("u32_local", "a: u32", "u32", "var x = a return x + 1", [(4294967295,), (1,)], "same"),
     ("f32_loop", "a: f32, b: u32", "f32", "var s: f32 = a for i in 0..b { s = s * 1.5 + 0.1 } return s", [(0.2, 5), (1, 20)], "cpu"),
     ("f32_conv", "a: u32", "f32", "return f32(a) / 3", [(16777217,), (7,)], "cpu"),
     ("num_arith", "a: num, b: num", "num", "return a * b + 1", [(2, 3), (0.1, 0.2), (16777217, 1)], "split"),

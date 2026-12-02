@@ -1170,7 +1170,7 @@ struct Compiler : Gen, Namespaces {
   // meets anything but a number (a u64 too, without O_W64), so one side a number makes the other one; a u32's, i32's
   // or f32's operator takes only numbers. A u64's takes numbers and u64s: no proof.
   void proveOperands(int op, bool lnum, bool rnum, int lh, int rh) {
-    if (op <= O_MOD || op == O_EQ || op == O_NE || (op & O_W64)) return;  // arithmetic also takes an f32s (vectors): no proof
+    if (op <= O_MOD || (op & 31) == O_EQ || (op & 31) == O_NE || (op & O_W64)) return;  // equality also takes non-numbers
     if (op >= O_U32 || rnum) prove(lh);
     if (op >= O_U32 || lnum) prove(rh);
   }
@@ -1287,8 +1287,9 @@ struct Compiler : Gen, Namespaces {
     if (v.kind) return v.kind;
     if (v.k == LV_LOCAL || v.k == LV_GLOBAL || v.k == LV_CAP)
       if (char k = kindOfType(varType(F, v).first)) return k;
-    if (v.k == LV_LOCAL)  // an untyped local vecNf(...) made: a vector's, a hint (the optimizing tier checks it)
-      for (auto i = F->locals.rbegin(); i != F->locals.rend(); ++i) if (i->home == v.a) return vectorKind(i->vec);
+    if (v.k == LV_LOCAL)
+      for (auto i = F->locals.rbegin(); i != F->locals.rend(); ++i)
+        if (i->home == v.a) return i->inferredNumber ? i->inferredNumber : vectorKind(i->vec);
     if (v.k == LV_GLOBAL)
       if (auto it = vecGlobals.find(v.b); it != vecGlobals.end()) return vectorKind(it->second);
     return 0;
@@ -1357,7 +1358,7 @@ struct Compiler : Gen, Namespaces {
       if (intKind(o)) failAt(at.p, at.line, "@mix an f32 and %s don't mix: convert one (f32(k), or %s(x), which truncates)", aKind(o), kindName(o));
       if (op >= O_BAND) failAt(at.p, at.line, "@mix & | ^ << >> take whole numbers, and an f32 isn't one: convert it (u32(x) truncates)");
       res = cmp ? 0 : 'g';
-      return cmp ? op : op | O_F32;
+      return op | O_F32;
     }
     if (!intKind(l) && !(intKind(r) && !shift)) {
       res = !cmp && op <= O_MOD && plain(l) && plain(r) ? (l == 'l' && r == 'l' && op != O_DIV ? 'l' : 'n') : 0;
@@ -3083,9 +3084,9 @@ struct Compiler : Gen, Namespaces {
       nilCompare(op, lh, rt);
       if (op != O_EQ && op != O_NE) nilUse(lh, opTok.p, opTok.line, "an operator needs a value");
       if (!lk && !tiering && !gpuBody) heldMix(op, lh, rKind, opTok);
-      int kop = typedOp(op, lk, rKind, res, opTok);  // (a comparison: [mix] only; a u64's in rt_binop)
+      int kop = typedOp(op, lk, rKind, res, opTok);
       singleComparison();
-      if (kop & (O_W64 | O_F16)) op = kop;
+      if (kop != op) op = kop;
       else if (at('{') || at(T_AND) || at(T_OR)) {
         int rh = rHome;
         vecSides = vecKind(lk) | vecKind(rKind) << 4;
@@ -3093,7 +3094,7 @@ struct Compiler : Gen, Namespaces {
         vecSides = 0;
         return proveOperands(op, lnum, rnum, lh, rh), c;
       }
-      if (kop & O_W64) kindSides = sidesOf(lk, rKind);
+      kindSides = sidesOf(lk, rKind);
       vecSides = vecKind(lk) | vecKind(rKind) << 4;
       binop(op, lnum, rnum), kindSides = vecSides = 0, proveOperands(op, lnum, rnum, lh, rHome);
       lnum = false, lh = NOH;
@@ -3181,6 +3182,8 @@ struct Compiler : Gen, Namespaces {
           if (init) meet(ty.code);
           bool num = init ? expr(1, inherit || checked ? &vpath : nullptr) : (imm(0, NIL), false);
           char initKind = ek;
+          char inferredNumber = inherit && !gpuBody && (initKind == 'w' || initKind == 'j' || initKind == 'g' || initKind == 'h') &&
+                                !assignedLater(s) ? initKind : 0;
           int valueKindHint = 0;
           if (!ty.code && init) {
             valueKindHint = vectorShape(initKind);
@@ -3213,6 +3216,7 @@ struct Compiler : Gen, Namespaces {
             effAssigned(s);
             it->ty = ty.code, it->site = site, it->num = isNum;
             it->vec = (char)valueKindHint;
+            it->inferredNumber = inferredNumber;
             setNil(it->home, (ty.code & TY_OPT) && (!init || nilValue(v)));
             if (nav) {
               it->symbol = indexLocal(n, "var", written, it->symbol);
@@ -3225,6 +3229,7 @@ struct Compiler : Gen, Namespaces {
           char valueKind = initKind;
           F->locals.push_back({s, h, isNum, ty.code, site});
           F->locals.back().vec = (char)valueKindHint;
+          F->locals.back().inferredNumber = inferredNumber;
           F->locals.back().path = addPath(path, -1), F->locals.back().made = made;
           setNil(h, !tiering && (ty.code & TY_OPT) && (!init || nilValue(v)));
           if (!ty.code && init && !tiering) {  // untyped: what its value is known to be, for checks only (what runs is unchanged)

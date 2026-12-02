@@ -316,7 +316,7 @@ struct LambdaSite {
 };
 struct Fun {  // per-function emission state
   Code k;
-  struct Local { int sym, home; bool num = false; uint64_t ty = 0; int site = -1, symbol = -1, path = 0; bool made = false; char holds = 0; char vec = 0; };  // vec: an untyped one made by vecNf(...): N (v.x = e makes it a new vector; its kind a vector's)  // home: frame slot (>= 0) or arm64 register; symbol: editor declaration; made: holds a lambda made here (inferred effects)
+  struct Local { int sym, home; bool num = false; uint64_t ty = 0; int site = -1, symbol = -1, path = 0; bool made = false; char holds = 0; char vec = 0; char inferredNumber = 0; }; // inferredNumber: a fixed-width number from the initializer of a local with no further assignments
   std::vector<Local> locals;                          // num: always holds a number (a range loop variable); holds: an untyped one never assigned again holds a u64 ('Q') or i64 ('J'), for checks only
   std::vector<std::pair<int, LV>> caps;     // lambda captures: (sym, where it lives in the parent)
   Fun* parent = nullptr;

@@ -781,13 +781,14 @@ struct Gen : CState {
     if (op & O_F16) return add({.op = ir::HELPER, .sub = H_BINOP, .args = {a, b, rawK(op)}});
     if (op & O_W64) return wideOp(op, a, b, lnum, rnum);
     int base = op & 31;
-    if ((op & O_F32) == O_F32) {  // an f32's + - * / %: each side rounded, then each step (a string's +: rt_binop)
-      if (base > O_MOD || !(pass == 1 && speculate)) return -1;
+    if ((op & O_F32) == O_F32) {
+      if (!(pass == 1 && speculate)) return -1;
       auto side = [&](int v, bool num, bool f32) {  // (an f32's side: rounded already)
         v = num ? v : guardNum(v);
         return f32 ? f32Known(v) : f32Round(v);
       };
       int x = side(a, lnum, kindSides & 1), y = side(b, rnum, kindSides & 2);
+      if (base >= O_EQ && base <= O_GE) return add({.op = ir::BIN, .sub = (uint8_t)base, .flags = 3, .a = x, .b = y});
       auto f = [&](int o, int l, int r) { return add({.op = ir::FBIN, .ty = ir::NUM, .sub = (uint8_t)o, .a = l, .b = r}); };
       if (base == O_MOD) {  // x - y * floor(x / y), each step an f32's (rt.cpp's f32Binop; floor's exact)
         int q = f32Round(f(O_DIV, x, y));

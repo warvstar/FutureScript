@@ -725,7 +725,10 @@ static V typedBinop(V a, V b, uint64_t op) {
     if (is(a, K::Vec) || is(b, K::Vec) || ((o == O_EQ || o == O_NE) && (!isNum(a) || !isNum(b)))) return rt_binop(a, b, o);
     return floatBinop(a, b, o, true);
   }
-  if ((op & O_F32) == O_F32) return floatBinop(a, b, o);
+  if ((op & O_F32) == O_F32) {
+    if ((o == O_EQ || o == O_NE) && (!isNum(a) || !isNum(b))) return rt_binop(a, b, o);
+    return floatBinop(a, b, o);
+  }
   bool sign = op & O_I32;
   const char* ty = sign ? "i32" : "u32";
   auto side = [&](V v, const char* which) -> int64_t {

@@ -18,7 +18,10 @@ var x: f32 = 0.1
 class P { var v: f32 = 0 }
 var p = P()
 p.v = 1 / 3
-print([x, p.v, f32(16777217), num(x) * 2, x == 0.1, f32(1e40)])  // expect: [0.10000000149011612, 0.3333333432674408, 16777216, 0.20000000298023224, false, 1e309]
+print([x, p.v, f32(16777217), num(x) * 2, x == 0.1, f32(1e40)])  // expect: [0.10000000149011612, 0.3333333432674408, 16777216, 0.20000000298023224, true, 1e309]
+fn same(a: f32, b) { var x = a if x != nil && x == b { return x == 0.1 } return false }
+for i in 0..3000 { same(0.1, 0.1) }
+print([same(0.1, 0.1), same(0.1, nil), same(0.1, 0.2)])  // expect: [true, false, false]
 // in the optimizing tier (a64, x64) a chain of an f32's + - * / is computed in singles: the same bits as each step
 // rounded. Entered at a call, and at the loop's top (OSR); its value read as a number (a comparison, num(s), a list)
 fn chain(n, k: f32): f32 { var s: f32 = 0 for i in 0..n { s = s * k + 0.1 } return s }
