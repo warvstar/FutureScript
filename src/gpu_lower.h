@@ -559,7 +559,8 @@ struct CpuLowering {
             int one = isInt(n.ty) ? integer(1) : number(1);
             ir.write(indexSlot, arithmetic(O_ADD, ir.read(indexSlot), one, n.ty, false));
           }
-          if (invocation < 0) ir.add({.op = ir::POLL});
+          // Shader batches also run while the CPU rasterizer holds its scratch space.
+          if (invocation < 0 && !unit.fns.back().stage) ir.add({.op = ir::POLL});
           ir.jumpTo(head);
         }
         ir.seal(head);

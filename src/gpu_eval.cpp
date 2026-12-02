@@ -2079,22 +2079,25 @@ static std::vector<V>& callGroups(int i = 0) {
   if (!gs) gs = new std::vector<V>[4];
   return gs[i];
 }
+static V cpuLeaf(int t, uint64_t bits) {
+  if (t == BOOL) return boxb(bits != 0);
+  if (t == I32) return (V)(int64_t)(int32_t)bits;
+  if (t == U32 || isWide(t)) return bits;
+  double value = F((W)bits);
+  return std::isnan(value) ? 0x7ff8000000000000ull : box(value);
+}
+static uint64_t gpuLeaf(int t, V v) {
+  return isWide(t) ? v : t == BOOL ? W(v == TRUE_) : isInt(t) ? W(v) : B((float)num(v));
+}
 static V* cpuArguments(const Unit& u, V* args, V* out) {
   const Fn& fn = u.fns.back();
-  auto write = [&](int t, uint64_t bits) {
-    double value = t == F32 || t == F16 ? F((W)bits) : 0;
-    *out++ = t == BOOL ? boxb(bits != 0) : t == I32 ? (V)(int64_t)(int32_t)bits : t == U32 || isWide(t) ? bits
-           : std::isnan(value) ? 0x7ff8000000000000ull : box(value);
-  };
+  auto write = [&](int t, uint64_t bits) { *out++ = cpuLeaf(t, bits); };
   for (size_t i = 0; i < fn.types.size(); ++i)
     readLeaves(u, args[i], fn.types[i], [&] { return "argument " + fn.params[i] + " of " + fn.name; }, write);
   return out;
 }
 static V cpuResult(const Unit& u, const V*& values) {
-  auto read = [&](int t) -> uint64_t {
-    V v = *values++;
-    return isWide(t) ? v : t == BOOL ? W(v == TRUE_) : isInt(t) ? W(v) : B((float)num(v));
-  };
+  auto read = [&](int t) { return gpuLeaf(t, *values++); };
   return putLeaves(u, u.fns.back().result, read);
 }
 // gpu@call(sym, [args]), and gpu@callN(sym, a, b, ...) for a gpu fn of N parameters (no list to make: a call mallocs
@@ -2312,6 +2315,51 @@ void encode(int fmt, const float* v, uint8_t* p) {  // a texel of fmt, from its 
 struct Target { int fmt, texel; std::vector<uint8_t> bytes; };
 struct Vert { float clip[4]; W* w; };  // a vertex: its position, and its result's words (the draw's scratch)
 
+struct CpuDrawBatch {
+  void* code = nullptr;
+  bool used = false;
+  std::vector<int> inputTypes, outputTypes;
+  std::vector<V> inputs, outputs;
+
+  void setup(const Unit& u, void* entry, int lanes) {
+    code = entry, used = false;
+    if (!code) return;
+    inputTypes.clear(), outputTypes.clear();
+    const Fn& fn = u.fns.back();
+    for (int t : fn.types) cpuLeaves(u, t, [&](int ty) { inputTypes.push_back(ty); return true; });
+    cpuLeaves(u, fn.result, [&](int ty) { outputTypes.push_back(ty); return true; });
+    inputs.resize(lanes * inputTypes.size()), outputs.resize(lanes * outputTypes.size());
+  }
+
+  bool run(const W* in, int iw, int lanes, W* out, int ow) {
+    if (!code || (WASM && vm->poll)) return false;
+    V* dst = inputs.data();
+    for (int lane = 0; lane < lanes; ++lane) {
+      const W* src = in + (size_t)lane * iw;
+      for (int t : inputTypes) {
+        bool wide = isWide(t);
+        *dst++ = cpuLeaf(t, wide ? U64of(src) : src[0]);
+        src += wide ? 2 : 1;
+      }
+    }
+    V frame[8] = {(V)(uintptr_t)inputs.data(), (V)(uintptr_t)outputs.data(), (V)lanes};
+    if (vmEnter(code, frame) == ABSENT) return false;
+    const V* src = outputs.data();
+    for (int lane = 0; lane < lanes; ++lane) {
+      W* words = out + (size_t)lane * ow;
+      for (int t : outputTypes) {
+        V v = *src++;
+        // A float target can expose a NaN's payload as bytes.
+        if ((t == F32 || t == F16) && std::isnan(num(v))) return false;
+        uint64_t bits = gpuLeaf(t, v);
+        if (isWide(t)) put64(words, bits), words += 2;
+        else *words++ = (W)bits;
+      }
+    }
+    return used = true;
+  }
+};
+
 // a draw's setup, a thread's: kept from draw to draw (cleared, not freed)
 struct DrawKeep {
   std::vector<Target> targets;
@@ -2319,6 +2367,7 @@ struct DrawKeep {
   std::vector<W> vin, fin;
   std::vector<int> vat, fat, mode, colorAt, colorTy;
   std::vector<V> vgs, fgs;  // the vertex fn's groups, the fragment fn's
+  CpuDrawBatch vertexCpu, fragmentCpu;
 };
 V n_gpuDraw(V o) {
   if (!is(o, K::Map)) ERR("@argument gpuDraw(o): o is a map ({vertex, fragment, count, width, height, ...}), got %s", typeName(o));
@@ -2414,14 +2463,16 @@ V n_gpuDraw(V o) {
     memcpy(d->p, depth.data(), 4 * depth.size());
     return box(m);
   };
-  auto unitOf = [&](const char* k, int stage, const char* what) {
+  auto unitOf = [&](const char* k, int stage, const char* what, void** code) {
     V f = opt(o, k);
-    std::shared_ptr<const Unit> p = is(f, K::Fn) ? gpuUnitOf(as<::Fn>(f)->name) : nullptr;
+    std::shared_ptr<const Unit> p = is(f, K::Fn) ? gpuUnitOf(as<::Fn>(f)->name, code) : nullptr;
     if (!p || p->fns.back().stage != stage) ERR("@argument gpuDraw(): %s is a gpu %s fn, got %s", k, what, is(f, K::Fn) ? symName(as<::Fn>(f)->name).c_str() : typeName(f));
     return p;
   };
   if (opt(o, "vertex") == NIL && opt(o, "fragment") == NIL) return result();  // no draw: the picture, cleared
-  std::shared_ptr<const Unit> vp = unitOf("vertex", GPU_VERTEX, "vertex"), fp = unitOf("fragment", GPU_FRAGMENT, "fragment");
+  void *vertexCode, *fragmentCode;
+  std::shared_ptr<const Unit> vp = unitOf("vertex", GPU_VERTEX, "vertex", &vertexCode),
+                              fp = unitOf("fragment", GPU_FRAGMENT, "fragment", &fragmentCode);
   const Unit &vu = *vp, &fu = *fp;
   const Fn &vf = vu.fns.back(), &ff = fu.fns.back();
   int count = (int)whole("count", -1, 0, 1 << 24), instances = (int)whole("instances", 1, 0, 1 << 20);
@@ -2546,6 +2597,10 @@ V n_gpuDraw(V o) {
     if (r32u && blend) ERR("@argument gpuDraw(): an r32uint target holds whole numbers, which don't blend: draw into it without blend");
   }
   bool quads = derivatives(fu);
+  // A threaded wasm prologue can enter a safepoint, so keep the rasterizer's scratch with the evaluator there.
+  bool cpuBatches = lanes > 1 && (!WASM || ONE_THREAD);
+  keep.vertexCpu.setup(vu, cpuBatches ? vertexCode : nullptr, lanes);
+  keep.fragmentCpu.setup(fu, cpuBatches ? fragmentCode : nullptr, lanes);
 
   // one fragment's result, at pixel (x, y) of depth z (its own, if it writes one): tested, blended and written
   auto write = [&](int x, int y, float z, const W* out) {
@@ -2616,7 +2671,8 @@ V n_gpuDraw(V o) {
         else if (vertexOf >= 0) wordsOf(vu, as<List>(verts)->v()[i], vf.types[vertexOf], in + vat[vertexOf], [&] { return "vertices[" + std::to_string(i) + "]"; });
       }
       Gang::M none;
-      gang(vu, vrun, vins.data(), vw, n, vouts.data(), VW, none);
+      if (!keep.vertexCpu.run(vins.data(), vw, n, vouts.data(), VW))
+        gang(vu, vrun, vins.data(), vw, n, vouts.data(), VW, none);
       for (int l = 0; l < n; l++) {
         Vert& v = vx[first + l];
         memcpy(v.w, vouts.data() + (size_t)l * VW, 4 * VW);
@@ -2724,7 +2780,8 @@ V n_gpuDraw(V o) {
         auto flush = [&] {
           if (!nb) return;
           Gang::M gone = 0;
-          gang(fu, frun, fins.data(), fw, nb, fouts.data(), ow, gone);
+          if (!keep.fragmentCpu.run(fins.data(), fw, nb, fouts.data(), ow))
+            gang(fu, frun, fins.data(), fw, nb, fouts.data(), ow, gone);
           for (int l = 0; l < nb; l++) if (!(gone >> l & 1)) write(pxs[l], pys[l], pzs[l], fouts.data() + (size_t)l * ow);
           nb = 0;
         };
@@ -2757,6 +2814,8 @@ V n_gpuDraw(V o) {
     }
   }
 
+  if (verbose && keep.vertexCpu.used) fprintf(stderr, "[fut] gpu CPU: drew with compiled %s\n", vf.name.c_str());
+  if (verbose && keep.fragmentCpu.used) fprintf(stderr, "[fut] gpu CPU: drew with compiled %s\n", ff.name.c_str());
   return result();
 }
 

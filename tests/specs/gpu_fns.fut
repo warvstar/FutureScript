@@ -1040,6 +1040,25 @@ test "gpuDraw: each pixel of a quad once; depth, blending and what it says is wr
   expect err(fn() { gpuDraw({vertex: spotVs, fragment: countFs, count: 3, width: 2, height: 2, targets: ["depth32float"], groups: [{hits: hits}]}) }).has("a target's format is rgba8unorm")
 }
 
+gpu fragment fn shadeSpot(s: Spot, f: FragmentIn): Ids {
+  var shade = s.tint
+  for i in 1..4 { shade = shade * 0.875 + vec4f(f.coord.x * 0.0078125) }
+  return {id: u32(f.coord.y) * 8 + u32(f.coord.x), shade: shade}
+}
+test "gpuDraw keeps pixel, depth and integer attachments identical in compiled batches" {
+  var draw = fn(lanes) {
+    return gpuDraw({vertex: spotVs, fragment: shadeSpot, count: 6, instances: 2, width: 8, height: 8,
+      targets: ["r32uint", "rgba8unorm"], depth: true, lanes: lanes})
+  }
+  var a = draw(1)
+  expect a.depth[27] == 0.25 && a.colors[0].levels[0].as(u32s)[27] == 27
+  for lanes in [7, 64] {
+    var b = draw(lanes)
+    expect a.depth == b.depth
+    for i in 0..2 { expect a.colors[i].levels[0] == b.colors[i].levels[0] }
+  }
+}
+
 // A word's bits: an f32's as a u32 and back (WGSL's bitcast), and a u32's bits counted
 type Bits = {bits: u32, back: f32, ones: u32, zeros: u32}
 gpu fn bitsOf(x: f32, u: u32): Bits { return {bits: f32Bits(x), back: f32FromBits(u), ones: countOneBits(u), zeros: countLeadingZeros(u)} }
