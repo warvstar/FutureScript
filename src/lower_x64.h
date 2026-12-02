@@ -937,11 +937,15 @@ struct Lower : Alloc, Asm<Lower> {
     u32 d = dstD(v);
     switch (i.sub) {
       case 'd': case 'f': {
+        bool single = i.ty == ir::F32;
         if (i.sub == 'd') movsd(d, mem(base, x, 3));
-        else movss(d, mem(base, x, 2)), cvtss2sd(d, d);
-        ucomisd(d, d);
+        else {
+          movss(d, mem(base, x, 2));
+          if (!single) cvtss2sd(d, d);
+        }
+        if (single) ucomiss(d, d); else ucomisd(d, d);
         int nan = jcc(P), back = cur();
-        later([this, nan, back, d] { patchHere(nan), dimm(d, 0x7ff8000000000000ull), patchTo(jmp(), back); });
+        later([this, nan, back, d, single] { patchHere(nan), dimm(d, single ? 0x7fc00000ull : 0x7ff8000000000000ull), patchTo(jmp(), back); });
         break;
       }
       case 'i': lds32(RAX, mem(base, x, 2)), xorpd(d, d), cvtsi2sd(d, RAX); break;

@@ -703,11 +703,15 @@ struct Lower : Alloc {
     u32 d = dstD(v);
     switch (i.sub) {
       case 'd': case 'f': {
+        bool single = i.ty == ir::F32;
         if (i.sub == 'd') E(0xfc607800 | x << 16 | base << 5 | d);  // ldr d, [base, x, lsl #3]
-        else E(ldrsreg(d, base, x)), E(fcvtds(d, d));
-        E(fcmp(d, d));
+        else {
+          E(ldrsreg(d, base, x));
+          if (!single) E(fcvtds(d, d));
+        }
+        E(fcmp(d, d) & ~(single ? 1u << 22 : 0u));
         int nan = E(bcond(VS)), back = (int)k.c.size();
-        later([this, nan, back, d] { patchHere(nan), dimm(d, 0x7ff8000000000000ull), patchTo(E(B), back); });
+        later([this, nan, back, d, single] { patchHere(nan), dimm(d, single ? 0x7fc00000ull : 0x7ff8000000000000ull), patchTo(E(B), back); });
         break;
       }
       case 'i': E(ldrswreg(9, base, x)), E(scvtf(d, 9)); break;

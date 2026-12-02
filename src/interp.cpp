@@ -56,7 +56,8 @@ constexpr uint8_t WORD_TRUNC_SAT = 0x1c;
 enum : uint8_t {
   NUMBER_ADD = 0xc5, NUMBER_SUB, NUMBER_MUL, NUMBER_DIV,
   NUMBER_EQ, NUMBER_NE, NUMBER_LT, NUMBER_GT, NUMBER_LE, NUMBER_GE,
-  NUMBER_FLOOR, NUMBER_NEG, NUMBER_DIV_FLOOR, NUMBER_NEG_DIV_FLOOR, WORD_LOAD
+  NUMBER_FLOOR, NUMBER_NEG, NUMBER_DIV_FLOOR, NUMBER_NEG_DIV_FLOOR, WORD_LOAD,
+  CANONICAL_F32, CANONICAL_F64, CANONICAL_PROMOTE_F32
 };
 enum WordOperand : uint8_t {
   WordLiteral, WordUnsignedLocal, WordSignedLocal, WordShiftLocal,
@@ -79,6 +80,7 @@ struct WordLoad {
   uint8_t shift;
   IndexKind indexKind;
   LoadResult result;
+  bool byte;
 };
 struct IFn {
   std::vector<uint8_t> code;            // locals declaration, then the instructions
@@ -268,7 +270,7 @@ bool compactWordLoad(IFn& f, u32 first, u32& pc, u32& out, int& delta) {
   uint8_t* c = f.code.data();
   const u32 size = (u32)f.code.size();
   u32 next = pc;
-  WordLoad load{uleb(c, first), 0, 0, operandStack, 0, IndexKind::None, LoadResult::Word};
+  WordLoad load{uleb(c, first), 0, 0, operandStack, 0, IndexKind::None, LoadResult::Word, false};
   skipReinterpret(f.code, next);
   if (next < size && c[next] == I32_WRAP) ++next;
   if (next < size && c[next] == LOCAL_GET) {
@@ -285,7 +287,10 @@ bool compactWordLoad(IFn& f, u32 first, u32& pc, u32& out, int& delta) {
     }
     if (next >= size || c[next++] != I32_ADD) return false;
   }
-  if (next >= size || c[next++] != I32_LOAD) return false;
+  if (next >= size) return false;
+  uint8_t op = c[next++];
+  if (op != I32_LOAD && op != I32_LOAD8_U && op != F32_LOAD) return false;
+  load.byte = op == I32_LOAD8_U;
   uleb(c, next);  // alignment
   load.offset = uleb(c, next);
   if (next < size) {
@@ -304,6 +309,37 @@ bool compactWordLoad(IFn& f, u32 first, u32& pc, u32& out, int& delta) {
   f.side[out] = (u32)f.wordLoads.size();
   f.wordLoads.push_back(load);
   c[out++] = WORD_LOAD;
+  pc = next;
+  return true;
+}
+
+// Canonical NaNs keep their numeric representation even when a byte view
+// has written bits that overlap runtime tags. Preserve the tee's local.
+bool compactCanonicalNaN(IFn& f, uint8_t op, u32 at, u32& pc, u32& out) {
+  uint8_t* c = f.code.data();
+  u32 next = at + 1;
+  if (op == F64_PROMOTE_F32) {
+    if (next >= f.code.size() || c[next++] != LOCAL_TEE) return false;
+  }
+  u32 temporary = uleb(c, next);
+  auto take = [&](uint8_t expected) { return next < f.code.size() && c[next++] == expected; };
+  if (next >= f.code.size()) return false;
+  bool single = c[next] == F32_CONST;
+  if (single) {
+    if (op != LOCAL_TEE || ++next + sizeof(I) > f.code.size()) return false;
+    I bits;
+    memcpy(&bits, c + next, sizeof(bits)), next += sizeof(bits);
+    if (bits != 0x7fc00000u) return false;
+  } else {
+    if (!take(F64_CONST) || next + sizeof(L) > f.code.size()) return false;
+    L bits;
+    memcpy(&bits, c + next, sizeof(bits)), next += sizeof(bits);
+    if (bits != 0x7ff8000000000000ull) return false;
+  }
+  if (!take(LOCAL_GET) || uleb(c, next) != temporary || !take(LOCAL_GET) || uleb(c, next) != temporary ||
+      !take(single ? F32_EQ : F64_EQ) || !take(SELECT)) return false;
+  f.side[out] = temporary;
+  c[out++] = single ? CANONICAL_F32 : op == F64_PROMOTE_F32 ? CANONICAL_PROMOTE_F32 : CANONICAL_F64;
   pc = next;
   return true;
 }
@@ -342,6 +378,7 @@ void prepare(IFn& f) {  // the locals' count and the compact instructions, with 
     // Values on the interpreter stack already carry their exact bits. A
     // compiled frame's SP synchronization is also redundant here.
     if (op == NOP || op == I64_REINTERPRET || op == F64_REINTERPRET) continue;
+    if ((op == LOCAL_TEE || op == F64_PROMOTE_F32) && compactCanonicalNaN(f, op, at, pc, out)) continue;
     if (op == LOCAL_GET && c[at + 1] == FP && pc < f.code.size() && c[pc] == GLOBAL_SET) {
       u32 after = pc + 1;
       if (uleb(c, after) == 0) { pc = after; continue; }
@@ -603,7 +640,7 @@ int run(Frame& fr, u32 pc, int base) {
           I index = load.indexKind == IndexKind::Number ? (I)fd(raw) : (I)raw;
           address += index << load.shift;
         }
-        I word = ld<I>(address);
+        I word = load.byte ? ld<uint8_t>(address) : ld<I>(address);
         L result = word;
         switch (load.result) {
           case LoadResult::Word: break;
@@ -613,6 +650,18 @@ int run(Frame& fr, u32 pc, int base) {
         }
         if (load.destination == operandStack) PUSH(result);
         else loc[load.destination] = result;
+        break;
+      }
+      case CANONICAL_F32: {
+        I raw = (I)TOP;
+        loc[f.side[pc - 1]] = raw;
+        TOP = (raw & 0x7fffffffu) > 0x7f800000u ? 0x7fc00000u : raw;
+        break;
+      }
+      case CANONICAL_F64: case CANONICAL_PROMOTE_F32: {
+        L raw = op == CANONICAL_PROMOTE_F32 ? df((double)fs(TOP)) : TOP;
+        loc[f.side[pc - 1]] = raw;
+        TOP = (raw & 0x7fffffffffffffffull) > 0x7ff0000000000000ull ? 0x7ff8000000000000ull : raw;
         break;
       }
       case WORD_BINOP: {

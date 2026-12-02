@@ -131,6 +131,7 @@ template <class D> struct Asm {
   void movqx(u32 r, u32 x) { rr(0x66, 1, {0x0f, 0x7e}, x, r); }   // r = xmm x's bits
   void sd(Sd op, u32 x, u32 y) { rr(0xf2, 0, {0x0f, op}, x, y); }  // x = x op y (sqrt: x = sqrt(y))
   void ucomisd(u32 x, u32 y) { rr(0x66, 0, {0x0f, 0x2e}, x, y); }
+  void ucomiss(u32 x, u32 y) { rr(0, 0, {0x0f, 0x2e}, x, y); }
   void xorpd(u32 x, u32 y) { rr(0x66, 0, {0x0f, 0x57}, x, y); }
   void cvtsi2sd(u32 x, u32 r) { rr(0xf2, 1, {0x0f, 0x2a}, x, r); }   // x = (double)(int64) r
   void cvttsd2si(u32 r, u32 x) { rr(0xf2, 1, {0x0f, 0x2c}, r, x); }  // r = (int64) x, truncating (0x8000... if out of range)

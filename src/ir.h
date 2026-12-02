@@ -23,7 +23,7 @@ extern bool interpMode;
 #endif
 namespace ir {
 enum Ty : uint8_t { ANY, NUM, F32, V128 };  // a boxed value in an x-register, a number in a float register, or packed singles
-// (Ins::ty of FBIN, FROUND and PHI only, set by Passes::f32Kinds) an f32 as a single, in a d-register's low 32 bits
+// F32 is set by Passes::f32Kinds on single-precision results and uses a d-register's low 32 bits.
 enum Op : uint8_t {
   UNDEF,   // a location read before anything was written to it
   CONST,   // k: the bits (a value, or a raw integer)

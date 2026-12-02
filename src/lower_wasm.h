@@ -54,6 +54,7 @@ struct LowerWasm : Passes {
   void i32c(int32_t v) { op(I32_CONST), sleb(k.c, v); }
   void i64c(int64_t v) { op(I64_CONST), sleb(k.c, v); }
   void f64c(uint64_t bits) { op(F64_CONST); for (int i = 0; i < 8; i++) b(uint8_t(bits >> (8 * i))); }
+  void f32c(uint32_t bits) { op(F32_CONST); for (int i = 0; i < 4; i++) b(uint8_t(bits >> (8 * i))); }
   void mem(uint8_t o, u32 align, u32 off) { op(o), u(align), u(off); }
   void hint(int h) { if (h >= 0) k.hints.push_back({(int)k.c.size(), (uint8_t)h}); }
   void rel(void* target, RelKind kind) {  // a field wasm.cpp fills in (see RelKind)
@@ -89,13 +90,14 @@ struct LowerWasm : Passes {
   }
   u32 sumL = 0;  // an f64 (C_ORDERED)
   u32 fT = 0;    // an f64 (an f32s's number, to make its NaN the one NaN)
+  u32 fSingle = 0;
   u32 newLocal(uint8_t t) { k.wlocals.push_back(t); return L0 + (u32)k.wlocals.size() - 1; }
   void push(int v, uint8_t want) {  // v's bits, as want
     v = v < 0 ? 0 : R(v);
     if (isConst(v)) {
       uint64_t bits = v ? (uint64_t)f.ins[v].k : 0;
       if (want == F64) return f64c(bits);
-      if (want == F32) { op(F32_CONST); for (int i = 0; i < 4; i++) b(uint8_t(bits >> (8 * i))); return; }  // (a single's bits)
+      if (want == F32) return f32c((uint32_t)bits);
       if (v && want == I64 && (f.ins[v].flags & 2)) return i64c((int64_t)bits);  // (a raw integer, never an object's bits)
       if (want == I32) return i32c((int32_t)bits);
       return v && (size_t)v < raw.size() && raw[v] ? i64c((int64_t)bits) : vconst(bits);
@@ -917,6 +919,12 @@ struct LowerWasm : Passes {
           if (i.flags & ir::ELEM_RAW_WORD) {
             mem(i.sub == 'b' ? I32_LOAD8_U : I32_LOAD, sh, 0);
             op(i.sub == 'i' ? I64_EXTEND_S : I64_EXTEND_U);
+            return def(v);
+          }
+          if (i.sub == 'f' && i.ty == ir::F32) {
+            if (!fSingle) fSingle = newLocal(F32);
+            mem(F32_LOAD, 2, 0), op(LOCAL_TEE), u(fSingle), f32c(0x7fc00000u);
+            get(fSingle), get(fSingle), op(F32_EQ), op(SELECT);
             return def(v);
           }
           switch (i.sub) {

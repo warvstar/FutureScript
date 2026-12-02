@@ -70,6 +70,25 @@ test "typed buffer sums wrap and check the whole range" {
   expect err(fn() { sumUnsigned(us, 518) }).has("index 517 out of range")
 }
 
+fn addLoadedSingle(input: f32s, output: f32s, index: num, amount: f32): num {
+  var value: f32 = input[index]
+  var sum: f32 = value + amount
+  output[index] = sum
+  return value
+}
+
+test "hot single precision loads preserve rounding, signed zero and canonical NaN" {
+  var input = u32s([0xffa12345, 0x80000000, 0x3f800000]).as(f32s)
+  var output = f32s(3)
+  for i in 0..32 { addLoadedSingle(input, output, 2, 2 ** -24) }
+  expect output[2] == 1
+  expect f32Bits(addLoadedSingle(input, output, 0, 1)) == 0x7fc00000
+  expect f32Bits(output[0]) == 0x7fc00000
+  expect f32Bits(addLoadedSingle(input, output, 1, -0.0)) == 0x80000000
+  expect f32Bits(output[1]) == 0x80000000
+  expect err(fn() { addLoadedSingle(input, output, 3, 0) }).has("index 3 out of range")
+}
+
 fn lanesTotal(a: f32x8, b: f32x8): f32 {
   return (a + b).sum()
 }
