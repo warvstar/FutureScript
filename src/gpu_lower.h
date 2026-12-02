@@ -929,12 +929,24 @@ struct CpuLowering {
   bool buildDispatch(bool serial = false) {
     const Fn& root = unit.fns.back();
     std::vector<CpuDispatchBinding> bindings;
-    if (root.stage != GPU_COMPUTE || !cpuDispatchBindings(unit, bindings)) return false;
+    if (root.stage != GPU_COMPUTE || (!serial && (root.size[1] != 1 || root.size[2] != 1)) ||
+        !cpuDispatchBindings(unit, bindings)) return false;
     serialDispatch = serial;
     coordinated = cpuCoordinated(unit, serial);
     ir.line = root.line;
     int resources = ir.param(0), count = ir.param(1), first = ir.param(2), subgroup = ir.param(3);
     if (serial || coordinated) meetingContext = ir.param(4);
+    int config = ir.param(5), nextArg = 2;
+    auto configAt = [&](int offset) { return ir.add({.op = ir::ELEM, .flags = 1, .a = config, .b = integer(offset)}); };
+    int gridX = serial ? configAt(0) : -1, gridY = serial ? configAt(1) : -1;
+    std::vector<Value> parameters(root.types.size());
+    for (int i = 0; i < (int)root.types.size(); ++i) {
+      if (i != root.immediate && !root.consts[i]) continue;
+      cpuLeaves(unit, root.types[i], [&](int type) {
+        parameters[i].push_back(typedArgument(configAt(nextArg++), type));
+        return true;
+      });
+    }
     for (size_t i = 0; i < bindings.size(); ++i) {
       int value = ir.add({.op = ir::ELEM, .flags = 1, .a = resources, .b = integer(2 * (int64_t)i)});
       int length = -1;
@@ -982,16 +994,30 @@ struct CpuLowering {
     auto subgroupType = [&](int t) { return isStruct(t) && unit.structs[t - STRUCT].name == "SubgroupIn"; };
     bool needsSubgroup = std::any_of(root.types.begin(), root.types.end(), subgroupType) ||
       std::any_of(unit.nodes.begin(), unit.nodes.end(), [](const Node& n) { return n.op == BUILTIN && n.a == B_SUBGROUP && n.b == S_ELECT; });
-    bool needsLocal = coordinated || needsSubgroup ||
+    bool needsLocal = serial || coordinated || needsSubgroup ||
       std::any_of(unit.nodes.begin(), unit.nodes.end(), [](const Node& n) { return n.op == FIELD && n.s == "local"; });
-    int local = needsLocal ? helper(H_WDIV, {invocation, integer(root.size[0]), integer(2)}) : zero;
+    auto divide = [&](int a, int b) { return helper(H_WDIV, {a, b, zero}); };
+    auto remainder = [&](int a, int b) { return helper(H_WDIV, {a, b, integer(2)}); };
+    int sx = root.size[0], sy = root.size[1], sz = root.size[2];
+    int groupSize = integer(sx * sy * sz);
+    int local = needsLocal ? remainder(invocation, groupSize) : zero;
     workgroupLane = local;
     if (needsSubgroup) subgroupLane = bits(O_BAND, local, bits(O_SUB, subgroup, integer(1)));
+    int x = invocation, y = zero, z = zero;
+    if (serial) {
+      int group = divide(invocation, groupSize), row = divide(group, gridX);
+      int localRow = divide(local, integer(sx));
+      x = bits(O_ADD, bits(O_MUL, remainder(group, gridX), integer(sx)), remainder(local, integer(sx)));
+      y = bits(O_ADD, bits(O_MUL, remainder(row, gridY), integer(sy)), remainder(localRow, integer(sy)));
+      z = bits(O_ADD, bits(O_MUL, divide(row, gridY), integer(sz)), divide(localRow, integer(sy)));
+    }
     std::vector<Value> args;
-    for (int type : root.types) {
-      if (isGroup(type)) args.push_back({zero});
+    for (int i = 0; i < (int)root.types.size(); ++i) {
+      int type = root.types[i];
+      if (i == root.immediate || root.consts[i]) args.push_back(std::move(parameters[i]));
+      else if (isGroup(type)) args.push_back({zero});
       else if (subgroupType(type)) args.push_back({subgroupLane, subgroup});
-      else args.push_back({invocation, zero, zero, local});
+      else args.push_back({x, y, z, local});
     }
     call((int)unit.fns.size() - 1, args);
     if (!supported) return false;
@@ -1012,7 +1038,7 @@ struct CpuLowering {
     ir.add({.op = ir::RET, .a = ir.konst(NIL)});
     ir.label(reject);
     ir.add({.op = ir::RET, .a = ir.konst(ABSENT)});
-    ir.npar = meetingContext < 0 ? 4 : 5;
+    ir.npar = serial || nextArg > 2 ? 6 : meetingContext >= 0 ? 5 : 4;
     return true;
   }
 };

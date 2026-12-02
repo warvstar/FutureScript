@@ -1839,6 +1839,20 @@ test "compiled serial dispatch checks scattered atomic indices in source order" 
   expect a.counts == u32s([1, 2]) && a.total[0] == -3
 }
 
+type CpuGridInput = {bias: u32, base: u32}
+gpu compute(2, 2, 2) fn cpuGrid(id: ComputeIn, io: CpuTileOutput, scale: const<u32>, add: immediate<CpuGridInput>) {
+  var index = id.x + 4 * id.y + 16 * id.z
+  io.values[index] = scale * index + id.local * add.bias + add.base
+}
+test "compiled dispatch derives 3D invocation IDs and takes consts and immediates" {
+  var a = {values: u32s(64)}
+  var b = {values: u32s(64)}
+  gpuDispatch(cpuGrid, {workgroups: [2, 2, 2], groups: {CpuTileOutput: a}, consts: {scale: 10}, immediates: {bias: 2, base: 1}})
+  gpuDispatch(cpuGrid, {workgroups: [2, 2, 2], groups: {CpuTileOutput: b}, consts: {scale: 10}, immediates: {bias: 2, base: 1}, lanes: 1})
+  expect a.values == b.values
+  expect a.values[0] == 1 && a.values[2] == 21 && a.values[16] == 169 && a.values[63] == 645
+}
+
 type CpuWideBuffers = {counts: storage<list<atomic<u64>>>, prior: storage<list<u64>>}
 gpu compute(4) fn cpuWideStorage(id: ComputeIn, state: CpuWideBuffers) {
   state.prior[id.x] = state.counts[id.x].load()

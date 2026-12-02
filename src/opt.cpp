@@ -46,7 +46,7 @@ void compileGpuCpu(GpuInfo& info) {
   };
   gpu::CpuLowering builder{*info.unit};
   if (builder.build()) info.cpuCode = install(builder.ir, info.name);
-  else if (info.unit->fns.back().stage == GPU_COMPUTE) {
+  if (info.unit->fns.back().stage == GPU_COMPUTE) {
     gpu::CpuLowering dispatch{*info.unit};
     if (dispatch.buildDispatch()) info.dispatchCode = install(dispatch.ir, info.name + " (dispatch)");
     else {

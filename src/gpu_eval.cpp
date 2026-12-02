@@ -3092,6 +3092,7 @@ struct CpuDispatchMeetings {
 };
 struct CpuDispatchResources {
   std::array<V, 2 * MAX_CPU_LEAVES> bindings{};
+  std::array<V, 2 + MAX_CPU_LEAVES> config{};  // x and y workgroup counts, then const and immediate values
   std::vector<size_t> shared;
   size_t words = 0;
 };
@@ -3108,7 +3109,8 @@ static CpuDispatchMeetings::Failure compiledWorkgroups(const Unit& u, void* code
     ctx.met.clear();
     ctx.nodes.clear();
     for (Run::Meet& m : ctx.lanes) m.reads.clear();
-    V frame[8] = {(V)(uintptr_t)bindings.data(), first + size, first, subgroup, (V)(uintptr_t)&ctx};
+    V frame[8] = {(V)(uintptr_t)bindings.data(), first + size, first, subgroup, (V)(uintptr_t)&ctx,
+                  (V)(uintptr_t)resources.config.data()};
     for (;;) {
       for (Run::Meet& m : ctx.lanes) m.read = 0, m.passed = 0, m.node = -1, m.args.clear();
       vmEnter(code, frame);
@@ -3124,12 +3126,25 @@ static CpuDispatchMeetings::Failure compiledWorkgroups(const Unit& u, void* code
   return {};
 }
 static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t workgroups, uint32_t size, uint32_t threads, uint32_t subgroup,
-                             const std::vector<V>& groups, const std::vector<std::pair<int, int>>& given) {
+                             const uint32_t* grid, const W* input, const std::vector<V>& groups,
+                             const std::vector<std::pair<int, int>>& given) {
+  if (vm->txn || workgroups > UINT32_MAX / size) return false;
   uint64_t count = workgroups * size;
-  if (vm->txn || count > UINT32_MAX) return false;
   std::vector<CpuDispatchBinding> bindings;
   if (!cpuDispatchBindings(u, bindings)) return false;
   CpuDispatchResources resources;
+  resources.config[0] = grid[0], resources.config[1] = grid[1];
+  const Fn& fn = u.fns.back();
+  size_t nextArg = 2;
+  for (int i = 0; i < (int)fn.types.size(); ++i) {
+    if (i != fn.immediate && !fn.consts[i]) continue;
+    const W* words = input + fn.frame[i];
+    cpuLeaves(u, fn.types[i], [&](int type) {
+      resources.config[nextArg++] = cpuLeaf(type, isWide(type) ? U64of(words) : *words);
+      words += isWide(type) ? 2 : 1;
+      return true;
+    });
+  }
   auto& values = resources.bindings;  // a uniform's leaves or a storage buffer's base and element count
   V uniformLeaves[MAX_CPU_LEAVES], *nextUniform = uniformLeaves;
   Run layout{u};
@@ -3177,7 +3192,8 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
   bool coordinates = cpuCoordinated(u, serial);
   if (serial) threads = 1;
   V table = (V)(uintptr_t)values.data();
-  V frame[8] = {table, count, count, subgroup};
+  V config = (V)(uintptr_t)resources.config.data();
+  V frame[8] = {table, count, count, subgroup, 0, config};
   // Check all ranges before any worker or workgroup can write.
   if ((coordinates || threads > 1) && vmEnter(code, frame) == ABSENT) return false;
 #if GPU_THREADS && !__wasm__
@@ -3199,7 +3215,7 @@ static bool compiledDispatch(const Unit& u, void* code, bool serial, uint64_t wo
       uint64_t first = size * (workgroups * t / threads), end = size * (workgroups * (t + 1) / threads);
       if (coordinates) failed[t] = compiledWorkgroups(u, code, resources, first, end, size, subgroup);
       else {
-        V range[8] = {table, end, first, subgroup};
+        V range[8] = {table, end, first, subgroup, 0, config};
         vmEnter(code, range);
       }
       if (t) vm = nullptr;
@@ -3340,8 +3356,8 @@ V n_gpuDispatch(V f, V o) {
 #endif
   threads = (uint32_t)std::min<uint64_t>(threads, std::max<uint64_t>(workgroups, 1));
 #if GPU_THREADS && !__wasm__
-  if (dispatchCode && count[1] == 1 && count[2] == 1 && gang > 1 &&
-      compiledDispatch(u, dispatchCode, serial, workgroups, size, threads, subgroup, gs0, given)) return NIL;
+  if (dispatchCode && (serial || (count[1] == 1 && count[2] == 1)) && gang > 1 &&
+      compiledDispatch(u, dispatchCode, serial, workgroups, size, threads, subgroup, count, in.data(), gs0, given)) return NIL;
 #endif
 #if GPU_THREADS
   for (auto [gi, t] : given)  // (a uniform's map or a texture's image is read by name, which may make a value too)
@@ -3352,8 +3368,8 @@ V n_gpuDispatch(V f, V o) {
     }
 #endif
 #if !GPU_THREADS || __wasm__
-  if (dispatchCode && count[1] == 1 && count[2] == 1 && gang > 1 &&
-      compiledDispatch(u, dispatchCode, serial, workgroups, size, threads, subgroup, gs0, given)) return NIL;
+  if (dispatchCode && (serial || (count[1] == 1 && count[2] == 1)) && gang > 1 &&
+      compiledDispatch(u, dispatchCode, serial, workgroups, size, threads, subgroup, count, in.data(), gs0, given)) return NIL;
 #endif
 
   // a thread's groups: the call's, and workgroup memory of its own (zeroed for each workgroup it runs)

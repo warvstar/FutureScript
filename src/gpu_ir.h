@@ -225,9 +225,14 @@ struct CpuDispatchBinding {
 };
 inline bool cpuDispatchBindings(const Unit& u, std::vector<CpuDispatchBinding>& out) {
   const Fn& fn = u.fns.back();
-  if (fn.size[1] != 1 || fn.size[2] != 1 || fn.result != VOID) return false;
-  int uniformLeaves = 0;
-  for (int t : fn.types) {
+  if (fn.result != VOID) return false;
+  int uniformLeaves = 0, parameterLeaves = 0;
+  for (int i = 0; i < (int)fn.types.size(); ++i) {
+    int t = fn.types[i];
+    if (i == fn.immediate || fn.consts[i]) {
+      if (!cpuLeaves(u, t, [&](int) { return ++parameterLeaves <= MAX_CPU_LEAVES; })) return false;
+      continue;
+    }
     if (isStruct(t) && (u.structs[t - STRUCT].name == "ComputeIn" || u.structs[t - STRUCT].name == "SubgroupIn")) continue;
     if (!isGroup(t)) return false;
     const auto& bindings = u.groups[t - GROUP].bindings;
@@ -246,7 +251,7 @@ inline bool cpuDispatchBindings(const Unit& u, std::vector<CpuDispatchBinding>& 
       out.push_back({t - GROUP, i, elem, uniform, std::move(layout), sharedElements});
     }
   }
-  return !out.empty();
+  return true;
 }
 
 // where invocations meet: a barrier, or a subgroup's operation (the CPU runs a workgroup's invocations together there)
