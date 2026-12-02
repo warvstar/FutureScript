@@ -202,6 +202,50 @@ struct CpuLowering {
   int storageWord(const Buffer& buffer, int start, int lane) {
     return lane ? bits(O_ADD, start, integer(buffer.binding.wordOf(lane))) : start;
   }
+  int loadStorage(const Buffer& buffer, int at) {
+    uint8_t et = buffer.binding.bufferType();
+    int v = ir.add({.op = ir::ELEM, .ty = ir::NUM, .sub = et, .flags = 1, .a = buffer.base, .b = at});
+    return et == 'f' ? v : unary(ir::INTOF, v);
+  }
+  void storeStorage(const Buffer& buffer, int at, int value) {
+    ir.add({.op = ir::SETELEM, .sub = (uint8_t)buffer.binding.bufferType(), .flags = 1,
+            .a = buffer.base, .b = at, .args = {value}});
+  }
+  Value atomic(const Node& n) {
+    const Node& place = unit.nodes[unit.kid(n, 0)];
+    if (invocation < 0 || place.op != INDEX || (place.ty != ATOMIC_U32 && place.ty != ATOMIC_I32)) return unsupportedValue();
+    const Buffer* resource = storage(unit.nodes[unit.kid(place, 0)]);
+    if (!resource) return unsupportedValue();
+    int a = n.nk > 1 ? scalarExpression(unit.kid(n, 1)) : -1;
+    int b = n.nk > 2 ? scalarExpression(unit.kid(n, 2)) : -1;
+    if (!invocationIndex(unit.kid(place, 1)) || !supported) return unsupportedValue();
+    if (n.b == A_STORE) {
+      storeStorage(*resource, invocation, a);
+      return {};
+    }
+    int old = loadStorage(*resource, invocation);
+    int next = a, exchanged = -1, type = atomicOf(place.ty);
+    switch (n.b) {
+      case A_LOAD: return {old};
+      case A_EXCHANGE: break;
+      case A_ADD: next = arithmetic(O_ADD, old, a, type, false); break;
+      case A_SUB: next = arithmetic(O_SUB, old, a, type, false); break;
+      case A_AND: next = bits(O_BAND, old, a); break;
+      case A_OR: next = bits(O_BOR, old, a); break;
+      case A_XOR: next = bits(O_BXOR, old, a); break;
+      case A_MAX: case A_MIN:
+        next = choose(compare(n.b == A_MAX ? O_GT : O_LT, a, old, type), [&] { return a; }, [&] { return old; });
+        break;
+      case A_COMPARE_EXCHANGE:
+        exchanged = compareValue(O_EQ, old, a, type);
+        next = choose(test(exchanged), [&] { return b; }, [&] { return old; });
+        break;
+      default: return unsupportedValue();
+    }
+    // This binding is disjoint from the others and every invocation owns one element.
+    storeStorage(*resource, invocation, next);
+    return exchanged < 0 ? Value{old} : Value{old, exchanged};
+  }
   int scalarExpression(int index) { return expression(index).front(); }
   void require(int bad) {
     int done = ir.jumpFwd();
@@ -378,14 +422,9 @@ struct CpuLowering {
         if (t == TABLE) return tableIndex(index);
         if (const Buffer* resource = storage(unit.nodes[unit.kid(n, 0)])) {
           if (!invocationIndex(unit.kid(n, 1))) return unsupportedValue();
-          uint8_t et = resource->binding.bufferType();
           int start = storageStart(*resource);
           Value out;
-          for (int i = 0; i < count; ++i) {
-            int at = storageWord(*resource, start, i);
-            int v = ir.add({.op = ir::ELEM, .ty = ir::NUM, .sub = et, .flags = 1, .a = resource->base, .b = at});
-            out.push_back(et == 'f' ? v : unary(ir::INTOF, v));
-          }
+          for (int i = 0; i < count; ++i) out.push_back(loadStorage(*resource, storageWord(*resource, start, i)));
           return out;
         }
         if (!count || (!isVec(t) && !isMat(t) && !isArray(t))) return unsupportedValue();
@@ -454,6 +493,7 @@ struct CpuLowering {
         }
         if (n.a == B_LENGTH)
           if (const Buffer* resource = storage(unit.nodes[unit.kid(n, 0)])) return {resource->length};
+        if (n.a == B_ATOMIC) return atomic(n);
         if (invocation >= 0) {
           // Every invocation's checked storage range is independent.
           if (n.a == B_BARRIER) return {};
@@ -483,11 +523,7 @@ struct CpuLowering {
       if (const Buffer* resource = storage(unit.nodes[base])) {
         if (!invocationIndex(unit.kid(n, 1))) { unsupported(); return; }
         int start = storageStart(*resource);
-        for (int i = 0; i < (int)value.size(); ++i) {
-          int at = storageWord(*resource, start, i);
-          ir.add({.op = ir::SETELEM, .sub = (uint8_t)resource->binding.bufferType(), .flags = 1,
-                  .a = resource->base, .b = at, .args = {value[i]}});
-        }
+        for (int i = 0; i < (int)value.size(); ++i) storeStorage(*resource, storageWord(*resource, start, i), value[i]);
         return;
       }
     if ((n.op == FIELD && !isStruct(type)) ||

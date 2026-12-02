@@ -195,7 +195,10 @@ inline bool cpuExpanded(const Fn& f) {
 struct CpuDispatchBinding {
   int group, field, element;
   bool uniform;
-  char bufferType() const { return element == U32 ? 'u' : element == I32 ? 'i' : 'f'; }
+  char bufferType() const {
+    int t = isAtomic(element) ? atomicOf(element) : element;
+    return t == U32 ? 'u' : t == I32 ? 'i' : 'f';
+  }
   int rows() const { return isVec(element) || isMat(element) ? size(element) : 1; }
   int columnWords() const { return rows() == 3 ? 4 : rows(); }
   int stride() const { return columnWords() * (isMat(element) ? rows() : 1); }
@@ -215,7 +218,8 @@ inline bool cpuDispatchBindings(const Unit& u, std::vector<CpuDispatchBinding>& 
       if ((!uniform && (b.space != STORAGE || !isArray(b.ty))) || out.size() == MAX_CPU_LEAVES) return false;
       int elem = uniform ? b.ty : u.arrays[b.ty - ARRAY].elem;
       bool floatAggregate = isMat(elem) || (isVec(elem) && !isHalfVec(elem));
-      if (elem != F32 && !isInt(elem) && (uniform || !floatAggregate)) return false;
+      bool atomic32 = elem == ATOMIC_U32 || elem == ATOMIC_I32;
+      if (elem != F32 && !isInt(elem) && (uniform || (!floatAggregate && !atomic32))) return false;
       out.push_back({t - GROUP, i, elem, uniform});
     }
   }

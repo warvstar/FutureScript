@@ -1698,3 +1698,25 @@ test "independent CPU lanes retain workgroup and subgroup boundaries" {
   gpuDispatch(cpuLanes, {workgroups: 2, groups: {CpuLanes: {output: b, bias: 32}}, subgroupSize: 4, threads: 1, lanes: 1})
   expect a == b && a[0] == 1184 && a[1] == 161 && a[9] == 161 && a[10] == 1184
 }
+
+type CpuAtomics = {unsigned: storage<list<atomic<u32>>>, signed: storage<list<atomic<i32>>>, old: storage<list<u32>>}
+gpu compute(4) fn cpuAtomics(id: ComputeIn, io: CpuAtomics) {
+  var before = io.unsigned[id.x].add(1)
+  var result = io.unsigned[id.x].compareExchange(42, 99)
+  io.old[id.x] = result.exchanged ? result.old : before
+  io.signed[id.x].min(-7)
+  io.signed[id.x].max(-9)
+}
+test "compiled CPU atomics retain wrapping, signed comparison and exchange results" {
+  var resources = fn() {
+    return {unsigned: u32s([4294967295, 41, 4, 6, 1, 2, 3, 4]), signed: i32s([-2147483648, -8, 0, 1, 2, 3, 4, 5]), old: u32s(8)}
+  }
+  var a = resources()
+  var b = resources()
+  gpuDispatch(cpuAtomics, {workgroups: 2, groups: {CpuAtomics: a}, threads: 2})
+  gpuDispatch(cpuAtomics, {workgroups: 2, groups: {CpuAtomics: b}, threads: 1, lanes: 1})
+  expect a.unsigned == b.unsigned && a.signed == b.signed && a.old == b.old
+  expect a.unsigned == u32s([0, 99, 5, 7, 2, 3, 4, 5])
+  expect a.signed == i32s([-9, -8, -7, -7, -7, -7, -7, -7])
+  expect a.old == u32s([4294967295, 42, 4, 6, 1, 2, 3, 4])
+}

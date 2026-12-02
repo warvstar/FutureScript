@@ -547,12 +547,13 @@ Step 5, compiled GPU calls and dispatch
   each storage access uses the invocation's global x index. A leading length guard can shorten the range
   for a padded workgroup. Scalar f32, i32 and u32 uniforms can be numbers or their packed bytes.
   Scalar, vector and matrix storage uses WGSL strides and preserves padding words.
+  The compiler handles 32-bit atomic operations when each invocation owns its storage element.
   The same buffer loop vectorizer handles eligible arithmetic. Native worker threads can each run a checked
   range of whole workgroups. Independent ranges support subgroup IDs, election, uniform broadcast and barriers
   without shared memory.
 - Pure calls compile f32 bitcasts and use the evaluator when a NaN payload needs to be preserved.
 - Draw shaders with resource access, threaded wasm draws and dispatch, barriers over shared memory,
-  cross-lane subgroup operations, texture access, atomic resources, other storage layouts and indexing patterns, derivatives,
+  cross-lane subgroup operations, texture access, shared or 64-bit atomics, other storage layouts and indexing patterns, derivatives,
   bitcasts in dispatch and functions beyond the compiler's size limit still use the existing evaluators.
   `FUT_GPU_TREE=1` forces the evaluator for comparison on native
   builds. The conformance suite runs both CPU call paths.
@@ -560,6 +561,7 @@ Step 5, compiled GPU calls and dispatch
   Compiled calls and the evaluator share the argument and result checks and convert their layouts directly.
 - GPU `u64(x)` and `i64(x)` accept explicit casts. On the CPU and in WGSL, f32 casts to wide integers
   truncate and saturate at the integer limits, and wide integer casts to f32 round once to nearest.
+- f32 casts to `u32` and `i32` likewise saturate at the integer limits in both CPU paths and WGSL.
 
 Step 6, buffer views
 - `b.as(u32s, at?, n?)` shares the backing allocation. The byte offset is relative to the current view.
