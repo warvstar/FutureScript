@@ -1014,11 +1014,11 @@ struct Lower : Alloc, Asm<Lower> {
     Cnd cc;
     switch (i.sub) {
       case ir::C_ICMP: {
-        static constexpr Cc ICC[] = {E, NE, L, LE, G, GE};
+        static constexpr Cc ICC[] = {E, NE, L, LE, G, GE}, UCC[] = {E, NE, B, BE, A, AE};
         u32 a = getX(i.a, RAX);
         if (int c = R(i.b); isConst(c) && (int64_t)kOf(c) == (int32_t)kOf(c)) alui(CMP, a, (int32_t)kOf(c));
         else alu(CMP, a, getX(i.b, R10));
-        cc = {ICC[i.k - O_EQ]};
+        cc = {(i.flags & 2 ? UCC : ICC)[i.k - O_EQ]};
         break;
       }
       case ir::C_CMP:

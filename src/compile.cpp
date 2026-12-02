@@ -2942,7 +2942,8 @@ struct Compiler : Gen, Namespaces {
         Cond c = compareCond(op, lnum, rnum);
         return proveOperands(op, lnum, rnum, lh, rh), c;
       }
-      binop(op, lnum, rnum), proveOperands(op, lnum, rnum, lh, rHome);
+      if (kop & O_W64) kindSides = sidesOf(lk, rKind);
+      binop(op, lnum, rnum), kindSides = 0, proveOperands(op, lnum, rnum, lh, rHome);
       lnum = false, lh = NOH;
     }
     binRest(prec(T_AND) + 1, lnum, lh);

@@ -820,11 +820,11 @@ struct Lower : Alloc {
     u32 cc;
     switch (i.sub) {
       case ir::C_ICMP: {
-        static constexpr u32 ICC[] = {EQ, NE, LT, LE, GT, GE};
+        static constexpr u32 ICC[] = {EQ, NE, LT, LE, GT, GE}, UCC[] = {EQ, NE, LO, LS, HI, HS};
         u32 a = getX(i.a, 9);
         if (int c = R(i.b); isConst(c) && (uint64_t)(c ? f.ins[c].k : 0) < 4096) E(cmpi(a, u32(c ? f.ins[c].k : 0)));
         else E(cmp(a, getX(i.b, 10)));
-        cc = ICC[i.k - O_EQ];
+        cc = (i.flags & 2 ? UCC : ICC)[i.k - O_EQ];
         break;
       }
       case ir::C_CMP:

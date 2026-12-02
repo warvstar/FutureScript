@@ -1016,7 +1016,7 @@ struct Passes {
       Ins& t = f.ins[tv];
       int ph = -1, nphis = 0;
       for (int v : f.blocks[L.H].code) if (f.fwd[v] < 0 && f.ins[v].op == ir::PHI) ph = v, nphis++;
-      if (nphis != 1 || t.op != ir::BRANCH || t.sub != ir::C_ICMP || t.k != O_LT || R(t.a) != ph || !invariant(L, t.b, none)) continue;
+      if (nphis != 1 || t.op != ir::BRANCH || t.sub != ir::C_ICMP || (t.flags & 2) || t.k != O_LT || R(t.a) != ph || !invariant(L, t.b, none)) continue;
       int body = f.blocks[L.H].succ[0], out = f.blocks[L.H].succ[1];
       if (body < 0 || out < 0 || !L.in[body] || L.in[out]) continue;
       Ins& phi = f.ins[ph];
@@ -1084,7 +1084,7 @@ struct Passes {
       if (!loopAt((int)e, L) || L.latches.size() != 1) continue;
       auto& hc = f.blocks[L.H].code;
       Ins& t = f.ins[hc.back()];
-      if (t.op != ir::BRANCH || t.sub != ir::C_ICMP) continue;
+      if (t.op != ir::BRANCH || t.sub != ir::C_ICMP || (t.flags & 2)) continue;
       int body = f.blocks[L.H].succ[0], out = f.blocks[L.H].succ[1];
       if (body < 0 || out < 0 || !L.in[body] || L.in[out]) continue;
       int p = -1, nphi = 0, nlive = 0;
@@ -1386,8 +1386,10 @@ struct Passes {
         int q = B.preds[k], a = R(f.ins[p].args[k]);
         Ins& j = f.ins[f.blocks[q].code.back()];
         // (a constant's bits against k (for x in a list: the end past its length) decide it: a jump)
-        if (br.sub == ir::C_NEBITS && a >= 0 && isConst(a)) {
-          int to = (a ? f.ins[a].k : 0) != br.k ? s0 : s1;
+        if ((br.sub == ir::C_NEBITS || br.sub == ir::C_TRUTHY || br.sub == ir::C_NONNIL) && a >= 0 && isConst(a)) {
+          V bits = a ? (V)f.ins[a].k : 0;  // (a raw constant: never a truth test's)
+          bool yes = br.sub == ir::C_NEBITS ? bits != (V)br.k : br.sub == ir::C_TRUTHY ? truthy(bits) : bits != NIL;
+          int to = yes ? s0 : s1;
           f.blocks[q].succ[0] = to, f.blocks[q].succ[1] = -1;
           auto& ps = f.blocks[to].preds;
           int at = int(std::find(ps.begin(), ps.end(), (int)b) - ps.begin());

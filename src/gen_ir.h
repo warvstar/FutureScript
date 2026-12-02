@@ -401,14 +401,15 @@ struct Gen : CState {
   }
   // A raw 64-bit integer constant (flags 2: never a value's bits, so lower_wasm.h doesn't take it for an object's)
   int rawK(int64_t k) { return add({.op = ir::CONST, .ty = ir::ANY, .flags = 2, .k = k}); }
-  // A u64's or i64's + - * & | ^ << >> where pass 1 speculates: on raw integers, boxed after (H_WIDE; Passes::wideBoxes
-  // drops the boxes a later use unboxes, and keeps loops' values raw). A side the compiler knows is a u64 or i64 is a
-  // Wide (C_KIND checked: a failure is pass 2), a u32 or i32 a whole number, a literal its bits; anything else (an
-  // untyped side, which converts when it runs), / and %: rt_binop.
+  // A u64's or i64's operator where pass 1 speculates: on raw integers, boxed after (H_WIDE; Passes::wideBoxes drops
+  // the boxes a later use unboxes, and keeps loops' values raw); / and % by H_WDIV (raw too); a comparison a C_ICMP
+  // (unsigned for a u64) giving true or false. A side the compiler knows is a u64 or i64 is a Wide (C_KIND checked: a
+  // failure is pass 2), a u32 or i32 a whole number, a literal its bits; an untyped side a whole number in range (what
+  // rt_binop converts; else pass 2, which converts it or raises).
   int wideOp(int op, int a, int b, bool lnum, bool rnum) {
     int base = op & 31;
-    bool sign = kindSides & 4, shift = base == O_SHL || base == O_SHR;
-    if (!(pass == 1 && speculate) || !(base <= O_MUL || (base >= O_BAND && base <= O_SHR)) || base == O_DIV || base == O_MOD) return -1;
+    bool sign = kindSides & 4, shift = base == O_SHL || base == O_SHR, cmp = base >= O_EQ && base <= O_GE;
+    if (!(pass == 1 && speculate) || base > O_SHR) return -1;
     auto side = [&](int v, bool wide, bool known, bool proven, bool count) -> int {
       v = fn.R(v);
       const ir::Ins& c = fn.ins[v];
@@ -451,7 +452,18 @@ struct Gen : CState {
     if (!can(a, lw, lk, false) || !can(b, rw, rk, shift)) return -1;
     int x = side(a, lw, lk, lnum, false), y = side(b, rw, rk, rnum, shift);
     if (shift) y = add({.op = ir::IBIN, .sub = O_BAND, .a = y, .b = rawK(63)});
-    int r = add({.op = ir::IBIN, .sub = (uint8_t)base, .flags = uint8_t(base == O_SHR && !sign ? 2 : 0), .a = x, .b = y});
+    if (cmp) {  // true or false: a branch on the raw values, then a phi (an if's test of it: Passes::threadBranches)
+      int yes = fn.konst(TRUE_), no = fn.konst(FALSE_);
+      int e = fn.branch({.sub = ir::C_ICMP, .flags = uint8_t(sign ? 0 : 2), .a = x, .b = y, .k = base});
+      int from = fn.cur, t = fn.jumpFwd();
+      fn.label(std::array<int, 1>{e});
+      int other = fn.cur, j = fn.label(std::array<int, 1>{t});
+      (void)from, (void)other;
+      return fn.make({.op = ir::PHI, .args = {fn.blocks[j].preds[0] == from ? yes : no, fn.blocks[j].preds[0] == from ? no : yes}}, j);
+    }
+    int r = base == O_DIV || base == O_MOD  // (a call, on the raw values: no box, and no division's edge cases per arch)
+                ? add({.op = ir::HELPER, .sub = (uint8_t)H_WDIV, .args = {x, y, rawK(sign | (base == O_MOD) << 1)}})
+                : add({.op = ir::IBIN, .sub = (uint8_t)base, .flags = uint8_t(base == O_SHR && !sign ? 2 : 0), .a = x, .b = y});
     return add({.op = ir::HELPER, .sub = (uint8_t)H_WIDE, .args = {r, rawK(sign)}});
   }
   int typedOp(int op, int a, int b, bool lnum, bool rnum) {
@@ -614,8 +626,13 @@ struct Gen : CState {
 #if __wasm__
       // What this code takes to be numbers at the loop's top, checked once here (a failure: pass 2 at the loop), so
       // its phis are numbers too, not boxed values (lower_wasm.h: i64 locals, and moves to f64 each time round)
+      // (not a u64 or i64 local's: a Wide, which typedInts checks)
+      std::set<int> wide;
+      for (const auto& L : F->locals)
+        if (L.home < F->depth && !(L.ty & TY_OPT) && (L.ty & 15) == TY_EXT)
+          if (const TypeDesc* d = typeDesc(L.ty); d && (d->k == 'Q' || d->k == 'J')) wide.insert(L.home);
       for (int s = 0; s < F->depth && s + 128 < (int)F->facts.size(); s++)
-        if (F->facts[s + 128] || isFReg(s)) fn.write(1000 + s, guardNum(fn.read(1000 + s)));
+        if ((F->facts[s + 128] || isFReg(s)) && !wide.count(s)) fn.write(1000 + s, guardNum(fn.read(1000 + s)));
 #endif
       typedInts();
       in.push_back(fn.jumpFwd()), fn.label(in), osrIn = true;

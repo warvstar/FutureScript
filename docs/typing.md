@@ -355,8 +355,14 @@ Step 3, under way:
   a phi's predecessor), and drops boxes nothing uses; OSR's entry and native re-entry check a u64/i64 local once
   (`typedInts`). On wasm a box only REENTER reads is made in its rare call's way. An FNV-64 loop over a string: 177 ->
   47 ms natively (what remains is `s.byte`), 516 -> 99 on wasm; with a constant byte, 7 ms native, 367 -> 17 wasm.
-  `FUT_OPT_NOWIDE` turns it off. Not yet: `/` and `%` (the helper), comparisons (`<` on two u64s takes the helper),
-  fields, lists and gpu buffers of u64 (each a box), and a u64 passed or returned (boxed at the call).
+  `FUT_OPT_NOWIDE` turns it off.
+- Then comparisons and `/ %` raw too: a u64's or i64's comparison is a C_ICMP (flags 2: unsigned, a u64's) between
+  true and false, which an `if` testing it threads into one branch (`threadBranches` decides a constant's truth now);
+  `/` and `%` are H_WDIV on the raw values (a call: no box, and bin64's x / 0, x % 0 and least / -1 the same on every
+  arch). A comparison loop 38 -> 8 ms natively, a `/ %` loop 215 -> 8 (tier 1's: no box either way now). And on wasm,
+  OSR's entry checked a u64 local to be a number (tier 1 marks its slot as one) and then a Wide, so it failed every
+  time and the loop stayed in tier 1: a u64 loop in one long call 72 -> 1.4 ns a step. Not yet: fields, lists and gpu
+  buffers of u64 (each a box), and a u64 passed or returned (boxed at the call).
 - Not yet for u64/i64: a literal past 2^53 as a call's argument rounds (`f(u64(...))` is exact;
   the compiler doesn't know the callee's types there), in a list literal argument too. No `u64s` buffer.
 - The float-int boundary and what lists, maps and shapes hold (the rules above): a float into an integer place

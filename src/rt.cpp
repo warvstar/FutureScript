@@ -1047,7 +1047,16 @@ static V rt_fill(V l, V v, int64_t i, int64_t n) {
   return l;
 }
 // FUT_DEOPT_STRESS=N[,seed]: 0 one time in N, at random, which fails the guard it precedes (Passes::stressGuards)
-static V rt_wide(int64_t v, int64_t sign) { return newWide((uint64_t)v, sign); }  // H_WIDE: the optimizing tier's u64 or i64, boxed
+static V rt_wide(int64_t v, int64_t sign) { return newWide((uint64_t)v, sign); }
+// H_WDIV: a u64's or i64's / or % on raw integers (how: 1 an i64's, 2 %), as bin64: x / 0 is x, x % 0 is 0, an i64's
+// / toward zero (its least / -1 is itself), its % floored
+static int64_t rt_wdiv(int64_t x, int64_t y, int64_t how) {
+  uint64_t ux = (uint64_t)x, uy = (uint64_t)y;
+  if (!(how & 1)) return how & 2 ? (int64_t)(uy ? ux % uy : 0) : (int64_t)(uy ? ux / uy : ux);
+  if (!(how & 2)) return y == 0 || (y == -1 && x == INT64_MIN) ? x : x / y;
+  int64_t r = y == 0 || y == -1 ? 0 : x % y;
+  return r != 0 && (r < 0) != (y < 0) ? r + y : r;
+}  // H_WIDE: the optimizing tier's u64 or i64, boxed
 static V rt_stress() {
 #if __wasm__
   return 1;
@@ -1777,7 +1786,7 @@ void rtInit() {
                  (void*)rt_seti, (void*)rt_prep, (void*)rt_list, (void*)rt_iter, (void*)rt_numchk, (void*)rt_undef,
                  (void*)rt_map, (void*)rt_closure, (void*)rt_stale, (void*)rt_echo, nullptr, (void*)rt_yield, nullptr, (void*)rt_throw};
   h[H_PRINTARGS] = (void*)rt_printArgs;
-  h[H_FILL] = (void*)rt_fill, h[H_STRESS] = (void*)rt_stress, h[H_WIDE] = (void*)rt_wide;
+  h[H_FILL] = (void*)rt_fill, h[H_STRESS] = (void*)rt_stress, h[H_WIDE] = (void*)rt_wide, h[H_WDIV] = (void*)rt_wdiv;
   memcpy(vm->helpers, h, sizeof h);  // H_FFI and H_HOT: platformInit
   vm->helpers[H_FORMAT] = (void*)rt_format;
   identCode = callable<+[](V self) { return self; }>();

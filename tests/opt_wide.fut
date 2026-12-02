@@ -80,3 +80,14 @@ print([shifts(18446744073709551615, -9223372036854775808, 63), shifts(1, -1, 64)
 print([tryIt(fn() { return mixU(3, 1.5) }), tryIt(fn() { return mixU(3, -1) }), tryIt(fn() { return mixU(3, "s") })])  // expect: ["the right side of ^ must be a u64 (it meets one), got the number 1.5", "the right side of ^ must be a u64 (it meets one), got the number -1", "bad operands for '^': u64 and string"]
 fn longW(n) { var h: u64 = 7 var g: i64 = -7 var c = 0 while c < n { h = h * 6364136223846793005 + 1442695040888963407 g = g * 3 - c c += 1 } return [h, g] }
 print(longW(300000))  // expect: [2327791245126927335, 137720857258396425]
+// a comparison of u64s (unsigned) or i64s on the raw values, true or false (an if's test of it: a branch), and / and %
+// raw (H_WDIV): x / 0 is x, x % 0 is 0, an i64's % floored, its least / -1 itself
+fn below(n, lim: u64): num { var h: u64 = 1 var c = 0 for i in 0..n { h = h * 6364136223846793005 + 1 if h < lim { c += 1 } } return c }
+fn cmps(a: u64, b: u64, c: i64, d: i64) { return [a < b, a <= b, a > b, a >= b, a == b, a != b, c < d, c <= d, c > d, c >= d, a < 3, 3 > a] }
+fn divs(a: u64, b: u64, c: i64, d: i64) { return [a / b, a % b, c / d, c % d] }
+fn dv(n, k: u64): u64 { var h: u64 = 18446744073709551557 var s: u64 = 0 for i in 0..n { h = h * 6364136223846793005 + 1 s = s + h / k + h % (k + 1) } return s }
+for r in 0..3000 { below(5, 9223372036854775808) cmps(r, 7, -r, 3) divs(r, r % 3, -r, r % 3 - 1) dv(3, 7) }
+print([below(1000, 9223372036854775808), cmps(18446744073709551615, 1, -1, 1), cmps(5, 5, 5, 5)])  // expect: [529, [false, false, true, true, false, true, true, true, false, false, false, false], [false, true, false, true, true, false, false, true, false, true, false, false]]
+print([divs(18446744073709551615, 0, -9223372036854775808, -1), divs(7, 2, -7, 2), divs(7, 0, -7, 0), divs(5, 18446744073709551615, 7, -2), dv(1000, 7)])  // expect: [[18446744073709551615, 0, -9223372036854775808, 0], [3, 1, -3, 1], [7, 0, -7, 0], [0, 5, -3, -1], 4499902690514635843]
+fn longC(n) { var h: u64 = 3 var c = 0 var k = 0 while k < n { h = h * 6364136223846793005 + 1 if h >= 9223372036854775808 { c += 1 } k += 1 } return [c, h % 1000] }
+print(longC(300000))  // expect: [149893, 435]

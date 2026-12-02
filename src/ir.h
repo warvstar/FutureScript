@@ -128,7 +128,8 @@ enum Cond : uint8_t {
   C_WHOLE,   // number a is a whole number, -2^53 <= a < 2^53 (flags 1: -2^63 <= a < 2^63, an int64)
   C_ORDERED, // none of args (numbers' bits, slot reads: types()) is a NaN: checks of each, made at once (Passes::
              // batchChecks); the false edge goes to them, one by one
-  C_ICMP,    // k: O_EQ..O_GE; a, b raw integers (a loop counter's copy and its bound: Passes::intIndices)
+  C_ICMP,    // k: O_EQ..O_GE; a, b raw integers (a loop counter's copy and its bound: Passes::intIndices); flags 2:
+             // unsigned (a u64's)
   C_BUFET,   // a is a buffer whose numbers are of type k ('d' 'f' 'i' 'u' 'b': Buf::et)
   C_ETYPE,   // a is a list (k2 K::List) or map (K::Map) that passed type k (list<T>, map<K, V>) and keeps it: its byte
              // of flags is 1 (typed alone), its etype k (types.cpp's accepts: such a one takes the type with no look)

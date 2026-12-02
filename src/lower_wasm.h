@@ -862,8 +862,9 @@ struct LowerWasm : Passes {
     Ins& i = f.ins[v];
     switch (i.sub) {
       case ir::C_ICMP: {
-        static constexpr uint8_t ICMP[] = {I64_EQ, I64_NE, I64_LT_S, I64_LE_S, I64_GT_S, I64_GE_S};
-        return push(i.a, I64), push(i.b, I64), op(ICMP[i.k - O_EQ]);
+        static constexpr uint8_t ICMP[] = {I64_EQ, I64_NE, I64_LT_S, I64_LE_S, I64_GT_S, I64_GE_S},
+                                 UCMP[] = {I64_EQ, I64_NE, I64_LT_U, 0x58, 0x56, 0x5a};  // (le_u gt_u ge_u)
+        return push(i.a, I64), push(i.b, I64), op((i.flags & 2 ? UCMP : ICMP)[i.k - O_EQ]);
       }
       case ir::C_CMP:
         if (i.flags == 3) return push(i.a, F64), push(i.b, F64), op(CMP[i.k - O_EQ]);
