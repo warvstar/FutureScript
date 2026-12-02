@@ -1190,7 +1190,8 @@ static void* rt_prep(V* w, uint64_t n, uint64_t sym, V sup, IC* ic) {
       std::string hint = is(r, K::List) || is(r, K::Str) ? memberHint(obj(r)->kind, method, true, is(r, K::List) ? "l" : "s") : "";
       ERR("@no-method %s has no method '%s'%s", typeName(r), method.c_str(), hint.c_str());
     }
-    if (ic && is(r, K::Inst) && f->arity == (int)n + 1 && !f->rest) icFill(ic, {header(obj(r)), (uint64_t)f->code});
+    if (ic && (is(r, K::Inst) || is(r, K::Buf)) && f->arity == (int)n + 1 && !f->rest)
+      icFill(ic, {header(obj(r)), (uint64_t)f->code});
   } else if (is(r, K::Fn)) {
     f = as<Fn>(r);
     if (f->op) return effPrep(f, w, n);  // an effect's operation: a handler, the builtin, or an error

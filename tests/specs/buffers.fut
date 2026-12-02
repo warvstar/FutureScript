@@ -182,6 +182,25 @@ test "fillStrided steps through interleaved elements" {
   expect words.toList() == [5, 99, 3, 4, 99, 6, 7, 99]
 }
 
+class StridedFillTarget {
+  fn fillStrided(value, first, last, step) { return value + first + last + step }
+}
+
+fn callStridedFill(receiver, value) { return receiver.fillStrided(value, 0, 8, 2) }
+
+test "a hot buffer method call accepts different receivers" {
+  var words = u32s(8)
+  var bytes = u8s(8)
+  for i in 0..200 { callStridedFill(words, 11) }
+  expect words.toList() == [11, 0, 11, 0, 11, 0, 11, 0]
+  callStridedFill(bytes, 23)
+  expect bytes.toList() == [23, 0, 23, 0, 23, 0, 23, 0]
+  expect callStridedFill(StridedFillTarget(), 3) == 13
+  expect err(fn() { callStridedFill([], 3) }).has("no method")
+  callStridedFill(words, 99)
+  expect words.toList() == [99, 0, 99, 0, 99, 0, 99, 0]
+}
+
 test "fillPattern repeats the original bits even when the pattern overlaps" {
   var words = u32s([0x80000000, 0x7fa12345, 3, 4, 5, 6])
   var pattern = words.as(f32s, 0, 2)

@@ -145,8 +145,8 @@ inline V boxb(bool b) { return b ? TRUE_ : FALSE_; }
 // ---- heap objects (no vtables: JIT code reads Inst fields at fixed offsets) ----
 enum class K : uint8_t { Str, List, Fn, Class, Inst, Map, Clo, Fiber, Ref, Chan, Task, Buf, Wide, Vec, Mat, Free = 0xff };
 // For an Inst, `nslots` and `cid` (its class id) are in the header, so one 64-bit compare of the header checks kind,
-// class and slot count together (the field inline cache). `cid` is zero for every other kind: the method cache
-// compares it alone. (A Wide's sign and a Vec's size are in `nslots`.)
+// class and slot count together (the field inline cache). The method cache compares `cid` alone.
+// Buffers share a reserved class ID because all buffer kinds use the same methods.
 // `zero` stays 0 for that compare (mark bits live in the GC's side bitmap, not here).
 // typed: bit 0, a list or map that has its element type (types.cpp); FROZEN, a parallel for's copy of a value from
 // outside its body, which it may read and not change (touch raises). The inline stores test it along with the kind
@@ -154,6 +154,7 @@ enum class K : uint8_t { Str, List, Fn, Class, Inst, Map, Clo, Fiber, Ref, Chan,
 // where it meets a type (a call's argument, a typed var's value, a typed fn's result), which nothing else holds yet: a
 // check may convert the numbers in it in place (an f32 rounded, a u64 or i64 made one; types.cpp). A store clears it.
 struct Obj { K kind; uint8_t typed; uint16_t nslots; u32 cid; };
+constexpr u32 BUFFER_METHOD_CLASS = 0x80000000u;
 constexpr uint8_t FROZEN = 0x80, FRESH = 0x04;
 constexpr uint64_t LIT_FRESH = 1 << 20;  // H_LIST's and H_MAP's count | this: the literal is FRESH
 struct Str : Obj {
@@ -474,6 +475,7 @@ void gcOwn(Obj*);  // o holds malloc'd memory: finalize it when the GC finds it 
 template <class T> T* make(size_t extra = 0) {
   T* o = new (gcAlloc(sizeof(T) + extra)) T();
   o->kind = T::KIND;
+  if constexpr (T::KIND == K::Buf) o->cid = BUFFER_METHOD_CLASS;
   if constexpr (T::KIND == K::List || T::KIND == K::Map || T::KIND == K::Class || T::KIND == K::Fiber || T::KIND == K::Ref ||
                 T::KIND == K::Chan || T::KIND == K::Task || T::KIND == K::Buf) gcOwn(o);
   return o;
