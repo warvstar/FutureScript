@@ -257,6 +257,93 @@ var floatRecords = {a: packedFloats.as(u8s, 0, 64), b: packedFloats.as(u8s, 16, 
 gpuDispatch(copyFloats, {workgroups: 1, groups: {FloatRecords: floatRecords}, lanes: 4})
 print(packedFloats)  // expect: u32s[2, 100, 2141266757, 2147483648, 24, 101, 2141266757, 2147483648, 6, 102, 2143363909, 4288750405, 28, 103, 2139095040, 1065353216, 14, 104, 4286578688, 4290847557]
 
+type Channels = {raw: storage<list<u32>>, colors: storage<list<vec4f>>}
+gpu compute(4) fn shiftComponents(id: ComputeIn, io: Channels) {
+  io.colors[(id.x + 1) % 4].x = f32FromBits(io.raw[id.x * 4])
+  io.colors[id.x].w = io.colors[(id.x + 3) % 4].x
+}
+words = u32s(16)
+words[0] = 0x7fa12345
+words[4] = 0x80000000
+words[8] = 0x7fc12345
+words[12] = 0x3f800000
+gpuDispatch(shiftComponents, {workgroups: 1, groups: {Channels: {raw: words, colors: words.as(f32s)}}, lanes: 4})
+print([words[0], words[4], words[8], words[12], words[3], words[7], words[11], words[15]])  // expect: [1065353216, 2141266757, 2147483648, 2143363909, 2143363909, 1065353216, 2141266757, 2147483648]
+
+type Matrices = {data: storage<list<mat3x3f>>}
+gpu compute(4) fn writeMatrixComponents(id: ComputeIn, io: Matrices) {
+  io.data[0][id.x][2 - id.x % 3] = f32FromBits(0x7fa12345 + id.x)
+}
+words = u32s([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+try { gpuDispatch(writeMatrixComponents, {workgroups: 1, groups: {Matrices: {data: words.as(f32s)}}, lanes: 4}) }
+catch e { print(e.has("index 3 of a matrix of 3 columns")) }  // expect: true
+print(words)  // expect: u32s[1, 2, 2141266757, 4, 5, 2141266758, 7, 8, 2141266759, 10, 11, 12]
+
+type UniformOffset = {start: u32}
+type UniformAlias = {data: storage<list<u32>>, offset: uniform<UniformOffset>}
+gpu compute(4) fn shiftUniform(id: ComputeIn, io: UniformAlias) {
+  io.data[0] = 10 + id.x
+  io.data[id.x + 1] = io.offset.start + id.x
+}
+words = u32s([3, 4, 5, 6, 7])
+gpuDispatch(shiftUniform, {workgroups: 1, groups: {UniformAlias: {offset: words.as(u32s, 0, 1), data: words}}, lanes: 4})
+print(words)  // expect: u32s[13, 13, 14, 15, 16]
+
+words = u32s([3, 4, 5, 6, 7])
+gpuDispatch(shiftUniform, {workgroups: 1, groups: {UniformAlias: {offset: {start: 3}, data: words}}, lanes: 4})
+print(words)  // expect: u32s[13, 3, 4, 5, 6]
+
+gpu compute(4) fn scatterUniform(id: ComputeIn, io: UniformAlias) {
+  io.data[io.offset.start] = 1 + id.x
+}
+words = u32s([0, 4, 5, 6, 7])
+gpuDispatch(scatterUniform, {workgroups: 1, groups: {UniformAlias: {offset: words.as(u32s, 0, 1), data: words}}, lanes: 4})
+print(words)  // expect: u32s[1, 4, 5, 6, 7]
+
+type UniformColor = {color: vec4f}
+type UniformBits = {raw: storage<list<u32>>, spec: uniform<UniformColor>, dest: storage<list<vec4f>>}
+gpu compute(4) fn copyUniformBits(id: ComputeIn, io: UniformBits) {
+  io.raw[0] = 0x7fa12345 + id.x
+  if io.spec.color.w > 0 {
+    var color = io.spec.color.zxyw
+    io.dest[id.x] = vec4f(color.x, f32FromBits(f32Bits(color.y)), color.zw)
+  }
+}
+fn readUniformBits(raw, spec) {
+  var out = u32s(16)
+  gpuDispatch(copyUniformBits, {workgroups: 1, groups: {UniformBits: {raw: raw, spec: spec, dest: out.as(f32s)}}, lanes: 4})
+  return [out[0], out[1], out[2], out[3], out[13]]
+}
+words = u32s([0xffa12345, 0x80000000, 0x7fc12345, 0x3f800000])
+var uniformResult = readUniformBits(u32s(1), words)
+print(uniformResult)  // expect: [2143363909, 4288750405, 2147483648, 1065353216, 4288750405]
+uniformResult = readUniformBits(words, words)
+print(uniformResult)  // expect: [2143363909, 2141266760, 2147483648, 1065353216, 2141266760]
+uniformResult = readUniformBits(u32s(1), {color: vec4f(1, -0.0, 2, 1)})
+print(uniformResult)  // expect: [1073741824, 1065353216, 2147483648, 1065353216, 1065353216]
+
+gpu compute(4) fn parameterWords(c: ComputeIn, pixels: Pixels, sign: const<f32>, payload: immediate<UniformColor>) {
+  var bits = f32Bits(sign)
+  if c.x > 1 { bits = bits ^ f32Bits(payload.color.x) }
+  pixels.dest[c.x] = bits | f32Bits(payload.color.y)
+}
+gpu compute(4) fn replaceParameter(c: ComputeIn, pixels: Pixels, initial: immediate<vec4f>) {
+  initial.y = f32(c.x) + 1
+  pixels.dest[c.x] = u32(initial.y) + u32(initial.z)
+}
+gpu compute(4) fn replaceParameterBits(c: ComputeIn, pixels: Pixels, initial: immediate<vec4f>) {
+  initial.y = f32(c.x) + 1
+  pixels.dest[c.x] = f32Bits(initial.y)
+}
+words = u32s(4)
+gpuDispatch(parameterWords, {workgroups: 1, groups: {Pixels: {dest: words}}, consts: {sign: -0.0},
+             immediates: {color: vec4f(-0.0, 0, 4, 1)}, lanes: 4})
+print(words)  // expect: u32s[2147483648, 2147483648, 0, 0]
+gpuDispatch(replaceParameter, {workgroups: 1, groups: {Pixels: {dest: words}}, immediates: vec4f(3, 0, 8, 0), lanes: 4})
+print(words)  // expect: u32s[9, 10, 11, 12]
+gpuDispatch(replaceParameterBits, {workgroups: 1, groups: {Pixels: {dest: words}}, immediates: vec4f(3, 0, 8, 0), lanes: 4})
+print(words)  // expect: u32s[1065353216, 1073741824, 1077936128, 1082130432]
+
 type ScalarAlias = {head: storage<u32>, rest: storage<list<u32>>}
 gpu compute(4) fn scalarAlias(id: ComputeIn, io: ScalarAlias) {
   io.head = io.rest[id.x] + 10

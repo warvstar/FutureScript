@@ -583,7 +583,11 @@ Step 5, compiled GPU calls and dispatch
   outside the invocation range. On a gather failure the current store writes nothing. On a scatter failure
   writes from earlier lanes survive. These rules also apply to short buffers indexed by the invocation ID,
   including disjoint views whose fast range preflight rejected them. Small local arrays and vector components
-  can also be indexed and updated within those phases.
+  can also be indexed and updated within those phases. Packed storage assignments can target a vector component or
+  a matrix column, including a component selected within a column. These stores preserve padding and check each
+  index in lane order.
+  When a packed uniform shares bytes with writable storage, ordered dispatch reads it at the point of use.
+  Uniform snapshots and live reads both preserve f32 words for bitcasts and packed stores.
   Ordered kernels without helper calls or textures can also use ordinary integer lists. A mistyped element
   reports its original argument error in the same order as a bounds error, before the current store commits.
   The compiler can inline helpers that read storage without writing to it. A helper whose body returns one
@@ -604,7 +608,8 @@ Step 5, compiled GPU calls and dispatch
   Packed storage with data-dependent indexing and contended atomics can run in a compiled serial range.
   Serial ranges derive 3D invocation IDs from the workgroup grid and read and write ordinary Fut storage values,
   preserving shared reference behavior for lists and maps. They also support images, texture tables, and samplers.
-  Dispatches accept const and immediate parameters. Dynamic indices retain their source-located bounds errors.
+  Dispatches accept const and immediate parameters. Bitcasts of const and read-only immediate values preserve their
+  input words. Dynamic indices retain their source-located bounds errors.
 - Scalar storage bitcasts preserve raw f32 bits through packed reads, writes, selection and negation, including
   record fields and serial gathers. Scalar math builtins use the evaluator's f32 operations on those same words.
   Integer-to-f32 conversions can also feed bitcasts and raw render results after rounding. Observed scalar arithmetic

@@ -32,6 +32,7 @@ struct CpuLowering {
     bool atInvocation = false;
     uint64_t prefix = 0;
     int boxed = -1;
+    Value uniformBits;
   };
   std::vector<Buffer> buffers;
   bool readsResources = false, serialDispatch = false, coordinated = false, dispatching = false, fragmentEffects = false;
@@ -48,6 +49,7 @@ struct CpuLowering {
   int profileContext = -1, profileParent = -1, profileSites = 0;
   bool orderedCommitting = false;
   std::vector<uint8_t> rawFloatLocals;
+  std::vector<Value> parameterBits;
   std::vector<int> orderedContinues, orderedFaultEdges;
   std::vector<int> nextLane;
 
@@ -267,19 +269,21 @@ struct CpuLowering {
     return nullptr;
   }
   struct StoragePlace { Buffer* buffer = nullptr; int node = -1, offset = 0; };
-  StoragePlace storagePlace(int target) {
+  StoragePlace storagePlace(int target, std::vector<int>* subscripts = nullptr) {
     int offset = 0;
     for (;;) {
       const Node& n = unit.nodes[target];
       if (Buffer* b = storage(n)) return {b, target, offset};
-      if (n.op == INDEX) {
-        if (Buffer* b = storage(unit.nodes[unit.kid(n, 0)])) return {b, target, offset};
-        return {};
-      }
-      if (n.op != FIELD) return {};
+      if (n.op != FIELD && n.op != SWIZZLE && n.op != INDEX) return {};
       int base = unit.kid(n, 0), type = unit.nodes[base].ty;
-      if (!isStruct(type)) return {};
-      offset += cpuPackedFieldOffset(unit, type, n.a);
+      if (n.op == FIELD && isStruct(type)) offset += cpuPackedFieldOffset(unit, type, n.a);
+      else if (n.op == SWIZZLE && n.s.size() == 1 && isVec(type))
+        offset += component(n.s[0]) * byteSize(unit, n.ty);
+      else if (n.op == INDEX && isArray(type)) {
+        if (Buffer* b = storage(unit.nodes[base])) return {b, target, offset};
+        return {};
+      } else if (n.op == INDEX && subscripts && (isVec(type) || isMat(type))) subscripts->push_back(target);
+      else return {};
       target = base;
     }
   }
@@ -544,18 +548,34 @@ struct CpuLowering {
     } else args.resize(std::max(args.size(), resource.binding.layout.leaves.size()), index);
     return ir.add({.op = ir::COLLECT, .sub = H_GPUVALUE, .k = (int64_t)mode, .args = std::move(args)});
   }
+  Value readPackedLeaves(const Buffer& resource, int index, int first, int count, bool rawF32) {
+    const auto& leaves = resource.binding.layout.leaves;
+    if (!supported || first + count > (int)leaves.size()) return unsupportedValue();
+    int start = storageStart(resource, index);
+    Value out;
+    for (int i = first; i < first + count; ++i) {
+      const auto& part = leaves[i];
+      int type = rawF32 && part.type == F32 ? U32 : part.type;
+      out.push_back(loadStorage(resource, type, storageOffset(resource, start, part.offset)));
+    }
+    return out;
+  }
+  bool uniformWords(const Buffer& resource) const {
+    return dispatching && resource.binding.uniform && resource.binding.layout.stride;
+  }
+  Value readUniform(const Buffer& resource, int first, int count, bool rawF32 = false) {
+    if (!supported) return {0};
+    auto snapshot = [&] {
+      return part(rawF32 ? resource.uniformBits : resource.uniformValue, first, count);
+    };
+    if (orderedScratch < 0 || !uniformWords(resource)) return snapshot();
+    return select(compare(O_NE, resource.base, integer(0), U64), count,
+                  [&] { return readPackedLeaves(resource, integer(0), first, count, rawF32); }, snapshot);
+  }
   Value readStorage(const Buffer& resource, int index, int site, bool rawF32 = false, int leaf = -1) {
     const auto& leaves = resource.binding.layout.leaves;
     int first = std::max(0, leaf), count = leaf < 0 ? (int)leaves.size() : 1;
-    auto packed = [&] {
-      int start = storageStart(resource, index);
-      Value out;
-      for (int i = first; i < first + count; ++i) {
-        const auto& part = leaves[i];
-        out.push_back(loadStorage(resource, rawF32 ? U32 : part.type, storageOffset(resource, start, part.offset)));
-      }
-      return out;
-    };
+    auto packed = [&] { return readPackedLeaves(resource, index, first, count, rawF32); };
     if (resource.boxed < 0) return packed();
     return select(compare(O_EQ, resource.boxed, integer(0), U32), count, packed, [&] {
       int result = storageValue(resource, index, site, nullptr, rawF32, leaf);
@@ -683,7 +703,11 @@ struct CpuLowering {
   bool rawFloatLocal(int id) const {
     return frames.size() <= 1 && (size_t)id < rawFloatLocals.size() && rawFloatLocals[id];
   }
+  bool hasParameterBits(int id) const {
+    return frames.size() <= 1 && (size_t)id < parameterBits.size() && !parameterBits[id].empty();
+  }
   Value readRawFloatLocal(int id, int type) {
+    if (hasParameterBits(id)) return parameterBits[id];
     if (orderedLane < 0 || id < (int)frames.back().fn->types.size()) return read(slot(id), width(type));
     int column = orderedLocalColumn(id);
     Value out;
@@ -709,10 +733,11 @@ struct CpuLowering {
     const Node& n = unit.nodes[index];
     if (n.ty == F32) return canReadFloatBits(index, true);
     if (!hasFloatLeaves(n.ty)) return true;
-    if (n.op == LOCAL) return rawFloatLocal(n.a);
+    if (n.op == LOCAL) return rawFloatLocal(n.a) || hasParameterBits(n.a);
     if (n.op == SELECT) return canReadPackedFloat(unit.kid(n, 1)) && canReadPackedFloat(unit.kid(n, 2));
     if (packedTexture(n)) return true;
-    if (orderedPackedRead(storagePlace(index))) return true;
+    StoragePlace place = storagePlace(index);
+    if (place.buffer && (uniformWords(*place.buffer) || orderedPackedRead(place))) return true;
     if (packedProjection(n)) return canReadPackedFloat(unit.kid(n, 0));
     if (!packedConstructor(n)) return false;
     for (int i = 0; i < n.nk; ++i)
@@ -724,7 +749,7 @@ struct CpuLowering {
     const Node& n = unit.nodes[index];
     if (n.ty != F32) return false;
     if (constantFloat(index)) return observed;
-    if (n.op == LOCAL) return rawFloatLocal(n.a);
+    if (n.op == LOCAL) return rawFloatLocal(n.a) || hasParameterBits(n.a);
     if (n.op == BUILTIN) {
       if (n.a == B_FROM_BITS) return true;
       if (!observed || !isMath(n.a)) return false;
@@ -739,6 +764,8 @@ struct CpuLowering {
       int left = unit.kid(n, 0), right = unit.kid(n, 1), op = operatorOf(n.a);
       return op >= O_ADD && op <= O_MOD && canReadFloatBits(left, true) && canReadFloatBits(right, true);
     }
+    StoragePlace place = storagePlace(index);
+    if (place.buffer && uniformWords(*place.buffer)) return true;
     return scalarF32Storage(index).buffer || (packedProjection(n) && canReadPackedFloat(unit.kid(n, 0)));
   }
   int readFloatBits(int index) {
@@ -779,7 +806,9 @@ struct CpuLowering {
       return choose(other, [&] { return readFloatBits(unit.kid(n, 1)); },
                            [&] { return readFloatBits(unit.kid(n, 2)); });
     }
-    StoragePlace place = scalarF32Storage(index);
+    StoragePlace place = storagePlace(index);
+    if (place.buffer && uniformWords(*place.buffer)) return readUniform(*place.buffer, storageLeaf(place), 1, true).front();
+    place = scalarF32Storage(index);
     if (!place.buffer) return projectPackedFloat(index, 1).front();
     int element = unit.nodes[place.node].op == INDEX ? storageIndex(*place.buffer, place.node, false) : integer(0);
     if (!supported) return 0;
@@ -849,25 +878,17 @@ struct CpuLowering {
     int count = width(n.ty);
     if (!supported) return {0};
     auto child = [&](int i) { return packedFloatValue(unit.kid(n, i)); };
-    if (n.op == LOCAL && rawFloatLocal(n.a)) return readRawFloatLocal(n.a, n.ty);
+    if (n.op == LOCAL && (rawFloatLocal(n.a) || hasParameterBits(n.a))) return readRawFloatLocal(n.a, n.ty);
     if (packedTexture(n)) return readTexture(n, index, true);
     if (n.op == SELECT) {
       int other = test(scalarExpression(unit.kid(n, 0)));
       return select(other, count, [&] { return child(1); }, [&] { return child(2); });
     }
     StoragePlace place = storagePlace(index);
+    if (place.buffer && uniformWords(*place.buffer)) return readUniform(*place.buffer, storageLeaf(place), count, true);
     if (orderedPackedRead(place)) {
-      const Buffer& buffer = *place.buffer;
       int first = storageLeaf(place), element = storageElement(place, false);
-      const auto& leaves = buffer.binding.layout.leaves;
-      if (!supported || first + count > (int)leaves.size()) return unsupportedValue();
-      int start = storageStart(buffer, element);
-      Value out;
-      for (int i = first; i < first + count; ++i) {
-        const auto& leaf = leaves[i];
-        out.push_back(loadStorage(buffer, leaf.type == F32 ? U32 : leaf.type, storageOffset(buffer, start, leaf.offset)));
-      }
-      return out;
+      return readPackedLeaves(*place.buffer, element, first, count, true);
     }
     if (packedProjection(n)) return projectPackedFloat(index, count);
     if (!packedConstructor(n)) return unsupportedValue();
@@ -1082,7 +1103,7 @@ struct CpuLowering {
       }
       case FIELD: {
         if (const Buffer* resource = storage(n)) {
-          if (resource->binding.uniform) return resource->uniformValue;
+          if (resource->binding.uniform) return readUniform(*resource, 0, count);
           if ((resource->binding.workgroupElements || serialDispatch || orderedScratch >= 0 || resource->boxed >= 0) && !isArray(n.ty))
             return readStorage(*resource, integer(0), index);
         }
@@ -1264,6 +1285,17 @@ struct CpuLowering {
     if (n.op == ASSIGN && storageTarget(unit.kid(n, 0))) return true;
     for (int i = 0; i < n.nk; ++i)
       if (writesStorage(unit.kid(n, i))) return true;
+    return false;
+  }
+  bool writesLocal(int index, int slot) const {
+    const Node& n = unit.nodes[index];
+    if (n.op == ASSIGN) {
+      const Node* target = &unit.nodes[unit.kid(n, 0)];
+      while (target->nk) target = &unit.nodes[unit.kid(*target, 0)];
+      if (target->op == LOCAL && target->a == slot) return true;
+    }
+    for (int i = 0; i < n.nk; ++i)
+      if (writesLocal(unit.kid(n, i), slot)) return true;
     return false;
   }
   void match(const Node& n) {
@@ -1608,7 +1640,8 @@ struct CpuLowering {
           lanes(active, [&] { store(target, expression(rhs)); });
           return active;
         }
-        StoragePlace place = storagePlace(target);
+        std::vector<int> subscripts;
+        StoragePlace place = storagePlace(target, &subscripts);
         if (!place.buffer || place.buffer->binding.uniform || place.buffer->binding.layout.hasHalf) return unsupported();
         std::vector<int> types;
         if (!cpuLeaves(unit, dst.ty, [&](int type) {
@@ -1631,13 +1664,25 @@ struct CpuLowering {
           Buffer& buffer = *place.buffer;
           orderedCommitting = true;
           int at = storageElement(place, true);
+          if (!supported) return;
+          int start = storageStart(buffer, at);
+          // Resolve the place from the resource outward, checking the outer
+          // storage index before a vector component or a matrix column.
+          for (auto it = subscripts.rbegin(); it != subscripts.rend() && supported; ++it) {
+            const Node& sub = unit.nodes[*it];
+            int type = unit.nodes[unit.kid(sub, 0)].ty;
+            CpuPackedLayout layout;
+            if (!cpuPackedLayout(unit, sub.ty, layout)) { unsupported(); break; }
+            int i = indexOf(size(type), scalarExpression(unit.kid(sub, 1)), *it);
+            int stride = layout.stride / buffer.binding.layout.addressUnit();
+            start = bits(O_ADD, start, stride == 1 ? i : bits(O_MUL, i, integer(stride)));
+          }
           orderedCommitting = false;
           if (!supported) return;
           if (buffer.boxed >= 0) {
             writeStorage(buffer, at, place.node, {loadOrdered(0, types[0])});
             return;
           }
-          int start = storageStart(buffer, at);
           for (size_t i = 0; i < types.size(); ++i) {
             int offset = storageOffset(buffer, start, leaves[leaf + i].offset);
             storeStorage(buffer, types[i], offset, loadOrdered((int)i, types[i]));
@@ -1735,23 +1780,36 @@ struct CpuLowering {
     bool orderedBoxed = ordered && !profile && cpuOrderedBoxedLists(unit);
     if (serial || ordered) resourceUnit = configAt(2);
     std::vector<Value> parameters(root.types.size());
+    parameterBits.resize(root.types.size());
     for (int i = 0; i < (int)root.types.size(); ++i) {
       if (i != root.immediate && !root.consts[i]) continue;
+      // Numeric uses keep the ordinary decoded argument. Only an immutable
+      // parameter can expose the original words throughout the shader.
+      bool keepBits = hasFloatLeaves(root.types[i]) && (root.consts[i] || !writesLocal(root.body, i));
       cpuLeaves(unit, root.types[i], [&](int type) {
-        parameters[i].push_back(typedArgument(configAt(nextArg++), type));
+        int value = configAt(nextArg++);
+        int decoded = type == F32 ? fromFloatBits(value) : typedArgument(value, type);
+        parameters[i].push_back(decoded);
+        if (keepBits) parameterBits[i].push_back(type == F32 ? value : decoded);
         return true;
       });
     }
     for (size_t i = 0; i < bindings.size(); ++i) {
       int value = ir.add({.op = ir::ELEM, .flags = 1, .a = resources, .b = integer(2 * (int64_t)i)});
       int length = -1;
-      Value uniform;
+      Value uniform, uniformBits;
       if (bindings[i].uniform) {
         cpuLeaves(unit, bindings[i].element, [&](int type) {
           int v = ir.add({.op = ir::ELEM, .flags = 1, .a = value, .b = integer((int64_t)uniform.size())});
-          uniform.push_back(typedArgument(v, type));
+          if (bindings[i].layout.stride) {
+            int raw = type == F32 ? v : typedArgument(v, type);
+            uniformBits.push_back(raw);
+            uniform.push_back(type == F32 ? fromFloatBits(raw) : raw);
+          } else uniform.push_back(typedArgument(v, type));
           return true;
         });
+        if (ordered && bindings[i].layout.stride)
+          value = ir.add({.op = ir::ELEM, .flags = 1, .a = resources, .b = integer(2 * (int64_t)i + 1)});
       } else {
         length = ir.add({.op = ir::ELEM, .flags = 1, .a = resources, .b = integer(2 * (int64_t)i + 1)});
       }
@@ -1762,7 +1820,7 @@ struct CpuLowering {
         boxed = bits(O_SHR, length, integer(32), true);
         length = width32(U32, length);
       }
-      buffers.push_back({binding, value, length, std::move(uniform), false, 0, boxed});
+      buffers.push_back({binding, value, length, std::move(uniform), false, 0, boxed, std::move(uniformBits)});
     }
     // A leading bounds guard can exclude a padded workgroup tail.
     if (!serial && !ordered && body.nk == 1) {
