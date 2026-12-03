@@ -10,11 +10,12 @@ test "GPU dispatch preserves lane order in compiled batches" {
     if line.has("ordered batch stopped at a bounds error") { faults += 1 }
     if line.has("ordered batch stopped at an invalid storage element") { invalidElements += 1 }
   }
-  expect r.code == 0 && batches == 26 && faults == 12 && invalidElements == 1
+  expect r.code == 0 && batches == 29 && faults == 12 && invalidElements == 1
   expect r.err.has("compiled floatPairs (ordered dispatch)")
   expect r.err.has("compiled shadePair (ordered dispatch)") && r.err.has("compiled shadeFloatWords (ordered dispatch)")
   expect r.err.has("compiled shiftComponents (ordered dispatch)") && r.err.has("compiled writeMatrixComponents (ordered dispatch)")
   expect r.err.has("compiled shiftUniform (ordered dispatch)") && r.err.has("compiled scatterUniform (ordered dispatch)")
+  expect r.err.has("compiled copyUniformBits (ordered dispatch)")
 }
 
 test "GPU map preserves NaN bits and commits complete batches" {

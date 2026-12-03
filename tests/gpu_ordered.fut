@@ -300,6 +300,25 @@ words = u32s([0, 4, 5, 6, 7])
 gpuDispatch(scatterUniform, {workgroups: 1, groups: {UniformAlias: {offset: words.as(u32s, 0, 1), data: words}}, lanes: 4})
 print(words)  // expect: u32s[1, 4, 5, 6, 7]
 
+type UniformColor = {color: vec4f}
+type UniformBits = {raw: storage<list<u32>>, spec: uniform<UniformColor>, dest: storage<list<vec4f>>}
+gpu compute(4) fn copyUniformBits(id: ComputeIn, io: UniformBits) {
+  io.raw[0] = 0x7fa12345 + id.x
+  if io.spec.color.w > 0 {
+    var color = io.spec.color.zxyw
+    io.dest[id.x] = vec4f(color.x, f32FromBits(f32Bits(color.y)), color.zw)
+  }
+}
+fn readUniformBits(raw, spec) {
+  var out = u32s(16)
+  gpuDispatch(copyUniformBits, {workgroups: 1, groups: {UniformBits: {raw: raw, spec: spec, dest: out.as(f32s)}}, lanes: 4})
+  return [out[0], out[1], out[2], out[3], out[13]]
+}
+words = u32s([0xffa12345, 0x80000000, 0x7fc12345, 0x3f800000])
+print(readUniformBits(u32s(1), words))  // expect: [2143363909, 4288750405, 2147483648, 1065353216, 4288750405]
+print(readUniformBits(words, words))  // expect: [2143363909, 2141266760, 2147483648, 1065353216, 2141266760]
+print(readUniformBits(u32s(1), {color: vec4f(1, -0.0, 2, 1)}))  // expect: [1073741824, 1065353216, 2147483648, 1065353216, 1065353216]
+
 type ScalarAlias = {head: storage<u32>, rest: storage<list<u32>>}
 gpu compute(4) fn scalarAlias(id: ComputeIn, io: ScalarAlias) {
   io.head = io.rest[id.x] + 10

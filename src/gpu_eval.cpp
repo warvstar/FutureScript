@@ -2291,7 +2291,8 @@ static uint64_t gpuLeaf(int t, V v, bool rawResult = false) {
   if (rawResult && t == F32) return (W)v;
   return isWide(t) ? v : t == BOOL ? W(v == TRUE_) : isInt(t) ? W(v) : B((float)num(v));
 }
-static V* cpuUniform(const Unit& u, V value, int type, V* out) {
+static V* cpuUniform(const Unit& u, V value, int type, V* out, bool rawFloat = false) {
+  auto write = [&](int t, uint64_t bits) { *out++ = cpuLeaf(rawFloat && t == F32 ? U32 : t, bits); };
   if (is(value, K::Buf)) {
     const Buf* bytes = as<Buf>(value);
     TypeLayout layout{u};
@@ -2300,13 +2301,12 @@ static V* cpuUniform(const Unit& u, V value, int type, V* out) {
     layout.bytes(type, bytes->p, words, true);
     const W* in = words;
     cpuLeaves(u, type, [&](int t) {
-      *out++ = cpuLeaf(t, isWide(t) ? U64of(in) : in[0]);
+      write(t, isWide(t) ? U64of(in) : in[0]);
       in += isWide(t) ? 2 : 1;
       return true;
     });
     return out;
   }
-  auto write = [&](int t, uint64_t bits) { *out++ = cpuLeaf(t, bits); };
   return readLeaves(u, value, type, [] { return std::string{}; }, write, false) ? out : nullptr;
 }
 static void divergentMeeting(const Unit& u, int at);
@@ -3743,7 +3743,7 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
     } else {
       aggregateUniform |= is(value, K::Map) || is(value, K::List);
     }
-    if (b.uniform && !(nextUniform = cpuUniform(u, value, b.element, nextUniform))) return false;
+    if (b.uniform && !(nextUniform = cpuUniform(u, value, b.element, nextUniform, b.layout.stride != 0))) return false;
   }
   // An ordinary storage record can share a map with a uniform or an image.
   if (boxedWrites && (aggregateUniform || textures)) return false;
