@@ -16,6 +16,7 @@ test "GPU dispatch preserves lane order in compiled batches" {
   expect r.err.has("compiled shiftComponents (ordered dispatch)") && r.err.has("compiled writeMatrixComponents (ordered dispatch)")
   expect r.err.has("compiled shiftUniform (ordered dispatch)") && r.err.has("compiled scatterUniform (ordered dispatch)")
   expect r.err.has("compiled copyUniformBits (ordered dispatch)")
+  expect r.err.has("compiled parameterWords (dispatch)") && r.err.has("compiled replaceParameter (dispatch)")
 }
 
 test "GPU map preserves NaN bits and commits complete batches" {

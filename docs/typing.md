@@ -608,7 +608,8 @@ Step 5, compiled GPU calls and dispatch
   Packed storage with data-dependent indexing and contended atomics can run in a compiled serial range.
   Serial ranges derive 3D invocation IDs from the workgroup grid and read and write ordinary Fut storage values,
   preserving shared reference behavior for lists and maps. They also support images, texture tables, and samplers.
-  Dispatches accept const and immediate parameters. Dynamic indices retain their source-located bounds errors.
+  Dispatches accept const and immediate parameters. Bitcasts of const and read-only immediate values preserve their
+  input words. Dynamic indices retain their source-located bounds errors.
 - Scalar storage bitcasts preserve raw f32 bits through packed reads, writes, selection and negation, including
   record fields and serial gathers. Scalar math builtins use the evaluator's f32 operations on those same words.
   Integer-to-f32 conversions can also feed bitcasts and raw render results after rounding. Observed scalar arithmetic

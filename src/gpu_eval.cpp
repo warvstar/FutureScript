@@ -3622,7 +3622,7 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
     if (i != fn.immediate && !fn.consts[i]) continue;
     const W* words = input + fn.frame[i];
     cpuLeaves(u, fn.types[i], [&](int type) {
-      resources.config[nextArg++] = cpuLeaf(type, isWide(type) ? U64of(words) : *words);
+      resources.config[nextArg++] = cpuLeaf(type == F32 ? U32 : type, isWide(type) ? U64of(words) : *words);
       words += isWide(type) ? 2 : 1;
       return true;
     });

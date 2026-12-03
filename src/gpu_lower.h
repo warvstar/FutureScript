@@ -49,6 +49,7 @@ struct CpuLowering {
   int profileContext = -1, profileParent = -1, profileSites = 0;
   bool orderedCommitting = false;
   std::vector<uint8_t> rawFloatLocals;
+  std::vector<Value> parameterBits;
   std::vector<int> orderedContinues, orderedFaultEdges;
   std::vector<int> nextLane;
 
@@ -702,7 +703,11 @@ struct CpuLowering {
   bool rawFloatLocal(int id) const {
     return frames.size() <= 1 && (size_t)id < rawFloatLocals.size() && rawFloatLocals[id];
   }
+  bool hasParameterBits(int id) const {
+    return frames.size() <= 1 && (size_t)id < parameterBits.size() && !parameterBits[id].empty();
+  }
   Value readRawFloatLocal(int id, int type) {
+    if (hasParameterBits(id)) return parameterBits[id];
     if (orderedLane < 0 || id < (int)frames.back().fn->types.size()) return read(slot(id), width(type));
     int column = orderedLocalColumn(id);
     Value out;
@@ -728,7 +733,7 @@ struct CpuLowering {
     const Node& n = unit.nodes[index];
     if (n.ty == F32) return canReadFloatBits(index, true);
     if (!hasFloatLeaves(n.ty)) return true;
-    if (n.op == LOCAL) return rawFloatLocal(n.a);
+    if (n.op == LOCAL) return rawFloatLocal(n.a) || hasParameterBits(n.a);
     if (n.op == SELECT) return canReadPackedFloat(unit.kid(n, 1)) && canReadPackedFloat(unit.kid(n, 2));
     if (packedTexture(n)) return true;
     StoragePlace place = storagePlace(index);
@@ -744,7 +749,7 @@ struct CpuLowering {
     const Node& n = unit.nodes[index];
     if (n.ty != F32) return false;
     if (constantFloat(index)) return observed;
-    if (n.op == LOCAL) return rawFloatLocal(n.a);
+    if (n.op == LOCAL) return rawFloatLocal(n.a) || hasParameterBits(n.a);
     if (n.op == BUILTIN) {
       if (n.a == B_FROM_BITS) return true;
       if (!observed || !isMath(n.a)) return false;
@@ -873,7 +878,7 @@ struct CpuLowering {
     int count = width(n.ty);
     if (!supported) return {0};
     auto child = [&](int i) { return packedFloatValue(unit.kid(n, i)); };
-    if (n.op == LOCAL && rawFloatLocal(n.a)) return readRawFloatLocal(n.a, n.ty);
+    if (n.op == LOCAL && (rawFloatLocal(n.a) || hasParameterBits(n.a))) return readRawFloatLocal(n.a, n.ty);
     if (packedTexture(n)) return readTexture(n, index, true);
     if (n.op == SELECT) {
       int other = test(scalarExpression(unit.kid(n, 0)));
@@ -1276,6 +1281,17 @@ struct CpuLowering {
     if (n.op == ASSIGN && storageTarget(unit.kid(n, 0))) return true;
     for (int i = 0; i < n.nk; ++i)
       if (writesStorage(unit.kid(n, i))) return true;
+    return false;
+  }
+  bool writesLocal(int index, int slot) const {
+    const Node& n = unit.nodes[index];
+    if (n.op == ASSIGN) {
+      const Node* target = &unit.nodes[unit.kid(n, 0)];
+      while (target->nk) target = &unit.nodes[unit.kid(*target, 0)];
+      if (target->op == LOCAL && target->a == slot) return true;
+    }
+    for (int i = 0; i < n.nk; ++i)
+      if (writesLocal(unit.kid(n, i), slot)) return true;
     return false;
   }
   void match(const Node& n) {
@@ -1760,10 +1776,17 @@ struct CpuLowering {
     bool orderedBoxed = ordered && !profile && cpuOrderedBoxedLists(unit);
     if (serial || ordered) resourceUnit = configAt(2);
     std::vector<Value> parameters(root.types.size());
+    parameterBits.resize(root.types.size());
     for (int i = 0; i < (int)root.types.size(); ++i) {
       if (i != root.immediate && !root.consts[i]) continue;
+      // Numeric uses keep the ordinary decoded argument. Only an immutable
+      // parameter can expose the original words throughout the shader.
+      bool keepBits = hasFloatLeaves(root.types[i]) && (root.consts[i] || !writesLocal(root.body, i));
       cpuLeaves(unit, root.types[i], [&](int type) {
-        parameters[i].push_back(typedArgument(configAt(nextArg++), type));
+        int value = configAt(nextArg++);
+        int decoded = type == F32 ? fromFloatBits(value) : typedArgument(value, type);
+        parameters[i].push_back(decoded);
+        if (keepBits) parameterBits[i].push_back(type == F32 ? value : decoded);
         return true;
       });
     }

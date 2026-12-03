@@ -315,9 +315,34 @@ fn readUniformBits(raw, spec) {
   return [out[0], out[1], out[2], out[3], out[13]]
 }
 words = u32s([0xffa12345, 0x80000000, 0x7fc12345, 0x3f800000])
-print(readUniformBits(u32s(1), words))  // expect: [2143363909, 4288750405, 2147483648, 1065353216, 4288750405]
-print(readUniformBits(words, words))  // expect: [2143363909, 2141266760, 2147483648, 1065353216, 2141266760]
-print(readUniformBits(u32s(1), {color: vec4f(1, -0.0, 2, 1)}))  // expect: [1073741824, 1065353216, 2147483648, 1065353216, 1065353216]
+var uniformResult = readUniformBits(u32s(1), words)
+print(uniformResult)  // expect: [2143363909, 4288750405, 2147483648, 1065353216, 4288750405]
+uniformResult = readUniformBits(words, words)
+print(uniformResult)  // expect: [2143363909, 2141266760, 2147483648, 1065353216, 2141266760]
+uniformResult = readUniformBits(u32s(1), {color: vec4f(1, -0.0, 2, 1)})
+print(uniformResult)  // expect: [1073741824, 1065353216, 2147483648, 1065353216, 1065353216]
+
+gpu compute(4) fn parameterWords(c: ComputeIn, pixels: Pixels, sign: const<f32>, payload: immediate<UniformColor>) {
+  var bits = f32Bits(sign)
+  if c.x > 1 { bits = bits ^ f32Bits(payload.color.x) }
+  pixels.dest[c.x] = bits | f32Bits(payload.color.y)
+}
+gpu compute(4) fn replaceParameter(c: ComputeIn, pixels: Pixels, initial: immediate<vec4f>) {
+  initial.y = f32(c.x) + 1
+  pixels.dest[c.x] = u32(initial.y) + u32(initial.z)
+}
+gpu compute(4) fn replaceParameterBits(c: ComputeIn, pixels: Pixels, initial: immediate<vec4f>) {
+  initial.y = f32(c.x) + 1
+  pixels.dest[c.x] = f32Bits(initial.y)
+}
+words = u32s(4)
+gpuDispatch(parameterWords, {workgroups: 1, groups: {Pixels: {dest: words}}, consts: {sign: -0.0},
+             immediates: {color: vec4f(-0.0, 0, 4, 1)}, lanes: 4})
+print(words)  // expect: u32s[2147483648, 2147483648, 0, 0]
+gpuDispatch(replaceParameter, {workgroups: 1, groups: {Pixels: {dest: words}}, immediates: vec4f(3, 0, 8, 0), lanes: 4})
+print(words)  // expect: u32s[9, 10, 11, 12]
+gpuDispatch(replaceParameterBits, {workgroups: 1, groups: {Pixels: {dest: words}}, immediates: vec4f(3, 0, 8, 0), lanes: 4})
+print(words)  // expect: u32s[1065353216, 1073741824, 1077936128, 1082130432]
 
 type ScalarAlias = {head: storage<u32>, rest: storage<list<u32>>}
 gpu compute(4) fn scalarAlias(id: ComputeIn, io: ScalarAlias) {
