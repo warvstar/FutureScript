@@ -2086,7 +2086,7 @@ struct Passes {
       bool rounded = std::any_of(vl.nodes.begin(), vl.nodes.end(), [](const VN& v) { return v.op == VN::ROUND; });
       if (!vl.words && singlePrecision(vl, bufferOnlyVectors)) vl.single = true;
       else if (rounded) continue;
-      if (staticBufferVectors && !vl.words &&
+      if (staticBufferVectors && !vl.words && !vl.single &&
           std::any_of(vl.nodes.begin(), vl.nodes.end(), [](const VN& n) {
             return (n.op == VN::LOAD || n.op == VN::STORE) && n.sub != 'd';
           })) continue;

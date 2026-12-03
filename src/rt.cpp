@@ -1292,6 +1292,7 @@ static V rt_bufferLoop(V address, int64_t start, int64_t limit) {
   int lanes = (int)plan.lanes;
   v128_t slots[maxSlots][packetsPerBatch];
   const v128_t nan = wasm_i64x2_splat(0x7ff8000000000000ll);
+  const v128_t nan32 = wasm_i32x4_splat(0x7fc00000);
   int64_t current = start;
   while (current >= 0 && limit - current >= lanes && !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED)) {
     int packets = (int)std::min<int64_t>((limit - current) / lanes, packetsPerBatch);
@@ -1354,6 +1355,23 @@ static V rt_bufferLoop(V address, int64_t start, int64_t limit) {
           }
           break;
         }
+        case LOAD_F32: {
+          const float* src = (const float*)(uintptr_t)plan.bases[n.a] + current;
+          for (int q = 0; q < packets; ++q) {
+            v128_t value = wasm_v128_load(src + q * 4);
+            out[q] = n.imm ? wasm_v128_bitselect(value, nan32, wasm_f32x4_eq(value, value)) : value;
+          }
+          break;
+        }
+        case STORE_F32: {
+          float* dst = (float*)(uintptr_t)plan.bases[n.a] + current;
+          for (int q = 0; q < packets; ++q, dst += 4) {
+            v128_t value = b[q];
+            if (n.imm) value = wasm_v128_bitselect(value, wasm_v128_load(dst), slots[n.imm - 1][q]);
+            wasm_v128_store(dst, value);
+          }
+          break;
+        }
         MAP_PACKET(SPLAT, wasm_i32x4_splat(n.imm));
         MAP_PACKET(ADD, wasm_i32x4_add(a[q], b[q]));
         MAP_PACKET(SUB, wasm_i32x4_sub(a[q], b[q]));
@@ -1382,6 +1400,20 @@ static V rt_bufferLoop(V address, int64_t start, int64_t limit) {
         MAP_PACKET(GT_F64, wasm_f64x2_gt(a[q], b[q]));
         MAP_PACKET(LE_F64, wasm_f64x2_le(a[q], b[q]));
         MAP_PACKET(GE_F64, wasm_f64x2_ge(a[q], b[q]));
+        MAP_PACKET(SPLAT_F32, wasm_f32x4_splat((float)std::bit_cast<double>(plan.constants[n.dst])));
+        MAP_PACKET(ADD_F32, wasm_f32x4_add(a[q], b[q]));
+        MAP_PACKET(SUB_F32, wasm_f32x4_sub(a[q], b[q]));
+        MAP_PACKET(MUL_F32, wasm_f32x4_mul(a[q], b[q]));
+        MAP_PACKET(DIV_F32, wasm_f32x4_div(a[q], b[q]));
+        MAP_PACKET(NEG_F32, wasm_f32x4_neg(a[q]));
+        MAP_PACKET(SQRT_F32, wasm_f32x4_sqrt(a[q]));
+        MAP_PACKET(FLOOR_F32, wasm_f32x4_floor(a[q]));
+        MAP_PACKET(EQ_F32, wasm_f32x4_eq(a[q], b[q]));
+        MAP_PACKET(NE_F32, wasm_f32x4_ne(a[q], b[q]));
+        MAP_PACKET(LT_F32, wasm_f32x4_lt(a[q], b[q]));
+        MAP_PACKET(GT_F32, wasm_f32x4_gt(a[q], b[q]));
+        MAP_PACKET(LE_F32, wasm_f32x4_le(a[q], b[q]));
+        MAP_PACKET(GE_F32, wasm_f32x4_ge(a[q], b[q]));
       }
 #undef MAP_PACKET
     }

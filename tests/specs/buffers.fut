@@ -555,3 +555,26 @@ test "hot word loops broadcast the current checked scalar and keep the tail" {
   expect err(fn() { scaleWords(out, source, bias, count, invalid) }).has("u32")
   expect out[0] == 17
 }
+
+fn roundFloatBuffer(out: f32s, source: f32s, count: num, bias: f32) {
+  for i in 0..count {
+    var x: f32 = source[i]
+    var shifted: f32 = x + bias
+    out[i] = shifted - x
+  }
+}
+
+test "hot float32 buffer loops round each operation and preserve the tail" {
+  var count = 67
+  var source = f32s(count)
+  var out = f32s(count + 1).fill(-1)
+  for i in 0..count { source[i] = i % 2 == 0 ? 16777216 : 64 }
+  for i in 0..200 { roundFloatBuffer(out, source, count, f32(1)) }
+  for i in 0..count { expect out[i] == i % 2 }
+  expect out[count] == -1
+  roundFloatBuffer(out, source, count, f32(2))
+  for i in 0..count { expect out[i] == 2 }
+  source[0] = f32FromBits(0x7fc00000)
+  roundFloatBuffer(out, source, count, f32(1))
+  expect out[0] != out[0] && out[1] == 1
+}

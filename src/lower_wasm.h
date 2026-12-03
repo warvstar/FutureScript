@@ -1250,6 +1250,9 @@ struct LowerWasm : Passes {
     using namespace bufferloop;
     const auto slots = loop.registerSlots();
     auto reg = [&](int j) { return j < 0 ? uint8_t(0) : (uint8_t)slots[j]; };
+    auto floating = [&](bufferloop::Op op) {
+      return loop.single ? (bufferloop::Op)(op - LOAD_F64 + LOAD_F32) : op;
+    };
     for (int p = 0; p < loop.nbase; ++p) {
       get(FP), push(i.args[2 + p], I32);
       mem(I32_STORE, 2, bufferPlanOffset + offsetof(Plan, bases) + u32(p * 4));
@@ -1260,30 +1263,30 @@ struct LowerWasm : Passes {
       Node op{SPLAT, n.op == VN::STORE ? uint8_t(0) : reg((int)j), reg(n.a), reg(n.b), 0};
       switch (n.op) {
         case VN::LOAD:
-          if (!loop.words) op = {LOAD_F64, op.dst, (uint8_t)n.k, 0, u32(canonical[j])};
+          if (!loop.words) op = {floating(LOAD_F64), op.dst, (uint8_t)n.k, 0, u32(canonical[j])};
           else if (loop.interleavedLoad4(j)) {
             op = {LOAD4, op.dst, (uint8_t)n.k, reg(j + 1), u32(reg(j + 2) | (reg(j + 3) << 8))};
             j += 3;
           } else op = {LOAD, op.dst, (uint8_t)n.k, n.strideShift, n.offset};
           break;
         case VN::STORE:
-          op = {loop.words ? STORE : STORE_F64, 0, (uint8_t)n.k, reg(n.a), n.c < 0 ? 0 : u32(1 + reg(n.c))};
+          op = {loop.words ? STORE : floating(STORE_F64), 0, (uint8_t)n.k, reg(n.a), n.c < 0 ? 0 : u32(1 + reg(n.c))};
           break;
         case VN::WCONST: op.imm = (u32)n.k; break;
         case VN::WINV: break;
         case VN::CONST: case VN::INV:
           if (n.op == VN::CONST && n.k == -1) { op.imm = UINT32_MAX; break; }
-          op.op = SPLAT_F64;
+          op.op = floating(SPLAT_F64);
           get(FP);
           if (n.op == VN::CONST) i64c(n.k);
           else push(i.args[2 + loop.nbase + n.k], F64), this->op(I64_REINTERPRET);
           mem(I64_STORE, 3, bufferPlanOffset + offsetof(Plan, constants) + u32(op.dst * 8));
           break;
-        case VN::BIN: op.op = (bufferloop::Op)(ADD_F64 + n.sub); break;
-        case VN::CMP: op.op = (bufferloop::Op)(EQ_F64 + n.sub - O_EQ); break;
-        case VN::NEG: op.op = NEG_F64; break;
-        case VN::SQRT: op.op = SQRT_F64; break;
-        case VN::FLOOR: op.op = FLOOR_F64; break;
+        case VN::BIN: op.op = floating((bufferloop::Op)(ADD_F64 + n.sub)); break;
+        case VN::CMP: op.op = floating((bufferloop::Op)(EQ_F64 + n.sub - O_EQ)); break;
+        case VN::NEG: op.op = floating(NEG_F64); break;
+        case VN::SQRT: op.op = floating(SQRT_F64); break;
+        case VN::FLOOR: op.op = floating(FLOOR_F64); break;
         case VN::WCMP: op.op = n.sub == O_EQ ? EQ : NE; break;
         case VN::AND: op.op = AND; break;
         case VN::ANDN: op.op = AND_NOT; break;
@@ -1310,7 +1313,7 @@ struct LowerWasm : Passes {
       }
       ++count;
     }
-    get(FP), i64c((int64_t)((uint64_t)(loop.words ? 4 : 2) << 32 | count));
+    get(FP), i64c((int64_t)((uint64_t)(loop.words || loop.single ? 4 : 2) << 32 | count));
     mem(I64_STORE, 3, bufferPlanOffset + offsetof(Plan, count));
     get(FP), i32c((int32_t)bufferPlanOffset), op(I32_ADD), op(I64_EXTEND_U);
     get(current), get(limit), callH(H_BUFFERLOOP), set(current);
