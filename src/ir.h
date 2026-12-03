@@ -211,7 +211,7 @@ inline bool isTerm(Op o) { return o == JMP || o == BRANCH || o == RET; }
 struct VNode {
   // Word operations keep the low 32 bits. WINV uses k for the captured scalar index.
   // A shift uses k for its immediate (bit 5: signed right shift).
-  enum Op : uint8_t { LOAD, INV, CONST, BIN, NEG, SQRT, STORE, CMP, AND, ANDN, OR, SEL, CHECK, ROUND, WCONST, WBIN, WCMP, WSEL, FLOOR, WINV } op;
+  enum Op : uint8_t { LOAD, INV, CONST, BIN, NEG, SQRT, STORE, CMP, AND, ANDN, OR, SEL, CHECK, ROUND, WCONST, WBIN, WCMP, WSEL, FLOOR, WINV, F32BITS } op;
   uint8_t sub = 0;
   int a = -1, b = -1, c = -1;
   int64_t k = 0;
@@ -227,10 +227,13 @@ struct VLoop {
     if (nzero || nnum) return false;
     for (const VNode& n : nodes) {
       if (words) {
-        if (n.op == VNode::WCONST || n.op == VNode::WINV || n.op == VNode::WBIN || n.op == VNode::WCMP || n.op == VNode::WSEL || n.op == VNode::SEL ||
-            n.op == VNode::AND || n.op == VNode::ANDN || n.op == VNode::OR || (n.op == VNode::CONST && n.k == -1)) continue;
+        if (n.op == VNode::WCONST || n.op == VNode::WINV || n.op == VNode::WBIN || n.op == VNode::WCMP || n.op == VNode::WSEL ||
+            (single && n.op == VNode::F32BITS)) continue;
         if ((n.op == VNode::LOAD || n.op == VNode::STORE) && (n.sub == 'i' || n.sub == 'u') && n.c < 0) continue;
-        return false;
+        if (!single) {
+          if (n.op == VNode::SEL || n.op == VNode::AND || n.op == VNode::ANDN || n.op == VNode::OR || (n.op == VNode::CONST && n.k == -1)) continue;
+          return false;
+        }
       }
       switch (n.op) {
         case VNode::LOAD: case VNode::STORE:

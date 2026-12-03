@@ -1414,6 +1414,7 @@ static V rt_bufferLoop(V address, int64_t start, int64_t limit) {
         MAP_PACKET(GT_F32, wasm_f32x4_gt(a[q], b[q]));
         MAP_PACKET(LE_F32, wasm_f32x4_le(a[q], b[q]));
         MAP_PACKET(GE_F32, wasm_f32x4_ge(a[q], b[q]));
+        MAP_PACKET(F32_BITS, wasm_v128_bitselect(a[q], nan32, wasm_f32x4_eq(a[q], a[q])));
       }
 #undef MAP_PACKET
     }

@@ -919,7 +919,9 @@ struct Passes {
       }
       if (i.op == ir::FOFI) {
         const Ins& r = f.ins[R(i.a)];
-        return r.op == ir::IBIN && r.sub == O_I32 ? 5 : r.op == ir::IBIN && r.sub == O_U32 ? 6 : 0;
+        if (r.op == ir::F32BITS) return 6;
+        if (r.op == ir::IBIN) return r.sub == O_I32 ? 5 : r.sub == O_U32 ? 6 : 0;
+        return 0;
       }
       if (i.op == ir::ELEM) {
         if (i.sub == 'i') return 5;
@@ -1725,6 +1727,7 @@ struct Passes {
         if (v <= 0 || depth == 0) return 0;
         const Ins& i = f.ins[R(v)];
         if (i.op == ir::IBIN && (i.sub == O_I32 || i.sub == O_U32)) return i.sub;
+        if (i.op == ir::F32BITS) return O_U32;
         if (i.op == ir::ELEM && wordType(i)) return i.sub == 'i' ? O_I32 : O_U32;
         if (i.op == ir::INTOF && i.sub) return i.sub;
         if (i.op == ir::INTOF || i.op == ir::FOFI) return self(self, i.a, depth - 1);
@@ -1877,7 +1880,7 @@ struct Passes {
       auto num = [&](int v) { int n = operand(v); return n >= 0 && !numv[n] ? (ok = false, -1) : n; };
       auto wordNode = [&](int n) {
         const VN& i = vl.nodes[n];
-        return i.op == VN::WCONST || i.op == VN::WINV || i.op == VN::WBIN || i.op == VN::WSEL ||
+        return i.op == VN::WCONST || i.op == VN::WINV || i.op == VN::WBIN || i.op == VN::WSEL || i.op == VN::F32BITS ||
                (i.op == VN::LOAD && (i.sub == 'i' || i.sub == 'u'));
       };
       auto word = [&](int v) -> int {
@@ -2012,6 +2015,8 @@ struct Passes {
               vl.words |= intStore;
               stores++, loaded.clear();  // another base may refer to the same bytes
             }
+          } else if (bufferOnlyVectors && i.op == ir::F32BITS) {
+            node[u] = add({.op = VN::F32BITS, .a = num(i.a)});
           } else if (bufferOnlyVectors && i.op == ir::INTOF && wordExtension(u)) {
             node[u] = word(i.a);
           } else if (bufferOnlyVectors && i.op == ir::FOFI && wordExtension(i.a)) {
@@ -2081,11 +2086,13 @@ struct Passes {
           }
         vl.nodes = std::move(kept);
       }
-      if (bases.size() > 4 || invs.size() > 8 || vl.nodes.size() > 64) continue;
+      if (bases.size() > 4 || invs.size() > 8) continue;
       vl.nbase = (int)bases.size(), vl.nzero = (int)zeros.size(), vl.nnum = (int)nums.size();
+      bool bitcast = std::any_of(vl.nodes.begin(), vl.nodes.end(), [](const VN& v) { return v.op == VN::F32BITS; });
       bool rounded = std::any_of(vl.nodes.begin(), vl.nodes.end(), [](const VN& v) { return v.op == VN::ROUND; });
-      if (!vl.words && singlePrecision(vl, bufferOnlyVectors)) vl.single = true;
-      else if (rounded) continue;
+      if ((!vl.words || bitcast) && singlePrecision(vl, bufferOnlyVectors)) vl.single = true;
+      else if (bitcast || rounded) continue;
+      if (vl.nodes.size() > 64) continue;
       if (staticBufferVectors && !vl.words && !vl.single &&
           std::any_of(vl.nodes.begin(), vl.nodes.end(), [](const VN& n) {
             return (n.op == VN::LOAD || n.op == VN::STORE) && n.sub != 'd';
@@ -2111,7 +2118,7 @@ struct Passes {
       any = true;
       if (::verbose)
         fprintf(stderr, "[fut] opt: the loop at line %d vectorized (%s)\n", line & 0xffffff,
-                f.vloops.back().words ? "i32" : f.vloops.back().single ? "f32" : "f64");
+                f.vloops.back().words ? (f.vloops.back().single ? "f32/i32" : "i32") : f.vloops.back().single ? "f32" : "f64");
     }
     if (any) reach();
     return any;
@@ -2121,43 +2128,70 @@ struct Passes {
   static bool singlePrecision(ir::VLoop& loop, bool masks) {
     using VN = ir::VNode;
     if (loop.nzero || loop.nnum) return false;
-    std::vector<char> exact(loop.nodes.size(), false);
+    enum Lane { Mask, Word, Float, Single };
+    std::vector<Lane> kind(loop.nodes.size(), Mask);
+    auto number = [&](int lane) { return kind[lane] == Float || kind[lane] == Single; };
     for (size_t i = 0; i < loop.nodes.size(); ++i) {
       const VN& n = loop.nodes[i];
       switch (n.op) {
         case VN::LOAD:
-          if (n.sub != 'f') return false;
-          exact[i] = true;
+          if (n.sub == 'f') kind[i] = Single;
+          else if (loop.words && (n.sub == 'i' || n.sub == 'u')) kind[i] = Word;
+          else return false;
           break;
         case VN::STORE:
-          if (n.sub != 'f' || (n.c >= 0 && !masks)) return false;
+          if (n.sub == 'f') {
+            if (!number(n.a) || (n.c >= 0 && !masks)) return false;
+          } else if (!loop.words || (n.sub != 'i' && n.sub != 'u') || kind[n.a] != Word || n.c >= 0) return false;
           break;
-        case VN::INV: exact[i] = n.sub != 0; break;
+        case VN::INV: kind[i] = n.sub ? Single : Float; break;
         case VN::CONST: {
+          if (n.k == -1) break;  // all-ones mask
           double value = std::bit_cast<double>((uint64_t)n.k);
-          exact[i] = (double)(float)value == value;
+          kind[i] = (double)(float)value == value ? Single : Float;
           break;
         }
-        case VN::ROUND: exact[i] = true; break;
+        case VN::ROUND:
+          if (!number(n.a)) return false;
+          kind[i] = Single;
+          break;
         case VN::NEG: case VN::FLOOR:
-          if (!exact[n.a]) return false;
-          exact[i] = true;
+          if (kind[n.a] != Single) return false;
+          kind[i] = Single;
           break;
         case VN::BIN:
-          if (!exact[n.a] || !exact[n.b]) return false;
+          if (kind[n.a] != Single || kind[n.b] != Single) return false;
+          kind[i] = Float;
           break;
         case VN::SQRT:
-          if (!exact[n.a]) return false;
+          if (kind[n.a] != Single) return false;
+          kind[i] = Float;
           break;
         case VN::CMP:
-          if (!masks || !exact[n.a] || !exact[n.b]) return false;
+          if (!masks || kind[n.a] != Single || kind[n.b] != Single) return false;
           break;
         case VN::AND: case VN::ANDN: case VN::OR:
           if (!masks) return false;
           break;
         case VN::SEL:
           if (!masks) return false;
-          exact[i] = exact[n.b] && exact[n.c];
+          if (number(n.b) && number(n.c)) kind[i] = kind[n.b] == Single && kind[n.c] == Single ? Single : Float;
+          else if (kind[n.b] != Mask || kind[n.c] != Mask) return false;
+          break;
+        case VN::WCONST: case VN::WINV: case VN::WBIN: case VN::WSEL:
+          if (!loop.words) return false;
+          kind[i] = Word;
+          break;
+        case VN::WCMP:
+          if (!loop.words) return false;
+          break;
+        case VN::F32BITS:
+          // A boxed f32 load or rounding step presents a canonical NaN on
+          // Wasm. Leave other producers to scalar code when their NaN sign
+          // or payload may be observable through the bitcast.
+          if (!loop.words || kind[n.a] != Single ||
+              (loop.nodes[n.a].op != VN::LOAD && loop.nodes[n.a].op != VN::ROUND)) return false;
+          kind[i] = Word;
           break;
         default: return false;
       }

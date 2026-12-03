@@ -596,3 +596,32 @@ test "hot float32 buffer comparisons keep greater-than and less-than-or-equal di
   var expected = f32s(count).fillPattern(f32s([-1, -1, 0.5, 1, 2, -1]))
   expect out.slice(0, count) == expected && out[count] == 99
 }
+
+fn encodeFloatBits(out: u32s, source: f32s, count: num, scale: f32, mask: u32) {
+  for i in 0..count {
+    var x: f32 = source[i]
+    var value: f32 = x * scale
+    var bits: u32 = f32Bits(value)
+    out[i] = bits ^ mask
+  }
+}
+
+test "hot float32 bitcasts feed word buffer operations with a scalar tail" {
+  var count = 67
+  var words = u32s([0, 0x80000000, 1, 0x3fc00000, 0x7f7fffff, 0xffa12345, 0x7f800000, 0xff800000])
+  var source = f32s(count)
+  source.as(u32s).fillPattern(words)
+  var out = u32s(count + 1).fill(99)
+  for i in 0..200 { encodeFloatBits(out, source, count, f32(2), 0x55aa00ff) }
+  for scale in [0, 2] {
+    encodeFloatBits(out, source, count, f32(scale), 0x55aa00ff)
+    for i in 0..count {
+      var value: f32 = f32(source[i]) * f32(scale)
+      var bits: u32 = f32Bits(value)
+      expect out[i] == (bits ^ 0x55aa00ff)
+    }
+  }
+  expect out[count] == 99
+  encodeFloatBits(source.as(u32s), source, count, f32(2), 0x55aa00ff)
+  expect source.as(u32s) == out.slice(0, count)
+}

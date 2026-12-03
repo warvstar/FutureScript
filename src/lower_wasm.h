@@ -1263,14 +1263,14 @@ struct LowerWasm : Passes {
       Node op{SPLAT, n.op == VN::STORE ? uint8_t(0) : reg((int)j), reg(n.a), reg(n.b), 0};
       switch (n.op) {
         case VN::LOAD:
-          if (!loop.words) op = {floating(LOAD_F64), op.dst, (uint8_t)n.k, 0, u32(canonical[j])};
+          if (n.sub == 'f' || n.sub == 'd') op = {floating(LOAD_F64), op.dst, (uint8_t)n.k, 0, u32(canonical[j])};
           else if (loop.interleavedLoad4(j)) {
             op = {LOAD4, op.dst, (uint8_t)n.k, reg(j + 1), u32(reg(j + 2) | (reg(j + 3) << 8))};
             j += 3;
           } else op = {LOAD, op.dst, (uint8_t)n.k, n.strideShift, n.offset};
           break;
         case VN::STORE:
-          op = {loop.words ? STORE : floating(STORE_F64), 0, (uint8_t)n.k, reg(n.a), n.c < 0 ? 0 : u32(1 + reg(n.c))};
+          op = {n.sub == 'f' || n.sub == 'd' ? floating(STORE_F64) : STORE, 0, (uint8_t)n.k, reg(n.a), n.c < 0 ? 0 : u32(1 + reg(n.c))};
           break;
         case VN::WCONST: op.imm = (u32)n.k; break;
         case VN::WINV: break;
@@ -1291,6 +1291,7 @@ struct LowerWasm : Passes {
         case VN::NEG: op.op = floating(NEG_F64); break;
         case VN::SQRT: op.op = floating(SQRT_F64); break;
         case VN::FLOOR: op.op = floating(FLOOR_F64); break;
+        case VN::F32BITS: op.op = F32_BITS; break;
         case VN::WCMP: op.op = n.sub == O_EQ ? EQ : NE; break;
         case VN::AND: op.op = AND; break;
         case VN::ANDN: op.op = AND_NOT; break;
@@ -1389,7 +1390,7 @@ struct LowerWasm : Passes {
       if (loop.single) op(F32_DEMOTE_F64);
       simd(splat), set(reg.back());
     }
-    if (!loop.words) {
+    if (!loop.words || loop.single) {
       f64c(0x7ff8000000000000ull);
       if (loop.single) op(F32_DEMOTE_F64);
       simd(splat), set(nan);
@@ -1423,7 +1424,8 @@ struct LowerWasm : Passes {
             }
             at(), io(narrow ? LOAD64_ZERO : LOAD, scale[node.k], offset());
             if (narrow) simd(PROMOTE);
-            if (!loop.words && canonical[j]) tee(reg[j]), get(nan), get(reg[j]), get(reg[j]), simd(eq), simd(SELECT_LANES);
+            if ((node.sub == 'f' || node.sub == 'd') && canonical[j])
+              tee(reg[j]), get(nan), get(reg[j]), get(reg[j]), simd(eq), simd(SELECT_LANES);
             set(reg[j]);
             break;
           case VN::STORE:
@@ -1461,6 +1463,9 @@ struct LowerWasm : Passes {
           case VN::NEG: get(reg[node.a]), simd(neg), set(reg[j]); break;
           case VN::SQRT: get(reg[node.a]), simd(sqrt), set(reg[j]); break;
           case VN::FLOOR: get(reg[node.a]), simd(loop.single ? 104 : 117), set(reg[j]); break;
+          case VN::F32BITS:
+            get(reg[node.a]), get(nan), get(reg[node.a]), get(reg[node.a]), simd(eq), simd(SELECT_LANES), set(reg[j]);
+            break;
           default: break;
         }
       }

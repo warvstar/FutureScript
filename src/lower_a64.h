@@ -798,7 +798,7 @@ struct Lower : Alloc {
         else dimm(reg[j], node.k), splat(reg[j], reg[j]);
       }
     }
-    if (!loop.words) dimm(19, 0x7ff8000000000000ull), splat(19, 19);
+    if (!loop.words || loop.single) dimm(19, 0x7ff8000000000000ull), splat(19, 19);
     for (int b = 0; b < loop.nbase; ++b) addr(base[b], b, 0);
     auto packet = [&](int copy) {
       for (size_t j = 0; j < loop.nodes.size(); ++j) {
@@ -828,7 +828,7 @@ struct Lower : Alloc {
             } else if (!loop.single && n.sub == 'f')
               E(ldrdi(d, b, off)), E(0x0e617800 | d << 5 | d);  // fcvtl
             else E(0x3dc00000 | (off / 16) << 10 | b << 5 | d);  // ldr q
-            if (!loop.words && canonical[j]) {
+            if ((n.sub == 'f' || n.sub == 'd') && canonical[j]) {
               E(0x4e20e400 | wide | d << 16 | d << 5 | 17);  // ordered lanes
               E(0x6ee01c00 | 17 << 16 | 19 << 5 | d);        // replace NaN lanes
             }
@@ -894,6 +894,11 @@ struct Lower : Alloc {
           case VN::NEG: E(0x6ea0f800 | wide | reg[n.a] << 5 | d); break;
           case VN::SQRT: E(0x6ea1f800 | wide | reg[n.a] << 5 | d); break;
           case VN::FLOOR: E(0x4e219800 | wide | reg[n.a] << 5 | d); break;
+          case VN::F32BITS: {
+            u32 a = reg[n.a];
+            E(0x4ea01c00 | a << 16 | a << 5 | d);  // mov vD.16b, vA.16b
+            break;
+          }
           default: break;
         }
       }
