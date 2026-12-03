@@ -927,6 +927,14 @@ void budgetFiberLeave(u32 outer);
 void budgetYieldCheck();
 void fmathInit();  // fmath.cpp: sin, cos, exp, log, pow, ... that give the same bits on every platform
 void method(K k, int sym, void* f, int arity, int optional = 0);
+// wasm: rt_prep writes the parameters a call leaves out into its window, past the values the call put there, and the
+// frame must hold them (frames grow down: slots past it are its caller's). A call site's window has prepRoom(values)
+// slots (values: the callee or receiver and the arguments), which rt_prep is told (n's high half: see padded).
+// padWide: the most any function with optional or ...rest parameters wants, of those compiled or declared so far.
+constexpr int PREP_ROOM = 8;
+inline int padWide = PREP_ROOM;
+inline void padWiden(int slots) { if (slots > padWide) padWide = slots; }
+inline int prepRoom(int values) { return std::max(values, padWide); }
 bool builtinMethod(K k, int sym);   // does a k (list, str, ...) have the method sym
 std::string builtinMethods(K k);    // its methods, for messages
 std::string memberHint(K k, const std::string& name, bool call, const std::string& x);  // "; use x.len() ..." or ""

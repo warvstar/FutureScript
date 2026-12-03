@@ -403,6 +403,7 @@ struct LowerWasm : Passes {
         Ins& i = f.ins[v];
         if (f.fwd[v] >= 0) continue;
         if (i.op == ir::CALLW || i.op == ir::CONSTRUCT || i.op == ir::COLLECT || i.op == ir::CALL) wslots = std::max(wslots, (int)i.args.size());
+        if (i.op == ir::CALLW || i.op == ir::CONSTRUCT) wslots = std::max(wslots, prepRoom((int)i.args.size()));  // (rt_prep's padding)
         if (i.op == ir::LISTPUSH) wslots = std::max(wslots, 2);
         if (i.op == ir::INVENTER || i.op == ir::INVLEAVE) invAt.try_emplace(i.k, (int)invAt.size());
         if (i.op == ir::TRYBEGIN || i.op == ir::TRYEND) tries = std::max(tries, (int)i.k + 1), anyTry |= i.op == ir::TRYBEGIN;
@@ -434,7 +435,7 @@ struct LowerWasm : Passes {
     get(T), op(CALL_INDIRECT), u(0), u(0);
   }
   void prep(int n, int sym, int64_t superSlot, int ic) {  // T = rt_prep(window, n, sym, super class or 0, ic or 0)
-    get(FP), i64c(n), i64c(sym);
+    get(FP), i64c((int64_t)n | (int64_t)prepRoom(n + 1) << 32), i64c(sym);
     if (superSlot >= 0) vmb(), mem(I64_LOAD, 3, vo(&vm->globals[superSlot]));
     else i64c(0);
     if (ic >= 0) vmb(), i32c((int32_t)vo(&vm->ics[ic])), op(I32_ADD);

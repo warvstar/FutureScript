@@ -642,8 +642,10 @@ struct Gen : CState {
   void prep(int base, int n, int sym, int sup, u32 ic) {  // T = rt_prep(window, n, sym, super class (a global, or -1), ic)
     if (sup >= 0) gmem(3, sup);
     else karg(3, 0);
-    warg(0, base), karg(1, n), karg(2, sym), ic ? varg(4, ic) : karg(4, 0), helper(H_PREP), get(R0), op(I32_WRAP), set(T);
+    prepped(base, n);
+    warg(0, base), karg(1, (int64_t)n | (int64_t)prepRoom(n + 1) << 32), karg(2, sym), ic ? varg(4, ic) : karg(4, 0), helper(H_PREP), get(R0), op(I32_WRAP), set(T);
   }
+  void prepped(int base, int n) { F->maxd = std::max(F->maxd, base + prepRoom(n + 1)); }  // (see prepRoom)
   void callWindow(int base, int n, int sym, bool super) {
     if (sym && !super) {
       u32 ic = vo(&vm->ics[cache()]);

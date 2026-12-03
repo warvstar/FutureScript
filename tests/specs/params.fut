@@ -53,3 +53,19 @@ test "spreading" {
   expect throws { two(...nil) }
   expect arity(fn(a, ...r) { return a }) == [1, nil]
 }
+class Wide { fn m(a, b?, c?, d?, e?, f?, g?) { if a == 0 { throw "zero" } return [a, b, g] } }
+fn wideCall(w, x) { return w.m(x) }
+fn fillCall(b) { return b.fill(1) }
+test "a call that leaves parameters out keeps its caller's frame, even when the callee throws" {
+  var w = Wide()
+  var keep = fn(x) { return w.m(x) }
+  var c = channel(1)
+  c.send(1)
+  expect throws { wideCall(w, 0) }
+  expect keep(2) == [2, nil, nil]
+  var bytes = u8s(4)
+  c.recv()
+  c.send(bytes)
+  expect throws { fillCall(bytes) }  // (a native's optional ones: fill(x, start?, end?), on a buffer sent away)
+  expect c.recv().len() == 4
+}

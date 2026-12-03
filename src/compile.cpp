@@ -3990,6 +3990,7 @@ struct Compiler : Gen, Namespaces {
         slow(ptoks[i].p, ptoks[i].line, "slow-untyped", "parameter '" + symName(ptoks[i].sym) + "' has no type: code using it checks what it holds");
     int arity = (int)homes.size();
     if (arity > 64) fail("@limit too many parameters");
+    if (opt || rest) padWiden(arity + 2);  // (see prepRoom)
     if (eff) {
       f.paramHomes.assign(homes.begin() + first, homes.end());
       for (auto& [s, ty] : ptys) eff->params.push_back(s);
@@ -4836,6 +4837,7 @@ struct Compiler : Gen, Namespaces {
           Span& sp = spans[qn];
           Lexer after = L;
           int n = sp.arity = params(&sp.retNum, &after, &sp.opt, &sp.rest, &sp);
+          if (sp.opt || sp.rest) padWiden(n + 2);  // (a call through rt_prep: the receiver, the parameters, a list)
           sp.file = path, sp.src = src;
           open.push_back({qn, p.p, p.line, depth});
           if (!depth) declare(d, 'f', n | (sp.retNum ? 128 : 0));  // callers rely on a `: num` result

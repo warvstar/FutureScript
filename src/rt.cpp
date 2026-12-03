@@ -1132,9 +1132,19 @@ std::string memberHint(K k, const std::string& name, bool call, const std::strin
   if (f->opt) ERR("@arity %s expects %d to %d arguments, got %d", symName(f->name).c_str(), least, most, n);
   ERR("@arity %s expects %d arguments, got %d", symName(f->name).c_str(), most, n);
 }
-static void* padded(Fn* f, V* w, int have) {
+// In wasm the window has `room` slots (prepRoom), and past them is a frame: a callee that wants more (one compiled
+// after the call site, wider than every function before it) is an error, not a write over that frame.
+static void* padded(Fn* f, V* w, int have, int room) {
   if (!f->rest && have >= f->arity) return f->code;
   int named = f->arity - f->rest;
+#if __wasm__
+  if (named + f->rest > room)
+    ERR("@limit on WebAssembly %s takes more parameters (%d) than this call through a method, closure or class has room "
+        "for (%d), as it was compiled before %s was: pass the ones left out as nil, or call it by name",
+        symName(f->name).c_str(), f->arity, room, symName(f->name).c_str());
+#else
+  (void)room;
+#endif
   V rest = NIL;
   if (f->rest) {
     List* l = make<List>();
@@ -1168,6 +1178,9 @@ static V rt_newinst(V c) {
   return box(in);
 }
 static void* rt_prep(V* w, uint64_t n, uint64_t sym, V sup, IC* ic) {
+  int room = int(n >> 32);  // (0: native code, or n_spreadCall's window, with room for every callee)
+  n &= 0xffffffff;
+  if (!room) room = 72;
   V r = w[0];
   Fn* f = nullptr;
   IC* ctor = sym ? nullptr : ic;
@@ -1200,7 +1213,7 @@ static void* rt_prep(V* w, uint64_t n, uint64_t sym, V sup, IC* ic) {
       arityError(f, (int)n, 0);
     }
     memmove(w, w + 1, n * 8);
-    return padded(f, w, (int)n);
+    return padded(f, w, (int)n, room);
   } else if (is(r, K::Clo)) f = as<Clo>(r)->fn;
   else if (is(r, K::Class)) {
     Class* c = as<Class>(r);
@@ -1231,10 +1244,10 @@ static void* rt_prep(V* w, uint64_t n, uint64_t sym, V sup, IC* ic) {
     }
     if (!arityFits(f, (int)n + 1)) arityError(f, (int)n, 1);
     if (ctor && f->arity == (int)n + 1 && !f->rest) *ctor = {r, (uint64_t)f->code};  // the site allocates inline from now on (until the next reload)
-    return padded(f, w, (int)n + 1);
+    return padded(f, w, (int)n + 1, room);
   } else ERR("@not-callable cannot call %s", typeName(r));
   if (!arityFits(f, (int)n + 1)) arityError(f, (int)n, 1);
-  return padded(f, w, (int)n + 1);
+  return padded(f, w, (int)n + 1, room);
 }
 // f(...xs), o.m(a, ...xs), C(...xs): the arguments, gathered in a list, go to the window rt_prep reads (sym: 0, or
 // the method's), then to the callee. (A C++ frame between: a fiber may still yield in it, as in an effect handler.)
@@ -2427,6 +2440,7 @@ void native(const char* name, void* f, int arity) {
   vm->globals[g.slot] = box(g.o = nativeFn(name, f, arity));
 }
 void method(K k, int sym, void* f, int arity, int optional) {
+  if (optional) padWiden(arity + 1);
   consts.push_back(box(growAt(builtins[(int)k], sym) = nativeFn(symName(sym).c_str(), f, arity, optional)));
 }
 
