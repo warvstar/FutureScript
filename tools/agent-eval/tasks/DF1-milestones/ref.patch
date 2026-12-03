@@ -1,5 +1,5 @@
---- a/main.fut
-+++ b/main.fut
+--- a/main.wika
++++ b/main.wika
 @@ -32,3 +32,23 @@
    expect criticalPath(p).len() == 4
    expect summary(p) == "Website: 1/6 done, 13 days left, 11 days end to end"
@@ -37,8 +37,8 @@
  pub fn printReport(p: Project) ! io
  
  // The summary with the time it was made, in whole seconds since 1970.
---- a/report.fut
-+++ b/report.fut
+--- a/report.wika
++++ b/report.wika
 @@ -41,10 +41,27 @@
    return "{p.name}: {done}/{p.tasks.len()} done, {formatDays(remainingDays(p))} left, {formatDays(projectLength(p))} end to end"
  }
@@ -79,8 +79,8 @@
  // Days from the start until the last task finishes.
  pub fn projectLength(p: Project): num !
  
---- a/schedule.fut
-+++ b/schedule.fut
+--- a/schedule.wika
++++ b/schedule.wika
 @@ -48,6 +48,14 @@
    return lists.reverse(path)
  }
@@ -125,8 +125,8 @@
    fn find(id: str): Task?
    fn hire(who: Person): Person
    fn init(name: str)
---- a/tasks.fut
-+++ b/tasks.fut
+--- a/tasks.wika
++++ b/tasks.wika
 @@ -24,10 +24,21 @@
    }
  }

@@ -1,5 +1,5 @@
---- a/entities.fut
-+++ b/entities.fut
+--- a/entities.wika
++++ b/entities.wika
 @@ -100,7 +100,7 @@
    var m = Monster(name, 30 + level * 15, 6 + level * 2, 2 + level)
    m.speed = 3

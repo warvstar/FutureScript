@@ -91,7 +91,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "fut-zed"
+name = "wika-zed"
 version = "0.1.0"
 dependencies = [
  "zed_extension_api",

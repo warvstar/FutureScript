@@ -2,7 +2,7 @@ diff -ruN a/invoice.api b/invoice.api
 --- a/invoice.api	2026-11-28 00:34:39
 +++ b/invoice.api	2026-11-28 01:44:57
 @@ -1,5 +1,8 @@
- // The public interface of invoice.fut, written by `fut api`. `fut test` fails while it is out of date.
+ // The public interface of invoice.wika, written by `wika api`. `wika test` fails while it is out of date.
  
 +// Pay as much of what's still due as the card's balance covers. Returns the cents taken off the card.
 +pub fn applyGiftCard(inv: Invoice, card: GiftCard): num !
@@ -19,9 +19,9 @@ diff -ruN a/invoice.api b/invoice.api
    var lines: list<InvoiceLine> = []
    var number: num
    var region: str
-diff -ruN a/invoice.fut b/invoice.fut
---- a/invoice.fut	2026-11-28 00:33:40
-+++ b/invoice.fut	2026-11-28 01:44:57
+diff -ruN a/invoice.wika b/invoice.wika
+--- a/invoice.wika	2026-11-28 00:33:40
++++ b/invoice.wika	2026-11-28 01:44:57
 @@ -22,6 +22,8 @@
    var shipping: num = 0
    var tax: num = 0
@@ -61,9 +61,9 @@ diff -ruN a/invoice.fut b/invoice.fut
    return out
  }
  
-diff -ruN a/main.fut b/main.fut
---- a/main.fut	2026-11-28 00:34:39
-+++ b/main.fut	2026-11-28 01:44:57
+diff -ruN a/main.wika b/main.wika
+--- a/main.wika	2026-11-28 00:34:39
++++ b/main.wika	2026-11-28 01:44:57
 @@ -35,6 +35,16 @@
    return buildInvoice(number, cart, region)
  }
@@ -134,9 +134,9 @@ diff -ruN a/pricing.api b/pricing.api
  // The discount for a code (case-insensitive), or nil when the code is unknown.
  pub fn lookupCode(code: str): Discount? !
  
-diff -ruN a/pricing.fut b/pricing.fut
---- a/pricing.fut	2026-11-28 00:33:44
-+++ b/pricing.fut	2026-11-28 01:44:57
+diff -ruN a/pricing.wika b/pricing.wika
+--- a/pricing.wika	2026-11-28 00:33:44
++++ b/pricing.wika	2026-11-28 01:44:57
 @@ -83,6 +83,24 @@
    return q
  }

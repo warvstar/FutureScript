@@ -1,6 +1,6 @@
 // A save normally changes a few characters in one file. Positions count UTF-16
 // code units at both ends. null removes a file, including an obsolete import.
-export const isSource = path => path.startsWith("/app/") && path.endsWith(".fut");
+export const isSource = path => path.startsWith("/app/") && path.endsWith(".wika");
 
 export function changes(before, after) {
   const patch = {};

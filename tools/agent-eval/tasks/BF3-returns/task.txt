@@ -1,4 +1,4 @@
-Customers can send back items from an order they've paid for. We need to put the items back on the shelf, work out the refund, and keep a credit note for the books. Please add this in invoice.fut:
+Customers can send back items from an order they've paid for. We need to put the items back on the shelf, work out the refund, and keep a credit note for the books. Please add this in invoice.wika:
 
 1. Invoice lines need to know their SKU and how much of them has come back. Give InvoiceLine two fields: `sku: str` (buildInvoice sets it to the cart line's SKU) and `returned: num` (units returned so far, starting at 0). The InvoiceLine constructor stays as it is.
 
@@ -17,6 +17,6 @@ Customers can send back items from an order they've paid for. We need to put the
 
    It throws when a pair's qty is not positive, when its SKU is not on the invoice, when qty is more than that line has left to return (its qty minus what was returned before), or when the SKU is no longer in the catalog. When it throws, nothing changes: no stock, no `returned`, no credit note.
 
-These change the public interface of invoice.fut: run `fut api main.fut` to update the `.api` files.
+These change the public interface of invoice.wika: run `wika api main.wika` to update the `.api` files.
 
-Add tests for it. `fut test main.fut` must pass when you finish.
+Add tests for it. `wika test main.wika` must pass when you finish.

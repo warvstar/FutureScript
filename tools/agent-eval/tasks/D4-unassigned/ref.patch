@@ -1,5 +1,5 @@
---- a/main.fut
-+++ b/main.fut
+--- a/main.wika
++++ b/main.wika
 @@ -32,3 +32,19 @@
    expect criticalPath(p).len() == 4
    expect summary(p) == "Website: 1/6 done, 13 days left, 11 days end to end"

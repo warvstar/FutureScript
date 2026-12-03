@@ -1,0 +1,12 @@
+// what tests/cli stands on: wikaPath() (wika again), programPath() (files beside a test), environment()
+import "cli.wika" as cli
+
+test "wikaPath runs wika again; programPath is this file; environment is the whole of it" {
+  var r = exec([wikaPath(), "explain", "hot-alloc"])
+  expect r.code == 0 && r.out.slice(0, 10) == "hot-alloc:"
+  var p = programPath()
+  expect p.slice(0, 1) == "/" && p.slice(len(p) - 18, len(p)) == "builtins_test.wika" && cli.exists(cli.program("perf.wika"))
+  var e = environment()
+  expect e.HOME == env("HOME") && e.PATH == env("PATH")
+  expect cli.wika([cli.program("probe.wika")], {env: {WIKA_CLI_PROBE: "yes"}}).out == "yes\n"
+}

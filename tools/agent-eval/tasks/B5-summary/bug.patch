@@ -1,5 +1,5 @@
---- a/pricing.fut
-+++ b/pricing.fut
+--- a/pricing.wika
++++ b/pricing.wika
 @@ -54,7 +54,7 @@
  pub fn shippingCents(grams: num, region: str): num ! {
    if grams <= 0 { return 0 }

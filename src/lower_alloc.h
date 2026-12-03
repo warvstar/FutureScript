@@ -46,7 +46,7 @@ struct Alloc : Passes {
   int here = 0;  // the instruction being emitted's position
   bool scratch(Loc l) const { return l.k == Loc::X ? m.xs.at(l.n) >= 0 : l.k == Loc::D && m.ds.at(l.n) >= 0; }
 
-  Alloc(ir::Func& fn, const Machine& mach) : Passes(fn), m(mach) { numSlots = !::optSwitch("FUT_OPT_NONUMSLOTS"), carryEnds = true, f32Regs = true; }
+  Alloc(ir::Func& fn, const Machine& mach) : Passes(fn), m(mach) { numSlots = !::optSwitch("WIKA_OPT_NONUMSLOTS"), carryEnds = true, f32Regs = true; }
 
   // ---- 3. liveness and intervals ----
   // Only calls to compiled code clobber the allocated registers: a helper (a safepoint, a generic operation's slow
@@ -338,7 +338,7 @@ struct Alloc : Passes {
     return false;
   }
 
-  // The IR as allocated (FUT_OPT_IR)
+  // The IR as allocated (WIKA_OPT_IR)
   void dump() {
     static const char* names[] = {"undef", "const", "param", "phi", "fbin", "fneg", "fsqrt", "ffloor", "fround", "fwiden", "fmod", "ibin", "bin", "neg", "not", "addi", "iadd", "intof", "fofi", "gload", "gstore", "call", "helper", "poll",
                                   "field", "index", "callw", "construct", "listpush", "listend", "typechk", "collect", "numof", "vmload", "vmstore", "slots", "getslot", "setslot", "listbase", "listlen", "elem", "setelem", "osrload", "trybegin", "tryend", "tstore", "tload", "caught", "fuel", "capload", "capstore", "effin", "inventer", "invleave", "reenter", "widev", "bufbase", "buflen", "vecbase", "fpack", "fpackop", "flane", "vloop", "veclane", "f32r", "vecmake", "newinst", "vecset", "jmp", "branch", "ret", "ftoi32", "i32num", "f32bits", "fromf32bits"};

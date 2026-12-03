@@ -1,6 +1,6 @@
 // WebAssembly encoding shared by the code generator (gen_wasm.h) and the module builder (wasm.cpp).
 #pragma once
-#include "fut.h"
+#include "wika.h"
 
 namespace wa {
 enum : uint8_t {
@@ -19,9 +19,9 @@ enum : uint8_t {
 // Parameters: the argument window, the caller's stack pointer (this frame goes below it), the first NA arguments
 // (also in the window, where the collector and natives see them). Then the locals.
 enum : u32 { W = 0, SP = 1, A0 = 2, NA = 4, FP = A0 + NA, R0, NREG = 18, T = R0 + NREG, T2, T3, T4, L0 };  // L0..: cached locals
-// Module layout: type 0 is a fut function (window, sp, a0..a3) -> V; type 1 + h is helper h; type 1 + NH is a C++
+// Module layout: type 0 is a wika function (window, sp, a0..a3) -> V; type 1 + h is helper h; type 1 + NH is a C++
 // function (V* window) -> V that an adapter calls; then imports, see wasm.cpp.
-inline const char* const FUT_SIG = "iillll:l";
+inline const char* const WIKA_SIG = "iillll:l";
 // Helper signatures: parameters, ':' and the result (l: i64, i: i32 pointer; none: void).
 inline const char* const HSIG[NH] = {
     ":", ":", "lll:l", "lli:l", "llli:l", "ll:l", "lll:l", "illli:i", "il:l", "ll:l", "l:l", ":", "il:l", "lli:l",

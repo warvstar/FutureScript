@@ -1,9 +1,9 @@
-// The browser document for an app using window()/present() and std/ui. Its Fut
+// The browser document for an app using window()/present() and std/ui. Its Wika
 // entry draws into #ui. The host owns the pixel and WebGPU presentation surfaces.
 import { copyFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-// Fut reads @window/info for viewport capabilities and URL query parameters.
+// Wika reads @window/info for viewport capabilities and URL query parameters.
 // @window/configure accepts a JSON map of virtual text files, local storage paths,
 // input settings and optional session mailboxes. A supplied client exposes
 // reset, snapshot, submit, retry and stop; its callback reports status changes.
@@ -27,7 +27,7 @@ runWindowSite(${args}).catch(error => { const el=document.getElementById("boot")
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#0b0d10"><title>${escaped}</title><link rel="icon" href="data:,">
-<link rel="preload" as="fetch" crossorigin href="fut.wasm?v=${encodeURIComponent(settings.version)}">
+<link rel="preload" as="fetch" crossorigin href="wika.wasm?v=${encodeURIComponent(settings.version)}">
 <link rel="preload" as="fetch" crossorigin href="${preload}">
 <style>
 html, body {margin:0;height:100%;background:#0b0d10;color:#e4ecdf}

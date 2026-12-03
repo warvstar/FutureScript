@@ -1,8 +1,8 @@
 use zed_extension_api as zed;
 
-struct FutExtension;
+struct WikaExtension;
 
-impl zed::Extension for FutExtension {
+impl zed::Extension for WikaExtension {
     fn new() -> Self {
         Self
     }
@@ -13,8 +13,8 @@ impl zed::Extension for FutExtension {
         worktree: &zed::Worktree,
     ) -> zed::Result<zed::Command> {
         let command = worktree
-            .which("fut")
-            .ok_or_else(|| "fut is required on the project's PATH to run fut lsp".to_string())?;
+            .which("wika")
+            .ok_or_else(|| "wika is required on the project's PATH to run wika lsp".to_string())?;
 
         Ok(zed::Command {
             command,
@@ -24,4 +24,4 @@ impl zed::Extension for FutExtension {
     }
 }
 
-zed::register_extension!(FutExtension);
+zed::register_extension!(WikaExtension);

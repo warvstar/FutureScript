@@ -5,7 +5,7 @@ import { apply } from "./source-delta.mjs";
 // A publisher that compiles (publishLiveSources({patches: true})) sends each save's patch too: a chain of them,
 // numbered from 0, each a delta of the one before (tools/wasm-reloc), which the relay keeps, and /live/patches sends:
 // where the chain is ({chain, seq}), then every patch in it, then each new one. A page that has no compiler
-// (fut-run.wasm, web/live-patch-client.mjs) applies them all, in order. A publisher starts a new chain (seq 0) when
+// (wika-run.wasm, web/live-patch-client.mjs) applies them all, in order. A publisher starts a new chain (seq 0) when
 // it starts, or when the chain has grown long; the relay then drops the old one. With tier 2 on, a page says which
 // functions run hot ({hot: [tier, numArgs]}, once each: the relay passes each on once a chain); the publisher
 // compiles each one's tier 2 into the chain's next patch (tier: true), so every page runs the same code.
@@ -58,7 +58,7 @@ export function liveSourceService(config) {
       this.revision = revision;
     }
 
-    // A patch of the chain (fut: {chain, seq, bytes}), in the transaction that commits its save
+    // A patch of the chain (wika: {chain, seq, bytes}), in the transaction that commits its save
     persistPatch({ chain, seq, bytes, tier, error }) {
       if (chain !== this.chain) this.sql.exec("DELETE FROM patch"), this.ctx.storage.kv.put("chain", chain), this.hot.clear();
       this.sql.exec("INSERT OR REPLACE INTO patch (seq, bytes, tier, error) VALUES (?, ?, ?, ?)", seq, bytes, tier ? 1 : 0, typeof error === "string" ? error.slice(0, 4000) : "");
@@ -100,13 +100,13 @@ export function liveSourceService(config) {
       const where = this.chain ? { chain: this.chain, seq: this.seq } : null;
       if (path === "/live/patches") {
         this.ctx.acceptWebSocket(server, ["patches"]);
-        server.send(JSON.stringify({ revision: this.revision, fut: where }));
+        server.send(JSON.stringify({ revision: this.revision, wika: where }));
         for (const [seq, bytes, tier, error] of this.sql.exec("SELECT seq,bytes,tier,error FROM patch ORDER BY seq").raw())
-          server.send(JSON.stringify({ fut: { chain: this.chain, seq, bytes, ...(tier ? { tier: true } : {}), ...(error ? { error } : {}) } }));
+          server.send(JSON.stringify({ wika: { chain: this.chain, seq, bytes, ...(tier ? { tier: true } : {}), ...(error ? { error } : {}) } }));
         return new Response(null, { status: 101, webSocket: client });
       }
       this.ctx.acceptWebSocket(server, [path === "/live/publish" ? "publisher" : subscriberTag]);
-      server.send(JSON.stringify({ files: this.files, revision: this.revision, ...(path === "/live/publish" ? { fut: where } : {}) }));
+      server.send(JSON.stringify({ files: this.files, revision: this.revision, ...(path === "/live/publish" ? { wika: where } : {}) }));
       return new Response(null, { status: 101, webSocket: client });
     }
 
@@ -123,12 +123,12 @@ export function liveSourceService(config) {
       }
       if (!this.ctx.getTags(ws).includes("publisher")) return ws.close(1008, "Read only");
       if (typeof message !== "string" || message.length > 1_000_000) return ws.close(1009, "Invalid update");
-      const { base, patch, revision = crypto.randomUUID(), fut } = JSON.parse(message);
+      const { base, patch, revision = crypto.randomUUID(), wika } = JSON.parse(message);
       if (typeof revision !== "string" || revision === base || !/^[0-9a-f-]{36}$/.test(revision)) return ws.close(1008, "Invalid revision");
       if (base !== this.revision) return ws.close(1008, "Reconnect for current revision");
       // The chain's next patch, or the first of a new chain
-      if (fut !== undefined && (typeof fut?.chain !== "string" || !/^[0-9a-f-]{36}$/.test(fut.chain) || typeof fut.bytes !== "string" ||
-          fut.seq !== (fut.chain === this.chain ? this.seq + 1 : 0))) return ws.close(1008, "Invalid patch: reconnect for the chain's place");
+      if (wika !== undefined && (typeof wika?.chain !== "string" || !/^[0-9a-f-]{36}$/.test(wika.chain) || typeof wika.bytes !== "string" ||
+          wika.seq !== (wika.chain === this.chain ? this.seq + 1 : 0))) return ws.close(1008, "Invalid patch: reconnect for the chain's place");
       const next = { ...this.files };
       apply(next, patch);
       if (!next[config.entry]) return ws.close(1008, "Missing entry point");
@@ -139,14 +139,14 @@ export function liveSourceService(config) {
       for (const subscriber of this.ctx.getWebSockets(subscriberTag)) {
         try { subscriber.send(update); } catch { subscriber.close(); }
       }
-      if (fut) {
-        const compiled = JSON.stringify({ revision, fut });
+      if (wika) {
+        const compiled = JSON.stringify({ revision, wika });
         for (const subscriber of this.ctx.getWebSockets("patches")) {
           try { subscriber.send(compiled); } catch { subscriber.close(); }
         }
       }
       try {
-        this.ctx.storage.transactionSync(() => (this.persist(next, patch, revision), fut && this.persistPatch(fut)));
+        this.ctx.storage.transactionSync(() => (this.persist(next, patch, revision), wika && this.persistPatch(wika)));
         this.files = next;
       } catch {
         this.ctx.abort("Live source commit failed");
@@ -212,7 +212,7 @@ export function liveSourceService(config) {
       if (Date.now() - cached.at > 3000) cached = { at: Date.now(), version: await publicRelay(env).serverVersion() };
       return cached.version;
     },
-    worker: (env, version) => env[config.server.loader].get("fut-server:" + version, async () => {
+    worker: (env, version) => env[config.server.loader].get("wika-server:" + version, async () => {
       const bucket = bucketOf(env), manifest = await (await bucket.get(`server/${version}.json`))?.json();
       if (!manifest) throw new Error(`live server ${version} has no manifest`);
       const modules = Object.fromEntries(await Promise.all(Object.entries(manifest.modules).map(async ([name, { hash, type }]) => {

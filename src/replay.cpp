@@ -1,4 +1,4 @@
-// Record and replay (fut --record log file.fut, fut --replay log file.fut). A run can't repeat by itself only what it
+// Record and replay (wika --record log file.wika, wika --replay log file.wika). A run can't repeat by itself only what it
 // asks the outside world: the clock, input, files, the environment, an unseeded random(). --record writes down what
 // each of those builtins returned, in order; --replay answers them from the log instead, so the run repeats exactly
 // (numbers give the same bits on every platform, so a log recorded on one replays on another). Sleeps are skipped,
@@ -7,14 +7,14 @@
 //
 // The log is text, one operation per line: its name, a space, then what it returned as JSON ("clock 0.25",
 // "key true", "print \"score 3\""), or "!" if it raised (a replay runs it again, to raise the same way).
-#include "fut.h"
+#include "wika.h"
 #include <cstring>
 #ifndef __wasm__
 #include <fstream>
 #endif
 
 namespace {
-const char* const NAMES[] = {"clock", "time", "random", "key", "mousex", "mousey", "mousedown", "readFile", "env", "environment", "futPath", "args", "listDir", "fileInfo", "realPath", "cwd", "readLine",
+const char* const NAMES[] = {"clock", "time", "random", "key", "mousex", "mousey", "mousedown", "readFile", "env", "environment", "wikaPath", "args", "listDir", "fileInfo", "realPath", "cwd", "readLine",
                              "exec", "execAll", "fetch", "fetchAll", "sleep", "print", "startProcess", "readOutput", "writeInput", "closeInput", "waitProcess",
                              "killProcess", "processId", "waitSignal", "httpListen", "httpAccept", "httpRespond", "httpRespondPart", "httpClose", "watchFiles", "fileChanges", "unwatchFiles"};
 constexpr int N = sizeof NAMES / sizeof *NAMES;
@@ -70,7 +70,7 @@ template <size_t... I> void* wrapper(int i, int arity, std::index_sequence<I...>
 }  // namespace
 
 std::string replayLog() {
-  std::string o = "# fut replay log: name, then the result as JSON (! = it raised)\n";
+  std::string o = "# wika replay log: name, then the result as JSON (! = it raised)\n";
   for (auto& l : lines) o += l + "\n";
   return o;
 }
@@ -90,23 +90,23 @@ void replayBegin(const std::string& log, bool record) {
 }
 bool replayEnded() { return !replaying || at >= lines.size() || divergedOnce; }
 
-#ifndef __wasm__  // the wasm host reads and writes the log itself (fut_replay_begin, fut_replay_log)
+#ifndef __wasm__  // the wasm host reads and writes the log itself (wika_replay_begin, wika_replay_log)
 static std::string logPath;
-bool recordDropped;  // fut --keep-if-slower: the session had no slow frame, so its log isn't kept
+bool recordDropped;  // wika --keep-if-slower: the session had no slow frame, so its log isn't kept
 void recordDrop() { recordDropped = true; }
 bool replayStart(const char* path, bool record) {
   logPath = path;
   std::string log;
   if (!record) {
     std::ifstream in(path);
-    if (!in) return fprintf(stderr, "fut: can't read the replay log %s\n", path), false;
+    if (!in) return fprintf(stderr, "wika: can't read the replay log %s\n", path), false;
     log.assign(std::istreambuf_iterator<char>(in), {});
   }
   replayBegin(log, record);
   atexit([] {  // also after an uncaught error, which exits
     if (recording && recordDropped) return (void)remove(logPath.c_str());
     if (recording) std::ofstream(logPath) << replayLog();
-    else if (!replayEnded()) fprintf(stderr, "fut: the replay ended before the recording did (%zu of %zu operations)\n", at, lines.size());
+    else if (!replayEnded()) fprintf(stderr, "wika: the replay ended before the recording did (%zu of %zu operations)\n", at, lines.size());
   });
   return true;
 }

@@ -1,5 +1,5 @@
---- a/report.fut
-+++ b/report.fut
+--- a/report.wika
++++ b/report.wika
 @@ -25,6 +25,7 @@
  pub fn gantt(p: Project): str ! {
    var spans = earliest(p)

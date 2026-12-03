@@ -1,5 +1,5 @@
---- a/pricing.fut
-+++ b/pricing.fut
+--- a/pricing.wika
++++ b/pricing.wika
 @@ -77,7 +77,7 @@
  // Cost and transit time: 3 days domestic, 10 international, one more for parcels over 5 kg.
  pub fn quoteShipping(grams: num, region: str): ShippingQuote ! {

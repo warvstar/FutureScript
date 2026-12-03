@@ -52,7 +52,7 @@ static std::string frameDesc(uintptr_t ra) {
 static void eachFrame(const std::string& d, std::vector<std::string>& fr) {  // (frameDesc's lines, one per frame)
   for (size_t at = 0, nl; at < d.size(); at = nl + 1) nl = d.find('\n', at), fr.push_back(d.substr(at, nl + 1 - at));
 }
-// The fut frames at instruction pc (codeMu held), innermost first (code inlined there gives one per function): how
+// The wika frames at instruction pc (codeMu held), innermost first (code inlined there gives one per function): how
 // many, up to max. For the sampler (profile.cpp), which records pcs in a signal handler and names them here later.
 int codeFrames(uintptr_t pc, CodeFrame* out, int max) {
   auto it = lineTabs.upper_bound((CodeUnit*)pc);
@@ -98,7 +98,7 @@ static void __asan_handle_no_return() {}
 static TLS std::string fiberTrace;  // frames of a fiber that ended with an error, printed if nothing catches it
 ISO_LOCAL(fiberTrace);
 void traceAdd(const std::string& frames) { fiberTrace += frames; }
-// profileSite(): the nearest fut frame in another file than the innermost one's (a library's caller), "file:line"
+// profileSite(): the nearest wika frame in another file than the innermost one's (a library's caller), "file:line"
 std::string callSite() {
   std::vector<std::string> fr;
   {
@@ -244,11 +244,11 @@ void restartMain() { longjmp(*errJmp, 2); }
 static uint8_t* jit;
 static size_t jitUsed;
 // One region keeps every bl/b within reach (+-128MB). Its size is what a fork costs on macOS (a MAP_JIT region's
-// every page, used or not: 1.7 ms at 128 MB, 0.8 at 32), so fut test, which forks, reserves less (jitReserve).
+// every page, used or not: 1.7 ms at 128 MB, 0.8 at 32), so wika test, which forks, reserves less (jitReserve).
 static size_t JIT_SIZE = 128 << 20;
-void (*jitFull)();  // (fut test's parent) out of room: run again with all of it
+void (*jitFull)();  // (wika test's parent) out of room: run again with all of it
 void jitReserve(size_t bytes) {
-  if (const char* mb = getenv("FUT_JIT_MB"); mb && atoi(mb) > 0) bytes = std::min<size_t>(atoi(mb), 128) << 20;
+  if (const char* mb = getenv("WIKA_JIT_MB"); mb && atoi(mb) > 0) bytes = std::min<size_t>(atoi(mb), 128) << 20;
   JIT_SIZE = bytes;
 }
 bool inJitCode(uintptr_t p) { return jit && p >= (uintptr_t)jit && p < (uintptr_t)jit + JIT_SIZE; }
@@ -292,7 +292,7 @@ JitBatch::~JitBatch() {
   writable(false);
   if (dirtyLo < dirtyHi) flushCode(dirtyLo, dirtyHi - dirtyLo);
 }
-// A forked child (fut test runs each test in one) can start with this thread's JIT pages in write mode, so the
+// A forked child (wika test runs each test in one) can start with this thread's JIT pages in write mode, so the
 // first instruction fetched from them faults (about 1 fork in 25); set execute mode explicitly.
 void jitForked() { writable(writeDepth); }
 // Written code is made visible to instruction fetch right away, not at the end of the batch: another isolate's
@@ -313,7 +313,7 @@ static CodeUnit* jitAlloc(size_t n) {
   }
   if (jitUsed + bytes > JIT_SIZE) {
     if (jitFull) jitFull();
-    fprintf(stderr, "fut: out of JIT memory (%zu MB; FUT_JIT_MB=128 gives the most)\n", JIT_SIZE >> 20), exit(1);
+    fprintf(stderr, "wika: out of JIT memory (%zu MB; WIKA_JIT_MB=128 gives the most)\n", JIT_SIZE >> 20), exit(1);
   }
   return (CodeUnit*)(jit + (jitUsed += bytes) - bytes);
 }
@@ -344,11 +344,11 @@ static void listing(const Code& k) {  // --asm: an assembler file of the code's 
     s += b;
   }
 }
-// FUT_PERF_MAP=1: each body installed, a line of /tmp/perf-<pid>.map ("start size name"), which samply, perf and
+// WIKA_PERF_MAP=1: each body installed, a line of /tmp/perf-<pid>.map ("start size name"), which samply, perf and
 // other profilers read to name JIT code; a later line for the same range (code reused) wins, as they read it
 static void perfMap(CodeUnit* p, size_t words, const std::string& name, const std::string& file) {
   static FILE* f = [] {
-    const char* on = getenv("FUT_PERF_MAP");
+    const char* on = getenv("WIKA_PERF_MAP");
     if (!on || !*on || !strcmp(on, "0")) return (FILE*)nullptr;
     return fopen(("/tmp/perf-" + std::to_string(getpid()) + ".map").c_str(), "w");
   }();
@@ -498,7 +498,7 @@ void platformInit() {
 #endif
   jit = (uint8_t*)mmap(fixedJit, JIT_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, jitFlags, -1, 0);
   if (jit == MAP_FAILED) perror("mmap"), exit(1);
-  if (fixedJit && jit != fixedJit) fputs("fut: the JIT's area isn't free at its fixed address\n", stderr), exit(1);
+  if (fixedJit && jit != fixedJit) fputs("wika: the JIT's area isn't free at its fixed address\n", stderr), exit(1);
   arch::init();
 }
 

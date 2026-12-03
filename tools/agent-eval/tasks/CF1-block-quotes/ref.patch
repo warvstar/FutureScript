@@ -9,8 +9,8 @@
  // text is what follows the marker, trimmed; level is the heading level, or the list depth (two spaces of indent per step).
  pub class Line {
    var kind: str
---- a/lexer.fut
-+++ b/lexer.fut
+--- a/lexer.wika
++++ b/lexer.wika
 @@ -12,7 +12,7 @@
    fn init(kind: str, text: str, line: num, col: num) { self.kind = kind self.text = text self.line = line self.col = col }
  }
@@ -49,8 +49,8 @@
    Rule
    Text(s: str)
    Em(parts: list)
---- a/parser.fut
-+++ b/parser.fut
+--- a/parser.wika
++++ b/parser.wika
 @@ -7,6 +7,7 @@
    Para(parts: list)
    ListItem(depth: num, ordered: bool, parts: list)
@@ -91,7 +91,7 @@
      } else if l.kind == "fence" {
 @@ -143,6 +160,11 @@
    expect d.nodes[2:5] == [Node.ListItem(0, false, [Node.Text("one")]), Node.ListItem(1, false, [Node.Text("two")]), Node.ListItem(0, true, [Node.Text("first")])]
-   expect d.nodes[5:] == [Node.CodeBlock("fut", "var x = 1"), Node.Rule]
+   expect d.nodes[5:] == [Node.CodeBlock("wika", "var x = 1"), Node.Rule]
    expect d.headings().len() == 1
 +}
 +
@@ -101,8 +101,8 @@
  }
  
  test "parse keeps a document without a top heading untitled" {
---- a/render.fut
-+++ b/render.fut
+--- a/render.wika
++++ b/render.wika
 @@ -58,6 +58,11 @@
          var cls = lang == "" ? "" : " class=\"language-{lang}\""
          out.push("<pre><code{cls}>" + escape(text) + "</code></pre>")
@@ -126,10 +126,10 @@
  }
  
  test "slug" {
---- a/stats.fut
-+++ b/stats.fut
+--- a/stats.wika
++++ b/stats.wika
 @@ -2,6 +2,7 @@
- import "render.fut"
+ import "render.wika"
  import "std/strings"
  import "std/math"
 +import "std/lists"

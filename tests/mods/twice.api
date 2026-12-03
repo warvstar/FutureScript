@@ -1,4 +1,4 @@
-// The public interface of twice.fut, written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of twice.wika, written by `wika api`. `wika test` fails while it is out of date.
 
-// imported both ways: as a module (twice_as.fut) and plainly (twice_plain.fut)
+// imported both ways: as a module (twice_as.wika) and plainly (twice_plain.wika)
 pub fn twiceMk()

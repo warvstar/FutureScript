@@ -1,7 +1,7 @@
 // Watching a directory tree for changes (watchFiles, fileChanges: src/serve.cpp), with macOS's FSEvents. FSEvents
-// runs on libdispatch, which a forked process (fut test's) can't start, so the watching is a process of its own,
-// this binary again (fut --watch-files dir, fsWatchRun): it writes each changed path as a line. Apart from serve.cpp
-// because CoreServices' names clash with fut.h's.
+// runs on libdispatch, which a forked process (wika test's) can't start, so the watching is a process of its own,
+// this binary again (wika --watch-files dir, fsWatchRun): it writes each changed path as a line. Apart from serve.cpp
+// because CoreServices' names clash with wika.h's.
 #include <CoreServices/CoreServices.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
@@ -45,7 +45,7 @@ void onEvents(ConstFSEventStreamRef, void*, size_t n, void* paths, const FSEvent
 }
 }  // namespace
 
-// fut --watch-files dir: "ready\n" (or "!why\n" and status 1), then the paths that change, a line each, until stdin
+// wika --watch-files dir: "ready\n" (or "!why\n" and status 1), then the paths that change, a line each, until stdin
 // closes (the program that started it has gone)
 int fsWatchRun(const char* dir) {
   signal(SIGPIPE, SIG_IGN);
@@ -55,7 +55,7 @@ int fsWatchRun(const char* dir) {
   if (stat(r, &st) || !S_ISDIR(st.st_mode)) return dprintf(1, "!not a directory\n"), 1;
   watchReal = r, watchGiven = dir;
   while (watchGiven.size() > 1 && watchGiven.back() == '/') watchGiven.pop_back();
-  // CoreServices is loaded here, in this process only: linked, it would load into every fut process at its start.
+  // CoreServices is loaded here, in this process only: linked, it would load into every wika process at its start.
   void* cs = dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_LAZY);
   auto fn = [&](const char* name) { return cs ? dlsym(cs, name) : nullptr; };
   auto stringCreate = (decltype(&CFStringCreateWithCString))fn("CFStringCreateWithCString");
@@ -71,7 +71,7 @@ int fsWatchRun(const char* dir) {
   // 50 ms: the changes in that time come together (an editor's save can be several writes: truncate, then write)
   FSEventStreamRef s = streamCreate(nullptr, onEvents, nullptr, a, kFSEventStreamEventIdSinceNow, 0.05,
                                     kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer);
-  setQueue(s, dispatch_queue_create("fut.watchFiles", nullptr));
+  setQueue(s, dispatch_queue_create("wika.watchFiles", nullptr));
   if (!start(s)) return dprintf(1, "!FSEvents would not start\n"), 1;
   flush(s);
   if (write(1, "ready\n", 6) != 6) return 0;

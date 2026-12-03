@@ -1,5 +1,5 @@
---- a/render.fut
-+++ b/render.fut
+--- a/render.wika
++++ b/render.wika
 @@ -98,7 +98,7 @@
  }
  

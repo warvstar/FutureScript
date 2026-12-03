@@ -1,4 +1,4 @@
-// Drive a Fut network program from either Node or the browser. The program chooses its
+// Drive a Wika network program from either Node or the browser. The program chooses its
 // endpoints, subscriptions and wire format. This host owns only fetch, sockets and clocks.
 export class SocketService {
   constructor(openProgram, onStatus, origin, clock = performance) {

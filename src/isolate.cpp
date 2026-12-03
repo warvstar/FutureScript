@@ -21,10 +21,10 @@
 //   others; one that runs for a whole slice while another of its thread's waits is asked to yield at its next poll
 //   (vm->poll bit 8, set by a ticker thread). The root keeps the thread it started on (main(), say, may own the
 //   window), and its waits block that thread.
-// - seeded (fut test, --seed n): every isolate of the program runs on the root's thread, and at each channel
+// - seeded (wika test, --seed n): every isolate of the program runs on the root's thread, and at each channel
 //   operation (and print) a generator seeded with n picks which runnable isolate goes on. The same seed replays the
 //   same interleaving; between those points isolates share nothing, so nothing else can differ.
-#include "fut.h"
+#include "wika.h"
 #include <cmath>
 #include <map>
 #include <unordered_map>
@@ -38,14 +38,14 @@
 #endif
 #if defined(__has_feature)
 #if __has_feature(thread_sanitizer)
-#define FUT_TSAN 1  // TSan follows each isolate's stack as a fiber of its own
+#define WIKA_TSAN 1  // TSan follows each isolate's stack as a fiber of its own
 extern "C" void* __tsan_get_current_fiber();
 extern "C" void* __tsan_create_fiber(unsigned);
 extern "C" void __tsan_destroy_fiber(void*);
 extern "C" void __tsan_switch_to_fiber(void*, unsigned);
 #endif
 #if __has_feature(address_sanitizer)
-#define FUT_ASAN 1
+#define WIKA_ASAN 1
 extern "C" void __asan_unpoison_memory_region(void const volatile*, size_t);
 extern "C" void __sanitizer_start_switch_fiber(void** fakeStackSave, const void* bottom, size_t size);
 extern "C" void __sanitizer_finish_switch_fiber(void* fakeStackSave, const void** bottomOld, size_t* sizeOld);
@@ -181,7 +181,7 @@ TLS std::vector<V>* building;                    // objects a message is being r
 ISO_LOCAL(me);
 ISO_LOCAL(handles);
 ISO_LOCAL(building);
-// fut.h's isolate-local variables
+// wika.h's isolate-local variables
 ISO_LOCAL(fiberCur);
 ISO_LOCAL(fiberMainSp);
 ISO_LOCAL(fiberMainTop);
@@ -207,7 +207,7 @@ void stateFree(char* b) {
 void stateSwap(char* b) { for (auto& l : isoLocals()) l.swap(b + l.off); }
 
 #if __wasm__
-// The shadow stack (C++ frames that need memory, and fut frames' slots); the host keeps each isolate's wasm stack.
+// The shadow stack (C++ frames that need memory, and wika frames' slots); the host keeps each isolate's wasm stack.
 constexpr size_t ISO_STACK = 256 << 10, ISO_GUARD = 16 << 10;  // as a fiber's
 char* stackNew() { return (char*)aligned_alloc(16, ISO_STACK); }
 void stackFree(char* s) { free(s); }
@@ -228,7 +228,7 @@ char* stackNew() {
   return s;
 }
 void stackFree(char* s) {
-#ifdef FUT_ASAN
+#ifdef WIKA_ASAN
   __asan_unpoison_memory_region(s + (16 << 10), ISO_STACK - (16 << 10));  // its last frames never returned
 #endif
   {
@@ -272,7 +272,7 @@ void arrived() {  // just switched to: finish with the isolate switched away fro
   if (!f) return;
   if (!f->exited) return f->onStack.store(false, std::memory_order_release);
   ctxGone(f->sp), stackFree(f->stack), stateFree(f->saved);
-#ifdef FUT_TSAN
+#ifdef WIKA_TSAN
   __tsan_destroy_fiber(f->tsan);
 #endif
   delete f;
@@ -289,15 +289,15 @@ void switchTo(Iso* m, Iso* to) {
   if (m) stateSwap(m->saved);  // m's variables out, the thread's own in
   if (to) stateSwap(to->saved);
   from = m, running = to;
-#ifdef FUT_TSAN
+#ifdef WIKA_TSAN
   __tsan_switch_to_fiber(to ? to->tsan : loopTsan, 0);
 #endif
-#ifdef FUT_ASAN
+#ifdef WIKA_ASAN
   void* fake = nullptr;
   __sanitizer_start_switch_fiber(m && m->exited ? nullptr : &fake, to ? to->lo : loopLo, to ? to->size : loopSize);
 #endif
   ctxSwap(m ? &m->sp : &loopSp, to ? to->sp : loopSp);
-#ifdef FUT_ASAN
+#ifdef WIKA_ASAN
   __sanitizer_finish_switch_fiber(fake, nullptr, nullptr);
 #endif
   arrived(), vmSwitched();
@@ -322,7 +322,7 @@ struct Reload {
 Reload& rl = *new Reload;
 #if ONE_THREAD
 void rlLeft() {}
-void reloadPoint() {}  // (a reload waits until the program is down to one isolate: fut.js)
+void reloadPoint() {}  // (a reload waits until the program is down to one isolate: wika.js)
 #else
 pthread_cond_t rlCv = PTHREAD_COND_INITIALIZER;  // the reloader waits on it for the others to stop, or to report
 void rlLeft() { if (rl.phase) pthread_cond_broadcast(&rlCv); }  // an isolate stopped running (chanMu held)
@@ -345,7 +345,7 @@ void detached(void* (*f)(void*), void* arg) {
   pthread_t th;
   pthread_attr_t a;
   pthread_attr_init(&a), pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-  if (int e = pthread_create(&th, &a, f, arg)) fprintf(stderr, "fut: cannot start a thread (%s)\n", strerror(e)), exit(1);
+  if (int e = pthread_create(&th, &a, f, arg)) fprintf(stderr, "wika: cannot start a thread (%s)\n", strerror(e)), exit(1);
   pthread_attr_destroy(&a);
 }
 #endif
@@ -359,10 +359,10 @@ void ready(Iso* i) {  // runnable: queue it (chanMu held)
 void* worker(void* p) {  // a pool thread: runs the isolates given to it, each until it waits, yields or ends
   Sched* w = (Sched*)p;
   profileThread();
-#ifdef FUT_TSAN
+#ifdef WIKA_TSAN
   loopTsan = __tsan_get_current_fiber();
 #endif
-#ifdef FUT_ASAN
+#ifdef WIKA_ASAN
   threadStack(loopLo, loopSize);
 #endif
   chanMu.lock();
@@ -418,7 +418,7 @@ void schedule(Iso* r) {  // r's program spawns for the first time: how its isola
 #endif
   r->sched = new Sched{true, seed, seed};
   r->pinned = false, r->saved = stateNew();
-#ifdef FUT_TSAN
+#ifdef WIKA_TSAN
   r->tsan = __tsan_get_current_fiber();
 #endif
 }
@@ -881,7 +881,7 @@ void isoRun(void* p) {  // the spawned call: its globals and arguments rebuilt h
   *((IsoRun*)p)->result = encode(vmEnter(code, (V*)a));
 }
 void isoEntry() {  // the bottom frame of every spawned isolate's stack
-#ifdef FUT_ASAN
+#ifdef WIKA_ASAN
   __sanitizer_finish_switch_fiber(nullptr, nullptr, nullptr);
 #endif
   arrived();
@@ -903,11 +903,11 @@ void isoEntry() {  // the bottom frame of every spawned isolate's stack
   Msg result;
   IsoRun run{t, &result};
 #if __wasm__
-  bool failed = false;  // fut's errors are wasm exceptions here, which only the host's try_call catches (wasm.cpp)
-  if (catchFut(isoRun, &run, &err, &trace)) {
+  bool failed = false;  // wika's errors are wasm exceptions here, which only the host's try_call catches (wasm.cpp)
+  if (catchWika(isoRun, &run, &err, &trace)) {
     failed = true;
     std::pair<V, Msg*> e{err, &result};
-    if (catchFut([](void* p) { auto* e = (std::pair<V, Msg*>*)p; *e->second = encode(e->first); }, &e, nullptr, nullptr))
+    if (catchWika([](void* p) { auto* e = (std::pair<V, Msg*>*)p; *e->second = encode(e->first); }, &e, nullptr, nullptr))
       result = encode(box(newStr(toStr(err))));  // its error could not be sent itself: its text then
   }
 #else
@@ -1002,7 +1002,7 @@ V n_spawn(V f, V args) {
   t->start = std::move(w.m), t->at = WASM_OR(hereWhere(), codeWhere(ra)), t->allowed = vm->allowed, t->who = vm->who, t->out = outBase();
   V h = handle(t, K::Task);
   bool det = launch(t, ra);
-  // Seeded, the run is the same every time, so fut test --changed may reuse its result (if the seed is its default).
+  // Seeded, the run is the same every time, so wika test --changed may reuse its result (if the seed is its default).
   if (traceOn && (!det || isolateSeed != 1)) traceImpure();
   isolatePoint();  // seeded: the new isolate may go first
   return h;
@@ -1013,7 +1013,7 @@ bool launch(TaskState* t, void* ra) {  // start an isolate running t (it takes a
   Iso* c = new Iso;
   c->stack = c->lo = stack, c->size = ISO_STACK, c->sp = ctxFrame((uintptr_t*)(stack + ISO_STACK), isoEntry), c->saved = stateNew(), c->task = t;
   c->pinned = false, c->onStack.store(false, std::memory_order_relaxed);
-#ifdef FUT_TSAN
+#ifdef WIKA_TSAN
   c->tsan = __tsan_create_fiber(0);
 #endif
   Iso* r = self()->root;
@@ -1077,7 +1077,7 @@ struct ParJob {
 };
 namespace {
 #if __wasm__
-bool tryRun(void (*f)(void*), void* c, V* err, std::string* trace) { return catchFut(f, c, err, trace); }
+bool tryRun(void (*f)(void*), void* c, V* err, std::string* trace) { return catchWika(f, c, err, trace); }
 #else
 bool tryRun(void (*f)(void*), void* c, V* err, std::string* trace) {  // f(c): did it raise? (its error and trace)
   jmp_buf jb, *outer = errJmp;
@@ -1362,13 +1362,13 @@ V n_cores() {
 #if !ONE_THREAD
 // Run code as a driver would (main.cpp's run): unchecked effects, no handlers; an error is caught, its text in err.
 #if __wasm__
-int partRun(void* code, std::string& err) {  // (fut's errors are wasm exceptions here: catchFut catches them)
+int partRun(void* code, std::string& err) {  // (wika's errors are wasm exceptions here: catchWika catches them)
   void* handler = vm->handler;
   u32 txn = vm->txn, eff = effEnter();
   vm->handler = nullptr;
   V e = NIL;
   std::string trace;
-  bool failed = catchFut([](void* c) { vmCall(c, {}); }, code, &e, &trace);
+  bool failed = catchWika([](void* c) { vmCall(c, {}); }, code, &e, &trace);
   if (failed) txnUnwind(txn), err = errorLine(e) + "\n" + trace;
   vm->handler = handler, effLeave(eff);
   return failed ? 1 : 0;

@@ -1,15 +1,15 @@
-id = "fut"
-name = "fut"
-description = "Language support for fut."
+id = "wika"
+name = "wika"
+description = "Language support for wika."
 version = "0.1.0"
 schema_version = 1
 
 # This checkout; bump rev to a commit with the grammar change after regenerating it (editors/README.md).
-[grammars.fut]
+[grammars.wika]
 repository = "file:///Users/robertstewart/dev/futurescript"
 rev = "09e3577f5cc9e42a4cc686a5219cd39846f0309e"
-path = "editors/tree-sitter-fut"
+path = "editors/tree-sitter-wika"
 
-[language_servers.fut]
-name = "fut"
-languages = ["fut"]
+[language_servers.wika]
+name = "wika"
+languages = ["wika"]

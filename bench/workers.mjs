@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// fut tests on Cloudflare Workers, two ways, in workerd (wrangler dev, local):
+// wika tests on Cloudflare Workers, two ways, in workerd (wrangler dev, local):
 //   AOT     test files compiled ahead of time into a bundle (web/worker.mjs build --tests): one deploy per code version
 //   interp  one static Worker (web/worker.mjs build --interp) that compiles what it is sent and interprets the code
 // Measures per-file latency, a whole suite per request, a mid-size project (examples/store), CPU-bound kernels
-// (bench/*.fut) and concurrent throughput; writes bench/workers.md.
+// (bench/*.wika) and concurrent throughput; writes bench/workers.md.
 //   WRANGLER=path/to/wrangler node bench/workers.mjs        (default: wrangler on PATH)
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -23,7 +23,7 @@ function collect(root) {  // as worker.mjs send: what a program may read below r
     for (const e of readdirSync(d, { withFileTypes: true })) {
       const p = join(d, e.name);
       if (e.isDirectory()) walk(p);
-      else if (/\.(fut|api)$|^fut\.pkg$/.test(e.name)) files[relative(root, p).split(sep).join("/")] = readFileSync(p, "utf8");
+      else if (/\.(wika|api)$|^wika\.pkg$/.test(e.name)) files[relative(root, p).split(sep).join("/")] = readFileSync(p, "utf8");
     }
   };
   return walk(root), files;
@@ -33,17 +33,17 @@ const loadStart = (await import("node:os")).loadavg().map((x) => x.toFixed(1)).j
 // ---- inputs ----
 mkdirSync(join(out, "cpu"), { recursive: true });
 const KERNELS = ["fib", "sieve", "nbody", "binarytrees", "maps", "mandelbrot", "leibniz"];
-for (const k of KERNELS) writeFileSync(join(out, "cpu", k + ".fut"), readFileSync(join(repo, "bench", k + ".fut"), "utf8") + `\ntest "${k}" { kernel() }\n`);
-const specs = readdirSync(join(repo, "tests", "specs")).filter((f) => f.endsWith(".fut")).sort().map((f) => join(repo, "tests", "specs", f));
-const storeTests = [join(repo, "examples", "store", "store_test.fut")];
+for (const k of KERNELS) writeFileSync(join(out, "cpu", k + ".wika"), readFileSync(join(repo, "bench", k + ".wika"), "utf8") + `\ntest "${k}" { kernel() }\n`);
+const specs = readdirSync(join(repo, "tests", "specs")).filter((f) => f.endsWith(".wika")).sort().map((f) => join(repo, "tests", "specs", f));
+const storeTests = [join(repo, "examples", "store", "store_test.wika")];
 const build = {
   specs: node("build", "--tests", "--root", join(repo, "tests"), join(out, "specs"), ...specs),
   store: node("build", "--tests", join(out, "store"), ...storeTests),
-  cpu: node("build", "--tests", join(out, "cpuaot"), ...KERNELS.map((k) => join(out, "cpu", k + ".fut"))),
+  cpu: node("build", "--tests", join(out, "cpuaot"), ...KERNELS.map((k) => join(out, "cpu", k + ".wika"))),
   interp: node("build", "--interp", join(out, "interp")),
 };
 const size = (d) => JSON.parse(readFileSync(join(d, "manifest.json"), "utf8")).shards[0];
-const interpKb = ["fut.wasm", "fut.js", "runtime.js", "try.wasm", "worker.js"].reduce((n, f) => n + readFileSync(join(out, "interp", f)).length, 0) / 1024;
+const interpKb = ["wika.wasm", "wika.js", "runtime.js", "try.wasm", "worker.js"].reduce((n, f) => n + readFileSync(join(out, "interp", f)).length, 0) / 1024;
 
 // ---- servers ----
 const servers = [];
@@ -71,14 +71,14 @@ async function timed(f) {
   if (sum.failed || sum.errors) for (const l of text.split("\n")) if (/"status":"(fail|error)"/.test(l)) failures.add(JSON.parse(l).name);
   return { ms, sum };
 }
-const aot = (base, file) => () => fetch(`${base}/__fut/test${file ? "?file=" + encodeURIComponent(file) : ""}`);
+const aot = (base, file) => () => fetch(`${base}/__wika/test${file ? "?file=" + encodeURIComponent(file) : ""}`);
 const filesOf = { specs: collect(join(repo, "tests")), store: collect(join(repo, "examples", "store")), cpu: collect(join(out, "cpu")) };
 const sent = (kind, tests) => () => fetch(`${interp}/run`, { method: "POST", body: JSON.stringify({ files: filesOf[kind], tests }) });
 
-// cold: the first request each Worker serves (its isolate starts, fut.wasm instantiates)
+// cold: the first request each Worker serves (its isolate starts, wika.wasm instantiates)
 const cold = {
-  aot: (await timed(aot(aotSpecs, "specs/bits.fut"))).ms,
-  interp: (await timed(sent("specs", ["specs/bits.fut"]))).ms,
+  aot: (await timed(aot(aotSpecs, "specs/bits.wika"))).ms,
+  interp: (await timed(sent("specs", ["specs/bits.wika"]))).ms,
 };
 // per file, warm: median of 3
 const perFile = [];
@@ -91,12 +91,12 @@ for (const f of specs) {
 const suite = { aot: [], interp: [] }, store = { aot: [], interp: [] };
 for (let k = 0; k < 3; k++) {
   suite.aot.push((await timed(aot(aotSpecs))).ms), suite.interp.push((await timed(sent("specs", specs.map((f) => "specs/" + basename(f))))).ms);
-  store.aot.push((await timed(aot(aotStore))).ms), store.interp.push((await timed(sent("store", ["store_test.fut"]))).ms);
+  store.aot.push((await timed(aot(aotStore))).ms), store.interp.push((await timed(sent("store", ["store_test.wika"]))).ms);
 }
 // CPU-bound kernels: one run each (the test's own ms)
 const cpu = [];
 for (const k of KERNELS) {
-  const a = await timed(aot(aotCpu, k + ".fut")), i = await timed(sent("cpu", [k + ".fut"]));
+  const a = await timed(aot(aotCpu, k + ".wika")), i = await timed(sent("cpu", [k + ".wika"]));
   cpu.push({ k, aot: a.ms, interp: i.ms });
 }
 // throughput: 24 requests of a mid-size file, 4 at a time (one local isolate: concurrent requests share it)
@@ -105,7 +105,7 @@ async function throughput(mk) {
   await Promise.all(Array.from({ length: 4 }, async () => { while (q.length) await timed(q.pop()); }));
   return 24 / ((performance.now() - t0) / 1000);
 }
-const tput = { aot: await throughput(aot(aotSpecs, "specs/maps.fut")), interp: await throughput(sent("specs", ["specs/maps.fut"])) };
+const tput = { aot: await throughput(aot(aotSpecs, "specs/maps.wika")), interp: await throughput(sent("specs", ["specs/maps.wika"])) };
 // the AOT path's deploy step, short of uploading: wrangler bundling the shard
 const t0 = performance.now();
 spawnSync(wrangler, ["deploy", "--dry-run", "--outdir", join(out, "dry")], { cwd: join(out, "specs", "shard-0"), encoding: "utf8" });
@@ -115,7 +115,7 @@ const dry = performance.now() - t0;
 const f1 = (x) => x.toFixed(1), f0 = (x) => x.toFixed(0), ratio = (i, a) => (i / a).toFixed(1) + "x";
 const sumA = perFile.reduce((n, r) => n + r.aot, 0), sumI = perFile.reduce((n, r) => n + r.interp, 0);
 const slow = [...perFile].sort((x, y) => y.interp / y.aot - x.interp / x.aot).slice(0, 5);
-const md = `# fut tests on Cloudflare Workers: compiled ahead of time vs interpreted
+const md = `# wika tests on Cloudflare Workers: compiled ahead of time vs interpreted
 
 Measured with \`node bench/workers.mjs\` in workerd (\`wrangler dev\`, local) on ${process.platform}/${process.arch}, ${new Date().toISOString().slice(0, 10)}.
 Latencies are end to end (HTTP request to last byte) on a warm isolate unless marked cold; medians of 3. Load average
@@ -123,7 +123,7 @@ at the start: ${loadStart}.
 
 - **AOT**: \`web/worker.mjs build --tests\` compiles each test file ahead of time (under Node) into a bundle of
   precompiled wasm modules. A new code version needs a build and a deploy.
-- **interp**: one static Worker (\`web/worker.mjs build --interp\`): each request sends the sources, fut.wasm (which
+- **interp**: one static Worker (\`web/worker.mjs build --interp\`): each request sends the sources, wika.wasm (which
   V8 compiles once, as it is uploaded) compiles them, and src/interp.cpp interprets the code. Nothing is deployed per
   version.
 
@@ -141,7 +141,7 @@ at the start: ${loadStart}.
 
 | Run | AOT (ms) | interp (ms) | interp / AOT |
 |---|---:|---:|---:|
-| first request (cold isolate), specs/bits.fut | ${f1(cold.aot)} | ${f1(cold.interp)} | ${ratio(cold.interp, cold.aot)} |
+| first request (cold isolate), specs/bits.wika | ${f1(cold.aot)} | ${f1(cold.interp)} | ${ratio(cold.interp, cold.aot)} |
 | one spec file, median over the 30 files | ${f1(median(perFile.map((r) => r.aot)))} | ${f1(median(perFile.map((r) => r.interp)))} | ${ratio(median(perFile.map((r) => r.interp)), median(perFile.map((r) => r.aot)))} |
 | all 30 spec files, one request each, summed | ${f0(sumA)} | ${f0(sumI)} | ${ratio(sumI, sumA)} |
 | all 30 spec files in one request | ${f0(median(suite.aot))} | ${f0(median(suite.interp))} | ${ratio(median(suite.interp), median(suite.aot))} |
@@ -149,7 +149,7 @@ at the start: ${loadStart}.
 
 Largest interp/AOT ratios per file: ${slow.map((r) => `${r.file} ${f0(r.aot)} vs ${f0(r.interp)} ms`).join("; ")}.
 
-## CPU-bound kernels (bench/*.fut, as one test each)
+## CPU-bound kernels (bench/*.wika, as one test each)
 
 | Kernel | AOT (ms) | interp (ms) | interp / AOT |
 |---|---:|---:|---:|
@@ -157,7 +157,7 @@ ${cpu.map((r) => `| ${r.k} | ${f0(r.aot)} | ${f0(r.interp)} | ${ratio(r.interp, 
 
 ## Throughput
 
-24 requests of specs/maps.fut, 4 at a time, one local isolate: AOT ${f1(tput.aot)} req/s, interp ${f1(tput.interp)} req/s.
+24 requests of specs/maps.wika, 4 at a time, one local isolate: AOT ${f1(tput.aot)} req/s, interp ${f1(tput.interp)} req/s.
 
 Tests that failed in some run: ${failures.size ? [...failures].join("; ") : "none"}. Load average at the end: ${(await import("node:os")).loadavg().map((x) => x.toFixed(1)).join(" ")}.
 

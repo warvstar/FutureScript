@@ -1,6 +1,6 @@
 // gpu fn: a top-level function the CPU and the GPU both run. Its source is read here into its typed form (gpu_ir.h),
 // from which come both its WGSL, which std/gpu runs on the GPU, and its run on the CPU (gpu_eval.cpp), in f32 as the
-// GPU computes. The translation takes the part of fut that means the same on both: f32 numbers, u32 and i32 whole
+// GPU computes. The translation takes the part of wika that means the same on both: f32 numbers, u32 and i32 whole
 // numbers, bools, vectors (vec2f, vec3f, vec4f), matrices (mat2x2f, mat3x3f, mat4x4f), structs (a `type Name = {field:
 // type, ...}` of the file), locals, local lists ([a, b, c], or f32s(n) u32s(n) i32s(n) of zeros: WGSL's array<T, n>),
 // if / while / for over a range / match on a u32 or i32 (a switch), calls of other gpu fns of its
@@ -11,13 +11,13 @@
 //
 // Each expression has a type here, as in WGSL. A whole-number literal takes the type of what it meets (2 is 2.0 beside
 // an f32, 2u beside a u32, 2i beside an i32). u32s stay u32 through & | ^ << >> + * % (wrapping past 2^32); i32s stay
-// i32 through those and - (wrapping, >> keeping the sign, % taking the divisor's sign as fut's does); / ** and anything
+// i32 through those and - (wrapping, >> keeping the sign, % taking the divisor's sign as wika's does); / ** and anything
 // mixed with an f32 compute in f32, and an i32 doesn't meet a u32. Where a u32 or i32 is wanted (its parameter, var,
 // result, a bitwise operand, an index) an f32 is converted with u32() or i32(), which drop its fraction and stay
 // within its range; between u32 and i32 the bits stay the same.
 //
 // Vectors, matrices and structs are values. A gpu fn changes a vector in place only by v.x = e and v[i] = e on a local
-// one, and a local list by a[i] = e. WGSL copies an array where fut shares a list, so a list is never copied, passed
+// one, and a local list by a[i] = e. WGSL copies an array where wika shares a list, so a list is never copied, passed
 // or returned: only indexed and measured (a.len()). A file's functions and gpu vars are named stem_name in WGSL (its file's name), so two files' translations go
 // in one shader; structs keep their names, so hand-written WGSL beside them can use them. wgsl([f, g]) joins several
 // translations, declaring once what they share.
@@ -96,14 +96,14 @@ double toHalf(double x) {
   double h = std::ldexp(std::nearbyint(std::ldexp(x, -q)), q);
   return std::fabs(h) > 65504 ? std::copysign(INFINITY, x) : h;
 }
-// fut's % takes the sign of the divisor; WGSL's on i32s, the dividend's
-const char* const IMOD = "fn fut_imod(a: i32, b: i32) -> i32 {\n  let r = a % b;\n  return select(r, r + b, r != 0i && ((r < 0i) != (b < 0i)));\n}\n";
-const char* const INT32_CAST = R"WGSL(fn fut_u32_f32(x: f32) -> u32 {
+// wika's % takes the sign of the divisor; WGSL's on i32s, the dividend's
+const char* const IMOD = "fn wika_imod(a: i32, b: i32) -> i32 {\n  let r = a % b;\n  return select(r, r + b, r != 0i && ((r < 0i) != (b < 0i)));\n}\n";
+const char* const INT32_CAST = R"WGSL(fn wika_u32_f32(x: f32) -> u32 {
   if !(x > 0.0) { return 0u; }
   if x >= 4294967296.0 { return 4294967295u; }
   return u32(x);
 }
-fn fut_i32_f32(x: f32) -> i32 {
+fn wika_i32_f32(x: f32) -> i32 {
   if x != x { return 0i; }
   if x <= -2147483648.0 { return -2147483647i - 1i; }
   if x >= 2147483648.0 { return 2147483647i; }
@@ -115,94 +115,94 @@ const char* const TY_NAMES[] = {"f32", "u32", "bool", "vec2f", "vec3f", "vec4f",
 // a type as WGSL writes it: a 64-bit whole number a vec2u, its atomic two atomic<u32>s
 const char* wgslTy(const Unit& u, int t) { return isWide(t) ? "vec2u" : t == ATOMIC_U64 || t == ATOMIC_I64 ? "array<atomic<u32>, 2>" : tyName(u, t); }
 // 64-bit whole numbers, which WGSL hasn't: a vec2u (low, high), done in u32s. Division by 0 gives the dividend (and
-// % 0 gives 0), as WGSL's u32's; an i64's / is toward zero, its % floored (fut's). A float's conversion: toward zero,
+// % 0 gives 0), as WGSL's u32's; an i64's / is toward zero, its % floored (wika's). A float's conversion: toward zero,
 // within range; to a float, f32(high) * 2^32 + f32(low).
-const char* const INT64 = "fn fut_add64(a: vec2u, b: vec2u) -> vec2u { let lo = a.x + b.x; return vec2u(lo, a.y + b.y + select(0u, 1u, lo < a.x)); }\n"
-  "fn fut_sub64(a: vec2u, b: vec2u) -> vec2u { return vec2u(a.x - b.x, a.y - b.y - select(0u, 1u, a.x < b.x)); }\n"
-  "fn fut_neg64(a: vec2u) -> vec2u { return fut_sub64(vec2u(0u), a); }\n"
-  "fn fut_mul32(a: u32, b: u32) -> vec2u {\n"
+const char* const INT64 = "fn wika_add64(a: vec2u, b: vec2u) -> vec2u { let lo = a.x + b.x; return vec2u(lo, a.y + b.y + select(0u, 1u, lo < a.x)); }\n"
+  "fn wika_sub64(a: vec2u, b: vec2u) -> vec2u { return vec2u(a.x - b.x, a.y - b.y - select(0u, 1u, a.x < b.x)); }\n"
+  "fn wika_neg64(a: vec2u) -> vec2u { return wika_sub64(vec2u(0u), a); }\n"
+  "fn wika_mul32(a: u32, b: u32) -> vec2u {\n"
   "  let a0 = a & 0xffffu; let a1 = a >> 16u; let b0 = b & 0xffffu; let b1 = b >> 16u;\n"
   "  let p00 = a0 * b0; let p01 = a0 * b1; let p10 = a1 * b0; let p11 = a1 * b1;\n"
   "  let mid = (p00 >> 16u) + (p01 & 0xffffu) + (p10 & 0xffffu);\n"
   "  return vec2u((p00 & 0xffffu) | (mid << 16u), p11 + (p01 >> 16u) + (p10 >> 16u) + (mid >> 16u));\n"
   "}\n"
-  "fn fut_mul64(a: vec2u, b: vec2u) -> vec2u { let p = fut_mul32(a.x, b.x); return vec2u(p.x, p.y + a.x * b.y + a.y * b.x); }\n"
-  "fn fut_eq64(a: vec2u, b: vec2u) -> bool { return a.x == b.x && a.y == b.y; }\n"
-  "fn fut_u64_lt(a: vec2u, b: vec2u) -> bool { return a.y < b.y || (a.y == b.y && a.x < b.x); }\n"
-  "fn fut_i64_lt(a: vec2u, b: vec2u) -> bool { return bitcast<i32>(a.y) < bitcast<i32>(b.y) || (a.y == b.y && a.x < b.x); }\n"
-  "fn fut_shl64(a: vec2u, n: u32) -> vec2u {\n"
+  "fn wika_mul64(a: vec2u, b: vec2u) -> vec2u { let p = wika_mul32(a.x, b.x); return vec2u(p.x, p.y + a.x * b.y + a.y * b.x); }\n"
+  "fn wika_eq64(a: vec2u, b: vec2u) -> bool { return a.x == b.x && a.y == b.y; }\n"
+  "fn wika_u64_lt(a: vec2u, b: vec2u) -> bool { return a.y < b.y || (a.y == b.y && a.x < b.x); }\n"
+  "fn wika_i64_lt(a: vec2u, b: vec2u) -> bool { return bitcast<i32>(a.y) < bitcast<i32>(b.y) || (a.y == b.y && a.x < b.x); }\n"
+  "fn wika_shl64(a: vec2u, n: u32) -> vec2u {\n"
   "  let s = n & 63u;\n"
   "  if s == 0u { return a; }\n"
   "  if s < 32u { return vec2u(a.x << s, (a.y << s) | (a.x >> (32u - s))); }\n"
   "  return vec2u(0u, a.x << (s - 32u));\n"
   "}\n"
-  "fn fut_u64_shr(a: vec2u, n: u32) -> vec2u {\n"
+  "fn wika_u64_shr(a: vec2u, n: u32) -> vec2u {\n"
   "  let s = n & 63u;\n"
   "  if s == 0u { return a; }\n"
   "  if s < 32u { return vec2u((a.x >> s) | (a.y << (32u - s)), a.y >> s); }\n"
   "  return vec2u(a.y >> (s - 32u), 0u);\n"
   "}\n"
-  "fn fut_i64_shr(a: vec2u, n: u32) -> vec2u {\n"
+  "fn wika_i64_shr(a: vec2u, n: u32) -> vec2u {\n"
   "  let s = n & 63u; let h = bitcast<i32>(a.y);\n"
   "  if s == 0u { return a; }\n"
   "  if s < 32u { return vec2u((a.x >> s) | (a.y << (32u - s)), bitcast<u32>(h >> s)); }\n"
   "  return vec2u(bitcast<u32>(h >> (s - 32u)), bitcast<u32>(h >> 31u));\n"
   "}\n"
-  "fn fut_u64_divmod(a: vec2u, b: vec2u) -> array<vec2u, 2> {\n"
+  "fn wika_u64_divmod(a: vec2u, b: vec2u) -> array<vec2u, 2> {\n"
   "  if b.x == 0u && b.y == 0u { return array<vec2u, 2>(a, vec2u(0u)); }\n"
   "  var q = vec2u(0u); var r = vec2u(0u);\n"
   "  for (var i = 63u; i < 64u; i -= 1u) {\n"
   "    let over = r.y >> 31u;\n"
-  "    r = fut_shl64(r, 1u);\n"
+  "    r = wika_shl64(r, 1u);\n"
   "    if i >= 32u { r.x = r.x | ((a.y >> (i - 32u)) & 1u); } else { r.x = r.x | ((a.x >> i) & 1u); }\n"
-  "    if over != 0u || !fut_u64_lt(r, b) {\n"
-  "      r = fut_sub64(r, b);\n"
+  "    if over != 0u || !wika_u64_lt(r, b) {\n"
+  "      r = wika_sub64(r, b);\n"
   "      if i >= 32u { q.y = q.y | (1u << (i - 32u)); } else { q.x = q.x | (1u << i); }\n"
   "    }\n"
   "  }\n"
   "  return array<vec2u, 2>(q, r);\n"
   "}\n"
-  "fn fut_u64_div(a: vec2u, b: vec2u) -> vec2u { return fut_u64_divmod(a, b)[0]; }\n"
-  "fn fut_u64_mod(a: vec2u, b: vec2u) -> vec2u { return fut_u64_divmod(a, b)[1]; }\n"
-  "fn fut_i64_abs(a: vec2u) -> vec2u { return select(a, fut_neg64(a), bitcast<i32>(a.y) < 0i); }\n"
-  "fn fut_i64_div(a: vec2u, b: vec2u) -> vec2u {\n"
+  "fn wika_u64_div(a: vec2u, b: vec2u) -> vec2u { return wika_u64_divmod(a, b)[0]; }\n"
+  "fn wika_u64_mod(a: vec2u, b: vec2u) -> vec2u { return wika_u64_divmod(a, b)[1]; }\n"
+  "fn wika_i64_abs(a: vec2u) -> vec2u { return select(a, wika_neg64(a), bitcast<i32>(a.y) < 0i); }\n"
+  "fn wika_i64_div(a: vec2u, b: vec2u) -> vec2u {\n"
   "  if b.x == 0u && b.y == 0u { return a; }\n"
-  "  let q = fut_u64_divmod(fut_i64_abs(a), fut_i64_abs(b))[0];\n"
-  "  return select(q, fut_neg64(q), (bitcast<i32>(a.y) < 0i) != (bitcast<i32>(b.y) < 0i));\n"
+  "  let q = wika_u64_divmod(wika_i64_abs(a), wika_i64_abs(b))[0];\n"
+  "  return select(q, wika_neg64(q), (bitcast<i32>(a.y) < 0i) != (bitcast<i32>(b.y) < 0i));\n"
   "}\n"
-  "fn fut_i64_mod(a: vec2u, b: vec2u) -> vec2u {\n"
+  "fn wika_i64_mod(a: vec2u, b: vec2u) -> vec2u {\n"
   "  if b.x == 0u && b.y == 0u { return vec2u(0u); }\n"
   "  let na = bitcast<i32>(a.y) < 0i;\n"
-  "  var r = fut_u64_divmod(fut_i64_abs(a), fut_i64_abs(b))[1];\n"
-  "  if na { r = fut_neg64(r); }\n"
-  "  if (r.x != 0u || r.y != 0u) && na != (bitcast<i32>(b.y) < 0i) { r = fut_add64(r, b); }\n"
+  "  var r = wika_u64_divmod(wika_i64_abs(a), wika_i64_abs(b))[1];\n"
+  "  if na { r = wika_neg64(r); }\n"
+  "  if (r.x != 0u || r.y != 0u) && na != (bitcast<i32>(b.y) < 0i) { r = wika_add64(r, b); }\n"
   "  return r;\n"
   "}\n"
-  "fn fut_i64_i32(x: i32) -> vec2u { return vec2u(bitcast<u32>(x), select(0u, 0xffffffffu, x < 0i)); }\n"
-  "fn fut_u64_f32(f: f32) -> vec2u {\n"
+  "fn wika_i64_i32(x: i32) -> vec2u { return vec2u(bitcast<u32>(x), select(0u, 0xffffffffu, x < 0i)); }\n"
+  "fn wika_u64_f32(f: f32) -> vec2u {\n"
   "  if f != f || f <= 0.0 { return vec2u(0u); }\n"
   "  if f >= 18446744073709551616.0 { return vec2u(0xffffffffu); }\n"
   "  let t = trunc(f); let h = floor(t / 4294967296.0);\n"
   "  return vec2u(u32(t - h * 4294967296.0), u32(h));\n"
   "}\n"
-  "fn fut_i64_f32(f: f32) -> vec2u {\n"
+  "fn wika_i64_f32(f: f32) -> vec2u {\n"
   "  if f != f { return vec2u(0u); }\n"
   "  if f >= 9223372036854775808.0 { return vec2u(0xffffffffu, 0x7fffffffu); }\n"
   "  if f <= -9223372036854775808.0 { return vec2u(0u, 0x80000000u); }\n"
   "  let t = trunc(f); let m = abs(t); let h = floor(m / 4294967296.0);\n"
   "  let v = vec2u(u32(m - h * 4294967296.0), u32(h));\n"
-  "  return select(v, fut_neg64(v), t < 0.0);\n"
+  "  return select(v, wika_neg64(v), t < 0.0);\n"
   "}\n"
-  "fn fut_f32_u64(a: vec2u) -> f32 {\n"
+  "fn wika_f32_u64(a: vec2u) -> f32 {\n"
   "  if a.y == 0u { return f32(a.x); }\n"
-  "  let shift = 40u - countLeadingZeros(a.y); var top = fut_u64_shr(a, shift).x;\n"
-  "  let tail = fut_sub64(a, fut_shl64(vec2u(top, 0u), shift));\n"
-  "  let midpoint = fut_shl64(vec2u(1u, 0u), shift - 1u);\n"
-  "  if fut_u64_lt(midpoint, tail) || (fut_eq64(tail, midpoint) && (top & 1u) != 0u) { top += 1u; }\n"
+  "  let shift = 40u - countLeadingZeros(a.y); var top = wika_u64_shr(a, shift).x;\n"
+  "  let tail = wika_sub64(a, wika_shl64(vec2u(top, 0u), shift));\n"
+  "  let midpoint = wika_shl64(vec2u(1u, 0u), shift - 1u);\n"
+  "  if wika_u64_lt(midpoint, tail) || (wika_eq64(tail, midpoint) && (top & 1u) != 0u) { top += 1u; }\n"
   "  return f32(top) * bitcast<f32>((127u + shift) << 23u);\n"
   "}\n"
-  "fn fut_f32_i64(a: vec2u) -> f32 {\n"
-  "  let magnitude = fut_f32_u64(fut_i64_abs(a));\n"
+  "fn wika_f32_i64(a: vec2u) -> f32 {\n"
+  "  let magnitude = wika_f32_u64(wika_i64_abs(a));\n"
   "  return select(magnitude, -magnitude, bitcast<i32>(a.y) < 0i);\n"
   "}\n";
 
@@ -223,7 +223,7 @@ struct GpuCtx {  // what one translation (a gpu fn and what it uses, from its fi
   std::vector<Key> busy;        // the types being read, so a struct can't hold itself
   int stage = 0;                // the gpu fn being translated: its stage (compile.h's GpuStage)
   int at = -1;                  // where the token just read starts (a byte of its file's source): a new node's place
-  std::vector<GpuInfo::Note> nums;  // each `num` read as a type or conversion: f32 in a gpu fn, which `fut check --fix` writes
+  std::vector<GpuInfo::Note> nums;  // each `num` read as a type or conversion: f32 in a gpu fn, which `wika check --fix` writes
   // VertexIn, FragmentIn, ComputeIn: what an entry point is given (compile.h's gpuInputShape, as structs)
   int input(const std::string& name) {
     for (size_t i = 0; i < u.structs.size(); i++) if (u.structs[i].name == name) return STRUCT + (int)i;
@@ -325,7 +325,7 @@ struct Tr {
   }
   int mkLocal(const Local& l) { return sh.node(LOCAL, l.t, {}, ln(), l.slot); }
 
-  // The file an import names (import "./x.fut" as x), if it has gpu fns, gpu vars or types.
+  // The file an import names (import "./x.wika" as x), if it has gpu fns, gpu vars or types.
   const std::string* alias(int s) {
     if (!home.aliases) return nullptr;
     auto it = home.aliases->find(s);
@@ -336,11 +336,11 @@ struct Tr {
     return m ? sh.module(*m) : nullptr;
   }
 
-  // `num` where a gpu fn means f32: a note, gpu-num, at the word (fut check --fix renames it)
+  // `num` where a gpu fn means f32: a note, gpu-num, at the word (wika check --fix renames it)
   void numNote(const Tok& t) {
     GpuInfo::Note n;
     n.file = home.path, n.at = (int)(t.p - home.src), n.line = t.line, n.code = "gpu-num", n.severity = 3;
-    n.message = "num is f32 in a gpu fn: write f32 (fut check --fix renames it)";
+    n.message = "num is f32 in a gpu fn: write f32 (wika check --fix renames it)";
     for (auto& o : sh.nums) if (o.file == n.file && o.at == n.at) return;
     sh.nums.push_back(std::move(n));
   }
@@ -351,7 +351,7 @@ struct Tr {
     const std::string& n = symName(s);
     if (at('.') && !cur.nl && peek().t == T_ID) {  // x.Name: a type of an imported file
       const GpuFile* g = imported(s);
-      if (!g) fail(t, "a gpu fn's types are its file's and those of files it imports (import \"./x.fut\" as x), and " + n + " is not such an import");
+      if (!g) fail(t, "a gpu fn's types are its file's and those of files it imports (import \"./x.wika\" as x), and " + n + " is not such an import");
       next();
       Tok f = cur;
       int ts = ident();
@@ -428,7 +428,7 @@ struct Tr {
       if (o == F32 || isInt(o) || isWide(o)) return mk(CONV, want, {e.x});
       fail(t, "expected " + tyName(want) + ", got " + tyName(e.t) + (o == F16 ? " (a u64 or i64 meets f16s by way of an f32)" : ""));
     }
-    if (isInt(want)) {  // a quotient of whole numbers, wanted whole: their whole division (as u32(a / b) in fut), not an f32's
+    if (isInt(want)) {  // a quotient of whole numbers, wanted whole: their whole division (as u32(a / b) in wika), not an f32's
       const Node& n = sh.u.nodes[e.x];
       if (n.op == BIN && n.s == "/" && n.ty == F32) {
         int k[2];
@@ -863,7 +863,7 @@ struct Tr {
     return sh.node(ASSIGN, VOID, {target.x, val}, t.line);
   }
 
-  // ---- expressions: fut's precedence ----
+  // ---- expressions: wika's precedence ----
   E binop(int t, const E& l, const E& r, const Tok& op) {
     auto o = [&] { return t < 256 ? std::string(1, (char)t) : std::string(two[t - T_EQ]); };
     auto bin = [&](int ty, int a, int b, bool floored = false) { return E{mk(BIN, ty, {a, b}, t, (int)floored, 0.0, o()), ty}; };
@@ -926,7 +926,7 @@ struct Tr {
       if (!isVec(r.t)) num(r, op);
       int vt = isVec(l.t) ? l.t : r.t, et = elemOf(vt);
       int a = isVec(l.t) ? l.x : to(l, et, op), b = isVec(r.t) ? r.x : to(r, et, op);
-      return bin(vt, a, b, t == '%');  // fut's %: the sign of the divisor
+      return bin(vt, a, b, t == '%');  // wika's %: the sign of the divisor
     }
     num(l, op), num(r, op);
     int ty = tyOf(numeric::arith(opOf(t), kindOf(kind(l, r, op))));
@@ -1203,7 +1203,7 @@ struct Tr {
       if (isAtomic(v.t)) fail(t, a + " is an " + tyName(v.t) + ": read and set it with its methods (load(), store(v), add(v), sub(v), max(v), min(v), and(v), or(v), xor(v), exchange(v), compareExchange(cmp, v))");
       fail(t, a + " is a " + tyName(v.t) + ", which holds atomics: read its fields (WGSL never copies an atomic)");
     }
-    if (isArray(v.t)) {  // (WGSL copies an array where fut shares a list: neither happens)
+    if (isArray(v.t)) {  // (WGSL copies an array where wika shares a list: neither happens)
       std::string a = symName(t.sym);
       if (sh.u.nodes[v.x].op == FIELD) a += "." + sh.u.nodes[v.x].s;
       fail(t, a + " is a list: a gpu fn reads " + (sh.u.nodes[v.x].op == FIELD ? "and sets " : "") + "its elements (" + a + "[i]) and its len(), and doesn't copy, pass or return it");
@@ -1512,7 +1512,7 @@ struct Tr {
       do {
         Tok p = cur;
         int x = ident();
-        if (gpuGuessTypes && !at(':')) {  // fut map --gpu, of a plain fn: an untyped parameter as a num
+        if (gpuGuessTypes && !at(':')) {  // wika map --gpu, of a plain fn: an untyped parameter as a num
           if (at('=') || at('?')) fail(cur, "its parameter " + symName(x) + " is optional: a gpu fn's are all given");
           g.params.push_back(F32), g.names.push_back(symName(x)), g.consts.push_back(0), g.uniforms.push_back(0);
           if (syms) syms->push_back(x);
@@ -1989,7 +1989,7 @@ int GpuCtx::strukt(Key k, const GpuFile& at, const Tok& from) {
 
 // ---- WGSL, from a unit ----
 // a texture method on a table's texture, as its helper has it: its name, and a sample's sampler (sample Pics_smooth: the
-// helper fut_table_sample__Pics_smooth(i, uv), the sampler the module's, as Dawn's resource tables want it)
+// helper wika_table_sample__Pics_smooth(i, uv), the sampler the module's, as Dawn's resource tables want it)
 std::string tableOp(const Unit& u, const Node& n) {
   static const char* const ops[] = {"sample", "sampleLevel", "sampleBias", "sampleGrad", "load", "width", "levels"};
   std::string op = n.a == B_TSIZE && n.b ? "height" : ops[n.a - B_TSAMPLE];
@@ -1999,7 +1999,7 @@ std::string tableOp(const Unit& u, const Node& n) {
   }
   return op;
 }
-// ---- subgroups: each operation a one-line fn, fut_sg_<op>_<type>, calling WGSL's; or, where the device has none,
+// ---- subgroups: each operation a one-line fn, wika_sg_<op>_<type>, calling WGSL's; or, where the device has none,
 // doing it in workgroup memory (emulateSubgroups) as the CPU does: subgroups of 32 by local index, sums in their order
 const char* const SG_OPS[] = {"add", "mul", "min", "max", "and", "or", "xor", "exclusiveAdd", "inclusiveAdd", "exclusiveMul", "inclusiveMul",
                               "all", "any", "elect", "broadcast", "broadcastFirst", "shuffle", "shuffleXor", "shuffleUp", "shuffleDown"};
@@ -2007,10 +2007,10 @@ const char* const SG_WGSL[] = {"subgroupAdd", "subgroupMul", "subgroupMin", "sub
                                "subgroupExclusiveAdd", "subgroupInclusiveAdd", "subgroupExclusiveMul", "subgroupInclusiveMul", "subgroupAll",
                                "subgroupAny", "subgroupElect", "subgroupShuffle", "subgroupBroadcastFirst", "subgroupShuffle",
                                "subgroupShuffleXor", "subgroupShuffleUp", "subgroupShuffleDown"};  // (a broadcast's id needn't be const: a shuffle)
-std::string sgName(int op, const std::string& t) { return op == S_ELECT ? "fut_sg_elect" : std::string("fut_sg_") + SG_OPS[op] + "_" + t; }
+std::string sgName(int op, const std::string& t) { return op == S_ELECT ? "wika_sg_elect" : std::string("wika_sg_") + SG_OPS[op] + "_" + t; }
 bool sgTakesId(int op) { return op == S_BROADCAST || op >= S_SHUFFLE; }
 std::string sgNative(int op, const std::string& t) {
-  if (op == S_ELECT) return "fn fut_sg_elect() -> bool { return subgroupElect(); }\n";
+  if (op == S_ELECT) return "fn wika_sg_elect() -> bool { return subgroupElect(); }\n";
   bool id = sgTakesId(op);
   return "fn " + sgName(op, t) + "(x: " + t + (id ? ", d: u32" : "") + ") -> " + t + " { return " + SG_WGSL[op] + "(x" + (id ? ", d" : "") + "); }\n";
 }
@@ -2033,16 +2033,16 @@ std::string sgPack(const SgTy& s, int K) {  // x as K words
   return "vec" + std::to_string(K) + "u(" + w + pad + ")";
 }
 std::string sgUnpack(const SgTy& s, int K, const std::string& j) {  // invocation j's, in what it adds up in
-  std::string w = "fut_sg[" + j + "]";
+  std::string w = "wika_sg[" + j + "]";
   if (K > s.n) w += s.n == 1 ? ".x" : s.n == 2 ? ".xy" : ".xyz";
   if (s.n > 1) return "bitcast<" + s.a + ">(" + w + ")";
   return s.e == 'u' ? w : s.e == 'b' ? "(" + w + " != 0u)" : s.e == 'i' ? "bitcast<i32>(" + w + ")" : "bitcast<f32>(" + w + ")";
 }
 std::string sgEmulated(int op, const SgTy& s, int K) {
-  if (op == S_ELECT) return "fn fut_sg_elect() -> bool { return fut_sg_lid % 32u == 0u; }\n";
+  if (op == S_ELECT) return "fn wika_sg_elect() -> bool { return wika_sg_lid % 32u == 0u; }\n";
   bool id = sgTakesId(op);
   std::string f = "fn " + sgName(op, s.t) + "(x: " + s.t + (id ? ", d: u32" : "") + ") -> " + s.t + " { ";
-  f += "let me = fut_sg_lid % 32u; let b = fut_sg_lid - me; let m = min(32u, fut_sg_n - b); workgroupBarrier(); fut_sg[fut_sg_lid] = " + sgPack(s, K) + "; workgroupBarrier(); ";
+  f += "let me = wika_sg_lid % 32u; let b = wika_sg_lid - me; let m = min(32u, wika_sg_n - b); workgroupBarrier(); wika_sg[wika_sg_lid] = " + sgPack(s, K) + "; workgroupBarrier(); ";
   auto ret = [&](const std::string& e) { return s.e == 'h' ? s.t + "(" + e + ")" : e; };
   if (op == S_ALL || op == S_ANY)
     return f + "var acc = " + (op == S_ALL ? "true" : "false") + "; for (var i = 0u; i < 32u; i++) { if i < m { acc = acc " + (op == S_ALL ? "&&" : "||") + " " + sgUnpack(s, K, "b + i") + "; } } return acc; }\n";
@@ -2095,29 +2095,29 @@ struct Wgsl {
         return k(0) + "." + n.s;
       case SWIZZLE: return k(0) + "." + n.s;
       case METHOD: return n.s + "(" + list(n) + ")";
-      case NEG: return isWide(n.ty) ? "fut_neg64(" + k(0) + ")" : "(-" + k(0) + ")";
+      case NEG: return isWide(n.ty) ? "wika_neg64(" + k(0) + ")" : "(-" + k(0) + ")";
       case NOT: return "(!" + k(0) + ")";
       case BIN: {
         std::string a = k(0), b = k(1);
-        if (int lt = at(u.kid(n, 0)).ty; isWide(lt)) {  // fut_int64's
+        if (int lt = at(u.kid(n, 0)).ty; isWide(lt)) {  // wika_int64's
           const std::string& o = n.s;
-          std::string su = lt == I64 ? "fut_i64_" : "fut_u64_";
+          std::string su = lt == I64 ? "wika_i64_" : "wika_u64_";
           if (o == "&" || o == "|" || o == "^") return "(" + a + " " + o + " " + b + ")";
-          if (o == "+") return "fut_add64(" + a + ", " + b + ")";
-          if (o == "-") return "fut_sub64(" + a + ", " + b + ")";
-          if (o == "*") return "fut_mul64(" + a + ", " + b + ")";
+          if (o == "+") return "wika_add64(" + a + ", " + b + ")";
+          if (o == "-") return "wika_sub64(" + a + ", " + b + ")";
+          if (o == "*") return "wika_mul64(" + a + ", " + b + ")";
           if (o == "/") return su + "div(" + a + ", " + b + ")";
           if (o == "%") return su + "mod(" + a + ", " + b + ")";
-          if (o == "<<") return "fut_shl64(" + a + ", " + b + ")";
+          if (o == "<<") return "wika_shl64(" + a + ", " + b + ")";
           if (o == ">>") return su + "shr(" + a + ", " + b + ")";
-          if (o == "==") return "fut_eq64(" + a + ", " + b + ")";
-          if (o == "!=") return "(!fut_eq64(" + a + ", " + b + "))";
+          if (o == "==") return "wika_eq64(" + a + ", " + b + ")";
+          if (o == "!=") return "(!wika_eq64(" + a + ", " + b + "))";
           if (o == "<") return su + "lt(" + a + ", " + b + ")";
           if (o == ">") return su + "lt(" + b + ", " + a + ")";
           if (o == "<=") return "(!" + su + "lt(" + b + ", " + a + "))";
           if (o == ">=") return "(!" + su + "lt(" + a + ", " + b + "))";
         }
-        if (n.b && n.ty == I32) return "fut_imod(" + a + ", " + b + ")";
+        if (n.b && n.ty == I32) return "wika_imod(" + a + ", " + b + ")";
         if (n.b) return "(" + a + " - " + b + " * floor(" + a + " / " + b + "))";
         return "(" + a + " " + n.s + " " + b + ")";
       }
@@ -2127,15 +2127,15 @@ struct Wgsl {
         if (isWide(n.ty)) {
           if (isWide(from)) return k(0);  // (the same bits)
           if (from == U32) return "vec2u(" + k(0) + ", 0u)";
-          if (from == I32) return "fut_i64_i32(" + k(0) + ")";  // (a u64 of an i32 too: its bits, sign-extended)
-          return std::string(n.ty == U64 ? "fut_u64_f32(" : "fut_i64_f32(") + k(0) + ")";
+          if (from == I32) return "wika_i64_i32(" + k(0) + ")";  // (a u64 of an i32 too: its bits, sign-extended)
+          return std::string(n.ty == U64 ? "wika_u64_f32(" : "wika_i64_f32(") + k(0) + ")";
         }
         if (isWide(from)) {
           if (n.ty == U32) return "(" + k(0) + ").x";
           if (n.ty == I32) return "bitcast<i32>((" + k(0) + ").x)";
-          return std::string(from == U64 ? "fut_f32_u64(" : "fut_f32_i64(") + k(0) + ")";
+          return std::string(from == U64 ? "wika_f32_u64(" : "wika_f32_i64(") + k(0) + ")";
         }
-        if (from == F32 && isInt(n.ty)) return "fut_" + ty(n.ty) + "_f32(" + k(0) + ")";
+        if (from == F32 && isInt(n.ty)) return "wika_" + ty(n.ty) + "_f32(" + k(0) + ")";
         return ty(n.ty) + "(" + k(0) + ")";
       }
       case CALL: {  // (a group isn't passed: its resources are the shader's)
@@ -2148,7 +2148,7 @@ struct Wgsl {
         if (isTextureOp(n.a) && at(u.kid(n, 0)).op == INDEX) {  // a table's texture: std/gpu's helper for the device's tables
           std::string op = tableOp(u, n);
           if (size_t sp = op.find(' '); sp != std::string::npos) op.replace(sp, 1, "__");
-          std::string s = "fut_table_" + op + "(" + ex(u.kid(at(u.kid(n, 0)), 1));
+          std::string s = "wika_table_" + op + "(" + ex(u.kid(at(u.kid(n, 0)), 1));
           for (int i = n.a <= B_TSAMPLE_GRAD ? 2 : 1; i < n.nk; i++) s += ", " + k(i);  // (its sampler in its name)
           return s + ")";
         }
@@ -2291,7 +2291,7 @@ struct Wgsl {
 };
 }  // namespace
 
-// a shader's WGSL (wgsl's) for a device without subgroups: each fut_sg_ fn done in workgroup memory, each compute entry
+// a shader's WGSL (wgsl's) for a device without subgroups: each wika_sg_ fn done in workgroup memory, each compute entry
 // point setting its invocation's place and its workgroup's size first, its SubgroupIn made of those (subgroups of 32).
 // Each line where it was, so wgsl's lines still say where each came from.
 std::string emulateSubgroups(const std::string& w) {
@@ -2302,10 +2302,10 @@ std::string emulateSubgroups(const std::string& w) {
     ls.push_back(w.substr(at, nl + 1 - at)), at = nl + 1;
   }
   auto helper = [](const std::string& l, int& op, SgTy& s) {
-    if (l.compare(0, 10, "fn fut_sg_") != 0) return false;
-    if (l.compare(0, 15, "fn fut_sg_elect") == 0) return op = S_ELECT, s = {"bool", "bool", 1, 'b'}, true;
+    if (l.compare(0, 11, "fn wika_sg_") != 0) return false;
+    if (l.compare(0, 16, "fn wika_sg_elect") == 0) return op = S_ELECT, s = {"bool", "bool", 1, 'b'}, true;
     size_t p = l.find('(');
-    std::string name = l.substr(10, p - 10);
+    std::string name = l.substr(11, p - 11);
     size_t u_ = name.rfind('_');
     if (u_ == std::string::npos) return false;
     for (op = 0; op < 20 && name.substr(0, u_) != SG_OPS[op]; op++) {}
@@ -2330,14 +2330,14 @@ std::string emulateSubgroups(const std::string& w) {
     if (size_t p = l.find(sub); p != std::string::npos) l.erase(p, sub.size());
     if (i + 1 < ls.size() && ls[i + 1].compare(0, 2, "  ") == 0) {
       std::string& c = ls[i + 1];
-      c.insert(2, "fut_sg_lid = li; fut_sg_n = " + std::to_string(x * y * z) + "u; ");
+      c.insert(2, "wika_sg_lid = li; wika_sg_n = " + std::to_string(x * y * z) + "u; ");
       if (size_t p = c.find("SubgroupIn(sid, ssz)"); p != std::string::npos) c.replace(p, 20, "SubgroupIn(li % 32u, 32u)");
     }
   }
   std::string out;
   for (auto& l : ls) out += l;
   std::string scratch = K == 1 ? "u32" : K == 2 ? "vec2u" : "vec4u";
-  return out + "var<private> fut_sg_lid: u32;\nvar<private> fut_sg_n: u32;\nvar<workgroup> fut_sg: array<" + scratch + ", " + std::to_string(most ? most : 256) + ">;\n";
+  return out + "var<private> wika_sg_lid: u32;\nvar<private> wika_sg_n: u32;\nvar<workgroup> wika_sg: array<" + scratch + ", " + std::to_string(most ? most : 256) + ">;\n";
 }
 
 const char* tyName(const Unit& u, int t) {
@@ -2410,13 +2410,13 @@ std::vector<std::pair<std::string, std::string>> entryPoint(const Unit& u, const
   if (f.immediate >= 0) {  // what each draw sets, read by every stage of its pipeline
     int t = f.types[f.immediate];
     r.immediate = name(t), r.immediateSize = byteSize(u, t);
-    out.push_back({"fut_immediate", "var<immediate> fut_immediate: " + name(t) + ";\n"});
+    out.push_back({"wika_immediate", "var<immediate> wika_immediate: " + name(t) + ";\n"});
   }
   if (f.stage == GPU_VERTEX) {
     r.stage = "vertex", r.varyings = name(f.result);
     params = "@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32";
     for (int t : types) {
-      if (t < 0) { arg("fut_immediate"); continue; }
+      if (t < 0) { arg("wika_immediate"); continue; }
       if (isGroup(t)) continue;
       if (name(t) == "VertexIn") { arg("VertexIn(vi, ii)"); continue; }
       // its vertex's values, at locations, from one vertex buffer packed tight
@@ -2441,7 +2441,7 @@ std::vector<std::pair<std::string, std::string>> entryPoint(const Unit& u, const
     params = (vt >= 0 ? "io: " + io(vt) : std::string("@builtin(position) coord: vec4f")) + ", @builtin(front_facing) front: bool";
     if (vt >= 0) r.varyings = name(vt);
     for (int t : types)
-      if (t < 0) arg("fut_immediate");
+      if (t < 0) arg("wika_immediate");
       else if (!isGroup(t)) arg(t == vt ? name(t) + "(" + each(t, "io") + ")" : "FragmentIn(" + coord + ", front)");
     std::string call = f.entry + "(" + args + ")", ret;
     if (f.result == V4 || f.result == U32)
@@ -2461,7 +2461,7 @@ std::vector<std::pair<std::string, std::string>> entryPoint(const Unit& u, const
     r.stage = "compute", r.size = f.size[0] * f.size[1] * f.size[2];
     bool sub = false;
     for (int t : types)
-      if (t < 0) arg("fut_immediate");
+      if (t < 0) arg("wika_immediate");
       else if (isGroup(t)) continue;
       else if (name(t) == "SubgroupIn") arg("SubgroupIn(sid, ssz)"), sub = true;
       else arg("ComputeIn(gid.x, gid.y, gid.z, li)");
@@ -2766,11 +2766,11 @@ void emit(const Unit& u, GpuInfo& r, bool open) {
   for (auto& st : u.structs) { std::string s = w.strukt(st); decls += s, r.decls.push_back({st.name, s}); }
   for (auto& g : u.tables) { std::string s = w.table(g); decls += s, r.decls.push_back({g.id, s}); }
   if (std::any_of(u.nodes.begin(), u.nodes.end(), [](const Node& n) { return n.op == BIN && n.b && n.ty == I32; }))
-    decls += IMOD, r.decls.push_back({"fut_imod", IMOD});
+    decls += IMOD, r.decls.push_back({"wika_imod", IMOD});
   if (std::any_of(u.nodes.begin(), u.nodes.end(), [&](const Node& n) { return n.op == CONV && isInt(n.ty) && u.nodes[u.kid(n, 0)].ty == F32; }))
-    decls += INT32_CAST, r.decls.push_back({"fut_int32_cast", INT32_CAST});
+    decls += INT32_CAST, r.decls.push_back({"wika_int32_cast", INT32_CAST});
   if (std::any_of(u.nodes.begin(), u.nodes.end(), [&](const Node& n) { return isWide(n.ty) || (n.nk && isWide(u.nodes[u.kid(n, 0)].ty)); }))
-    decls += INT64, r.decls.push_back({"fut_int64", INT64});
+    decls += INT64, r.decls.push_back({"wika_int64", INT64});
   std::vector<Bound> bound;
   std::string err;
   decls += bindGroups({&u}, bound, err);  // (not among decls: wgsl([f, g]) numbers the groups of all)
@@ -3147,7 +3147,7 @@ static V wgslOf1(const GpuInfo& i) {
     mapPut(m, "emulated", box(newStr(gpu::emulateSubgroups(i.wgsl))));
   if (!i.stage.empty())  // an entry point's: its stage, its WGSL entry point, the struct between the stages, its workgroup
     mapPut(m, "stage", box(newStr(i.stage))), mapPut(m, "main", box(newStr(i.main))), mapPut(m, "varyings", box(newStr(i.varyings))), mapPut(m, "size", box((double)i.size));
-  if (!i.tableOps.empty()) {  // the texture methods it calls on a table's textures: fut_table_<method>, std/gpu's
+  if (!i.tableOps.empty()) {  // the texture methods it calls on a table's textures: wika_table_<method>, std/gpu's
     List* ops = make<List>();
     mapPut(m, "tableOps", box(ops));
     for (auto& o : i.tableOps) ops->v().push_back(box(newStr(o)));
@@ -3173,7 +3173,7 @@ static V wgslOf1(const GpuInfo& i) {
     mapPut(m, "exact", box(newStr(k == 0 ? "exact" : k == 1 ? "tolerance" : "order")));
     if (k) mapPut(m, "exactWhy", box(newStr(why + " (line " + std::to_string(line) + ")")));
   }
-  // what the uniformity analysis says it may cost (fut check's warnings and notes): {line, code, message, severity, file}
+  // what the uniformity analysis says it may cost (wika check's warnings and notes): {line, code, message, severity, file}
   List* ns = make<List>();
   mapPut(m, "notes", box(ns));
   for (auto& n : i.notes) {

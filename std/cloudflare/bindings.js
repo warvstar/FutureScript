@@ -1,4 +1,4 @@
-// Values from the platform stay opaque in Fut. Only these operations use a Durable Object's capabilities.
+// Values from the platform stay opaque in Wika. Only these operations use a Durable Object's capabilities.
 // A program that runs as a facet of a supervising Durable Object (web/durable-runtime.js) has host.supervisor: the
 // supervisor owns the sockets and the alarm, so they outlast the program's code.
 export function sql(host, statement, params) {

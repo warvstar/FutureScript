@@ -1,4 +1,4 @@
-// What an x86_64 Linux host gives fut's JIT: the CPU and its vector features, whether the OS keeps the AVX-512
+// What an x86_64 Linux host gives wika's JIT: the CPU and its vector features, whether the OS keeps the AVX-512
 // state, whether code can be mapped and run (RWX, at the fixed address patches use, and W^X through two views of a
 // memfd), how many CPUs this process really has (affinity, cgroup quota), and whether 512-bit vectors are wider
 // in practice or only in name (throughput, and the clock before and after heavy 512-bit work).

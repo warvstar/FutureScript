@@ -1,0 +1,4 @@
+pub import "./vec.wika"
+import "./util.wika"
+pub fn area(r) { return sq(r) * 3 }
+fn hidden() { return 1 }

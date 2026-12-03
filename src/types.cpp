@@ -8,7 +8,7 @@
 // (`{name: str, age: num?}`, which maps and instances match by their fields), or a list or map of an element type
 // (`list<num>`, `map<str, User>`). A named type (`type User = {...}`) is looked up when it is checked, like a class, so
 // editing it changes every check of it without recompiling them, and it may refer to itself.
-#include "fut.h"
+#include "wika.h"
 #include <cmath>
 #include <unordered_map>
 

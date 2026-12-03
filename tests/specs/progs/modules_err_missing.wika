@@ -1,0 +1,2 @@
+import "../../mods/geom.wika" as geom
+print(geom.nope)

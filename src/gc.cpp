@@ -7,7 +7,7 @@
 // bumps through the runs of free cells between live ones (vm->runs, which JIT code bumps directly), so a
 // collection never touches a dead object. Objects that own malloc'd memory are registered (gcOwn) and
 // finalized when found dead; a page with no live object goes back to the page pool.
-#include "fut.h"
+#include "wika.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -103,11 +103,11 @@ size_t takePages(Heap& h, size_t n) {  // n pages for h; the caller sets their t
   Locked g(pageMu);
   size_t i;
   if (&h == imageHeap) {
-    if (bump + n > imageLow) fputs("fut: out of memory\n", stderr), exit(1);
+    if (bump + n > imageLow) fputs("wika: out of memory\n", stderr), exit(1);
     i = imageLow -= n;
   } else if (n == 1 && !pool.empty()) i = pool.back(), pool.pop_back();
   else {
-    if (bump + n > imageLow) fputs("fut: out of memory\n", stderr), exit(1);
+    if (bump + n > imageLow) fputs("wika: out of memory\n", stderr), exit(1);
     i = (bump += n) - n;
   }
   for (size_t j = i; j < i + n; j++) setOwner(j, h.id), pages[j].cold = false;
@@ -333,7 +333,7 @@ void collect(Heap& h) {
   // (setjmp saves it) or was spilled by some C++ frame on the way here, this one included: its prologue
   // may save them below its frame pointer and reuse the registers. So scan from sp, not the frame pointer.
 #if __wasm__
-  uintptr_t* sp;  // the shadow stack: fut frames and C++ locals whose address is taken
+  uintptr_t* sp;  // the shadow stack: wika frames and C++ locals whose address is taken
   asm volatile("global.get __stack_pointer\n\tlocal.set %0" : "=r"(sp));
 #else
   jmp_buf regs;
@@ -416,10 +416,10 @@ void gcRegion(size_t bytes) { REGION = bytes / PAGE * PAGE, NPAGES = REGION / PA
 void gcInit() {
 #if __wasm__
   base = fixedRegion ? fixedRegion : (uint8_t*)aligned_alloc(PAGE, REGION), live = (uint64_t*)calloc(2 * REGION / GRAN / 8, 1);
-  if (!base || !live) fputs("fut: out of memory\n", stderr), exit(1);
+  if (!base || !live) fputs("wika: out of memory\n", stderr), exit(1);
 #else
   base = (uint8_t*)mmap(fixedRegion, REGION, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-  if (fixedRegion && base != fixedRegion) fputs("fut: the heap's region isn't free at its fixed address\n", stderr), exit(1);
+  if (fixedRegion && base != fixedRegion) fputs("wika: the heap's region isn't free at its fixed address\n", stderr), exit(1);
   live = (uint64_t*)mmap(nullptr, 2 * REGION / GRAN / 8, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
   if (base == MAP_FAILED || live == MAP_FAILED) perror("mmap"), exit(1);
 #endif
@@ -432,7 +432,7 @@ void gcInit() {
 }
 Heap* heapNew(Run* runs) {
   Heap* h = new Heap{nextId++};
-  if (!h->id) fputs("fut: too many isolates\n", stderr), exit(1);
+  if (!h->id) fputs("wika: too many isolates\n", stderr), exit(1);
   return h->runs = runs, h;
 }
 void heapUse(Heap* h) { cur = h; if (!imaging) target = h; }
@@ -453,7 +453,7 @@ ImageScope::ImageScope() { if (!imaging++) target = imageHeap; }
 ImageScope::~ImageScope() { if (!--imaging) target = cur; }
 ScratchImage::ScratchImage() : saved(target) {
   static const uint16_t id = nextId++;
-  if (!id) fputs("fut: too many isolates\n", stderr), exit(1);
+  if (!id) fputs("wika: too many isolates\n", stderr), exit(1);
   heap = new Heap{id};
   heap->image = true, heap->runs = heap->own, target = heap;
 }

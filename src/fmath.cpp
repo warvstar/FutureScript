@@ -14,7 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #ifndef FMATH_ONLY
-#include "fut.h"
+#include "wika.h"
 #endif
 
 namespace {
@@ -444,24 +444,24 @@ double facos(double x) {
 
 #ifndef FMATH_ONLY  // (tools/fmathcheck.cpp compiles this file alone, against libm)
 #define NUM(v, f) (isNum(v) ? num(v) : (ERR("@argument " f "() expects a number, got %s", typeName(v)), 0.0))
-// std/math binds these with `extern "fut" fn sin(num): num !` (compile.cpp: the runtime's own functions).
+// std/math binds these with `extern "wika" fn sin(num): num !` (compile.cpp: the runtime's own functions).
 void fmathInit() {
-  native<+[](V x) { return box(fsin(NUM(x, "sin"))); }>("fut@sin");
-  native<+[](V x) { return box(fcos(NUM(x, "cos"))); }>("fut@cos");
-  native<+[](V x) { return box(ftan(NUM(x, "tan"))); }>("fut@tan");
-  native<+[](V x) { return box(fasin(NUM(x, "asin"))); }>("fut@asin");
-  native<+[](V x) { return box(facos(NUM(x, "acos"))); }>("fut@acos");
-  native<+[](V x) { return box(fatan(NUM(x, "atan"))); }>("fut@atan");
-  native<+[](V y, V x) { return box(fatan2(NUM(y, "atan2"), NUM(x, "atan2"))); }>("fut@atan2");
-  native<+[](V x) { return box(fexp(NUM(x, "exp"))); }>("fut@exp");
-  native<+[](V x) { return box(flog(NUM(x, "log"))); }>("fut@log");
-  native<+[](V x) { return box(flog2(NUM(x, "log2"))); }>("fut@log2");
-  native<+[](V x) { return box(flog10(NUM(x, "log10"))); }>("fut@log10");
-  native<+[](V x, V y) { return box(fpow(NUM(x, "pow"), NUM(y, "pow"))); }>("fut@pow");
-  native<+[](V x) { return box(fcbrt(NUM(x, "cbrt"))); }>("fut@cbrt");
-  native<+[](V x, V y) { return box(fhypot(NUM(x, "hypot"), NUM(y, "hypot"))); }>("fut@hypot");
-  native<+[](V x) { return box(std::ceil(NUM(x, "ceil"))); }>("fut@ceil");
-  native<+[](V x) { return box(std::trunc(NUM(x, "trunc"))); }>("fut@trunc");
+  native<+[](V x) { return box(fsin(NUM(x, "sin"))); }>("wika@sin");
+  native<+[](V x) { return box(fcos(NUM(x, "cos"))); }>("wika@cos");
+  native<+[](V x) { return box(ftan(NUM(x, "tan"))); }>("wika@tan");
+  native<+[](V x) { return box(fasin(NUM(x, "asin"))); }>("wika@asin");
+  native<+[](V x) { return box(facos(NUM(x, "acos"))); }>("wika@acos");
+  native<+[](V x) { return box(fatan(NUM(x, "atan"))); }>("wika@atan");
+  native<+[](V y, V x) { return box(fatan2(NUM(y, "atan2"), NUM(x, "atan2"))); }>("wika@atan2");
+  native<+[](V x) { return box(fexp(NUM(x, "exp"))); }>("wika@exp");
+  native<+[](V x) { return box(flog(NUM(x, "log"))); }>("wika@log");
+  native<+[](V x) { return box(flog2(NUM(x, "log2"))); }>("wika@log2");
+  native<+[](V x) { return box(flog10(NUM(x, "log10"))); }>("wika@log10");
+  native<+[](V x, V y) { return box(fpow(NUM(x, "pow"), NUM(y, "pow"))); }>("wika@pow");
+  native<+[](V x) { return box(fcbrt(NUM(x, "cbrt"))); }>("wika@cbrt");
+  native<+[](V x, V y) { return box(fhypot(NUM(x, "hypot"), NUM(y, "hypot"))); }>("wika@hypot");
+  native<+[](V x) { return box(std::ceil(NUM(x, "ceil"))); }>("wika@ceil");
+  native<+[](V x) { return box(std::trunc(NUM(x, "trunc"))); }>("wika@trunc");
 }
 #endif
 

@@ -1,5 +1,5 @@
---- a/main.fut
-+++ b/main.fut
+--- a/main.wika
++++ b/main.wika
 @@ -54,3 +54,26 @@
    expect page("# A & B\ntext") == "<title>A &amp; B</title>\n<h1>A &amp; B</h1>\n<p>text</p>"
    expect page("just text").has("<title>Untitled</title>")

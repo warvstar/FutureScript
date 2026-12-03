@@ -97,7 +97,7 @@ bool assignOp(const std::string& s, const Tok& t) {
 }
 std::string lines(std::string_view s) { return std::string(std::count(s.begin(), s.end(), '\n'), '\n'); }
 
-// ---- pass 1: views into fut ----
+// ---- pass 1: views into wika ----
 struct Views {
   const std::string& s;
   size_t i = 0;  // what's read so far
@@ -377,7 +377,7 @@ struct Views {
       return false;  // an assignment
     }
   }
-  static bool templated(const El& e) {  // fut's own tags that do more than an element, binding and SVG: ui.make
+  static bool templated(const El& e) {  // wika's own tags that do more than an element, binding and SVG: ui.make
     static const std::set<std::string> own = {"field", "choice", "area", "check", "dialog", "link", "svg", "g", "path", "line",
       "polyline", "polygon", "rect", "circle", "ellipse", "defs", "linearGradient", "stop", "title", "label", "tabs", "tab", "menu", "files"};
     if (e.name == "table") for (auto& a : e.attrs) if (std::get<0>(a) == "rows") return false;  // ui.table's
@@ -888,7 +888,7 @@ bool lowerViews(const std::string& src, const std::string& path, LoweredView& ou
   std::sort(writes.begin(), writes.end());
   out.writes = std::move(writes);
 #ifndef __wasm__
-  if (getenv("FUT_VIEWS")) fprintf(stderr, "%s\n", out.text.c_str());
+  if (getenv("WIKA_VIEWS")) fprintf(stderr, "%s\n", out.text.c_str());
 #endif
   return true;
 }

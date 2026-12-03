@@ -1,7 +1,7 @@
 Chrome, headless, 10 rounds after one of warm-up; the median per operation, from the click to the frame
 that shows it (ms). × plain DOM: how many times as long as apps/vanilla.js. `python3 run.py` writes this.
 
-| Operation | vanilla | solid | react | fut | fut-mt |
+| Operation | vanilla | solid | react | wika | wika-mt |
 |---|---:|---:|---:|---:|---:|
 | create 1,000 rows | 16.2 (1.00×) | 16.0 (0.99×) | 17.9 (1.11×) | 36.0 (2.23×) | 57.3 (3.54×) |
 | replace 1,000 rows | 17.9 (1.00×) | 18.5 (1.04×) | 21.0 (1.18×) | 39.5 (2.21×) | 60.8 (3.40×) |
@@ -15,5 +15,5 @@ that shows it (ms). × plain DOM: how many times as long as apps/vanilla.js. `py
 | × plain DOM (geometric mean) | 1.00 | 1.06 | 1.60 | 1.78 | 2.26 |
 | page ready | 70 | 33 | 45 | 108 | 259 |
 
-Apple M2 Max, Chrome stable, machine nearly idle (load average under 20). fut-mt: fut-mt.wasm, the dev server's
+Apple M2 Max, Chrome stable, machine nearly idle (load average under 20). wika-mt: wika-mt.wasm, the dev server's
 default (the program on a worker; its DOM calls queued and sent to the page together).

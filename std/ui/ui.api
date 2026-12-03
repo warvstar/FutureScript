@@ -1,4 +1,4 @@
-// The public interface of package ui 0.4.0 (ui.fut), written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of package ui 0.4.0 (ui.wika), written by `wika api`. `wika test` fails while it is out of date.
 
 // f() once, after so many seconds (unless stopped first).
 pub fn after(seconds: num, f: fn): fn
@@ -88,7 +88,7 @@ pub fn lineChart(series, opts): any
 // what source read changes. source may be a URL as it is.
 pub fn load(source): Resource
 
-// An element of a view: an HTML or SVG tag, or one of fut's own (row, column, text, field, choice, area, check, dialog, link, tabs and tab, menu, table rows:, files), with props
+// An element of a view: an HTML or SVG tag, or one of wika's own (row, column, text, field, choice, area, check, dialog, link, tabs and tab, menu, table rows:, files), with props
 // (bind: a signal the element shows and sets) and children.
 pub fn make(tag: str, props, kids): any
 
@@ -110,7 +110,7 @@ pub fn path(): str
 // A signal that starts as what was saved under key (else v), and saves each new value: `state theme = ui.persist(...)`.
 pub fn persist(key: str, v): r.Signal
 
-// An address that shows the file at once (an image's preview), without reading it into fut.
+// An address that shows the file at once (an image's preview), without reading it into wika.
 pub fn preview(file): str
 
 // A file's text (file: one of files()'s), as a Task: data() is the text once read.
@@ -142,7 +142,7 @@ pub fn respond(url: str, res)
 // 100,000 costs what a screenful does. A row is drawn again when the item at its place changes.
 pub fn rows(items, height: num, view: fn, props): any
 
-// Show view() on the page (web/index.html's #ui, else the body), with fut's theme under the page's own styles; or in
+// Show view() on the page (web/index.html's #ui, else the body), with wika's theme under the page's own styles; or in
 // target (a selector or a node), a part of a page that is someone else's, with no theme: `mount(Card, "#card")`. The
 // page shown before (as a reload shows it again) is taken down first: its effects and timers stop.
 pub fn show(view: fn, target?): fn
@@ -150,7 +150,7 @@ pub fn show(view: fn, target?): fn
 // A size in bytes as people read it: 940 B, 12 KB, 3.4 MB.
 pub fn size(bytes: num): str
 
-// Evaluate a portable view to an element tree and its Fut event handlers for an external renderer.
+// Evaluate a portable view to an element tree and its Wika event handlers for an external renderer.
 pub fn snapshot(view: fn)
 
 // A small line of values, no axes: the trend beside a number. values: a list, or a function of one.

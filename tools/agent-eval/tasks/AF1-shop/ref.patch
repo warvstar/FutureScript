@@ -1,6 +1,6 @@
-diff -ruN a/main.fut b/main.fut
---- a/main.fut	2026-11-28 00:35:10
-+++ b/main.fut	2026-11-28 01:45:03
+diff -ruN a/main.wika b/main.wika
+--- a/main.wika	2026-11-28 00:35:10
++++ b/main.wika	2026-11-28 01:45:03
 @@ -93,3 +93,100 @@
    expect !r.won && r.rounds == 3 && r.log.len() == 6
    expect isAlive(p) && isAlive(tough)

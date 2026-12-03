@@ -1,10 +1,7 @@
-// The public interface of commands.fut, written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of commands.wika, written by `wika api`. `wika test` fails while it is out of date.
 
 // from's files, copied into to
 pub fn copyTree(from: str, to: str)
-
-// fut args... file programArgs... -> {code, out, err, timedOut}
-pub fn fut(args: list, file: str, programArgs?): map
 
 pub var HERE
 
@@ -31,6 +28,9 @@ pub fn scratch(name: str): str
 pub fn startsWith(s: str, p: str): bool
 
 pub var WASM
+
+// wika args... file programArgs... -> {code, out, err, timedOut}
+pub fn wika(args: list, file: str, programArgs?): map
 
 // files {relative path: text} written under d
 pub fn writeTree(d: str, files: map)

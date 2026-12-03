@@ -1,5 +1,5 @@
 // Public interfaces. A file's interface is its `pub` declarations, with the comments right above them, sorted by
-// name: `fut api` writes it next to the file (geom.fut -> geom.api) and `fut test` fails while one is out of date.
+// name: `wika api` writes it next to the file (geom.wika -> geom.api) and `wika test` fails while one is out of date.
 // So a change to what other files may use is an edit of its own, made on purpose and reviewed, and two agents who
 // change the same interface collide in that small file instead of somewhere downstream at run time. Agents working
 // elsewhere can read the .api files instead of the sources.
@@ -111,7 +111,7 @@ struct Scan {
     }
   }
 };
-// Every declaration in a file, read from tokens without compiling: what interfaces and `fut map` both show, so the
+// Every declaration in a file, read from tokens without compiling: what interfaces and `wika map` both show, so the
 // two can't disagree. A top-level declaration, then its members (owner: the class or effect they are in), each with
 // the // comments right above it and, for a function or method, its contract (an invariant is a member of its own).
 std::vector<Decl> declsOf(const std::string& text) {
@@ -206,7 +206,7 @@ std::vector<Decl> declsOf(const std::string& text) {
       Lexer s = L;
       if (Tok b = s.next(); b.t == '!' && !b.nl) e = s.p, L = s;  // pure: a bare ! on its line
       std::string sig = squash(from, e);
-      if (mod == "fut") if (size_t at = sig.find(" \"fut\""); at != std::string::npos) sig.erase(at, 6);
+      if (mod == "wika") if (size_t at = sig.find(" \"wika\""); at != std::string::npos) sig.erase(at, 7);
       add({"extern", symName(nm.sym), sig, "", mod, pub, k.line, k.line, doc, {}}, from, nm.p);
     } else if (isKw(k, S_effect) || isKw(k, K_class)) {
       bool eff = isKw(k, S_effect);
@@ -331,7 +331,7 @@ static void itemsOf(const std::string& text, std::vector<Item>& items) {
 static std::string render(const std::string& what, std::vector<Item>& items) {
   if (items.empty()) return "";
   std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return before(a.name, b.name); });
-  std::string o = "// The public interface of " + what + ", written by `fut api`. `fut test` fails while it is out of date.\n";
+  std::string o = "// The public interface of " + what + ", written by `wika api`. `wika test` fails while it is out of date.\n";
   for (auto& it : items) o += "\n" + it.text + "\n";
   return o;
 }
@@ -473,7 +473,7 @@ static std::string shown(const std::string& file, const std::string& program) {
   return up + f.substr(common);
 }
 // A declaration's version: a hash of its lines (line..end) as written. An agent that read it can check, before
-// writing, that nobody changed it since (fut map --json: "hash").
+// writing, that nobody changed it since (wika map --json: "hash").
 static std::string spanHash(const std::string& src, int line, int end) { return lineHash(src, line, end); }
 int reportInterfaces(const std::vector<ApiIssue>& issues, bool asJson, const std::string& program) {
   for (auto& is : issues) {
@@ -488,12 +488,12 @@ int reportInterfaces(const std::vector<ApiIssue>& issues, bool asJson, const std
       }
       s += "}\n";
     } else {
-      std::string fix = "`fut api " + program + "` ", api = base(is.api);
+      std::string fix = "`wika api " + program + "` ", api = base(is.api);
       s = "API     " + shown(is.file, program) + ": " +
           (is.status == "missing" ? "has pub declarations but no " + api + " yet; " + fix + "writes it\n"
            : is.status == "stale" ? "has no pub declarations, but " + api + " exists; " + fix + "removes it\n"
            : is.status == "breaking" ? "its package's interface lost declarations, strengthened a contract or added a variant, a breaking change, but its version is still " + is.version +
-                                           ": set 'version " + is.needs + "' (or later) in its fut.pkg, then " + fix + "updates " + api + "\n"
+                                           ": set 'version " + is.needs + "' (or later) in its wika.pkg, then " + fix + "updates " + api + "\n"
                                   : "its public interface changed; " + fix + "updates " + api + "\n");
       if (is.status != "missing") {
         for (auto& r : is.removed) s += "  - " + r + "\n";
@@ -505,7 +505,7 @@ int reportInterfaces(const std::vector<ApiIssue>& issues, bool asJson, const std
   }
   return (int)issues.size();
 }
-int writeInterfaces(const Compiled& c, const std::string& program) {  // fut api
+int writeInterfaces(const Compiled& c, const std::string& program) {  // wika api
   int n = 0, held = 0;
   for (auto& is : checkInterfaces(c)) {
     if (is.status == "breaking") {
@@ -525,10 +525,10 @@ int writeInterfaces(const Compiled& c, const std::string& program) {  // fut api
   return held ? -held : n;
 }
 
-// ---- fut map: every package, file and top-level declaration the program uses, with line ranges ----
-// Generated from the sources each time (never committed, so never stale), in fut's own syntax, for readers who
+// ---- wika map: every package, file and top-level declaration the program uses, with line ranges ----
+// Generated from the sources each time (never committed, so never stale), in wika's own syntax, for readers who
 // want the layout of a program without reading it: agents deciding where to work, people new to it.
-// What a function that declares no effects does, as fut map shows it: "does io + what f does", "does nothing",
+// What a function that declares no effects does, as wika map shows it: "does io + what f does", "does nothing",
 // "does nothing; .get() may do clock".
 static std::string doesText(const FnEffects& e) {
   std::string s, names;
@@ -544,7 +544,7 @@ static std::string doesText(const FnEffects& e) {
   if (e.via.size() > 3) via += ", ...";
   return s + "; " + via + " may do " + may;
 }
-// What fut map can match a name against, and how well: 3 the whole name (any case), 2 a part of it, 1 its letters in
+// What wika map can match a name against, and how well: 3 the whole name (any case), 2 a part of it, 1 its letters in
 // order from the start of a word, close together (rndr: render, hhero: hitHero), 0 not at all. A term with a * is a
 // glob, and matches whole names only. A sentence (a test's name) has letters for any term: it only matches the first two ways.
 static std::string lowered(std::string s) {
@@ -588,7 +588,7 @@ static std::string counted(size_t n, const std::string& what) { return std::to_s
 
 bool mapShowsEffects = true;
 
-// fut map --profile run.prof: a counts pass's numbers for each function (by file and name), and its frames
+// wika map --profile run.prof: a counts pass's numbers for each function (by file and name), and its frames
 namespace {
 struct Hot { uint64_t calls = 0, iters = 0; };
 struct Parity { uint64_t checks = 0, elements = 0, differ = 0; double maxUlps = 0, maxDiff = 0; };  // std/gpu's parity checks of a gpu fn
@@ -648,7 +648,7 @@ int printMap(const Compiled& c, bool pubOnly, bool asJson, const std::string& qu
   if (mapShowsEffects) for (auto& e : c.effects) does[{e.file, e.line}] = &e;
   std::map<std::pair<std::string, int>, const FnDeep*> deepAt;  // by file and line
   for (auto& e : c.deep) deepAt[{e.file, e.line}] = &e;
-  std::map<std::pair<std::string, int>, const GpuFit*> gpuAt;  // fut map --gpu: by file and line
+  std::map<std::pair<std::string, int>, const GpuFit*> gpuAt;  // wika map --gpu: by file and line
   for (auto& g : c.gpuFit) gpuAt[{g.file, g.line}] = &g;
   auto gpuOf = [&](const std::string& f, const Decl& d) -> const GpuFit* {
     if (d.kind != "fn" || !d.owner.empty()) return nullptr;
@@ -677,7 +677,7 @@ int printMap(const Compiled& c, bool pubOnly, bool asJson, const std::string& qu
   };
   static const char* exactNames[] = {"exact", "tolerance", "order"};
   auto rel = [&](const std::string& file, const std::string& at) { return file == at || file.empty() ? "" : shown(file, program) + ":"; };
-  auto gpuText = [&](const std::string& f, const GpuFit& g, const Hot* h) {  // fut map --gpu's note on a function
+  auto gpuText = [&](const std::string& f, const GpuFit& g, const Hot* h) {  // wika map --gpu's note on a function
     std::string exact = g.exact == 0 ? "exact" : g.exact == 1 ? "within tolerance: " + g.exactWhy + " (" + rel(g.exactFile, f) + std::to_string(g.exactLine) + ")"
                                                               : "order-dependent: " + g.exactWhy + " (" + rel(g.exactFile, f) + std::to_string(g.exactLine) + ")";
     std::string s = g.kind == 0 ? "gpu fn, " + exact : g.kind == 1 ? "could be a gpu fn (numbers as f32s), " + exact
@@ -759,7 +759,7 @@ int printMap(const Compiled& c, bool pubOnly, bool asJson, const std::string& qu
     for (auto& g : groups) {
       if (g.pkg) if (int k = matchTier(t, {g.pkg->name}, {g.pkg->name})) hits.push_back({k, &g, nullptr, -1, "pkg " + g.pkg->name});
       for (auto& f : g.files) {
-        std::string base = f.rel.substr(f.rel.rfind('/') + 1), stem = base.ends_with(".fut") ? base.substr(0, base.size() - 4) : base;
+        std::string base = f.rel.substr(f.rel.rfind('/') + 1), stem = base.ends_with(".wika") ? base.substr(0, base.size() - 5) : base;
         if (int k = matchTier(t, {f.rel, shown(*f.path, program), *f.path, base, stem}, {f.rel})) hits.push_back({k, &g, &f, -1, f.rel});
         for (int i = 0; i < (int)f.decls.size(); i++) {
           auto& d = f.decls[i];
@@ -961,16 +961,16 @@ int printMap(const Compiled& c, bool pubOnly, bool asJson, const std::string& qu
     for (size_t i = 0; i < big.size() && i < 2; i++) example += " " + big[i].second;
     static const char* what[] = {"packages only", "files only", "top-level declarations, with members counted"};
     head += "// the whole map is about " + thousands(full) + " tokens, over the " + thousands(budget) + " budget, so this shows " + what[level] +
-            (tokensAbout(out) > (size_t)budget ? " (and still doesn't fit)" : "") + ".\n// For more, name packages, files or declarations (fut map " +
+            (tokensAbout(out) > (size_t)budget ? " (and still doesn't fit)" : "") + ".\n// For more, name packages, files or declarations (wika map " +
             (pubOnly ? "--pub " : "") + program + example + "; parts of names and globs work too) or set --budget (0: no limit).\n";
   }
   out = head + out + flows;
   fflush(stdout), fwrite(out.data(), 1, out.size(), stdout), fflush(stdout);
   return n;
 }
-// A program that doesn't compile, as fut map reads it: the files its imports reach (fut check's compile follows them
+// A program that doesn't compile, as wika map reads it: the files its imports reach (wika check's compile follows them
 // past errors), as they are on disk, in the packages they are in. Nothing the compile works out (no effects); empty
-// sources if not even the entry could be read. Native: fut check's compile is (and a bad manifest throws).
+// sources if not even the entry could be read. Native: wika check's compile is (and a bad manifest throws).
 #if !__wasm__
 Compiled programFromSource(const std::string& path) {
   CompileCheck::Buffers buffers;
@@ -979,7 +979,7 @@ Compiled programFromSource(const std::string& path) {
   Compiled c;
   std::vector<std::string> files{canonicalPath(path)};
   for (auto& i : check.imports)
-    if (i.to.ends_with(".fut") && std::find(files.begin(), files.end(), i.to) == files.end()) files.push_back(i.to);
+    if (i.to.ends_with(".wika") && std::find(files.begin(), files.end(), i.to) == files.end()) files.push_back(i.to);
   std::unordered_map<std::string, std::vector<std::string>> reexports;  // file -> what its pub imports name
   for (auto& f : files) {
     std::string text;

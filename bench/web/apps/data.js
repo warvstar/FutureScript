@@ -1,4 +1,4 @@
-// Labels for the JavaScript apps: the same generator as apps/fut.fut, so every app shows the same rows.
+// Labels for the JavaScript apps: the same generator as apps/wika.wika, so every app shows the same rows.
 const adjectives = ["pretty", "large", "big", "small", "tall", "short", "long", "handsome", "plain", "quaint", "clean",
   "elegant", "easy", "angry", "crazy", "helpful", "mushy", "odd", "unsightly", "adorable", "important", "inexpensive",
   "cheap", "expensive", "fancy"];

@@ -1,4 +1,4 @@
-// fut test --changed: each test's trace (what it executed and resolved, with their hashes) and the cache of results.
+// wika test --changed: each test's trace (what it executed and resolved, with their hashes) and the cache of results.
 //
 // Soundness: a test that is deterministic (nothing it ran did io, read the clock or drew a random number) does the same
 // thing again if everything it used is as it was: the function bodies it entered (a lambda counts as its enclosing
@@ -7,7 +7,7 @@
 // effects, statements: conservatively, all of it). New code is reached only through one of those. The top level runs
 // once, before the tests are forked, so its trace is part of every test's. A cached pass is reported only if every
 // hash still matches, and only for the binary that recorded it.
-#include "fut.h"
+#include "wika.h"
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -113,7 +113,7 @@ std::string hex(uint64_t v) { char b[20]; snprintf(b, sizeof b, "%llx", (unsigne
 uint64_t unhex(const std::string& s) { return strtoull(s.c_str(), nullptr, 16); }
 
 #if !__wasm__
-std::string binaryId() {  // the fut that recorded a trace: another build may run the same code differently
+std::string binaryId() {  // the wika that recorded a trace: another build may run the same code differently
   std::string path = exePath();
   struct stat st;
   if (path.empty() || stat(path.c_str(), &st)) return "";
@@ -134,7 +134,7 @@ void parse(const std::string& text, const std::string& header, std::map<std::str
     return l = text.substr(at, e - at), at = e + 1, true;
   };
   std::string l;
-  if (!line(l) || l != header) return;  // another fut (or format) recorded it: nothing holds
+  if (!line(l) || l != header) return;  // another wika (or format) recorded it: nothing holds
   Entry* e = nullptr;
   while (line(l)) {
     size_t t1 = l.find('\t');
@@ -159,13 +159,13 @@ std::string cacheText(const std::string& header, const std::map<std::string, Ent
 }
 void load() {
   std::string text;
-  if (!cachePath.empty() && readFile(cachePath, text)) parse(text, "fut tests 1 " + binId, old);
+  if (!cachePath.empty() && readFile(cachePath, text)) parse(text, "wika tests 1 " + binId, old);
 }
 
-// ---- the shared cache (fut test --cache dir|url) ----
-// Passes recorded on one machine hold on another that has the same fut (by its bytes, not where it is) and the same
+// ---- the shared cache (wika test --cache dir|url) ----
+// Passes recorded on one machine hold on another that has the same wika (by its bytes, not where it is) and the same
 // code: entries name files from the project's root ("@/", the directory holding .git) or the standard library's
-// ("@std/"), so checkouts in different places share them. One object per test file (and fut), merged on each write.
+// ("@std/"), so checkouts in different places share them. One object per test file (and wika), merged on each write.
 std::string sharedAt, sharedName, sharedHeader, projectRoot, sharedMain;  // (sharedMain: the test file, canonical)
 std::map<std::string, Entry> remote;  // its entries that may hold here, by local key
 std::string sharedPath(const std::string& p) {  // a local path -> its shared name, "" if it is in neither root
@@ -192,7 +192,7 @@ bool convert(std::string& key, Entry& e, std::string (*f)(const std::string&)) {
   return true;
 }
 #if !__wasm__
-std::string binaryHash() {  // the fut binary by its bytes: the same build anywhere
+std::string binaryHash() {  // the wika binary by its bytes: the same build anywhere
   std::string path = exePath();
   std::string bytes;
   if (path.empty() || !readFile(path, bytes)) return "";
@@ -207,7 +207,7 @@ std::string binaryHash() {  // the fut binary by its bytes: the same build anywh
   return hex(h) + "-" + hex(bytes.size());
 }
 std::vector<std::pair<std::string, std::string>> authHeaders() {
-  const char* t = getenv("FUT_TEST_CACHE_TOKEN");
+  const char* t = getenv("WIKA_TEST_CACHE_TOKEN");
   if (t && *t) return {{"Authorization", std::string("Bearer ") + t}};
   return {};
 }
@@ -219,7 +219,7 @@ bool sharedGet(std::string& text) {  // false: it couldn't be read (said once); 
   long status = 0;
   std::string err;
   if (!httpCall("GET", at, "", authHeaders(), status, text, err) || (status != 200 && status != 404)) {
-    fprintf(stderr, "fut test: the shared cache: GET %s: %s\n", at.c_str(), err.empty() ? ("status " + std::to_string(status)).c_str() : err.c_str());
+    fprintf(stderr, "wika test: the shared cache: GET %s: %s\n", at.c_str(), err.empty() ? ("status " + std::to_string(status)).c_str() : err.c_str());
     return text.clear(), false;
   }
   if (status == 404) text.clear();
@@ -241,7 +241,7 @@ void sharedPut(const std::string& text) {
   auto hs = authHeaders();
   hs.push_back({"Content-Type", "text/plain"});
   if (!httpCall("PUT", at, text, hs, status, out, err) || status < 200 || status > 299)
-    fprintf(stderr, "fut test: the shared cache: PUT %s: %s\n", at.c_str(), err.empty() ? ("status " + std::to_string(status)).c_str() : err.c_str());
+    fprintf(stderr, "wika test: the shared cache: PUT %s: %s\n", at.c_str(), err.empty() ? ("status " + std::to_string(status)).c_str() : err.c_str());
 }
 bool sharedReady() {  // where this file's object is (the binary's hash: read only when the cache is used)
   if (sharedAt.empty()) return false;
@@ -253,7 +253,7 @@ bool sharedReady() {  // where this file's object is (the binary's hash: read on
   if (projectRoot.empty()) projectRoot = sharedMain.substr(0, sharedMain.rfind('/'));
   std::string name = sharedPath(sharedMain), bin = name.empty() ? "" : binaryHash();
   if (bin.empty()) return sharedAt.clear(), false;
-  sharedName = bin + "/" + hex(fnvStr(name)) + ".tests", sharedHeader = "fut shared tests 1 " + bin + " " + name;
+  sharedName = bin + "/" + hex(fnvStr(name)) + ".tests", sharedHeader = "wika shared tests 1 " + bin + " " + name;
   return true;
 }
 void sharedLoad() {
@@ -269,7 +269,7 @@ void sharedLoad() {
 }
 void sharedSave(const std::map<std::string, Entry>& fresh) {
   // Written to by whoever may: a directory, or a URL with a token (CI's, say); without one a URL is only read.
-  if (sharedAt.empty() || (isUrl(sharedAt) && !getenv("FUT_TEST_CACHE_TOKEN")) || !sharedReady()) return;
+  if (sharedAt.empty() || (isUrl(sharedAt) && !getenv("WIKA_TEST_CACHE_TOKEN")) || !sharedReady()) return;
   std::map<std::string, Entry> mine;  // this run's results, by shared key: passes to add, the rest to drop
   for (auto& [key, entry] : fresh) {
     std::string k = key;
@@ -332,7 +332,7 @@ int testsToRun(const std::vector<TestCase>& tests) {
   std::string main = canonicalPath(mainFile);
   size_t slash = main.rfind('/');
   std::string dir = main.substr(0, slash + 1), stem = main.substr(slash + 1);
-  cachePath = dir + ".fut-cache/" + stem.substr(0, stem.rfind('.')) + ".tests", binId = binaryId();
+  cachePath = dir + ".wika-cache/" + stem.substr(0, stem.rfind('.')) + ".tests", binId = binaryId();
   if (binId.empty()) cachePath.clear();
   load(), sharedMain = main;
   std::unordered_map<std::string, int> seen;
@@ -442,7 +442,7 @@ void traceEnd() {
     if (it == fresh.end() && (it = old.find(k)) == old.end()) continue;  // (tests that are gone are dropped)
     now[k] = it->second;
   }
-  std::string o = cacheText("fut tests 1 " + binId, now, &keys);
+  std::string o = cacheText("wika tests 1 " + binId, now, &keys);
   std::string dir = cachePath.substr(0, cachePath.rfind('/')), tmp = cachePath + "." + std::to_string(getpid());
   mkdir(dir.c_str(), 0755);
   if (FILE* f = fopen(tmp.c_str(), "w")) {  // written whole, then renamed over: a concurrent run reads one or the other

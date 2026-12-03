@@ -117,7 +117,7 @@ std::unique_ptr<Node> build(NSDictionary* tree, NSDictionary* rules, Node* paren
     return n;
 }
 
-// AppKit delivers scroll events while Fut pumps its window. Keep the monitor
+// AppKit delivers scroll events while Wika pumps its window. Keep the monitor
 // scoped to the open surface and consume the accumulated delta in the game loop.
 struct Wheel {
     id monitor;

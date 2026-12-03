@@ -1,0 +1,1 @@
+print(env("WIKA_CLI_PROBE"))

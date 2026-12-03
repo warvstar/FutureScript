@@ -1,0 +1,3 @@
+// A private name used from another file (see codes.wika).
+import "../../lib/limits.wika"
+print(clamp(1, 0, 2))

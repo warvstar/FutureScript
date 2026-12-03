@@ -6,9 +6,9 @@
 //
 // A gpu fn's compiled body calls gpu@callN(its symbol, its arguments) (compile.cpp), which runs it here. Values are
 // 32-bit words: a number, a u32, an i32 or a bool one, a vector one per component, a matrix its columns, a struct its
-// fields, a list its elements. A group is one: which of the call's groups (fut maps of its resources) it is; a resource
-// is read from its fut value (a storage list an element at a time) and set in place, so the caller sees what the gpu fn
-// set, as it would read back a storage buffer. A resource's value is its fut value (a map, a list of them, ...) or the
+// fields, a list its elements. A group is one: which of the call's groups (wika maps of its resources) it is; a resource
+// is read from its wika value (a storage list an element at a time) and set in place, so the caller sees what the gpu fn
+// set, as it would read back a storage buffer. A resource's value is its wika value (a map, a list of them, ...) or the
 // bytes the GPU reads (an f32s, u32s, i32s or u8s), laid out as WGSL lays it out (gpuPack makes them).
 #pragma clang fp contract(off)
 #include "compile.h"
@@ -19,7 +19,7 @@
 #include <cstring>
 #include <optional>
 #include <span>
-#if !ONE_THREAD  // (natively, and fut-mt.wasm, whose threads are web workers over shared memory)
+#if !ONE_THREAD  // (natively, and wika-mt.wasm, whose threads are web workers over shared memory)
 #include <csetjmp>
 #include <pthread.h>
 #include <unistd.h>
@@ -61,7 +61,7 @@ double pow(double x, double y) { return x < 0 || (x == 0 && y <= 0) ? NAN : fmat
 W toI32(float f) { return (W)(int32_t)numeric::truncate32(f, true); }
 W toU32(float f) { return (W)numeric::truncate32(f, false); }
 
-// ---- 64-bit whole numbers: two words, low then high (WGSL's vec2u, as wgsl.cpp's fut_int64 does them) ----
+// ---- 64-bit whole numbers: two words, low then high (WGSL's vec2u, as wgsl.cpp's wika_int64 does them) ----
 uint64_t U64of(const W* w) { return w[0] | (uint64_t)w[1] << 32; }
 void put64(W* w, uint64_t v) { w[0] = (W)v, w[1] = (W)(v >> 32); }
 // a conversion where one side is 64-bit: between them the same bits; from a u32 widened, an i32 sign-extended; from an
@@ -157,7 +157,7 @@ struct Sampler {
 
 uint16_t halfOf(float f);
 W roundHalf(W w) { return B(half(halfOf(F(w)))); }  // an f32 word as the nearest f16's value
-Mutex atomicMu;  // (gpuDispatch's threads' atomics on fut values, one at a time)
+Mutex atomicMu;  // (gpuDispatch's threads' atomics on wika values, one at a time)
 // a callable's reference, not a copy of it (as std::function may malloc to hold)
 template <class S> struct FnRef;
 template <class R, class... A> struct FnRef<R(A...)> {
@@ -222,7 +222,7 @@ struct Tmp {  // n words of scratch, zeroed
   ~Tmp() { if (held) give(); }
   void give() {
     Scratch& s = scratch();
-    if (s.top() != p + n) fputs("fut: internal error: gpu scratch given back out of order\n", stderr), abort();
+    if (s.top() != p + n) fputs("wika: internal error: gpu scratch given back out of order\n", stderr), abort();
     s.b = b0, s.used = u0, held = false;
   }
   W* data() { return p; }
@@ -233,7 +233,7 @@ struct Tmp {  // n words of scratch, zeroed
 };
 
 // gpuDraw's and gpuDispatch's profile: true: what each node of a unit cost as it ran (the CPU's model of the GPU),
-// reported by fut source line. evals: the times it ran (a gang's lanes at once, or one); slots: the lanes those runs
+// reported by wika source line. evals: the times it ran (a gang's lanes at once, or one); slots: the lanes those runs
 // had; live: those whose result counted (divergence: the rest idle); trips: a loop's lanes' iterations, a log2 histogram
 struct GpuDetail {
   const Unit* u = nullptr;
@@ -491,7 +491,7 @@ struct Run : TypeLayout {
   int inv = 0;
   int storing = 0;  // in store(), whose reads (of what it sets) aren't the fn's
   // on one of gpuDispatch's threads: its atomics take a lock (atomicMu), and its resources are those found before it
-  // started (cache: each group's, by node), as a lookup in a map may make a value, which only the fut thread may
+  // started (cache: each group's, by node), as a lookup in a map may make a value, which only the wika thread may
   bool threaded = false;
   const std::vector<V>* cache = nullptr;
   bool replaying() const { return meet && meet->passed < (int)met->size(); }
@@ -717,7 +717,7 @@ struct Run : TypeLayout {
     p = b->p, bytes = b->n * bufElem(b->et);
     return true;
   }
-  // a storage list's element: its fut value (a list's element), or where its bytes are (p, null fut value)
+  // a storage list's element: its wika value (a list's element), or where its bytes are (p, null wika value)
   struct Elem { List* l = nullptr; W i = 0; uint8_t* p = nullptr; };
   W count(const Node& n, V v) {  // a storage list's length
     uint8_t* p;
@@ -799,7 +799,7 @@ struct Run : TypeLayout {
     memcpy(whole.data() + o, w, 4 * words(n.ty));
     store(kid(n, 0), whole.data());
   }
-  // where place x is, if a resource's bytes hold it (else null: a fut value, or a local)
+  // where place x is, if a resource's bytes hold it (else null: a wika value, or a local)
   uint8_t* addr(int x) {
     const Node& n = at(x);
     if ((n.op != FIELD && n.op != INDEX) || n.nk < 1) return nullptr;
@@ -833,7 +833,7 @@ struct Run : TypeLayout {
       return;
     }
     const Node& b = at(kid(n, 0));
-    if (groupList(b))  // a group's list's element, from its fut value or its bytes
+    if (groupList(b))  // a group's list's element, from its wika value or its bytes
       return readGroup(out, words(n.ty), [&] {
         Elem e = storageAt(n);
         if (e.p) return bytes(n.ty, e.p, out, true);
@@ -961,7 +961,7 @@ struct Run : TypeLayout {
         case T_SHR: *out = x >> (y & 31); return;
       }
     }
-    if (n.ty == I32) {  // two's complement, wrapping; % floored (fut's), and 0 by 0 (WGSL's)
+    if (n.ty == I32) {  // two's complement, wrapping; % floored (wika's), and 0 by 0 (WGSL's)
       W x = a[0], y = b[0];
       int32_t sx = (int32_t)x, sy = (int32_t)y;
       switch (op) {
@@ -1126,7 +1126,7 @@ struct Run : TypeLayout {
       return true;
     };
     W v;
-    if (threaded && !mute())  // on one of several threads: on its bytes, at once (or under the lock, a fut value's)
+    if (threaded && !mute())  // on one of several threads: on its bytes, at once (or under the lock, a wika value's)
       if (W* q = (W*)addr(place)) {
         old = __atomic_load_n(q, __ATOMIC_SEQ_CST);
         while (change(old, v) && !__atomic_compare_exchange_n(q, &old, v, true, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
@@ -1545,7 +1545,7 @@ struct Gang {
   Frame* fr = nullptr;
   M discarded = 0;
   int sub = 0;  // a workgroup's gang (its lanes all of one workgroup, by local index): its subgroups' size, else 0
-  GpuStats* st = nullptr;  // fut --profile's, and this gang's counts until it ends
+  GpuStats* st = nullptr;  // wika --profile's, and this gang's counts until it ends
   uint64_t nNodes = 0, nLive = 0, nByLane = 0, nGathers = 0;
   GpuDetail* dt;    // profiling it (gpuDraw's or gpuDispatch's profile: true): its nodes' counts, and each lane's
   GpuDetail* rDt;   // (r's, which counts nothing while it runs a lane's part of the gang's)
@@ -2136,7 +2136,7 @@ struct Gang {
   }
 };
 
-// ---- between fut's values and words ----
+// ---- between wika's values and words ----
 V opt(V m, const char* k);
 template <class Write>
 static bool readLeaves(const Unit& u, V v, int t, Why what, Write& write, bool strict = true) {
@@ -2358,7 +2358,7 @@ static V* cpuReadGroup(const Unit& u, V group, int type, V* out, bool effects = 
   if (!is(group, K::Map)) return nullptr;
   bool ok = cpuReadBindings(u, type, [&](int, const Binding& b, const CpuPackedLayout& layout) {
     V value = opt(group, b.name.c_str());
-    // A direct shader's writes can alias a uniform through bytes or a shared Fut map.
+    // A direct shader's writes can alias a uniform through bytes or a shared Wika map.
     if (b.space == UNIFORM && !effects) {
       out = cpuUniform(u, value, b.ty, out);
       return out != nullptr;
@@ -2450,7 +2450,7 @@ V gpuCall(V sym, V* args) {
   return fn.result == VOID || r.discarded ? NIL : valueOf(u, fn.result, out.data());  // (a discarded fragment: nil)
 }
 V n_gpuCall(V sym, V args) { return gpuCall(sym, as<List>(args)->v().data()); }
-// fut --evidence f (compile.cpp's evidenceCall): the outer call of f, not the one it makes of itself
+// wika --evidence f (compile.cpp's evidenceCall): the outer call of f, not the one it makes of itself
 thread_local bool evidenceInside;
 V n_evidenceIn() { return evidenceInside ? FALSE_ : (evidenceInside = true, TRUE_); }
 V n_evidence(V sym, V r64, V args) {  // f's result, and its f32 translation's on the same arguments
@@ -2949,7 +2949,7 @@ V n_gpuDraw(V o) {
     if (!p || p->fns.back().stage != stage) ERR("@argument gpuDraw(): %s is a gpu %s fn, got %s", k, what, is(f, K::Fn) ? symName(as<::Fn>(f)->name).c_str() : typeName(f));
     return p;
   };
-  bool profiling = flag("profile");  // what each fut line of the fns cost, and a cost per pixel (as result()'s profile)
+  bool profiling = flag("profile");  // what each wika line of the fns cost, and a cost per pixel (as result()'s profile)
   DetailScope noDetail(nullptr, nullptr);  // (none but this draw's, if profiled)
   if (opt(o, "vertex") == NIL && opt(o, "fragment") == NIL) return result();  // no draw: the picture, cleared
   CpuEntries vertexCpu, fragmentCpu;
@@ -3335,9 +3335,9 @@ V n_gpuDraw(V o) {
     }
   }
 
-  if (verbose && keep.vertexCpu.used) fprintf(stderr, "[fut] gpu CPU: drew with compiled %s\n", vf.name.c_str());
-  if (verbose && keep.fragmentCpu.used) fprintf(stderr, "[fut] gpu CPU: drew with compiled %s\n", ff.name.c_str());
-  if (verbose && keep.fragmentCpu.usedRaw) fprintf(stderr, "[fut] gpu CPU: drew with raw float entry for %s\n", ff.name.c_str());
+  if (verbose && keep.vertexCpu.used) fprintf(stderr, "[wika] gpu CPU: drew with compiled %s\n", vf.name.c_str());
+  if (verbose && keep.fragmentCpu.used) fprintf(stderr, "[wika] gpu CPU: drew with compiled %s\n", ff.name.c_str());
+  if (verbose && keep.fragmentCpu.usedRaw) fprintf(stderr, "[wika] gpu CPU: drew with raw float entry for %s\n", ff.name.c_str());
   V pic = result();
   if (!profiling) return pic;
   // {vertex, fragment: each fn's report (detailReport), cost: f32s (each pixel's fragments' nodes, rows top first),
@@ -3369,7 +3369,7 @@ V n_gpuDraw(V o) {
 // the same ones, in the same order.
 #if GPU_THREADS
 // gpuDispatch's crew: threads started as a dispatch first wants them and kept, each waiting for the next (in
-// fut-mt.wasm a thread is a web worker, which takes a while to start). One dispatch at a time has them.
+// wika-mt.wasm a thread is a web worker, which takes a while to start). One dispatch at a time has them.
 struct GpuFailed { std::string code, msg; };
 static TLS jmp_buf* crewBack;
 static TLS GpuFailed* crewFailed;
@@ -3778,12 +3778,12 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
       vmEnter(orderedCode, frame);
       if (fault.failure.node >= 0) {
         orderedFailure = fault.failure;
-        if (verbose) fprintf(stderr, "[fut] gpu CPU: ordered batch stopped at %s\n",
+        if (verbose) fprintf(stderr, "[wika] gpu CPU: ordered batch stopped at %s\n",
                              fault.failure.invalidElement == ABSENT ? "a bounds error" : "an invalid storage element");
         return true;
       }
     }
-    if (verbose) fprintf(stderr, "[fut] gpu CPU: %s ordered GPU batches\n", profile ? "profiled" : "ran");
+    if (verbose) fprintf(stderr, "[wika] gpu CPU: %s ordered GPU batches\n", profile ? "profiled" : "ran");
     return true;
   };
   if (ordered) return runOrdered();
@@ -3808,7 +3808,7 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
       frame[1] = end, frame[2] = first;
       vmEnter(code, frame);
     }
-    if (verbose) fprintf(stderr, "[fut] gpu CPU: ran compiled batches over overlapping storage\n");
+    if (verbose) fprintf(stderr, "[wika] gpu CPU: ran compiled batches over overlapping storage\n");
     return true;
   }
 #if GPU_THREADS
@@ -3834,7 +3834,7 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
       for (uint32_t t = 1; t < threads; ++t)
         if (deferred[t]) run(t), --workers;
       for (const auto& failure : failed) failure.raise(u);
-      if (verbose) fprintf(stderr, "[fut] gpu CPU: ran %u compiled dispatch ranges on %u workers\n", threads, workers);
+      if (verbose) fprintf(stderr, "[wika] gpu CPU: ran %u compiled dispatch ranges on %u workers\n", threads, workers);
       return true;
     }
   }
@@ -3843,7 +3843,7 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
 #endif
   if (coordinates) {
     compiledWorkgroups(u, code, resources, 0, count, size, subgroup).raise(u);
-    if (verbose) fprintf(stderr, "[fut] gpu CPU: ran compiled workgroups with meetings\n");
+    if (verbose) fprintf(stderr, "[wika] gpu CPU: ran compiled workgroups with meetings\n");
     return true;
   }
   frame[2] = 0;
@@ -3855,7 +3855,7 @@ static bool compiledDispatch(const Unit& u, void* code, void* orderedCode, bool 
   frame[4] = (V)(uintptr_t)&ctx;
   if (vmEnter(code, frame) == ABSENT) return false;
   ctx.failure.raise(u);
-  if (verbose) fprintf(stderr, "[fut] gpu CPU: ran compiled serial dispatch\n");
+  if (verbose) fprintf(stderr, "[wika] gpu CPU: ran compiled serial dispatch\n");
   return true;
 }
 V n_gpuDispatch(V f, V o) {
@@ -3952,7 +3952,7 @@ V n_gpuDispatch(V f, V o) {
   uint64_t workgroups = (uint64_t)count[0] * count[1] * count[2];
 
   // Who runs the workgroups: one thread, or (threads, the cores by default) several, each a range of them. Several only
-  // where their storage resources are bytes, set where they are (a fut value set would be a new one, which only this
+  // where their storage resources are bytes, set where they are (a wika value set would be a new one, which only this
   // thread may make), and where there's enough to do.
   V tv = opt(o, "threads");
   uint32_t threads = tv == NIL ? 0 : whole(tv, 1, 256, "threads");
@@ -4237,7 +4237,7 @@ V n_gpuMap(V f, V data, V args, V o) {
   float* x = (float*)b->p;
   uint64_t n = b->n / each, gangs = (n + 63) / 64;
   GpuStats* prof = profilePass >= 0 ? profileGpu(&u, fn.file, fn.name, fn.line) : nullptr;
-  // The crew cannot run a Fut safepoint. Loop kernels use their dedicated entry.
+  // The crew cannot run a Wika safepoint. Loop kernels use their dedicated entry.
   void* code = cpuHasLoops(u) ? cpu.map : cpu.call;
   bool useCode = (code || cpu.rawCall) && !cpu.effects && profilePass < 0 && (!WASM || !__atomic_load_n(&vm->poll, __ATOMIC_RELAXED));
 #if GPU_THREADS
@@ -4251,8 +4251,8 @@ V n_gpuMap(V f, V data, V args, V o) {
       if (vm) {
         bool usedBits = false;
         uint64_t next = compiledMap(u, code, cpu.rawCall, x, rest.data(), each, n, g0, g1, usedBits);
-        if (verbose && next != g0) fprintf(stderr, "[fut] gpu CPU: ran compiled map batches for %s\n", fn.name.c_str());
-        if (verbose && usedBits) fprintf(stderr, "[fut] gpu CPU: ran raw map batches for %s\n", fn.name.c_str());
+        if (verbose && next != g0) fprintf(stderr, "[wika] gpu CPU: ran compiled map batches for %s\n", fn.name.c_str());
+        if (verbose && usedBits) fprintf(stderr, "[wika] gpu CPU: ran raw map batches for %s\n", fn.name.c_str());
         g0 = next;
       }
 #if GPU_THREADS

@@ -350,10 +350,10 @@ std::string formatSource(std::string_view src, std::string* err) {
 #if !__wasm__
 namespace {
 namespace fs = std::filesystem;
-constexpr const char* Usage = "usage: fut fmt [--check] [--stdin] [file.fut | dir ...]\n";
+constexpr const char* Usage = "usage: wika fmt [--check] [--stdin] [file.wika | dir ...]\n";
 
 int report(const std::string& path, const std::string& err) {
-  fprintf(stderr, "fut fmt: %s: %s\n", path.c_str(), err.c_str());
+  fprintf(stderr, "wika fmt: %s: %s\n", path.c_str(), err.c_str());
   return 2;
 }
 
@@ -372,7 +372,7 @@ bool readSource(const fs::path& path, std::string& src) {
 std::string replaceSource(const fs::path& path, const std::string& src, const std::string& out) {
   struct stat st;
   if (stat(path.c_str(), &st) != 0) return strerror(errno);
-  auto temp = (path.parent_path() / ".fut-fmt-XXXXXX").string();
+  auto temp = (path.parent_path() / ".wika-fmt-XXXXXX").string();
   int fd = mkstemp(temp.data());
   if (fd < 0) return strerror(errno);
   std::string err;
@@ -435,13 +435,13 @@ int fmtCommand(int argc, char** argv) {
     std::error_code ec;
     auto info = fs::status(path, ec);
     if (ec) status = report(path.string(), ec.message());
-    else if (fs::is_regular_file(info) && path.extension() == ".fut") add(path);
+    else if (fs::is_regular_file(info) && path.extension() == ".wika") add(path);
     else if (fs::is_directory(info)) {
       for (fs::recursive_directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec)) {
-        if (it->path().extension() == ".fut" && fs::is_regular_file(it->symlink_status(ec))) add(it->path());
+        if (it->path().extension() == ".wika" && fs::is_regular_file(it->symlink_status(ec))) add(it->path());
       }
       if (ec) status = report(path.string(), ec.message());
-    } else status = report(path.string(), "expected a .fut file or directory");
+    } else status = report(path.string(), "expected a .wika file or directory");
   }
   for (const auto& [real, path] : files) {
     std::string src, err;

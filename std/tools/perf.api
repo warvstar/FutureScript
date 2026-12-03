@@ -1,12 +1,12 @@
-// The public interface of package tools 0.2.0 (perf.fut), written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of package tools 0.2.0 (perf.wika), written by `wika api`. `wika test` fails while it is out of date.
 
 // x to 4 significant digits (or digits), as text (whole numbers as they are)
 pub fn decimal(x: num, digits?: num): str
 
-// a share as fut perf says it: 61%, 8.3%, under 0.1%
+// a share as wika perf says it: 61%, 8.3%, under 0.1%
 pub fn pct(x: num): str
 
-// the report as fut perf prints it: lines of JSON (asJson), or file:line:col: warning: lines and a summary; here: the
+// the report as wika perf prints it: lines of JSON (asJson), or file:line:col: warning: lines and a summary; here: the
 // directory paths are shown relative to ("" none); source(file): a file's text (nil: none), for columns
 pub fn render(r: map, asJson: bool, here: str, source: fn): str
 

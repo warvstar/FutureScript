@@ -10,24 +10,24 @@ a { cursor: pointer; }
 </style></head>
 <body><div id="main"></div><div id="ui"></div>
 <script type="module">
-// ?app=react|solid|vanilla: dist/<app>.js; ?app=fut: apps/fut.fut, in fut.wasm on this thread (&threads=1: fut-mt.wasm,
+// ?app=react|solid|vanilla: dist/<app>.js; ?app=wika: apps/wika.wika, in wika.wasm on this thread (&threads=1: wika-mt.wasm,
 // its program on a worker and the DOM's calls sent to this thread)
 const params = new URLSearchParams(location.search), app = params.get("app");
-if (app != "fut") await import(`/bench/web/dist/${app}.js`);
+if (app != "wika") await import(`/bench/web/dist/${app}.js`);
 else {
   const decoder = new TextDecoder();
   const host = { std: "/std", serve: true, write: (fd, b) => console[fd == 2 ? "error" : "log"](decoder.decode(b)) };
-  let fut;
+  let wika;
   if (params.get("threads") == "1") {
-    const { startFut } = await import("/web/browser.js");
-    fut = await startFut({ ...host, wasm: new Uint8Array(await (await fetch("/build/fut-mt.wasm")).arrayBuffer()) });
+    const { startWika } = await import("/web/browser.js");
+    wika = await startWika({ ...host, wasm: new Uint8Array(await (await fetch("/build/wika-mt.wasm")).arrayBuffer()) });
   } else {
-    const { createFut } = await import("/web/fut.js");
-    fut = await createFut({ ...host, wasm: await (await fetch("/build/fut.wasm")).arrayBuffer(), read, importModule: (p) => import(p) });
+    const { createWika } = await import("/web/wika.js");
+    wika = await createWika({ ...host, wasm: await (await fetch("/build/wika.wasm")).arrayBuffer(), read, importModule: (p) => import(p) });
   }
-  fut.run("/bench/web/apps/fut.fut", true);
+  wika.run("/bench/web/apps/wika.wika", true);
 }
-function read(p) {  // fut reads files synchronously
+function read(p) {  // wika reads files synchronously
   const x = new XMLHttpRequest();
   x.open("GET", p.replace(/^\/+/, "/"), false), x.overrideMimeType("text/plain; charset=x-user-defined");
   try { x.send(); } catch { return null; }

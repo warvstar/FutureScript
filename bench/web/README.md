@@ -1,6 +1,6 @@
 # Web benchmarks
 
-Run the keyed table operations in headless Chrome against plain DOM, Solid, React, and both fut WebAssembly builds. Use the same macOS WASI toolchain as `build.py`, with Node, Chrome, and Python Playwright installed.
+Run the keyed table operations in headless Chrome against plain DOM, Solid, React, and both wika WebAssembly builds. Use the same macOS WASI toolchain as `build.py`, with Node, Chrome, and Python Playwright installed.
 
 ```sh
 python3 build.py wasm

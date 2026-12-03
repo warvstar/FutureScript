@@ -1,5 +1,5 @@
---- a/main.fut
-+++ b/main.fut
+--- a/main.wika
++++ b/main.wika
 @@ -82,3 +82,17 @@
    expect rows[rows.len() - 1] == "Total                       $29.23"
    expect prints { printInvoice(inv) } == text + "\n"

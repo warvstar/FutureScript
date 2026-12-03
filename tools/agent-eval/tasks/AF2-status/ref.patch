@@ -2,7 +2,7 @@ diff -ruN a/combat.api b/combat.api
 --- a/combat.api	2026-11-28 00:34:57
 +++ b/combat.api	2026-11-28 01:46:14
 @@ -1,5 +1,8 @@
- // The public interface of combat.fut, written by `fut api`. `fut test` fails while it is out of date.
+ // The public interface of combat.wika, written by `wika api`. `wika test` fails while it is out of date.
  
 +// Puts s on c, replacing one of the same kind in place, else at the end.
 +pub fn addStatus(c: any, s: Status) !
@@ -21,9 +21,9 @@ diff -ruN a/combat.api b/combat.api
  
  // Who acts this round, fastest first. The player wins speed ties; tied monsters keep list order.
  // Dead monsters don't act.
-diff -ruN a/combat.fut b/combat.fut
---- a/combat.fut	2026-11-28 00:35:18
-+++ b/combat.fut	2026-11-28 01:46:14
+diff -ruN a/combat.wika b/combat.wika
+--- a/combat.wika	2026-11-28 00:35:18
++++ b/combat.wika	2026-11-28 01:46:14
 @@ -64,6 +64,47 @@
    return applyDamage(p, rollDamage(m.atk, defensePower(p)))
  }
@@ -118,9 +118,9 @@ diff -ruN a/entities.api b/entities.api
  }
  
  // Total xp a player needs to reach a level: 0 for level 1, then 10, 40, 90, ...
-diff -ruN a/entities.fut b/entities.fut
---- a/entities.fut	2026-11-28 00:35:35
-+++ b/entities.fut	2026-11-28 01:46:14
+diff -ruN a/entities.wika b/entities.wika
+--- a/entities.wika	2026-11-28 00:35:35
++++ b/entities.wika	2026-11-28 01:46:14
 @@ -11,6 +11,12 @@
    }
  }
@@ -150,9 +150,9 @@ diff -ruN a/entities.fut b/entities.fut
    fn init(name: str, maxHp: num, atk: num, def: num) {
      self.name = name self.maxHp = maxHp self.hp = maxHp self.atk = atk self.def = def
    }
-diff -ruN a/main.fut b/main.fut
---- a/main.fut	2026-11-28 00:35:10
-+++ b/main.fut	2026-11-28 01:45:49
+diff -ruN a/main.wika b/main.wika
+--- a/main.wika	2026-11-28 00:35:10
++++ b/main.wika	2026-11-28 01:45:49
 @@ -23,7 +23,7 @@
  }
  

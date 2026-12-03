@@ -1,4 +1,4 @@
-// web/patch-serve.mjs end to end: a client with no sources (fut.js under Node, as the page runs it) connects, and the
+// web/patch-serve.mjs end to end: a client with no sources (wika.js under Node, as the page runs it) connects, and the
 // program's file is edited: a new function, a reload that fails after changing data (rolled back with the server's
 // revert patch), a compile error (reported from the server), and its fix; and a hot function, whose tier 2 the server
 // compiles when the page says (/hot), and sends as a patch.
@@ -7,9 +7,9 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createFut } from "../../web/fut.js";
+import { createWika } from "../../web/wika.js";
 
-const dir = mkdtempSync(join(tmpdir(), "fut-patch-serve-")), app = join(dir, "app.fut");
+const dir = mkdtempSync(join(tmpdir(), "wika-patch-serve-")), app = join(dir, "app.wika");
 const base = `class Box {
   var items = []
   fn add(x) { self.items.push(x) }
@@ -27,10 +27,10 @@ const at = (p) => `http://127.0.0.1:${port}${p}`;
 let out = "", err = "", failed = false;
 const done = (ok, why) => { if (!ok) console.log(`FAIL: ${why}\n  stdout: ${JSON.stringify(out)}\n  stderr: ${JSON.stringify(err)}`); failed ||= !ok; };
 try {
-  done((await fetch(at("/app/app.fut"))).status == 403, "the server gave out a source");
-  const wasm = await WebAssembly.compile(Buffer.from(await (await fetch(at("/fut.wasm"))).arrayBuffer()));
+  done((await fetch(at("/app/app.wika"))).status == 403, "the server gave out a source");
+  const wasm = await WebAssembly.compile(Buffer.from(await (await fetch(at("/wika.wasm"))).arrayBuffer()));
   let session = null, tiers = 0;
-  const fut = await createFut({
+  const wika = await createWika({
     wasm, std: "/std", serve: true, verbose: false,
     hot: (t, m) => fetch(at(`/hot?session=${session}&tier=${t}&args=${m}`), { method: "POST" }),
     read: () => null,
@@ -49,8 +49,8 @@ try {
         else if (data) {
           const m = JSON.parse(data);
           const b = Uint8Array.from(Buffer.from(m.bytes, "base64"));
-          m.tier ? (tiers++, fut.tierArrived(b)) : fut.patchArrived(b, m.error);
-          if (!running) (running = true), fut.run(null, true);
+          m.tier ? (tiers++, wika.tierArrived(b)) : wika.patchArrived(b, m.error);
+          if (!running) (running = true), wika.run(null, true);
         }
       }
     }
@@ -65,7 +65,7 @@ try {
   writeFileSync(app, base.replace("x * 2 }", "x * 20 }") + `fn bad() { box.add("doomed") throw "nope" }\nvar v3 = bad()\n`);
   await until("rollback", () => err.includes("reload rolled back"));
   writeFileSync(app, base + `fn broken( {\n`);
-  await until("the server's compile error", () => /app\.fut:\d+:\d+: error/.test(err));
+  await until("the server's compile error", () => /app\.wika:\d+:\d+: error/.test(err));
   writeFileSync(app, base + `var v4 = print("v4 {twice(2)} {box.items}")\n`);
   await until("reload after the rollback and the error", () => out.includes('v4 4 ["a"]'));  // the old twice, and no "doomed"
   const hot = base + `var v4 = print("v4 {twice(2)} {box.items}")\nfn sq(x: num, y: num) { return x * x + y }\nfn walk(n: num) { var s = 0  for i in 0..n { s = s + sq(i, 1) }  return s }\n`;

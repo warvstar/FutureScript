@@ -170,7 +170,7 @@ struct Gen : CState {
     for (int r : F->rets) patch(r);
     if (F->retTy) typeCheck(F->retTy, F->retSite, F->retTy == TY_NUM);  // the result, outside every try: see Fun::retTy
     if (F->exit) F->live = true, F->facts.reset(), F->exit();          // its spec's exit checks (they may use the frame)
-    if (F->profHome >= 0) helper(H_PROFOUT);                            // fut --profile: off the shadow stack (x0: the result)
+    if (F->profHome >= 0) helper(H_PROFOUT);                            // wika --profile: off the shadow stack (x0: the result)
     if (F->maxd > 4000) fail("@limit function too large");
     if (F->noRegs) F->maxreg = 7, F->maxfreg = 8;
     int pairs = (F->maxreg + 1) / 2, fpairs = (F->maxfreg + 1) / 2;  // x19.. then d8.. pairs, just below x29
@@ -359,7 +359,7 @@ struct Gen : CState {
   }
   void tryCatch(TryAt& t) { ld(9, t.r), E(str(9, 28, VM_HANDLER)), t.done = E(B), patch(t.pc); }  // unlink; the handler
   void tryEnd(TryAt& t) { patch(t.done); }
-  // fut --profile (profile.cpp): the entry counts the call and pushes the function on the isolate's shadow stack, its
+  // wika --profile (profile.cpp): the entry counts the call and pushes the function on the isolate's shadow stack, its
   // depth then kept for a catch here to cut the stack back to (x0: the value caught); finish() pops it.
   void profIn(u32 id) { F->profIters = profileIters(id), imm(0, (V)id), helper(H_PROFIN), st(0, F->profHome = slot()); }
   void profCatch() { if (F->profHome >= 0) E(mov(1, 0)), ld(0, F->profHome), helper(H_PROFTO); }
@@ -582,7 +582,7 @@ struct Gen : CState {
       imm(1, t), imm(2, (V)site), helper(H_TYPECHK);
       return patch(ok);
     }
-    if (ObjCheck c = objCheck(t); c.kind) {  // a buffer, a list or map that keeps its type: inline (fut.h)
+    if (ObjCheck c = objCheck(t); c.kind) {  // a buffer, a list or map that keeps its type: inline (wika.h)
       int notPtr, other, ok;
       E(mvn(9, 0)), E(tstptr(9)), notPtr = E(bcond(NE)), E(andaddr(9, 0));
       if (c.cls) E(ldrb(10, 9)), E(cmpwi(10, (u32)K::Inst)), other = E(bcond(NE)), E(ldr(10, 9, INST_CLS)), imm(11, (V)c.cls), E(cmp(10, 11));
@@ -684,7 +684,7 @@ struct Gen : CState {
     imm(0, box(fn)), imm(1, n), addsp(2, base), helper(H_CLOSURE), F->depth = base;
     if (done >= 0) patch(done);
   }
-  // fut test --changed: a body sets its owner's mark (any nonzero word: here, the mark's own address) on entry.
+  // wika test --changed: a body sets its owner's mark (any nonzero word: here, the mark's own address) on entry.
   void traceTouch(uint64_t* mark) { imm(16, (V)(uintptr_t)mark), E(str(16, 16, 0)); }
   // Each function counts its calls; at HOT, rt_hot sees which arguments are numbers and calls tierUp.
   void hotCounter(void* tier, int first, const std::vector<int>& homes) {

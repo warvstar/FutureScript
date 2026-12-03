@@ -1,6 +1,6 @@
 {
   "private": true,
-  "description": "fut's std/ui against React and Solid in Chrome (bench/web/run.mjs)",
+  "description": "wika's std/ui against React and Solid in Chrome (bench/web/run.mjs)",
   "devDependencies": {
     "react": "19.2.0",
     "react-dom": "19.2.0",

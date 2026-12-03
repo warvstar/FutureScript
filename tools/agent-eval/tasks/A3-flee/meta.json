@@ -2,7 +2,7 @@
  "project": "A",
  "bug": "effect",
  "path": "on",
- "file": "combat.fut",
+ "file": "combat.wika",
  "line": 54,
  "description": "Leftover debug print in fleeChance, which declares `!` (no effects)."
 }

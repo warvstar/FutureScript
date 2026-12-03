@@ -4,7 +4,7 @@ Status: 2D float textures and samplers are built: `texture2d`, `texture2d<unfilt
 `sampler<nonfiltering>`; `sample`, `sampleLevel`, `sampleBias`, `sampleGrad`, `load`, and `width(level)`,
 `height(level)` and `levels()` in place of `size` until gpu fns have `vec2u`. `load` takes `x, y` as u32s for the same
 reason. Render to texture is built as `g.pass({target | targets, depth, clear | keep})` rather than `g.frame(rgb, {...})`
-(fut has no optional parameters), and a `depth32float` texture is read as a `texture2d<unfilterable>`. Bindless is
+(wika has no optional parameters), and a `depth32float` texture is read as a `texture2d<unfilterable>`. Bindless is
 built as a group's `table<texture2d, n>`, indexed by a u32 (`t[i].sample(s, uv)`): the device's resource table where
 `gpu.open({bindless: true})` finds one (Dawn's, experimental, render pipelines), else a group of the n textures and a
 switch; past its textures a table reads an opaque black 1 x 1 texture, on the CPU (a list of images) as on the GPU. The rest of
@@ -47,7 +47,7 @@ type Material = {
 
 ## What a gpu fn does with them
 
-| fut | WGSL | stages | returns |
+| wika | WGSL | stages | returns |
 | --- | --- | --- | --- |
 | `t.sample(s, uv)` | `textureSample` | fragment | `vec4f` (`num` for a depth texture) |
 | `t.sampleLevel(s, uv, level)` | `textureSampleLevel` | all | the same |
@@ -67,8 +67,8 @@ type Material = {
   use sampleLevel(s, uv, 0)`. A gpu fn called from both a fragment and a vertex fn gets the stricter rule, as stage
   rules do now.
 - WGSL requires `sample`, `sampleBias`, `compare` and derivatives to run in uniform control flow. The translator
-  checks this with WGSL's own uniformity rules, so the error points at the fut call and the branch that makes it
-  non-uniform. Until that check exists, the WGSL compiler's error is mapped back to the fut line (as other WGSL
+  checks this with WGSL's own uniformity rules, so the error points at the wika call and the branch that makes it
+  non-uniform. Until that check exists, the WGSL compiler's error is mapped back to the wika line (as other WGSL
   compile errors are now).
 - `dpdx`, `dpdy` and `fwidth` (`math.dpdx(v)` and so on, and `gpuQuad` to run a fragment fn on a quad on the CPU)
   exist already. They are fragment-only and follow the same uniformity rule.

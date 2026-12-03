@@ -2,7 +2,7 @@
 // handles the window's events. Natively AppKit is reached through the Objective-C runtime and loaded on first use,
 // so programs that never open a window pay nothing for it; in wasm the host draws the buffer on a canvas. Linux has
 // no window yet.
-#include "fut.h"
+#include "wika.h"
 #include <algorithm>
 struct Pt { double x, y; };
 static std::vector<u32> px;  // 0x00RRGGBB, top row first
@@ -19,20 +19,20 @@ static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
 #if __wasm__
 extern "C" __attribute__((import_module("host"), import_name("window"))) int host_window(int w, int h);  // false: no display
 extern "C" __attribute__((import_module("host"), import_name("present"))) int host_present(const u32* px, int w, int h);  // suspends a frame
-extern "C" __attribute__((export_name("fut_key"))) void futKey(int c, int isDown) { down[lower(c) & 0xffff] = isDown; }
-extern "C" __attribute__((export_name("fut_mouse"))) void futMouse(double x, double y, int isDown) { mouse = {x, y}, mouseDown = isDown; }
-extern "C" __attribute__((export_name("fut_touch"))) void futTouch(double id, double x, double y, int isDown) {
+extern "C" __attribute__((export_name("wika_key"))) void wikaKey(int c, int isDown) { down[lower(c) & 0xffff] = isDown; }
+extern "C" __attribute__((export_name("wika_mouse"))) void wikaMouse(double x, double y, int isDown) { mouse = {x, y}, mouseDown = isDown; }
+extern "C" __attribute__((export_name("wika_touch"))) void wikaTouch(double id, double x, double y, int isDown) {
   auto f = std::find_if(fingers.begin(), fingers.end(), [&](const Touch& t) { return t.id == id; });
   if (!isDown) { if (f != fingers.end()) fingers.erase(f); }
   else if (f != fingers.end()) f->x = x, f->y = y;
   else fingers.push_back({id, x, y});
 }
 static Pt screen;  // screensize(): what a window could fill (the page's viewport, as the host last said)
-extern "C" __attribute__((export_name("fut_screen"))) void futScreen(double w, double h) { screen = {w, h}; }
+extern "C" __attribute__((export_name("wika_screen"))) void wikaScreen(double w, double h) { screen = {w, h}; }
 static Pt screenSize() { return screen.x > 0 ? screen : Pt{(double)W, (double)H}; }  // (a host that never said: the window)
 static V n_window(V w, V h) {
   W = clip(NUM(w, "window"), 4096), H = clip(NUM(h, "window"), 4096);
-  if (!host_window(W, H)) ERR("@host window() needs a display: run this in a browser (fut serve)");
+  if (!host_window(W, H)) ERR("@host window() needs a display: run this in a browser (wika serve)");
   return px.assign((size_t)W * H, 0), NIL;
 }
 static V n_present() {
@@ -43,7 +43,7 @@ static V n_present() {
 void gfxPump() {}
 #elif __APPLE__
 #include <dlfcn.h>
-// The Objective-C runtime, looked up when a window is first wanted (linking it costs every fut process ~3M
+// The Objective-C runtime, looked up when a window is first wanted (linking it costs every wika process ~3M
 // instructions at its start; AppKit, which gfx loads anyway, brings it in)
 static void* objcFn(const char* name) {
   static void* rt = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
@@ -65,7 +65,7 @@ static void* ctx;
 // frame, instead of showing the pixel buffer.
 static void (*presentHook)(void*);
 static void* presentArg;
-extern "C" __attribute__((visibility("default"), used)) void fut_on_present(void (*f)(void*), void* arg) { presentHook = f, presentArg = arg; }
+extern "C" __attribute__((visibility("default"), used)) void wika_on_present(void (*f)(void*), void* arg) { presentHook = f, presentArg = arg; }
 
 static V n_window(V w, V h) {
   W = clip(NUM(w, "window"), 4096), H = clip(NUM(h, "window"), 4096);
@@ -74,7 +74,7 @@ static V n_window(V w, V h) {
     app = msg(cls("NSApplication"), "sharedApplication");
     msg<void>(app, "setActivationPolicy:", 0l), msg<void>(app, "finishLaunching");
     win = msg(msg(cls("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:", Rect{{200, 200}, {(double)W, (double)H}}, 7ul, 2ul, false);
-    msg<void>(win, "setReleasedWhenClosed:", false), msg<void>(win, "setTitle:", nsstr("fut"));
+    msg<void>(win, "setReleasedWhenClosed:", false), msg<void>(win, "setTitle:", nsstr("wika"));
     id view = msg(win, "contentView");
     msg<void>(view, "setWantsLayer:", true);
     layer = msg(view, "layer");
@@ -123,10 +123,10 @@ static V n_present() {  // show the frame, handle events, wait for the next 1/60
   return boxb(msg<bool>(win, "isVisible"));
 }
 #else  // Linux: no window system yet (a server has no display); the pixel buffer and its drawing still work
-extern "C" __attribute__((visibility("default"), used)) void fut_on_present(void (*)(void*), void*) {}
+extern "C" __attribute__((visibility("default"), used)) void wika_on_present(void (*)(void*), void*) {}
 static V n_window(V w, V h) {
   W = clip(NUM(w, "window"), 4096), H = clip(NUM(h, "window"), 4096);
-  ERR("@host window() needs a display: none here (on Linux fut has no window system yet)");
+  ERR("@host window() needs a display: none here (on Linux wika has no window system yet)");
 }
 static V n_present() { ERR("@host present() before window()"); }
 void gfxPump() {}

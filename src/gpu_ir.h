@@ -15,7 +15,7 @@ namespace gpu {
 // (texture2d<u32>), read with load(). TEXTURES: a group's table of textures, indexed (t[i], a TEXTURE). ATOMIC_U32, ATOMIC_I32: a storage buffer's atomic<u32> and atomic<i32>, read and
 // set only by their methods (a B_ATOMIC). F16, V2H V3H V4H: a half (WGSL's f16, enable f16) and vectors of them (vec2h ...),
 // on the CPU an f32 word holding the half's value. U64, I64: 64-bit whole numbers, two words (low, high) on the CPU and a
-// vec2u in WGSL, which has none, their arithmetic fut_int64's fns; ATOMIC_U64, ATOMIC_I64 an array<atomic<u32>, 2>.
+// vec2u in WGSL, which has none, their arithmetic wika_int64's fns; ATOMIC_U64, ATOMIC_I64 an array<atomic<u32>, 2>.
 enum Ty : int { F32, U32, BOOL, V2, V3, V4, M2, M3, M4, WHOLE, TABLE, VOID, I32, TEXTURE, SAMPLER, TEXTURES, ATOMIC_U32, ATOMIC_I32,
                 F16, V2H, V3H, V4H, UTEXTURE, U64, I64, ATOMIC_U64, ATOMIC_I64, STRUCT = 32, GROUP = 1 << 14, ARRAY = 1 << 16 };
 inline bool isStruct(int t) { return t >= STRUCT && t < GROUP; }
@@ -139,7 +139,7 @@ struct Group {
 struct Table { std::string name, id; int elem = F32; std::vector<uint32_t> dims; std::vector<double> vals; };  // id: its WGSL name
 struct Slot { std::string name; int ty; bool uniform = false; };  // a parameter or local: name is its WGSL name (l_x); uniform: declared uniform<T>
 struct Fn {
-  std::string name, entry, file;  // name: as fut calls it; entry: its WGSL name; file: its source's path
+  std::string name, entry, file;  // name: as wika calls it; entry: its WGSL name; file: its source's path
   int stage = 0;                  // a GpuStage (compile.h): 0 a plain gpu fn, else an entry point's
   int line = 0;                   // where it is declared, in file
   int size[3] = {1, 1, 1};        // a compute entry's workgroup

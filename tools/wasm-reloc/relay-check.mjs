@@ -1,6 +1,6 @@
 // The live relay streaming patches (web/live-source-worker.mjs), in Node: its Durable Object over a stand-in for
 // workerd (SQLite storage, hibernatable WebSockets), a publisher that compiles each save into a patch
-// (publishLiveSources({patches: true})), and pages with no compiler (fut-run.wasm, followLivePatches): one that
+// (publishLiveSources({patches: true})), and pages with no compiler (wika-run.wasm, followLivePatches): one that
 // follows from the start and one that joins at the end, replaying the chain. Saves: a program, an edit, a compile
 // error, a reload whose top level fails (its data goes back, its code stays), and a fix; then the publisher's chain
 // starts again (chainLimit), as when it restarts. Both pages must print what a client compiling the sources prints,
@@ -17,7 +17,7 @@ registerHooks({
   resolve: (s, c, next) => (s == "cloudflare:workers" ? { url: "data:text/javascript,export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }", shortCircuit: true } : next(s, c)),
 });
 const repo = new URL("../../", import.meta.url).pathname;
-const { createFut } = await import(repo + "web/fut.js");
+const { createWika } = await import(repo + "web/wika.js");
 
 // workerd, as much as the relay uses
 globalThis.WebSocketRequestResponsePair = class {};
@@ -54,7 +54,7 @@ const ctx = {
   abort: (why) => { throw new Error(why); },
 };
 const { liveSourceService } = await import(repo + "web/live-source-worker.mjs");
-const service = liveSourceService({ namespace: "LIVE", name: "relay", secret: "SECRET", entry: "/app/main.fut" });
+const service = liveSourceService({ namespace: "LIVE", name: "relay", secret: "SECRET", entry: "/app/main.wika" });
 const env = { LIVE: { getByName: () => relay, idFromName: () => ({}) }, SECRET: "token" };
 relay = new service.Durable(ctx, env);
 await new Promise((r) => setImmediate(r));
@@ -83,15 +83,15 @@ const steps = [
   'var count = 1\nfn f(x) { return x * 3 }\nvar s0 = print("s0 {f(count)}")\nvar s1 = print("s1 {f(count) + 1}")\n' +
     'fn sq(x: num, y: num) { return x * x + y }\nfn walk(n: num) { var s = 0  for i in 0..n { s = s + sq(i, 1) }  return s }\nvar s4 = print("s4 {f(10)} {walk(2000)}")\n',
 ];
-const root = mkdtempSync(join(tmpdir(), "fut-relay-")), main = join(root, "main.fut");
-const runWasm = await WebAssembly.compile(readFileSync(repo + "build/fut-run.wasm"));
+const root = mkdtempSync(join(tmpdir(), "wika-relay-")), main = join(root, "main.wika");
+const runWasm = await WebAssembly.compile(readFileSync(repo + "build/wika-run.wasm"));
 const dec = new TextDecoder();
 const { followLivePatches } = await import(repo + "web/live-patch-client.mjs");
 function follow(name) {
   const p = { name, out: "", err: "", starts: 0, errors: [] };
   p.handle = followLivePatches({
     url: "ws://relay/live/patches",
-    start: async (_, { hot: h }) => (p.starts++, (p.out += "--start\n"), createFut({ wasm: runWasm, noTier: false, hot: (t, m) => (process.env.TRACE && console.log("HOT", p.name, t, m), h(t, m)), serve: true, heapMB: 32, std: "/std", verbose: false, read: () => null,
+    start: async (_, { hot: h }) => (p.starts++, (p.out += "--start\n"), createWika({ wasm: runWasm, noTier: false, hot: (t, m) => (process.env.TRACE && console.log("HOT", p.name, t, m), h(t, m)), serve: true, heapMB: 32, std: "/std", verbose: false, read: () => null,
       write: (fd, b) => (fd == 1 ? (p.out += dec.decode(b)) : (p.err += dec.decode(b))) })),
     onError: (e) => p.errors.push(e.message),
   });
@@ -106,8 +106,8 @@ const { publishLiveSources } = await import(repo + "web/publish-live.mjs");
 const a = follow("a");
 globalThis.location = { href: "http://relay/" };  // (and a page that follows the sources, as before: /live/stream)
 const sources = {}, { followLiveSources } = await import(repo + "web/live-source-client.mjs");
-void followLiveSources(sources, () => {}, "/app/main.fut");
-void publishLiveSources({ root, entry: "/app/main.fut", token: "token", url: "ws://relay/live/publish", patches: true, tier: true });
+void followLiveSources(sources, () => {}, "/app/main.wika");
+void publishLiveSources({ root, entry: "/app/main.wika", token: "token", url: "ws://relay/live/publish", patches: true, tier: true });
 const marks = ["s0 2", "s1 4", null, "s3", "s4 30 2664669000"];
 for (let i = 0; i < steps.length; i++) {
   if (i) writeFileSync(main, steps[i]);
@@ -121,25 +121,25 @@ await new Promise((r) => setTimeout(r, 200));
 await b.handle.ready, await until("page b to catch up", () => b.out.includes("s4 30"));
 await new Promise((r) => setTimeout(r, 200));
 
-// What a client compiling the sources prints: the same steps, run as fut.wasm runs a file it reloads
-const wasm = await WebAssembly.compile(readFileSync(repo + "build/fut.wasm"));
+// What a client compiling the sources prints: the same steps, run as wika.wasm runs a file it reloads
+const wasm = await WebAssembly.compile(readFileSync(repo + "build/wika.wasm"));
 let refOut = "";
 const files = new Map();
-const ref = await createFut({ wasm, noTier: true, heapMB: 32, std: "/std", verbose: false, read: (p) => (files.has(p) ? new TextEncoder().encode(files.get(p)) : null), write: (fd, b) => fd == 1 && (refOut += dec.decode(b)) });
-for (let i = 0; i < steps.length; i++) files.set("/app/main.fut", steps[i]), await ref.step(i ? null : "/app/main.fut", true);
+const ref = await createWika({ wasm, noTier: true, heapMB: 32, std: "/std", verbose: false, read: (p) => (files.has(p) ? new TextEncoder().encode(files.get(p)) : null), write: (fd, b) => fd == 1 && (refOut += dec.decode(b)) });
+for (let i = 0; i < steps.length; i++) files.set("/app/main.wika", steps[i]), await ref.step(i ? null : "/app/main.wika", true);
 
-const state = (fut) => { const ex = fut.exports, lp = ex.fut_alloc(4), p = ex.fut_state(lp), n = new Uint32Array(fut.memory.buffer, lp, 1)[0]; return new Uint8Array(fut.memory.buffer, p, n).slice(); };
+const state = (wika) => { const ex = wika.exports, lp = ex.wika_alloc(4), p = ex.wika_state(lp), n = new Uint32Array(wika.memory.buffer, lp, 1)[0]; return new Uint8Array(wika.memory.buffer, p, n).slice(); };
 const same = (x, y) => x.length == y.length && x.every((v, i) => v == y[i]);
 const printed = (o) => o.replace(/^--start\n/gm, "");
 if (printed(a.out) != refOut) problems.push(`page a printed ${JSON.stringify(a.out)}, a client compiling the sources ${JSON.stringify(refOut)}`);
 if (b.out != a.out) problems.push(`page b (joined late) printed ${JSON.stringify(b.out)}, page a ${JSON.stringify(a.out)}`);
-if (!same(state(a.handle.fut), state(b.handle.fut))) problems.push("pages a and b end with different states");
+if (!same(state(a.handle.wika), state(b.handle.wika))) problems.push("pages a and b end with different states");
 if (!/reload failed: its data is as it was/.test(a.err)) problems.push(`page a's failed reload: ${JSON.stringify(a.err)}`);
 for (const p of [a, b]) if (p.errors.length || p.starts != 1) problems.push(`page ${p.name}: ${p.starts} starts, errors ${JSON.stringify(p.errors)}`);
 if (sql.exec("SELECT count(*) FROM patch WHERE tier = 1").raw()[0][0] != tiers) problems.push("page b's hot functions made tier 2 patches again");
 console.log(`chain of ${relay.seq + 1} patches, ${tiers} of them tier 2 (${sql.exec("SELECT sum(length(bytes)) FROM patch").raw()[0][0]} bytes in base64); pages a and b printed ${JSON.stringify(printed(a.out))}`);
 
-if (sources["/app/main.fut"] != steps[4]) problems.push(`the page following sources has ${JSON.stringify(sources)}`);
+if (sources["/app/main.wika"] != steps[4]) problems.push(`the page following sources has ${JSON.stringify(sources)}`);
 
 // A new chain: the relay lost this one (as a new one when the publisher restarts, or its chain grows past
 // chainLimit): the publisher starts another as it reconnects, and each page starts again, from its first patch

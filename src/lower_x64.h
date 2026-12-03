@@ -28,17 +28,17 @@ struct Lower : Alloc, Asm<Lower> {
   }
   explicit Lower(ir::Func& fn) : Alloc(fn, machine()) {
     vectorLanes = simdLanes();
-    const char* simd = getenv("FUT_SIMD");
+    const char* simd = getenv("WIKA_SIMD");
     vectorSums = !simd || *simd != '0';
   }
   // How many doubles a VLOOP does at once: 8 with AVX-512 (F, DQ and VL: vpmovm2q, EVEX's 256-bit forms), 4 with
-  // AVX2, else none (FUT_SIMD=0, 4 or 8: at most that many; never more than the CPU has)
+  // AVX2, else none (WIKA_SIMD=0, 4 or 8: at most that many; never more than the CPU has)
   static int simdLanes() {
     static int n = [] {
       __builtin_cpu_init();
       int most = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl") ? 8
                  : __builtin_cpu_supports("avx2") ? 4 : 0;
-      if (const char* e = getenv("FUT_SIMD"); e && *e) return std::min(most, atoi(e) >= 8 ? 8 : atoi(e) >= 4 ? 4 : 0);
+      if (const char* e = getenv("WIKA_SIMD"); e && *e) return std::min(most, atoi(e) >= 8 ? 8 : atoi(e) >= 4 ? 4 : 0);
       return most;
     }();
     return n;
@@ -731,7 +731,7 @@ struct Lower : Alloc, Asm<Lower> {
       case ir::JMP: {
         int s = i.block == -1 ? -1 : f.blocks[i.block].succ[0];
         phiMoves(i.block, s);
-        if (int tb = s != next && s >= 0 && s != i.block && at[s] < at[i.block] && !::optSwitch("FUT_OPT_NOCHAIN") ? testOnly(s) : -1;
+        if (int tb = s != next && s >= 0 && s != i.block && at[s] < at[i.block] && !::optSwitch("WIKA_OPT_NOCHAIN") ? testOnly(s) : -1;
             tb >= 0 && tb != i.block)
           return branch(f.ins[f.blocks[tb].code.back()], next);  // (the head's test, here: `here` stays this jump's)
         if (s != next) branchTo(jmp(), s);
@@ -1417,10 +1417,10 @@ struct Lower : Alloc, Asm<Lower> {
   }
   Code run() {
     prepare();
-    if (!::optSwitch("FUT_OPT_NOCHAIN")) chain();
+    if (!::optSwitch("WIKA_OPT_NOCHAIN")) chain();
     hoistConsts(), windows(), intervals(), allocate();
     if (spillBase() + spills > 0x0fffffff / 8) no("a frame that large");
-    if (getenv("FUT_OPT_IR")) dump();
+    if (getenv("WIKA_OPT_IR")) dump();
     line = f.ins.size() > 1 ? f.ins[1].line : 0;
     if (f.osrBlock >= 0) osrStub();
     prologue();

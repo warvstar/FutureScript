@@ -21,7 +21,7 @@ export async function publishLiveSources({ root, entry, token, url, patches = fa
   const live = server && liveServerPublisher({ root, token, url, server });
   if (live) {
     watch(root, { recursive: true }, (_event, path) => {
-      if (!path || path.endsWith(".fut") && !path.split("/").some(p => p.startsWith(".") || p === "dist" || p === "node_modules")) live.changed();
+      if (!path || path.endsWith(".wika") && !path.split("/").some(p => p.startsWith(".") || p === "dist" || p === "node_modules")) live.changed();
     });
     live.changed();
   }
@@ -95,7 +95,7 @@ export async function publishLiveSources({ root, entry, token, url, patches = fa
   }
   let scheduled = false;
   watch(root, { recursive: true }, (_event, path) => {
-    if (path && (!path.endsWith(".fut") || path.split("/").some(p => p.startsWith(".") || p === "dist" || p === "node_modules"))) return;
+    if (path && (!path.endsWith(".wika") || path.split("/").some(p => p.startsWith(".") || p === "dist" || p === "node_modules"))) return;
     if (scheduled) return;
     scheduled = true;
     setImmediate(() => { scheduled = false; void refresh(); });
@@ -121,7 +121,7 @@ async function publishLivePatches({ root, entry, token, url, heapMB, tier, chain
     while (revision && socket?.readyState === WebSocket.OPEN && inFlight.length < 4 && inFlight.length < queue.length) {
       const e = queue[inFlight.length], base = revision, patch = e.files ? changes(sent, e.files) : {};
       revision = crypto.randomUUID(), inFlight.push(revision), e.files && (sent = e.files);
-      socket.send(JSON.stringify({ base, patch, revision, fut: { chain, seq: e.seq, bytes: base64(e.bytes), ...(e.tier ? { tier: true } : {}), ...(e.error ? { error: e.error } : {}) } }));
+      socket.send(JSON.stringify({ base, patch, revision, wika: { chain, seq: e.seq, bytes: base64(e.bytes), ...(e.tier ? { tier: true } : {}), ...(e.error ? { error: e.error } : {}) } }));
     }
   }
   async function connect() {
@@ -142,7 +142,7 @@ async function publishLivePatches({ root, entry, token, url, heapMB, tier, chain
       }
       if (msg.files) {  // (on connect) where the relay is: send what it doesn't have
         sent = msg.files, (revision = msg.revision), (inFlight = []);
-        if (msg.fut?.chain === chain) while (queue.length && queue[0].seq <= msg.fut.seq) queue.shift();
+        if (msg.wika?.chain === chain) while (queue.length && queue[0].seq <= msg.wika.seq) queue.shift();
         else if (queue.length ? queue[0].seq != 0 : made >= 0) revision = null, await newChain(), (revision = msg.revision), void refresh();  // (it lost the chain)
       } else if (inFlight.shift() !== msg.revision) return socket.close();
       else queue.shift();
@@ -186,7 +186,7 @@ async function publishLivePatches({ root, entry, token, url, heapMB, tier, chain
   await newChain();
   let scheduled = false;
   watch(root, { recursive: true }, (_event, path) => {
-    if (path && (!path.endsWith(".fut") || path.split("/").some(p => p.startsWith(".") || p === "dist" || p === "node_modules"))) return;
+    if (path && (!path.endsWith(".wika") || path.split("/").some(p => p.startsWith(".") || p === "dist" || p === "node_modules"))) return;
     if (scheduled) return;
     scheduled = true;
     setImmediate(() => { scheduled = false; void refresh(); });
@@ -195,7 +195,7 @@ async function publishLivePatches({ root, entry, token, url, heapMB, tier, chain
   await refresh();
 }
 
-// A live server's publisher. server: {main (the program's fut file, under root), args (web/worker.mjs build's, as
+// A live server's publisher. server: {main (the program's wika file, under root), args (web/worker.mjs build's, as
 // for the deployed Worker: --library dispatch ...), program (the Worker's descriptor: objects, handler,
 // requestActions), compatibilityDate}. Each build is a library bundle with the live server's entry (program.js); the
 // files the relay lacks go up by content, then the manifest, which makes it the current version. A build that
@@ -207,7 +207,7 @@ export function liveServerPublisher({ root, token, url, server, log = console.er
   const uploaded = new Set();
   let last = null, running = null, again = false;
   async function build() {
-    const out = await mkdtemp(join(tmpdir(), "fut-live-server-"));
+    const out = await mkdtemp(join(tmpdir(), "wika-live-server-"));
     try {
       await promisify(execFile)(process.execPath, [worker, "build", ...(server.args ?? []), "--root", root, join(root, server.main), out]);
       writeServerProgram(out, server.program);

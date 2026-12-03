@@ -1,6 +1,6 @@
 // Runtime: symbols, values, errors, helpers called from compiled code, natives. Portable: the arm64 half
 // (executable memory, stack traces, fibers, C calls) is in jit.cpp, the WebAssembly half in wasm.cpp.
-#include "fut.h"
+#include "wika.h"
 #include "numeric.h"
 #include <algorithm>
 #include <charconv>
@@ -28,10 +28,10 @@ u32 pollEpoch;
 std::string* asmListing;
 bool inferEffectsWanted;
 bool gpuFitWanted;
-std::string evidenceName;  // fut --evidence f
+std::string evidenceName;  // wika --evidence f
 int evidenceAs;            // 0: f's own result (and the f32 one beside it); 1: the f32 one in its place
-std::string ablateName;    // fut --ablate f
-std::string causalName;    // fut --causal f
+std::string ablateName;    // wika --ablate f
+std::string causalName;    // wika --causal f
 double causalSpeedup = -1; // its run's virtual speedup of f (0..1), or -1
 int ablateAs = -1;         // 0: f runs, its results kept; 1: f doesn't run, the kept results returned in order
 bool verbose, noTier, optWasm, osrWasm = true;
@@ -59,7 +59,7 @@ int intern(std::string_view s) {
   SymSlot& e = symSlot(s, h);
   if (e.id >= 0) return e.id;
   int id = nnames.load(std::memory_order_relaxed);
-  if (id >= NB * (1 << 12)) fputs("fut: too many names\n", stderr), exit(1);
+  if (id >= NB * (1 << 12)) fputs("wika: too many names\n", stderr), exit(1);
   std::string* b = nameBlocks[id / NB].load(std::memory_order_relaxed);
   if (!b) nameBlocks[id / NB].store(b = new std::string[NB], std::memory_order_release);
   b[id % NB] = s;
@@ -247,9 +247,9 @@ void StateIO::section(const char* name) {
   if (!loading) return sections.push_back({n, b.size()}), str(n);
   std::string got;
   str(got);
-  if (got != n) fprintf(stderr, "fut: state: expected section %s, got %s\n", name, got.c_str()), exit(1);
+  if (got != n) fprintf(stderr, "wika: state: expected section %s, got %s\n", name, got.c_str()), exit(1);
 }
-void stateFail(const std::string& what) { fprintf(stderr, "fut: patch: %s\n", what.c_str()), abort(); }
+void stateFail(const std::string& what) { fprintf(stderr, "wika: patch: %s\n", what.c_str()), abort(); }
 void symbolsState(StateIO& io) {  // names in id order (a client interns the new ones, which get the same ids)
   io.section("symbols");
   u32 n = (u32)nnames.load();
@@ -477,7 +477,7 @@ static void render(std::string& out, V v, bool quote, std::unordered_set<Obj*>& 
     case K::List: case K::Map: case K::Inst: break;
     default: out += '?'; return;
   }
-  char here;  // nested too deep for the C stack (a fiber's is small): cut off; natively, where fut code would stop
+  char here;  // nested too deep for the C stack (a fiber's is small): cut off; natively, where wika code would stop
   if (active.size() >= 1000 || (!WASM && &here < (char*)vm->limit)) { out += o->kind == K::List ? "[...]" : o->kind == K::Map ? "{...}" : "<...>"; return; }
   if (!active.insert(o).second) { out += "<cycle>"; return; }
   bool first = true;
@@ -1276,7 +1276,7 @@ static V rt_fill(V l, V v, int64_t i, int64_t n) {
   return l;
 }
 // The optimizer has checked the input range. Summing unsigned words makes each
-// chunk associative, including sums that wrap in signed Fut code.
+// chunk associative, including sums that wrap in signed Wika code.
 #if __wasm__
 __attribute__((target("simd128")))
 #endif
@@ -1437,7 +1437,7 @@ static V rt_bufferLoop(V address, int64_t start, int64_t limit) {
 }
 #endif
 
-// FUT_DEOPT_STRESS=N[,seed]: 0 one time in N, at random, which fails the guard it precedes (Passes::stressGuards)
+// WIKA_DEOPT_STRESS=N[,seed]: 0 one time in N, at random, which fails the guard it precedes (Passes::stressGuards)
 static V rt_wide(int64_t v, int64_t sign) { return newWide((uint64_t)v, sign); }
 // H_WDIV: a u64's or i64's / or % on raw integers (how: 1 an i64's, 2 %), as bin64: x / 0 is x, x % 0 is 0, an i64's
 // / toward zero (its least / -1 is itself), its % floored
@@ -1454,7 +1454,7 @@ static V rt_stress() {
 #else
   static thread_local uint64_t n, s;
   if (!n) {
-    const char* e = getenv("FUT_DEOPT_STRESS");
+    const char* e = getenv("WIKA_DEOPT_STRESS");
     const char* c = e ? strchr(e, ',') : nullptr;
     n = e ? std::max(1L, atol(e)) : 1, s = (c ? (uint64_t)atoll(c + 1) : 0) * 2654435761u + 0x9e3779b97f4a7c15u;
   }
@@ -1574,7 +1574,7 @@ static void externsState(StateIO& io) {  // each extern fn's record, which its t
   }
   extUsed = n;
 }
-std::vector<std::pair<void*, int>> externFns() {  // each extern fn's C function and name (fut bundle: the libraries an app needs)
+std::vector<std::pair<void*, int>> externFns() {  // each extern fn's C function and name (wika bundle: the libraries an app needs)
   std::vector<std::pair<void*, int>> r;
   for (size_t i = 0; i < extUsed; i++) r.push_back({extArena[i].fn, extArena[i].sym});
   return r;
@@ -1594,8 +1594,8 @@ static void rt_poll() {
   if (isolateCancelled()) __atomic_store_n(&vm->poll, 0, __ATOMIC_RELAXED), ERR("@cancelled cancelled: this isolate's task was cancelled (t.cancel())");
   if (isolateStopped()) __atomic_store_n(&vm->poll, 0, __ATOMIC_RELAXED), ERR("@isolate stopped: the isolate that started this one ended with an error");
   u32 bits = __atomic_load_n(&vm->poll, __ATOMIC_RELAXED);
-  if (bits & 256) __atomic_fetch_and(&vm->poll, ~256u, __ATOMIC_RELAXED), causalPay();  // (fut --causal: see profile.cpp)
-  if (bits & ~(8u | 128u | 256u)) __atomic_fetch_add(&pollEpoch, 1u, __ATOMIC_RELAXED);  // code may run here (see fut.h)
+  if (bits & 256) __atomic_fetch_and(&vm->poll, ~256u, __ATOMIC_RELAXED), causalPay();  // (wika --causal: see profile.cpp)
+  if (bits & ~(8u | 128u | 256u)) __atomic_fetch_add(&pollEpoch, 1u, __ATOMIC_RELAXED);  // code may run here (see wika.h)
   if (bits & 16) isolateReloadPoint();  // a reload stops this isolate
   if (bits & 8) isolateYield();         // a pool isolate's turn is up
   if (bits & 64) isolateExitPoint();     // (wasm threads) a worker thread asked the main one to end the process
@@ -1725,7 +1725,7 @@ static V l_slice(V l, V a, V b) {
   if (i < j) r->v().assign(as<List>(l)->v().begin() + i, as<List>(l)->v().begin() + j);
   return box(r);
 }
-// Vectors, as gpu fns use them: vec2f(x, y), vec3f, vec4f are values (fut.h's Vec: immutable, == by value). v.x
+// Vectors, as gpu fns use them: vec2f(x, y), vec3f, vec4f are values (wika.h's Vec: immutable, == by value). v.x
 // (also y z w, or r g b a) reads one; v.xy, v.zyx, ... make a vector of those. Arithmetic on vectors is elementwise,
 // with a vector of the same size or a number; on f32s too (any length), which stay buffers.
 static bool isF32s(V v) { return is(v, K::Buf) && bufLive(v)->et == 'f'; }  // (a dead handle raises)
@@ -2358,7 +2358,7 @@ static V n_parseJson(V s) {
   if (!is(s, K::Str)) ERR("@argument parseJson() expects a string, got %s", typeName(s));
   return fromJs(std::string(as<Str>(s)->sv()), false);
 }
-// explainCode(code) -> {code, rule, fix} | nil: an error or warning code's (fut explain's), for tools written in fut
+// explainCode(code) -> {code, rule, fix} | nil: an error or warning code's (wika explain's), for tools written in wika
 static V n_explainCode(V c) {
   if (!is(c, K::Str)) ERR("@argument explainCode() expects a string, got %s", typeName(c));
   std::string code(as<Str>(c)->sv());

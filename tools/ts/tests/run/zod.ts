@@ -1,4 +1,4 @@
-// zod (tools/ts/shims/zod.fut) against zod 4.6.7 itself: zod.out is what that printed (Node can't load zod from here).
+// zod (tools/ts/shims/zod.wika) against zod 4.6.7 itself: zod.out is what that printed (Node can't load zod from here).
 import { z } from "zod";
 const show2 = (l: string, s: any, v: any) => { const r = s.safeParse(v); console.log(l, JSON.stringify(r.success ? r.data : r.error.issues.map((i: any) => i.message + " @" + JSON.stringify(i.path)))); };
 const show = (l: string, s: any, v: any) => { const r = s.safeParse(v); console.log(l, JSON.stringify(r.success ? r.data : r.error.issues)); if (!r.success) console.log("  pretty:", JSON.stringify(z.prettifyError(r.error))); };

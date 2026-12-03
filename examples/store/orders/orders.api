@@ -1,4 +1,4 @@
-// The public interface of package orders 0.2.0 (orders.fut), written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of package orders 0.2.0 (orders.wika), written by `wika api`. `wika test` fails while it is out of date.
 
 // What checkout reports. Callers decide where it goes: a log, the console, a list in a test.
 pub effect Audit {
@@ -9,7 +9,7 @@ pub class Cart {
   var code: str? = nil
   var lines = nil
   // A clause costs what it computes, on every call: `ensures self.subtotal() == old(self.subtotal()) + qty * price`
-  // would make add() O(lines), and building a cart O(lines^2), which store_test.fut's `expect grows` catches. So
+  // would make add() O(lines), and building a cart O(lines^2), which store_test.wika's `expect grows` catches. So
   // these clauses look only at the line added.
   fn add(sku: str, qty: num, price: num)
     requires qty >= 1

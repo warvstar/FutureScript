@@ -1,5 +1,5 @@
-// Tests: the expect@ native behind `expect`, and the runner behind `fut test` (shared by the native and wasm drivers).
-#include "fut.h"
+// Tests: the expect@ native behind `expect`, and the runner behind `wika test` (shared by the native and wasm drivers).
+#include "wika.h"
 #include <cmath>
 #include <map>
 #include <algorithm>
@@ -217,10 +217,10 @@ static V allocsEnd(V start) {
 // and the check fits how its cost grows on a log-log scale: it fails if, divided by the growth, the cost still grows
 // (slope over tolerance). Time (the thread's CPU time) is the best of 3 runs of a batch lasting 2 ms or more, from the n at which one call
 // takes 50 us, measured afresh up to twice before it fails; allocations are counted for n = 64..2048 (exact, so their tolerance is tight).
-// With FUT_UNTIMED set (build.py tsan, where the sanitizer and N isolates per core bend every timing), time isn't
+// With WIKA_UNTIMED set (build.py tsan, where the sanitizer and N isolates per core bend every timing), time isn't
 // measured: those checks pass, and the summary says they weren't measured. Allocation checks still run. The same
 // goes where the clock stands still while code runs (a Cloudflare Worker's moves only across I/O): the host says so
-// (fut_untimed: web/worker-runtime.js), and a clock that doesn't move across 65536 calls is taken to have stopped.
+// (wika_untimed: web/worker-runtime.js), and a clock that doesn't move across 65536 calls is taken to have stopped.
 namespace {
 struct Growth { double k = 0; bool lg = false; };
 bool parseGrowth(std::string_view m, Growth& g) {
@@ -258,12 +258,12 @@ void setUntimed(bool on) { clockStopped = on; }
 #if __wasm__
 static bool untimed() { return clockStopped; }  // no environment there (the host gives the module none)
 #else
-static bool untimed() { static bool u = getenv("FUT_UNTIMED"); return u || clockStopped; }
+static bool untimed() { static bool u = getenv("WIKA_UNTIMED"); return u || clockStopped; }
 #endif
 // The time a check measures is the thread's CPU time, not the wall clock's: on a busy machine (a test suite running
 // beside it, a build), a thread waiting for a core would add time at random to some sizes and bend the fit either
 // way, so n^2 could pass as n. In wasm it's WASI's thread CPU clock: Node's (process.threadCpuUsage), and a host
-// without one (a browser) gives its wall clock for it (web/fut.js).
+// without one (a browser) gives its wall clock for it (web/wika.js).
 #if __wasm__
 extern "C" __attribute__((import_module("wasi_snapshot_preview1"), import_name("clock_time_get"))) uint16_t wasiClockTimeGet(uint32_t id, uint64_t precision, uint64_t* ns);
 static double cpuNow() { uint64_t ns = 0; return wasiClockTimeGet(3, 1, &ns) ? now() : ns * 1e-9; }
@@ -290,7 +290,7 @@ static V growsAt(V site, V clo, V growth, V byAllocs) {
       pts.push_back({n, (double)(gcAllocations() - a0)});
     }
   else {
-    traceImpure();  // timed: not a result fut test --changed can reuse
+    traceImpure();  // timed: not a result wika test --changed can reuse
     auto measure = [&](double n) {
       double best = 1e30;
       for (int k = 0; k < 3; k++)
@@ -610,11 +610,11 @@ static V captureBegin() { captures.push_back(new Capture{outSink, {}}), outSink 
 static V captureEnd() { return box(newStr(popCapture())); }
 static V captureAbort(V e) { popCapture(), throwValue(e, RA()); }  // the block threw: stop capturing, rethrow
 
-// run(file) or run({file, source, args, programArgs, env, cwd, input, timeout}): run fut as a child process; {code,
-// out, err, timedOut}. args are fut's (before the file: "test", "--json", ...), programArgs the program's (args());
+// run(file) or run({file, source, args, programArgs, env, cwd, input, timeout}): run wika as a child process; {code,
+// out, err, timedOut}. args are wika's (before the file: "test", "--json", ...), programArgs the program's (args());
 // env's names are set in this program's environment; input is its stdin. A relative file is found next to the
 // program being run; source is written to a temporary file. The timeout is
-// there to catch a hang, so under FUT_UNTIMED (build.py tsan: the sanitizer and N isolates per core, each child too)
+// there to catch a hang, so under WIKA_UNTIMED (build.py tsan: the sanitizer and N isolates per core, each child too)
 // it's 10 times longer: a child that takes 12 s there isn't hung.
 static V n_run(V o) {
   RunSpec q;
@@ -643,9 +643,9 @@ static V n_run(V o) {
   if (!file.empty() && file[0] != '/') file = canonicalPath(mainFile.substr(0, mainFile.rfind('/') + 1) + file);
   ProcResult r;
 #if !__wasm__
-  if (getenv("FUT_UNTIMED")) timeout *= 10;
+  if (getenv("WIKA_UNTIMED")) timeout *= 10;
 #endif
-  if (!runProcess(q, r)) ERR("@host run(): could not start fut");
+  if (!runProcess(q, r)) ERR("@host run(): could not start wika");
   Map* m = make<Map>();
   volatile V keep = box(m);  // on the stack while the strings below allocate
   (void)keep;
@@ -719,7 +719,7 @@ void* testStart(const TestCase& t) {
 static const char* contractNote(const std::string& text) {
   if (text.find(" broke its contract: ensures") == std::string::npos && text.find("'s invariant:") == std::string::npos) return nullptr;
   return "the code and its contract disagree. The contract states what the code is meant to do: fix the code, "
-         "unless what it should do has changed (then change the contract, and run fut api)";
+         "unless what it should do has changed (then change the contract, and run wika api)";
 }
 std::string testReport(const TestCase& t, bool err, const std::string& e, char& code, const std::string* output) {
   const std::string& printed = output ? *output : out;
@@ -762,7 +762,7 @@ std::string testReport(const TestCase& t, bool err, const std::string& e, char& 
   return s + traceReport(t);
 }
 void testRecord(char code, const std::string& text) {
-  size_t z = text.find('\0');  // the test's trace follows its report (fut test --changed)
+  size_t z = text.find('\0');  // the test's trace follows its report (wika test --changed)
   traceResult(code, z == std::string::npos ? "" : text.substr(z + 1));
   outSink = nullptr, (code == 'f' ? failed : code == 'e' ? errored : passed)++, say(text.substr(0, z), code == 'p');
 }
@@ -773,22 +773,22 @@ void testFinish(const TestCase& t, bool err, const std::string& e) {
 }
 
 // -w: after a reload, the tests it may affect (Compiled::rerun), each run in the program and rolled back (retest in
-// main.cpp and fut.js): what failed, as fut test says it, then one line for them all.
+// main.cpp and wika.js): what failed, as wika test says it, then one line for them all.
 static int rePassed, reFailed, reSkipped;
 static double reT0;
 void retestBegin() { rePassed = reFailed = reSkipped = 0, reT0 = now(); }
-void retestResult(const TestCase& t, int st, const std::string& err) {  // st: 0 ran to its end, 1 threw, 3 left to fut test
+void retestResult(const TestCase& t, int st, const std::string& err) {  // st: 0 ran to its end, 1 threw, 3 left to wika test
   if (st == 3) return void((outSink = nullptr, endCaptures(), reSkipped++));
   char status;
   std::string text = testReport(t, st != 0, err, status);
   if (status == 'p') return void(rePassed++);
-  reFailed++, fflush(stdout), fprintf(stderr, "[fut] %s", text.c_str());
+  reFailed++, fflush(stdout), fprintf(stderr, "[wika] %s", text.c_str());
 }
 void retestEnd() {
   std::string s = "tests: " + std::to_string(rePassed) + " passed";
   if (reFailed) s += ", " + std::to_string(reFailed) + " failed";
-  if (reSkipped) s += ", " + std::to_string(reSkipped) + " left to fut test (they do what a rollback can't undo)";
-  fflush(stdout), fprintf(stderr, "[fut] %s (%.2f ms)\n", s.c_str(), (now() - reT0) * 1e3), fflush(stderr);
+  if (reSkipped) s += ", " + std::to_string(reSkipped) + " left to wika test (they do what a rollback can't undo)";
+  fflush(stdout), fprintf(stderr, "[wika] %s (%.2f ms)\n", s.c_str(), (now() - reT0) * 1e3), fflush(stderr);
 }
 
 int testsEnd() {
@@ -815,7 +815,7 @@ int testsEnd() {
     int total = passed + failed + errored + pending;
     snprintf(b, sizeof b, "%d test%s: %d passed%s (%.1f ms%s)\n", total, total == 1 ? "" : "s", passed, parts.c_str(), ms,
              !untimed() ? "" : clockStopped ? "; expect grows by time not measured: the clock stands still while code runs here"
-                                            : "; FUT_UNTIMED: expect grows by time not measured");
+                                            : "; WIKA_UNTIMED: expect grows by time not measured");
   }
   emit(b);
   return failed || errored || pending ? 1 : 0;

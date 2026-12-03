@@ -1,5 +1,5 @@
 {
-  "name": "fut-x64-probe",
+  "name": "wika-x64-probe",
   "main": "src/index.js",
   "compatibility_date": "2025-10-08",
   "workers_dev": true,

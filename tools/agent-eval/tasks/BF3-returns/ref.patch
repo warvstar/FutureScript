@@ -45,14 +45,14 @@ diff -ruN a/invoice.api b/invoice.api
 +// The refund keeps the invoice's discount share and refunds the tax on the rest; shipping is not refunded.
 +// All or nothing: throws, changing nothing, on an unknown SKU or more units than are left to return.
 +pub fn returnItems(cat: Catalog, inv: Invoice, items: list, number: num): CreditNote !
-diff -ruN a/invoice.fut b/invoice.fut
---- a/invoice.fut	2026-11-28 00:33:40
-+++ b/invoice.fut	2026-11-28 01:45:37
+diff -ruN a/invoice.wika b/invoice.wika
+--- a/invoice.wika	2026-11-28 00:33:40
++++ b/invoice.wika	2026-11-28 01:45:37
 @@ -1,4 +1,5 @@
  // Turning a cart into an invoice, and the invoice into text.
-+import "catalog.fut"
- import "cart.fut"
- import "pricing.fut"
++import "catalog.wika"
+ import "cart.wika"
+ import "pricing.wika"
  
 @@ -6,6 +7,8 @@
    var label: str
@@ -140,9 +140,9 @@ diff -ruN a/invoice.fut b/invoice.fut
  }
  
  // 1234 -> "$12.34", -500 -> "-$5.00"
-diff -ruN a/main.fut b/main.fut
---- a/main.fut	2026-11-28 00:34:39
-+++ b/main.fut	2026-11-28 01:45:37
+diff -ruN a/main.wika b/main.wika
+--- a/main.wika	2026-11-28 00:34:39
++++ b/main.wika	2026-11-28 01:45:37
 @@ -82,3 +82,38 @@
    expect rows[rows.len() - 1] == "Total                       $29.23"
    expect prints { printInvoice(inv) } == text + "\n"

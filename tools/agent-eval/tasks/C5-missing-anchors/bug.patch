@@ -1,5 +1,5 @@
---- a/render.fut
-+++ b/render.fut
+--- a/render.wika
++++ b/render.wika
 @@ -85,7 +85,7 @@
  
  // base the first time; then base-1, base-2, ... for each repeat. seen remembers how often each base came up.

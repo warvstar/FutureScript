@@ -1,5 +1,5 @@
---- a/loot.fut
-+++ b/loot.fut
+--- a/loot.wika
++++ b/loot.wika
 @@ -83,7 +83,7 @@
  // Sells it out of the bag for half its value, rounded down. Returns the gold paid, 0 when it isn't in the bag.
  pub fn sellItem(p: Player, it: Item): num ! {

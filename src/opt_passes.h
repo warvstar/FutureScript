@@ -1540,7 +1540,7 @@ struct Passes {
     int done = emit({.op = ir::IBIN, .sub = O_SHR, .flags = 2, .a = packed, .b = shift});
     f.ins[counter].args[entry] = emit({.op = ir::IADD, .a = start, .b = done});
     f.ins[sum].args[entry] = emit({.op = ir::IBIN, .sub = (uint8_t)type, .a = packed, .b = packed});
-    if (::verbose) fprintf(stderr, "[fut] opt: the sum at line %d vectorized (%s)\n", line & 0xffffff, type == O_U32 ? "u32" : "i32");
+    if (::verbose) fprintf(stderr, "[wika] opt: the sum at line %d vectorized (%s)\n", line & 0xffffff, type == O_U32 ? "u32" : "i32");
     return true;
   }
   // A loop whose one push (flags 1, bytes first, its value unused) is onto a list from before the loop, with
@@ -2117,7 +2117,7 @@ struct Passes {
       f.ins[p].args[ip] = vlp;
       any = true;
       if (::verbose)
-        fprintf(stderr, "[fut] opt: the loop at line %d vectorized (%s)\n", line & 0xffffff,
+        fprintf(stderr, "[wika] opt: the loop at line %d vectorized (%s)\n", line & 0xffffff,
                 f.vloops.back().words ? (f.vloops.back().single ? "f32/i32" : "i32") : f.vloops.back().single ? "f32" : "f64");
     }
     if (any) reach();
@@ -2606,7 +2606,7 @@ struct Passes {
     for (int v : f.blocks[b].code) if (f.ins[v].op == ir::PHI && f.fwd[v] < 0) out.push_back(v);
     return out;
   }
-  // FUT_DEOPT_STRESS=N (natively): each check that resumes the generic copy when it fails also fails one time in N, at
+  // WIKA_DEOPT_STRESS=N (natively): each check that resumes the generic copy when it fails also fails one time in N, at
   // random (H_STRESS on the way it goes on), so the specs and the fuzzer reach every resume point.
   void stressGuards() {
     size_t nb0 = f.blocks.size();
@@ -3175,13 +3175,13 @@ struct Passes {
           Ins& t = f.ins[f.blocks[b].code.back()];
           if (t.op == ir::BRANCH && t.sub == ir::C_EPOCH && !(t.flags & 1)) fold((int)b, 0);
         }
-    if (!f32Regs || ::optSwitch("FUT_OPT_NOF32"))  // (an FROUND of a type's f32: nothing to do without f32Kinds)
+    if (!f32Regs || ::optSwitch("WIKA_OPT_NOF32"))  // (an FROUND of a type's f32: nothing to do without f32Kinds)
       for (size_t v = 1; v < f.ins.size(); v++) if (f.ins[v].op == ir::FROUND && (f.ins[v].flags & 1) && f.fwd[v] < 0) f.fwd[v] = f.ins[v].a;
     sameConsts(), resolve(), reach(), prune();
-    if (!::optSwitch("FUT_OPT_NOVECBOX")) vecBoxes();
-    if (!::optSwitch("FUT_OPT_NOSCALARIZE")) scalarize(), resolve();
+    if (!::optSwitch("WIKA_OPT_NOVECBOX")) vecBoxes();
+    if (!::optSwitch("WIKA_OPT_NOSCALARIZE")) scalarize(), resolve();
     vecPhis(), resolve(), sinkVecs(), speculated();
-    for (int round = 0; round < 4 && !::optSwitch("FUT_OPT_NOHOIST"); round++) {
+    for (int round = 0; round < 4 && !::optSwitch("WIKA_OPT_NOHOIST"); round++) {
       bool g = hoistGuards();
       if (g) speculated();
       bool l = hoistLoads();
@@ -3189,21 +3189,21 @@ struct Passes {
       if (!g && !l) break;
     }
     reach(), prune();  // (edges from code speculation left unreachable, and the phis they kept)
-    if (quietPolls && !::optSwitch("FUT_OPT_NOPOLLSOUT")) pollsOut();
-    if (!::optSwitch("FUT_OPT_NOINTS")) intIndices();
-    if (!::optSwitch("FUT_OPT_NORAWFOLD")) rawFolds();
-    if (!::optSwitch("FUT_OPT_NORANGE") && rangeFolds() && !::optSwitch("FUT_OPT_NORAWFOLD")) rawFolds();
-    if ((vectorLanes || vectorSums) && !::optSwitch("FUT_OPT_NOVEC")) vectorize();
-    if (!::optSwitch("FUT_OPT_NORAWFOLD")) rawBufferWords();
-    if (!::optSwitch("FUT_OPT_NOTHREAD")) threadBranches();
-    if (!::optSwitch("FUT_OPT_NOFILL")) fillLoops();
-    if (!::optSwitch("FUT_OPT_NOQUIET")) quietEpochs();
-    if (carryEnds && !::optSwitch("FUT_OPT_NOPUSHEND")) pushEnds();
-    if (numSlots && !::optSwitch("FUT_OPT_NOBATCH")) types(true), batchChecks();
-    if (f32Regs && !::optSwitch("FUT_OPT_NOF32")) f32Kinds();
-    if (::optSwitch("FUT_DEOPT_STRESS")) reach(), stressGuards();
+    if (quietPolls && !::optSwitch("WIKA_OPT_NOPOLLSOUT")) pollsOut();
+    if (!::optSwitch("WIKA_OPT_NOINTS")) intIndices();
+    if (!::optSwitch("WIKA_OPT_NORAWFOLD")) rawFolds();
+    if (!::optSwitch("WIKA_OPT_NORANGE") && rangeFolds() && !::optSwitch("WIKA_OPT_NORAWFOLD")) rawFolds();
+    if ((vectorLanes || vectorSums) && !::optSwitch("WIKA_OPT_NOVEC")) vectorize();
+    if (!::optSwitch("WIKA_OPT_NORAWFOLD")) rawBufferWords();
+    if (!::optSwitch("WIKA_OPT_NOTHREAD")) threadBranches();
+    if (!::optSwitch("WIKA_OPT_NOFILL")) fillLoops();
+    if (!::optSwitch("WIKA_OPT_NOQUIET")) quietEpochs();
+    if (carryEnds && !::optSwitch("WIKA_OPT_NOPUSHEND")) pushEnds();
+    if (numSlots && !::optSwitch("WIKA_OPT_NOBATCH")) types(true), batchChecks();
+    if (f32Regs && !::optSwitch("WIKA_OPT_NOF32")) f32Kinds();
+    if (::optSwitch("WIKA_DEOPT_STRESS")) reach(), stressGuards();
     split();
-    if (!::optSwitch("FUT_OPT_NOWIDE")) wideBoxes();
+    if (!::optSwitch("WIKA_OPT_NOWIDE")) wideBoxes();
     layout(), types(true);
   }
 };

@@ -4,7 +4,7 @@ const modals = new Map();
 let next = 0;
 export function us_open(title, rulesJSON, fontsJSON, dismiss, shortcut) {
   const id = ++next, root = document.createElement("dialog");
-  const target = "fut-surface-" + id;
+  const target = "wika-surface-" + id;
   root.id = target;
   root.setAttribute("aria-label", title);
   const host = document.createElement("div");
@@ -105,7 +105,7 @@ export function us_viewport(id, key) {
     left:Math.max(r.left,clip.left)-origin.x,top:Math.max(r.top,clip.top)-origin.y,
     right:Math.min(r.right,clip.right)-origin.x,bottom:Math.min(r.bottom,clip.bottom)-origin.y};
   if (box.left>=box.right || box.top>=box.bottom) return "null";
-  el.futViewport={...box, width:origin.width, height:origin.height};
+  el.wikaViewport={...box, width:origin.width, height:origin.height};
   return JSON.stringify(box);
 }
 

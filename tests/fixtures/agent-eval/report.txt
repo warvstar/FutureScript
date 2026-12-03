@@ -26,7 +26,7 @@ Most common errors agents ran into (model, compiler, when, code: message):
     1  sonnet new compile [no-method] list has no method '…' (…); import "…" and use lists.contains(…)
     1  sonnet old runtime [no-method] list has no method '…'
     1  sonnet new runtime [no-method] string has no method '…'; import "…" and use strings.lower(…)
-    1  sonnet old compile [syntax] fut has no default arguments; pass a map of options, e.g. fn f(…)
+    1  sonnet old compile [syntax] wika has no default arguments; pass a map of options, e.g. fn f(…)
     1  sonnet old runtime [no-method] string has no method '…'; import "…" and use strings.lower
 
 | task | model | old passed | new passed | old turns | new turns |

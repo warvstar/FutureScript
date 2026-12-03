@@ -1,4 +1,4 @@
-// zod schemas as consts, which convert mode writes as fut types and plain checks (tools/ts/zodgen.fut) and run mode
+// zod schemas as consts, which convert mode writes as wika types and plain checks (tools/ts/zodgen.wika) and run mode
 // does with the shim, against zod 4.6.7 itself: zodplain.out is what that printed (Node can't load zod from here).
 import { z } from "zod";
 const Level = z.enum(["low", "high"]);

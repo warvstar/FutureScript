@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Swarm Dashboard</title>
-<!-- swarm.fut writes this page to $SWARM_DIR/dashboard.html every round, with the run's data in place of DATA below. -->
+<!-- swarm.wika writes this page to $SWARM_DIR/dashboard.html every round, with the run's data in place of DATA below. -->
 <style>
 :root {
   color-scheme: light;
@@ -303,13 +303,13 @@ function runsBlock() {
     return `<tr><td class="mono">${esc(r.run)}</td><td>${esc(r.target)}</td><td class="mono">${esc(models)}</td><td class="num">${r.workers}</td>
       <td class="num">${dur(r.elapsed)}</td><td class="num">${money(r.spent)}</td><td class="num">${r.merged}</td><td class="num">${r.tests ?? ""}</td>
       <td class="num"><b>${r.accept ? r.accept.passed + " / " + r.accept.total : "–"}</b></td>${keys.map((k) => `<td class="num">${cp(r, k)}</td>`).join("")}
-      <td class="num">${r.srcLines ?? ""}</td><td class="mono muted">${esc(r.fut || "")}</td></tr>`;
+      <td class="num">${r.srcLines ?? ""}</td><td class="mono muted">${esc(r.wika || "")}</td></tr>`;
   }).join("");
   const legend = series.length > 1 ? `<div class="legend">${series.map((s) => `<span><i style="background:${s.color}"></i>${esc(s.name)}</span>`).join("")}</div>` : "";
   return `<div class="card chart"><h3>Acceptance tests passing, per run <span>· by ${X[xKey].label}</span></h3>${lineChart("runs", series, total, Math.max(320, Math.min(960, window.innerWidth - 64)), 220)}${legend}</div>
     <div class="card scroll" style="margin-top:10px"><table><thead><tr><th>Run</th><th>Target</th><th>Models</th><th class="num">Workers</th><th class="num">Time</th>
     <th class="num">Spent</th><th class="num">Merged</th><th class="num">Own tests</th><th class="num">Acceptance</th>${keys.map((k) => `<th class="num">at ${k}</th>`).join("")}
-    <th class="num">Src lines</th><th>fut</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+    <th class="num">Src lines</th><th>wika</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
 // ---- controls: they write the swarm's control document (and the scenarios) to the Worker's KV; the swarm reads it
@@ -322,7 +322,7 @@ async function kv(key, value) {
   const headers = { authorization: "Bearer " + token() };
   const r = value === undefined ? await fetch("/kv/" + key, { headers, cache: "no-store" })
     : await fetch("/kv/" + key, { method: "PUT", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(value) });
-  if (r.status == 401) { store.set("swarm.token", ""), (accessErr = "That token was refused. Unlock again with the Worker's FUT_TOKEN."); throw new Error("the token was refused"); }
+  if (r.status == 401) { store.set("swarm.token", ""), (accessErr = "That token was refused. Unlock again with the Worker's WIKA_TOKEN."); throw new Error("the token was refused"); }
   if (!r.ok) throw new Error((value === undefined ? "read" : "write") + " failed: HTTP " + r.status);
   return value === undefined ? r.json() : null;
 }
@@ -355,7 +355,7 @@ function accessBar() {
     <span class="muted" style="font-size:12px">The token is kept in this browser only.</span><span style="flex:1"></span><button class="btn link" id="b-lock">Lock</button></div>`;
   return `<div class="card access"><span class="what"><span class="dot" style="background:var(--text-muted)"></span>Read-only</span>
     <span class="muted" style="font-size:12px">Anyone with the link can watch. Changing the swarm needs the Worker's token.</span>
-    <form id="unlock" autocomplete="off"><input id="f-token" type="password" placeholder="FUT_TOKEN" aria-label="Worker token"><button class="btn primary">Unlock</button></form>
+    <form id="unlock" autocomplete="off"><input id="f-token" type="password" placeholder="WIKA_TOKEN" aria-label="Worker token"><button class="btn primary">Unlock</button></form>
     ${accessErr ? `<div class="err" role="alert">${esc(accessErr)}</div>` : ""}</div>`;
 }
 
@@ -514,7 +514,7 @@ function render() {
   const st = statusOf();
   $("#app").innerHTML = `
     <header><div><h1>${esc(D.target)} swarm</h1>
-      <div class="sub"><span class="mono">${esc(D.run?.id)}</span>${D.scenario ? `<span>scenario ${esc(D.scenario)}</span>` : ""}<span>${D.nworkers} workers</span><span>fut ${esc(D.run?.fut)}</span>
+      <div class="sub"><span class="mono">${esc(D.run?.id)}</span>${D.scenario ? `<span>scenario ${esc(D.scenario)}</span>` : ""}<span>${D.nworkers} workers</span><span>wika ${esc(D.run?.wika)}</span>
       <span>updated ${new Date(D.now * 1000).toLocaleTimeString()}</span></div></div>
       <span class="pill"><span class="dot" style="background:${st.color}"></span>${esc(st.text)}</span></header>
     ${tiles()}

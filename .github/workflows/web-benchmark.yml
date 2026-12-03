@@ -47,7 +47,7 @@ jobs:
 
           args=(--rounds 7 --threads --memory --output build/web-benchmark.md)
           if [[ -n "$BASE_SHA" ]]; then
-            baseline="$RUNNER_TEMP/fut-benchmark-base"
+            baseline="$RUNNER_TEMP/wika-benchmark-base"
             git worktree add --detach "$baseline" "$BASE_SHA"
             build_bench "$baseline"
             args+=(--baseline "$baseline")

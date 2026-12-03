@@ -19,8 +19,8 @@
  // text is what follows the marker, trimmed; level is the heading level, or the list depth (two spaces of indent per step).
  pub class Line {
    var kind: str
---- a/lexer.fut
-+++ b/lexer.fut
+--- a/lexer.wika
++++ b/lexer.wika
 @@ -12,7 +12,8 @@
    fn init(kind: str, text: str, line: num, col: num) { self.kind = kind self.text = text self.line = line self.col = col }
  }
@@ -101,11 +101,11 @@
  }
  
  // Parse a whole document.
---- a/parser.fut
-+++ b/parser.fut
+--- a/parser.wika
++++ b/parser.wika
 @@ -1,5 +1,6 @@
  // Building a document tree from Markdown source.
- import "lexer.fut"
+ import "lexer.wika"
 +import "std/strings"
  
  // Block nodes (Heading .. Rule) make up a document; inline nodes (Text .. Link) make up a block's parts.
@@ -175,7 +175,7 @@
  test "parseInline nests emphasis and finds links" {
 @@ -143,6 +165,13 @@
    expect d.nodes[2:5] == [Node.ListItem(0, false, [Node.Text("one")]), Node.ListItem(1, false, [Node.Text("two")]), Node.ListItem(0, true, [Node.Text("first")])]
-   expect d.nodes[5:] == [Node.CodeBlock("fut", "var x = 1"), Node.Rule]
+   expect d.nodes[5:] == [Node.CodeBlock("wika", "var x = 1"), Node.Rule]
    expect d.headings().len() == 1
 +}
 +
@@ -187,8 +187,8 @@
  }
  
  test "parse keeps a document without a top heading untitled" {
---- a/render.fut
-+++ b/render.fut
+--- a/render.wika
++++ b/render.wika
 @@ -27,14 +27,23 @@
  }
  
@@ -263,15 +263,15 @@
 --- a/stats.api
 +++ b/stats.api
 @@ -1,6 +1,7 @@
- // The public interface of stats.fut, written by `fut api`. `fut test` fails while it is out of date.
+ // The public interface of stats.wika, written by `wika api`. `wika test` fails while it is out of date.
  
  // A message for each link that looks wrong: an empty URL, a URL with a space, or plain http.
 +// Links in footnotes come after those in the body.
  pub fn checkLinks(doc: Doc): list
  
  pub fn countWords(s: str): num !
---- a/stats.fut
-+++ b/stats.fut
+--- a/stats.wika
++++ b/stats.wika
 @@ -56,9 +56,12 @@
  }
  

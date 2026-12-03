@@ -7,9 +7,9 @@ diff -ruN a/render.api b/render.api
  pub fn uniqueAnchor(base: str, seen: map): str
 +  ensures old(seen.has(base)) || (result == base && seen[base] == 0)
 +  ensures !old(seen.has(base)) || result == "{base}-{seen[base]}"
-diff -ruN a/render.fut b/render.fut
---- a/render.fut	2026-11-28 02:56:53
-+++ b/render.fut	2026-11-28 02:56:53
+diff -ruN a/render.wika b/render.wika
+--- a/render.wika	2026-11-28 02:56:53
++++ b/render.wika	2026-11-28 02:56:53
 @@ -84,8 +84,11 @@
  }
  
@@ -37,9 +37,9 @@ diff -ruN a/stats.api b/stats.api
  
  // The numbers for a document's info panel, at 200 words a minute.
  pub fn summarize(doc: Doc): Summary
-diff -ruN a/stats.fut b/stats.fut
---- a/stats.fut	2026-11-28 02:56:53
-+++ b/stats.fut	2026-11-28 02:56:53
+diff -ruN a/stats.wika b/stats.wika
+--- a/stats.wika	2026-11-28 02:56:53
++++ b/stats.wika	2026-11-28 02:56:53
 @@ -50,7 +50,11 @@
  }
  

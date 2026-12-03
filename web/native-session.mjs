@@ -69,7 +69,7 @@ export async function runNativeSession(app, config, profileName) {
       catch (error) { if (error.code !== "ENOENT") throw error; return; }
       if (stamp === saveStamp) return;
       const text = read(path(save));
-      // Fut may be in the middle of writing a new projection. Retry a partial read on the next poll.
+      // Wika may be in the middle of writing a new projection. Retry a partial read on the next poll.
       try { if (!JSON.parse(text)) return; } catch { return; }
       writeAtomic(join(profile, save), text);
       saveStamp = stamp;
@@ -83,7 +83,7 @@ export async function runNativeSession(app, config, profileName) {
     const vm = await openWorkerProgram(bundle);
     service = new SocketService(async () => event => vm.applySync("dispatch",[event]), status => console.log(status), origin);
     console.log(`Opening ${origin.origin} (profile ${profileName})`);
-    child = spawn(process.env.FUT || "fut", [join(app,config.entry)], {
+    child = spawn(process.env.WIKA || "wika", [join(app,config.entry)], {
       cwd:run, env:{...process.env,...config.env}, stdio:"inherit",
     });
     interrupt = () => child.kill("SIGINT");

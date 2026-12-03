@@ -12,7 +12,7 @@
 //   - errors (gpu-uniformity), sooner and plainer than WGSL's: a barrier or a subgroup's operation where the control flow
 //     varies (WGSL runs them only where every invocation of the workgroup or subgroup gets there together), a fragment's
 //     derivative or implicit-level sample there (a quad's 4 together), and a uniform<T> given a varying value;
-//   - notes (fut check, the language server): gathers and scatters through a varying index of a table or a local list,
+//   - notes (wika check, the language server): gathers and scatters through a varying index of a table or a local list,
 //     loops and branches whose varying condition diverges, workgroups the CPU runs an invocation at a time, subgroups
 //     std/gpu may make of workgroup memory, a u64's / % and *, and atomics every invocation sets at one place;
 //   - Unit::uniform: the uniform values whose working-out changes nothing, which gpuDispatch's and gpuDraw's gangs work out
@@ -97,7 +97,7 @@ struct Flow {
     const std::string& w = u.fns[fn].slots[s].name;
     return w.rfind("l_", 0) == 0 ? w.substr(2) : w;
   }
-  std::string describe(int x) {  // a value's node as fut writes it, near enough
+  std::string describe(int x) {  // a value's node as wika writes it, near enough
     if (x <= ROOT && x > INPUT) return "parameter " + u.fns.back().params[ROOT - x];
     if (x < 0) return "this value";
     const Node& n = at(x);

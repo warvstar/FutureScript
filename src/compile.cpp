@@ -1,10 +1,10 @@
 // Single-pass compiler: the parser emits machine code directly (no AST, no IR), through a code generator:
 // gen_a64.h (arm64) natively, gen_wasm.h in the WebAssembly build. opt.cpp compiles this file's Compiler again, in a
-// namespace of its own, over gen_ir.h (FUT_OPT_TU): everything else here is this translation unit's alone.
+// namespace of its own, over gen_ir.h (WIKA_OPT_TU): everything else here is this translation unit's alone.
 #include <cmath>
 #include "compile_state.h"
 #include "numeric.h"
-#if FUT_OPT_TU
+#if WIKA_OPT_TU
 #include "gen_ir.h"
 #elif __wasm__
 #include "gen_wasm.h"
@@ -13,7 +13,7 @@
 #else
 #include "gen_a64.h"
 #endif
-#ifndef FUT_OPT_TU
+#ifndef WIKA_OPT_TU
 
 CState::SourcePosition CState::sourcePosition(const char* at, int line) const {
   auto input = viewInputs.find(srcStart);
@@ -139,11 +139,11 @@ struct Compiler : Gen, Namespaces {
   Compiler() : Namespaces(installedNames) {}
   Fun lamOuter;  // tiering a lambda: the stand-in for the function it was made in (Tier::capLocals)
   bool reload = false, echo = false, tiering = false, topTry = false, testing = false;  // testing: compile `test` blocks
-  bool watching = false;  // -w (watchTests): test blocks compiled for a reload to run, not for fut test
+  bool watching = false;  // -w (watchTests): test blocks compiled for a reload to run, not for wika test
   std::vector<TestCase> tests;
   std::string owner;
   Navigation* nav = nullptr;
-  // fut test --changed: who the code being compiled belongs to, for the top-level names it uses (traceRef): refKey if
+  // wika test --changed: who the code being compiled belongs to, for the top-level names it uses (traceRef): refKey if
   // set, else owner (a function, a method and their lambdas), else testRefs (a test body; "<top>": top-level code).
   std::string refKey, testRefs = "<top>";
   std::vector<std::pair<const char*, const char*>> traceCuts;  // fns, classes, vars and tests: hashed on their own
@@ -239,13 +239,13 @@ struct Compiler : Gen, Namespaces {
   struct Expect { uint64_t type; int typePath, field; ArgVal value; std::string what, file; const char* src; };  // typePath: a field's
   std::vector<CallSite> callSites;
   std::vector<Expect> expects;
-  // What each named function does, for fut map: the operations its code performs (its lambdas' too: a lambda made
+  // What each named function does, for wika map: the operations its code performs (its lambdas' too: a lambda made
   // here runs on this function's behalf, or on whoever's that called it, which is reached through here as well), and
   // the calls it makes, followed once every function is compiled (inferEffects). A call of a value is followed only
   // when the value is one of the function's own parameters (what the caller passes, it does) or a lambda made here;
   // any other (a field, a variable, a lambda's own parameter, a map's function) marks the function as calling code it
   // can't see. A function that declares effects does at most those: the runtime holds it to them. Recorded only when
-  // asked for (inferEffectsWanted: fut map), so other compiles don't pay for it.
+  // asked for (inferEffectsWanted: wika map), so other compiles don't pay for it.
   enum { ARG_SAFE = -1, ARG_OTHER = -2 };  // an argument's origin: made here (a lambda, a literal, a named fn), from elsewhere; or a parameter's index
   struct EffSite { char kind; int sym, cls, path; std::vector<int> args; };  // f fn, m method (cls: self's class; path: the receiver's type), s super method, c constructor, x extern, b budget
   struct EffFn {
@@ -279,7 +279,7 @@ struct Compiler : Gen, Namespaces {
   std::unordered_map<int, std::pair<At, int>> classAt;      // each class this compile declares: its name, and where
   std::unordered_map<int, At> superAt;                      // ... and where its superclass is named
   std::unordered_set<int> invClasses;                       // classes whose methods check invariants (theirs, a super's or a subclass's)
-  std::vector<std::pair<std::string, At>> todos;            // functions whose body is todo(): pending under fut test
+  std::vector<std::pair<std::string, At>> todos;            // functions whose body is todo(): pending under wika test
   const std::unordered_map<const char*, int>* olds = nullptr;  // compiling ensures: each old(...)'s home, by where it is
   const char* pubContract = nullptr;  // compiling a pub declaration's contract: what it is (it may use only pub names)
   struct EffectDef { int sym; std::vector<EffOpDef> ops; };
@@ -1000,7 +1000,7 @@ struct Compiler : Gen, Namespaces {
   // A number type: num, or a whole-number one (u32 i32 u64 i64). Every store to a place of one is checked, so a value
   // read from it is a number.
   // Slow paths made visible (docs/typing.md): where the compiler can't prove what a function's code works on, a note
-  // (fut check, the language server), in functions whose signature has a type; in a `fast fn`, an error in any
+  // (wika check, the language server), in functions whose signature has a type; in a `fast fn`, an error in any
   // compile. One with a path waits for checkClasses to know the value's type: a known one says nothing.
   struct Slow { At at; std::string code, msg; int path; bool fast; };
   std::vector<Slow> slows;
@@ -1513,7 +1513,7 @@ struct Compiler : Gen, Namespaces {
     st(0, base);
     int n = exprList(')', false, vals, origins, !super);
     if (n < 0) return spreadCall(base, sym);
-#if FUT_OPT_TU
+#if WIKA_OPT_TU
     if (vm && n != (sym == vecSym(0) || sym == vecSym(3) || sym == vecSym(5) ? 0 : 1)) vm = 0;
     if (!super && inlineMethod(sym, base, n, vm)) return;
 #endif
@@ -1575,7 +1575,7 @@ struct Compiler : Gen, Namespaces {
     int n = exprList(')', false, tiering ? nullptr : &args, &origins, true);
     if (n < 0) return spreadCall(base, 0), effRecord('c', cls, std::move(origins));
     if (!tiering) callSites.push_back({-1, std::move(args), file, srcStart, cls, at, line});  // checked once every class is known
-#if FUT_OPT_TU
+#if WIKA_OPT_TU
     if (inlineConstruct(base, n)) return effRecord('c', cls, std::move(origins));
 #endif
     constructCall(base, n);
@@ -1623,12 +1623,12 @@ struct Compiler : Gen, Namespaces {
       for (; n < a - 1; n++) imm(0, NIL), st(0, slot());
       imm(0, NIL), n = a;
     }
-#if FUT_OPT_TU
+#if WIKA_OPT_TU
     if (inlineCall(t.sym, base, n)) return;
 #endif
     callDirect(base, n, g.stub);
   }
-#if FUT_OPT_TU
+#if WIKA_OPT_TU
   // The optimizing tier: a small top-level function's body compiled here instead of a call to it (gen_ir.h), from
   // its text, as tier 2 would parse it. One whose compile fails here is called instead (opt.cpp: noInline).
   const std::set<std::string>* noInline = nullptr;
@@ -1699,7 +1699,7 @@ struct Compiler : Gen, Namespaces {
     if (!t) return false;
     methodSiteTaken();
     Ways ways{{t, {c->key}}};
-    if (!::optSwitch("FUT_OPT_NOPOLY"))
+    if (!::optSwitch("WIKA_OPT_NOPOLY"))
       for (const IC& p : polyIC(ic)) {
         if (p.key == c->key) continue;
         Tier* u = instMethod(p) ? method(p.val) : nullptr;
@@ -1973,7 +1973,7 @@ struct Compiler : Gen, Namespaces {
       explicit LoopMark(Loop* l) : loop(l), brk(l ? l->brk.size() : 0), cont(l ? l->cont.size() : 0) {}
       void restore() { if (loop) loop->brk.resize(brk), loop->cont.resize(cont); }
     } loop(fun->loop), retry(fun->retry);
-#if __wasm__ && !FUT_OPT_TU
+#if __wasm__ && !WIKA_OPT_TU
     size_t tee = setF == fun && setAt < nc ? setAt : SIZE_MAX;
     Word oldOp = tee != SIZE_MAX ? k.c[tee] : 0;
 #endif
@@ -1988,7 +1988,7 @@ struct Compiler : Gen, Namespaces {
     if (srcStart == start.srcStart && lx.end == start.lx.end)
       reached = errorPos == prev.p ? tokStart(prev) : tokStart(cur);
     k.c.resize(nc), k.rel.resize(nr), k.lines.resize(nl), k.wlocals.resize(nw), k.relKind.resize(nk), k.hints.resize(nh);
-#if __wasm__ && !FUT_OPT_TU
+#if __wasm__ && !WIKA_OPT_TU
     if (tee != SIZE_MAX) k.c[tee] = oldOp;
     setAt = SIZE_MAX, setF = nullptr;
     std::fill(std::begin(pa), std::end(pa), Arg{});
@@ -2576,7 +2576,7 @@ struct Compiler : Gen, Namespaces {
     t = topName(t, true);
     if (t.sym < 0) return imm(0, NIL), LV{LV_BAD};
     Global* g = findGlobal(t.sym);
-    if (!g && t.sym == S_todo && at('(') && !cur.nl) {  // todo(): a body not written yet (fut test: pending)
+    if (!g && t.sym == S_todo && at('(') && !cur.nl) {  // todo(): a body not written yet (wika test: pending)
       next(), expect(')');
       Fun* o = F;
       while (o->lambda && o->parent) o = o->parent;
@@ -2622,7 +2622,7 @@ struct Compiler : Gen, Namespaces {
       bool wrap = intKind(ek) || ek == 'l', u = t.sym == u32Sym;
       expect(')');
       const char* builtin = u ? (wrap ? "u32@wrap" : "u32") : (wrap ? "i32@wrap" : "i32");
-#if FUT_OPT_TU
+#if WIKA_OPT_TU
 #if __wasm__
       if (number && !wrap && !u) truncateSignedWord();
       else
@@ -2647,7 +2647,7 @@ struct Compiler : Gen, Namespaces {
       LV v = typedValue(0);
       return v.kind = u ? 'Q' : 'J', v;
     }
-#if FUT_OPT_TU
+#if WIKA_OPT_TU
     if (static const int fromBitsSym = intern("f32FromBits");
         g->kind == 'n' && t.sym == fromBitsSym && at('(') && !cur.nl && oneArg()) {
       next();
@@ -3873,7 +3873,7 @@ struct Compiler : Gen, Namespaces {
     if (nav) F->locals.back().symbol = id;
   }
   static constexpr const char* defaultArgument =
-      "@syntax fut has no default arguments; mark the parameter optional (fn f(a, b?: num)) and write b ?? 1 where it is used";
+      "@syntax wika has no default arguments; mark the parameter optional (fn f(a, b?: num)) and write b ?? 1 where it is used";
   int lastOpt = 0;  // the function just compiled: how many of its last parameters are optional | a ...rest one << 8
   // Compile `(params) { body }` and queue it to be installed behind `stub`. Returns the arity.
   int function(Fun& f, int cls, bool init, const std::string& nm, CodeUnit* stub, Fn* fn) {
@@ -3997,7 +3997,7 @@ struct Compiler : Gen, Namespaces {
       eff->declared = edecl, eff->mask = emask;
     }
     for (int i = 0; i < arity; i++) param(i, homes[i]);
-    if (traceOn && !editorCheck && !f.test && !(f.lambda && owner.empty())) traceTouch(traceMark(f.lambda ? owner : nm));  // fut test: it ran
+    if (traceOn && !editorCheck && !f.test && !(f.lambda && owner.empty())) traceTouch(traceMark(f.lambda ? owner : nm));  // wika test: it ran
     int profId = profilePass >= 0 && !f.test && !tiering && !editorCheck && !nav && profileWants(f.lambda ? (owner.empty() ? std::string("fn") : owner) + "@" + std::to_string(textLine) : nm) ? profileFn(f.lambda, nm, textLine) : -1;
     for (int i = first; i < arity && i < ARG_REGS; i++)
       if (f.spec >> (i - first) & 1) f.guard.push_back(i), prove(homes[i]);
@@ -4245,10 +4245,10 @@ struct Compiler : Gen, Namespaces {
     pend.push_back({(CodeUnit*)fn->code, fn, 2, finish(), q, true, {}, envFor(file)});
     F = outer;
   }
-  // fut --profile: the function's entry in the profile (profile.cpp), counted from here. A named function's is
-  // keyed by its lines' hash, as fut map's; a lambda's, named owner@line, gets its hash once its body is compiled.
+  // wika --profile: the function's entry in the profile (profile.cpp), counted from here. A named function's is
+  // keyed by its lines' hash, as wika map's; a lambda's, named owner@line, gets its hash once its body is compiled.
   const char* lineOf(const char* p) { while (p > srcStart && p[-1] != '\n') p--; return p; }
-  static std::string lineHash(const char* a, const char* b) {  // lines a.. through the one b is on, as fut map hashes them
+  static std::string lineHash(const char* a, const char* b) {  // lines a.. through the one b is on, as wika map hashes them
     while (*b && *b != '\n') b++;
     return ::lineHash(std::string_view(a, b - a + (*b == '\n')), 1, 1 << 30);
   }
@@ -4402,7 +4402,7 @@ struct Compiler : Gen, Namespaces {
   }
   // extern ["library"] fn name(type, ...) [: type] -- a C function (a host function in wasm); types: num int long ptr str (and void)
   // extern [lib] fn name(types): result. lib: a C library ("libm.dylib"; none: the program's own symbols, or on
-  // wasm the host's JavaScript), or a module of this file's package (its fut.pkg lists it: js, wasm or c). A module
+  // wasm the host's JavaScript), or a module of this file's package (its wika.pkg lists it: js, wasm or c). A module
   // this build doesn't load (a js or wasm one natively, a c one in wasm) gives a stub: the program compiles, and
   // its other code runs; a call raises [host].
   void externDecl() {
@@ -4413,14 +4413,14 @@ struct Compiler : Gen, Namespaces {
     else if (at(T_ID) && !atKw(K_fn)) {
       std::string m = symName(ident());
       const Package* p = pkgOf(file);
-      if (!p) failAt(lt.p, lt.line, "@extern '%s' would be a module of a package, and %s is in no package (a package's fut.pkg lists its modules: js %s ./%s.js)", m.c_str(), ::base(file).c_str(), m.c_str(), m.c_str());
+      if (!p) failAt(lt.p, lt.line, "@extern '%s' would be a module of a package, and %s is in no package (a package's wika.pkg lists its modules: js %s ./%s.js)", m.c_str(), ::base(file).c_str(), m.c_str(), m.c_str());
       fm = p->module(m, !WASM);
       if (!fm) failAt(lt.p, lt.line, "@extern package %s has no module '%s': add 'js %s ./file.js' (or wasm, or c) to %s", p->name.c_str(), m.c_str(), m.c_str(), p->manifest.c_str());
       if ((fm->kind == "c") != !WASM) {  // what calling it says ("dom.create() is JavaScript (std/ui's dom.js), ...")
         bool c = fm->kind == "c", std = inStd(p->dir);
         stub = m + ".%s() is " + (c ? "a C library" : fm->kind == "js" ? "JavaScript" : "WebAssembly") + " (" + (std ? "std/" : "package ") +
                p->name + "'s " + (c ? fm->target : ::base(fm->target)) + "), which only the " +
-               (c ? "native build loads: run this with fut" : "wasm build loads: run this in a browser or with node web/run.mjs") +
+               (c ? "native build loads: run this with wika" : "wasm build loads: run this in a browser or with node web/run.mjs") +
                (std ? "" : c ? ", or add a js or wasm version (js " + m + " <file>) to " + p->manifest : ", or add a C version (c " + m + " <library>) to " + p->manifest);
       }
       lib = fm->kind == "c" ? fm->target : fm->kind + (fm->main ? "+main:" : ":") + fm->target, shownLib = "module " + m + " (" + fm->target + ")";
@@ -4432,9 +4432,9 @@ struct Compiler : Gen, Namespaces {
     int s = ident();
     if (!stub.empty()) stub.replace(stub.find("%s"), 2, symName(s));
     const char* err = nullptr;
-    // extern "fut": a function of the runtime's own (fmath.cpp: math with the same results on every platform)
-    Global* rtg = lib == "fut" ? findGlobal(intern("fut@" + symName(s))) : nullptr;
-    if (lib == "fut" && !rtg) failAt(t.p, t.line, "@extern the runtime has no function '%s'", name(s));
+    // extern "wika": a function of the runtime's own (fmath.cpp: math with the same results on every platform)
+    Global* rtg = lib == "wika" ? findGlobal(intern("wika@" + symName(s))) : nullptr;
+    if (lib == "wika" && !rtg) failAt(t.p, t.line, "@extern the runtime has no function '%s'", name(s));
     // An editor check never loads a project's shared libraries: even dlopen can run their code.
     void* fn = rtg ? (void*)rtg->o : editorCheck || !stub.empty() ? (void*)1 : externLookup(lib, symName(s), &err);
     if (err && !strcmp(err, "pending")) {  // the host loads it, then compiles again
@@ -4442,7 +4442,7 @@ struct Compiler : Gen, Namespaces {
       fn = (void*)1;
     } else if (err) failAt(lt.p, lt.line, "@extern cannot load %s", shownLib.c_str());
     if (!fn) failAt(t.p, t.line, fm && fm->kind != "c" ? "@extern module %s has no function '%s'" : "@extern no C function '%s'", fm ? fm->name.c_str() : name(s), name(s));
-    // any: a value copied as JSON (lists and maps; functions and JS objects by reference); fn: a fut function
+    // any: a value copied as JSON (lists and maps; functions and JS objects by reference); fn: a wika function
     // JavaScript can call. Both only into JavaScript; a wasm module's functions take numbers.
     bool js = fm ? fm->kind == "js" : WASM;  // (natively, a js module's stub)
     auto type = [&](bool ret) {
@@ -4593,28 +4593,28 @@ struct Compiler : Gen, Namespaces {
     std::string s(t.p, (size_t)t.len);
     const Package* here = pkgOf(file);
     if (s.empty()) failAt(t.p, t.line, "@syntax expected a file or package name");
-    if (s.starts_with("std/") && !s.ends_with(".fut")) {  // a standard library package: no dep line needed
+    if (s.starts_with("std/") && !s.ends_with(".wika")) {  // a standard library package: no dep line needed
       std::string n = s.substr(4);
       const Package* p = n.empty() || n.find('/') != std::string::npos || stdRoot.empty() ? nullptr : packageAt(stdRoot + "/" + n);
-      if (!p || p->name != n) failAt(t.p, t.line, "@import no standard library package '%s'%s", s.c_str(), stdRoot.empty() ? " (the standard library was not found: set FUT_STD to its directory)" : "");
+      if (!p || p->name != n) failAt(t.p, t.line, "@import no standard library package '%s'%s", s.c_str(), stdRoot.empty() ? " (the standard library was not found: set WIKA_STD to its directory)" : "");
       return linkPackage(t, p, here);
     }
-    if (s.find('/') == std::string::npos && !s.ends_with(".fut")) {  // a package
-      if (!here) failAt(t.p, t.line, "@import '%s' is a package name, and %s is in no package: put a fut.pkg next to it (name app, then dep %s <its directory>), or import a file by path (\"./%s.fut\")", s.c_str(), ::base(file).c_str(), s.c_str(), s.c_str());
-      if (s == here->name) failAt(t.p, t.line, "@import this file is in package %s: import its files by path (\"./file.fut\")", s.c_str());
+    if (s.find('/') == std::string::npos && !s.ends_with(".wika")) {  // a package
+      if (!here) failAt(t.p, t.line, "@import '%s' is a package name, and %s is in no package: put a wika.pkg next to it (name app, then dep %s <its directory>), or import a file by path (\"./%s.wika\")", s.c_str(), ::base(file).c_str(), s.c_str(), s.c_str());
+      if (s == here->name) failAt(t.p, t.line, "@import this file is in package %s: import its files by path (\"./file.wika\")", s.c_str());
       const PackageDep* d = nullptr;
       for (auto& x : here->deps) if (x.name == s) d = &x;
       if (!d) failAt(t.p, t.line, "@import package %s does not list '%s': add 'dep %s <its directory>' to %s", here->name.c_str(), s.c_str(), s.c_str(), here->manifest.c_str());
       const Package* p = packageAt(d->dir);
       std::string at = here->manifest + ":" + std::to_string(d->line);
-      if (!p) failAt(t.p, t.line, "@import %s has no fut.pkg (dep %s, %s)", d->dir.c_str(), s.c_str(), at.c_str());
+      if (!p) failAt(t.p, t.line, "@import %s has no wika.pkg (dep %s, %s)", d->dir.c_str(), s.c_str(), at.c_str());
       if (p->name != s) failAt(t.p, t.line, "@import the package in %s is named '%s', not '%s' (%s)", d->dir.c_str(), p->name.c_str(), s.c_str(), at.c_str());
       return linkPackage(t, p, here);
     }
     std::string ip = resolvePath(s);
     if (const Package* there = pkgOf(ip); there != here) {
       if (there) failAt(t.p, t.line, "@import '%s' is in package %s: import it by name (import \"%s\")%s", s.c_str(), there->name.c_str(), inStd(there->dir) ? ("std/" + there->name).c_str() : there->name.c_str(), here || inStd(there->dir) ? "" : ", from a package that lists it with dep");
-      failAt(t.p, t.line, "@import '%s' is outside package %s: a package's files are the ones below its fut.pkg (%s)", s.c_str(), here->name.c_str(), here->dir.c_str());
+      failAt(t.p, t.line, "@import '%s' is outside package %s: a package's files are the ones below its wika.pkg (%s)", s.c_str(), here->name.c_str(), here->dir.c_str());
     }
     return {ip, ""};
   }
@@ -5013,7 +5013,7 @@ struct Compiler : Gen, Namespaces {
     stmt();
     lx = outer, cur = c, prev = p, prevEnd = pe;
   }
-  // fut --evidence f: f's body begins `if gpu@evidenceIn() { var r = f(args); return gpu@evidence(f@f32, r, [args]) }`:
+  // wika --evidence f: f's body begins `if gpu@evidenceIn() { var r = f(args); return gpu@evidence(f@f32, r, [args]) }`:
   // the outer call runs f again (its own body this time), then the f32 translation (gpuFits registers it as f@f32)
   std::deque<std::string> evidenceCalls;
   void evidenceCall(const std::string& nm, const std::vector<std::pair<int, Ty>>& ptys) {
@@ -5070,7 +5070,7 @@ struct Compiler : Gen, Namespaces {
     gpuDecls.push_back({file, srcStart, fs.size() - 1, qualify(n.sym)});
   }
   struct GpuCand { std::string file; const char* src; GpuFnSrc d; };
-  std::vector<GpuCand> gpuCands;  // fut map --gpu: the top-level plain fns
+  std::vector<GpuCand> gpuCands;  // wika map --gpu: the top-level plain fns
   std::vector<GpuFit> gpuFitOut;
   void checkGpu() {
     if (gpuDecls.empty() && gpuCands.empty()) return;
@@ -5080,7 +5080,7 @@ struct Compiler : Gen, Namespaces {
       if (auto it = aliases.find(path); it != aliases.end()) g.aliases = &it->second;
       if (g.fns.empty() && g.vars.empty()) continue;  // (types only: structs keep their names)
       std::string b = path.substr(path.find_last_of("/\\") == std::string::npos ? 0 : path.find_last_of("/\\") + 1);
-      if (b.size() > 4 && b.compare(b.size() - 4, 4, ".fut") == 0) b.resize(b.size() - 4);
+      if (b.size() > 5 && b.compare(b.size() - 5, 5, ".wika") == 0) b.resize(b.size() - 5);
       for (char& c : b) if (!isalnum((unsigned char)c)) c = '_';
       g.stem = b.empty() || isdigit((unsigned char)b[0]) || b[0] == '_' ? "m" + b : b;
       while (!stems.insert(g.stem).second) g.stem += "_";
@@ -5135,7 +5135,7 @@ struct Compiler : Gen, Namespaces {
     }
     if ((gpuFitWanted || !evidenceName.empty()) && reports.empty()) gpuFits(module);
   }
-  // fut map --gpu: each gpu fn's exactness, and whether each plain top-level fn could be one: the translator's own
+  // wika map --gpu: each gpu fn's exactness, and whether each plain top-level fn could be one: the translator's own
   // verdict on it (its first error is why not), with its untyped parameters and result as nums
   void gpuFits(const GpuModule& module) {
     auto exactOf = [](GpuFit& g, const GpuInfo& r) {
@@ -5222,7 +5222,7 @@ struct Compiler : Gen, Namespaces {
   }
   void topLevel() {
     while (!at(T_EOF)) item(Top, [&] {
-      const char* item = cur.p;  // where the declaration starts, `pub` included (fut test --changed hashes it)
+      const char* item = cur.p;  // where the declaration starts, `pub` included (wika test --changed hashes it)
       bool trace = traceOn && testing && !editorCheck;
       if (atPub()) next();
       if (skipInvalid(Top)) return;
@@ -5351,7 +5351,7 @@ struct Compiler : Gen, Namespaces {
     return commit(chunk);
   }
 
-  // ---- fut test --changed: the hashes a test's trace is checked against (testcache.cpp) ----
+  // ---- wika test --changed: the hashes a test's trace is checked against (testcache.cpp) ----
   // The tokens of [a, b) outside the ranges in skip (sorted), and not `override`, with the line breaks between them
   // (they can end a statement): comments and other spacing don't count, nor where in its file the text is. Mixed in:
   // every top-level declaration of each name the text mentions, wherever it is, so a new declaration that a name now
@@ -5445,11 +5445,11 @@ struct Compiler : Gen, Namespaces {
   void todosPending() {
     for (auto& [q, at] : todos) tests.push_back({q + "()", at.file, q + "() is not implemented yet", at.line});
   }
-  // Under fut test, each function with a contract, and each class with one (its invariants, or methods with
+  // Under wika test, each function with a contract, and each class with one (its invariants, or methods with
   // contracts), becomes a property test: the function on random inputs of its parameters' types, or an instance
   // under random calls of its methods with contracts (all of them, for a class with only invariants). An input that breaks a
   // requires is thrown away; any other error (an ensures, the invariant, a runtime error) fails the test, with the
-  // input shrunk to a small one that still fails. The test is fut code the compiler writes (on one line, so traces
+  // input shrunk to a small one that still fails. The test is wika code the compiler writes (on one line, so traces
   // name the function's or class's line), compiled in its file; prop@ natives (test.cpp) generate, shrink and report.
   std::deque<std::string> synth;  // the text of those tests (compiled here; nothing keeps pointing into it after)
   static bool generatable(uint64_t t) { return (t & 15) >= TY_ANY && (t & 15) <= TY_MAP; }
@@ -6080,7 +6080,7 @@ struct Compiler : Gen, Namespaces {
   // back to the tier-1 body) and, if `assume`, its recursive calls returning numbers. False if that failed.
   bool tier2(Tier& t, u32 spec, bool assume, const std::set<int>& nonNumbers) {
     if (t.inv) invClasses.insert(t.cls);  // (its class's invariants are checked when an outside call ends)
-#if FUT_OPT_TU
+#if WIKA_OPT_TU
     osrTier = &t;
 #endif
     notNum = nonNumbers, tiering = true, file = owner = t.file, fieldFeedback = &t.fieldSites, indexFeedback = &t.indexSites, ctorFeedback = &t.ctorSites, arithFeedback = &t.arithSites, callFeedback = &t.callSites, lambdaFeedback = &t.lambdas;
@@ -6097,7 +6097,7 @@ struct Compiler : Gen, Namespaces {
       }
       f.tier2 = true, f.spec = spec, f.self = assume && t.cls < 0 ? t.sym : -1, deopt = t.body;
       function(f, t.cls, t.init, t.name, t.stub, t.fn);
-#if FUT_OPT_TU
+#if WIKA_OPT_TU
       if (again()) { pend.clear(); continue; }
 #endif
       break;
@@ -6107,16 +6107,16 @@ struct Compiler : Gen, Namespaces {
     Code& k = pend[0].k;
     bool guarded = !f.guard.empty();
     size_t last = k.c.size() - STUB_UNITS;  // (where a guarded body's deopt branch starts)
-#if FUT_OPT_TU
+#if WIKA_OPT_TU
     osrAt = k.osrAt;
 #endif
     CodeUnit* body = jitInstall(k);
-#if FUT_OPT_TU
+#if WIKA_OPT_TU
     if (osrLoop >= 0) return osrCode = body, jitCollect(), true;  // (entered only by OSR: tierUpSampled)
 #endif
     if (!WASM && guarded) patchStub(body + last, t.body);  // deopt: the branch to the tier-1 body (wasm: in the code)
     patchStub(t.stub, t.fast = body), jitCollect();       // jitCollect relinks direct calls
-    if (verbose) fprintf(stderr, "[fut] tier 2: %s\n", t.name.c_str());
+    if (verbose) fprintf(stderr, "[wika] tier 2: %s\n", t.name.c_str());
     return true;
   }
 
@@ -6242,7 +6242,7 @@ struct Compiler : Gen, Namespaces {
       if (!old || old->kind != K::Class) continue;
       for (auto [field, kind] : cd.collectionInits) {
         if (((Class*)old)->declared(field)) continue;
-        collectionNotes += "\n[fut] " + symName(cd.sym) + "." + symName(field) + " starts as " +
+        collectionNotes += "\n[wika] " + symName(cd.sym) + "." + symName(field) + " starts as " +
                            (kind == K::List ? "[]" : "{}") + " on construction. Unset on existing instances until assigned.";
       }
     }
@@ -6300,7 +6300,7 @@ struct Compiler : Gen, Namespaces {
     return out;
   }
 };
-#ifndef FUT_OPT_TU
+#ifndef WIKA_OPT_TU
 
 static bool tierKnown(void* p) {  // one of this compiler's tiers? (and not, say, a server's: tierElsewhere) (codeMu held)
   for (auto& [owner, t] : tiers) if (&t == p) return true;
@@ -6341,11 +6341,11 @@ void tierDeopt(void* p, uint64_t code, V v, V) {
     // (its checks failed again: nothing taken apart there either, unless the operands' shapes changed since)
     if (!t.noSpec.insert(tick).second && t.shapesSeen[tick] == now) t.vecBad.insert(tick);
     t.shapesSeen[tick] = now, (learns ? t.learned : t.recompiles)++, t.fails.clear();
-    if (verbose || profilePass >= 0) {  // (-v; fut perf: a check of the optimized code failed again and again, at a line of t's or of code it inlined)
+    if (verbose || profilePass >= 0) {  // (-v; wika perf: a check of the optimized code failed again and again, at a line of t's or of code it inlined)
       int tag = at >> INL_SHIFT;
       bool inl = tag && tag <= (int)t.optInl.size();
       if (verbose)
-        fprintf(stderr, "[fut] opt: %s deopts at %d (line %d%s%s%s): compiled again\n", t.name.c_str(), tick, at & ((1 << INL_SHIFT) - 1), inl ? " of " : "",
+        fprintf(stderr, "[wika] opt: %s deopts at %d (line %d%s%s%s): compiled again\n", t.name.c_str(), tick, at & ((1 << INL_SHIFT) - 1), inl ? " of " : "",
                 inl ? t.optInl[tag - 1].name.c_str() : "", which >= 0 ? ", an operand" : "");
       if (profilePass >= 0) profileNote("{\"type\":\"deopt\",\"in\":" + quoteJson(t.name) + ",\"file\":" + quoteJson(inl ? t.optInl[tag - 1].file : t.file) +
                   ",\"name\":" + quoteJson(inl ? t.optInl[tag - 1].name : t.name) + ",\"line\":" + std::to_string(at & ((1 << INL_SHIFT) - 1)) +
@@ -6359,8 +6359,8 @@ void tierDeopt(void* p, uint64_t code, V v, V) {
 }
 #endif
 void tierStays(const Tier& t, const std::string& why) {
-  if (verbose) fprintf(stderr, why.empty() ? "[fut] tier 2: %s stays in tier 1\n" : "[fut] opt: %s stays in tier 2 (%s)\n", t.name.c_str(), why.c_str());
-  if (profilePass >= 0 && !t.name.empty())  // (fut perf; not the top level's chunks)
+  if (verbose) fprintf(stderr, why.empty() ? "[wika] tier 2: %s stays in tier 1\n" : "[wika] opt: %s stays in tier 2 (%s)\n", t.name.c_str(), why.c_str());
+  if (profilePass >= 0 && !t.name.empty())  // (wika perf; not the top level's chunks)
     profileNote("{\"type\":\"unopt\",\"file\":" + quoteJson(t.file) + ",\"name\":" + quoteJson(t.name) + ",\"line\":" + std::to_string(t.line) +
                 (why.empty() ? ",\"tier1\":true" : ",\"why\":" + quoteJson(why)) + "}");
 }
@@ -6376,12 +6376,12 @@ u32 hotCalls() {
 #if __wasm__
   return hotAt;
 #else
-  static const u32 hot = getenv("FUT_HOT") ? (u32)std::clamp(atoi(getenv("FUT_HOT")), 1, 4095) : HOT;  // (testing tiers)
+  static const u32 hot = getenv("WIKA_HOT") ? (u32)std::clamp(atoi(getenv("WIKA_HOT")), 1, 4095) : HOT;  // (testing tiers)
   return hot;
 #endif
 }
 // A tier-1 body's call counter, set SEED_CALLS short of tier 2, when its function was in tier 2 before this body (a
-// reload compiled it again; or the tier 2 code that inlined a changed callee went) or fut --warm's profile saw it go
+// reload compiled it again; or the tier 2 code that inlined a changed callee went) or wika --warm's profile saw it go
 // there: hot code gets fast again after a live update in a few calls, not a thousand. Which code runs changes; what
 // it does doesn't.
 void seedHot(Tier* t, const std::string& key) {
@@ -6396,14 +6396,14 @@ std::string tierRecords() {
   for (auto& [k, t] : tiers) if (t.wasHot && !k.starts_with("fn@")) names.push_back(k);
   std::sort(names.begin(), names.end());
   for (auto& n : names) o += "{\"type\":\"tier\",\"name\":" + quoteJson(n) + "}\n";
-  if (profilePass == PASS_WALL)  // (fut perf) calls that ran a hot function's tier-1 body after it was hot: its optimized code's entry check failed, or it had none
+  if (profilePass == PASS_WALL)  // (wika perf) calls that ran a hot function's tier-1 body after it was hot: its optimized code's entry check failed, or it had none
     for (auto& [k, t] : tiers)
       if (uint64_t n = t.hotIc >= 0 && t.wasHot ? vm->ics[t.hotIc].val : 0; n > hotCalls())
         o += "{\"type\":\"slowcalls\",\"file\":" + quoteJson(t.file) + ",\"name\":" + quoteJson(t.name) + ",\"n\":" + std::to_string(n - hotCalls()) +
              ",\"spec\":" + std::to_string(t.spec) + (t.fast ? "" : ",\"none\":true") + "}\n";
   return o;
 }
-bool seedProfile(const std::string& path) {  // fut --warm run.prof: its {"type":"tier"} records
+bool seedProfile(const std::string& path) {  // wika --warm run.prof: its {"type":"tier"} records
   std::string text;
   if (!readFile(path, text)) return false;
   static const std::string tag = "{\"type\":\"tier\",\"name\":\"";
@@ -6428,14 +6428,14 @@ void tierUp(void* p, u32 numArgs) {
   ImageScope image;
   JitBatch writable;
 #if !__wasm__
-  static const char* optEnv = getenv("FUT_OPT");  // the optimizing tier: on unless FUT_OPT=0
-  static bool optOn = !optEnv || strcmp(optEnv, "0") != 0, dump = getenv("FUT_TIER_ASM") != nullptr;
-  if (dump && !asmListing) {  // FUT_TIER_ASM: disassemble what tiering compiles (to stderr)
+  static const char* optEnv = getenv("WIKA_OPT");  // the optimizing tier: on unless WIKA_OPT=0
+  static bool optOn = !optEnv || strcmp(optEnv, "0") != 0, dump = getenv("WIKA_TIER_ASM") != nullptr;
+  if (dump && !asmListing) {  // WIKA_TIER_ASM: disassemble what tiering compiles (to stderr)
     std::string listing = ".text\n";
     asmListing = &listing;
     tierUp(p, numArgs);
     asmListing = nullptr;
-    std::string tmp = "/tmp/fut-tier-" + std::to_string((uintptr_t)&listing);
+    std::string tmp = "/tmp/wika-tier-" + std::to_string((uintptr_t)&listing);
     if (FILE* f = fopen((tmp + ".s").c_str(), "w")) fputs(listing.c_str(), f), fclose(f);
     std::string cmd = disassembleCmd(tmp) + " >&2; rm -f " + tmp + ".s " + tmp + ".o";
     if (system(cmd.c_str())) {}
@@ -6491,7 +6491,7 @@ CodeUnit* tierOSR(void* p, int loop) {
 // VM is sampled.
 static void startSampler() {
   static bool started;
-  if (started || getenv("FUT_NO_SAMPLER")) return;
+  if (started || getenv("WIKA_NO_SAMPLER")) return;
   started = true;
   std::thread([v = vm] {
     for (;;) usleep(1000), __atomic_fetch_or(&v->poll, 128u, __ATOMIC_RELAXED);
@@ -6508,8 +6508,8 @@ void tierUpSampled(void* ra) {
   if (!hit || hit->failed || ++hit->samples < 2) return;
   if (!hit->fast) return tierUp(hit, 0);  // (and if a later sample finds this frame still in the loop, OSR)
 #if !__wasm__
-  static const char* optEnv = getenv("FUT_OPT");
-  static bool osrOn = (!optEnv || strcmp(optEnv, "0") != 0) && !getenv("FUT_NO_OSR");
+  static const char* optEnv = getenv("WIKA_OPT");
+  static bool osrOn = (!optEnv || strcmp(optEnv, "0") != 0) && !getenv("WIKA_NO_OSR");
   if (!osrOn || hit->failed || !hit->fast) return;
   int loop = -1;
   for (auto [at, l] : hit->pollSites) if (start + at == (CodeUnit*)ra) loop = l;
@@ -6680,7 +6680,7 @@ bool revertReload(const std::vector<int>& newVars, std::string* err) {
 void rollbackReload(const std::vector<int>& newVars) {
   txnAbort();
   std::string err;
-  if (revertReload(newVars, &err)) fputs("[fut] reload rolled back: the program's data and code are as they were before it\n", stderr);
-  else fprintf(stderr, "[fut] reload rolled back its data, but the previous code did not compile again: %s\n", err.c_str());
+  if (revertReload(newVars, &err)) fputs("[wika] reload rolled back: the program's data and code are as they were before it\n", stderr);
+  else fprintf(stderr, "[wika] reload rolled back its data, but the previous code did not compile again: %s\n", err.c_str());
 }
 #endif

@@ -1,6 +1,6 @@
-// fut in a Cloudflare Worker. A Worker can't compile WebAssembly at run time: only the modules uploaded with it can be
+// wika in a Cloudflare Worker. A Worker can't compile WebAssembly at run time: only the modules uploaded with it can be
 // instantiated. So web/worker.mjs runs each program's compile ahead of time, under Node, and keeps every module the
-// compiler emits; here createFut's module() hook hands back the uploaded module with the same bytes, in the same order.
+// compiler emits; here createWika's module() hook hands back the uploaded module with the same bytes, in the same order.
 // The compile is deterministic (same files, same steps, same heap), so it emits the same bytes; tier 2, which
 // compiles while the program runs, is off. A module that doesn't match fails loudly.
 //
@@ -8,22 +8,22 @@
 // apply, and which name their modules by key (the uploaded ones). A program that serves requests, or a library
 // (worker.mjs build, --library, --durable: openWorkerProgram) has one (bundle.patch). So has each test file, and each
 // program its tests start (run()), with what its compile printed, which a stand-in for the compiler replays
-// (replayCompiler: createFut's opts.compiler).
+// (replayCompiler: createWika's opts.compiler).
 //
 // createWorker(bundle) -> the Worker's { fetch }. bundle (written by web/worker.mjs):
-//   wasm: fut.wasm (a WebAssembly.Module)       modules: { key: WebAssembly.Module }  (moduleKey of its bytes)
+//   wasm: wika.wasm (a WebAssembly.Module)       modules: { key: WebAssembly.Module }  (moduleKey of its bytes)
 //   files: { "/app/path": text }                the files the tests read as they ran at build time (readFile)
 //   serve: { main } | null                      the program whose fn serve(req) answers requests
 //   patch: Uint8Array                           the serve program (or library) compiled, as a patch
 //   jsModules: { "/std/...js": module }         the JavaScript modules externs come from (its, and the tests')
 //   patches: { key: Uint8Array }                the tests' and their programs' patches (moduleKey of the bytes)
-//   tests: [{ main, names, ...compiled }]       test files: POST or GET /__fut/test runs them (see runTests)
+//   tests: [{ main, names, ...compiled }]       test files: POST or GET /__wika/test runs them (see runTests)
 //   children: { id: compiled }                  the programs the tests start with run() (see runChild)
 // compiled: { patch: key, ok, out, err, api: { n, out, err } }: the compile's patch, did it compile, what it printed,
 // and (a test file's) what checking its interfaces found and printed.
-import { createFut, FutError } from "./fut.js";
+import { createWika, WikaError } from "./wika.js";
 
-export const ROOT = "/app";  // where fut sees the bundle's files (the same path at build time)
+export const ROOT = "/app";  // where wika sees the bundle's files (the same path at build time)
 export function moduleKey(b) {  // length and FNV-1a: install() is synchronous, so no crypto.subtle
   let h = 0x811c9dc5;
   for (let i = 0; i < b.length; i++) h = Math.imul(h ^ b[i], 0x01000193);
@@ -31,24 +31,24 @@ export function moduleKey(b) {  // length and FNV-1a: install() is synchronous, 
 }
 const enc = new TextEncoder(), dec = new TextDecoder();
 
-// The options both sides give createFut: whatever could change the heap before or during a compile must match.
+// The options both sides give createWika: whatever could change the heap before or during a compile must match.
 // The wasm heap: a Worker has 128 MB in all. Code compiled ahead of time is compiled for one heap size, so a bundle
 // records the size it was built with (worker.mjs build --heap-mb) and runs with it.
 let heapMB = 32;
 export const setHeapMB = (mb) => { heapMB = mb || 32; };
 // untimed: a Worker's clock moves only across I/O, so `expect grows` can't time code there (its summary says so).
-export function futOptions({ wasm, read, module, write, fetch, run, interp, tryModule }) {
+export function wikaOptions({ wasm, read, module, write, fetch, run, interp, tryModule }) {
   return { wasm, read, module, write, fetch, run, interp, tryModule, verbose: false, noTier: true, heapMB, untimed: true };
 }
 
 // run(): a child program, in a fresh instance. A Worker has no processes, and can't compile, so the build runs the
 // tests that call run() and compiles each child they start ahead of time, by id: its args, and its file or source.
-// ctx: { wasm, read(path), program(id, {path, source, test, json}): createFut's options for that child (the
+// ctx: { wasm, read(path), program(id, {path, source, test, json}): createWika's options for that child (the
 // compiled program it applies), or null if it has none; interp, tryModule: for the interpreting Worker }.
 const sourceKey = (s) => moduleKey(enc.encode(s));
 export const childId = (args, file, source) => JSON.stringify([args, source != null ? "source " + sourceKey(source) : file]);
 export async function runChild(ctx, args, file, source) {
-  const id = childId(args, file, source), path = source != null ? `/tmp/fut-run-${sourceKey(source)}.fut` : file;
+  const id = childId(args, file, source), path = source != null ? `/tmp/wika-run-${sourceKey(source)}.wika` : file;
   const read = (p) => (source != null && p == path ? enc.encode(source) : ctx.read(p)), out = [], err = [];
   const write = (fd, b) => (fd == 2 ? err : out).push(dec.decode(b));
   let code = 1, seed = 0;
@@ -60,17 +60,17 @@ export async function runChild(ctx, args, file, source) {
     if (args.length && args[0] != "test") throw new Error(`run() with args ${JSON.stringify(args)}: a Worker runs a program, or its tests (args: ["test", ...])`);
     const how = await ctx.program(id, { path, source, test: args[0] == "test", json: args.includes("--json") });
     if (!how) throw new Error(`run(${source != null ? "a source" : file}): not compiled ahead of time. The build runs the tests to find the programs they run(); one that changes from run to run can't be known`);
-    const fut = await createFut({ ...futOptions({ wasm: ctx.wasm, read, write, run: (a, f, s) => runChild(ctx, a, f, s), interp: ctx.interp, tryModule: ctx.tryModule }), ...how, seed });
+    const wika = await createWika({ ...wikaOptions({ wasm: ctx.wasm, read, write, run: (a, f, s) => runChild(ctx, a, f, s), interp: ctx.interp, tryModule: ctx.tryModule }), ...how, seed });
     const fi = args.indexOf("--filter");
-    code = args[0] == "test" ? await fut.test(path, args.includes("--json"), fi > 0 ? args[fi + 1] : "") : await fut.run(path, false);
-  } catch (e) { err.push(`fut: ${e?.message ?? e}\n`); }
+    code = args[0] == "test" ? await wika.test(path, args.includes("--json"), fi > 0 ? args[fi + 1] : "") : await wika.run(path, false);
+  } catch (e) { err.push(`wika: ${e?.message ?? e}\n`); }
   return { code, out: out.join(""), err: err.join(""), timedOut: false };
 }
 const bundleCtx = (bundle) => ({  // a bundle compiled ahead of time
   wasm: bundle.wasm, tryModule: bundle.tryModule, read: (p) => (p in bundle.files ? enc.encode(bundle.files[p]) : null),
   program: (id) => (bundle.children?.[id] ? compiledProgram(bundle, bundle.children[id]) : null),
 });
-// createFut's options for a program compiled ahead of time (a test file, or a program one runs): fut_init's modules
+// createWika's options for a program compiled ahead of time (a test file, or a program one runs): wika_init's modules
 // and the patch's, the uploaded ones, and a compiler that replays its compile.
 export const compiledProgram = (bundle, c) => ({
   module: uploadedModule(bundle.modules), moduleByKey: (k) => bundle.modules[k] ?? missing(k), importModule: jsModule(bundle),
@@ -81,9 +81,9 @@ const jsModule = (bundle) => async (p) => {  // a JavaScript module an extern co
   return bundle.jsModules[p];
 };
 const uploadedModule = (modules) => (b) => modules[moduleKey(b)] ?? missing(moduleKey(b));
-const missing = (k) => { throw new Error(`${/^patch /.test(k) ? k : `module ${k}`} is not in the bundle: rebuild it with web/worker.mjs (did fut.wasm or fut.js change?)`); };
+const missing = (k) => { throw new Error(`${/^patch /.test(k) ? k : `module ${k}`} is not in the bundle: rebuild it with web/worker.mjs (did wika.wasm or wika.js change?)`); };
 
-// A compiler for createFut (opts.compiler) that replays one compile done at build time (c: compiled, with its patch's
+// A compiler for createWika (opts.compiler) that replays one compile done at build time (c: compiled, with its patch's
 // bytes): the patch, and what it printed. A program compiled ahead of time doesn't reload, and has no REPL.
 export const replayCompiler = (c) => (write) => {
   const say = (o) => { if (o?.out) write(1, o.out); if (o?.err) write(2, o.err); };
@@ -112,23 +112,23 @@ const logLine = (fd, l) => (fd == 2 ? console.error(l) : console.log(l));
 // that is allowed (Node and browsers).
 export async function openWorkerProgram(bundle, log = logLine) {
   const errors = [];
-  const fut = await createFut({
-    ...futOptions({ wasm: bundle.wasm, read: () => null, module: uploadedModule(bundle.modules), tryModule: bundle.tryModule,
+  const wika = await createWika({
+    ...wikaOptions({ wasm: bundle.wasm, read: () => null, module: uploadedModule(bundle.modules), tryModule: bundle.tryModule,
       write: lineWriter((fd, line) => { if (fd === 2) errors.push(line); log(fd, line); }) }),
     moduleByKey: (k) => bundle.modules[k] ?? missing(k),  // (startup's modules have bytes; the patch names its own)
     heapMB: bundle.heapMB, std: "/std", importModule: jsModule(bundle),
   });
-  if (!await fut.applyPatch(bundle.patch, true)) throw new Error(`${bundle.serve.main} did not start:\n${errors.join("\n")}`);
-  return fut;
+  if (!await wika.applyPatch(bundle.patch, true)) throw new Error(`${bundle.serve.main} did not start:\n${errors.join("\n")}`);
+  return wika;
 }
 
 export async function readProgramBundle(base, bytes) {
   const read = path => bytes(new URL(path, base));
   const b = JSON.parse(dec.decode(await read("bundle.json")));
-  if (!b.library) throw new Error("expected a Fut library bundle");
+  if (!b.library) throw new Error("expected a Wika library bundle");
   const compile = async path => WebAssembly.compile(await read(path));
   const [wasm, tryModule, modules, patch, jsModules] = await Promise.all([
-    compile("fut.wasm"), compile("try.wasm"),
+    compile("wika.wasm"), compile("try.wasm"),
     Promise.all(b.modules.map(async key => [key, await compile(`m/${key}.wasm`)])),
     read("patch.bin"),
     Promise.all(b.jsFiles.map(async path => [path, await import(new URL(path.slice(1), base))])),
@@ -138,28 +138,28 @@ export async function readProgramBundle(base, bytes) {
 
 export function createWorker(bundle) {
   setHeapMB(bundle.heapMB);
-  let served = null;  // the serve program's instance, created by the first request: { fut, failed }
+  let served = null;  // the serve program's instance, created by the first request: { wika, failed }
 
   async function bootServe() {  // from its patch, as a library (the build checked it defines serve)
-    try { return { fut: await openWorkerProgram(bundle) }; }
+    try { return { wika: await openWorkerProgram(bundle) }; }
     catch (e) { return { failed: e?.message ?? String(e) }; }
   }
 
   async function serve(request) {
-    if (!bundle.serve) return new Response("this bundle has no program to serve requests (only tests: /__fut/test)\n", { status: 404 });
+    if (!bundle.serve) return new Response("this bundle has no program to serve requests (only tests: /__wika/test)\n", { status: 404 });
     served ??= bootServe();
     const s = await served;
     if (s.failed) return console.error(s.failed), new Response(s.failed + "\n", { status: 500 });
     const req = { method: request.method, url: request.url, headers: Object.fromEntries(request.headers), body: await request.text() };
     let v;
-    try { v = await s.fut.apply("serve", [req]); } catch (e) {
-      console.error("runtime error: " + (e instanceof FutError ? e.text : e?.stack ?? e));
+    try { v = await s.wika.apply("serve", [req]); } catch (e) {
+      console.error("runtime error: " + (e instanceof WikaError ? e.text : e?.stack ?? e));
       return new Response("internal error\n", { status: 500 });
     }
     return toResponse(v);
   }
 
-  // Each test file runs in a fresh instance, as `fut test --json` would run it; the response is its lines (each
+  // Each test file runs in a fresh instance, as `wika test --json` would run it; the response is its lines (each
   // file's summary gets "file"), then a summary of them all. Query (GET) or JSON body (POST): file (repeatable) or
   // files, to run some of the bundle's files (by path below /app, or name); filter, to run the tests whose names
   // contain it.
@@ -185,29 +185,29 @@ export function createWorker(bundle) {
   return {
     async fetch(request, env) {
       const path = new URL(request.url).pathname;
-      // A deployed test bundle with the secret FUT_TOKEN answers only requests that carry it (each costs CPU time).
-      if (bundle.tests?.length && env?.FUT_TOKEN && !sameText(request.headers.get("authorization") ?? "", "Bearer " + env.FUT_TOKEN))
+      // A deployed test bundle with the secret WIKA_TOKEN answers only requests that carry it (each costs CPU time).
+      if (bundle.tests?.length && env?.WIKA_TOKEN && !sameText(request.headers.get("authorization") ?? "", "Bearer " + env.WIKA_TOKEN))
         return new Response("unauthorized\n", { status: 401 });
-      if (path == "/__fut/test" && bundle.tests?.length) return runTests(request);
-      if (path == "/__fut/tests" && bundle.tests?.length)
+      if (path == "/__wika/test" && bundle.tests?.length) return runTests(request);
+      if (path == "/__wika/tests" && bundle.tests?.length)
         return Response.json(bundle.tests.map((t) => ({ file: t.main, tests: t.names })));
       return serve(request);
     },
   };
 }
 
-// One test file in a fresh instance: its `fut test --json` lines and exit status (2: did not compile).
+// One test file in a fresh instance: its `wika test --json` lines and exit status (2: did not compile).
 export function runTestFile(bundle, t, filter) {
   return testIn(bundleCtx(bundle), compiledProgram(bundle, t), t.main, filter);
 }
-async function testIn(ctx, how, main, filter) {  // how: createFut's options for the compiled test file
+async function testIn(ctx, how, main, filter) {  // how: createWika's options for the compiled test file
   const out = [], errs = [], write = (fd, b) => (fd == 1 ? out.push(dec.decode(b)) : errs.push(dec.decode(b)));
   const t = { main };
   let status;
   try {
     const run = (a, f, s) => runChild(ctx, a, f, s);
-    const fut = await createFut({ ...futOptions({ wasm: ctx.wasm, read: ctx.read, write, run, interp: ctx.interp, tryModule: ctx.tryModule }), ...how });
-    status = await fut.test(t.main, true, filter || "");
+    const wika = await createWika({ ...wikaOptions({ wasm: ctx.wasm, read: ctx.read, write, run, interp: ctx.interp, tryModule: ctx.tryModule }), ...how });
+    status = await wika.test(t.main, true, filter || "");
   } catch (e) {
     out.push(JSON.stringify({ type: "error", file: t.main, message: "internal error: " + (e?.message ?? e), trace: "" }) + "\n"), (status = 1);
   }
@@ -215,19 +215,19 @@ async function testIn(ctx, how, main, filter) {  // how: createFut's options for
   return { status, lines: out.join("").split("\n").filter(Boolean) };
 }
 
-// The interpreting Worker: one static bundle (fut.wasm and the try_call module, both uploaded) that compiles and runs
+// The interpreting Worker: one static bundle (wika.wasm and the try_call module, both uploaded) that compiles and runs
 // whatever the request sends, interpreting the code it compiles (src/interp.cpp). POST /run with JSON
-//   { files: { "path": text, ... }, tests: ["path", ...], filter }   -> each test file's `fut test --json` lines, then
-//                                                                      a summary (as /__fut/test)
+//   { files: { "path": text, ... }, tests: ["path", ...], filter }   -> each test file's `wika test --json` lines, then
+//                                                                      a summary (as /__wika/test)
 //   { files, main: "path", }                                         -> { code, out, err }: the program run
-// Paths are relative (fut sees them below /app). With the secret FUT_TOKEN set (wrangler secret put FUT_TOKEN), every
+// Paths are relative (wika sees them below /app). With the secret WIKA_TOKEN set (wrangler secret put WIKA_TOKEN), every
 // request must carry "authorization: Bearer <token>": the Worker runs any code it is sent.
 export function createInterpWorker({ wasm, tryModule }) {
   return {
     async fetch(request, env) {
       const path = new URL(request.url).pathname;
       if (request.method == "GET" && env?.PAGES && !path.startsWith("/kv/")) return page(env.PAGES, path);  // public: pages others put there
-      if (env?.FUT_TOKEN && !sameText(request.headers.get("authorization") ?? "", "Bearer " + env.FUT_TOKEN))
+      if (env?.WIKA_TOKEN && !sameText(request.headers.get("authorization") ?? "", "Bearer " + env.WIKA_TOKEN))
         return new Response("unauthorized\n", { status: 401 });
       if (path.startsWith("/kv/") && env?.PAGES) {  // GET or PUT /kv/<key>: a JSON document (a swarm's control and scenarios)
         const key = "kv:" + path.slice(4).replace(/[^\w.:-]/g, "");
@@ -263,7 +263,7 @@ export function createInterpWorker({ wasm, tryModule }) {
   };
 }
 // Pages: with a KV namespace bound as PAGES, GET /<name> serves the HTML stored under name ("/": index), which an
-// authorized PUT /pages/<name> stores. A swarm publishes its dashboard this way (swarm.fut, SWARM_DASH_URL). GET and
+// authorized PUT /pages/<name> stores. A swarm publishes its dashboard this way (swarm.wika, SWARM_DASH_URL). GET and
 // PUT /kv/<key> (authorized) read and write JSON documents: the dashboard writes a swarm's control there, the swarm reads it.
 async function page(kv, path) {
   const name = path.slice(1).replace(/[^\w.-]/g, "") || "index", html = await kv.get(name);

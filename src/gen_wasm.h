@@ -1,4 +1,4 @@
-// WebAssembly code generator: the same parser drives it as drives gen_a64.h. Each fut function becomes a wasm
+// WebAssembly code generator: the same parser drives it as drives gen_a64.h. Each wika function becomes a wasm
 // function (window pointer) -> value; wasm.cpp packs a compile's functions into one module and installs them in the
 // shared function table, which is what calls go through, so a reload is a table update.
 // Values a collection must see live in memory: locals in the frame (on the shadow stack, which the GC scans), the
@@ -60,7 +60,7 @@ struct Gen : CState {
   void isPtr(u32 r, bool eq) { get(R0 + r), tagBits(true), i64c(0x3fff), op(eq ? I64_EQ : I64_NE); }
   void truthy() { get(R0), i64c(1), op(I64_OR), i64c((int64_t)FALSE_), op(I64_NE); }  // not nil, not false
   void callTable(u32 type) { op(CALL_INDIRECT), u(type), u(0); }  // the table index is on the stack
-  // Fut code keeps its stack pointer in FP (a parameter derived), not in the C++ global __stack_pointer: it
+  // Wika code keeps its stack pointer in FP (a parameter derived), not in the C++ global __stack_pointer: it
   // writes the global only on the way into C++ (helpers), so C++ frames go below this one.
   void syncSp() { get(FP), op(GLOBAL_SET), u(0); }
   // Helper arguments: in r0.., or set by karg / warg just before the call (no trip through a register).
@@ -163,7 +163,7 @@ struct Gen : CState {
       vmb(), get(F->effHome), mem(I64_STORE, 3, vo(&vm->allowed));
       vmb(), get(F->effHome + 1), op(I32_WRAP), mem(I32_STORE, 2, vo(&vm->who));
     }
-    if (F->profHome >= 0) helper(H_PROFOUT);  // fut --profile: off the shadow stack (r0: the result)
+    if (F->profHome >= 0) helper(H_PROFOUT);  // wika --profile: off the shadow stack (r0: the result)
     get(R0), op(ENDOP);
     Code& k = F->k;
     std::vector<uint8_t> body = std::move(k.c);
@@ -324,7 +324,7 @@ struct Gen : CState {
   void bodyBegin(Loop&) { open(BLOCK); }
   void contHere(Loop&) { close(); }
   void loopBack(Loop& lp) { if (stepsOn) fuel(); profLoop(), loopCount(lp), poll(), br(BR, lp.depth + 1); }
-  // fut --profile (profile.cpp): a back-edge adds 1 to its function's iters (atomically where isolates share memory)
+  // wika --profile (profile.cpp): a back-edge adds 1 to its function's iters (atomically where isolates share memory)
   void profLoop() {
     if (!F->profIters) return;
     int32_t at = (int32_t)(uintptr_t)F->profIters;
@@ -378,7 +378,7 @@ struct Gen : CState {
   void jump(Loop& lp, bool brk) { br(BR, brk ? lp.depth : lp.depth + 2); }
   void continueUnless(Loop& lp, Cond&) { op(I32_EQZ), br(BR_IF, lp.depth + 2, UNLIKELY); }  // to the continue target if c is false
   void leaveTries(size_t) {}  // wasm try blocks are structured: leaving one needs nothing
-  // block $done { block $catch (result i64) { try_table (catch $fut -> $catch) { body } br $done } e = it; reset sp; ... }
+  // block $done { block $catch (result i64) { try_table (catch $wika -> $catch) { body } br $done } e = it; reset sp; ... }
   // A frame slot keeps vm->txn at entry: the handler rolls back the transactions opened since (rt_txunwind). Four
   // more keep the effect state (vm->allowed, vm->hstack, vm->who, vm->inv), which the handler puts back.
   void effSlot(int s, u32 at, bool w32) { base(s), vmb(), mem(w32 ? I32_LOAD : I64_LOAD, w32 ? 2 : 3, at), w32 ? op(I64_EXTEND_U) : void(), mem(I64_STORE, 3, off(s)); }
@@ -587,7 +587,7 @@ struct Gen : CState {
       op(I32_EQZ), open(IF, VOID, UNLIKELY), karg(1, (int64_t)t), karg(2, site), helper(H_TYPECHK), close();
       return;
     }
-    if (ObjCheck c = objCheck(t); c.kind) {  // a buffer, a list or map that keeps its type: inline (fut.h)
+    if (ObjCheck c = objCheck(t); c.kind) {  // a buffer, a list or map that keeps its type: inline (wika.h)
       isPtr(0, true), open(IF, I32, LIKELY);
       if (c.cls) {
         addr(0), mem(I32_LOAD8_U, 0, 0), i32c((int32_t)K::Inst), op(I32_EQ), open(IF, I32, LIKELY);
@@ -712,7 +712,7 @@ struct Gen : CState {
     barg(0, box((Obj*)fn)), karg(1, n), warg(2, base), helper(H_CLOSURE), F->depth = base;
     if (inl) close();
   }
-  void traceTouch(uint64_t*) {}  // fut test --changed records traces natively only
+  void traceTouch(uint64_t*) {}  // wika test --changed records traces natively only
   // Each function counts its calls; at HOT, rt_hot(tier, its arguments, how many) sees which are numbers and calls tierUp.
   void hotCounter(void* tier, int first, const std::vector<int>& homes) {
     // No declared parameters, nothing to speculate on: tier 2 would only move the body to a module of its own,

@@ -34,7 +34,7 @@ struct Gen : CState {
   std::vector<std::string> inlinedNames; // the functions inlined (a reload of one retires this code)
   int line() const { return (pinLine ? pinLine : prev.line) | (inls.empty() ? 0 : inls.back().tag); }
   bool canInline(const std::string&) const {
-    static const bool off = ::optSwitch("FUT_OPT_NOINLINE");
+    static const bool off = ::optSwitch("WIKA_OPT_NOINLINE");
     if (off || pass != 1 || generic || !(inls.empty() ? speculate : inls.front().speculate) || inls.size() >= 2) return false;
     return true;  // (a recursive function too: inlined in itself twice deep, it makes a quarter of the calls)
   }
@@ -81,7 +81,7 @@ struct Gen : CState {
   int pass = 1, seq = 0;
   bool generic = false;  // pass 2 has begun
   std::map<int, std::vector<int>> targets;  // tick -> the guards' failing edges that resume there
-  bool speculate = !::optSwitch("FUT_OPT_NOSPEC");
+  bool speculate = !::optSwitch("WIKA_OPT_NOSPEC");
   void tick() {
     if (noTick) return;
     int k = seq++;
@@ -107,7 +107,7 @@ struct Gen : CState {
   }
   // Deopt feedback: a check that keeps failing (tierDeopt counts them by tick) has its code retired and compiled again
   // with nothing speculated at that tick (Tier::noSpec)
-  bool deoptOn = !::optSwitch("FUT_OPT_NODEOPT");
+  bool deoptOn = !::optSwitch("WIKA_OPT_NODEOPT");
   bool unspec = false;  // speculate is off for this tick alone
   bool numVal(int v) {
     v = fn.R(v);
@@ -251,7 +251,7 @@ struct Gen : CState {
     if (h == H_ITER) {
       fn.line = line();
       tick();  // (both passes: where a check of the list resumes, pass 2 then asking the helper)
-      if (int et = bufType(indexEt) && !::optSwitch("FUT_OPT_NODECLBUF") ? indexEt : 0) return iterBuf(et);
+      if (int et = bufType(indexEt) && !::optSwitch("WIKA_OPT_NODECLBUF") ? indexEt : 0) return iterBuf(et);
       if (pass == 1 && speculate) return iterList();
     }
     ir::Ins c{.op = ir::HELPER, .sub = (uint8_t)h, .args = {rd(0)}};
@@ -325,13 +325,13 @@ struct Gen : CState {
     add({.op = ir::POLL});
   }
   void fuel() { add({.op = ir::FUEL}); }  // (only loopBack and the entry: tier 1 counts in its prologue)
-  void traceTouch(uint64_t* mark) {  // fut test: *mark = mark (it ran), as tier 1
+  void traceTouch(uint64_t* mark) {  // wika test: *mark = mark (it ran), as tier 1
     fn.line = line();
     int m = add({.op = ir::CONST, .ty = ir::ANY, .k = (int64_t)(uintptr_t)mark});
     add({.op = ir::SETSLOT, .a = m, .b = m, .k = 0});
   }
   void hotCounter(void*, int, const std::vector<int>&) { no("a hot counter"); }
-  void profIn(u32) { no("profile counters"); }  // (fut --profile turns tier 2 off)
+  void profIn(u32) { no("profile counters"); }  // (wika --profile turns tier 2 off)
   void profCatch() {}
   void profLine(int) {}
   std::vector<int> rets;  // with a result type or exit checks, returns go to one exit that runs them (finish)
@@ -388,7 +388,7 @@ struct Gen : CState {
     if (profilePass == PASS_WALL) optNotes(k);
     return k;
   }
-  // fut perf (std/tools/perf.fut), from the wall pass: what this optimized code still does on its usual way (not its cold
+  // wika perf (std/tools/perf.wika), from the wall pass: what this optimized code still does on its usual way (not its cold
   // blocks, nor the generic copy), by source line, one record for each function its lines come from (itself and what it
   // inlined): "code", the lines it has code for; "alloc", line:kind where it may still allocate (new: an instance or
   // vector it made and kept, as it escapes; call: a call it didn't inline, or a builtin's; list, map, closure, format:
@@ -1143,7 +1143,7 @@ struct Gen : CState {
       if (L.home < F->depth && pass == 1 && speculate) {  // a vector (declared, or vecNf(...) made it): unboxed here too
         uint64_t r = L.ty ? typeResolve(L.ty) : 0;
         int n = (r & 15) == TY_BUF && char(r >> 8) == 'f' && !(r & TY_OPT) ? int(r >> 16 & 255) : !L.ty ? L.vec : 0;
-        if (((n >= 2 && n <= 4) || n == F32_LANES) && !::optSwitch("FUT_OPT_NOVECBOX")) {
+        if (((n >= 2 && n <= 4) || n == F32_LANES) && !::optSwitch("WIKA_OPT_NOVECBOX")) {
           int v = fn.read(hv(L.home));
           if (vecCan(v, n)) fn.write(hv(L.home), vecMake(vecComps(v, n)));
           continue;
@@ -1247,7 +1247,7 @@ struct Gen : CState {
   // loop (what reaches its back-edge), which then hoists nothing (sieve, nbody: 15% slower). And only in OSR's code
   // (a call that stays in its loops, what this is for): j's way in from pass 2 takes away from pass 1's code after
   // it what came before it (that a list is one: a for-in over it then dispatches on its kind, nbody 13% slower).
-  bool reentryOn = !::optSwitch("FUT_OPT_NOREENTRY");
+  bool reentryOn = !::optSwitch("WIKA_OPT_NOREENTRY");
   std::map<int, int> reentryJ;              // pass 1: a loop's tick -> the block before its top
   std::map<const Loop*, int> reentryAt;     // pass 2: a loop pass 1 has too -> that block
   int loopNest = 0;                         // the loops open around this point (inlined callees' too)
@@ -1400,7 +1400,7 @@ struct Gen : CState {
       return {IC{h, (uint64_t)slot}};
     }
     std::vector<IC> cs{c};
-    if (::optSwitch("FUT_OPT_NOPOLY")) return cs;
+    if (::optSwitch("WIKA_OPT_NOPOLY")) return cs;
     for (const IC& p : polyIC(s.ic)) {
       if (p.key == c.key) continue;
       if (!usable(p)) return {c};
@@ -1516,7 +1516,7 @@ struct Gen : CState {
 #if __wasm__
     return (void)set, (void)n, 0;
 #else
-    static const bool off = ::optSwitch("FUT_OPT_NOBUF");
+    static const bool off = ::optSwitch("WIKA_OPT_NOBUF");
     if (off || pass != 1 || !speculate || !indexFeedback || n >= indexFeedback->size()) return 0;
     int ic = (*indexFeedback)[n];
     if (!ic || vm->ics[ic].key != 0) return 0;
@@ -1530,7 +1530,7 @@ struct Gen : CState {
   // (so they can leave loops).
   int declaredBuf(bool set, int& word) {
     int et = indexEt;
-    if (!bufType(et) || ::optSwitch("FUT_OPT_NODECLBUF")) return 0;
+    if (!bufType(et) || ::optSwitch("WIKA_OPT_NODECLBUF")) return 0;
     if (!set || et == 'd' || et == 'f') return et;
     // Reuse the raw word from a fixed-width expression when the store cannot overflow.
     const ir::Ins& val = fn.ins[fn.R(rd(2))];
@@ -1723,7 +1723,7 @@ struct Gen : CState {
     }
     if (numFast && numVal(v)) return;
     if (ObjCheck c = objCheck(t); c.kind && (c.et < 0 || bufType(c.et))) {
-      // a buffer of those numbers, or a list or map that passed this type before and keeps it (fut.h): inline, the
+      // a buffer of those numbers, or a list or map that passed this type before and keeps it (wika.h): inline, the
       // helper on a cold way for anything else (it raises, or takes a list or map that fits)
       std::vector<int> bad;
       if (c.cls) bad.push_back(fn.branch({.sub = ir::C_CLASS, .a = v, .k = (int64_t)c.cls}));

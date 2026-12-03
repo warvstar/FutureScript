@@ -1,4 +1,4 @@
-We now ship from several warehouses, and an order may have to go out in more than one parcel when no single warehouse has everything. Each parcel pays its own shipping. Please add this to main.fut (none of it pub):
+We now ship from several warehouses, and an order may have to go out in more than one parcel when no single warehouse has everything. Each parcel pays its own shipping. Please add this to main.wika (none of it pub):
 
 1. A class `Warehouse` that knows how many units of each SKU it holds:
    - constructor `Warehouse(name: str)`, a field `name: str`, starting with no stock;
@@ -22,4 +22,4 @@ We now ship from several warehouses, and an order may have to go out in more tha
 
    with the SKUs in the shipment's order, separated by ", ", <weight> formatted with formatKg and <cost> with formatMoney. For example "East: TEE-S x1, LAMP x1 (1.78 kg, $8.99)" or "West: MUG-BLU x1 (350 g, $4.99)".
 
-Add tests for it. `fut test main.fut` must pass when you finish.
+Add tests for it. `wika test main.wika` must pass when you finish.

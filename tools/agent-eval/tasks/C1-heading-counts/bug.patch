@@ -1,5 +1,5 @@
---- a/stats.fut
-+++ b/stats.fut
+--- a/stats.wika
++++ b/stats.wika
 @@ -71,6 +71,7 @@
    var words = wordCount(doc)
    if words == 0 { return 0 }

@@ -1,0 +1,2 @@
+// imported both ways: as a module (twice_as.wika) and plainly (twice_plain.wika)
+pub fn twiceMk() { return {n: 1} }

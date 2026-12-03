@@ -1,4 +1,4 @@
-// The public interface of package js 0.3.0 (js.fut), written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of package js 0.3.0 (js.wika), written by `wika api`. `wika test` fails while it is out of date.
 
 pub class AbortController {
   var signal: any = nil
@@ -48,7 +48,7 @@ pub fn async(body: fn): Promise
 // JS x.at(i): negative counts from the end; out of range: nil.
 pub fn at(x: any, i: num): any !
 
-// JS x[i] of a list, str or array-like map: nil out of range (fut throws) or for an index that isn't a whole number.
+// JS x[i] of a list, str or array-like map: nil out of range (wika throws) or for an index that isn't a whole number.
 pub fn at0(x: any, i: any): any !
 
 pub fn atan(x: num): num !
@@ -93,7 +93,7 @@ pub fn bufferText(b: any, enc?: any): str
 // JS a ^ b.
 pub fn bxor(a: num, b: num): num !
 
-// What JS `catch (e)` binds: a thrown(v)'s v; a fut error (a str) as an Error (a TypeError for what JS raises one
+// What JS `catch (e)` binds: a thrown(v)'s v; a wika error (a str) as an Error (a TypeError for what JS raises one
 // for: a field of nil, a call of a non-function, an operator on the wrong types); anything else as it is.
 pub fn caught(e: any): any
 
@@ -148,7 +148,7 @@ pub fn decodeURI(s: any): str
 
 pub fn decodeURIComponent(s: any): str
 
-// An object literal's fields that TS says may be undefined, left out where they hold nil: fut's nil is JS's undefined
+// An object literal's fields that TS says may be undefined, left out where they hold nil: wika's nil is JS's undefined
 // and its null, and JSON.stringify writes {"k": null} for a null but leaves an undefined field out. The translator
 // names them ({k: x} with x: T | undefined, x?.y, an optional member); m.k still reads nil.
 // (Object.keys(m) doesn't list them, where JS would.)
@@ -172,7 +172,7 @@ pub fn entries(x: any): list !
 // A translated program's entry module says first which file it is: process.argv[1].
 pub fn entry(file: str)
 
-// JS's Error: name, message, cause. A caught fut error (a str) becomes one through caught(e).
+// JS's Error: name, message, cause. A caught wika error (a str) becomes one through caught(e).
 pub class Error {
   var cause: any = nil
   var message: str = ""
@@ -198,7 +198,7 @@ pub fn exp(x: num): num !
 // A call of a function value with JS's leniency: arguments past the ones f takes are dropped.
 pub fn fcall(f: any, ...args): any
 
-// JS fetch(input, init) (fetch_, as fut has a fetch): a Promise of a Response; a network failure rejects with TypeError("fetch failed"), an abort
+// JS fetch(input, init) (fetch_, as wika has a fetch): a Promise of a Response; a network failure rejects with TypeError("fetch failed"), an abort
 // with the signal's reason. Without a signal that times out, it waits as long as Node's does (300 s for an answer).
 pub fn fetch_(input: any, init?: any): Promise
 
@@ -366,7 +366,7 @@ pub fn min(...xs): num !
 // JS new Array(n) (n nils) or new Array(a, b, ...) (those items).
 pub fn newArray(...xs): list !
 
-// JS s.normalize(): s (fut strs aren't normalized).
+// JS s.normalize(): s (wika strs aren't normalized).
 pub fn normalize(s: str, form?: str): str !
 
 // A number as JS writes it: NaN, Infinity, 0 for -0, 1e+21.
@@ -414,7 +414,7 @@ pub class Process {
   fn kill(pid: num, sig?: any): bool
   fn listen()
   fn off(ev: str, f: any): any
-  // process.on("SIGINT", f): fut's waitSignal in the background (it doesn't keep the program running, as in Node).
+  // process.on("SIGINT", f): wika's waitSignal in the background (it doesn't keep the program running, as in Node).
   // A signal with no listener left ends the program as it would have. Other events ("exit", ...) aren't sent.
   fn on(ev: str, f: fn): any
   fn once(ev: str, f: fn): any
@@ -519,7 +519,7 @@ pub class RegExp {
   fn toString(): str
 }
 
-// JS a % b: the remainder takes a's sign (fut's % takes b's).
+// JS a % b: the remainder takes a's sign (wika's % takes b's).
 pub fn rem(a: num, b: num): num !
 
 // JS delete o[k] (a map's entry): true.
@@ -660,7 +660,7 @@ pub class SyntaxError : Error {
 
 pub fn tan(x: num): num !
 
-// What JS `throw v` throws: v itself, but a str in a box, so caught() can tell it from a fut error.
+// What JS `throw v` throws: v itself, but a str in a box, so caught() can tell it from a wika error.
 pub fn thrown(v: any): any !
 
 pub class Timeout {
@@ -712,7 +712,7 @@ pub fn trimStart(s: str): str !
 
 pub fn trunc(x: num): num !
 
-// JS truthiness: nil, false, 0, NaN and "" are falsy (fut's: only nil and false).
+// JS truthiness: nil, false, 0, NaN and "" are falsy (wika's: only nil and false).
 pub fn truthy(x: any): bool !
 
 pub class TypeError : Error {
@@ -722,7 +722,7 @@ pub class TypeError : Error {
 // JS typeof x: "undefined" (nil, for null too), "boolean", "number", "string", "function" (classes too), "object".
 pub fn typeof(x: any): str !
 
-// JS Uint8Array, as fut's u8s: new Uint8Array(n | list | u8s).
+// JS Uint8Array, as wika's u8s: new Uint8Array(n | list | u8s).
 pub fn Uint8Array(x?: any): any
 
 // JS l.unshift(...xs): xs put in front; the new length.

@@ -1,19 +1,19 @@
-// fut --profile out.prof: exact counts per function, the same natively and in wasm, and the same every run.
+// wika --profile out.prof: exact counts per function, the same natively and in wasm, and the same every run.
 //
 // With profOn, every function's code counts its calls (rt_profIn, at its entry), its loops' iterations (an add to
 // its iters word at each back-edge: gen_a64.h / gen_wasm.h profLoop) and the objects allocated while it is the
-// innermost fut function running (its self allocations, builtins it calls included): a shadow stack of the
+// innermost wika function running (its self allocations, builtins it calls included): a shadow stack of the
 // functions running, per isolate, and the allocator's exact count (gcAllocations) read at each entry and exit.
 // Tier 2 is off (noTier), so these are tier 1's counts: optimized code inlines and moves work, and the counts
 // would depend on when the sampler happened to tier a function up.
 //
-// Entries are kept by file, name and the hash of the declaration's lines (fut map's "hash"), so a reload that keeps a
+// Entries are kept by file, name and the hash of the declaration's lines (wika map's "hash"), so a reload that keeps a
 // function reuses its counts, and one that changes it starts an entry of its own. A lambda is named by its
 // owner and line ("draw@12") and keeps its entry across reloads of its owner.
 //
 // What it doesn't follow: a fiber's yield (the shadow stack is the isolate's, so after a switch the
-// allocations go to whatever was pushed last), and an error a builtin catches (fut code's catches put the stack back).
-#include "fut.h"
+// allocations go to whatever was pushed last), and an error a builtin catches (wika code's catches put the stack back).
+#include "wika.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -54,7 +54,7 @@ struct Entries {
   size_t size() const { return n.load(std::memory_order_acquire); }
   Entry& add() {
     size_t i = n.load(std::memory_order_relaxed);
-    if (i / CHUNK >= CHUNKS) fprintf(stderr, "fut: --profile: too many functions\n"), abort();
+    if (i / CHUNK >= CHUNKS) fprintf(stderr, "wika: --profile: too many functions\n"), abort();
     if (!chunk[i / CHUNK]) chunk[i / CHUNK] = new Entry[CHUNK];
     return chunk[i / CHUNK][i % CHUNK];
   }
@@ -72,7 +72,7 @@ ISO_LOCAL(shadow);
 
 uint64_t topAllocs;
 bool timing;  // --pass time
-std::set<std::string> timed;  // its functions' names  // allocations while no fut function ran (the program's top level, and builtins it called directly)
+std::set<std::string> timed;  // its functions' names  // allocations while no wika function ran (the program's top level, and builtins it called directly)
 
 // Allocation sites (the counts pass): each object the isolate makes, by the function and line running when it was
 // made and what it is, and of those, how many a collection found still reachable (survived) after they were made.
@@ -172,7 +172,7 @@ V rt_profTo(uint64_t depth, V caught) {  // a catch: the functions the error lef
 }
 }  // namespace
 
-// FNV-1a over lines line..end of src, as written: a declaration's version (fut map --json's "hash")
+// FNV-1a over lines line..end of src, as written: a declaration's version (wika map --json's "hash")
 std::string lineHash(std::string_view src, int line, int end) {
   size_t a = 0;
   for (int l = 1; l < line && a != std::string_view::npos; l++) a = src.find('\n', a), a = a == std::string_view::npos ? a : a + 1;
@@ -230,7 +230,7 @@ static std::string jsonStr(const std::string& s) {
   }
   return o + "\"";
 }
-static std::string declFields(const std::string& file, const std::string& name) {  // as fut map keys it, when known
+static std::string declFields(const std::string& file, const std::string& name) {  // as wika map keys it, when known
   auto it = decls.find(file + '\0' + name);
   if (it == decls.end()) return "";
   const FnDeep& d = it->second;
@@ -307,7 +307,7 @@ namespace {
 struct FrameRec { double ms; uint64_t steps, allocs; };
 std::vector<FrameRec> frameRecs;
 std::vector<std::string> frameStates;  // with --evidence: each frame's end state
-// counters: what a library or program counts (profileCount, fut_profile_add): bytes uploaded to the GPU, readbacks,
+// counters: what a library or program counts (profileCount, wika_profile_add): bytes uploaded to the GPU, readbacks,
 // draws. Each frame's (those it counted) and in all; a name ending in Us is a time in microseconds, so not exact.
 constexpr int NC = 64;
 char counterNames[NC][40];
@@ -411,11 +411,11 @@ void profileAdd(int id, int64_t n) {
 #else
 #define PROFILE_EXPORT(name) extern "C" __attribute__((visibility("default"), used))
 #endif
-// for libraries outside fut (std/gpu's futgpu.cpp finds them with dlsym; gpu.js through fut.js)
-PROFILE_EXPORT(fut_profile_counter) int fut_profile_counter(const char* name) { return profileCounter(name); }
-PROFILE_EXPORT(fut_profile_add) void fut_profile_add(int id, int64_t n) { profileAdd(id, n); }
-PROFILE_EXPORT(fut_profile_frame) uint32_t fut_profile_frame() { return frameNow.load(std::memory_order_relaxed); }  // (the frame under way)
-PROFILE_EXPORT(fut_profile_event) void fut_profile_event(const char* kind, const char* name, double us) { profileEvent(kind, name, us); }
+// for libraries outside wika (std/gpu's wikagpu.cpp finds them with dlsym; gpu.js through wika.js)
+PROFILE_EXPORT(wika_profile_counter) int wika_profile_counter(const char* name) { return profileCounter(name); }
+PROFILE_EXPORT(wika_profile_add) void wika_profile_add(int id, int64_t n) { profileAdd(id, n); }
+PROFILE_EXPORT(wika_profile_frame) uint32_t wika_profile_frame() { return frameNow.load(std::memory_order_relaxed); }  // (the frame under way)
+PROFILE_EXPORT(wika_profile_event) void wika_profile_event(const char* kind, const char* name, double us) { profileEvent(kind, name, us); }
 static std::string countersJson() {  // the counters' totals
   std::string o;
   for (int i = 0, n = nCounters.load(); i < n; i++)
@@ -562,7 +562,7 @@ namespace {
 std::mutex recordsMu;
 std::string records;  // profileRecord's, a line each
 }  // namespace
-// fut --evidence f: f's results beside its f32 translation's
+// wika --evidence f: f's results beside its f32 translation's
 namespace {
 std::mutex evidenceMu;
 uint64_t evidenceCalls, evidenceDiffer;
@@ -663,12 +663,12 @@ static V n_profileSite() {  // profileSite(): where the code calling this librar
 #endif
   return NIL;
 }
-PROFILE_EXPORT(fut_profile_record) void fut_profile_record(const char* json) {  // a library's record (futgpu.cpp's buffers)
+PROFILE_EXPORT(wika_profile_record) void wika_profile_record(const char* json) {  // a library's record (wikagpu.cpp's buffers)
   if (profilePass < 0 || !json) return;
   std::lock_guard<std::mutex> lock(recordsMu);
   records += std::string(json) + "\n";
 }
-void profileNote(const std::string& json) { fut_profile_record(json.c_str()); }
+void profileNote(const std::string& json) { wika_profile_record(json.c_str()); }
 static V n_profileRecord(V m) {  // profileRecord({type: "parity", ...}): a record of the profile's, as JSON (nothing when not profiling)
   if (profilePass < 0) return NIL;
   if (!is(m, K::Map)) ERR("@argument profileRecord(record) expects a map, got %s", typeName(m));
@@ -686,7 +686,7 @@ static V n_profileCount(V name, V n) {  // profileCount("hits", 3): adds to a co
   memcpy(b, s.data(), s.size()), b[s.size()] = 0;
   return profileAdd(profileCounter(b), (int64_t)num(n)), NIL;
 }
-// ---- fut --ablate f: f's results kept in one run and returned in place of running it in the next ----
+// ---- wika --ablate f: f's results kept in one run and returned in place of running it in the next ----
 namespace {
 std::vector<std::string> kept;  // each call's result, encoded (ablateEncode)
 size_t keptAt;
@@ -762,13 +762,13 @@ static V n_ablateKeep(V r) {
   ablateInside = false, ablateCalls++;
   std::string o;
   if (!encodeKept(o, r, 0))
-    ERR("@argument fut --ablate %s: it returned a %s; ablation keeps numbers, bools, strings, nil, buffers (f32s, ...), and lists and maps of them", ablateName.c_str(), typeName(r));
+    ERR("@argument wika --ablate %s: it returned a %s; ablation keeps numbers, bools, strings, nil, buffers (f32s, ...), and lists and maps of them", ablateName.c_str(), typeName(r));
   kept.push_back(std::move(o));
   return r;
 }
 static V n_ablateNext() {
   ablateInside = false, ablateCalls++;
-  if (keptAt >= kept.size()) ERR("@replay fut --ablate %s: this run called it more often than the run that kept its results (%zu calls): is it pure?", ablateName.c_str(), kept.size());
+  if (keptAt >= kept.size()) ERR("@replay wika --ablate %s: this run called it more often than the run that kept its results (%zu calls): is it pure?", ablateName.c_str(), kept.size());
   KeptReader r{kept[keptAt++]};
   return r.get();
 }
@@ -787,7 +787,7 @@ bool ablateLoad(const std::string& s) {
   }
   return true;
 }
-// ---- fut --causal f: Coz's virtual speedup. While f runs on one isolate, every other isolate pauses s times as long:
+// ---- wika --causal f: Coz's virtual speedup. While f runs on one isolate, every other isolate pauses s times as long:
 // a ticker (every half millisecond, while f runs) has each isolate pay what it owes at its next safepoint, and so
 // do its frames, channel operations and its end. An isolate woken by another was waiting, and would have waited
 // anyway: it is credited, owing nothing from before. The run is then `owed` longer than it would be, so its frames
@@ -877,7 +877,7 @@ void profileInit() {
 // isolates and is on a core at that moment (so it samples CPU time, not waiting). The handler records the
 // interrupted pc and the return addresses up the frame-pointer chain into a ring, and does nothing else (no locks, no
 // allocation); the ticker names them later (codeFrames, under codeMu), before code a reload replaces can be freed.
-// A sample's function is its innermost fut frame (code inlined into another is its own); `native` counts the
+// A sample's function is its innermost wika frame (code inlined into another is its own); `native` counts the
 // samples taken in the runtime (a builtin, the collector, the gpu runner) on that function's behalf. Code runs
 // as it does unprofiled: tier 2, inlining and all. Natively only: wasm can't be interrupted.
 #if !__wasm__
@@ -927,7 +927,7 @@ void onSample(int, siginfo_t*, void* uc) {
 
 struct Agg { uint64_t self = 0, native = 0, total = 0, compile = 0, gc = 0; };
 std::map<std::pair<std::string, std::string>, Agg> fns;  // (file, name)
-std::map<std::pair<std::string, int>, uint64_t> lines;   // (file, line): samples whose innermost fut frame is there
+std::map<std::pair<std::string, int>, uint64_t> lines;   // (file, line): samples whose innermost wika frame is there
 std::map<std::string, uint64_t> stacks;                  // "outer;inner" (names), for flame graphs
 uint64_t taken, outside, compiling, collecting;
 TLS uint8_t* myActivity;

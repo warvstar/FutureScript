@@ -1,16 +1,16 @@
-// Steps: a count of the work fut code does that is the same on every platform and every run, so a limit on it cuts a
+// Steps: a count of the work wika code does that is the same on every platform and every run, so a limit on it cuts a
 // program off at the same point everywhere (a time limit would not). Every loop back-edge and every function entry
 // is one step: JIT code takes it from vm->fuel (gen_a64.h, gen_wasm.h, fuel()) and calls rt_fuel when that goes
 // below zero. Only code compiled with stepsOn counts (up to ~15% natively; a 1 ns wasm loop body, 60%): it goes on, and everything
-// compiled so far recompiles when a program refers to the step-counting builtins, or the host asks (fut_init).
-// Builtins count as the steps of the fut code they call back; their own work is bounded by their input.
+// compiled so far recompiles when a program refers to the step-counting builtins, or the host asks (wika_init).
+// Builtins count as the steps of the wika code they call back; their own work is bounded by their input.
 //
 // budget(n, f) runs f() with at most n steps (or what the enclosing budget has left, if less). Running out raises
 // [budget] at the step that ran out; fuel stays below zero, so a try inside f that catches it raises again at its
 // next step, and only code outside the budget gets past it. Leaving a budget, by returning or by an error, gives
 // the enclosing count back what the budget did not use. The open budgets are a stack: try records save its depth
 // (vm->budgets, next to vm->who), and a catch, a driver (effLeave) or a finished fiber unwinds it to theirs.
-#include "fut.h"
+#include "wika.h"
 #include <cmath>
 
 namespace {

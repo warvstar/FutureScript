@@ -1,6 +1,6 @@
-# A Linux machine to build and test fut on: the sources are mounted at /fut (or copied there).
-#   docker build -t fut-linux tools/linux                      (this machine's arch; --platform linux/amd64 for x86_64)
-#   docker run --rm -v "$PWD":/fut -w /fut fut-linux python3 build.py test
+# A Linux machine to build and test wika on: the sources are mounted at /wika (or copied there).
+#   docker build -t wika-linux tools/linux                      (this machine's arch; --platform linux/amd64 for x86_64)
+#   docker run --rm -v "$PWD":/wika -w /wika wika-linux python3 build.py test
 FROM ubuntu:24.04
 ARG NODE=26.8.1
 RUN apt-get update && apt-get install -y --no-install-recommends \

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>fut</title>
+<title>wika</title>
 <style>
   :root { color-scheme: dark; --bg: #14141c; --fg: #d8d8e0; --dim: #7a7a8c; --err: #ff7a7a; --line: #2a2a38; }
   body { margin: 0; background: var(--bg); color: var(--fg); font: 13px/1.45 ui-monospace, Menlo, monospace; display: flex; flex-direction: column; height: 100vh; }
@@ -36,7 +36,7 @@
 </style>
 </head>
 <body>
-<header><b>fut</b> on WebAssembly<span id="mode"></span> · <span id="file"></span> · edits to the file hot-reload · type to poke the running program</header>
+<header><b>wika</b> on WebAssembly<span id="mode"></span> · <span id="file"></span> · edits to the file hot-reload · type to poke the running program</header>
 <main>
   <div id="ui"></div>
   <canvas id="screen" tabindex="0"></canvas>
@@ -49,16 +49,16 @@
 </main>
 <pre id="problem" hidden role="alert"></pre>
 <script type="module">
-import { createFut, runInInstance } from "/web/fut.js";
+import { createWika, runInInstance } from "/web/wika.js";
 const $ = (id) => document.getElementById(id);
 const out = $("out"), canvas = $("screen"), ctx = canvas.getContext("2d"), gpuCanvas = $("gpu");
 const params = new URLSearchParams(location.search), file = params.get("file");
-// fut-mt.wasm (isolates in parallel, a worker each thread) where the page may share memory (fut serve's headers);
-// ?threads=0: fut.wasm, on this thread; ?threads=n: at most n threads; ?proxy=all|none: see fut.js's proxy option;
-// ?test: run the file's tests (fut test) instead; ?profile (with threads=0): fut --profile's counts, which
-// futProfileReport() returns (docs/profile.md)
+// wika-mt.wasm (isolates in parallel, a worker each thread) where the page may share memory (wika serve's headers);
+// ?threads=0: wika.wasm, on this thread; ?threads=n: at most n threads; ?proxy=all|none: see wika.js's proxy option;
+// ?test: run the file's tests (wika test) instead; ?profile (with threads=0): wika --profile's counts, which
+// wikaProfileReport() returns (docs/profile.md)
 const threads = self.crossOriginIsolated && params.get("threads") != "0";
-$("file").textContent = file ?? "REPL (add ?file=examples/paddle.fut)";
+$("file").textContent = file ?? "REPL (add ?file=examples/paddle.wika)";
 const decoders = { 1: new TextDecoder(), 2: new TextDecoder() };
 function write(fd, bytes) {
   const s = document.createElement("span");
@@ -68,7 +68,7 @@ function write(fd, bytes) {
 }
 // The state inspector: std/ui reports each named state (a top-level one, or a view's: View.name) as it changes.
 const states = new Map();  // name -> its <dd>
-globalThis.__futState = (name, v) => {
+globalThis.__wikaState = (name, v) => {
   const panel = $("state"), dl = panel.querySelector("dl");
   let dd = states.get(name);
   if (v.gone) return void (dd && (dd.previousSibling.remove(), dd.remove(), states.delete(name), (panel.hidden = !states.size)));
@@ -126,27 +126,27 @@ const host = {
     },
   },
 };
-let fut;
+let wika;
 if (threads) {
-  const { startFut } = await import("/web/browser.js");
-  const wasm = new Uint8Array(await (await fetch("/build/fut-mt.wasm")).arrayBuffer());
-  fut = await startFut({ ...host, wasm, poolSize: +params.get("threads") || undefined, proxy: params.get("proxy") ?? undefined });
+  const { startWika } = await import("/web/browser.js");
+  const wasm = new Uint8Array(await (await fetch("/build/wika-mt.wasm")).arrayBuffer());
+  wika = await startWika({ ...host, wasm, poolSize: +params.get("threads") || undefined, proxy: params.get("proxy") ?? undefined });
   $("mode").textContent = ` (threads: ${+params.get("threads") || navigator.hardwareConcurrency})`;
 } else {
-  const wasm = await (await fetch("/build/fut.wasm")).arrayBuffer(), importModule = (p, stamp) => import(p + "?v=" + stamp);
-  const run = runInInstance({ wasm, read, importModule, std: host.std });  // run(): fut in another instance
-  const f = await createFut({ ...host, wasm, read, importModule, stamp: (p) => stamps.get(p) ?? 0, run, profile: params.has("profile") || undefined });
-  if (params.has("profile")) globalThis.futProfileReport = () => f.profileReport();
-  fut = {
+  const wasm = await (await fetch("/build/wika.wasm")).arrayBuffer(), importModule = (p, stamp) => import(p + "?v=" + stamp);
+  const run = runInInstance({ wasm, read, importModule, std: host.std });  // run(): wika in another instance
+  const f = await createWika({ ...host, wasm, read, importModule, stamp: (p) => stamps.get(p) ?? 0, run, profile: params.has("profile") || undefined });
+  if (params.has("profile")) globalThis.wikaProfileReport = () => f.profileReport();
+  wika = {
     run: f.run, line: f.line, type: f.type, test: (file) => f.test(file, false, ""),
     changed: (p) => (stamps.set(p, (stamps.get(p) ?? 0) + 1), f.changed()),
-    key: (c, down) => f.exports.fut_key(c, down),
-    mouse: (x, y, down) => f.exports.fut_mouse(x, y, down),
-    touch: (id, x, y, down) => f.exports.fut_touch(id, x, y, down),
-    screen: (w, h) => f.exports.fut_screen(w, h),
+    key: (c, down) => f.exports.wika_key(c, down),
+    mouse: (x, y, down) => f.exports.wika_mouse(x, y, down),
+    touch: (id, x, y, down) => f.exports.wika_touch(id, x, y, down),
+    screen: (w, h) => f.exports.wika_screen(w, h),
   };
 }
-function read(p) {  // fut reads files synchronously
+function read(p) {  // wika reads files synchronously
   const x = new XMLHttpRequest();
   x.open("GET", p.replace(/^\/+/, "/"), false), x.overrideMimeType("text/plain; charset=x-user-defined");  // ("//x": another host)
   try { x.send(); } catch { return null; }
@@ -161,11 +161,11 @@ const code = (e) => named[e.key] ?? (e.key.length == 1 ? e.key.toLowerCase().cha
 let mouseDown = 0;
 const mouse = (e) => {
   const c = gpuPresent ? gpuCanvas : canvas, r = c.getBoundingClientRect();
-  fut.mouse((e.clientX - r.left) * c.width / r.width, (e.clientY - r.top) * c.height / r.height, mouseDown);
+  wika.mouse((e.clientX - r.left) * c.width / r.width, (e.clientY - r.top) * c.height / r.height, mouseDown);
 };
 for (const c of [canvas, gpuCanvas]) {  // the window: the pixel buffer's canvas, or std/gpu's
   for (const [type, down] of [["keydown", 1], ["keyup", 0]])
-    c.addEventListener(type, (e) => { const k = code(e); if (k >= 0) fut.key(k, down), e.preventDefault(); });
+    c.addEventListener(type, (e) => { const k = code(e); if (k >= 0) wika.key(k, down), e.preventDefault(); });
   c.addEventListener("mousemove", mouse);
   c.addEventListener("mousedown", (e) => ((mouseDown = 1), mouse(e)));
 }
@@ -173,14 +173,14 @@ addEventListener("mouseup", (e) => ((mouseDown = 0), mouse(e)));
 // fingers: touches() (a touch also moves the mouse, as browsers do); the viewport: screensize()
 const touch = (e, down) => {
   const c = gpuPresent ? gpuCanvas : canvas, r = c.getBoundingClientRect();
-  for (const t of e.changedTouches) fut.touch(t.identifier, (t.clientX - r.left) * c.width / r.width, (t.clientY - r.top) * c.height / r.height, down);
+  for (const t of e.changedTouches) wika.touch(t.identifier, (t.clientX - r.left) * c.width / r.width, (t.clientY - r.top) * c.height / r.height, down);
 };
 for (const c of [canvas, gpuCanvas]) {
   c.addEventListener("touchstart", (e) => touch(e, 1), { passive: true });
   c.addEventListener("touchmove", (e) => touch(e, 1), { passive: true });
   for (const t of ["touchend", "touchcancel"]) c.addEventListener(t, (e) => touch(e, 0), { passive: true });
 }
-const sized = () => fut.screen(innerWidth, innerHeight);
+const sized = () => wika.screen(innerWidth, innerHeight);
 addEventListener("resize", sized), sized();
 
 let running = !!file, prompt = "> ";
@@ -188,16 +188,16 @@ $("form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const l = $("in").value + "\n";
   $("in").value = "", write(1, new TextEncoder().encode((running ? "" : prompt) + l));
-  if (running) fut.type(l);
-  else (prompt = await fut.line(l)), ($("prompt").textContent = prompt.trim());
+  if (running) wika.type(l);
+  else (prompt = await wika.line(l)), ($("prompt").textContent = prompt.trim());
 });
 const missing = file && !(await fetch("/" + file.replace(/^\/+/, ""), { method: "HEAD" })).ok;
-if (missing) write(2, new TextEncoder().encode(`fut: there is no ${file} (the server serves files from its own checkout)\n`)), (running = false);
+if (missing) write(2, new TextEncoder().encode(`wika: there is no ${file} (the server serves files from its own checkout)\n`)), (running = false);
 else if (file) {
   const path = "/" + file.replace(/^\/+/, "");
-  new EventSource("/events").onmessage = (e) => watched.has(e.data) && fut.changed(e.data);
-  const st = await (params.has("test") ? fut.test(path) : fut.run(path, true)).catch((e) => (write(2, new TextEncoder().encode(`[fut] ${e.message}\n`)), 1));
-  running = false, write(2, new TextEncoder().encode(`[fut] exited (${st})\n`));
+  new EventSource("/events").onmessage = (e) => watched.has(e.data) && wika.changed(e.data);
+  const st = await (params.has("test") ? wika.test(path) : wika.run(path, true)).catch((e) => (write(2, new TextEncoder().encode(`[wika] ${e.message}\n`)), 1));
+  running = false, write(2, new TextEncoder().encode(`[wika] exited (${st})\n`));
 }
 </script>
 </body>

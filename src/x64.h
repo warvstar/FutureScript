@@ -2,7 +2,7 @@
 // tools/x64check.cpp). Asm<D> appends to D::code(), calling D::insBegin() at each instruction's first byte. Branches
 // are always rel32, and an instruction that branches returns where it ends: its rel32 is the 4 bytes before (see rel).
 #pragma once
-#include "fut.h"
+#include "wika.h"
 #include <cstring>
 #include <initializer_list>
 

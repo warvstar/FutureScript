@@ -1,5 +1,5 @@
---- a/stats.fut
-+++ b/stats.fut
+--- a/stats.wika
++++ b/stats.wika
 @@ -52,7 +52,7 @@
  // Whole minutes to read words at wpm words a minute, rounded up: 0 words take 0 minutes.
  pub fn readingMinutes(words: num, wpm: num): num ! {

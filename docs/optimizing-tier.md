@@ -1,13 +1,13 @@
-# An optimizing tier for fut
+# An optimizing tier for wika
 
-Status: on by default, natively (arm64) and on wasm; `FUT_OPT=0` turns it off (on wasm: `opts.opt = false` in
-`web/fut.js`, which `web/run.mjs` sets for `FUT_OPT=0`). Natively, phases 1 and 2 are done, with the pieces of
+Status: on by default, natively (arm64) and on wasm; `WIKA_OPT=0` turns it off (on wasm: `opts.opt = false` in
+`web/wika.js`, which `web/run.mjs` sets for `WIKA_OPT=0`). Natively, phases 1 and 2 are done, with the pieces of
 phase 4 that sieve needed, OSR, contracts, and inlining (phase 3: direct calls and methods, polymorphic ones too). On wasm
 (`src/lower_wasm.h`) it has all of that too (see Lowering). Read this before changing
 `tierUp`, the inline caches, or the frame layout.
 
 What exists:
-- `src/opt.cpp` compiles `compile.cpp` a second time in `namespace opt`, over `src/gen_ir.h` (`FUT_OPT_TU`). The
+- `src/opt.cpp` compiles `compile.cpp` a second time in `namespace opt`, over `src/gen_ir.h` (`WIKA_OPT_TU`). The
   translation-unit-wide state moved to `src/compile_state.h`, shared by both. `tierUp` tries `optTierUp` first; a
   function it can't compile (a few rare forms) goes to tier 2.
 - `src/ir.h`: the IR and on-the-fly SSA (Braun et al.) over tier 1's locations. `src/lower_a64.h`: the passes below,
@@ -18,22 +18,22 @@ What exists:
   catch or what follows it, and no value is assumed to be in a register there). While a try is open, each frame
   location written is also stored to a copy in the frame (`TSTORE`) that the landing reads (`TLOAD`). The record is
   tier 1's ten words, in this code's frame; a function with a try saves every callee-saved register, since a throw
-  leaves them as the code it unwound left them. Loops holding a landing get no hoisting (`tests/opt_try.fut`).
+  leaves them as the code it unwound left them. Loops holding a landing get no hoisting (`tests/opt_try.wika`).
 - **Declared effects** (`EFFIN`, as tier 1's `effectsIn`: the caller's allowed effects and who in two locations, given
   back at the one exit every return goes to) and **steps** (`FUEL` at the entry and each back-edge, rt_fuel with live
-  registers saved; counts match tier 1's exactly, OSR included: `tests/opt_effects.fut`, `tests/opt_steps.fut`).
+  registers saved; counts match tier 1's exactly, OSR included: `tests/opt_effects.wika`, `tests/opt_steps.wika`).
 - **Functions that make lambdas** (tier 2 too): tier 1 records each lambda it compiles in a function (`LambdaSite`:
   its `Fn`, its captures, the parser's state past its body); tiering makes the same closure, its captures found again
   by name (this parse may keep a local in another register), and parses on from there. A hot lambda tiers up
   itself: tier 1 gives each lambda it compiles a `Tier` of its own (keyed by its stub, so a reload never retires code
   an old closure may still call), with its text from its parameters and its captures as the locals of a stand-in for
   the function it was made in (their declared types, a captured `self`'s class); captures are `CAPLOAD`/`CAPSTORE`
-  on the closure (`tests/opt_lambdas.fut`).
+  on the closure (`tests/opt_lambdas.wika`).
 - **Contracts** (tier 2 too): a function's `requires`/`ensures` and a method that checks its class's invariants tier
   up like any other. The tiering parse has no prescan, so it scans the clauses from the function's own text
   (`declScan`) and compiles them as tier 1 does; the Tier records whether a method checks invariants
   (`Tier::inv`). The invariant record (the previous one, self) is two words in the frame, linked by `INVENTER` and
-  unlinked by `INVLEAVE` (`tests/opt_contracts.fut`, the reload test "a class with optimized methods gains an
+  unlinked by `INVLEAVE` (`tests/opt_contracts.wika`, the reload test "a class with optimized methods gains an
   invariant"). A function with a contract isn't inlined.
 - **Inlining.** A direct call to a function tier 1 marked inlinable (no lambdas, declared effects,
   initializer or class; nothing that suspends or opens a transaction; under 600 characters of text) is parsed in
@@ -55,7 +55,7 @@ What exists:
   A reload that changes or moves an inlined function retires the code that inlined it
   (`Tier::inlined`). An error inside inlined code reports a frame per inlined call: each line in its line table
   carries the inline site (`(site + 1) << INL_SHIFT`, `Code::inl`), which the stack walk expands
-  (`tests/opt_inline.fut`, `tests/opt_inline_trace.fut`, the reload test "a function inlined into running optimized
+  (`tests/opt_inline.wika`, `tests/opt_inline_trace.wika`, the reload test "a function inlined into running optimized
   code changes"). A callee whose inlining fails to compile is called instead on the next try.
 - **Method inlining.** Tier 1 records each method call's cache (`Fun::callSites`, in parse order, like field
   accesses). Where it saw one class and that class's method is inlinable (methods qualify as functions do, less
@@ -68,7 +68,7 @@ What exists:
   and the ways join before the tick after the call. Pass 2 (`Compiler::inlineWays`) inlines the same methods in the
   same order behind the same tests, so their ticks are pass 1's, and makes the call if a poll ran code or none matched.
   A site where one class's method can't be inlined inlines the cache's class alone. `area()` over four shapes (one
-  a subclass): 45 to 6.7 ms (`tests/opt_poly.fut`, `FUT_OPT_NOPOLY`).
+  a subclass): 45 to 6.7 ms (`tests/opt_poly.wika`, `WIKA_OPT_NOPOLY`).
 - **Speculation without frame states.** Pass 1 compiles the function with guards; if it placed any, the function is
   parsed again into the same IR as pass 2, generically and cold. A guard that fails jumps into pass 2 at the same
   generator call (its "tick"), and SSA construction carries every location's value across that edge, so nothing
@@ -80,7 +80,7 @@ What exists:
   - a field whose cache has held 2 to 4 classes: tier 1's miss (rt.cpp `icFill`) keeps each class it replaced
     with its slot (`polyIC`; a fifth makes the site megamorphic, generic). Pass 1 tests the header against each,
     the cache's own class first, and reads or writes that class's slot; those sharing a slot share one way, and only
-    the last test is a check (`tests/opt_poly.fut`, `FUT_OPT_NOPOLY`). Reading `.x` from four classes: 6.5 to 2.9 ms.
+    the last test is a check (`tests/opt_poly.wika`, `WIKA_OPT_NOPOLY`). Reading `.x` from four classes: 6.5 to 2.9 ms.
   - an index whose tier-1 site only ever took the list fast paths (its cache word, zeroed by the other paths):
     kind, transaction and bounds checks, then the element. A list of booleans may hold a byte each (`List::bits`,
     below), so the index is in range of the values or of the bytes (the other's length is 0); both ways are
@@ -90,16 +90,16 @@ What exists:
     natively): kind and type checks (`C_BUFET`), the buffer's numbers and length (`BUFBASE`, `BUFLEN`), the bounds
     check, then the element as a number (`ELEM` sub 'd' 'f' 'i' 'u' 'b'). Stores speculate only f64s and f32s
     (no range check to make); an f32 store isn't forwarded to a later load (it reads back rounded). Not on wasm.
-    `FUT_OPT_NOBUF`;
+    `WIKA_OPT_NOBUF`;
   - safepoints: one that may have run code (`pollEpoch`: a reload, a typed line, a patch) resumes pass 2.
 - **Vectorized loops** (`Passes::vectorize`, x86_64 with AVX2 or AVX-512): a counted loop over typed buffers or
   lists of numbers whose body is element reads and writes at the counter, arithmetic, and ifs on compares of numbers
   (both ways run, under masks) gets a `VLOOP` before it, which does the iterations it can a vector at a time, the
   same bits as the scalar code, and the loop the rest
-  (`docs/x86-64.md`, `tests/opt_vec.fut`, `FUT_OPT_NOVEC`, `FUT_SIMD`).
+  (`docs/x86-64.md`, `tests/opt_vec.wika`, `WIKA_OPT_NOVEC`, `WIKA_SIMD`).
 - **Inline slots.** An instance's slots are just after it, sized when it was made, until a field it has no room for
   moves them out of line (rt_setf), which sets `INST_OUT` in its header's typed byte. So a header check that saw it
-  clear makes `SLOTS` the instance's address plus its size, not a load (`tests/opt_slots.fut`). An instance is made
+  clear makes `SLOTS` the instance's address plus its size, not a load (`tests/opt_slots.wika`). An instance is made
   with room for the fields its class's methods (and its superclasses') name (`Class::minSlots`), so the first, made
   before the layout has them, doesn't move and has the same header as the rest (it used to move, malloc'd). One that
   does move has a header of its own: the caches count both as one class, and a field site's ways are a slot and
@@ -123,7 +123,7 @@ What exists:
   length as a raw integer) and the element's address use, with no conversion. A start or step that isn't a
   constant is checked whole (`C_WHOLE`, |x| < 2^53) at the loop's entry, failing to its resume point. Whole steps
   from a whole start under 2^53 keep the number exactly the copy until it passes 2^53, after which (the step's
-  sign never changes) neither comes back into any list's range (`tests/opt_int_index.fut`; `FUT_OPT_NOINTS=1`
+  sign never changes) neither comes back into any list's range (`tests/opt_int_index.wika`; `WIKA_OPT_NOINTS=1`
   turns it off). With the safepoint's call and its epoch check out of line, sieve's loop went 48 -> 37 ms (best
   77 -> 57 natively, 82 -> 63 on wasm).
   Its compares in the loop with what the loop doesn't change are of raw integers too (`C_ICMP`; the bound checked
@@ -141,7 +141,7 @@ What exists:
   more than an enclosing counter going up under its bound (below 2^53, so the sum is exact) is that counter's raw
   copy plus 1, unchecked. nbody's inner loop runs about twice per entry: 20.3 -> 17.4 ms natively (C 8.8). A store of `true` or
   `false` into a list tier 1 never saw as bytes tries the bytes first.
-- arm64 layout (`chain()`, `FUT_OPT_NOCHAIN=1`): a jump to a loop's test (its head, or a test-only block the head
+- arm64 layout (`chain()`, `WIKA_OPT_NOCHAIN=1`): a jump to a loop's test (its head, or a test-only block the head
   jumps to) makes the phi moves and the test itself, so the back-edge is the loop's one branch; where an element
   read's two ways meet goes right after the likely way (the other is marked `unlikely` and jumps back); a branch
   whose false way is cold runs on into its true way. Loops for constant hoisting are found by back-edges, and a
@@ -152,26 +152,26 @@ What exists:
   no fused multiply, as `rt_binop`). Where pass 1 speculates, `& | ^ << >>` check each operand a number and an int64
   (`C_WHOLE` flags 1: -2^63 <= x < 2^63, as `rt_binop` takes them) and a shift's count 0..63, then work on raw
   integers (`IBIN`) and make the number with `FOFI`; anything else resumes pass 2, whose `BIN` asks `rt_binop`.
-  `Passes::rawFolds` (`FUT_OPT_NORAWFOLD=1`) drops `INTOF`/`C_WHOLE` of a `FOFI` whose raw integer is known under
+  `Passes::rawFolds` (`WIKA_OPT_NORAWFOLD=1`) drops `INTOF`/`C_WHOLE` of a `FOFI` whose raw integer is known under
   2^53 (a counter stepping by 1, `& k`, `>>`, & | ^ of such), so `(h ^ (i & 255))` converts nothing.
-  `tests/opt_bits.fut`. An FNV hash loop 2.2x faster, pixel packing with `%` 7x.
+  `tests/opt_bits.wika`. An FNV hash loop 2.2x faster, pixel packing with `%` 7x.
 - **Declared whole-number types inline.** A u32 or i32 parameter, var store or result is checked inline
   (`C_ISNUM`, `C_WHOLE`, range compares), the helper's `TYPECHK` only on a cold way where that fails (it raises). A
   u64 or i64 is a box (a `Wide`): its check is the helper's, as a `HELPER` call whose result is the value (a number
   made one). Past any check of a number type the value is a number (`NUMOF` flags 1), and a `num`
-  check of a value already known a number goes (at the IR's build, and in `strengthen`). `tests/opt_typed.fut`.
+  check of a value already known a number goes (at the IR's build, and in `strengthen`). `tests/opt_typed.wika`.
 - **Typed fields keep the cached store.** The field cache's slot says what a store must be: bit 32 a number, bit 34
   whole in 0..2^32, with bit 35 in -2^31..2^31 (a u32's, an i32's). Tier 1 checks that inline; the optimizing tier
   guards it (`C_WHOLE`, range compares) before `SETSLOT`. Other typed fields still store through the runtime.
-  `tests/opt_fields.fut`.
+  `tests/opt_fields.wika`.
 - **A var declared a buffer** is indexed inline from its declaration (the parser passes its `Buf::et` to the index,
   `CState::indexEt`), feedback or not, wasm too: kind, element type and index checked (to pass 2 where pass 1
   speculates, else to the generic `INDEX` on a cold way, whose result is a number too). `for x in xs` of such a var
-  (a local or parameter) takes its next number inline the same way (`iterBuf`). `tests/opt_declbuf.fut`.
+  (a local or parameter) takes its next number inline the same way (`iterBuf`). `tests/opt_declbuf.wika`.
 - **Checks of a buffer type, `list<T>` and `map<K, V>` inline.** A buffer type: kind and element type. A list or map
   type: one that passed it before keeps it (`typed` 1, `etype` the type's code: `C_ETYPE`), inline; any other asks the
   helper on a cold way, as before. A class: an instance of it by its `Class` pointer (`C_CLASS`), a subclass's
-  through the helper. Tier 1 makes the same checks inline (`objCheck`). `tests/opt_typed.fut`.
+  through the helper. Tier 1 makes the same checks inline (`objCheck`). `tests/opt_typed.wika`.
 - **Inlining's size leaves out types and comments**: a function is small enough under 600 characters of source, not
   counting the types written in it (`Fun::typeChars`) or its comments, so annotating one never stops it inlining.
 - **`for x in xs`** of a list: the next element inline (tier 1 asks a helper, `H_ITER`, which any collection
@@ -179,12 +179,12 @@ What exists:
   pass 2, so the check goes out of the loop and the loop calls nothing (its transaction check goes out too);
   otherwise a branch on the kind, the helper the other way, so a map, a string or a fiber stays in this code. The
   ways past the length go straight out of the loop. Only checks (a false way into pass 2) go out of loops. nbody's
-  position loop: 17.4 -> 15.3 ms natively (`tests/opt_for_in.fut`).
-- **Push ends carried** (`Passes::pushEnds`, `FUT_OPT_NOPUSHEND=1` on arm64): a loop whose one push (to a checked
+  position loop: 17.4 -> 15.3 ms natively (`tests/opt_for_in.wika`).
+- **Push ends carried** (`Passes::pushEnds`, `WIKA_OPT_NOPUSHEND=1` on arm64): a loop whose one push (to a checked
   list, bytes first, made every time round) is its only effect besides stores loads the bytes' end once before
   the loop (`LISTEND`, 0 for no bytes) and carries it in a phi: each push compares it with the capacity, stores
   the byte and the new end, with no reload. A full list, or one a store made values (its bytes freed: capacity 0),
-  goes out of line and reads the end again (`tests/opt_push_end.fut`). Such a push runs no code, so the
+  goes out of line and reads the end again (`tests/opt_push_end.wika`). Such a push runs no code, so the
   transaction check and a check's header facts hold across it and go out of the loop (`Loop::runs`; only lists'
   lengths and bases are forgotten), and an `H_NUMCHK` result (a range's end) is a proven number, so the loop's
   bound goes out too and its counter is raw. sieve's fill: 25 -> 7 ms. On wasm (where a back-edge's `REENTER` either
@@ -197,14 +197,14 @@ What exists:
   counter raw; nothing else in it but pure code, the poll and `REENTER`) pushes all n - i at once, as memset
   (`Passes::fillLoops`, `H_FILL`: the bytes or the values, as `l_push` would choose). The push becomes the helper's
   call and the step's value becomes n, so the loop goes round once, and a resume or `REENTER` in it sees the counter
-  at n (`tests/opt_fill.fut`). sieve's fill: native 7.8 -> 0.8 ms, wasm 12 -> 0.8; the whole bench 1.63x -> ~1.35x C
+  at n (`tests/opt_fill.wika`). sieve's fill: native 7.8 -> 0.8 ms, wasm 12 -> 0.8; the whole bench 1.63x -> ~1.35x C
   native, 2.13x -> 1.73x wasm.
 - **`x.push(v)`** takes tier 1's call site for it (tier 1 records the push's method call; skipping it had cut off
   method-inlining feedback after any push). Where that cache saw only untyped lists, the list's kind and the
   transaction state are guards (the kind goes out of loops) and the append is inline, to the bytes first when v is
   `true` or `false`; the other way and the method call are out of line. sieve's fill stays at about 20 ms: each
   push reloads the end pointer the last one stored.
-- **Branches threaded** (`Passes::threadBranches`, `FUT_OPT_NOTHREAD=1`): a block of just a phi and a branch on it
+- **Branches threaded** (`Passes::threadBranches`, `WIKA_OPT_NOTHREAD=1`): a block of just a phi and a branch on it
   (an element read's two ways meeting, then `if xs[i]`) has each way test its own value, and a byte read tested for
   truth tests the byte (`ELEM` flags 2): `ldrb; cbnz`. sieve's loop: 37 -> 35 ms.
 - The parser's proofs that a value is a number hold in the IR too (a `NUMOF` without a check), so a number the IR
@@ -221,25 +221,25 @@ What exists:
   (`quietEpochs()`): nothing there depends on what the call changed (fib's check after its second call: native
   7.0 -> 6.8 ms, wasm 9.4 -> 8.8). On wasm a call's result the parser proved a number gets no frame slot for the
   collector.
-- `FUT_OPT_IR=1` prints each optimized function's IR and its machine code, block starts marked.
+- `WIKA_OPT_IR=1` prints each optimized function's IR and its machine code, block starts marked.
 - arm64: constants a loop uses are made once at the entry, numbers too (an `fmov` immediate per use takes an FP
   pipe each time round: leibniz 55 -> 47 ms, C 45; nbody 22 -> 20). A back-edge safepoint's call goes after the
   function's blocks (`Lower::later`), so the loop's way round is a load and an untaken `cbnz`.
 - A slot read that is used as a number is read as one, straight into a d-register (wasm: an f64 load), and its
   checks (the number check, or only the ABSENT one where the number is proven) compare it with itself: a number is
   ordered, and a NaN goes out of line to the bit test, since a NaN may be a number. The last `types()` makes them
-  (`Passes::numSlots`; strengthen()'s earlier ones must not, or they take the checks as made); `FUT_OPT_NONUMSLOTS=1`
+  (`Passes::numSlots`; strengthen()'s earlier ones must not, or they take the checks as made); `WIKA_OPT_NONUMSLOTS=1`
   turns it off on arm64. nbody: 19 -> 17.5 ms natively, 27 -> 22.7 on wasm.
-- **Checks batched** (`Passes::batchChecks`, `FUT_OPT_NOBATCH=1`): such checks in a stretch with no effects and no
+- **Checks batched** (`Passes::batchChecks`, `WIKA_OPT_NOBATCH=1`): such checks in a stretch with no effects and no
   other way out are made at once at its end (`C_ORDERED`: `fcmp a, b; fccmp c, d, #V, vc; ...; b.vs`), the false
   edge going to the checks one by one, out of line, each to its own resume point; until then a value not yet
-  checked meets only arithmetic, which a NaN passes through (`tests/opt_checks_batched.fut`). Before this pass,
+  checked meets only arithmetic, which a NaN passes through (`tests/opt_checks_batched.wika`). Before this pass,
   edges from code speculation left unreachable go (`prune()` again), and arm64 allocates d24..d31 too. nbody:
   17.5 -> 16.3 ms natively (without any of these checks: 14).
 - A sampler thread marks the running function every millisecond (`vm->poll` bit 128); two samples tier it up, so a
-  long loop in a function called once gets its next call optimized (`FUT_NO_SAMPLER` turns it off).
+  long loop in a function called once gets its next call optimized (`WIKA_NO_SAMPLER` turns it off).
 - **OSR (on-stack replacement).** A later sample that finds the frame still in a tier-1 loop moves it into
-  optimized code (`FUT_NO_OSR` turns it off). Tier 1's back-edge safepoint, after its poll call, jumps to
+  optimized code (`WIKA_NO_OSR` turns it off). Tier 1's back-edge safepoint, after its poll call, jumps to
   `vm->osr` if set (only that slow path pays). The OSR compile is the same parse with pass 1's entry at that loop
   (`Gen::osrLoop`): block 0 reads each location live at the loop's top from `vm->osrBuf` (`OSRLOAD`), merged with
   the way in from before the loop (an outer loop's next iteration); the code before it is dead and pruned. Its stub
@@ -253,13 +253,13 @@ What exists:
   (`OSRLOAD` -1): natively each loop has a stub, which says which in `vm->osrBuf[0]`; on wasm the caller passes it
   as the first argument. Only loops none of which is inside another: a way into an inner loop as well as into the
   one around it would enter that one's body without passing its head. Natively this is for a frame that comes to
-  a loop after another frame's compile (`tests/osr.fut` phases: two compiles before, one now); on wasm, OSR code
+  a loop after another frame's compile (`tests/osr.wika` phases: two compiles before, one now); on wasm, OSR code
   that carries on in itself at each loop it reaches (`REENTER`) asked for a compile per loop (three loops: three
   compiles before, one now). If a loop's way in stops the compile, it's compiled again for the one asked for alone.
-  `FUT_OPT_OSR1=1` compiles one loop's each.
-- Testing: `FUT_HOT=2 python3 build.py test` (and `--debug`) tiers nearly everything up at its second call;
-  `tests/tiers.fut` makes each guard fail. `FUT_TIER_ASM=1` disassembles what tiering compiles, `FUT_OPT_IR=1`
-  prints the IR, `FUT_OPT_NOSPEC=1`, `FUT_OPT_NOHOIST=1` and `FUT_OPT_NOINLINE=1` turn those parts off.
+  `WIKA_OPT_OSR1=1` compiles one loop's each.
+- Testing: `WIKA_HOT=2 python3 build.py test` (and `--debug`) tiers nearly everything up at its second call;
+  `tests/tiers.wika` makes each guard fail. `WIKA_TIER_ASM=1` disassembles what tiering compiles, `WIKA_OPT_IR=1`
+  prints the IR, `WIKA_OPT_NOSPEC=1`, `WIKA_OPT_NOHOIST=1` and `WIKA_OPT_NOINLINE=1` turn those parts off.
 - Against tier 2 (bench/results.md): nbody 137 -> 21 ms (3.0x C), leibniz 70 -> 56 (1.24x), sieve 113 -> 89,
   binarytrees 319 -> 264 (0.84x C), mandelbrot 128 -> 118, fib 12.2 -> 11.1. With OSR, first runs: leibniz
   91 -> 59, nbody 60 -> 30, sieve 137 -> 106. What remains of nbody's is compile time (about 9 ms for `advance`,
@@ -273,9 +273,9 @@ fib) is what that can't reach: it needs speculation on fields and elements, and 
 
 ## Why
 
-`bench/run.fut`, best of 5, M2 Max, against clang -O2:
+`bench/run.wika`, best of 5, M2 Max, against clang -O2:
 
-| Benchmark   | C (ms) | fut (ms) | vs C  | What the time goes to |
+| Benchmark   | C (ms) | wika (ms) | vs C  | What the time goes to |
 |-------------|-------:|---------:|------:|-----------------------|
 | fib         |    6.1 |     12.1 |  2.0x | call overhead, boxed returns |
 | leibniz     |   45   |     92   |  2.0x | number checks on each operation, loop-carried values in and out of registers |
@@ -438,7 +438,7 @@ Each pass is short, and each is tested against tier 1 by running the specs.
     goes on to the caller (the host's `lastThrown` keeps its trace); else the catch puts back what the try's record
     saved (tier 1's tryCatch) and re-enters the body at the landing, through D. What a landing reaches is in D, so
     the code after a try, which both the try's end and its catch reach, is emitted in both parts.
-  - Inlining is arm64's: wasm line tables keep `Code::inl`, and `fut_where` gives a frame per inlined call, one
+  - Inlining is arm64's: wasm line tables keep `Code::inl`, and `wika_where` gives a frame per inlined call, one
     per line. A stub that leads back to a body (tier 2 retired: tier 1 again) clears that body's replaced cell, or
     its prologue would send each call on through the stub, to itself.
   - OSR. On wasm the optimizing compile homes each local in a frame slot, as tier 1 does (`gen_ir.h` home()), so
@@ -449,7 +449,7 @@ Each pass is short, and each is tested against tier 1 by running the specs.
     reads a home from there (or the argument window). The entry checks once that what the code takes to be numbers
     at the loop's top are numbers, so its loop phis are f64 locals; a failure resumes pass 2 at the loop. Not in a
     loop inside a try, an atomic block or a handler (wasm's structured try would be left), nor in a method that
-    checks invariants (its record is in the frame that entered it). `FUT_NO_OSR=1` (`opts.osr = false`) turns it
+    checks invariants (its record is in the frame that entered it). `WIKA_NO_OSR=1` (`opts.osr = false`) turns it
     off.
   - V8 runs a new function's code unoptimized (Liftoff) until it has run a while, then compiles it optimized, but
     only the next call gets that code: a running frame never changes. So a long loop that runs in one call, in OSR's
@@ -460,11 +460,11 @@ Each pass is short, and each is tested against tier 1 by running the specs.
     new call, which V8 sends to the optimized code once there is some. leibniz's first run went from 445 ms to 59
     (best 46 to 50: the OSR loop's bound is a value read at its entry, not a constant), sieve's from 301 to 135.
   - A `C_POLL` branch whose failure is cold is one load and branch, the call and the epoch check inside it.
-  - In fut.wasm (one thread, memory not shared) nothing but the program's own code sets the poll bits, so a loop
+  - In wika.wasm (one thread, memory not shared) nothing but the program's own code sets the poll bits, so a loop
     that runs no code (nothing that kills facts; only pure code, slot and element stores, `REENTER` and inner
     loops' entries) polls once before it instead of at each back-edge (`Passes::pollsOut`, `quietPolls`: a
     `C_POLL` at its `C_ENTRY`, failing to where the loop starts in the generic copy, as a hoisted guard). nbody
-    17.3 -> 16.6 ms, sieve 44.9 -> 42.9. Not natively (the sampler thread sets bit 128) nor in fut-mt.wasm.
+    17.3 -> 16.6 ms, sieve 44.9 -> 42.9. Not natively (the sampler thread sets bit 128) nor in wika-mt.wasm.
   - Tier 1 on wasm records the feedback pass 1 speculates from (field, index and call sites), as on arm64.
   - First numbers (wasm, best of 5, tier 2 against this): leibniz 194 ms to 45 (C: 45), nbody 162 to 26, sieve 243
     to 100, mandelbrot 139 to 118; fib, binarytrees and maps about the same. First runs need OSR.
@@ -489,7 +489,7 @@ A guard that fails rebuilds tier 1's state at that operation and continues in ti
   (`H_DEOPT`, `tierDeopt`: pass 2's own way there doesn't). A tick that fails 4 times retires the function's code and
   its OSR code, and compiles it again at once with nothing speculated at that tick (`Tier::noSpec`: pass 1 runs that
   tick's operation generically); a call under way goes on in the code it began in. After 4 recompiles the code stays
-  as it is (`tests/opt_deopt.fut`, `FUT_OPT_NODEOPT`). A field loop whose list starts with a map every call: 17.1 to
+  as it is (`tests/opt_deopt.wika`, `WIKA_OPT_NODEOPT`). A field loop whose list starts with a map every call: 17.1 to
   8.9 ms. A check hoisted to a loop's entry fails there, so the first recompile keeps that loop's checks inside it, and
   a second, if they keep failing, drops the one that does.
   A failure resumes pass 2 in the same frame. In OSR's code (a call that stays in its loop, like a
@@ -497,7 +497,7 @@ A guard that fails rebuilds tier 1's state at that operation and continues in ti
   its next iteration, if no reload ran and its values are numbers where pass 1 has numbers (the block before pass
   1's loop top stays unsealed until pass 2 adds that way in, and is the loop's preheader, so hoisted checks cover
   it). One failed guard then costs the rest of an iteration, not the rest of the call: 20M iterations of a field
-  loop, one failure halfway, 67 to 35 ms (`tests/opt_reentry.fut`, `FUT_OPT_NOREENTRY`). Not in an ordinary call's
+  loop, one failure halfway, 67 to 35 ms (`tests/opt_reentry.wika`, `WIKA_OPT_NOREENTRY`). Not in an ordinary call's
   code: that way in makes what pass 1 checked before the loop unknown after it (a for-in over a list checked earlier
   then dispatches on its kind: nbody 13% slower), and the next call starts in pass 1 anyway. Not for an inner loop:
   pass 2's copy would join the loop around it, which then hoists nothing (sieve 15% slower). Two copies of a loop
@@ -517,10 +517,10 @@ A guard that fails rebuilds tier 1's state at that operation and continues in ti
   only ever saw vectors (`fieldSaw`: maps leave the cache empty too) is checked to be an f32s that has it (`C_VEC`
   flags 1) and read straight; a store `v.x = e` whose slow path only saw vectors is checked the same, and not in a
   transaction (`C_NOTXN`), and stores e straight, rounded to an f32 (`VECSET`): 67 to 12 ms for 4M stores, half
-  `v[1] = e`'s (`tests/vec_store.fut`). Learning a vector at a tick
+  `v[1] = e`'s (`tests/vec_store.wika`). Learning a vector at a tick
   doesn't count against the 4 recompiles (up to 16 more); if its checks fail 4 times again with the same shapes, the
   tick goes generic (`Tier::vecBad`). A class's `a*x + b*y + o` test on vec4f fields: 595 to 19 ms for 2M calls, no
-  f32s made; rpghero's `Frustum.intersectsBox`: 804 to 33 ns a call (`tests/opt_vec.fut`). On wasm, which has no
+  f32s made; rpghero's `Frustum.intersectsBox`: 804 to 33 ns a call (`tests/opt_vec.wika`). On wasm, which has no
   deopt feedback, the shapes come from tier 1 (below), and a failed `C_VEC` goes on in pass 2: a vec3f step and
   length in a loop, 387 to 150 ms for 2M calls.
 
@@ -537,7 +537,7 @@ A guard that fails rebuilds tier 1's state at that operation and continues in ti
   it (a failure carrying it into pass 2), with its slots as they are there (`sinkVecs`' way). One that goes
   somewhere (returned, kept, passed, compared, a phi on the ways that run) is made as before, without the generic
   construction. `P(a, b).dot(P(b, a))` with a default field read: 47 to 12 ms for 2M calls, no allocation
-  (`tests/opt_escape.fut`, `tests/specs/escape.fut`: `expect allocs` of a hot function).
+  (`tests/opt_escape.wika`, `tests/specs/escape.wika`: `expect allocs` of a hot function).
 
 - **Tier 1's feedback, before any deopt.** Tier 1's slow path for `+ - * /` and `< <= > >=` (natively and on
   wasm; not in patches, which have no tier 2) passes rt_binop an inline cache for its site, whose `icSaw` byte notes
@@ -549,7 +549,7 @@ A guard that fails rebuilds tier 1's state at that operation and continues in ti
   number, bool or nil, by instance header), and the optimizing tier reads such a slot's `ABSENT` as that default, not
   a failure: each new instance of `class B { var made = 0 }` had deopted `self.made + 1` until it was assigned.
   `-v` names each deopt's line. rpghero's `bench_render`: 73 recompiles to 21; `std/mesh`'s `meshlets`: 4 to 0
-  (`tests/opt_feedback.fut`).
+  (`tests/opt_feedback.wika`).
 
 Precise deoptimization at the failing operation means nothing runs twice. Effects that happened before the guard
 stay done, and tier 1 carries on from the exact operation.
@@ -587,7 +587,7 @@ return addresses can't be patched at all).
 - **Errors and stack traces.** A runtime error raised in optimized code must report the same line as tier 1. Each
   call site and each helper call records its source line (as tier 1's `lines` table already does), and inlined
   frames add their callers to the trace.
-- **Tests and tooling.** `fut --asm` prints optimized code too. `fut -v` logs optimizations, deopts with reasons,
+- **Tests and tooling.** `wika --asm` prints optimized code too. `wika -v` logs optimizations, deopts with reasons,
   and invalidations.
 
 ## Phases
@@ -604,11 +604,11 @@ Each phase lands on its own and keeps every suite passing on native, wasm and de
    - Exit: leibniz and mandelbrot within 1.5x of C. nbody within 4x, which needs field speculation and hoisted
      class checks.
    - Test: a deopt-stress mode where a seeded random choice fails 1 guard in N, so that every resume point is
-     exercised by the specs and the fuzzer. Done (natively): `FUT_DEOPT_STRESS=N[,seed]` puts an `H_STRESS` call and
+     exercised by the specs and the fuzzer. Done (natively): `WIKA_DEOPT_STRESS=N[,seed]` puts an `H_STRESS` call and
      a branch on each check whose failure resumes the generic copy (kind, header, number, bits, bounds, entry, poll
      and epoch checks; not a branch of the program's own), on the way it goes on, failing to the same resume point
-     (`Passes::stressGuards`). The suite runs `tests/opt_*.fut` so, with two seeds (`runner_stress`); the whole
-     suite (`FUT_HOT=2`, N from 2 to 50), ASan's, and both fuzzers passed under it, thousands of resumes a test.
+     (`Passes::stressGuards`). The suite runs `tests/opt_*.wika` so, with two seeds (`runner_stress`); the whole
+     suite (`WIKA_HOT=2`, N from 2 to 50), ASan's, and both fuzzers passed under it, thousands of resumes a test.
 3. **Inlining with multi-frame deoptimization, and epoch invalidation (about 1k).**
    - Exit: nbody within 2x of C (`advance` inlines no calls, but `energy` calls `sqrt`). The hot-reload suite passes
      under `--opt-all`.
@@ -620,8 +620,8 @@ Each phase lands on its own and keeps every suite passing on native, wasm and de
      9.7 ms; on one of monomorphic method calls (`p.dot(q) + q.len2()`), 235 ms to 6 ms.
 4. **Integer representation and bounds-check elimination.**
    - Exit: sieve within 2x of C. Measured since: this is the wrong lever for sieve. Its loop is bound by memory, and
-     fut's list holds 8-byte values where C's holds bytes: clang -O2 on the same loop over 8-byte NaN-boxed
-     elements takes ~45-60 ms (double or integer index alike), fut ~75 ms, C on bytes ~20 ms. Lists of booleans
+     wika's list holds 8-byte values where C's holds bytes: clang -O2 on the same loop over 8-byte NaN-boxed
+     elements takes ~45-60 ms (double or integer index alike), wika ~75 ms, C on bytes ~20 ms. Lists of booleans
      now hold bytes (above): 77 ms, 3.6x. The rest is this phase's: integer indices and fewer checks per access.
 5. **Later:**
    - fields read and written inline in the instance, one load instead of two: done (Clean-up, above);
@@ -636,7 +636,7 @@ Each phase lands on its own and keeps every suite passing on native, wasm and de
   difference fails the compile.
 - **Frame states make code bigger.** V8-style compression keeps the side tables small; the guard exits themselves
   are 2 instructions each.
-- **Wasm.** V8 already optimizes fut's wasm. The tier's wins there are the checks it removes and the unboxing,
-  which V8 can't do because it doesn't know fut's types. If phase 2 shows no gain on wasm, the wasm lowering can be
+- **Wasm.** V8 already optimizes wika's wasm. The tier's wins there are the checks it removes and the unboxing,
+  which V8 can't do because it doesn't know wika's types. If phase 2 shows no gain on wasm, the wasm lowering can be
   dropped, and wasm keeps tier 1 with V8 doing the optimizing.
 - **Effort.** About 5k lines over four phases. Phases 1 and 2 hold most of the risk and most of the benefit.

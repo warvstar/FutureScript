@@ -14,15 +14,15 @@ function forbidCodegen() {
   WebAssembly.Module = new Proxy(WebAssembly.Module, { construct: no });
   WebAssembly.compile = async () => no();
 }
-async function sources(dir) {  // the bundle's files that are fut sources (none: it has a patch instead)
+async function sources(dir) {  // the bundle's files that are wika sources (none: it has a patch instead)
   const { readdir } = await import("node:fs/promises");
-  return (await readdir(dir, { recursive: true })).filter(f => /\.(fut|txt)$/.test(f));
+  return (await readdir(dir, { recursive: true })).filter(f => /\.(wika|txt)$/.test(f));
 }
 
 test("compiled libraries preserve per-instance state and reject reserved reference keys", async t => {
-  const dir = await mkdtemp(join(tmpdir(), "fut-library-"));
+  const dir = await mkdtemp(join(tmpdir(), "wika-library-"));
   t.after(() => rm(dir, {recursive:true, force:true}));
-  const main = join(dir, "counter.fut"), out = join(dir, "bundle"), room = join(dir, "room");
+  const main = join(dir, "counter.wika"), out = join(dir, "bundle"), room = join(dir, "room");
   await writeFile(main, `var count=0
 fn dispatch(arg) {
   if arg=="next" { count+=1 return count }
@@ -32,7 +32,7 @@ fn dispatch(arg) {
 fn nonnumericResult(x) { return [x] }`);
   execFileSync(process.execPath, [worker, "build", "--library", "dispatch", "--heap-mb", "8", main, out]);
   execFileSync(process.execPath, [worker, "build", "--durable", "Room", "--binding", "ROOMS",
-    fileURLToPath(new URL("../examples/worker/room.fut", import.meta.url)), room]);
+    fileURLToPath(new URL("../examples/worker/room.wika", import.meta.url)), room]);
   assert.deepEqual([...await sources(out), ...await sources(room)], []);
   const base = pathToFileURL(out + "/");
   const {readProgramBundle, openWorkerProgram} = await import(new URL("runtime.js",base));

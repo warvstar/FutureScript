@@ -10,9 +10,9 @@ diff -ruN a/tasks.api b/tasks.api
  
  // A team from text like "Ann: 5, Bo: 2.5": each name with the days a week
  // they can work, more than 0 and at most 7.
-diff -ruN a/tasks.fut b/tasks.fut
---- a/tasks.fut	2026-11-28 03:06:01
-+++ b/tasks.fut	2026-11-28 03:06:01
+diff -ruN a/tasks.wika b/tasks.wika
+--- a/tasks.wika	2026-11-28 03:06:01
++++ b/tasks.wika	2026-11-28 03:06:01
 @@ -81,10 +81,13 @@
  }
  

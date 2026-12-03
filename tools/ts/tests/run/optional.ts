@@ -9,7 +9,7 @@ for (const sel of sels) {
 }
 const fns: { f?: () => number } = {};
 console.log(fns.f?.(), ({ f: () => 3 } as typeof fns).f?.());
-// JSON.stringify leaves out an undefined field and writes a null one (fut's nil is both: the types tell them apart)
+// JSON.stringify leaves out an undefined field and writes a null one (wika's nil is both: the types tell them apart)
 function remoteUrl(): string | undefined { return undefined; }
 interface Opt { a?: string; b: string | null }
 function wire(o: Opt, sub?: string) {

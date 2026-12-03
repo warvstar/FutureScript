@@ -5,7 +5,7 @@
 // isolates hand them to each other without copying (docs/isolates.md, phase 6). An isolate holds a handle (a Buf, in
 // its heap) on refcounted memory (BufData). Compiled code indexes each type inline (index() in gen_a64.h and
 // gen_wasm.h) through the handle's p and n.
-#include "fut.h"
+#include "wika.h"
 #include <atomic>
 #include <cmath>
 #include <cstring>

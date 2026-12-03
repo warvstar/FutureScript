@@ -1,11 +1,11 @@
-// The WebAssembly half of the runtime (jit.cpp is the arm64 one). fut runs inside a host (web/fut.js, in Node or a
+// The WebAssembly half of the runtime (jit.cpp is the arm64 one). wika runs inside a host (web/wika.js, in Node or a
 // browser) that instantiates the modules this builds, switches fiber stacks (JSPI) and delivers file changes.
 //  - Code: every function is a wasm function (V* window) -> V in the one function table that C++ function pointers
 //    use too. A compile's functions go into one new module; installing it fills their table slots, and a stub is
 //    just a table slot, so repointing a stub (hot reload) is one table.set.
-//  - try/throw: wasm exceptions (tag `fut`, payload the value); the host prints uncaught ones with a stack trace.
+//  - try/throw: wasm exceptions (tag `wika`, payload the value); the host prints uncaught ones with a stack trace.
 //  - Fibers: each has its own shadow stack; the host suspends and resumes their wasm stacks with JSPI.
-//  - Compile errors longjmp back to fut_compile (this libc++ has no C++ exceptions).
+//  - Compile errors longjmp back to wika_compile (this libc++ has no C++ exceptions).
 #include "wasm.h"
 #include <unistd.h>
 #include <algorithm>
@@ -31,12 +31,12 @@ HOST(save) int host_save(const char* path, const char* text);  // write a file (
 HOST(extern) int host_extern(const char* lib, const char* name);  // a host function's index, -1: none, -2: no such library
 HOST(ffi) double host_ffi(int fn, const char* sig, const double* args, int ret, int* failed);  // a string or any result:
 HOST(ffi_now) double host_ffi_now(int fn, const char* sig, const double* args, int ret, int* failed);  // the same, not
-// suspending: inside a callback JavaScript makes synchronously (fut_sync), where nothing can suspend
-static TLS int syncDepth;   // fut code JavaScript called synchronously, from inside an extern call (fut_sync): this thread's
+// suspending: inside a callback JavaScript makes synchronously (wika_sync), where nothing can suspend
+static TLS int syncDepth;   // wika code JavaScript called synchronously, from inside an extern call (wika_sync): this thread's
 static TLS bool syncPoll;   // a host poll wanted meanwhile: it waits until that code returns
                                                                                               // its length (in take);
                                                                                               // failed: the message's
-HOST(ref_gone) void host_ref_gone(u32 id);                     // no fut code holds JavaScript value id any more
+HOST(ref_gone) void host_ref_gone(u32 id);                     // no wika code holds JavaScript value id any more
 HOST(resume) void host_resume(Fiber* f, int start);            // suspending: run f until it yields, returns or fails
 HOST(yield) void host_yield(Fiber* f);                         // suspending: back to f's resumer
 HOST(fiber_gone) void host_fiber_gone(Fiber* f);
@@ -44,8 +44,8 @@ HOST(vm) void host_vm(VM* v);                                  // the running is
 HOST(ctx_switch) void host_ctx_switch(void* save, void* to);   // suspending: this context waits as `save`; `to` runs
 HOST(ctx_gone) void host_ctx_gone(void* ctx);
 HOST(trycall) u32 host_trycall();                             // try_call's table slot (instantiated now, if need be)
-HOST(last_trace) int host_last_trace();                       // the last fut error thrown: its frames' text (in take)
-HOST(where) int host_where();                                 // the innermost fut frame running: "f (file:line)" (in take)
+HOST(last_trace) int host_last_trace();                       // the last wika error thrown: its frames' text (in take)
+HOST(where) int host_where();                                 // the innermost wika frame running: "f (file:line)" (in take)
 HOST(cores) int host_cores();                                 // threads the host can run at once
 HOST(sleep) void host_sleep(double seconds);                   // suspending
 HOST(poll) void host_poll();                                   // suspending: run typed lines, reload changed files
@@ -72,7 +72,7 @@ std::string interpTrace_(const char* (*where)(int slot, int off));
 // ---------------- code: modules, table slots, line tables ----------------
 JitBatch::JitBatch() {}
 JitBatch::~JitBatch() {}
-// Threads (the threads build): each thread has its own instance of fut.wasm and of every module the compiler
+// Threads (the threads build): each thread has its own instance of wika.wasm and of every module the compiler
 // emitted, and its own function table, which must hold what every other thread's holds, slot for slot. Every change
 // to a table is made by a thread holding codeMu, which first catches up (tableSync), then logs it; the others make
 // the changes they have yet to before they could reach them: whenever they switch isolates, decode a message (it may
@@ -87,7 +87,7 @@ struct TableOp { int kind; std::vector<uint8_t> mod; std::vector<int32_t> ops; u
 static std::deque<TableOp> tableLog;  // (under codeMu)
 static std::atomic<u32> tableLen;
 static thread_local u32 tableAt;      // how much of it this thread's table has
-// The C library has no thread exit hooks for thread_local destructors. fut's threads (a pool's, the ticker) never
+// The C library has no thread exit hooks for thread_local destructors. wika's threads (a pool's, the ticker) never
 // end, and the main thread's end is the process's: nothing to run.
 extern "C" int __cxa_thread_atexit(void (*)(void*), void*, void*) { return 0; }
 // exit(), replaced: the C library's runs the atexit handlers and closes stdio under locks, which a worker thread
@@ -109,7 +109,7 @@ extern "C" void exit(int code) {
 // malloc's memory (the C library's sbrk, replaced). A thread that grows the memory sees the new size at once, but
 // V8 tells the other threads' instances (and their JavaScript) asynchronously, and until they hear, memory past the
 // old end is out of bounds to them. So grow well ahead of use: what malloc hands out was grown long before. (And
-// fut_init grows it to 768 MB, before any thread runs, in layout: most programs never grow it again.)
+// wika_init grows it to 768 MB, before any thread runs, in layout: most programs never grow it again.)
 extern "C" void* sbrk(intptr_t inc) {
   constexpr size_t PAGE = 65536, AHEAD = 64 << 20;
   static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -174,7 +174,7 @@ static int64_t getLeb(const uint8_t* c, int n) {
   return bits < 64 && (v >> (bits - 1) & 1) ? int64_t(v | ~uint64_t(0) << bits) : (int64_t)v;
 }
 static std::vector<Install> installs;
-static bool patchModules = true;  // a patch has the modules' bytes (fut_patch_record)
+static bool patchModules = true;  // a patch has the modules' bytes (wika_patch_record)
 static std::string moduleKey(const std::vector<uint8_t>& b) {  // its length and FNV-1a (web/worker-runtime.js too)
   uint32_t h = 0x811c9dc5;
   for (uint8_t c : b) h = (h ^ c) * 0x01000193;
@@ -195,17 +195,17 @@ static u32 tableGrown;  // times the table grew by 64 slots
 static u32 tableEnd;    // its size, as far as slots go (the host's try_call slot may come before)
 // A client's slots for a server's (slotIn, below)
 static std::unordered_map<u32, u32> slotMap, slotBack;  // server -> client, client -> server
-static std::unordered_set<u32> initFree, chunkSlots;   // free when fut_init ended; top levels not yet retired here
+static std::unordered_set<u32> initFree, chunkSlots;   // free when wika_init ended; top levels not yet retired here
 static u32 initEnd;
-static size_t initMods;  // modules fut_init installed: their code holds C++ functions' table indices, the build's own
-static bool lateAdapter;  // a native was bound after fut_init: its adapter, in a patch, would call this build's C++ index
-// fut's slots start at SLOTS_FROM, past the C++ functions the linker put in the table (about 4600, fewer in
-// fut-run.wasm, which has no compiler): so a patch's slot numbers are the same in every build (tools/wasm-reloc).
+static size_t initMods;  // modules wika_init installed: their code holds C++ functions' table indices, the build's own
+static bool lateAdapter;  // a native was bound after wika_init: its adapter, in a patch, would call this build's C++ index
+// wika's slots start at SLOTS_FROM, past the C++ functions the linker put in the table (about 4600, fewer in
+// wika-run.wasm, which has no compiler): so a patch's slot numbers are the same in every build (tools/wasm-reloc).
 static constexpr u32 SLOTS_FROM = 8192;
 static void grow64() {
   if (!tableGrown) {
     u32 at = tableGrow(0, 0);
-    if (at > SLOTS_FROM) fputs("fut: the table holds more C++ functions than fit below SLOTS_FROM (src/wasm.cpp)\n", stderr), abort();
+    if (at > SLOTS_FROM) fputs("wika: the table holds more C++ functions than fit below SLOTS_FROM (src/wasm.cpp)\n", stderr), abort();
     if (at < SLOTS_FROM) tableGrow(SLOTS_FROM - at, undefSlot);
   }
   u32 first = tableGrow(64, undefSlot);
@@ -260,7 +260,7 @@ static V n_removeFile(V path) {  // a file or an empty directory, through the ho
 }
 static V n_env(V name) { strViewArg(name, "env", "the name"); return NIL; }
 static V n_environment() { return box(make<Map>()); }  // (no environment here)
-static V n_futPath() { return NIL; }
+static V n_wikaPath() { return NIL; }
 static V n_printErr(V v) {  // as sys.cpp's: to stderr (the host's console.error, or node's stderr)
   std::string t = is(v, K::Str) ? std::string(as<Str>(v)->sv()) : toStr(v);
   t.push_back('\n');
@@ -298,7 +298,7 @@ static V n_watchFiles(V) { noServing("watchFiles"); }
 static V n_fileChanges(V) { noServing("fileChanges"); }
 static V n_unwatchFiles(V) { noServing("unwatchFiles"); }
 void sysInit() {
-  native<n_fetch>("fetch"), native<n_fetchAll>("fetchAll"), native<n_env>("env"); native<n_environment>("environment"), native<n_futPath>("futPath");
+  native<n_fetch>("fetch"), native<n_fetchAll>("fetchAll"), native<n_env>("env"); native<n_environment>("environment"), native<n_wikaPath>("wikaPath");
   native<n_readFile>("readFile"), native<n_writeFile>("writeFile"), native<n_removeFile>("removeFile");
   native<n_printErr>("printErr"), native<n_readLine>("readLine"), native<n_cwd>("cwd"), native<n_exit>("exit");
   native<n_exec>("exec"), native<n_execAll>("execAll"), native<n_startProcess>("startProcess"), native<n_readOutput>("readOutput");
@@ -308,7 +308,7 @@ void sysInit() {
   native<n_closeServer>("httpClose"), native<n_watchFiles>("watchFiles"), native<n_fileChanges>("fileChanges"), native<n_unwatchFiles>("unwatchFiles");
 }
 void patchStub(CodeUnit* stub, void* target) { ops.push_back((int32_t)wa::slotOf(stub)), ops.push_back((int32_t)wa::slotOf(target)); }
-void jitRetire(CodeUnit* body) { Locked code(codeMu); retired.push_back(wa::slotOf(body)); }  // (fut_retire: the host)
+void jitRetire(CodeUnit* body) { Locked code(codeMu); retired.push_back(wa::slotOf(body)); }  // (wika_retire: the host)
 void jitShiftLines(CodeUnit* body, int delta) {
   if (auto it = lineTabs.find(wa::slotOf(body)); it != lineTabs.end()) {  // (not an inlined function's lines: its own file's)
     for (auto& l : it->second.lines) if (!(l.second >> INL_SHIFT)) l.second += delta;
@@ -362,12 +362,12 @@ void jitCollect() {  // install the batch as one module, then make the queued ta
   u32 nbodies = 0;
   std::vector<std::vector<uint8_t>> interpBodies;  // interpMode: each body (locals, then code)
   if (!batch.empty()) {
-    wa::uleb(s, 2 + NH), funcType(s, FUT_SIG);
+    wa::uleb(s, 2 + NH), funcType(s, WIKA_SIG);
     for (int h = 0; h < NH; h++) funcType(s, HSIG[h]);
     funcType(s, "i:l");
     section(m, 1, s), s.clear();
     wa::uleb(s, 5);
-    name(s, "env"), name(s, "memory"), s.insert(s.end(), {2, ONE_THREAD ? 0 : 3, 0});  // (threads: shared, as fut.wasm's)
+    name(s, "env"), name(s, "memory"), s.insert(s.end(), {2, ONE_THREAD ? 0 : 3, 0});  // (threads: shared, as wika.wasm's)
     if (!ONE_THREAD) wa::uleb(s, 65536);
     name(s, "env"), name(s, "table"), s.insert(s.end(), {1, 0x70, 0, 0});
     name(s, "env"), name(s, "sp"), s.insert(s.end(), {3, I32, 1});
@@ -503,7 +503,7 @@ static V rt_ffi(V* w, Ext* e) {
   }
   int failed = 0;
   double r = (syncDepth ? host_ffi_now : host_ffi)((int)(uintptr_t)e->fn - 1, e->sig, a, e->ret, &failed);
-  if (failed) {  // it threw: a fut error here, which try can catch
+  if (failed) {  // it threw: a wika error here, which try can catch
     std::string m((size_t)r, 0);
     host_take(m.data());
     ERR("@js %s(): %s", symName(e->sym).c_str(), m.c_str());
@@ -525,9 +525,9 @@ CodeUnit* ffiCode(Ext* e) {  // rt_ffi(window, e)
   k.c.insert(k.c.end(), {CALL_INDIRECT, 1 + H_FFI, 0, ENDOP});
   return jitInstall(k);
 }
-// A C++ function V f(V* window) callable from fut code: a wasm adapter with the fut signature tells C++ where the
-// fut stack is (the caller's sp) and passes the window on.
-void* futAdapter(void* cpp) {
+// A C++ function V f(V* window) callable from wika code: a wasm adapter with the wika signature tells C++ where the
+// wika stack is (the caller's sp) and passes the window on.
+void* wikaAdapter(void* cpp) {
   lateAdapter |= initMods > 0;  // (a patch couldn't carry it: patchWalk refuses)
   using namespace wa;
   Code k = thunk({LOCAL_GET, SP, GLOBAL_SET, 0, LOCAL_GET, W}, "<native>");
@@ -537,7 +537,7 @@ void* futAdapter(void* cpp) {
   return jitInstall(k);
 }
 // What each host function index names (lib, a newline, the name): a thread whose host didn't bind it (only the
-// compiling thread's did) looks it up itself (fut_extern_name).
+// compiling thread's did) looks it up itself (wika_extern_name).
 static std::vector<std::string> externNames;  // (under codeMu)
 void* externLookup(const std::string& lib, const std::string& name, const char** err) {
   int i = host_extern(lib.c_str(), name.c_str());
@@ -550,7 +550,7 @@ void* externLookup(const std::string& lib, const std::string& name, const char**
   if (i == -3) *err = "pending";  // a module the host has not loaded yet
   return i < 0 ? nullptr : (void*)(uintptr_t)(i + 1);
 }
-// Fut code runs below this C++ frame. It lowers __stack_pointer on its way into C++ helpers and never raises it
+// Wika code runs below this C++ frame. It lowers __stack_pointer on its way into C++ helpers and never raises it
 // again, so put it back: otherwise each call from C++ starts lower, and a loop of them (expect grows) overflows.
 V vmEnter(void* code, V* args) {
   void* sp = getsp();
@@ -588,7 +588,7 @@ struct Guard {
 #endif
   }
 };
-bool guardCompile(void (*f)(void*), void* ctx, std::string* err, bool* atEnd) {  // a compile outside fut_compile (tier 2, a test body)
+bool guardCompile(void (*f)(void*), void* ctx, std::string* err, bool* atEnd) {  // a compile outside wika_compile (tier 2, a test body)
   jmp_buf jb;
   Guard g;
   compileJmp = &jb;
@@ -633,8 +633,8 @@ __attribute__((noinline)) static void fiberBody(Fiber* f) {
   use(f), f->val = fiberCall(f);
   f->state = FIB_DONE, f->fn = NIL;
 }
-EXPORT(fut_fiber_start) void fiberStart(Fiber* f) { setsp(f->top), fiberBody(f); }  // no frame of its own: none on the resumer's stack
-EXPORT(fut_fiber_fail) void fiberFail(Fiber* f, int kind, V v) {  // an error (1) or a main() restart (2) ended it
+EXPORT(wika_fiber_start) void fiberStart(Fiber* f) { setsp(f->top), fiberBody(f); }  // no frame of its own: none on the resumer's stack
+EXPORT(wika_fiber_fail) void fiberFail(Fiber* f, int kind, V v) {  // an error (1) or a main() restart (2) ended it
   f->fail = kind, f->val = kind == 3 ? box(newStr((const char*)(uintptr_t)v)) : v, f->state = FIB_DONE, f->fn = NIL;
   if (kind == 3) f->fail = 1;
 }
@@ -655,7 +655,7 @@ void ctxSwap(void** save, void* to) {
   void* sp = getsp();
   *save = sp, host_ctx_switch(sp, to), setsp(sp);
 }
-EXPORT(fut_ctx_start) void ctxStart(void* top) {  // the host starts a fresh context: on its own stack, at its entry
+EXPORT(wika_ctx_start) void ctxStart(void* top) {  // the host starts a fresh context: on its own stack, at its entry
   setsp(top);
   void (*entry)();
   {
@@ -669,7 +669,7 @@ void ctxGone(void* ctx) { host_ctx_gone(ctx); }
 extern u32 tryCallSlot;  // interp.cpp
 struct TryBox { int64_t payload; void (*body)(void*); void* ctx; };  // payload first: try_call stores it there
 static int tryTramp(TryBox* b) { return b->body(b->ctx), 0; }
-bool catchFut(void (*body)(void*), void* ctx, V* err, std::string* trace) {
+bool catchWika(void (*body)(void*), void* ctx, V* err, std::string* trace) {
   if (!__atomic_load_n(&tryCallSlot, __ATOMIC_ACQUIRE)) {
     Locked code(codeMu);
     if (!tryCallSlot) __atomic_store_n(&tryCallSlot, tableTryCall(), __ATOMIC_RELEASE);
@@ -712,7 +712,7 @@ std::string canonicalPath(const std::string& p) {  // resolve . and .. (the host
   return r.empty() ? "/" : r;
 }
 void sleepFor(double s) { fflush(stdout), host_sleep(s); }
-// The host runs fut in a child process (Node: web/run.mjs again). args: one per line, the file (empty: source) last.
+// The host runs wika in a child process (Node: web/run.mjs again). args: one per line, the file (empty: source) last.
 // Its answer: "code timedOut outBytes\n" then stdout and stderr.
 bool runProcess(const RunSpec& q, ProcResult& r) {
   std::string a, x;
@@ -768,9 +768,9 @@ void platformInit() {
 // ---------------- the state compiling writes (tools/wasm-reloc) ----------------
 // The function table is the client's. A patch names slots by the server's numbers; slotIn gives each the client's
 // own, the same number where that one is free (so a client that applied only patches has the server's: its modules
-// need no rewriting, which a Cloudflare Worker, which can't compile them, relies on). The slots fut_init made are the
+// need no rewriting, which a Cloudflare Worker, which can't compile them, relies on). The slots wika_init made are the
 // same everywhere. A slot the server retired is the client's to free, except a top level's, which the client frees
-// once it has run (fut_retire).
+// once it has run (wika_retire).
 static bool initSlot(u32 s) { return s < initEnd && !initFree.count(s); }
 static u32 slotIn(u32 s) {
   if (!s || initSlot(s)) return s;
@@ -794,19 +794,19 @@ static void jitState(StateIO& io) {  // the function table's bookkeeping: its si
   u32 nb = (u32)batch.size(), no = (u32)ops.size(), grown = tableGrown, undef = undefSlot;
   io.raw(nb), io.raw(no), io.raw(undef);
   if (io.loading && (nb || no || !batch.empty() || !ops.empty())) stateFail("code waits to be installed");
-  if (undef != undefSlot) stateFail("the server's fut.wasm is another build");
+  if (undef != undefSlot) stateFail("the server's wika.wasm is another build");
   // The client's own, as the server's are the server's (tools/wasm-reloc compares them between compiling twins
   // only: a client frees a top level when the server's patch does, which may be later than it did itself)
   io.section("slots");
   std::vector<u32> free = freeSlots, ret = retired;
   std::sort(free.begin(), free.end()), std::sort(ret.begin(), ret.end());
   io.raw(grown), io.pods(free), io.pods(ret);
-  std::vector<Mod> ms(mods.begin() + std::min(initMods, mods.size()), mods.end());  // (not fut_init's: initMods)
+  std::vector<Mod> ms(mods.begin() + std::min(initMods, mods.size()), mods.end());  // (not wika_init's: initMods)
   io.each(ms, [&](Mod& m) {
     uint64_t n = m.bytes;
     io.raw(n), io.raw(m.refs), m.bytes = n;
   });
-  io.section("lines");  // (not fut_init's modules' bodies': each build's own, as initMods)
+  io.section("lines");  // (not wika_init's modules' bodies': each build's own, as initMods)
   auto own = [](const LineTab& t) { return (size_t)t.mod < initMods; };
   u32 n = (u32)std::count_if(lineTabs.begin(), lineTabs.end(), [&](auto& e) { return !own(e.second); });
   io.raw(n);
@@ -821,7 +821,7 @@ static void jitState(StateIO& io) {  // the function table's bookkeeping: its si
     if (io.loading) lineTabs[slotIn(s)] = std::move(fresh);
     else ++it;
   }
-  // stubs and what they lead to; not those leading to a C++ function (a native's, bound by fut_init): its index is
+  // stubs and what they lead to; not those leading to a C++ function (a native's, bound by wika_init): its index is
   // the linker's, each build's own (SLOTS_FROM)
   auto cpp = [](u32 b) { return b && b < SLOTS_FROM; };
   std::vector<std::pair<u32, u32>> to;
@@ -844,7 +844,7 @@ static void jitState(StateIO& io) {  // the function table's bookkeeping: its si
   }
   uint64_t made = cellsMade;
   io.raw(made), cellsMade = made;
-  // what each host function index names: a client's host binds it when it is first called (fut.js, externResolve)
+  // what each host function index names: a client's host binds it when it is first called (wika.js, externResolve)
   io.each(externNames, [&](std::string& n) { io.str(n); });
 }
 // Where the image and the arenas are (tools/wasm-reloc): addrOut and addrIn, for state; for code, a patch says where
@@ -858,13 +858,13 @@ void extArenaPlace(void* at);
 size_t heapRegionBytes();  // gc.cpp
 extern uint8_t* fixedRegion;
 // The address space: the cell arena, the extern records' and the heap's region (the image hangs from its top) at
-// one address in every build (FIXED_AT, past the stack and data: malloc is at 9.2 MB here in fut.wasm, fut-run.wasm
-// and fut-mt.wasm), so a patch's addresses in code are the same in each and its modules need no rewriting (a
+// one address in every build (FIXED_AT, past the stack and data: malloc is at 9.2 MB here in wika.wasm, wika-run.wasm
+// and wika-mt.wasm), so a patch's addresses in code are the same in each and its modules need no rewriting (a
 // Cloudflare Worker can't compile a rewritten one). Memory past it is malloc's again. Where malloc is already past
 // FIXED_AT (a build linked with a larger initial memory), they go where malloc puts them, and a patch's addresses
-// are rewritten (movedHere). fut-mt.wasm then grows its memory to 768 MB, before any thread runs: see sbrk.
+// are rewritten (movedHere). wika-mt.wasm then grows its memory to 768 MB, before any thread runs: see sbrk.
 static constexpr uintptr_t FIXED_AT = 12 << 20, WASM_PAGE = 1 << 16;
-static u32 movePages, moveCells, moveExts;  // fut_move's
+static u32 movePages, moveCells, moveExts;  // wika_move's
 static void layout() {
   auto up = [](size_t n) { return (n + WASM_PAGE - 1) / WASM_PAGE * WASM_PAGE; };
   size_t cells = up(NCELLS + 4096), exts = up(extArenaBytes() + 64 * 64), region = heapRegionBytes();
@@ -923,36 +923,36 @@ static void whereState(StateIO& io) {
   for (int i = 1; i < 3; i++) moves.push_back({(uintptr_t)was[2 * i], (uintptr_t)was[2 * i + 1], (intptr_t)(lo[i] - was[2 * i])});
   if (std::all_of(moves.begin(), moves.end(), [](const Move& m) { return !m.d; })) moves.clear();
 }
-// Before fut_init, for tools/wasm-reloc: the arenas and the heap's region start further in (`pages` 64 KB pages past
+// Before wika_init, for tools/wasm-reloc: the arenas and the heap's region start further in (`pages` 64 KB pages past
 // FIXED_AT; the cells `cells` bytes and the extern records `exts` times 64 bytes into their arenas), as they would
 // where malloc had them.
-EXPORT(fut_move) void futMove(u32 pages, u32 cells, u32 exts) { movePages = pages, moveCells = cells, moveExts = exts; }
+EXPORT(wika_move) void wikaMove(u32 pages, u32 cells, u32 exts) { movePages = pages, moveCells = cells, moveExts = exts; }
 static void stateWalk(StateIO& io) {
   symbolsState(io), globalsState(io), imageState(io), typesState(io), effectsState(io), expectsState(io), propsState(io);
   sharedState(io), gpuState(io), jitState(io);
 }
 static Compiled last;  // the last compile (or patch applied)
 static StateIO saved;
-// The state as bytes, then fut_state_sections: "name offset" lines (tools/wasm-reloc/reloc.mjs compares instances')
-EXPORT(fut_state) const uint8_t* futState(u32* len) {
+// The state as bytes, then wika_state_sections: "name offset" lines (tools/wasm-reloc/reloc.mjs compares instances')
+EXPORT(wika_state) const uint8_t* wikaState(u32* len) {
   Locked code(codeMu);
   saved = {}, stateWalk(saved), *len = (u32)saved.b.size();
   return saved.b.data();
 }
-EXPORT(fut_state_sections) const char* futStateSections() {
+EXPORT(wika_state_sections) const char* wikaStateSections() {
   static std::string t;
   t.clear();
   for (auto& [n, at] : saved.sections) t += n + " " + std::to_string(at) + "\n";
   return t.c_str();
 }
 // A patch: what a compile changed, for a client that has no sources (and doesn't compile) to apply. The state
-// after the compile, the modules it installed, and what fut_compile returns and the host then reads.
+// after the compile, the modules it installed, and what wika_compile returns and the host then reads.
 struct PatchInfo { u32 chunk; bool mainChanged; std::string log; std::vector<int> newVars; std::vector<TestCase> tests; bool tier = false; };
 static bool tierPatching = false;  // the patch to make is a tier-up's: the last compile's results (its tests) stay
 static void patchWalk(StateIO& io, PatchInfo& c) {
   stateWalk(io);
   io.section("install");
-  if (!io.loading && lateAdapter) stateFail("a native was bound after fut_init, and its adapter's code calls a C++ function by this build's index: bind natives at fut_init");
+  if (!io.loading && lateAdapter) stateFail("a native was bound after wika_init, and its adapter's code calls a C++ function by this build's index: bind natives at wika_init");
   if (!io.loading)
     for (auto& x : installs)
       for (size_t i = 1; i < x.ops.size(); i += 2)
@@ -969,9 +969,9 @@ static void patchWalk(StateIO& io, PatchInfo& c) {
   io.each(c.tests, [&](TestCase& t) { io.str(t.name), io.str(t.file), io.str(t.pending), io.raw(t.line), io.bits(t.code), io.raw(t.hash); });
 }
 // a server, from now on; modules: whether its patches carry the modules' bytes (else only their keys)
-EXPORT(fut_patch_record) void futPatchRecord(int modules) { recordInstalls = true, patchModules = modules, installs.clear(); }
-// After fut_compile (chunk: what it returned, 0 after an error, which changes state too): the patch, as bytes
-EXPORT(fut_patch) const uint8_t* futPatch(u32* len, u32 chunk) {
+EXPORT(wika_patch_record) void wikaPatchRecord(int modules) { recordInstalls = true, patchModules = modules, installs.clear(); }
+// After wika_compile (chunk: what it returned, 0 after an error, which changes state too): the patch, as bytes
+EXPORT(wika_patch) const uint8_t* wikaPatch(u32* len, u32 chunk) {
   Locked code(codeMu);
   PatchInfo c{chunk, chunk && last.mainChanged, chunk ? last.log : "", chunk ? last.newVars : std::vector<int>{}, chunk ? last.tests : std::vector<TestCase>{}};
   c.tier = std::exchange(tierPatching, false);
@@ -995,8 +995,8 @@ static std::vector<std::vector<uint8_t>> codeBodies(const std::vector<uint8_t>& 
   return out;
 }
 // A client: apply a patch, made by a server that compiled the same things this one applied before. Returns what
-// fut_compile would have: the new top level's slot, 0 if that compile failed.
-EXPORT(fut_patch_apply) u32 futPatchApply(const uint8_t* p, u32 len) {
+// wika_compile would have: the new top level's slot, 0 if that compile failed.
+EXPORT(wika_patch_apply) u32 wikaPatchApply(const uint8_t* p, u32 len) {
   Locked code(codeMu);
   StateIO io;
   io.loading = true, io.b.assign(p, p + len);
@@ -1071,25 +1071,25 @@ EXPORT(fut_patch_apply) u32 futPatchApply(const uint8_t* p, u32 len) {
 
 // A server: the client's reload failed (its top level or reload() raised). The patch that brings the old code back,
 // made as rollbackReload does, by compiling the previous sources again; the client puts back the data itself.
-EXPORT(fut_revert_patch) const uint8_t* futRevertPatch(u32* len) {
+EXPORT(wika_revert_patch) const uint8_t* wikaRevertPatch(u32* len) {
   Locked code(codeMu);
   std::string err;
-  if (!revertReload(last.newVars, &err)) fprintf(stderr, "[fut] the previous code did not compile again: %s\n", err.c_str());
+  if (!revertReload(last.newVars, &err)) fprintf(stderr, "[wika] the previous code did not compile again: %s\n", err.c_str());
   PatchInfo c{0, false, "", {}};
   c.tier = std::exchange(tierPatching, false);
   saved = {}, patchWalk(saved, c), installs.clear(), *len = (u32)saved.b.size();
   return saved.b.data();
 }
 // A client: its reload failed. The data as it was before (txnAbort), then the old code (the server's revert patch).
-EXPORT(fut_patch_revert) void futPatchRevert(const uint8_t* p, u32 len) {
+EXPORT(wika_patch_revert) void wikaPatchRevert(const uint8_t* p, u32 len) {
   txnAbort();
-  futPatchApply(p, len);
-  fputs("[fut] reload rolled back: the program's data and code are as they were before it\n", stderr);
+  wikaPatchApply(p, len);
+  fputs("[wika] reload rolled back: the program's data and code are as they were before it\n", stderr);
 }
 
 // ---------------- the host's entry points ----------------
 static TLS std::string text;  // what the last string-returning export returned
-EXPORT(fut_std) void futStd(const char* dir) { stdRoot = canonicalPath(dir); }  // the host says where std/ is
+EXPORT(wika_std) void wikaStd(const char* dir) { stdRoot = canonicalPath(dir); }  // the host says where std/ is
 // flags: 1 verbose, 2 no tier 2 (nothing compiles after a program loads: a Cloudflare Worker can't compile code)
 // 4 interpret the compiled code (interp.cpp) instead of installing it: a host that can't compile at all), 8 count steps,
 // 16 the optimizing tier (opt.cpp, lower_wasm.h) before tier 2
@@ -1106,53 +1106,53 @@ static CodeUnit* boundThunk() {
   k.c.insert(k.c.end(), {CALL_INDIRECT, 0, 0, ENDOP});
   return jitInstall(k);
 }
-EXPORT(fut_init) void futInit(int flags) {  // installs the natives' adapters
+EXPORT(wika_init) void wikaInit(int flags) {  // installs the natives' adapters
   verbose = flags & 1, interpMode = flags & 4;
   const bool interpOpt = flags & 256;
   noTier = (flags & 2) || (interpMode && (!interpOpt || !(flags & 16) || !ONE_THREAD));
   stepsOn = flags & 8;  // count steps in all code, budget() or not (fuel.cpp)
   optWasm = flags & 16;
   osrWasm = !(flags & 64) && !interpMode;
-  if (flags & 128) profileStart(PASS_COUNTS, 0);  // fut --profile: exact counts per function (profile.cpp), all in tier 1
-  if (flags & 32) hotAt = 2;  // (testing the tiers: FUT_HOT in web/run.mjs)
+  if (flags & 128) profileStart(PASS_COUNTS, 0);  // wika --profile: exact counts per function (profile.cpp), all in tier 1
+  if (flags & 32) hotAt = 2;  // (testing the tiers: WIKA_HOT in web/run.mjs)
   layout();
   if (interpMode) interpInit();
   rtInit();
   boundCode = boundThunk();
   // Code calls helpers through the table. A C++ function's index there is the linker's, which another build
-  // (fut-run.wasm) numbers otherwise, so each gets a slot of fut's own (copied into it), the same in every build.
+  // (wika-run.wasm) numbers otherwise, so each gets a slot of wika's own (copied into it), the same in every build.
   for (int h = 0; h < NH; h++)
     if (vm->helpers[h]) ops.push_back((int32_t)slot()), ops.push_back((int32_t)wa::slotOf(vm->helpers[h])), vm->helpers[h] = (void*)(uintptr_t)ops[ops.size() - 2];
   jitCollect(), refRelease = host_ref_gone;
   initEnd = tableEnd, initFree = {freeSlots.begin(), freeSlots.end()}, initMods = mods.size();  // (slotIn: these are the same everywhere)
 }
-EXPORT(fut_extern_name) const char* futExternName(int i) {  // "lib\nname" of host function i, or ""
+EXPORT(wika_extern_name) const char* wikaExternName(int i) {  // "lib\nname" of host function i, or ""
   Locked code(codeMu);
   return (text = i >= 0 && (size_t)i < externNames.size() ? externNames[i] : ""), text.c_str();
 }
-EXPORT(fut_extern_count) int futExternCount() { Locked code(codeMu); return (int)externNames.size(); }  // host functions named
-EXPORT(fut_set_trycall) void futSetTryCall(u32 slot) { interpSetTryCall(slot); }  // the host's try_call (see interp.cpp)
-EXPORT(fut_isolates) int futIsolates() { return isolates; }  // running now: the program's first, and those it spawned
-EXPORT(fut_seed) void futSeed(double seed) { isolateSeed = (uint64_t)seed; }  // --seed n
-EXPORT(fut_arg) void futArg(const char* a) { programArgs.push_back(a); }  // what follows the file: args()
-EXPORT(fut_threads) void futThreads(int n) { isolateThreads = n; }               // --threads n
+EXPORT(wika_extern_count) int wikaExternCount() { Locked code(codeMu); return (int)externNames.size(); }  // host functions named
+EXPORT(wika_set_trycall) void wikaSetTryCall(u32 slot) { interpSetTryCall(slot); }  // the host's try_call (see interp.cpp)
+EXPORT(wika_isolates) int wikaIsolates() { return isolates; }  // running now: the program's first, and those it spawned
+EXPORT(wika_seed) void wikaSeed(double seed) { isolateSeed = (uint64_t)seed; }  // --seed n
+EXPORT(wika_arg) void wikaArg(const char* a) { programArgs.push_back(a); }  // what follows the file: args()
+EXPORT(wika_threads) void wikaThreads(int n) { isolateThreads = n; }               // --threads n
 #if !ONE_THREAD
-EXPORT(fut_exit_request) void futExitRequest(int code) { unwindLocks(nullptr), isolatesExit(code); }  // a worker thread's exit (or trap)
+EXPORT(wika_exit_request) void wikaExitRequest(int code) { unwindLocks(nullptr), isolatesExit(code); }  // a worker thread's exit (or trap)
 #endif
-EXPORT(fut_heap) void futHeap(u32 mb) { gcRegion(size_t(mb) << 20); }  // before fut_init
+EXPORT(wika_heap) void wikaHeap(u32 mb) { gcRegion(size_t(mb) << 20); }  // before wika_init
 void setUntimed(bool on);  // test.cpp
-EXPORT(fut_untimed) void futUntimed(u32 on) { setUntimed(on); }  // a host whose clock stands still while code runs
-EXPORT(fut_alloc) char* futAlloc(u32 n) { return (char*)malloc(n); }
-EXPORT(fut_free) void futFree(char* p) { free(p); }
+EXPORT(wika_untimed) void wikaUntimed(u32 on) { setUntimed(on); }  // a host whose clock stands still while code runs
+EXPORT(wika_alloc) char* wikaAlloc(u32 n) { return (char*)malloc(n); }
+EXPORT(wika_free) void wikaFree(char* p) { free(p); }
 // Compile a file (text null) or REPL input; returns the chunk's slot, 0 after an error (printed), -1 if input ended early,
-// -2 if it needs modules the host has not loaded yet (fut_info(3) lists them).
-EXPORT(fut_compile) int futCompile(const char* path, int reload, int echo, const char* src, int tests) {
+// -2 if it needs modules the host has not loaded yet (wika_info(3) lists them).
+EXPORT(wika_compile) int wikaCompile(const char* path, int reload, int echo, const char* src, int tests) {
   jmp_buf jb;
   Guard g;
   compileJmp = &jb;
   if (setjmp(jb)) {
     g.landed(), batch.clear(), ops.clear();
-    if (!modulesPending.empty()) return -2;  // the host loads them (fut_info(3)) and compiles again
+    if (!modulesPending.empty()) return -2;  // the host loads them (wika_info(3)) and compiles again
     if (echo && compileAtEnd) return -1;
     if (tests) return reportCompileError(compileErr), 0;
     return fflush(stdout), fprintf(stderr, "%s\n", compileErr.c_str()), 0;
@@ -1163,41 +1163,41 @@ EXPORT(fut_compile) int futCompile(const char* path, int reload, int echo, const
   return (int)wa::slotOf(last.chunk);
 }
 // 0: the reload log, 1: the files compiled, 2: the last compile error, 3: the modules it waits for
-EXPORT(fut_info) const char* futInfo(int what) {
+EXPORT(wika_info) const char* wikaInfo(int what) {
   text = what == 0 ? last.log : what == 2 ? compileErr : "";
   if (what == 1) for (auto& f : last.files) text += f + "\n";
   if (what == 3) for (auto& m : modulesPending) text += m + "\n";
   return text.c_str();
 }
-EXPORT(fut_main_changed) int futMainChanged() { return last.mainChanged; }
-EXPORT(fut_sources_hash) const char* futSourcesHash() { static std::string h; Locked code(codeMu); return (h = sourcesHash()).c_str(); }
-EXPORT(fut_fn) int futFn(const char* nm) {  // a top-level fn of no arguments: its stub, else 0
+EXPORT(wika_main_changed) int wikaMainChanged() { return last.mainChanged; }
+EXPORT(wika_sources_hash) const char* wikaSourcesHash() { static std::string h; Locked code(codeMu); return (h = sourcesHash()).c_str(); }
+EXPORT(wika_fn) int wikaFn(const char* nm) {  // a top-level fn of no arguments: its stub, else 0
   int s = symFind(nm);
   Global* g = s < 0 ? nullptr : fnNamed(s);
   return g && ((Fn*)g->o)->arity == 0 ? (int)wa::slotOf(g->stub) : 0;
 }
-EXPORT(fut_pin_fn) int futPinFn(const char* nm) {  // a top-level fn, pinned for fut_apply: its id, else -1
+EXPORT(wika_pin_fn) int wikaPinFn(const char* nm) {  // a top-level fn, pinned for wika_apply: its id, else -1
   int s = symFind(nm);
   Global* g = s < 0 ? nullptr : fnNamed(s);
   return g ? jsPin(box(g->o)) : -1;
 }
-EXPORT(fut_call) V futCall(int slot) { return vmCall((void*)(uintptr_t)slot); }
-EXPORT(fut_retire) void futRetire(int slot) { jitRetire((CodeUnit*)(uintptr_t)slot); }
+EXPORT(wika_call) V wikaCall(int slot) { return vmCall((void*)(uintptr_t)slot); }
+EXPORT(wika_retire) void wikaRetire(int slot) { jitRetire((CodeUnit*)(uintptr_t)slot); }
 void tierElsewhere(void* t, u32 m) { host_hot((u32)(uintptr_t)t, m); }
-EXPORT(fut_tier_up) u32 futTierUp(u32 t, u32 m) { return tierPatching = true, tierUpFor((void*)(uintptr_t)t, m & 127); }
+EXPORT(wika_tier_up) u32 wikaTierUp(u32 t, u32 m) { return tierPatching = true, tierUpFor((void*)(uintptr_t)t, m & 127); }
 // n slots for a client's own code, which a server's patches know nothing of (tools/wasm-reloc: a client whose
 // function table differs from the server's)
-EXPORT(fut_slots_take) void futSlotsTake(int n) { Locked code(codeMu); while (n-- > 0) tableInstall(nullptr, 0, std::vector<int32_t>{(int32_t)slot(), (int32_t)undefSlot}.data(), 1); }
-EXPORT(fut_replay_begin) void futReplayBegin(const char* log, int record) { replayBegin(log, record); }  // see replay.cpp
-EXPORT(fut_replay_log) const char* futReplayLog() { return (text = replayLog()).c_str(); }
-EXPORT(fut_profile_report) const char* futProfileReport() { return (text = profileReport()).c_str(); }  // --profile
-EXPORT(fut_profile_time) void futProfileTime(const char* names) { profileTime(names), profileStart(PASS_TIME, 0); }  // --time f,g
-EXPORT(fut_str) const char* futStr(V v) { return (text = toStr(v)).c_str(); }
-EXPORT(fut_error_line) const char* futErrorLine(V v) { return (text = errorLine(v)).c_str(); }  // with its [code]
+EXPORT(wika_slots_take) void wikaSlotsTake(int n) { Locked code(codeMu); while (n-- > 0) tableInstall(nullptr, 0, std::vector<int32_t>{(int32_t)slot(), (int32_t)undefSlot}.data(), 1); }
+EXPORT(wika_replay_begin) void wikaReplayBegin(const char* log, int record) { replayBegin(log, record); }  // see replay.cpp
+EXPORT(wika_replay_log) const char* wikaReplayLog() { return (text = replayLog()).c_str(); }
+EXPORT(wika_profile_report) const char* wikaProfileReport() { return (text = profileReport()).c_str(); }  // --profile
+EXPORT(wika_profile_time) void wikaProfileTime(const char* names) { profileTime(names), profileStart(PASS_TIME, 0); }  // --time f,g
+EXPORT(wika_str) const char* wikaStr(V v) { return (text = toStr(v)).c_str(); }
+EXPORT(wika_error_line) const char* wikaErrorLine(V v) { return (text = errorLine(v)).c_str(); }  // with its [code]
 // The program ended (failed: with an error): wait for the isolates it started (stopping them if it failed). "" or
 // what fails it now: a deadlock among them, or one that failed with nothing joining it. (Suspending: call it promising.)
-EXPORT(fut_isolates_finish) const char* futIsolatesFinish(int failed) { return (text = isolatesFinish(failed)).c_str(); }
-EXPORT(fut_where) const char* futWhere(int slot, int off) {  // "name (file:line)" for a frame at module offset off
+EXPORT(wika_isolates_finish) const char* wikaIsolatesFinish(int failed) { return (text = isolatesFinish(failed)).c_str(); }
+EXPORT(wika_where) const char* wikaWhere(int slot, int off) {  // "name (file:line)" for a frame at module offset off
   Locked code(codeMu);  // (another thread's compile may be adding to them)
   auto it = lineTabs.find(slot);
   if (it == lineTabs.end() || it->second.file.empty()) return "";
@@ -1211,48 +1211,48 @@ EXPORT(fut_where) const char* futWhere(int slot, int off) {  // "name (file:line
   }
   return (text += it->second.name + " (" + it->second.file + ":" + std::to_string(line) + ")").c_str();
 }
-// interpMode: the interpreted frames' trace (as fut_where gives them) when a fut exception is thrown; reset: the
+// interpMode: the interpreted frames' trace (as wika_where gives them) when a wika exception is thrown; reset: the
 // host caught one, so no interpreted frame is active
-EXPORT(fut_interp_trace) const char* futInterpTraceText() { return (text = interpTrace_(futWhere)).c_str(); }
-EXPORT(fut_interp_reset) void futInterpReset() { interpTop = nullptr; }
-EXPORT(fut_live) u32 futLive() { return (u32)jitLive(); }
-// fut test: the host calls the top level, then each test's code, catching errors (see test.cpp for the rest)
-EXPORT(fut_tests_begin) void futTestsBegin(int json, const char* filter) { testsBegin({json != 0, filter}); }
-EXPORT(fut_test_count) int futTestCount() { return (int)last.tests.size(); }
-EXPORT(fut_test_name) const char* futTestName(int i) { return last.tests[i].name.c_str(); }
-EXPORT(fut_test_start) int futTestStart(int i) { return (int)wa::slotOf(testStart(last.tests[i])); }
-EXPORT(fut_test_finish) void futTestFinish(int i, int errored, const char* err) { testFinish(last.tests[i], errored, err); }
-EXPORT(fut_test_top_error) void futTestTopError(const char* err) { reportTopError(err); }
-EXPORT(fut_tests_end) int futTestsEnd() { return testsEnd(); }
-// -w (fut.js's run with watch): test blocks compile too, and after a reload the host runs those it may affect, each
-// rolled back (retest in fut.js and main.cpp)
-EXPORT(fut_watch_tests) void futWatchTests(int on) { watchTests = on; }
-EXPORT(fut_retest_count) int futRetestCount() { return (int)last.rerun.size(); }
-EXPORT(fut_retest_begin) void futRetestBegin() { retestBegin(); }
-EXPORT(fut_retest_start) int futRetestStart(int k) { return (int)wa::slotOf(testStart(last.tests[last.rerun[k]])); }
-EXPORT(fut_retest_finish) void futRetestFinish(int k, int errored, const char* err) { retestResult(last.tests[last.rerun[k]], errored, err); }
-EXPORT(fut_retest_end) void futRetestEnd() { retestEnd(); }
-// The last compile's interfaces: mode 0 reports them as text, 1 as JSON, 2 writes them (fut api); the number
-EXPORT(fut_explain) int futExplain(const char* code) { int r = explain(*code ? code : nullptr); return fflush(stdout), fflush(stderr), r; }
-EXPORT(fut_api) int futApi(int mode, const char* program) {
+EXPORT(wika_interp_trace) const char* wikaInterpTraceText() { return (text = interpTrace_(wikaWhere)).c_str(); }
+EXPORT(wika_interp_reset) void wikaInterpReset() { interpTop = nullptr; }
+EXPORT(wika_live) u32 wikaLive() { return (u32)jitLive(); }
+// wika test: the host calls the top level, then each test's code, catching errors (see test.cpp for the rest)
+EXPORT(wika_tests_begin) void wikaTestsBegin(int json, const char* filter) { testsBegin({json != 0, filter}); }
+EXPORT(wika_test_count) int wikaTestCount() { return (int)last.tests.size(); }
+EXPORT(wika_test_name) const char* wikaTestName(int i) { return last.tests[i].name.c_str(); }
+EXPORT(wika_test_start) int wikaTestStart(int i) { return (int)wa::slotOf(testStart(last.tests[i])); }
+EXPORT(wika_test_finish) void wikaTestFinish(int i, int errored, const char* err) { testFinish(last.tests[i], errored, err); }
+EXPORT(wika_test_top_error) void wikaTestTopError(const char* err) { reportTopError(err); }
+EXPORT(wika_tests_end) int wikaTestsEnd() { return testsEnd(); }
+// -w (wika.js's run with watch): test blocks compile too, and after a reload the host runs those it may affect, each
+// rolled back (retest in wika.js and main.cpp)
+EXPORT(wika_watch_tests) void wikaWatchTests(int on) { watchTests = on; }
+EXPORT(wika_retest_count) int wikaRetestCount() { return (int)last.rerun.size(); }
+EXPORT(wika_retest_begin) void wikaRetestBegin() { retestBegin(); }
+EXPORT(wika_retest_start) int wikaRetestStart(int k) { return (int)wa::slotOf(testStart(last.tests[last.rerun[k]])); }
+EXPORT(wika_retest_finish) void wikaRetestFinish(int k, int errored, const char* err) { retestResult(last.tests[last.rerun[k]], errored, err); }
+EXPORT(wika_retest_end) void wikaRetestEnd() { retestEnd(); }
+// The last compile's interfaces: mode 0 reports them as text, 1 as JSON, 2 writes them (wika api); the number
+EXPORT(wika_explain) int wikaExplain(const char* code) { int r = explain(*code ? code : nullptr); return fflush(stdout), fflush(stderr), r; }
+EXPORT(wika_api) int wikaApi(int mode, const char* program) {
   return mode == 2 ? writeInterfaces(last, program) : reportInterfaces(checkInterfaces(last), mode == 1, program);
 }
-EXPORT(fut_poll) u32* futPoll() { return &vm->poll; }
-// fut map: the declarations of the last compile; the number shown. fut_infer_effects first: the next compiles work out
+EXPORT(wika_poll) u32* wikaPoll() { return &vm->poll; }
+// wika map: the declarations of the last compile; the number shown. wika_infer_effects first: the next compiles work out
 // what each function does too (Compiled::effects).
-EXPORT(fut_infer_effects) void futInferEffects(int on) { inferEffectsWanted = on, mapShowsEffects = on & 1; }  // 1: --effects; 2: --json (deep hashes)
-EXPORT(fut_map) int futMap(int pub, int json, const char* query, const char* program, int budget) { return printMap(last, pub, json, query, program, budget); }
-// A fut function JavaScript holds (pinned as id), called with args (a JSON array): its result as JSON text. An
-// error in it propagates as a fut exception. Called directly while an extern call is in progress (a callback, as
+EXPORT(wika_infer_effects) void wikaInferEffects(int on) { inferEffectsWanted = on, mapShowsEffects = on & 1; }  // 1: --effects; 2: --json (deep hashes)
+EXPORT(wika_map) int wikaMap(int pub, int json, const char* query, const char* program, int budget) { return printMap(last, pub, json, query, program, budget); }
+// A wika function JavaScript holds (pinned as id), called with args (a JSON array): its result as JSON text. An
+// error in it propagates as a wika exception. Called directly while an extern call is in progress (a callback, as
 // Array.map makes), else at a safepoint, through a promising wrapper.
-static TLS std::string applied;  // (a thread's: fut functions run on several at once)
-EXPORT(fut_sync) void futSync(int d) {  // the host calls fut code synchronously (1), and it returned (-1)
+static TLS std::string applied;  // (a thread's: wika functions run on several at once)
+EXPORT(wika_sync) void wikaSync(int d) {  // the host calls wika code synchronously (1), and it returned (-1)
   syncDepth += d;
   if (!syncDepth && syncPoll) syncPoll = false, __atomic_fetch_or(&vm->poll, 1u, __ATOMIC_RELAXED);
 }
-EXPORT(fut_apply) const char* futApply(int id, const char* args) {
+EXPORT(wika_apply) const char* wikaApply(int id, const char* args) {
   V f = jsPinned(id);
-  if (f == NIL) ERR("@js a fut function called from JavaScript after it was released");
+  if (f == NIL) ERR("@js a wika function called from JavaScript after it was released");
   V a = fromJs(args);
   volatile V hold = a;  // (rest below allocates)
   (void)hold;
@@ -1279,10 +1279,10 @@ EXPORT(fut_apply) const char* futApply(int id, const char* args) {
   return (applied = toJs(r)).c_str();
 }
 // A fixed-arity numeric entry point for synchronous hosts. A plain NaN is
-// canonicalized before boxing so a host cannot supply Fut's tagged bits.
-EXPORT(fut_apply_numbers) double futApplyNumbers(int id, int count, double a, double b, double c, double d, double e, double f, double g) {
+// canonicalized before boxing so a host cannot supply Wika's tagged bits.
+EXPORT(wika_apply_numbers) double wikaApplyNumbers(int id, int count, double a, double b, double c, double d, double e, double f, double g) {
   V pinned = jsPinned(id);
-  if (!is(pinned, K::Fn)) ERR("@js a numeric call needs a named Fut function");
+  if (!is(pinned, K::Fn)) ERR("@js a numeric call needs a named Wika function");
   Fn* fn = as<Fn>(pinned);
   if (count < 0 || count > 7 || fn->arity != count || fn->rest)
     ERR("@js a numeric call needs the function's exact number of parameters (at most seven, no rest parameter)");
@@ -1293,26 +1293,26 @@ EXPORT(fut_apply_numbers) double futApplyNumbers(int id, int count, double a, do
   if (!isNum(result)) ERR("@js a numeric call needs a numeric result");
   return num(result);
 }
-EXPORT(fut_unpin) void futUnpin(int id) { jsUnpin(id); }
-// Transactions, for the host: a hot reload's top level and reload() hook run inside one (see hostPoll in fut.js),
+EXPORT(wika_unpin) void wikaUnpin(int id) { jsUnpin(id); }
+// Transactions, for the host: a hot reload's top level and reload() hook run inside one (see hostPoll in wika.js),
 // and an error that reaches the host rolls back those opened since the call began.
-EXPORT(fut_txn_depth) u32 futTxnDepth() { return vm->txn; }
+EXPORT(wika_txn_depth) u32 wikaTxnDepth() { return vm->txn; }
 // Code the host runs (top level, main, a REPL line, a reload) is unchecked and starts with no handlers, whatever the
 // code it interrupts may do; leaving puts that code's effect state back (see effEnter).
-EXPORT(fut_eff_enter) u32 futEffEnter() { return effEnter(); }
-EXPORT(fut_eff_leave) void futEffLeave(u32 depth) { effLeave(depth); }
-EXPORT(fut_txn_begin) void futTxnBegin() { txnBegin(); }
-EXPORT(fut_txn_commit) void futTxnCommit() { txnCommit(); }
-EXPORT(fut_txn_unwind) void futTxnUnwind(u32 depth) { txnUnwind(depth); }
-EXPORT(fut_reload_failed) void futReloadFailed() { rollbackReload(last.newVars); }
+EXPORT(wika_eff_enter) u32 wikaEffEnter() { return effEnter(); }
+EXPORT(wika_eff_leave) void wikaEffLeave(u32 depth) { effLeave(depth); }
+EXPORT(wika_txn_begin) void wikaTxnBegin() { txnBegin(); }
+EXPORT(wika_txn_commit) void wikaTxnCommit() { txnCommit(); }
+EXPORT(wika_txn_unwind) void wikaTxnUnwind(u32 depth) { txnUnwind(depth); }
+EXPORT(wika_reload_failed) void wikaReloadFailed() { rollbackReload(last.newVars); }
 #if !ONE_THREAD
-// A reload with isolates running (hostPoll in fut.js), as main.cpp's hotReload: stop the others (1 if there were
+// A reload with isolates running (hostPoll in wika.js), as main.cpp's hotReload: stop the others (1 if there were
 // any), patch, copy the globals to them (sync), have each run the new top level and reload() in a transaction of its
 // own (parts: "" or the first error), then all commit or all roll back (verdict).
-EXPORT(fut_isolates_stop) int futIsolatesStop() { return isolatesStop(); }
-EXPORT(fut_isolates_sync) void futIsolatesSync() { isolatesSync(); }
-EXPORT(fut_isolates_parts) const char* futIsolatesParts(u32 chunk, u32 hook) {
+EXPORT(wika_isolates_stop) int wikaIsolatesStop() { return isolatesStop(); }
+EXPORT(wika_isolates_sync) void wikaIsolatesSync() { isolatesSync(); }
+EXPORT(wika_isolates_parts) const char* wikaIsolatesParts(u32 chunk, u32 hook) {
   return (text = isolatesParts((void*)(uintptr_t)chunk, hook ? (void*)(uintptr_t)hook : nullptr)).c_str();
 }
-EXPORT(fut_isolates_verdict) void futIsolatesVerdict(int commit) { isolatesVerdict(commit); }
+EXPORT(wika_isolates_verdict) void wikaIsolatesVerdict(int commit) { isolatesVerdict(commit); }
 #endif

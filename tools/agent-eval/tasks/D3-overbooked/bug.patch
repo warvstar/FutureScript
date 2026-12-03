@@ -1,5 +1,5 @@
---- a/schedule.fut
-+++ b/schedule.fut
+--- a/schedule.wika
++++ b/schedule.wika
 @@ -59,7 +59,7 @@
  
  // Weeks it would take who to finish everything assigned to them.

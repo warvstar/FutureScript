@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// fut on Cloudflare Workers: build bundles that run fut programs and test files with no code generation at run time
+// wika on Cloudflare Workers: build bundles that run wika programs and test files with no code generation at run time
 // (see web/worker-runtime.js), and run them under Node the way a Worker would.
 //
-//   node web/worker.mjs build --durable Room --binding ROOMS prog.fut outdir    one object per route with fn durable(event,host)
-//   node web/worker.mjs build --library dispatch [--root dir] prog.fut outdir  import openProgram() from the generated worker.js
-//   node web/worker.mjs build prog.fut outdir         a Worker whose requests go to prog.fut's fn serve(req)
+//   node web/worker.mjs build --durable Room --binding ROOMS prog.wika outdir    one object per route with fn durable(event,host)
+//   node web/worker.mjs build --library dispatch [--root dir] prog.wika outdir  import openProgram() from the generated worker.js
+//   node web/worker.mjs build prog.wika outdir         a Worker whose requests go to prog.wika's fn serve(req)
 //   node web/worker.mjs build --tests [--shards N | --max-kb K] [--root dir] [--name w] [--heap-mb M] outdir files...
 //                                                     test files, in shards: outdir/shard-<i>/ each, and
 //                                                     outdir/manifest.json (which tests are in which shard);
@@ -13,13 +13,13 @@
 //   node web/worker.mjs build --interp [--pages kv-id] outdir   one static Worker that compiles and runs whatever it is sent,
 //                                                     interpreting the code (POST /run: see createInterpWorker)
 //   node web/worker.mjs send bundle|url [--root dir] (--main file | files...) [--filter text]
-//                                                     send sources (every .fut, .api and fut.pkg below root) to an
+//                                                     send sources (every .wika, .api and wika.pkg below root) to an
 //                                                     interpreting Worker: its tests, or the program's output
 //   node web/worker.mjs run bundle [path] [--method M] [--body text]
 //                                                     one request to a bundle, under Node, as in a Worker
 //   node web/worker.mjs test outdir|bundle [--filter text] [--json]
 //                                                     every shard's tests, under Node, as in Workers
-// Each bundle is a directory `npx wrangler dev` (or `deploy`) runs: worker.js, fut.wasm, the modules its programs
+// Each bundle is a directory `npx wrangler dev` (or `deploy`) runs: worker.js, wika.wasm, the modules its programs
 // compile to (m/*.wasm), the programs compiled, as patches (patch.bin, or p/*.bin for test files and the programs
 // they run), no sources (only the files tests read as they ran at build time: app/, each as <file>.txt),
 // wrangler.toml, and bundle.json (what worker.js imports, for Node).
@@ -27,8 +27,8 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync,
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
-import { createFut, tryCallBytes } from "./fut.js";
-import { ROOT, compiledProgram, createInterpWorker, createWorker, futOptions, moduleKey, runChild, setHeapMB } from "./worker-runtime.js";
+import { createWika, tryCallBytes } from "./wika.js";
+import { ROOT, compiledProgram, createInterpWorker, createWorker, wikaOptions, moduleKey, runChild, setHeapMB } from "./worker-runtime.js";
 
 const here = dirname(new URL(import.meta.url).pathname), repo = resolve(here, "..");
 const COMPAT_DATE = "2025-09-01";
@@ -36,23 +36,23 @@ const usage = readFileSync(new URL(import.meta.url), "utf8").split("\n").slice(3
 const die = (m, code = 2) => (process.stderr.write(m.endsWith("\n") ? m : m + "\n"), process.exit(code));
 
 // ---- compiling ahead of time: each program in a fresh instance, as the Worker will ----
-const futWasm = readFileSync(join(repo, "build", "fut.wasm"));
-let futModule, HEAP_MB = 32;  // the wasm heap the bundle's code is compiled for (--heap-mb)
-// The modules fut-run.wasm (what a bundle runs) installs as it starts: its own, as their code calls its C++
+const wikaWasm = readFileSync(join(repo, "build", "wika.wasm"));
+let wikaModule, HEAP_MB = 32;  // the wasm heap the bundle's code is compiled for (--heap-mb)
+// The modules wika-run.wasm (what a bundle runs) installs as it starts: its own, as their code calls its C++
 // functions, whose table indices are its build's. A Worker can't compile them either.
 let runStartup;
 const startupModules = () => (runStartup ??= (async () => {
   const modules = new Map(), module = (b) => (modules.set(moduleKey(b), b.slice()), new WebAssembly.Module(b));
-  const wasm = await WebAssembly.compile(readFileSync(join(repo, "build", "fut-run.wasm")));
-  await createFut({ ...futOptions({ wasm, read: () => null, module, write: () => {} }), std: "/std" });
+  const wasm = await WebAssembly.compile(readFileSync(join(repo, "build", "wika-run.wasm")));
+  await createWika({ ...wikaOptions({ wasm, read: () => null, module, write: () => {} }), std: "/std" });
   return modules;
 })());
-// A test file boots from a patch too (tools/wasm-reloc): a fresh instance compiles it as `fut test` does
-// (fut.testPatch) and checks its interfaces, and the Worker's instance applies the patch and replays what that printed
+// A test file boots from a patch too (tools/wasm-reloc): a fresh instance compiles it as `wika test` does
+// (wika.testPatch) and checks its interfaces, and the Worker's instance applies the patch and replays what that printed
 // (worker-runtime.js, compiledProgram). Its bundle has the patch and the modules, but no sources. A file whose tests
 // start programs (run()) runs them here, as the Worker will, to compile those, and to keep the files they read.
 async function compileProgram(root, file) {
-  futModule ??= await WebAssembly.compile(futWasm);
+  wikaModule ??= await WebAssembly.compile(wikaWasm);
   const main = ROOT + "/" + relative(root, file).split(sep).join("/"), modules = new Map(), files = new Map(), patches = new Map(), sources = [];
   const local = (p) => {
     const base = p.startsWith(ROOT + "/") ? root : null;
@@ -89,22 +89,22 @@ async function compileOne(prog, path, test, json, read) {
   const write = (fd, b) => (fd == 2 ? err : out).push(Buffer.from(b).toString());
   const module = (b) => (prog.modules.set(moduleKey(b), b.slice()), new WebAssembly.Module(b));
   // (externs bind for real, so one the host lacks is a compile error, as when a test file compiled in the Worker)
-  const fut = await createFut({ ...futOptions({ wasm: futModule, read, module, write }), std: "/std", standIns: false, importModule: jsImporter(prog) });
-  const r = test ? await fut.testPatch(path, json, false) : await fut.patch(path, false), key = moduleKey(r.bytes);
+  const wika = await createWika({ ...wikaOptions({ wasm: wikaModule, read, module, write }), std: "/std", standIns: false, importModule: jsImporter(prog) });
+  const r = test ? await wika.testPatch(path, json, false) : await wika.patch(path, false), key = moduleKey(r.bytes);
   prog.patches.set(key, r.bytes);
   const c = { patch: key, ok: test ? r.status > 0 : r.ok, out: out.join(""), err: err.join("") };
   if (test && c.ok) {
     (out = []), (err = []);
-    const n = fut.apiCheck(json);
-    (c.api = { n, out: out.join(""), err: err.join("") }), (c.names = fut.tests());
+    const n = wika.apiCheck(json);
+    (c.api = { n, out: out.join(""), err: err.join("") }), (c.names = wika.tests());
   }
   return c;
 }
 // A library boots from a patch (tools/wasm-reloc): what its compile changed, which a fresh instance with the same
-// fut.wasm and options applies in place of compiling. Its bundle has the patch and the modules it installs (a
+// wika.wasm and options applies in place of compiling. Its bundle has the patch and the modules it installs (a
 // Worker can't compile them), but no sources.
 async function patchProgram(root, file, library) {
-  futModule ??= await WebAssembly.compile(futWasm);
+  wikaModule ??= await WebAssembly.compile(wikaWasm);
   const main = ROOT + "/" + relative(root, file).split(sep).join("/"), keys = [], modules = new Map(), err = [];
   const local = (p) => {
     const base = p.startsWith(ROOT + "/") ? root : p.startsWith("/std/") ? join(repo, "std") : null, path = base && resolve(base, p.slice(5));
@@ -113,12 +113,12 @@ async function patchProgram(root, file, library) {
   const read = (p) => { const path = local(p); try { return path && readFileSync(path); } catch { return null; } };
   const module = (b) => { const k = moduleKey(b); return keys.push(k), modules.set(k, b.slice()), new WebAssembly.Module(b); };
   for (const [k, b] of await startupModules()) modules.set(k, b);
-  const fut = await createFut({ ...futOptions({ wasm: futModule, read, module, write: (fd, b) => err.push(Buffer.from(b).toString()) }), std: "/std" });
-  const { bytes, ok } = await fut.patch(main, false);  // (the modules go in the bundle, by key)
+  const wika = await createWika({ ...wikaOptions({ wasm: wikaModule, read, module, write: (fd, b) => err.push(Buffer.from(b).toString()) }), std: "/std" });
+  const { bytes, ok } = await wika.patch(main, false);  // (the modules go in the bundle, by key)
   if (!ok) throw new Error(`${relative(process.cwd(), file)} did not compile:\n${err.join("")}`);
-  if (!fut.has(library)) throw new Error(`${relative(process.cwd(), file)} defines no fn ${library}`);
+  if (!wika.has(library)) throw new Error(`${relative(process.cwd(), file)} defines no fn ${library}`);
   const jsFiles = new Map();
-  for (const lib of fut.externModules()) {
+  for (const lib of wika.externModules()) {
     const f = lib.slice(lib.indexOf(":") + 1), source = local(f);
     if (!lib.startsWith("js") || !source) throw new Error(`${f}: a Worker bundle carries only JavaScript modules, from the program's root or std`);
     jsFiles.set(f, source);
@@ -142,7 +142,7 @@ async function findChildren(prog, source, data) {
     return { modules: compiled, patches: Object.fromEntries(prog.patches), jsModules };
   };
   const ctx = {
-    wasm: futModule, read: data,
+    wasm: wikaModule, read: data,
     async program(id, { path, source: text, test, json }) {
       if (!prog.children.has(id)) {
         const read = (p) => (text != null && p == path ? Buffer.from(text) : source(p));
@@ -151,8 +151,8 @@ async function findChildren(prog, source, data) {
       return compiledProgram(bundle(), prog.children.get(id));
     },
   };
-  const fut = await createFut({ ...futOptions({ wasm: futModule, read: data, write: () => {}, run: (a, f, s) => runChild(ctx, a, f, s) }), ...compiledProgram(bundle(), prog.test) });
-  await fut.test(prog.main, true, "");
+  const wika = await createWika({ ...wikaOptions({ wasm: wikaModule, read: data, write: () => {}, run: (a, f, s) => runChild(ctx, a, f, s) }), ...compiledProgram(bundle(), prog.test) });
+  await wika.test(prog.main, true, "");
 }
 
 // ---- writing a bundle ----
@@ -166,10 +166,10 @@ function writeBundle(dir, name, progs, serve, library) {
     for (const [k, b] of p.patches) patches.set(k, b);
     for (const [f, file] of p.jsFiles) jsFiles.set(f, file);
   }
-  // fut-run.wasm, as fut.wasm: the bundle applies patches and never compiles or interprets (683 KB, not 1.86 MB; its heap and arenas
-  // are where fut.wasm's are, so the modules compiled here are its own: tools/wasm-reloc)
-  copyFileSync(join(repo, "build", "fut-run.wasm"), join(dir, "fut.wasm"));
-  copyFileSync(join(here, "fut.js"), join(dir, "fut.js")), copyFileSync(join(here, "worker-runtime.js"), join(dir, "runtime.js"));
+  // wika-run.wasm, as wika.wasm: the bundle applies patches and never compiles or interprets (683 KB, not 1.86 MB; its heap and arenas
+  // are where wika.wasm's are, so the modules compiled here are its own: tools/wasm-reloc)
+  copyFileSync(join(repo, "build", "wika-run.wasm"), join(dir, "wika.wasm"));
+  copyFileSync(join(here, "wika.js"), join(dir, "wika.js")), copyFileSync(join(here, "worker-runtime.js"), join(dir, "runtime.js"));
   for (const [k, b] of modules) writeFileSync(join(dir, "m", k + ".wasm"), b);
   writeFileSync(join(dir, "try.wasm"), tryCallBytes());  // what catches an isolate's error (spawn)
   const patch = serve && progs[0].patch;
@@ -188,8 +188,8 @@ function writeBundle(dir, name, progs, serve, library) {
   const bundle = { ...(library ? { library } : {}), jsFiles: [...jsFiles.keys()], serve: serve ? entry(progs[0]) : null, tests: serve ? [] : progs.map(entry), children, modules: keys, patches: pkeys, files: paths, heapMB: HEAP_MB };
   writeFileSync(join(dir, "bundle.json"), JSON.stringify(bundle, null, 1));
   const js = [
-    "// Generated by web/worker.mjs: the fut programs of this bundle, compiled ahead of time (see runtime.js).",
-    'import { createWorker, openWorkerProgram } from "./runtime.js";', 'import wasm from "./fut.wasm";', 'import tryModule from "./try.wasm";',
+    "// Generated by web/worker.mjs: the wika programs of this bundle, compiled ahead of time (see runtime.js).",
+    'import { createWorker, openWorkerProgram } from "./runtime.js";', 'import wasm from "./wika.wasm";', 'import tryModule from "./try.wasm";',
     ...keys.map((k, i) => `import m${i} from "./m/${k}.wasm";`),
     ...paths.map((f, i) => `import f${i} from ".${f}.txt";`),
     ...(patch ? ['import patch from "./patch.bin";'] : []),
@@ -205,7 +205,7 @@ function writeBundle(dir, name, progs, serve, library) {
   ];
   writeFileSync(join(dir, "worker.js"), js.join("\n"));
   writeFileSync(join(dir, "wrangler.toml"), [
-    "# fut.wasm and m/*.wasm import as compiled modules, p/*.bin (patches) as data, app/**/*.txt (files the tests read) as text: wrangler's default rules",
+    "# wika.wasm and m/*.wasm import as compiled modules, p/*.bin (patches) as data, app/**/*.txt (files the tests read) as text: wrangler's default rules",
     `name = "${name}"`, 'main = "worker.js"', `compatibility_date = "${COMPAT_DATE}"`,
     ...(serve ? [] : ["[limits]", "cpu_ms = 300000  # a request runs whole test files: the Paid plan's most"]), "",
   ].join("\n"));
@@ -225,13 +225,13 @@ function sizeOf(dir) {  // bytes, and gzipped as an upload is (each file on its 
   };
   return walk(dir), { bytes: raw, gzip: gz };
 }
-const workerName = (s) => ("fut-" + s.toLowerCase().replace(/[^a-z0-9-]+/g, "-")).replace(/-+/g, "-").replace(/^-|-$/g, "").slice(0, 60);
+const workerName = (s) => ("wika-" + s.toLowerCase().replace(/[^a-z0-9-]+/g, "-")).replace(/-+/g, "-").replace(/^-|-$/g, "").slice(0, 60);
 
 async function buildServe(file, out, root, library, durable) {
   file = resolve(file);
   root = resolve(root ?? dirname(file));
   if (!file.startsWith(root + sep)) throw new Error("the program must be inside --root");
-  const p = await patchProgram(root, file, library ?? "serve"), size = writeBundle(resolve(out), workerName(basename(file, ".fut")), [p], true, library);
+  const p = await patchProgram(root, file, library ?? "serve"), size = writeBundle(resolve(out), workerName(basename(file, ".wika")), [p], true, library);
   console.log(`${out}: ${p.keys.length} modules, ${(size.bytes / 1024).toFixed(0)} KB (${(size.gzip / 1024).toFixed(0)} KB gzipped)`);
   if (durable) {
     copyFileSync(join(here, "durable-runtime.js"), join(out, "durable-runtime.js"));
@@ -243,8 +243,8 @@ async function buildServe(file, out, root, library, durable) {
       `export class ${name} extends durableClass(openProgram) {}`,
       'let router;',
       'export default { async fetch(request, env) {',
-      '  const fut = await (router ??= openProgram());',
-      '  const route = fut.applySync("route", [{ method: request.method, url: request.url, headers: Object.fromEntries(request.headers) }]);',
+      '  const wika = await (router ??= openProgram());',
+      '  const route = wika.applySync("route", [{ method: request.method, url: request.url, headers: Object.fromEntries(request.headers) }]);',
       `  return typeof route === "string" ? env.${binding}.getByName(route).fetch(request) : toResponse(route);`,
       '} };', '',
     ].join("\n"));
@@ -257,12 +257,12 @@ async function buildServe(file, out, root, library, durable) {
 }
 
 const commonDir = (paths) => paths.map(dirname).reduce((a, b) => { while (!(b + sep).startsWith(a + sep) && a != dirname(a)) a = dirname(a); return a; });
-// The specs only the native build runs (tools/run-tests.fut's NATIVE_SPECS, by file name): a bundle runs the wasm build, where
-// they fail by design (ui_native checks that DOM calls fail natively), so a glob like tests/specs/*.fut leaves them out.
-const nativeSpecs = new Set(readFileSync(join(repo, "tools", "run-tests.fut"), "utf8").match(/^var NATIVE_SPECS = \[([^\]]*)\]/m)?.[1].match(/[\w.-]+\.fut/g) ?? []);
+// The specs only the native build runs (tools/run-tests.wika's NATIVE_SPECS, by file name): a bundle runs the wasm build, where
+// they fail by design (ui_native checks that DOM calls fail natively), so a glob like tests/specs/*.wika leaves them out.
+const nativeSpecs = new Set(readFileSync(join(repo, "tools", "run-tests.wika"), "utf8").match(/^var NATIVE_SPECS = \[([^\]]*)\]/m)?.[1].match(/[\w.-]+\.wika/g) ?? []);
 async function buildTests(files, out, { shards, maxKb, root, name }) {
   const native = files.filter((f) => nativeSpecs.has(basename(f)));
-  if (native.length) console.log(`left out, native only (tools/run-tests.fut's NATIVE_SPECS): ${native.map((f) => basename(f)).join(", ")}`);
+  if (native.length) console.log(`left out, native only (tools/run-tests.wika's NATIVE_SPECS): ${native.map((f) => basename(f)).join(", ")}`);
   files = files.filter((f) => !nativeSpecs.has(basename(f))).map((f) => resolve(f));
   root = resolve(root ?? commonDir(files));
   const progs = [];
@@ -271,7 +271,7 @@ async function buildTests(files, out, { shards, maxKb, root, name }) {
     try { progs.push(await compileProgram(root, f)); } catch (e) { failed++, process.stderr.write(e.message + "\n"); }
   }
   if (!progs.length) die("nothing to bundle");
-  // Each program's own cost: its modules no other program shares (fut_init's are in every one), and its sources.
+  // Each program's own cost: its modules no other program shares (wika_init's are in every one), and its sources.
   const uses = new Map();
   for (const p of progs) for (const k of p.modules.keys()) uses.set(k, (uses.get(k) ?? 0) + 1);
   const shared = [...uses].filter(([, n]) => n == progs.length && progs.length > 1).map(([k]) => k);
@@ -310,27 +310,27 @@ async function buildTests(files, out, { shards, maxKb, root, name }) {
 
 function buildInterp(out, pagesKv) {  // pagesKv: a KV namespace id, bound as PAGES (GET /<name> serves pages)
   out = resolve(out), rmSync(out, { recursive: true, force: true }), mkdirSync(out, { recursive: true });
-  copyFileSync(join(repo, "build", "fut.wasm"), join(out, "fut.wasm"));
-  copyFileSync(join(here, "fut.js"), join(out, "fut.js")), copyFileSync(join(here, "worker-runtime.js"), join(out, "runtime.js"));
+  copyFileSync(join(repo, "build", "wika.wasm"), join(out, "wika.wasm"));
+  copyFileSync(join(here, "wika.js"), join(out, "wika.js")), copyFileSync(join(here, "worker-runtime.js"), join(out, "runtime.js"));
   writeFileSync(join(out, "try.wasm"), tryCallBytes());
   writeFileSync(join(out, "worker.js"), [
-    "// Generated by web/worker.mjs: fut, compiling and interpreting whatever POST /run sends (see runtime.js).",
-    'import { createInterpWorker } from "./runtime.js";', 'import wasm from "./fut.wasm";', 'import tryModule from "./try.wasm";',
+    "// Generated by web/worker.mjs: wika, compiling and interpreting whatever POST /run sends (see runtime.js).",
+    'import { createInterpWorker } from "./runtime.js";', 'import wasm from "./wika.wasm";', 'import tryModule from "./try.wasm";',
     "export default createInterpWorker({ wasm, tryModule });", ""].join("\n"));
   writeFileSync(join(out, "bundle.json"), JSON.stringify({ interp: true }));
-  writeFileSync(join(out, "wrangler.toml"), [`name = "fut-interp"`, 'main = "worker.js"', `compatibility_date = "${COMPAT_DATE}"`,
+  writeFileSync(join(out, "wrangler.toml"), [`name = "wika-interp"`, 'main = "worker.js"', `compatibility_date = "${COMPAT_DATE}"`,
     "[limits]", "cpu_ms = 300000  # a request runs whole test files, interpreted: the Paid plan's most", "",
     ...(pagesKv ? ["[[kv_namespaces]]", 'binding = "PAGES"', `id = "${pagesKv}"`, ""] : [])].join("\n"));
   const size = sizeOf(out);
   console.log(`${out}: ${(size.bytes / 1024).toFixed(0)} KB (${(size.gzip / 1024).toFixed(0)} KB gzipped)`);
 }
-function collect(root) {  // the sources a program may read: .fut, .api and fut.pkg files below root, by relative path
+function collect(root) {  // the sources a program may read: .wika, .api and wika.pkg files below root, by relative path
   const files = {};
   const walk = (d) => {
     for (const e of readdirSync(d, { withFileTypes: true })) {
       const p = join(d, e.name);
       if (e.isDirectory()) walk(p);
-      else if (/\.(fut|api)$|^fut\.pkg$/.test(e.name)) files[relative(root, p).split(sep).join("/")] = readFileSync(p, "utf8");
+      else if (/\.(wika|api)$|^wika\.pkg$/.test(e.name)) files[relative(root, p).split(sep).join("/")] = readFileSync(p, "utf8");
     }
   };
   return walk(root), files;
@@ -345,7 +345,7 @@ async function send(target, { root, main, tests, filter }) {
     const w = await interpWorkerOf(target);
     fetchIt = (r) => w.fetch(r);
   }
-  const headers = process.env.FUT_WORKER_TOKEN ? { authorization: "Bearer " + process.env.FUT_WORKER_TOKEN } : {};  // the Worker's FUT_TOKEN
+  const headers = process.env.WIKA_WORKER_TOKEN ? { authorization: "Bearer " + process.env.WIKA_WORKER_TOKEN } : {};  // the Worker's WIKA_TOKEN
   const t0 = performance.now(), r = await fetchIt(new Request(new URL("/run", /^https?:/.test(target) ? target : "http://localhost"), { method: "POST", body, headers }));
   const text = await r.text();
   process.stdout.write(text.endsWith("\n") ? text : text + "\n");
@@ -353,14 +353,14 @@ async function send(target, { root, main, tests, filter }) {
   return r.status == 200 ? 0 : 1;
 }
 async function interpWorkerOf(dir) {
-  const wasm = await WebAssembly.compile(readFileSync(join(dir, "fut.wasm"))), tryModule = new WebAssembly.Module(readFileSync(join(dir, "try.wasm")));
+  const wasm = await WebAssembly.compile(readFileSync(join(dir, "wika.wasm"))), tryModule = new WebAssembly.Module(readFileSync(join(dir, "try.wasm")));
   return forbidCodegen(), createInterpWorker({ wasm, tryModule });
 }
 
 // ---- running a bundle under Node, as a Worker would: no code generation once the bundle's modules are loaded ----
 async function loadBundle(dir) {
   const b = JSON.parse(readFileSync(join(dir, "bundle.json"), "utf8"));
-  b.wasm = await WebAssembly.compile(readFileSync(join(dir, "fut.wasm")));
+  b.wasm = await WebAssembly.compile(readFileSync(join(dir, "wika.wasm")));
   b.modules = Object.fromEntries(b.modules.map((k) => [k, new WebAssembly.Module(readFileSync(join(dir, "m", k + ".wasm")))]));
   b.files = Object.fromEntries(b.files.map((f) => [f, readFileSync(join(dir, f + ".txt"), "utf8")]));
   b.patches = Object.fromEntries((b.patches ?? []).map((k) => [k, new Uint8Array(readFileSync(join(dir, "p", k + ".bin")))]));
@@ -395,7 +395,7 @@ async function test(out, filter, json) {
   let status = 0, passed = 0, failedN = 0, errors = 0, pending = 0;
   const t0 = performance.now();
   for (const b of bundles) {
-    const r = await createWorker(b).fetch(new Request("http://localhost/__fut/test" + (filter ? "?filter=" + encodeURIComponent(filter) : "")));
+    const r = await createWorker(b).fetch(new Request("http://localhost/__wika/test" + (filter ? "?filter=" + encodeURIComponent(filter) : "")));
     for (const line of (await r.text()).split("\n").filter(Boolean)) {
       const j = JSON.parse(line);
       if (j.type == "summary" && j.files != null) {

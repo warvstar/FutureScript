@@ -1,21 +1,21 @@
-// std/gpu in the browser: the flat API of futgpu.cpp (the native library, over Dawn) over the browser's WebGPU, with
+// std/gpu in the browser: the flat API of wikagpu.cpp (the native library, over Dawn) over the browser's WebGPU, with
 // the same semantics. Handles are numbers into one table, never reused, so a released or foreign handle is an error,
 // not a crash. Every call that can fail returns 0 (handles) or -1 (counts) and leaves a message for fg_error().
 // What WebGPU does asynchronously (the adapter and device, mapping a buffer, a shader's messages, error scopes) the
-// calls await: a Promise from an extern suspends the fut code calling it (JSPI; in the threads build the page awaits
-// it while the worker waits), so each is synchronous for fut. Calls that return nothing (fg_write, fg_draw, ...)
-// don't wait for their error scopes: fg_error() does, so gpu.fut's check right after each still names its error.
+// calls await: a Promise from an extern suspends the wika code calling it (JSPI; in the threads build the page awaits
+// it while the worker waits), so each is synchronous for wika. Calls that return nothing (fg_write, fg_draw, ...)
+// don't wait for their error scopes: fg_error() does, so gpu.wika's check right after each still names its error.
 //
-// fut.pkg declares it main (`js gpu ./gpu.js main`): in the threads build it runs on the page's thread, which has the
-// window's canvas. A ptr argument is an address in fut's memory (shared memory in the threads build, which the page
-// sees too); fut.js and browser.js put that memory, and the page's window (screen), in `fut` below.
+// wika.pkg declares it main (`js gpu ./gpu.js main`): in the threads build it runs on the page's thread, which has the
+// window's canvas. A ptr argument is an address in wika's memory (shared memory in the threads build, which the page
+// sees too); wika.js and browser.js put that memory, and the page's window (screen), in `wika` below.
 //
 // The window: fg_open takes the page's window (screen.take: a canvas of our own in place of the pixel buffer's, input
-// wired the same) and draws each frame into a texture of its own, copied to the canvas when fut's present() shows it
+// wired the same) and draws each frame into a texture of its own, copied to the canvas when wika's present() shows it
 // (or the next fg_frame or fg_present), all in one task. Drawing straight into the canvas's texture would break when
 // a frame's awaits (fg_error) let the page present it, and expire it, between two draws. The surface format is the
 // browser's preferred one, a plain 8-bit (not sRGB) format as natively, so shaders' colors look the same.
-export const fut = {};  // filled in by the host (fut.js / browser.js): {memory: WebAssembly.Memory, screen}
+export const wika = {};  // filled in by the host (wika.js / browser.js): {memory: WebAssembly.Memory, screen}
 
 const VERTEX = 32, INDEX = 16, UNIFORM = 64, STORAGE = 128, INDIRECT = 256, COPY_SRC = 4, COPY_DST = 8, MAP_READ = 1, QUERY_RESOLVE = 512;  // GPUBufferUsage
 const RENDER_ATTACHMENT = 16, TEX_COPY_SRC = 1, TEX_COPY_DST = 2, TEXTURE_BINDING = 4;  // GPUTextureUsage
@@ -99,10 +99,10 @@ function pipelineLayout(c, g, layouts, what, o) {
   return c.dev.createPipelineLayout(uniform || !imm ? { bindGroupLayouts: ls } : { bindGroupLayouts: ls, immediateSize: imm });
 }
 
-// ---- fut's memory: a ptr is an address in it, good for the call
+// ---- wika's memory: a ptr is an address in it, good for the call
 function memory(what) {
-  if (!fut.memory) throw new Error(`${what}: this host doesn't give JavaScript modules fut's memory`);
-  return fut.memory.buffer;
+  if (!wika.memory) throw new Error(`${what}: this host doesn't give JavaScript modules wika's memory`);
+  return wika.memory.buffer;
 }
 function bytesAt(p, n, what) {  // a copy where WebGPU may not take a view of it (shared memory)
   const b = memory(what), v = new Uint8Array(b, p, n);
@@ -125,12 +125,12 @@ function later(c, f, failed) {  // f, its error left for fg_error (failed(): wha
   const p = scope(c, f).then((m) => (m && (fail(m), failed?.()), m));
   return inflight.add(p), p.finally(() => inflight.delete(p)), p;
 }
-// what fut --profile counts per frame (futgpu.cpp's counters, the same names), through fut.count when the host has it
-const tally = (name, n) => fut.count?.(name, n);
+// what wika --profile counts per frame (wikagpu.cpp's counters, the same names), through wika.count when the host has it
+const tally = (name, n) => wika.count?.(name, n);
 function submit(c, enc) { tally("gpu.submits", 1), c.queue.submit([enc.finish()]); }
-// fut --profile, where the device has timestamp-query: each pass's GPU time, counted as gpu.passes and gpu.passUs in
+// wika --profile, where the device has timestamp-query: each pass's GPU time, counted as gpu.passes and gpu.passUs in
 // the frame its times come back in (a frame or two late). The browser rounds them (Chrome: to 100 us, unless its
-// developer features are on), so a short pass may read 0; natively (futgpu.cpp) they are exact and per pipeline.
+// developer features are on), so a short pass may read 0; natively (wikagpu.cpp) they are exact and per pipeline.
 const STAMPS = 256;
 function stampFor(c) {  // a pass's timestampWrites, or undefined
   const s = c.stamps;
@@ -244,15 +244,15 @@ async function openDevice(c) {
   const gpu = globalThis.navigator?.gpu;
   if (!gpu) {
     return fail("WebGPU isn't available here: " + (globalThis.document ? "this browser has no navigator.gpu (Chrome 113+ on a page from localhost or https, or a browser with WebGPU turned on)"
-      : "it needs a browser (fut serve, then open the page), or the native build"));
+      : "it needs a browser (wika serve, then open the page), or the native build"));
   }
-  if (!c.headless && !fut.screen) return fail("this page has no window for the GPU to draw (fut.js's screen option)");
+  if (!c.headless && !wika.screen) return fail("this page has no window for the GPU to draw (wika.js's screen option)");
   const adapter = await gpu.requestAdapter({ powerPreference: "high-performance" }).catch(() => null);
   if (!adapter) return fail("no GPU adapter");
   const limits = {};  // all the adapter offers (big storage buffers for compute)
   for (const k in adapter.limits) if (typeof adapter.limits[k] == "number") limits[k] = adapter.limits[k];
   const requiredFeatures = ["shader-f16", "subgroups"].filter((f) => adapter.features.has(f));  // what gpu fns may use
-  if (adapter.features.has("timestamp-query") && fut.count?.("gpu.submits", 0)) requiredFeatures.push("timestamp-query");  // (fut --profile)
+  if (adapter.features.has("timestamp-query") && wika.count?.("gpu.submits", 0)) requiredFeatures.push("timestamp-query");  // (wika --profile)
   let dev = await adapter.requestDevice({ requiredLimits: limits, requiredFeatures }).catch(() => null);
   if (!dev) dev = await adapter.requestDevice({ requiredFeatures }).catch(() => null);
   if (!dev) dev = await adapter.requestDevice().catch((e) => fail("could not open the GPU device: " + message(e)) && null);
@@ -270,9 +270,9 @@ async function openDevice(c) {
   dev.addEventListener("uncapturederror", (e) => note(message(e.error?.message ?? e)));
   if (c.headless) return scoped(c, () => target(c, c.w, c.h));
   c.format = gpu.getPreferredCanvasFormat();  // bgra8unorm or rgba8unorm: not sRGB, as natively
-  const canvas = fut.screen.take(() => { const o = objs.get(windowCtx); if (o?.p === c) endFrame(c); });  // fut's present() shows our frames
+  const canvas = wika.screen.take(() => { const o = objs.get(windowCtx); if (o?.p === c) endFrame(c); });  // wika's present() shows our frames
   if (!canvas) return fail("call window(w, h) before gpu.open()");
-  c.screen = fut.screen;
+  c.screen = wika.screen;
   c.context = canvas.getContext("webgpu");
   if (!c.context) return fail("the window's canvas has no WebGPU context");
   c.canvas = canvas;

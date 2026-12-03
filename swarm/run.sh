@@ -15,7 +15,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 export SWARM_SCENARIO="$1"
 KEYFILE="${2:-$ROOT/build/swarm/.key}"
 [ -f "$ROOT/swarm/scenarios/$1.json" ] || [ -n "$SWARM_DASH_URL" ] || { echo "no scenario swarm/scenarios/$1.json"; exit 2; }
-export SWARM_ROOT="$ROOT" FUT="$ROOT/build/fut" SWARM_KEY_FILE="$KEYFILE"
+export SWARM_ROOT="$ROOT" WIKA="$ROOT/build/wika" SWARM_KEY_FILE="$KEYFILE"
 export SWARM_DIR="${SWARM_DIR:-$ROOT/build/swarm-runs/$1-$(date +%Y%m%d-%H%M%S)}"
 export SWARM_CF_TOKEN_FILE="${SWARM_CF_TOKEN_FILE:-$ROOT/build/swarm/.cftoken}"
 python3 "$ROOT/build.py" >/dev/null

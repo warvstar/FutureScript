@@ -1,0 +1,15 @@
+{
+  "grammars": [
+    {
+      "name": "wika",
+      "scope": "source.wika",
+      "path": ".",
+      "file-types": ["wika"],
+      "highlights": "../zed/languages/wika/highlights.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "description": "Tree-sitter grammar for wika"
+  }
+}

@@ -1,11 +1,11 @@
---- a/main.fut
-+++ b/main.fut
+--- a/main.wika
++++ b/main.wika
 @@ -1,4 +1,5 @@
  // Website launch planner: the project, its schedule and reports.
 +import "std/math"
- import "tasks.fut"
- import "graph.fut"
- import "schedule.fut"
+ import "tasks.wika"
+ import "graph.wika"
+ import "schedule.wika"
 @@ -31,4 +32,25 @@
    expect remainingDays(p) == 13
    expect criticalPath(p).len() == 4

@@ -66,7 +66,7 @@ inline Meet meet(Operand l, Operand r) {
 
 // The kind arithmetic (+ - * / %) on operands that met in k is computed in: k's own (a u32's - wraps, / truncates).
 inline Kind arith(Op, Kind k) { return k; }
-// Whether % in kind k is floored (fut's: the divisor's sign), rather than an unsigned remainder.
+// Whether % in kind k is floored (wika's: the divisor's sign), rather than an unsigned remainder.
 inline bool floored(Kind k) { return k != U32 && k != U64; }
 
 // The kind & | ^ give on two 32-bit operands, and << >> on a 32-bit left side: i32 if the left (or, but for a shift,
@@ -83,7 +83,7 @@ inline bool fits(double n, Kind k) {
   switch (k) {
     case U32: return isWhole(n) && n >= 0 && n < 4294967296.0;
     case I32: return isWhole(n) && n >= -2147483648.0 && n < 2147483648.0;
-    case U64: return n >= 0 && n < 18446744073709551616.0;  // (past 2^53, fut's nearest double: a whole number still)
+    case U64: return n >= 0 && n < 18446744073709551616.0;  // (past 2^53, wika's nearest double: a whole number still)
     case I64: return n >= -9223372036854775808.0 && n < 9223372036854775808.0;
     default: return true;
   }

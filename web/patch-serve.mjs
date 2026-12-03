@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// Hot reload for a page that has no sources: node web/patch-serve.mjs app.fut [port]  then open http://localhost:8000/
+// Hot reload for a page that has no sources: node web/patch-serve.mjs app.wika [port]  then open http://localhost:8000/
 //
-// The page gets fut.js and fut.wasm (build/fut-run.wasm, which has no compiler), but never a .fut file. For each page
-// that connects, the server keeps an instance of fut that mirrors it: that instance compiles the program and sends the page a patch (what the compile
+// The page gets wika.js and wika.wasm (build/wika-run.wasm, which has no compiler), but never a .wika file. For each page
+// that connects, the server keeps an instance of wika that mirrors it: that instance compiles the program and sends the page a patch (what the compile
 // changed: tools/wasm-reloc), and compiles again and sends the next patch whenever a source changes. The page
 // applies each in place of a compile, and reloads as if it had compiled it. When a reload fails on the page, it asks
 // for the patch that brings back the old code (/revert). Each page has an instance of its own, as each page's
@@ -10,18 +10,18 @@
 // its tier 2 compiled here, and sent as a patch (tier: true) among the others.
 //
 //   GET /            the page             GET /patches      its patches (server-sent events: "session", then data)
-//   GET /fut.js, /fut.wasm                POST /revert?session=n   the revert patch, after its reload failed
-//                                         POST /hot?session=n&tier=t&args=m   a hot function (fut.js opts.hot)
+//   GET /wika.js, /wika.wasm                POST /revert?session=n   the revert patch, after its reload failed
+//                                         POST /hot?session=n&tier=t&args=m   a hot function (wika.js opts.hot)
 //   GET /app/..., /std/...: files the program reads as it runs (data, std's JavaScript modules), but no source
 import { createServer } from "node:http";
 import { readFileSync, statSync, watch } from "node:fs";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createFut } from "./fut.js";
+import { createWika } from "./wika.js";
 
 const repo = fileURLToPath(new URL("..", import.meta.url)), std = join(repo, "std");
 const [appArg, portArg] = process.argv.slice(2);
-if (!appArg) process.stderr.write("usage: node web/patch-serve.mjs app.fut [port]\n"), process.exit(2);
+if (!appArg) process.stderr.write("usage: node web/patch-serve.mjs app.wika [port]\n"), process.exit(2);
 const app = resolve(appArg), root = dirname(app), port = +(portArg ?? 8000);
 const ROOT = "/app", STD = "/std", main = ROOT + "/" + relative(root, app).split(sep).join("/");
 const inside = (p, dir) => !relative(dir, p).startsWith("..") && !relative(dir, p).startsWith(sep);
@@ -29,17 +29,17 @@ const local = (p) => {  // where a page path (/app/..., /std/...) is here
   const at = p.startsWith(ROOT + "/") ? join(root, p.slice(ROOT.length + 1)) : p.startsWith(STD + "/") ? join(std, p.slice(STD.length + 1)) : null;
   return at && (inside(at, root) || inside(at, std)) ? at : null;
 };
-const source = (p) => /(\.fut|(^|\/)fut\.pkg)$/.test(p);
-// The server compiles with fut.wasm; the page, which only applies patches, gets fut-run.wasm (fut.wasm without the
+const source = (p) => /(\.wika|(^|\/)wika\.pkg)$/.test(p);
+// The server compiles with wika.wasm; the page, which only applies patches, gets wika-run.wasm (wika.wasm without the
 // compiler: the same runtime, which is what a patch depends on: tools/wasm-reloc)
-const wasm = await WebAssembly.compile(readFileSync(join(repo, "build", "fut.wasm"))), wasmFile = join(repo, "build", "fut-run.wasm");
+const wasm = await WebAssembly.compile(readFileSync(join(repo, "build", "wika.wasm"))), wasmFile = join(repo, "build", "wika-run.wasm");
 const dec = new TextDecoder();
 
 const sessions = new Map();
 let ids = 0;
 async function open(res) {
   const id = String(++ids), errors = [];
-  const fut = await createFut({
+  const wika = await createWika({
     wasm, std: STD, verbose: false,
     read(p) { const at = local(p); try { return at && readFileSync(at); } catch { return null; } },
     write: (fd, b) => fd == 2 && errors.push(dec.decode(b)),
@@ -51,16 +51,16 @@ async function open(res) {
     then: (f) => (queue = queue.then(f).catch((e) => process.stderr.write(`patch-serve: ${e?.stack ?? e}\n`))),
     async send() {
       errors.length = 0;
-      const { bytes, ok } = await fut.patch(first ? main : null);
+      const { bytes, ok } = await wika.patch(first ? main : null);
       first = false;
-      const error = ok ? "" : errors.join("").replace(/^\[fut\].*\n/gm, "").trim() || "the program doesn't compile";
+      const error = ok ? "" : errors.join("").replace(/^\[wika\].*\n/gm, "").trim() || "the program doesn't compile";
       res.write(`data: ${JSON.stringify({ bytes: Buffer.from(bytes).toString("base64"), error })}\n\n`);
     },
-    revert: () => fut.revertPatch(),
+    revert: () => wika.revertPatch(),
     hot(t, m) {  // (once each: its tier 2, or nothing it can compile, either way a patch)
       if (asked.has(t) || asked.size > 100000) return;
       asked.add(t);
-      res.write(`data: ${JSON.stringify({ bytes: Buffer.from(fut.tierPatch(t, m).bytes).toString("base64"), tier: true })}\n\n`);
+      res.write(`data: ${JSON.stringify({ bytes: Buffer.from(wika.tierPatch(t, m).bytes).toString("base64"), tier: true })}\n\n`);
     },
   };
   sessions.set(id, s);
@@ -96,14 +96,14 @@ createServer(async (req, res) => {
   }
   if (url.pathname == "/") return res.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" }).end(page);
   const p = decodeURIComponent(url.pathname);
-  const file = p == "/fut.js" ? join(repo, "web", "fut.js") : p == "/fut.wasm" ? wasmFile : local(p);
+  const file = p == "/wika.js" ? join(repo, "web", "wika.js") : p == "/wika.wasm" ? wasmFile : local(p);
   if (!file) return res.writeHead(404).end();
   if (source(p)) return res.writeHead(403).end("a page that applies patches gets no sources\n");
   try {
     statSync(file);
     res.writeHead(200, { "content-type": types[extname(file)] ?? "application/octet-stream", "cache-control": "no-store" }).end(readFileSync(file));
   } catch { res.writeHead(404).end(); }
-}).listen(port, "127.0.0.1", () => console.log(`fut: http://localhost:${port}/ (${relative(process.cwd(), app)}, compiled here, patched there)`));
+}).listen(port, "127.0.0.1", () => console.log(`wika: http://localhost:${port}/ (${relative(process.cwd(), app)}, compiled here, patched there)`));
 
 const page = `<!doctype html>
 <html lang="en">
@@ -116,8 +116,8 @@ const page = `<!doctype html>
 <body>
 <div id="ui"></div>
 <script type="module">
-// fut: run what the server compiled (its patches), and reload as they come; this page has no sources
-import { createFut } from "./fut.js";
+// wika: run what the server compiled (its patches), and reload as they come; this page has no sources
+import { createWika } from "./wika.js";
 const dec = new TextDecoder();
 function read(p) {  // a file the program reads as it runs (not a source: the server has those)
   const x = new XMLHttpRequest();
@@ -126,9 +126,9 @@ function read(p) {  // a file the program reads as it runs (not a source: the se
   if (x.status != 200) return null;
   return Uint8Array.from(x.responseText, (c) => c.charCodeAt(0) & 0xff);
 }
-const wasm = await WebAssembly.compileStreaming(fetch("fut.wasm"));
+const wasm = await WebAssembly.compileStreaming(fetch("wika.wasm"));
 let session = null, running = false;
-const fut = await createFut({
+const wika = await createWika({
   wasm, std: "/std", serve: true, verbose: false, read,
   hot: (t, m) => fetch(\`/hot?session=\${session}&tier=\${t}&args=\${m}\`, { method: "POST" }),
   importModule: (p) => import(p),
@@ -141,8 +141,8 @@ events.addEventListener("session", (e) => (session ? location.reload() : (sessio
 events.onmessage = (e) => {
   const m = JSON.parse(e.data);
   const b = Uint8Array.from(atob(m.bytes), (c) => c.charCodeAt(0));
-  m.tier ? fut.tierArrived(b) : fut.patchArrived(b, m.error);
-  if (!running) (running = true), fut.run(null, true);
+  m.tier ? wika.tierArrived(b) : wika.patchArrived(b, m.error);
+  if (!running) (running = true), wika.run(null, true);
 };
 </script>
 </body>

@@ -30,7 +30,7 @@ the one case of immutable values); update that file when step 3 lands.
   | `vec3f` | a shared, mutable heap f32s | a value, copied |
   | `var x = 0`, `for i in 0..n` | num | f32, even when n is a u32 (`wgsl.cpp:542, 578`) |
 
-  std already works around one of these: `std/rays/build.fut:18` defines `minus(a, b)` because "a u32's - gives an
+  std already works around one of these: `std/rays/build.wika:18` defines `minus(a, b)` because "a u32's - gives an
   f32".
 - **gpu fns never run as machine code.** A single call is a tree-walking interpreter over `gpu::Unit` (`Run`,
   `gpu_eval.cpp:240-1430`) behind a mutex lookup, argument conversion and a heap result; `gpuDispatch` uses a
@@ -72,7 +72,7 @@ boundary, trusted inside; slow paths are visible. Made precise:
     any number (f32 arithmetic rounds it when it meets it, as a gpu fn's storage reads it).
   - `num(x) f32(x) f16(x) u32(x) i32(x) u64(x) i64(x)` convert as WGSL does: float to integer truncates toward zero
     and saturates; integer to integer wraps.
-- **Arithmetic.** Integer `+ - *` wrap, `/` truncates toward zero, `%` floored as fut's, shifts mask by the width,
+- **Arithmetic.** Integer `+ - *` wrap, `/` truncates toward zero, `%` floored as wika's, shifts mask by the width,
   `x / 0` is x and `x % 0` is 0 (gpu fns' rules today). f32 rounds after every operation; no FMA contraction
   anywhere (same bits on every platform stays true).
 - **Untyped places.** A machine value stored where no type is known (a list, a map, an untyped param) is a plain
@@ -99,7 +99,7 @@ where one escapes, it is boxed there.
 
 ## Slow paths are visible
 
-`fut check` and the LSP report notes, from functions with at least one annotation only (untyped code stays quiet):
+`wika check` and the LSP report notes, from functions with at least one annotation only (untyped code stays quiet):
 
 | Code | Says |
 |---|---|
@@ -112,7 +112,7 @@ where one escapes, it is boxed there.
 They state what the compiler can't prove, not what will be slow: speculation may still make the code fast. A
 marker turns a function's notes into errors, and then the guarantee above holds. Proposed spelling `fast fn`, not
 `hot fn`: "hot" already means a function called often enough to tier up (`HOT = 1000`, `compile.h:285`), and is a
-name in `tests/isolates_busy.fut` and `tests/lists_bytes.fut`. Either way it is contextual, as `gpu` is (`gpuFn()`,
+name in `tests/isolates_busy.wika` and `tests/lists_bytes.wika`. Either way it is contextual, as `gpu` is (`gpuFn()`,
 `compile.cpp:4062`), so no identifier breaks.
 
 ## What unifies, what stays separate
@@ -148,10 +148,10 @@ anything breaks.
    layout, or a buffer of known kind, so `bufSite`'s hoisting works from a declaration without feedback, wasm
    included. Inline `& | ^ << >> %` when both operands are proven whole. Inline `for x in xs` over a typed buffer.
    ~~Add the unchecked entry~~ (dropped: see Progress). Measure: typed variants of the bench kernels (sieve on u8s, a u32 hash, nbody with typed
-   fields) in `bench/run.fut`, native and wasm.
+   fields) in `bench/run.wika`, native and wasm.
 2. **Notes and `fast fn`.** `warn()` at the points where the plain compiler picks a slow path, under `editorCheck`
    only (tiering compiles functions again), with std's notes filtered as `checkGpu` does (`compile.cpp:4164`). Codes
-   in `errors.cpp`; tests in `tests/specs/codes.fut` and `tests/cli/lsp_test.fut`.
+   in `errors.cpp`; tests in `tests/specs/codes.wika` and `tests/cli/lsp_test.wika`.
 3. **Machine scalars (the breaking step).**
    - First, before any meaning changes: the shared numeric rules module, with `Tr` moved onto it unchanged, and the
      conformance test (typed expressions run four ways: plain tier 1, the optimizing tier, the gpu interpreter, and
@@ -164,14 +164,14 @@ anything breaks.
 3.5. **More compile-time errors, with no new annotations (before the IR I64/F32 kinds).** Decided (Dec 2026):
    - Prefer checks that need no annotations; annotations stay optional everywhere. The value is in the checking.
    - Never an error on code that would run correctly (the reason for the float-int rule): where the compiler can't be
-     sure, the check when it runs decides, or at most a `fut check` note.
+     sure, the check when it runs decides, or at most a `wika check` note.
    - No type-level features (rich generics, conditional types): agents struggle with them.
    - Every error names its fix, as `[mix]` does.
    Slices: (1) calls of known fns, constructors and methods: argument count and types where the value's is known, and
    literal arguments take the parameters' types; (2) nil: a `T?` used as a `T` without a check, narrowing after
    `if x != nil`, `if x == nil { return }`, `x ?? d`; (3) exhaustive `match` over enums and unions of literals unless
    there is a default arm; (4) untyped locals' types inferred from literals and known results, for the same checks,
-   with no change to what runs; (5) `fut check` reports all of these without running anything, and README and spec
+   with no change to what runs; (5) `wika check` reports all of these without running anything, and README and spec
    tell agents to run it before tests.
 4. **Vectors and matrices as values.** A new immutable object kind with the components inline (one allocation
    instead of a handle and two mallocs, even in untyped code); an IR vector kind in SIMD registers; swizzles resolved
@@ -187,7 +187,7 @@ anything breaks.
    strictly more code: the payoff is one engine, not a third.
 6. **Views and SIMD.**
    - `b.as(u32s, at?, n?)`: another handle on the same `BufData` with its own `p`, `n`, `et` (the handle already
-     keeps "its view of it", `fut.h:276`). Little-endian everywhere. `at` must be aligned to the element size.
+     keeps "its view of it", `wika.h:276`). Little-endian everywhere. `at` must be aligned to the element size.
    - An aliasing audit first, since "two different buffers never share memory" stops being true
      (`docs/x86-64.md:151`): the vectorizer's overlap test, store-to-load forwarding (`opt_passes.h:1480`), a
      `parallel for`'s lending (compare `BufData`, not handles), and sending, which must kill every handle on the
@@ -200,22 +200,22 @@ anything breaks.
 ## Progress
 
 Step 1, done (optimizing tier, arm64, x86_64 and wasm; `docs/optimizing-tier.md` has the details):
-- `& | ^ << >>` inline on raw integers where pass 1 speculates, `%` always (`tests/opt_bits.fut`). An FNV hash loop
+- `& | ^ << >>` inline on raw integers where pass 1 speculates, `%` always (`tests/opt_bits.wika`). An FNV hash loop
   2.2x faster, pixel packing with `%` 7x. `rt_binop` now takes every int64 (it stopped at 9.2e18).
 - u32 i32 u64 i64 checks inline, the helper only on a cold way; a checked number type's value is a number after;
-  a `num` check of a known number goes (`tests/opt_typed.fut`). nbody 43 -> 31 ms; the other kernels unchanged.
+  a `num` check of a known number goes (`tests/opt_typed.wika`). nbody 43 -> 31 ms; the other kernels unchanged.
 - Fixed on the way: `k op= x` on a typed local skipped the check when x was a number (`var k: u32 ... k += 1` passed
-  2^32). The wasm runtime lacked a WASI environ shim (`web/fut.js`), so `node web/run.mjs` failed to link.
+  2^32). The wasm runtime lacked a WASI environ shim (`web/wika.js`), so `node web/run.mjs` failed to link.
 
 - Tier 1 checks u32 and i32 inline too (the helper only where that fails), and every whole-number type is a number
   type there: a d-register home for such a local, a number parameter, a number result.
 - Typed fields keep the cached store: a u32 or i32 field's store checks whole and in range inline (bits 34 and 35 of
-  the cache's slot), in tier 1 and the optimizing tier, every arch (`tests/opt_fields.fut`). A loop storing a u32
+  the cache's slot), in tier 1 and the optimizing tier, every arch (`tests/opt_fields.wika`). A loop storing a u32
   field 216 -> 49 ms in tier 1, 17 ms optimized (an untyped field: 50 and 37).
 
 - A var declared a buffer (`a: f64s`, every store to it checked) is indexed inline from the declaration alone: no
   feedback needed, so in every pass and on wasm (which has no buffer feedback), the element a number; where the index
-  check fails, the generic index on a cold way (`tests/opt_declbuf.fut`). The wasm opt tier gained buffer loads and
+  check fails, the generic index on a cold way (`tests/opt_declbuf.wika`). The wasm opt tier gained buffer loads and
   stores. A dot product of two declared f64s on wasm 98 -> 44 ms; native unchanged (feedback already did it).
 
 - `for x in xs`, xs a local or parameter declared a buffer: the next number inline, a number. A sum over an f64s
@@ -223,11 +223,11 @@ Step 1, done (optimizing tier, arm64, x86_64 and wasm; `docs/optimizing-tier.md`
 
 - Checks of a buffer type (`a: f64s`) inline in the optimizing tier (kind, element type); of `list<T>` and
   `map<K, V>`, a collection that passed the type before (it keeps it) inline (`C_ETYPE`), others still the helper.
-- Typed bench kernels: `bench/<name>_typed.fut`, run as "fut typed" and "fut wasm typed" (`bench/run.fut`). nbody
+- Typed bench kernels: `bench/<name>_typed.wika`, run as "wika typed" and "wika wasm typed" (`bench/run.wika`). nbody
   typed (num fields and parameters, `list<Body>`) 30 -> 12.6 ms natively, now level with untyped (12.2); on wasm
   14.0 against 12.7, where tier 1 still asks the helper for `list<T>`. mandelbrot typed level. (The findings' "wasm
   nbody 20x C" is stale: it is 1.7x now.)
-- Tier 1 makes the same buffer, `list<T>` and `map<K, V>` checks inline (`objCheck`, fut.h), every arch.
+- Tier 1 makes the same buffer, `list<T>` and `map<K, V>` checks inline (`objCheck`, wika.h), every arch.
 - Types no longer make a function too big to inline: its size for inlining (600 characters) leaves out the types
   written in it and its comments. nbody's `advance` with its parameters typed had crossed it, so it was called, not
   inlined, on wasm. nbody typed and untyped are now level natively and on wasm (about 12.3 ms each).
@@ -249,13 +249,13 @@ Step 1, done (optimizing tier, arm64, x86_64 and wasm; `docs/optimizing-tier.md`
 Step 1 is done.
 
 Step 2, done: notes and `fast fn`.
-- `fut check` and the LSP note slow paths in a function whose signature has a type (std's only in the file checked):
+- `wika check` and the LSP note slow paths in a function whose signature has a type (std's only in the file checked):
   `slow-untyped` (a parameter, or a var whose value's type isn't known either), and in a loop `slow-check` (a typed
   var or parameter given a value of unknown type), `slow-call` (a call of a value; a method on a receiver of unknown
   class, `push` and `self` aside), `slow-alloc` (list and map literals, closures, interpolation). A note that hangs on
   a static type waits for `checkClasses()` and is dropped when the type turns out known (`reportSlows()`).
 - `fast fn` (contextual, as `gpu`; `pub fast fn` too) makes its notes errors, in every compile, not only check
-  (`tests/specs/codes.fut`; the LSP's in `tests/cli/lsp_test.fut`). Lambdas, tests and tiering's recompiles say nothing.
+  (`tests/specs/codes.wika`; the LSP's in `tests/cli/lsp_test.wika`). Lambdas, tests and tiering's recompiles say nothing.
 - `slow-scalar` reports typed stores that prevent buffer-loop vectorization. See step 6 below.
 
 Step 3, under way:
@@ -264,7 +264,7 @@ Step 3, under way:
   every gpu test are as before); the plain compiler will.
 - The conformance test, `tests/conformance.py` (in the native test suite): 19 typed expressions, each run five
   ways: tier 1, the optimizing tier, a gpu fn called on the CPU, a gpu compute fn under `gpuDispatch`, and that fn on
-  the GPU when `build/libfutgpu.dylib` is built. Each case says whether its ways agree ("same") or plain and gpu
+  the GPU when `build/libwikagpu.dylib` is built. Each case says whether its ways agree ("same") or plain and gpu
   differ ("split"); within a side they always agree. Today 6 agree and 13 split: plain u32/i32 `+ - * <<` raise where
   gpu fns wrap, `/` raises on a remainder where gpu fns truncate, a u32's `-` in a gpu fn is f32's (16777217 - 1 is
   16777215), and `num` is f64 against f32. Each later slice turns splits into sames and edits the case.
@@ -279,19 +279,19 @@ Step 3, under way:
   the u32 loop, where gpu fns still compute in f32, and `num`'s f64 against f32).
 - Tier 1 and wasm take the operators in `rt_binop` (op | `O_U32`/`O_I32`); the optimizing tier inlines `+ - * & | ^
   << >>` on raw integers, then the low 32 bits (IBIN `O_U32`/`O_I32`: uxtw/sxtw, mov32/movsxd, and/extend32_s),
-  checking an untyped side's range (`tests/opt_wrap.fut`). An FNV loop 5M rounds: 50 ms, against 150 through the
+  checking an untyped side's range (`tests/opt_wrap.wika`). An FNV loop 5M rounds: 50 ms, against 150 through the
   helper and 80 before this slice (when it computed `% 4294967296` on inexact doubles, a wrong hash).
 - gpu fns: a u32's `-` and `/` and an i32's `/` are integer operations (numeric.h's `arith`; the CPU interpreter, the
   gangs and their compiled form gained u32 `-`), a `for` counter takes its bounds' type (a u32 or i32 if either is,
-  else f32: `i += 1u`), and `u32(x)` `i32(x)` `num(x)` convert. `std/rays/build.fut`'s `minus()` is gone. Tests
+  else f32: `i += 1u`), and `u32(x)` `i32(x)` `num(x)` convert. `std/rays/build.wika`'s `minus()` is gone. Tests
   that changed meaning: `v / 36` wanted as a num is whole now (`num(v) / 36` for the fraction), and a fragment's
   `width(0) / 8`. Conformance: 16 cases agree; `num` (f64 against f32) is the 2 left.
 - gpu fns: a u32 or i32 meeting an f32 is `[mix]`, as in plain code and WGSL ("a u32 and an f32 (num) don't mix:
   convert one"); whole literals, a `?:` of two, and a `for` counter over literal bounds adapt to what they meet. 29
-  test lines changed, in gpu_fns.fut and std/gpu/gpu_test.fut (`num(k) * w`, `num(v.instance)`, `u32(k)`);
+  test lines changed, in gpu_fns.wika and std/gpu/gpu_test.wika (`num(k) * w`, `num(v.instance)`, `u32(k)`);
   std/rays and std/mesh needed none.
 - gpu fns: `num` is spelled `f32`. Each `num` a gpu fn reads (its signature, body, `num(x)`, gpu vars, the types it
-  uses, shared ones too) is a note, `gpu-num`, and `fut check --fix file.fut` renames them (a token's position from
+  uses, shared ones too) is a note, `gpu-num`, and `wika check --fix file.wika` renames them (a token's position from
   the note, so no false matches). It renamed 230 in std, the examples and the tests (std/rays 30, std/mesh 1: their packages'
   interfaces changed, so rays 0.3.0, mesh 0.5.0); the gpu sources inside test strings, the docs and the README by
   hand. In plain code `f32` is a type (a number, as `f16`: rounding at boundaries comes with f32 in plain code) and
@@ -301,7 +301,7 @@ Step 3, under way:
   rounds each side and each step, as gpu fns compute (`%`: `a - b * floor(a / b)`, each step an f32's). An f32 meets
   literals and untyped values (checked to be numbers); a num, u32 or i32 is `[mix]`; `& | ^ << >>` on one is `[mix]`.
   `f32(x)` rounds. Tier 1 and wasm take the operators in `rt_binop` (`O_F32`); the optimizing tier inlines `+ - * /`
-  (IR `FROUND`, a constant's folded), `%` through the helper (`tests/opt_f32.fut`). Conformance: 6 f32 cases agree
+  (IR `FROUND`, a constant's folded), `%` through the helper (`tests/opt_f32.wika`). Conformance: 6 f32 cases agree
   across the CPU ways bit for bit; the device's f32 differs where WGSL lets it (it contracted `a * b + c` into an fma,
   and divides to 2.5 ulp), so those cases show the device's values and don't compare them. `num_arith` stays split:
   plain num is f64 by design.
@@ -315,7 +315,7 @@ Step 3, under way:
   use of which rounds it (its other values narrowed as they come in: OSR's entry). An f32 operand the compiler knows by
   its type is an FROUND flagged so (no code anywhere else). Anything else reading an F32 reads an FWIDEN made just
   after it (exact). The 5M-round loop: 28 -> 10.6 ms entered at a call, level with num; 23 -> 14 entered by OSR.
-  `FUT_OPT_NOF32` turns it off. Not yet: wasm (its f32s stay doubles, rounded each step), `%` (the helper), FNEG and
+  `WIKA_OPT_NOF32` turns it off. Not yet: wasm (its f32s stay doubles, rounded each step), `%` (the helper), FNEG and
   FSQRT, f32 fields' stores, and buffers' f32 elements (read as doubles).
 - Then: wasm has the F32 kind too (f32 locals, f32.add .. f32.div, f32.demote; FWIDEN's NaN made the one NaN): the
   5M-round loop 42 -> 14 ms (num 11), OSR-entered 45 -> 15. FNEG and the new FFLOOR of an F32 are F32 (exact). An
@@ -333,10 +333,10 @@ Step 3, under way:
   entered from tier 1's frame (OSR) or pass 2 (native re-entry), a local declared u32 or i32 is checked once to be one
   (`typedInts`), so its phi is raw there too. Typed mandelbrot 119 ms natively, 118 on wasm, level; an OSR-entered i32
   counter loop 176 -> 68 ms (untyped 66). Raw constants stay at or above 0 (wasm's constants take a negative one's
-  bits for an object's). `FUT_OPT_NORANGE` turns it off.
+  bits for an object's). `WIKA_OPT_NORANGE` turns it off.
 - Decided on the way: a local declared without a type and set from a bare literal (`var s = 0`) stays untyped (it
   adapts, checked); only declarations and conversions make kinds, so code that never wrote a u32 is unchanged.
-- Plain code: u64 and i64 are exact. Each value is a `Wide` (`fut.h`, `src/wide.cpp`): an immutable box of the 64
+- Plain code: u64 and i64 are exact. Each value is a `Wide` (`wika.h`, `src/wide.cpp`): an immutable box of the 64
   bits, `typeOf` `"u64"` / `"i64"`, shown and `json()`ed as its digits, `==` a number of the same value (and hashed as
   one, so `m[5]` finds `m[u64(5)]`), sent and frozen by value. A number converts where a u64 is stored (a typed var,
   parameter, result, field, a gpu fn's argument), whole and in range, else `[type]`; `rt_typechk` gives the converted
@@ -348,7 +348,7 @@ Step 3, under way:
   right operand, `u64(...)`, a field's default) is exact past 2^53 (`wantWide`); one meeting nothing is a num, as
   before, so `1000000000000000100 == 1e18`-style code is unchanged. `num(k)` rounds, `u32(k)` takes the low word,
   `f32(k)` rounds once. gpu fns take and give them (`wordsOf`, `valueOf`). Conformance: 4 u64/i64 cases, all five ways
-  the same bits, the device's too (27 cases). `tests/opt_wide.fut`.
+  the same bits, the device's too (27 cases). `tests/opt_wide.wika`.
 - Decided on the way: an untyped u64 meeting an untyped number raises (`a u64 meets a number under '+'`). Where the
   compiler knows the u64 (`var k: u64`), a literal or untyped number adapts; where it can't, adapting would make `x + 1`
   mean two things, and tier 1 proves an operand of `<` or `&` a number when the other side is one (`proveOperands`),
@@ -362,7 +362,7 @@ Step 3, under way:
   a phi's predecessor), and drops boxes nothing uses; OSR's entry and native re-entry check a u64/i64 local once
   (`typedInts`). On wasm a box only REENTER reads is made in its rare call's way. An FNV-64 loop over a string: 177 ->
   47 ms natively (what remains is `s.byte`), 516 -> 99 on wasm; with a constant byte, 7 ms native, 367 -> 17 wasm.
-  `FUT_OPT_NOWIDE` turns it off.
+  `WIKA_OPT_NOWIDE` turns it off.
 - Then comparisons and `/ %` raw too: a u64's or i64's comparison is a C_ICMP (flags 2: unsigned, a u64's) between
   true and false, which an `if` testing it threads into one branch (`threadBranches` decides a constant's truth now);
   `/` and `%` are H_WDIV on the raw values (a call: no box, and bin64's x / 0, x % 0 and least / -1 the same on every
@@ -376,13 +376,13 @@ Step 3, under way:
 - The float-int boundary and what lists, maps and shapes hold (the rules above): a float into an integer place
   converts when it runs if whole; an f32 or a fraction there is a compile error (`intPlace`: a typed var's value or
   store, a typed fn's result; not in gpu fns, whose `var k: u32 = x` truncates as WGSL's conversion does). A list or
-  map literal where it meets a type is made `FRESH` (`fut.h`; `rt_list`/`rt_map` take `n | LIT_FRESH`, so no extra
+  map literal where it meets a type is made `FRESH` (`wika.h`; `rt_list`/`rt_map` take `n | LIT_FRESH`, so no extra
   call), and the compiler gives its items' literals their element or field types (exact u64s). The check
   (`types.cpp`'s `accepts`, `TOP`/`IN`/`LIT`) converts a FRESH one's numbers in place once it passes and clears the
   flag; a store clears it too. Inside anything else a u64 or i64 must be a Wide already. A typed list's or map's store
   converts (`typeWrite` gives the value stored). A literal only marks itself where a type it meets may convert
   (`converts`), or as a call's argument (whose callee's types the compiler doesn't know). Benchmarks level.
-  `tests/opt_wide.fut`, `tests/specs/codes.fut`.
+  `tests/opt_wide.wika`, `tests/specs/codes.wika`.
 
 - Step 3.5, slice 1 (calls of known fns). Already there: arity of a top-level fn's call (from the prescan), of a
   constructor and of a known class's method; an argument whose static type no check of the parameter takes (a
@@ -431,12 +431,12 @@ Step 3, under way:
   compound updates with fitting literals where the compiler can see all writes. Assignments that replace the value
   or use an unknown operand leave the local dynamic. An `f32` comparison rounds an adapting literal or numeric
   operand to f32 before comparing, as in a shader.
-- Step 3.5, slice 5 (`fut check`). It compiles the entry and its imports without running top-level code, and the
+- Step 3.5, slice 5 (`wika check`). It compiles the entry and its imports without running top-level code, and the
   compiler goes on past an error, so it lists every [mix], [arity], [nil] and [match] (and the rest) in one run, each
   with its fix; exit 1 if any. README and spec say agents run it before the tests.
 
 Step 4, slice 1 (vectors as values, in the runtime; every tier through its helpers):
-- A vector is its own kind, `Vec` (`fut.h`: its f32s inline, cid its size), no longer an f32s: immutable, `==` by
+- A vector is its own kind, `Vec` (`wika.h`: its f32s inline, cid its size), no longer an f32s: immutable, `==` by
   value (and as a map key: `vecHash`), `typeOf` "vec3f", printed `vec3f(1, 0.1, 2)` (each f32's shortest digits),
   json `[1, 0.1, 2]`. `len(v)`, `v[i]`, `for x in v`, swizzles, `v.length()` and the rest, elementwise `+ - * / %`
   and `floor`/`sqrt` as before; `f32s(v)` converts. vec2h .. vec4h are the same kind on the CPU, their components
@@ -450,7 +450,7 @@ Step 4, slice 1 (vectors as values, in the runtime; every tier through its helpe
   that held the old one keeps it (`gpu_eval.cpp`'s `update` no longer writes in place); the one test relying on that
   changed.
 - A loop `p = p + d * 0.5; p.x += 0.0001` on vec3fs 304 -> 91 ms (a `Vec` is one small cell; an f32s was a handle
-  and a malloc'd buffer). Benchmarks level. `tests/specs/gpu_fns.fut`.
+  and a malloc'd buffer). Benchmarks level. `tests/specs/gpu_fns.wika`.
 - Not yet: an IR vector kind (step 4b: components in registers, no cell per operation); matrices as values (still
   lists, so `m[0] = v` changes a shared one); a field's `v.x = e`; a typed field or list element of vectors still
   checks the kind through the helper.
@@ -471,7 +471,7 @@ Step 4, slice 2 (vectors unboxed in the optimizing tier, every arch):
   a step. On wasm a box only REENTER reads is made in its rare way, as a u64's.
 - `p = p + d * 0.5; p.x += 0.0001` on vec3fs, a million steps in one call: 91 -> 8 ms natively (304 before slice 1),
   12.6 ms x86_64 under Rosetta. On wasm about 80 ms, level with the same loop written in f32 scalars there (60 ms:
-  wasm's OSR'd loop is the limit). Benchmarks level. `tests/opt_vecval.fut`, deopt stress included.
+  wasm's OSR'd loop is the limit). Benchmarks level. `tests/opt_vecval.wika`, deopt stress included.
 - Not yet: vectors as call arguments and results, fields and list elements (each a box, its read a check);
   comparisons, matrices (the helper); SIMD registers (the components are scalars); vec2h .. vec4h (their
   constructors round to f16 in the runtime).
@@ -482,7 +482,7 @@ Step 4, slice 3 (`-v` and the vector methods on components):
   rounded) compute on components when the receiver's kind is a vector (`vecMethod` -> `VH_METHOD`); any other
   receiver, or a wrong guess, takes the call or the deopt as before. Both passes tick the same at the call.
 - A loop of `length`/`dot`/`normalize`/`cross` on vec3fs: 517 -> 30 ms natively, 78 ms x86_64, 318 ms wasm. Benchmarks
-  level. `tests/opt_vecval.fut` (results checked against `FUT_OPT=0`, NaN for a zero vector's normalize included).
+  level. `tests/opt_vecval.wika` (results checked against `WIKA_OPT=0`, NaN for a zero vector's normalize included).
 - Not yet: the same list as slice 2's.
 
 Step 4, slice 4 (vectors in typed fields and through typed parameters):
@@ -497,7 +497,7 @@ Step 4, slice 4 (vectors in typed fields and through typed parameters):
 - 8 bodies stepped `b.vel = b.vel + g * dt; b.pos = b.pos + b.vel * dt` (untyped `b`), a million steps: 130 -> 27 ms
   natively (tier 1's 111; before, the optimizing tier guessed the field a number and deopted), 97 ms x86_64, wasm
   176 -> 119 ms. A million calls of an inlined typed vector fn: 43 -> 6 ms natively (19 not inlined), wasm 91 ->
-  62 ms. Benchmarks level. `tests/opt_vecval.fut`: fields, a same-named untyped field holding a number, the errors a
+  62 ms. Benchmarks level. `tests/opt_vecval.wika`: fields, a same-named untyped field holding a number, the errors a
   wrong value gives, deopt stress.
 - Not yet: an untyped field holding vectors (the guess is a number's: a deopt, then generic code), list elements,
   comparisons, matrices, SIMD registers, vec2h .. vec4h.
@@ -511,7 +511,7 @@ Step 4, slice 5 (swizzles and methods of values the optimizing tier knows are ve
   size there (and a Wide its sign), so `o.length()` at a site that cached class 3's method ran it on a vec3f. Both
   now keep theirs in `nslots` (vecHeader: the size at bit 16), and `cid` is zero for every kind but Inst.
 - 8 bodies' `b.vel.length()`, `.dot`, `.normalize().x`, `.xz.y` a step: 85 -> 13 ms natively, 17 ms x86_64, 66 ms
-  wasm. Benchmarks level. `tests/opt_vecval.fut`: a class with x, y and its own length() at the same sites as
+  wasm. Benchmarks level. `tests/opt_vecval.wika`: a class with x, y and its own length() at the same sites as
   vectors, a vec2f field's `.z` and a dot() of a number or another size (the errors as before).
 - Not yet: the same as slice 4's.
 Step 4, slice 6 (matrix values)
@@ -550,13 +550,13 @@ Step 5, compiled GPU calls and dispatch
   matrix products, vector methods, math built-ins, constant tables, wide conversions, branches,
   match, loops and calls it can inline. Shader entry points with value arguments, uniforms and read-only packed
   scalar, vector, matrix or struct storage can run directly, as a four-lane quad, or in CPU draw batches on native and
-  wasm. Read-only storage accepts packed buffers and ordinary Fut values, with dynamic bounds checks.
+  wasm. Read-only storage accepts packed buffers and ordinary Wika values, with dynamic bounds checks.
   Texture loads, dimensions and sampling share the evaluator's image and sampler checks. Compiled quads use its
   derivative calculations, including the gradients for implicit texture levels and discarded helper pixels.
   Texture tables use the same opaque black image for empty slots.
   Fragment discard skips that lane's result.
 - Direct GPU functions with storage groups can compile reads, writes and atomics over packed buffers
-  and ordinary Fut values, including workgroup storage supplied to direct calls.
+  and ordinary Wika values, including workgroup storage supplied to direct calls.
   Direct calls with storage effects read uniforms and textures where they are used, including aliases of earlier writes.
   Fragment shaders can use the same storage path in direct calls and in CPU draws
   with integer or normalized color targets. Floating-point attachments can also use it when the fragment's
@@ -566,11 +566,11 @@ Step 5, compiled GPU calls and dispatch
 - 1D dispatches with disjoint, word-aligned storage buffers can compile to a range loop. For parallel ranges,
   writable storage uses the invocation's global x index. Read-only storage can also use a constant index or a remainder
   with a constant divisor. A leading length guard can shorten the range
-  for a padded workgroup. Scalar, vector, matrix and struct uniforms can be Fut values or their packed bytes.
+  for a padded workgroup. Scalar, vector, matrix and struct uniforms can be Wika values or their packed bytes.
   Packed scalars, vectors, matrices and structs use the same WGSL layout as `gpuPack` and preserve padding.
   This includes f16 scalars and vectors in mixed-width records.
   The compiler handles 32-bit and 64-bit atomic operations when each invocation owns its storage element.
-  Packed and ordinary Fut record fields can contain atomics alongside other scalar fields.
+  Packed and ordinary Wika record fields can contain atomics alongside other scalar fields.
   Updates to ordinary records preserve the identity of a shared map.
   The same buffer loop vectorizer handles eligible arithmetic. Native and wasm workers can each run a checked
   range of whole workgroups. Views with the same base and stride can share a range when each invocation uses
@@ -606,7 +606,7 @@ Step 5, compiled GPU calls and dispatch
   Cross-lane subgroup operations and barriers in these kernels use workgroup replay, which retains earlier
   reads and applies each write once. Packed workgroup lists, values and atomics are zeroed for each workgroup.
   Packed storage with data-dependent indexing and contended atomics can run in a compiled serial range.
-  Serial ranges derive 3D invocation IDs from the workgroup grid and read and write ordinary Fut storage values,
+  Serial ranges derive 3D invocation IDs from the workgroup grid and read and write ordinary Wika storage values,
   preserving shared reference behavior for lists and maps. They also support images, texture tables, and samplers.
   Dispatches accept const and immediate parameters. Bitcasts of const and read-only immediate values preserve their
   input words. Dynamic indices retain their source-located bounds errors.
@@ -626,9 +626,9 @@ Step 5, compiled GPU calls and dispatch
   Removing `Run` and `Gang` still requires preserving lane order for general overlapping effects and retaining
   raw f32 bits through arithmetic and floating-point render results. GPU profiling still uses the evaluator for
   draws, maps, and dispatches outside the compiled profiling subset.
-  `FUT_GPU_TREE=1` forces the evaluator for comparison on native
+  `WIKA_GPU_TREE=1` forces the evaluator for comparison on native
   builds. The conformance suite runs both CPU call paths.
-- `fut check` and the language server report `[gpu-cpu]` when a GPU function or compute dispatch requires the evaluator.
+- `wika check` and the language server report `[gpu-cpu]` when a GPU function or compute dispatch requires the evaluator.
   Compiled calls and the evaluator share the argument and result checks and convert their layouts directly.
 - GPU `u64(x)` and `i64(x)` accept explicit casts. On the CPU and in WGSL, f32 casts to wide integers
   truncate and saturate at the integer limits, and wide integer casts to f32 round once to nearest.
@@ -663,13 +663,13 @@ Step 6, SIMD buffer loops
 
 | Change | What it breaks here | Tool |
 |---|---|---|
-| u32/i32 wrap in plain code | 1 line of plain code uses them (`tests/specs/gpu_fns.fut:81`); the boundary tests (`gpu_fns.fut:83-85`, `buffers.fut:38-46`) keep raising | none needed |
-| `num` is `f32` in gpu fns | 230 in the 11 files with gpu fns, and 61 lines of gpu source in test strings (the rest of the estimate's 468 was plain code), and the `type`s CPU and GPU share (`std/rays`, `std/mesh`: their versions bumped) | done: `fut check --fix`; a note (`gpu-num`) for a release, then an error |
+| u32/i32 wrap in plain code | 1 line of plain code uses them (`tests/specs/gpu_fns.wika:81`); the boundary tests (`gpu_fns.wika:83-85`, `buffers.wika:38-46`) keep raising | none needed |
+| `num` is `f32` in gpu fns | 230 in the 11 files with gpu fns, and 61 lines of gpu source in test strings (the rest of the estimate's 468 was plain code), and the `type`s CPU and GPU share (`std/rays`, `std/mesh`: their versions bumped) | done: `wika check --fix`; a note (`gpu-num`) for a release, then an error |
 | u32 `-` `/` integer in gpu fns | code that relied on `0 - 1` stopping at 0; `minus` becomes dead | a note on each u32 `-` for a release |
 | `[mix]` in gpu fns | implicit f32/u32 arithmetic: 29 test lines, none in std (f32-to-u32 stores still convert: see step 3's rest) | the error's fix |
-| Vectors stop being f32s | `std/rays/rays.fut:540` and `:1068` (checked `typeOf == "f32s"`), `gpu_eval.cpp`'s `update` (wrote a storage vector in place for its holders), 6 lines of `tests/specs/gpu_fns.fut`; `Layout.pack` reads `v.len()` and `v[j]`, which work | done, by hand |
-| Exact u64/i64 | `typeOf` says `"u64"`; untyped `k + 1` raises; `opt_typed.fut`'s sum took `num(...)` | done; the error says how |
-| Builtins `u32() i32() f32() num()` | `bench/ts/js.fut:15` defines `i32`, `tools/wasm-reloc/cases/*` define `f32` | check user fns may shadow builtins |
+| Vectors stop being f32s | `std/rays/rays.wika:540` and `:1068` (checked `typeOf == "f32s"`), `gpu_eval.cpp`'s `update` (wrote a storage vector in place for its holders), 6 lines of `tests/specs/gpu_fns.wika`; `Layout.pack` reads `v.len()` and `v[j]`, which work | done, by hand |
+| Exact u64/i64 | `typeOf` says `"u64"`; untyped `k + 1` raises; `opt_typed.wika`'s sum took `num(...)` | done; the error says how |
+| Builtins `u32() i32() f32() num()` | `bench/ts/js.wika:15` defines `i32`, `tools/wasm-reloc/cases/*` define `f32` | check user fns may shadow builtins |
 
 tools/ts emits only `num str bool list map fn any` and shapes, so translated TypeScript is unaffected.
 

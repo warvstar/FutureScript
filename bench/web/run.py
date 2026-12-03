@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""fut's std/ui beside React, Solid and plain DOM in Chrome: js-framework-benchmark's keyed table operations.
+"""wika's std/ui beside React, Solid and plain DOM in Chrome: js-framework-benchmark's keyed table operations.
 
-  cd bench/web && npm ci && python3 run.py [--rounds 10] [--apps fut,react,solid,vanilla] [--threads] [--memory]
+  cd bench/web && npm ci && python3 run.py [--rounds 10] [--apps wika,react,solid,vanilla] [--threads] [--memory]
 
 Each operation is timed from the click until the page has painted it (its DOM shows the change, then a frame); the
 median of the rounds (or --stat min), after one round of warm-up. Needs Python's Playwright, Chrome and built wasm
-files. --threads includes fut-mt.wasm (the program on a worker). --memory samples Chrome RSS on separate runs."""
+files. --threads includes wika-mt.wasm (the program on a worker). --memory samples Chrome RSS on separate runs."""
 import argparse, asyncio, statistics, subprocess, sys, time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -14,7 +14,7 @@ from playwright.async_api import async_playwright
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 PORT = 8123
-APPS = ("vanilla", "solid", "react", "fut")
+APPS = ("vanilla", "solid", "react", "wika")
 CHROME_ARGS = ["--disable-renderer-backgrounding"]
 
 ROWS = "document.querySelectorAll('#tbody > tr')"
@@ -63,8 +63,8 @@ async def open_app(browser, app):
     page = await browser.new_page(viewport={"width": 1200, "height": 900})
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
-    page.on("console", lambda m: m.type == "error" and "Failed to load resource" not in m.text and errors.append(m.text))  # fut probes for files
-    query = "fut&threads=1" if app == "fut-mt" else app
+    page.on("console", lambda m: m.type == "error" and "Failed to load resource" not in m.text and errors.append(m.text))  # wika probes for files
+    query = "wika&threads=1" if app == "wika-mt" else app
     url = f"http://127.0.0.1:{PORT}/bench/web/page.html?app={query}"
     try:
         t = time.perf_counter()
@@ -118,10 +118,10 @@ async def memory_app(chromium, app):
 
 async def run_repo(chromium, root, apps, a):
     subprocess.run(["node", "build.mjs"], cwd=root / "bench" / "web", check=True)
-    server = await asyncio.create_subprocess_exec(str(root / "build" / "fut"), "serve", str(PORT), cwd=root, stderr=asyncio.subprocess.PIPE)
+    server = await asyncio.create_subprocess_exec(str(root / "build" / "wika"), "serve", str(PORT), cwd=root, stderr=asyncio.subprocess.PIPE)
     try:
         ready = await asyncio.wait_for(server.stderr.readline(), timeout=10)
-        if not ready.startswith(b"fut: http://"):
+        if not ready.startswith(b"wika: http://"):
             raise RuntimeError(f"the benchmark server did not start on port {PORT}")
         browser = await chromium.launch(channel="chrome", args=CHROME_ARGS)
         version = browser.version
@@ -221,7 +221,7 @@ if __name__ == "__main__":
     if a.rounds < 1:
         ap.error("--rounds must be at least 1")
     if not set(a.apps) <= set(APPS) or len(a.apps) != len(set(a.apps)):
-        ap.error("--apps must list each selected app once (vanilla,solid,react,fut)")
+        ap.error("--apps must list each selected app once (vanilla,solid,react,wika)")
     if a.threads:
-        a.apps.append("fut-mt")
+        a.apps.append("wika-mt")
     asyncio.run(main(a))

@@ -1,5 +1,5 @@
 // The optimizing tier: compile.cpp's parser again, over gen_ir.h, in a namespace of its own (docs/optimizing-tier.md).
-// tierUp tries it first (unless FUT_OPT=0); a function it can't compile yet goes to tier 2 as before.
+// tierUp tries it first (unless WIKA_OPT=0); a function it can't compile yet goes to tier 2 as before.
 #include "compile_state.h"
 #include <csetjmp>
 #include "ir.h"
@@ -12,9 +12,9 @@
 #endif
 #include "gpu_lower.h"
 namespace opt {
-#define FUT_OPT_TU 1
+#define WIKA_OPT_TU 1
 #include "compile.cpp"
-#undef FUT_OPT_TU
+#undef WIKA_OPT_TU
 }
 
 static bool hasFragmentBitcast(const gpu::Unit& unit) {
@@ -64,7 +64,7 @@ static CodeUnit* installGpuBody(ir::Func& f, const gpu::Unit& u, const std::stri
   code.name = name;
   code.file = u.fns.back().file;
   CodeUnit* body = jitInstall(code);
-  if (verbose) fprintf(stderr, "[fut] gpu CPU: compiled %s\n", name.c_str());
+  if (verbose) fprintf(stderr, "[wika] gpu CPU: compiled %s\n", name.c_str());
   return body;
 }
 
@@ -81,7 +81,7 @@ static CodeUnit* compileGpuProfile(const gpu::Unit& u) {
 }
 
 void compileGpuCpu(GpuInfo& info) {
-  if (!info.unit || optSwitch("FUT_GPU_TREE") || !jitRoom()) return;
+  if (!info.unit || optSwitch("WIKA_GPU_TREE") || !jitRoom()) return;
   auto install = [&](ir::Func& f, const std::string& name) {
     return installGpuBody(f, *info.unit, name);
   };
@@ -169,7 +169,7 @@ bool optTierUp(Tier& t, u32 numArgs) {
         if (verbose) {
           std::string inl;
           for (auto& n : t.inlined) inl += (inl.empty() ? " (inlined " : ", ") + n;
-          fprintf(stderr, "[fut] opt: %s%s\n", t.name.c_str(), (inl + (inl.empty() ? "" : ")")).c_str());
+          fprintf(stderr, "[wika] opt: %s%s\n", t.name.c_str(), (inl + (inl.empty() ? "" : ")")).c_str());
         }
         return true;
       }
@@ -182,7 +182,7 @@ bool optTierUp(Tier& t, u32 numArgs) {
 // No entry guard (the frame's values are whatever they are): each loop's speculation checks what it assumes.
 // The same compile takes frames into t's other outermost loops too (one compile, not one each, for a function with
 // several hot loops): those not around `loop` and without a way in yet. Its ways in go in t.osr, the code in
-// t.osrCode. (FUT_OPT_OSR1: one loop's each.)
+// t.osrCode. (WIKA_OPT_OSR1: one loop's each.)
 static bool inside(const Tier& t, int a, int b) {  // loop a is b or inside it
   for (int depth = 0; a >= 0 && depth < 1000; a = a < (int)t.loopOuter.size() ? t.loopOuter[a] : -1, depth++)
     if (a == b) return true;
@@ -192,7 +192,7 @@ CodeUnit* optOSR(Tier& t, int loop) {
   static opt::Compiler* c;
   if (loop < 0 || loop >= (int)t.loopSigs.size()) return nullptr;
   std::set<int> more;
-  static const bool one = optSwitch("FUT_OPT_OSR1") != nullptr;
+  static const bool one = optSwitch("WIKA_OPT_OSR1") != nullptr;
   if (!one)
     for (int m = 0; m < (int)t.loopSigs.size() && m < (int)t.loopOuter.size(); m++)
       if (m != loop && t.loopOuter[m] < 0 && !inside(t, loop, m) &&
@@ -214,7 +214,7 @@ CodeUnit* optOSR(Tier& t, int loop) {
       if (!done && !c->inls.empty() && again < 32) { noInline.insert(c->inls.front().name); continue; }
       if (!done && !more.empty()) { more.clear(), again = -1; continue; }  // (one of the others stopped it: this loop's alone)
       if (!done) {
-        if (verbose) fprintf(stderr, "[fut] opt: no OSR into %s (%s)\n", t.name.c_str(), err.c_str());
+        if (verbose) fprintf(stderr, "[wika] opt: no OSR into %s (%s)\n", t.name.c_str(), err.c_str());
         return nullptr;
       }
       if (job.ok) {
@@ -225,7 +225,7 @@ CodeUnit* optOSR(Tier& t, int loop) {
           if (std::any_of(t.osr.begin(), t.osr.end(), [&](auto& o) { return o.first == l; })) continue;
           t.osr.push_back({l, c->osrCode + at});
           if (l == loop) mine = c->osrCode + at;
-          if (verbose) fprintf(stderr, "[fut] opt: OSR into %s, loop %d%s\n", t.name.c_str(), l, l == loop ? "" : " (with another's)");
+          if (verbose) fprintf(stderr, "[wika] opt: OSR into %s, loop %d%s\n", t.name.c_str(), l, l == loop ? "" : " (with another's)");
         }
         return mine;
       }

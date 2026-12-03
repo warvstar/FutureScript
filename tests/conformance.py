@@ -1,4 +1,4 @@
-"""Conformance: each typed expression below runs every way fut runs it, and must give the same bits.
+"""Conformance: each typed expression below runs every way wika runs it, and must give the same bits.
 
 Ways: t1 (plain tier 1), opt (plain optimizing tier), call (GPU function called on the CPU), dispatch (CPU compute
 dispatch), tree (the same call with the evaluator forced on), lanes (the same dispatch with the evaluator forced on),
@@ -10,7 +10,7 @@ the splits into sames; num_arith stays split by design: a plain num is f64, and 
 f32). Within a side, ways never disagree. "cpu": every way but the device's is the same; the device's f32 arithmetic
 may contract a * b + c into one fma and divides to 2.5 ulp (WGSL allows both), so it is shown, not compared.
 
-  python3 tests/conformance.py [build/fut] [--show]
+  python3 tests/conformance.py [build/wika] [--show]
 """
 import os
 import subprocess
@@ -90,7 +90,7 @@ def plain_src(hot):
         _, types = params(CASES[i])
         for j, row in enumerate(rows):
             call = f"p{i}({', '.join(lit(v, t) for v, t in zip(row, types))})"
-            # under FUT_HOT=1 the first calls tier it up; the last one runs optimized code
+            # under WIKA_HOT=1 the first calls tier it up; the last one runs optimized code
             reps = "for r in 0..30 { show(fn() { return " + call + " }) } " if hot else ""
             out.append(f"{reps}print(\"{name} {j} \" + show(fn() {{ return {call} }}))")
     return "\n".join(out) + "\n"
@@ -149,14 +149,14 @@ def run(exe, src, env, d, name):
 
 
 def main(exe, show=False):
-    device = (ROOT / "build" / "libfutgpu.dylib").exists() and exe.suffix != ".wasm"
+    device = (ROOT / "build" / "libwikagpu.dylib").exists() and exe.suffix != ".wasm"
     got = {}  # (case, row) -> {way: value}
     signed = {c[0]: c[2] == "i64" for c in CASES}
     with tempfile.TemporaryDirectory() as d:
-        outs = [("t1", run(exe, plain_src(False), {"FUT_OPT": "0"}, d, "t1.fut")),
-                ("opt", run(exe, plain_src(True), {"FUT_HOT": "1"}, d, "opt.fut")),
-                (None, run(exe, gpu_src(device), {"FUT_STD": str(ROOT / "std")}, d, "gpu.fut"))]
-        tree = run(exe, gpu_src(False), {"FUT_GPU_TREE": "1"}, d, "tree.fut")
+        outs = [("t1", run(exe, plain_src(False), {"WIKA_OPT": "0"}, d, "t1.wika")),
+                ("opt", run(exe, plain_src(True), {"WIKA_HOT": "1"}, d, "opt.wika")),
+                (None, run(exe, gpu_src(device), {"WIKA_STD": str(ROOT / "std")}, d, "gpu.wika"))]
+        tree = run(exe, gpu_src(False), {"WIKA_GPU_TREE": "1"}, d, "tree.wika")
         outs.append((None, "\n".join(line.replace(" call ", " tree ", 1).replace(" dispatch ", " lanes ", 1)
                                      for line in tree.splitlines())))
     for way, text in outs:
@@ -200,4 +200,4 @@ def main(exe, show=False):
 
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    sys.exit(0 if main(Path(args[0]).resolve() if args else ROOT / "build" / "fut", "--show" in sys.argv) else 1)
+    sys.exit(0 if main(Path(args[0]).resolve() if args else ROOT / "build" / "wika", "--show" in sys.argv) else 1)

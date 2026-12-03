@@ -1,24 +1,24 @@
-"""Run coding agents on fut tasks against two compilers, grade them with hidden tests, and count what they ran into.
+"""Run coding agents on wika tasks against two compilers, grade them with hidden tests, and count what they ran into.
 
-  python3 tools/agent-eval/run.py --old ../fut-old --new . [--models sonnet,haiku] [--reps 3] [--jobs 6] [TASK ...]
+  python3 tools/agent-eval/run.py --old ../wika-old --new . [--models sonnet,haiku] [--reps 3] [--jobs 6] [TASK ...]
 
---old/--new are fut checkouts with a built build/fut (each run sees that checkout's docs/spec.md as SPEC.md and its
+--old/--new are wika checkouts with a built build/wika (each run sees that checkout's docs/spec.md as SPEC.md and its
 std). TASK is a task id or a glob (default: every task). Each task is a project (projects/<P>) plus, in tasks/<id>/:
-task.txt (the prompt), hidden.fut (tests appended to main.fut to grade), meta.json, and optionally bug.patch (a
-planted bug, applied before the agent starts) and ref.patch (a correct solution, used by validate.fut).
+task.txt (the prompt), hidden.wika (tests appended to main.wika to grade), meta.json, and optionally bug.patch (a
+planted bug, applied before the agent starts) and ref.patch (a correct solution, used by validate.wika).
 
-A run passes when every test passes with hidden.fut appended. Results go to --out (default build/agent-eval):
+A run passes when every test passes with hidden.wika appended. Results go to --out (default build/agent-eval):
 one folder per run (work/, stream.jsonl, result.json) and results.json; runs already there are reused, so an
-interrupted run resumes. report.fut summarizes them (fut tools/agent-eval/report.fut OUT).
+interrupted run resumes. report.wika summarizes them (wika tools/agent-eval/report.wika OUT).
 """
 import argparse, fnmatch, json, os, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CLAUDE_MD = """This directory is a fut project. fut is a programming language; its full reference is SPEC.md (read it before writing fut).
-The `fut` command is on PATH (`fut test main.fut` runs the tests).
+CLAUDE_MD = """This directory is a wika project. wika is a programming language; its full reference is SPEC.md (read it before writing wika).
+The `wika` command is on PATH (`wika test main.wika` runs the tests).
 """
-TOOLS = ['Bash(fut *)', 'Bash(ls *)', 'Bash(cat *)', 'Read', 'Edit', 'Write', 'Glob', 'Grep']
+TOOLS = ['Bash(wika *)', 'Bash(ls *)', 'Bash(cat *)', 'Read', 'Edit', 'Write', 'Glob', 'Grep']
 CHECKED = ('type', 'no-field', 'no-method', 'arity', 'effect')  # codes some compile-time check reports
 COMPILE_ERR = re.compile(r'^\S+:\d+:\d+: error: (.*?)(?: \[([a-z-]+)\])?$', re.M)
 RUNTIME_ERR = re.compile(r'runtime error: (.*?)(?: \[([a-z-]+)\])?$', re.M)
@@ -26,14 +26,14 @@ RUNTIME_ERR = re.compile(r'runtime error: (.*?)(?: \[([a-z-]+)\])?$', re.M)
 
 def compiler(root):
     root = os.path.abspath(root)
-    if not os.access(f'{root}/build/fut', os.X_OK):
-        sys.exit(f'{root}/build/fut not found: build it (python3 build.py) first')
+    if not os.access(f'{root}/build/wika', os.X_OK):
+        sys.exit(f'{root}/build/wika not found: build it (python3 build.py) first')
     return root
 
 
 def make_project(task, dest):  # the task's starting tree: its project, plus its planted bug if any
     meta = json.load(open(f'{HERE}/tasks/{task}/meta.json'))
-    shutil.copytree(f"{HERE}/projects/{meta['project']}", dest, ignore=shutil.ignore_patterns('.fut-cache'))
+    shutil.copytree(f"{HERE}/projects/{meta['project']}", dest, ignore=shutil.ignore_patterns('.wika-cache'))
     apply(f'{HERE}/tasks/{task}/bug.patch', dest)
     return meta
 
@@ -43,19 +43,19 @@ def apply(patch, dest):
         subprocess.run(['patch', '-s', '-p1', '-d', dest, '-i', os.path.abspath(patch)], check=True)
 
 
-def fut_env(root):
-    return dict(os.environ, FUT_STD=f'{root}/std')
+def wika_env(root):
+    return dict(os.environ, WIKA_STD=f'{root}/std')
 
 
 def grade(work, root, task):  # (passed, summary): every test, hidden ones included, passes
     with tempfile.TemporaryDirectory() as d:
-        shutil.copytree(work, d, dirs_exist_ok=True, ignore=shutil.ignore_patterns('.fut-cache', 'SPEC.md', 'CLAUDE.md'))
-        with open(f'{d}/main.fut', 'a') as f:
-            f.write('\n' + open(f'{HERE}/tasks/{task}/hidden.fut').read())
-        out = subprocess.run([f'{root}/build/fut', 'test', 'main.fut'], cwd=d, env=fut_env(root), capture_output=True, text=True, timeout=300)
+        shutil.copytree(work, d, dirs_exist_ok=True, ignore=shutil.ignore_patterns('.wika-cache', 'SPEC.md', 'CLAUDE.md'))
+        with open(f'{d}/main.wika', 'a') as f:
+            f.write('\n' + open(f'{HERE}/tasks/{task}/hidden.wika').read())
+        out = subprocess.run([f'{root}/build/wika', 'test', 'main.wika'], cwd=d, env=wika_env(root), capture_output=True, text=True, timeout=300)
         text = out.stdout + out.stderr
     summary = ([l for l in text.splitlines() if re.match(r'^\d+ tests?: ', l)] or [''])[-1]
-    if summary:  # every test passed, and nothing else failed (a stale .api: `fut api` wasn't run)
+    if summary:  # every test passed, and nothing else failed (a stale .api: `wika api` wasn't run)
         stale = next((l for l in text.splitlines() if l.startswith('API ')), '')
         return bool(re.match(r'^\d+ tests?: \d+ passed \(', summary)) and out.returncode == 0, summary + (f' | {stale}' if stale else '')
     first = next((l for l in text.splitlines() if 'error' in l), text.strip()[:200])
@@ -63,11 +63,11 @@ def grade(work, root, task):  # (passed, summary): every test, hidden ones inclu
 
 
 def latent(work, root):  # the compile errors the given (new) compiler finds in the final code: [(code, message)]
-    out = subprocess.run([f'{root}/build/fut', 'check', 'main.fut'], cwd=work, env=fut_env(root), capture_output=True, text=True, timeout=300)
+    out = subprocess.run([f'{root}/build/wika', 'check', 'main.wika'], cwd=work, env=wika_env(root), capture_output=True, text=True, timeout=300)
     return [(m.group(2) or '', m.group(1)) for m in COMPILE_ERR.finditer(out.stdout + out.stderr)]
 
 
-def fut_outputs(events):  # (command, output) of each fut command the agent ran, in order
+def wika_outputs(events):  # (command, output) of each wika command the agent ran, in order
     cmds, outs = {}, []
     for e in events:
         m = e.get('message')
@@ -76,7 +76,7 @@ def fut_outputs(events):  # (command, output) of each fut command the agent ran,
         for c in m['content']:
             if not isinstance(c, dict):
                 continue
-            if e.get('type') == 'assistant' and c.get('type') == 'tool_use' and c.get('name') == 'Bash' and 'fut' in c['input'].get('command', ''):
+            if e.get('type') == 'assistant' and c.get('type') == 'tool_use' and c.get('name') == 'Bash' and 'wika' in c['input'].get('command', ''):
                 cmds[c['id']] = c['input']['command']
             elif e.get('type') == 'user' and c.get('type') == 'tool_result' and c.get('tool_use_id') in cmds:
                 t = c['content'] if isinstance(c['content'], str) else ' '.join(x.get('text', '') for x in c['content'] if isinstance(x, dict))
@@ -112,9 +112,9 @@ def run_one(a, task, comp, model, rep):
         make_project(task, w)
         shutil.copy(f'{root}/docs/spec.md', f'{w}/SPEC.md')
         open(f'{w}/CLAUDE.md', 'w').write(CLAUDE_MD)
-        if not os.path.lexists(f'{d}/bin/fut'):
-            os.symlink(f'{root}/build/fut', f'{d}/bin/fut')
-        env = dict(fut_env(root), PATH=f'{d}/bin:' + os.environ['PATH'])
+        if not os.path.lexists(f'{d}/bin/wika'):
+            os.symlink(f'{root}/build/wika', f'{d}/bin/wika')
+        env = dict(wika_env(root), PATH=f'{d}/bin:' + os.environ['PATH'])
         prompt = open(f'{HERE}/tasks/{task}/task.txt').read().strip()
         cmd = ['claude', '-p', prompt, '--model', model, '--output-format', 'stream-json', '--verbose',
                '--setting-sources', 'project', '--strict-mcp-config', '--no-session-persistence',
@@ -134,7 +134,7 @@ def run_one(a, task, comp, model, rep):
         except ValueError:
             pass
     final = next((e for e in reversed(events) if e.get('type') == 'result'), {})
-    outs = fut_outputs(events)
+    outs = wika_outputs(events)
     passed, summary = grade(w, root, task)
     meta = json.load(open(f'{HERE}/tasks/{task}/meta.json'))
     u = final.get('usage') or {}
@@ -144,8 +144,8 @@ def run_one(a, task, comp, model, rep):
          'turns': final.get('num_turns') or 0, 'cost': final.get('total_cost_usd') or 0,
          'seconds': round((final.get('duration_ms') or 0) / 1000, 1),
          'out_tokens': u.get('output_tokens') or 0,
-         'fut_runs': len(outs), 'seen': errors_seen(outs),
-         'first_fut': errors_seen(outs[:1]),
+         'wika_runs': len(outs), 'seen': errors_seen(outs),
+         'first_wika': errors_seen(outs[:1]),
          'latent': latent(w, a.compilers['new']),
          'error': (final.get('subtype') if final.get('is_error') else None) if final else 'no result'}
     json.dump(r, open(f'{d}/result.json', 'w'), indent=1)
@@ -154,8 +154,8 @@ def run_one(a, task, comp, model, rep):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--old', required=True, help='fut checkout without the change under test (built)')
-    ap.add_argument('--new', required=True, help='fut checkout with it (built)')
+    ap.add_argument('--old', required=True, help='wika checkout without the change under test (built)')
+    ap.add_argument('--new', required=True, help='wika checkout with it (built)')
     ap.add_argument('--models', default='sonnet')
     ap.add_argument('--reps', type=int, default=1)
     ap.add_argument('--sides', default='old,new', help='which compilers to run (new alone: compare with an earlier run)')
@@ -187,7 +187,7 @@ def main():
         every = {(r['task'], r['compiler'], r['model'], r['rep']): r for r in json.load(open(f'{a.out}/results.json'))}
     every.update({(r['task'], r['compiler'], r['model'], r['rep']): r for r in results})
     json.dump(sorted(every.values(), key=lambda r: (r['task'], r['model'], r['compiler'], r['rep'])), open(f'{a.out}/results.json', 'w'), indent=1)
-    print(f'{len(results)} runs; fut {os.path.relpath(HERE)}/report.fut {os.path.relpath(a.out)}')
+    print(f'{len(results)} runs; wika {os.path.relpath(HERE)}/report.wika {os.path.relpath(a.out)}')
 
 
 if __name__ == '__main__':

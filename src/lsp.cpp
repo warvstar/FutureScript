@@ -333,7 +333,7 @@ struct Target { std::string path, alias; bool package = false; };
 // Same file/package distinction as the compiler. This lookup also works while an importer's body is incomplete.
 Target completionTarget(const Decl& d, const std::string& from) {
   if (d.name.empty()) return {};
-  if (d.name.ends_with(".fut") || (d.name.contains('/') && !d.name.starts_with("std/"))) {
+  if (d.name.ends_with(".wika") || (d.name.contains('/') && !d.name.starts_with("std/"))) {
     std::string path = normalize((std::filesystem::path(from).parent_path() / d.name).string());
     return packageOf(path) == packageOf(from) ? Target{std::move(path), d.alias} : Target{};
   }
@@ -449,25 +449,25 @@ bool writeAll(int fd, std::string_view s) {
 template <class Work>
 std::optional<std::string> isolated(Work work) {
   int fds[2];
-  if (pipe(fds) < 0) { perror("fut lsp: pipe"); return {}; }
+  if (pipe(fds) < 0) { perror("wika lsp: pipe"); return {}; }
   pid_t pid = fork();
   if (!pid) {
     close(fds[0]);
     close(STDIN_FILENO);
     if (dup2(STDERR_FILENO, STDOUT_FILENO) < 0) _exit(1);
     try { _exit(writeAll(fds[1], work()) ? 0 : 1); }
-    catch (const std::exception& e) { fprintf(stderr, "fut lsp: %s\n", e.what()); }
+    catch (const std::exception& e) { fprintf(stderr, "wika lsp: %s\n", e.what()); }
     _exit(1);
   }
   close(fds[1]);
-  if (pid < 0) { perror("fut lsp: fork"); close(fds[0]); return {}; }
+  if (pid < 0) { perror("wika lsp: fork"); close(fds[0]); return {}; }
   bool timedOut = false;
   std::string result;
   int status = reap(pid, {{fds[0], &result}}, 2, timedOut);
   if (!timedOut && WIFEXITED(status) && WEXITSTATUS(status) == 0 && !result.empty()) return result;
-  if (timedOut) fputs("fut lsp: source analysis timed out\n", stderr);
-  else if (WIFSIGNALED(status)) fprintf(stderr, "fut lsp: analysis process ended on signal %d\n", WTERMSIG(status));
-  else fputs("fut lsp: analysis process failed\n", stderr);
+  if (timedOut) fputs("wika lsp: source analysis timed out\n", stderr);
+  else if (WIFSIGNALED(status)) fprintf(stderr, "wika lsp: analysis process ended on signal %d\n", WTERMSIG(status));
+  else fputs("wika lsp: analysis process failed\n", stderr);
   return {};
 }
 
@@ -688,7 +688,7 @@ class Server {
       Rows rows;
       for (auto& f : findings(d)) {
         std::string info = errorExplanation(f.code);
-        rows.add("{\"range\":" + f.range.json() + ",\"severity\":" + std::to_string(f.severity) + ",\"source\":\"fut\",\"message\":" + quoteJson(f.message) +
+        rows.add("{\"range\":" + f.range.json() + ",\"severity\":" + std::to_string(f.severity) + ",\"source\":\"wika\",\"message\":" + quoteJson(f.message) +
                  (f.code.empty() ? "" : ",\"code\":" + quoteJson(f.code)) +
                  (info.empty() ? "" : ",\"data\":{\"explanation\":" + quoteJson(info) + "}") +
                  (f.related.empty() ? "" : ",\"relatedInformation\":" + f.related) + "}");
@@ -793,8 +793,8 @@ class Server {
               const std::map<TextSite, CompileSymbols::Role>& found,
               const std::vector<std::pair<std::string_view, const CheckReport*>>& roots, Buffers open) {
     const std::string& name = params.get("newName").string;
-    if (!identifier(name)) return error(id, -32602, "The new name must be a fut identifier.");
-    if (keyword(name)) return error(id, -32602, "Cannot rename to a fut keyword.");
+    if (!identifier(name)) return error(id, -32602, "The new name must be a wika identifier.");
+    if (keyword(name)) return error(id, -32602, "Cannot rename to a wika keyword.");
     if (name == declaration.name) return respond(id, "{\"changes\":{}}");
 
     Edits edits;
@@ -974,9 +974,9 @@ class Server {
       return offset ? completion(path, text, decls, open, *offset) : "[]";
     });
     if (result) respond(id, std::move(*result));
-    else error(id, -32603, "fut source analysis failed");
+    else error(id, -32603, "wika source analysis failed");
   }
-  // textDocument/formatting: the whole buffer through fut fmt, as one edit (none when it's formatted or doesn't lex)
+  // textDocument/formatting: the whole buffer through wika fmt, as one edit (none when it's formatted or doesn't lex)
   void formatting(const Json& params, std::string_view id) {
     auto it = documents.find(params.get("textDocument").get("uri").string);
     if (it == documents.end()) { respond(id, "[]"); return; }
@@ -987,7 +987,7 @@ class Server {
       return "[{\"range\":" + Range{{0, 0}, Lines(text).at(text.size())}.json() + ",\"newText\":" + quoteJson(out) + "}]";
     });
     if (result) respond(id, std::move(*result));
-    else error(id, -32603, "fut fmt failed");
+    else error(id, -32603, "wika fmt failed");
   }
   void dispatch(const Json& message) {
     const Json &method = message.get("method"), &id = message.get("id"), &params = message.get("params");
@@ -1009,7 +1009,7 @@ class Server {
       const Json& caps = params.get("capabilities").get("textDocument");
       hierarchical = caps.get("documentSymbol").get("hierarchicalDocumentSymbolSupport").isTrue();
       relatedInfo = caps.get("publishDiagnostics").get("relatedInformation").isTrue();
-      respond(request, "{\"serverInfo\":{\"name\":\"fut\"},\"capabilities\":{\"positionEncoding\":\"utf-16\","
+      respond(request, "{\"serverInfo\":{\"name\":\"wika\"},\"capabilities\":{\"positionEncoding\":\"utf-16\","
                        "\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":true}},"
                        "\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"hoverProvider\":true,\"documentSymbolProvider\":true,"
                        "\"documentFormattingProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,"
@@ -1070,7 +1070,7 @@ public:
       pollfd fd{STDIN_FILENO, POLLIN, 0};
       int ready = poll(&fd, 1, wait);
       if (ready < 0 && errno == EINTR) continue;
-      if (ready < 0) { perror("fut lsp: poll"); return 1; }
+      if (ready < 0) { perror("wika lsp: poll"); return 1; }
       if (ready) {
         char chunk[8192];
         ssize_t n = read(STDIN_FILENO, chunk, sizeof chunk);
@@ -1082,10 +1082,10 @@ public:
           if (!length) {
             size_t end = input.find("\r\n\r\n", used);
             size_t bytes = end == std::string::npos ? input.size() - used : end - used;
-            if (bytes > MAX_HEADER) return fputs("fut lsp: oversized message header\n", stderr), 1;
+            if (bytes > MAX_HEADER) return fputs("wika lsp: oversized message header\n", stderr), 1;
             if (end == std::string::npos) break;
             length = contentLength(std::string_view(input).substr(used, bytes));
-            if (!length) return fputs("fut lsp: invalid Content-Length header\n", stderr), 1;
+            if (!length) return fputs("wika lsp: invalid Content-Length header\n", stderr), 1;
             used = end + 4;
           }
           if (input.size() - used < *length) break;

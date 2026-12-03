@@ -1,5 +1,5 @@
---- a/main.fut
-+++ b/main.fut
+--- a/main.wika
++++ b/main.wika
 @@ -93,3 +93,28 @@
    expect !r.won && r.rounds == 3 && r.log.len() == 6
    expect isAlive(p) && isAlive(tough)

@@ -1,6 +1,6 @@
 # Isolates and channels
 
-Status: phases 1 (the runtime split per isolate), 2 (spawn, join, channels), 3 (the scheduler: isolate stacks, a thread pool with preemption, seeded runs) and 4 (hot reload across isolates) are done, and so is 5 (isolates in wasm: on one thread in fut.wasm, in parallel on workers in fut-mt.wasm). The README has the language as built; `src/isolate.cpp` has the runtime. and in a browser page (every thread a worker, the main isolate's too; JavaScript a module declares `main` runs on the page's thread). This is how fut gets parallelism: many isolates run at once, each owning its own heap,
+Status: phases 1 (the runtime split per isolate), 2 (spawn, join, channels), 3 (the scheduler: isolate stacks, a thread pool with preemption, seeded runs) and 4 (hot reload across isolates) are done, and so is 5 (isolates in wasm: on one thread in wika.wasm, in parallel on workers in wika-mt.wasm). The README has the language as built; `src/isolate.cpp` has the runtime. and in a browser page (every thread a worker, the main isolate's too; JavaScript a module declares `main` runs on the page's thread). This is how wika gets parallelism: many isolates run at once, each owning its own heap,
 and they share data only by sending it over channels. There is no shared mutable memory, so there are no locks,
 no memory orderings and no data races to write. Read this before you add any global state to the runtime.
 
@@ -45,12 +45,12 @@ fn main() {
   - A fiber or a native handle can't be sent; trying raises "cannot send a fiber".
 - **Globals belong to each isolate.** A spawned isolate starts with a copy of the spawner's globals as they were at
   `spawn`. No global is ever shared, so isolates can't see each other's writes.
-- **Effects.** fut already checks declared effects. Isolates add two:
+- **Effects.** wika already checks declared effects. Isolates add two:
   - `spawn`, for starting isolates;
   - `chan`, for every operation on a channel or a task (`send`, `recv`, `tryRecv`, `close`, `join`, `done`).
 
   A function declared `! io` that blocks on a channel is then an error, so a function's signature says whether
-  it can block. This is the main way fut's design differs from Go's, where any call might block.
+  it can block. This is the main way wika's design differs from Go's, where any call might block.
 - **Transactions.**
   - A `send` inside `atomic { }` is held until the transaction commits, and dropped if it rolls back. Other
     isolates never see a message from a transaction that didn't happen.
@@ -60,7 +60,7 @@ fn main() {
 - **Deadlocks are errors.** If every isolate is blocked on a channel or a join that nothing can satisfy, the
   program stops. It reports each isolate, what it waits for, and on which line. This is like Go's "all goroutines
   are asleep", but with the waits named.
-- **Deterministic tests.** `fut test` runs all isolates on one thread under a seeded scheduler, which can switch
+- **Deterministic tests.** `wika test` runs all isolates on one thread under a seeded scheduler, which can switch
   isolates at any channel operation or safepoint. A failing test prints its seed, and `--seed` replays the same
   interleaving exactly. Concurrency bugs found by one agent can then be replayed by another.
 
@@ -71,14 +71,14 @@ fn main() {
 - The conservative GC would have to stop every thread and scan every stack: a global pause on each collection.
   With isolates, each heap is collected alone, and the others keep running.
 - Users would get data races, and agents would write racy code that passes its tests. Removing the possibility
-  is fut's whole approach: `atomic`, effects and privacy all exist so that code written in parallel by many agents
+  is wika's whole approach: `atomic`, effects and privacy all exist so that code written in parallel by many agents
   stays safe.
 - Bulk data that has to be shared for speed gets its own mechanism (shared buffers, phase 6). It doesn't need
   shared objects.
 
 ## The runtime today, and what has to change
 
-fut has one mutator. These are its global states, and where each goes:
+wika has one mutator. These are its global states, and where each goes:
 
 | State | Today | With isolates |
 |---|---|---|
@@ -146,7 +146,7 @@ Code is shared, so a reload must reach every isolate at once:
   (shared tables aren't standardized). Done in step two: a log of every table change, which each thread replays.
 - **Blocking.** `Atomics.wait` works in workers and in Node, but not on a browser's main thread. Done in step three
   as Emscripten's PROXY_TO_PTHREAD does it: the main isolate runs on a worker too, and the page only serves them.
-- **Headers.** Shared memory requires a cross-origin-isolated page (COOP/COEP). `fut serve` sends them.
+- **Headers.** Shared memory requires a cross-origin-isolated page (COOP/COEP). `wika serve` sends them.
 
 ## Phases
 
@@ -156,17 +156,17 @@ Each phase lands on its own, with every suite passing natively, in wasm and unde
    - Work: the `Isolate` struct; per-isolate VM blocks, heaps, fibers, journals and error state; the image; page
      owners; class-layout publication; locks on the shared tables.
    - Test: a mode that runs every spec in N isolates at once in one process, under ThreadSanitizer. Any state still
-     shared shows up as a race. Done: `fut test --isolates N` and `fut --isolates N prog.fut`; `build.py test` runs
+     shared shows up as a race. Done: `wika test --isolates N` and `wika --isolates N prog.wika`; `build.py test` runs
      every spec in 4 isolates, and `build.py tsan [N]` does the same under ThreadSanitizer. TSan sees only the C++
      runtime: JIT code isn't instrumented, which is why the VM block, inline caches and heaps are per isolate rather
      than locked.
 2. **`spawn`, `join`, channels, copying, the `spawn`/`chan` effects, sends deferred in `atomic`, deadlock reports.**
    Done.
    - Work: one thread per isolate.
-   - Test: `tests/specs/isolates.fut` (also in N isolates at once, and under TSan), and a parallel mandelbrot in
+   - Test: `tests/specs/isolates.wika` (also in N isolates at once, and under TSan), and a parallel mandelbrot in
      `bench/`, against C on 8 threads.
 3. **The scheduler.** Done.
-   - Work: isolate stacks, the thread pool, preemption at polls, and deterministic `fut test` with `--seed`.
+   - Work: isolate stacks, the thread pool, preemption at polls, and deterministic `wika test` with `--seed`.
    - Test: thousands of isolates; more busy isolates than threads, which finish only if they are preempted; the same
      seed giving the same interleaving and other seeds others; a failed test naming its seed.
 4. **Hot reload across isolates.** Done.
@@ -174,9 +174,9 @@ Each phase lands on its own, with every suite passing natively, in wasm and unde
    - Test: the hot-reload suite with workers running (`build.py`'s `hot_isolates`).
 5. **Wasm workers.** Done.
    - Step one: isolates in wasm on one thread (the VM base global; contexts switched with JSPI; seeded).
-   - Step two, in Node: per-worker instantiation over shared memory (fut-mt.wasm, a threads build), the table log.
+   - Step two, in Node: per-worker instantiation over shared memory (wika-mt.wasm, a threads build), the table log.
    - Step three: the browser (every thread a worker, as Emscripten's PROXY_TO_PTHREAD; COOP/COEP; opt-in proxying).
-   - Step four: reloads with isolates running, in fut-mt.wasm (Node and the browser), as phase 4 does natively.
+   - Step four: reloads with isolates running, in wika-mt.wasm (Node and the browser), as phase 4 does natively.
 6. **Shared buffers and `parallel for`, for C-like throughput.**
    - Step one, done: buffers (`f64s`, `f32s`, `u32s`, `i32s`, `u8s`: main's packed buffers, plus f64) live outside every heap, and
      compiled code indexes them inline. Sending a buffer moves its ownership instead of copying it.
@@ -216,16 +216,16 @@ Each phase lands on its own, with every suite passing natively, in wasm and unde
   reference when the handle dies. A channel that holds a message holding itself is never freed (a cycle of counts).
 - **Printing.** A worker prints where its spawner's `print` goes outside any `expect prints { }` capture: stdout, or
   the test's output (`outBase`, appended under a lock).
-- **Tests fork.** `fut test` forks after the top level: a test runs in a warm process that rolls it back after it, or,
+- **Tests fork.** `wika test` forks after the top level: a test runs in a warm process that rolls it back after it, or,
   once it reaches an isolate or a channel, in a forked process of its own. The top level's isolates are finished
   before the tests fork, because a child process has only the thread that forked.
-- **Speed.** `bench/mandelbrot_par.fut` on 8 isolates: 57 ms, against 453 ms on one isolate and 16 ms for C on 8
+- **Speed.** `bench/mandelbrot_par.wika` on 8 isolates: 57 ms, against 453 ms on one isolate and 16 ms for C on 8
   threads. The gap to C is the single-threaded one (the optimizing tier's job); the scaling is near-linear.
 
 ## Phase 3 as built
 
 - **Isolate-local state.** The runtime's per-isolate variables stay thread-locals, each registered with
-  `ISO_LOCAL` (fut.h). Switching isolates on a thread swaps every registered variable with the isolate's saved copy,
+  `ISO_LOCAL` (wika.h). Switching isolates on a thread swaps every registered variable with the isolate's saved copy,
   about 35 swaps, and switches stacks with the fibers' `fiberSwap`. A new isolate starts with each variable as it
   was before `main()`. Thread-locals that belong to the thread itself (JIT write mode, `locksHeld`) aren't registered.
 - **Stacks.** A spawned isolate gets an 8 MB stack (reserved, with a guard page; the main thread's size). Stacks of
@@ -242,7 +242,7 @@ Each phase lands on its own, with every suite passing natively, in wasm and unde
   unless it holds a lock (`locksHeld`: compiling, say).
 - **The root keeps its thread.** `main()` may own the window (macOS wants the main thread), so a pool program's root
   never moves; its waits block its thread on a condition variable, as in phase 2.
-- **Seeded.** Under `fut test` (seed 1 unless `--seed n`) or `fut --seed n`, a program's isolates all run on its
+- **Seeded.** Under `wika test` (seed 1 unless `--seed n`) or `wika --seed n`, a program's isolates all run on its
   root's thread. At every channel or task operation, `spawn` and `print`, a xorshift generator picks which runnable
   isolate goes on (the one at the point included). An isolate that waits hands the thread straight to the next
   pick. Between those points, isolates share nothing, so the picks determine everything the program can observe.
@@ -250,7 +250,7 @@ Each phase lands on its own, with every suite passing natively, in wasm and unde
 - **Switching holds no lock.** A pthread mutex belongs to a thread, and TSan tracks it per fiber, so a switch never
   carries `chanMu` across. An isolate marks itself parked or runnable under the lock, releases it, then switches.
   Whoever resumes it next waits for `onStack` to clear, which the side it switched to sets once it is off the stack.
-- **Speed.** `bench/mandelbrot_par.fut` on 8 isolates is as fast as with a thread each (about 55 ms, against 372 ms
+- **Speed.** `bench/mandelbrot_par.wika` on 8 isolates is as fast as with a thread each (about 55 ms, against 372 ms
   on one). 3000 isolates spawned and joined take 0.17 s.
 
 ## Phase 4 as built
@@ -261,7 +261,7 @@ Each phase lands on its own, with every suite passing natively, in wasm and unde
   define functions they call), then runs on the main isolate only, with the others going again: it may wait on them.
 - **Stop.** `isolatesStop` sets bit 16 of every other isolate's `vm->poll`, then waits until none is running. A
   running isolate stops at its next poll; one inside `atomic` stops at the first poll after the block. An isolate
-  waiting on a channel is already stopped; if a send wakes it meanwhile, it stops before returning to fut code
+  waiting on a channel is already stopped; if a send wakes it meanwhile, it stops before returning to wika code
   (`reloadPoint` runs wherever a pool isolate resumes: in `park`, `isolateYield` and `isoEntry`). Pool threads take
   no new work while a stop is on. `-w` always uses the pool: a seeded program's isolates share the main thread, so
   they could not be stopped at their own polls.
@@ -273,7 +273,7 @@ Each phase lands on its own, with every suite passing natively, in wasm and unde
   own, on its own thread, all in parallel; each then waits. If all succeeded, `isolatesVerdict(true)` commits each
   transaction. If any failed, the main thread rolls back its own and reverts the code, then copies the old
   functions back into the isolates' globals, and `isolatesVerdict(false)` has each roll back. The first failure is
-  printed as `[fut] reload failed in isolate N: ...`, with its trace.
+  printed as `[wika] reload failed in isolate N: ...`, with its trace.
 - **Limits.** Code replaced while other isolates exist is kept until the program is down to one isolate:
   `jitCollect` looks only at the reloading thread's stacks, so it can't tell whether a stopped isolate's frame
   will return into old code. Walking the stopped isolates' stacks (and their fibers') would allow freeing it.
@@ -282,36 +282,36 @@ Each phase lands on its own, with every suite passing natively, in wasm and unde
 
 - **Seeded, always.** Wasm has one thread here, so every program's isolates take turns on it as a seeded program's
   do natively (`--seed n`, default 1): at each channel or task operation, `spawn` and `print`, the generator picks
-  which runnable isolate goes on. A wasm program interleaves the same way every run, in `fut test` or not. An
+  which runnable isolate goes on. A wasm program interleaves the same way every run, in `wika test` or not. An
   isolate that never reaches such a point keeps the thread (there is no preemption on one thread).
 - **Contexts.** Each isolate is a wasm stack of its own: `ctxSwap` saves its shadow stack pointer and calls the
   host's suspending `ctx_switch`, which parks the running stack under that name and, once it has suspended
-  (a microtask), resumes the next, or starts it (a promising call of `fut_ctx_start`, which runs `isoEntry` on a
+  (a microtask), resumes the next, or starts it (a promising call of `wika_ctx_start`, which runs `isoEntry` on a
   fresh 256 KB shadow stack). Switching is never nested: each switch suspends one stack and resumes another from
   the event loop. ISO_LOCAL works as natively; wasm.cpp's `mainLimit` and `interpTops` and interp.cpp's
   `interpTop` are isolate-local too. `vmSwitched` tells the host the new VM block after each switch.
-- **Errors.** A fut error is a wasm exception, which C++ can't catch, so `isoEntry` runs the spawned call under
-  the host's `try_call` (`catchFut`; instantiated on first use, as the interpreter's already was) and asks the host
+- **Errors.** A wika error is a wasm exception, which C++ can't catch, so `isoEntry` runs the spawned call under
+  the host's `try_call` (`catchWika`; instantiated on first use, as the interpreter's already was) and asks the host
   for the error's trace. `spawn` records its site from the engine's stack (`hereWhere`), since wasm has no return
   addresses; a deadlock report names each wait, but not where it is.
-- **Ending.** fut.js waits for a program's isolates when it ends, and after each test (`fut_isolates_finish`, a
+- **Ending.** wika.js waits for a program's isolates when it ends, and after each test (`wika_isolates_finish`, a
   promising call), as main.cpp does natively.
 - **Limits.** A file reload under `-w` waits until the isolates the program started have ended: other isolates
   share its code but have globals of their own, which nothing copies into them yet (natively, phase 4 does; in
-  fut-mt.wasm, step four). A call that waits on the host (`sleep`, `fetch`) holds up every isolate.
+  wika-mt.wasm, step four). A call that waits on the host (`sleep`, `fetch`) holds up every isolate.
 - **Cloudflare Workers.** A Worker can't compile code, so every bundle ships `try_call` compiled (`try.wasm`), and
-  `run()` there takes `--seed n` (and `--threads n`, which does nothing on one thread). `tests/specs/isolates.fut`
+  `run()` there takes `--seed n` (and `--threads n`, which does nothing on one thread). `tests/specs/isolates.wika`
   passes in a bundle compiled ahead of time (`build.py`'s Worker check runs it).
 
 ## Phase 5, step two as built: isolates in parallel, on workers
 
-- **Two builds.** fut.wasm stays as step one left it (one thread: Cloudflare Workers can't share memory). fut-mt.wasm
+- **Two builds.** wika.wasm stays as step one left it (one thread: Cloudflare Workers can't share memory). wika-mt.wasm
   is the same sources for `wasm32-wasip1-threads` with `-pthread` (`build.py wasm --threads`, `test --wasm-mt`):
-  `ONE_THREAD` (fut.h) is false there, so the locks are pthread mutexes, `TLS` is `thread_local`, and isolate.cpp's
-  pool, ticker and pinned root are the native ones. Programs are pooled by default, as natively, and `fut test` is
-  seeded (by 1). `web/run.mjs` takes the build from `FUT_WASM`.
+  `ONE_THREAD` (wika.h) is false there, so the locks are pthread mutexes, `TLS` is `thread_local`, and isolate.cpp's
+  pool, ticker and pinned root are the native ones. Programs are pooled by default, as natively, and `wika test` is
+  seeded (by 1). `web/run.mjs` takes the build from `WIKA_WASM`.
 - **Threads.** `pthread_create` asks the host for a thread (wasi `thread-spawn`). In Node that is a worker
-  (`web/thread.mjs`) with its own instance of fut-mt.wasm over the one shared memory, which runs `wasi_thread_start`
+  (`web/thread.mjs`) with its own instance of wika-mt.wasm over the one shared memory, which runs `wasi_thread_start`
   as a promising call: a pool thread's loop (whose isolates switch with JSPI, as in step one) or the ticker. Each
   thread's host has the options `web/node.mjs` makes, which `run.mjs` uses too (files, output, child processes), so
   output from any thread goes straight to the file descriptor. The root runs on the main thread, and its waits block
@@ -324,14 +324,14 @@ Each phase lands on its own, with every suite passing natively, in wasm and unde
   of every other isolate's `vm->poll`, so each adopts it at its next poll. Until then the old body is reached directly
   (a call compiled before), and its replaced cell, in shared memory, sends the call through the stub: so it polls
   first, or this thread's stub slot could still hold that body, and the call would come straight back to it
-  (`tests/isolates_tierup.fut`). A thread instantiates each module from the logged bytes itself; the bytes are kept
+  (`tests/isolates_tierup.wika`). A thread instantiates each module from the logged bytes itself; the bytes are kept
   for threads not started yet.
 - **The image.** Compiled code's constants, functions and classes now go to the image in wasm too (as natively): a
   tier-2 compile on a spawned isolate had put them in that isolate's heap, which is freed when it ends. A compile
   error longjmps past `ImageScope` and `Locked`, so where it lands puts their state back (`Guard` in wasm.cpp).
 - **Memory growth.** When one thread grows shared memory, V8 tells the other threads' instances (and their
   JavaScript) asynchronously; until they hear, the new memory is out of bounds to them, and a block `malloc` handed
-  out just after a growth on another thread trapped. fut-mt.wasm starts with 768 MB of memory (reserved; pages are
+  out just after a growth on another thread trapped. wika-mt.wasm starts with 768 MB of memory (reserved; pages are
   touched as used), and replaces the C library's `sbrk` with one that grows 64 MB ahead of use, so what `malloc`
   hands out was grown long before. Not always: a block larger than 64 MB, or the first block past the initial memory,
   is new memory, and a thread it is sent to at once can still fault on it.
@@ -346,39 +346,39 @@ Each phase lands on its own, with every suite passing natively, in wasm and unde
   - Extern functions (JavaScript's) and JavaScript values were the main thread's: an isolate on a worker that called
     one got an error saying so. Step three runs them where they are called.
   - A host call that waits (`sleep`, `fetch`) holds up the other isolates of its thread, as it does on one thread.
-  - Deep recursion runs out of V8's stack (984 KB for a JSPI stack) before fut's own check, so it ends the program
-    rather than failing the isolate. The same holds on fut.wasm's main isolate.
+  - Deep recursion runs out of V8's stack (984 KB for a JSPI stack) before wika's own check, so it ends the program
+    rather than failing the isolate. The same holds on wika.wasm's main isolate.
   - V8 has no on-stack replacement for wasm: a long loop entered while V8 still runs a module's baseline code stays in
     it, so timings vary between runs (up to 10x on a loop of 10^8 iterations), on one thread or many.
-- **Speed.** Eight isolates each summing 10^8 numbers: 0.95 s on 8 threads, 2.1 s on 2, and 3.3 s in fut.wasm on one
-  thread (natively: 0.26 s). `tests/isolates_busy.fut` (12 isolates collecting, compiling tier 2 and sending closures
+- **Speed.** Eight isolates each summing 10^8 numbers: 0.95 s on 8 threads, 2.1 s on 2, and 3.3 s in wika.wasm on one
+  thread (natively: 0.26 s). `tests/isolates_busy.wika` (12 isolates collecting, compiling tier 2 and sending closures
   at once) runs in every build's suite.
 
 ## Phase 5, step three as built: the browser
 
 - **Every thread a worker.** A page's own thread can't wait (`Atomics.wait` throws there, and so does wasm's
-  `memory.atomic.wait32`), and fut's threads wait: on locks, channels, `join`. So, as Emscripten's PROXY_TO_PTHREAD
-  does, the program's root (its main isolate, the REPL, reloads) runs on a worker too (`web/fut-worker.js`), and the
+  `memory.atomic.wait32`), and wika's threads wait: on locks, channels, `join`. So, as Emscripten's PROXY_TO_PTHREAD
+  does, the program's root (its main isolate, the REPL, reloads) runs on a worker too (`web/wika-worker.js`), and the
   page (`web/browser.js`) serves the workers: it shows their output, draws what they `present()`, sends keys, mouse,
   typed lines and changed files to the root, and starts the threads they ask for. It must start them: a browser
   starts a worker only once the thread that made it is free, and a thread asking for one may then wait on it.
-  `web/index.html` runs fut-mt.wasm this way when the page is cross-origin isolated (`fut serve` sends COOP and
-  COEP), fut.wasm on its own thread otherwise or with `?threads=0`.
+  `web/index.html` runs wika-mt.wasm this way when the page is cross-origin isolated (`wika serve` sends COOP and
+  COEP), wika.wasm on its own thread otherwise or with `?threads=0`.
 - **JavaScript runs where it is called** (Emscripten's default too). Each thread loads a package's modules itself
-  when its isolates first call them: fut.wasm binds an extern to an index on the thread that compiled it, and
-  another thread looks the index up (`fut_extern_name`) and binds it the same. Handles (`Ref`) are the thread's:
-  `jsval.cpp`'s `refs` is thread-local, and pinned fut functions are the process's, under a lock. A fut function
+  when its isolates first call them: wika.wasm binds an extern to an index on the thread that compiled it, and
+  another thread looks the index up (`wika_extern_name`) and binds it the same. Handles (`Ref`) are the thread's:
+  `jsval.cpp`'s `refs` is thread-local, and pinned wika functions are the process's, under a lock. A wika function
   JavaScript calls later (not during an extern call) runs on the main isolate, so on a pool thread that's an error.
-- **Proxying, opt-in.** A module declared `main` in `fut.pkg` (`js dom ./dom.js main`, as std/ui's is), and a global
+- **Proxying, opt-in.** A module declared `main` in `wika.pkg` (`js dom ./dom.js main`, as std/ui's is), and a global
   this thread doesn't have but the page does (`document`, `alert`), run on the page's thread. The calling thread
   writes the call (its arguments as text, `any` and `fn` as their JSON) to a channel it shares with the page, rings
   it (a message), and waits on the channel's state word. The page runs it and writes the result back. If the page's
-  JavaScript calls a fut function meanwhile (as `Array.map` does), the page writes that call to the channel and
+  JavaScript calls a wika function meanwhile (as `Array.map` does), the page writes that call to the channel and
   spins until the worker, still waiting there, has run it (as a callback during an extern call) and written its
   result; a call to the page from inside it is served during the spin. One the page calls later (a click's
   handler) goes to the root as a message, which also sets the root's poll bit in the shared memory, so a busy root
   reads its messages at its next safepoint. The page's own values cross as handles with ids from 2^31; it frees
-  one when every thread that held it has let it go. `fut.js`'s `proxy` option (`?proxy=` on the page) picks what is
+  one when every thread that held it has let it go. `wika.js`'s `proxy` option (`?proxy=` on the page) picks what is
   proxied: `declared` (the default), `all` (every module and global function but the small libc and Math), `none`.
 - **Order.** Events the page sends while a callback runs wait until it returns: a host poll reads the page's
   messages only when it isn't inside one. std/ui's `field` doesn't write back the value its box last reported, since
@@ -390,19 +390,19 @@ Each phase lands on its own, with every suite passing natively, in wasm and unde
   - Keys and the mouse reach a busy root when it next yields to the page (`present()`), as on one thread. (A root
     waiting on a channel or a task looks at its poll bit every 20 ms: see step four.)
 - **Speed.** Eight isolates each looping 2*10^7 times: 120 to 250 ms in Chrome on 12 threads, 710 to 780 ms in
-  fut.wasm on the page's thread (natively: 75 ms).
+  wika.wasm on the page's thread (natively: 75 ms).
 
 ## Phase 5, step four as built: reloads with isolates running
 
-- **The same protocol as natively** (phase 4): fut-mt.wasm builds `isolatesStop`, `isolatesSync`, `isolatesParts`
-  and `isolatesVerdict` (they were native only), and exports them (`fut_isolates_stop` and so on). `hostPoll` in
-  `fut.js` does what main.cpp's `hotReload` does: stop the others (each at its next poll, bit 16, or where it
+- **The same protocol as natively** (phase 4): wika-mt.wasm builds `isolatesStop`, `isolatesSync`, `isolatesParts`
+  and `isolatesVerdict` (they were native only), and exports them (`wika_isolates_stop` and so on). `hostPoll` in
+  `wika.js` does what main.cpp's `hotReload` does: stop the others (each at its next poll, bit 16, or where it
   waits), compile, copy the globals to them, run the new top level and `reload()` in a transaction on the root,
   then have each isolate run them in a transaction of its own; all commit, or all roll back with the code. A REPL
   line compiles with the others stopped too (`compileStopped`). Unseeded only: with `--seed`, or with no pool,
-  every isolate is on the root's thread, and a reload waits until they have ended, as in fut.wasm.
-- **A part's error.** Natively `partRun` catches it with `setjmp`; in wasm a fut error is a wasm exception, which
-  `catchFut` (the host's `try_call`) catches.
+  every isolate is on the root's thread, and a reload waits until they have ended, as in wika.wasm.
+- **A part's error.** Natively `partRun` catches it with `setjmp`; in wasm a wika error is a wasm exception, which
+  `catchWika` (the host's `try_call`) catches.
 - **A root that waits.** Natively a watcher thread signals a root waiting on a channel or a task
   (`isolateNudge`). In wasm the host's events can't signal a condition variable: they set the root's poll bit in
   the shared memory. So a root waits there 20 ms at a time, and when it finds bit 1 set runs its poll (`waitFor`).
@@ -411,8 +411,8 @@ Each phase lands on its own, with every suite passing natively, in wasm and unde
   that poll. A line typed on stdin still waits until the root next yields.
 - **Code.** A retired body's table slot can be reused while another isolate is still inside it: its frame doesn't
   need the slot, and its direct calls are within its own module, so compiled code is safe. Interpreted bodies
-  (`FUT_INTERP`) are kept until the program is down to one isolate, as native code is.
-- **Test.** `build.py`'s `hot_isolates` runs on fut-mt.wasm too: three workers, a reload that fails in the workers
+  (`WIKA_INTERP`) are kept until the program is down to one isolate, as native code is.
+- **Test.** `build.py`'s `hot_isolates` runs on wika-mt.wasm too: three workers, a reload that fails in the workers
   only and rolls back everywhere, then one that gives each its own new var and `reload()` run, with main waiting in
   `recv()` all along. Checked by hand: isolates that never wait, reloaded three times in a row
   (Node and Chrome), and a REPL line redefining a function they call.
@@ -421,7 +421,7 @@ Each phase lands on its own, with every suite passing natively, in wasm and unde
 
 - **The object.** Main had packed buffers (`f32s`, `u32s`, `i32s`, `u8s`, for std/gpu and C: one kind, `K::Buf`,
   its element type in `Buf::et`), copied when sent. They became this phase's buffers, with `f64s` added: a handle
-  (`Buf`, in an isolate's heap) on refcounted memory (`BufData`, malloc'd: in fut-mt.wasm, the shared memory). The
+  (`Buf`, in an isolate's heap) on refcounted memory (`BufData`, malloc'd: in wika-mt.wasm, the shared memory). The
   handle's `p` and `n` are its view of the numbers; a dead handle's are null and 0. The collector finalizes a dead
   handle, which releases its reference (`src/buffer.cpp`).
 - **Compiled code.** The inline `b[i]` of both code generators (`index()` in `gen_a64.h` and `gen_wasm.h`) checks
@@ -460,7 +460,7 @@ Each phase lands on its own, with every suite passing natively, in wasm and unde
   the body (or a function it calls) assigns is found after each block, by comparing with the globals it started
   from; that error names the block's range unless the block is one iteration.
 - **Work and errors.** Iterations go out in blocks of n / (workers × 8) from an atomic counter. A block runs under
-  its own catch (`tryRun`: setjmp natively, `catchFut` in wasm); a failure at i records itself if it is the lowest
+  its own catch (`tryRun`: setjmp natively, `catchWika` in wasm); a failure at i records itself if it is the lowest
   yet (`ParJob::failAt`, under a lock, with the error encoded and its code), and every worker skips iterations past
   the lowest failure. So the error raised is always the lowest failing i's, whatever ran first, though some
   iterations after it may have run. A hot reload during the loop: workers run no part (they hold only frozen copies)
@@ -468,9 +468,9 @@ Each phase lands on its own, with every suite passing natively, in wasm and unde
 - **Cost.** A new isolate was 55 µs natively, most of it setting all 64K global slots of its VM to nil; `vmNew` now
   sets only those in use, and a new slot is set in every VM as it is made (`newGlobalSlot`, as `newIC` does), so
   `spawn`/`join` is 17 µs and a `parallel for` over 12 workers costs about 0.2 ms more than its work. In
-  fut-mt.wasm a worker costs about 140 µs (`calloc` of the whole VM block, 8 MB).
+  wika-mt.wasm a worker costs about 140 µs (`calloc` of the whole VM block, 8 MB).
 - **Speed.** A 1200×800 mandelbrot into a `u8s`, 12 cores (a loaded machine): 525 ms plain, 65–95 ms parallel
-  natively; in fut-mt.wasm under Node, 635 ms and about 200 ms.
+  natively; in wika-mt.wasm under Node, 635 ms and about 200 ms.
 - **Not yet.** A persistent pool of workers (each loop starts its isolates), a cheaper VM block in wasm, and
   reductions (`parallel for` that sums): for now each iteration writes a buffer element and the sum is a plain loop.
 
@@ -539,9 +539,9 @@ Each phase lands on its own, with every suite passing natively, in wasm and unde
 A program that talks to the world often has several things outstanding at once: a long-poll, a timer, a second
 request. Before this, the ways to overlap them were `fetchAll`/`execAll` (all at once, then wait for all) and an
 isolate per call, which copies every global at `spawn` and can't copy a fiber that a global holds. Background calls
-use what fut already has, tasks, instead of a second kind of handle.
+use what wika already has, tasks, instead of a second kind of handle.
 
-```fut
+```wika
 var t = spawn fetch({url: u, timeout: 60})   // a host builtin: runs on a thread of its own, no isolate
 var s = spawn sleep(5)
 var first = waitAny([t, s], nil)             // the first of them done (the earliest in the list, if several)
@@ -571,10 +571,10 @@ waitAny([t], 0.5)                            // at most 0.5 s: the task, or nil 
 - **The program doesn't wait for background calls.** When the root's program ends, one still running is dropped
   (its thread stops with the process; a background `exec`'s process is left to finish on its own). A failed one nobody joined is not reported: a background call's failure is
   its result (`{status: 0, error}`), or an error its joiner raises.
-- **Seeded runs** (`fut test`, `--seed n`) make a background call at `spawn`, so that the run stays the same every
+- **Seeded runs** (`wika test`, `--seed n`) make a background call at `spawn`, so that the run stays the same every
   time: the task is done before anything waits on it. A timed wait there ends when nothing else can run (time is
   what passes while every isolate waits), not after `s` real seconds. `--record`/`--replay` also make the call at
-  `spawn`, so the log has it in order, and so do fut.wasm and fut-mt.wasm.
+  `spawn`, so the log has it in order, and so do wika.wasm and wika-mt.wasm.
 
 The event loop JavaScript needs (std/js) is a loop over this: `spawn fetch(...)` for each request, then
 `waitAny(requests, untilNextTimer)`.

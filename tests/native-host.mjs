@@ -6,11 +6,11 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
-const addon = createRequire(import.meta.url)('../build/fut-node.node');
+const addon = createRequire(import.meta.url)('../build/wika-node.node');
 const std = fileURLToPath(new URL('../std', import.meta.url));
-const directory = mkdtempSync(join(tmpdir(), 'fut-native-host-'));
+const directory = mkdtempSync(join(tmpdir(), 'wika-native-host-'));
 try {
-  const source = join(directory, 'host.fut');
+  const source = join(directory, 'host.wika');
   writeFileSync(source, `
 var saved = u32s(0)
 

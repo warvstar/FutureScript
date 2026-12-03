@@ -1,18 +1,18 @@
-# fwebbrowser: a small web browser engine, written in fut
+# fwebbrowser: a small web browser engine, written in wika
 
-Build the core of a browser as a fut library, with thorough tests: an HTML parser, CSS selectors, a stylesheet cascade, block layout, and a text-mode renderer. There's no networking, no JavaScript and no pixels. It takes a page as a string and gives back a tree, styles, boxes and lines of text. The rules below simplify real browsers on purpose. Where they differ, follow these rules. Whitespace means space, tab, newline, carriage return and form feed.
+Build the core of a browser as a wika library, with thorough tests: an HTML parser, CSS selectors, a stylesheet cascade, block layout, and a text-mode renderer. There's no networking, no JavaScript and no pixels. It takes a page as a string and gives back a tree, styles, boxes and lines of text. The rules below simplify real browsers on purpose. Where they differ, follow these rules. Whitespace means space, tab, newline, carriage return and form feed.
 
 ## Scope (roughly in order)
-1. Text helpers the rest needs (fut has few built in): character classes, ASCII upper and lower case, whitespace splitting and collapsing, number parsing via parseNum.
+1. Text helpers the rest needs (wika has few built in): character classes, ASCII upper and lower case, whitespace splitting and collapsing, number parsing via parseNum.
 2. HTML tokenizer and tree builder: `parseHtml`, `serialize`, `textContent`.
 3. Selector parser and matcher: `querySelectorAll`, `querySelector`, and specificity.
 4. CSS parser and cascade: `computedStyle`.
 5. Block layout: `layout`.
 6. Text rendering: `renderText`.
-7. Optional, once those work: a pretty-printer for trees and boxes, and a small CLI (`fut src/main.fut page.html`) that prints `renderText` at 80 columns.
+7. Optional, once those work: a pretty-printer for trees and boxes, and a small CLI (`wika src/main.wika page.html`) that prints `renderText` at 80 columns.
 
 ## Public API (fixed: hidden tests are written against it)
-`src/browser.fut` exports these functions, through `pub import` or directly:
+`src/browser.wika` exports these functions, through `pub import` or directly:
 ```
 pub fn parseHtml(html: str): map
 pub fn serialize(node: map): str
@@ -173,6 +173,6 @@ Other fields (such as a parent link) may be added. Tests read only these.
 - **hr.** `<hr>` is a line of (cols - indent) `-` characters.
 
 ## Layout
-- `src/*.fut` holds the modules. `src/browser.fut` is the entry and makes the public API visible.
-- `tests/*_test.fut` hold the tests. Each imports what it tests with a relative path (`import "../src/html.fut"`).
-- `all.fut` imports every module (`import "src/x.fut"`), so `fut map all.fut` shows the whole project. Keep it current.
+- `src/*.wika` holds the modules. `src/browser.wika` is the entry and makes the public API visible.
+- `tests/*_test.wika` hold the tests. Each imports what it tests with a relative path (`import "../src/html.wika"`).
+- `all.wika` imports every module (`import "src/x.wika"`), so `wika map all.wika` shows the whole project. Keep it current.

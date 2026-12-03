@@ -41,7 +41,7 @@ struct LowerWasm : Passes {
   void op(uint8_t o) {
     if (interpreted && *interpreted && !interpSupportsOpcode(o)) {
       *interpreted = false;
-      if (::verbose) fprintf(stderr, "[fut] interpreter: opcode 0x%x needs the baseline tier\n", o);
+      if (::verbose) fprintf(stderr, "[wika] interpreter: opcode 0x%x needs the baseline tier\n", o);
     }
     auto& ln = k.lines;
     if (ln.empty() || ln.back().second != line) ln.push_back({(int)k.c.size(), line});
@@ -655,7 +655,7 @@ struct LowerWasm : Passes {
   }
 
   // ---- instructions ----
-  u32 vmOff(int64_t o) {  // a word gen_ir.h names by its arm64 offset (fut.h EOFF): the wasm VM block's
+  u32 vmOff(int64_t o) {  // a word gen_ir.h names by its arm64 offset (wika.h EOFF): the wasm VM block's
     if (o == EOFF) return vo(&vm->allowed);
     if (o == EOFF + 8) return vo(&vm->hstack);
     if (o == EOFF + 16) return vo(&vm->who);

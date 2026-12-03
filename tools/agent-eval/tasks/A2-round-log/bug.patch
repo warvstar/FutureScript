@@ -1,5 +1,5 @@
---- a/main.fut
-+++ b/main.fut
+--- a/main.wika
++++ b/main.wika
 @@ -46,7 +46,7 @@
  
  // The two log lines of one exchange: the player's hit, then the monster's answer.

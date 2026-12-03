@@ -2,7 +2,7 @@
   "project": "C",
   "bug": "effect",
   "path": "off",
-  "file": "stats.fut",
+  "file": "stats.wika",
   "line": 74,
   "description": "linkDensity is declared `!` (pure) but keeps a leftover debug print."
 }

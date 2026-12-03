@@ -1,7 +1,0 @@
-// seeded (--seed 2), background calls are made at spawn (background_test.fut)
-var s = spawn sleep(0.01)
-var e = spawn exec(["echo", "x"])
-print([s.done(), e.done(), waitAny([e, s], nil) == e])
-var w = spawn fn() { var c = channel(0) c.recv() }()
-print(waitAny([w], 60))
-w.cancel()

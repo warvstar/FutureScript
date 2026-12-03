@@ -2,7 +2,7 @@
 // goes. Their arithmetic is gpu fns' (gpu_eval.cpp's bin64, WGSL's u32s two at a time): + - * wrap, / truncates
 // toward zero (x / 0 is x), % is floored for an i64 and unsigned for a u64 (x % 0 is 0), & | ^, shifts by their
 // count mod 64 (>> keeps an i64's sign), comparisons signed or not as the kind is.
-#include "fut.h"
+#include "wika.h"
 #include <cmath>
 
 V newWide(uint64_t v, bool sign) {

@@ -2,7 +2,7 @@
  "project": "D",
  "bug": "type",
  "path": "on",
- "file": "schedule.fut",
+ "file": "schedule.wika",
  "line": 62,
  "description": "weeksBusy passes who.name (str) to assignedDays, whose who param is Person"
 }

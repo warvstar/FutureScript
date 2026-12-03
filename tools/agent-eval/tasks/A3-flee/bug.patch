@@ -1,5 +1,5 @@
---- a/combat.fut
-+++ b/combat.fut
+--- a/combat.wika
++++ b/combat.wika
 @@ -51,6 +51,7 @@
  // kept between 10% and 90%.
  pub fn fleeChance(p: Player, m: Monster): num ! {

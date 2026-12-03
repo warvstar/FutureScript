@@ -1,4 +1,4 @@
-// The public interface of package lists 0.1.0 (lists.fut), written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of package lists 0.1.0 (lists.wika), written by `wika api`. `wika test` fails while it is out of date.
 
 // Is f(x) truthy for every x in l?
 pub fn all(l: list, f: fn): bool

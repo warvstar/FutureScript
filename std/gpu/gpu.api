@@ -1,4 +1,4 @@
-// The public interface of package gpu 0.12.2 (gpu.fut), written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of package gpu 0.12.2 (gpu.wika), written by `wika api`. `wika test` fails while it is out of date.
 
 pub class Buffer {
   var bytes = 0
@@ -69,7 +69,7 @@ pub class Gpu {
   // {shader: wgsl, entry: "main", bind: [buffers, in binding order], size: its @workgroup_size (64)}; or entry: a
   // gpu compute fn, whose WGSL comes along (after shader's, if given) and whose workgroup is its own, and groups: a
   // g.group for each group it takes, in order, and consts: its const parameters' values ({name: value}, wgslFor's);
-  // label: its name in fut --profile's pass times (a gpu fn's own name otherwise, else nothing)
+  // label: its name in wika --profile's pass times (a gpu fn's own name otherwise, else nothing)
   fn compute(o: map): Pipeline
   // run a compute pipeline's workgroups: [x, y, z] (each up to 65535)
   fn dispatch(p: Pipeline, workgroups: list)
@@ -93,7 +93,7 @@ pub class Gpu {
   // on the GPU. Not timing but f, n and the options decide, so a replay places it the same.
   fn onCpu(k: Kernel, n: num): bool
   // gpu.open({parity: n})'s check of a map(): f run on the CPU (exact f32, as gpuDispatch runs it) over before, each
-  // element's bits beside after's (the GPU's); parityLog[f's name] adds it up, and fut --profile gets a record of it
+  // element's bits beside after's (the GPU's); parityLog[f's name] adds it up, and wika --profile gets a record of it
   fn parityCheck(f, k: Kernel, before: f32s, after: f32s, args: list)
   // begin a pass that draws into textures instead of the frame, until the next g.frame() or g.pass(): {target: a
   // texture, or targets: [textures] for a fragment fn returning a struct of colors (a target each, in order), depth: a

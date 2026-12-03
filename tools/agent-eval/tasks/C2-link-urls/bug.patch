@@ -1,5 +1,5 @@
---- a/stats.fut
-+++ b/stats.fut
+--- a/stats.wika
++++ b/stats.wika
 @@ -88,7 +88,7 @@
    var s = Summary(doc.title)
    s.words = wordCount(doc)

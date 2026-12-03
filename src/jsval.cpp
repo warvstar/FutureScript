@@ -1,16 +1,16 @@
-// Values crossing between fut and JavaScript (extern fns of js modules, `any` and `fn` types). Both sides speak
+// Values crossing between wika and JavaScript (extern fns of js modules, `any` and `fn` types). Both sides speak
 // JSON text: numbers, strings, bools, nil (null), lists (arrays) and maps with string keys (objects) are copied.
 // What is not data crosses by reference, as an object with the key "\u0000":
-//   {"\u0000":"fn","id":N}  a fut function JavaScript may call: pinned here (a GC root) until JavaScript drops it
+//   {"\u0000":"fn","id":N}  a wika function JavaScript may call: pinned here (a GC root) until JavaScript drops it
 //   {"\u0000":"js","id":N}  a JavaScript value (an object with methods, a DOM node, a JS function): a Ref here,
 //                           the same Ref for the same value, released to JavaScript when the GC finds it dead
 //   {"\u0000":"num","v":"NaN"}  NaN and the infinities, which JSON has no numbers for
-#include "fut.h"
+#include "wika.h"
 #include <cmath>
 #include <unordered_map>
 
 // Pinned functions are the process's (any thread's host may call or drop one; a collection marks only its own
-// heap's). A JavaScript value's id is its thread's host's (each thread of fut-mt.wasm has its own JavaScript), and
+// heap's). A JavaScript value's id is its thread's host's (each thread of wika-mt.wasm has its own JavaScript), and
 // an isolate never changes threads: refs is the thread's.
 static Mutex jsMu;
 static std::vector<V> pins;          // by id; NIL: free  (under jsMu)
@@ -152,7 +152,7 @@ struct Parser {
   [[noreturn]] void bad() {
     building.clear();
     if (!references) ERR("@argument parseJson(): not JSON, at byte %d", (int)(p - start));
-    ERR("@js JavaScript gave fut a value it can't read");
+    ERR("@js JavaScript gave wika a value it can't read");
   }
   bool lit(const char* w) {
     size_t n = strlen(w);
@@ -250,7 +250,7 @@ struct Parser {
     if (end == p) bad();
     return p = end, box(d);
   }
-  V marker() {  // {"\u0000":"fn"|"js"|"num", ...}: written by fut.js, so in its order
+  V marker() {  // {"\u0000":"fn"|"js"|"num", ...}: written by wika.js, so in its order
     p += 8, ws();
     if (p >= e || *p++ != ':') bad();
     ws();

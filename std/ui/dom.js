@@ -1,8 +1,8 @@
-// std/ui's DOM operations. In a browser they act on the page's document; elsewhere (fut test under Node) on a small
+// std/ui's DOM operations. In a browser they act on the page's document; elsewhere (wika test under Node) on a small
 // document of their own, whose html() a test reads and whose fire() stands in for a user's click or keystroke.
 const doc = globalThis.document ?? fakeDocument();
 
-// fresh: it makes a new object, so a fut thread calling it from a worker needn't wait for it (see fut.js's flush)
+// fresh: it makes a new object, so a wika thread calling it from a worker needn't wait for it (see wika.js's flush)
 const fresh = (f) => ((f.fresh = true), f);
 const freshList = (f) => ((f.freshList = true), f);  // a list of new objects: as many as its last argument says
 export const create = fresh((tag) => doc.createElement(tag));
@@ -14,11 +14,11 @@ export const append = (p, c) => void p.appendChild(c);
 export const put = (ref, n) => void ref.parentNode.insertBefore(n, ref);  // n (or a fragment's nodes) just before ref
 export const remove = (n) => void n.parentNode?.removeChild(n);
 // ---- templates: a view's fixed part, made once and cloned for each use (src/views.cpp, ui.tpl) ----
-// desc: text, null (a place for a child: a comment), or [tag, attrs, flags, ...children]; flags 1: fut wires the
-// element (its live props, handlers), 2: its one child is text fut keeps current (an empty text node, given).
+// desc: text, null (a place for a child: a comment), or [tag, attrs, flags, ...children]; flags 1: wika wires the
+// element (its live props, handlers), 2: its one child is text wika keeps current (an empty text node, given).
 const templates = [];
 export function template(desc) {
-  const paths = [];  // where the nodes fut wires are, in order
+  const paths = [];  // where the nodes wika wires are, in order
   const make = (d, path) => {
     if (d === null) return paths.push(path), doc.createComment("");
     if (!Array.isArray(d)) return doc.createTextNode(String(d));
@@ -31,7 +31,7 @@ export function template(desc) {
   };
   return templates.push({ root: make(desc, []), paths }) - 1;
 }
-// A copy of template id, then the nodes fut wires: [root, ...] (count of them: a worker gives each an id first)
+// A copy of template id, then the nodes wika wires: [root, ...] (count of them: a worker gives each an id first)
 export const instance = freshList((id, count) => {
   const { root, paths } = templates[id], n = root.cloneNode(true), out = [n];
   for (const p of paths) { let x = n; for (const i of p) x = x.childNodes[i]; out.push(x); }
@@ -65,7 +65,7 @@ export function listen(n, type, f) {
                   x: at && e.clientX - at.left, y: at && e.clientY - at.top,  // from the handler's element's corner
                   clientX: e.clientX ?? null, clientY: e.clientY ?? null, button: e.button ?? null,  // in the window
                   ctrl: !!e.ctrlKey, shift: !!e.shiftKey, alt: !!e.altKey, meta: !!e.metaKey });
-    if (r && typeof r.catch === "function") r.catch(() => {});  // a fut error is reported by fut itself
+    if (r && typeof r.catch === "function") r.catch(() => {});  // a wika error is reported by wika itself
   });
 }
 export const query = (sel) => (sel === "body" ? doc.body : sel === "head" ? doc.head : doc.querySelector(sel));
@@ -97,7 +97,7 @@ const later = (f, ...a) => { const p = f(...a); if (p && typeof p.catch == "func
 // A static site's build shows the page here, as it first is (web/site.mjs): what it would fetch stays loading.
 let prerendering = false;
 export const prerender = () => void (prerendering = true);
-export function request(req, f) {  // fetch, then f({status, body, headers}), or f({status: 0, error}): fut goes on meanwhile
+export function request(req, f) {  // fetch, then f({status, body, headers}), or f({status: 0, error}): wika goes on meanwhile
   if (prerendering) return;
   const url = typeof req == "string" ? req : req.url;
   if (fakes.has(url)) return void Promise.resolve().then(() => later(f, fakes.get(url)));
@@ -106,7 +106,7 @@ export function request(req, f) {  // fetch, then f({status, body, headers}), or
     (e) => later(f, { status: 0, error: String(e?.message ?? e) }));
 }
 // ---- files ----
-// A file as fut sees it: {name, size, type, file} (file: the File itself, held by reference).
+// A file as wika sees it: {name, size, type, file} (file: the File itself, held by reference).
 const fileOf = (f) => ({ name: f.name, size: f.size ?? 0, type: f.type ?? "", file: f });
 // A zone (a label holding an <input type=file>) whose files f gets: chosen, or dropped on it (class "over" while a drag is
 // over it). Under Node, trigger(zone, "drop", {files}) drops plain {name, size, type, text} maps.
@@ -187,9 +187,9 @@ export function modal(n, on) {  // a <dialog> shown modally, or closed (once it 
   if (on && !n.open) n.showModal();
   else if (!on && n.open) n.close();
 }
-// The dev page's state inspector (web/index.html defines __futState): each named state's {value}, or {gone: true}.
-export const inspecting = () => (typeof globalThis.__futState == "function" ? 1 : 0);
-export const inspect = (name, v) => void globalThis.__futState?.(name, v);
+// The dev page's state inspector (web/index.html defines __wikaState): each named state's {value}, or {gone: true}.
+export const inspecting = () => (typeof globalThis.__wikaState == "function" ? 1 : 0);
+export const inspect = (name, v) => void globalThis.__wikaState?.(name, v);
 export const focus = (n) => void n.focus?.();
 // A menu's button b and its list: the list is a popover b toggles (light dismiss: a click outside or Escape closes it),
 // placed under b; choosing an item closes it; the arrow keys move between its items. Without popovers (or a page), the

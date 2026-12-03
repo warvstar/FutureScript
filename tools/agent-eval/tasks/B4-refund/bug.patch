@@ -1,5 +1,5 @@
---- a/cart.fut
-+++ b/cart.fut
+--- a/cart.wika
++++ b/cart.wika
 @@ -98,7 +98,7 @@
    var out = []
    for l in cart.lines {

@@ -1,4 +1,4 @@
-// The public interface of stats.fut, written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of stats.wika, written by `wika api`. `wika test` fails while it is out of date.
 
 // A message for each link that looks wrong: an empty URL, a URL with a space, or plain http.
 pub fn checkLinks(doc: Doc): list

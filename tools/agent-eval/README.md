@@ -1,17 +1,17 @@
 # agent-eval
 
-Measures how a change to fut (a compile-time check, an error message, a hint) affects coding agents. The same tasks
-run against two builds of fut, an old and a new one, and the runs are graded with hidden tests.
+Measures how a change to wika (a compile-time check, an error message, a hint) affects coding agents. The same tasks
+run against two builds of wika, an old and a new one, and the runs are graded with hidden tests.
 
 ```
 python3 build.py                               # in each checkout being compared
-build/fut tools/agent-eval/validate.fut --old ../fut-old --new .
-python3 tools/agent-eval/run.py --old ../fut-old --new . --models sonnet,haiku --reps 3 'AF*'
-build/fut tools/agent-eval/report.fut build/agent-eval
+build/wika tools/agent-eval/validate.wika --old ../wika-old --new .
+python3 tools/agent-eval/run.py --old ../wika-old --new . --models sonnet,haiku --reps 3 'AF*'
+build/wika tools/agent-eval/report.wika build/agent-eval
 ```
 
 Each run is a headless Claude Code agent (`claude -p`). It starts with a copy of the task's project, that compiler's
-`docs/spec.md` as `SPEC.md`, its `fut` on `PATH`, and only fut, ls and cat allowed in the shell. Your settings, hooks
+`docs/spec.md` as `SPEC.md`, its `wika` on `PATH`, and only wika, ls and cat allowed in the shell. Your settings, hooks
 and MCP servers are left out. `run.py` reuses finished runs in `--out`, so rerunning it resumes. A run costs about
 $0.20–0.40 on Sonnet and $0.03 on Haiku.
 
@@ -19,7 +19,7 @@ $0.20–0.40 on Sonnet and $0.03 on Haiku.
 
 - `projects/A`–`D`: four small programs of about 500 lines each: an RPG engine, a shop backend, a Markdown processor
   and a task scheduler.
-- `tasks/<id>/`: a request (`task.txt`), hidden tests (`hidden.fut`), a reference solution (`ref.patch`) and
+- `tasks/<id>/`: a request (`task.txt`), hidden tests (`hidden.wika`), a reference solution (`ref.patch`) and
   `meta.json`.
   - **Planted** tasks (`A1`–`D5`) also plant one bug with `bug.patch`, which the request never mentions. They measure
     whether agents end up fixing a latent bug. Twelve bugs are of kinds a compile-time check reports; eight are logic
@@ -27,13 +27,13 @@ $0.20–0.40 on Sonnet and $0.03 on Haiku.
   - **Feature** tasks (`AF1`–`DF3`) start from the clean project and ask for a larger feature. They measure what
     agents run into on ordinary work.
 
-`AUTHORING.md` describes how to write a task; `validate.fut` checks one. validate.fut and report.fut are fut programs; run.py stays Python.
+`AUTHORING.md` describes how to write a task; `validate.wika` checks one. validate.wika and report.wika are wika programs; run.py stays Python.
 
 ## What a run records (`result.json`)
 
-- **Outcome:** passed (every test passes with the hidden tests appended and `fut test` exits 0, so a stale `.api`
+- **Outcome:** passed (every test passes with the hidden tests appended and `wika test` exits 0, so a stale `.api`
   fails), turns, cost and seconds.
-- **`seen`:** every distinct error the agent's own `fut` commands printed, with its code, split into compile time and
+- **`seen`:** every distinct error the agent's own `wika` commands printed, with its code, split into compile time and
   run time.
 - **`latent`:** what the new compiler reports in the agent's final code.
 
@@ -41,7 +41,7 @@ $0.20–0.40 on Sonnet and $0.03 on Haiku.
 
 - **Tasks written against the checks:** the planted bugs were chosen so that a check reports them, which shows what
   happens once such a bug exists, not how often one appears. The feature tasks were written without the check list.
-- **Small samples:** reps of one task aren't independent, so read results per task (`report.fut build/agent-eval --by-task`).
+- **Small samples:** reps of one task aren't independent, so read results per task (`report.wika build/agent-eval --by-task`).
 
 ## Results so far
 
@@ -84,18 +84,18 @@ Haiku, 19 → 14 on Sonnet; DF1: 14 → 10 on Sonnet). No run hit the new `[comp
 `requires`/`ensures`; D4 has none, since `parseTeam` throws on bad input; 3 runs per model; a pass means the planted bug
 was fixed):
 
-| build | Sonnet | Haiku | bugs `fut test` reports |
+| build | Sonnet | Haiku | bugs `wika test` reports |
 |---|---|---|---|
 | `3257a03`, doc comment only | 0/21 | 0/21 | none |
 | `3257a03`, with contracts | 6/21 | 2/21 | C4, C5 (property tests) |
 | `prop-gen` `c6308aa`, with contracts | 12/21 | 8/21 | also A5 (a `Player` built by its init), B5 (500 g, a number in the function) |
 
-- **A contract helps only when `fut test` reports it.** A clause nothing reported (A4, B4, D5, which need a filled bag,
+- **A contract helps only when `wika test` reports it.** A clause nothing reported (A4, B4, D5, which need a filled bag,
   cart or project) was fixed in no run.
 - **Reported, Sonnet fixed it every time.** Haiku sometimes left a failing test as "an existing failure", and on C5 it
   changed the contract to match the bug in 4 of 6 runs ("the body is already correct").
 - **A note on a broken `ensures`** ("the contract states what the code is meant to do: fix the code, unless ...") left
   Sonnet at 12/12. On C5c, Haiku fixed the code in 3 of 6 runs (1 of 6 before), changed the contract in 2, and in 1 refused
-  to touch `render.fut` without the user. C5c is a weak test of this: its doc comment says `seen` "remembers how often
+  to touch `render.wika` without the user. C5c is a weak test of this: its doc comment says `seen` "remembers how often
   each base came up", which fits the bug (1 after the first) better than the contract's `seen[base] == 0`, and Haiku
   cited it.

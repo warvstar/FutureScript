@@ -1,38 +1,38 @@
-// fut-mt.wasm (the threads build) in a browser page: every thread of fut, the program's root too, is a worker
-// (web/fut-worker.js); the page's thread can't wait (Atomics.wait), and theirs do. The page starts the threads they
+// wika-mt.wasm (the threads build) in a browser page: every thread of wika, the program's root too, is a worker
+// (web/wika-worker.js); the page's thread can't wait (Atomics.wait), and theirs do. The page starts the threads they
 // ask for (a worker starts only when the thread that made it is free, and theirs may be waiting), shows their output
-// and canvas, and runs the JavaScript they proxy to it (opts.proxy in fut.js): calls come in on each worker's channel
-// while the worker waits; a fut function the page's JavaScript calls during one runs on that worker at once (the
+// and canvas, and runs the JavaScript they proxy to it (opts.proxy in wika.js): calls come in on each worker's channel
+// while the worker waits; a wika function the page's JavaScript calls during one runs on that worker at once (the
 // page spins until it returns), and one it calls later (an event's handler) is queued on the root, which runs it at
-// its next safepoint. Needs a cross-origin isolated page (SharedArrayBuffer: fut serve sends the headers) and
+// its next safepoint. Needs a cross-origin isolated page (SharedArrayBuffer: wika serve sends the headers) and
 // JSPI.
 //
-// startFut(o): o = {wasm (fut-mt.wasm's bytes), std, verbose, serve, proxy, poolSize, seed, write(fd, bytes),
-// files(paths), window(w, h), present(rgba, w, h): Promise, screen (see fut.js)} -> {run(file, watch), test(file),
+// startWika(o): o = {wasm (wika-mt.wasm's bytes), std, verbose, serve, proxy, poolSize, seed, write(fd, bytes),
+// files(paths), window(w, h), present(rgba, w, h): Promise, screen (see wika.js)} -> {run(file, watch), test(file),
 // line(l), type(l), changed(path), key(code, down), mouse(x, y, down), touch(id, x, y, down), screen(w, h)}, each sent to the root. A module the page loads
-// gets fut's memory (shared, so it reads and writes what the threads see) and the screen (see giveHost).
-import { CH, FUT, chanGet, chanPut, giveHost, jsonCodec } from "./fut.js";
+// gets wika's memory (shared, so it reads and writes what the threads see) and the screen (see giveHost).
+import { CH, WIKA, chanGet, chanPut, giveHost, jsonCodec } from "./wika.js";
 
 const FRESH = 2 ** 31 + 2 ** 30;  // the root's own ids for the page's objects (fresh calls); the page's are below
 
-export async function startFut(o) {
+export async function startWika(o) {
   const cfg = { std: o.std, verbose: o.verbose, serve: o.serve, proxy: o.proxy, poolSize: o.poolSize, seed: o.seed };
-  const url = new URL("./fut-worker.js", import.meta.url);
+  const url = new URL("./wika-worker.js", import.meta.url);
   const threads = new Map();  // worker -> {ch, depth (calls of its being run)}
   const waiting = new Map();  // rid -> {res, rej}
   const pending = new Int32Array(new SharedArrayBuffer(4));
   let rids = 0, root, memory = null, pollAt = 0, gotReady;
   const readyP = new Promise((r) => (gotReady = r));
 
-  // ---- the page's JavaScript values fut holds (ids from 2^31), and which threads hold each ----
+  // ---- the page's JavaScript values wika holds (ids from 2^31), and which threads hold each ----
   const refs = new Map(), refIds = new Map(), holders = new Map();
   let refNext = 2 ** 31;
   const unpin = new FinalizationRegistry((id) => root.postMessage({ unpin: id }));
-  const codecs = new Map();  // worker -> its codec (fut functions it gave the page run there)
+  const codecs = new Map();  // worker -> its codec (wika functions it gave the page run there)
   const codec = (w) => {
     let c = codecs.get(w);
     if (!c) {
-      const fnOf = (id) => { const f = (...args) => callFut(w, id, args); return (f[FUT] = id), unpin.register(f, id), f; };
+      const fnOf = (id) => { const f = (...args) => callWika(w, id, args); return (f[WIKA] = id), unpin.register(f, id), f; };
       const refOf = (v) => {
         let id = refIds.get(v);
         if (id == null) refIds.set(v, (id = refNext++)), refs.set(id, v), holders.set(id, new Set());
@@ -62,7 +62,7 @@ export async function startFut(o) {
     return typeof f == "function" ? (lib ? f.bind(o) : f) : null;
   }
   function run(w, q) {  // a value, or a Promise of one
-    if (q.before) {  // the calls the worker queued (see flush in fut.js), in order; the first failure fails this call
+    if (q.before) {  // the calls the worker queued (see flush in wika.js), in order; the first failure fails this call
       let failed = null;
       for (const c of q.before) {
         try {
@@ -89,12 +89,12 @@ export async function startFut(o) {
   function runCall(w, q) {
     if (q.id != null || q.ids) {  // fresh: the object itself (registered by run)
       const f = modules.get(q.lib)?.[q.name], c = codec(w);
-      return f(...q.args.map((x, i) => (q.sig[i] == "a" || q.sig[i] == "f" ? c.fromFut(x) : x)));
+      return f(...q.args.map((x, i) => (q.sig[i] == "a" || q.sig[i] == "f" ? c.fromWika(x) : x)));
     }
     const f = q.lib.includes(":") ? modules.get(q.lib)?.[q.name] : globalFn(q.lib, q.name);
     if (typeof f != "function") throw new Error(`${q.name} is not a function on the page`);
-    const c = codec(w), a = q.args.map((x, i) => (q.sig[i] == "a" || q.sig[i] == "f" ? c.fromFut(x) : x));
-    const done = (r) => (q.ret == 115 /* s */ ? (r == null ? null : String(r)) : q.ret == 97 /* a */ ? c.toFut(r) : q.ret == 118 ? 0 : Number(r));
+    const c = codec(w), a = q.args.map((x, i) => (q.sig[i] == "a" || q.sig[i] == "f" ? c.fromWika(x) : x));
+    const done = (r) => (q.ret == 115 /* s */ ? (r == null ? null : String(r)) : q.ret == 97 /* a */ ? c.toWika(r) : q.ret == 118 ? 0 : Number(r));
     const r = f(...a);
     return r && typeof r.then == "function" ? Promise.resolve(r).then(done) : done(r);
   }
@@ -114,24 +114,24 @@ export async function startFut(o) {
     t.depth++;
     try {
       const v = run(w, q);
-      r = v && typeof v.then == "function" ? { err: "it returned a Promise, which a call made inside a fut function the page called synchronously can't wait for" } : { value: v };
+      r = v && typeof v.then == "function" ? { err: "it returned a Promise, which a call made inside a wika function the page called synchronously can't wait for" } : { value: v };
     } catch (e) { r = { err: String(e?.message ?? e) }; } finally { t.depth--; }
     chanPut(t.ch, CH.REPLY, r);
   }
-  // A fut function the page's JavaScript calls. During a call of that worker's: there, now (the page spins until it
+  // A wika function the page's JavaScript calls. During a call of that worker's: there, now (the page spins until it
   // returns). Otherwise, the root's: queued there, a Promise of its result.
-  function callFut(w, id, args) {
+  function callWika(w, id, args) {
     const t = threads.get(w), c = codec(w);
     if (t.depth > 0) {
-      chanPut(t.ch, CH.CB, { id, json: c.toFut(args) });
+      chanPut(t.ch, CH.CB, { id, json: c.toWika(args) });
       for (let s; (s = Atomics.load(t.ch.ctl, 0)) != CH.CBREPLY;) if (s == CH.REQ) serveNow(w, t);
       const m = chanGet(t.ch);
       Atomics.store(t.ch.ctl, 0, CH.TAKEN);
       if (m.err != null) throw new Error(m.err);
-      return c.fromFut(m.value);
+      return c.fromWika(m.value);
     }
-    if (w !== root) return Promise.reject(new Error("JavaScript can call a fut function later (not during an extern call) only if the program's main isolate gave it"));
-    return ask({ call: { id, json: c.toFut(args) } }, true).then((v) => c.fromFut(v));
+    if (w !== root) return Promise.reject(new Error("JavaScript can call a wika function later (not during an extern call) only if the program's main isolate gave it"));
+    return ask({ call: { id, json: c.toWika(args) } }, true).then((v) => c.fromWika(v));
   }
   // A message to the root; counted, it makes the root look at its messages at its next safepoint, even while busy.
   function ask(m, counted) {
@@ -147,7 +147,7 @@ export async function startFut(o) {
 
   // ---- workers ----
   function start(init) {
-    const w = new Worker(url, { type: "module", name: init.thread ? `fut thread ${init.thread.tid}` : "fut" });
+    const w = new Worker(url, { type: "module", name: init.thread ? `wika thread ${init.thread.tid}` : "wika" });
     threads.set(w, { ch: null, depth: 0 });
     w.onmessage = ({ data: m }) => {
       if (m.hello) threads.get(w).ch = m.hello;
@@ -166,7 +166,7 @@ export async function startFut(o) {
         waiting.delete(m.done), m.err != null ? p?.rej(new Error(m.err)) : p?.res(m.value);
       }
     };
-    w.onerror = (e) => o.write(2, new TextEncoder().encode(`[fut] worker failed: ${e.message}\n`));
+    w.onerror = (e) => o.write(2, new TextEncoder().encode(`[wika] worker failed: ${e.message}\n`));
     w.postMessage({ init });
     return w;
   }

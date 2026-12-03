@@ -1,6 +1,6 @@
 // Compiler internals shared by the parser (compile.cpp) and the code generators (gen_a64.h, gen_wasm.h).
 #pragma once
-#include "fut.h"
+#include "wika.h"
 #include <algorithm>
 #include <array>
 #include <bitset>
@@ -47,7 +47,7 @@ struct CompileCheck {
 };
 // Requires rtInit(). Checks source and tests without loading externs, writing traces or installing code.
 std::vector<CompileDiagnostic> compileDiagnostics(const std::string& path, CompileCheck& check);
-// fut map of a program that doesn't compile: the files its imports reach, read from disk (api.cpp; native only)
+// wika map of a program that doesn't compile: the files its imports reach, read from disk (api.cpp; native only)
 Compiled programFromSource(const std::string& path);
 
 // ---------------- lexer ----------------
@@ -152,7 +152,7 @@ bool lowerViews(const std::string& source, const std::string& path, LoweredView&
 // stage: 0 a plain gpu fn, else a GPU entry point (gpu vertex fn, gpu fragment fn, gpu compute(x, y, z) fn); p: at `fn`
 enum GpuStage { GPU_PLAIN, GPU_VERTEX, GPU_FRAGMENT, GPU_COMPUTE };
 struct GpuFnSrc { int sym; const char* p; int line; int stage = GPU_PLAIN; int size[3] = {1, 1, 1}; };
-// What a gpu entry point is given (the GPU's built-in values), as fut shapes: VertexIn, FragmentIn, ComputeIn, SubgroupIn
+// What a gpu entry point is given (the GPU's built-in values), as wika shapes: VertexIn, FragmentIn, ComputeIn, SubgroupIn
 // (a compute invocation's place in its subgroup, and the subgroup's size). Their fields are the same structs' in a gpu fn (wgsl.cpp).
 inline const char* gpuInputShape(const std::string& n) {
   return n == "VertexIn" ? "{index: u32, instance: u32}" : n == "FragmentIn" ? "{coord: vec4f, front: bool}"
@@ -170,7 +170,7 @@ struct Bound {
   std::string name;
   std::vector<Res> res;
 };
-struct GpuInfo {  // name: as fut calls it. decls: each struct, const and fn of wgsl, by its WGSL name, for wgsl([f, g])
+struct GpuInfo {  // name: as wika calls it. decls: each struct, const and fn of wgsl, by its WGSL name, for wgsl([f, g])
   std::string wgsl, entry, name, result;
   std::vector<std::string> names, types;
   std::vector<std::pair<std::string, std::string>> decls;
@@ -188,10 +188,10 @@ struct GpuInfo {  // name: as fut calls it. decls: each struct, const and fn of 
   std::string enables;                    // the enable lines its WGSL needs before everything else ("enable subgroups;\n")
   std::vector<std::string> consts;        // an entry point's const parameters, unbound: wgslFor(f, {name: value}) binds them
   std::shared_ptr<const gpu::Unit> emitted;  // what wgsl is made from: unit with its fns specialized for their consts (null: unit)
-  std::vector<std::string> lines;         // each line of wgsl: the fut source it came from ("path:line, in gpu fn f"), or ""
+  std::vector<std::string> lines;         // each line of wgsl: the wika source it came from ("path:line, in gpu fn f"), or ""
   std::vector<std::pair<std::string, std::vector<std::string>>> where;  // each fn of decls: its lines' sources
   // what the uniformity analysis found that isn't an error (gpu_flow.cpp): where (a byte of file's source, and its line),
-  // a code (fut explain's), its message, and how much it matters (2 a warning, 3 a note)
+  // a code (wika explain's), its message, and how much it matters (2 a warning, 3 a note)
   // (site: where its call is, in the outermost caller a value or the control flow it depends on came in from; a note in a
   // file you can't change, std's, goes there; through: the fn called there)
   struct Note {
@@ -213,7 +213,7 @@ struct GpuFile {  // a file's gpu fns, gpu vars and type decls
 };
 using GpuModule = std::function<const GpuFile*(const std::string&)>;  // an import's module -> its file, if it has gpu decls
 GpuInfo wgslOf(const GpuFile& file, size_t i, const GpuModule& module, const GpuFail& fail);
-extern bool gpuGuessTypes;  // fut map --gpu: translating a plain fn, whose untyped parameters (and result) are nums
+extern bool gpuGuessTypes;  // wika map --gpu: translating a plain fn, whose untyped parameters (and result) are nums
 int gpuExactness(const gpu::Unit& u, std::string& why, std::string& file, int& line);  // 0 exact, 1 within tolerance, 2 order-dependent
 void gpuInfoSet(int sym, GpuInfo);
 
@@ -295,7 +295,7 @@ struct Loop { std::vector<int> brk, cont; Jumps exit; size_t tries = 0; int top 
               int counter = 0, counterSymbol = -1;  // a range loop's index local
               Facts at, out; std::vector<std::pair<int, int>> assumed; };
 constexpr int HOT = 1000;  // calls before a function is compiled again (tier 2)
-u32 hotCalls();             // HOT, or FUT_HOT's (natively; wasm: hotAt)
+u32 hotCalls();             // HOT, or WIKA_HOT's (natively; wasm: hotAt)
 constexpr int SEED_CALLS = 32;  // a seeded function's calls before tier 2 (seedHot): enough for its caches to see its types
 struct TryAt { int r = 0, pc = 0, done = 0; };  // a try being compiled: its record's first slot, branches to patch
 struct FieldSite { int64_t sym; int ic; bool set; };  // a field access tier 1 compiled, and its inline cache (opt's feedback)
@@ -376,7 +376,7 @@ struct Fun {  // per-function emission state
   int fuelL = -1;  // wasm: an i64 local the step count passes through (gen_wasm.h fuel())
   void* hotTier = nullptr;  // wasm: its tier, whose loops count their iterations (gen_wasm.h loopBack)
   int hotFirst = 0, hotN = 0, loopL = -1, loopIc = -1;
-  // fut --profile (profile.cpp): where the shadow stack's depth after its entry is kept (arm64: a slot; wasm: a
+  // wika --profile (profile.cpp): where the shadow stack's depth after its entry is kept (arm64: a slot; wasm: a
   // local), for a catch to cut the stack back to; -1: not counted. profIters: the word its back-edges add 1 to.
   int profHome = -1;
   uint64_t* profIters = nullptr;
@@ -424,7 +424,7 @@ struct CState {
 #endif
   struct Report { CompileDiagnostic diag; std::string rendered; };
   std::vector<Report> reports;
-  std::vector<Report> notes;  // warnings and notes: what compiles but may cost (checkGpu's); fut check and the language server show them
+  std::vector<Report> notes;  // warnings and notes: what compiles but may cost (checkGpu's); wika check and the language server show them
   void warn(const char* pos, int line, const std::string& code, const std::string& message, int severity);
   std::string failureText;
   const char* errorPos = nullptr;

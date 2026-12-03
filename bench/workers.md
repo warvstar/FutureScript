@@ -1,4 +1,4 @@
-# fut tests on Cloudflare Workers: compiled ahead of time vs interpreted
+# wika tests on Cloudflare Workers: compiled ahead of time vs interpreted
 
 Measured with `node bench/workers.mjs` in workerd (`wrangler dev`, local) on darwin/arm64, 2026-11-26.
 Latencies are end to end (HTTP request to last byte) on a warm isolate unless marked cold; medians of 3. Load average
@@ -6,7 +6,7 @@ at the start: 23.1 25.8 22.2.
 
 - **AOT**: `web/worker.mjs build --tests` compiles each test file ahead of time (under Node) into a bundle of
   precompiled wasm modules. A new code version needs a build and a deploy.
-- **interp**: one static Worker (`web/worker.mjs build --interp`): each request sends the sources, fut.wasm (which
+- **interp**: one static Worker (`web/worker.mjs build --interp`): each request sends the sources, wika.wasm (which
   V8 compiles once, as it is uploaded) compiles them, and src/interp.cpp interprets the code. Nothing is deployed per
   version.
 
@@ -24,15 +24,15 @@ at the start: 23.1 25.8 22.2.
 
 | Run | AOT (ms) | interp (ms) | interp / AOT |
 |---|---:|---:|---:|
-| first request (cold isolate), specs/bits.fut | 50.9 | 32.3 | 0.6x |
+| first request (cold isolate), specs/bits.wika | 50.9 | 32.3 | 0.6x |
 | one spec file, median over the 30 files | 11.1 | 12.9 | 1.2x |
 | all 30 spec files, one request each, summed | 2284 | 5499 | 2.4x |
 | all 30 spec files in one request | 2138 | 9132 | 4.3x |
 | examples/store (14 tests, 4 packages) | 412 | 1292 | 3.1x |
 
-Largest interp/AOT ratios per file: specs/gc.fut 160 vs 3050 ms; specs/lists.fut 20 vs 62 ms; specs/fpregs.fut 70 vs 202 ms; specs/contracts.fut 37 vs 90 ms; specs/tier.fut 10 vs 23 ms.
+Largest interp/AOT ratios per file: specs/gc.wika 160 vs 3050 ms; specs/lists.wika 20 vs 62 ms; specs/fpregs.wika 70 vs 202 ms; specs/contracts.wika 37 vs 90 ms; specs/tier.wika 10 vs 23 ms.
 
-## CPU-bound kernels (bench/*.fut, as one test each)
+## CPU-bound kernels (bench/*.wika, as one test each)
 
 | Kernel | AOT (ms) | interp (ms) | interp / AOT |
 |---|---:|---:|---:|
@@ -46,7 +46,7 @@ Largest interp/AOT ratios per file: specs/gc.fut 160 vs 3050 ms; specs/lists.fut
 
 ## Throughput
 
-24 requests of specs/maps.fut, 4 at a time, one local isolate: AOT 141.0 req/s, interp 130.8 req/s.
+24 requests of specs/maps.wika, 4 at a time, one local isolate: AOT 141.0 req/s, interp 130.8 req/s.
 
 Tests that failed in some run: failures say how it grows, with the measurements. Load average at the end: 40.0 31.3 25.3.
 
@@ -54,45 +54,45 @@ Tests that failed in some run: failures say how it grows, with the measurements.
 
 | File | AOT (ms) | interp (ms) |
 |---|---:|---:|
-| specs/bigframe.fut | 12.1 | 9.3 |
-| specs/bits.fut | 6.6 | 7.3 |
-| specs/closures.fut | 7.2 | 8.0 |
-| specs/collections.fut | 7.0 | 7.5 |
-| specs/contracts.fut | 36.6 | 90.4 |
-| specs/effects.fut | 88.7 | 101.2 |
-| specs/err_arity.fut | 11.4 | 11.7 |
-| specs/err_field.fut | 11.1 | 11.7 |
-| specs/err_runtime.fut | 10.7 | 10.9 |
-| specs/err_stack.fut | 11.5 | 12.9 |
-| specs/extern.fut | 8.7 | 8.7 |
-| specs/facts.fut | 8.1 | 14.4 |
-| specs/fiber.fut | 16.4 | 32.4 |
-| specs/fields.fut | 9.7 | 9.6 |
-| specs/floats.fut | 9.4 | 9.3 |
-| specs/fpregs.fut | 70.4 | 202.2 |
-| specs/gc.fut | 160.0 | 3049.7 |
-| specs/imports.fut | 8.3 | 10.6 |
-| specs/indexing.fut | 9.3 | 13.1 |
-| specs/interp.fut | 9.0 | 8.7 |
-| specs/lists.fut | 20.0 | 61.6 |
-| specs/manyargs.fut | 9.2 | 9.7 |
-| specs/maps.fut | 8.0 | 8.7 |
-| specs/maps2.fut | 8.7 | 9.8 |
-| specs/maps3.fut | 25.5 | 32.7 |
-| specs/measure.fut | 1648.0 | 1677.5 |
-| specs/modules.fut | 14.3 | 16.6 |
-| specs/modules_err.fut | 13.9 | 16.0 |
-| specs/tier.fut | 10.0 | 22.7 |
-| specs/try.fut | 14.5 | 13.7 |
+| specs/bigframe.wika | 12.1 | 9.3 |
+| specs/bits.wika | 6.6 | 7.3 |
+| specs/closures.wika | 7.2 | 8.0 |
+| specs/collections.wika | 7.0 | 7.5 |
+| specs/contracts.wika | 36.6 | 90.4 |
+| specs/effects.wika | 88.7 | 101.2 |
+| specs/err_arity.wika | 11.4 | 11.7 |
+| specs/err_field.wika | 11.1 | 11.7 |
+| specs/err_runtime.wika | 10.7 | 10.9 |
+| specs/err_stack.wika | 11.5 | 12.9 |
+| specs/extern.wika | 8.7 | 8.7 |
+| specs/facts.wika | 8.1 | 14.4 |
+| specs/fiber.wika | 16.4 | 32.4 |
+| specs/fields.wika | 9.7 | 9.6 |
+| specs/floats.wika | 9.4 | 9.3 |
+| specs/fpregs.wika | 70.4 | 202.2 |
+| specs/gc.wika | 160.0 | 3049.7 |
+| specs/imports.wika | 8.3 | 10.6 |
+| specs/indexing.wika | 9.3 | 13.1 |
+| specs/interp.wika | 9.0 | 8.7 |
+| specs/lists.wika | 20.0 | 61.6 |
+| specs/manyargs.wika | 9.2 | 9.7 |
+| specs/maps.wika | 8.0 | 8.7 |
+| specs/maps2.wika | 8.7 | 9.8 |
+| specs/maps3.wika | 25.5 | 32.7 |
+| specs/measure.wika | 1648.0 | 1677.5 |
+| specs/modules.wika | 14.3 | 16.6 |
+| specs/modules_err.wika | 13.9 | 16.0 |
+| specs/tier.wika | 10.0 | 22.7 |
+| specs/try.wika | 14.5 | 13.7 |
 
 ## Deployed (Cloudflare, Paid plan), November 2026
 
-The interpreting Worker (`fut worker build --interp`, deployed as `fut-interp` with a `FUT_TOKEN` secret) against a
+The interpreting Worker (`wika worker build --interp`, deployed as `wika-interp` with a `WIKA_TOKEN` secret) against a
 swarm's fsql project: 54 test files, 945 tests, 486 KB of sources sent with each request.
 
 | | wall time |
 |---|---:|
-| native, locally, 12 cores (`fut test` per file, in parallel) | 4.9 s |
+| native, locally, 12 cores (`wika test` per file, in parallel) | 4.9 s |
 | the Worker, one request per file, all at once | ~300 s (median request 41 s; several stopped at the 300 s client timeout) |
 
 fsql's tests are CPU-heavy (B-tree and sort scale tests over thousands of keys), where interpreting costs 30-100x. For
@@ -107,9 +107,9 @@ laptop on a home uplink (about 1.5 Mbit/s up), load average 12-25.
 
 | | per code version | running every file | result |
 |---|---:|---:|---|
-| local, native, 12 cores (`fut test` per file, in parallel) | none | 5.1 s | all pass (one timing check flaky under load) |
+| local, native, 12 cores (`wika test` per file, in parallel) | none | 5.1 s | all pass (one timing check flaky under load) |
 | AOT: one bundle (`build --tests --shards 1 --heap-mb 96`), deployed as one Worker | build 2-3 s, upload + deploy 48-59 s | 2.5-4.2 s (70 requests at once, median 1 s) | all pass but one hand-timed test (below) |
-| interp: `fut-interp`, sources sent with each request | none | 85 s, and 52 of 70 requests failed (connections dropped) | the 18 that came back passed |
+| interp: `wika-interp`, sources sent with each request | none | 85 s, and 52 of 70 requests failed (connections dropped) | the 18 that came back passed |
 | interp, one file alone (types_test, 25 tests) | none | 14.8 s | pass |
 
 - The bundle is 6.9 MB (1.3 MB gzipped): 71 compiled modules, one per test file, each carrying the project's code it
@@ -118,7 +118,7 @@ laptop on a home uplink (about 1.5 Mbit/s up), load average 12-25.
 - A Worker's clock stands still while code runs (it moves only across I/O). Timing loops then never end: `expect grows`
   doubled its repetitions toward 2^20 calls per size and pinned the isolate until the 300 s CPU limit, and every request
   sharing that isolate queued behind it (the first deploy timed out 7-9 of 70 files, small ones included). Now the
-  Worker runtime tells fut (`fut_untimed`), and a clock that doesn't move across 65536 calls counts as stopped: those
+  Worker runtime tells wika (`wika_untimed`), and a clock that doesn't move across 65536 calls counts as stopped: those
   checks pass unmeasured, and the summary says so (`"untimed": true`). A test that times itself with `clock()` still
   can't work there (fsql's parse_scale compares two zero durations): such files belong on a real clock.
 - fsql's scale tests need more than the 32 MB default heap (`parse_scale` ran out of memory at 64 MB). AOT code is

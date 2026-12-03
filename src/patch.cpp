@@ -1,8 +1,8 @@
-// Native patches: a compile, which a fut binary built from the same sources runs without them (fut --patch, or
-// build/fut-run, which has no compiler: an app's binary, fut bundle).
-// A patch (fut --save-patch) is what a compile wrote: the state the wasm patches carry (symbols, globals, the image,
+// Native patches: a compile, which a wika binary built from the same sources runs without them (wika --patch, or
+// build/wika-run, which has no compiler: an app's binary, wika bundle).
+// A patch (wika --save-patch) is what a compile wrote: the state the wasm patches carry (symbols, globals, the image,
 // types, ...), then the JIT's code and its tables (jit.cpp: jitPatchState), then what the compile returned. Its
-// header is the sources' stamp (build.py: every source file and the build's kind), so fut and fut-run, linked from
+// header is the sources' stamp (build.py: every source file and the build's kind), so wika and wika-run, linked from
 // the same objects, take each other's patches. Code holds addresses: in the heap's region (the image), the extern
 // records' arena and other code. So, when a patch is made or run, those areas are at fixed addresses (patchLayout),
 // the same in both. A C++ function code reaches through x28's helpers, or state holds: a native's Fn::code, as which
@@ -10,7 +10,7 @@
 // library and name (a library of that name beside the binary first: an app ships the binary, its libraries and the
 // patch; else where it was).
 // No tier 2: a hot function's counter holds its Tier's address (malloc's), and nothing compiles in the patch's run.
-#include "fut.h"
+#include "wika.h"
 #include <dlfcn.h>
 #if __APPLE__
 #include <mach-o/dyld.h>
@@ -25,7 +25,7 @@
 #include <set>
 #include <unordered_map>
 
-extern const char futStamp[];  // build.py: the stamp's own object
+extern const char wikaStamp[];  // build.py: the stamp's own object
 extern std::vector<void*> nativeCodes;  // rt.cpp: each native's C++ function, as rtInit bound them
 std::vector<std::pair<void*, int>> externFns();  // rt.cpp: each extern fn's C function and name
 size_t extArenaBytes();
@@ -80,7 +80,7 @@ uintptr_t bitsIn(uint64_t a) {
   if ((a & ~NATIVE) >= nativeCodes.size()) stateFail("a native this binary lacks");
   return (uintptr_t)nativeCodes[a & ~NATIVE];
 }
-// What the binary loads itself (its load commands' libraries, by file name), as every fut built from these sources
+// What the binary loads itself (its load commands' libraries, by file name), as every wika built from these sources
 // does: a C function in one, a system library's or the binary's own, is looked up by name, as the compile did
 static bool linkedLibrary(const std::string& path) {
   static std::set<std::string> linked;
@@ -115,7 +115,7 @@ std::string externWhere(void* fn, const std::string& name) {
   if ((uintptr_t)fn < 4096 || !dladdr(fn, &d) || !d.dli_fbase) return "";
   return (d.dli_fbase == binary() || linkedLibrary(d.dli_fname) ? "" : std::string(d.dli_fname)) + "\n" + name.substr(name.rfind('.') + 1);
 }
-std::vector<std::string> patchLibraries() {  // the libraries a patch's externs are in, that an app ships (fut bundle)
+std::vector<std::string> patchLibraries() {  // the libraries a patch's externs are in, that an app ships (wika bundle)
   std::set<std::string> libs;
   for (auto [fn, sym] : externFns())
     if (std::string w = externWhere(fn, symName(sym)), lib = w.substr(0, w.find('\n')); !lib.empty()) libs.insert(lib);
@@ -138,7 +138,7 @@ void* externAt(const std::string& where) {
 void patchLayout() {  // before rtInit
   jitFixedAt((void*)FIXED_JIT), fixedRegion = (uint8_t*)FIXED_HEAP, noTier = true;
   void* e = mmap((void*)FIXED_EXT, extArenaBytes(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-  if (e != (void*)FIXED_EXT) fputs("fut: the extern records' area isn't free at its fixed address\n", stderr), exit(1);
+  if (e != (void*)FIXED_EXT) fputs("wika: the extern records' area isn't free at its fixed address\n", stderr), exit(1);
   extArenaPlace(e);
 }
 static void patchWalk(StateIO& io, Compiled& c) {
@@ -147,7 +147,7 @@ static void patchWalk(StateIO& io, Compiled& c) {
   io.section("compiled");
   io.raw(c.chunk), io.raw(c.mainChanged), io.str(c.log), io.pods(c.newVars);
 }
-static std::string patchHead() { return "FUTN2 " + std::string(futStamp) + " " + std::to_string(heapRegionBytes() >> 20) + "\n"; }
+static std::string patchHead() { return "WIKN2 " + std::string(wikaStamp) + " " + std::to_string(heapRegionBytes() >> 20) + "\n"; }
 bool patchSave(const std::string& file, Compiled& c) {
   Locked code(codeMu);
   StateIO io;
@@ -159,8 +159,8 @@ bool patchSave(const std::string& file, Compiled& c) {
 static Compiled patchApply(const std::string& in, const std::string& file) {  // after patchLayout, rtInit and patchBegin
   Locked code(codeMu);
   std::string head = patchHead();
-  if (in.compare(0, 6, "FUTN2 ")) fprintf(stderr, "fut: %s is no patch of a native fut\n", file.c_str()), exit(1);
-  if (in.compare(0, head.size(), head)) fprintf(stderr, "fut: %s was made by a fut built from other sources (or with another heap size)\n", file.c_str()), exit(1);
+  if (in.compare(0, 6, "WIKN2 ")) fprintf(stderr, "wika: %s is no patch of a native wika\n", file.c_str()), exit(1);
+  if (in.compare(0, head.size(), head)) fprintf(stderr, "wika: %s was made by a wika built from other sources (or with another heap size)\n", file.c_str()), exit(1);
   StateIO io;
   io.loading = true, io.b.assign(in.begin() + head.size(), in.end());
   Compiled c;
@@ -179,9 +179,9 @@ static int runCode(void* code) {  // 0 ok, 1 runtime error, 2 main() restarts (a
   errJmp = outer, vm->handler = handler, effLeave(eff);
   return st;
 }
-// A chain (fut --publish dir file.fut): dir/chain, its id, and dir/0.patch, 1.patch, ..., each what a compile of the
+// A chain (wika --publish dir file.wika): dir/chain, its id, and dir/0.patch, 1.patch, ..., each what a compile of the
 // program as it was saved wrote (a failed one's too: it changes state). A client runs 0's program, and applies each
-// patch after at a safepoint, as fut -w applies a compile: the new top level and reload() in a transaction, which
+// patch after at a safepoint, as wika -w applies a compile: the new top level and reload() in a transaction, which
 // puts the data back if either fails, and keeps the code (there is no compiler here to make the old code again: the
 // next patch replaces it); main() restarts if it changed. A new chain (the publisher restarted) restarts the client.
 static std::string chainDir, chainId;
@@ -196,14 +196,14 @@ static void chainPoll() {  // pollHook
   if (vm->txn) return void(txnPollLater = true);
   if (!__atomic_exchange_n(&chainNews, 0, __ATOMIC_ACQUIRE)) return;
   if (chainNow() != chainId) {
-    fflush(stdout), fputs("[fut] the publisher started a new chain: starting again\n", stderr);
+    fflush(stdout), fputs("[wika] the publisher started a new chain: starting again\n", stderr);
     if (std::string exe = exePath(); !exe.empty()) execv(exe.c_str(), chainArgv);
-    perror("fut: execv"), exit(1);
+    perror("wika: execv"), exit(1);
   }
   for (std::string b; readFile(chainPatch(nextSeq), b);) {
     Compiled c = patchApply(b, chainPatch(nextSeq++));
     if (!c.chunk) continue;  // (a compile that failed: its state, and no code)
-    fprintf(stderr, "[fut] %s\n", c.log.c_str());
+    fprintf(stderr, "[wika] %s\n", c.log.c_str());
     bool stopped = isolatesStop();
     if (stopped) isolatesSync();
     txnBegin();
@@ -215,8 +215,8 @@ static void chainPoll() {  // pollHook
     if (!st && stopped) failed = isolatesParts(c.chunk, hook);
     jitRetire((CodeUnit*)c.chunk);
     if (st || !failed.empty()) {
-      if (!failed.empty()) fprintf(stderr, "[fut] reload failed in %s\n", failed.c_str());
-      txnAbort(), fputs("[fut] reload failed: its data is as it was, and its code stays\n", stderr);
+      if (!failed.empty()) fprintf(stderr, "[wika] reload failed in %s\n", failed.c_str());
+      txnAbort(), fputs("[wika] reload failed: its data is as it was, and its code stays\n", stderr);
       if (stopped) isolatesSync(), isolatesVerdict(false);
       continue;
     }
@@ -234,11 +234,11 @@ int patchRun(const std::string& file, char** argv) {
   if (chain) {
     chainDir = file, chainArgv = argv;
     for (bool said = false; (chainId = chainNow()).empty() || stat(chainPatch(0).c_str(), &st); usleep(100000))
-      if (!said) said = true, fprintf(stderr, "[fut] waiting for the first patch in %s (fut --publish %s file.fut)\n", file.c_str(), file.c_str());
+      if (!said) said = true, fprintf(stderr, "[wika] waiting for the first patch in %s (wika --publish %s file.wika)\n", file.c_str(), file.c_str());
     first = chainPatch(nextSeq++);
   }
   std::string in;
-  if (!readFile(first, in)) fprintf(stderr, "fut: cannot read %s\n", first.c_str()), exit(1);
+  if (!readFile(first, in)) fprintf(stderr, "wika: cannot read %s\n", first.c_str()), exit(1);
   Compiled c = patchApply(in, first);
   if (chain) {
     chainVM = vm, pollHook = chainPoll;
@@ -253,7 +253,7 @@ int patchRun(const std::string& file, char** argv) {
   int r = c.chunk ? runCode(c.chunk) : 1;
   if (c.chunk) jitRetire((CodeUnit*)c.chunk);
   inMain = true;
-  for (Global* m; !r && (m = fnNamed(S_main)) && (r = runCode(m->stub)) == 2; r = 0) fputs("[fut] main() changed: restarting it\n", stderr);
+  for (Global* m; !r && (m = fnNamed(S_main)) && (r = runCode(m->stub)) == 2; r = 0) fputs("[wika] main() changed: restarting it\n", stderr);
   inMain = false;
   std::string e = isolatesFinish(r != 0);
   if (!e.empty() && !r) fflush(stdout), fprintf(stderr, "runtime error: %s\n", e.c_str()), r = 1;

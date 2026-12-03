@@ -2,7 +2,7 @@
   "project": "C",
   "bug": "type",
   "path": "on",
-  "file": "render.fut",
+  "file": "render.wika",
   "line": 101,
   "description": "tocEntry passes the Heading node h to slug(text: str) instead of h.text."
 }

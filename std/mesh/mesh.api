@@ -1,4 +1,4 @@
-// The public interface of package mesh 0.5.0 (mesh.fut), written by `fut api`. `fut test` fails while it is out of date.
+// The public interface of package mesh 0.5.0 (mesh.wika), written by `wika api`. `wika test` fails while it is out of date.
 
 // whether every triangle of meshlet i faces away from eye (its corners clockwise seen from there), by its cone: never
 // true of a meshlet whose normals spread past a half sphere

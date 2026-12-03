@@ -8,19 +8,19 @@
 //   execAll(cmds)     the processes at once; -> their results, in order
 //   readFile(path)    its text, or nil if there's no such file;  writeFile(path, text) makes the directories it needs
 //   env(name)         an environment variable, or nil;  environment() all of them, a map
-//   futPath()         the fut binary running this program (a tool or test runs it again)
+//   wikaPath()         the wika binary running this program (a tool or test runs it again)
 //   appendFile fileInfo makeDir removeFile realPath cwd   files and directories
 //   readLine()        stdin's next line;  printErr(v) as print, to stderr;  exit(code)
 //   startProcess(cmd) a process left running -> its pid; readOutput(pid) what it wrote since, waitProcess(pid) its end,
 //                     killProcess(pid, signal); processId(); waitSignal(names) the next of those signals;
 //                     with pipeInput: true, writeInput(pid, text) to its stdin and closeInput(pid) to end it
 // (time(), json() and parseJson() are in rt.cpp: the wasm build has them too)
-#include "fut.h"
+#include "wika.h"
 #define CURL_DISABLE_TYPECHECK  // (its checking macros would stand in for curl_easy_setopt, which is ours below)
 #include <curl/curl.h>
 #include <dlfcn.h>
-// libcurl, loaded the first time a request is made: linked, it would load CoreFoundation into every fut process,
-// about 8M instructions (a millisecond or two) at each start, which fut check and fut test mostly are.
+// libcurl, loaded the first time a request is made: linked, it would load CoreFoundation into every wika process,
+// about 8M instructions (a millisecond or two) at each start, which wika check and wika test mostly are.
 namespace lazycurl {
 struct Api {
   decltype(&::curl_easy_init) easy_init;
@@ -126,7 +126,7 @@ int onSocket(void*, curl_socket_t fd, curlsocktype) {
 #endif
   return CURL_SOCKOPT_OK;
 }
-// A request with its own copies of the strings: a thread can make it after the fut values are gone.
+// A request with its own copies of the strings: a thread can make it after the wika values are gone.
 struct Req {
   std::string url, method, body;
   bool hasBody = false;
@@ -173,7 +173,7 @@ void perform(const Req& q, Res& r, const std::atomic<bool>* cancel = nullptr) { 
   curl_slist_free_all(hs), curl_easy_cleanup(c);
 }
 }  // namespace
-// fut test's shared cache (testcache.cpp): one request, outside any program.
+// wika test's shared cache (testcache.cpp): one request, outside any program.
 bool httpCall(const std::string& method, const std::string& url, const std::string& body,
               const std::vector<std::pair<std::string, std::string>>& headers, long& status, std::string& out, std::string& err) {
   Req q{url, method, body, method == "PUT" || method == "POST", headers, 10, 5};
@@ -258,11 +258,11 @@ Cmd cmdOf(V v, const char* fn) {
 }
 // Starts c: stdin its input (or /dev/null; or, pipeInput, a pipe whose write end goes in *pipeIn), stdout and stderr pipes
 // whose read ends go in out and err. Only those fds reach it (so another process's pipe can't stay open in it), and
-// signals fut ignores are the default again in it. 0, or posix_spawn's error (why says what failed).
+// signals wika ignores are the default again in it. 0, or posix_spawn's error (why says what failed).
 int launch(const Cmd& c, pid_t& pid, int& out, int& err, std::string& why, bool searchPath, int* pipeIn = nullptr) {  // on any thread
   int in = -1;
   if (c.hasInput) {
-    char t[] = "/tmp/fut-exec-XXXXXX";
+    char t[] = "/tmp/wika-exec-XXXXXX";
     int fd = mkstemp(t);
     if (fd < 0) return why = "could not write the input", -1;
     unlink(t);
@@ -551,7 +551,7 @@ V n_waitSignal(V names) {
 }
 
 // ---- background calls: the work of `spawn fetch(...)` and the rest, on a thread of its own (isolate.cpp) ----
-// Arguments are checked and copied when the job is made; work() touches no fut value; result() runs on the joiner.
+// Arguments are checked and copied when the job is made; work() touches no wika value; result() runs on the joiner.
 template <class Q> void each(std::vector<Q>& qs, auto run) {  // each at once, on threads of their own
   if (qs.size() == 1) return run(0);
   std::vector<std::thread> ts;
@@ -690,7 +690,7 @@ V n_environment() {
     if (const char* eq = strchr(*e, '=')) mapPut(m, std::string_view(*e, eq - *e), str(eq + 1));
   return box(m);
 }
-V n_futPath() {
+V n_wikaPath() {
   std::string exe = exePath();
   return exe.empty() ? NIL : str(exe);
 }
@@ -810,8 +810,8 @@ bool runProcess(const RunSpec& q, ProcResult& r) {
   std::string path = q.file, tmp;
   const std::string* source = q.hasSource ? &q.source : nullptr;
   if (source) {
-    char t[] = "/tmp/fut-run-XXXXXX.fut";
-    int fd = mkstemps(t, 4);
+    char t[] = "/tmp/wika-run-XXXXXX.wika";
+    int fd = mkstemps(t, 5);
     if (fd < 0) return false;
     bool ok = write(fd, source->data(), source->size()) == (ssize_t)source->size();
     close(fd), path = tmp = t;
@@ -841,7 +841,7 @@ void sysPreload() { lazycurl::api(); }
 void sysInit() {
   native<n_fetch>("fetch"), native<n_fetchAll>("fetchAll"), native<n_exec>("exec"), native<n_execAll>("execAll");
   native<n_readFile>("readFile"), native<n_writeFile>("writeFile"), native<n_env>("env");
-  native<n_environment>("environment"), native<n_futPath>("futPath");
+  native<n_environment>("environment"), native<n_wikaPath>("wikaPath");
   native<n_appendFile>("appendFile"), native<n_makeDir>("makeDir"), native<n_removeFile>("removeFile");
   native<n_fileInfo>("fileInfo"), native<n_realPath>("realPath"), native<n_cwd>("cwd");
   native<n_readLine>("readLine"), native<+[](V code) -> V { n_exit(code); }>("exit"), native<n_printErr>("printErr");

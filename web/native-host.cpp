@@ -1,4 +1,4 @@
-// Node-API embedding for synchronous calls into a native Fut program.
+// Node-API embedding for synchronous calls into a native Wika program.
 #include "compile.h"
 #include <cmath>
 #include <mutex>
@@ -59,25 +59,25 @@ napi_value load(napi_env env, napi_callback_info info) {
   std::string path, std, error;
   if (napi_get_cb_info(env, info, &count, args, nullptr, nullptr) != napi_ok || count != 2 ||
       !stringArg(env, args[0], path) || !stringArg(env, args[1], std))
-    return fail(env, "load expects a Fut entry file and a standard library directory");
+    return fail(env, "load expects a Wika entry file and a standard library directory");
 
   std::unique_lock lock(runtimeMutex, std::try_to_lock);
   if (!lock || closed || (owner && owner != env))
-    return fail(env, "The native Fut runtime belongs to a single Node environment");
+    return fail(env, "The native Wika runtime belongs to a single Node environment");
   if (owner) {
-    if (loadedPath != path || loadedStd != std) return fail(env, "Only one Fut program can be loaded");
+    if (loadedPath != path || loadedStd != std) return fail(env, "Only one Wika program can be loaded");
   } else {
     if (napi_add_env_cleanup_hook(env, close, nullptr) != napi_ok)
-      return fail(env, "Could not register native Fut cleanup");
+      return fail(env, "Could not register native Wika cleanup");
     owner = env;
     try {
       stdRoot = canonicalPath(std);
       rtInit();
       auto program = compile(path, false, false);
-      if (!program.chunk) return fail(env, "Could not compile the Fut program");
+      if (!program.chunk) return fail(env, "Could not compile the Wika program");
       const bool ok = guardedCall([&] { vmCall(program.chunk); }, error);
       jitRetire((CodeUnit*)program.chunk);
-      if (!ok) return fail(env, error.empty() ? "Fut program initialization failed" : error.c_str());
+      if (!ok) return fail(env, error.empty() ? "Wika program initialization failed" : error.c_str());
       loadedPath = std::move(path);
       loadedStd = std::move(std);
     } catch (const std::exception& e) {
@@ -110,10 +110,10 @@ napi_value callWithBuffer(napi_env env, napi_callback_info info) {
 
   std::unique_lock lock(runtimeMutex, std::try_to_lock);
   if (!lock || closed || owner != env || loadedPath.empty())
-    return fail(env, "Load a Fut program in this Node environment before calling it");
+    return fail(env, "Load a Wika program in this Node environment before calling it");
   const int sym = symFind(name);
   Global* g = sym < 0 ? nullptr : fnNamed(sym);
-  if (!g || !is(box(g->o), K::Fn)) return fail(env, "Fut function not found");
+  if (!g || !is(box(g->o), K::Fn)) return fail(env, "Wika function not found");
   auto* fn = static_cast<Fn*>(g->o);
   if (fn->rest || static_cast<size_t>(fn->arity) != count - 1)
     return fail(env, "callWithBuffer needs the function's exact number of parameters");
@@ -127,7 +127,7 @@ napi_value callWithBuffer(napi_env env, napi_callback_info info) {
     result = vmEnter(fn->code, args);
   }, error);
   if (loan != NIL) releaseHostBytes(loan);
-  if (!ok) return fail(env, error.empty() ? "Fut call failed" : error.c_str());
+  if (!ok) return fail(env, error.empty() ? "Wika call failed" : error.c_str());
   if (!isNum(result)) return fail(env, "callWithBuffer requires a numeric result");
   napi_value number;
   napi_create_double(env, num(result), &number);
@@ -141,6 +141,6 @@ NAPI_MODULE_INIT() {
     {"callWithBuffer", nullptr, callWithBuffer},
   };
   if (napi_define_properties(env, exports, 2, methods) != napi_ok)
-    return fail(env, "Could not expose native Fut functions");
+    return fail(env, "Could not expose native Wika functions");
   return exports;
 }

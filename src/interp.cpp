@@ -1,8 +1,8 @@
-// An interpreter for the WebAssembly fut emits (wasm build, fut_init flag 4). A host that can't compile code (a
-// Cloudflare Worker) runs fut.wasm, which it can, and this runs each compiled function's body instead of installing
-// it as a module: one static Worker compiles and runs any fut source, with no deployment per program.
-//  - Table entries: C++ calls a fut function through its table slot, so each interpreted body gets one of NTRAMP
-//    static trampolines (wasm functions with the fut signature); jitCollect copies the trampoline into the body's
+// An interpreter for the WebAssembly wika emits (wasm build, wika_init flag 4). A host that can't compile code (a
+// Cloudflare Worker) runs wika.wasm, which it can, and this runs each compiled function's body instead of installing
+// it as a module: one static Worker compiles and runs any wika source, with no deployment per program.
+//  - Table entries: C++ calls a wika function through its table slot, so each interpreted body gets one of NTRAMP
+//    static trampolines (wasm functions with the wika signature); jitCollect copies the trampoline into the body's
 //    slot, and the trampoline runs body k. The interpreter calls everything (helpers, natives, other bodies) through
 //    the table, as the compiled code does.
 //  - Frames: the interpreter's C++ frames are on the shadow stack too, so the interpreted body's frame (SP - size, as
@@ -10,7 +10,7 @@
 //    stack pointer (before it calls C++) is ignored: the C++ it calls goes below the interpreter's frames anyway.
 //    Nothing here raises the stack pointer, which could put a callee's frame over a live one.
 //  - try_table: C++ here can't catch a wasm exception, so the body of a try_table runs inside try_call, a tiny static
-//    module the host instantiates (fut.js tryCallModule) that catches the fut tag and hands back its payload.
+//    module the host instantiates (wika.js tryCallModule) that catches the wika tag and hands back its payload.
 //  - Suspension (JSPI): the interpreter is wasm, so fibers, sleep() and fetch() suspend through it as through
 //    compiled code.
 // Only the scalar instructions the compiler emits are handled (plus the rest of the integer and f64 arithmetic);
@@ -27,7 +27,7 @@ using namespace wa;
 enum : uint8_t { THROW = 0x08, BR_TABLE = 0x0e, RETURN = 0x0f, TRUNC_SAT = 0xfc };
 bool interpMode;
 void* interpTop;  // the innermost interpreted frame (a Frame), for stack traces; each fiber keeps its own (wasm.cpp)
-u32 tryCallSlot;  // the host's try_call (also wasm.cpp's catchFut)
+u32 tryCallSlot;  // the host's try_call (also wasm.cpp's catchWika)
 
 bool interpSupportsOpcode(uint8_t op) {
   if ((op >= 0x28 && op <= 0x3e) || (op >= I32_EQZ && op <= 0x8a) ||
@@ -101,7 +101,7 @@ struct IFn {
   std::vector<WordLoad> wordLoads;      // predecoded addresses and conversions of WORD_LOAD
   std::vector<u32> branchTables;       // count, entries (label depths, jump indices, or PCs), then default
   std::vector<Jump> jumps;             // destinations for functions with no local catch
-  u32 slot = 0;                         // its table slot (line tables, fut_where)
+  u32 slot = 0;                         // its table slot (line tables, wika_where)
   bool ready = false;
 };
 constexpr int NTRAMP = 4096;  // the whole test suite needs under 1024 at once (retired bodies give theirs back)
@@ -110,7 +110,7 @@ std::vector<IFn*> fns(NTRAMP);  // by trampoline. A retired body is kept: it may
 std::vector<int> freeK;
 std::map<u32, int> kOfSlot;  // body slot -> trampoline
 
-[[noreturn]] void bad(const char* what, unsigned x) { fprintf(stderr, "fut interpreter: %s 0x%x\n", what, x), fflush(stderr), __builtin_trap(); }
+[[noreturn]] void bad(const char* what, unsigned x) { fprintf(stderr, "wika interpreter: %s 0x%x\n", what, x), fflush(stderr), __builtin_trap(); }
 inline u32 uleb(const uint8_t* c, u32& pc) {
   u32 v = 0;
   for (int s = 0;; s += 7) { uint8_t b = c[pc++]; v |= u32(b & 0x7f) << s; if (!(b & 0x80)) return v; }
@@ -543,7 +543,7 @@ void prepare(IFn& f) {  // the locals' count and the compact instructions, with 
 }
 
 // ---- calls through the table, by the callee's type ----
-using FutFn = L (*)(V*, void*, L, L, L, L);
+using WikaFn = L (*)(V*, void*, L, L, L, L);
 template <class R, class... P, size_t... N> L invoke(u32 slot, const L* a, std::index_sequence<N...>) {
   auto f = (R(*)(P...))(uintptr_t)slot;
   if constexpr (std::is_void_v<R>) return f((P)a[N]...), 0;
@@ -562,7 +562,7 @@ void callTypesInit() {
     for (auto& g : sigs) if (!strcmp(g.s, s)) return TypeCall{g.f, int(strchr(s, ':') - s), strchr(s, ':')[1] != 0};
     bad("no call for the signature of type", (unsigned)s[0]);
   };
-  types[0] = find(FUT_SIG);
+  types[0] = find(WIKA_SIG);
   for (int h = 0; h < NH; h++) types[1 + h] = find(HSIG[h]);
   types[1 + NH] = find("i:l");
 }
@@ -978,7 +978,7 @@ int run(Frame& fr, u32 pc, int base) {
             if (r != -2) return r;
             break;
           }
-          case THROW: {  // throw the Fut tag (the optimizer's rethrow path)
+          case THROW: {  // throw the Wika tag (the optimizer's rethrow path)
             fr.pc = f.side[pc - 1];
             u32 tag = uleb(c, pc);
             if (tag) bad("throw tag", tag);
@@ -1061,7 +1061,7 @@ void interpRetire(u32 slot) {
   if (it == kOfSlot.end()) return;
   freeK.push_back(it->second), kOfSlot.erase(it);  // (the body itself stays: see fns)
 }
-// The interpreted frames, innermost first, as fut_where describes them ("name (file:line)"), one per line.
+// The interpreted frames, innermost first, as wika_where describes them ("name (file:line)"), one per line.
 std::string interpTrace_(const char* (*where)(int slot, int off)) {
   std::string t;
   int n = 0;

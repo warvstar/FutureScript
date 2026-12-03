@@ -4,7 +4,7 @@
 // anyway. A frozen value already frozen is shared, not copied again; functions, classes and constant strings are
 // compiled code's (the image), and stay as they are. thaw(v) is the way back: a copy in the running isolate's heap
 // that it may change. docs/isolates.md, phase 7.
-#include "fut.h"
+#include "wika.h"
 #include <cstdarg>
 #include <unordered_map>
 
@@ -12,7 +12,7 @@ namespace {
 constexpr int MAX_DEPTH = 10000;
 bool image(Obj* o) { return gcInImage(o) && (o->kind == K::Fn || o->kind == K::Class || o->kind == K::Str); }
 
-// While freeze runs (no fut code does), bits of the header mark what it has visited: on the path from the root (a
+// While freeze runs (no wika code does), bits of the header mark what it has visited: on the path from the root (a
 // cycle if reached again), done, and reached more than once (whose copy is shared, as the original was).
 constexpr uint8_t PATH = 0x40, DONE = 0x20, TWICE = 0x10;
 

@@ -25,7 +25,7 @@ class H(BaseHTTPRequestHandler):
         first = msgs[0]["content"] if isinstance(msgs[0]["content"], str) else ""
         if "propose" in tools:
             out = reply([use("propose", {"tasks": [
-                {"title": f"module {k}", "detail": f"pub fn f{k}(x) returning x + {k}, with a test", "files": [f"src/m{k}.fut"]}
+                {"title": f"module {k}", "detail": f"pub fn f{k}(x) returning x + {k}, with a test", "files": [f"src/m{k}.wika"]}
                 for k in (1, 2)]})])
         elif "decide" in tools:
             out = reply([use("decide", {"decisions": [{"index": 0, "approve": True, "reason": "ok"},
@@ -40,10 +40,10 @@ class H(BaseHTTPRequestHandler):
             turns = sum(1 for m in msgs if m["role"] == "assistant")
             if turns == 0:
                 out = reply([{"type": "text", "text": "Writing it."},
-                             use("write", {"path": f"src/m{k}.fut", "content": f"pub fn f{k}(x) {{ return x + {k} }}\n"}, 1),
-                             use("write", {"path": f"tests/m{k}_test.fut",
-                                           "content": f'import "../src/m{k}.fut"\ntest "f{k}" {{ expect f{k}(1) == {1 + int(k)} }}\n'}, 2),
-                             use("edit", {"path": "all.fut", "old": "project\n", "new": f"project\nimport \"src/m{k}.fut\"\n"}, 3)])
+                             use("write", {"path": f"src/m{k}.wika", "content": f"pub fn f{k}(x) {{ return x + {k} }}\n"}, 1),
+                             use("write", {"path": f"tests/m{k}_test.wika",
+                                           "content": f'import "../src/m{k}.wika"\ntest "f{k}" {{ expect f{k}(1) == {1 + int(k)} }}\n'}, 2),
+                             use("edit", {"path": "all.wika", "old": "project\n", "new": f"project\nimport \"src/m{k}.wika\"\n"}, 3)])
             elif turns == 1:
                 out = reply([use("test", {}, 4), use("map", {}, 5)])
             elif turns == 2:

@@ -1,9 +1,9 @@
 #!/bin/sh
 # Runs swarm runs one after another (swarm/run.sh starts it): when a run ends and the dashboard picks the next
-# scenario, swarm.fut writes its name to build/swarm-next and exits, and this starts that run in a new directory.
+# scenario, swarm.wika writes its name to build/swarm-next and exits, and this starts that run in a new directory.
 # The key is read from $SWARM_KEY_FILE for each run, so it never sits in this script's environment.
 while true; do
-  SWARM_API_KEY="$(cat "$SWARM_KEY_FILE")" "$FUT" "$SWARM_ROOT/swarm/swarm.fut" >> "$SWARM_DIR/log.txt" 2>&1
+  SWARM_API_KEY="$(cat "$SWARM_KEY_FILE")" "$WIKA" "$SWARM_ROOT/swarm/swarm.wika" >> "$SWARM_DIR/log.txt" 2>&1
   NEXT="$SWARM_ROOT/build/swarm-next"
   [ -f "$NEXT" ] || exit 0
   SWARM_SCENARIO=$(cat "$NEXT")

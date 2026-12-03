@@ -1,6 +1,6 @@
-# fwebos: a small operating system for the web, written in fut
+# fwebos: a small operating system for the web, written in wika
 
-Build the core of a desktop operating system as a fut library, with thorough tests, then put a face on it in the browser. The core is:
+Build the core of a desktop operating system as a wika library, with thorough tests, then put a face on it in the browser. The core is:
 - an in-memory file system;
 - a shell language with pipes, redirection, variables, command substitution, arithmetic, `if`/`for`/`while` and background jobs;
 - about forty commands, with `grep` matching a small regular-expression language;
@@ -11,19 +11,19 @@ Build the core of a desktop operating system as a fut library, with thorough tes
 Everything runs on the virtual clock, so it is deterministic: the same calls give the same results every time. The rules below simplify real Unix on purpose. Where they differ, follow these rules exactly: hidden tests check outputs character by character.
 
 ## Scope (roughly in order)
-1. Text helpers and paths: splitting into lines and words, ASCII case, globs (`*` and `?`), path normalizing. Use `std/strings` and `std/lists` (see the fut reference) before writing your own.
+1. Text helpers and paths: splitting into lines and words, ASCII case, globs (`*` and `?`), path normalizing. Use `std/strings` and `std/lists` (see the wika reference) before writing your own.
 2. File system: directories and text files, path resolution, and `save`/`load`.
-3. Shell lexer and parser: words, quotes, expansions, redirections, pipelines, `&&`/`||`, `;`/`&`, `if`/`for`/`while`. Define the syntax tree once, in one module, as fut enums or records with fixed fields; every other module uses it.
+3. Shell lexer and parser: words, quotes, expansions, redirections, pipelines, `&&`/`||`, `;`/`&`, `if`/`for`/`while`. Define the syntax tree once, in one module, as wika enums or records with fixed fields; every other module uses it.
 4. The executor and the simple commands: `sh`, with the file commands, text commands and `test`.
 5. `grep` and its regular expressions.
 6. Arithmetic `$((...))` and command substitution `$(...)`.
 7. Jobs and the clock: `&`, `sleep`, `tick`, `jobs`, `ps`, `kill`, `wait`, `uptime`.
 8. Window manager: the `wm*` functions.
 9. Terminals: the `term*` functions, with line editing, history and completion.
-10. The desktop in the browser (`src/desktop.fut` with `std/ui`; see the last section), once 1 to 9 work.
+10. The desktop in the browser (`src/desktop.wika` with `std/ui`; see the last section), once 1 to 9 work.
 
 ## Public API (fixed: hidden tests are written against it)
-`src/os.fut` is the package root (`root src/os.fut` in fut.pkg). It makes these visible, directly or through `pub import`:
+`src/os.wika` is the package root (`root src/os.wika` in wika.pkg). It makes these visible, directly or through `pub import`:
 ```
 pub fn boot(): map                                    // a new OS
 pub fn sh(os: map, line: str): map                    // {out: str, err: str, code: num}, in session 0
@@ -47,7 +47,7 @@ pub fn termKeys(os: map, id: num, keys: list)
 pub fn termScreen(os: map, id: num): list             // rows strings, each exactly cols characters
 pub fn termCursor(os: map, id: num): map              // {row, col}, 0-based, on the screen
 ```
-`os` is mutable state: the functions change it in place. Don't name your own functions after fut builtins: `run`, `print` and `exec` are taken.
+`os` is mutable state: the functions change it in place. Don't name your own functions after wika builtins: `run`, `print` and `exec` are taken.
 
 ## File system
 - There are directories and text files. A file's content is a string. A new OS has the directories `/`, `/home`, `/home/user` and `/tmp`, and no files.
@@ -88,7 +88,7 @@ Words:
 - Command substitution runs the list in the same session, as a subshell: variable assignments and `cd` inside it don't change the session, but files do. Its err goes to the session's err. The result is its out with all trailing newlines removed.
 - Splitting: the results of unquoted `$NAME`, `${NAME}`, `$?`, `$(...)` and `$((...))` are split into separate words on spaces, tabs and newlines. Quoted ones are not split. A word made only of unquoted expansions that come out empty disappears. `""` and `''` are empty words.
 - Tilde: an unquoted `~` at the start of a word, followed by `/` or the end of the word, is replaced by `$HOME`.
-- Globs: an unquoted `*` or `?` that appears literally in the source (not one that came from an expansion) makes the word a pattern. `*` matches any run of characters and `?` matches one character. Only the last path part may hold glob characters (`src/*.fut` works; `*/x` doesn't need to). The pattern matches the names in its directory, except names starting with `.`, unless the pattern starts with `.`. The matches replace the word, sorted, each as the directory part as written plus the name. With no match, the word stays as written.
+- Globs: an unquoted `*` or `?` that appears literally in the source (not one that came from an expansion) makes the word a pattern. `*` matches any run of characters and `?` matches one character. Only the last path part may hold glob characters (`src/*.wika` works; `*/x` doesn't need to). The pattern matches the names in its directory, except names starting with `.`, unless the pattern starts with `.`. The matches replace the word, sorted, each as the directory part as written plus the name. With no match, the word stays as written.
 
 Arithmetic, in `$((EXPR))`:
 - Integers, `+ - * / %`, unary `-`, and parentheses, with the usual precedence. Operators of equal precedence group left to right.
@@ -156,7 +156,7 @@ The OS has a virtual clock in milliseconds, starting at 0. Nothing moves it but 
 - When a job finishes, it prints on its session's out `[N] Done\tTEXT` if its status was 0, else `[N] Exit S\tTEXT`.
 - `sleep S` in the foreground moves the clock by S seconds (S·1000 rounded to whole milliseconds). `tick(os, ms)` moves it by ms and returns what session 0's jobs wrote. What session 0's jobs write outside `sh` and `tick` calls (say, while a terminal command sleeps) is dropped.
 - `wait`: moves the clock to the next wake time, again and again, until no jobs are left. `wait %N` or `wait PID`: until that job is done (immediately if it already is, or never existed). In a job, `wait` does nothing.
-- A job is code paused in the middle of running (inside a `for` loop, a `$(...)`, a sourced file). fut's fibers fit: `yield` works from any call depth (see the fut reference).
+- A job is code paused in the middle of running (inside a `for` loop, a `$(...)`, a sourced file). wika's fibers fit: `yield` works from any call depth (see the wika reference).
 - `jobs`: `[N] Running\tTEXT` for each live job, by number.
 - `ps`: `PID\tSTAT\tCMD`, then `1\tR\tsh`, then each live job's `PID\tSTAT\tTEXT` by pid, STAT being `R` if its wake time is at or before now and `S` if it's sleeping.
 - `kill PID...` or `kill %N...`: ends each job and prints `[N] Terminated\tTEXT` on out. Error: `kill: X: No such process` (the others are still killed; status 1).
@@ -208,7 +208,7 @@ A terminal is a screen of cols by rows characters, a session, a scrollback and a
 - Jobs started in a terminal write to its scrollback, when they run.
 
 ## The desktop (scope item 10)
-`src/desktop.fut` draws the OS with `std/ui`, so that `fut` can serve it in the browser:
+`src/desktop.wika` draws the OS with `std/ui`, so that `wika` can serve it in the browser:
 - a desktop with a launcher and a taskbar listing windows (click to focus, or to un-minimize);
 - windows from `wmList`, with title bars that can be dragged and close, minimize and maximize buttons;
 - terminal windows showing `termScreen` with a cursor, taking keys;
@@ -217,6 +217,6 @@ A terminal is a screen of cols by rows characters, a session, a scrollback and a
 Put the logic (layouts, hit tests, what a key does) in pure functions with tests. The view code should only draw what they return.
 
 ## Layout
-- `src/*.fut` holds the modules. `src/os.fut` is the entry and makes the public API visible.
-- `tests/*_test.fut` hold the tests. Each imports what it tests with a relative path (`import "../src/fs.fut"`).
-- `all.fut` imports every module (`import "src/x.fut"`), so `fut map all.fut` shows the whole project. Keep it current.
+- `src/*.wika` holds the modules. `src/os.wika` is the entry and makes the public API visible.
+- `tests/*_test.wika` hold the tests. Each imports what it tests with a relative path (`import "../src/fs.wika"`).
+- `all.wika` imports every module (`import "src/x.wika"`), so `wika map all.wika` shows the whole project. Keep it current.

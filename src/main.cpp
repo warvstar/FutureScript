@@ -17,9 +17,9 @@
 extern char** environ;
 int lspCommand();
 
-// The standard library: $FUT_STD, else std/ beside the directory holding this binary (build/fut -> std/).
+// The standard library: $WIKA_STD, else std/ beside the directory holding this binary (build/wika -> std/).
 static void findStd() {
-  if (const char* e = getenv("FUT_STD"); e && *e) return void(stdRoot = canonicalPath(e));
+  if (const char* e = getenv("WIKA_STD"); e && *e) return void(stdRoot = canonicalPath(e));
   std::string d = exePath();
   if (d.empty()) return;
   d = d.substr(0, d.rfind('/'));
@@ -43,7 +43,7 @@ static Compiled load(bool reload) {
   try {
     Compiled c = compile(path, reload, false);
     pthread_mutex_lock(&watchMu), watched = c.files, pthread_mutex_unlock(&watchMu);
-    if (reload) fprintf(stderr, "[fut] %s (%.2f ms, %zu KB code)\n", c.log.c_str(), (now() - t0) * 1e3, jitLive() >> 10);
+    if (reload) fprintf(stderr, "[wika] %s (%.2f ms, %zu KB code)\n", c.log.c_str(), (now() - t0) * 1e3, jitLive() >> 10);
     return c;
   } catch (std::exception& e) {
     fflush(stdout);
@@ -75,7 +75,7 @@ static int finish(int st, std::string* to = nullptr) {
 static int start(Compiled& c) {  // run the top level, then main() (rerun when a reload changes it)
   int st = run(c.chunk);
   jitRetire((CodeUnit*)c.chunk), inMain = true;
-  for (Global* m; !st && (m = fnNamed(S_main)) && (st = run(m->stub)) == 2; st = 0) fputs("[fut] main() changed: restarting it\n", stderr);
+  for (Global* m; !st && (m = fnNamed(S_main)) && (st = run(m->stub)) == 2; st = 0) fputs("[wika] main() changed: restarting it\n", stderr);
   inMain = false;
   return finish(st);
 }
@@ -123,7 +123,7 @@ static int startIsolates(Compiled& c, int n) {  // the program: its top level, t
   jitRetire((CodeUnit*)c.chunk);
   fwrite(jobs[0].out.data(), 1, jobs[0].out.size(), stdout), fflush(stdout);
   if (jobs[0].st) fprintf(stderr, "runtime error: %s", jobs[0].err.c_str());
-  if (std::string d = differs(jobs); !d.empty()) return fprintf(stderr, "[fut] %s\n", d.c_str()), 1;
+  if (std::string d = differs(jobs); !d.empty()) return fprintf(stderr, "[wika] %s\n", d.c_str()), 1;
   return jobs[0].st ? 1 : 0;
 }
 
@@ -156,7 +156,7 @@ static void evalInbox() {
 }
 // -w: after a reload, the tests it may have changed the outcome of (Compiled::rerun), each in the program as it now
 // is and in a transaction that is rolled back, so the program goes on as if they had not run. A test that does what
-// a rollback can't undo (writes a file, starts an isolate) is left to fut test.
+// a rollback can't undo (writes a file, starts an isolate) is left to wika test.
 static void retest(const Compiled& c) {
   if (c.rerun.empty()) return;
   retestBegin();
@@ -210,7 +210,7 @@ static void hotReload() {
   if (!st && stopped) failed = isolatesParts(c.chunk, hook);
   jitRetire((CodeUnit*)c.chunk);
   if (st || !failed.empty()) {
-    if (!failed.empty()) fprintf(stderr, "[fut] reload failed in %s\n", failed.c_str());
+    if (!failed.empty()) fprintf(stderr, "[wika] reload failed in %s\n", failed.c_str());
     rollbackReload(c.newVars);  // aborts the transaction, reverts the code, says how it went
     if (stopped) isolatesSync(), isolatesVerdict(false);
     return;
@@ -241,7 +241,7 @@ static bool preflight, bindOnly;
 static int childTest = -1, childFd = -1;
 static TestRun childOpts;
 static int jobOverride;
-static const char* cacheOverride;  // fut test --cache
+static const char* cacheOverride;  // wika test --cache
 struct TestSettings {
   int jobs = 1;
   bool deferred = false;
@@ -256,7 +256,7 @@ static TestSettings testSettings() {
   TestSettings settings;
   const Package* pkg = packageOf(path);
   std::string config;
-  if (pkg && readFile(pkg->dir + "/fut.test", config)) {
+  if (pkg && readFile(pkg->dir + "/wika.test", config)) {
     std::istringstream lines(config);
     std::string line;
     for (int n = 1; std::getline(lines, line); n++) {
@@ -273,7 +273,7 @@ static TestSettings testSettings() {
           continue;
         }
       }
-      compileFail(pkg->dir + "/fut.test:" + std::to_string(n) + ": error: expected jobs auto, jobs <positive count>, native-libraries on-call, or cache <directory or URL>", false);
+      compileFail(pkg->dir + "/wika.test:" + std::to_string(n) + ": error: expected jobs auto, jobs <positive count>, native-libraries on-call, or cache <directory or URL>", false);
     }
   }
   if (jobOverride) settings.jobs = jobOverride;
@@ -315,10 +315,10 @@ static int prepareNativeTests(bool runTop) {
   fflush(nullptr);
   pid_t pid;
   if (posix_spawn(&pid, cmd.exe, nullptr, nullptr, cmd.args, environ))
-    return fputs("fut test: cannot start the native test process\n", stderr), 2;
+    return fputs("wika test: cannot start the native test process\n", stderr), 2;
   int st;
   while (waitpid(pid, &st, 0) < 0) if (errno != EINTR) return 2;
-  if (!WIFEXITED(st)) return fputs("fut test: native initialization crashed\n", stderr), 2;
+  if (!WIFEXITED(st)) return fputs("wika test: native initialization crashed\n", stderr), 2;
   return WEXITSTATUS(st);
 }
 static bool writeAll(int fd, const std::string& s) {
@@ -394,7 +394,7 @@ struct TestResult {
   bool done = false;
 };
 // Only the parent launches jobs. A forked test inherits the compiled program and top level as before. Warm processes
-// (warm: no C libraries, no FUT_TEST_FORK) run the tests a rollback can undo, each test it can't in a process of its
+// (warm: no C libraries, no WIKA_TEST_FORK) run the tests a rollback can undo, each test it can't in a process of its
 // own. Each warm process has up to AHEAD tests handed to it at once, so it goes from one to the next without waiting.
 static void runProcesses(const std::vector<TestCase>& tests, int limit, const TestRun& opts, bool fresh, void* nativeTop, bool warm) {
   constexpr size_t AHEAD = 64;
@@ -584,14 +584,14 @@ static void runProcesses(const std::vector<TestCase>& tests, int limit, const Te
   }
   signal(SIGPIPE, pipeWas), testsBatched(false);
 }
-// fut test: the top level runs once, then each `test` block in order (main() is not called), each in its own process.
+// wika test: the top level runs once, then each `test` block in order (main() is not called), each in its own process.
 static char** mainArgv;
 static int runTests(const TestRun& o) {
   testsBegin(o);
-  if (childTest < 0 && !preflight && !getenv("FUT_JIT_MB"))  // out of room compiling: again, with all of it
+  if (childTest < 0 && !preflight && !getenv("WIKA_JIT_MB"))  // out of room compiling: again, with all of it
     jitFull = [] {
       std::string exe = exePath();
-      if (!exe.empty()) fflush(nullptr), setenv("FUT_JIT_MB", "128", 1), execv(exe.c_str(), mainArgv);
+      if (!exe.empty()) fflush(nullptr), setenv("WIKA_JIT_MB", "128", 1), execv(exe.c_str(), mainArgv);
     };
   // Keep native libraries and their constructors out of the forking process. A fresh exec validates
   // every binding and runs the real top level; a test that touches the host execs before doing so.
@@ -600,7 +600,7 @@ static int runTests(const TestRun& o) {
   try {
     if (childTest < 0 && !preflight && !o.isolates) settings = testSettings();
     deferTestLibraries = settings.deferred;
-    const char* env = getenv("FUT_TEST_CACHE");
+    const char* env = getenv("WIKA_TEST_CACHE");
     std::string shared = cacheOverride ? cacheOverride : env && *env ? env : settings.cache;
     if (childTest < 0 && !preflight && shared != "none") traceShared(shared);
     c = compile(path, false, false, nullptr, true);
@@ -658,13 +658,13 @@ static int runTests(const TestRun& o) {
   // forked from one with threads: a program that may fetch or open a window has it loaded here, before the forks.
   for (const char* f : {"fetch", "fetchAll", "window"})
     if (traceNames(f)) { sysPreload(); break; }
-  bool warm = !fresh && !hasTestLibraries && !getenv("FUT_TEST_FORK");
+  bool warm = !fresh && !hasTestLibraries && !getenv("WIKA_TEST_FORK");
   runProcesses(c.tests, settings.jobs, o, fresh, hasTestLibraries ? c.chunk : nullptr, warm);
   jitRetire((CodeUnit*)c.chunk);
   errSink = nullptr;
   return api(testsEnd());
 }
-// fut api [--check] file.fut: write (or with --check, just report) the .api file of each file it compiles
+// wika api [--check] file.wika: write (or with --check, just report) the .api file of each file it compiles
 static int apiCommand(bool check) {
   Compiled c;
   try {
@@ -673,36 +673,36 @@ static int apiCommand(bool check) {
   if (check) return reportInterfaces(checkInterfaces(c), false, path) ? 1 : 0;
   return writeInterfaces(c, path) < 0 ? 1 : 0;  // a breaking change without a version bump is held back
 }
-// fut init [dir]: a new package in dir (default: here), named after it: fut.pkg, <name>.fut with a pub function, main
-// and a test, its .api, and .fut-cache/ in .gitignore. Nothing is overwritten: if a file it would write exists, it
+// wika init [dir]: a new package in dir (default: here), named after it: wika.pkg, <name>.wika with a pub function, main
+// and a test, its .api, and .wika-cache/ in .gitignore. Nothing is overwritten: if a file it would write exists, it
 // writes none. (.gitignore is appended to.)
 static int initCommand(int argc, char** argv) {
-  if (argc > 3 || (argc == 3 && argv[2][0] == '-')) return fputs("usage: fut init [dir]\n", stderr), 2;
+  if (argc > 3 || (argc == 3 && argv[2][0] == '-')) return fputs("usage: wika init [dir]\n", stderr), 2;
   std::string dir = argc == 3 ? argv[2] : ".";
   while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
   for (size_t i = 1; i <= dir.size(); i++)  // make dir and its parents
     if ((i == dir.size() || dir[i] == '/') && mkdir(dir.substr(0, i).c_str(), 0755) && errno != EEXIST)
-      return fprintf(stderr, "fut init: could not make %s: %s\n", dir.substr(0, i).c_str(), strerror(errno)), 1;
+      return fprintf(stderr, "wika init: could not make %s: %s\n", dir.substr(0, i).c_str(), strerror(errno)), 1;
   std::string abs = canonicalPath(dir), name = abs.substr(abs.rfind('/') + 1);
   for (char& c : name) if (!isalnum((unsigned char)c) && c != '_') c = '_';  // my-app -> my_app: a name is an identifier
   if (name.empty() || isdigit((unsigned char)name[0])) name = "_" + name;
-  std::string at = dir == "." ? "" : dir + "/", root = at + name + ".fut";
-  for (std::string f : {at + "fut.pkg", root, at + name + ".api"})
-    if (struct stat st; !stat(f.c_str(), &st)) return fprintf(stderr, "fut init: %s already exists, so nothing was written\n", f.c_str()), 1;
+  std::string at = dir == "." ? "" : dir + "/", root = at + name + ".wika";
+  for (std::string f : {at + "wika.pkg", root, at + name + ".api"})
+    if (struct stat st; !stat(f.c_str(), &st)) return fprintf(stderr, "wika init: %s already exists, so nothing was written\n", f.c_str()), 1;
   std::string pkg = "name " + name + "\nversion 0.1.0\n";
-  std::string src = "// " + name + ": `fut " + name + ".fut` runs main, `fut -w " + name + ".fut` reloads it on save, `fut test " + name +
-                    ".fut` runs the tests.\n// pub names are the package's interface, kept in " + name + ".api: `fut api " + name +
-                    ".fut` updates it when they change.\n\n"
+  std::string src = "// " + name + ": `wika " + name + ".wika` runs main, `wika -w " + name + ".wika` reloads it on save, `wika test " + name +
+                    ".wika` runs the tests.\n// pub names are the package's interface, kept in " + name + ".api: `wika api " + name +
+                    ".wika` updates it when they change.\n\n"
                     "pub fn greet(who: str): str { return \"hello, {who}\" }\n\n"
                     "fn main() {\n  print(greet(\"world\"))\n}\n\n"
-                    "test \"greet\" {\n  expect greet(\"fut\") == \"hello, fut\"\n}\n";
-  if (!saveFile(at + "fut.pkg", &pkg) || !saveFile(root, &src)) return fprintf(stderr, "fut init: could not write in %s: %s\n", abs.c_str(), strerror(errno)), 1;
-  printf("created %sfut.pkg\ncreated %s\n", at.c_str(), root.c_str());
+                    "test \"greet\" {\n  expect greet(\"wika\") == \"hello, wika\"\n}\n";
+  if (!saveFile(at + "wika.pkg", &pkg) || !saveFile(root, &src)) return fprintf(stderr, "wika init: could not write in %s: %s\n", abs.c_str(), strerror(errno)), 1;
+  printf("created %swika.pkg\ncreated %s\n", at.c_str(), root.c_str());
   std::string ignore, gi = at + ".gitignore";
   bool had = readFile(gi, ignore);
-  if (ignore.find(".fut-cache") == std::string::npos) {  // `fut test --changed` keeps its cache there
-    ignore += (ignore.empty() || ignore.back() == '\n' ? "" : "\n") + std::string(".fut-cache/\n");
-    if (saveFile(gi, &ignore)) printf("%s %s\n", had ? "added .fut-cache/ to" : "created", gi.c_str());
+  if (ignore.find(".wika-cache") == std::string::npos) {  // `wika test --changed` keeps its cache there
+    ignore += (ignore.empty() || ignore.back() == '\n' ? "" : "\n") + std::string(".wika-cache/\n");
+    if (saveFile(gi, &ignore)) printf("%s %s\n", had ? "added .wika-cache/ to" : "created", gi.c_str());
   }
   path = root;
   rtInit();
@@ -710,11 +710,11 @@ static int initCommand(int argc, char** argv) {
     for (auto& is : checkInterfaces(compile(path, false, false)))
       if (saveFile(is.api, &is.want)) printf("created %s%s\n", at.c_str(), is.api.substr(is.api.rfind('/') + 1).c_str());
   } catch (std::exception& e) { return fprintf(stderr, "%s\n", e.what()), 1; }
-  printf("\n%s  fut %s.fut         run it\n  fut test %s.fut    test it\n", dir == "." ? "" : ("  cd " + dir + "\n").c_str(), name.c_str(), name.c_str());
+  printf("\n%s  wika %s.wika         run it\n  wika test %s.wika    test it\n", dir == "." ? "" : ("  cd " + dir + "\n").c_str(), name.c_str(), name.c_str());
   return 0;
 }
 
-// fut map [--pub] [--json] [--effects] [--gpu] [--profile run.prof] [--budget n] file.fut [name...]: the packages, files
+// wika map [--pub] [--json] [--effects] [--gpu] [--profile run.prof] [--budget n] file.wika [name...]: the packages, files
 // and declarations the program uses (--gpu: and which functions are, or could be, gpu fns; --profile: their counts)
 static int mapCommand(bool pubOnly, bool json, bool effects, long budget, const std::string& query) {
   Compiled c;
@@ -725,9 +725,9 @@ static int mapCommand(bool pubOnly, bool json, bool effects, long budget, const 
     c = programFromSource(path);
     fflush(stdout), fprintf(stderr, "%s\n", e.what());
     if (c.sources.empty()) return 2;
-    std::string note = "it doesn't compile (fut check " + path + " lists why), so this map is read from the source alone: it may miss files a broken import names" +
+    std::string note = "it doesn't compile (wika check " + path + " lists why), so this map is read from the source alone: it may miss files a broken import names" +
                        (effects ? ", and --effects needs a program that compiles" : "");
-    if (json) fprintf(stderr, "fut map: %s\n", note.c_str());
+    if (json) fprintf(stderr, "wika map: %s\n", note.c_str());
     else printf("// %s\n", note.c_str());
   }
   return printMap(c, pubOnly, json, query, path, budget) || query.empty() ? 0 : (fprintf(stderr, "nothing matches '%s'\n", query.c_str()), 1);
@@ -743,7 +743,7 @@ static int repl() {
   }
 }
 static int dumpAsm() {  // assemble the emitted words with clang and disassemble with otool
-  std::string listing = ".text\n", tmp = "/tmp/fut-asm-" + std::to_string(getpid());
+  std::string listing = ".text\n", tmp = "/tmp/wika-asm-" + std::to_string(getpid());
   asmListing = &listing;
   Compiled c = load(false);
   asmListing = nullptr;
@@ -754,17 +754,17 @@ static int dumpAsm() {  // assemble the emitted words with clang and disassemble
   return system(cmd.c_str()) ? 1 : 0;
 }
 
-// fut worker ...: Cloudflare Worker bundles, made by web/worker.mjs (Node) next to this binary's build/ directory
+// wika worker ...: Cloudflare Worker bundles, made by web/worker.mjs (Node) next to this binary's build/ directory
 static int workerCommand(int argc, char** argv) {
   std::string script = exePath();
-  if (script.empty()) return fputs("fut worker: cannot find the fut binary\n", stderr), 2;
-  for (int up = 0; up < 2; up++) script = script.substr(0, script.rfind('/'));  // build/fut -> the repository
+  if (script.empty()) return fputs("wika worker: cannot find the wika binary\n", stderr), 2;
+  for (int up = 0; up < 2; up++) script = script.substr(0, script.rfind('/'));  // build/wika -> the repository
   script += "/web/worker.mjs";
   std::vector<char*> av{(char*)"node", script.data()};
   for (int i = 2; i < argc; i++) av.push_back(argv[i]);
   av.push_back(nullptr);
   execvp("node", av.data());
-  return fprintf(stderr, "fut worker: cannot run node (%s): it runs %s\n", strerror(errno), script.c_str()), 2;
+  return fprintf(stderr, "wika worker: cannot run node (%s): it runs %s\n", strerror(errno), script.c_str()), 2;
 }
 
 // A crash still writes what the program printed (stdout is fully buffered, for speed): flush, unless another thread
@@ -783,26 +783,26 @@ static void onCrash() {
   for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) sigaction(sig, &sa, nullptr);
 }
 
-// fut --publish dir file.fut: compile the program into a chain of patches in dir, which fut-run dir (or fut --patch
-// dir, or an app's fut-run) follows (patch.cpp): dir/chain, a new id each time this starts, then 0.patch, and another
+// wika --publish dir file.wika: compile the program into a chain of patches in dir, which wika-run dir (or wika --patch
+// dir, or an app's wika-run) follows (patch.cpp): dir/chain, a new id each time this starts, then 0.patch, and another
 // patch each time the program's files change (a failed compile's too: it changes state; the client runs nothing of
 // it). Each lands whole (written beside, then renamed). If the first compile fails, this starts again, from nothing,
 // once the files change: a chain starts from a program that compiled.
 static int publish(const std::string& dir, char** argv) {
   namespace fs = std::filesystem;
   std::string self = exePath();
-  if (self.empty()) return fputs("fut --publish: where is this binary?\n", stderr), 1;
+  if (self.empty()) return fputs("wika --publish: where is this binary?\n", stderr), 1;
   patchLayout(), rtInit(), patchBegin();
   watched = {path};
   auto changed = [] { for (long long t = stamp(); stamp() == t;) usleep(100000); usleep(30000); };
   Compiled c = load(false);
-  if (!c.chunk) return fputs("[fut] waiting for changes...\n", stderr), changed(), execv(self.c_str(), argv), perror("fut: execv"), 1;
+  if (!c.chunk) return fputs("[wika] waiting for changes...\n", stderr), changed(), execv(self.c_str(), argv), perror("wika: execv"), 1;
   std::error_code ec;
   fs::create_directories(dir, ec);
   for (auto& e : fs::directory_iterator(dir, ec)) if (e.path().extension() == ".patch") fs::remove(e.path(), ec);
   auto land = [&](const std::string& name, const std::string& text) {  // whole, or not at all
     std::string at = dir + "/" + name, tmp = at + ".part";
-    if (!saveFile(tmp, &text) || rename(tmp.c_str(), at.c_str())) fprintf(stderr, "fut --publish: cannot write %s\n", at.c_str()), exit(1);
+    if (!saveFile(tmp, &text) || rename(tmp.c_str(), at.c_str())) fprintf(stderr, "wika --publish: cannot write %s\n", at.c_str()), exit(1);
   };
   uint8_t r[12];
   arc4random_buf(r, sizeof r);
@@ -811,17 +811,17 @@ static int publish(const std::string& dir, char** argv) {
   land("chain", id);
   for (int k = 0;; k++) {
     std::string tmp = dir + "/" + std::to_string(k) + ".patch.part", text;
-    if (!patchSave(tmp, c) || !readFile(tmp, text)) return fprintf(stderr, "fut --publish: cannot write %s\n", tmp.c_str()), 1;
+    if (!patchSave(tmp, c) || !readFile(tmp, text)) return fprintf(stderr, "wika --publish: cannot write %s\n", tmp.c_str()), 1;
     land(std::to_string(k) + ".patch", text);
-    fprintf(stderr, "[fut] %s/%d.patch (%zu KB)%s\n", dir.c_str(), k, text.size() >> 10, c.chunk ? "" : ": a failed compile's state");
+    fprintf(stderr, "[wika] %s/%d.patch (%zu KB)%s\n", dir.c_str(), k, text.size() >> 10, c.chunk ? "" : ": a failed compile's state");
     changed();
     c = load(true);
   }
 }
 
-// fut bundle [-o App.app] file.fut: a macOS app that runs the program without its sources. Contents/MacOS has
-// build/fut-run (as the app's name) and the libraries the program's externs use, each with its companions beside it
-// (name_*.dylib, which a library may load itself: libfutgpu.dylib's libfutgpu_dawn.dylib); Contents/Resources has
+// wika bundle [-o App.app] file.wika: a macOS app that runs the program without its sources. Contents/MacOS has
+// build/wika-run (as the app's name) and the libraries the program's externs use, each with its companions beside it
+// (name_*.dylib, which a library may load itself: libwikagpu.dylib's libwikagpu_dawn.dylib); Contents/Resources has
 // the program, compiled (app.patch: see patch.cpp). System libraries, and those the binary loads itself, stay out.
 std::vector<std::string> patchLibraries();  // patch.cpp
 static int bundleCommand(int argc, char** argv) {
@@ -830,17 +830,17 @@ static int bundleCommand(int argc, char** argv) {
   for (int i = 2; i < argc; i++) {
     std::string a = argv[i];
     if (a == "-o" && i + 1 < argc) out = argv[++i];
-    else if (a[0] == '-' || !path.empty()) return fputs("usage: fut bundle [-o App.app] file.fut\n", stderr), 2;
+    else if (a[0] == '-' || !path.empty()) return fputs("usage: wika bundle [-o App.app] file.wika\n", stderr), 2;
     else path = a;
   }
-  if (path.empty()) return fputs("usage: fut bundle [-o App.app] file.fut\n", stderr), 2;
+  if (path.empty()) return fputs("usage: wika bundle [-o App.app] file.wika\n", stderr), 2;
   std::string self = exePath();
-  if (self.empty()) return fputs("fut bundle: where is this binary?\n", stderr), 1;
-  fs::path me = self, runner = me.parent_path() / ("fut-run" + me.filename().string().substr(3));  // (fut-debug: fut-run-debug)
-  if (!fs::exists(runner)) return fprintf(stderr, "fut bundle: no %s (python3 build.py builds it)\n", runner.c_str()), 1;
+  if (self.empty()) return fputs("wika bundle: where is this binary?\n", stderr), 1;
+  fs::path me = self, runner = me.parent_path() / ("wika-run" + me.filename().string().substr(4));  // (wika-debug: wika-run-debug)
+  if (!fs::exists(runner)) return fprintf(stderr, "wika bundle: no %s (python3 build.py builds it)\n", runner.c_str()), 1;
   std::string name = fs::path(path).stem().string();
   fs::path app = out.empty() ? fs::path(name + ".app") : fs::path(out);
-  if (fs::exists(app) && !fs::exists(app / "Contents" / "Info.plist")) return fprintf(stderr, "fut bundle: %s exists and is no app\n", app.c_str()), 1;
+  if (fs::exists(app) && !fs::exists(app / "Contents" / "Info.plist")) return fprintf(stderr, "wika bundle: %s exists and is no app\n", app.c_str()), 1;
   patchLayout(), rtInit(), patchBegin();
   watched = {path};
   Compiled c = load(false);
@@ -848,12 +848,12 @@ static int bundleCommand(int argc, char** argv) {
   fs::path bin = app / "Contents" / "MacOS", res = app / "Contents" / "Resources";
   std::error_code ec;
   fs::create_directories(bin, ec), fs::create_directories(res, ec);
-  if (ec) return fprintf(stderr, "fut bundle: %s: %s\n", app.c_str(), ec.message().c_str()), 1;
-  if (!patchSave(res / "app.patch", c)) return fprintf(stderr, "fut bundle: cannot write %s\n", (res / "app.patch").c_str()), 1;
+  if (ec) return fprintf(stderr, "wika bundle: %s: %s\n", app.c_str(), ec.message().c_str()), 1;
+  if (!patchSave(res / "app.patch", c)) return fprintf(stderr, "wika bundle: cannot write %s\n", (res / "app.patch").c_str()), 1;
   auto copy = [&](const fs::path& from, const fs::path& to) {
     fs::copy_file(from, to, fs::copy_options::overwrite_existing, ec);
     if (!ec) fs::permissions(to, fs::status(from).permissions(), ec);
-    if (ec) fprintf(stderr, "fut bundle: %s: %s\n", from.c_str(), ec.message().c_str());
+    if (ec) fprintf(stderr, "wika bundle: %s: %s\n", from.c_str(), ec.message().c_str());
     return !ec;
   };
   if (!copy(runner, bin / name)) return 1;
@@ -868,10 +868,10 @@ static int bundleCommand(int argc, char** argv) {
   std::string id;
   for (char ch : name) id += isalnum((unsigned char)ch) || ch == '-' ? ch : '-';
   std::string plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-                      "<plist version=\"1.0\"><dict>\n  <key>CFBundleExecutable</key><string>" + name + "</string>\n  <key>CFBundleIdentifier</key><string>dev.fut." + id +
+                      "<plist version=\"1.0\"><dict>\n  <key>CFBundleExecutable</key><string>" + name + "</string>\n  <key>CFBundleIdentifier</key><string>dev.wika." + id +
                       "</string>\n  <key>CFBundleName</key><string>" + name + "</string>\n  <key>CFBundlePackageType</key><string>APPL</string>\n"
                       "  <key>CFBundleShortVersionString</key><string>1.0</string>\n  <key>NSHighResolutionCapable</key><true/>\n</dict></plist>\n";
-  if (!saveFile(app / "Contents" / "Info.plist", &plist)) return fprintf(stderr, "fut bundle: cannot write Info.plist\n"), 1;
+  if (!saveFile(app / "Contents" / "Info.plist", &plist)) return fprintf(stderr, "wika bundle: cannot write Info.plist\n"), 1;
   printf("%s: %s, its patch (%ju KB)%s\n", app.c_str(), name.c_str(), (uintmax_t)fs::file_size(res / "app.patch") >> 10, libs.empty() ? "" : " and its libraries:");
   for (auto& l : libs) printf("  %s\n", fs::path(l).filename().c_str());
   return 0;
@@ -888,7 +888,7 @@ static int inspectCommand(int argc, char** argv, bool refs) {
     else return fprintf(stderr, "unknown option: %s\n", argv[i]), 2;
   }
   if (args.size() != (refs ? 2u : 1u))
-    return fputs(refs ? "usage: fut refs file.fut Class.field [--writes]\n" : "usage: fut check [--fix] file.fut\n", stderr), 2;
+    return fputs(refs ? "usage: wika refs file.wika Class.field [--writes]\n" : "usage: wika check [--fix] file.wika\n", stderr), 2;
   rtInit();
   CompileCheck::Buffers buffers;
   CompileCheck check{buffers};
@@ -905,7 +905,7 @@ static int inspectCommand(int argc, char** argv, bool refs) {
   }
   for (auto& [path, at] : fixes) {
     std::string text;
-    if (!readFile(path, text)) return fprintf(stderr, "fut check --fix: can't read %s\n", path.c_str()), 1;
+    if (!readFile(path, text)) return fprintf(stderr, "wika check --fix: can't read %s\n", path.c_str()), 1;
     std::vector<size_t> starts{0};
     for (size_t i = 0; i < text.size(); i++) if (text[i] == '\n') starts.push_back(i + 1);
     std::vector<size_t> offs;
@@ -917,7 +917,7 @@ static int inspectCommand(int argc, char** argv, bool refs) {
     FILE* out = fopen(path.c_str(), "wb");
     bool wrote = out && fwrite(text.data(), 1, text.size(), out) == text.size();
     if (out) wrote &= fclose(out) == 0;
-    if (!wrote) return fprintf(stderr, "fut check --fix: can't write %s\n", path.c_str()), 1;
+    if (!wrote) return fprintf(stderr, "wika check --fix: can't write %s\n", path.c_str()), 1;
     fprintf(stderr, "%s: %zu num%s in gpu fns now f32\n", path.c_str(), offs.size(), offs.size() == 1 ? "" : "s");
   }
   if (failed) return 1;  // (warnings and notes alone: it compiles)
@@ -953,18 +953,18 @@ static int inspectCommand(int argc, char** argv, bool refs) {
 
 
 static std::string profileTimeNames;  // --time f,g (the time pass of --passes)
-static bool evidenceChild;            // --evidence-as: a run of std/tools/runs.fut's evidence()
+static bool evidenceChild;            // --evidence-as: a run of std/tools/runs.wika's evidence()
 static std::string ablateFile;        // --ablate-file: where the first of ablate()'s runs keeps f's results for the second
 static std::string causalSpeedups = "0,25,50,75,100";
 static std::string gpuAblateModes, gpuAblateAs;
-// std/tools/<name>.fut run with args (this binary, its output the command's): fut's tools written in fut. replace:
+// std/tools/<name>.wika run with args (this binary, its output the command's): wika's tools written in wika. replace:
 // in this process's place (a long-running tool: a signal sent to this pid reaches it)
 static int runTool(const char* name, const std::vector<std::string>& args, bool replace = false) {
-  std::string tool = stdRoot + "/tools/" + name + ".fut";
+  std::string tool = stdRoot + "/tools/" + name + ".wika";
   struct stat st;
-  if (stdRoot.empty() || stat(tool.c_str(), &st)) return fprintf(stderr, "fut %s: can't find %s (std/ beside build/, or $FUT_STD)\n", name, tool.c_str()), 2;
+  if (stdRoot.empty() || stat(tool.c_str(), &st)) return fprintf(stderr, "wika %s: can't find %s (std/ beside build/, or $WIKA_STD)\n", name, tool.c_str()), 2;
   std::string exe = exePath();
-  if (exe.empty()) return fprintf(stderr, "fut %s: where is this binary?\n", name), 2;
+  if (exe.empty()) return fprintf(stderr, "wika %s: where is this binary?\n", name), 2;
   std::vector<std::string> a = {exe, tool};
   a.insert(a.end(), args.begin(), args.end());
   std::vector<char*> av;
@@ -978,9 +978,9 @@ static int runTool(const char* name, const std::vector<std::string>& args, bool 
   while (waitpid(pid, &ws, 0) < 0) if (errno != EINTR) return perror(name), 2;
   return WIFEXITED(ws) ? WEXITSTATUS(ws) : 2;
 }
-// fut perf [--json] [--check] [--baseline report.json] [--replay log] [--repeat n] [--save run.prof] (file.fut
-// [args...] | run.prof): bad patterns in hot code, std/tools/perf.fut's report from a counts, a wall and a samples pass
-// (std/tools/runs.fut's, of the replay when given), or from a profile that has them
+// wika perf [--json] [--check] [--baseline report.json] [--replay log] [--repeat n] [--save run.prof] (file.wika
+// [args...] | run.prof): bad patterns in hot code, std/tools/perf.wika's report from a counts, a wall and a samples pass
+// (std/tools/runs.wika's, of the replay when given), or from a profile that has them
 static int perfCommand(int argc, char** argv) {
   bool json = false, check = false;
   std::string baseline, replay, save, repeat = "1";
@@ -993,15 +993,15 @@ static int perfCommand(int argc, char** argv) {
     else if (a == "--replay" && i + 1 < argc) replay = argv[++i];
     else if (a == "--save" && i + 1 < argc) save = argv[++i];
     else if (a == "--repeat" && i + 1 < argc) repeat = std::to_string(std::max(1, atoi(argv[++i])));
-    else return fprintf(stderr, "fut perf: unknown option %s\n", argv[i]), 2;
+    else return fprintf(stderr, "wika perf: unknown option %s\n", argv[i]), 2;
   }
-  if (i >= argc) return fputs("usage: fut perf [--json] [--check] [--baseline report.json] [--replay log] [--repeat n] [--save run.prof] (file.fut [args...] | run.prof)\n", stderr), 2;
+  if (i >= argc) return fputs("usage: wika perf [--json] [--check] [--baseline report.json] [--replay log] [--repeat n] [--save run.prof] (file.wika [args...] | run.prof)\n", stderr), 2;
   std::string target = argv[i];
   bool given = target.ends_with(".prof");
-  std::string prof = given ? target : !save.empty() ? save : "/tmp/fut-perf-" + std::to_string(getpid()) + ".prof";
+  std::string prof = given ? target : !save.empty() ? save : "/tmp/wika-perf-" + std::to_string(getpid()) + ".prof";
   if (!given) {  // the passes (of the replay, when given, so all three do the same work)
     unlink(prof.c_str());  // (so only these runs' profile is reported)
-    std::vector<std::string> a = {"--", "passes", "--profile", prof, "--passes", "counts,wall,samples", "--repeat", repeat, "--quiet", "--name", "fut perf"};
+    std::vector<std::string> a = {"--", "passes", "--profile", prof, "--passes", "counts,wall,samples", "--repeat", repeat, "--quiet", "--name", "wika perf"};
     if (replay.empty()) a.push_back("--lenient");
     a.push_back("--");
     if (!replay.empty()) a.push_back("--replay"), a.push_back(replay);
@@ -1019,8 +1019,8 @@ static int perfCommand(int argc, char** argv) {
   if (prof != target && prof != save) unlink(prof.c_str());
   return st;
 }
-// fut --profile out --passes ... | --evidence f | --ablate f | --causal f | --gpu-ablate m ... file.fut: the runs, by
-// std/tools/runs.fut; rest: the arguments each run gets (theirs dropped)
+// wika --profile out --passes ... | --evidence f | --ablate f | --causal f | --gpu-ablate m ... file.wika: the runs, by
+// std/tools/runs.wika; rest: the arguments each run gets (theirs dropped)
 static int profileRuns(const char* mode, const std::string& out, std::vector<std::string> opts, int argc, char** argv, std::set<std::string> drop) {
   std::vector<std::string> a = {"--", mode, "--profile", out};
   a.insert(a.end(), opts.begin(), opts.end());
@@ -1041,19 +1041,19 @@ int main(int argc, char** argv) {
   if (argc > 1 && (std::string_view(argv[1]) == "check" || std::string_view(argv[1]) == "refs"))
     return inspectCommand(argc, argv, std::string_view(argv[1]) == "refs");
   if (argc > 1 && std::string(argv[1]) == "explain") return explain(argc > 2 ? argv[2] : nullptr);  // an error code's rule and fix
-  if (argc > 1 && std::string(argv[1]) == "perf") return perfCommand(argc, argv);  // bad patterns in hot code (std/tools/perf.fut)
+  if (argc > 1 && std::string(argv[1]) == "perf") return perfCommand(argc, argv);  // bad patterns in hot code (std/tools/perf.wika)
   if (argc > 1 && std::string(argv[1]) == "worker") return workerCommand(argc, argv);
   if (argc > 1 && std::string(argv[1]) == "init") return initCommand(argc, argv);
-  if (argc > 1 && std::string(argv[1]) == "profile")  // fut profile diff a.prof b.prof [--json] | import x.cpuprofile -o out.prof (std/tools/profile.fut)
+  if (argc > 1 && std::string(argv[1]) == "profile")  // wika profile diff a.prof b.prof [--json] | import x.cpuprofile -o out.prof (std/tools/profile.wika)
     return runTool("profile", [&] { std::vector<std::string> a = {"--"}; a.insert(a.end(), argv + 2, argv + argc); return a; }());
   if (argc > 1 && std::string(argv[1]) == "bundle") return bundleCommand(argc, argv);
-  if (argc > 1 && std::string(argv[1]) == "serve")  // fut serve [port]: the browser's dev server (std/tools/serve.fut)
+  if (argc > 1 && std::string(argv[1]) == "serve")  // wika serve [port]: the browser's dev server (std/tools/serve.wika)
     return runTool("serve", std::vector<std::string>(argv + 2, argv + argc), true);
   bool watch = false, asmMode = false, testMode = argc > 1 && std::string(argv[1]) == "test";
   bool apiMode = argc > 1 && std::string(argv[1]) == "api", apiCheck = false;
   bool mapMode = argc > 1 && std::string(argv[1]) == "map", mapPub = false, mapJson = false, mapEffects = false;
   std::string mapOnly;
-  long mapBudget = 64000;  // tokens: past it, fut map shows less (top-level declarations, files, packages)
+  long mapBudget = 64000;  // tokens: past it, wika map shows less (top-level declarations, files, packages)
   TestRun topts;
   std::vector<std::string> testFiles;
   std::string replayLog, savePatch, runPatch, publishDir, profilePath;
@@ -1061,15 +1061,15 @@ int main(int argc, char** argv) {
   std::vector<std::string> profilePassList;  // --passes
   bool record = false;
   static double keepIfSlower = 0;  // a player's session: its log and profile kept only if a frame took this many ms
-  const char* usage = "usage: fut [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log | --profile out [--pass counts|samples|wall | --time f,g] [--passes p,q --repeat n]] [--warm run.prof] [--keep-if-slower ms] [--ablate f] [--causal f [--speedups 0,25,..]] [--gpu-ablate fragment,quarter] [file.fut]   (no file: REPL)\n"
-                      "       fut --save-patch out file.fut   (the program compiled: this binary runs it with fut --patch out)\n"
-                      "       fut bundle [-o App.app] file.fut   (a macOS app that runs it without its sources)\n"
-                      "       fut --publish dir file.fut   (a patch in dir each time it changes: fut-run dir follows them)\n"
-                      "       fut test [--changed] [--json] [--filter text] [--shard i/n] [--cache dir|url] [--timeout s] [--jobs n] [--isolates n] [--seed n] file.fut...\n"
-                      "       fut check [--fix] file.fut\n       fut refs file.fut Class.field [--writes]\n       fut init [dir]   (a new package)\n       fut api [--check] file.fut\n       fut map [--pub] [--json] [--effects] [--gpu] [--profile run.prof] [--budget n] file.fut [name...]\n       fut explain [code]\n       fut perf [--json] [--check] [--baseline report.json] [--replay log] file.fut | run.prof\n       fut profile diff a.prof b.prof [--json]\n       fut profile import x.cpuprofile -o out.prof\n"
-                      "       fut fmt [--check] [--stdin] [file.fut | dir ...]\n"
-                      "       fut serve [port]   (the browser: http://localhost:8000/?file=file.fut)\n"
-                      "       fut lsp   (language server over stdio)\n       fut worker build ...   (Cloudflare Workers: node web/worker.mjs)\n";
+  const char* usage = "usage: wika [-w | -v | --asm | --isolates n | --seed n | --threads n | --record log | --replay log | --profile out [--pass counts|samples|wall | --time f,g] [--passes p,q --repeat n]] [--warm run.prof] [--keep-if-slower ms] [--ablate f] [--causal f [--speedups 0,25,..]] [--gpu-ablate fragment,quarter] [file.wika]   (no file: REPL)\n"
+                      "       wika --save-patch out file.wika   (the program compiled: this binary runs it with wika --patch out)\n"
+                      "       wika bundle [-o App.app] file.wika   (a macOS app that runs it without its sources)\n"
+                      "       wika --publish dir file.wika   (a patch in dir each time it changes: wika-run dir follows them)\n"
+                      "       wika test [--changed] [--json] [--filter text] [--shard i/n] [--cache dir|url] [--timeout s] [--jobs n] [--isolates n] [--seed n] file.wika...\n"
+                      "       wika check [--fix] file.wika\n       wika refs file.wika Class.field [--writes]\n       wika init [dir]   (a new package)\n       wika api [--check] file.wika\n       wika map [--pub] [--json] [--effects] [--gpu] [--profile run.prof] [--budget n] file.wika [name...]\n       wika explain [code]\n       wika perf [--json] [--check] [--baseline report.json] [--replay log] file.wika | run.prof\n       wika profile diff a.prof b.prof [--json]\n       wika profile import x.cpuprofile -o out.prof\n"
+                      "       wika fmt [--check] [--stdin] [file.wika | dir ...]\n"
+                      "       wika serve [port]   (the browser: http://localhost:8000/?file=file.wika)\n"
+                      "       wika lsp   (language server over stdio)\n       wika worker build ...   (Cloudflare Workers: node web/worker.mjs)\n";
   if (argc > 1 && std::string_view(argv[1]) == "fmt") return fmtCommand(argc - 2, argv + 2);
   if (argc > 1 && std::string_view(argv[1]) == "lsp") return argc == 2 ? lspCommand() : (fputs(usage, stderr), 2);
   for (int i = 1 + (testMode || apiMode || mapMode); i < argc; i++) {
@@ -1084,7 +1084,7 @@ int main(int argc, char** argv) {
       else if (a == "--effects") mapEffects = true;
       else if (a == "--gpu") gpuFitWanted = true;
       else if (a == "--profile" && i + 1 < argc) {
-        if (!mapProfile(argv[++i])) return fprintf(stderr, "fut map: can't read the profile %s\n", argv[i]), 2;
+        if (!mapProfile(argv[++i])) return fprintf(stderr, "wika map: can't read the profile %s\n", argv[i]), 2;
       } else if (a == "--budget" && i + 1 < argc) {  // tokens: 64000, 64k, or 0 (no limit)
         char* end;
         mapBudget = strtol(argv[++i], &end, 10) * (*end == 'k' || *end == 'K' ? 1000 : 1);
@@ -1107,7 +1107,7 @@ int main(int argc, char** argv) {
     else if (testMode && a == "--cache" && i + 1 < argc) cacheOverride = argv[++i];
     else if (testMode && a == "--shard" && i + 1 < argc) {  // --shard 2/4: the second of 4 parts, every 4th test
       if (sscanf(argv[++i], "%d/%d", &topts.shard, &topts.shards) != 2 || topts.shards < 1 || topts.shard < 1 || topts.shard > topts.shards)
-        return fprintf(stderr, "fut: --shard takes i/n, 1 <= i <= n (got %s)\n", argv[i]), 2;
+        return fprintf(stderr, "wika: --shard takes i/n, 1 <= i <= n (got %s)\n", argv[i]), 2;
     }
     else if (testMode && a == "--changed") topts.changed = true;
     else if (testMode && (a == "--test-top" || a == "--test-bind")) preflight = true, bindOnly = a == "--test-bind";
@@ -1120,7 +1120,7 @@ int main(int argc, char** argv) {
     else if ((a == "--record" || a == "--replay") && i + 1 < argc && !testMode) record = a == "--record", replayLog = argv[++i];
     else if (a == "--profile" && i + 1 < argc && !testMode) profilePath = argv[++i];
     else if (a == "--warm" && i + 1 < argc && !testMode) {  // a profile's functions that went to tier 2 start nearly hot
-      if (!seedProfile(argv[++i])) return fprintf(stderr, "fut: can't read the profile %s\n", argv[i]), 2;
+      if (!seedProfile(argv[++i])) return fprintf(stderr, "wika: can't read the profile %s\n", argv[i]), 2;
     }
     else if (a == "--pass" && i + 1 < argc && !testMode) {  // what --profile measures: counts (exact), samples (time)
       std::string p = argv[++i];
@@ -1128,14 +1128,14 @@ int main(int argc, char** argv) {
       else if (p == "samples") profilePassWanted = PASS_SAMPLES;
       else if (p == "wall") profilePassWanted = PASS_WALL;
       else if (p == "time") profilePassWanted = PASS_TIME;
-      else return fprintf(stderr, "fut: --pass counts, samples, wall or time, not %s\n", p.c_str()), 2;
+      else return fprintf(stderr, "wika: --pass counts, samples, wall or time, not %s\n", p.c_str()), 2;
     } else if (a == "--evidence" && i + 1 < argc && !testMode) evidenceName = argv[++i];
     else if (a == "--ablate" && i + 1 < argc && !testMode) ablateName = argv[++i];
     else if (a == "--causal" && i + 1 < argc && !testMode) causalName = argv[++i];
     else if (a == "--causal-as" && i + 1 < argc && !testMode) causalSpeedup = atof(argv[++i]);
     else if (a == "--speedups" && i + 1 < argc && !testMode) causalSpeedups = argv[++i];
     else if (a == "--gpu-ablate" && i + 1 < argc && !testMode) gpuAblateModes = argv[++i];
-    else if (a == "--gpu-ablate-as" && i + 1 < argc && !testMode) gpuAblateAs = argv[++i], setenv("FUT_GPU_ABLATE", argv[i], 1);  // a run of runs.fut's gpuAblate (std/gpu reads it)
+    else if (a == "--gpu-ablate-as" && i + 1 < argc && !testMode) gpuAblateAs = argv[++i], setenv("WIKA_GPU_ABLATE", argv[i], 1);  // a run of runs.wika's gpuAblate (std/gpu reads it)
     else if (a == "--ablate-as" && i + 1 < argc && !testMode) ablateAs = atoi(argv[++i]);
     else if (a == "--ablate-file" && i + 1 < argc && !testMode) ablateFile = argv[++i];
     else if (a == "--evidence-as" && i + 1 < argc && !testMode) evidenceAs = atoi(argv[++i]), evidenceChild = noTier = true;  // (every call of f checked: tier 2 would inline it)
@@ -1145,7 +1145,7 @@ int main(int argc, char** argv) {
       std::stringstream ps(argv[++i]);
       for (std::string p; std::getline(ps, p, ',');)
         if (p == "counts" || p == "samples" || p == "wall" || p == "time") profilePassList.push_back(p);
-        else return fprintf(stderr, "fut: --passes takes counts, samples, wall and time, not %s\n", p.c_str()), 2;
+        else return fprintf(stderr, "wika: --passes takes counts, samples, wall and time, not %s\n", p.c_str()), 2;
     } else if (a == "--repeat" && i + 1 < argc && atoi(argv[i + 1]) > 0 && !testMode) profileRepeat = atoi(argv[++i]);
     else if (a == "-w" && !testMode) watch = verbose = true;
     else if (a == "-v") verbose = true;
@@ -1158,34 +1158,34 @@ int main(int argc, char** argv) {
   }
   if (testMode && !isolateSeed) isolateSeed = 1;
   if (testMode) jitReserve(32 << 20);  // (it forks: a smaller JIT region forks faster. Peak in this repo's suite: 3 MB)
-  if (!ablateName.empty() && ablateAs < 0) {  // two runs, f's results kept and returned (runs.fut's ablate)
+  if (!ablateName.empty() && ablateAs < 0) {  // two runs, f's results kept and returned (runs.wika's ablate)
     if (profilePath.empty() || replayLog.empty() || record)
-      return fputs("fut: --ablate f runs the program twice: give --profile out and --replay log (only a replay does the same work again)\n", stderr), 2;
+      return fputs("wika: --ablate f runs the program twice: give --profile out and --replay log (only a replay does the same work again)\n", stderr), 2;
     return profileRuns("ablate", profilePath, {"--name", ablateName}, argc, argv, {"--ablate"});
   }
-  if (!gpuAblateModes.empty() && gpuAblateAs.empty()) {  // the program as it is, then each mode (runs.fut's gpuAblate)
-    if (profilePath.empty() || record) return fputs("fut: --gpu-ablate fragment,quarter runs the program once for each: give --profile out\n", stderr), 2;
+  if (!gpuAblateModes.empty() && gpuAblateAs.empty()) {  // the program as it is, then each mode (runs.wika's gpuAblate)
+    if (profilePath.empty() || record) return fputs("wika: --gpu-ablate fragment,quarter runs the program once for each: give --profile out\n", stderr), 2;
     return profileRuns("gpu-ablate", profilePath, {"--modes", gpuAblateModes}, argc, argv, {"--gpu-ablate"});
   }
-  if (!causalName.empty() && causalSpeedup < 0) {  // a run for each speedup (runs.fut's causal)
-    if (profilePath.empty() || record) return fputs("fut: --causal f runs the program once for each speedup: give --profile out\n", stderr), 2;
+  if (!causalName.empty() && causalSpeedup < 0) {  // a run for each speedup (runs.wika's causal)
+    if (profilePath.empty() || record) return fputs("wika: --causal f runs the program once for each speedup: give --profile out\n", stderr), 2;
     return profileRuns("causal", profilePath, {"--name", causalName, "--speedups", causalSpeedups}, argc, argv, {"--causal", "--speedups"});
   }
-  if (ablateAs >= 0) {  // a run of runs.fut's ablate: keep f's results, or return them
+  if (ablateAs >= 0) {  // a run of runs.wika's ablate: keep f's results, or return them
     static std::string kept = ablateFile;
     if (ablateAs == 0) atexit([] { std::ofstream(kept, std::ios::binary) << ablateDump(); });
-    else if (std::string s; !readFile(kept, s) || !ablateLoad(s)) return fprintf(stderr, "fut --ablate: can't read %s's kept results\n", ablateName.c_str()), 2;
+    else if (std::string s; !readFile(kept, s) || !ablateLoad(s)) return fprintf(stderr, "wika --ablate: can't read %s's kept results\n", ablateName.c_str()), 2;
   }
-  if (!evidenceName.empty() && !evidenceChild) {  // two runs, f's results and f32's (runs.fut's evidence)
+  if (!evidenceName.empty() && !evidenceChild) {  // two runs, f's results and f32's (runs.wika's evidence)
     if (profilePath.empty() || replayLog.empty() || record)
-      return fputs("fut: --evidence f runs the program twice: give --profile out and --replay log (only a replay does the same work again)\n", stderr), 2;
+      return fputs("wika: --evidence f runs the program twice: give --profile out and --replay log (only a replay does the same work again)\n", stderr), 2;
     return profileRuns("evidence", profilePath, {"--name", evidenceName}, argc, argv, {"--evidence"});
   }
-  if (!profilePassList.empty()) {  // several passes, each a run of its own (runs.fut's passes)
+  if (!profilePassList.empty()) {  // several passes, each a run of its own (runs.wika's passes)
     if (std::count(profilePassList.begin(), profilePassList.end(), "time") && profileTimeNames.empty())
-      return fputs("fut: --passes ...,time times the functions --time f,g names\n", stderr), 2;
+      return fputs("wika: --passes ...,time times the functions --time f,g names\n", stderr), 2;
     if (profilePath.empty() || replayLog.empty() || record)
-      return fputs("fut: --passes runs the program once per pass: give --profile out and --replay log (only a replay does the same work again)\n", stderr), 2;
+      return fputs("wika: --passes runs the program once per pass: give --profile out and --replay log (only a replay does the same work again)\n", stderr), 2;
     std::string list;
     for (auto& p : profilePassList) list += (list.empty() ? "" : ",") + p;
     return profileRuns("passes", profilePath, {"--passes", list, "--repeat", std::to_string(profileRepeat), "--time", profileTimeNames}, argc, argv,
@@ -1196,7 +1196,7 @@ int main(int argc, char** argv) {
     for (auto& file : testFiles) {
       fflush(nullptr);
       pid_t child = fork();
-      if (child < 0) return perror("fut test: fork"), 2;
+      if (child < 0) return perror("wika test: fork"), 2;
       if (!child) {
         path = file;
         rtInit();
@@ -1206,26 +1206,26 @@ int main(int argc, char** argv) {
       }
       int status;
       while (waitpid(child, &status, 0) < 0)
-        if (errno != EINTR) return perror("fut test: waitpid"), 2;
+        if (errno != EINTR) return perror("wika test: waitpid"), 2;
       result = std::max(result, WIFEXITED(status) ? WEXITSTATUS(status) : 2);
     }
     return result;
   }
   if (!publishDir.empty()) {
     if (path.empty() || watch || asmMode || topts.isolates || !replayLog.empty() || !savePatch.empty() || !runPatch.empty())
-      return fputs("fut: --publish dir file.fut (alone)\n", stderr), 2;
+      return fputs("wika: --publish dir file.wika (alone)\n", stderr), 2;
     return publish(publishDir, argv);
   }
   // --save-patch out: compile the program into a patch, which --patch runs without its sources (this binary only)
   if ((!savePatch.empty() || !runPatch.empty()) && (watch || asmMode || topts.isolates || !replayLog.empty() || (savePatch.empty() ? !path.empty() : path.empty() || !runPatch.empty())))
-    return fputs("fut: --save-patch out file.fut, or --patch file (no -w, --asm, --isolates, --record or --replay)\n", stderr), 2;
+    return fputs("wika: --save-patch out file.wika, or --patch file (no -w, --asm, --isolates, --record or --replay)\n", stderr), 2;
   if (!savePatch.empty() || !runPatch.empty()) {
     if (!runPatch.empty()) return patchRun(runPatch, argv);
     patchLayout(), rtInit(), patchBegin();
     watched = {path};
     Compiled c = load(false);
     if (!c.chunk) return 1;
-    if (!patchSave(savePatch, c)) return fprintf(stderr, "fut: cannot write %s\n", savePatch.c_str()), 1;
+    if (!patchSave(savePatch, c)) return fprintf(stderr, "wika: cannot write %s\n", savePatch.c_str()), 1;
     return 0;
   }
   if (watch) isolateSeed = 0;  // -w: a reload stops pool isolates at their polls (seeded ones share the main thread)  // a test's isolates interleave the same way every run
@@ -1235,14 +1235,14 @@ int main(int argc, char** argv) {
   if (testMode) return runTests(topts);
   if (apiMode) return apiCommand(apiCheck);
   if (path.empty()) return repl();
-  if (!replayLog.empty() && (watch || topts.isolates)) return fputs("fut: --record and --replay run one isolate, without -w\n", stderr), 2;
+  if (!replayLog.empty() && (watch || topts.isolates)) return fputs("wika: --record and --replay run one isolate, without -w\n", stderr), 2;
   if (keepIfSlower > 0 && (profilePath.empty() || !record))
-    return fputs("fut: --keep-if-slower ms keeps a session's --record log and --profile only if a frame was that slow: give both\n", stderr), 2;
+    return fputs("wika: --keep-if-slower ms keeps a session's --record log and --profile only if a frame was that slow: give both\n", stderr), 2;
   if (!replayLog.empty() && !replayStart(replayLog.c_str(), record)) return 2;
-  if (profilePassWanted == PASS_TIME && !profileWants("") && profilePath.empty()) return fputs("fut: --time f,g times those functions for --profile out\n", stderr), 2;
+  if (profilePassWanted == PASS_TIME && !profileWants("") && profilePath.empty()) return fputs("wika: --time f,g times those functions for --profile out\n", stderr), 2;
   if (!profilePath.empty()) {  // exact counts per function (profile.cpp), written as the program exits, however it exits
     static std::string out = profilePath;
-    if (!std::ofstream(out)) return fprintf(stderr, "fut: cannot write %s\n", out.c_str()), 2;
+    if (!std::ofstream(out)) return fprintf(stderr, "wika: cannot write %s\n", out.c_str()), 2;
     profileStart(profilePassWanted, 0);
     atexit([] {
       if (keepIfSlower > 0 && profileSlowestFrame() < keepIfSlower) return recordDrop(), (void)remove(out.c_str());
@@ -1276,7 +1276,7 @@ int main(int argc, char** argv) {
   bool loaded = c.chunk;
   int st = loaded ? start(c) : 1;
   while (st && watch) {  // after an error: wait for a fix, patch it in, rerun main()
-    fputs("[fut] waiting for changes...\n", stderr);
+    fputs("[wika] waiting for changes...\n", stderr);
     waitChange();
     if ((c = load(loaded)).chunk) loaded = true, st = start(c);
   }

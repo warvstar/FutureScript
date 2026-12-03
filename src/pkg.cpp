@@ -1,16 +1,16 @@
-// Packages. A directory with a fut.pkg manifest is a package; its files are the .fut files below it (down to the
-// next fut.pkg). Other packages use one by name, `import "auth"`, and reach only what its root file (auth.fut)
-// makes `pub`, or re-exports with `pub import "./file.fut"`. Inside a package, `pub` makes a name visible to the
+// Packages. A directory with a wika.pkg manifest is a package; its files are the .wika files below it (down to the
+// next wika.pkg). Other packages use one by name, `import "auth"`, and reach only what its root file (auth.wika)
+// makes `pub`, or re-exports with `pub import "./file.wika"`. Inside a package, `pub` makes a name visible to the
 // package's other files. The manifest:
 //
 //   name auth                    // required: the package's name, how others import it
-//   version 0.3.0                // major.minor.patch; `fut test` asks for a bump when the interface breaks
-//   root auth.fut                // optional: the root file (default: <name>.fut)
+//   version 0.3.0                // major.minor.patch; `wika test` asks for a bump when the interface breaks
+//   root auth.wika                // optional: the root file (default: <name>.wika)
 //   dep geom ../geom             // a package this one imports, by name and directory
 //   js jwt ./jwt.js              // foreign modules, bound with `extern jwt fn ...`: JavaScript (wasm target),
 //   wasm zlib ./zlib.wasm        //   a WebAssembly module (wasm target),
 //   c sqlite libsqlite3.dylib    //   a C library (native target). One name may have a js and a c version.
-#include "fut.h"
+#include "wika.h"
 #include <memory>
 #include <unordered_map>
 
@@ -31,7 +31,7 @@ bool parseVersion(const std::string& v, int out[3]) {
 static Package* load(const std::string& dir) {
   if (auto it = byDir.find(dir); it != byDir.end()) return it->second.get();
   if (noManifest.count(dir)) return nullptr;
-  std::string path = dir + "/fut.pkg", text;
+  std::string path = dir + "/wika.pkg", text;
   if (!readFile(path, text)) return noManifest[dir] = true, nullptr;
   auto p = std::make_unique<Package>();
   p->dir = dir, p->manifest = path;
@@ -64,7 +64,7 @@ static Package* load(const std::string& dir) {
       if (!parseVersion(w[1], v)) bad(ln, "a version is major.minor.patch, such as 0.3.0");
       p->version = w[1];
     } else if (k == "root") {
-      want(2, "root <file.fut>");
+      want(2, "root <file.wika>");
       p->root = w[1];
     } else if (k == "dep") {
       want(3, "dep <name> <directory>");
@@ -85,7 +85,7 @@ static Package* load(const std::string& dir) {
   }
   if (p->name.empty()) bad(1, "a package needs a name: name <identifier>");
   if (p->version.empty()) p->version = "0.0.0";
-  p->root = canonicalPath(dir + "/" + (p->root.empty() ? p->name + ".fut" : p->root));
+  p->root = canonicalPath(dir + "/" + (p->root.empty() ? p->name + ".wika" : p->root));
   return (byDir[dir] = std::move(p)).get();
 }
 

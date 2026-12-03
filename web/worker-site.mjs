@@ -1,4 +1,4 @@
-// Bundle the Cloudflare exports named in an application's descriptor. All handlers live in its Fut program.
+// Bundle the Cloudflare exports named in an application's descriptor. All handlers live in its Wika program.
 import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 

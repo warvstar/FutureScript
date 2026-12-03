@@ -54,7 +54,7 @@ struct Lower : Alloc {
     return m;
   }
   explicit Lower(ir::Func& fn) : Alloc(fn, machine()) {
-    const char* simd = getenv("FUT_SIMD");
+    const char* simd = getenv("WIKA_SIMD");
     vectorLanes = simd && *simd == '0' ? 0 : 2;
     vectorSums = vectorLanes != 0;
     bufferOnlyVectors = true;
@@ -687,7 +687,7 @@ struct Lower : Alloc {
       case ir::JMP: {
         int s = i.block == -1 ? -1 : f.blocks[i.block].succ[0];
         phiMoves(i.block, s);
-        if (int tb = s != next && s >= 0 && s != i.block && at[s] < at[i.block] && !::optSwitch("FUT_OPT_NOCHAIN") ? testOnly(s) : -1;
+        if (int tb = s != next && s >= 0 && s != i.block && at[s] < at[i.block] && !::optSwitch("WIKA_OPT_NOCHAIN") ? testOnly(s) : -1;
             tb >= 0 && tb != i.block)
           return branch(f.ins[f.blocks[tb].code.back()], next);  // (the head's test, here: `here` stays this jump's)
         if (s != next) branchTo(B, s);
@@ -1426,9 +1426,9 @@ struct Lower : Alloc {
   }
   Code run() {
     prepare();
-    if (!::optSwitch("FUT_OPT_NOCHAIN")) chain();
+    if (!::optSwitch("WIKA_OPT_NOCHAIN")) chain();
     hoistConsts(), windows(), intervals(), allocate();
-    if (getenv("FUT_OPT_IR")) dump();
+    if (getenv("WIKA_OPT_IR")) dump();
     line = f.ins.size() > 1 ? f.ins[1].line : 0;
     if (f.osrBlock >= 0) osrStub();
     prologue();
@@ -1444,8 +1444,8 @@ struct Lower : Alloc {
       for (int d : deopts) patchTo(d, (int)k.c.size());
       k.c.push_back(B);
     }
-    if (getenv("FUT_OPT_IR")) {  // the machine code too, each block's start marked
-      std::string tmp = "/tmp/fut-opt-" + std::to_string((uintptr_t)this), body = ".text\n";
+    if (getenv("WIKA_OPT_IR")) {  // the machine code too, each block's start marked
+      std::string tmp = "/tmp/wika-opt-" + std::to_string((uintptr_t)this), body = ".text\n";
       for (size_t w = 0; w < k.c.size(); w++) {
         for (size_t b = 0; b < start.size(); b++)
           if (start[b] == (int)w) body += "b" + std::to_string(b) + "_:\n";

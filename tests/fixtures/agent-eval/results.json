@@ -14,7 +14,7 @@
   "cost": 0.023515130000000002,
   "seconds": 74.3,
   "out_tokens": 15353,
-  "fut_runs": 6,
+  "wika_runs": 6,
   "seen": {
    "compile": [
     [
@@ -33,7 +33,7 @@
    "runtime": [],
    "failed_expects": 0
   },
-  "first_fut": {
+  "first_wika": {
    "compile": [],
    "runtime": [],
    "failed_expects": 0
@@ -56,7 +56,7 @@
   "cost": 0.021997319999999997,
   "seconds": 78.7,
   "out_tokens": 13107,
-  "fut_runs": 6,
+  "wika_runs": 6,
   "seen": {
    "compile": [
     [
@@ -75,7 +75,7 @@
    "runtime": [],
    "failed_expects": 0
   },
-  "first_fut": {
+  "first_wika": {
    "compile": [],
    "runtime": [],
    "failed_expects": 0
@@ -98,13 +98,13 @@
   "cost": 0.01897888,
   "seconds": 53.9,
   "out_tokens": 10894,
-  "fut_runs": 3,
+  "wika_runs": 3,
   "seen": {
    "compile": [],
    "runtime": [],
    "failed_expects": 0
   },
-  "first_fut": {
+  "first_wika": {
    "compile": [],
    "runtime": [],
    "failed_expects": 0
@@ -127,7 +127,7 @@
   "cost": 0.028490440000000002,
   "seconds": 75.8,
   "out_tokens": 16033,
-  "fut_runs": 8,
+  "wika_runs": 8,
   "seen": {
    "compile": [
     [
@@ -162,7 +162,7 @@
    "runtime": [],
    "failed_expects": 4
   },
-  "first_fut": {
+  "first_wika": {
    "compile": [],
    "runtime": [],
    "failed_expects": 0
@@ -185,7 +185,7 @@
   "cost": 0.386559,
   "seconds": 63.4,
   "out_tokens": 9820,
-  "fut_runs": 6,
+  "wika_runs": 6,
   "seen": {
    "compile": [
     [
@@ -196,7 +196,7 @@
    "runtime": [],
    "failed_expects": 0
   },
-  "first_fut": {
+  "first_wika": {
    "compile": [],
    "runtime": [],
    "failed_expects": 0
@@ -219,7 +219,7 @@
   "cost": 0.4191708,
   "seconds": 66.8,
   "out_tokens": 10662,
-  "fut_runs": 7,
+  "wika_runs": 7,
   "seen": {
    "compile": [],
    "runtime": [
@@ -230,7 +230,7 @@
    ],
    "failed_expects": 0
   },
-  "first_fut": {
+  "first_wika": {
    "compile": [],
    "runtime": [],
    "failed_expects": 0
@@ -253,7 +253,7 @@
   "cost": 0.3574761,
   "seconds": 59.7,
   "out_tokens": 6867,
-  "fut_runs": 4,
+  "wika_runs": 4,
   "seen": {
    "compile": [],
    "runtime": [
@@ -264,7 +264,7 @@
    ],
    "failed_expects": 0
   },
-  "first_fut": {
+  "first_wika": {
    "compile": [],
    "runtime": [],
    "failed_expects": 0
@@ -287,12 +287,12 @@
   "cost": 0.4548188,
   "seconds": 75.6,
   "out_tokens": 11377,
-  "fut_runs": 7,
+  "wika_runs": 7,
   "seen": {
    "compile": [
     [
      "syntax",
-     "fut has no default arguments; pass a map of options, e.g. fn f(a, opts: {b: num?})"
+     "wika has no default arguments; pass a map of options, e.g. fn f(a, opts: {b: num?})"
     ]
    ],
    "runtime": [
@@ -303,7 +303,7 @@
    ],
    "failed_expects": 1
   },
-  "first_fut": {
+  "first_wika": {
    "compile": [],
    "runtime": [],
    "failed_expects": 0

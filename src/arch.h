@@ -3,7 +3,7 @@
 // code the runtime installs (trampolines, thunks, stubs). arch_a64.cpp is arm64's; on another machine it compiles to
 // nothing.
 #pragma once
-#include "fut.h"
+#include "wika.h"
 
 // A try's record: tier 1 writes its ten words in the frame and links it into vm->handler; a throw enters its handler
 // (arch::enterHandler). txn: transactions open at its entry; allowed, hstack, who: the effect state there (effects.cpp)
@@ -13,7 +13,7 @@ void jitWrite(CodeUnit* p, const void* src, size_t units);  // into JIT memory, 
 V ffiCall(Ext* e, const volatile V* args);                  // an extern fn's call, its arguments e->n values
 
 namespace arch {
-constexpr size_t STUB = STUB_UNITS;  // a stub's units (fut.h)
+constexpr size_t STUB = STUB_UNITS;  // a stub's units (wika.h)
 #if __x86_64__
 constexpr const char* UNIT = "  .byte 0x%02x\n";  // --asm: a unit of code, for the assembler
 #else

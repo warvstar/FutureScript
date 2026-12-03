@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Build and test fut.   python3 build.py [build | debug | node | wasm [--threads] | test [--debug | --wasm | --wasm-mt] [NAME...] | tsan [N] [NAME...] | fuzz [N [SEED]] | gpu [--check] | clean]"""
+"""Build and test wika.   python3 build.py [build | debug | node | wasm [--threads] | test [--debug | --wasm | --wasm-mt] [NAME...] | tsan [N] [NAME...] | fuzz [N [SEED]] | gpu [--check] | clean]"""
 import hashlib, os, shutil, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-OUT = ROOT / "build" / "fut"
+OUT = ROOT / "build" / "wika"
 FLAGS = ["-std=c++23", "-ffp-contract=off", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-missing-field-initializers", "-Wno-invalid-offsetof"]
 
 
@@ -16,13 +16,13 @@ WASM_FLAGS = ["--target=wasm32-wasip1", "--sysroot=/opt/homebrew/share/wasi-sysr
 WASM_LINK = ["-mexec-model=reactor", "-lsetjmp", "-Wl,--export=__stack_pointer", "-Wl,--export-table", "-Wl,--growable-table",
              "-Wl,-z,stack-size=8388608", "-Wl,--stack-first"]
 # The threads build: memory imported and shared (each thread's instance has the same), up to 4 GB. It starts as
-# fut.wasm's does, so its areas are where fut.wasm's are (wasm.cpp's layout), and fut_init grows it to 768 MB before
+# wika.wasm's does, so its areas are where wika.wasm's are (wasm.cpp's layout), and wika_init grows it to 768 MB before
 # any thread runs (reserved, touched as used): growing it while threads run is slow to reach the others (sbrk)
 WASM_MT_FLAGS = ["--target=wasm32-wasip1-threads", "-pthread", *WASM_FLAGS[1:]]
 WASM_MT_LINK = [*WASM_LINK, "-Wl,--import-memory,--shared-memory,--max-memory=4294967296"]
 LINUX = sys.platform.startswith("linux")
-# FUT_ARCH=x86_64 (or arm64): the native build for that machine (on a Mac, Rosetta runs x86_64; on Linux, a cross build)
-ARCH = os.environ.get("FUT_ARCH", "")
+# WIKA_ARCH=x86_64 (or arm64): the native build for that machine (on a Mac, Rosetta runs x86_64; on Linux, a cross build)
+ARCH = os.environ.get("WIKA_ARCH", "")
 ARCH_FLAGS = ([f"--target={ARCH}-linux-gnu"] if LINUX else ["-arch", ARCH]) if ARCH else []
 X86 = ARCH == "x86_64" or (not ARCH and os.uname().machine == "x86_64")
 # Linux: clang with libc++ (the C++23 the sources use), lld, and the system's libcurl. x86_64: frame pointers (the
@@ -30,16 +30,16 @@ X86 = ARCH == "x86_64" or (not ARCH and os.uname().machine == "x86_64")
 NATIVE_FLAGS = (["-stdlib=libc++"] if LINUX else []) + ARCH_FLAGS + (["-fno-omit-frame-pointer", "-march=x86-64-v2"] if X86 else [])
 NATIVE_LINK = (["-stdlib=libc++", "-fuse-ld=lld", "-lcurl", "-ldl", "-lpthread"] if LINUX else []) + ARCH_FLAGS
 NATIVE_ONLY, WASM_ONLY = {"main.cpp", "jit.cpp", "lsp.cpp", "sys.cpp", "serve.cpp", "fswatch.cpp", "patch.cpp", "run.cpp"}, {"wasm.cpp", "interp.cpp"}
-COMPILER = {"compile", "opt", "api", "pkg", "testcache"}  # the compiler's files: not in "fut-abi" (stamp_build)
-NOT_NATIVE_RUN = COMPILER | {"main", "lsp"}  # what build/fut-run leaves out (src/run.cpp stands in for it): it neither compiles nor drives
-NOT_RUN = COMPILER | {"interp"}  # what fut-run.wasm leaves out (client.cpp stands in for it): it neither compiles nor interprets
+COMPILER = {"compile", "opt", "api", "pkg", "testcache"}  # the compiler's files: not in "wika-abi" (stamp_build)
+NOT_NATIVE_RUN = COMPILER | {"main", "lsp"}  # what build/wika-run leaves out (src/run.cpp stands in for it): it neither compiles nor drives
+NOT_RUN = COMPILER | {"interp"}  # what wika-run.wasm leaves out (client.cpp stands in for it): it neither compiles nor interprets
 
 
 def build(debug=False, wasm=False, tsan=False, threads=False, node=False):
     """Compile each src/*.cpp to its own object in parallel (only stale ones), then link.
-    wasm and threads: fut-mt.wasm, whose isolates run on threads (web workers) over shared memory."""
+    wasm and threads: wika-mt.wasm, whose isolates run on threads (web workers) over shared memory."""
     kind = "node" if node else ("wasm-mt" if threads else "wasm") if wasm else "debug" if debug else "tsan" if tsan else ""
-    out = ROOT / "build" / ("fut-mt.wasm" if threads else "fut.wasm") if wasm else OUT.with_name("fut-" + kind) if kind else OUT
+    out = ROOT / "build" / ("wika-mt.wasm" if threads else "wika.wasm") if wasm else OUT.with_name("wika-" + kind) if kind else OUT
     if node:
         out = out.with_suffix(".node")
     objdir = ROOT / "build" / ("obj-" + kind if kind else "obj")
@@ -62,7 +62,7 @@ def build(debug=False, wasm=False, tsan=False, threads=False, node=False):
     shared = max(p.stat().st_mtime for p in (ROOT / "src").glob("*.h"))
     fresh = stamp.exists() and stamp.read_text() == flags
     objs = [(c, objdir / (c.stem + ".o")) for c in sorted((ROOT / "src").glob("*.cpp")) if c.name not in skip | {"client.cpp", "run.cpp"}]
-    if not wasm:  # the sources' stamp, which a native patch carries (src/patch.cpp): fut and fut-run take each other's
+    if not wasm:  # the sources' stamp, which a native patch carries (src/patch.cpp): wika and wika-run take each other's
         objs.append(native_stamp(objdir, kind))
     if node:
         objs.append((ROOT / "web" / "native-host.cpp", objdir / "native-host.o"))
@@ -93,8 +93,8 @@ def build(debug=False, wasm=False, tsan=False, threads=False, node=False):
 
 
 def native_stamp(objdir, kind):
-    """objdir/stamp.cpp: futStamp, a hash of every source file and the build's kind, and the machine its code is for. A
-    native patch says which it was made by, and a binary runs only its own stamp's (fut and fut-run, linked from the
+    """objdir/stamp.cpp: wikaStamp, a hash of every source file and the build's kind, and the machine its code is for. A
+    native patch says which it was made by, and a binary runs only its own stamp's (wika and wika-run, linked from the
     same objects)."""
     h = hashlib.sha256(kind.encode())
     for f in sorted((ROOT / "src").iterdir()):
@@ -102,16 +102,16 @@ def native_stamp(objdir, kind):
             h.update(f.name.encode() + b"\0" + f.read_bytes())
     src = objdir / "stamp.cpp"
     text = ('#if __x86_64__\n#define MACHINE "-x86_64"\n#else\n#define MACHINE "-arm64"\n#endif\n'
-            f'extern const char futStamp[] = "{h.hexdigest()[:24]}" MACHINE;\n')
+            f'extern const char wikaStamp[] = "{h.hexdigest()[:24]}" MACHINE;\n')
     if not src.exists() or src.read_text() != text:
         src.write_text(text)
     return src, objdir / "stamp.o"
 
 
 def native_run(objs, cc, objdir, opt, out):
-    """build/fut-run (fut-run-debug, ...): the native fut without its compiler or driver, which runs a patch (src/run.cpp,
-    src/patch.cpp): an app's binary (fut bundle)."""
-    src, obj, run = ROOT / "src" / "run.cpp", objdir / "run.o", out.with_name(out.name.replace("fut", "fut-run", 1))
+    """build/wika-run (wika-run-debug, ...): the native wika without its compiler or driver, which runs a patch (src/run.cpp,
+    src/patch.cpp): an app's binary (wika bundle)."""
+    src, obj, run = ROOT / "src" / "run.cpp", objdir / "run.o", out.with_name(out.name.replace("wika", "wika-run", 1))
     if not obj.exists() or obj.stat().st_mtime < max([src.stat().st_mtime] + [p.stat().st_mtime for p in (ROOT / "src").glob("*.h")]):
         if cc((src, obj)):
             sys.exit(1)
@@ -122,25 +122,25 @@ def native_run(objs, cc, objdir, opt, out):
 
 
 def client(objs, cc, objdir, opt):
-    """fut-run.wasm: fut.wasm without its compiler or interpreter, for a client that only applies a server's patches and
+    """wika-run.wasm: wika.wasm without its compiler or interpreter, for a client that only applies a server's patches and
     runs their modules (tools/wasm-reloc). The same objects, but those files, and src/client.cpp in their place."""
-    src, obj, out = ROOT / "src" / "client.cpp", objdir / "client.o", ROOT / "build" / "fut-run.wasm"
+    src, obj, out = ROOT / "src" / "client.cpp", objdir / "client.o", ROOT / "build" / "wika-run.wasm"
     if not obj.exists() or obj.stat().st_mtime < max([src.stat().st_mtime] + [p.stat().st_mtime for p in (ROOT / "src").glob("*.h")]):
         if cc((src, obj)):
             sys.exit(1)
     keep = [o for c, o in objs if c.stem not in NOT_RUN] + [obj]
-    # (and the sources its fut-abi stamp hashes: interp.cpp's, which it doesn't link, too)
+    # (and the sources its wika-abi stamp hashes: interp.cpp's, which it doesn't link, too)
     if out.exists() and out.stat().st_mtime >= max([o.stat().st_mtime for o in keep] + [f.stat().st_mtime for f in abi_sources()]):
         return
     subprocess.run([str(LLVM), *(o for o in opt if o not in ("-mllvm", "-wasm-enable-sjlj")), *(str(o) for o in keep), *WASM_LINK, "-o", str(out)], check=True)
     stamp_build(out)
 
 
-# fut-small.wasm (web/site.mjs's): the compiler's files for size (-Oz), the runtime's as fut.wasm has them. A third
+# wika-small.wasm (web/site.mjs's): the compiler's files for size (-Oz), the runtime's as wika.wasm has them. A third
 # smaller (1.4 MB -> 0.9 MB, 365 -> 280 KB compressed), as fast at run time; a compile takes about a third longer.
 RUNTIME = {"rt", "gc", "jsval", "wasm", "buffer", "isolate", "txn", "fmath", "fuel", "interp", "effects"}
 def small(objs, cc, shared):
-    objdir, out = ROOT / "build" / "obj-wasm-small", ROOT / "build" / "fut-small.wasm"
+    objdir, out = ROOT / "build" / "obj-wasm-small", ROOT / "build" / "wika-small.wasm"
     objdir.mkdir(parents=True, exist_ok=True)
     opt = ["-Oz", *WASM_FLAGS]
     stamp, flags = objdir / "flags", " ".join([str(LLVM), *FLAGS, *opt])
@@ -164,16 +164,16 @@ def small(objs, cc, shared):
     stamp_build(out)
 
 
-def abi_sources():  # what a "fut-abi" stamp hashes (stamp_build)
+def abi_sources():  # what a "wika-abi" stamp hashes (stamp_build)
     return [f for f in sorted((ROOT / "src").iterdir())
             if f.suffix == ".h" or (f.suffix == ".cpp" and f.stem not in COMPILER and f.name not in NATIVE_ONLY | {"client.cpp"})]
 
 
 def stamp_build(path, threads=False):
-    """Custom sections: "fut-build", a hash of the module as linked, and "fut-abi", a hash of what a patch depends on:
-    the runtime's sources (headers, and every file but the compiler's) and whether memory is shared. fut.wasm and
-    fut-run.wasm from the same sources share it, so one's patches apply in the other; a patch made under another is
-    refused by name (web/fut.js), rather than failing somewhere in its state."""
+    """Custom sections: "wika-build", a hash of the module as linked, and "wika-abi", a hash of what a patch depends on:
+    the runtime's sources (headers, and every file but the compiler's) and whether memory is shared. wika.wasm and
+    wika-run.wasm from the same sources share it, so one's patches apply in the other; a patch made under another is
+    refused by name (web/wika.js), rather than failing somewhere in its state."""
     import hashlib
     b = path.read_bytes()
     leb = lambda n: bytes([(n >> 7 * i & 0x7f) | (0x80 if n >> 7 * (i + 1) else 0) for i in range(max(1, (n.bit_length() + 6) // 7))])
@@ -181,16 +181,16 @@ def stamp_build(path, threads=False):
     for f in abi_sources():
         abi.update(f.name.encode() + b"\0" + f.read_bytes())
     out = b
-    for name, text in ((b"fut-build", hashlib.sha256(b).hexdigest()[:16].encode()), (b"fut-abi", abi.hexdigest()[:16].encode())):
+    for name, text in ((b"wika-build", hashlib.sha256(b).hexdigest()[:16].encode()), (b"wika-abi", abi.hexdigest()[:16].encode())):
         body = leb(len(name)) + name + text
         out += b"\0" + leb(len(body)) + body
     path.write_bytes(out)
 
 
 def run_tests(*argv):
-    """The test run itself is fut's (tools/run-tests.fut), run by the native build: the job list, the parallel runner,
+    """The test run itself is wika's (tools/run-tests.wika), run by the native build: the job list, the parallel runner,
     timeouts and retries. This file only builds what it tests."""
-    return subprocess.run([str(build()), str(ROOT / "tools" / "run-tests.fut"), *map(str, argv)]).returncode
+    return subprocess.run([str(build()), str(ROOT / "tools" / "run-tests.wika"), *map(str, argv)]).returncode
 
 
 
@@ -229,37 +229,37 @@ def dawn():
 
 
 def gpu(check=False):
-    """build/libfutgpu_dawn.dylib from std/gpu/futgpu.cpp and Dawn, and build/libfutgpu.dylib, which std/gpu binds and
-    which loads the first on its first call (std/gpu/futgpu_lazy.c: `fut test` forks, and only a process that hasn't
-    loaded Dawn may). Only what is stale. check: build and run the headless smoke test (std/gpu/futgpu_check.c)."""
-    d, src = dawn(), ROOT / "std" / "gpu" / "futgpu.cpp"
-    real, lazy = ROOT / "build" / "libfutgpu_dawn.dylib", ROOT / "std" / "gpu" / "futgpu_lazy.c"
-    lib = ROOT / "build" / "libfutgpu.dylib"
+    """build/libwikagpu_dawn.dylib from std/gpu/wikagpu.cpp and Dawn, and build/libwikagpu.dylib, which std/gpu binds and
+    which loads the first on its first call (std/gpu/wikagpu_lazy.c: `wika test` forks, and only a process that hasn't
+    loaded Dawn may). Only what is stale. check: build and run the headless smoke test (std/gpu/wikagpu_check.c)."""
+    d, src = dawn(), ROOT / "std" / "gpu" / "wikagpu.cpp"
+    real, lazy = ROOT / "build" / "libwikagpu_dawn.dylib", ROOT / "std" / "gpu" / "wikagpu_lazy.c"
+    lib = ROOT / "build" / "libwikagpu.dylib"
     if not real.exists() or real.stat().st_mtime < max(src.stat().st_mtime, (d / "lib" / "libwebgpu_dawn.a").stat().st_mtime):
-        print("clang++ futgpu.cpp", flush=True)
+        print("clang++ wikagpu.cpp", flush=True)
         subprocess.run(["clang++", *FLAGS, "-O2", "-fvisibility=hidden", "-dynamiclib", "-I", str(d / "include"), str(src),
                         str(d / "lib" / "libwebgpu_dawn.a"), *(a for f in GPU_FRAMEWORKS for a in ("-framework", f)), "-lobjc",
-                        "-Wl,-exported_symbol,_fg_*", "-Wl,-dead_strip", "-install_name", "@rpath/libfutgpu_dawn.dylib", "-o", str(real)],
+                        "-Wl,-exported_symbol,_fg_*", "-Wl,-dead_strip", "-install_name", "@rpath/libwikagpu_dawn.dylib", "-o", str(real)],
                        check=True)
     if not lib.exists() or lib.stat().st_mtime < lazy.stat().st_mtime:
-        print("clang futgpu_lazy.c", flush=True)
+        print("clang wikagpu_lazy.c", flush=True)
         subprocess.run(["clang", "-std=c11", "-Wall", "-O2", "-fvisibility=hidden", "-dynamiclib", str(lazy),
-                        "-install_name", "@rpath/libfutgpu.dylib", "-o", str(lib)], check=True)
+                        "-install_name", "@rpath/libwikagpu.dylib", "-o", str(lib)], check=True)
     if check:
-        exe = ROOT / "build" / "futgpu_check"
-        subprocess.run(["clang", "-std=c11", "-Wall", "-Wextra", "-O1", str(ROOT / "std" / "gpu" / "futgpu_check.c"), str(lib),
+        exe = ROOT / "build" / "wikagpu_check"
+        subprocess.run(["clang", "-std=c11", "-Wall", "-Wextra", "-O1", str(ROOT / "std" / "gpu" / "wikagpu_check.c"), str(lib),
                         "-Wl,-rpath," + str(lib.parent), "-o", str(exe)], check=True)
         return subprocess.run([str(exe)]).returncode
     return 0
 
 
 def install(where=None):
-    """Build, then link <where>/fut (default ~/.local/bin) to build/fut. A link, not a copy: each rebuild is what
-    runs, and fut finds std/ (and web/) beside the binary's real path."""
+    """Build, then link <where>/wika (default ~/.local/bin) to build/wika. A link, not a copy: each rebuild is what
+    runs, and wika finds std/ (and web/) beside the binary's real path."""
     exe = build()
     d = Path(where).expanduser() if where else Path.home() / ".local" / "bin"
     d.mkdir(parents=True, exist_ok=True)
-    link = d / "fut"
+    link = d / "wika"
     if link.exists() and not link.is_symlink():
         sys.exit(f"{link} exists and is not a link; remove it first")
     if link.is_symlink():
@@ -274,7 +274,7 @@ if __name__ == "__main__":
     if cmd == "clean":
         subprocess.run(["rm", "-rf", str(ROOT / "build")])
     elif cmd == "test":
-        mt = "--wasm-mt" in sys.argv  # the threads build (fut-mt.wasm)
+        mt = "--wasm-mt" in sys.argv  # the threads build (wika-mt.wasm)
         exe = build("--debug" in sys.argv, "--wasm" in sys.argv or mt, threads=mt)
         sys.exit(1 if run_tests("test", exe, *[a for a in sys.argv[2:] if not a.startswith("--")]) else 0)
     elif cmd == "install":

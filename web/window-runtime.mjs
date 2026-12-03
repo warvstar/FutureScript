@@ -1,8 +1,8 @@
-// Browser host for a Fut window application, optionally connected to a session service.
+// Browser host for a Wika window application, optionally connected to a session service.
 export async function runWindowSite({version, main, client, follow, sources: sourceFile = "files.json", gpu = false, required = []}) {
   const at = p => new URL(p + "?v=" + encodeURIComponent(version), import.meta.url);
   const load = p => import(at(p));
-  const {createFut} = await load("./fut.js");
+  const {createWika} = await load("./wika.js");
   const canvas = document.getElementById("screen"), gpuCanvas = document.getElementById("gpu");
   const boot = document.getElementById("boot"), problem = document.getElementById("live");
   const ctx = canvas.getContext("2d"), touch = matchMedia("(pointer: coarse)").matches;
@@ -25,7 +25,7 @@ export async function runWindowSite({version, main, client, follow, sources: sou
   }
   function stop() { closing = true; session?.stop(); session = null; }
   function readStorage(path) {
-    try { return localStorage.getItem("fut:" + path); } catch { return null; }
+    try { return localStorage.getItem("wika:" + path); } catch { return null; }
   }
   function get(path) {
     if (path === "@window/info") return JSON.stringify(options);
@@ -33,7 +33,7 @@ export async function runWindowSite({version, main, client, follow, sources: sou
     if (path === config.wheel?.file) {
       const steps = wheelDelta;
       wheelDelta = 0;
-      fut.exports.fut_key(config.wheel.signal, 0);
+      wika.exports.wika_key(config.wheel.signal, 0);
       return String(steps);
     }
     const service = config.session;
@@ -63,7 +63,7 @@ export async function runWindowSite({version, main, client, follow, sources: sou
       return true;
     }
     if (!config.storage?.includes(path) || text == null) return false;
-    try { localStorage.setItem("fut:" + path, text); return true; } catch { return false; }
+    try { localStorage.setItem("wika:" + path, text); return true; } catch { return false; }
   }
   let windowOpen = false, gpuPresent = null;
   const shown = () => (gpuPresent ? gpuCanvas : canvas);
@@ -91,7 +91,7 @@ export async function runWindowSite({version, main, client, follow, sources: sou
       if (gpuPresent) {
         gpuPresent();
         for (const view of document.querySelectorAll("canvas[data-gpu-view]")) {
-          const box = view.futViewport;
+          const box = view.wikaViewport;
           if (!box || !box.width || !box.height) continue;
           const sx = gpuCanvas.width / box.width, sy = gpuCanvas.height / box.height;
           const width = Math.max(1, Math.round(box.w * sx)), height = Math.max(1, Math.round(box.h * sy));
@@ -123,17 +123,17 @@ export async function runWindowSite({version, main, client, follow, sources: sou
   function addWheelDelta(steps) {
     if (!config.wheel) return;
     wheelDelta = Math.max(-config.wheel.limit, Math.min(config.wheel.limit, wheelDelta + steps));
-    fut.exports.fut_key(config.wheel.signal, 1);
+    wika.exports.wika_key(config.wheel.signal, 1);
   }
 
-  const wasmURL = at("fut.wasm");
+  const wasmURL = at("wika.wasm");
   const [files, wasm] = await Promise.all([
     fetch(at(sourceFile)).then(r => r.json()),
     WebAssembly.compileStreaming(fetch(wasmURL)).catch(async () => WebAssembly.compile(await (await fetch(wasmURL)).arrayBuffer())),
   ]);
   let sources = {...files};
   const deployed = {...files};  // (the live sources follow from these; if they don't compile with this page's compiler, these run)
-  const fut = await createFut({
+  const wika = await createWika({
     ...host, wasm,
     problem(text) { problem.textContent = text || ""; problem.hidden = !text; },
     read(path) { const value = get(path); return value == null ? null : enc.encode(value); },
@@ -151,16 +151,16 @@ export async function runWindowSite({version, main, client, follow, sources: sou
     await subscribe(files, () => {
       if (!required.every(([path, line]) => files[path]?.split("\n").includes(line))) return;
       sources = {...files};
-      if (running) { fut.changed(); if (!document.hidden) resumeFrame?.(); }
+      if (running) { wika.changed(); if (!document.hidden) resumeFrame?.(); }
     }, main, follow.path);
   }
-  window.fut = fut;
+  window.wika = wika;
   const at2 = (e) => { const c = shown(), r = c.getBoundingClientRect(); return [(e.clientX - r.left) * c.width / r.width, (e.clientY - r.top) * c.height / r.height]; };
   function point(e, active) {
     if (e.pointerType === "touch") {
-      fut.exports.fut_touch(e.pointerId, ...at2(e), Number(active));
+      wika.exports.wika_touch(e.pointerId, ...at2(e), Number(active));
     } else {
-      fut.exports.fut_mouse(...at2(e), Number(active && (e.buttons & 1) !== 0));
+      wika.exports.wika_mouse(...at2(e), Number(active && (e.buttons & 1) !== 0));
     }
   }
   for (const c of [canvas, gpuCanvas]) {
@@ -182,7 +182,7 @@ export async function runWindowSite({version, main, client, follow, sources: sou
     c.addEventListener("contextmenu", (e) => e.preventDefault());
   }
   // screensize() reports the viewport in CSS pixels after each resize.
-  const sized = () => fut.exports.fut_screen(document.documentElement.clientWidth, document.documentElement.clientHeight);
+  const sized = () => wika.exports.wika_screen(document.documentElement.clientWidth, document.documentElement.clientHeight);
   addEventListener("resize", sized), sized();
   const named = { ArrowUp: 0xf700, ArrowDown: 0xf701, ArrowLeft: 0xf702, ArrowRight: 0xf703, Enter: 13, Backspace: 127, Escape: 27, Tab: 9, " ": 32 };
   const code = (e) => named[e.key] ?? (e.key.length == 1 ? e.key.toLowerCase().charCodeAt(0) : -1);
@@ -201,14 +201,14 @@ export async function runWindowSite({version, main, client, follow, sources: sou
         }
         heldKeys.set(physical, k);
       } else heldKeys.delete(physical);
-      fut.exports.fut_key(k, d);
+      wika.exports.wika_key(k, d);
       e.preventDefault();
     });
   addEventListener("blur", () => {
-    for (const k of heldKeys.values()) fut.exports.fut_key(k, 0);
+    for (const k of heldKeys.values()) wika.exports.wika_key(k, 0);
     heldKeys.clear();
     wheelDelta = 0;
-    if (config.wheel) fut.exports.fut_key(config.wheel.signal, 0);
+    if (config.wheel) wika.exports.wika_key(config.wheel.signal, 0);
   });
 
 
@@ -217,7 +217,7 @@ export async function runWindowSite({version, main, client, follow, sources: sou
   running = true;
   boot.hidden = true;
   try {
-    const code = await fut.run(main, true);
+    const code = await wika.run(main, true);
     if (code === 0) { if (config.reloadOnFinish) location.reload(); }
     else { boot.hidden = false; boot.textContent = "The application stopped (" + code + "). Reload to try again."; }
   } finally { stop(); }

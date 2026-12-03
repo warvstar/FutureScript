@@ -1,5 +1,5 @@
---- a/pricing.fut
-+++ b/pricing.fut
+--- a/pricing.wika
++++ b/pricing.wika
 @@ -78,7 +78,7 @@
  pub fn quoteShipping(grams: num, region: str): ShippingQuote ! {
    var q = ShippingQuote(region, grams)

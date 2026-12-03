@@ -24,7 +24,7 @@ def build():
     obj = CACHE / "obj"
     subprocess.run(["cmake", "-S", src/"yoga", "-B", obj, "-DCMAKE_BUILD_TYPE=Release"], check=True)
     subprocess.run(["cmake", "--build", obj, "--parallel", "6"], check=True)
-    lib = BUILD/"libfutsurface.dylib"
+    lib = BUILD/"libwikasurface.dylib"
     deps = [HERE/"surface.mm", obj/"libyogacore.a"]
     if not lib.exists() or max(p.stat().st_mtime for p in [*deps, HERE/"glyphs.h"]) > lib.stat().st_mtime:
         subprocess.run(["clang++", "-std=c++20", "-O2", "-fobjc-arc", "-dynamiclib", "-I", src,

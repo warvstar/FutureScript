@@ -535,7 +535,7 @@ struct Gen : CState, Asm<Gen> {
       imm(1, t), imm(2, (V)site), helper(H_TYPECHK);
       return patch(ok);
     }
-    if (ObjCheck c = objCheck(t); c.kind) {  // a buffer, a list or map that keeps its type: inline (fut.h)
+    if (ObjCheck c = objCheck(t); c.kind) {  // a buffer, a list or map that keeps its type: inline (wika.h)
       mov(RAX, RDI), shift(SHR, RAX, 50), alui(CMP, RAX, 0x3fff, false);
       int notPtr = jcc(NE), other;
       addr(RAX, RDI);
@@ -640,12 +640,12 @@ struct Gen : CState, Asm<Gen> {
     imm(0, box(fn)), imm(1, n), addsp(2, base), helper(H_CLOSURE), F->depth = base;
     if (done >= 0) patch(done);
   }
-  // fut test --changed: a body sets its owner's mark (any nonzero word: here, the mark's own address) on entry.
+  // wika test --changed: a body sets its owner's mark (any nonzero word: here, the mark's own address) on entry.
   void traceTouch(uint64_t* mark) { movi(RAX, (V)(uintptr_t)mark), Asm::st(mem(RAX), RAX); }
   // Each function counts its calls; at HOT, rt_hot sees which arguments are numbers and calls tierUp.
   void hotCounter(void* tier, int first, const std::vector<int>& homes) {
     int ic = cache();
-    static const int hot = getenv("FUT_HOT") ? std::clamp(atoi(getenv("FUT_HOT")), 1, 4095) : HOT;  // (testing tiers)
+    static const int hot = getenv("WIKA_HOT") ? std::clamp(atoi(getenv("WIKA_HOT")), 1, 4095) : HOT;  // (testing tiers)
     Asm::ld(RAX, icM(ic, 8)), alui(ADD, RAX, 1), Asm::st(icM(ic, 8), RAX), alui(CMP, RAX, hot);
     int j = jcc(NE);
     for (int i = first; i < (int)homes.size() && i - first < ARG_REGS - 1; i++) ldl(1 + i - first, homes[i]);

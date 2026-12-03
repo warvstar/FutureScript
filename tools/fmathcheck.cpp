@@ -1,4 +1,4 @@
-// Compares fmath.cpp (the math fut uses) with the platform's libm: the largest difference in ulps per function,
+// Compares fmath.cpp (the math wika uses) with the platform's libm: the largest difference in ulps per function,
 // over random arguments in each range. c++ -O2 -ffp-contract=off -DFMATH_ONLY -std=c++23 tools/fmathcheck.cpp src/fmath.cpp
 #include <cmath>
 #include <cstdint>

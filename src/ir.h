@@ -4,13 +4,13 @@
 // and Efficient Construction of SSA Form"): a variable read walks back through the predecessors, and a block whose
 // predecessors aren't all known yet (a loop's head, until its back-edge) gets incomplete phis, completed when sealed.
 #pragma once
-#include "fut.h"
+#include "wika.h"
 #include <functional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
-// The optimizing tier's testing switches (FUT_OPT_NOSPEC and the like): natively only (wasm hosts give no environment)
+// The optimizing tier's testing switches (WIKA_OPT_NOSPEC and the like): natively only (wasm hosts give no environment)
 inline const char* optSwitch(const char* name) {
 #if __wasm__
   return (void)name, nullptr;
@@ -135,7 +135,7 @@ inline bool packedFloats() {
 #if __wasm__
   return !::interpMode;
 #else
-  const char* simd = optSwitch("FUT_SIMD");
+  const char* simd = optSwitch("WIKA_SIMD");
   return !simd || *simd != '0';
 #endif
 }

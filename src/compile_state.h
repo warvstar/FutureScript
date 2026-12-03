@@ -30,7 +30,7 @@ struct Tier { std::string name, text, file; int line = 0, cls = -1, sym = -1; bo
              bool inlinable = false;  // small, no lambdas or contract (the optimizing tier may compile it into a caller)
              bool inv = false;  // a method that checks its class's invariants when an outside call ends
              std::vector<std::string> inlined;  // the functions its optimized code inlined (a reload of one retires it)
-             std::vector<InlineSite> optInl;    // and where (Code::inl: a line's inlined function, for fut perf's deopts)
+             std::vector<InlineSite> optInl;    // and where (Code::inl: a line's inlined function, for wika perf's deopts)
              bool lam = false, arrow = false; int lambdaName = -1, capCls = -1, capSelf = 0; std::string key, owner;
              std::vector<std::pair<int, LV>> caps; std::vector<Fun::Local> capLocals;
              // deopt feedback (natively): failures resuming the generic copy at each tick (tierDeopt); the ticks the
@@ -40,8 +40,8 @@ struct Tier { std::string name, text, file; int line = 0, cls = -1, sym = -1; bo
              // tierDeopt), so the next compile takes vectors apart there (gen_ir.h vecOp); the shapes when the tick
              // was last compiled again; and the ticks where taking them apart failed too
              std::map<int, uint8_t> shapes, shapesSeen; std::set<int> vecBad; int learned = 0; };
-void seedHot(Tier* t, const std::string& key);  // a hot counter starting nearly hot: t was in tier 2 before, or fut --warm's profile saw it there
-bool optTierUp(Tier& t, u32 numArgs);  // opt.cpp: the optimizing tier (unless FUT_OPT=0; wasm: optWasm)
+void seedHot(Tier* t, const std::string& key);  // a hot counter starting nearly hot: t was in tier 2 before, or wika --warm's profile saw it there
+bool optTierUp(Tier& t, u32 numArgs);  // opt.cpp: the optimizing tier (unless WIKA_OPT=0; wasm: optWasm)
 CodeUnit* optOSR(Tier& t, int loop);        // opt.cpp: t optimized, entered at loop `loop` from a tier-1 frame (or nullptr; other loops' ways in: t.osr)
 void osrDrop(Tier& t);                 // compile.cpp: t's OSR code goes
 void tierStays(const Tier& t, const std::string& why);  // compile.cpp: t isn't optimized (why; "": it stays in tier 1): -v's line, the profile's record

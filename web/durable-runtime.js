@@ -1,4 +1,4 @@
-// Cloudflare owns the request, storage and sockets. Fut receives opaque host handles and named events.
+// Cloudflare owns the request, storage and sockets. Wika receives opaque host handles and named events.
 import { DurableObject, RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
 import { toResponse } from "./runtime.js";
 
@@ -14,7 +14,7 @@ function requestEvent(request) {
 }
 const response = value => value instanceof Response ? value : toResponse(value);
 
-// A route's request actions: step(event) is one synchronous Fut turn; the I/O it asks for happens here, between turns.
+// A route's request actions: step(event) is one synchronous Wika turn; the I/O it asks for happens here, between turns.
 async function runActions(step, event, host, io) {
   let action = await step(event);
   while (action?.await) {
@@ -34,14 +34,14 @@ async function runActions(step, event, host, io) {
 }
 
 // An ordinary async entry serializes calls to its VM. A route that returns request actions runs
-// only synchronous Fut turns. The originating fetch owns its own pending I/O and continuation.
+// only synchronous Wika turns. The originating fetch owns its own pending I/O and continuation.
 export function workerHandler(openProgram, handler = "route", io = null) {
   let program;
   return async function fetch(request, env) {
-    const fut = await (program ??= openProgram().catch(error => { program = null; throw error; }));
+    const wika = await (program ??= openProgram().catch(error => { program = null; throw error; }));
     const event = requestEvent(request), host = new Host(null, env, null);
-    if (!io) return response(await fut.apply(handler, [event, host]));
-    return runActions(e => fut.applySync(handler, [e, host]), event, host, io);
+    if (!io) return response(await wika.apply(handler, [event, host]));
+    return runActions(e => wika.applySync(handler, [e, host]), event, host, io);
   };
 }
 
@@ -98,8 +98,8 @@ function closeSocket(socket, code, reason) {
 // sockets; the program's memory starts again from its init event, as after an eviction. Until the first version
 // (when none has been published) the supervisor runs the deployed program itself, on its own storage, which the
 // first facet takes over, once.
-const ID = "\0id";  // a socket attachment's id (no fut value has the key)
-const RESTART = "fut: start the facet again";
+const ID = "\0id";  // a socket attachment's id (no wika value has the key)
+const RESTART = "wika: start the facet again";
 const restartable = error => String(error?.message ?? error).includes(RESTART);
 
 class Link extends RpcTarget {  // what a facet calls on its supervisor
@@ -121,12 +121,12 @@ export function liveDurableClass(openProgram, handler, { live, binding, classNam
     constructor(ctx, env) {
       super(ctx, env);
       ctx.blockConcurrencyWhile(async () => {
-        this.#version = ctx.storage.kv.get("fut:server") ?? null;
+        this.#version = ctx.storage.kv.get("wika:server") ?? null;
         const known = this.#version;
         if (!known) this.#version = await live.version(env).catch(() => null);
-        if (binding && !ctx.storage.kv.get("fut:registered")) {
-          try { await live.register(env, binding, ctx.id.toString()), ctx.storage.kv.put("fut:registered", true); }
-          catch (e) { console.error("fut: registering with the live relay: " + (e?.message ?? e)); }
+        if (binding && !ctx.storage.kv.get("wika:registered")) {
+          try { await live.register(env, binding, ctx.id.toString()), ctx.storage.kv.put("wika:registered", true); }
+          catch (e) { console.error("wika: registering with the live relay: " + (e?.message ?? e)); }
         }
         if (this.#version) await this.#start().catch(e => this.#fallBack(e));
         else this.#runLocal();
@@ -137,13 +137,13 @@ export function liveDurableClass(openProgram, handler, { live, binding, classNam
 
     // The relay: the live server has a new version
     async liveServer(version) {
-      if (!version || version === this.#version || version === this.ctx.storage.kv.get("fut:failed")) return;
+      if (!version || version === this.#version || version === this.ctx.storage.kv.get("wika:failed")) return;
       const previous = this.#version;
       await this.ctx.blockConcurrencyWhile(async () => {
         this.#stopFacet(), (this.#version = version);
         try { await this.#start(); } catch (e) {
-          console.error(`fut: live server ${version} did not start: ${e?.stack ?? e}`);
-          this.ctx.storage.kv.put("fut:failed", version);
+          console.error(`wika: live server ${version} did not start: ${e?.stack ?? e}`);
+          this.ctx.storage.kv.put("wika:failed", version);
           this.#stopFacet(), (this.#version = previous);
           if (previous) await this.#start().catch(e => this.#fallBack(e));
         }
@@ -151,9 +151,9 @@ export function liveDurableClass(openProgram, handler, { live, binding, classNam
     }
 
     #fallBack(error) {  // no version starts: the deployed program, if the storage is still its own
-      console.error(`fut: live server ${this.#version} did not start: ${error?.stack ?? error}`);
+      console.error(`wika: live server ${this.#version} did not start: ${error?.stack ?? error}`);
       this.#stopFacet();
-      if (!this.ctx.storage.kv.get("fut:moved")) (this.#version = null), this.#runLocal();
+      if (!this.ctx.storage.kv.get("wika:moved")) (this.#version = null), this.#runLocal();
     }
 
     #stopFacet() {
@@ -177,9 +177,9 @@ export function liveDurableClass(openProgram, handler, { live, binding, classNam
         const version = this.#version;
         const facet = this.ctx.facets.get("program", () => ({ class: live.worker(this.env, version).getDurableObjectClass(className) }));
         this.#local = null;  // (the deployed program's own events, its timers', go nowhere now)
-        if (!this.ctx.storage.kv.get("fut:moved")) await this.#move(facet);
+        if (!this.ctx.storage.kv.get("wika:moved")) await this.#move(facet);
         await facet.start(new Link(ops => this.#apply(ops), this.env), this.#socketList());
-        this.ctx.storage.kv.put("fut:server", version);
+        this.ctx.storage.kv.put("wika:server", version);
         return facet;
       })().catch(e => { this.#starting = null; throw e; });
     }
@@ -195,9 +195,9 @@ export function liveDurableClass(openProgram, handler, { live, binding, classNam
         for (let i = 0; i < rows.length; i += 500) await facet.importState({ table: t.name, rows: rows.slice(i, i + 500) });
       }
       for (const t of schema.filter(r => r.type === "index")) await facet.importState({ index: t.sql });
-      const kv = [...await this.ctx.storage.list()].filter(([k]) => !k.startsWith("fut:"));
+      const kv = [...await this.ctx.storage.list()].filter(([k]) => !k.startsWith("wika:"));
       for (let i = 0; i < kv.length; i += 500) await facet.importState({ kv: kv.slice(i, i + 500) });
-      this.ctx.storage.kv.put("fut:moved", true);
+      this.ctx.storage.kv.put("wika:moved", true);
     }
 
     // The sockets as the facet sees them: each one's id, tags and attachment
@@ -236,7 +236,7 @@ export function liveDurableClass(openProgram, handler, { live, binding, classNam
             else if (kind === "attach") ws.serializeAttachment({ [ID]: id, value: a ?? null });
             else if (kind === "close" && ws.readyState < WebSocket.CLOSING) ws.close(a, b);
           }
-        } catch (e) { console.error(`fut: a facet's ${op[0]}: ${e?.message ?? e}`); }
+        } catch (e) { console.error(`wika: a facet's ${op[0]}: ${e?.message ?? e}`); }
       }
     }
 
@@ -316,7 +316,7 @@ class Outbox {  // what the program does to its supervisor's sockets, sent in or
     if (this.ops.length && this.link) {
       const ops = this.ops;
       this.ops = [];
-      this.sent = this.link.batch(ops).catch(e => console.error("fut: sending to the supervisor: " + (e?.message ?? e)));
+      this.sent = this.link.batch(ops).catch(e => console.error("wika: sending to the supervisor: " + (e?.message ?? e)));
     }
     return this.sent;
   }
@@ -353,13 +353,13 @@ export function facetClass(openProgram, handler) {
         getByName: name => ({ invoke: (method, arg) => out.link.rpc(binding, name, method, arg) }),
       } });
       const host = new Host(this.ctx, env, event => this.#event(event)
-        .catch(e => console.error("fut: " + (e?.stack ?? e))).finally(() => out.flush()));
+        .catch(e => console.error("wika: " + (e?.stack ?? e))).finally(() => out.flush()));
       host.supervisor = {
         upgrade: (tags, attachment) => {
           const id = crypto.randomUUID();
           this.#sockets.set(id, new FacetSocket(out, id, tags, attachment));
           out.push(["accept", id, tags, attachment]);
-          return new Response(null, { status: 204, headers: { "x-fut-socket": id } });
+          return new Response(null, { status: 204, headers: { "x-wika-socket": id } });
         },
         sockets: tag => [...this.#sockets.values()].filter(s => s.readyState === WebSocket.OPEN && (tag == null || s.tags.includes(tag))),
         autoReply: (request, reply) => out.push(["autoReply", request, reply]),
@@ -385,7 +385,7 @@ export function facetClass(openProgram, handler) {
     async handle(request) {
       const res = response(await this.#event(requestEvent(request)));
       await this.#out.flush();
-      const id = res.headers.get("x-fut-socket");
+      const id = res.headers.get("x-wika-socket");
       return id ? { upgrade: id } : res;
     }
     async invoke(method, arg) { return this.#settle(await this.#event({ type: "rpc", method, arg })); }
@@ -423,8 +423,8 @@ export function routeEntrypoint(openProgram, handler) {
   let program;
   return class extends WorkerEntrypoint {
     async step(event) {
-      const fut = await (program ??= openProgram().catch(error => { program = null; throw error; }));
-      return fut.applySync(handler, [{ ...event, query: Object.assign(Object.create(null), event.query) }, new Host(null, null, null)]);
+      const wika = await (program ??= openProgram().catch(error => { program = null; throw error; }));
+      return wika.applySync(handler, [{ ...event, query: Object.assign(Object.create(null), event.query) }, new Host(null, null, null)]);
     }
   };
 }

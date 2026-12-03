@@ -17,7 +17,7 @@
 // handler runs as an ordinary call on top of the code that performed the operation, with the effects and handlers
 // that were in force where it was installed, so a handler for print may itself print (to the real output, or to an
 // outer handler).
-#include "fut.h"
+#include "wika.h"
 #include <algorithm>
 #include <cmath>
 #include <unordered_map>
@@ -201,7 +201,7 @@ static void* invokeCode;
 // What a warm test may do in place: what changes nothing outside the heap, or only random()'s generator (put back
 // after each test). print is captured.
 static bool undoable(const OpInfo& o) {
-  static const std::set<std::string> reads = {"env()", "environment()", "futPath()", "args()", "cwd()", "readFile()", "listDir()",
+  static const std::set<std::string> reads = {"env()", "environment()", "wikaPath()", "args()", "cwd()", "readFile()", "listDir()",
                                               "fileInfo()", "realPath()", "time()", "clock()", "random()", "seed()"};
   return reads.count(o.name);
 }
@@ -234,7 +234,7 @@ void* effPrep(Fn* f, V* w, uint64_t n) {
       op != printOp && o.name != "env()" && o.name != "readFile()") enterNativeTest();
 #endif
   if (testBailJmp && !o.user && op != printOp && !undoable(o)) testBail();
-  if (traceOn && op != printOp && (o.effect & (EFF_IO | EFF_CLOCK | EFF_RANDOM))) traceImpure();  // (print: captured under fut test)
+  if (traceOn && op != printOp && (o.effect & (EFF_IO | EFF_CLOCK | EFF_RANDOM))) traceImpure();  // (print: captured under wika test)
   if (o.user) rtError(RA(), "@unhandled %s was performed, but nothing handles it (handle { ... } with %s { ... })", what.c_str(), o.name.substr(0, o.name.size() - 1).append("...)").c_str());
   memmove(w, w + 1, n * 8);
   return f->code;
@@ -343,7 +343,7 @@ void effectsInit() {
            {"print", EFF_IO}, {"run", EFF_IO}, {"window", EFF_IO}, {"present", EFF_IO}, {"clear", EFF_IO}, {"rect", EFF_IO},
            {"circle", EFF_IO}, {"key", EFF_IO}, {"mousex", EFF_IO}, {"mousey", EFF_IO}, {"mousedown", EFF_IO}, {"touches", EFF_IO}, {"screensize", EFF_IO},
            {"fetch", EFF_IO}, {"fetchAll", EFF_IO}, {"exec", EFF_IO}, {"execAll", EFF_IO}, {"readFile", EFF_IO},
-           {"writeFile", EFF_IO}, {"env", EFF_IO}, {"environment", EFF_IO}, {"futPath", EFF_IO}, {"args", EFF_IO}, {"listDir", EFF_IO}, {"appendFile", EFF_IO}, {"makeDir", EFF_IO},
+           {"writeFile", EFF_IO}, {"env", EFF_IO}, {"environment", EFF_IO}, {"wikaPath", EFF_IO}, {"args", EFF_IO}, {"listDir", EFF_IO}, {"appendFile", EFF_IO}, {"makeDir", EFF_IO},
            {"removeFile", EFF_IO}, {"fileInfo", EFF_IO}, {"realPath", EFF_IO}, {"cwd", EFF_IO}, {"readLine", EFF_IO}, {"exit", EFF_IO}, {"printErr", EFF_IO}, {"startProcess", EFF_IO}, {"readOutput", EFF_IO}, {"writeInput", EFF_IO}, {"closeInput", EFF_IO}, {"waitProcess", EFF_IO}, {"killProcess", EFF_IO}, {"processId", EFF_IO}, {"waitSignal", EFF_IO}, {"httpListen", EFF_IO}, {"httpAccept", EFF_IO}, {"httpRespond", EFF_IO}, {"httpRespondPart", EFF_IO}, {"httpClose", EFF_IO}, {"watchFiles", EFF_IO}, {"fileChanges", EFF_IO}, {"unwatchFiles", EFF_IO}, {"time", EFF_CLOCK}, {"clock", EFF_CLOCK}, {"sleep", EFF_CLOCK}, {"random", EFF_RANDOM}, {"seed", EFF_RANDOM}}) {
     int sym = intern(name);
     Global* g = findGlobal(sym);

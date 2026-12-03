@@ -2,7 +2,7 @@
  "project": "D",
  "bug": "effect",
  "path": "off",
- "file": "report.fut",
+ "file": "report.wika",
  "line": 28,
  "description": "leftover debug print(\"gantt width\", width) in gantt(), which is declared pure (!)"
 }
