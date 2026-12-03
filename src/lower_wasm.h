@@ -1283,7 +1283,11 @@ struct LowerWasm : Passes {
           mem(I64_STORE, 3, bufferPlanOffset + offsetof(Plan, constants) + u32(op.dst * 8));
           break;
         case VN::BIN: op.op = floating((bufferloop::Op)(ADD_F64 + n.sub)); break;
-        case VN::CMP: op.op = floating((bufferloop::Op)(EQ_F64 + n.sub - O_EQ)); break;
+        case VN::CMP: {
+          static constexpr bufferloop::Op compares[] = {EQ_F64, NE_F64, LT_F64, LE_F64, GT_F64, GE_F64};
+          op.op = floating(compares[n.sub - O_EQ]);
+          break;
+        }
         case VN::NEG: op.op = floating(NEG_F64); break;
         case VN::SQRT: op.op = floating(SQRT_F64); break;
         case VN::FLOOR: op.op = floating(FLOOR_F64); break;

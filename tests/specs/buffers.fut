@@ -578,3 +578,21 @@ test "hot float32 buffer loops round each operation and preserve the tail" {
   roundFloatBuffer(out, source, count, f32(1))
   expect out[0] != out[0] && out[1] == 1
 }
+
+fn selectFloat32(out: f32s, source: f32s, count: num) {
+  for i in 0..count {
+    var x: f32 = source[i]
+    var lo: f32 = x > f32(0) ? x : f32(-1)
+    out[i] = lo <= f32(1) ? lo : f32(2)
+  }
+}
+
+test "hot float32 buffer comparisons keep greater-than and less-than-or-equal distinct" {
+  var values = f32s([-1, 0, 0.5, 1, 2, f32FromBits(0x7fc00000)])
+  var count = 67
+  var source = f32s(count).fillPattern(values)
+  var out = f32s(count + 1).fill(99)
+  for i in 0..200 { selectFloat32(out, source, count) }
+  var expected = f32s(count).fillPattern(f32s([-1, -1, 0.5, 1, 2, -1]))
+  expect out.slice(0, count) == expected && out[count] == 99
+}
