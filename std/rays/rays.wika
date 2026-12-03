@@ -11,7 +11,7 @@
 // one from plain code.
 //
 // The words, as vec4s (4 words; an address is a vec4's index):
-//  - a scene's: a header {FUTS, version, the top's root, its instances}; its geometries' words, each once; each instance
+//  - a scene's: a header {WIKA, version, the top's root, its instances}; its geometries' words, each once; each instance
 //    {its world-to-object rows (3 vec4s of f32s), {its geometry's start, mask, id, index}}; then the top's nodes, each
 //    {lo.xyz, first}, {hi.xyz, count} (count 0: inner, its children at first and first + 2; else a leaf of count
 //    instances from first).
@@ -41,7 +41,7 @@ pub type RayScene = {words: storage<list<u32>>}
 pub gpu var TRIANGLES: u32 = 1
 pub gpu var VOXELS: u32 = 2
 pub gpu var ALL: u32 = 3
-gpu var MAGIC: u32 = 0x53545546  // "FUTS"
+gpu var MAGIC: u32 = 0x414B4957  // "WIKA"
 gpu var VERSION: u32 = 2
 
 // the nearest thing ray hits in s, of the instances whose mask shares a bit with mask (0xff: all)
@@ -1137,7 +1137,7 @@ pub fn scene(d): map {
   var instAt = at
   var topAt = at + 4 * ni
   var w = u32s(4 * (topAt + 2 * top.nodes))
-  w[0] = 0x53545546  // "FUTS"
+  w[0] = 0x414B4957  // "WIKA"
   w[1] = 2
   w[2] = topAt
   w[3] = ni
