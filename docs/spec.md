@@ -142,6 +142,7 @@ f64s(n | list | buf)  f32s  u32s  i32s  u8s   packed numbers (64/32-bit float, 3
                          b.fillStrided(x, start, end, stride): fill every stride-th element in that range, starting at
                          the clamped first index. The stride is a positive whole number.
                          b.fillPattern(buffer): repeat a buffer of the same type through b, preserving its element bits.
+                         b.copyTo(dst, from, to, count): copy count elements to a buffer of the same type and return dst. Offsets are in elements. Copies preserve the original bits across overlapping ranges.
                          An overlapping pattern uses its original contents. The last repetition can be partial.
                          u8s(s): a str's bytes; b.text(): a str of b's bytes, as they are (no UTF-8 decoding)
                          b.as(u32s, at?, n?): shares the bytes as a little-endian view; at is an aligned byte offset

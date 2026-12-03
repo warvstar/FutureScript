@@ -220,6 +220,25 @@ V b_fillPattern(V b, V pattern) {
   }
   return b;
 }
+V b_copyTo(V b, V target, V from, V to, V count) {
+  const Buf* src = live(b);
+  if (!is(target, K::Buf)) ERR("@argument copyTo() expects a buffer of the same type");
+  Buf* dst = live(target);
+  if (src->et != dst->et) ERR("@argument copyTo() expects a buffer of the same type");
+  auto index = [](V v, size_t limit, const char* label) {
+    double n = isNum(v) ? num(v) : -1;
+    if (!(n >= 0 && n <= (double)limit && n == std::trunc(n)))
+      ERR("@argument copyTo(): %s must be a whole number from 0 to %zu", label, limit);
+    return (size_t)n;
+  };
+  size_t start = index(from, src->n, "source offset");
+  size_t stop = index(to, dst->n, "destination offset");
+  size_t n = index(count, std::min(src->n - start, dst->n - stop), "element count");
+  touch(dst);
+  size_t elem = bufElem(src->et);
+  if (n) memmove(dst->p + stop * elem, src->p + start * elem, n * elem);
+  return target;
+}
 template<class T> bool allEqual(const Buf& b) {
   if (!b.n) return true;
   const T first = readElement<T>(b.p, 0);
@@ -432,7 +451,7 @@ V bufLend(BufRef ref) {
 void bufInit() {
   native<n_buf<'d'>>("f64s"), native<n_buf<'f'>>("f32s"), native<n_buf<'u'>>("u32s"), native<n_buf<'i'>>("i32s"), native<n_buf<'b'>>("u8s");
   method<b_fill>(K::Buf, intern("fill"), 2), method<b_fillStrided>(K::Buf, intern("fillStrided")),
-      method<b_fillPattern>(K::Buf, intern("fillPattern")),
+      method<b_fillPattern>(K::Buf, intern("fillPattern")), method<b_copyTo>(K::Buf, intern("copyTo")),
       method<b_allEqual>(K::Buf, intern("allEqual")),
       method<b_toList>(K::Buf, intern("toList")), method<b_slice>(K::Buf, intern("slice")),
       method<b_bytes>(K::Buf, intern("bytes")), method<b_text>(K::Buf, intern("text"));

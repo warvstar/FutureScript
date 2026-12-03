@@ -232,6 +232,23 @@ test "fillPattern repeats the original bits even when the pattern overlaps" {
   expect words[2] == 0x7fa12345
 }
 
+test "copyTo moves exact bits between element ranges and validates both ranges" {
+  var words = u32s([0x80000000, 0x7fa12345, 3, 4, 5])
+  var values = words.as(f32s)
+  values.copyTo(values, 0, 1, 4)
+  expect words.toList() == [0x80000000, 0x80000000, 0x7fa12345, 3, 4]
+  values.copyTo(values, 1, 0, 4)
+  expect words.toList() == [0x80000000, 0x7fa12345, 3, 4, 4]
+  values.copyTo(values, 5, 5, 0)
+  expect errorOf(fn() { words.copyTo(values, 0, 0, 1) }).has("same type")
+  expect errorOf(fn() { words.copyTo(words, 5, 0, 1) }).has("element count")
+  expect errorOf(fn() { words.copyTo(words, 0, 4, 2) }).has("element count")
+  expect errorOf(fn() { words.copyTo(words, 0.5, 0, 2) }).has("source offset")
+  expect errorOf(fn() { words.copyTo(words, 0, -1, 2) }).has("destination offset")
+  expect errorOf(fn() { atomic { u32s([9]).copyTo(words, 0, 1, 1); throw "rolled back" } }).has("rolled back")
+  expect words[1] == 0x7fa12345
+}
+
 test "allEqual compares buffer elements, including after a full batch" {
   var words = u32s(257).fill(0xffffffff)
   expect words.allEqual() && u8s(0).allEqual()
