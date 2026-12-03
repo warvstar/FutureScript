@@ -30,7 +30,7 @@ struct LowerWasm : Passes {
     numSlots = true, carryEnds = true, quietPolls = ONE_THREAD, f32Regs = true;
     staticBufferVectors = interpMode && interpreted;
     vectorLanes = !interpMode || staticBufferVectors ? 2 : 0;
-    vectorSums = !interpMode;
+    vectorSums = !interpMode || staticBufferVectors;
     bufferOnlyVectors = true;
   }
   enum : uint8_t { RETURN_ = 0x0f, DROP = 0x1a, BR_TABLE = 0x0e, F64_SQRT = 0x9f, THROW = 0x08, I32_MUL = 0x6c, V128 = 0x7b };
